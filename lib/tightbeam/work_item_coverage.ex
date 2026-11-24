@@ -3,7 +3,7 @@ defmodule Tightbeam.WorkItemCoverage do
   alias Tightbeam.Org
   alias Tightbeam.DB.Txn
 
-  def recipient_in_txn(txn, item_id, source \ %{}) do
+  def recipient_in_txn(txn, item_id, source \\ %{}) do
     [[owner, delivery_owner]] =
       Txn.q(txn, "SELECT ownerUserId,deliveryOwnerSessionKey FROM work_items WHERE id=?1", [
         item_id
