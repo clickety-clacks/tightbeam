@@ -182,6 +182,63 @@ defmodule Tightbeam.ProviderAccounts do
     Enum.map(rows, &Map.new(Enum.zip(@limit_fields, &1)))
   end
 
+  @doc "Reserve a new account row or resolve an existing account for sign-in."
+  def onboarding_target(db, host, provider, harness, selector, label) do
+    case {selector, label} do
+      {"new", label} when is_binary(label) ->
+        if String.trim(label) != "" and String.length(label) <= 80 do
+          reserve_onboarding_account(db, host, provider, harness, label)
+        else
+          {:error, :invalid_account_label}
+        end
+
+      {id, nil} when is_binary(id) and id != "new" ->
+        case get(db, id) do
+          %{
+            "host" => ^host,
+            "provider" => ^provider,
+            "harness" => ^harness,
+            "kind" => "subscription",
+            "loginState" => state
+          } = row
+          when state != "removed" ->
+            {:ok, row}
+
+          _ ->
+            {:error, :account_not_available_for_sign_in}
+        end
+
+      _ ->
+        {:error, :invalid_account_selector}
+    end
+  end
+
+  defp reserve_onboarding_account(db, host, provider, harness, label) do
+    id = "acct_" <> Id.uuid4()
+    now = System.system_time(:millisecond)
+
+    case DB.transaction(db, fn txn ->
+           Txn.q(
+             txn,
+             """
+             INSERT INTO provider_accounts
+               (id, host, provider, harness, label, kind, slot, loginState, loginReason,
+                identityReason, enabled, updatedAt, rowVersion)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'subscription', ?1, 'needs_sign_in',
+                     'never_verified', 'not_checked', 0, ?6, ?6)
+             ON CONFLICT (host, harness, label) WHERE loginState != 'removed' DO NOTHING
+             """,
+             [id, host, provider, harness, label, now]
+           )
+
+           if Txn.changes(txn) == 1, do: :reserved, else: :label_taken
+         end) do
+      {:ok, :reserved} -> {:ok, get(db, id)}
+      {:ok, :label_taken} -> {:error, :account_label_taken}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
   @doc false
   def shared_id(db, harness, host) do
     {:ok, rows} =

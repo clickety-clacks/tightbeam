@@ -250,6 +250,35 @@ defmodule Tightbeam.ProviderAccountsUpgradeTest do
              ProviderAccounts.list(db)
   end
 
+  test "new sign-in targets reserve a disabled slot bound to the selected host and harness" do
+    db = start_supervised!({DB, path: ":memory:", name: :new_account_slot_fixture})
+    assert :ok = Schema.ensure_all(db)
+
+    assert {:ok, row} =
+             ProviderAccounts.onboarding_target(db, @host, "openai", "codex", "new", "Second")
+
+    assert %{
+             "id" => id,
+             "slot" => id,
+             "loginState" => "needs_sign_in",
+             "enabled" => false
+           } = row
+
+    assert {:ok, ^row} =
+             ProviderAccounts.onboarding_target(db, @host, "openai", "codex", id, nil)
+
+    assert {:error, :account_label_taken} =
+             ProviderAccounts.onboarding_target(db, @host, "openai", "codex", "new", "Second")
+
+    assert {:error, :account_not_available_for_sign_in} =
+             ProviderAccounts.onboarding_target(db, "other-host", "openai", "codex", id, nil)
+
+    assert {:error, :account_not_available_for_sign_in} =
+             ProviderAccounts.onboarding_target(db, @host, "anthropic", "claude", id, nil)
+
+    assert ProviderAccounts.serving(db, "codex", @host) == nil
+  end
+
   defp load_predecessor(db, filename) do
     bytes =
       Path.join([__DIR__, "fixtures", filename])
