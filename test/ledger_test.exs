@@ -73,7 +73,15 @@ defmodule Tightbeam.LedgerTest do
     assert {:ok, :ok} = ProviderAccounts.mark_signed_in(db, second_id, identity)
     assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first_id, 0)
 
-    seq = enqueue!(db, "k1", "pin the account")
+    {:appended, message} =
+      Tightbeam.Projection.append(db, %{
+        session_key: "k1",
+        role: "user",
+        content: "pin the account",
+        sender: "user:fixture"
+      })
+
+    seq = enqueue!(db, "k1", "pin the account", message_id: message.id)
 
     assert {:ok, %{seq: ^seq, account_id: ^first_id, account_slot: ^first_id} = turn} =
              Ledger.claim_next(db, "k1", "lane", true)
@@ -104,6 +112,20 @@ defmodule Tightbeam.LedgerTest do
 
     assert %{"accountId" => ^first_id, "accountLabel" => "First"} = projected_event
     assert Tightbeam.StateResources.item_shape_complete?("turn events", projected_event)
+
+    session =
+      db |> Tightbeam.StateResources.query_session("k1") |> Tightbeam.StateResources.session()
+
+    assert %{"accountId" => ^first_id, "accountLabel" => "First"} = session
+    assert Tightbeam.StateResources.item_shape_complete?("sessions", session)
+
+    transcript =
+      db
+      |> Tightbeam.StateResources.query_message(message.id)
+      |> Tightbeam.StateResources.message()
+
+    assert %{"accountId" => ^first_id, "accountLabel" => "First"} = transcript
+    assert Tightbeam.StateResources.item_shape_complete?("transcript messages", transcript)
     assert :ok = Ledger.finish(db, seq, "delivered", nil, owner_lease: turn.owner_lease)
 
     assert {:ok, {:ok, 3}} =
