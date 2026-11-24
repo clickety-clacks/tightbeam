@@ -312,6 +312,40 @@ defmodule Tightbeam.ProviderAccountsUpgradeTest do
     assert ProviderAccounts.list(db) == before
   end
 
+  test "serving-account updates are revision checked and preserve the previous selection" do
+    db = start_supervised!({DB, path: ":memory:", name: :serving_account_fixture})
+    assert :ok = Schema.ensure_all(db)
+
+    {:ok, first} =
+      ProviderAccounts.onboarding_target(db, @host, "openai", "codex", "new", "First")
+
+    {:ok, second} =
+      ProviderAccounts.onboarding_target(db, @host, "openai", "codex", "new", "Second")
+
+    first_id = first["id"]
+    second_id = second["id"]
+    identity = %{"identityKey" => nil, "identityReason" => "not_checked"}
+
+    assert {:ok, {:error, :account_not_eligible}} = ProviderAccounts.use_account(db, first_id, 0)
+    assert {:ok, :ok} = ProviderAccounts.mark_signed_in(db, first_id, identity)
+    assert {:ok, :ok} = ProviderAccounts.mark_signed_in(db, second_id, identity)
+
+    assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first_id, 0)
+
+    assert {:ok, {:error, :serving_revision_changed}} =
+             ProviderAccounts.use_account(db, second_id, 0)
+
+    assert {:ok, {:ok, 2}} = ProviderAccounts.use_account(db, second_id, 1)
+    assert {:ok, {:ok, 2}} = ProviderAccounts.use_account(db, second_id, 2)
+
+    assert %{
+             "accountId" => ^second_id,
+             "previousAccountId" => ^first_id,
+             "revision" => 2,
+             "reason" => "operator"
+           } = ProviderAccounts.serving(db, "codex", @host)
+  end
+
   defp load_predecessor(db, filename) do
     bytes =
       Path.join([__DIR__, "fixtures", filename])

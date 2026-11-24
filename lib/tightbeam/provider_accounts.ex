@@ -170,6 +170,69 @@ defmodule Tightbeam.ProviderAccounts do
     one(rows, &Map.new(Enum.zip(@serving_fields, &1)))
   end
 
+  @doc "Select an eligible account at an expected serving revision; zero means no selection row."
+  def use_account(db, account_id, revision) when is_integer(revision) and revision >= 0 do
+    DB.transaction(db, fn txn ->
+      case Txn.q(
+             txn,
+             """
+             SELECT harness, host FROM provider_accounts
+             WHERE id = ?1 AND loginState = 'signed_in' AND enabled = 1
+             """,
+             [account_id]
+           ) do
+        [[harness, host]] ->
+          choose_serving_in_txn(txn, harness, host, account_id, revision, "operator")
+
+        [] ->
+          {:error, :account_not_eligible}
+      end
+    end)
+  end
+
+  @doc false
+  def choose_serving_in_txn(txn, harness, host, account_id, revision, reason) do
+    now = System.system_time(:millisecond)
+
+    case Txn.q(
+           txn,
+           "SELECT accountId, revision FROM account_serving WHERE harness = ?1 AND host = ?2",
+           [harness, host]
+         ) do
+      [[^account_id, ^revision]] ->
+        {:ok, revision}
+
+      [[_previous, ^revision]] ->
+        Txn.q(
+          txn,
+          """
+          UPDATE account_serving
+          SET previousAccountId = accountId, accountId = ?3, revision = revision + 1,
+              reason = ?4, sinceAt = ?5
+          WHERE harness = ?1 AND host = ?2 AND revision = ?6
+          """,
+          [harness, host, account_id, reason, now, revision]
+        )
+
+        {:ok, revision + 1}
+
+      [] when revision == 0 ->
+        Txn.q(
+          txn,
+          """
+          INSERT INTO account_serving (harness, host, accountId, revision, reason, sinceAt)
+          VALUES (?1, ?2, ?3, 1, ?4, ?5)
+          """,
+          [harness, host, account_id, reason, now]
+        )
+
+        {:ok, 1}
+
+      _ ->
+        {:error, :serving_revision_changed}
+    end
+  end
+
   @doc "List the observed limits for an account, newest first."
   def limits(db \\ DB, account_id) do
     {:ok, rows} =
