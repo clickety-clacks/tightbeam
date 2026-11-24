@@ -213,6 +213,48 @@ defmodule Tightbeam.ProviderAccounts do
     end
   end
 
+  @doc false
+  def check_sign_in_identity(db, account, identity) do
+    current = account["identityKey"]
+    staged = identity["identityKey"]
+
+    cond do
+      is_binary(current) and is_binary(staged) and current != staged ->
+        {:error, :account_identity_changed}
+
+      is_binary(staged) ->
+        {:ok, rows} =
+          DB.query(
+            db,
+            """
+            SELECT id FROM provider_accounts
+            WHERE host = ?1 AND provider = ?2 AND identityKey = ?3 AND id != ?4
+              AND loginState != 'removed'
+            ORDER BY signedInAt, id LIMIT 1
+            """,
+            [account["host"], account["provider"], staged, account["id"]]
+          )
+
+        case rows do
+          [] when is_nil(current) ->
+            {:ok,
+             Map.put(identity, "identityUnverified", account["loginReason"] != "never_verified")}
+
+          [] ->
+            {:ok, identity}
+
+          [[id]] ->
+            {:error, {:duplicate_account, id}}
+        end
+
+      is_binary(current) ->
+        {:ok, %{"identityKey" => current, "identityReason" => nil, "identityUnverified" => true}}
+
+      true ->
+        {:ok, Map.put(identity, "identityUnverified", true)}
+    end
+  end
+
   defp reserve_onboarding_account(db, host, provider, harness, label) do
     id = "acct_" <> Id.uuid4()
     now = System.system_time(:millisecond)

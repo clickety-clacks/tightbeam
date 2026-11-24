@@ -279,6 +279,39 @@ defmodule Tightbeam.ProviderAccountsUpgradeTest do
     assert ProviderAccounts.serving(db, "codex", @host) == nil
   end
 
+  test "identity preflight refuses replacement and duplicate accounts without writing rows" do
+    db = start_supervised!({DB, path: ":memory:", name: :account_identity_fixture})
+    assert :ok = Schema.ensure_all(db)
+
+    {:ok, first} =
+      ProviderAccounts.onboarding_target(db, @host, "openai", "codex", "new", "First")
+
+    {:ok, second} =
+      ProviderAccounts.onboarding_target(db, @host, "openai", "codex", "new", "Second")
+
+    assert {:ok, []} =
+             DB.query(
+               db,
+               "UPDATE provider_accounts SET identityKey='first',identityReason=NULL WHERE id=?1",
+               [first["id"]]
+             )
+
+    id = first["id"]
+    first = ProviderAccounts.get(db, id)
+    before = ProviderAccounts.list(db)
+
+    assert {:error, :account_identity_changed} =
+             ProviderAccounts.check_sign_in_identity(db, first, %{"identityKey" => "different"})
+
+    assert {:error, {:duplicate_account, ^id}} =
+             ProviderAccounts.check_sign_in_identity(db, second, %{"identityKey" => "first"})
+
+    assert {:ok, %{"identityKey" => "first", "identityUnverified" => true}} =
+             ProviderAccounts.check_sign_in_identity(db, first, %{"identityKey" => nil})
+
+    assert ProviderAccounts.list(db) == before
+  end
+
   defp load_predecessor(db, filename) do
     bytes =
       Path.join([__DIR__, "fixtures", filename])
