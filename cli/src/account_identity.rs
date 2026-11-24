@@ -7,16 +7,37 @@ pub(crate) fn inspect(args: &[String]) -> Result<(), String> {
         return Err("usage: tightbeam account-identity <provider> <staged-file>".into());
     };
 
-    let path = Path::new(path);
+    let raw = read_staged(Path::new(path))?;
+    let mut result = identity(provider, &raw)?;
+    result["stagedSha256"] = json!(format!("{:x}", Sha256::digest(&raw)));
+    println!("{result}");
+    Ok(())
+}
+
+pub(crate) fn promote(args: &[String]) -> Result<(), String> {
+    let [provider, staged, destination, expected] = args else {
+        return Err(
+            "usage: tightbeam account-promote <provider> <staged-file> <destination> <sha256>"
+                .into(),
+        );
+    };
+
+    let raw = read_staged(Path::new(staged))?;
+    if format!("{:x}", Sha256::digest(&raw)) != *expected {
+        return Err("staged credential changed after verification".into());
+    }
+    identity(provider, &raw)?;
+    let record = std::str::from_utf8(&raw).map_err(|_| "staged credential is not UTF-8")?;
+    crate::catalog_probe::write_credential(destination, record)
+}
+
+fn read_staged(path: &Path) -> Result<Vec<u8>, String> {
     let info = std::fs::symlink_metadata(path)
         .map_err(|error| format!("staged credential could not be inspected: {error}"))?;
     if !info.is_file() {
         return Err("staged credential must be a regular file".into());
     }
-    let raw = std::fs::read(path)
-        .map_err(|error| format!("staged credential could not be read: {error}"))?;
-    println!("{}", identity(provider, &raw)?);
-    Ok(())
+    std::fs::read(path).map_err(|error| format!("staged credential could not be read: {error}"))
 }
 
 fn identity(provider: &str, raw: &[u8]) -> Result<Value, String> {
@@ -64,6 +85,37 @@ fn nonblank(value: &Value) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn promotion_refuses_a_changed_stage_and_keeps_the_previous_record() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("account-promote-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let stage = root.join("stage");
+        let installed = root.join("installed");
+        let raw = br#"{"tokens":{"access_token":"fixture-a","refresh_token":"fixture-r"}}"#;
+        std::fs::write(&stage, raw).unwrap();
+        std::fs::write(&installed, "previous").unwrap();
+
+        let mut args = vec![
+            "openai".to_owned(),
+            stage.to_string_lossy().into_owned(),
+            installed.to_string_lossy().into_owned(),
+            "wrong digest".to_owned(),
+        ];
+        assert!(promote(&args).is_err());
+        assert_eq!(std::fs::read(&installed).unwrap(), b"previous");
+
+        args[3] = format!("{:x}", Sha256::digest(raw));
+        promote(&args).unwrap();
+        assert_eq!(std::fs::read(&installed).unwrap(), raw);
+        assert_eq!(
+            std::fs::metadata(&installed).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn credential_identity_exposes_only_a_hash_or_a_closed_unknown_reason() {
