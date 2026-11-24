@@ -719,6 +719,54 @@ defmodule Tightbeam.WorkItemsTest do
     end
   end
 
+  test "handoff validates a named card and skips cards for parked or closed work", ctx do
+    principal = {:user, "flynn"}
+    owner = ctx.other.session_key
+    item = create(ctx, principal, %{title: "Use a named card"})
+    wrong = assign(ctx, ctx.holder.session_key, "Former holder", item.id)
+    right = assign(ctx, owner, "Existing work", item.id)
+    params = %{work_item_id: item.id, delivery_owner_session_key: owner, brief: "Take custody."}
+
+    assert %{code: "handoff_assignment_required"} =
+             WorkItems.__handle__(
+               ctx.db,
+               "work-item-handoff",
+               handoff_call(principal, Map.put(params, :assignment_id, wrong.id))
+             )
+
+    assert get(ctx, principal, item.id).workItem.deliveryOwnerSessionKey == nil
+
+    assert %{workItem: %{deliveryOwnerSessionKey: ^owner}} =
+             WorkItems.__handle__(
+               ctx.db,
+               "work-item-handoff",
+               handoff_call(principal, Map.put(params, :assignment_id, right.id))
+             )
+
+    assert {:ok, [[2]]} =
+             DB.query(ctx.db, "SELECT COUNT(*) FROM assignments WHERE workItemId=?1", [item.id])
+
+    for verb <- ["work-item-close", "work-item-icebox"] do
+      item = create(ctx, principal, %{title: "Park work"})
+      assert %{ok: true} =
+               WorkItems.__handle__(
+                 ctx.db,
+                 verb,
+                 call(verb, principal, %{work_item_id: item.id, reason: "Parked"})
+               )
+
+      assert %{workItem: %{deliveryOwnerSessionKey: ^owner}} =
+               WorkItems.__handle__(
+                 ctx.db,
+                 "work-item-handoff",
+                 handoff_call(principal, %{params | work_item_id: item.id})
+               )
+
+      assert {:ok, [[0]]} =
+               DB.query(ctx.db, "SELECT COUNT(*) FROM assignments WHERE workItemId=?1", [item.id])
+    end
+  end
+
   test "handoff input refusals say which selector or field to correct", ctx do
     owner = ctx.other.session_key
 

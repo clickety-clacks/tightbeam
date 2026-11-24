@@ -2550,6 +2550,9 @@ defmodule Tightbeam.Assignments do
             {:error, error.message}
         end
     end
+  rescue
+    error in DB.Error ->
+      {:error, "could not open the coordination card: #{Exception.message(error)}"}
   end
 
   def ensure_delivery_owner_card_in_txn(_txn, _item, _handoff), do: {:none, nil}
