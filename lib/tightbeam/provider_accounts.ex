@@ -235,7 +235,17 @@ defmodule Tightbeam.ProviderAccounts do
              [account_id]
            ) do
         [[harness, host]] ->
-          choose_serving_in_txn(txn, harness, host, account_id, revision, "operator")
+          with {:ok, _} = selected <-
+                 choose_serving_in_txn(txn, harness, host, account_id, revision, "operator") do
+            :ok =
+              Tightbeam.AccountSelection.request_probe_if_parked_in_txn(
+                txn,
+                account_id,
+                System.system_time(:millisecond)
+              )
+
+            selected
+          end
 
         [] ->
           {:error, :account_not_eligible}
@@ -529,7 +539,11 @@ defmodule Tightbeam.ProviderAccounts do
         [account_id, identity["identityKey"], identity["identityReason"], now]
       )
 
-      if Txn.changes(txn) == 1, do: :ok, else: {:error, :account_not_available_for_sign_in}
+      if Txn.changes(txn) == 1 do
+        Tightbeam.AccountSelection.request_probe_if_parked_in_txn(txn, account_id, now)
+      else
+        {:error, :account_not_available_for_sign_in}
+      end
     end)
   end
 

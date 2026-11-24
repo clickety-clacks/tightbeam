@@ -1,7 +1,7 @@
 defmodule Tightbeam.AccountSelection do
   @moduledoc false
 
-  alias Tightbeam.DB
+  alias Tightbeam.{DB, Harness, HarnessProcess, Org}
   alias Tightbeam.DB.Txn
   alias Tightbeam.HarnessHealth.{RecoverySchedule, RecoveryScheduler}
 
@@ -18,6 +18,10 @@ defmodule Tightbeam.AccountSelection do
       accountId TEXT PRIMARY KEY REFERENCES provider_accounts(id),
       requestedAt INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS account_fence_probe_runs (
+      accountId TEXT PRIMARY KEY REFERENCES provider_accounts(id),
+      token TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS account_reset_trials (
       accountId TEXT PRIMARY KEY REFERENCES provider_accounts(id),
       firstTurnSeq INTEGER UNIQUE REFERENCES turns(seq)
@@ -31,6 +35,41 @@ defmodule Tightbeam.AccountSelection do
     Txn.q(txn, "SELECT value FROM org_settings WHERE key = ?1", [setting_key(harness)]) == [
       ["on"]
     ]
+  end
+
+  def set_switching_in_txn(txn, harness, value, recover_fences?) do
+    previous = if switching_enabled_in_txn?(txn, harness), do: "on", else: "off"
+
+    if previous != value do
+      :ok = Org.put_setting_in_txn(txn, setting_key(harness), value)
+
+      if value == "on" and recover_fences? do
+        request_switch_on_probes_in_txn(txn, harness, System.system_time(:millisecond))
+      end
+
+      :changed
+    else
+      :unchanged
+    end
+  end
+
+  defp request_switch_on_probes_in_txn(txn, harness, now) do
+    Txn.q(
+      txn,
+      """
+      SELECT DISTINCT account.host,serving.accountId
+      FROM provider_accounts account
+      JOIN harness_park_fences fence ON fence.adapterKey=account.harness || ':shared@' || account.host
+      LEFT JOIN account_serving serving ON serving.host=account.host AND serving.harness=account.harness
+      WHERE account.harness=?1
+      """,
+      [harness]
+    )
+    |> Enum.each(fn [host, serving] ->
+      if account_id = next_in_txn(txn, harness, host, serving, now) do
+        request_probe_if_parked_in_txn(txn, account_id, now)
+      end
+    end)
   end
 
   def exhausted_in_txn(txn, harness, host, account_id, observed_at, evidence, turn_seq, reset_at) do
@@ -290,7 +329,7 @@ defmodule Tightbeam.AccountSelection do
         :cleared
 
       [[account_id, _fence]] ->
-        request_probe_in_txn(txn, account_id, now)
+        request_probe_if_parked_in_txn(txn, account_id, now)
         :probe_due
 
       [] ->
@@ -313,7 +352,7 @@ defmodule Tightbeam.AccountSelection do
       txn,
       """
       INSERT INTO account_recovery_due(accountId,requestedAt) VALUES (?1,?2)
-      ON CONFLICT(accountId) DO UPDATE SET requestedAt=MAX(requestedAt, excluded.requestedAt)
+      ON CONFLICT(accountId) DO UPDATE SET requestedAt=MAX(requestedAt+1, excluded.requestedAt)
       """,
       [account_id, now]
     )
@@ -329,10 +368,36 @@ defmodule Tightbeam.AccountSelection do
     )
     |> Enum.each(fn [id] ->
       RecoverySchedule.retry_now_in_txn(txn, id, now, :coordinator)
-      Txn.handoff(txn, RecoveryScheduler, :refresh)
     end)
 
+    Txn.handoff(txn, RecoveryScheduler, :refresh)
     :ok
+  end
+
+  def request_probe_if_parked_in_txn(txn, id, now) do
+    case Txn.q(
+           txn,
+           """
+           SELECT account.harness,account.host
+           FROM provider_accounts account
+           JOIN harness_park_fences fence ON fence.adapterKey=account.harness || ':shared@' || account.host
+           WHERE account.id=?1 AND account.enabled=1 AND account.loginState='signed_in'
+             AND account.kind='subscription'
+           """,
+           [id]
+         ) do
+      [[harness, host]] ->
+        :ok =
+          HarnessProcess.begin_route_park_in_txn(
+            txn,
+            {Harness.parse!(harness).id(), "shared", host}
+          )
+
+        request_probe_in_txn(txn, id, now)
+
+      [] ->
+        :ok
+    end
   end
 
   def scoped_recovery_in_txn?(txn, %{"failureClass" => "rate-limit-dead"} = hold) do
@@ -358,6 +423,19 @@ defmodule Tightbeam.AccountSelection do
 
   def scoped_recovery_in_txn?(_txn, _hold), do: false
 
+  def probe_pending_in_txn?(txn, harness, host) do
+    Txn.q(
+      txn,
+      """
+      SELECT 1 FROM account_recovery_due due JOIN provider_accounts account ON account.id=due.accountId
+      WHERE account.harness=?1 AND account.host=?2 AND account.enabled=1
+        AND account.loginState='signed_in' AND account.kind='subscription'
+      LIMIT 1
+      """,
+      [harness, host]
+    ) != []
+  end
+
   def accept_recovery_in_txn(txn, account_id, harness, host, now) do
     Txn.q(
       txn,
@@ -368,7 +446,16 @@ defmodule Tightbeam.AccountSelection do
       [account_id, now]
     )
 
-    Txn.q(txn, "DELETE FROM account_recovery_due WHERE accountId=?1", [account_id])
+    Txn.q(
+      txn,
+      """
+      DELETE FROM account_recovery_due WHERE accountId IN (
+        SELECT id FROM provider_accounts WHERE harness=?1 AND host=?2
+      )
+      """,
+      [harness, host]
+    )
+
     Txn.q(txn, "DELETE FROM account_reset_trials WHERE accountId=?1", [account_id])
 
     revision =

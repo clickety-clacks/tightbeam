@@ -96,6 +96,7 @@ defmodule Tightbeam.HarnessProcess.Recovery do
           1 = DB.Txn.changes(txn)
 
           remove_observed_fence(txn, observed.adapter_key, fence)
+          HarnessProcess.refresh_after_route_settlement_in_txn(txn, row)
 
           :ok =
             EventLog.lifecycle_in_txn(

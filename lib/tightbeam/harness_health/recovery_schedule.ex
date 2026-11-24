@@ -323,6 +323,13 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
     end
   end
 
+  def probe_timeout_ms do
+    case policy() do
+      {:ok, settings, _digest} -> settings["timeout_ms"]
+      _ -> 30_000
+    end
+  end
+
   def due_cycles(db) do
     case DB.query(
            db,
@@ -376,6 +383,7 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
           case Snapshot.harness_health_hold(txn, hold_id) do
             %{"state" => "open"} = hold ->
               reconcile_hold_in_txn(txn, hold, source_event_id, now)
+              advance_account_probe_in_txn(txn, hold, now)
 
             _ ->
               :ok
@@ -388,6 +396,23 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
         :ok
     end
   end
+
+  defp advance_account_probe_in_txn(txn, %{"routesComplete" => true} = hold, now) do
+    Txn.q(
+      txn,
+      """
+      UPDATE harness_health_recovery_schedules SET dueAt=MIN(dueAt,?2)
+      WHERE holdId=?1 AND status='pending' AND EXISTS (
+        SELECT 1 FROM account_recovery_due due JOIN provider_accounts account ON account.id=due.accountId
+        WHERE account.harness=?3 AND account.host=?4 AND account.enabled=1
+          AND account.loginState='signed_in' AND account.kind='subscription'
+      )
+      """,
+      [hold["id"], now, hold["harness"], hold["host"]]
+    )
+  end
+
+  defp advance_account_probe_in_txn(_txn, _hold, _now), do: :ok
 
   @doc false
   def complete_cycle_in_txn(txn, hold_id, cycle_id, now) do
@@ -644,7 +669,7 @@ defmodule Tightbeam.HarnessHealth.RecoveryScheduler do
   @moduledoc false
   use GenServer
 
-  alias Tightbeam.HarnessHealth.RecoverySchedule
+  alias Tightbeam.HarnessHealth.{FenceProbe, RecoverySchedule}
 
   def start_link(opts) do
     GenServer.start_link(__MODULE__, opts, name: Keyword.get(opts, :name, __MODULE__))
@@ -664,6 +689,7 @@ defmodule Tightbeam.HarnessHealth.RecoveryScheduler do
     task_sup = Keyword.get(opts, :task_sup)
     :ok = Tightbeam.HarnessHealth.RecoveryCheck.ensure_schema(db)
     :ok = Tightbeam.HarnessHealth.RecoveryCheck.recover_running(db)
+    :ok = FenceProbe.recover_running(db)
     :ok = RecoverySchedule.reconcile_open_holds(db)
     send(self(), :resume_due)
     {:ok, arm(%{db: db, base_dir: base_dir, task_sup: task_sup, timer: nil, token: nil})}
@@ -674,31 +700,37 @@ defmodule Tightbeam.HarnessHealth.RecoveryScheduler do
 
   @impl true
   def handle_info(:resume_due, state) do
-    resume_due(state)
+    resume_due(state, true)
     {:noreply, arm(state)}
   end
 
   @impl true
   def handle_info({:recovery_deadline, token}, %{token: token} = state) do
-    resume_due(state)
+    resume_due(state, false)
     {:noreply, arm(%{state | timer: nil, token: nil})}
   end
 
   def handle_info({:recovery_deadline, _stale_token}, state), do: {:noreply, state}
 
-  defp resume_due(%{base_dir: base_dir, task_sup: task_sup} = state)
+  defp resume_due(%{base_dir: base_dir, task_sup: task_sup} = state, boot?)
        when is_binary(base_dir) and not is_nil(task_sup) do
-    Tightbeam.HarnessHealth.RecoveryCheck.resume_due(state.db, base_dir, task_sup)
+    due_at = RecoverySchedule.next_due_at(state.db)
+
+    if boot? or (is_integer(due_at) and due_at <= System.system_time(:millisecond)) do
+      Tightbeam.HarnessHealth.RecoveryCheck.resume_due(state.db, base_dir, task_sup)
+    end
+
+    FenceProbe.start_due(state.db, base_dir, task_sup)
   end
 
-  defp resume_due(_state), do: :ok
+  defp resume_due(_state, _boot?), do: :ok
 
   defp arm(state) do
     if state.timer, do: Process.cancel_timer(state.timer)
     token = make_ref()
 
     timer =
-      case RecoverySchedule.next_due_at(state.db) do
+      case next_due_at(state) do
         nil ->
           nil
 
@@ -709,4 +741,13 @@ defmodule Tightbeam.HarnessHealth.RecoveryScheduler do
 
     %{state | timer: timer, token: if(timer, do: token, else: nil)}
   end
+
+  defp next_due_at(%{base_dir: base_dir, task_sup: task_sup, db: db})
+       when is_binary(base_dir) and not is_nil(task_sup) do
+    [RecoverySchedule.next_due_at(db), FenceProbe.next_due_at(db)]
+    |> Enum.reject(&is_nil/1)
+    |> Enum.min(fn -> nil end)
+  end
+
+  defp next_due_at(state), do: RecoverySchedule.next_due_at(state.db)
 end

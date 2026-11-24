@@ -1663,7 +1663,7 @@ defmodule Tightbeam.Gateway do
         subtree_guidance_result(db, call, :show)
       end,
       {"config", ["config.updated"]} =>
-        admin_call_handler(db, fn call -> config_result(db, call) end),
+        admin_call_handler(db, fn call -> config_result(db, call, config) end),
       {"harness-process-settle", []} =>
         admin_call_handler(db, fn call ->
           case Tightbeam.HarnessProcess.settle(
@@ -8292,7 +8292,11 @@ defmodule Tightbeam.Gateway do
     end
   end
 
-  defp config_result(db, %{params: %{setting: "account-switching", action: action} = params})
+  defp config_result(
+         db,
+         %{params: %{setting: "account-switching", action: action} = params},
+         config
+       )
        when action in ["get", "set"] do
     supported =
       Enum.map([:openai, :anthropic], &Tightbeam.Credentials.account_harness/1)
@@ -8307,11 +8311,19 @@ defmodule Tightbeam.Gateway do
         %{code: "invalid_value", message: "account switching takes on or off"}
 
       true ->
-        account_switching_setting(db, selected, action, params[:value])
+        account_switching_setting(
+          db,
+          selected,
+          action,
+          params[:value],
+          Map.get(config, :provider_accounts_enabled, false)
+        )
     end
   end
 
-  defp account_switching_setting(db, harnesses, "get", _) do
+  defp config_result(db, call, _config), do: config_result(db, call)
+
+  defp account_switching_setting(db, harnesses, "get", _, _) do
     value =
       Map.new(harnesses, fn harness ->
         key = Tightbeam.AccountSelection.setting_key(harness)
@@ -8321,19 +8333,14 @@ defmodule Tightbeam.Gateway do
     %{setting: "account-switching", value: value}
   end
 
-  defp account_switching_setting(db, harnesses, "set", value) do
+  defp account_switching_setting(db, harnesses, "set", value, recover_fences?) do
     {:ok, changes} =
       DB.transaction(db, fn txn ->
         Enum.map(harnesses, fn harness ->
           key = Tightbeam.AccountSelection.setting_key(harness)
 
-          previous =
-            if Tightbeam.AccountSelection.switching_enabled_in_txn?(txn, harness),
-              do: "on",
-              else: "off"
-
-          if previous != value do
-            :ok = Org.put_setting_in_txn(txn, key, value)
+          if Tightbeam.AccountSelection.set_switching_in_txn(txn, harness, value, recover_fences?) ==
+               :changed do
             projection = StateResources.query_config(txn, key)
 
             Tightbeam.Firehose.Publisher.committed_in_txn(txn, "config.updated", projection, %{

@@ -12,7 +12,7 @@ defmodule Tightbeam.AccountSelectionTest do
     Wakes
   }
 
-  alias Tightbeam.HarnessHealth.RecoveryCheck
+  alias Tightbeam.HarnessHealth.{FenceProbe, RecoveryCheck}
   alias Tightbeam.RowReactions.Snapshot
 
   setup do
@@ -411,6 +411,115 @@ defmodule Tightbeam.AccountSelectionTest do
   defp executable!(path, script) do
     File.write!(path, "#!/bin/sh\n" <> script)
     File.chmod!(path, 0o700)
+  end
+
+  test "switch-on, manual selection, and sign-in queue account probes only under a fence", %{
+    db: db
+  } do
+    first = account(db, "First")
+    second = account(db, "Second")
+    assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first, 0)
+    assert {:ok, []} = DB.query(db, "SELECT accountId FROM account_recovery_due")
+
+    {:ok, :no_launch} =
+      Tightbeam.HarnessProcess.begin_park(db, {:codex, "shared", "fixture-host"})
+
+    assert {:ok, :changed} =
+             DB.transaction(db, &AccountSelection.set_switching_in_txn(&1, "codex", "on", false))
+
+    assert {:ok, []} = DB.query(db, "SELECT accountId FROM account_recovery_due")
+
+    assert {:ok, :changed} =
+             DB.transaction(db, &AccountSelection.set_switching_in_txn(&1, "codex", "off", true))
+
+    assert {:ok, :changed} =
+             DB.transaction(db, &AccountSelection.set_switching_in_txn(&1, "codex", "on", true))
+
+    assert {:ok, [[^second]]} = DB.query(db, "SELECT accountId FROM account_recovery_due")
+    assert %{"accountId" => ^first} = ProviderAccounts.serving(db, "codex", "fixture-host")
+
+    assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first, 1)
+    third = account(db, "Third")
+    assert {:ok, due} = DB.query(db, "SELECT accountId FROM account_recovery_due")
+    assert Enum.sort(due) == Enum.sort([[first], [second], [third]])
+  end
+
+  test "a fence without an incident resumes the held turn without replaying an older failure", %{
+    db: db
+  } do
+    first = account(db, "First")
+    other = account(db, "Other")
+    assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first, 0)
+    {old, _message_id} = enqueue_turn(db, "fixture")
+    {:ok, turn} = Ledger.claim_next(db, "fixture", "fixture-lane", true)
+    assert :ok = Ledger.finish(db, old, "failed", "previous limit", owner_lease: turn.owner_lease)
+
+    assert {:ok, :ok} =
+             DB.transaction(
+               db,
+               &Wakes.record_health_redelivery_source_in_txn(&1, old, "rate-limit-dead")
+             )
+
+    {:ok, queued} =
+      Ledger.enqueue(db, %{
+        session_key: "fixture",
+        origin: "user:fixture",
+        message_id: "held",
+        prompt: "held work"
+      })
+
+    key = {:codex, "shared", "fixture-host"}
+    assert {:ok, :no_launch} = Tightbeam.HarnessProcess.begin_park(db, key)
+    assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first, 1)
+    assert :held = Ledger.claim_next(db, "fixture", "fixture-lane", true)
+
+    assert {:ok, [old_check]} =
+             DB.transaction(
+               db,
+               &FenceProbe.claim_due_in_txn(&1, System.system_time(:millisecond))
+             )
+
+    assert old_check.route["model"] == "fixture-model"
+
+    assert {:ok, {:ok, 2}} = ProviderAccounts.use_account(db, other, 1)
+
+    assert {:ok, :held} =
+             DB.transaction(
+               db,
+               &FenceProbe.finish_in_txn(
+                 &1,
+                 old_check,
+                 :succeeded,
+                 System.system_time(:millisecond)
+               )
+             )
+
+    assert Tightbeam.HarnessProcess.parked?(db, key)
+
+    assert {:ok, [check]} =
+             DB.transaction(
+               db,
+               &FenceProbe.claim_due_in_txn(&1, System.system_time(:millisecond))
+             )
+
+    assert check.route["accountId"] == other
+
+    assert {:ok, :released} =
+             DB.transaction(
+               db,
+               &FenceProbe.finish_in_txn(&1, check, :succeeded, System.system_time(:millisecond))
+             )
+
+    refute Tightbeam.HarnessProcess.parked?(db, key)
+    assert {:ok, [[0]]} = DB.query(db, "SELECT COUNT(*) FROM harness_health_incidents")
+
+    assert {:ok, [[nil]]} =
+             DB.query(db, "SELECT redeliveryTurnSeq FROM health_redelivery_attempts")
+
+    assert {:ok, [[2]]} = DB.query(db, "SELECT COUNT(*) FROM turns")
+
+    assert {:ok, %{seq: ^queued, account_id: ^other}} =
+             Ledger.claim_next(db, "fixture", "fixture-lane", true)
   end
 
   defp record_probe!(txn, incident_id, cycle_id, route, at) do

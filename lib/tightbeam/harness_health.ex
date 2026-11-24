@@ -2947,7 +2947,9 @@ defmodule Tightbeam.HarnessHealth do
     key = adapter_key(input.harness, input.host)
 
     if HarnessProcess.route_parked_in_txn?(txn, key) and
-         HarnessProcess.route_unresolved_in_txn?(txn, input.harness, input.host) do
+         (HarnessProcess.route_unresolved_in_txn?(txn, input.harness, input.host) or
+            (input[:cycle_release] != true and
+               Tightbeam.AccountSelection.probe_pending_in_txn?(txn, input.harness, input.host))) do
       :already_healthy
     else
       do_resolve_open(txn, input)

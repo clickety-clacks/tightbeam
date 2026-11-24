@@ -160,7 +160,7 @@ defmodule Tightbeam.RateLimitReset do
           JSON.encode!(%{accountId: account_id, releasedAt: at})
         )
 
-        resume_queued_in_txn(txn, harness, host)
+        HarnessProcess.resume_queued_in_txn(txn, harness, host)
         true
       else
         false
@@ -199,7 +199,7 @@ defmodule Tightbeam.RateLimitReset do
         Txn.q(txn, "DELETE FROM account_reset_trials WHERE firstTurnSeq=?1", [turn_seq])
 
         if succeeded? do
-          resume_queued_in_txn(txn, harness, host)
+          HarnessProcess.resume_queued_in_txn(txn, harness, host)
         else
           HarnessProcess.begin_route_park_in_txn(txn, adapter_key(harness, host))
           AccountSelection.request_probe_in_txn(txn, account_id, at)
@@ -242,7 +242,7 @@ defmodule Tightbeam.RateLimitReset do
             JSON.encode!(%{observationId: observation_id, resetAt: due_at, releasedAt: at})
           )
 
-          resume_queued_in_txn(txn, harness, host)
+          HarnessProcess.resume_queued_in_txn(txn, harness, host)
         end
 
         :ok
@@ -250,20 +250,6 @@ defmodule Tightbeam.RateLimitReset do
       [] ->
         :ok
     end
-  end
-
-  defp resume_queued_in_txn(txn, harness, host) do
-    Txn.q(
-      txn,
-      """
-      SELECT DISTINCT s.sessionKey FROM sessions s JOIN turns t ON t.sessionKey=s.sessionKey
-      WHERE s.harness=?1 AND s.host=?2 AND s.state='active' AND t.status='queued'
-      """,
-      [harness, host]
-    )
-    |> Enum.each(fn [session_key] ->
-      Txn.handoff(txn, Tightbeam.LaneManager, {:ensure_lane, session_key})
-    end)
   end
 
   defp open_incident(txn, observation_id) do

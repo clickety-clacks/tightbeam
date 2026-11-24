@@ -505,6 +505,28 @@ defmodule Tightbeam.HarnessProcess do
     :ok
   end
 
+  def resume_queued_in_txn(txn, harness, host) do
+    DB.Txn.q(
+      txn,
+      """
+      SELECT DISTINCT s.sessionKey FROM sessions s JOIN turns t ON t.sessionKey=s.sessionKey
+      WHERE s.harness=?1 AND s.host=?2 AND s.state='active' AND t.status='queued'
+      """,
+      [harness, host]
+    )
+    |> Enum.each(fn [key] -> DB.Txn.handoff(txn, Tightbeam.LaneManager, {:ensure_lane, key}) end)
+
+    :ok
+  end
+
+  def refresh_after_route_settlement_in_txn(txn, row) do
+    if route_parked_in_txn?(txn, {row.harness, row.preset, row.host}) do
+      DB.Txn.handoff(txn, Tightbeam.HarnessHealth.RecoveryScheduler, :refresh)
+    end
+
+    :ok
+  end
+
   @doc "Deliver SIGKILL to a parked process group."
   @spec park(DB.server(), row()) :: :ok | :already_resolved | {:error, term()}
   def park(db, row), do: park(db, row, :process_tree)
@@ -1927,7 +1949,9 @@ defmodule Tightbeam.HarnessProcess do
           [row.launch_id, state, now()]
         )
 
-        DB.Txn.changes(txn) == 1
+        resolved? = DB.Txn.changes(txn) == 1
+        if resolved?, do: refresh_after_route_settlement_in_txn(txn, row)
+        resolved?
       end)
 
     if resolved? do

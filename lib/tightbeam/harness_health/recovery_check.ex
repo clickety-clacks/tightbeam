@@ -54,7 +54,7 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
   )
   @warnings_columns ~w(holdId reason eventId createdAt)
   @error_limit 512
-  @route_fields ~w(harness host sharedAccount model accountId accountVersion)
+  @route_fields ~w(harness host sharedAccount model accountId accountVersion servingRevision)
   def ensure_schema(db) do
     case DB.transaction(db, fn txn ->
            Txn.exec(txn, @checks_ddl)
@@ -299,8 +299,11 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
           if account_id = route["accountId"] do
             Txn.q(
               txn,
-              "DELETE FROM account_recovery_due WHERE accountId=?1 AND requestedAt<=?2",
-              [account_id, started_at]
+              """
+              DELETE FROM account_recovery_due WHERE accountId=?1 AND requestedAt<=?2
+                AND EXISTS (SELECT 1 FROM provider_accounts WHERE id=?1 AND rowVersion=?3)
+              """,
+              [account_id, started_at, route["accountVersion"]]
             )
           end
 
@@ -450,8 +453,11 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
       Txn.q(
         txn,
         """
-        SELECT account.id,account.slot,account.rowVersion FROM provider_accounts account
+        SELECT account.id,account.slot,account.rowVersion,COALESCE(serving.revision,0)
+        FROM provider_accounts account
         LEFT JOIN account_recovery_due due ON due.accountId=account.id
+        LEFT JOIN account_serving serving
+          ON serving.harness=account.harness AND serving.host=account.host
         WHERE account.harness=?1 AND account.host=?2 AND account.enabled=1
           AND account.loginState='signed_in' AND account.kind='subscription'
           AND (?3=1 OR due.accountId IS NOT NULL OR NOT EXISTS (
@@ -464,14 +470,15 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
         """,
         [hold["harness"], hold["host"], if(operator_retry?, do: 1, else: 0)]
       )
-      |> Enum.map(fn [id, slot, version] ->
+      |> Enum.map(fn [id, slot, version, revision] ->
         %{
           "harness" => hold["harness"],
           "host" => hold["host"],
           "model" => primary["model"],
           "sharedAccount" => slot,
           "accountId" => id,
-          "accountVersion" => version
+          "accountVersion" => version,
+          "servingRevision" => revision
         }
       end)
     else
@@ -502,10 +509,13 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
              """
              SELECT account.id,account.slot FROM harness_health_recovery_checks check_row
              JOIN provider_accounts account ON account.id=json_extract(check_row.routeJson,'$.accountId')
+             LEFT JOIN account_serving serving
+               ON serving.harness=account.harness AND serving.host=account.host
              WHERE check_row.holdId=?1 AND check_row.cycleId=?2 AND check_row.outcome='succeeded'
                AND check_row.harness=?3 AND check_row.host=?4
                AND account.harness=?3 AND account.host=?4 AND account.slot=check_row.sharedAccount
                AND account.rowVersion=json_extract(check_row.routeJson,'$.accountVersion')
+               AND COALESCE(serving.revision,0)=json_extract(check_row.routeJson,'$.servingRevision')
                AND account.enabled=1 AND account.loginState='signed_in' AND account.kind='subscription'
                AND NOT EXISTS (
                  SELECT 1 FROM account_limits standing
