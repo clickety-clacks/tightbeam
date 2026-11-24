@@ -4809,7 +4809,7 @@ defmodule Tightbeam.Gateway do
                               identity_render_contract: current.identity_render_contract,
                               identity_guidance_digest: current.identity_guidance_digest
                           },
-                          turn.seq
+                          turn
                         ) do
                      {:ok, selected} ->
                        {:ok,
@@ -5687,8 +5687,8 @@ defmodule Tightbeam.Gateway do
   # A turn uses the selection named on the session once. A refused preference
   # belongs to its caller to investigate; the gateway never advances the role
   # list or picks another harness from a catalog.
-  defp configured_turn_session(config, db, adapter, generation, session, turn_seq) do
-    case harness_session(config, db, adapter, generation, session, turn_seq) do
+  defp configured_turn_session(config, db, adapter, generation, session, turn) do
+    case harness_session(config, db, adapter, generation, session, turn.seq, turn) do
       {:ok, sid} ->
         running =
           case Adapter.current_model_for_turn(adapter, sid) do
@@ -5751,7 +5751,15 @@ defmodule Tightbeam.Gateway do
       )
   end
 
-  defp harness_session(config, db, adapter, generation, session, turn_seq) do
+  defp harness_session(config, db, adapter, generation, session, turn_seq, route \\ %{}) do
+    slot = Map.get(route, :account_slot, "shared")
+    account_id = Map.get(route, :account_id)
+
+    previous_account =
+      account_id && Tightbeam.ProviderAccounts.pointer_account(db, session.session_key)
+
+    changed_account? = is_binary(previous_account) and previous_account != account_id
+
     cwd = Placement.holder_workdir(config, session)
     mcp_servers = mcp_servers_for_archetype(session.archetype)
     harness = Harness.parse!(session.harness).id()
@@ -5762,7 +5770,7 @@ defmodule Tightbeam.Gateway do
           revision = Identity.live_revision!(config.base_dir)
           snapshot = served_snapshot(config, session, harness, revision)
 
-          with_home_pin_lock(harness, session.host, fn ->
+          with_home_pin_lock(harness, session.host, slot, fn ->
             # Pin the shared home to THIS session's model, then session/new,
             # ATOMICALLY per adapter. The harness re-reads its projected home at
             # every session/new (observed live), so pinning the
@@ -5770,7 +5778,7 @@ defmodule Tightbeam.Gateway do
             # acceptance tracks selection, killing accepted-then-dead for spawn.
             # The lock keeps a concurrent session's pin from clobbering ours in
             # the window before the adapter reads the file.
-            pin_home_to_session_model(config, session, harness)
+            pin_home_to_session_model(config, session, harness, slot)
 
             with {:ok, sid} <-
                    new_harness_session(
@@ -5790,7 +5798,7 @@ defmodule Tightbeam.Gateway do
         pointer ->
           # The adapter PROCESS is the authority on residency: stamped
           # generations reset across boots and can spuriously match.
-          case Adapter.knows_session_for_turn?(adapter, pointer.harness_session_id) do
+          case account_residency(adapter, pointer.harness_session_id, changed_account?) do
             true ->
               case push_known_model_for_turn(adapter, pointer.harness_session_id, session.model) do
                 :ok -> {:ok, pointer.harness_session_id}
@@ -5802,14 +5810,14 @@ defmodule Tightbeam.Gateway do
 
               snapshot = served_snapshot(config, session, harness, revision)
 
-              with_home_pin_lock(harness, session.host, fn ->
+              with_home_pin_lock(harness, session.host, slot, fn ->
                 # Same atomic [pin -> provision] as the fresh-session branch;
                 # session/load also re-reads the projected home, so the resumed
                 # session's model is offered and accepted rather than dying on an
                 # org-default pin. Held across the load (and its new-session
                 # fallback) so no concurrent session re-pins the shared home mid
                 # provision.
-                pin_home_to_session_model(config, session, harness)
+                pin_home_to_session_model(config, session, harness, slot)
 
                 AdapterCoordinator.with_load_slot(
                   Tightbeam.AdapterCoordinator,
@@ -5855,6 +5863,9 @@ defmodule Tightbeam.Gateway do
                       {:error, {:codex_identity_projection_failed, _reason}} ->
                         loaded
 
+                      {:error, _lost} when changed_account? or slot != "shared" ->
+                        loaded
+
                       {:error, lost} ->
                         # Spec §pointer chain: reason "fallback" — the harness lost
                         # the session; start fresh, on the record, model context
@@ -5898,10 +5909,20 @@ defmodule Tightbeam.Gateway do
           end
       end
 
-    case enrich_adapter_unavailable(config, result, adapter_key(session), generation) do
+    key = if slot == "shared", do: adapter_key(session), else: {harness, slot, session.host}
+
+    case enrich_adapter_unavailable(config, result, key, generation) do
       {:ok, sid} ->
-        if is_integer(turn_seq), do: :ok = Ledger.stamp_adapter(db, turn_seq, generation)
-        {:ok, sid}
+        with :ok <-
+               Tightbeam.ProviderAccounts.record_pointer_account(
+                 db,
+                 session.session_key,
+                 sid,
+                 account_id
+               ) do
+          if is_integer(turn_seq), do: :ok = Ledger.stamp_adapter(db, turn_seq, generation)
+          {:ok, sid}
+        end
 
       error ->
         error
@@ -5919,12 +5940,25 @@ defmodule Tightbeam.Gateway do
   # byte-for-byte). A nil session model falls back to the org default, matching
   # adapter cold-boot. WHICH file the pin lands in and how the model is spelled
   # there stays the harness's business (Harness.reconcile_home/3).
-  defp pin_home_to_session_model(config, session, harness) do
+  defp account_residency(adapter, sid, changed_account?) do
+    case Adapter.knows_session_for_turn?(adapter, sid) do
+      true when changed_account? ->
+        case Adapter.close_session(adapter, sid) do
+          :ok -> false
+          {:error, _reason} = error -> error
+        end
+
+      residency ->
+        residency
+    end
+  end
+
+  defp pin_home_to_session_model(config, session, harness, slot \\ "shared") do
     deliver_opts = if config[:sh], do: [sh: config.sh], else: []
 
     Placement.deliver_home(
       config,
-      {harness, "shared", session.host},
+      {harness, slot, session.host},
       Keyword.put(deliver_opts, :model, session.model)
     )
   end
@@ -10767,8 +10801,11 @@ defmodule Tightbeam.Gateway do
   # by session_key and lanes are one-per-session, so they do NOT cover this
   # cross-session shared resource. Only the create/resume-after-loss branches
   # take this lock; the resident-turn common path holds no pin and never blocks.
-  defp with_home_pin_lock(harness, host, fun) do
-    :global.trans({{__MODULE__, :home_pin, harness, host}, self()}, fun)
+  defp with_home_pin_lock(harness, host, fun),
+    do: with_home_pin_lock(harness, host, "shared", fun)
+
+  defp with_home_pin_lock(harness, host, slot, fun) do
+    :global.trans({{__MODULE__, :home_pin, harness, host, slot}, self()}, fun)
   end
 
   defp at_session_turn_boundary(config, session_key, fun) do

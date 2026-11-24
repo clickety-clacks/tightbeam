@@ -126,6 +126,16 @@ defmodule Tightbeam.LedgerTest do
 
     assert %{"accountId" => ^first_id, "accountLabel" => "First"} = transcript
     assert Tightbeam.StateResources.item_shape_complete?("transcript messages", transcript)
+    Tightbeam.Org.append_pointer(db, "k1", "fixture-conversation", "created")
+
+    assert :ok =
+             ProviderAccounts.record_pointer_account(db, "k1", "fixture-conversation", first_id)
+
+    assert ProviderAccounts.pointer_account(db, "k1") == first_id
+
+    assert {:error, :account_pointer_changed} =
+             ProviderAccounts.record_pointer_account(db, "k1", "wrong-conversation", second_id)
+
     assert :ok = Ledger.finish(db, seq, "delivered", nil, owner_lease: turn.owner_lease)
 
     assert {:ok, {:ok, 3}} =

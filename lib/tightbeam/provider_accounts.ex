@@ -170,6 +170,59 @@ defmodule Tightbeam.ProviderAccounts do
     one(rows, &Map.new(Enum.zip(@serving_fields, &1)))
   end
 
+  @doc false
+  def ensure_pointer_schema(db) do
+    DB.execute(db, """
+    CREATE TABLE IF NOT EXISTS account_pointer_residency (
+      pointerId INTEGER PRIMARY KEY REFERENCES harness_pointers (id) ON DELETE CASCADE,
+      accountId TEXT NOT NULL REFERENCES provider_accounts (id)
+    )
+    """)
+  end
+
+  @doc false
+  def pointer_account(db, session_key) do
+    {:ok, rows} =
+      DB.query(
+        db,
+        """
+        SELECT resident.accountId FROM harness_pointers AS pointer
+        LEFT JOIN account_pointer_residency AS resident ON resident.pointerId = pointer.id
+        WHERE pointer.sessionKey = ?1 ORDER BY pointer.id DESC LIMIT 1
+        """,
+        [session_key]
+      )
+
+    one(rows, &hd/1)
+  end
+
+  @doc false
+  def record_pointer_account(_db, _session_key, _harness_session_id, nil), do: :ok
+
+  def record_pointer_account(db, session_key, harness_session_id, account_id) do
+    case DB.transaction(db, fn txn ->
+           case Tightbeam.Org.current_pointer_snapshot_in_txn(txn, session_key) do
+             %{id: pointer_id, harness_session_id: ^harness_session_id} ->
+               Txn.q(
+                 txn,
+                 """
+                 INSERT INTO account_pointer_residency (pointerId, accountId) VALUES (?1, ?2)
+                 ON CONFLICT(pointerId) DO UPDATE SET accountId=excluded.accountId
+                 """,
+                 [pointer_id, account_id]
+               )
+
+               :ok
+
+             _ ->
+               {:error, :account_pointer_changed}
+           end
+         end) do
+      {:ok, result} -> result
+      {:error, _} = error -> error
+    end
+  end
+
   @doc "Select an eligible account at an expected serving revision; zero means no selection row."
   def use_account(db, account_id, revision) when is_integer(revision) and revision >= 0 do
     DB.transaction(db, fn txn ->
