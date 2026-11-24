@@ -4956,6 +4956,15 @@ defmodule Tightbeam.Gateway do
             prewrite_evidence =
               Tightbeam.NoticeSubmission.prewrite_evidence(failed_stage, raw_reason)
 
+            typed_account_auth? =
+              Map.get(config, :provider_accounts_enabled, false) and
+                is_binary(turn[:account_id]) and
+                HarnessHealth.typed_account_auth_rejection?(raw_reason)
+
+            confirmed_account_auth? =
+              typed_account_auth? and failed_stage in [:checkout, :session] and
+                Tightbeam.Credentials.confirm_claimed_account_rejection?(config, turn)
+
             reason = turn_failure_reason(reason, classified_reason, active_session)
 
             role_model_choices =
@@ -5042,7 +5051,8 @@ defmodule Tightbeam.Gateway do
                 Tightbeam.NoticeSubmission.restore_in_txn(txn, turn, prewrite_evidence)
               end
 
-              unless HarnessHealth.pi_typed_turn_failure?(active_session, raw_reason) do
+              unless typed_account_auth? or
+                       HarnessHealth.pi_typed_turn_failure?(active_session, raw_reason) do
                 Tightbeam.Wakes.preserve_failed_intent_for_terminal_in_txn(txn, turn.seq)
               end
 
@@ -5052,7 +5062,8 @@ defmodule Tightbeam.Gateway do
                 turn,
                 failed_stage,
                 ErrorDiagnostic.diagnosed(raw_reason, diagnostic),
-                provider_accounts_enabled: Map.get(config, :provider_accounts_enabled, false)
+                provider_accounts_enabled: Map.get(config, :provider_accounts_enabled, false),
+                confirmed_account_auth: confirmed_account_auth?
               )
             end
 

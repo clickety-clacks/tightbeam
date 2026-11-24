@@ -100,6 +100,38 @@ defmodule Tightbeam.Credentials do
     account_liveness(config, account) == {:dead, {:http_status, 401}}
   end
 
+  def confirm_claimed_account_rejection?(config, %{
+        account_id: id,
+        account_signed_in_at: signed_in_at,
+        account_slot: slot
+      }) do
+    case Tightbeam.ProviderAccounts.get(Map.get(config, :db, Tightbeam.DB), id) do
+      %{
+        "signedInAt" => ^signed_in_at,
+        "slot" => ^slot,
+        "kind" => "subscription",
+        "loginState" => "signed_in"
+      } = account ->
+        account_login_rejected?(config, account)
+
+      %{
+        "signedInAt" => ^signed_in_at,
+        "slot" => ^slot,
+        "kind" => "subscription",
+        "loginState" => "needs_sign_in",
+        "loginReason" => "rejected_by_provider"
+      } ->
+        # A terminal adapter event may already have confirmed this same epoch.
+        # The terminal transaction still requires the durable login failure.
+        true
+
+      _ ->
+        false
+    end
+  end
+
+  def confirm_claimed_account_rejection?(_config, _turn), do: false
+
   defp account_liveness(config, %{"harness" => harness, "kind" => kind} = account) do
     with {:ok, %{target: target, home: home}} <- account_target(config, account) do
       module = Harness.parse!(harness)

@@ -580,6 +580,22 @@ defmodule Tightbeam.ProviderAccounts do
     end)
   end
 
+  def confirmed_login_failure_in_txn(txn, id, signed_in_at) do
+    case Txn.q(
+           txn,
+           """
+           SELECT failure.failureId FROM account_login_failures failure
+           JOIN provider_accounts account ON account.id=failure.accountId
+           WHERE account.id=?1 AND account.signedInAt IS ?2 AND failure.signedInAt IS ?2
+             AND account.loginState='needs_sign_in' AND account.loginReason='rejected_by_provider'
+           """,
+           [id, signed_in_at]
+         ) do
+      [[failure_id]] -> failure_id
+      [] -> nil
+    end
+  end
+
   defp reserve_onboarding_account(db, host, provider, harness, label) do
     id = "acct_" <> Id.uuid4()
     now = System.system_time(:millisecond)

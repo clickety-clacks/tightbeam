@@ -638,6 +638,152 @@ defmodule Tightbeam.AccountSelectionTest do
     end
   end
 
+  test "only confirmed pre-inference failures replay the exact source after an account switch", %{
+    db: db
+  } do
+    first = account(db, "First")
+    other = account(db, "Other")
+    assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first, 0)
+    :ok = Org.put_setting(db, AccountSelection.setting_key("codex"), "on")
+
+    for {key, stage, confirmed?} <- [
+          {"unconfirmed", :session, false},
+          {"after-prompt", :prompt, true}
+        ] do
+      {_seq, _message} = enqueue_turn(db, key)
+      {:ok, turn} = Ledger.claim_next(db, key, "fixture-lane", true)
+      fail_auth_turn(db, key, turn, stage, confirmed?)
+    end
+
+    assert %{"accountId" => ^first} = ProviderAccounts.serving(db, "codex", "fixture-host")
+    assert {:ok, [[0]]} = DB.query(db, "SELECT COUNT(*) FROM health_redelivery_attempts")
+
+    missed =
+      for key <- ["first-auth", "late-auth"] do
+        {_, message} = enqueue_turn(db, key)
+        {:ok, turn} = Ledger.claim_next(db, key, "fixture-lane", true)
+        assert turn.account_signed_in_at == ProviderAccounts.get(db, first)["signedInAt"]
+        {key, turn, message}
+      end
+
+    Enum.each(missed, fn {key, turn, _message} ->
+      fail_auth_turn(db, key, turn, :session, true)
+    end)
+
+    assert_no_fence(db)
+
+    assert %{"accountId" => ^other, "revision" => 2} =
+             ProviderAccounts.serving(db, "codex", "fixture-host")
+
+    assert {:ok, [[1]]} = DB.query(db, "SELECT COUNT(*) FROM account_login_failures")
+
+    for {key, turn, message} <- missed do
+      assert {:ok, 0} = DB.transaction(db, &Wakes.redeliver_account_switch_in_txn(&1, turn.seq))
+
+      assert {:ok, %{account_id: ^other, message_id: ^message}} =
+               Ledger.claim_next(db, key, "fixture-lane", true)
+    end
+  end
+
+  test "a callback before terminal commit leaves the exact confirmed source eligible for replay",
+       %{
+         db: db
+       } do
+    first = account(db, "First")
+    other = account(db, "Other")
+    assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first, 0)
+    :ok = Org.put_setting(db, AccountSelection.setting_key("codex"), "on")
+    {_seq, message} = enqueue_turn(db, "callback")
+    {:ok, turn} = Ledger.claim_next(db, "callback", "fixture-lane", true)
+
+    assert :switched =
+             HarnessHealth.confirm_account_login_unusable(db, first, turn.account_signed_in_at)
+
+    assert {:ok, [[0]]} = DB.query(db, "SELECT COUNT(*) FROM health_redelivery_attempts")
+    fail_auth_turn(db, "callback", turn, :checkout, true)
+
+    assert {:ok, %{account_id: ^other, message_id: ^message}} =
+             Ledger.claim_next(db, "callback", "fixture-lane", true)
+  end
+
+  test "a confirmed result from an older claim cannot invalidate or replay after sign-in", %{
+    db: db
+  } do
+    first = account(db, "First")
+    _other = account(db, "Other")
+    assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first, 0)
+    :ok = Org.put_setting(db, AccountSelection.setting_key("codex"), "on")
+    {_seq, _message} = enqueue_turn(db, "new-sign-in")
+    {:ok, turn} = Ledger.claim_next(db, "new-sign-in", "fixture-lane", true)
+
+    assert {:ok, :ok} =
+             ProviderAccounts.mark_signed_in(db, first, %{"identityReason" => "not_checked"})
+
+    fail_auth_turn(db, "new-sign-in", turn, :session, true)
+    assert %{"loginState" => "signed_in"} = ProviderAccounts.get(db, first)
+    assert {:ok, [[0]]} = DB.query(db, "SELECT COUNT(*) FROM health_redelivery_attempts")
+    assert {:ok, [[0]]} = DB.query(db, "SELECT COUNT(*) FROM account_login_failures")
+  end
+
+  test "an account probe releases an auth incident and its confirmed pre-inference source", %{
+    db: db
+  } do
+    ensure_main_session(db, "fixture")
+    first = account(db, "First")
+    assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first, 0)
+    :ok = Org.put_setting(db, AccountSelection.setting_key("codex"), "on")
+    {_seq, message} = enqueue_turn(db, "fenced-auth")
+    {:ok, turn} = Ledger.claim_next(db, "fenced-auth", "fixture-lane", true)
+    fail_auth_turn(db, "fenced-auth", turn, :session, true)
+
+    assert {:ok, [["auth-dead", "open"]]} =
+             DB.query(db, "SELECT failureClass,state FROM harness_health_incidents")
+
+    replacement = account(db, "Replacement")
+
+    assert {:ok, [probe]} =
+             DB.transaction(
+               db,
+               &FenceProbe.claim_due_in_txn(&1, System.system_time(:millisecond))
+             )
+
+    assert probe.route["accountId"] == replacement
+
+    assert {:ok, {:released, correlation}} =
+             DB.transaction(
+               db,
+               &FenceProbe.finish_in_txn(&1, probe, :succeeded, System.system_time(:millisecond))
+             )
+
+    assert :ok = Wakes.redeliver_cycle_release(db, correlation, "codex", "fixture-host")
+
+    assert {:ok, %{account_id: ^replacement, message_id: ^message}} =
+             Ledger.claim_next(db, "fenced-auth", "fixture-lane", true)
+
+    assert %{"loginState" => "needs_sign_in"} = ProviderAccounts.get(db, first)
+  end
+
+  defp fail_auth_turn(db, key, turn, stage, confirmed?) do
+    session = Org.get(db, key)
+
+    assert {:ok, _publication} =
+             DB.transaction(db, fn txn ->
+               assert Ledger.finish_in_txn(txn, turn.seq, "failed", "authorization rejected",
+                        owner_lease: turn.owner_lease
+                      )
+
+               HarnessHealth.observe_turn_failure_in_txn(
+                 txn,
+                 session,
+                 Map.put(turn, :session_key, key),
+                 stage,
+                 %{"status" => 401},
+                 provider_accounts_enabled: true,
+                 confirmed_account_auth: confirmed?
+               )
+             end)
+  end
+
   defp deliver_turn(db, session_key, claimed, started_at) do
     session = Org.get(db, session_key)
     turn = Map.put(claimed, :session_key, session_key)

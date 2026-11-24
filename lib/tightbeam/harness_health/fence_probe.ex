@@ -1,7 +1,7 @@
 defmodule Tightbeam.HarnessHealth.FenceProbe do
   @moduledoc false
 
-  alias Tightbeam.{AccountSelection, DB, EventLog, Harness, HarnessProcess, Id}
+  alias Tightbeam.{AccountSelection, DB, EventLog, Harness, HarnessProcess, Id, Wakes}
   alias Tightbeam.DB.Txn
   alias Tightbeam.Harness.RecoveryProbe
   alias Tightbeam.HarnessHealth.{RecoverySchedule, RecoveryScheduler}
@@ -110,13 +110,21 @@ defmodule Tightbeam.HarnessHealth.FenceProbe do
         &finish_in_txn(&1, check, outcome, System.system_time(:millisecond))
       )
 
-    if result == :released do
+    if result == :released or match?({:released, _}, result) do
       route = check.route
 
       Tightbeam.AdapterCoordinator.release_recovered_circuit(
         Tightbeam.AdapterCoordinator,
         {Harness.parse!(route["harness"]).id(), route["sharedAccount"], route["host"]}
       )
+
+      case result do
+        {:released, correlation} ->
+          Wakes.redeliver_cycle_release(db, correlation, route["harness"], route["host"])
+
+        :released ->
+          :ok
+      end
     end
 
     RecoveryScheduler.refresh()
@@ -149,7 +157,7 @@ defmodule Tightbeam.HarnessHealth.FenceProbe do
       if accepted? do
         :ok = AccountSelection.accept_recovery_in_txn(txn, account_id, harness, host, now)
 
-        :ok =
+        correlation =
           Tightbeam.HarnessHealth.resolve_account_auth_probe_in_txn(
             txn,
             harness,
@@ -160,7 +168,7 @@ defmodule Tightbeam.HarnessHealth.FenceProbe do
 
         :ok = HarnessProcess.complete_proven_park_in_txn(txn, key)
         :ok = HarnessProcess.resume_queued_in_txn(txn, harness, host)
-        :released
+        if correlation, do: {:released, correlation}, else: :released
       else
         :held
       end

@@ -133,6 +133,22 @@ defmodule Tightbeam.AccountSelection do
     txn |> ranked_accounts(harness, host, current_account, now) |> List.first()
   end
 
+  def usable_successor_serving_in_txn?(txn, harness, host, failed_id, now) do
+    key = {Harness.parse!(harness).id(), "shared", host}
+
+    if switching_enabled_in_txn?(txn, harness) and not HarnessProcess.parked_in_txn?(txn, key) do
+      case Txn.q(txn, "SELECT accountId FROM account_serving WHERE harness=?1 AND host=?2", [
+             harness,
+             host
+           ]) do
+        [[serving]] -> serving in ranked_accounts(txn, harness, host, failed_id, now)
+        [] -> false
+      end
+    else
+      false
+    end
+  end
+
   def login_unusable_in_txn(txn, %{id: id, harness: harness, host: host}, now) do
     case Txn.q(
            txn,

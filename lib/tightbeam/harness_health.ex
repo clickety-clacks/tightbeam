@@ -1086,17 +1086,74 @@ defmodule Tightbeam.HarnessHealth do
 
   defp typed_redelivery_failure_class(_reason), do: nil
 
+  def typed_account_auth_rejection?({:http_status, 401}), do: true
+
+  def typed_account_auth_rejection?({:session_prepare_failed, reason, _session, _cleanup}),
+    do: typed_account_auth_rejection?(ErrorDiagnostic.classified(reason))
+
+  def typed_account_auth_rejection?(reason) when is_map(reason) do
+    Enum.any?(
+      [:status, :status_code, :statusCode, "status", "status_code", "statusCode"],
+      fn key ->
+        Map.get(reason, key) == 401
+      end
+    )
+  end
+
+  def typed_account_auth_rejection?(_reason), do: false
+
   @doc "Record classified turn-failure evidence inside the turn's terminal transaction."
   @spec observe_turn_failure_in_txn(Txn.t(), map(), map(), term(), term()) ::
           nil | (-> :ok)
   def observe_turn_failure_in_txn(%Txn{} = txn, session, turn, failed_stage, reason, opts \\ []) do
     diagnostic = ErrorDiagnostic.of(reason)
     reason = ErrorDiagnostic.classified(reason)
-    pre_request_refusal? = pre_request_model_selection_refusal?(failed_stage, reason, diagnostic)
+    failure_class = classify_turn_failure(reason)
+    typed_auth? = typed_account_auth_rejection?(reason)
+
+    account_auth? =
+      Keyword.get(opts, :provider_accounts_enabled, false) and is_binary(turn[:account_id]) and
+        (typed_auth? or failure_class == "auth-dead")
+
+    cond do
+      account_auth? and typed_auth? and failed_stage in [:checkout, :session] and
+          Keyword.get(opts, :confirmed_account_auth, false) ->
+        observe_confirmed_account_auth_in_txn(txn, session, turn)
+
+      account_auth? ->
+        nil
+
+      true ->
+        pre_request_refusal? =
+          pre_request_model_selection_refusal?(failed_stage, reason, diagnostic)
+
+        observe_unconfirmed_turn_failure_in_txn(
+          txn,
+          session,
+          turn,
+          failed_stage,
+          reason,
+          failure_class,
+          pre_request_refusal?,
+          opts
+        )
+    end
+  end
+
+  defp observe_unconfirmed_turn_failure_in_txn(
+         txn,
+         session,
+         turn,
+         failed_stage,
+         reason,
+         failure_class,
+         pre_request_refusal?,
+         opts
+       ) do
     pi_typed_failure? = pi_typed_turn_failure?(session, reason)
     observed_at = System.system_time(:millisecond)
 
-    case classify_turn_failure(reason) do
+    case failure_class do
       nil ->
         # The terminal failure path has no assistant output. Preserve a
         # message-bearing unclassified failure so the next successful turn on
@@ -1226,6 +1283,89 @@ defmodule Tightbeam.HarnessHealth do
 
   def pi_typed_turn_failure?(_session, _reason), do: false
 
+  defp observe_confirmed_account_auth_in_txn(
+         txn,
+         session,
+         %{account_id: account_id, account_signed_in_at: signed_in_at} = turn
+       ) do
+    failed_before_dispatch? =
+      Txn.q(
+        txn,
+        """
+        SELECT 1 FROM turns WHERE seq=?1 AND accountId=?2 AND status='failed'
+          AND NOT EXISTS (
+            SELECT 1 FROM turn_lifecycle_events WHERE turnSeq=?1 AND kind='prompt_dispatched'
+          )
+        """,
+        [turn.seq, account_id]
+      ) == [[1]]
+
+    if failed_before_dispatch? do
+      {_decision, publication} = account_login_unusable_in_txn(txn, account_id, signed_in_at)
+
+      if fact =
+           Tightbeam.ProviderAccounts.confirmed_login_failure_in_txn(
+             txn,
+             account_id,
+             signed_in_at
+           ) do
+        retain_confirmed_auth_source_in_txn(txn, session, turn, fact)
+      end
+
+      publication
+    end
+  end
+
+  defp observe_confirmed_account_auth_in_txn(_txn, _session, _turn), do: nil
+
+  defp retain_confirmed_auth_source_in_txn(txn, session, turn, fact) do
+    harness = to_string(session.harness)
+    host = session.host
+    now = System.system_time(:millisecond)
+
+    # Quota and login failures use the same redelivery pass and claim.
+    Txn.q(
+      txn,
+      "INSERT OR IGNORE INTO account_turn_limit_attempts (failedTurnSeq,standingId) VALUES (?1,?2)",
+      [turn.seq, fact]
+    )
+
+    cond do
+      Tightbeam.AccountSelection.usable_successor_serving_in_txn?(
+        txn,
+        harness,
+        host,
+        turn.account_id,
+        now
+      ) ->
+        record_confirmed_auth_source_in_txn(txn, turn.seq)
+        Wakes.redeliver_account_switch_in_txn(txn, turn.seq)
+
+      account_auth_incident?(txn, harness, host) ->
+        record_confirmed_auth_source_in_txn(txn, turn.seq)
+
+        observe_in_txn(txn, %{
+          correlation_id: "harness-turn:#{turn.seq}:auth-dead",
+          harness: harness,
+          host: host,
+          failure_class: "auth-dead",
+          evidence_kind: "terminal-failure",
+          session_key: turn.session_key,
+          assignment_id: nil,
+          observed_at: now,
+          cause: "provider rejected the claimed account before inference",
+          principal: turn.origin || "process:tightbeam"
+        })
+
+      true ->
+        :ok
+    end
+  end
+
+  defp record_confirmed_auth_source_in_txn(txn, seq) do
+    Wakes.record_health_redelivery_source_in_txn(txn, seq, "auth-dead")
+    Wakes.rearm_account_redelivery_in_txn(txn, seq, "auth-dead")
+  end
 
   defp account_exhaustion_decision(
          txn,
@@ -1569,22 +1709,25 @@ defmodule Tightbeam.HarnessHealth do
 
   def resolve_account_auth_probe_in_txn(txn, harness, host, probe_token, now) do
     if account_auth_incident?(txn, harness, host) do
-      do_resolve_open(txn, %{
-        correlation_id: "account-auth-probe:#{probe_token}",
-        harness: harness,
-        host: host,
-        failure_class: "auth-dead",
-        evidence_kind: "normal-turn-success",
-        session_key: nil,
-        assignment_id: nil,
-        observed_at: now,
-        cause: "account probe succeeded",
-        principal: "process:tightbeam/harness-health-recovery",
-        cycle_release: false
-      })
-    end
+      correlation = "account-auth-probe:#{probe_token}"
 
-    :ok
+      case do_resolve_open(txn, %{
+             correlation_id: correlation,
+             harness: harness,
+             host: host,
+             failure_class: "auth-dead",
+             evidence_kind: "normal-turn-success",
+             session_key: nil,
+             assignment_id: nil,
+             observed_at: now,
+             cause: "account probe succeeded",
+             principal: "process:tightbeam/harness-health-recovery",
+             cycle_release: true
+           }) do
+        {:resolved, _incident} -> correlation
+        _ -> nil
+      end
+    end
   end
 
   defp account_auth_incident?(txn, harness, host) do

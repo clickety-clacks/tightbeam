@@ -3663,6 +3663,17 @@ defmodule Tightbeam.Wakes do
         AND observed.messageId IS NOT NULL
         AND a.failureClass=?2
         AND (
+          ?2!='auth-dead' OR NOT EXISTS (
+            SELECT 1 FROM harness_health_observations scope
+            JOIN account_login_failures failure ON failure.failureId=scope.correlationId
+            WHERE scope.incidentId=?1
+          ) OR EXISTS (
+            SELECT 1 FROM account_turn_limit_attempts attempt
+            JOIN account_login_failures failure ON failure.failureId=attempt.standingId
+            WHERE attempt.failedTurnSeq=observed.seq AND a.sourceTurnSeq=observed.seq
+          )
+        )
+        AND (
           a.redeliveryTurnSeq IS NULL OR
           (?3=1 AND a.redeliveryTurnSeq=observed.seq)
         )
