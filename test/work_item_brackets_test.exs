@@ -1781,7 +1781,9 @@ defmodule Tightbeam.WorkItemBracketsTest do
           wait
         end
 
-      {:ok, card} = disp_assign(ctx, {:user, "flynn"}, "former-holder", "Work in progress", item.id)
+      {:ok, card} =
+        disp_assign(ctx, {:user, "flynn"}, "former-holder", "Work in progress", item.id)
+
       update(ctx, item.id, %{delivery_owner_session_key: "new-owner"})
       assert slate_wake_id(ctx.db, item.id) == nil
 
@@ -1826,6 +1828,7 @@ defmodule Tightbeam.WorkItemBracketsTest do
         assert get(ctx, item.id).wait.active
         assert slate_wake_id(ctx.db, item.id) == nil
         complete(ctx, "holder", resolver.id)
+
         assert %{session_key: "new-owner", recognition_path: "success"} =
                  Wakes.get(ctx.db, wait.wakeId)
 
