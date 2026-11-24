@@ -40,6 +40,11 @@ defmodule Tightbeam.WorkItems do
       do: "typed routing-bracket cancellation refused for #{wake_id}"
   end
 
+  defmodule HandoffCardRequired do
+    @moduledoc false
+    defexception [:message]
+  end
+
   @ddl """
   CREATE TABLE IF NOT EXISTS work_items (
     id TEXT PRIMARY KEY,
@@ -305,7 +310,10 @@ defmodule Tightbeam.WorkItems do
 
             {:ok, item, created?, changed?, routing_wake} ->
               {card_state, card_id} =
-                Tightbeam.Assignments.ensure_delivery_owner_card_in_txn(txn, item, call)
+                case Tightbeam.Assignments.ensure_delivery_owner_card_in_txn(txn, item, call) do
+                  {:error, message} -> raise HandoffCardRequired, message: message
+                  result -> result
+                end
 
               if changed? do
                 observe_coverage_in_txn(txn, item.id, %{
@@ -363,6 +371,13 @@ defmodule Tightbeam.WorkItems do
           }
       end
     end
+  rescue
+    error in HandoffCardRequired ->
+      error(
+        "handoff_assignment_required",
+        Exception.message(error) <>
+          "; supply --assignment with an open card on this item held by the new delivery owner"
+      )
   end
 
   defp handoff_refusal(%{code: "unknown_work_item"} = error), do: error
@@ -492,6 +507,7 @@ defmodule Tightbeam.WorkItems do
          :ok <- valid_handoff_reference(params, mode),
          :ok <- valid_handoff_owner_reference(params[:delivery_owner_session_key]),
          :ok <- valid_handoff_brief(params[:brief]),
+         :ok <- valid_handoff_assignment(params, mode),
          :ok <- valid_handoff_item_fields(params, mode) do
       {:ok, mode}
     else
@@ -532,6 +548,15 @@ defmodule Tightbeam.WorkItems do
 
   defp valid_handoff_brief(_brief),
     do: error("invalid_handoff_brief", "brief must be valid non-blank UTF-8 text")
+
+  defp valid_handoff_assignment(params, _mode) when not is_map_key(params, :assignment_id),
+    do: :ok
+
+  defp valid_handoff_assignment(%{assignment_id: id}, :existing) when is_binary(id) and id != "",
+    do: :ok
+
+  defp valid_handoff_assignment(_params, _mode),
+    do: error("invalid_handoff", "--assignment requires an existing work item and assignment ID")
 
   defp valid_handoff_item_fields(params, :existing) do
     creation_fields = [:spec_ref_name, :spec_ref_sha256, :is_bug, :priority]
@@ -1087,6 +1112,15 @@ defmodule Tightbeam.WorkItems do
       if source.kind in ["attest", "revocation"], do: "assignment_closed", else: "coverage_changed"
 
     observe_item(txn, work_item_id, operation, source)
+
+    if operation == "coverage_changed" do
+      Tightbeam.WorkItemWaits.readdress_item_in_txn(txn, work_item_id, %{
+        "receiver" => source[:receiver],
+        "old_session" => source[:old_session],
+        "retiring_session" => source[:retiring_session]
+      })
+    end
+
     :ok
   end
 

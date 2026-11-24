@@ -1451,6 +1451,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             work_item_id,
             title,
             delivery_owner,
+            assignment_id,
             brief,
         } => {
             let mut params = Vec::new();
@@ -1464,6 +1465,9 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
                 params.push(string_field("title", value));
             }
             params.push(string_field("deliveryOwnerSessionKey", delivery_owner));
+            if let Some(value) = assignment_id {
+                params.push(string_field("assignmentId", value));
+            }
             params.push(string_field("brief", brief));
             Ok(request(identity, "work-item-handoff", vec![], params))
         }

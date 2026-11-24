@@ -59,8 +59,10 @@ A coordinator can join later:
 tightbeam work-item-handoff --work-item "$WI" --delivery-owner "$COORD" --brief "Coordinate remaining work from the recorded results"
 ```
 
-This changes delivery ownership, not worker custody. If no event producer
-exists, a bounded external check can use
+An open item gets a coordination card for the new delivery owner unless that
+owner already holds an open card on the item. Use `--assignment <id>` to name
+that existing card explicitly. The handoff keeps existing worker assignments
+with their holders. If no event producer exists, a bounded external check can use
 `tightbeam wake --session "$SELF" --after 3h --prompt "Read external build status"`.
 
 ### Manage communications

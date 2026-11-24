@@ -499,13 +499,19 @@ defmodule Tightbeam.RowReactions.Plan do
 
   defp coverage_notice(value, _plan, _event, _facts), do: value
 
-  defp coverage_notice_details(%{"sourceAfter" => %{"id" => id, "outcome" => outcome} = card}) do
+  defp coverage_notice_details(%{"sourceAfter" => %{"id" => id, "outcome" => outcome} = card} = event) do
     actor =
       Enum.find_value(~w(Session User Process), fn kind ->
         if id = card["closedBy" <> kind], do: "#{String.downcase(kind)}:#{id}"
       end)
 
-    "Assignment #{id} was #{outcome} by #{actor || "an unrecorded principal"}. "
+    by =
+      case event["principal"] do
+        %{"kind" => kind, "id" => principal} -> "#{kind}:#{principal}"
+        _ -> "an unrecorded principal"
+      end
+
+    "Assignment #{id} was #{outcome} by #{actor || by}. "
   end
 
   defp coverage_notice_details(%{"principal" => %{"kind" => kind, "id" => id}}),

@@ -2487,6 +2487,21 @@ defmodule Tightbeam.Assignments do
   end
 
   @doc false
+  def ensure_delivery_owner_card_in_txn(
+        txn,
+        item,
+        %{params: %{assignment_id: assignment_id}}
+      ) do
+    case Txn.q(
+           txn,
+           "SELECT id FROM assignments WHERE id=?1 AND workItemId=?2 AND holderKey=?3 AND state='open'",
+           [assignment_id, item.id, item.deliveryOwnerSessionKey]
+         ) do
+      [[id]] -> {:existing, id}
+      [] -> {:error, "the named assignment must be open on this item and held by the new owner"}
+    end
+  end
+
   def ensure_delivery_owner_card_in_txn(txn, %{state: "open"} = item, handoff) do
     owner = item.deliveryOwnerSessionKey
 
@@ -2519,6 +2534,7 @@ defmodule Tightbeam.Assignments do
 
         case create_assignment(txn, call, nil, nil, [], "assign") do
           %{id: id} = assignment ->
+            Tightbeam.WorkItemWaits.inherit_for_handoff_in_txn(txn, item.id, id)
             accept_assignment_in_txn({:created, assignment, nil, []}, txn, call)
 
             Tightbeam.Firehose.Publisher.committed_in_txn(
@@ -2531,7 +2547,7 @@ defmodule Tightbeam.Assignments do
             {:created, id}
 
           %{code: _} = error ->
-            raise "delivery-owner handoff card was refused: #{inspect(error)}"
+            {:error, error.message}
         end
     end
   end

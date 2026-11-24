@@ -5641,7 +5641,7 @@ defmodule Tightbeam.Wakes do
            SELECT 1
            FROM work_items wi
            JOIN wakes w ON w.wakeId=wi.routingWakeId OR w.wakeId=wi.slateWakeId
-           WHERE wi.id=?1 AND w.state='pending'
+           WHERE wi.id=?1 AND w.state='pending' LIMIT 1
            """,
            [id]
          ) do

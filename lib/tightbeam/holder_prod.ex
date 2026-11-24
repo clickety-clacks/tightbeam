@@ -197,6 +197,7 @@ defmodule Tightbeam.HolderProd do
     SELECT a.id, a.holderKey, a.workItemId, s.ownerUserId, s.harness, s.host,
            MAX(a.openedAt, COALESCE(c.changedAt, 0)) AS custodySince,
            MAX(a.openedAt, COALESCE(c.changedAt, 0),
+             COALESCE(iw.releasedAt, 0),
              COALESCE((SELECT MAX(r.ts) FROM assignment_reopenings r WHERE r.assignmentId=a.id), 0),
              COALESCE((SELECT MAX(p.ts) FROM attests p
                        WHERE p.assignmentId=a.id AND p.bySession=a.holderKey), 0),
@@ -208,7 +209,10 @@ defmodule Tightbeam.HolderProd do
     FROM assignments a
     JOIN sessions s ON s.sessionKey=a.holderKey AND s.state='active'
     LEFT JOIN assignment_holder_prod_custody c ON c.assignmentId=a.id
-    WHERE a.state='open' /* assignment_filter */
+    LEFT JOIN work_item_wait_handoff_cards hc ON hc.assignmentId=a.id AND ?5=1
+    LEFT JOIN work_item_waits iw ON iw.workItemId=hc.workItemId
+    WHERE a.state='open' AND (iw.wakeId IS NULL OR iw.releasedAt IS NOT NULL)
+      /* assignment_filter */
   ), own_starts AS MATERIALIZED (
     SELECT a.*,
            COALESCE((SELECT w.createdAt FROM wakes w INDEXED BY holder_prod_own_wake
@@ -586,7 +590,7 @@ defmodule Tightbeam.HolderProd do
     query = if is_nil(assignment_id), do: @candidates, else: @single_candidate
 
     txn
-    |> Txn.q(query, [assignment_id, @marker, at, if(report_only, do: 1, else: 0)])
+    |> Txn.q(query, [assignment_id, @marker, at, if(report_only, do: 1, else: 0), if(Tightbeam.WorkItemWaits.enabled?(), do: 1, else: 0)])
     |> Enum.map(fn [
                      id,
                      holder,
