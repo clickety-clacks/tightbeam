@@ -1592,6 +1592,16 @@ defmodule Tightbeam.Ledger do
     opts = Map.new(opts)
     detail = %{v: 1, status: terminal}
 
+    if opts[:provider_accounts_enabled] == true or
+         (terminal == "failed_unknown" and Tightbeam.RateLimitReset.account_trials_available?(txn)) do
+      Tightbeam.RateLimitReset.finish_account_trial_in_txn(
+        txn,
+        seq,
+        terminal == "delivered",
+        System.system_time(:millisecond)
+      )
+    end
+
     detail =
       case Map.get(opts, :prewrite_evidence) do
         nil -> detail

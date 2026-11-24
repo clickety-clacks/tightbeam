@@ -220,6 +220,7 @@ defmodule Tightbeam.HarnessProcess.Recovery do
       """
       DELETE FROM harness_park_fences WHERE adapterKey=?1 AND generation=?2
         AND NOT EXISTS (SELECT 1 FROM harness_processes WHERE adapterKey=?1 AND resolvedAt IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM account_route_parks WHERE adapterKey=?1)
         #{incident_guard}
       """,
       [adapter_key, generation]

@@ -443,6 +443,13 @@ defmodule Tightbeam.RateLimitReleaseTest do
              Ledger.claim_next(db, "k1", "lane", true)
 
     assert :held = Ledger.claim_next(db, "k2", "lane", true)
+
+    assert [^first] = Ledger.recover_running(db)
+    assert HarnessProcess.parked?(db, @key)
+    assert HarnessProcess.route_parked?(db, @key)
+    assert :held = Ledger.claim_next(db, "k2", "lane", true)
+    assert {:ok, [[0]]} = DB.query(db, "SELECT COUNT(*) FROM account_reset_trials")
+    assert {:ok, [[^selected]]} = DB.query(db, "SELECT accountId FROM account_recovery_due")
   end
 
   test "a stated reset leaves the fence up while another slot has an unsettled launch", %{db: db} do
@@ -463,6 +470,14 @@ defmodule Tightbeam.RateLimitReleaseTest do
     assert HarnessProcess.parked?(db, @key)
     assert [%{"clearedAt" => nil}] = ProviderAccounts.limits(db, selected)
     assert {:ok, [[^selected]]} = DB.query(db, "SELECT accountId FROM account_recovery_due")
+
+    assert {:ok, :ok} = DB.transaction(db, &HarnessProcess.begin_route_park_in_txn(&1, @key))
+    assert {:ok, :ok} = DB.transaction(db, &HarnessProcess.complete_proven_park_in_txn(&1, @key))
+    assert :ok = HarnessProcess.complete_park(db, @key)
+    assert HarnessProcess.route_parked?(db, @key)
+
+    assert {:ok, [["claude:shared@testhost"]]} =
+             DB.query(db, "SELECT adapterKey FROM harness_park_fences")
   end
 
   defp account(db, label) do

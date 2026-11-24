@@ -59,6 +59,12 @@ defmodule Tightbeam.HarnessProcess do
   );
   """
 
+  @route_park_ddl """
+  CREATE TABLE IF NOT EXISTS account_route_parks (
+    adapterKey TEXT PRIMARY KEY REFERENCES harness_park_fences(adapterKey) ON DELETE CASCADE
+  );
+  """
+
   @type row :: %{
           launch_id: String.t(),
           adapter_key: String.t(),
@@ -102,6 +108,8 @@ defmodule Tightbeam.HarnessProcess do
     end
   end
 
+  def ensure_route_park_schema(db), do: DB.execute(db, @route_park_ddl)
+
   defp ensure_schema_in_txn(txn, version) do
     ddl =
       if version == :current,
@@ -118,6 +126,7 @@ defmodule Tightbeam.HarnessProcess do
         else: @ddl
 
     DB.Txn.exec(txn, ddl)
+    if version == :current, do: DB.Txn.exec(txn, @route_park_ddl)
 
     DB.Txn.exec(
       txn,
@@ -176,10 +185,17 @@ defmodule Tightbeam.HarnessProcess do
                        AND state IN ('launching','running','park_requested','kill_failed')
                        AND resolvedAt IS NULL
                     UNION ALL
-                    SELECT 1 FROM harness_park_fences WHERE adapterKey IN (?1, ?2)
+                    SELECT 1 FROM harness_park_fences
+                    WHERE adapterKey=?1 OR (adapterKey=?2 AND (?3=1 OR EXISTS (
+                      SELECT 1 FROM account_route_parks WHERE adapterKey=?2
+                    )))
                     LIMIT 1
                     """,
-                    [key_name(key), if(writer_lock, do: key_name({harness, "shared", host}))]
+                    [
+                      key_name(key),
+                      key_name({harness, "shared", host}),
+                      if(writer_lock, do: 1, else: 0)
+                    ]
                   ) do
                [] ->
                  [[launch_sequence]] =
@@ -321,7 +337,7 @@ defmodule Tightbeam.HarnessProcess do
     at = now()
     adapter_key = key_name(key)
 
-    ensure_fence_in_txn(txn, adapter_key, at)
+    ensure_process_fence_in_txn(txn, key, at)
 
     case latest_unresolved_in_txn(txn, adapter_key) do
       nil ->
@@ -340,6 +356,59 @@ defmodule Tightbeam.HarnessProcess do
 
         %{row | state: "park_requested", park_requested_at: row.park_requested_at || at}
     end
+  end
+
+  def begin_route_park_in_txn(%DB.Txn{} = txn, {harness, "shared", host} = key) do
+    at = now()
+    adapter_key = key_name(key)
+    ensure_fence_in_txn(txn, adapter_key, at)
+    DB.Txn.q(txn, "INSERT OR IGNORE INTO account_route_parks VALUES (?1)", [adapter_key])
+    new_park? = DB.Txn.changes(txn) == 1
+
+    DB.Txn.q(
+      txn,
+      """
+      UPDATE harness_processes SET state='park_requested',parkRequestedAt=COALESCE(parkRequestedAt,?3)
+      WHERE harness=?1 AND host=?2 AND state IN ('launching','running') AND resolvedAt IS NULL
+      """,
+      [to_string(harness), host, at]
+    )
+
+    if new_park? or DB.Txn.changes(txn) > 0 do
+      DB.Txn.handoff(txn, Tightbeam.AdapterCoordinator, {:park_account_route, harness, host})
+    end
+
+    :ok
+  end
+
+  def route_parked?(db, {harness, _slot, host}) do
+    {:ok, rows} =
+      DB.query(db, "SELECT 1 FROM account_route_parks WHERE adapterKey=?1", [
+        key_name({harness, "shared", host})
+      ])
+
+    rows != []
+  end
+
+  def route_parked_in_txn?(txn, {harness, _slot, host}) do
+    DB.Txn.q(txn, "SELECT 1 FROM account_route_parks WHERE adapterKey=?1", [
+      key_name({harness, "shared", host})
+    ]) != []
+  end
+
+  def unresolved_route_keys(db, harness, host) do
+    {:ok, rows} =
+      DB.query(
+        db,
+        """
+        SELECT DISTINCT preset FROM harness_processes
+        WHERE harness=?1 AND host=?2 AND resolvedAt IS NULL
+          AND state IN ('launching','running','park_requested','kill_failed')
+        """,
+        [to_string(harness), host]
+      )
+
+    Enum.map(rows, fn [slot] -> {harness, slot, host} end)
   end
 
   @doc "True only while an explicit durable park request stands for the key."
@@ -379,7 +448,7 @@ defmodule Tightbeam.HarnessProcess do
 
   @doc "True while any unresolved durable launch or park request fences the key."
   @spec fenced?(DB.server(), tuple()) :: boolean()
-  def fenced?(db, key) do
+  def fenced?(db, {harness, _slot, host} = key) do
     {:ok, [[count]]} =
       DB.query(
         db,
@@ -389,9 +458,10 @@ defmodule Tightbeam.HarnessProcess do
             WHERE adapterKey = ?1
               AND state IN ('launching','running','park_requested','kill_failed')
               AND resolvedAt IS NULL) +
-          (SELECT COUNT(*) FROM harness_park_fences WHERE adapterKey = ?1)
+          (SELECT COUNT(*) FROM harness_park_fences WHERE adapterKey = ?1) +
+          (SELECT COUNT(*) FROM account_route_parks WHERE adapterKey = ?2)
         """,
-        [key_name(key)]
+        [key_name(key), key_name({harness, "shared", host})]
       )
 
     count > 0
@@ -408,11 +478,28 @@ defmodule Tightbeam.HarnessProcess do
   @doc "Release the park fence as part of a caller-owned recovery transaction."
   @spec complete_park_in_txn(DB.Txn.t(), tuple()) :: :ok
   def complete_park_in_txn(%DB.Txn{} = txn, key) do
-    DB.Txn.q(txn, "DELETE FROM harness_park_fences WHERE adapterKey = ?1", [key_name(key)])
+    DB.Txn.q(
+      txn,
+      """
+      DELETE FROM harness_park_fences WHERE adapterKey=?1
+        AND NOT EXISTS (SELECT 1 FROM account_route_parks WHERE adapterKey=?1)
+      """,
+      [key_name(key)]
+    )
 
     if DB.Txn.changes(txn) == 1 do
       Tightbeam.HolderProd.changed_in_txn(txn)
       Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
+    end
+
+    :ok
+  end
+
+  def complete_proven_park_in_txn(txn, {harness, "shared", host} = key) do
+    if not route_parked_in_txn?(txn, key) or
+         not route_unresolved_in_txn?(txn, to_string(harness), host) do
+      DB.Txn.q(txn, "DELETE FROM account_route_parks WHERE adapterKey=?1", [key_name(key)])
+      complete_park_in_txn(txn, key)
     end
 
     :ok
@@ -506,7 +593,7 @@ defmodule Tightbeam.HarnessProcess do
     recovered =
       for row <- unresolved(db), row.state == "kill_failed", reduce: [] do
         released ->
-          :ok = ensure_fence(db, row.adapter_key)
+          :ok = ensure_process_fence(db, {row.harness, row.preset, row.host})
 
           case reconcile_boot_row(db, row) do
             result when result in [:ok, :settled] ->
@@ -540,7 +627,7 @@ defmodule Tightbeam.HarnessProcess do
     :ok = clear_orphan_fences(db)
 
     Enum.each(unresolved(db), fn row ->
-      :ok = ensure_fence(db, row.adapter_key)
+      :ok = ensure_process_fence(db, {row.harness, row.preset, row.host})
 
       if reconcile_boot_row(db, row) == :ok do
         :ok = complete_reconciled_park_name(db, row.adapter_key)
@@ -564,7 +651,7 @@ defmodule Tightbeam.HarnessProcess do
         :ok
 
       row ->
-        :ok = ensure_fence(db, row.adapter_key)
+        :ok = ensure_process_fence(db, key)
 
         terminal_state = if row.state == "park_requested", do: "closed_gracefully", else: "exited"
 
@@ -580,7 +667,7 @@ defmodule Tightbeam.HarnessProcess do
   @doc "Settle cleanup after the coordinator observes its current adapter instance die."
   @spec settle_proven_dead(DB.server(), tuple()) :: :ok | :already_resolved
   def settle_proven_dead(db, key) do
-    :ok = ensure_fence(db, key_name(key))
+    :ok = ensure_process_fence(db, key)
 
     result =
       case latest_unresolved(db, key) do
@@ -1716,8 +1803,16 @@ defmodule Tightbeam.HarnessProcess do
     decode_row(row)
   end
 
-  defp ensure_fence(db, adapter_key) do
-    {:ok, :ok} = DB.transaction(db, &ensure_fence_in_txn(&1, adapter_key, now()))
+  defp ensure_process_fence(db, key) do
+    {:ok, :ok} = DB.transaction(db, &ensure_process_fence_in_txn(&1, key, now()))
+
+    :ok
+  end
+
+  defp ensure_process_fence_in_txn(txn, {_harness, slot, _host} = key, at) do
+    unless String.starts_with?(to_string(slot), "acct_") or route_parked_in_txn?(txn, key) do
+      ensure_fence_in_txn(txn, key_name(key), at)
+    end
 
     :ok
   end
@@ -1742,6 +1837,7 @@ defmodule Tightbeam.HarnessProcess do
         """
         DELETE FROM harness_park_fences
          WHERE adapterKey = ?1
+         AND NOT EXISTS (SELECT 1 FROM account_route_parks WHERE adapterKey=?1)
          #{incident_guard}
          RETURNING adapterKey
         """,
@@ -1775,6 +1871,8 @@ defmodule Tightbeam.HarnessProcess do
         """
         DELETE FROM harness_park_fences
          WHERE NOT EXISTS (
+           SELECT 1 FROM account_route_parks park WHERE park.adapterKey=harness_park_fences.adapterKey
+         ) AND NOT EXISTS (
            SELECT 1
              FROM harness_processes
             WHERE harness_processes.adapterKey = harness_park_fences.adapterKey

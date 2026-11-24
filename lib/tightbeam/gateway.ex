@@ -4886,19 +4886,7 @@ defmodule Tightbeam.Gateway do
             )
 
             health_publication =
-              if refused? do
-                if Map.get(config, :provider_accounts_enabled, false) and
-                     is_binary(turn[:account_id]) do
-                  Tightbeam.RateLimitReset.finish_account_trial_in_txn(
-                    txn,
-                    turn.seq,
-                    false,
-                    System.system_time(:millisecond)
-                  )
-                end
-
-                nil
-              else
+              unless refused? do
                 HarnessHealth.resolve_normal_turn_in_txn(txn, active_session, turn,
                   provider_accounts_enabled: Map.get(config, :provider_accounts_enabled, false)
                 )

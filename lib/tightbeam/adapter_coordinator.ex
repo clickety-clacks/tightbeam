@@ -432,7 +432,7 @@ defmodule Tightbeam.AdapterCoordinator do
 
   @impl true
   def handle_call({:adapter_for, key}, from, state) do
-    park_error = explicit_pi_park_error(key, state.db)
+    park_error = explicit_park_error(key, state.db)
     entry = Map.get(state.adapters, key, fresh_entry())
 
     cond do
@@ -548,7 +548,7 @@ defmodule Tightbeam.AdapterCoordinator do
   end
 
   defp adapter_for_reply(key, context, from, state, authoritative?) do
-    park_error = explicit_pi_park_error(key, state.db)
+    park_error = explicit_park_error(key, state.db)
     entry = Map.get(state.adapters, key, fresh_entry())
 
     cond do
@@ -623,13 +623,19 @@ defmodule Tightbeam.AdapterCoordinator do
     {:reply, :ok, state}
   end
 
-  defp explicit_pi_park_error(key, db) do
-    if Tightbeam.Placement.pi_session_adapter?(key) do
-      parent = Tightbeam.Placement.placement_adapter_key(key)
+  defp explicit_park_error({harness, _slot, host} = key, db) do
+    cond do
+      Tightbeam.HarnessProcess.route_parked?(db, key) ->
+        {:error, {:park_fenced, key_name({harness, "shared", host})}}
 
-      if Tightbeam.HarnessProcess.parked?(db, parent) do
-        {:error, {:park_fenced, key_name(parent)}}
-      end
+      Tightbeam.Placement.pi_session_adapter?(key) ->
+        parent = Tightbeam.Placement.placement_adapter_key(key)
+
+        if Tightbeam.HarnessProcess.parked?(db, parent),
+          do: {:error, {:park_fenced, key_name(parent)}}
+
+      true ->
+        nil
     end
   end
 
@@ -637,6 +643,27 @@ defmodule Tightbeam.AdapterCoordinator do
   def handle_cast({:close_adapter, key}, state) do
     {_result, state} = do_close_adapter(key, state)
     {:noreply, state}
+  end
+
+  def handle_cast({:park_account_route, harness, host}, state) do
+    if Tightbeam.HarnessProcess.route_parked?(state.db, {harness, "shared", host}) do
+      live_keys =
+        Enum.filter(Map.keys(state.adapters), fn {kind, _slot, machine} ->
+          kind == harness and machine == host
+        end)
+
+      keys = Tightbeam.HarnessProcess.unresolved_route_keys(state.db, harness, host)
+
+      state =
+        Enum.reduce(Enum.uniq(live_keys ++ keys), state, fn key, acc ->
+          {_result, next} = do_close_adapter_one(key, acc, :process_tree)
+          next
+        end)
+
+      {:noreply, state}
+    else
+      {:noreply, state}
+    end
   end
 
   def handle_cast({:release_load_slot, machine, slot}, state) do

@@ -337,7 +337,10 @@ defmodule Tightbeam.SessionLane do
           case target do
             {:ok, message_id} ->
               ledger_opts =
-                [owner_lease: state.current_owner_lease] ++
+                [
+                  owner_lease: state.current_owner_lease,
+                  provider_accounts_enabled: state.provider_accounts_enabled
+                ] ++
                   if(audit,
                     do: [
                       cause: "assignment-opener-stop",
@@ -819,7 +822,11 @@ defmodule Tightbeam.SessionLane do
       end
 
     refused? = match?({:error, %{work_outcome: :did_not_perform}}, outcome)
-    terminal_opts = [owner_lease: state.current_owner_lease]
+
+    terminal_opts = [
+      owner_lease: state.current_owner_lease,
+      provider_accounts_enabled: state.provider_accounts_enabled
+    ]
 
     terminal_opts =
       if refused?,

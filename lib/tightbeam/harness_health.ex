@@ -1096,10 +1096,6 @@ defmodule Tightbeam.HarnessHealth do
     pi_typed_failure? = pi_typed_turn_failure?(session, reason)
     observed_at = System.system_time(:millisecond)
 
-    if Keyword.get(opts, :provider_accounts_enabled, false) and is_binary(turn[:account_id]) do
-      Tightbeam.RateLimitReset.finish_account_trial_in_txn(txn, turn.seq, false, observed_at)
-    end
-
     case classify_turn_failure(reason) do
       nil ->
         # The terminal failure path has no assistant output. Preserve a
@@ -1161,7 +1157,15 @@ defmodule Tightbeam.HarnessHealth do
               observe_in_txn(txn, observation)
 
             :all_exhausted ->
-              observe_in_txn(txn, %{observation | evidence_kind: "authoritative-provider"})
+              result =
+                observe_in_txn(txn, %{observation | evidence_kind: "authoritative-provider"})
+
+              HarnessProcess.begin_route_park_in_txn(
+                txn,
+                adapter_key(observation.harness, session.host)
+              )
+
+              result
 
             effect ->
               {:account_switch, effect}
@@ -1444,10 +1448,6 @@ defmodule Tightbeam.HarnessHealth do
     account_switching? =
       Keyword.get(opts, :provider_accounts_enabled, false) and
         Tightbeam.AccountSelection.switching_enabled_in_txn?(txn, harness)
-
-    if Keyword.get(opts, :provider_accounts_enabled, false) and is_binary(turn[:account_id]) do
-      Tightbeam.RateLimitReset.finish_account_trial_in_txn(txn, turn.seq, true, now)
-    end
 
     if account_switching? do
       Tightbeam.AccountSelection.clear_from_success_in_txn(txn, turn.seq, now)
@@ -2943,7 +2943,20 @@ defmodule Tightbeam.HarnessHealth do
      |> Map.put(:refusal, "no-active-main")}
   end
 
-  defp resolve_open(txn, input) do
+  defp resolve_open(txn, %{failure_class: "rate-limit-dead"} = input) do
+    key = adapter_key(input.harness, input.host)
+
+    if HarnessProcess.route_parked_in_txn?(txn, key) and
+         HarnessProcess.route_unresolved_in_txn?(txn, input.harness, input.host) do
+      :already_healthy
+    else
+      do_resolve_open(txn, input)
+    end
+  end
+
+  defp resolve_open(txn, input), do: do_resolve_open(txn, input)
+
+  defp do_resolve_open(txn, input) do
     case open_incident(txn, input) do
       nil ->
         :already_healthy
@@ -2980,7 +2993,7 @@ defmodule Tightbeam.HarnessHealth do
           if input[:cycle_release] do
             complete_recovery_park_if_unneeded_in_txn(txn, incident.id, input, key)
           else
-            HarnessProcess.complete_park_in_txn(txn, key)
+            HarnessProcess.complete_proven_park_in_txn(txn, key)
           end
         end
 
@@ -3039,7 +3052,7 @@ defmodule Tightbeam.HarnessHealth do
       )
 
     if standing_reasons == 0 do
-      HarnessProcess.complete_park_in_txn(txn, key)
+      HarnessProcess.complete_proven_park_in_txn(txn, key)
     end
 
     :ok

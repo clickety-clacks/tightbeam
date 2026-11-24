@@ -151,7 +151,7 @@ defmodule Tightbeam.RateLimitReset do
       )
 
       if Txn.changes(txn) == 1 do
-        HarnessProcess.complete_park_in_txn(txn, key)
+        HarnessProcess.complete_proven_park_in_txn(txn, key)
 
         EventLog.lifecycle_in_txn(
           txn,
@@ -180,6 +180,11 @@ defmodule Tightbeam.RateLimitReset do
     :ok
   end
 
+  def account_trials_available?(txn) do
+    Txn.q(txn, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='account_reset_trials'") !=
+      []
+  end
+
   def finish_account_trial_in_txn(txn, turn_seq, succeeded?, at) do
     case Txn.q(
            txn,
@@ -196,7 +201,7 @@ defmodule Tightbeam.RateLimitReset do
         if succeeded? do
           resume_queued_in_txn(txn, harness, host)
         else
-          HarnessProcess.begin_park_in_txn(txn, adapter_key(harness, host))
+          HarnessProcess.begin_route_park_in_txn(txn, adapter_key(harness, host))
           AccountSelection.request_probe_in_txn(txn, account_id, at)
         end
 
@@ -224,7 +229,8 @@ defmodule Tightbeam.RateLimitReset do
 
         key = adapter_key(harness, host)
 
-        if later_resets == [] and HarnessProcess.parked_in_txn?(txn, key) do
+        if later_resets == [] and HarnessProcess.parked_in_txn?(txn, key) and
+             not HarnessProcess.route_parked_in_txn?(txn, key) do
           HarnessProcess.complete_park_in_txn(txn, key)
 
           # Reset permits another attempt; it is not a successful provider
