@@ -1,0 +1,144 @@
+defmodule Tightbeam.AccountSelection do
+  @moduledoc false
+
+  alias Tightbeam.DB.Txn
+
+  @fresh_ms 30 * 60 * 1_000
+
+  def next_in_txn(txn, harness, host, current_account, now) do
+    txn
+    |> Txn.q(
+      """
+      SELECT candidate.id, candidate.signedInAt,
+             (SELECT MAX(previous.lastObservedAt)
+              FROM account_limits AS previous WHERE previous.accountId = candidate.id)
+      FROM provider_accounts AS candidate
+      WHERE candidate.harness = ?1 AND candidate.host = ?2 AND candidate.id IS NOT ?3
+        AND candidate.enabled = 1 AND candidate.loginState = 'signed_in'
+        AND candidate.kind = 'subscription'
+        AND NOT EXISTS (
+          SELECT 1 FROM account_limits AS standing
+          WHERE standing.scope = 'account' AND standing.clearedAt IS NULL
+            AND (standing.accountId = candidate.id OR (
+              candidate.identityKey IS NOT NULL AND standing.identityKey = candidate.identityKey
+            ))
+        )
+      """,
+      [harness, host, current_account]
+    )
+    |> Enum.flat_map(fn [id, signed_in_at, last_limit] ->
+      windows =
+        Txn.q(
+          txn,
+          """
+          SELECT usedPercent, resetAt, observedAt, freshness
+          FROM capacity_windows WHERE accountId = ?1 AND windowScope = 'account'
+          """,
+          [id]
+        )
+
+      case capacity_rank(windows, last_limit, now) do
+        :exhausted -> []
+        {band, first, second} -> [{band, first, second, signed_in_at || 0, id}]
+      end
+    end)
+    |> Enum.min(fn -> nil end)
+    |> case do
+      nil -> nil
+      {_band, _first, _second, _signed_in_at, id} -> id
+    end
+  end
+
+  defp capacity_rank(windows, last_limit, now) do
+    current =
+      Enum.filter(windows, fn [_used, reset, observed, freshness] ->
+        freshness == "current" and observed >= now - @fresh_ms and observed <= now and
+          (is_nil(reset) or reset > now)
+      end)
+
+    cond do
+      Enum.any?(current, fn [used, reset, _, _] -> used >= 100 and is_integer(reset) end) ->
+        :exhausted
+
+      current == [] or length(current) != length(windows) ->
+        {2, last_limit || 0, 0}
+
+      true ->
+        [used, reset, _, _] =
+          Enum.min_by(current, fn [used, reset, _, _] -> {-used, reset || :infinity} end)
+
+        cond do
+          used < 90 -> {0, reset || :infinity, used}
+          used < 100 -> {1, used, 0}
+          true -> {2, last_limit || 0, 0}
+        end
+    end
+  end
+
+  def record_exhaustion_in_txn(txn, account_id, now, evidence, turn_seq, reported_reset) do
+    id = "al_" <> Tightbeam.Id.uuid4()
+
+    {reset_at, reset_source} =
+      if is_integer(reported_reset) and reported_reset > now,
+        do: {reported_reset, "provider_stated"},
+        else: {now + @fresh_ms, "assumed"}
+
+    Txn.q(
+      txn,
+      """
+      INSERT INTO account_limits (
+        id, accountId, identityKey, scope, observedAt, lastObservedAt, resetAt, resetSource,
+        standingId, evidenceKind, evidenceTurnSeq
+      )
+      SELECT ?1, id, identityKey, 'account', ?3, ?3, ?4, ?5, ?1, ?6, ?7
+      FROM provider_accounts WHERE id = ?2
+      ON CONFLICT(accountId, scope) WHERE clearedAt IS NULL DO UPDATE SET
+        lastObservedAt = MAX(account_limits.lastObservedAt, excluded.lastObservedAt),
+        resetAt = CASE
+          WHEN excluded.resetSource = 'provider_stated' OR account_limits.resetSource = 'none'
+          THEN excluded.resetAt ELSE account_limits.resetAt END,
+        resetSource = CASE
+          WHEN excluded.resetSource = 'provider_stated' OR account_limits.resetSource = 'none'
+          THEN excluded.resetSource ELSE account_limits.resetSource END,
+        evidenceKind = excluded.evidenceKind,
+        evidenceTurnSeq = excluded.evidenceTurnSeq
+      """,
+      [id, account_id, now, reset_at, reset_source, evidence, turn_seq]
+    )
+
+    :ok
+  end
+
+  def clear_from_reading_in_txn(txn, account_id, observed_at) do
+    Txn.q(
+      txn,
+      """
+      UPDATE account_limits AS standing
+      SET clearedAt = ?2, clearCause = 'reading_below_limit'
+      WHERE standing.clearedAt IS NULL AND standing.scope = 'account' AND (
+        standing.accountId = ?1 OR
+        standing.identityKey = (SELECT a.identityKey FROM provider_accounts AS a WHERE a.id = ?1)
+      )
+      AND EXISTS (
+        SELECT 1 FROM capacity_windows AS window
+        WHERE window.accountId = ?1 AND window.windowScope = 'account'
+          AND window.freshness = 'current' AND window.readAttemptAt > standing.lastObservedAt
+          AND window.observedAt BETWEEN ?3 AND ?2
+          AND (window.resetAt IS NULL OR window.resetAt > ?2)
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM capacity_windows AS window
+        WHERE window.accountId = ?1 AND window.windowScope = 'account' AND (
+          window.freshness != 'current' OR window.readAttemptAt <= standing.lastObservedAt
+          OR window.observedAt NOT BETWEEN ?3 AND ?2
+          OR (window.resetAt IS NOT NULL AND window.resetAt <= ?2)
+          OR window.usedPercent >= 100
+        )
+      )
+      """,
+      [account_id, observed_at, observed_at - @fresh_ms]
+    )
+
+    Txn.changes(txn)
+  end
+end
