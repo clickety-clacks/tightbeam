@@ -79,6 +79,46 @@ defmodule Tightbeam.AccountSelectionTest do
              DB.transaction(db, &AccountSelection.clear_from_reading_in_txn(&1, id, now + 20))
   end
 
+  test "switches only with opt-in and a failure of the currently serving account", %{
+    db: db,
+    now: now
+  } do
+    first = account(db, "First")
+    second = account(db, "Second")
+    third = account(db, "Third")
+    assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first, 0)
+
+    decision = fn failed, at ->
+      DB.transaction(
+        db,
+        &AccountSelection.exhausted_in_txn(
+          &1,
+          "codex",
+          "fixture-host",
+          failed,
+          at,
+          "usage_limit",
+          1,
+          nil
+        )
+      )
+    end
+
+    assert {:ok, :legacy} = decision.(first, now)
+    assert ProviderAccounts.limits(db, first) == []
+    assert :ok = Tightbeam.Org.put_setting(db, AccountSelection.setting_key("codex"), "on")
+    assert {:ok, :switched} = decision.(first, now + 1)
+
+    assert %{"accountId" => next, "previousAccountId" => ^first} =
+             ProviderAccounts.serving(db, "codex", "fixture-host")
+
+    assert next in [second, third]
+    assert {:ok, :late_failure} = decision.(first, now + 2)
+
+    assert %{"accountId" => ^next, "revision" => 2} =
+             ProviderAccounts.serving(db, "codex", "fixture-host")
+  end
+
   defp account(db, label) do
     {:ok, row} =
       ProviderAccounts.onboarding_target(db, "fixture-host", "openai", "codex", "new", label)

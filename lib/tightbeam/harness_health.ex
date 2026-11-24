@@ -1089,7 +1089,7 @@ defmodule Tightbeam.HarnessHealth do
   @doc "Record classified turn-failure evidence inside the turn's terminal transaction."
   @spec observe_turn_failure_in_txn(Txn.t(), map(), map(), term(), term()) ::
           nil | (-> :ok)
-  def observe_turn_failure_in_txn(%Txn{} = txn, session, turn, failed_stage, reason) do
+  def observe_turn_failure_in_txn(%Txn{} = txn, session, turn, failed_stage, reason, opts \\ []) do
     diagnostic = ErrorDiagnostic.of(reason)
     reason = ErrorDiagnostic.classified(reason)
     pre_request_refusal? = pre_request_model_selection_refusal?(failed_stage, reason, diagnostic)
@@ -1145,8 +1145,20 @@ defmodule Tightbeam.HarnessHealth do
 
         result =
           case harness_scope_in_txn(txn, session, turn, observation, reason) do
-            :harness -> observe_in_txn(txn, observation)
-            :model -> {:model_scoped, nil}
+            :harness ->
+              case account_exhaustion_decision(txn, session, turn, reason, observation, opts) do
+                effect when effect in [:switched, :late_failure] ->
+                  {:account_switch, effect}
+
+                :all_exhausted ->
+                  observe_in_txn(txn, %{observation | evidence_kind: "authoritative-provider"})
+
+                :legacy ->
+                  observe_in_txn(txn, observation)
+              end
+
+            :model ->
+              {:model_scoped, nil}
           end
 
         unless pre_request_refusal? or pi_typed_failure? do
@@ -1186,6 +1198,36 @@ defmodule Tightbeam.HarnessHealth do
         Tightbeam.Harness.Pi.typed_turn_failures_enabled?()
 
   def pi_typed_turn_failure?(_session, _reason), do: false
+
+
+  defp account_exhaustion_decision(
+         txn,
+         session,
+         %{account_id: account_id} = turn,
+         reason,
+         %{failure_class: "rate-limit-dead"} = observation,
+         opts
+       )
+       when is_binary(account_id) do
+    if Keyword.get(opts, :provider_accounts_enabled, false) and
+         authoritative_compactor_quota?(session.harness, reason) do
+      Tightbeam.AccountSelection.exhausted_in_txn(
+        txn,
+        observation.harness,
+        session.host,
+        account_id,
+        observation.observed_at,
+        observation.evidence_kind,
+        turn.seq,
+        Tightbeam.RateLimitReset.from_error(reason, observation.observed_at)
+      )
+    else
+      :legacy
+    end
+  end
+
+  defp account_exhaustion_decision(_txn, _session, _turn, _reason, _observation, _opts),
+    do: :legacy
 
   # Model observations never feed harness-wide evidence, even when several
   # separate models are limited. Account and authoritative signals still do.

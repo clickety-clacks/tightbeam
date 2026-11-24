@@ -5,6 +5,57 @@ defmodule Tightbeam.AccountSelection do
 
   @fresh_ms 30 * 60 * 1_000
 
+  def setting_key(harness), do: "account-switching:" <> harness
+
+  def switching_enabled_in_txn?(txn, harness) do
+    Txn.q(txn, "SELECT value FROM org_settings WHERE key = ?1", [setting_key(harness)]) == [
+      ["on"]
+    ]
+  end
+
+  def exhausted_in_txn(txn, harness, host, account_id, observed_at, evidence, turn_seq, reset_at) do
+    if switching_enabled_in_txn?(txn, harness) do
+      :ok = record_exhaustion_in_txn(txn, account_id, observed_at, evidence, turn_seq, reset_at)
+
+      case Txn.q(
+             txn,
+             "SELECT accountId, revision FROM account_serving WHERE harness = ?1 AND host = ?2",
+             [harness, host]
+           ) do
+        [[^account_id, revision]] ->
+          switch_from_exhausted(txn, harness, host, account_id, revision, observed_at)
+
+        [[current, _revision]] when is_binary(current) ->
+          :late_failure
+
+        _ ->
+          :all_exhausted
+      end
+    else
+      :legacy
+    end
+  end
+
+  defp switch_from_exhausted(txn, harness, host, account_id, revision, now) do
+    case next_in_txn(txn, harness, host, account_id, now) do
+      nil ->
+        :all_exhausted
+
+      next_id ->
+        {:ok, _revision} =
+          Tightbeam.ProviderAccounts.choose_serving_in_txn(
+            txn,
+            harness,
+            host,
+            next_id,
+            revision,
+            "exhausted"
+          )
+
+        :switched
+    end
+  end
+
   def next_in_txn(txn, harness, host, current_account, now) do
     txn
     |> Txn.q(

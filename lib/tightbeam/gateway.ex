@@ -5048,7 +5048,8 @@ defmodule Tightbeam.Gateway do
                 active_session,
                 turn,
                 failed_stage,
-                ErrorDiagnostic.diagnosed(raw_reason, diagnostic)
+                ErrorDiagnostic.diagnosed(raw_reason, diagnostic),
+                provider_accounts_enabled: Map.get(config, :provider_accounts_enabled, false)
               )
             end
 
@@ -8286,6 +8287,62 @@ defmodule Tightbeam.Gateway do
       %{owner_user_id: user_id} -> match?(%{is_admin: true}, Devices.user(db, user_id))
       _ -> false
     end
+  end
+
+  defp config_result(db, %{params: %{setting: "account-switching", action: action} = params})
+       when action in ["get", "set"] do
+    supported =
+      Enum.map([:openai, :anthropic], &Tightbeam.Credentials.account_harness/1)
+
+    selected = if params[:harness], do: [params.harness], else: supported
+
+    cond do
+      Enum.any?(selected, &(&1 not in supported)) ->
+        %{code: "invalid_harness", message: "account switching is supported on Claude and Codex"}
+
+      action == "set" and params[:value] not in ["on", "off"] ->
+        %{code: "invalid_value", message: "account switching takes on or off"}
+
+      true ->
+        account_switching_setting(db, selected, action, params[:value])
+    end
+  end
+
+  defp account_switching_setting(db, harnesses, "get", _) do
+    value =
+      Map.new(harnesses, fn harness ->
+        key = Tightbeam.AccountSelection.setting_key(harness)
+        {harness, Org.get_setting(db, key) || "off"}
+      end)
+
+    %{setting: "account-switching", value: value}
+  end
+
+  defp account_switching_setting(db, harnesses, "set", value) do
+    {:ok, changes} =
+      DB.transaction(db, fn txn ->
+        Enum.map(harnesses, fn harness ->
+          key = Tightbeam.AccountSelection.setting_key(harness)
+
+          previous =
+            if Tightbeam.AccountSelection.switching_enabled_in_txn?(txn, harness),
+              do: "on",
+              else: "off"
+
+          if previous != value do
+            :ok = Org.put_setting_in_txn(txn, key, value)
+            projection = StateResources.query_config(txn, key)
+
+            Tightbeam.Firehose.Publisher.committed_in_txn(txn, "config.updated", projection, %{
+              "key" => key
+            })
+          end
+
+          {harness, value}
+        end)
+      end)
+
+    %{setting: "account-switching", value: Map.new(changes)}
   end
 
   defp config_result(db, %{params: %{action: "get", setting: "default-archetype"}}) do

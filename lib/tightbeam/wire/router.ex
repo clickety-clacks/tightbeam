@@ -4865,7 +4865,7 @@ defmodule Tightbeam.Wire.Router do
     "breathing" => ~w(target_id target_kind)a,
     "cancel" => ~w(assignment_id reason)a,
     "condition" => ~w(idempotency_key kind payload scope)a,
-    "config" => ~w(action key setting value)a,
+    "config" => ~w(action key setting value harness)a,
     "critical" => ~w(for_ms reason)a,
     "decision-request" => ~w(request request_id)a,
     "decision-requests" => ~w(status)a,
