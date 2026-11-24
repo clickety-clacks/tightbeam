@@ -481,12 +481,13 @@ defmodule Tightbeam.RowReactions.Plan do
          %{"kind" => "work_item_observation"} = event,
          %{"work_item" => item, "coverage_recipient" => recipient}
        ) do
+    value = Map.put(value, "session_key", recipient)
+
     if event["operation"] in ["assignment_closed", "coverage_changed"] do
       details = coverage_notice_details(event)
 
-      value
-      |> Map.put("session_key", recipient)
-      |> Map.put(
+      Map.put(
+        value,
         "prompt",
         "Work item #{item["id"]} (#{item["title"]}) is open with no open assignment. " <>
           details <>

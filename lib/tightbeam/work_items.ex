@@ -1144,7 +1144,8 @@ defmodule Tightbeam.WorkItems do
             principal: {:process, "tightbeam"},
             at: event["at"],
             before: event["before"],
-            after: event["after"]
+            after: event["after"],
+            receiver: get_in(event, ["delivery", "sessionKey"])
           },
           nil,
           wake_id
