@@ -666,6 +666,17 @@ defmodule Tightbeam.AdapterCoordinator do
     end
   end
 
+  def handle_cast({:park_dead_account, key, account_id, signed_in_at}, state) do
+    case Tightbeam.ProviderAccounts.get(state.db, account_id) do
+      %{"loginState" => "needs_sign_in", "signedInAt" => ^signed_in_at} ->
+        {_result, state} = do_close_adapter_one(key, state, :process_tree)
+        {:noreply, state}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
   def handle_cast({:release_load_slot, machine, slot}, state) do
     {:noreply, release_slot(machine, slot, state)}
   end

@@ -381,6 +381,16 @@ defmodule Tightbeam.HarnessProcess do
     :ok
   end
 
+  def begin_dead_account_park_in_txn(txn, key, account_id, signed_in_at) do
+    begin_park_in_txn(txn, key)
+
+    DB.Txn.handoff(
+      txn,
+      Tightbeam.AdapterCoordinator,
+      {:park_dead_account, key, account_id, signed_in_at}
+    )
+  end
+
   def route_parked?(db, {harness, _slot, host}) do
     {:ok, rows} =
       DB.query(db, "SELECT 1 FROM account_route_parks WHERE adapterKey=?1", [
@@ -1832,12 +1842,29 @@ defmodule Tightbeam.HarnessProcess do
   end
 
   defp ensure_process_fence_in_txn(txn, {_harness, slot, _host} = key, at) do
-    unless String.starts_with?(to_string(slot), "acct_") or route_parked_in_txn?(txn, key) do
+    unless String.starts_with?(to_string(slot), "acct_") or route_parked_in_txn?(txn, key) or
+             dead_shared_account_in_txn?(txn, key) do
       ensure_fence_in_txn(txn, key_name(key), at)
     end
 
     :ok
   end
+
+  defp dead_shared_account_in_txn?(txn, {harness, "shared", host}) do
+    DB.Txn.q(txn, "SELECT 1 FROM sqlite_master WHERE name='account_login_failures'") == [[1]] and
+      DB.Txn.q(
+        txn,
+        """
+        SELECT 1 FROM provider_accounts account JOIN account_login_failures failure
+          ON failure.accountId=account.id AND failure.signedInAt IS account.signedInAt
+        WHERE account.harness=?1 AND account.host=?2 AND account.slot='shared'
+          AND account.loginState='needs_sign_in' LIMIT 1
+        """,
+        [to_string(harness), host]
+      ) != []
+  end
+
+  defp dead_shared_account_in_txn?(_txn, _key), do: false
 
   defp ensure_fence_in_txn(txn, adapter_key, at) do
     DB.Txn.q(

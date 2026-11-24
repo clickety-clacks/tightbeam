@@ -1406,7 +1406,8 @@ defmodule Tightbeam.Placement do
     projected_home =
       Homes.home_path(host_config.base_dir, host, module.id(), account_slot(identity_name))
 
-    with {:ok, _} <- cursor_locality_before_kind(module, target, projected_home),
+    with :ok <- account_login_ready(config, host, module, account_slot(identity_name)),
+         {:ok, _} <- cursor_locality_before_kind(module, target, projected_home),
          kind = launch_credential_kind(config, module, host, identity_name),
          {:ok, checked_opts} <-
            Harness.preflight_launch(module, target, projected_home, credential_kind: kind) do
@@ -1807,33 +1808,49 @@ defmodule Tightbeam.Placement do
     })
   end
 
-  defp auth_event_handler(config, _host, _module, "acct_" <> _ = account_id) do
-    db = Map.get(config, :db, DB)
-    signed_in_at = Tightbeam.ProviderAccounts.get(db, account_id)["signedInAt"]
+  defp account_login_ready(config, host, module, slot) do
+    case account_subscription(config, host, module, slot) do
+      %{"loginState" => "needs_sign_in", "loginReason" => "rejected_by_provider"} ->
+        {:error, %{code: "account_login_unusable", message: "Sign in to this account again."}}
 
-    fn
-      :terminal, %{"authStatus" => %{"kind" => "none"}} ->
-        :ok
-
-      :terminal, _event ->
-        Task.Supervisor.start_child(Tightbeam.TurnTaskSupervisor, fn ->
-          Tightbeam.ProviderAccounts.mark_login_unusable(db, account_id, signed_in_at)
-        end)
-
-        :ok
-
-      _classification, _event ->
+      _ ->
         :ok
     end
   end
 
-  defp auth_event_handler(config, host, module, "shared") do
+  defp account_subscription(config, host, module, slot) do
+    if Map.get(config, :provider_accounts_enabled, false) and
+         function_exported?(module, :conversation_directory, 0) do
+      case Tightbeam.ProviderAccounts.for_slot(Map.get(config, :db, DB), host, module.id(), slot) do
+        %{"kind" => "subscription"} = account -> account
+        _ -> nil
+      end
+    end
+  end
+
+  defp auth_event_handler(config, host, module, slot) do
     db = Map.get(config, :db, DB)
+    account = account_subscription(config, host, module, slot)
 
     fn classification, event ->
       if classification == :terminal do
         Task.Supervisor.start_child(Tightbeam.TurnTaskSupervisor, fn ->
-          persist_terminal_auth_event(db, host, module, event)
+          case account do
+            %{"loginState" => "signed_in"} ->
+              if Tightbeam.Credentials.account_login_rejected?(config, account) do
+                HarnessHealth.confirm_account_login_unusable(
+                  db,
+                  account["id"],
+                  account["signedInAt"]
+                )
+              end
+
+            nil when slot == "shared" ->
+              persist_terminal_auth_event(db, host, module, event)
+
+            _ ->
+              :ok
+          end
         end)
 
         :ok

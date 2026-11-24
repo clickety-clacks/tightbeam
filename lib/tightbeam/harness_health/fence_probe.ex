@@ -148,6 +148,16 @@ defmodule Tightbeam.HarnessHealth.FenceProbe do
 
       if accepted? do
         :ok = AccountSelection.accept_recovery_in_txn(txn, account_id, harness, host, now)
+
+        :ok =
+          Tightbeam.HarnessHealth.resolve_account_auth_probe_in_txn(
+            txn,
+            harness,
+            host,
+            check.token,
+            now
+          )
+
         :ok = HarnessProcess.complete_proven_park_in_txn(txn, key)
         :ok = HarnessProcess.resume_queued_in_txn(txn, harness, host)
         :released

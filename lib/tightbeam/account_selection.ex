@@ -22,6 +22,12 @@ defmodule Tightbeam.AccountSelection do
       accountId TEXT PRIMARY KEY REFERENCES provider_accounts(id),
       token TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS account_login_failures (
+      failureId TEXT PRIMARY KEY,
+      accountId TEXT NOT NULL REFERENCES provider_accounts(id),
+      signedInAt INTEGER,
+      observedAt INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS account_reset_trials (
       accountId TEXT PRIMARY KEY REFERENCES provider_accounts(id),
       firstTurnSeq INTEGER UNIQUE REFERENCES turns(seq)
@@ -125,6 +131,46 @@ defmodule Tightbeam.AccountSelection do
 
   def next_in_txn(txn, harness, host, current_account, now) do
     txn |> ranked_accounts(harness, host, current_account, now) |> List.first()
+  end
+
+  def login_unusable_in_txn(txn, %{id: id, harness: harness, host: host}, now) do
+    case Txn.q(
+           txn,
+           "SELECT accountId,revision FROM account_serving WHERE harness=?1 AND host=?2",
+           [
+             harness,
+             host
+           ]
+         ) do
+      [[^id, revision]] ->
+        successor =
+          if switching_enabled_in_txn?(txn, harness), do: next_in_txn(txn, harness, host, id, now)
+
+        if successor do
+          {:ok, _} =
+            Tightbeam.ProviderAccounts.choose_serving_in_txn(
+              txn,
+              harness,
+              host,
+              successor,
+              revision,
+              "login_unusable"
+            )
+
+          if HarnessProcess.parked_in_txn?(txn, {Harness.parse!(harness).id(), "shared", host}) do
+            request_probe_if_parked_in_txn(txn, successor, now)
+          else
+            HarnessProcess.resume_queued_in_txn(txn, harness, host)
+          end
+
+          :switched
+        else
+          :all_unusable
+        end
+
+      _ ->
+        :nonserving
+    end
   end
 
   defp ranked_accounts(txn, harness, host, current_account, now) do

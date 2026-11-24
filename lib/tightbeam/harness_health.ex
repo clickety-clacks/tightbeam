@@ -1519,6 +1519,89 @@ defmodule Tightbeam.HarnessHealth do
     })
   end
 
+  def confirm_account_login_unusable(db, account_id, signed_in_at) do
+    {:ok, {decision, publication}} =
+      DB.transaction(db, &account_login_unusable_in_txn(&1, account_id, signed_in_at))
+
+    if is_function(publication, 0), do: publication.()
+    decision
+  end
+
+  def account_login_unusable_in_txn(txn, account_id, signed_in_at) do
+    now = System.system_time(:millisecond)
+
+    case Tightbeam.ProviderAccounts.mark_login_unusable_in_txn(txn, account_id, signed_in_at, now) do
+      {:confirmed, account} ->
+        harness_id = Harness.parse!(account.harness).id()
+        slot_key = {harness_id, account.slot, account.host}
+
+        :ok =
+          HarnessProcess.begin_dead_account_park_in_txn(txn, slot_key, account_id, signed_in_at)
+
+        decision = Tightbeam.AccountSelection.login_unusable_in_txn(txn, account, now)
+
+        publication =
+          if decision == :all_unusable do
+            :ok =
+              HarnessProcess.begin_route_park_in_txn(txn, {harness_id, "shared", account.host})
+
+            observe_in_txn(txn, %{
+              correlation_id: account.evidence,
+              harness: account.harness,
+              host: account.host,
+              failure_class: "auth-dead",
+              evidence_kind: "authoritative-provider",
+              session_key: nil,
+              assignment_id: nil,
+              observed_at: now,
+              cause: "provider rejected the serving account",
+              principal: "process:tightbeam/provider"
+            })
+            |> after_harness_health_commit()
+          end
+
+        {decision, publication}
+
+      :unchanged ->
+        {:unchanged, nil}
+    end
+  end
+
+  def resolve_account_auth_probe_in_txn(txn, harness, host, probe_token, now) do
+    if account_auth_incident?(txn, harness, host) do
+      do_resolve_open(txn, %{
+        correlation_id: "account-auth-probe:#{probe_token}",
+        harness: harness,
+        host: host,
+        failure_class: "auth-dead",
+        evidence_kind: "normal-turn-success",
+        session_key: nil,
+        assignment_id: nil,
+        observed_at: now,
+        cause: "account probe succeeded",
+        principal: "process:tightbeam/harness-health-recovery",
+        cycle_release: false
+      })
+    end
+
+    :ok
+  end
+
+  defp account_auth_incident?(txn, harness, host) do
+    Txn.q(
+      txn,
+      """
+      SELECT 1 FROM harness_health_incidents incident
+      JOIN harness_health_observations observation ON observation.incidentId=incident.id
+      JOIN account_login_failures fact ON fact.failureId=observation.correlationId
+      WHERE incident.harness=?1 AND incident.host=?2
+        AND incident.state='open' AND incident.failureClass='auth-dead'
+      LIMIT 1
+      """,
+      [harness, host]
+    ) != []
+  end
+
   @doc "Record failure evidence and open or attach to its incident atomically."
   @spec observe(DB.server(), map()) :: {:pending | :opened | :attached | :duplicate, map()}
   def observe(db \\ DB, input) do
@@ -2954,6 +3037,12 @@ defmodule Tightbeam.HarnessHealth do
     else
       do_resolve_open(txn, input)
     end
+  end
+
+  defp resolve_open(txn, %{failure_class: "auth-dead"} = input) do
+    if account_auth_incident?(txn, input.harness, input.host),
+      do: :already_healthy,
+      else: do_resolve_open(txn, input)
   end
 
   defp resolve_open(txn, input), do: do_resolve_open(txn, input)

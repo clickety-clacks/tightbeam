@@ -158,6 +158,17 @@ defmodule Tightbeam.ProviderAccounts do
     one(rows, &account_row/1)
   end
 
+  def for_slot(db, host, harness, slot) do
+    {:ok, rows} =
+      DB.query(
+        db,
+        "SELECT #{@account_select} FROM provider_accounts WHERE host=?1 AND harness=?2 AND slot=?3",
+        [host, to_string(harness), slot]
+      )
+
+    one(rows, &account_row/1)
+  end
+
   @doc "Read the serving account and selection revision for a harness on a host."
   def serving(db \\ DB, harness, host) do
     {:ok, rows} =
@@ -507,18 +518,39 @@ defmodule Tightbeam.ProviderAccounts do
   end
 
   @doc false
-  def mark_login_unusable(db, id, signed_in_at) do
-    now = System.system_time(:millisecond)
-
-    DB.query(
-      db,
+  def mark_login_unusable_in_txn(txn, id, signed_in_at, now) do
+    Txn.q(
+      txn,
       """
       UPDATE provider_accounts SET loginState = 'needs_sign_in', loginReason = 'rejected_by_provider',
         updatedAt = ?2, rowVersion = MAX(rowVersion + 1, ?2)
-      WHERE id = ?1 AND loginState = 'signed_in' AND signedInAt IS ?3
+      WHERE id = ?1 AND loginState = 'signed_in' AND kind='subscription' AND signedInAt IS ?3
+      RETURNING harness,host,slot
       """,
       [id, now, signed_in_at]
     )
+    |> case do
+      [[harness, host, slot]] ->
+        fact = "account-login:#{id}:#{signed_in_at || "initial"}"
+
+        Txn.q(
+          txn,
+          "INSERT INTO account_login_failures (failureId,accountId,signedInAt,observedAt) VALUES (?1,?2,?3,?4)",
+          [fact, id, signed_in_at, now]
+        )
+
+        Tightbeam.EventLog.lifecycle_in_txn(
+          txn,
+          "account_login_unusable",
+          id,
+          JSON.encode!(%{signedInAt: signed_in_at, reason: "rejected_by_provider"})
+        )
+
+        {:confirmed, %{id: id, harness: harness, host: host, slot: slot, evidence: fact}}
+
+      [] ->
+        :unchanged
+    end
   end
 
   @doc false
@@ -533,7 +565,8 @@ defmodule Tightbeam.ProviderAccounts do
         SET loginState = 'signed_in', loginReason = 'ok',
             identityKey = ?2, identityReason = ?3,
             enabled = CASE WHEN loginReason = 'never_verified' THEN 1 ELSE enabled END,
-            signedInAt = ?4, updatedAt = ?4, rowVersion = MAX(rowVersion + 1, ?4)
+            signedInAt = MAX(COALESCE(signedInAt,0)+1, ?4),
+            updatedAt = ?4, rowVersion = MAX(rowVersion + 1, ?4)
         WHERE id = ?1 AND loginState != 'removed'
         """,
         [account_id, identity["identityKey"], identity["identityReason"], now]

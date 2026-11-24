@@ -548,6 +548,96 @@ defmodule Tightbeam.AccountSelectionTest do
     )
   end
 
+  test "confirmed dead login switches from the migrated shared slot without fencing its successor",
+       %{db: db} do
+    assert {:ok, :ok} =
+             ProviderAccounts.record_existing_shared(
+               db,
+               "fixture-host",
+               :openai,
+               :codex,
+               :subscription,
+               "signed_in",
+               "ok",
+               1
+             )
+
+    %{"id" => first, "signedInAt" => epoch} =
+      ProviderAccounts.for_slot(db, "fixture-host", "codex", "shared")
+
+    second = account(db, "Second")
+    :ok = Org.put_setting(db, AccountSelection.setting_key("codex"), "on")
+    assert :switched = HarnessHealth.confirm_account_login_unusable(db, first, epoch)
+
+    assert %{"loginState" => "needs_sign_in", "loginReason" => "rejected_by_provider"} =
+             ProviderAccounts.get(db, first)
+
+    assert %{"accountId" => ^second, "reason" => "login_unusable", "revision" => 2} =
+             ProviderAccounts.serving(db, "codex", "fixture-host")
+
+    assert {:ok, [[^first, ^epoch]]} =
+             DB.query(db, "SELECT accountId,signedInAt FROM account_login_failures")
+
+    assert_no_fence(db)
+    assert :unchanged = HarnessHealth.confirm_account_login_unusable(db, first, epoch)
+    assert %{"loginState" => "signed_in"} = ProviderAccounts.get(db, second)
+  end
+
+  test "a delayed rejection cannot invalidate credentials installed in a newer sign-in", %{db: db} do
+    id = account(db, "First")
+    old_epoch = ProviderAccounts.get(db, id)["signedInAt"]
+
+    assert {:ok, :ok} =
+             ProviderAccounts.mark_signed_in(db, id, %{"identityReason" => "not_checked"})
+
+    assert ProviderAccounts.get(db, id)["signedInAt"] > old_epoch
+    assert :unchanged = HarnessHealth.confirm_account_login_unusable(db, id, old_epoch)
+    assert %{"loginState" => "signed_in"} = ProviderAccounts.get(db, id)
+    assert {:ok, []} = DB.query(db, "SELECT accountId FROM account_login_failures")
+  end
+
+  @tag :tmp_dir
+  test "account login confirmation uses an authenticated rejection from the owning slot", %{
+    db: db,
+    tmp_dir: base
+  } do
+    alias Tightbeam.{Credentials, Homes, Placement}
+
+    host = Placement.local_host_name()
+
+    {:ok, %{"id" => id, "slot" => slot}} =
+      ProviderAccounts.onboarding_target(db, host, "openai", "codex", "new", "Probe")
+
+    assert {:ok, :ok} =
+             ProviderAccounts.mark_signed_in(db, id, %{"identityReason" => "not_checked"})
+
+    account = ProviderAccounts.get(db, id)
+    home = Homes.home_path(base, host, :codex, slot)
+    File.mkdir_p!(home)
+    path = Path.join(home, "auth.json")
+    File.write!(path, "{}")
+
+    for {response, rejected?} <- [
+          {{:ok, %{status: 401}}, true},
+          {{:ok, %{status: 403}}, false},
+          {{:ok, %{status: 200}}, false},
+          {{:error, :timeout}, false}
+        ] do
+      config = %{
+        base_dir: base,
+        db: db,
+        account_credential_transport: fn target, request ->
+          assert target.host_name == host
+          assert List.last(request.command) == path
+          response
+        end
+      }
+
+      assert Credentials.account_login_rejected?(config, account) == rejected?
+      assert %{"loginState" => "signed_in"} = ProviderAccounts.get(db, id)
+    end
+  end
+
   defp deliver_turn(db, session_key, claimed, started_at) do
     session = Org.get(db, session_key)
     turn = Map.put(claimed, :session_key, session_key)

@@ -82,30 +82,40 @@ defmodule Tightbeam.Credentials do
   @doc "Read the provider's current account response without refreshing the credential."
   def verify_account(
         config,
-        %{"harness" => harness, "kind" => kind, "loginState" => state} = account
+        %{"kind" => kind, "loginState" => state} = account
       )
       when kind in ["subscription", "api_key"] and state != "removed" do
-    with {:ok, %{target: target, home: home}} <- account_target(config, account) do
-      module = Harness.parse!(harness)
-      credential_kind = decode_kind(kind)
-      transport = &Tightbeam.Harness.Support.credential_transport/2
-
-      if module.credential_ready?(target, home) do
-        case module.credential_live?(target, home,
-               credential_kind: credential_kind,
-               transport: transport
-             ) do
-          :live -> {:verified, "live"}
-          {:dead, _} -> {:verified, "rejected_by_provider"}
-          {:unknown, _} -> {:verified, "unknown"}
-        end
-      else
-        {:verified, "file_unavailable"}
-      end
+    case account_liveness(config, account) do
+      :live -> {:verified, "live"}
+      {:dead, _} -> {:verified, "rejected_by_provider"}
+      {:unknown, _} -> {:verified, "unknown"}
+      :file_unavailable -> {:verified, "file_unavailable"}
+      {:error, _} = error -> error
     end
   end
 
   def verify_account(_config, _account), do: {:error, :unknown_account}
+
+  def account_login_rejected?(config, %{"kind" => "subscription"} = account) do
+    account_liveness(config, account) == {:dead, {:http_status, 401}}
+  end
+
+  defp account_liveness(config, %{"harness" => harness, "kind" => kind} = account) do
+    with {:ok, %{target: target, home: home}} <- account_target(config, account) do
+      module = Harness.parse!(harness)
+      credential_kind = decode_kind(kind)
+      transport = Map.get(config, :account_credential_transport, &Support.credential_transport/2)
+
+      if module.credential_ready?(target, home) do
+        module.credential_live?(target, home,
+          credential_kind: credential_kind,
+          transport: transport
+        )
+      else
+        :file_unavailable
+      end
+    end
+  end
 
   @doc "Resolve the lifecycle owner registered for a machine."
   @spec server(String.t()) :: GenServer.server()
