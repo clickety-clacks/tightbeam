@@ -255,6 +255,28 @@ defmodule Tightbeam.ProviderAccounts do
     end
   end
 
+  @doc false
+  def mark_signed_in(db, account_id, identity) do
+    now = System.system_time(:millisecond)
+
+    DB.transaction(db, fn txn ->
+      Txn.q(
+        txn,
+        """
+        UPDATE provider_accounts
+        SET loginState = 'signed_in', loginReason = 'ok',
+            identityKey = ?2, identityReason = ?3,
+            enabled = CASE WHEN loginReason = 'never_verified' THEN 1 ELSE enabled END,
+            signedInAt = ?4, updatedAt = ?4, rowVersion = MAX(rowVersion + 1, ?4)
+        WHERE id = ?1 AND loginState != 'removed'
+        """,
+        [account_id, identity["identityKey"], identity["identityReason"], now]
+      )
+
+      if Txn.changes(txn) == 1, do: :ok, else: {:error, :account_not_available_for_sign_in}
+    end)
+  end
+
   defp reserve_onboarding_account(db, host, provider, harness, label) do
     id = "acct_" <> Id.uuid4()
     now = System.system_time(:millisecond)

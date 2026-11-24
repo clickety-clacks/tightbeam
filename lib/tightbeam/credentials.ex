@@ -208,6 +208,15 @@ defmodule Tightbeam.Credentials do
     do:
       GenServer.call(server, {:cancel_account_onboard, provider, account_id, lease_id}, :infinity)
 
+  @doc false
+  def finish_account_onboard(provider, account_id, lease_id, config, server),
+    do:
+      GenServer.call(
+        server,
+        {:finish_account_onboard, provider, account_id, lease_id, config},
+        :infinity
+      )
+
   @doc "Begin an onboarding lease from the daemon's fixed credential directory."
   @spec begin_daemon_onboard(provider(), GenServer.server()) ::
           {:ok, String.t()} | {:error, term()}
@@ -835,6 +844,41 @@ defmodule Tightbeam.Credentials do
       %{id: ^lease_id, provider: ^provider, path: path} ->
         :ok = cleanup_staging!(state, path)
         {:reply, :ok, update_in(state.account_pending, &Map.delete(&1, account_id))}
+
+      _ ->
+        {:reply, {:error, :onboarding_lease_superseded}, state}
+    end
+  end
+
+  def handle_call({:finish_account_onboard, provider, account_id, lease_id, config}, _from, state) do
+    state = expire_account_stage(state, account_id)
+
+    case state.account_pending[account_id] do
+      %{id: ^lease_id, provider: ^provider, path: path, slot: slot} ->
+        db = state.provider_accounts_db
+
+        result =
+          with {:ok, %{"slot" => ^slot} = account} <-
+                 Tightbeam.ProviderAccounts.onboarding_target(
+                   db,
+                   state.machine,
+                   Atom.to_string(provider),
+                   Atom.to_string(harness_id(provider)),
+                   account_id,
+                   nil
+                 ),
+               {:ok, identity} <- install_account_stage(config, state, provider, account, path) do
+            {:ok, %{identity_unverified: identity["identityUnverified"] == true}}
+          end
+
+        case result do
+          {:ok, _} ->
+            :ok = cleanup_staging!(state, path)
+            {:reply, result, update_in(state.account_pending, &Map.delete(&1, account_id))}
+
+          _ ->
+            {:reply, result, state}
+        end
 
       _ ->
         {:reply, {:error, :onboarding_lease_superseded}, state}
@@ -1791,6 +1835,72 @@ defmodule Tightbeam.Credentials do
   # with what the operator was told. And a crash at any point after the mark
   # leaves the org readably failed, which is the honest reading of an
   # onboarding that did not finish.
+  defp install_account_stage(config, state, provider, account, staging_dir) do
+    alias Tightbeam.Harness.Support
+
+    source = staged_path(provider, staging_dir)
+    slot = account["slot"]
+    harness = harness_id(provider)
+    db = state.provider_accounts_db
+
+    with {:ok, %{target: target, home: home}} <- account_target(config, account) do
+      helper = Path.join(target.host_config[:cli_bin] || target.cli_bin, "tightbeam")
+      provider_name = Atom.to_string(provider)
+      inspect_argv = [helper, "account-identity", provider_name, source]
+      script = "exec " <> Enum.map_join(inspect_argv, " ", &Support.shell_quote/1)
+
+      with {output, 0} <- target.sh.(Support.catalog_probe_argv(target.host_config.ssh, script)),
+           {:ok, %{"stagedSha256" => digest} = staged} <- JSON.decode(output),
+           {:ok, identity} <-
+             Tightbeam.ProviderAccounts.check_sign_in_identity(db, account, staged) do
+        desired = %{harness: harness, machine: state.machine, rails: Rails.hook_settings(harness)}
+        %{home_path: ^home} = Homes.project_account(target, desired, slot)
+
+        destination = credential_path(state.base_dir, state.machine, provider, slot)
+
+        case with_idle_account_writer(config, account, fn _ ->
+               [helper, "account-promote", provider_name, source, destination, digest]
+             end) do
+          {:ok, {_output, 0}} ->
+            publish_account_login(db, state, provider, account, identity)
+
+          {:ok, {_output, _status}} ->
+            {:error, :staged_credential_install_failed}
+
+          {:error, _reason} = error ->
+            error
+        end
+      else
+        {:error, _reason} = error -> error
+        _ -> {:error, :staged_credential_identity_unavailable}
+      end
+    end
+  end
+
+  defp publish_account_login(db, state, provider, account, identity) do
+    metadata = %{
+      "provider" => Atom.to_string(provider),
+      "kind" => "subscription",
+      "onboarded" => true,
+      "terminal" => false,
+      "last_health" => "onboarded",
+      "onboarded_at_ms" => System.system_time(:millisecond)
+    }
+
+    with :ok <-
+           write_metadata_result(
+             Map.put(state, :account_slot, account["slot"]),
+             provider,
+             metadata
+           ),
+         {:ok, :ok} <- Tightbeam.ProviderAccounts.mark_signed_in(db, account["id"], identity) do
+      {:ok, identity}
+    else
+      {:ok, {:error, reason}} -> {:error, reason}
+      {:error, _reason} = error -> error
+    end
+  end
+
   defp finish_staged_onboard(state, provider, kind, path) do
     with :ok <- prepare_staged_activation(state, provider, kind),
          {:ok, credential} <- install_staged!(state, provider, kind, path) do
@@ -1990,7 +2100,13 @@ defmodule Tightbeam.Credentials do
   end
 
   defp metadata_path(state, provider) when is_map(state),
-    do: metadata_path(state.base_dir, state.machine, provider)
+    do:
+      metadata_path(
+        state.base_dir,
+        state.machine,
+        provider,
+        Map.get(state, :account_slot, "shared")
+      )
 
   defp metadata_path(base_dir, machine, provider),
     do: metadata_path(base_dir, machine, provider, "shared")

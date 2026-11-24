@@ -130,6 +130,81 @@ defmodule Tightbeam.CredentialsTest do
     assert :ok = Credentials.cancel_onboard(:openai, shared_lease, server)
   end
 
+  test "account finish installs only into its leased home and records the identity", %{base: base} do
+    alias Tightbeam.{DB, Placement, ProviderAccounts, Schema}
+
+    db = start_supervised!({DB, path: ":memory:", name: :account_finish_fixture})
+    assert :ok = Schema.ensure_all(db)
+    host = Placement.local_host_name()
+
+    assert {:ok, account} =
+             ProviderAccounts.onboarding_target(db, host, "openai", "codex", "new", "Second")
+
+    id = account["id"]
+    parent = self()
+
+    sh = fn
+      ["sh", "-c", script] ->
+        assert script =~ "account-identity"
+
+        {JSON.encode!(%{
+           "stagedSha256" => "fixture-digest",
+           "identityKey" => "fixture-key",
+           "identityReason" => nil
+         }), 0}
+
+      [
+        _helper,
+        "harness-exec",
+        _identity,
+        lease,
+        "--writer-lock",
+        _lock,
+        "--writer-receipt",
+        receipt,
+        "--",
+        _native,
+        "account-promote",
+        "openai",
+        source,
+        destination,
+        "fixture-digest"
+      ] ->
+        File.cp!(source, destination)
+        File.mkdir_p!(Path.dirname(receipt))
+        File.write!(receipt, "tightbeam-account-writer-v1\t#{lease}\t0\n")
+        send(parent, {:promoted, destination})
+        {"", 0}
+
+      ["cat", receipt] ->
+        {File.read!(receipt), 0}
+    end
+
+    server =
+      start_supervised!(
+        {Credentials,
+         name: :finish_account_fixture, machine: host, base_dir: base, provider_accounts_db: db}
+      )
+
+    assert {:ok, staging, lease} = Credentials.begin_account_onboard(:openai, account, server)
+    File.write!(Path.join(staging, "auth.json"), "synthetic")
+    config = %{base_dir: base, db: db, sh: sh}
+
+    assert {:ok, %{identity_unverified: false}} =
+             Credentials.finish_account_onboard(:openai, id, lease, config, server)
+
+    destination = Credentials.credential_path(base, host, :openai, id)
+    assert_receive {:promoted, ^destination}
+    assert File.read!(destination) == "synthetic"
+    refute File.exists?(Credentials.credential_path(base, host, :openai))
+
+    assert %{"identityKey" => "fixture-key", "loginState" => "signed_in", "enabled" => true} =
+             ProviderAccounts.get(db, id)
+
+    assert {:error, :onboarding_lease_superseded} =
+             Credentials.finish_account_onboard(:openai, id, lease, config, server)
+  end
+
   test "Cursor onboarding commands require the API-key ceremony" do
     assert Credentials.onboard_command(:cursor) ==
              "tightbeam onboard cursor --api-key"
