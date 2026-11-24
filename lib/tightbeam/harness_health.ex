@@ -1094,6 +1094,11 @@ defmodule Tightbeam.HarnessHealth do
     reason = ErrorDiagnostic.classified(reason)
     pre_request_refusal? = pre_request_model_selection_refusal?(failed_stage, reason, diagnostic)
     pi_typed_failure? = pi_typed_turn_failure?(session, reason)
+    observed_at = System.system_time(:millisecond)
+
+    if Keyword.get(opts, :provider_accounts_enabled, false) and is_binary(turn[:account_id]) do
+      Tightbeam.RateLimitReset.finish_account_trial_in_txn(txn, turn.seq, false, observed_at)
+    end
 
     case classify_turn_failure(reason) do
       nil ->
@@ -1122,8 +1127,6 @@ defmodule Tightbeam.HarnessHealth do
             [[assignment_id]] -> assignment_id
             [] -> nil
           end
-
-        observed_at = System.system_time(:millisecond)
 
         evidence_kind =
           if authoritative_provider_turn_failure?(session, reason),
@@ -1186,7 +1189,16 @@ defmodule Tightbeam.HarnessHealth do
           end
         end
 
-        Tightbeam.RateLimitReset.schedule_in_txn(txn, session, result, reason, observed_at)
+        if decision in [:switched, :late_failure, :no_replay, :all_exhausted] do
+          Tightbeam.RateLimitReset.schedule_account_in_txn(
+            txn,
+            session,
+            turn.account_id,
+            turn.seq
+          )
+        else
+          Tightbeam.RateLimitReset.schedule_in_txn(txn, session, result, reason, observed_at)
+        end
 
         after_harness_health_commit(result)
     end
@@ -1432,6 +1444,10 @@ defmodule Tightbeam.HarnessHealth do
     account_switching? =
       Keyword.get(opts, :provider_accounts_enabled, false) and
         Tightbeam.AccountSelection.switching_enabled_in_txn?(txn, harness)
+
+    if Keyword.get(opts, :provider_accounts_enabled, false) and is_binary(turn[:account_id]) do
+      Tightbeam.RateLimitReset.finish_account_trial_in_txn(txn, turn.seq, true, now)
+    end
 
     if account_switching? do
       Tightbeam.AccountSelection.clear_from_success_in_txn(txn, turn.seq, now)

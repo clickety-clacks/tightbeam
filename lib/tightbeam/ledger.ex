@@ -648,6 +648,7 @@ defmodule Tightbeam.Ledger do
                 if is_tuple(route) do
                   {account_id, _slot} = route
                   Txn.q(txn, "UPDATE turns SET accountId = ?2 WHERE seq = ?1", [seq, account_id])
+                  Tightbeam.RateLimitReset.claim_account_trial_in_txn(txn, account_id, seq)
                 end
 
                 decorated_prompt =
@@ -719,15 +720,19 @@ defmodule Tightbeam.Ledger do
     case Txn.q(
            txn,
            """
-           SELECT serving.accountId, account.slot, account.loginState
+           SELECT serving.accountId, account.slot, account.loginState, trial.firstTurnSeq,
+                  fence.adapterKey
            FROM sessions INNER JOIN account_serving AS serving
              ON sessions.harness = serving.harness AND sessions.host = serving.host
            LEFT JOIN provider_accounts AS account ON account.id = serving.accountId
+           LEFT JOIN account_reset_trials AS trial ON trial.accountId = account.id
+           LEFT JOIN harness_park_fences AS fence
+             ON fence.adapterKey = serving.harness || ':shared@' || serving.host
            WHERE sessions.sessionKey = ?1
            """,
            [session_key]
          ) do
-      [[id, slot, "signed_in"]] when is_binary(id) and is_binary(slot) -> {id, slot}
+      [[id, slot, "signed_in", nil, nil]] when is_binary(id) and is_binary(slot) -> {id, slot}
       [] -> :legacy
       _ -> :held
     end

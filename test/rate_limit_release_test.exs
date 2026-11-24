@@ -2,12 +2,14 @@ defmodule Tightbeam.RateLimitReleaseTest do
   use Tightbeam.TestCase, async: false
 
   alias Tightbeam.{
+    AccountSelection,
     DB,
     HarnessHealth,
     HarnessProcess,
     LaneManager,
     Ledger,
     Org,
+    ProviderAccounts,
     RateLimitReset,
     Wakes
   }
@@ -341,6 +343,165 @@ defmodule Tightbeam.RateLimitReleaseTest do
              ])
 
     assert due_at <= System.system_time(:millisecond)
+  end
+
+  test "an account reset ignores superseded evidence and leaves another account held", %{db: db} do
+    first = account(db, "First")
+    other = account(db, "Other")
+    previous = account_reset(db, first, 1, @past, @past + 60_000)
+    current = account_reset(db, first, 2, @past + 1, @past + 60_000)
+    _other_reset = account_reset(db, other, 3, @past, nil)
+
+    assert {:ok, :ok} = RateLimitReset.release(db, previous)
+    assert [%{"clearedAt" => nil}] = ProviderAccounts.limits(db, first)
+    assert {:ok, :ok} = RateLimitReset.release(db, current)
+    assert [%{"clearCause" => "reset_passed"}] = ProviderAccounts.limits(db, first)
+    assert [%{"clearedAt" => nil}] = ProviderAccounts.limits(db, other)
+  end
+
+  test "a fenced assumed reset and a fresh reading only request an account probe", %{db: db} do
+    first = account(db, "First")
+    other = account(db, "Other")
+    reset = account_reset(db, first, 1, @past, nil)
+    _reset = account_reset(db, other, 2, @past, nil)
+    {:ok, :no_launch} = HarnessProcess.begin_park(db, @key)
+
+    assert {:ok, :ok} = RateLimitReset.release(db, reset)
+
+    now = System.system_time(:millisecond)
+
+    assert {:ok, []} =
+             DB.query(
+               db,
+               """
+               INSERT INTO capacity_windows
+                 (accountId,windowId,windowScope,usedPercent,observedAt,readAttemptAt,freshness)
+               VALUES (?1,'primary','account',20,?2,?2,'current')
+               """,
+               [other, now]
+             )
+
+    assert {:ok, 0} =
+             DB.transaction(db, &AccountSelection.clear_from_reading_in_txn(&1, other, now))
+
+    assert [%{"clearedAt" => nil}] = ProviderAccounts.limits(db, first)
+    assert [%{"clearedAt" => nil}] = ProviderAccounts.limits(db, other)
+    assert HarnessProcess.parked?(db, @key)
+
+    assert {:ok, due} = DB.query(db, "SELECT accountId FROM account_recovery_due")
+    assert Enum.sort(due) == Enum.sort([[first], [other]])
+  end
+
+  test "the first retry after an assumed expiry keeps the standing limit on a re-hit", %{db: db} do
+    selected = account(db, "Selected")
+    assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, selected, 0)
+    :ok = Org.put_setting(db, AccountSelection.setting_key("claude"), "on")
+    reset = account_reset(db, selected, -1, @past, nil)
+    [%{"standingId" => standing_id}] = ProviderAccounts.limits(db, selected)
+    assert {:ok, :ok} = RateLimitReset.release(db, reset)
+    assert [%{"clearCause" => "assumed_expiry"}] = ProviderAccounts.limits(db, selected)
+
+    _seq = enqueue(db, "k1")
+    {:ok, turn} = Ledger.claim_next(db, "k1", "retry-lane", true)
+    error = %{@error | "message" => "You've hit your weekly limit"}
+    session = Org.get(db, "k1")
+
+    assert {:ok, _} =
+             DB.transaction(db, fn txn ->
+               assert Ledger.finish_in_txn(txn, turn.seq, "failed", error["message"],
+                        owner_lease: turn.owner_lease
+                      )
+
+               HarnessHealth.observe_turn_failure_in_txn(
+                 txn,
+                 session,
+                 Map.put(turn, :session_key, "k1"),
+                 :prompt,
+                 error,
+                 provider_accounts_enabled: true
+               )
+             end)
+
+    assert [%{"standingId" => ^standing_id}, %{"standingId" => ^standing_id}] =
+             ProviderAccounts.limits(db, selected)
+  end
+
+  test "the serving Claude account's stated reset admits one claim and leaves the incident open",
+       %{db: db} do
+    selected = account(db, "Selected")
+    assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, selected, 0)
+    {incident, _legacy} = observe_reset(db, "trial-limit", @error, @past)
+    reset = account_reset(db, selected, 1, @past, @past + 60_000)
+    first = enqueue(db, "k1")
+    _waiting = enqueue(db, "k2")
+
+    assert {:ok, :ok} = RateLimitReset.release(db, reset)
+    refute HarnessProcess.parked?(db, @key)
+    assert %{state: "open"} = HarnessHealth.get(db, incident.id)
+
+    assert {:ok, %{seq: ^first, account_id: ^selected}} =
+             Ledger.claim_next(db, "k1", "lane", true)
+
+    assert :held = Ledger.claim_next(db, "k2", "lane", true)
+  end
+
+  test "a stated reset leaves the fence up while another slot has an unsettled launch", %{db: db} do
+    selected = account(db, "Selected")
+    assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, selected, 0)
+    {_incident, _legacy} = observe_reset(db, "unsettled-slot", @error, @past)
+    reset = account_reset(db, selected, 1, @past, @past + 60_000)
+
+    :ok =
+      DB.execute(db, """
+      INSERT INTO harness_processes
+         (launchId,adapterKey,harness,preset,host,helperPath,identityPath,launchSequence,state,createdAt)
+      VALUES ('fixture-launch','claude:other@testhost','claude','other','testhost',
+              '/tmp/fixture-helper','/tmp/fixture-identity',1,'kill_failed',1)
+      """)
+
+    assert {:ok, :ok} = RateLimitReset.release(db, reset)
+    assert HarnessProcess.parked?(db, @key)
+    assert [%{"clearedAt" => nil}] = ProviderAccounts.limits(db, selected)
+    assert {:ok, [[^selected]]} = DB.query(db, "SELECT accountId FROM account_recovery_due")
+  end
+
+  defp account(db, label) do
+    {:ok, %{"id" => id}} =
+      ProviderAccounts.onboarding_target(db, "testhost", "anthropic", "claude", "new", label)
+
+    assert {:ok, :ok} =
+             ProviderAccounts.mark_signed_in(db, id, %{"identityReason" => "not_checked"})
+
+    id
+  end
+
+  defp account_reset(db, account_id, seq, observed_at, reset_at) do
+    {:ok, ref} =
+      DB.transaction(db, fn txn ->
+        :ok =
+          AccountSelection.record_exhaustion_in_txn(
+            txn,
+            account_id,
+            observed_at,
+            "authoritative-provider",
+            seq,
+            reset_at
+          )
+
+        :ok = RateLimitReset.schedule_account_in_txn(txn, %{session_key: "k1"}, account_id, seq)
+        suffix = "%:#{seq}"
+
+        [[wake_id]] =
+          Txn.q(
+            txn,
+            "SELECT wakeId FROM wakes WHERE consumer='rate_limit_reset' AND wakeId LIKE ?1",
+            [suffix]
+          )
+
+        %{wake_id: wake_id}
+      end)
+
+    ref
   end
 
   defp reset_error(reset_at) do

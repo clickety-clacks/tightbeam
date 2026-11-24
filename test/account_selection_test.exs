@@ -253,6 +253,7 @@ defmodule Tightbeam.AccountSelectionTest do
       assert {:ok, [["open"]]} = DB.query(db, "SELECT state FROM harness_health_incidents")
     end
 
+    :ok = Tightbeam.HarnessProcess.complete_park(db, {:codex, "shared", "fixture-host"})
     {_seq, _message} = enqueue_turn(db, "after-proof")
     {:ok, later} = Ledger.claim_next(db, "after-proof", "fixture-lane", true)
     deliver_turn(db, "after-proof", later, observed_at + 1)

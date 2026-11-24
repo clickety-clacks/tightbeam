@@ -12,7 +12,15 @@ defmodule Tightbeam.AccountSelection do
       failedTurnSeq INTEGER PRIMARY KEY REFERENCES turns(seq),
       standingId TEXT NOT NULL,
       redeliveryTurnSeq INTEGER UNIQUE REFERENCES turns(seq)
-    )
+    );
+    CREATE TABLE IF NOT EXISTS account_recovery_due (
+      accountId TEXT PRIMARY KEY REFERENCES provider_accounts(id),
+      requestedAt INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS account_reset_trials (
+      accountId TEXT PRIMARY KEY REFERENCES provider_accounts(id),
+      firstTurnSeq INTEGER UNIQUE REFERENCES turns(seq)
+    );
     """)
   end
 
@@ -167,7 +175,7 @@ defmodule Tightbeam.AccountSelection do
     id = "al_" <> Tightbeam.Id.uuid4()
 
     {reset_at, reset_source} =
-      if is_integer(reported_reset) and reported_reset > now,
+      if is_integer(reported_reset),
         do: {reported_reset, "provider_stated"},
         else: {now + @fresh_ms, "assumed"}
 
@@ -178,21 +186,42 @@ defmodule Tightbeam.AccountSelection do
         id, accountId, identityKey, scope, observedAt, lastObservedAt, resetAt, resetSource,
         standingId, evidenceKind, evidenceTurnSeq
       )
-      SELECT ?1, id, identityKey, 'account', ?3, ?3, ?4, ?5, ?1, ?6, ?7
-      FROM provider_accounts WHERE id = ?2
+      SELECT ?1, account.id, account.identityKey, 'account', ?3, ?3, ?4, ?5,
+             COALESCE((
+               SELECT previous.standingId FROM account_limits previous
+               JOIN turns failed ON failed.seq=?7 AND failed.accountId=account.id
+               WHERE previous.id=(
+                 SELECT latest.id FROM account_limits latest
+                 WHERE latest.accountId=account.id AND latest.scope='account'
+                 ORDER BY latest.observedAt DESC,latest.rowid DESC LIMIT 1
+               )
+                 AND previous.clearCause='assumed_expiry'
+                 AND failed.startedAt>=previous.clearedAt
+                 AND NOT EXISTS (
+                   SELECT 1 FROM turns delivered
+                   WHERE delivered.accountId=account.id AND delivered.status='delivered'
+                     AND delivered.startedAt>=previous.clearedAt AND delivered.endedAt<=?3
+                 )
+             ), ?1), ?6, ?7
+      FROM provider_accounts account WHERE account.id = ?2
       ON CONFLICT(accountId, scope) WHERE clearedAt IS NULL DO UPDATE SET
         lastObservedAt = MAX(account_limits.lastObservedAt, excluded.lastObservedAt),
         resetAt = CASE
-          WHEN excluded.resetSource = 'provider_stated' OR account_limits.resetSource = 'none'
+          WHEN excluded.resetSource = 'provider_stated' OR account_limits.resetSource != 'provider_stated'
           THEN excluded.resetAt ELSE account_limits.resetAt END,
         resetSource = CASE
-          WHEN excluded.resetSource = 'provider_stated' OR account_limits.resetSource = 'none'
+          WHEN excluded.resetSource = 'provider_stated' OR account_limits.resetSource != 'provider_stated'
           THEN excluded.resetSource ELSE account_limits.resetSource END,
         evidenceKind = excluded.evidenceKind,
         evidenceTurnSeq = excluded.evidenceTurnSeq
       """,
       [id, account_id, now, reset_at, reset_source, evidence, turn_seq]
     )
+
+    Txn.q(txn, "DELETE FROM account_recovery_due WHERE accountId=?1 AND requestedAt<=?2", [
+      account_id,
+      now
+    ])
 
     Txn.q(
       txn,
@@ -210,11 +239,10 @@ defmodule Tightbeam.AccountSelection do
   end
 
   def clear_from_reading_in_txn(txn, account_id, observed_at) do
-    Txn.q(
-      txn,
+    txn
+    |> Txn.q(
       """
-      UPDATE account_limits AS standing
-      SET clearedAt = ?2, clearCause = 'reading_below_limit'
+      SELECT standing.id FROM account_limits AS standing
       WHERE standing.clearedAt IS NULL AND standing.scope = 'account' AND (
         standing.accountId = ?1 OR
         standing.identityKey = (SELECT a.identityKey FROM provider_accounts AS a WHERE a.id = ?1)
@@ -238,8 +266,58 @@ defmodule Tightbeam.AccountSelection do
       """,
       [account_id, observed_at, observed_at - @fresh_ms]
     )
+    |> Enum.count(fn [id] ->
+      settle_limit_in_txn(txn, id, observed_at, "reading_below_limit") == :cleared
+    end)
+  end
 
-    Txn.changes(txn)
+  def settle_limit_in_txn(txn, limit_id, now, cause) do
+    case Txn.q(
+           txn,
+           """
+           SELECT account.id, fence.adapterKey
+           FROM account_limits standing
+           JOIN provider_accounts account ON account.id=standing.accountId
+           LEFT JOIN harness_park_fences fence
+             ON fence.adapterKey=account.harness || ':shared@' || account.host
+           WHERE standing.id=?1 AND standing.clearedAt IS NULL
+           """,
+           [limit_id]
+         ) do
+      [[_account_id, nil]] ->
+        clear_limit_in_txn(txn, limit_id, now, cause)
+        :cleared
+
+      [[account_id, _fence]] ->
+        request_probe_in_txn(txn, account_id, now)
+        :probe_due
+
+      [] ->
+        :already_cleared
+    end
+  end
+
+  def clear_limit_in_txn(txn, limit_id, now, cause) do
+    Txn.q(
+      txn,
+      "UPDATE account_limits SET clearedAt=?2,clearCause=?3 WHERE id=?1 AND clearedAt IS NULL",
+      [limit_id, now, cause]
+    )
+
+    :ok
+  end
+
+  def request_probe_in_txn(txn, account_id, now) do
+    Txn.q(
+      txn,
+      """
+      INSERT INTO account_recovery_due(accountId,requestedAt) VALUES (?1,?2)
+      ON CONFLICT(accountId) DO UPDATE SET requestedAt=MAX(requestedAt, excluded.requestedAt)
+      """,
+      [account_id, now]
+    )
+
+    :ok
   end
 
   def clear_from_success_in_txn(txn, turn_seq, now) do

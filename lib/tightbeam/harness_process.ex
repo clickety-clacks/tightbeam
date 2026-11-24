@@ -176,10 +176,10 @@ defmodule Tightbeam.HarnessProcess do
                        AND state IN ('launching','running','park_requested','kill_failed')
                        AND resolvedAt IS NULL
                     UNION ALL
-                    SELECT 1 FROM harness_park_fences WHERE adapterKey = ?1
+                    SELECT 1 FROM harness_park_fences WHERE adapterKey IN (?1, ?2)
                     LIMIT 1
                     """,
-                    [key_name(key)]
+                    [key_name(key), if(writer_lock, do: key_name({harness, "shared", host}))]
                   ) do
                [] ->
                  [[launch_sequence]] =
@@ -362,6 +362,19 @@ defmodule Tightbeam.HarnessProcess do
       ])
 
     count > 0
+  end
+
+  def route_unresolved_in_txn?(%DB.Txn{} = txn, harness, host) do
+    DB.Txn.q(
+      txn,
+      """
+      SELECT 1 FROM harness_processes
+      WHERE harness=?1 AND host=?2 AND resolvedAt IS NULL
+        AND state IN ('launching','running','park_requested','kill_failed')
+      LIMIT 1
+      """,
+      [harness, host]
+    ) != []
   end
 
   @doc "True while any unresolved durable launch or park request fences the key."
