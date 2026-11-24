@@ -1113,13 +1113,11 @@ defmodule Tightbeam.WorkItems do
 
     observe_item(txn, work_item_id, operation, source)
 
-    if operation == "coverage_changed" do
-      Tightbeam.WorkItemWaits.readdress_item_in_txn(txn, work_item_id, %{
-        "receiver" => source[:receiver],
-        "old_session" => source[:old_session],
-        "retiring_session" => source[:retiring_session]
-      })
-    end
+    Tightbeam.WorkItemWaits.readdress_item_in_txn(txn, work_item_id, %{
+      "receiver" => source[:receiver],
+      "old_session" => source[:old_session] || get_in(source, [:after, "holderKey"]),
+      "retiring_session" => source[:retiring_session]
+    })
 
     :ok
   end

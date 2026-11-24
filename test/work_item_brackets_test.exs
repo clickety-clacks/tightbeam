@@ -1911,12 +1911,18 @@ defmodule Tightbeam.WorkItemBracketsTest do
     reminder = routing_wake_id(ctx.db, item.id)
     rule_path = Path.join(ctx.law_base, "identity/rules/row-reaction-work-items.toml")
     rules = File.read!(rule_path)
-    # This additive link table is the only new schema object. Preserve existing
-    # work, wake and reaction rows while bootstrapping its predecessor shape.
+    # Boot the release predecessor without either additive wait table. Keep
+    # the installed rule bytes and the preexisting work, wake and reaction rows.
+    assert {:ok, _} = DB.query(ctx.db, "DROP TABLE work_item_wait_handoff_cards")
     assert {:ok, _} = DB.query(ctx.db, "DROP TABLE work_item_waits")
     assert :ok = Tightbeam.Schema.ensure_all(ctx.db)
     assert File.read!(rule_path) == rules
     assert routing_wake_id(ctx.db, item.id) == reminder
+
+    session(ctx.db, "upgraded-owner", "flynn")
+    update(ctx, item.id, %{delivery_owner_session_key: "upgraded-owner"})
+    assert %{session_key: "upgraded-owner"} =
+             Wakes.get(ctx.db, slate_wake_id(ctx.db, item.id))
 
     assert %{wait: %{active: true}} =
              record_item_wait(ctx, item.id, %{
