@@ -277,7 +277,7 @@ defmodule Tightbeam.AssignmentsTest do
     assert {:ok, [["open"]]} =
              DB.query(ctx.db, "SELECT state FROM work_items WHERE id=?1", [item.id])
 
-    assert {:ok, [[canceled_notice]]} =
+    assert {:ok, [[first_notice], [retirement_notice]]} =
              DB.query(
                ctx.db,
                """
@@ -294,7 +294,7 @@ defmodule Tightbeam.AssignmentsTest do
                [linked.id, item.id]
              )
 
-    assert is_binary(canceled_notice)
+    assert first_notice != retirement_notice
 
     assert {:ok, [[recipient, "pending"]]} =
              DB.query(
