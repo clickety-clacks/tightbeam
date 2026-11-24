@@ -1,6 +1,6 @@
 defmodule Tightbeam.WorkItemWaits do
   @moduledoc "Work-item ownership of existing dependency wakes; no separate scheduler."
-  alias Tightbeam.{DB, Wakes, RowReactions, Org, Gateway}
+  alias Tightbeam.{DB, Wakes, RowReactions, WorkItemCoverage, Gateway}
   alias Tightbeam.DB.Txn
 
   def enabled?, do: Application.get_env(:tightbeam, :work_item_waits_enabled, false) == true
@@ -409,16 +409,7 @@ defmodule Tightbeam.WorkItemWaits do
     end
   end
 
-  defp recipient(txn, id) do
-    [[owner, delivery, state]] =
-      Txn.q(
-        txn,
-        "SELECT w.ownerUserId,w.deliveryOwnerSessionKey,s.state FROM work_items w LEFT JOIN sessions s ON s.sessionKey=w.deliveryOwnerSessionKey WHERE w.id=?1",
-        [id]
-      )
-
-    if state == "active", do: delivery, else: Org.personal_session_key(owner)
-  end
+  defp recipient(txn, id), do: WorkItemCoverage.recipient_in_txn(txn, id)
 
   defp now, do: System.system_time(:millisecond)
   defp error(code, message), do: {:error, %{code: code, message: message}}

@@ -203,7 +203,7 @@ defmodule Tightbeam.WorkItemBracketsTest do
         do: assert(get(ctx, id).workItem.deliveryOwnerSessionKey == "successor")
   end
 
-  test "item-only custody transfer preserves routing and readdresses and rearms saved slate",
+  test "item-only custody transfer preserves routing and raises one new slate per bare item",
        ctx do
     owner = ctx.holder.owner_user_id
     source = Org.personal_session_key(owner)
@@ -234,14 +234,17 @@ defmodule Tightbeam.WorkItemBracketsTest do
     assert result["after"]["assignments"] == []
     assert routing_wake_id(ctx.db, bare.id) == routing
     assert Wakes.get(ctx.db, routing).session_key == source
-    assert slate_wake_id(ctx.db, drained.id) == slate
-    assert Wakes.get(ctx.db, slate).session_key == "successor"
-    assert item_wake_count(ctx.db, bare.id) == 1
-    assert item_wake_count(ctx.db, drained.id) == 1
+    current_slate = slate_wake_id(ctx.db, drained.id)
+    refute current_slate == slate
+    assert Wakes.get(ctx.db, slate).state == "canceled"
+    assert Wakes.get(ctx.db, current_slate).session_key == "successor"
+    assert Wakes.get(ctx.db, slate_wake_id(ctx.db, bare.id)).session_key == "successor"
     assert ctx.handlers["session-custody-transfer"].(call) == result
-    deliver_bracket_wake(ctx.db, Wakes.get(ctx.db, slate))
+    assert slate_wake_id(ctx.db, drained.id) == current_slate
+
+    deliver_bracket_wake(ctx.db, Wakes.get(ctx.db, current_slate))
     rearmed = Wakes.get(ctx.db, slate_wake_id(ctx.db, drained.id))
-    assert rearmed.wake_id != slate
+    assert rearmed.wake_id != current_slate
     assert rearmed.session_key == "successor"
   end
 
@@ -1033,7 +1036,8 @@ defmodule Tightbeam.WorkItemBracketsTest do
     # Durable row (survives a crash between commit and any delivery — no callback).
     assert wake.state == "pending"
     assert wake.session_key == Org.personal_session_key("flynn")
-    assert wake.prompt =~ "slate clear"
+    assert wake.prompt =~ "Assignment #{a.id} was completed by session:holder."
+    assert wake.prompt =~ "Open a card, record a wait, close, icebox, or fail the item."
 
     {:ok, a2} = disp_assign(ctx, {:user, "flynn"}, "holder", "w2", item.id)
     assert a2.workItemId == item.id

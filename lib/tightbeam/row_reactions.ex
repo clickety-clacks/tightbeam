@@ -43,6 +43,11 @@ defmodule Tightbeam.RowReactions do
           }),
         "after" => after_row,
         "sourceAfter" => source[:after],
+        "coverage" => stringify(
+          source
+          |> Map.put_new(:old_session, get_in(source, [:after, "holderKey"]))
+          |> Map.take([:receiver, :old_session, :retiring_session, :actor])
+        ),
         "transition" => if(transition, do: JSON.decode!(JSON.encode!(transition)))
       }
 

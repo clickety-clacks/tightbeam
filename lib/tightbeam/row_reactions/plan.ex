@@ -184,7 +184,10 @@ defmodule Tightbeam.RowReactions.Plan do
     plans =
       Enum.map(plans, fn plan ->
         if plan.selected do
-          value = Expression.evaluate(plan.value, plan.context)
+          value =
+            plan.value
+            |> Expression.evaluate(plan.context)
+            |> coverage_notice(plan, event, facts)
           scoped? = scope_matches?(plan.rail, event, facts, value)
 
           plan
@@ -401,7 +404,8 @@ defmodule Tightbeam.RowReactions.Plan do
   # rail revision. The durable source remains wait_ended; only these two notice
   # families reuse their existing initial-bracket expressions for resumption.
   defp context(rail, event, facts) do
-    evaluated_event = item_wait_resume_event(rail, event, facts)
+    evaluated_event =
+      rail |> coverage_notice_event(event) |> then(&item_wait_resume_event(rail, &1, facts))
 
     Enum.reduce(rail.bindings, base_context(rail, evaluated_event, facts), fn binding, context ->
       Map.put(context, binding["name"], Expression.evaluate(binding["value"], context))
@@ -460,6 +464,57 @@ defmodule Tightbeam.RowReactions.Plan do
   end
 
   defp base_context(_rail, event, facts), do: %{"event" => event, "facts" => facts}
+
+  # Installed r05 rules already understand the initial last-close bracket. Use
+  # that bracket for owner changes too, while retaining the real durable event.
+  defp coverage_notice_event(
+         %{family: "r05-work-item"},
+         %{"kind" => "work_item_observation", "operation" => "coverage_changed"} = event
+       ),
+       do: Map.put(event, "operation", "assignment_closed")
+
+  defp coverage_notice_event(_rail, event), do: event
+
+  defp coverage_notice(
+         value,
+         %{kind: "notice", family: "r05-work-item"},
+         %{"kind" => "work_item_observation"} = event,
+         %{"work_item" => item, "coverage_recipient" => recipient}
+       ) do
+    if event["operation"] in ["assignment_closed", "coverage_changed"] do
+      details = coverage_notice_details(event)
+
+      value
+      |> Map.put("session_key", recipient)
+      |> Map.put(
+        "prompt",
+        "Work item #{item["id"]} (#{item["title"]}) is open with no open assignment. " <>
+          details <>
+          "Open a card, record a wait, close, icebox, or fail the item."
+      )
+    else
+      value
+    end
+  end
+
+  defp coverage_notice(value, _plan, _event, _facts), do: value
+
+  defp coverage_notice_details(%{"sourceAfter" => %{"id" => id, "outcome" => outcome} = card}) do
+    actor =
+      Enum.find_value(~w(Session User Process), fn kind ->
+        if id = card["closedBy" <> kind], do: "#{String.downcase(kind)}:#{id}"
+      end)
+
+    "Assignment #{id} was #{outcome} by #{actor || "an unrecorded principal"}. "
+  end
+
+  defp coverage_notice_details(%{"principal" => %{"kind" => kind, "id" => id}}),
+    do: "Delivery ownership changed through #{kind}:#{id}. "
+
+  defp coverage_notice_details(%{"coverage" => %{"actor" => actor}}),
+    do: "The delivery owner was retired by #{actor}. "
+
+  defp coverage_notice_details(_event), do: "Delivery ownership changed. "
 
   defp text!(value) when is_binary(value) and value != "", do: value
   defp text!(_), do: raise(ArgumentError, "reaction name must be nonempty text")

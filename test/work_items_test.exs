@@ -586,7 +586,7 @@ defmodule Tightbeam.WorkItemsTest do
     end
   end
 
-  test "handoff creates or binds an item and delivers its brief without opening an assignment",
+  test "handoff opens one coordination card for the delivery owner and delivers its brief",
        ctx do
     alias Tightbeam.Firehose.Hub
 
@@ -613,23 +613,14 @@ defmodule Tightbeam.WorkItemsTest do
     assert new_item.deliveryOwnerSessionKey == owner
     assert new_item.title == "New handoff"
 
-    assert {:ok, [[new_routing, "pending"]]} =
-             DB.query(
-               ctx.db,
-               "SELECT wi.routingWakeId,w.state FROM work_items wi JOIN wakes w ON w.wakeId=wi.routingWakeId WHERE wi.id=?1",
-               [new_item.id]
-             )
-
-    assert is_binary(new_routing)
-
     created_notice =
       drain_firehose_notices(hub)
       |> Enum.find(&(&1["class"] == "work_item.created"))
 
     assert created_notice
     assert created_notice["payload"]["id"] == new_item.id
-    assert created_notice["payload"]["holders"] == []
-    assert created_notice["payload"]["started"] == false
+    assert created_notice["payload"]["holders"] == [owner]
+    assert created_notice["payload"]["started"] == true
     assert created_notice["payload"]["attestCounts"] == %{}
     assert created_notice["payload"]["verdictCounts"] == %{}
     assert created_notice["payload"]["effectiveCommitRefs"] == []
@@ -650,9 +641,6 @@ defmodule Tightbeam.WorkItemsTest do
 
     existing = create(ctx, {:user, "flynn"}, %{title: "Existing handoff"})
 
-    assert {:ok, [[existing_routing]]} =
-             DB.query(ctx.db, "SELECT routingWakeId FROM work_items WHERE id=?1", [existing.id])
-
     existing_brief = "Take ownership of the existing item."
 
     assert {:ok, %{created: false, wakeScheduled: true, workItem: existing_item}} =
@@ -671,21 +659,14 @@ defmodule Tightbeam.WorkItemsTest do
     assert existing_item.title == existing.title
     assert existing_item.deliveryOwnerSessionKey == owner
 
-    assert {:ok, [[^existing_routing, "pending"]]} =
-             DB.query(
-               ctx.db,
-               "SELECT wi.routingWakeId,w.state FROM work_items wi JOIN wakes w ON w.wakeId=wi.routingWakeId WHERE wi.id=?1",
-               [existing.id]
-             )
-
     updated_notice =
       drain_firehose_notices(hub)
       |> Enum.find(&(&1["class"] == "work_item.updated"))
 
     assert updated_notice
     assert updated_notice["payload"]["id"] == existing.id
-    assert updated_notice["payload"]["holders"] == []
-    assert updated_notice["payload"]["started"] == false
+    assert updated_notice["payload"]["holders"] == [owner]
+    assert updated_notice["payload"]["started"] == true
     assert updated_notice["payload"]["attestCounts"] == %{}
     assert updated_notice["payload"]["verdictCounts"] == %{}
     assert updated_notice["payload"]["effectiveCommitRefs"] == []
@@ -704,12 +685,38 @@ defmodule Tightbeam.WorkItemsTest do
 
     assert existing_prompt =~ existing_brief
 
-    assert {:ok, [[0]]} =
-             DB.query(
+    assert %{created: false, wakeScheduled: true} =
+             WorkItems.__handle__(
                ctx.db,
-               "SELECT COUNT(*) FROM assignments WHERE workItemId IN (?1, ?2)",
-               [new_item.id, existing.id]
+               "work-item-handoff",
+               handoff_call({:user, "flynn"}, %{
+                 work_item_id: existing.id,
+                 delivery_owner_session_key: owner,
+                 brief: existing_brief
+               })
              )
+
+    for item <- [new_item, existing_item] do
+      assert {:ok, [[card_id, ^owner, "flynn", "coordination"]]} =
+               DB.query(
+                 ctx.db,
+                 """
+                 SELECT a.id,a.holderKey,a.openedByUser,e.effectKind
+                 FROM assignments a JOIN assignment_effects e ON e.assignmentId=a.id
+                 WHERE a.workItemId=?1 AND a.state='open'
+                 """,
+                 [item.id]
+               )
+
+      assert {:ok, [[count]]} =
+               DB.query(
+                 ctx.db,
+                 "SELECT COUNT(*) FROM wakes WHERE work_item_id=?1 AND assignmentId=?2 AND prompt LIKE 'Delivery-owner handoff for work item %'",
+                 [item.id, card_id]
+               )
+
+      assert count >= 1
+    end
   end
 
   test "handoff input refusals say which selector or field to correct", ctx do
@@ -865,6 +872,11 @@ defmodule Tightbeam.WorkItemsTest do
              )
 
     assert {:ok, [[^wakes_before]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM wakes")
+
+    assert {:ok, [[0]]} =
+             DB.query(ctx.db, "SELECT COUNT(*) FROM assignments WHERE workItemId=?1", [
+               existing.id
+             ])
   end
 
   test "Proof 1: an item created during a running turn carries that seq with known = 1; created with no running turn carries NULL with known = 1",

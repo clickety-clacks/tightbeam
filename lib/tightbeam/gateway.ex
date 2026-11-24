@@ -13488,9 +13488,11 @@ defmodule Tightbeam.Gateway do
        ) do
     assignments = Assignments.interrupt_for_retire_in_txn(txn, session_key, owner, principal)
 
+
     Org.retire_in_txn(txn, session_key, principal,
       defer_harklight: true,
-      defer_people_messages: true
+      defer_people_messages: true,
+      interrupted_work_items: Enum.map(assignments, & &1.work_item_id)
     )
 
     Ledger.drain_queued_for_retire_in_txn(txn, session_key, drain_reason)

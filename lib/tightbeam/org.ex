@@ -1268,7 +1268,7 @@ defmodule Tightbeam.Org do
     raise ArgumentError, "retirement requires a non-empty principal"
   end
 
-  defp retire_active_in_txn(txn, session_key, _principal, opts) do
+  defp retire_active_in_txn(txn, session_key, principal, opts) do
     retirement_epoch = now()
     Tightbeam.Retirements.retiring_in_txn(txn, [session_key])
 
@@ -1305,6 +1305,28 @@ defmodule Tightbeam.Org do
     Tightbeam.SentinelSubscriptions.end_session_in_txn(txn, session_key)
 
     readdress_retirement_notices_in_txn!(txn, session_key)
+
+    closed_items = Keyword.get(opts, :interrupted_work_items, [])
+
+    Txn.q(
+      txn,
+      "SELECT id FROM work_items WHERE deliveryOwnerSessionKey=?1 AND state='open' ORDER BY id",
+      [session_key]
+    )
+    |> Enum.each(fn [item_id] ->
+      unless item_id in closed_items do
+        Tightbeam.WorkItems.observe_coverage_in_txn(txn, item_id, %{
+          kind: "delivery_owner_retired",
+          id: session_key <> ":" <> Integer.to_string(retirement_epoch),
+          at: retirement_epoch,
+          old_session: session_key,
+          retiring_session: session_key,
+          actor: principal
+        })
+
+        Wakes.readdress_accountability_notices_in_txn(txn, item_id)
+      end
+    end)
 
     session = stamp_session_change_in_txn(txn, session_key, retirement_epoch)
     publish_session_in_txn(txn, "session.retired", session)

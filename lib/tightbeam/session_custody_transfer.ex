@@ -220,13 +220,6 @@ defmodule Tightbeam.SessionCustodyTransfer do
 
     update_ids!(
       txn,
-      selected.work_items,
-      "UPDATE work_items SET deliveryOwnerSessionKey=?2 WHERE id=?1 AND deliveryOwnerSessionKey=?3 AND state='open'",
-      [target, source]
-    )
-
-    update_ids!(
-      txn,
       selected.openers,
       "UPDATE assignments SET currentOpenerSessionKey=?2 WHERE id=?1 AND COALESCE(currentOpenerSessionKey,openedBySession)=?3 AND state='open'",
       [target, source]
@@ -291,7 +284,12 @@ defmodule Tightbeam.SessionCustodyTransfer do
     )
 
     Enum.each(selected.work_items, fn item_id ->
-      Wakes.readdress_accountability_notices_in_txn(txn, item_id)
+      Tightbeam.WorkItems.transfer_delivery_owner_in_txn(txn, item_id, source, target, %{
+        kind: "session_custody_transfer",
+        id: event,
+        at: at,
+        principal: call.principal
+      })
       WorkItemSummary.publish_change_in_txn(txn, item_id, call)
     end)
 
