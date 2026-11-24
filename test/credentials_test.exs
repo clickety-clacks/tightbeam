@@ -77,6 +77,59 @@ defmodule Tightbeam.CredentialsTest do
              MapSet.new([shared, additional, other_provider])
   end
 
+  test "account staging is bound to its selected slot and cannot consume a legacy lease", %{
+    base: base
+  } do
+    host = "fixture-host"
+
+    server =
+      start_supervised!(
+        {Credentials, name: :account_stage_fixture, machine: host, base_dir: base}
+      )
+
+    account = fn ->
+      id = "acct_" <> Tightbeam.Id.uuid4()
+
+      %{
+        "id" => id,
+        "host" => host,
+        "provider" => "openai",
+        "kind" => "subscription",
+        "slot" => id
+      }
+    end
+
+    first = account.()
+    second = account.()
+    first_id = first["id"]
+    second_id = second["id"]
+    assert {:ok, shared_path, shared_lease} = Credentials.begin_onboard(:openai, server)
+
+    assert {:ok, first_path, first_lease} =
+             Credentials.begin_account_onboard(:openai, first, server)
+
+    assert {:ok, second_path, second_lease} =
+             Credentials.begin_account_onboard(:openai, second, server)
+
+    assert length(Enum.uniq([shared_path, first_path, second_path])) == 3
+
+    assert {:error, :onboarding_lease_superseded} =
+             Credentials.account_onboarding_stage(:openai, second_id, first_lease, server)
+
+    assert {:error, :onboarding_lease_superseded} =
+             Credentials.cancel_account_onboard(:openai, first_id, shared_lease, server)
+
+    assert {:ok, %{path: ^second_path, slot: ^second_id}} =
+             Credentials.account_onboarding_stage(:openai, second_id, second_lease, server)
+
+    assert :ok = Credentials.cancel_account_onboard(:openai, first_id, first_lease, server)
+    refute File.exists?(first_path)
+    assert File.dir?(shared_path)
+    assert File.dir?(second_path)
+    assert :ok = Credentials.cancel_account_onboard(:openai, second_id, second_lease, server)
+    assert :ok = Credentials.cancel_onboard(:openai, shared_lease, server)
+  end
+
   test "Cursor onboarding commands require the API-key ceremony" do
     assert Credentials.onboard_command(:cursor) ==
              "tightbeam onboard cursor --api-key"

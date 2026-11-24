@@ -195,6 +195,19 @@ defmodule Tightbeam.Credentials do
   def begin_onboard(provider, server \\ __MODULE__),
     do: GenServer.call(server, {:begin_onboard, provider}, :infinity)
 
+  @doc false
+  def begin_account_onboard(provider, account, server),
+    do: GenServer.call(server, {:begin_account_onboard, provider, account}, :infinity)
+
+  @doc false
+  def account_onboarding_stage(provider, account_id, lease_id, server),
+    do: GenServer.call(server, {:account_onboarding_stage, provider, account_id, lease_id})
+
+  @doc false
+  def cancel_account_onboard(provider, account_id, lease_id, server),
+    do:
+      GenServer.call(server, {:cancel_account_onboard, provider, account_id, lease_id}, :infinity)
+
   @doc "Begin an onboarding lease from the daemon's fixed credential directory."
   @spec begin_daemon_onboard(provider(), GenServer.server()) ::
           {:ok, String.t()} | {:error, term()}
@@ -607,6 +620,7 @@ defmodule Tightbeam.Credentials do
        onboarding_lease_ms: Keyword.get(opts, :onboarding_lease_ms, 1_800_000),
        present_but_unverified: %{},
        pending: %{},
+       account_pending: %{},
        status_reads: %{},
        last_status: %{},
        provider_accounts_db: Keyword.get(opts, :provider_accounts_db),
@@ -761,6 +775,70 @@ defmodule Tightbeam.Credentials do
       )
       when is_map_key(pending, provider) do
     defer_credential_call(provider, request, from, state)
+  end
+
+  def handle_call({:begin_account_onboard, provider, account}, _from, state)
+      when provider in [:openai, :anthropic] do
+    account_id = account["id"]
+
+    with %{
+           "host" => host,
+           "provider" => provider_name,
+           "id" => "acct_" <> _,
+           "slot" => slot,
+           "kind" => "subscription"
+         } <- account,
+         true <- host == state.machine and provider_name == Atom.to_string(provider),
+         true <- slot == "shared" or slot == account_id,
+         :ok <- state.gate.(provider) do
+      state = expire_account_stage(state, account_id)
+
+      if Map.has_key?(state.account_pending, account_id) do
+        {:reply, {:error, :account_onboarding_in_progress}, state}
+      else
+        path = onboarding_staging_path(state, provider)
+        lease_id = Tightbeam.Id.uuid4()
+        :ok = prepare_staging!(state, path)
+
+        lease = %{
+          id: lease_id,
+          provider: provider,
+          slot: slot,
+          path: path,
+          expires_at: state.now.() + div(state.onboarding_lease_ms, 1000)
+        }
+
+        {:reply, {:ok, path, lease_id}, put_in(state.account_pending[account_id], lease)}
+      end
+    else
+      {:error, reason} -> {:reply, {:error, reason}, state}
+      _ -> {:reply, {:error, :account_not_available_for_sign_in}, state}
+    end
+  end
+
+  def handle_call({:account_onboarding_stage, provider, account_id, lease_id}, _from, state) do
+    state = expire_account_stage(state, account_id)
+
+    case state.account_pending[account_id] do
+      %{id: ^lease_id, provider: ^provider} = lease ->
+        {:reply, {:ok, lease}, state}
+
+      _ ->
+        {:reply, {:error, :onboarding_lease_superseded}, state}
+    end
+  end
+
+  def handle_call({:cancel_account_onboard, provider, account_id, lease_id}, _from, state) do
+    state = expire_account_stage(state, account_id)
+
+    case state.account_pending[account_id] do
+      %{id: ^lease_id, provider: ^provider, path: path} ->
+        :ok = cleanup_staging!(state, path)
+        {:reply, :ok, update_in(state.account_pending, &Map.delete(&1, account_id))}
+
+      _ ->
+        {:reply, {:error, :onboarding_lease_superseded}, state}
+    end
   end
 
   def handle_call({:begin_onboard, provider}, _from, state) do
@@ -1217,6 +1295,19 @@ defmodule Tightbeam.Credentials do
   # provider health — `record_onboarding_failure!` no-ops for `:lease_expired` —
   # because a timeout observed nothing about the credential; recording one as a
   # verdict would be a failure stored as a plausible fact.
+  defp expire_account_stage(state, account_id) do
+    now = state.now.()
+
+    case state.account_pending[account_id] do
+      %{expires_at: expires_at, path: path} when expires_at <= now ->
+        :ok = cleanup_staging!(state, path)
+        update_in(state.account_pending, &Map.delete(&1, account_id))
+
+      _ ->
+        state
+    end
+  end
+
   defp expire_lease(state, provider) do
     with {:ok, %{path: path, expires_at: expires_at}} <- Map.fetch(state.pending, provider),
          true <- expires_at <= state.now.() do
