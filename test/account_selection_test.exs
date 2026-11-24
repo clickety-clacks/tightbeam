@@ -1,7 +1,16 @@
 defmodule Tightbeam.AccountSelectionTest do
   use Tightbeam.TestCase, async: false
 
-  alias Tightbeam.{AccountSelection, DB, ProviderAccounts, Schema}
+  alias Tightbeam.{
+    AccountSelection,
+    DB,
+    HarnessHealth,
+    Ledger,
+    Org,
+    ProviderAccounts,
+    Schema,
+    Wakes
+  }
 
   setup do
     db = start_supervised!({DB, path: ":memory:", name: :account_selection_fixture})
@@ -117,6 +126,176 @@ defmodule Tightbeam.AccountSelectionTest do
 
     assert %{"accountId" => ^next, "revision" => 2} =
              ProviderAccounts.serving(db, "codex", "fixture-host")
+  end
+
+  test "a failed turn replays once on each eligible account before opening a fence", %{db: db} do
+    first = account(db, "First")
+    second = account(db, "Second")
+    third = account(db, "Third")
+    assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first, 0)
+    :ok = Org.put_setting(db, AccountSelection.setting_key("codex"), "on")
+    now = System.system_time(:millisecond)
+    window(db, second, "primary", "account", 60, now + 60_000, now)
+    {original, message_id} = enqueue_turn(db, "fixture")
+
+    for id <- [first, second, third] do
+      {:ok, claimed} = Ledger.claim_next(db, "fixture", "fixture-lane", true)
+      assert claimed.account_id == id
+      if id == first, do: assert(claimed.seq == original)
+      fail_turn(db, "fixture", claimed)
+
+      assert {:ok, 0} =
+               DB.transaction(db, &Wakes.redeliver_account_switch_in_txn(&1, claimed.seq))
+
+      if id != third do
+        assert_no_fence(db)
+      end
+    end
+
+    assert {:ok, [[1]]} = DB.query(db, "SELECT COUNT(*) FROM harness_health_incidents")
+    assert {:ok, [[1]]} = DB.query(db, "SELECT COUNT(*) FROM harness_park_fences")
+
+    assert {:ok, [[^first], [^second], [^third]]} =
+             DB.query(
+               db,
+               "SELECT accountId FROM turns WHERE status='failed' AND messageId=?1 ORDER BY seq",
+               [message_id]
+             )
+
+    assert {:ok, [[0]]} =
+             DB.query(db, "SELECT COUNT(*) FROM turns WHERE status='queued' AND messageId=?1", [
+               message_id
+             ])
+
+    assert {:ok, [[3, 2]]} =
+             DB.query(
+               db,
+               "SELECT COUNT(*),COUNT(redeliveryTurnSeq) FROM account_turn_limit_attempts"
+             )
+  end
+
+  test "late failures keep the usable selection and leave prompt wakes to their own retry", %{
+    db: db
+  } do
+    first = account(db, "First")
+    second = account(db, "Second")
+    assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first, 0)
+    :ok = Org.put_setting(db, AccountSelection.setting_key("codex"), "on")
+
+    missed =
+      for {session_key, wake?} <- [{"initial", false}, {"late", false}, {"late-wake", true}] do
+        {_seq, message_id} = enqueue_turn(db, session_key, wake?)
+        {:ok, claimed} = Ledger.claim_next(db, session_key, "fixture-lane", true)
+        assert claimed.account_id == first
+        {session_key, claimed, message_id}
+      end
+
+    Enum.each(missed, fn {session_key, turn, _} ->
+      fail_turn(db, session_key, turn)
+      assert_no_fence(db)
+    end)
+
+    assert %{"accountId" => ^second, "revision" => 2} =
+             ProviderAccounts.serving(db, "codex", "fixture-host")
+
+    for {session_key, turn, message_id} <- missed do
+      if session_key == "late-wake" do
+        assert {:ok, [[retry]]} =
+                 DB.query(
+                   db,
+                   "SELECT retryWakeId FROM wake_retry_attempts WHERE sourceTurnSeq=?1",
+                   [
+                     turn.seq
+                   ]
+                 )
+
+        assert is_binary(retry)
+
+        assert {:ok, [[0]]} =
+                 DB.query(
+                   db,
+                   "SELECT COUNT(*) FROM turns WHERE sessionKey=?1 AND status='queued'",
+                   [
+                     session_key
+                   ]
+                 )
+      else
+        assert {:ok, %{account_id: ^second, message_id: ^message_id}} =
+                 Ledger.claim_next(db, session_key, "fixture-lane", true)
+      end
+    end
+  end
+
+  defp enqueue_turn(db, session_key, wake? \\ false) do
+    {:ok, []} =
+      DB.query(
+        db,
+        """
+        INSERT INTO sessions
+          (sessionKey, displayName, ownerUserId, origin, archetype, identityName, harness,
+           provider, model, thinkingLevel, host, createdAt, updatedAt)
+        VALUES (?1, 'Fixture', 'fixture', 'user:fixture', 'default', 'default', 'codex',
+                'openai', 'fixture-model', 'medium', 'fixture-host', 1, 1)
+        """,
+        [session_key]
+      )
+
+    wake_id =
+      if wake? do
+        Wakes.schedule(db, %{
+          session_key: session_key,
+          origin: "user:fixture",
+          prompt: "original prompt",
+          due_at: System.system_time(:millisecond)
+        }).wake_id
+      end
+
+    {:appended, message} =
+      Tightbeam.Projection.append(db, %{
+        session_key: session_key,
+        role: "user",
+        content: "original prompt",
+        sender: "user:fixture"
+      })
+
+    {:ok, original} =
+      Ledger.enqueue(db, %{
+        session_key: session_key,
+        message_id: message.id,
+        wake_id: wake_id,
+        origin: "user:fixture",
+        prompt: "original prompt"
+      })
+
+    {original, message.id}
+  end
+
+  defp assert_no_fence(db) do
+    assert {:ok, [[0]]} = DB.query(db, "SELECT COUNT(*) FROM harness_health_incidents")
+    assert {:ok, [[0]]} = DB.query(db, "SELECT COUNT(*) FROM harness_park_fences")
+  end
+
+  defp fail_turn(db, session_key, claimed) do
+    session = Org.get(db, session_key)
+    turn = Map.put(claimed, :session_key, session_key)
+
+    assert {:ok, _} =
+             DB.transaction(db, fn txn ->
+               assert Ledger.finish_in_txn(txn, turn.seq, "failed", "provider usage limit",
+                        owner_lease: turn.owner_lease
+                      )
+
+               Wakes.preserve_failed_intent_for_terminal_in_txn(txn, turn.seq)
+
+               HarnessHealth.observe_turn_failure_in_txn(
+                 txn,
+                 session,
+                 turn,
+                 :prompt,
+                 %{"data" => %{"codexErrorInfo" => "usageLimitExceeded"}},
+                 provider_accounts_enabled: true
+               )
+             end)
   end
 
   defp account(db, label) do

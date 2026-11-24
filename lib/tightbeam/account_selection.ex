@@ -1,9 +1,20 @@
 defmodule Tightbeam.AccountSelection do
   @moduledoc false
 
+  alias Tightbeam.DB
   alias Tightbeam.DB.Txn
 
   @fresh_ms 30 * 60 * 1_000
+
+  def ensure_schema(db) do
+    DB.execute(db, """
+    CREATE TABLE IF NOT EXISTS account_turn_limit_attempts (
+      failedTurnSeq INTEGER PRIMARY KEY REFERENCES turns(seq),
+      standingId TEXT NOT NULL,
+      redeliveryTurnSeq INTEGER UNIQUE REFERENCES turns(seq)
+    )
+    """)
+  end
 
   def setting_key(harness), do: "account-switching:" <> harness
 
@@ -23,10 +34,13 @@ defmodule Tightbeam.AccountSelection do
              [harness, host]
            ) do
         [[^account_id, revision]] ->
-          switch_from_exhausted(txn, harness, host, account_id, revision, observed_at)
+          switch_from_exhausted(txn, harness, host, account_id, revision, observed_at, turn_seq)
 
         [[current, _revision]] when is_binary(current) ->
-          :late_failure
+          case ranked_accounts(txn, harness, host, account_id, observed_at) do
+            [] -> :all_exhausted
+            candidates -> if current in candidates, do: :late_failure, else: :no_replay
+          end
 
         _ ->
           :all_exhausted
@@ -36,8 +50,13 @@ defmodule Tightbeam.AccountSelection do
     end
   end
 
-  defp switch_from_exhausted(txn, harness, host, account_id, revision, now) do
-    case next_in_txn(txn, harness, host, account_id, now) do
+  defp switch_from_exhausted(txn, harness, host, account_id, revision, now, turn_seq) do
+    candidates = ranked_accounts(txn, harness, host, account_id, now)
+
+    candidate =
+      Enum.find(candidates, &untried_in_pass?(txn, turn_seq, &1)) || List.first(candidates)
+
+    case candidate do
       nil ->
         :all_exhausted
 
@@ -57,6 +76,10 @@ defmodule Tightbeam.AccountSelection do
   end
 
   def next_in_txn(txn, harness, host, current_account, now) do
+    txn |> ranked_accounts(harness, host, current_account, now) |> List.first()
+  end
+
+  defp ranked_accounts(txn, harness, host, current_account, now) do
     txn
     |> Txn.q(
       """
@@ -93,11 +116,25 @@ defmodule Tightbeam.AccountSelection do
         {band, first, second} -> [{band, first, second, signed_in_at || 0, id}]
       end
     end)
-    |> Enum.min(fn -> nil end)
-    |> case do
-      nil -> nil
-      {_band, _first, _second, _signed_in_at, id} -> id
-    end
+    |> Enum.sort()
+    |> Enum.map(fn {_band, _first, _second, _signed_in_at, id} -> id end)
+  end
+
+  def untried_in_pass?(txn, failed_turn_seq, candidate_id) do
+    Txn.q(
+      txn,
+      """
+      WITH RECURSIVE pass(seq) AS (
+        SELECT ?1
+        UNION ALL
+        SELECT attempt.failedTurnSeq
+        FROM account_turn_limit_attempts attempt JOIN pass ON attempt.redeliveryTurnSeq=pass.seq
+      )
+      SELECT 1 FROM pass JOIN turns tried ON tried.seq=pass.seq
+      WHERE tried.accountId=?2 LIMIT 1
+      """,
+      [failed_turn_seq, candidate_id]
+    ) == []
   end
 
   defp capacity_rank(windows, last_limit, now) do
@@ -155,6 +192,18 @@ defmodule Tightbeam.AccountSelection do
         evidenceTurnSeq = excluded.evidenceTurnSeq
       """,
       [id, account_id, now, reset_at, reset_source, evidence, turn_seq]
+    )
+
+    Txn.q(
+      txn,
+      """
+      INSERT OR IGNORE INTO account_turn_limit_attempts (failedTurnSeq, standingId)
+      SELECT failed.seq, standing.standingId
+      FROM turns failed JOIN account_limits standing ON standing.accountId=failed.accountId
+      WHERE failed.seq=?1 AND failed.accountId=?2 AND failed.status='failed'
+        AND standing.scope='account' AND standing.clearedAt IS NULL
+      """,
+      [turn_seq, account_id]
     )
 
     :ok

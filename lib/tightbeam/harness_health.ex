@@ -1143,22 +1143,25 @@ defmodule Tightbeam.HarnessHealth do
           principal: turn.origin || "process:tightbeam"
         }
 
-        result =
+        decision =
           case harness_scope_in_txn(txn, session, turn, observation, reason) do
-            :harness ->
-              case account_exhaustion_decision(txn, session, turn, reason, observation, opts) do
-                effect when effect in [:switched, :late_failure] ->
-                  {:account_switch, effect}
+            :harness -> account_exhaustion_decision(txn, session, turn, reason, observation, opts)
+            :model -> :model_scoped
+          end
 
-                :all_exhausted ->
-                  observe_in_txn(txn, %{observation | evidence_kind: "authoritative-provider"})
-
-                :legacy ->
-                  observe_in_txn(txn, observation)
-              end
-
-            :model ->
+        result =
+          case decision do
+            :model_scoped ->
               {:model_scoped, nil}
+
+            :legacy ->
+              observe_in_txn(txn, observation)
+
+            :all_exhausted ->
+              observe_in_txn(txn, %{observation | evidence_kind: "authoritative-provider"})
+
+            effect ->
+              {:account_switch, effect}
           end
 
         unless pre_request_refusal? or pi_typed_failure? do
@@ -1173,6 +1176,14 @@ defmodule Tightbeam.HarnessHealth do
             turn.seq,
             redelivery_failure_class
           )
+
+          if decision in [:switched, :late_failure, :no_replay, :all_exhausted] do
+            Wakes.rearm_account_redelivery_in_txn(txn, turn.seq, redelivery_failure_class)
+          end
+
+          if decision in [:switched, :late_failure] do
+            Wakes.redeliver_account_switch_in_txn(txn, turn.seq)
+          end
         end
 
         Tightbeam.RateLimitReset.schedule_in_txn(txn, session, result, reason, observed_at)
