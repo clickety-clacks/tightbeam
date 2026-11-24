@@ -54,6 +54,29 @@ defmodule Tightbeam.CredentialsTest do
     %{base: base}
   end
 
+  test "credential redaction includes each account home but keeps metadata paths distinct", %{
+    base: base
+  } do
+    host = "fixture-host"
+    slot = "acct_" <> Tightbeam.Id.uuid4()
+    shared = Credentials.credential_path(base, host, :openai)
+    additional = Credentials.credential_path(base, host, :openai, slot)
+    other_provider = Credentials.credential_path(base, host, :anthropic, slot)
+
+    for path <- [shared, additional, other_provider] do
+      File.mkdir_p!(Path.dirname(path))
+      File.write!(path, "synthetic")
+    end
+
+    assert Credentials.credential_path(base, host, :openai, "shared") == shared
+
+    assert Credentials.metadata_path(base, host, :openai, slot) ==
+             Path.join([Path.dirname(additional), ".tightbeam", "credential.json"])
+
+    assert MapSet.new(Credentials.credential_secret_paths(base)) ==
+             MapSet.new([shared, additional, other_provider])
+  end
+
   test "Cursor onboarding commands require the API-key ceremony" do
     assert Credentials.onboard_command(:cursor) ==
              "tightbeam onboard cursor --api-key"

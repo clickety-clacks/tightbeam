@@ -422,9 +422,9 @@ defmodule Tightbeam.Credentials do
   defp blank_token?(_other), do: true
 
   @doc "The exact harness-home credential path for one provider on one machine."
-  def credential_path(base_dir, machine, provider) do
+  def credential_path(base_dir, machine, provider, slot \\ "shared") do
     Path.join([
-      Homes.home_path(base_dir, machine, harness_id(provider)),
+      Homes.home_path(base_dir, machine, harness_id(provider), slot),
       credential_filename(provider)
     ])
   end
@@ -456,28 +456,21 @@ defmodule Tightbeam.Credentials do
           case File.lstat(machine_dir) do
             {:ok, %File.Stat{type: :directory}} ->
               Enum.flat_map(Harness.all(), fn module ->
-                credential_dir = Path.join(machine_dir, Atom.to_string(module.id()))
+                harness = module.id()
+                provider = module.credential_provider()
+                shared = Homes.home_path(base_dir, machine, harness)
+                slots = Homes.account_root(base_dir, machine, harness)
 
-                case File.lstat(credential_dir) do
-                  {:ok, %File.Stat{type: :directory}} ->
-                    credential_path =
-                      Path.join(credential_dir, credential_filename(module.credential_provider()))
+                additional =
+                  case directory_entries(slots) do
+                    {:ok, entries} ->
+                      for "acct_" <> _ = slot <- entries, do: Path.join(slots, slot)
 
-                    case File.lstat(credential_path) do
-                      {:ok, _stat} -> [credential_path]
-                      {:error, :enoent} -> []
-                      {:error, reason} -> raise_lookup_error(credential_path, reason)
-                    end
+                    _ ->
+                      []
+                  end
 
-                  {:ok, %File.Stat{}} ->
-                    []
-
-                  {:error, :enoent} ->
-                    []
-
-                  {:error, reason} ->
-                    raise_lookup_error(credential_dir, reason)
-                end
+                Enum.flat_map([shared | additional], &credential_in_directory(&1, provider))
               end)
 
             {:ok, %File.Stat{}} ->
@@ -496,6 +489,28 @@ defmodule Tightbeam.Credentials do
 
       :not_directory ->
         []
+    end
+  end
+
+  defp credential_in_directory(directory, provider) do
+    case File.lstat(directory) do
+      {:ok, %File.Stat{type: :directory}} ->
+        path = Path.join(directory, credential_filename(provider))
+
+        case File.lstat(path) do
+          {:ok, _stat} -> [path]
+          {:error, :enoent} -> []
+          {:error, reason} -> raise_lookup_error(path, reason)
+        end
+
+      {:ok, %File.Stat{}} ->
+        []
+
+      {:error, :enoent} ->
+        []
+
+      {:error, reason} ->
+        raise_lookup_error(directory, reason)
     end
   end
 
@@ -1886,12 +1901,16 @@ defmodule Tightbeam.Credentials do
   defp metadata_path(state, provider) when is_map(state),
     do: metadata_path(state.base_dir, state.machine, provider)
 
-  defp metadata_path(base_dir, machine, provider) when is_binary(base_dir) do
+  defp metadata_path(base_dir, machine, provider),
+    do: metadata_path(base_dir, machine, provider, "shared")
+
+  @doc false
+  def metadata_path(base_dir, machine, provider, slot) when is_binary(base_dir) do
     filename =
       if provider == :local_openai, do: "local-openai-credential.json", else: "credential.json"
 
     Path.join([
-      Homes.home_path(base_dir, machine, harness_id(provider)),
+      Homes.home_path(base_dir, machine, harness_id(provider), slot),
       ".tightbeam",
       filename
     ])
