@@ -142,6 +142,21 @@ defmodule OnboardWireRuntime do
           assert [%{"id" => ^account_id, "loginState" => "needs_sign_in"}] =
                    Tightbeam.ProviderAccounts.list(db)
 
+          rename = %{action: "rename", accountId: account_id, label: "Renamed"}
+
+          assert {403, _} = request(port, rename, "synthetic-member", "accounts")
+
+          assert {200, %{"result" => %{"account" => %{"label" => "Renamed"}}}} =
+                   request(port, rename, "synthetic-admin", "accounts")
+
+          assert {200, %{"result" => %{"verification" => "file_unavailable"}}} =
+                   request(
+                     port,
+                     %{action: "verify", accountId: account_id},
+                     "synthetic-admin",
+                     "accounts"
+                   )
+
           assert Credentials.status(:anthropic, Credentials) == :onboarded
         after
           GenServer.stop(credential_server)
@@ -152,13 +167,13 @@ defmodule OnboardWireRuntime do
     end)
   end
 
-  defp request(port, provider_or_params, actor \\ "synthetic-admin") do
+  defp request(port, provider_or_params, actor \\ "synthetic-admin", verb \\ "onboard") do
     params =
       if is_map(provider_or_params),
         do: provider_or_params,
         else: %{provider: provider_or_params}
 
-    body = JSON.encode!(%{verb: "onboard", asUser: actor, params: params})
+    body = JSON.encode!(%{verb: verb, asUser: actor, params: params})
 
     headers = [
       {~c"authorization", ~c"Bearer synthetic-wire-token"},

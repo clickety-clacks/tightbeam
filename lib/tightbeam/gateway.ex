@@ -1626,6 +1626,8 @@ defmodule Tightbeam.Gateway do
           })
         end),
       {"onboard", []} => admin_call_handler(db, fn call -> onboard_result(config, call) end),
+      {"accounts", []} =>
+        admin_call_handler(db, fn call -> accounts_result(config, db, call.params) end),
       {"promote-user", ["user.promoted", "user.demoted"]} =>
         admin_call_handler(db, fn call ->
           p = call.params
@@ -7510,6 +7512,81 @@ defmodule Tightbeam.Gateway do
 
   defp apply_failure_text(%{"message" => message}) when is_binary(message), do: message
   defp apply_failure_text(reason), do: inspect(reason)
+
+  defp accounts_result(config, db, %{action: action, account_id: id} = params)
+       when is_binary(id) and id != "" do
+    alias Tightbeam.ProviderAccounts
+
+    if Map.get(config, :provider_accounts_enabled, false) do
+      result =
+        case action do
+          "rename" ->
+            if is_binary(params[:label]),
+              do: ProviderAccounts.rename(db, id, params[:label]),
+              else: {:error, :invalid_account_label}
+
+          "enable" ->
+            ProviderAccounts.set_enabled(db, id, true)
+
+          "disable" ->
+            ProviderAccounts.set_enabled(db, id, false)
+
+          "remove" ->
+            if params[:delete_credential] in [nil, false],
+              do: ProviderAccounts.remove(db, id),
+              else: {:error, :credential_deletion_unavailable}
+
+          "use" ->
+            use_provider_account(db, id, params[:revision])
+
+          "verify" ->
+            Tightbeam.Credentials.verify_account(config, ProviderAccounts.get(db, id))
+
+          _ ->
+            {:error, :invalid_account_action}
+        end
+
+      case result do
+        {:ok, {:error, reason}} ->
+          %{code: to_string(reason), message: Atom.to_string(reason) |> String.replace("_", " ")}
+
+        {:error, reason} when is_atom(reason) ->
+          %{code: to_string(reason), message: Atom.to_string(reason) |> String.replace("_", " ")}
+
+        {:error, _reason} ->
+          %{code: "account_operation_failed", message: "account operation failed"}
+
+        {:ok, _} ->
+          %{account: Tightbeam.StateResources.provider_account(ProviderAccounts.get(db, id))}
+
+        {:verified, result} ->
+          %{account_id: id, verification: result}
+      end
+    else
+      %{code: "provider_accounts_disabled", message: "provider account operations are disabled"}
+    end
+  end
+
+  defp accounts_result(_config, _db, _params),
+    do: %{code: "invalid_message", message: "account operation requires an account ID"}
+
+  defp use_provider_account(db, id, revision) when is_integer(revision) and revision >= 0,
+    do: Tightbeam.ProviderAccounts.use_account(db, id, revision)
+
+  defp use_provider_account(db, id, nil) do
+    alias Tightbeam.ProviderAccounts
+
+    case ProviderAccounts.get(db, id) do
+      %{"harness" => harness, "host" => host} ->
+        serving = ProviderAccounts.serving(db, harness, host)
+        ProviderAccounts.use_account(db, id, if(serving, do: serving["revision"], else: 0))
+
+      nil ->
+        {:error, :unknown_account}
+    end
+  end
+
+  defp use_provider_account(_db, _id, _revision), do: {:error, :invalid_serving_revision}
 
   @onboarding_providers ["openai", "anthropic", "cursor", "opencode-go", "local-openai"] ++
                           if(Application.compile_env(:tightbeam, :fixture_harness, false),
