@@ -1764,6 +1764,84 @@ defmodule Tightbeam.WorkItemBracketsTest do
     end
   end
 
+  for move <- [:takeover_revoke, :custody_completion, :retirement_sweep, :replacement_revoke],
+      waiting? <- [false, true] do
+    @move move
+    @waiting waiting?
+    test "#{@move} raises one coverage alert unless its item waits (wait=#{@waiting})", ctx do
+      session(ctx.db, "former-holder", "flynn")
+      session(ctx.db, "new-owner", "flynn")
+      item = create(ctx, {:user, "flynn"}, %{title: "Item moved during reorganization"})
+      upstream = create(ctx, {:user, "flynn"}, %{title: "Upstream dependency"})
+      {:ok, resolver} = disp_assign(ctx, {:user, "flynn"}, "holder", "Dependency", upstream.id)
+
+      wait =
+        if @waiting do
+          %{wait: wait} = record_item_wait(ctx, item.id, %{assignment_id: resolver.id})
+          wait
+        end
+
+      {:ok, card} = disp_assign(ctx, {:user, "flynn"}, "former-holder", "Work in progress", item.id)
+      update(ctx, item.id, %{delivery_owner_session_key: "new-owner"})
+      assert slate_wake_id(ctx.db, item.id) == nil
+
+      outcome =
+        case @move do
+          :takeover_revoke ->
+            assert %{state: "closed"} =
+                     ctx.handlers["revoke-assignment"].(%{
+                       verb: "revoke-assignment",
+                       principal: {:session, "new-owner"},
+                       origin: "agent:new-owner",
+                       session_key: "new-owner",
+                       params: %{assignment_id: card.id, reason: "Taking over"}
+                     })
+
+            "revoked"
+
+          :custody_completion ->
+            assert %{assignment: %{state: "closed"}} =
+                     complete(ctx, "former-holder", card.id)
+
+            "completed"
+
+          :retirement_sweep ->
+            assert %{retired_session_keys: ["former-holder"]} =
+                     ctx.handlers["retire"].(%{
+                       verb: "retire",
+                       principal: {:user, "flynn"},
+                       origin: "user:flynn",
+                       session_key: "former-holder",
+                       params: %{}
+                     })
+
+            "revoked"
+
+          :replacement_revoke ->
+            assert %{state: "closed"} = revoke(ctx, card.id)
+            "revoked"
+        end
+
+      if @waiting do
+        assert get(ctx, item.id).wait.active
+        assert slate_wake_id(ctx.db, item.id) == nil
+        complete(ctx, "holder", resolver.id)
+        assert %{session_key: "new-owner", recognition_path: "success"} =
+                 Wakes.get(ctx.db, wait.wakeId)
+
+        reminder = Wakes.get(ctx.db, slate_wake_id(ctx.db, item.id))
+        assert reminder.session_key == "new-owner"
+        assert reminder.due_at > Wakes.get(ctx.db, wait.wakeId).recognition_at
+      else
+        assert %{session_key: "new-owner", state: "pending", prompt: prompt} =
+                 Wakes.get(ctx.db, slate_wake_id(ctx.db, item.id))
+
+        assert prompt =~ "Assignment #{card.id} was #{outcome} by "
+        assert item_wake_count(ctx.db, item.id) == 1
+      end
+    end
+  end
+
   test "an agent closing its final card before retirement raises once to its active parent",
        ctx do
     user = "flynn"
