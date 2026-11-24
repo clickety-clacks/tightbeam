@@ -4886,8 +4886,11 @@ defmodule Tightbeam.Gateway do
             )
 
             health_publication =
-              unless refused?,
-                do: HarnessHealth.resolve_normal_turn_in_txn(txn, active_session, turn)
+              unless refused? do
+                HarnessHealth.resolve_normal_turn_in_txn(txn, active_session, turn,
+                  provider_accounts_enabled: Map.get(config, :provider_accounts_enabled, false)
+                )
+              end
 
             fn ->
               Enum.each(replies, &publish_message(db, turn.session_key, &1))

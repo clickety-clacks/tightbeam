@@ -226,6 +226,58 @@ defmodule Tightbeam.AccountSelectionTest do
     end
   end
 
+  test "a success clears only its own account's limit and only if claimed after proof", %{db: db} do
+    first = account(db, "First")
+    second = account(db, "Second")
+    :ok = Org.put_setting(db, AccountSelection.setting_key("codex"), "on")
+    assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, second, 0)
+    {_seq, _message} = enqueue_turn(db, "other-account")
+    {:ok, other} = Ledger.claim_next(db, "other-account", "fixture-lane", true)
+    assert other.account_id == second
+    assert {:ok, {:ok, 2}} = ProviderAccounts.use_account(db, first, 1)
+    assert {:ok, :ok} = ProviderAccounts.set_enabled(db, second, false)
+
+    {_seq, _message} = enqueue_turn(db, "older")
+    {:ok, older} = Ledger.claim_next(db, "older", "fixture-lane", true)
+    {_seq, _message} = enqueue_turn(db, "failure")
+    {:ok, failure} = Ledger.claim_next(db, "failure", "fixture-lane", true)
+    fail_turn(db, "failure", failure)
+    [%{"observedAt" => observed_at, "clearedAt" => nil}] = ProviderAccounts.limits(db, first)
+
+    for {session_key, turn, started_at} <- [
+          {"other-account", other, observed_at + 1},
+          {"older", older, observed_at - 1}
+        ] do
+      deliver_turn(db, session_key, turn, started_at)
+      assert [%{"clearedAt" => nil}] = ProviderAccounts.limits(db, first)
+      assert {:ok, [["open"]]} = DB.query(db, "SELECT state FROM harness_health_incidents")
+    end
+
+    {_seq, _message} = enqueue_turn(db, "after-proof")
+    {:ok, later} = Ledger.claim_next(db, "after-proof", "fixture-lane", true)
+    deliver_turn(db, "after-proof", later, observed_at + 1)
+    assert [%{"clearCause" => "turn_succeeded"}] = ProviderAccounts.limits(db, first)
+    assert {:ok, [["resolved"]]} = DB.query(db, "SELECT state FROM harness_health_incidents")
+  end
+
+  defp deliver_turn(db, session_key, claimed, started_at) do
+    session = Org.get(db, session_key)
+    turn = Map.put(claimed, :session_key, session_key)
+
+    assert {:ok, :ok} =
+             DB.transaction(db, fn txn ->
+               DB.Txn.q(txn, "UPDATE turns SET startedAt=?2 WHERE seq=?1", [turn.seq, started_at])
+
+               assert Ledger.finish_in_txn(txn, turn.seq, "delivered", nil,
+                        owner_lease: turn.owner_lease
+                      )
+
+               HarnessHealth.resolve_normal_turn_in_txn(txn, session, turn,
+                 provider_accounts_enabled: true
+               )
+             end)
+  end
+
   defp enqueue_turn(db, session_key, wake? \\ false) do
     {:ok, []} =
       DB.query(

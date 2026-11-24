@@ -1425,8 +1425,17 @@ defmodule Tightbeam.HarnessHealth do
 
   @doc "Resolve every open class for this shared harness inside a delivered-turn transaction."
   @spec resolve_normal_turn_in_txn(Txn.t(), map(), map()) :: :ok
-  def resolve_normal_turn_in_txn(%Txn{} = txn, session, turn) do
+  def resolve_normal_turn_in_txn(%Txn{} = txn, session, turn, opts \\ []) do
     harness = to_string(session.harness)
+    now = System.system_time(:millisecond)
+
+    account_switching? =
+      Keyword.get(opts, :provider_accounts_enabled, false) and
+        Tightbeam.AccountSelection.switching_enabled_in_txn?(txn, harness)
+
+    if account_switching? do
+      Tightbeam.AccountSelection.clear_from_success_in_txn(txn, turn.seq, now)
+    end
 
     # A normal answer on a model releases that model's own rate-limit records.
     ModelRateLimit.release_in_txn(txn, harness, session.host, turn.seq)
@@ -1448,12 +1457,18 @@ defmodule Tightbeam.HarnessHealth do
         failure_class: failure_class,
         session_key: turn.session_key,
         assignment_id: nil,
-        observed_at: System.system_time(:millisecond),
+        observed_at: now,
         cause: "normal turn #{turn.seq} delivered",
         principal: turn.origin || "process:tightbeam"
       }
 
-      if failure_class != @other_failure_class do
+      if failure_class != @other_failure_class and
+           (not account_switching? or
+              Tightbeam.AccountSelection.success_can_resolve_incident_in_txn?(
+                txn,
+                incident_id,
+                turn.seq
+              )) do
         case resolve_in_txn(txn, input) do
           {:resolved, _incident} when failure_class in @redeliverable_failure_classes ->
             Wakes.redeliver_failed_intent_in_txn(txn, incident_id, failure_class, turn)

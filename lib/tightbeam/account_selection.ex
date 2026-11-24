@@ -241,4 +241,52 @@ defmodule Tightbeam.AccountSelection do
 
     Txn.changes(txn)
   end
+
+  def clear_from_success_in_txn(txn, turn_seq, now) do
+    Txn.q(
+      txn,
+      """
+      UPDATE account_limits AS standing
+      SET clearedAt=?2, clearCause='turn_succeeded'
+      WHERE standing.scope='account' AND standing.clearedAt IS NULL
+        AND EXISTS (
+          SELECT 1 FROM turns delivered
+          WHERE delivered.seq=?1 AND delivered.status='delivered'
+            AND delivered.accountId=standing.accountId AND delivered.startedAt>standing.observedAt
+        )
+      """,
+      [turn_seq, now]
+    )
+
+    Txn.changes(txn)
+  end
+
+  def success_can_resolve_incident_in_txn?(txn, incident_id, turn_seq) do
+    case Txn.q(
+           txn,
+           """
+           SELECT failed.accountId, observation.observedAt
+           FROM harness_health_observations observation
+           JOIN account_turn_limit_attempts attempt
+             ON observation.correlationId='harness-turn:' || attempt.failedTurnSeq || ':rate-limit-dead'
+           JOIN turns failed ON failed.seq=attempt.failedTurnSeq
+           WHERE observation.incidentId=?1
+           ORDER BY observation.observedAt DESC, failed.seq DESC LIMIT 1
+           """,
+           [incident_id]
+         ) do
+      [[account_id, observed_at]] ->
+        Txn.q(
+          txn,
+          """
+          SELECT 1 FROM turns
+          WHERE seq=?1 AND status='delivered' AND accountId=?2 AND startedAt>?3
+          """,
+          [turn_seq, account_id, observed_at]
+        ) == [[1]]
+
+      [] ->
+        true
+    end
+  end
 end
