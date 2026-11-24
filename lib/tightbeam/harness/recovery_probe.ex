@@ -1,7 +1,7 @@
 defmodule Tightbeam.Harness.RecoveryProbe do
   @moduledoc false
 
-  alias Tightbeam.{DB, ErrorDiagnostic, Homes, Placement}
+  alias Tightbeam.{Credentials, DB, ErrorDiagnostic, Homes, Placement, ProviderAccounts}
   alias Tightbeam.Harness.{Claude, ClaudeCli, Support}
 
   @supported_harnesses ~w(claude codex)
@@ -103,17 +103,26 @@ defmodule Tightbeam.Harness.RecoveryProbe do
   end
 
   @doc false
-  def supported_route?(%{
-        "harness" => harness,
-        "host" => host,
-        "model" => model,
-        "sharedAccount" => "shared"
-      }),
-      do:
-        harness in @supported_harnesses and is_binary(host) and host != "" and is_binary(model) and
-          model != ""
+  def supported_route?(%{"accountId" => account_id, "sharedAccount" => slot} = route) do
+    is_binary(account_id) and is_integer(route["accountVersion"]) and
+      is_binary(slot) and slot != "" and valid_route?(route)
+  end
+
+  def supported_route?(
+        %{
+          "sharedAccount" => "shared"
+        } = route
+      ),
+      do: valid_route?(route)
 
   def supported_route?(_route), do: false
+
+  defp valid_route?(%{"harness" => harness, "host" => host, "model" => model}),
+    do:
+      harness in @supported_harnesses and is_binary(host) and host != "" and is_binary(model) and
+        model != ""
+
+  defp valid_route?(_route), do: false
 
   defp route_context(base_dir, db, route) do
     with true <- supported_route?(route),
@@ -121,9 +130,8 @@ defmodule Tightbeam.Harness.RecoveryProbe do
          {:ok, host_config} <- Map.fetch(Placement.hosts(base_dir, db), host),
          path when is_binary(path) and path != "" <-
            Placement.toolchain_path_preview(%{base_dir: base_dir, db: db}, host),
-         {:ok, credential_kind} <- selected_credential_kind(harness, host) do
-      home = Homes.home_path(host_config.base_dir, host, harness_atom(harness))
-
+         {:ok, host_config, home, credential_kind} <-
+           credential_context(%{base_dir: base_dir, db: db}, host_config, route) do
       pin_name = if harness == "codex", do: "CODEX_PATH", else: "CLAUDE_CODE_EXECUTABLE"
 
       pin =
@@ -135,6 +143,40 @@ defmodule Tightbeam.Harness.RecoveryProbe do
       {:ok, host_config, path, home, pin, harness, credential_kind}
     else
       _ -> {:uncheckable, "the constituent route cannot be resolved"}
+    end
+  end
+
+  defp credential_context(config, host_config, %{"accountId" => id} = route) do
+    case ProviderAccounts.get(config.db, id) do
+      %{
+        "host" => host,
+        "harness" => harness,
+        "slot" => slot,
+        "rowVersion" => version,
+        "enabled" => true,
+        "loginState" => "signed_in",
+        "kind" => "subscription"
+      } = account ->
+        with %{
+               "host" => ^host,
+               "harness" => ^harness,
+               "sharedAccount" => ^slot,
+               "accountVersion" => ^version
+             } <- route,
+             {:ok, %{home: home}} <- Credentials.account_target(config, account) do
+          context = Map.put(host_config, :recovery_account, {config, account})
+          {:ok, context, home, :subscription}
+        end
+
+      _ ->
+        :account_unavailable
+    end
+  end
+
+  defp credential_context(_config, host_config, %{"harness" => harness, "host" => host}) do
+    with {:ok, kind} <- selected_credential_kind(harness, host) do
+      home = Homes.home_path(host_config.base_dir, host, harness_atom(harness))
+      {:ok, host_config, home, kind}
     end
   end
 
@@ -550,7 +592,7 @@ defmodule Tightbeam.Harness.RecoveryProbe do
         credential_kind
       )
 
-    case port_command(host_config, script, timeout_ms, capture_limit) do
+    case run_command(host_config, script, timeout_ms, capture_limit) do
       {:ok, output} -> {:ok, output}
       {:exit, status, output} when status == 0 -> {:ok, output}
       {:exit, status, output} -> {:exit, status, output}
@@ -559,6 +601,23 @@ defmodule Tightbeam.Harness.RecoveryProbe do
       {:error, reason} -> {:error, reason}
     end
   end
+
+  defp run_command(%{recovery_account: {config, account}} = host, script, timeout_ms, limit) do
+    runner = fn argv -> port_argv(argv, timeout_ms, limit, is_binary(host.ssh)) end
+
+    case Credentials.with_idle_account_writer(
+           config,
+           account,
+           fn _context -> ["/bin/sh", "-c", script] end,
+           run_command: runner
+         ) do
+      {:ok, result} -> result
+      {:error, reason} -> {:transport_error, reason}
+    end
+  end
+
+  defp run_command(host, script, timeout_ms, limit),
+    do: port_command(host, script, timeout_ms, limit)
 
   defp cli_script(
          binary,
@@ -645,6 +704,12 @@ defmodule Tightbeam.Harness.RecoveryProbe do
         {ssh, Support.ssh_opts() ++ [host_config.ssh, "sh", "-c", Support.shell_quote(script)]}
       end
 
+    port_argv([executable | args], timeout_ms, capture_limit, not local?, opts)
+  end
+
+  defp port_argv([command | args], timeout_ms, capture_limit, remote?, opts \\ []) do
+    executable = System.find_executable(command) || command
+
     # Selection results are structured. Leave transport diagnostics on stderr.
     port_opts = [:binary, :exit_status, :hide, {:args, args}]
 
@@ -657,7 +722,7 @@ defmodule Tightbeam.Harness.RecoveryProbe do
       collect_port(port, System.monotonic_time(:millisecond) + timeout_ms, capture_limit, "")
 
     case result do
-      {:exit, 255, output} when not local? -> {:transport_error, output}
+      {:exit, 255, output} when remote? -> {:transport_error, output}
       other -> other
     end
   rescue

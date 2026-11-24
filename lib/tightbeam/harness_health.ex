@@ -1721,13 +1721,33 @@ defmodule Tightbeam.HarnessHealth do
           cycle_release: true
         }
 
-        if recovery_cycle_succeeded_in_txn?(txn, incident_id, cycle_id) do
-          case observation_by_correlation(txn, correlation_id) do
-            nil ->
-              case resolve_open(txn, input) do
-                {:resolved, incident} -> {:resolved, incident, correlation_id}
-                _ -> :already_healthy
-              end
+        hold = Tightbeam.RowReactions.Snapshot.harness_health_hold(txn, incident_id)
+
+        witness =
+          Tightbeam.HarnessHealth.RecoveryCheck.recovery_witness_in_txn(txn, hold, cycle_id)
+
+        if witness && is_nil(observation_by_correlation(txn, correlation_id)) do
+          {input, slot} =
+            case witness do
+              :legacy ->
+                {input, "shared"}
+
+              {:account, account_id, slot} ->
+                :ok =
+                  Tightbeam.AccountSelection.accept_recovery_in_txn(
+                    txn,
+                    account_id,
+                    harness,
+                    host,
+                    observed_at
+                  )
+
+                {%{input | cause: "account probe succeeded in recovery cycle #{cycle_id}"}, slot}
+            end
+
+          case resolve_open(txn, input) do
+            {:resolved, incident} ->
+              {:resolved, Map.put(incident, :account_slot, slot), correlation_id}
 
             _ ->
               :already_healthy
@@ -1738,25 +1758,6 @@ defmodule Tightbeam.HarnessHealth do
 
       _ ->
         :already_healthy
-    end
-  end
-
-  defp recovery_cycle_succeeded_in_txn?(txn, incident_id, cycle_id) do
-    case Tightbeam.RowReactions.Snapshot.harness_health_hold(txn, incident_id) do
-      %{"state" => "open", "routesComplete" => true, "routes" => routes}
-      when is_list(routes) and routes != [] ->
-        Enum.all?(routes, fn route ->
-          route_key = Tightbeam.HarnessHealth.RecoveryCheck.route_key(route)
-
-          Txn.q(
-            txn,
-            "SELECT outcome FROM harness_health_recovery_checks WHERE holdId=?1 AND cycleId=?2 AND routeKey=?3",
-            [incident_id, cycle_id, route_key]
-          ) == [["succeeded"]]
-        end)
-
-      _ ->
-        false
     end
   end
 

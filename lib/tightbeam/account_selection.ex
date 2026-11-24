@@ -3,6 +3,7 @@ defmodule Tightbeam.AccountSelection do
 
   alias Tightbeam.DB
   alias Tightbeam.DB.Txn
+  alias Tightbeam.HarnessHealth.{RecoverySchedule, RecoveryScheduler}
 
   @fresh_ms 30 * 60 * 1_000
 
@@ -316,6 +317,78 @@ defmodule Tightbeam.AccountSelection do
       """,
       [account_id, now]
     )
+
+    Txn.q(
+      txn,
+      """
+      SELECT incident.id FROM harness_health_incidents incident
+      JOIN provider_accounts account ON account.harness=incident.harness AND account.host=incident.host
+      WHERE account.id=?1 AND incident.state='open' AND incident.failureClass='rate-limit-dead'
+      """,
+      [account_id]
+    )
+    |> Enum.each(fn [id] ->
+      RecoverySchedule.retry_now_in_txn(txn, id, now, :coordinator)
+      Txn.handoff(txn, RecoveryScheduler, :refresh)
+    end)
+
+    :ok
+  end
+
+  def scoped_recovery_in_txn?(txn, %{"failureClass" => "rate-limit-dead"} = hold) do
+    Txn.q(
+      txn,
+      """
+      SELECT 1 FROM harness_health_observations observation
+      JOIN account_turn_limit_attempts attempt
+        ON observation.correlationId='harness-turn:' || attempt.failedTurnSeq || ':rate-limit-dead'
+      WHERE observation.incidentId=?1
+      UNION ALL
+      SELECT 1 FROM account_recovery_due due
+      JOIN provider_accounts account ON account.id=due.accountId
+      WHERE account.harness=?2 AND account.host=?3
+      UNION ALL
+      SELECT 1 FROM harness_health_recovery_checks check_row
+      WHERE check_row.holdId=?1 AND json_extract(check_row.routeJson,'$.accountId') IS NOT NULL
+      LIMIT 1
+      """,
+      [hold["id"], hold["harness"], hold["host"]]
+    ) != []
+  end
+
+  def scoped_recovery_in_txn?(_txn, _hold), do: false
+
+  def accept_recovery_in_txn(txn, account_id, harness, host, now) do
+    Txn.q(
+      txn,
+      """
+      UPDATE account_limits SET clearedAt=?2,clearCause='probe_succeeded'
+      WHERE accountId=?1 AND scope='account' AND clearedAt IS NULL
+      """,
+      [account_id, now]
+    )
+
+    Txn.q(txn, "DELETE FROM account_recovery_due WHERE accountId=?1", [account_id])
+    Txn.q(txn, "DELETE FROM account_reset_trials WHERE accountId=?1", [account_id])
+
+    revision =
+      case Txn.q(txn, "SELECT revision FROM account_serving WHERE harness=?1 AND host=?2", [
+             harness,
+             host
+           ]) do
+        [[revision]] -> revision
+        [] -> 0
+      end
+
+    {:ok, _} =
+      Tightbeam.ProviderAccounts.choose_serving_in_txn(
+        txn,
+        harness,
+        host,
+        account_id,
+        revision,
+        "recovered_from_none"
+      )
 
     :ok
   end

@@ -1,7 +1,17 @@
 defmodule Tightbeam.HarnessHealth.RecoveryCheck do
   @moduledoc false
 
-  alias Tightbeam.{DB, ErrorDiagnostic, EventLog, Harness, Org, Wakes}
+  alias Tightbeam.{
+    AccountSelection,
+    DB,
+    ErrorDiagnostic,
+    EventLog,
+    Harness,
+    HarnessProcess,
+    Org,
+    Wakes
+  }
+
   alias Tightbeam.DB.Txn
   alias Tightbeam.HarnessHealth.{RecoverySchedule, RecoveryScheduler}
   alias Tightbeam.RowReactions.Snapshot
@@ -44,6 +54,7 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
   )
   @warnings_columns ~w(holdId reason eventId createdAt)
   @error_limit 512
+  @route_fields ~w(harness host sharedAccount model accountId accountVersion)
   def ensure_schema(db) do
     case DB.transaction(db, fn txn ->
            Txn.exec(txn, @checks_ddl)
@@ -60,9 +71,11 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
     case DB.transaction(db, fn txn ->
            case RecoverySchedule.due_cycle_for_delivery_in_txn(txn, hold_id, cycle_id, now) do
              {:ok, schedule, hold} ->
-               if hold["routesComplete"] and hold["routes"] != [] do
+               routes = cycle_routes_in_txn(txn, hold, cycle_id)
+
+               if routes != [] do
                  checks =
-                   hold["routes"]
+                   routes
                    |> Enum.sort_by(&route_key/1)
                    |> Enum.flat_map(fn route ->
                      case insert_running_in_txn(txn, schedule, hold, route) do
@@ -141,14 +154,14 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
   @doc false
   def route_key(route) do
     route
-    |> Map.take(~w(harness host sharedAccount model))
+    |> Map.take(@route_fields)
     |> JSON.encode!()
   end
 
   defp insert_running_in_txn(txn, schedule, hold, route) do
     key = route_key(route)
     event_id = check_event_id(hold["id"], schedule.cycle_id, key)
-    route_json = JSON.encode!(Map.take(route, ~w(harness host sharedAccount model)))
+    route_json = JSON.encode!(Map.take(route, @route_fields))
 
     Txn.q(
       txn,
@@ -179,7 +192,7 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
          hold_id: hold["id"],
          cycle_id: schedule.cycle_id,
          route_key: key,
-         route: Map.take(route, ~w(harness host sharedAccount model)),
+         route: Map.take(route, @route_fields),
          started_at: schedule.started_at,
          timeout_ms: schedule.timeout_ms,
          org: hold["ownerUserId"] || "system"
@@ -234,7 +247,7 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
 
         Tightbeam.AdapterCoordinator.release_recovered_circuit(
           Tightbeam.AdapterCoordinator,
-          {harness, "shared", release.host}
+          {harness, release.slot, release.host}
         )
 
         Wakes.redeliver_cycle_release(
@@ -281,12 +294,22 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
         )
 
         if Txn.changes(txn) == 1 do
+          route = JSON.decode!(route_json)
+
+          if account_id = route["accountId"] do
+            Txn.q(
+              txn,
+              "DELETE FROM account_recovery_due WHERE accountId=?1 AND requestedAt<=?2",
+              [account_id, started_at]
+            )
+          end
+
           check = %{
             event_id: event_id,
             org: org,
             hold_id: hold_id,
             cycle_id: cycle_id,
-            route: JSON.decode!(route_json),
+            route: route,
             started_at: started_at,
             finished_at: finished_at,
             outcome: outcome,
@@ -327,13 +350,22 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
     rows =
       Txn.q(
         txn,
-        "SELECT harness,host,model,outcome,errorExcerpt FROM harness_health_recovery_checks WHERE holdId=?1 AND cycleId=?2 ORDER BY routeKey",
+        """
+        SELECT check_row.harness,check_row.host,check_row.model,check_row.outcome,
+               check_row.errorExcerpt,account.label
+        FROM harness_health_recovery_checks check_row
+        LEFT JOIN provider_accounts account ON account.id=json_extract(check_row.routeJson,'$.accountId')
+        WHERE check_row.holdId=?1 AND check_row.cycleId=?2 ORDER BY check_row.routeKey
+        """,
         [hold_id, cycle_id]
       )
 
     details =
-      Enum.map_join(rows, "\n", fn [harness, host, model, outcome, excerpt] ->
-        label = "#{harness} on #{host} (#{model})"
+      Enum.map_join(rows, "\n", fn [harness, host, model, outcome, excerpt, account_label] ->
+        label =
+          if account_label,
+            do: "#{harness} on #{host} (#{model}, account #{account_label})",
+            else: "#{harness} on #{host} (#{model})"
 
         case {outcome, Tightbeam.HarnessHealth.classify_turn_failure(excerpt)} do
           {"succeeded", _} ->
@@ -381,31 +413,22 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
 
     if running == [] do
       case RecoverySchedule.due_cycle_for_delivery_in_txn(txn, hold_id, cycle_id, now) do
-        {:ok, _schedule, hold} ->
-          if all_current_routes_succeeded?(txn, hold_id, hold, cycle_id) do
-            case Tightbeam.HarnessHealth.resolve_recovery_cycle_in_txn(
-                   txn,
-                   hold_id,
-                   cycle_id,
-                   now
-                 ) do
-              {:resolved, incident, correlation} ->
-                RecoverySchedule.complete_cycle_in_txn(txn, hold_id, cycle_id, now)
+        {:ok, _schedule, _hold} ->
+          case Tightbeam.HarnessHealth.resolve_recovery_cycle_in_txn(txn, hold_id, cycle_id, now) do
+            {:resolved, incident, correlation} ->
+              RecoverySchedule.complete_cycle_in_txn(txn, hold_id, cycle_id, now)
 
-                {:released,
-                 %{
-                   correlation: correlation,
-                   harness: incident.harness,
-                   host: incident.host
-                 }}
+              {:released,
+               %{
+                 correlation: correlation,
+                 harness: incident.harness,
+                 host: incident.host,
+                 slot: Map.get(incident, :account_slot, "shared")
+               }}
 
-              _ ->
-                RecoverySchedule.finish_cycle_in_txn(txn, hold_id, cycle_id, now)
-                :ok
-            end
-          else
-            RecoverySchedule.finish_cycle_in_txn(txn, hold_id, cycle_id, now)
-            :ok
+            _ ->
+              RecoverySchedule.finish_cycle_in_txn(txn, hold_id, cycle_id, now)
+              :ok
           end
 
         :withdrawn ->
@@ -413,6 +436,89 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
       end
     else
       :ok
+    end
+  end
+
+  def cycle_routes_in_txn(
+        txn,
+        %{"routesComplete" => true, "routes" => [primary | _]} = hold,
+        cycle_id
+      ) do
+    if AccountSelection.scoped_recovery_in_txn?(txn, hold) do
+      operator_retry? = RecoverySchedule.operator_requested_in_txn?(txn, hold["id"], cycle_id)
+
+      Txn.q(
+        txn,
+        """
+        SELECT account.id,account.slot,account.rowVersion FROM provider_accounts account
+        LEFT JOIN account_recovery_due due ON due.accountId=account.id
+        WHERE account.harness=?1 AND account.host=?2 AND account.enabled=1
+          AND account.loginState='signed_in' AND account.kind='subscription'
+          AND (?3=1 OR due.accountId IS NOT NULL OR NOT EXISTS (
+            SELECT 1 FROM account_recovery_due requested
+            JOIN provider_accounts candidate ON candidate.id=requested.accountId
+            WHERE candidate.harness=?1 AND candidate.host=?2 AND candidate.enabled=1
+              AND candidate.loginState='signed_in' AND candidate.kind='subscription'
+          ))
+        ORDER BY account.signedInAt,account.id
+        """,
+        [hold["harness"], hold["host"], if(operator_retry?, do: 1, else: 0)]
+      )
+      |> Enum.map(fn [id, slot, version] ->
+        %{
+          "harness" => hold["harness"],
+          "host" => hold["host"],
+          "model" => primary["model"],
+          "sharedAccount" => slot,
+          "accountId" => id,
+          "accountVersion" => version
+        }
+      end)
+    else
+      hold["routes"]
+    end
+  end
+
+  def cycle_routes_in_txn(_txn, _hold, _cycle_id), do: []
+
+  def recovery_witness_in_txn(
+        txn,
+        %{"state" => "open", "routesComplete" => true} = hold,
+        cycle_id
+      ) do
+    if AccountSelection.scoped_recovery_in_txn?(txn, hold) do
+      account_witness_in_txn(txn, hold, cycle_id)
+    else
+      if all_current_routes_succeeded?(txn, hold["id"], hold, cycle_id), do: :legacy
+    end
+  end
+
+  def recovery_witness_in_txn(_txn, _hold, _cycle_id), do: nil
+
+  defp account_witness_in_txn(txn, hold, cycle_id) do
+    unless HarnessProcess.route_unresolved_in_txn?(txn, hold["harness"], hold["host"]) do
+      case Txn.q(
+             txn,
+             """
+             SELECT account.id,account.slot FROM harness_health_recovery_checks check_row
+             JOIN provider_accounts account ON account.id=json_extract(check_row.routeJson,'$.accountId')
+             WHERE check_row.holdId=?1 AND check_row.cycleId=?2 AND check_row.outcome='succeeded'
+               AND check_row.harness=?3 AND check_row.host=?4
+               AND account.harness=?3 AND account.host=?4 AND account.slot=check_row.sharedAccount
+               AND account.rowVersion=json_extract(check_row.routeJson,'$.accountVersion')
+               AND account.enabled=1 AND account.loginState='signed_in' AND account.kind='subscription'
+               AND NOT EXISTS (
+                 SELECT 1 FROM account_limits standing
+                 WHERE standing.accountId=account.id AND standing.scope='account'
+                   AND standing.lastObservedAt>=check_row.startedAt
+               )
+             ORDER BY check_row.finishedAt,check_row.routeKey LIMIT 1
+             """,
+             [hold["id"], cycle_id, hold["harness"], hold["host"]]
+           ) do
+        [[id, slot]] -> {:account, id, slot}
+        [] -> nil
+      end
     end
   end
 

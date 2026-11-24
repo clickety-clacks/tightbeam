@@ -12,6 +12,9 @@ defmodule Tightbeam.AccountSelectionTest do
     Wakes
   }
 
+  alias Tightbeam.HarnessHealth.RecoveryCheck
+  alias Tightbeam.RowReactions.Snapshot
+
   setup do
     db = start_supervised!({DB, path: ":memory:", name: :account_selection_fixture})
     :ok = Schema.ensure_all(db)
@@ -259,6 +262,174 @@ defmodule Tightbeam.AccountSelectionTest do
     deliver_turn(db, "after-proof", later, observed_at + 1)
     assert [%{"clearCause" => "turn_succeeded"}] = ProviderAccounts.limits(db, first)
     assert {:ok, [["resolved"]]} = DB.query(db, "SELECT state FROM harness_health_incidents")
+  end
+
+  test "an account probe releases only that account and a legacy check cannot clear its incident",
+       %{
+         db: db,
+         now: old
+       } do
+    first = account(db, "First")
+    other = account(db, "Other")
+    assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first, 0)
+    :ok = Org.put_setting(db, AccountSelection.setting_key("codex"), "on")
+
+    assert {:ok, :ok} =
+             DB.transaction(db, fn txn ->
+               AccountSelection.record_exhaustion_in_txn(txn, other, old, "usage_limit", -1, nil)
+             end)
+
+    {_seq, _message} = enqueue_turn(db, "fixture")
+    {:ok, turn} = Ledger.claim_next(db, "fixture", "fixture-lane", true)
+    fail_turn(db, "fixture", turn)
+    assert {:ok, [[incident_id]]} = DB.query(db, "SELECT id FROM harness_health_incidents")
+    :ok = RecoveryCheck.ensure_schema(db)
+
+    assert {:ok, {:resolved, %{account_slot: slot}, _}} =
+             DB.transaction(db, fn txn ->
+               now = System.system_time(:millisecond)
+               :ok = AccountSelection.request_probe_in_txn(txn, other, now)
+
+               assert [[^now]] =
+                        DB.Txn.q(
+                          txn,
+                          "SELECT dueAt FROM harness_health_recovery_schedules WHERE holdId=?1",
+                          [incident_id]
+                        )
+
+               hold = Snapshot.harness_health_hold(txn, incident_id)
+               [legacy] = hold["routes"]
+               [account] = RecoveryCheck.cycle_routes_in_txn(txn, hold, "cycle")
+               assert account["accountId"] == other
+               assert account["model"] == legacy["model"]
+               assert RecoveryCheck.route_key(account) != RecoveryCheck.route_key(legacy)
+
+               record_probe!(txn, incident_id, "cycle", legacy, now)
+
+               assert :already_healthy =
+                        HarnessHealth.resolve_recovery_cycle_in_txn(
+                          txn,
+                          incident_id,
+                          "cycle",
+                          now
+                        )
+
+               record_probe!(txn, incident_id, "stale-cycle", account, old)
+
+               assert :already_healthy =
+                        HarnessHealth.resolve_recovery_cycle_in_txn(
+                          txn,
+                          incident_id,
+                          "stale-cycle",
+                          now
+                        )
+
+               record_probe!(txn, incident_id, "cycle", account, now)
+               HarnessHealth.resolve_recovery_cycle_in_txn(txn, incident_id, "cycle", now)
+             end)
+
+    assert ProviderAccounts.get(db, other)["slot"] == slot
+    assert [%{"clearedAt" => nil}] = ProviderAccounts.limits(db, first)
+    assert [%{"clearCause" => "probe_succeeded"}] = ProviderAccounts.limits(db, other)
+    assert %{"accountId" => ^other} = ProviderAccounts.serving(db, "codex", "fixture-host")
+    refute Tightbeam.HarnessProcess.parked?(db, {:codex, "shared", "fixture-host"})
+  end
+
+  @tag :tmp_dir
+  test "the probe runs its native command under the owning slot lease", %{db: db, tmp_dir: base} do
+    alias Tightbeam.{AccountWriter, Harness.RecoveryProbe, Harness.Support, Homes, Placement}
+
+    host = Placement.local_host_name()
+
+    {:ok, %{"id" => id, "slot" => slot}} =
+      ProviderAccounts.onboarding_target(db, host, "anthropic", "claude", "new", "Probe")
+
+    {:ok, :ok} = ProviderAccounts.mark_signed_in(db, id, %{"identityReason" => "not_checked"})
+    home = Homes.home_path(base, host, :claude, slot)
+    lock = Homes.account_writer_lock(home)
+    bin = Path.join(base, "bin")
+    binary = Path.join(bin, "fixture-claude")
+    File.mkdir_p!(bin)
+    File.mkdir_p!(home)
+
+    selected = JSON.encode!(%{command: [binary], source: "pin"})
+    executable!(Path.join(bin, "node"), "printf '%s' #{Support.shell_quote(selected)}")
+
+    executable!(Path.join(bin, "tightbeam"), """
+    [ "$1" = harness-exec ] && [ "$4" = --writer-lock ] &&
+      [ "$5" = #{Support.shell_quote(lock)} ] && [ "$6" = --writer-receipt ] || exit 71
+    lease="$3"
+    receipt="$7"
+    shift 8
+    touch #{Support.shell_quote(Path.join(home, "writer-live"))}
+    "$@"
+    code=$?
+    rm -f #{Support.shell_quote(Path.join(home, "writer-live"))}
+    mkdir -p "$(dirname "$receipt")"
+    printf 'tightbeam-account-writer-v1\t%s\t%s\n' "$lease" "$code" > "$receipt"
+    exit "$code"
+    """)
+
+    executable!(binary, """
+    [ "$HOME" = #{Support.shell_quote(home)} ] &&
+      [ "$CLAUDE_CONFIG_DIR" = "$HOME" ] && [ -f "$HOME/writer-live" ] || exit 72
+    if [ "$1" = --help ]; then
+      echo '-p --tools --model --safe-mode --strict-mcp-config --no-session-persistence --output-format'
+    else
+      touch "$HOME/probed"
+    fi
+    """)
+
+    route = %{
+      "harness" => "claude",
+      "host" => host,
+      "model" => "fixture-model",
+      "sharedAccount" => slot,
+      "accountId" => id,
+      "accountVersion" => ProviderAccounts.get(db, id)["rowVersion"]
+    }
+
+    key = "claude:#{slot}@#{host}"
+    assert {:ok, {:ok, lease}} = AccountWriter.reserve(db, key)
+    assert {:inconclusive, _} = RecoveryProbe.run_route(base, db, route, 5_000)
+    refute File.exists?(Path.join(home, "probed"))
+    assert {:ok, true} = AccountWriter.settle(db, key, lease)
+
+    assert {:succeeded, nil} = RecoveryProbe.run_route(base, db, route, 5_000)
+    assert File.exists?(Path.join(home, "probed"))
+    refute File.exists?(Path.join(Homes.home_path(base, host, :claude), "probed"))
+    assert {:ok, [[0]]} = DB.query(db, "SELECT COUNT(*) FROM account_writer_leases")
+  end
+
+  defp executable!(path, script) do
+    File.write!(path, "#!/bin/sh\n" <> script)
+    File.chmod!(path, 0o700)
+  end
+
+  defp record_probe!(txn, incident_id, cycle_id, route, at) do
+    key = RecoveryCheck.route_key(route)
+
+    DB.Txn.q(
+      txn,
+      """
+      INSERT INTO harness_health_recovery_checks
+        (holdId,cycleId,routeKey,routeJson,harness,host,sharedAccount,model,startedAt,finishedAt,
+         outcome,eventId,org)
+      VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?9,'succeeded',?10,'fixture')
+      """,
+      [
+        incident_id,
+        cycle_id,
+        key,
+        JSON.encode!(route),
+        route["harness"],
+        route["host"],
+        route["sharedAccount"],
+        route["model"],
+        at,
+        "fixture:#{cycle_id}:#{key}"
+      ]
+    )
   end
 
   defp deliver_turn(db, session_key, claimed, started_at) do
