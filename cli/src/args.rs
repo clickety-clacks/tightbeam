@@ -768,6 +768,8 @@ pub enum Command {
         provider_name: Option<String>,
         hostname: Option<String>,
         remote: Option<String>,
+        account: Option<String>,
+        label: Option<String>,
     },
     AddUser {
         identity: Identity,
@@ -5247,6 +5249,8 @@ fn parse_onboard(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Comm
         "name",
         "hostname",
         "remote",
+        "account",
+        "label",
         "as",
         "as-user",
         "as-process",
@@ -5327,6 +5331,29 @@ fn parse_onboard(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Comm
                 .to_owned(),
         );
     }
+    let account = nonempty(flags, "account");
+    let label = nonempty(flags, "label");
+    if (flags.contains_key("account") && account.is_none())
+        || (flags.contains_key("label") && label.is_none())
+    {
+        return Err("--account and --label require nonempty values".to_owned());
+    }
+    if account.is_some() || label.is_some() {
+        if !matches!(provider.as_str(), "openai" | "anthropic") || flags.contains_key("api-key") {
+            return Err("account selection requires a Claude or Codex subscription".to_owned());
+        }
+        match account.as_deref() {
+            Some("new")
+                if label
+                    .as_ref()
+                    .is_some_and(|name| !name.trim().is_empty() && name.chars().count() <= 80) => {}
+            Some("new") => {
+                return Err("--account new requires --label with 1–80 characters".to_owned());
+            }
+            Some(id) if id.starts_with("acct_") && label.is_none() => {}
+            _ => return Err("use --account new --label LABEL or --account ACCOUNT_ID".to_owned()),
+        }
+    }
     Ok(Command::Onboard {
         identity: identity(flags)?,
         owner_user_id: nonempty(flags, "owner"),
@@ -5337,11 +5364,52 @@ fn parse_onboard(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Comm
         provider_name,
         hostname,
         remote,
+        account,
+        label,
     })
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn onboard_account_options_require_a_subscription_and_an_explicit_selection() {
+        assert!(matches!(
+            parse(strings(&["onboard", "openai", "--account", "new", "--label", "Second"])),
+            Ok(Command::Onboard { account: Some(account), label: Some(label), .. })
+                if account == "new" && label == "Second"
+        ));
+        assert!(
+            parse(strings(&[
+                "onboard",
+                "anthropic",
+                "--account",
+                "acct_fixture"
+            ]))
+            .is_ok()
+        );
+        for command in [
+            &["onboard", "openai", "--account", "new"][..],
+            &["onboard", "openai", "--label", "Second"],
+            &[
+                "onboard",
+                "anthropic",
+                "--account",
+                "acct_fixture",
+                "--label",
+                "Rename",
+            ],
+            &[
+                "onboard",
+                "openai",
+                "--api-key",
+                "--account",
+                "acct_fixture",
+            ],
+        ] {
+            assert!(parse(strings(command)).is_err(), "{command:?}");
+        }
+    }
+
     #[test]
     fn progress_inputs_preserve_values_and_refuse_conflicts() {
         for percent in ["0", "100"] {
@@ -7276,6 +7344,8 @@ mod tests {
                 provider_name: None,
                 hostname: None,
                 remote: None,
+                account: None,
+                label: None,
             })
         );
     }
@@ -7299,6 +7369,8 @@ mod tests {
                 provider_name: None,
                 hostname: Some("github.example".to_owned()),
                 remote: None,
+                account: None,
+                label: None,
             })
         );
         assert_eq!(
@@ -7318,6 +7390,8 @@ mod tests {
                 provider_name: None,
                 hostname: None,
                 remote: Some("https://github.com/example/project.git".to_owned()),
+                account: None,
+                label: None,
             })
         );
         assert_eq!(
@@ -7356,6 +7430,8 @@ mod tests {
                 provider_name: None,
                 hostname: None,
                 remote: None,
+                account: None,
+                label: None,
             })
         );
         // Without --api-key there is no subscription path to fall back to, so it
@@ -7389,6 +7465,8 @@ mod tests {
                 provider_name: None,
                 hostname: None,
                 remote: None,
+                account: None,
+                label: None,
             })
         );
         assert_eq!(
@@ -7417,6 +7495,8 @@ mod tests {
                 provider_name: None,
                 hostname: None,
                 remote: None,
+                account: None,
+                label: None,
             })
         );
 
@@ -7454,6 +7534,8 @@ mod tests {
                 provider_name: Some("spark".to_owned()),
                 hostname: None,
                 remote: None,
+                account: None,
+                label: None,
             })
         );
         assert_eq!(
@@ -9987,6 +10069,8 @@ mod tests {
                     provider_name: None,
                     hostname: None,
                     remote: None,
+                    account: None,
+                    label: None,
                 },
             ),
             (

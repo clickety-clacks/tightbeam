@@ -7517,6 +7517,11 @@ defmodule Tightbeam.Gateway do
                             else: []
                           )
 
+  defp onboard_result(_config, %{params: params})
+       when is_map_key(params, :account) or is_map_key(params, :label) do
+    %{code: "invalid_message", message: "account-specific onboarding is unavailable"}
+  end
+
   defp onboard_result(config, %{params: %{provider: provider, phase: phase} = params} = call)
        when provider in @onboarding_providers and phase in ["begin", "finish", "cancel"] do
     machine = params[:machine] || Placement.local_host_name()

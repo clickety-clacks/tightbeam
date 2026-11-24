@@ -4904,7 +4904,7 @@ defmodule Tightbeam.Wire.Router do
     "kungfu-setup" => ~w(name)a,
     "learn" => ~w(idempotency_key name)a,
     "onboard" =>
-      ~w(provider phase kind machine lease_id reason source code callback_url owner_user_id)a,
+      ~w(provider phase kind machine lease_id reason source code callback_url owner_user_id account label)a,
     "operator-ask" =>
       ~w(assignment assignment_id choices context deadline idempotency_key note options owner_user_id project question supersedes work_item work_item_id)a,
     "operator-rule" => ~w(decision idempotency_key rationale reason request request_id response)a,

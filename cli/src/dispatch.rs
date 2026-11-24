@@ -2144,11 +2144,19 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             identity,
             provider,
             owner_user_id,
+            account,
+            label,
             ..
         } => {
             let mut params = vec![string_field("provider", provider)];
             if let Some(owner) = owner_user_id {
                 params.push(string_field("ownerUserId", owner));
+            }
+            if let Some(account) = account {
+                params.push(string_field("account", account));
+            }
+            if let Some(label) = label {
+                params.push(string_field("label", label));
             }
             Ok(request(identity, "onboard", vec![], params))
         }
@@ -4150,6 +4158,8 @@ where
             provider_name: local_provider_name,
             hostname,
             remote,
+            account,
+            label,
         } => {
             if provider == "github" {
                 return crate::github_auth::onboard(
@@ -4169,11 +4179,19 @@ where
                 &endpoint,
                 |endpoint, request, deadline| {
                     let mut request = request.clone();
-                    if let Some(owner) = &owner_user_id {
+                    if owner_user_id.is_some() || account.is_some() || label.is_some() {
                         let mut body: serde_json::Value = serde_json::from_str(&request.body_json)
                             .expect("onboarding requests contain JSON");
                         if body["verb"] == "onboard" {
-                            body["params"]["ownerUserId"] = owner.clone().into();
+                            for (key, value) in [
+                                ("ownerUserId", &owner_user_id),
+                                ("account", &account),
+                                ("label", &label),
+                            ] {
+                                if let Some(value) = value {
+                                    body["params"][key] = value.clone().into();
+                                }
+                            }
                             request.body_json = body.to_string();
                         }
                     }
@@ -7787,6 +7805,8 @@ mod tests {
                 provider_name: None,
                 hostname: None,
                 remote: None,
+                account: None,
+                label: None,
             },
             || {
                 discoveries.set(discoveries.get() + 1);
@@ -7902,6 +7922,8 @@ mod tests {
                 provider_name: None,
                 hostname: None,
                 remote: None,
+                account: None,
+                label: None,
             },
             || {
                 Ok(Endpoint {
