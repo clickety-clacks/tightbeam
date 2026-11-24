@@ -233,6 +233,131 @@ defmodule Tightbeam.ProviderAccounts do
     end
   end
 
+  @doc "Rename an account without changing its slot or existing login."
+  def rename(db, id, label) when is_binary(label) do
+    if String.trim(label) != "" and String.length(label) <= 80 do
+      DB.transaction(db, fn txn ->
+        case Txn.q(
+               txn,
+               """
+               SELECT 1 FROM provider_accounts AS own JOIN provider_accounts AS other
+                 ON own.host = other.host AND own.harness = other.harness
+               WHERE own.id = ?1 AND other.id != own.id AND other.label = ?2
+                 AND other.loginState != 'removed'
+               """,
+               [id, label]
+             ) do
+          [] -> update_active_account(txn, id, "label", label)
+          _ -> {:error, :account_label_taken}
+        end
+      end)
+    else
+      {:error, :invalid_account_label}
+    end
+  end
+
+  @doc "Include or exclude an account from account selection."
+  def set_enabled(db, id, enabled) when is_boolean(enabled) do
+    DB.transaction(db, &update_active_account(&1, id, "enabled", if(enabled, do: 1, else: 0)))
+  end
+
+  # The field comes from the closed call sites above, never the wire.
+  defp update_active_account(txn, id, field, value) do
+    now = System.system_time(:millisecond)
+
+    Txn.q(
+      txn,
+      """
+      UPDATE provider_accounts SET #{field} = ?2, updatedAt = ?3,
+        rowVersion = MAX(rowVersion + 1, ?3)
+      WHERE id = ?1 AND loginState != 'removed'
+      """,
+      [id, value, now]
+    )
+
+    if Txn.changes(txn) == 1, do: :ok, else: {:error, :unknown_account}
+  end
+
+  @doc "Remove an idle account from selection while retaining its credential files."
+  def remove(db, id) do
+    DB.transaction(db, fn txn ->
+      case Txn.q(
+             txn,
+             "SELECT harness, host, slot FROM provider_accounts WHERE id = ?1 AND loginState != 'removed'",
+             [id]
+           ) do
+        [[harness, host, slot]] ->
+          if account_busy_in_txn?(txn, id, "#{harness}:#{slot}@#{host}") do
+            {:error, :account_in_use}
+          else
+            remove_idle_account_in_txn(txn, id, harness, host)
+          end
+
+        [] ->
+          {:error, :unknown_account}
+      end
+    end)
+  end
+
+  defp account_busy_in_txn?(txn, id, adapter_key) do
+    Txn.q(
+      txn,
+      """
+      SELECT 1 FROM turns WHERE accountId = ?1 AND status = 'running'
+      UNION ALL
+      SELECT 1 FROM harness_processes WHERE adapterKey = ?2 AND resolvedAt IS NULL
+      UNION ALL
+      SELECT 1 FROM account_writer_leases WHERE adapterKey = ?2
+      LIMIT 1
+      """,
+      [id, adapter_key]
+    ) != []
+  end
+
+  defp remove_idle_account_in_txn(txn, id, harness, host) do
+    now = System.system_time(:millisecond)
+
+    Txn.q(
+      txn,
+      """
+      UPDATE provider_accounts SET loginState = 'removed', loginReason = 'removed_by_operator',
+        enabled = 0, updatedAt = ?2, rowVersion = MAX(rowVersion + 1, ?2)
+      WHERE id = ?1
+      """,
+      [id, now]
+    )
+
+    Txn.q(
+      txn,
+      """
+      UPDATE account_limits SET clearedAt = ?2, clearCause = 'account_removed'
+      WHERE accountId = ?1 AND clearedAt IS NULL
+      """,
+      [id, now]
+    )
+
+    case Txn.q(
+           txn,
+           "SELECT revision FROM account_serving WHERE harness = ?1 AND host = ?2 AND accountId = ?3",
+           [harness, host, id]
+         ) do
+      [[revision]] ->
+        [[remaining]] =
+          Txn.q(
+            txn,
+            "SELECT COUNT(*) FROM provider_accounts WHERE harness = ?1 AND host = ?2 AND loginState != 'removed'",
+            [harness, host]
+          )
+
+        reason = if remaining == 0, do: "all_removed", else: "removed"
+        {:ok, _} = choose_serving_in_txn(txn, harness, host, nil, revision, reason)
+        :ok
+
+      [] ->
+        :ok
+    end
+  end
+
   @doc "List the observed limits for an account, newest first."
   def limits(db \\ DB, account_id) do
     {:ok, rows} =

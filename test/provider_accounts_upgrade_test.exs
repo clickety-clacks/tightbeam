@@ -346,6 +346,37 @@ defmodule Tightbeam.ProviderAccountsUpgradeTest do
            } = ProviderAccounts.serving(db, "codex", @host)
   end
 
+  test "account management keeps attribution and refuses removal under writer custody" do
+    db = start_supervised!({DB, path: ":memory:", name: :manage_account_fixture})
+    assert :ok = Schema.ensure_all(db)
+
+    {:ok, account} =
+      ProviderAccounts.onboarding_target(db, @host, "openai", "codex", "new", "Before")
+
+    id = account["id"]
+    assert {:ok, :ok} = ProviderAccounts.rename(db, id, "After")
+
+    assert {:ok, :ok} =
+             ProviderAccounts.mark_signed_in(db, id, %{"identityReason" => "not_checked"})
+
+    assert {:ok, :ok} = ProviderAccounts.set_enabled(db, id, false)
+    assert {:ok, {:error, :account_not_eligible}} = ProviderAccounts.use_account(db, id, 0)
+    assert {:ok, :ok} = ProviderAccounts.set_enabled(db, id, true)
+    assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, id, 0)
+
+    key = "codex:#{id}@#{@host}"
+    assert {:ok, {:ok, lease}} = Tightbeam.AccountWriter.reserve(db, key)
+    assert {:ok, {:error, :account_in_use}} = ProviderAccounts.remove(db, id)
+    assert {:ok, true} = Tightbeam.AccountWriter.settle(db, key, lease)
+    assert {:ok, :ok} = ProviderAccounts.remove(db, id)
+
+    assert %{"label" => "After", "enabled" => false, "loginState" => "removed"} =
+             ProviderAccounts.get(db, id)
+
+    assert %{"accountId" => nil, "previousAccountId" => ^id, "reason" => "all_removed"} =
+             ProviderAccounts.serving(db, "codex", @host)
+  end
+
   defp load_predecessor(db, filename) do
     bytes =
       Path.join([__DIR__, "fixtures", filename])
