@@ -4169,6 +4169,7 @@ where
             }
             let endpoint = discover_endpoint()?;
             require_session_endpoint(&identity, &endpoint)?;
+            let selected_account = std::cell::RefCell::new(account.clone());
             crate::ceremonies::onboard(
                 &identity,
                 &provider,
@@ -4179,23 +4180,46 @@ where
                 &endpoint,
                 |endpoint, request, deadline| {
                     let mut request = request.clone();
-                    if owner_user_id.is_some() || account.is_some() || label.is_some() {
-                        let mut body: serde_json::Value = serde_json::from_str(&request.body_json)
-                            .expect("onboarding requests contain JSON");
-                        if body["verb"] == "onboard" {
-                            for (key, value) in [
-                                ("ownerUserId", &owner_user_id),
-                                ("account", &account),
-                                ("label", &label),
-                            ] {
-                                if let Some(value) = value {
-                                    body["params"][key] = value.clone().into();
-                                }
-                            }
-                            request.body_json = body.to_string();
+                    if owner_user_id.is_none() && account.is_none() {
+                        return send_request(endpoint, &request, deadline);
+                    }
+
+                    let mut body: serde_json::Value = serde_json::from_str(&request.body_json)
+                        .expect("onboarding requests contain JSON");
+                    if body["verb"] != "onboard" {
+                        return send_request(endpoint, &request, deadline);
+                    }
+                    let begin = body["params"]["phase"] == "begin";
+                    if let Some(owner) = &owner_user_id {
+                        body["params"]["ownerUserId"] = owner.clone().into();
+                    }
+                    if let Some(id) = selected_account.borrow().as_ref() {
+                        body["params"]["account"] = id.clone().into();
+                    }
+                    if begin {
+                        if let Some(label) = &label {
+                            body["params"]["label"] = label.clone().into();
                         }
                     }
-                    send_request(endpoint, &request, deadline)
+                    request.body_json = body.to_string();
+                    let result = send_request(endpoint, &request, deadline)?;
+                    if begin && account.is_some() {
+                        let id = result
+                            .as_ref()
+                            .and_then(|value| value["accountId"].as_str())
+                            .filter(|id| id.starts_with("acct_"))
+                            .ok_or("gateway did not bind the sign-in lease to an account")?;
+                        if account
+                            .as_deref()
+                            .is_some_and(|selector| selector != "new" && selector != id)
+                        {
+                            return Err(
+                                "gateway returned a different account for sign-in".to_owned()
+                            );
+                        }
+                        selected_account.replace(Some(id.to_owned()));
+                    }
+                    Ok(result)
                 },
                 load_harnesses,
             )

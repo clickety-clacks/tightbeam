@@ -7517,9 +7517,28 @@ defmodule Tightbeam.Gateway do
                             else: []
                           )
 
-  defp onboard_result(_config, %{params: params})
+  defp onboard_result(config, %{params: params} = call)
        when is_map_key(params, :account) or is_map_key(params, :label) do
-    %{code: "invalid_message", message: "account-specific onboarding is unavailable"}
+    db = gateway_db(config)
+    machine = params[:machine] || Placement.local_host_name()
+
+    with true <- Map.get(config, :provider_accounts_enabled, false),
+         provider when provider in ["openai", "anthropic"] <- params[:provider],
+         {:ok, :subscription} <- provider_onboarding_kind(provider, params[:kind]),
+         {:ok, :interactive} <- onboarding_source(provider, params[:phase], params[:source]),
+         true <- Map.has_key?(Placement.hosts(config.base_dir, db), machine) do
+      phase = params[:phase]
+      server = Tightbeam.Credentials.server(machine)
+
+      account_onboard_phase(config, db, server, machine, provider, phase, params)
+      |> with_owner_user_id(phase, db, call)
+    else
+      _ ->
+        %{
+          code: "invalid_message",
+          message: "account-specific onboarding is unavailable for this request"
+        }
+    end
   end
 
   defp onboard_result(config, %{params: %{provider: provider, phase: phase} = params} = call)
@@ -7584,6 +7603,80 @@ defmodule Tightbeam.Gateway do
   defp onboard_result(_config, %{params: %{provider: _provider}}) do
     %{code: "invalid_message", message: "unsupported onboarding provider"}
   end
+
+  defp account_onboard_phase(config, db, server, machine, provider, "begin", params) do
+    provider_atom = provider_atom(provider)
+    harness = Tightbeam.Credentials.account_harness(provider_atom)
+
+    with {:ok, account} <-
+           Tightbeam.ProviderAccounts.onboarding_target(
+             db,
+             machine,
+             provider,
+             harness,
+             params[:account],
+             params[:label]
+           ),
+         {:ok, path, lease_id} <-
+           Tightbeam.Credentials.begin_account_onboard(provider_atom, account, server) do
+      %{
+        provider: provider_atom,
+        kind: "subscription",
+        status: "ready",
+        staging_path: path,
+        lease_id: lease_id,
+        lease_ttl_ms: config.onboarding_lease_ms,
+        account_id: account["id"]
+      }
+    else
+      {:error, reason} -> onboard_failed(inspect(reason), reason, provider_atom, machine, "begin")
+    end
+  end
+
+  defp account_onboard_phase(config, _db, server, machine, provider, phase, params)
+       when phase in ["finish", "cancel"] do
+    provider_atom = provider_atom(provider)
+
+    result =
+      case params do
+        %{account: "acct_" <> _ = id, lease_id: lease_id} when is_binary(lease_id) ->
+          if phase == "finish" do
+            Tightbeam.Credentials.finish_account_onboard(
+              provider_atom,
+              id,
+              lease_id,
+              config,
+              server
+            )
+          else
+            Tightbeam.Credentials.cancel_account_onboard(provider_atom, id, lease_id, server)
+          end
+
+        _ ->
+          {:error, :onboarding_lease_superseded}
+      end
+
+    case result do
+      {:ok, data} ->
+        Map.merge(data, %{
+          provider: provider_atom,
+          status: "onboarded",
+          account_id: params[:account]
+        })
+
+      :ok ->
+        %{provider: provider_atom, status: "canceled", account_id: params[:account]}
+
+      {:error, reason} ->
+        onboard_failed(inspect(reason), reason, provider_atom, machine, phase)
+    end
+  end
+
+  defp account_onboard_phase(_config, _db, _server, _machine, _provider, _phase, _params),
+    do: %{
+      code: "invalid_message",
+      message: "account-specific onboarding needs begin, finish or cancel"
+    }
 
   defp recheck_rate_limit_after_onboard(
          %{status: "onboarded"} = result,

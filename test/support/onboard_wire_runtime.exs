@@ -11,7 +11,7 @@ defmodule OnboardWireRuntime do
     Tightbeam.GuardGatewayFixture.run!(fn %{db: db, config: config, base: base} ->
       Devices.add_user(db, "synthetic-admin", true)
       Devices.add_user(db, "synthetic-member", false)
-      handlers = Gateway.handlers(config)
+      handlers = Gateway.handlers(Map.put(config, :provider_accounts_enabled, true))
       Rules.load!(Path.join(base, "no-rules"), Map.keys(handlers))
 
       opts =
@@ -118,6 +118,29 @@ defmodule OnboardWireRuntime do
                      kind: "subscription",
                      leaseId: lease_id
                    })
+
+          assert {200, %{"result" => %{"accountId" => account_id, "leaseId" => account_lease}}} =
+                   request(port, %{
+                     provider: "openai",
+                     phase: "begin",
+                     kind: "subscription",
+                     account: "new",
+                     label: "Second"
+                   })
+
+          assert "acct_" <> _ = account_id
+
+          assert {200, %{"result" => %{"status" => "canceled", "accountId" => ^account_id}}} =
+                   request(port, %{
+                     provider: "openai",
+                     phase: "cancel",
+                     kind: "subscription",
+                     account: account_id,
+                     leaseId: account_lease
+                   })
+
+          assert [%{"id" => ^account_id, "loginState" => "needs_sign_in"}] =
+                   Tightbeam.ProviderAccounts.list(db)
 
           assert Credentials.status(:anthropic, Credentials) == :onboarded
         after

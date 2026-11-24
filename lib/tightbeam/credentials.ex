@@ -49,6 +49,10 @@ defmodule Tightbeam.Credentials do
     GenServer.start_link(__MODULE__, opts, name: Keyword.get(opts, :name, __MODULE__))
   end
 
+  @doc false
+  def account_harness(provider) when provider in [:openai, :anthropic],
+    do: Atom.to_string(harness_id(provider))
+
   @doc "Resolve an account's credential home on its owning host."
   def account_target(config, %{"host" => host, "harness" => harness, "slot" => slot}) do
     with {:ok, target} <- Tightbeam.Placement.account_target(config, host) do
