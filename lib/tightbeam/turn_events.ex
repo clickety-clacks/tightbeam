@@ -55,9 +55,10 @@ defmodule Tightbeam.TurnEvents do
   @select_sql """
   SELECT te.id, te.sessionKey, te.turnSeq, te.turnEventSeq, te.kind,
          te.messageId, te.toolCallId, te.content, te.toolCall, te.rowVersion,
-         (SELECT t.assignmentId FROM turns AS t
-          WHERE t.seq=te.turnSeq AND t.sessionKey=te.sessionKey)
+         t.assignmentId, t.accountId, account.label
   FROM turn_events AS te
+  LEFT JOIN turns AS t ON t.seq = te.turnSeq AND t.sessionKey = te.sessionKey
+  LEFT JOIN provider_accounts AS account ON account.id = t.accountId
   """
 
   @doc "Apply the append-only turn-event schema after tool-call records exist."
@@ -389,9 +390,11 @@ defmodule Tightbeam.TurnEvents do
          content,
          tool_call,
          row_version,
-         assignment_id
+         assignment_id,
+         account_id,
+         account_label
        ]) do
-    %{
+    row = %{
       id: id,
       session_key: session_key,
       turn_seq: turn_seq,
@@ -404,6 +407,10 @@ defmodule Tightbeam.TurnEvents do
       row_version: row_version,
       assignment_id: assignment_id
     }
+
+    if account_id,
+      do: Map.merge(row, %{account_id: account_id, account_label: account_label}),
+      else: row
   end
 
   defp encode_json(nil), do: nil

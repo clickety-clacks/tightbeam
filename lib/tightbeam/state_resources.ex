@@ -50,7 +50,8 @@ defmodule Tightbeam.StateResources do
            WHEN t.origin IS NULL THEN NULL
            ELSE 'other'
          END,
-         t.batchMemberCount,
+         t.batchMemberCount, t.accountId,
+         (SELECT account.label FROM provider_accounts AS account WHERE account.id = t.accountId),
          #{Tightbeam.HarnessHealth.Hold.turn_columns_sql()}
   FROM turns AS t
   #{Tightbeam.HarnessHealth.Hold.turn_join_sql()}
@@ -275,7 +276,7 @@ defmodule Tightbeam.StateResources do
     "wakes" =>
       ~w(wakeId sessionKey targetRole origin prompt consumer dueAt state createdAt firedAt reresolve reresolveSeed reresolveRung conditionKind conditionScope conditionAfterId firedBy creatorSessionKey rumination workItemId assignmentId canceledAt targetGate class classElection deliveryRule digest summon deliveryStatus rowVersion),
     "turns" =>
-      ~w(seq sessionKey messageId wakeId origin prompt roleRef roleFallback assignmentId jobRef model thinkingLevel modelContext harness replyAttention status owner adapterGen requestRef error createdAt startedAt endedAt publishedAt triggerSource batchMemberCount holdSince holdIncidentId holdFailureClass holdRelease rowVersion),
+      ~w(seq sessionKey messageId wakeId origin prompt roleRef roleFallback assignmentId jobRef model thinkingLevel modelContext harness replyAttention status owner adapterGen requestRef error createdAt startedAt endedAt publishedAt triggerSource batchMemberCount accountId accountLabel holdSince holdIncidentId holdFailureClass holdRelease rowVersion),
     "decision requests" =>
       ~w(id kind raiserId raiserSessionKey ownerUserId assignmentId expecterSessionKey expecterUserId lineageRung effortGeneration deadlineWakeId raisedAt deadlineAt statuteName question options context status decision rationale ruledBy ruledAt consumedAt withdrawnBy withdrawnReason withdrawnAt askedOfRole answer answeredBy answeredAt rowVersion),
     "sessions" =>
@@ -292,7 +293,7 @@ defmodule Tightbeam.StateResources do
     "tool calls" =>
       ~w(id seq sessionKey turnSeq afterMessageSeq harnessToolCallId title kind toolName status rawInput rawOutput content truncated startedAt endedAt rowVersion),
     "turn events" =>
-      ~w(id sessionKey turnSeq turnEventSeq kind messageId toolCallId content toolCall rowVersion),
+      ~w(id sessionKey turnSeq turnEventSeq kind messageId toolCallId content toolCall accountId accountLabel rowVersion),
     "condition facts" => ~w(id ts kind scope origin rowVersion),
     "critical state" =>
       ~w(sessionKey reason startedAt expiresAt hardDeadline updatedAt rowVersion),
@@ -371,7 +372,7 @@ defmodule Tightbeam.StateResources do
     },
     "turns" => %{
       strings:
-        ~w(sessionKey messageId wakeId origin prompt roleRef roleFallback assignmentId jobRef model thinkingLevel modelContext harness status owner requestRef error triggerSource holdIncidentId holdFailureClass holdRelease),
+        ~w(sessionKey messageId wakeId origin prompt roleRef roleFallback assignmentId jobRef model thinkingLevel modelContext harness status owner requestRef error triggerSource accountId accountLabel holdIncidentId holdFailureClass holdRelease),
       integers:
         ~w(seq replyAttention adapterGen createdAt startedAt endedAt publishedAt batchMemberCount holdSince rowVersion),
       booleans: [],
@@ -448,7 +449,7 @@ defmodule Tightbeam.StateResources do
       nullable: ~w(toolName rawInput rawOutput content endedAt)
     },
     "turn events" => %{
-      strings: ~w(id sessionKey kind messageId toolCallId),
+      strings: ~w(id sessionKey kind messageId toolCallId accountId accountLabel),
       integers: ~w(turnSeq turnEventSeq rowVersion),
       booleans: [],
       nullable: ~w(messageId toolCallId content toolCall)
@@ -2433,6 +2434,18 @@ defmodule Tightbeam.StateResources do
       "rowVersion" => required_integer!(row, :row_version)
     }
 
+    item =
+      case value(row, :account_id) do
+        nil ->
+          item
+
+        id ->
+          Map.merge(item, %{
+            "accountId" => required_wire_string!(id, "accountId"),
+            "accountLabel" => required_wire_string!(value(row, :account_label), "accountLabel")
+          })
+      end
+
     exact!("turn events", item)
   end
 
@@ -2701,10 +2714,19 @@ defmodule Tightbeam.StateResources do
         do: fields,
         else: List.delete(fields, "batchMemberCount")
 
+    fields =
+      if Map.has_key?(item, "accountId"),
+        do: fields,
+        else: fields -- ~w(accountId accountLabel)
+
     # Present only on a queued turn read behind a standing park fence.
     if Map.has_key?(item, "holdSince"),
       do: fields,
       else: fields -- ~w(holdSince holdIncidentId holdFailureClass holdRelease)
+  end
+
+  defp conditional_fields!("turn events", fields, item) do
+    if Map.has_key?(item, "accountId"), do: fields, else: fields -- ~w(accountId accountLabel)
   end
 
   defp conditional_fields!("transcript messages", fields, item) do
@@ -3424,6 +3446,8 @@ defmodule Tightbeam.StateResources do
          published_at,
          trigger_source,
          batch_member_count,
+         account_id,
+         account_label,
          hold_since,
          hold_incident_id,
          hold_failure_class
@@ -3456,8 +3480,14 @@ defmodule Tightbeam.StateResources do
       trigger_source: trigger_source,
       batch_member_count: batch_member_count
     }
+    |> put_turn_account(account_id, account_label)
     |> put_turn_hold(hold_since, hold_incident_id, hold_failure_class)
   end
+
+  defp put_turn_account(row, nil, _label), do: row
+
+  defp put_turn_account(row, id, label),
+    do: Map.merge(row, %{account_id: id, account_label: label})
 
   # A queued turn behind a standing park fence says so. The fields exist only
   # while held; the release wording is shared with the repair refusal.

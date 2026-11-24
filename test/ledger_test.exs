@@ -83,6 +83,27 @@ defmodule Tightbeam.LedgerTest do
     assert {:ok, [[^first_id]]} =
              DB.query(db, "SELECT accountId FROM turns WHERE seq = ?1", [seq])
 
+    row = Tightbeam.StateResources.query_turn_by_seq(db, seq)
+    projected = Tightbeam.StateResources.turn(row)
+    assert %{"accountId" => ^first_id, "accountLabel" => "First"} = projected
+    assert Tightbeam.StateResources.item_shape_complete?("turns", projected)
+
+    assert {:ok, event} =
+             Tightbeam.TurnEvents.append_assistant_segment(
+               db,
+               "k1",
+               seq,
+               "fixture-reply",
+               %{"type" => "text", "text" => "reply"}
+             )
+
+    projected_event =
+      db
+      |> Tightbeam.StateResources.query_turn_event(event.id)
+      |> Tightbeam.StateResources.turn_event()
+
+    assert %{"accountId" => ^first_id, "accountLabel" => "First"} = projected_event
+    assert Tightbeam.StateResources.item_shape_complete?("turn events", projected_event)
     assert :ok = Ledger.finish(db, seq, "delivered", nil, owner_lease: turn.owner_lease)
 
     assert {:ok, {:ok, 3}} =
