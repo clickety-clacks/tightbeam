@@ -45,7 +45,8 @@ defmodule Tightbeam.SessionLane do
     # Set when the last start attempt found a standing park fence, so a
     # diagnostic read can say why a queued turn is not starting. Cleared on a
     # start attempt that finds none.
-    held: nil
+    held: nil,
+    provider_accounts_enabled: false
   ]
 
   @doc """
@@ -251,6 +252,7 @@ defmodule Tightbeam.SessionLane do
       before_turn: Keyword.get(opts, :before_turn, fn _ -> :ok end),
       lane_manager: Keyword.get(opts, :lane_manager),
       wake_scheduler: Keyword.get(opts, :wake_scheduler, Tightbeam.WakeScheduler),
+      provider_accounts_enabled: Keyword.get(opts, :provider_accounts_enabled, false),
       lane_owner: "lane:#{inspect(self())}:#{System.unique_integer([:positive])}"
     }
 
@@ -757,7 +759,12 @@ defmodule Tightbeam.SessionLane do
   end
 
   defp claim_next(state) do
-    case Ledger.claim_next(state.db, state.session_key, state.lane_owner) do
+    case Ledger.claim_next(
+           state.db,
+           state.session_key,
+           state.lane_owner,
+           state.provider_accounts_enabled
+         ) do
       {:ok, turn} ->
         runner = state.runner
 
@@ -781,7 +788,7 @@ defmodule Tightbeam.SessionLane do
       :busy ->
         state
 
-      :none ->
+      result when result in [:none, :held] ->
         state
 
       {:unclaimable, reason} ->

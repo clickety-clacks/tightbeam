@@ -564,7 +564,10 @@ defmodule Tightbeam.Ledger do
   """
   @spec claim_next(db(), String.t(), String.t()) ::
           {:ok, turn()} | :busy | :none | {:unclaimable, unclaimable()}
-  def claim_next(db \\ Tightbeam.DB, session_key, owner) do
+  def claim_next(db \\ Tightbeam.DB, session_key, owner),
+    do: claim_next(db, session_key, owner, false)
+
+  def claim_next(db, session_key, owner, provider_accounts_enabled) do
     now = System.system_time(:millisecond)
 
     {:ok, result} =
@@ -597,6 +600,8 @@ defmodule Tightbeam.Ledger do
                   [] -> {nil, nil, nil, nil}
                 end
 
+              route = claim_account_route(txn, session_key, provider_accounts_enabled)
+
               # The redundant IN term lets SQLite use the partial index
               # `turns_pending`; without it the lookup walks every turn the
               # session ever had, in the writer, at every turn end.
@@ -614,7 +619,7 @@ defmodule Tightbeam.Ledger do
                                    WHERE s.sessionKey = t.sessionKey AND s.state = 'active'
                                  )
                                ORDER BY seq LIMIT 1)
-                    AND status = 'queued'
+                    AND status = 'queued' AND ?8 = 1
                 """,
                 [
                   session_key,
@@ -623,7 +628,8 @@ defmodule Tightbeam.Ledger do
                   elem(selected_mind, 0),
                   elem(selected_mind, 3),
                   elem(selected_mind, 1),
-                  elem(selected_mind, 2)
+                  elem(selected_mind, 2),
+                  if(route == :held, do: 0, else: 1)
                 ]
               )
 
@@ -638,6 +644,11 @@ defmodule Tightbeam.Ledger do
                     """,
                     [session_key]
                   )
+
+                if is_tuple(route) do
+                  {account_id, _slot} = route
+                  Txn.q(txn, "UPDATE turns SET accountId = ?2 WHERE seq = ?1", [seq, account_id])
+                end
 
                 decorated_prompt =
                   Tightbeam.HarklightLifecycle.decorate_turn_in_txn(txn, wake_id, prompt)
@@ -686,9 +697,10 @@ defmodule Tightbeam.Ledger do
                    prompt: prompt,
                    wake_id: wake_id,
                    owner_lease: owner_lease
-                 }}
+                 }
+                 |> put_claim_account(route)}
               else
-                no_claim(txn, session_key)
+                if route == :held, do: :held, else: no_claim(txn, session_key)
               end
           end
         end,
@@ -700,6 +712,31 @@ defmodule Tightbeam.Ledger do
 
     result
   end
+
+  defp claim_account_route(_txn, _session_key, false), do: :legacy
+
+  defp claim_account_route(txn, session_key, true) do
+    case Txn.q(
+           txn,
+           """
+           SELECT serving.accountId, account.slot, account.loginState
+           FROM sessions INNER JOIN account_serving AS serving
+             ON sessions.harness = serving.harness AND sessions.host = serving.host
+           LEFT JOIN provider_accounts AS account ON account.id = serving.accountId
+           WHERE sessions.sessionKey = ?1
+           """,
+           [session_key]
+         ) do
+      [[id, slot, "signed_in"]] when is_binary(id) and is_binary(slot) -> {id, slot}
+      [] -> :legacy
+      _ -> :held
+    end
+  end
+
+  defp put_claim_account(turn, {id, slot}),
+    do: Map.merge(turn, %{account_id: id, account_slot: slot})
+
+  defp put_claim_account(turn, _route), do: turn
 
   @doc "Cancel one queued turn through the normal terminal publication seam."
   @spec cancel_queued_in_txn(Txn.t(), integer(), String.t()) :: boolean()

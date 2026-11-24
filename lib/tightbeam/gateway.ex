@@ -416,6 +416,7 @@ defmodule Tightbeam.Gateway do
           terminal_publisher: terminal_publisher(db),
           on_terminal: on_terminal,
           before_turn: &apply_pending_runtime_changes(config, db, &1),
+          provider_accounts_enabled: Map.get(config, :provider_accounts_enabled, false),
           name: Tightbeam.LaneManager},
          {Tightbeam.HarnessHealth.RecoveryScheduler,
           db: db,
@@ -4772,9 +4773,9 @@ defmodule Tightbeam.Gateway do
       end
 
       outcome =
-        with :ok <- stage(:checkout, admit_turn_route(db, session)),
+        with :ok <- stage(:checkout, admit_claimed_turn_route(db, session, turn)),
              {:ok, adapter, generation} <-
-               stage(:checkout, checkout_adapter(session, config)),
+               stage(:checkout, checkout_adapter(session, config, turn)),
              {:ok,
               %{
                 harness_session_id: harness_session_id,
@@ -5625,10 +5626,25 @@ defmodule Tightbeam.Gateway do
     end
   end
 
-  defp checkout_adapter(session, config) do
+  defp admit_claimed_turn_route(_db, _session, %{account_slot: "acct_" <> _}), do: :ok
+  defp admit_claimed_turn_route(db, session, _turn), do: admit_turn_route(db, session)
+
+  defp checkout_adapter(session, config, turn \\ %{}) do
     coordinator = Map.get(config, :adapter_coordinator, Tightbeam.AdapterCoordinator)
 
-    case adapter_for_session(coordinator, session, true) do
+    checkout =
+      case turn do
+        %{account_slot: "acct_" <> _ = slot} ->
+          AdapterCoordinator.adapter_for_turn(
+            coordinator,
+            {Harness.parse!(session.harness).id(), slot, session.host}
+          )
+
+        _ ->
+          adapter_for_session(coordinator, session, true)
+      end
+
+    case checkout do
       {:ok, adapter, generation} ->
         {:ok, adapter, generation}
 

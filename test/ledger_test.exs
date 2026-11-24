@@ -38,6 +38,75 @@ defmodule Tightbeam.LedgerTest do
     seq
   end
 
+  test "claim pins the selected account and a null selection keeps the next turn queued", %{
+    db: db
+  } do
+    alias Tightbeam.ProviderAccounts
+
+    assert {:ok, []} =
+             DB.query(db, "UPDATE sessions SET host = 'fixture-host' WHERE sessionKey = 'k1'")
+
+    {:ok, first} =
+      ProviderAccounts.onboarding_target(
+        db,
+        "fixture-host",
+        "anthropic",
+        "claude",
+        "new",
+        "First"
+      )
+
+    {:ok, second} =
+      ProviderAccounts.onboarding_target(
+        db,
+        "fixture-host",
+        "anthropic",
+        "claude",
+        "new",
+        "Second"
+      )
+
+    first_id = first["id"]
+    second_id = second["id"]
+    identity = %{"identityReason" => "not_exposed_by_provider"}
+    assert {:ok, :ok} = ProviderAccounts.mark_signed_in(db, first_id, identity)
+    assert {:ok, :ok} = ProviderAccounts.mark_signed_in(db, second_id, identity)
+    assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first_id, 0)
+
+    seq = enqueue!(db, "k1", "pin the account")
+
+    assert {:ok, %{seq: ^seq, account_id: ^first_id, account_slot: ^first_id} = turn} =
+             Ledger.claim_next(db, "k1", "lane", true)
+
+    assert {:ok, {:ok, 2}} = ProviderAccounts.use_account(db, second_id, 1)
+
+    assert {:ok, [[^first_id]]} =
+             DB.query(db, "SELECT accountId FROM turns WHERE seq = ?1", [seq])
+
+    assert :ok = Ledger.finish(db, seq, "delivered", nil, owner_lease: turn.owner_lease)
+
+    assert {:ok, {:ok, 3}} =
+             DB.transaction(db, fn txn ->
+               ProviderAccounts.choose_serving_in_txn(
+                 txn,
+                 "claude",
+                 "fixture-host",
+                 nil,
+                 2,
+                 "none_signed_in"
+               )
+             end)
+
+    queued = enqueue!(db, "k1", "hold this")
+    assert :held = Ledger.claim_next(db, "k1", "lane", true)
+
+    assert {:ok, [["queued", nil]]} =
+             DB.query(db, "SELECT status, accountId FROM turns WHERE seq = ?1", [queued])
+
+    assert {:ok, %{seq: ^queued} = legacy} = Ledger.claim_next(db, "k1", "lane")
+    refute Map.has_key?(legacy, :account_id)
+  end
+
   # wi_0b608f33: a lane asks for the next turn every time a turn ends, in the
   # database writer. Finding it, or finding there is none, must go through the
   # pending-turns index, not walk every turn the session ever had: on a large
