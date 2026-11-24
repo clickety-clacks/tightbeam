@@ -290,6 +290,7 @@ defmodule Tightbeam.SessionCustodyTransfer do
         at: at,
         principal: call.principal
       })
+
       WorkItemSummary.publish_change_in_txn(txn, item_id, call)
     end)
 

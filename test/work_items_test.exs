@@ -748,6 +748,7 @@ defmodule Tightbeam.WorkItemsTest do
 
     for verb <- ["work-item-close", "work-item-icebox"] do
       item = create(ctx, principal, %{title: "Park work"})
+
       assert %{ok: true} =
                WorkItems.__handle__(
                  ctx.db,

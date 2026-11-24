@@ -188,6 +188,7 @@ defmodule Tightbeam.RowReactions.Plan do
             plan.value
             |> Expression.evaluate(plan.context)
             |> coverage_notice(plan, event, facts)
+
           scoped? = scope_matches?(plan.rail, event, facts, value)
 
           plan
@@ -500,7 +501,9 @@ defmodule Tightbeam.RowReactions.Plan do
 
   defp coverage_notice(value, _plan, _event, _facts), do: value
 
-  defp coverage_notice_details(%{"sourceAfter" => %{"id" => id, "outcome" => outcome} = card} = event) do
+  defp coverage_notice_details(
+         %{"sourceAfter" => %{"id" => id, "outcome" => outcome} = card} = event
+       ) do
     actor =
       Enum.find_value(~w(Session User Process), fn kind ->
         if id = card["closedBy" <> kind], do: "#{String.downcase(kind)}:#{id}"

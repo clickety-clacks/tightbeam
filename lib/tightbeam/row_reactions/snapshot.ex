@@ -161,7 +161,8 @@ defmodule Tightbeam.RowReactions.Snapshot do
       "work_item_wait_active" => Tightbeam.WorkItemWaits.active_in_txn?(txn, id),
       "has_assignments" =>
         Txn.q(txn, "SELECT 1 FROM assignments WHERE workItemId=?1 LIMIT 1", [id]) != [],
-      "coverage_recipient" => item && Tightbeam.WorkItemCoverage.recipient_in_txn(txn, id, event["coverage"] || %{}),
+      "coverage_recipient" =>
+        item && Tightbeam.WorkItemCoverage.recipient_in_txn(txn, id, event["coverage"] || %{}),
       "personal_session_key" => personal,
       "sessions" =>
         sessions(txn, [
@@ -342,7 +343,6 @@ defmodule Tightbeam.RowReactions.Snapshot do
     end)
     |> Enum.map(&Map.put(&1, "disposition", disposition(&1["note"])))
   end
-
 
   defp opener_session(txn, %{
          "assignmentId" => assignment_id,

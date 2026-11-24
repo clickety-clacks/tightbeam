@@ -3416,7 +3416,13 @@ defmodule Tightbeam.Assignments do
 
     if Txn.changes(txn) != 1, do: raise(TransitionRace)
 
-    source = Map.put(close.source, :after, Tightbeam.RowReactions.Snapshot.assignment(txn, assignment_id))
+    source =
+      Map.put(
+        close.source,
+        :after,
+        Tightbeam.RowReactions.Snapshot.assignment(txn, assignment_id)
+      )
+
     Tightbeam.WorkItems.observe_coverage_in_txn(txn, item_id, source)
   end
 

@@ -4046,9 +4046,15 @@ fn parse_with_optional_catalog(
 
             if parsed.positional.len() != 1
                 || flags.keys().any(|flag| !ALLOWED.contains(&flag.as_str()))
-                || ["work-item", "title", "delivery-owner", "brief", "assignment"]
-                    .iter()
-                    .any(|flag| parsed.missing_values.contains(*flag))
+                || [
+                    "work-item",
+                    "title",
+                    "delivery-owner",
+                    "brief",
+                    "assignment",
+                ]
+                .iter()
+                .any(|flag| parsed.missing_values.contains(*flag))
             {
                 return Err(usage.to_owned());
             }
@@ -4070,7 +4076,9 @@ fn parse_with_optional_catalog(
             if flags.contains_key("assignment")
                 && (work_item_id.is_none() || assignment_id.is_none())
             {
-                return Err("--assignment requires an existing work item and assignment ID".to_owned());
+                return Err(
+                    "--assignment requires an existing work item and assignment ID".to_owned(),
+                );
             }
 
             Ok(Command::WorkItemHandoff {

@@ -1719,9 +1719,13 @@ defmodule Tightbeam.WorkItemBracketsTest do
                )
 
       assert {:ok, [[card]]} =
-               DB.query(ctx.db, "SELECT id FROM assignments WHERE workItemId=?1 AND holderKey='new-owner'", [
-                 item.id
-               ])
+               DB.query(
+                 ctx.db,
+                 "SELECT id FROM assignments WHERE workItemId=?1 AND holderKey='new-owner'",
+                 [
+                   item.id
+                 ]
+               )
 
       # Hold only the brief out of the eligibility window so it cannot mask the
       # inherited wait. The wait itself still goes through the real commands.
@@ -1760,17 +1764,24 @@ defmodule Tightbeam.WorkItemBracketsTest do
     end
   end
 
-  test "an agent closing its final card before retirement raises once to its active parent", ctx do
+  test "an agent closing its final card before retirement raises once to its active parent",
+       ctx do
     user = "flynn"
     item = create(ctx, {:user, user}, %{title: "Unfinished work before retirement"})
     session(ctx.db, "active-parent", user)
     session(ctx.db, "retiring-holder", user)
 
     assert {:ok, _} =
-             DB.query(ctx.db, "UPDATE sessions SET spawnedBy='active-parent' WHERE sessionKey='retiring-holder'")
+             DB.query(
+               ctx.db,
+               "UPDATE sessions SET spawnedBy='active-parent' WHERE sessionKey='retiring-holder'"
+             )
 
     {:ok, assignment} = disp_assign(ctx, {:user, user}, "retiring-holder", "Last card", item.id)
-    assert %{assignment: %{outcome: "completed"}} = complete(ctx, "retiring-holder", assignment.id)
+
+    assert %{assignment: %{outcome: "completed"}} =
+             complete(ctx, "retiring-holder", assignment.id)
+
     alert = slate_wake_id(ctx.db, item.id)
     assert %{session_key: "active-parent", prompt: prompt} = Wakes.get(ctx.db, alert)
     assert prompt =~ "Assignment #{assignment.id} was completed by session:retiring-holder."
@@ -1921,6 +1932,7 @@ defmodule Tightbeam.WorkItemBracketsTest do
 
     session(ctx.db, "upgraded-owner", "flynn")
     update(ctx, item.id, %{delivery_owner_session_key: "upgraded-owner"})
+
     assert %{session_key: "upgraded-owner"} =
              Wakes.get(ctx.db, slate_wake_id(ctx.db, item.id))
 

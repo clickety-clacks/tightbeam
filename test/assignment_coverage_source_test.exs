@@ -48,7 +48,10 @@ defmodule Tightbeam.AssignmentCoverageSourceTest do
       Regex.match?(~r/\bUPDATE\s+assignments\s+SET\b[^;]*?\bstate\s*=/is, set_clause) ->
         :assignment_state
 
-      Regex.match?(~r/\bUPDATE\s+work_items\s+SET\b[^;]*?\bdeliveryOwnerSessionKey\s*=/is, set_clause) ->
+      Regex.match?(
+        ~r/\bUPDATE\s+work_items\s+SET\b[^;]*?\bdeliveryOwnerSessionKey\s*=/is,
+        set_clause
+      ) ->
         :owner_write
 
       true ->

@@ -318,7 +318,11 @@ defmodule Tightbeam.WorkItems do
                   owner,
                   owner_change_event("delivery_owner_handoff", call.principal),
                   fn updated ->
-                    case Tightbeam.Assignments.ensure_delivery_owner_card_in_txn(txn, updated, call) do
+                    case Tightbeam.Assignments.ensure_delivery_owner_card_in_txn(
+                           txn,
+                           updated,
+                           call
+                         ) do
                       {:error, message} -> raise HandoffCardRequired, message: message
                       result -> result
                     end
@@ -1114,7 +1118,9 @@ defmodule Tightbeam.WorkItems do
   def observe_coverage_in_txn(%Txn{} = txn, work_item_id, source)
       when is_binary(work_item_id) do
     operation =
-      if source.kind in ["attest", "revocation"], do: "assignment_closed", else: "coverage_changed"
+      if source.kind in ["attest", "revocation"],
+        do: "assignment_closed",
+        else: "coverage_changed"
 
     observe_item(txn, work_item_id, operation, source)
 

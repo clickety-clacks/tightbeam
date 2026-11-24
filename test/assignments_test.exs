@@ -288,12 +288,22 @@ defmodule Tightbeam.AssignmentsTest do
                  AND c.causalSourceKind='assignment_transition' AND c.causalSourceId=?1
                  AND c.outcomeKind='disposition'
                  AND c.dispositionKind='assignment_transition' AND c.dispositionId=?1
-                 AND c.livenessTriggerKind IS NULL AND c.actionNeeded=0
+                 AND c.livenessTriggerKind='routing_bracket'
+                 AND c.livenessTriggerId=?2 AND c.actionNeeded=1
                """,
-               [linked.id]
+               [linked.id, item.id]
              )
 
     assert is_binary(canceled_notice)
+
+    assert {:ok, [[recipient, "pending"]]} =
+             DB.query(
+               ctx.db,
+               "SELECT w.sessionKey,w.state FROM work_items wi JOIN wakes w ON w.wakeId=wi.slateWakeId WHERE wi.id=?1",
+               [item.id]
+             )
+
+    assert recipient == Org.personal_session_key("flynn")
   end
 
   describe "attest notices to assignment openers" do

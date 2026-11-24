@@ -51,5 +51,4 @@ defmodule Tightbeam.WorkItemCoverage do
   end
 
   defp coverage_parent(_txn, nil, _retiring, _seen), do: nil
-
 end
