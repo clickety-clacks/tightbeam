@@ -85,7 +85,9 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
                    end)
 
                  result =
-                   if checks == [], do: finalize_cycle_in_txn(txn, hold_id, cycle_id, now), else: :running
+                   if checks == [],
+                     do: finalize_cycle_in_txn(txn, hold_id, cycle_id, now),
+                     else: :running
 
                  {checks, result}
                else
@@ -344,7 +346,7 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
   defp cycle_finished_in_txn?(txn, hold_id, cycle_id) do
     Txn.q(
       txn,
-      "SELECT 1 FROM harness_health_recovery_checks WHERE holdId=?1 AND cycleId=?2 AND outcome='running' LIMIT 1",
+      "SELECT 1 FROM harness_health_recovery_schedules WHERE holdId=?1 AND cycleId=?2 AND status='due'",
       [hold_id, cycle_id]
     ) == []
   end

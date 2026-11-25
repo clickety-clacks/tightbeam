@@ -744,7 +744,10 @@ defmodule Tightbeam.SessionLane do
            ]),
          %{} = hold <-
            Tightbeam.HarnessHealth.Hold.for_host(
-             state.db, harness, host, state.provider_accounts_enabled
+             state.db,
+             harness,
+             host,
+             state.provider_accounts_enabled
            ) do
       Map.take(hold, [:incident_id, :failure_class, :since, :release])
     else

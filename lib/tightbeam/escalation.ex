@@ -111,7 +111,14 @@ defmodule Tightbeam.Escalation do
 
   @doc false
   def file_coordinator_hold_in_txn(txn, owner, episode, question, choices, at) do
-    file_capacity_decision_in_txn(txn, owner, "coordinator-hold:" <> episode, question, choices, at)
+    file_capacity_decision_in_txn(
+      txn,
+      owner,
+      "coordinator-hold:" <> episode,
+      question,
+      choices,
+      at
+    )
   end
 
   @doc false
@@ -144,14 +151,20 @@ defmodule Tightbeam.Escalation do
   @doc false
   def withdraw_coordinator_hold_in_txn(txn, id) do
     withdraw_capacity_decision_in_txn(
-      txn, id, "coordinator-hold:", "A Tightbeam coordinator can act again."
+      txn,
+      id,
+      "coordinator-hold:",
+      "A Tightbeam coordinator can act again."
     )
   end
 
   @doc false
   def withdraw_account_outage_in_txn(txn, id) do
     withdraw_capacity_decision_in_txn(
-      txn, id, "account-outage:", "The reported Tightbeam account outage ended."
+      txn,
+      id,
+      "account-outage:",
+      "The reported Tightbeam account outage ended."
     )
   end
 
@@ -4177,9 +4190,14 @@ defmodule Tightbeam.Escalation do
             end
 
           cond do
-            outages != [] -> Map.put(projection, :context, Map.put(context, "accountOutages", outages))
-            context != request.context -> Map.put(projection, :context, context)
-            true -> projection
+            outages != [] ->
+              Map.put(projection, :context, Map.put(context, "accountOutages", outages))
+
+            context != request.context ->
+              Map.put(projection, :context, context)
+
+            true ->
+              projection
           end
       end
     else

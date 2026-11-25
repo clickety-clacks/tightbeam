@@ -75,6 +75,7 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
       accounts_enabled: Keyword.get(opts, :provider_accounts_enabled, false),
       timer: nil
     }
+
     {:ok, state, {:continue, :reconcile}}
   end
 
@@ -108,7 +109,9 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
            db,
            fn txn ->
              Txn.q(txn, "SELECT userId FROM users WHERE isAdmin=1 ORDER BY createdAt,userId")
-             |> Enum.map(fn [owner] -> reconcile_owner(txn, owner, clock.(), accounts_enabled) end)
+             |> Enum.map(fn [owner] ->
+               reconcile_owner(txn, owner, clock.(), accounts_enabled)
+             end)
              |> Enum.reject(&is_nil/1)
              |> Enum.min(fn -> nil end)
            end,
@@ -129,7 +132,11 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
 
     coordinator_due =
       reconcile_coordinator(
-        txn, owner, at, accounts_enabled, open_capacity_request(txn, owner, "account-outage:")
+        txn,
+        owner,
+        at,
+        accounts_enabled,
+        open_capacity_request(txn, owner, "account-outage:")
       )
 
     account_due = reconcile_account_requests(txn, owner, at)
@@ -208,9 +215,13 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
     end)
     |> Enum.uniq()
     |> Enum.each(fn request ->
-      if Txn.q(txn, "SELECT 1 FROM account_outage_episodes WHERE requestId=?1 AND closedAt IS NULL LIMIT 1", [
-           request
-         ]) == [] do
+      if Txn.q(
+           txn,
+           "SELECT 1 FROM account_outage_episodes WHERE requestId=?1 AND closedAt IS NULL LIMIT 1",
+           [
+             request
+           ]
+         ) == [] do
         Escalation.withdraw_account_outage_in_txn(txn, request)
       end
     end)
@@ -256,7 +267,12 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
 
       request =
         Escalation.file_account_outage_in_txn(
-          txn, owner, episode, account_question(outages, retryable), choices, at
+          txn,
+          owner,
+          episode,
+          account_question(outages, retryable),
+          choices,
+          at
         )
 
       link_account_episodes(txn, owner, request.id)
@@ -319,7 +335,9 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
   end
 
   defp decode_account_context(rows) do
-    Enum.map(rows, fn [harness, details] -> %{"harness" => harness, "accounts" => JSON.decode!(details)} end)
+    Enum.map(rows, fn [harness, details] ->
+      %{"harness" => harness, "accounts" => JSON.decode!(details)}
+    end)
   end
 
   defp account_question(outages, retryable) do
@@ -334,8 +352,12 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
         "Capacity is restored, retry now. Tightbeam will check the signed-in accounts on held routes and show each result here."
       end
 
-    ["Tightbeam has no usable accounts for #{harnesses}.", wait, retry,
-     "What would you like Tightbeam to do?"]
+    [
+      "Tightbeam has no usable accounts for #{harnesses}.",
+      wait,
+      retry,
+      "What would you like Tightbeam to do?"
+    ]
     |> Enum.reject(&is_nil/1)
     |> Enum.join("\n")
   end
@@ -348,12 +370,17 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
           do: {harness, host}
 
     for {harness, host} <- routes,
-        [id] <- Txn.q(txn, """
-          SELECT incident.id FROM harness_health_incidents incident
-          JOIN harness_park_fences fence ON fence.adapterKey=incident.harness || ':shared@' || incident.host
-          WHERE incident.harness=?1 AND incident.host=?2 AND incident.state='open'
-            AND incident.failureClass='rate-limit-dead'
-          """, [harness,host]),
+        [id] <-
+          Txn.q(
+            txn,
+            """
+            SELECT incident.id FROM harness_health_incidents incident
+            JOIN harness_park_fences fence ON fence.adapterKey=incident.harness || ':shared@' || incident.host
+            WHERE incident.harness=?1 AND incident.host=?2 AND incident.state='open'
+              AND incident.failureClass='rate-limit-dead'
+            """,
+            [harness, host]
+          ),
         RecoverySchedule.retryable_hold_in_txn?(txn, id),
         do: id
   end
@@ -406,6 +433,7 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
   def ruling_in_txn(txn, request, @retry, at) do
     sessions = active_sessions(txn, request.owner_user_id)
     coordinators = Enum.filter(sessions, & &1.coordinator)
+
     outage_incidents =
       txn
       |> active_account_context(request.owner_user_id)
@@ -475,7 +503,13 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
       [id, Placement.local_host_name()]
     )
     |> Enum.map(fn [harness, host, outcome, excerpt, id, label] ->
-      result = %{"harness" => harness, "host" => host, "outcome" => outcome, "providerResponse" => excerpt}
+      result = %{
+        "harness" => harness,
+        "host" => host,
+        "outcome" => outcome,
+        "providerResponse" => excerpt
+      }
+
       if id, do: Map.merge(result, %{"accountId" => id, "accountLabel" => label}), else: result
     end)
   end
@@ -552,7 +586,9 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
         incident_id: incident_id,
         model_reset: model_reset(cause, observed_at),
         manual_account:
-          if(manual_at && parked_at, do: AccountSelection.manual_alternative_in_txn(txn, harness, host, manual_at)),
+          if(manual_at && parked_at,
+            do: AccountSelection.manual_alternative_in_txn(txn, harness, host, manual_at)
+          ),
         coordinator: coordinator_label(owner, key, Map.get(catalog, archetype))
       }
     end)

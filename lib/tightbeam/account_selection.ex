@@ -186,7 +186,13 @@ defmodule Tightbeam.AccountSelection do
            Enum.all?(hosts, &(ranked_accounts(txn, harness, &1, nil, now) == [])) do
         details =
           Enum.map(accounts, fn [_, host, id, label, state, _identity, reset] ->
-            %{"host" => host, "accountId" => id, "label" => label, "loginState" => state, "resetAt" => reset}
+            %{
+              "host" => host,
+              "accountId" => id,
+              "label" => label,
+              "loginState" => state,
+              "resetAt" => reset
+            }
           end)
 
         [{harness, details}]

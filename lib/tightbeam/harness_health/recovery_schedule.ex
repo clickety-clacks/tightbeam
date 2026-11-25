@@ -25,15 +25,15 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
   WHERE account.harness=incident.harness AND account.host=incident.host
   """
   @unchecked_accounts @requested_accounts <>
-    """
-      AND account.enabled=1 AND account.loginState='signed_in' AND account.kind='subscription'
-      AND NOT EXISTS (
-        SELECT 1 FROM harness_health_recovery_checks check_row
-        WHERE check_row.holdId=schedule.holdId AND check_row.cycleId=schedule.cycleId
-          AND json_extract(check_row.routeJson,'$.accountId')=account.id
-          AND json_extract(check_row.routeJson,'$.accountVersion')=account.rowVersion
-      )
-    """
+                        """
+                          AND account.enabled=1 AND account.loginState='signed_in' AND account.kind='subscription'
+                          AND NOT EXISTS (
+                            SELECT 1 FROM harness_health_recovery_checks check_row
+                            WHERE check_row.holdId=schedule.holdId AND check_row.cycleId=schedule.cycleId
+                              AND json_extract(check_row.routeJson,'$.accountId')=account.id
+                              AND json_extract(check_row.routeJson,'$.accountVersion')=account.rowVersion
+                          )
+                        """
 
   @ddl """
   CREATE TABLE harness_health_recovery_schedules (
@@ -213,14 +213,6 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
         "routesComplete" => true,
         "routes" => [_ | _]
       } = hold ->
-        if caller == :account_outage or
-             (caller == :operator and AccountSelection.switching_enabled_in_txn?(txn, hold["harness"]) and
-                AccountSelection.scoped_recovery_in_txn?(txn, hold)) do
-          AccountSelection.request_fenced_route_probes_in_txn(
-            txn, hold["harness"], hold["host"], now
-          )
-        end
-
         source = "harness-health-hold:#{incident_id}:opened"
         reconcile_hold_in_txn(txn, hold, source, now)
 
@@ -229,25 +221,34 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
                "SELECT cycleId,status FROM harness_health_recovery_schedules WHERE holdId=?1",
                [incident_id]
              ) do
-          [[cycle_id, "pending"]] ->
+          [[cycle_id, status]] when status in ["pending", "due"] ->
+            if caller == :account_outage or
+                 (caller == :operator and
+                    AccountSelection.switching_enabled_in_txn?(txn, hold["harness"]) and
+                    AccountSelection.scoped_recovery_in_txn?(txn, hold)) do
+              AccountSelection.request_fenced_route_probes_in_txn(
+                txn,
+                hold["harness"],
+                hold["host"],
+                now
+              )
+            end
+
             if caller == :operator do
               mark_operator_retry_in_txn(txn, incident_id, cycle_id, now)
             end
 
-            Txn.q(
-              txn,
-              "UPDATE harness_health_recovery_schedules SET dueAt=?2,updatedAt=?2 WHERE holdId=?1 AND cycleId=?3 AND status='pending'",
-              [incident_id, now, cycle_id]
-            )
+            if status == "pending" do
+              Txn.q(
+                txn,
+                "UPDATE harness_health_recovery_schedules SET dueAt=?2,updatedAt=?2 WHERE holdId=?1 AND cycleId=?3 AND status='pending'",
+                [incident_id, now, cycle_id]
+              )
 
-            {:ok, cycle_id}
-
-          [[cycle_id, "due"]] ->
-            if caller == :operator do
-              mark_operator_retry_in_txn(txn, incident_id, cycle_id, now)
+              {:ok, cycle_id}
+            else
+              {:already_running, cycle_id}
             end
-
-            {:already_running, cycle_id}
 
           _ ->
             {:error, "rate-limit recovery is not available for this incident"}

@@ -3,6 +3,7 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
   @moduletag :tmp_dir
 
   alias Tightbeam.{
+    AccountSelection,
     AdapterCoordinator,
     Archetypes,
     CoordinatorHoldDecisions,
@@ -194,6 +195,160 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
     assert requests(ctx) == []
     assert [%{status: "withdrawn"}] = requests(ctx, "all")
     assert ModelRateLimit.account_held?(ctx.db, "claude", "build-host", @model, first)
+  end
+
+  test "outage context follows the existing decision without taking its question or floor", ctx do
+    session(ctx.db, @main, "generic", "build-host")
+    session(ctx.db, @worker, "generic", "build-host")
+    accounts = signed_in_accounts(ctx, "build-host", ["First", "Second"])
+    [remote] = signed_in_accounts(ctx, "second-host", ["Elsewhere"])
+    :ok = configure_switching(ctx, "on")
+    limit_accounts(ctx, accounts)
+
+    assert {:ok, :no_launch} = HarnessProcess.begin_park(ctx.db, @park)
+    assert reconcile_accounts(ctx) == nil
+    assert [%{id: coordinator, question: question, context: context}] = requests(ctx)
+    refute Map.has_key?(context, "accountOutages")
+
+    limit_accounts(ctx, [remote])
+    assert reconcile_accounts(ctx, @at + 1) == nil
+    assert [%{id: ^coordinator, question: ^question, context: details}] = requests(ctx)
+
+    assert [%{"harness" => "claude", "accounts" => reported}] = details["accountOutages"]
+    assert Enum.sort(Enum.map(reported, & &1["accountId"])) == Enum.sort([remote | accounts])
+    refute question =~ "Elsewhere"
+
+    assert :ok = HarnessProcess.complete_park(ctx.db, @park)
+    assert reconcile_accounts(ctx, @at + 2) == nil
+    assert [%{id: outage, question: account_question, options: [@wait]}] = requests(ctx)
+    assert outage != coordinator
+    assert account_question =~ "need a new sign-in"
+    assert account_question =~ "need to reset"
+
+    assert {:ok, [[prefix]]} =
+             DB.query(ctx.db, "SELECT actionKey FROM decision_requests WHERE id=?1", [outage])
+
+    assert String.starts_with?(prefix, "account-outage:")
+
+    [standing | _] = ProviderAccounts.limits(ctx.db, remote)
+
+    assert {:ok, :ok} =
+             DB.transaction(
+               ctx.db,
+               &AccountSelection.clear_limit_in_txn(
+                 &1,
+                 standing["id"],
+                 @at + 3,
+                 "probe_succeeded"
+               )
+             )
+
+    assert reconcile_accounts(ctx, @at + 3) == nil
+    assert requests(ctx) == []
+
+    for %{id: id, status: "withdrawn", withdrawn_reason: reason} <- requests(ctx, "all") do
+      if id == outage, do: assert(reason =~ "account outage ended")
+      if id == coordinator, do: assert(reason =~ "coordinator can act again")
+    end
+
+    limit_accounts(ctx, [remote], @at + 4)
+    assert reconcile_accounts(ctx, @at + 4) == @at + 2 + @interval
+    assert requests(ctx) == []
+    assert_no_notifications(ctx)
+  end
+
+  test "an all-out retry adds the missing account to a cycle already checking another", ctx do
+    load_recovery_policy(ctx)
+    session(ctx.db, @worker, "generic", "build-host")
+    [first, second] = accounts = signed_in_accounts(ctx, "build-host", ["First", "Second"])
+    :ok = configure_switching(ctx, "on")
+    limit_accounts(ctx, accounts)
+    incident = account_hold(ctx, @worker)
+    at = System.system_time(:millisecond)
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, &AccountSelection.request_probe_in_txn(&1, first, at))
+
+    assert [%{"cycle_id" => cycle}] = RecoverySchedule.fire_due(ctx.db, at)
+
+    assert {:ok, [first_route]} =
+             DB.transaction(ctx.db, fn txn ->
+               hold = Snapshot.harness_health_hold(txn, incident)
+               RecoveryCheck.cycle_routes_in_txn(txn, hold, cycle)
+             end)
+
+    assert first_route["accountId"] == first
+    first_key = start_fixture_account_check(ctx, incident, cycle, first_route, at)
+
+    assert reconcile_accounts(ctx, at) == nil
+    assert [%{id: request, options: [@wait, @retry]}] = requests(ctx)
+    assert %{status: "ruled"} = rule(ctx, request, @retry["label"])
+    assert RecoverySchedule.next_due_at(ctx.db) <= at
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               RecoveryCheck.record_result_in_txn(
+                 txn,
+                 incident,
+                 cycle,
+                 first_key,
+                 "succeeded",
+                 nil,
+                 at + 1
+               )
+             end)
+
+    assert HarnessProcess.parked?(ctx.db, @park)
+
+    assert {:ok, routes} =
+             DB.transaction(ctx.db, fn txn ->
+               hold = Snapshot.harness_health_hold(txn, incident)
+               RecoveryCheck.cycle_routes_in_txn(txn, hold, cycle)
+             end)
+
+    second_route = Enum.find(routes, &(&1["accountId"] == second))
+    second_key = start_fixture_account_check(ctx, incident, cycle, second_route, at + 1)
+
+    assert {:ok, {:released, %{slot: ^first}}} =
+             DB.transaction(ctx.db, fn txn ->
+               RecoveryCheck.record_result_in_txn(
+                 txn,
+                 incident,
+                 cycle,
+                 second_key,
+                 "failed",
+                 "fixture 429",
+                 at + 2
+               )
+             end)
+
+    refute HarnessProcess.parked?(ctx.db, @park)
+    assert %{"accountId" => ^first} = ProviderAccounts.serving(ctx.db, "claude", "build-host")
+
+    assert [%{id: ^request, context: %{"retryResults" => results}}] = requests(ctx, "all")
+
+    assert %{"accountLabel" => "First", "outcome" => "succeeded"} =
+             Enum.find(results, &(&1["accountId"] == first))
+
+    assert %{"accountLabel" => "Second", "outcome" => "failed"} =
+             Enum.find(results, &(&1["accountId"] == second))
+
+    assert_no_notifications(ctx)
+  end
+
+  test "off-mode hold and decision name the available manual account", ctx do
+    session(ctx.db, @main, "generic", "build-host")
+    [first, second] = signed_in_accounts(ctx, "build-host", ["First", "Second"])
+    assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(ctx.db, first, 0)
+    assert {:ok, :no_launch} = HarnessProcess.begin_park(ctx.db, @park)
+
+    assert reconcile_accounts(ctx) == nil
+    assert [%{question: question}] = requests(ctx)
+    assert question =~ "accounts use #{second}"
+    assert %{release: release} = HarnessHealth.Hold.for_host(ctx.db, "claude", "build-host", true)
+    assert release =~ "accounts use #{second}"
+    assert %{release: legacy} = HarnessHealth.Hold.for_host(ctx.db, "claude", "build-host")
+    refute legacy =~ "accounts use"
   end
 
   test "a failure after native filing rolls back the request and its claim together", ctx do
@@ -558,6 +713,82 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
   end
 
   defp reconcile(ctx, at \\ @at), do: CoordinatorHoldDecisions.reconcile(ctx.db, fn -> at end)
+
+  defp reconcile_accounts(ctx, at \\ @at),
+    do: CoordinatorHoldDecisions.reconcile(ctx.db, fn -> at end, true)
+
+  defp configure_switching(ctx, value) do
+    assert {:ok, :changed} =
+             DB.transaction(
+               ctx.db,
+               &AccountSelection.set_switching_in_txn(&1, "claude", value, false)
+             )
+
+    :ok
+  end
+
+  defp signed_in_accounts(ctx, host, labels) do
+    for label <- labels do
+      assert {:ok, %{"id" => id}} =
+               ProviderAccounts.onboarding_target(
+                 ctx.db,
+                 host,
+                 "anthropic",
+                 "claude",
+                 "new",
+                 label
+               )
+
+      assert {:ok, :ok} =
+               ProviderAccounts.mark_signed_in(ctx.db, id, %{"identityReason" => "not_checked"})
+
+      id
+    end
+  end
+
+  defp limit_accounts(ctx, accounts, at \\ @at) do
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               Enum.each(
+                 accounts,
+                 &AccountSelection.record_exhaustion_in_txn(
+                   txn,
+                   &1,
+                   at,
+                   "authoritative-provider",
+                   nil,
+                   at + @interval
+                 )
+               )
+             end)
+  end
+
+  defp start_fixture_account_check(ctx, incident, cycle, route, at) do
+    key = RecoveryCheck.route_key(route)
+
+    assert {:ok, []} =
+             DB.query(
+               ctx.db,
+               """
+               INSERT INTO harness_health_recovery_checks
+                 (holdId,cycleId,routeKey,routeJson,harness,host,sharedAccount,model,startedAt,outcome,eventId,org)
+               VALUES (?1,?2,?3,?4,'claude','build-host',?5,?6,?7,'running',?8,?9)
+               """,
+               [
+                 incident,
+                 cycle,
+                 key,
+                 JSON.encode!(route),
+                 route["sharedAccount"],
+                 @model,
+                 at,
+                 "fixture:" <> route["accountId"],
+                 @owner
+               ]
+             )
+
+    key
+  end
 
   defp requests(ctx, status \\ "open") do
     handler = Gateway.handlers(%{db: ctx.db, wake_tick_ms: 1_000})["decision-requests"]

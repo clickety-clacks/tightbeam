@@ -394,8 +394,10 @@ defmodule Tightbeam.Gateway do
           send_runner: Map.get(config, :harklight_send_runner),
           child_opts: [base_dir: config.base_dir, cli_path: Path.join(cli_bin, "tightbeam")]},
          if(Application.get_env(:tightbeam, :coordinator_hold_decisions_enabled, true),
-           do: {Tightbeam.CoordinatorHoldDecisions,
-                db: db, provider_accounts_enabled: Map.get(config, :provider_accounts_enabled, false)}
+           do:
+             {Tightbeam.CoordinatorHoldDecisions,
+              db: db,
+              provider_accounts_enabled: Map.get(config, :provider_accounts_enabled, false)}
          ),
          {Tightbeam.Spinup.Flight, name: Tightbeam.Spinup.Flight},
          {DynamicSupervisor, strategy: :one_for_one, name: Tightbeam.AdapterSupervisor},
