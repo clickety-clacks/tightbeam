@@ -477,6 +477,8 @@ defmodule Tightbeam.Gateway do
       [
         name: Tightbeam.Credentials.server(machine),
         provider_accounts_db: db,
+        account_writer_config:
+          if(Map.get(config, :provider_accounts_enabled, false), do: Map.put(config, :db, db)),
         provider_accounts_registration:
           if(machine != Placement.local_host_name(), do: {host.base_dir, host.ssh}),
         base_dir: host.base_dir,
@@ -7833,24 +7835,47 @@ defmodule Tightbeam.Gateway do
          provider,
          machine
        ) do
-    case Tightbeam.HarnessHealth.RecoverySchedule.credential_changed(
-           gateway_db(config),
-           provider,
-           machine
-         ) do
+    db = gateway_db(config)
+
+    if result[:credential_kind] != "subscription" or
+         not managed_shared_subscription?(config, db, provider, machine) do
+      recheck_legacy_rate_limit(db, provider, machine)
+    end
+
+    result
+  end
+
+  defp recheck_rate_limit_after_onboard(result, _config, _provider, _machine), do: result
+
+  defp managed_shared_subscription?(config, db, provider, machine)
+       when provider in [:openai, :anthropic] do
+    Map.get(config, :provider_accounts_enabled, false) and
+      match?(
+        %{"kind" => "subscription", "loginState" => "signed_in"},
+        Tightbeam.ProviderAccounts.for_slot(
+          db,
+          machine,
+          Tightbeam.Credentials.account_harness(provider),
+          "shared"
+        )
+      )
+  end
+
+  defp managed_shared_subscription?(_config, _db, _provider, _machine), do: false
+
+  defp recheck_legacy_rate_limit(db, provider, machine) do
+    case Tightbeam.HarnessHealth.RecoverySchedule.credential_changed(db, provider, machine) do
       :ok ->
-        result
+        :ok
 
       {:error, reason} ->
         Logger.warning(
           "rate-limit recovery recheck after credential change failed: #{inspect(reason)}"
         )
 
-        result
+        :ok
     end
   end
-
-  defp recheck_rate_limit_after_onboard(result, _config, _provider, _machine), do: result
 
   defp onboard_phase(
          config,

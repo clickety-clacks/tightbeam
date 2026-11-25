@@ -744,6 +744,7 @@ defmodule Tightbeam.Credentials do
        status_reads: %{},
        last_status: %{},
        provider_accounts_db: Keyword.get(opts, :provider_accounts_db),
+       account_writer_config: Keyword.get(opts, :account_writer_config),
        provider_accounts_registration: Keyword.get(opts, :provider_accounts_registration),
        shared_backfills: %{}
      }, {:continue, :backfill_shared_accounts}}
@@ -1073,8 +1074,12 @@ defmodule Tightbeam.Credentials do
       {:ok, %{id: ^lease_id, path: path}} ->
         {result, state} = finish_staged_onboard(state, provider, kind, path)
 
-        cleanup_staging!(state, path)
-        {:reply, result, update_in(state.pending, &Map.delete(&1, provider))}
+        if result == {:error, :unconfirmed_writer_settlement} do
+          {:reply, result, state}
+        else
+          cleanup_staging!(state, path)
+          {:reply, result, update_in(state.pending, &Map.delete(&1, provider))}
+        end
 
       _missing_or_superseded ->
         {:reply, {:error, :onboarding_lease_superseded}, state}
@@ -2064,27 +2069,53 @@ defmodule Tightbeam.Credentials do
     end
   end
 
-  defp finish_staged_onboard(state, provider, kind, path) do
+  defp finish_staged_onboard(
+         %{account_writer_config: config, provider_accounts_db: db} = state,
+         provider,
+         :subscription,
+         path
+       )
+       when is_map(config) and provider in [:openai, :anthropic] do
+    case Tightbeam.ProviderAccounts.for_slot(db, state.machine, harness_id(provider), "shared") do
+      %{"kind" => "subscription", "loginState" => "removed"} ->
+        {{:error, :account_not_available_for_sign_in}, state}
+
+      %{"kind" => "subscription"} = account ->
+        case install_account_stage(config, state, provider, account, path) do
+          {:ok, _identity} -> finish_activation_notifications(state, provider)
+          {:error, _} = error -> {error, state}
+        end
+
+      _ ->
+        finish_legacy_staged_onboard(state, provider, :subscription, path)
+    end
+  end
+
+  defp finish_staged_onboard(state, provider, kind, path),
+    do: finish_legacy_staged_onboard(state, provider, kind, path)
+
+  defp finish_legacy_staged_onboard(state, provider, kind, path) do
     with :ok <- prepare_staged_activation(state, provider, kind),
          {:ok, credential} <- install_staged!(state, provider, kind, path) do
       case activate_staged_credential(state, provider, kind, credential) do
-        :ok ->
-          result =
-            with :ok <- notify_credential_present(state, provider),
-                 captured <- capture_sessions(state, provider),
-                 :ok <- state.resume.(provider) do
-              publish_sessions(state, captured, :onboarded)
-              :ok
-            end
-
-          {result, update_in(state.present_but_unverified, &Map.delete(&1, provider))}
-
-        failure ->
-          failed_finish(state, provider, kind, failure)
+        :ok -> finish_activation_notifications(state, provider)
+        failure -> failed_finish(state, provider, kind, failure)
       end
     else
       failure -> {failure, state}
     end
+  end
+
+  defp finish_activation_notifications(state, provider) do
+    result =
+      with :ok <- notify_credential_present(state, provider),
+           captured <- capture_sessions(state, provider),
+           :ok <- state.resume.(provider) do
+        publish_sessions(state, captured, :onboarded)
+        :ok
+      end
+
+    {result, update_in(state.present_but_unverified, &Map.delete(&1, provider))}
   end
 
   defp prepare_staged_activation(state, provider, kind) do
