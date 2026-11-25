@@ -2173,35 +2173,40 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
                 format!("\"isAdmin\":{admin}"),
             ],
         )),
-        Command::ConfigGet { identity, setting } => Ok(request(
+        Command::ConfigGet {
             identity,
-            "config",
-            vec![],
-            vec![
+            setting,
+            harness,
+        } => {
+            let mut params = vec![
                 string_field("action", "get"),
                 string_field("setting", setting),
-            ],
-        )),
+            ];
+            if let Some(harness) = harness {
+                params.push(string_field("harness", harness));
+            }
+            Ok(request(identity, "config", vec![], params))
+        }
         Command::ConfigSet {
             identity,
             setting,
             value,
+            harness,
         } => {
             let encoded_value = if setting == "default-priority" {
                 format!("\"value\":{value}")
             } else {
                 string_field("value", value)
             };
-            Ok(request(
-                identity,
-                "config",
-                vec![],
-                vec![
-                    string_field("action", "set"),
-                    string_field("setting", setting),
-                    encoded_value,
-                ],
-            ))
+            let mut params = vec![
+                string_field("action", "set"),
+                string_field("setting", setting),
+                encoded_value,
+            ];
+            if let Some(harness) = harness {
+                params.push(string_field("harness", harness));
+            }
+            Ok(request(identity, "config", vec![], params))
         }
         Command::HostEnvSet {
             identity,
@@ -4858,6 +4863,33 @@ mod tests {
                 _ => unreachable!(),
             }
         }
+    }
+
+    #[test]
+    fn account_switching_config_passes_selected_harness() {
+        let parse =
+            |args: &str| crate::args::parse(args.split_whitespace().map(str::to_owned).collect());
+
+        for (args, expected) in [
+            (
+                "config get account-switching",
+                serde_json::json!({"action": "get", "setting": "account-switching"}),
+            ),
+            (
+                "config set account-switching on --harness claude",
+                serde_json::json!({
+                    "action": "set", "setting": "account-switching", "value": "on", "harness": "claude"
+                }),
+            ),
+        ] {
+            let request = build_request(&parse(args).unwrap()).unwrap();
+            let body: Value = serde_json::from_str(&request.body_json).unwrap();
+            assert_eq!(body["verb"], "config");
+            assert_eq!(body["params"], expected);
+        }
+
+        assert!(parse("config set account-switching off --harness cursor").is_err());
+        assert!(parse("config set account-switching maybe").is_err());
     }
 
     #[test]

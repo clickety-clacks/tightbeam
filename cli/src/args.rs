@@ -779,11 +779,13 @@ pub enum Command {
     ConfigGet {
         identity: Identity,
         setting: String,
+        harness: Option<String>,
     },
     ConfigSet {
         identity: Identity,
         setting: String,
         value: String,
+        harness: Option<String>,
     },
     HostEnvSet {
         identity: Identity,
@@ -1500,6 +1502,10 @@ COMMANDS:
   config get default-archetype|default-priority  read an organization default
   config set default-archetype <name>            set the default spawn archetype
   config set default-priority <0..8>              set the default card priority
+  config get account-switching [--harness claude|codex]
+      show automatic provider account switching
+  config set account-switching on|off [--harness claude|codex]
+      configure automatic switching for the selected harness, or for both
   host-env-set --host <host> --harness <harness> NAME=VALUE
       Set one host- and harness-scoped environment overlay. The result states
       when the adapter will observe the new value.
@@ -5043,6 +5049,20 @@ fn priority_flag(flags: &HashMap<String, String>) -> Result<Option<String>, Stri
 }
 
 fn parse_config(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Command, String> {
+    let account_switching = parsed
+        .positional
+        .get(2)
+        .is_some_and(|s| s == "account-switching");
+    let harness = nonempty(flags, "harness");
+    if account_switching
+        && (parsed.missing_values.contains("harness")
+            || parsed.duplicates.contains("harness")
+            || flags.contains_key("harness")
+                && !matches!(harness.as_deref(), Some("claude" | "codex")))
+    {
+        return Err("--harness takes one of claude or codex".to_owned());
+    }
+
     match (
         parsed.positional.get(1).map(String::as_str),
         parsed.positional.get(2).map(String::as_str),
@@ -5052,11 +5072,25 @@ fn parse_config(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Comma
         (Some("get"), Some(setting @ ("default-archetype" | "default-priority")), None, None) => Ok(Command::ConfigGet {
             identity: identity(flags)?,
             setting: setting.to_owned(),
+            harness: None,
+        }),
+        (Some("get"), Some("account-switching"), None, None) => Ok(Command::ConfigGet {
+            identity: identity(flags)?,
+            setting: "account-switching".to_owned(),
+            harness,
+        }),
+        (Some("set"), Some("account-switching"), Some(value), None)
+            if matches!(value.as_str(), "on" | "off") => Ok(Command::ConfigSet {
+                identity: identity(flags)?,
+                setting: "account-switching".to_owned(),
+                value: value.clone(),
+                harness,
         }),
         (Some("set"), Some("default-archetype"), Some(value), None) => Ok(Command::ConfigSet {
             identity: identity(flags)?,
             setting: "default-archetype".to_owned(),
             value: value.clone(),
+            harness: None,
         }),
         (Some("set"), Some("default-priority"), Some(value), None) => {
             if value == "-0" || serde_json::from_str::<serde_json::Number>(value).is_err() {
@@ -5066,10 +5100,11 @@ fn parse_config(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Comma
                 identity: identity(flags)?,
                 setting: "default-priority".to_owned(),
                 value: value.clone(),
+                harness: None,
             })
         }
         _ => Err(
-            "usage: tightbeam config get default-archetype|default-priority | config set default-archetype <name> | config set default-priority <0..8>"
+            "usage: tightbeam config get default-archetype|default-priority | config set default-archetype <name> | config set default-priority <0..8> | config get account-switching [--harness claude|codex] | config set account-switching on|off [--harness claude|codex]"
                 .to_owned(),
         ),
     }
