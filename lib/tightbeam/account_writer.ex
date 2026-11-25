@@ -13,8 +13,28 @@ defmodule Tightbeam.AccountWriter do
       adapterKey TEXT PRIMARY KEY NOT NULL,
       leaseId TEXT NOT NULL UNIQUE,
       acquiredAt INTEGER NOT NULL
-    )
+    );
+    CREATE TABLE IF NOT EXISTS account_writer_launches (
+      launchId TEXT PRIMARY KEY REFERENCES harness_processes(launchId) ON DELETE CASCADE
+    );
     """)
+  end
+
+  def track_launch(txn, launch_id) do
+    Txn.q(txn, "INSERT INTO account_writer_launches (launchId) VALUES (?1)", [launch_id])
+  end
+
+  def managed_launch?(db, launch_id) do
+    case DB.query(db, "SELECT 1 FROM sqlite_schema WHERE name='account_writer_launches'") do
+      {:ok, []} ->
+        false
+
+      {:ok, [[1]]} ->
+        {:ok, rows} =
+          DB.query(db, "SELECT 1 FROM account_writer_launches WHERE launchId=?1", [launch_id])
+
+        rows != []
+    end
   end
 
   def assert_opt_out_safe!(db) do

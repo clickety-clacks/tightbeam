@@ -227,6 +227,10 @@ defmodule Tightbeam.HarnessProcess do
               ]
             )
 
+            if writer_lock do
+              Tightbeam.AccountWriter.track_launch(txn, launch_id)
+            end
+
             :ok
 
           [[1]] ->
@@ -1271,6 +1275,10 @@ defmodule Tightbeam.HarnessProcess do
   defp kill(db, row, terminal_state \\ "killed", cleanup_scope \\ :process_tree) do
     attempted_at = now()
 
+    writer_launch? = Tightbeam.AccountWriter.managed_launch?(db, row.launch_id)
+
+    cleanup_scope = if writer_launch?, do: :account_writer, else: cleanup_scope
+
     {:ok, _} =
       DB.query(
         db,
@@ -1297,13 +1305,33 @@ defmodule Tightbeam.HarnessProcess do
             [row.launch_id, sent_at]
           )
 
-        resolve(db, row, terminal_state)
+        if writer_launch? and not group_absent_after_signal?(row, deadline(1_000)) do
+          kill_failed(db, row, :writer_process_group_unsettled)
+        else
+          resolve(db, row, terminal_state)
+        end
 
       {:refused, reason} ->
         kill_failed(db, row, {:signal_refused, reason})
 
       {:error, reason} ->
         kill_failed(db, row, reason)
+    end
+  end
+
+  defp group_absent_after_signal?(row, proof_deadline) do
+    remaining = proof_deadline - System.monotonic_time(:millisecond)
+
+    cond do
+      remaining <= 0 ->
+        false
+
+      check_identity(row, false, remaining) == {:ok, :gone} ->
+        true
+
+      true ->
+        Process.sleep(25)
+        group_absent_after_signal?(row, proof_deadline)
     end
   end
 
@@ -1318,7 +1346,7 @@ defmodule Tightbeam.HarnessProcess do
       {output, status} ->
         reason = one_line(output)
 
-        if cleanup_scope == :credential_replacement and
+        if cleanup_scope in [:credential_replacement, :account_writer] and
              reason ==
                "harness session leader #{row.process_group_id} disappeared while process group still has members; group left unsignalled" do
           case run_tracked_group_command(row, command_timeout_ms()) do
@@ -1976,7 +2004,7 @@ defmodule Tightbeam.HarnessProcess do
   end
 
   @doc false
-  def check_identity(row, recorded_only? \\ false) do
+  def check_identity(row, recorded_only? \\ false, timeout_ms \\ command_timeout_ms()) do
     args = [
       Integer.to_string(row.process_group_id),
       row.identity_path,
@@ -1996,7 +2024,7 @@ defmodule Tightbeam.HarnessProcess do
               shell_quote(row.helper_path),
               "harness-check" | Enum.map(args, &shell_quote/1)
             ],
-          command_timeout_ms()
+          timeout_ms
         )
       else
         if row.harness == "cursor" do
@@ -2012,10 +2040,10 @@ defmodule Tightbeam.HarnessProcess do
                 operator_uid(),
                 operator_home() | args
               ],
-            command_timeout_ms()
+            timeout_ms
           )
         else
-          bounded_command(row.helper_path, ["harness-check" | args], command_timeout_ms())
+          bounded_command(row.helper_path, ["harness-check" | args], timeout_ms)
         end
       end
 

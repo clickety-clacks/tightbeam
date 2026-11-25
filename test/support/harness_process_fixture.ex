@@ -1912,6 +1912,50 @@ defmodule Tightbeam.HarnessProcessFixture do
     refute File.exists?(row.identity_path <> ".authority")
   end
 
+  defp scenario(44, ctx) do
+    :ok = Tightbeam.AccountWriter.ensure_schema(ctx.db)
+    key = {:claude, "shared", "writer-launch-fixture"}
+    adapter_key = "claude:shared@writer-launch-fixture"
+    lock = Tightbeam.Homes.account_writer_lock(ctx.test_dir)
+    File.mkdir_p!(Path.dirname(lock))
+    script = Path.join(ctx.test_dir, "orphan-engine.js")
+
+    File.write!(script, ~S"""
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const root = process.argv[2];
+    const child = require("node:child_process").spawn("/bin/sleep", ["120"], {stdio: "ignore"});
+    child.unref();
+    fs.writeFileSync(path.join(root, "engine-pid"), String(child.pid));
+    setInterval(() => {
+      if (fs.existsSync(path.join(root, "exit-leader"))) process.exit(0);
+    }, 10);
+    """)
+
+    {port, row} =
+      launch(ctx, key, [System.find_executable("node"), script, ctx.test_dir],
+        account_writer_lock: lock
+      )
+
+    child_file = Path.join(ctx.test_dir, "engine-pid")
+    assert eventually(fn -> File.exists?(child_file) end)
+    child = child_file |> File.read!() |> String.to_integer()
+    File.touch!(Path.join(ctx.test_dir, "exit-leader"))
+    assert_receive {^port, {:exit_status, 0}}, 5_000
+    assert process_alive?(child)
+    assert [%{resolved_at: nil}] = HarnessProcess.list(ctx.db)
+
+    assert {:ok, {:error, :adapter_unresolved}} =
+             Tightbeam.AccountWriter.reserve(ctx.db, adapter_key)
+
+    assert :ok = HarnessProcess.settle_proven_dead(ctx.db, key)
+    assert [%{launch_id: id, state: "exited", resolved_at: at}] = HarnessProcess.list(ctx.db)
+    assert id == row.launch_id
+    assert is_integer(at)
+    refute HarnessProcess.fenced?(ctx.db, key)
+    assert {:ok, {:ok, _lease}} = Tightbeam.AccountWriter.reserve(ctx.db, adapter_key)
+  end
+
   defp boot_coordinator_once(ctx) do
     {:ok, coordinator} =
       AdapterCoordinator.start_link(
@@ -1936,14 +1980,14 @@ defmodule Tightbeam.HarnessProcessFixture do
     launch(ctx, key, ["sh", "-c", "trap '' HUP TERM; while :; do sleep 1; done"])
   end
 
-  defp launch(ctx, key, cmd) do
+  defp launch(ctx, key, cmd, extra \\ []) do
     opts =
       HarnessProcess.prepare_launch(
         [
           cmd: cmd,
           stderr_path: Path.join(ctx.test_dir, "adapter.stderr"),
           process_helper: @helper
-        ],
+        ] ++ extra,
         ctx.db,
         key
       )

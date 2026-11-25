@@ -249,7 +249,8 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
     assert sqlite(db, """
            SELECT name FROM sqlite_schema
            WHERE name IN (
-             'account_writer_leases', 'provider_accounts', 'provider_account_schema_stamp',
+             'account_writer_leases', 'account_writer_launches',
+             'provider_accounts', 'provider_account_schema_stamp',
              'account_serving', 'account_limits', 'capacity_windows', 'account_home_epochs',
              'execution_map_turn_versions', 'execution_map_turn_version_activation',
              'execution_map_revisions', 'harklight_pending_opens', 'harklight_item_ids',
@@ -435,6 +436,9 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
 
     assert sqlite(db, "SELECT name FROM sqlite_schema WHERE name = 'account_writer_leases'") ==
              "account_writer_leases\n"
+
+    assert sqlite(db, "SELECT name FROM sqlite_schema WHERE name = 'account_writer_launches'") ==
+             "account_writer_launches\n"
 
     assert intact?(db)
     assert preserved_rows(db) == original
