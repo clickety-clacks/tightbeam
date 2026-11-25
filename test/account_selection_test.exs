@@ -21,6 +21,45 @@ defmodule Tightbeam.AccountSelectionTest do
     %{db: db, now: 2_000_000}
   end
 
+  test "capacity sees limit evidence only after commit", %{db: db, now: now} do
+    Process.register(self(), Tightbeam.Capacity.Service)
+    id = account(db, "Observed")
+
+    assert {:error, %RuntimeError{message: "fixture rollback"}} =
+             DB.transaction(db, fn txn ->
+               AccountSelection.record_exhaustion_in_txn(
+                 txn,
+                 id,
+                 now,
+                 "authoritative-provider",
+                 nil,
+                 nil
+               )
+
+               raise "fixture rollback"
+             end)
+
+    assert ProviderAccounts.limits(db, id) == []
+    refute_received {:"$gen_cast", {:account_changed, _, :limit_observed}}
+
+    assert {:ok, :ok} =
+             DB.transaction(
+               db,
+               &AccountSelection.record_exhaustion_in_txn(
+                 &1,
+                 id,
+                 now,
+                 "authoritative-provider",
+                 nil,
+                 nil
+               )
+             )
+
+    assert_receive {:"$gen_cast", {:account_changed, ^id, :limit_observed}}
+    assert [%{"observedAt" => ^now}] = ProviderAccounts.limits(db, id)
+    refute_received {:"$gen_cast", {:account_changed, _, :limit_observed}}
+  end
+
   test "chooses fresh headroom before unknowns and excludes only account-scope exhaustion", %{
     db: db,
     now: now

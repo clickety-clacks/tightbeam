@@ -401,6 +401,14 @@ defmodule Tightbeam.AccountSelection do
       [id, account_id, now, reset_at, reset_source, evidence, turn_seq]
     )
 
+    if Txn.changes(txn) == 1 do
+      Txn.handoff(
+        txn,
+        Tightbeam.Capacity.Service,
+        {:account_changed, account_id, :limit_observed}
+      )
+    end
+
     Txn.q(txn, "DELETE FROM account_recovery_due WHERE accountId=?1 AND requestedAt<=?2", [
       account_id,
       now
