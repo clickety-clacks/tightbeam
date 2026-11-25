@@ -480,7 +480,12 @@ defmodule Tightbeam.HarnessProcess do
   @doc "Release the per-key fence after the park has reached a terminal state."
   @spec complete_park(DB.server(), tuple()) :: :ok
   def complete_park(db, key) do
-    {:ok, :ok} = DB.transaction(db, &complete_park_in_txn(&1, key))
+    {:ok, :ok} =
+      DB.transaction(db, fn txn ->
+        if Tightbeam.AccountWriter.replacing?(txn, key_name(key)),
+          do: :ok,
+          else: complete_park_in_txn(txn, key)
+      end)
 
     :ok
   end
@@ -1843,6 +1848,7 @@ defmodule Tightbeam.HarnessProcess do
 
   defp ensure_process_fence_in_txn(txn, {_harness, slot, _host} = key, at) do
     unless String.starts_with?(to_string(slot), "acct_") or route_parked_in_txn?(txn, key) or
+             Tightbeam.AccountWriter.replacing?(txn, key_name(key)) or
              dead_shared_account_in_txn?(txn, key) do
       ensure_fence_in_txn(txn, key_name(key), at)
     end

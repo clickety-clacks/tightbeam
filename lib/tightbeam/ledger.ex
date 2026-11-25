@@ -721,7 +721,12 @@ defmodule Tightbeam.Ledger do
            txn,
            """
            SELECT serving.accountId, account.slot, account.signedInAt, account.loginState,
-                  trial.firstTurnSeq, fence.adapterKey
+                  trial.firstTurnSeq, fence.adapterKey,
+                  EXISTS (
+                    SELECT 1 FROM account_writer_leases lease
+                    JOIN account_writer_replacements replacement ON replacement.leaseId=lease.leaseId
+                    WHERE lease.adapterKey=account.harness || ':' || account.slot || '@' || account.host
+                  )
            FROM sessions INNER JOIN account_serving AS serving
              ON sessions.harness = serving.harness AND sessions.host = serving.host
            LEFT JOIN provider_accounts AS account ON account.id = serving.accountId
@@ -732,7 +737,8 @@ defmodule Tightbeam.Ledger do
            """,
            [session_key]
          ) do
-      [[id, slot, signed_in_at, "signed_in", nil, nil]] when is_binary(id) and is_binary(slot) ->
+      [[id, slot, signed_in_at, "signed_in", nil, nil, 0]]
+      when is_binary(id) and is_binary(slot) ->
         {id, slot, signed_in_at}
 
       [] ->

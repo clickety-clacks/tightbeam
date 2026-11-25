@@ -628,6 +628,9 @@ defmodule Tightbeam.AdapterCoordinator do
       Tightbeam.HarnessProcess.route_parked?(db, key) ->
         {:error, {:park_fenced, key_name({harness, "shared", host})}}
 
+      Tightbeam.AccountWriter.replacing?(db, key_name(key)) ->
+        {:error, {:parked, key_name(key)}}
+
       Tightbeam.Placement.pi_session_adapter?(key) ->
         parent = Tightbeam.Placement.placement_adapter_key(key)
 

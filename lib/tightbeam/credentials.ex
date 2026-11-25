@@ -79,6 +79,43 @@ defmodule Tightbeam.Credentials do
     end
   end
 
+  @doc false
+  def remove_account(config, id, delete) when delete in [nil, false] do
+    Tightbeam.ProviderAccounts.remove(Map.get(config, :db, Tightbeam.DB), id)
+  end
+
+  def remove_account(config, id, true) do
+    alias Tightbeam.ProviderAccounts
+
+    db = Map.get(config, :db, Tightbeam.DB)
+
+    with %{"provider" => provider, "host" => host, "slot" => slot} = account <-
+           ProviderAccounts.get(db, id),
+         true <- provider in ["openai", "anthropic"],
+         {:ok, :ok} <-
+           if(account["loginState"] == "removed",
+             do: {:ok, :ok},
+             else: ProviderAccounts.remove(db, id)
+           ) do
+      provider = String.to_existing_atom(provider)
+
+      case with_idle_account_writer(config, account, fn %{target: target} ->
+             path = credential_path(target.host_config.base_dir, host, provider, slot)
+             ["/bin/rm", "-f", "--", path]
+           end) do
+        {:ok, {_output, 0}} -> {:ok, :ok}
+        {:ok, {_output, _status}} -> {:error, :credential_removal_failed}
+        {:error, _} = error -> error
+      end
+    else
+      {:ok, {:error, reason}} -> {:error, reason}
+      {:error, _} = error -> error
+      _ -> {:error, :unknown_account}
+    end
+  end
+
+  def remove_account(_config, _id, _delete), do: {:error, :invalid_delete_credential}
+
   @doc "Read the provider's current account response without refreshing the credential."
   def verify_account(
         config,
@@ -1913,8 +1950,6 @@ defmodule Tightbeam.Credentials do
     alias Tightbeam.Harness.Support
 
     source = staged_path(provider, staging_dir)
-    slot = account["slot"]
-    harness = harness_id(provider)
     db = state.provider_accounts_db
 
     with {:ok, %{target: target, home: home}} <- account_target(config, account) do
@@ -1927,28 +1962,82 @@ defmodule Tightbeam.Credentials do
            {:ok, %{"stagedSha256" => digest} = staged} <- JSON.decode(output),
            {:ok, identity} <-
              Tightbeam.ProviderAccounts.check_sign_in_identity(db, account, staged) do
-        desired = %{harness: harness, machine: state.machine, rails: Rails.hook_settings(harness)}
-        %{home_path: ^home} = Homes.project_account(target, desired, slot)
-
+        slot = account["slot"]
         destination = credential_path(state.base_dir, state.machine, provider, slot)
-
-        case with_idle_account_writer(config, account, fn _ ->
-               [helper, "account-promote", provider_name, source, destination, digest]
-             end) do
-          {:ok, {_output, 0}} ->
-            publish_account_login(db, state, provider, account, identity)
-
-          {:ok, {_output, _status}} ->
-            {:error, :staged_credential_install_failed}
-
-          {:error, _reason} = error ->
-            error
-        end
+        argv = [helper, "account-promote", provider_name, source, destination, digest]
+        replace_account_credential(config, state, provider, account, identity, target, home, argv)
       else
         {:error, _reason} = error -> error
         _ -> {:error, :staged_credential_identity_unavailable}
       end
     end
+  end
+
+  defp replace_account_credential(config, state, provider, account, identity, target, home, argv) do
+    alias Tightbeam.{AccountWriter, AdapterCoordinator, ProviderAccounts}
+
+    db = state.provider_accounts_db
+    harness = harness_id(provider)
+    slot = account["slot"]
+    adapter_key = {harness, slot, state.machine}
+    key = "#{harness}:#{slot}@#{state.machine}"
+    coordinator = Map.get(config, :adapter_coordinator, AdapterCoordinator)
+    desired = %{harness: harness, machine: state.machine, rails: Rails.hook_settings(harness)}
+
+    with {:ok, lease} <- AccountWriter.reserve_replacement(db, key, target, home) do
+      result =
+        with :ok <- close_replacement_slot(coordinator, db, adapter_key),
+             %{home_path: ^home} <- Homes.project_account(target, desired, slot),
+             {:ok, :ok} <- ProviderAccounts.mark_replacement_pending(db, account["id"]),
+             :ok <- write_account_pending_metadata(state, provider, slot),
+             {:ok, {_output, 0}} <-
+               AccountWriter.run_replacement(db, key, target, home, lease, argv) do
+          publish_account_login(db, state, provider, account, identity)
+        else
+          {:error, _reason} = error -> error
+          {:ok, {:error, reason}} -> {:error, reason}
+          {:ok, {_output, _status}} -> {:error, :staged_credential_install_failed}
+        end
+
+      if result == {:error, :unconfirmed_writer_settlement} do
+        result
+      else
+        case AccountWriter.settle(db, key, lease) do
+          {:ok, true} ->
+            if provider == :anthropic and match?({:ok, _}, result) do
+              Tightbeam.Harness.Claude.warm_account_home(config, account, target)
+            end
+
+            result
+
+          _ ->
+            {:error, :unconfirmed_writer_settlement}
+        end
+      end
+    end
+  end
+
+  defp close_replacement_slot(coordinator, db, {harness, _slot, host} = key) do
+    cond do
+      GenServer.whereis(coordinator) ->
+        Tightbeam.AdapterCoordinator.close_adapter(coordinator, key, :credential_replacement)
+
+      key in Tightbeam.HarnessProcess.unresolved_route_keys(db, harness, host) ->
+        {:error, :adapter_unresolved}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp write_account_pending_metadata(state, provider, slot) do
+    write_metadata_result(Map.put(state, :account_slot, slot), provider, %{
+      "provider" => Atom.to_string(provider),
+      "kind" => "subscription",
+      "onboarded" => false,
+      "terminal" => false,
+      "last_health" => "present_but_unverified"
+    })
   end
 
   defp publish_account_login(db, state, provider, account, identity) do

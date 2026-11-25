@@ -313,7 +313,7 @@ defmodule Tightbeam.Harness.Claude do
     # takes only argv, and because it then reads the same local and remote -- an `env`
     # word survives `shell_quote` over ssh, where a bare `FOO=bar` prefix would be
     # quoted into a command name and not recognized as an assignment at all.
-    warm = ["env", "CLAUDE_CONFIG_DIR=#{home}", cli_binary(), "-p", "ok", "--model", "sonnet"]
+    warm = warm_home_argv(home)
 
     argv =
       if Support.local?(target) do
@@ -345,6 +345,26 @@ defmodule Tightbeam.Harness.Claude do
         {:error, reason}
     end
   end
+
+  @doc false
+  def warm_account_home(config, account, target) do
+    timeout = Map.get(target, :warm_timeout_ms, @warm_timeout_ms)
+
+    Tightbeam.Credentials.with_idle_account_writer(
+      config,
+      account,
+      fn %{home: home} -> warm_home_argv(home) end,
+      run_command: fn argv ->
+        case Support.bounded_run(target.sh, argv, timeout) do
+          {:ok, result} -> result
+          {:error, _} = error -> error
+        end
+      end
+    )
+  end
+
+  defp warm_home_argv(home),
+    do: ["env", "CLAUDE_CONFIG_DIR=#{home}", cli_binary(), "-p", "ok", "--model", "sonnet"]
 
   @impl true
   def credential_live?(target, home, opts) do

@@ -130,8 +130,10 @@ defmodule Tightbeam.CredentialsTest do
     assert :ok = Credentials.cancel_onboard(:openai, shared_lease, server)
   end
 
-  test "account finish installs only into its leased home and records the identity", %{base: base} do
-    alias Tightbeam.{DB, Placement, ProviderAccounts, Schema}
+  test "account finish holds its slot through publication and refuses a changed identity", %{
+    base: base
+  } do
+    alias Tightbeam.{AccountWriter, DB, Placement, ProviderAccounts, Schema}
 
     db = start_supervised!({DB, path: ":memory:", name: :account_finish_fixture})
     assert :ok = Schema.ensure_all(db)
@@ -141,7 +143,21 @@ defmodule Tightbeam.CredentialsTest do
              ProviderAccounts.onboarding_target(db, host, "openai", "codex", "new", "Second")
 
     id = account["id"]
+    key = "codex:#{id}@#{host}"
     parent = self()
+    identity_key = start_supervised!({Agent, fn -> "fixture-key" end})
+
+    assert :ok =
+             DB.execute(db, """
+             CREATE TRIGGER fixture_signed_in_requires_writer
+             BEFORE UPDATE OF loginState ON provider_accounts
+             WHEN NEW.loginState='signed_in' AND NOT EXISTS (
+               SELECT 1 FROM account_writer_replacements replacement
+               JOIN account_writer_leases lease ON lease.leaseId=replacement.leaseId
+               WHERE lease.adapterKey=NEW.harness || ':' || NEW.slot || '@' || NEW.host
+             )
+             BEGIN SELECT RAISE(ABORT, 'signed in outside replacement lease'); END;
+             """)
 
     sh = fn
       ["sh", "-c", script] ->
@@ -149,7 +165,7 @@ defmodule Tightbeam.CredentialsTest do
 
         {JSON.encode!(%{
            "stagedSha256" => "fixture-digest",
-           "identityKey" => "fixture-key",
+           "identityKey" => Agent.get(identity_key, & &1),
            "identityReason" => nil
          }), 0}
 
@@ -170,14 +186,40 @@ defmodule Tightbeam.CredentialsTest do
         destination,
         "fixture-digest"
       ] ->
+        assert AccountWriter.replacing?(db, key)
+        refute AccountWriter.replacing?(db, "codex:shared@#{host}")
         File.cp!(source, destination)
         File.mkdir_p!(Path.dirname(receipt))
         File.write!(receipt, "tightbeam-account-writer-v1\t#{lease}\t0\n")
         send(parent, {:promoted, destination})
         {"", 0}
 
+      [
+        _helper,
+        "harness-exec",
+        _identity,
+        lease,
+        "--writer-lock",
+        _lock,
+        "--writer-receipt",
+        receipt,
+        "--",
+        "/bin/rm",
+        "-f",
+        "--",
+        destination
+      ] ->
+        assert {:ok, {:error, :credential_writer_active}} = AccountWriter.reserve(db, key)
+        File.rm!(destination)
+        File.write!(receipt, "tightbeam-account-writer-v1\t#{lease}\t0\n")
+        send(parent, {:deleted, destination})
+        {"", 0}
+
       ["cat", receipt] ->
-        {File.read!(receipt), 0}
+        case File.read(receipt) do
+          {:ok, bytes} -> {bytes, 0}
+          {:error, :enoent} -> {"", 1}
+        end
     end
 
     server =
@@ -201,8 +243,83 @@ defmodule Tightbeam.CredentialsTest do
     assert %{"identityKey" => "fixture-key", "loginState" => "signed_in", "enabled" => true} =
              ProviderAccounts.get(db, id)
 
+    refute AccountWriter.replacing?(db, key)
+
     assert {:error, :onboarding_lease_superseded} =
              Credentials.finish_account_onboard(:openai, id, lease, config, server)
+
+    assert {:ok, staging, lease} = Credentials.begin_account_onboard(:openai, account, server)
+    File.write!(Path.join(staging, "auth.json"), "re-signed synthetic credential")
+    assert {:ok, _} = Credentials.finish_account_onboard(:openai, id, lease, config, server)
+    assert_receive {:promoted, ^destination}
+
+    assert {:ok, staging, lease} = Credentials.begin_account_onboard(:openai, account, server)
+    File.write!(Path.join(staging, "auth.json"), "different synthetic credential")
+    Agent.update(identity_key, fn _ -> "different-key" end)
+
+    assert {:error, :account_identity_changed} =
+             Credentials.finish_account_onboard(:openai, id, lease, config, server)
+
+    refute_receive {:promoted, _}
+    refute AccountWriter.replacing?(db, key)
+    assert File.read!(destination) == "re-signed synthetic credential"
+
+    assert %{"identityKey" => "fixture-key", "loginState" => "signed_in"} =
+             ProviderAccounts.get(db, id)
+
+    shared = Credentials.credential_path(base, host, :openai)
+    File.write!(shared, "synthetic shared")
+
+    assert {:ok, :ok} = Credentials.remove_account(config, id, false)
+    assert File.read!(destination) == "re-signed synthetic credential"
+
+    assert {:ok, :ok} = Credentials.remove_account(config, id, true)
+    assert_receive {:deleted, ^destination}
+    refute File.exists?(destination)
+    assert File.read!(shared) == "synthetic shared"
+  end
+
+  test "Claude warms only the selected home under its writer lock", %{base: base} do
+    alias Tightbeam.{DB, Homes, Placement, Schema}
+
+    db = start_supervised!({DB, path: ":memory:", name: :account_warm_fixture})
+    assert :ok = Schema.ensure_all(db)
+    host = Placement.local_host_name()
+    account = %{"host" => host, "harness" => "claude", "slot" => "acct_warm_fixture"}
+    home = Homes.home_path(base, host, :claude, account["slot"])
+    lock_path = Homes.account_writer_lock(home)
+    config_dir = "CLAUDE_CONFIG_DIR=#{home}"
+
+    sh = fn
+      [
+        _native,
+        "harness-exec",
+        _identity,
+        lease,
+        "--writer-lock",
+        ^lock_path,
+        "--writer-receipt",
+        receipt,
+        "--",
+        "env",
+        ^config_dir,
+        _claude,
+        "-p",
+        "ok",
+        "--model",
+        "sonnet"
+      ] ->
+        File.mkdir_p!(Path.dirname(receipt))
+        File.write!(receipt, "tightbeam-account-writer-v1\t#{lease}\t0\n")
+        {"", 0}
+
+      ["cat", receipt] ->
+        {File.read!(receipt), 0}
+    end
+
+    config = %{base_dir: base, db: db, sh: sh}
+    assert {:ok, %{target: target}} = Credentials.account_target(config, account)
+    assert {:ok, {"", 0}} = Tightbeam.Harness.Claude.warm_account_home(config, account, target)
   end
 
   test "Cursor onboarding commands require the API-key ceremony" do

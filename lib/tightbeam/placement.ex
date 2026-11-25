@@ -1813,6 +1813,12 @@ defmodule Tightbeam.Placement do
       %{"loginState" => "needs_sign_in", "loginReason" => "rejected_by_provider"} ->
         {:error, %{code: "account_login_unusable", message: "Sign in to this account again."}}
 
+      %{"loginState" => "unknown", "loginReason" => "never_verified"} ->
+        {:error, %{code: "account_login_unusable", message: "Sign in to this account again."}}
+
+      %{"loginState" => "removed"} ->
+        {:error, %{code: "account_removed", message: "This account has been removed."}}
+
       _ ->
         :ok
     end

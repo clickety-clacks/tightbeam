@@ -556,6 +556,28 @@ defmodule Tightbeam.ProviderAccounts do
   end
 
   @doc false
+  def mark_replacement_pending(db, account_id) do
+    now = System.system_time(:millisecond)
+
+    DB.transaction(db, fn txn ->
+      Txn.q(
+        txn,
+        """
+        UPDATE provider_accounts
+        SET loginState=CASE
+              WHEN loginState='needs_sign_in' AND loginReason='never_verified' AND signedInAt IS NULL
+              THEN loginState ELSE 'unknown' END,
+            loginReason='never_verified',updatedAt=?2,rowVersion=MAX(rowVersion+1,?2)
+        WHERE id=?1 AND loginState!='removed'
+        """,
+        [account_id, now]
+      )
+
+      if Txn.changes(txn) == 1, do: :ok, else: {:error, :account_not_available_for_sign_in}
+    end)
+  end
+
+  @doc false
   def mark_signed_in(db, account_id, identity) do
     now = System.system_time(:millisecond)
 
@@ -566,7 +588,8 @@ defmodule Tightbeam.ProviderAccounts do
         UPDATE provider_accounts
         SET loginState = 'signed_in', loginReason = 'ok',
             identityKey = ?2, identityReason = ?3,
-            enabled = CASE WHEN loginReason = 'never_verified' THEN 1 ELSE enabled END,
+            enabled = CASE WHEN loginState='needs_sign_in' AND loginReason='never_verified'
+                           THEN 1 ELSE enabled END,
             signedInAt = MAX(COALESCE(signedInAt,0)+1, ?4),
             updatedAt = ?4, rowVersion = MAX(rowVersion + 1, ?4)
         WHERE id = ?1 AND loginState != 'removed'

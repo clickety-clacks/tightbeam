@@ -7597,9 +7597,11 @@ defmodule Tightbeam.Gateway do
             ProviderAccounts.set_enabled(db, id, false)
 
           "remove" ->
-            if params[:delete_credential] in [nil, false],
-              do: ProviderAccounts.remove(db, id),
-              else: {:error, :credential_deletion_unavailable}
+            Tightbeam.Credentials.remove_account(
+              config,
+              id,
+              Map.get(params, :delete_credential, false)
+            )
 
           "use" ->
             use_provider_account(db, id, params[:revision])
