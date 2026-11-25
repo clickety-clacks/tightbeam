@@ -1773,15 +1773,24 @@ defmodule Tightbeam.HarnessHealth do
   end
 
   @doc "Record a failed temporary compaction on its actual route before trying another."
-  def observe_compactor_failure(db, %{
-        context_id: context_id,
-        harness: harness,
-        host: host,
-        model: model,
-        reason: reason,
-        observed_at: observed_at
-      }) do
-    attempt = JSON.encode!([context_id, harness])
+  def observe_compactor_failure(
+        db,
+        %{
+          context_id: context_id,
+          harness: harness,
+          host: host,
+          model: model,
+          reason: reason,
+          observed_at: observed_at
+        } = input
+      ) do
+    account_id = Map.get(input, :account_id)
+
+    attempt =
+      JSON.encode!(
+        if account_id, do: [context_id, harness, account_id], else: [context_id, harness]
+      )
+
     reason = reason |> ErrorDiagnostic.classified() |> compactor_failure_reason()
 
     case compactor_failure_class(reason) do
@@ -1818,6 +1827,7 @@ defmodule Tightbeam.HarnessHealth do
                 host: host,
                 model: identity.family,
                 model_context: identity.context,
+                account_id: account_id,
                 compaction_attempt_key: attempt,
                 observed_at: observed_at,
                 cause: "compactor: provider limit explicitly named this model",
@@ -1842,8 +1852,8 @@ defmodule Tightbeam.HarnessHealth do
   end
 
   @doc "Recent steering evidence from a temporary compactor, independent of lane admission."
-  def compactor_observation(db, harness, host, observed_at) do
-    CompactionObservation.recent(db, harness, host, observed_at - @evidence_window_ms)
+  def compactor_observation(db, harness, host, observed_at, account_id \\ nil) do
+    CompactionObservation.recent(db, harness, host, observed_at - @evidence_window_ms, account_id)
   end
 
   defp compactor_failure_reason({stage, reason})

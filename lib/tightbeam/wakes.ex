@@ -3548,14 +3548,19 @@ defmodule Tightbeam.Wakes do
                 AND incident.state='open'
             )
           )
-          -- Another model answering is no evidence for a model-scoped limit;
-          -- only that model's own success (which releases it) or the source
-          -- session itself, for example after a retune, redelivers.
-          AND (
-            a.sessionKey=?3 OR NOT EXISTS (
-              SELECT 1 FROM harness_model_rate_limits held
-              WHERE held.turnSeq=a.sourceTurnSeq AND held.releasedAt IS NULL
-            )
+          AND NOT EXISTS (
+            SELECT 1 FROM harness_model_rate_limits held
+            LEFT JOIN harness_model_rate_limit_accounts scope ON scope.limitId=held.id
+            JOIN sessions target ON target.sessionKey=a.sessionKey
+            LEFT JOIN account_serving serving ON serving.harness=target.harness AND serving.host=target.host
+            WHERE held.turnSeq=a.sourceTurnSeq AND held.releasedAt IS NULL
+              AND (
+                (scope.accountId IS NULL AND a.sessionKey!=?3)
+                OR (
+                  scope.accountId=serving.accountId
+                  AND (a.sessionKey!=?3 OR target.model=held.model)
+                )
+              )
           )
           AND NOT EXISTS (
             SELECT 1 FROM wake_retry_attempts retry

@@ -4228,7 +4228,7 @@ defmodule Tightbeam.Gateway do
     with true <- HarnessSwitchContext.supported_compactor_route?(compactor),
          harness <- compactor.harness,
          model when is_binary(model) <- compactor.model,
-         key <- {harness.id(), "shared", host},
+         key <- {harness.id(), Map.get(compactor, :account_slot, "shared"), host},
          {:ok, adapter, _generation} <- compactor_checkout(coordinator, key, deadline) do
       selected_model =
         Model.new(model,

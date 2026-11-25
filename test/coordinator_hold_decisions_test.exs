@@ -15,6 +15,7 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
     Ledger,
     Model,
     Org,
+    ProviderAccounts,
     RateLimitReset,
     Rules,
     Wakes
@@ -160,6 +161,39 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
     assert [%{id: ^second}] = requests(ctx)
     assert_filing_fact(ctx, second)
     assert_no_notifications(ctx)
+  end
+
+  test "a model hold follows the serving account for the coordinator decision", ctx do
+    session(ctx.db, @main, "generic", "build-host")
+
+    [first, other] =
+      for label <- ["First", "Other"] do
+        {:ok, %{"id" => id}} =
+          ProviderAccounts.onboarding_target(
+            ctx.db,
+            "build-host",
+            "anthropic",
+            "claude",
+            "new",
+            label
+          )
+
+        assert {:ok, :ok} =
+                 ProviderAccounts.mark_signed_in(ctx.db, id, %{"identityReason" => "not_checked"})
+
+        id
+      end
+
+    assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(ctx.db, first, 0)
+    model_hold(ctx.db, @main, "build-host", first)
+    assert reconcile(ctx) == nil
+    assert [%{status: "open"}] = requests(ctx)
+
+    assert {:ok, {:ok, 2}} = ProviderAccounts.use_account(ctx.db, other, 1)
+    assert reconcile(ctx, @at + 1) == nil
+    assert requests(ctx) == []
+    assert [%{status: "withdrawn"}] = requests(ctx, "all")
+    assert ModelRateLimit.account_held?(ctx.db, "claude", "build-host", @model, first)
   end
 
   test "a failure after native filing rolls back the request and its claim together", ctx do
@@ -553,13 +587,14 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
     })
   end
 
-  defp model_hold(db, key, host) do
+  defp model_hold(db, key, host, account_id \\ nil) do
     assert {:ok, :recorded} =
              DB.transaction(db, fn txn ->
                ModelRateLimit.record_in_txn(txn, %{
                  harness: "claude",
                  host: host,
                  model: @model,
+                 account_id: account_id,
                  compaction_attempt_key: key <> "/fixture-attempt",
                  observed_at: @at,
                  cause: "fixture 429",

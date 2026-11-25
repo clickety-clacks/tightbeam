@@ -41,16 +41,19 @@ defmodule Tightbeam.HarnessHealth.CompactionObservation do
     %{status: status, attempt_key: attempt, failure_class: failure}
   end
 
-  def recent(db, harness, host, earliest) do
+  def recent(db, harness, host, earliest, account_id \\ nil) do
     case DB.query(
            db,
            """
-           SELECT attemptKey,model,failureClass,observedAt
-           FROM harness_compaction_observations
-           WHERE harness=?1 AND host=?2 AND observedAt>=?3
-           ORDER BY observedAt DESC,attemptKey DESC LIMIT 1
+           SELECT observation.attemptKey,observation.model,observation.failureClass,observation.observedAt
+           FROM harness_compaction_observations observation
+           LEFT JOIN harness_model_rate_limits held ON held.compactionAttemptKey=observation.attemptKey
+           LEFT JOIN harness_model_rate_limit_accounts scope ON scope.limitId=held.id
+           WHERE observation.harness=?1 AND observation.host=?2 AND observation.observedAt>=?3
+             AND (scope.accountId IS NULL OR scope.accountId=?4)
+           ORDER BY observation.observedAt DESC,observation.attemptKey DESC LIMIT 1
            """,
-           [harness, host, earliest]
+           [harness, host, earliest, account_id]
          ) do
       {:ok, [[attempt, model, failure, observed_at]]} ->
         %{

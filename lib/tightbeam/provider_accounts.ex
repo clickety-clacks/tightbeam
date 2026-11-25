@@ -288,6 +288,7 @@ defmodule Tightbeam.ProviderAccounts do
           [harness, host, account_id, reason, now, revision]
         )
 
+        Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
         {:ok, revision + 1}
 
       [] when revision == 0 ->
@@ -300,6 +301,7 @@ defmodule Tightbeam.ProviderAccounts do
           [harness, host, account_id, reason, now]
         )
 
+        Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
         {:ok, 1}
 
       _ ->
