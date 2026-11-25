@@ -229,6 +229,72 @@ defmodule Tightbeam.AccountSelectionTest do
     end
   end
 
+  test "Claude delivers queued work and the exact failed source once on a sticky successor", %{
+    db: db
+  } do
+    first = account(db, "First", "claude")
+    second = account(db, "Second", "claude")
+    assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first, 0)
+    :ok = Org.put_setting(db, AccountSelection.setting_key("claude"), "on")
+
+    {original, failed_message} = enqueue_turn(db, "claude-failed", false, "claude")
+    {queued_seq, queued_message} = enqueue_turn(db, "claude-queued", false, "claude")
+
+    assert {:ok, %{seq: ^original, account_id: ^first} = failed} =
+             Ledger.claim_next(db, "claude-failed", "fixture-lane", true)
+
+    fail_turn(db, "claude-failed", failed)
+    assert_no_fence(db)
+
+    assert {:ok, %{seq: ^queued_seq, account_id: ^second} = queued} =
+             Ledger.claim_next(db, "claude-queued", "fixture-lane", true)
+
+    assert {:ok, %{account_id: ^second, message_id: ^failed_message} = replay} =
+             Ledger.claim_next(db, "claude-failed", "fixture-lane", true)
+
+    now = System.system_time(:millisecond)
+    [standing] = ProviderAccounts.limits(db, first)
+
+    assert {:ok, :ok} =
+             DB.transaction(
+               db,
+               &AccountSelection.clear_limit_in_txn(&1, standing["id"], now, "probe_succeeded")
+             )
+
+    deliver_turn(db, "claude-queued", queued, now)
+    deliver_turn(db, "claude-failed", replay, now)
+
+    assert %{"accountId" => ^second, "revision" => 2} =
+             ProviderAccounts.serving(db, "claude", "fixture-host")
+
+    assert {:ok, [[^first, "failed"], [^second, "delivered"]]} =
+             DB.query(db, "SELECT accountId,status FROM turns WHERE messageId=?1 ORDER BY seq", [
+               failed_message
+             ])
+
+    assert {:ok, [[^second, "delivered"]]} =
+             DB.query(db, "SELECT accountId,status FROM turns WHERE messageId=?1 ORDER BY seq", [
+               queued_message
+             ])
+  end
+
+  test "Claude keeps a confirmed rejection on its original login", %{db: db} do
+    first = account(db, "First", "claude")
+    second = account(db, "Second", "claude")
+    assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first, 0)
+    :ok = Org.put_setting(db, AccountSelection.setting_key("claude"), "on")
+
+    %{"signedInAt" => epoch} = ProviderAccounts.get(db, first)
+    assert :switched = HarnessHealth.confirm_account_login_unusable(db, first, epoch)
+    assert %{"accountId" => ^second} = ProviderAccounts.serving(db, "claude", "fixture-host")
+
+    assert %{"loginState" => "needs_sign_in", "loginReason" => "rejected_by_provider"} =
+             ProviderAccounts.get(db, first)
+
+    assert %{"loginState" => "signed_in"} = ProviderAccounts.get(db, second)
+    assert_no_fence(db)
+  end
+
   test "a success clears only its own account's limit and only if claimed after proof", %{db: db} do
     first = account(db, "First")
     second = account(db, "Second")
@@ -802,7 +868,9 @@ defmodule Tightbeam.AccountSelectionTest do
              end)
   end
 
-  defp enqueue_turn(db, session_key, wake? \\ false) do
+  defp enqueue_turn(db, session_key, wake? \\ false, harness \\ "codex") do
+    provider = if harness == "claude", do: "anthropic", else: "openai"
+
     {:ok, []} =
       DB.query(
         db,
@@ -810,10 +878,10 @@ defmodule Tightbeam.AccountSelectionTest do
         INSERT INTO sessions
           (sessionKey, displayName, ownerUserId, origin, archetype, identityName, harness,
            provider, model, thinkingLevel, host, createdAt, updatedAt)
-        VALUES (?1, 'Fixture', 'fixture', 'user:fixture', 'default', 'default', 'codex',
-                'openai', 'fixture-model', 'medium', 'fixture-host', 1, 1)
+        VALUES (?1, 'Fixture', 'fixture', 'user:fixture', 'default', 'default', ?2,
+                ?3, 'fixture-model', 'medium', 'fixture-host', 1, 1)
         """,
-        [session_key]
+        [session_key, harness, provider]
       )
 
     wake_id =
@@ -855,6 +923,18 @@ defmodule Tightbeam.AccountSelectionTest do
     session = Org.get(db, session_key)
     turn = Map.put(claimed, :session_key, session_key)
 
+    limit =
+      case session.harness do
+        "claude" ->
+          %{
+            "data" => %{"errorKind" => "rate_limit"},
+            "message" => "You've hit your weekly limit."
+          }
+
+        "codex" ->
+          %{"data" => %{"codexErrorInfo" => "usageLimitExceeded"}}
+      end
+
     assert {:ok, _} =
              DB.transaction(db, fn txn ->
                assert Ledger.finish_in_txn(txn, turn.seq, "failed", "provider usage limit",
@@ -868,15 +948,17 @@ defmodule Tightbeam.AccountSelectionTest do
                  session,
                  turn,
                  :prompt,
-                 %{"data" => %{"codexErrorInfo" => "usageLimitExceeded"}},
+                 limit,
                  provider_accounts_enabled: true
                )
              end)
   end
 
-  defp account(db, label) do
+  defp account(db, label, harness \\ "codex") do
+    provider = if harness == "claude", do: "anthropic", else: "openai"
+
     {:ok, row} =
-      ProviderAccounts.onboarding_target(db, "fixture-host", "openai", "codex", "new", label)
+      ProviderAccounts.onboarding_target(db, "fixture-host", provider, harness, "new", label)
 
     id = row["id"]
     {:ok, :ok} = ProviderAccounts.mark_signed_in(db, id, %{"identityReason" => "not_checked"})

@@ -6,6 +6,7 @@ defmodule Tightbeam.AccountSelection do
   alias Tightbeam.HarnessHealth.{RecoverySchedule, RecoveryScheduler}
 
   @fresh_ms 30 * 60 * 1_000
+  @automatic_switching_harnesses ~w(claude codex)
 
   def ensure_schema(db) do
     DB.execute(db, """
@@ -36,11 +37,13 @@ defmodule Tightbeam.AccountSelection do
   end
 
   def setting_key(harness), do: "account-switching:" <> harness
+  def automatic_switching_harnesses, do: @automatic_switching_harnesses
 
   def switching_enabled_in_txn?(txn, harness) do
-    Txn.q(txn, "SELECT value FROM org_settings WHERE key = ?1", [setting_key(harness)]) == [
-      ["on"]
-    ]
+    harness in @automatic_switching_harnesses and
+      Txn.q(txn, "SELECT value FROM org_settings WHERE key = ?1", [setting_key(harness)]) == [
+        ["on"]
+      ]
   end
 
   def set_switching_in_txn(txn, harness, value, recover_fences?) do
@@ -136,7 +139,7 @@ defmodule Tightbeam.AccountSelection do
 
   def manual_alternative_in_txn(txn, harness, host, now) do
     with false <- switching_enabled_in_txn?(txn, harness),
-         [[id]] when is_binary(id) <-
+         [[id]] <-
            Txn.q(txn, "SELECT accountId FROM account_serving WHERE harness=?1 AND host=?2", [
              harness,
              host
@@ -180,9 +183,11 @@ defmodule Tightbeam.AccountSelection do
     |> Enum.group_by(&hd/1)
     |> Enum.flat_map(fn {harness, accounts} ->
       hosts = accounts |> Enum.map(&Enum.at(&1, 1)) |> Enum.uniq()
-      identities = accounts |> Enum.map(&Enum.at(&1, 5)) |> Enum.uniq()
 
-      if length(identities) >= 2 and
+      identities =
+        for [_, _, _, _, "signed_in", identity, _] <- accounts, uniq: true, do: identity
+
+      if harness in @automatic_switching_harnesses and length(identities) >= 2 and
            Enum.all?(hosts, &(ranked_accounts(txn, harness, &1, nil, now) == [])) do
         details =
           Enum.map(accounts, fn [_, host, id, label, state, _identity, reset] ->

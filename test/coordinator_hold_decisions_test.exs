@@ -337,10 +337,11 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
   end
 
   test "off-mode hold and decision name the available manual account", ctx do
+    load_recovery_policy(ctx)
     session(ctx.db, @main, "generic", "build-host")
     [first, second] = signed_in_accounts(ctx, "build-host", ["First", "Second"])
     assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(ctx.db, first, 0)
-    assert {:ok, :no_launch} = HarnessProcess.begin_park(ctx.db, @park)
+    incident = account_hold(ctx)
 
     assert reconcile_accounts(ctx) == nil
     assert [%{question: question}] = requests(ctx)
@@ -349,6 +350,20 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
     assert release =~ "accounts use #{second}"
     assert %{release: legacy} = HarnessHealth.Hold.for_host(ctx.db, "claude", "build-host")
     refute legacy =~ "accounts use"
+
+    at = System.system_time(:millisecond)
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, &AccountSelection.request_probe_in_txn(&1, first, at))
+
+    assert {:ok, cycle} = RecoverySchedule.retry_now(ctx.db, incident)
+    assert [%{"cycle_id" => ^cycle}] = RecoverySchedule.fire_due(ctx.db, at + 100)
+
+    assert {:ok, [%{"accountId" => ^first}]} =
+             DB.transaction(ctx.db, fn txn ->
+               hold = Snapshot.harness_health_hold(txn, incident)
+               RecoveryCheck.cycle_routes_in_txn(txn, hold, cycle)
+             end)
   end
 
   test "a failure after native filing rolls back the request and its claim together", ctx do

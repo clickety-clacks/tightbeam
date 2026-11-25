@@ -8341,8 +8341,7 @@ defmodule Tightbeam.Gateway do
          config
        )
        when action in ["get", "set"] do
-    supported =
-      Enum.map([:openai, :anthropic], &Tightbeam.Credentials.account_harness/1)
+    supported = Tightbeam.AccountSelection.automatic_switching_harnesses()
 
     selected = if params[:harness], do: [params.harness], else: supported
 

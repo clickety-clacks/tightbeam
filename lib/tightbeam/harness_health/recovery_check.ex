@@ -452,7 +452,10 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
         cycle_id
       ) do
     if AccountSelection.scoped_recovery_in_txn?(txn, hold) do
-      operator_retry? = RecoverySchedule.operator_requested_in_txn?(txn, hold["id"], cycle_id)
+      switching? = AccountSelection.switching_enabled_in_txn?(txn, hold["harness"])
+
+      retry_all? =
+        switching? and RecoverySchedule.operator_requested_in_txn?(txn, hold["id"], cycle_id)
 
       Txn.q(
         txn,
@@ -464,15 +467,22 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
           ON serving.harness=account.harness AND serving.host=account.host
         WHERE account.harness=?1 AND account.host=?2 AND account.enabled=1
           AND account.loginState='signed_in' AND account.kind='subscription'
-          AND (?3=1 OR due.accountId IS NOT NULL OR NOT EXISTS (
-            SELECT 1 FROM account_recovery_due requested
-            JOIN provider_accounts candidate ON candidate.id=requested.accountId
-            WHERE candidate.harness=?1 AND candidate.host=?2 AND candidate.enabled=1
-              AND candidate.loginState='signed_in' AND candidate.kind='subscription'
+          AND (?3=1 OR due.accountId IS NOT NULL OR (
+            (?4=1 OR account.id=serving.accountId) AND NOT EXISTS (
+              SELECT 1 FROM account_recovery_due requested
+              JOIN provider_accounts candidate ON candidate.id=requested.accountId
+              WHERE candidate.harness=?1 AND candidate.host=?2 AND candidate.enabled=1
+                AND candidate.loginState='signed_in' AND candidate.kind='subscription'
+            )
           ))
         ORDER BY account.signedInAt,account.id
         """,
-        [hold["harness"], hold["host"], if(operator_retry?, do: 1, else: 0)]
+        [
+          hold["harness"],
+          hold["host"],
+          if(retry_all?, do: 1, else: 0),
+          if(switching?, do: 1, else: 0)
+        ]
       )
       |> Enum.map(fn [id, slot, version, revision] ->
         %{
