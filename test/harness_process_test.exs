@@ -475,6 +475,12 @@ defmodule Tightbeam.HarnessProcessTest do
     Tightbeam.HarnessProcessFixture.run!(tmp, 18)
   end
 
+  test "writer-managed adapter death settles its surviving group before writer admission", %{
+    tmp_dir: tmp
+  } do
+    Tightbeam.HarnessProcessFixture.run!(tmp, 44)
+  end
+
   test "a second reconciler losing the terminal race cannot corrupt the resolved row", %{
     tmp_dir: tmp
   } do
