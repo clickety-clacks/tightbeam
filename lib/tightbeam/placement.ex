@@ -1809,7 +1809,7 @@ defmodule Tightbeam.Placement do
   end
 
   defp account_login_ready(config, host, module, slot) do
-    case account_subscription(config, host, module, slot) do
+    case managed_account(config, host, module, slot) do
       %{"loginState" => "needs_sign_in", "loginReason" => "rejected_by_provider"} ->
         {:error, %{code: "account_login_unusable", message: "Sign in to this account again."}}
 
@@ -1825,12 +1825,16 @@ defmodule Tightbeam.Placement do
   end
 
   defp account_subscription(config, host, module, slot) do
+    case managed_account(config, host, module, slot) do
+      %{"kind" => "subscription"} = account -> account
+      _ -> nil
+    end
+  end
+
+  defp managed_account(config, host, module, slot) do
     if Map.get(config, :provider_accounts_enabled, false) and
          function_exported?(module, :conversation_directory, 0) do
-      case Tightbeam.ProviderAccounts.for_slot(Map.get(config, :db, DB), host, module.id(), slot) do
-        %{"kind" => "subscription"} = account -> account
-        _ -> nil
-      end
+      Tightbeam.ProviderAccounts.for_slot(Map.get(config, :db, DB), host, module.id(), slot)
     end
   end
 

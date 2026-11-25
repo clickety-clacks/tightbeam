@@ -279,7 +279,9 @@ defmodule Tightbeam.CredentialsTest do
     assert File.read!(shared) == "synthetic shared"
   end
 
-  test "implicit subscription sign-in keeps the shared slot under writer custody", %{base: base} do
+  test "implicit sign-in changes credential kind under the shared slot writer lease", %{
+    base: base
+  } do
     alias Tightbeam.{AccountWriter, DB, Placement, ProviderAccounts, Schema}
 
     db = start_supervised!({DB, path: ":memory:", name: :implicit_shared_writer})
@@ -309,11 +311,12 @@ defmodule Tightbeam.CredentialsTest do
       ["sh", "-c", script] ->
         assert script =~ "account-identity"
 
-        {JSON.encode!(%{
-           "stagedSha256" => "fixture-digest",
-           "identityKey" => "fixture-key",
-           "identityReason" => nil
-         }), 0}
+        identity =
+          if script =~ "--api-key",
+            do: %{"identityKey" => nil, "identityReason" => "not_exposed_by_provider"},
+            else: %{"identityKey" => "fixture-key", "identityReason" => nil}
+
+        {JSON.encode!(Map.put(identity, "stagedSha256", "fixture-digest")), 0}
 
       [
         _,
@@ -330,10 +333,11 @@ defmodule Tightbeam.CredentialsTest do
         "openai",
         source,
         ^destination,
-        "fixture-digest"
+        "fixture-digest" | kind_args
       ] ->
         assert AccountWriter.replacing?(db, key)
         assert %{"loginState" => "unknown"} = ProviderAccounts.get(db, id)
+        assert kind_args in [[], ["--api-key"]]
         File.cp!(source, destination)
         File.mkdir_p!(Path.dirname(receipt))
         File.write!(receipt, "tightbeam-account-writer-v1\t#{lease}\t0\n")
@@ -368,28 +372,39 @@ defmodule Tightbeam.CredentialsTest do
     File.write!(Path.join(stage, "auth.json"), "synthetic retired attempt")
 
     assert {:error, :credential_writer_active} =
-             Credentials.finish_onboard(:openai, :subscription, lease, server)
+             Credentials.finish_onboard(:openai, :api_key, lease, server)
 
     assert File.read!(destination) == "synthetic old"
     refute_received :promoted_shared
     assert {:ok, true} = AccountWriter.settle(db, key, writer)
 
-    assert {:ok, stage, lease} = Credentials.begin_onboard(:openai, server)
-    File.write!(Path.join(stage, "auth.json"), "synthetic new")
-    assert :ok = Credentials.finish_onboard(:openai, :subscription, lease, server)
-    assert_receive :promoted_shared
-    assert_receive {:present, :openai}
-    assert File.read!(destination) == "synthetic new"
+    for {kind, identity} <- [api_key: nil, subscription: "fixture-key"] do
+      bytes = "synthetic #{kind}"
+      assert {:ok, stage, lease} = Credentials.begin_onboard(:openai, server)
+      File.write!(Path.join(stage, "auth.json"), bytes)
+      assert :ok = Credentials.finish_onboard(:openai, kind, lease, server)
+      assert_receive :promoted_shared
+      assert_receive {:present, :openai}
+      assert File.read!(destination) == bytes
 
-    assert %{
-             "id" => ^id,
-             "slot" => "shared",
-             "identityKey" => "fixture-key",
-             "loginState" => "signed_in"
-           } =
-             ProviderAccounts.for_slot(db, host, :codex, "shared")
+      assert %{"kind" => kind_name, "onboarded" => true} =
+               Credentials.metadata_path(base, host, :openai, "shared")
+               |> File.read!()
+               |> JSON.decode!()
 
-    refute AccountWriter.replacing?(db, key)
+      assert kind_name == to_string(kind)
+
+      assert %{
+               "id" => ^id,
+               "slot" => "shared",
+               "kind" => ^kind_name,
+               "identityKey" => ^identity,
+               "loginState" => "signed_in"
+             } =
+               ProviderAccounts.for_slot(db, host, :codex, "shared")
+
+      refute AccountWriter.replacing?(db, key)
+    end
   end
 
   test "Claude warms only the selected home under its writer lock", %{base: base} do

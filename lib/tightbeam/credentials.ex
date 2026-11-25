@@ -1951,7 +1951,7 @@ defmodule Tightbeam.Credentials do
   # with what the operator was told. And a crash at any point after the mark
   # leaves the org readably failed, which is the honest reading of an
   # onboarding that did not finish.
-  defp install_account_stage(config, state, provider, account, staging_dir) do
+  defp install_account_stage(config, state, provider, account, staging_dir, kind \\ :subscription) do
     alias Tightbeam.Harness.Support
 
     source = staged_path(provider, staging_dir)
@@ -1960,16 +1960,20 @@ defmodule Tightbeam.Credentials do
     with {:ok, %{target: target, home: home}} <- account_target(config, account) do
       helper = Path.join(target.host_config[:cli_bin] || target.cli_bin, "tightbeam")
       provider_name = Atom.to_string(provider)
-      inspect_argv = [helper, "account-identity", provider_name, source]
+      kind_args = if kind == :api_key, do: ["--api-key"], else: []
+      inspect_argv = [helper, "account-identity", provider_name, source] ++ kind_args
       script = "exec " <> Enum.map_join(inspect_argv, " ", &Support.shell_quote/1)
 
       with {output, 0} <- target.sh.(Support.catalog_probe_argv(target.host_config.ssh, script)),
            {:ok, %{"stagedSha256" => digest} = staged} <- JSON.decode(output),
-           {:ok, identity} <-
-             Tightbeam.ProviderAccounts.check_sign_in_identity(db, account, staged) do
+           {:ok, identity} <- staged_login_identity(db, account, staged, kind) do
         slot = account["slot"]
         destination = credential_path(state.base_dir, state.machine, provider, slot)
-        argv = [helper, "account-promote", provider_name, source, destination, digest]
+
+        argv =
+          [helper, "account-promote", provider_name, source, destination, digest] ++ kind_args
+
+        account = Map.put(account, "kind", to_string(kind))
         replace_account_credential(config, state, provider, account, identity, target, home, argv)
       else
         {:error, _reason} = error -> error
@@ -1977,6 +1981,11 @@ defmodule Tightbeam.Credentials do
       end
     end
   end
+
+  defp staged_login_identity(db, account, staged, :subscription),
+    do: Tightbeam.ProviderAccounts.check_sign_in_identity(db, account, staged)
+
+  defp staged_login_identity(_db, _account, staged, :api_key), do: {:ok, staged}
 
   defp replace_account_credential(config, state, provider, account, identity, target, home, argv) do
     alias Tightbeam.{AccountWriter, AdapterCoordinator, ProviderAccounts}
@@ -1994,7 +2003,7 @@ defmodule Tightbeam.Credentials do
         with :ok <- close_replacement_slot(coordinator, db, adapter_key),
              %{home_path: ^home} <- Homes.project_account(target, desired, slot),
              {:ok, :ok} <- ProviderAccounts.mark_replacement_pending(db, account["id"]),
-             :ok <- write_account_pending_metadata(state, provider, slot),
+             :ok <- write_account_pending_metadata(state, provider, account),
              {:ok, {_output, 0}} <-
                AccountWriter.run_replacement(db, key, target, home, lease, argv) do
           publish_account_login(db, state, provider, account, identity)
@@ -2009,7 +2018,8 @@ defmodule Tightbeam.Credentials do
       else
         case AccountWriter.settle(db, key, lease) do
           {:ok, true} ->
-            if provider == :anthropic and match?({:ok, _}, result) do
+            if provider == :anthropic and account["kind"] == "subscription" and
+                 match?({:ok, _}, result) do
               Tightbeam.Harness.Claude.warm_account_home(config, account, target)
             end
 
@@ -2035,10 +2045,10 @@ defmodule Tightbeam.Credentials do
     end
   end
 
-  defp write_account_pending_metadata(state, provider, slot) do
-    write_metadata_result(Map.put(state, :account_slot, slot), provider, %{
+  defp write_account_pending_metadata(state, provider, account) do
+    write_metadata_result(Map.put(state, :account_slot, account["slot"]), provider, %{
       "provider" => Atom.to_string(provider),
-      "kind" => "subscription",
+      "kind" => account["kind"],
       "onboarded" => false,
       "terminal" => false,
       "last_health" => "present_but_unverified"
@@ -2048,7 +2058,7 @@ defmodule Tightbeam.Credentials do
   defp publish_account_login(db, state, provider, account, identity) do
     metadata = %{
       "provider" => Atom.to_string(provider),
-      "kind" => "subscription",
+      "kind" => account["kind"],
       "onboarded" => true,
       "terminal" => false,
       "last_health" => "onboarded",
@@ -2061,7 +2071,13 @@ defmodule Tightbeam.Credentials do
              provider,
              metadata
            ),
-         {:ok, :ok} <- Tightbeam.ProviderAccounts.mark_signed_in(db, account["id"], identity) do
+         {:ok, :ok} <-
+           Tightbeam.ProviderAccounts.mark_signed_in(
+             db,
+             account["id"],
+             identity,
+             decode_kind(account["kind"])
+           ) do
       {:ok, identity}
     else
       {:ok, {:error, reason}} -> {:error, reason}
@@ -2072,22 +2088,23 @@ defmodule Tightbeam.Credentials do
   defp finish_staged_onboard(
          %{account_writer_config: config, provider_accounts_db: db} = state,
          provider,
-         :subscription,
+         kind,
          path
        )
-       when is_map(config) and provider in [:openai, :anthropic] do
+       when is_map(config) and provider in [:openai, :anthropic] and
+              kind in [:subscription, :api_key] do
     case Tightbeam.ProviderAccounts.for_slot(db, state.machine, harness_id(provider), "shared") do
-      %{"kind" => "subscription", "loginState" => "removed"} ->
+      %{"loginState" => "removed"} ->
         {{:error, :account_not_available_for_sign_in}, state}
 
-      %{"kind" => "subscription"} = account ->
-        case install_account_stage(config, state, provider, account, path) do
+      %{} = account ->
+        case install_account_stage(config, state, provider, account, path, kind) do
           {:ok, _identity} -> finish_activation_notifications(state, provider)
           {:error, _} = error -> {error, state}
         end
 
       _ ->
-        finish_legacy_staged_onboard(state, provider, :subscription, path)
+        finish_legacy_staged_onboard(state, provider, kind, path)
     end
   end
 

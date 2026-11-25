@@ -174,7 +174,8 @@ defmodule Tightbeam.HarnessProcess do
     end
 
     case DB.transaction(db, fn txn ->
-           if writer_lock && Tightbeam.AccountWriter.reserved?(txn, key_name(key)) do
+           if Tightbeam.AccountWriter.replacing?(txn, key_name(key)) or
+                (writer_lock && Tightbeam.AccountWriter.reserved?(txn, key_name(key))) do
              :writer_active
            else
              case DB.Txn.q(

@@ -586,7 +586,8 @@ defmodule Tightbeam.ProviderAccounts do
   end
 
   @doc false
-  def mark_signed_in(db, account_id, identity) do
+  def mark_signed_in(db, account_id, identity, kind \\ nil)
+      when kind in [nil, :subscription, :api_key] do
     now = System.system_time(:millisecond)
 
     DB.transaction(db, fn txn ->
@@ -594,7 +595,7 @@ defmodule Tightbeam.ProviderAccounts do
         txn,
         """
         UPDATE provider_accounts
-        SET loginState = 'signed_in', loginReason = 'ok',
+        SET loginState = 'signed_in', loginReason = 'ok', kind = COALESCE(?5, kind),
             identityKey = ?2, identityReason = ?3,
             enabled = CASE WHEN loginState='needs_sign_in' AND loginReason='never_verified'
                            THEN 1 ELSE enabled END,
@@ -602,7 +603,13 @@ defmodule Tightbeam.ProviderAccounts do
             updatedAt = ?4, rowVersion = MAX(rowVersion + 1, ?4)
         WHERE id = ?1 AND loginState != 'removed'
         """,
-        [account_id, identity["identityKey"], identity["identityReason"], now]
+        [
+          account_id,
+          identity["identityKey"],
+          identity["identityReason"],
+          now,
+          kind && to_string(kind)
+        ]
       )
 
       if Txn.changes(txn) == 1 do

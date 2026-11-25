@@ -262,16 +262,15 @@ defmodule Tightbeam.HarnessProcessTest do
     key = {:claude, "shared", "testhost"}
     key_name = "claude:shared@testhost"
 
-    launch = fn ->
+    launch = fn credential_opts ->
       HarnessProcess.prepare_launch(
         [
           cmd: ["ssh", "fixture-host", "exec", "/bin/true"],
           process_ssh: "fixture-host",
           process_helper: "/fixture/bin/tightbeam",
           process_identity_dir: tmp,
-          home: tmp,
-          account_writer_lock: Path.join(tmp, "writer.lock")
-        ],
+          home: tmp
+        ] ++ credential_opts,
         db,
         key
       )
@@ -293,11 +292,13 @@ defmodule Tightbeam.HarnessProcessTest do
       end
     }
 
-    launch.()
+    subscription = [account_writer_lock: Path.join(tmp, "writer.lock")]
+    launch.(subscription)
     assert {:ok, lease} = AccountWriter.reserve_replacement(db, key_name, target, tmp)
     assert {:ok, %{state: "park_requested"}} = HarnessProcess.begin_park(db, key)
     refute HarnessProcess.parked?(db, key)
-    assert_raise RuntimeError, ~r/credential writer active/, launch
+    assert_raise RuntimeError, ~r/credential writer active/, fn -> launch.(subscription) end
+    assert_raise RuntimeError, ~r/credential writer active/, fn -> launch.([]) end
 
     assert {:error, :adapter_unresolved} =
              AccountWriter.run_replacement(db, key_name, target, tmp, lease, ["/bin/true"])
@@ -319,11 +320,11 @@ defmodule Tightbeam.HarnessProcessTest do
     File.mkdir_p!(Path.dirname(receipt))
     File.write!(receipt, "tightbeam-account-writer-v1\t#{lease}\t0\n")
     assert :unconfirmed = AccountWriter.reconcile(db, key_name, target, tmp)
-    assert_raise RuntimeError, ~r/credential writer active/, launch
+    assert_raise RuntimeError, ~r/credential writer active/, fn -> launch.(subscription) end
     assert {:ok, retry} = AccountWriter.reserve_replacement(db, key_name, target, tmp)
     refute retry == lease
     assert {:ok, true} = AccountWriter.settle(db, key_name, retry)
-    launch.()
+    launch.([])
   end
 
   test "local Cursor launch switches identity before the session helper records it", %{
