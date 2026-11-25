@@ -1,6 +1,8 @@
 defmodule Tightbeam.AdapterCoordinatorTest do
   use Tightbeam.TestCase, async: false
 
+  alias Tightbeam.Acp.Adapter
+
   alias Tightbeam.{
     AdapterCoordinator,
     CommandEdge,
@@ -91,9 +93,25 @@ defmodule Tightbeam.AdapterCoordinatorTest do
     assert length(Regex.scan(~r/GenServer\.call\([^\n]+:infinity\)/, source)) >= 3
   end
 
-  test "a route park closes every account adapter and keeps one shared fence", ctx do
+  test "a route park interrupts an in-flight prompt and closes every account adapter", ctx do
     path = Path.join(ctx.test_dir, "fake-acp.js")
-    File.write!(path, @fake)
+
+    File.write!(
+      path,
+      @fake <>
+        ~S"""
+        const fs = require("node:fs");
+        const path = require("node:path");
+        rl.on("line", (line) => {
+          const m = JSON.parse(line);
+          if (m.method === "session/new") send({ id: m.id, result: { sessionId: "parked" } });
+          if (m.method === "session/set_mode") send({ id: m.id, result: {} });
+          if (m.method === "session/prompt") {
+            fs.writeFileSync(path.join(__dirname, "prompt-received"), "received");
+          }
+        });
+        """
+    )
 
     coordinator =
       start_supervised!(
@@ -122,9 +140,17 @@ defmodule Tightbeam.AdapterCoordinatorTest do
     assert {:ok, separate, _} = AdapterCoordinator.adapter_for(coordinator, elsewhere)
     assert Enum.count(HarnessProcess.list(ctx.db), &is_nil(&1.resolved_at)) == 3
 
+    assert {:ok, sid} = Adapter.new_session(first, nil, ctx.test_dir, [], "")
+
+    prompt =
+      Task.async(fn -> Adapter.prompt(first, sid, "wait for the route park", timeout: :infinity) end)
+
+    assert wait_until(fn -> File.exists?(Path.join(ctx.test_dir, "prompt-received")) end, 1_000)
+
     assert {:ok, :ok} =
              DB.transaction(ctx.db, &HarnessProcess.begin_route_park_in_txn(&1, shared))
 
+    assert {:error, _reason} = Task.await(prompt)
     assert eventually(fn -> not Process.alive?(first) and not Process.alive?(second) end)
 
     assert eventually(fn ->
