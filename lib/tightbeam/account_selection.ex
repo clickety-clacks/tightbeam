@@ -1,7 +1,7 @@
 defmodule Tightbeam.AccountSelection do
   @moduledoc false
 
-  alias Tightbeam.{DB, Harness, HarnessProcess, Org}
+  alias Tightbeam.{CoordinatorHoldDecisions, DB, Harness, HarnessProcess, Org, Placement}
   alias Tightbeam.DB.Txn
   alias Tightbeam.HarnessHealth.{RecoverySchedule, RecoveryScheduler}
 
@@ -48,6 +48,7 @@ defmodule Tightbeam.AccountSelection do
 
     if previous != value do
       :ok = Org.put_setting_in_txn(txn, setting_key(harness), value)
+      CoordinatorHoldDecisions.changed_in_txn(txn)
 
       if value == "on" and recover_fences? do
         request_switch_on_probes_in_txn(txn, harness, System.system_time(:millisecond))
@@ -131,6 +132,69 @@ defmodule Tightbeam.AccountSelection do
 
   def next_in_txn(txn, harness, host, current_account, now) do
     txn |> ranked_accounts(harness, host, current_account, now) |> List.first()
+  end
+
+  def manual_alternative_in_txn(txn, harness, host, now) do
+    with false <- switching_enabled_in_txn?(txn, harness),
+         [[id]] when is_binary(id) <-
+           Txn.q(txn, "SELECT accountId FROM account_serving WHERE harness=?1 AND host=?2", [
+             harness,
+             host
+           ]) do
+      next_in_txn(txn, harness, host, id, now)
+    else
+      _ -> nil
+    end
+  end
+
+  def manual_use_guidance(nil), do: ""
+
+  def manual_use_guidance(id),
+    do: " An admin can use the available account with `tightbeam accounts use #{id}`."
+
+  def outages_in_txn(txn, owner, now) do
+    Txn.q(
+      txn,
+      """
+      SELECT account.harness,account.host,account.id,account.label,account.loginState,
+             COALESCE(account.identityKey,account.id),
+             (SELECT MIN(standing.resetAt) FROM account_limits standing
+               WHERE standing.clearedAt IS NULL AND standing.scope='account'
+                 AND standing.resetSource='provider_stated' AND standing.resetAt>?3
+                 AND (standing.accountId=account.id OR standing.identityKey=account.identityKey))
+      FROM provider_accounts account
+      JOIN org_settings setting ON setting.key='account-switching:' || account.harness
+        AND setting.value='on'
+      WHERE account.enabled=1 AND account.kind='subscription'
+        AND (account.loginState='signed_in' OR (
+          account.loginState='needs_sign_in' AND account.loginReason='rejected_by_provider'
+        ))
+        AND (account.host=?2 OR EXISTS(SELECT 1 FROM hosts WHERE name=account.host))
+        AND EXISTS (
+          SELECT 1 FROM sessions WHERE ownerUserId=?1 AND harness=account.harness AND state='active'
+        )
+      ORDER BY account.harness,account.host,account.label,account.id
+      """,
+      [owner, Placement.local_host_name(), now]
+    )
+    |> Enum.group_by(&hd/1)
+    |> Enum.flat_map(fn {harness, accounts} ->
+      hosts = accounts |> Enum.map(&Enum.at(&1, 1)) |> Enum.uniq()
+      identities = accounts |> Enum.map(&Enum.at(&1, 5)) |> Enum.uniq()
+
+      if length(identities) >= 2 and
+           Enum.all?(hosts, &(ranked_accounts(txn, harness, &1, nil, now) == [])) do
+        details =
+          Enum.map(accounts, fn [_, host, id, label, state, _identity, reset] ->
+            %{"host" => host, "accountId" => id, "label" => label, "loginState" => state, "resetAt" => reset}
+          end)
+
+        [{harness, details}]
+      else
+        []
+      end
+    end)
+    |> Map.new()
   end
 
   def usable_successor_serving_in_txn?(txn, harness, host, failed_id, now) do
@@ -337,6 +401,7 @@ defmodule Tightbeam.AccountSelection do
       [turn_seq, account_id]
     )
 
+    CoordinatorHoldDecisions.changed_in_txn(txn)
     :ok
   end
 
@@ -406,6 +471,7 @@ defmodule Tightbeam.AccountSelection do
       [limit_id, now, cause]
     )
 
+    if Txn.changes(txn) == 1, do: CoordinatorHoldDecisions.changed_in_txn(txn)
     :ok
   end
 
@@ -434,6 +500,20 @@ defmodule Tightbeam.AccountSelection do
 
     Txn.handoff(txn, RecoveryScheduler, :refresh)
     :ok
+  end
+
+  def request_fenced_route_probes_in_txn(txn, harness, host, now) do
+    Txn.q(
+      txn,
+      """
+      INSERT INTO account_recovery_due(accountId,requestedAt)
+      SELECT id,?3 FROM provider_accounts
+      WHERE harness=?1 AND host=?2 AND enabled=1 AND loginState='signed_in' AND kind='subscription'
+        AND EXISTS (SELECT 1 FROM harness_park_fences WHERE adapterKey=?1 || ':shared@' || ?2)
+      ON CONFLICT(accountId) DO NOTHING
+      """,
+      [harness, host, now]
+    )
   end
 
   def request_probe_if_parked_in_txn(txn, id, now) do

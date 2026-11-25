@@ -394,7 +394,8 @@ defmodule Tightbeam.Gateway do
           send_runner: Map.get(config, :harklight_send_runner),
           child_opts: [base_dir: config.base_dir, cli_path: Path.join(cli_bin, "tightbeam")]},
          if(Application.get_env(:tightbeam, :coordinator_hold_decisions_enabled, true),
-           do: {Tightbeam.CoordinatorHoldDecisions, db: db}
+           do: {Tightbeam.CoordinatorHoldDecisions,
+                db: db, provider_accounts_enabled: Map.get(config, :provider_accounts_enabled, false)}
          ),
          {Tightbeam.Spinup.Flight, name: Tightbeam.Spinup.Flight},
          {DynamicSupervisor, strategy: :one_for_one, name: Tightbeam.AdapterSupervisor},
@@ -2171,7 +2172,7 @@ defmodule Tightbeam.Gateway do
   defp execute_claimed_assignment_repair(config, db, call, assignment, attempt_id) do
     {result, incident} =
       with {:ok, session} <- repair_holder(db, assignment),
-           :ok <- refuse_held(db, assignment),
+           :ok <- refuse_held(config, db, assignment),
            {:ok, incident} <- repair_incident(db, assignment, session, call.params[:action]) do
         {execute_assignment_repair(config, db, call, assignment, session, incident)
          |> with_repair_fyi(incident), incident}
@@ -2257,8 +2258,10 @@ defmodule Tightbeam.Gateway do
   # An assignment whose only turn is queued behind a standing park fence has
   # nothing to repair: the turn starts when the fence lifts. Every action gets
   # the same answer, whether or not the incident links the assignment.
-  defp refuse_held(db, assignment) do
-    case HarnessHealth.Hold.for_assignment(db, assignment.id) do
+  defp refuse_held(config, db, assignment) do
+    accounts_enabled = Map.get(config, :provider_accounts_enabled, false)
+
+    case HarnessHealth.Hold.for_assignment(db, assignment.id, accounts_enabled) do
       nil ->
         :ok
 

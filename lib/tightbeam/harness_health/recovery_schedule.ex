@@ -2,7 +2,7 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
   @moduledoc false
   require Logger
 
-  alias Tightbeam.{DB, Id, Rules}
+  alias Tightbeam.{AccountSelection, DB, Id, Rules}
   alias Tightbeam.DB.Txn
   alias Tightbeam.HarnessHealth.RecoveryScheduler
   alias Tightbeam.RowReactions.Snapshot
@@ -19,6 +19,21 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
   @classes ~w(auth-dead rate-limit-dead adapter_unavailable model_unavailable task_crash interrupted-outcome-unknown)
   @migration "harness-health-recovery-schedules/v1"
   @max_backoff_ms 3_600_000
+  @requested_accounts """
+  SELECT 1 FROM account_recovery_due due
+  JOIN provider_accounts account ON account.id=due.accountId
+  WHERE account.harness=incident.harness AND account.host=incident.host
+  """
+  @unchecked_accounts @requested_accounts <>
+    """
+      AND account.enabled=1 AND account.loginState='signed_in' AND account.kind='subscription'
+      AND NOT EXISTS (
+        SELECT 1 FROM harness_health_recovery_checks check_row
+        WHERE check_row.holdId=schedule.holdId AND check_row.cycleId=schedule.cycleId
+          AND json_extract(check_row.routeJson,'$.accountId')=account.id
+          AND json_extract(check_row.routeJson,'$.accountVersion')=account.rowVersion
+      )
+    """
 
   @ddl """
   CREATE TABLE harness_health_recovery_schedules (
@@ -157,9 +172,9 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
     result = DB.transaction(db, &retry_now_in_txn(&1, incident_id, now, :operator))
 
     case result do
-      {:ok, {:ok, cycle_id}} ->
+      {:ok, {status, cycle_id}} when status in [:ok, :already_running] ->
         RecoveryScheduler.refresh()
-        {:ok, cycle_id}
+        {status, cycle_id}
 
       {:ok, other} ->
         other
@@ -189,7 +204,8 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
   end
 
   @doc false
-  def retry_now_in_txn(txn, incident_id, now, caller) when caller in [:operator, :coordinator] do
+  def retry_now_in_txn(txn, incident_id, now, caller)
+      when caller in [:operator, :coordinator, :account_outage] do
     case Snapshot.harness_health_hold(txn, incident_id) do
       %{
         "state" => "open",
@@ -197,6 +213,14 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
         "routesComplete" => true,
         "routes" => [_ | _]
       } = hold ->
+        if caller == :account_outage or
+             (caller == :operator and AccountSelection.switching_enabled_in_txn?(txn, hold["harness"]) and
+                AccountSelection.scoped_recovery_in_txn?(txn, hold)) do
+          AccountSelection.request_fenced_route_probes_in_txn(
+            txn, hold["harness"], hold["host"], now
+          )
+        end
+
         source = "harness-health-hold:#{incident_id}:opened"
         reconcile_hold_in_txn(txn, hold, source, now)
 
@@ -307,7 +331,20 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
   def next_due_at(db) do
     case DB.query(
            db,
-           "SELECT MIN(dueAt) FROM harness_health_recovery_schedules WHERE status='pending'"
+           """
+           SELECT MIN(schedule.dueAt)
+           FROM harness_health_recovery_schedules schedule
+           JOIN harness_health_incidents incident ON incident.id=schedule.holdId
+           WHERE schedule.status='pending' OR (schedule.status='due' AND (
+             EXISTS (#{@unchecked_accounts}) OR (
+               EXISTS (#{@requested_accounts}) AND NOT EXISTS (
+                 SELECT 1 FROM harness_health_recovery_checks check_row
+                 WHERE check_row.holdId=schedule.holdId AND check_row.cycleId=schedule.cycleId
+                   AND check_row.outcome='running'
+               )
+             )
+           ))
+           """
          ) do
       {:ok, [[nil]]} ->
         nil
@@ -321,6 +358,19 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
       {:error, error} ->
         raise error
     end
+  end
+
+  def unchecked_requested_accounts_in_txn?(txn, hold_id, cycle_id) do
+    Txn.q(
+      txn,
+      """
+      SELECT 1 FROM harness_health_recovery_schedules schedule
+      JOIN harness_health_incidents incident ON incident.id=schedule.holdId
+      WHERE schedule.holdId=?1 AND schedule.cycleId=?2 AND schedule.status='due'
+        AND EXISTS (#{@unchecked_accounts})
+      """,
+      [hold_id, cycle_id]
+    ) == [[1]]
   end
 
   def probe_timeout_ms do

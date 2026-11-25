@@ -84,7 +84,10 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
                      end
                    end)
 
-                 {checks, :running}
+                 result =
+                   if checks == [], do: finalize_cycle_in_txn(txn, hold_id, cycle_id, now), else: :running
+
+                 {checks, result}
                else
                  warn_uncheckable_in_txn(txn, hold_id, "constituent routes are incomplete", now)
                  RecoverySchedule.finish_cycle_in_txn(txn, hold_id, cycle_id, now)
@@ -95,10 +98,9 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
                {[], :withdrawn}
            end
          end) do
-      {:ok, {checks, _status}} ->
+      {:ok, {checks, result}} ->
         Enum.each(checks, &start_check(task_sup, db, base_dir, &1))
-        RecoveryScheduler.refresh()
-        :ok
+        after_cycle_result(db, result)
 
       {:error, error} ->
         raise error
@@ -242,31 +244,30 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
              now
            )
          end) do
-      {:ok, {:released, release}} ->
-        harness = Harness.parse!(release.harness).id()
-
-        Tightbeam.AdapterCoordinator.release_recovered_circuit(
-          Tightbeam.AdapterCoordinator,
-          {harness, release.slot, release.host}
-        )
-
-        Wakes.redeliver_cycle_release(
-          db,
-          release.correlation,
-          release.harness,
-          release.host
-        )
-
-        RecoveryScheduler.refresh()
-        :ok
-
-      {:ok, _} ->
-        RecoveryScheduler.refresh()
-        :ok
+      {:ok, result} ->
+        after_cycle_result(db, result)
 
       {:error, error} ->
         raise error
     end
+  end
+
+  defp after_cycle_result(db, {:released, release}) do
+    harness = Harness.parse!(release.harness).id()
+
+    Tightbeam.AdapterCoordinator.release_recovered_circuit(
+      Tightbeam.AdapterCoordinator,
+      {harness, release.slot, release.host}
+    )
+
+    Wakes.redeliver_cycle_release(db, release.correlation, release.harness, release.host)
+
+    after_cycle_result(db, :ok)
+  end
+
+  defp after_cycle_result(_db, _result) do
+    RecoveryScheduler.refresh()
+    :ok
   end
 
   @doc false
@@ -414,7 +415,8 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
         [hold_id, cycle_id]
       )
 
-    if running == [] do
+    if running == [] and
+         not RecoverySchedule.unchecked_requested_accounts_in_txn?(txn, hold_id, cycle_id) do
       case RecoverySchedule.due_cycle_for_delivery_in_txn(txn, hold_id, cycle_id, now) do
         {:ok, _schedule, _hold} ->
           case Tightbeam.HarnessHealth.resolve_recovery_cycle_in_txn(txn, hold_id, cycle_id, now) do

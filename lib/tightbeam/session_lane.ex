@@ -742,7 +742,10 @@ defmodule Tightbeam.SessionLane do
            DB.query(state.db, "SELECT harness,host FROM sessions WHERE sessionKey=?1", [
              state.session_key
            ]),
-         %{} = hold <- Tightbeam.HarnessHealth.Hold.for_host(state.db, harness, host) do
+         %{} = hold <-
+           Tightbeam.HarnessHealth.Hold.for_host(
+             state.db, harness, host, state.provider_accounts_enabled
+           ) do
       Map.take(hold, [:incident_id, :failure_class, :since, :release])
     else
       _ -> %{incident_id: nil, failure_class: nil, since: nil, release: nil}

@@ -351,7 +351,12 @@ defmodule Tightbeam.ProviderAccounts do
       [id, value, now]
     )
 
-    if Txn.changes(txn) == 1, do: :ok, else: {:error, :unknown_account}
+    if Txn.changes(txn) == 1 do
+      Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
+      :ok
+    else
+      {:error, :unknown_account}
+    end
   end
 
   @doc "Remove an idle account from selection while retaining its credential files."
@@ -411,6 +416,8 @@ defmodule Tightbeam.ProviderAccounts do
       """,
       [id, now]
     )
+
+    Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
 
     case Txn.q(
            txn,
@@ -548,6 +555,7 @@ defmodule Tightbeam.ProviderAccounts do
           JSON.encode!(%{signedInAt: signed_in_at, reason: "rejected_by_provider"})
         )
 
+        Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
         {:confirmed, %{id: id, harness: harness, host: host, slot: slot, evidence: fact}}
 
       [] ->
@@ -598,6 +606,7 @@ defmodule Tightbeam.ProviderAccounts do
       )
 
       if Txn.changes(txn) == 1 do
+        Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
         Tightbeam.AccountSelection.request_probe_if_parked_in_txn(txn, account_id, now)
       else
         {:error, :account_not_available_for_sign_in}
