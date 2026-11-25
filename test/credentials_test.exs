@@ -230,13 +230,28 @@ defmodule Tightbeam.CredentialsTest do
 
     assert {:ok, staging, lease} = Credentials.begin_account_onboard(:openai, account, server)
     File.write!(Path.join(staging, "auth.json"), "synthetic")
-    config = %{base_dir: base, db: db, sh: sh}
+
+    config = %{
+      base_dir: base,
+      db: db,
+      sh: sh,
+      capacity_account_changed: fn ^id, event ->
+        assert {:ok, []} =
+                 DB.query(db, "SELECT 1 FROM account_writer_leases WHERE adapterKey=?1", [key])
+
+        row = ProviderAccounts.get(db, id)
+        assert row["loginState"] == if(event == :removed, do: "removed", else: "signed_in")
+        send(parent, {:capacity_changed, id, event})
+        :ok
+      end
+    }
 
     assert {:ok, %{identity_unverified: false}} =
              Credentials.finish_account_onboard(:openai, id, lease, config, server)
 
     destination = Credentials.credential_path(base, host, :openai, id)
     assert_receive {:promoted, ^destination}
+    assert_receive {:capacity_changed, ^id, :signed_in}
     assert File.read!(destination) == "synthetic"
     refute File.exists?(Credentials.credential_path(base, host, :openai))
 
@@ -252,6 +267,17 @@ defmodule Tightbeam.CredentialsTest do
     File.write!(Path.join(staging, "auth.json"), "re-signed synthetic credential")
     assert {:ok, _} = Credentials.finish_account_onboard(:openai, id, lease, config, server)
     assert_receive {:promoted, ^destination}
+    assert_receive {:capacity_changed, ^id, :resigned_same_identity}
+
+    Agent.update(identity_key, fn _ -> nil end)
+    assert {:ok, staging, lease} = Credentials.begin_account_onboard(:openai, account, server)
+    File.write!(Path.join(staging, "auth.json"), "re-signed synthetic credential")
+
+    assert {:ok, %{identity_unverified: true}} =
+             Credentials.finish_account_onboard(:openai, id, lease, config, server)
+
+    assert_receive {:promoted, ^destination}
+    assert_receive {:capacity_changed, ^id, :signed_in}
 
     assert {:ok, staging, lease} = Credentials.begin_account_onboard(:openai, account, server)
     File.write!(Path.join(staging, "auth.json"), "different synthetic credential")
@@ -261,6 +287,7 @@ defmodule Tightbeam.CredentialsTest do
              Credentials.finish_account_onboard(:openai, id, lease, config, server)
 
     refute_receive {:promoted, _}
+    refute_received {:capacity_changed, _, _}
     refute AccountWriter.replacing?(db, key)
     assert File.read!(destination) == "re-signed synthetic credential"
 
@@ -271,10 +298,12 @@ defmodule Tightbeam.CredentialsTest do
     File.write!(shared, "synthetic shared")
 
     assert {:ok, :ok} = Credentials.remove_account(config, id, false)
+    assert_receive {:capacity_changed, ^id, :removed}
     assert File.read!(destination) == "re-signed synthetic credential"
 
     assert {:ok, :ok} = Credentials.remove_account(config, id, true)
     assert_receive {:deleted, ^destination}
+    assert_receive {:capacity_changed, ^id, :removed}
     refute File.exists?(destination)
     assert File.read!(shared) == "synthetic shared"
   end

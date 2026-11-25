@@ -81,7 +81,9 @@ defmodule Tightbeam.Credentials do
 
   @doc false
   def remove_account(config, id, delete) when delete in [nil, false] do
-    Tightbeam.ProviderAccounts.remove(Map.get(config, :db, Tightbeam.DB), id)
+    result = Tightbeam.ProviderAccounts.remove(Map.get(config, :db, Tightbeam.DB), id)
+    if result == {:ok, :ok}, do: notify_account_capacity(config, id, :removed)
+    result
   end
 
   def remove_account(config, id, true) do
@@ -103,9 +105,12 @@ defmodule Tightbeam.Credentials do
              path = credential_path(target.host_config.base_dir, host, provider, slot)
              ["/bin/rm", "-f", "--", path]
            end) do
-        {:ok, {_output, 0}} -> {:ok, :ok}
-        {:ok, {_output, _status}} -> {:error, :credential_removal_failed}
-        {:error, _} = error -> error
+        {:ok, {_output, status}} ->
+          notify_account_capacity(config, id, :removed)
+          if status == 0, do: {:ok, :ok}, else: {:error, :credential_removal_failed}
+
+        {:error, _} = error ->
+          error
       end
     else
       {:ok, {:error, reason}} -> {:error, reason}
@@ -1973,8 +1978,24 @@ defmodule Tightbeam.Credentials do
         argv =
           [helper, "account-promote", provider_name, source, destination, digest] ++ kind_args
 
+        event =
+          if kind == :subscription and is_binary(account["identityKey"]) and
+               account["identityKey"] == staged["identityKey"],
+             do: :resigned_same_identity,
+             else: :signed_in
+
         account = Map.put(account, "kind", to_string(kind))
-        replace_account_credential(config, state, provider, account, identity, target, home, argv)
+
+        replace_account_credential(
+          config,
+          state,
+          provider,
+          account,
+          identity,
+          target,
+          home,
+          {argv, event}
+        )
       else
         {:error, _reason} = error -> error
         _ -> {:error, :staged_credential_identity_unavailable}
@@ -1987,7 +2008,16 @@ defmodule Tightbeam.Credentials do
 
   defp staged_login_identity(_db, _account, staged, :api_key), do: {:ok, staged}
 
-  defp replace_account_credential(config, state, provider, account, identity, target, home, argv) do
+  defp replace_account_credential(
+         config,
+         state,
+         provider,
+         account,
+         identity,
+         target,
+         home,
+         {argv, event}
+       ) do
     alias Tightbeam.{AccountWriter, AdapterCoordinator, ProviderAccounts}
 
     db = state.provider_accounts_db
@@ -2018,9 +2048,15 @@ defmodule Tightbeam.Credentials do
       else
         case AccountWriter.settle(db, key, lease) do
           {:ok, true} ->
-            if provider == :anthropic and account["kind"] == "subscription" and
-                 match?({:ok, _}, result) do
-              Tightbeam.Harness.Claude.warm_account_home(config, account, target)
+            if match?({:ok, _}, result) do
+              warm =
+                if provider == :anthropic and account["kind"] == "subscription" do
+                  Tightbeam.Harness.Claude.warm_account_home(config, account, target)
+                else
+                  {:ok, :no_warm_required}
+                end
+
+              if match?({:ok, _}, warm), do: notify_account_capacity(config, account["id"], event)
             end
 
             result
@@ -2029,6 +2065,20 @@ defmodule Tightbeam.Credentials do
             {:error, :unconfirmed_writer_settlement}
         end
       end
+    end
+  end
+
+  defp notify_account_capacity(config, account_id, event) do
+    hook = Map.get(config, :capacity_account_changed, &account_capacity_changed/2)
+    hook.(account_id, event)
+    :ok
+  end
+
+  defp account_capacity_changed(account_id, event) do
+    service = Tightbeam.Capacity.Service
+
+    if Code.ensure_loaded?(service) and function_exported?(service, :account_changed, 2) do
+      apply(service, :account_changed, [account_id, event])
     end
   end
 
