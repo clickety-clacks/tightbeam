@@ -26,7 +26,8 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
   """
   @unchecked_accounts @requested_accounts <>
                         """
-                          AND account.enabled=1 AND account.loginState='signed_in' AND account.kind='subscription'
+                        AND account.enabled=1 AND account.loginState='signed_in'
+                        AND (account.kind='subscription' OR (account.kind='api_key' AND account.slot='shared'))
                           AND NOT EXISTS (
                             SELECT 1 FROM harness_health_recovery_checks check_row
                             WHERE check_row.holdId=schedule.holdId AND check_row.cycleId=schedule.cycleId
@@ -456,7 +457,8 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
       WHERE holdId=?1 AND status='pending' AND EXISTS (
         SELECT 1 FROM account_recovery_due due JOIN provider_accounts account ON account.id=due.accountId
         WHERE account.harness=?3 AND account.host=?4 AND account.enabled=1
-          AND account.loginState='signed_in' AND account.kind='subscription'
+          AND account.loginState='signed_in'
+          AND (account.kind='subscription' OR (account.kind='api_key' AND account.slot='shared'))
       )
       """,
       [hold["id"], now, hold["harness"], hold["host"]]

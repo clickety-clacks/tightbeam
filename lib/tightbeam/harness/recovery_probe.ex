@@ -155,8 +155,9 @@ defmodule Tightbeam.Harness.RecoveryProbe do
         "rowVersion" => version,
         "enabled" => true,
         "loginState" => "signed_in",
-        "kind" => "subscription"
-      } = account ->
+        "kind" => kind
+      } = account
+      when kind == "subscription" or (kind == "api_key" and slot == "shared") ->
         with %{
                "host" => ^host,
                "harness" => ^harness,
@@ -165,7 +166,7 @@ defmodule Tightbeam.Harness.RecoveryProbe do
              } <- route,
              {:ok, %{home: home}} <- Credentials.account_target(config, account) do
           context = Map.put(host_config, :recovery_account, {config, account})
-          {:ok, context, home, :subscription}
+          {:ok, context, home, if(kind == "api_key", do: :api_key, else: :subscription)}
         end
 
       _ ->

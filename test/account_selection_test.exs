@@ -295,6 +295,84 @@ defmodule Tightbeam.AccountSelectionTest do
     assert_no_fence(db)
   end
 
+  test "a shared API key replacement requests its own fenced probe without joining rotation", %{
+    db: db
+  } do
+    assert {:ok, :ok} =
+             ProviderAccounts.record_existing_shared(
+               db,
+               "fixture-host",
+               :openai,
+               :codex,
+               :subscription,
+               "signed_in",
+               "ok",
+               1
+             )
+
+    first = ProviderAccounts.shared_id(db, "codex", "fixture-host")
+    alternate = account(db, "Alternate")
+    enqueue_turn(db, "api-recovery")
+    :ok = Org.put_setting(db, AccountSelection.setting_key("codex"), "on")
+    at = System.system_time(:millisecond)
+
+    assert {:ok, :ok} =
+             DB.transaction(db, fn txn ->
+               AccountSelection.record_exhaustion_in_txn(
+                 txn,
+                 first,
+                 at - 1,
+                 "authoritative-provider",
+                 nil,
+                 nil
+               )
+             end)
+
+    park = {:codex, "shared", "fixture-host"}
+    assert {:ok, :no_launch} = Tightbeam.HarnessProcess.begin_park(db, park)
+
+    assert {:ok, :ok} =
+             ProviderAccounts.mark_signed_in(
+               db,
+               first,
+               %{"identityReason" => "not_exposed_by_provider"},
+               :api_key
+             )
+
+    assert {:ok, [check]} =
+             DB.transaction(
+               db,
+               &FenceProbe.claim_due_in_txn(&1, System.system_time(:millisecond))
+             )
+
+    assert %{"accountId" => ^first, "sharedAccount" => "shared"} = check.route
+
+    assert {:ok, :released} =
+             DB.transaction(
+               db,
+               &FenceProbe.finish_in_txn(&1, check, :succeeded, System.system_time(:millisecond))
+             )
+
+    refute Tightbeam.HarnessProcess.parked?(db, park)
+    assert [%{"clearedAt" => nil}] = ProviderAccounts.limits(db, first)
+    assert choose(db, nil, System.system_time(:millisecond)) == alternate
+
+    assert {:ok, :legacy} =
+             DB.transaction(
+               db,
+               &AccountSelection.exhausted_in_txn(
+                 &1,
+                 "codex",
+                 "fixture-host",
+                 first,
+                 at,
+                 "authoritative-provider",
+                 1,
+                 nil
+               )
+             )
+  end
+
   test "a success clears only its own account's limit and only if claimed after proof", %{db: db} do
     first = account(db, "First")
     second = account(db, "Second")

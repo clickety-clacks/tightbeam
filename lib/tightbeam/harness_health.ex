@@ -1113,7 +1113,8 @@ defmodule Tightbeam.HarnessHealth do
 
     account_auth? =
       Keyword.get(opts, :provider_accounts_enabled, false) and is_binary(turn[:account_id]) and
-        (typed_auth? or failure_class == "auth-dead")
+        (typed_auth? or failure_class == "auth-dead") and
+        Tightbeam.AccountSelection.subscription_in_txn?(txn, turn.account_id)
 
     cond do
       account_auth? and typed_auth? and failed_stage in [:checkout, :session] and

@@ -19,7 +19,8 @@ defmodule Tightbeam.HarnessHealth.FenceProbe do
   JOIN harness_park_fences fence ON fence.adapterKey=account.harness || ':shared@' || account.host
   JOIN account_route_parks park ON park.adapterKey=fence.adapterKey
   LEFT JOIN account_serving serving ON serving.harness=account.harness AND serving.host=account.host
-  WHERE account.enabled=1 AND account.loginState='signed_in' AND account.kind='subscription'
+  WHERE account.enabled=1 AND account.loginState='signed_in'
+    AND (account.kind='subscription' OR (account.kind='api_key' AND account.slot='shared'))
     AND NOT EXISTS (SELECT 1 FROM account_fence_probe_runs run WHERE run.accountId=account.id)
     AND NOT EXISTS (
       SELECT 1 FROM harness_health_incidents incident

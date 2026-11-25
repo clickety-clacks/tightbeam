@@ -7837,8 +7837,9 @@ defmodule Tightbeam.Gateway do
        ) do
     db = gateway_db(config)
 
-    if result[:credential_kind] != "subscription" or
-         not managed_shared_subscription?(config, db, provider, machine) do
+    {:ok, kind} = onboarding_kind(result[:credential_kind])
+
+    if not managed_shared_login?(config, db, provider, machine, to_string(kind)) do
       recheck_legacy_rate_limit(db, provider, machine)
     end
 
@@ -7847,11 +7848,11 @@ defmodule Tightbeam.Gateway do
 
   defp recheck_rate_limit_after_onboard(result, _config, _provider, _machine), do: result
 
-  defp managed_shared_subscription?(config, db, provider, machine)
+  defp managed_shared_login?(config, db, provider, machine, kind)
        when provider in [:openai, :anthropic] do
     Map.get(config, :provider_accounts_enabled, false) and
       match?(
-        %{"kind" => "subscription", "loginState" => "signed_in"},
+        %{"kind" => ^kind, "loginState" => "signed_in"},
         Tightbeam.ProviderAccounts.for_slot(
           db,
           machine,
@@ -7861,7 +7862,7 @@ defmodule Tightbeam.Gateway do
       )
   end
 
-  defp managed_shared_subscription?(_config, _db, _provider, _machine), do: false
+  defp managed_shared_login?(_config, _db, _provider, _machine, _kind), do: false
 
   defp recheck_legacy_rate_limit(db, provider, machine) do
     case Tightbeam.HarnessHealth.RecoverySchedule.credential_changed(db, provider, machine) do

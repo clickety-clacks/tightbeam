@@ -466,13 +466,19 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
         LEFT JOIN account_serving serving
           ON serving.harness=account.harness AND serving.host=account.host
         WHERE account.harness=?1 AND account.host=?2 AND account.enabled=1
-          AND account.loginState='signed_in' AND account.kind='subscription'
+          AND account.loginState='signed_in'
+          AND (account.kind='subscription' OR (
+            account.kind='api_key' AND account.slot='shared' AND due.accountId IS NOT NULL
+          ))
           AND (?3=1 OR due.accountId IS NOT NULL OR (
             (?4=1 OR account.id=serving.accountId) AND NOT EXISTS (
               SELECT 1 FROM account_recovery_due requested
               JOIN provider_accounts candidate ON candidate.id=requested.accountId
               WHERE candidate.harness=?1 AND candidate.host=?2 AND candidate.enabled=1
-                AND candidate.loginState='signed_in' AND candidate.kind='subscription'
+                AND candidate.loginState='signed_in'
+                AND (candidate.kind='subscription' OR (
+                  candidate.kind='api_key' AND candidate.slot='shared'
+                ))
             )
           ))
         ORDER BY account.signedInAt,account.id
@@ -530,7 +536,8 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
                AND account.harness=?3 AND account.host=?4 AND account.slot=check_row.sharedAccount
                AND account.rowVersion=json_extract(check_row.routeJson,'$.accountVersion')
                AND COALESCE(serving.revision,0)=json_extract(check_row.routeJson,'$.servingRevision')
-               AND account.enabled=1 AND account.loginState='signed_in' AND account.kind='subscription'
+               AND account.enabled=1 AND account.loginState='signed_in'
+               AND (account.kind='subscription' OR (account.kind='api_key' AND account.slot='shared'))
                AND NOT EXISTS (
                  SELECT 1 FROM account_limits standing
                  WHERE standing.accountId=account.id AND standing.scope='account'

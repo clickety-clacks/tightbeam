@@ -39,6 +39,12 @@ defmodule Tightbeam.AccountSelection do
   def setting_key(harness), do: "account-switching:" <> harness
   def automatic_switching_harnesses, do: @automatic_switching_harnesses
 
+  def subscription_in_txn?(txn, id) do
+    Txn.q(txn, "SELECT 1 FROM provider_accounts WHERE id=?1 AND kind='subscription'", [id]) == [
+      [1]
+    ]
+  end
+
   def switching_enabled_in_txn?(txn, harness) do
     harness in @automatic_switching_harnesses and
       Txn.q(txn, "SELECT value FROM org_settings WHERE key = ?1", [setting_key(harness)]) == [
@@ -83,7 +89,7 @@ defmodule Tightbeam.AccountSelection do
   end
 
   def exhausted_in_txn(txn, harness, host, account_id, observed_at, evidence, turn_seq, reset_at) do
-    if switching_enabled_in_txn?(txn, harness) do
+    if switching_enabled_in_txn?(txn, harness) and subscription_in_txn?(txn, account_id) do
       :ok = record_exhaustion_in_txn(txn, account_id, observed_at, evidence, turn_seq, reset_at)
 
       case Txn.q(
@@ -535,7 +541,7 @@ defmodule Tightbeam.AccountSelection do
            FROM provider_accounts account
            JOIN harness_park_fences fence ON fence.adapterKey=account.harness || ':shared@' || account.host
            WHERE account.id=?1 AND account.enabled=1 AND account.loginState='signed_in'
-             AND account.kind='subscription'
+             AND (account.kind='subscription' OR (account.kind='api_key' AND account.slot='shared'))
            """,
            [id]
          ) do
@@ -582,7 +588,8 @@ defmodule Tightbeam.AccountSelection do
       """
       SELECT 1 FROM account_recovery_due due JOIN provider_accounts account ON account.id=due.accountId
       WHERE account.harness=?1 AND account.host=?2 AND account.enabled=1
-        AND account.loginState='signed_in' AND account.kind='subscription'
+        AND account.loginState='signed_in'
+        AND (account.kind='subscription' OR (account.kind='api_key' AND account.slot='shared'))
       LIMIT 1
       """,
       [harness, host]
@@ -595,6 +602,7 @@ defmodule Tightbeam.AccountSelection do
       """
       UPDATE account_limits SET clearedAt=?2,clearCause='probe_succeeded'
       WHERE accountId=?1 AND scope='account' AND clearedAt IS NULL
+        AND EXISTS (SELECT 1 FROM provider_accounts WHERE id=?1 AND kind='subscription')
       """,
       [account_id, now]
     )
@@ -642,6 +650,7 @@ defmodule Tightbeam.AccountSelection do
       WHERE standing.scope='account' AND standing.clearedAt IS NULL
         AND EXISTS (
           SELECT 1 FROM turns delivered
+          JOIN provider_accounts account ON account.id=delivered.accountId AND account.kind='subscription'
           WHERE delivered.seq=?1 AND delivered.status='delivered'
             AND delivered.accountId=standing.accountId AND delivered.startedAt>standing.observedAt
         )
