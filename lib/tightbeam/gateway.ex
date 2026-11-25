@@ -5801,6 +5801,7 @@ defmodule Tightbeam.Gateway do
             # The lock keeps a concurrent session's pin from clobbering ours in
             # the window before the adapter reads the file.
             pin_home_to_session_model(config, session, harness, slot)
+            residency = running_model_residency(account_id)
 
             with {:ok, sid} <-
                    new_harness_session(
@@ -5811,7 +5812,7 @@ defmodule Tightbeam.Gateway do
                      mcp_servers,
                      snapshot.guidance
                    ) do
-              Org.append_pointer(db, session.session_key, sid, "created")
+              Org.append_pointer(db, session.session_key, sid, "created", residency)
               stamp_session_identity(db, session.session_key, snapshot)
               {:ok, sid}
             end
@@ -5822,9 +5823,17 @@ defmodule Tightbeam.Gateway do
           # generations reset across boots and can spuriously match.
           case account_residency(adapter, pointer.harness_session_id, changed_account?) do
             true ->
-              case push_known_model_for_turn(adapter, pointer.harness_session_id, session.model) do
-                :ok -> {:ok, pointer.harness_session_id}
-                {:error, _reason} = error -> error
+              sid = pointer.harness_session_id
+
+              with :ok <- push_known_model_for_turn(adapter, sid, session.model),
+                   :ok <-
+                     Tightbeam.ProviderAccounts.record_pointer_account(
+                       db,
+                       session.session_key,
+                       sid,
+                       account_id
+                     ) do
+                {:ok, sid}
               end
 
             false ->
@@ -5845,6 +5854,8 @@ defmodule Tightbeam.Gateway do
                   Tightbeam.AdapterCoordinator,
                   session.host,
                   fn ->
+                    residency = running_model_residency(account_id)
+
                     loaded =
                       Adapter.load_session_for_turn(
                         adapter,
@@ -5863,7 +5874,8 @@ defmodule Tightbeam.Gateway do
                           db,
                           session.session_key,
                           pointer.harness_session_id,
-                          "loaded"
+                          "loaded",
+                          residency
                         )
 
                         stamp_session_identity(db, session.session_key, snapshot)
@@ -5909,7 +5921,7 @@ defmodule Tightbeam.Gateway do
                                  mcp_servers,
                                  snapshot.guidance
                                ) do
-                          Org.append_pointer(db, session.session_key, sid, "fallback")
+                          Org.append_pointer(db, session.session_key, sid, "fallback", residency)
                           stamp_session_identity(db, session.session_key, snapshot)
 
                           append_session_restart_marker(
@@ -5935,21 +5947,18 @@ defmodule Tightbeam.Gateway do
 
     case enrich_adapter_unavailable(config, result, key, generation) do
       {:ok, sid} ->
-        with :ok <-
-               Tightbeam.ProviderAccounts.record_pointer_account(
-                 db,
-                 session.session_key,
-                 sid,
-                 account_id
-               ) do
-          if is_integer(turn_seq), do: :ok = Ledger.stamp_adapter(db, turn_seq, generation)
-          {:ok, sid}
-        end
+        if is_integer(turn_seq), do: :ok = Ledger.stamp_adapter(db, turn_seq, generation)
+        {:ok, sid}
 
       error ->
         error
     end
   end
+
+  defp running_model_residency(nil), do: nil
+
+  defp running_model_residency(account_id),
+    do: {account_id, Tightbeam.RunningModel.observation_stamp()}
 
   # Re-pin the shared {harness, host} home to the session's resolved model so the
   # harness adapter offers and accepts it at the next session/new or session/load

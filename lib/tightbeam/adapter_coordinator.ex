@@ -697,10 +697,10 @@ defmodule Tightbeam.AdapterCoordinator do
   # adapter instance this entry currently holds is believed; a report from a
   # replaced or dead generation is dropped here, in the same mailbox that
   # handles its death, so reports and clears reach the writer in order.
-  def handle_cast({:running_model, key, generation, pid, sid, report}, state) do
+  def handle_cast({:running_model, key, generation, pid, sid, report, observed_at}, state) do
     case state.adapters[key] do
       %{pid: ^pid, generation: ^generation} ->
-        Tightbeam.RunningModel.report(state.running_model, key, generation, sid, report)
+        Tightbeam.RunningModel.report(state.running_model, key, generation, sid, report, observed_at)
 
       _ ->
         :ok
@@ -1696,7 +1696,8 @@ defmodule Tightbeam.AdapterCoordinator do
       opts
       |> Keyword.put(:connection_generation, generation)
       |> Keyword.put(:on_running_model, fn sid, report ->
-        GenServer.cast(coordinator, {:running_model, key, generation, self(), sid, report})
+        observed_at = Tightbeam.RunningModel.observation_stamp()
+        GenServer.cast(coordinator, {:running_model, key, generation, self(), sid, report, observed_at})
       end)
       |> Keyword.put(:on_ready, fn ->
         send(coordinator, {:adapter_ready, key, self(), generation, token})

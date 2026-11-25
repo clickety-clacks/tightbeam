@@ -186,9 +186,44 @@ defmodule Tightbeam.ProviderAccounts do
     DB.execute(db, """
     CREATE TABLE IF NOT EXISTS account_pointer_residency (
       pointerId INTEGER PRIMARY KEY REFERENCES harness_pointers (id) ON DELETE CASCADE,
-      accountId TEXT NOT NULL REFERENCES provider_accounts (id)
+      accountId TEXT NOT NULL REFERENCES provider_accounts (id),
+      reportAfter INTEGER
     )
     """)
+  end
+
+  @doc false
+  def pointer_model_scope_in_txn(_txn, nil), do: {"shared", nil}
+
+  def pointer_model_scope_in_txn(txn, %{id: pointer_id}) do
+    case Txn.q(
+           txn,
+           """
+           SELECT accounts.slot, resident.reportAfter FROM account_pointer_residency AS resident
+           JOIN provider_accounts AS accounts ON accounts.id = resident.accountId
+           WHERE resident.pointerId = ?1
+           """,
+           [pointer_id]
+         ) do
+      [[slot, report_after]] -> {slot, report_after}
+      [] -> {"shared", nil}
+    end
+  end
+
+  @doc false
+  def bind_pointer_in_txn(txn, pointer_id, {account_id, report_after}) do
+    Txn.q(
+      txn,
+      """
+      INSERT INTO account_pointer_residency (pointerId, accountId, reportAfter)
+      VALUES (?1, ?2, ?3)
+      ON CONFLICT(pointerId) DO UPDATE SET accountId=excluded.accountId
+      WHERE account_pointer_residency.accountId=excluded.accountId
+      """,
+      [pointer_id, account_id, report_after]
+    )
+
+    if Txn.changes(txn) == 1, do: :ok, else: {:error, :account_pointer_changed}
   end
 
   @doc false
@@ -214,16 +249,7 @@ defmodule Tightbeam.ProviderAccounts do
     case DB.transaction(db, fn txn ->
            case Tightbeam.Org.current_pointer_snapshot_in_txn(txn, session_key) do
              %{id: pointer_id, harness_session_id: ^harness_session_id} ->
-               Txn.q(
-                 txn,
-                 """
-                 INSERT INTO account_pointer_residency (pointerId, accountId) VALUES (?1, ?2)
-                 ON CONFLICT(pointerId) DO UPDATE SET accountId=excluded.accountId
-                 """,
-                 [pointer_id, account_id]
-               )
-
-               :ok
+               bind_pointer_in_txn(txn, pointer_id, {account_id, nil})
 
              _ ->
                {:error, :account_pointer_changed}
