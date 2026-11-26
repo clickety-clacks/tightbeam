@@ -132,6 +132,13 @@ if config_env() != :test do
     config :tightbeam, :wake_tick_ms, String.to_integer(value)
   end
 
+  case System.get_env("TIGHTBEAM_WORK_ITEM_INDICATORS_ENABLED") do
+    nil -> :ok
+    "true" -> config :tightbeam, :work_item_indicators_enabled, true
+    "false" -> config :tightbeam, :work_item_indicators_enabled, false
+    _ -> raise ArgumentError, "TIGHTBEAM_WORK_ITEM_INDICATORS_ENABLED must be true or false"
+  end
+
   case System.get_env("TIGHTBEAM_WAIT_LINKS_ENABLED") do
     nil -> :ok
     "false" -> :ok
