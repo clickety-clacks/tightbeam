@@ -8322,7 +8322,9 @@ defmodule Tightbeam.Wakes do
     holder_prod_at =
       if Map.get(state, :holder_prod, false) do
         DB.background_pass(
-          fn -> transaction!(state.db, &Tightbeam.HolderProd.next_deadline_in_txn(&1, now())) end,
+          fn ->
+            DB.read_transaction!(state.db, &Tightbeam.HolderProd.next_deadline_in_txn(&1, now()))
+          end,
           now() + 1_000
         )
       end

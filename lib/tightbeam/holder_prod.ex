@@ -9,6 +9,34 @@ defmodule Tightbeam.HolderProd do
   @default_hourly_cap 16
   @marker "assignment-holder-prod-v1:"
 
+  @wake_time "MAX(createdAt, COALESCE(firedAt,0), COALESCE(canceledAt,0))"
+  @work_item_only_wait """
+  (waitMode IS 'dependency' AND assignmentId IS NULL
+    AND work_item_id IS NOT NULL AND obligationRef IS work_item_id)
+  """
+  @pending_prompt "state='pending' AND consumer='prompt' AND digest=0"
+  @quiet_wake """
+  state IN ('fired','canceled') AND consumer='prompt' AND digest=0
+    AND NOT #{@work_item_only_wait}
+    AND NOT (origin='process:tightbeam'
+      AND COALESCE(substr(obligationRef,1,#{byte_size(@marker)})='#{@marker}',0))
+    AND (creatorSessionKey=sessionKey OR (assignmentId IS NOT NULL AND (
+      deliveredTurnSeq IS NOT NULL OR firedAt IS NOT NULL OR
+      (canceledAt>=dueAt AND waitMode IS NULL AND conditionKind IS NULL)
+    )))
+  """
+
+  @ordinary_turn """
+  (NOT EXISTS (
+    SELECT 1 FROM wakes p WHERE p.deliveredTurnSeq=t.seq AND p.digest=0
+      AND p.origin='process:tightbeam' AND substr(p.obligationRef,1,length(?2))=?2
+  ) OR EXISTS (
+    SELECT 1 FROM wakes w WHERE w.deliveredTurnSeq=t.seq AND w.digest=0
+      AND NOT (w.origin='process:tightbeam'
+        AND COALESCE(substr(w.obligationRef,1,length(?2))=?2,0))
+  ))
+  """
+
   # Custody is distinct from assignment creation and reopening. Remember the
   # current term even if custody later returns to a previous holder.
   def ensure_schema(db) do
@@ -19,8 +47,15 @@ defmodule Tightbeam.HolderProd do
           assignmentId TEXT PRIMARY KEY REFERENCES assignments(id),
           changedAt INTEGER NOT NULL
         );
+        CREATE INDEX IF NOT EXISTS holder_prod_open_assignments
+          ON assignments(state) WHERE state='open';
+        CREATE INDEX IF NOT EXISTS holder_prod_settled_block
+          ON assignment_cannot_proceed(assignmentId, settledAt DESC) WHERE settledAt IS NOT NULL;
         CREATE INDEX IF NOT EXISTS holder_prod_turn_end
           ON turns(sessionKey, endedAt DESC) WHERE endedAt IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS holder_prod_legacy_turn_end
+          ON turns(assignmentId, sessionKey, endedAt DESC)
+          WHERE startedAt IS NULL AND endedAt IS NOT NULL;
         CREATE TABLE IF NOT EXISTS assignment_holder_prod_attempts (
           id INTEGER PRIMARY KEY,
           episodeId TEXT NOT NULL,
@@ -37,6 +72,13 @@ defmodule Tightbeam.HolderProd do
         CREATE INDEX IF NOT EXISTS holder_prod_wake_delivery
           ON wakes(firedAt) WHERE deliveredTurnSeq IS NOT NULL
             AND origin='process:tightbeam' AND substr(obligationRef,1,#{byte_size(@marker)})='#{@marker}';
+        CREATE INDEX IF NOT EXISTS holder_prod_own_wake
+          ON wakes(assignmentId, creatorSessionKey, createdAt DESC, wakeId)
+          WHERE assignmentId IS NOT NULL AND creatorSessionKey IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS holder_prod_quiet_wake
+          ON wakes(sessionKey, assignmentId, #{@wake_time} DESC) WHERE #{@quiet_wake};
+        CREATE INDEX IF NOT EXISTS holder_prod_pending_wake
+          ON wakes(sessionKey, assignmentId) WHERE #{@pending_prompt};
         """)
       end)
 
@@ -120,8 +162,13 @@ defmodule Tightbeam.HolderProd do
   # Ordinary holder activity and the end of a real path start the quiet
   # interval. A turn carrying only holder prods cannot rearm any quiet
   # assignment. Mixed batches still count as ordinary holder activity.
+  # An ordered seek gives the exact latest timestamp even for an old custody
+  # term. Unassigned wakes and ordinary started turns belong to the holder.
+  # Linked wakes and legacy turns without a start affect only their assignment.
+  # Pending wake summaries can ignore the current prod while still detecting
+  # any other qualifying wake.
   @candidates """
-  WITH own_starts AS MATERIALIZED (
+  WITH assignment_starts AS MATERIALIZED (
     SELECT a.id, a.holderKey, a.workItemId, s.ownerUserId, s.harness, s.host,
            MAX(a.openedAt, COALESCE(c.changedAt, 0)) AS custodySince,
            MAX(a.openedAt, COALESCE(c.changedAt, 0),
@@ -131,51 +178,63 @@ defmodule Tightbeam.HolderProd do
              COALESCE((SELECT MAX(p.createdAt) FROM artifacts p
                        WHERE p.producedByAssignmentId=a.id AND p.createdBySession=a.holderKey), 0),
              COALESCE((SELECT MAX(p.raisedAt) FROM decision_requests p
-                       WHERE p.assignmentId=a.id AND p.raiserSessionKey=a.holderKey), 0),
-             COALESCE((SELECT MAX(w.createdAt) FROM wakes w
-                       WHERE w.assignmentId=a.id AND w.creatorSessionKey=a.holderKey
-                         AND NOT EXISTS(SELECT 1 FROM wake_activity_exclusions x WHERE x.wakeId=w.wakeId)), 0)
-           ) AS ownSince
+                       WHERE p.assignmentId=a.id AND p.raiserSessionKey=a.holderKey), 0)
+           ) AS activitySince
     FROM assignments a
     JOIN sessions s ON s.sessionKey=a.holderKey AND s.state='active'
     LEFT JOIN assignment_holder_prod_custody c ON c.assignmentId=a.id
     WHERE a.state='open' /* assignment_filter */
+  ), own_starts AS MATERIALIZED (
+    SELECT a.*,
+           COALESCE((SELECT w.createdAt FROM wakes w INDEXED BY holder_prod_own_wake
+                     WHERE w.assignmentId=a.id AND w.creatorSessionKey=a.holderKey
+                       AND w.createdAt>a.activitySince
+                       AND NOT EXISTS(SELECT 1 FROM wake_activity_exclusions x WHERE x.wakeId=w.wakeId)
+                     ORDER BY w.createdAt DESC LIMIT 1), a.activitySince) AS ownSince
+    FROM assignment_starts a
+  ), holders AS MATERIALIZED (
+    SELECT holderKey, MIN(ownSince) AS activitySince FROM own_starts GROUP BY holderKey
+  ), holder_wakes AS MATERIALIZED (
+    SELECT h.holderKey,
+           (SELECT #{@wake_time} FROM wakes INDEXED BY holder_prod_quiet_wake
+            WHERE sessionKey=h.holderKey AND assignmentId IS NULL AND #{@quiet_wake}
+              AND #{@wake_time}>h.activitySince
+            ORDER BY #{@wake_time} DESC LIMIT 1) AS wakeSince,
+           (SELECT t.endedAt FROM turns t
+            WHERE t.sessionKey=h.holderKey AND t.startedAt IS NOT NULL
+              AND t.endedAt>h.activitySince AND #{@ordinary_turn}
+            ORDER BY t.endedAt DESC LIMIT 1) AS turnSince
+    FROM holders h
+  ), pending_wakes AS MATERIALIZED (
+    SELECT w.sessionKey, w.assignmentId, COUNT(*) AS count, MIN(w.wakeId) AS wakeId
+    FROM holders h CROSS JOIN wakes w INDEXED BY holder_prod_pending_wake
+    WHERE w.sessionKey=h.holderKey AND #{@pending_prompt}
+      AND NOT #{@work_item_only_wait}
+      AND (w.creatorSessionKey=h.holderKey OR
+           (w.assignmentId IS NOT NULL AND
+             (w.firedAt IS NOT NULL OR w.recognitionAt IS NOT NULL OR
+              (w.waitMode IS NULL AND w.conditionKind IS NULL AND w.dueAt<=?3))))
+    GROUP BY w.sessionKey, w.assignmentId
   ), quiet_starts AS MATERIALIZED (
     SELECT a.*,
            MAX(a.ownSince,
              COALESCE((SELECT MAX(cp.settledAt) FROM assignment_cannot_proceed cp
                        JOIN attests p ON p.id=cp.attestId
-                       WHERE cp.assignmentId=a.id AND p.bySession=a.holderKey), 0),
+                       WHERE cp.assignmentId=a.id AND cp.settledAt IS NOT NULL
+                         AND p.bySession=a.holderKey), 0),
+             COALESCE(h.turnSince, 0),
              COALESCE((SELECT t.endedAt FROM turns t
-                       WHERE t.sessionKey=a.holderKey AND t.endedAt IS NOT NULL
-                         AND (t.startedAt IS NOT NULL OR t.assignmentId=a.id)
-                         AND (
-                           NOT EXISTS (
-                             SELECT 1 FROM wakes p WHERE p.deliveredTurnSeq=t.seq AND p.digest=0
-                               AND p.origin='process:tightbeam' AND substr(p.obligationRef,1,length(?2))=?2
-                           ) OR EXISTS (
-                             SELECT 1 FROM wakes w WHERE w.deliveredTurnSeq=t.seq AND w.digest=0
-                               AND NOT (w.origin='process:tightbeam'
-                                 AND COALESCE(substr(w.obligationRef,1,length(?2))=?2,0))
-                           )
-                         )
+                       WHERE t.assignmentId=a.id AND t.sessionKey=a.holderKey
+                         AND t.startedAt IS NULL AND t.endedAt>a.ownSince AND #{@ordinary_turn}
                        ORDER BY t.endedAt DESC LIMIT 1), 0),
-             COALESCE((SELECT MAX(MAX(w.createdAt, COALESCE(w.firedAt,0), COALESCE(w.canceledAt,0)))
-                       FROM wakes w WHERE w.sessionKey=a.holderKey
-                         AND w.state IN ('fired','canceled')
-                         AND w.consumer='prompt' AND w.digest=0
-                         AND NOT (w.origin='process:tightbeam'
-                           AND COALESCE(substr(w.obligationRef,1,length(?2))=?2,0))
-                         AND (
-                           (w.creatorSessionKey=a.holderKey AND (w.assignmentId=a.id OR w.assignmentId IS NULL))
-                           OR
-                           (w.assignmentId=a.id AND (
-                             w.deliveredTurnSeq IS NOT NULL OR w.firedAt IS NOT NULL OR
-                             (w.canceledAt>=w.dueAt AND w.waitMode IS NULL AND w.conditionKind IS NULL)
-                           ))
-                         )), 0)
+             COALESCE(h.wakeSince, 0),
+             COALESCE((SELECT #{@wake_time} FROM wakes INDEXED BY holder_prod_quiet_wake
+                       WHERE sessionKey=a.holderKey AND assignmentId=a.id AND #{@quiet_wake}
+                         AND #{@wake_time}>a.ownSince
+                       ORDER BY #{@wake_time} DESC LIMIT 1), 0)
            ) AS quietSince
     FROM own_starts a
+    JOIN holder_wakes h ON h.holderKey=a.holderKey
   ), episodes AS (
     SELECT quiet_starts.*, ?2 || id || ':' || holderKey || ':' || quietSince AS episodeId
     FROM quiet_starts
@@ -185,7 +244,7 @@ defmodule Tightbeam.HolderProd do
          CASE WHEN last.wakeId IS NULL THEN last.admittedAt
               WHEN p.deliveredTurnSeq IS NOT NULL THEN p.firedAt END AS lastSentAt,
          NOT EXISTS (
-           SELECT 1 FROM turns t
+           SELECT 1 FROM turns t INDEXED BY turns_pending
            WHERE t.sessionKey=e.holderKey
              AND t.status IN ('queued','running')
              AND (t.status='running' OR (t.status='queued' AND (
@@ -199,16 +258,9 @@ defmodule Tightbeam.HolderProd do
            SELECT 1 FROM assignment_cannot_proceed cp JOIN attests p ON p.id=cp.attestId
            WHERE cp.assignmentId=e.id AND cp.state='standing' AND p.bySession=e.holderKey
          )
-         AND NOT EXISTS (
-           SELECT 1 FROM wakes w
-           WHERE w.sessionKey=e.holderKey AND w.state='pending' AND w.consumer='prompt' AND w.digest=0
-             AND (w.assignmentId=e.id OR w.assignmentId IS NULL)
-             AND (w.creatorSessionKey=e.holderKey OR
-               (w.assignmentId=e.id
-                 AND (w.firedAt IS NOT NULL OR w.recognitionAt IS NOT NULL OR
-                      (w.waitMode IS NULL AND w.conditionKind IS NULL AND w.dueAt<=?3))))
-             AND (p.wakeId IS NULL OR w.wakeId<>p.wakeId)
-         )
+         AND COALESCE(holder_pending.count, 0)=0
+         AND (assignment_pending.count IS NULL OR
+           (assignment_pending.count=1 AND assignment_pending.wakeId IS p.wakeId))
          AND NOT EXISTS (
            SELECT 1 FROM decision_requests d WHERE d.assignmentId=e.id AND d.status='open'
          )
@@ -230,6 +282,10 @@ defmodule Tightbeam.HolderProd do
            ORDER BY t.endedAt DESC,t.seq DESC LIMIT 1
          ),0)=0 AS possible
   FROM episodes e
+  LEFT JOIN pending_wakes holder_pending
+    ON holder_pending.sessionKey=e.holderKey AND holder_pending.assignmentId IS NULL
+  LEFT JOIN pending_wakes assignment_pending
+    ON assignment_pending.sessionKey=e.holderKey AND assignment_pending.assignmentId=e.id
   LEFT JOIN assignment_holder_prod_attempts last ON last.id=(
     SELECT n.id FROM assignment_holder_prod_attempts n
     LEFT JOIN wakes w ON w.wakeId=n.wakeId
@@ -301,13 +357,14 @@ defmodule Tightbeam.HolderProd do
   defp pending_holders(txn) do
     txn
     |> Txn.q("""
-    SELECT n.holderKey FROM wakes w JOIN assignment_holder_prod_attempts n ON n.wakeId=w.wakeId
+    SELECT n.holderKey FROM wakes w INDEXED BY wakes_due
+    CROSS JOIN assignment_holder_prod_attempts n ON n.wakeId=w.wakeId
     WHERE w.state='pending'
     UNION
-    SELECT n.holderKey FROM turns t
-    JOIN wakes w ON w.deliveredTurnSeq=t.seq
-    JOIN assignment_holder_prod_attempts n ON n.wakeId=w.wakeId
-    WHERE t.status='queued'
+    SELECT n.holderKey FROM turns t INDEXED BY turns_pending
+    CROSS JOIN wakes w INDEXED BY wakes_delivered_turn ON w.deliveredTurnSeq=t.seq
+    CROSS JOIN assignment_holder_prod_attempts n ON n.wakeId=w.wakeId
+    WHERE t.status='queued' AND t.status IN ('queued','running')
     """)
     |> MapSet.new(&hd/1)
   end
@@ -334,8 +391,8 @@ defmodule Tightbeam.HolderProd do
       Txn.q(
         txn,
         """
-        SELECT (SELECT COUNT(*) FROM wakes w
-                JOIN assignment_holder_prod_attempts n ON n.wakeId=w.wakeId
+        SELECT (SELECT COUNT(*) FROM wakes w INDEXED BY wakes_due
+                CROSS JOIN assignment_holder_prod_attempts n ON n.wakeId=w.wakeId
                 WHERE w.state='pending' AND w.deliveredTurnSeq IS NULL),
                COUNT(*), MIN(firedAt)
         FROM wakes WHERE firedAt>?1 AND deliveredTurnSeq IS NOT NULL
