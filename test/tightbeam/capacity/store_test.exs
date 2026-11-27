@@ -7,7 +7,8 @@ defmodule Tightbeam.Capacity.StoreTest do
   @now 1_800_000_000_000
 
   test "latest usage and provider hold survive SQLite reopen", %{test: test} do
-    base = Path.join(System.tmp_dir!(), "#{test}-#{System.unique_integer([:positive])}")
+    tmp = Tightbeam.LiveBaseAdmission.canonical!(System.tmp_dir!())
+    base = Path.join(tmp, "#{test}-#{System.unique_integer([:positive])}")
     File.mkdir_p!(base)
     on_exit(fn -> File.rm_rf!(base) end)
     path = Path.join(base, "state.db")
