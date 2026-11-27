@@ -542,8 +542,23 @@ defmodule Tightbeam.AccountSelectionTest do
     File.mkdir_p!(bin)
     File.mkdir_p!(home)
 
-    selected = JSON.encode!(%{command: [binary], source: "pin"})
-    executable!(Path.join(bin, "node"), "printf '%s' #{Support.shell_quote(selected)}")
+    selected =
+      JSON.encode!(%{
+        command: [binary],
+        executable: binary,
+        source: "override",
+        supported: true,
+        pinned: true
+      })
+    node = Path.join(bin, "node")
+
+    executable!(node, """
+    case "$1" in
+      -p) printf '%s\n' #{Support.shell_quote(node)} ;;
+      -e) printf 'tightbeam-node-ready\n%s' #{Support.shell_quote(selected)} ;;
+      *) exit 64 ;;
+    esac
+    """)
 
     executable!(Path.join(bin, "tightbeam"), """
     [ "$1" = harness-exec ] && [ "$4" = --writer-lock ] &&
