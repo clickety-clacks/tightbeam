@@ -10734,6 +10734,8 @@ defmodule Tightbeam.Gateway do
          provider
        ) do
     context_enabled? = Map.get(config, :harness_switch_context_enabled, false)
+    # The handoff below reads raw history; archived payloads must be restored.
+    :ok = Tightbeam.ColdHistory.require_live_payloads!(db, session.session_key)
     handoff = if context_enabled?, do: nil, else: durable_session_handoff(db, session.session_key)
     deliver_opts = if config[:sh], do: [sh: config.sh], else: []
     destination = %{session | harness: harness, model: model, provider: provider}

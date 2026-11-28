@@ -236,10 +236,27 @@ defmodule Tightbeam.Wire.Router do
   @impl Plug
   def call(conn, opts) do
     Tightbeam.Wire.RequestObservation.call(conn, fn conn ->
-      conn
-      |> Plug.Conn.put_private(:tightbeam_deps, Map.new(opts))
-      |> super(opts)
+      conn = Plug.Conn.put_private(conn, :tightbeam_deps, Map.new(opts))
+
+      try do
+        super(conn, opts)
+      rescue
+        e in Tightbeam.ColdHistory.Unavailable ->
+          archive_unavailable(conn, e)
+
+        e in Plug.Conn.WrapperError ->
+          case e do
+            %{reason: %Tightbeam.ColdHistory.Unavailable{} = u} -> archive_unavailable(e.conn, u)
+            _ -> reraise e, __STACKTRACE__
+          end
+      end
     end)
+  end
+
+  # Archived history that cannot be read now (drive absent, mismatched or slow):
+  # a clear, retryable answer rather than empty history or a server error.
+  defp archive_unavailable(conn, %Tightbeam.ColdHistory.Unavailable{} = e) do
+    error(conn, 503, "history_archive_unavailable", Exception.message(e))
   end
 
   plug(:match)
@@ -4704,6 +4721,7 @@ defmodule Tightbeam.Wire.Router do
   defp error_status("server_error"), do: 500
   defp error_status("assessment-unavailable"), do: 503
   defp error_status("db_overloaded"), do: 503
+  defp error_status("history_archive_unavailable"), do: 503
 
   defp error_status(code)
        when code in [

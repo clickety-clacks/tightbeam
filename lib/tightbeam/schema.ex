@@ -2165,6 +2165,10 @@ defmodule Tightbeam.Schema do
     if Tightbeam.ProviderAccounts.enabled?(),
       do: :ok = Tightbeam.ProviderAccounts.ensure_schema(db)
 
+    # Cold-history reader schema: one stamped step after every predecessor,
+    # so a refusal anywhere above leaves the database untouched.
+    :ok = Tightbeam.ColdHistory.ensure_schema(db)
+
     case DB.finish_schema(db) do
       :ok -> :ok
       {:error, error} -> raise error

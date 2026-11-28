@@ -33,6 +33,13 @@ if config_env() != :test do
     _ -> raise ArgumentError, "TIGHTBEAM_DIAGNOSTIC_EXPIRY must be true or false"
   end
 
+  if value = System.get_env("TIGHTBEAM_COLD_HISTORY_ROOT") do
+    unless Path.type(value) == :absolute,
+      do: raise(ArgumentError, "TIGHTBEAM_COLD_HISTORY_ROOT must be an absolute path")
+
+    config :tightbeam, :cold_history_root, value
+  end
+
   case System.get_env("TIGHTBEAM_SUBTREE_RULES") do
     nil -> :ok
     "true" -> config :tightbeam, :subtree_rules, true

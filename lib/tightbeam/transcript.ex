@@ -47,6 +47,10 @@ defmodule Tightbeam.Transcript do
       {:name, name} -> lookup(db, name, call.principal)
       {:error, error} -> error
     end
+  rescue
+    # Authorization ran first (it reads session rows, not payloads).
+    e in Tightbeam.ColdHistory.Unavailable ->
+      %{code: "history_archive_unavailable", message: Exception.message(e)}
   end
 
   ## Mode and cursor selection — both pairs are mutually exclusive
@@ -262,7 +266,7 @@ defmodule Tightbeam.Transcript do
       DB.query(
         db,
         """
-        SELECT m.id, m.timestamp, m.role, m.sender, m.content, m.attachments,
+        SELECT m.id, m.timestamp, m.role, m.sender, m.content, #{Tightbeam.ColdHistory.members_sql("messages", "m.id")}, m.attachments,
                m.replyToMessageId, t.seq, t.model, t.thinkingLevel, t.modelContext,
                t.harness, t.assignmentId, t.jobRef
         FROM messages AS m
@@ -282,6 +286,7 @@ defmodule Tightbeam.Transcript do
          role,
          sender,
          content,
+         cold_members,
          attachments,
          reply_to_message_id,
          turn_seq,
@@ -297,7 +302,7 @@ defmodule Tightbeam.Transcript do
       at: at,
       role: role,
       sender: sender,
-      content: content,
+      content: Tightbeam.ColdHistory.resolve("messages", id, "content", content, cold_members),
       attachments: JSON.decode!(attachments),
       reply_to_message_id: reply_to_message_id,
       turn_seq: turn_seq,

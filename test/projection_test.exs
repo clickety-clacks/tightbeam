@@ -7,6 +7,7 @@ defmodule Tightbeam.ProjectionTest do
     name = :"db_#{System.unique_integer([:positive])}"
     start_supervised!({DB, path: ":memory:", name: name})
     :ok = Projection.ensure_schema(name)
+    :ok = Tightbeam.ColdHistory.ensure_tables(name)
     :ok = Projection.ensure_submitter_column(name)
     :ok = DB.execute(name, "ALTER TABLE messages ADD COLUMN recordEventIds TEXT")
 
@@ -293,6 +294,8 @@ defmodule Tightbeam.ProjectionTest do
       )
 
     :ok = Projection.ensure_schema(db)
+
+    :ok = Tightbeam.ColdHistory.ensure_tables(db)
 
     {:ok, rows} =
       DB.query(db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'read_states'")
