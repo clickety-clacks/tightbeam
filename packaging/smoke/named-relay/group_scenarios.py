@@ -1,0 +1,192 @@
+"""Verify group behavior through the already running archived gateway."""
+
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import uuid
+
+
+def run(root, tb, relay, relay_env, log, watcher, wait_for, read_rows, recipient):
+    state = root / "relay-state"
+    relay_db = state / "relay.db"
+    gateway_db = root / "base/state.db"
+    agent = Path(os.environ["E2E_REAL_AGENT"])
+    groups_enabled = os.environ["E2E_GROUPS_DISABLED"] == "0"
+
+    def agent_call(arguments, journal):
+        return subprocess.run(
+            [agent, "--identity-dir", os.environ["E2E_IDENTITY"], "--state-dir", journal, *arguments],
+            text=True, capture_output=True, timeout=20,
+        )
+
+    def tick(environment=relay_env, expected=0):
+        result = subprocess.run(
+            [sys.executable, relay, "--config", root / "relay.json", "--state-dir", state],
+            cwd=root / "relay", env=environment, stdout=log, stderr=log, timeout=40,
+        )
+        assert result.returncode == expected
+
+    def send(address, title, **extra):
+        return tb("sender", "people-send", {
+            "addresses": [address], "title": title, "body": "synthetic",
+            "work_item_id": "wi-relay-fixture", **extra,
+        })["record"]["id"]
+
+    def report(conversation):
+        return tb("sender", "people-status", {"conversation_id": conversation})["operations"][-1]["report"]
+
+    def projection(shared, identity="E2E_RECEIVER"):
+        return [item for item in recipient("/v2/inbox", identity=identity)["items"]
+                if (item.get("shared") or {}).get("shared_id") == shared]
+
+    def checkpoint():
+        rows = read_rows(relay_db, "SELECT checkpoint FROM feed")
+        return json.loads(rows[0][0]) if rows and rows[0][0] else {}
+
+    if not groups_enabled:
+        op = str(uuid.uuid4())
+        group = str(uuid.uuid4())
+        journal = root / "disabled-prepare"
+        prepared = agent_call([
+            "send", "--group-id", group, "--session", str(uuid.uuid4()),
+            "--sender-id", "app:relay-e2e", "--type", "fyi", "--title", "Disabled prepare",
+            "--op-id", op, "--prepare",
+        ], journal)
+        result = json.loads(prepared.stdout)
+        assert prepared.returncode == 5
+        assert (result["kind"], result["status"], result["error"], result["op_id"]) == (
+            "refused", 400, "unsupported", op,
+        )
+
+        def absent(operation, directory):
+            journal_id = json.loads(agent_call(["journal-id"], directory).stdout)["journal_id"]
+            retry = agent_call(["retry", "--op-id", operation, "--journal-id", journal_id], directory)
+            result = json.loads(retry.stdout)
+            assert retry.returncode == 1 and result["kind"] == "operation_absent"
+            assert result["op_id"] == operation
+
+        absent(op, journal)
+        before = recipient("/v2/inbox", groups=False)["items"]
+        refused = send(f"group-id:{group}", "Disabled group")
+        tick()
+        result = report(refused)
+        assert result["refusal"]["code"] == "unsupported" and result["outcomes"] == []
+        assert recipient("/v2/inbox", groups=False)["items"] == before
+        [(relay_op,)] = read_rows(relay_db, "SELECT operation_id FROM writes")
+        absent(relay_op, state / "agent")
+        named = send("user:fixture-person", "Named while groups disabled")
+        tick()
+        assert report(named)["outcomes"] == [{"address": "user:fixture-person", "status": "reached"}]
+        print("PASS disabled typed refusal, no Agent journal or inbox effects, and named delivery")
+
+        with watcher(relay, root, relay_env, log) as process:
+            wait_for(lambda: checkpoint().get("groups") is False, 12, "shared checkpoint")
+            process.send_signal(signal.SIGSTOP)
+            try:
+                Path(os.environ["E2E_RESTART_REQUEST"]).touch()
+                restart = Path(os.environ["E2E_RESTART_READY"])
+                wait_for(restart.exists, 20, "stock Server enabling group capability")
+                group = recipient("/v2/groups", {"name": "Reconnect fixture"})["group"]["id"]
+                conversation = send(f"group-id:{group}", "One send after reconnect")
+                before_writes = read_rows(relay_db, "SELECT count(*) FROM writes")[0][0]
+            finally:
+                process.send_signal(signal.SIGCONT)
+            result = wait_for(lambda: report(conversation), 25, "group send after reconnect")
+            assert result["outcomes"] == [{"address": f"group-id:{group}", "status": "reached"}]
+            assert len(projection(result["remote_conversation_id"])) == 1
+            assert read_rows(relay_db, "SELECT count(*) FROM writes") == [(before_writes + 1,)]
+            wait_for(lambda: checkpoint().get("groups") is True, 20, "group checkpoint")
+        print("PASS Server reconnect switches cursor scope and produces one group send")
+        return
+
+    creator = "E2E_MEMBER_IDENTITY"
+    group = recipient("/v2/groups", {"name": "Fixture release team"}, identity=creator)["group"]
+    group_id = group["id"]
+    group_route = f"/v2/groups/{group_id}"
+    known = f"group-id:{group_id}"
+    invitation = recipient(group_route + "/invitations", {"person_id": os.environ["E2E_PERSON"]},
+                           identity=creator)["invitation"]
+    operation = str(uuid.uuid4())
+    prepared = agent_call([
+        "send", "--group-id", group_id, "--session", str(uuid.uuid4()),
+        "--sender-id", "app:relay-e2e", "--type", "fyi", "--title", "Prepare only",
+        "--op-id", operation, "--prepare",
+    ], root / "enabled-prepare")
+    result = json.loads(prepared.stdout)
+    assert prepared.returncode == 0 and result["kind"] == "prepared"
+    selector = result["prepared"]["recipients"]
+    assert selector["kind"] == "group" and selector["group_id"] == group_id
+    print("PASS stock Agent fresh prepare discovers enabled group capability")
+
+    prejoin = send(known, "Known ID before acceptance")
+    tick()
+    shared = report(prejoin)["remote_conversation_id"]
+    assert len(projection(shared, creator)) == 1 and projection(shared) == []
+
+    decision = (root / "group-decision").read_text()
+    decision_fields = {
+        "decision_request_id": decision, "choices": [{"id": "yes", "label": "Accept"}],
+        "answer_rule": {"kind": "named", "address": "user:fixture-person"},
+    }
+    unavailable = send(f"group:{group['name']}", "Decider has not joined", **decision_fields)
+    tick()
+    result = report(unavailable)
+    assert result["refusal"]["code"] == "invalid_field" and result["outcomes"] == []
+    recipient(f"/v2/group-invitations/{invitation['id']}/accept", {})
+    assert len(projection(shared)) == 1
+    conversation = send(f"group:{group['name']}", "Named group decision", **decision_fields)
+    tick()
+    shared = report(conversation)["remote_conversation_id"]
+    tb("sender", "people-update", {
+        "conversation_id": conversation, "revision": 1, "title": "Revised group decision",
+        "body": "synthetic group revision",
+    })
+    tick()
+    assert report(conversation)["remote_conversation_id"] == shared
+    assert report(conversation)["remote_revision"] == 2
+    first, = projection(shared)
+    other, = projection(shared, creator)
+    assert first["request_revision"] == other["request_revision"] == 2
+    status, _ = recipient(f"/v2/items/{other['item_id']}/answer",
+                          {"request_revision": 2, "choice": "yes"}, identity=creator, expect=403)
+    assert status == 403
+    recipient(f"/v2/items/{first['item_id']}/answer", {"request_revision": 2, "choice": "yes"})
+    tick()
+    assert read_rows(gateway_db, "SELECT status FROM decision_requests WHERE id=?", (decision,)) == [("ruled",)]
+    print("PASS group consent controls projection and named decider authority")
+
+    marker = root / "lost-group-chat"
+    with watcher(relay, root, dict(relay_env, E2E_LOST_ACCEPT=str(marker)), log):
+        recipient(f"/v2/items/{other['item_id']}/replies", {"text": "Replay on receipt loss"}, identity=creator)
+        wait_for(marker.exists, 15, "accepted group Chat with dropped response")
+        query = "SELECT wakeId FROM people_events WHERE kind='chat' AND conversation=?"
+        wakes = read_rows(gateway_db, query, (conversation,))
+        assert len(wakes) == 1 and wakes[0][0]
+        assert read_rows(relay_db, "SELECT count(*) FROM events") == [(1,)]
+        wait_for(lambda: read_rows(relay_db, "SELECT count(*) FROM events") == [(0,)],
+                 30, "group event ACK after report")
+        assert read_rows(gateway_db, query, (conversation,)) == wakes
+        assert checkpoint().get("groups") is True
+    print("PASS group Chat replay preserves one durable wake and group cursor")
+
+    send_fault = root / "agent-fault"
+    send_fault.mkdir(mode=0o700)
+    (send_fault / "harklight-agent").symlink_to(Path(__file__).with_name("harklight-agent-fault"))
+    lost = root / "lost-group-send"
+    fault_env = dict(relay_env, PATH=str(send_fault) + os.pathsep + relay_env["PATH"],
+                     E2E_REAL_AGENT=str(agent), E2E_INJECT_FLAG=str(lost),
+                     E2E_RECEIVER=os.environ["E2E_RECEIVER"])
+    fresh = send(known, "Group send with response loss")
+    tick(fault_env, expected=1)
+    assert report(fresh) is None
+    accepted = lost.read_text()
+    sql = "SELECT operation_id FROM writes ORDER BY rowid"
+    issued = read_rows(relay_db, sql)
+    tick()
+    assert read_rows(relay_db, sql) == issued
+    assert report(fresh)["remote_conversation_id"] == accepted
+    assert len(projection(accepted)) == len(projection(accepted, creator)) == 1
+    print("PASS group send response-loss recovery reuses the stable operation and remote item")
