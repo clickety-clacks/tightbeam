@@ -3,6 +3,34 @@ defmodule Tightbeam.LedgerTest do
 
   alias Tightbeam.{DB, Ledger}
 
+  defmodule UnconfirmedClaimDB do
+    use GenServer
+    def start_link(db), do: GenServer.start_link(__MODULE__, db)
+    def init(db), do: {:ok, %{db: db, inject: true}}
+
+    def handle_call(
+          {:transaction_then, prepare, after_commit, opts},
+          _from,
+          %{inject: true} = state
+        ) do
+      injected = fn txn ->
+        prepare.(txn)
+        # Deliberately close this synthetic transaction before its owner can
+        # certify rollback. The claim is durable, but no runner was called.
+        Tightbeam.DB.Txn.q(txn, "COMMIT")
+        raise "deterministic unconfirmed claim outcome"
+      end
+
+      reply =
+        GenServer.call(state.db, {:transaction_then, injected, after_commit, opts}, :infinity)
+
+      {:reply, reply, %{state | inject: false}}
+    end
+
+    def handle_call(request, _from, state),
+      do: {:reply, GenServer.call(state.db, request, :infinity), state}
+  end
+
   setup do
     name = :"db_#{System.unique_integer([:positive])}"
     start_supervised!({DB, path: ":memory:", name: name})
@@ -36,6 +64,28 @@ defmodule Tightbeam.LedgerTest do
       })
 
     seq
+  end
+
+  test "an uncertain committed claim is reconciled, never parked or claimed twice", %{db: db} do
+    seq = enqueue!(db, "k1", "uncertain claim")
+    proxy = start_supervised!({UnconfirmedClaimDB, db})
+
+    assert_raise DB.Error, ~r/unconfirmed claim outcome; no dispatch or local retry/, fn ->
+      Ledger.claim_next(proxy, "k1", "lane")
+    end
+
+    assert {:ok, [["running", nil]]} =
+             DB.query(db, "SELECT status,error FROM turns WHERE seq=?1", [seq])
+
+    assert is_nil(Ledger.claim_hold(db, "k1"))
+    assert :busy = Ledger.claim_next(db, "k1", "lane")
+
+    assert {:ok, [[1]]} =
+             DB.query(
+               db,
+               "SELECT count(*) FROM turn_lifecycle_events WHERE turnSeq=?1 AND kind='claimed'",
+               [seq]
+             )
   end
 
   # wi_0b608f33: a lane asks for the next turn every time a turn ends, in the

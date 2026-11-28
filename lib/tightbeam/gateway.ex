@@ -2274,6 +2274,14 @@ defmodule Tightbeam.Gateway do
   end
 
   defp repair_incident(db, assignment, session, action) do
+    if action == "resume" and Tightbeam.SessionLane.claim_refused?(session.session_key) do
+      {:ok, %{id: nil, failure_class: "claim-refused", action: "resume"}}
+    else
+      repair_harness_incident(db, assignment, session, action)
+    end
+  end
+
+  defp repair_harness_incident(db, assignment, session, action) do
     {:ok, rows} =
       DB.query(
         db,
@@ -2315,6 +2323,22 @@ defmodule Tightbeam.Gateway do
       [] ->
         {:error, "no_open_incident",
          "no open harness incident covers this assignment; use relaunch only for a holder with no turn"}
+    end
+  end
+
+  defp execute_assignment_repair(_config, _db, _call, assignment, session, %{
+         action: "resume",
+         failure_class: "claim-refused"
+       }) do
+    case Tightbeam.SessionLane.retry_claim(session.session_key) do
+      :ok ->
+        %{ok: true, action: "resume", assignmentId: assignment.id}
+
+      :no_lane ->
+        %{ok: false, code: "no_lane", message: "no session lane is available"}
+
+      {:error, failure} ->
+        %{ok: false, code: "claim_refused", message: failure.reason}
     end
   end
 
@@ -8438,22 +8462,23 @@ defmodule Tightbeam.Gateway do
             config.base_dir |> Placement.hosts(gateway_db(config)) |> Map.keys() |> Enum.sort()
         }
 
-        result = %{
-          sessions: Enum.map(sessions, &inspect_session(db, &1)),
-          wakes: wakes,
-          recurring_wakes:
-            db
-            |> Tightbeam.CronWake.list_active()
-            |> Enum.filter(fn wake ->
-              MapSet.member?(keys, wake.session_key) or Wakes.sent_by?(wake, call[:principal])
-            end)
-            |> Enum.map(&Map.drop(&1, [:origin, :creator_session_key])),
-          roles: role_list_result(db).roles,
-          archetypes: org_shape.archetypes,
-          hosts: org_shape.hosts,
-          models: models
-        }
-        |> maybe_put(:modelCatalogPartial, partial)
+        result =
+          %{
+            sessions: Enum.map(sessions, &inspect_session(db, &1)),
+            wakes: wakes,
+            recurring_wakes:
+              db
+              |> Tightbeam.CronWake.list_active()
+              |> Enum.filter(fn wake ->
+                MapSet.member?(keys, wake.session_key) or Wakes.sent_by?(wake, call[:principal])
+              end)
+              |> Enum.map(&Map.drop(&1, [:origin, :creator_session_key])),
+            roles: role_list_result(db).roles,
+            archetypes: org_shape.archetypes,
+            hosts: org_shape.hosts,
+            models: models
+          }
+          |> maybe_put(:modelCatalogPartial, partial)
 
         result =
           if admin_caller?(db, call) do

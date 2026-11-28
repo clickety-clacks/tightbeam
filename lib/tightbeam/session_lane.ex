@@ -45,7 +45,9 @@ defmodule Tightbeam.SessionLane do
     # Set when the last start attempt found a standing park fence, so a
     # diagnostic read can say why a queued turn is not starting. Cleared on a
     # start attempt that finds none.
-    held: nil
+    held: nil,
+    retry_claim_seq: nil,
+    claim_failure: nil
   ]
 
   @doc """
@@ -98,6 +100,22 @@ defmodule Tightbeam.SessionLane do
   def repair(session_key, detect) do
     case Registry.lookup(Tightbeam.LaneRegistry, session_key) do
       [{pid, _}] -> GenServer.call(pid, {:repair, detect}, :infinity)
+      [] -> :no_lane
+    end
+  end
+
+  @doc false
+  def claim_refused?(session_key) do
+    case Registry.lookup(Tightbeam.LaneRegistry, session_key) do
+      [{pid, _}] -> GenServer.call(pid, :claim_refused?)
+      [] -> false
+    end
+  end
+
+  @doc "Retry a refused claim after its underlying condition has been corrected."
+  def retry_claim(session_key) do
+    case Registry.lookup(Tightbeam.LaneRegistry, session_key) do
+      [{pid, _}] -> GenServer.call(pid, :retry_claim, :infinity)
       [] -> :no_lane
     end
   end
@@ -254,6 +272,8 @@ defmodule Tightbeam.SessionLane do
       lane_owner: "lane:#{inspect(self())}:#{System.unique_integer([:positive])}"
     }
 
+    state = %{state | claim_failure: Ledger.claim_hold(state.db, state.session_key)}
+
     Tightbeam.HarklightWakes.origin_ready(state.session_key)
     report_state(state, nil)
     token = Keyword.get(opts, :settlement_reservation)
@@ -272,9 +292,26 @@ defmodule Tightbeam.SessionLane do
        settlementRechecking: state.settlement_rechecking,
        deferredDrain: state.deferred_drain,
        held: state.held,
+       claimFailure: state.claim_failure,
        taskPresent: not is_nil(state.task_ref),
        taskAlive: is_pid(state.task_pid) and Process.alive?(state.task_pid)
      }, state}
+  end
+
+  def handle_call(:claim_refused?, _from, state),
+    do: {:reply, not is_nil(state.claim_failure), state}
+
+  def handle_call(:retry_claim, _from, %{claim_failure: nil} = state),
+    do: {:reply, {:error, %{reason: "no refused claim is awaiting recovery"}}, state}
+
+  def handle_call(:retry_claim, _from, state) do
+    retried = maybe_start(%{state | claim_failure: nil, retry_claim_seq: state.claim_failure.seq})
+    # A busy/admission-deferred retry has not recovered the held head. Keep
+    # its durable refusal and require another explicit recovery request.
+    hold = Ledger.claim_hold(state.db, state.session_key)
+    retried = %{retried | retry_claim_seq: nil, claim_failure: hold}
+    reply = if hold, do: {:error, hold}, else: :ok
+    {:reply, reply, retried}
   end
 
   def handle_call(:cancel_current, _from, %{task_ref: nil} = state),
@@ -701,6 +738,15 @@ defmodule Tightbeam.SessionLane do
     {:error, %{reason: :task_crash, record_in_txn: record, after_commit: committed}}
   end
 
+  defp maybe_start(%{claim_failure: failure} = state) when not is_nil(failure) do
+    # Cancellation can lawfully remove a held queued head. The durable queue,
+    # rather than this lane's cached diagnostic, determines whether it is held.
+    case Ledger.claim_hold(state.db, state.session_key) do
+      nil -> maybe_start(%{state | claim_failure: nil})
+      hold -> %{state | claim_failure: hold}
+    end
+  end
+
   defp maybe_start(%{settlement_rechecking: true} = state), do: state
 
   defp maybe_start(%{reservation_token: token} = state) when not is_nil(token), do: state
@@ -757,7 +803,7 @@ defmodule Tightbeam.SessionLane do
   end
 
   defp claim_next(state) do
-    case Ledger.claim_next(state.db, state.session_key, state.lane_owner) do
+    case Ledger.claim_next(state.db, state.session_key, state.lane_owner, state.retry_claim_seq) do
       {:ok, turn} ->
         runner = state.runner
 
@@ -772,11 +818,27 @@ defmodule Tightbeam.SessionLane do
         report_state(state, turn.seq)
 
         state
+        |> Map.put(:claim_failure, nil)
+        |> Map.put(:retry_claim_seq, nil)
         |> Map.put(:task_ref, task.ref)
         |> Map.put(:task_pid, task.pid)
         |> Map.put(:current_seq, turn.seq)
         |> Map.put(:current_message_id, turn.message_id)
         |> Map.put(:current_owner_lease, turn.owner_lease)
+
+      {:claim_refused, failure} ->
+        Logger.error(
+          "turn claim refused for #{state.session_key} head #{failure.seq}: #{failure.reason}; queued work retained"
+        )
+
+        %{state | claim_failure: failure}
+
+      {:error, reason} ->
+        if transient_claim_failure?(reason) do
+          state
+        else
+          raise DB.Error, message: "shared claim failure: #{inspect(reason)}"
+        end
 
       :busy ->
         state
@@ -799,6 +861,23 @@ defmodule Tightbeam.SessionLane do
         )
 
         state
+    end
+  end
+
+  defp transient_claim_failure?(reason) do
+    case Tightbeam.ErrorDiagnostic.classified(reason) do
+      %DB.Overloaded{} ->
+        true
+
+      %DB.DeadlineExceeded{} ->
+        true
+
+      %DB.Error{message: message}
+      when message in ["database is locked", "database table is locked", "busy", "locked"] ->
+        true
+
+      _ ->
+        false
     end
   end
 

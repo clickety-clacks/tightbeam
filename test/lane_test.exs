@@ -17,6 +17,26 @@ defmodule Tightbeam.LaneTest do
     SessionLane
   }
 
+  defmodule BusyClaimOnceDB do
+    use GenServer
+    def start_link({db, parent}), do: GenServer.start_link(__MODULE__, {db, parent})
+    def init({db, parent}), do: {:ok, %{db: db, parent: parent, busy: true}}
+
+    def handle_call(
+          {:transaction_then, _prepare, _after, [rollback_receipt: true]},
+          _from,
+          %{busy: true} = state
+        ) do
+      send(state.parent, :claim_contended)
+
+      {:reply, {:error, %DB.NotStarted{reason: %DB.Error{message: "database is locked"}}},
+       %{state | busy: false}}
+    end
+
+    def handle_call(request, _from, state),
+      do: {:reply, GenServer.call(state.db, request, :infinity), state}
+  end
+
   setup do
     db = :"db_#{System.unique_integer([:positive])}"
     start_supervised!({DB, path: ":memory:", name: db})
@@ -46,6 +66,53 @@ defmodule Tightbeam.LaneTest do
       )
 
     %{db: db, reg: reg, task_sup: task_sup, lane_sup: lane_sup}
+  end
+
+  test "a transient claim refusal leaves no hold and the next nudge proceeds", ctx do
+    seq = enqueue!(ctx.db, "k1", "after contention")
+    parent = self()
+    proxy = start_supervised!({BusyClaimOnceDB, {ctx.db, parent}})
+
+    lane =
+      start_supervised!(
+        {SessionLane,
+         session_key: "k1",
+         db: proxy,
+         task_sup: ctx.task_sup,
+         runner: fn turn ->
+           send(parent, {:claimed_after_contention, turn.seq})
+           {:ok, %{text: "done"}}
+         end}
+      )
+
+    assert_receive :claim_contended
+    assert is_nil(GenServer.call(lane, :diagnostic_snapshot).claimFailure)
+
+    assert {:ok, [["queued", nil]]} =
+             DB.query(ctx.db, "SELECT status,error FROM turns WHERE seq=?1", [seq])
+
+    refute_received {:claimed_after_contention, _}
+    SessionLane.nudge("k1")
+    assert_receive {:claimed_after_contention, ^seq}, 1_000
+    assert Process.alive?(lane)
+  end
+
+  test "an unavailable lane supervisor refuses ensure without taking down the manager", ctx do
+    manager =
+      start_supervised!(
+        {LaneManager,
+         name: :claim_missing_supervisor_manager,
+         db: ctx.db,
+         lane_sup: :claim_missing_supervisor,
+         task_sup: ctx.task_sup,
+         runner: fn _ -> flunk("must not dispatch without a lane") end}
+      )
+
+    assert {:error, :lane_supervisor_unavailable} = LaneManager.ensure_lane(manager, "k1")
+    assert {:error, :lane_supervisor_unavailable} = LaneManager.ensure_lane_quiet(manager, "k1")
+    assert {:error, :reservation_lost} = LaneManager.ensure_settlement_lane(manager, "k1")
+    assert Process.alive?(manager)
+    assert :ok = LaneManager.reconcile(manager)
   end
 
   test "durable changes wait for the terminal result and precede the next prompt", ctx do
