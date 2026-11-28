@@ -576,9 +576,51 @@ defmodule Tightbeam.Ledger do
           | :none
           | {:unclaimable, unclaimable()}
           | {:claim_refused, map()}
+          | {:claim_stale, map()}
+          | {:claim_reconcile, integer()}
           | {:error, term()}
-  def claim_next(db \\ Tightbeam.DB, session_key, owner, retry_seq \\ nil) do
+  def claim_next(db \\ Tightbeam.DB, session_key, owner, retry_target \\ nil) do
+    case claim_candidate(db, session_key) do
+      {:ok, expected_seq} -> claim_expected(db, session_key, owner, retry_target, expected_seq)
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp claim_candidate(db, session_key) do
+    # Every entry, including lane recreation after an uncertain response,
+    # proves the queued head has no prior claim effects through the writer.
+    # A failed writer fence cannot authorize another claim.
+    DB.transaction(db, fn txn ->
+      case Txn.q(
+             txn,
+             "SELECT seq,status,owner,startedAt FROM turns WHERE sessionKey=?1 AND status IN ('queued','running') ORDER BY seq LIMIT 1",
+             [session_key]
+           ) do
+        [[seq, "queued", nil, nil]] ->
+          [] =
+            Txn.q(
+              txn,
+              "SELECT 1 FROM turn_lifecycle_events WHERE turnSeq=?1 AND kind='claimed' LIMIT 1",
+              [seq]
+            )
+
+          seq
+
+        [[_seq, "running", _, _]] ->
+          nil
+
+        [] ->
+          nil
+
+        _ ->
+          raise DB.Error, message: "queued claim head has unresolved prior claim effects"
+      end
+    end)
+  end
+
+  defp claim_expected(db, session_key, owner, retry_target, expected_seq) do
     now = System.system_time(:millisecond)
+    owner_lease = "ol_" <> Base.url_encode64(:crypto.strong_rand_bytes(24), padding: false)
 
     result =
       DB.transaction_then(
@@ -586,139 +628,149 @@ defmodule Tightbeam.Ledger do
         fn txn ->
           hold = claim_hold_in_txn(txn, session_key)
 
-          if hold && hold.seq != retry_seq do
-            {:claim_refused, hold}
-          else
-            running =
-              Txn.q(
-                txn,
-                "SELECT seq FROM turns WHERE sessionKey = ?1 AND status = 'running' " <>
-                  "AND status IN ('queued','running') LIMIT 1",
-                [session_key]
-              )
+          cond do
+            retry_target && not matching_claim_hold?(hold, retry_target) ->
+              {:claim_stale, %{reason: "held claim changed or its diagnostic is unreadable"}}
 
-            case running do
-              [_ | _] ->
-                :busy
+            hold && is_nil(retry_target) ->
+              {:claim_refused, hold}
 
-              [] ->
-                selected_mind =
-                  case Txn.q(
-                         txn,
-                         """
-                         SELECT model, thinkingLevel, modelContext, harness
-                         FROM sessions WHERE sessionKey = ?1
-                         """,
-                         [session_key]
-                       ) do
-                    [[model, effort, context, harness]] -> {model, effort, context, harness}
-                    [] -> {nil, nil, nil, nil}
-                  end
-
-                # The redundant IN term lets SQLite use the partial index
-                # `turns_pending`; without it the lookup walks every turn the
-                # session ever had, in the writer, at every turn end.
+            true ->
+              running =
                 Txn.q(
                   txn,
-                  """
-                    UPDATE turns
-                    SET status = 'running', owner = ?2, startedAt = ?3,
-                        model = ?4, harness = ?5, thinkingLevel = ?6, modelContext = ?7
-                    WHERE seq = (SELECT t.seq FROM turns AS t
-                                 WHERE t.sessionKey = ?1 AND t.status = 'queued'
-                                   AND t.status IN ('queued','running')
-                                   AND EXISTS (
-                                     SELECT 1 FROM sessions AS s
-                                     WHERE s.sessionKey = t.sessionKey AND s.state = 'active'
-                                   )
-                                 ORDER BY seq LIMIT 1)
-                      AND status = 'queued'
-                  """,
-                  [
-                    session_key,
-                    owner,
-                    now,
-                    elem(selected_mind, 0),
-                    elem(selected_mind, 3),
-                    elem(selected_mind, 1),
-                    elem(selected_mind, 2)
-                  ]
+                  "SELECT seq FROM turns WHERE sessionKey = ?1 AND status = 'running' " <>
+                    "AND status IN ('queued','running') LIMIT 1",
+                  [session_key]
                 )
 
-                if Txn.changes(txn) == 1 do
-                  [[seq, message_id, origin, prompt, wake_id]] =
-                    Txn.q(
-                      txn,
-                      """
-                        SELECT seq, messageId, origin, prompt, wakeId FROM turns
-                        WHERE sessionKey = ?1 AND status = 'running'
-                          AND status IN ('queued','running')
-                      """,
-                      [session_key]
-                    )
+              case running do
+                [_ | _] ->
+                  :busy
 
-                  decorated_prompt =
-                    Tightbeam.HarklightLifecycle.decorate_turn_in_txn(txn, wake_id, prompt)
+                [] ->
+                  selected_mind =
+                    case Txn.q(
+                           txn,
+                           """
+                           SELECT model, thinkingLevel, modelContext, harness
+                           FROM sessions WHERE sessionKey = ?1
+                           """,
+                           [session_key]
+                         ) do
+                      [[model, effort, context, harness]] -> {model, effort, context, harness}
+                      [] -> {nil, nil, nil, nil}
+                    end
 
-                  if decorated_prompt != prompt do
-                    Txn.q(txn, "UPDATE turns SET prompt=?2 WHERE seq=?1", [seq, decorated_prompt])
+                  # The redundant IN term lets SQLite use the partial index
+                  # `turns_pending`; without it the lookup walks every turn the
+                  # session ever had, in the writer, at every turn end.
+                  Txn.q(
+                    txn,
+                    """
+                      UPDATE turns
+                      SET status = 'running', owner = ?2, startedAt = ?3,
+                          model = ?4, harness = ?5, thinkingLevel = ?6, modelContext = ?7
+                      WHERE seq = (SELECT t.seq FROM turns AS t
+                                   WHERE t.sessionKey = ?1 AND t.status = 'queued'
+                                     AND t.status IN ('queued','running')
+                                     AND EXISTS (
+                                       SELECT 1 FROM sessions AS s
+                                       WHERE s.sessionKey = t.sessionKey AND s.state = 'active'
+                                     )
+                                   ORDER BY seq LIMIT 1)
+                        AND status = 'queued' AND seq = ?8
+                    """,
+                    [
+                      session_key,
+                      owner,
+                      now,
+                      elem(selected_mind, 0),
+                      elem(selected_mind, 3),
+                      elem(selected_mind, 1),
+                      elem(selected_mind, 2),
+                      expected_seq
+                    ]
+                  )
+
+                  if Txn.changes(txn) == 1 do
+                    [[seq, message_id, origin, prompt, wake_id]] =
+                      Txn.q(
+                        txn,
+                        """
+                          SELECT seq, messageId, origin, prompt, wakeId FROM turns
+                          WHERE sessionKey = ?1 AND status = 'running'
+                            AND status IN ('queued','running')
+                        """,
+                        [session_key]
+                      )
+
+                    decorated_prompt =
+                      Tightbeam.HarklightLifecycle.decorate_turn_in_txn(txn, wake_id, prompt)
+
+                    if decorated_prompt != prompt do
+                      Txn.q(txn, "UPDATE turns SET prompt=?2 WHERE seq=?1", [
+                        seq,
+                        decorated_prompt
+                      ])
+                    end
+
+                    prompt = decorated_prompt
+
+                    TurnLifecycle.append_in_txn(txn, seq, %{
+                      event_key: "claimed",
+                      producer_event_id: "ledger:claimed",
+                      kind: "claimed",
+                      cause: "session-lane:claim",
+                      principal: "process:tightbeam",
+                      owner_lease: owner_lease,
+                      detail: %{v: 1, owner: owner},
+                      at: now
+                    })
+
+                    if transition =
+                         turn_row_commit_transition_in_txn(
+                           txn,
+                           seq,
+                           "running_turn",
+                           "queued",
+                           "running",
+                           "process:tightbeam"
+                         ) do
+                      DB.record_row_commit(txn, transition)
+                    end
+
+                    try do
+                      Tightbeam.RowReactions.turn_started_in_txn(txn, seq)
+                    rescue
+                      reason in Tightbeam.RowReactions.Store.SourceIdentityConflict ->
+                        if reason.source_kind == "turn" and reason.source_id == seq do
+                          raise ClaimRejected, seq: seq, reason: reason
+                        else
+                          reraise reason, __STACKTRACE__
+                        end
+                    end
+
+                    if hold do
+                      Txn.q(txn, "UPDATE turns SET error=NULL WHERE seq=?1", [seq])
+                    end
+
+                    Publisher.turn_in_txn(txn, "turn.started", seq)
+                    Org.sync_mechanical_status_in_txn(txn, session_key)
+
+                    {:ok,
+                     %{
+                       seq: seq,
+                       message_id: message_id,
+                       origin: origin,
+                       prompt: prompt,
+                       wake_id: wake_id,
+                       owner_lease: owner_lease
+                     }}
+                  else
+                    no_claim(txn, session_key)
                   end
-
-                  prompt = decorated_prompt
-
-                  owner_lease =
-                    "ol_" <> Base.url_encode64(:crypto.strong_rand_bytes(24), padding: false)
-
-                  TurnLifecycle.append_in_txn(txn, seq, %{
-                    event_key: "claimed",
-                    producer_event_id: "ledger:claimed",
-                    kind: "claimed",
-                    cause: "session-lane:claim",
-                    principal: "process:tightbeam",
-                    owner_lease: owner_lease,
-                    detail: %{v: 1, owner: owner},
-                    at: now
-                  })
-
-                  if transition =
-                       turn_row_commit_transition_in_txn(
-                         txn,
-                         seq,
-                         "running_turn",
-                         "queued",
-                         "running",
-                         "process:tightbeam"
-                       ) do
-                    DB.record_row_commit(txn, transition)
-                  end
-
-                  try do
-                    Tightbeam.RowReactions.turn_started_in_txn(txn, seq)
-                  rescue
-                    reason in ArgumentError ->
-                      raise ClaimRejected, seq: seq, reason: reason
-                  end
-
-                  if hold do
-                    Txn.q(txn, "UPDATE turns SET error=NULL WHERE seq=?1", [seq])
-                  end
-
-                  Publisher.turn_in_txn(txn, "turn.started", seq)
-                  Org.sync_mechanical_status_in_txn(txn, session_key)
-
-                  {:ok,
-                   %{
-                     seq: seq,
-                     message_id: message_id,
-                     origin: origin,
-                     prompt: prompt,
-                     wake_id: wake_id,
-                     owner_lease: owner_lease
-                   }}
-                else
-                  no_claim(txn, session_key)
-                end
-            end
+              end
           end
         end,
         fn txn, result ->
@@ -740,31 +792,87 @@ defmodule Tightbeam.Ledger do
 
       {:error, %DB.RolledBack{reason: reason, phase: phase}} ->
         case Tightbeam.ErrorDiagnostic.classified(reason) do
-          %ClaimRejected{seq: seq, reason: local} when phase == :callback ->
-            park_claim(db, session_key, seq, local)
+          %ClaimRejected{seq: ^expected_seq, reason: local} when phase == :callback ->
+            park_claim(db, session_key, expected_seq, local)
 
           _ ->
             {:error, reason}
         end
 
       {:error, reason} ->
-        # No rollback receipt means no authority to park or retry. Fence a
-        # readback through the writer: a failed rollback may have left its
-        # connection in a transaction. Failure of this fence remains a shared
-        # DB failure; an existing running row remains owned by normal stale
-        # turn reconciliation, never a second dispatch from this call.
-        readback =
-          DB.transaction(db, fn txn ->
-            Txn.q(
-              txn,
-              "SELECT seq,status FROM turns WHERE sessionKey=?1 AND status IN ('queued','running') ORDER BY seq LIMIT 1",
-              [session_key]
-            )
-          end)
+        reconcile_claim_outcome(db, session_key, expected_seq, owner, owner_lease, reason)
+    end
+  end
 
+  defp reconcile_claim_outcome(db, session_key, seq, owner, lease, reason) do
+    readback =
+      DB.transaction(db, fn txn ->
+        row =
+          Txn.q(txn, "SELECT status,owner,startedAt FROM turns WHERE seq=?1 AND sessionKey=?2", [
+            seq,
+            session_key
+          ])
+
+        claims =
+          Txn.q(
+            txn,
+            "SELECT ownerLease FROM turn_lifecycle_events WHERE turnSeq=?1 AND kind='claimed'",
+            [seq]
+          )
+
+        case {row, claims} do
+          {[["queued", nil, nil]], []} ->
+            [[^seq]] =
+              Txn.q(
+                txn,
+                "SELECT seq FROM turns WHERE sessionKey=?1 AND status IN ('queued','running') ORDER BY seq LIMIT 1",
+                [session_key]
+              )
+
+            :not_committed
+
+          {[["running", ^owner, started]], [[^lease]]} when is_integer(started) ->
+            diagnostic =
+              Tightbeam.ErrorDiagnostic.redact_text(inspect(reason)) |> String.slice(0, 512)
+
+            Txn.q(txn, "UPDATE turns SET error=?2 WHERE seq=?1", [
+              seq,
+              "claim response unconfirmed: " <> diagnostic
+            ])
+
+            :committed
+
+          {[[status, _, _]], _}
+          when status in ["delivered", "failed", "failed_unknown", "canceled"] ->
+            :changed
+
+          _ ->
+            :unresolved
+        end
+      end)
+
+    case readback do
+      {:ok, :not_committed} ->
+        case Tightbeam.ErrorDiagnostic.classified(reason) do
+          %ClaimRejected{seq: ^seq, reason: local} -> park_claim(db, session_key, seq, local)
+          _ -> {:error, reason}
+        end
+
+      {:ok, :committed} ->
+        {:claim_reconcile, seq}
+
+      {:ok, :changed} ->
+        {:claim_stale, %{reason: "claim outcome changed; no retry is authorized"}}
+
+      {:ok, :unresolved} ->
         raise DB.Error,
           message:
-            "unconfirmed claim outcome; no dispatch or local retry: #{inspect(reason)}; writer readback: #{inspect(readback)}"
+            "claim outcome does not match its selected head and lease; no retry authorized: #{inspect(reason)}"
+
+      {:error, fence_error} ->
+        raise DB.Error,
+          message:
+            "claim reconciliation writer fence failed; no retry authorized: #{inspect(reason)}; #{inspect(fence_error)}"
     end
   end
 
@@ -773,22 +881,46 @@ defmodule Tightbeam.Ledger do
     hold
   end
 
+  defp matching_claim_hold?(
+         %{seq: seq, assignmentId: assignment_id, readable: true},
+         %{seq: seq, assignment_id: assignment_id}
+       ),
+       do: true
+
+  defp matching_claim_hold?(_, _), do: false
+
   defp claim_hold_in_txn(txn, session_key) do
     case Txn.q(
            txn,
-           "SELECT seq,error FROM turns WHERE sessionKey=?1 AND status='queued' AND status IN ('queued','running') ORDER BY seq LIMIT 1",
+           "SELECT seq,error,assignmentId FROM turns WHERE sessionKey=?1 AND status='queued' AND status IN ('queued','running') ORDER BY seq LIMIT 1",
            [session_key]
          ) do
-      [[seq, @claim_hold_prefix <> encoded]] ->
-        data = JSON.decode!(encoded)
-
-        %{
+      [[seq, "claim-refused/" <> _ = encoded, assignment_id]] ->
+        basic = %{
           seq: seq,
           sessionKey: session_key,
-          reason: data["reason"],
-          since: data["since"],
-          recovery: "resume"
+          assignmentId: assignment_id,
+          recovery: "resume",
+          readable: false,
+          reason: "claim refusal diagnostic is unreadable; queued head remains held",
+          since: nil
         }
+
+        case encoded do
+          @claim_hold_prefix <> body ->
+            case JSON.decode(body) do
+              {:ok, %{"reason" => reason, "since" => since}}
+              when is_binary(reason) and byte_size(reason) > 0 and is_integer(since) and
+                     since >= 0 ->
+                %{basic | reason: String.slice(reason, 0, 512), since: since, readable: true}
+
+              _ ->
+                basic
+            end
+
+          _ ->
+            basic
+        end
 
       _ ->
         nil

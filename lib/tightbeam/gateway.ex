@@ -2273,13 +2273,23 @@ defmodule Tightbeam.Gateway do
     end
   end
 
-  defp repair_incident(db, assignment, session, action) do
-    if action == "resume" and Tightbeam.SessionLane.claim_refused?(session.session_key) do
-      {:ok, %{id: nil, failure_class: "claim-refused", action: "resume"}}
-    else
-      repair_harness_incident(db, assignment, session, action)
+  defp repair_incident(db, assignment, session, "resume") do
+    case Ledger.claim_hold(db, session.session_key) do
+      nil ->
+        repair_harness_incident(db, assignment, session, "resume")
+
+      %{assignmentId: assignment_id, seq: seq, readable: true}
+      when assignment_id == assignment.id ->
+        {:ok, %{id: nil, failure_class: "claim-refused", action: "resume", seq: seq}}
+
+      _ ->
+        {:error, "claim_resume_mismatch",
+         "held head belongs to another assignment or its diagnostic is unreadable"}
     end
   end
+
+  defp repair_incident(db, assignment, session, action),
+    do: repair_harness_incident(db, assignment, session, action)
 
   defp repair_harness_incident(db, assignment, session, action) do
     {:ok, rows} =
@@ -2328,11 +2338,12 @@ defmodule Tightbeam.Gateway do
 
   defp execute_assignment_repair(_config, _db, _call, assignment, session, %{
          action: "resume",
-         failure_class: "claim-refused"
+         failure_class: "claim-refused",
+         seq: seq
        }) do
-    case Tightbeam.SessionLane.retry_claim(session.session_key) do
-      :ok ->
-        %{ok: true, action: "resume", assignmentId: assignment.id}
+    case Tightbeam.SessionLane.retry_claim(session.session_key, assignment.id, seq) do
+      {:ok, ^seq} ->
+        %{ok: true, action: "resume", assignmentId: assignment.id, turnSeq: seq}
 
       :no_lane ->
         %{ok: false, code: "no_lane", message: "no session lane is available"}

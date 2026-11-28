@@ -68,6 +68,123 @@ defmodule Tightbeam.LaneTest do
     %{db: db, reg: reg, task_sup: task_sup, lane_sup: lane_sup}
   end
 
+  test "unreadable holds stay visible and stale resume cannot consume a successor", ctx do
+    first = enqueue!(ctx.db, "k1", "held")
+    second = enqueue!(ctx.db, "k1", "successor")
+
+    :ok =
+      DB.execute(ctx.db, "UPDATE turns SET error='claim-refused/v1:{unreadable' WHERE seq=?1", [
+        first
+      ])
+
+    parent = self()
+
+    lane =
+      start_supervised!(
+        {SessionLane,
+         session_key: "k1",
+         db: ctx.db,
+         task_sup: ctx.task_sup,
+         runner: fn turn ->
+           send(parent, {:unreadable_runner, turn.seq})
+           {:ok, %{text: "done"}}
+         end}
+      )
+
+    assert %{readable: false, seq: ^first, reason: reason} =
+             GenServer.call(lane, :diagnostic_snapshot).claimFailure
+
+    assert reason =~ "unreadable"
+    for _ <- 1..10, do: SessionLane.nudge("k1")
+    assert {:error, _} = SessionLane.retry_claim("k1", nil, first)
+    assert Process.alive?(lane)
+    refute_received {:unreadable_runner, _}
+
+    assert {:ok, true} =
+             DB.transaction(
+               ctx.db,
+               &Ledger.cancel_queued_in_txn(&1, first, "fixture cancellation")
+             )
+
+    assert {:error, _} = SessionLane.retry_claim("k1", nil, first)
+    refute_received {:unreadable_runner, _}
+    SessionLane.nudge("k1")
+    assert_receive {:unreadable_runner, ^second}, 1_000
+  end
+
+  test "reconciled absent claim effects remain held across lane recreation", ctx do
+    first = enqueue!(ctx.db, "k1", "uncertain rollback")
+    parent = self()
+
+    proxy =
+      start_supervised!(
+        {Tightbeam.ClaimRefusalDB, db: ctx.db, session_key: "k1", mode: :uncertain_queued}
+      )
+
+    opts = [
+      session_key: "k1",
+      db: proxy,
+      task_sup: ctx.task_sup,
+      runner: fn turn ->
+        send(parent, {:reconciled_runner, turn.seq})
+        {:ok, %{text: "done"}}
+      end
+    ]
+
+    lane = start_supervised!({SessionLane, opts})
+
+    assert %{seq: ^first, readable: true} =
+             hold = GenServer.call(lane, :diagnostic_snapshot).claimFailure
+
+    refute_received {:reconciled_runner, _}
+    :ok = stop_supervised(SessionLane)
+    replacement = start_supervised!({SessionLane, opts})
+    assert GenServer.call(replacement, :diagnostic_snapshot).claimFailure == hold
+    :ok = GenServer.call(proxy, {:mode, :clear})
+    assert {:ok, ^first} = SessionLane.retry_claim("k1", nil, first)
+    assert_receive {:reconciled_runner, ^first}, 1_000
+    refute_receive {:reconciled_runner, _}
+  end
+
+  test "a committed uncertain claim enters normal owned-turn reconciliation without dispatch",
+       ctx do
+    seq = enqueue!(ctx.db, "k1", "uncertain commit")
+    parent = self()
+
+    proxy =
+      start_supervised!(
+        {Tightbeam.ClaimRefusalDB, db: ctx.db, session_key: "k1", mode: :uncertain_committed}
+      )
+
+    lane =
+      start_supervised!(
+        {SessionLane,
+         session_key: "k1",
+         db: proxy,
+         task_sup: ctx.task_sup,
+         runner: fn _ ->
+           send(parent, :unexpected_uncertain_dispatch)
+           {:ok, %{text: "wrong"}}
+         end}
+      )
+
+    _ = GenServer.call(lane, :diagnostic_snapshot)
+
+    assert {:ok, [["failed_unknown", reason]]} =
+             DB.query(ctx.db, "SELECT status,error FROM turns WHERE seq=?1", [seq])
+
+    assert reason =~ "unconfirmed commit"
+    refute_received :unexpected_uncertain_dispatch
+    assert Process.alive?(lane)
+
+    assert {:ok, [[1]]} =
+             DB.query(
+               ctx.db,
+               "SELECT count(*) FROM turn_lifecycle_events WHERE turnSeq=?1 AND kind='claimed'",
+               [seq]
+             )
+  end
+
   test "a transient claim refusal leaves no hold and the next nudge proceeds", ctx do
     seq = enqueue!(ctx.db, "k1", "after contention")
     parent = self()

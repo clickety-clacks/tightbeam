@@ -181,8 +181,17 @@ Org.create(DB, %{
   model: Model.new("fixture-model")
 })
 
-# Synthetic prior source with the same identity and a different body. No
-# custody transfer is needed to exercise strict admission and claim rollback.
+# A test-only DB composition proxy injects a benign record-specific refusal
+# inside the real writer's transaction, before commit. No event
+# identity, custody state or production injection setting is changed.
+{:ok, refusal_db} = Tightbeam.ClaimRefusalDB.start_link(db: DB, session_key: key)
+:sys.replace_state(Tightbeam.LaneManager, &%{&1 | db: refusal_db})
+
+case Registry.lookup(Tightbeam.LaneRegistry, key) do
+  [{pid, _}] -> :sys.replace_state(pid, &%{&1 | db: refusal_db})
+  [] -> :ok
+end
+
 {:ok, _} =
   DB.transaction(DB, fn txn ->
     Tightbeam.DB.Txn.q(txn, """
@@ -198,22 +207,19 @@ Org.create(DB, %{
       """,
       [key]
     )
+
+    Tightbeam.DB.Txn.q(
+      txn,
+      """
+      INSERT INTO assignments(id,subject,holderKey,openedByUser,openedAt,state,holderHarness,holderProvider,workItemId)
+      VALUES ('other-assignment','Other work',?1,'recovery-admin',1,'open','fixture','fixture_provider','claim-work')
+      """,
+      [key]
+    )
   end)
 
 {:ok, _} =
   DB.transaction(DB, fn txn ->
-    Tightbeam.RowReactions.Store.remember(
-      txn,
-      %{
-        "org" => "recovery-admin",
-        "id" => "assignment-start:claim-assignment",
-        "at" => 1,
-        "kind" => "assignment_start",
-        "fixture" => "conflicting prior source"
-      },
-      %{}
-    )
-
     for {prompt, message_id} <- [
           {"failed head", "claim-first"},
           {"ordered successor", "claim-second"}
@@ -224,7 +230,8 @@ Org.create(DB, %{
           message_id: message_id,
           origin: "user:recovery-admin",
           prompt: prompt,
-          assignment_id: "claim-assignment"
+          assignment_id:
+            if(message_id == "claim-first", do: "claim-assignment", else: "other-assignment")
         })
     end
   end)
@@ -313,7 +320,24 @@ end)
 assert queued.() == original
 assert lane.(other) == sibling_lane
 assert children.() == before
-# In the restart variant, reopen the same on-disk queue with the conflict
+# A healthy assignment on this same holder cannot resume another assignment's
+# head. A stale exact-sequence request cannot consume the successor either.
+wrong_call = %{
+  verb: "repair-assignment",
+  origin: "user:recovery-admin",
+  principal: {:user, "recovery-admin"},
+  session_key: nil,
+  params: %{
+    assignment_id: "other-assignment",
+    action: "resume",
+    idempotency_key: "wrong-claim-recovery"
+  }
+}
+
+assert %{ok: false, code: "claim_resume_mismatch"} = handlers["repair-assignment"].(wrong_call)
+assert {:error, _} = SessionLane.retry_claim(key, "claim-assignment", second)
+assert queued.() == original
+# In the restart variant, reopen the same on-disk queue with the refusal
 # still present. No new claim attempt may replace its original diagnostic.
 original_hold = Ledger.claim_hold(DB, key)
 
@@ -330,6 +354,7 @@ if "restart" in modes do
     end
   end)
 
+  :sys.replace_state(lane.(key), &%{&1 | db: refusal_db})
   assert Ledger.claim_hold(DB, key) == original_hold
   assert queued.() == original
   http_ok.()
@@ -339,19 +364,7 @@ end
 root = Process.whereis(Tightbeam.Supervisor)
 before = children.()
 sibling_lane = lane.(other)
-# Remove only the synthetic conflicting source; no admitted actions exist.
-{:ok, []} =
-  DB.query(
-    DB,
-    "SELECT id FROM row_reaction_actions WHERE eventId='assignment-start:claim-assignment'"
-  )
-
-:ok =
-  DB.execute(
-    DB,
-    "DELETE FROM row_reaction_events WHERE org='recovery-admin' AND eventId='assignment-start:claim-assignment'"
-  )
-
+:ok = GenServer.call(refusal_db, {:mode, :clear})
 # Exercise the supported assignment repair handler, including replay.
 repair_call = %{
   verb: "repair-assignment",

@@ -46,7 +46,8 @@ defmodule Tightbeam.SessionLane do
     # diagnostic read can say why a queued turn is not starting. Cleared on a
     # start attempt that finds none.
     held: nil,
-    retry_claim_seq: nil,
+    retry_claim_target: nil,
+    retry_claim_result: nil,
     claim_failure: nil
   ]
 
@@ -104,18 +105,10 @@ defmodule Tightbeam.SessionLane do
     end
   end
 
-  @doc false
-  def claim_refused?(session_key) do
-    case Registry.lookup(Tightbeam.LaneRegistry, session_key) do
-      [{pid, _}] -> GenServer.call(pid, :claim_refused?)
-      [] -> false
-    end
-  end
-
   @doc "Retry a refused claim after its underlying condition has been corrected."
-  def retry_claim(session_key) do
+  def retry_claim(session_key, assignment_id, seq) do
     case Registry.lookup(Tightbeam.LaneRegistry, session_key) do
-      [{pid, _}] -> GenServer.call(pid, :retry_claim, :infinity)
+      [{pid, _}] -> GenServer.call(pid, {:retry_claim, assignment_id, seq}, :infinity)
       [] -> :no_lane
     end
   end
@@ -298,20 +291,40 @@ defmodule Tightbeam.SessionLane do
      }, state}
   end
 
-  def handle_call(:claim_refused?, _from, state),
-    do: {:reply, not is_nil(state.claim_failure), state}
+  def handle_call({:retry_claim, assignment_id, seq}, _from, state) do
+    case Ledger.claim_hold(state.db, state.session_key) do
+      %{seq: ^seq, assignmentId: ^assignment_id, readable: true} ->
+        target = %{assignment_id: assignment_id, seq: seq}
 
-  def handle_call(:retry_claim, _from, %{claim_failure: nil} = state),
-    do: {:reply, {:error, %{reason: "no refused claim is awaiting recovery"}}, state}
+        retried =
+          maybe_start(%{
+            state
+            | claim_failure: nil,
+              retry_claim_target: target,
+              retry_claim_result: nil
+          })
 
-  def handle_call(:retry_claim, _from, state) do
-    retried = maybe_start(%{state | claim_failure: nil, retry_claim_seq: state.claim_failure.seq})
-    # A busy/admission-deferred retry has not recovered the held head. Keep
-    # its durable refusal and require another explicit recovery request.
-    hold = Ledger.claim_hold(state.db, state.session_key)
-    retried = %{retried | retry_claim_seq: nil, claim_failure: hold}
-    reply = if hold, do: {:error, hold}, else: :ok
-    {:reply, reply, retried}
+        hold = Ledger.claim_hold(state.db, state.session_key)
+
+        reply =
+          case retried.retry_claim_result do
+            {:ok, ^seq} -> {:ok, seq}
+            {:error, reason} -> {:error, reason}
+            _ -> {:error, %{reason: "held claim was not resumed"}}
+          end
+
+        retried = %{
+          retried
+          | retry_claim_target: nil,
+            retry_claim_result: nil,
+            claim_failure: hold
+        }
+
+        {:reply, reply, retried}
+
+      _ ->
+        {:reply, {:error, %{reason: "held claim changed or is unreadable"}}, state}
+    end
   end
 
   def handle_call(:cancel_current, _from, %{task_ref: nil} = state),
@@ -803,7 +816,12 @@ defmodule Tightbeam.SessionLane do
   end
 
   defp claim_next(state) do
-    case Ledger.claim_next(state.db, state.session_key, state.lane_owner, state.retry_claim_seq) do
+    case Ledger.claim_next(
+           state.db,
+           state.session_key,
+           state.lane_owner,
+           state.retry_claim_target
+         ) do
       {:ok, turn} ->
         runner = state.runner
 
@@ -819,12 +837,38 @@ defmodule Tightbeam.SessionLane do
 
         state
         |> Map.put(:claim_failure, nil)
-        |> Map.put(:retry_claim_seq, nil)
+        |> Map.put(
+          :retry_claim_result,
+          if(state.retry_claim_target, do: {:ok, turn.seq}, else: nil)
+        )
+        |> Map.put(:retry_claim_target, nil)
         |> Map.put(:task_ref, task.ref)
         |> Map.put(:task_pid, task.pid)
         |> Map.put(:current_seq, turn.seq)
         |> Map.put(:current_message_id, turn.message_id)
         |> Map.put(:current_owner_lease, turn.owner_lease)
+
+      {:claim_reconcile, _seq} ->
+        # Readback proved this attempt committed, but its caller never
+        # dispatched a runner. Preserve the normal uncertain-turn disposition;
+        # only the existing explicit repair path can authorize another attempt.
+        recovered =
+          Ledger.recover_running_for_session(
+            state.db,
+            state.session_key,
+            state.lane_owner <> ":claim-reconciliation"
+          )
+
+        Enum.each(recovered, &notify_terminal(state, &1))
+
+        %{
+          state
+          | retry_claim_result:
+              {:error, %{reason: "committed claim requires outcome reconciliation"}}
+        }
+
+      {:claim_stale, reason} ->
+        %{state | retry_claim_result: {:error, reason}}
 
       {:claim_refused, failure} ->
         Logger.error(

@@ -70,13 +70,12 @@ defmodule Tightbeam.LedgerTest do
     seq = enqueue!(db, "k1", "uncertain claim")
     proxy = start_supervised!({UnconfirmedClaimDB, db})
 
-    assert_raise DB.Error, ~r/unconfirmed claim outcome; no dispatch or local retry/, fn ->
-      Ledger.claim_next(proxy, "k1", "lane")
-    end
+    assert {:claim_reconcile, ^seq} = Ledger.claim_next(proxy, "k1", "lane")
 
-    assert {:ok, [["running", nil]]} =
+    assert {:ok, [["running", diagnostic]]} =
              DB.query(db, "SELECT status,error FROM turns WHERE seq=?1", [seq])
 
+    assert diagnostic =~ "deterministic unconfirmed claim outcome"
     assert is_nil(Ledger.claim_hold(db, "k1"))
     assert :busy = Ledger.claim_next(db, "k1", "lane")
 
@@ -86,6 +85,50 @@ defmodule Tightbeam.LedgerTest do
                "SELECT count(*) FROM turn_lifecycle_events WHERE turnSeq=?1 AND kind='claimed'",
                [seq]
              )
+  end
+
+  test "a failed uncertainty fence refuses subsequent attempts until the writer proves no effects",
+       %{db: db} do
+    seq = enqueue!(db, "k1", "failed uncertainty fence")
+
+    proxy =
+      start_supervised!(
+        {Tightbeam.ClaimRefusalDB, db: db, session_key: "k1", mode: :failed_fence}
+      )
+
+    assert_raise DB.Error, ~r/claim reconciliation writer fence failed/, fn ->
+      Ledger.claim_next(proxy, "k1", "lane")
+    end
+
+    assert {:error, %DB.Error{message: "benign fixture unusable writer fence"}} =
+             Ledger.claim_next(proxy, "k1", "replacement-lane")
+
+    assert {:ok, [["queued", nil]]} =
+             DB.query(db, "SELECT status,error FROM turns WHERE seq=?1", [seq])
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               db,
+               "SELECT count(*) FROM turn_lifecycle_events WHERE turnSeq=?1 AND kind='claimed'",
+               [seq]
+             )
+
+    :ok = GenServer.call(proxy, {:mode, :clear})
+    assert {:ok, %{seq: ^seq}} = Ledger.claim_next(proxy, "k1", "replacement-lane")
+  end
+
+  test "a generic shared callback ArgumentError is not classified as a local hold", %{db: db} do
+    seq = enqueue!(db, "k1", "shared callback failure")
+
+    proxy =
+      start_supervised!({Tightbeam.ClaimRefusalDB, db: db, session_key: "k1", mode: :shared})
+
+    assert {:error, error} = Ledger.claim_next(proxy, "k1", "lane")
+    assert %ArgumentError{} = Tightbeam.ErrorDiagnostic.classified(error)
+    assert is_nil(Ledger.claim_hold(db, "k1"))
+
+    assert {:ok, [["queued", nil]]} =
+             DB.query(db, "SELECT status,error FROM turns WHERE seq=?1", [seq])
   end
 
   # wi_0b608f33: a lane asks for the next turn every time a turn ends, in the
