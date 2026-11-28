@@ -106,9 +106,9 @@ defmodule Tightbeam.SessionLane do
   end
 
   @doc "Retry a refused claim after its underlying condition has been corrected."
-  def retry_claim(session_key, assignment_id, seq) do
+  def retry_claim(session_key, assignment_id, seq, principal \\ nil) do
     case Registry.lookup(Tightbeam.LaneRegistry, session_key) do
-      [{pid, _}] -> GenServer.call(pid, {:retry_claim, assignment_id, seq}, :infinity)
+      [{pid, _}] -> GenServer.call(pid, {:retry_claim, assignment_id, seq, principal}, :infinity)
       [] -> :no_lane
     end
   end
@@ -291,10 +291,10 @@ defmodule Tightbeam.SessionLane do
      }, state}
   end
 
-  def handle_call({:retry_claim, assignment_id, seq}, _from, state) do
+  def handle_call({:retry_claim, assignment_id, seq, principal}, _from, state) do
     case Ledger.claim_hold(state.db, state.session_key) do
       %{seq: ^seq, assignmentId: ^assignment_id, readable: true} ->
-        target = %{assignment_id: assignment_id, seq: seq}
+        target = %{assignment_id: assignment_id, seq: seq, principal: principal}
 
         retried =
           maybe_start(%{

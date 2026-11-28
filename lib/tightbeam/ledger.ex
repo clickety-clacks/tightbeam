@@ -731,8 +731,13 @@ defmodule Tightbeam.Ledger do
                       event_key: "claimed",
                       producer_event_id: "ledger:claimed",
                       kind: "claimed",
-                      cause: "session-lane:claim",
-                      principal: "process:tightbeam",
+                      cause:
+                        if(retry_target && retry_target[:principal],
+                          do: "resume-claim",
+                          else: "session-lane:claim"
+                        ),
+                      principal:
+                        (retry_target && retry_target[:principal]) || "process:tightbeam",
                       owner_lease: owner_lease,
                       detail: %{v: 1, owner: owner},
                       at: now
@@ -932,7 +937,7 @@ defmodule Tightbeam.Ledger do
           seq: seq,
           sessionKey: session_key,
           assignmentId: assignment_id,
-          recovery: "resume",
+          recovery: if(is_nil(assignment_id), do: "resume-claim", else: "resume"),
           readable: false,
           requiresReconciliation: true,
           reason: "claim refusal diagnostic is unreadable; queued head remains held",

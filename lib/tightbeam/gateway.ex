@@ -1915,6 +1915,7 @@ defmodule Tightbeam.Gateway do
           cancel_result(db, call)
         end
       end,
+      {"resume-claim", []} => fn call -> resume_claim_result(db, call) end,
       {"settle-turn", ["turn.ended", "session.updated"]} => fn call ->
         settle_turn_result(db, call)
       end,
@@ -5541,6 +5542,86 @@ defmodule Tightbeam.Gateway do
         %{ok: false, code: "not_running", message: "no turn in flight"}
     end
   end
+
+  # Unassigned queue heads have no assignment repair route. This command is
+  # exact-head only; the lane and writer repeat the binding and evidence checks.
+  defp resume_claim_result(db, call) do
+    key = call.params[:session_key]
+    seq = call.params[:turn_seq]
+
+    with true <- is_binary(key) and key != "" and is_integer(seq) and seq > 0,
+         :ok <- repair_authorized(db, call, nil),
+         {:ok, rows} <-
+           DB.query(
+             db,
+             """
+             SELECT t.assignmentId,e.cause FROM turns t
+             LEFT JOIN turn_lifecycle_events e ON e.turnSeq=t.seq AND e.kind='claimed'
+             WHERE t.sessionKey=?1 AND t.seq=?2
+             """,
+             [key, seq]
+           ) do
+      case rows do
+        [[nil, "resume-claim"]] ->
+          %{ok: true, sessionKey: key, turnSeq: seq, action: "resume", alreadyResumed: true}
+
+        [[nil, nil]] ->
+          case Ledger.claim_hold(db, key) do
+            %{seq: ^seq, assignmentId: nil, readable: true} ->
+              with :ok <- LaneManager.ensure_lane_quiet(key),
+                   {:ok, ^seq} <-
+                     Tightbeam.SessionLane.retry_claim(
+                       key,
+                       nil,
+                       seq,
+                       repair_principal(call.principal)
+                     ) do
+                %{
+                  ok: true,
+                  sessionKey: key,
+                  turnSeq: seq,
+                  action: "resume",
+                  alreadyResumed: false
+                }
+              else
+                _ ->
+                  %{
+                    ok: false,
+                    code: "claim_not_resumed",
+                    message:
+                      "exact head remains unresolved; inspect session-diagnose before retry"
+                  }
+              end
+
+            _ ->
+              resume_claim_mismatch()
+          end
+
+        _ ->
+          resume_claim_mismatch()
+      end
+    else
+      {:error, code, message} ->
+        %{ok: false, code: code, message: message}
+
+      {:error, reason} ->
+        %{ok: false, code: "claim_read_failed", message: inspect(reason)}
+
+      _ ->
+        %{
+          ok: false,
+          code: "invalid_request",
+          message: "resume-claim requires exact sessionKey and positive turnSeq"
+        }
+    end
+  end
+
+  defp resume_claim_mismatch,
+    do: %{
+      ok: false,
+      code: "claim_resume_mismatch",
+      message: "expected readable unassigned held head; assigned heads use repair-assignment"
+    }
 
   defp settle_turn_result(db, call) do
     with true <- admin_caller?(db, call),

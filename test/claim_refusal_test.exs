@@ -1,7 +1,7 @@
 defmodule Tightbeam.ClaimRefusalTest do
   use Tightbeam.TestCase, async: false
 
-  for mode <- ["same-runtime", "restart", "inconclusive"] do
+  for mode <- ["same-runtime", "restart", "inconclusive", "unassigned"] do
     @tag :tmp_dir
     @tag timeout: 180_000
     test "the real gateway contains failed claims and recovers FIFO: #{mode}", %{tmp_dir: tmp} do

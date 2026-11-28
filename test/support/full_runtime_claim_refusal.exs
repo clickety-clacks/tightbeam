@@ -167,19 +167,20 @@ http_ok.()
 
 other = "agent:claim:sibling"
 
-Org.create(DB, %{
-  session_key: other,
-  display_name: "Sibling",
-  owner_user_id: "recovery-admin",
-  origin: "user:recovery-admin",
-  archetype: "agentic-engineering.coder",
-  identity_name: "agentic-engineering.coder",
-  identity_revision: Tightbeam.Identity.live_revision!(arena),
-  host: "testhost",
-  harness: "fixture",
-  provider: "fixture_provider",
-  model: Model.new("fixture-model")
-})
+other_session =
+  Org.create(DB, %{
+    session_key: other,
+    display_name: "Sibling",
+    owner_user_id: "recovery-admin",
+    origin: "user:recovery-admin",
+    archetype: "agentic-engineering.coder",
+    identity_name: "agentic-engineering.coder",
+    identity_revision: Tightbeam.Identity.live_revision!(arena),
+    host: "testhost",
+    harness: "fixture",
+    provider: "fixture_provider",
+    model: Model.new("fixture-model")
+  })
 
 # A test-only DB composition proxy injects a benign record-specific refusal
 # inside the real writer's transaction, before commit. No event
@@ -188,7 +189,11 @@ Org.create(DB, %{
   Tightbeam.ClaimRefusalDB.start_link(
     db: DB,
     session_key: key,
-    mode: if("inconclusive" in modes, do: :inconclusive, else: :local)
+    mode:
+      if(Enum.any?(modes, &(&1 in ["inconclusive", "unassigned"])),
+        do: :inconclusive,
+        else: :local
+      )
   )
 
 :sys.replace_state(Tightbeam.LaneManager, &%{&1 | db: refusal_db})
@@ -237,7 +242,11 @@ end
           origin: "user:recovery-admin",
           prompt: prompt,
           assignment_id:
-            if(message_id == "claim-first", do: "claim-assignment", else: "other-assignment")
+            if("unassigned" in modes,
+              do: nil,
+              else:
+                if(message_id == "claim-first", do: "claim-assignment", else: "other-assignment")
+            )
         })
     end
   end)
@@ -277,6 +286,47 @@ end
 
 {:ok, [[first, "queued"], [second, "queued"]]} = original = queued.()
 assert first < second
+
+# Use the authenticated public route for unassigned recovery, including its
+# parameter decoding and normal dispatch audit. Only synthetic credentials exist.
+{:ok, _} = Application.ensure_all_started(:inets)
+
+resume_public = fn seq ->
+  listener =
+    Enum.find_value(children.(), fn
+      {{Bandit, _}, pid} -> pid
+      {Bandit, pid} -> pid
+      _ -> nil
+    end)
+
+  {:ok, {_address, port}} = ThousandIsland.listener_info(listener)
+
+  {:ok, {{_, status, _}, _, body}} =
+    :httpc.request(
+      :post,
+      {~c"http://127.0.0.1:#{port}/agent/dispatch",
+       [
+         {~c"authorization", ~c"Bearer #{other_session.cli_token}"},
+         {~c"x-tightbeam-cli-version",
+          String.to_charlist(Tightbeam.CliCompatibility.required_version())}
+       ], ~c"application/json",
+       JSON.encode!(%{verb: "resume-claim", params: %{sessionKey: key, turnSeq: seq}})},
+      [],
+      []
+    )
+
+  assert status in [200, 400, 409, 422], to_string(body)
+  JSON.decode!(to_string(body))
+end
+
+if "unassigned" in modes do
+  assert %{requiresReconciliation: true, seq: ^first} = Ledger.claim_hold(DB, key)
+  refused = resume_public.(first)
+  assert inspect(refused) =~ "claim_not_resumed"
+  assert inspect(resume_public.(second)) =~ "claim_resume_mismatch"
+else
+  assert inspect(resume_public.(first)) =~ "claim_resume_mismatch"
+end
 
 if "inconclusive" in modes do
   assert %{requiresReconciliation: true, seq: ^first} = Ledger.claim_hold(DB, key)
@@ -392,8 +442,24 @@ repair_call = %{
   }
 }
 
-assert %{ok: true, action: "resume"} = repaired = handlers["repair-assignment"].(repair_call)
-assert handlers["repair-assignment"].(repair_call) == repaired
+if "unassigned" in modes do
+  result = resume_public.(first)
+  assert %{"result" => %{"ok" => true, "turnSeq" => ^first, "alreadyResumed" => false}} = result
+
+  assert {:ok, [["session:" <> _caller, "resume-claim"]]} =
+           DB.query(
+             DB,
+             "SELECT principal,cause FROM turn_lifecycle_events WHERE turnSeq=?1 AND kind='claimed'",
+             [first]
+           )
+
+  assert %{"result" => %{"ok" => true, "turnSeq" => ^first, "alreadyResumed" => true}} =
+           resume_public.(first)
+else
+  assert %{ok: true, action: "resume"} = repaired = handlers["repair-assignment"].(repair_call)
+  assert handlers["repair-assignment"].(repair_call) == repaired
+end
+
 await.(fn -> match?({:ok, [[_, "delivered"], [_, "delivered"]]}, queued.()) end)
 
 {:ok, [[first_started, first_ended], [second_started, _]]} =
