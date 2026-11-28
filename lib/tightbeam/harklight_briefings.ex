@@ -43,7 +43,7 @@ defmodule Tightbeam.HarklightBriefings do
     with :ok <- active_admin_origin(db, call, Keyword.get(opts, :authorized, false)),
          true <- is_integer(limit) and limit >= 0 and limit <= @admission_limit,
          {:ok, owner_user_id} <- owner_user_id(db, call),
-         requests when is_list(requests) <- Escalation.list(db, call, "all"),
+         {:ok, requests, coverage} <- listing_coverage(Escalation.list(db, call, "all")),
          {:ok, operations} <- send_operations(db) do
       rule = briefing_rule(owner_user_id)
 
@@ -66,7 +66,7 @@ defmodule Tightbeam.HarklightBriefings do
           end
         end)
 
-      report(owner_user_id, limit, length(requests), final)
+      Map.merge(report(owner_user_id, limit, length(requests), final), coverage)
     else
       false -> failure("invalid_harklight_briefing_limit", "limit must be between 0 and 100")
       {:error, code, message} -> failure(code, message)
@@ -77,6 +77,13 @@ defmodule Tightbeam.HarklightBriefings do
   rescue
     error -> failure("harklight_briefing_catchup_unavailable", Exception.message(error))
   end
+
+  defp listing_coverage(requests) when is_list(requests), do: {:ok, requests, %{}}
+
+  defp listing_coverage(%{decision_requests: requests, partial: true, omissions: omissions}),
+    do: {:ok, requests, %{partial: true, omissions: omissions}}
+
+  defp listing_coverage(error), do: error
 
   @doc false
   def reserve_send(db, call, request_id) do

@@ -1255,6 +1255,7 @@ defmodule Tightbeam.Gateway do
                    admin: admin_caller?(db, call)
                  ) do
               %{code: _} = error -> error
+              %{decision_requests: _} = partial -> partial
               requests -> %{decision_requests: requests}
             end
 
