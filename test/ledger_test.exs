@@ -209,7 +209,8 @@ defmodule Tightbeam.LedgerTest do
 
     turn_lookups =
       Enum.filter(claimed ++ busy ++ empty, fn {sql, _params} ->
-        sql =~ ~r/FROM turns(\s+AS t)?\s+WHERE\s+(t\.)?sessionKey\s*=\s*\?1/
+        sql =~
+          ~r/FROM turns(\s+AS t|\s+INDEXED BY turns_pending)?\s+WHERE\s+(t\.)?sessionKey\s*=\s*\?1/
       end)
 
     assert turn_lookups != []

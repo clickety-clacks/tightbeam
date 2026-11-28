@@ -599,7 +599,7 @@ defmodule Tightbeam.Ledger do
     DB.transaction(db, fn txn ->
       case Txn.q(
              txn,
-             "SELECT seq,status,owner,startedAt FROM turns WHERE sessionKey=?1 AND status IN ('queued','running') ORDER BY seq LIMIT 1",
+             "SELECT seq,status,owner,startedAt FROM turns INDEXED BY turns_pending WHERE sessionKey=?1 AND status IN ('queued','running') ORDER BY seq LIMIT 1",
              [session_key]
            ) do
         [[seq, "queued", nil, nil]] ->
@@ -865,7 +865,7 @@ defmodule Tightbeam.Ledger do
           {[["queued", nil, nil]], []} ->
             if Txn.q(
                  txn,
-                 "SELECT seq FROM turns WHERE sessionKey=?1 AND status IN ('queued','running') ORDER BY seq LIMIT 1",
+                 "SELECT seq FROM turns INDEXED BY turns_pending WHERE sessionKey=?1 AND status IN ('queued','running') ORDER BY seq LIMIT 1",
                  [session_key]
                ) == [[seq]], do: :not_committed, else: :changed
 
@@ -1032,7 +1032,7 @@ defmodule Tightbeam.Ledger do
         [[^seq, "queued"]] =
           Txn.q(
             txn,
-            "SELECT seq,status FROM turns WHERE sessionKey=?1 AND status IN ('queued','running') ORDER BY seq LIMIT 1",
+            "SELECT seq,status FROM turns INDEXED BY turns_pending WHERE sessionKey=?1 AND status IN ('queued','running') ORDER BY seq LIMIT 1",
             [session_key]
           )
 

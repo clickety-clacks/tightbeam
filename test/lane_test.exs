@@ -72,8 +72,8 @@ defmodule Tightbeam.LaneTest do
     first = enqueue!(ctx.db, "k1", "held")
     second = enqueue!(ctx.db, "k1", "successor")
 
-    :ok =
-      DB.execute(ctx.db, "UPDATE turns SET error='claim-refused/v1:{unreadable' WHERE seq=?1", [
+    {:ok, _} =
+      DB.query(ctx.db, "UPDATE turns SET error='claim-refused/v1:{unreadable' WHERE seq=?1", [
         first
       ])
 

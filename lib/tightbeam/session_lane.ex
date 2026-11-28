@@ -265,7 +265,8 @@ defmodule Tightbeam.SessionLane do
       lane_owner: "lane:#{inspect(self())}:#{System.unique_integer([:positive])}"
     }
 
-    state = %{state | claim_failure: Ledger.claim_hold(state.db, state.session_key)}
+    # Let the supervisor finish starting this lane before owed DB work can wait.
+    send(self(), :load_claim_hold)
 
     Tightbeam.HarklightWakes.origin_ready(state.session_key)
     report_state(state, nil)
@@ -660,6 +661,10 @@ defmodule Tightbeam.SessionLane do
   def handle_cast(:nudge, state), do: {:noreply, maybe_start(state)}
 
   @impl true
+  def handle_info(:load_claim_hold, state) do
+    {:noreply, %{state | claim_failure: Ledger.claim_hold(state.db, state.session_key)}}
+  end
+
   def handle_info(:nudge, %{reservation_token: token} = state) when not is_nil(token),
     do: {:noreply, %{state | deferred_drain: true}}
 
