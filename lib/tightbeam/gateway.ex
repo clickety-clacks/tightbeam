@@ -5614,12 +5614,13 @@ defmodule Tightbeam.Gateway do
       turnStatus: status
     }
 
-    if status == "failed_unknown" do
+    if status in ["queued", "failed_unknown"] do
       Map.merge(common, %{
         ok: false,
         code: "claim_outcome_unknown",
         disposition: "reconciliation_required",
-        message: "claim committed but execution outcome is unknown; no new claim was attempted"
+        message:
+          "recovery receipt exists but the turn requires reconciliation; no new claim was attempted"
       })
     else
       Map.merge(common, %{ok: true, disposition: "claim_committed"})

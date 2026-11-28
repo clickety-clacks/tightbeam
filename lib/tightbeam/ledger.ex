@@ -955,7 +955,7 @@ defmodule Tightbeam.Ledger do
       SELECT t.status,t.error,e.principal FROM events e JOIN turns t
         ON t.seq=json_extract(e.payload,'$.turnSeq') AND t.sessionKey=e.sessionKey
       WHERE e.sessionKey=?1 AND e.verb='resume-claim-committed'
-        AND t.seq=?2 AND t.assignmentId IS NULL
+        AND json_extract(e.payload,'$.turnSeq')=?2 AND t.seq=?2 AND t.assignmentId IS NULL
       ORDER BY e.id DESC LIMIT 1
       """,
       [session_key, seq]

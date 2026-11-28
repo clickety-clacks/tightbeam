@@ -169,6 +169,35 @@ defmodule Tightbeam.LedgerTest do
       :ok = Ledger.finish(db, seq, "delivered", nil, owner_lease: turn.owner_lease)
     end
 
+    {:ok, :ok} =
+      DB.transaction(db, fn txn ->
+        for n <- 1..200 do
+          Tightbeam.EventLog.append_event_in_txn(
+            txn,
+            "verb",
+            "unrelated-audit",
+            "process:fixture",
+            "k1",
+            %{n: n},
+            {:process, "fixture"},
+            n
+          )
+
+          Tightbeam.EventLog.append_event_in_txn(
+            txn,
+            "verb",
+            "resume-claim-committed",
+            "process:fixture",
+            "k1",
+            %{turnSeq: -n, ownerLease: "fixture"},
+            {:process, "fixture"},
+            n
+          )
+        end
+
+        :ok
+      end)
+
     enqueue!(db, "k1", "next")
 
     assert {{:ok, turn}, claimed} =
@@ -185,6 +214,21 @@ defmodule Tightbeam.LedgerTest do
 
     assert turn_lookups != []
 
+    receipt_lookups =
+      Enum.filter(claimed, fn {sql, _} ->
+        sql =~ "FROM events" and sql =~ "resume-claim-committed"
+      end)
+
+    assert receipt_lookups != [], "must capture the actual ordinary-claim receipt absence query"
+
+    for {sql, params} <- receipt_lookups do
+      {:ok, plan} = DB.query(db, "EXPLAIN QUERY PLAN " <> sql, params)
+      details = Enum.map_join(plan, "\n", &List.last/1)
+      assert details =~ "SEARCH events USING INDEX events_resume_claim_turn", details
+      assert details =~ "sessionKey=? AND <expr>=?", details
+      refute details =~ "USING INDEX events_session", details
+    end
+
     for {sql, params} <- turn_lookups do
       {:ok, plan} = DB.query(db, "EXPLAIN QUERY PLAN " <> sql, params)
       details = Enum.map_join(plan, "\n", &List.last/1)
@@ -192,6 +236,39 @@ defmodule Tightbeam.LedgerTest do
       refute details =~ "turns_session",
              "walks the session's turn history:\n#{sql}\n#{details}"
     end
+  end
+
+  test "a queued head with a recovery receipt remains inconclusive on public replay", %{db: db} do
+    seq = enqueue!(db, "k1", "held receipt")
+
+    {:ok, _} =
+      DB.transaction(db, fn txn ->
+        Tightbeam.EventLog.append_event_in_txn(
+          txn,
+          "verb",
+          "resume-claim-committed",
+          "process:fixture",
+          "k1",
+          %{v: 1, turnSeq: seq, ownerLease: "synthetic-receipt"},
+          {:process, "fixture"},
+          1
+        )
+      end)
+
+    assert {:claim_refused, %{seq: ^seq, requiresReconciliation: true}} =
+             Ledger.claim_next(db, "k1", "lane")
+
+    original = Ledger.claim_hold(db, "k1")
+    handler = Tightbeam.Gateway.handlers(%{db: db})["resume-claim"]
+    call = %{params: %{session_key: "k1", turn_seq: seq}, principal: {:process, "fixture"}}
+
+    assert %{ok: false, disposition: "reconciliation_required", turnStatus: "queued"} =
+             handler.(call)
+
+    assert Ledger.claim_hold(db, "k1") == original
+
+    assert {:ok, [["queued", nil, nil]]} =
+             DB.query(db, "SELECT status,owner,startedAt FROM turns WHERE seq=?1", [seq])
   end
 
   # Every statement the database owner runs while `fun` runs.

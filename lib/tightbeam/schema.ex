@@ -2095,6 +2095,7 @@ defmodule Tightbeam.Schema do
     :ok = ensure_decision_request_collection_indexes(db)
     :ok = ensure_rest_wake_collection_indexes(db)
     :ok = ensure_denied_principal_index(db)
+    :ok = ensure_claim_resume_receipt_index(db)
 
     # Batch-aware supervision guards reference notice_batches, so install them
     # only after all predecessor migrations and refusal checks have completed
@@ -3656,6 +3657,24 @@ defmodule Tightbeam.Schema do
         raise ShapeError,
           message:
             "wake retry source migration failed and rolled back: #{Exception.message(error)}"
+    end
+  end
+
+  # Build the exact receipt access path in migration context before runtime.
+  defp ensure_claim_resume_receipt_index(db) do
+    case DB.migration_transaction(db, :claim_resume_receipt_index, [], [], fn txn ->
+           Txn.exec(txn, """
+           CREATE INDEX IF NOT EXISTS events_resume_claim_turn
+           ON events(sessionKey, json_extract(payload,'$.turnSeq'), id)
+           WHERE verb='resume-claim-committed'
+           """)
+         end) do
+      {:ok, :ok} ->
+        :ok
+
+      {:error, error} ->
+        raise ShapeError,
+          message: "claim recovery receipt index migration failed: #{Exception.message(error)}"
     end
   end
 
