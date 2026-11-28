@@ -87,6 +87,32 @@ defmodule Tightbeam.LedgerTest do
              )
   end
 
+  test "successful but inconclusive outcome readback holds its head without changing claim evidence",
+       %{db: db} do
+    seq = enqueue!(db, "k1", "inconclusive readback")
+
+    proxy =
+      start_supervised!(
+        {Tightbeam.ClaimRefusalDB, db: db, session_key: "k1", mode: :inconclusive_readback}
+      )
+
+    assert {:claim_refused, %{seq: ^seq, requiresReconciliation: true}} =
+             Ledger.claim_next(proxy, "k1", "lane")
+
+    assert {:ok, [["queued", nil, nil]]} =
+             DB.query(db, "SELECT status,owner,startedAt FROM turns WHERE seq=?1", [seq])
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               db,
+               "SELECT count(*) FROM turn_lifecycle_events WHERE turnSeq=?1 AND kind='claimed'",
+               [seq]
+             )
+
+    assert {:claim_refused, %{seq: ^seq, requiresReconciliation: true}} =
+             Ledger.claim_next(db, "k1", "replacement")
+  end
+
   test "a failed uncertainty fence refuses subsequent attempts until the writer proves no effects",
        %{db: db} do
     seq = enqueue!(db, "k1", "failed uncertainty fence")

@@ -184,7 +184,13 @@ Org.create(DB, %{
 # A test-only DB composition proxy injects a benign record-specific refusal
 # inside the real writer's transaction, before commit. No event
 # identity, custody state or production injection setting is changed.
-{:ok, refusal_db} = Tightbeam.ClaimRefusalDB.start_link(db: DB, session_key: key)
+{:ok, refusal_db} =
+  Tightbeam.ClaimRefusalDB.start_link(
+    db: DB,
+    session_key: key,
+    mode: if("inconclusive" in modes, do: :inconclusive, else: :local)
+  )
+
 :sys.replace_state(Tightbeam.LaneManager, &%{&1 | db: refusal_db})
 
 case Registry.lookup(Tightbeam.LaneRegistry, key) do
@@ -272,6 +278,11 @@ end
 {:ok, [[first, "queued"], [second, "queued"]]} = original = queued.()
 assert first < second
 
+if "inconclusive" in modes do
+  assert %{requiresReconciliation: true, seq: ^first} = Ledger.claim_hold(DB, key)
+  assert {:error, _} = SessionLane.retry_claim(key, "claim-assignment", first)
+end
+
 assert {:ok, [[nil, nil], [nil, nil]]} =
          DB.query(DB, "SELECT startedAt,owner FROM turns WHERE sessionKey=?1 ORDER BY seq", [key])
 
@@ -282,12 +293,15 @@ assert {:ok, [[0]]} =
            [first, second]
          )
 
+original_diagnostic = Ledger.claim_hold(DB, key)
+
 for _ <- 1..100 do
   SessionLane.nudge(key)
   SessionLane.repair(key, true)
 end
 
 assert lane.(key) == failed_lane
+assert Ledger.claim_hold(DB, key) == original_diagnostic
 assert queued.() == original
 assert Process.whereis(Tightbeam.Supervisor) == root
 assert children.() == before

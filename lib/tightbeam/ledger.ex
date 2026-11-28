@@ -581,8 +581,14 @@ defmodule Tightbeam.Ledger do
           | {:error, term()}
   def claim_next(db \\ Tightbeam.DB, session_key, owner, retry_target \\ nil) do
     case claim_candidate(db, session_key) do
-      {:ok, expected_seq} -> claim_expected(db, session_key, owner, retry_target, expected_seq)
-      {:error, reason} -> {:error, reason}
+      {:ok, {:inconclusive, seq, reason}} ->
+        park_claim(db, session_key, seq, %RuntimeError{message: reason}, true)
+
+      {:ok, expected_seq} ->
+        claim_expected(db, session_key, owner, retry_target, expected_seq)
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
@@ -597,14 +603,15 @@ defmodule Tightbeam.Ledger do
              [session_key]
            ) do
         [[seq, "queued", nil, nil]] ->
-          [] =
-            Txn.q(
-              txn,
-              "SELECT 1 FROM turn_lifecycle_events WHERE turnSeq=?1 AND kind='claimed' LIMIT 1",
-              [seq]
-            )
+          if queued_claim_clear_in_txn?(txn, seq) do
+            seq
+          else
+            {:inconclusive, seq, "queued head has prior claim evidence; requires reconciliation"}
+          end
 
-          seq
+        [[seq, "queued", _, _]] ->
+          {:inconclusive, seq,
+           "queued head has unresolved ownership or start evidence; requires reconciliation"}
 
         [[_seq, "running", _, _]] ->
           nil
@@ -633,6 +640,9 @@ defmodule Tightbeam.Ledger do
               {:claim_stale, %{reason: "held claim changed or its diagnostic is unreadable"}}
 
             hold && is_nil(retry_target) ->
+              {:claim_refused, hold}
+
+            hold && hold.requiresReconciliation && not queued_claim_clear_in_txn?(txn, hold.seq) ->
               {:claim_refused, hold}
 
             true ->
@@ -822,14 +832,14 @@ defmodule Tightbeam.Ledger do
 
         case {row, claims} do
           {[["queued", nil, nil]], []} ->
-            [[^seq]] =
-              Txn.q(
-                txn,
-                "SELECT seq FROM turns WHERE sessionKey=?1 AND status IN ('queued','running') ORDER BY seq LIMIT 1",
-                [session_key]
-              )
+            if Txn.q(
+                 txn,
+                 "SELECT seq FROM turns WHERE sessionKey=?1 AND status IN ('queued','running') ORDER BY seq LIMIT 1",
+                 [session_key]
+               ) == [[seq]], do: :not_committed, else: :changed
 
-            :not_committed
+          {[["queued", _, _]], _} ->
+            :inconclusive_head
 
           {[["running", ^owner, started]], [[^lease]]} when is_integer(started) ->
             diagnostic =
@@ -858,6 +868,15 @@ defmodule Tightbeam.Ledger do
           _ -> {:error, reason}
         end
 
+      {:ok, :inconclusive_head} ->
+        park_claim(
+          db,
+          session_key,
+          seq,
+          %RuntimeError{message: "claim evidence requires reconciliation: " <> inspect(reason)},
+          true
+        )
+
       {:ok, :committed} ->
         {:claim_reconcile, seq}
 
@@ -874,6 +893,19 @@ defmodule Tightbeam.Ledger do
           message:
             "claim reconciliation writer fence failed; no retry authorized: #{inspect(reason)}; #{inspect(fence_error)}"
     end
+  end
+
+  defp queued_claim_clear_in_txn?(txn, seq) do
+    Txn.q(
+      txn,
+      "SELECT 1 FROM turns WHERE seq=?1 AND status='queued' AND owner IS NULL AND startedAt IS NULL",
+      [seq]
+    ) == [[1]] and
+      Txn.q(
+        txn,
+        "SELECT 1 FROM turn_lifecycle_events WHERE turnSeq=?1 AND kind='claimed' LIMIT 1",
+        [seq]
+      ) == []
   end
 
   def claim_hold(db, session_key) do
@@ -902,6 +934,7 @@ defmodule Tightbeam.Ledger do
           assignmentId: assignment_id,
           recovery: "resume",
           readable: false,
+          requiresReconciliation: true,
           reason: "claim refusal diagnostic is unreadable; queued head remains held",
           since: nil
         }
@@ -909,10 +942,22 @@ defmodule Tightbeam.Ledger do
         case encoded do
           @claim_hold_prefix <> body ->
             case JSON.decode(body) do
-              {:ok, %{"reason" => reason, "since" => since}}
+              {:ok, %{"reason" => reason, "since" => since} = data}
               when is_binary(reason) and byte_size(reason) > 0 and is_integer(since) and
                      since >= 0 ->
-                %{basic | reason: String.slice(reason, 0, 512), since: since, readable: true}
+                reconciliation = Map.get(data, "requiresReconciliation", false)
+
+                if is_boolean(reconciliation) do
+                  %{
+                    basic
+                    | reason: String.slice(reason, 0, 512),
+                      since: since,
+                      readable: true,
+                      requiresReconciliation: reconciliation
+                  }
+                else
+                  basic
+                end
 
               _ ->
                 basic
@@ -927,7 +972,7 @@ defmodule Tightbeam.Ledger do
     end
   end
 
-  defp park_claim(db, session_key, seq, reason) do
+  defp park_claim(db, session_key, seq, reason, reconciliation \\ false) do
     {:ok, hold} =
       DB.transaction(db, fn txn ->
         [[^seq, "queued"]] =
@@ -937,19 +982,51 @@ defmodule Tightbeam.Ledger do
             [session_key]
           )
 
-        hold = %{
-          reason:
-            String.slice(Tightbeam.ErrorDiagnostic.redact_text(Exception.message(reason)), 0, 512),
-          since: System.system_time(:millisecond)
-        }
+        previous = claim_hold_in_txn(txn, session_key)
 
-        Txn.q(txn, "UPDATE turns SET error=?2 WHERE seq=?1 AND status='queued'", [
-          seq,
-          @claim_hold_prefix <> JSON.encode!(hold)
-        ])
+        if reconciliation && previous && previous.requiresReconciliation do
+          previous
+        else
+          [[original_error]] = Txn.q(txn, "SELECT error FROM turns WHERE seq=?1", [seq])
 
-        1 = Txn.changes(txn)
-        claim_hold_in_txn(txn, session_key)
+          original_error =
+            case original_error do
+              @claim_hold_prefix <> body ->
+                case JSON.decode(body) do
+                  {:ok, data} when is_map(data) ->
+                    case Map.get(data, "previousDiagnostic", original_error) do
+                      nil when reconciliation -> original_error
+                      prior -> prior
+                    end
+
+                  _ ->
+                    original_error
+                end
+
+              _ ->
+                original_error
+            end
+
+          hold = %{
+            reason:
+              String.slice(
+                Tightbeam.ErrorDiagnostic.redact_text(Exception.message(reason)),
+                0,
+                512
+              ),
+            since: System.system_time(:millisecond),
+            requiresReconciliation: reconciliation,
+            previousDiagnostic: original_error
+          }
+
+          Txn.q(txn, "UPDATE turns SET error=?2 WHERE seq=?1 AND status='queued'", [
+            seq,
+            @claim_hold_prefix <> JSON.encode!(hold)
+          ])
+
+          1 = Txn.changes(txn)
+          claim_hold_in_txn(txn, session_key)
+        end
       end)
 
     {:claim_refused, hold}
