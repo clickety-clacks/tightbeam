@@ -12,6 +12,7 @@ defmodule Tightbeam.Wire.RouterTest do
     DB,
     Devices,
     Dispatch,
+    EventLog,
     Gateway,
     HarnessHealth,
     Org,
@@ -1473,8 +1474,22 @@ defmodule Tightbeam.Wire.RouterTest do
     Hub.delivered(Hub, self())
     refute_receive {:firehose_notice, _}
 
-    assert [_notice] =
+    assert [notice] =
              Enum.filter(Wakes.list_pending(ctx.db), &(&1.prompt == "Memento approval consumed"))
+
+    assert [event] =
+             Enum.filter(EventLog.lifecycle_events(ctx.db), fn event ->
+               event.kind == "rule_notice" and event.subject == notice.wake_id
+             end)
+
+    assert %{
+             "edge" => "row-commit",
+             "cause" => %{
+               "domain" => "decision_request",
+               "row_id" => ^request,
+               "field" => %{"name" => "status", "old" => "ruled", "new" => "consumed"}
+             }
+           } = JSON.decode!(event.detail)
   end
 
   test "standalone memento-set uses one ruling and stores the approved value", ctx do
@@ -5266,6 +5281,7 @@ defmodule Tightbeam.Wire.RouterTest do
     [[rule]]
     name = "observe-memento-consumption"
     verb = "attest"
+    archetypes = ["*"]
     edges = ["row-commit"]
     effect = "notice"
     text = "Record the consumed authorization"
