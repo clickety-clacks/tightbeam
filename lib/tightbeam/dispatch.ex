@@ -198,6 +198,10 @@ defmodule Tightbeam.Dispatch do
         best_effort_denial(db, verb, origin, principal, session_key, error)
         {:error, error}
 
+      prepared when verb == "memento-set" ->
+        # The single write evaluates and spends its approval in its transaction.
+        dispatch_to_handler(db, handlers, prepared, verb, origin, principal, session_key)
+
       prepared ->
         dispatch_prepared_through_rail(
           db,
