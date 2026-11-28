@@ -220,7 +220,8 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
         | Command::GithubAuthCheck { .. }
         | Command::UpdateClients { .. }
         | Command::Assimilate(_)
-        | Command::SessionConnect { .. } => {
+        | Command::SessionConnect { .. }
+        | Command::DecisionWatch { .. } => {
             Err("command does not dispatch through /agent/dispatch".to_owned())
         }
         Command::Wake {
@@ -4288,6 +4289,10 @@ fn redact_tokens(text: &str) -> String {
 }
 
 pub fn run(command: Command) -> Result<(), String> {
+    if let Command::DecisionWatch { owner } = command {
+        return crate::session_connect::run_decision_watch(owner);
+    }
+
     if let Command::SessionConnect {
         identity,
         session_key,
@@ -4410,7 +4415,7 @@ where
         }
         Command::UpdateClients { identity } => crate::ceremonies::update_clients(&identity),
         Command::Assimilate(args) => crate::ceremonies::assimilate(args),
-        Command::SessionConnect { .. } => {
+        Command::SessionConnect { .. } | Command::DecisionWatch { .. } => {
             unreachable!("session-connect is routed before the shared dispatcher")
         }
         Command::GithubAuthCheck { text_template } => {
@@ -4822,6 +4827,7 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::Doctor { .. }
         | Command::ToolCallObserved
         | Command::GithubAuthCheck { .. }
+        | Command::DecisionWatch { .. }
         | Command::UpdateClients { .. }
         | Command::Assimilate(_) => None,
     }

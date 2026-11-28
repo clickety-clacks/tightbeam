@@ -380,6 +380,9 @@ pub enum Command {
         session_key: String,
         display_name: String,
     },
+    DecisionWatch {
+        owner: String,
+    },
     SessionConnect {
         identity: Identity,
         session_key: String,
@@ -1222,6 +1225,7 @@ COMMANDS:
   session-rename --session <key> --display-name <label>
       Change a session's display name without changing its stable session key.
 
+  decision-watch --as-user <userId>
   session-connect --session <sessionKey> [--as-user <userId> | --as-process <name>]
       Run the persistent NDJSON stdin/stdout connection for one selected session.
       Its initial snapshot includes existing wake prompts and delivery status.
@@ -3957,6 +3961,14 @@ fn parse_flags(
                     .cloned()
                     .ok_or("--display-name is required")?,
             })
+        }
+        "decision-watch" => {
+            let usage = "usage: tightbeam decision-watch --as-user <userId>";
+            if parsed.positional.len() != 1 || flags.len() != 1 {
+                return Err(usage.to_owned());
+            }
+            let owner = nonempty(flags, "as-user").ok_or_else(|| usage.to_owned())?;
+            Ok(Command::DecisionWatch { owner })
         }
         "session-connect" => {
             let usage = "usage: tightbeam session-connect --session <sessionKey> [--as-user <userId> | --as-process <name>]";

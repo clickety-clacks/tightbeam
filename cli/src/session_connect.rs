@@ -223,6 +223,93 @@ fn is_org_credential(endpoint: &Endpoint) -> bool {
     endpoint.token.starts_with("tbc_")
 }
 
+/// Stream only scoped decision lifecycle notices. The caller can start one bounded
+/// catch-up after subscription_ready and reconnect on a reported disconnect.
+pub fn run_decision_watch(owner: String) -> Result<(), String> {
+    let endpoint = dispatch::discover().map_err(|_| "gateway discovery failed".to_owned())?;
+    if !is_org_credential(&endpoint) {
+        return Err(
+            "decision-watch --as-user requires the existing organization credential".to_owned(),
+        );
+    }
+
+    let stopped = AtomicBool::new(false);
+    let (mut socket, _) = connect(websocket_url(&endpoint.base, 2).as_str())
+        .map_err(|_| "decision Firehose connection failed".to_owned())?;
+    let _ = set_read_timeout(socket.get_mut(), Some(Duration::from_millis(50)));
+
+    let selection = ReadSelection {
+        as_user: Some(owner.clone()),
+    };
+    socket
+        .send(Message::Text(
+            selection.auth_frame(&endpoint.token).to_string(),
+        ))
+        .map_err(|_| "decision Firehose authentication request failed".to_owned())?;
+    let auth = read_handshake_frame(&mut socket, &stopped).map_err(|failure| failure.message)?;
+    if auth.get("type").and_then(Value::as_str) != Some("auth_result")
+        || auth.get("success").and_then(Value::as_bool) != Some(true)
+        || auth.get("userId").and_then(Value::as_str) != Some(owner.as_str())
+    {
+        return Err("decision Firehose owner authentication failed".to_owned());
+    }
+
+    let subscription_id = "decision-watch";
+    socket
+        .send(Message::Text(
+            json!({
+                "type": "subscribe",
+                "protocolVersion": 2,
+                "subscriptionId": subscription_id,
+                "filters": {"classes": ["decision_request.changed"]}
+            })
+            .to_string(),
+        ))
+        .map_err(|_| "decision Firehose subscription request failed".to_owned())?;
+
+    let ready = read_handshake_frame(&mut socket, &stopped).map_err(|failure| failure.message)?;
+    if ready.get("type").and_then(Value::as_str) != Some("subscription_ready")
+        || ready.get("subscriptionId").and_then(Value::as_str) != Some(subscription_id)
+    {
+        return Err("decision Firehose subscription was not acknowledged".to_owned());
+    }
+    emit(&json!({"type": "subscription_ready", "subscriptionId": subscription_id}))?;
+
+    let mut last_seq = 0_u64;
+    loop {
+        let frame =
+            read_handshake_frame(&mut socket, &stopped).map_err(|failure| failure.message)?;
+        match frame.get("type").and_then(Value::as_str) {
+            Some("heartbeat") => continue,
+            Some("reload_required") => {
+                emit(&json!({"type": "reload_required"}))?;
+                return Err(
+                    "decision Firehose requires a fresh subscription and catch-up".to_owned(),
+                );
+            }
+            Some("change") => {
+                let expected_seq = last_seq
+                    .checked_add(1)
+                    .ok_or_else(|| "decision Firehose sequence overflowed".to_owned())?;
+                let valid = frame.get("class").and_then(Value::as_str)
+                    == Some("decision_request.changed")
+                    && frame.get("subscriptionId").and_then(Value::as_str) == Some(subscription_id)
+                    && frame.get("schemaVersion").and_then(Value::as_u64) == Some(2)
+                    && frame.get("seq").and_then(Value::as_u64) == Some(expected_seq);
+                if !valid {
+                    return Err(
+                        "decision Firehose change did not match the subscription sequence"
+                            .to_owned(),
+                    );
+                }
+                last_seq += 1;
+                emit(&frame)?;
+            }
+            _ => return Err("decision Firehose sent an unexpected frame".to_owned()),
+        }
+    }
+}
+
 pub fn run(session_key: String, identity: Identity) -> Result<(), String> {
     let endpoint = match dispatch::discover() {
         Ok(endpoint) => endpoint,
