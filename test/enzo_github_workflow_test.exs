@@ -8,6 +8,9 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
   @api "https://api.github.com/repos/example/widget/"
   @head String.duplicate("a", 40)
   @merge String.duplicate("b", 40)
+  @head2 String.duplicate("c", 40)
+  @group String.duplicate("d", 40)
+  @backport_merge String.duplicate("e", 40)
   @fixture Path.expand("enzo_github_watch_test.py", __DIR__)
   @cli Path.expand("../cli/target/release/tightbeam", __DIR__)
   @bundles Path.expand("../priv/kungfu", __DIR__)
@@ -34,10 +37,12 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
     snapshot = Identity.snapshot!(base, elected, :codex)
     assert snapshot.guidance =~ "Use the work item's destination"
     review = Identity.snapshot!(base, "uncle-enzo.generic", :codex)
+
     for skill <- ~w(change observe integrate release) do
       assert Map.has_key?(snapshot.skills, "enzo-github-" <> skill)
       assert Map.has_key?(review.skills, "enzo-github-" <> skill)
     end
+
     assert "tightbeam-dispatching" in snapshot.archetype.skills
 
     db = start_supervised!({DB, path: ":memory:", name: nil})
@@ -80,18 +85,29 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
       )
 
     {:ok, {_, port}} = ThousandIsland.listener_info(server)
-    {:ok, [[token]]} = DB.query(db, "SELECT cliToken FROM sessions WHERE sessionKey='fixture-deliverator'")
+
+    {:ok, [[token]]} =
+      DB.query(db, "SELECT cliToken FROM sessions WHERE sessionKey='fixture-deliverator'")
+
     url = "http://127.0.0.1:#{port}"
 
+    session_dir = Path.join(root, "session")
+    File.mkdir!(session_dir)
+
     File.write!(
-      Path.join(root, ".tightbeam-session"),
+      Path.join(session_dir, ".tightbeam-session"),
       JSON.encode!(%{url: url, token: token, sessionKey: "fixture-deliverator"})
     )
 
     bin = Path.join(root, "bin")
     File.mkdir!(bin)
     gh = Path.join(bin, "gh")
-    File.write!(gh, "#!/bin/sh\n[ \"$1\" = api ] || exit 2\nexec python3 '#{@fixture}' --gh-fixture \"$2\"\n")
+
+    File.write!(
+      gh,
+      "#!/bin/sh\n[ \"$1\" = api ] || exit 2\nexec python3 '#{@fixture}' --gh-fixture \"$2\"\n"
+    )
+
     File.chmod!(gh, 0o700)
 
     env = [
@@ -104,74 +120,134 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
       {"ENZO_FIXTURE_READS", Path.join(root, "github-reads")}
     ]
 
-    %{db: db, root: root, base: base, env: env, url: url}
+    %{db: db, root: root, base: base, env: env, url: url, session_dir: session_dir}
   end
 
   test "Enzo-only trunk queue separates head-check evidence and landing on a linked row", ctx do
     elect_evidence_rule!(ctx, :trunk)
     item = work!(ctx, "Trunk change")
     scope = @pull <> "17"
-    attach(ctx, item, "github-target", ~s({"ref":"refs/heads/main","repo":"github.com/example/widget"}))
+
+    attach(
+      ctx,
+      item,
+      "github-target",
+      ~s({"ref":"refs/heads/main","repo":"github.com/example/widget"})
+    )
+
     attach(ctx, item, "github-pr", scope)
     subscribe(ctx, "pr.checks-completed", scope)
     subscribe(ctx, "pr.observed-checks-terminal", scope)
     run!(ctx, "trunk-open")
-    assert [{^scope, @head, "required-checks-terminal"}] = observations(ctx, "pr.checks-completed")
+
+    assert [{^scope, @head, "required-checks-terminal"}] =
+             observations(ctx, "pr.checks-completed")
+
     assert observations(ctx, "pr.merged") == []
     assert observations(ctx, "pr.observed-checks-terminal") == []
-    assert {:ok, [[1]]} = DB.query(ctx.db, "SELECT count(*) FROM sentinel_subscription_wake_matches")
+
+    assert {:ok, [[1]]} =
+             DB.query(ctx.db, "SELECT count(*) FROM sentinel_subscription_wake_matches")
 
     run!(ctx, "trunk-all-terminal")
     run!(ctx, "trunk-all-terminal")
+
     assert [{^scope, @head, "observed-checks-terminal"}] =
              observations(ctx, "pr.observed-checks-terminal")
 
-    assert {:ok, [[2]]} = DB.query(ctx.db, "SELECT count(*) FROM sentinel_subscription_wake_matches")
+    assert {:ok, [[2]]} =
+             DB.query(ctx.db, "SELECT count(*) FROM sentinel_subscription_wake_matches")
+
     refute File.read!(Path.join(ctx.root, "github-reads")) =~ "/timeline"
+
+    run!(ctx, "trunk-h2")
+
+    assert Enum.sort(observations(ctx, "pr.checks-completed")) ==
+             [
+               {scope, @head, "required-checks-terminal"},
+               {scope, @head2, "required-checks-terminal"}
+             ]
+
+    assert observations(ctx, "pr.merged") == []
+
+    group_endpoint = "repos/example/widget/commits/" <> @group <> "/check-runs"
+
+    assert %{"check_runs" => [%{"conclusion" => "success"} | _]} =
+             github_fixture_read!(ctx, "trunk-h2", group_endpoint)
 
     merged = @pull <> "17"
     subscribe(ctx, "pr.merged", merged)
-    run!(ctx, "trunk")
-    run!(ctx, "trunk")
+    run!(ctx, "trunk-merged-h2")
+    run!(ctx, "trunk-merged-h2")
     assert [{^merged, @merge, "merged"}] = observations(ctx, "pr.merged")
-    attach(ctx, item, "github-integration",
-      ~s({"oid":"#{@merge}","pr":17,"ref":"refs/heads/main","repo":"github.com/example/widget"}))
-    attach(ctx, item, "github-evidence", scope <> "/checks")
-    complete_with_evidence!(ctx, item, "code", scope <> "/checks")
+
+    attach(
+      ctx,
+      item,
+      "github-integration",
+      ~s({"oid":"#{@merge}","pr":17,"ref":"refs/heads/main","repo":"github.com/example/widget"})
+    )
+
+    group_evidence = "https://github.com/example/widget/commit/" <> @group <> "/checks"
+    attach(ctx, item, "github-evidence", [scope <> "/checks", group_evidence])
+    complete_with_evidence!(ctx, item, "code", group_evidence)
     assert_feature_owner(ctx, item)
     assert %{"uncle-enzo/github-pr" => [^scope]} = metadata(ctx, item)
     assert observations(ctx, "release.published") == []
-    assert {:ok, [[3]]} = DB.query(ctx.db, "SELECT count(*) FROM sentinel_subscription_wake_matches")
+
+    assert {:ok, [[4]]} =
+             DB.query(ctx.db, "SELECT count(*) FROM sentinel_subscription_wake_matches")
   end
 
-  test "Enzo-only backport keeps advisory failure, integration, and tag publication distinct", ctx do
+  test "Enzo-only backport keeps advisory failure, integration, and tag publication distinct",
+       ctx do
     elect_evidence_rule!(ctx, :release)
     item = work!(ctx, "Release backport")
     sibling = work!(ctx, "Unrelated follow-up")
     target = ~s({"ref":"refs/heads/release/2.x","repo":"github.com/example/widget"})
-    attach(ctx, item, "github-target", target)
+    main = ~s({"ref":"refs/heads/main","repo":"github.com/example/widget"})
+    attach(ctx, item, "github-target", [main, target])
+    trunk = @pull <> "81"
+    closed = @pull <> "89"
+    merged = @pull <> "92"
     branch = @api <> "git/ref/heads/release%2F2.x"
     tag = @api <> "git/ref/tags/v2.3.1"
     release = @api <> "releases/tags/v2.3.1"
+    subscribe(ctx, "pr.merged", trunk)
+    subscribe(ctx, "pr.closed", closed)
     subscribe(ctx, "branch.check-failed", branch)
+    run!(ctx, "backport-transition-draft")
+    assert [{^branch, @backport_merge, nil}] = observations(ctx, "branch.check-failed")
+    assert [{^closed, "", "closed-unmerged"}] = observations(ctx, "pr.closed")
+    assert [{^trunk, @merge, "merged"}] = observations(ctx, "pr.merged")
+    refute metadata(ctx, item)["uncle-enzo/github-integration"]
+
+    subscribe(ctx, "pr.merged", merged)
     subscribe(ctx, "tag.observed", tag)
-    run!(ctx, "backport")
-    assert [{^branch, @merge, nil}] = observations(ctx, "branch.check-failed")
-    assert [{^tag, @merge, "resolved"}] = observations(ctx, "tag.observed")
+    subscribe(ctx, "release.published", release)
+    run!(ctx, "backport-transition-draft")
+    assert [{^tag, @backport_merge, "resolved"}] = observations(ctx, "tag.observed")
     assert observations(ctx, "release.published") == []
 
-    merged = @pull <> "17"
-    subscribe(ctx, "pr.merged", merged)
-    subscribe(ctx, "release.published", release)
-    run!(ctx, "backport")
-    run!(ctx, "backport")
-    assert [{^merged, @merge, "merged"}] = observations(ctx, "pr.merged")
-    assert [{^release, @merge, "published"}] = observations(ctx, "release.published")
-    attach(ctx, item, "github-pr", merged)
+    assert Enum.sort(observations(ctx, "pr.merged")) ==
+             [{trunk, @merge, "merged"}, {merged, @backport_merge, "merged"}]
+
+    run!(ctx, "backport-transition-published")
+    run!(ctx, "backport-transition-published")
+    assert [{^release, @backport_merge, "published"}] = observations(ctx, "release.published")
+    attach(ctx, item, "github-pr", [trunk, closed, merged])
+
+    attach(
+      ctx,
+      item,
+      "github-integration",
+      ~s({"oid":"#{@backport_merge}","pr":92,"ref":"refs/heads/release/2.x","repo":"github.com/example/widget"})
+    )
+
     attach(ctx, item, "github-evidence", [tag, release])
     complete_with_evidence!(ctx, item, "release", release)
     assert_feature_owner(ctx, item)
-    assert %{"uncle-enzo/github-target" => [^target]} = metadata(ctx, item)
+    assert %{"uncle-enzo/github-target" => [^main, ^target]} = metadata(ctx, item)
     assert metadata(ctx, sibling) == %{}
   end
 
@@ -195,9 +271,24 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
     File.write!(Path.join(identity, "rules/local-integration-evidence.toml"), data)
     prior = Identity.live_revision!(ctx.base)
     git!(identity, ["add", "-A"])
-    git!(identity, ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "Elect evidence rule"])
+
+    git!(identity, [
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=fixture@example.test",
+      "commit",
+      "-m",
+      "Elect evidence rule"
+    ])
+
     revision = git!(identity, ["rev-parse", "HEAD"])
-    assert {:ok, ^revision} = Identity.publish_live!(ctx.base, %{candidate_revision: revision, expected_prior: prior})
+
+    assert {:ok, ^revision} =
+             Identity.publish_live!(ctx.base, %{
+               candidate_revision: revision,
+               expected_prior: prior
+             })
 
     handlers = Gateway.handlers(%{db: ctx.db, base_dir: ctx.base})
     Rules.load!(ctx.base, Map.keys(handlers))
@@ -209,13 +300,21 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
   end
 
   defp complete_with_evidence!(ctx, item, effect_kind, evidence) do
-    target = metadata(ctx, item)["uncle-enzo/github-target"] |> List.first()
+    target = metadata(ctx, item)["uncle-enzo/github-target"] |> List.last()
 
     assignment =
       cli!(ctx, [
-        "assign", "--subject", "Verify integration", "--session", "fixture-deliverator",
-        "--work-item", item, "--effect-kind", effect_kind,
-        "--memento", "uncle-enzo/github-target=" <> target
+        "assign",
+        "--subject",
+        "Verify integration",
+        "--session",
+        "fixture-deliverator",
+        "--work-item",
+        item,
+        "--effect-kind",
+        effect_kind,
+        "--memento",
+        "uncle-enzo/github-target=" <> target
       ])
 
     id = Map.fetch!(assignment, "id")
@@ -223,13 +322,21 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
     args = ["attest", id, "--kind", "completion", "--note", "Verified the observed integration"]
     {refusal, status} = run_cli(ctx, args)
     assert status != 0
-    assert refusal =~ "integration-evidence-on-completion" or refusal =~ "Attach the repository evidence"
+
+    assert refusal =~ "integration-evidence-on-completion" or
+             refusal =~ "Attach the repository evidence"
+
     assert {:ok, [["open"]]} = DB.query(ctx.db, "SELECT state FROM assignments WHERE id=?1", [id])
-    assert {:ok, [[0]]} = DB.query(ctx.db, "SELECT count(*) FROM attests WHERE assignmentId=?1", [id])
+
+    assert {:ok, [[0]]} =
+             DB.query(ctx.db, "SELECT count(*) FROM attests WHERE assignmentId=?1", [id])
 
     filed = cli!(ctx, args ++ ["--memento", "uncle-enzo/github-evidence=" <> evidence])
     attest = filed["attest"]["id"]
-    assert {:ok, [["closed"]]} = DB.query(ctx.db, "SELECT state FROM assignments WHERE id=?1", [id])
+
+    assert {:ok, [["closed"]]} =
+             DB.query(ctx.db, "SELECT state FROM assignments WHERE id=?1", [id])
+
     assert metadata_for(ctx, "attest:" <> attest)["uncle-enzo/github-evidence"] == [evidence]
   end
 
@@ -238,18 +345,34 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
 
     review =
       cli!(ctx, [
-        "assign", "--subject", "Independently verify the exact backport revision",
-        "--session", "fixture-reviewer", "--work-item", item,
-        "--reviews", integration, "--effect-kind", "review"
+        "assign",
+        "--subject",
+        "Independently verify the exact backport revision",
+        "--session",
+        "fixture-reviewer",
+        "--work-item",
+        item,
+        "--reviews",
+        integration,
+        "--effect-kind",
+        "review"
       ])
 
     review_id = Map.fetch!(review, "id")
     reviewer = reviewer_context(ctx)
+
     verdict =
       cli!(reviewer, [
-        "attest", review_id, "--kind", "verdict", "--verdict", "reviewed-clean",
-        "--note", "The synthetic backport satisfies the bounded compatibility criteria",
-        "--memento", "uncle-enzo/github-revision=" <> revision
+        "attest",
+        review_id,
+        "--kind",
+        "verdict",
+        "--verdict",
+        "reviewed-clean",
+        "--note",
+        "The synthetic backport satisfies the bounded compatibility criteria",
+        "--memento",
+        "uncle-enzo/github-revision=" <> revision
       ])
 
     assert metadata_for(ctx, "attest:" <> verdict["attest"]["id"])["uncle-enzo/github-revision"] ==
@@ -260,7 +383,10 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
 
   defp reviewer_context(ctx) do
     key = "fixture-reviewer"
-    assert {:ok, [[token]]} = DB.query(ctx.db, "SELECT cliToken FROM sessions WHERE sessionKey=?1", [key])
+
+    assert {:ok, [[token]]} =
+             DB.query(ctx.db, "SELECT cliToken FROM sessions WHERE sessionKey=?1", [key])
+
     root = Path.join(ctx.root, "review")
     File.mkdir!(root)
 
@@ -270,7 +396,7 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
     )
 
     env = Map.put(Map.new(ctx.env), "TIGHTBEAM_TOKEN", token)
-    %{ctx | root: root, env: env}
+    %{ctx | session_dir: root, env: env}
   end
 
   defp work!(ctx, title) do
@@ -287,7 +413,15 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
 
   defp subscribe(ctx, event, scope) do
     assert %{"id" => id} =
-             cli!(ctx, ["sentinel", "subscribe", "--event", @prefix <> event, "--where", "scope=" <> scope])
+             cli!(ctx, [
+               "sentinel",
+               "subscribe",
+               "--event",
+               @prefix <> event,
+               "--where",
+               "scope=" <> scope
+             ])
+
     assert is_binary(id)
   end
 
@@ -301,7 +435,7 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
   defp metadata_for(ctx, record), do: cli!(ctx, ["mementos", "--record", record])["mementos"]
 
   defp run_cli(ctx, args),
-    do: System.cmd(@cli, args, cd: ctx.root, env: ctx.env, stderr_to_stdout: true)
+    do: System.cmd(@cli, args, cd: ctx.session_dir, env: ctx.env, stderr_to_stdout: true)
 
   defp cli!(ctx, args) do
     {output, status} = run_cli(ctx, args)
@@ -309,9 +443,16 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
     JSON.decode!(output)
   end
 
+  defp github_fixture_read!(ctx, pattern, endpoint) do
+    env = Map.put(Map.new(ctx.env), "ENZO_FIXTURE_PATTERN", pattern)
+    {output, 0} = System.cmd("python3", [@fixture, "--gh-fixture", endpoint], env: env)
+    JSON.decode!(output)
+  end
+
   defp run!(ctx, pattern) do
     program = Path.join(ctx.base, "identity/kungfu/uncle-enzo/sentinels/github-watch")
     env = Map.new(ctx.env)
+
     env =
       Map.merge(env, %{
         "TIGHTBEAM_TOKEN" => "enzo-fixture-token",
@@ -327,11 +468,16 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
 
   defp observations(ctx, suffix) do
     assert {:ok, rows} =
-             DB.query(ctx.db, "SELECT origin,payload FROM condition_facts WHERE kind=?1", [@prefix <> suffix])
+             DB.query(ctx.db, "SELECT origin,payload FROM condition_facts WHERE kind=?1", [
+               @prefix <> suffix
+             ])
 
     for [origin, payload] <- rows do
       assert origin == "process:sentinel:uncle-enzo/github-watch"
-      %{"scope" => scope, "revision" => revision, "observation" => observation} = JSON.decode!(payload)
+
+      %{"scope" => scope, "revision" => revision, "observation" => observation} =
+        JSON.decode!(payload)
+
       {scope, revision, JSON.decode!(observation)["state"]}
     end
   end

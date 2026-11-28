@@ -17,6 +17,9 @@ ROOT = "https://api.github.com/repos/example/widget/"
 PULL = "https://github.com/example/widget/pull/"
 HEAD = "a" * 40
 MERGE = "b" * 40
+HEAD2 = "c" * 40
+QUEUE = "d" * 40
+BACKPORT_MERGE = "e" * 40
 
 
 def load(program):
@@ -48,17 +51,34 @@ class Fixture:
         self.reads.append(endpoint)
         path = endpoint.split("?")[0]
         ref = "main" if self.pattern.startswith("trunk") else "release/2.x"
-        if path.endswith("/pulls/17") and self.pattern in {"trunk-open", "trunk-all-terminal"}:
-            return {"head": {"sha": HEAD}, "base": {"ref": ref}, "state": "open"}
+        trunk_head = HEAD2 if self.pattern in {"trunk-h2", "trunk-merged-h2"} else HEAD
+        if path.endswith("/pulls/17") and self.pattern in {"trunk-open", "trunk-all-terminal", "trunk-h2"}:
+            return {"head": {"sha": trunk_head, "repo": {"full_name": "fork/widget"}},
+                    "base": {"ref": ref}, "state": "open"}
         if path.endswith("/pulls/17"):
-            return {"head": {"sha": HEAD, "repo": {"full_name": "fork/widget"}},
+            return {"head": {"sha": trunk_head, "repo": {"full_name": "fork/widget"}},
                     "base": {"ref": ref}, "state": "closed", "merge_commit_sha": MERGE,
                     "extra": {"ignored": True}}
         if path.endswith("/issues/17/timeline"):
             return [{"event": "merged", "id": 1, "created_at": "2026-01-01T00:00:00Z",
                      "commit_id": MERGE}]
+        if path.endswith("/pulls/81"):
+            return {"head": {"sha": HEAD2}, "base": {"ref": "main"}, "state": "closed",
+                    "merge_commit_sha": MERGE}
+        if path.endswith("/issues/81/timeline"):
+            return [{"event": "merged", "id": 81, "created_at": "2026-01-01T00:00:00Z",
+                     "commit_id": MERGE}]
         if path.endswith("/pulls/89"):
-            return {"head": {"sha": HEAD}, "base": {"ref": ref}, "state": "open"}
+            state = "closed" if self.pattern.startswith("backport-transition") else "open"
+            return {"head": {"sha": HEAD}, "base": {"ref": ref}, "state": state}
+        if path.endswith("/issues/89/timeline"):
+            return [{"event": "closed", "id": 89, "created_at": "2026-01-02T00:00:00Z"}]
+        if path.endswith("/pulls/92"):
+            return {"head": {"sha": HEAD}, "base": {"ref": ref}, "state": "closed",
+                    "merge_commit_sha": BACKPORT_MERGE}
+        if path.endswith("/issues/92/timeline"):
+            return [{"event": "merged", "id": 92, "created_at": "2026-01-03T00:00:00Z",
+                     "commit_id": BACKPORT_MERGE}]
         if "/rules/branches/" in path:
             return [{"type": "required_status_checks", "parameters": {"required_status_checks": [
                 {"context": "ci", "integration_id": 42}
@@ -68,7 +88,7 @@ class Fixture:
         if path.endswith("/check-runs"):
             return {"check_runs": [
                 {"id": 2, "name": "ci", "status": "completed", "app": {"id": 42},
-                 "conclusion": "failure", "extra": 1},
+                 "conclusion": "success" if HEAD2 in path or QUEUE in path else "failure", "extra": 1},
                 {"id": 3, "name": "advisory",
                  "status": "completed" if self.pattern == "trunk-all-terminal" else "queued",
                  "conclusion": "success" if self.pattern == "trunk-all-terminal" else None},
@@ -76,9 +96,10 @@ class Fixture:
         if path.endswith("/statuses"):
             return []
         if "/git/ref/" in path:
-            return {"object": {"type": "commit", "sha": MERGE}}
+            oid = BACKPORT_MERGE if self.pattern.startswith("backport-transition") else MERGE
+            return {"object": {"type": "commit", "sha": oid}}
         if "/releases/tags/" in path:
-            return {"draft": False, "published_at": "2026-01-01T00:00:00Z",
+            return {"draft": self.pattern == "backport-transition-draft", "published_at": "2026-01-01T00:00:00Z",
                     "id": 3, "tag_name": "v2.3.1", "prerelease": False,
                     "html_url": "https://github.com/example/widget/releases/tag/v2.3.1"}
         raise AssertionError(endpoint)
