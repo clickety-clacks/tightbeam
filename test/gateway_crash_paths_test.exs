@@ -39,6 +39,20 @@ defmodule Tightbeam.GatewayCrashPathsTest do
     assert output =~ "gateway recovery: guarded boot, peer service and reconciled original turn"
   end
 
+  test "one deferred turn preserves the successful results of the same boot scan" do
+    db = start_supervised!({DB, path: ":memory:", name: nil})
+    :ok = ensure_all_schemas(db)
+    %{held: held, healthy: healthy} = Tightbeam.GatewayRecoveryFixture.seed!(db)
+
+    assert Ledger.recover_running(db) == [healthy.seq]
+
+    assert {:ok, [["running", "fixture-owner"], ["failed_unknown", "fixture-owner"]]} =
+             DB.query(db, "SELECT status,owner FROM turns WHERE seq IN (?1,?2) ORDER BY seq", [
+               held.seq,
+               healthy.seq
+             ])
+  end
+
   test "an unreadable shared turn store is visible to the recovery caller" do
     db = start_supervised!({DB, path: ":memory:", name: nil})
     assert_raise MatchError, ~r/no such table: turns/, fn -> Ledger.recover_running(db) end
