@@ -5543,62 +5543,50 @@ defmodule Tightbeam.Gateway do
     end
   end
 
-  # Unassigned queue heads have no assignment repair route. This command is
-  # exact-head only; the lane and writer repeat the binding and evidence checks.
+  # The durable receipt describes the present recovery action, not a claim
+  # reconstructed across the historical lifecycle epoch.
   defp resume_claim_result(db, call) do
     key = call.params[:session_key]
     seq = call.params[:turn_seq]
 
     with true <- is_binary(key) and key != "" and is_integer(seq) and seq > 0,
          :ok <- repair_authorized(db, call, nil),
-         {:ok, rows} <-
-           DB.query(
-             db,
-             """
-             SELECT t.assignmentId,e.cause FROM turns t
-             LEFT JOIN turn_lifecycle_events e ON e.turnSeq=t.seq AND e.kind='claimed'
-             WHERE t.sessionKey=?1 AND t.seq=?2
-             """,
-             [key, seq]
-           ) do
-      case rows do
-        [[nil, "resume-claim"]] ->
-          %{ok: true, sessionKey: key, turnSeq: seq, action: "resume", alreadyResumed: true}
+         {:ok, receipt} <- Ledger.claim_resume_receipt(db, key, seq) do
+      case receipt do
+        [_] ->
+          resume_claim_receipt_result(key, seq, receipt, true)
 
-        [[nil, nil]] ->
+        [] ->
           case Ledger.claim_hold(db, key) do
             %{seq: ^seq, assignmentId: nil, readable: true} ->
-              with :ok <- LaneManager.ensure_lane_quiet(key),
-                   {:ok, ^seq} <-
-                     Tightbeam.SessionLane.retry_claim(
-                       key,
-                       nil,
-                       seq,
-                       repair_principal(call.principal)
-                     ) do
-                %{
-                  ok: true,
-                  sessionKey: key,
-                  turnSeq: seq,
-                  action: "resume",
-                  alreadyResumed: false
-                }
+              with :ok <- LaneManager.ensure_lane_quiet(key) do
+                # Whether the lane acknowledged or reconciled the claim, read
+                # the same durable disposition used by a subsequent replay.
+                Tightbeam.SessionLane.retry_claim(key, nil, seq, call.principal)
+
+                case Ledger.claim_resume_receipt(db, key, seq) do
+                  {:ok, [_] = recorded} ->
+                    resume_claim_receipt_result(key, seq, recorded, false)
+
+                  {:ok, []} ->
+                    %{
+                      ok: false,
+                      code: "claim_not_resumed",
+                      message:
+                        "exact head remains unresolved; inspect session-diagnose before retry"
+                    }
+
+                  {:error, reason} ->
+                    %{ok: false, code: "claim_read_failed", message: inspect(reason)}
+                end
               else
                 _ ->
-                  %{
-                    ok: false,
-                    code: "claim_not_resumed",
-                    message:
-                      "exact head remains unresolved; inspect session-diagnose before retry"
-                  }
+                  %{ok: false, code: "claim_not_resumed", message: "session lane is unavailable"}
               end
 
             _ ->
               resume_claim_mismatch()
           end
-
-        _ ->
-          resume_claim_mismatch()
       end
     else
       {:error, code, message} ->
@@ -5613,6 +5601,28 @@ defmodule Tightbeam.Gateway do
           code: "invalid_request",
           message: "resume-claim requires exact sessionKey and positive turnSeq"
         }
+    end
+  end
+
+  defp resume_claim_receipt_result(key, seq, [[status, _error, principal]], replay) do
+    common = %{
+      sessionKey: key,
+      turnSeq: seq,
+      action: "resume",
+      alreadyResumed: replay,
+      principal: principal,
+      turnStatus: status
+    }
+
+    if status == "failed_unknown" do
+      Map.merge(common, %{
+        ok: false,
+        code: "claim_outcome_unknown",
+        disposition: "reconciliation_required",
+        message: "claim committed but execution outcome is unknown; no new claim was attempted"
+      })
+    else
+      Map.merge(common, %{ok: true, disposition: "claim_committed"})
     end
   end
 

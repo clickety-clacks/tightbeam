@@ -626,6 +626,12 @@ defmodule Tightbeam.Ledger do
   end
 
   defp claim_expected(db, session_key, owner, retry_target, expected_seq) do
+    recovery_principal =
+      case retry_target && retry_target[:principal] do
+        {kind, id} -> "#{kind}:#{id}"
+        _ -> nil
+      end
+
     now = System.system_time(:millisecond)
     owner_lease = "ol_" <> Base.url_encode64(:crypto.strong_rand_bytes(24), padding: false)
 
@@ -732,16 +738,30 @@ defmodule Tightbeam.Ledger do
                       producer_event_id: "ledger:claimed",
                       kind: "claimed",
                       cause:
-                        if(retry_target && retry_target[:principal],
+                        if(recovery_principal,
                           do: "resume-claim",
                           else: "session-lane:claim"
                         ),
-                      principal:
-                        (retry_target && retry_target[:principal]) || "process:tightbeam",
+                      principal: recovery_principal || "process:tightbeam",
                       owner_lease: owner_lease,
                       detail: %{v: 1, owner: owner},
                       at: now
                     })
+
+                    if retry_target && retry_target[:principal] do
+                      # This is a present recovery action, including for a turn
+                      # predating the lifecycle epoch. Never fabricate its history.
+                      Tightbeam.EventLog.append_event_in_txn(
+                        txn,
+                        "verb",
+                        "resume-claim-committed",
+                        recovery_principal,
+                        session_key,
+                        %{v: 1, turnSeq: seq, ownerLease: owner_lease},
+                        retry_target.principal,
+                        now
+                      )
+                    end
 
                     if transition =
                          turn_row_commit_transition_in_txn(
@@ -831,8 +851,14 @@ defmodule Tightbeam.Ledger do
         claims =
           Txn.q(
             txn,
-            "SELECT ownerLease FROM turn_lifecycle_events WHERE turnSeq=?1 AND kind='claimed'",
-            [seq]
+            """
+            SELECT ownerLease FROM turn_lifecycle_events WHERE turnSeq=?1 AND kind='claimed'
+            UNION
+            SELECT json_extract(payload,'$.ownerLease') FROM events
+            WHERE sessionKey=?2 AND verb='resume-claim-committed'
+              AND json_extract(payload,'$.turnSeq')=?1
+            """,
+            [seq, session_key]
           )
 
         case {row, claims} do
@@ -910,7 +936,30 @@ defmodule Tightbeam.Ledger do
         txn,
         "SELECT 1 FROM turn_lifecycle_events WHERE turnSeq=?1 AND kind='claimed' LIMIT 1",
         [seq]
+      ) == [] and
+      Txn.q(
+        txn,
+        """
+        SELECT 1 FROM events WHERE sessionKey=(SELECT sessionKey FROM turns WHERE seq=?1)
+          AND verb='resume-claim-committed' AND json_extract(payload,'$.turnSeq')=?1 LIMIT 1
+        """,
+        [seq]
       ) == []
+  end
+
+  @doc "Read the present recovery receipt without crossing the lifecycle epoch."
+  def claim_resume_receipt(db, session_key, seq) do
+    DB.query(
+      db,
+      """
+      SELECT t.status,t.error,e.principal FROM events e JOIN turns t
+        ON t.seq=json_extract(e.payload,'$.turnSeq') AND t.sessionKey=e.sessionKey
+      WHERE e.sessionKey=?1 AND e.verb='resume-claim-committed'
+        AND t.seq=?2 AND t.assignmentId IS NULL
+      ORDER BY e.id DESC LIMIT 1
+      """,
+      [session_key, seq]
+    )
   end
 
   def claim_hold(db, session_key) do

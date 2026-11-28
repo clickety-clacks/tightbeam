@@ -1,6 +1,7 @@
 alias Tightbeam.{Boot, DB, Harness}
 
 [payload, base | modes] = System.argv()
+unassigned = Enum.any?(modes, &String.starts_with?(&1, "unassigned"))
 true = Path.expand(payload) == Path.expand(Application.app_dir(:tightbeam))
 arena = Path.expand(base)
 ^arena = System.fetch_env!("TIGHTBEAM_BASE_DIR") |> Path.expand()
@@ -190,7 +191,7 @@ other_session =
     db: DB,
     session_key: key,
     mode:
-      if(Enum.any?(modes, &(&1 in ["inconclusive", "unassigned"])),
+      if("inconclusive" in modes or unassigned,
         do: :inconclusive,
         else: :local
       )
@@ -242,7 +243,7 @@ end
           origin: "user:recovery-admin",
           prompt: prompt,
           assignment_id:
-            if("unassigned" in modes,
+            if(unassigned,
               do: nil,
               else:
                 if(message_id == "claim-first", do: "claim-assignment", else: "other-assignment")
@@ -250,6 +251,15 @@ end
         })
     end
   end)
+
+if "unassigned-legacy" in modes do
+  {:ok, [[legacy_seq]]} = DB.query(DB, "SELECT MIN(seq) FROM turns WHERE sessionKey=?1", [key])
+
+  {:ok, _} =
+    DB.query(DB, "UPDATE turn_lifecycle_epoch SET firstTurnSeq=?1 WHERE singleton=1", [
+      legacy_seq + 1
+    ])
+end
 
 Tightbeam.LaneManager.ensure_lane(key)
 
@@ -319,7 +329,7 @@ resume_public = fn seq ->
   JSON.decode!(to_string(body))
 end
 
-if "unassigned" in modes do
+if unassigned do
   assert %{requiresReconciliation: true, seq: ^first} = Ledger.claim_hold(DB, key)
   refused = resume_public.(first)
   assert inspect(refused) =~ "claim_not_resumed"
@@ -428,7 +438,13 @@ end
 root = Process.whereis(Tightbeam.Supervisor)
 before = children.()
 sibling_lane = lane.(other)
-:ok = GenServer.call(refusal_db, {:mode, :clear})
+
+:ok =
+  GenServer.call(
+    refusal_db,
+    {:mode, if("unassigned-uncertain" in modes, do: :uncertain_committed, else: :clear)}
+  )
+
 # Exercise the supported assignment repair handler, including replay.
 repair_call = %{
   verb: "repair-assignment",
@@ -442,19 +458,71 @@ repair_call = %{
   }
 }
 
-if "unassigned" in modes do
+if unassigned do
   result = resume_public.(first)
-  assert %{"result" => %{"ok" => true, "turnSeq" => ^first, "alreadyResumed" => false}} = result
+  expected_principal = "session:" <> other
 
-  assert {:ok, [["session:" <> _caller, "resume-claim"]]} =
+  assert {:ok, [[^expected_principal]]} =
            DB.query(
              DB,
-             "SELECT principal,cause FROM turn_lifecycle_events WHERE turnSeq=?1 AND kind='claimed'",
-             [first]
+             "SELECT principal FROM events WHERE sessionKey=?1 AND verb='resume-claim-committed' AND json_extract(payload,'$.turnSeq')=?2",
+             [key, first]
            )
 
-  assert %{"result" => %{"ok" => true, "turnSeq" => ^first, "alreadyResumed" => true}} =
-           resume_public.(first)
+  if "unassigned-uncertain" in modes do
+    assert %{
+             "error" => %{
+               "code" => "claim_outcome_unknown",
+               "disposition" => "reconciliation_required",
+               "turnStatus" => "failed_unknown",
+               "turnSeq" => ^first
+             }
+           } = result
+
+    replay = resume_public.(first)
+
+    assert Map.delete(result["error"], "alreadyResumed") ==
+             Map.delete(replay["error"], "alreadyResumed")
+
+    assert replay["error"]["alreadyResumed"] == true
+
+    assert {:ok, [["failed_unknown"]]} =
+             DB.query(DB, "SELECT status FROM turns WHERE seq=?1", [first])
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               DB,
+               "SELECT count(*) FROM turn_lifecycle_events WHERE turnSeq=?1 AND kind='prompt_dispatched'",
+               [first]
+             )
+
+    assert children.() == before
+    assert lane.(other) == sibling_lane
+    http_ok.()
+    IO.puts("full-runtime-claim: uncertain resume reconciled consistently without runner")
+    :ok = Application.stop(:tightbeam)
+    System.halt(0)
+  end
+
+  assert %{
+           "result" => %{
+             "ok" => true,
+             "turnSeq" => ^first,
+             "alreadyResumed" => false,
+             "disposition" => "claim_committed",
+             "principal" => ^expected_principal
+           }
+         } = result
+
+  assert %{
+           "result" => %{
+             "ok" => true,
+             "turnSeq" => ^first,
+             "alreadyResumed" => true,
+             "disposition" => "claim_committed",
+             "principal" => ^expected_principal
+           }
+         } = resume_public.(first)
 else
   assert %{ok: true, action: "resume"} = repaired = handlers["repair-assignment"].(repair_call)
   assert handlers["repair-assignment"].(repair_call) == repaired
@@ -474,12 +542,24 @@ http_ok.()
 # The exact queued rows are retained: no replacement or duplicate turn is created.
 assert {:ok, [[^first, "delivered"], [^second, "delivered"]]} = queued.()
 
-assert {:ok, [[^first, 1], [^second, 1]]} =
-         DB.query(
-           DB,
-           "SELECT turnSeq,count(*) FROM turn_lifecycle_events WHERE turnSeq IN (?1,?2) AND kind='claimed' GROUP BY turnSeq ORDER BY turnSeq",
-           [first, second]
-         )
+if "unassigned-legacy" in modes do
+  assert {:ok, [[0]]} =
+           DB.query(DB, "SELECT count(*) FROM turn_lifecycle_events WHERE turnSeq=?1", [first])
+
+  assert {:ok, [[1]]} =
+           DB.query(
+             DB,
+             "SELECT count(*) FROM events WHERE sessionKey=?1 AND verb='resume-claim-committed' AND json_extract(payload,'$.turnSeq')=?2",
+             [key, first]
+           )
+else
+  assert {:ok, [[^first, 1], [^second, 1]]} =
+           DB.query(
+             DB,
+             "SELECT turnSeq,count(*) FROM turn_lifecycle_events WHERE turnSeq IN (?1,?2) AND kind='claimed' GROUP BY turnSeq ORDER BY turnSeq",
+             [first, second]
+           )
+end
 
 assert is_nil(GenServer.call(lane.(key), :diagnostic_snapshot).claimFailure)
 

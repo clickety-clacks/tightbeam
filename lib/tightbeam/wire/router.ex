@@ -5080,7 +5080,8 @@ defmodule Tightbeam.Wire.Router do
     json(conn, status, %{"error" => wire_value(result)})
   end
 
-  defp dispatch_error(conn, %{verb: "tune"}, status, result) do
+  defp dispatch_error(conn, %{verb: verb}, status, result)
+       when verb in ["tune", "resume-claim"] do
     json(conn, status, %{"error" => Map.delete(result, :ok)})
   end
 

@@ -1,7 +1,14 @@
 defmodule Tightbeam.ClaimRefusalTest do
   use Tightbeam.TestCase, async: false
 
-  for mode <- ["same-runtime", "restart", "inconclusive", "unassigned"] do
+  for mode <- [
+        "same-runtime",
+        "restart",
+        "inconclusive",
+        "unassigned",
+        "unassigned-legacy",
+        "unassigned-uncertain"
+      ] do
     @tag :tmp_dir
     @tag timeout: 180_000
     test "the real gateway contains failed claims and recovers FIFO: #{mode}", %{tmp_dir: tmp} do
@@ -16,8 +23,13 @@ defmodule Tightbeam.ClaimRefusalTest do
       File.write!(Path.join(tmp, "runtime.log"), output)
       assert status == 0, output
 
-      assert output =~
-               "full-runtime-claim: refusal contained; sibling completed; ordered recovery without gateway restart"
+      expected =
+        if unquote(mode) == "unassigned-uncertain",
+          do: "full-runtime-claim: uncertain resume reconciled consistently without runner",
+          else:
+            "full-runtime-claim: refusal contained; sibling completed; ordered recovery without gateway restart"
+
+      assert output =~ expected
     end
   end
 end
