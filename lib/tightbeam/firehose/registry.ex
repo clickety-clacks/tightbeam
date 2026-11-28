@@ -152,6 +152,8 @@ defmodule Tightbeam.Firehose.Registry do
     }
   ]
 
+  @scoped_classes ~w(decision_request.changed)
+
   @invalidation_rows [
     %{
       class: "topline.created",
@@ -372,7 +374,9 @@ defmodule Tightbeam.Firehose.Registry do
   def observational_classes, do: @observational
 
   @spec classes() :: [String.t()]
-  def classes, do: Enum.sort(Map.keys(@rows) ++ Map.keys(@invalidations) ++ @observational)
+  def classes,
+    do:
+      Enum.sort(Map.keys(@rows) ++ Map.keys(@invalidations) ++ @observational ++ @scoped_classes)
 
   @spec fetch(String.t()) :: {:ok, map()} | :error
   def fetch(class), do: Map.fetch(@rows, class)
