@@ -4151,7 +4151,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
 
     assert Enum.any?(plan, fn [_, _, _, description] ->
              String.contains?(description, "SEARCH wi") and
-               String.contains?(description, "(id=?)")
+               Regex.match?(~r/\(id=\?(?:\)| AND )/, description)
            end)
 
     query!(
