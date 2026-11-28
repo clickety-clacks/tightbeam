@@ -1424,7 +1424,9 @@ defmodule Tightbeam.Wire.RouterTest do
     assert ruling.status == 200, ruling.resp_body
 
     start_supervised!({Hub, name: Hub})
-    :ok = Hub.register(Hub, self(), %{mode: :filtered, db: ctx.db, user_id: owner, is_admin: true})
+
+    :ok =
+      Hub.register(Hub, self(), %{mode: :filtered, db: ctx.db, user_id: owner, is_admin: true})
 
     :ok =
       Hub.subscribe(Hub, self(), "memento-consumption", %{
