@@ -2507,17 +2507,7 @@ defmodule Tightbeam.Escalation do
   defp publish_lifecycle_transition_in_txn(txn, before, request, hub \\ Hub) do
     if is_nil(before) or before.status != request.status or
          (request.kind == "effort" and before.row_version != request.row_version) do
-      work_item_id =
-        case request.assignment_id do
-          id when is_binary(id) ->
-            case Txn.q(txn, "SELECT workItemId FROM assignments WHERE id = ?1", [id]) do
-              [[work_item_id]] -> work_item_id
-              [] -> nil
-            end
-
-          _ ->
-            nil
-        end
+      work_item_id = lifecycle_assignment_work_item(txn, request)
 
       context_work_item_id =
         case request.context do
@@ -2546,6 +2536,32 @@ defmodule Tightbeam.Escalation do
     end
 
     :ok
+  end
+
+  defp lifecycle_assignment_work_item(_txn, %{assignment_id: nil}), do: nil
+
+  defp lifecycle_assignment_work_item(txn, %{assignment_id: id, kind: kind}) do
+    case Txn.q(txn, "SELECT workItemId FROM assignments WHERE id = ?1", [id]) do
+      [[work_item_id]] -> work_item_id
+      [] -> nil
+    end
+  rescue
+    error in [DB.Error, MatchError] ->
+      # A statute can file precisely because assignment lookup failed. Optional
+      # event enrichment must not abort the decision that reports that failure.
+      unavailable? =
+        case error do
+          %DB.Error{message: "no such table: assignments"} -> true
+          %MatchError{term: {:error, "no such table: assignments"}} -> true
+          _ -> false
+        end
+
+      if kind == "statute" and unavailable? do
+        Logger.warning("Decision lifecycle event could not resolve its assignment work item")
+        nil
+      else
+        reraise error, __STACKTRACE__
+      end
   end
 
   defp lifecycle_audience(request) do

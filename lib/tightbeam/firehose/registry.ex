@@ -10,6 +10,7 @@ defmodule Tightbeam.Firehose.Registry do
 
   @observational ~w(
     verb.accepted verb.denied rail.denied lifecycle.boot lifecycle.clean_shutdown
+    decision_request.changed
     session_record_event.created
     lifecycle.dirty_exit lifecycle.takeover prod.fired
     lifecycle.terminal_credential_opened
@@ -151,8 +152,6 @@ defmodule Tightbeam.Firehose.Registry do
       version_source: "admin_projection_versions.publication_stamp"
     }
   ]
-
-  @scoped_classes ~w(decision_request.changed)
 
   @invalidation_rows [
     %{
@@ -375,8 +374,7 @@ defmodule Tightbeam.Firehose.Registry do
 
   @spec classes() :: [String.t()]
   def classes,
-    do:
-      Enum.sort(Map.keys(@rows) ++ Map.keys(@invalidations) ++ @observational ++ @scoped_classes)
+    do: Enum.sort(Map.keys(@rows) ++ Map.keys(@invalidations) ++ @observational)
 
   @spec fetch(String.t()) :: {:ok, map()} | :error
   def fetch(class), do: Map.fetch(@rows, class)
