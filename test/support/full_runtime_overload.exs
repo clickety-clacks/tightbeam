@@ -1,6 +1,8 @@
 alias Tightbeam.{Boot, DB, Harness}
 
-[payload, base] = System.argv()
+[payload, base | options] = System.argv()
+recovery_probe? = options == ["record-recovery"]
+true = options == [] or recovery_probe?
 true = Path.expand(payload) == Path.expand(Application.app_dir(:tightbeam))
 arena = Path.expand(base)
 ^arena = System.fetch_env!("TIGHTBEAM_BASE_DIR") |> Path.expand()
@@ -18,6 +20,7 @@ Application.put_env(:tightbeam, :kungfu_bundle_root_dir, Path.expand("fixtures/k
 false = File.exists?(base)
 {:ok, db} = DB.start_link(path: Path.join(base, "state.db"), name: DB, guard_inputs: [])
 :ignore = Boot.start_link(%{base_dir: base})
+recovery = if recovery_probe?, do: Tightbeam.GatewayRecoveryFixture.seed!(db)
 :ok = GenServer.stop(db)
 {:ok, candidate_law} = Tightbeam.Identity.learn!(base, "agentic-engineering", "test")
 {:ok, _revision} = Tightbeam.Identity.publish_live!(base, candidate_law)
@@ -166,6 +169,16 @@ http_ok = fn ->
 end
 
 http_ok.()
+
+if recovery_probe? do
+  Tightbeam.GatewayRecoveryFixture.check!(recovery, key, http_ok)
+  assert Process.whereis(Tightbeam.Supervisor) == root
+  assert children.() == before
+  refute File.exists?(tripwire)
+  :ok = Application.stop(:tightbeam)
+  IO.puts("gateway recovery: guarded boot, peer service and reconciled original turn")
+  System.halt(0)
+end
 
 # Keep the scheduler at its boundary while recording one durable delivery.
 :ok = :sys.suspend(Tightbeam.WakeScheduler)
