@@ -254,7 +254,9 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
   defp elect_evidence_rule!(ctx, pattern) do
     identity = Path.join(ctx.base, "identity")
     templates = ["integration-evidence.toml"]
-    templates = if pattern == :release, do: templates ++ ["independent-revision.toml"], else: templates
+
+    templates =
+      if pattern == :release, do: templates ++ ["independent-revision.toml"], else: templates
 
     for name <- templates do
       template = Path.join([identity, "skills", "enzo-github-integrate", name])
@@ -325,29 +327,34 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
 
     id = Map.fetch!(assignment, "id")
     args = ["attest", id, "--kind", "completion", "--note", "Verified the observed integration"]
-    refused_completion!(ctx, id, args, "Attach the repository evidence")
 
-    args = args ++ ["--memento", "uncle-enzo/github-evidence=" <> evidence]
+    if effect_kind != "release" do
+      refused_completion!(ctx, id, args, "Attach the repository evidence")
+    end
+
+    evidenced = args ++ ["--memento", "uncle-enzo/github-evidence=" <> evidence]
 
     args =
       if effect_kind == "release" do
         revision = "https://github.com/example/widget/commit/" <> @head
-        candidate = args ++ ["--memento", "uncle-enzo/github-revision=" <> revision]
-        refused_completion!(ctx, id, candidate, "review")
+        exact = ["--memento", "uncle-enzo/github-revision=" <> revision]
+        candidate = evidenced ++ exact
+        refused_completion!(ctx, id, candidate, "Record the independent linked review")
         independent_review!(ctx, item, id, revision)
+        refused_completion!(ctx, id, args ++ exact, "Attach the repository evidence")
 
         stale = "https://github.com/example/widget/commit/" <> @head2
 
         refused_completion!(
           ctx,
           id,
-          args ++ ["--memento", "uncle-enzo/github-revision=" <> stale],
+          evidenced ++ ["--memento", "uncle-enzo/github-revision=" <> stale],
           "matching exact revision mementos"
         )
 
         candidate
       else
-        args
+        evidenced
       end
 
     filed = cli!(ctx, args)

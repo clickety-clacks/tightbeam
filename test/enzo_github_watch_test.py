@@ -131,7 +131,8 @@ class WatchTest(unittest.TestCase):
         observer = self.watch.Observer(fixture, self.cursor)
         fixture.fail_post = True
         self.assertFalse(observer.poll())
-        self.assertEqual(list(self.cursor.iterdir()), [])
+        self.assertEqual(len(list(self.cursor.iterdir())), 1)
+        self.assertTrue(next(self.cursor.iterdir()).name.startswith("merge-"))
         fixture.fail_post = False
         fixture.head_repo = None
         self.assertTrue(observer.poll())
@@ -141,6 +142,10 @@ class WatchTest(unittest.TestCase):
         self.assertEqual(fixture.posts[1:3], fixture.posts[3:])
         self.assertEqual(len({post["key"] for post in fixture.posts}), 2)
         self.assertEqual(fixture.posts[0]["revision"], MERGE)
+        first = json.loads(fixture.posts[0]["observation"])
+        self.assertEqual((first["base"], first["head"], first["headRepository"]),
+                         ("main", HEAD, "fork/widget"))
+        self.assertTrue(all(json.loads(post["observation"]) == first for post in fixture.posts))
 
     def test_long_timeline_resumes_last_page_with_bounded_overlap(self):
         class Paged(Fixture):

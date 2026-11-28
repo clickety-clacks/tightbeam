@@ -371,8 +371,8 @@ class Observer:
             }
             if kind == "pr.closed":
                 outcome["unknown"] = "historical-head"
-            # The timeline owns the immutable transition. The consumer reads
-            # current PR metadata separately, since a fork may move or vanish.
+            if kind == "pr.merged":
+                outcome = self.merge_observation(scope, revision, row, after, outcome)
             for event in sorted(terminal & {kind, "pr.settled"}):
                 if page >= starts[event]:
                     self.post(event, scope, revision, [row["id"], revision], outcome)
@@ -382,13 +382,32 @@ class Observer:
                 if last_page >= starts[event]:
                     self.save_cursor(cursor, last_page)
 
+    def merge_observation(self, scope, revision, row, pull, outcome):
+        path = self.cursor_dir / ("merge-" + digest([scope, row["id"], revision]) + ".json")
+        if path.exists():
+            return json.loads(path.read_text())
+
+        if pull.get("merge_commit_sha") == revision:
+            head, base, _ = self.pull_identity(pull)
+            head_repo = pull["head"].get("repo") or {}
+            outcome.update(base=base, head=head)
+            if head_repo.get("full_name"):
+                outcome["headRepository"] = head_repo["full_name"]
+
+        # Persist before posting. A post may commit even if its reply is lost.
+        self.save_checkpoint(path, compact(outcome))
+        return outcome
+
     def save_cursor(self, cursor, page):
+        self.save_checkpoint(cursor, str(page))
+
+    def save_checkpoint(self, destination, content):
         self.cursor_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(dir=self.cursor_dir, mode="w", delete=False) as file:
             temporary = Path(file.name)
-            file.write(str(page))
+            file.write(content)
         try:
-            temporary.replace(cursor)
+            temporary.replace(destination)
         finally:
             temporary.unlink(missing_ok=True)
 
