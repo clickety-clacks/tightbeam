@@ -189,7 +189,7 @@ defmodule Tightbeam.LedgerTest do
             "resume-claim-committed",
             "process:fixture",
             "k1",
-            %{turnSeq: -n, ownerLease: "fixture"},
+            JSON.encode!(%{turnSeq: -n, ownerLease: "fixture"}),
             {:process, "fixture"},
             n
           )
@@ -238,6 +238,52 @@ defmodule Tightbeam.LedgerTest do
     end
   end
 
+  for legacy <- [false, true] do
+    test "resume writer stores a JSON receipt readable by the exact lookup, legacy=#{legacy}", %{
+      db: db
+    } do
+      seq = enqueue!(db, "k1", "receipt encoding")
+
+      if unquote(legacy) do
+        {:ok, _} =
+          DB.query(db, "UPDATE turn_lifecycle_epoch SET firstTurnSeq=?1 WHERE singleton=1", [
+            seq + 1
+          ])
+      end
+
+      proxy =
+        start_supervised!({Tightbeam.ClaimRefusalDB, db: db, session_key: "k1", mode: :local})
+
+      assert {:claim_refused, %{seq: ^seq}} = Ledger.claim_next(proxy, "k1", "lane")
+      :ok = GenServer.call(proxy, {:mode, :clear})
+
+      assert {:ok, %{seq: ^seq, owner_lease: lease}} =
+               Ledger.claim_next(proxy, "k1", "lane", %{
+                 seq: seq,
+                 assignment_id: nil,
+                 principal: {:process, "fixture"}
+               })
+
+      assert {:ok, [[payload]]} =
+               DB.query(
+                 db,
+                 "SELECT payload FROM events WHERE sessionKey='k1' AND verb='resume-claim-committed'"
+               )
+
+      assert %{"v" => 1, "turnSeq" => ^seq, "ownerLease" => ^lease} = JSON.decode!(payload)
+
+      assert {:ok, [["running", nil, "process:fixture"]]} =
+               Ledger.claim_resume_receipt(db, "k1", seq)
+
+      if unquote(legacy),
+        do:
+          assert(
+            {:ok, [[0]]} =
+              DB.query(db, "SELECT count(*) FROM turn_lifecycle_events WHERE turnSeq=?1", [seq])
+          )
+    end
+  end
+
   test "a queued head with a recovery receipt remains inconclusive on public replay", %{db: db} do
     seq = enqueue!(db, "k1", "held receipt")
 
@@ -249,7 +295,7 @@ defmodule Tightbeam.LedgerTest do
           "resume-claim-committed",
           "process:fixture",
           "k1",
-          %{v: 1, turnSeq: seq, ownerLease: "synthetic-receipt"},
+          JSON.encode!(%{v: 1, turnSeq: seq, ownerLease: "synthetic-receipt"}),
           {:process, "fixture"},
           1
         )

@@ -757,7 +757,7 @@ defmodule Tightbeam.Ledger do
                         "resume-claim-committed",
                         recovery_principal,
                         session_key,
-                        %{v: 1, turnSeq: seq, ownerLease: owner_lease},
+                        JSON.encode!(%{v: 1, turnSeq: seq, ownerLease: owner_lease}),
                         retry_target.principal,
                         now
                       )
