@@ -803,6 +803,7 @@ defmodule Tightbeam.FirehoseInventoryAcceptance do
 
   defp a4_r8b_notices(fixture, main, assignment, work_item_id, scheduler, call) do
     capture_classes(fixture, %{}, @a4_r8b_classes, fn ->
+      :ok = ProviderAccounts.ensure_schema(fixture.db)
       :ok = Store.ensure_schema(fixture.db)
       now = System.system_time(:millisecond)
       host = Placement.local_host_name()
@@ -828,7 +829,9 @@ defmodule Tightbeam.FirehoseInventoryAcceptance do
                  account,
                  {:error, %{code: "UPSTREAM_TIMEOUT"}},
                  now,
-                 now, hub: fixture.hub)
+                 now,
+                 hub: fixture.hub
+               )
 
       created =
         Toplines.create(

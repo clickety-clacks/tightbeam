@@ -24,6 +24,7 @@ defmodule Tightbeam.Capacity.StoreTest do
 
     db = start_supervised!({DB, path: path, name: nil, guard_inputs: [], payload_root: payload})
     :ok = Tightbeam.Schema.ensure_all(db)
+    :ok = Tightbeam.ProviderAccounts.ensure_schema(db)
 
     assert {:ok, :ok} =
              Tightbeam.ProviderAccounts.record_existing_shared(

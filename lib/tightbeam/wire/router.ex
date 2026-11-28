@@ -3436,9 +3436,8 @@ defmodule Tightbeam.Wire.Router do
     with {:ok, auth} <- d1_bearer_auth(conn),
          {:ok, query} <- d1_query(conn.query_string),
          {:ok, principal} <- d1_principal(auth, query, conn),
-         true <-
-           Map.get(deps(conn), :provider_accounts_enabled, false) and
-             principal.is_admin and not match?({:session, _}, auth),
+         true <- principal.is_admin and not match?({:session, _}, auth),
+         :ok <- capacity_availability(conn),
          {:ok, mode} <- capacity_mode(operation, Map.delete(query, "asUser")),
          {:ok, body} <- capacity_body(conn, operation, id, mode) do
       d1_send(conn, 200, JSON.encode!(StateResources.observation(body)))
@@ -3446,6 +3445,14 @@ defmodule Tightbeam.Wire.Router do
       false -> d1_error(conn, "capacity", 404, "not_found", nil)
       {:error, status, code, message} -> d1_error(conn, "capacity", status, code, message)
       {:error, error} -> capacity_error(conn, error)
+    end
+  end
+
+  defp capacity_availability(conn) do
+    if Map.get(deps(conn), :provider_accounts_enabled, false) do
+      :ok
+    else
+      {:error, 503, "CAPACITY_DISABLED", "Capacity is disabled on this gateway."}
     end
   end
 

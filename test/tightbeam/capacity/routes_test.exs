@@ -9,10 +9,16 @@ defmodule Tightbeam.Capacity.RoutesTest do
   alias Tightbeam.Firehose.Hub
   alias Tightbeam.Wire.Router
 
-  setup do
+  setup context do
     db = start_supervised!({DB, path: ":memory:", name: nil})
     :ok = Schema.ensure_all(db)
-    :ok = Store.ensure_schema(db)
+    enabled? = not Map.get(context, :capacity_disabled, false)
+
+    if enabled? do
+      :ok = ProviderAccounts.ensure_schema(db)
+      :ok = Store.ensure_schema(db)
+    end
+
     Devices.add_user(db, "admin", true)
     Devices.add_user(db, "reader", false)
 
@@ -21,19 +27,42 @@ defmodule Tightbeam.Capacity.RoutesTest do
       options: [
         db: db,
         cli_token: "synthetic-capacity-auth",
-        provider_accounts_enabled: true,
+        provider_accounts_enabled: enabled?,
         capacity_server: :unused
       ]
     }
   end
 
-  test "disabled and non-admin callers cannot see capacity", %{options: options} do
-    assert {404, %{"error" => %{"code" => "not_found"}}} =
-             get(
-               "/api/capacity?refresh=cache",
-               Keyword.put(options, :provider_accounts_enabled, false)
-             )
+  @tag :capacity_disabled
+  test "disabled capacity returns a clear error without account tables", %{
+    db: db,
+    options: options
+  } do
+    assert {:ok, []} =
+             DB.query(db, """
+             SELECT name FROM sqlite_master
+             WHERE type = 'table' AND name IN ('provider_accounts', 'capacity_windows', 'capacity_observations')
+             """)
 
+    for path <- [
+          "/api/capacity?refresh=cache",
+          "/api/capacity/account?refresh=cache",
+          "/api/capacity/account/history",
+          "/api/capacity/account/forecast",
+          "/api/capacity/forecast",
+          "/api/capacity/health"
+        ] do
+      assert {503,
+              %{
+                "error" => %{
+                  "code" => "CAPACITY_DISABLED",
+                  "message" => "Capacity is disabled on this gateway."
+                }
+              }} = get(path, options)
+    end
+  end
+
+  test "capacity preserves the existing authorization boundary", %{options: options} do
     assert {404, _} = get("/api/capacity?refresh=cache&asUser=reader", options)
     assert {401, _} = get("/api/capacity?refresh=cache", options, "wrong")
   end
