@@ -1941,7 +1941,7 @@ defmodule Tightbeam.Escalation do
         db,
         fn txn -> consume_in_txn(txn, ruling_id, verb, principal) end,
         fn txn, consumed? ->
-          Tightbeam.Wakes.row_commit_in_txn(txn, [])
+          Tightbeam.Wakes.row_commit_in_txn(txn, DB.take_row_commits(txn))
           consumed?
         end
       )
