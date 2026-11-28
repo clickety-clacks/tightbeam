@@ -253,8 +253,9 @@ defmodule Tightbeam.Wire.Router do
     end)
   end
 
-  # Archived history that cannot be read now (drive absent, mismatched or slow):
-  # a clear, retryable answer rather than empty history or a server error.
+  # Fallback for archived history that cannot be read now (drive absent,
+  # mismatched or slow) outside the REST state handlers, which answer in their
+  # own resource envelope: a clear, retryable answer, never empty history.
   defp archive_unavailable(conn, %Tightbeam.ColdHistory.Unavailable{} = e) do
     error(conn, 503, "history_archive_unavailable", Exception.message(e))
   end
@@ -1147,6 +1148,15 @@ defmodule Tightbeam.Wire.Router do
         state_error(conn, spec.resource, status, code, message)
     end
   rescue
+    error in Tightbeam.ColdHistory.Unavailable ->
+      state_error(
+        conn,
+        spec.resource,
+        503,
+        "history_archive_unavailable",
+        Exception.message(error)
+      )
+
     error in [ArgumentError, KeyError, MatchError] ->
       reraise_overload(error, __STACKTRACE__)
       state_error(conn, spec.resource, 500, "projection_invalid", nil)
@@ -1882,6 +1892,9 @@ defmodule Tightbeam.Wire.Router do
       {:error, status, code, message} -> state_error(conn, resource, status, code, message)
     end
   rescue
+    error in Tightbeam.ColdHistory.Unavailable ->
+      state_error(conn, resource, 503, "history_archive_unavailable", Exception.message(error))
+
     error in [ArgumentError, KeyError, MatchError] ->
       reraise_overload(error, __STACKTRACE__)
       state_error(conn, resource, 500, "projection_invalid", nil)
@@ -2127,6 +2140,15 @@ defmodule Tightbeam.Wire.Router do
       {:error, status, code, message} -> state_error(conn, resource, status, code, message)
     end
   rescue
+    error in Tightbeam.ColdHistory.Unavailable ->
+      state_error(
+        conn,
+        "tool calls",
+        503,
+        "history_archive_unavailable",
+        Exception.message(error)
+      )
+
     error in [ArgumentError, KeyError, MatchError] ->
       reraise_overload(error, __STACKTRACE__)
       state_error(conn, "tool calls", 500, "projection_invalid", nil)
@@ -2194,6 +2216,15 @@ defmodule Tightbeam.Wire.Router do
       {:error, status, code, message} -> state_error(conn, resource, status, code, message)
     end
   rescue
+    error in Tightbeam.ColdHistory.Unavailable ->
+      state_error(
+        conn,
+        "turn events",
+        503,
+        "history_archive_unavailable",
+        Exception.message(error)
+      )
+
     _error in [ArgumentError, KeyError, MatchError] ->
       state_error(conn, "turn events", 500, "projection_invalid", nil)
   end
@@ -2607,7 +2638,8 @@ defmodule Tightbeam.Wire.Router do
 
   defp state_not_found(conn, resource), do: state_error(conn, resource, 404, "not_found", nil)
 
-  defp state_error(conn, resource, status, "identity_not_yours" = code, message) do
+  defp state_error(conn, resource, status, code, message)
+       when code in ["identity_not_yours", "history_archive_unavailable"] do
     bytes =
       "{" <>
         ~s("schemaVersion":1,"resource":#{JSON.encode!(resource)},) <>

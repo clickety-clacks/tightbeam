@@ -355,6 +355,17 @@ defmodule Tightbeam.ColdHistoryReaderTest do
       assert :ok = ColdHistory.require_live_payloads!(ctx.db, "live")
     end
 
+    test "a killed reader process is replaced and reads continue", ctx do
+      assert is_binary(Projection.get(ctx.db, ctx.mid).content)
+      pid = Process.whereis(Tightbeam.ColdHistory.Reader)
+      assert is_pid(pid)
+      ref = Process.monitor(pid)
+      Process.exit(pid, :kill)
+      assert_receive {:DOWN, ^ref, :process, ^pid, :killed}
+      assert snapshot(ctx.db, "old").digest == ctx.before.digest
+      assert Process.whereis(Tightbeam.ColdHistory.Reader) not in [nil, pid]
+    end
+
     test "the database restarts and reads through the reader stage", ctx do
       stop_supervised!(:primary)
       start_supervised!(Supervisor.child_spec({DB, ctx.db_opts}, id: :primary))
@@ -373,6 +384,90 @@ defmodule Tightbeam.ColdHistoryReaderTest do
           {:ok, _} = DB.query(ctx.db, "VACUUM INTO ?1", [out])
       end
     end
+  end
+
+  describe "REST reads" do
+    test "archived detail and collections answer in the REST envelope when the drive is absent",
+         ctx do
+      _ =
+        Tightbeam.Devices.pair(ctx.db, %{
+          device_id: "cold-rest",
+          claimed_name: "Rest Owner",
+          platform: nil,
+          model: nil
+        })
+
+      device = Tightbeam.Devices.approve(ctx.db, "cold-rest", "flynn")
+
+      key = "rest-old"
+      session!(ctx.db, key, device.user_id)
+      seed!(ctx.db, key, 6, 9)
+      retire!(ctx.db, key)
+
+      {:ok, [[mid]]} =
+        DB.query(ctx.db, "SELECT id FROM messages WHERE sessionKey=?1 ORDER BY seq LIMIT 1", [key])
+
+      {:ok, [[tid]]} =
+        DB.query(ctx.db, "SELECT id FROM tool_calls WHERE sessionKey=?1 LIMIT 1", [key])
+
+      paths = [
+        {"/api/sessions/#{key}/messages/#{mid}", "transcript messages"},
+        {"/api/sessions/#{key}/messages", "transcript messages"},
+        {"/api/sessions/#{key}/tool-calls/#{tid}", "tool calls"},
+        {"/api/sessions/#{key}/tool-calls", "tool calls"},
+        {"/api/sessions/#{key}/turn-events", "turn events"}
+      ]
+
+      before = Map.new(paths, fn {path, _} -> {path, rest_get(ctx, device.token, path)} end)
+      for {path, _} <- paths, do: assert(before[path].status == 200, path)
+
+      _segment = ColdHistoryFixture.archive!(ctx.db, key)
+
+      for {path, _} <- paths do
+        r = rest_get(ctx, device.token, path)
+        assert {r.status, r.resp_body} == {200, before[path].resp_body}, path
+      end
+
+      File.rename!(ColdHistory.root(), ColdHistory.root() <> ".unplugged")
+      ColdHistory.drop_cache()
+
+      for {path, resource} <- paths do
+        r = rest_get(ctx, device.token, path)
+        assert r.status == 503, path
+        assert get_resp_header(r, "cache-control") == ["no-store"]
+
+        assert %{
+                 "schemaVersion" => 1,
+                 "resource" => ^resource,
+                 "error" => %{"code" => "history_archive_unavailable", "message" => message}
+               } = JSON.decode!(r.resp_body)
+
+        assert message =~ "archive_root_unavailable"
+      end
+
+      File.rename!(ColdHistory.root() <> ".unplugged", ColdHistory.root())
+      Process.sleep(1_100)
+
+      for {path, _} <- paths do
+        r = rest_get(ctx, device.token, path)
+        assert {r.status, r.resp_body} == {200, before[path].resp_body}, path
+      end
+    end
+  end
+
+  defp rest_get(ctx, token, path) do
+    opts = [
+      db: ctx.db,
+      base_dir: System.tmp_dir!(),
+      handlers: %{},
+      cli_token: "tbc_cold_rest",
+      firehose_hub: Hub,
+      session_status: fn _ -> nil end
+    ]
+
+    conn(:get, path)
+    |> put_req_header("authorization", "Bearer #{token}")
+    |> Router.call(Router.init(opts))
   end
 
   ## Read paths
