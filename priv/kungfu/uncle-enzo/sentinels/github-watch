@@ -238,6 +238,8 @@ class Observer:
                     if rule["type"] == "required_status_checks":
                         rows = rule["parameters"]["required_status_checks"]
                         required.update(self.requirement_rows(rows, "integration_id"))
+                    elif rule["type"] == "workflows":
+                        raise ReadError("applicable required workflow results are unresolved")
 
             protected = self.read(branch_path)["protected"]
             if protected is True:
@@ -319,12 +321,14 @@ class Observer:
         terminal = kinds & {"pr.merged", "pr.closed", "pr.settled"}
         timeline = []
         last_page = None
-        cursor = None
-        if terminal:
-            cursor = self.cursor_dir / digest([scope, sorted(terminal)])
-            start = int(cursor.read_text()) if cursor.exists() else 1
-            for last_page, rows in self.pages(f"repos/{repository}/issues/{number}/timeline", start=start):
-                timeline.extend(row for row in rows if row.get("event") in {"closed", "merged"})
+        cursors = {event: self.cursor_dir / digest([scope, event]) for event in terminal}
+        starts = {
+            event: int(cursor.read_text()) if cursor.exists() else 1
+            for event, cursor in cursors.items()
+        }
+        if starts:
+            for last_page, rows in self.pages(f"repos/{repository}/issues/{number}/timeline", start=min(starts.values())):
+                timeline.extend((last_page, row) for row in rows if row.get("event") in {"closed", "merged"})
 
         after = self.read(endpoint)
         if self.pull_identity(after) != (head, base, state):
@@ -349,9 +353,11 @@ class Observer:
                 "requirements": attempts, "evidence": scope + "/checks",
             })
 
-        merged = [row for row in timeline if row["event"] == "merged"]
-        merge_times = {row.get("created_at") for row in merged}
-        for row in timeline:
+        merge_times = {row.get("created_at") for _, row in timeline if row["event"] == "merged"}
+        if after.get("merged_at"):
+            merge_times.add(after["merged_at"])
+
+        for page, row in timeline:
             when = row.get("created_at")
             if row["event"] == "closed" and when in merge_times:
                 continue
@@ -365,23 +371,26 @@ class Observer:
             }
             if kind == "pr.closed":
                 outcome["unknown"] = "historical-head"
-            # PR merger metadata is stable after the merge. Close events can
-            # precede reopen/retarget, so present-day base/head would be misleading.
-            if kind == "pr.merged" and after.get("merge_commit_sha") == revision:
-                head_repo = after["head"].get("repo") or {}
-                outcome.update(base=base, head=head, headRepository=head_repo.get("full_name"))
+            # The timeline owns the immutable transition. The consumer reads
+            # current PR metadata separately, since a fork may move or vanish.
             for event in sorted(terminal & {kind, "pr.settled"}):
-                self.post(event, scope, revision, [row["id"], revision, outcome], outcome)
+                if page >= starts[event]:
+                    self.post(event, scope, revision, [row["id"], revision], outcome)
 
-        if cursor is not None and last_page is not None:
-            self.cursor_dir.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(dir=self.cursor_dir, mode="w", delete=False) as file:
-                temporary = Path(file.name)
-                file.write(str(last_page))
-            try:
-                temporary.replace(cursor)
-            finally:
-                temporary.unlink(missing_ok=True)
+        if last_page is not None:
+            for event, cursor in cursors.items():
+                if last_page >= starts[event]:
+                    self.save_cursor(cursor, last_page)
+
+    def save_cursor(self, cursor, page):
+        self.cursor_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=self.cursor_dir, mode="w", delete=False) as file:
+            temporary = Path(file.name)
+            file.write(str(page))
+        try:
+            temporary.replace(cursor)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     @staticmethod
     def pull_identity(row):

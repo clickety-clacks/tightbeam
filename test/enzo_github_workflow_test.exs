@@ -253,22 +253,28 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
 
   defp elect_evidence_rule!(ctx, pattern) do
     identity = Path.join(ctx.base, "identity")
-    template = Path.join(identity, "skills/enzo-github-integrate/integration-evidence.toml")
-    data = File.read!(template)
+    templates = ["integration-evidence.toml"]
+    templates = if pattern == :release, do: templates ++ ["independent-revision.toml"], else: templates
 
-    data =
-      if pattern == :release do
-        String.replace(
-          data,
-          ~s(  { fact = "attest.kind", op = "eq", value = "completion" },),
-          ~s(  { fact = "attest.kind", op = "eq", value = "completion" },) <>
-            ~s(\n  { fact = "assignment.effect_kind", op = "eq", value = "release" },)
-        )
-      else
-        data
-      end
+    for name <- templates do
+      template = Path.join([identity, "skills", "enzo-github-integrate", name])
+      data = File.read!(template)
 
-    File.write!(Path.join(identity, "rules/local-integration-evidence.toml"), data)
+      data =
+        if pattern == :release do
+          String.replace(
+            data,
+            ~s(  { fact = "attest.kind", op = "eq", value = "completion" },),
+            ~s(  { fact = "attest.kind", op = "eq", value = "completion" },) <>
+              ~s(\n  { fact = "assignment.effect_kind", op = "eq", value = "release" },)
+          )
+        else
+          data
+        end
+
+      File.write!(Path.join([identity, "rules", "local-" <> name]), data)
+    end
+
     prior = Identity.live_revision!(ctx.base)
     git!(identity, ["add", "-A"])
 
@@ -318,20 +324,33 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
       ])
 
     id = Map.fetch!(assignment, "id")
-    if effect_kind == "release", do: independent_review!(ctx, item, id)
     args = ["attest", id, "--kind", "completion", "--note", "Verified the observed integration"]
-    {refusal, status} = run_cli(ctx, args)
-    assert status != 0
+    refused_completion!(ctx, id, args, "Attach the repository evidence")
 
-    assert refusal =~ "integration-evidence-on-completion" or
-             refusal =~ "Attach the repository evidence"
+    args = args ++ ["--memento", "uncle-enzo/github-evidence=" <> evidence]
 
-    assert {:ok, [["open"]]} = DB.query(ctx.db, "SELECT state FROM assignments WHERE id=?1", [id])
+    args =
+      if effect_kind == "release" do
+        revision = "https://github.com/example/widget/commit/" <> @head
+        candidate = args ++ ["--memento", "uncle-enzo/github-revision=" <> revision]
+        refused_completion!(ctx, id, candidate, "review")
+        independent_review!(ctx, item, id, revision)
 
-    assert {:ok, [[0]]} =
-             DB.query(ctx.db, "SELECT count(*) FROM attests WHERE assignmentId=?1", [id])
+        stale = "https://github.com/example/widget/commit/" <> @head2
 
-    filed = cli!(ctx, args ++ ["--memento", "uncle-enzo/github-evidence=" <> evidence])
+        refused_completion!(
+          ctx,
+          id,
+          args ++ ["--memento", "uncle-enzo/github-revision=" <> stale],
+          "matching exact revision mementos"
+        )
+
+        candidate
+      else
+        args
+      end
+
+    filed = cli!(ctx, args)
     attest = filed["attest"]["id"]
 
     assert {:ok, [["closed"]]} =
@@ -340,9 +359,17 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
     assert metadata_for(ctx, "attest:" <> attest)["uncle-enzo/github-evidence"] == [evidence]
   end
 
-  defp independent_review!(ctx, item, integration) do
-    revision = "https://github.com/example/widget/commit/" <> @head
+  defp refused_completion!(ctx, id, args, message) do
+    {refusal, status} = run_cli(ctx, args)
+    assert status != 0
+    assert refusal =~ message
+    assert {:ok, [["open"]]} = DB.query(ctx.db, "SELECT state FROM assignments WHERE id=?1", [id])
 
+    assert {:ok, [[0]]} =
+             DB.query(ctx.db, "SELECT count(*) FROM attests WHERE assignmentId=?1", [id])
+  end
+
+  defp independent_review!(ctx, item, integration, revision) do
     review =
       cli!(ctx, [
         "assign",

@@ -36,15 +36,16 @@ class Fixture:
         self.posts = []
         self.reads = []
         self.fail_post = False
+        self.head_repo = {"full_name": "fork/widget"}
 
     def tightbeam_json(self, args):
         if args[:2] == ["sentinel", "demand"]:
             return {"demand": self.demand, "extra": "ignored"}
         if args[:2] == ["sentinel", "post"]:
-            if self.fail_post:
-                raise OSError("simulated lost acknowledgement")
             self.posts.append(dict(zip(("event", "key", "scope", "revision", "observation"),
                                        (args[3], args[5], *(item.split("=", 1)[1] for item in args[7::2])))))
+            if self.fail_post:
+                raise OSError("simulated lost acknowledgement after filing")
         return {}
 
     def rest(self, endpoint):
@@ -53,10 +54,10 @@ class Fixture:
         ref = "main" if self.pattern.startswith("trunk") else "release/2.x"
         trunk_head = HEAD2 if self.pattern in {"trunk-h2", "trunk-merged-h2"} else HEAD
         if path.endswith("/pulls/17") and self.pattern in {"trunk-open", "trunk-all-terminal", "trunk-h2"}:
-            return {"head": {"sha": trunk_head, "repo": {"full_name": "fork/widget"}},
+            return {"head": {"sha": trunk_head, "repo": self.head_repo},
                     "base": {"ref": ref}, "state": "open"}
         if path.endswith("/pulls/17"):
-            return {"head": {"sha": trunk_head, "repo": {"full_name": "fork/widget"}},
+            return {"head": {"sha": trunk_head, "repo": self.head_repo},
                     "base": {"ref": ref}, "state": "closed", "merge_commit_sha": MERGE,
                     "extra": {"ignored": True}}
         if path.endswith("/issues/17/timeline"):
@@ -132,11 +133,14 @@ class WatchTest(unittest.TestCase):
         self.assertFalse(observer.poll())
         self.assertEqual(list(self.cursor.iterdir()), [])
         fixture.fail_post = False
+        fixture.head_repo = None
         self.assertTrue(observer.poll())
+        fixture.head_repo = {"full_name": "renamed/widget"}
         self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
-        self.assertEqual(fixture.posts[:2], fixture.posts[2:])
+        self.assertEqual(fixture.posts[0], fixture.posts[1])
+        self.assertEqual(fixture.posts[1:3], fixture.posts[3:])
+        self.assertEqual(len({post["key"] for post in fixture.posts}), 2)
         self.assertEqual(fixture.posts[0]["revision"], MERGE)
-        self.assertEqual(json.loads(fixture.posts[0]["observation"])["headRepository"], "fork/widget")
 
     def test_long_timeline_resumes_last_page_with_bounded_overlap(self):
         class Paged(Fixture):
@@ -250,6 +254,25 @@ class WatchTest(unittest.TestCase):
                 self.assertEqual(fixture.posts, initial + initial)
                 if kinds == {visible}:
                     self.assertFalse(any("/rules/branches/" in path for path in fixture.reads))
+
+    def test_mixed_required_workflow_and_status_only_reports_visible_completion(self):
+        class Mixed(Fixture):
+            def rest(self, endpoint):
+                if "/rules/branches/" in endpoint:
+                    return [*super().rest(endpoint), {"type": "workflows", "parameters": {}}]
+                if "/check-runs?" in endpoint:
+                    return {"check_runs": [{"id": 2, "name": "ci", "app": {"id": 42},
+                                            "status": "completed", "conclusion": "failure"}]}
+                return super().rest(endpoint)
+
+        scope = PULL + "89"
+        fixture = Mixed([demand("pr.checks-completed", scope),
+                         demand("pr.observed-checks-terminal", scope)], "backport")
+        with unittest.mock.patch("sys.stderr", new_callable=io.StringIO) as errors:
+            self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+            self.assertIn("required workflow", errors.getvalue())
+        self.assertEqual([post["event"] for post in fixture.posts],
+                         [PREFIX + "pr.observed-checks-terminal"])
 
     def test_required_source_and_latest_attempt_must_match(self):
         observer = self.watch.Observer(None, self.cursor)
