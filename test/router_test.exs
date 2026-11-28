@@ -1364,6 +1364,112 @@ defmodule Tightbeam.Wire.RouterTest do
              DB.query(ctx.db, "SELECT state,outcome FROM assignments WHERE id=?1", [assignment.id])
   end
 
+  test "an inline memento escalation rolls back completion and requests a ruling", ctx do
+    owner = ctx.device.user_id
+    holder = create_session(ctx.db, "memento-rule-holder", owner)
+
+    handlers =
+      Gateway.handlers(%{db: ctx.db, base_dir: ctx.base_dir, wake_scheduler: ctx.scheduler})
+
+    ctx = %{ctx | opts: Keyword.put(ctx.opts, :handlers, handlers)}
+
+    manifest = Path.join([ctx.base_dir, "identity", "kungfu", "example", "manifest.toml"])
+    rules = Path.join([ctx.base_dir, "identity", "rules", "memento.toml"])
+    File.mkdir_p!(Path.dirname(manifest))
+    File.mkdir_p!(Path.dirname(rules))
+
+    File.write!(manifest, """
+    [[mementos]]
+    name = "receipt"
+    records = ["attest"]
+
+    [[mementos]]
+    name = "guarded"
+    records = ["attest"]
+    """)
+
+    File.write!(rules, """
+    [[rule]]
+    name = "guarded-memento-needs-a-ruling"
+    verb = "memento-set"
+    archetypes = ["*"]
+    effect = "escalate"
+    text = "Should the holder record the guarded value?"
+    deny_when = [
+      { fact = "call.has_memento.example/guarded", op = "eq", value = true },
+      { fact = "call.has_memento.example/receipt", op = "eq", value = false },
+    ]
+    """)
+
+    Tightbeam.Rules.load!(ctx.base_dir, Map.keys(handlers), revision: "test-identity-revision")
+
+    assigned =
+      dispatch_cli(ctx, "tbc_test", %{
+        verb: "assign",
+        asUser: owner,
+        sessionKey: holder.session_key,
+        params: %{subject: "Record evidence"}
+      })
+
+    assert assigned.status == 200, assigned.resp_body
+    id = JSON.decode!(assigned.resp_body)["result"]["id"]
+
+    completion = %{
+      verb: "attest",
+      params: %{
+        assignmentId: id,
+        kind: "completion",
+        note: "Evidence recorded",
+        mementos: [
+          %{name: "example/receipt", value: "first"},
+          %{name: "example/guarded", value: "second"}
+        ]
+      }
+    }
+
+    pending = dispatch_cli(ctx, holder.cli_token, completion)
+    assert pending.status == 202, pending.resp_body
+
+    assert %{"decisionPending" => %{"code" => "decision_pending", "decisionRequestId" => request}} =
+             JSON.decode!(pending.resp_body)
+
+    assert {:ok, [["open", ^id]]} =
+             DB.query(
+               ctx.db,
+               "SELECT status,assignmentId FROM decision_requests WHERE id=?1 AND statuteName=?2",
+               [request, "guarded-memento-needs-a-ruling"]
+             )
+
+    assert {:ok, [["open"]]} = DB.query(ctx.db, "SELECT state FROM assignments WHERE id=?1", [id])
+    assert {:ok, []} = DB.query(ctx.db, "SELECT id FROM attests WHERE assignmentId=?1", [id])
+    assert {:ok, []} = DB.query(ctx.db, "SELECT id FROM memento_history")
+
+    retry = dispatch_cli(ctx, holder.cli_token, completion)
+    assert retry.status == 202
+    assert JSON.decode!(retry.resp_body) == JSON.decode!(pending.resp_body)
+
+    ruling =
+      dispatch_cli(ctx, "tbc_test", %{
+        verb: "rule",
+        asUser: owner,
+        params: %{request: request, decision: "allow"}
+      })
+
+    assert ruling.status == 200, ruling.resp_body
+
+    completed = dispatch_cli(ctx, holder.cli_token, completion)
+    assert completed.status == 200, completed.resp_body
+    attest = JSON.decode!(completed.resp_body)["result"]["attest"]["id"]
+
+    assert {:ok, [["closed"]]} =
+             DB.query(ctx.db, "SELECT state FROM assignments WHERE id=?1", [id])
+
+    assert Tightbeam.Mementos.current(ctx.db, "attest", attest) == %{
+             "example/receipt" => ["first"],
+             "example/guarded" => ["second"]
+           }
+  end
+
   # The seam gh#11 named: operator-ask/-rule/-withdraw had a working Escalation
   # implementation, a CLI that sent them, and unit tests that called Escalation
   # DIRECTLY — but the wire router omitted them from @agent_verbs (rejected as
