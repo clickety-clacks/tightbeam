@@ -234,6 +234,66 @@ defmodule Tightbeam.RowReactions do
     event
   end
 
+  # The occurrence is assignment-wide, including an election with no actions.
+  # Check its immutable source rather than rebuilding it from current custody.
+  defp captured_assignment_start?(txn, assignment_id) do
+    assignment = Snapshot.assignment(txn, assignment_id)
+    org = assignment_owner!(txn, assignment)
+    id = "assignment-start:" <> assignment_id
+
+    case Store.event(txn, org, id) do
+      nil ->
+        false
+
+      {event, _facts} ->
+        turn = get_in(event, ["after", "turn"])
+        seq = get_in(event, ["source", "id"])
+
+        delivery =
+          if is_map(turn),
+            do: %{
+              "wakeId" => turn["wakeId"],
+              "assignmentId" => assignment_id,
+              "sessionKey" => turn["sessionKey"],
+              "deliveredTurnSeq" => seq
+            }
+
+        valid =
+          is_map(turn) and is_integer(seq) and
+            event["id"] == id and event["org"] == org and event["kind"] == "assignment_start" and
+            event["generation"] == seq and event["source"]["kind"] == "turn" and
+            event["at"] == turn["startedAt"] and turn["seq"] == seq and
+            turn["assignmentId"] == assignment_id and turn["status"] == "running" and
+            event["principal"] == %{"kind" => "process", "id" => "tightbeam"} and
+            event["before"] == %{
+              "status" => "queued",
+              "turn" => turn |> Map.delete("startedAt") |> Map.put("status", "queued"),
+              "delivery" => delivery
+            } and
+            get_in(event, ["after", "status"]) == "running" and
+            get_in(event, ["after", "delivery"]) == delivery and
+            get_in(event, ["after", "assignment", "id"]) == assignment_id and
+            get_in(event, ["after", "assignment", "holderKey"]) == turn["sessionKey"] and
+            Txn.q(
+              txn,
+              "SELECT sessionKey,createdAt,startedAt,assignmentId,wakeId FROM turns WHERE seq=?1",
+              [seq]
+            ) ==
+              [
+                [
+                  turn["sessionKey"],
+                  turn["createdAt"],
+                  turn["startedAt"],
+                  assignment_id,
+                  turn["wakeId"]
+                ]
+              ]
+
+        unless valid, do: raise(ArgumentError, "inconsistent captured assignment start")
+        true
+    end
+  end
+
   def turn_started_in_txn(txn, seq) do
     Cutover.adopt(txn)
 
@@ -274,6 +334,8 @@ defmodule Tightbeam.RowReactions do
              (is_nil(wake_id) or
                 (wake_assignment_id == assignment_id and wake_session == session and
                    wake_seq == seq)) ->
+        captured = captured_assignment_start?(txn, assignment_id)
+
         [[started_count]] =
           Txn.q(
             txn,
@@ -286,7 +348,6 @@ defmodule Tightbeam.RowReactions do
             JOIN assignments a ON a.id=t.assignmentId
             WHERE t.assignmentId=?1 AND t.startedAt IS NOT NULL
               AND (t.startedAt<?2 OR (t.startedAt=?2 AND t.seq<=?3))
-              AND t.sessionKey=a.holderKey
               AND (t.wakeId IS NULL OR
                    (w.assignmentId=t.assignmentId AND w.sessionKey=t.sessionKey
                     AND w.deliveredTurnSeq=t.seq))
@@ -294,7 +355,7 @@ defmodule Tightbeam.RowReactions do
             [assignment_id, started_at, seq]
           )
 
-        if started_count == 1 do
+        if started_count == 1 and not captured do
           assignment = Snapshot.assignment(txn, assignment_id)
 
           turn = %{
@@ -380,6 +441,7 @@ defmodule Tightbeam.RowReactions do
         event,
         Snapshot.subtree_facts(txn, event, Snapshot.current(txn, event, %{}))
       )
+
     actions = Store.admit(txn, event, facts)
     Enum.each(actions, &execute_action(txn, event, &1, event["at"]))
     Store.actions(txn, event["org"], event["id"])

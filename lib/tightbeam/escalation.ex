@@ -4678,7 +4678,9 @@ defmodule Tightbeam.Escalation do
           AND ((state = 'pending' AND firedAt IS NULL AND firedBy IS NULL) OR
                (state = 'pending' AND firedAt IS NOT NULL AND firedBy = 'condition') OR
                (state = 'fired' AND firedAt IS NOT NULL AND firedBy = 'condition'))
-          AND ((?8 = 0 AND sessionKey = ?1) OR (?8 = 1 AND sessionKey != ?1))
+          AND ((?8 = 0 AND (sessionKey = ?1 OR
+                (state = 'fired' AND wakeId IN (SELECT value FROM json_each(?10)))))
+               OR (?8 = 1 AND sessionKey != ?1))
         """,
         [
           request.current_raiser_session_key,
@@ -4689,11 +4691,65 @@ defmodule Tightbeam.Escalation do
           settlement_due_at,
           request.ruled_via_session_key,
           if(late_route_marker_count_in_txn(txn, request.id) == 1, do: 1, else: 0),
-          deadline_relative_due_at
+          deadline_relative_due_at,
+          JSON.encode!(terminal_historical_notification_ids_in_txn(txn, request))
         ]
       )
 
     count
+  end
+
+  # A delivered notice is immutable history. A later custody transfer changes
+  # the accountable raiser, not the recipient who actually received that notice.
+  # Accept that historical recipient only through the recorded decision moves.
+  defp terminal_historical_notification_ids_in_txn(txn, request) do
+    Txn.q(
+      txn,
+      """
+      SELECT w.wakeId,w.sessionKey,t.createdAt
+      FROM wakes w JOIN turns t ON t.seq=w.deliveredTurnSeq
+      WHERE w.conditionKind=?1 AND w.conditionScope=?2 AND w.state='fired'
+        AND w.firedAt IS NOT NULL AND t.sessionKey=w.sessionKey
+        AND w.sessionKey!=?3
+      """,
+      [@terminal_condition_kind, request.id, request.current_raiser_session_key]
+    )
+    |> Enum.filter(fn [_id, recipient, delivered_at] ->
+      moves =
+        Txn.q(
+          txn,
+          """
+          SELECT json_extract(e.detail,'$.fromSessionKey'),
+                 json_extract(e.detail,'$.toSessionKey'),
+                 COALESCE(json_extract(b.value,'$.currentRaiserSessionKey'),json_extract(b.value,'$.raiserSessionKey')),
+                 COALESCE(json_extract(a.value,'$.currentRaiserSessionKey'),json_extract(a.value,'$.raiserSessionKey'))
+          FROM lifecycle_events e,
+               json_each(e.detail,'$.before.decisions') b,
+               json_each(e.detail,'$.after.decisions') a
+          WHERE e.kind='session_custody_transferred' AND e.ts>=?1
+            AND json_extract(b.value,'$.id')=?2 AND json_extract(a.value,'$.id')=?2
+            AND json_extract(b.value,'$.raiserSessionKey')=?3
+            AND json_extract(a.value,'$.raiserSessionKey')=?3
+            AND COALESCE(json_extract(b.value,'$.currentRaiserSessionKey'),json_extract(b.value,'$.raiserSessionKey'))
+                != COALESCE(json_extract(a.value,'$.currentRaiserSessionKey'),json_extract(a.value,'$.raiserSessionKey'))
+          ORDER BY e.id DESC
+          """,
+          [delivered_at, request.id, request.raiser_session_key]
+        )
+
+      moves != [] and
+        Enum.reduce_while(moves, request.current_raiser_session_key, fn
+          _, ^recipient ->
+            {:halt, recipient}
+
+          [from, to, from, to], current when to == current and is_binary(from) ->
+            {:cont, from}
+
+          _, _ ->
+            {:halt, nil}
+        end) == recipient
+    end)
+    |> Enum.map(fn [id, _, _] -> id end)
   end
 
   # New rulings commit a wake that is immediately eligible for durable recovery.
