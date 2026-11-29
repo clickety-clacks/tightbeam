@@ -116,7 +116,13 @@ defmodule Tightbeam.TerminalDecisionRequestIdIntegrityTest do
         scheduler: ctx.scheduler
       )
 
-    for refusal <- [detail, listed, replay] do
+    assert listed == %{
+             partial: true,
+             decision_requests: [],
+             omissions: [%{request_id: corrupt_id, fields: ["requestIdentity"]}]
+           }
+
+    for refusal <- [detail, replay] do
       assert %{code: "decision_request_integrity_invalid", request_id: ^corrupt_id} = refusal
       refute Map.has_key?(refusal, :status)
       refute Map.has_key?(refusal, :decision)

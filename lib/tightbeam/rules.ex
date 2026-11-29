@@ -774,7 +774,9 @@ defmodule Tightbeam.Rules do
   @spec decide(GenServer.server(), map()) :: {term(), [term()], [String.t()]}
   def decide(db, call) do
     rules = effective_snapshot().rules
-    verb = Map.fetch!(call, :verb)
+    # Inline metadata also has a separate write admission. Its narrowed
+    # values belong to memento-set rules, not the already-checked host verb.
+    verb = Map.get(call, :memento_rule_verb) || Map.fetch!(call, :verb)
     edge = edge(call)
 
     case unavailable_source(db, call, verb) do
@@ -2197,19 +2199,25 @@ defmodule Tightbeam.Rules do
 
   defp load_file!(path, valid_verbs, base_dir, identity_manifest_sha) do
     contents = File.read!(path)
+
+    case Toml.decode(contents) do
+      {:ok, manifest} when map_size(manifest) == 0 ->
+        require Logger
+        Logger.warning("rule file #{path} contains no rules, policies, or reactions; skipping")
+        []
+
+      {:ok, manifest} ->
+        compile_file!(manifest, contents, path, valid_verbs, base_dir, identity_manifest_sha)
+
+      {:error, error} ->
+        raise ArgumentError, "#{path}: invalid TOML: #{inspect(error)}"
+    end
+  end
+
+  defp compile_file!(manifest, contents, path, valid_verbs, base_dir, identity_manifest_sha) do
     relative = Path.relative_to(path, Path.join(base_dir, "identity"))
     owner = Tightbeam.Identity.Provenance.owner_for_path(base_dir, relative)
     owned_archetypes = owned_archetypes(base_dir, owner)
-
-    if String.trim(contents) == "" do
-      raise ArgumentError, "#{path}: empty TOML"
-    end
-
-    manifest =
-      case Toml.decode(contents) do
-        {:ok, decoded} -> decoded
-        {:error, error} -> raise ArgumentError, "#{path}: invalid TOML: #{inspect(error)}"
-      end
 
     root_keys =
       if Tightbeam.FeatureFlags.subtree_rules?(),

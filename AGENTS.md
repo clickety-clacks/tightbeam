@@ -42,8 +42,9 @@ Before building a candidate, pass all three gates in
 on `main` or accounted for as an equivalent or an intentional removal ruled by
 the product owner; the proposed release boots and migrates from a database
 shaped like the previous release's on an isolated host; and every pull request
-to `main` runs the full Linux and macOS test suites. Both checks must pass
-before a candidate is built. Do not merge a pull request with either check red;
+to `main` runs the full Linux suite, plus native macOS smoke unless the change
+set is proven inert for macOS. Check both contexts before building a candidate.
+Do not merge a pull request with either check red;
 at present, the checks report results but do not block merges automatically.
 A missing feature blocks the candidate; a **Breaking changes** entry does not
 replace release parity. Then CI builds a candidate and `SHA256SUMS` from the

@@ -1105,7 +1105,7 @@ defmodule Tightbeam.Wire.Router do
              conn,
              spec.resource,
              :request_validation,
-             fn -> state_detail_request(query) end
+             fn -> core_detail_request(query, spec.resource) end
            ),
          {:ok, key} <-
            core_detail_operation(
@@ -1120,6 +1120,11 @@ defmodule Tightbeam.Wire.Router do
           not_found_when_empty?: true
         )
       else
+        principal =
+          if spec.resource == "work items" and query["activeTurnSeqs"] == ["true"],
+            do: Map.put(principal, :include_active_turn, true),
+            else: principal
+
         core_detail_item(conn, spec, key, principal)
       end
     else
@@ -1134,6 +1139,11 @@ defmodule Tightbeam.Wire.Router do
       reraise_overload(error, __STACKTRACE__)
       state_error(conn, spec.resource, 500, "projection_invalid", nil)
   end
+
+  defp core_detail_request(%{"activeTurnSeqs" => ["true"]} = query, "work items"),
+    do: state_detail_request(Map.delete(query, "activeTurnSeqs"))
+
+  defp core_detail_request(query, _resource), do: state_detail_request(query)
 
   defp core_detail_item(conn, spec, key, principal) do
     with :ok <- core_detail_probe(conn, spec.resource, :lookup),
@@ -2297,6 +2307,7 @@ defmodule Tightbeam.Wire.Router do
     call = %{
       principal: core_detail_principal(principal),
       rest_principal: principal,
+      include_active_turn: Map.get(principal, :include_active_turn, false),
       params: %{}
     }
 
@@ -2781,7 +2792,10 @@ defmodule Tightbeam.Wire.Router do
       StateResources.query_work_item_page(
         db(conn),
         request.filters,
-        %{rest_principal: principal},
+        %{
+          rest_principal: core_detail_trace_principal(conn, principal),
+          include_active_turn: Map.get(request.filters, "createdBySession", []) != []
+        },
         boundary,
         request.limit
       )
@@ -2791,7 +2805,10 @@ defmodule Tightbeam.Wire.Router do
       flags: %{has_more_before: page.has_more_before, has_more_after: page.has_more_after}
     }
 
-    {selected, page} = d1_keyset_page(result, request, principal, spec, conn)
+    {selected, page} =
+      if Map.has_key?(request.filters, "ids"),
+        do: {result.items, %{oldest: nil, newest: nil, before: false, after: false}},
+        else: d1_keyset_page(result, request, principal, spec, conn)
 
     {encoded, partial?} =
       Enum.reduce(selected, {[], false}, fn item, {items, partial?} ->
@@ -2851,9 +2868,24 @@ defmodule Tightbeam.Wire.Router do
   defp d1_d2_collection_request(query, spec) do
     case d1_resource(spec) do
       :artifacts -> d1_artifact_collection_request(query, spec)
+      :work_items when is_map_key(query, "ids") -> work_item_subset_request(query)
       _resource -> d1_collection_request(query, spec)
     end
   end
+
+  defp work_item_subset_request(%{"ids" => ids, "createdBySession" => [creator]} = query)
+       when creator != "" and length(ids) in 1..50 do
+    if Enum.all?(Map.keys(query), &(&1 in ~w(asUser createdBySession ids))) and
+         Enum.all?(ids, &(&1 != "")) do
+      ids = Enum.uniq(ids)
+      filters = %{"createdBySession" => [creator], "ids" => ids}
+      {:ok, %{before: nil, after: nil, tail: nil, limit: length(ids), filters: filters}}
+    else
+      {:error, 400, "invalid_filter", nil}
+    end
+  end
+
+  defp work_item_subset_request(_query), do: {:error, 400, "invalid_filter", nil}
 
   defp d1_artifact_collection_request(query, spec) do
     states = Map.get(query, "state", [])
