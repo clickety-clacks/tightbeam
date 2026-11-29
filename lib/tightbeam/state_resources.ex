@@ -30,7 +30,7 @@ defmodule Tightbeam.StateResources do
   FROM sessions
   """
 
-  @turn_select """
+  @turn_columns """
   SELECT t.seq, t.sessionKey, t.messageId, t.wakeId, t.origin, t.prompt,
          t.roleRef, t.roleFallback, t.assignmentId, t.jobRef, t.model, t.thinkingLevel,
          t.modelContext, t.harness, t.replyAttention, t.status, t.owner,
@@ -52,9 +52,19 @@ defmodule Tightbeam.StateResources do
          END,
          t.batchMemberCount,
          #{Tightbeam.HarnessHealth.Hold.turn_columns_sql()}
+  """
+
+  @turn_from """
   FROM turns AS t
   #{Tightbeam.HarnessHealth.Hold.turn_join_sql()}
   """
+  @turn_select @turn_columns <> @turn_from
+  @firehose_turn_select @turn_columns <>
+                          """
+                          , CASE WHEN t.jobRef IS NULL AND t.assignmentId IS NOT NULL THEN
+                            (SELECT a.workItemId FROM assignments a WHERE a.id=t.assignmentId)
+                          END
+                          """ <> @turn_from
 
   @assignment_select """
   SELECT a.id, a.subject, a.holderKey, a.holderRole, a.holderFallback,
@@ -1145,15 +1155,15 @@ defmodule Tightbeam.StateResources do
     |> Enum.map(&turn_row/1)
   end
 
-  @doc "Return the queued and running turns for one session."
+  @doc "Return active Firehose turns with their item association separate from the payload."
   def query_active_turns_for_session(source, session_key) do
     source
     |> query(
-      @turn_select <>
+      @firehose_turn_select <>
         " WHERE t.sessionKey = ?1 AND t.status IN ('queued','running') ORDER BY t.seq ASC",
       [session_key]
     )
-    |> Enum.map(&turn_row/1)
+    |> Enum.map(&firehose_turn_row/1)
   end
 
   @doc "Return one bounded page of a session's turn history."
@@ -1855,6 +1865,18 @@ defmodule Tightbeam.StateResources do
       [row] -> turn_row(row)
       [] -> nil
     end
+  end
+
+  def query_firehose_turn_in_txn(txn, seq) do
+    case Tightbeam.DB.Txn.q(txn, @firehose_turn_select <> " WHERE t.seq = ?1", [seq]) do
+      [row] -> firehose_turn_row(row)
+      [] -> nil
+    end
+  end
+
+  defp firehose_turn_row(row) do
+    {assignment_item, columns} = List.pop_at(row, -1)
+    {turn_row(columns), assignment_item}
   end
 
   def query_turn_by_seq(db, %{key: seq, principal: principal}) do

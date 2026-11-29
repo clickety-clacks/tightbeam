@@ -1693,73 +1693,83 @@ defmodule Tightbeam.Wakes do
           wake
       end
 
-    Txn.q(
-      txn,
-      """
-        INSERT INTO wakes
-          (wakeId, sessionKey, targetRole, origin, prompt, consumer, dueAt, state, createdAt, firedAt,
-           reresolve, reresolveSeed, reresolveRung, conditionKind, conditionScope,
-           conditionAfterId, firedBy, creatorSessionKey, rumination, work_item_id, assignmentId,
-           targetGate, class, classElection, deliveryRule, digest, summon,
-           ownerUserId, obligationRef, waitMode, predicate, resolverKind, resolverId,
-           resolverHolder, resolverAddressee, necessity, verificationAssignmentId,
-           verificationHolderKey, selectedPolicyName, verificationState, verificationAttestId,
-           verificationNoticeWakeId, originatingTurnSeq, recognitionAt, recognitionPath,
-           recognitionReason, recognitionEvidence, recognitionDisposition, recognitionTransition)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, NULL, ?9, ?10, ?11,
-                ?12, ?13, ?14, NULL, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24,
-                ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37,
-                ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46)
-      """,
-      [
-        wake.wake_id,
-        wake.session_key,
-        wake.target_role,
-        wake.origin,
-        wake.prompt,
-        wake.consumer,
-        wake.due_at,
-        wake.created_at,
-        wake.reresolve,
-        wake.reresolve_seed,
-        wake.reresolve_rung,
-        wake.condition_kind,
-        wake.condition_scope,
-        wake.condition_after_id,
-        wake.creator_session_key,
-        if(wake.rumination, do: 1, else: 0),
-        wake.work_item_id,
-        wake.assignment_id,
-        wake.target_gate,
-        wake.class,
-        wake.class_election,
-        wake.delivery_rule,
-        if(wake.digest, do: 1, else: 0),
-        if(wake.summon, do: 1, else: 0),
-        wake.owner_user_id,
-        wake.obligation_ref,
-        wake.wait_mode,
-        encode_optional(wake.predicate),
-        wake.resolver_kind,
-        wake.resolver_id,
-        wake.resolver_holder,
-        wake.resolver_addressee,
-        wake.necessity,
-        wake.verification_assignment_id,
-        wake.verification_holder_key,
-        wake.selected_policy_name,
-        wake.verification_state,
-        wake.verification_attest_id,
-        wake.verification_notice_wake_id,
-        wake.originating_turn_seq,
-        wake.recognition_at,
-        wake.recognition_path,
-        wake.recognition_reason,
-        encode_optional(wake.recognition_evidence),
-        wake.recognition_disposition,
-        encode_optional(wake.recognition_transition)
-      ]
-    )
+    capture_item? =
+      input[:firehose_capture_item] == true and is_binary(wake.assignment_id) and
+        is_nil(wake.work_item_id)
+
+    returning =
+      if capture_item?,
+        do: " RETURNING (SELECT a.workItemId FROM assignments a WHERE a.id=?18)",
+        else: ""
+
+    rows =
+      Txn.q(
+        txn,
+        """
+          INSERT INTO wakes
+            (wakeId, sessionKey, targetRole, origin, prompt, consumer, dueAt, state, createdAt, firedAt,
+             reresolve, reresolveSeed, reresolveRung, conditionKind, conditionScope,
+             conditionAfterId, firedBy, creatorSessionKey, rumination, work_item_id, assignmentId,
+             targetGate, class, classElection, deliveryRule, digest, summon,
+             ownerUserId, obligationRef, waitMode, predicate, resolverKind, resolverId,
+             resolverHolder, resolverAddressee, necessity, verificationAssignmentId,
+             verificationHolderKey, selectedPolicyName, verificationState, verificationAttestId,
+             verificationNoticeWakeId, originatingTurnSeq, recognitionAt, recognitionPath,
+             recognitionReason, recognitionEvidence, recognitionDisposition, recognitionTransition)
+          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, NULL, ?9, ?10, ?11,
+                  ?12, ?13, ?14, NULL, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24,
+                  ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37,
+                  ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46)
+        """ <> returning,
+        [
+          wake.wake_id,
+          wake.session_key,
+          wake.target_role,
+          wake.origin,
+          wake.prompt,
+          wake.consumer,
+          wake.due_at,
+          wake.created_at,
+          wake.reresolve,
+          wake.reresolve_seed,
+          wake.reresolve_rung,
+          wake.condition_kind,
+          wake.condition_scope,
+          wake.condition_after_id,
+          wake.creator_session_key,
+          if(wake.rumination, do: 1, else: 0),
+          wake.work_item_id,
+          wake.assignment_id,
+          wake.target_gate,
+          wake.class,
+          wake.class_election,
+          wake.delivery_rule,
+          if(wake.digest, do: 1, else: 0),
+          if(wake.summon, do: 1, else: 0),
+          wake.owner_user_id,
+          wake.obligation_ref,
+          wake.wait_mode,
+          encode_optional(wake.predicate),
+          wake.resolver_kind,
+          wake.resolver_id,
+          wake.resolver_holder,
+          wake.resolver_addressee,
+          wake.necessity,
+          wake.verification_assignment_id,
+          wake.verification_holder_key,
+          wake.selected_policy_name,
+          wake.verification_state,
+          wake.verification_attest_id,
+          wake.verification_notice_wake_id,
+          wake.originating_turn_seq,
+          wake.recognition_at,
+          wake.recognition_path,
+          wake.recognition_reason,
+          encode_optional(wake.recognition_evidence),
+          wake.recognition_disposition,
+          encode_optional(wake.recognition_transition)
+        ]
+      )
 
     if dated_continuation? do
       admit_continuation_in_txn(txn, wake)
@@ -1839,7 +1849,11 @@ defmodule Tightbeam.Wakes do
     end
 
     schedule_changed_in_txn(txn, {:schedule_changed, wake.due_at})
-    wake
+
+    case rows do
+      [[item]] when capture_item? -> Map.put(wake, :firehose_assignment_item, item)
+      _ -> wake
+    end
   end
 
   @doc false
@@ -1946,7 +1960,9 @@ defmodule Tightbeam.Wakes do
             }
           })
 
-        admit_continuation_in_txn(txn, wake)
+        txn
+        |> admit_continuation_in_txn(wake)
+        |> capture_wait_item(input, obligation)
     end
   end
 
@@ -1988,9 +2004,17 @@ defmodule Tightbeam.Wakes do
         })
 
       wake = recognize_from_snapshot_in_txn(txn, wake, evaluation, resolver, nil)
-      admit_continuation_in_txn(txn, wake)
+
+      txn
+      |> admit_continuation_in_txn(wake)
+      |> capture_wait_item(input, obligation)
     end
   end
+
+  defp capture_wait_item(wake, %{firehose_capture_item: true}, obligation),
+    do: Map.put(wake, :firehose_assignment_item, obligation.work_item_id)
+
+  defp capture_wait_item(wake, _input, _obligation), do: wake
 
   defp admit_continuation_in_txn(txn, wake) do
     Txn.q(
@@ -2192,14 +2216,20 @@ defmodule Tightbeam.Wakes do
     case Txn.q(
            txn,
            """
-           SELECT a.id,a.state,a.holderKey,s.ownerUserId
+           SELECT a.id,a.state,a.holderKey,s.ownerUserId,a.workItemId
            FROM assignments a JOIN sessions s ON s.sessionKey=a.holderKey
            WHERE a.id=?1
            """,
            [input[:assignment_id]]
          ) do
-      [[id, "open", holder_key, owner_user_id]] ->
-        {:ok, %{id: id, holder_key: holder_key, owner_user_id: owner_user_id}}
+      [[id, "open", holder_key, owner_user_id, work_item_id]] ->
+        {:ok,
+         %{
+           id: id,
+           holder_key: holder_key,
+           owner_user_id: owner_user_id,
+           work_item_id: work_item_id
+         }}
 
       _ ->
         wait_error("unknown_assignment", "unknown open covered assignment")
@@ -8079,16 +8109,28 @@ defmodule Tightbeam.Wakes do
 
   @doc false
   def publish_change_in_txn(%Txn{} = txn, class, wake_id) do
-    case delivery_projection_in_txn(txn, wake_id) do
-      nil ->
+    columns =
+      delivery_projection_columns() <>
+        ", CASE WHEN wakes.work_item_id IS NULL AND wakes.assignmentId IS NOT NULL THEN" <>
+        " (SELECT a.workItemId FROM assignments a WHERE a.id=wakes.assignmentId) END"
+
+    case Txn.q(txn, select_wake_sql(columns) <> " WHERE wakeId=?1", [wake_id]) do
+      [] ->
         :ok
 
-      wake ->
+      [row] ->
+        {assignment_item, columns} = List.pop_at(row, -1)
+        wake = wake_with_delivery_projection(columns)
+
         Tightbeam.Firehose.Publisher.committed_in_txn(
           txn,
           class,
           wake,
-          %{"wakeId" => wake_id, "sessionKey" => wake.session_key}
+          %{
+            "wakeId" => wake_id,
+            "sessionKey" => wake.session_key,
+            "workItemId" => wake.work_item_id || assignment_item
+          }
         )
     end
   end

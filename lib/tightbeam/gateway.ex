@@ -8736,6 +8736,9 @@ defmodule Tightbeam.Gateway do
     else
       wake = schedule_wake_in_txn(txn, call, session_key, due_at)
 
+      {assignment_item, wake} =
+        if is_map(wake), do: Map.pop(wake, :firehose_assignment_item), else: {nil, wake}
+
       if p[:idempotency_key] && is_map(wake) && is_binary(wake[:wake_id]) do
         Idempotency.put_in_txn(txn, %{
           owner_user_id: call.origin,
@@ -8757,8 +8760,10 @@ defmodule Tightbeam.Gateway do
         end
       end
 
-      if is_map(wake) and is_binary(wake[:wake_id]),
-        do: Tightbeam.Firehose.Publisher.maybe_accepted_in_txn(txn, call, wake)
+      if is_map(wake) and is_binary(wake[:wake_id]) do
+        publisher_call = Map.put(call, :firehose_assignment_item, assignment_item)
+        Tightbeam.Firehose.Publisher.maybe_accepted_in_txn(txn, publisher_call, wake)
+      end
 
       maybe_warn_unserved_in_txn(txn, wake, p[:condition_kind])
     end
@@ -8880,6 +8885,7 @@ defmodule Tightbeam.Gateway do
           replacement_assignment_id: replacement_assignment_id,
           predicate: p[:predicate],
           after_turn: p[:after_turn] == true,
+          firehose_capture_item: call[:firehose_in_txn] == true,
           wait_reason: p[:wait_reason],
           registrant_session_key: creator_session_key(call[:principal]),
           owner_user_id: wait_owner_user_id_in_txn(txn, call[:principal])
@@ -9123,7 +9129,8 @@ defmodule Tightbeam.Gateway do
         assignment_id: assignment_id,
         prod_id: p[:prod_id],
         prod_sender: prod_sender(call[:principal]),
-        activity_assignment_id: activity_assignment_id
+        activity_assignment_id: activity_assignment_id,
+        firehose_capture_item: call[:firehose_in_txn] == true
       })
     end
   end
