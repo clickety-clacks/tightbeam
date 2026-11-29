@@ -117,7 +117,9 @@ defmodule Tightbeam.DBTransactionThenTest do
                  Txn.handoff(txn, sink, :discard)
                  raise ArgumentError, "local rejection"
                end,
-               fn _, _ -> send(parent, :wrong_callback) end, rollback_receipt: true)
+               fn _, _ -> send(parent, :wrong_callback) end,
+               rollback_receipt: true
+             )
 
     assert %ArgumentError{message: "local rejection"} =
              Tightbeam.ErrorDiagnostic.classified(reason)
@@ -139,7 +141,9 @@ defmodule Tightbeam.DBTransactionThenTest do
                  Txn.q(txn, "COMMIT")
                  raise ArgumentError, "outcome must be reconciled"
                end,
-               fn _, result -> result end, rollback_receipt: true)
+               fn _, result -> result end,
+               rollback_receipt: true
+             )
 
     refute match?(%DB.RolledBack{}, reason)
     assert {:ok, [[1]]} = DB.query(db, "SELECT id FROM outbox_rows")
