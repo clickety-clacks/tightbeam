@@ -1868,6 +1868,19 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             vec![],
             vec![string_field("cancelWakeId", wake_id)],
         )),
+        Command::ResumeClaim {
+            identity,
+            session_key,
+            turn_seq,
+        } => Ok(request(
+            identity,
+            "resume-claim",
+            vec![],
+            vec![
+                string_field("sessionKey", session_key),
+                format!("\"turnSeq\":{turn_seq}"),
+            ],
+        )),
         Command::SettleTurn {
             identity,
             session_key,
@@ -4488,6 +4501,7 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::AssignmentGet { identity, .. }
         | Command::Assignments { identity, .. }
         | Command::CancelWake { identity, .. }
+        | Command::ResumeClaim { identity, .. }
         | Command::SettleTurn { identity, .. }
         | Command::IdentityEdit { identity, .. }
         | Command::SubtreeGuidanceSet { identity, .. }
@@ -5393,6 +5407,22 @@ mod tests {
                 crate::args::parse(args.iter().map(|value| (*value).to_owned()).collect()).is_err()
             );
         }
+    }
+
+    #[test]
+    fn resume_claim_builds_an_exact_head_request() {
+        assert_eq!(
+            body(&[
+                "resume-claim",
+                "--session",
+                "held-session",
+                "--seq",
+                "42",
+                "--as-user",
+                "test-caller"
+            ]),
+            r#"{"asUser":"test-caller","verb":"resume-claim","params":{"sessionKey":"held-session","turnSeq":42}}"#
+        );
     }
 
     #[test]

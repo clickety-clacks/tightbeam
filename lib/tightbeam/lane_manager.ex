@@ -38,7 +38,8 @@ defmodule Tightbeam.LaneManager do
   def reconcile(server \\ __MODULE__), do: GenServer.call(server, :reconcile)
 
   @doc "Ensure a lane exists for a session (idempotent) and nudge it."
-  @spec ensure_lane(GenServer.server(), String.t()) :: :ok
+  @spec ensure_lane(GenServer.server(), String.t()) ::
+          :ok | {:error, :lane_supervisor_unavailable}
   def ensure_lane(server \\ __MODULE__, session_key),
     do: GenServer.call(server, {:ensure_lane, session_key})
 
@@ -52,7 +53,8 @@ defmodule Tightbeam.LaneManager do
   A lane created here still self-nudges once from `init/1`; what this avoids is
   the caller ADDING a doorbell to a lane that already exists.
   """
-  @spec ensure_lane_quiet(GenServer.server(), String.t()) :: :ok
+  @spec ensure_lane_quiet(GenServer.server(), String.t()) ::
+          :ok | {:error, :lane_supervisor_unavailable}
   def ensure_lane_quiet(server \\ __MODULE__, session_key),
     do: GenServer.call(server, {:ensure_lane_quiet, session_key})
 
@@ -96,14 +98,24 @@ defmodule Tightbeam.LaneManager do
   def handle_call(:reconcile, _from, state), do: {:reply, :ok, do_reconcile(state)}
 
   def handle_call({:ensure_lane, session_key}, _from, state) do
-    ensure(state, session_key)
-    SessionLane.nudge(session_key)
-    {:reply, :ok, state}
+    case ensure(state, session_key) do
+      {:error, :lane_supervisor_unavailable} = error ->
+        {:reply, error, state}
+
+      _ ->
+        SessionLane.nudge(session_key)
+        {:reply, :ok, state}
+    end
   end
 
   def handle_call({:ensure_lane_quiet, session_key}, _from, state) do
-    ensure(state, session_key)
-    {:reply, :ok, state}
+    reply =
+      case ensure(state, session_key) do
+        {:error, :lane_supervisor_unavailable} = error -> error
+        _ -> :ok
+      end
+
+    {:reply, reply, state}
   end
 
   def handle_call({:ensure_settlement_lane, session_key}, {owner, _tag}, state) do
@@ -115,13 +127,9 @@ defmodule Tightbeam.LaneManager do
         [] ->
           token = make_ref()
 
-          case DynamicSupervisor.start_child(
-                 state.lane_sup,
-                 {SessionLane,
-                  lane_opts(state, session_key,
-                    settlement_reservation: token,
-                    settlement_owner: owner
-                  )}
+          case start_lane(state, session_key,
+                 settlement_reservation: token,
+                 settlement_owner: owner
                ) do
             {:ok, pid} -> {:ok, pid, token}
             {:error, {:already_started, _pid}} -> {:error, :reservation_lost}
@@ -279,8 +287,17 @@ defmodule Tightbeam.LaneManager do
     end
   end
 
-  defp start_lane(state, session_key) do
-    DynamicSupervisor.start_child(state.lane_sup, {SessionLane, lane_opts(state, session_key)})
+  defp start_lane(state, session_key, extra \\ []) do
+    DynamicSupervisor.start_child(
+      state.lane_sup,
+      {SessionLane, lane_opts(state, session_key, extra)}
+    )
+  catch
+    # The root supervisor owns recovery of this shared dependency. A lane
+    # monitor may arrive during its restart; do not crash the manager too.
+    :exit, {:noproc, {GenServer, :call, _}} ->
+      Logger.error("cannot ensure session lane: lane supervisor unavailable")
+      {:error, :lane_supervisor_unavailable}
   end
 
   defp lane_opts(state, session_key, extra \\ []) do
