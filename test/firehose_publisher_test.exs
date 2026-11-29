@@ -1737,7 +1737,8 @@ defmodule Tightbeam.Firehose.PublisherTest do
           {"other", %{"classes" => ["breathing."], "workItemId" => other_item.id}},
           {"different-session", %{"classes" => ["breathing."], "sessionKey" => "other-holder"}},
           {"unscoped", %{"classes" => ["breathing."]}},
-          {"old-dialog", %{"workItemId" => item.id, "classes" => ["assignment."]}}
+          {"old-dialog", %{"workItemId" => item.id, "classes" => ["assignment."]}},
+          {"other-cards", %{"workItemId" => other_item.id, "classes" => ["assignment."]}}
         ] do
       :ok = Hub.subscribe(Hub, self(), id, filters)
     end
@@ -1851,17 +1852,34 @@ defmodule Tightbeam.Firehose.PublisherTest do
 
     assert_breathing_notice(refs)
 
-    assert {:ok, [%{assignment_id: closed_id}]} =
+    interrupt = fn txn ->
+      Tightbeam.Assignments.interrupt_for_retire_in_txn(txn, holder, "flynn", "user:flynn")
+    end
+
+    assert {:error, %RuntimeError{message: "roll back closure"}} =
              DB.transaction(db, fn txn ->
-               Tightbeam.Assignments.interrupt_for_retire_in_txn(
-                 txn,
-                 holder,
-                 "flynn",
-                 "user:flynn"
-               )
+               assert [_] = interrupt.(txn)
+               raise "roll back closure"
              end)
 
+    refute_receive {:firehose_notice, %{"class" => "assignment.changed"}}
+
+    assert {:ok, [%{assignment_id: closed_id}]} = DB.transaction(db, interrupt)
     assert closed_id == assignment.id
+
+    assert_receive {:firehose_notice,
+                    %{
+                      "class" => "assignment.changed",
+                      "subscriptionId" => "old-dialog",
+                      "op" => "observe",
+                      "refs" => ^refs,
+                      "payload" => invalidation
+                    } = notice}
+
+    assert invalidation == %{}
+    refute Map.has_key?(notice, "resource")
+    refute_receive {:firehose_notice, %{"class" => "assignment.changed"}}
+    refute_receive {:firehose_notice, %{"class" => "assignment.closed"}}
     assert_breathing_notice(refs)
 
     assert Tightbeam.Breathing.query(db, "assignment", assignment.id).reason ==

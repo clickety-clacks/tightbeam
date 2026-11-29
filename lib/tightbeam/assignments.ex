@@ -686,6 +686,13 @@ defmodule Tightbeam.Assignments do
         }
       })
 
+      Tightbeam.Firehose.Publisher.assignment_changed_in_txn(
+        txn,
+        assignment_id,
+        work_item_id,
+        session_key
+      )
+
       Tightbeam.Firehose.Publisher.breathing_changed_in_txn(
         txn,
         assignment_id,
@@ -3851,7 +3858,7 @@ defmodule Tightbeam.Assignments do
             })
           )
 
-        apply_reopen(txn, reopen_call, producer)
+        apply_reopen(txn, reopen_call, producer, :review)
       else
         producer
       end
@@ -4535,13 +4542,13 @@ defmodule Tightbeam.Assignments do
             with :ok <- lawful_closed_shape(assignment),
                  :ok <- reopen_holder_active(txn, assignment),
                  :ok <- reopen_work_item_open(txn, assignment) do
-              apply_reopen(txn, call, assignment)
+              apply_reopen(txn, call, assignment, :explicit)
             end
         end
     end
   end
 
-  defp apply_reopen(txn, call, assignment) do
+  defp apply_reopen(txn, call, assignment, source) do
     assignment_id = assignment.id
     reopened_at = now()
     {reopened_user, reopened_session} = opener(call.principal)
@@ -4582,7 +4589,18 @@ defmodule Tightbeam.Assignments do
     if Txn.changes(txn) != 1, do: raise(TransitionRace)
     reopened = fetch_assignment!(txn, assignment_id)
 
+    canonical = if source == :review and reopened.workItemId, do: canonical_reopen(txn, reopened)
+
     if reopened.workItemId do
+      after_snapshot =
+        if canonical do
+          canonical
+          |> Tightbeam.StateResources.assignment()
+          |> Tightbeam.RowReactions.Snapshot.reopened_assignment(reopened.currentOpenerSessionKey)
+        else
+          Tightbeam.RowReactions.Snapshot.assignment(txn, assignment_id)
+        end
+
       bracket_trigger = optional_liveness_trigger(txn, {:work_item, reopened.workItemId})
 
       bracket_outcome = %{
@@ -4603,7 +4621,7 @@ defmodule Tightbeam.Assignments do
           at: reopened_at,
           generation: "#{assignment_id}:reopen:#{current_reopening_id(txn, assignment_id)}",
           before: assignment,
-          after: Tightbeam.RowReactions.Snapshot.assignment(txn, assignment_id)
+          after: after_snapshot
         },
         outcome: bracket_outcome
       })
@@ -4625,6 +4643,16 @@ defmodule Tightbeam.Assignments do
       })
     )
 
+    if canonical do
+      Tightbeam.Firehose.Publisher.committed_in_txn(
+        txn,
+        "assignment.reopened",
+        canonical,
+        %{"sessionKey" => reopened.holderKey},
+        Map.get(call, :firehose_hub, Tightbeam.Firehose.Hub)
+      )
+    end
+
     Tightbeam.Firehose.Publisher.breathing_changed_in_txn(
       txn,
       reopened.id,
@@ -4633,6 +4661,12 @@ defmodule Tightbeam.Assignments do
     )
 
     reopened
+  end
+
+  defp canonical_reopen(txn, reopened) do
+    Tightbeam.StateResources.query_assignment(txn, reopened.id, %{
+      principal: {:process, "tightbeam"}
+    })
   end
 
   defp lawful_closed_shape(%{

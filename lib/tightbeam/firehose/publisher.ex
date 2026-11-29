@@ -336,17 +336,39 @@ defmodule Tightbeam.Firehose.Publisher do
     }
   end
 
+  @doc "Invalidate card membership after the retirement closure commits."
+  def assignment_changed_in_txn(txn, assignment_id, work_item_id, session_key),
+    do:
+      assignment_observation_in_txn(
+        txn,
+        "assignment.changed",
+        assignment_id,
+        work_item_id,
+        session_key
+      )
+
   @doc "Invalidate an assignment's derived breathing state after the source transaction commits."
-  def breathing_changed_in_txn(txn, assignment_id, work_item_id, session_key)
-      when is_binary(assignment_id) and is_binary(work_item_id) and is_binary(session_key) do
-    lifecycle_in_txn(txn, "breathing.changed", %{}, %{
+  def breathing_changed_in_txn(txn, assignment_id, work_item_id, session_key),
+    do:
+      assignment_observation_in_txn(
+        txn,
+        "breathing.changed",
+        assignment_id,
+        work_item_id,
+        session_key
+      )
+
+  defp assignment_observation_in_txn(txn, class, assignment_id, work_item_id, session_key)
+       when is_binary(assignment_id) and is_binary(work_item_id) and is_binary(session_key) do
+    lifecycle_in_txn(txn, class, %{}, %{
       "assignmentId" => assignment_id,
       "workItemId" => work_item_id,
       "sessionKey" => session_key
     })
   end
 
-  def breathing_changed_in_txn(_txn, _assignment_id, _work_item_id, _session_key), do: :ok
+  defp assignment_observation_in_txn(_txn, _class, _assignment_id, _work_item_id, _session_key),
+    do: :ok
 
   @spec lifecycle(String.t(), map(), map()) :: :ok
   def lifecycle(class, payload, refs \\ %{}) do

@@ -101,7 +101,11 @@ defmodule Tightbeam.StateResources do
            ) THEN 'open'
            ELSE 'active'
          END,
-         (SELECT fyi FROM record_fyis WHERE recordKind = 'assignment' AND recordId = a.id)
+         (SELECT fyi FROM record_fyis WHERE recordKind = 'assignment' AND recordId = a.id),
+         MAX(a.openedAt, COALESCE(a.closedAt, 0), COALESCE(
+           (SELECT MAX(MAX(reopening.ts, reopening.priorClosedAt))
+            FROM assignment_reopenings reopening WHERE reopening.assignmentId = a.id), 0
+         ))
   FROM assignments AS a
   LEFT JOIN work_items AS wi ON wi.id = a.workItemId
   """
@@ -2081,7 +2085,8 @@ defmodule Tightbeam.StateResources do
          files,
          effect_kind,
          derived_status,
-         fyi
+         fyi,
+         row_version
        ]) do
     %{
       id: id,
@@ -2108,7 +2113,8 @@ defmodule Tightbeam.StateResources do
       files: JSON.decode!(files),
       effect_kind: effect_kind,
       derived_status: derived_status,
-      fyi: record_fyi(fyi)
+      fyi: record_fyi(fyi),
+      row_version: row_version
     }
   end
 
