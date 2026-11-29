@@ -251,13 +251,23 @@ defmodule Tightbeam.RowReactions do
     org = assignment_owner!(txn, assignment)
     id = "assignment-start:" <> assignment_id
 
-    case Store.event(txn, org, id) do
-      nil ->
+    # The database read remains outside interpretation: writer failures are not
+    # selected-claim refusals. Only one successfully read capture is decoded here.
+    case Txn.q(txn, "SELECT event,facts FROM row_reaction_events WHERE org=?1 AND eventId=?2", [
+           org,
+           id
+         ]) do
+      [] ->
         false
 
-      {event, _facts} ->
-        turn = get_in(event, ["after", "turn"])
-        seq = get_in(event, ["source", "id"])
+      [[encoded_event, encoded_facts]] ->
+        {event, turn, seq} =
+          decode_assignment_start_capture!(
+            encoded_event,
+            encoded_facts,
+            assignment_id,
+            selected_turn_seq
+          )
 
         delivery =
           if is_map(turn),
@@ -309,6 +319,44 @@ defmodule Tightbeam.RowReactions do
 
         true
     end
+  end
+
+  @doc false
+  def decode_assignment_start_capture!(
+        encoded_event,
+        encoded_facts,
+        assignment_id,
+        selected_turn_seq
+      ) do
+    decoded_event = decode_capture_json(encoded_event)
+    decoded_facts = decode_capture_json(encoded_facts)
+
+    case {decoded_event, decoded_facts} do
+      {{:ok, %{"source" => source, "after" => after_state} = event}, {:ok, _facts}}
+      when is_map(source) and is_map(after_state) ->
+        case after_state do
+          %{"turn" => turn, "assignment" => assignment}
+          when is_map(turn) and is_map(assignment) ->
+            {event, turn, source["id"]}
+
+          _ ->
+            reject_capture_shape!(assignment_id, selected_turn_seq, source["id"])
+        end
+
+      _ ->
+        reject_capture_shape!(assignment_id, selected_turn_seq, nil)
+    end
+  end
+
+  defp decode_capture_json(value) when is_binary(value), do: JSON.decode(value)
+  defp decode_capture_json(_value), do: {:error, :not_json_text}
+
+  defp reject_capture_shape!(assignment_id, selected_turn_seq, historical_seq) do
+    raise CapturedAssignmentStartInvalid,
+      assignment_id: assignment_id,
+      selected_turn_seq: selected_turn_seq,
+      historical_source_seq: if(is_integer(historical_seq), do: historical_seq),
+      reason: :captured_start_interpretation
   end
 
   # Old turns can mention an assignment without having held it. Reconstruct
