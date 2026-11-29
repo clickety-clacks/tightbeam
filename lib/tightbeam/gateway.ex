@@ -1916,6 +1916,7 @@ defmodule Tightbeam.Gateway do
           cancel_result(db, call)
         end
       end,
+      {"resume-claim", []} => fn call -> resume_claim_result(db, call) end,
       {"settle-turn", ["turn.ended", "session.updated"]} => fn call ->
         settle_turn_result(db, call)
       end,
@@ -2274,7 +2275,25 @@ defmodule Tightbeam.Gateway do
     end
   end
 
-  defp repair_incident(db, assignment, session, action) do
+  defp repair_incident(db, assignment, session, "resume") do
+    case Ledger.claim_hold(db, session.session_key) do
+      nil ->
+        repair_harness_incident(db, assignment, session, "resume")
+
+      %{assignmentId: assignment_id, seq: seq, readable: true}
+      when assignment_id == assignment.id ->
+        {:ok, %{id: nil, failure_class: "claim-refused", action: "resume", seq: seq}}
+
+      _ ->
+        {:error, "claim_resume_mismatch",
+         "held head belongs to another assignment or its diagnostic is unreadable"}
+    end
+  end
+
+  defp repair_incident(db, assignment, session, action),
+    do: repair_harness_incident(db, assignment, session, action)
+
+  defp repair_harness_incident(db, assignment, session, action) do
     {:ok, rows} =
       DB.query(
         db,
@@ -2316,6 +2335,23 @@ defmodule Tightbeam.Gateway do
       [] ->
         {:error, "no_open_incident",
          "no open harness incident covers this assignment; use relaunch only for a holder with no turn"}
+    end
+  end
+
+  defp execute_assignment_repair(_config, _db, _call, assignment, session, %{
+         action: "resume",
+         failure_class: "claim-refused",
+         seq: seq
+       }) do
+    case Tightbeam.SessionLane.retry_claim(session.session_key, assignment.id, seq) do
+      {:ok, ^seq} ->
+        %{ok: true, action: "resume", assignmentId: assignment.id, turnSeq: seq}
+
+      :no_lane ->
+        %{ok: false, code: "no_lane", message: "no session lane is available"}
+
+      {:error, failure} ->
+        %{ok: false, code: "claim_refused", message: failure.reason}
     end
   end
 
@@ -5508,6 +5544,97 @@ defmodule Tightbeam.Gateway do
     end
   end
 
+  # The durable receipt describes the present recovery action, not a claim
+  # reconstructed across the historical lifecycle epoch.
+  defp resume_claim_result(db, call) do
+    key = call.params[:session_key]
+    seq = call.params[:turn_seq]
+
+    with true <- is_binary(key) and key != "" and is_integer(seq) and seq > 0,
+         :ok <- repair_authorized(db, call, nil),
+         {:ok, receipt} <- Ledger.claim_resume_receipt(db, key, seq) do
+      case receipt do
+        [_] ->
+          resume_claim_receipt_result(key, seq, receipt, true)
+
+        [] ->
+          case Ledger.claim_hold(db, key) do
+            %{seq: ^seq, assignmentId: nil, readable: true} ->
+              with :ok <- LaneManager.ensure_lane_quiet(key) do
+                # Whether the lane acknowledged or reconciled the claim, read
+                # the same durable disposition used by a subsequent replay.
+                Tightbeam.SessionLane.retry_claim(key, nil, seq, call.principal)
+
+                case Ledger.claim_resume_receipt(db, key, seq) do
+                  {:ok, [_] = recorded} ->
+                    resume_claim_receipt_result(key, seq, recorded, false)
+
+                  {:ok, []} ->
+                    %{
+                      ok: false,
+                      code: "claim_not_resumed",
+                      message:
+                        "exact head remains unresolved; inspect session-diagnose before retry"
+                    }
+
+                  {:error, reason} ->
+                    %{ok: false, code: "claim_read_failed", message: inspect(reason)}
+                end
+              else
+                _ ->
+                  %{ok: false, code: "claim_not_resumed", message: "session lane is unavailable"}
+              end
+
+            _ ->
+              resume_claim_mismatch()
+          end
+      end
+    else
+      {:error, code, message} ->
+        %{ok: false, code: code, message: message}
+
+      {:error, reason} ->
+        %{ok: false, code: "claim_read_failed", message: inspect(reason)}
+
+      _ ->
+        %{
+          ok: false,
+          code: "invalid_request",
+          message: "resume-claim requires exact sessionKey and positive turnSeq"
+        }
+    end
+  end
+
+  defp resume_claim_receipt_result(key, seq, [[status, _error, principal]], replay) do
+    common = %{
+      sessionKey: key,
+      turnSeq: seq,
+      action: "resume",
+      alreadyResumed: replay,
+      principal: principal,
+      turnStatus: status
+    }
+
+    if status in ["queued", "failed_unknown"] do
+      Map.merge(common, %{
+        ok: false,
+        code: "claim_outcome_unknown",
+        disposition: "reconciliation_required",
+        message:
+          "recovery receipt exists but the turn requires reconciliation; no new claim was attempted"
+      })
+    else
+      Map.merge(common, %{ok: true, disposition: "claim_committed"})
+    end
+  end
+
+  defp resume_claim_mismatch,
+    do: %{
+      ok: false,
+      code: "claim_resume_mismatch",
+      message: "expected readable unassigned held head; assigned heads use repair-assignment"
+    }
+
   defp settle_turn_result(db, call) do
     with true <- admin_caller?(db, call),
          {:ok, request} <- StaleTurnSettlement.request(call.params, call.principal) do
@@ -8439,22 +8566,23 @@ defmodule Tightbeam.Gateway do
             config.base_dir |> Placement.hosts(gateway_db(config)) |> Map.keys() |> Enum.sort()
         }
 
-        result = %{
-          sessions: Enum.map(sessions, &inspect_session(db, &1)),
-          wakes: wakes,
-          recurring_wakes:
-            db
-            |> Tightbeam.CronWake.list_active()
-            |> Enum.filter(fn wake ->
-              MapSet.member?(keys, wake.session_key) or Wakes.sent_by?(wake, call[:principal])
-            end)
-            |> Enum.map(&Map.drop(&1, [:origin, :creator_session_key])),
-          roles: role_list_result(db).roles,
-          archetypes: org_shape.archetypes,
-          hosts: org_shape.hosts,
-          models: models
-        }
-        |> maybe_put(:modelCatalogPartial, partial)
+        result =
+          %{
+            sessions: Enum.map(sessions, &inspect_session(db, &1)),
+            wakes: wakes,
+            recurring_wakes:
+              db
+              |> Tightbeam.CronWake.list_active()
+              |> Enum.filter(fn wake ->
+                MapSet.member?(keys, wake.session_key) or Wakes.sent_by?(wake, call[:principal])
+              end)
+              |> Enum.map(&Map.drop(&1, [:origin, :creator_session_key])),
+            roles: role_list_result(db).roles,
+            archetypes: org_shape.archetypes,
+            hosts: org_shape.hosts,
+            models: models
+          }
+          |> maybe_put(:modelCatalogPartial, partial)
 
         result =
           if admin_caller?(db, call) do

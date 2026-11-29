@@ -651,6 +651,11 @@ pub enum Command {
         identity: Identity,
         wake_id: String,
     },
+    ResumeClaim {
+        identity: Identity,
+        session_key: String,
+        turn_seq: i64,
+    },
     SettleTurn {
         identity: Identity,
         session_key: String,
@@ -1364,6 +1369,7 @@ COMMANDS:
       Cancel a pending (scheduled) wake by its id (from the wake command's
       output).
 
+  resume-claim --session <key> --seq <turnSeq>
   settle-turn --session <key> --seq <turnSeq> --outcome cancel|fail
               --reason <text> --key <idempotencyKey>
       Settle one proven-stale running turn. This command never
@@ -4562,6 +4568,21 @@ fn parse_with_optional_catalog(
                 wake_id,
             })
         }
+        "resume-claim" => {
+            let usage = "usage: tightbeam resume-claim --session EXACT --seq <positive turnSeq>";
+            if parsed.positional.len() != 1 {
+                return Err(usage.to_owned());
+            }
+            let turn_seq = nonempty(flags, "seq")
+                .and_then(|value| value.parse::<i64>().ok())
+                .filter(|value| *value > 0)
+                .ok_or_else(|| usage.to_owned())?;
+            Ok(Command::ResumeClaim {
+                identity: identity(flags)?,
+                session_key: nonempty(flags, "session").ok_or_else(|| usage.to_owned())?,
+                turn_seq,
+            })
+        }
         "settle-turn" => {
             let usage = "usage: tightbeam settle-turn --session <key> --seq <turnSeq> --outcome cancel|fail --reason <text> --key <idempotencyKey>";
             if parsed.positional.len() != 1 {
@@ -7507,6 +7528,27 @@ mod tests {
     }
 
     #[test]
+    fn resume_claim_requires_exact_session_and_positive_sequence() {
+        assert!(matches!(
+            parse(strings(&["resume-claim", "--session", "held-session", "--seq", "42"])),
+            Ok(Command::ResumeClaim { session_key, turn_seq: 42, .. }) if session_key == "held-session"
+        ));
+        for seq in ["0", "-1", "garbage"] {
+            assert!(
+                parse(strings(&[
+                    "resume-claim",
+                    "--session",
+                    "held-session",
+                    "--seq",
+                    seq
+                ]))
+                .is_err()
+            );
+        }
+        assert!(parse(strings(&["resume-claim", "--seq", "42"])).is_err());
+    }
+
+    #[test]
     fn settlement_sends_sequence_validity_to_gateway_and_keeps_malformed_values_local() {
         let argv = [
             "settle-turn",
@@ -7755,6 +7797,7 @@ mod tests {
                 "session-po-set",
                 "settle-turn",
                 "repair-assignment",
+                "resume-claim",
                 "assignment-commitref-correct",
                 "assignment-stop-turn",
                 "cancel-turn",

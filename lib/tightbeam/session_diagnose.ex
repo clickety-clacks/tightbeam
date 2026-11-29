@@ -228,6 +228,11 @@ defmodule Tightbeam.SessionDiagnose do
         |> then(fn record ->
           if is_map(snapshot[:held]), do: Map.put(record, :held, snapshot.held), else: record
         end)
+        |> then(fn record ->
+          if is_map(snapshot[:claimFailure]),
+            do: Map.put(record, :claimFailure, snapshot.claimFailure),
+            else: record
+        end)
 
       _ ->
         %{status: "unavailable"}
