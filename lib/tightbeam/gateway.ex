@@ -282,7 +282,7 @@ defmodule Tightbeam.Gateway do
       config = Map.merge(adapter_config, Map.new(context))
 
       with {:ok, opts} <- Placement.adapter_opts(config, key) do
-        run = config[:sh_out] || &Tightbeam.Harness.Support.system_cmd_out/1
+        run = config[:sh_out] || (&Tightbeam.Harness.Support.system_cmd_out/1)
         Harness.check_launch(Harness.module!(harness), opts, host, run)
       end
     end
@@ -302,7 +302,13 @@ defmodule Tightbeam.Gateway do
         cli_token: cli_token,
         diagnostic_scope: config[:diagnostic_scope] || %{},
         session_status: fn session_key -> session_status(session_key, db, config) end,
-        adapter_coordinator: Tightbeam.AdapterCoordinator
+        adapter_coordinator: Tightbeam.AdapterCoordinator,
+        setup_readiness: fn ->
+          readiness =
+            Tightbeam.Readiness.summary(config, Tightbeam.ModelCatalog, Archetypes.all())
+
+          %{ready: readiness.runnable?, lines: Tightbeam.Readiness.render(readiness, config)}
+        end
       })
 
     # EDGE half of the heal trigger. Off the coordinator's process: the sweep
@@ -345,9 +351,11 @@ defmodule Tightbeam.Gateway do
        [
          {ModelCatalog, base_dir: config.base_dir, db: db},
          {Tightbeam.Retention, db: db},
+         if(Tightbeam.DiagnosticExpiry.enabled?(), do: {Tightbeam.DiagnosticExpiry, db: db}),
          {WorkspaceCleanup, config: Map.put(config, :db, db)},
          {Tightbeam.ArtifactBlobStore, blob_options},
          {Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry},
+         if(Tightbeam.PeopleMessages.enabled?(), do: Tightbeam.PeopleReadiness),
          {Task, fn -> DB.owed_work(fn -> HarnessHealth.resume_other_routes(db) end) end},
          {Tightbeam.Firehose.Hub, name: Tightbeam.Firehose.Hub, db: db},
          # Ahead of Supervision and Bandit deliberately: both can reach a check-tier
@@ -418,10 +426,12 @@ defmodule Tightbeam.Gateway do
          {Tightbeam.SentinelSupervisor,
           db: db, base_dir: config.base_dir, cli_bin: Path.join(cli_bin, "tightbeam")},
          Tightbeam.ListenerLifecycle.listener_spec(
-           plug: {Tightbeam.Wire.Router, router_deps},
-           port: config.port
-         ),
-         Tightbeam.ExecutionMapTurnVersions.enabled_child(db)
+           [plug: {Tightbeam.Wire.Router, router_deps}, port: config.port] ++
+             if(Application.get_env(:tightbeam, :loopback_only, false),
+               do: [ip: {127, 0, 0, 1}],
+               else: []
+             )
+         )
        ])
     |> Enum.reject(&is_nil/1)
   end
@@ -462,6 +472,9 @@ defmodule Tightbeam.Gateway do
     opts =
       [
         name: Tightbeam.Credentials.server(machine),
+        provider_accounts_db: if(Tightbeam.ProviderAccounts.enabled?(), do: db),
+        provider_accounts_registration:
+          if(machine != Placement.local_host_name(), do: {host.base_dir, host.ssh}),
         base_dir: host.base_dir,
         credentials_directory: Map.get(config, :credentials_directory),
         staging_base_dir: config.base_dir,
@@ -844,6 +857,11 @@ defmodule Tightbeam.Gateway do
 
     item_change = fn work_item_id, kind -> emit_item_change(db, work_item_id, kind) end
 
+    people_dispatch = fn call ->
+      relay = Application.get_env(:tightbeam, :people_message_relay_session)
+      Tightbeam.PeopleMessages.dispatch(db, call, relay)
+    end
+
     %{
       {"assess_attachments", []} => fn call ->
         case {call[:principal], Org.get(db, call.session_key)} do
@@ -1132,6 +1150,16 @@ defmodule Tightbeam.Gateway do
       {"artifact-get", []} => fn call ->
         Artifacts.get(db, call.params[:artifact_id]) || %{code: "not_found"}
       end,
+      {"people-send", []} => people_dispatch,
+      {"people-update", []} => people_dispatch,
+      {"people-reply", []} => people_dispatch,
+      {"people-withdraw", []} => people_dispatch,
+      {"people-status", []} => people_dispatch,
+      {"people-collect", []} => people_dispatch,
+      {"people-report", []} => people_dispatch,
+      {"people-event", []} => people_dispatch,
+      {"people-lookup", []} => people_dispatch,
+      {"people-wait", []} => people_dispatch,
       {"harklight-send", []} => fn call ->
         HarklightSend.send_request(db, call, runner: Map.get(config, :harklight_send_runner))
       end,
@@ -1228,6 +1256,7 @@ defmodule Tightbeam.Gateway do
                    admin: admin_caller?(db, call)
                  ) do
               %{code: _} = error -> error
+              %{decision_requests: _} = partial -> partial
               requests -> %{decision_requests: requests}
             end
 
@@ -3445,9 +3474,11 @@ defmodule Tightbeam.Gateway do
     base_dir =
       Application.get_env(:tightbeam, :base_dir, Path.join(System.user_home!(), ".tightbeam"))
 
+    {models, partial} = picker_catalog(base_dir, Tightbeam.DB)
+
     %{
       harnesses: Enum.map(Harness.all(), & &1.wire_name()),
-      models: picker_models(base_dir, Tightbeam.DB),
+      models: models,
       hosts: base_dir |> Placement.hosts() |> Map.keys() |> Enum.sort(),
       archetypes:
         Enum.map(Archetypes.names(), fn name ->
@@ -3455,14 +3486,32 @@ defmodule Tightbeam.Gateway do
           %{name: a.name, where: a.where, defaults: wire_defaults(a.defaults)}
         end)
     }
+    |> maybe_put(:modelCatalogPartial, partial)
+  end
+
+  defp picker_catalog(base_dir, db) do
+    snapshot = ModelCatalog.snapshot()
+    catalog = Map.new(snapshot, fn {key, {entries, _health}} -> {key, entries} end)
+    models = picker_models(base_dir, db, catalog)
+
+    partial =
+      Enum.reduce(snapshot, %{}, fn
+        {{host, harness}, {_entries, {:incomplete, _freshness, _omitted}}}, acc ->
+          if is_list(get_in(models, [host, harness])),
+            do: Map.update(acc, host, %{harness => true}, &Map.put(&1, harness, true)),
+            else: acc
+
+        _, acc ->
+          acc
+      end)
+
+    {models, if(partial != %{}, do: partial)}
   end
 
   # %{host => %{harness => [model]}} — the shape both pickers (org-options) and
   # inspect publish. Hosts come from the registry, so a host whose catalog is
   # still degraded appears with an empty list rather than vanishing.
-  defp picker_models(base_dir, db) do
-    catalog = ModelCatalog.get()
-
+  defp picker_models(base_dir, db, catalog) do
     base_dir
     |> Placement.hosts(db)
     |> Map.keys()
@@ -3540,7 +3589,7 @@ defmodule Tightbeam.Gateway do
             preferences -> Enum.map(preferences, &wire_preference/1)
           end
 
-        {catalog, _health} = ModelCatalog.get(session.host, session.harness, ModelCatalog)
+        {catalog, catalog_health} = ModelCatalog.get(session.host, session.harness, ModelCatalog)
         unsupported = fn reason -> %{supported: false, reason: reason} end
         runtime_projection = live_runtime_projection(db, session)
         runtime_model = runtime_projection.model
@@ -3641,19 +3690,21 @@ defmodule Tightbeam.Gateway do
             canChangeVerbosity: false,
             readOnlyStatus: false
           },
-          modelCatalog: %{
-            available: true,
-            # Client Model decoder REQUIRES id + provider + ref (id is the
-            # stable identity; ref doubles as it here). One row per vendor
-            # model — including each context variant, which is part of the
-            # identity — with the effort tier owned by the reasoning picker.
-            # `model`/`context`/`efforts` are the row's named fields.
-            models:
-              Enum.map(
-                catalog,
-                &Map.merge(%{name: &1.name, provider: session.provider}, wire_model(&1))
-              )
-          },
+          modelCatalog:
+            %{
+              available: true,
+              # Client Model decoder REQUIRES id + provider + ref (id is the
+              # stable identity; ref doubles as it here). One row per vendor
+              # model — including each context variant, which is part of the
+              # identity — with the effort tier owned by the reasoning picker.
+              # `model`/`context`/`efforts` are the row's named fields.
+              models:
+                Enum.map(
+                  catalog,
+                  &Map.merge(%{name: &1.name, provider: session.provider}, wire_model(&1))
+                )
+            }
+            |> maybe_put(:partial, if(match?({:incomplete, _, _}, catalog_health), do: true)),
           runtimeStatus: runtime_projection.status,
           runtimeChanges: Tightbeam.RuntimeChanges.status(db, session_key),
           lastTurnError: last_turn_error,
@@ -5009,7 +5060,9 @@ defmodule Tightbeam.Gateway do
                 Tightbeam.NoticeSubmission.restore_in_txn(txn, turn, prewrite_evidence)
               end
 
-              Tightbeam.Wakes.preserve_failed_intent_for_terminal_in_txn(txn, turn.seq)
+              unless HarnessHealth.pi_typed_turn_failure?(active_session, raw_reason) do
+                Tightbeam.Wakes.preserve_failed_intent_for_terminal_in_txn(txn, turn.seq)
+              end
 
               HarnessHealth.observe_turn_failure_in_txn(
                 txn,
@@ -6647,6 +6700,7 @@ defmodule Tightbeam.Gateway do
       Identity.with_recovery_law!(config.base_dir, fn law_base, revision ->
         Archetypes.load!(law_base)
         Rails.load!(law_base)
+        Tightbeam.RuleReferences.warn!(Path.join(law_base, "identity"))
 
         Rules.load!(config.base_dir, verbs,
           law_base: law_base,
@@ -8363,6 +8417,8 @@ defmodule Tightbeam.Gateway do
           |> Enum.filter(&MapSet.member?(keys, &1.session_key))
           |> Enum.map(&inspect_wake(db, &1))
 
+        {models, partial} = picker_catalog(config.base_dir, gateway_db(config))
+
         # Discovery beats documentation: the org's SHAPE — what archetypes
         # exist (and their WHERE), what hosts are known, what model refs are
         # valid — is not a secret from its members. Without this, agents
@@ -8380,8 +8436,7 @@ defmodule Tightbeam.Gateway do
               }
             end),
           hosts:
-            config.base_dir |> Placement.hosts(gateway_db(config)) |> Map.keys() |> Enum.sort(),
-          models: picker_models(config.base_dir, gateway_db(config))
+            config.base_dir |> Placement.hosts(gateway_db(config)) |> Map.keys() |> Enum.sort()
         }
 
         result = %{
@@ -8397,8 +8452,9 @@ defmodule Tightbeam.Gateway do
           roles: role_list_result(db).roles,
           archetypes: org_shape.archetypes,
           hosts: org_shape.hosts,
-          models: org_shape.models
+          models: models
         }
+        |> maybe_put(:modelCatalogPartial, partial)
 
         result =
           if admin_caller?(db, call) do
@@ -11447,6 +11503,7 @@ defmodule Tightbeam.Gateway do
              {:ok, adapter, _generation} <-
                adapter_for_session(coordinator, session, false) do
           sid = pointer.harness_session_id
+
           case Adapter.knows_session?(adapter, sid) do
             resident? when is_boolean(resident?) ->
               cwd = Placement.holder_workdir(config, session)
@@ -13105,6 +13162,8 @@ defmodule Tightbeam.Gateway do
       # Resolve receivers only after the whole retiring set is inactive. A
       # parent retiring in this transaction cannot take its child's conversation.
       Enum.each(retired, fn member ->
+        Tightbeam.PeopleMessages.retire_in_txn(txn, member.session_key)
+
         Txn.handoff(
           txn,
           Tightbeam.HarklightWakes,
@@ -13216,7 +13275,12 @@ defmodule Tightbeam.Gateway do
          drain_reason
        ) do
     assignments = Assignments.interrupt_for_retire_in_txn(txn, session_key, owner, principal)
-    Org.retire_in_txn(txn, session_key, principal, defer_harklight: true)
+
+    Org.retire_in_txn(txn, session_key, principal,
+      defer_harklight: true,
+      defer_people_messages: true
+    )
+
     Ledger.drain_queued_for_retire_in_txn(txn, session_key, drain_reason)
     assignments
   end

@@ -124,7 +124,7 @@ defmodule Tightbeam.EscalationGuardFixture do
 
     owner_call = %{origin: "user:flynn", principal: {:user, "flynn"}, params: %{}}
 
-    assert %{code: "decision_request_integrity_invalid"} =
+    assert %{partial: true, decision_requests: [], omissions: [_]} =
              Escalation.list(first, owner_call, "ruled")
 
     assert %{code: "decision_request_integrity_invalid"} =
@@ -149,7 +149,7 @@ defmodule Tightbeam.EscalationGuardFixture do
       assert %{code: "decision_request_integrity_invalid"} =
                Escalation.get(second, owner_call, request.id)
 
-      assert %{code: "decision_request_integrity_invalid"} =
+      assert %{partial: true, decision_requests: [], omissions: [_]} =
                Escalation.list(second, owner_call, "ruled")
 
       refute Escalation.consume(second, request.id)

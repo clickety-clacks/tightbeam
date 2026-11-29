@@ -1822,13 +1822,14 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     assert first.status == 200
     cursor = JSON.decode!(first.resp_body)["page"]["newestCursor"]
 
-    one_field =
-      cursor
-      |> Base.url_decode64!(padding: false)
-      |> JSON.decode!()
-      |> Map.put("tuple", [1])
-      |> JSON.encode!()
-      |> Base.url_encode64(padding: false)
+    additive = rewrite_cursor(cursor, &Map.put(&1, "futureMetadata", %{"producer" => 2}))
+    prior_format = get(ctx, path <> "?after=" <> cursor, outsider_device.token)
+    new_format = get(ctx, path <> "?after=" <> additive, outsider_device.token)
+    assert prior_format.status == 200
+    assert new_format.status == 200
+    assert JSON.decode!(prior_format.resp_body) == JSON.decode!(new_format.resp_body)
+
+    one_field = rewrite_cursor(additive, &Map.put(&1, "tuple", [1]))
 
     response = get(ctx, path <> "?after=" <> one_field, outsider_device.token)
     assert response.status == 400
@@ -2782,6 +2783,19 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
 
     assert JSON.decode!(observer_with_admin_cursor.resp_body)["items"] ==
              JSON.decode!(anonymous_sessions.resp_body)["items"]
+
+    additive = rewrite_cursor(org_session_cursor, &Map.put(&1, "futureMetadata", true))
+
+    from_additive =
+      get_without_authorization(ctx, "/api/sessions?limit=1&after=#{additive}")
+
+    assert from_additive.status == 200
+    assert from_additive.resp_body == observer_with_admin_cursor.resp_body
+
+    unbound = rewrite_cursor(additive, &Map.delete(&1, "principalId"))
+    refused = get_without_authorization(ctx, "/api/sessions?limit=1&after=#{unbound}")
+    assert refused.status == 400
+    assert JSON.decode!(refused.resp_body)["error"]["code"] == "invalid_cursor"
 
     anonymous_session = get_without_authorization(ctx, "/api/sessions/#{session_key}")
     org_session = get(ctx, "/api/sessions/#{session_key}", ctx.opts[:cli_token])
@@ -3934,6 +3948,16 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     prior = get(ctx, "/api/work-items?state=open&limit=2&before=" <> URI.encode_www_form(cursor))
     assert prior.status == 200
     assert JSON.decode!(prior.resp_body)["items"] ++ page["items"] == items
+    additive = rewrite_cursor(cursor, &Map.put(&1, "futureMetadata", %{"producer" => 2}))
+    newer_prior = get(ctx, "/api/work-items?state=open&limit=2&before=" <> additive)
+    assert newer_prior.status == 200
+    assert JSON.decode!(newer_prior.resp_body) == JSON.decode!(prior.resp_body)
+
+    bad_version = rewrite_cursor(additive, &Map.put(&1, "version", "1"))
+    invalid = get(ctx, "/api/work-items?state=open&before=" <> bad_version)
+    assert invalid.status == 400
+    assert JSON.decode!(invalid.resp_body)["error"]["code"] == "invalid_cursor"
+
     mismatch = get(ctx, "/api/work-items?state=closed&before=" <> URI.encode_www_form(cursor))
     assert mismatch.status == 400
     assert JSON.decode!(mismatch.resp_body)["error"]["code"] == "invalid_cursor"
@@ -3949,6 +3973,460 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     empty = get(ctx, "/api/work-items?ownerUserId=absent-owner")
     assert empty.status == 200
     assert JSON.decode!(empty.resp_body)["items"] == []
+  end
+
+  test "scoped work item list and detail project an accepted extended commit reference", ctx do
+    creator = ctx.admin_session.session_key
+    item_id = ctx.work_item.id
+    neighbour = projection_fixture_item(ctx, creator, 10, "flynn")
+
+    assert {:ok, _} =
+             DB.query(
+               ctx.db,
+               "UPDATE work_items SET createdBySession=?, createdAt=? WHERE id=?",
+               [
+                 creator,
+                 20,
+                 item_id
+               ]
+             )
+
+    reference = %{
+      "repo" => "testhost:/tmp/projection-evidence",
+      "commit" => String.duplicate("a", 40),
+      "remote" => "https://example.invalid/projection/repo.git",
+      "ref" => "refs/heads/main"
+    }
+
+    holder = ctx.assignment.holderKey
+
+    assert %{attest: %{id: attest_id, commitRefs: [^reference]}} =
+             Assignments.__handle__(ctx.db, "attest", %{
+               verb: "attest",
+               origin: "session:" <> holder,
+               principal: {:session, holder},
+               session_key: holder,
+               params: %{
+                 assignment_id: ctx.assignment.id,
+                 kind: "progress",
+                 note: "Recorded commit evidence",
+                 commit_refs: [reference]
+               }
+             })
+
+    query = "/api/work-items?asUser=flynn&createdBySession=" <> URI.encode_www_form(creator)
+    list = get(ctx, query <> "&limit=2&tail=true", "tbc_core_detail")
+    detail = get(ctx, "/api/work-items/" <> item_id <> "?asUser=flynn", "tbc_core_detail")
+    assert list.status == 200
+    assert detail.status == 200
+
+    assert %{"items" => [first, item], "page" => page} = JSON.decode!(list.resp_body)
+    assert first["id"] == neighbour
+    assert Map.delete(item, "activeTurnSeqs") == JSON.decode!(detail.resp_body)["item"]
+    assert item["effectiveCommitRefs"] == [Map.take(reference, ["repo", "commit"])]
+    refute Map.has_key?(page, "partial")
+
+    assert {:ok, [[stored]]} =
+             DB.query(ctx.db, "SELECT commitRefs FROM attests WHERE id=?", [attest_id])
+
+    assert JSON.decode!(stored) == [reference]
+  end
+
+  test "creator-scoped list reports only running turns attributed to its items", ctx do
+    creator = ctx.admin_session.session_key
+    owner = ctx.admin_device.user_id
+    id = ctx.work_item.id
+    other = projection_fixture_item(ctx, creator, 10, owner)
+
+    query!(ctx.db, "UPDATE work_items SET createdBySession=? WHERE id=?", [creator, id])
+
+    query!(
+      ctx.db,
+      "INSERT INTO assignments(id,subject,holderKey,openedByUser,openedAt,state,workItemId) VALUES (?,?,?,?,?,'open',?)",
+      ["asg_other_activity", "Other work", creator, owner, 1, other]
+    )
+
+    path = "/api/work-items?createdBySession=" <> URI.encode_www_form(creator)
+
+    active_turns = fn ->
+      response = get(ctx, path)
+      assert response.status == 200
+
+      Map.new(
+        JSON.decode!(response.resp_body)["items"],
+        &{&1["id"], Map.fetch!(&1, "activeTurnSeqs")}
+      )
+    end
+
+    assert active_turns.() == %{id => [], other => []}
+    assert {:ok, running} = Ledger.claim_next(ctx.db, creator, "active-turn-fixture")
+    assert running.seq == ctx.turn_seq
+    assert active_turns.() == %{id => [running.seq], other => []}
+
+    detail_path = "/api/work-items/" <> id <> "?activeTurnSeqs=true"
+    {detail, trace} = traced_get(ctx, detail_path, ctx.token)
+    assert detail.status == 200
+    assert JSON.decode!(detail.resp_body)["item"]["activeTurnSeqs"] == [running.seq]
+
+    assert Enum.count(trace, fn
+             {:sql_query, sql, _} -> String.contains?(sql, "INDEXED BY turns_pending")
+             _ -> false
+           end) == 1
+
+    assert {:sql_query, lookup_sql, lookup_params} =
+             Enum.find(trace, fn
+               {:sql_query, sql, _} -> String.contains?(sql, "FROM work_items AS wi")
+               _ -> false
+             end)
+
+    assert {:ok, plan} = DB.query(ctx.db, "EXPLAIN QUERY PLAN " <> lookup_sql, lookup_params)
+
+    assert Enum.any?(plan, fn [_, _, _, description] ->
+             String.contains?(description, "SEARCH wi") and
+               String.contains?(description, "(id=?)")
+           end)
+
+    for limit <- [1, 2] do
+      {response, trace} = traced_get(ctx, path <> "&limit=#{limit}", ctx.token)
+      assert response.status == 200
+
+      assert [{:sql_query, sql, params}] =
+               Enum.filter(trace, fn
+                 {:sql_query, sql, _} -> String.contains?(sql, "INDEXED BY turns_pending")
+                 _ -> false
+               end)
+
+      assert length(JSON.decode!(hd(params))) == limit
+      assert {:ok, plan} = DB.query(ctx.db, "EXPLAIN QUERY PLAN " <> sql, params)
+
+      assert Enum.any?(plan, fn [_, _, _, description] ->
+               String.contains?(description, "SEARCH t USING INDEX turns_pending (status=?)")
+             end)
+    end
+
+    # A job ref without a recorded assignment does not qualify.
+    query!(ctx.db, "UPDATE turns SET assignmentId=NULL WHERE seq=?", [running.seq])
+    assert active_turns.() == %{id => [], other => []}
+
+    query!(ctx.db, "UPDATE turns SET assignmentId=? WHERE seq=?", [ctx.assignment.id, running.seq])
+
+    query!(ctx.db, "UPDATE turns SET jobRef=? WHERE seq=?", [other, running.seq])
+    assert active_turns.() == %{id => [], other => []}
+
+    # The item subscription cannot receive turn events without this ref.
+    query!(ctx.db, "UPDATE turns SET jobRef=NULL WHERE seq=?", [running.seq])
+    assert active_turns.() == %{id => [], other => []}
+
+    query!(ctx.db, "UPDATE turns SET jobRef=? WHERE seq=?", [id, running.seq])
+
+    query!(
+      ctx.db,
+      "INSERT OR REPLACE INTO work_item_priorities(workItemId,priority) VALUES (?,4.5)",
+      [id]
+    )
+
+    partial = get(ctx, path)
+    assert partial.status == 200
+
+    assert %{
+             "items" => [%{"id" => ^other, "activeTurnSeqs" => []}],
+             "page" => %{"partial" => true}
+           } = JSON.decode!(partial.resp_body)
+
+    query!(ctx.db, "DELETE FROM work_item_priorities WHERE workItemId=?", [id])
+
+    query!(
+      ctx.db,
+      "INSERT OR REPLACE INTO work_item_priorities(workItemId,priority) VALUES (?,4.5)",
+      [other]
+    )
+
+    assert %{
+             "items" => [%{"id" => ^id, "activeTurnSeqs" => [seq]}],
+             "page" => %{"partial" => true}
+           } = JSON.decode!(get(ctx, path).resp_body)
+
+    assert seq == running.seq
+    query!(ctx.db, "DELETE FROM work_item_priorities WHERE workItemId=?", [other])
+
+    detail = get(ctx, "/api/work-items/" <> id)
+    assert detail.status == 200
+    refute Map.has_key?(JSON.decode!(detail.resp_body)["item"], "activeTurnSeqs")
+    legacy = get(ctx, "/api/work-items")
+    assert legacy.status == 200
+    refute Enum.any?(JSON.decode!(legacy.resp_body)["items"], &Map.has_key?(&1, "activeTurnSeqs"))
+
+    assert %{attest: %{id: _}} =
+             Assignments.__handle__(ctx.db, "attest", %{
+               verb: "attest",
+               origin: "session:" <> creator,
+               principal: {:session, creator},
+               session_key: creator,
+               params: %{assignment_id: ctx.assignment.id, kind: "completion", note: "Done"}
+             })
+
+    assert {:ok, [["running"]]} =
+             DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?", [running.seq])
+
+    assert active_turns.() == %{id => [], other => []}
+    assert JSON.decode!(get(ctx, detail_path).resp_body)["item"]["activeTurnSeqs"] == []
+
+    assert :ok =
+             Ledger.finish(ctx.db, running.seq, "delivered", nil,
+               owner_lease: running.owner_lease
+             )
+
+    assert active_turns.() == %{id => [], other => []}
+  end
+
+  test "creator-scoped list omits an overflowing active-turn set", ctx do
+    creator = ctx.admin_session.session_key
+    id = ctx.work_item.id
+    query!(ctx.db, "UPDATE work_items SET createdBySession=? WHERE id=?", [creator, id])
+
+    query!(
+      ctx.db,
+      """
+      WITH RECURSIVE numbers(n) AS (
+        SELECT 1
+        UNION ALL SELECT n + 1 FROM numbers WHERE n < 33
+      )
+      INSERT INTO turns(sessionKey,messageId,origin,prompt,assignmentId,jobRef,status,createdAt)
+      SELECT ?1, 'active-turn-overflow-' || n, 'process:test', 'fixture', ?2, ?3, 'running', n
+      FROM numbers
+      """,
+      [creator, ctx.assignment.id, id]
+    )
+
+    path = "/api/work-items?createdBySession=" <> URI.encode_www_form(creator)
+    {response, trace} = traced_get(ctx, path, ctx.token)
+    assert response.status == 200
+    assert %{"items" => [%{"id" => ^id} = row], "page" => page} = JSON.decode!(response.resp_body)
+    refute Map.has_key?(row, "activeTurnSeqs")
+    refute Map.has_key?(page, "partial")
+
+    assert [{:sql_query, sql, params}] =
+             Enum.filter(trace, fn
+               {:sql_query, sql, _} -> String.contains?(sql, "INDEXED BY turns_pending")
+               _ -> false
+             end)
+
+    assert {:ok, [[^id, first] | _] = candidates} = DB.query(ctx.db, sql, params)
+    assert length(candidates) == 33
+
+    query!(ctx.db, "UPDATE turns SET status='delivered' WHERE seq=?", [first])
+
+    assert %{"items" => [%{"id" => ^id, "activeTurnSeqs" => retained}]} =
+             JSON.decode!(get(ctx, path).resp_body)
+
+    expected = candidates |> Enum.map(&List.last/1) |> Enum.sort() |> List.delete(first)
+    assert retained == expected
+    assert length(retained) == 32
+  end
+
+  test "creator-scoped list omits active-turn decoration after the running-row budget", ctx do
+    creator = ctx.admin_session.session_key
+    id = ctx.work_item.id
+    query!(ctx.db, "UPDATE work_items SET createdBySession=? WHERE id=?", [creator, id])
+
+    query!(
+      ctx.db,
+      """
+      WITH RECURSIVE numbers(n) AS (
+        SELECT 1
+        UNION ALL SELECT n + 1 FROM numbers WHERE n < 4097
+      )
+      INSERT INTO turns(sessionKey,messageId,origin,prompt,status,createdAt)
+      SELECT ?1, 'active-turn-budget-' || n, 'process:test', 'fixture', 'running', n
+      FROM numbers
+      """,
+      [creator]
+    )
+
+    path = "/api/work-items?createdBySession=" <> URI.encode_www_form(creator)
+    response = get(ctx, path)
+    assert response.status == 200
+    assert %{"items" => [%{"id" => ^id} = row], "page" => page} = JSON.decode!(response.resp_body)
+    refute Map.has_key?(row, "activeTurnSeqs")
+    refute Map.has_key?(page, "partial")
+
+    query!(ctx.db, "DELETE FROM turns WHERE messageId='active-turn-budget-4097'", [])
+
+    assert %{"items" => [%{"id" => ^id, "activeTurnSeqs" => []}]} =
+             JSON.decode!(get(ctx, path).resp_body)
+  end
+
+  test "scoped work item pages advance across mixed, trailing and all unprojectable rows", ctx do
+    reader = outsider_device(ctx)
+    creator = ctx.admin_session.session_key
+    oldest = projection_fixture_item(ctx, creator, 10, reader.user_id)
+    bad_older = projection_fixture_item(ctx, creator, 20, reader.user_id)
+    bad_newer = projection_fixture_item(ctx, creator, 30, reader.user_id)
+    newest = projection_fixture_item(ctx, creator, 40, reader.user_id)
+    _hidden = projection_fixture_item(ctx, creator, 25, "flynn")
+    _other_creator = projection_fixture_item(ctx, nil, 35, reader.user_id)
+
+    # REAL values satisfy the storage range constraint but cannot encode as an
+    # integer priority. This corruption is independent of commit metadata.
+    for id <- [bad_older, bad_newer] do
+      assert {:ok, _} = DB.query(ctx.db, "INSERT INTO work_item_priorities VALUES (?, 4.5)", [id])
+    end
+
+    query = "/api/work-items?createdBySession=" <> URI.encode_www_form(creator)
+
+    read_page = fn suffix ->
+      response = get(ctx, query <> suffix, reader.token)
+      assert response.status == 200
+      assert %{"items" => items, "page" => page} = JSON.decode!(response.resp_body)
+      {Enum.map(items, & &1["id"]), page}
+    end
+
+    assert {[first, last], %{"partial" => true}} = read_page.("&limit=4&tail=true")
+    assert [first, last] == [oldest, newest]
+
+    assert {[old], %{"oldestCursor" => oldest_cursor}} = read_page.("&limit=1")
+    assert old == newest
+
+    assert {[rendered],
+            %{
+              "partial" => true,
+              "oldestCursor" => mixed_cursor,
+              "newestCursor" => mixed_newest,
+              "hasMoreBefore" => true
+            }} =
+             read_page.("&limit=3&tail=true")
+
+    assert rendered == newest
+    assert mixed_cursor != oldest_cursor
+
+    assert {[],
+            %{
+              "partial" => true,
+              "oldestCursor" => bad_cursor,
+              "newestCursor" => bad_newest,
+              "hasMoreBefore" => true
+            }} =
+             read_page.("&limit=2&before=" <> URI.encode_www_form(oldest_cursor))
+
+    assert is_binary(bad_newest)
+    assert bad_newest != mixed_newest
+    assert mixed_cursor == bad_cursor
+    assert bad_cursor != oldest_cursor
+
+    assert {[prior], prior_page} =
+             read_page.("&limit=2&before=" <> URI.encode_www_form(bad_cursor))
+
+    assert prior == oldest
+    refute prior_page["hasMoreBefore"]
+    refute Map.has_key?(prior_page, "partial")
+
+    assert {[leading], %{"partial" => true, "newestCursor" => trailing_cursor}} =
+             read_page.("&limit=3&tail=false")
+
+    assert leading == oldest
+    assert trailing_cursor == bad_newest
+
+    assert {[following], following_page} =
+             read_page.("&limit=2&after=" <> URI.encode_www_form(trailing_cursor))
+
+    assert following == newest
+    refute Map.has_key?(following_page, "partial")
+
+    detail = get(ctx, "/api/work-items/" <> bad_older, reader.token)
+    assert detail.status == 500
+    assert JSON.decode!(detail.resp_body)["error"]["code"] == "projection_invalid"
+  end
+
+  test "creator-scoped work item subsets read only authorized IDs in creation order", ctx do
+    reader = outsider_device(ctx)
+    creator = ctx.admin_session.session_key
+    old = projection_fixture_item(ctx, creator, 10, reader.user_id)
+    newest = projection_fixture_item(ctx, creator, 20, reader.user_id)
+    _unselected = projection_fixture_item(ctx, creator, 30, reader.user_id)
+    private = projection_fixture_item(ctx, creator, 40, ctx.admin_device.user_id)
+    wrong_creator = projection_fixture_item(ctx, nil, 50, reader.user_id)
+    unknown = "wi_" <> Tightbeam.Id.uuid4()
+
+    base =
+      "/api/work-items?asUser=#{reader.user_id}&createdBySession=" <> URI.encode_www_form(creator)
+
+    ids = Enum.map_join([newest, unknown, private, old, wrong_creator, newest], &("&ids=" <> &1))
+    {response, trace} = traced_get(ctx, base <> ids, "tbc_core_detail")
+
+    assert response.status == 200
+    assert %{"items" => items, "page" => page} = JSON.decode!(response.resp_body)
+    assert Enum.map(items, & &1["id"]) == [old, newest]
+
+    assert page == %{
+             "oldestCursor" => nil,
+             "newestCursor" => nil,
+             "hasMoreBefore" => false,
+             "hasMoreAfter" => false
+           }
+
+    assert [{:sql_query, sql, params}] =
+             Enum.filter(trace, fn
+               {:sql_query, sql, _} -> String.contains?(sql, "json_each(?) AS selected_ids")
+               _ -> false
+             end)
+
+    assert length(JSON.decode!(hd(params))) == 5
+    assert {:ok, plan} = DB.query(ctx.db, "EXPLAIN QUERY PLAN " <> sql, params)
+
+    assert Enum.any?(plan, fn [_, _, _, description] ->
+             String.contains?(description, "SEARCH wi") and
+               Regex.match?(~r/\(id=\?(?:\)| AND )/, description)
+           end)
+
+    query!(
+      ctx.db,
+      "INSERT OR REPLACE INTO work_item_priorities(workItemId,priority) VALUES (?,4.5)",
+      [newest]
+    )
+
+    partial = get(ctx, base <> ids, "tbc_core_detail")
+    assert partial.status == 200
+
+    assert %{"items" => [%{"id" => ^old}], "page" => partial_page} =
+             JSON.decode!(partial.resp_body)
+
+    assert partial_page == Map.put(page, "partial", true)
+
+    empty = get(ctx, base <> "&ids=" <> unknown, "tbc_core_detail")
+    assert empty.status == 200
+    assert JSON.decode!(empty.resp_body)["items"] == []
+
+    accepted = get(ctx, base <> String.duplicate("&ids=" <> old, 50), "tbc_core_detail")
+    assert accepted.status == 200
+    assert %{"items" => [%{"id" => ^old}]} = JSON.decode!(accepted.resp_body)
+
+    for path <- [
+          "/api/work-items?ids=" <> old,
+          base <> "&ids=",
+          base <> "&ids=" <> old <> "&createdBySession=" <> URI.encode_www_form(creator),
+          base <> "&ids=" <> old <> "&before=cursor",
+          base <> "&ids=" <> old <> "&after=cursor",
+          base <> "&ids=" <> old <> "&tail=true",
+          base <> "&ids=" <> old <> "&limit=50",
+          base <> String.duplicate("&ids=" <> old, 51)
+        ] do
+      response = get(ctx, path, "tbc_core_detail")
+      assert response.status == 400
+      assert JSON.decode!(response.resp_body)["error"]["code"] == "invalid_filter"
+    end
+  end
+
+  defp projection_fixture_item(ctx, creator, created_at, owner) do
+    id = "wi_" <> Tightbeam.Id.uuid4()
+
+    assert {:ok, _} =
+             DB.query(
+               ctx.db,
+               "INSERT INTO work_items(id,title,ownerUserId,createdBySession,createdAt) VALUES (?,?,?,?,?)",
+               [id, "Projection fixture", owner, creator, created_at]
+             )
+
+    id
   end
 
   test "work item reads with a recorded landing succeed on detail, list page and change notice",
@@ -4045,6 +4523,92 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     assert Enum.any?(notices, fn notice ->
              inspect(notice) =~ "work_item.updated" and inspect(notice) =~ "Example/Repo"
            end)
+
+    # Simulate the same record written by a newer producer. Its added metadata
+    # remains stored, while the existing list and detail emit the same fields.
+    additive = Map.put(input.payload, "futureMetadata", %{"producer" => 2})
+
+    assert {:ok, _} =
+             DB.query(ctx.db, "UPDATE condition_facts SET payload=? WHERE kind=? AND scope=?", [
+               JSON.encode!(additive),
+               input.kind,
+               input.scope
+             ])
+
+    newer_list = get(ctx, "/api/work-items?state=open")
+    newer_detail = get(ctx, "/api/work-items/" <> ctx.work_item.id)
+    assert newer_list.status == 200
+    assert newer_detail.status == 200
+    assert JSON.decode!(newer_list.resp_body) == JSON.decode!(list.resp_body)
+    assert JSON.decode!(newer_detail.resp_body) == JSON.decode!(detail.resp_body)
+
+    # Match via the merge commit but reject an invalid consumed head commit.
+    assert {:ok, _} =
+             DB.query(ctx.db, "UPDATE condition_facts SET payload=? WHERE kind=? AND scope=?", [
+               JSON.encode!(Map.put(additive, "headCommit", "invalid")),
+               input.kind,
+               input.scope
+             ])
+
+    invalid = get(ctx, "/api/work-items/" <> ctx.work_item.id)
+    assert invalid.status == 500
+    assert JSON.decode!(invalid.resp_body)["error"]["code"] == "projection_invalid"
+  end
+
+  test "REST attest pages and notices keep their wire shape with additive stored commit refs",
+       ctx do
+    attest_id = "att_additive_refs"
+    core = %{"repo" => "Example/Repo", "commit" => String.duplicate("a", 40)}
+
+    enriched =
+      Map.merge(core, %{
+        "remote" => "https://example.invalid/repo.git",
+        "ref" => "refs/heads/main",
+        "futureMetadata" => %{"producer" => 2}
+      })
+
+    query!(
+      ctx.db,
+      "INSERT INTO attests(id,assignmentId,kind,bySession,commitRefs,ts) VALUES (?,?,'progress',?,?,?)",
+      [attest_id, ctx.assignment.id, ctx.assignment.holderKey, JSON.encode!([core]), 1]
+    )
+
+    path = "/api/attests/" <> attest_id
+    list_path = "/api/attests?assignmentId=" <> ctx.assignment.id
+    old_detail = get(ctx, path)
+    old_list = get(ctx, list_path)
+    assert old_detail.status == 200
+    assert old_list.status == 200
+    item = JSON.decode!(old_detail.resp_body)["item"]
+    assert item["commitRefs"] == [core]
+
+    query!(ctx.db, "UPDATE attests SET commitRefs=? WHERE id=?", [
+      JSON.encode!([enriched]),
+      attest_id
+    ])
+
+    new_detail = get(ctx, path)
+    new_list = get(ctx, list_path)
+    assert new_detail.status == 200
+    assert new_list.status == 200
+    assert new_detail.resp_body == old_detail.resp_body
+    assert new_list.resp_body == old_list.resp_body
+
+    row = StateResources.query_attest(ctx.db, attest_id)
+    assert row.commit_refs == [enriched]
+    notice = Publisher.committed_notice("attest.filed", row, %{})
+    assert JSON.decode!(Publisher.encode_wire_notice(notice, %{}))["payload"] == item
+
+    invalid = Map.put(enriched, "commit", 42)
+
+    query!(ctx.db, "UPDATE attests SET commitRefs=? WHERE id=?", [
+      JSON.encode!([invalid]),
+      attest_id
+    ])
+
+    refused = get(ctx, path)
+    assert refused.status == 500
+    assert JSON.decode!(refused.resp_body)["error"]["code"] == "projection_invalid"
   end
 
   test "B2 missing priority sidecar preserves configured and fallback defaults across reads and notices",
@@ -4599,6 +5163,15 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
       {:ok, columns} = DB.query(ctx.db, "PRAGMA table_info(#{table})")
       assert Enum.any?(columns, fn [_cid, name | _rest] -> name == "recordEventIds" end)
     end
+  end
+
+  defp rewrite_cursor(cursor, edit) do
+    cursor
+    |> Base.url_decode64!(padding: false)
+    |> JSON.decode!()
+    |> edit.()
+    |> JSON.encode!()
+    |> Base.url_encode64(padding: false)
   end
 
   defp get(ctx, path, bearer \\ nil, headers \\ []) do

@@ -64,14 +64,20 @@ defmodule Tightbeam.Mementos do
 
   @doc false
   def read_declarations!(law_base, revision) do
+    law_base
+    |> Path.join("identity/kungfu/*/manifest.toml")
+    |> Path.wildcard()
+    |> Enum.sort()
+    |> Enum.map(&{&1, File.read!(&1)})
+    |> declarations_from_manifests(revision)
+  end
+
+  @doc false
+  def declarations_from_manifests(manifests, revision) do
     declarations =
-      law_base
-      |> Path.join("identity/kungfu/*/manifest.toml")
-      |> Path.wildcard()
-      |> Enum.sort()
-      |> Enum.flat_map(fn path ->
+      Enum.flat_map(manifests, fn {path, bytes} ->
         bundle = path |> Path.dirname() |> Path.basename()
-        manifest = path |> File.read!() |> Toml.decode!()
+        manifest = Toml.decode!(bytes)
 
         for declaration <- declarations!(Map.get(manifest, "mementos", []), path) do
           qualified = bundle <> "/" <> declaration.name
@@ -206,18 +212,25 @@ defmodule Tightbeam.Mementos do
       snapshot = Tightbeam.Rules.effective_snapshot()
 
       result =
-        DB.transaction(db, fn txn ->
-          Tightbeam.Rules.with_snapshot(snapshot, fn ->
-            call = prepare_call!(Map.put(original, :verb, "memento-set"))
-            {kind, id} = call.memento_target
-            assert_record!(txn, kind, id)
-            call = admit_in_txn!(txn, call)
-            append_inline!(txn, kind, id, call)
+        DB.transaction_then(
+          db,
+          fn txn ->
+            Tightbeam.Rules.with_snapshot(snapshot, fn ->
+              call = prepare_call!(Map.put(original, :verb, "memento-set"))
+              {kind, id} = call.memento_target
+              assert_record!(txn, kind, id)
+              call = admit_in_txn!(txn, call)
+              append_inline!(txn, kind, id, call)
 
-            {%{record: "#{kind}:#{id}", mementos: current(txn, kind, id)},
-             call.memento_close_effects}
-          end)
-        end)
+              {%{record: "#{kind}:#{id}", mementos: current(txn, kind, id)},
+               call.memento_close_effects}
+            end)
+          end,
+          fn txn, value ->
+            Tightbeam.Wakes.row_commit_in_txn(txn, [])
+            value
+          end
+        )
 
       case result do
         {:ok, {value, effects}} ->

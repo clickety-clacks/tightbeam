@@ -14,6 +14,9 @@ defmodule Tightbeam.StateResources do
   }
 
   @secret_keys MapSet.new(["cliToken", "token", "identityToken", "rowSchemaRevision"])
+  @active_turn_seq_limit 32
+  @running_turn_scan_limit 4_096
+  @max_wire_turn_seq 9_007_199_254_740_991
 
   @session_select """
   SELECT sessions.sessionKey, sessions.displayName, sessions.kind, sessions.orderIndex,
@@ -261,6 +264,11 @@ defmodule Tightbeam.StateResources do
   }
 
   @item_field_order %{
+    "provider accounts" =>
+      ~w(id host provider harness label kind slot loginState loginReason identityKey identityReason enabled signedInAt updatedAt rowVersion),
+    "account serving" => ~w(harness host accountId revision reason sinceAt previousAccountId),
+    "account limits" =>
+      ~w(id accountId identityKey scope observedAt lastObservedAt resetAt resetSource standingId evidenceKind evidenceTurnSeq clearedAt clearCause),
     "work items" =>
       ~w(id title specRefName specRefSha256 isBug ownerUserId state failReason routingWakeId slateWakeId createdByUser createdBySession createdInTurnSeq createdContextKnown createdAt priority holders started attestCounts verdictCounts effectiveCommitRefs landings rowVersion),
     "assignments" =>
@@ -312,6 +320,25 @@ defmodule Tightbeam.StateResources do
   # The normative R7/R7a value schema. Field order remains owned by
   # @item_field_order; these categories own JSON type and nullability.
   @item_wire_categories %{
+    "provider accounts" => %{
+      strings:
+        ~w(id host provider harness label kind slot loginState loginReason identityKey identityReason),
+      integers: ~w(signedInAt updatedAt rowVersion),
+      booleans: ~w(enabled),
+      nullable: ~w(identityKey identityReason signedInAt)
+    },
+    "account serving" => %{
+      strings: ~w(harness host accountId reason previousAccountId),
+      integers: ~w(revision sinceAt),
+      booleans: [],
+      nullable: ~w(accountId previousAccountId)
+    },
+    "account limits" => %{
+      strings: ~w(id accountId identityKey scope resetSource standingId evidenceKind clearCause),
+      integers: ~w(observedAt lastObservedAt resetAt evidenceTurnSeq clearedAt),
+      booleans: [],
+      nullable: ~w(identityKey resetAt evidenceTurnSeq clearedAt clearCause)
+    },
     "work items" => %{
       strings:
         ~w(id title specRefName specRefSha256 ownerUserId state failReason routingWakeId slateWakeId createdByUser createdBySession),
@@ -474,6 +501,7 @@ defmodule Tightbeam.StateResources do
   }
 
   @item_complex_types %{
+    {"work items", "activeTurnSeqs"} => {:array, :positive_integer, :preserve},
     {"work items", "holders"} => {:array, :string, :sort},
     {"work items", "attestCounts"} => :json,
     {"work items", "verdictCounts"} => :json,
@@ -566,6 +594,7 @@ defmodule Tightbeam.StateResources do
     {principal_kind, principal_id, is_admin} = detail_principal(call)
     principal = Map.get(call, :rest_principal)
     trace_core_detail(principal, {:au4_visibility, "work items"})
+    id_filter = if is_map(selection), do: "?1 IS NULL", else: "wi.id = ?1"
 
     rows =
       with_read_transaction(db, fn txn ->
@@ -584,7 +613,7 @@ defmodule Tightbeam.StateResources do
           FROM work_items AS wi
           LEFT JOIN work_item_versions AS v ON v.workItemId = wi.id
           LEFT JOIN work_item_priorities AS p ON p.workItemId = wi.id
-          WHERE (?1 IS NULL OR wi.id = ?1) AND (
+          WHERE #{id_filter} AND (
             ?2 = 1 OR
             (?3 = 'user' AND wi.ownerUserId = ?4) OR
             ?3 = 'session'
@@ -617,6 +646,10 @@ defmodule Tightbeam.StateResources do
         )
         |> Enum.map(&work_item_query_row/1)
         |> then(&attach_work_item_summaries(txn, &1, selection, call))
+        |> attach_active_turns(
+          fn sql, params -> observed_query(txn, principal, sql, params) end,
+          Map.get(call, :include_active_turn, false)
+        )
       end)
 
     if is_map(selection), do: rows, else: List.first(rows)
@@ -624,9 +657,21 @@ defmodule Tightbeam.StateResources do
 
   @doc "Return one bounded, principal-visible work-item page in creation order."
   def query_work_item_page(db, filters, call, boundary, limit) do
+    {principal_kind, principal_id, is_admin} = detail_principal(call)
     principal = Map.get(call, :rest_principal)
     trace_core_detail(principal, {:au4_visibility, "work items"})
-    {visibility, visibility_params} = work_item_page_visibility(call)
+
+    {visibility, visibility_params} =
+      cond do
+        is_admin ->
+          {"1 = 1", []}
+
+        principal_kind == "user" ->
+          {"wi.ownerUserId = ?", [principal_id]}
+
+        principal_kind == "session" ->
+          {"1 = 1", []}
+      end
 
     {where, params} =
       append_work_item_filters(
@@ -634,6 +679,16 @@ defmodule Tightbeam.StateResources do
         visibility_params,
         filters
       )
+
+    {source, params} =
+      case filters["ids"] do
+        nil ->
+          {"work_items AS wi", params}
+
+        ids ->
+          {"json_each(?) AS selected_ids CROSS JOIN work_items AS wi ON wi.id = selected_ids.value",
+           [JSON.encode!(ids) | params]}
+      end
 
     select_from = """
     SELECT wi.id, wi.title, wi.specRefName, wi.specRefSha256, wi.isBug,
@@ -644,45 +699,107 @@ defmodule Tightbeam.StateResources do
              CAST(COALESCE((SELECT value FROM org_settings WHERE key='default-priority'),'4') AS INTEGER)
            ELSE p.priority END,
            COALESCE(v.rowVersion, wi.createdAt)
-    FROM work_items AS wi
+    FROM #{source}
     LEFT JOIN work_item_versions AS v ON v.workItemId = wi.id
     LEFT JOIN work_item_priorities AS p ON p.workItemId = wi.id
     """
 
     probe_from =
-      "work_items AS wi LEFT JOIN work_item_versions AS v ON v.workItemId = wi.id " <>
+      source <>
+        " LEFT JOIN work_item_versions AS v ON v.workItemId = wi.id " <>
         "LEFT JOIN work_item_priorities AS p ON p.workItemId = wi.id"
 
-    with_read_transaction(db, fn txn ->
-      query = fn sql, query_params -> observed_query(txn, principal, sql, query_params) end
+    case DB.read_transaction(db, fn txn ->
+           query = fn sql, query_params -> observed_query(txn, principal, sql, query_params) end
 
-      page =
-        Keyset.page(
-          query,
-          select_from,
-          probe_from,
-          where,
-          params,
-          ["wi.createdAt", "wi.id"],
-          boundary,
-          limit,
-          fn row -> [Enum.at(row, 14), hd(row)] end
-        )
+           page =
+             Keyset.page(
+               query,
+               select_from,
+               probe_from,
+               where,
+               params,
+               ["wi.createdAt", "wi.id"],
+               boundary,
+               limit,
+               fn row -> [Enum.at(row, 14), hd(row)] end
+             )
 
-      rows =
-        page.rows
-        |> Enum.map(&work_item_query_row/1)
-        |> then(&attach_work_item_summaries(txn, &1, :page, call))
+           rows =
+             page.rows
+             |> Enum.map(&work_item_query_row/1)
+             |> then(&WorkItemSummary.attach_many(txn, &1))
+             |> attach_active_turns(query, Map.get(call, :include_active_turn, false))
 
-      %{rows: rows, has_more_before: page.has_more_before, has_more_after: page.has_more_after}
-    end)
+           %{page | rows: rows}
+         end) do
+      {:ok, page} ->
+        %{
+          rows: page.rows,
+          has_more_before: page.has_more_before,
+          has_more_after: page.has_more_after
+        }
+
+      {:error, error} ->
+        raise error
+    end
   end
 
-  defp work_item_page_visibility(call) do
-    case detail_principal(call) do
-      {_kind, _id, true} -> {"1 = 1", []}
-      {"user", id, false} -> {"wi.ownerUserId = ?", [id]}
-      {"session", _id, false} -> {"1 = 1", []}
+  defp attach_active_turns(rows, _query, false), do: rows
+  defp attach_active_turns([], _query, true), do: []
+
+  defp attach_active_turns(rows, query, true) do
+    ids = rows |> Enum.map(& &1.id) |> JSON.encode!()
+
+    matches =
+      query.(
+        """
+        WITH running AS MATERIALIZED (
+          SELECT t.seq, t.assignmentId, t.jobRef
+          FROM turns AS t INDEXED BY turns_pending
+          WHERE t.status IN ('queued', 'running') AND t.status = 'running'
+          LIMIT ?3
+        ), budget AS (
+          SELECT COUNT(*) < ?3 AS within_limit FROM running
+        )
+        SELECT workItemId, seq
+        FROM (
+          SELECT r.jobRef AS workItemId, r.seq,
+                 ROW_NUMBER() OVER (PARTITION BY r.jobRef ORDER BY r.seq) AS position
+          FROM budget
+          CROSS JOIN running AS r
+          CROSS JOIN assignments AS a
+          WHERE budget.within_limit
+            AND r.jobRef IN (SELECT value FROM json_each(?1))
+            AND a.id = r.assignmentId
+            AND a.workItemId = r.jobRef
+            AND a.state = 'open'
+        )
+        WHERE position <= ?2
+        UNION ALL
+        SELECT NULL, NULL FROM budget WHERE NOT within_limit
+        """,
+        [ids, @active_turn_seq_limit + 1, @running_turn_scan_limit + 1]
+      )
+
+    case matches do
+      [[nil, nil]] ->
+        rows
+
+      matches ->
+        active = Enum.group_by(matches, fn [id, _seq] -> id end, fn [_id, seq] -> seq end)
+
+        Enum.map(rows, fn row ->
+          seqs = Map.get(active, row.id, [])
+
+          # An incomplete set could let an end event clear the pill too soon.
+          if length(seqs) <= @active_turn_seq_limit and
+               Enum.all?(seqs, &(&1 > 0 and &1 <= @max_wire_turn_seq)) do
+            Map.put(row, :active_turn_seqs, Enum.sort(seqs))
+          else
+            row
+          end
+        end)
     end
   end
 
@@ -1918,8 +2035,7 @@ defmodule Tightbeam.StateResources do
           {"ownerUserId", "wi.ownerUserId"},
           {"createdBySession", "wi.createdBySession"},
           {"createdByUser", "wi.createdByUser"},
-          {"specRefName", "wi.specRefName"},
-          {"specRefSha256", "wi.specRefSha256"}
+          {"specRefName", "wi.specRefName"}
         ],
         {where, params},
         fn {field, column}, {where, params} ->
@@ -1934,19 +2050,6 @@ defmodule Tightbeam.StateResources do
         "false" -> 0
       end)
       |> then(&append_in_filter(where, params, "wi.isBug", &1))
-
-    where =
-      case filters["executionMapOrigin"] do
-        "user" -> where <> " AND wi.createdByUser IS NOT NULL"
-        "session" -> where <> " AND wi.createdByUser IS NULL"
-        _ -> where
-      end
-
-    {where, params} =
-      case filters["createdBefore"] do
-        nil -> {where, params}
-        timestamp -> {where <> " AND wi.createdAt < ?", params ++ [timestamp]}
-      end
 
     holder_keys = Map.get(filters, "holderKey", [])
 
@@ -2146,6 +2249,10 @@ defmodule Tightbeam.StateResources do
   end
 
   def production(row), do: row |> public() |> correlate("eventId", "seq")
+
+  def provider_account(row), do: row |> public() |> closed_projection("provider accounts")
+  def account_serving(row), do: row |> public() |> closed_projection("account serving")
+  def account_limit(row), do: row |> public() |> closed_projection("account limits")
 
   def turn(row) do
     case value(row, :prompt) do
@@ -2604,6 +2711,7 @@ defmodule Tightbeam.StateResources do
   def encode_item(resource, item, catalog)
       when is_binary(resource) and is_map(item) and is_map(catalog) do
     resource = Map.get(@item_resource_aliases, resource, resource)
+    item = normalize_item_projection(resource, item)
     fields = Map.fetch!(@item_field_order, resource)
     fields = conditional_fields!(resource, fields, item)
     exact_item_keys!(resource, item, fields)
@@ -2616,6 +2724,31 @@ defmodule Tightbeam.StateResources do
       end)
 
     "{" <> encoded <> "}"
+  end
+
+  defp normalize_item_projection("work items", item),
+    do: project_commit_refs(item, "effectiveCommitRefs")
+
+  defp normalize_item_projection("attests", item),
+    do: project_commit_refs(item, "commitRefs")
+
+  defp normalize_item_projection(_resource, item), do: item
+
+  defp project_commit_refs(item, field) do
+    case Map.fetch(item, field) do
+      {:ok, refs} when is_list(refs) ->
+        # The wire reference consumes only repo/commit. Provenance remains stored.
+        projected =
+          Enum.map(refs, fn
+            ref when is_map(ref) -> Map.take(ref, ["repo", "commit"])
+            ref -> ref
+          end)
+
+        Map.put(item, field, projected)
+
+      _ ->
+        item
+    end
   end
 
   @doc false
@@ -2709,6 +2842,9 @@ defmodule Tightbeam.StateResources do
 
   defp conditional_fields!("wakes", fields, %{"waitReason" => reason}) when is_binary(reason),
     do: fields ++ ["waitReason"]
+
+  defp conditional_fields!("work items", fields, %{"activeTurnSeqs" => _}),
+    do: fields ++ ["activeTurnSeqs"]
 
   defp conditional_fields!(_resource, fields, _item), do: fields
 
@@ -3670,11 +3806,11 @@ defmodule Tightbeam.StateResources do
       label when is_binary(label) ->
         %{"label" => label}
 
-      %{"label" => label} = option when map_size(option) == 1 and is_binary(label) ->
-        option
+      %{"label" => label, "effect" => effect}
+      when is_binary(label) and effect in ["allow", "deny"] ->
+        %{"label" => label}
 
-      %{"label" => label, "effect" => effect} = option
-      when map_size(option) == 2 and is_binary(label) and effect in ["allow", "deny"] ->
+      %{"label" => label} = option when is_binary(label) and not is_map_key(option, "effect") ->
         %{"label" => label}
 
       _invalid ->
