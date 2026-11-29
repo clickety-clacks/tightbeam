@@ -331,6 +331,51 @@ defmodule Tightbeam.HarnessProcess do
     end
   end
 
+  @doc """
+  Establish only the durable park fence, inside a caller-owned transaction.
+
+  A rate-limit incident holds new turns without stopping the live launch, so
+  it claims no launch: any `park_requested` row stays the mark of a park that
+  will stop its process (an adapter close or shutdown) and that park's own
+  completion releases the fence.
+  """
+  @spec fence_in_txn(DB.Txn.t(), tuple()) :: :ok
+  def fence_in_txn(%DB.Txn{} = txn, key), do: ensure_fence_in_txn(txn, key_name(key), now())
+
+  @doc """
+  Release a rate-limit fence once no reason stands for it: no open rate-limit
+  incident on the key, and no launch whose park or failed kill still needs it.
+  A live launch the incident left running is not a reason. Returns
+  `:released` when the fence (if any) is gone and `:standing` otherwise.
+  """
+  @spec release_rate_limit_fence_in_txn(DB.Txn.t(), tuple()) :: :released | :standing
+  def release_rate_limit_fence_in_txn(%DB.Txn{} = txn, key) do
+    adapter_key = key_name(key)
+
+    [[standing_reasons]] =
+      DB.Txn.q(
+        txn,
+        """
+        SELECT
+          (SELECT COUNT(*) FROM harness_health_incidents
+            WHERE state = 'open' AND failureClass = 'rate-limit-dead'
+              AND harness || ':shared@' || host = ?1) +
+          (SELECT COUNT(*) FROM harness_processes
+            WHERE adapterKey = ?1
+              AND state IN ('park_requested','kill_failed')
+              AND resolvedAt IS NULL)
+        """,
+        [adapter_key]
+      )
+
+    if standing_reasons == 0 do
+      complete_park_in_txn(txn, key)
+      :released
+    else
+      :standing
+    end
+  end
+
   @doc "True only while an explicit durable park request stands for the key."
   @spec parked?(DB.server(), tuple()) :: boolean()
   def parked?(db, key) do
