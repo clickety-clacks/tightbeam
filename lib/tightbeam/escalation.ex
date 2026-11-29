@@ -4075,55 +4075,68 @@ defmodule Tightbeam.Escalation do
       |> Enum.map(fn request -> {request, validate_terminal_request_in_txn(txn, request)} end)
       |> Enum.reject(fn {_request, validation} -> validation.failures == [] end)
 
-    case invalid do
-      [] ->
-        assignment_work_items = assignment_work_items_in_txn(txn, parsed)
+    Enum.each(invalid, fn {request, validation} ->
+      record_integrity_evidence_in_txn(txn, request.id, validation, surface, observer_principal)
+    end)
 
-        fyis =
-          RecordFyis.list_many(
-            txn,
-            "decision_request",
-            for(%{kind: "operator", id: id} <- parsed, do: id)
-          )
+    case {surface, invalid} do
+      {_, []} ->
+        project_readable_decision_rows_in_txn(txn, parsed, surface)
 
-        Enum.map(parsed, fn
-          %{kind: "operator"} = request ->
-            projection =
-              request
-              |> operator_projection(surface)
-              |> with_project_attribution(request, assignment_work_items)
-              |> with_coordinator_details(txn, request)
+      {:list, invalid} ->
+        omissions =
+          Enum.map(invalid, fn {request, validation} ->
+            %{request_id: request.id, fields: validation.failures}
+          end)
 
-            case Map.get(fyis, request.id) do
-              nil -> projection
-              fyi -> Map.put(projection, :fyi, fyi)
-            end
+        rejected_ids = MapSet.new(omissions, & &1.request_id)
+        readable = Enum.reject(parsed, &MapSet.member?(rejected_ids, &1.id))
 
-          request ->
-            projected =
-              if surface == :list do
-                list_projection(request)
-              else
-                without_agent_fields(request)
-              end
+        %{
+          decision_requests: project_readable_decision_rows_in_txn(txn, readable, surface),
+          partial: true,
+          omissions: omissions
+        }
 
-            with_project_attribution(projected, request, assignment_work_items)
-        end)
-
-      invalid ->
-        Enum.each(invalid, fn {request, validation} ->
-          record_integrity_evidence_in_txn(
-            txn,
-            request.id,
-            validation,
-            surface,
-            observer_principal
-          )
-        end)
-
-        {request, _failures} = Enum.min_by(invalid, fn {request, _} -> request.id end)
+      {:detail, invalid} ->
+        {request, _} = Enum.min_by(invalid, fn {request, _} -> request.id end)
         integrity_error(request.id)
     end
+  end
+
+  defp project_readable_decision_rows_in_txn(txn, parsed, surface) do
+    assignment_work_items = assignment_work_items_in_txn(txn, parsed)
+
+    fyis =
+      RecordFyis.list_many(
+        txn,
+        "decision_request",
+        for(%{kind: "operator", id: id} <- parsed, do: id)
+      )
+
+    Enum.map(parsed, fn
+      %{kind: "operator"} = request ->
+        projection =
+          request
+          |> operator_projection(surface)
+          |> with_project_attribution(request, assignment_work_items)
+          |> with_coordinator_details(txn, request)
+
+        case Map.get(fyis, request.id) do
+          nil -> projection
+          fyi -> Map.put(projection, :fyi, fyi)
+        end
+
+      request ->
+        projected =
+          if surface == :list do
+            list_projection(request)
+          else
+            without_agent_fields(request)
+          end
+
+        with_project_attribution(projected, request, assignment_work_items)
+    end)
   end
 
   defp with_coordinator_details(projection, txn, request) do

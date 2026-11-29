@@ -1724,21 +1724,37 @@ defmodule Tightbeam.Wire.RouterTest do
                [System.system_time(:millisecond), dr_id]
              )
 
-    for corrupt_read <- [
-          %{verb: "decision-request", asUser: owner, params: %{request: dr_id}},
-          %{verb: "decision-requests", asUser: owner, params: %{status: "ruled"}}
-        ] do
-      refused = dispatch_cli(ctx, "tbc_test", corrupt_read)
-      assert refused.status == 500
+    refused =
+      dispatch_cli(ctx, "tbc_test", %{
+        verb: "decision-request",
+        asUser: owner,
+        params: %{request: dr_id}
+      })
 
-      assert JSON.decode!(refused.resp_body) == %{
-               "error" => %{
-                 "code" => "decision_request_integrity_invalid",
-                 "message" => "decision request integrity check failed",
-                 "requestId" => dr_id
-               }
+    assert refused.status == 500
+
+    assert JSON.decode!(refused.resp_body) == %{
+             "error" => %{
+               "code" => "decision_request_integrity_invalid",
+               "message" => "decision request integrity check failed",
+               "requestId" => dr_id
              }
-    end
+           }
+
+    partial =
+      dispatch_cli(ctx, "tbc_test", %{
+        verb: "decision-requests",
+        asUser: owner,
+        params: %{status: "ruled"}
+      })
+
+    assert partial.status == 200
+
+    assert JSON.decode!(partial.resp_body)["result"] == %{
+             "decisionRequests" => [],
+             "partial" => true,
+             "omissions" => [%{"requestId" => dr_id, "fields" => ["rulingLifecycleEvent"]}]
+           }
 
     # withdraw — needs an open request, so open a second and withdraw it, closing
     # the fourth verb through the same seam
