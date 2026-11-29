@@ -233,6 +233,8 @@ defmodule Tightbeam.Ledger do
              attrs.origin
            ) do
         DB.record_row_commit(txn, transition)
+        %{assignmentId: assignment_id, workItemId: work_item_id} = transition.bindings
+        Publisher.breathing_changed_in_txn(txn, assignment_id, work_item_id, session_key)
       end
 
       Org.sync_mechanical_status_in_txn(txn, session_key)

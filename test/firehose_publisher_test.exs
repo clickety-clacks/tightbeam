@@ -1706,6 +1706,192 @@ defmodule Tightbeam.Firehose.PublisherTest do
     assert %{"class" => "verb.accepted"} = receive_notice()
   end
 
+  test "breathing invalidations follow committed assignment activity on scoped subscriptions" do
+    db = :firehose_breathing_db
+    start_supervised!({DB, path: ":memory:", name: db})
+    :ok = Tightbeam.Schema.ensure_all(db)
+    {:ok, _} = DB.query(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('flynn',1,1)")
+    register_testhost(db)
+    holder = Org.personal_session_key("flynn")
+    handlers = Gateway.handlers(%{db: db})
+
+    create = %{
+      verb: "work-item-create",
+      origin: "user:flynn",
+      principal: {:user, "flynn"},
+      session_key: nil,
+      target_role: nil,
+      role_fallback: false,
+      params: %{title: "Breathing dialog"}
+    }
+
+    assert {:ok, item} = Dispatch.dispatch(db, handlers, create)
+    other = put_in(create.params.title, "Unrelated item")
+    assert {:ok, other_item} = Dispatch.dispatch(db, handlers, other)
+
+    :ok = Hub.register(Hub, self(), %{mode: :filtered, principal_kind: :user, user_id: "flynn"})
+    _ = drain_notices()
+
+    for {id, filters} <- [
+          {"dialog", %{"classes" => ["breathing."], "workItemId" => item.id}},
+          {"other", %{"classes" => ["breathing."], "workItemId" => other_item.id}},
+          {"different-session", %{"classes" => ["breathing."], "sessionKey" => "other-holder"}},
+          {"unscoped", %{"classes" => ["breathing."]}},
+          {"old-dialog", %{"workItemId" => item.id, "classes" => ["assignment."]}}
+        ] do
+      :ok = Hub.subscribe(Hub, self(), id, filters)
+    end
+
+    assert {:ok, assignment} =
+             Dispatch.dispatch(db, handlers, %{
+               create
+               | verb: "assign",
+                 session_key: holder,
+                 params: %{subject: "Join dialog", effect_kind: "evidence", work_item_id: item.id}
+             })
+
+    refs = %{"assignmentId" => assignment.id, "workItemId" => item.id, "sessionKey" => holder}
+
+    assert_receive {:firehose_notice,
+                    %{"subscriptionId" => "old-dialog", "class" => "assignment.opened"}}
+
+    assert_breathing_notice(refs)
+
+    attrs = %{
+      session_key: holder,
+      message_id: "breathing-queued",
+      origin: "user:flynn",
+      prompt: "Queue without a wake",
+      assignment_id: assignment.id,
+      job_ref: other_item.id
+    }
+
+    assert {:error, %RuntimeError{message: "roll back queue"}} =
+             DB.transaction(db, fn txn ->
+               assert {:ok, _} = Ledger.enqueue_in_txn(txn, attrs)
+               raise "roll back queue"
+             end)
+
+    refute_receive {:firehose_notice, %{"class" => "breathing.changed"}}
+
+    assert {:ok, seq} = Ledger.enqueue(db, attrs)
+    assert_breathing_notice(refs)
+    assert Tightbeam.Breathing.query(db, "assignment", assignment.id).reason == "queued_turn"
+
+    assert {:ok, %{seq: ^seq, owner_lease: lease}} = Ledger.claim_next(db, holder, "lane:test")
+    assert_breathing_notice(refs)
+    assert Tightbeam.Breathing.query(db, "assignment", assignment.id).reason == "running_turn"
+
+    assert :ok = Ledger.finish(db, seq, "delivered", nil, owner_lease: lease)
+    assert_breathing_notice(refs)
+    assert Tightbeam.Breathing.query(db, "assignment", assignment.id).reason == "no_current_path"
+
+    wake =
+      Wakes.schedule(db, %{
+        session_key: holder,
+        origin: "user:flynn",
+        prompt: "Pending linked wait",
+        due_at: System.system_time(:millisecond) + 60_000,
+        assignment_id: assignment.id
+      })
+
+    assert_breathing_notice(refs)
+    assert Tightbeam.Breathing.query(db, "assignment", assignment.id).reason == "pending_wake"
+
+    cancel = %{create | verb: "wake", params: %{cancel_wake_id: wake.wake_id}}
+    assert {:ok, %{canceled: true}} = Dispatch.dispatch(db, handlers, cancel)
+    assert_breathing_notice(refs)
+    assert Tightbeam.Breathing.query(db, "assignment", assignment.id).reason == "no_current_path"
+
+    internal_wake =
+      Wakes.schedule(db, %{
+        session_key: holder,
+        origin: "process:tightbeam",
+        prompt: "Consume a linked wait",
+        consumer: "fixture",
+        due_at: System.system_time(:millisecond) + 60_000,
+        assignment_id: assignment.id,
+        work_item_id: other_item.id
+      })
+
+    assert_breathing_notice(refs)
+    assert Tightbeam.Breathing.query(db, "assignment", assignment.id).reason == "pending_wake"
+
+    assert {:ok, :ok} =
+             DB.transaction(db, &Wakes.consume_internal_in_txn(&1, internal_wake.wake_id))
+
+    assert_breathing_notice(refs)
+    assert Tightbeam.Breathing.query(db, "assignment", assignment.id).reason == "no_current_path"
+
+    assert {:ok, {:ok, %{state: "pending"}}} =
+             DB.transaction(db, fn txn ->
+               DB.Txn.q(txn, "UPDATE wakes SET consumer='prompt' WHERE wakeId=?1", [
+                 internal_wake.wake_id
+               ])
+
+               Wakes.prepare_prompt_source_for_batch_in_txn(
+                 txn,
+                 internal_wake.wake_id,
+                 holder,
+                 internal_wake.prompt
+               )
+             end)
+
+    assert_breathing_notice(refs)
+    assert Tightbeam.Breathing.query(db, "assignment", assignment.id).reason == "pending_wake"
+
+    assert {:ok, :ok} =
+             DB.transaction(db, fn txn ->
+               DB.Txn.q(txn, "UPDATE wakes SET consumer='fixture' WHERE wakeId=?1", [
+                 internal_wake.wake_id
+               ])
+
+               Wakes.consume_internal_in_txn(txn, internal_wake.wake_id)
+             end)
+
+    assert_breathing_notice(refs)
+
+    assert {:ok, [%{assignment_id: closed_id}]} =
+             DB.transaction(db, fn txn ->
+               Tightbeam.Assignments.interrupt_for_retire_in_txn(
+                 txn,
+                 holder,
+                 "flynn",
+                 "user:flynn"
+               )
+             end)
+
+    assert closed_id == assignment.id
+    assert_breathing_notice(refs)
+
+    assert Tightbeam.Breathing.query(db, "assignment", assignment.id).reason ==
+             "assignment_closed"
+
+    reopen = %{
+      create
+      | verb: "reopen-assignment",
+        params: %{assignment_id: assignment.id, reason: "Resume dialog activity"}
+    }
+
+    assert {:ok, %{state: "open"}} = Dispatch.dispatch(db, handlers, reopen)
+    assert_breathing_notice(refs)
+    assert Tightbeam.Breathing.query(db, "assignment", assignment.id).reason == "no_current_path"
+    refute_receive {:firehose_notice, %{"class" => "breathing.changed"}}
+  end
+
+  defp assert_breathing_notice(refs) do
+    assert_receive {:firehose_notice,
+                    %{
+                      "class" => "breathing.changed",
+                      "subscriptionId" => "dialog",
+                      "op" => "observe",
+                      "payload" => payload,
+                      "refs" => ^refs
+                    }}
+
+    assert payload == %{}
+  end
+
   test "concurrent transaction handoffs reach the firehose in database commit order" do
     db = :firehose_commit_order_db
     parent = self()

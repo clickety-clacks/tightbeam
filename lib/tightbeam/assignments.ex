@@ -685,6 +685,13 @@ defmodule Tightbeam.Assignments do
           outcome: %{old: nil, new: "revoked"}
         }
       })
+
+      Tightbeam.Firehose.Publisher.breathing_changed_in_txn(
+        txn,
+        assignment_id,
+        work_item_id,
+        session_key
+      )
     end)
 
     assignments
@@ -2691,6 +2698,13 @@ defmodule Tightbeam.Assignments do
 
         append_assignment_marker(txn, assignment, :opened)
 
+        Tightbeam.Firehose.Publisher.breathing_changed_in_txn(
+          txn,
+          assignment.id,
+          assignment.workItemId,
+          assignment.holderKey
+        )
+
         if succeeds_assignment_id do
           ConditionFacts.file_in_txn(txn, %{
             kind: "assignment-successor-created",
@@ -4609,6 +4623,13 @@ defmodule Tightbeam.Assignments do
         state: %{old: "closed", new: "open"},
         outcome: %{old: assignment.outcome, new: nil}
       })
+    )
+
+    Tightbeam.Firehose.Publisher.breathing_changed_in_txn(
+      txn,
+      reopened.id,
+      reopened.workItemId,
+      reopened.holderKey
     )
 
     reopened

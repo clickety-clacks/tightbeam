@@ -1081,16 +1081,37 @@ defmodule Tightbeam.Wakes do
       when state in ["pending", "fired"] ->
         fired_at = wake.fired_at || now()
 
-        Txn.q(
-          txn,
-          "UPDATE wakes SET state='pending',firedAt=COALESCE(firedAt,?2) WHERE wakeId=?1 AND state IN ('pending','fired')",
-          [wake_id, fired_at]
-        )
+        returning =
+          if state == "fired" and is_binary(wake.assignment_id),
+            do:
+              " RETURNING (SELECT a.workItemId FROM assignments a WHERE a.id=wakes.assignmentId)",
+            else: ""
+
+        rows =
+          Txn.q(
+            txn,
+            "UPDATE wakes SET state='pending',firedAt=COALESCE(firedAt,?2) WHERE wakeId=?1 AND state IN ('pending','fired')" <>
+              returning,
+            [wake_id, fired_at]
+          )
 
         if Txn.changes(txn) == 1 do
           source = %{wake | state: "pending", fired_at: fired_at}
           NoticeBatcher.record_policy_in_txn(txn, source)
           if state == "fired", do: schedule_changed_in_txn(txn, :wake_ready)
+
+          case rows do
+            [[item]] ->
+              Tightbeam.Firehose.Publisher.breathing_changed_in_txn(
+                txn,
+                wake.assignment_id,
+                item,
+                wake.session_key
+              )
+
+            [] ->
+              :ok
+          end
 
           {:ok, source}
         else
@@ -1693,12 +1714,8 @@ defmodule Tightbeam.Wakes do
           wake
       end
 
-    capture_item? =
-      input[:firehose_capture_item] == true and is_binary(wake.assignment_id) and
-        is_nil(wake.work_item_id)
-
     returning =
-      if capture_item?,
+      if is_binary(wake.assignment_id) and not Map.has_key?(input, :known_assignment_item),
         do: " RETURNING (SELECT a.workItemId FROM assignments a WHERE a.id=?18)",
         else: ""
 
@@ -1850,10 +1867,22 @@ defmodule Tightbeam.Wakes do
 
     schedule_changed_in_txn(txn, {:schedule_changed, wake.due_at})
 
-    case rows do
-      [[item]] when capture_item? -> Map.put(wake, :firehose_assignment_item, item)
-      _ -> wake
-    end
+    assignment_item =
+      case rows do
+        [[item]] -> item
+        [] -> input[:known_assignment_item]
+      end
+
+    Tightbeam.Firehose.Publisher.breathing_changed_in_txn(
+      txn,
+      wake.assignment_id,
+      assignment_item,
+      wake.session_key
+    )
+
+    if input[:firehose_capture_item] == true and is_binary(assignment_item),
+      do: Map.put(wake, :firehose_assignment_item, assignment_item),
+      else: wake
   end
 
   @doc false
@@ -1942,6 +1971,8 @@ defmodule Tightbeam.Wakes do
             replacement_assignment_id: input[:replacement_assignment_id],
             owner_user_id: obligation.owner_user_id,
             obligation_ref: obligation.id,
+            known_assignment_item: obligation.work_item_id,
+            firehose_capture_item: input[:firehose_capture_item],
             wait_mode: "after-turn",
             wait_reason: input[:wait_reason],
             originating_turn_seq: turn_seq,
@@ -1960,9 +1991,7 @@ defmodule Tightbeam.Wakes do
             }
           })
 
-        txn
-        |> admit_continuation_in_txn(wake)
-        |> capture_wait_item(input, obligation)
+        admit_continuation_in_txn(txn, wake)
     end
   end
 
@@ -1993,6 +2022,8 @@ defmodule Tightbeam.Wakes do
           replacement_assignment_id: input[:replacement_assignment_id],
           owner_user_id: obligation.owner_user_id,
           obligation_ref: obligation.id,
+          known_assignment_item: obligation.work_item_id,
+          firehose_capture_item: input[:firehose_capture_item],
           wait_mode: "dependency",
           wait_reason: input[:wait_reason],
           predicate: evaluation.canonical,
@@ -2005,16 +2036,9 @@ defmodule Tightbeam.Wakes do
 
       wake = recognize_from_snapshot_in_txn(txn, wake, evaluation, resolver, nil)
 
-      txn
-      |> admit_continuation_in_txn(wake)
-      |> capture_wait_item(input, obligation)
+      admit_continuation_in_txn(txn, wake)
     end
   end
-
-  defp capture_wait_item(wake, %{firehose_capture_item: true}, obligation),
-    do: Map.put(wake, :firehose_assignment_item, obligation.work_item_id)
-
-  defp capture_wait_item(wake, _input, _obligation), do: wake
 
   defp admit_continuation_in_txn(txn, wake) do
     Txn.q(
@@ -3855,7 +3879,7 @@ defmodule Tightbeam.Wakes do
             retry_wake_id
           )
 
-          publish_change_in_txn(txn, "wake.scheduled", retry_wake_id)
+          publish_change_in_txn(txn, "wake.scheduled", retry_wake_id, invalidate_breathing: true)
           schedule_changed_in_txn(txn, {:schedule_changed, due_at})
         else
           insert_retry_wake_in_txn(txn, wake, turn.prompt, retry_wake_id, due_at, observed_at)
@@ -4030,7 +4054,7 @@ defmodule Tightbeam.Wakes do
 
     Tightbeam.QueuedMessageSuppression.copy_prod_request_in_txn(txn, wake.wake_id, retry_wake_id)
 
-    publish_change_in_txn(txn, "wake.scheduled", retry_wake_id)
+    publish_change_in_txn(txn, "wake.scheduled", retry_wake_id, invalidate_breathing: true)
     schedule_changed_in_txn(txn, {:schedule_changed, due_at})
   end
 
@@ -4397,6 +4421,8 @@ defmodule Tightbeam.Wakes do
     :ok
   end
 
+  @assignment_item_column ", (SELECT a.workItemId FROM assignments a WHERE a.id=wakes.assignmentId)"
+
   @doc false
   @spec retarget_in_txn(Txn.t(), String.t(), String.t()) :: wake() | :error
   def retarget_in_txn(%Txn{} = txn, wake_id, replacement_target)
@@ -4491,8 +4517,21 @@ defmodule Tightbeam.Wakes do
         Tightbeam.QueuedMessageSuppression.copy_prod_request_in_txn(txn, wake_id, replacement_id)
         copy_wait_reason_in_txn(txn, wake_id, replacement_id)
 
-        [row] = Txn.q(txn, select_wake_sql() <> " WHERE wakeId=?1", [replacement_id])
-        wake = to_wake(row)
+        [row] =
+          Txn.q(txn, select_wake_sql(@assignment_item_column) <> " WHERE wakeId=?1", [
+            replacement_id
+          ])
+
+        {assignment_item, columns} = List.pop_at(row, -1)
+        wake = to_wake(columns)
+
+        Tightbeam.Firehose.Publisher.breathing_changed_in_txn(
+          txn,
+          wake.assignment_id,
+          assignment_item,
+          wake.session_key
+        )
+
         schedule_changed_in_txn(txn, {:schedule_changed, wake.due_at})
         wake
       else
@@ -8108,11 +8147,8 @@ defmodule Tightbeam.Wakes do
   end
 
   @doc false
-  def publish_change_in_txn(%Txn{} = txn, class, wake_id) do
-    columns =
-      delivery_projection_columns() <>
-        ", CASE WHEN wakes.work_item_id IS NULL AND wakes.assignmentId IS NOT NULL THEN" <>
-        " (SELECT a.workItemId FROM assignments a WHERE a.id=wakes.assignmentId) END"
+  def publish_change_in_txn(%Txn{} = txn, class, wake_id, opts \\ []) do
+    columns = delivery_projection_columns() <> @assignment_item_column
 
     case Txn.q(txn, select_wake_sql(columns) <> " WHERE wakeId=?1", [wake_id]) do
       [] ->
@@ -8132,7 +8168,18 @@ defmodule Tightbeam.Wakes do
             "workItemId" => wake.work_item_id || assignment_item
           }
         )
+
+        if Keyword.get(opts, :invalidate_breathing, class != "wake.scheduled") do
+          Tightbeam.Firehose.Publisher.breathing_changed_in_txn(
+            txn,
+            wake.assignment_id,
+            assignment_item,
+            wake.session_key
+          )
+        end
     end
+
+    :ok
   end
 
   defp lifecycle_for_fire(txn, wake, cause, match, :skipped) do

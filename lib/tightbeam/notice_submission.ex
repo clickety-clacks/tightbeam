@@ -305,7 +305,11 @@ defmodule Tightbeam.NoticeSubmission do
         NoticeAuthority.resolve!(txn, successor_id)
         :ok = Assignments.assert_retry_decision_in_txn!(txn, successor_id)
         :ok = Tightbeam.Productions.Bubble.assert_retry_disposer_in_txn!(txn, successor_id)
-        Wakes.publish_change_in_txn(txn, "wake.scheduled", successor_id)
+
+        Wakes.publish_change_in_txn(txn, "wake.scheduled", successor_id,
+          invalidate_breathing: true
+        )
+
         Wakes.schedule_changed_in_txn(txn, {:schedule_changed, due_at})
 
         EventLog.lifecycle_in_txn(

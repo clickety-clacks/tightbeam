@@ -3531,6 +3531,50 @@ defmodule Tightbeam.Wire.RouterTest do
     end
   end
 
+  test "Chat assignment breathing request accepts the exact camelCase dispatch target", ctx do
+    holder = create_session(ctx.db, "breathing-dialog-holder", "flynn")
+
+    assert {:ok, _} =
+             DB.query(
+               ctx.db,
+               "INSERT INTO assignments(id,subject,holderKey,openedByUser,openedAt) VALUES ('asg_dialog','Dialog',?1,'flynn',1)",
+               [holder.session_key]
+             )
+
+    ctx = %{ctx | opts: Keyword.put(ctx.opts, :handlers, observed_real_handlers(ctx))}
+
+    body = %{
+      verb: "breathing",
+      asUser: "flynn",
+      params: %{targetKind: "assignment", targetId: "asg_dialog"}
+    }
+
+    response = dispatch_cli(ctx, "tbc_test", body)
+    assert response.status == 200
+
+    assert %{"result" => %{"schema" => "breathing-v1", "reason" => "no_current_path"}} =
+             JSON.decode!(response.resp_body)
+
+    assert {:ok, seq} =
+             Tightbeam.Ledger.enqueue(ctx.db, %{
+               session_key: holder.session_key,
+               message_id: "dialog-linked-turn",
+               origin: "user:flynn",
+               prompt: "Synthetic linked turn",
+               assignment_id: "asg_dialog"
+             })
+
+    turn =
+      conn(:get, "/api/turns/#{seq}")
+      |> put_req_header("authorization", "Bearer #{ctx.device.token}")
+      |> Router.call(Router.init(ctx.opts))
+
+    assert turn.status == 200
+
+    assert %{"item" => %{"seq" => ^seq, "assignmentId" => "asg_dialog", "jobRef" => nil}} =
+             JSON.decode!(turn.resp_body)
+  end
+
   test "session and org credentials reserve process:tightbeam while other process origins attribute",
        ctx do
     target = create_session(ctx.db, "reserved-origin-target", "flynn")

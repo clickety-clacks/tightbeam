@@ -61,9 +61,7 @@ defmodule Tightbeam.StateResources do
   @turn_select @turn_columns <> @turn_from
   @firehose_turn_select @turn_columns <>
                           """
-                          , CASE WHEN t.jobRef IS NULL AND t.assignmentId IS NOT NULL THEN
-                            (SELECT a.workItemId FROM assignments a WHERE a.id=t.assignmentId)
-                          END
+                          , (SELECT a.workItemId FROM assignments a WHERE a.id=t.assignmentId)
                           """ <> @turn_from
 
   @assignment_select """

@@ -320,6 +320,7 @@ defmodule Tightbeam.Firehose.Publisher do
     case StateResources.query_firehose_turn_in_txn(txn, seq) do
       {turn, assignment_item} ->
         committed_in_txn(txn, class, turn, turn_refs(turn, assignment_item))
+        breathing_changed_in_txn(txn, turn.assignment_id, assignment_item, turn.session_key)
 
       nil ->
         :ok
@@ -334,6 +335,18 @@ defmodule Tightbeam.Firehose.Publisher do
       "workItemId" => turn.job_ref || assignment_item
     }
   end
+
+  @doc "Invalidate an assignment's derived breathing state after the source transaction commits."
+  def breathing_changed_in_txn(txn, assignment_id, work_item_id, session_key)
+      when is_binary(assignment_id) and is_binary(work_item_id) and is_binary(session_key) do
+    lifecycle_in_txn(txn, "breathing.changed", %{}, %{
+      "assignmentId" => assignment_id,
+      "workItemId" => work_item_id,
+      "sessionKey" => session_key
+    })
+  end
+
+  def breathing_changed_in_txn(_txn, _assignment_id, _work_item_id, _session_key), do: :ok
 
   @spec lifecycle(String.t(), map(), map()) :: :ok
   def lifecycle(class, payload, refs \\ %{}) do
