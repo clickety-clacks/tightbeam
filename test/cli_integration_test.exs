@@ -3717,6 +3717,48 @@ defmodule Tightbeam.CliIntegrationTest do
     end
   end
 
+  test "packaged decision catch-up prints unwrapped pages and round-trips nextCursor", ctx do
+    file = fn key, at ->
+      assert {:ok, request} =
+               DB.transaction(ctx.db, fn txn ->
+                 Escalation.file_coordinator_hold_in_txn(
+                   txn,
+                   "carla",
+                   key,
+                   "Retain the hold?",
+                   ["Keep", "Release"],
+                   at
+                 )
+               end)
+
+      request.id
+    end
+
+    first = file.("first", 100)
+    last = file.("next", 200)
+    args = ["decision-requests-catchup", "--as-user", "carla", "--limit", "1"]
+
+    run = fn extra ->
+      System.cmd(ctx.binary, args ++ extra,
+        cd: ctx.outside,
+        env: [
+          {"TIGHTBEAM_URL", "http://127.0.0.1:#{ctx.port}"},
+          {"TIGHTBEAM_TOKEN", "tbc_cli_integration"}
+        ]
+      )
+    end
+
+    assert {bytes, 0} = run.([])
+
+    assert %{
+             "decisionRequests" => [%{"id" => ^first, "sourceVersion" => 1}],
+             "nextCursor" => %{"raisedAt" => 100, "requestId" => ^first} = cursor
+           } = JSON.decode!(bytes)
+
+    assert {bytes, 0} = run.(["--cursor", JSON.encode!(cursor)])
+    assert %{"decisionRequests" => [%{"id" => ^last}], "nextCursor" => nil} = JSON.decode!(bytes)
+  end
+
   test "real gateway dispatch preserves ruled list and exact response equality",
        ctx do
     request =

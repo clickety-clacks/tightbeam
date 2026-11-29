@@ -125,6 +125,7 @@ impl CommandContext {
             OperatorRule { .. } => ("cli.operator_rule", DispatchPath),
             OperatorWithdraw { .. } => ("cli.operator_withdraw", DispatchPath),
             DecisionRequests { .. } => ("cli.decision_requests", DispatchPath),
+            DecisionRequestsCatchup { .. } => ("cli.decision_requests_catchup", DispatchPath),
             DecisionRequest { .. } => ("cli.decision_request", DispatchPath),
             AssignmentStopTurn { .. } => ("cli.assignment_stop_turn", DispatchPath),
             CancelTurn { .. } => ("cli.cancel_turn", DispatchPath),
@@ -388,6 +389,7 @@ fn dispatch_effect(command: &Command) -> EffectContract {
         | FactProducers { .. }
         | List { .. }
         | DecisionRequests { .. }
+        | DecisionRequestsCatchup { .. }
         | DecisionRequest { .. }
         | WorkItemGet { .. }
         | WorkItemTrace { .. }
