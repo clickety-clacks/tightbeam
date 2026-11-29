@@ -774,7 +774,9 @@ defmodule Tightbeam.Rules do
   @spec decide(GenServer.server(), map()) :: {term(), [term()], [String.t()]}
   def decide(db, call) do
     rules = effective_snapshot().rules
-    verb = Map.fetch!(call, :verb)
+    # Inline metadata also has a separate write admission. Its narrowed
+    # values belong to memento-set rules, not the already-checked host verb.
+    verb = Map.get(call, :memento_rule_verb) || Map.fetch!(call, :verb)
     edge = edge(call)
 
     case unavailable_source(db, call, verb) do

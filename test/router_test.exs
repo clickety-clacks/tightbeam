@@ -12,6 +12,7 @@ defmodule Tightbeam.Wire.RouterTest do
     DB,
     Devices,
     Dispatch,
+    EventLog,
     Gateway,
     HarnessHealth,
     Org,
@@ -22,6 +23,7 @@ defmodule Tightbeam.Wire.RouterTest do
     WorkState
   }
 
+  alias Tightbeam.Firehose.Hub
   alias Tightbeam.Wire.Router
   alias Tightbeam.TestSupport.DBFailureReportingFixture
 
@@ -1362,6 +1364,185 @@ defmodule Tightbeam.Wire.RouterTest do
 
     assert {:ok, [["open", nil]]} =
              DB.query(ctx.db, "SELECT state,outcome FROM assignments WHERE id=?1", [assignment.id])
+  end
+
+  test "an inline memento escalation rolls back completion and requests a ruling", ctx do
+    owner = ctx.device.user_id
+    {ctx, holder} = memento_ruling_fixture(ctx)
+
+    assigned =
+      dispatch_cli(ctx, "tbc_test", %{
+        verb: "assign",
+        asUser: owner,
+        sessionKey: holder.session_key,
+        params: %{subject: "Record evidence"}
+      })
+
+    assert assigned.status == 200, assigned.resp_body
+    id = JSON.decode!(assigned.resp_body)["result"]["id"]
+
+    completion = %{
+      verb: "attest",
+      params: %{
+        assignmentId: id,
+        kind: "completion",
+        note: "Evidence recorded",
+        mementos: [
+          %{name: "example/receipt", value: "first"},
+          %{name: "example/guarded", value: "second"}
+        ]
+      }
+    }
+
+    pending = dispatch_cli(ctx, holder.cli_token, completion)
+    assert pending.status == 202, pending.resp_body
+
+    assert %{"decisionPending" => %{"code" => "decision_pending", "decisionRequestId" => request}} =
+             JSON.decode!(pending.resp_body)
+
+    assert {:ok, [["open", ^id]]} =
+             DB.query(
+               ctx.db,
+               "SELECT status,assignmentId FROM decision_requests WHERE id=?1 AND statuteName=?2",
+               [request, "guarded-memento-needs-a-ruling"]
+             )
+
+    assert {:ok, [["open"]]} = DB.query(ctx.db, "SELECT state FROM assignments WHERE id=?1", [id])
+    assert {:ok, []} = DB.query(ctx.db, "SELECT id FROM attests WHERE assignmentId=?1", [id])
+    assert {:ok, []} = DB.query(ctx.db, "SELECT id FROM memento_history")
+
+    retry = dispatch_cli(ctx, holder.cli_token, completion)
+    assert retry.status == 202
+    assert JSON.decode!(retry.resp_body) == JSON.decode!(pending.resp_body)
+
+    ruling =
+      dispatch_cli(ctx, "tbc_test", %{
+        verb: "rule",
+        asUser: owner,
+        params: %{request: request, decision: "allow"}
+      })
+
+    assert ruling.status == 200, ruling.resp_body
+
+    start_supervised!({Hub, name: Hub})
+
+    :ok =
+      Hub.register(Hub, self(), %{mode: :filtered, db: ctx.db, user_id: owner, is_admin: true})
+
+    :ok =
+      Hub.subscribe(Hub, self(), "memento-consumption", %{
+        "classes" => ["decision_request.consumed"]
+      })
+
+    :ok =
+      DB.execute(ctx.db, """
+      CREATE TRIGGER refuse_fixture_memento BEFORE INSERT ON memento_history
+      WHEN NEW.name = 'example/guarded'
+      BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END
+      """)
+
+    failed = dispatch_cli(ctx, holder.cli_token, completion)
+    assert failed.status == 500, failed.resp_body
+
+    assert {:ok, [["ruled"]]} =
+             DB.query(ctx.db, "SELECT status FROM decision_requests WHERE id=?1", [request])
+
+    assert {:ok, [["open"]]} = DB.query(ctx.db, "SELECT state FROM assignments WHERE id=?1", [id])
+    assert {:ok, []} = DB.query(ctx.db, "SELECT id FROM attests WHERE assignmentId=?1", [id])
+    assert {:ok, []} = DB.query(ctx.db, "SELECT id FROM memento_history")
+    refute_receive {:firehose_notice, _}
+    refute Enum.any?(Wakes.list_pending(ctx.db), &(&1.prompt == "Memento approval consumed"))
+
+    :ok = DB.execute(ctx.db, "DROP TRIGGER refuse_fixture_memento")
+
+    completed = dispatch_cli(ctx, holder.cli_token, completion)
+    assert completed.status == 200, completed.resp_body
+    attest = JSON.decode!(completed.resp_body)["result"]["attest"]["id"]
+
+    assert {:ok, [["closed"]]} =
+             DB.query(ctx.db, "SELECT state FROM assignments WHERE id=?1", [id])
+
+    assert Tightbeam.Mementos.current(ctx.db, "attest", attest) == %{
+             "example/receipt" => ["first"],
+             "example/guarded" => ["second"]
+           }
+
+    assert_receive {:firehose_notice, consumed}
+    assert consumed["class"] == "decision_request.consumed"
+    assert consumed["refs"] == %{"decisionRequestId" => request}
+    assert consumed["payload"]["status"] == "consumed"
+    Hub.delivered(Hub, self())
+    refute_receive {:firehose_notice, _}
+
+    assert [notice] =
+             Enum.filter(Wakes.list_pending(ctx.db), &(&1.prompt == "Memento approval consumed"))
+
+    assert [event] =
+             Enum.filter(EventLog.lifecycle_events(ctx.db), fn event ->
+               event.kind == "rule_notice" and event.subject == notice.wake_id
+             end)
+
+    assert %{
+             "edge" => "row-commit",
+             "cause" => %{
+               "domain" => "decision_request",
+               "row_id" => ^request,
+               "field" => %{"name" => "status", "old" => "ruled", "new" => "consumed"}
+             }
+           } = JSON.decode!(event.detail)
+  end
+
+  test "standalone memento-set uses one ruling and stores the approved value", ctx do
+    owner = ctx.device.user_id
+    {ctx, holder} = memento_ruling_fixture(ctx)
+
+    created =
+      dispatch_cli(ctx, "tbc_test", %{
+        verb: "work-item-create",
+        asUser: owner,
+        params: %{title: "Record metadata"}
+      })
+
+    assert created.status == 200, created.resp_body
+    record = "work_item:" <> JSON.decode!(created.resp_body)["result"]["id"]
+
+    write = %{
+      verb: "memento-set",
+      params: %{record: record, name: "example/guarded", values: ["approved"]}
+    }
+
+    pending = dispatch_cli(ctx, holder.cli_token, write)
+    assert pending.status == 202, pending.resp_body
+
+    assert %{"decisionPending" => %{"decisionRequestId" => request}} =
+             JSON.decode!(pending.resp_body)
+
+    retry = dispatch_cli(ctx, holder.cli_token, write)
+    assert retry.status == 202
+    assert JSON.decode!(retry.resp_body) == JSON.decode!(pending.resp_body)
+    assert {:ok, []} = DB.query(ctx.db, "SELECT id FROM memento_history")
+
+    ruling =
+      dispatch_cli(ctx, "tbc_test", %{
+        verb: "rule",
+        asUser: owner,
+        params: %{request: request, decision: "allow"}
+      })
+
+    assert ruling.status == 200, ruling.resp_body
+
+    completed = dispatch_cli(ctx, holder.cli_token, write)
+    assert completed.status == 200, completed.resp_body
+    read = dispatch_cli(ctx, holder.cli_token, %{verb: "mementos", params: %{record: record}})
+    assert read.status == 200, read.resp_body
+    assert JSON.decode!(completed.resp_body) == JSON.decode!(read.resp_body)
+
+    assert JSON.decode!(read.resp_body) == %{
+             "result" => %{"record" => record, "mementos" => %{"example/guarded" => ["approved"]}}
+           }
+
+    assert {:ok, [[^request, "consumed"]]} =
+             DB.query(ctx.db, "SELECT id,status FROM decision_requests WHERE kind='statute'")
   end
 
   # The seam gh#11 named: operator-ask/-rule/-withdraw had a working Escalation
@@ -5062,6 +5243,58 @@ defmodule Tightbeam.Wire.RouterTest do
          handler.(call)
        end}
     end)
+  end
+
+  defp memento_ruling_fixture(ctx) do
+    holder = create_session(ctx.db, "memento-rule-holder", ctx.device.user_id)
+
+    handlers =
+      Gateway.handlers(%{db: ctx.db, base_dir: ctx.base_dir, wake_scheduler: ctx.scheduler})
+
+    manifest = Path.join([ctx.base_dir, "identity", "kungfu", "example", "manifest.toml"])
+    rules = Path.join([ctx.base_dir, "identity", "rules", "memento.toml"])
+    File.mkdir_p!(Path.dirname(manifest))
+    File.mkdir_p!(Path.dirname(rules))
+
+    File.write!(manifest, """
+    [[mementos]]
+    name = "receipt"
+    records = ["attest"]
+
+    [[mementos]]
+    name = "guarded"
+    records = ["attest", "work_item"]
+    """)
+
+    File.write!(rules, """
+    [[rule]]
+    name = "guarded-memento-needs-a-ruling"
+    verb = "memento-set"
+    archetypes = ["*"]
+    effect = "escalate"
+    text = "Should the holder record the guarded value?"
+    deny_when = [
+      { fact = "call.has_memento.example/guarded", op = "eq", value = true },
+      { fact = "call.has_memento.example/receipt", op = "eq", value = false },
+    ]
+
+    [[rule]]
+    name = "observe-memento-consumption"
+    verb = "attest"
+    archetypes = ["*"]
+    edges = ["row-commit"]
+    effect = "notice"
+    text = "Record the consumed authorization"
+    deny_when = [{ fact = "decision_request.status", op = "eq", value = "consumed" }]
+
+    [rule.notice]
+    target_session = "#{holder.session_key}"
+    prompt = "Memento approval consumed"
+    """)
+
+    Tightbeam.Rules.load!(ctx.base_dir, Map.keys(handlers), revision: "test-identity-revision")
+    :ok = Wakes.activate_wait_recognition(ctx.db)
+    {%{ctx | opts: Keyword.put(ctx.opts, :handlers, handlers)}, holder}
   end
 
   defp dispatch_cli(ctx, bearer, body) do

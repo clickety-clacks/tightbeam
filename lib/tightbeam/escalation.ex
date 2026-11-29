@@ -1939,46 +1939,40 @@ defmodule Tightbeam.Escalation do
     {:ok, consumed?} =
       DB.transaction_then(
         db,
-        fn txn ->
-          request = request_in_txn_optional(txn, ruling_id)
-
-          Txn.q(
-            txn,
-            "UPDATE decision_requests SET status = 'consumed', consumedAt = ?2 WHERE id = ?1 AND kind = 'statute' AND status = 'ruled'",
-            [ruling_id, now()]
-          )
-
-          consumed? = Txn.changes(txn) == 1
-
-          if consumed? do
-            consumed = request_in_txn(txn, ruling_id)
-            _consumed = publish_decision_transition_in_txn(txn, request, consumed)
-          end
-
-          transition =
-            if consumed?, do: decision_transition(request, "ruled", "consumed", principal, verb)
-
-          {consumed?, List.wrap(transition)}
-        end,
-        fn txn, {consumed?, transitions} ->
-          Tightbeam.Wakes.row_commit_in_txn(txn, transitions)
+        fn txn -> consume_in_txn(txn, ruling_id, verb, principal) end,
+        fn txn, consumed? ->
+          Tightbeam.Wakes.row_commit_in_txn(txn, DB.take_row_commits(txn))
           consumed?
-        end,
-        fallback: fn {consumed?, _transitions} -> consumed? end
+        end
       )
 
     consumed?
   end
 
   @doc false
-  def consume_in_txn(%Txn{} = txn, ruling_id, _verb, _origin) do
+  def consume_in_txn(%Txn{} = txn, ruling_id, verb, principal) do
+    request = request_in_txn_optional(txn, ruling_id)
+
     Txn.q(
       txn,
       "UPDATE decision_requests SET status='consumed', consumedAt=?2 WHERE id=?1 AND kind='statute' AND status='ruled'",
       [ruling_id, now()]
     )
 
-    Txn.changes(txn) == 1
+    consumed? = Txn.changes(txn) == 1
+
+    if consumed? do
+      consumed = request_in_txn(txn, ruling_id)
+      publish_decision_transition_in_txn(txn, request, consumed)
+
+      # Transaction owners forward this transition through post-commit recognition.
+      DB.record_row_commit(
+        txn,
+        decision_transition(request, "ruled", "consumed", principal, verb)
+      )
+    end
+
+    consumed?
   end
 
   @doc "Rule one open request. `:authorized` is supplied by Gateway's admin axis."
