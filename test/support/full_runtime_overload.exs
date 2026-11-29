@@ -1,6 +1,9 @@
 alias Tightbeam.{Boot, DB, Harness}
 
-[payload, base] = System.argv()
+[payload, base | options] = System.argv()
+recovery_probe? = options == ["record-recovery"]
+store_refusal? = options == ["shared-store-refusal"]
+true = options == [] or recovery_probe? or store_refusal?
 true = Path.expand(payload) == Path.expand(Application.app_dir(:tightbeam))
 arena = Path.expand(base)
 ^arena = System.fetch_env!("TIGHTBEAM_BASE_DIR") |> Path.expand()
@@ -18,6 +21,22 @@ Application.put_env(:tightbeam, :kungfu_bundle_root_dir, Path.expand("fixtures/k
 false = File.exists?(base)
 {:ok, db} = DB.start_link(path: Path.join(base, "state.db"), name: DB, guard_inputs: [])
 :ignore = Boot.start_link(%{base_dir: base})
+recovery = if recovery_probe?, do: Tightbeam.GatewayRecoveryFixture.seed!(db)
+
+epochs_before =
+  if store_refusal? do
+    # Every boot must commit a shared epoch before it can run business recovery.
+    # This disposable trigger refuses only that shared write.
+    :ok =
+      DB.execute(db, """
+      CREATE TRIGGER fixture_unavailable_epoch BEFORE INSERT ON boot_epochs
+      BEGIN SELECT RAISE(ABORT, 'fixture shared epoch write unavailable'); END
+      """)
+
+    {:ok, epochs} = DB.query(db, "SELECT epoch, cleanShutdownAt FROM boot_epochs ORDER BY epoch")
+    epochs
+  end
+
 :ok = GenServer.stop(db)
 {:ok, candidate_law} = Tightbeam.Identity.learn!(base, "agentic-engineering", "test")
 {:ok, _revision} = Tightbeam.Identity.publish_live!(base, candidate_law)
@@ -68,6 +87,28 @@ File.mkdir_p!(Path.join(arena, "work"))
 arena_tmp = Path.join(arena, "tmp")
 File.mkdir_p!(arena_tmp)
 System.put_env("TMPDIR", arena_tmp)
+
+if store_refusal? do
+  Process.flag(:trap_exit, true)
+
+  {:error, {:shutdown, {:failed_to_start_child, Boot, failure}}} =
+    Tightbeam.Application.start(:normal, [])
+
+  true = inspect(failure) =~ "fixture shared epoch write unavailable"
+
+  for name <- [Tightbeam.RuntimeSupervisor, Tightbeam.LaneManager, DB],
+      do: nil = Process.whereis(name)
+
+  false = File.exists?(Path.join(base, "gateway.json"))
+  {:ok, verify} = DB.start_link(path: Path.join(base, "state.db"), name: DB, guard_inputs: [])
+
+  {:ok, ^epochs_before} =
+    DB.query(verify, "SELECT epoch, cleanShutdownAt FROM boot_epochs ORDER BY epoch")
+
+  :ok = GenServer.stop(verify)
+  IO.puts("gateway recovery: supervisor reported shared epoch refusal before runtime admission")
+  System.halt(0)
+end
 
 {:ok, _apps} = Application.ensure_all_started(:tightbeam)
 
@@ -166,6 +207,16 @@ http_ok = fn ->
 end
 
 http_ok.()
+
+if recovery_probe? do
+  Tightbeam.GatewayRecoveryFixture.check!(recovery, key, http_ok)
+  assert Process.whereis(Tightbeam.Supervisor) == root
+  assert children.() == before
+  refute File.exists?(tripwire)
+  :ok = Application.stop(:tightbeam)
+  IO.puts("gateway recovery: guarded boot, peer service and reconciled original turn")
+  System.halt(0)
+end
 
 # Keep the scheduler at its boundary while recording one durable delivery.
 :ok = :sys.suspend(Tightbeam.WakeScheduler)

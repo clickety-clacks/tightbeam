@@ -2,6 +2,8 @@
 
 The tenets in the spec decide all arguments; this file only maps the code.
 
+The [Gateway crash paths](gateway-crash-paths.md) inventory links each recovery boundary to its tests and remaining coverage gaps.
+
 ## Supervision tree (rest_for_one — DB first, dependents restart with it)
 
     Tightbeam.Supervisor (3 restarts / 30s)
