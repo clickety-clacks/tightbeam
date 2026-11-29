@@ -7,6 +7,16 @@ defmodule Tightbeam.RowReactions do
   alias Tightbeam.RowReactions.{Cutover, Notice, Snapshot, Store}
   require Logger
 
+  defmodule CapturedAssignmentStartInvalid do
+    defexception [
+      :assignment_id,
+      :selected_turn_seq,
+      :historical_source_seq,
+      :reason,
+      message: "inconsistent captured assignment start"
+    ]
+  end
+
   def observe_work_item_in_txn(txn, id, operation, source, before, transition \\ nil) do
     Cutover.adopt(txn)
 
@@ -236,7 +246,7 @@ defmodule Tightbeam.RowReactions do
 
   # The occurrence is assignment-wide, including an election with no actions.
   # Check its immutable source rather than rebuilding it from current custody.
-  defp captured_assignment_start?(txn, assignment_id) do
+  defp captured_assignment_start?(txn, assignment_id, selected_turn_seq) do
     assignment = Snapshot.assignment(txn, assignment_id)
     org = assignment_owner!(txn, assignment)
     id = "assignment-start:" <> assignment_id
@@ -289,8 +299,54 @@ defmodule Tightbeam.RowReactions do
                 ]
               ]
 
-        unless valid, do: raise(ArgumentError, "inconsistent captured assignment start")
+        unless valid do
+          raise CapturedAssignmentStartInvalid,
+            assignment_id: assignment_id,
+            selected_turn_seq: selected_turn_seq,
+            historical_source_seq: seq,
+            reason: :captured_start_invariant
+        end
+
         true
+    end
+  end
+
+  # Old turns can mention an assignment without having held it. Reconstruct
+  # holder custody at their start rather than counting every reference. A tied
+  # timestamp cannot prove which side of a transfer a legacy start occurred on;
+  # keep that case non-retrospective instead of manufacturing a new election.
+  defp historical_holder_start(txn, assignment_id, holder, session, started_at) do
+    moves =
+      Txn.q(
+        txn,
+        """
+        SELECT e.ts,json_extract(e.detail,'$.fromSessionKey'),
+               json_extract(e.detail,'$.toSessionKey'),
+               json_extract(b.value,'$.holderKey'),json_extract(a.value,'$.holderKey')
+        FROM lifecycle_events e,
+             json_each(e.detail,'$.before.assignments') b,
+             json_each(e.detail,'$.after.assignments') a
+        WHERE e.kind='session_custody_transferred' AND e.ts>=?1
+          AND json_extract(b.value,'$.id')=?2 AND json_extract(a.value,'$.id')=?2
+          AND json_extract(b.value,'$.holderKey')!=json_extract(a.value,'$.holderKey')
+        ORDER BY e.id DESC
+        """,
+        [started_at, assignment_id]
+      )
+
+    historical =
+      Enum.reduce_while(moves, holder, fn
+        [at, from, to, from, to], current when at > started_at and to == current ->
+          {:cont, from}
+
+        _, _ ->
+          {:halt, :unknown}
+      end)
+
+    cond do
+      historical == :unknown -> :unknown
+      historical == session -> :eligible
+      true -> :ineligible
     end
   end
 
@@ -334,28 +390,33 @@ defmodule Tightbeam.RowReactions do
              (is_nil(wake_id) or
                 (wake_assignment_id == assignment_id and wake_session == session and
                    wake_seq == seq)) ->
-        captured = captured_assignment_start?(txn, assignment_id)
+        captured = captured_assignment_start?(txn, assignment_id, seq)
 
-        [[started_count]] =
-          Txn.q(
-            txn,
-            """
-            -- Keep this assignment-scoped probe on the assignment index. Without
-            -- the pin SQLite may choose turns_session and scan the holder's full
-            -- turn history for every assignment-bound start.
-            SELECT COUNT(*) FROM turns t INDEXED BY turns_assignment_id
-            LEFT JOIN wakes w ON w.wakeId=t.wakeId
-            JOIN assignments a ON a.id=t.assignmentId
-            WHERE t.assignmentId=?1 AND t.startedAt IS NOT NULL
-              AND (t.startedAt<?2 OR (t.startedAt=?2 AND t.seq<=?3))
-              AND (t.wakeId IS NULL OR
-                   (w.assignmentId=t.assignmentId AND w.sessionKey=t.sessionKey
-                    AND w.deliveredTurnSeq=t.seq))
-            """,
-            [assignment_id, started_at, seq]
-          )
+        prior_start? =
+          if captured do
+            true
+          else
+            Txn.q(
+              txn,
+              """
+              SELECT t.sessionKey,t.startedAt
+              FROM turns t INDEXED BY turns_assignment_id
+              LEFT JOIN wakes w ON w.wakeId=t.wakeId
+              WHERE t.assignmentId=?1 AND t.startedAt IS NOT NULL AND t.seq!=?3
+                AND (t.startedAt<?2 OR (t.startedAt=?2 AND t.seq<?3))
+                AND (t.wakeId IS NULL OR
+                     (w.assignmentId=t.assignmentId AND w.sessionKey=t.sessionKey
+                      AND w.deliveredTurnSeq=t.seq))
+              """,
+              [assignment_id, started_at, seq]
+            )
+            |> Enum.any?(fn [prior_session, prior_at] ->
+              historical_holder_start(txn, assignment_id, holder, prior_session, prior_at) !=
+                :ineligible
+            end)
+          end
 
-        if started_count == 1 and not captured do
+        if not prior_start? do
           assignment = Snapshot.assignment(txn, assignment_id)
 
           turn = %{

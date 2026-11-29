@@ -4719,7 +4719,7 @@ defmodule Tightbeam.Escalation do
         Txn.q(
           txn,
           """
-          SELECT json_extract(e.detail,'$.fromSessionKey'),
+          SELECT e.ts,json_extract(e.detail,'$.fromSessionKey'),
                  json_extract(e.detail,'$.toSessionKey'),
                  COALESCE(json_extract(b.value,'$.currentRaiserSessionKey'),json_extract(b.value,'$.raiserSessionKey')),
                  COALESCE(json_extract(a.value,'$.currentRaiserSessionKey'),json_extract(a.value,'$.raiserSessionKey'))
@@ -4739,10 +4739,8 @@ defmodule Tightbeam.Escalation do
 
       moves != [] and
         Enum.reduce_while(moves, request.current_raiser_session_key, fn
-          _, ^recipient ->
-            {:halt, recipient}
-
-          [from, to, from, to], current when to == current and is_binary(from) ->
+          [at, from, to, from, to], current
+          when at > delivered_at and to == current and is_binary(from) ->
             {:cont, from}
 
           _, _ ->

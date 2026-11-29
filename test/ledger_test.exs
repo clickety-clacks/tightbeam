@@ -157,6 +157,45 @@ defmodule Tightbeam.LedgerTest do
              DB.query(db, "SELECT status,error FROM turns WHERE seq=?1", [seq])
   end
 
+  for mode <- [:captured_start, :captured_wrong_assignment, :captured_wrong_seq] do
+    test "captured start bridge requires selected claim attribution: #{mode}", %{db: db} do
+      :ok =
+        DB.execute(db, """
+        INSERT INTO assignments
+          (id,subject,holderKey,openedBySession,openedAt,state,holderHarness,holderProvider)
+        VALUES ('asg_capture','capture','k1','k1',1,'open','claude','anthropic')
+        """)
+
+      {:ok, seq} =
+        Ledger.enqueue(db, %{
+          session_key: "k1",
+          message_id: "capture",
+          origin: "process:fixture",
+          prompt: "capture",
+          assignment_id: "asg_capture"
+        })
+
+      proxy =
+        start_supervised!(
+          {Tightbeam.ClaimRefusalDB, db: db, session_key: "k1", mode: unquote(mode)}
+        )
+
+      if unquote(mode) == :captured_start do
+        assert {:claim_refused, %{seq: ^seq}} = Ledger.claim_next(proxy, "k1", "lane")
+        assert %{seq: ^seq} = Ledger.claim_hold(db, "k1")
+      else
+        assert {:error, error} = Ledger.claim_next(proxy, "k1", "lane")
+
+        assert %Tightbeam.RowReactions.CapturedAssignmentStartInvalid{} =
+                 Tightbeam.ErrorDiagnostic.classified(error)
+
+        assert is_nil(Ledger.claim_hold(db, "k1"))
+      end
+
+      assert {:ok, [["queued"]]} = DB.query(db, "SELECT status FROM turns WHERE seq=?1", [seq])
+    end
+  end
+
   # wi_0b608f33: a lane asks for the next turn every time a turn ends, in the
   # database writer. Finding it, or finding there is none, must go through the
   # pending-turns index, not walk every turn the session ever had: on a large

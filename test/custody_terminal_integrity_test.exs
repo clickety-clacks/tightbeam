@@ -120,6 +120,9 @@ defmodule Tightbeam.CustodyTerminalIntegrityTest do
         }
       }
 
+      # Keep the positive delivery/transfer boundaries distinct; ties are tested below.
+      Process.sleep(2)
+
       assert %{"eventId" => event} =
                Gateway.handlers(%{db: db})["session-custody-transfer"].(call)
 
@@ -155,7 +158,9 @@ defmodule Tightbeam.CustodyTerminalIntegrityTest do
       final = session(db, "final-custodian", "flynn").session_key
       next_principal = if @caller_kind == :user, do: {:user, "flynn"}, else: {:session, dest}
 
-      assert %{"eventId" => _} =
+      Process.sleep(2)
+
+      assert %{"eventId" => second_event} =
                Gateway.handlers(%{db: db})["session-custody-transfer"].(%{
                  principal: next_principal,
                  params: %{
@@ -167,6 +172,70 @@ defmodule Tightbeam.CustodyTerminalIntegrityTest do
 
       assert %{status: "ruled"} = operator_request(ctx, id)
       assert {:ok, [["fired", ^recipient, 0, "condition"]]} = DB.query(db, query, [id])
+
+      if expected == "fired" do
+        # An intermediate custodian was not the recipient at delivery. Even a
+        # turn at that session cannot replace the complete post-delivery chain.
+        assert {:ok, [[wake_id, delivered_seq]]} =
+                 DB.query(
+                   db,
+                   "SELECT wakeId,deliveredTurnSeq FROM wakes WHERE conditionKind='escalation-ruled' AND conditionScope=?1",
+                   [id]
+                 )
+
+        assert {:ok, _} =
+                 DB.query(db, "UPDATE wakes SET sessionKey=?2 WHERE wakeId=?1", [wake_id, dest])
+
+        assert {:ok, _} =
+                 DB.query(db, "UPDATE turns SET sessionKey=?2 WHERE seq=?1", [delivered_seq, dest])
+
+        assert %{code: "decision_request_integrity_invalid"} = operator_request(ctx, id)
+
+        assert {:ok, _} =
+                 DB.query(db, "UPDATE wakes SET sessionKey=?2 WHERE wakeId=?1", [wake_id, source])
+
+        assert {:ok, _} =
+                 DB.query(db, "UPDATE turns SET sessionKey=?2 WHERE seq=?1", [
+                   delivered_seq,
+                   source
+                 ])
+
+        assert %{status: "ruled"} = operator_request(ctx, id)
+      end
+
+      # No durable relative order is available for a delivery/transfer timestamp
+      # tie. Refuse it rather than admitting an intermediate historical recipient.
+      assert {:ok, [[delivered_at]]} =
+               DB.query(
+                 db,
+                 "SELECT t.createdAt FROM wakes w JOIN turns t ON t.seq=w.deliveredTurnSeq WHERE w.conditionKind='escalation-ruled' AND w.conditionScope=?1",
+                 [id]
+               )
+
+      assert {:ok, [[move_at]]} =
+               DB.query(
+                 db,
+                 "SELECT ts FROM lifecycle_events WHERE kind='session_custody_transferred' AND subject=?1",
+                 [second_event]
+               )
+
+      assert {:ok, _} =
+               DB.query(
+                 db,
+                 "UPDATE lifecycle_events SET ts=?2 WHERE kind='session_custody_transferred' AND subject=?1",
+                 [second_event, delivered_at]
+               )
+
+      assert %{code: "decision_request_integrity_invalid"} = operator_request(ctx, id)
+
+      assert {:ok, _} =
+               DB.query(
+                 db,
+                 "UPDATE lifecycle_events SET ts=?2 WHERE kind='session_custody_transferred' AND subject=?1",
+                 [second_event, move_at]
+               )
+
+      assert %{status: "ruled"} = operator_request(ctx, id)
 
       unrelated = session(db, "unrelated", "flynn").session_key
 

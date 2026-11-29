@@ -490,6 +490,44 @@ defmodule Tightbeam.SessionCustodyTransferTest do
     end
   end
 
+  for carried <- [false, true] do
+    @reference_carried carried
+    @tag start_law: true
+    test "a prior nonholder reference does not consume first start wake=#{carried}", ctx do
+      reference =
+        claim_assignment_turn(ctx.db, "holder", "nonholder-reference", @reference_carried)
+
+      assert :ok =
+               Ledger.finish(ctx.db, reference.seq, "delivered", nil,
+                 owner_lease: reference.owner_lease
+               )
+
+      assert rows(
+               ctx.db,
+               "SELECT eventId FROM row_reaction_events WHERE eventId='assignment-start:asg_held'"
+             ) == []
+
+      first = claim_assignment_turn(ctx.db, "old", "genuine-holder-start")
+
+      assert [[encoded]] =
+               rows(
+                 ctx.db,
+                 "SELECT event FROM row_reaction_events WHERE eventId='assignment-start:asg_held'"
+               )
+
+      assert get_in(JSON.decode!(encoded), ["source", "id"]) == first.seq
+
+      assert [[1]] =
+               rows(
+                 ctx.db,
+                 "SELECT COUNT(*) FROM row_reaction_actions WHERE eventId='assignment-start:asg_held'"
+               )
+
+      assert :ok =
+               Ledger.finish(ctx.db, first.seq, "delivered", nil, owner_lease: first.owner_lease)
+    end
+  end
+
   @tag start_law: true
   test "delivered first-start notice is not re-elected for a successor", ctx do
     start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
@@ -604,7 +642,10 @@ defmodule Tightbeam.SessionCustodyTransferTest do
         "SELECT event FROM row_reaction_events WHERE eventId='assignment-start:asg_held'"
       )
 
-    assert {:error, %ArgumentError{message: "inconsistent captured assignment start"}} =
+    assert {:error,
+            %Tightbeam.RowReactions.CapturedAssignmentStartInvalid{
+              message: "inconsistent captured assignment start"
+            }} =
              DB.transaction(ctx.db, &Tightbeam.RowReactions.turn_started_in_txn(&1, first.seq))
 
     assert rows(
