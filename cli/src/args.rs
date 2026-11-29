@@ -7797,6 +7797,7 @@ mod tests {
                 "session-po-set",
                 "settle-turn",
                 "repair-assignment",
+                "resume-claim",
                 "assignment-commitref-correct",
                 "assignment-stop-turn",
                 "cancel-turn",
