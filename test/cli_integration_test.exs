@@ -3560,6 +3560,30 @@ defmodule Tightbeam.CliIntegrationTest do
                [System.system_time(:millisecond), request.id]
              )
 
+    readable =
+      Escalation.operator_ask(ctx.db, %{
+        origin: "agent:cli-holder",
+        principal: {:session, ctx.session.session_key},
+        params:
+          Tightbeam.TestSupport.OperatorAskFixture.link(ctx.db, ctx.session.session_key, %{
+            question: "readable neighbor?"
+          })
+      })
+
+    readable_id = readable.id
+
+    {partial_bytes, 0} =
+      System.cmd(ctx.binary, ["decision-requests", "--status", "all"],
+        cd: ctx.workdir,
+        stderr_to_stdout: true
+      )
+
+    assert %{
+             "decisionRequests" => [%{"id" => ^readable_id}],
+             "partial" => true,
+             "omissions" => [%{"requestId" => ^request_id, "fields" => ["rulingLifecycleEvent"]}]
+           } = JSON.decode!(partial_bytes)
+
     {refusal, exit_status} =
       System.cmd(ctx.binary, ["decision-request", "--request", request.id],
         cd: ctx.workdir,

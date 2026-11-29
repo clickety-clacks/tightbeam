@@ -1939,39 +1939,18 @@ defmodule Tightbeam.Escalation do
     {:ok, consumed?} =
       DB.transaction_then(
         db,
-        fn txn ->
-          request = request_in_txn_optional(txn, ruling_id)
-
-          Txn.q(
-            txn,
-            "UPDATE decision_requests SET status = 'consumed', consumedAt = ?2 WHERE id = ?1 AND kind = 'statute' AND status = 'ruled'",
-            [ruling_id, now()]
-          )
-
-          consumed? = Txn.changes(txn) == 1
-
-          if consumed? do
-            consumed = request_in_txn(txn, ruling_id)
-            _consumed = publish_decision_transition_in_txn(txn, request, consumed)
-          end
-
-          transition =
-            if consumed?, do: decision_transition(request, "ruled", "consumed", principal, verb)
-
-          {consumed?, List.wrap(transition)}
-        end,
-        fn txn, {consumed?, transitions} ->
-          Tightbeam.Wakes.row_commit_in_txn(txn, transitions)
+        fn txn -> consume_in_txn(txn, ruling_id, verb, principal) end,
+        fn txn, consumed? ->
+          Tightbeam.Wakes.row_commit_in_txn(txn, DB.take_row_commits(txn))
           consumed?
-        end,
-        fallback: fn {consumed?, _transitions} -> consumed? end
+        end
       )
 
     consumed?
   end
 
   @doc false
-  def consume_in_txn(%Txn{} = txn, ruling_id, _verb, _origin) do
+  def consume_in_txn(%Txn{} = txn, ruling_id, verb, principal) do
     request = request_in_txn_optional(txn, ruling_id)
 
     Txn.q(
@@ -1983,7 +1962,14 @@ defmodule Tightbeam.Escalation do
     consumed? = Txn.changes(txn) == 1
 
     if consumed? do
-      publish_lifecycle_transition_in_txn(txn, request, request_in_txn(txn, ruling_id))
+      consumed = request_in_txn(txn, ruling_id)
+      publish_decision_transition_in_txn(txn, request, consumed)
+
+      # Transaction owners forward this transition through post-commit recognition.
+      DB.record_row_commit(
+        txn,
+        decision_transition(request, "ruled", "consumed", principal, verb)
+      )
     end
 
     consumed?
@@ -4179,60 +4165,73 @@ defmodule Tightbeam.Escalation do
       |> Enum.map(fn request -> {request, validate_terminal_request_in_txn(txn, request)} end)
       |> Enum.reject(fn {_request, validation} -> validation.failures == [] end)
 
-    case invalid do
-      [] ->
-        assignment_work_items = assignment_work_items_in_txn(txn, parsed)
+    Enum.each(invalid, fn {request, validation} ->
+      record_integrity_evidence_in_txn(txn, request.id, validation, surface, observer_principal)
+    end)
 
-        fyis =
-          RecordFyis.list_many(
-            txn,
-            "decision_request",
-            for(%{kind: "operator", id: id} <- parsed, do: id)
-          )
+    case {surface, invalid} do
+      {_, []} ->
+        project_readable_decision_rows_in_txn(txn, parsed, surface)
 
-        Enum.map(parsed, fn
-          %{kind: "operator"} = request ->
-            projection =
-              request
-              |> operator_projection(surface)
-              |> with_project_attribution(request, assignment_work_items)
-              |> with_coordinator_details(txn, request)
+      {:list, invalid} ->
+        omissions =
+          Enum.map(invalid, fn {request, validation} ->
+            %{request_id: request.id, fields: validation.failures}
+          end)
 
-            projection =
-              if surface == :detail,
-                do: Map.put(projection, :row_version, request.row_version),
-                else: projection
+        rejected_ids = MapSet.new(omissions, & &1.request_id)
+        readable = Enum.reject(parsed, &MapSet.member?(rejected_ids, &1.id))
 
-            case Map.get(fyis, request.id) do
-              nil -> projection
-              fyi -> Map.put(projection, :fyi, fyi)
-            end
+        %{
+          decision_requests: project_readable_decision_rows_in_txn(txn, readable, surface),
+          partial: true,
+          omissions: omissions
+        }
 
-          request ->
-            projected =
-              if surface == :list do
-                list_projection(request)
-              else
-                without_agent_fields(request)
-              end
-
-            with_project_attribution(projected, request, assignment_work_items)
-        end)
-
-      invalid ->
-        Enum.each(invalid, fn {request, validation} ->
-          record_integrity_evidence_in_txn(
-            txn,
-            request.id,
-            validation,
-            surface,
-            observer_principal
-          )
-        end)
-
-        {request, _failures} = Enum.min_by(invalid, fn {request, _} -> request.id end)
+      {:detail, invalid} ->
+        {request, _} = Enum.min_by(invalid, fn {request, _} -> request.id end)
         integrity_error(request.id)
     end
+  end
+
+  defp project_readable_decision_rows_in_txn(txn, parsed, surface) do
+    assignment_work_items = assignment_work_items_in_txn(txn, parsed)
+
+    fyis =
+      RecordFyis.list_many(
+        txn,
+        "decision_request",
+        for(%{kind: "operator", id: id} <- parsed, do: id)
+      )
+
+    Enum.map(parsed, fn
+      %{kind: "operator"} = request ->
+        projection =
+          request
+          |> operator_projection(surface)
+          |> with_project_attribution(request, assignment_work_items)
+          |> with_coordinator_details(txn, request)
+
+        projection =
+          if surface == :detail,
+            do: Map.put(projection, :row_version, request.row_version),
+            else: projection
+
+        case Map.get(fyis, request.id) do
+          nil -> projection
+          fyi -> Map.put(projection, :fyi, fyi)
+        end
+
+      request ->
+        projected =
+          if surface == :list do
+            list_projection(request)
+          else
+            without_agent_fields(request)
+          end
+
+        with_project_attribution(projected, request, assignment_work_items)
+    end)
   end
 
   defp with_coordinator_details(projection, txn, request) do
