@@ -212,18 +212,25 @@ defmodule Tightbeam.Mementos do
       snapshot = Tightbeam.Rules.effective_snapshot()
 
       result =
-        DB.transaction(db, fn txn ->
-          Tightbeam.Rules.with_snapshot(snapshot, fn ->
-            call = prepare_call!(Map.put(original, :verb, "memento-set"))
-            {kind, id} = call.memento_target
-            assert_record!(txn, kind, id)
-            call = admit_in_txn!(txn, call)
-            append_inline!(txn, kind, id, call)
+        DB.transaction_then(
+          db,
+          fn txn ->
+            Tightbeam.Rules.with_snapshot(snapshot, fn ->
+              call = prepare_call!(Map.put(original, :verb, "memento-set"))
+              {kind, id} = call.memento_target
+              assert_record!(txn, kind, id)
+              call = admit_in_txn!(txn, call)
+              append_inline!(txn, kind, id, call)
 
-            {%{record: "#{kind}:#{id}", mementos: current(txn, kind, id)},
-             call.memento_close_effects}
-          end)
-        end)
+              {%{record: "#{kind}:#{id}", mementos: current(txn, kind, id)},
+               call.memento_close_effects}
+            end)
+          end,
+          fn txn, value ->
+            Tightbeam.Wakes.row_commit_in_txn(txn, [])
+            value
+          end
+        )
 
       case result do
         {:ok, {value, effects}} ->

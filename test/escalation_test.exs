@@ -1447,9 +1447,9 @@ defmodule Tightbeam.EscalationTest do
              )
 
     assert %{
-             code: "decision_request_integrity_invalid",
-             message: "decision request integrity check failed",
-             request_id: request_id
+             partial: true,
+             decision_requests: [],
+             omissions: [%{request_id: request_id, fields: _}]
            } = Escalation.list(ctx.db, operator_call(ctx.raiser, %{}), "ruled")
 
     assert request_id == request.id
@@ -1526,7 +1526,7 @@ defmodule Tightbeam.EscalationTest do
         request
       end
 
-    assert %{code: "decision_request_integrity_invalid"} =
+    assert %{partial: true, decision_requests: [], omissions: [_ | _]} =
              Escalation.list(ctx.db, operator_call(ctx.raiser, %{}), "ruled")
 
     assert {:ok, [[shared_digest, fields], [shared_digest, fields]]} =
@@ -1782,7 +1782,7 @@ defmodule Tightbeam.EscalationTest do
                [System.system_time(:millisecond), request.id]
              )
 
-    assert %{code: "decision_request_integrity_invalid"} =
+    assert %{partial: true, decision_requests: [], omissions: [_ | _]} =
              Escalation.list(ctx.db, sibling_call, "ruled")
 
     assert %{code: "decision_request_integrity_invalid"} =
@@ -1900,7 +1900,7 @@ defmodule Tightbeam.EscalationTest do
     assert due_at == ruled.ruled_at
   end
 
-  test "list validates every admitted invalid row and refuses the lexical first id", ctx do
+  test "list validates every authorized terminal row and retains readable rows", ctx do
     requests =
       for question <- ["bad one?", "bad two?"] do
         request =
@@ -1922,10 +1922,21 @@ defmodule Tightbeam.EscalationTest do
         request
       end
 
-    expected = requests |> Enum.map(& &1.id) |> Enum.min()
+    readable =
+      Escalation.operator_ask(ctx.db, operator_call(ctx.raiser, %{question: "Readable?"}))
 
-    assert %{code: "decision_request_integrity_invalid", request_id: ^expected} =
-             Escalation.list(ctx.db, operator_call(ctx.raiser, %{}), "ruled")
+    readable_id = readable.id
+
+    assert %{
+             partial: true,
+             decision_requests: [%{id: ^readable_id}],
+             omissions: omissions
+           } = Escalation.list(ctx.db, operator_call(ctx.raiser, %{}), "all")
+
+    assert Map.new(omissions, &{&1.request_id, &1.fields}) ==
+             Map.new(requests, &{&1.id, ["rulingLifecycleEvent"]})
+
+    assert [%{id: ^readable_id}] = Escalation.list(ctx.db, operator_call(ctx.raiser, %{}), "open")
 
     assert {:ok, [[2]]} =
              DB.query(
@@ -2604,7 +2615,8 @@ defmodule Tightbeam.EscalationTest do
     assert Wakes.get(ctx.db, manual.wake_id).state == "fired"
   end
 
-  test "list integrity refusal covers missing and duplicate fact event and wake relations", ctx do
+  test "list integrity omissions cover missing and duplicate fact event and wake relations",
+       ctx do
     requests =
       for name <- ~w(valid missing_fact missing_event missing_wake duplicate_event duplicate_wake),
           into: %{} do
@@ -2679,12 +2691,10 @@ defmodule Tightbeam.EscalationTest do
       [missing_fact, missing_event, missing_wake, duplicate_event, duplicate_wake]
       |> Enum.map(& &1.id)
 
-    expected = Enum.min(bad_ids)
+    assert %{partial: true, omissions: omissions} =
+             Escalation.list(ctx.db, operator_call(ctx.raiser, %{}), "ruled")
 
-    assert %{
-             code: "decision_request_integrity_invalid",
-             request_id: ^expected
-           } = Escalation.list(ctx.db, operator_call(ctx.raiser, %{}), "ruled")
+    assert Enum.sort(Enum.map(omissions, & &1.request_id)) == Enum.sort(bad_ids)
 
     assert {:ok, evidence} =
              DB.query(
