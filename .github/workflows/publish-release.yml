@@ -815,8 +815,18 @@ jobs:
           github_state=$(jq -er 'if .prerelease then "prerelease" else "latest" end' "$RUNNER_TEMP/github.json")
           if [[ -n "$RECOVERY_RUN" ]]; then github_state=first-publication-5741; fi
           env -u NODE_AUTH_TOKEN bash packaging/publish-npm-install-channel.sh verify "payload/$tarball" "$version" "$previous" "$github_state" > "$RUNNER_TEMP/npm.json"
+          # Begin installer promotion effects (covered by the offline fixture).
           env -u NODE_AUTH_TOKEN bash packaging/publish-release-assets.sh promote payload > receipts/github.json
-          bash packaging/publish-npm-install-channel.sh promote "payload/$tarball" "$version" "$previous" > receipts/npm.json
+          if [[ -n "$RECOVERY_RUN" ]]; then
+            if ! env -u NODE_AUTH_TOKEN bash packaging/publish-npm-install-channel.sh verify \
+              "payload/$tarball" "$version" "$previous" first-publication-5741 > receipts/npm.json; then
+              echo "release: partial promotion: GitHub is stable/latest but npm first-publication readback failed; hold for Release" >&2
+              exit 1
+            fi
+          else
+            bash packaging/publish-npm-install-channel.sh promote "payload/$tarball" "$version" "$previous" > receipts/npm.json
+          fi
+          # End installer promotion effects.
           env -u NODE_AUTH_TOKEN bash packaging/publish-release-assets.sh verify payload > "$RUNNER_TEMP/github-final.json"
           cmp receipts/github.json "$RUNNER_TEMP/github-final.json"
           env -u NODE_AUTH_TOKEN bash packaging/verify-public-install-channels.sh payload/channels "payload/$tarball" "$TAP_COMMIT" > "$RUNNER_TEMP/channels-final.json"
