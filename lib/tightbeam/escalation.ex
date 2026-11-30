@@ -4350,7 +4350,12 @@ defmodule Tightbeam.Escalation do
     }
   end
 
-  defp validate_terminal_request_in_txn(txn, request, event_counts \\ nil, custody_history? \\ true) do
+  defp validate_terminal_request_in_txn(
+         txn,
+         request,
+         event_counts \\ nil,
+         custody_history? \\ true
+       ) do
     unless Txn.q(txn, "SELECT schemaVersion FROM decision_request_terminal_epoch WHERE id=0") == [
              [@terminal_schema_version]
            ],
