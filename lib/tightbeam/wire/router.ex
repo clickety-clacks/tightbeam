@@ -317,6 +317,8 @@ defmodule Tightbeam.Wire.Router do
       "writeFailures" => health.write_failures,
       "lastFailureAt" => health.last_failure_at,
       "droppedRecords" => health.dropped_records,
+      "oversizeDrops" => health.oversize_drops,
+      "ingressFullDrops" => health.ingress_full_drops,
       "lastDropAt" => health.last_drop_at
     }
   end
