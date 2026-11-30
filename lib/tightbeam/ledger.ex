@@ -592,6 +592,32 @@ defmodule Tightbeam.Ledger do
     end
   end
 
+  @doc false
+  def admit_assignment_start_in_txn(
+        txn,
+        seq,
+        admit \\ &Tightbeam.RowReactions.turn_started_in_txn/2
+      ) do
+    admit.(txn, seq)
+  rescue
+    reason in Tightbeam.RowReactions.Store.SourceIdentityConflict ->
+      if reason.source_kind == "turn" and reason.source_id == seq do
+        raise ClaimRejected, seq: seq, reason: reason
+      else
+        reraise reason, __STACKTRACE__
+      end
+
+    reason in Tightbeam.RowReactions.CapturedAssignmentStartInvalid ->
+      if reason.selected_turn_seq == seq and is_binary(reason.assignment_id) and
+           Txn.q(txn, "SELECT assignmentId FROM turns WHERE seq=?1", [seq]) == [
+             [reason.assignment_id]
+           ] do
+        raise ClaimRejected, seq: seq, reason: reason
+      else
+        reraise reason, __STACKTRACE__
+      end
+  end
+
   defp claim_candidate(db, session_key) do
     # Every entry, including lane recreation after an uncertain response,
     # proves the queued head has no prior claim effects through the writer.
@@ -775,16 +801,7 @@ defmodule Tightbeam.Ledger do
                       DB.record_row_commit(txn, transition)
                     end
 
-                    try do
-                      Tightbeam.RowReactions.turn_started_in_txn(txn, seq)
-                    rescue
-                      reason in Tightbeam.RowReactions.Store.SourceIdentityConflict ->
-                        if reason.source_kind == "turn" and reason.source_id == seq do
-                          raise ClaimRejected, seq: seq, reason: reason
-                        else
-                          reraise reason, __STACKTRACE__
-                        end
-                    end
+                    admit_assignment_start_in_txn(txn, seq)
 
                     if hold do
                       Txn.q(txn, "UPDATE turns SET error=NULL WHERE seq=?1", [seq])

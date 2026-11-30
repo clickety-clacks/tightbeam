@@ -3,6 +3,7 @@ defmodule Tightbeam.ClaimRefusalTest do
 
   for mode <- [
         "same-runtime",
+        "captured-start",
         "restart",
         "inconclusive",
         "unassigned",
