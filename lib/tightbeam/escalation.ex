@@ -814,7 +814,7 @@ defmodule Tightbeam.Escalation do
         Enum.each(rows, fn row ->
           request = request_from_terminal_row(row)
 
-          case validate_terminal_request_in_txn(txn, request, event_counts) do
+          case validate_terminal_request_in_txn(txn, request, event_counts, current_schema?) do
             %{failures: []} ->
               :ok
 
@@ -4350,7 +4350,7 @@ defmodule Tightbeam.Escalation do
     }
   end
 
-  defp validate_terminal_request_in_txn(txn, request, event_counts \\ nil) do
+  defp validate_terminal_request_in_txn(txn, request, event_counts \\ nil, custody_history? \\ true) do
     unless Txn.q(txn, "SELECT schemaVersion FROM decision_request_terminal_epoch WHERE id=0") == [
              [@terminal_schema_version]
            ],
@@ -4387,7 +4387,7 @@ defmodule Tightbeam.Escalation do
 
     notification_count =
       if epoch == :post_activation,
-        do: terminal_notification_count_in_txn(txn, request),
+        do: terminal_notification_count_in_txn(txn, request, custody_history?),
         else: 0
 
     process_request? = coordinator_request?(request)
@@ -4649,7 +4649,11 @@ defmodule Tightbeam.Escalation do
   defp terminal_cardinality(count) when is_integer(count) and count > 1, do: "many"
   defp terminal_cardinality(_count), do: "unknown"
 
-  defp terminal_notification_count_in_txn(txn, %{raiser_id: @coordinator_raiser} = request) do
+  defp terminal_notification_count_in_txn(
+         txn,
+         %{raiser_id: @coordinator_raiser} = request,
+         _custody_history?
+       ) do
     [[count]] =
       Txn.q(
         txn,
@@ -4664,7 +4668,7 @@ defmodule Tightbeam.Escalation do
     count
   end
 
-  defp terminal_notification_count_in_txn(txn, request) do
+  defp terminal_notification_count_in_txn(txn, request, custody_history?) do
     {settlement_due_at, deadline_relative_due_at} = terminal_notification_due_at_contract(request)
 
     [[count]] =
@@ -4699,7 +4703,15 @@ defmodule Tightbeam.Escalation do
           request.ruled_via_session_key,
           if(late_route_marker_count_in_txn(txn, request.id) == 1, do: 1, else: 0),
           deadline_relative_due_at,
-          JSON.encode!(terminal_historical_notification_ids_in_txn(txn, request))
+          # The stamped predecessor activation predates custody/delivery linkage.
+          # Its original recipient checks remain exact; current reads always
+          # validate historical custody using the current schema contract.
+          JSON.encode!(
+            if(custody_history?,
+              do: terminal_historical_notification_ids_in_txn(txn, request),
+              else: []
+            )
+          )
         ]
       )
 
