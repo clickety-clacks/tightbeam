@@ -264,6 +264,7 @@ defmodule GuardSplitMessages do
       end
 
       assert_unrelated_ambiguity(db)
+      assert_prior_answer_ambiguity(db, adapter, runner, tasks)
     after
       Supervisor.stop(tasks)
       Supervisor.stop(registry)
@@ -495,9 +496,12 @@ defmodule GuardSplitMessages do
     assert Enum.any?(plan, &(&1 =~ "SEARCH source USING INDEX notice_source_client_identity")),
            inspect(plan)
 
+    assert Enum.any?(plan, &(&1 =~ "SEARCH refusal USING" and &1 =~ "correlationId=?")),
+           inspect(plan)
+
     refute Enum.any?(
              plan,
-             &Regex.match?(~r/^SCAN (m|t|direct|health|original|previous|repair|turns)\b/, &1)
+             &Regex.match?(~r/^SCAN (m|t|direct|health|original|refusal|turns)\b/, &1)
            ),
            inspect(plan)
   end
@@ -505,20 +509,6 @@ defmodule GuardSplitMessages do
   defp assert_unrelated_ambiguity(db) do
     session = create_session(db, "genuine-transcript-ambiguity", "claude")
     {message, first} = enqueue_peer_message(db, session, "unrelated duplicate")
-
-    assert {:ok, second} =
-             Ledger.enqueue(db, %{
-               session_key: session.session_key,
-               message_id: message.id,
-               origin: "user:#{@health_user}",
-               prompt: "another independent attempt"
-             })
-
-    assert first != second
-
-    assert_raise ArgumentError, "transcript message resolves to more than one turn", fn ->
-      StateResources.query_message(db, message.id)
-    end
 
     assert {:ok, turn} = Ledger.claim_next(db, session.session_key, "ambiguity-fixture")
     assert turn.seq == first
@@ -534,6 +524,57 @@ defmodule GuardSplitMessages do
 
     assert %{turn_seq: ^first} = StateResources.query_message(db, message.id)
 
+    assert {:ok, second} =
+             Ledger.enqueue(db, %{
+               session_key: session.session_key,
+               message_id: message.id,
+               origin: "user:#{@health_user}",
+               prompt: "another independent attempt"
+             })
+
+    assert second > first
+
+    assert_raise ArgumentError, "transcript message resolves to more than one turn", fn ->
+      StateResources.query_message(db, message.id)
+    end
+
+    assert {:ok, later} = Ledger.claim_next(db, session.session_key, "ambiguity-fixture")
+    assert later.seq == second
+
+    # A later failure with matching origin and the same adapter-refusal
+    # evidence as a re-arm still has independently enqueued input.
+    assert {:ok, _} =
+             DB.transaction(db, fn txn ->
+               assert Ledger.finish_in_txn(txn, second, "failed", "adapter refused",
+                        owner_lease: later.owner_lease
+                      )
+
+               HarnessHealth.observe_turn_failure_in_txn(
+                 txn,
+                 session,
+                 Map.put(later, :session_key, session.session_key),
+                 :prompt,
+                 %{code: "adapter_unavailable"}
+               )
+             end)
+
+    assert {:ok, [[1]]} =
+             DB.query(
+               db,
+               """
+               SELECT (t.createdAt >= h.createdAt)
+               FROM turns t JOIN health_redelivery_attempts h ON h.sourceTurnSeq=?1
+               JOIN harness_health_observations f ON f.correlationId=?3
+               WHERE t.seq=?2 AND h.redeliveryTurnSeq IS NULL AND h.cycleReleaseTurnSeq IS NULL
+                 AND f.sessionKey=t.sessionKey AND f.evidenceKind='terminal-failure'
+               """,
+               [first, second, "harness-turn:#{second}:adapter_unavailable"]
+             )
+
+    assert_raise ArgumentError, "transcript message resolves to more than one turn", fn ->
+      StateResources.query_message(db, message.id)
+    end
+
     peer = create_session(db, "mismatched-transcript-lineage", "claude")
     {_, foreign} = enqueue_peer_message(db, peer, "foreign source")
 
@@ -546,6 +587,77 @@ defmodule GuardSplitMessages do
 
     assert_raise ArgumentError, "transcript message resolves to more than one turn", fn ->
       StateResources.query_message(db, message.id)
+    end
+  end
+
+  defp assert_prior_answer_ambiguity(db, adapter, runner, tasks) do
+    session = create_session(db, "prior-transcript-owner", "claude")
+    key = session.session_key
+
+    {message, original} =
+      enqueue_peer_message(db, session, "HARKLIGHT_RECEIPT_GATEWAY_FIXTURE prior owner")
+
+    parent = self()
+
+    {:ok, lane} =
+      SessionLane.start_link(
+        session_key: key,
+        db: db,
+        task_sup: tasks,
+        runner: runner,
+        on_terminal: fn k, seq -> send(parent, {:prior_terminal, k, seq}) end
+      )
+
+    try do
+      assert_receive {:prompt_started, ^adapter}, 30_000
+      send(adapter, :continue_prompt)
+      assert_receive {:prior_terminal, ^key, ^original}, 15_000
+    after
+      GenServer.stop(lane)
+    end
+
+    assert [reply] = health_replies(db, key, message.id)
+    assert %{turn_seq: ^original} = StateResources.query_message(db, reply.id)
+
+    assert {:ok, independent} =
+             Ledger.enqueue(db, %{
+               session_key: key,
+               message_id: message.id,
+               origin: "user:other",
+               prompt: "independent later input"
+             })
+
+    assert independent > original
+
+    for id <- [message.id, reply.id] do
+      assert_raise ArgumentError, "transcript message resolves to more than one turn", fn ->
+        StateResources.query_message(db, id)
+      end
+    end
+
+    assert {:ok, turn} = Ledger.claim_next(db, key, "independent-attempt")
+    assert turn.seq == independent
+
+    assert {:ok, :ok} =
+             DB.transaction(db, fn txn ->
+               assert Ledger.finish_in_txn(txn, independent, "failed", "fixture",
+                        owner_lease: turn.owner_lease
+                      )
+
+               Wakes.record_health_redelivery_source_in_txn(txn, independent, "unclassified")
+             end)
+
+    assert {:ok, [[^independent, nil, nil]]} =
+             DB.query(
+               db,
+               "SELECT sourceTurnSeq,redeliveryTurnSeq,cycleReleaseTurnSeq FROM health_redelivery_attempts WHERE sessionKey=?1",
+               [key]
+             )
+
+    for id <- [message.id, reply.id] do
+      assert_raise ArgumentError, "transcript message resolves to more than one turn", fn ->
+        StateResources.query_message(db, id)
+      end
     end
   end
 
@@ -700,6 +812,8 @@ defmodule GuardSplitMessages do
                  "SELECT sourceTurnSeq,redeliveryTurnSeq,restorationTurnSeq FROM health_redelivery_attempts WHERE sourceTurnSeq=?1",
                  [source]
                )
+
+      assert %{turn_seq: ^source} = StateResources.query_message(db, refused.message_id)
 
       {r2, _} = restore_from_peer(db, peer, "successful re-arm peer")
 

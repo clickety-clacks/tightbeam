@@ -210,34 +210,49 @@ defmodule Tightbeam.StateResources do
   FROM messages AS m
   LEFT JOIN turns AS t
     ON t.seq IN (
-      WITH RECURSIVE health_lineage(seq, session_key, message_id) AS (
-        SELECT original.seq, original.sessionKey, original.messageId
-        FROM health_redelivery_attempts AS health
-        JOIN turns AS original ON original.seq = health.sourceTurnSeq
-          AND original.sessionKey = health.sessionKey
-          AND original.messageId = health.sourceMessageId
-        WHERE health.sessionKey = m.sessionKey
-          AND health.sourceMessageId = CASE m.role WHEN 'user' THEN m.id ELSE m.replyToMessageId END
-        UNION ALL
-        SELECT previous.seq, previous.sessionKey, previous.messageId
-        FROM health_lineage AS child
-        JOIN turn_repair_attempts AS repair ON repair.attemptSeq = child.seq
-        JOIN turns AS previous ON previous.seq = repair.sourceSeq
-          AND previous.sessionKey = child.session_key
-          AND previous.messageId = child.message_id
-          AND previous.seq < child.seq
-      ), health_origin(seq) AS (
-        SELECT lineage.seq FROM health_lineage AS lineage
-        WHERE NOT EXISTS (
-          SELECT 1 FROM turn_repair_attempts AS repair WHERE repair.attemptSeq = lineage.seq
-        )
-      )
-      SELECT seq FROM health_origin
-      UNION
+      -- Keep original direct owners. Repairs copy the same message ID and the
+      -- final anti-join removes their exact attempt links.
       SELECT direct.seq
       FROM turns AS direct
       WHERE direct.messageId = CASE m.role WHEN 'user' THEN m.id ELSE m.replyToMessageId END
-        AND NOT EXISTS (SELECT 1 FROM health_origin)
+        AND NOT EXISTS (
+          SELECT 1
+          FROM health_redelivery_attempts AS health
+          JOIN turns AS original ON original.seq = health.sourceTurnSeq
+            AND original.sessionKey = health.sessionKey
+            AND original.messageId = health.sourceMessageId
+          WHERE health.sessionKey = m.sessionKey
+            AND health.sourceMessageId = direct.messageId
+            AND direct.sessionKey = health.sessionKey
+            AND direct.seq > health.sourceTurnSeq
+            AND (
+              direct.seq IN (health.redeliveryTurnSeq, health.cycleReleaseTurnSeq)
+              OR (
+                -- Re-arming clears the direct pointer after an adapter refusal.
+                -- Require the copied enqueue fields and that turn's refusal.
+                direct.status = 'failed'
+                AND direct.createdAt >= health.createdAt
+                AND (
+                  direct.seq < COALESCE(health.cycleReleaseTurnSeq, health.redeliveryTurnSeq)
+                  OR (health.cycleReleaseTurnSeq IS NULL AND health.redeliveryTurnSeq IS NULL)
+                )
+                AND direct.wakeId IS NULL
+                AND direct.origin = health.origin
+                AND direct.prompt = health.prompt
+                AND direct.roleRef IS health.roleRef
+                AND direct.roleFallback = health.roleFallback
+                AND direct.assignmentId IS health.assignmentId
+                AND direct.jobRef IS health.jobRef
+                AND direct.requestRef IS health.requestRef
+                AND EXISTS (
+                  SELECT 1 FROM harness_health_observations AS refusal
+                  WHERE refusal.correlationId = 'harness-turn:' || direct.seq || ':adapter_unavailable'
+                    AND refusal.sessionKey = direct.sessionKey
+                    AND refusal.evidenceKind = 'terminal-failure'
+                )
+              )
+            )
+        )
       UNION
       SELECT source.deliveredTurnSeq
       FROM wakes AS source INDEXED BY notice_source_client_identity
