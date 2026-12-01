@@ -679,10 +679,7 @@ jobs:
             ' staged-receipt/staged.json >/dev/null
           fi
           previous_tap=$(jq -er .previous_tap_commit "$plan")
-          [[ "$previous_tap" =~ ^[0-9a-f]{40}$ && "$previous_tap" != "$TAP_COMMIT" ]]
-          gh api "repos/clickety-clacks/homebrew-tap/compare/$previous_tap...$TAP_COMMIT" |
-            jq -e '.status == "ahead" and .ahead_by == 1
-              and ([.files[].filename] == ["Formula/tightbeam.rb"])' >/dev/null
+          bash packaging/verify-tap-publication-history.sh "$previous_tap" "$TAP_COMMIT"
           mkdir verification
           tarball=$(jq -er .npm_tarball "$plan")
           version=$(jq -er .npm_version "$plan")
