@@ -120,7 +120,7 @@ defmodule Tightbeam.Harness.ClaudeCliReadinessTest do
   end
 
   @tag timeout: 180_000
-  test "Gateway refuses an obsolete CLI then starts ACP with the checked executable", ctx do
+  test "Gateway preflight and launch select the same installed Claude executable", ctx do
     Tightbeam.GuardRuntimeFixture.run!(
       ctx.tmp_dir,
       "live_base_gateway_claude_cli.exs",
