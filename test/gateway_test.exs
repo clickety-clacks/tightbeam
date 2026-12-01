@@ -6647,6 +6647,45 @@ defmodule Tightbeam.GatewayTest do
              })
   end
 
+  test "holder prod config reports persisted, environment, and built-in values", ctx do
+    Application.put_env(:tightbeam, :holder_prod_hourly_cap, 24)
+    Application.put_env(:tightbeam, :holder_prod_report_only, true)
+
+    on_exit(fn ->
+      Application.delete_env(:tightbeam, :holder_prod_hourly_cap)
+      Application.delete_env(:tightbeam, :holder_prod_report_only)
+    end)
+
+    base_dir = role_test_base("holder-prod-config")
+    handlers = Gateway.handlers(gateway_config(base_dir, ctx.db, 0))
+    config = handlers["config"]
+
+    run = fn params -> config.(%{origin: "user:flynn", params: params}) end
+
+    for {key, boot_value, source, new_value} <- [
+          {"holder-prod-hourly-cap", 24, "environment", 8},
+          {"holder-prod-mode", "report-only", "environment", "off"},
+          {"holder-prod-quiet-minutes", 30, "default", 45}
+        ] do
+      assert %{setting: ^key, value: ^boot_value, source: ^source} =
+               run.(%{action: "get", setting: key})
+
+      assert %{code: "invalid"} =
+               run.(%{action: "set", setting: key, value: 0})
+
+      assert %{setting: ^key, value: ^new_value, source: "persisted", changed: true} =
+               run.(%{action: "set", setting: key, value: new_value})
+
+      assert %{setting: ^key, value: ^new_value, source: "persisted"} =
+               run.(%{action: "get", setting: key})
+
+      assert %{changed: false} =
+               run.(%{action: "set", setting: key, value: new_value})
+
+      assert Org.get_setting(ctx.db, key) == to_string(new_value)
+    end
+  end
+
   test "config validates, persists, and controls only omitted spawn archetypes", ctx do
     base_dir = role_test_base("default-archetype")
     manifests = Path.join([base_dir, "identity", "archetypes"])

@@ -2184,7 +2184,10 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             setting,
             value,
         } => {
-            let encoded_value = if setting == "default-priority" {
+            let encoded_value = if matches!(
+                setting.as_str(),
+                "default-priority" | "holder-prod-hourly-cap" | "holder-prod-quiet-minutes"
+            ) {
                 format!("\"value\":{value}")
             } else {
                 string_field("value", value)

@@ -8214,6 +8214,8 @@ defmodule Tightbeam.Gateway do
     end
   end
 
+  require Tightbeam.HolderProdConfig
+
   defp config_result(db, %{params: %{action: "get", setting: "default-archetype"}}) do
     item = StateResources.query_config(db, "default-archetype")
 
@@ -8337,10 +8339,59 @@ defmodule Tightbeam.Gateway do
     end
   end
 
+  defp config_result(db, %{params: %{action: "get", setting: key}})
+       when Tightbeam.HolderProdConfig.is_setting(key) do
+    {:ok, result} =
+      DB.transaction(db, fn txn ->
+        txn |> Tightbeam.HolderProdConfig.effective() |> Map.fetch!(key)
+      end)
+
+    Map.put(result, :setting, key)
+  end
+
+  defp config_result(db, %{params: %{action: "set", setting: key, value: value}} = call)
+       when Tightbeam.HolderProdConfig.is_setting(key) do
+    case Tightbeam.HolderProdConfig.validate(key, value) do
+      :ok ->
+        {:ok, result} =
+          DB.transaction(db, fn txn ->
+            result = Org.put_setting_projected_in_txn(txn, key, to_string(value))
+
+            Tightbeam.Firehose.Publisher.maybe_observed_accepted_in_txn(txn, call)
+
+            if result.changed do
+              Tightbeam.HolderProd.changed_in_txn(txn)
+
+              Tightbeam.Firehose.Publisher.committed_in_txn(
+                txn,
+                "config.updated",
+                result.projection,
+                %{"key" => key}
+              )
+            end
+
+            result
+          end)
+
+        %{
+          setting: key,
+          value: value,
+          source: "persisted",
+          changed: result.changed,
+          config: StateResources.config(result.projection)
+        }
+
+      {:error, message} ->
+        %{code: "invalid", message: message}
+    end
+  end
+
   defp config_result(_db, _call) do
     %{
       code: "invalid",
-      message: "config supports get/set default-archetype or default-priority"
+      message:
+        "config supports get/set default-archetype, default-priority, holder-prod-hourly-cap, " <>
+          "holder-prod-mode, or holder-prod-quiet-minutes"
     }
   end
 

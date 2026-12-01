@@ -1502,6 +1502,15 @@ COMMANDS:
   config get default-archetype|default-priority  read an organization default
   config set default-archetype <name>            set the default spawn archetype
   config set default-priority <0..8>              set the default card priority
+  config get holder-prod-hourly-cap|holder-prod-mode|holder-prod-quiet-minutes
+      Read the effective value and its source (persisted, environment, or default).
+  config set holder-prod-hourly-cap <positive integer>
+  config set holder-prod-mode sending|report-only|off
+  config set holder-prod-quiet-minutes <1..525600>
+      Apply a holder prod setting immediately and persist it across restarts.
+      Report-only records what would be sent. Off stops holder prods.
+      Stored values override the gateway's boot environment for each setting.
+      Built-in defaults are 16 per hour, off, and 30 minutes.
   host-env-set --host <host> --harness <harness> NAME=VALUE
       Set one host- and harness-scoped environment overlay. The result states
       when the adapter will observe the new value.
@@ -5045,13 +5054,13 @@ fn parse_config(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Comma
         parsed.positional.get(3),
         parsed.positional.get(4),
     ) {
-        (Some("get"), Some(setting @ ("default-archetype" | "default-priority")), None, None) => Ok(Command::ConfigGet {
+        (Some("get"), Some(setting @ ("default-archetype" | "default-priority" | "holder-prod-hourly-cap" | "holder-prod-mode" | "holder-prod-quiet-minutes")), None, None) => Ok(Command::ConfigGet {
             identity: identity(flags)?,
             setting: setting.to_owned(),
         }),
-        (Some("set"), Some("default-archetype"), Some(value), None) => Ok(Command::ConfigSet {
+        (Some("set"), Some(setting @ ("default-archetype" | "holder-prod-mode")), Some(value), None) => Ok(Command::ConfigSet {
             identity: identity(flags)?,
-            setting: "default-archetype".to_owned(),
+            setting: setting.to_owned(),
             value: value.clone(),
         }),
         (Some("set"), Some("default-priority"), Some(value), None) => {
@@ -5064,8 +5073,26 @@ fn parse_config(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Comma
                 value: value.clone(),
             })
         }
+        (Some("set"), Some(setting @ ("holder-prod-hourly-cap" | "holder-prod-quiet-minutes")), Some(value), None) => {
+            let number = value
+                .parse::<u64>()
+                .ok()
+                .filter(|number| *number > 0 && (setting != "holder-prod-quiet-minutes" || *number <= 525_600))
+                .ok_or_else(|| {
+                    if setting == "holder-prod-quiet-minutes" {
+                        "holder-prod-quiet-minutes must be an integer from 1 through 525600".to_owned()
+                    } else {
+                        "holder-prod-hourly-cap must be a positive integer".to_owned()
+                    }
+                })?;
+            Ok(Command::ConfigSet {
+                identity: identity(flags)?,
+                setting: setting.to_owned(),
+                value: number.to_string(),
+            })
+        }
         _ => Err(
-            "usage: tightbeam config get default-archetype|default-priority | config set default-archetype <name> | config set default-priority <0..8>"
+            "usage: tightbeam config get <setting> | config set <setting> <value>. See tightbeam --help for setting names and values."
                 .to_owned(),
         ),
     }
