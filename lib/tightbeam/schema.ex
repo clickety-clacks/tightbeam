@@ -2162,6 +2162,8 @@ defmodule Tightbeam.Schema do
     :ok = upgrade_compactor_model_rate_limit_source(db)
     :ok = Tightbeam.Escalation.ensure_coordinator_operator_schema(db)
     :ok = Tightbeam.CoordinatorHoldDecisions.ensure_schema(db)
+    :ok = Tightbeam.HarnessProcess.ensure_fence_owners_schema(db)
+    :ok = Tightbeam.RateLimitReset.ensure_schema(db)
 
     if Tightbeam.ProviderAccounts.enabled?(),
       do: :ok = Tightbeam.ProviderAccounts.ensure_schema(db)
