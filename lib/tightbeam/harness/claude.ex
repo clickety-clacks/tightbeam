@@ -415,14 +415,19 @@ defmodule Tightbeam.Harness.Claude do
   @impl true
   def probe_cli(%{local_probe_env: env, selector_run: run} = target) do
     binary = adapter_binary(target)
+    custom? = is_binary(target[:adapter_binary])
 
-    case File.lstat(Path.expand(binary, target.cwd)) do
-      {:error, :enoent} ->
-        probe_standalone_cli(target)
+    if not custom? and File.lstat(Path.expand(binary, target.cwd)) == {:error, :enoent} do
+      probe_standalone_cli(target)
+    else
+      opts = [
+        cmd: [binary],
+        cwd: target.cwd,
+        env: env.(ClaudeCli.selection_env_names()),
+        managed_upgrade: target[:boot?] == true and not custom?
+      ]
 
-      _provisioned ->
-        opts = [cmd: [binary], cwd: target.cwd, env: env.(ClaudeCli.selection_env_names())]
-        ClaudeCli.probe(opts, target.host_name, run)
+      ClaudeCli.probe(opts, target.host_name, run)
     end
   end
 
@@ -982,7 +987,8 @@ defmodule Tightbeam.Harness.Claude do
     end
   end
 
-  defp adapter_binary(target) do
+  @doc false
+  def adapter_binary(target) do
     # One path for both localities, as fixture.ex already does: the adapter lives
     # under the host's own base_dir. The local branch used to point at a sibling
     # checkout of the RETIRED TypeScript project, so the gateway's turn path

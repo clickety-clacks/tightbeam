@@ -13,6 +13,7 @@ Tightbeam.GuardGatewayFixture.run!(fn %{base: base, config: config, db: db} ->
   node = node |> String.trim() |> Support.shell_quote()
   bin = Path.join(base, "toolchain")
   File.mkdir_p!(bin)
+  File.ln_s!(System.find_executable("git"), Path.join(bin, "git"))
 
   write_executable.(Path.join(bin, "node"), """
   echo 'fixture version probe warning' >&2
@@ -28,14 +29,17 @@ Tightbeam.GuardGatewayFixture.run!(fn %{base: base, config: config, db: db} ->
   File.mkdir_p!(dist)
   File.mkdir_p!(Path.dirname(installed))
 
-  File.write!(
-    Path.join(package, "package.json"),
+  manifest = Path.join(package, "package.json")
+
+  manifest_contents = fn version ->
     JSON.encode!(%{
       name: Claude.install_package(),
-      version: Claude.adapter_version(),
+      version: version,
       type: "module"
     })
-  )
+  end
+
+  File.write!(manifest, manifest_contents.(Claude.adapter_version()))
 
   bundled_cli = Path.join(package, "claude")
   write_executable.(bundled_cli, "echo '2.1.207 (Claude Code)'")
@@ -111,9 +115,25 @@ Tightbeam.GuardGatewayFixture.run!(fn %{base: base, config: config, db: db} ->
   File.rm!(installed)
   override_target = Map.put(cold_config, :harness_target_overrides, %{adapter_binary: entry})
   assert {:ok, [:claude]} = Gateway.preflight(override_target)
+
+  assert %{binary: :runnable, adapter: :present} =
+           override_target
+           |> Map.put(:db, db)
+           |> Readiness.summary(:no_fixture_catalog)
+           |> Map.fetch!(:harnesses)
+           |> Enum.find(&(&1.harness == "claude"))
+
   File.ln_s!(entry, installed)
 
   write_executable.(path_cli, "echo '2.1.322 (Claude Code)'")
+
+  missing_override =
+    put_in(override_target.harness_target_overrides.adapter_binary, entry <> ".missing")
+
+  assert_raise RuntimeError, ~r/claude_cli_unready/, fn ->
+    Gateway.preflight(missing_override)
+  end
+
   old = Path.join(base, "old-claude")
   write_executable.(old, "echo '2.1.207 (Claude Code)'")
 
@@ -157,15 +177,13 @@ Tightbeam.GuardGatewayFixture.run!(fn %{base: base, config: config, db: db} ->
   # Check the registered toolchain even when ambient PATH cannot find Node.
   System.put_env("PATH", "")
   assert {:ok, [:claude]} = Gateway.preflight(cold_config)
-  System.put_env("PATH", guarded_path)
-
-  write_executable.(path_cli, "echo '2.1.207 (Claude Code)'")
-  write_executable.(bundled_cli, "echo '2.1.207 (Claude Code)'")
-
-  assert {:ok, _} = Placement.set_toolchain_dirs(db, "testhost", [bin], "test")
+  System.put_env("PATH", bin)
 
   children = Gateway.children(%{config | port: 0})
   {AdapterCoordinator, opts} = Enum.find(children, &match?({AdapterCoordinator, _}, &1))
+
+  write_executable.(path_cli, "echo '2.1.207 (Claude Code)'")
+  write_executable.(bundled_cli, "echo '2.1.207 (Claude Code)'")
 
   {:ok, supervisor} =
     DynamicSupervisor.start_link(strategy: :one_for_one, name: Tightbeam.AdapterSupervisor)
@@ -181,7 +199,67 @@ Tightbeam.GuardGatewayFixture.run!(fn %{base: base, config: config, db: db} ->
     assert AdapterCoordinator.harness_processes(coordinator) == []
     refute File.exists?(observed_cli)
 
+    # The previous managed package can boot to its installer, even with no
+    # second harness. Until reconciliation, launch and running readiness still
+    # refuse it, including when an explicit adapter path names that package.
     write_executable.(path_cli, "echo '2.1.322 (Claude Code)'")
+    File.write!(manifest, manifest_contents.("0.79.0"))
+    assert {:ok, [:claude]} = Gateway.preflight(cold_config)
+
+    assert {:error, %{code: "claude_cli_unready", message: upgrade}} =
+             Placement.harness_binary_probe(:claude, cold_config)
+
+    assert upgrade =~ "must be reconciled to #{Claude.adapter_version()}"
+
+    assert_raise RuntimeError, ~r/claude_cli_unready.*must be reconciled/, fn ->
+      Gateway.preflight(override_target)
+    end
+
+    assert {:error, {:launch_refused, %{message: ^upgrade}}} =
+             AdapterCoordinator.adapter_for(coordinator, key)
+
+    assert AdapterCoordinator.harness_processes(coordinator) == []
+    refute File.exists?(observed_cli)
+
+    System.put_env("CLAUDE_CODE_EXECUTABLE", old)
+
+    assert_raise RuntimeError, ~r/CLAUDE_CODE_EXECUTABLE override reports 2.1.207/, fn ->
+      Gateway.preflight(cold_config)
+    end
+
+    System.delete_env("CLAUDE_CODE_EXECUTABLE")
+    assert {:ok, _} = Placement.set_toolchain_dirs(db, "testhost", [], "test")
+    File.rm!(path_cli)
+    write_executable.(bundled_cli, "echo '2.1.280 (Claude Code)'")
+
+    assert_raise RuntimeError, ~r/claude_cli_unready.*must be reconciled/, fn ->
+      Gateway.preflight(cold_config)
+    end
+
+    write_executable.(path_cli, "echo '2.1.322 (Claude Code)'")
+
+    target = %{
+      host_name: "testhost",
+      host_config: %{ssh: nil, base_dir: base},
+      sh: fn ["/bin/sh", "-c", command] ->
+        assert command =~ "#{Claude.install_package()}@#{Claude.adapter_version()}"
+        File.write!(manifest, manifest_contents.(Claude.adapter_version()))
+        {"fixture upgraded managed package", 0}
+      end
+    }
+
+    assert {:ok, "deployed adapters"} =
+             Tightbeam.Spinup.ensure_adapter(target, Claude, installed,
+               verify_version: Claude.adapter_version()
+             )
+
+    assert {:ok, [:claude]} = Gateway.preflight(cold_config)
+
+    assert {:ok, %{bin: ^path_cli, version: "2.1.322"}} =
+             Placement.harness_binary_probe(:claude, cold_config)
+
+    assert {:ok, _} = Placement.set_toolchain_dirs(db, "testhost", [bin], "test")
+    System.put_env("PATH", guarded_path)
     assert {:ok, adapter, _generation} = AdapterCoordinator.adapter_for(coordinator, key)
     assert is_pid(Tightbeam.Acp.Adapter.conn(adapter))
     assert File.read!(observed_cli) == path_cli

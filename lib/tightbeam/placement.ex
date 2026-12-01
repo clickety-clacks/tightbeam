@@ -1769,6 +1769,7 @@ defmodule Tightbeam.Placement do
       |> Map.merge(%{
         cwd: Map.get(config, :cwd, File.cwd!()),
         selector_run: config[:sh_out] || (&system_cmd_out/1),
+        boot?: Keyword.get(opts, :boot?, false),
         local_probe_env: fn names -> local_probe_env(config, host, module.wire_name(), names) end
       })
 

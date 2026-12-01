@@ -736,7 +736,7 @@ defmodule Tightbeam.Gateway do
   defp harness_binary_readiness(config) do
     results =
       Enum.map(Harness.all(), fn module ->
-        {module.id(), Placement.harness_binary_probe(module.id(), config)}
+        {module.id(), Placement.harness_binary_probe(module.id(), config, boot?: true)}
       end)
 
     cond do
