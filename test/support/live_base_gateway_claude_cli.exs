@@ -199,25 +199,51 @@ Tightbeam.GuardGatewayFixture.run!(fn %{base: base, config: config, db: db} ->
     assert AdapterCoordinator.harness_processes(coordinator) == []
     refute File.exists?(observed_cli)
 
-    # The previous managed package can boot to its installer, even with no
-    # second harness. Until reconciliation, launch and running readiness still
-    # refuse it, including when an explicit adapter path names that package.
+    # Historical managed pins can boot to the installer with a usable
+    # standalone CLI. Running readiness still requires the current pin.
     write_executable.(path_cli, "echo '2.1.322 (Claude Code)'")
+    reconcile = "must be reconciled to #{Claude.adapter_version()}"
+
+    for version <- ~w(0.59.0 0.66.0 0.73.0 0.79.0) do
+      File.write!(manifest, manifest_contents.(version))
+      assert {:ok, [:claude]} = Gateway.preflight(cold_config)
+
+      assert {:error, %{code: "claude_cli_unready", message: upgrade}} =
+               Placement.harness_binary_probe(:claude, cold_config)
+
+      assert upgrade =~ reconcile
+    end
+
+    File.write!(manifest, manifest_contents.("0.99.0"))
+
+    assert_raise RuntimeError, ~r/claude_cli_unready.*must be reconciled/, fn ->
+      Gateway.preflight(cold_config)
+    end
+
     File.write!(manifest, manifest_contents.("0.79.0"))
-    assert {:ok, [:claude]} = Gateway.preflight(cold_config)
+    alternate = Path.join(base, "alternate-acp")
+    File.mkdir_p!(alternate)
+    File.write!(Path.join(alternate, "package.json"), manifest_contents.("0.66.0"))
+    alternate_entry = Path.join(alternate, "entry")
+    write_executable.(alternate_entry, "exit 0")
+    File.rm!(installed)
+    File.ln_s!(alternate_entry, installed)
 
-    assert {:error, %{code: "claude_cli_unready", message: upgrade}} =
-             Placement.harness_binary_probe(:claude, cold_config)
+    assert_raise RuntimeError, ~r/claude_cli_unready.*must be reconciled/, fn ->
+      Gateway.preflight(cold_config)
+    end
 
-    assert upgrade =~ "must be reconciled to #{Claude.adapter_version()}"
+    File.rm!(installed)
+    File.ln_s!(entry, installed)
 
     assert_raise RuntimeError, ~r/claude_cli_unready.*must be reconciled/, fn ->
       Gateway.preflight(override_target)
     end
 
-    assert {:error, {:launch_refused, %{message: ^upgrade}}} =
+    assert {:error, {:launch_refused, %{code: "claude_cli_unready", message: upgrade}}} =
              AdapterCoordinator.adapter_for(coordinator, key)
 
+    assert upgrade =~ reconcile
     assert AdapterCoordinator.harness_processes(coordinator) == []
     refute File.exists?(observed_cli)
 

@@ -5,6 +5,7 @@ defmodule Tightbeam.Harness.ClaudeCli do
 
   # The pinned ACP's bundled CLI meets Anthropic's minimum for Opus 5.5.
   @floor "2.1.280"
+  @managed_upgrade_versions ~w(0.59.0 0.66.0 0.73.0 0.79.0)
   @timeout_ms 10_000
   @selection_env_names ["PATH", "CLAUDE_CODE_EXECUTABLE"]
 
@@ -56,15 +57,14 @@ defmodule Tightbeam.Harness.ClaudeCli do
       dir = parent;
     }
     const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
-    const packageName = '@agentclientprotocol/claude-agent-acp';
     if (pkg.name !== packageName) return { problem: 'package' };
 
     const override = process.env.CLAUDE_CODE_EXECUTABLE;
     const pinned = pkg.version === expected;
 
-    // The previous managed pin can reach the existing installer at boot,
+    // Historical managed pins can reach the existing installer at boot,
     // provided a supported standalone CLI actually runs on this host.
-    if (managedUpgrade && pkg.version === '0.79.0' &&
+    if (managedUpgrade && managedUpgradeVersions.includes(pkg.version) &&
         dir === fs.realpathSync(path.join(path.dirname(adapter), '..', packageName))) {
       const cli = override !== undefined
         ? checkCli(override, 'override')
@@ -127,7 +127,9 @@ defmodule Tightbeam.Harness.ClaudeCli do
 
   @doc false
   def selection_program do
-    "const expected = #{JSON.encode!(Claude.adapter_version())};\n" <>
+    "const packageName = #{JSON.encode!(Claude.install_package())};\n" <>
+      "const expected = #{JSON.encode!(Claude.adapter_version())};\n" <>
+      "const managedUpgradeVersions = #{JSON.encode!(@managed_upgrade_versions)};\n" <>
       "const floor = #{JSON.encode!(@floor)};\n" <> @probe
   end
 
