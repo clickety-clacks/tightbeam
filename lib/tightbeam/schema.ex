@@ -2164,6 +2164,7 @@ defmodule Tightbeam.Schema do
     :ok = Tightbeam.CoordinatorHoldDecisions.ensure_schema(db)
     :ok = Tightbeam.HarnessProcess.ensure_fence_owners_schema(db)
     :ok = Tightbeam.RateLimitReset.ensure_schema(db)
+    :ok = Tightbeam.Wakes.ensure_terminal_retry_schema(db)
 
     if Tightbeam.ProviderAccounts.enabled?(),
       do: :ok = Tightbeam.ProviderAccounts.ensure_schema(db)

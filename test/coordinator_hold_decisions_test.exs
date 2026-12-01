@@ -494,11 +494,13 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
                  txn,
                  %{session_key: @main, harness: "claude", host: "build-host"},
                  {:opened, %{observationId: observation}},
-                 %{
-                   "data" => %{"errorKind" => "rate_limit"},
-                   "message" => "You've hit your weekly limit · resets 11:00am UTC"
-                 },
-                 observed
+                 Tightbeam.Harness.Claude.reset_deadline(
+                   %{
+                     "data" => %{"errorKind" => "rate_limit"},
+                     "message" => "You've hit your weekly limit · resets 11:00am UTC"
+                   },
+                   observed
+                 )
                )
              end)
 

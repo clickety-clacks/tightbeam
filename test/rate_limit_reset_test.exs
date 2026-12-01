@@ -1,8 +1,6 @@
 defmodule Tightbeam.RateLimitResetTest do
   use ExUnit.Case, async: true
 
-  alias Tightbeam.RateLimitReset
-
   test "session reset uses the next UTC clock time, including midnight rollover" do
     assert reset("1:30am UTC", ~U[2026-10-22 21:19:00Z]) ==
              millis(~U[2026-10-23 01:30:00Z])
@@ -42,7 +40,7 @@ defmodule Tightbeam.RateLimitResetTest do
           {"You've hit your weekly limit · resets Sep 21 at 11pm (America/Los_Angeles)",
            ~U[2026-09-20 10:00:00Z], ~U[2026-09-22 06:00:00Z]}
         ] do
-      assert RateLimitReset.from_error(
+      assert Tightbeam.Harness.Claude.reset_deadline(
                %{"data" => %{"errorKind" => "rate_limit"}, "message" => message},
                millis(observed)
              ) == millis(expected)
@@ -74,8 +72,8 @@ defmodule Tightbeam.RateLimitResetTest do
   test "only typed limits with an understood reset supply a deadline" do
     at = millis(~U[2026-10-22 21:19:00Z])
     message = "You've hit your session limit · resets 1:30am UTC"
-    assert RateLimitReset.from_error(message, at) == nil
-    assert RateLimitReset.from_error(%{"message" => message}, at) == nil
+    assert Tightbeam.Harness.Claude.reset_deadline(message, at) == nil
+    assert Tightbeam.Harness.Claude.reset_deadline(%{"message" => message}, at) == nil
 
     for text <- ["", "1:30am", "1:30am (PDT)", "25:30am UTC", "1:99am UTC", "Feb 30, 1am UTC"] do
       assert reset(text, ~U[2026-10-22 21:19:00Z]) == nil
@@ -83,7 +81,7 @@ defmodule Tightbeam.RateLimitResetTest do
   end
 
   defp reset(text, observed) do
-    RateLimitReset.from_error(
+    Tightbeam.Harness.Claude.reset_deadline(
       %{
         "data" => %{"errorKind" => "rate_limit"},
         "message" => "Internal error: You've hit your session limit · resets " <> text

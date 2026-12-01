@@ -5096,16 +5096,27 @@ defmodule Tightbeam.Gateway do
                 Tightbeam.NoticeSubmission.restore_in_txn(txn, turn, prewrite_evidence)
               end
 
-              unless HarnessHealth.pi_typed_turn_failure?(active_session, raw_reason) do
-                Tightbeam.Wakes.preserve_failed_intent_for_terminal_in_txn(txn, turn.seq)
-              end
+              assessment =
+                HarnessHealth.assess_turn_failure_in_txn(
+                  txn,
+                  active_session,
+                  turn,
+                  failed_stage,
+                  ErrorDiagnostic.diagnosed(raw_reason, diagnostic)
+                )
 
-              HarnessHealth.observe_turn_failure_in_txn(
+              Tightbeam.Wakes.preserve_failed_intent_for_terminal_in_txn(
+                txn,
+                turn.seq,
+                assessment.adapter_retry?
+              )
+
+              HarnessHealth.record_turn_failure_in_txn(
                 txn,
                 active_session,
                 turn,
                 failed_stage,
-                ErrorDiagnostic.diagnosed(raw_reason, diagnostic)
+                assessment
               )
             end
 
