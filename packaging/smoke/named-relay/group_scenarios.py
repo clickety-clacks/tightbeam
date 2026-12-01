@@ -35,8 +35,12 @@ def run(root, tb, relay, relay_env, log, watcher, wait_for, read_rows, recipient
             "work_item_id": "wi-relay-fixture", **extra,
         })["record"]["id"]
 
+    def operations(conversation):
+        return tb("sender", "people-status", {"conversation_id": conversation})["operations"]
+
     def report(conversation):
-        return tb("sender", "people-status", {"conversation_id": conversation})["operations"][-1]["report"]
+        # people-status omits "report" until the relay reports the operation.
+        return operations(conversation)[-1].get("report")
 
     def projection(shared, identity="E2E_RECEIVER"):
         return [item for item in recipient("/v2/inbox", identity=identity)["items"]
@@ -145,8 +149,11 @@ def run(root, tb, relay, relay_env, log, watcher, wait_for, read_rows, recipient
         "body": "synthetic group revision",
     })
     tick()
-    assert report(conversation)["remote_conversation_id"] == shared
-    assert report(conversation)["remote_revision"] == 2
+    # An update report carries only the new revision; the conversation binding
+    # stays on the original send operation's report.
+    history = operations(conversation)
+    assert history[0]["report"]["remote_conversation_id"] == shared
+    assert history[-1]["report"]["remote_revision"] == 2
     first, = projection(shared)
     other, = projection(shared, creator)
     assert first["request_revision"] == other["request_revision"] == 2

@@ -114,7 +114,7 @@ jobs:
               >"$pair_log" 2>&1 || status=$?
             {
               printf 'Failure fixture observed exit=%s\n' "$status"
-              sed -nE '/^(archive SHA-256 |(server|agent)\/harklight-[^ ]+\.tar\.gz: OK$|Disposable self-hosted Server listening |packaged gateway .*: verified owned process and sole loopback listener$|PASS bounded authenticated packaged people-wait$|PAIR_(FAULT|TEARDOWN|CLEANUP) )/p' "$pair_log"
+              sed -nE '/^(archive SHA-256 |(server|agent)\/harklight-[^ ]+\.tar\.gz: OK$|Disposable self-hosted Server listening |packaged gateway .*: verified owned process and sole loopback listener$|PASS bounded authenticated packaged people-wait$|PAIR_(FAULT|TEARDOWN|TEARDOWN_SCOPE|CLEANUP) )/p' "$pair_log"
             } | tee -a "$RUNNER_TEMP/relay-pair-failure.log"
             if [[ "$status" == 124 || "$status" == 137 ]]; then
               echo "::error::Failure fixture was timed out or killed. Detached-process cleanup is unverified."
