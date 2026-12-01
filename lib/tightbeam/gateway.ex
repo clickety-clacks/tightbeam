@@ -8390,9 +8390,10 @@ defmodule Tightbeam.Gateway do
       DB.transaction(db, fn txn ->
         Enum.map(harnesses, fn harness ->
           key = Tightbeam.AccountSelection.setting_key(harness)
+          change =
+            Tightbeam.AccountSelection.set_switching_in_txn(txn, harness, value, recover_fences?)
 
-          if Tightbeam.AccountSelection.set_switching_in_txn(txn, harness, value, recover_fences?) ==
-               :changed do
+          if change == :changed do
             projection = StateResources.query_config(txn, key)
 
             Tightbeam.Firehose.Publisher.committed_in_txn(txn, "config.updated", projection, %{
@@ -8400,11 +8401,23 @@ defmodule Tightbeam.Gateway do
             })
           end
 
-          {harness, value}
+          {harness, change}
         end)
       end)
 
-    %{setting: "account-switching", value: Map.new(changes)}
+    result = %{setting: "account-switching", value: Map.new(harnesses, &{&1, value})}
+
+    warnings =
+      for {harness, :changed} <- changes, value == "on" do
+        %{
+          code: "provider_agreement",
+          message:
+            "Check your agreement with the #{String.capitalize(harness)} provider " <>
+              "to see whether it allows switching between accounts."
+        }
+      end
+
+    if warnings == [], do: result, else: Map.put(result, :warnings, warnings)
   end
 
   defp config_result(db, %{params: %{action: "get", setting: "default-archetype"}}) do

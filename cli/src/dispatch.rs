@@ -4307,7 +4307,9 @@ where
             let request = build_request(&command)?;
             let mut command_failure = None;
             if let Some(result) = send_request(&endpoint, &request, None)? {
-                if matches!(command, Command::Wake { .. }) {
+                if matches!(command, Command::Wake { .. })
+                    || matches!(&command, Command::ConfigSet { setting, .. } if setting == "account-switching")
+                {
                     if let Some(warnings) = result.get("warnings").and_then(Value::as_array) {
                         for warning in warnings {
                             if let Some(message) = warning.get("message").and_then(Value::as_str) {
