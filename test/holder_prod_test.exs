@@ -296,7 +296,9 @@ defmodule Tightbeam.HolderProdTest do
                }
              })
 
-    assert deadline(ctx.db) == ctx.opened + @quiet
+    sweep(ctx.db, ctx.opened + @quiet - 1)
+    assert notices(ctx.db) == []
+
     sweep(ctx.db, ctx.opened + @quiet)
     assert [[_, "holder", "pending"]] = notices(ctx.db)
   end
