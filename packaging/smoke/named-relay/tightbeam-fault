@@ -49,9 +49,12 @@ if response.get("accepted") is not True or response.get("duplicate") is not Fals
     # Not a fresh acceptance: pass it through unchanged and keep waiting.
     sys.stdout.buffer.write(result.stdout)
     sys.exit(0)
-marker.write_text(json.dumps({
+# Publish the marker atomically so a waiter never reads a partial record.
+staged = marker.with_name(marker.name + ".partial")
+staged.write_text(json.dumps({
     "kind": payload["kind"], "event_id": payload["event_id"],
     "remote_conversation_id": payload["remote_conversation_id"],
     "accepted": True, "duplicate": False,
 }, sort_keys=True))
+os.replace(staged, marker)
 sys.exit(1)

@@ -171,7 +171,16 @@ def run(root, tb, relay, relay_env, log, watcher, wait_for, read_rows, recipient
     lost_chat_env = dict(relay_env, E2E_LOST_ACCEPT=str(marker), E2E_LOST_ACCEPT_MATCH=json.dumps({
         "kind": "chat", "remote_conversation_id": shared, "content": {"body": reply},
     }))
-    before = checkpoint()
+    def group_position(position, label):
+        # A completed group cursor is {rev, continuation, groups}; a baseline
+        # cursor still carries a resume token and has no comparable rev.
+        assert (isinstance(position, dict) and "token" not in position
+                and position.get("groups") is True and type(position.get("rev")) is int
+                and isinstance(position.get("continuation"), str)), \
+            f"{label} is not a completed group cursor: keys={sorted(position or {})}"
+        return position["continuation"], position["rev"]
+
+    before_scope, before_rev = group_position(checkpoint(), "pre-reply cursor")
     with watcher(relay, root, lost_chat_env, log):
         recipient(f"/v2/items/{other['item_id']}/replies", {"text": reply}, identity=creator)
         wait_for(marker.exists, 15, "accepted group Chat with dropped response")
@@ -198,11 +207,14 @@ def run(root, tb, relay, relay_env, log, watcher, wait_for, read_rows, recipient
         wait_for(lambda: read_rows(relay_db, "SELECT count(*) FROM events") == [(0,)],
                  30, "group event ACK after report")
         assert read_rows(gateway_db, query, (conversation,)) == wakes
-        # The retained event carries a newer group cursor; after its ACK the stored
-        # cursor has moved past the pre-reply position (later events may move it further).
-        after = checkpoint()
-        assert pending["checkpoint"] != before and after != before and after.get("groups") is True, \
-            "group cursor did not advance past the replayed event"
+        # Same group continuation throughout; the retained Chat's position is past
+        # the pre-reply rev, and after its ACK the stored cursor is at least there
+        # (later events may move it further).
+        event_scope, event_rev = group_position(pending["checkpoint"], "retained event cursor")
+        after_scope, after_rev = group_position(checkpoint(), "post-ACK cursor")
+        assert event_scope == after_scope == before_scope, "group continuation changed during replay"
+        assert before_rev < event_rev <= after_rev, \
+            f"group cursor did not advance: before={before_rev} event={event_rev} after={after_rev}"
     print("PASS group Chat replay preserves one durable wake and group cursor")
 
     send_fault = root / "agent-fault"
