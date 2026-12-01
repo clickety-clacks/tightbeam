@@ -21,6 +21,7 @@ defmodule Tightbeam.Ledger do
   alias Tightbeam.TurnLifecycle
   alias Tightbeam.DB.Txn
   alias Tightbeam.Firehose.Publisher
+  alias Tightbeam.HolderProd.TurnFinishMetrics
 
   require Logger
 
@@ -1305,15 +1306,20 @@ defmodule Tightbeam.Ledger do
   @spec finish(db(), integer(), terminal(), String.t() | nil) :: :ok | :already_terminal
   def finish(db \\ Tightbeam.DB, seq, terminal, error \\ nil, opts \\ [])
       when terminal in ~w(delivered canceled failed failed_unknown) do
-    {:ok, won} =
-      DB.transaction_then(
-        db,
-        fn txn -> finish_in_txn(txn, seq, terminal, error, opts) end,
-        fn txn, won ->
-          Tightbeam.Wakes.row_commit_in_txn(txn, [])
-          won
-        end
-      )
+    won =
+      TurnFinishMetrics.measure(db, fn ->
+        {:ok, won} =
+          DB.transaction_then(
+            db,
+            fn txn -> finish_in_txn(txn, seq, terminal, error, opts) end,
+            fn txn, won ->
+              Tightbeam.Wakes.row_commit_in_txn(txn, [])
+              won
+            end
+          )
+
+        won
+      end)
 
     if won, do: :ok, else: :already_terminal
   end

@@ -1312,9 +1312,11 @@ defmodule Tightbeam.Productions.BubbleTest do
                [source_id]
              )
 
+    :ok = Tightbeam.Org.put_setting(ctx.db, "holder-prod-mode", "sending")
+
     for interval <- 1..4 do
       at = System.system_time(:millisecond) + interval * quiet
-      assert {:ok, :ok} = DB.transaction(ctx.db, &Tightbeam.HolderProd.admit_due_in_txn(&1, at))
+      assert {:ok, {"sending", _count}} = Tightbeam.HolderProd.sweep(ctx.db, at)
     end
 
     assert {:ok, [[0]]} =

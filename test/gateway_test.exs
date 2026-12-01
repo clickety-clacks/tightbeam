@@ -42,7 +42,7 @@ defmodule Tightbeam.GatewayTest do
     effects = Tightbeam.Gateway.handler_effects(%{db: :registry_test_unused})
 
     expected =
-      ~w(post wake condition facts-read fact-demand fact-producer-claim fact-producers artifact-record artifact-get artifacts rule waive revoke-waiver withdraw operator-ask operator-rule operator-withdraw decision-requests decision-request approve-device deny-device revoke-device host-env-set host-env-list host-env-unset host-toolchain-set register-host update-clients identity-edit identity-status identity-relearn identity-repoint learn unlearn kungfu-list identity-apply kungfu-scaffold onboard promote-user add-user config harness-processes role-create role-bind role-rm role-list work-item-create work-item-handoff work-item-get work-item-trace transcript attend execution-map execution-map-select toplines topline topline-create topline-update topline-close topline-reopen topline-link-work topline-unlink-work topline-concern-create topline-concern-link-work topline-concern-unlink-work topline-work-leave-unlinked topline-placement-list work-item-list work-item-update work-item-icebox work-item-reopen work-item-close work-item-fail assign dispatch attest attests check-attest assignment-get revoke-assignment reopen-assignment repair-assignment resume-claim assignments inspect cancel critical spawn tune session-reparent session-custody-transfer assignment-opener-accept session-po-set retire assignment-commitref-correct)
+      ~w(post wake condition facts-read fact-demand fact-producer-claim fact-producers artifact-record artifact-get artifacts rule waive revoke-waiver withdraw operator-ask operator-rule operator-withdraw decision-requests decision-request approve-device deny-device revoke-device host-env-set host-env-list host-env-unset host-toolchain-set register-host update-clients identity-edit identity-status identity-relearn identity-repoint learn unlearn kungfu-list identity-apply kungfu-scaffold onboard promote-user add-user config holder-prod-report harness-processes role-create role-bind role-rm role-list work-item-create work-item-handoff work-item-get work-item-trace transcript attend execution-map execution-map-select toplines topline topline-create topline-update topline-close topline-reopen topline-link-work topline-unlink-work topline-concern-create topline-concern-link-work topline-concern-unlink-work topline-work-leave-unlinked topline-placement-list work-item-list work-item-update work-item-icebox work-item-reopen work-item-close work-item-fail assign dispatch attest attests check-attest assignment-get revoke-assignment reopen-assignment repair-assignment resume-claim assignments inspect cancel critical spawn tune session-reparent session-custody-transfer assignment-opener-accept session-po-set retire assignment-commitref-correct)
 
     expected = expected ++ ~w(assess_attachments)
 
@@ -6648,6 +6648,61 @@ defmodule Tightbeam.GatewayTest do
                  idempotency_key: "rail-dispatch:wrong-action:subject:1"
                }
              })
+  end
+
+  test "holder prod config reports persisted, environment, and built-in values", ctx do
+    Application.put_env(:tightbeam, :holder_prod_hourly_cap, 24)
+
+    on_exit(fn ->
+      Application.delete_env(:tightbeam, :holder_prod_hourly_cap)
+      Application.delete_env(:tightbeam, :holder_prod_report_only)
+      Application.delete_env(:tightbeam, :holder_prod_mode)
+    end)
+
+    base_dir = role_test_base("holder-prod-config")
+    handlers = Gateway.handlers(gateway_config(base_dir, ctx.db, 0))
+    config = handlers["config"]
+
+    run = fn params -> config.(%{origin: "user:flynn", params: params}) end
+
+    assert %{value: "off", source: "default"} =
+             run.(%{action: "get", setting: "holder-prod-mode"})
+
+    Application.put_env(:tightbeam, :holder_prod_report_only, false)
+
+    assert %{value: "off", source: "default"} =
+             run.(%{action: "get", setting: "holder-prod-mode"})
+
+    Application.put_env(:tightbeam, :holder_prod_report_only, true)
+    Application.put_env(:tightbeam, :holder_prod_mode, "sending")
+
+    assert %{value: "sending", source: "environment"} =
+             run.(%{action: "get", setting: "holder-prod-mode"})
+
+    Application.delete_env(:tightbeam, :holder_prod_mode)
+
+    for {key, boot_value, source, new_value} <- [
+          {"holder-prod-hourly-cap", 24, "environment", 8},
+          {"holder-prod-mode", "report-only", "environment", "off"},
+          {"holder-prod-quiet-minutes", 30, "default", 45}
+        ] do
+      assert %{setting: ^key, value: ^boot_value, source: ^source} =
+               run.(%{action: "get", setting: key})
+
+      assert %{code: "invalid"} =
+               run.(%{action: "set", setting: key, value: 0})
+
+      assert %{setting: ^key, value: ^new_value, source: "persisted", changed: true} =
+               run.(%{action: "set", setting: key, value: new_value})
+
+      assert %{setting: ^key, value: ^new_value, source: "persisted"} =
+               run.(%{action: "get", setting: key})
+
+      assert %{changed: false} =
+               run.(%{action: "set", setting: key, value: new_value})
+
+      assert Org.get_setting(ctx.db, key) == to_string(new_value)
+    end
   end
 
   test "config validates, persists, and controls only omitted spawn archetypes", ctx do

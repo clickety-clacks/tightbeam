@@ -68,7 +68,6 @@ defmodule Tightbeam.Acp.AdapterTest do
     end
 
     @impl true
-    def handle_cast(:holder_prod_changed, state), do: {:noreply, state}
   end
 
   # The defect this refactor exists to fix, in one assertion. A vendor
