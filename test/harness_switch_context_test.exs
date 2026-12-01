@@ -496,6 +496,35 @@ defmodule Tightbeam.HarnessSwitchContextTest do
     refute_receive {:compactor_called, _}
   end
 
+  test "known Claude entries resolve empty-catalog compaction without bypassing credentials" do
+    previous = Application.fetch_env(:tightbeam, :known_models)
+    Application.put_env(:tightbeam, :known_models, true)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, :known_models, value)
+        :error -> Application.delete_env(:tightbeam, :known_models)
+      end
+    end)
+
+    db = start_supervised!({Tightbeam.DB, path: ":memory:", name: nil})
+    :ok = Tightbeam.Schema.ensure_all(db)
+    [_, claude] = Application.fetch_env!(:tightbeam, :harness_switch_context).compactors
+    settings = %{compactors: [claude]}
+    empty = %{"claude" => {[], {:unavailable, :empty_inventory}}}
+    call = fn _, _, _ -> flunk("resolving a compactor must not invoke it") end
+    plan = runtime_plan(db, empty, settings, fn _, :anthropic -> :onboarded end, call)
+    assert {:ok, %{context_tokens: 1_000_000}} = plan.resolve.(claude)
+    assert {:error, :catalog_route_unavailable} = plan.resolve.(%{claude | effort: "invalid"})
+
+    assert {:error, :catalog_route_unavailable} =
+             plan.resolve.(%{claude | model: "arbitrary-unlisted-model"})
+
+    :ok = stop_supervised(CatalogFixture)
+    denied = runtime_plan(db, empty, settings, fn _, :anthropic -> :unavailable end, call)
+    assert {:error, :credential_unavailable} = denied.resolve.(claude)
+  end
+
   test "a real health fence steers candidates, and account quota is committed before failover" do
     host = Tightbeam.Placement.local_host_name()
     now = System.system_time(:millisecond)

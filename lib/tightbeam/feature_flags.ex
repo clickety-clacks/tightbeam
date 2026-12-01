@@ -14,4 +14,7 @@ defmodule Tightbeam.FeatureFlags do
   """
   @spec subtree_rules?() :: boolean()
   def subtree_rules?, do: Application.get_env(:tightbeam, :subtree_rules, false) == true
+
+  @doc "Whether consumers may use the shipped advisory model metadata."
+  def known_models?, do: Application.get_env(:tightbeam, :known_models, false) == true
 end
