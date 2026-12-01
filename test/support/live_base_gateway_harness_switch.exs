@@ -13,10 +13,54 @@ defmodule GuardHarnessSwitchDoorbell do
   end
 end
 
+defmodule GuardHarnessSwitchAdapter do
+  use GenServer
+  alias Tightbeam.Model
+
+  def init(parent), do: {:ok, %{parent: parent, models: %{}, next: 1, fail?: false}}
+
+  def handle_cast(:fail_next_prompt, state), do: {:noreply, %{state | fail?: true}}
+
+  def handle_call({:new_candidate_session, %Model{} = model, _cwd, _mcp, _guidance}, _, state) do
+    sid = "switch-fixture-#{state.next}"
+
+    {:reply, {:ok, sid},
+     %{state | models: Map.put(state.models, sid, model), next: state.next + 1}}
+  end
+
+  def handle_call({:apply_model, sid, model, :infinity}, _, state),
+    do: {:reply, :ok, %{state | models: Map.replace!(state.models, sid, model)}}
+
+  def handle_call({:current_model, sid}, _, state),
+    do: {:reply, Map.fetch(state.models, sid), state}
+
+  def handle_call({:knows_session?, sid}, _, state),
+    do: {:reply, Map.has_key?(state.models, sid), state}
+
+  def handle_call({:current_model_label, _sid}, _, state), do: {:reply, nil, state}
+  def handle_call({:fast_status, _sid}, _, state), do: {:reply, {:error, :unsupported}, state}
+
+  def handle_call({:close_session, sid, _opts}, _, state),
+    do: {:reply, :ok, %{state | models: Map.delete(state.models, sid)}}
+
+  def handle_call({:prompt, sid, payload, opts}, _, state) do
+    :ok = Keyword.fetch!(opts, :trace_dispatch).(4242)
+    send(state.parent, {:adapter_input, sid, payload})
+
+    result =
+      if state.fail?,
+        do: {:error, %{"message" => "for testing only: prompt failed"}},
+        else: {:ok, %{text: "fixture answer", stop_reason: "end_turn"}}
+
+    {:reply, result, %{state | fail?: false}}
+  end
+end
+
 defmodule GuardHarnessSwitch do
   import ExUnit.Assertions
 
   alias Tightbeam.{
+    Assets,
     ConnRegistry,
     DB,
     EventLog,
@@ -30,6 +74,8 @@ defmodule GuardHarnessSwitch do
   }
 
   alias Tightbeam.GatewayTurnFixture.{AdapterStub, CoordinatorStub}
+
+  @opt_out_user "switch-fixture-user"
 
   def run do
     Tightbeam.GuardGatewayFixture.run!(fn %{base: base, db: db, config: config} ->
@@ -45,7 +91,7 @@ defmodule GuardHarnessSwitch do
         model: Model.new("fable")
       })
 
-      prepare_codex!(base)
+      prepare_harness!(base, Tightbeam.Harness.Codex, "auth.json")
       {:ok, lane_registry} = Registry.start_link(keys: :unique, name: Tightbeam.LaneRegistry)
       {:ok, tasks} = Task.Supervisor.start_link(name: Tightbeam.TurnTaskSupervisor)
       {:ok, lane} = GenServer.start_link(GuardHarnessSwitchDoorbell, self())
@@ -91,7 +137,15 @@ defmodule GuardHarnessSwitch do
           %{
             state
             | hosts: fn -> %{"testhost" => %{base_dir: base, ssh: nil}} end,
-              entries: %{{"testhost", "codex"} => cache}
+              entries: %{
+                {"testhost", "codex"} => cache,
+                {"testhost", "claude"} => %{
+                  cache
+                  | entries: [
+                      %{hd(cache.entries) | family: "claude-sonnet-5", provider: :anthropic}
+                    ]
+                }
+              }
           }
         end)
 
@@ -142,12 +196,15 @@ defmodule GuardHarnessSwitch do
         after
           GenServer.stop(session_lane)
         end
+
+        GenServer.stop(coordinator)
+        prove_opt_out(base, db, config, tasks)
       after
         send(adapter, :continue_prompt)
         Supervisor.stop(tasks)
         Supervisor.stop(lane_registry)
         GenServer.stop(catalog)
-        GenServer.stop(coordinator)
+        if Process.alive?(coordinator), do: GenServer.stop(coordinator)
         GenServer.stop(adapter)
         GenServer.stop(lane)
       end
@@ -213,10 +270,303 @@ defmodule GuardHarnessSwitch do
     end
   end
 
-  defp prepare_codex!(base) do
+  defp prove_opt_out(base, db, config, tasks) do
+    prepare_harness!(base, Tightbeam.Harness.Claude, ".credentials.json")
+
+    assert {:ok, []} =
+             DB.query(db, "INSERT INTO users (userId,isAdmin,createdAt) VALUES (?1,0,1)", [
+               @opt_out_user
+             ])
+
+    {:ok, adapter} = GenServer.start_link(GuardHarnessSwitchAdapter, self())
+    {:ok, coordinator} = CoordinatorStub.start_link(adapter)
+    on = Map.put(config, :harness_switch_context_enabled, true)
+    off = Map.put(config, :harness_switch_context_enabled, false)
+    run_on = runner(on)
+    run_off = runner(off)
+
+    try do
+      with_pending_handoff(db, on, tasks, "bound-retry", fn key, source, destination ->
+        asset = Assets.put(db, base, @opt_out_user, "image/png", "proof.png", "image")
+        first = enqueue(db, key, "first input", [attachment(asset)])
+        unchanged_cutoff = Org.get(db, key).cleared_through_seq
+
+        GenServer.cast(adapter, :fail_next_prompt)
+        {first_seq, exact_payload} = run_turn(db, key, destination, first, run_off, "failed")
+        assert [%{text: text}, %{type: "image", data: image}] = exact_payload
+        assert text =~ "retained source history"
+        assert text =~ "first input"
+        assert image == Base.encode64("image")
+        assert Org.get(db, key).cleared_through_seq == unchanged_cutoff
+        assert Projection.get(db, source.id).content == "retained source history"
+
+        assert %{code: "session_config_commit_failed"} =
+                 swap(off, key, "claude", fn _txn -> raise "rollback after superseding" end)
+
+        assert Org.current_pointer(db, key).harness_session_id == destination
+        assert Org.get(db, key).cleared_through_seq == unchanged_cutoff
+        assert {:ok, [["bound", first_seq, stored]]} = handoff(db, key)
+        assert JSON.decode!(stored) |> Enum.at(1) |> Map.fetch!("data") == image
+
+        # An authorized retry uses the already-bound bytes even if the current
+        # attachment materializer would supply different bytes.
+        File.write!(Assets.file_path(base, asset.asset_id), "other")
+        retry(db, key, first_seq, first.id, "same-destination")
+        assert {_, ^exact_payload} = run_turn(db, key, destination, first, run_off, "delivered")
+
+        fresh = enqueue(db, key, "new input")
+        assert {_, "new input"} = run_turn(db, key, destination, fresh, run_on, "delivered")
+        assert_ledger(db, key, first.id, ["failed", "delivered"])
+        assert_ledger(db, key, fresh.id, ["delivered"])
+        assert Ledger.claim_next(db, key, "unexpected") == :none
+      end)
+
+      for shape <- [:pending, :bound] do
+        with_pending_handoff(db, on, tasks, "stale-#{shape}", fn key, source, destination ->
+          asset = Assets.put(db, base, @opt_out_user, "image/png", "proof.png", "image")
+          message = enqueue(db, key, "queued input", [attachment(asset)])
+
+          expected_statuses =
+            case shape do
+              :pending ->
+                ["delivered"]
+
+              :bound ->
+                GenServer.cast(adapter, :fail_next_prompt)
+
+                {seq, [text, %{type: "image"}]} =
+                  run_turn(db, key, destination, message, run_on, "failed")
+
+                assert text.text =~ "retained source history"
+                retry(db, key, seq, message.id, "after-swap")
+                File.write!(Assets.file_path(base, asset.asset_id), "other")
+                ["failed", "delivered"]
+            end
+
+          before = Org.get(db, key).cleared_through_seq
+          assert %{ok: true, conversation_handoff: "session_guidance"} = swap(off, key, "claude")
+          after_off = Org.get(db, key).cleared_through_seq
+          assert after_off > before
+
+          assert Enum.any?(
+                   Projection.list_after(db, key, nil, 50, after_off),
+                   &(&1.id == message.id)
+                 )
+
+          assert Projection.get(db, source.id).content == "retained source history"
+          assert {:ok, [["superseded", _, _]]} = handoff(db, key)
+
+          # Recreate the predecessor's persisted state. Its off switch left
+          # pending/bound status untouched, including after returning to Codex.
+          legacy_state = Atom.to_string(shape)
+
+          if shape == :bound do
+            assert %{ok: true} = swap(off, key, "codex")
+            assert Org.current_pointer(db, key).harness_session_id != destination
+          end
+
+          assert {:ok, []} =
+                   DB.query(
+                     db,
+                     "UPDATE harness_switch_contexts SET state=?1 WHERE sessionKey=?2",
+                     [
+                       legacy_state,
+                       key
+                     ]
+                   )
+
+          current_destination = Org.current_pointer(db, key).harness_session_id
+
+          {_, [text, %{data: actual}]} =
+            run_turn(db, key, current_destination, message, run_on, "delivered")
+
+          assert text.text =~ "queued input"
+          refute text.text =~ "retained source history"
+          assert actual == Base.encode64(if shape == :pending, do: "image", else: "other")
+
+          assert_ledger(db, key, message.id, expected_statuses)
+          assert Ledger.claim_next(db, key, "unexpected") == :none
+        end)
+      end
+
+      with_pending_handoff(db, on, tasks, "consumed-pending", fn key, _source, destination ->
+        first = enqueue(db, key, "already dispatched by the predecessor")
+        assert {:ok, dispatched} = Ledger.claim_next(db, key, "predecessor")
+        assert dispatched.message_id == first.id
+
+        assert :ok =
+                 Ledger.finish(db, dispatched.seq, "delivered", nil,
+                   owner_lease: dispatched.owner_lease
+                 )
+
+        assert {:ok, [["pending", nil, nil]]} = handoff(db, key)
+        fresh = enqueue(db, key, "later input")
+        assert {_, "later input"} = run_turn(db, key, destination, fresh, run_on, "delivered")
+        assert {:ok, [["superseded", nil, nil]]} = handoff(db, key)
+        assert_ledger(db, key, first.id, ["delivered"])
+        assert_ledger(db, key, fresh.id, ["delivered"])
+      end)
+    after
+      GenServer.stop(coordinator)
+      GenServer.stop(adapter)
+    end
+  end
+
+  defp runner(config) do
+    {Tightbeam.LaneManager, opts} =
+      Gateway.children(config) |> List.keyfind(Tightbeam.LaneManager, 0)
+
+    Keyword.fetch!(opts, :runner)
+  end
+
+  defp with_pending_handoff(db, config, tasks, key, verify) do
+    Org.create(db, %{
+      session_key: key,
+      display_name: key,
+      owner_user_id: @opt_out_user,
+      origin: "user:#{@opt_out_user}",
+      archetype: "default",
+      host: "testhost",
+      harness: "claude",
+      provider: "anthropic",
+      model: Model.new("claude-sonnet-5")
+    })
+
+    source = enqueue(db, key, "retained source history")
+    assert {:ok, prior} = Ledger.claim_next(db, key, "source")
+    assert prior.message_id == source.id
+    assert :ok = Ledger.finish(db, prior.seq, "delivered", nil, owner_lease: prior.owner_lease)
+
+    {:ok, lane} =
+      Tightbeam.SessionLane.start_link(
+        session_key: key,
+        db: db,
+        task_sup: tasks,
+        runner: fn _turn -> flunk("reserved lane must not claim") end,
+        settlement_reservation: make_ref()
+      )
+
+    try do
+      assert %{ok: true, conversation_handoff: "first_turn"} = swap(config, key, "codex")
+      assert {:ok, [["pending", nil, nil]]} = handoff(db, key)
+      assert Enum.any?(Projection.list_after(db, key, nil, 20, 0), &(&1.id == source.id))
+      verify.(key, source, Org.current_pointer(db, key).harness_session_id)
+    after
+      GenServer.stop(lane)
+    end
+  end
+
+  defp swap(config, key, harness, interlock \\ nil) do
+    model = if harness == "codex", do: "gpt-5.6-sol", else: "claude-sonnet-5"
+
+    Gateway.handlers(config)["tune"].(%{
+      origin: "user:#{@opt_out_user}",
+      session_key: key,
+      on_swap_interlock: interlock,
+      params: %{setting: "set_harness", harness: harness, model: model}
+    })
+  end
+
+  defp attachment(asset) do
+    %{
+      "assetId" => asset.asset_id,
+      "filename" => asset.filename,
+      "mimeType" => asset.mime_type,
+      "size" => asset.size
+    }
+  end
+
+  defp enqueue(db, key, content, attachments \\ []) do
+    {:appended, message} =
+      Projection.append(db, %{
+        session_key: key,
+        role: "user",
+        sender: "user:#{@opt_out_user}",
+        content: content,
+        attachments: attachments
+      })
+
+    assert {:ok, _} =
+             Ledger.enqueue(db, %{
+               session_key: key,
+               message_id: message.id,
+               origin: "user:#{@opt_out_user}",
+               prompt: content
+             })
+
+    message
+  end
+
+  defp run_turn(db, key, sid, message, runner, status) do
+    assert {:ok, turn} = Ledger.claim_next(db, key, "adapter-fixture")
+    assert turn.message_id == message.id
+    result = runner.(Map.put(turn, :session_key, key))
+    assert_receive {:adapter_input, ^sid, payload}, 1_000
+
+    case status do
+      "failed" ->
+        assert {:error, _} = result
+
+        assert :ok =
+                 Ledger.finish(db, turn.seq, status, "fixture failure",
+                   owner_lease: turn.owner_lease
+                 )
+
+      "delivered" ->
+        assert {:ok, %{record_in_txn: record}} = result
+        assert :ok = Tightbeam.GatewayTurnFixture.commit_success!(db, turn, record)
+    end
+
+    {turn.seq, payload}
+  end
+
+  defp retry(db, key, seq, message_id, repair_key) do
+    assignment = "asg_fixture_#{key}"
+
+    assert {:ok, []} =
+             DB.query(
+               db,
+               """
+               INSERT INTO assignments
+                 (id,subject,holderKey,openedByUser,openedAt,state,holderHarness,holderProvider)
+               VALUES (?1,'fixture',?2,?3,1,'open','codex','openai')
+               """,
+               [assignment, key, @opt_out_user]
+             )
+
+    assert {:ok, []} =
+             DB.query(db, "UPDATE turns SET assignmentId=?1 WHERE seq=?2", [assignment, seq])
+
+    assert {:ok, {:appended, attempt, id}} =
+             Ledger.repair_terminal(db, seq, assignment, repair_key, "process:fixture")
+
+    assert {:ok, {:duplicate, ^attempt, ^id}} =
+             Ledger.repair_terminal(db, seq, assignment, repair_key, "process:fixture")
+
+    assert {:ok, [[^message_id]]} =
+             DB.query(db, "SELECT messageId FROM turns WHERE seq=?1", [attempt])
+  end
+
+  defp handoff(db, key) do
+    DB.query(
+      db,
+      "SELECT state,boundTurnSeq,boundPrompt FROM harness_switch_contexts WHERE sessionKey=?1",
+      [key]
+    )
+  end
+
+  defp assert_ledger(db, key, message_id, statuses) do
+    assert DB.query(
+             db,
+             "SELECT status FROM turns WHERE sessionKey=?1 AND messageId=?2 ORDER BY seq",
+             [key, message_id]
+           ) == {:ok, Enum.map(statuses, &[&1])}
+  end
+
+  defp prepare_harness!(base, harness, credential_file) do
     %{input: %{profile: profile}} =
       Enum.find(
-        Tightbeam.Harness.Codex.conformance_vectors()["ensure_adapter"],
+        harness.conformance_vectors()["ensure_adapter"],
         &(&1.case == "local_present")
       )
 
@@ -236,10 +586,10 @@ defmodule GuardHarnessSwitch do
     File.write!(bundle, profile.patched)
     File.write!(binary, "#!/bin/sh\necho forbidden >> \"$GUARD_TRIPWIRE\"\nexit 64\n")
     File.chmod!(binary, 0o755)
-    home = Tightbeam.Homes.home_path(base, "testhost", :codex)
+    home = Tightbeam.Homes.home_path(base, "testhost", harness.id())
     File.mkdir_p!(home)
-    File.write!(Path.join(home, "auth.json"), "test-token")
-    File.chmod!(Path.join(home, "auth.json"), 0o600)
+    File.write!(Path.join(home, credential_file), "test-token")
+    File.chmod!(Path.join(home, credential_file), 0o600)
   end
 end
 

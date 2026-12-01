@@ -4227,32 +4227,32 @@ defmodule Tightbeam.Gateway do
   end
 
   defp prepare_switch_context(db, turn, session, prepared, config) do
-    if Map.get(config, :harness_switch_context_enabled, false) do
-      coordinator = Map.get(config, :adapter_coordinator, AdapterCoordinator)
-      host = session.host
+    coordinator = Map.get(config, :adapter_coordinator, AdapterCoordinator)
+
+    compactor_call = fn compactor, input, instructions ->
       cwd = Placement.holder_workdir(config, session)
 
-      compactor_call = fn compactor, input, instructions ->
-        harness_switch_compactor_call(coordinator, host, cwd, compactor, input, instructions)
-      end
+      harness_switch_compactor_call(
+        coordinator,
+        session.host,
+        cwd,
+        compactor,
+        input,
+        instructions
+      )
+    end
 
-      config =
-        config
-        |> Map.put_new(
-          :harness_switch_context,
-          Application.get_env(:tightbeam, :harness_switch_context, %{})
-        )
-        |> Map.put(:harness_switch_compactor_call, compactor_call)
+    config =
+      config
+      |> Map.put_new(
+        :harness_switch_context,
+        Application.get_env(:tightbeam, :harness_switch_context, %{})
+      )
+      |> Map.put(:harness_switch_compactor_call, compactor_call)
 
-      case HarnessSwitchContext.prepare_turn(db, turn, session, prepared, config) do
-        {:ok, prepared_turn} ->
-          {:ok, Map.put(prepared, :content, prepared_turn.prompt)}
-
-        {:error, reason} ->
-          {:error, {:context, reason}}
-      end
-    else
-      {:ok, prepared}
+    case HarnessSwitchContext.prepare_turn(db, turn, session, prepared, config) do
+      {:ok, prepared_turn} -> {:ok, Map.put(prepared, :content, prepared_turn.prompt)}
+      {:error, reason} -> {:error, {:context, reason}}
     end
   end
 
@@ -10947,11 +10947,6 @@ defmodule Tightbeam.Gateway do
               :stale -> raise "harness mutation race inside serialized tune"
             end
 
-            case Map.get(call, :on_swap_interlock) do
-              fun when is_function(fun, 1) -> fun.(txn)
-              _ -> :ok
-            end
-
             if context_enabled? do
               {:ok, _context_id} =
                 HarnessSwitchContext.capture_switch_in_txn(
@@ -10961,6 +10956,13 @@ defmodule Tightbeam.Gateway do
                   model,
                   destination_payload_evidence
                 )
+            else
+              HarnessSwitchContext.supersede_in_txn(txn, session.session_key)
+            end
+
+            case Map.get(call, :on_swap_interlock) do
+              fun when is_function(fun, 1) -> fun.(txn)
+              _ -> :ok
             end
 
             {:appended, marker} =
