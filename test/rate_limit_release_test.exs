@@ -64,7 +64,7 @@ defmodule Tightbeam.RateLimitReleaseTest do
              WHERE w.consumer='rate_limit_reset'
              """)
 
-    assert due_at == RateLimitReset.from_error(error, before_failure)
+    assert due_at == Tightbeam.Harness.Claude.reset_deadline(error, before_failure)
     fail_turn(db, "k2", error)
     assert HarnessProcess.parked?(db, @key)
 
@@ -184,6 +184,27 @@ defmodule Tightbeam.RateLimitReleaseTest do
 
     assert {:ok, [["pending"]]} =
              DB.query(db, "SELECT state FROM wakes WHERE wakeId=?1", [later.wake_id])
+  end
+
+  test "a later unknown reset keeps the existing pending wake and deadline", %{db: db} do
+    now = System.system_time(:millisecond)
+    {incident, wake} = observe_reset(db, "known-reset", reset_error(now + 3_600_000), now)
+    fail_turn(db, "k2", %{@error | "message" => "You've hit your usage limit, resets later"})
+
+    assert {:ok, [[wake_id, due_at, "pending"]]} =
+             DB.query(db, """
+             SELECT wakeId,dueAt,state FROM wakes WHERE consumer='rate_limit_reset'
+             """)
+
+    assert wake_id == wake.wake_id
+    assert due_at == wake.due_at
+    assert {:ok, {:deferred, :before_reset}} = RateLimitReset.release(db, wake)
+    assert HarnessProcess.parked?(db, @key)
+
+    make_due!(db, wake)
+    assert {:ok, :ok} = RateLimitReset.release(db, wake)
+    refute HarnessProcess.parked?(db, @key)
+    assert HarnessHealth.get(db, incident.id).state == "open"
   end
 
   test "a stale reset from a resolved incident cannot release a new hold", %{db: db} do
@@ -976,8 +997,7 @@ defmodule Tightbeam.RateLimitReleaseTest do
                  txn,
                  %{harness: :claude, host: "testhost", session_key: "k1"},
                  result,
-                 reason,
-                 at
+                 Tightbeam.Harness.Claude.reset_deadline(reason, at)
                )
 
                [[id, due_at]] =
