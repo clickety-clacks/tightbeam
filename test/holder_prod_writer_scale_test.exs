@@ -109,7 +109,7 @@ defmodule Tightbeam.HolderProdWriterScaleTest do
     for n <- 1..@holders do
       Org.create(db, %{
         session_key: "scale-holder-#{n}",
-        display_name: "Synthetic holder",
+        display_name: "Synthetic holder #{n}",
         owner_user_id: "fixture-owner",
         origin: "user:fixture-owner",
         archetype: "default",
