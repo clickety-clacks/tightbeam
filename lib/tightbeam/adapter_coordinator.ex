@@ -338,7 +338,7 @@ defmodule Tightbeam.AdapterCoordinator do
     keys = Map.keys(state.adapters)
     state = Enum.reduce(keys, state, &cancel_pending_starts(&1, &2))
 
-    case Tightbeam.HarnessProcess.begin_park_many(state.db, keys) do
+    case Tightbeam.HarnessProcess.begin_close_many(state.db, keys) do
       {:ok, pending} ->
         results =
           pending
@@ -696,7 +696,7 @@ defmodule Tightbeam.AdapterCoordinator do
   end
 
   defp do_close_adapter_one(key, state, cleanup_scope) do
-    {:ok, process_row} = Tightbeam.HarnessProcess.begin_park(state.db, key)
+    {:ok, process_row} = Tightbeam.HarnessProcess.begin_close(state.db, key)
     state = cancel_pending_starts(key, state)
 
     exited? =
@@ -772,7 +772,7 @@ defmodule Tightbeam.AdapterCoordinator do
         cancel_pending_starts(key, state, deadline)
       end)
 
-    case Tightbeam.HarnessProcess.begin_park_many_until(state.db, keys, deadline) do
+    case Tightbeam.HarnessProcess.begin_close_many_until(state.db, keys, deadline) do
       {:ok, pending} ->
         {pending, state, :ok}
 
@@ -800,7 +800,7 @@ defmodule Tightbeam.AdapterCoordinator do
 
   # Park every recorded process group at once. A serial reduce made the
   # supervisor's 30-second shutdown allowance proportional to the number of
-  # adapters, so later keys could never even reach begin_park/2 in a busy
+  # adapters, so later keys could never even reach begin_close/2 in a busy
   # gateway shutdown.
   defp start_shutdown_tasks(pending, db) do
     Enum.map(pending, fn {key, process_row} ->

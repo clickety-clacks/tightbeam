@@ -4425,7 +4425,7 @@ defmodule Tightbeam.HarnessHealthTest do
              launch_row!(ctx.db, "codex-success-overlap")
 
     assert {:ok, %{state: "park_requested", park_requested_at: close_at}} =
-             Tightbeam.HarnessProcess.begin_park(ctx.db, key)
+             Tightbeam.HarnessProcess.begin_close(ctx.db, key)
 
     assert {:resolved, %{id: ^incident_id}} =
              HarnessHealth.resolve(ctx.db, %{
@@ -4523,7 +4523,7 @@ defmodule Tightbeam.HarnessHealthTest do
     # seam AdapterCoordinator uses, and has not finished stopping its process.
     assert {:ok,
             %{launch_id: "codex-overlap", state: "park_requested", park_requested_at: close_at}} =
-             Tightbeam.HarnessProcess.begin_park(ctx.db, key)
+             Tightbeam.HarnessProcess.begin_close(ctx.db, key)
 
     _release = release_by_recovery_cycle!(ctx.db, incident_id)
 

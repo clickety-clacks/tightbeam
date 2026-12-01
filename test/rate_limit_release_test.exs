@@ -266,7 +266,7 @@ defmodule Tightbeam.RateLimitReleaseTest do
     before = fence(db)
     {_, shorter} = observe_reset(db, "new-shorter", reset_error(now + 3_600_000), now)
 
-    assert {:ok, :no_launch} = HarnessProcess.begin_park(db, @key)
+    assert {:ok, :no_launch} = HarnessProcess.begin_close(db, @key)
     assert :ok = HarnessProcess.finish_close(db, @key, :no_launch, :ok)
     manager = start_queue_runner(db)
     seq = enqueue(db, "k2")
@@ -299,7 +299,7 @@ defmodule Tightbeam.RateLimitReleaseTest do
     manager = start_queue_runner(db)
 
     for _ <- 1..2 do
-      assert {:ok, :no_launch} = HarnessProcess.begin_park(db, @key)
+      assert {:ok, :no_launch} = HarnessProcess.begin_close(db, @key)
       seq = enqueue(db, "k2")
       :ok = LaneManager.ensure_lane(manager, "k2")
       assert_queued(db, seq)
@@ -341,7 +341,7 @@ defmodule Tightbeam.RateLimitReleaseTest do
     assert :ok = HarnessProcess.complete_park(db, @key)
     upgrade_without_owners!(db)
 
-    assert {:ok, :no_launch} = HarnessProcess.begin_park(db, @key)
+    assert {:ok, :no_launch} = HarnessProcess.begin_close(db, @key)
     assert :ok = HarnessProcess.finish_close(db, @key, :no_launch, :ok)
     assert HarnessProcess.parked?(db, @key)
     assert_release_count(db, incident.id, 1)
@@ -355,7 +355,7 @@ defmodule Tightbeam.RateLimitReleaseTest do
 
   test "a proved legacy release does not clear a surviving ambiguous park", %{db: db} do
     {incident, _wake, _} = release_before_upgrade!(db)
-    assert {:ok, :no_launch} = HarnessProcess.begin_park(db, @key)
+    assert {:ok, :no_launch} = HarnessProcess.begin_close(db, @key)
     before = fence(db)
     upgrade_without_owners!(db)
     assert {:ok, []} = HarnessProcess.reconcile_failed_parks(db)
@@ -378,7 +378,7 @@ defmodule Tightbeam.RateLimitReleaseTest do
              )
 
     upgrade_without_owners!(db)
-    assert {:ok, :no_launch} = HarnessProcess.begin_park(db, @key)
+    assert {:ok, :no_launch} = HarnessProcess.begin_close(db, @key)
     assert :ok = HarnessProcess.finish_close(db, @key, :no_launch, :ok)
     assert HarnessProcess.parked?(db, @key)
     assert_wake_states(db, [{wake, "fired"}])
@@ -392,7 +392,7 @@ defmodule Tightbeam.RateLimitReleaseTest do
     tmp_dir: tmp
   } do
     seed_launch!(db)
-    assert {:ok, row} = HarnessProcess.begin_park(db, @key)
+    assert {:ok, row} = HarnessProcess.begin_close(db, @key)
     assert :ok = HarnessProcess.settle_park_results(db, [{@key, row, {:error, :kill_failed}}])
     calls = seed_readable_identity!(db, tmp)
 
@@ -401,6 +401,28 @@ defmodule Tightbeam.RateLimitReleaseTest do
     assert fence(db) == []
     assert released == ["claude:shared@testhost"]
     assert_failed_park_reconciled(db)
+  end
+
+  @tag :tmp_dir
+  test "settling a failed direct park retains an independent close on that launch", %{
+    db: db,
+    tmp_dir: tmp
+  } do
+    seed_launch!(db)
+    assert {:ok, park} = HarnessProcess.begin_park(db, @key)
+    assert {:ok, close} = HarnessProcess.begin_close(db, @key)
+
+    assert {:error, {:kill_failed, :test_refusal}} =
+             HarnessProcess.record_park_failure(db, park, :test_refusal)
+
+    calls = seed_readable_identity!(db, tmp)
+    before = fence(db)
+    assert {:ok, []} = HarnessProcess.reconcile_failed_parks(db)
+    assert_recursed_to_census(db, calls)
+    assert fence(db) == before
+
+    assert :ok = HarnessProcess.finish_close(db, @key, close, :ok)
+    assert fence(db) == []
   end
 
   for {mixed?, recursive?} <- [{false, false}, {true, false}, {true, true}] do
@@ -413,7 +435,7 @@ defmodule Tightbeam.RateLimitReleaseTest do
       {incident, wake} = observe_reset(db, "swept-reset", @error, @past)
       seed_launch!(db)
       assert {:ok, []} = DB.query(db, "UPDATE sessions SET host='other' WHERE sessionKey='k1'")
-      assert {:ok, :no_launch} = HarnessProcess.begin_park(db, {:claude, "shared", "other"})
+      assert {:ok, :no_launch} = HarnessProcess.begin_close(db, {:claude, "shared", "other"})
 
       seq = enqueue(db, "k2")
       other = enqueue(db, "k1")
@@ -424,7 +446,7 @@ defmodule Tightbeam.RateLimitReleaseTest do
       assert_queued(db, seq)
       assert_queued(db, other)
 
-      assert {:ok, row} = HarnessProcess.begin_park(db, @key)
+      assert {:ok, row} = HarnessProcess.begin_close(db, @key)
       assert :ok = HarnessProcess.settle_park_results(db, [{@key, row, {:error, :kill_failed}}])
 
       calls =
@@ -526,10 +548,10 @@ defmodule Tightbeam.RateLimitReleaseTest do
       if launch?, do: seed_launch!(db)
 
       # Cover a close begun both before and after incident opening.
-      prior = if reset_first?, do: HarnessProcess.begin_park(db, @key)
+      prior = if reset_first?, do: HarnessProcess.begin_close(db, @key)
       now = System.system_time(:millisecond)
       {incident, wake} = observe_reset(db, "close-overlap", reset_error(now + 3_600_000), now)
-      {:ok, row} = prior || HarnessProcess.begin_park(db, @key)
+      {:ok, row} = prior || HarnessProcess.begin_close(db, @key)
       assert row == :no_launch == !launch?
       before = fence(db)
       seq = enqueue(db, "k2")
@@ -585,7 +607,7 @@ defmodule Tightbeam.RateLimitReleaseTest do
     assert {:ok, :ok} = RateLimitReset.release(db, wake)
     assert fence(db) == []
 
-    assert {:ok, :no_launch} = HarnessProcess.begin_park(db, @key)
+    assert {:ok, :no_launch} = HarnessProcess.begin_close(db, @key)
     assert HarnessProcess.parked?(db, @key)
     assert :ok = HarnessProcess.finish_close(db, @key, :no_launch, :ok)
     assert fence(db) == []
@@ -595,7 +617,7 @@ defmodule Tightbeam.RateLimitReleaseTest do
 
   test "an unproved no-launch shutdown holds until coordinator boot", %{db: db} do
     {incident, wake} = observe_reset(db, "shutdown-failed", @error, @past)
-    assert {:ok, :no_launch} = HarnessProcess.begin_park(db, @key)
+    assert {:ok, :no_launch} = HarnessProcess.begin_close(db, @key)
 
     assert :ok =
              HarnessProcess.settle_park_results(db, [
@@ -619,7 +641,7 @@ defmodule Tightbeam.RateLimitReleaseTest do
   test "rearming and firing a reset preserve a failed kill", %{db: db} do
     seed_launch!(db)
     {incident, wake} = observe_reset(db, "kill-failure", @error, @past)
-    assert {:ok, row} = HarnessProcess.begin_park(db, @key)
+    assert {:ok, row} = HarnessProcess.begin_close(db, @key)
     assert :ok = HarnessProcess.settle_park_results(db, [{@key, row, {:error, :kill_failed}}])
     before = fence(db)
     seq = enqueue(db, "k2")

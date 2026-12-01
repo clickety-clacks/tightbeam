@@ -449,8 +449,16 @@ defmodule Tightbeam.HarnessProcessFixture do
     retry_key = {:claude, "shared", "retry-testhost"}
     assert {:ok, :no_launch} = HarnessProcess.begin_park(ctx.db, retry_key)
     assert HarnessProcess.fenced?(ctx.db, retry_key)
-    assert {:ok, _released} = HarnessProcess.reconcile_failed_parks(ctx.db)
+    close_key = {:claude, "shared", "closing-testhost"}
+    assert {:ok, :no_launch} = HarnessProcess.begin_close(ctx.db, close_key)
+
+    assert {:ok, ["claude:shared@retry-testhost"]} =
+             HarnessProcess.reconcile_failed_parks(ctx.db)
+
     refute HarnessProcess.fenced?(ctx.db, retry_key)
+    assert HarnessProcess.fenced?(ctx.db, close_key)
+    assert :ok = HarnessProcess.finish_close(ctx.db, close_key, :no_launch, :ok)
+    refute HarnessProcess.fenced?(ctx.db, close_key)
   end
 
   defp scenario(16, ctx) do
@@ -1671,6 +1679,12 @@ defmodule Tightbeam.HarnessProcessFixture do
       )
 
     launch_id = Keyword.fetch!(opts, :harness_process_launch_id)
+    assert {:ok, %{launch_id: ^launch_id}} = HarnessProcess.begin_close(ctx.db, key)
+
+    assert {:ok, [[generation]]} =
+             DB.query(ctx.db, "SELECT generation FROM harness_park_fences WHERE adapterKey=?1", [
+               adapter_key
+             ])
 
     {:ok, _} =
       DB.query(
@@ -1695,6 +1709,11 @@ defmodule Tightbeam.HarnessProcessFixture do
              HarnessProcess.list(ctx.db)
 
     assert HarnessProcess.fenced?(ctx.db, key)
+
+    assert {:ok, [[^generation]]} =
+             DB.query(ctx.db, "SELECT generation FROM harness_park_fences WHERE adapterKey=?1", [
+               adapter_key
+             ])
 
     refute Enum.any?(EventLog.lifecycle_events(ctx.db), fn event ->
              event.kind == "harness_launch_process_absent" and event.detail =~ launch_id

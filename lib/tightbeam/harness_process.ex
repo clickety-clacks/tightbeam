@@ -286,46 +286,50 @@ defmodule Tightbeam.HarnessProcess do
   def settle(db, launch_id, adapter_key, requester, receipt \\ nil),
     do: Tightbeam.HarnessProcess.Recovery.settle(db, launch_id, adapter_key, requester, receipt)
 
-  @doc "Atomically establish the durable park fence and return the launch it protects."
+  @doc "Establish a fence for a direct park, whose outstanding stop is tracked by the launch."
   @spec begin_park(DB.server(), tuple()) :: {:ok, row() | :no_launch}
   def begin_park(db, key) do
     DB.transaction(db, &begin_park_in_txn(&1, key))
   end
 
+  @doc "Hold admission until the coordinator finishes retiring the adapter, even without a launch."
+  @spec begin_close(DB.server(), tuple()) :: {:ok, row() | :no_launch}
+  def begin_close(db, key) do
+    DB.transaction(db, &begin_close_in_txn(&1, key))
+  end
+
   @doc false
-  @spec begin_park_many(DB.server(), [tuple()]) ::
+  @spec begin_close_many(DB.server(), [tuple()]) ::
           {:ok, [{tuple(), row() | :no_launch}]} | {:error, term()}
-  def begin_park_many(db, keys) do
+  def begin_close_many(db, keys) do
     DB.transaction(db, fn txn ->
-      Enum.map(keys, fn key -> {key, begin_park_in_txn(txn, key)} end)
+      Enum.map(keys, fn key -> {key, begin_close_in_txn(txn, key)} end)
     end)
   end
 
   @doc false
-  @spec begin_park_many_until(DB.server(), [tuple()], integer()) ::
+  @spec begin_close_many_until(DB.server(), [tuple()], integer()) ::
           {:ok, [{tuple(), row() | :no_launch}]} | {:error, term()}
-  def begin_park_many_until(db, keys, deadline) do
+  def begin_close_many_until(db, keys, deadline) do
     DB.transaction_until(
       db,
       fn txn ->
         Enum.map(keys, fn key ->
           DB.Txn.ensure_before_deadline(txn)
-          {key, begin_park_in_txn(txn, key)}
+          {key, begin_close_in_txn(txn, key)}
         end)
       end,
       deadline
     )
   end
 
-  @doc "Establish the park fence as part of a caller-owned incident transaction."
+  @doc "Establish a direct park fence inside a caller-owned transaction."
   @spec begin_park_in_txn(DB.Txn.t(), tuple()) :: row() | :no_launch
   def begin_park_in_txn(%DB.Txn{} = txn, key) do
     at = now()
     adapter_key = key_name(key)
 
     ensure_fence_in_txn(txn, adapter_key, at)
-
-    claim_close_in_txn(txn, adapter_key)
 
     case latest_unresolved_in_txn(txn, adapter_key) do
       nil ->
@@ -344,6 +348,12 @@ defmodule Tightbeam.HarnessProcess do
 
         %{row | state: "park_requested", park_requested_at: row.park_requested_at || at}
     end
+  end
+
+  defp begin_close_in_txn(txn, key) do
+    launch = begin_park_in_txn(txn, key)
+    claim_close_in_txn(txn, key_name(key))
+    launch
   end
 
   defp claim_close_in_txn(txn, adapter_key) do
@@ -379,7 +389,17 @@ defmodule Tightbeam.HarnessProcess do
     do: release_owned_fence_in_txn(txn, adapter_key, {:reset, wake_id})
 
   @doc false
-  def release_process_fence_in_txn(%DB.Txn{} = txn, adapter_key, reason \\ :process)
+  def release_process_fence_in_txn(txn, adapter_key, reason \\ :process)
+
+  def release_process_fence_in_txn(%DB.Txn{} = txn, adapter_key, :boot) do
+    # Only startup can take over a previous coordinator's close. For proved
+    # absence this runs inside the exact launch settlement transaction, so a
+    # failed fence deletion rolls back the terminal launch and owner together.
+    clear_close_in_txn(txn, adapter_key)
+    release_owned_fence_in_txn(txn, adapter_key, :process)
+  end
+
+  def release_process_fence_in_txn(%DB.Txn{} = txn, adapter_key, reason)
       when reason in [:process, :sweep],
       do: release_owned_fence_in_txn(txn, adapter_key, reason)
 
@@ -619,11 +639,7 @@ defmodule Tightbeam.HarnessProcess do
     # A failed launch-backed close leaves kill_failed in the launch ledger.
     # With no launch, there is no such evidence and failure keeps the owner.
     if result in [:ok, :already_resolved] or is_map(process_row) do
-      DB.Txn.q(
-        txn,
-        "UPDATE harness_park_fence_owners SET closePending=0 WHERE adapterKey=?1",
-        [adapter_key]
-      )
+      clear_close_in_txn(txn, adapter_key)
 
       if result in [:ok, :already_resolved] do
         release_process_fence_in_txn(txn, adapter_key)
@@ -631,6 +647,14 @@ defmodule Tightbeam.HarnessProcess do
     end
 
     :ok
+  end
+
+  defp clear_close_in_txn(txn, adapter_key) do
+    DB.Txn.q(
+      txn,
+      "UPDATE harness_park_fence_owners SET closePending=0 WHERE adapterKey=?1",
+      [adapter_key]
+    )
   end
 
   defp settle_park_result_in_txn(txn, key, process_row, result)
@@ -724,9 +748,18 @@ defmodule Tightbeam.HarnessProcess do
       )
 
     Enum.each(unresolved(db), fn row ->
-      with_cleanup_fence(db, row.adapter_key, row, true, fn ->
-        reconcile_boot_row(db, row)
-      end)
+      hold_cleanup_fence(db, row.adapter_key)
+
+      case reconcile_boot_row(db, row, :boot) do
+        :settled ->
+          :ok
+
+        result ->
+          case DB.transaction(db, &finish_close_in_txn(&1, row.adapter_key, row, result)) do
+            {:ok, :ok} -> :ok
+            {:error, reason} -> Logger.error("boot park settlement failed: #{inspect(reason)}")
+          end
+      end
     end)
 
     :ok = clear_orphan_fences(db)
@@ -746,7 +779,7 @@ defmodule Tightbeam.HarnessProcess do
         :ok
 
       row ->
-        with_cleanup_fence(db, row.adapter_key, row, false, fn ->
+        with_cleanup_fence(db, row.adapter_key, row, fn ->
           terminal_state =
             if row.state == "park_requested", do: "closed_gracefully", else: "exited"
 
@@ -760,24 +793,29 @@ defmodule Tightbeam.HarnessProcess do
   def settle_proven_dead(db, key) do
     row = latest_unresolved(db, key)
 
-    with_cleanup_fence(db, key_name(key), row, false, fn ->
+    with_cleanup_fence(db, key_name(key), row, fn ->
       if row, do: reconcile_row(db, row, "exited"), else: :already_resolved
     end)
   end
 
-  defp with_cleanup_fence(db, adapter_key, row, boot?, cleanup) do
+  defp hold_cleanup_fence(db, adapter_key) do
     {:ok, claimed?} =
       DB.transaction(db, fn txn ->
         ensure_fence_in_txn(txn, adapter_key, now())
         claim_close_in_txn(txn, adapter_key)
       end)
 
+    claimed?
+  end
+
+  defp with_cleanup_fence(db, adapter_key, row, cleanup) do
+    claimed? = hold_cleanup_fence(db, adapter_key)
     result = cleanup.()
     result = if result == :settled, do: :ok, else: result
 
     # Cleanup invoked inside a close leaves the outer close's owner in place
-    # until the coordinator retires its adapter. At boot there is no such caller.
-    if claimed? or boot? do
+    # until the coordinator retires its adapter.
+    if claimed? do
       {:ok, :ok} =
         DB.transaction(db, &finish_close_in_txn(&1, adapter_key, row, result))
     end
@@ -889,8 +927,6 @@ defmodule Tightbeam.HarnessProcess do
       resolved_at: resolved_at
     }
   end
-
-  defp reconcile_boot_row(db, row, reason \\ :process)
 
   defp reconcile_boot_row(db, %{os_pid: nil, process_group_id: nil} = row, reason) do
     case settle_for_reconcile(db, row, reason) do
