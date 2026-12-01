@@ -3480,6 +3480,59 @@ defmodule Tightbeam.Wire.RouterTest do
     refute conn.resp_body =~ "apiKey"
   end
 
+  test "session-status returns switchable IDs only inside its existing owner scope", ctx do
+    session_key = "switchable-model-owner"
+    create_session(ctx.db, session_key, ctx.device.user_id)
+    parent = self()
+
+    opts =
+      Keyword.put(ctx.opts, :session_status, fn key ->
+        send(parent, {:session_status_read, key})
+
+        %{
+          sessionKey: key,
+          switchableModels: %{status: "available", ids: ["claude-opus-5-5[1m]"]}
+        }
+      end)
+
+    owner_response =
+      conn(:get, "/api/session-status?sessionKey=#{session_key}")
+      |> put_req_header("authorization", "Bearer " <> ctx.device.token)
+      |> Router.call(Router.init(opts))
+
+    assert owner_response.status == 200
+
+    assert JSON.decode!(owner_response.resp_body)["switchableModels"] == %{
+             "status" => "available",
+             "ids" => ["claude-opus-5-5[1m]"]
+           }
+
+    assert_receive {:session_status_read, ^session_key}
+
+    {:pending, _device} =
+      Devices.pair(ctx.db, %{
+        device_id: "switchable-model-foreign-device",
+        claimed_name: "Switchable model foreign reader",
+        platform: nil,
+        model: nil
+      })
+
+    foreign =
+      Devices.approve(
+        ctx.db,
+        "switchable-model-foreign-device",
+        "switchable-model-foreign-user"
+      )
+
+    foreign_response =
+      conn(:get, "/api/session-status?sessionKey=#{session_key}")
+      |> put_req_header("authorization", "Bearer " <> foreign.token)
+      |> Router.call(Router.init(opts))
+
+    assert foreign_response.status == 404
+    refute_receive {:session_status_read, ^session_key}
+  end
+
   test "facts-read routes as a read verb and list sessions use createdAt on the wire", ctx do
     parent = self()
 

@@ -187,7 +187,10 @@ defmodule Tightbeam.Acp.Adapter do
   @doc "Canonical models the harness currently offers for a history-preserving session switch."
   @spec switchable_models(adapter(), String.t()) ::
           {:ok, [model_ref()]}
-          | {:error, :model_capability_unavailable | {:adapter_unavailable, term()}}
+          | {:error,
+             :session_not_initialized
+             | :model_capability_unavailable
+             | {:adapter_unavailable, term()}}
   def switchable_models(adapter, session_id),
     do: call(adapter, {:switchable_models, session_id}, @boot_boundary_timeout)
 
@@ -945,8 +948,16 @@ defmodule Tightbeam.Acp.Adapter do
 
   defp session_call({:switchable_models, sid}, _from, state) do
     case Map.fetch(state.switchable_models, sid) do
-      {:ok, models} -> {:reply, {:ok, models}, state}
-      :error -> {:reply, {:error, :model_capability_unavailable}, state}
+      {:ok, models} ->
+        {:reply, {:ok, models}, state}
+
+      :error ->
+        reason =
+          if MapSet.member?(state.known, sid),
+            do: :model_capability_unavailable,
+            else: :session_not_initialized
+
+        {:reply, {:error, reason}, state}
     end
   end
 
@@ -2394,10 +2405,15 @@ defmodule Tightbeam.Acp.Adapter do
   defp remember_switchable_models(state, sid, result) do
     models = canonical_offered_models(state.preset, result)
 
-    if models == [] do
-      state
-    else
-      put_in(state.switchable_models[sid], models)
+    case model_config_option(result) do
+      %{"options" => []} ->
+        put_in(state.switchable_models[sid], [])
+
+      _ when models == [] ->
+        update_in(state.switchable_models, &Map.delete(&1, sid))
+
+      _ ->
+        put_in(state.switchable_models[sid], models)
     end
   end
 

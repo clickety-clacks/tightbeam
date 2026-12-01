@@ -337,6 +337,13 @@ defmodule Tightbeam.GatewayTest do
     def handle_call({:fast_status, _sid}, _from, state),
       do: {:reply, {:error, :fast_unsupported}, state}
 
+    def handle_call({:switchable_models, sid}, _from, {parent, opts} = state) do
+      send(parent, {:switchable_models_read, sid})
+
+      {:reply, Keyword.get(opts, :switchable_models, {:error, :model_capability_unavailable}),
+       state}
+    end
+
     def handle_call({:close_session, sid, _opts}, from, state),
       do: handle_call({:close_session, sid}, from, state)
 
@@ -8425,6 +8432,64 @@ defmodule Tightbeam.GatewayTest do
              model: configured.family,
              context: configured.context,
              effort: configured.effort
+           }
+
+    assert status.switchableModels == %{status: "not_initialized", ids: []}
+  end
+
+  test "session_status exposes only the current session's adapter-confirmed model refs", ctx do
+    Archetypes.load!(role_test_base("session-status-switchable-models"))
+    Org.append_pointer(ctx.db, "k1", "switchable-session", "created")
+
+    adapter =
+      start_supervised!(
+        {TuneAdapterStub,
+         {self(),
+          resident: true,
+          switchable_models:
+            {:ok,
+             [
+               Model.new("claude-opus-5-5"),
+               Model.new("claude-opus-5-5", context: "1m")
+             ]}}}
+      )
+
+    start_supervised!({CoordinatorStub, {adapter, self()}})
+
+    status = Gateway.session_status("k1", ctx.db)
+
+    assert status.switchableModels == %{
+             status: "available",
+             ids: ["claude-opus-5-5", "claude-opus-5-5[1m]"]
+           }
+
+    assert_receive {:switchable_models_read, "switchable-session"}
+
+    :sys.replace_state(adapter, fn {parent, opts} ->
+      {parent, Keyword.put(opts, :switchable_models, {:ok, []})}
+    end)
+
+    assert Gateway.session_status("k1", ctx.db).switchableModels == %{
+             status: "empty",
+             ids: []
+           }
+
+    :sys.replace_state(adapter, fn {parent, opts} ->
+      {parent, Keyword.put(opts, :switchable_models, {:error, :model_capability_unavailable})}
+    end)
+
+    assert Gateway.session_status("k1", ctx.db).switchableModels == %{
+             status: "unsupported",
+             ids: []
+           }
+
+    :sys.replace_state(adapter, fn {parent, opts} ->
+      {parent, Keyword.put(opts, :switchable_models, {:error, :session_not_initialized})}
+    end)
+
+    assert Gateway.session_status("k1", ctx.db).switchableModels == %{
+             status: "not_initialized",
+             ids: []
            }
   end
 

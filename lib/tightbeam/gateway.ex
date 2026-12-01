@@ -3248,6 +3248,7 @@ defmodule Tightbeam.Gateway do
                 &Map.merge(%{name: &1.name, provider: session.provider}, wire_model(&1))
               )
           },
+          switchableModels: live_switchable_models(db, session),
           runtimeStatus: runtime_projection.status,
           runtimeChanges: Tightbeam.RuntimeChanges.status(db, session_key),
           lastTurnError: last_turn_error,
@@ -3285,6 +3286,37 @@ defmodule Tightbeam.Gateway do
       %{status: "known", model: model, label: Adapter.current_model_label(adapter, sid)}
     else
       _ -> %{status: "unknown", model: nil, label: nil}
+    end
+  end
+
+  defp live_switchable_models(db, session) do
+    case Org.current_pointer(db, session.session_key) do
+      %{harness_session_id: sid} ->
+        case resident_adapter(session) do
+          {:ok, adapter, _generation} ->
+            case Adapter.switchable_models(adapter, sid) do
+              {:ok, []} ->
+                %{status: "empty", ids: []}
+
+              {:ok, models} ->
+                %{status: "available", ids: Enum.map(models, &Model.to_ref/1)}
+
+              {:error, :session_not_initialized} ->
+                %{status: "not_initialized", ids: []}
+
+              {:error, :model_capability_unavailable} ->
+                %{status: "unsupported", ids: []}
+
+              {:error, _reason} ->
+                %{status: "unavailable", ids: []}
+            end
+
+          {:error, _reason} ->
+            %{status: "unavailable", ids: []}
+        end
+
+      _ ->
+        %{status: "not_initialized", ids: []}
     end
   end
 

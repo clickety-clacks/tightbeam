@@ -94,6 +94,57 @@ defmodule Tightbeam.Acp.AdapterTest do
              Adapter.current_model(adapter, "sess-1")
   end
 
+  test "session/new exposes Claude switchable variants before any model prompt" do
+    {adapter, capture_path} =
+      start_adapter(harness: :claude, fail_mode: "claude-switchable-variants")
+
+    assert {:ok, "sess-1"} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+    assert {:ok, offered} = Adapter.switchable_models(adapter, "sess-1")
+
+    assert Enum.map(offered, &Model.to_ref/1) == [
+             "claude-opus-5-5",
+             "claude-fable-5[1m]"
+           ]
+
+    assert {:error, :session_not_initialized} =
+             Adapter.switchable_models(adapter, "unrelated-session")
+
+    requests = captured_requests(capture_path)
+    assert Enum.any?(requests, &(&1["method"] == "session/new"))
+    refute Enum.any?(requests, &(&1["method"] == "session/prompt"))
+  end
+
+  test "session/new exposes Codex switchable variants before any model prompt" do
+    {adapter, capture_path} =
+      start_adapter(harness: :codex, fail_mode: "codex-switchable-variants")
+
+    assert {:ok, "sess-1"} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+    assert {:ok, offered} = Adapter.switchable_models(adapter, "sess-1")
+
+    assert Enum.map(offered, &Model.to_ref/1) == ["gpt-5.6-sol", "gpt-5.6-terra"]
+    refute Enum.any?(captured_requests(capture_path), &(&1["method"] == "session/prompt"))
+  end
+
+  test "switchable models distinguish a missing advertisement from an explicit empty list" do
+    for fail_mode <- [
+          "no-config-options-advertisement",
+          "missing-model-option-advertisement",
+          "empty-model-advertisement"
+        ] do
+      {adapter, _capture_path} = start_adapter(fail_mode: fail_mode)
+      assert {:ok, "sess-1"} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+
+      case fail_mode do
+        "empty-model-advertisement" ->
+          assert {:ok, []} = Adapter.switchable_models(adapter, "sess-1")
+
+        _ ->
+          assert {:error, :model_capability_unavailable} =
+                   Adapter.switchable_models(adapter, "sess-1")
+      end
+    end
+  end
+
   # Effort is never rendered into the model value: it is a separate config
   # option, so an effort-bearing selection sends a BARE family as the model.
   test "the model value the harness receives never carries our effort" do
@@ -280,28 +331,46 @@ defmodule Tightbeam.Acp.AdapterTest do
         return { value, name: value };
     }
   };
-  const configOptions = (sid) => ({ configOptions: [
-    ...(failMode.startsWith("fast-") ? [{
-      id: failMode === "fast-live-codex" ? "fast-mode" : "fast",
-      name: "Fast mode",
-      type: failMode === "fast-live-codex" ? "boolean" : "select",
-      currentValue: Object.hasOwn(fastValues, sid)
-        ? fastValues[sid]
-        : (failMode === "fast-live-codex" ? false : "off"),
-      options: failMode === "fast-live-codex"
-        ? [{ value: true, name: "On" }, { value: false, name: "Off" }]
-        : [{ value: "on", name: "On" }, { value: "off", name: "Off" }]
-    }] : []),
-    {
-      id: "model",
-      currentValue: models[sid] || (failMode === "cursor-wire-enum" ? "auto-smart[optimize_for=balanced]" : "haiku"),
-      options: failMode === "cursor-wire-enum"
-        ? cursorWireOptions
-        : (offeredModels[sid] || defaultOfferedModels).map(publicModelOption)
-    },
-    { id: "effort", currentValue: efforts[sid] || "default" },
-    { id: "reasoning_effort", currentValue: efforts[sid] || "medium" }
-  ] });
+  const configOptions = (sid) => {
+    if (failMode === "no-config-options-advertisement") return {};
+
+    const modelOptions = failMode === "empty-model-advertisement"
+      ? []
+      : failMode === "claude-switchable-variants"
+        ? [
+            { value: "claude-opus-5-5", name: "claude-opus-5-5" },
+            { value: "claude-fable-5[1m]", name: "claude-fable-5[1m]" }
+          ]
+        : failMode === "codex-switchable-variants"
+          ? [
+              { value: "gpt-5.6-sol", name: "gpt-5.6-sol" },
+              { value: "gpt-5.6-terra", name: "gpt-5.6-terra" }
+            ]
+          : failMode === "cursor-wire-enum"
+            ? cursorWireOptions
+            : (offeredModels[sid] || defaultOfferedModels).map(publicModelOption);
+
+    return { configOptions: [
+      ...(failMode.startsWith("fast-") ? [{
+        id: failMode === "fast-live-codex" ? "fast-mode" : "fast",
+        name: "Fast mode",
+        type: failMode === "fast-live-codex" ? "boolean" : "select",
+        currentValue: Object.hasOwn(fastValues, sid)
+          ? fastValues[sid]
+          : (failMode === "fast-live-codex" ? false : "off"),
+        options: failMode === "fast-live-codex"
+          ? [{ value: true, name: "On" }, { value: false, name: "Off" }]
+          : [{ value: "on", name: "On" }, { value: "off", name: "Off" }]
+      }] : []),
+      ...(failMode === "missing-model-option-advertisement" ? [] : [{
+        id: "model",
+        currentValue: models[sid] || (failMode === "cursor-wire-enum" ? "auto-smart[optimize_for=balanced]" : "haiku"),
+        options: modelOptions
+      }]),
+      { id: "effort", currentValue: efforts[sid] || "default" },
+      { id: "reasoning_effort", currentValue: efforts[sid] || "medium" }
+    ] };
+  };
   const capture = (m) => fs.appendFileSync(capturePath, JSON.stringify({ method: m.method, clientCapabilities: m.params.clientCapabilities, mcpServers: m.params.mcpServers, modeId: m.params.modeId, configId: m.params.configId, value: m.params.value, cwd: m.params.cwd, sessionId: m.params.sessionId, prompt: m.params.prompt, meta: m.params._meta }) + "\n");
   let pendingPrompt = null;
   const stalledPrompts = new Map();
