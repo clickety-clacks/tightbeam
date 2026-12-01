@@ -192,6 +192,9 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
     {status, ready?, output} = await_exit(boot(runtime, db, false))
     assert {status, ready?} == {0, true}, "restart did not complete:\n#{output}"
     assert provider_schema?(db)
+    assert sqlite(db, "SELECT name FROM sqlite_schema WHERE name = 'account_writer_leases'") ==
+             "account_writer_leases\n"
+
     assert intact?(db)
     assert preserved_rows(db) == original
   end

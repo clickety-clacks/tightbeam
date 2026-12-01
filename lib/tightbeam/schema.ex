@@ -2166,8 +2166,10 @@ defmodule Tightbeam.Schema do
     :ok = Tightbeam.RateLimitReset.ensure_schema(db)
     :ok = Tightbeam.Wakes.ensure_terminal_retry_schema(db)
 
-    if Tightbeam.ProviderAccounts.enabled?(),
-      do: :ok = Tightbeam.ProviderAccounts.ensure_schema(db)
+    if Tightbeam.ProviderAccounts.enabled?() do
+      :ok = Tightbeam.ProviderAccounts.ensure_schema(db)
+      :ok = Tightbeam.AccountWriter.ensure_schema(db)
+    end
 
     case DB.finish_schema(db) do
       :ok -> :ok
