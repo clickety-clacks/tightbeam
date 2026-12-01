@@ -229,9 +229,13 @@ defmodule Tightbeam.Readiness do
   defp binary_state(module, true, config), do: local_binary_state(module, config)
 
   defp local_binary_state(module, config) do
-    probe = Map.get(config, :harness_binary_probe, &Placement.harness_binary_probe/2)
+    result =
+      case config[:harness_binary_probe] do
+        nil -> Placement.harness_binary_probe(module.id(), Map.put_new(config, :db, Tightbeam.DB))
+        probe -> probe.(module.id(), Path.join(config.base_dir, "bin"))
+      end
 
-    case probe.(module.id(), Path.join(config.base_dir, "bin")) do
+    case result do
       # The version string is doctor's to display; readiness needs only the
       # runnable/broken verdict, so it keeps the axis a plain three-state fact.
       {:ok, %{version: _version}} -> :runnable
@@ -469,6 +473,10 @@ defmodule Tightbeam.Readiness do
   # credential cannot fix; naming them here is O5's whole point.
   defp binary_line(%{binary: :runnable}), do: nil
   defp binary_line(%{binary: {:unknown, _reason}}), do: nil
+
+  defp binary_line(%{harness: wire, host: host, binary: {:broken, %{message: message}}}) do
+    "#{wire} CLI on #{host} CANNOT RUN. #{message} Re-check with: mix tightbeam.doctor"
+  end
 
   defp binary_line(%{harness: wire, host: host, binary: {:broken, reason}}) do
     "#{wire} CLI on #{host} CANNOT RUN (#{describe_binary_failure(reason)}). No turn can " <>

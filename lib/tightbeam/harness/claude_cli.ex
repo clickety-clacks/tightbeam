@@ -6,6 +6,7 @@ defmodule Tightbeam.Harness.ClaudeCli do
   # The pinned ACP's bundled CLI meets Anthropic's minimum for Opus 5.5.
   @floor "2.1.280"
   @timeout_ms 10_000
+  @selection_env_names ["PATH", "CLAUDE_CODE_EXECUTABLE"]
 
   @probe ~S"""
   const fs = require('node:fs');
@@ -85,11 +86,25 @@ defmodule Tightbeam.Harness.ClaudeCli do
 
   @doc "Check and pin the executable on the launch host before the adapter is started."
   def prepare_launch(opts, host, run) do
+    with {:ok, selection} <- select(opts, host, run) do
+      {:ok, put_executable(opts, selection["executable"])}
+    end
+  end
+
+  @doc false
+  def probe(opts, host, run) do
+    with {:ok, selection} <- select(opts, host, run) do
+      {:ok, %{bin: selection["executable"], version: selection["version"]}}
+    end
+  end
+
+  @doc false
+  def selection_env_names, do: @selection_env_names
+
+  defp select(opts, host, run) do
     case Support.bounded_run(run, command(opts), @timeout_ms) do
       {:ok, {output, 0}} when is_binary(output) ->
-        with {:ok, selection} <- selection_result(output, host) do
-          {:ok, put_executable(opts, selection["executable"])}
-        end
+        selection_result(output, host)
 
       _ ->
         refusal(host, "could not check the Claude Code executable on the launch host")
@@ -144,7 +159,7 @@ defmodule Tightbeam.Harness.ClaudeCli do
       env =
         opts
         |> Keyword.get(:env, [])
-        |> Enum.filter(fn {name, _} -> name in ["PATH", "CLAUDE_CODE_EXECUTABLE"] end)
+        |> Enum.filter(fn {name, _} -> name in @selection_env_names end)
         |> Enum.map(fn {name, value} -> name <> "=" <> value end)
 
       ["/usr/bin/env" | env ++ selection_args(adapter, Keyword.fetch!(opts, :cwd))]

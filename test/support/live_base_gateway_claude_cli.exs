@@ -1,5 +1,5 @@
 import ExUnit.Assertions
-alias Tightbeam.{AdapterCoordinator, Gateway, Placement}
+alias Tightbeam.{AdapterCoordinator, Gateway, Placement, Readiness}
 alias Tightbeam.Harness.{Claude, Support}
 
 write_executable = fn path, body ->
@@ -20,7 +20,6 @@ Tightbeam.GuardGatewayFixture.run!(fn %{base: base, config: config, db: db} ->
   """)
 
   path_cli = Path.join(bin, "claude")
-  write_executable.(path_cli, "echo '2.1.207 (Claude Code)'")
 
   root = Path.join(base, "adapters")
   installed = Claude.installed_adapter(root)
@@ -67,6 +66,101 @@ Tightbeam.GuardGatewayFixture.run!(fn %{base: base, config: config, db: db} ->
   entry = Path.join(dist, "index.js")
   write_executable.(entry, "exec #{node} #{Support.shell_quote(protocol)}")
   File.ln_s!(entry, installed)
+
+  guarded_path = System.fetch_env!("PATH")
+  System.put_env("PATH", bin)
+  cold_config = Map.delete(config, :db)
+  fresh_base = Path.join(base, "fresh")
+  fresh = %{cold_config | base_dir: fresh_base}
+  refute System.find_executable("claude")
+
+  assert {:error, {:no_harness_cli, missing}} = Gateway.preflight(fresh)
+  assert missing =~ "no usable harness CLI is installed"
+  assert missing =~ "ensure it is on PATH"
+  refute File.exists?(Path.join(fresh_base, "state.db"))
+
+  write_executable.(path_cli, "echo '2.1.322 (Claude Code)'")
+  assert {:ok, [:claude]} = Gateway.preflight(fresh)
+  File.rm!(path_cli)
+  refute File.exists?(Path.join(fresh_base, "state.db"))
+
+  codex = Path.join(bin, "codex")
+  write_executable.(codex, "echo 'codex-cli 1.2.3'")
+  assert {:ok, [:codex]} = Gateway.preflight(fresh)
+
+  assert %{default_harness: :codex, default_model: codex_model} =
+           Tightbeam.Application.apply_installed_defaults(fresh, [:codex])
+
+  assert codex_model == Tightbeam.Harness.Codex.default_model()
+  File.rm!(codex)
+
+  # The installed launch path works without a standalone Claude on PATH.
+  write_executable.(bundled_cli, "echo '2.1.280 (Claude Code)'")
+  assert {:ok, [:claude]} = Gateway.preflight(cold_config)
+
+  assert {:ok, %{bin: ^bundled_cli, version: "2.1.280"}} =
+           Placement.harness_binary_probe(:claude, cold_config)
+
+  assert %{binary: :runnable, adapter: :present} =
+           config
+           |> Readiness.summary(:no_fixture_catalog)
+           |> Map.fetch!(:harnesses)
+           |> Enum.find(&(&1.harness == "claude"))
+
+  # The same adapter override used by launch also makes this install visible.
+  File.rm!(installed)
+  override_target = Map.put(cold_config, :harness_target_overrides, %{adapter_binary: entry})
+  assert {:ok, [:claude]} = Gateway.preflight(override_target)
+  File.ln_s!(entry, installed)
+
+  write_executable.(path_cli, "echo '2.1.322 (Claude Code)'")
+  old = Path.join(base, "old-claude")
+  write_executable.(old, "echo '2.1.207 (Claude Code)'")
+
+  System.put_env("CLAUDE_CODE_EXECUTABLE", old)
+
+  assert_raise RuntimeError,
+               ~r/CLAUDE_CODE_EXECUTABLE override reports 2.1.207.*2.1.280 or newer/,
+               fn ->
+                 Gateway.preflight(cold_config)
+               end
+
+  System.delete_env("CLAUDE_CODE_EXECUTABLE")
+
+  # Preflight has no database owner parameter. It uses the same stored
+  # host-local toolchain and executable override that the running summary uses.
+  assert {:ok, _} = Placement.set_toolchain_dirs(db, "testhost", [bin], "test")
+
+  assert {:ok, _} =
+           Placement.set_env_overlay(
+             db,
+             "testhost",
+             "claude",
+             "CLAUDE_CODE_EXECUTABLE",
+             "./old-claude",
+             "test"
+           )
+
+  write_executable.(codex, "echo 'codex-cli 1.2.3'")
+  assert {:ok, [:codex]} = Gateway.preflight(cold_config)
+
+  summary = Readiness.summary(config, :no_fixture_catalog)
+
+  assert %{binary: {:broken, %{message: denied}}} =
+           Enum.find(summary.harnesses, &(&1.harness == "claude"))
+
+  assert denied =~ "CLAUDE_CODE_EXECUTABLE override reports 2.1.207"
+  assert Enum.any?(Readiness.render(summary, config), &(&1 =~ denied))
+  Placement.unset_env_overlay(db, "testhost", "claude", "CLAUDE_CODE_EXECUTABLE")
+  File.rm!(codex)
+
+  # Check the registered toolchain even when ambient PATH cannot find Node.
+  System.put_env("PATH", "")
+  assert {:ok, [:claude]} = Gateway.preflight(cold_config)
+  System.put_env("PATH", guarded_path)
+
+  write_executable.(path_cli, "echo '2.1.207 (Claude Code)'")
+  write_executable.(bundled_cli, "echo '2.1.207 (Claude Code)'")
 
   assert {:ok, _} = Placement.set_toolchain_dirs(db, "testhost", [bin], "test")
 

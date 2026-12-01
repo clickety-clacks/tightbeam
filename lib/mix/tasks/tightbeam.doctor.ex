@@ -70,7 +70,16 @@ defmodule Mix.Tasks.Tightbeam.Doctor do
     hosts = Keyword.fetch!(inputs, :hosts)
     local_host_name = Keyword.fetch!(inputs, :local_host_name)
     cli_bin = Keyword.get(inputs, :cli_bin, Path.join(base_dir, "bin"))
-    binary_probe = Keyword.get(inputs, :harness_binary_probe, &Placement.harness_binary_probe/2)
+
+    binary_probe =
+      Keyword.get(inputs, :harness_binary_probe, fn harness, bin ->
+        Placement.harness_binary_probe(harness, %{
+          base_dir: base_dir,
+          cli_bin: bin,
+          cwd: Application.get_env(:tightbeam, :cwd, File.cwd!())
+        })
+      end)
+
     credential_probe = Keyword.get(inputs, :credential_state, fn _provider -> :unknown end)
     terminal_incidents = Keyword.get(inputs, :terminal_incidents, [])
     suppressed = MapSet.new(terminal_incidents, &{&1.host, &1.harness})
@@ -528,6 +537,15 @@ defmodule Mix.Tasks.Tightbeam.Doctor do
 
   defp harness_binary_check({:ok, %{version: version}}, harness) do
     check("harness_binary:#{harness}", true, version, "")
+  end
+
+  defp harness_binary_check({:error, %{message: message}}, harness) do
+    check(
+      "harness_binary:#{harness}",
+      false,
+      message,
+      "Correct the executable problem above, then re-run mix tightbeam.doctor."
+    )
   end
 
   defp harness_binary_check({:error, reason}, harness) do

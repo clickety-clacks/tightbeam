@@ -446,7 +446,7 @@ defmodule Tightbeam.Gateway do
   """
   @spec preflight(config()) :: {:ok, [atom()]} | {:error, {:no_harness_cli, String.t()}}
   def preflight(config) do
-    with {:ok, installed} <- harness_binary_readiness(Path.join(config.base_dir, "bin")) do
+    with {:ok, installed} <- harness_binary_readiness(config) do
       # Readiness only. Identity writes require the persistent DB's admission
       # and occur in Boot or guarded direct Gateway composition, not here.
       {:ok, installed}
@@ -733,10 +733,10 @@ defmodule Tightbeam.Gateway do
 
   defp provision_detail(_name, reason), do: inspect(reason)
 
-  defp harness_binary_readiness(cli_bin) do
+  defp harness_binary_readiness(config) do
     results =
       Enum.map(Harness.all(), fn module ->
-        {module.id(), Placement.harness_binary_probe(module.id(), cli_bin)}
+        {module.id(), Placement.harness_binary_probe(module.id(), config)}
       end)
 
     cond do
@@ -753,7 +753,7 @@ defmodule Tightbeam.Gateway do
         # different facts; probing both and reporting one is the house defect.
         for {harness, {:error, reason}} <- results do
           Logger.warning(
-            "harness #{harness} is installed but CANNOT RUN: " <>
+            "harness #{harness} CANNOT RUN: " <>
               describe_probe_failure(reason) <>
               " — no session will be placed on it until this is fixed."
           )
@@ -784,7 +784,7 @@ defmodule Tightbeam.Gateway do
             "#{harness}: #{reason}"
           end)
 
-        raise "no usable harness CLI is installed (#{detail}). Install a registered harness CLI and ensure it is on PATH."
+        raise "no usable harness CLI is installed (#{detail}). Resolve the reported executable problems, then run `tightbeam doctor`."
     end
   end
 
@@ -792,6 +792,8 @@ defmodule Tightbeam.Gateway do
 
   defp describe_probe_failure({:exec_failed, detail}),
     do: "its CLI is on PATH but failed to execute (#{String.trim(detail)})"
+
+  defp describe_probe_failure(%{message: message}), do: message
 
   defp describe_probe_failure(other), do: inspect(other)
 

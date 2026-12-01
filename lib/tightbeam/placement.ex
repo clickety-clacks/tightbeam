@@ -1747,22 +1747,90 @@ defmodule Tightbeam.Placement do
 
   @doc """
   Resolve and execute a harness CLI's version command without contacting the
-  harness service. Codex prefers the projected operator-controlled shim.
+  harness service. A gateway config supplies the local installed-adapter
+  context. A CLI bin directory alone performs standalone detection.
   """
-  @spec harness_binary_probe(atom(), String.t(), keyword()) ::
+  @spec harness_binary_probe(atom(), map() | String.t(), keyword()) ::
           {:ok, %{bin: String.t(), version: String.t()}}
           | {:error, :not_found}
           | {:error, {:exec_failed, String.t()}}
           | {:error, Harness.launch_refusal()}
-  def harness_binary_probe(harness, cli_bin, opts \\ []) do
-    module = Harness.module!(harness)
+  def harness_binary_probe(harness, config_or_bin, opts \\ [])
 
-    Harness.probe_cli(module, %{
+  def harness_binary_probe(harness, %{base_dir: base_dir} = config, opts) do
+    module = Harness.module!(harness)
+    host = local_host_name()
+    local = %{base_dir: base_dir, ssh: nil}
+    context = harness_target(config, host, local, Map.get(config, :sh, &system_cmd/1))
+
+    target =
+      context
+      |> Map.merge(binary_probe_target(local_cli_bin(config), opts))
+      |> Map.merge(%{
+        cwd: Map.get(config, :cwd, File.cwd!()),
+        selector_run: config[:sh_out] || (&system_cmd_out/1),
+        local_probe_env: fn names -> local_probe_env(config, host, module.wire_name(), names) end
+      })
+
+    Harness.probe_cli(module, target)
+  end
+
+  def harness_binary_probe(harness, cli_bin, opts) do
+    Harness.probe_cli(Harness.module!(harness), binary_probe_target(cli_bin, opts))
+  end
+
+  defp binary_probe_target(cli_bin, opts) do
+    %{
       cli_bin: cli_bin,
       find_executable: Keyword.get(opts, :find_executable, &System.find_executable/1),
       timeout: Keyword.get(opts, :timeout, 2_000),
       run: Keyword.get(opts, :run, &system_cmd/1)
-    })
+    }
+  end
+
+  defp local_probe_env(config, host, harness, names) do
+    {dirs, overrides} =
+      read_local_probe_settings(config, fn read ->
+        dirs =
+          read.("SELECT dir FROM host_toolchain_dirs WHERE host=?1 ORDER BY position", [host])
+          |> Enum.map(fn [dir] -> dir end)
+
+        names_sql = Enum.map_join(names, ",", fn _ -> "?" end)
+
+        overrides =
+          read.(
+            """
+            SELECT name,value FROM harness_env_overlays
+            WHERE host=? AND harness=? AND name IN (#{names_sql})
+            ORDER BY name
+            """,
+            [host, harness | names]
+          )
+          |> Enum.map(fn [name, value] -> {name, value} end)
+
+        {dirs, overrides}
+      end)
+
+    local = if dirs == [], do: %{ssh: nil}, else: %{ssh: nil, toolchain_dirs: dirs}
+    [{"PATH", adapter_path(config, local)} | overrides]
+  end
+
+  defp read_local_probe_settings(%{db: db}, read) when not is_nil(db) do
+    read.(fn sql, params ->
+      {:ok, rows} = DB.query(db, sql, params)
+      rows
+    end)
+  end
+
+  defp read_local_probe_settings(config, read) do
+    # The installed-adapter preflight runs before the database owner starts.
+    # Read only the existing local executable settings.
+    case Tightbeam.LiveBaseAdmission.read_existing_state(config.base_dir, fn conn ->
+           read.(&DB.run_query(conn, &1, &2))
+         end) do
+      {:ok, settings} -> settings
+      :absent -> {[], []}
+    end
   end
 
   defp auth_event_handler(config, host, module) do
