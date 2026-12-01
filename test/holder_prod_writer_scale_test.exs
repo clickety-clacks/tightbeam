@@ -169,17 +169,19 @@ defmodule Tightbeam.HolderProdWriterScaleTest do
 
     for offset <- 0..(@past_wakes - 1)//20_000 do
       assert {:ok, []} =
-               DB.query(
-                 db,
-                 """
-                 WITH RECURSIVE seq(n) AS (SELECT ?1+1 UNION ALL SELECT n+1 FROM seq WHERE n<?1+20000)
-                 INSERT INTO wakes(wakeId,sessionKey,origin,prompt,dueAt,createdAt,state,firedAt)
-                 SELECT 'history-wake-'||n,'scale-holder-'||((n-1)%?2+1),'process:fixture',
-                        'Synthetic historical prompt',?3+n,?3+n,'fired',?3+n
-                 FROM seq
-                 """,
-                 [offset, @holders, at - 72 * @hour]
-               )
+               DB.transaction(db, fn txn ->
+                 Txn.q(
+                   txn,
+                   """
+                   WITH RECURSIVE seq(n) AS (SELECT ?1+1 UNION ALL SELECT n+1 FROM seq WHERE n<?1+20000)
+                   INSERT INTO wakes(wakeId,sessionKey,origin,prompt,dueAt,createdAt,state,firedAt)
+                   SELECT 'history-wake-'||n,'scale-holder-'||((n-1)%?2+1),'process:fixture',
+                          'Synthetic historical prompt',?3+n,?3+n,'fired',?3+n
+                   FROM seq
+                   """,
+                   [offset, @holders, at - 72 * @hour]
+                 )
+               end)
     end
   end
 end
