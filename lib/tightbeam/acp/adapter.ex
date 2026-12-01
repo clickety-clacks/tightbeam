@@ -74,6 +74,7 @@ defmodule Tightbeam.Acp.Adapter do
     models: %{},
     unprompted: MapSet.new(),
     switchable_models: %{},
+    advertised_model_ids: %{},
     config_options: %{},
     operations: %{},
     operation_queue: [],
@@ -193,6 +194,16 @@ defmodule Tightbeam.Acp.Adapter do
              | {:adapter_unavailable, term()}}
   def switchable_models(adapter, session_id),
     do: call(adapter, {:switchable_models, session_id}, @boot_boundary_timeout)
+
+  @doc "Exact model option values advertised by the ACP session, without model-switch canonicalization."
+  @spec advertised_model_ids(adapter(), String.t()) ::
+          {:ok, [String.t()]}
+          | {:error,
+             :session_not_initialized
+             | :model_capability_unavailable
+             | {:adapter_unavailable, term()}}
+  def advertised_model_ids(adapter, session_id),
+    do: call(adapter, {:advertised_model_ids, session_id}, @boot_boundary_timeout)
 
   @doc "Canonical Fast state from the resident harness's latest live config response."
   @spec fast_status(adapter(), String.t()) ::
@@ -684,6 +695,7 @@ defmodule Tightbeam.Acp.Adapter do
       :context_usage,
       :unprompted,
       :switchable_models,
+      :advertised_model_ids,
       :config_options
     ]
 
@@ -847,6 +859,7 @@ defmodule Tightbeam.Acp.Adapter do
             pending_tool_calls: drop_pending_tool_calls(state.pending_tool_calls, sid),
             unprompted: MapSet.delete(state.unprompted, sid),
             switchable_models: Map.delete(state.switchable_models, sid),
+            advertised_model_ids: Map.delete(state.advertised_model_ids, sid),
             config_options: Map.delete(state.config_options, sid),
             chunks: Map.delete(state.chunks, sid),
             progress: Map.delete(state.progress, sid),
@@ -947,17 +960,24 @@ defmodule Tightbeam.Acp.Adapter do
   end
 
   defp session_call({:switchable_models, sid}, _from, state) do
-    case Map.fetch(state.switchable_models, sid) do
-      {:ok, models} ->
-        {:reply, {:ok, models}, state}
+    if MapSet.member?(state.known, sid) do
+      case Map.fetch(state.switchable_models, sid) do
+        {:ok, models} -> {:reply, {:ok, models}, state}
+        :error -> {:reply, {:error, :model_capability_unavailable}, state}
+      end
+    else
+      {:reply, {:error, :session_not_initialized}, state}
+    end
+  end
 
-      :error ->
-        reason =
-          if MapSet.member?(state.known, sid),
-            do: :model_capability_unavailable,
-            else: :session_not_initialized
-
-        {:reply, {:error, reason}, state}
+  defp session_call({:advertised_model_ids, sid}, _from, state) do
+    if MapSet.member?(state.known, sid) do
+      case Map.fetch(state.advertised_model_ids, sid) do
+        {:ok, ids} -> {:reply, {:ok, ids}, state}
+        :error -> {:reply, {:error, :model_capability_unavailable}, state}
+      end
+    else
+      {:reply, {:error, :session_not_initialized}, state}
     end
   end
 
@@ -1909,7 +1929,14 @@ defmodule Tightbeam.Acp.Adapter do
       unprompted: MapSet.to_list(state.unprompted),
       models: state.models,
       prompts_in_flight: map_size(state.progress),
-      redacted: [:chunks, :preset, :config_options, :switchable_models, :callbacks]
+      redacted: [
+        :chunks,
+        :preset,
+        :config_options,
+        :switchable_models,
+        :advertised_model_ids,
+        :callbacks
+      ]
     }
   end
 
@@ -2364,14 +2391,20 @@ defmodule Tightbeam.Acp.Adapter do
        when is_list(options) do
     state =
       state
-      |> remember_switchable_models(sid, %{"configOptions" => options})
+      |> remember_canonical_switchable_models(sid, %{"configOptions" => options})
       |> remember_config_options(sid, %{"configOptions" => options})
       |> record_notification_fields(sid, [:config_options])
 
     state =
-      if canonical_offered_models(state.preset, %{"configOptions" => options}) == [],
-        do: state,
-        else: record_notification_fields(state, sid, [:switchable_models])
+      case exact_model_option_ids(%{"configOptions" => options}) do
+        {:ok, ids} ->
+          state
+          |> put_in([Access.key(:advertised_model_ids), sid], ids)
+          |> record_notification_fields(sid, [:switchable_models, :advertised_model_ids])
+
+        :unsupported ->
+          state
+      end
 
     remember_reported_config_model(state, sid, options)
   end
@@ -2398,22 +2431,50 @@ defmodule Tightbeam.Acp.Adapter do
         context_usage: Map.delete(state.context_usage, sid),
         unprompted: MapSet.delete(state.unprompted, sid),
         switchable_models: Map.delete(state.switchable_models, sid),
+        advertised_model_ids: Map.delete(state.advertised_model_ids, sid),
         config_options: Map.delete(state.config_options, sid)
     }
   end
 
   defp remember_switchable_models(state, sid, result) do
+    state
+    |> remember_canonical_switchable_models(sid, result)
+    |> remember_advertised_model_ids(sid, result)
+  end
+
+  defp remember_canonical_switchable_models(state, sid, result) do
     models = canonical_offered_models(state.preset, result)
 
     case model_config_option(result) do
-      %{"options" => []} ->
-        put_in(state.switchable_models[sid], [])
+      %{"options" => []} -> put_in(state.switchable_models[sid], [])
+      _ when models == [] -> update_in(state.switchable_models, &Map.delete(&1, sid))
+      _ -> put_in(state.switchable_models[sid], models)
+    end
+  end
 
-      _ when models == [] ->
-        update_in(state.switchable_models, &Map.delete(&1, sid))
+  defp remember_advertised_model_ids(state, sid, result) do
+    case exact_model_option_ids(result) do
+      {:ok, ids} -> put_in(state.advertised_model_ids[sid], ids)
+      :unsupported -> update_in(state.advertised_model_ids, &Map.delete(&1, sid))
+    end
+  end
+
+  defp exact_model_option_ids(result) do
+    case model_config_option(result) do
+      %{"options" => values} when is_list(values) ->
+        ids =
+          values
+          |> Enum.flat_map(fn
+            %{"value" => value} when is_binary(value) and value != "" -> [value]
+            value when is_binary(value) and value != "" -> [value]
+            _ -> []
+          end)
+          |> Enum.uniq()
+
+        if values == [] or ids != [], do: {:ok, ids}, else: :unsupported
 
       _ ->
-        put_in(state.switchable_models[sid], models)
+        :unsupported
     end
   end
 

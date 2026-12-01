@@ -106,8 +106,14 @@ defmodule Tightbeam.Acp.AdapterTest do
              "claude-fable-5[1m]"
            ]
 
+    assert {:ok, ["claude-opus-5-5", "claude-fable-5[1m]"]} =
+             Adapter.advertised_model_ids(adapter, "sess-1")
+
     assert {:error, :session_not_initialized} =
              Adapter.switchable_models(adapter, "unrelated-session")
+
+    assert {:error, :session_not_initialized} =
+             Adapter.advertised_model_ids(adapter, "unrelated-session")
 
     requests = captured_requests(capture_path)
     assert Enum.any?(requests, &(&1["method"] == "session/new"))
@@ -122,7 +128,32 @@ defmodule Tightbeam.Acp.AdapterTest do
     assert {:ok, offered} = Adapter.switchable_models(adapter, "sess-1")
 
     assert Enum.map(offered, &Model.to_ref/1) == ["gpt-5.6-sol", "gpt-5.6-terra"]
+
+    assert {:ok, ["gpt-5.6-sol", "gpt-5.6-terra"]} =
+             Adapter.advertised_model_ids(adapter, "sess-1")
+
     refute Enum.any?(captured_requests(capture_path), &(&1["method"] == "session/prompt"))
+  end
+
+  test "discovery preserves an exact opaque Codex ID without model-switch parsing" do
+    {adapter, _capture_path} =
+      start_adapter(harness: :codex, fail_mode: "review-codex-id")
+
+    assert {:ok, sid} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+    assert {:ok, ["o3"]} = Adapter.advertised_model_ids(adapter, sid)
+    assert {:error, :model_capability_unavailable} = Adapter.switchable_models(adapter, sid)
+  end
+
+  test "discovery does not infer a Claude model ID from descriptive prose" do
+    {adapter, _capture_path} = start_adapter(harness: :claude, fail_mode: "review-label")
+
+    assert {:ok, sid} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+    assert {:ok, ["smart"]} = Adapter.advertised_model_ids(adapter, sid)
+
+    refute "claude-for-2" in (case Adapter.advertised_model_ids(adapter, sid) do
+                                {:ok, ids} -> ids
+                                _ -> []
+                              end)
   end
 
   test "switchable models distinguish a missing advertisement from an explicit empty list" do
@@ -137,12 +168,106 @@ defmodule Tightbeam.Acp.AdapterTest do
       case fail_mode do
         "empty-model-advertisement" ->
           assert {:ok, []} = Adapter.switchable_models(adapter, "sess-1")
+          assert {:ok, []} = Adapter.advertised_model_ids(adapter, "sess-1")
 
         _ ->
           assert {:error, :model_capability_unavailable} =
                    Adapter.switchable_models(adapter, "sess-1")
+
+          assert {:error, :model_capability_unavailable} =
+                   Adapter.advertised_model_ids(adapter, "sess-1")
       end
     end
+  end
+
+  test "notifications do not expose an uninitialized session advertisement" do
+    {adapter, _capture_path} = start_adapter(harness: :codex)
+    assert {:ok, _sid} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+
+    options = [%{"id" => "model", "options" => [%{"value" => "gpt-from-notification"}]}]
+
+    send(
+      adapter,
+      {:acp_notification, "session/update",
+       %{
+         "sessionId" => "uninitialized-sid",
+         "update" => %{
+           "sessionUpdate" => "config_option_update",
+           "configOptions" => options
+         }
+       }}
+    )
+
+    refute Adapter.knows_session?(adapter, "uninitialized-sid")
+
+    assert {:error, :session_not_initialized} =
+             Adapter.switchable_models(adapter, "uninitialized-sid")
+
+    assert {:error, :session_not_initialized} =
+             Adapter.advertised_model_ids(adapter, "uninitialized-sid")
+  end
+
+  test "an incomplete model notification does not replace the initialization advertisement" do
+    {adapter, _capture_path} =
+      start_adapter(harness: :claude, fail_mode: "claude-switchable-variants")
+
+    assert {:ok, "sess-1"} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+
+    send(
+      adapter,
+      {:acp_notification, "session/update",
+       %{
+         "sessionId" => "sess-1",
+         "update" => %{
+           "sessionUpdate" => "config_option_update",
+           "configOptions" => [%{"id" => "effort", "options" => [%{"value" => "high"}]}]
+         }
+       }}
+    )
+
+    assert {:ok, ["claude-opus-5-5", "claude-fable-5[1m]"]} =
+             Adapter.advertised_model_ids(adapter, "sess-1")
+  end
+
+  test "an explicit empty model notification wins over session initialization" do
+    {adapter, _capture_path} =
+      start_adapter(harness: :claude, fail_mode: "claude-switchable-variants")
+
+    owner = self()
+
+    :sys.replace_state(adapter, fn state ->
+      %{
+        state
+        | on_guidance: fn _, _ ->
+            send(owner, {:at_guidance, self()})
+
+            receive do
+              :resume_review -> :ok
+            end
+          end
+      }
+    end)
+
+    create = Task.async(fn -> Adapter.new_session(adapter, nil, "/tmp", [], "guidance") end)
+    assert_receive {:at_guidance, worker}
+
+    send(
+      adapter,
+      {:acp_notification, "session/update",
+       %{
+         "sessionId" => "sess-1",
+         "update" => %{
+           "sessionUpdate" => "config_option_update",
+           "configOptions" => [%{"id" => "model", "options" => []}]
+         }
+       }}
+    )
+
+    assert :sys.get_state(adapter).switchable_models["sess-1"] == []
+    send(worker, :resume_review)
+    assert {:ok, "sess-1"} = Task.await(create)
+    assert {:ok, []} = Adapter.switchable_models(adapter, "sess-1")
+    assert {:ok, []} = Adapter.advertised_model_ids(adapter, "sess-1")
   end
 
   # Effort is never rendered into the model value: it is a separate config
@@ -334,7 +459,11 @@ defmodule Tightbeam.Acp.AdapterTest do
   const configOptions = (sid) => {
     if (failMode === "no-config-options-advertisement") return {};
 
-    const modelOptions = failMode === "empty-model-advertisement"
+    const modelOptions = failMode === "review-codex-id"
+      ? [{ value: "o3", name: "o3" }]
+      : failMode === "review-label"
+        ? [{ value: "smart", name: "Smart", description: "Suitable for 2 or more tasks" }]
+        : failMode === "empty-model-advertisement"
       ? []
       : failMode === "claude-switchable-variants"
         ? [

@@ -472,6 +472,13 @@ defmodule Tightbeam.GatewayTest do
        state}
     end
 
+    def handle_call({:advertised_model_ids, sid}, _from, {parent, opts} = state) do
+      send(parent, {:advertised_model_ids_read, sid})
+
+      {:reply, Keyword.get(opts, :advertised_model_ids, {:error, :model_capability_unavailable}),
+       state}
+    end
+
     def handle_call(
           {:switch_model_session, sid, model, cwd, mcp_servers, guidance},
           _from,
@@ -8427,18 +8434,69 @@ defmodule Tightbeam.GatewayTest do
     assert status.display.modelFamily == nil
     assert status.display.modelContext == nil
     assert status.display.reasoningLevel == nil
+    assert status.switchableModels == %{status: "not_initialized", ids: []}
 
     assert status.configuredProjection == %{
              model: configured.family,
              context: configured.context,
              effort: configured.effort
            }
-
-    assert status.switchableModels == %{status: "not_initialized", ids: []}
   end
 
-  test "session_status exposes only the current session's adapter-confirmed model refs", ctx do
+  test "discovery reads exact IDs through one already-ready adapter", ctx do
     Archetypes.load!(role_test_base("session-status-switchable-models"))
+    Org.append_pointer(ctx.db, "k1", "switchable-session", "created")
+
+    adapter =
+      start_supervised!(
+        {TuneAdapterStub,
+         {self(),
+          resident: true, advertised_model_ids: {:ok, ["claude-opus-5-5", "claude-opus-5-5[1m]"]}}}
+      )
+
+    start_supervised!({CoordinatorStub, {adapter, self()}})
+
+    status = Gateway.switchable_model_status("k1", ctx.db, %{})
+
+    assert status == %{
+             status: "available",
+             ids: ["claude-opus-5-5", "claude-opus-5-5[1m]"]
+           }
+
+    assert_receive {:ready_adapter_key, {:claude, "shared", "testhost"}}
+    assert_receive {:advertised_model_ids_read, "switchable-session"}
+    refute_receive {:adapter_key, _key}
+
+    :sys.replace_state(adapter, fn {parent, opts} ->
+      {parent, Keyword.put(opts, :advertised_model_ids, {:ok, []})}
+    end)
+
+    assert Gateway.switchable_model_status("k1", ctx.db, %{}) == %{
+             status: "empty",
+             ids: []
+           }
+
+    :sys.replace_state(adapter, fn {parent, opts} ->
+      {parent, Keyword.put(opts, :advertised_model_ids, {:error, :model_capability_unavailable})}
+    end)
+
+    assert Gateway.switchable_model_status("k1", ctx.db, %{}) == %{
+             status: "unsupported",
+             ids: []
+           }
+
+    :sys.replace_state(adapter, fn {parent, opts} ->
+      {parent, Keyword.put(opts, :advertised_model_ids, {:error, :session_not_initialized})}
+    end)
+
+    assert Gateway.switchable_model_status("k1", ctx.db, %{}) == %{
+             status: "not_initialized",
+             ids: []
+           }
+  end
+
+  test "legacy session status keeps canonical switchable model refs", ctx do
+    Archetypes.load!(role_test_base("session-status-canonical-switchable-models"))
     Org.append_pointer(ctx.db, "k1", "switchable-session", "created")
 
     adapter =
@@ -8464,33 +8522,20 @@ defmodule Tightbeam.GatewayTest do
            }
 
     assert_receive {:switchable_models_read, "switchable-session"}
+  end
 
-    :sys.replace_state(adapter, fn {parent, opts} ->
-      {parent, Keyword.put(opts, :switchable_models, {:ok, []})}
-    end)
+  test "discovery skips a cold Codex adapter without entering its startup gate", ctx do
+    Org.set_harness(ctx.db, "k1", "codex", "openai", Model.new("gpt-5.6-sol"))
 
-    assert Gateway.session_status("k1", ctx.db).switchableModels == %{
-             status: "empty",
+    start_supervised!({CoordinatorStub, {fn _key -> {:error, :adapter_not_ready} end, self()}})
+
+    assert Gateway.switchable_model_status("k1", ctx.db, %{}) == %{
+             status: "unavailable",
              ids: []
            }
 
-    :sys.replace_state(adapter, fn {parent, opts} ->
-      {parent, Keyword.put(opts, :switchable_models, {:error, :model_capability_unavailable})}
-    end)
-
-    assert Gateway.session_status("k1", ctx.db).switchableModels == %{
-             status: "unsupported",
-             ids: []
-           }
-
-    :sys.replace_state(adapter, fn {parent, opts} ->
-      {parent, Keyword.put(opts, :switchable_models, {:error, :session_not_initialized})}
-    end)
-
-    assert Gateway.session_status("k1", ctx.db).switchableModels == %{
-             status: "not_initialized",
-             ids: []
-           }
+    assert_receive {:ready_adapter_key, {:codex, "shared", "testhost"}}
+    refute_receive {:adapter_key, _key}
   end
 
   test "session status shows the latest turn refusal without claiming a running model", ctx do

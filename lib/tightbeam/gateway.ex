@@ -278,6 +278,9 @@ defmodule Tightbeam.Gateway do
         cli_token: cli_token,
         diagnostic_scope: config[:diagnostic_scope] || %{},
         session_status: fn session_key -> session_status(session_key, db, config) end,
+        switchable_model_status: fn session_key ->
+          switchable_model_status(session_key, db, config)
+        end,
         adapter_coordinator: Tightbeam.AdapterCoordinator
       })
 
@@ -3094,6 +3097,32 @@ defmodule Tightbeam.Gateway do
           map() | nil | {:error, 503, String.t(), String.t()}
   def session_status(session_key, db \\ Tightbeam.DB), do: session_status(session_key, db, nil)
 
+  @doc false
+  @spec switchable_model_status(String.t()) :: map() | nil
+  def switchable_model_status(session_key),
+    do: switchable_model_status(session_key, Tightbeam.DB, %{})
+
+  @doc false
+  @spec switchable_model_status(String.t(), DB.server(), map()) :: map() | nil
+  def switchable_model_status(session_key, db, config) do
+    case Org.get(db, session_key) do
+      nil ->
+        nil
+
+      session ->
+        case discovery_session(db, session, config) do
+          {:ok, adapter, sid} ->
+            switchable_model_projection(adapter, sid)
+
+          {:error, :session_not_initialized} ->
+            %{status: "not_initialized", ids: []}
+
+          {:error, _reason} ->
+            %{status: "unavailable", ids: []}
+        end
+    end
+  end
+
   defp session_status(session_key, db, config) do
     case Org.get(db, session_key) do
       nil ->
@@ -3278,14 +3307,22 @@ defmodule Tightbeam.Gateway do
     end
   end
 
-  defp live_runtime_projection(db, session) do
-    with %{harness_session_id: sid} <- Org.current_pointer(db, session.session_key),
-         {:ok, adapter, _generation} <- resident_adapter(session),
-         true <- Adapter.knows_session?(adapter, sid),
-         {:ok, %Model{} = model} <- Adapter.current_model(adapter, sid) do
-      %{status: "known", model: model, label: Adapter.current_model_label(adapter, sid)}
-    else
-      _ -> %{status: "unknown", model: nil, label: nil}
+  defp switchable_model_projection(adapter, sid) do
+    case Adapter.advertised_model_ids(adapter, sid) do
+      {:ok, []} ->
+        %{status: "empty", ids: []}
+
+      {:ok, ids} ->
+        %{status: "available", ids: ids}
+
+      {:error, :session_not_initialized} ->
+        %{status: "not_initialized", ids: []}
+
+      {:error, :model_capability_unavailable} ->
+        %{status: "unsupported", ids: []}
+
+      {:error, _reason} ->
+        %{status: "unavailable", ids: []}
     end
   end
 
@@ -3317,6 +3354,69 @@ defmodule Tightbeam.Gateway do
 
       _ ->
         %{status: "not_initialized", ids: []}
+    end
+  end
+
+  # Discovery must not create or wait for a cold adapter: the Codex startup
+  # readiness gate sends a real prompt. If no adapter is already ready, the
+  # caller gets an unavailable result and may skip this discovery attempt.
+  # When the adapter is ready, the same checked-out process performs the
+  # ordinary session initialization (when needed) and the advertisement read.
+  defp discovery_session(db, session, config) do
+    with {:ok, adapter, generation} <- ready_adapter_for_session(config, session) do
+      case Org.current_pointer(db, session.session_key) do
+        %{harness_session_id: sid} ->
+          case Adapter.knows_session?(adapter, sid) do
+            true -> {:ok, adapter, sid}
+            false -> {:error, :session_not_initialized}
+            {:error, reason} -> {:error, reason}
+          end
+
+        nil ->
+          with {:ok, {:ok, sid}} <-
+                 at_session_turn_boundary(config, session.session_key, fn ->
+                   run_session_mutation(session.session_key, fn ->
+                     case Org.current_pointer(db, session.session_key) do
+                       nil -> harness_session(config, db, adapter, generation, session, nil)
+                       %{harness_session_id: sid} -> {:ok, sid}
+                     end
+                   end)
+                 end) do
+            {:ok, adapter, sid}
+          else
+            {:error, _reason} = error -> error
+            {:ok, other} -> {:error, other}
+          end
+      end
+    else
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp ready_adapter_for_session(config, session) do
+    coordinator = Map.get(config || %{}, :adapter_coordinator, AdapterCoordinator)
+    ready = fn key -> AdapterCoordinator.ready_adapter(coordinator, key) end
+
+    if Harness.parse!(session.harness).id() == :pi do
+      with {:ok, _readiness_adapter, _readiness_generation} <-
+             ready.(placement_adapter_key(session)) do
+        ready.(adapter_key(session))
+      end
+    else
+      ready.(adapter_key(session))
+    end
+  catch
+    :exit, reason -> {:error, {:coordinator_unavailable, reason}}
+  end
+
+  defp live_runtime_projection(db, session) do
+    with %{harness_session_id: sid} <- Org.current_pointer(db, session.session_key),
+         {:ok, adapter, _generation} <- resident_adapter(session),
+         true <- Adapter.knows_session?(adapter, sid),
+         {:ok, %Model{} = model} <- Adapter.current_model(adapter, sid) do
+      %{status: "known", model: model, label: Adapter.current_model_label(adapter, sid)}
+    else
+      _ -> %{status: "unknown", model: nil, label: nil}
     end
   end
 
