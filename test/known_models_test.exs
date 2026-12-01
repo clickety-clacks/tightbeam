@@ -58,6 +58,7 @@ defmodule Tightbeam.KnownModelsTest do
       send(parent, {:fetch, self()})
 
       receive do
+        :fail_load_cacerts -> :erlang.error({:failed_load_cacerts, :enoent})
         {:fetch_result, response} -> response
       end
     end
@@ -102,6 +103,24 @@ defmodule Tightbeam.KnownModelsTest do
       assert File.read!(path) == replacement
       assert File.ls!(ctx.base) == ["known-models-v1.cache.json"]
     end
+
+    send(worker, :refresh)
+    assert_receive {:fetch, ^worker}
+    send(worker, :fail_load_cacerts)
+    _ = :sys.get_state(worker)
+
+    assert Process.whereis(KnownModels) == worker
+    assert %{"max_input_tokens" => 272_000} = KnownModels.lookup("codex", "gpt-5.6-sol")
+    assert File.read!(path) == replacement
+
+    send(worker, :refresh)
+    assert_receive {:fetch, ^worker}
+    recovered = catalog(789)
+    send(worker, {:fetch_result, {:ok, recovered}})
+    _ = :sys.get_state(worker)
+
+    assert File.read!(path) == recovered
+    assert %{"max_input_tokens" => 789} = KnownModels.lookup("codex", "gpt-5.6-sol")
   end
 
   defp catalog(limit) do

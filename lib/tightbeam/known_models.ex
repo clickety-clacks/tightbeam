@@ -70,7 +70,7 @@ defmodule Tightbeam.KnownModels do
   def handle_info(:refresh, {path, fetch} = state) do
     catalog =
       with true <- refresh_enabled?(),
-           {:ok, bytes} <- fetch.(),
+           {:ok, bytes} <- fetch_catalog(fetch),
            {:ok, catalog} <- decode(bytes),
            :ok <- replace_cache(path, bytes) do
         catalog
@@ -81,6 +81,12 @@ defmodule Tightbeam.KnownModels do
     :persistent_term.put(__MODULE__, catalog)
     Process.send_after(self(), :refresh, @refresh_interval)
     {:noreply, state}
+  end
+
+  defp fetch_catalog(fetch) do
+    fetch.()
+  catch
+    :error, {:failed_load_cacerts, _reason} -> {:error, :refresh_failed}
   end
 
   @doc false
