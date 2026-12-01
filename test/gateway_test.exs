@@ -337,13 +337,6 @@ defmodule Tightbeam.GatewayTest do
     def handle_call({:fast_status, _sid}, _from, state),
       do: {:reply, {:error, :fast_unsupported}, state}
 
-    def handle_call({:switchable_models, sid}, _from, {parent, opts} = state) do
-      send(parent, {:switchable_models_read, sid})
-
-      {:reply, Keyword.get(opts, :switchable_models, {:error, :model_capability_unavailable}),
-       state}
-    end
-
     def handle_call({:close_session, sid, _opts}, from, state),
       do: handle_call({:close_session, sid}, from, state)
 
@@ -471,6 +464,13 @@ defmodule Tightbeam.GatewayTest do
 
     def handle_call({:fast_status, _sid}, _from, state),
       do: {:reply, {:error, :fast_unsupported}, state}
+
+    def handle_call({:switchable_models, sid}, _from, {parent, opts} = state) do
+      send(parent, {:switchable_models_read, sid})
+
+      {:reply, Keyword.get(opts, :switchable_models, {:error, :model_capability_unavailable}),
+       state}
+    end
 
     def handle_call(
           {:switch_model_session, sid, model, cwd, mcp_servers, guidance},
