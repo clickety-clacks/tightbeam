@@ -4864,6 +4864,7 @@ defmodule Tightbeam.GatewayTest do
       end
     end)
 
+    start_supervised!({Tightbeam.KnownModels, base_dir: ctx.catalog_base})
     Archetypes.load!(role_test_base("known-model-effort"))
     model = Model.new("claude-haiku-5-5")
     Org.append_pointer(ctx.db, "k1", "known-effort-runtime", "created")

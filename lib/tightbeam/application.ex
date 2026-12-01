@@ -184,7 +184,7 @@ defmodule Tightbeam.Application do
       # Lane naming registry and the task supervisor for turn work.
       {Registry, keys: :unique, name: Tightbeam.LaneRegistry},
       {Task.Supervisor, name: Tightbeam.TurnTaskSupervisor},
-      if(Tightbeam.KnownModels.refresh_enabled?(),
+      if(Tightbeam.FeatureFlags.known_models?(),
         do: {Tightbeam.KnownModels, base_dir: base_dir}
       ),
       # Lanes: many cheap independent children -> generous restart intensity.

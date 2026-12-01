@@ -44,6 +44,11 @@ cp cli/target/release/tightbeam "$OUT/bin/tightbeam"
 cp packaging/tightbeam-gateway "$OUT/bin/tightbeam-gateway"
 cp packaging/tightbeam-select "$OUT/bin/tightbeam-select"
 cp -R _build/prod/rel/tightbeam_gateway "$OUT/release"
+# Metadata chooses the same input for both platforms. Validate and copy only
+# into this staged release, before manifest generation and archive hashing.
+catalog_digest=$("$OUT/release/bin/tightbeam_gateway" eval \
+  'IO.puts(Tightbeam.KnownModels.install_release_asset!(System.get_env("TIGHTBEAM_KNOWN_MODELS_INPUT")))')
+printf 'Known-model catalog SHA256: %s\n' "$catalog_digest"
 cp -R packaging/release-install "$OUT/release-install"
 sh packaging/stage-optional-relay.sh "$OUT" "$OS" packaging/relay-source
 

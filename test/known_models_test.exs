@@ -18,20 +18,26 @@ defmodule Tightbeam.KnownModelsTest do
       end)
     end
 
-    on_exit(fn -> :persistent_term.erase(KnownModels) end)
+    on_exit(fn ->
+      :persistent_term.erase(KnownModels)
+      :persistent_term.erase({KnownModels, :shipped})
+    end)
     %{base: base}
   end
 
-  test "the asset is packaged and lookups need the catalog opt-in" do
+  test "the asset is packaged and lookups need the catalog opt-in", ctx do
     path = Application.app_dir(:tightbeam, "priv/known-models-v1.json")
     assert {:ok, _} = path |> File.read!() |> KnownModels.decode()
 
     Application.put_env(:tightbeam, :known_models_refresh, true)
     refute KnownModels.refresh_enabled?()
+    refute {KnownModels, base_dir: ctx.base} in Tightbeam.Application.children(%{base_dir: ctx.base})
     assert KnownModels.lookup("codex", "gpt-5.6-sol") == nil
 
     Application.put_env(:tightbeam, :known_models, true)
     assert KnownModels.refresh_enabled?()
+    Application.delete_env(:tightbeam, :known_models_refresh)
+    start_supervised!({KnownModels, base_dir: ctx.base})
 
     assert %{"max_input_tokens" => 272_000} = KnownModels.lookup("codex", "gpt-5.6-sol")
     assert KnownModels.lookup("claude", "gpt-5.6-sol") == nil
@@ -56,7 +62,7 @@ defmodule Tightbeam.KnownModelsTest do
       end
     end
 
-    refute {KnownModels, base_dir: ctx.base} in Tightbeam.Application.children(%{base_dir: ctx.base})
+    assert {KnownModels, base_dir: ctx.base} in Tightbeam.Application.children(%{base_dir: ctx.base})
     worker = start_supervised!({KnownModels, base_dir: ctx.base, fetch: fetch})
     _ = :sys.get_state(worker)
     refute_received {:fetch, _}

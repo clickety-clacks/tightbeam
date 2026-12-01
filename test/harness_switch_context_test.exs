@@ -507,6 +507,7 @@ defmodule Tightbeam.HarnessSwitchContextTest do
       end
     end)
 
+    start_supervised!({Tightbeam.KnownModels, base_dir: System.tmp_dir!()})
     db = start_supervised!({Tightbeam.DB, path: ":memory:", name: nil})
     :ok = Tightbeam.Schema.ensure_all(db)
     [_, claude] = Application.fetch_env!(:tightbeam, :harness_switch_context).compactors

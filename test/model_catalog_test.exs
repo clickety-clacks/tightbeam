@@ -870,6 +870,7 @@ defmodule Tightbeam.ModelCatalogTest do
       end
     end)
 
+    start_supervised!({Tightbeam.KnownModels, base_dir: ctx.base_dir})
     # The retained capture predates Haiku 5.5. Add a synthetic row using the
     # documented context window and efforts, without claiming account evidence.
     haiku = %{

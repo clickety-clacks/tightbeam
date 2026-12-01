@@ -7,9 +7,7 @@ defmodule Tightbeam.KnownModels do
 
   alias Tightbeam.{FeatureFlags, Model}
 
-  @asset Path.expand("../../priv/known-models-v1.json", __DIR__)
-  @external_resource @asset
-  @shipped JSON.decode!(File.read!(@asset))["harnesses"]
+  @asset "priv/known-models-v1.json"
   @max_bytes 1_048_576
   @refresh_interval :timer.hours(24)
   @url ~c"https://tightbeam.ing/known-models/v1.json"
@@ -20,7 +18,8 @@ defmodule Tightbeam.KnownModels do
   def lookup(harness, model_id) when is_binary(harness) and is_binary(model_id) do
     if FeatureFlags.known_models?() do
       refreshed = if refresh_enabled?(), do: :persistent_term.get(__MODULE__, %{}), else: %{}
-      get_in(refreshed, [harness, model_id]) || get_in(@shipped, [harness, model_id])
+      shipped = :persistent_term.get({__MODULE__, :shipped}, %{})
+      get_in(refreshed, [harness, model_id]) || get_in(shipped, [harness, model_id])
     end
   end
 
@@ -35,24 +34,37 @@ defmodule Tightbeam.KnownModels do
   def init(opts) do
     path = Path.join(Keyword.fetch!(opts, :base_dir), "known-models-v1.cache.json")
     fetch = Keyword.get(opts, :fetch, &fetch/0)
+    :persistent_term.put({__MODULE__, :shipped}, load_catalog(asset_path()))
     {:ok, {path, fetch}, {:continue, :load_cache}}
   end
 
   @impl true
   def handle_continue(:load_cache, {path, _fetch} = state) do
-    catalog =
-      with true <- refresh_enabled?(),
-           {:ok, bytes} <- File.read(path),
-           {:ok, catalog} <- decode(bytes) do
-        catalog
-      else
-        _ -> %{}
-      end
-
+    catalog = if refresh_enabled?(), do: load_catalog(path), else: %{}
     :persistent_term.put(__MODULE__, catalog)
-    send(self(), :refresh)
+    if refresh_enabled?(), do: send(self(), :refresh)
     {:noreply, state}
   end
+
+  defp load_catalog(path) do
+    with {:ok, bytes} <- File.read(path),
+         {:ok, catalog} <- decode(bytes) do
+      catalog
+    else
+      _ -> %{}
+    end
+  end
+
+  @doc "Read, validate, and retain the exact selected archive asset before packaging."
+  def install_release_asset!(input) do
+    destination = asset_path()
+    bytes = File.read!(input || destination)
+    {:ok, _catalog} = decode(bytes)
+    if input, do: File.write!(destination, bytes)
+    Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)
+  end
+
+  defp asset_path, do: Application.app_dir(:tightbeam, @asset)
 
   @impl true
   def handle_info(:refresh, {path, fetch} = state) do
