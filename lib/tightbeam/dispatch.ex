@@ -67,7 +67,7 @@ defmodule Tightbeam.Dispatch do
   @type handlers :: %{optional(String.t()) => handler()}
 
   @read_verbs ~w(facts-read fact-demand fact-producers artifact-content-fetch artifact-content-capacity artifact-get artifacts mementos decision-requests
-    decision-request host-env-list sentinel-list sentinel-events sentinel-subscriptions identity-status kungfu-list harness-processes
+    decision-request holder-prod-report host-env-list sentinel-list sentinel-events sentinel-subscriptions identity-status kungfu-list harness-processes
     role-list breathing work-item-get work-item-trace transcript execution-map execution-map-select
     toplines topline topline-placement-list work-item-list attests check-attest assignment-get assignments inspect
     harness-health-evidence-other people-wait)
