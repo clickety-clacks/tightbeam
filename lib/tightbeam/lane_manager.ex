@@ -163,13 +163,17 @@ defmodule Tightbeam.LaneManager do
   def handle_info({ref, {:ok, released}}, %{park_recovery: ref} = state) do
     Process.demonitor(ref, [:flush])
 
-    # Only an observed release rings these doorbells. An empty recovery pass
-    # must not race the ordinary missed-doorbell detector or declare health.
-    if released != [] do
-      for session_key <- Ledger.pending_sessions(state.db) do
-        ensure(state, session_key)
-        SessionLane.nudge(session_key)
-      end
+    # The sweep owns these post-commit doorbells, including those for timed
+    # quota releases. Preserve the ordinary sweep's wider notification when
+    # it also removes a non-quota fence, without nudging a session twice.
+    timed = for {:timed, sessions} <- released, session_key <- sessions, do: session_key
+
+    ordinary =
+      if Enum.any?(released, &is_binary/1), do: Ledger.pending_sessions(state.db), else: []
+
+    for session_key <- Enum.uniq(timed ++ ordinary) do
+      ensure(state, session_key)
+      SessionLane.nudge(session_key)
     end
 
     {:noreply, %{state | park_recovery: nil}}

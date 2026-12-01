@@ -17,7 +17,70 @@ defmodule Tightbeam.RateLimitReset do
   );
   """
 
-  def ensure_schema(db), do: DB.execute(db, @ddl)
+  def ensure_schema(db) do
+    {:ok, :ok} =
+      DB.transaction(db, fn txn ->
+        :ok = Txn.exec(txn, @ddl)
+        recover_legacy_releases_in_txn(txn)
+      end)
+
+    :ok
+  end
+
+  # A legacy release event is evidence of actual admission. A fired wake
+  # without that event may have been consumed on an unrelated or superseded
+  # hold. Leave any extant legacy fence to its own settlement path.
+  defp recover_legacy_releases_in_txn(txn) do
+    Txn.q(
+      txn,
+      """
+      WITH releases AS (
+        SELECT e.id, e.ts, i.id AS incidentId, i.harness, i.host,
+               CASE WHEN json_valid(e.detail) THEN e.detail ELSE '{}' END AS payload
+        FROM harness_health_incidents i
+        JOIN lifecycle_events e ON e.subject=i.id AND e.kind='rate_limit_hold_released'
+        WHERE i.state='open' AND i.failureClass='rate-limit-dead' AND i.harness=?2
+          AND NOT EXISTS (
+            SELECT 1 FROM harness_rate_limit_reset_owners owner WHERE owner.incidentId=i.id
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM harness_park_fences f WHERE f.adapterKey=i.harness || ':shared@' || i.host
+          )
+      ), proved AS (
+        SELECT r.incidentId,w.wakeId,r.payload->>'releasedAt' AS releasedAt,
+               row_number() OVER (PARTITION BY r.incidentId ORDER BY r.id DESC) AS ordinal
+        FROM releases r
+        JOIN harness_health_observations o ON o.id=r.payload->>'observationId'
+          AND o.incidentId=r.incidentId AND o.failureClass='rate-limit-dead'
+          AND o.harness=r.harness AND o.host=r.host
+        JOIN wakes w ON w.wakeId='rate-limit-reset:' || o.id AND w.prompt=o.id
+        WHERE w.consumer=?1 AND w.state='fired' AND w.firedAt>=w.dueAt
+          AND w.dueAt=r.payload->>'resetAt'
+          AND json_type(r.payload,'$.resetAt')='integer'
+          AND json_type(r.payload,'$.releasedAt')='integer'
+          AND r.payload->>'releasedAt' BETWEEN w.dueAt AND r.ts
+          AND w.firedAt<=r.ts
+          AND NOT EXISTS (
+            SELECT 1 FROM harness_health_observations newer
+            JOIN wakes pending ON pending.wakeId='rate-limit-reset:' || newer.id
+              AND pending.prompt=newer.id
+            WHERE newer.incidentId=r.incidentId AND pending.consumer=?1
+              AND pending.state IN ('pending','fired') AND pending.wakeId<>w.wakeId
+              AND (
+                pending.dueAt>r.payload->>'releasedAt'
+                OR pending.createdAt>r.payload->>'releasedAt'
+                OR (pending.createdAt=r.payload->>'releasedAt' AND pending.rowid>w.rowid)
+              )
+          )
+      )
+      INSERT INTO harness_rate_limit_reset_owners (incidentId,wakeId,releasedAt)
+      SELECT incidentId,wakeId,releasedAt FROM proved WHERE ordinal=1
+      """,
+      [@consumer, Claude.wire_name()]
+    )
+
+    :ok
+  end
 
   def schedule_in_txn(%Txn{} = txn, session, result, reason, observed_at) do
     with true <- to_string(session.harness) == Claude.wire_name(),
@@ -60,17 +123,7 @@ defmodule Tightbeam.RateLimitReset do
              [wake_id, @consumer]
            ) do
         [[observation_id, due_at]] when due_at <= at ->
-          Wakes.consume_internal_in_txn(txn, wake_id)
-
-          case open_incident(txn, observation_id) do
-            [[_incident_id, harness, host]] ->
-              HarnessProcess.release_reset_fence_in_txn(txn, key(harness, host), wake_id)
-
-            [] ->
-              :ok
-          end
-
-          :ok
+          consume_reset_in_txn(txn, wake_id, open_incident(txn, observation_id))
 
         [[_, _]] ->
           {:deferred, :before_reset}
@@ -81,22 +134,34 @@ defmodule Tightbeam.RateLimitReset do
     end)
   end
 
+  defp consume_reset_in_txn(txn, wake_id, [[incident_id, harness, host]]) do
+    # A legacy pending wake can be the first callback after an upgrade.
+    # Establish timing only, leaving physical fence ownership untouched.
+    bind_in_txn(txn, incident_id)
+    Wakes.consume_internal_in_txn(txn, wake_id)
+    HarnessProcess.release_reset_fence_in_txn(txn, key(harness, host), wake_id)
+    :ok
+  end
+
+  defp consume_reset_in_txn(txn, wake_id, []), do: Wakes.consume_internal_in_txn(txn, wake_id)
+
   # Opening attaches earlier evidence, which may already have a pending wake.
-  # Rearming considers the new wake and the previously bound future wake.
-  # Fired or already-due predecessors cannot arm a new hold.
+  # A new observation competes with every still-future pending wake, including
+  # legacy wakes that predate the binding table. Already-due predecessors
+  # cannot arm a new hold; insertion order breaks equal deadlines.
   def bind_in_txn(txn, incident_id, new_wake_id \\ nil) do
     Txn.q(
       txn,
       """
       INSERT INTO harness_rate_limit_reset_owners (incidentId,wakeId)
-      SELECT ?1,w.wakeId FROM wakes w
-      JOIN harness_health_observations o ON o.id=w.prompt
+      SELECT ?1,w.wakeId FROM harness_health_observations o
+      JOIN wakes w ON w.wakeId='rate-limit-reset:' || o.id AND w.prompt=o.id
       WHERE o.incidentId=?1 AND w.consumer=?2 AND w.state='pending'
-        AND (?3 IS NULL OR w.wakeId=?3 OR (
-          w.wakeId=(SELECT wakeId FROM harness_rate_limit_reset_owners WHERE incidentId=?1)
-          AND w.dueAt>?4
+        AND (?3 IS NULL OR w.wakeId=?3 OR w.dueAt>?4)
+        AND (?3 IS NOT NULL OR NOT EXISTS (
+          SELECT 1 FROM harness_rate_limit_reset_owners owner WHERE owner.incidentId=?1
         ))
-      ORDER BY w.dueAt DESC, (w.wakeId=?3) DESC, w.rowid DESC
+      ORDER BY w.dueAt DESC, w.rowid DESC
       LIMIT 1
       ON CONFLICT(incidentId) DO UPDATE SET wakeId=excluded.wakeId,releasedAt=NULL
       WHERE wakeId<>excluded.wakeId

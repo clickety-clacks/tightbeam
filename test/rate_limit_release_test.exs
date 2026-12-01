@@ -258,6 +258,195 @@ defmodule Tightbeam.RateLimitReleaseTest do
     assert HarnessHealth.get(db, incident.id).state == "open"
   end
 
+  @tag :review_regression
+  test "first binding retains the strongest legacy pending deadline through a close", %{db: db} do
+    now = System.system_time(:millisecond)
+    {incident, legacy} = observe_reset(db, "legacy-later", reset_error(now + 7_200_000), now)
+    upgrade_without_owners!(db)
+    before = fence(db)
+    {_, shorter} = observe_reset(db, "new-shorter", reset_error(now + 3_600_000), now)
+
+    assert {:ok, :no_launch} = HarnessProcess.begin_park(db, @key)
+    assert :ok = HarnessProcess.finish_close(db, @key, :no_launch, :ok)
+    manager = start_queue_runner(db)
+    seq = enqueue(db, "k2")
+    :ok = LaneManager.ensure_lane(manager, "k2")
+
+    make_due!(db, shorter)
+    assert {:ok, :ok} = RateLimitReset.release(db, shorter)
+    assert fence(db) == before
+    assert_queued(db, seq)
+    assert_release_count(db, incident.id, 0)
+    assert_wake_states(db, [{legacy, "pending"}, {shorter, "fired"}])
+    refute_received {:started, ^seq, _}
+
+    make_due!(db, legacy)
+    assert {:ok, :ok} = RateLimitReset.release(db, legacy)
+    assert_receive {:started, ^seq, runner}, 5_000
+    assert fence(db) == []
+    assert_release_count(db, incident.id, 1)
+    assert_wake_states(db, [{legacy, "fired"}, {shorter, "fired"}])
+    assert HarnessHealth.get(db, incident.id).state == "open"
+    send(runner, :finish)
+  end
+
+  @tag :review_regression
+  test "upgrading a proved legacy release preserves admission through repeated closes", %{db: db} do
+    {incident, wake, released_at} = release_before_upgrade!(db)
+    fail_turn(db, "k1", %{@error | "message" => "You've hit your usage limit"})
+    upgrade_without_owners!(db)
+
+    manager = start_queue_runner(db)
+
+    for _ <- 1..2 do
+      assert {:ok, :no_launch} = HarnessProcess.begin_park(db, @key)
+      seq = enqueue(db, "k2")
+      :ok = LaneManager.ensure_lane(manager, "k2")
+      assert_queued(db, seq)
+
+      assert :ok = HarnessProcess.finish_close(db, @key, :no_launch, :ok)
+      assert fence(db) == []
+      assert_receive {:started, ^seq, runner}, 5_000
+      send(runner, :finish)
+      assert :ok = LaneManager.ensure_lane(manager, "k2")
+      refute_receive {:started, ^seq, _}, 25
+    end
+
+    incident_id = incident.id
+    wake_id = wake.wake_id
+
+    assert {:ok, [[^wake_id, ^released_at]]} =
+             DB.query(
+               db,
+               "SELECT wakeId,releasedAt FROM harness_rate_limit_reset_owners WHERE incidentId=?1",
+               [incident_id]
+             )
+
+    assert_wake_states(db, [{wake, "fired"}])
+    assert_release_count(db, incident_id, 1)
+    assert HarnessHealth.get(db, incident_id).state == "open"
+
+    assert {:ok, [[1, 0, 0, 0]]} =
+             DB.query(db, """
+             SELECT count(*),count(redeliveryTurnSeq),count(cycleReleaseCorrelation),
+                    count(cycleReleaseTurnSeq) FROM health_redelivery_attempts
+             """)
+  end
+
+  test "a newer pending reset disqualifies a legacy release with no surviving fence", %{db: db} do
+    {incident, wake, _} = release_before_upgrade!(db)
+    now = System.system_time(:millisecond)
+    {_, newer} = observe_reset(db, "legacy-newer", reset_error(now + 3_600_000), now)
+    # Keep the pending evidence even when the old physical fence is absent.
+    assert :ok = HarnessProcess.complete_park(db, @key)
+    upgrade_without_owners!(db)
+
+    assert {:ok, :no_launch} = HarnessProcess.begin_park(db, @key)
+    assert :ok = HarnessProcess.finish_close(db, @key, :no_launch, :ok)
+    assert HarnessProcess.parked?(db, @key)
+    assert_release_count(db, incident.id, 1)
+    assert_wake_states(db, [{wake, "fired"}, {newer, "pending"}])
+
+    make_due!(db, newer)
+    assert {:ok, :ok} = RateLimitReset.release(db, newer)
+    assert fence(db) == []
+    assert_release_count(db, incident.id, 2)
+  end
+
+  test "a proved legacy release does not clear a surviving ambiguous park", %{db: db} do
+    {incident, _wake, _} = release_before_upgrade!(db)
+    assert {:ok, :no_launch} = HarnessProcess.begin_park(db, @key)
+    before = fence(db)
+    upgrade_without_owners!(db)
+    assert {:ok, []} = HarnessProcess.reconcile_failed_parks(db)
+    assert fence(db) == before
+    assert_release_count(db, incident.id, 1)
+    assert {:ok, [[0]]} = DB.query(db, "SELECT count(*) FROM harness_rate_limit_reset_owners")
+  end
+
+  test "a fired legacy wake with a mismatched release event cannot establish maturity", %{db: db} do
+    {incident, wake, _} = release_before_upgrade!(db)
+
+    assert {:ok, []} =
+             DB.query(
+               db,
+               """
+               UPDATE lifecycle_events SET detail=json_set(detail, '$.resetAt', 0)
+               WHERE subject=?1 AND kind='rate_limit_hold_released'
+               """,
+               [incident.id]
+             )
+
+    upgrade_without_owners!(db)
+    assert {:ok, :no_launch} = HarnessProcess.begin_park(db, @key)
+    assert :ok = HarnessProcess.finish_close(db, @key, :no_launch, :ok)
+    assert HarnessProcess.parked?(db, @key)
+    assert_wake_states(db, [{wake, "fired"}])
+    assert {:ok, [[0]]} = DB.query(db, "SELECT count(*) FROM harness_rate_limit_reset_owners")
+  end
+
+  for mixed? <- [false, true] do
+    @tag review_regression: not mixed?
+    test "failed-stop sweep nudges the timed lane exactly once (ordinary release: #{mixed?})",
+         %{db: db} do
+      mixed? = unquote(mixed?)
+      {incident, wake} = observe_reset(db, "swept-reset", @error, @past)
+      seed_launch!(db)
+      assert {:ok, []} = DB.query(db, "UPDATE sessions SET host='other' WHERE sessionKey='k1'")
+      assert {:ok, :no_launch} = HarnessProcess.begin_park(db, {:claude, "shared", "other"})
+
+      seq = enqueue(db, "k2")
+      other = enqueue(db, "k1")
+      manager = start_queue_runner(db)
+      await_sweep!(manager)
+      [{timed_lane, _}] = Registry.lookup(Tightbeam.LaneRegistry, "k2")
+      [{other_lane, _}] = Registry.lookup(Tightbeam.LaneRegistry, "k1")
+      assert_queued(db, seq)
+      assert_queued(db, other)
+
+      assert {:ok, row} = HarnessProcess.begin_park(db, @key)
+      assert :ok = HarnessProcess.settle_park_results(db, [{@key, row, {:error, :kill_failed}}])
+
+      # A complete process census can prove this synthetic PID/group absent.
+      assert {:ok, []} =
+               DB.query(
+                 db,
+                 "UPDATE harness_processes SET osPid=999999999,processGroupId=999999999 WHERE launchId='test-launch'"
+               )
+
+      assert {:ok, :ok} = RateLimitReset.release(db, wake)
+      assert_queued(db, seq)
+
+      if mixed? do
+        assert {:ok, []} =
+                 DB.query(db, """
+                 INSERT INTO harness_park_fences (adapterKey,requestedAt,generation)
+                 VALUES ('codex:shared@other',1,'ordinary-orphan')
+                 """)
+      end
+
+      :erlang.trace(timed_lane, true, [:receive])
+      :erlang.trace(other_lane, true, [:receive])
+      assert :ok = LaneManager.reconcile(manager)
+      assert_receive {:trace, ^timed_lane, :receive, {:"$gen_cast", :nudge}}, 5_000
+      assert_receive {:started, ^seq, runner}, 5_000
+      await_sweep!(manager)
+
+      if mixed? do
+        assert_receive {:trace, ^other_lane, :receive, {:"$gen_cast", :nudge}}, 1_000
+      end
+
+      refute_receive {:trace, ^timed_lane, :receive, {:"$gen_cast", :nudge}}, 100
+      refute_received {:trace, ^other_lane, :receive, {:"$gen_cast", :nudge}}
+      assert_queued(db, other)
+      assert fence(db) == []
+      assert_release_count(db, incident.id, 1)
+      assert HarnessHealth.get(db, incident.id).state == "open"
+      send(runner, :finish)
+      refute_receive {:started, ^seq, _}, 25
+    end
+  end
+
   test "reset scheduling and rearming leave a running launch alone through a normal answer", %{
     db: db
   } do
@@ -520,6 +709,55 @@ defmodule Tightbeam.RateLimitReleaseTest do
              ])
 
     assert due_at <= System.system_time(:millisecond)
+  end
+
+  defp upgrade_without_owners!(db) do
+    assert :ok = DB.execute(db, "DROP TABLE harness_park_fence_owners")
+    assert :ok = DB.execute(db, "DROP TABLE harness_rate_limit_reset_owners")
+    assert :ok = Tightbeam.Schema.ensure_all(db)
+  end
+
+  defp release_before_upgrade!(db) do
+    {incident, wake} = observe_reset(db, "legacy-released", @error, @past)
+    assert {:ok, :ok} = RateLimitReset.release(db, wake)
+    assert fence(db) == []
+
+    assert {:ok, [[released_at]]} =
+             DB.query(
+               db,
+               """
+               SELECT json_extract(detail,'$.releasedAt') FROM lifecycle_events
+               WHERE subject=?1 AND kind='rate_limit_hold_released'
+               """,
+               [incident.id]
+             )
+
+    {incident, wake, released_at}
+  end
+
+  defp assert_wake_states(db, wakes) do
+    for {%{wake_id: wake_id}, state} <- wakes do
+      assert {:ok, [[^state, observation]]} =
+               DB.query(db, "SELECT state,prompt FROM wakes WHERE wakeId=?1", [wake_id])
+
+      assert wake_id == "rate-limit-reset:" <> observation
+    end
+  end
+
+  defp await_sweep!(manager, tries \\ 250)
+
+  defp await_sweep!(manager, tries) do
+    case :sys.get_state(manager).park_recovery do
+      nil ->
+        :ok
+
+      _ when tries > 0 ->
+        Process.sleep(10)
+        await_sweep!(manager, tries - 1)
+
+      _ ->
+        flunk("failed-stop sweep did not finish")
+    end
   end
 
   defp start_queue_runner(db) do
