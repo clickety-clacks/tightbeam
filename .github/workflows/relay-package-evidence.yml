@@ -84,7 +84,7 @@ jobs:
           trap 'rm -f "$pair_log"' EXIT
           verify_teardown() {
             local scenario_exit=$1
-            grep -Fx "archive SHA-256 $archive_sha" "$pair_log"
+            test "$(grep '^archive SHA-256 ' "$pair_log")" = "archive SHA-256 $archive_sha"
             grep -Fx 'server/harklight-server-0.2.34-linux-x86_64.tar.gz: OK' "$pair_log"
             grep -Fx 'agent/harklight-agent-0.2.11-x86_64-unknown-linux-gnu.tar.gz: OK' "$pair_log"
             grep -q '^Disposable self-hosted Server listening on loopback ports ' "$pair_log"
@@ -116,6 +116,10 @@ jobs:
               printf 'Failure fixture observed exit=%s\n' "$status"
               sed -nE '/^(archive SHA-256 |(server|agent)\/harklight-[^ ]+\.tar\.gz: OK$|Disposable self-hosted Server listening |packaged gateway .*: verified owned process and sole loopback listener$|PASS bounded authenticated packaged people-wait$|PAIR_(FAULT|TEARDOWN|CLEANUP) )/p' "$pair_log"
             } | tee -a "$RUNNER_TEMP/relay-pair-failure.log"
+            if [[ "$status" == 124 || "$status" == 137 ]]; then
+              echo "::error::Failure fixture was timed out or killed. Detached-process cleanup is unverified."
+              exit 1
+            fi
             test "$status" -eq 47
             grep -Fx 'PAIR_FAULT authenticated gateway ready and watcher active' "$pair_log"
             verify_teardown 47

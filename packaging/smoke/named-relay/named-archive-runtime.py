@@ -110,7 +110,7 @@ def main(archive, root, smoke_path):
     agent = Path(os.environ["E2E_REAL_AGENT"])
     manifest = json.loads(relay.with_name("SOURCE.json").read_text())
     assert manifest["tree"] == "95a8aeaf548156a4a6b905b7e50c4525d2c6d45d"
-    for name, path in (("archive", archive), ("gateway", gateway), ("cli", cli), ("relay", relay), ("agent", agent)):
+    for name, path in (("gateway", gateway), ("cli", cli), ("relay", relay), ("agent", agent)):
         print(f"{name} SHA-256 {digest(path)}")
     print(f"relay tree {manifest['tree']}")
     expected = json.loads((package / "package.json").read_text())["version"]

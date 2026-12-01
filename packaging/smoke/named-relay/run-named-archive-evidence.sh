@@ -9,6 +9,8 @@ case "${3-}" in
   --fail-after-watcher-ready) export E2E_FAIL_AFTER_WATCHER_READY=1 ;;
   *) exit 64 ;;
 esac
+archive_sha=$(sha256sum <"$archive" | cut -d ' ' -f 1)
+printf 'archive SHA-256 %s\n' "$archive_sha"
 driver=$(dirname "$(realpath "$0")")
 sandbox=$(mktemp -d)
 finish() {
