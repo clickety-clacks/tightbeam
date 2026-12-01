@@ -754,7 +754,7 @@ defmodule Tightbeam.AdapterCoordinator do
 
     result = if reconcile_result == :already_resolved, do: :ok, else: reconcile_result
     state = retire_adapter(key, state)
-    if result == :ok, do: Tightbeam.HarnessProcess.complete_park(state.db, key)
+    :ok = Tightbeam.HarnessProcess.finish_close(state.db, key, process_row, result)
 
     {result, state}
   end

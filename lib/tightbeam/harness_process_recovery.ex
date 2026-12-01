@@ -203,29 +203,9 @@ defmodule Tightbeam.HarnessProcess.Recovery do
 
   defp remove_observed_fence(_txn, _adapter_key, :none), do: :ok
 
-  defp remove_observed_fence(txn, adapter_key, generation) do
-    # Preserve the existing rate-limit incident fence, which has a separate owner.
-    incident_guard =
-      if DB.Txn.q(
-           txn,
-           "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='harness_health_incidents'"
-         ) == [[1]] do
-        "AND NOT EXISTS (SELECT 1 FROM harness_health_incidents WHERE state='open' AND failureClass='rate-limit-dead' AND harness || ':shared@' || host = harness_park_fences.adapterKey)"
-      else
-        ""
-      end
-
-    DB.Txn.q(
-      txn,
-      """
-      DELETE FROM harness_park_fences WHERE adapterKey=?1 AND generation=?2
-        AND NOT EXISTS (SELECT 1 FROM harness_processes WHERE adapterKey=?1 AND resolvedAt IS NULL)
-        #{incident_guard}
-      """,
-      [adapter_key, generation]
-    )
-
-    if DB.Txn.changes(txn) == 1, do: Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
+  defp remove_observed_fence(txn, adapter_key, _generation) do
+    # guard_fence already checked the exact fence instance in this transaction.
+    HarnessProcess.release_process_fence_in_txn(txn, adapter_key)
     :ok
   end
 

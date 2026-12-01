@@ -2803,6 +2803,10 @@ defmodule Tightbeam.HarnessHealth do
     observations_to_attach(txn, input)
     |> Enum.each(&attach_observation(txn, incident_id, &1))
 
+    if input.failure_class == "rate-limit-dead" do
+      Tightbeam.RateLimitReset.bind_in_txn(txn, incident_id)
+    end
+
     EventLog.lifecycle_in_txn(
       txn,
       "harness_health_incident_opened",

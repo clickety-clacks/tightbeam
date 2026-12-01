@@ -1,11 +1,23 @@
 defmodule Tightbeam.RateLimitReset do
   @moduledoc false
 
-  alias Tightbeam.{DB, EventLog, Harness, HarnessProcess, Wakes}
+  alias Tightbeam.{DB, EventLog, HarnessProcess, Wakes}
   alias Tightbeam.DB.Txn
   alias Tightbeam.Harness.Claude
 
   @consumer "rate_limit_reset"
+
+  # The effective wake survives deletion of the shared admission fence. A
+  # later independent close must not reinstate a quota hold already lifted.
+  @ddl """
+  CREATE TABLE IF NOT EXISTS harness_rate_limit_reset_owners (
+    incidentId TEXT PRIMARY KEY REFERENCES harness_health_incidents(id) ON DELETE CASCADE,
+    wakeId TEXT NOT NULL,
+    releasedAt INTEGER
+  );
+  """
+
+  def ensure_schema(db), do: DB.execute(db, @ddl)
 
   def schedule_in_txn(%Txn{} = txn, session, result, reason, observed_at) do
     with true <- to_string(session.harness) == Claude.wire_name(),
@@ -23,10 +35,14 @@ defmodule Tightbeam.RateLimitReset do
           due_at: reset_at
         })
 
-        # A retry can encounter another limit before a normal success has
-        # resolved the incident. Reinstate admission's hold for that reset.
-        if open_incident(txn, observation_id) != [] do
-          HarnessProcess.begin_park_in_txn(txn, adapter_key(Claude.wire_name(), session.host))
+        case open_incident(txn, observation_id) do
+          [[incident_id, _harness, host]] ->
+            # A retry can rearm an open incident without claiming its launch.
+            HarnessProcess.fence_in_txn(txn, {Claude.id(), "shared", host})
+            bind_in_txn(txn, incident_id, wake_id)
+
+          [] ->
+            :ok
         end
       end
     end
@@ -45,7 +61,16 @@ defmodule Tightbeam.RateLimitReset do
            ) do
         [[observation_id, due_at]] when due_at <= at ->
           Wakes.consume_internal_in_txn(txn, wake_id)
-          release_incident_in_txn(txn, observation_id, due_at, at)
+
+          case open_incident(txn, observation_id) do
+            [[_incident_id, harness, host]] ->
+              HarnessProcess.release_reset_fence_in_txn(txn, key(harness, host), wake_id)
+
+            [] ->
+              :ok
+          end
+
+          :ok
 
         [[_, _]] ->
           {:deferred, :before_reset}
@@ -56,53 +81,73 @@ defmodule Tightbeam.RateLimitReset do
     end)
   end
 
-  defp release_incident_in_txn(txn, observation_id, due_at, at) do
-    case open_incident(txn, observation_id) do
-      [[incident_id, harness, host]] ->
-        later_resets =
-          Txn.q(
-            txn,
-            """
-            SELECT 1 FROM wakes w
-            JOIN harness_health_observations o ON o.id=w.prompt
-            WHERE w.consumer=?1 AND w.state='pending' AND w.dueAt>?2
-              AND o.incidentId=?3 LIMIT 1
-            """,
-            [@consumer, at, incident_id]
-          )
+  # Opening attaches earlier evidence, which may already have a pending wake.
+  # Rearming considers the new wake and the previously bound future wake.
+  # Fired or already-due predecessors cannot arm a new hold.
+  def bind_in_txn(txn, incident_id, new_wake_id \\ nil) do
+    Txn.q(
+      txn,
+      """
+      INSERT INTO harness_rate_limit_reset_owners (incidentId,wakeId)
+      SELECT ?1,w.wakeId FROM wakes w
+      JOIN harness_health_observations o ON o.id=w.prompt
+      WHERE o.incidentId=?1 AND w.consumer=?2 AND w.state='pending'
+        AND (?3 IS NULL OR w.wakeId=?3 OR (
+          w.wakeId=(SELECT wakeId FROM harness_rate_limit_reset_owners WHERE incidentId=?1)
+          AND w.dueAt>?4
+        ))
+      ORDER BY w.dueAt DESC, (w.wakeId=?3) DESC, w.rowid DESC
+      LIMIT 1
+      ON CONFLICT(incidentId) DO UPDATE SET wakeId=excluded.wakeId,releasedAt=NULL
+      WHERE wakeId<>excluded.wakeId
+      """,
+      [incident_id, @consumer, new_wake_id, System.system_time(:millisecond)]
+    )
 
-        key = adapter_key(harness, host)
+    :ok
+  end
 
-        if later_resets == [] and HarnessProcess.parked_in_txn?(txn, key) do
-          HarnessProcess.complete_park_in_txn(txn, key)
-
-          # Reset permits another attempt; it is not a successful provider
-          # response and must not resolve health or authorize success redelivery.
-          EventLog.lifecycle_in_txn(
-            txn,
-            "rate_limit_hold_released",
-            incident_id,
-            JSON.encode!(%{observationId: observation_id, resetAt: due_at, releasedAt: at})
-          )
-
-          Txn.q(
-            txn,
-            """
-            SELECT DISTINCT s.sessionKey FROM sessions s
-            JOIN turns t ON t.sessionKey=s.sessionKey
-            WHERE s.harness=?1 AND s.host=?2 AND s.state='active' AND t.status='queued'
-            """,
-            [harness, host]
-          )
-          |> Enum.each(fn [session_key] ->
-            Txn.handoff(txn, Tightbeam.LaneManager, {:ensure_lane, session_key})
-          end)
-        end
-
-        :ok
+  def fired_reset_in_txn(txn, incident_id, expected_wake_id) do
+    case Txn.q(
+           txn,
+           """
+           SELECT w.wakeId,w.prompt,w.dueAt
+           FROM harness_rate_limit_reset_owners owner
+           JOIN wakes w ON w.wakeId=owner.wakeId
+           JOIN harness_health_observations o ON o.id=w.prompt AND o.incidentId=owner.incidentId
+           WHERE owner.incidentId=?1 AND (?2 IS NULL OR owner.wakeId=?2)
+             AND w.consumer=?3 AND w.state='fired' AND w.firedAt>=w.dueAt
+           """,
+           [incident_id, expected_wake_id, @consumer]
+         ) do
+      [[wake_id, observation_id, due_at]] ->
+        {incident_id, wake_id, observation_id, due_at}
 
       [] ->
-        :ok
+        nil
+    end
+  end
+
+  def released_in_txn(txn, {incident_id, wake_id, observation_id, due_at}) do
+    at = System.system_time(:millisecond)
+
+    Txn.q(
+      txn,
+      """
+      UPDATE harness_rate_limit_reset_owners SET releasedAt=?3
+      WHERE incidentId=?1 AND wakeId=?2 AND releasedAt IS NULL
+      """,
+      [incident_id, wake_id, at]
+    )
+
+    if Txn.changes(txn) == 1 do
+      # Only recovery can resolve the incident or authorize redelivery.
+      EventLog.lifecycle_in_txn(
+        txn,
+        "rate_limit_hold_released",
+        incident_id,
+        JSON.encode!(%{observationId: observation_id, resetAt: due_at, releasedAt: at})
+      )
     end
   end
 
@@ -118,7 +163,7 @@ defmodule Tightbeam.RateLimitReset do
     )
   end
 
-  defp adapter_key(harness, host), do: {Harness.parse!(harness).id(), "shared", host}
+  defp key(harness, host), do: "#{harness}:shared@#{host}"
 
   @months ~w(jan feb mar apr may jun jul aug sep oct nov dec)
   @reset ~r/\bresets\s+(?:(?<month>[A-Za-z]{3})\s+(?<day>\d{1,2})(?:,\s*|\s+at\s+))?(?<hour>\d{1,2})(?::(?<minute>\d{2}))?\s*(?<period>am|pm)\s*(?<zone>\([A-Za-z0-9_+\/-]+\)|UTC)(?![A-Za-z])/i

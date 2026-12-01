@@ -92,26 +92,7 @@ defmodule Tightbeam.RateLimitReleaseTest do
     {incident, wake} = observe_reset(db, "old-limit", error, observed)
     assert wake.due_at == DateTime.to_unix(~U[2025-09-22 06:00:00Z], :millisecond)
     assert HarnessProcess.parked?(db, @key)
-    parent = self()
-    start_supervised!({Registry, keys: :unique, name: Tightbeam.LaneRegistry})
-    task_sup = start_supervised!({Task.Supervisor, []})
-    lane_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
-
-    manager =
-      start_supervised!(
-        {LaneManager,
-         db: db,
-         lane_sup: lane_sup,
-         task_sup: task_sup,
-         name: Tightbeam.LaneManager,
-         runner: fn turn ->
-           send(parent, {:started, turn.seq, self()})
-
-           receive do
-             :finish -> {:ok, %{text: "done"}}
-           end
-         end}
-      )
+    manager = start_queue_runner(db)
 
     seqs =
       for key <- ["k1", "k2"] do
@@ -175,7 +156,11 @@ defmodule Tightbeam.RateLimitReleaseTest do
        internal_consumers: %{
          "rate_limit_reset" => fn wake ->
            result = RateLimitReset.release(db, wake)
-           send(parent, {:released, System.system_time(:millisecond)})
+
+           unless HarnessProcess.parked?(db, @key) do
+             send(parent, {:released, System.system_time(:millisecond)})
+           end
+
            result
          end
        }}
@@ -236,6 +221,200 @@ defmodule Tightbeam.RateLimitReleaseTest do
     assert HarnessProcess.parked?(db, @key)
     assert {:ok, :ok} = RateLimitReset.release(db, retry)
     refute HarnessProcess.parked?(db, @key)
+  end
+
+  test "a newer already-due reset still owns the hold after the older wake fires", %{db: db} do
+    {incident, early} = observe_reset(db, "older", @error, @past)
+    {_, latest} = observe_reset(db, "newer", @error, @past + 1)
+    seq = enqueue(db, "k2")
+    before = fence(db)
+
+    assert {:ok, :ok} = RateLimitReset.release(db, early)
+    assert fence(db) == before
+    assert_queued(db, seq)
+    assert_release_count(db, incident.id, 0)
+
+    assert {:ok, :ok} = RateLimitReset.release(db, latest)
+    assert fence(db) == []
+    assert_release_count(db, incident.id, 1)
+  end
+
+  test "a quota timer cannot clear a fence with unknown pre-upgrade ownership", %{db: db} do
+    {incident, wake} = observe_reset(db, "legacy", @error, @past)
+
+    # Recreate the additive tables as an upgrade would, with the original
+    # fence, incident and wake still present and no inferred ownership.
+    assert :ok = DB.execute(db, "DROP TABLE harness_park_fence_owners")
+    assert :ok = DB.execute(db, "DROP TABLE harness_rate_limit_reset_owners")
+    assert :ok = Tightbeam.Schema.ensure_all(db)
+    assert {:ok, [[0]]} = DB.query(db, "SELECT count(*) FROM harness_park_fence_owners")
+
+    seq = enqueue(db, "k2")
+    before = fence(db)
+    assert {:ok, :ok} = RateLimitReset.release(db, wake)
+    assert fence(db) == before
+    assert_queued(db, seq)
+    assert_release_count(db, incident.id, 0)
+    assert HarnessHealth.get(db, incident.id).state == "open"
+  end
+
+  test "reset scheduling and rearming leave a running launch alone through a normal answer", %{
+    db: db
+  } do
+    seed_launch!(db)
+    answer = enqueue(db, "k1")
+    assert {:ok, turn} = Ledger.claim_next(db, "k1", "already-in-flight")
+    {incident, initial} = observe_reset(db, "initial", @error, @past)
+    assert {:ok, :ok} = RateLimitReset.release(db, initial)
+
+    now = System.system_time(:millisecond)
+    {_, retry} = observe_reset(db, "retry-while-running", reset_error(now + 3_600_000), now)
+    assert HarnessProcess.parked?(db, @key)
+
+    assert [%{state: "running", park_requested_at: nil, kill_attempted_at: nil}] =
+             HarnessProcess.list(db)
+
+    session = Org.get(db, "k1")
+
+    assert {:ok, :ok} =
+             DB.transaction(db, fn txn ->
+               assert Ledger.finish_in_txn(txn, answer, "delivered", "done",
+                        owner_lease: turn.owner_lease
+                      )
+
+               HarnessHealth.resolve_normal_turn_in_txn(
+                 txn,
+                 session,
+                 Map.put(turn, :session_key, "k1")
+               )
+             end)
+
+    assert fence(db) == []
+    assert HarnessHealth.get(db, incident.id).state == "resolved"
+    assert {:ok, {:deferred, :before_reset}} = RateLimitReset.release(db, retry)
+    make_due!(db, retry)
+    assert {:ok, :ok} = RateLimitReset.release(db, retry)
+    assert_release_count(db, incident.id, 1)
+
+    assert [%{state: "running", park_requested_at: nil, kill_attempted_at: nil}] =
+             HarnessProcess.list(db)
+  end
+
+  for launch? <- [true, false], reset_first? <- [true, false] do
+    test "close/reset overlap preserves each owner (launch: #{launch?}, reset first: #{reset_first?})",
+         %{db: db} do
+      launch? = unquote(launch?)
+      reset_first? = unquote(reset_first?)
+      if launch?, do: seed_launch!(db)
+
+      # Cover a close begun both before and after incident opening.
+      prior = if reset_first?, do: HarnessProcess.begin_park(db, @key)
+      now = System.system_time(:millisecond)
+      {incident, wake} = observe_reset(db, "close-overlap", reset_error(now + 3_600_000), now)
+      {:ok, row} = prior || HarnessProcess.begin_park(db, @key)
+      assert row == :no_launch == !launch?
+      before = fence(db)
+      seq = enqueue(db, "k2")
+      manager = start_queue_runner(db)
+      :ok = LaneManager.ensure_lane(manager, "k2")
+      assert_queued(db, seq)
+
+      finish_close = fn ->
+        if launch?, do: record_terminal_launch!(db)
+
+        if launch? do
+          assert :ok = HarnessProcess.finish_close(db, @key, row, :ok)
+        else
+          assert :ok = HarnessProcess.settle_park_results(db, [{@key, row, :ok}])
+        end
+      end
+
+      if reset_first? do
+        make_due!(db, wake)
+        assert {:ok, :ok} = RateLimitReset.release(db, wake)
+        assert {:ok, []} = HarnessProcess.reconcile_failed_parks(db)
+      else
+        finish_close.()
+        assert {:ok, {:deferred, :before_reset}} = RateLimitReset.release(db, wake)
+      end
+
+      assert fence(db) == before
+      assert_queued(db, seq)
+      assert_release_count(db, incident.id, 0)
+      refute_received {:started, ^seq, _}
+
+      if reset_first? do
+        finish_close.()
+      else
+        make_due!(db, wake)
+        assert {:ok, :ok} = RateLimitReset.release(db, wake)
+      end
+
+      assert_receive {:started, ^seq, runner}, 5_000
+      assert fence(db) == []
+      assert_release_count(db, incident.id, 1)
+      assert HarnessHealth.get(db, incident.id).state == "open"
+      assert {:ok, :already_consumed} = RateLimitReset.release(db, wake)
+      send(runner, :finish)
+      refute_received {:started, ^seq, _}
+    end
+  end
+
+  test "a later close does not revive a released quota hold or duplicate the release event", %{
+    db: db
+  } do
+    {incident, wake} = observe_reset(db, "released-before-close", @error, @past)
+    assert {:ok, :ok} = RateLimitReset.release(db, wake)
+    assert fence(db) == []
+
+    assert {:ok, :no_launch} = HarnessProcess.begin_park(db, @key)
+    assert HarnessProcess.parked?(db, @key)
+    assert :ok = HarnessProcess.finish_close(db, @key, :no_launch, :ok)
+    assert fence(db) == []
+    assert HarnessHealth.get(db, incident.id).state == "open"
+    assert_release_count(db, incident.id, 1)
+  end
+
+  test "an unproved no-launch shutdown holds until coordinator boot", %{db: db} do
+    {incident, wake} = observe_reset(db, "shutdown-failed", @error, @past)
+    assert {:ok, :no_launch} = HarnessProcess.begin_park(db, @key)
+
+    assert :ok =
+             HarnessProcess.settle_park_results(db, [
+               {@key, :no_launch, {:error, :shutdown_budget_exhausted}}
+             ])
+
+    before = fence(db)
+    assert {:ok, :ok} = RateLimitReset.release(db, wake)
+    assert {:ok, []} = HarnessProcess.reconcile_failed_parks(db)
+    assert fence(db) == before
+    assert_release_count(db, incident.id, 0)
+
+    # With no launch on the ledger, boot ends the earlier coordinator's
+    # ownership. The consumed effective reset still allows admission.
+    assert :ok = HarnessProcess.reconcile(db)
+    assert fence(db) == []
+    assert_release_count(db, incident.id, 1)
+    assert HarnessHealth.get(db, incident.id).state == "open"
+  end
+
+  test "rearming and firing a reset preserve a failed kill", %{db: db} do
+    seed_launch!(db)
+    {incident, wake} = observe_reset(db, "kill-failure", @error, @past)
+    assert {:ok, row} = HarnessProcess.begin_park(db, @key)
+    assert :ok = HarnessProcess.settle_park_results(db, [{@key, row, {:error, :kill_failed}}])
+    before = fence(db)
+    seq = enqueue(db, "k2")
+    assert [%{state: "kill_failed"} = failed] = HarnessProcess.list(db)
+
+    {_, retry} = observe_reset(db, "another-limit", @error, @past + 1)
+    assert [^failed] = HarnessProcess.list(db)
+    assert {:ok, :ok} = RateLimitReset.release(db, wake)
+    assert {:ok, :ok} = RateLimitReset.release(db, retry)
+    assert fence(db) == before
+    assert_queued(db, seq)
+    assert_release_count(db, incident.id, 0)
+    assert [^failed] = HarnessProcess.list(db)
   end
 
   test "a typed error without a reset retains the hold without inventing a deadline", %{db: db} do
@@ -341,6 +520,80 @@ defmodule Tightbeam.RateLimitReleaseTest do
              ])
 
     assert due_at <= System.system_time(:millisecond)
+  end
+
+  defp start_queue_runner(db) do
+    parent = self()
+    start_supervised!({Registry, keys: :unique, name: Tightbeam.LaneRegistry})
+    task_sup = start_supervised!({Task.Supervisor, []})
+    lane_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
+
+    start_supervised!(
+      {LaneManager,
+       db: db,
+       lane_sup: lane_sup,
+       task_sup: task_sup,
+       name: Tightbeam.LaneManager,
+       runner: fn turn ->
+         send(parent, {:started, turn.seq, self()})
+
+         receive do
+           :finish -> {:ok, %{text: "done"}}
+         end
+       end}
+    )
+  end
+
+  defp fence(db) do
+    {:ok, rows} =
+      DB.query(
+        db,
+        "SELECT generation,requestedAt FROM harness_park_fences WHERE adapterKey=?1",
+        ["claude:shared@testhost"]
+      )
+
+    rows
+  end
+
+  defp assert_queued(db, seq) do
+    assert {:ok, [["queued", nil, nil]]} =
+             DB.query(db, "SELECT status,owner,startedAt FROM turns WHERE seq=?1", [seq])
+  end
+
+  defp assert_release_count(db, incident_id, count) do
+    assert {:ok, [[^count]]} =
+             DB.query(
+               db,
+               "SELECT count(*) FROM lifecycle_events WHERE kind='rate_limit_hold_released' AND subject=?1",
+               [incident_id]
+             )
+  end
+
+  defp make_due!(db, wake) do
+    assert {:ok, []} =
+             DB.query(db, "UPDATE wakes SET dueAt=?2 WHERE wakeId=?1", [
+               wake.wake_id,
+               System.system_time(:millisecond) - 1
+             ])
+  end
+
+  defp seed_launch!(db) do
+    assert {:ok, []} =
+             DB.query(db, """
+             INSERT INTO harness_processes
+               (launchId,adapterKey,harness,preset,host,helperPath,identityPath,
+                launchSequence,state,createdAt)
+             VALUES ('test-launch','claude:shared@testhost','claude','shared','testhost',
+               '/fixture/helper','/fixture/identity',1,'running',1)
+             """)
+  end
+
+  defp record_terminal_launch!(db) do
+    assert {:ok, []} =
+             DB.query(db, """
+             UPDATE harness_processes SET state='closed_gracefully',resolvedAt=2
+             WHERE launchId='test-launch'
+             """)
   end
 
   defp reset_error(reset_at) do
