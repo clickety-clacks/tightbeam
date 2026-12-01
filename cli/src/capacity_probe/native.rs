@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use crate::child_process::{RunError, Supervised, nonblocking, supervise};
 
 use super::{
-    ProbeResult, claude_usage_at, codex_expiry, codex_subscription, codex_usage, credential, error,
-    normalize_codex_app_server, now_ms, required_string, usage_agent,
+    ProbeResult, codex_expiry, codex_subscription, codex_usage, credential, error,
+    normalize_codex_app_server, now_ms, usage_agent,
 };
 
 const DEADLINE: Duration = Duration::from_secs(15);
@@ -25,7 +25,6 @@ const MAX_LINE: usize = 512 * 1024;
 pub(super) fn collect(provider: &str, binary: &Path, home: &Path) -> ProbeResult {
     match provider {
         "openai" => collect_codex(binary, home),
-        "anthropic" => collect_claude(binary, home, super::CLAUDE_USAGE, super::CLAUDE_PROFILE),
         _ => Err(error("UPSTREAM_CONTRACT_CHANGED")),
     }
 }
@@ -50,31 +49,6 @@ fn collect_codex(binary: &Path, home: &Path) -> ProbeResult {
         }
         Err(_) => codex_usage(&updated, &usage_agent()),
     }
-}
-
-fn collect_claude(binary: &Path, home: &Path, usage_url: &str, profile_url: &str) -> ProbeResult {
-    let path = home.join(".credentials.json");
-    let original = credential(&path)?;
-    let oauth = &original["claudeAiOauth"];
-    required_string(&oauth["accessToken"])?;
-    let needs_refresh = oauth["expiresAt"]
-        .as_i64()
-        .is_none_or(|expiry| expiry <= now_ms());
-    let updated = if needs_refresh {
-        claude(binary, home).map_err(native_failure)?;
-        let updated = credential(&path)?;
-        if updated["claudeAiOauth"]["expiresAt"]
-            .as_i64()
-            .is_none_or(|expiry| expiry <= now_ms())
-        {
-            return Err(error("REFRESH_REJECTED"));
-        }
-        updated
-    } else {
-        original
-    };
-
-    claude_usage_at(&updated, &usage_agent(), usage_url, profile_url)
 }
 
 fn native_failure(reason: RunError) -> Value {
@@ -346,15 +320,6 @@ touch finished-codex
         assert_eq!(sample["subscription"]["statusReason"], "unrecognized_value");
         claude(&binary, &dir).unwrap();
         assert!(dir.join("finished-claude").exists());
-        std::fs::write(
-            dir.join(".credentials.json"),
-            r#"{"claudeAiOauth":{"accessToken":"synthetic","expiresAt":1}}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            collect("anthropic", &binary, &dir),
-            Err(error("REFRESH_REJECTED"))
-        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

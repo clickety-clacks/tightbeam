@@ -35,7 +35,7 @@ pub(crate) fn probe(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
-fn read(path: &str, usage: fn(&Value, &ureq::Agent) -> ProbeResult) -> ProbeResult {
+fn read(path: &str, usage: impl FnOnce(&Value, &ureq::Agent) -> ProbeResult) -> ProbeResult {
     usage(&credential(path.as_ref())?, &usage_agent())
 }
 
@@ -746,7 +746,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_profile_rate_limit_keeps_usage_and_retry_after() {
+    fn claude_file_read_only_calls_usage_and_profile_and_keeps_retry_after() {
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
 
@@ -768,34 +768,66 @@ mod tests {
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
                 assert_eq!(line, format!("GET {path} HTTP/1.1\r\n"));
+                let mut authorized = false;
                 loop {
                     line.clear();
                     if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
                         break;
                     }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("authorization") {
+                            assert_eq!(value.trim(), "Bearer synthetic-capacity-access");
+                            authorized = true;
+                        }
+                    }
                 }
+                assert!(authorized);
                 write!(stream, "HTTP/1.1 {response}").unwrap();
             }
         });
-        let credentials = json!({"claudeAiOauth":{
-            "accessToken":"synthetic-access", "expiresAt":now_ms() + 60_000, "scopes":["user:profile"]
+        let dir =
+            std::env::temp_dir().join(format!("claude-capacity-read-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join(".credentials.json");
+        let mut credentials = json!({"claudeAiOauth":{
+            "accessToken":"synthetic-capacity-access",
+            "refreshToken":"synthetic-capacity-refresh",
+            "expiresAt":now_ms() + 60_000,
+            "scopes":["user:profile"]
         }});
-        let agent = ureq::AgentBuilder::new().timeout(TIMEOUT).build();
-        let sample = claude_usage_at(
-            &credentials,
-            &agent,
-            &format!("{base}/usage"),
-            &format!("{base}/profile"),
-        )
-        .unwrap();
+        let bytes = serde_json::to_vec(&credentials).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let collect = |credential: &Value, agent: &ureq::Agent| {
+            claude_usage_at(
+                credential,
+                agent,
+                &format!("{base}/usage"),
+                &format!("{base}/profile"),
+            )
+        };
+        let sample = read(path.to_str().unwrap(), collect).unwrap();
         server.join().unwrap();
 
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert!(!sample.to_string().contains("synthetic-capacity-"));
         assert_eq!(sample["windows"][0]["usedPercent"], 42.0);
         assert_eq!(sample["subscription"]["statusReason"], "read_failed");
         assert_eq!(
             sample["profileHold"],
             json!({"code":"UPSTREAM_RATE_LIMITED","retryAfterSeconds":3600})
         );
+
+        credentials["claudeAiOauth"]["expiresAt"] = json!(1);
+        let bytes = serde_json::to_vec(&credentials).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            read(path.to_str().unwrap(), collect),
+            Err(error("CREDENTIAL_EXPIRED"))
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
