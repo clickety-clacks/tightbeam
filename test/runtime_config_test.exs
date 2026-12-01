@@ -96,7 +96,7 @@ defmodule Tightbeam.RuntimeConfigTest do
     assert Config.Reader.read!("config/runtime.exs", env: :test) == []
   end
 
-  test "packaged harness switch context is default-off and accepts explicit booleans" do
+  test "packaged harness switch context is default-on with a strict runtime opt-out" do
     key = "TIGHTBEAM_HARNESS_SWITCH_CONTEXT_ENABLED"
     previous = System.get_env(key)
 
@@ -106,7 +106,7 @@ defmodule Tightbeam.RuntimeConfigTest do
 
     System.delete_env(key)
     defaults = Config.Reader.read!("config/config.exs", env: :prod)
-    assert defaults[:tightbeam][:harness_switch_context_enabled] == false
+    assert defaults[:tightbeam][:harness_switch_context_enabled] == true
     runtime = Config.Reader.read!("config/runtime.exs", env: :prod)
     refute Keyword.has_key?(runtime[:tightbeam], :harness_switch_context_enabled)
 
@@ -125,20 +125,20 @@ defmodule Tightbeam.RuntimeConfigTest do
     assert Config.Reader.read!("config/runtime.exs", env: :test) == []
   end
 
-  test "gateway boot defaults harness switch context off without application config" do
+  test "gateway boot defaults harness switch context on without application config" do
     key = :harness_switch_context_enabled
     previous = Application.fetch_env!(:tightbeam, key)
     on_exit(fn -> Application.put_env(:tightbeam, key, previous) end)
-    assert previous == false
+    assert previous == true
 
     Application.delete_env(:tightbeam, key)
 
-    assert {Tightbeam.Boot, %{harness_switch_context_enabled: false}} =
+    assert {Tightbeam.Boot, %{harness_switch_context_enabled: true}} =
              List.keyfind(Tightbeam.Application.children(), Tightbeam.Boot, 0)
 
-    Application.put_env(:tightbeam, key, true)
+    Application.put_env(:tightbeam, key, false)
 
-    assert {Tightbeam.Boot, %{harness_switch_context_enabled: true}} =
+    assert {Tightbeam.Boot, %{harness_switch_context_enabled: false}} =
              List.keyfind(Tightbeam.Application.children(), Tightbeam.Boot, 0)
   end
 

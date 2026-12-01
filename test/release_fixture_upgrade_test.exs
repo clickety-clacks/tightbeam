@@ -33,7 +33,7 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
   end
 
   @tag timeout: 120_000
-  test "default-off boot preserves pending switch context from the default-on release" do
+  test "boot preserves pending switch context from the default-on release" do
     {runtime, db} = restore("0.1.17+5741.sql")
 
     assert sqlite(db, """
@@ -51,7 +51,7 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
     before = sqlite(db, "SELECT * FROM harness_switch_contexts ORDER BY contextId")
 
     {status, ready?, output} = await_exit(boot(runtime, db, false, false))
-    assert {status, ready?} == {0, true}, "default-off boot did not complete:\n#{output}"
+    assert {status, ready?} == {0, true}, "upgrade boot did not complete:\n#{output}"
     assert intact?(db)
     assert sqlite(db, "SELECT * FROM harness_switch_contexts ORDER BY contextId") == before
   end
