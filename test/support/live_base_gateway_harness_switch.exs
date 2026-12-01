@@ -70,7 +70,8 @@ defmodule GuardHarnessSwitch do
     Model,
     ModelCatalog,
     Org,
-    Projection
+    Projection,
+    Wakes
   }
 
   alias Tightbeam.GatewayTurnFixture.{AdapterStub, CoordinatorStub}
@@ -389,6 +390,133 @@ defmodule GuardHarnessSwitch do
         end)
       end
 
+      for {writer, timing} <- [
+            {:direct, :before_capture},
+            {:direct, :after_capture},
+            {:cycle, :after_capture},
+            {:direct, :same_generation}
+          ] do
+        with_pending_handoff(db, on, tasks, "health-#{writer}-#{timing}", fn key, _, codex ->
+          asset = Assets.put(db, base, @opt_out_user, "image/png", "proof.png", "image")
+          message = enqueue(db, key, "REVIEW-HEALTH-MARKER", [attachment(asset)])
+          GenServer.cast(adapter, :fail_next_prompt)
+          {failed, source_payload} = run_turn(db, key, codex, message, run_on, "failed")
+          assert [%{text: source_text}, %{data: source_image}] = source_payload
+          assert source_text =~ "## Historical working context"
+          assert source_image == Base.encode64("image")
+
+          correlation = record_health_source(db, key, failed, writer)
+
+          requeue = fn ->
+            case writer do
+              :direct ->
+                with_pending_handoff(db, on, tasks, "peer-#{timing}", fn peer, _, peer_codex ->
+                  healthy = enqueue(db, peer, "successful peer turn on source route")
+                  {restored, _} = run_turn(db, peer, peer_codex, healthy, run_on, "delivered")
+                  restored
+                end)
+
+              :cycle ->
+                assert :ok = Wakes.redeliver_cycle_release(db, correlation, "codex", "testhost")
+                assert :ok = Wakes.redeliver_cycle_release(db, correlation, "codex", "testhost")
+                nil
+            end
+          end
+
+          restored = if timing == :after_capture, do: nil, else: requeue.()
+
+          if timing != :same_generation do
+            assert %{ok: true, conversation_handoff: "first_turn"} = swap(on, key, "claude")
+
+            assert {:ok, [[processed, pending]]} =
+                     DB.query(
+                       db,
+                       """
+                       SELECT processedMessageIds,pendingMessageIds FROM harness_switch_contexts
+                       WHERE sessionKey=?1 AND state='pending'
+                       """,
+                       [key]
+                     )
+
+            assert message.id in JSON.decode!(processed) == (timing == :after_capture)
+            assert message.id in JSON.decode!(pending) == (timing == :before_capture)
+          end
+
+          restored = if timing == :after_capture, do: requeue.(), else: restored
+
+          assert {:ok, [[^restored, direct, cycle, ^correlation]]} =
+                   DB.query(
+                     db,
+                     """
+                     SELECT restorationTurnSeq,redeliveryTurnSeq,cycleReleaseTurnSeq,cycleReleaseCorrelation
+                     FROM health_redelivery_attempts
+                     WHERE sessionKey=?1 AND sourceMessageId=?2 AND sourceTurnSeq=?3
+                     """,
+                     [key, message.id, failed]
+                   )
+
+          attempt =
+            case writer do
+              :direct ->
+                assert is_integer(direct) and is_nil(cycle)
+                direct
+
+              :cycle ->
+                assert is_integer(cycle) and is_nil(direct)
+                cycle
+            end
+
+          assert {:ok, [[0]]} =
+                   DB.query(db, "SELECT COUNT(*) FROM turn_repair_attempts WHERE attemptSeq=?1", [
+                     attempt
+                   ])
+
+          destination = Org.current_pointer(db, key).harness_session_id
+          File.write!(Assets.file_path(base, asset.asset_id), "other")
+          GenServer.cast(adapter, :fail_next_prompt)
+
+          # A controlled refusal verifies dispatch independently of the success-commit report.
+          {^attempt, [%{text: text}, %{type: "image", data: image}] = payload} =
+            run_turn(db, key, destination, message, run_off, "failed")
+
+          assert_dispatched(db, attempt)
+          assert_ledger(db, key, message.id, ["failed", "failed"])
+          assert Ledger.claim_next(db, key, "unexpected") == :none
+          assert length(Regex.scan(~r/REVIEW-HEALTH-MARKER/, text)) == 1
+          assert text =~ ~s(attachment 1 "proof.png")
+          assert text =~ "included inline."
+
+          if timing == :same_generation do
+            assert destination == codex
+            assert payload == source_payload
+          else
+            assert destination != codex
+            refute text =~ "## Historical working context"
+            assert image == Base.encode64("other")
+          end
+
+          later = enqueue(db, key, "ordinary after health redelivery")
+          {_, later_payload} = run_turn(db, key, destination, later, run_on, "delivered")
+          assert later_payload =~ "ordinary after health redelivery"
+          refute later_payload =~ "## Historical working context"
+          refute later_payload =~ "REVIEW-HEALTH-MARKER"
+          assert_ledger(db, key, later.id, ["delivered"])
+          assert Ledger.claim_next(db, key, "unexpected") == :none
+
+          if timing != :same_generation do
+            assert {:ok, [["superseded", nil, nil]]} =
+                     DB.query(
+                       db,
+                       """
+                       SELECT state,boundTurnSeq,boundPrompt FROM harness_switch_contexts
+                       WHERE sessionKey=?1 AND destinationHarness='claude'
+                       """,
+                       [key]
+                     )
+          end
+        end)
+      end
+
       for scenario <- [:repair_first, :away_and_back, :legacy_overlap] do
         with_pending_handoff(db, on, tasks, "enabled-#{scenario}", fn key, _source, destination ->
           asset = Assets.put(db, base, @opt_out_user, "image/png", "proof.png", "image")
@@ -545,6 +673,58 @@ defmodule GuardHarnessSwitch do
       GenServer.stop(coordinator)
       GenServer.stop(adapter)
     end
+  end
+
+  defp record_health_source(db, _key, failed, :direct) do
+    assert {:ok, :ok} =
+             DB.transaction(db, fn txn ->
+               Wakes.record_health_redelivery_source_in_txn(txn, failed, "unclassified")
+             end)
+
+    nil
+  end
+
+  defp record_health_source(db, key, failed, :cycle) do
+    failure = %{
+      correlation_id: "harness-turn:#{failed}:rate-limit-dead",
+      harness: "codex",
+      host: "testhost",
+      failure_class: "rate-limit-dead",
+      evidence_kind: "authoritative-provider",
+      session_key: key,
+      assignment_id: nil,
+      observed_at: System.system_time(:millisecond),
+      cause: "fixture source failure",
+      principal: "process:fixture"
+    }
+
+    # Seed resolved cycle evidence. The production enqueue still writes the attempt.
+    assert {:ok, correlation} =
+             DB.transaction(db, fn txn ->
+               :ok = Wakes.record_health_redelivery_source_in_txn(txn, failed, "rate-limit-dead")
+               assert {:opened, incident} = HarnessHealth.observe_in_txn(txn, failure)
+               correlation = "harness-health-check-cycle:#{incident.id}:fixture"
+
+               assert 1 =
+                        Wakes.mark_cycle_release_health_intents_in_txn(
+                          txn,
+                          incident.id,
+                          "rate-limit-dead",
+                          correlation
+                        )
+
+               assert {:resolved, _} =
+                        HarnessHealth.resolve_in_txn(txn, %{
+                          failure
+                          | correlation_id: correlation,
+                            cause: "fixture recovery",
+                            observed_at: failure.observed_at + 1
+                        })
+
+               correlation
+             end)
+
+    correlation
   end
 
   defp runner(config) do

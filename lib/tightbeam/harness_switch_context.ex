@@ -103,14 +103,23 @@ defmodule Tightbeam.HarnessSwitchContext do
   )
   """
 
-  # The repair ledger names the source attempt, whose terminal result can
-  # predate this capture even after a return to the same harness. A prior
-  # bound attempt also identifies its old switch by pointer order.
-  @cross_generation_repair_sql """
+  # Both retry ledgers name the failed source of an exact queued attempt.
+  # Terminal timing and older bound pointers identify the source generation.
+  @cross_generation_retry_sql """
   EXISTS (
-    SELECT 1 FROM turn_repair_attempts AS repair
-    JOIN turns AS source ON source.seq=repair.sourceSeq
-    WHERE repair.attemptSeq=?5 AND source.sessionKey=c.sessionKey AND source.messageId=?4
+    SELECT 1
+    FROM (
+      SELECT sourceSeq FROM turn_repair_attempts WHERE attemptSeq=?5
+      UNION ALL
+      SELECT sourceTurnSeq FROM health_redelivery_attempts
+      WHERE sessionKey=?1 AND sourceMessageId=?4
+        AND (redeliveryTurnSeq=?5 OR cycleReleaseTurnSeq=?5)
+    ) AS lineage
+    JOIN turns AS attempt ON attempt.seq=?5
+    JOIN turns AS source ON source.seq=lineage.sourceSeq
+    WHERE attempt.sessionKey=c.sessionKey AND attempt.messageId=?4
+      AND source.sessionKey=attempt.sessionKey AND source.messageId=attempt.messageId
+      AND source.seq<attempt.seq
       AND (
         source.harness<>c.destinationHarness OR source.endedAt<c.createdAt OR EXISTS (
           SELECT 1 FROM #{@table} AS prior
@@ -443,7 +452,7 @@ defmodule Tightbeam.HarnessSwitchContext do
         nil ->
           {:ok, %{turn | prompt: current_content}}
 
-        %{cross_generation_repair?: true} ->
+        %{cross_generation_retry?: true} ->
           # Leave the handoff eligible until there is evidence of dispatch.
           {:ok, %{turn | prompt: current_content}}
 
@@ -509,7 +518,7 @@ defmodule Tightbeam.HarnessSwitchContext do
     SELECT c.boundPrompt FROM #{@table} AS c
     WHERE c.sessionKey=?1 AND c.state='bound' AND c.boundMessageId=?4
       AND #{@destination_ownership_sql}
-      AND NOT #{@cross_generation_repair_sql}
+      AND NOT #{@cross_generation_retry_sql}
     ORDER BY c.createdAt DESC LIMIT 1
     """
 
@@ -594,7 +603,7 @@ defmodule Tightbeam.HarnessSwitchContext do
            pendingMessageIds,excludedMessageIds,excludedWindowCount,excludedWindowTruncated,excludedWindowStartsAtSeq,
            summaryReason,destinationHarness,
            destinationModel,destinationModelContext,destinationPayloadEvidence,
-           #{@cross_generation_repair_sql}
+           #{@cross_generation_retry_sql}
     FROM #{@table} AS c
     WHERE c.sessionKey=?1 AND c.state='pending' AND #{@destination_ownership_sql}
     ORDER BY c.createdAt DESC LIMIT 1
@@ -632,7 +641,7 @@ defmodule Tightbeam.HarnessSwitchContext do
            destination_model,
            destination_context,
            destination_payload_json,
-           cross_generation_repair
+           cross_generation_retry
          ]
        ]} ->
         {:ok,
@@ -659,7 +668,7 @@ defmodule Tightbeam.HarnessSwitchContext do
            destination_model: destination_model,
            destination_model_context: destination_context,
            destination_payload_evidence: JSON.decode!(destination_payload_json),
-           cross_generation_repair?: cross_generation_repair == 1
+           cross_generation_retry?: cross_generation_retry == 1
          }}
 
       {:ok, []} ->
@@ -675,7 +684,7 @@ defmodule Tightbeam.HarnessSwitchContext do
 
   defp expire_delivered_pending(_db, nil, _turn), do: {:ok, nil}
 
-  # A repair can dispatch without binding here, as could an older disabled
+  # A retry can dispatch without binding here, as could an older disabled
   # runner. Use dispatch evidence before preparing another first input.
   defp expire_delivered_pending(db, context, turn) do
     DB.transaction(db, fn txn ->
