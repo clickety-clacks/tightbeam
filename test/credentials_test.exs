@@ -227,6 +227,11 @@ defmodule Tightbeam.CredentialsTest do
     assert %{"loginState" => "signed_in"} = ProviderAccounts.get(db, id)
     assert File.dir?(home)
     refute File.exists?(Path.join(home, ".credentials.json"))
+    assert {:error, :native_claude_logout_required} =
+             Credentials.remove_account(config, id, true)
+
+    assert %{"loginState" => "signed_in"} = ProviderAccounts.get(db, id)
+    assert File.dir?(home)
     assert {:ok, [[0]]} = DB.query(db, "SELECT COUNT(*) FROM account_writer_leases")
   end
 

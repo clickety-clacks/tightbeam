@@ -154,6 +154,7 @@ defmodule Tightbeam.Credentials do
     with %{"provider" => provider, "host" => host, "slot" => slot} = account <-
            ProviderAccounts.get(db, id),
          true <- provider in ["openai", "anthropic"],
+         :ok <- supports_credential_file_removal(config, account),
          {:ok, :ok} <-
            if(account["loginState"] == "removed",
              do: {:ok, :ok},
@@ -180,6 +181,14 @@ defmodule Tightbeam.Credentials do
   end
 
   def remove_account(_config, _id, _delete), do: {:error, :invalid_delete_credential}
+
+  defp supports_credential_file_removal(config, %{"provider" => "anthropic"} = account) do
+    with {:ok, %{home: home, slot_home: slot_home}} <- account_target(config, account) do
+      if home == slot_home, do: :ok, else: {:error, :native_claude_logout_required}
+    end
+  end
+
+  defp supports_credential_file_removal(_config, _account), do: :ok
 
   @doc "Read the provider's current account response without refreshing the credential."
   def verify_account(

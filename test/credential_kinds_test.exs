@@ -1019,6 +1019,74 @@ defmodule Tightbeam.CredentialKindsTest do
       assert Credentials.kind(:anthropic, Credentials) == :api_key
     end
 
+    test "nativeCli dispatch commits the exact shared Claude home and binds cancel to the source",
+         ctx do
+      :ok = Tightbeam.Devices.ensure_schema(ctx.db)
+      host = Tightbeam.Placement.local_host_name()
+
+      {:ok, _} =
+        Tightbeam.DB.query(
+          ctx.db,
+          "INSERT INTO users (userId, isAdmin, createdAt) VALUES (?1, 1, ?2)",
+          ["native-admin", System.system_time(:second)]
+        )
+
+      status = start_supervised!({Agent, fn -> {"", 1} end})
+
+      start_supervised!(
+        {Credentials,
+         name: Credentials,
+         base_dir: ctx.base,
+         machine: host,
+         sh: fn _argv -> Agent.get(status, & &1) end}
+      )
+
+      onboard =
+        Tightbeam.Gateway.handlers(%{
+          base_dir: ctx.base,
+          db: ctx.db,
+          provider_accounts_enabled: false,
+          onboarding_lease_ms: 1_800_000
+        })["onboard"]
+
+      call = %{
+        origin: "user:native-admin",
+        params: %{provider: "anthropic", kind: "subscription", source: "nativeCli", phase: "begin"}
+      }
+
+      assert %{code: "invalid_message"} = onboard.(put_in(call.params[:kind], "apiKey"))
+      assert %{code: "invalid_message"} = onboard.(put_in(call.params[:provider], "openai"))
+
+      assert %{status: "ready", staging_path: first, lease_id: lease} = onboard.(call)
+      assert Path.type(first) == :absolute
+
+      Agent.update(status, fn _ ->
+        {JSON.encode!(%{
+           "loggedIn" => true,
+           "authMethod" => "claude.ai",
+           "apiProvider" => "firstParty",
+           "configDirectory" => first
+         }), 0}
+      end)
+
+      finish = %{call | params: Map.merge(call.params, %{phase: "finish", lease_id: lease})}
+
+      assert %{credential_kind: "subscription", status: "onboarded"} = onboard.(finish)
+
+      metadata = Credentials.metadata_path(ctx.base, host, :anthropic, "shared")
+      assert %{"nativeHome" => %{"path" => ^first}} = metadata |> File.read!() |> JSON.decode!()
+      refute File.exists?(Path.join(first, ".credentials.json"))
+
+      assert %{status: "ready", staging_path: second, lease_id: second_lease} = onboard.(call)
+      cancel = %{call | params: Map.merge(call.params, %{phase: "cancel", lease_id: second_lease})}
+
+      assert %{code: _} = onboard.(update_in(cancel.params, &Map.delete(&1, :source)))
+      assert File.dir?(second)
+      assert %{status: "canceled"} = onboard.(cancel)
+      refute File.exists?(second)
+      assert %{"nativeHome" => %{"path" => ^first}} = metadata |> File.read!() |> JSON.decode!()
+    end
+
     test "a failed finish masks secrets the inspected reason carries", ctx do
       :ok = Tightbeam.Devices.ensure_schema(ctx.db)
 
