@@ -24,7 +24,14 @@ defmodule Tightbeam.Acp.ConnTest do
     else if (m.method === "ask.back") {
       send({ id: 900, method: "session/request_permission", params: { options: [
         { optionId: "reject", kind: "reject_once" }, { optionId: "allow-once", kind: "allow_once" } ] } });
-      rl.once("line", (ans) => send({ id: m.id, result: { answered: JSON.parse(ans).result.outcome.optionId } }));
+      rl.once("line", (ans) => {
+        const outcome = JSON.parse(ans).result.outcome;
+        send({ id: m.id, result: { answered: outcome.optionId ?? outcome.outcome } });
+      });
+    }
+    else if (m.method === "ask.unknown") {
+      send({ id: 901, method: "fs/write_text_file", params: {} });
+      rl.once("line", (ans) => send({ id: m.id, result: { code: JSON.parse(ans).error?.code } }));
     }
     else if (m.method === "session/cancel" && neverId !== null) {
       send({ id: neverId, error: { code: -32800, message: "canceled" } });
@@ -33,12 +40,12 @@ defmodule Tightbeam.Acp.ConnTest do
   });
   """
 
-  defp start_conn(ctx_name) do
+  defp start_conn(ctx_name, opts \\ []) do
     script_path = Path.join(System.tmp_dir!(), "fake_adapter_#{ctx_name}.js")
     File.write!(script_path, @fake)
 
     start_supervised!(
-      {Conn, cmd: [System.find_executable("node"), script_path], subscriber: self()}
+      {Conn, [cmd: [System.find_executable("node"), script_path], subscriber: self()] ++ opts}
     )
   end
 
@@ -137,6 +144,13 @@ defmodule Tightbeam.Acp.ConnTest do
   test "server->client permission requests are auto-allowed with the allow option" do
     conn = start_conn("perm")
     assert {:ok, %{"answered" => "allow-once"}} = Conn.request(conn, "ask.back", %{})
+  end
+
+  test "strict callback policy cancels permissions and refuses unknown methods" do
+    conn = start_conn("strict_perm", callback_policy: :refuse_unhandled)
+
+    assert {:ok, %{"answered" => "cancelled"}} = Conn.request(conn, "ask.back", %{})
+    assert {:ok, %{"code" => -32601}} = Conn.request(conn, "ask.unknown", %{})
   end
 
   test "timeout replies but KEEPS the pending entry until resolution" do

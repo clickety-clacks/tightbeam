@@ -64,6 +64,9 @@ defmodule Tightbeam.Acp.Adapter do
     :on_subagent_event,
     :on_running_model,
     :launch_identity_status,
+    reopen_method: {:ok, "session/load"},
+    close_supported: true,
+    preserve_native_policy: false,
     stderr_offset: 0,
     chunks: %{},
     progress: %{},
@@ -493,6 +496,7 @@ defmodule Tightbeam.Acp.Adapter do
     harness = Keyword.fetch!(opts, :harness)
     module = Harness.module!(harness)
     preset = module.session_config(%{}, "")
+    preserve_native_policy = opts[:session_policy] == :native
 
     # A LAUNCH waits out adapter provisioning in flight for this host (a
     # no-op call in the permanent steady state): npm churn in the shared
@@ -508,6 +512,7 @@ defmodule Tightbeam.Acp.Adapter do
         env: Keyword.get(opts, :env, []),
         stderr_path: stderr_path,
         subscriber: self(),
+        callback_policy: if(preserve_native_policy, do: :refuse_unhandled, else: :legacy),
         connection_generation: Keyword.get(opts, :connection_generation),
         harness_process_launch_id: Keyword.get(opts, :harness_process_launch_id),
         harness_process_direct_launcher:
@@ -559,6 +564,7 @@ defmodule Tightbeam.Acp.Adapter do
       db: Keyword.get(opts, :db, Tightbeam.DB),
       conn: conn,
       preset: preset,
+      preserve_native_policy: preserve_native_policy,
       harness: harness,
       cwd: Keyword.fetch!(opts, :cwd),
       stderr_path: stderr_path,
@@ -574,19 +580,21 @@ defmodule Tightbeam.Acp.Adapter do
     # A binary that cannot execute still opens the port (the spawn is `sh -c`),
     # so the failure surfaces HERE as {:error, :closed} — no exception to
     # translate. Naming it explicitly is what carries the spawn error out.
-    case Conn.request(
-           conn,
-           "initialize",
-           %{
-             protocolVersion: 1,
-             clientCapabilities: %{
-               fs: %{readTextFile: false, writeTextFile: false},
-               subagents: %{}
-             }
-           },
-           timeout: :infinity
-         ) do
-      {:ok, %{"protocolVersion" => 1}} ->
+    case Conn.initialize(conn, timeout: :infinity) do
+      {:ok, %{"protocolVersion" => 1} = initialize} ->
+        state =
+          if preserve_native_policy do
+            capabilities = Tightbeam.Harness.Antigravity.capabilities(initialize)
+
+            %{
+              state
+              | reopen_method: advertised_reopen_method(capabilities),
+                close_supported: match?({:ok, %{close: true}}, capabilities)
+            }
+          else
+            state
+          end
+
         gate(opts, state)
 
       other ->
@@ -597,6 +605,14 @@ defmodule Tightbeam.Acp.Adapter do
            offset,
            Keyword.get(opts, :harness_process_satellite_host)
          ), state}
+    end
+  end
+
+  defp advertised_reopen_method(capabilities) do
+    case capabilities do
+      {:ok, %{load: true}} -> {:ok, "session/load"}
+      {:ok, %{resume: true}} -> {:ok, "session/resume"}
+      _ -> {:error, :session_reopen_unsupported}
     end
   end
 
@@ -905,7 +921,7 @@ defmodule Tightbeam.Acp.Adapter do
     diagnostic? = Keyword.get(opts, :diagnostic, false)
     request_timeout = Keyword.get(opts, :request_timeout, 60_000)
 
-    case Conn.request(state.conn, "session/close", %{sessionId: sid},
+    case request_session_close(state, sid,
            timeout: request_timeout,
            diagnostic: diagnostic?
          ) do
@@ -1173,7 +1189,7 @@ defmodule Tightbeam.Acp.Adapter do
             # failed to prepare must not leave them cached.
             state = %{state | config_options: Map.delete(state.config_options, sid)}
 
-            if report_cleanup? do
+            if report_cleanup? != false or state.preserve_native_policy do
               cleanup = close_failed_new_session(state, sid, request_timeout)
               {:reply, {:error, {:session_prepare_failed, error, sid, cleanup}}, state}
             else
@@ -1189,8 +1205,14 @@ defmodule Tightbeam.Acp.Adapter do
     end
   end
 
+  defp request_session_close(%{close_supported: false}, _sid, _opts),
+    do: {:error, :session_close_unsupported}
+
+  defp request_session_close(state, sid, opts),
+    do: Conn.request(state.conn, "session/close", %{sessionId: sid}, opts)
+
   defp close_failed_new_session(state, sid, timeout) do
-    case Conn.request(state.conn, "session/close", %{sessionId: sid},
+    case request_session_close(state, sid,
            timeout: timeout,
            diagnostic: true
          ) do
@@ -1200,10 +1222,11 @@ defmodule Tightbeam.Acp.Adapter do
   end
 
   defp load_session_reply(state, sid, model, cwd, mcp_servers, guidance, request_timeout) do
-    with :ok <- project_guidance(state, sid, guidance) do
+    with {:ok, method} <- state.reopen_method,
+         :ok <- project_guidance(state, sid, guidance) do
       case Conn.request(
              state.conn,
-             "session/load",
+             method,
              %{
                sessionId: sid,
                cwd: cwd,
@@ -1260,7 +1283,7 @@ defmodule Tightbeam.Acp.Adapter do
           end
 
         {:error, error} ->
-          {:reply, {:error, request_failure(error, "session/load")}, state}
+          {:reply, {:error, request_failure(error, method)}, state}
       end
     else
       {:error, error} -> {:reply, {:error, error}, state}
@@ -1367,7 +1390,7 @@ defmodule Tightbeam.Acp.Adapter do
   # The rejected fork is closed best-effort; the caller's failure records
   # whether that close was confirmed.
   defp close_failed_fork(state, sid) do
-    case Conn.request(state.conn, "session/close", %{sessionId: sid}, diagnostic: true) do
+    case request_session_close(state, sid, diagnostic: true) do
       {:ok, _result} ->
         {:verified, sid}
 
@@ -2891,6 +2914,8 @@ defmodule Tightbeam.Acp.Adapter do
     end
   end
 
+  defp set_mode(%{preserve_native_policy: true}, _sid, _request_timeout), do: :ok
+
   defp set_mode(state, sid, request_timeout) do
     case Conn.request(
            state.conn,
@@ -3056,14 +3081,7 @@ defmodule Tightbeam.Acp.Adapter do
                  end
              )
            ),
-         {:ok, _} <-
-           gate_step(
-             "session/set_mode",
-             request.("session/set_mode", %{
-               sessionId: sid,
-               modeId: state.preset.permission_mode
-             })
-           ) do
+         {:ok, _} <- gate_step("session/set_mode", gate_mode(state, sid, request)) do
       case gate_prompt(state.conn, sid) do
         {:ok, output} ->
           case verify_guidance_hook(state, sid) do
@@ -3078,6 +3096,12 @@ defmodule Tightbeam.Acp.Adapter do
       {:error, {:gate_step, step, error}} ->
         {:error, gate_failure(error, step: step), "", []}
     end
+  end
+
+  defp gate_mode(%{preserve_native_policy: true}, _sid, _request), do: {:ok, nil}
+
+  defp gate_mode(state, sid, request) do
+    request.("session/set_mode", %{sessionId: sid, modeId: state.preset.permission_mode})
   end
 
   defp gate_step(step, {:error, error}), do: {:error, {:gate_step, step, error}}

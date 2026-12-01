@@ -225,6 +225,7 @@ defmodule Tightbeam.Acp.AdapterTest do
   const capturePath = process.argv[2];
   const failMode = process.argv[3] || "none";
   const gateMode = process.argv[4] || "none";
+  const syntheticWorkspace = process.argv[5];
   // When this harness came up. A deadline the adapter enforces AFTER the spawn can only
   // be timed from here; timing it from before the spawn bills `node` startup to it.
   fs.writeFileSync(capturePath + ".boot", String(Date.now()));
@@ -317,14 +318,15 @@ defmodule Tightbeam.Acp.AdapterTest do
   ].filter((option) => !(failMode === "no-model-option" && option.id === "model")) });
   const capture = (m) => fs.appendFileSync(capturePath, JSON.stringify({ method: m.method, clientCapabilities: m.params.clientCapabilities, mcpServers: m.params.mcpServers, modeId: m.params.modeId, configId: m.params.configId, value: m.params.value, cwd: m.params.cwd, sessionId: m.params.sessionId, prompt: m.params.prompt, meta: m.params._meta }) + "\n");
   let pendingPrompt = null;
+  let permissionSession = null;
   const stalledPrompts = new Map();
   rl.on("line", (line) => {
     if (!line.trim()) return;
     const m = JSON.parse(line);
     if (m.id !== undefined && m.method === undefined) {
       if (pendingPrompt !== null) {
-        const opt = m.result && m.result.outcome ? m.result.outcome.optionId : "none";
-        send({ method: "session/update", params: { sessionId: "sess-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "[" + opt + "]" } } } });
+        const opt = m.result?.outcome?.optionId ?? m.result?.outcome?.outcome ?? "none";
+        send({ method: "session/update", params: { sessionId: permissionSession, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "[" + opt + "]" } } } });
         send({ id: pendingPrompt, result: { stopReason: "end_turn" } });
         pendingPrompt = null;
       }
@@ -333,6 +335,18 @@ defmodule Tightbeam.Acp.AdapterTest do
     switch (m.method) {
       case "initialize":
         capture(m);
+        if (["close-registry", "close-cli"].includes(failMode)) {
+          const sessionCapabilities = { resume: {} };
+          if (failMode === "close-cli") sessionCapabilities.close = {};
+          return send({ id: m.id, result: { protocolVersion: 1,
+            agentCapabilities: { loadSession: true, sessionCapabilities }
+          } });
+        }
+        if (failMode.startsWith("strict-resume")) {
+          return send({ id: m.id, result: { protocolVersion: 1,
+            agentCapabilities: { sessionCapabilities: { resume: {} } }
+          } });
+        }
         if (gateMode === "delay-setup") return setTimeout(() => send({ id: m.id, result: { protocolVersion: 1 } }), 75);
         if (failMode === "resident-two-claude-models") {
           return send({ id: m.id, result: {
@@ -352,6 +366,18 @@ defmodule Tightbeam.Acp.AdapterTest do
         if (failMode === "resident-default-context-variant") offeredModels[sid].push("orbit-9[1m]");
         if (gateMode === "delay-setup") return setTimeout(() => send({ id: m.id, result: { sessionId: sid, ...configOptions(sid) } }), 75);
         return send({ id: m.id, result: { sessionId: sid, ...configOptions(sid) } });
+      }
+      case "session/resume": {
+        capture(m);
+        if (failMode === "strict-resume-refusal") {
+          return send({ id: m.id, error: { code: -32002, message: "Resource not found" } });
+        }
+        liveSessions.add(m.params.sessionId);
+        if (failMode === "strict-resume-lifecycle" &&
+            !fs.existsSync(syntheticWorkspace + "/history-" + m.params.sessionId)) {
+          return send({ id: m.id, error: { code: -32002, message: "Synthetic history missing" } });
+        }
+        return send({ id: m.id, result: configOptions(m.params.sessionId) });
       }
       case "session/load": {
         liveSessions.add(m.params.sessionId);
@@ -414,6 +440,11 @@ defmodule Tightbeam.Acp.AdapterTest do
             m.params.configId === "model" &&
             m.params.value === "gpt-new") {
           return;
+        }
+        if (failMode === "strict-resume-options" &&
+            ((m.params.configId === "model" && !defaultOfferedModels.includes(m.params.value)) ||
+             (m.params.configId === "effort" && !["low", "high"].includes(m.params.value)))) {
+          return send({ id: m.id, error: { code: -32602, message: "Synthetic option unavailable" } });
         }
         if (failMode === "model-refusal") {
           return send({ id: m.id, error: { code: -32000, message: "Invalid value for config option model" } });
@@ -569,6 +600,29 @@ defmodule Tightbeam.Acp.AdapterTest do
         capture(m);
         const text = m.params.prompt?.[0]?.text;
         if (unloadedFork(sid)) return sessionNotFound(m.id);
+        if (failMode === "strict-resume-lifecycle" && text === "permission fixture") {
+          pendingPrompt = m.id;
+          permissionSession = sid;
+          return send({ id: 501, method: "session/request_permission", params: {
+            sessionId: sid, options: [{ optionId: "allow", kind: "allow_once" }]
+          } });
+        }
+        if (failMode === "strict-resume-lifecycle" && text !== "stall") {
+          const identity = syntheticWorkspace + "/guidance-" + sid;
+          if (!fs.existsSync(identity)) {
+            return send({ id: m.id, error: { code: -32000, message: "Synthetic identity missing" } });
+          }
+          const history = syntheticWorkspace + "/history-" + sid;
+          const retained = fs.existsSync(history) ? fs.readFileSync(history, "utf8") : "";
+          const guidance = fs.readFileSync(identity, "utf8");
+          fs.writeFileSync(history, text);
+          for (const part of [guidance, retained]) {
+            send({ method: "session/update", params: { sessionId: sid, update: {
+              sessionUpdate: "agent_message_chunk", content: { type: "text", text: part }
+            } } });
+          }
+          return send({ id: m.id, result: { stopReason: "end_turn" } });
+        }
         if (failMode === "resident-two-claude-models") {
           if (sid.startsWith("sess-fork-") &&
               !conversationHistory[sid]?.includes("persist the resident Claude conversation")) {
@@ -660,6 +714,7 @@ defmodule Tightbeam.Acp.AdapterTest do
         send({ method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "po" } } } });
         send({ method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ng" } } } });
         pendingPrompt = m.id;
+        permissionSession = sid;
         send({ id: 500, method: "session/request_permission", params: { options: [ { optionId: "reject", kind: "reject_once" }, { optionId: "allow-once", kind: "allow_once" } ] } });
         return;
       }
@@ -707,6 +762,185 @@ defmodule Tightbeam.Acp.AdapterTest do
     end
   end
 
+  test "synthetic cold resume retains context and projects fresh identity before first prompt" do
+    workspace =
+      Path.join(System.tmp_dir!(), "antigravity-fixture-#{System.unique_integer([:positive])}")
+
+    File.mkdir!(workspace)
+    on_exit(fn -> File.rm_rf!(workspace) end)
+
+    projection = fn sid, guidance ->
+      File.write(Path.join(workspace, "guidance-" <> sid), guidance)
+    end
+
+    opts = [
+      fail_mode: "strict-resume-lifecycle",
+      session_policy: :native,
+      gate_mode: "stall-turn",
+      probe: false,
+      synthetic_workspace: workspace,
+      on_guidance: projection
+    ]
+
+    {first, first_capture} = start_adapter(opts)
+    assert {:ok, sid} = Adapter.new_session(first, nil, workspace, [], "first identity")
+    assert {:ok, %{text: "first identity"}} = Adapter.prompt(first, sid, "remember this")
+
+    monitor = Process.monitor(first)
+    Adapter.request_close(first)
+    assert_receive {:DOWN, ^monitor, :process, ^first, _}, 2_000
+
+    File.rm!(Path.join(workspace, "guidance-" <> sid))
+    {second, capture} = start_adapter(opts)
+
+    assert {:ok, :unknown} =
+             Adapter.load_session(second, sid, nil, workspace, [], "resumed identity: ")
+
+    assert {:ok, %{text: "resumed identity: remember this"}} =
+             Adapter.prompt(second, sid, "recall")
+
+    assert {:ok, %{text: "[cancelled]"}} = Adapter.prompt(second, sid, "permission fixture")
+
+    conn = Adapter.conn(second)
+    caller = Task.async(fn -> Adapter.prompt(second, sid, "stall") end)
+    assert pending_count?(conn, 1)
+    Task.shutdown(caller, :brutal_kill)
+    assert pending_count?(conn, 0)
+    assert Enum.any?(captured_requests(capture), &(&1["method"] == "session/cancel"))
+
+    refute Enum.any?(captured_requests(capture), &(&1["method"] == "session/set_mode"))
+    refute Enum.any?(captured_requests(first_capture), &(&1["method"] == "session/set_mode"))
+    refute Enum.any?(captured_requests(capture), &(&1["method"] == "session/new"))
+  end
+
+  test "advertised close controls explicit close and failed-new cleanup" do
+    for {peer, supported?} <- [{"close-registry", false}, {"close-cli", true}] do
+      {adapter, capture} = start_adapter(fail_mode: peer, session_policy: :native)
+      assert {:ok, sid} = Adapter.new_session(adapter, nil, "/tmp", [], "identity")
+
+      if supported? do
+        assert :ok = Adapter.close_session(adapter, sid)
+        refute Adapter.knows_session?(adapter, sid)
+      else
+        assert {:error, :session_close_unsupported} = Adapter.close_session(adapter, sid)
+        assert Adapter.knows_session?(adapter, sid)
+      end
+
+      {failing, failing_capture} =
+        start_adapter(
+          fail_mode: peer,
+          session_policy: :native,
+          on_guidance: fn _sid, _guidance -> {:error, :fixture_identity_missing} end
+        )
+
+      assert {:error, {:session_prepare_failed, :fixture_identity_missing, ^sid, cleanup}} =
+               Adapter.new_session(failing, nil, "/tmp", [], "identity")
+
+      refute Adapter.knows_session?(failing, sid)
+
+      if supported? do
+        assert %{status: "verified", reason: nil} = cleanup
+      else
+        assert %{status: "unverified", reason: :session_close_unsupported} = cleanup
+      end
+
+      for wire <- [capture, failing_capture] do
+        assert Enum.any?(captured_requests(wire), &(&1["method"] == "session/close")) ==
+                 supported?
+      end
+    end
+  end
+
+  test "synthetic resumed options expose model choices and preserve readback on refusal" do
+    {adapter, _capture} =
+      start_adapter(fail_mode: "strict-resume-options", session_policy: :native)
+
+    sid = "fixture-history"
+    initial = Model.new("haiku", effort: "low")
+    selected = Model.new("sonnet", effort: "high")
+
+    assert {:ok, ^initial} = Adapter.load_session(adapter, sid, initial, "/tmp", [], "identity")
+    assert {:ok, offered} = Adapter.switchable_models(adapter, sid)
+    assert Model.new("claude-sonnet-5") in offered
+
+    assert {:ok, ^selected} = Adapter.apply_model_strict(adapter, sid, selected, initial)
+    assert {:ok, ^selected} = Adapter.current_model(adapter, sid)
+
+    assert {:error, _reason} =
+             Adapter.apply_model_strict(adapter, sid, Model.new("unavailable"), selected)
+
+    assert {:ok, :unknown} = Adapter.load_session(adapter, sid, nil, "/tmp", [], "identity")
+    assert {:ok, ^selected} = Adapter.current_model(adapter, sid)
+
+    assert {:error, _reason} =
+             Adapter.apply_model_strict(
+               adapter,
+               sid,
+               Model.new("sonnet", effort: "max"),
+               selected
+             )
+
+    assert {:ok, :unknown} = Adapter.load_session(adapter, sid, nil, "/tmp", [], "identity")
+    assert {:ok, ^selected} = Adapter.current_model(adapter, sid)
+  end
+
+  test "synthetic identity projection failure prevents the cold reopen request" do
+    {adapter, capture} =
+      start_adapter(
+        fail_mode: "strict-resume",
+        session_policy: :native,
+        on_guidance: fn _sid, _guidance -> {:error, :fixture_identity_missing} end
+      )
+
+    assert {:error, :fixture_identity_missing} =
+             Adapter.load_session(adapter, "fixture-history", nil, "/tmp", [], "")
+
+    assert Enum.map(captured_requests(capture), & &1["method"]) == ["initialize"]
+  end
+
+  test "advertised resume reopens the same fixture session without allocating a new one" do
+    {adapter, capture} =
+      start_adapter(fail_mode: "strict-resume", session_policy: :native)
+
+    assert {:ok, :unknown} =
+             Adapter.load_session(adapter, "prior-session", nil, "/tmp", [], "fixture guidance")
+
+    assert Adapter.knows_session?(adapter, "prior-session")
+
+    assert Enum.any?(captured_requests(capture), fn request ->
+             request["method"] == "session/resume" and request["sessionId"] == "prior-session"
+           end)
+
+    refute Enum.any?(
+             captured_requests(capture),
+             &(&1["method"] in ["session/load", "session/new"])
+           )
+  end
+
+  test "advertised resume failure does not retry by loading or creating" do
+    {adapter, capture} =
+      start_adapter(fail_mode: "strict-resume-refusal", session_policy: :native)
+
+    assert {:error, _reason} =
+             Adapter.load_session(adapter, "prior-session", nil, "/tmp", [], "fixture guidance")
+
+    refute Adapter.knows_session?(adapter, "prior-session")
+
+    refute Enum.any?(
+             captured_requests(capture),
+             &(&1["method"] in ["session/load", "session/new"])
+           )
+  end
+
+  test "advertised reopen refuses when initialize exposes neither capability" do
+    {adapter, capture} = start_adapter(session_policy: :native)
+
+    assert {:error, :session_reopen_unsupported} =
+             Adapter.load_session(adapter, "prior-session", nil, "/tmp", [], "fixture guidance")
+
+    assert Enum.map(captured_requests(capture), & &1["method"]) == ["initialize"]
+  end
+
   defp start_adapter(opts \\ []) do
     # Per-run private dir: unique_integer resets across VM restarts, so
     # bare /tmp names collide with stale files from prior/concurrent runs.
@@ -733,7 +967,15 @@ defmodule Tightbeam.Acp.AdapterTest do
     adapter_opts =
       [
         harness: harness,
-        cmd: [System.find_executable("node"), path, capture_path, fail_mode, gate_mode],
+        session_policy: opts[:session_policy],
+        cmd: [
+          System.find_executable("node"),
+          path,
+          capture_path,
+          fail_mode,
+          gate_mode,
+          Keyword.get(opts, :synthetic_workspace, "")
+        ],
         home: "/tmp",
         cwd: "/tmp",
         name: :"adapter_#{System.unique_integer([:positive])}"

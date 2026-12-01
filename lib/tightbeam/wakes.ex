@@ -3668,6 +3668,7 @@ defmodule Tightbeam.Wakes do
              session_key: session_key,
              message_id: message_id,
              origin: origin,
+             trigger_source: "process",
              prompt: prompt,
              role_ref: role_ref,
              role_fallback: role_fallback == 1,

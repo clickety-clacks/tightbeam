@@ -1,0 +1,77 @@
+defmodule Tightbeam.Harness.Antigravity do
+  @moduledoc """
+  Credential-free discovery and turn classification for Antigravity ACP.
+
+  This module is outside the harness registry. Both live profiles require
+  independent authorization and evidence before they can acquire a runtime.
+  """
+
+  @runtimes %{
+    cli: %{
+      version: "1.5.18",
+      sha256: "7c96ad8c944c1a8d195ca34d2041a3d74d5166c96662b52183b748a3c455d52f",
+      args: ["acp"]
+    },
+    registry: %{
+      version: "1.5.2",
+      sha256: "f472860b79c4816a32817e589afdb01cec0ca731e5fa428eae873b14be12387f",
+      args: ["--uid="]
+    }
+  }
+
+  def runtime(distribution, path) when is_binary(path) do
+    with %{version: version, sha256: digest, args: args} <- Map.get(@runtimes, distribution),
+         :absolute <- Path.type(path),
+         {:ok, %File.Stat{type: :regular, mode: mode}} <- File.lstat(path),
+         true <- Bitwise.band(mode, 0o111) != 0,
+         ^digest <- sha256(path) do
+      {:ok, %{distribution: distribution, version: version, sha256: digest, argv: [path | args]}}
+    else
+      _ -> {:error, :unverified_antigravity_runtime}
+    end
+  rescue
+    File.Error -> {:error, :unverified_antigravity_runtime}
+  end
+
+  defp sha256(path) do
+    path
+    |> File.stream!(64 * 1024)
+    |> Enum.reduce(:crypto.hash_init(:sha256), &:crypto.hash_update(&2, &1))
+    |> :crypto.hash_final()
+    |> Base.encode16(case: :lower)
+  end
+
+  def capabilities(%{"protocolVersion" => 1, "agentCapabilities" => capabilities})
+      when is_map(capabilities) do
+    sessions = Map.get(capabilities, "sessionCapabilities")
+    extensions = Map.get(capabilities, "_meta")
+    vendor = if is_map(extensions), do: Map.get(extensions, "antigravity")
+    prompt = if is_map(vendor), do: Map.get(vendor, "systemPrompt")
+
+    {:ok,
+     %{
+       load: capabilities["loadSession"] == true,
+       close: is_map(sessions) and is_map(sessions["close"]),
+       resume: is_map(sessions) and is_map(sessions["resume"]),
+       append_system_prompt: is_map(prompt) and prompt["append"] == true
+     }}
+  end
+
+  def capabilities(_response), do: {:error, :invalid_antigravity_initialize}
+
+  def profile(%{
+        trigger_source: "human",
+        direct_device_post: true,
+        wake_id: nil,
+        assignment_id: nil,
+        job_ref: nil,
+        request_ref: nil,
+        origin: "user:" <> user
+      })
+      when byte_size(user) > 0,
+      do: :interactive
+
+  def profile(_turn), do: :background
+
+  def admit_live(turn), do: {:error, {:antigravity_unavailable, profile(turn)}}
+end

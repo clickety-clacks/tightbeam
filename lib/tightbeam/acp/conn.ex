@@ -49,6 +49,7 @@ defmodule Tightbeam.Acp.Conn do
             connection_generation: nil,
             launch_id: nil,
             direct_launcher: false,
+            callback_policy: :legacy,
             launch_exit: nil,
             closed: false,
             # why the transport closed: {:exit, status} | :closed_by_client | :send_failed
@@ -64,7 +65,7 @@ defmodule Tightbeam.Acp.Conn do
   Start the Conn. Required: `:cmd` (argv list for the adapter). Optional:
   `:env` (list of {name, value}), `:stderr_path`, `:subscriber` (pid receiving
   `{:acp_notification, ...}` / `{:acp_exit, ...}` / quiescence signals),
-  `:name`.
+  `:name`, and `:callback_policy` (defaults to `:legacy`).
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: opts[:name])
@@ -82,6 +83,22 @@ defmodule Tightbeam.Acp.Conn do
     if Keyword.get(opts, :diagnostic, false),
       do: reply,
       else: ErrorDiagnostic.classified(reply)
+  end
+
+  @doc false
+  def initialize(conn, opts \\ []) do
+    request(
+      conn,
+      "initialize",
+      %{
+        protocolVersion: 1,
+        clientCapabilities: %{
+          fs: %{readTextFile: false, writeTextFile: false},
+          subagents: %{}
+        }
+      },
+      opts
+    )
   end
 
   @doc false
@@ -159,6 +176,8 @@ defmodule Tightbeam.Acp.Conn do
 
   @impl true
   def init(opts) do
+    callback_policy = Keyword.get(opts, :callback_policy, :legacy)
+    true = callback_policy in [:legacy, :refuse_unhandled]
     cmd = Keyword.fetch!(opts, :cmd)
     stderr = Keyword.get(opts, :stderr_path, "/dev/null")
     env = Keyword.get(opts, :env, [])
@@ -191,6 +210,7 @@ defmodule Tightbeam.Acp.Conn do
      %__MODULE__{
        port: port,
        subscriber: Keyword.get(opts, :subscriber),
+       callback_policy: callback_policy,
        launch_id: Keyword.get(opts, :harness_process_launch_id),
        direct_launcher: Keyword.get(opts, :harness_process_direct_launcher, false),
        connection_generation: Keyword.get(opts, :connection_generation)
@@ -494,6 +514,18 @@ defmodule Tightbeam.Acp.Conn do
 
         %{state | malformed_lines: state.malformed_lines + 1, last_malformed: malformed}
     end
+  end
+
+  defp route(%{"id" => id, "method" => method}, %{callback_policy: :refuse_unhandled} = state)
+       when is_binary(method) do
+    reply =
+      case method do
+        "session/request_permission" -> %{result: %{outcome: %{outcome: "cancelled"}}}
+        _ -> %{error: %{code: -32601, message: "Method not found"}}
+      end
+
+    send_json(state.port, Map.merge(%{jsonrpc: "2.0", id: id}, reply))
+    state
   end
 
   defp route(%{"id" => id, "method" => method} = msg, state) when is_binary(method) do

@@ -1,0 +1,102 @@
+defmodule Tightbeam.Harness.AntigravityTest do
+  use ExUnit.Case, async: true
+
+  alias Tightbeam.Harness
+  alias Tightbeam.Harness.Antigravity
+
+  test "the production harness registry has no Antigravity activation" do
+    refute Antigravity in Harness.known()
+    assert_raise ArgumentError, fn -> Harness.parse!("antigravity") end
+  end
+
+  test "direct classification is bound to the current durable turn" do
+    direct = %{
+      origin: "user:fixture-owner",
+      trigger_source: "human",
+      direct_device_post: true,
+      wake_id: nil,
+      assignment_id: nil,
+      job_ref: nil,
+      request_ref: nil
+    }
+
+    assert {:error, {:antigravity_unavailable, :interactive}} = Antigravity.admit_live(direct)
+
+    for change <- [
+          %{direct_device_post: false},
+          %{wake_id: "wake"},
+          %{assignment_id: "assignment"},
+          %{job_ref: "job"},
+          %{request_ref: "request"},
+          %{trigger_source: "batch"},
+          %{trigger_source: "other"},
+          %{origin: "agent:fixture-delegate"}
+        ] do
+      assert {:error, {:antigravity_unavailable, :background}} =
+               Antigravity.admit_live(Map.merge(direct, change))
+    end
+
+    assert :background = Antigravity.profile(Map.delete(direct, :wake_id))
+  end
+
+  test "reads only the advertised initialize capabilities" do
+    initialize = %{
+      "protocolVersion" => 1,
+      "agentCapabilities" => %{
+        "loadSession" => true,
+        "sessionCapabilities" => %{"resume" => %{}},
+        "_meta" => %{"antigravity" => %{"systemPrompt" => %{"append" => true}}}
+      }
+    }
+
+    assert {:ok, %{load: true, resume: true, append_system_prompt: true}} =
+             Antigravity.capabilities(initialize)
+
+    assert {:ok, %{load: false, resume: false, append_system_prompt: false}} =
+             Antigravity.capabilities(%{"protocolVersion" => 1, "agentCapabilities" => %{}})
+
+    assert {:error, :invalid_antigravity_initialize} =
+             Antigravity.capabilities(%{"protocolVersion" => 2})
+  end
+
+  test "synthetic workspace projects owned skills and preserves native material" do
+    workspace =
+      Path.join(System.tmp_dir!(), "antigravity-skills-#{System.unique_integer([:positive])}")
+
+    relative_skills = ".agents/skills"
+    root = Path.join(workspace, relative_skills)
+    File.mkdir_p!(Path.join(root, "native"))
+    File.mkdir_p!(Path.join(root, "tightbeam__retired"))
+    File.write!(Path.join(root, "native/SKILL.md"), "native")
+    on_exit(fn -> File.rm_rf!(workspace) end)
+
+    snapshot = %{skills: %{"fixture" => "owned"}}
+    target = %{host_config: %{ssh: nil}}
+
+    assert ^snapshot =
+             Tightbeam.Identity.materialize_for_harness!(
+               target,
+               snapshot,
+               workspace,
+               relative_skills
+             )
+
+    assert File.read!(Path.join(root, "native/SKILL.md")) == "native"
+    assert File.read!(Path.join(root, "tightbeam__fixture/SKILL.md")) == "owned"
+    refute File.exists?(Path.join(root, "tightbeam__retired"))
+  end
+
+  test "runtime discovery refuses relative paths and changed executable bytes" do
+    path =
+      Path.join(System.tmp_dir!(), "antigravity-discovery-#{System.unique_integer([:positive])}")
+
+    on_exit(fn -> File.rm(path) end)
+    File.write!(path, "#!/bin/sh\nexit 0\n")
+    File.chmod!(path, 0o755)
+
+    for distribution <- [:cli, :registry] do
+      assert {:error, :unverified_antigravity_runtime} = Antigravity.runtime(distribution, path)
+      assert {:error, :unverified_antigravity_runtime} = Antigravity.runtime(distribution, "agy")
+    end
+  end
+end
