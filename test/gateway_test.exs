@@ -14682,4 +14682,65 @@ defmodule Tightbeam.GatewayTest do
 
     observer
   end
+
+  test "review ineligible helper discovery leaves its queued turn and absent lane alone", ctx do
+    owner = self()
+    lane_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
+
+    manager =
+      start_supervised!(
+        {LaneManager,
+         name: :discovery_review_manager,
+         db: ctx.db,
+         lane_sup: lane_sup,
+         task_sup: Tightbeam.TurnTaskSupervisor,
+         interval: 3_600_000,
+         runner: fn turn ->
+           send(owner, {:review_helper_started, turn.seq})
+
+           receive do
+             :finish_review -> {:ok, %{}}
+           after
+             3_000 -> {:ok, %{}}
+           end
+         end}
+      )
+
+    caller = create_session(ctx.db, "discovery-parent", "flynn")
+    helper = create_session(ctx.db, "discovery-helper", "flynn", caller.session_key)
+
+    assert {:ok, _} =
+             DB.transaction(
+               ctx.db,
+               &Tightbeam.Ephemeral.stamp_in_txn(&1, helper.session_key, caller.session_key)
+             )
+
+    adapter = start_supervised!({TuneAdapterStub, {self(), resident: true}})
+    start_supervised!({CoordinatorStub, {adapter, self()}})
+
+    {:appended, message} =
+      Projection.append(ctx.db, %{
+        session_key: helper.session_key,
+        role: "user",
+        content: "synthetic helper work"
+      })
+
+    {:ok, seq} =
+      Ledger.enqueue(ctx.db, %{
+        session_key: helper.session_key,
+        message_id: message.id,
+        origin: "user:flynn",
+        prompt: message.content
+      })
+
+    assert [] == Registry.lookup(Tightbeam.LaneRegistry, helper.session_key)
+    assert {:ok, [["queued"]]} = DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [seq])
+
+    assert %{status: "unavailable", ids: []} =
+             Gateway.switchable_model_status(helper.session_key, ctx.db, %{lane_manager: manager})
+
+    refute_receive {:review_helper_started, ^seq}, 300
+    assert [] == Registry.lookup(Tightbeam.LaneRegistry, helper.session_key)
+    assert {:ok, [["queued"]]} = DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [seq])
+  end
 end

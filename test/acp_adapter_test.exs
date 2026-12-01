@@ -492,7 +492,9 @@ defmodule Tightbeam.Acp.AdapterTest do
   const configOptions = (sid) => {
     if (failMode === "no-config-options-advertisement") return {};
 
-    const modelOptions = failMode === "review-grouped"
+    const modelOptions = failMode === "fast-review-withdraw"
+      ? (fastValues[sid] === true ? [] : [{value:"o3", name:"Opaque model"}])
+      : failMode === "review-grouped"
       ? [{ group: "catalog", name: "Models", options: [
           { value: "o3", name: "Reasoner" },
           { value: "gpt-fixture[1m]", name: "Long context" }
@@ -523,13 +525,13 @@ defmodule Tightbeam.Acp.AdapterTest do
 
     return { configOptions: [
       ...(failMode.startsWith("fast-") ? [{
-        id: failMode === "fast-live-codex" ? "fast-mode" : "fast",
+        id: ["fast-live-codex", "fast-review-withdraw"].includes(failMode) ? "fast-mode" : "fast",
         name: "Fast mode",
-        type: failMode === "fast-live-codex" ? "boolean" : "select",
+        type: ["fast-live-codex", "fast-review-withdraw"].includes(failMode) ? "boolean" : "select",
         currentValue: Object.hasOwn(fastValues, sid)
           ? fastValues[sid]
-          : (failMode === "fast-live-codex" ? false : "off"),
-        options: failMode === "fast-live-codex"
+          : (["fast-live-codex", "fast-review-withdraw"].includes(failMode) ? false : "off"),
+        options: ["fast-live-codex", "fast-review-withdraw"].includes(failMode)
           ? [{ value: true, name: "On" }, { value: false, name: "Off" }]
           : [{ value: "on", name: "On" }, { value: "off", name: "Off" }]
       }] : []),
@@ -5226,5 +5228,35 @@ defmodule Tightbeam.Acp.AdapterTest do
     assert ["initialize"] =
              captured_requests(capture_path)
              |> Enum.map(& &1["method"])
+  end
+
+  test "review complete Fast reply withdrawing the current model advertisement" do
+    {adapter, capture} = start_adapter(harness: :codex, fail_mode: "fast-review-withdraw")
+    assert {:ok, sid} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+    assert {:ok, ["o3"]} = Adapter.advertised_model_ids(adapter, sid)
+    assert {:ok, %{fast: "on"}} = Adapter.apply_fast(adapter, sid, "on")
+
+    assert %{"options" => []} =
+             Enum.find(:sys.get_state(adapter).config_options[sid], &(&1["id"] == "model"))
+
+    assert Enum.any?(
+             captured_requests(capture),
+             &(&1["method"] == "session/set_config_option" and &1["configId"] == "fast-mode")
+           )
+
+    assert {:ok, []} = Adapter.advertised_model_ids(adapter, sid)
+  end
+
+  test "review ordinary switchable model projection preserves the predecessor's group handling" do
+    {adapter, _capture} = start_adapter(harness: :codex, fail_mode: "review-grouped")
+    assert {:ok, sid} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+    assert {:ok, ["o3", "gpt-fixture[1m]"]} = Adapter.advertised_model_ids(adapter, sid)
+    assert {:error, :model_capability_unavailable} = Adapter.switchable_models(adapter, sid)
+  end
+
+  test "review configured initialization observes the final complete advertisement" do
+    {adapter, _capture} = start_adapter(harness: :codex, fail_mode: "review-edited-options")
+    assert {:ok, sid} = Adapter.new_session(adapter, Model.new("gpt-new"), "/tmp", [], "guidance")
+    assert {:ok, []} = Adapter.advertised_model_ids(adapter, sid)
   end
 end

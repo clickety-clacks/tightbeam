@@ -3381,7 +3381,8 @@ defmodule Tightbeam.Gateway do
           end
 
         nil ->
-          with {:ok, {:ok, sid}} <-
+          with {:ok, true} <- active_ordinary_discovery_session?(db, session.session_key),
+               {:ok, {:ok, sid}} <-
                  at_session_turn_boundary(config, session.session_key, fn ->
                    run_session_mutation(session.session_key, fn ->
                      case Org.current_pointer(db, session.session_key) do
@@ -3412,6 +3413,7 @@ defmodule Tightbeam.Gateway do
                  end) do
             {:ok, adapter, sid}
           else
+            {:ok, false} -> {:error, :session_not_discoverable}
             {:error, _reason} = error -> error
             {:ok, {:error, reason}} -> {:error, reason}
             {:ok, other} -> {:error, other}

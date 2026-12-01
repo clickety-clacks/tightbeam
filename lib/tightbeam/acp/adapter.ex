@@ -708,7 +708,7 @@ defmodule Tightbeam.Acp.Adapter do
           []
 
         {:apply_fast, _} ->
-          [:config_options]
+          [:config_options, :advertised_model_ids]
 
         {kind, {:error, _}}
         when kind in [:apply_model, :apply_model_strict, :switch_model_session] ->
@@ -996,7 +996,10 @@ defmodule Tightbeam.Acp.Adapter do
              diagnostic: true
            ) do
         {:ok, result} ->
-          state = remember_config_options(state, sid, result)
+          state =
+            state
+            |> remember_config_options(sid, result)
+            |> remember_reported_model_ids(sid, result)
 
           reply =
             case canonical_fast_status(state, sid) do
@@ -2491,7 +2494,14 @@ defmodule Tightbeam.Acp.Adapter do
        when is_list(options) do
     prior = %{"configOptions" => Map.get(state.config_options, sid, [])}
     state = remember_config_options(state, sid, merge_reported_config(prior, reported))
+    state = remember_reported_model_ids(state, sid, reported)
 
+    remember_reported_config_model(state, sid, options)
+  end
+
+  defp remember_reported_config(state, _sid, _reported), do: state
+
+  defp remember_reported_model_ids(state, sid, reported) do
     case model_config_option(reported) do
       %{"options" => _values} ->
         case exact_model_option_ids(reported) do
@@ -2503,8 +2513,6 @@ defmodule Tightbeam.Acp.Adapter do
         state
     end
   end
-
-  defp remember_reported_config(state, _sid, _reported), do: state
 
   defp advertised_fast_option(state, sid) do
     with {:ok, options} <- Map.fetch(state.config_options, sid),
@@ -2575,8 +2583,6 @@ defmodule Tightbeam.Acp.Adapter do
   defp model_option_entries(%{"configOptions" => options}) when is_list(options) do
     case Enum.find(options, &((&1["id"] || &1["configId"]) == "model")) do
       %{"options" => values} when is_list(values) ->
-        values = flatten_model_option_groups(values)
-
         Enum.flat_map(values, fn
           %{"value" => value} = option when is_binary(value) -> [option]
           value when is_binary(value) -> [%{"value" => value, "name" => value}]
