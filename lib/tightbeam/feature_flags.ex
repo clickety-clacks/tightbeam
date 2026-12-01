@@ -9,9 +9,9 @@ defmodule Tightbeam.FeatureFlags do
   filter, and the facts, operator and reminder form built on them.
 
   Configured as `config :tightbeam, :subtree_rules, true`, or with
-  `TIGHTBEAM_SUBTREE_RULES=true` for a packaged gateway. Enabled by default.
-  An explicit false keeps the legacy rule loader and disables saved-rule commands.
+  `TIGHTBEAM_SUBTREE_RULES=true` for a packaged gateway. Disabled by default.
+  When disabled, Tightbeam uses the legacy rule loader and refuses saved-rule commands.
   """
   @spec subtree_rules?() :: boolean()
-  def subtree_rules?, do: Application.get_env(:tightbeam, :subtree_rules, true) == true
+  def subtree_rules?, do: Application.get_env(:tightbeam, :subtree_rules, false) == true
 end

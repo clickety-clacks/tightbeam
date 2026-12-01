@@ -84,13 +84,12 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
   end
 
   @tag timeout: 120_000
-  test "subtree rules default on for an upgrade and honor explicit false" do
-    for enabled? <- [true, false] do
+  test "upgrade creates saved-rule storage with the default off and honors explicit options" do
+    for {override, enabled?} <- [{nil, false}, {"false", false}, {"true", true}] do
       {runtime, db} = restore("0.1.17+5741.sql")
       original = preserved_rows(db)
       assert sqlite(db, "SELECT name FROM sqlite_schema WHERE name='saved_rules'") == ""
 
-      override = if enabled?, do: nil, else: "false"
       runtime = %{runtime | env: runtime.env ++ [{"TIGHTBEAM_SUBTREE_RULES", override}]}
       {status, ready?, output} = await_exit(boot(runtime, db, false, false))
       assert {status, ready?} == {0, true}, "upgrade did not complete:\n#{output}"
@@ -102,10 +101,16 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
   end
 
   @tag timeout: 120_000
-  test "fresh boot enables saved-rule commands and their rules survive restart" do
+  test "fresh boot defaults off and opted-in saved rules survive restart" do
     runtime = fixture_runtime()
     db = Path.join(runtime.base, "state.db")
-    runtime = %{runtime | env: runtime.env ++ [{"TIGHTBEAM_SUBTREE_RULES", nil}]}
+    default = %{runtime | env: runtime.env ++ [{"TIGHTBEAM_SUBTREE_RULES", nil}]}
+    {status, ready?, output} = await_exit(boot(default, db, false, false))
+    assert {status, ready?} == {0, true}, "fresh default boot did not complete:\n#{output}"
+    assert output =~ "UPGRADE_SUBTREE_RULES false"
+    assert sqlite(db, "SELECT count(*) FROM saved_rules") == "0\n"
+
+    runtime = %{runtime | env: runtime.env ++ [{"TIGHTBEAM_SUBTREE_RULES", "true"}]}
     writer = with_subtree_probe(runtime, "set")
 
     {status, ready?, output} = await_exit(boot(writer, db, false, false))

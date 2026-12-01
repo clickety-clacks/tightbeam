@@ -52,9 +52,9 @@ defmodule Tightbeam.SubtreeRulesScopeTest do
     %{db: db, base_dir: base_dir}
   end
 
-  test "the shipped default applies an omitted audience to every session", ctx do
-    settings = Config.Reader.read!("config/config.exs", env: :prod)[:tightbeam]
-    Application.put_env(:tightbeam, :subtree_rules, Keyword.fetch!(settings, :subtree_rules))
+  test "an omitted audience reaches every session only after opt-in", ctx do
+    Application.delete_env(:tightbeam, :subtree_rules)
+    refute Tightbeam.FeatureFlags.subtree_rules?()
 
     write_org_rules!(ctx.base_dir, """
     [[rule]]
@@ -64,6 +64,13 @@ defmodule Tightbeam.SubtreeRulesScopeTest do
     deny_when = [{ fact = "caller.origin_class", op = "eq", value = "agent" }]
     """)
 
+    ExUnit.CaptureLog.capture_log(fn -> load!(ctx.base_dir) end)
+
+    for caller <- ~w(member reviewer analyst) do
+      assert :ok = Rules.evaluate(ctx.db, session_call("work-item-close", caller))
+    end
+
+    Application.put_env(:tightbeam, :subtree_rules, true)
     load!(ctx.base_dir)
 
     for caller <- ~w(member reviewer analyst) do
@@ -71,13 +78,6 @@ defmodule Tightbeam.SubtreeRulesScopeTest do
         Rules.evaluate(ctx.db, session_call("work-item-close", caller)),
         "shipped-default"
       )
-    end
-
-    Application.put_env(:tightbeam, :subtree_rules, false)
-    ExUnit.CaptureLog.capture_log(fn -> load!(ctx.base_dir) end)
-
-    for caller <- ~w(member reviewer analyst) do
-      assert :ok = Rules.evaluate(ctx.db, session_call("work-item-close", caller))
     end
   end
 

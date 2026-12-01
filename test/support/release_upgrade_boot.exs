@@ -48,8 +48,11 @@ end
 
 production = Config.Reader.read!("config/config.exs", env: :prod)[:tightbeam]
 runtime = Config.Reader.read!("config/runtime.exs", env: :prod)[:tightbeam] || []
-subtree_rules = Keyword.get(runtime, :subtree_rules, Keyword.fetch!(production, :subtree_rules))
-Application.put_env(:tightbeam, :subtree_rules, subtree_rules)
+
+case Keyword.fetch(Keyword.merge(production, runtime), :subtree_rules) do
+  {:ok, enabled?} -> Application.put_env(:tightbeam, :subtree_rules, enabled?)
+  :error -> Application.delete_env(:tightbeam, :subtree_rules)
+end
 
 {:ok, _} = Application.ensure_all_started(:tightbeam)
 probe = System.get_env("TB_UPGRADE_SUBTREE_PROBE")
@@ -94,6 +97,11 @@ end
 
 if probe in ["set", "show"] do
   %{rules: [%{name: "on-start"}]} =
+    Tightbeam.SavedRules.command(Tightbeam.DB, "rule-show", %{params: %{role: role}})
+end
+
+unless Tightbeam.FeatureFlags.subtree_rules?() do
+  %{code: "feature_disabled"} =
     Tightbeam.SavedRules.command(Tightbeam.DB, "rule-show", %{params: %{role: role}})
 end
 
