@@ -6,6 +6,33 @@ defmodule Tightbeam.Harness.Antigravity do
   independent authorization and evidence before they can acquire a runtime.
   """
 
+  alias Tightbeam.Harness.Support
+
+  @external_resource Path.expand("../../../priv/antigravity/pre_invocation.py", __DIR__)
+  @identity_hook File.read!(@external_resource)
+
+  def identity_hook_source, do: @identity_hook
+
+  def check_identity_wiring(cwd, %{python: python, wrapper: wrapper, identity: identity})
+      when is_binary(cwd) and is_binary(python) and is_binary(wrapper) and is_binary(identity) do
+    command = [python, "-I", wrapper, "check", python, cwd, identity]
+
+    with true <- Enum.all?([python, wrapper, cwd, identity], &(Path.type(&1) == :absolute)),
+         {:ok, @identity_hook} <- File.read(wrapper),
+         {:ok, {_, 0}} <-
+           Support.bounded_run(
+             fn [binary | args] -> System.cmd(binary, args, stderr_to_stdout: true) end,
+             command,
+             3_000
+           ) do
+      :ok
+    else
+      _ -> {:error, :antigravity_identity_hook_unverified}
+    end
+  end
+
+  def check_identity_wiring(_cwd, _wiring), do: {:error, :antigravity_identity_hook_unverified}
+
   @runtimes %{
     cli: [
       %{

@@ -494,6 +494,14 @@ defmodule Tightbeam.Acp.Adapter do
 
   defp boot(opts, stderr_path, offset) do
     harness = Keyword.fetch!(opts, :harness)
+
+    if harness == :antigravity do
+      case Tightbeam.Harness.Antigravity.check_identity_wiring(opts[:cwd], opts[:identity_hook]) do
+        :ok -> :ok
+        {:error, reason} -> raise ArgumentError, "Antigravity launch refused: #{reason}"
+      end
+    end
+
     module = Harness.module!(harness)
     preset = module.session_config(%{}, "")
     preserve_native_policy = opts[:session_policy] == :native

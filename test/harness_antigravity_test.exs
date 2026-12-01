@@ -86,6 +86,37 @@ defmodule Tightbeam.Harness.AntigravityTest do
     refute File.exists?(Path.join(root, "tightbeam__retired"))
   end
 
+  test "launch refuses absent or changed identity wiring and preserves native hooks" do
+    root =
+      Path.join(System.tmp_dir!(), "antigravity-identity-#{System.unique_integer([:positive])}")
+
+    on_exit(fn -> File.rm_rf!(root) end)
+    python = System.find_executable("python3")
+    wrapper = Path.join(root, "pre_invocation.py")
+    identity = Path.join(root, "identity")
+    hooks = Path.join(root, ".agents/hooks.json")
+    File.mkdir_p!(Path.dirname(hooks))
+    File.write!(wrapper, Antigravity.identity_hook_source())
+
+    wiring = %{python: python, wrapper: wrapper, identity: identity}
+
+    assert {:error, :antigravity_identity_hook_unverified} =
+             Antigravity.check_identity_wiring(root, wiring)
+
+    {body, 0} = System.cmd(python, ["-I", wrapper, "definition", python, root, identity])
+    native = %{"native" => %{"enabled" => false}}
+    configured = Map.merge(native, JSON.decode!(body))
+    File.write!(hooks, JSON.encode!(configured))
+
+    assert :ok = Antigravity.check_identity_wiring(root, wiring)
+    assert JSON.decode!(File.read!(hooks)) == configured
+
+    File.write!(hooks, JSON.encode!(put_in(configured, ["tightbeam-identity", "enabled"], false)))
+
+    assert {:error, :antigravity_identity_hook_unverified} =
+             Antigravity.check_identity_wiring(root, wiring)
+  end
+
   test "runtime discovery refuses relative paths and changed executable bytes" do
     path =
       Path.join(System.tmp_dir!(), "antigravity-discovery-#{System.unique_integer([:positive])}")
