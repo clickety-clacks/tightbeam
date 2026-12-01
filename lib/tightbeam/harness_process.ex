@@ -559,7 +559,6 @@ defmodule Tightbeam.HarnessProcess do
     DB.Txn.q(txn, "DELETE FROM harness_park_fences WHERE adapterKey = ?1", [adapter_key])
 
     if DB.Txn.changes(txn) == 1 do
-      Tightbeam.HolderProd.changed_in_txn(txn)
       Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
     end
 

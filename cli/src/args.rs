@@ -801,6 +801,11 @@ pub enum Command {
         setting: String,
         value: String,
     },
+    HolderProdReport {
+        identity: Identity,
+        since: Option<i64>,
+        until: Option<i64>,
+    },
     HostEnvSet {
         identity: Identity,
         host: String,
@@ -1555,6 +1560,30 @@ COMMANDS:
   config get default-archetype|default-priority  read an organization default
   config set default-archetype <name>            set the default spawn archetype
   config set default-priority <0..8>              set the default card priority
+  config get holder-prod-hourly-cap|holder-prod-mode|holder-prod-quiet-minutes
+      Read the effective value and its source (persisted, environment, or default).
+  config set holder-prod-hourly-cap <positive integer>
+  config set holder-prod-mode sending|report-only|off
+  config set holder-prod-quiet-minutes <1..525600>
+      Apply a holder prod setting immediately and persist it across restarts.
+      Report-only records what would be sent. Off stops holder prods.
+      Stored values override boot defaults from TIGHTBEAM_HOLDER_PROD_HOURLY_CAP,
+      TIGHTBEAM_HOLDER_PROD_MODE, and TIGHTBEAM_HOLDER_PROD_QUIET_MINUTES.
+      With MODE unset, legacy TIGHTBEAM_HOLDER_PROD_REPORT_ONLY=true selects
+      report-only. The built-in defaults are 16 per hour, off, and 30 minutes.
+      To enable sending without a restart, set holder-prod-mode to sending.
+  holder-prod-report [--since <epochMs>] [--until <epochMs>]
+      Admin read. Report delivered prods, the next recorded holder action,
+      repeats, holder activity at delivery, and per-scan reader/writer timings.
+      The window defaults to the last 24 hours, with a maximum of 7 days.
+      The start is inclusive and the end is exclusive (Unix milliseconds).
+      Progress is a progress attest or produced artifact. Recent holder progress
+      means a progress attest within 30 minutes before delivery. A response must
+      precede the next prod for that assignment and holder and the window end.
+      Writer timing covers admission inside the transaction, before recording
+      the sample and committing. Turn-finish latency measures committed
+      Ledger.finish calls, including writer queueing, commit, and recognition.
+      Turn samples reset when the holder prod scheduler restarts.
   host-env-set --host <host> --harness <harness> NAME=VALUE
       Set one host- and harness-scoped environment overlay. The result states
       when the adapter will observe the new value.
@@ -4745,6 +4774,24 @@ fn parse_with_optional_catalog(
             })
         }
         "config" => parse_config(&parsed, flags),
+        "holder-prod-report" => {
+            closed_command_flags("holder-prod-report", flags, &["since", "until"])?;
+            if parsed.positional.len() != 1 {
+                return Err("usage: tightbeam holder-prod-report [--since <epochMs>] [--until <epochMs>]".to_owned());
+            }
+            let time = |flag: &str| {
+                flags
+                    .get(flag)
+                    .map(|value| value.parse::<i64>().ok().filter(|ms| *ms >= 0)
+                        .ok_or_else(|| format!("--{flag} needs a Unix millisecond timestamp")))
+                    .transpose()
+            };
+            Ok(Command::HolderProdReport {
+                identity: identity(flags)?,
+                since: time("since")?,
+                until: time("until")?,
+            })
+        }
         "host-env-set" => parse_host_env_set(&parsed, flags),
         "host-env-list" => parse_host_env_list(&parsed, flags),
         "host-env-unset" => parse_host_env_unset(&parsed, flags),
@@ -5128,13 +5175,13 @@ fn parse_config(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Comma
         parsed.positional.get(3),
         parsed.positional.get(4),
     ) {
-        (Some("get"), Some(setting @ ("default-archetype" | "default-priority")), None, None) => Ok(Command::ConfigGet {
+        (Some("get"), Some(setting @ ("default-archetype" | "default-priority" | "holder-prod-hourly-cap" | "holder-prod-mode" | "holder-prod-quiet-minutes")), None, None) => Ok(Command::ConfigGet {
             identity: identity(flags)?,
             setting: setting.to_owned(),
         }),
-        (Some("set"), Some("default-archetype"), Some(value), None) => Ok(Command::ConfigSet {
+        (Some("set"), Some(setting @ ("default-archetype" | "holder-prod-mode")), Some(value), None) => Ok(Command::ConfigSet {
             identity: identity(flags)?,
-            setting: "default-archetype".to_owned(),
+            setting: setting.to_owned(),
             value: value.clone(),
         }),
         (Some("set"), Some("default-priority"), Some(value), None) => {
@@ -5147,8 +5194,26 @@ fn parse_config(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Comma
                 value: value.clone(),
             })
         }
+        (Some("set"), Some(setting @ ("holder-prod-hourly-cap" | "holder-prod-quiet-minutes")), Some(value), None) => {
+            let number = value
+                .parse::<u64>()
+                .ok()
+                .filter(|number| *number > 0 && (setting != "holder-prod-quiet-minutes" || *number <= 525_600))
+                .ok_or_else(|| {
+                    if setting == "holder-prod-quiet-minutes" {
+                        "holder-prod-quiet-minutes must be an integer from 1 through 525600".to_owned()
+                    } else {
+                        "holder-prod-hourly-cap must be a positive integer".to_owned()
+                    }
+                })?;
+            Ok(Command::ConfigSet {
+                identity: identity(flags)?,
+                setting: setting.to_owned(),
+                value: number.to_string(),
+            })
+        }
         _ => Err(
-            "usage: tightbeam config get default-archetype|default-priority | config set default-archetype <name> | config set default-priority <0..8>"
+            "usage: tightbeam config get <setting> | config set <setting> <value>. See tightbeam --help for setting names and values."
                 .to_owned(),
         ),
     }
@@ -7077,6 +7142,16 @@ mod tests {
     }
 
     #[test]
+    fn config_help_lists_legacy_and_holder_prod_forms() {
+        let entry = render_command_help(None, "config").unwrap();
+        assert!(entry.contains("config set default-priority"));
+        assert!(entry.contains("config get holder-prod-hourly-cap"));
+        assert!(entry.contains("config set holder-prod-mode"));
+        assert!(entry.contains("config set holder-prod-quiet-minutes"));
+        assert!(!entry.contains("holder-prod-report"));
+    }
+
+    #[test]
     fn command_help_is_that_command_and_its_indented_lines_only() {
         let entry =
             render_command_help(Some(&crate::harnesses::catalog().unwrap()), "assimilate").unwrap();
@@ -7869,6 +7944,7 @@ mod tests {
                 "doctor",
                 "session-diagnose",
                 "harness-process",
+                "holder-prod-report",
                 "harklight-briefings-catchup",
                 "people-send",
                 "people-update",
@@ -7983,6 +8059,7 @@ mod tests {
             "config get default-archetype|default-priority",
             "config set default-archetype <name>",
             "config set default-priority <0..8>",
+            "holder-prod-report [--since <epochMs>] [--until <epochMs>]",
             "host-env-set --host <host> --harness <harness> NAME=VALUE",
             "host-env-list [--host <host>] [--harness <harness>]",
             "host-env-unset --host <host> --harness <harness> NAME",

@@ -2222,7 +2222,10 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             setting,
             value,
         } => {
-            let encoded_value = if setting == "default-priority" {
+            let encoded_value = if matches!(
+                setting.as_str(),
+                "default-priority" | "holder-prod-hourly-cap" | "holder-prod-quiet-minutes"
+            ) {
                 format!("\"value\":{value}")
             } else {
                 string_field("value", value)
@@ -2237,6 +2240,20 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
                     encoded_value,
                 ],
             ))
+        }
+        Command::HolderProdReport {
+            identity,
+            since,
+            until,
+        } => {
+            let mut params = Vec::new();
+            if let Some(since) = since {
+                params.push(format!(r#""since":{since}"#));
+            }
+            if let Some(until) = until {
+                params.push(format!(r#""until":{until}"#));
+            }
+            Ok(request(identity, "holder-prod-report", vec![], params))
         }
         Command::HostEnvSet {
             identity,
@@ -4557,6 +4574,7 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::IdentityApply { identity, .. }
         | Command::Onboard { identity, .. }
         | Command::AddUser { identity, .. }
+        | Command::HolderProdReport { identity, .. }
         | Command::ConfigGet { identity, .. }
         | Command::ConfigSet { identity, .. }
         | Command::HostEnvSet { identity, .. }
@@ -5479,6 +5497,18 @@ mod tests {
                 "flynn"
             ]),
             r#"{"asUser":"flynn","verb":"harness-process-settle","params":{"launchId":"launch-one","adapterKey":"claude:shared@worker"}}"#
+        );
+    }
+
+    #[test]
+    fn holder_prod_report_dispatches_a_read_with_exact_window() {
+        let command = parse(&["holder-prod-report", "--since", "1000", "--until", "2000"]);
+        let request = build_request(&command).unwrap();
+        let body: Value = serde_json::from_str(&request.body_json).unwrap();
+        assert_eq!(body["verb"], "holder-prod-report");
+        assert_eq!(
+            body["params"],
+            serde_json::json!({"since": 1000, "until": 2000})
         );
     }
 

@@ -30,3 +30,17 @@ This register is not an inventory of every existing configuration option.
 | `TIGHTBEAM_HARKLIGHT_ITEM_ID_CAPTURE=true` | Captures opaque IDs for pre-0.2 sends using a read that does not mark delivery. Can run with routing disabled. The gateway logs `Harklight item ID capture remaining=0` when complete. | `false` | Gateway release owner | Remove with the transitional Server field after supported installations finish capture. |
 | `provider_accounts_enabled` | Creates the provider-account schema and enables shared-login backfill at gateway startup. | `false` | Gateway | Remove after provider-account lifecycle and upgrade acceptance. |
 | `TIGHTBEAM_DIAGNOSTIC_EXPIRY=true` | Expires rule effect, rule notice and rail episode writer diagnostics after 30 days in paced SQLite batches. | `false` | Gateway | Keep opt-in until the expiry policy is approved for default operation and isolated and release-soak measurements confirm acceptable writer latency. |
+
+## Requested features behind a flag
+
+| Flag | Owner | Testable | Removal condition |
+| --- | --- | --- | --- |
+| HolderProd shipped default of `off` | HolderProd delivery owner | From the first build containing PR #1021, an admin can run `tightbeam config set holder-prod-mode sending` on a running Gateway. | Release after a successful soak or explicit release approval from the product owner. Remove the temporary opt-in default so sending is available to everyone by default. Keep the permanent operator controls. |
+
+## Product settings
+
+| Setting | Purpose |
+| --- | --- |
+| `holder-prod-mode` | Persistently choose sending, report-only, or off without restarting the Gateway. |
+| `holder-prod-hourly-cap` | Persistently set the rolling hourly cap without restarting the Gateway. |
+| `holder-prod-quiet-minutes` | Persistently set the quiet interval in minutes without restarting the Gateway. |

@@ -181,6 +181,7 @@ impl CommandContext {
             IdentityApply { .. } => ("cli.identity_apply", DispatchPath),
             Onboard { .. } => ("cli.onboard", CatalogAndDispatch),
             AddUser { .. } => ("cli.add_user", DispatchPath),
+            HolderProdReport { .. } => ("cli.holder_prod_report", DispatchPath),
             ConfigGet { .. } => ("cli.config_get", DispatchPath),
             ConfigSet { .. } => ("cli.config_set", DispatchPath),
             HostEnvSet { .. } => ("cli.host_env_set", DispatchPath),
@@ -387,6 +388,7 @@ fn dispatch_effect(command: &Command) -> EffectContract {
         | SentinelDemand { .. }
         | SentinelSubscriptions { .. }
         | SentinelEnvList { .. }
+        | HolderProdReport { .. }
         | ConfigGet { .. }
         | HostEnvList { .. }
         | HarnessProcesses { .. }

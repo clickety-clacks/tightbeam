@@ -140,6 +140,22 @@ if config_env() != :test do
     _ -> raise ArgumentError, "TIGHTBEAM_HOLDER_PROD_REPORT_ONLY must be true or false"
   end
 
+  case System.get_env("TIGHTBEAM_HOLDER_PROD_MODE") do
+    nil -> :ok
+    mode when mode in ~w(sending report-only off) -> config :tightbeam, :holder_prod_mode, mode
+    _ -> raise ArgumentError, "TIGHTBEAM_HOLDER_PROD_MODE must be sending, report-only, or off"
+  end
+
+  if value = System.get_env("TIGHTBEAM_HOLDER_PROD_QUIET_MINUTES") do
+    case Integer.parse(value) do
+      {minutes, ""} when minutes in 1..525_600 ->
+        config :tightbeam, :holder_prod_quiet_minutes, minutes
+
+      _ ->
+        raise ArgumentError, "TIGHTBEAM_HOLDER_PROD_QUIET_MINUTES must be an integer from 1 through 525600"
+    end
+  end
+
   if value = System.get_env("TIGHTBEAM_PROD_LIMIT") do
     config :tightbeam, :prod_limit, String.to_integer(value)
   end

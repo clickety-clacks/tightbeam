@@ -132,8 +132,8 @@ for name <- [
     ],
     do: :sys.get_state(name)
 
-# The production scheduler starts with quiet-assignment holder nudges off.
-false = :sys.get_state(Tightbeam.WakeScheduler).holder_prod
+# The dedicated holder prod scheduler is idle until an operator opts in.
+%{timer: nil} = :sys.get_state(Tightbeam.HolderProd.Scheduler)
 
 children = fn ->
   Supervisor.which_children(Tightbeam.RuntimeSupervisor)
