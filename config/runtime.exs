@@ -40,6 +40,12 @@ if config_env() != :test do
     _ -> raise ArgumentError, "TIGHTBEAM_SUBTREE_RULES must be true or false"
   end
 
+  case System.get_env("TIGHTBEAM_HARNESS_SWITCH_CONTEXT_ENABLED") do
+    nil -> :ok
+    "true" -> config :tightbeam, :harness_switch_context_enabled, true
+    "false" -> config :tightbeam, :harness_switch_context_enabled, false
+    _ -> raise ArgumentError, "TIGHTBEAM_HARNESS_SWITCH_CONTEXT_ENABLED must be true or false"
+  end
 
   case System.get_env("TIGHTBEAM_PEOPLE_MESSAGING") do
     nil -> :ok
