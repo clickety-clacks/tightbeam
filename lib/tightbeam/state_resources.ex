@@ -210,9 +210,34 @@ defmodule Tightbeam.StateResources do
   FROM messages AS m
   LEFT JOIN turns AS t
     ON t.seq IN (
+      WITH RECURSIVE health_lineage(seq, session_key, message_id) AS (
+        SELECT original.seq, original.sessionKey, original.messageId
+        FROM health_redelivery_attempts AS health
+        JOIN turns AS original ON original.seq = health.sourceTurnSeq
+          AND original.sessionKey = health.sessionKey
+          AND original.messageId = health.sourceMessageId
+        WHERE health.sessionKey = m.sessionKey
+          AND health.sourceMessageId = CASE m.role WHEN 'user' THEN m.id ELSE m.replyToMessageId END
+        UNION ALL
+        SELECT previous.seq, previous.sessionKey, previous.messageId
+        FROM health_lineage AS child
+        JOIN turn_repair_attempts AS repair ON repair.attemptSeq = child.seq
+        JOIN turns AS previous ON previous.seq = repair.sourceSeq
+          AND previous.sessionKey = child.session_key
+          AND previous.messageId = child.message_id
+          AND previous.seq < child.seq
+      ), health_origin(seq) AS (
+        SELECT lineage.seq FROM health_lineage AS lineage
+        WHERE NOT EXISTS (
+          SELECT 1 FROM turn_repair_attempts AS repair WHERE repair.attemptSeq = lineage.seq
+        )
+      )
+      SELECT seq FROM health_origin
+      UNION
       SELECT direct.seq
       FROM turns AS direct
       WHERE direct.messageId = CASE m.role WHEN 'user' THEN m.id ELSE m.replyToMessageId END
+        AND NOT EXISTS (SELECT 1 FROM health_origin)
       UNION
       SELECT source.deliveredTurnSeq
       FROM wakes AS source INDEXED BY notice_source_client_identity
@@ -1567,11 +1592,10 @@ defmodule Tightbeam.StateResources do
     end
   end
 
-  # This is the same pinned relationship the transcript reader uses: the user
-  # message owns its original turn and an assistant message points back to it.
-  # A repair attempt keeps that visible message identity, so its attempt row is
-  # not another transcript owner. Refuse other duplicate associations instead
-  # of selecting a row by timing or count.
+  # The user message owns its original turn and an assistant reply points
+  # back to it. Health redelivery retains the source even after re-arming.
+  # Assignment repair lineage leads from that source to the original turn.
+  # Distinct direct and wake/client associations still require one owner.
   def query_message(source, %{key: {session_key, id}, principal: principal}) do
     detail_selection(source, "transcript messages", principal, fn txn ->
       case query_message(txn, id) do
