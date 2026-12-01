@@ -36,6 +36,14 @@ Application.put_env(
   System.get_env("TB_UPGRADE_ACCOUNTS") == "1"
 )
 
+defaults = Config.Reader.read!("config/config.exs", env: :prod)
+overrides = Config.Reader.read!("config/runtime.exs", env: :prod)
+settings = defaults |> Config.Reader.merge(overrides) |> Keyword.fetch!(:tightbeam)
+
+for key <- [:harklight_pending_open_enabled, :harklight_grouped_outage_notices_enabled] do
+  Application.put_env(:tightbeam, key, Keyword.fetch!(settings, key))
+end
+
 if System.get_env("TB_UPGRADE_INTERRUPT") == "1" do
   Application.put_env(:tightbeam, :provider_schema_checkpoint, fn ->
     IO.puts("UPGRADE_TRANSACTION_OPEN #{System.pid()}")

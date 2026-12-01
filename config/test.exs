@@ -20,6 +20,9 @@ config :tightbeam,
        Path.join(suite_tmp, "app")
 
 config :tightbeam, :autostart, false
+config :tightbeam, :pi_typed_turn_failures_enabled, false
+config :tightbeam, :harklight_pending_open_enabled, false
+config :tightbeam, :harklight_grouped_outage_notices_enabled, false
 config :tightbeam, :coordinator_hold_decisions_enabled, false
 config :tightbeam, :local_host_name, "testhost"
 config :tightbeam, :fixture_harness, true
