@@ -2170,6 +2170,10 @@ defmodule Tightbeam.Schema do
     :ok = Tightbeam.HarnessProcess.ensure_route_park_schema(db)
     :ok = Tightbeam.ProviderAccounts.ensure_pointer_schema(db)
 
+    if Application.get_env(:tightbeam, :provider_accounts_enabled, false) do
+      :ok = Tightbeam.ProviderAccounts.ensure_home_schema(db)
+    end
+
     case DB.finish_schema(db) do
       :ok -> :ok
       {:error, error} -> raise error

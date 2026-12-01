@@ -233,12 +233,20 @@ defmodule Tightbeam.Homes do
   @doc false
   def account_writer_lock(home), do: Path.join([home, ".tightbeam", "account-writer.lock"])
 
+  @doc false
+  def claude_epoch_home(slot_home, epoch),
+    do: Path.expand(Path.join([slot_home, ".tightbeam", "login-homes", epoch]))
+
   @doc "Project an account home and link its conversation directory to the shared home."
   def project_account(target, desired, slot) do
+    home = home_path(target.host_config.base_dir, desired.machine, desired.harness, slot)
+    project_account(target, desired, slot, home)
+  end
+
+  @doc false
+  def project_account(target, desired, slot, home) do
     harness = Harness.module!(desired.harness)
-    base_dir = target.host_config.base_dir
-    home = home_path(base_dir, desired.machine, desired.harness, slot)
-    shared_home = home_path(base_dir, desired.machine, desired.harness)
+    shared_home = home_path(target.host_config.base_dir, desired.machine, desired.harness)
 
     if home != shared_home do
       directory = harness.conversation_directory()

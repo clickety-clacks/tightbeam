@@ -182,6 +182,34 @@ defmodule Tightbeam.ProviderAccounts do
   end
 
   @doc false
+  def ensure_home_schema(db) do
+    DB.execute(db, """
+    CREATE TABLE IF NOT EXISTS account_home_epochs (
+      accountId TEXT PRIMARY KEY NOT NULL REFERENCES provider_accounts (id) ON DELETE CASCADE,
+      epoch TEXT NOT NULL,
+      path TEXT NOT NULL
+    )
+    """)
+  end
+
+  @doc false
+  def committed_claude_home(db, host, slot) do
+    {:ok, rows} =
+      DB.query(
+        db,
+        """
+        SELECT home.epoch, home.path FROM account_home_epochs AS home
+        JOIN provider_accounts AS account ON account.id = home.accountId
+        WHERE account.host = ?1 AND account.harness = 'claude' AND account.slot = ?2
+          AND account.loginState != 'removed'
+        """,
+        [host, slot]
+      )
+
+    one(rows, fn [epoch, path] -> %{epoch: epoch, path: path} end)
+  end
+
+  @doc false
   def ensure_pointer_schema(db) do
     DB.execute(db, """
     CREATE TABLE IF NOT EXISTS account_pointer_residency (
@@ -612,7 +640,7 @@ defmodule Tightbeam.ProviderAccounts do
   end
 
   @doc false
-  def mark_signed_in(db, account_id, identity, kind \\ nil)
+  def mark_signed_in(db, account_id, identity, kind \\ nil, home \\ nil)
       when kind in [nil, :subscription, :api_key] do
     now = System.system_time(:millisecond)
 
@@ -639,12 +667,28 @@ defmodule Tightbeam.ProviderAccounts do
       )
 
       if Txn.changes(txn) == 1 do
+        publish_claude_home_in_txn(txn, account_id, home)
         Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
         Tightbeam.AccountSelection.request_probe_if_parked_in_txn(txn, account_id, now)
       else
         {:error, :account_not_available_for_sign_in}
       end
     end)
+  end
+
+  defp publish_claude_home_in_txn(_txn, _id, nil), do: :ok
+
+  defp publish_claude_home_in_txn(txn, id, %{epoch: epoch, path: path}) do
+    Txn.q(
+      txn,
+      """
+      INSERT INTO account_home_epochs (accountId, epoch, path)
+      SELECT id, ?2, ?3 FROM provider_accounts
+      WHERE id = ?1 AND harness = 'claude' AND kind = 'subscription'
+      ON CONFLICT(accountId) DO UPDATE SET epoch = excluded.epoch, path = excluded.path
+      """,
+      [id, epoch, path]
+    )
   end
 
   def confirmed_login_failure_in_txn(txn, id, signed_in_at) do
