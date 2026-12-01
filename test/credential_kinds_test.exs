@@ -1038,7 +1038,10 @@ defmodule Tightbeam.CredentialKindsTest do
          name: Credentials,
          base_dir: ctx.base,
          machine: host,
-         sh: fn _argv -> Agent.get(status, & &1) end}
+         sh: fn argv ->
+           assert Enum.any?(argv, &String.contains?(&1, "'/fixture/bin/claude' 'auth' 'status'"))
+           Agent.get(status, & &1)
+         end}
       )
 
       onboard =
@@ -1046,6 +1049,10 @@ defmodule Tightbeam.CredentialKindsTest do
           base_dir: ctx.base,
           db: ctx.db,
           provider_accounts_enabled: false,
+          sh: fn argv ->
+            assert Enum.any?(argv, &String.contains?(&1, "command -v 'claude'"))
+            {"/fixture/bin/claude\n", 0}
+          end,
           onboarding_lease_ms: 1_800_000
         })["onboard"]
 
@@ -1057,7 +1064,12 @@ defmodule Tightbeam.CredentialKindsTest do
       assert %{code: "invalid_message"} = onboard.(put_in(call.params[:kind], "apiKey"))
       assert %{code: "invalid_message"} = onboard.(put_in(call.params[:provider], "openai"))
 
-      assert %{status: "ready", staging_path: first, lease_id: lease} = onboard.(call)
+      assert %{
+               status: "ready",
+               staging_path: first,
+               lease_id: lease,
+               claude_executable: "/fixture/bin/claude"
+             } = onboard.(call)
       assert Path.type(first) == :absolute
 
       Agent.update(status, fn _ ->

@@ -7784,7 +7784,8 @@ defmodule Tightbeam.Gateway do
     provider_atom = provider_atom(provider)
     harness = Tightbeam.Credentials.account_harness(provider_atom)
 
-    with {:ok, account} <-
+    with {:ok, mode} <- begin_onboarding_mode(config, machine, params.onboarding_mode),
+         {:ok, account} <-
            Tightbeam.ProviderAccounts.onboarding_target(
              db,
              machine,
@@ -7793,22 +7794,17 @@ defmodule Tightbeam.Gateway do
              params[:account],
              params[:label]
            ),
-         {:ok, path, lease_id} <-
-           Tightbeam.Credentials.begin_account_onboard(
-             provider_atom,
-             account,
-             server,
-             params.onboarding_mode
+         {:ok, stage} <-
+           onboarding_stage(
+             Tightbeam.Credentials.begin_account_onboard(provider_atom, account, server, mode)
            ) do
-      %{
+      Map.merge(stage, %{
         provider: provider_atom,
         kind: "subscription",
         status: "ready",
-        staging_path: path,
-        lease_id: lease_id,
         lease_ttl_ms: config.onboarding_lease_ms,
         account_id: account["id"]
-      }
+      })
     else
       {:error, reason} -> onboard_failed(inspect(reason), reason, provider_atom, machine, "begin")
     end
@@ -7929,12 +7925,16 @@ defmodule Tightbeam.Gateway do
     server = Tightbeam.Credentials.server(machine)
 
     result =
-      if source == :native_cli,
-        do: Tightbeam.Credentials.begin_native_claude_onboard(server),
-        else: Tightbeam.Credentials.begin_onboard(provider, server)
+      if source == :native_cli do
+        with {:ok, executable} <- Tightbeam.Credentials.native_claude_executable(config, machine) do
+          Tightbeam.Credentials.begin_native_claude_onboard(server, executable)
+        end
+      else
+        Tightbeam.Credentials.begin_onboard(provider, server)
+      end
 
-    case result do
-      {:ok, path, lease_id} ->
+    case onboarding_stage(result) do
+      {:ok, stage} ->
         # The lease TTL rides the reply so the CLI's ceremony watchdog and the
         # server's lease are one fact with one home. A matching constant in the
         # Rust CLI would drift from `production_config` the first time either is
@@ -7946,14 +7946,12 @@ defmodule Tightbeam.Gateway do
         # spelling (`wire_credential_kind/1`), like every other surface: the
         # camelizer rewrites keys, not atom values, so a bare `kind` put the
         # store's "api_key" on a wire whose contract says "apiKey".
-        %{
+        Map.merge(stage, %{
           provider: provider,
           kind: wire_credential_kind(kind),
           status: "ready",
-          staging_path: path,
-          lease_id: lease_id,
           lease_ttl_ms: config.onboarding_lease_ms
-        }
+        })
 
       {:error, reason} ->
         onboard_failed(inspect(reason), reason, provider, machine, "begin")
@@ -8151,6 +8149,22 @@ defmodule Tightbeam.Gateway do
   defp provider_onboarding_kind("local-openai", "subscription"), do: {:error, :api_key_only}
   defp provider_onboarding_kind("local-openai", _kind), do: {:ok, :api_key}
   defp provider_onboarding_kind(_provider, kind), do: onboarding_kind(kind)
+
+  defp onboarding_stage({:ok, path, lease_id, executable}),
+    do: {:ok, %{staging_path: path, lease_id: lease_id, claude_executable: executable}}
+
+  defp onboarding_stage({:ok, path, lease_id}),
+    do: {:ok, %{staging_path: path, lease_id: lease_id}}
+
+  defp onboarding_stage({:error, _} = error), do: error
+
+  defp begin_onboarding_mode(config, machine, :native_cli) do
+    with {:ok, executable} <- Tightbeam.Credentials.native_claude_executable(config, machine) do
+      {:ok, {:native_cli, executable}}
+    end
+  end
+
+  defp begin_onboarding_mode(_config, _machine, :staged_file), do: {:ok, :staged_file}
 
   defp onboarding_mode(:native_cli), do: :native_cli
   defp onboarding_mode(_), do: :staged_file

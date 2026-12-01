@@ -89,7 +89,8 @@ defmodule Tightbeam.CredentialsTest do
     File.mkdir_p!(canonical)
     File.write!(old_path, "prior synthetic login")
 
-    assert {:ok, path, lease} = Credentials.begin_native_claude_onboard(server)
+    assert {:ok, path, lease, "/fixture/claude"} =
+             Credentials.begin_native_claude_onboard(server, "/fixture/claude")
     assert path == Tightbeam.Homes.claude_epoch_home(canonical, lease)
     assert File.read_link!(Path.join(path, "projects")) == Path.join(canonical, "projects")
     assert File.ls!(path) == ["projects"]
@@ -129,7 +130,8 @@ defmodule Tightbeam.CredentialsTest do
     canonical = Homes.home_path(base, host, :claude)
     metadata = Credentials.metadata_path(base, host, :anthropic, "shared")
 
-    assert {:ok, first, lease} = Credentials.begin_native_claude_onboard(server)
+    assert {:ok, first, lease, "/fixture/claude"} =
+             Credentials.begin_native_claude_onboard(server, "/fixture/claude")
     assert {:error, :native_claude_login_not_ready} =
              Credentials.finish_native_claude_onboard(%{}, lease, server)
 
@@ -154,7 +156,8 @@ defmodule Tightbeam.CredentialsTest do
     committed = File.read!(metadata)
     assert %{"nativeHome" => %{"epoch" => ^lease, "path" => ^first}} = JSON.decode!(committed)
 
-    assert {:ok, second, second_lease} = Credentials.begin_native_claude_onboard(server)
+    assert {:ok, second, second_lease, "/fixture/claude"} =
+             Credentials.begin_native_claude_onboard(server, "/fixture/claude")
     assert second != first
     assert Homes.claude_epoch_home(canonical, second_lease) == second
 
@@ -194,8 +197,13 @@ defmodule Tightbeam.CredentialsTest do
     {:ok, %{"id" => id, "slot" => slot} = account} =
       ProviderAccounts.onboarding_target(db, host, "anthropic", "claude", "new", "Native")
 
-    assert {:ok, home, lease} =
-             Credentials.begin_account_onboard(:anthropic, account, server, :native_cli)
+    assert {:ok, home, lease, "/fixture/claude"} =
+             Credentials.begin_account_onboard(
+               :anthropic,
+               account,
+               server,
+               {:native_cli, "/fixture/claude"}
+             )
 
     assert ProviderAccounts.committed_claude_home(db, host, slot) == nil
 

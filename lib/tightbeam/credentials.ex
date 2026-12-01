@@ -382,8 +382,28 @@ defmodule Tightbeam.Credentials do
     do: GenServer.call(server, {:begin_onboard, provider}, :infinity)
 
   @doc false
-  def begin_native_claude_onboard(server),
-    do: GenServer.call(server, {:begin_onboard, :anthropic, :native_cli}, :infinity)
+  def begin_native_claude_onboard(server, executable),
+    do: GenServer.call(server, {:begin_onboard, :anthropic, {:native_cli, executable}}, :infinity)
+
+  @doc false
+  def native_claude_executable(config, host) do
+    alias Tightbeam.Harness.{Claude, Support}
+
+    script =
+      native_claude_path_prefix(config, host) <>
+        "command -v " <> Support.shell_quote(Claude.cli_binary())
+
+    with {:ok, target} <- Tightbeam.Placement.account_target(config, host),
+         command = Support.catalog_probe_argv(target.host_config.ssh, script),
+         runner = Map.get(config, :sh_out) || target.sh,
+         {:ok, {output, 0}} <- Support.bounded_run(runner, command, @status_budget_ms),
+         executable = String.trim_trailing(output, "\n"),
+         true <- Path.type(executable) == :absolute and not String.contains?(executable, "\n") do
+      {:ok, executable}
+    else
+      _ -> {:error, :native_claude_executable_unavailable}
+    end
+  end
 
   @doc false
   def finish_native_claude_onboard(config, lease_id, server),
@@ -1008,7 +1028,7 @@ defmodule Tightbeam.Credentials do
   end
 
   def handle_call(
-        {:begin_onboard, :anthropic, :native_cli} = request,
+        {:begin_onboard, :anthropic, {:native_cli, _exe}} = request,
         from,
         %{park_pending: pending} = state
       )
@@ -1018,7 +1038,7 @@ defmodule Tightbeam.Credentials do
 
   def handle_call({:begin_account_onboard, provider, account, mode}, _from, state)
       when (provider in [:openai, :anthropic] and mode == :staged_file) or
-             (provider == :anthropic and mode == :native_cli) do
+             (provider == :anthropic and is_tuple(mode) and elem(mode, 0) == :native_cli) do
     account_id = account["id"]
 
     with %{
@@ -1041,7 +1061,7 @@ defmodule Tightbeam.Credentials do
           |> prepare_onboarding_lease(provider, slot, mode)
           |> Map.merge(%{provider: provider, slot: slot})
 
-        {:reply, {:ok, lease.path, lease.id}, put_in(state.account_pending[account_id], lease)}
+        {:reply, onboarding_lease_reply(lease), put_in(state.account_pending[account_id], lease)}
       end
     else
       {:error, reason} -> {:reply, {:error, reason}, state}
@@ -1133,8 +1153,8 @@ defmodule Tightbeam.Credentials do
   def handle_call({:begin_onboard, provider}, _from, state),
     do: begin_shared_onboard(state, provider, :staged_file)
 
-  def handle_call({:begin_onboard, :anthropic, :native_cli}, _from, state),
-    do: begin_shared_onboard(state, :anthropic, :native_cli)
+  def handle_call({:begin_onboard, :anthropic, {:native_cli, _exe} = mode}, _from, state),
+    do: begin_shared_onboard(state, :anthropic, mode)
 
   def handle_call(
         {:begin_daemon_onboard, provider} = request,
@@ -2112,7 +2132,7 @@ defmodule Tightbeam.Credentials do
     with %{"host" => host, "slot" => ^slot, "harness" => "claude", "loginState" => login_state} =
            account when host == state.machine and login_state != "removed" <-
            ProviderAccounts.get(db, id),
-         :ok <- native_claude_ready(config, state, lease.path),
+         :ok <- native_claude_ready(config, state, lease),
          {:ok, identity} <- ProviderAccounts.check_sign_in_identity(db, account, native_identity()),
          :ok <-
            commit_managed_claude_home(config, state, slot, fn ->
@@ -2127,7 +2147,7 @@ defmodule Tightbeam.Credentials do
   end
 
   defp commit_native_shared(config, state, lease) do
-    with :ok <- native_claude_ready(config, state, lease.path) do
+    with :ok <- native_claude_ready(config, state, lease) do
       if Map.get(config, :provider_accounts_enabled, false) do
         db = Map.get(config, :db, Tightbeam.DB)
 
@@ -2232,8 +2252,8 @@ defmodule Tightbeam.Credentials do
   # user account identifier. Do not turn either into a verified account match.
   defp native_identity, do: %{"identityReason" => "not_exposed_by_provider"}
 
-  defp native_claude_ready(config, state, home) do
-    alias Tightbeam.Harness.{Claude, Support}
+  defp native_claude_ready(config, state, %{path: home, executable: executable}) do
+    alias Tightbeam.Harness.Support
 
     argv = [
       "env",
@@ -2244,7 +2264,7 @@ defmodule Tightbeam.Credentials do
       "-u",
       "CLAUDE_CODE_OAUTH_TOKEN",
       "CLAUDE_CONFIG_DIR=#{home}",
-      Claude.cli_binary(),
+      executable,
       "auth",
       "status",
       "--json"
@@ -2252,24 +2272,10 @@ defmodule Tightbeam.Credentials do
 
     # The CLI has exited before finish is sent, and no adapter can resolve this
     # pending home. Status can refresh, so never run it against the serving home.
-    path =
-      if is_binary(config[:base_dir]) do
-        Tightbeam.Placement.toolchain_path_preview(config, state.machine)
-      end
+    script =
+      native_claude_path_prefix(config, state.machine) <>
+        "exec " <> Enum.map_join(argv, " ", &Support.shell_quote/1)
 
-    # The fallback remote toolchain appends the host shell's inherited PATH.
-    path_prefix =
-      case path do
-        nil ->
-          ""
-
-        value ->
-          prefix = String.trim_trailing(value, ":$PATH")
-          suffix = if prefix == value, do: "", else: ~s(:"$PATH")
-          "PATH=" <> Support.shell_quote(prefix) <> suffix <> " "
-      end
-
-    script = path_prefix <> "exec " <> Enum.map_join(argv, " ", &Support.shell_quote/1)
     command = Support.catalog_probe_argv(state.ssh, script)
 
     with {:ok, {output, 0}} <- Support.bounded_run(state.sh_out, command, @status_budget_ms),
@@ -2285,6 +2291,15 @@ defmodule Tightbeam.Credentials do
       _ -> {:error, :native_claude_login_not_ready}
     end
   end
+
+  defp native_claude_path_prefix(%{base_dir: _} = config, host) do
+    path = Tightbeam.Placement.toolchain_path_preview(config, host)
+    prefix = String.trim_trailing(path, ":$PATH")
+    suffix = if prefix == path, do: "", else: ~s(:"$PATH")
+    "PATH=" <> Tightbeam.Harness.Support.shell_quote(prefix) <> suffix <> " "
+  end
+
+  defp native_claude_path_prefix(_config, _host), do: ""
 
   # A FAILED ONBOARDING LEAVES THE ORG FAILED — it never restores the previous
   # credential. Ruled by Mike 2026-08-14 after the credential-swap incident:
@@ -3209,7 +3224,7 @@ defmodule Tightbeam.Credentials do
 
     with :ok <- state.gate.(provider) do
       lease = prepare_onboarding_lease(state, provider, "shared", mode)
-      {:reply, {:ok, lease.path, lease.id}, put_in(state.pending[provider], lease)}
+      {:reply, onboarding_lease_reply(lease), put_in(state.pending[provider], lease)}
     else
       {:error, _reason} = error -> {:reply, error, state}
     end
@@ -3218,14 +3233,14 @@ defmodule Tightbeam.Credentials do
   defp prepare_onboarding_lease(state, provider, slot, mode) do
     id = Tightbeam.Id.uuid4()
 
-    path =
+    lease =
       case mode do
         :staged_file ->
           path = onboarding_staging_path(state, provider)
           :ok = prepare_staging!(state, path)
-          path
+          %{path: path, mode: :staged_file}
 
-        :native_cli ->
+        {:native_cli, executable} ->
           slot_home = Homes.home_path(state.base_dir, state.machine, :claude, slot)
           path = Homes.claude_epoch_home(slot_home, id)
           :ok = prepare_native_home!(state, path)
@@ -3238,11 +3253,16 @@ defmodule Tightbeam.Credentials do
               path
             )
 
-          path
+          %{path: path, mode: :native_cli, executable: executable}
       end
 
-    %{id: id, path: path, mode: mode, expires_at: state.now.() + div(state.onboarding_lease_ms, 1000)}
+    Map.merge(lease, %{id: id, expires_at: state.now.() + div(state.onboarding_lease_ms, 1000)})
   end
+
+  defp onboarding_lease_reply(%{mode: :native_cli, path: path, id: id, executable: executable}),
+    do: {:ok, path, id, executable}
+
+  defp onboarding_lease_reply(%{path: path, id: id}), do: {:ok, path, id}
 
   defp prepare_native_home!(%{ssh: nil} = state, path) do
     :ok = prepare_staging!(state, path)
