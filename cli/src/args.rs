@@ -1032,7 +1032,7 @@ COMMANDS:
       Harklight session and the change is passed to Harklight with no wake or
       subscription effect. Harklight decides whether the change is allowed.
   harklight-progress --message <id> --percent <0..100> --stage <label> [--note <text>]
-      Update the same Progress message through the existing revise journal.
+      Update progress on the same message, preserving its reply thread.
   harklight-settle (--message <id> [--op-id <key>] | --op-id <key>)
       Settle one unresolved Harklight operation using its saved request and original operation ID.
       For an unresolved send without a server item ID, use its returned opId.
@@ -1087,7 +1087,9 @@ COMMANDS:
       [--body <text>] [--choices-json <array>] [--files-json <array>] [--answer-ui <path>]
       [--vendor-session-id <id>] [--decision-request-id <dr_id>]
       [--progress <0..100> --progress-stage <label> [--progress-note <text>]]
-      Progress defaults to FYI and excludes choices, reply and answer-ui.
+      Progress uses FYI. Add --reply to request Chat on the existing session route.
+      Chat requires Harklight support. Progress still sends as FYI and remains updatable.
+      Progress excludes choices and answer-ui.
       FYI is acknowledged with Seen; request needs a choice, --reply, or --answer-ui. Importance is
       your view; Harklight's ranking decides the priority the recipient sees.
       Correct and resend only after a definite refusal;
@@ -2969,12 +2971,12 @@ fn parse_with_optional_catalog(
                     return Err("--progress-stage requires a nonblank label".to_owned());
                 }
                 if flags.get("type").is_some_and(|t| t != "fyi")
-                    || ["choices-json", "reply", "answer-ui"]
+                    || ["choices-json", "answer-ui"]
                         .iter()
                         .any(|f| flags.contains_key(*f))
                 {
                     return Err(
-                        "Progress requires FYI without choices, reply or answer-ui".to_owned()
+                        "Progress requires FYI without choices or answer-ui".to_owned()
                     );
                 }
             } else if progress_stage.is_some() || progress_note.is_some() {
@@ -5371,7 +5373,7 @@ mod tests {
         }
         for extra in [
             vec!["--type", "request"],
-            vec!["--reply"],
+            vec!["--type", "request", "--reply"],
             vec!["--choices-json", "[]"],
             vec!["--answer-ui", "x"],
         ] {
@@ -5403,6 +5405,36 @@ mod tests {
             ]))
             .is_err()
         );
+    }
+
+    #[test]
+    fn progress_with_reply_keeps_the_fyi_type() {
+        for extra in [vec![], vec!["--type", "fyi"]] {
+            let mut args = vec![
+                "harklight-send",
+                "--session",
+                "new",
+                "--sender-id",
+                "s",
+                "--title",
+                "t",
+                "--progress",
+                "42",
+                "--progress-stage",
+                "Review",
+                "--reply",
+            ];
+            args.extend(extra);
+            assert!(matches!(
+                parse(strings(&args)),
+                Ok(Command::HarklightSend {
+                    message_type,
+                    reply: true,
+                    progress: Some(42),
+                    ..
+                }) if message_type == "fyi"
+            ));
+        }
     }
 
     #[test]
