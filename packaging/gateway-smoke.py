@@ -307,11 +307,13 @@ def onboard_provider(root, fixture, origin, headers):
 
 
 @contextmanager
-def start_gateway(gateway, root, env, port, lsof, log, expected):
+def start_gateway(gateway, root, env, port, lsof, log, expected, *, on_start=None):
     process = subprocess.Popen([gateway, "start"], cwd=root, env=env, stdout=log, stderr=log,
                                start_new_session=True)
     origin = f"http://{LOOPBACK}:{port}"
     try:
+        if on_start is not None:
+            on_start(process.pid)
         deadline = time.monotonic() + 75
         while time.monotonic() < deadline and process.poll() is None:
             check_epmd(root / "tightbeam", process.pid, lsof)

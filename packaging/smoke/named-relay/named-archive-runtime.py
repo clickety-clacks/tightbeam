@@ -69,6 +69,12 @@ def digest(path):
     return checksum.hexdigest()
 
 
+def record_cleanup_target(kind, value):
+    if path := os.environ.get("E2E_CLEANUP_TARGETS"):
+        with open(path, "a", encoding="ascii") as targets:
+            targets.write(f"{kind} {value}\n")
+
+
 @contextmanager
 def watcher(relay, root, env, log):
     process = subprocess.Popen(
@@ -76,6 +82,7 @@ def watcher(relay, root, env, log):
          "--state-dir", root / "relay-state"], cwd=root / "relay",
         env=env, stdout=log, stderr=log, start_new_session=True)
     try:
+        record_cleanup_target("group", process.pid)
         yield process
         process.send_signal(signal.SIGTERM)
         if process.wait(timeout=10) != 0:
@@ -110,6 +117,7 @@ def main(archive, root, smoke_path):
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
+    record_cleanup_target("port", port)
 
     env = {
         "PATH": os.pathsep.join(map(str, [root / "tools", package / "bin", agent.parent, os.environ["PATH"]])),
@@ -187,7 +195,8 @@ exec "$E2E_REAL_TIGHTBEAM" "$@"
             if line.startswith("RELAY_PROOF_SEED:"):
                 print(line)
         result.check_returncode()
-        with smoke.start_gateway(gateway, root, env, port, None, gateway_log, expected):
+        with smoke.start_gateway(gateway, root, env, port, None, gateway_log, expected,
+                                 on_start=lambda pid: record_cleanup_target("group", pid)):
             print(f"packaged gateway {expected}: verified owned process and sole loopback listener")
             readiness = tb("relay", "people-wait", {"limit": 1, "timeout_ms": 20})
             assert readiness == {"records": []}, readiness
@@ -234,7 +243,6 @@ exec "$E2E_REAL_TIGHTBEAM" "$@"
                 print("PASS accepted Chat replay retained one durable wake and advanced checkpoint")
             group_scenarios.run(root, tb, relay, relay_env, watch_log, watcher,
                                 wait_for, read_rows, recipient)
-    print("PASS packaged watcher, gateway, and listener shutdown")
 
 
 if __name__ == "__main__":

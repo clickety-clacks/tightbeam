@@ -6,8 +6,28 @@ archive=$(realpath "$1")
 smoke=$(realpath "$2")
 driver=$(dirname "$(realpath "$0")")
 sandbox=$(mktemp -d)
-trap 'rm -rf "$sandbox"' EXIT
+finish() {
+  local scenario_status=$? cleanup_status=0 scratch=unverified
+  trap - EXIT
+  if ! cd / || ! python3 "$driver/pair-teardown.py" "$sandbox"; then
+    cleanup_status=1
+  fi
+  if rm -rf -- "$sandbox" && [[ ! -e "$sandbox" && ! -L "$sandbox" ]]; then
+    scratch=absent
+  else
+    cleanup_status=1
+  fi
+  printf 'PAIR_CLEANUP scenario_exit=%s cleanup_exit=%s scratch=%s\n' \
+    "$scenario_status" "$cleanup_status" "$scratch"
+  if (( scenario_status != 0 )); then
+    exit "$scenario_status"
+  fi
+  exit "$cleanup_status"
+}
+trap finish EXIT
 cd "$sandbox"
+export E2E_CLEANUP_TARGETS="$sandbox/cleanup-targets"
+: >"$E2E_CLEANUP_TARGETS"
 
 export RELAY_FAULT_SCRIPT="$driver/tightbeam-fault"
 export RELAY_ARCHIVE="$archive" RELAY_GATEWAY_SMOKE="$smoke" RELAY_ARCHIVE_DRIVER="$driver/named-archive-runtime.py"

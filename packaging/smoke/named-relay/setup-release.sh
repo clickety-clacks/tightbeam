@@ -48,14 +48,30 @@ with socket.socket() as first, socket.socket() as second, socket.socket() as thi
 PY
 )
 export ATTENTION_SERVER_PORT ATTENTION_SERVER_ENROLL_PORT ATTENTION_SERVER_OWNER_PORT
+if [[ -n ${E2E_CLEANUP_TARGETS:-} ]]; then
+    printf 'port %s\n' "$ATTENTION_SERVER_PORT" "$ATTENTION_SERVER_ENROLL_PORT" \
+        "$ATTENTION_SERVER_OWNER_PORT" >>"$E2E_CLEANUP_TARGETS"
+fi
 export ATTENTION_SERVER_BIND=127.0.0.1 ATTENTION_SERVER_ENROLL_BIND=127.0.0.1 ATTENTION_SERVER_OWNER_BIND=127.0.0.1
 export ATTENTION_SERVER_DEPLOYMENT_MODE=self_hosted ATTENTION_SERVER_SHARED_MESSAGES=1 ATTENTION_SERVER_GROUPS="$((1 - ${E2E_GROUPS_DISABLED:-0}))"
 start_server() {
-    "$server/bin/attention_server" start >>"$sandbox/server.private.log" 2>&1 &
+    local launch=("$server/bin/attention_server")
+    server_group=
+    if [[ -n ${E2E_CLEANUP_TARGETS:-} ]]; then
+        launch=(setsid "${launch[@]}")
+    fi
+    "${launch[@]}" start >>"$sandbox/server.private.log" 2>&1 &
     pid=$!
+    if [[ -n ${E2E_CLEANUP_TARGETS:-} ]]; then
+        printf 'group %s\n' "$pid" >>"$E2E_CLEANUP_TARGETS"
+    fi
     for attempt in {1..50}; do
         kill -0 "$pid"
         if (echo >/dev/tcp/127.0.0.1/"$ATTENTION_SERVER_ENROLL_PORT") 2>/dev/null; then
+            if [[ -n ${E2E_CLEANUP_TARGETS:-} ]]; then
+                [[ "$(ps -o pgid= -p "$pid" | tr -d ' ')" == "$pid" ]] || return 1
+                server_group=$pid
+            fi
             printf 'Disposable self-hosted Server listening on loopback ports %s %s %s\n' \
                 "$ATTENTION_SERVER_PORT" "$ATTENTION_SERVER_ENROLL_PORT" "$ATTENTION_SERVER_OWNER_PORT"
             return 0
@@ -67,7 +83,11 @@ start_server() {
 
 stop_server() {
     if [[ -n "${pid:-}" ]]; then
-        kill "$pid" 2>/dev/null || :
+        if [[ -n "${server_group:-}" ]]; then
+            kill -- "-$server_group" 2>/dev/null || :
+        else
+            kill "$pid" 2>/dev/null || :
+        fi
         wait "$pid" 2>/dev/null || :
         pid=
     fi
