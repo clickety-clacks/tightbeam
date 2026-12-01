@@ -128,7 +128,7 @@ def run(root, tb, relay, relay_env, log, watcher, wait_for, read_rows, recipient
 
     decision = (root / "group-decision").read_text()
     decision_fields = {
-        "decision_request_id": decision, "choices": [{"id": "yes", "label": "Accept"}],
+        "decision_request_id": decision, "choices": [{"id": "yes", "label": "accept"}],
         "answer_rule": {"kind": "named", "address": "user:fixture-person"},
     }
     unavailable = send(f"group:{group['name']}", "Decider has not joined", **decision_fields)
