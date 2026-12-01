@@ -7,25 +7,46 @@ defmodule Tightbeam.Harness.Antigravity do
   """
 
   @runtimes %{
-    cli: %{
-      version: "1.5.18",
-      sha256: "7c96ad8c944c1a8d195ca34d2041a3d74d5166c96662b52183b748a3c455d52f",
-      args: ["acp"]
-    },
-    registry: %{
-      version: "1.5.2",
-      sha256: "f472860b79c4816a32817e589afdb01cec0ca731e5fa428eae873b14be12387f",
-      args: ["--uid="]
-    }
+    cli: [
+      %{
+        platform: :linux_x86_64,
+        version: "1.5.18",
+        sha256: "7c96ad8c944c1a8d195ca34d2041a3d74d5166c96662b52183b748a3c455d52f",
+        args: ["acp"]
+      },
+      %{
+        platform: :darwin_arm64,
+        version: "1.5.21",
+        sha256: "fcfb9a1f8858539d5614be91dd7466becaeeb7df48ef046c6bfa13594478c905",
+        args: ["acp"]
+      }
+    ],
+    registry: [
+      %{
+        platform: :linux_x86_64,
+        version: "1.5.2",
+        sha256: "f472860b79c4816a32817e589afdb01cec0ca731e5fa428eae873b14be12387f",
+        args: ["--uid="]
+      }
+    ]
   }
 
   def runtime(distribution, path) when is_binary(path) do
-    with %{version: version, sha256: digest, args: args} <- Map.get(@runtimes, distribution),
+    with [_ | _] = candidates <- Map.get(@runtimes, distribution),
          :absolute <- Path.type(path),
          {:ok, %File.Stat{type: :regular, mode: mode}} <- File.lstat(path),
          true <- Bitwise.band(mode, 0o111) != 0,
-         ^digest <- sha256(path) do
-      {:ok, %{distribution: distribution, version: version, sha256: digest, argv: [path | args]}}
+         digest <- sha256(path),
+         %{platform: platform, version: version, args: args} <-
+           Enum.find(candidates, &(&1.sha256 == digest)) do
+      {:ok,
+       %{
+         distribution: distribution,
+         platform: platform,
+         version: version,
+         sha256: digest,
+         argv: [path | args]
+       }}
     else
       _ -> {:error, :unverified_antigravity_runtime}
     end
