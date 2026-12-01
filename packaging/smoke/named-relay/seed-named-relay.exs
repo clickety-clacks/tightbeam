@@ -1,4 +1,4 @@
-alias Tightbeam.{DB, Devices, Model, Org, Placement}
+alias Tightbeam.{DB, Devices, Escalation, Model, Org, Placement}
 
 root = System.fetch_env!("RELAY_PROOF_ROOT")
 url = System.fetch_env!("RELAY_PROOF_URL")
@@ -29,3 +29,11 @@ end
   "INSERT INTO work_items (id,title,ownerUserId,createdByUser,createdAt) VALUES (?1,'Fixture',?2,?2,1)",
   [work, person]
 )
+
+sender = "agent:relay-fixture:sender"
+decision = Escalation.operator_ask(DB, %{
+  verb: "operator-ask", origin: sender, principal: {:session, sender},
+  transport_session_key: sender,
+  params: %{question: "Proceed with the fixture?", project: "Fixture", work_item_id: work}
+})
+File.write!(Path.join(root, "group-decision"), decision.id, [:exclusive])
