@@ -385,11 +385,31 @@ defmodule Tightbeam.RateLimitReleaseTest do
     assert {:ok, [[0]]} = DB.query(db, "SELECT count(*) FROM harness_rate_limit_reset_owners")
   end
 
-  for mixed? <- [false, true] do
-    @tag review_regression: not mixed?
-    test "failed-stop sweep nudges the timed lane exactly once (ordinary release: #{mixed?})",
-         %{db: db} do
+  @tag :tmp_dir
+  @tag :recursive_sweep_regression
+  test "an ordinary failed-stop sweep reports release after recovering readable identity", %{
+    db: db,
+    tmp_dir: tmp
+  } do
+    seed_launch!(db)
+    assert {:ok, row} = HarnessProcess.begin_park(db, @key)
+    assert :ok = HarnessProcess.settle_park_results(db, [{@key, row, {:error, :kill_failed}}])
+    calls = seed_readable_identity!(db, tmp)
+
+    assert {:ok, released} = HarnessProcess.reconcile_failed_parks(db)
+    assert_recursed_to_census(db, calls)
+    assert fence(db) == []
+    assert released == ["claude:shared@testhost"]
+    assert_failed_park_reconciled(db)
+  end
+
+  for {mixed?, recursive?} <- [{false, false}, {true, false}, {true, true}] do
+    @tag :tmp_dir
+    @tag review_regression: not mixed?, recursive_sweep_regression: recursive?
+    test "failed-stop sweep nudges once (ordinary release: #{mixed?}, readable identity: #{recursive?})",
+         %{db: db, tmp_dir: tmp} do
       mixed? = unquote(mixed?)
+      recursive? = unquote(recursive?)
       {incident, wake} = observe_reset(db, "swept-reset", @error, @past)
       seed_launch!(db)
       assert {:ok, []} = DB.query(db, "UPDATE sessions SET host='other' WHERE sessionKey='k1'")
@@ -407,12 +427,19 @@ defmodule Tightbeam.RateLimitReleaseTest do
       assert {:ok, row} = HarnessProcess.begin_park(db, @key)
       assert :ok = HarnessProcess.settle_park_results(db, [{@key, row, {:error, :kill_failed}}])
 
-      # A complete process census can prove this synthetic PID/group absent.
-      assert {:ok, []} =
-               DB.query(
-                 db,
-                 "UPDATE harness_processes SET osPid=999999999,processGroupId=999999999 WHERE launchId='test-launch'"
-               )
+      calls =
+        if recursive? do
+          seed_readable_identity!(db, tmp)
+        else
+          # A complete process census can prove this synthetic PID/group absent.
+          assert {:ok, []} =
+                   DB.query(
+                     db,
+                     "UPDATE harness_processes SET osPid=999999999,processGroupId=999999999 WHERE launchId='test-launch'"
+                   )
+
+          nil
+        end
 
       assert {:ok, :ok} = RateLimitReset.release(db, wake)
       assert_queued(db, seq)
@@ -438,6 +465,8 @@ defmodule Tightbeam.RateLimitReleaseTest do
 
       refute_receive {:trace, ^timed_lane, :receive, {:"$gen_cast", :nudge}}, 100
       refute_received {:trace, ^other_lane, :receive, {:"$gen_cast", :nudge}}
+      if recursive?, do: assert_recursed_to_census(db, calls)
+      assert_failed_park_reconciled(db)
       assert_queued(db, other)
       assert fence(db) == []
       assert_release_count(db, incident.id, 1)
@@ -824,6 +853,66 @@ defmodule Tightbeam.RateLimitReleaseTest do
              VALUES ('test-launch','claude:shared@testhost','claude','shared','testhost',
                '/fixture/helper','/fixture/identity',1,'running',1)
              """)
+  end
+
+  defp seed_readable_identity!(db, tmp) do
+    identity = Path.join(tmp, "legacy.identity")
+    helper = Path.join(tmp, "identity-check")
+    calls = helper <> ".calls"
+    File.write!(identity, "999999999\t999999999\tfixture-boot\ttest-launch\n")
+    File.write!(helper, "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$0.calls\"\nexit 1\n")
+    File.chmod!(helper, 0o755)
+
+    assert {:ok, []} =
+             DB.query(
+               db,
+               """
+               UPDATE harness_processes SET identityPath=?1,helperPath=?2
+               WHERE launchId='test-launch'
+               """,
+               [identity, helper]
+             )
+
+    assert [%{state: "kill_failed", os_pid: nil, process_group_id: nil}] = HarnessProcess.list(db)
+    calls
+  end
+
+  defp assert_recursed_to_census(db, calls) do
+    assert File.read!(calls) == "harness-check\n"
+
+    assert [
+             %{
+               state: "exited",
+               os_pid: 999_999_999,
+               process_group_id: 999_999_999,
+               kill_sent_at: nil
+             }
+           ] = HarnessProcess.list(db)
+
+    assert {:ok, [[detail]]} =
+             DB.query(
+               db,
+               """
+               SELECT detail FROM lifecycle_events
+               WHERE kind='harness_launch_process_absent' AND subject='claude:shared@testhost'
+               """
+             )
+
+    assert detail =~ "complete_process_snapshot_absent"
+    assert detail =~ "test-launch"
+  end
+
+  defp assert_failed_park_reconciled(db) do
+    assert {:ok, [[detail]]} =
+             DB.query(
+               db,
+               """
+               SELECT detail FROM lifecycle_events
+               WHERE kind='harness_failed_park_reconciled' AND subject='claude:shared@testhost'
+               """
+             )
+
+    assert detail =~ "test-launch"
   end
 
   defp record_terminal_launch!(db) do

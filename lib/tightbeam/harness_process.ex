@@ -951,13 +951,17 @@ defmodule Tightbeam.HarnessProcess do
             false
           )
 
-        reconcile_boot_row(db, %{
-          row
-          | os_pid: pid,
-            process_group_id: process_group_id,
-            boot_identity: boot_identity,
-            identity_token: identity_token
-        })
+        reconcile_boot_row(
+          db,
+          %{
+            row
+            | os_pid: pid,
+              process_group_id: process_group_id,
+              boot_identity: boot_identity,
+              identity_token: identity_token
+          },
+          reason
+        )
 
       {:error, _identity_reason} ->
         case recover_identity_until(db, row, deadline(identity_wait_ms())) do
