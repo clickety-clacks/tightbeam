@@ -239,8 +239,8 @@ defmodule Tightbeam.Readiness do
     end
   end
 
-  # A non-empty inventory IS the credential working: the catalog was fetched
-  # with it. Everything else is classified by WHY it is empty.
+  # Keep the existing setup decision for a usable cached inventory. Rendering
+  # reports catalog freshness separately from this credential classification.
   defp credential_state([_ | _], _health), do: :live
 
   defp credential_state([], {:unavailable, reason}), do: classify(reason)
@@ -253,9 +253,7 @@ defmodule Tightbeam.Readiness do
 
   defp classify({:needs_onboarding, reason}), do: {:absent, reason}
   defp classify(:catalog_not_started), do: {:unknown, :catalog_not_started}
-  # The first refresh has not landed yet. Boot has not established anything about
-  # this credential, so saying "degraded, turns will fail" would assert a failure
-  # of the thing named on no evidence — doctor's exact mistake.
+  # The first refresh has not landed yet, so this credential is unverified.
   defp classify(:not_derived), do: {:unknown, :catalog_not_derived_yet}
   defp classify(reason), do: {:degraded, reason}
 
@@ -281,17 +279,23 @@ defmodule Tightbeam.Readiness do
   """
   @spec render(%{harnesses: [harness_row()], runnable?: boolean()}, map()) :: [String.t()]
   def render(%{runnable?: true, harnesses: rows} = summary, _config) do
-    ready =
-      rows
-      |> Enum.filter(& &1.runnable?)
-      |> Enum.map_join(", ", &"#{&1.harness} on #{&1.host}")
+    {runnable, blocked} = Enum.split_with(rows, & &1.runnable?)
+    current = Enum.reject(runnable, &catalog_unconfirmed?/1)
 
-    blocked = Enum.reject(rows, & &1.runnable?)
+    verdict =
+      case current do
+        [] ->
+          "READINESS UNCONFIRMED: setup is using retained catalog entries. The gateway is serving."
 
-    ["READY: #{ready} can run turns."] ++
+        routes ->
+          ready = Enum.map_join(routes, ", ", &"#{&1.harness} on #{&1.host}")
+          "READY: #{ready} can run turns."
+      end
+
+    [verdict] ++
       terminal_statement_lines(summary) ++
       Enum.flat_map(blocked, &harness_lines/1) ++
-      catalog_completeness_lines(rows) ++
+      catalog_lines(rows) ++
       pre_expiry_lines(rows) ++
       archetype_lines(summary) ++
       supervision_lines()
@@ -299,13 +303,13 @@ defmodule Tightbeam.Readiness do
 
   def render(%{runnable?: false, harnesses: rows} = summary, config) do
     [
-      "NOT READY: no harness on any host can run a turn. The gateway is",
-      "serving, so clients can connect, but every turn will fail until the",
-      "gaps below are closed."
+      "NOT READY: boot could not confirm a runnable harness. The gateway is",
+      "serving and clients can connect.",
+      "See the setup and discovery gaps below."
     ] ++
       terminal_statement_lines(summary) ++
       Enum.flat_map(rows, &harness_lines/1) ++
-      catalog_completeness_lines(rows) ++
+      catalog_lines(rows) ++
       pre_expiry_lines(rows) ++
       archetype_lines(summary) ++
       ["", "Diagnose further with: mix tightbeam.doctor (base_dir #{config.base_dir})"]
@@ -318,11 +322,23 @@ defmodule Tightbeam.Readiness do
     end
   end
 
-  defp catalog_completeness_lines(rows) do
+  defp catalog_lines(rows) do
     for %{catalog_health: {:incomplete, _freshness, omitted}} = row <- rows do
       "#{row.harness} on #{row.host}: model catalog is incomplete (#{omitted} unreadable lines)."
-    end
+    end ++
+      for %{catalog_health: health} = row <- rows, stale_catalog?(health) do
+        "#{row.harness} on #{row.host}: model catalog is stale. Retained entries do not confirm current availability."
+      end
   end
+
+  defp catalog_unconfirmed?(row) do
+    health = Map.get(row, :catalog_health)
+    stale_catalog?(health) or match?({:unavailable, _}, health)
+  end
+
+  defp stale_catalog?(:stale), do: true
+  defp stale_catalog?({:incomplete, :stale, _omitted}), do: true
+  defp stale_catalog?(_health), do: false
 
   # O7/I8 (PO ruling 2026-08-06): no credential kind carries a readable expiry, so
   # there is NO pre-expiry wake — and this module is where that subtraction is made
@@ -509,20 +525,19 @@ defmodule Tightbeam.Readiness do
   end
 
   defp credential_line(%{provider: provider, host: host, credential: {:absent, reason}}) do
-    "no credential on #{host} (#{inspect(reason)}) — this host's model catalog is " <>
-      "empty, so no model can be selected here. Onboard it with: " <>
-      "#{Tightbeam.Credentials.onboard_command(provider)} on #{host}"
+    "Tightbeam could not use a credential for #{provider} on #{host} (#{inspect(reason)}). " <>
+      "Run on #{host}: #{Tightbeam.Credentials.onboard_command(provider)}"
   end
 
   defp credential_line(%{harness: wire, host: host, credential: {:unknown, reason}}) do
-    "credential state UNKNOWN (#{inspect(reason)}) — boot has not established " <>
-      "this, so it is NOT a claim that #{wire}'s credential on #{host} is bad. " <>
+    "credential state UNKNOWN for #{wire} on #{host} (#{inspect(reason)}). " <>
       "Check with: mix tightbeam.doctor, or watch the first turn."
   end
 
   defp credential_line(%{harness: wire, host: host, credential: {:degraded, reason}}) do
-    "catalog degraded (#{inspect(reason)}) — #{wire} fetched no models on #{host}. " <>
-      "Turns placed there will fail model selection until it recovers."
+    "Model discovery for #{wire} on #{host} did not confirm readiness (#{inspect(reason)}). " <>
+      "A named request can still reach the harness when its other prerequisites are met. " <>
+      "The harness checks whether it accepts that model."
   end
 
   defp model_line(%{model: :selectable}), do: nil
