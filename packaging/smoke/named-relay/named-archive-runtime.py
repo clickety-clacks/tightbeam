@@ -210,6 +210,11 @@ exec "$E2E_REAL_TIGHTBEAM" "$@"
                 # The wrapper observes invocation before broker registration. The
                 # ordinary people_messages tests deterministically cover parking.
                 wait_for(wait_marker.exists, 10, "watcher invoking authenticated wait")
+                if os.environ.get("E2E_FAIL_AFTER_WATCHER_READY") == "1":
+                    if process.poll() is not None:
+                        raise RuntimeError("relay watcher exited before the cleanup fault")
+                    print("PAIR_FAULT authenticated gateway ready and watcher active", flush=True)
+                    raise SystemExit(47)
                 process.send_signal(signal.SIGSTOP)
                 try:
                     record = tb("sender", "people-send", {

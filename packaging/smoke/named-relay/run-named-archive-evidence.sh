@@ -4,6 +4,11 @@ umask 077
 
 archive=$(realpath "$1")
 smoke=$(realpath "$2")
+case "${3-}" in
+  '') export E2E_FAIL_AFTER_WATCHER_READY=0 ;;
+  --fail-after-watcher-ready) export E2E_FAIL_AFTER_WATCHER_READY=1 ;;
+  *) exit 64 ;;
+esac
 driver=$(dirname "$(realpath "$0")")
 sandbox=$(mktemp -d)
 finish() {

@@ -78,9 +78,48 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          driver=packaging/smoke/named-relay/run-named-archive-evidence.sh
+          smoke=packaging/gateway-smoke.py
+          pair_log=$(mktemp)
+          trap 'rm -f "$pair_log"' EXIT
+          verify_teardown() {
+            local scenario_exit=$1
+            grep -Fx "archive SHA-256 $archive_sha" "$pair_log"
+            grep -Fx 'server/harklight-server-0.2.34-linux-x86_64.tar.gz: OK' "$pair_log"
+            grep -Fx 'agent/harklight-agent-0.2.11-x86_64-unknown-linux-gnu.tar.gz: OK' "$pair_log"
+            grep -q '^Disposable self-hosted Server listening on loopback ports ' "$pair_log"
+            grep -q '^packaged gateway .*: verified owned process and sole loopback listener$' "$pair_log"
+            grep -Fx 'PASS bounded authenticated packaged people-wait' "$pair_log"
+            awk '
+              /^PAIR_TEARDOWN / {
+                split($4, groups, "=")
+                split($5, ports, "=")
+                if (NF == 5 && $2 == "processes=absent" && $3 == "listeners=absent" &&
+                    groups[1] == "groups_checked" && groups[2] ~ /^[0-9]+$/ && groups[2] >= 3 &&
+                    ports[1] == "ports_checked" && ports[2] ~ /^[0-9]+$/ && ports[2] >= 4) pass++
+                total++
+              }
+              END { exit !(total == 1 && pass == 1) }
+            ' "$pair_log"
+            test "$(grep '^PAIR_CLEANUP ' "$pair_log")" = \
+              "PAIR_CLEANUP scenario_exit=$scenario_exit cleanup_exit=0 scratch=absent"
+          }
           for archive in _build/npm/tightbeam-*.tgz; do
-            bash packaging/smoke/named-relay/run-named-archive-evidence.sh "$archive" packaging/gateway-smoke.py
-          done | tee "$RUNNER_TEMP/relay-pair.log"
+            archive_sha=$(sha256sum "$archive" | cut -d ' ' -f 1)
+            bash "$driver" "$archive" "$smoke" | tee "$pair_log" | tee -a "$RUNNER_TEMP/relay-pair.log"
+            verify_teardown 0
+
+            status=0
+            timeout --kill-after=10s 180s bash "$driver" "$archive" "$smoke" --fail-after-watcher-ready \
+              >"$pair_log" 2>&1 || status=$?
+            {
+              printf 'Failure fixture observed exit=%s\n' "$status"
+              sed -nE '/^(archive SHA-256 |(server|agent)\/harklight-[^ ]+\.tar\.gz: OK$|Disposable self-hosted Server listening |packaged gateway .*: verified owned process and sole loopback listener$|PASS bounded authenticated packaged people-wait$|PAIR_(FAULT|TEARDOWN|CLEANUP) )/p' "$pair_log"
+            } | tee -a "$RUNNER_TEMP/relay-pair-failure.log"
+            test "$status" -eq 47
+            grep -Fx 'PAIR_FAULT authenticated gateway ready and watcher active' "$pair_log"
+            verify_teardown 47
+          done
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -90,3 +129,4 @@ jobs:
             ${{ runner.temp }}/relay-archive.log
             ${{ runner.temp }}/relay-boundary.log
             ${{ runner.temp }}/relay-pair.log
+            ${{ runner.temp }}/relay-pair-failure.log
