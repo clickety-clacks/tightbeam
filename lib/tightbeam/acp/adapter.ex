@@ -2494,9 +2494,8 @@ defmodule Tightbeam.Acp.Adapter do
        when is_list(options) do
     prior = %{"configOptions" => Map.get(state.config_options, sid, [])}
     state = remember_config_options(state, sid, merge_reported_config(prior, reported))
-    state = remember_reported_model_ids(state, sid, reported)
 
-    remember_reported_config_model(state, sid, options)
+    remember_reported_model_ids(state, sid, reported)
   end
 
   defp remember_reported_config(state, _sid, _reported), do: state
