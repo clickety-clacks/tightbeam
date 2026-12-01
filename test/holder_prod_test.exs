@@ -566,16 +566,16 @@ defmodule Tightbeam.HolderProdTest do
     :ok = Org.put_setting(ctx.db, "holder-prod-mode", "off")
     start_supervised!({HolderProd.Scheduler, db: ctx.db})
 
-    [[seq]] =
-      sql!(
-        ctx.db,
-        """
-        INSERT INTO turns(sessionKey,messageId,origin,prompt,status,createdAt,startedAt)
-        VALUES ('holder','slow-finish','user:fixture-owner','other work','running',?1,?1)
-        RETURNING seq
-        """,
-        [ctx.opened]
-      )
+    assert {:ok, seq} =
+             Ledger.enqueue(ctx.db, %{
+               session_key: "holder",
+               message_id: "slow-finish",
+               origin: "user:fixture-owner",
+               prompt: "Other work"
+             })
+
+    assert {:ok, %{seq: ^seq, owner_lease: lease}} =
+             Ledger.claim_next(ctx.db, "holder", "fixture")
 
     parent = self()
     db = ctx.db
@@ -598,7 +598,7 @@ defmodule Tightbeam.HolderProdTest do
     finisher =
       Task.async(fn ->
         receive do
-          :finish -> Ledger.finish(db, seq, "delivered")
+          :finish -> Ledger.finish(db, seq, "delivered", nil, owner_lease: lease)
         end
       end)
 
@@ -611,7 +611,7 @@ defmodule Tightbeam.HolderProdTest do
     send(db, :release_writer)
     assert {:ok, :ok} = Task.await(blocker)
     assert :ok = Task.await(finisher)
-    assert :already_terminal = Ledger.finish(db, seq, "delivered")
+    assert :already_terminal = Ledger.finish(db, seq, "delivered", nil, owner_lease: lease)
 
     until = System.system_time(:millisecond) + 1
     report = Gateway.handlers(%{db: db})["holder-prod-report"]

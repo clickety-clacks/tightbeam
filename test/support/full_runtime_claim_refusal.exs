@@ -132,8 +132,8 @@ for name <- [
     ],
     do: :sys.get_state(name)
 
-# The production scheduler starts with quiet-assignment holder nudges off.
-false = :sys.get_state(Tightbeam.WakeScheduler).holder_prod
+# Holder prod discovery is armed on its own scheduler.
+true = is_reference(:sys.get_state(Tightbeam.HolderProd.Scheduler).timer)
 
 children = fn ->
   Supervisor.which_children(Tightbeam.RuntimeSupervisor)
