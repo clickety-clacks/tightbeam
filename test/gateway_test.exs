@@ -6305,15 +6305,12 @@ defmodule Tightbeam.GatewayTest do
              to: "codex (gpt-5.6-sol)"
            }
 
-    # It names the change, both ends of it, and explains the context restart
-    # without claiming that earlier transcript rows are hidden.
+    # It names both harnesses and explains what carries across the switch.
     assert tombstone.content =~ "[engine swap]"
     assert tombstone.content =~ "claude (before-model)"
     assert tombstone.content =~ "codex (gpt-5.6-sol)"
-    assert tombstone.content =~ "remain visible in this transcript"
-    assert tombstone.content =~ "fresh working context"
-    refute tombstone.content =~ "no longer shown"
-    assert tombstone.content =~ "expected"
+    assert tombstone.content =~ "The Tightbeam session and its assignments continue"
+    assert tombstone.content =~ "supplies a handoff"
 
     # And the buried rows really are retained, not deleted — the marker's claim
     # has to be true, not merely reassuring.
@@ -6397,7 +6394,13 @@ defmodule Tightbeam.GatewayTest do
     before = Org.get(ctx.db, "swap-context")
     handlers = Gateway.handlers(config)
 
-    assert %{ok: true, harness: "codex", model: "gpt-5.6-sol"} =
+    assert %{
+             ok: true,
+             harness: "codex",
+             model: "gpt-5.6-sol",
+             engine_context: "reset",
+             conversation_handoff: "first_turn"
+           } =
              handlers["tune"].(%{
                origin: "user:context-owner",
                session_key: "swap-context",
@@ -11426,6 +11429,7 @@ defmodule Tightbeam.GatewayTest do
              ok: true,
              harness: "codex",
              engine_context: "reset",
+             conversation_handoff: "session_guidance",
              cleanup_status: "unverified",
              warning: "runtime close could not be verified",
              lifecycle_event_id: event_id

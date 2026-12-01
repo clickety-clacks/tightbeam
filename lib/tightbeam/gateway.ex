@@ -10992,6 +10992,10 @@ defmodule Tightbeam.Gateway do
               )
 
             runtime_success(db, call.session_key, "reset", true, cleanup.status)
+            |> Map.put(
+              :conversation_handoff,
+              if(context_enabled?, do: "first_turn", else: "session_guidance")
+            )
             |> Map.merge(Map.drop(cleanup, [:status, :diagnostic]))
 
           {:error, error} ->
