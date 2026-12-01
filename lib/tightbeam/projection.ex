@@ -648,9 +648,8 @@ defmodule Tightbeam.Projection do
   defp marker_content("harness-switch", from, to) do
     "[engine swap]\n\n" <>
       "This session's engine changed from #{marker_endpoint(from)} to #{marker_endpoint(to)}.\n\n" <>
-      "Earlier messages are retained and remain visible in this transcript. A new " <>
-      "engine cannot load the previous engine's session, so the agent starts with a " <>
-      "fresh working context. This is expected after a harness swap, not a fault."
+      "The Tightbeam session and its assignments continue. Tightbeam retains its " <>
+      "earlier messages and supplies a handoff for the new harness's own conversation."
   end
 
   defp marker_content("model-retune", from, to) do

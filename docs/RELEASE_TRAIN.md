@@ -26,14 +26,18 @@ Before building any release candidate, all three gates must pass:
 2. **Upgrade:** The proposed release commit must boot and migrate cleanly from a
    database shaped like the previous release's. Run this on an isolated host
    and database; never use the live installation.
-3. **Pull-request suites:** The `ci` workflow's `test` job reports `linux` and
-   `macos` checks. For every pull request, including those targeting `main`,
-   both checks run the full `scripts/verify_mix.sh` and `cargo test` suites
-   (after `cargo build --release`); no path, label, or event condition turns a
-   pull request into a compile-only run. Both checks must pass before a
-   candidate is built. Do not merge a pull request with either check red. At
-   present, these are reporting checks, not required status checks on `main`,
-   so GitHub does not block a red merge automatically.
+3. **Pull-request suites:** The `ci` workflow reports `linux` and `macos` for
+   the exact PR head. Linux always runs the full `scripts/verify_mix.sh` and
+   `cargo test` suites after building the source CLI. The `macos` check runs
+   native ARM64 smoke for application boot, containment, CLI diagnostics and
+   process-group behavior. It can be skipped only when the scope job verifies
+   that the complete change set is limited to explicitly inert files. An
+   unknown or incomplete change set runs smoke. Check both contexts before
+   building a candidate and do not merge a red check. Main checks report
+   results without GitHub enforcement. Merge-group heads, legacy release
+   pushes and normal manual suite dispatches retain both full platform suites.
+   The release candidate separately requires both full suites and both
+   native package proofs from its exact source SHA.
 
 Do not build a release candidate until all three gates hold.
 

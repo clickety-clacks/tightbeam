@@ -226,6 +226,7 @@ defmodule Tightbeam.HarklightSend do
               message_id: item_id
             })
             |> maybe_put_possible_contradictions(command, committed)
+            |> progress_chat_notice(request)
             |> HarklightLifecycle.refresh_acknowledgments_result(db)
           else
             error ->
@@ -267,6 +268,16 @@ defmodule Tightbeam.HarklightSend do
 
     unchanged_targets(result, request["message"]["supersedes"])
   end
+
+  defp progress_chat_notice(result, %{"progress_chat_requested" => true}) do
+    Map.put(
+      result,
+      :progress_chat_notice,
+      "Sent as a session-backed Progress FYI. Chat is available where Harklight exposes the session's reply route. Otherwise the item remains an updatable FYI."
+    )
+  end
+
+  defp progress_chat_notice(result, _request), do: result
 
   defp unchanged_targets(%{outcome: "committed"} = result, _ids), do: result
 
@@ -1246,7 +1257,7 @@ defmodule Tightbeam.HarklightSend do
 
       not is_nil(progress) and
           (not valid_progress?(progress, stage, note) or message_type != "fyi" or
-             choices != [] or reply == true or not is_nil(answer_ui)) ->
+             choices != [] or not is_nil(answer_ui)) ->
         {:error, "invalid_harklight_progress"}
 
       is_nil(progress) and (not is_nil(stage) or not is_nil(note)) ->
@@ -1294,7 +1305,7 @@ defmodule Tightbeam.HarklightSend do
       not (is_nil(reply) or is_boolean(reply)) ->
         {:error, "harklight_reply_invalid"}
 
-      message_type == "fyi" and (choices != [] or reply == true) ->
+      message_type == "fyi" and (choices != [] or (is_nil(progress) and reply == true)) ->
         {:error, "harklight_fyi_has_answer_controls"}
 
       message_type == "request" and is_nil(answer_ui) and choices == [] and reply != true ->
@@ -1311,7 +1322,8 @@ defmodule Tightbeam.HarklightSend do
            importance: importance,
            stake: stake,
            by_when: by_when,
-           reply: reply == true,
+           reply: is_nil(progress) and reply == true,
+           progress_chat_requested: not is_nil(progress) and reply == true,
            body: body,
            choices: choices,
            files: files,
@@ -1435,6 +1447,9 @@ defmodule Tightbeam.HarklightSend do
             "supersedes" => Enum.map(targets, &hd/1)
           })
       }
+
+      request =
+        put_unless_nil(request, "progress_chat_requested", if(input.progress_chat_requested, do: true))
 
       {:ok, request, files}
     else

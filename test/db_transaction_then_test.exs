@@ -103,6 +103,53 @@ defmodule Tightbeam.DBTransactionThenTest do
   end
 
   @tag :outbox
+  test "opt-in rollback receipt proves prepare writes and handoffs were discarded", %{
+    db: db,
+    sink: sink
+  } do
+    parent = self()
+
+    assert {:error, %DB.RolledBack{phase: :callback, reason: reason}} =
+             DB.transaction_then(
+               db,
+               fn txn ->
+                 Txn.q(txn, "INSERT INTO outbox_rows VALUES(1)")
+                 Txn.handoff(txn, sink, :discard)
+                 raise ArgumentError, "local rejection"
+               end,
+               fn _, _ -> send(parent, :wrong_callback) end,
+               rollback_receipt: true
+             )
+
+    assert %ArgumentError{message: "local rejection"} =
+             Tightbeam.ErrorDiagnostic.classified(reason)
+
+    assert {:ok, []} = DB.query(db, "SELECT id FROM outbox_rows")
+    refute_receive {:handoff, :discard}
+    refute_receive :wrong_callback
+  end
+
+  @tag :outbox
+  test "failed rollback never carries a confirmed rollback receipt", %{db: db} do
+    assert {:error, reason} =
+             DB.transaction_then(
+               db,
+               fn txn ->
+                 # Deliberately close the test transaction before the callback fails.
+                 # The owner's subsequent ROLLBACK cannot certify a discarded write.
+                 Txn.q(txn, "INSERT INTO outbox_rows VALUES(1)")
+                 Txn.q(txn, "COMMIT")
+                 raise ArgumentError, "outcome must be reconciled"
+               end,
+               fn _, result -> result end,
+               rollback_receipt: true
+             )
+
+    refute match?(%DB.RolledBack{}, reason)
+    assert {:ok, [[1]]} = DB.query(db, "SELECT id FROM outbox_rows")
+  end
+
+  @tag :outbox
   test "recognition has a distinct queue and retains row transitions and writer fence", %{
     db: db,
     sink: sink

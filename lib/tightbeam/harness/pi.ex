@@ -1009,4 +1009,11 @@ defmodule Tightbeam.Harness.Pi do
         :error
     end
   end
+
+  @impl true
+  def failure_evidence(%{"data" => %{"errorKind" => kind}}, %{origin: :turn})
+      when kind in ["pi_retry_exhausted", "pi_turn_failed"],
+      do: %{adapter_retry?: typed_turn_failures_enabled?()}
+
+  def failure_evidence(_reason, _context), do: %{}
 end
