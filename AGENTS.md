@@ -8,17 +8,14 @@ version-branch work onto `main` without losing work or delaying the pending
 release. Preserve old branches and history; this transition does not authorize
 deleting branches or rewriting history.
 
-Keep large features behind default-off flags so unfinished work can merge without
-changing default behavior. Document each flag, its owner and removal condition in
-[the feature-flag register](docs/feature-flags.md).
+Develop major multi-commit work behind a default-off feature flag on main. When the feature is testable, tell the operator and, with the operator's approval, enable it on the operator's test installation. Shipped releases keep the flag off by default so other users opt in. Release the feature by removing the flag, so it is on for everyone, after its soak or on the operator's explicit instruction. Record each flag's owner, testable state and removal condition in the feature-flag register.
 
 ### Release pauses
 
 During a release pause, merge to `main` only if the work is behind a feature flag
 and the release owner explicitly allows the merge. Work a flag cannot switch
 off, such as new stored records, schema changes, or install-time upgrade steps,
-waits until the release is cut. After the cut, land feature work behind flags
-that default off wherever possible.
+waits until the release is cut. After the cut, follow the feature-flag policy above.
 
 When lifting or re-imposing a pause, the release owner tells every owner with
 pending merges and confirms each received the update. A previous reopening
