@@ -3,6 +3,17 @@ defmodule Tightbeam.RowReactions.Store do
   alias Tightbeam.{DB, Rules}
   alias Tightbeam.DB.Txn
 
+  defmodule SourceIdentityConflict do
+    @moduledoc false
+    defexception [
+      :org,
+      :event_id,
+      :source_kind,
+      :source_id,
+      message: "reaction source identity conflict"
+    ]
+  end
+
   @ddl """
   CREATE TABLE row_reaction_events (
     org TEXT NOT NULL, eventId TEXT NOT NULL, version INTEGER NOT NULL CHECK(version=1),
@@ -93,7 +104,20 @@ defmodule Tightbeam.RowReactions.Store do
             do: insert(txn, plan, "pending", nil, event["at"])
 
       {stored, _facts} ->
-        unless stored == event, do: raise(ArgumentError, "reaction source identity conflict")
+        unless stored == event do
+          source = event["source"] || %{}
+
+          if event["kind"] == "assignment_start" and source["kind"] == "turn" and
+               is_integer(source["id"]) do
+            raise SourceIdentityConflict,
+              org: event["org"],
+              event_id: event["id"],
+              source_kind: source["kind"],
+              source_id: source["id"]
+          else
+            raise ArgumentError, "reaction source identity conflict"
+          end
+        end
     end
 
     actions(txn, event["org"], event["id"])

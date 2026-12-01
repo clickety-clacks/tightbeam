@@ -238,7 +238,9 @@ fn main() {
         std::process::exit(0);
     }
 
-    if args.first().is_some_and(|arg| arg == "setup") {
+    if args.first().is_some_and(|arg| arg == "setup")
+        && !args.iter().any(|arg| arg == "--help" || arg == "-h")
+    {
         match setup::run(&args[1..]) {
             Ok(status) => std::process::exit(status),
             Err(error) => {

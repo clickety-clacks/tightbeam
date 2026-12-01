@@ -153,6 +153,7 @@ impl CommandContext {
             AssignmentGet { .. } => ("cli.assignment_get", DispatchPath),
             Assignments { .. } => ("cli.assignments", DispatchPath),
             CancelWake { .. } => ("cli.cancel_wake", DispatchPath),
+            ResumeClaim { .. } => ("cli.resume_claim", DispatchPath),
             SettleTurn { .. } => ("cli.settle_turn", Requests::VersionAndDispatch),
             IdentityEdit { .. } => ("cli.identity_edit", DispatchPath),
             SubtreeGuidanceSet { .. } => ("cli.subtree_guidance_set", DispatchPath),
@@ -398,7 +399,7 @@ fn dispatch_effect(command: &Command) -> EffectContract {
         // guarded operation itself reports already-settled on a repeat.
         HarnessProcessSettle { .. } => WriteWithoutIdempotency,
 
-        HarklightAck { .. } => WriteWithoutIdempotency,
+        HarklightAck { .. } | ResumeClaim { .. } => WriteWithoutIdempotency,
 
         HarklightReply { op_id, .. } | HarklightResult { op_id, .. } => {
             keyed_write(op_id.as_deref())

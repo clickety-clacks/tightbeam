@@ -80,7 +80,7 @@ defmodule Tightbeam.Wire.Router do
 
   @read_marker_verbs ~w(read-marker-set read-marker-clear)
   @people_verbs ~w(people-send people-update people-reply people-withdraw people-status people-collect people-report people-event people-lookup people-wait)
-  @agent_verbs ~w(ask answer return wake condition facts-read artifact-record artifact-get artifacts memento-set mementos harklight-send harklight-read harklight-ack harklight-reply harklight-result harklight-progress harklight-revise harklight-retract harklight-settle harklight-listener-restore harklight-retry harklight-briefings-catchup harklight-follow spawn session-reparent session-po-set retire retire-withdraw critical inspect cancel settle-turn tune approve-device deny-device revoke-device promote-user add-user config register-host host-env-set host-env-list host-env-unset host-toolchain-set update-clients identity-edit identity-status identity-relearn identity-repoint learn unlearn kungfu-list kungfu-setup sentinel-enable sentinel-disable sentinel-list sentinel-events sentinel-post sentinel-subscribe sentinel-subscriptions sentinel-unsubscribe identity-apply kungfu-scaffold onboard role-create role-bind role-rm role-list assign dispatch assignment-get attest attests check-attest revoke-assignment reopen-assignment repair-assignment assignments work-item-create work-item-handoff work-item-get breathing work-item-trace work-item-list work-item-update work-item-icebox work-item-reopen work-item-close work-item-fail rule rule-set rule-withdraw rule-show waive revoke-waiver withdraw operator-ask operator-rule operator-withdraw decision-requests decision-request transcript attend execution-map execution-map-select toplines topline topline-create topline-update topline-close topline-reopen topline-link-work topline-unlink-work topline-concern-create topline-concern-link-work topline-concern-unlink-work topline-work-leave-unlinked topline-placement-list harness-processes harness-process-settle)
+  @agent_verbs ~w(ask answer return wake condition facts-read artifact-record artifact-get artifacts memento-set mementos harklight-send harklight-read harklight-ack harklight-reply harklight-result harklight-progress harklight-revise harklight-retract harklight-settle harklight-listener-restore harklight-retry harklight-briefings-catchup harklight-follow spawn session-reparent session-po-set retire retire-withdraw critical inspect cancel settle-turn resume-claim tune approve-device deny-device revoke-device promote-user add-user config register-host host-env-set host-env-list host-env-unset host-toolchain-set update-clients identity-edit identity-status identity-relearn identity-repoint learn unlearn kungfu-list kungfu-setup sentinel-enable sentinel-disable sentinel-list sentinel-events sentinel-post sentinel-subscribe sentinel-subscriptions sentinel-unsubscribe identity-apply kungfu-scaffold onboard role-create role-bind role-rm role-list assign dispatch assignment-get attest attests check-attest revoke-assignment reopen-assignment repair-assignment assignments work-item-create work-item-handoff work-item-get breathing work-item-trace work-item-list work-item-update work-item-icebox work-item-reopen work-item-close work-item-fail rule rule-set rule-withdraw rule-show waive revoke-waiver withdraw operator-ask operator-rule operator-withdraw decision-requests decision-request transcript attend execution-map execution-map-select toplines topline topline-create topline-update topline-close topline-reopen topline-link-work topline-unlink-work topline-concern-create topline-concern-link-work topline-concern-unlink-work topline-work-leave-unlinked topline-placement-list harness-processes harness-process-settle)
   @agent_verbs @agent_verbs ++ @people_verbs
   @agent_verbs @agent_verbs ++
                  [
@@ -317,6 +317,8 @@ defmodule Tightbeam.Wire.Router do
       "writeFailures" => health.write_failures,
       "lastFailureAt" => health.last_failure_at,
       "droppedRecords" => health.dropped_records,
+      "oversizeDrops" => health.oversize_drops,
+      "ingressFullDrops" => health.ingress_full_drops,
       "lastDropAt" => health.last_drop_at
     }
   end
@@ -2805,7 +2807,10 @@ defmodule Tightbeam.Wire.Router do
       flags: %{has_more_before: page.has_more_before, has_more_after: page.has_more_after}
     }
 
-    {selected, page} = d1_keyset_page(result, request, principal, spec, conn)
+    {selected, page} =
+      if Map.has_key?(request.filters, "ids"),
+        do: {result.items, %{oldest: nil, newest: nil, before: false, after: false}},
+        else: d1_keyset_page(result, request, principal, spec, conn)
 
     {encoded, partial?} =
       Enum.reduce(selected, {[], false}, fn item, {items, partial?} ->
@@ -2865,9 +2870,24 @@ defmodule Tightbeam.Wire.Router do
   defp d1_d2_collection_request(query, spec) do
     case d1_resource(spec) do
       :artifacts -> d1_artifact_collection_request(query, spec)
+      :work_items when is_map_key(query, "ids") -> work_item_subset_request(query)
       _resource -> d1_collection_request(query, spec)
     end
   end
+
+  defp work_item_subset_request(%{"ids" => ids, "createdBySession" => [creator]} = query)
+       when creator != "" and length(ids) in 1..50 do
+    if Enum.all?(Map.keys(query), &(&1 in ~w(asUser createdBySession ids))) and
+         Enum.all?(ids, &(&1 != "")) do
+      ids = Enum.uniq(ids)
+      filters = %{"createdBySession" => [creator], "ids" => ids}
+      {:ok, %{before: nil, after: nil, tail: nil, limit: length(ids), filters: filters}}
+    else
+      {:error, 400, "invalid_filter", nil}
+    end
+  end
+
+  defp work_item_subset_request(_query), do: {:error, 400, "invalid_filter", nil}
 
   defp d1_artifact_collection_request(query, spec) do
     states = Map.get(query, "state", [])
@@ -4263,7 +4283,7 @@ defmodule Tightbeam.Wire.Router do
   # `--session <key>` is a COHORT FILTER over creator identity, not a target, so
   # resolving it as one would turn a roster filter into a session-existence
   # oracle. Both verbs' selectors travel as ordinary body params.
-  @non_target_verbs ~w(harklight-send harklight-read harklight-ack harklight-reply harklight-result harklight-progress harklight-revise harklight-retract harklight-settle harklight-listener-restore harklight-retry harklight-briefings-catchup harklight-follow settle-turn answer return transcript execution-map execution-map-select breathing toplines topline topline-create topline-update topline-close topline-reopen topline-link-work topline-unlink-work topline-concern-create topline-concern-link-work topline-concern-unlink-work topline-work-leave-unlinked topline-placement-list)
+  @non_target_verbs ~w(harklight-send harklight-read harklight-ack harklight-reply harklight-result harklight-progress harklight-revise harklight-retract harklight-settle harklight-listener-restore harklight-retry harklight-briefings-catchup harklight-follow settle-turn resume-claim answer return transcript execution-map execution-map-select breathing toplines topline topline-create topline-update topline-close topline-reopen topline-link-work topline-unlink-work topline-concern-create topline-concern-link-work topline-concern-unlink-work topline-work-leave-unlinked topline-placement-list)
 
   @non_target_verbs @non_target_verbs ++
                       [
@@ -4982,6 +5002,7 @@ defmodule Tightbeam.Wire.Router do
     "session-custody-transfer" =>
       ~w(from_session_key idempotency_key parent_session_key to_session_key)a,
     "assignment-opener-accept" => ~w(assignment_id to_session_key)a,
+    "resume-claim" => ~w(session_key turn_seq)a,
     "settle-turn" => ~w(idempotency_key outcome reason session_key turn_seq)a,
     "spawn" =>
       ~w(archetype context display_name effort handle harness host idempotency_key model overrides work_item_id owner_user_id)a,
@@ -5096,7 +5117,8 @@ defmodule Tightbeam.Wire.Router do
     json(conn, status, %{"error" => wire_value(result)})
   end
 
-  defp dispatch_error(conn, %{verb: "tune"}, status, result) do
+  defp dispatch_error(conn, %{verb: verb}, status, result)
+       when verb in ["tune", "resume-claim"] do
     json(conn, status, %{"error" => Map.delete(result, :ok)})
   end
 

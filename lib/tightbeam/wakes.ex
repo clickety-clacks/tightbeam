@@ -112,6 +112,16 @@ defmodule Tightbeam.Wakes do
   @type cancellation_result ::
           false | true | {:accepted_in_txn, pos_integer(), %{canceled: true}}
 
+  @doc false
+  def ensure_terminal_retry_schema(db) do
+    DB.execute(db, """
+    CREATE TABLE IF NOT EXISTS turn_terminal_retry_dispositions (
+      turnSeq INTEGER PRIMARY KEY,
+      disposition TEXT NOT NULL CHECK (disposition IN ('wake','adapter','notify'))
+    )
+    """)
+  end
+
   @ddl """
   CREATE TABLE IF NOT EXISTS wakes (
     wakeId     TEXT PRIMARY KEY,
@@ -3198,7 +3208,9 @@ defmodule Tightbeam.Wakes do
   end
 
   @doc false
-  def preserve_failed_intent_for_terminal_in_txn(%Txn{} = txn, turn_seq)
+  def preserve_failed_intent_for_terminal_in_txn(txn, turn_seq, adapter_retry? \\ false)
+
+  def preserve_failed_intent_for_terminal_in_txn(%Txn{} = txn, turn_seq, adapter_retry?)
       when is_integer(turn_seq) and turn_seq > 0 do
     case Txn.q(
            txn,
@@ -3206,21 +3218,35 @@ defmodule Tightbeam.Wakes do
            [turn_seq]
          ) do
       [[^turn_seq, "failed", error, wake_id, request_ref, prompt, ended_at]] ->
-        failure_class = Tightbeam.HarnessHealth.classify_turn_failure(error)
+        disposition = Tightbeam.Harness.FailureEvidence.terminal_retry(error, adapter_retry?)
 
-        preserve_failed_intent_in_txn(
+        Txn.q(
           txn,
-          %{
-            seq: turn_seq,
-            status: "failed",
-            error: error,
-            wake_id: wake_id,
-            request_ref: request_ref,
-            prompt: prompt,
-            ended_at: ended_at
-          },
-          failure_class
+          "INSERT INTO turn_terminal_retry_dispositions (turnSeq,disposition) VALUES (?1,?2) ON CONFLICT(turnSeq) DO NOTHING",
+          [turn_seq, disposition]
         )
+
+        case retry_disposition_in_txn(txn, turn_seq, error) do
+          "adapter" ->
+            :not_retryable
+
+          disposition ->
+            failure_class = if disposition == "wake", do: "rate-limit-dead"
+
+            preserve_failed_intent_in_txn(
+              txn,
+              %{
+                seq: turn_seq,
+                status: "failed",
+                error: error,
+                wake_id: wake_id,
+                request_ref: request_ref,
+                prompt: prompt,
+                ended_at: ended_at
+              },
+              failure_class
+            )
+        end
 
       [[^turn_seq, _status, _error, _wake_id, _request_ref, _prompt, _ended_at]] ->
         :not_retryable
@@ -3230,7 +3256,8 @@ defmodule Tightbeam.Wakes do
     end
   end
 
-  def preserve_failed_intent_for_terminal_in_txn(%Txn{}, _turn_seq), do: :not_retryable
+  def preserve_failed_intent_for_terminal_in_txn(%Txn{}, _turn_seq, _adapter_retry?),
+    do: :not_retryable
 
   # A captured discussion remains in custody until its carrying turn finishes
   # normally. Restore each original source, including sources inside a batch;
@@ -4192,7 +4219,9 @@ defmodule Tightbeam.Wakes do
   @doc false
   @spec readdress_pending_in_txn(Txn.t(), String.t(), String.t()) ::
           {:ok, wake()} | {:error, term()}
-  def readdress_pending_in_txn(%Txn{} = txn, wake_id, replacement_target)
+  def readdress_pending_in_txn(txn, wake_id, replacement_target, opts \\ [])
+
+  def readdress_pending_in_txn(%Txn{} = txn, wake_id, replacement_target, opts)
       when is_binary(wake_id) and is_binary(replacement_target) do
     case Txn.q(
            txn,
@@ -4212,8 +4241,12 @@ defmodule Tightbeam.Wakes do
                :ok <- Tightbeam.NoticeBatcher.readdress_source_in_txn(txn, wake_id) do
             Txn.q(
               txn,
-              "UPDATE wakes SET sessionKey=?2,targetGate=1 WHERE wakeId=?1 AND state='pending' AND deliveredTurnSeq IS NULL",
-              [wake_id, replacement_target]
+              "UPDATE wakes SET sessionKey=?2,targetGate=CASE WHEN ?3 THEN targetGate ELSE 1 END WHERE wakeId=?1 AND state='pending' AND deliveredTurnSeq IS NULL",
+              [
+                wake_id,
+                replacement_target,
+                if(Keyword.get(opts, :preserve_target_gate, false), do: 1, else: 0)
+              ]
             )
 
             if Txn.changes(txn) == 1 do
@@ -4247,7 +4280,7 @@ defmodule Tightbeam.Wakes do
     end
   end
 
-  def readdress_pending_in_txn(%Txn{}, _wake_id, _replacement_target),
+  def readdress_pending_in_txn(%Txn{}, _wake_id, _replacement_target, _opts),
     do: {:error, :invalid_readdress_input}
 
   @doc false
@@ -5710,7 +5743,7 @@ defmodule Tightbeam.Wakes do
                [seq]
              ) do
           [[wake_id, creator, origin, status, error, digest, target, assignment_id]] ->
-            retry_safe? = failed_delivery_retry_owned?(status, error)
+            retry_safe? = failed_delivery_retry_owned?(txn, seq, status, error)
 
             carrier? =
               Txn.q(txn, "SELECT 1 FROM notice_batches WHERE deliveryWakeId=?1", [wake_id]) != []
@@ -5786,9 +5819,19 @@ defmodule Tightbeam.Wakes do
 
   # This is the same closed classification used by supervision. Its
   # rate-limit retry may not yet have run: the two recognizers are async.
-  defp failed_delivery_retry_owned?(status, error) do
-    status == "failed" and
-      Tightbeam.HarnessHealth.classify_turn_failure(error) == "rate-limit-dead"
+  defp failed_delivery_retry_owned?(txn, seq, status, error) do
+    status == "failed" and retry_disposition_in_txn(txn, seq, error) in ["wake", "adapter"]
+  end
+
+  defp retry_disposition_in_txn(txn, seq, error) do
+    case Txn.q(
+           txn,
+           "SELECT disposition FROM turn_terminal_retry_dispositions WHERE turnSeq=?1",
+           [seq]
+         ) do
+      [[disposition]] -> disposition
+      [] -> Tightbeam.Harness.FailureEvidence.terminal_retry(error)
+    end
   end
 
   # An assignment brief delivered straight into an idle holder's queue is a
@@ -5809,7 +5852,7 @@ defmodule Tightbeam.Wakes do
         brief = String.replace_prefix(prompt, "[from #{origin}]\n\n", "")
 
         with true <- dispatch_brief?(brief, assignment_id),
-             false <- failed_delivery_retry_owned?(status, error),
+             false <- failed_delivery_retry_owned?(txn, seq, status, error),
              {recipient, _route} <-
                Tightbeam.TurnFailureNotice.recipient(txn, holder, assignment_id),
              {cause, original_error} <-

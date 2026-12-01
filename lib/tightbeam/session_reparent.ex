@@ -277,6 +277,12 @@ defmodule Tightbeam.SessionReparent do
   def handle(_db, _call), do: refusal("user_principal_required")
 
   @doc false
+  def apply_caller_in_txn(txn, {:user, owner}, params), do: apply_in_txn(txn, owner, params)
+
+  def apply_caller_in_txn(txn, {:session, caller}, params),
+    do: apply_agent_in_txn(txn, caller, params)
+
+  @doc false
   def apply_in_txn(txn, owner, params) do
     child = params[:session_key]
     parent = params[:parent_session_key]
