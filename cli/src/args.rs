@@ -7819,6 +7819,7 @@ mod tests {
                 "doctor",
                 "session-diagnose",
                 "harness-process",
+                "holder-prod-report",
                 "harklight-briefings-catchup",
                 "people-send",
                 "people-update",
