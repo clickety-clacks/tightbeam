@@ -166,17 +166,43 @@ def run(root, tb, relay, relay_env, log, watcher, wait_for, read_rows, recipient
     print("PASS group consent controls projection and named decider authority")
 
     marker = root / "lost-group-chat"
-    with watcher(relay, root, dict(relay_env, E2E_LOST_ACCEPT=str(marker)), log):
-        recipient(f"/v2/items/{other['item_id']}/replies", {"text": "Replay on receipt loss"}, identity=creator)
+    reply = "Replay on group receipt loss"
+    # Lose only this test's Chat on this conversation, after a fresh acceptance.
+    lost_chat_env = dict(relay_env, E2E_LOST_ACCEPT=str(marker), E2E_LOST_ACCEPT_MATCH=json.dumps({
+        "kind": "chat", "remote_conversation_id": shared, "content": {"body": reply},
+    }))
+    before = checkpoint()
+    with watcher(relay, root, lost_chat_env, log):
+        recipient(f"/v2/items/{other['item_id']}/replies", {"text": reply}, identity=creator)
         wait_for(marker.exists, 15, "accepted group Chat with dropped response")
+        lost = json.loads(marker.read_text())
+        assert (lost["kind"], lost["remote_conversation_id"], lost["accepted"], lost["duplicate"]) == (
+            "chat", shared, True, False), f"marker matched kind={lost.get('kind')}"
         query = "SELECT wakeId FROM people_events WHERE kind='chat' AND conversation=?"
         wakes = read_rows(gateway_db, query, (conversation,))
-        assert len(wakes) == 1 and wakes[0][0]
-        assert read_rows(relay_db, "SELECT count(*) FROM events") == [(1,)]
+        kinds = read_rows(gateway_db, "SELECT kind, count(*) FROM people_events "
+                          "WHERE conversation=? GROUP BY kind ORDER BY kind", (conversation,))
+        lost_rows = read_rows(gateway_db, "SELECT wakeId FROM people_events "
+                              "WHERE conversation=? AND kind='chat' AND event=?",
+                              (conversation, lost["event_id"]))
+        assert len(wakes) == 1 and wakes[0][0] and lost_rows == wakes, \
+            f"chat wakes={len(wakes)} lost_rows={len(lost_rows)} event kinds={kinds}"
+        # The relay holds at most one pending event; it must be the lost Chat, so
+        # a later event cannot substitute for it during the retry delay.
+        pending = read_rows(relay_db, "SELECT event FROM events")
+        assert len(pending) == 1, f"pending relay events={len(pending)}"
+        pending = json.loads(pending[0][0])
+        assert (pending["event"]["kind"], pending["event"]["event_id"]) == ("chat", lost["event_id"]), \
+            f"pending relay event kind={pending['event'].get('kind')}"
+        # The watcher retries after its 15 s delay; allow two retry periods.
         wait_for(lambda: read_rows(relay_db, "SELECT count(*) FROM events") == [(0,)],
                  30, "group event ACK after report")
         assert read_rows(gateway_db, query, (conversation,)) == wakes
-        assert checkpoint().get("groups") is True
+        # The retained event carries a newer group cursor; after its ACK the stored
+        # cursor has moved past the pre-reply position (later events may move it further).
+        after = checkpoint()
+        assert pending["checkpoint"] != before and after != before and after.get("groups") is True, \
+            "group cursor did not advance past the replayed event"
     print("PASS group Chat replay preserves one durable wake and group cursor")
 
     send_fault = root / "agent-fault"
