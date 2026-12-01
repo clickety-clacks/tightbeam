@@ -76,6 +76,13 @@ else
   if [[ "$phase" == verify ]]; then
     case "${5:?verified GitHub state is prerelease or latest}" in
       prerelease) [[ "$latest" == "$previous_latest" && "$latest" != "$version" ]] ;;
+      first-publication-5741)
+        [[ "$version" == 0.1.17-build.5741 && -z "$previous_latest" ]]
+        tags=$(read_tags)
+        jq -e --arg version "$version" --arg tag "$tag" '
+          . == {latest: $version, ($tag): $version}
+        ' <<< "$tags" >/dev/null
+        ;;
       latest) ;;
       *) exit 64 ;;
     esac

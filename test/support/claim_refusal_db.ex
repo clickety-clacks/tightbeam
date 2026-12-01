@@ -57,6 +57,23 @@ defmodule Tightbeam.ClaimRefusalDB do
           [[session_key]] = DB.Txn.q(txn, "SELECT sessionKey FROM turns WHERE seq=?1", [seq])
 
           case {session_key == state.session_key, state.mode} do
+            {true, mode}
+            when mode in [:captured_start, :captured_wrong_assignment, :captured_wrong_seq] ->
+              [[assignment_id]] =
+                DB.Txn.q(txn, "SELECT assignmentId FROM turns WHERE seq=?1", [seq])
+
+              Tightbeam.Ledger.admit_assignment_start_in_txn(txn, seq, fn _txn, _seq ->
+                raise Tightbeam.RowReactions.CapturedAssignmentStartInvalid,
+                  assignment_id:
+                    if(mode == :captured_wrong_assignment,
+                      do: "not-the-selected-assignment",
+                      else: assignment_id
+                    ),
+                  selected_turn_seq: if(mode == :captured_wrong_seq, do: seq + 1, else: seq),
+                  historical_source_seq: seq + 100,
+                  reason: :benign_fixture_refusal
+              end)
+
             {true, :local} ->
               raise Tightbeam.Ledger.ClaimRejected,
                 seq: seq,

@@ -346,6 +346,67 @@ defmodule Tightbeam.CliIntegrationTest do
              )
   end
 
+  for as_user <- [false, true] do
+    @custody_as_user as_user
+    test "session custody transfer retains caller with as-user=#{as_user}", ctx do
+      run = fn args -> System.cmd(ctx.binary, args, cd: ctx.workdir, stderr_to_stdout: true) end
+      assert {created, 0} = run.(["work-item-create", "--title", "custody wire"])
+      item = JSON.decode!(created)["id"]
+
+      assert {assigned, 0} =
+               run.([
+                 "assign",
+                 "--session",
+                 "cli-holder",
+                 "--subject",
+                 "existing custody",
+                 "--effect-kind",
+                 "coordination",
+                 "--work-item",
+                 item
+               ])
+
+      assignment = JSON.decode!(assigned)["id"]
+
+      args = [
+        "session-custody-transfer",
+        "--from",
+        "cli-holder",
+        "--to",
+        "cli-worker",
+        "--parent",
+        "cli-worker",
+        "--key",
+        "wire-custody"
+      ]
+
+      args = if @custody_as_user, do: args ++ ["--as-user", "flynn"], else: args
+      assert {transferred, 0} = run.(args)
+      result = JSON.decode!(transferred)
+      assert result["principal"] == "session:cli-holder"
+
+      assert_receive {:cli_call,
+                      %{verb: "session-custody-transfer", principal: {:session, "cli-holder"}}}
+
+      assert {replayed, 0} = run.(args)
+      assert JSON.decode!(replayed) == result
+
+      assert {:ok, [["cli-worker", "cli-holder", "cli-worker", "open"]]} =
+               DB.query(
+                 ctx.db,
+                 "SELECT holderKey,openedBySession,currentOpenerSessionKey,state FROM assignments WHERE id=?1",
+                 [assignment]
+               )
+
+      assert {:ok, [["session", "session:cli-holder"]]} =
+               DB.query(
+                 ctx.db,
+                 "SELECT principalKind,principalRef FROM session_reparent_events WHERE assignmentId=?1",
+                 [assignment]
+               )
+    end
+  end
+
   test "session reparent crosses the real CLI wire and preserves assignment continuity", ctx do
     run = fn args -> System.cmd(ctx.binary, args, cd: ctx.workdir, stderr_to_stdout: true) end
 

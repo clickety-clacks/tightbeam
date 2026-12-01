@@ -193,7 +193,7 @@ other_session =
     mode:
       if("inconclusive" in modes or unassigned,
         do: :inconclusive,
-        else: :local
+        else: if("captured-start" in modes, do: :captured_start, else: :local)
       )
   )
 

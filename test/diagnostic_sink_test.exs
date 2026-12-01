@@ -135,6 +135,8 @@ defmodule Tightbeam.DiagnosticSinkTest do
 
     health = Diagnostics.health()
     assert health.dropped_records == 1
+    assert health.oversize_drops == 0
+    assert health.ingress_full_drops == 1
     assert is_integer(health.last_drop_at)
     assert health.write_failures == 0
 
@@ -181,7 +183,11 @@ defmodule Tightbeam.DiagnosticSinkTest do
            ) == :dropped
 
     refute_receive {:diagnostic, %{request_id: _}}
-    assert Diagnostics.health().dropped_records == 1
+    health = Diagnostics.health()
+    assert health.dropped_records == 1
+    assert health.oversize_drops == 1
+    assert health.ingress_full_drops == 0
+    assert health.write_failures == 0
   end
 
   test "the wrap log rotates on the record bound and retains exactly four segments" do
@@ -358,6 +364,8 @@ defmodule Tightbeam.DiagnosticSinkTest do
              "writeFailures" => 0,
              "lastFailureAt" => nil,
              "droppedRecords" => 0,
+             "oversizeDrops" => 0,
+             "ingressFullDrops" => 0,
              "lastDropAt" => nil
            }
   end

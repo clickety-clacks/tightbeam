@@ -4192,7 +4192,9 @@ defmodule Tightbeam.Wakes do
   @doc false
   @spec readdress_pending_in_txn(Txn.t(), String.t(), String.t()) ::
           {:ok, wake()} | {:error, term()}
-  def readdress_pending_in_txn(%Txn{} = txn, wake_id, replacement_target)
+  def readdress_pending_in_txn(txn, wake_id, replacement_target, opts \\ [])
+
+  def readdress_pending_in_txn(%Txn{} = txn, wake_id, replacement_target, opts)
       when is_binary(wake_id) and is_binary(replacement_target) do
     case Txn.q(
            txn,
@@ -4212,8 +4214,12 @@ defmodule Tightbeam.Wakes do
                :ok <- Tightbeam.NoticeBatcher.readdress_source_in_txn(txn, wake_id) do
             Txn.q(
               txn,
-              "UPDATE wakes SET sessionKey=?2,targetGate=1 WHERE wakeId=?1 AND state='pending' AND deliveredTurnSeq IS NULL",
-              [wake_id, replacement_target]
+              "UPDATE wakes SET sessionKey=?2,targetGate=CASE WHEN ?3 THEN targetGate ELSE 1 END WHERE wakeId=?1 AND state='pending' AND deliveredTurnSeq IS NULL",
+              [
+                wake_id,
+                replacement_target,
+                if(Keyword.get(opts, :preserve_target_gate, false), do: 1, else: 0)
+              ]
             )
 
             if Txn.changes(txn) == 1 do
@@ -4247,7 +4253,7 @@ defmodule Tightbeam.Wakes do
     end
   end
 
-  def readdress_pending_in_txn(%Txn{}, _wake_id, _replacement_target),
+  def readdress_pending_in_txn(%Txn{}, _wake_id, _replacement_target, _opts),
     do: {:error, :invalid_readdress_input}
 
   @doc false
