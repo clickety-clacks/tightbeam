@@ -198,7 +198,10 @@ defmodule Tightbeam.Gateway do
 
     File.mkdir_p!(config.base_dir)
 
-    :ok = Schema.ensure_all(db)
+    :ok =
+      Schema.ensure_all(db,
+        provider_accounts_enabled: Map.get(config, :provider_accounts_enabled, false)
+      )
     _ = Tightbeam.Identity.RailScopeMigration.run!(config.base_dir, db)
     warn_missing_installed_kungfu(config.base_dir)
     load_law!(config)

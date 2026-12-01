@@ -73,6 +73,7 @@ defmodule Tightbeam.Placement do
   alias Tightbeam.{
     AdminProjection,
     Archetypes,
+    Credentials,
     DB,
     Harness,
     HarnessHealth,
@@ -1404,7 +1405,7 @@ defmodule Tightbeam.Placement do
     target = harness_target(config, host, host_config, sh)
 
     projected_home =
-      Homes.home_path(host_config.base_dir, host, module.id(), account_slot(identity_name))
+      Credentials.resolved_home(config, target, module.id(), account_slot(identity_name))
 
     with :ok <- account_login_ready(config, host, module, account_slot(identity_name)),
          {:ok, _} <- cursor_locality_before_kind(module, target, projected_home),
@@ -1417,6 +1418,7 @@ defmodule Tightbeam.Placement do
         module,
         target,
         checked_opts,
+        projected_home,
         identity_name,
         host,
         host_config,
@@ -1431,6 +1433,7 @@ defmodule Tightbeam.Placement do
          module,
          target,
          checked_opts,
+         projected_home,
          identity_name,
          host,
          host_config,
@@ -1445,7 +1448,7 @@ defmodule Tightbeam.Placement do
     lineage = "tb1-" <> Base.url_encode64(lineage_key, padding: false)
 
     deliver_opts =
-      []
+      [resolved_home: projected_home]
       |> then(&if(config[:sh], do: Keyword.put(&1, :sh, config.sh), else: &1))
       |> then(&if(config[:sh_out], do: Keyword.put(&1, :sh_out, config.sh_out), else: &1))
 
@@ -2028,8 +2031,6 @@ defmodule Tightbeam.Placement do
       raise ArgumentError, "Cursor execution identity is local-only; SSH hosts are unsupported"
     end
 
-    home = Homes.home_path(host_config.base_dir, host, harness)
-
     sh = Keyword.get(opts, :sh, &system_cmd/1)
 
     sh_out =
@@ -2070,10 +2071,18 @@ defmodule Tightbeam.Placement do
       sh_out: sh_out
     }
 
+    slot = account_slot(identity_name)
+
+    home =
+      Keyword.get_lazy(opts, :resolved_home, fn ->
+        Credentials.resolved_home(config, target, harness, slot)
+      end)
+
     result =
-      case account_slot(identity_name) do
-        "shared" -> module.reconcile_home(target, home, desired)
-        slot -> Homes.project_account(target, desired, slot)
+      if slot == "shared" and home == Homes.home_path(host_config.base_dir, host, harness) do
+        module.reconcile_home(target, home, desired)
+      else
+        Homes.project_account(target, desired, slot, home)
       end
 
     cursor_rails_sha256 =

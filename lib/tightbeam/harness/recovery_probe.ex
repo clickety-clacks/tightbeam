@@ -1,7 +1,7 @@
 defmodule Tightbeam.Harness.RecoveryProbe do
   @moduledoc false
 
-  alias Tightbeam.{Credentials, DB, ErrorDiagnostic, Homes, Placement, ProviderAccounts}
+  alias Tightbeam.{Credentials, DB, ErrorDiagnostic, Placement, ProviderAccounts}
   alias Tightbeam.Harness.{Claude, ClaudeCli, Support}
 
   @supported_harnesses ~w(claude codex)
@@ -147,6 +147,8 @@ defmodule Tightbeam.Harness.RecoveryProbe do
   end
 
   defp credential_context(config, host_config, %{"accountId" => id} = route) do
+    config = Map.put(config, :provider_accounts_enabled, true)
+
     case ProviderAccounts.get(config.db, id) do
       %{
         "host" => host,
@@ -174,9 +176,10 @@ defmodule Tightbeam.Harness.RecoveryProbe do
     end
   end
 
-  defp credential_context(_config, host_config, %{"harness" => harness, "host" => host}) do
-    with {:ok, kind} <- selected_credential_kind(harness, host) do
-      home = Homes.home_path(host_config.base_dir, host, harness_atom(harness))
+  defp credential_context(config, host_config, %{"harness" => harness, "host" => host}) do
+    with {:ok, kind} <- selected_credential_kind(harness, host),
+         {:ok, target} <- Placement.account_target(config, host) do
+      home = Credentials.resolved_home(config, target, harness_atom(harness), "shared")
       {:ok, host_config, home, kind}
     end
   end

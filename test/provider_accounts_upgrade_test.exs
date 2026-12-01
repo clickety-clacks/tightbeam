@@ -348,8 +348,10 @@ defmodule Tightbeam.ProviderAccountsUpgradeTest do
 
   test "a Claude login publishes its private home in the same account update" do
     db = start_supervised!({DB, path: ":memory:", name: :account_home_fixture})
-    assert :ok = Schema.ensure_all(db)
-    assert :ok = ProviderAccounts.ensure_home_schema(db)
+    assert :ok = Schema.ensure_all(db, provider_accounts_enabled: false)
+    assert {:ok, []} =
+             DB.query(db, "SELECT name FROM sqlite_master WHERE name='account_home_epochs'")
+    assert :ok = Schema.ensure_all(db, provider_accounts_enabled: true)
 
     {:ok, %{"id" => id, "slot" => slot}} =
       ProviderAccounts.onboarding_target(db, @host, "anthropic", "claude", "new", "Claude")

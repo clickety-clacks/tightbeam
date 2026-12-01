@@ -85,6 +85,60 @@ defmodule Tightbeam.PlacementTest do
              Credentials.account_target(config, %{account | "host" => "absent"})
   end
 
+  test "Claude projects the committed path while custody stays on the logical slot", %{
+    base_dir: base_dir,
+    db: db
+  } do
+    alias Tightbeam.ProviderAccounts
+
+    host = Placement.local_host_name()
+    config = %{base_dir: base_dir, db: db, provider_accounts_enabled: true}
+    assert :ok = ProviderAccounts.ensure_home_schema(db)
+
+    {:ok, %{"id" => id} = account} =
+      ProviderAccounts.onboarding_target(db, host, "anthropic", "claude", "new", "Second")
+
+    slot_home = Homes.home_path(base_dir, host, :claude, id)
+    home = Homes.claude_epoch_home(slot_home, "fixture")
+
+    assert {:ok, %{home: ^slot_home, slot_home: ^slot_home}} =
+             Credentials.account_target(config, account)
+
+    assert {:ok, :ok} =
+             ProviderAccounts.mark_signed_in(
+               db,
+               id,
+               %{"identityReason" => "not_exposed_by_provider"},
+               :subscription,
+               %{epoch: "fixture", path: home}
+             )
+
+    assert {:ok, %{home: ^home, slot_home: ^slot_home}} =
+             Credentials.account_target(config, account)
+
+    assert Placement.deliver_home(config, {:claude, id, host}) == home
+    assert File.read_link!(Path.join(home, "projects")) ==
+             Path.join(Homes.home_path(base_dir, host, :claude), "projects")
+  end
+
+  test "the shared Claude path resolves from legacy metadata with accounts off", %{
+    base_dir: base_dir,
+    db: db
+  } do
+    host = Placement.local_host_name()
+    config = %{base_dir: base_dir, db: db, provider_accounts_enabled: false}
+    canonical = Homes.home_path(base_dir, host, :claude)
+    home = Homes.claude_epoch_home(canonical, "fixture")
+    path = Credentials.metadata_path(base_dir, host, :anthropic, "shared")
+    File.mkdir_p!(Path.dirname(path))
+
+    assert Placement.deliver_home(config, {:claude, "shared", host}) == canonical
+
+    File.write!(path, JSON.encode!(%{"nativeHome" => %{"epoch" => "fixture", "path" => home}}))
+
+    assert Placement.deliver_home(config, {:claude, "shared", host}) == home
+  end
+
   test "harness binary probe resolves versions and classifies missing and failed executables", %{
     base_dir: base_dir
   } do

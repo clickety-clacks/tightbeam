@@ -534,9 +534,20 @@ defmodule Tightbeam.AccountSelectionTest do
     {:ok, %{"id" => id, "slot" => slot}} =
       ProviderAccounts.onboarding_target(db, host, "anthropic", "claude", "new", "Probe")
 
-    {:ok, :ok} = ProviderAccounts.mark_signed_in(db, id, %{"identityReason" => "not_checked"})
-    home = Homes.home_path(base, host, :claude, slot)
-    lock = Homes.account_writer_lock(home)
+    assert :ok = ProviderAccounts.ensure_home_schema(db)
+    slot_home = Homes.home_path(base, host, :claude, slot)
+    home = Homes.claude_epoch_home(slot_home, "probe-fixture")
+
+    assert {:ok, :ok} =
+             ProviderAccounts.mark_signed_in(
+               db,
+               id,
+               %{"identityReason" => "not_checked"},
+               :subscription,
+               %{epoch: "probe-fixture", path: home}
+             )
+
+    lock = Homes.account_writer_lock(slot_home)
     bin = Path.join(base, "bin")
     binary = Path.join(bin, "fixture-claude")
     File.mkdir_p!(bin)
