@@ -678,6 +678,10 @@ defmodule Tightbeam.ProviderAccounts do
 
   defp publish_claude_home_in_txn(_txn, _id, nil), do: :ok
 
+  defp publish_claude_home_in_txn(txn, id, :canonical) do
+    Txn.q(txn, "DELETE FROM account_home_epochs WHERE accountId = ?1", [id])
+  end
+
   defp publish_claude_home_in_txn(txn, id, %{epoch: epoch, path: path}) do
     Txn.q(
       txn,

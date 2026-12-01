@@ -297,10 +297,16 @@ defmodule Tightbeam.AccountWriter do
   end
 
   # Call only after the owning host proves that the writer is finished or never started.
-  def settle(db, adapter_key, lease) do
+  def settle(db, adapter_key, lease, on_settle \\ fn _txn -> :ok end) do
     DB.transaction(db, fn txn ->
       delete_lease_in_txn(txn, adapter_key, lease)
-      Txn.changes(txn) == 1
+
+      if Txn.changes(txn) == 1 do
+        :ok = on_settle.(txn)
+        true
+      else
+        false
+      end
     end)
   end
 

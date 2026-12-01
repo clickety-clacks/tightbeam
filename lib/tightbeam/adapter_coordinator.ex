@@ -236,6 +236,13 @@ defmodule Tightbeam.AdapterCoordinator do
     :exit, reason -> {:error, {:coordinator_unavailable, reason}}
   end
 
+  @doc false
+  def commit_credential_home(server, key, commit) when is_function(commit, 0) do
+    GenServer.call(server, {:commit_credential_home, key, commit}, :infinity)
+  catch
+    :exit, reason -> {:error, {:coordinator_unavailable, reason}}
+  end
+
   @doc """
   Request planned teardown without synchronously entering the coordinator.
 
@@ -535,6 +542,13 @@ defmodule Tightbeam.AdapterCoordinator do
       end)
 
     {:reply, result, state}
+  end
+
+  def handle_call({:commit_credential_home, key, commit}, _from, state) do
+    {result, state} = do_close_adapter(key, state, :credential_replacement)
+
+    # Hold coordinator custody until the credential owner publishes the path.
+    {:reply, if(result == :ok, do: commit.(), else: result), state}
   end
 
   def handle_call({:close_adapter, key}, _from, state) do

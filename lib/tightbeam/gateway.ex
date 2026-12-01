@@ -479,7 +479,7 @@ defmodule Tightbeam.Gateway do
     opts =
       [
         name: Tightbeam.Credentials.server(machine),
-        provider_accounts_db: db,
+        provider_accounts_db: if(Map.get(config, :provider_accounts_enabled, false), do: db),
         account_writer_config:
           if(Map.get(config, :provider_accounts_enabled, false), do: Map.put(config, :db, db)),
         provider_accounts_registration:
@@ -491,6 +491,9 @@ defmodule Tightbeam.Gateway do
         ssh: host.ssh,
         gate: fn _provider -> :ok end,
         stop: fn provider -> stop_provider_runtime(provider, machine) end,
+        commit_shared_claude_home: fn key, commit ->
+          AdapterCoordinator.commit_credential_home(AdapterCoordinator, key, commit)
+        end,
         park_edge: Tightbeam.CommandEdge.request_to(Tightbeam.AdapterCoordinator),
         start: fn provider, kind -> start_provider_runtime(provider, kind, machine) end,
         resume: fn _provider -> :ok end,
@@ -7688,12 +7691,22 @@ defmodule Tightbeam.Gateway do
     with true <- Map.get(config, :provider_accounts_enabled, false),
          provider when provider in ["openai", "anthropic"] <- params[:provider],
          {:ok, :subscription} <- provider_onboarding_kind(provider, params[:kind]),
-         {:ok, :interactive} <- onboarding_source(provider, params[:phase], params[:source]),
+         {:ok, source} <-
+           onboarding_source(provider, params[:phase], :subscription, params[:source]),
+         true <- source in [:interactive, :native_cli],
          true <- Map.has_key?(Placement.hosts(config.base_dir, db), machine) do
       phase = params[:phase]
       server = Tightbeam.Credentials.server(machine)
 
-      account_onboard_phase(config, db, server, machine, provider, phase, params)
+      account_onboard_phase(
+        config,
+        db,
+        server,
+        machine,
+        provider,
+        phase,
+        Map.put(params, :onboarding_mode, onboarding_mode(source))
+      )
       |> with_owner_user_id(phase, db, call)
     else
       _ ->
@@ -7710,7 +7723,7 @@ defmodule Tightbeam.Gateway do
 
     with true <- Map.has_key?(Placement.hosts(config.base_dir, gateway_db(config)), machine),
          {:ok, kind} <- provider_onboarding_kind(provider, params[:kind]),
-         {:ok, source} <- onboarding_source(provider, phase, params[:source]) do
+         {:ok, source} <- onboarding_source(provider, phase, kind, params[:source]) do
       config
       |> onboard_phase(
         provider_atom(provider),
@@ -7781,7 +7794,12 @@ defmodule Tightbeam.Gateway do
              params[:label]
            ),
          {:ok, path, lease_id} <-
-           Tightbeam.Credentials.begin_account_onboard(provider_atom, account, server) do
+           Tightbeam.Credentials.begin_account_onboard(
+             provider_atom,
+             account,
+             server,
+             params.onboarding_mode
+           ) do
       %{
         provider: provider_atom,
         kind: "subscription",
@@ -7809,10 +7827,17 @@ defmodule Tightbeam.Gateway do
               id,
               lease_id,
               config,
-              server
+              server,
+              params.onboarding_mode
             )
           else
-            Tightbeam.Credentials.cancel_account_onboard(provider_atom, id, lease_id, server)
+            Tightbeam.Credentials.cancel_account_onboard(
+              provider_atom,
+              id,
+              lease_id,
+              server,
+              params.onboarding_mode
+            )
           end
 
         _ ->
@@ -7898,9 +7923,17 @@ defmodule Tightbeam.Gateway do
          kind,
          _lease_id,
          _reason,
-         :interactive
-       ) do
-    case Tightbeam.Credentials.begin_onboard(provider, Tightbeam.Credentials.server(machine)) do
+         source
+       )
+       when source in [:interactive, :native_cli] do
+    server = Tightbeam.Credentials.server(machine)
+
+    result =
+      if source == :native_cli,
+        do: Tightbeam.Credentials.begin_native_claude_onboard(server),
+        else: Tightbeam.Credentials.begin_onboard(provider, server)
+
+    case result do
       {:ok, path, lease_id} ->
         # The lease TTL rides the reply so the CLI's ceremony watchdog and the
         # server's lease are one fact with one home. A matching constant in the
@@ -7956,21 +7989,23 @@ defmodule Tightbeam.Gateway do
   end
 
   defp onboard_phase(
-         _config,
+         config,
          provider,
          "finish",
          machine,
          kind,
          lease_id,
          _reason,
-         _source
+         source
        ) do
-    case Tightbeam.Credentials.finish_onboard(
-           provider,
-           kind,
-           lease_id,
-           Tightbeam.Credentials.server(machine)
-         ) do
+    server = Tightbeam.Credentials.server(machine)
+
+    result =
+      if source == :native_cli,
+        do: Tightbeam.Credentials.finish_native_claude_onboard(config, lease_id, server),
+        else: Tightbeam.Credentials.finish_onboard(provider, kind, lease_id, server)
+
+    case result do
       :ok ->
         # The result the CLI prints. It names the kind that was banked, so a
         # successful ceremony says which of the two it installed rather than
@@ -7999,7 +8034,7 @@ defmodule Tightbeam.Gateway do
          _kind,
          lease_id,
          reason,
-         _source
+         source
        ) do
     # The store records only the classified failure it acts on; the caller's
     # own reason is kept here instead of vanishing at the classification.
@@ -8013,7 +8048,8 @@ defmodule Tightbeam.Gateway do
            provider,
            lease_id,
            onboarding_failure(reason),
-           Tightbeam.Credentials.server(machine)
+           Tightbeam.Credentials.server(machine),
+           onboarding_mode(source)
          ) do
       :ok ->
         %{provider: provider, status: "canceled"}
@@ -8116,15 +8152,22 @@ defmodule Tightbeam.Gateway do
   defp provider_onboarding_kind("local-openai", _kind), do: {:ok, :api_key}
   defp provider_onboarding_kind(_provider, kind), do: onboarding_kind(kind)
 
-  defp onboarding_source(_provider, _phase, nil), do: {:ok, :interactive}
+  defp onboarding_mode(:native_cli), do: :native_cli
+  defp onboarding_mode(_), do: :staged_file
 
-  defp onboarding_source("opencode-go", "begin", "daemonCredential"),
+  defp onboarding_source(_provider, _phase, _kind, nil), do: {:ok, :interactive}
+
+  defp onboarding_source("anthropic", phase, :subscription, "nativeCli")
+       when phase in ["begin", "finish", "cancel"],
+       do: {:ok, :native_cli}
+
+  defp onboarding_source("opencode-go", "begin", _kind, "daemonCredential"),
     do: {:ok, :daemon_credential}
 
-  defp onboarding_source(_provider, _phase, "daemonCredential"),
+  defp onboarding_source(_provider, _phase, _kind, "daemonCredential"),
     do: {:error, :daemon_credential_source_unsupported}
 
-  defp onboarding_source(_provider, _phase, _source),
+  defp onboarding_source(_provider, _phase, _kind, _source),
     do: {:error, :unknown_credential_source}
 
   defp onboarding_caller(_db, %{principal: {:user, owner}})

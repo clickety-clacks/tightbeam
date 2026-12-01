@@ -102,10 +102,132 @@ defmodule Tightbeam.CredentialsTest do
     assert {:error, :native_login_finish_required} =
              Credentials.finish_onboard(:anthropic, :subscription, lease, server)
 
-    assert :ok = Credentials.cancel_onboard(:anthropic, lease, server)
+    assert :ok = Credentials.cancel_onboard(:anthropic, lease, nil, server, :native_cli)
     refute File.exists?(path)
     assert File.read!(old_path) == "prior synthetic login"
     assert File.dir?(Path.join(canonical, "projects"))
+  end
+
+  test "a native shared login commits without a file and a failed re-sign keeps its home",
+       %{base: base} do
+    alias Tightbeam.Homes
+    host = "fixture-host"
+    status = start_supervised!({Agent, fn -> {"", 1} end})
+
+    server =
+      start_supervised!(
+        {Credentials,
+         name: :native_claude_finish_fixture,
+         machine: host,
+         base_dir: base,
+         sh: fn argv ->
+           assert Enum.any?(argv, &String.contains?(&1, "'auth' 'status' '--json'"))
+           Agent.get(status, & &1)
+         end}
+      )
+
+    canonical = Homes.home_path(base, host, :claude)
+    metadata = Credentials.metadata_path(base, host, :anthropic, "shared")
+
+    assert {:ok, first, lease} = Credentials.begin_native_claude_onboard(server)
+    assert {:error, :native_claude_login_not_ready} =
+             Credentials.finish_native_claude_onboard(%{}, lease, server)
+
+    refute File.exists?(metadata)
+
+    ready = fn path ->
+      {JSON.encode!(%{
+         "loggedIn" => true,
+         "authMethod" => "claude.ai",
+         "apiProvider" => "firstParty",
+         "configDirectory" => path
+       }), 0}
+    end
+
+    Agent.update(status, fn _ -> ready.(first) end)
+    assert :ok = Credentials.finish_native_claude_onboard(%{}, lease, server)
+    assert File.dir?(first)
+    refute File.exists?(Path.join(first, ".credentials.json"))
+    assert Credentials.kind(:anthropic, server) == :subscription
+    assert Credentials.status(:anthropic, server) == :onboarded
+
+    committed = File.read!(metadata)
+    assert %{"nativeHome" => %{"epoch" => ^lease, "path" => ^first}} = JSON.decode!(committed)
+
+    assert {:ok, second, second_lease} = Credentials.begin_native_claude_onboard(server)
+    assert second != first
+    assert Homes.claude_epoch_home(canonical, second_lease) == second
+
+    assert {:error, :native_claude_login_not_ready} =
+             Credentials.finish_native_claude_onboard(%{}, second_lease, server)
+
+    assert {:error, :onboarding_lease_superseded} =
+             Credentials.cancel_onboard(:anthropic, second_lease, server)
+
+    assert :ok =
+             Credentials.cancel_onboard(:anthropic, second_lease, nil, server, :native_cli)
+
+    assert File.read!(metadata) == committed
+    assert File.dir?(first)
+    refute File.exists?(second)
+  end
+
+  test "native managed finish publishes the leased path without moving it", %{base: base} do
+    alias Tightbeam.{DB, Placement, ProviderAccounts, Schema}
+
+    db = start_supervised!({DB, path: ":memory:", name: :native_claude_account_db})
+    :ok = Schema.ensure_all(db, provider_accounts_enabled: true)
+    host = Placement.local_host_name()
+    config = %{db: db, base_dir: base, provider_accounts_enabled: true}
+    status = start_supervised!({Agent, fn -> nil end})
+
+    server =
+      start_supervised!(
+        {Credentials,
+         name: :native_claude_account_fixture,
+         machine: host,
+         base_dir: base,
+         provider_accounts_db: db,
+         sh: fn _argv -> Agent.get(status, & &1) end}
+      )
+
+    {:ok, %{"id" => id, "slot" => slot} = account} =
+      ProviderAccounts.onboarding_target(db, host, "anthropic", "claude", "new", "Native")
+
+    assert {:ok, home, lease} =
+             Credentials.begin_account_onboard(:anthropic, account, server, :native_cli)
+
+    assert ProviderAccounts.committed_claude_home(db, host, slot) == nil
+
+    Agent.update(status, fn _ ->
+      {JSON.encode!(%{
+         "loggedIn" => true,
+         "authMethod" => "claude.ai",
+         "apiProvider" => "firstParty",
+         "configDirectory" => home,
+         "email" => nil,
+         "orgId" => nil
+       }), 0}
+    end)
+
+    assert {:error, :onboarding_lease_superseded} =
+             Credentials.finish_account_onboard(:anthropic, id, lease, config, server)
+
+    assert {:ok, %{identity_unverified: true}} =
+             Credentials.finish_account_onboard(
+               :anthropic,
+               id,
+               lease,
+               config,
+               server,
+               :native_cli
+             )
+
+    assert ProviderAccounts.committed_claude_home(db, host, slot) == %{epoch: lease, path: home}
+    assert %{"loginState" => "signed_in"} = ProviderAccounts.get(db, id)
+    assert File.dir?(home)
+    refute File.exists?(Path.join(home, ".credentials.json"))
+    assert {:ok, [[0]]} = DB.query(db, "SELECT COUNT(*) FROM account_writer_leases")
   end
 
   test "account staging is bound to its selected slot and cannot consume a legacy lease", %{
