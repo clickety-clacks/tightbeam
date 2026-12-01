@@ -135,7 +135,7 @@ if config_env() != :test do
 
   case System.get_env("TIGHTBEAM_HOLDER_PROD_REPORT_ONLY") do
     nil -> :ok
-    "false" -> config :tightbeam, :holder_prod_report_only, false
+    "false" -> :ok
     "true" -> config :tightbeam, :holder_prod_report_only, true
     _ -> raise ArgumentError, "TIGHTBEAM_HOLDER_PROD_REPORT_ONLY must be true or false"
   end

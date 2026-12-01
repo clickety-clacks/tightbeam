@@ -172,8 +172,8 @@ for name <- [
     ],
     do: :sys.get_state(name)
 
-# Holder prod discovery is armed on its own scheduler.
-true = is_reference(:sys.get_state(Tightbeam.HolderProd.Scheduler).timer)
+# The dedicated holder prod scheduler is idle until an operator opts in.
+%{timer: nil} = :sys.get_state(Tightbeam.HolderProd.Scheduler)
 
 runtime = Process.whereis(Tightbeam.RuntimeSupervisor)
 

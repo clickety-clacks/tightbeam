@@ -5,7 +5,7 @@ defmodule Tightbeam.HolderProdConfig do
 
   @settings %{
     "holder-prod-hourly-cap" => {:holder_prod_hourly_cap, 16},
-    "holder-prod-mode" => {:holder_prod_mode, "sending"},
+    "holder-prod-mode" => {:holder_prod_mode, "off"},
     "holder-prod-quiet-minutes" => {:holder_prod_quiet_minutes, 30}
   }
   @modes ~w(sending report-only off)
@@ -86,8 +86,7 @@ defmodule Tightbeam.HolderProdConfig do
   defp legacy_mode(default) do
     case Application.fetch_env(:tightbeam, :holder_prod_report_only) do
       {:ok, true} -> {"report-only", "environment"}
-      {:ok, false} -> {"sending", "environment"}
-      :error -> {default, "default"}
+      _ -> {default, "default"}
     end
   end
 end

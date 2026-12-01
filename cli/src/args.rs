@@ -1516,8 +1516,9 @@ COMMANDS:
       Report-only records what would be sent. Off stops holder prods.
       Stored values override boot defaults from TIGHTBEAM_HOLDER_PROD_HOURLY_CAP,
       TIGHTBEAM_HOLDER_PROD_MODE, and TIGHTBEAM_HOLDER_PROD_QUIET_MINUTES.
-      MODE takes precedence over the legacy TIGHTBEAM_HOLDER_PROD_REPORT_ONLY.
-      Built-in defaults are 16 per hour, sending, and 30 minutes.
+      With MODE unset, legacy TIGHTBEAM_HOLDER_PROD_REPORT_ONLY=true selects
+      report-only. The built-in defaults are 16 per hour, off, and 30 minutes.
+      To enable sending without a restart, set holder-prod-mode to sending.
   holder-prod-report [--since <epochMs>] [--until <epochMs>]
       Admin read. Report delivered prods, the next recorded holder action,
       repeats, holder activity at delivery, and per-scan reader/writer timings.

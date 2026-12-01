@@ -167,10 +167,12 @@ defmodule Tightbeam.HolderProdTest do
     end
   end
 
-  setup do
+  setup context do
     db = start_supervised!({DB, path: ":memory:", name: nil})
     :ok = ensure_all_schemas(db)
-    :ok = Org.put_setting(db, "holder-prod-mode", "sending")
+    unless context[:use_builtin_mode] do
+      :ok = Org.put_setting(db, "holder-prod-mode", "sending")
+    end
     sql!(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('fixture-owner',1,1)")
 
     for key <- ["holder", "other", "successor"] do
@@ -395,8 +397,8 @@ defmodule Tightbeam.HolderProdTest do
              HolderProd.evidence(ctx.db, @assignment, "holder")
   end
 
-  test "the running scheduler applies changes to mode, quiet interval, and cap", ctx do
-    :ok = Org.put_setting(ctx.db, "holder-prod-mode", "off")
+  @tag use_builtin_mode: true
+  test "the running scheduler starts off and applies live mode, quiet interval, and cap", ctx do
     :ok = Org.put_setting(ctx.db, "holder-prod-quiet-minutes", "60")
     :ok = Org.put_setting(ctx.db, "holder-prod-hourly-cap", "1")
 
@@ -411,6 +413,7 @@ defmodule Tightbeam.HolderProdTest do
 
     pid = start_supervised!({HolderProd.Scheduler, db: ctx.db})
     assert %{timer: nil} = :sys.get_state(pid)
+    assert {:ok, {"off", 0}} = HolderProd.sweep(ctx.db, ctx.opened + @quiet)
 
     config = Gateway.handlers(%{db: ctx.db})["config"]
 

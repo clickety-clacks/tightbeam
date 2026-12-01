@@ -6653,6 +6653,7 @@ defmodule Tightbeam.GatewayTest do
     on_exit(fn ->
       Application.delete_env(:tightbeam, :holder_prod_hourly_cap)
       Application.delete_env(:tightbeam, :holder_prod_report_only)
+      Application.delete_env(:tightbeam, :holder_prod_mode)
     end)
 
     base_dir = role_test_base("holder-prod-config")
@@ -6661,10 +6662,21 @@ defmodule Tightbeam.GatewayTest do
 
     run = fn params -> config.(%{origin: "user:flynn", params: params}) end
 
-    assert %{value: "sending", source: "default"} =
+    assert %{value: "off", source: "default"} =
+             run.(%{action: "get", setting: "holder-prod-mode"})
+
+    Application.put_env(:tightbeam, :holder_prod_report_only, false)
+
+    assert %{value: "off", source: "default"} =
              run.(%{action: "get", setting: "holder-prod-mode"})
 
     Application.put_env(:tightbeam, :holder_prod_report_only, true)
+    Application.put_env(:tightbeam, :holder_prod_mode, "sending")
+
+    assert %{value: "sending", source: "environment"} =
+             run.(%{action: "get", setting: "holder-prod-mode"})
+
+    Application.delete_env(:tightbeam, :holder_prod_mode)
 
     for {key, boot_value, source, new_value} <- [
           {"holder-prod-hourly-cap", 24, "environment", 8},
