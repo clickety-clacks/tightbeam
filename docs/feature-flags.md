@@ -1,31 +1,32 @@
 # Feature-flag register
 
-A feature stays behind a flag even when the flag defaults to on. The feature
-is released when a published version removes its temporary flag and obsolete
-off-path. Replace planned release descriptions with exact tags as they are
-published. Removal owners carry the change after the default-on soak succeeds.
+A flagged feature can be enabled on a designated installation for testing.
+Shipping builds keep their opt-in gate during testing and soak. A feature is
+released when the temporary flag and its obsolete off-path are removed after
+a successful soak or explicit release approval from the product owner.
 
 ## Requested features behind a flag
 
-| Flag | Behavior and default | Default-on release | Flag removal release | Removal owner |
-| --- | --- | --- | --- | --- |
-| `harness_switch_context_enabled` | Carries bounded working context across harness switches. On. | v0.1.17+5741 | First release after real-provider soak confirms context carryover and destination fit. | Harness-switch delivery owner |
-| `subtree_rules` / `TIGHTBEAM_SUBTREE_RULES` | Enables role-scoped rules, facts, reminders and saved rule commands. Off. | Release completing saved rule commands and upgrade acceptance. | First release after successful subtree-rule soak. | Rules engine delivery owner |
-| `provider_accounts_enabled` | Enables provider-account schema and shared-login backfill. Off. | Release completing the account lifecycle, switching, capacity access and upgrade acceptance. | First release after successful account and capacity soak. Keep the account-switching product setting. | Provider accounts and capacity delivery owner |
-| `TIGHTBEAM_PEOPLE_MESSAGING` | Enables neutral messaging, storage and conversation routing. Off. | Release completing named and group workflow acceptance. | First release after successful default-on messaging soak. Keep explicit relay authorization. | Cross-system messaging delivery owner |
-| `harklight_pending_open_enabled` / `TIGHTBEAM_HARKLIGHT_PENDING_OPEN_ENABLED` | Enables pending reads for first opens and expired checkpoints. On with this change. Set the environment switch to `false` to disable it. | Next release containing this change, after v0.1.17+5741. | First release after successful soak on the real Agent and Server pair. | Harklight gateway integration owner |
-| `TIGHTBEAM_FIRST_RUN_ONBOARDING` | Enables the one-time Chat welcome during setup. Off. | Release with approved welcome wording and first-run acceptance on supported installers. | First release after successful default-on installer soak. | Installer onboarding delivery owner |
-| `holder_prod` | Legacy startup gate for sending prods on stalled work. Off before the scheduler change. | Pending the release containing the live-configurable scheduler change. | Same release replaces the hard-coded gate with persisted operator settings. The owner verifies that transition during soak and the initial observation period. | HolderProd delivery owner |
-| `TIGHTBEAM_HARKLIGHT_ITEM_ID_MATCHING` and `TIGHTBEAM_HARKLIGHT_ITEM_ID_CAPTURE` | Temporary migration switches for opaque routing IDs. Both off. Capture is markless and runs while the Server supplies the migration field. | Per-install cutover. Run capture while the field is available. Switch to matching after the capture log reports zero remaining. No fleet-wide default-on tag is planned. | First release after supported installs complete capture and the soak confirms opaque-ID routing without legacy selectors. Coordinate capture removal with removal of the Server field. | Harklight gateway integration and Server release owners |
+| Flag | Owner | Testable state and setting | Removal condition |
+| --- | --- | --- | --- |
+| `harness_switch_context_enabled` | Harness-switch delivery owner | Testable on v0.1.17+5741. Packaged application setting `config :tightbeam, :harness_switch_context_enabled, true` is already effective by default. | Real-provider soak confirms context carryover and destination fit, or explicit release approval. |
+| `subtree_rules` | Rules engine delivery owner | Scope, facts and reminders are testable on v0.1.17+5741 with gateway environment `TIGHTBEAM_SUBTREE_RULES=true`. The complete feature awaits saved rule commands. | Complete feature passes soak, or explicit release approval. |
+| `provider_accounts_enabled` | Provider accounts and capacity delivery owner | Account schema and shared-login backfill are testable on v0.1.17+5741 in an isolated checkout with `config :tightbeam, :provider_accounts_enabled, true`. The complete account-switching and capacity workflows are pending. | Complete account and capacity workflows pass soak, or explicit release approval. Keep the account-switching product setting. |
+| `TIGHTBEAM_PEOPLE_MESSAGING` | Cross-system messaging delivery owner | Neutral queue is testable on v0.1.17+5741 with gateway environment `TIGHTBEAM_PEOPLE_MESSAGING=true`. End-to-end tests also require an authorized relay. The standard relay-free archive does not supply it. Group rollout acceptance is pending. | Named and group workflows pass soak, or explicit release approval. Keep relay authorization. |
+| `harklight_pending_open_enabled` | Harklight gateway integration owner | Testable on v0.1.17+5741 with gateway environment `TIGHTBEAM_HARKLIGHT_PENDING_OPEN_ENABLED=true` and a compatible Agent/Server pair. The pre-0.2 first-open hold still applies. | Pending opens pass soak on the real Agent and Server pair, or explicit release approval. |
+| `TIGHTBEAM_FIRST_RUN_ONBOARDING` | Installer onboarding delivery owner | Testable on a fresh isolated installation using v0.1.17+5741 with `TIGHTBEAM_FIRST_RUN_ONBOARDING=true` in the installer environment. Welcome wording approval and supported-installer acceptance are pending. | Approved welcome and setup flow pass soak, or explicit release approval. |
+| `holder_prod` | HolderProd delivery owner | The new scheduler is testable once a release contains PR #1021. In that build an admin can run `tightbeam config set holder-prod-mode sending`. The v0.1.17+5741 production scheduler gate is hard-coded off. | PR #1021 replaces the hard-coded gate with persisted product settings. Verify the transition during soak and the initial observation period. |
+| `TIGHTBEAM_HARKLIGHT_ITEM_ID_CAPTURE` | Harklight gateway integration and Server release owners | Testable on v0.1.17+5741 with gateway environment `TIGHTBEAM_HARKLIGHT_ITEM_ID_CAPTURE=true` while the Server still exposes the migration field. Run capture with matching off. | Supported installs complete capture, and the transition passes soak or receives explicit release approval. Coordinate removal with retirement of the Server field. |
+| `TIGHTBEAM_HARKLIGHT_ITEM_ID_MATCHING` | Harklight gateway integration owner | Testable on v0.1.17+5741 with gateway environment `TIGHTBEAM_HARKLIGHT_ITEM_ID_MATCHING=true` after capture reports zero remaining. Turn capture off before matching. | Opaque-ID-only routing passes soak after supported installs complete capture, or explicit release approval. |
 
 ## Internal rollout and safety switches
 
-| Switch | Default | Purpose |
-| --- | --- | --- |
-| `TIGHTBEAM_PI_TYPED_TURN_FAILURES` | Off. Set to `1` to opt in. | Lets the gateway report typed failures from the pinned Pi adapter without replaying failed turns. |
-| `harklight_grouped_outage_notices_enabled` / `TIGHTBEAM_HARKLIGHT_GROUPED_OUTAGE_NOTICES_ENABLED` | Off | Stages notification grouping and durable recovery storage. |
-| `TIGHTBEAM_DIAGNOSTIC_EXPIRY` | Off | Allows explicitly approved testing of 30-day diagnostic expiry in paced batches. |
-| `rail_sweep_cleanup` | Off | Holds back one-time historical sweep cleanup until it can run within a bounded writer budget and resume. |
+| Switch | Owner | Testable state and setting | Removal condition |
+| --- | --- | --- | --- |
+| `TIGHTBEAM_PI_TYPED_TURN_FAILURES` | Gateway Runtime | Testable on v0.1.17+5741 with gateway environment `TIGHTBEAM_PI_TYPED_TURN_FAILURES=1`. Enables typed failures without replay. | Soak verifies failure reporting and recovered retries, upstream supplies equivalent behavior, or explicit release approval. |
+| `harklight_grouped_outage_notices_enabled` | Harklight gateway integration owner | Testable on v0.1.17+5741 with gateway environment `TIGHTBEAM_HARKLIGHT_GROUPED_OUTAGE_NOTICES_ENABLED=true`. Stages notification grouping and durable recovery storage. | Grouped outage handling passes soak on the real pair, or explicit release approval. |
+| `TIGHTBEAM_DIAGNOSTIC_EXPIRY` | Retention owner | Testable on v0.1.17+5741 only in isolated data under the current approval, with gateway environment `TIGHTBEAM_DIAGNOSTIC_EXPIRY=true`. Deletes eligible 30-day diagnostics. | Production expiry policy is approved and soak verifies the writer budget, or explicit release approval. |
+| `rail_sweep_cleanup` | Retention owner | Not ready for rollout testing. v0.1.17+5741 contains an isolated-test path using `config :tightbeam, :rail_sweep_cleanup, true`. A bounded, resumable cleanup is pending. | Accepted cleanup passes soak, or explicit release approval. |
 
 ## Product settings
 

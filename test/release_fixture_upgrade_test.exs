@@ -4,13 +4,12 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
   @fixtures Path.join(__DIR__, "fixtures/releases")
   @boot "release_upgrade_boot.exs"
   @predecessor "0.1.17+5505.sql"
-  @latest_release "0.1.17+5741.sql"
   # Add a filename here when direct skip-release upgrades are supported.
   @direct_upgrades []
   @preserved_tables ~w(sessions assignments attests artifacts wakes decision_requests work_items)
 
   @tag timeout: 120_000
-  test "default boot preserves predecessor records and creates pending-open storage" do
+  test "default boot preserves the predecessor without creating optional storage" do
     {runtime, db} = restore(@predecessor)
     original = preserved_rows(db)
 
@@ -22,7 +21,7 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
   end
 
   @tag timeout: 120_000
-  test "fresh default boot creates pending-open storage" do
+  test "fresh default boot leaves optional storage absent" do
     runtime = fixture_runtime()
     db = Path.join(runtime.base, "state.db")
     refute File.exists?(db)
@@ -33,47 +32,14 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
     assert_default_schema(db)
   end
 
-  @tag timeout: 120_000
-  test "the current release upgrades with the pending-open default or explicit opt-out" do
-    for enabled? <- [true, false] do
-      {runtime, db} = restore(@latest_release)
-      original = preserved_rows(db)
-      assert_pending_open_schema(db, false)
-
-      runtime = if enabled?, do: runtime, else: disable_pending_open(runtime)
-      {status, ready?, output} = await_exit(boot(runtime, db, false, false))
-      assert {status, ready?} == {0, true}, "upgrade did not complete:\n#{output}"
-      assert intact?(db)
-      assert preserved_rows(db) == original
-      assert_pending_open_schema(db, enabled?)
-    end
-  end
-
-  defp disable_pending_open(runtime) do
-    key = "TIGHTBEAM_HARKLIGHT_PENDING_OPEN_ENABLED"
-    env = List.keystore(runtime.env, key, 0, {key, "false"})
-    %{runtime | env: env}
-  end
-
-  defp assert_pending_open_schema(db, enabled?) do
-    expected = if enabled?, do: "harklight_pending_opens\n", else: ""
-
-    assert sqlite(db, """
-           SELECT name FROM sqlite_schema
-           WHERE name = 'harklight_pending_opens';
-           """) == expected
-  end
-
   defp assert_default_schema(db) do
-    assert_pending_open_schema(db, true)
-
     assert sqlite(db, """
            SELECT name FROM sqlite_schema
            WHERE name IN (
              'account_writer_leases', 'provider_accounts', 'provider_account_schema_stamp',
              'account_serving', 'account_limits', 'capacity_windows',
              'execution_map_turn_versions', 'execution_map_turn_version_activation',
-             'execution_map_revisions', 'harklight_item_ids',
+             'execution_map_revisions', 'harklight_pending_opens', 'harklight_item_ids',
              'harklight_outage_recoveries', 'people_conversations'
            )
               OR name GLOB 'execution_map_revision_*'

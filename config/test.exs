@@ -20,7 +20,6 @@ config :tightbeam,
        Path.join(suite_tmp, "app")
 
 config :tightbeam, :autostart, false
-config :tightbeam, :harklight_pending_open_enabled, false
 config :tightbeam, :coordinator_hold_decisions_enabled, false
 config :tightbeam, :local_host_name, "testhost"
 config :tightbeam, :fixture_harness, true
