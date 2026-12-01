@@ -229,19 +229,36 @@ defmodule Tightbeam.Homes do
   @doc false
   def account_writer_lock(home), do: Path.join([home, ".tightbeam", "account-writer.lock"])
 
+  @doc false
+  def claude_epoch_root(slot_home), do: Path.join([slot_home, ".tightbeam", "login-homes"])
+
+  @doc false
+  def claude_epoch_home(slot_home, epoch),
+    do: Path.expand(Path.join(claude_epoch_root(slot_home), epoch))
+
   @doc "Project an account home and link its conversation directory to the shared home."
   def project_account(target, desired, slot) do
+    home = home_path(target.host_config.base_dir, desired.machine, desired.harness, slot)
+    project_account(target, desired, slot, home)
+  end
+
+  @doc false
+  def project_account(target, desired, slot, home) do
     harness = Harness.module!(desired.harness)
-    base_dir = target.host_config.base_dir
-    home = home_path(base_dir, desired.machine, desired.harness, slot)
-    shared_home = home_path(base_dir, desired.machine, desired.harness)
+    link_account_conversations(target, desired.machine, harness, home)
+    harness.reconcile_home(target, home, Map.put(desired, :slot, slot))
+  end
+
+  @doc false
+  def link_account_conversations(target, machine, harness, home) do
+    shared_home = home_path(target.host_config.base_dir, machine, harness.id())
 
     if home != shared_home do
       directory = harness.conversation_directory()
       link_conversations(target, home, directory, Path.join(shared_home, directory))
     end
 
-    harness.reconcile_home(target, home, Map.put(desired, :slot, slot))
+    :ok
   end
 
   defp link_conversations(target, home, directory, shared) do

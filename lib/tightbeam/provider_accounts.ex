@@ -160,6 +160,34 @@ defmodule Tightbeam.ProviderAccounts do
     one(rows, &account_row/1)
   end
 
+  @doc false
+  def ensure_home_schema(db) do
+    DB.execute(db, """
+    CREATE TABLE IF NOT EXISTS account_home_epochs (
+      accountId TEXT PRIMARY KEY NOT NULL REFERENCES provider_accounts (id) ON DELETE CASCADE,
+      epoch TEXT NOT NULL,
+      path TEXT NOT NULL
+    )
+    """)
+  end
+
+  @doc false
+  def committed_claude_home(db, host, slot) do
+    {:ok, rows} =
+      DB.query(
+        db,
+        """
+        SELECT home.epoch, home.path FROM account_home_epochs AS home
+        JOIN provider_accounts AS account ON account.id = home.accountId
+        WHERE account.host = ?1 AND account.harness = 'claude' AND account.slot = ?2
+          AND account.loginState != 'removed'
+        """,
+        [host, slot]
+      )
+
+    one(rows, fn [epoch, path] -> %{epoch: epoch, path: path} end)
+  end
+
   @doc "Read the serving account and selection revision for a harness on a host."
   def serving(db \\ DB, harness, host) do
     {:ok, rows} =

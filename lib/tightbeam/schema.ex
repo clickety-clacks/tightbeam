@@ -2185,6 +2185,7 @@ defmodule Tightbeam.Schema do
     if provider_accounts_enabled do
       :ok = Tightbeam.ProviderAccounts.ensure_schema(db)
       :ok = Tightbeam.AccountWriter.ensure_schema(db)
+      :ok = Tightbeam.ProviderAccounts.ensure_home_schema(db)
     end
 
     case DB.finish_schema(db) do

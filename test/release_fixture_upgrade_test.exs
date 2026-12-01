@@ -107,7 +107,7 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
            SELECT name FROM sqlite_schema
            WHERE name IN (
              'account_writer_leases', 'provider_accounts', 'provider_account_schema_stamp',
-             'account_serving', 'account_limits', 'capacity_windows',
+             'account_serving', 'account_limits', 'capacity_windows', 'account_home_epochs',
              'execution_map_turn_versions', 'execution_map_turn_version_activation',
              'execution_map_revisions', 'harklight_pending_opens', 'harklight_item_ids',
              'harklight_outage_recoveries', 'people_conversations'
@@ -286,6 +286,10 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
     {status, ready?, output} = await_exit(boot(runtime, db, false))
     assert {status, ready?} == {0, true}, "restart did not complete:\n#{output}"
     assert provider_schema?(db)
+
+    assert sqlite(db, "SELECT name FROM sqlite_schema WHERE name = 'account_home_epochs'") ==
+             "account_home_epochs\n"
+
     assert sqlite(db, "SELECT name FROM sqlite_schema WHERE name = 'account_writer_leases'") ==
              "account_writer_leases\n"
 
