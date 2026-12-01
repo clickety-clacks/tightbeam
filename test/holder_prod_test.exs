@@ -449,6 +449,103 @@ defmodule Tightbeam.HolderProdTest do
     assert [[_, _, "canceled"], [_, _, "canceled"]] = notices(ctx.db)
   end
 
+  test "the admin report attributes recorded responses and counts repeat and noisy prods", ctx do
+    at = ctx.opened + @quiet
+    assert {:ok, {"sending", 0}} = HolderProd.sweep(ctx.db, at - 1)
+
+    for index <- 0..5 do
+      id = "prod-#{index}"
+      sent = at + index * 100
+
+      sql!(
+        ctx.db,
+        """
+        INSERT INTO wakes
+          (wakeId,sessionKey,origin,prompt,dueAt,createdAt,state,firedAt,assignmentId,
+           obligationRef,deliveredTurnSeq)
+        VALUES (?1,'holder','process:tightbeam','fixture prod',?2,?2,'fired',?2,?3,
+          'assignment-holder-prod-v1:fixture',100+?4)
+        """,
+        [id, sent, @assignment, index]
+      )
+
+      sql!(
+        ctx.db,
+        """
+        INSERT INTO assignment_holder_prod_attempts
+          (episodeId,assignmentId,holderKey,repeatNumber,admittedAt,wakeId)
+        VALUES ('assignment-holder-prod-v1:fixture',?1,'holder',?2,?3,?4)
+        """,
+        [@assignment, index, sent, id]
+      )
+    end
+
+    for {kind, timestamp} <- [
+          {"progress", at - 10},
+          {"progress", at + 120},
+          {"cannot-proceed", at + 330},
+          {"completion", at + 440},
+          {"progress", at + 601}
+        ] do
+      sql!(
+        ctx.db,
+        """
+        INSERT INTO attests(id,assignmentId,kind,bySession,ts)
+        VALUES (?1,?2,?3,'holder',?4)
+        """,
+        ["response-#{timestamp}", @assignment, kind, timestamp]
+      )
+    end
+
+    sql!(
+      ctx.db,
+      """
+      INSERT INTO turns(sessionKey,messageId,origin,prompt,status,createdAt,startedAt,endedAt)
+      VALUES ('holder','overlap','user:fixture-owner','other work','delivered',?1,?1,?2)
+      """,
+      [at - 20, at + 50]
+    )
+
+    sql!(
+      ctx.db,
+      """
+      INSERT INTO wakes
+        (wakeId,sessionKey,creatorSessionKey,origin,prompt,dueAt,createdAt,assignmentId)
+      VALUES ('recorded-wait','holder','holder','session:holder','fixture wait',?1,?2,?3)
+      """,
+      [at + @quiet, at + 225, @assignment]
+    )
+
+    sql!(
+      ctx.db,
+      "INSERT INTO wake_wait_reasons(wakeId,reason) VALUES ('recorded-wait','fixture reason')"
+    )
+
+    report = Gateway.handlers(%{db: ctx.db})["holder-prod-report"]
+    params = %{since: at - 10, until: at + 600}
+    result = report.(%{origin: "user:fixture-owner", params: params})
+
+    assert Enum.map(result.prods, &{&1.outcome, &1.responseMs}) == [
+             {"re-prodded", nil},
+             {"progress", 20},
+             {"wait", 25},
+             {"cannot-proceed", 30},
+             {"completion", 40},
+             {"no-response", nil}
+           ]
+
+    assert %{delivered: 6, wouldSend: 0, perHolder: %{"holder" => 6},
+             repeatedAssignments: %{@assignment => 6}, repeatProdsInWindow: 5,
+             holderActiveAtDelivery: 1, holderWithRecentProgress: 6} = result.noise
+    assert Enum.sum(Map.values(result.noise.perHour)) == 6
+    assert %{scans: [%{mode: "sending", selected: 0, admitted: 0}], turnEndScanWriterUs: 0} =
+             result.cost
+
+    assert %{code: "forbidden"} = report.(%{origin: "user:unknown", params: params})
+    assert %{code: "invalid"} =
+             report.(%{origin: "user:fixture-owner", params: %{since: at, until: at - 1}})
+  end
+
   test "report-only durably meters would-send events without leaving a wake", ctx do
     :ok = Org.put_setting(ctx.db, "holder-prod-mode", "report-only")
     :ok = Org.put_setting(ctx.db, "holder-prod-hourly-cap", "1")

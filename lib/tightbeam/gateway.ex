@@ -385,7 +385,6 @@ defmodule Tightbeam.Gateway do
           identity_staleness_check: fn -> emit_identity_staleness_alarm(db) end,
           identity_staleness_interval_ms: @identity_staleness_interval_ms,
           name: Tightbeam.WakeScheduler},
-         {Tightbeam.HolderProd.Scheduler, db: db},
          {Tightbeam.HarklightReceipts, db: db},
          {Tightbeam.HarklightBounces, db: db, runner: Map.get(config, :harklight_bounce_runner)},
          {Tightbeam.HarklightWakes,
@@ -416,6 +415,7 @@ defmodule Tightbeam.Gateway do
           on_terminal: on_terminal,
           before_turn: &apply_pending_runtime_changes(config, db, &1),
           name: Tightbeam.LaneManager},
+         {Tightbeam.HolderProd.Scheduler, db: db},
          {Tightbeam.HarnessHealth.RecoveryScheduler,
           db: db,
           base_dir: config.base_dir,
@@ -1661,6 +1661,15 @@ defmodule Tightbeam.Gateway do
       end,
       {"config", ["config.updated"]} =>
         admin_call_handler(db, fn call -> config_result(db, call) end),
+      {"holder-prod-report", []} =>
+        admin_handler(db, fn params ->
+          Tightbeam.HolderProd.Report.read(
+            db,
+            params[:since],
+            params[:until],
+            System.system_time(:millisecond)
+          )
+        end),
       {"harness-process-settle", []} =>
         admin_call_handler(db, fn call ->
           case Tightbeam.HarnessProcess.settle(

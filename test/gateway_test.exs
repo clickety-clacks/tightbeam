@@ -6649,7 +6649,6 @@ defmodule Tightbeam.GatewayTest do
 
   test "holder prod config reports persisted, environment, and built-in values", ctx do
     Application.put_env(:tightbeam, :holder_prod_hourly_cap, 24)
-    Application.put_env(:tightbeam, :holder_prod_report_only, true)
 
     on_exit(fn ->
       Application.delete_env(:tightbeam, :holder_prod_hourly_cap)
@@ -6661,6 +6660,11 @@ defmodule Tightbeam.GatewayTest do
     config = handlers["config"]
 
     run = fn params -> config.(%{origin: "user:flynn", params: params}) end
+
+    assert %{value: "sending", source: "default"} =
+             run.(%{action: "get", setting: "holder-prod-mode"})
+
+    Application.put_env(:tightbeam, :holder_prod_report_only, true)
 
     for {key, boot_value, source, new_value} <- [
           {"holder-prod-hourly-cap", 24, "environment", 8},

@@ -5,7 +5,7 @@ defmodule Tightbeam.HolderProdConfig do
 
   @settings %{
     "holder-prod-hourly-cap" => {:holder_prod_hourly_cap, 16},
-    "holder-prod-mode" => {:holder_prod_mode, "off"},
+    "holder-prod-mode" => {:holder_prod_mode, "sending"},
     "holder-prod-quiet-minutes" => {:holder_prod_quiet_minutes, 30}
   }
   @modes ~w(sending report-only off)

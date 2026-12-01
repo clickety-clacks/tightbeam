@@ -786,6 +786,11 @@ pub enum Command {
         setting: String,
         value: String,
     },
+    HolderProdReport {
+        identity: Identity,
+        since: Option<i64>,
+        until: Option<i64>,
+    },
     HostEnvSet {
         identity: Identity,
         host: String,
@@ -1512,7 +1517,17 @@ COMMANDS:
       Stored values override boot defaults from TIGHTBEAM_HOLDER_PROD_HOURLY_CAP,
       TIGHTBEAM_HOLDER_PROD_MODE, and TIGHTBEAM_HOLDER_PROD_QUIET_MINUTES.
       MODE takes precedence over the legacy TIGHTBEAM_HOLDER_PROD_REPORT_ONLY.
-      Built-in defaults are 16 per hour, off, and 30 minutes.
+      Built-in defaults are 16 per hour, sending, and 30 minutes.
+  holder-prod-report [--since <epochMs>] [--until <epochMs>]
+      Admin read. Report delivered prods, the next recorded holder action,
+      repeats, holder activity at delivery, and per-scan reader/writer timings.
+      The window defaults to the last 24 hours, with a maximum of 7 days.
+      The start is inclusive and the end is exclusive (Unix milliseconds).
+      Progress is a progress attest or produced artifact. Recent holder progress
+      means a progress attest within 30 minutes before delivery. A response must
+      precede the next prod for that assignment and holder and the window end.
+      Writer timing covers admission inside the transaction, before recording
+      the sample and committing. Turn end does not run a holder prod scan.
   host-env-set --host <host> --harness <harness> NAME=VALUE
       Set one host- and harness-scoped environment overlay. The result states
       when the adapter will observe the new value.
@@ -4673,6 +4688,24 @@ fn parse_with_optional_catalog(
             })
         }
         "config" => parse_config(&parsed, flags),
+        "holder-prod-report" => {
+            closed_command_flags("holder-prod-report", flags, &["since", "until"])?;
+            if parsed.positional.len() != 1 {
+                return Err("usage: tightbeam holder-prod-report [--since <epochMs>] [--until <epochMs>]".to_owned());
+            }
+            let time = |flag: &str| {
+                flags
+                    .get(flag)
+                    .map(|value| value.parse::<i64>().ok().filter(|ms| *ms >= 0)
+                        .ok_or_else(|| format!("--{flag} needs a Unix millisecond timestamp")))
+                    .transpose()
+            };
+            Ok(Command::HolderProdReport {
+                identity: identity(flags)?,
+                since: time("since")?,
+                until: time("until")?,
+            })
+        }
         "host-env-set" => parse_host_env_set(&parsed, flags),
         "host-env-list" => parse_host_env_list(&parsed, flags),
         "host-env-unset" => parse_host_env_unset(&parsed, flags),
@@ -7883,6 +7916,7 @@ mod tests {
             "config get default-archetype|default-priority",
             "config set default-archetype <name>",
             "config set default-priority <0..8>",
+            "holder-prod-report [--since <epochMs>] [--until <epochMs>]",
             "host-env-set --host <host> --harness <harness> NAME=VALUE",
             "host-env-list [--host <host>] [--harness <harness>]",
             "host-env-unset --host <host> --harness <harness> NAME",
