@@ -985,6 +985,8 @@ COMMANDS:
             [--payload '<JSON object>']
       File an observable fact. Matching condition wakes receive the fact as a new
       notification turn; they never resume or replay prior work.
+      --payload is for gateway-defined structured facts with kind-specific
+      validation. Omit it when filing an ordinary custom fact.
 
   fact-demand [--kind-prefix <prefix>]...
       List distinct fact kinds and scopes demanded by pending condition waits.
