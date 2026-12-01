@@ -1,6 +1,7 @@
 import Config
 
 config :tightbeam, :escalation_decision_deadline_ms, 86_400_000
+config :tightbeam, :subtree_rules, true
 
 # Compaction uses the host's existing gateway ACP access. The selected model
 # must be offered in the exact host/harness catalog and cheaper than the source.

@@ -1,6 +1,6 @@
 # Feature-flag register
 
-This register records the default-off flags used to land large features on
+This register records the rollout flags used to land large features on
 `main`. The branch and release policy lives in [AGENTS.md](../AGENTS.md).
 
 For each feature flag, name the actual configuration control, describe the
@@ -9,13 +9,19 @@ condition. Use a public team or responsibility name for ownership rather than a
 private user identifier. The removal condition should say when the feature can
 become normal behavior or be removed.
 
+Subtree rules target **0.1.18** for default-on behavior on new installations and
+supported upgrades without an explicit override. Organization rules that omit
+both `archetypes` and `roles` apply to every session with the flag enabled.
+The flag and its off-path are planned for removal in **0.1.19**, the following
+release, after successful soak of the completing release.
+
 This register is not an inventory of every existing configuration option.
 
 | Flag / configuration control | Enabled behavior | Default | Owner | Removal condition |
 | --- | --- | --- | --- | --- |
 | `TIGHTBEAM_PI_TYPED_TURN_FAILURES=1` | Reports exhausted Pi retries and final Pi turn errors through the gateway's failed-turn route and suppresses automatic replay of those typed failures. | Off | Gateway | Remove after a release soak verifies failure reporting and recovered retries, or after upstream supplies equivalent failure reporting. |
 | `harness_switch_context_enabled` | Captures bounded source context at a harness switch and binds a fitting historical section to the first destination prompt. | `true` | Gateway | Remove after real release-soak acceptance confirms portable context and destination fit across supported harnesses. |
-| `subtree_rules` (`config :tightbeam, :subtree_rules`; `TIGHTBEAM_SUBTREE_RULES`; read with `Tightbeam.FeatureFlags.subtree_rules?/0`) | Subtree rules: `scope = { subtree_of = "role:<name>" }` and the `roles` filter on statutes, policies and reactions, the `anchor` notice target, every-session default for org rules, and the facts, `contains` operator and `[[reminder]]` form built on them. | `false` | Rules engine | Remove once subtree rules have passed a release soak and the org has adopted them as normal behavior. |
+| `subtree_rules` (`config :tightbeam, :subtree_rules`; `TIGHTBEAM_SUBTREE_RULES`; read with `Tightbeam.FeatureFlags.subtree_rules?/0`) | Subtree rules: `scope = { subtree_of = "role:<name>" }` and the `roles` filter on statutes, policies and reactions, the `anchor` notice target, every-session default for org rules, and the facts, `contains` operator, `[[reminder]]` form, and saved-rule commands. | `true` (set `TIGHTBEAM_SUBTREE_RULES=false` to disable) | Rules engine | Target removal in 0.1.19 after successful 0.1.18 soak. |
 | `TIGHTBEAM_PEOPLE_MESSAGING` | Enables neutral people-message commands, storage and conversation routing. Set to `true` at gateway boot to opt in. Disabled boots leave existing people-message tables untouched and do not create them. | `false` | Gateway | Remove when people messaging is ready for default activation. |
 | `TIGHTBEAM_PEOPLE_MESSAGE_RELAY_SESSION` | When people messaging is enabled, grants one authenticated session permission to collect and report queued people-message operations and submit inbound events. Queued operations remain undelivered until a configured relay reports them. | Unset | Gateway | Keep the explicit relay permission while an independent relay can serve the organization. |
 | `harklight_pending_open_enabled` (`TIGHTBEAM_HARKLIGHT_PENDING_OPEN_ENABLED` at gateway startup) | Enables pending reads for first opens and expired checkpoints, plus their durable open state. | `false` | Gateway | Remove after soak acceptance on the real Agent/Server pair. |

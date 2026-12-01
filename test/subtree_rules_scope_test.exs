@@ -52,6 +52,35 @@ defmodule Tightbeam.SubtreeRulesScopeTest do
     %{db: db, base_dir: base_dir}
   end
 
+  test "the shipped default applies an omitted audience to every session", ctx do
+    settings = Config.Reader.read!("config/config.exs", env: :prod)[:tightbeam]
+    Application.put_env(:tightbeam, :subtree_rules, Keyword.fetch!(settings, :subtree_rules))
+
+    write_org_rules!(ctx.base_dir, """
+    [[rule]]
+    name = "shipped-default"
+    verb = "work-item-close"
+    text = "denied"
+    deny_when = [{ fact = "caller.origin_class", op = "eq", value = "agent" }]
+    """)
+
+    load!(ctx.base_dir)
+
+    for caller <- ~w(member reviewer analyst) do
+      assert_denied_by(
+        Rules.evaluate(ctx.db, session_call("work-item-close", caller)),
+        "shipped-default"
+      )
+    end
+
+    Application.put_env(:tightbeam, :subtree_rules, false)
+    ExUnit.CaptureLog.capture_log(fn -> load!(ctx.base_dir) end)
+
+    for caller <- ~w(member reviewer analyst) do
+      assert :ok = Rules.evaluate(ctx.db, session_call("work-item-close", caller))
+    end
+  end
+
   describe "with the flag off" do
     test "scope and roles stay unknown keys and refuse the rule, as before", ctx do
       write_org_rules!(ctx.base_dir, """

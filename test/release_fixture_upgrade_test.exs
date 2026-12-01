@@ -83,6 +83,49 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
     end
   end
 
+  @tag timeout: 120_000
+  test "subtree rules default on for an upgrade and honor explicit false" do
+    for enabled? <- [true, false] do
+      {runtime, db} = restore("0.1.17+5741.sql")
+      original = preserved_rows(db)
+      assert sqlite(db, "SELECT name FROM sqlite_schema WHERE name='saved_rules'") == ""
+
+      override = if enabled?, do: nil, else: "false"
+      runtime = %{runtime | env: runtime.env ++ [{"TIGHTBEAM_SUBTREE_RULES", override}]}
+      {status, ready?, output} = await_exit(boot(runtime, db, false, false))
+      assert {status, ready?} == {0, true}, "upgrade did not complete:\n#{output}"
+      assert output =~ "UPGRADE_SUBTREE_RULES #{enabled?}"
+      assert sqlite(db, "SELECT count(*) FROM saved_rules") == "0\n"
+      assert intact?(db)
+      assert preserved_rows(db) == original
+    end
+  end
+
+  @tag timeout: 120_000
+  test "fresh boot enables saved-rule commands and their rules survive restart" do
+    runtime = fixture_runtime()
+    db = Path.join(runtime.base, "state.db")
+    runtime = %{runtime | env: runtime.env ++ [{"TIGHTBEAM_SUBTREE_RULES", nil}]}
+    writer = with_subtree_probe(runtime, "set")
+
+    {status, ready?, output} = await_exit(boot(writer, db, false, false))
+    assert {status, ready?} == {0, true}, "fresh boot did not complete:\n#{output}"
+    assert output =~ "UPGRADE_SUBTREE_RULES true"
+    assert output =~ "UPGRADE_SUBTREE_SAVED on-start"
+    assert sqlite(db, "SELECT count(*) FROM saved_rules") == "1\n"
+
+    reader = with_subtree_probe(runtime, "show")
+    {status, ready?, output} = await_exit(boot(reader, db, false, false))
+    assert {status, ready?} == {0, true}, "restart did not complete:\n#{output}"
+    assert output =~ "UPGRADE_SUBTREE_SAVED on-start"
+    assert sqlite(db, "SELECT count(*) FROM saved_rules") == "1\n"
+    assert intact?(db)
+  end
+
+  defp with_subtree_probe(runtime, operation) do
+    %{runtime | env: runtime.env ++ [{"TB_UPGRADE_SUBTREE_PROBE", operation}]}
+  end
+
   defp fixture_runtime do
     tmp = Path.join(System.tmp_dir!(), "release-upgrade-#{Tightbeam.Id.uuid4()}")
     on_exit(fn -> File.rm_rf!(tmp) end)
