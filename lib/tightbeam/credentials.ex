@@ -53,22 +53,82 @@ defmodule Tightbeam.Credentials do
   def account_target(config, %{"host" => host, "harness" => harness, "slot" => slot}) do
     with {:ok, target} <- Tightbeam.Placement.account_target(config, host) do
       module = Harness.parse!(harness)
-      home = Homes.home_path(target.host_config.base_dir, host, module.id(), slot)
-      {:ok, %{target: target, home: home}}
+      slot_home = Homes.home_path(target.host_config.base_dir, host, module.id(), slot)
+      home = resolved_home(config, target, module.id(), slot)
+      {:ok, %{target: target, home: home, slot_home: slot_home}}
     end
   end
+
+  @doc false
+  def resolved_home(config, target, harness, slot) do
+    slot_home = Homes.home_path(target.host_config.base_dir, target.host_name, harness, slot)
+
+    if harness == :claude do
+      pointer =
+        if Map.get(config, :provider_accounts_enabled, false) do
+          Tightbeam.ProviderAccounts.committed_claude_home(
+            Map.get(config, :db, Tightbeam.DB),
+            target.host_name,
+            slot
+          )
+        end
+
+      pointer = pointer || legacy_claude_home_pointer(target, slot)
+      verified_claude_home(pointer, slot_home)
+    else
+      slot_home
+    end
+  end
+
+  defp verified_claude_home(%{epoch: epoch, path: path}, slot_home)
+       when is_binary(epoch) and is_binary(path) do
+    if Path.basename(epoch) == epoch and epoch not in ["", ".", ".."] and
+         Homes.claude_epoch_home(slot_home, epoch) == path,
+       do: path,
+       else: slot_home
+  end
+
+  defp verified_claude_home(_pointer, slot_home), do: slot_home
+
+  defp legacy_claude_home_pointer(target, "shared") do
+    state = %{
+      base_dir: target.host_config.base_dir,
+      machine: target.host_name,
+      ssh: target.host_config.ssh,
+      ssh_bin: System.find_executable("ssh"),
+      sh: Map.get(target, :sh_out) || target.sh
+    }
+
+    result =
+      if is_nil(state.ssh),
+        do: read_local_metadata(state, :anthropic),
+        else: read_remote_metadata(state, :anthropic)
+
+    case result do
+      {:ok, metadata} -> metadata_claude_home(metadata)
+      _ -> nil
+    end
+  end
+
+  defp legacy_claude_home_pointer(_target, _slot), do: nil
+
+  defp metadata_claude_home(%{"nativeHome" => %{"epoch" => epoch, "path" => path}}),
+    do: %{epoch: epoch, path: path}
+
+  defp metadata_claude_home(_metadata), do: nil
 
   @doc "Run one owning-host command that completes and persists an idle account write."
   def with_idle_account_writer(config, account, command, opts \\ [])
       when is_function(command, 1) do
-    with {:ok, %{target: target, home: home} = context} <- account_target(config, account) do
+    with {:ok, %{target: target, slot_home: slot_home} = context} <-
+           account_target(config, account) do
       key = "#{account["harness"]}:#{account["slot"]}@#{account["host"]}"
 
       Tightbeam.AccountWriter.run(
         Map.get(config, :db, Tightbeam.DB),
         key,
         target,
-        home,
+        slot_home,
         command.(context),
         opts
       )

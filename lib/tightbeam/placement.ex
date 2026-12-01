@@ -73,6 +73,7 @@ defmodule Tightbeam.Placement do
   alias Tightbeam.{
     AdminProjection,
     Archetypes,
+    Credentials,
     DB,
     Harness,
     HarnessHealth,
@@ -1403,7 +1404,7 @@ defmodule Tightbeam.Placement do
 
     target = harness_target(config, host, host_config, sh)
 
-    projected_home = Homes.home_path(host_config.base_dir, host, module.id())
+    projected_home = Credentials.resolved_home(config, target, module.id(), "shared")
 
     with {:ok, _} <- cursor_locality_before_kind(module, target, projected_home),
          kind = credential_kind(config, module.credential_provider(), host, module.wire_name()),
@@ -1415,6 +1416,7 @@ defmodule Tightbeam.Placement do
         module,
         target,
         checked_opts,
+        projected_home,
         identity_name,
         host,
         host_config,
@@ -1429,6 +1431,7 @@ defmodule Tightbeam.Placement do
          module,
          target,
          checked_opts,
+         projected_home,
          identity_name,
          host,
          host_config,
@@ -1438,7 +1441,7 @@ defmodule Tightbeam.Placement do
     lineage = "tb1-" <> Base.url_encode64("#{harness}@#{host}", padding: false)
 
     deliver_opts =
-      []
+      [resolved_home: projected_home]
       |> then(&if(config[:sh], do: Keyword.put(&1, :sh, config.sh), else: &1))
       |> then(&if(config[:sh_out], do: Keyword.put(&1, :sh_out, config.sh_out), else: &1))
 
@@ -1553,8 +1556,11 @@ defmodule Tightbeam.Placement do
     base =
       if Map.get(config, :provider_accounts_enabled, false) and
            function_exported?(module, :conversation_directory, 0) do
+        slot_home = Homes.home_path(host_config.base_dir, host, harness)
+
         base
-        |> Keyword.put(:account_writer_lock, Homes.account_writer_lock(home))
+        |> Keyword.put(:account_writer_lock, Homes.account_writer_lock(slot_home))
+        |> Keyword.put(:account_writer_home, slot_home)
         |> Keyword.put(:account_writer_target, target)
       else
         base
@@ -2015,8 +2021,6 @@ defmodule Tightbeam.Placement do
       raise ArgumentError, "Cursor execution identity is local-only; SSH hosts are unsupported"
     end
 
-    home = Homes.home_path(host_config.base_dir, host, harness)
-
     sh = Keyword.get(opts, :sh, &system_cmd/1)
 
     sh_out =
@@ -2049,18 +2053,25 @@ defmodule Tightbeam.Placement do
       default_model: Keyword.get(opts, :model) || Map.get(config, :default_model)
     }
 
+    target = %{
+      base_dir: config.base_dir,
+      host_config: host_config,
+      host_name: host,
+      sh: sh,
+      sh_out: sh_out
+    }
+
+    home =
+      Keyword.get_lazy(opts, :resolved_home, fn ->
+        Credentials.resolved_home(config, target, harness, "shared")
+      end)
+
     result =
-      module.reconcile_home(
-        %{
-          base_dir: config.base_dir,
-          host_config: host_config,
-          host_name: host,
-          sh: sh,
-          sh_out: sh_out
-        },
-        home,
-        desired
-      )
+      if home == Homes.home_path(host_config.base_dir, host, harness) do
+        module.reconcile_home(target, home, desired)
+      else
+        Homes.project_account(target, desired, "shared", home)
+      end
 
     cursor_rails_sha256 =
       if harness == :cursor do
