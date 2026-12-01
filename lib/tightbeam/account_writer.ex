@@ -17,6 +17,23 @@ defmodule Tightbeam.AccountWriter do
     """)
   end
 
+  def assert_opt_out_safe!(db) do
+    {:ok, writer_schema} =
+      DB.query(db, "SELECT 1 FROM sqlite_schema WHERE name='account_writer_leases'")
+
+    if writer_schema != [] do
+      {:ok, outstanding} = DB.query(db, "SELECT 1 FROM account_writer_leases LIMIT 1")
+
+      if outstanding != [] do
+        raise Tightbeam.Schema.ShapeError,
+          message:
+            "cannot disable provider accounts while a credential writer lease remains unsettled"
+      end
+    end
+
+    :ok
+  end
+
   def run(db, adapter_key, target, home, argv, opts \\ []) when is_list(argv) and argv != [] do
     reconcile(db, adapter_key, target, home)
 
