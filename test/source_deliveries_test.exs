@@ -179,6 +179,7 @@ defmodule Tightbeam.SourceDeliveriesTest do
       DROP TRIGGER supervision_liveness_sidecar_insert_coherent;
       DROP INDEX IF EXISTS holder_prod_wake_delivery;
       DROP INDEX IF EXISTS holder_prod_pending;
+      DROP INDEX IF EXISTS holder_prod_quiet_wake;
       DROP INDEX wakes_delivered_turn;
       DROP INDEX IF EXISTS wakes_delivered_obligation;
       ALTER TABLE wakes DROP COLUMN deliveredTurnSeq;
