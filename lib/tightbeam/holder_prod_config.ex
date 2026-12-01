@@ -33,6 +33,16 @@ defmodule Tightbeam.HolderProdConfig do
     end)
   end
 
+  def scheduler_settings(txn) do
+    %{
+      "holder-prod-hourly-cap" => %{value: cap},
+      "holder-prod-mode" => %{value: mode},
+      "holder-prod-quiet-minutes" => %{value: quiet_minutes}
+    } = effective(txn)
+
+    %{cap: cap, mode: mode, quiet_minutes: quiet_minutes}
+  end
+
   def validate("holder-prod-mode", value) when value in @modes, do: :ok
 
   def validate("holder-prod-hourly-cap", value) when is_integer(value) and value > 0,

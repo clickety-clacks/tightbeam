@@ -369,11 +369,8 @@ defmodule Tightbeam.Gateway do
          {Tightbeam.TurnObservations, name: Tightbeam.TurnObservations},
          # R8: retain listener evidence across Wakes and Bandit restarts.
          {Tightbeam.ListenerLifecycle, []},
-         # Off by default: each check reads every open assignment's holder
-         # wakes on the database writer, at every turn end.
          {Tightbeam.Wakes,
           db: db,
-          holder_prod: false,
           deliver: deliver,
           delivery_opts: delivery_config,
           internal_consumers: %{
@@ -388,6 +385,7 @@ defmodule Tightbeam.Gateway do
           identity_staleness_check: fn -> emit_identity_staleness_alarm(db) end,
           identity_staleness_interval_ms: @identity_staleness_interval_ms,
           name: Tightbeam.WakeScheduler},
+         {Tightbeam.HolderProd.Scheduler, db: db},
          {Tightbeam.HarklightReceipts, db: db},
          {Tightbeam.HarklightBounces, db: db, runner: Map.get(config, :harklight_bounce_runner)},
          {Tightbeam.HarklightWakes,
@@ -8342,7 +8340,7 @@ defmodule Tightbeam.Gateway do
   defp config_result(db, %{params: %{action: "get", setting: key}})
        when Tightbeam.HolderProdConfig.is_setting(key) do
     {:ok, result} =
-      DB.transaction(db, fn txn ->
+      DB.read_transaction(db, fn txn ->
         txn |> Tightbeam.HolderProdConfig.effective() |> Map.fetch!(key)
       end)
 
@@ -8360,7 +8358,7 @@ defmodule Tightbeam.Gateway do
             Tightbeam.Firehose.Publisher.maybe_observed_accepted_in_txn(txn, call)
 
             if result.changed do
-              Tightbeam.HolderProd.changed_in_txn(txn)
+              Tightbeam.HolderProd.Scheduler.changed_in_txn(txn)
 
               Tightbeam.Firehose.Publisher.committed_in_txn(
                 txn,

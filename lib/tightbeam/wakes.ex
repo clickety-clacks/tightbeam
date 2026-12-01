@@ -2970,13 +2970,6 @@ defmodule Tightbeam.Wakes do
   def row_commit_in_txn(%Txn{} = txn, transitions) do
     transitions = List.wrap(transitions) ++ DB.take_row_commits(txn)
 
-    if Enum.any?(
-         transitions,
-         &(Map.get(&1, :domain) in ["assignment", "turn", "decision_request"])
-       ) do
-      Tightbeam.HolderProd.changed_in_txn(txn)
-    end
-
     if not wait_recognition_ready?(txn) and
          Enum.any?(transitions, &filing_transition?/1) do
       raise RuleEvaluationUnavailable
@@ -5636,7 +5629,6 @@ defmodule Tightbeam.Wakes do
       end
 
       publish_change_in_txn(txn, "wake.canceled", wake.wake_id)
-      Tightbeam.HolderProd.changed_in_txn(txn)
       cancellation_result(cancellation)
     else
       false
@@ -6891,7 +6883,6 @@ defmodule Tightbeam.Wakes do
       scanned_through: -1,
       batch: Keyword.get(opts, :batch, 100),
       delivery_opts: Keyword.get(opts, :delivery_opts, []),
-      holder_prod: Keyword.get(opts, :holder_prod, false),
       internal_consumers: Keyword.get(opts, :internal_consumers, %{})
     }
 
@@ -6937,11 +6928,6 @@ defmodule Tightbeam.Wakes do
   def handle_cast(:wake_ready, state) do
     {:noreply, queue_due(state)}
   end
-
-  def handle_cast(:holder_prod_changed, %{holder_prod: true} = state),
-    do: {:noreply, arm_due_timer(state)}
-
-  def handle_cast(:holder_prod_changed, state), do: {:noreply, state}
 
   def handle_cast({:schedule_changed, due_at}, state) do
     cond do
@@ -7183,16 +7169,6 @@ defmodule Tightbeam.Wakes do
     Tightbeam.CronWake.fire_due(db, now())
     recognize_due_dependency_waits(db)
     evaluate_conditions(state, :tick)
-
-    if Map.get(state, :holder_prod, false) do
-      case transaction!(db, &Tightbeam.HolderProd.admit_due_in_txn(&1, now(), state.batch)) do
-        {:would_send, count} when count > 0 ->
-          Logger.info("holder_prod_would_send count=#{count}")
-
-        _ ->
-          :ok
-      end
-    end
 
     # E's old generations are historical data, not scheduler input. Retire
     # their pending wake rows without consulting effort_checkin_generations so
@@ -8339,18 +8315,7 @@ defmodule Tightbeam.Wakes do
       |> Enum.map(&max(&1, pass_at || 0))
       |> Enum.min(fn -> nil end)
 
-    holder_prod_at =
-      if Map.get(state, :holder_prod, false) do
-        DB.background_pass(
-          fn -> transaction!(state.db, &Tightbeam.HolderProd.next_deadline_in_txn(&1, now())) end,
-          now() + 1_000
-        )
-      end
-
-    holder_prod_at =
-      if holder_prod_at && pass_at, do: max(holder_prod_at, pass_at), else: holder_prod_at
-
-    due_at = [next, retry_at, holder_prod_at] |> Enum.reject(&is_nil/1) |> Enum.min(fn -> nil end)
+    due_at = [next, retry_at] |> Enum.reject(&is_nil/1) |> Enum.min(fn -> nil end)
     set_due_timer(state, due_at)
   end
 

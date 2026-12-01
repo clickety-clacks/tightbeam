@@ -1509,7 +1509,9 @@ COMMANDS:
   config set holder-prod-quiet-minutes <1..525600>
       Apply a holder prod setting immediately and persist it across restarts.
       Report-only records what would be sent. Off stops holder prods.
-      Stored values override the gateway's boot environment for each setting.
+      Stored values override boot defaults from TIGHTBEAM_HOLDER_PROD_HOURLY_CAP,
+      TIGHTBEAM_HOLDER_PROD_MODE, and TIGHTBEAM_HOLDER_PROD_QUIET_MINUTES.
+      MODE takes precedence over the legacy TIGHTBEAM_HOLDER_PROD_REPORT_ONLY.
       Built-in defaults are 16 per hour, off, and 30 minutes.
   host-env-set --host <host> --harness <harness> NAME=VALUE
       Set one host- and harness-scoped environment overlay. The result states

@@ -122,7 +122,7 @@ defmodule Tightbeam.HolderProdTest do
 
       start_supervised!({ConnRegistry, name: :holder_prod_test_registry})
       start_supervised!({LaneStub, :holder_prod_test_lane})
-      scheduler = start_scheduler(ctx.db, false)
+      scheduler = start_scheduler(ctx.db)
       assert :ok = Wakes.fire_due(scheduler)
 
       assert %{fired_at: first_sent} = Wakes.get(ctx.db, first_wake)
@@ -170,7 +170,8 @@ defmodule Tightbeam.HolderProdTest do
   setup do
     db = start_supervised!({DB, path: ":memory:", name: nil})
     :ok = ensure_all_schemas(db)
-    sql!(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('fixture-owner',0,1)")
+    :ok = Org.put_setting(db, "holder-prod-mode", "sending")
+    sql!(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('fixture-owner',1,1)")
 
     for key <- ["holder", "other", "successor"] do
       Org.create(db, %{
@@ -203,14 +204,12 @@ defmodule Tightbeam.HolderProdTest do
   test "only one source is admitted at the threshold and its evidence is assignment-scoped",
        ctx do
     threshold = ctx.opened + @quiet
-    assert deadline(ctx.db) == threshold
     sweep(ctx.db, threshold - 1)
     assert notices(ctx.db) == []
 
     sweep(ctx.db, threshold)
     sweep(ctx.db, threshold + @quiet)
     assert [[wake_id, "holder", "pending"]] = notices(ctx.db)
-    assert deadline(ctx.db) == nil
 
     result =
       Assignments.__handle__(ctx.db, "assignment-get", %{
@@ -259,7 +258,6 @@ defmodule Tightbeam.HolderProdTest do
       at = ctx.opened + @quiet
       record_wait(ctx.db, "holder", "holder", at + @quiet, unquote(wait))
 
-      assert deadline(ctx.db) == nil
       sweep(ctx.db, at)
       assert notices(ctx.db) == []
       refute HolderProd.evidence(ctx.db, @assignment, "holder")
@@ -270,7 +268,6 @@ defmodule Tightbeam.HolderProdTest do
       record_wait(ctx.db, "other", "other", at + @quiet, unquote(wait))
       record_wait(ctx.db, "other", "holder", at + @quiet, unquote(wait))
 
-      assert deadline(ctx.db) == at
       sweep(ctx.db, at)
       assert [[_, "holder", "pending"]] = notices(ctx.db)
     end
@@ -352,7 +349,7 @@ defmodule Tightbeam.HolderProdTest do
 
     start_supervised!({ConnRegistry, name: :holder_prod_test_registry})
     start_supervised!({LaneStub, :holder_prod_test_lane})
-    assert :ok = ctx.db |> start_scheduler(false) |> Wakes.fire_due()
+    assert :ok = ctx.db |> start_scheduler() |> Wakes.fire_due()
 
     assert %{session_key: "other", state: "fired", delivered_turn_seq: seq} =
              Wakes.get(ctx.db, decision_wake)
@@ -380,14 +377,12 @@ defmodule Tightbeam.HolderProdTest do
 
     start_supervised!({ConnRegistry, name: :holder_prod_test_registry})
     start_supervised!({LaneStub, :holder_prod_test_lane})
-    scheduler = start_scheduler(ctx.db, false)
+    scheduler = start_scheduler(ctx.db)
     assert :ok = Wakes.fire_due(scheduler)
     assert [[^wake_id, "holder", "canceled"]] = notices(ctx.db)
     assert %{delivered_turn_seq: nil} = Wakes.get(ctx.db, wake_id)
-    assert deadline(ctx.db) == nil
 
     assert :ok = Tightbeam.HarnessProcess.complete_park(ctx.db, {"codex", "shared", "test-host"})
-    assert deadline(ctx.db) == at
 
     assert %{holderProd: %{wakeId: ^wake_id, repeatNumber: 0, state: "canceled"}} =
              assignment_readback(ctx.db)
@@ -400,13 +395,67 @@ defmodule Tightbeam.HolderProdTest do
              HolderProd.evidence(ctx.db, @assignment, "holder")
   end
 
+  test "the running scheduler applies changes to mode, quiet interval, and cap", ctx do
+    :ok = Org.put_setting(ctx.db, "holder-prod-mode", "off")
+    :ok = Org.put_setting(ctx.db, "holder-prod-quiet-minutes", "60")
+    :ok = Org.put_setting(ctx.db, "holder-prod-hourly-cap", "1")
+
+    sql!(
+      ctx.db,
+      """
+      INSERT INTO assignments(id,subject,holderKey,openedBySession,openedAt,state)
+      VALUES ('asg_second','another fixture','successor','other',?1,'open')
+      """,
+      [ctx.opened]
+    )
+
+    pid = start_supervised!({HolderProd.Scheduler, db: ctx.db})
+    assert %{timer: nil} = :sys.get_state(pid)
+
+    config = Gateway.handlers(%{db: ctx.db})["config"]
+
+    set = fn setting, value ->
+      assert %{changed: true, source: "persisted", value: ^value} =
+               config.(%{
+                 origin: "user:fixture-owner",
+                 params: %{action: "set", setting: setting, value: value}
+               })
+
+      :sys.get_state(pid)
+    end
+
+    assert %{timer: timer} = set.("holder-prod-mode", "report-only")
+    assert is_reference(timer)
+    assert [[0]] = sql!(ctx.db, "SELECT COUNT(*) FROM assignment_holder_prod_attempts")
+
+    assert %{timer: timer} = set.("holder-prod-quiet-minutes", 1)
+    assert is_reference(timer)
+    assert [[1]] = sql!(ctx.db, "SELECT COUNT(*) FROM assignment_holder_prod_attempts")
+    assert [] == notices(ctx.db)
+
+    assert %{timer: timer} = set.("holder-prod-mode", "sending")
+    assert is_reference(timer)
+    assert [[_first, _, "pending"]] = notices(ctx.db)
+
+    set.("holder-prod-hourly-cap", 2)
+    assert [[_, _, "pending"], [_, _, "pending"]] = notices(ctx.db)
+
+    assert %{timer: nil} = set.("holder-prod-mode", "off")
+    assert {:ok, {"off", 0}} = HolderProd.sweep(ctx.db, ctx.opened + @quiet)
+
+    start_supervised!({ConnRegistry, name: :holder_prod_test_registry})
+    start_supervised!({LaneStub, :holder_prod_test_lane})
+    assert :ok = ctx.db |> start_scheduler() |> Wakes.fire_due()
+    assert [[_, _, "canceled"], [_, _, "canceled"]] = notices(ctx.db)
+  end
+
   test "report-only durably meters would-send events without leaving a wake", ctx do
-    settings = %{cap: 1, report_only: true}
+    :ok = Org.put_setting(ctx.db, "holder-prod-mode", "report-only")
+    :ok = Org.put_setting(ctx.db, "holder-prod-hourly-cap", "1")
     at = ctx.opened + @quiet
 
     for {due, count} <- [{at, 1}, {at + @quiet, 0}, {at + 2 * @quiet, 1}] do
-      assert {:ok, {:would_send, ^count}} =
-               DB.transaction(ctx.db, &HolderProd.admit_due_in_txn(&1, due, 100, settings))
+      assert {:ok, {"report-only", ^count}} = HolderProd.sweep(ctx.db, due)
     end
 
     assert [] = notices(ctx.db)
@@ -517,12 +566,11 @@ defmodule Tightbeam.HolderProdTest do
     ended
   end
 
-  defp start_scheduler(db, enabled \\ true) do
+  defp start_scheduler(db) do
     start_supervised!(
       {Wakes,
        db: db,
        name: nil,
-       holder_prod: enabled,
        deliver: fn _ -> :ok end,
        delivery_opts: [
          conn_registry: :holder_prod_test_registry,
@@ -531,15 +579,8 @@ defmodule Tightbeam.HolderProdTest do
     )
   end
 
-  defp deadline(db) do
-    {:ok, deadline} =
-      DB.transaction(db, &HolderProd.next_deadline_in_txn(&1, System.system_time(:millisecond)))
-
-    deadline
-  end
-
   defp sweep(db, at) do
-    assert {:ok, :ok} = DB.transaction(db, &HolderProd.admit_due_in_txn(&1, at))
+    assert {:ok, {"sending", _count}} = HolderProd.sweep(db, at)
   end
 
   defp record_wait(db, creator, recipient, due_at, wait) do
