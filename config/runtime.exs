@@ -15,9 +15,8 @@ if config_env() != :test do
     _ -> raise ArgumentError, "TIGHTBEAM_HARKLIGHT_ITEM_ID_MATCHING must be true or false"
   end
 
-  case System.get_env("TIGHTBEAM_PI_TYPED_TURN_FAILURES") do
-    nil -> :ok
-    value -> config :tightbeam, :pi_typed_turn_failures_enabled, value == "1"
+  if System.get_env("TIGHTBEAM_PI_TYPED_TURN_FAILURES") == "1" do
+    config :tightbeam, :pi_typed_turn_failures_enabled, true
   end
 
   case System.get_env("TIGHTBEAM_COORDINATOR_HOLD_DECISIONS") do

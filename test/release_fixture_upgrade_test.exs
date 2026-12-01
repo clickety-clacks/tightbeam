@@ -10,7 +10,7 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
   @preserved_tables ~w(sessions assignments attests artifacts wakes decision_requests work_items)
 
   @tag timeout: 120_000
-  test "default boot preserves the predecessor and creates only the default-on listener tables" do
+  test "default boot preserves predecessor records and creates pending-open storage" do
     {runtime, db} = restore(@predecessor)
     original = preserved_rows(db)
 
@@ -22,7 +22,7 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
   end
 
   @tag timeout: 120_000
-  test "fresh default boot creates only the default-on listener tables" do
+  test "fresh default boot creates pending-open storage" do
     runtime = fixture_runtime()
     db = Path.join(runtime.base, "state.db")
     refute File.exists?(db)
@@ -34,43 +34,38 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
   end
 
   @tag timeout: 120_000
-  test "the current release upgrades with listener defaults or explicit opt-outs" do
+  test "the current release upgrades with the pending-open default or explicit opt-out" do
     for enabled? <- [true, false] do
       {runtime, db} = restore(@latest_release)
       original = preserved_rows(db)
-      assert_listener_schema(db, false)
+      assert_pending_open_schema(db, false)
 
-      runtime = if enabled?, do: runtime, else: disable_listener_features(runtime)
+      runtime = if enabled?, do: runtime, else: disable_pending_open(runtime)
       {status, ready?, output} = await_exit(boot(runtime, db, false, false))
       assert {status, ready?} == {0, true}, "upgrade did not complete:\n#{output}"
       assert intact?(db)
       assert preserved_rows(db) == original
-      assert_listener_schema(db, enabled?)
+      assert_pending_open_schema(db, enabled?)
     end
   end
 
-  defp disable_listener_features(runtime) do
-    overrides = %{
-      "TIGHTBEAM_HARKLIGHT_PENDING_OPEN_ENABLED" => "false",
-      "TIGHTBEAM_HARKLIGHT_GROUPED_OUTAGE_NOTICES_ENABLED" => "false"
-    }
-
-    env = runtime.env |> Map.new() |> Map.merge(overrides) |> Map.to_list()
+  defp disable_pending_open(runtime) do
+    key = "TIGHTBEAM_HARKLIGHT_PENDING_OPEN_ENABLED"
+    env = List.keystore(runtime.env, key, 0, {key, "false"})
     %{runtime | env: env}
   end
 
-  defp assert_listener_schema(db, enabled?) do
-    expected = if enabled?, do: "harklight_outage_recoveries\nharklight_pending_opens\n", else: ""
+  defp assert_pending_open_schema(db, enabled?) do
+    expected = if enabled?, do: "harklight_pending_opens\n", else: ""
 
     assert sqlite(db, """
            SELECT name FROM sqlite_schema
-           WHERE name IN ('harklight_pending_opens', 'harklight_outage_recoveries')
-           ORDER BY name;
+           WHERE name = 'harklight_pending_opens';
            """) == expected
   end
 
   defp assert_default_schema(db) do
-    assert_listener_schema(db, true)
+    assert_pending_open_schema(db, true)
 
     assert sqlite(db, """
            SELECT name FROM sqlite_schema
@@ -78,7 +73,8 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
              'account_writer_leases', 'provider_accounts', 'provider_account_schema_stamp',
              'account_serving', 'account_limits', 'capacity_windows',
              'execution_map_turn_versions', 'execution_map_turn_version_activation',
-             'execution_map_revisions', 'harklight_item_ids', 'people_conversations'
+             'execution_map_revisions', 'harklight_item_ids',
+             'harklight_outage_recoveries', 'people_conversations'
            )
               OR name GLOB 'execution_map_revision_*'
               OR name GLOB 'execution_map_turn_versions_*';

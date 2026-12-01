@@ -40,9 +40,11 @@ defaults = Config.Reader.read!("config/config.exs", env: :prod)
 overrides = Config.Reader.read!("config/runtime.exs", env: :prod)
 settings = defaults |> Config.Reader.merge(overrides) |> Keyword.fetch!(:tightbeam)
 
-for key <- [:harklight_pending_open_enabled, :harklight_grouped_outage_notices_enabled] do
-  Application.put_env(:tightbeam, key, Keyword.fetch!(settings, key))
-end
+Application.put_env(
+  :tightbeam,
+  :harklight_pending_open_enabled,
+  Keyword.fetch!(settings, :harklight_pending_open_enabled)
+)
 
 if System.get_env("TB_UPGRADE_INTERRUPT") == "1" do
   Application.put_env(:tightbeam, :provider_schema_checkpoint, fn ->
