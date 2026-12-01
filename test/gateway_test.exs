@@ -4461,6 +4461,14 @@ defmodule Tightbeam.GatewayTest do
   end
 
   test "the opener can read a rate-limit hold and queued turns run after it clears", ctx do
+    assert_quota_recovery(ctx, false)
+  end
+
+  test "quota recovery leaves an independent no-launch close fenced until it completes", ctx do
+    assert_quota_recovery(ctx, true)
+  end
+
+  defp assert_quota_recovery(ctx, independent_close?) do
     held = held_behind_fence!(ctx)
     parent = self()
 
@@ -4490,7 +4498,11 @@ defmodule Tightbeam.GatewayTest do
       |> Map.fetch!("assignment-get")
 
     read = fn id ->
-      handler.(%{origin: "user:flynn", principal: {:user, "flynn"}, params: %{assignment_id: id}})
+      handler.(%{
+        origin: "user:flynn",
+        principal: {:user, "flynn"},
+        params: %{assignment_id: id}
+      })
     end
 
     for id <- ["asg_held_linked", "asg_held_after"] do
@@ -4507,7 +4519,12 @@ defmodule Tightbeam.GatewayTest do
       refute Map.has_key?(read.(id), :heldBehind)
     end
 
-    assert {:ok, :no_launch} = HarnessProcess.begin_park(ctx.db, held.adapter_key)
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, &HarnessProcess.fence_in_txn(&1, held.adapter_key))
+
+    if independent_close? do
+      assert {:ok, :no_launch} = HarnessProcess.begin_close(ctx.db, held.adapter_key)
+    end
 
     assert {:resolved, %{id: ^incident_id}} =
              HarnessHealth.resolve(ctx.db, %{
@@ -4520,6 +4537,14 @@ defmodule Tightbeam.GatewayTest do
                cause: "synthetic recovery",
                principal: "process:tightbeam"
              })
+
+    if independent_close? do
+      assert HarnessProcess.parked?(ctx.db, held.adapter_key)
+      assert :ok = SessionLane.nudge("k1")
+      assert %{taskPresent: false} = GenServer.call(lane, :diagnostic_snapshot)
+      refute_received {:ran_held_turn, _}
+      assert :ok = HarnessProcess.finish_close(ctx.db, held.adapter_key, :no_launch, :ok)
+    end
 
     refute HarnessProcess.parked?(ctx.db, held.adapter_key)
     refute Map.has_key?(read.("asg_held_linked"), :heldBehind)

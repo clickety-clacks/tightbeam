@@ -4258,6 +4258,81 @@ defmodule Tightbeam.HarnessHealthTest do
     assert second_resumed_turn.prompt == second_failure_prompt
   end
 
+  test "a Claude recovery cycle can lift timed admission while the launch is still running",
+       ctx do
+    key = {:claude, "shared", "testhost"}
+    [first, second, third] = ctx.sessions
+
+    assert {:ok, []} =
+             DB.query(ctx.db, """
+             INSERT INTO harness_processes
+               (launchId,adapterKey,harness,preset,host,helperPath,identityPath,
+                launchSequence,state,createdAt)
+             VALUES ('claude-cycle','claude:shared@testhost','claude','shared','testhost',
+               '/fixture/helper','/fixture/identity',1,'running',1)
+             """)
+
+    for %{session: session, assignment: assignment} <- [first, second] do
+      fail_health_turn!(
+        ctx.db,
+        session,
+        "claude-cycle-#{session}",
+        "Claude quota before reset",
+        @captured_claude_rate_limit,
+        assignment_id: assignment
+      )
+    end
+
+    assert {:ok, [[incident_id]]} =
+             DB.query(ctx.db, """
+             SELECT id FROM harness_health_incidents
+             WHERE harness='claude' AND state='open' AND failureClass='rate-limit-dead'
+             """)
+
+    assert Tightbeam.HarnessProcess.parked?(ctx.db, key)
+
+    assert {:ok, [[2]]} =
+             DB.query(
+               ctx.db,
+               "SELECT count(*) FROM wakes WHERE consumer='rate_limit_reset' AND state='pending'"
+             )
+
+    assert %{state: "running", park_requested_at: nil} = launch_row!(ctx.db, "claude-cycle")
+
+    assert {:ok, due_wakes} =
+             DB.query(ctx.db, """
+             UPDATE wakes SET dueAt=0 WHERE consumer='rate_limit_reset' RETURNING wakeId
+             """)
+
+    for [wake_id] <- due_wakes do
+      assert {:ok, :ok} = Tightbeam.RateLimitReset.release(ctx.db, %{wake_id: wake_id})
+    end
+
+    refute Tightbeam.HarnessProcess.parked?(ctx.db, key)
+    assert HarnessHealth.get(ctx.db, incident_id).state == "open"
+
+    assert {:ok, [[2, 0, 0, 0]]} =
+             DB.query(ctx.db, """
+             SELECT count(*),count(redeliveryTurnSeq),count(cycleReleaseCorrelation),
+                    count(cycleReleaseTurnSeq) FROM health_redelivery_attempts
+             """)
+
+    fail_health_turn!(
+      ctx.db,
+      third.session,
+      "claude-cycle-rearm",
+      "Claude quota after timed admission",
+      @captured_claude_rate_limit,
+      assignment_id: third.assignment
+    )
+
+    assert Tightbeam.HarnessProcess.parked?(ctx.db, key)
+    _release = release_by_recovery_cycle!(ctx.db, incident_id)
+    assert HarnessHealth.get(ctx.db, incident_id).state == "resolved"
+    refute Tightbeam.HarnessProcess.parked?(ctx.db, key)
+    assert %{state: "running", kill_attempted_at: nil} = launch_row!(ctx.db, "claude-cycle")
+  end
+
   test "a Codex rate-limit park on a live launch lifts when its recovery cycle releases the hold",
        ctx do
     key = {:codex, "shared", "testhost"}
@@ -4350,7 +4425,7 @@ defmodule Tightbeam.HarnessHealthTest do
              launch_row!(ctx.db, "codex-success-overlap")
 
     assert {:ok, %{state: "park_requested", park_requested_at: close_at}} =
-             Tightbeam.HarnessProcess.begin_park(ctx.db, key)
+             Tightbeam.HarnessProcess.begin_close(ctx.db, key)
 
     assert {:resolved, %{id: ^incident_id}} =
              HarnessHealth.resolve(ctx.db, %{
@@ -4448,7 +4523,7 @@ defmodule Tightbeam.HarnessHealthTest do
     # seam AdapterCoordinator uses, and has not finished stopping its process.
     assert {:ok,
             %{launch_id: "codex-overlap", state: "park_requested", park_requested_at: close_at}} =
-             Tightbeam.HarnessProcess.begin_park(ctx.db, key)
+             Tightbeam.HarnessProcess.begin_close(ctx.db, key)
 
     _release = release_by_recovery_cycle!(ctx.db, incident_id)
 
