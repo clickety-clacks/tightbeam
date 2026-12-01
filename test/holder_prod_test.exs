@@ -453,7 +453,7 @@ defmodule Tightbeam.HolderProdTest do
     at = ctx.opened + @quiet
     assert {:ok, {"sending", 0}} = HolderProd.sweep(ctx.db, at - 1)
 
-    for index <- 0..5 do
+    for index <- 0..6 do
       id = "prod-#{index}"
       sent = at + index * 100
 
@@ -485,7 +485,7 @@ defmodule Tightbeam.HolderProdTest do
           {"progress", at + 120},
           {"cannot-proceed", at + 330},
           {"completion", at + 440},
-          {"progress", at + 601}
+          {"progress", at + 701}
         ] do
       sql!(
         ctx.db,
@@ -521,8 +521,23 @@ defmodule Tightbeam.HolderProdTest do
       "INSERT INTO wake_wait_reasons(wakeId,reason) VALUES ('recorded-wait','fixture reason')"
     )
 
+    sql!(
+      ctx.db,
+      """
+      INSERT INTO wakes
+        (wakeId,sessionKey,creatorSessionKey,origin,prompt,dueAt,createdAt)
+      VALUES ('holder-wide-wait','holder','holder','session:holder','fixture wait',?1,?2)
+      """,
+      [at + @quiet, at + 550]
+    )
+
+    sql!(
+      ctx.db,
+      "INSERT INTO wake_wait_reasons(wakeId,reason) VALUES ('holder-wide-wait','fixture reason')"
+    )
+
     report = Gateway.handlers(%{db: ctx.db})["holder-prod-report"]
-    params = %{since: at - 10, until: at + 600}
+    params = %{since: at - 10, until: at + 700}
     result = report.(%{origin: "user:fixture-owner", params: params})
 
     assert Enum.map(result.prods, &{&1.outcome, &1.responseMs}) == [
@@ -531,19 +546,84 @@ defmodule Tightbeam.HolderProdTest do
              {"wait", 25},
              {"cannot-proceed", 30},
              {"completion", 40},
+             {"wait", 50},
              {"no-response", nil}
            ]
 
-    assert %{delivered: 6, wouldSend: 0, perHolder: %{"holder" => 6},
-             repeatedAssignments: %{@assignment => 6}, repeatProdsInWindow: 5,
-             holderActiveAtDelivery: 1, holderWithRecentProgress: 6} = result.noise
-    assert Enum.sum(Map.values(result.noise.perHour)) == 6
-    assert %{scans: [%{mode: "sending", selected: 0, admitted: 0}], turnEndScanWriterUs: 0} =
+    assert %{delivered: 7, wouldSend: 0, perHolder: %{"holder" => 7},
+             repeatedAssignments: %{@assignment => 7}, repeatProdsInWindow: 6,
+             holderActiveAtDelivery: 1, holderWithRecentProgress: 7} = result.noise
+    assert Enum.sum(Map.values(result.noise.perHour)) == 7
+    assert %{scans: [%{mode: "sending", selected: 0, admitted: 0}], turnFinish: %{count: 0}} =
              result.cost
 
     assert %{code: "forbidden"} = report.(%{origin: "user:unknown", params: params})
     assert %{code: "invalid"} =
              report.(%{origin: "user:fixture-owner", params: %{since: at, until: at - 1}})
+  end
+
+  test "the live report measures successful turn finish including writer queue time", ctx do
+    :ok = Org.put_setting(ctx.db, "holder-prod-mode", "off")
+    start_supervised!({HolderProd.Scheduler, db: ctx.db})
+
+    [[seq]] =
+      sql!(
+        ctx.db,
+        """
+        INSERT INTO turns(sessionKey,messageId,origin,prompt,status,createdAt,startedAt)
+        VALUES ('holder','slow-finish','user:fixture-owner','other work','running',?1,?1)
+        RETURNING seq
+        """,
+        [ctx.opened]
+      )
+
+    parent = self()
+    db = ctx.db
+
+    blocker =
+      Task.async(fn ->
+        DB.transaction(db, fn _txn ->
+          send(parent, :writer_occupied)
+
+          receive do
+            :release_writer -> :ok
+          after
+            1_000 -> raise "test writer was not released"
+          end
+        end)
+      end)
+
+    assert_receive :writer_occupied, 500
+
+    finisher =
+      Task.async(fn ->
+        receive do
+          :finish -> Ledger.finish(db, seq, "delivered")
+        end
+      end)
+
+    pid = finisher.pid
+    :erlang.trace(pid, true, [:send])
+    since = System.system_time(:millisecond)
+    send(pid, :finish)
+    assert_receive {:trace, ^pid, :send, {:"$gen_call", _, _}, ^db}, 500
+    Process.sleep(20)
+    send(db, :release_writer)
+    assert {:ok, :ok} = Task.await(blocker)
+    assert :ok = Task.await(finisher)
+    assert :already_terminal = Ledger.finish(db, seq, "delivered")
+
+    until = System.system_time(:millisecond) + 1
+    report = Gateway.handlers(%{db: db})["holder-prod-report"]
+
+    assert %{cost: %{turnFinish: %{count: 1, since: ^since, until: ^until,
+                                   p50Us: us, p95Us: us, maxUs: us}}} =
+             report.(%{origin: "user:fixture-owner", params: %{since: since, until: until}})
+
+    assert us >= 20_000
+
+    assert %{cost: %{turnFinish: %{count: 0, p95Us: nil}}} =
+             report.(%{origin: "user:fixture-owner", params: %{since: ctx.opened, until: since}})
   end
 
   test "report-only durably meters would-send events without leaving a wake", ctx do

@@ -3,6 +3,7 @@ defmodule Tightbeam.HolderProd.Report do
 
   alias Tightbeam.{DB, HolderProdConfig}
   alias Tightbeam.DB.Txn
+  alias Tightbeam.HolderProd.TurnFinishMetrics
 
   @hour_ms 3_600_000
   @day_ms 24 * @hour_ms
@@ -16,7 +17,8 @@ defmodule Tightbeam.HolderProd.Report do
       since = if is_nil(since), do: until - @day_ms, else: since
 
       if is_integer(since) and since >= 0 and until > since and until - since <= 7 * @day_ms do
-        DB.read_transaction!(db, &snapshot(&1, since, until))
+        result = DB.read_transaction!(db, &snapshot(&1, since, until))
+        put_in(result, [:cost, :turnFinish], TurnFinishMetrics.report(db, since, until))
       else
         invalid_window()
       end
@@ -61,7 +63,7 @@ defmodule Tightbeam.HolderProd.Report do
     FROM delivered p JOIN wakes w ON w.creatorSessionKey=p.holderKey AND w.sessionKey=p.holderKey
     JOIN wake_wait_reasons r ON r.wakeId=w.wakeId
     WHERE (w.assignmentId=p.assignmentId OR
-           (w.assignmentId IS NULL AND w.work_item_id=p.work_item_id))
+           (w.assignmentId IS NULL AND (w.work_item_id IS NULL OR w.work_item_id=p.work_item_id)))
       AND w.createdAt>p.firedAt AND w.createdAt<COALESCE(p.nextProdAt,?2)
   ), first_response AS (
     SELECT id,at,kind, ROW_NUMBER() OVER (
@@ -137,7 +139,7 @@ defmodule Tightbeam.HolderProd.Report do
         holderWithRecentProgress: Enum.count(prods, & &1.recentProgressAtDelivery),
         recentProgressWindowMs: @recent_ms
       },
-      cost: %{scans: scans, turnEndScanWriterUs: 0}
+      cost: %{scans: scans}
     }
   end
 

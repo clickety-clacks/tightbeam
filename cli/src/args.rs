@@ -1527,7 +1527,9 @@ COMMANDS:
       means a progress attest within 30 minutes before delivery. A response must
       precede the next prod for that assignment and holder and the window end.
       Writer timing covers admission inside the transaction, before recording
-      the sample and committing. Turn end does not run a holder prod scan.
+      the sample and committing. Turn-finish latency measures committed
+      Ledger.finish calls, including writer queueing, commit, and recognition.
+      Turn samples reset when the holder prod scheduler restarts.
   host-env-set --host <host> --harness <harness> NAME=VALUE
       Set one host- and harness-scoped environment overlay. The result states
       when the adapter will observe the new value.
@@ -1624,17 +1626,20 @@ pub fn render_help(catalog: Option<&HarnessCatalog>) -> String {
 /// under it, which is exactly how COMMANDS is laid out.
 pub fn render_command_help(catalog: Option<&HarnessCatalog>, command: &str) -> Option<String> {
     let help = render_help(catalog);
-    let mut lines = help.lines().skip_while(|line| !opens_entry(line, command));
-    let first = lines.next()?.to_owned();
-    let rest = lines
-        .take_while(|line| line.starts_with("   "))
-        .collect::<Vec<_>>();
-    Some(
-        std::iter::once(first.as_str())
-            .chain(rest)
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
+    let mut lines = help.lines().peekable();
+    let mut entries = Vec::new();
+
+    while let Some(line) = lines.next() {
+        if opens_entry(line, command) {
+            let mut entry = vec![line];
+            while lines.peek().is_some_and(|line| line.starts_with("   ")) {
+                entry.extend(lines.next());
+            }
+            entries.push(entry.join("\n"));
+        }
+    }
+
+    (!entries.is_empty()).then(|| entries.join("\n\n"))
 }
 
 fn opens_entry(line: &str, command: &str) -> bool {
@@ -7023,6 +7028,16 @@ mod tests {
                 Ok(Command::CommandHelp("assimilate".to_owned()))
             );
         }
+    }
+
+    #[test]
+    fn config_help_lists_legacy_and_holder_prod_forms() {
+        let entry = render_command_help(None, "config").unwrap();
+        assert!(entry.contains("config set default-priority"));
+        assert!(entry.contains("config get holder-prod-hourly-cap"));
+        assert!(entry.contains("config set holder-prod-mode"));
+        assert!(entry.contains("config set holder-prod-quiet-minutes"));
+        assert!(!entry.contains("holder-prod-report"));
     }
 
     #[test]
