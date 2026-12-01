@@ -16,6 +16,8 @@ import sys
 import time
 import uuid
 
+import group_scenarios
+
 SENDER = "fixture-person"
 
 
@@ -28,26 +30,35 @@ def wait_for(check, seconds, label):
     raise RuntimeError(f"timed out waiting for {label}")
 
 
-def read_rows(database, sql):
+def read_rows(database, sql, params=()):
     if not database.exists():
         return []
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as connection:
-        return connection.execute(sql).fetchall()
+        return connection.execute(sql, params).fetchall()
 
 
 def request(args, **kwargs):
     return json.loads(subprocess.check_output(args, timeout=30, **kwargs))
 
 
-def recipient(path, body=None):
-    identity = Path(os.environ["E2E_RECEIVER"])
-    args = ["curl", "--silent", "--show-error", "--fail-with-body",
-            "--cacert", os.environ["HARKLIGHT_CA_FILE"], "--cert", str(identity / "identity.pem"),
-            "--key", str(identity / "identity.key"), "-H", "Harklight-Features: shared_messages"]
+def recipient(path, body=None, *, identity="E2E_RECEIVER", groups=True, expect=200):
+    directory = Path(os.environ[identity])
+    features = "shared_messages,groups" if groups else "shared_messages"
+    args = ["curl", "--silent", "--show-error", "--max-time", "20", "--write-out", "\n%{http_code}",
+            "--cacert", os.environ["HARKLIGHT_CA_FILE"], "--cert", str(directory / "identity.pem"),
+            "--key", str(directory / "identity.key"), "-H", f"Harklight-Features: {features}"]
     if body is not None:
         args += ["-H", f"Idempotency-Key: {uuid.uuid4()}", "-H", "Content-Type: application/json",
                  "--data", json.dumps(body)]
-    return request([*args, "https://localhost:" + os.environ["HARKLIGHT_DEVICE_PORT"] + path])
+    output = subprocess.check_output(
+        [*args, "https://localhost:" + os.environ["HARKLIGHT_DEVICE_PORT"] + path],
+        text=True, timeout=25,
+    )
+    body, _, code = output.rpartition("\n")
+    if int(code) != expect:
+        raise RuntimeError(f"unexpected stock Server HTTP status at {path}: {code}, expected {expect}")
+    value = json.loads(body)
+    return value if expect == 200 else (int(code), value)
 
 
 def digest(path):
@@ -58,6 +69,12 @@ def digest(path):
     return checksum.hexdigest()
 
 
+def record_cleanup_target(kind, value):
+    if path := os.environ.get("E2E_CLEANUP_TARGETS"):
+        with open(path, "a", encoding="ascii") as targets:
+            targets.write(f"{kind} {value}\n")
+
+
 @contextmanager
 def watcher(relay, root, env, log):
     process = subprocess.Popen(
@@ -65,6 +82,7 @@ def watcher(relay, root, env, log):
          "--state-dir", root / "relay-state"], cwd=root / "relay",
         env=env, stdout=log, stderr=log, start_new_session=True)
     try:
+        record_cleanup_target("group", process.pid)
         yield process
         process.send_signal(signal.SIGTERM)
         if process.wait(timeout=10) != 0:
@@ -91,14 +109,15 @@ def main(archive, root, smoke_path):
     relay = package / "optional/harklight-people-relay/source/relay.py"
     agent = Path(os.environ["E2E_REAL_AGENT"])
     manifest = json.loads(relay.with_name("SOURCE.json").read_text())
-    assert manifest["tree"] == "0266df678aab4f482cc0cfae88c98a23220d8282"
-    for name, path in (("archive", archive), ("gateway", gateway), ("cli", cli), ("relay", relay), ("agent", agent)):
+    assert manifest["tree"] == "95a8aeaf548156a4a6b905b7e50c4525d2c6d45d"
+    for name, path in (("gateway", gateway), ("cli", cli), ("relay", relay), ("agent", agent)):
         print(f"{name} SHA-256 {digest(path)}")
     print(f"relay tree {manifest['tree']}")
     expected = json.loads((package / "package.json").read_text())["version"]
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
+    record_cleanup_target("port", port)
 
     env = {
         "PATH": os.pathsep.join(map(str, [root / "tools", package / "bin", agent.parent, os.environ["PATH"]])),
@@ -122,7 +141,7 @@ def main(archive, root, smoke_path):
     descriptor.write_text(json.dumps({"cliToken": "tbc_" + secrets.token_urlsafe(24)}))
     (root / "relay.json").write_text(json.dumps({
         "connection": os.environ["E2E_IDENTITY"], "sender": "app:relay-e2e",
-        "users": {SENDER: os.environ["E2E_PERSON"]},
+        "users": {SENDER: os.environ["E2E_PERSON"], "group-member": os.environ["E2E_MEMBER"]},
     }))
     seed = """
       for {label, action} <- [
@@ -176,15 +195,26 @@ exec "$E2E_REAL_TIGHTBEAM" "$@"
             if line.startswith("RELAY_PROOF_SEED:"):
                 print(line)
         result.check_returncode()
-        with smoke.start_gateway(gateway, root, env, port, None, gateway_log, expected):
+        with smoke.start_gateway(gateway, root, env, port, None, gateway_log, expected,
+                                 on_start=lambda pid: record_cleanup_target("group", pid)):
             print(f"packaged gateway {expected}: verified owned process and sole loopback listener")
             readiness = tb("relay", "people-wait", {"limit": 1, "timeout_ms": 20})
             assert readiness == {"records": []}, readiness
             print("PASS bounded authenticated packaged people-wait")
+            if os.environ["E2E_GROUPS_DISABLED"] == "1":
+                group_scenarios.run(root, tb, relay, relay_env, watch_log, watcher,
+                                    wait_for, read_rows, recipient)
+                return
+
             with watcher(relay, root, relay_env, watch_log) as process:
                 # The wrapper observes invocation before broker registration. The
                 # ordinary people_messages tests deterministically cover parking.
                 wait_for(wait_marker.exists, 10, "watcher invoking authenticated wait")
+                if os.environ.get("E2E_FAIL_AFTER_WATCHER_READY") == "1":
+                    if process.poll() is not None:
+                        raise RuntimeError("relay watcher exited before the cleanup fault")
+                    print("PAIR_FAULT authenticated gateway ready and watcher active", flush=True)
+                    raise SystemExit(47)
                 process.send_signal(signal.SIGSTOP)
                 try:
                     record = tb("sender", "people-send", {
@@ -216,7 +246,8 @@ exec "$E2E_REAL_TIGHTBEAM" "$@"
                          30, "replay advancing relay checkpoint")
                 assert read_rows(gateway_db, "SELECT wakeId FROM people_events WHERE kind='chat'") == wakes
                 print("PASS accepted Chat replay retained one durable wake and advanced checkpoint")
-    print("PASS packaged watcher, gateway, and listener shutdown")
+            group_scenarios.run(root, tb, relay, relay_env, watch_log, watcher,
+                                wait_for, read_rows, recipient)
 
 
 if __name__ == "__main__":

@@ -1119,7 +1119,7 @@ defmodule Tightbeam.HarklightWakesTest do
     refute_received {:receipt, _}
   end
 
-  test "Agent 0.2 send settles by operation ID and binds the server item", %{db: db, call: call} do
+  test "Progress with Chat settles as FYI and routes replies across updates", %{db: db, call: call} do
     new_handle = "a04e215a-59f6-45e9-801c-f28fff255dbd"
 
     metadata = %{
@@ -1172,6 +1172,26 @@ defmodule Tightbeam.HarklightWakesTest do
 
         {JSON.encode!(%{"kind" => "outcome_unknown", "op_id" => key}), 7}
 
+      [
+        "progress",
+        "--session",
+        ^new_handle,
+        "--request",
+        "server-item",
+        "--percent",
+        "42",
+        "--stage",
+        "Review",
+        "--op-id",
+        key
+      ] ->
+        {JSON.encode!(%{
+           "kind" => "committed",
+           "operation" => "progress",
+           "op_id" => key,
+           "response" => %{"message" => %{"item_id" => "server-item", "revision" => 2}}
+         }), 0}
+
       ["retry", "--op-id", key, "--journal-id", "journal-1"] ->
         {JSON.encode!(%{
            "kind" => "committed",
@@ -1197,7 +1217,8 @@ defmodule Tightbeam.HarklightWakesTest do
       sender_id: "sender",
       title: "A new send",
       progress: 4,
-      progress_stage: "Start"
+      progress_stage: "Start",
+      reply: true
     }
 
     assert %{outcome: "outcome_unknown", op_id: key} =
@@ -1205,11 +1226,46 @@ defmodule Tightbeam.HarklightWakesTest do
 
     refute Map.has_key?(pending, :message_id)
 
-    assert %{outcome: "committed", message_id: "server-item", wake_effect: "subscribed"} =
+    assert %{
+             outcome: "committed",
+             message_id: "server-item",
+             wake_effect: "subscribed",
+             progress_chat_notice: notice
+           } =
              HarklightSend.settle(db, %{call | params: %{op_id: key}}, runner: runner)
 
     assert %{state: "committed", message_id: "server-item", op_id: ^key} =
              HarklightLifecycle.lookup(db, "server-item")
+
+    assert notice =~ "remains an updatable FYI"
+
+    assert :ok =
+             HarklightWakes.capture_feed(
+               db,
+               new_handle,
+               3,
+               [feed_chat(3, "server-item", "before-update")],
+               :live
+             )
+
+    update = %{call | params: %{message_id: "server-item", percent: 42, stage: "Review"}}
+
+    assert %{outcome: "committed", revision: 2, wake_effect: "kept"} =
+             HarklightSend.change_request(db, update, "progress", runner: runner)
+
+    entry = put_in(feed_chat(5, "server-item", "after-update"), ["data", "request_revision"], 2)
+    assert :ok = HarklightWakes.capture_feed(db, new_handle, 5, [entry], :live)
+
+    assert {:ok, [["server-item", origin], ["server-item", origin]]} =
+             DB.query(
+               db,
+               """
+               SELECT entries.messageId, wakes.sessionKey FROM harklight_wake_entries entries
+               JOIN wakes ON wakes.wakeId = entries.wakeId ORDER BY entries.feedCursor
+               """
+             )
+
+    assert origin == call.session_key
   end
 
   test "Agent 0.2 Progress settles its exact operation against a migrated item", %{

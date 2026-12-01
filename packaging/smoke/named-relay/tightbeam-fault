@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""Lose one real people-event acceptance response after Tightbeam commits."""
+"""Lose one real people-event acceptance response after Tightbeam commits.
+
+Without E2E_LOST_ACCEPT_MATCH (the named scenario) the first successful
+people-event loses its response, as before. With it, only a people-event whose
+--json payload contains every field of the match object loses its response,
+and only after Tightbeam returned a normal, non-duplicate acceptance. The
+marker then records the matched event's identity (no content).
+"""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -8,12 +16,45 @@ import sys
 args = sys.argv[1:]
 cli = os.environ["E2E_REAL_TIGHTBEAM"]
 marker = Path(os.environ["E2E_LOST_ACCEPT"])
+match = os.environ.get("E2E_LOST_ACCEPT_MATCH")
+
+
+def contains(payload, want):
+    for key, value in want.items():
+        if isinstance(value, dict):
+            if not isinstance(payload.get(key), dict) or not contains(payload[key], value):
+                return False
+        elif payload.get(key) != value:
+            return False
+    return True
+
+
 if args[0] != "people-event" or marker.exists():
     os.execv(cli, [cli, *args])
+payload = None
+if match:
+    payload = json.loads(args[args.index("--json") + 1])
+    if not contains(payload, json.loads(match)):
+        os.execv(cli, [cli, *args])
 result = subprocess.run([cli, *args], capture_output=True)
 if result.returncode != 0:
     sys.stdout.buffer.write(result.stdout)
     sys.stderr.buffer.write(result.stderr)
     sys.exit(result.returncode)
-marker.write_text("committed")
+if payload is None:
+    marker.write_text("committed")
+    sys.exit(1)
+response = json.loads(result.stdout)
+if response.get("accepted") is not True or response.get("duplicate") is not False:
+    # Not a fresh acceptance: pass it through unchanged and keep waiting.
+    sys.stdout.buffer.write(result.stdout)
+    sys.exit(0)
+# Publish the marker atomically so a waiter never reads a partial record.
+staged = marker.with_name(marker.name + ".partial")
+staged.write_text(json.dumps({
+    "kind": payload["kind"], "event_id": payload["event_id"],
+    "remote_conversation_id": payload["remote_conversation_id"],
+    "accepted": True, "duplicate": False,
+}, sort_keys=True))
+os.replace(staged, marker)
 sys.exit(1)
