@@ -233,8 +233,29 @@ defmodule Tightbeam.ReleaseCandidateWorkflowTest do
     assert workflow =~ "test \"$(git rev-parse HEAD)\" = \"$CANDIDATE_SHA\""
     assert workflow =~ ~s(+refs/heads/0.1.*:refs/remotes/origin/0.1.*)
     assert workflow =~ "protected_ref=$(sh scripts/highest_0_1_branch.sh)"
-    assert workflow =~ "platform: linux-x86_64"
-    assert workflow =~ "platform: darwin-aarch64"
+    assert workflow =~
+             ~s(platforms='[{"os":"ubuntu-latest","platform":"linux-x86_64"},{"os":"macos-latest","platform":"darwin-aarch64"}]')
+
+    assert workflow =~ "include: ${{ fromJSON(needs.metadata.outputs.platforms) }}"
+
+    # A Linux-only one-off candidate is manual-only, bound to its exact branch head,
+    # and never produces the artifacts publish-release consumes.
+    assert workflow =~ ~s(- "!release-candidate/linux-only/**")
+    assert workflow =~ "linux_only:\n        description:"
+    assert workflow =~ "default: false"
+    assert workflow =~ ~s(platforms='[{"os":"ubuntu-latest","platform":"linux-x86_64"}]')
+    assert workflow =~ "release-candidate/linux-only/* branches require linux_only=true"
+
+    assert workflow =~
+             ~s([ "$GITHUB_WORKFLOW_REF" = "clickety-clacks/tightbeam/.github/workflows/release-candidate.yml@refs/heads/$CANDIDATE_BRANCH" ])
+
+    [_, linux_only_jobs] = String.split(workflow, "\n  linux-only-smoke:\n", parts: 2)
+    assert linux_only_jobs =~ "runs-on: ubuntu-24.04"
+    assert linux_only_jobs =~ "readelf -V"
+    assert linux_only_jobs =~ "linux-only-candidate-proof-${{ needs.metadata.outputs.candidate_sha }}"
+    assert linux_only_jobs =~ ~s(releasable: false)
+    refute linux_only_jobs =~ "name: release-candidate-proof-"
+    refute linux_only_jobs =~ "name: release-candidate-stage-"
     assert workflow =~ "sh packaging/assemble.sh"
 
     ci_workflow = File.read!(@ci_workflow)
@@ -252,7 +273,8 @@ defmodule Tightbeam.ReleaseCandidateWorkflowTest do
     [before_proof, proof_job] = String.split(workflow, "\n  proof:\n", parts: 2)
 
     assert workflow =~ "package:\n    needs: [metadata, test]"
-    assert workflow =~ "proof:\n    needs: [metadata, package]\n    if: ${{ success() }}"
+    assert workflow =~
+             "proof:\n    needs: [metadata, package]\n    if: ${{ success() && needs.metadata.outputs.linux_only != 'true' }}"
     refute before_proof =~ "release-candidate-proof-"
     assert proof_job =~ "release-candidate-proof-${{ needs.metadata.outputs.candidate_sha }}"
     assert proof_job =~ "verify_release_candidate_stage.py create"
