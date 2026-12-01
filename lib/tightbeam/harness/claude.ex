@@ -40,6 +40,11 @@ defmodule Tightbeam.Harness.Claude do
   def credential_provider, do: :anthropic
 
   @impl true
+  defdelegate recovery_probe(base_dir, db, route, deadline),
+    to: __MODULE__.RecoveryProbe,
+    as: :run
+
+  @impl true
   def credential_env_vars, do: @credential_env_vars |> Map.values() |> Enum.sort()
 
   @impl true

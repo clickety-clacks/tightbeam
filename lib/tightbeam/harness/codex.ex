@@ -74,6 +74,11 @@ defmodule Tightbeam.Harness.Codex do
   def credential_provider, do: :openai
 
   @impl true
+  defdelegate recovery_probe(base_dir, db, route, deadline),
+    to: __MODULE__.RecoveryProbe,
+    as: :run
+
+  @impl true
   def credential_env_vars, do: []
 
   @impl true

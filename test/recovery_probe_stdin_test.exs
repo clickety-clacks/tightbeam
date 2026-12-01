@@ -1,8 +1,8 @@
 defmodule Tightbeam.RecoveryProbeStdinTest do
   use Tightbeam.TestCase, async: false
 
-  alias Tightbeam.{DB, Placement}
-  alias Tightbeam.Harness.{Claude, ClaudeCli, RecoveryProbe, Support}
+  alias Tightbeam.{Credentials, DB, Harness, Homes, Placement}
+  alias Tightbeam.Harness.{Claude, ClaudeCli, Support}
 
   @codex_help ~w(--ephemeral --ignore-user-config --ignore-rules --skip-git-repo-check -C -m -s -c
                  --disable --output-schema --json)
@@ -22,7 +22,7 @@ defmodule Tightbeam.RecoveryProbeStdinTest do
 
   # Every CLI call reads standard input to end of file before answering, as
   # `codex exec` does. The check call also fails unless that input is empty.
-  defp fake_cli!(dir, name, help, features, version \\ "2.1.322") do
+  defp fake_cli!(dir, name, help, features, version \\ "2.1.322", request \\ ":") do
     path = Path.join(dir, name)
 
     File.write!(path, """
@@ -33,7 +33,7 @@ defmodule Tightbeam.RecoveryProbeStdinTest do
       "--version ") echo "#{version} (Claude Code)" ;;
       "exec --help"|"--help ") echo "#{Enum.join(help, " ")}" ;;
       "features list") echo "#{Enum.join(features, " ")}" ;;
-      *) touch "$0.called" ;;
+      *) printf '%s\\n' "$@" > "$0.called"; #{request} ;;
     esac
     """)
 
@@ -82,7 +82,7 @@ defmodule Tightbeam.RecoveryProbeStdinTest do
     }
 
     started = System.monotonic_time(:millisecond)
-    result = RecoveryProbe.run_route(dir, ctx.db, route, timeout_ms)
+    result = Harness.run_recovery_probe(dir, ctx.db, route, timeout_ms)
     {result, System.monotonic_time(:millisecond) - started}
   end
 
@@ -94,6 +94,59 @@ defmodule Tightbeam.RecoveryProbeStdinTest do
     binary = fake_cli!(ctx.tmp_dir, "codex", @codex_help, @codex_features)
     assert {{:succeeded, nil}, elapsed} = run(ctx, "codex", binary, nil, 20_000)
     assert elapsed < 15_000
+    assert File.read!(binary <> ".called") =~ "-m\nfixture-model\n-s\nread-only\n"
+  end
+
+  test "recovery capability follows the registered adapter and requires a complete shared route" do
+    route = %{
+      "harness" => "codex",
+      "host" => "stdinhost",
+      "model" => "m",
+      "sharedAccount" => "shared"
+    }
+
+    assert Harness.recovery_probe_supported?(route)
+    assert Harness.recovery_probe_supported?(%{route | "harness" => "claude"})
+    assert Harness.recovery_probe_harnesses(:openai) == ["codex"]
+    assert Harness.recovery_probe_harnesses(:anthropic) == ["claude"]
+    assert Harness.recovery_probe_harnesses(:opencode_go) == []
+
+    for unsupported <- [
+          %{route | "harness" => "pi"},
+          %{route | "harness" => "unknown"},
+          %{route | "host" => ""},
+          %{route | "sharedAccount" => "other"},
+          Map.delete(route, "model")
+        ] do
+      refute Harness.recovery_probe_supported?(unsupported)
+
+      assert {:uncheckable, "the constituent route cannot be resolved"} =
+               Harness.run_recovery_probe("unused", :unused_db, unsupported, 1_000)
+    end
+  end
+
+  @tag :tmp_dir
+  test "Codex probe failure is bounded and a spent deadline is inconclusive", ctx do
+    with_fixture_path(ctx.tmp_dir)
+    over_limit = String.duplicate("x", 600)
+
+    binary =
+      fake_cli!(
+        ctx.tmp_dir,
+        "codex",
+        @codex_help,
+        @codex_features,
+        "fixture version",
+        "printf '%s' '#{over_limit}' >&2; exit 17"
+      )
+
+    assert {{:inconclusive, "recovery check timed out during binary selection"}, _} =
+             run(ctx, "codex", binary, nil, 0)
+
+    refute File.exists?(binary <> ".called")
+
+    assert {{:failed, excerpt}, _} = run(ctx, "codex", binary, nil, 20_000)
+    assert excerpt == String.duplicate("x", 512)
   end
 
   @tag :tmp_dir
@@ -165,6 +218,37 @@ defmodule Tightbeam.RecoveryProbeStdinTest do
     fake_claude_adapter!(ctx.tmp_dir)
     binary = fake_cli!(ctx.tmp_dir, "claude", @claude_help, [])
     assert {{:succeeded, nil}, _} = run(ctx, "claude", binary, nil, 20_000)
+    assert File.read!(binary <> ".called") =~ "--model\nfixture-model\n--safe-mode\n"
+  end
+
+  @tag :tmp_dir
+  test "Claude injects a key only for its stored API-key kind", ctx do
+    fake_claude_adapter!(ctx.tmp_dir)
+    home = Homes.home_path(ctx.tmp_dir, "stdinhost", :claude)
+    metadata = Path.join(home, ".tightbeam/credential.json")
+    File.mkdir_p!(Path.dirname(metadata))
+    File.write!(Path.join(home, ".credentials.json"), "fixture-key")
+    File.write!(metadata, JSON.encode!(%{kind: "api_key"}))
+
+    server = Credentials.server("stdinhost")
+    start_supervised!({Credentials, name: server, base_dir: ctx.tmp_dir, machine: "stdinhost"})
+    assert Credentials.kind(:anthropic, server) == :api_key
+
+    binary =
+      fake_cli!(
+        ctx.tmp_dir,
+        "claude",
+        @claude_help,
+        [],
+        "2.1.322",
+        ~S([ "$CLAUDE_CONFIG_DIR" = "$HOME" ] && [ "$ANTHROPIC_API_KEY" = "fixture-key" ])
+      )
+
+    assert {{:succeeded, nil}, _} = run(ctx, "claude", binary, nil, 20_000)
+
+    File.write!(metadata, JSON.encode!(%{kind: "subscription"}))
+    assert Credentials.kind(:anthropic, server) == :subscription
+    assert {{:failed, ""}, _} = run(ctx, "claude", binary, nil, 20_000)
   end
 
   @tag :tmp_dir

@@ -745,14 +745,14 @@ defmodule Tightbeam.RateLimitReleaseTest do
   end
 
   test "OpenAI credential change rechecks an open Codex usage-limit hold", %{db: db} do
-    for key <- ["c1", "c2"] do
+    for {key, host} <- [{"c1", "testhost"}, {"c2", "testhost"}, {"c3", "otherhost"}] do
       Org.create(db, %{
         session_key: key,
         display_name: key,
         owner_user_id: "tester",
         origin: "user:tester",
         archetype: "coder",
-        host: "testhost",
+        host: host,
         harness: "codex",
         provider: "openai",
         model: Tightbeam.Model.new("gpt-5")
@@ -761,26 +761,49 @@ defmodule Tightbeam.RateLimitReleaseTest do
       fail_turn(db, key, @codex_error)
     end
 
-    assert {:ok, [[incident_id, opened_at]]} =
+    error = reset_error(System.system_time(:millisecond) + 3_600_000)
+    fail_turn(db, "k1", error)
+    fail_turn(db, "k2", error)
+
+    assert {:ok,
+            [
+              ["claude", "testhost", claude_due],
+              ["codex", "otherhost", other_due],
+              ["codex", "testhost", codex_due]
+            ]} = recovery_deadlines(db)
+
+    assert :ok = RecoverySchedule.credential_changed(db, :opencode_go, "testhost")
+
+    assert {:ok, [["codex", "testhost", ^codex_due]]} =
              DB.query(
                db,
-               "SELECT id,openedAt FROM harness_health_incidents WHERE harness='codex' AND state='open' AND failureClass='rate-limit-dead'"
+               """
+               SELECT i.harness,i.host,s.dueAt FROM harness_health_incidents i
+               JOIN harness_health_recovery_schedules s ON s.holdId=i.id
+               WHERE i.harness='codex' AND i.host='testhost' AND i.state='open'
+                 AND i.failureClass='rate-limit-dead' AND s.dueAt=i.openedAt+120000
+               """
              )
 
-    assert {:ok, [[initial_due]]} =
-             DB.query(db, "SELECT dueAt FROM harness_health_recovery_schedules WHERE holdId=?1", [
-               incident_id
-             ])
-
-    assert initial_due == opened_at + 120_000
     assert :ok = RecoverySchedule.credential_changed(db, :openai, "testhost")
 
-    assert {:ok, [[due_at]]} =
-             DB.query(db, "SELECT dueAt FROM harness_health_recovery_schedules WHERE holdId=?1", [
-               incident_id
-             ])
+    assert {:ok,
+            [
+              ["claude", "testhost", ^claude_due],
+              ["codex", "otherhost", ^other_due],
+              ["codex", "testhost", due_at]
+            ]} = recovery_deadlines(db)
 
     assert due_at <= System.system_time(:millisecond)
+  end
+
+  defp recovery_deadlines(db) do
+    DB.query(db, """
+    SELECT i.harness,i.host,s.dueAt FROM harness_health_incidents i
+    JOIN harness_health_recovery_schedules s ON s.holdId=i.id
+    WHERE i.state='open' AND i.failureClass='rate-limit-dead'
+    ORDER BY i.harness,i.host
+    """)
   end
 
   defp upgrade_without_owners!(db) do

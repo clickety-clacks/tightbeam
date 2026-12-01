@@ -2,7 +2,7 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
   @moduledoc false
   require Logger
 
-  alias Tightbeam.{DB, Id, Rules}
+  alias Tightbeam.{DB, Harness, Id, Rules}
   alias Tightbeam.DB.Txn
   alias Tightbeam.HarnessHealth.RecoveryScheduler
   alias Tightbeam.RowReactions.Snapshot
@@ -180,7 +180,7 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
          {:ok, settings, _digest} <- policy() do
       eligible?(hold, settings) and
         Enum.all?(routes, fn route ->
-          Tightbeam.Harness.RecoveryProbe.supported_route?(route) and
+          Harness.recovery_probe_supported?(route) and
             not is_nil(Tightbeam.Placement.host_in_txn(txn, "", route["host"]))
         end)
     else
@@ -249,7 +249,32 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
   end
 
   @doc "Recheck open usage-limit holds after the harness credential changes."
-  defdelegate credential_changed(db, provider, host), to: Tightbeam.Harness.RecoveryProbe
+  def credential_changed(db, provider, host) when is_atom(provider) and is_binary(host) do
+    with [_ | _] = harnesses <- Harness.recovery_probe_harnesses(provider),
+         {:ok, rows} <-
+           DB.query(
+             db,
+             """
+             SELECT id FROM harness_health_incidents
+             WHERE harness IN (SELECT value FROM json_each(?1))
+               AND host=?2 AND failureClass='rate-limit-dead' AND state='open'
+             """,
+             [JSON.encode!(harnesses), host]
+           ) do
+      Enum.reduce_while(rows, :ok, fn [id], :ok ->
+        case retry_now(db, id) do
+          {:ok, _} -> {:cont, :ok}
+          {:already_running, _} -> {:cont, :ok}
+          {:error, reason} -> {:halt, {:error, reason}}
+        end
+      end)
+    else
+      [] -> :ok
+      {:error, error} -> {:error, error}
+    end
+  end
+
+  def credential_changed(_db, _provider, _host), do: :ok
 
   @doc false
   def operator_requested_in_txn?(txn, hold_id, cycle_id) do

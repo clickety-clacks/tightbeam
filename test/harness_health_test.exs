@@ -5332,7 +5332,7 @@ defmodule Tightbeam.HarnessHealthTest do
   end
 
   defp codex_recovery_binary_selection!(node, adapter_root, path, pin) do
-    script = RecoveryCheck.binary_selection_program("codex")
+    script = Tightbeam.Harness.Codex.RecoveryProbe.binary_selection_program()
 
     {output, 0} =
       System.cmd(

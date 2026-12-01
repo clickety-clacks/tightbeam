@@ -194,7 +194,7 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
            DB.owed_work()
 
            result =
-             Tightbeam.Harness.RecoveryProbe.run_route(
+             Harness.run_recovery_probe(
                base_dir,
                db,
                check.route,
@@ -210,9 +210,6 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
         record_result(db, check, {:inconclusive, diagnostic(reason)})
     end
   end
-
-  @doc false
-  defdelegate binary_selection_program(harness), to: Tightbeam.Harness.RecoveryProbe
 
   defp record_result(db, check, {outcome, excerpt}) do
     now = System.system_time(:millisecond)
@@ -335,14 +332,14 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
       Enum.map_join(rows, "\n", fn [harness, host, model, outcome, excerpt] ->
         label = "#{harness} on #{host} (#{model})"
 
-        case {outcome, Tightbeam.HarnessHealth.classify_turn_failure(excerpt)} do
+        case {outcome, Harness.recovery_probe_failure_class(excerpt)} do
           {"succeeded", _} ->
             "#{label}: probe succeeded"
 
-          {"failed", "rate-limit-dead"} ->
+          {"failed", :quota} ->
             "#{label}: still over limit; provider response: #{excerpt}"
 
-          {"failed", "auth-dead"} ->
+          {"failed", :credentials} ->
             "#{label}: credential refused; sign in again. Provider response: #{excerpt}"
 
           {"failed", _} ->

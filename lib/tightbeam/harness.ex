@@ -32,7 +32,7 @@ defmodule Tightbeam.Harness do
   #{@bundle_checklist}
   """
 
-  alias Tightbeam.Harness.{FailureEvidence, Fixture}
+  alias Tightbeam.Harness.{FailureEvidence, Fixture, RecoveryProbe}
 
   @type target :: map()
   @type launch_plan :: keyword()
@@ -50,6 +50,8 @@ defmodule Tightbeam.Harness do
   @type probe_result ::
           {:ok, %{bin: String.t(), version: String.t()}}
           | {:error, :not_found | {:exec_failed, String.t()} | launch_refusal()}
+  @type recovery_probe_result ::
+          {:succeeded | :failed | :inconclusive | :uncheckable, String.t() | nil}
   @type desired_home :: map()
   @type credential_liveness ::
           :live | {:dead, term()} | {:unknown, term()}
@@ -125,6 +127,11 @@ defmodule Tightbeam.Harness do
   @callback probe_cli(target()) ::
               {:ok, %{bin: String.t(), version: String.t()}}
               | {:error, :not_found | {:exec_failed, String.t()} | launch_refusal()}
+
+  @doc "Check one recovery route within an absolute monotonic deadline."
+  @callback recovery_probe(String.t(), GenServer.server(), map(), integer()) ::
+              recovery_probe_result()
+
   @type failure_context :: %{
           required(:origin) => :turn | :compactor,
           required(:model) => String.t() | nil,
@@ -152,7 +159,8 @@ defmodule Tightbeam.Harness do
   @doc "Whether a running turn accepts model tuning without replacing its conversation."
   @callback running_model_tuning_supported?() :: boolean()
 
-  @optional_callbacks failure_evidence: 2,
+  @optional_callbacks recovery_probe: 4,
+                      failure_evidence: 2,
                       reset_deadline: 2,
                       conversation_directory: 0,
                       preflight_launch: 3,
@@ -218,6 +226,52 @@ defmodule Tightbeam.Harness do
 
   @spec probe_cli(module(), target()) :: probe_result()
   def probe_cli(module, target), do: module.probe_cli(target)
+
+  @doc false
+  def recovery_probe_supported?(route), do: not is_nil(recovery_probe_adapter(route))
+
+  @doc false
+  def recovery_probe_harnesses(provider) do
+    for module <- all(),
+        recovery_probe?(module),
+        module.credential_provider() == provider,
+        do: module.wire_name()
+  end
+
+  @doc false
+  @spec run_recovery_probe(String.t(), GenServer.server(), map(), non_neg_integer()) ::
+          recovery_probe_result()
+  def run_recovery_probe(base_dir, db, route, timeout_ms) do
+    case recovery_probe_adapter(route) do
+      nil -> {:uncheckable, "the constituent route cannot be resolved"}
+      adapter -> RecoveryProbe.run(adapter, base_dir, db, route, timeout_ms)
+    end
+  end
+
+  @doc false
+  def recovery_probe_failure_class(excerpt) do
+    # Classify the stored excerpt so earlier checks also render with the same wording.
+    case FailureEvidence.classify_turn_failure(excerpt) do
+      "rate-limit-dead" -> :quota
+      "auth-dead" -> :credentials
+      _ -> nil
+    end
+  end
+
+  defp recovery_probe_adapter(%{
+         "harness" => harness,
+         "host" => host,
+         "model" => model,
+         "sharedAccount" => "shared"
+       })
+       when is_binary(host) and host != "" and is_binary(model) and model != "" do
+    Enum.find(all(), &(&1.wire_name() == harness and recovery_probe?(&1)))
+  end
+
+  defp recovery_probe_adapter(_route), do: nil
+
+  defp recovery_probe?(module),
+    do: Code.ensure_loaded?(module) and function_exported?(module, :recovery_probe, 4)
 
   @doc "Resolve the registered receiver's text limit; nil claims no fixed ACP text maximum."
   def submission_text_limit(nil), do: nil
