@@ -77,6 +77,37 @@ defmodule Tightbeam.CredentialsTest do
              MapSet.new([shared, additional, other_provider])
   end
 
+  test "native Claude preparation isolates a new home and cancellation preserves the old login",
+       %{base: base} do
+    host = "fixture-host"
+    server =
+      start_supervised!(
+        {Credentials, name: :native_claude_fixture, machine: host, base_dir: base}
+      )
+    canonical = Tightbeam.Homes.home_path(base, host, :claude)
+    old_path = Credentials.credential_path(base, host, :anthropic)
+    File.mkdir_p!(canonical)
+    File.write!(old_path, "prior synthetic login")
+
+    assert {:ok, path, lease} = Credentials.begin_native_claude_onboard(server)
+    assert path == Tightbeam.Homes.claude_epoch_home(canonical, lease)
+    assert File.read_link!(Path.join(path, "projects")) == Path.join(canonical, "projects")
+    assert File.ls!(path) == ["projects"]
+    assert Bitwise.band(File.stat!(path).mode, 0o777) == 0o700
+
+    prepared_credential = Path.join(path, ".credentials.json")
+    File.write!(prepared_credential, "pending synthetic login")
+    assert prepared_credential in Credentials.credential_secret_paths(base)
+
+    assert {:error, :native_login_finish_required} =
+             Credentials.finish_onboard(:anthropic, :subscription, lease, server)
+
+    assert :ok = Credentials.cancel_onboard(:anthropic, lease, server)
+    refute File.exists?(path)
+    assert File.read!(old_path) == "prior synthetic login"
+    assert File.dir?(Path.join(canonical, "projects"))
+  end
+
   test "account staging is bound to its selected slot and cannot consume a legacy lease", %{
     base: base
   } do

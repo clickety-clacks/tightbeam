@@ -313,8 +313,12 @@ defmodule Tightbeam.Credentials do
     do: GenServer.call(server, {:begin_onboard, provider}, :infinity)
 
   @doc false
-  def begin_account_onboard(provider, account, server),
-    do: GenServer.call(server, {:begin_account_onboard, provider, account}, :infinity)
+  def begin_native_claude_onboard(server),
+    do: GenServer.call(server, {:begin_onboard, :anthropic, :native_cli}, :infinity)
+
+  @doc false
+  def begin_account_onboard(provider, account, server, mode \\ :staged_file),
+    do: GenServer.call(server, {:begin_account_onboard, provider, account, mode}, :infinity)
 
   @doc false
   def account_onboarding_stage(provider, account_id, lease_id, server),
@@ -609,7 +613,7 @@ defmodule Tightbeam.Credentials do
                       []
                   end
 
-                Enum.flat_map([shared | additional], &credential_in_directory(&1, provider))
+                Enum.flat_map([shared | additional], &credential_paths_in_slot(&1, provider))
               end)
 
             {:ok, %File.Stat{}} ->
@@ -630,6 +634,23 @@ defmodule Tightbeam.Credentials do
         []
     end
   end
+
+  defp credential_paths_in_slot(home, :anthropic) do
+    root = Homes.claude_epoch_root(home)
+
+    epochs =
+      case directory_entries(root) do
+        {:ok, entries} ->
+          Enum.flat_map(entries, &credential_in_directory(Path.join(root, &1), :anthropic))
+
+        _ ->
+          []
+      end
+
+    credential_in_directory(home, :anthropic) ++ epochs
+  end
+
+  defp credential_paths_in_slot(home, provider), do: credential_in_directory(home, provider)
 
   defp credential_in_directory(directory, provider) do
     case File.lstat(directory) do
@@ -904,8 +925,18 @@ defmodule Tightbeam.Credentials do
     defer_credential_call(provider, request, from, state)
   end
 
-  def handle_call({:begin_account_onboard, provider, account}, _from, state)
-      when provider in [:openai, :anthropic] do
+  def handle_call(
+        {:begin_onboard, :anthropic, :native_cli} = request,
+        from,
+        %{park_pending: pending} = state
+      )
+      when is_map_key(pending, :anthropic) do
+    defer_credential_call(:anthropic, request, from, state)
+  end
+
+  def handle_call({:begin_account_onboard, provider, account, mode}, _from, state)
+      when (provider in [:openai, :anthropic] and mode == :staged_file) or
+             (provider == :anthropic and mode == :native_cli) do
     account_id = account["id"]
 
     with %{
@@ -923,19 +954,12 @@ defmodule Tightbeam.Credentials do
       if Map.has_key?(state.account_pending, account_id) do
         {:reply, {:error, :account_onboarding_in_progress}, state}
       else
-        path = onboarding_staging_path(state, provider)
-        lease_id = Tightbeam.Id.uuid4()
-        :ok = prepare_staging!(state, path)
+        lease =
+          state
+          |> prepare_onboarding_lease(provider, slot, mode)
+          |> Map.merge(%{provider: provider, slot: slot})
 
-        lease = %{
-          id: lease_id,
-          provider: provider,
-          slot: slot,
-          path: path,
-          expires_at: state.now.() + div(state.onboarding_lease_ms, 1000)
-        }
-
-        {:reply, {:ok, path, lease_id}, put_in(state.account_pending[account_id], lease)}
+        {:reply, {:ok, lease.path, lease.id}, put_in(state.account_pending[account_id], lease)}
       end
     else
       {:error, reason} -> {:reply, {:error, reason}, state}
@@ -972,6 +996,9 @@ defmodule Tightbeam.Credentials do
     state = expire_account_stage(state, account_id)
 
     case state.account_pending[account_id] do
+      %{id: ^lease_id, provider: ^provider, mode: :native_cli} ->
+        {:reply, {:error, :native_login_finish_required}, state}
+
       %{id: ^lease_id, provider: ^provider, path: path, slot: slot} ->
         db = state.provider_accounts_db
 
@@ -1003,29 +1030,11 @@ defmodule Tightbeam.Credentials do
     end
   end
 
-  def handle_call({:begin_onboard, provider}, _from, state) do
-    state = state |> cancel_status_reads(provider) |> expire_lease(provider)
-    {previous, pending} = Map.pop(state.pending, provider)
-    state = %{state | pending: pending}
+  def handle_call({:begin_onboard, provider}, _from, state),
+    do: begin_shared_onboard(state, provider, :staged_file)
 
-    if previous, do: cleanup_staging!(state, previous.path)
-
-    with :ok <- state.gate.(provider) do
-      path = onboarding_staging_path(state, provider)
-      lease_id = Tightbeam.Id.uuid4()
-      :ok = prepare_staging!(state, path)
-
-      lease = %{
-        id: lease_id,
-        path: path,
-        expires_at: state.now.() + div(state.onboarding_lease_ms, 1000)
-      }
-
-      {:reply, {:ok, path, lease_id}, put_in(state.pending[provider], lease)}
-    else
-      {:error, _reason} = error -> {:reply, error, state}
-    end
-  end
+  def handle_call({:begin_onboard, :anthropic, :native_cli}, _from, state),
+    do: begin_shared_onboard(state, :anthropic, :native_cli)
 
   def handle_call(
         {:begin_daemon_onboard, provider} = request,
@@ -1077,6 +1086,9 @@ defmodule Tightbeam.Credentials do
     state = state |> cancel_status_reads(provider) |> expire_lease(provider)
 
     case Map.fetch(state.pending, provider) do
+      {:ok, %{id: ^lease_id, mode: :native_cli}} ->
+        {:reply, {:error, :native_login_finish_required}, state}
+
       {:ok, %{id: ^lease_id, path: path}} ->
         {result, state} = finish_staged_onboard(state, provider, kind, path)
 
@@ -1105,9 +1117,13 @@ defmodule Tightbeam.Credentials do
     state = cancel_status_reads(state, provider)
 
     case Map.fetch(state.pending, provider) do
-      {:ok, %{id: ^lease_id, path: path}} ->
+      {:ok, %{id: ^lease_id, path: path} = lease} ->
         cleanup_staging!(state, path)
-        record_onboarding_failure!(state, provider, reason)
+
+        if Map.get(lease, :mode) != :native_cli do
+          record_onboarding_failure!(state, provider, reason)
+        end
+
         {:reply, :ok, update_in(state.pending, &Map.delete(&1, provider))}
 
       _missing_or_superseded ->
@@ -2834,6 +2850,60 @@ defmodule Tightbeam.Credentials do
     ])
   end
 
+  defp begin_shared_onboard(state, provider, mode) do
+    state = state |> cancel_status_reads(provider) |> expire_lease(provider)
+    {previous, pending} = Map.pop(state.pending, provider)
+    state = %{state | pending: pending}
+
+    if previous, do: cleanup_staging!(state, previous.path)
+
+    with :ok <- state.gate.(provider) do
+      lease = prepare_onboarding_lease(state, provider, "shared", mode)
+      {:reply, {:ok, lease.path, lease.id}, put_in(state.pending[provider], lease)}
+    else
+      {:error, _reason} = error -> {:reply, error, state}
+    end
+  end
+
+  defp prepare_onboarding_lease(state, provider, slot, mode) do
+    id = Tightbeam.Id.uuid4()
+
+    path =
+      case mode do
+        :staged_file ->
+          path = onboarding_staging_path(state, provider)
+          :ok = prepare_staging!(state, path)
+          path
+
+        :native_cli ->
+          slot_home = Homes.home_path(state.base_dir, state.machine, :claude, slot)
+          path = Homes.claude_epoch_home(slot_home, id)
+          :ok = prepare_native_home!(state, path)
+
+          :ok =
+            Homes.link_account_conversations(
+              credential_target(state),
+              state.machine,
+              Tightbeam.Harness.Claude,
+              path
+            )
+
+          path
+      end
+
+    %{id: id, path: path, mode: mode, expires_at: state.now.() + div(state.onboarding_lease_ms, 1000)}
+  end
+
+  defp prepare_native_home!(%{ssh: nil} = state, path) do
+    :ok = prepare_staging!(state, path)
+    File.chmod!(path, 0o700)
+  end
+
+  defp prepare_native_home!(state, path) do
+    quote = &Tightbeam.Harness.Support.shell_quote/1
+    remote_ok!(state, ["sh", "-c", quote.("umask 077; mkdir -p #{quote.(path)}")])
+  end
+
   defp prepare_staging!(%{ssh: nil}, path) do
     File.mkdir_p!(path)
     :ok
@@ -2849,7 +2919,7 @@ defmodule Tightbeam.Credentials do
   end
 
   defp cleanup_staging!(state, path) do
-    remote_ok!(state, ["rm", "-rf", "--", path])
+    remote_ok!(state, ["rm", "-rf", "--", Tightbeam.Harness.Support.shell_quote(path)])
   end
 
   defp remote_ok!(state, command) do
