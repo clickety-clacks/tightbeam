@@ -188,6 +188,53 @@ defmodule Tightbeam.ProviderAccounts do
     one(rows, fn [epoch, path] -> %{epoch: epoch, path: path} end)
   end
 
+  @doc false
+  def publish_claude_home(db, host, slot, %{epoch: epoch, path: path}, registration) do
+    alias Tightbeam.AccountWriter
+
+    {base_dir, ssh} = registration || {nil, nil}
+    now = System.system_time(:millisecond)
+
+    DB.transaction(db, fn txn ->
+      with :ok <- AccountWriter.idle_in_txn(txn, "claude:#{slot}@#{host}") do
+        rows =
+          Txn.q(
+            txn,
+            """
+            UPDATE provider_accounts SET
+              kind='subscription', loginState='signed_in', loginReason='ok',
+              identityReason=CASE WHEN identityKey IS NULL THEN 'not_exposed_by_provider' END,
+              signedInAt=MAX(COALESCE(signedInAt, 0)+1, ?3),
+              updatedAt=?3, rowVersion=MAX(rowVersion+1, ?3)
+            WHERE host=?1 AND harness='claude' AND slot=?2 AND loginState!='removed'
+              AND (?4 IS NULL OR EXISTS (
+                SELECT 1 FROM hosts WHERE name=?1 AND baseDir=?4 AND ssh IS ?5
+              ))
+            RETURNING id
+            """,
+            [host, slot, now, base_dir, ssh]
+          )
+
+        case rows do
+          [[id]] ->
+            Txn.q(
+              txn,
+              """
+              INSERT INTO account_home_epochs (accountId, epoch, path) VALUES (?1, ?2, ?3)
+              ON CONFLICT(accountId) DO UPDATE SET epoch=excluded.epoch, path=excluded.path
+              """,
+              [id, epoch, path]
+            )
+
+            :ok
+
+          [] ->
+            {:error, :account_not_available_for_sign_in}
+        end
+      end
+    end)
+  end
+
   @doc "Read the serving account and selection revision for a harness on a host."
   def serving(db \\ DB, harness, host) do
     {:ok, rows} =

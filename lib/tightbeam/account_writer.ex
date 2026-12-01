@@ -138,27 +138,33 @@ defmodule Tightbeam.AccountWriter do
     lease = Tightbeam.Id.uuid4()
 
     DB.transaction(db, fn txn ->
-      cond do
-        reserved?(txn, adapter_key) ->
-          {:error, :credential_writer_active}
+      with :ok <- idle_in_txn(txn, adapter_key) do
+        Txn.q(txn, "INSERT INTO account_writer_leases VALUES (?1, ?2, ?3)", [
+          adapter_key,
+          lease,
+          System.system_time(:millisecond)
+        ])
 
-        Txn.q(
-          txn,
-          "SELECT 1 FROM harness_processes WHERE adapterKey = ?1 AND resolvedAt IS NULL LIMIT 1",
-          [adapter_key]
-        ) != [] ->
-          {:error, :adapter_unresolved}
-
-        true ->
-          Txn.q(txn, "INSERT INTO account_writer_leases VALUES (?1, ?2, ?3)", [
-            adapter_key,
-            lease,
-            System.system_time(:millisecond)
-          ])
-
-          {:ok, lease}
+        {:ok, lease}
       end
     end)
+  end
+
+  def idle_in_txn(txn, adapter_key) do
+    cond do
+      reserved?(txn, adapter_key) ->
+        {:error, :credential_writer_active}
+
+      Txn.q(
+        txn,
+        "SELECT 1 FROM harness_processes WHERE adapterKey = ?1 AND resolvedAt IS NULL LIMIT 1",
+        [adapter_key]
+      ) != [] ->
+        {:error, :adapter_unresolved}
+
+      true ->
+        :ok
+    end
   end
 
   def reserved?(txn, adapter_key) do
