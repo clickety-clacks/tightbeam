@@ -431,6 +431,24 @@ defmodule Tightbeam.GatewayTest do
     def start_link({parent, opts}), do: GenServer.start_link(__MODULE__, {parent, opts})
     def init(state), do: {:ok, state}
 
+    def handle_call({:new_session, _model, _cwd, _mcp, _guidance}, _from, {parent, opts} = state) do
+      send(parent, :discovery_session_new)
+
+      case Keyword.get(opts, :on_new_session) do
+        callback when is_function(callback, 0) -> callback.()
+        _ -> :ok
+      end
+
+      {:reply, Keyword.get(opts, :new_session_result, {:ok, "review-created"}), state}
+    end
+
+    def handle_call(
+          {:new_session, model, cwd, mcp, guidance, _request_timeout},
+          from,
+          state
+        ),
+        do: handle_call({:new_session, model, cwd, mcp, guidance}, from, state)
+
     def handle_call({:knows_session?, sid}, _from, {parent, opts} = state) do
       send(parent, {:tune_residency_checked, sid})
       {:reply, Keyword.get(opts, :resident, true), state}
@@ -8536,6 +8554,153 @@ defmodule Tightbeam.GatewayTest do
 
     assert_receive {:ready_adapter_key, {:codex, "shared", "testhost"}}
     refute_receive {:adapter_key, _key}
+  end
+
+  test "ready adapter initializes a pointerless ordinary session once for discovery", ctx do
+    base = role_test_base("discovery-ready-new")
+    learn_engineering_identity!(base)
+    local = Placement.local_host_name()
+
+    ordinary =
+      Org.create(ctx.db, %{
+        session_key: "ready-discovery",
+        owner_user_id: "flynn",
+        display_name: "ready-discovery",
+        origin: "user:flynn",
+        archetype: "coder",
+        host: local,
+        harness: "claude",
+        provider: "anthropic",
+        model: Model.new("fable")
+      })
+
+    start_lane!(ctx.db, ordinary.session_key)
+
+    adapter =
+      start_supervised!(
+        {TuneAdapterStub,
+         {self(), resident: true, advertised_model_ids: {:ok, ["from-ready-pid"]}}}
+      )
+
+    start_supervised!({CoordinatorStub, {adapter, self()}})
+    config = gateway_config(base, ctx.db, 0)
+
+    assert is_nil(Org.current_pointer(ctx.db, ordinary.session_key))
+
+    assert Gateway.switchable_model_status(ordinary.session_key, ctx.db, config) == %{
+             status: "available",
+             ids: ["from-ready-pid"]
+           }
+
+    assert_receive :discovery_session_new
+
+    assert %{harness_session_id: "review-created"} =
+             Org.current_pointer(ctx.db, ordinary.session_key)
+
+    assert_receive {:advertised_model_ids_read, "review-created"}
+    assert_receive {:ready_adapter_key, {:claude, "shared", ^local}}
+    refute_receive {:adapter_key, _key}
+  end
+
+  test "discovery does not create a pointer for a retired session", ctx do
+    local = Placement.local_host_name()
+
+    retired =
+      Org.create(ctx.db, %{
+        session_key: "retired-discovery",
+        owner_user_id: "flynn",
+        display_name: "retired-discovery",
+        origin: "user:flynn",
+        archetype: "coder",
+        host: local,
+        harness: "claude",
+        provider: "anthropic",
+        model: Model.new("fable")
+      })
+
+    assert %{state: "retired"} = Org.retire(ctx.db, retired.session_key, "user:flynn")
+    start_lane!(ctx.db, retired.session_key)
+
+    adapter =
+      start_supervised!(
+        {TuneAdapterStub,
+         {self(), resident: true, advertised_model_ids: {:ok, ["from-ready-pid"]}}}
+      )
+
+    start_supervised!({CoordinatorStub, {adapter, self()}})
+
+    assert Gateway.switchable_model_status(retired.session_key, ctx.db, %{}) == %{
+             status: "unavailable",
+             ids: []
+           }
+
+    assert is_nil(Org.current_pointer(ctx.db, retired.session_key))
+    refute_receive :discovery_session_new
+  end
+
+  test "discovery rechecks active status before appending a new pointer", ctx do
+    base = role_test_base("discovery-retired-during-create")
+    learn_engineering_identity!(base)
+    local = Placement.local_host_name()
+
+    session =
+      Org.create(ctx.db, %{
+        session_key: "retired-during-discovery",
+        owner_user_id: "flynn",
+        display_name: "retired-during-discovery",
+        origin: "user:flynn",
+        archetype: "coder",
+        host: local,
+        harness: "claude",
+        provider: "anthropic",
+        model: Model.new("fable")
+      })
+
+    start_lane!(ctx.db, session.session_key)
+
+    adapter =
+      start_supervised!(
+        {TuneAdapterStub,
+         {self(),
+          resident: true,
+          on_new_session: fn -> Org.retire(ctx.db, session.session_key, "user:flynn") end}}
+      )
+
+    start_supervised!({CoordinatorStub, {adapter, self()}})
+    config = gateway_config(base, ctx.db, 0)
+
+    assert Gateway.switchable_model_status(session.session_key, ctx.db, config) == %{
+             status: "unavailable",
+             ids: []
+           }
+
+    assert_receive :discovery_session_new
+    assert %{state: "retired"} = Org.get(ctx.db, session.session_key)
+    assert is_nil(Org.current_pointer(ctx.db, session.session_key))
+    assert_receive {:tune_session_closed, "review-created"}
+  end
+
+  test "discovery leaves a pointerless ephemeral session lane alive", ctx do
+    session = create_session(ctx.db, "discovery-helper", "flynn", "caller")
+
+    assert {:ok, _} =
+             DB.transaction(
+               ctx.db,
+               &Tightbeam.Ephemeral.stamp_in_txn(&1, session.session_key, "caller")
+             )
+
+    lane = start_lane!(ctx.db, session.session_key)
+    adapter = start_supervised!({TuneAdapterStub, {self(), resident: true}})
+    start_supervised!({CoordinatorStub, {adapter, self()}})
+
+    assert Gateway.switchable_model_status(session.session_key, ctx.db, %{}) == %{
+             status: "unavailable",
+             ids: []
+           }
+
+    assert Process.alive?(lane)
+    assert is_nil(Org.current_pointer(ctx.db, session.session_key))
+    refute_receive :discovery_session_new
   end
 
   test "session status shows the latest turn refusal without claiming a running model", ctx do

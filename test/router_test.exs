@@ -40,6 +40,23 @@ defmodule Tightbeam.Wire.RouterTest do
     def handle_call({:fire_matching, _fact_id}, _from, state), do: {:reply, :ok, state}
   end
 
+  defmodule ColdDiscoveryCoordinatorStub do
+    use GenServer
+
+    def start_link(parent), do: GenServer.start_link(__MODULE__, parent)
+    def init(parent), do: {:ok, parent}
+
+    def handle_call({:ready_adapter, key}, _from, parent) do
+      send(parent, {:discovery_ready_lookup, key})
+      {:reply, {:error, :adapter_not_ready}, parent}
+    end
+
+    def handle_call({:adapter_for, key}, _from, parent) do
+      send(parent, {:discovery_cold_checkout, key})
+      {:reply, {:error, :unexpected_cold_checkout}, parent}
+    end
+  end
+
   test "unknown keys cannot create atoms or borrow another verb's parameters" do
     key = "unrecognized_wire_key_#{System.unique_integer([:positive])}"
     assert_raise ArgumentError, fn -> String.to_existing_atom(key) end
@@ -3544,6 +3561,39 @@ defmodule Tightbeam.Wire.RouterTest do
 
     assert admin_response.status == 200
     assert_receive {:switchable_model_status_read, ^session_key}
+  end
+
+  test "production discovery reader skips a cold Codex process through the owner route", ctx do
+    session_key = "cold-codex-discovery"
+
+    Org.create(ctx.db, %{
+      session_key: session_key,
+      display_name: session_key,
+      owner_user_id: ctx.device.user_id,
+      origin: "user:#{ctx.device.user_id}",
+      archetype: "default",
+      host: "testhost",
+      harness: "codex",
+      provider: "openai",
+      model: Model.new("gpt-5.6-sol")
+    })
+
+    coordinator = start_supervised!({ColdDiscoveryCoordinatorStub, self()})
+    readers = Gateway.session_status_readers(ctx.db, %{adapter_coordinator: coordinator})
+    opts = Keyword.put(ctx.opts, :switchable_model_status, readers.switchable_model_status)
+
+    response =
+      conn(:get, "/api/session-status?sessionKey=#{session_key}&switchableModelsOnly=true")
+      |> put_req_header("authorization", "Bearer " <> ctx.device.token)
+      |> Router.call(Router.init(opts))
+
+    assert response.status == 200
+    assert JSON.decode!(response.resp_body) == %{"status" => "unavailable", "ids" => []}
+    assert_receive {:discovery_ready_lookup, {:codex, "shared", "testhost"}}
+
+    # The production callback asks only for a ready instance. No adapter
+    # checkout means no ACP child, session/new, or Codex readiness prompt.
+    refute_receive {:discovery_cold_checkout, _key}
   end
 
   test "facts-read routes as a read verb and list sessions use createdAt on the wire", ctx do

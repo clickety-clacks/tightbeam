@@ -156,6 +156,39 @@ defmodule Tightbeam.Acp.AdapterTest do
                               end)
   end
 
+  test "discovery keeps exact IDs from grouped Codex model options" do
+    {adapter, capture_path} = start_adapter(harness: :codex, fail_mode: "review-grouped")
+
+    assert {:ok, sid} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+    assert {:ok, ["o3", "gpt-fixture[1m]"]} = Adapter.advertised_model_ids(adapter, sid)
+    refute Enum.any?(captured_requests(capture_path), &(&1["method"] == "session/prompt"))
+  end
+
+  test "advertised IDs follow complete set-config replies through the adapter worker" do
+    {adapter, capture_path} = start_adapter(harness: :codex, fail_mode: "review-edited-options")
+
+    assert {:ok, sid} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+    assert {:ok, ["gpt-new", "withdrawn"]} = Adapter.advertised_model_ids(adapter, sid)
+    assert :ok = Adapter.apply_model(adapter, sid, Model.new("gpt-new"))
+    assert {:ok, []} = Adapter.advertised_model_ids(adapter, sid)
+
+    assert Enum.any?(captured_requests(capture_path), fn request ->
+             request["method"] == "session/set_config_option" and
+               request["configId"] == "model" and request["value"] == "gpt-new"
+           end)
+
+    refute Enum.any?(captured_requests(capture_path), &(&1["method"] == "session/prompt"))
+  end
+
+  test "partial set-config replies preserve the last complete advertised ID list" do
+    {adapter, _capture_path} = start_adapter(harness: :codex, fail_mode: "review-partial-config")
+
+    assert {:ok, sid} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+    assert {:ok, ["gpt-new", "withdrawn"]} = Adapter.advertised_model_ids(adapter, sid)
+    assert :ok = Adapter.apply_model(adapter, sid, Model.new("gpt-new"))
+    assert {:ok, ["gpt-new", "withdrawn"]} = Adapter.advertised_model_ids(adapter, sid)
+  end
+
   test "switchable models distinguish a missing advertisement from an explicit empty list" do
     for fail_mode <- [
           "no-config-options-advertisement",
@@ -459,8 +492,17 @@ defmodule Tightbeam.Acp.AdapterTest do
   const configOptions = (sid) => {
     if (failMode === "no-config-options-advertisement") return {};
 
-    const modelOptions = failMode === "review-codex-id"
-      ? [{ value: "o3", name: "o3" }]
+    const modelOptions = failMode === "review-grouped"
+      ? [{ group: "catalog", name: "Models", options: [
+          { value: "o3", name: "Reasoner" },
+          { value: "gpt-fixture[1m]", name: "Long context" }
+        ] }]
+      : failMode === "review-edited-options" || failMode === "review-partial-config"
+        ? (models[sid] === "gpt-new"
+            ? []
+            : [{ value: "gpt-new", name: "Active" }, { value: "withdrawn", name: "Previous" }])
+      : failMode === "review-codex-id"
+        ? [{ value: "o3", name: "o3" }]
       : failMode === "review-label"
         ? [{ value: "smart", name: "Smart", description: "Suitable for 2 or more tasks" }]
         : failMode === "empty-model-advertisement"
@@ -738,6 +780,16 @@ defmodule Tightbeam.Acp.AdapterTest do
           efforts[m.params.sessionId] = m.params.value;
           return send({ id: m.id, result: configOptions(m.params.sessionId) });
         }
+
+        if ((failMode === "review-edited-options" || failMode === "review-partial-config") &&
+            m.params.configId === "model") {
+          models[m.params.sessionId] = m.params.value;
+          const result = failMode === "review-partial-config"
+            ? { configOptions: [{ id: "effort", currentValue: "medium" }] }
+            : configOptions(m.params.sessionId);
+          return send({ id: m.id, result });
+        }
+
         if (m.params.configId === "model") models[m.params.sessionId] = m.params.value;
         if (m.params.configId === "effort" || m.params.configId === "reasoning_effort") efforts[m.params.sessionId] = m.params.value;
         if (m.params.configId === "fast" || m.params.configId === "fast-mode") fastValues[m.params.sessionId] = m.params.value;
@@ -5112,7 +5164,7 @@ defmodule Tightbeam.Acp.AdapterTest do
     assert status =~ "harness: :missing_harness"
 
     assert status =~
-             "redacted: [:chunks, :preset, :config_options, :switchable_models, :callbacks]"
+             "redacted: [:chunks, :preset, :config_options, :switchable_models, :advertised_model_ids, :callbacks]"
 
     formatted =
       Adapter.format_status(%{

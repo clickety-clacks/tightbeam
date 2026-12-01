@@ -715,7 +715,7 @@ defmodule Tightbeam.Acp.Adapter do
           residency
 
         {kind, _} when kind in [:apply_model, :apply_model_strict] ->
-          [:models, :known]
+          [:models, :known, :advertised_model_ids]
 
         _ ->
           residency ++ [:chunks]
@@ -2462,6 +2462,8 @@ defmodule Tightbeam.Acp.Adapter do
   defp exact_model_option_ids(result) do
     case model_config_option(result) do
       %{"options" => values} when is_list(values) ->
+        values = flatten_model_option_groups(values)
+
         ids =
           values
           |> Enum.flat_map(fn
@@ -2488,7 +2490,18 @@ defmodule Tightbeam.Acp.Adapter do
   defp remember_reported_config(state, sid, %{"configOptions" => options} = reported)
        when is_list(options) do
     prior = %{"configOptions" => Map.get(state.config_options, sid, [])}
-    remember_config_options(state, sid, merge_reported_config(prior, reported))
+    state = remember_config_options(state, sid, merge_reported_config(prior, reported))
+
+    case model_config_option(reported) do
+      %{"options" => _values} ->
+        case exact_model_option_ids(reported) do
+          {:ok, ids} -> put_in(state.advertised_model_ids[sid], ids)
+          :unsupported -> update_in(state.advertised_model_ids, &Map.delete(&1, sid))
+        end
+
+      _ ->
+        state
+    end
   end
 
   defp remember_reported_config(state, _sid, _reported), do: state
@@ -2562,6 +2575,8 @@ defmodule Tightbeam.Acp.Adapter do
   defp model_option_entries(%{"configOptions" => options}) when is_list(options) do
     case Enum.find(options, &((&1["id"] || &1["configId"]) == "model")) do
       %{"options" => values} when is_list(values) ->
+        values = flatten_model_option_groups(values)
+
         Enum.flat_map(values, fn
           %{"value" => value} = option when is_binary(value) -> [option]
           value when is_binary(value) -> [%{"value" => value, "name" => value}]
@@ -2580,13 +2595,17 @@ defmodule Tightbeam.Acp.Adapter do
 
   defp model_config_option(_result), do: nil
 
-  defp selected_model_option(config, value) do
-    config
-    |> Map.get("options", [])
-    |> Enum.flat_map(fn
+  defp flatten_model_option_groups(values) do
+    Enum.flat_map(values, fn
       %{"options" => nested} when is_list(nested) -> nested
       option -> [option]
     end)
+  end
+
+  defp selected_model_option(config, value) do
+    config
+    |> Map.get("options", [])
+    |> flatten_model_option_groups()
     |> Enum.find_value(fn
       %{"value" => ^value} = option -> option
       ^value -> %{"value" => value, "name" => value}

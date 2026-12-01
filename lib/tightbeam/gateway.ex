@@ -273,14 +273,12 @@ defmodule Tightbeam.Gateway do
     }
 
     router_deps =
-      Map.merge(socket_deps, %{
+      socket_deps
+      |> Map.merge(session_status_readers(db, config))
+      |> Map.merge(%{
         base_dir: config.base_dir,
         cli_token: cli_token,
         diagnostic_scope: config[:diagnostic_scope] || %{},
-        session_status: fn session_key -> session_status(session_key, db, config) end,
-        switchable_model_status: fn session_key ->
-          switchable_model_status(session_key, db, config)
-        end,
         adapter_coordinator: Tightbeam.AdapterCoordinator
       })
 
@@ -3103,6 +3101,16 @@ defmodule Tightbeam.Gateway do
     do: switchable_model_status(session_key, Tightbeam.DB, %{})
 
   @doc false
+  def session_status_readers(db, config) do
+    %{
+      session_status: fn session_key -> session_status(session_key, db, config) end,
+      switchable_model_status: fn session_key ->
+        switchable_model_status(session_key, db, config)
+      end
+    }
+  end
+
+  @doc false
   @spec switchable_model_status(String.t(), DB.server(), map()) :: map() | nil
   def switchable_model_status(session_key, db, config) do
     case Org.get(db, session_key) do
@@ -3377,14 +3385,35 @@ defmodule Tightbeam.Gateway do
                  at_session_turn_boundary(config, session.session_key, fn ->
                    run_session_mutation(session.session_key, fn ->
                      case Org.current_pointer(db, session.session_key) do
-                       nil -> harness_session(config, db, adapter, generation, session, nil)
-                       %{harness_session_id: sid} -> {:ok, sid}
+                       nil ->
+                         case active_ordinary_discovery_session?(db, session.session_key) do
+                           {:ok, true} ->
+                             harness_session(
+                               config,
+                               db,
+                               adapter,
+                               generation,
+                               session,
+                               nil,
+                               require_active_ordinary_session: true
+                             )
+
+                           {:ok, false} ->
+                             {:error, :session_not_discoverable}
+
+                           {:error, reason} ->
+                             {:error, reason}
+                         end
+
+                       %{harness_session_id: sid} ->
+                         {:ok, sid}
                      end
                    end)
                  end) do
             {:ok, adapter, sid}
           else
             {:error, _reason} = error -> error
+            {:ok, {:error, reason}} -> {:error, reason}
             {:ok, other} -> {:error, other}
           end
       end
@@ -4799,7 +4828,7 @@ defmodule Tightbeam.Gateway do
       )
   end
 
-  defp harness_session(config, db, adapter, generation, session, turn_seq) do
+  defp harness_session(config, db, adapter, generation, session, turn_seq, opts \\ []) do
     cwd = Placement.holder_workdir(config, session)
     mcp_servers = mcp_servers_for_archetype(session.archetype)
     harness = Harness.parse!(session.harness).id()
@@ -4820,18 +4849,29 @@ defmodule Tightbeam.Gateway do
             # the window before the adapter reads the file.
             pin_home_to_session_model(config, session, harness)
 
-            with {:ok, sid} <-
-                   new_harness_session(
-                     db,
-                     adapter,
-                     session,
-                     cwd,
-                     mcp_servers,
-                     snapshot.guidance
-                   ) do
-              Org.append_pointer(db, session.session_key, sid, "created")
-              stamp_session_identity(db, session.session_key, snapshot)
-              {:ok, sid}
+            case new_harness_session(
+                   db,
+                   adapter,
+                   session,
+                   cwd,
+                   mcp_servers,
+                   snapshot.guidance
+                 ) do
+              {:ok, sid} ->
+                case append_harness_pointer(db, session, sid, opts) do
+                  :ok ->
+                    stamp_session_identity(db, session.session_key, snapshot)
+                    {:ok, sid}
+
+                  {:error, _reason} = error ->
+                    if Keyword.get(opts, :require_active_ordinary_session, false),
+                      do: Adapter.close_session(adapter, sid)
+
+                    error
+                end
+
+              {:error, _reason} = error ->
+                error
             end
           end)
 
@@ -4953,6 +4993,42 @@ defmodule Tightbeam.Gateway do
 
       error ->
         error
+    end
+  end
+
+  defp append_harness_pointer(db, session, sid, opts) do
+    if Keyword.get(opts, :require_active_ordinary_session, false) do
+      case DB.transaction(db, fn txn ->
+             if active_ordinary_discovery_session_in_txn?(txn, session.session_key) do
+               Org.append_pointer_in_txn(txn, session.session_key, sid, "created")
+               :appended
+             else
+               :not_eligible
+             end
+           end) do
+        {:ok, :appended} -> :ok
+        {:ok, :not_eligible} -> {:error, :session_not_discoverable}
+        {:error, reason} -> {:error, reason}
+      end
+    else
+      Org.append_pointer(db, session.session_key, sid, "created")
+      :ok
+    end
+  end
+
+  defp active_ordinary_discovery_session?(db, session_key) do
+    case DB.transaction(db, fn txn ->
+           active_ordinary_discovery_session_in_txn?(txn, session_key)
+         end) do
+      {:ok, eligible?} -> {:ok, eligible?}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp active_ordinary_discovery_session_in_txn?(txn, session_key) do
+    case Org.get_in_txn(txn, session_key) do
+      %{state: "active"} -> not Tightbeam.Ephemeral.session?(txn, session_key)
+      _ -> false
     end
   end
 
