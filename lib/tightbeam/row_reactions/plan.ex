@@ -403,8 +403,7 @@ defmodule Tightbeam.RowReactions.Plan do
   defp context(rail, event, facts) do
     evaluated_event = item_wait_resume_event(rail, event, facts)
 
-    Enum.reduce(rail.bindings, base_context(rail, evaluated_event, facts), fn binding,
-                                                                                   context ->
+    Enum.reduce(rail.bindings, base_context(rail, evaluated_event, facts), fn binding, context ->
       Map.put(context, binding["name"], Expression.evaluate(binding["value"], context))
     end)
   end

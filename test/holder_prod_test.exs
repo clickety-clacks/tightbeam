@@ -179,9 +179,11 @@ defmodule Tightbeam.HolderProdTest do
 
     db = start_supervised!({DB, path: ":memory:", name: nil})
     :ok = ensure_all_schemas(db)
+
     unless context[:use_builtin_mode] do
       :ok = Org.put_setting(db, "holder-prod-mode", "sending")
     end
+
     sql!(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('fixture-owner',1,1)")
 
     for key <- ["holder", "other", "successor"] do
@@ -601,14 +603,23 @@ defmodule Tightbeam.HolderProdTest do
              {"no-response", nil}
            ]
 
-    assert %{delivered: 7, wouldSend: 0, perHolder: %{"holder" => 7},
-             repeatedAssignments: %{@assignment => 7}, repeatProdsInWindow: 6,
-             holderActiveAtDelivery: 1, holderWithRecentProgress: 7} = result.noise
+    assert %{
+             delivered: 7,
+             wouldSend: 0,
+             perHolder: %{"holder" => 7},
+             repeatedAssignments: %{@assignment => 7},
+             repeatProdsInWindow: 6,
+             holderActiveAtDelivery: 1,
+             holderWithRecentProgress: 7
+           } = result.noise
+
     assert Enum.sum(Map.values(result.noise.perHour)) == 7
+
     assert %{scans: [%{mode: "sending", selected: 0, admitted: 0}], turnFinish: %{count: 0}} =
              result.cost
 
     assert %{code: "forbidden"} = report.(%{origin: "user:unknown", params: params})
+
     assert %{code: "invalid"} =
              report.(%{origin: "user:fixture-owner", params: %{since: at, until: at - 1}})
   end
@@ -667,8 +678,18 @@ defmodule Tightbeam.HolderProdTest do
     until = System.system_time(:millisecond) + 1
     report = Gateway.handlers(%{db: db})["holder-prod-report"]
 
-    assert %{cost: %{turnFinish: %{count: 1, since: ^since, until: ^until,
-                                   p50Us: us, p95Us: us, maxUs: us}}} =
+    assert %{
+             cost: %{
+               turnFinish: %{
+                 count: 1,
+                 since: ^since,
+                 until: ^until,
+                 p50Us: us,
+                 p95Us: us,
+                 maxUs: us
+               }
+             }
+           } =
              report.(%{origin: "user:fixture-owner", params: %{since: since, until: until}})
 
     assert us >= 20_000
