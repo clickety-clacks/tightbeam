@@ -9046,8 +9046,10 @@ mod tests {
             "delivery-scope-owner-set",
         ] {
             let error = parse(strings(&[verb, "wi_1"])).unwrap_err();
-            assert!(error.starts_with(&format!("unknown command: {verb} —")));
-            assert!(!error.split("Commands: ").nth(1).unwrap().contains(verb));
+            let diagnostic = error
+                .strip_prefix(&format!("unknown command: {verb} —"))
+                .expect("unknown-command diagnostic identifies the rejected verb");
+            assert!(!diagnostic.contains(verb));
             assert!(!render_help(None).contains(verb));
             assert!(render_command_help(None, verb).is_none());
         }
