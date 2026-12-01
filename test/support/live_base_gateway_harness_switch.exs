@@ -389,6 +389,141 @@ defmodule GuardHarnessSwitch do
         end)
       end
 
+      for scenario <- [:repair_first, :away_and_back, :legacy_overlap] do
+        with_pending_handoff(db, on, tasks, "enabled-#{scenario}", fn key, _source, destination ->
+          asset = Assets.put(db, base, @opt_out_user, "image/png", "proof.png", "image")
+          message = enqueue(db, key, "UNIQUE-REPAIR-INPUT", [attachment(asset)])
+          GenServer.cast(adapter, :fail_next_prompt)
+
+          {source_seq, [%{text: first_text}, %{data: first_image}]} =
+            run_turn(db, key, destination, message, run_on, "failed")
+
+          assert first_text =~ "## Historical working context"
+          assert first_image == Base.encode64("image")
+
+          # In the legacy-overlap case an ordinary input is first in the queue.
+          earlier = if scenario == :legacy_overlap, do: enqueue(db, key, "ordinary first input")
+          retry(db, key, source_seq, message.id, "enabled-cross-repair")
+          before = Org.get(db, key).cleared_through_seq
+          assert %{ok: true, conversation_handoff: "first_turn"} = swap(on, key, "claude")
+
+          if scenario == :away_and_back do
+            assert %{ok: true, conversation_handoff: "first_turn"} = swap(on, key, "codex")
+          end
+
+          current_destination = Org.current_pointer(db, key).harness_session_id
+          assert current_destination != destination
+          assert Org.get(db, key).cleared_through_seq == before
+
+          assert {:ok, [[context_id, processed, pending]]} =
+                   DB.query(
+                     db,
+                     """
+                     SELECT contextId,processedMessageIds,pendingMessageIds
+                     FROM harness_switch_contexts WHERE sessionKey=?1 AND state='pending'
+                     """,
+                     [key]
+                   )
+
+          processed_ids = JSON.decode!(processed)
+          refute message.id in processed_ids
+          assert message.id in JSON.decode!(pending)
+
+          if earlier do
+            legacy_ids = JSON.encode!(processed_ids ++ [message.id])
+
+            assert {:ok, []} =
+                     DB.query(
+                       db,
+                       """
+                       UPDATE harness_switch_contexts
+                       SET processedMessageIds=?1,processedWindowCount=processedWindowCount+1
+                       WHERE contextId=?2
+                       """,
+                       [legacy_ids, context_id]
+                     )
+
+            {_, earlier_payload} =
+              run_turn(db, key, current_destination, earlier, run_off, "delivered")
+
+            assert earlier_payload =~ "## Historical working context"
+            assert earlier_payload =~ "ordinary first input"
+            assert earlier_payload =~ "retained source history"
+            refute earlier_payload =~ "UNIQUE-REPAIR-INPUT"
+
+            assert {:ok, [[^legacy_ids, "bound"]]} =
+                     DB.query(
+                       db,
+                       "SELECT processedMessageIds,state FROM harness_switch_contexts WHERE contextId=?1",
+                       [context_id]
+                     )
+
+            assert_ledger(db, key, earlier.id, ["delivered"])
+          end
+
+          File.write!(Assets.file_path(base, asset.asset_id), "other")
+
+          {repair_seq, [%{text: repair_text}, %{type: "image", data: repair_image}]} =
+            run_turn(db, key, current_destination, message, run_off, "delivered")
+
+          assert_ledger(db, key, message.id, ["failed", "delivered"])
+          assert Ledger.claim_next(db, key, "unexpected") == :none
+          assert length(Regex.scan(~r/UNIQUE-REPAIR-INPUT/, repair_text)) == 1
+          refute repair_text =~ "## Historical working context"
+          assert repair_image == Base.encode64("other")
+          assert_dispatched(db, repair_seq)
+
+          later = enqueue(db, key, "ordinary later input")
+          {_, later_payload} = run_turn(db, key, current_destination, later, run_on, "delivered")
+          assert later_payload =~ "ordinary later input"
+          refute later_payload =~ "## Historical working context"
+          refute later_payload =~ "UNIQUE-REPAIR-INPUT"
+          assert_ledger(db, key, later.id, ["delivered"])
+          assert Ledger.claim_next(db, key, "unexpected") == :none
+
+          if is_nil(earlier) do
+            assert {:ok, [["superseded", nil, nil]]} =
+                     DB.query(
+                       db,
+                       """
+                       SELECT state,boundTurnSeq,boundPrompt FROM harness_switch_contexts
+                       WHERE contextId=?1
+                       """,
+                       [context_id]
+                     )
+          end
+        end)
+      end
+
+      with_pending_handoff(db, on, tasks, "old-dispatched-failed", fn key, _source, destination ->
+        # Recreate a predecessor that bypassed its pending handoff at dispatch.
+        assert {:ok, []} =
+                 DB.query(
+                   db,
+                   "UPDATE harness_switch_contexts SET state='superseded' WHERE sessionKey=?1",
+                   [key]
+                 )
+
+        message = enqueue(db, key, "old attempt")
+        GenServer.cast(adapter, :fail_next_prompt)
+        {seq, "old attempt"} = run_turn(db, key, destination, message, run_off, "failed")
+        assert_dispatched(db, seq)
+
+        assert {:ok, []} =
+                 DB.query(
+                   db,
+                   "UPDATE harness_switch_contexts SET state='pending' WHERE sessionKey=?1",
+                   [key]
+                 )
+
+        later = enqueue(db, key, "ordinary after failed dispatch")
+
+        assert {_, "ordinary after failed dispatch"} =
+                 run_turn(db, key, destination, later, run_off, "delivered")
+
+        assert {:ok, [["superseded", nil, nil]]} = handoff(db, key)
+      end)
+
       with_pending_handoff(db, on, tasks, "consumed-pending", fn key, _source, destination ->
         first = enqueue(db, key, "already dispatched by the predecessor")
         assert {:ok, dispatched} = Ledger.claim_next(db, key, "predecessor")
@@ -553,6 +688,15 @@ defmodule GuardHarnessSwitch do
       "SELECT state,boundTurnSeq,boundPrompt FROM harness_switch_contexts WHERE sessionKey=?1",
       [key]
     )
+  end
+
+  defp assert_dispatched(db, seq) do
+    assert {:ok, [[1]]} =
+             DB.query(
+               db,
+               "SELECT COUNT(*) FROM turn_lifecycle_events WHERE turnSeq=?1 AND kind='prompt_dispatched'",
+               [seq]
+             )
   end
 
   defp assert_ledger(db, key, message_id, statuses) do

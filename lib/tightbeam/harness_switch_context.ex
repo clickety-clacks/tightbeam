@@ -103,6 +103,25 @@ defmodule Tightbeam.HarnessSwitchContext do
   )
   """
 
+  # The repair ledger names the source attempt, whose terminal result can
+  # predate this capture even after a return to the same harness. A prior
+  # bound attempt also identifies its old switch by pointer order.
+  @cross_generation_repair_sql """
+  EXISTS (
+    SELECT 1 FROM turn_repair_attempts AS repair
+    JOIN turns AS source ON source.seq=repair.sourceSeq
+    WHERE repair.attemptSeq=?5 AND source.sessionKey=c.sessionKey AND source.messageId=?4
+      AND (
+        source.harness<>c.destinationHarness OR source.endedAt<c.createdAt OR EXISTS (
+          SELECT 1 FROM #{@table} AS prior
+          WHERE prior.sessionKey=c.sessionKey AND prior.boundMessageId=source.messageId
+            AND prior.boundTurnSeq=source.seq
+            AND COALESCE(prior.sourcePointerId,0)<COALESCE(c.sourcePointerId,0)
+        )
+      )
+  )
+  """
+
   @doc false
   def supersede_in_txn(%Txn{} = txn, session_key) do
     Txn.q(
@@ -140,6 +159,11 @@ defmodule Tightbeam.HarnessSwitchContext do
             WHERE t.sessionKey=m.sessionKey
               AND t.messageId=CASE m.role WHEN 'user' THEN m.id ELSE m.replyToMessageId END
               AND t.status IN ('delivered','failed','failed_unknown')
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM turns AS t
+            WHERE t.sessionKey=m.sessionKey AND t.messageId=m.id
+              AND t.status IN ('queued','running')
           )
         ORDER BY m.seq DESC
         LIMIT ?3
@@ -275,7 +299,7 @@ defmodule Tightbeam.HarnessSwitchContext do
           {turn.prompt, []}
       end
 
-    with {:ok, bound} <- bound_prompt_for_message(db, session, turn.message_id) do
+    with {:ok, bound} <- bound_prompt_for_message(db, session, turn) do
       case bound do
         %{prompt: prompt} ->
           bind_retry_prompt(db, turn, prompt)
@@ -413,15 +437,32 @@ defmodule Tightbeam.HarnessSwitchContext do
   end
 
   defp prepare_pending_turn(db, turn, session, current_content, attachments, config) do
-    with {:ok, context} <- pending_context(db, session),
+    with {:ok, context} <- pending_context(db, session, turn),
          {:ok, context} <- expire_delivered_pending(db, context, turn) do
       case context do
         nil ->
           {:ok, %{turn | prompt: current_content}}
 
+        %{cross_generation_repair?: true} ->
+          # Leave the handoff eligible until there is evidence of dispatch.
+          {:ok, %{turn | prompt: current_content}}
+
         context ->
+          # Older snapshots could list one message as both processed and pending.
+          # Preserve the stored capture while excluding that overlap from excerpts.
+          pending_ids = MapSet.new(context.pending_message_ids)
+
+          processed_ids =
+            Enum.reject(context.processed_message_ids, &MapSet.member?(pending_ids, &1))
+
+          context = %{
+            context
+            | processed_message_ids: processed_ids,
+              processed_window_count: length(processed_ids)
+          }
+
           with {:ok, entries, membership_changed?} <-
-                 fetch_processed_messages(db, context.session_key, context.processed_message_ids) do
+                 fetch_processed_messages(db, context.session_key, processed_ids) do
             budget =
               destination_budget(
                 config,
@@ -463,15 +504,22 @@ defmodule Tightbeam.HarnessSwitchContext do
     end
   end
 
-  defp bound_prompt_for_message(db, session, message_id) do
+  defp bound_prompt_for_message(db, session, turn) do
     sql = """
     SELECT c.boundPrompt FROM #{@table} AS c
     WHERE c.sessionKey=?1 AND c.state='bound' AND c.boundMessageId=?4
       AND #{@destination_ownership_sql}
+      AND NOT #{@cross_generation_repair_sql}
     ORDER BY c.createdAt DESC LIMIT 1
     """
 
-    case DB.query(db, sql, [session.session_key, session.harness, session.host, message_id]) do
+    case DB.query(db, sql, [
+           session.session_key,
+           session.harness,
+           session.host,
+           turn.message_id,
+           turn.seq
+         ]) do
       {:ok, [[encoded_prompt]]} when is_binary(encoded_prompt) ->
         with {:ok, prompt} <- decode_bound_prompt(encoded_prompt) do
           {:ok, %{prompt: prompt}}
@@ -538,20 +586,27 @@ defmodule Tightbeam.HarnessSwitchContext do
     end
   end
 
-  defp pending_context(db, session) do
+  defp pending_context(db, session, turn) do
     sql = """
     SELECT contextId,sessionKey,sourceHarness,sourceModel,sourceModelContext,
            sourcePointerId,sourceNativeSessionId,sourceClearedThroughSeq,
            processedMessageIds,processedWindowCount,processedWindowTruncated,processedWindowStartsAtSeq,
            pendingMessageIds,excludedMessageIds,excludedWindowCount,excludedWindowTruncated,excludedWindowStartsAtSeq,
            summaryReason,destinationHarness,
-           destinationModel,destinationModelContext,destinationPayloadEvidence
+           destinationModel,destinationModelContext,destinationPayloadEvidence,
+           #{@cross_generation_repair_sql}
     FROM #{@table} AS c
     WHERE c.sessionKey=?1 AND c.state='pending' AND #{@destination_ownership_sql}
     ORDER BY c.createdAt DESC LIMIT 1
     """
 
-    case DB.query(db, sql, [session.session_key, session.harness, session.host]) do
+    case DB.query(db, sql, [
+           session.session_key,
+           session.harness,
+           session.host,
+           turn.message_id,
+           turn.seq
+         ]) do
       {:ok,
        [
          [
@@ -576,7 +631,8 @@ defmodule Tightbeam.HarnessSwitchContext do
            destination_harness,
            destination_model,
            destination_context,
-           destination_payload_json
+           destination_payload_json,
+           cross_generation_repair
          ]
        ]} ->
         {:ok,
@@ -602,7 +658,8 @@ defmodule Tightbeam.HarnessSwitchContext do
            destination_harness: destination_harness,
            destination_model: destination_model,
            destination_model_context: destination_context,
-           destination_payload_evidence: JSON.decode!(destination_payload_json)
+           destination_payload_evidence: JSON.decode!(destination_payload_json),
+           cross_generation_repair?: cross_generation_repair == 1
          }}
 
       {:ok, []} ->
@@ -618,8 +675,8 @@ defmodule Tightbeam.HarnessSwitchContext do
 
   defp expire_delivered_pending(_db, nil, _turn), do: {:ok, nil}
 
-  # Before this opt-out, a disabled runner could dispatch an input without
-  # binding the pending handoff. Existing dispatch evidence ends eligibility.
+  # A repair can dispatch without binding here, as could an older disabled
+  # runner. Use dispatch evidence before preparing another first input.
   defp expire_delivered_pending(db, context, turn) do
     DB.transaction(db, fn txn ->
       Txn.q(
