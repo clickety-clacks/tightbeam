@@ -58,21 +58,22 @@ defmodule Tightbeam.Credentials do
     with {:ok, target} <- Tightbeam.Placement.account_target(config, host) do
       module = Harness.parse!(harness)
       home = Homes.home_path(target.host_config.base_dir, host, module.id(), slot)
-      {:ok, %{target: target, home: home}}
+      {:ok, %{target: target, home: home, slot_home: home}}
     end
   end
 
   @doc "Run one owning-host command that completes and persists an idle account write."
   def with_idle_account_writer(config, account, command, opts \\ [])
       when is_function(command, 1) do
-    with {:ok, %{target: target, home: home} = context} <- account_target(config, account) do
+    with {:ok, %{target: target, slot_home: slot_home} = context} <-
+           account_target(config, account) do
       key = "#{account["harness"]}:#{account["slot"]}@#{account["host"]}"
 
       Tightbeam.AccountWriter.run(
         Map.get(config, :db, Tightbeam.DB),
         key,
         target,
-        home,
+        slot_home,
         command.(context),
         opts
       )
@@ -1962,7 +1963,7 @@ defmodule Tightbeam.Credentials do
     source = staged_path(provider, staging_dir)
     db = state.provider_accounts_db
 
-    with {:ok, %{target: target, home: home}} <- account_target(config, account) do
+    with {:ok, %{target: target} = context} <- account_target(config, account) do
       helper = Path.join(target.host_config[:cli_bin] || target.cli_bin, "tightbeam")
       provider_name = Atom.to_string(provider)
       kind_args = if kind == :api_key, do: ["--api-key"], else: []
@@ -1992,8 +1993,7 @@ defmodule Tightbeam.Credentials do
           provider,
           account,
           identity,
-          target,
-          home,
+          context,
           {argv, event}
         )
       else
@@ -2014,8 +2014,7 @@ defmodule Tightbeam.Credentials do
          provider,
          account,
          identity,
-         target,
-         home,
+         %{target: target, home: home, slot_home: slot_home},
          {argv, event}
        ) do
     alias Tightbeam.{AccountWriter, AdapterCoordinator, ProviderAccounts}
@@ -2028,14 +2027,14 @@ defmodule Tightbeam.Credentials do
     coordinator = Map.get(config, :adapter_coordinator, AdapterCoordinator)
     desired = %{harness: harness, machine: state.machine, rails: Rails.hook_settings(harness)}
 
-    with {:ok, lease} <- AccountWriter.reserve_replacement(db, key, target, home) do
+    with {:ok, lease} <- AccountWriter.reserve_replacement(db, key, target, slot_home) do
       result =
         with :ok <- close_replacement_slot(coordinator, db, adapter_key),
              %{home_path: ^home} <- Homes.project_account(target, desired, slot),
              {:ok, :ok} <- ProviderAccounts.mark_replacement_pending(db, account["id"]),
              :ok <- write_account_pending_metadata(state, provider, account),
              {:ok, {_output, 0}} <-
-               AccountWriter.run_replacement(db, key, target, home, lease, argv) do
+               AccountWriter.run_replacement(db, key, target, slot_home, lease, argv) do
           publish_account_login(db, state, provider, account, identity)
         else
           {:error, _reason} = error -> error

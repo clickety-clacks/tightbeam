@@ -178,7 +178,7 @@ defmodule Tightbeam.HarnessProcess do
     target = Keyword.get(opts, :account_writer_target)
 
     if is_nil(writer_deadline) and target != nil do
-      Tightbeam.AccountWriter.reconcile(db, key_name(key), target, Keyword.fetch!(opts, :home))
+      Tightbeam.AccountWriter.reconcile(db, key_name(key), target, account_writer_home(opts))
     end
 
     admit = fn txn ->
@@ -303,7 +303,7 @@ defmodule Tightbeam.HarnessProcess do
               db,
               key_name(key),
               target,
-              Keyword.fetch!(opts, :home)
+              account_writer_home(opts)
             )
           end,
           [],
@@ -329,6 +329,9 @@ defmodule Tightbeam.HarnessProcess do
       {:ok, :writer_active}
     end
   end
+
+  defp account_writer_home(opts),
+    do: Keyword.get_lazy(opts, :account_writer_home, fn -> Keyword.fetch!(opts, :home) end)
 
   @doc "Read and persist identity within an explicit finite deadline."
   def capture_identity(db, launch_id, timeout_ms \\ 5_000, conn \\ nil)
