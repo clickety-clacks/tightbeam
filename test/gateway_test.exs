@@ -8681,12 +8681,13 @@ defmodule Tightbeam.GatewayTest do
   end
 
   test "discovery leaves a pointerless ephemeral session lane alive", ctx do
-    session = create_session(ctx.db, "discovery-helper", "flynn", "caller")
+    create_session(ctx.db, "discovery-caller", "flynn")
+    session = create_session(ctx.db, "discovery-helper", "flynn", "discovery-caller")
 
     assert {:ok, _} =
              DB.transaction(
                ctx.db,
-               &Tightbeam.Ephemeral.stamp_in_txn(&1, session.session_key, "caller")
+               &Tightbeam.Ephemeral.stamp_in_txn(&1, session.session_key, "discovery-caller")
              )
 
     lane = start_lane!(ctx.db, session.session_key)
