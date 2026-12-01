@@ -1,6 +1,18 @@
 import Config
 
 if config_env() != :test do
+  for {variable, key} <- [
+        {"TIGHTBEAM_KNOWN_MODELS", :known_models},
+        {"TIGHTBEAM_KNOWN_MODELS_REFRESH", :known_models_refresh}
+      ] do
+    case System.get_env(variable) do
+      nil -> :ok
+      "true" -> config :tightbeam, key, true
+      "false" -> config :tightbeam, key, false
+      _ -> raise ArgumentError, "#{variable} must be true or false"
+    end
+  end
+
   case System.get_env("TIGHTBEAM_HARKLIGHT_ITEM_ID_CAPTURE") do
     nil -> :ok
     "false" -> :ok

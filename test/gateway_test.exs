@@ -4825,6 +4825,16 @@ defmodule Tightbeam.GatewayTest do
   end
 
   test "an exact Claude id reaches the local client when remote inventory is unavailable", ctx do
+    previous = Application.fetch_env(:tightbeam, :known_models)
+    Application.put_env(:tightbeam, :known_models, true)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, :known_models, value)
+        :error -> Application.delete_env(:tightbeam, :known_models)
+      end
+    end)
+
     base_dir = role_test_base("claude-exact-model-unavailable-inventory")
     Archetypes.load!(base_dir)
     degrade_host_catalog("testhost", "claude", :refresh_failed)
@@ -4841,6 +4851,36 @@ defmodule Tightbeam.GatewayTest do
              })
 
     assert_receive {:candidate_created, _sid, %Model{family: "claude-opus-5-5"}}
+  end
+
+  test "effort reporting uses exact advisory metadata only when the runtime entry is absent", ctx do
+    previous = Application.fetch_env(:tightbeam, :known_models)
+    Application.put_env(:tightbeam, :known_models, true)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, :known_models, value)
+        :error -> Application.delete_env(:tightbeam, :known_models)
+      end
+    end)
+
+    start_supervised!({Tightbeam.KnownModels, base_dir: ctx.catalog_base})
+    Archetypes.load!(role_test_base("known-model-effort"))
+    model = Model.new("claude-haiku-5-5")
+    Org.append_pointer(ctx.db, "k1", "known-effort-runtime", "created")
+    adapter = start_supervised!({TuneAdapterStub, {self(), current_model: model}})
+    start_supervised!({CoordinatorStub, {adapter, self()}})
+    degrade_host_catalog("testhost", "claude", :empty_inventory)
+
+    status = Gateway.session_status("k1", ctx.db)
+    assert status.display.modelFamily == "claude-haiku-5-5"
+    assert status.modelCatalog.models == []
+    assert %{supported: true, options: options} = status.capabilities.setReasoning
+    assert Enum.map(options, & &1.value) == ["low", "medium", "high", "xhigh", "max"]
+
+    put_host_catalog("testhost", "claude", [{"claude-haiku-5-5", ["low"]}])
+    assert %{options: [%{value: "low"}]} =
+             Gateway.session_status("k1", ctx.db).capabilities.setReasoning
   end
 
   test "an exact Claude id reaches the local client despite remote effort restrictions", ctx do

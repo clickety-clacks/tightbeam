@@ -859,6 +859,54 @@ defmodule Tightbeam.ModelCatalogTest do
     assert get_in(entry.capabilities, ["thinking", "supported"])
   end
 
+  test "shipped Claude metadata agrees with the captured catalog and public Haiku specs", ctx do
+    previous = Application.fetch_env(:tightbeam, :known_models)
+    Application.put_env(:tightbeam, :known_models, true)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, :known_models, value)
+        :error -> Application.delete_env(:tightbeam, :known_models)
+      end
+    end)
+
+    start_supervised!({Tightbeam.KnownModels, base_dir: ctx.base_dir})
+    # The retained capture predates Haiku 5.5. Add a synthetic row using the
+    # documented context window and efforts, without claiming account evidence.
+    haiku = %{
+      "id" => "claude-haiku-5-5",
+      "display_name" => "Claude Haiku 5.5",
+      "max_input_tokens" => 1_000_000,
+      "capabilities" => %{
+        "effort" =>
+          Map.new(~w(low medium high xhigh max), &{&1, %{"supported" => true}})
+          |> Map.put("supported", true)
+      }
+    }
+
+    capture = fixture_json("claude_models.jsonc")
+    body = JSON.encode!(Map.update!(capture, "data", &[haiku | &1]))
+    catalog = start_catalog(ctx, claude_fetch: fn _, _ -> {:ok, body} end)
+    await_fresh(catalog, "claude")
+
+    shipped = Application.app_dir(:tightbeam, "priv/known-models-v1.json")
+    {:ok, %{"claude" => models}} = shipped |> File.read!() |> Tightbeam.KnownModels.decode()
+
+    for {id, metadata} <- models do
+      model = Model.parse_ref(id)
+      assert Tightbeam.KnownModels.lookup("claude", model) == metadata
+
+      case ModelCatalog.entry(@host, "claude", model, catalog) do
+        {%{max_input_tokens: tokens, efforts: efforts}, :fresh} ->
+          assert %{"max_input_tokens" => ^tokens, "efforts" => shipped_efforts} = metadata
+          assert MapSet.new(shipped_efforts) == MapSet.new(efforts)
+
+        {nil, :fresh} ->
+          assert %{"max_input_tokens" => nil, "efforts" => nil} = metadata
+      end
+    end
+  end
+
   test "claude preserves every provider capability without imposing a tier allowlist", ctx do
     claude_json =
       JSON.encode!(%{
