@@ -567,6 +567,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       STAGE_RUN: ${{ inputs.prepared_run_id }}
       RECOVERY_RUN: ${{ inputs.recovery_run_id }}
+      RECOVERY_WORKFLOW_SHA: b6c9cd8f2c6b215b4303d284f9c3c5c8b6bb5067
       CANDIDATE_RUN: ${{ inputs.candidate_run_id }}
       CANDIDATE_SHA: ${{ inputs.candidate_sha }}
       RELEASE_TAG: ${{ inputs.release_tag }}
@@ -591,13 +592,13 @@ jobs:
           [[ "$APPROVED_SHA" == "$CANDIDATE_SHA" && "$SOAKED_SHA" == "$CANDIDATE_SHA" && "$SOAK_OUTCOME" == healthy ]]
           if [[ -n "$RECOVERY_RUN" ]]; then
             test "$CONFIRMATION" = "promote:$RELEASE_TAG:$CANDIDATE_SHA:$STAGE_RUN:$TAP_COMMIT:$RECOVERY_RUN"
-            [[ "$RECOVERY_RUN" =~ ^[1-9][0-9]*$ && "$STAGE_RUN" == 46521628814 ]]
-            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RECOVERY_RUN" |
-              jq -e --arg run "$RECOVERY_RUN" --arg workflow "$GITHUB_WORKFLOW_SHA" '
-                (.id | tostring) == $run and .head_sha == $workflow and .head_branch == "main" and .event == "workflow_dispatch"
-                and .status == "completed" and .conclusion == "success"
-                and .path == ".github/workflows/publish-release.yml"
-              ' > "$RUNNER_TEMP/recovery-run.json"
+            [[ "$RECOVERY_RUN" == 46555840704 && "$STAGE_RUN" == 46521628814 ]]
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RECOVERY_RUN" > "$RUNNER_TEMP/recovery-run.json"
+            jq -e --arg run "$RECOVERY_RUN" --arg workflow "$RECOVERY_WORKFLOW_SHA" '
+              (.id | tostring) == $run and .head_sha == $workflow and .head_branch == "main" and .event == "workflow_dispatch"
+              and .status == "completed" and .conclusion == "success" and .run_attempt == 1
+              and .path == ".github/workflows/publish-release.yml"
+            ' "$RUNNER_TEMP/recovery-run.json" >/dev/null
             attempt=$(jq -er '.run_attempt | tostring | select(test("^[1-9][0-9]*$"))' "$RUNNER_TEMP/recovery-run.json")
             echo "receipt_run=$RECOVERY_RUN" >> "$GITHUB_OUTPUT"
             echo "receipt_name=installer-recovery-5741-$attempt" >> "$GITHUB_OUTPUT"
@@ -653,7 +654,7 @@ jobs:
             ' "$plan" >/dev/null
           if [[ -n "$RECOVERY_RUN" ]]; then
             recovery_attempt=$(jq -er '.run_attempt | tostring' "$RUNNER_TEMP/recovery-run.json")
-            jq -e --arg run "$RECOVERY_RUN" --arg attempt "$recovery_attempt" --arg workflow "$GITHUB_WORKFLOW_SHA" '
+            jq -e --arg run "$RECOVERY_RUN" --arg attempt "$recovery_attempt" --arg workflow "$RECOVERY_WORKFLOW_SHA" '
               .kind == "first-publication-5741" and .stage_run_id == "46521628814"
               and .original_attempt == "1" and .artifact_id == "15427377006"
               and .recovery_run_id == $run and .attempt == $attempt and .workflow_sha == $workflow
