@@ -99,7 +99,7 @@ defmodule Tightbeam.ReadinessTest do
 
     [first | _] = lines = Readiness.render(summary, ctx.config)
     assert first =~ "NOT READY"
-    assert first =~ "no harness on any host can run a turn"
+    assert first =~ "boot could not confirm a runnable harness"
 
     # Serving is still correct — the summary must say so rather than implying
     # the gateway is down.
@@ -346,22 +346,64 @@ defmodule Tightbeam.ReadinessTest do
     refute Enum.any?(Readiness.render(summary, config), &String.contains?(&1, "effort tiers"))
   end
 
-  test "a catalog emptied by a client version filter does not gate the default", ctx do
-    [module | _] = Harness.all()
+  test "filtered and unavailable discovery leave readiness unconfirmed and a named default selectable",
+       ctx do
+    module = Harness.module!(:claude)
     install_adapter!(ctx.base, module)
+
+    for reason <- [{:empty_catalog_for_client_version, "0.99.0"}, {:http_status, 503}] do
+      catalog = catalog!(%{module.wire_name() => {[], {:unavailable, reason}}})
+      summary = Readiness.summary(ctx.config, catalog)
+
+      refute summary.runnable?
+
+      assert Enum.find(summary.harnesses, &(&1.harness == module.wire_name())).model ==
+               :selectable
+
+      [first | _] = lines = Readiness.render(summary, ctx.config)
+      assert first =~ "boot could not confirm a runnable harness"
+      assert Enum.any?(lines, &(&1 =~ inspect(reason) and &1 =~ "did not confirm readiness"))
+      assert Enum.any?(lines, &(&1 =~ "A named request can still reach the harness"))
+      refute Enum.any?(lines, &(&1 =~ "every turn will fail" or &1 =~ "fail model selection"))
+    end
+  end
+
+  test "a healthy second route stays ready alongside unavailable discovery", ctx do
+    for harness <- [:claude, :codex], do: install_adapter!(ctx.base, Harness.module!(harness))
 
     catalog =
       catalog!(%{
-        module.wire_name() => {[], {:unavailable, {:empty_catalog_for_client_version, "0.99.0"}}}
+        "claude" => {[], {:unavailable, :timeout}},
+        "codex" => live("m")
       })
 
     summary = Readiness.summary(ctx.config, catalog)
-    assert Enum.find(summary.harnesses, &(&1.harness == module.wire_name())).model == :selectable
+    assert summary.runnable?
+    [first | lines] = Readiness.render(summary, ctx.config)
 
-    refute Enum.any?(
-             Readiness.render(summary, ctx.config),
-             &String.contains?(&1, "default model")
+    assert first == "READY: codex on testhost can run turns."
+
+    assert Enum.any?(
+             lines,
+             &(&1 =~ "Model discovery for claude on testhost" and &1 =~ ":timeout")
            )
+  end
+
+  test "retained stale entries preserve the setup decision and show uncertainty", ctx do
+    module = Harness.module!(:claude)
+    install_adapter!(ctx.base, module)
+    {entries, :fresh} = live("m")
+
+    for stale <- [:stale, {:incomplete, :stale, 2}] do
+      catalog = catalog!(%{"claude" => {entries, stale}})
+      summary = Readiness.summary(ctx.config, catalog)
+      assert summary.runnable?
+
+      [first | lines] = Readiness.render(summary, ctx.config)
+      assert first =~ "READINESS UNCONFIRMED"
+      assert Enum.any?(lines, &(&1 =~ "model catalog is stale"))
+      refute Enum.any?(lines, &(&1 =~ "claude on testhost can run turns"))
+    end
   end
 
   test "a model with no catalog tiers does not trigger an effort gate at boot", ctx do
@@ -442,7 +484,8 @@ defmodule Tightbeam.ReadinessTest do
         |> Enum.find(&(&1 =~ "credential state"))
 
       assert line =~ "UNKNOWN"
-      assert line =~ "NOT a claim", "it must disclaim, not accuse"
+      assert line =~ "#{module.wire_name()} on testhost"
+      refute line =~ "credential is bad"
       refute line =~ "Onboard it with", "no repair advice for something never observed"
     end
   end

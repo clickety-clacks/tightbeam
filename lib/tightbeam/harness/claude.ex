@@ -5,7 +5,7 @@ defmodule Tightbeam.Harness.Claude do
 
   @credential_file ".credentials.json"
 
-  alias Tightbeam.Harness.Support
+  alias Tightbeam.Harness.{ClaudeCli, Support}
   alias Tightbeam.Model
 
   # ACP 0.81.0 pins Claude Agent SDK 0.3.280, the first pinned CLI version that
@@ -50,7 +50,7 @@ defmodule Tightbeam.Harness.Claude do
 
   @impl true
   def check_launch(opts, host, run),
-    do: Tightbeam.Harness.ClaudeCli.prepare_launch(opts, host, run)
+    do: ClaudeCli.prepare_launch(opts, host, run)
 
   @impl true
   def cli_binary, do: "claude"
@@ -413,7 +413,27 @@ defmodule Tightbeam.Harness.Claude do
   def install_cli_projection(_cli_bin), do: :ok
 
   @impl true
-  def probe_cli(target) do
+  def probe_cli(%{local_probe_env: env, selector_run: run} = target) do
+    binary = adapter_binary(target)
+    custom? = is_binary(target[:adapter_binary])
+
+    if not custom? and File.lstat(Path.expand(binary, target.cwd)) == {:error, :enoent} do
+      probe_standalone_cli(target)
+    else
+      opts = [
+        cmd: [binary],
+        cwd: target.cwd,
+        env: env.(ClaudeCli.selection_env_names()),
+        managed_upgrade: target[:boot?] == true and not custom?
+      ]
+
+      ClaudeCli.probe(opts, target.host_name, run)
+    end
+  end
+
+  def probe_cli(target), do: probe_standalone_cli(target)
+
+  defp probe_standalone_cli(target) do
     find = Map.get(target, :find_executable, &System.find_executable/1)
     Support.bounded_probe(find.(cli_binary()), target)
   end
@@ -967,7 +987,8 @@ defmodule Tightbeam.Harness.Claude do
     end
   end
 
-  defp adapter_binary(target) do
+  @doc false
+  def adapter_binary(target) do
     # One path for both localities, as fixture.ex already does: the adapter lives
     # under the host's own base_dir. The local branch used to point at a sibling
     # checkout of the RETIRED TypeScript project, so the gateway's turn path
