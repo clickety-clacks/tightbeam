@@ -75,7 +75,6 @@ defmodule Tightbeam.HarnessSwitchContextTest do
 
   test "the elected runtime route names its model and exact source price applicability" do
     config = Application.fetch_env!(:tightbeam, :harness_switch_context)
-    assert Application.get_env(:tightbeam, :harness_switch_context_enabled)
     assert [compactor, claude] = config.compactors
     assert claude.route == :acp
     assert claude.harness == Tightbeam.Harness.Claude

@@ -32,6 +32,30 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
     assert_default_schema(db)
   end
 
+  @tag timeout: 120_000
+  test "default-off boot preserves pending switch context from the default-on release" do
+    {runtime, db} = restore("0.1.17+5741.sql")
+
+    assert sqlite(db, """
+           INSERT INTO harness_switch_contexts
+             (contextId,sessionKey,sourceHarness,sourceModel,sourceClearedThroughSeq,
+              processedMessageIds,processedWindowCount,processedWindowTruncated,
+              pendingMessageIds,excludedMessageIds,excludedWindowCount,excludedWindowTruncated,
+              summaryStatus,summaryReason,destinationHarness,destinationModel,
+              destinationPayloadEvidence,state,createdAt)
+           VALUES ('fixture-switch','agent:fixture:holder','claude','source-model',0,
+                   '["fixture-processed"]',1,0,'["fixture-pending"]','[]',0,0,
+                   'unavailable','fixture','codex','destination-model','{}','pending',1);
+           """) == ""
+
+    before = sqlite(db, "SELECT * FROM harness_switch_contexts ORDER BY contextId")
+
+    {status, ready?, output} = await_exit(boot(runtime, db, false, false))
+    assert {status, ready?} == {0, true}, "default-off boot did not complete:\n#{output}"
+    assert intact?(db)
+    assert sqlite(db, "SELECT * FROM harness_switch_contexts ORDER BY contextId") == before
+  end
+
   defp assert_default_schema(db) do
     assert sqlite(db, """
            SELECT name FROM sqlite_schema
