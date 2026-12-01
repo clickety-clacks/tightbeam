@@ -347,11 +347,17 @@ defmodule Tightbeam.Harness do
 
   @doc false
   def legacy_reset_deadline(harness, cause, observed_at) when is_binary(cause) do
-    with module when not is_nil(module) <- failure_adapter(harness),
-         true <- function_exported?(module, :reset_deadline, 2),
-         {:ok, evidence} <-
+    with {:ok, evidence} <-
            cause |> String.split(" reason=", parts: 2) |> List.last() |> JSON.decode() do
-      module.reset_deadline(evidence, observed_at)
+      module = failure_adapter(harness)
+
+      deadline =
+        if module && function_exported?(module, :reset_deadline, 2) do
+          module.reset_deadline(evidence, observed_at)
+        end
+
+      # Older model holds can carry typed Claude reset evidence under any harness.
+      deadline || Tightbeam.Harness.Claude.reset_deadline(evidence, observed_at)
     else
       _ -> nil
     end

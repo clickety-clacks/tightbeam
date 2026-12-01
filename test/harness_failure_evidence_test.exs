@@ -44,7 +44,16 @@ defmodule Tightbeam.HarnessFailureEvidenceTest do
 
     cause = "stage=prompt reason=" <> JSON.encode!(@claude)
     assert Harness.legacy_reset_deadline("claude", cause, @at) == @reset
-    assert Harness.legacy_reset_deadline("codex", cause, @at) == nil
+    assert Harness.legacy_reset_deadline("codex", cause, @at) == @reset
+    assert Harness.legacy_reset_deadline("codex", "stage=prompt reason={", @at) == nil
+
+    for evidence <- [
+          Map.delete(@claude, "data"),
+          put_in(@claude["message"], "You've hit your weekly limit · resets 12am (No/Such_Zone)")
+        ] do
+      assert Harness.legacy_reset_deadline("codex", JSON.encode!(evidence), @at) == nil
+    end
+
     assert Harness.legacy_reset_deadline("claude", "legacy prose", @at) == nil
   end
 
