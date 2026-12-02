@@ -24,14 +24,19 @@ jobs:
       NEW_GATEWAY_SHA: a2d0c4bdbd792dd607a281ede6ed8342f297451d
       OLD_CLIENT_SHA: 21858b93f1e9f6c6fdf22db06c2453afb5e92602
       CHAT_SHA: 3a590aeb4d1bfc3413be17149724243df1bf4128
-      CONFORMANCE_CAPTURE_PATH: ${{ runner.temp }}/gateway-capture.json
       CONFORMANCE_OVERLAY_PATH: ${{ github.workspace }}/conformance/fixture-overlay.json
-      TIGHTBEAM_BASE_DIR: ${{ runner.temp }}/tightbeam-conformance-base
     steps:
       - name: Checkout workflow harness
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - name: Set scratch paths
+        run: |
+          set -euo pipefail
+          echo "CONFORMANCE_CAPTURE_PATH=$RUNNER_TEMP/gateway-capture.json" >> "$GITHUB_ENV"
+          echo "TIGHTBEAM_BASE_DIR=$RUNNER_TEMP/tightbeam-conformance-base" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/tightbeam-conformance-base"
 
       - name: Checkout pinned Gateway and new CLI
         uses: actions/checkout@v4
