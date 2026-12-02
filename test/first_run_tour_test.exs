@@ -232,6 +232,47 @@ defmodule Tightbeam.FirstRunTourTest do
     assert [] = Org.active_all_by_identity_name(db, "tour-guide")
   end
 
+  describe "seeding a provider the default harness does not own" do
+    test "with registry routes the tour stays pending until a valid route seeds it", %{
+      path: path,
+      payload: payload
+    } do
+      Application.put_env(:tightbeam, :registry_routes, true)
+      db = seedable_install!(path, payload)
+
+      assert :ok = FirstRunTour.ensure(db, %{@defaults | provider: "anthropic"})
+      assert Org.get_setting(db, @setting) == "pending"
+      assert Roles.get(db, "tour-guide") == nil
+
+      assert :ok = FirstRunTour.ensure(db, @defaults)
+      tour = Org.get_setting(db, @setting)
+      assert %{archetype: "tour-guide", harness: "codex", provider: "openai"} = Org.get(db, tour)
+    end
+
+    test "without registry routes the tour seeds with the configured provider", %{
+      path: path,
+      payload: payload
+    } do
+      db = seedable_install!(path, payload)
+
+      assert :ok = FirstRunTour.ensure(db, %{@defaults | provider: "anthropic"})
+      tour = Org.get_setting(db, @setting)
+      assert tour != "pending"
+
+      assert %{archetype: "tour-guide", harness: "codex", provider: "anthropic"} =
+               Org.get(db, tour)
+    end
+  end
+
+  defp seedable_install!(path, payload) do
+    db = open!(path, payload)
+    assert :ok = Schema.prepare_tour_birth(db, Path.dirname(path))
+    assert :ok = Schema.ensure_all(db)
+    create_main!(db)
+    assert Org.get_setting(db, @setting) == "pending"
+    db
+  end
+
   defp open!(path, payload) do
     {:ok, db} = DB.start_link(path: path, name: nil, guard_inputs: [], payload_root: payload)
     db

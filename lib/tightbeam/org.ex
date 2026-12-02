@@ -1076,7 +1076,11 @@ defmodule Tightbeam.Org do
     current = must_get(txn, session_key)
     cleared_through = Keyword.get(opts, :cleared_through, current.cleared_through_seq)
 
-    if current.model == model and current.harness == harness and
+    # With registry routes, a provider-only change is a real route change.
+    same_provider? =
+      not Tightbeam.FeatureFlags.registry_routes?() or current.provider == provider
+
+    if current.model == model and current.harness == harness and same_provider? and
          current.cleared_through_seq == cleared_through do
       {:duplicate, current}
     else

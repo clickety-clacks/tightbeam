@@ -5749,6 +5749,200 @@ defmodule Tightbeam.GatewayTest do
     assert %{harness: "claude", host: "testhost-d"} = Org.get(ctx.db, key)
   end
 
+  test "spawn refuses a first preference that became disabled after manifest load", ctx do
+    Application.put_env(:tightbeam, :registry_routes, true)
+    previous = Application.get_env(:tightbeam, :enabled_dormant_harnesses)
+
+    on_exit(fn ->
+      if previous,
+        do: Application.put_env(:tightbeam, :enabled_dormant_harnesses, previous),
+        else: Application.delete_env(:tightbeam, :enabled_dormant_harnesses)
+    end)
+
+    Application.put_env(:tightbeam, :enabled_dormant_harnesses, [:cursor])
+    base_dir = placement_test_base("spawn-disabled-first-preference", ["testhost"])
+    manifest = Path.join([base_dir, "identity", "archetypes", "default.toml"])
+
+    File.write!(
+      manifest,
+      File.read!(manifest) <>
+        """
+
+        [[model_preferences]]
+        harness = "cursor"
+        model = "auto"
+
+        [[model_preferences]]
+        harness = "claude"
+        model = "claude-fable-5"
+        """
+    )
+
+    Archetypes.load!(base_dir)
+
+    register_hosts(ctx.db, %{
+      "testhost" => %{ssh: "testhost", base_dir: "/srv/test", cli_bin: nil}
+    })
+
+    Application.put_env(:tightbeam, :enabled_dormant_harnesses, [])
+    spawn = Gateway.handlers(gateway_config(base_dir, ctx.db, 0))["spawn"]
+    counts = spawn_creation_counts(ctx.db)
+
+    assert %{code: "config_denied", detail: %{code: "unknown_harness"}} =
+             spawn.(%{
+               origin: "user:flynn",
+               session_key: nil,
+               params: %{
+                 display_name: "Disabled first preference",
+                 host: "testhost",
+                 idempotency_key: "disabled-first-preference"
+               }
+             })
+
+    assert spawn_creation_counts(ctx.db) == counts
+    assert Idempotency.get(ctx.db, "flynn", "spawn", "disabled-first-preference") == nil
+  end
+
+  test "spawn uses an enabled first preference despite a disabled cached default", ctx do
+    Application.put_env(:tightbeam, :registry_routes, true)
+    ensure_global_registry()
+    previous = Application.get_env(:tightbeam, :enabled_dormant_harnesses)
+
+    on_exit(fn ->
+      if previous,
+        do: Application.put_env(:tightbeam, :enabled_dormant_harnesses, previous),
+        else: Application.delete_env(:tightbeam, :enabled_dormant_harnesses)
+    end)
+
+    Application.put_env(:tightbeam, :enabled_dormant_harnesses, [:cursor])
+    base_dir = placement_test_base("spawn-disabled-cached-default", ["testhost-b"])
+    manifest = Path.join([base_dir, "identity", "archetypes", "default.toml"])
+
+    File.write!(
+      manifest,
+      File.read!(manifest) <>
+        """
+
+        [defaults]
+        harness = "cursor"
+        model = "auto"
+
+        [[model_preferences]]
+        harness = "claude"
+        model = "claude-fable-5"
+        """
+    )
+
+    Archetypes.load!(base_dir)
+
+    register_hosts(ctx.db, %{
+      "testhost-b" => %{ssh: "testhost-b", base_dir: "/srv/testhost-b", cli_bin: nil}
+    })
+
+    Application.put_env(:tightbeam, :enabled_dormant_harnesses, [])
+    config = gateway_config(base_dir, ctx.db, 0) |> Map.put(:sh, &successful_readiness_probe/1)
+    spawn = Gateway.handlers(config)["spawn"]
+
+    assert %{session_key: key} =
+             spawn.(%{
+               origin: "user:flynn",
+               session_key: nil,
+               params: %{
+                 display_name: "Enabled first preference",
+                 idempotency_key: "enabled-first-preference"
+               }
+             })
+
+    assert %{
+             harness: "claude",
+             provider: "anthropic",
+             model: %Model{family: "claude-fable-5"},
+             host: "testhost-b"
+           } = Org.get(ctx.db, key)
+  end
+
+  test "spawn precedence is unchanged by registry routes for explicit and preferred harnesses",
+       ctx do
+    ensure_global_registry()
+    base_dir = placement_test_base("spawn-precedence-routes", ["testhost-b"])
+    manifest = Path.join([base_dir, "identity", "archetypes", "default.toml"])
+
+    File.write!(
+      manifest,
+      File.read!(manifest) <>
+        """
+
+        [defaults]
+        harness = "claude"
+
+        [[model_preferences]]
+        harness = "codex"
+        model = "gpt-5.6-sol"
+        effort = "medium"
+        """
+    )
+
+    Archetypes.load!(base_dir)
+
+    register_hosts(ctx.db, %{
+      "testhost-b" => %{ssh: "testhost-b", base_dir: "/srv/testhost-b", cli_bin: nil}
+    })
+
+    put_host_catalog("testhost-b", "claude", [{"claude-fable-5", [], :anthropic}])
+    put_host_catalog("testhost-b", "codex", [{"gpt-5.6-sol", ["medium"], :openai}])
+
+    sh = fn command ->
+      script = Enum.join(command, " ")
+
+      case Enum.find(
+             [Tightbeam.Harness.Claude, Tightbeam.Harness.Codex],
+             &String.contains?(script, "/#{&1.install_package()}/package.json")
+           ) do
+        nil -> {"", 0}
+        adapter -> {JSON.encode!(%{"version" => adapter.adapter_version()}), 0}
+      end
+    end
+
+    spawn = Gateway.handlers(gateway_config(base_dir, ctx.db, 0) |> Map.put(:sh, sh))["spawn"]
+
+    for routes? <- [false, true] do
+      Application.put_env(:tightbeam, :registry_routes, routes?)
+
+      # An explicit harness turns the preference ring off.
+      assert %{session_key: explicit} =
+               spawn.(%{
+                 origin: "user:flynn",
+                 session_key: nil,
+                 params: %{
+                   display_name: "Explicit harness #{routes?}",
+                   harness: "claude",
+                   idempotency_key: "explicit-harness-#{routes?}"
+                 }
+               })
+
+      assert %{harness: "claude", provider: "anthropic", host: "testhost-b"} =
+               Org.get(ctx.db, explicit)
+
+      # Without a harness or model the first preference beats the defaults.
+      assert %{session_key: preferred} =
+               spawn.(%{
+                 origin: "user:flynn",
+                 session_key: nil,
+                 params: %{
+                   display_name: "Preferred harness #{routes?}",
+                   idempotency_key: "preferred-harness-#{routes?}"
+                 }
+               })
+
+      assert %{
+               harness: "codex",
+               provider: "openai",
+               model: %Model{family: "gpt-5.6-sol"},
+               host: "testhost-b"
+             } = Org.get(ctx.db, preferred)
+    end
+  end
+
   test "spawn allows other fence scopes and running launches, and replays success after a fence",
        ctx do
     base_dir = role_test_base("spawn-fence-scopes")
@@ -6095,6 +6289,60 @@ defmodule Tightbeam.GatewayTest do
 
     assert File.read!(Path.join(fixture_home, "fixture.json")) == "fixture-token"
     assert {:ok, %{type: :regular}} = File.lstat(Path.join(fixture_home, "fixture.json"))
+  end
+
+  test "spawn and harness switch refuse disabled and unknown selections before writing", ctx do
+    Application.put_env(:tightbeam, :registry_routes, true)
+    previous = Application.fetch_env(:tightbeam, :enabled_dormant_harnesses)
+    Application.put_env(:tightbeam, :enabled_dormant_harnesses, [])
+
+    on_exit(fn ->
+      case previous do
+        {:ok, enabled} -> Application.put_env(:tightbeam, :enabled_dormant_harnesses, enabled)
+        :error -> Application.delete_env(:tightbeam, :enabled_dormant_harnesses)
+      end
+    end)
+
+    base_dir = role_test_base("spawn-disabled-harness")
+    Archetypes.load!(base_dir)
+    config = gateway_config(base_dir, ctx.db, 0)
+    handlers = Gateway.handlers(config)
+    default_handlers = Gateway.handlers(%{config | default_harness: :cursor})
+    counts = spawn_creation_counts(ctx.db)
+    before = Org.get(ctx.db, "k1")
+
+    for {spawn, harness, expected} <- [
+          {default_handlers["spawn"], nil, "cursor"},
+          {handlers["spawn"], "cursor", "cursor"},
+          {handlers["spawn"], "unregistered-harness", "unregistered-harness"}
+        ] do
+      params = %{
+        display_name: "Unavailable harness",
+        handle: "unavailable-harness",
+        idempotency_key: "unavailable-harness"
+      }
+
+      params = if harness, do: Map.put(params, :harness, harness), else: params
+
+      assert %{code: "unknown_harness", message: message} =
+               spawn.(%{origin: "user:flynn", session_key: nil, params: params})
+
+      assert message == "unknown harness: #{expected}"
+    end
+
+    for harness <- ["cursor", "unregistered-harness"] do
+      assert %{code: "unknown_harness"} =
+               handlers["tune"].(%{
+                 origin: "user:flynn",
+                 session_key: "k1",
+                 params: %{setting: "set_harness", harness: harness}
+               })
+    end
+
+    assert spawn_creation_counts(ctx.db) == counts
+    assert Roles.get(ctx.db, "unavailable-harness") == nil
+    assert Idempotency.get(ctx.db, "flynn", "spawn", "unavailable-harness") == nil
+    assert Org.get(ctx.db, "k1") == before
   end
 
   test "spawn staffing an item with no recorded delivery owner states it as an FYI", ctx do
@@ -6893,6 +7141,197 @@ defmodule Tightbeam.GatewayTest do
 
     assert message =~ "local_openai"
     refute message =~ "opencode_go"
+  end
+
+  test "Pi spawn records the exact named provider selected for readiness", ctx do
+    Application.put_env(:tightbeam, :registry_routes, true)
+    ensure_global_registry()
+    base_dir = placement_test_base("spawn-pi-named-provider", ["testhost-b"])
+
+    register_hosts(ctx.db, %{
+      "testhost-b" => %{ssh: "testhost-b", base_dir: "/srv/testhost-b", cli_bin: nil}
+    })
+
+    adapter = Tightbeam.Harness.Pi
+    parent = self()
+
+    config =
+      gateway_config(base_dir, ctx.db, 0)
+      |> Map.merge(%{
+        default_harness: :pi,
+        credential_status: fn :local_openai, "testhost-b" -> :onboarded end,
+        sh: fn command ->
+          script = Enum.join(command, " ")
+
+          cond do
+            String.contains?(script, "/#{adapter.install_package()}/package.json") ->
+              {JSON.encode!(%{"version" => adapter.adapter_version()}), 0}
+
+            String.contains?(script, "__TIGHTBEAM_API_KEY_ABSENT__") ->
+              if String.contains?(script, "/ember.json") do
+                {~s({"name":"ember","type":"local-openai","endpoint":"https://example.invalid/v1"}) <>
+                   "\n__TIGHTBEAM_API_KEY_ABSENT__\n", 0}
+              else
+                {"", 65}
+              end
+
+            String.contains?(script, "/pi-local/providers/") ->
+              send(parent, {:named_credential, script})
+              {"", 0}
+
+            true ->
+              {"", 0}
+          end
+        end
+      })
+
+    for name <- ["spark", "ember"] do
+      model = Model.new("#{name}/fixture-model")
+      inventory = if name == "spark", do: [{model.family, [], :local_openai}], else: []
+      put_host_catalog("testhost-b", "pi", inventory)
+      spawn = Gateway.handlers(%{config | default_model: model})["spawn"]
+
+      assert %{session_key: key} =
+               spawn.(%{
+                 origin: "user:flynn",
+                 session_key: nil,
+                 params: %{display_name: "Named route #{name}", idempotency_key: "named-#{name}"}
+               })
+
+      assert %{harness: "pi", provider: "local_openai", model: ^model, host: "testhost-b"} =
+               Org.get(ctx.db, key)
+
+      assert_received {:named_credential, script}
+      assert script =~ "/#{name}.json"
+    end
+  end
+
+  test "without registry routes a Pi local endpoint spawn records the adapter default provider",
+       ctx do
+    ensure_global_registry()
+    base_dir = placement_test_base("spawn-pi-legacy-provider", ["testhost-b"])
+
+    register_hosts(ctx.db, %{
+      "testhost-b" => %{ssh: "testhost-b", base_dir: "/srv/testhost-b", cli_bin: nil}
+    })
+
+    adapter = Tightbeam.Harness.Pi
+    parent = self()
+    model = Model.new("spark/fixture-model")
+    put_host_catalog("testhost-b", "pi", [{model.family, [], :local_openai}])
+
+    config =
+      gateway_config(base_dir, ctx.db, 0)
+      |> Map.merge(%{
+        default_harness: :pi,
+        default_model: model,
+        credential_status: fn :local_openai, "testhost-b" -> :onboarded end,
+        sh: fn command ->
+          script = Enum.join(command, " ")
+
+          cond do
+            String.contains?(script, "/#{adapter.install_package()}/package.json") ->
+              {JSON.encode!(%{"version" => adapter.adapter_version()}), 0}
+
+            String.contains?(script, "/pi-local/providers/") ->
+              send(parent, {:named_credential, script})
+              {"", 0}
+
+            true ->
+              {"", 0}
+          end
+        end
+      })
+
+    assert %{session_key: key} =
+             Gateway.handlers(config)["spawn"].(%{
+               origin: "user:flynn",
+               session_key: nil,
+               params: %{display_name: "Legacy named route", idempotency_key: "legacy-named"}
+             })
+
+    assert %{harness: "pi", provider: "opencode_go", model: ^model, host: "testhost-b"} =
+             Org.get(ctx.db, key)
+
+    assert_received {:named_credential, script}
+    assert script =~ "/spark.json"
+  end
+
+  test "invalid catalog provider refuses spawn, switch and retune before mutation", ctx do
+    Application.put_env(:tightbeam, :registry_routes, true)
+    base_dir = role_test_base("invalid-provider-pair")
+    Archetypes.load!(base_dir)
+
+    config =
+      gateway_config(base_dir, ctx.db, 0)
+      |> Map.put(:credential_status, fn _ -> flunk("invalid route reached credentials") end)
+
+    handlers = Gateway.handlers(config)
+    counts = spawn_creation_counts(ctx.db)
+    before = Org.get(ctx.db, "k1")
+
+    for provider <- [:openai, :unknown_fixture_provider] do
+      put_host_catalog("testhost", "fixture", [{"fixture-model", [], provider}])
+
+      assert %{detail: %{code: "invalid_provider"}} =
+               handlers["spawn"].(%{
+                 origin: "user:flynn",
+                 session_key: nil,
+                 params: %{
+                   harness: "fixture",
+                   model: "fixture-model",
+                   display_name: "Invalid pair",
+                   idempotency_key: "invalid-provider-pair"
+                 }
+               })
+
+      assert %{code: "invalid_provider"} =
+               handlers["tune"].(%{
+                 origin: "user:flynn",
+                 session_key: "k1",
+                 params: %{setting: "set_harness", harness: "fixture", model: "fixture-model"}
+               })
+
+      put_host_catalog("testhost", "claude", [{"claude-other", [], provider}])
+
+      assert %{code: "invalid_provider"} =
+               handlers["tune"].(%{
+                 origin: "user:flynn",
+                 session_key: "k1",
+                 params: %{setting: "set_model", model: "claude-other"}
+               })
+    end
+
+    assert spawn_creation_counts(ctx.db) == counts
+    assert Idempotency.get(ctx.db, "flynn", "spawn", "invalid-provider-pair") == nil
+    assert Org.get(ctx.db, "k1") == before
+    assert Tightbeam.RuntimeChanges.pending(ctx.db, "k1") == []
+  end
+
+  test "a queued switch with a wrong or unknown provider leaves its source untouched", ctx do
+    Application.put_env(:tightbeam, :registry_routes, true)
+    base_dir = role_test_base("invalid-queued-provider")
+    config = gateway_config(base_dir, ctx.db, 0)
+    before = Org.get(ctx.db, "k1")
+    counts = spawn_creation_counts(ctx.db)
+
+    for provider <- ["anthropic", "unregistered-provider"] do
+      assert %{change_id: id} =
+               Tightbeam.RuntimeChanges.enqueue(ctx.db, "k1", %{
+                 harness: "codex",
+                 provider: provider,
+                 model: %{family: "gpt-5.6-sol", effort: "medium"},
+                 origin: "user:flynn"
+               })
+
+      assert :ok = Gateway.apply_pending_runtime_changes(config, ctx.db, "k1")
+
+      assert %{changeId: ^id, state: "failed", result: %{"code" => "invalid_provider"}} =
+               ctx.db |> Tightbeam.RuntimeChanges.status("k1") |> List.last()
+    end
+
+    assert Org.get(ctx.db, "k1") == before
+    assert spawn_creation_counts(ctx.db) == counts
   end
 
   test "a credential refusal keeps the reason that chose its remedy sentence", ctx do
@@ -10659,6 +11098,40 @@ defmodule Tightbeam.GatewayTest do
     assert Org.get(ctx.db, "k1").model.effort == "nonexistent"
   end
 
+  test "set_reasoning refuses an unresolved retained Pi provider before runtime mutation", ctx do
+    Application.put_env(:tightbeam, :registry_routes, true)
+    base_dir = role_test_base("retained-pi-reasoning")
+    Archetypes.load!(base_dir)
+    ensure_global_registry()
+    host = Placement.local_host_name()
+    Org.set_host(ctx.db, "k1", host)
+    Org.set_harness(ctx.db, "k1", "pi", "local_openai", Model.new("legacy-model", effort: "low"))
+    put_host_catalog(host, "pi", [])
+
+    adapter = start_supervised!({CandidateAdapterStub, self()})
+    start_supervised!({CoordinatorStub, {adapter, self()}})
+    start_lane!(ctx.db, "k1")
+    before = Org.get(ctx.db, "k1")
+    pointer = Org.current_pointer(ctx.db, "k1")
+    counts = spawn_creation_counts(ctx.db)
+
+    config = gateway_config(base_dir, ctx.db, 0)
+
+    assert %{ok: false, code: "invalid_provider"} =
+             Gateway.handlers(config)["tune"].(%{
+               origin: "user:flynn",
+               session_key: "k1",
+               params: %{setting: "set_reasoning", reasoningLevel: "medium"}
+             })
+
+    assert Org.get(ctx.db, "k1") == before
+    assert Org.current_pointer(ctx.db, "k1") == pointer
+    assert spawn_creation_counts(ctx.db) == counts
+    refute_received {:ensure_lane_quiet, "k1"}
+    refute_received {:adapter_key, _key}
+    refute_received {:candidate_created, _sid, _model}
+  end
+
   test "cancel addresses the overridden adapter key", ctx do
     base_dir = role_test_base("override-cancel")
     put_skill!(base_dir, "review", "# Review")
@@ -11281,6 +11754,112 @@ defmodule Tightbeam.GatewayTest do
 
     assert message =~ "Tightbeam has no credential for anthropic on worker"
     assert Org.get(ctx.db, "k1").host == "testhost"
+  end
+
+  test "set_host refuses a Pi local route without exact destination evidence", ctx do
+    Application.put_env(:tightbeam, :registry_routes, true)
+    base_dir = move_test_base(ctx.db, "pi-unresolved-destination")
+    on_exit(fn -> File.rm_rf!(base_dir) end)
+    source = test_workdir(base_dir, "k1")
+    File.mkdir_p!(source)
+    File.write!(Path.join(source, "memory.md"), "keep")
+    put_host_catalog("worker", "pi", [])
+    parent = self()
+    adapter = Tightbeam.Harness.Pi
+
+    sh = fn command ->
+      script = Enum.join(command, " ")
+
+      cond do
+        hd(command) == "rsync" ->
+          send(parent, :workspace_move)
+          {"", 0}
+
+        String.contains?(script, "/#{adapter.install_package()}/package.json") ->
+          {JSON.encode!(%{"version" => adapter.adapter_version()}), 0}
+
+        String.contains?(script, "/auth.json") ->
+          send(parent, :default_credential_checked)
+          {"", 0}
+
+        String.contains?(script, "/pi-local/providers/") ->
+          {"", 65}
+
+        true ->
+          {"", 0}
+      end
+    end
+
+    tune = Gateway.handlers(gateway_config(base_dir, ctx.db, 0) |> Map.put(:sh, sh))["tune"]
+
+    for family <- ["legacy-model", "spark/model"] do
+      Org.set_harness(ctx.db, "k1", "pi", "local_openai", Model.new(family))
+      before = Org.get(ctx.db, "k1")
+
+      assert %{code: "invalid_provider"} =
+               tune.(%{
+                 origin: "user:flynn",
+                 session_key: "k1",
+                 params: %{setting: "set_host", host: "worker"}
+               })
+
+      assert Org.get(ctx.db, "k1") == before
+      assert File.read!(Path.join(source, "memory.md")) == "keep"
+      refute_received :workspace_move
+      refute_received :default_credential_checked
+    end
+  end
+
+  test "a host move of a legacy Pi local session is refused only with registry routes", ctx do
+    base_dir = move_test_base(ctx.db, "pi-legacy-provider")
+    on_exit(fn -> File.rm_rf!(base_dir) end)
+    source = test_workdir(base_dir, "k1")
+    File.mkdir_p!(source)
+    File.write!(Path.join(source, "memory.md"), "keep")
+    model = Model.new("spark/model")
+    put_host_catalog("worker", "pi", [{model.family, [], :local_openai}])
+    parent = self()
+    adapter = Tightbeam.Harness.Pi
+
+    sh = fn command ->
+      script = Enum.join(command, " ")
+
+      cond do
+        hd(command) == "rsync" ->
+          send(parent, :workspace_move)
+          {"", 0}
+
+        String.contains?(script, "/#{adapter.install_package()}/package.json") ->
+          {JSON.encode!(%{"version" => adapter.adapter_version()}), 0}
+
+        true ->
+          {"", 0}
+      end
+    end
+
+    tune = Gateway.handlers(gateway_config(base_dir, ctx.db, 0) |> Map.put(:sh, sh))["tune"]
+
+    move = %{
+      origin: "user:flynn",
+      session_key: "k1",
+      params: %{setting: "set_host", host: "worker"}
+    }
+
+    # A session written before registry routes records the adapter default.
+    Org.set_harness(ctx.db, "k1", "pi", "opencode_go", model)
+    before = Org.get(ctx.db, "k1")
+
+    Application.put_env(:tightbeam, :registry_routes, true)
+    assert %{code: "invalid_provider"} = tune.(move)
+    assert Org.get(ctx.db, "k1") == before
+    refute_received :workspace_move
+
+    Application.put_env(:tightbeam, :registry_routes, false)
+    assert tune.(move) == %{ok: true, host: "worker"}
+    assert_received :workspace_move
+
+    assert %{host: "worker", harness: "pi", provider: "opencode_go", model: ^model} =
+             Org.get(ctx.db, "k1")
   end
 
   test "set_harness readiness denial leaves Org unchanged", ctx do

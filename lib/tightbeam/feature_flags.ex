@@ -14,4 +14,18 @@ defmodule Tightbeam.FeatureFlags do
   """
   @spec subtree_rules?() :: boolean()
   def subtree_rules?, do: Application.get_env(:tightbeam, :subtree_rules, false) == true
+
+  @doc """
+  Whether new routes are validated against the harness registry: the selected
+  adapter must own the catalog entry's credential provider, explicit `--harness`
+  wins over the archetype preference at spawn, and Main and Tour Guide seeding,
+  host moves and queued harness changes resolve their provider through
+  `Tightbeam.Harness.Route`.
+
+  Configured as `config :tightbeam, :registry_routes, true`, or with
+  `TIGHTBEAM_REGISTRY_ROUTES=true` for a packaged gateway. Disabled by default.
+  When disabled, write paths record and check providers as before.
+  """
+  @spec registry_routes?() :: boolean()
+  def registry_routes?, do: Application.get_env(:tightbeam, :registry_routes, false) == true
 end
