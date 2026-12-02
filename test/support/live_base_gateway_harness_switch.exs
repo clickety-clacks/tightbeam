@@ -83,8 +83,8 @@ defmodule GuardHarnessSwitch do
       Org.create(db, %{
         session_key: "k1",
         display_name: "Main",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "claude",
@@ -156,7 +156,7 @@ defmodule GuardHarnessSwitch do
           {:ok, _ref, nil} =
             ConnRegistry.register(exact_registry, %{
               pid: self(),
-              user_id: "flynn",
+              user_id: "carla",
               device_id: device,
               is_admin: false,
               subscriptions: MapSet.new(["chat"])
@@ -224,7 +224,7 @@ defmodule GuardHarnessSwitch do
              running_status: "not reported by codex"
            } =
              Gateway.handlers(config)["tune"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k1",
                params: %{
                  setting: "set_harness",
@@ -243,7 +243,7 @@ defmodule GuardHarnessSwitch do
              "codex"
 
     assert :appended =
-             Gateway.deliver_prompt("k1", "user:flynn", "next turn",
+             Gateway.deliver_prompt("k1", "user:carla", "next turn",
                db: db,
                conn_registry: exact_registry,
                lane_manager: lane,

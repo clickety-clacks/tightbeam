@@ -39,8 +39,8 @@ defmodule GuardFailureNotice do
         Org.create(db, %{
           session_key: key,
           display_name: key,
-          owner_user_id: "flynn",
-          origin: "user:flynn",
+          owner_user_id: "carla",
+          origin: "user:carla",
           archetype: "default",
           host: "testhost",
           harness: "claude",
@@ -90,7 +90,7 @@ defmodule GuardFailureNotice do
           assert :appended =
                    Gateway.deliver_prompt(
                      "agent:reviewer",
-                     "user:flynn",
+                     "user:carla",
                      "fail with " <> JSON.encode!(@reason),
                      db: db,
                      conn_registry: ConnRegistry,

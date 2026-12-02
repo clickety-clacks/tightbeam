@@ -91,14 +91,14 @@ defmodule Tightbeam.ArtifactCarrierTest do
     on_exit(fn -> File.rm_rf!(base_dir) end)
 
     {:ok, _} =
-      DB.query(db, "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('flynn', 1, 1)")
+      DB.query(db, "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('carla', 1, 1)")
 
     coder =
       Org.create(db, %{
         session_key: "carrier-coder",
         display_name: "Carrier Coder",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "coder",
         host: "testhost",
         harness: "claude",
@@ -106,7 +106,7 @@ defmodule Tightbeam.ArtifactCarrierTest do
         model: Model.new("fable")
       })
 
-    Roles.create!(db, "carrier-coder", "flynn", coder.session_key)
+    Roles.create!(db, "carrier-coder", "carla", coder.session_key)
 
     handlers = Gateway.handlers(%{db: db, base_dir: base_dir})
     Rules.load!(base_dir, Map.keys(handlers))
@@ -122,7 +122,7 @@ defmodule Tightbeam.ArtifactCarrierTest do
 
     work_item =
       handlers["work-item-create"].(%{
-        principal: {:user, "flynn"},
+        principal: {:user, "carla"},
         params: %{title: "Carrier work"}
       })
 
@@ -339,8 +339,8 @@ defmodule Tightbeam.ArtifactCarrierTest do
       Org.create(ctx.db, %{
         session_key: "carrier-other",
         display_name: "Other",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "coder",
         host: "testhost",
         harness: "claude",
@@ -348,7 +348,7 @@ defmodule Tightbeam.ArtifactCarrierTest do
         model: Model.new("fable")
       })
 
-    Roles.create!(ctx.db, "carrier-other", "flynn", other.session_key)
+    Roles.create!(ctx.db, "carrier-other", "carla", other.session_key)
 
     other_ctx = %{ctx | coder: other}
     result = record_over_wire(other_ctx, %{"kind" => "report", "title" => "Bare report"})
@@ -735,7 +735,7 @@ defmodule Tightbeam.ArtifactCarrierTest do
       Ledger.enqueue(ctx.db, %{
         session_key: ctx.coder.session_key,
         message_id: message.id,
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "do the work"
       })
 

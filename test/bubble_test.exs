@@ -153,7 +153,7 @@ defmodule Tightbeam.Productions.BubbleTest do
   # delivery-driven, the terminal alert is tokenless and stands as a fact,
   # and retraction is observed. Lineage under test:
   #
-  #   main (flynn's personal session, parentless)
+  #   main (carla's personal session, parentless)
   #     └─ supervisor
   #          └─ holder
   setup tags do
@@ -190,9 +190,9 @@ defmodule Tightbeam.Productions.BubbleTest do
     :ok = Tightbeam.Schema.ensure_all(db)
 
     {:ok, _} =
-      DB.query(db, "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('flynn', 1, 1)")
+      DB.query(db, "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('carla', 1, 1)")
 
-    main = session(db, Org.personal_session_key("flynn"), nil, true)
+    main = session(db, Org.personal_session_key("carla"), nil, true)
     supervisor = session(db, "supervisor", main.session_key)
     holder = session(db, "holder", supervisor.session_key)
 
@@ -205,8 +205,8 @@ defmodule Tightbeam.Productions.BubbleTest do
         session_key: key,
         display_name: key,
         kind: if(built_in?, do: "main", else: "custom"),
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         harness: "claude",
         provider: "anthropic",
@@ -223,7 +223,7 @@ defmodule Tightbeam.Productions.BubbleTest do
   # queue through the one turn sink, claimed, and finished into `terminal`.
   defp fail_turn!(db, session_key, terminal \\ "failed", error \\ "quota exhausted") do
     :appended =
-      Tightbeam.Gateway.deliver_prompt(session_key, "user:flynn", "do the thing",
+      Tightbeam.Gateway.deliver_prompt(session_key, "user:carla", "do the thing",
         db: db,
         device_id: "test",
         client_message_id: "cause-#{System.unique_integer([:positive])}"
@@ -239,7 +239,7 @@ defmodule Tightbeam.Productions.BubbleTest do
       Ledger.enqueue(db, %{
         session_key: session_key,
         message_id: "assigned-cause-#{System.unique_integer([:positive])}",
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "assigned work",
         assignment_id: assignment_id
       })
@@ -322,7 +322,7 @@ defmodule Tightbeam.Productions.BubbleTest do
              Ledger.enqueue(db, %{
                session_key: session_key,
                message_id: "busy-recipient-#{System.unique_integer([:positive])}",
-               origin: "user:flynn",
+               origin: "user:carla",
                prompt: "hold recipient before carrier delivery"
              })
 
@@ -412,7 +412,7 @@ defmodule Tightbeam.Productions.BubbleTest do
       Tightbeam.Wakes.schedule(ctx.db, %{
         session_key: ctx.holder.session_key,
         creator_session_key: sender.session_key,
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "private carried intent",
         due_at: 0
       })
@@ -442,7 +442,7 @@ defmodule Tightbeam.Productions.BubbleTest do
         Hub.register(Hub, self(), %{
           mode: :subscribed,
           db: ctx.db,
-          user_id: "flynn",
+          user_id: "carla",
           is_admin: false
         })
 
@@ -537,7 +537,7 @@ defmodule Tightbeam.Productions.BubbleTest do
       Tightbeam.Wakes.schedule(ctx.db, %{
         session_key: ctx.holder.session_key,
         creator_session_key: sender_a.session_key,
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "private intent alpha",
         due_at: 0
       })
@@ -546,7 +546,7 @@ defmodule Tightbeam.Productions.BubbleTest do
       Tightbeam.Wakes.schedule(ctx.db, %{
         session_key: ctx.holder.session_key,
         creator_session_key: sender_b.session_key,
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "private intent beta",
         due_at: 0
       })
@@ -708,7 +708,7 @@ defmodule Tightbeam.Productions.BubbleTest do
 
     result =
       Tightbeam.Gateway.handlers(%{db: ctx.db})["session-custody-transfer"].(%{
-        principal: {:user, "flynn"},
+        principal: {:user, "carla"},
         params: %{
           from_session_key: opener.session_key,
           to_session_key: successor.session_key,
@@ -1030,7 +1030,7 @@ defmodule Tightbeam.Productions.BubbleTest do
              )
 
     assert :ok = Bubble.recognize_terminal(ctx.db, notice.seq)
-    assert ConditionFacts.standing?(ctx.db, "user-alerted", "flynn")
+    assert ConditionFacts.standing?(ctx.db, "user-alerted", "carla")
 
     disposer = "session:" <> ctx.main.session_key
 
@@ -1042,7 +1042,7 @@ defmodule Tightbeam.Productions.BubbleTest do
 
   test "a skipped refusal admission advances the existing Bubble lineage", ctx do
     assert :appended =
-             Tightbeam.Gateway.deliver_prompt(ctx.holder.session_key, "user:flynn", "do work",
+             Tightbeam.Gateway.deliver_prompt(ctx.holder.session_key, "user:carla", "do work",
                db: ctx.db
              )
 
@@ -1375,8 +1375,8 @@ defmodule Tightbeam.Productions.BubbleTest do
       Org.create(ctx.db, %{
         session_key: "healthy-holder",
         display_name: "Healthy holder",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         harness: "claude",
         provider: "anthropic",
@@ -1395,7 +1395,7 @@ defmodule Tightbeam.Productions.BubbleTest do
 
   test "a canceled cause turn never bubbles — cancellation is a decision", ctx do
     :appended =
-      Tightbeam.Gateway.deliver_prompt("holder", "user:flynn", "doomed",
+      Tightbeam.Gateway.deliver_prompt("holder", "user:carla", "doomed",
         db: ctx.db,
         device_id: "test",
         client_message_id: "c-cancel"
@@ -1445,7 +1445,7 @@ defmodule Tightbeam.Productions.BubbleTest do
 
     :ok = Bubble.recognize_terminal(ctx.db, top.seq)
 
-    assert ConditionFacts.standing?(ctx.db, "user-alerted", "flynn")
+    assert ConditionFacts.standing?(ctx.db, "user-alerted", "carla")
 
     {:ok, [[alert_content]]} =
       DB.query(
@@ -1491,7 +1491,7 @@ defmodule Tightbeam.Productions.BubbleTest do
     :ok = Bubble.recognize_terminal(ctx.db, seq)
 
     assert notice_turn(ctx.db, "supervisor") == []
-    refute ConditionFacts.standing?(ctx.db, "user-alerted", "flynn")
+    refute ConditionFacts.standing?(ctx.db, "user-alerted", "carla")
   end
 
   test "the first delivered turn for an alerted owner clears the alert", ctx do
@@ -1499,15 +1499,15 @@ defmodule Tightbeam.Productions.BubbleTest do
       DB.transaction(ctx.db, fn txn ->
         ConditionFacts.file_in_txn(txn, %{
           kind: "user-alerted",
-          scope: "flynn",
+          scope: "carla",
           origin: "process:tightbeam"
         })
       end)
 
-    assert ConditionFacts.standing?(ctx.db, "user-alerted", "flynn")
+    assert ConditionFacts.standing?(ctx.db, "user-alerted", "carla")
 
     :appended =
-      Tightbeam.Gateway.deliver_prompt("holder", "user:flynn", "the wall fell",
+      Tightbeam.Gateway.deliver_prompt("holder", "user:carla", "the wall fell",
         db: ctx.db,
         device_id: "test",
         client_message_id: "c-heal"
@@ -1517,7 +1517,7 @@ defmodule Tightbeam.Productions.BubbleTest do
     :ok = Ledger.finish(ctx.db, turn.seq, "delivered", nil, owner_lease: turn.owner_lease)
     :ok = Bubble.recognize_terminal(ctx.db, turn.seq)
 
-    refute ConditionFacts.standing?(ctx.db, "user-alerted", "flynn")
+    refute ConditionFacts.standing?(ctx.db, "user-alerted", "carla")
 
     # And the next exhausted climb alerts AGAIN — the machine acts on current
     # state, and the current state says the user has not been told about the
@@ -1535,7 +1535,7 @@ defmodule Tightbeam.Productions.BubbleTest do
       :ok = Bubble.recognize_terminal(ctx.db, notice.seq)
     end
 
-    assert ConditionFacts.standing?(ctx.db, "user-alerted", "flynn")
+    assert ConditionFacts.standing?(ctx.db, "user-alerted", "carla")
   end
 
   # Review B2: a cause turn whose lineage EXISTS but holds no active rung is
@@ -1551,7 +1551,7 @@ defmodule Tightbeam.Productions.BubbleTest do
     seq = fail_turn!(ctx.db, "holder")
     :ok = Bubble.recognize_terminal(ctx.db, seq)
 
-    assert ConditionFacts.standing?(ctx.db, "user-alerted", "flynn")
+    assert ConditionFacts.standing?(ctx.db, "user-alerted", "carla")
     assert notice_turn(ctx.db, "supervisor") == []
   end
 
@@ -1592,7 +1592,7 @@ defmodule Tightbeam.Productions.BubbleTest do
   test "the bubble LHS: terminal admission by notice-ness, suppression by owner", ctx do
     cause = %{
       notice?: false,
-      owner: "flynn",
+      owner: "carla",
       session_key: "holder",
       cause_seq: 1,
       status: "failed"
@@ -1609,7 +1609,7 @@ defmodule Tightbeam.Productions.BubbleTest do
       DB.transaction(ctx.db, fn txn ->
         ConditionFacts.file_in_txn(txn, %{
           kind: "user-alerted",
-          scope: "flynn",
+          scope: "carla",
           origin: "process:tightbeam"
         })
       end)
@@ -1747,7 +1747,7 @@ defmodule Tightbeam.Productions.BubbleTest do
     seq = fail_turn!(ctx.db, "holder")
 
     :appended =
-      Tightbeam.Gateway.deliver_prompt("holder", "user:flynn", "still queued",
+      Tightbeam.Gateway.deliver_prompt("holder", "user:carla", "still queued",
         db: ctx.db,
         device_id: "test",
         client_message_id: "c-pending"
@@ -1822,7 +1822,7 @@ defmodule Tightbeam.Productions.BubbleTest do
       DB.transaction(ctx.db, fn txn ->
         ConditionFacts.file_in_txn(txn, %{
           kind: "user-alerted",
-          scope: "flynn",
+          scope: "carla",
           origin: "session:holder"
         })
       end)
@@ -1911,7 +1911,7 @@ defmodule Tightbeam.Productions.BubbleTest do
                  kind: "reviewed",
                  scope: "retry-decision-release",
                  origin: "process:tightbeam",
-                 owner_user_id: "flynn"
+                 owner_user_id: "carla"
                })
              end)
 
@@ -2386,7 +2386,7 @@ defmodule Tightbeam.Productions.BubbleTest do
               end
 
               assert bubble_history(ctx.db) == before
-              refute ConditionFacts.standing?(ctx.db, "user-alerted", "flynn")
+              refute ConditionFacts.standing?(ctx.db, "user-alerted", "carla")
               assert :ok = DB.execute(ctx.db, "DROP TRIGGER refuse_second_owner_alert")
               assert :ok = stop_supervised(DB)
               start_supervised!({DB, ctx.db_opts})
@@ -2400,10 +2400,10 @@ defmodule Tightbeam.Productions.BubbleTest do
           [intermediate.seq, main_notice.seq]
         end
 
-      assert ConditionFacts.standing?(ctx.db, "user-alerted", "flynn")
+      assert ConditionFacts.standing?(ctx.db, "user-alerted", "carla")
 
       for {seq, blocked, original_recipient} <- causes do
-        assert {:ok, [["user:flynn"]]} =
+        assert {:ok, [["user:carla"]]} =
                  DB.query(
                    ctx.db,
                    "SELECT disposerRef FROM assignment_cannot_proceed WHERE id=?1",
@@ -2641,7 +2641,7 @@ defmodule Tightbeam.Productions.BubbleTest do
 
     assert :ok = Bubble.recognize_terminal(ctx.db, main_notice.seq)
 
-    assert {:ok, [["user:flynn"]]} =
+    assert {:ok, [["user:carla"]]} =
              DB.query(
                ctx.db,
                "SELECT disposerRef FROM assignment_cannot_proceed WHERE id=?1",
@@ -2651,8 +2651,8 @@ defmodule Tightbeam.Productions.BubbleTest do
     assert %{outcome: "revoked"} =
              Assignments.__handle__(ctx.db, "revoke-assignment", %{
                verb: "revoke-assignment",
-               origin: "user:flynn",
-               principal: {:user, "flynn"},
+               origin: "user:carla",
+               principal: {:user, "carla"},
                session_key: nil,
                params: %{assignment_id: assignment.id, reason: "terminal disposition"}
              })

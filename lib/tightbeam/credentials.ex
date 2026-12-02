@@ -1894,7 +1894,7 @@ defmodule Tightbeam.Credentials do
   end
 
   # A FAILED ONBOARDING LEAVES THE ORG FAILED — it never restores the previous
-  # credential. Ruled by Mike 2026-08-14 after the credential-swap incident:
+  # credential. Ruled by the operator 2026-08-14 after the credential-swap incident:
   # "we have no business adding security ON TOP of codex or claude logins."
   #
   # The substrate stores what the operator gave it and reports what the vendor

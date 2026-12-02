@@ -3339,15 +3339,15 @@ defmodule Tightbeam.AdapterCoordinatorTest do
   end
 
   defp seed_session!(db, opts \\ []) do
-    :ok = DB.execute(db, "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('flynn',0,1)")
-    session_key = "agent:main:clawline:flynn:main"
+    :ok = DB.execute(db, "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('carla',0,1)")
+    session_key = "agent:main:clawline:carla:main"
 
     Tightbeam.Org.create(db, %{
       session_key: session_key,
       display_name: "Main",
       kind: "main",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: Keyword.get(opts, :harness, "claude"),
@@ -3363,7 +3363,7 @@ defmodule Tightbeam.AdapterCoordinatorTest do
       Tightbeam.Ledger.enqueue(db, %{
         session_key: session_key,
         message_id: "m_#{System.unique_integer([:positive])}",
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "do the thing"
       })
 

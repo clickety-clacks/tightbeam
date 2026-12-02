@@ -5752,13 +5752,13 @@ mod tests {
                 "--reason",
                 "replace the stale turn",
                 "--as-user",
-                "mike",
+                "nora",
             ])),
             Ok(Command::AssignmentStopTurn {
                 identity: Identity::User(user_id),
                 assignment_id,
                 reason,
-            }) if user_id == "mike"
+            }) if user_id == "nora"
                 && assignment_id == "asg_test"
                 && reason == "replace the stale turn"
         ));
@@ -7029,7 +7029,7 @@ mod tests {
                 "--detail",
                 "channel=!a:x",
                 "--detail",
-                "who=@mike:x",
+                "who=@nora:x",
                 "--detail",
                 "text=a=b",
             ])),
@@ -7039,7 +7039,7 @@ mod tests {
                 key: "event-id".to_owned(),
                 details: vec![
                     "channel=!a:x".to_owned(),
-                    "who=@mike:x".to_owned(),
+                    "who=@nora:x".to_owned(),
                     "text=a=b".to_owned(),
                 ],
             })
@@ -7055,7 +7055,7 @@ mod tests {
                 "--where",
                 "channel=!b:x",
                 "--where",
-                "who=@mike:x",
+                "who=@nora:x",
             ])),
             Ok(Command::SentinelSubscribe {
                 mode: "standing".to_owned(),
@@ -7065,7 +7065,7 @@ mod tests {
                 where_values: vec![
                     "channel=!a:x".to_owned(),
                     "channel=!b:x".to_owned(),
-                    "who=@mike:x".to_owned(),
+                    "who=@nora:x".to_owned(),
                 ],
             })
         );
@@ -7437,10 +7437,10 @@ mod tests {
                     "--effort",
                     "high",
                     "--as-user",
-                    "mike",
+                    "nora",
                 ]),
                 serde_json::json!({
-                    "asUser": "mike",
+                    "asUser": "nora",
                     "verb": "tune",
                     "sessionKey": "agent:coder:x s_1",
                     "params": {
@@ -7881,12 +7881,12 @@ mod tests {
             "--key",
             "one",
             "--as-user",
-            "mike",
+            "nora",
         ];
         assert_eq!(
             parse(strings(&argv)),
             Ok(Command::SettleTurn {
-                identity: Identity::User("mike".to_owned()),
+                identity: Identity::User("nora".to_owned()),
                 session_key: "k1".to_owned(),
                 turn_seq: "7".to_owned(),
                 outcome: "cancel".to_owned(),
@@ -7917,7 +7917,7 @@ mod tests {
 
     #[test]
     fn session_connect_accepts_a_quoted_full_session_key_with_the_internal_space() {
-        let session_key = "agent:main:clawline:mike:main s_c55fd592";
+        let session_key = "agent:main:clawline:nora:main s_c55fd592";
 
         assert_eq!(
             parse(strings(&[
@@ -9458,10 +9458,10 @@ mod tests {
                 "--rationale",
                 "dependency first",
                 "--as-user",
-                "mike",
+                "nora",
             ])),
             Ok(Command::OperatorRule {
-                identity: Identity::User("mike".to_owned()),
+                identity: Identity::User("nora".to_owned()),
                 request_id: "dr_1".to_owned(),
                 decision: None,
                 response: Some("ship after 013".to_owned()),

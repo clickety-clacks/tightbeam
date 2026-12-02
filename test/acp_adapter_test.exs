@@ -4335,8 +4335,8 @@ defmodule Tightbeam.Acp.AdapterTest do
       Tightbeam.Org.create(db, %{
         session_key: "parent",
         display_name: "parent",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "codex",
@@ -4350,7 +4350,7 @@ defmodule Tightbeam.Acp.AdapterTest do
       Tightbeam.Ledger.enqueue(db, %{
         session_key: session.session_key,
         message_id: "message-running",
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "run",
         assignment_id: "assignment-running"
       })
@@ -4435,8 +4435,8 @@ defmodule Tightbeam.Acp.AdapterTest do
       Tightbeam.Org.create(db, %{
         session_key: "parent",
         display_name: "parent",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "codex",

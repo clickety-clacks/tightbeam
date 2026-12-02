@@ -1290,8 +1290,8 @@ defmodule Tightbeam.LaneTest do
     start_supervised!({ConnRegistry, name: Tightbeam.ConnRegistry})
 
     expected =
-      "host eurisko is not configured for codex; run tightbeam assimilate <ssh-dest> " <>
-        "--name eurisko --as-user <adminUserId>"
+      "host worker1 is not configured for codex; run tightbeam assimilate <ssh-dest> " <>
+        "--name worker1 --as-user <adminUserId>"
 
     {:ok, _mgr} =
       LaneManager.start_link(
@@ -1301,7 +1301,7 @@ defmodule Tightbeam.LaneTest do
         runner: fn _turn ->
           raise Placement.Refusal,
             code: "unknown_host",
-            host: "eurisko",
+            host: "worker1",
             harness: "codex",
             message: expected
         end,
@@ -1677,7 +1677,7 @@ defmodule Tightbeam.LaneTest do
     :ok =
       DB.execute(ctx.db, """
         INSERT INTO turns (sessionKey, messageId, origin, prompt, createdAt)
-        VALUES ('agent:main:clawline:flynn:main', 'm_orphan', 'process:tightbeam',
+        VALUES ('agent:main:clawline:carla:main', 'm_orphan', 'process:tightbeam',
                 'an orphan prompt', 1)
       """)
 

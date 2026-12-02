@@ -446,7 +446,7 @@ defmodule Tightbeam.Gateway do
   Returns WHICH harnesses are installed, not merely that one is: the defaults a
   fresh org runs on are derived from what the box actually has, and throwing
   that away is why a codex-only machine defaulted to claude and claude-sonnet-5
-  (Flynn, 2026-08-04).
+  (the operator, 2026-08-04).
   """
   @spec preflight(config()) :: {:ok, [atom()]} | {:error, {:no_harness_cli, String.t()}}
   def preflight(config) do
@@ -5041,7 +5041,7 @@ defmodule Tightbeam.Gateway do
 
             # A FAILED TURN FAILS. It does not freeze the session behind a
             # ruling. Adjudication — episodes, holds, an escalation ladder, a
-            # `tightbeam adjudicate` verb — was deleted 2026-08-05 (Flynn: "why
+            # `tightbeam adjudicate` verb — was deleted 2026-08-05 (the operator: "why
             # is the substrate making a model selection?"), because model choice
             # is judgment and judgment belongs to inference, not to a substrate
             # mechanism. The pattern spec said exactly that in its first
@@ -5086,7 +5086,7 @@ defmodule Tightbeam.Gateway do
             failure_publish = fn _terminal ->
               # THE ERROR MUST REACH THE CHAT. Every failed turn gets the marker
               # now; the adjudication path used to skip it because the brief was
-              # its message, and a failure that lost its brief showed Flynn
+              # its message, and a failure that lost its brief showed the operator
               # "agent progress interrupted" with no reason attached.
               append_turn_failed_marker(db, turn.session_key, error_sentence(reason))
 
@@ -14239,7 +14239,7 @@ defmodule Tightbeam.Gateway do
     end
   end
 
-  # THE INDICATOR IS DERIVED, NEVER NARRATED (Flynn's rule, 2026-08-04: "once a
+  # THE INDICATOR IS DERIVED, NEVER NARRATED (the operator's rule, 2026-08-04: "once a
   # message of any type is delivered and there are no more pending messages, that
   # typing indicator should be cleared"). One deterministic fact decides it — does
   # this session have a turn in 'queued' or 'running'? — read from the ledger, the

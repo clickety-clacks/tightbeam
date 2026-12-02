@@ -28,7 +28,7 @@ defmodule Tightbeam.SentinelsTest do
     db = :"sentinels_db_#{System.unique_integer([:positive])}"
     start_supervised!({DB, path: ":memory:", name: db})
     :ok = Schema.ensure_all(db)
-    :ok = DB.execute(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('flynn',1,1)")
+    :ok = DB.execute(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('carla',1,1)")
 
     on_exit(fn ->
       if previous,
@@ -153,7 +153,7 @@ defmodule Tightbeam.SentinelsTest do
                 missing: ["WATCH_TARGET", "WATCH_EXTRA"],
                 message: message
               }} =
-               Sentinels.enable(ctx.db, ctx.host, sentinel, "user:flynn")
+               Sentinels.enable(ctx.db, ctx.host, sentinel, "user:carla")
 
       assert message =~
                "set each with: tightbeam host-env-set --sentinel alpha-bundle/watch WATCH_TARGET=<value>; " <>
@@ -165,7 +165,7 @@ defmodule Tightbeam.SentinelsTest do
                Sentinels.setup(ctx.base, ctx.db, ctx.host, "alpha-bundle").pending
 
       assert {:ok, %{state: "enabled"}} =
-               Sentinels.enable(ctx.db, ctx.host, sentinel, "user:flynn")
+               Sentinels.enable(ctx.db, ctx.host, sentinel, "user:carla")
 
       assert Sentinels.setup(ctx.base, ctx.db, ctx.host, "alpha-bundle").pending == []
 
@@ -204,7 +204,7 @@ defmodule Tightbeam.SentinelsTest do
       learned =
         handlers["learn"].(%{
           verb: "learn",
-          origin: "user:flynn",
+          origin: "user:carla",
           params: %{name: "alpha-bundle"},
           invocation_id: "learn-before-relearn-setup"
         })
@@ -226,7 +226,7 @@ defmodule Tightbeam.SentinelsTest do
       relearned =
         handlers["identity-relearn"].(%{
           verb: "identity-relearn",
-          origin: "user:flynn",
+          origin: "user:carla",
           params: %{},
           invocation_id: "relearn-installed-setup"
         })
@@ -252,7 +252,7 @@ defmodule Tightbeam.SentinelsTest do
       configured =
         handlers["identity-relearn"].(%{
           verb: "identity-relearn",
-          origin: "user:flynn",
+          origin: "user:carla",
           params: %{},
           invocation_id: "relearn-no-pending-setup"
         })
@@ -269,7 +269,7 @@ defmodule Tightbeam.SentinelsTest do
       assert %{state: "published"} =
                handlers["learn"].(%{
                  verb: "learn",
-                 origin: "user:flynn",
+                 origin: "user:carla",
                  params: %{name: "alpha-bundle"},
                  invocation_id: "learn-before-relearn-resolve"
                })
@@ -280,7 +280,7 @@ defmodule Tightbeam.SentinelsTest do
           "alpha-bundle.alpha-bundle-role",
           :guidance,
           "Organization's local guidance.\n",
-          "user:flynn"
+          "user:carla"
         )
 
       assert {:ok, _revision} = Identity.publish_live!(ctx.base, candidate)
@@ -295,7 +295,7 @@ defmodule Tightbeam.SentinelsTest do
       conflicted =
         handlers["identity-relearn"].(%{
           verb: "identity-relearn",
-          origin: "user:flynn",
+          origin: "user:carla",
           params: %{},
           invocation_id: "relearn-unresolved-conflict"
         })
@@ -310,7 +310,7 @@ defmodule Tightbeam.SentinelsTest do
       resolved =
         handlers["identity-relearn"].(%{
           verb: "identity-relearn",
-          origin: "user:flynn",
+          origin: "user:carla",
           params: %{action: "resolve"},
           invocation_id: "relearn-resolve-setup"
         })
@@ -329,7 +329,7 @@ defmodule Tightbeam.SentinelsTest do
 
       set =
         handlers["host-env-set"].(%{
-          origin: "user:flynn",
+          origin: "user:carla",
           params: %{
             sentinel: "alpha-bundle/watch",
             name: "WATCH_TARGET",
@@ -341,7 +341,7 @@ defmodule Tightbeam.SentinelsTest do
 
       reserved_name_set =
         handlers["host-env-set"].(%{
-          origin: "user:flynn",
+          origin: "user:carla",
           params: %{
             sentinel: "alpha-bundle/watch",
             name: "CODEX_HOME",
@@ -354,7 +354,7 @@ defmodule Tightbeam.SentinelsTest do
 
       assert %{code: "invalid_env_name"} =
                handlers["host-env-set"].(%{
-                 origin: "user:flynn",
+                 origin: "user:carla",
                  params: %{
                    sentinel: "alpha-bundle/watch",
                    name: "CODEX-HOME",
@@ -364,7 +364,7 @@ defmodule Tightbeam.SentinelsTest do
 
       listed =
         handlers["host-env-list"].(%{
-          origin: "user:flynn",
+          origin: "user:carla",
           params: %{sentinel: "alpha-bundle/watch"}
         })
 
@@ -373,14 +373,14 @@ defmodule Tightbeam.SentinelsTest do
       refute inspect({set, reserved_name_set, listed}) =~ "synthetic-secret-value"
       refute inspect({set, reserved_name_set, listed}) =~ "synthetic-codex-home"
 
-      assert %{overlays: []} = handlers["host-env-list"].(%{origin: "user:flynn", params: %{}})
+      assert %{overlays: []} = handlers["host-env-list"].(%{origin: "user:carla", params: %{}})
 
       {:ok, [[projected]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM host_environment_projection")
       assert projected == 0
 
       assert %{code: "sentinel_scope_conflict"} =
                handlers["host-env-set"].(%{
-                 origin: "user:flynn",
+                 origin: "user:carla",
                  params: %{
                    sentinel: "alpha-bundle/watch",
                    harness: "claude",
@@ -391,7 +391,7 @@ defmodule Tightbeam.SentinelsTest do
 
       assert %{code: "reserved_env_name"} =
                handlers["host-env-set"].(%{
-                 origin: "user:flynn",
+                 origin: "user:carla",
                  params: %{
                    host: ctx.host,
                    harness: "claude",
@@ -402,7 +402,7 @@ defmodule Tightbeam.SentinelsTest do
 
       assert %{code: "sentinel_host_not_local"} =
                handlers["host-env-set"].(%{
-                 origin: "user:flynn",
+                 origin: "user:carla",
                  params: %{
                    sentinel: "alpha-bundle/watch",
                    host: "elsewhere",
@@ -413,13 +413,13 @@ defmodule Tightbeam.SentinelsTest do
 
       assert %{code: "ambiguous_sentinel"} =
                handlers["host-env-set"].(%{
-                 origin: "user:flynn",
+                 origin: "user:carla",
                  params: %{sentinel: "watch", name: "WATCH_TARGET", value: "x"}
                })
 
       assert %{removed: true} =
                handlers["host-env-unset"].(%{
-                 origin: "user:flynn",
+                 origin: "user:carla",
                  params: %{sentinel: "alpha-bundle/watch", name: "WATCH_TARGET"}
                })
     end
@@ -435,7 +435,7 @@ defmodule Tightbeam.SentinelsTest do
 
       try do
         Identity.init!(ctx.base)
-        {:ok, candidate} = Identity.learn!(ctx.base, "agentic-engineering", "user:flynn")
+        {:ok, candidate} = Identity.learn!(ctx.base, "agentic-engineering", "user:carla")
         {:ok, _revision} = Identity.publish_live!(ctx.base, candidate)
 
         qualified = "agentic-engineering/landing-watch"
@@ -461,7 +461,7 @@ defmodule Tightbeam.SentinelsTest do
                  changed: true
                } =
                  handlers["host-env-set"].(%{
-                   origin: "user:flynn",
+                   origin: "user:carla",
                    params: %{
                      sentinel: qualified,
                      name: "GH_CONFIG_DIR",
@@ -476,7 +476,7 @@ defmodule Tightbeam.SentinelsTest do
                  changed: true
                } =
                  handlers["host-env-set"].(%{
-                   origin: "user:flynn",
+                   origin: "user:carla",
                    params: %{
                      sentinel: qualified,
                      name: "LANDING_REPOS",
@@ -491,7 +491,7 @@ defmodule Tightbeam.SentinelsTest do
 
         configured =
           handlers["kungfu-setup"].(%{
-            origin: "user:flynn",
+            origin: "user:carla",
             params: %{name: "agentic-engineering"}
           })
 
@@ -503,7 +503,7 @@ defmodule Tightbeam.SentinelsTest do
 
         assert %{sentinel: ^qualified, host: ^host, state: "enabled"} =
                  handlers["sentinel-enable"].(%{
-                   origin: "user:flynn",
+                   origin: "user:carla",
                    params: %{name: qualified}
                  })
 
@@ -511,7 +511,7 @@ defmodule Tightbeam.SentinelsTest do
 
         assert %{code: "reserved_env_name"} =
                  handlers["host-env-set"].(%{
-                   origin: "user:flynn",
+                   origin: "user:carla",
                    params: %{
                      host: ctx.host,
                      harness: "claude",
@@ -660,11 +660,11 @@ defmodule Tightbeam.SentinelsTest do
 
     test "repeated fast exits keep restarting and wake the enabler once", ctx do
       Org.create(ctx.db, %{
-        session_key: Org.personal_session_key("flynn"),
+        session_key: Org.personal_session_key("carla"),
         kind: "main",
-        display_name: "Flynn",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        display_name: "the operator",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "claude",
@@ -672,7 +672,7 @@ defmodule Tightbeam.SentinelsTest do
         model: Model.new("fable")
       })
 
-      owner_session = Org.personal_session_key("flynn")
+      owner_session = Org.personal_session_key("carla")
       busy_turn = start_busy_turn(ctx.db, owner_session)
 
       File.write!(Path.join(ctx.bundles, "alpha-bundle/sentinels/watch"), "#!/bin/sh\nexit 3\n")
@@ -706,7 +706,7 @@ defmodule Tightbeam.SentinelsTest do
         DB.query(ctx.db, "SELECT sessionKey,origin,prompt,obligationRef,state FROM wakes")
 
       assert [[session_key, "process:tightbeam", prompt, obligation_ref, "pending"]] = wakes
-      assert session_key == Org.personal_session_key("flynn")
+      assert session_key == Org.personal_session_key("carla")
       assert prompt =~ "Sentinel alpha-bundle/watch on #{ctx.host} is restarting"
       assert prompt =~ "exited 5 times in a row"
       assert obligation_ref == Wakes.sentinel_restart_notice_ref(ctx.host, "alpha-bundle/watch")
@@ -819,7 +819,7 @@ defmodule Tightbeam.SentinelsTest do
           Sentinels.scope(qualified),
           name,
           value,
-          "user:flynn",
+          "user:carla",
           %{}
         )
     end
@@ -827,7 +827,7 @@ defmodule Tightbeam.SentinelsTest do
 
   defp enable!(ctx, qualified) do
     {:ok, sentinel} = Sentinels.resolve(ctx.base, qualified)
-    {:ok, %{state: "enabled"}} = Sentinels.enable(ctx.db, ctx.host, sentinel, "user:flynn")
+    {:ok, %{state: "enabled"}} = Sentinels.enable(ctx.db, ctx.host, sentinel, "user:carla")
   end
 
   defp start_busy_turn(db, session_key) do

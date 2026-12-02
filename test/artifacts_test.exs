@@ -45,7 +45,7 @@ defmodule Tightbeam.ArtifactsTest do
         origin_path: "lab1:/tmp/private"
       })
 
-    owner = %{kind: "user", id: "flynn", is_admin: false}
+    owner = %{kind: "user", id: "carla", is_admin: false}
     hidden = %{kind: "user", id: "outsider", is_admin: false}
     admin = %{kind: "user", id: "admin", is_admin: true}
 
@@ -163,7 +163,7 @@ defmodule Tightbeam.ArtifactsTest do
   test "local archive captures its own snapshot before a later release", ctx do
     alias Tightbeam.Firehose.Hub
     start_supervised!({Hub, name: Hub})
-    :ok = Hub.register(Hub, self(), %{mode: :all, db: ctx.db, user_id: "flynn", is_admin: false})
+    :ok = Hub.register(Hub, self(), %{mode: :all, db: ctx.db, user_id: "carla", is_admin: false})
     base = Path.join(System.tmp_dir!(), "artifact-al-#{System.unique_integer([:positive])}")
     workspace = Path.join(base, "work")
     archive = Path.join(base, "archive")
@@ -251,7 +251,7 @@ defmodule Tightbeam.ArtifactsTest do
   test "artifact floor and captured lifecycle notice advance independently of timestamp", ctx do
     alias Tightbeam.Firehose.Hub
     start_supervised!({Hub, name: Hub})
-    :ok = Hub.register(Hub, self(), %{mode: :all, db: ctx.db, user_id: "flynn", is_admin: false})
+    :ok = Hub.register(Hub, self(), %{mode: :all, db: ctx.db, user_id: "carla", is_admin: false})
 
     row =
       record(ctx.db, ctx.child.session_key, %{
@@ -436,7 +436,7 @@ defmodule Tightbeam.ArtifactsTest do
            }
 
     assert handlers["artifact-record"].(%{
-             principal: {:user, "flynn"},
+             principal: {:user, "carla"},
              session_key: nil,
              params: call.params
            }) == %{
@@ -963,7 +963,7 @@ defmodule Tightbeam.ArtifactsTest do
       record(ctx.db, ctx.child.session_key, %{
         kind: "report",
         title: "Remote only",
-        origin_path: "eurisko:/srv/app/report.md"
+        origin_path: "worker1:/srv/app/report.md"
       })
 
     # Reap passes nil for a workspace it cannot see (gateway archive_retired_workspace).
@@ -1007,7 +1007,7 @@ defmodule Tightbeam.ArtifactsTest do
           """
           INSERT INTO work_items
             (id, title, ownerUserId, createdByUser, createdBySession, createdAt)
-          VALUES (?1, ?1, 'flynn', 'flynn', NULL, 1)
+          VALUES (?1, ?1, 'carla', 'carla', NULL, 1)
           """,
           [id]
         )
@@ -1037,7 +1037,7 @@ defmodule Tightbeam.ArtifactsTest do
       Ledger.enqueue(db, %{
         session_key: session_key,
         message_id: "msg_#{session_key}",
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "record the artifact"
       })
 
@@ -1049,8 +1049,8 @@ defmodule Tightbeam.ArtifactsTest do
     Org.create(db, %{
       session_key: key,
       display_name: key,
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       spawned_by: spawned_by,
       archetype: "default",
       host: "testhost",

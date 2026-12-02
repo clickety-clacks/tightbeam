@@ -40,16 +40,16 @@ defmodule Tightbeam.StaleTurnSettlementTest do
     :ok =
       DB.execute(db, """
       INSERT INTO users (userId,isAdmin,createdAt)
-      VALUES ('mike',1,1),('other-admin',1,1),
+      VALUES ('nora',1,1),('other-admin',1,1),
              ('reader',0,1);
 
       INSERT INTO sessions
         (sessionKey,displayName,ownerUserId,origin,spawnedBy,archetype,
          harness,provider,model,thinkingLevel,host,createdAt,updatedAt)
       VALUES
-        ('k1','K1','mike','user:mike','k1','default','claude','anthropic',
+        ('k1','K1','nora','user:nora','k1','default','claude','anthropic',
          'claude-sonnet-5','medium','testhost',1,1),
-        ('k2','K2','mike','user:mike','k1','default','claude','anthropic',
+        ('k2','K2','nora','user:nora','k1','default','claude','anthropic',
          'claude-sonnet-5','medium','testhost',2,2);
       """)
 
@@ -161,9 +161,9 @@ defmodule Tightbeam.StaleTurnSettlementTest do
       )
 
     assert [
-             ["verb", accepted, "user:mike"],
-             ["verb", replay, "user:mike"],
-             ["denied", denied, "user:mike"]
+             ["verb", accepted, "user:nora"],
+             ["verb", replay, "user:nora"],
+             ["denied", denied, "user:nora"]
            ] = rows
 
     for payload <- [accepted, replay, denied] do
@@ -179,7 +179,7 @@ defmodule Tightbeam.StaleTurnSettlementTest do
     assert {:ok, %{status: "canceled", won: true}} = Dispatch.dispatch(ctx.db, ctx.handlers, call)
     assert %{principal: "session:k1"} = request_for_session(call)
     assert Tightbeam.Idempotency.settlement(ctx.db, "session:k1", "session-key")
-    refute Tightbeam.Idempotency.settlement(ctx.db, "user:mike", "session-key")
+    refute Tightbeam.Idempotency.settlement(ctx.db, "user:nora", "session-key")
   end
 
   defp request_for_session(call) do
@@ -239,7 +239,7 @@ defmodule Tightbeam.StaleTurnSettlementTest do
 
     assert terminal_truth(ctx.db, target) == {"failed", "provider request absent", 1, 1}
     assert Tightbeam.Idempotency.settlement(ctx.db, "process:automation", "process-key")
-    refute Tightbeam.Idempotency.settlement(ctx.db, "user:mike", "process-key")
+    refute Tightbeam.Idempotency.settlement(ctx.db, "user:nora", "process-key")
   end
 
   test "lane-live, provider-live, and uncorrelatable targets are zero-mutation refusals", ctx do
@@ -650,14 +650,14 @@ defmodule Tightbeam.StaleTurnSettlementTest do
       Ledger.enqueue(db, %{
         session_key: session_key,
         message_id: "m_#{System.unique_integer([:positive])}",
-        origin: "user:mike",
+        origin: "user:nora",
         prompt: prompt
       })
 
     seq
   end
 
-  defp settle_call(session_key, turn_seq, outcome, reason, key, principal \\ {:user, "mike"}) do
+  defp settle_call(session_key, turn_seq, outcome, reason, key, principal \\ {:user, "nora"}) do
     %{
       verb: "settle-turn",
       origin: principal_origin(principal),
@@ -683,7 +683,7 @@ defmodule Tightbeam.StaleTurnSettlementTest do
           reason: reason,
           idempotency_key: key
         },
-        {:user, "mike"}
+        {:user, "nora"}
       )
 
     request

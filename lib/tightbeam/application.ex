@@ -133,7 +133,7 @@ defmodule Tightbeam.Application do
       # needs the adapter only a spawn would have installed. Circular, and every
       # fresh install hit it — a production host twice, on both providers, surfacing as
       # `harness command could not be executed: No such file or directory`
-      # (Flynn, 2026-08-04). Boot printed the npm command as a "manual
+      # (the operator, 2026-08-04). Boot printed the npm command as a "manual
       # fallback"; the only change is that we run it instead of describing it.
       #
       # In the readiness task, not inline: a cold npm install is minutes and boot
@@ -227,7 +227,7 @@ defmodule Tightbeam.Application do
   # `default_model` was the literal claude-sonnet-5, whatever harness that
   # implied. A codex-only machine therefore placed its first turn on a harness
   # it had never installed, with a model it cannot run, and refused naming a
-  # vendor the operator never chose (Flynn, 2026-08-04: "what if i'm a codex
+  # vendor the operator never chose (the operator, 2026-08-04: "what if i'm a codex
   # only user"). The first repair special-cased exactly one INSTALLED binary,
   # but a tester with BOTH CLIs on PATH and ONLY codex onboarded still fell to
   # registry-order claude + claude-sonnet-5 — a dead default whose first turn
@@ -285,10 +285,10 @@ defmodule Tightbeam.Application do
       base_dir: Application.get_env(:tightbeam, :base_dir, default_base_dir()),
       guard_inputs: Application.get_env(:tightbeam, :live_base_guard, []),
       cwd: Application.get_env(:tightbeam, :cwd, File.cwd!()),
-      # 11373: the Expanse's 1373 colonized worlds, plus one for Earth (Flynn's
+      # 11373: the Expanse's 1373 colonized worlds, plus one for Earth (the operator's
       # port, agreed at project start). The code defaulted to 4321 long after the
       # convention settled, so a bare `tightbeam-gateway` boot landed on a port no
-      # client dials — Flynn's first clawline connect to a fresh production install
+      # client dials — the operator's first clawline connect to a fresh production install
       # failed exactly there (2026-08-04). The default IS the convention now.
       port: Application.get_env(:tightbeam, :port, 11_373),
       default_harness: Tightbeam.Harness.default().id(),

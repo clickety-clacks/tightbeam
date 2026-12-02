@@ -5,11 +5,11 @@ defmodule Tightbeam.Wire.PayloadsTest do
   alias Tightbeam.Wire.Payloads
 
   test "pair, auth, ack, typing, activity, and sync frames use string camelCase keys" do
-    assert Payloads.pair_result({:ok, "token", "flynn"}) == %{
+    assert Payloads.pair_result({:ok, "token", "carla"}) == %{
              "type" => "pair_result",
              "success" => true,
              "token" => "token",
-             "userId" => "flynn"
+             "userId" => "carla"
            }
 
     assert Payloads.pair_result({:error, "pending"}) == %{
@@ -20,7 +20,7 @@ defmodule Tightbeam.Wire.PayloadsTest do
 
     auth =
       Payloads.auth_result_success(%{
-        user_id: "flynn",
+        user_id: "carla",
         session_id: "connection-1",
         is_admin: true,
         replay_count: 2,
@@ -190,9 +190,9 @@ defmodule Tightbeam.Wire.PayloadsTest do
       order_index: 0,
       is_built_in: true,
       adopted: true,
-      owner_user_id: "flynn",
-      origin: "user:flynn",
-      spawned_by: "agent:main:clawline:flynn:main",
+      owner_user_id: "carla",
+      origin: "user:carla",
+      spawned_by: "agent:main:clawline:carla:main",
       handle: nil,
       archetype: "default",
       harness: "claude",
@@ -221,8 +221,8 @@ defmodule Tightbeam.Wire.PayloadsTest do
 
     assert stream ==
              Map.merge(existing_keys, %{
-               "origin" => "user:flynn",
-               "spawnedBy" => "agent:main:clawline:flynn:main"
+               "origin" => "user:carla",
+               "spawnedBy" => "agent:main:clawline:carla:main"
              })
 
     # `origin` and `spawnedBy` drop out when absent; `startedBy` never does —

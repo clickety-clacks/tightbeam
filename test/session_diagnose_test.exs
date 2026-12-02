@@ -4,7 +4,7 @@ defmodule Tightbeam.SessionDiagnoseTest do
   alias Tightbeam.{SessionDiagnose, SessionLane}
   alias Tightbeam.Wire.Router
 
-  @key "agent:main:clawline:mike:main s_8d73770a"
+  @key "agent:main:clawline:nora:main s_8d73770a"
   @secret "CANARY_AUTH_SQL_MAILBOX_229693e2"
 
   setup do
@@ -30,7 +30,7 @@ defmodule Tightbeam.SessionDiagnoseTest do
     |> Router.call(Map.to_list(deps))
   end
 
-  defp body, do: %{"sessionKey" => @key, "asUser" => "mike"}
+  defp body, do: %{"sessionKey" => @key, "asUser" => "nora"}
 
   defp lane(state) do
     parent = self()

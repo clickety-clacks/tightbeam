@@ -19,8 +19,8 @@ defmodule GuardSplitMessages do
       Org.create(db, %{
         session_key: "k1",
         display_name: "Main",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "claude",
@@ -34,7 +34,7 @@ defmodule GuardSplitMessages do
         Hub.register(Hub, self(), %{
           mode: :subscribed,
           db: db,
-          user_id: "flynn",
+          user_id: "carla",
           is_admin: false
         })
 
@@ -46,7 +46,7 @@ defmodule GuardSplitMessages do
       {:ok, _ref, nil} =
         ConnRegistry.register(exact_registry, %{
           pid: self(),
-          user_id: "flynn",
+          user_id: "carla",
           device_id: "boundaries",
           is_admin: false,
           subscriptions: MapSet.new(["chat"])
@@ -59,7 +59,7 @@ defmodule GuardSplitMessages do
         runner = Keyword.fetch!(lane_opts, :runner)
 
         assert :appended =
-                 Gateway.deliver_prompt("k1", "user:flynn", "split assistant messages",
+                 Gateway.deliver_prompt("k1", "user:carla", "split assistant messages",
                    db: db,
                    conn_registry: exact_registry,
                    lane_manager: lane,
@@ -143,7 +143,7 @@ defmodule GuardSplitMessages do
           end
 
           assert :appended =
-                   Gateway.deliver_prompt("k1", "user:flynn", "late assistant result",
+                   Gateway.deliver_prompt("k1", "user:carla", "late assistant result",
                      db: db,
                      conn_registry: exact_registry,
                      lane_manager: lane,
