@@ -79,7 +79,7 @@ defmodule Tightbeam.SessionLane do
     end
   end
 
-  @doc "Release only the task for a turn already terminalized by manager recovery."
+  @doc "Release only the task for a turn already terminalized by recovery."
   @spec release_recovered(String.t(), integer()) :: :ok | :no_lane
   def release_recovered(session_key, seq) do
     case Registry.lookup(Tightbeam.LaneRegistry, session_key) do
@@ -467,8 +467,8 @@ defmodule Tightbeam.SessionLane do
       do: {:reply, :active, state}
 
   def handle_call(:reap_abandoned, _from, %{task_ref: ref} = state) when not is_nil(ref) do
-    # The manager can itself die after committing recovery but before sending
-    # the release. Reconcile the durable terminal against this exact task too.
+    # A recovery may have committed before the lane heard about it.
+    # Reconcile the durable terminal against this exact task.
     case DB.query(state.db, "SELECT status FROM turns WHERE seq=?1", [state.current_seq]) do
       {:ok, [["failed_unknown"]]} ->
         seq = state.current_seq

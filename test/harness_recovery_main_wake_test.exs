@@ -1497,6 +1497,9 @@ defmodule Tightbeam.HarnessRecoveryMainWakeTest do
     assert {:ok, running} = Ledger.claim_next(ctx.db, ctx.main.session_key, "main-lane")
     assert notice!(ctx.db, "hold-restart", "owner-a").turn_seq == running.seq
 
+    # In the gateway, Boot recovers interrupted turns before starting LaneManager.
+    assert [running.seq] == Ledger.recover_running(ctx.db)
+
     task_sup = String.to_atom("harness_recovery_tasks_#{System.unique_integer([:positive])}")
     lane_sup = String.to_atom("harness_recovery_lanes_#{System.unique_integer([:positive])}")
     manager = String.to_atom("harness_recovery_manager_#{System.unique_integer([:positive])}")
