@@ -1,0 +1,117 @@
+{
+  "format": "tightbeam-registry-conformance-fixtures-v1",
+  "purpose": "Synthetic input and assertion overlays for existing test fixtures. Capture full, authorized items from the pinned Gateway at the component boundary.",
+  "pins": {
+    "storageAdmission": "a9f6528dd167e933f263b9f70d8d9895ff3b204f",
+    "storageTree": "c075ce6dc577cab94b4ee2d5947d1331acb95da2",
+    "wireSource": "08683255f650643c78e3445e918a2e5a40c76fb4",
+    "composedGatewayAndCli": "9d4357935acb5cf4b865e39ffe207ebdfa15b314",
+    "composedTree": "dfdecc1837bce8991a45374acceb071fbb46e718",
+    "oldGatewayAndCli": "21858b93f1e9f6c6fdf22db06c2453afb5e92602",
+    "oldGatewayAndCliTag": "v0.1.17+5741",
+    "oldChat": "3a590aeb4d1bfc3413be17149724243df1bf4128",
+    "oldChatTag": "v0.1.136",
+    "publishedSpecs": "db7762446e04dcf4a5ae84fc1bb39fa8721d3165",
+    "predecessorFixture": {
+      "path": "test/fixtures/releases/0.1.17+5741.sql",
+      "gitBlob": "3065113bca510c720638b8ae039fc8429753452f",
+      "sha256": "84ae410968070f3ffaf084a3a21db67fe67697a5abb04a054cca414241f41761"
+    }
+  },
+  "retainedSessionRows": [
+    {
+      "state": "active",
+      "harness": "Archive.Adapter+7",
+      "provider": "Archive.Provider/1",
+      "expectedSetHarness": {"supported": false, "reason": "resident harness is not enabled"},
+      "expectedStatus": {"runtimeStatus": "unknown", "credentialKind": null, "modelCatalog": {"available": false, "models": []}, "canChangeModel": false}
+    },
+    {
+      "state": "active",
+      "harness": "cursor",
+      "provider": "Disabled.Provider/2",
+      "expectedSetHarness": {"supported": false, "reason": "resident harness is not enabled"},
+      "expectedStatus": {"runtimeStatus": "unknown", "credentialKind": null, "modelCatalog": {"available": false, "models": []}, "canChangeModel": false}
+    },
+    {
+      "state": "active",
+      "harness": "cursor",
+      "provider": "cursor",
+      "credentialBankSequence": ["empty", "banked synthetic API key"],
+      "expectedCredentialKindSequence": ["none", "apiKey"],
+      "expectedSetHarness": {"supported": false, "reason": "resident harness is not enabled"},
+      "expectedStatus": {"runtimeStatus": "unknown", "modelCatalog": {"available": false, "models": []}, "canChangeModel": false}
+    },
+    {
+      "state": "retired",
+      "harness": "Archive.Adapter+7",
+      "provider": "Archive.Provider/1",
+      "expectedSetHarness": {"supported": false, "reason": "session is not active"}
+    }
+  ],
+  "retainedStorageRow": {
+    "sessionKey": "agent:fixture:opaque",
+    "harness": " opaque-harness",
+    "provider": "opaque-provider ",
+    "model": "opaque-model",
+    "markerHarness": " opaque-harness ",
+    "markerId": 901,
+    "preMigrationHighWaterMark": 900,
+    "expectedUtf8Hex": {
+      "harness": "206F70617175652D6861726E657373",
+      "provider": "6F70617175652D70726F766964657220",
+      "markerHarness": "206F70617175652D6861726E65737320"
+    }
+  },
+  "retainedAssistantRows": [
+    {"harness": "claude", "model": null, "expectedProvider": "anthropic"},
+    {"harness": "cursor", "model": null, "expectedProvider": "cursor"},
+    {"harness": "pi", "model": "opencode-go/gpt-fixture", "expectedProvider": "opencode_go"},
+    {"harness": "pi", "model": "spark/model", "expectedProvider": null},
+    {"harness": "pi", "model": "unqualified-model", "expectedProvider": null},
+    {"harness": "pi", "model": null, "expectedProvider": null},
+    {"harness": "Archive.Adapter+7", "model": null, "expectedProvider": null},
+    {"harness": null, "model": null, "expectedProvider": null}
+  ],
+  "explicitTranscriptProviderOverlays": [
+    {"harness": "pi", "model": "spark/model", "provider": "local_openai"},
+    {"harness": "Archive.Adapter+7", "model": null, "provider": "Archive.Provider/1"}
+  ],
+  "harnessProcessFilters": [
+    {"query": "harness=Archive.Adapter%2B7", "expectedId": "launch-e", "expectedHarness": "Archive.Adapter+7"},
+    {"query": "harness=cursor", "expectedId": "launch-f", "expectedHarness": "cursor"}
+  ],
+  "harnessProcessKeys": ["id", "host", "harness", "pid", "state", "createdAt", "resolvedAt"],
+  "runningModelIdentity": [
+    {"harness": " opaque-harness", "runningModel": {"id": "opaque-model", "label": null, "harness": " opaque-harness"}, "expectedModelText": "opaque-model"},
+    {"harness": "opaque-harness", "runningModel": {"id": "opaque-model", "label": null, "harness": " opaque-harness"}, "expectedModelText": ""}
+  ],
+  "enabledFixture": {
+    "registry": ["claude", "codex", "pi", "fixture"],
+    "resident": "claude",
+    "destination": {"harness": "fixture", "provider": "fixture_provider", "model": "fixture-model"},
+    "setHarnessRequest": {"sessionKey": "k1", "action": "set_harness", "harness": "fixture", "model": "fixture-model"},
+    "expectedOptions": [
+      {"title": "claude", "value": "claude", "enabled": false},
+      {"title": "codex", "value": "codex", "enabled": true},
+      {"title": "pi", "value": "pi", "enabled": true},
+      {"title": "fixture", "value": "fixture", "enabled": true}
+    ],
+    "refusedHarnesses": ["cursor", "unregistered-harness", "Archive.Adapter+7"],
+    "refusedHarnessCode": "unknown_harness",
+    "refusedProviderEvidence": ["openai", "unknown_fixture_provider"],
+    "refusedProviderCode": "invalid_provider"
+  },
+  "mixedPiStatus": {
+    "sessionProvider": "opencode_go",
+    "offeredModels": [{"model": "opencode-go/gpt-fixture", "provider": "opencode_go"}, {"model": "spark/model", "provider": "local_openai"}]
+  },
+  "registryCompatibility": {
+    "legacyRow": {"id": "codex", "wire_name": "codex", "install_package": "@agentclientprotocol/codex-acp", "cli_binary": "codex", "process_markers": ["codex-acp"]},
+    "synthetic": {"id": "third", "wire_name": "Third-Adapter", "install_package": "fixture-package", "cli_binary": "fixture-cli", "process_markers": ["fixture-marker"], "providers": [{"id": "Third.Provider/1"}]},
+    "localOnlyLiveAddition": {"satellite": false},
+    "disabledHarnesses": ["cursor", "antigravity"],
+    "knownLocalOnlyOptIn": {"harness": "antigravity", "provider": "antigravity", "satellite": false},
+    "providerIdAndCommandPairs": [["opencode_go", "opencode-go"], ["local_openai", "local-openai"]]
+  }
+}
