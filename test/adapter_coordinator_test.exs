@@ -1366,11 +1366,9 @@ defmodule Tightbeam.AdapterCoordinatorTest do
     assert {:ok, adapter, 1} = AdapterCoordinator.adapter_for(coordinator, key)
     ref = Process.monitor(adapter)
 
-    # Order the two messages the way ONLY a park can order them. Suspending the
-    # coordinator puts the close request in its mailbox ahead of the death, so
-    # do_close_adapter's selective receive is what collects the :DOWN and
-    # handle_info/2 never sees it. That is the whole hazard: the park window is
-    # a second, silent path a genuine death can leave by.
+    # Queue the close before the death, but let the adapter die before the
+    # close worker starts. The coordinator's original monitor still supplies
+    # the fault reason even though a new monitor could only report :noproc.
     :erlang.suspend_process(coordinator)
     :ok = AdapterCoordinator.request_close_adapter(coordinator, key)
     send(adapter, {:acp_exit, 137})
@@ -2677,6 +2675,165 @@ defmodule Tightbeam.AdapterCoordinatorTest do
 
     assert [%{kind: "adapter_down", subject: "claude:default@testhost"}] =
              EventLog.lifecycle_events(ctx.db)
+  end
+
+  test "a slow adapter close leaves other keys available for checkout", ctx do
+    coordinator = start_fake_coordinator(ctx, :independent_close_coordinator, :pi)
+    key_a = Tightbeam.Placement.pi_session_adapter_key("first", "testhost")
+    key_b = Tightbeam.Placement.pi_session_adapter_key("second", "testhost")
+
+    assert {:ok, adapter_a, 1} = AdapterCoordinator.adapter_for(coordinator, key_a)
+    await_ready!(coordinator, key_a)
+    :ok = :sys.suspend(adapter_a)
+
+    try do
+      close = :gen_server.send_request(coordinator, {:close_adapter, key_a, :process_tree})
+      waiting = :gen_server.send_request(coordinator, {:adapter_for, key_a})
+      checkout = :gen_server.send_request(coordinator, {:adapter_for, key_b})
+      assert {:reply, {:ok, adapter_b, 1}} = :gen_server.receive_response(checkout, 2_000)
+      assert adapter_b != adapter_a
+      assert :timeout = :gen_server.wait_response(waiting, 0)
+      assert :timeout = :gen_server.wait_response(close, 0)
+      :ok = :sys.resume(adapter_a)
+      assert {:reply, :ok} = :gen_server.receive_response(close, 2_000)
+      assert {:reply, {:ok, _successor, 2}} = :gen_server.receive_response(waiting, 2_000)
+    after
+      if Process.alive?(adapter_a), do: :sys.resume(adapter_a)
+    end
+  end
+
+  test "checkouts queued during a close share exactly one successor", ctx do
+    coordinator = start_fake_coordinator(ctx, :queued_close_coordinator)
+    key = {:claude, "shared", "testhost"}
+    assert {:ok, adapter, 1} = AdapterCoordinator.adapter_for(coordinator, key)
+    await_ready!(coordinator, key)
+    :ok = :sys.suspend(adapter)
+    monitor = Process.monitor(adapter)
+
+    try do
+      close = :gen_server.send_request(coordinator, {:close_adapter, key, :process_tree})
+      first = :gen_server.send_request(coordinator, {:adapter_for, key, []})
+      second = :gen_server.send_request(coordinator, {:adapter_for, key})
+
+      assert %{deferred_close_operations: [_, _]} = :sys.get_state(coordinator)
+      assert :timeout = :gen_server.wait_response(first, 0)
+      assert :timeout = :gen_server.wait_response(second, 0)
+      assert DynamicSupervisor.count_children(ctx.sup).active == 1
+
+      :ok = :sys.resume(adapter)
+      assert {:reply, :ok} = :gen_server.receive_response(close, 2_000)
+      assert_receive {:DOWN, ^monitor, :process, ^adapter, :normal}
+      assert {:reply, {:ok, successor, 2}} = :gen_server.receive_response(first, 2_000)
+      assert {:reply, {:ok, ^successor, 2}} = :gen_server.receive_response(second, 2_000)
+      refute successor == adapter
+      assert DynamicSupervisor.count_children(ctx.sup).active == 1
+    after
+      if Process.alive?(adapter), do: :sys.resume(adapter)
+    end
+  end
+
+  test "shared Pi close starts each worker close and holds new worker checkout", ctx do
+    coordinator = start_fake_coordinator(ctx, :shared_pi_close_coordinator, :pi)
+    parent = {:pi, "shared", "testhost"}
+    first = Tightbeam.Placement.pi_session_adapter_key("first", "testhost")
+    second = Tightbeam.Placement.pi_session_adapter_key("second", "testhost")
+    fresh = Tightbeam.Placement.pi_session_adapter_key("fresh", "testhost")
+
+    assert {:ok, adapter, 1} = AdapterCoordinator.adapter_for(coordinator, first)
+    assert {:ok, other, 1} = AdapterCoordinator.adapter_for(coordinator, second)
+    await_ready!(coordinator, first)
+    await_ready!(coordinator, second)
+    :ok = :sys.suspend(adapter)
+    monitor = Process.monitor(other)
+
+    try do
+      close = :gen_server.send_request(coordinator, {:close_adapter, parent, :process_tree})
+      assert_receive {:DOWN, ^monitor, :process, ^other, :normal}, 2_000
+      checkout = :gen_server.send_request(coordinator, {:adapter_for, fresh})
+      assert %{deferred_close_operations: [_]} = :sys.get_state(coordinator)
+      assert :timeout = :gen_server.wait_response(checkout, 0)
+      assert :timeout = :gen_server.wait_response(close, 0)
+
+      :ok = :sys.resume(adapter)
+      assert {:reply, :ok} = :gen_server.receive_response(close, 2_000)
+      assert {:reply, {:ok, _new_worker, 1}} = :gen_server.receive_response(checkout, 2_000)
+    after
+      if Process.alive?(adapter), do: :sys.resume(adapter)
+    end
+  end
+
+  test "a deferred shared Pi close waits for a newly admitted child's close", ctx do
+    coordinator = start_fake_coordinator(ctx, :deferred_pi_close_coordinator, :pi)
+    parent = {:pi, "shared", "testhost"}
+    first = Tightbeam.Placement.pi_session_adapter_key("first", "testhost")
+    fresh = Tightbeam.Placement.pi_session_adapter_key("fresh", "testhost")
+    fresh_name = AdapterCoordinator.key_name(fresh)
+
+    assert {:ok, adapter, 1} = AdapterCoordinator.adapter_for(coordinator, first)
+    await_ready!(coordinator, first)
+    :ok = :sys.suspend(adapter)
+
+    {initial_close, checkout, child_close, shared_close} =
+      try do
+        initial_close =
+          :gen_server.send_request(coordinator, {:close_adapter, parent, :process_tree})
+
+        checkout = :gen_server.send_request(coordinator, {:adapter_for, fresh})
+
+        child_close =
+          :gen_server.send_request(coordinator, {:close_adapter, fresh, :process_tree})
+
+        shared_close =
+          :gen_server.send_request(coordinator, {:close_adapter, parent, :process_tree})
+
+        assert %{deferred_close_operations: [_, _, _]} = :sys.get_state(coordinator)
+        {initial_close, checkout, child_close, shared_close}
+      after
+        :ok = :sys.resume(adapter)
+      end
+
+    assert {:reply, :ok} = :gen_server.receive_response(initial_close, 2_000)
+
+    assert {:reply, {:error, {:parked, ^fresh_name}}} =
+             :gen_server.receive_response(checkout, 2_000)
+
+    assert {:reply, :ok} = :gen_server.receive_response(child_close, 2_000)
+    assert {:reply, :ok} = :gen_server.receive_response(shared_close, 2_000)
+
+    subsequent = :gen_server.send_request(coordinator, {:adapter_for, fresh})
+    assert {:reply, {:ok, _adapter, 3}} = :gen_server.receive_response(subsequent, 2_000)
+    assert DynamicSupervisor.count_children(ctx.sup).active == 1
+  end
+
+  test "a stale close completion cannot settle a different generation", ctx do
+    coordinator = start_fake_coordinator(ctx, :stale_close_coordinator)
+    key = {:claude, "shared", "testhost"}
+    assert {:ok, adapter, 1} = AdapterCoordinator.adapter_for(coordinator, key)
+    await_ready!(coordinator, key)
+    :ok = :sys.suspend(adapter)
+
+    try do
+      close = :gen_server.send_request(coordinator, {:close_adapter, key, :process_tree})
+      assert %{task: task, generation: 1} = :sys.get_state(coordinator).closing[key]
+
+      send(coordinator, {task.ref, {key, 0, :ok}})
+      assert %{task: ^task, generation: 1} = :sys.get_state(coordinator).closing[key]
+      assert HarnessProcess.parked?(ctx.db, key)
+      assert :timeout = :gen_server.wait_response(close, 0)
+
+      :ok = :sys.resume(adapter)
+      assert {:reply, :ok} = :gen_server.receive_response(close, 2_000)
+      assert {:ok, successor, 2} = AdapterCoordinator.adapter_for(coordinator, key)
+      await_ready!(coordinator, key)
+      entry = :sys.get_state(coordinator).adapters[key]
+
+      send(coordinator, {task.ref, {key, 1, :ok}})
+      assert ^entry = :sys.get_state(coordinator).adapters[key]
+      assert Process.alive?(successor)
+      refute HarnessProcess.parked?(ctx.db, key)
+    after
+      if Process.alive?(adapter), do: :sys.resume(adapter)
+    end
   end
 
   test "planned close tears down the adapter without crash restart bookkeeping", ctx do
