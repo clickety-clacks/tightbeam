@@ -7,6 +7,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     let status = Command::new("node")
         .args(["--input-type=module", "-e", include_str!("setup.mjs"), "--"])
         .arg(exe)
+        .arg(crate::harnesses::PACKAGED_REGISTRY)
         .args(args)
         .status()
         .map_err(|error| format!("Setup needs Node.js 24 or later on PATH: {error}"))?;
