@@ -1,8 +1,6 @@
 defmodule Tightbeam.OriginTest do
   use Tightbeam.TestCase, async: false
 
-  import ExUnit.CaptureLog
-
   alias Tightbeam.Origin
 
   test "parse and class read the closed class set structurally" do
@@ -33,17 +31,47 @@ defmodule Tightbeam.OriginTest do
     assert Origin.started_by("remedy:review-before-merge") == "substrate"
   end
 
+  # Forwards Origin's own warnings to the test process. Erlang logger handlers
+  # run in the process that logs, so the message is in the test's mailbox before
+  # `started_by/1` returns: no capture window decides the outcome, and other
+  # processes' log lines cannot reach the assertion.
+  defmodule WarningForward do
+    def log(%{level: :warning, meta: %{mfa: {Tightbeam.Origin, _, _}}} = event, config) do
+      send(config.config.test, {:origin_warning, message(event.msg)})
+    end
+
+    def log(_event, _config), do: :ok
+
+    defp message({:string, chardata}), do: IO.chardata_to_string(chardata)
+
+    defp message({format, args}) when is_list(args),
+      do: format |> :io_lib.format(args) |> IO.chardata_to_string()
+
+    defp message(other), do: inspect(other)
+  end
+
   test "an origin outside the class set classifies substrate and warns once" do
     key = {Origin, :warned_unclassified}
     previous = :persistent_term.get(key, false)
+    handler = :"origin_warning_#{System.unique_integer([:positive])}"
+
+    :ok = :logger.add_handler(handler, WarningForward, %{level: :all, config: %{test: self()}})
+
+    on_exit(fn ->
+      :logger.remove_handler(handler)
+      :persistent_term.put(key, previous)
+    end)
+
     :persistent_term.put(key, false)
-    on_exit(fn -> :persistent_term.put(key, previous) end)
 
-    log = capture_log(fn -> assert Origin.started_by("operator:flynn") == "substrate" end)
-    assert log =~ "outside the closed class set"
-    repeated = capture_log(fn -> assert Origin.started_by("operator:flynn") == "substrate" end)
-    refute repeated =~ "outside the closed class set"
+    assert Origin.started_by("operator:flynn") == "substrate"
+    assert_received {:origin_warning, warning}
+    assert warning =~ ~s(session origin "operator:flynn" is outside the closed class set)
 
-    for bad <- ["", "user:", nil, 7], do: assert(Origin.started_by(bad) == "substrate")
+    for bad <- ["operator:flynn", "", "user:", nil, 7] do
+      assert Origin.started_by(bad) == "substrate"
+    end
+
+    refute_received {:origin_warning, _}
   end
 end

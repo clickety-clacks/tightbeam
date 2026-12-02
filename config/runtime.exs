@@ -80,6 +80,13 @@ if config_env() != :test do
             "TIGHTBEAM_HARKLIGHT_GROUPED_OUTAGE_NOTICES_ENABLED must be true or false"
   end
 
+  case System.get_env("TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED") do
+    value when value in ["1", "true"] -> config :tightbeam, :provider_accounts_enabled, true
+    value when value in ["0", "false"] -> config :tightbeam, :provider_accounts_enabled, false
+    nil -> :ok
+    _ -> raise ArgumentError, "TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED must be 1, true, 0, or false"
+  end
+
   if value = System.get_env("TIGHTBEAM_BASE_DIR") do
     config :tightbeam, :base_dir, value
   end
@@ -132,6 +139,20 @@ if config_env() != :test do
     config :tightbeam, :wake_tick_ms, String.to_integer(value)
   end
 
+  case System.get_env("TIGHTBEAM_WORK_ITEM_INDICATORS_ENABLED") do
+    nil -> :ok
+    "true" -> config :tightbeam, :work_item_indicators_enabled, true
+    "false" -> config :tightbeam, :work_item_indicators_enabled, false
+    _ -> raise ArgumentError, "TIGHTBEAM_WORK_ITEM_INDICATORS_ENABLED must be true or false"
+  end
+
+  case System.get_env("TIGHTBEAM_WAIT_LINKS_ENABLED") do
+    nil -> :ok
+    "false" -> :ok
+    "true" -> config :tightbeam, :wait_links_enabled, true
+    _ -> raise ArgumentError, "TIGHTBEAM_WAIT_LINKS_ENABLED must be true or false"
+  end
+
   case System.get_env("TIGHTBEAM_WORK_ITEM_WAITS_ENABLED") do
     nil -> :ok
     "false" -> :ok
@@ -165,7 +186,8 @@ if config_env() != :test do
         config :tightbeam, :holder_prod_quiet_minutes, minutes
 
       _ ->
-        raise ArgumentError, "TIGHTBEAM_HOLDER_PROD_QUIET_MINUTES must be an integer from 1 through 525600"
+        raise ArgumentError,
+              "TIGHTBEAM_HOLDER_PROD_QUIET_MINUTES must be an integer from 1 through 525600"
     end
   end
 

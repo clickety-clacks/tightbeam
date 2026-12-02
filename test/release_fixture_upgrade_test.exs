@@ -60,6 +60,48 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
     refute File.exists?(Path.join(runtime.base, "identity/archetypes/tour-guide.toml"))
   end
 
+  @tag timeout: 120_000
+  test "disabling provider accounts requires settled writers and preserves account data" do
+    runtime = fixture_runtime()
+    db = Path.join(runtime.base, "state.db")
+
+    {status, ready?, output} = await_exit(boot(runtime, db, false))
+    assert {status, ready?} == {0, true}, "opt-in boot did not complete:\n#{output}"
+
+    sqlite(db, """
+    INSERT INTO provider_accounts
+      (id, host, provider, harness, label, kind, slot, loginState, loginReason,
+       identityReason, enabled, updatedAt, rowVersion)
+    VALUES ('acct_fixture', 'fixture', 'anthropic', 'claude', 'default',
+            'subscription', 'shared', 'signed_in', 'ok', 'not_checked', 1, 1, 1);
+    INSERT INTO account_writer_leases VALUES ('claude:shared@fixture', 'fixture-writer', 1);
+    """)
+
+    account = sqlite(db, "SELECT * FROM provider_accounts")
+    writer = sqlite(db, "SELECT * FROM account_writer_leases")
+    credential = Path.join([runtime.base, "homes", "fixture", "claude", ".credentials.json"])
+    File.mkdir_p!(Path.dirname(credential))
+    File.write!(credential, "synthetic credential")
+
+    {status, ready?, output} = await_exit(boot(runtime, db, false, false))
+    refute status == 0
+    refute ready?
+    assert output =~ "cannot disable provider accounts while a credential writer lease remains unsettled"
+    assert sqlite(db, "SELECT * FROM account_writer_leases") == writer
+    assert sqlite(db, "SELECT * FROM provider_accounts") == account
+    assert File.read!(credential) == "synthetic credential"
+
+    # This fixture has no real writer. Model confirmed settlement before opting out.
+    sqlite(db, "DELETE FROM account_writer_leases WHERE leaseId='fixture-writer'")
+
+    {status, ready?, output} = await_exit(boot(runtime, db, false, false))
+    assert {status, ready?} == {0, true}, "quiescent opt-out did not complete:\n#{output}"
+    assert sqlite(db, "SELECT * FROM account_writer_leases") == ""
+    assert sqlite(db, "SELECT * FROM provider_accounts") == account
+    assert File.read!(credential) == "synthetic credential"
+    assert intact?(db)
+  end
+
   defp assert_default_schema(db) do
     assert sqlite(db, """
            SELECT name FROM sqlite_schema
@@ -196,6 +238,9 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
     {status, ready?, output} = await_exit(boot(runtime, db, false))
     assert {status, ready?} == {0, true}, "restart did not complete:\n#{output}"
     assert provider_schema?(db)
+    assert sqlite(db, "SELECT name FROM sqlite_schema WHERE name = 'account_writer_leases'") ==
+             "account_writer_leases\n"
+
     assert intact?(db)
     assert preserved_rows(db) == original
   end
