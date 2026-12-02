@@ -3,9 +3,18 @@ defmodule Tightbeam.Schema.RouteIdentifiers do
 
   alias Tightbeam.DB
   alias Tightbeam.DB.Txn
+  alias Tightbeam.Schema
   alias Tightbeam.Schema.ShapeError
 
   @tables [{"sessions", ~w(harness provider)}, {"subagent_markers", ~w(harness)}]
+  @checked_tables Enum.map(@tables, &elem(&1, 0))
+
+  # The rebuild preserves every rowid and column value (verified both ways
+  # below), so child rows elsewhere keep their parents. Only foreign keys
+  # declared on the rebuilt tables are checked; a database-wide scan would
+  # read the whole file inside the writer transaction.
+  @doc false
+  def checked_tables, do: @checked_tables
 
   def upgrade(db) do
     changes =
@@ -38,7 +47,7 @@ defmodule Tightbeam.Schema.RouteIdentifiers do
   end
 
   defp rebuild_in_txn(txn) do
-    violations = Txn.q(txn, "PRAGMA foreign_key_check")
+    violations = Schema.migration_foreign_keys_in_txn(txn, @checked_tables)
 
     Enum.each(@tables, fn {table, columns} ->
       [[ddl]] =
@@ -48,7 +57,7 @@ defmodule Tightbeam.Schema.RouteIdentifiers do
       if opened != ddl, do: swap_table(txn, table, opened)
     end)
 
-    if (Txn.q(txn, "PRAGMA foreign_key_check") -- violations) != [],
+    if Schema.migration_foreign_keys_in_txn(txn, @checked_tables) -- violations != [],
       do: incompatible!("rebuild introduced foreign-key violations")
 
     :ok
