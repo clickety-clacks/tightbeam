@@ -7248,6 +7248,8 @@ mod tests {
 
         for required in [
             "[--type fyi|request|progress]",
+            "Use --type progress with --progress",
+            "Add --reply to request Chat",
             "FYI is acknowledged with Seen",
             "request needs a choice, --reply, or --answer-ui",
             "Importance is",
