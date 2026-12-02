@@ -6,6 +6,7 @@ defmodule Tightbeam.HarklightSend do
     HarklightFailures,
     HarklightItemIds,
     HarklightLifecycle,
+    HarklightMessageView,
     HarklightReceipts,
     HarklightWakes,
     Id,
@@ -221,7 +222,7 @@ defmodule Tightbeam.HarklightSend do
             |> Map.merge(%{
               command: command,
               outcome: "committed",
-              result: committed,
+              result: HarklightMessageView.send_result(committed),
               message_id: item_id
             })
             |> maybe_put_possible_contradictions(command, committed)
@@ -575,6 +576,7 @@ defmodule Tightbeam.HarklightSend do
                    retry_change(runner, change)
                  end) do
             finish_change(db, target, op_id, change.command, response, "settle")
+            |> put_message_type(if(match?(["progress" | _], change.request), do: "progress"))
           else
             {:held, diagnostic} ->
               failure("settle", "internal_error", diagnostic, "outcome_unknown", %{

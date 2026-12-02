@@ -1330,7 +1330,7 @@ defmodule Tightbeam.HarklightWakesTest do
     assert %{state: "pending", item_id: "item-1", journal_id: "journal-1"} =
              HarklightLifecycle.lookup_change(db, "request")
 
-    assert %{outcome: "committed", revision: 7, wake_effect: "kept"} =
+    assert %{outcome: "committed", message_type: "progress", revision: 7, wake_effect: "kept"} =
              HarklightSend.settle(db, %{call | params: %{message_id: "request"}}, runner: runner)
 
     assert_received {:retried_op, ^key}
