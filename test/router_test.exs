@@ -996,15 +996,108 @@ defmodule Tightbeam.Wire.RouterTest do
     end
   end
 
-  test "agent verb allowlist is covered by the real Gateway handler table", ctx do
-    agent_verbs =
-      Router.__info__(:attributes)
-      |> Keyword.fetch!(:agent_verbs)
+  test "server and CLI agree on agent dispatch verbs", ctx do
+    attributes = Router.__info__(:attributes)
+    agent_verbs = attributes |> Keyword.fetch!(:agent_verbs) |> List.flatten()
+    read_marker_verbs = attributes |> Keyword.fetch!(:read_marker_verbs) |> List.flatten()
+
+    # The router handles Chat's post separately from the allowlist.
+    server_verbs = MapSet.new(agent_verbs ++ read_marker_verbs ++ ["post"])
+
+    handler_verbs =
+      Gateway.handlers(%{db: ctx.db, base_dir: ctx.base_dir})
+      |> Map.keys()
+      |> MapSet.new()
+
+    # Chat and attachment clients use the first four verbs. The rest are
+    # gateway operations outside the CLI surface, which the CLI parser tests pin.
+    http_only_verbs =
+      MapSet.new(~w(
+        post read-marker-set read-marker-clear assess_attachments
+        approve-device artifact-get critical deny-device kungfu-scaffold promote-user
+        revoke-device revoke-waiver role-create role-list role-rm rule waive withdraw work-item-list
+      ))
+
+    cli_verbs =
+      Path.expand("fixtures/cli_dispatch_contract.json", __DIR__)
+      |> File.read!()
+      |> JSON.decode!()
+      |> Map.keys()
+      |> MapSet.new()
+
+    assert_same_verbs(cli_verbs, cli_dispatch_verbs(), "CLI fixtures", "CLI source")
+
+    assert_same_verbs(
+      server_verbs,
+      MapSet.union(cli_verbs, http_only_verbs),
+      "HTTP router",
+      "CLI plus HTTP-only verbs"
+    )
+
+    assert MapSet.disjoint?(cli_verbs, http_only_verbs)
+
+    assert_same_verbs(
+      server_verbs,
+      MapSet.delete(handler_verbs, "clear-stranded"),
+      "HTTP router",
+      "Gateway handlers (excluding terminal-only clear-stranded)"
+    )
+  end
+
+  test "holder prod report reaches the real handler through agent dispatch", ctx do
+    handlers = Gateway.handlers(%{db: ctx.db, base_dir: ctx.base_dir})
+    ctx = %{ctx | opts: Keyword.put(ctx.opts, :handlers, handlers)}
+
+    response =
+      dispatch_cli(ctx, "tbc_test", %{
+        verb: "holder-prod-report",
+        asProcess: "report-test",
+        params: %{since: 1000, until: 2000}
+      })
+
+    assert response.status == 200
+
+    assert %{"result" => %{"since" => 1000, "until" => 2000, "prods" => []}} =
+             JSON.decode!(response.resp_body)
+  end
+
+  defp cli_dispatch_verbs do
+    dispatch = cli_source("dispatch.rs")
+    args = cli_source("args.rs")
+
+    # request/4 is the CLI's wire request builder. PeopleMessage and
+    # ToplineMutation forward verbs selected by the parser instead.
+    literal_requests =
+      Regex.scan(~r/(?<![.\w])request\(\s*[^,]+,\s*"([\w-]+)"/, dispatch, capture: :all_but_first)
       |> List.flatten()
 
-    handler_keys = Gateway.handlers(%{db: ctx.db, base_dir: ctx.base_dir}) |> Map.keys()
+    forwarded_groups =
+      Regex.scan(~r/\bverb @ \(([^)]+)\)\s*=>/, args, capture: :all_but_first)
+      |> Enum.flat_map(fn [group] ->
+        Regex.scan(~r/"([\w-]+)"/, group, capture: :all_but_first) |> List.flatten()
+      end)
 
-    assert agent_verbs -- handler_keys == []
+    forwarded_literals =
+      Regex.scan(~r/\bverb:\s*"([\w-]+)"\.to_owned\(\)/, args, capture: :all_but_first)
+      |> List.flatten()
+
+    MapSet.new(literal_requests ++ forwarded_groups ++ forwarded_literals)
+  end
+
+  defp cli_source(file) do
+    Path.expand("../cli/src/#{file}", __DIR__)
+    |> File.read!()
+    |> String.split("#[cfg(test)]\nmod ", parts: 2)
+    |> hd()
+  end
+
+  defp assert_same_verbs(left, right, left_name, right_name) do
+    only_left = left |> MapSet.difference(right) |> Enum.sort()
+    only_right = right |> MapSet.difference(left) |> Enum.sort()
+
+    assert left == right,
+           "Only in #{left_name}: #{inspect(only_left)}\n" <>
+             "Only in #{right_name}: #{inspect(only_right)}"
   end
 
   test "people messaging defaults off before storage and refuses both agent and relay verbs",
@@ -4280,6 +4373,7 @@ defmodule Tightbeam.Wire.RouterTest do
        ctx do
     writer = create_session(ctx.db, "fetch-writer", "flynn")
     stranger = create_session(ctx.db, "fetch-stranger", "mike")
+    workspace_owner = create_session(ctx.db, "fetch-workspace-owner", writer.owner_user_id)
     Roles.create!(ctx.db, "fetch-writer-role", "flynn", writer.session_key)
     Roles.create!(ctx.db, "fetch-stranger-role", "mike", stranger.session_key)
 
@@ -4289,7 +4383,17 @@ defmodule Tightbeam.Wire.RouterTest do
         "INSERT INTO work_items(id,title,ownerUserId,createdByUser,createdAt) VALUES('wi_fetch','Fetch','flynn','flynn',1)"
       )
 
-    workspace = Path.join(ctx.base_dir, "fetch-workspace")
+    start_supervised!({Task.Supervisor, name: Tightbeam.TurnTaskSupervisor})
+
+    config = %{
+      db: ctx.db,
+      base_dir: ctx.base_dir,
+      workspace_archive_reserve_bytes: 0,
+      workspace_archive_reserve_percent: 0,
+      workspace_cleanup_runner: &Tightbeam.WorkspaceCleanup.system_runner/3
+    }
+
+    workspace = Tightbeam.Placement.workdir_path(config, workspace_owner)
     File.mkdir_p!(workspace)
     bytes = <<0, 255, 128, 10>>
     File.write!(Path.join(workspace, "bytes.dat"), bytes)
@@ -4301,19 +4405,25 @@ defmodule Tightbeam.Wire.RouterTest do
         params: %{
           kind: "data",
           title: "Bytes",
-          origin_path: "bytes.dat",
+          origin_path: Path.join(workspace, "bytes.dat"),
+          content_base64: Base.encode64(bytes),
           work_item_id: "wi_fetch"
         }
       })
 
-    assert :ok =
-             Tightbeam.Artifacts.archive_session(
+    assert {:ok, _} =
+             DB.query(ctx.db, "UPDATE sessions SET state='retired' WHERE sessionKey=?1", [
+               workspace_owner.session_key
+             ])
+
+    assert %{status: "completed"} =
+             Tightbeam.WorkspaceCleanup.process_session(
+               config,
                ctx.db,
-               writer.session_key,
-               workspace,
-               Path.join(ctx.base_dir, "fetch-archive")
+               workspace_owner.session_key
              )
 
+    refute File.exists?(workspace)
     archived = Tightbeam.Artifacts.get(ctx.db, artifact.artifact_id)
     body = %{verb: "artifact-content-fetch", params: %{artifactId: artifact.artifact_id}}
     changed = "changed after it was recorded"

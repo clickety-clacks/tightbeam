@@ -5138,6 +5138,58 @@ mod tests {
     }
 
     #[test]
+    fn cli_dispatch_contract_parses_and_emits_each_wire_verb() {
+        let cases: std::collections::BTreeMap<String, Option<Vec<String>>> = serde_json::from_str(
+            include_str!("../../test/fixtures/cli_dispatch_contract.json"),
+        )
+        .unwrap();
+        let catalog = crate::harnesses::catalog().unwrap();
+        let mut failures = Vec::new();
+
+        for (expected, argv) in cases {
+            let result = match argv {
+                Some(argv) => {
+                    args::parse_with_catalog(argv, &catalog).and_then(|command| match command {
+                        Command::Assimilate(_) => Ok(build_register_host_request(
+                            &Identity::Session,
+                            "fixture",
+                            "fixture",
+                            "/fixture",
+                            "/fixture/cli",
+                            "/fixture/adapters",
+                        )),
+                        Command::UpdateClients { identity } => {
+                            Ok(build_update_clients_request(&identity))
+                        }
+                        _ => build_request(&command),
+                    })
+                }
+                // First-run polls the gateway through this internal helper.
+                None if expected == "facts-read" => {
+                    Ok(facts_read_request(&Identity::Session, "fixture"))
+                }
+                None => Err("missing CLI arguments".to_owned()),
+            };
+
+            match result {
+                Ok(request) => match serde_json::from_str::<Value>(&request.body_json) {
+                    Ok(body) if request.path == "/agent/dispatch" && body["verb"] == expected => {}
+                    Ok(body) => failures.push(format!(
+                        "{expected}: emitted {} with verb {}",
+                        request.path, body["verb"]
+                    )),
+                    Err(error) => {
+                        failures.push(format!("{expected}: invalid request JSON: {error}"))
+                    }
+                },
+                Err(error) => failures.push(format!("{expected}: {error}")),
+            }
+        }
+
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
     fn send_command_builds_one_request_without_caller_origin() {
         let request: Value = serde_json::from_str(&body(&[
             "harklight-send",
