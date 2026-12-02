@@ -104,7 +104,10 @@ defmodule Tightbeam.Conformance.GatewayCaptureTest do
 
   defp get(ctx, port, path, token \\ nil) do
     url = String.to_charlist("http://127.0.0.1:#{port}#{path}")
-    headers = [{~c"authorization", String.to_charlist("Bearer #{token || ctx.device.token}")}]
+    headers = [
+      {~c"authorization", String.to_charlist("Bearer #{token || ctx.device.token}")},
+      {~c"x-tightbeam-cli-version", ~c"0.1.17"}
+    ]
     {:ok, {{_version, status, _reason}, _headers, body}} =
       :httpc.request(:get, {url, headers}, [timeout: 5_000], body_format: :binary)
     %{status: status, resp_body: body}
