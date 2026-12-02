@@ -496,6 +496,8 @@ fn exactly_one(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::args::{self, BOOLEAN_FLAGS};
+    use crate::dispatch::build_request;
 
     fn valid() -> Value {
         serde_json::json!({
@@ -678,5 +680,181 @@ mod tests {
         assert_eq!(router_key("afterMs2"), "after_ms2");
         assert_eq!(router_key("a1B"), "a1_b");
         assert!(!wire_name("fooHTTP"));
+    }
+
+    fn sample_arg(param_type: ParamType) -> &'static str {
+        match param_type {
+            ParamType::String => "fixture",
+            ParamType::Boolean => "",
+            ParamType::Integer => "1",
+            ParamType::Object => "{\"fixture\":true}",
+            ParamType::Array => "[\"fixture\"]",
+        }
+    }
+
+    fn sample_wire(param_type: ParamType) -> Value {
+        match param_type {
+            ParamType::String => "fixture".into(),
+            ParamType::Boolean => true.into(),
+            ParamType::Integer => 1.into(),
+            ParamType::Object => serde_json::json!({"fixture": true}),
+            ParamType::Array => serde_json::json!(["fixture"]),
+        }
+    }
+
+    /// The argv a caller types for `chosen`, built only from the description.
+    fn described_argv(command: &CommandSpec, chosen: &[&ParamSpec]) -> Vec<String> {
+        let mut positional: Vec<&ParamSpec> = chosen
+            .iter()
+            .copied()
+            .filter(|param| param.positional.is_some())
+            .collect();
+        positional.sort_by_key(|param| param.positional);
+        let mut argv = vec![command.verb.clone()];
+        argv.extend(
+            positional
+                .iter()
+                .map(|param| sample_arg(param.param_type).to_owned()),
+        );
+        for param in chosen {
+            if let Some(flag) = &param.flag {
+                argv.push(format!("--{flag}"));
+                if param.param_type != ParamType::Boolean {
+                    argv.push(sample_arg(param.param_type).to_owned());
+                }
+            }
+        }
+        argv
+    }
+
+    fn emitted(argv: Vec<String>) -> Result<Value, String> {
+        let catalog = crate::harnesses::catalog().unwrap();
+        let command = args::parse_with_catalog(argv, &catalog)?;
+        let request = build_request(&command)?;
+        assert_eq!(request.path, "/agent/dispatch");
+        Ok(serde_json::from_str(&request.body_json).unwrap())
+    }
+
+    /// Every described CLI command is proven against the real parser and request
+    /// builder: each exactlyOne choice emits exactly the described wire parameters
+    /// with their described types, identity flags pass through, and an unknown flag,
+    /// a missing choice or a doubled choice is refused.
+    #[test]
+    fn each_described_cli_command_parses_and_emits_as_described() {
+        for command in commands()
+            .values()
+            .filter(|command| command.surface == Surface::Cli)
+        {
+            let verb = &command.verb;
+            assert_eq!(
+                command.target,
+                TargetSpec::None,
+                "{verb}: extend this proof for typed targets"
+            );
+            let callable: Vec<&ParamSpec> = command
+                .params
+                .values()
+                .filter(|param| !param.substrate_only)
+                .collect();
+            for param in &callable {
+                if param.param_type == ParamType::Boolean {
+                    let flag = param.flag.as_deref().expect("boolean parameters are flags");
+                    assert!(
+                        BOOLEAN_FLAGS.contains(&flag),
+                        "{verb}: --{flag} must be a presence flag"
+                    );
+                }
+            }
+            let required: Vec<&ParamSpec> = callable
+                .iter()
+                .copied()
+                .filter(|param| param.required)
+                .collect();
+            let mut choices: Vec<Vec<&ParamSpec>> = vec![required.clone()];
+            for group in &command.exactly_one {
+                choices = choices
+                    .into_iter()
+                    .flat_map(|chosen| {
+                        group.iter().map(move |wire| {
+                            let mut chosen = chosen.clone();
+                            chosen.push(&command.params[wire]);
+                            chosen
+                        })
+                    })
+                    .collect();
+            }
+
+            for chosen in &choices {
+                let argv = described_argv(command, chosen);
+                let body =
+                    emitted(argv.clone()).unwrap_or_else(|error| panic!("{argv:?}: {error}"));
+                assert_eq!(body["verb"], Value::from(verb.as_str()), "{argv:?}");
+                let expected: Map<String, Value> = chosen
+                    .iter()
+                    .map(|param| (param.wire.clone(), sample_wire(param.param_type)))
+                    .collect();
+                assert_eq!(body["params"], Value::Object(expected), "{argv:?}");
+                for field in TARGET_KINDS {
+                    assert!(
+                        body.get(*field).is_none(),
+                        "{argv:?} emitted a typed target"
+                    );
+                }
+
+                for (flag, field) in [
+                    ("--as-process", "asProcess"),
+                    ("--as-user", "asUser"),
+                    ("--as", "as"),
+                ] {
+                    let mut with_identity = argv.clone();
+                    with_identity.extend([flag.to_owned(), "contract".to_owned()]);
+                    let body = emitted(with_identity).unwrap();
+                    assert_eq!(body[field], Value::from("contract"), "{verb} {flag}");
+                }
+
+                let mut mistyped = argv.clone();
+                mistyped.extend(["--not-a-described-flag".to_owned(), "x".to_owned()]);
+                assert!(
+                    emitted(mistyped).is_err(),
+                    "{argv:?} accepted an unknown flag"
+                );
+            }
+
+            for group in &command.exactly_one {
+                let others: Vec<&ParamSpec> = callable
+                    .iter()
+                    .copied()
+                    .filter(|param| param.required)
+                    .collect();
+                let none = described_argv(command, &others);
+                assert!(
+                    emitted(none).is_err(),
+                    "{verb}: accepted no choice of {group:?}"
+                );
+                for pair in group.windows(2) {
+                    let mut doubled = others.clone();
+                    doubled.extend(pair.iter().map(|wire| &command.params[wire]));
+                    let argv = described_argv(command, &doubled);
+                    assert!(
+                        emitted(argv.clone()).is_err(),
+                        "{argv:?} accepted two choices"
+                    );
+                }
+            }
+
+            for param in &required {
+                let without: Vec<&ParamSpec> = choices[0]
+                    .iter()
+                    .copied()
+                    .filter(|chosen| chosen.wire != param.wire)
+                    .collect();
+                let argv = described_argv(command, &without);
+                assert!(
+                    emitted(argv.clone()).is_err(),
+                    "{argv:?} accepted without {}",
+                    param.wire
+                );
+            }
+        }
     }
 }
