@@ -66,13 +66,19 @@ try:
             raise SystemExit(accepted.returncode)
         for name in names:
             assert name in accepted.stdout, f"catalog-dependent help omitted {name!r}: {accepted.stdout}"
-        for provider_id in provider_ids:
-            assert provider_id in accepted.stdout, f"catalog-dependent help omitted provider {provider_id!r}"
+        if mode == "new":
+            for provider_id in provider_ids:
+                assert provider_id in accepted.stdout, f"catalog-dependent help omitted provider {provider_id!r}"
         assert "<registered; run tightbeam doctor>" not in accepted.stdout, "CLI fell back instead of using decoded catalog"
         assert requests == [("/harnesses", "Bearer conformance-cli-token")], requests
         print(f"PASS: {mode} registry decoded into help; harnesses={','.join(names)} providers={','.join(provider_ids) or '(legacy none)'}")
 
-        rejected = subprocess.run([binary, "help"], env=env, text=True, capture_output=True, timeout=30)
+        # The malformed-response negative control starts without a cache from
+        # the preceding successful request, so fallback output is observable.
+        with tempfile.TemporaryDirectory(prefix="tb-cli-malformed-") as rejected_scratch:
+            rejected_env = env.copy()
+            rejected_env["TIGHTBEAM_BASE_DIR"] = rejected_scratch
+            rejected = subprocess.run([binary, "help"], env=rejected_env, text=True, capture_output=True, timeout=30)
         if rejected.returncode:
             sys.stderr.write(rejected.stdout + rejected.stderr)
             raise SystemExit(rejected.returncode)
