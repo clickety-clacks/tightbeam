@@ -515,15 +515,20 @@ defmodule Tightbeam.Acp.Adapter do
   defp managed_antigravity_identity?(opts), do: Keyword.has_key?(opts, :antigravity_cli)
   defp valid_identity_hooks?(hooks), do: is_map(hooks) and map_size(hooks) > 0
 
-  defp callback_policy(:antigravity, true), do: :antigravity
-  defp callback_policy(_harness, true), do: :refuse_unhandled
-  defp callback_policy(_harness, false), do: :legacy
+  defp callback_policy(:antigravity, true, opts) do
+    if managed_antigravity_identity?(opts), do: :antigravity_managed, else: :antigravity
+  end
+
+  defp callback_policy(_harness, true, _opts), do: :refuse_unhandled
+  defp callback_policy(_harness, false, _opts), do: :legacy
 
   defp launch_command!(:antigravity, opts) do
     case Keyword.fetch(opts, :antigravity_cli) do
-      {:ok, %{binary: binary, home: home}} ->
-        case Antigravity.interactive_cli_launch(binary, home) do
-          {:ok, launch} -> {launch[:cmd], []}
+      {:ok, %{binary: binary, home: home, cli_bin: cli_bin}} ->
+        with {:ok, launch} <- Antigravity.interactive_cli_launch(binary, home, cli_bin),
+             {:ok, command} <- checked_managed_command(opts, launch[:cmd]) do
+          {command, []}
+        else
           {:error, reason} -> raise ArgumentError, "Antigravity CLI launch refused: #{reason}"
         end
 
@@ -537,6 +542,18 @@ defmodule Tightbeam.Acp.Adapter do
 
   defp launch_command!(_harness, opts),
     do: {Keyword.fetch!(opts, :cmd), Keyword.get(opts, :env, [])}
+
+  defp checked_managed_command(opts, expected) do
+    case {opts[:harness_process_launch_id], opts[:cmd]} do
+      {nil, nil} -> {:ok, expected}
+      {nil, ^expected} -> {:ok, expected}
+      {id, command} when is_binary(id) and is_list(command) ->
+        if Enum.take(command, -length(expected)) == expected,
+          do: {:ok, command},
+          else: {:error, :unverified_antigravity_launch_plan}
+      _ -> {:error, :unverified_antigravity_launch_plan}
+    end
+  end
 
   defp boot(opts, stderr_path, offset) do
     harness = Keyword.fetch!(opts, :harness)
@@ -558,7 +575,8 @@ defmodule Tightbeam.Acp.Adapter do
         env: env,
         stderr_path: stderr_path,
         subscriber: self(),
-        callback_policy: callback_policy(harness, preserve_native_policy),
+        callback_policy: callback_policy(harness, preserve_native_policy, opts),
+        antigravity_rails: opts[:antigravity_cli],
         connection_generation: Keyword.get(opts, :connection_generation),
         harness_process_launch_id: Keyword.get(opts, :harness_process_launch_id),
         harness_process_direct_launcher:
@@ -1693,6 +1711,10 @@ defmodule Tightbeam.Acp.Adapter do
 
   defp remember_permission_origin(state, sid, cwd),
     do: %{state | permission_origins: Map.put_new(state.permission_origins, sid, cwd)}
+
+  defp permission_workspace(%{managed_antigravity_identity: home} = state, sid)
+       when is_binary(home),
+       do: state.identity_sessions[sid]
 
   defp permission_workspace(state, sid) do
     case state.permission_origins[sid] do

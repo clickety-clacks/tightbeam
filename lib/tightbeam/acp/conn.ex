@@ -50,6 +50,7 @@ defmodule Tightbeam.Acp.Conn do
             launch_id: nil,
             direct_launcher: false,
             callback_policy: :legacy,
+            antigravity_rails: nil,
             launch_exit: nil,
             closed: false,
             # why the transport closed: {:exit, status} | :closed_by_client | :send_failed
@@ -177,7 +178,7 @@ defmodule Tightbeam.Acp.Conn do
   @impl true
   def init(opts) do
     callback_policy = Keyword.get(opts, :callback_policy, :legacy)
-    true = callback_policy in [:legacy, :refuse_unhandled, :antigravity]
+    true = callback_policy in [:legacy, :refuse_unhandled, :antigravity, :antigravity_managed]
     cmd = Keyword.fetch!(opts, :cmd)
     stderr = Keyword.get(opts, :stderr_path, "/dev/null")
     env = Keyword.get(opts, :env, [])
@@ -211,6 +212,7 @@ defmodule Tightbeam.Acp.Conn do
        port: port,
        subscriber: Keyword.get(opts, :subscriber),
        callback_policy: callback_policy,
+       antigravity_rails: opts[:antigravity_rails],
        launch_id: Keyword.get(opts, :harness_process_launch_id),
        direct_launcher: Keyword.get(opts, :harness_process_direct_launcher, false),
        connection_generation: Keyword.get(opts, :connection_generation)
@@ -528,8 +530,17 @@ defmodule Tightbeam.Acp.Conn do
     state
   end
 
+  defp route(
+         %{"id" => id, "method" => "session/request_permission"} = msg,
+         %{callback_policy: :antigravity_managed} = state
+       ) do
+    outcome = managed_antigravity_permission(msg["params"], state)
+    send_json(state.port, %{jsonrpc: "2.0", id: id, result: %{outcome: outcome}})
+    state
+  end
+
   defp route(%{"id" => id, "method" => method}, %{callback_policy: policy} = state)
-       when is_binary(method) and policy in [:antigravity, :refuse_unhandled] do
+       when is_binary(method) and policy in [:antigravity, :antigravity_managed, :refuse_unhandled] do
     reply =
       case method do
         "session/request_permission" -> %{result: %{outcome: %{outcome: "cancelled"}}}
@@ -729,12 +740,7 @@ defmodule Tightbeam.Acp.Conn do
          state
        )
        when is_binary(sid) and byte_size(sid) > 0 do
-    active =
-      Enum.filter(state.pending, fn {_id, entry} ->
-        entry.method == "session/prompt" and entry.prompt_session_id == sid
-      end)
-
-    with [{id, entry}] <- active,
+    with [{id, entry}] <- active_permission_entries(state, sid),
          true <- active_permission_prompt?(entry),
          {:ok, grant, option_id} <-
            Tightbeam.Harness.Antigravity.Permission.match(
@@ -751,6 +757,31 @@ defmodule Tightbeam.Acp.Conn do
   end
 
   defp antigravity_permission(_params, state), do: {%{outcome: "cancelled"}, state}
+
+  defp managed_antigravity_permission(
+         %{"sessionId" => sid, "toolCall" => call, "options" => options} = params,
+         %{antigravity_rails: %{home: home, cli_bin: cli_bin}} = state
+       )
+       when is_binary(sid) and is_map(call) and is_list(options) do
+    with [{_id, entry}] <- active_permission_entries(state, sid),
+         true <- active_permission_prompt?(entry),
+         cwd when is_binary(cwd) <- entry.permission_workspace,
+         true <- Enum.all?(options, &is_map/1),
+         true <- Tightbeam.Harness.Antigravity.Rails.allow?(call, cwd, home, cli_bin),
+         option_id when is_binary(option_id) <- pick_allow(params) do
+      %{outcome: "selected", optionId: option_id}
+    else
+      _ -> %{outcome: "cancelled"}
+    end
+  end
+
+  defp managed_antigravity_permission(_params, _state), do: %{outcome: "cancelled"}
+
+  defp active_permission_entries(state, sid) do
+    Enum.filter(state.pending, fn {_id, entry} ->
+      entry.method == "session/prompt" and entry.prompt_session_id == sid
+    end)
+  end
 
   defp active_permission_prompt?(entry) do
     not entry.orphaned and not entry.replied and is_nil(entry.cancel_reason) and

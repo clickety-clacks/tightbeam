@@ -8,6 +8,14 @@ if config_env() != :test do
     _ -> raise ArgumentError, "TIGHTBEAM_ANTIGRAVITY_INTERACTIVE must be true or false"
   end
 
+  if binary = System.get_env("TIGHTBEAM_ANTIGRAVITY_CLI") do
+    config :tightbeam, :antigravity_cli, binary
+  end
+
+  if home = System.get_env("TIGHTBEAM_ANTIGRAVITY_NATIVE_HOME") do
+    config :tightbeam, :antigravity_native_home, home
+  end
+
   case System.get_env("TIGHTBEAM_HARKLIGHT_ITEM_ID_CAPTURE") do
     nil -> :ok
     "false" -> :ok

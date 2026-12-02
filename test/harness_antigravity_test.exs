@@ -28,7 +28,7 @@ defmodule Tightbeam.Harness.AntigravityTest do
              "agentMode" => "",
              "allowNonWorkspaceAccess" => false,
              "enableTerminalSandbox" => false,
-             "toolPermission" => "request-review"
+             "toolPermission" => "strict"
            }
 
     assert :ok = Antigravity.prepare_cli_home(home)
@@ -144,13 +144,7 @@ defmodule Tightbeam.Harness.AntigravityTest do
     snapshot = %{skills: %{"fixture" => "owned"}}
     target = %{host_config: %{ssh: nil}}
 
-    assert ^snapshot =
-             Tightbeam.Identity.materialize_for_harness!(
-               target,
-               snapshot,
-               workspace,
-               relative_skills
-             )
+    assert ^snapshot = Antigravity.materialize_skills(target, workspace, snapshot)
 
     assert File.read!(Path.join(root, "native/SKILL.md")) == "native"
     assert File.read!(Path.join(root, "tightbeam__fixture/SKILL.md")) == "owned"

@@ -138,6 +138,63 @@ defmodule Tightbeam.Acp.ConnTest do
     end
   end
 
+  @tag :tmp_dir
+  test "managed Antigravity shares approval selection after the existing Rails gate",
+       %{tmp_dir: root} do
+    previous = :persistent_term.get(Tightbeam.Rails, [])
+    on_exit(fn -> :persistent_term.put(Tightbeam.Rails, previous) end)
+    rails = Path.join(root, "identity/rails")
+    File.mkdir_p!(rails)
+
+    File.write!(Path.join(rails, "fixture.toml"), """
+    [[statute]]
+    name = "blocked-fixture"
+    on = "tool-call"
+    mode = "gate"
+    text = "Fixture denied by Rails."
+    tool = "Bash"
+    archetypes = ["*"]
+    pattern = "blocked_marker"
+    """)
+
+    assert [_] = Tightbeam.Rails.load!(root)
+
+    conn =
+      start_conn("antigravity_managed_rails",
+        callback_policy: :antigravity_managed,
+        antigravity_rails: %{home: root, cli_bin: root}
+      )
+
+    options = [
+      %{"optionId" => "reject", "kind" => "reject_once"},
+      %{"optionId" => "allow-once", "kind" => "allow_once"}
+    ]
+
+    fixture = fn command ->
+      %{
+        "sessionId" => "resident",
+        "toolCall" => %{"kind" => "execute", "rawInput" => %{"CommandLine" => command}},
+        "options" => options
+      }
+    end
+
+    fixtures = [
+      fixture.("/usr/bin/touch blocked_marker"),
+      fixture.("/usr/bin/touch allowed_marker"),
+      %{fixture.("/usr/bin/touch allowed_marker") | "sessionId" => "different"}
+    ]
+
+    assert {:ok, %{"answers" => ["cancelled", "allow-once", "cancelled"]}} =
+             Conn.request(
+               conn,
+               "session/prompt",
+               %{sessionId: "resident", prompt: [], permissionFixtures: fixtures},
+               owner: self(),
+               prompt_deadline: :infinity,
+               permission_workspace: root
+             )
+  end
+
   test "successful and rejected requests report dispatch only after the write" do
     conn = start_conn("dispatch")
     dispatched = make_ref()

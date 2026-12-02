@@ -15,7 +15,7 @@ defmodule Tightbeam.Harness.Antigravity do
     "agentMode" => "",
     "allowNonWorkspaceAccess" => false,
     "enableTerminalSandbox" => false,
-    "toolPermission" => "request-review"
+    "toolPermission" => "strict"
   }
 
   def identity_hook_source, do: @identity_hook
@@ -246,12 +246,16 @@ defmodule Tightbeam.Harness.Antigravity do
   end
 
   @doc "Build a launch for the pinned interactive CLI and its dedicated native home."
-  def interactive_cli_launch(binary, home) when is_binary(binary) do
+  def interactive_cli_launch(binary, home, cli_bin \\ nil)
+
+  def interactive_cli_launch(binary, home, cli_bin) when is_binary(binary) do
     with true <- Tightbeam.FeatureFlags.antigravity_interactive?(),
          {:ok, %{platform: :darwin_arm64, argv: argv}} <- runtime(:cli, binary),
          :ok <- prepare_cli_home(home) do
+      path = Enum.join(Enum.filter([cli_bin, "/usr/bin:/bin:/usr/sbin:/sbin"], &is_binary/1), ":")
+
       environment = [
-        "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+        "PATH=#{path}",
         "HOME=#{home}",
         "XDG_CONFIG_HOME=#{Path.join(home, "config")}",
         "XDG_CACHE_HOME=#{Path.join(home, "cache")}",
@@ -270,7 +274,38 @@ defmodule Tightbeam.Harness.Antigravity do
     end
   end
 
-  def interactive_cli_launch(_binary, _home), do: {:error, :unverified_antigravity_runtime}
+  def interactive_cli_launch(_binary, _home, _cli_bin), do: {:error, :unverified_antigravity_runtime}
+
+  @doc false
+  def prepare_launch(target, _home, _opts) do
+    runtime_path = Application.get_env(:tightbeam, :antigravity_cli)
+    native_home = Application.get_env(:tightbeam, :antigravity_native_home)
+    cli_bin = target[:cli_bin]
+
+    if Support.local?(target) and :os.type() == {:unix, :darwin} do
+      case interactive_cli_launch(runtime_path, native_home, cli_bin) do
+        {:ok, launch} ->
+          {:ok,
+           Keyword.put(launch, :antigravity_cli, %{
+             binary: runtime_path,
+             home: native_home,
+             cli_bin: cli_bin
+           })}
+
+        {:error, reason} ->
+          launch_refusal(reason)
+      end
+    else
+      launch_refusal(:unsupported_antigravity_interactive_runtime)
+    end
+  end
+
+  defp launch_refusal(reason) do
+    {:error, %{code: Atom.to_string(reason), message: "Antigravity cannot launch on this placement."}}
+  end
+
+  def materialize_skills(target, cwd, snapshot),
+    do: Tightbeam.Identity.materialize_for_harness!(target, snapshot, cwd, ".agents/skills")
 
   @doc "Create the launch settings in a dedicated native home or verify the existing settings."
   def prepare_cli_home(home) when is_binary(home) do
@@ -354,5 +389,11 @@ defmodule Tightbeam.Harness.Antigravity do
 
   def profile(_turn), do: :background
 
-  def admit_live(turn), do: {:error, {:antigravity_unavailable, profile(turn)}}
+  def admit_live(turn) do
+    profile = profile(turn)
+
+    if profile == :interactive and Tightbeam.FeatureFlags.antigravity_interactive?(),
+      do: :ok,
+      else: {:error, {:antigravity_unavailable, profile}}
+  end
 end
