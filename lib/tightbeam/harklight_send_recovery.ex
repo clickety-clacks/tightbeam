@@ -42,19 +42,26 @@ defmodule Tightbeam.HarklightSendRecovery do
   def handle_info({:timeout, _, :retry}, state), do: {:noreply, state}
 
   defp scan(state, trigger) do
-    case run(fn -> HarklightSend.recover_pending_scan(state.db, state.opts) end) do
-      {:ok, %{pending: pending, recovered: recovered}} ->
-        if trigger == :retry do
-          Enum.each(recovered, &SchedulerMisses.record(:harklight_send_recovery, &1))
-        end
+    opts =
+      if trigger == :retry do
+        Keyword.put(
+          state.opts,
+          :on_recovered,
+          &SchedulerMisses.record(:harklight_send_recovery, &1)
+        )
+      else
+        state.opts
+      end
 
+    case run(fn -> HarklightSend.recover_pending_scan(state.db, opts) end) do
+      {:ok, %{pending: pending, recovered: recovered}} ->
         outcome = if pending == 0, do: :empty, else: :scanned
 
         Logger.info(
-          "Harklight send recovery #{outcome}: pending=#{pending} recovered=#{length(recovered)}"
+          "Harklight send recovery #{outcome}: pending=#{pending} recovered=#{recovered}"
         )
 
-        report(trigger, outcome, %{pending: pending, recovered: length(recovered)})
+        report(trigger, outcome, %{pending: pending, recovered: recovered})
         %{state | backoff: @initial_backoff}
 
       {:error, reason} ->
