@@ -59,7 +59,7 @@ defmodule Tightbeam.Conformance.GatewayCaptureTest do
       |> JSON.decode!()
 
     messages =
-      for row <- overlay["retainedAssistantRows"] do
+      for {row, seq} <- Enum.with_index(overlay["retainedAssistantRows"], 2) do
         harness = row["harness"]
         model = row["model"]
         override = Enum.find(overlay["explicitTranscriptProviderOverlays"], fn item ->
@@ -72,7 +72,11 @@ defmodule Tightbeam.Conformance.GatewayCaptureTest do
         row = StateResources.query_message(ctx.db, reply.id)
         row = if override, do: Map.put(row, :provider, expected_provider), else: row
         item = StateResources.message(row)
-        notice = Publisher.committed_notice("message.created", row, %{}) |> Publisher.encode_wire_notice(%{}) |> JSON.decode!()
+        notice =
+          Publisher.committed_notice("message.created", row, %{})
+          |> Map.merge(%{"type" => "change", "schemaVersion" => 2, "subscriptionId" => "conformance", "seq" => seq})
+          |> Publisher.encode_wire_notice(%{})
+          |> JSON.decode!()
         assert item["provider"] == expected_provider
         %{item: item, firehose: notice, expectedProvider: expected_provider}
       end
