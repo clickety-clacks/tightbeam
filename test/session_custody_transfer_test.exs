@@ -259,9 +259,25 @@ defmodule Tightbeam.SessionCustodyTransferTest do
   end
 
   test "custody transfer updates the item version and decision wait target", ctx do
-    before_item = Tightbeam.StateResources.query_work_item(ctx.db, "wi_transfer", %{principal: {:user, "owner"}})
-    Gateway.handlers(%{db: ctx.db})["session-custody-transfer"].(%{principal: {:user, "owner"}, params: %{from_session_key: "old", to_session_key: "successor", idempotency_key: "wait-link-transfer"}})
-    after_item = Tightbeam.StateResources.query_work_item(ctx.db, "wi_transfer", %{principal: {:user, "owner"}})
+    before_item =
+      Tightbeam.StateResources.query_work_item(ctx.db, "wi_transfer", %{
+        principal: {:user, "owner"}
+      })
+
+    Gateway.handlers(%{db: ctx.db})["session-custody-transfer"].(%{
+      principal: {:user, "owner"},
+      params: %{
+        from_session_key: "old",
+        to_session_key: "successor",
+        idempotency_key: "wait-link-transfer"
+      }
+    })
+
+    after_item =
+      Tightbeam.StateResources.query_work_item(ctx.db, "wi_transfer", %{
+        principal: {:user, "owner"}
+      })
+
     assert after_item.row_version > before_item.row_version
     principal = %{kind: "user", id: "owner", is_admin: false}
     {:ok, request} = Tightbeam.WaitLinks.request(%{}, "decision", "dr_asked")

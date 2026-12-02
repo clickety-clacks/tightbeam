@@ -172,7 +172,8 @@ if config_env() != :test do
         config :tightbeam, :holder_prod_quiet_minutes, minutes
 
       _ ->
-        raise ArgumentError, "TIGHTBEAM_HOLDER_PROD_QUIET_MINUTES must be an integer from 1 through 525600"
+        raise ArgumentError,
+              "TIGHTBEAM_HOLDER_PROD_QUIET_MINUTES must be an integer from 1 through 525600"
     end
   end
 
