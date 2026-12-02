@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check the exact packaged gateway using only its ordinary HTTP listener."""
 from pathlib import Path
+from http.client import BadStatusLine, HTTPException
 import hashlib
 import json
 import os
@@ -21,14 +22,59 @@ from urllib.parse import quote
 from contextlib import closing, contextmanager
 
 LOOPBACK = "127.0.0.1"
+OPERATION_TIMEOUT = 30
+STARTUP_TIMEOUT = 75
+OPERATION_ERRORS = (OSError, ValueError, subprocess.SubprocessError, HTTPException, sqlite3.Error)
 
 
 class SmokeError(Exception):
     pass
 
 
-def observe(args):
-    return subprocess.run(args, text=True, capture_output=True, timeout=10)
+def failure_detail(error):
+    # HTTP reason phrases and malformed status lines come from the response.
+    # Decode errors can carry a response body, and subprocess errors carry argv
+    # and captured streams. Only use the fields needed to explain the failure.
+    if isinstance(error, HTTPError):
+        message = f"HTTP {error.code}"
+    elif isinstance(error, BadStatusLine):
+        message = "invalid HTTP status line"
+    elif isinstance(error, json.JSONDecodeError):
+        message = f"{error.msg} (line {error.lineno}, column {error.colno})"
+    elif isinstance(error, urllib.error.URLError):
+        return f"{type(error).__name__}: {failure_detail(error.reason)}" if isinstance(
+            error.reason, OSError
+        ) else f"{type(error).__name__}: HTTP transport failed"
+    elif isinstance(error, OSError) and error.strerror:
+        message = f"[Errno {error.errno}] {error.strerror}"
+    elif isinstance(error, subprocess.TimeoutExpired):
+        message = f"timed out after {error.timeout} seconds"
+    elif isinstance(error, subprocess.CalledProcessError):
+        message = f"returned exit status {error.returncode}"
+    else:
+        message = str(error)
+    message = redact_homes(message).replace("\r", r"\r").replace("\n", r"\n")
+    return f"{type(error).__name__}: {message[:500]}"
+
+
+@contextmanager
+def operation(step):
+    try:
+        yield
+    except OPERATION_ERRORS as error:
+        raise SmokeError(f"{step}: {failure_detail(error)}") from error
+
+
+def command(run, args, *, step, **kwargs):
+    # Callers describe the command with fixed labels. Do not print its argv,
+    # environment, or output.
+    with operation(step):
+        return run(args, **kwargs)
+
+
+def observe(args, *, step):
+    return command(subprocess.run, args, step=step, text=True,
+                   capture_output=True, timeout=OPERATION_TIMEOUT)
 
 
 def linux_listener_ports(pid):
@@ -86,29 +132,33 @@ def redact_homes(text):
 
 def listeners(pid, port, lsof):
     if sys.platform == "linux":
-        ports = linux_listener_ports(pid)
+        with operation("inspect test process listeners via /proc"):
+            ports = linux_listener_ports(pid)
     else:
-        result = observe([lsof, "-nP", "-a", "-p", str(pid), "-iTCP", "-sTCP:LISTEN", "-Fn"])
+        result = observe([lsof, "-nP", "-a", "-p", str(pid), "-iTCP", "-sTCP:LISTEN", "-Fn"],
+                         step="inspect test process listeners (lsof)")
         errors = lsof_errors(result.stderr)
         if result.returncode not in (0, 1) or errors:
-            detail = redact_homes("; ".join(errors))[:500] or "no error output"
+            detail = "unexpected stderr" if errors else "no error output"
             raise SmokeError(
                 f"cannot inspect test process listeners (lsof exit {result.returncode}: {detail})")
-        ports = {int(line.rsplit(":", 1)[-1]) for line in result.stdout.splitlines()
-                 if line.startswith("n")}
+        with operation("parse test process listeners (lsof)"):
+            ports = {int(line.rsplit(":", 1)[-1]) for line in result.stdout.splitlines()
+                     if line.startswith("n")}
     if ports - {port}:
         raise SmokeError("test gateway owns an extra TCP listener")
     return port in ports
 
 
 def check_epmd(package, gateway_pid, lsof):
-    result = observe(["ps", "-axo", "pid=,ppid=,pgid=,comm="])
+    result = observe(["ps", "-axo", "pid=,ppid=,pgid=,comm="], step="inspect EPMD ownership (ps)")
     if result.returncode != 0:
         raise SmokeError("cannot inspect test host processes")
     processes = {}
-    for line in result.stdout.splitlines():
-        pid, parent, group, command = line.strip().split(maxsplit=3)
-        processes[int(pid)] = (int(parent), int(group), command)
+    with operation("parse EPMD process ownership (ps)"):
+        for line in result.stdout.splitlines():
+            pid, parent, group, executable_name = line.strip().split(maxsplit=3)
+            processes[int(pid)] = (int(parent), int(group), executable_name)
 
     for pid, (parent, group, command) in processes.items():
         if Path(command).name != "epmd":
@@ -126,7 +176,8 @@ def check_epmd(package, gateway_pid, lsof):
             except (FileNotFoundError, PermissionError):
                 continue
         else:
-            executable = observe([lsof, "-nP", "-a", "-p", str(pid), "-d", "txt", "-Fn"])
+            executable = observe([lsof, "-nP", "-a", "-p", str(pid), "-d", "txt", "-Fn"],
+                                 step="inspect EPMD executable (lsof)")
             paths = [line[1:] for line in executable.stdout.splitlines() if line.startswith("n")]
         if any(path.startswith(str(package) + "/") for path in paths):
             raise SmokeError("test package started EPMD")
@@ -137,24 +188,29 @@ def kill_group(process):
         os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
-    process.wait(timeout=5)
+    with operation("reap smoke process after SIGKILL"):
+        process.wait(timeout=OPERATION_TIMEOUT)
 
 
 def epmd_attribution_control(root, lsof):
     # Exercise attribution only. These external processes never listen on a socket.
     standin = root / "tools/epmd"
     normal_binary = root / "tools/smoke-standby"
-    subprocess.run(
-        ["cc", "-x", "c", "-o", str(standin), "-"],
+    command(
+        subprocess.run, ["cc", "-x", "c", "-o", str(standin), "-"],
         input='#include <unistd.h>\nint main(void) { sleep(15); return 0; }\n',
-        text=True, capture_output=True, timeout=20, check=True,
+        step="compile EPMD attribution control (cc)",
+        text=True, capture_output=True, timeout=OPERATION_TIMEOUT, check=True,
     )
     shutil.copyfile(standin, normal_binary)
     normal_binary.chmod(0o700)
     # The two synthetic instances have separate process groups, as on a shared host.
-    unrelated = subprocess.Popen([standin], start_new_session=True)
-    normal = subprocess.Popen([normal_binary], start_new_session=True)
+    unrelated = command(subprocess.Popen, [standin], step="start external EPMD control (epmd)",
+                        start_new_session=True)
+    normal = None
     try:
+        normal = command(subprocess.Popen, [normal_binary], step="start ordinary control (smoke-standby)",
+                         start_new_session=True)
         check_epmd(root / "tightbeam", normal.pid, lsof)
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline and unrelated.poll() is None:
@@ -167,8 +223,11 @@ def epmd_attribution_control(root, lsof):
             time.sleep(0.05)
         raise SmokeError("attributable external EPMD control was accepted")
     finally:
-        kill_group(normal)
-        kill_group(unrelated)
+        try:
+            if normal is not None:
+                kill_group(normal)
+        finally:
+            kill_group(unrelated)
 
 
 def packaged_listener_control(gateway, root, env, origin, port, lsof, log, expected):
@@ -182,43 +241,65 @@ def packaged_listener_control(gateway, root, env, origin, port, lsof, log, expec
     )
     flags = "-eval '" + expression + "'"
     negative_env = dict(env, ERL_AFLAGS=flags, TB_SMOKE_MARKER=str(marker))
-    process = subprocess.Popen([gateway, "start"], cwd=root, env=negative_env,
-                               stdout=log, stderr=log, start_new_session=True)
+    process = command(subprocess.Popen, [gateway, "start"], cwd=root, env=negative_env,
+                      step="start extra listener control (tightbeam-gateway start)",
+                      stdout=log, stderr=log, start_new_session=True)
     try:
-        deadline = time.monotonic() + 75
-        while time.monotonic() < deadline and process.poll() is None:
-            check_epmd(root / "tightbeam", process.pid, lsof)
-            if marker.is_file():
-                try:
-                    version = ordinary_http(origin, "/version")
-                except OSError:
-                    pass
-                else:
-                    if version.get("version") == expected:
-                        try:
-                            listeners(process.pid, port, lsof)
-                        except SmokeError as error:
-                            if str(error) == "test gateway owns an extra TCP listener":
-                                return
-                            raise
-                        raise SmokeError("unsafe packaged startup was accepted")
-            time.sleep(0.25)
-        raise SmokeError("unsafe packaged startup did not reach the passive control")
+        version = wait_for_version(process, root, origin, lsof, marker.is_file,
+                                   step="extra listener control readiness")
+        if version.get("version") != expected:
+            raise SmokeError("extra listener control gateway version mismatch")
+        try:
+            listeners(process.pid, port, lsof)
+        except SmokeError as error:
+            if str(error) == "test gateway owns an extra TCP listener":
+                return
+            raise
+        raise SmokeError("unsafe packaged startup was accepted")
     finally:
         kill_group(process)
 
 
-def ordinary_http(origin, path, headers=None, body=None):
-    headers = dict(headers or {})
-    if body is not None:
-        headers["Content-Type"] = "application/json"
-    data = json.dumps(body).encode() if body is not None else None
-    request = urllib.request.Request(origin + path, data=data, headers=headers)
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(request, timeout=3) as response:
-        if response.status != 200:
-            raise SmokeError("ordinary HTTP request did not return HTTP 200")
-        return json.load(response)
+def ordinary_http(origin, path, headers=None, body=None, *, step, timeout=OPERATION_TIMEOUT):
+    url = origin + path
+    method = "GET" if body is None else "POST"
+    with operation(f"{step} ({method} {url})"):
+        request_headers = dict(headers or {})
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode()
+            request_headers["Content-Type"] = "application/json"
+        request = urllib.request.Request(url, data=data, headers=request_headers)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(request, timeout=timeout) as response:
+            if response.status != 200:
+                raise SmokeError(f"{step} ({method} {url}): unexpected HTTP {response.status}")
+            return json.load(response)
+
+
+def wait_for_version(process, root, origin, lsof, ready, *, step):
+    deadline = time.monotonic() + STARTUP_TIMEOUT
+    last_failure = "readiness condition was never observed"
+    while process.poll() is None and time.monotonic() < deadline:
+        check_epmd(root / "tightbeam", process.pid, lsof)
+        if ready():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                version = ordinary_http(origin, "/version", step=step, timeout=min(3, remaining))
+            except SmokeError as error:
+                if not isinstance(error.__cause__, OSError):
+                    raise
+                last_failure = str(error)
+            else:
+                if not isinstance(version, dict):
+                    raise SmokeError(f"{step} (GET {origin}/version): expected a JSON object")
+                return version
+        time.sleep(0.25)
+    status = process.poll()
+    reason = f"gateway exited with status {status}" if status is not None else "startup deadline expired"
+    raise SmokeError(f"{step} (GET {origin}/version): {reason}; {last_failure}")
 
 
 def inventory_control(root):
@@ -226,7 +307,7 @@ def inventory_control(root):
     with tarfile.open(archive, "w:gz") as target:
         target.addfile(tarfile.TarInfo("tightbeam/release/releases/COOKIE"))
     result = observe([sys.executable, str(Path(__file__).with_name("extract-payload.py")),
-                      "--inventory-only", str(archive)])
+                      "--inventory-only", str(archive)], step="check forbidden archive member (extract-payload.py)")
     if result.returncode != 1 or result.stderr.strip() != (
         "payload archive refused: forbidden distribution credential member"
     ):
@@ -270,13 +351,10 @@ def onboard_provider(root, fixture, origin, headers):
     params = {"provider": "anthropic", "kind": "subscription", "machine": "packaged-smoke"}
 
     def onboard(phase, **extra):
-        try:
-            response = ordinary_http(origin, "/agent/dispatch", headers, {
-                "verb": "onboard", "asProcess": "packaged-smoke",
-                "params": dict(params, phase=phase, **extra),
-            })
-        except HTTPError as error:
-            raise SmokeError(f"generated credential onboarding {phase} refused (HTTP {error.code})") from error
+        response = ordinary_http(origin, "/agent/dispatch", headers, {
+            "verb": "onboard", "asProcess": "packaged-smoke",
+            "params": dict(params, phase=phase, **extra),
+        }, step=f"generated credential onboarding {phase}")
         result = response.get("result") if isinstance(response, dict) else None
         if not isinstance(result, dict):
             raise SmokeError(f"generated credential onboarding {phase} did not return a result")
@@ -308,38 +386,32 @@ def onboard_provider(root, fixture, origin, headers):
 
 @contextmanager
 def start_gateway(gateway, root, env, port, lsof, log, expected, *, on_start=None):
-    process = subprocess.Popen([gateway, "start"], cwd=root, env=env, stdout=log, stderr=log,
-                               start_new_session=True)
+    process = command(subprocess.Popen, [gateway, "start"], cwd=root, env=env,
+                      step="start smoke gateway (tightbeam-gateway start)",
+                      stdout=log, stderr=log, start_new_session=True)
     origin = f"http://{LOOPBACK}:{port}"
     try:
         if on_start is not None:
             on_start(process.pid)
-        deadline = time.monotonic() + 75
-        while time.monotonic() < deadline and process.poll() is None:
-            check_epmd(root / "tightbeam", process.pid, lsof)
-            if listeners(process.pid, port, lsof):
-                try:
-                    version = ordinary_http(origin, "/version")
-                except OSError:
-                    pass
-                else:
-                    break
-            time.sleep(0.25)
-        else:
-            raise SmokeError("test gateway did not become ready")
+        version = wait_for_version(process, root, origin, lsof,
+                                   lambda: listeners(process.pid, port, lsof),
+                                   step="smoke gateway readiness")
         if version.get("version") != expected:
             raise SmokeError("test gateway version mismatch")
-        pid = subprocess.check_output([gateway, "pid"], cwd=root, env=env,
-                                      text=True, timeout=10).strip()
+        pid = command(subprocess.check_output, [gateway, "pid"], cwd=root, env=env,
+                      step="read smoke gateway PID (tightbeam-gateway pid)",
+                      text=True, timeout=OPERATION_TIMEOUT).strip()
         if pid != str(process.pid):
             raise SmokeError("packaged gateway did not report the observed PID")
         yield origin
         if not listeners(process.pid, port, lsof):
             raise SmokeError("test gateway lost its HTTP listener")
         check_epmd(root / "tightbeam", process.pid, lsof)
-        subprocess.run([gateway, "stop"], cwd=root, env=env, stdout=log, stderr=log,
-                       timeout=10, check=True)
-        if process.wait(timeout=30) != 0:
+        command(subprocess.run, [gateway, "stop"], cwd=root, env=env, stdout=log, stderr=log,
+                step="stop smoke gateway (tightbeam-gateway stop)", timeout=OPERATION_TIMEOUT, check=True)
+        with operation("wait for smoke gateway shutdown (tightbeam-gateway start)"):
+            status = process.wait(timeout=OPERATION_TIMEOUT)
+        if status != 0:
             raise SmokeError("test gateway did not shut down gracefully")
         check_epmd(root / "tightbeam", process.pid, lsof)
     finally:
@@ -358,8 +430,8 @@ def packaged_chat(gateway, root, env, port, lsof, log, expected, org_token):
       Code.require_file(System.fetch_env!("TB_PACKAGED_SMOKE_SEED"))
       :ok = Application.stop(:tightbeam)
     """
-    subprocess.run([gateway, "eval", seed], cwd=root, env=env, stdout=log, stderr=log,
-                   timeout=75, check=True)
+    command(subprocess.run, [gateway, "eval", seed], cwd=root, env=env, stdout=log, stderr=log,
+            step="seed Chat fixture (tightbeam-gateway eval)", timeout=STARTUP_TIMEOUT, check=True)
     tokenfile = root / "generated-session-token"
     token = tokenfile.read_text()
     tokenfile.unlink()
@@ -369,7 +441,9 @@ def packaged_chat(gateway, root, env, port, lsof, log, expected, org_token):
     db = root / "base/state.db"
 
     def durable_delivery(label):
-        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=3)) as connection:
+        with operation(f"read durable Chat delivery {label}"), closing(
+            sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=3)
+        ) as connection:
             return connection.execute("""
                 SELECT u.id, a.id, t.seq, t.status, u.content, a.content
                   FROM messages u JOIN turns t ON t.messageId = u.id
@@ -383,10 +457,12 @@ def packaged_chat(gateway, root, env, port, lsof, log, expected, org_token):
         ):
             raise SmokeError("generated Chat was not durably delivered")
         for message_id, content in zip(row[:2], row[4:]):
-            message = ordinary_http(origin, path + "/messages/" + quote(message_id, safe=""), chat_headers)
+            message = ordinary_http(origin, path + "/messages/" + quote(message_id, safe=""), chat_headers,
+                                    step=f"read back Chat message {label}")
             if content not in json.dumps(message, ensure_ascii=False):
                 raise SmokeError("ordinary Chat message readback differs from durable record")
-        turn = ordinary_http(origin, f"/api/turns/{row[2]}", chat_headers)
+        turn = ordinary_http(origin, f"/api/turns/{row[2]}", chat_headers,
+                             step=f"read back Chat turn {label}")
         if "delivered" not in json.dumps(turn):
             raise SmokeError("ordinary Chat turn status was not delivered")
 
@@ -403,9 +479,10 @@ def packaged_chat(gateway, root, env, port, lsof, log, expected, org_token):
             home = root / "base/homes/packaged-smoke/claude"
             try:
                 onboard_provider(root, fixture, origin, org_headers)
-                deadline = time.monotonic() + 20
-                while time.monotonic() < deadline:
-                    ordinary_http(origin, "/api/sessions?asUser=packaged-smoke", org_headers)
+                deadline = time.monotonic() + OPERATION_TIMEOUT
+                while (remaining := deadline - time.monotonic()) > 0:
+                    ordinary_http(origin, "/api/sessions?asUser=packaged-smoke", org_headers,
+                                  step=f"derive generated catalog for Chat {label}", timeout=remaining)
                     if catalog.is_file():
                         break
                     time.sleep(0.25)
@@ -416,7 +493,7 @@ def packaged_chat(gateway, root, env, port, lsof, log, expected, org_token):
                     "params": {"content": f"Generated stock Chat request {label}",
                                "clientMessageId": "c_packaged_smoke_" + label.lower(),
                                "deviceId": "packaged-smoke-synthetic"},
-                })
+                }, step=f"submit Chat {label}")
                 if not isinstance(dispatch, dict) or dispatch.get("error"):
                     raise SmokeError("authenticated Chat submit did not succeed")
                 deadline = time.monotonic() + 30
@@ -439,8 +516,9 @@ def packaged_chat(gateway, root, env, port, lsof, log, expected, org_token):
 def smoke(archive, lsof):
     with tempfile.TemporaryDirectory(prefix="tightbeam-packaged-smoke-") as scratch:
         root = Path(scratch).resolve()
-        subprocess.run([sys.executable, str(Path(__file__).with_name("extract-payload.py")),
-                        archive, str(root)], check=True, timeout=60)
+        command(subprocess.run, [sys.executable, str(Path(__file__).with_name("extract-payload.py")),
+                                 archive, str(root)], step="extract package (extract-payload.py)",
+                capture_output=True, check=True, timeout=60)
         inventory_control(root)
         package = root / "tightbeam"
         for name in ("home", "base", "tmp", "tools"):
@@ -471,15 +549,18 @@ def smoke(archive, lsof):
             with start_gateway(gateway, root, env, port, lsof, log, expected) as listening:
                 cli = package / "bin/tightbeam"
                 for args in (("add-user", "packaged-smoke"), ("list", "--as-user", "packaged-smoke")):
-                    subprocess.run([cli, *args], cwd=root, env=env, stdout=log, stderr=log,
-                                   timeout=15, check=True)
+                    command(subprocess.run, [cli, *args], cwd=root, env=env, stdout=log, stderr=log,
+                            step=f"exercise packaged CLI (tightbeam {args[0]})",
+                            timeout=OPERATION_TIMEOUT, check=True)
                 result = ordinary_http(listening, "/api/sessions?asUser=packaged-smoke", {
                     "Authorization": "Bearer " + token, "X-Tightbeam-CLI-Version": expected
-                })
+                }, step="read authenticated Chat sessions")
                 if not isinstance(result, (dict, list)):
                     raise SmokeError("authenticated Chat session read was not JSON")
-            packaged_chat(gateway, root, env, port, lsof, log, expected, token)
-            packaged_listener_control(gateway, root, env, origin, port, lsof, log, expected)
+            with operation("exercise packaged Chat and restart"):
+                packaged_chat(gateway, root, env, port, lsof, log, expected, token)
+            with operation("exercise packaged extra listener control"):
+                packaged_listener_control(gateway, root, env, origin, port, lsof, log, expected)
 
 
 def main():
@@ -489,10 +570,11 @@ def main():
     if sys.platform != "linux" and not lsof:
         raise SmokeError("passive package smoke needs lsof")
     started = time.monotonic()
-    with open(sys.argv[1], "rb") as archive:
+    with operation("hash package archive"), open(sys.argv[1], "rb") as archive:
         digest = hashlib.file_digest(archive, "sha256").hexdigest()
-    smoke(sys.argv[1], lsof)
-    with open(sys.argv[1], "rb") as archive:
+    with operation("prepare and exercise isolated smoke package"):
+        smoke(sys.argv[1], lsof)
+    with operation("recheck package archive hash"), open(sys.argv[1], "rb") as archive:
         if hashlib.file_digest(archive, "sha256").hexdigest() != digest:
             raise SmokeError("archive changed during package smoke")
     print(f"package smoke: OK sha256={digest} elapsed_s={time.monotonic() - started:.2f} "
@@ -504,5 +586,3 @@ if __name__ == "__main__":
         main()
     except SmokeError as error:
         sys.exit("package smoke: " + str(error))
-    except (OSError, ValueError, subprocess.SubprocessError):
-        sys.exit("package smoke: test command or ordinary HTTP request failed")
