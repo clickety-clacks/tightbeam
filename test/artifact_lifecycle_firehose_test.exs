@@ -152,13 +152,25 @@ defmodule Tightbeam.ArtifactLifecycleFirehoseTest do
       :ok = Hub.delivered(Hub, self())
     end
 
-    final_id = rows |> Enum.map(& &1.artifact_id) |> Enum.max()
+    [first_id, second_id] = Enum.map(rows, & &1.artifact_id)
     before = Enum.map(rows, &StateResources.query_artifact(ctx.db, &1.artifact_id))
 
     :ok =
       DB.execute(
         ctx.db,
-        "CREATE TRIGGER fail_last_artifact BEFORE UPDATE OF state ON artifacts WHEN NEW.artifactId='#{final_id}' BEGIN SELECT RAISE(ABORT,'final artifact failure'); END"
+        """
+        CREATE TRIGGER fail_last_artifact BEFORE UPDATE OF state ON artifacts
+        WHEN NEW.artifactId IN ('#{first_id}', '#{second_id}')
+          AND NEW.state = 'archived'
+          AND EXISTS (
+            SELECT 1 FROM artifacts
+            WHERE artifactId IN ('#{first_id}', '#{second_id}')
+              AND artifactId != NEW.artifactId AND state = 'archived'
+          )
+        BEGIN
+          SELECT RAISE(ABORT, 'final artifact failure');
+        END
+        """
       )
 
     assert %{status: "incomplete", blockers: [%{reason: "cleanup_failed", detail: detail}]} =
@@ -190,11 +202,16 @@ defmodule Tightbeam.ArtifactLifecycleFirehoseTest do
                StateResources.query_artifact(ctx.db, row.artifact_id)
     end
 
-    for _ <- rows do
-      assert_receive {:firehose_notice, %{"class" => "artifact.archived"}}
-      :ok = Hub.delivered(Hub, self())
-    end
+    archived_ids =
+      for _ <- rows do
+        assert_receive {:firehose_notice,
+                        %{"class" => "artifact.archived", "refs" => %{"artifactId" => id}}}
 
+        :ok = Hub.delivered(Hub, self())
+        id
+      end
+
+    assert Enum.sort(archived_ids) == Enum.sort([first_id, second_id])
     refute_receive {:firehose_notice, _}
   end
 

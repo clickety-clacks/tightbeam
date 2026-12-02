@@ -37,32 +37,43 @@ defmodule Tightbeam.ArtifactContentFetchTest do
   test "uncaptured external and missing IDs return no content without following origins", ctx do
     artifact = record(ctx.db, "unreachable-fixture-host:/not/a/local/content/source")
 
-    assert Artifacts.get(ctx.db, artifact.artifact_id).state == "in-workspace"
+    released = record(ctx.db, "unreachable-fixture-host:/not/a/local/released/source")
+
+    assert {:ok, _} =
+             DB.query(ctx.db, "UPDATE artifacts SET state='released' WHERE artifactId=?1", [
+               released.artifact_id
+             ])
+
+    assert %{state: "in-workspace", home: nil} = Artifacts.get(ctx.db, artifact.artifact_id)
+    assert %{state: "released", home: nil} = Artifacts.get(ctx.db, released.artifact_id)
     assert ArtifactContent.fetch(ctx.db, artifact.artifact_id) == nil
+    assert ArtifactContent.fetch(ctx.db, released.artifact_id) == nil
     assert ArtifactContent.fetch(ctx.db, "art_missing") == nil
     handler = Tightbeam.Gateway.handlers(%{db: ctx.db})["artifact-content-fetch"]
 
-    call = %{
-      principal: {:session, "content-fixture"},
-      rest_principal: %{kind: "session", id: "content-fixture", is_admin: false},
-      params: %{artifact_id: artifact.artifact_id}
-    }
+    for artifact_id <- [artifact.artifact_id, released.artifact_id] do
+      call = %{
+        principal: {:session, "content-fixture"},
+        rest_principal: %{kind: "session", id: "content-fixture", is_admin: false},
+        params: %{artifact_id: artifact_id}
+      }
 
-    assert handler.(call).code == "content_not_captured"
+      assert handler.(call).code == "content_not_captured"
 
-    assert handler.(%{
-             call
-             | principal: {:session, "unrelated"},
-               rest_principal: %{kind: "session", id: "unrelated", is_admin: false}
-           }).code == "content_not_captured"
+      assert handler.(%{
+               call
+               | principal: {:session, "unrelated"},
+                 rest_principal: %{kind: "session", id: "unrelated", is_admin: false}
+             }).code == "content_not_captured"
 
-    assert handler.(%{
-             call
-             | principal: {:process, "fixture"},
-               rest_principal: %{kind: "process", id: "fixture", is_admin: true}
-           }).code == "content_not_captured"
+      assert handler.(%{
+               call
+               | principal: {:process, "fixture"},
+                 rest_principal: %{kind: "process", id: "fixture", is_admin: true}
+             }).code == "content_not_captured"
 
-    assert handler.(%{params: call.params}) == %{code: "forbidden"}
+      assert handler.(%{params: call.params}) == %{code: "forbidden"}
+    end
   end
 
   test "an archived home is hashed and returned with its verification status", ctx do
