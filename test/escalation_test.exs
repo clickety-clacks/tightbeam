@@ -204,6 +204,51 @@ defmodule Tightbeam.EscalationTest do
              DB.query(ctx.db, "SELECT kind FROM condition_facts WHERE scope=?1", [id])
   end
 
+  test "a statute with an unavailable source publishes only its known refs", ctx do
+    alias Tightbeam.Firehose.Hub
+
+    previous = Application.fetch_env(:tightbeam, :wait_links_enabled)
+    Application.put_env(:tightbeam, :wait_links_enabled, true)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, :wait_links_enabled, value)
+        :error -> Application.delete_env(:tightbeam, :wait_links_enabled)
+      end
+    end)
+
+    assignment_id = "a-unavailable-source"
+    insert_assignment!(ctx.db, assignment_id, ctx.raiser.session_key, "open")
+    start_supervised!({Hub, name: Hub})
+
+    :ok =
+      Hub.register(Hub, self(), %{
+        mode: :filtered,
+        db: ctx.db,
+        user_id: "flynn",
+        principal_kind: :user,
+        principal_id: "flynn"
+      })
+
+    :ok = Hub.subscribe(Hub, self(), "scoped", %{"classes" => ["decision_request.changed"]})
+
+    call = call(ctx.raiser, %{assignment_id: assignment_id, kind: "completion"})
+    opts = Map.put(escalation_ctx(), :source_unavailable, true)
+    assert {:decision_pending, id} = Escalation.escalate(ctx.db, call, statute(), opts)
+    assert %{context: %{"sourceUnavailable" => true}} = Escalation.raw_by_id(ctx.db, id)
+
+    assert_receive {:firehose_notice,
+                    %{
+                      "class" => "decision_request.changed",
+                      "subscriptionId" => "scoped",
+                      "refs" => refs,
+                      "payload" => %{"kind" => "statute", "status" => "open"}
+                    }}
+
+    assert refs == %{"decisionRequestId" => id, "assignmentId" => assignment_id}
+    refute_receive {:firehose_notice, _}
+  end
+
   test "statute open, ruling, and consume publish their committed decision snapshots", ctx do
     alias Tightbeam.Firehose.Hub
 

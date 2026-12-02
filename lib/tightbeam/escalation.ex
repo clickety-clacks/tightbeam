@@ -2560,6 +2560,12 @@ defmodule Tightbeam.Escalation do
     :ok
   end
 
+  defp lifecycle_assignment_work_item(
+         _txn,
+         %{kind: "statute", context: %{"sourceUnavailable" => true}}
+       ),
+       do: nil
+
   defp lifecycle_assignment_work_item(_txn, %{assignment_id: nil}), do: nil
 
   defp lifecycle_assignment_work_item(txn, %{assignment_id: id, kind: kind}) do
