@@ -46,7 +46,7 @@ defmodule Tightbeam.Conformance.GatewayCaptureTest do
 
     {:ok, {_address, port}} = ThousandIsland.listener_info(bandit)
     session_key = ctx.session.session_key
-    :ok = DB.execute(ctx.db, "UPDATE sessions SET harness=?, provider=? WHERE sessionKey=?", [
+    {:ok, []} = DB.query(ctx.db, "UPDATE sessions SET harness=?, provider=? WHERE sessionKey=?", [
       "Archive.Adapter+7", "Archive.Provider/1", session_key
     ])
 
