@@ -82,7 +82,6 @@ fn setup_declines_and_dry_run_leave_the_plan_unapplied() {
     }
 
     executable(&bin.join("pi"), "#!/bin/sh\nexit 0\n");
-    executable(&bin.join("agy"), "#!/bin/sh\nexit 0\n");
     for (endpoint, selected, other) in [
         (None, "opencode-go", "local-openai"),
         (
