@@ -17,10 +17,12 @@ defmodule Tightbeam.HarklightHoldReason do
 
   def from_record(nil, 1, legacy) when is_binary(legacy) do
     # Match the old SQLite LIKE patterns, including ASCII case folding and
-    # the single-character wildcards in the reason code.
+    # the single-character wildcards in the reason code. LIKE stops at NUL.
+    [text | _] = :binary.split(legacy, <<0>>)
+
     if Regex.match?(
          ~r/reason.code=identity.revoked|agent feed closed: revoked/su,
-         String.downcase(legacy, :ascii)
+         String.downcase(text, :ascii)
        ),
        do: :identity_revoked
   end
