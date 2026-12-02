@@ -238,6 +238,58 @@ defmodule Tightbeam.Acp.ConnTest do
              "allow-once",
              "cancelled"
            ]
+
+    for {tool, predicate} <- [{"Read", "blocked_read"}, {"Grep", "blocked_search"}] do
+      File.write!(Path.join(rails, "#{tool}.toml"), """
+      [[statute]]
+      name = "blocked-#{String.downcase(tool)}"
+      on = "tool-call"
+      mode = "gate"
+      text = "Fixture read or search denied by Rails."
+      tool = "#{tool}"
+      archetypes = ["*"]
+      pattern = "#{predicate}"
+      """)
+    end
+
+    assert [_, _, _, _] = Tightbeam.Rails.load!(root)
+
+    read = fn path ->
+      callback.(%{
+        "kind" => "read",
+        "name" => "read_file",
+        "rawInput" => %{"Path" => path, "StartLine" => 1}
+      })
+    end
+
+    grep = fn query ->
+      callback.(%{
+        "kind" => "search",
+        "name" => "grep_search",
+        "rawInput" => %{"SearchPath" => ".", "Query" => query, "Includes" => ["*.txt"]}
+      })
+    end
+
+    fixtures = [
+      read.("allowed_read"),
+      read.("blocked_read"),
+      grep.("allowed_search"),
+      grep.("blocked_search"),
+      callback.(%{"kind" => "read", "name" => "read_file"}),
+      callback.(%{"kind" => "search", "name" => "grep_search", "rawInput" => %{"Query" => "."}})
+    ]
+
+    assert {:ok, %{"answers" => answers}} =
+             Conn.request(
+               conn,
+               "session/prompt",
+               %{sessionId: "resident", prompt: [], permissionFixtures: fixtures},
+               owner: self(),
+               prompt_deadline: :infinity,
+               permission_workspace: root
+             )
+
+    assert answers == ["allow-once", "cancelled", "allow-once", "cancelled", "cancelled", "cancelled"]
   end
 
   @tag :tmp_dir
