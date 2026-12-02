@@ -2,39 +2,14 @@ defmodule Tightbeam.ArtifactContent do
   @moduledoc """
   Durable content schema for artifacts Tightbeam took into custody.
 
-  ## What these triggers do and do not claim
+  The legacy `artifact_contents` rows remain readable after an artifact is
+  archived or released. The triggers keep a released artifact's recorded digest
+  consistent with those stored bytes and prevent modification or deletion of its
+  content row. Artifacts without a legacy content row can still be released.
 
-  They protect CUSTODY BYTES, not the released state. `released` means the
-  artifact has left its session workspace. Whether Tightbeam holds its bytes is
-  answered by the presence of an `artifact_contents` row, not by the state word,
-  and that is exactly what these triggers ask.
-
-  An artifact whose origin names a machine, or that otherwise resolves outside
-  its session workspace, is EXTERNAL: `Tightbeam.Artifacts` releases it without
-  ever touching the workspace, because there is nothing to take into custody and
-  the row is the record. Retirement of such a session proceeds unconditionally,
-  the terminal state stays `released`, and the origin stays intact and readable.
-  No custody is claimed for it, so no durable content is required of it.
-
-  ## Why custody is keyed on the content row and not on `OLD.state`
-
-  `archived` looks like it should mean custody: the table's own
-  `CHECK ((state = 'archived') = (home IS NOT NULL))` makes "was archived" and
-  "had a custody location" the same statement. But a custody location is where
-  the bytes went, not proof they were readable. `archive_session/4` moves the
-  workspace wholesale and declines custody of anything it cannot read as bytes,
-  so an `archived` row with no stored content is reachable, and keying on
-  `OLD.state = 'archived'` would abort its release forever. An artifact
-  Tightbeam never captured must never block a transition.
-
-  So the question asked here is the narrow one that is always answerable from
-  rows: IF content was stored for this artifact, the accounting must agree with
-  it. A row we never captured is not refused; it simply never claims to hold
-  content.
-
-  A stored content row is itself custody evidence, which covers the row that is
-  already `released`: its accounting cannot later be repointed away from the
-  bytes, and the bytes cannot be mutated or dropped.
+  Workspace cleanup records the archived path without capturing bytes. New
+  durable copies are pinned when recorded or promoted and are stored separately
+  in the content-addressed blob store.
   """
 
   alias Tightbeam.{ArtifactArchive, ArtifactBlobStore, ArtifactCapture, Artifacts, DB}
