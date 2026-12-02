@@ -57,6 +57,8 @@ defmodule Tightbeam.Harness do
   @callback id() :: atom()
   @callback wire_name() :: String.t()
   @callback credential_provider() :: atom()
+  @callback route_credential_providers(Tightbeam.Model.t() | nil) :: [atom()]
+  @callback historical_credential_provider(String.t() | nil) :: atom() | nil
   @callback credential_env_vars() :: [String.t()]
 
   @doc """
@@ -152,7 +154,9 @@ defmodule Tightbeam.Harness do
   @doc "Whether a running turn accepts model tuning without replacing its conversation."
   @callback running_model_tuning_supported?() :: boolean()
 
-  @optional_callbacks failure_evidence: 2,
+  @optional_callbacks route_credential_providers: 1,
+                      historical_credential_provider: 1,
+                      failure_evidence: 2,
                       reset_deadline: 2,
                       conversation_directory: 0,
                       preflight_launch: 3,
@@ -302,11 +306,43 @@ defmodule Tightbeam.Harness do
   defp configuration_providers(Tightbeam.Harness.Pi), do: [:opencode_go, :local_openai]
   defp configuration_providers(module), do: [module.credential_provider()]
 
+  @doc "Credential providers that may own a route on the registered adapter."
+  def credential_providers(module, model \\ nil) do
+    if Code.ensure_loaded?(module) and function_exported?(module, :route_credential_providers, 1),
+      do: module.route_credential_providers(model),
+      else: [module.credential_provider()]
+  end
+
+  @doc "Infer a credential owner from retained adapter and model evidence alone."
+  def historical_credential_provider(module, family) do
+    if function_exported?(module, :historical_credential_provider, 1) do
+      module.historical_credential_provider(family)
+    else
+      case credential_providers(module) do
+        [provider] -> provider
+        _ -> nil
+      end
+    end
+  end
+
   @doc "All known harness modules, including dormant entries used by onboarding."
   @spec known() :: [module()]
   def known do
     @production_registry ++ @dormant_registry ++ if(@fixture_harness?, do: [Fixture], else: [])
   end
+
+  @doc "Resolve a retained wire name, including adapters that are currently disabled."
+  def known_module(wire_name) when is_binary(wire_name) do
+    Enum.find(known(), &(&1.wire_name() == wire_name))
+  end
+
+  @doc "Resolve an enabled wire name."
+  @spec enabled_module(term()) :: module() | nil
+  def enabled_module(value) when is_binary(value) do
+    Enum.find(all(), &(&1.wire_name() == value))
+  end
+
+  def enabled_module(_value), do: nil
 
   @doc "Whether the registered harness accepts inline image attachments in turn prompts."
   @spec inline_attachments?(atom() | binary()) :: boolean()
