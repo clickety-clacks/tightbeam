@@ -2215,10 +2215,22 @@ defmodule Tightbeam.Wire.RouterTest do
       )
 
     response = Router.call(request, Router.init(ctx.opts))
-    expected = "[" <> Enum.map_join(Tightbeam.Harness.all(), ",", & &1.wire_projection()) <> "]"
-
     assert response.status == 200
-    assert response.resp_body == expected
+    assert response.resp_body == Tightbeam.Harness.cli_registry()
+
+    rows = JSON.decode!(response.resp_body)
+
+    assert Enum.map(rows, &Map.delete(&1, "providers")) ==
+             Enum.map(Tightbeam.Harness.all(), &JSON.decode!(&1.wire_projection()))
+
+    assert %{"providers" => providers} = Enum.find(rows, &(&1["wire_name"] == "pi"))
+
+    assert Enum.map(providers, &{&1["id"], &1["command"], &1["ceremony"]}) == [
+             {"local_openai", "local-openai", "named-openai-endpoint"},
+             {"opencode_go", "opencode-go", "opencode-go-key"}
+           ]
+
+    refute Enum.any?(providers, &Map.has_key?(&1, "setup"))
   end
 
   test "/version states which bytes the gateway is: version + build stamp", ctx do

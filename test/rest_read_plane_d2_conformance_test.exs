@@ -745,6 +745,28 @@ defmodule Tightbeam.RestReadPlaneD2ConformanceTest do
     assert Enum.count(attest_events, &match?({:serializer, "attests", _}, &1)) == 1
   end
 
+  test "HarnessProcesses lists and filters historical harness strings exactly", ctx do
+    assert :ok = HarnessProcess.ensure_schema(ctx.db)
+    insert_harness_process_rows(ctx)
+
+    for {id, harness} <- [{"launch-e", "Archive.Adapter+7"}, {"launch-f", "cursor"}] do
+      assert {:ok, _} =
+               DB.query(ctx.db, "UPDATE harness_processes SET harness=? WHERE launchId=?", [
+                 harness,
+                 id
+               ])
+
+      path = "/api/harness-processes?harness=" <> URI.encode_www_form(harness)
+      response = get(ctx, path, ctx.admin_token)
+      assert response.status == 200, response.resp_body
+
+      assert [%{"id" => ^id, "harness" => ^harness} = item] =
+               JSON.decode!(response.resp_body)["items"]
+
+      assert Enum.sort(Map.keys(item)) == Enum.sort(@harness_process_fields)
+    end
+  end
+
   test "HarnessProcesses collection follows the rev-5 launch-ledger contract", ctx do
     assert :ok = HarnessProcess.ensure_schema(ctx.db)
     insert_harness_process_rows(ctx)

@@ -3,6 +3,17 @@ defmodule Tightbeam.RowReactions.Store do
   alias Tightbeam.{DB, Rules}
   alias Tightbeam.DB.Txn
 
+  defmodule SourceIdentityConflict do
+    @moduledoc false
+    defexception [
+      :org,
+      :event_id,
+      :source_kind,
+      :source_id,
+      message: "reaction source identity conflict"
+    ]
+  end
+
   @ddl """
   CREATE TABLE row_reaction_events (
     org TEXT NOT NULL, eventId TEXT NOT NULL, version INTEGER NOT NULL CHECK(version=1),
@@ -88,12 +99,25 @@ defmodule Tightbeam.RowReactions.Store do
       nil ->
         put_event(txn, event, Map.delete(facts, Tightbeam.RowReactions.Plan.subtree_facts_key()))
 
-        for plan <- Rules.reaction_plans(event, Map.put(facts, "original", facts)),
+        for plan <- Rules.reaction_plans(txn, event, Map.put(facts, "original", facts)),
             plan.selected,
             do: insert(txn, plan, "pending", nil, event["at"])
 
       {stored, _facts} ->
-        unless stored == event, do: raise(ArgumentError, "reaction source identity conflict")
+        unless stored == event do
+          source = event["source"] || %{}
+
+          if event["kind"] == "assignment_start" and source["kind"] == "turn" and
+               is_integer(source["id"]) do
+            raise SourceIdentityConflict,
+              org: event["org"],
+              event_id: event["id"],
+              source_kind: source["kind"],
+              source_id: source["id"]
+          else
+            raise ArgumentError, "reaction source identity conflict"
+          end
+        end
     end
 
     actions(txn, event["org"], event["id"])
@@ -108,7 +132,7 @@ defmodule Tightbeam.RowReactions.Store do
 
   def reconcile(txn, event, original, current, at) do
     plans =
-      Rules.reaction_plans(event, Map.put(current, "original", original))
+      Rules.reaction_plans(txn, event, Map.put(current, "original", original))
       |> Map.new(&{id(&1.identity), &1})
 
     for action <- actions(txn, event["org"], event["id"]), action["status"] == "pending" do

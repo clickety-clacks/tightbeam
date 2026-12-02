@@ -1239,6 +1239,44 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             }
             Ok(request(identity, "operator-ask", vec![], params))
         }
+        Command::SavedRuleSet {
+            identity,
+            role,
+            file,
+        } => {
+            let toml =
+                fs::read_to_string(file).map_err(|error| format!("cannot read {file}: {error}"))?;
+            Ok(request(
+                identity,
+                "rule-set",
+                vec![],
+                vec![string_field("role", role), string_field("toml", &toml)],
+            ))
+        }
+        Command::SavedRuleWithdraw {
+            identity,
+            role,
+            name,
+        } => Ok(request(
+            identity,
+            "rule-withdraw",
+            vec![],
+            vec![string_field("role", role), string_field("name", name)],
+        )),
+        Command::SavedRuleShow {
+            identity,
+            role,
+            session,
+        } => {
+            let mut params = Vec::new();
+            if let Some(role) = role {
+                params.push(string_field("role", role));
+            }
+            if let Some(session) = session {
+                params.push(string_field("sessionKey", session));
+            }
+            Ok(request(identity, "rule-show", vec![], params))
+        }
         Command::OperatorRule {
             identity,
             request_id,
@@ -1512,6 +1550,44 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             }
             Ok(request(identity, "work-item-update", vec![], params))
         }
+        Command::WorkItemWait {
+            identity,
+            work_item_id,
+            assignment,
+            decision,
+            condition_kind,
+            condition_scope,
+            after_ms,
+            wait_reason,
+        } => {
+            let mut params = vec![
+                string_field("workItemId", work_item_id),
+                string_field("waitReason", wait_reason),
+            ];
+            if let Some(value) = after_ms {
+                params.push(format!("\"afterMs\":{value}"));
+            }
+            for (key, value) in [
+                ("assignmentId", assignment),
+                ("decisionRequestId", decision),
+                ("conditionKind", condition_kind),
+                ("conditionScope", condition_scope),
+            ] {
+                if let Some(value) = value {
+                    params.push(string_field(key, value));
+                }
+            }
+            Ok(request(identity, "work-item-wait", vec![], params))
+        }
+        Command::WorkItemWaitWithdraw {
+            identity,
+            work_item_id,
+        } => Ok(request(
+            identity,
+            "work-item-wait-withdraw",
+            vec![],
+            vec![string_field("workItemId", work_item_id)],
+        )),
         Command::WorkItemGet {
             identity,
             work_item_id,
@@ -1868,6 +1944,19 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             vec![],
             vec![string_field("cancelWakeId", wake_id)],
         )),
+        Command::ResumeClaim {
+            identity,
+            session_key,
+            turn_seq,
+        } => Ok(request(
+            identity,
+            "resume-claim",
+            vec![],
+            vec![
+                string_field("sessionKey", session_key),
+                format!("\"turnSeq\":{turn_seq}"),
+            ],
+        )),
         Command::SettleTurn {
             identity,
             session_key,
@@ -2171,7 +2260,10 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             setting,
             value,
         } => {
-            let encoded_value = if setting == "default-priority" {
+            let encoded_value = if matches!(
+                setting.as_str(),
+                "default-priority" | "holder-prod-hourly-cap" | "holder-prod-quiet-minutes"
+            ) {
                 format!("\"value\":{value}")
             } else {
                 string_field("value", value)
@@ -2186,6 +2278,20 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
                     encoded_value,
                 ],
             ))
+        }
+        Command::HolderProdReport {
+            identity,
+            since,
+            until,
+        } => {
+            let mut params = Vec::new();
+            if let Some(since) = since {
+                params.push(format!(r#""since":{since}"#));
+            }
+            if let Some(until) = until {
+                params.push(format!(r#""until":{until}"#));
+            }
+            Ok(request(identity, "holder-prod-report", vec![], params))
         }
         Command::HostEnvSet {
             identity,
@@ -4452,6 +4558,9 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::Answer { identity, .. }
         | Command::Return { identity, .. }
         | Command::OperatorAsk { identity, .. }
+        | Command::SavedRuleSet { identity, .. }
+        | Command::SavedRuleWithdraw { identity, .. }
+        | Command::SavedRuleShow { identity, .. }
         | Command::OperatorRule { identity, .. }
         | Command::OperatorWithdraw { identity, .. }
         | Command::DecisionRequests { identity, .. }
@@ -4467,6 +4576,8 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::WorkItemHandoff { identity, .. }
         | Command::WorkItemUpdate { identity, .. }
         | Command::WorkItemGet { identity, .. }
+        | Command::WorkItemWait { identity, .. }
+        | Command::WorkItemWaitWithdraw { identity, .. }
         | Command::WorkItemTrace { identity, .. }
         | Command::Attend { identity, .. }
         | Command::Breathing { identity, .. }
@@ -4488,6 +4599,7 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::AssignmentGet { identity, .. }
         | Command::Assignments { identity, .. }
         | Command::CancelWake { identity, .. }
+        | Command::ResumeClaim { identity, .. }
         | Command::SettleTurn { identity, .. }
         | Command::IdentityEdit { identity, .. }
         | Command::SubtreeGuidanceSet { identity, .. }
@@ -4502,6 +4614,7 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::IdentityApply { identity, .. }
         | Command::Onboard { identity, .. }
         | Command::AddUser { identity, .. }
+        | Command::HolderProdReport { identity, .. }
         | Command::ConfigGet { identity, .. }
         | Command::ConfigSet { identity, .. }
         | Command::HostEnvSet { identity, .. }
@@ -4609,6 +4722,44 @@ fn current_session_key_from(cwd: &Path) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn item_wait_commands_preserve_target_reason_and_fallback() {
+        assert_eq!(
+            body(&[
+                "work-item-wait",
+                "wi_1",
+                "--decision",
+                "dr_2",
+                "--wait-reason",
+                "Waiting for decision",
+                "--as-user",
+                "flynn"
+            ]),
+            r#"{"asUser":"flynn","verb":"work-item-wait","params":{"workItemId":"wi_1","waitReason":"Waiting for decision","decisionRequestId":"dr_2"}}"#
+        );
+        assert_eq!(
+            body(&[
+                "work-item-wait",
+                "wi_1",
+                "--when-fact",
+                "dependency-ready",
+                "--when-scope",
+                "release-1",
+                "--fallback-after",
+                "3h",
+                "--wait-reason",
+                "Waiting for review",
+                "--as-user",
+                "flynn"
+            ]),
+            r#"{"asUser":"flynn","verb":"work-item-wait","params":{"workItemId":"wi_1","waitReason":"Waiting for review","afterMs":10800000,"conditionKind":"dependency-ready","conditionScope":"release-1"}}"#
+        );
+        assert_eq!(
+            body(&["work-item-wait-withdraw", "wi_1", "--as-user", "flynn"]),
+            r#"{"asUser":"flynn","verb":"work-item-wait-withdraw","params":{"workItemId":"wi_1"}}"#
+        );
+    }
+
     #[test]
     fn parent_assignment_is_forwarded_for_both_opening_routes() {
         for args in [
@@ -5396,6 +5547,22 @@ mod tests {
     }
 
     #[test]
+    fn resume_claim_builds_an_exact_head_request() {
+        assert_eq!(
+            body(&[
+                "resume-claim",
+                "--session",
+                "held-session",
+                "--seq",
+                "42",
+                "--as-user",
+                "test-caller"
+            ]),
+            r#"{"asUser":"test-caller","verb":"resume-claim","params":{"sessionKey":"held-session","turnSeq":42}}"#
+        );
+    }
+
+    #[test]
     fn builds_exact_launch_settlement_request() {
         assert_eq!(
             body(&[
@@ -5408,6 +5575,18 @@ mod tests {
                 "flynn"
             ]),
             r#"{"asUser":"flynn","verb":"harness-process-settle","params":{"launchId":"launch-one","adapterKey":"claude:shared@worker"}}"#
+        );
+    }
+
+    #[test]
+    fn holder_prod_report_dispatches_a_read_with_exact_window() {
+        let command = parse(&["holder-prod-report", "--since", "1000", "--until", "2000"]);
+        let request = build_request(&command).unwrap();
+        let body: Value = serde_json::from_str(&request.body_json).unwrap();
+        assert_eq!(body["verb"], "holder-prod-report");
+        assert_eq!(
+            body["params"],
+            serde_json::json!({"since": 1000, "until": 2000})
         );
     }
 
@@ -7825,6 +8004,8 @@ mod tests {
                     .push((endpoint.base.clone(), deadline));
                 Ok(Some(crate::harnesses::HarnessCatalog {
                     harnesses: vec![crate::harnesses::HarnessProjection {
+                        satellite: true,
+                        providers: None,
                         wire_name: "codex".to_owned(),
                         install_package: "codex-acp".to_owned(),
                         cli_binary: "true".to_owned(),
@@ -7924,6 +8105,8 @@ mod tests {
             |_, _| {
                 Ok(Some(crate::harnesses::HarnessCatalog {
                     harnesses: vec![crate::harnesses::HarnessProjection {
+                        satellite: true,
+                        providers: None,
                         wire_name: "codex".to_owned(),
                         install_package: "codex-acp".to_owned(),
                         cli_binary: "true".to_owned(),

@@ -57,6 +57,23 @@ defmodule Tightbeam.PlacementTest do
              Credentials.account_target(config, %{account | "host" => "absent"})
   end
 
+  test "a published shared Claude home is projected using flag-off metadata", %{
+    base_dir: base_dir,
+    db: db
+  } do
+    host = Placement.local_host_name()
+    config = %{base_dir: base_dir, db: db, provider_accounts_enabled: false}
+    canonical = Homes.home_path(base_dir, host, :claude)
+    home = Homes.claude_epoch_home(canonical, "fixture")
+    metadata = Path.join([canonical, ".tightbeam", "credential.json"])
+    File.mkdir_p!(Path.dirname(metadata))
+
+    assert Placement.deliver_home(config, {:claude, "shared", host}) == canonical
+    File.write!(metadata, JSON.encode!(%{"nativeHome" => %{"epoch" => "fixture", "path" => home}}))
+    assert Placement.deliver_home(config, {:claude, "shared", host}) == home
+    assert File.read_link!(Path.join(home, "projects")) == Path.join(canonical, "projects")
+  end
+
   test "harness binary probe resolves versions and classifies missing and failed executables", %{
     base_dir: base_dir
   } do

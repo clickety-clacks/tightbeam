@@ -64,7 +64,7 @@ class ExactHeadCI(unittest.TestCase):
     def setUpClass(cls):
         cls.text = WORKFLOW.read_text()
         cls.jobs = dict(re.findall(
-            r'^  (test|release):\n(.*?)(?=^  [\w-]+:\n|\Z)',
+            r'^  (test|release|pr-mac-scope|pr-mac-smoke):\n(.*?)(?=^  [\w-]+:\n|\Z)',
             cls.text, re.M | re.S))
 
     def test_expression_string_comparisons_follow_actions_case_semantics(self):
@@ -192,8 +192,9 @@ class ExactHeadCI(unittest.TestCase):
         self.assertEqual(evaluate(source, context), 'c' * 40)
         test_job = self.jobs['test']
         self.assertIn('    name: ${{ matrix.name }}', test_job)
-        self.assertEqual(re.findall(r'(?m)^            name: (\S+)$', test_job),
-                         ['linux', 'macos'])
+        selection = re.search(r'(?m)^        name: \$\{\{ (.*) \}\}$', test_job).group(1)
+        self.assertEqual(evaluate(selection, context), ['linux', 'macos'])
+        self.assertEqual(evaluate(selection, {'github.event_name': 'pull_request'}), ['linux'])
         condition = re.search(r'(?m)^    if: (.*)$', test_job).group(1)
         for event in ('merge_group', 'pull_request', 'push'):
             for mode in ('', 'off', 'on'):
@@ -247,9 +248,8 @@ class ExactHeadCI(unittest.TestCase):
         self.assertNotIn('on:\n  push:', publish)
 
 
-    def test_full_suites_run_on_every_event(self):
-        # The suites are the gate on pull requests too: no event switch may
-        # turn the test job back into a compile-only check.
+    def test_full_linux_and_non_pr_mac_suites_cannot_be_skipped_by_path(self):
+        # Path classification only controls PR macOS smoke.
         self.assertNotIn('FULL_SUITE', self.text)
         job = self.jobs['test']
         steps = job.split('\n      - ')
@@ -269,8 +269,8 @@ class ExactHeadCI(unittest.TestCase):
         # comparison follows Actions' case-insensitive string equality.
         job = self.jobs['test']
         routing = re.search(r'(?m)^    runs-on: \$\{\{ (.*) \}\}$', job).group(1)
-        self.assertEqual(re.findall(r'(?m)^          - os: (\S+)$', job),
-                         ['ubuntu-24.04', 'macos-latest'])
+        self.assertIn('runs-on: macos-latest', self.jobs['pr-mac-smoke'])
+        self.assertIn('runs-on: ubuntu-24.04', self.jobs['pr-mac-scope'])
         refs = ('refs/heads/main', 'refs/heads/Main', 'refs/heads/MAIN',
                 'refs/heads/main-fix', 'refs/heads/0.1.16',
                 'refs/tags/v0.1.16', 'refs/pull/12/merge',
@@ -292,6 +292,80 @@ class ExactHeadCI(unittest.TestCase):
                                 'github.event_name': event, 'github.ref': ref,
                                 'github.event.pull_request.head.repo.fork': fork,
                             }), expected)
+
+    def test_pr_mac_smoke_keeps_exact_identity_and_unknown_scope_runs(self):
+        smoke = self.jobs['pr-mac-smoke']
+        name = re.search(r'(?m)^    name: \$\{\{ (.*) \}\}$', smoke).group(1)
+        self.assertEqual(evaluate(name, {'github.event_name': 'pull_request'}), 'macos')
+        self.assertNotEqual(evaluate(name, {'github.event_name': 'merge_group'}), 'macos')
+        condition = re.search(r'(?m)^    if: \$\{\{ !cancelled\(\) && (.*) \}\}$',
+                              smoke).group(1)
+        for event in ('pull_request', 'merge_group', 'push', 'workflow_dispatch'):
+            for result in ('success', 'failure', 'skipped'):
+                for scope in ('', 'smoke', 'inert'):
+                    expected = event == 'pull_request' and (result != 'success' or scope != 'inert')
+                    self.assertEqual(evaluate(condition, {
+                        'github.event_name': event, 'needs.pr-mac-scope.result': result,
+                        'needs.pr-mac-scope.outputs.scope': scope}), expected)
+        self.assertIn('ref: ${{ env.CI_SOURCE_SHA }}', smoke)
+        self.assertIn('test "$(git rev-parse HEAD)" = "$CI_SOURCE_SHA"', smoke)
+        self.assertIn('Darwin arm64', smoke)
+        self.assertIn('scripts/verify_mix.sh test/application_test.exs test/containment_test.exs', smoke)
+        self.assertIn('--test doctor_exit --test harness_group_authority', smoke)
+
+    def test_scope_uses_base_classifier_and_requires_matching_bytes(self):
+        scope_job = self.jobs['pr-mac-scope']
+        self.assertIn("if: steps.scope-checkout.outcome == 'success'", scope_job)
+        trusted = 'git show "$PR_BASE_SHA:scripts/ci_pr_mac_scope.py" > "$classifier"'
+        compare = 'cmp -s "$classifier" scripts/ci_pr_mac_scope.py'
+        execute = 'python3 -I "$classifier" "$PR_BASE_SHA" "$CI_SOURCE_SHA"'
+        self.assertLess(scope_job.index(trusted), scope_job.index(compare))
+        self.assertLess(scope_job.index(compare), scope_job.index(execute))
+        self.assertNotIn('python3 scripts/ci_pr_mac_scope.py', scope_job)
+
+    def test_pr_mac_scope_requires_known_complete_diff(self):
+        classifier = WORKFLOW.parents[2] / 'scripts' / 'ci_pr_mac_scope.py'
+        with tempfile.TemporaryDirectory() as directory:
+            def git(*args):
+                return subprocess.check_output(['git', *args], cwd=directory,
+                                               stderr=subprocess.DEVNULL).decode().strip()
+
+            git('init', '-q')
+            git('config', 'user.name', 'Test')
+            git('config', 'user.email', 'test@example.invalid')
+            root = Path(directory)
+            docs = root / 'docs'
+            docs.mkdir()
+            inert = docs / 'PATTERNS.md'
+            inert.write_text('base')
+            git('add', '.')
+            git('commit', '-qm', 'base')
+            base = git('rev-parse', 'HEAD')
+
+            def scope(base_sha=base, head_sha=None):
+                return subprocess.check_output(
+                    ['python3', str(classifier), base_sha, head_sha or git('rev-parse', 'HEAD')],
+                    cwd=directory, stderr=subprocess.DEVNULL).decode().strip()
+
+            self.assertEqual(scope(), 'smoke')
+            inert.write_text('notes only')
+            git('commit', '-qam', 'inert edit')
+            self.assertEqual(scope(), 'inert')
+            self.assertEqual(scope('0' * 40), 'smoke')
+            self.assertEqual(scope(head_sha=base), 'smoke')
+
+            for path in ('cli/Cargo.lock', '.github/workflows/ci.yml', 'priv/guidance/manual.md'):
+                file = root / path
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text('changed')
+                git('add', path)
+                git('commit', '-qm', path)
+                self.assertEqual(scope(), 'smoke')
+                git('reset', '--hard', 'HEAD^')
+
+            git('mv', 'docs/PATTERNS.md', 'docs/new-runtime-input.md')
+            git('commit', '-qm', 'rename out of inert scope')
+            self.assertEqual(scope(), 'smoke')
 
     def test_self_hosted_mac_checks_disk_before_the_suite(self):
         job = self.jobs['test']

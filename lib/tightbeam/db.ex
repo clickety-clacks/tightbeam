@@ -50,6 +50,16 @@ defmodule Tightbeam.DB do
   @typedoc "One result row, positional (SELECT column order)."
   @type row :: [term()]
 
+  defmodule NotStarted do
+    @moduledoc false
+    defstruct [:reason]
+  end
+
+  defmodule RolledBack do
+    @moduledoc false
+    defstruct [:reason, :phase]
+  end
+
   defmodule Error do
     @moduledoc "SQLite failure surfaced as an exception (exqlite returns tuples; we raise)."
     defexception [:message]
@@ -818,8 +828,8 @@ defmodule Tightbeam.DB do
   ## Server
 
   @doc false
-  def prepare_schema(server),
-    do: observed_call(server, :prepare_schema, "schema.ensure", call_timeout())
+  def prepare_schema(server, tour_birth? \\ false),
+    do: observed_call(server, {:prepare_schema, tour_birth?}, "schema.ensure", call_timeout())
 
   @doc false
   def finish_schema(server),
@@ -1093,7 +1103,11 @@ defmodule Tightbeam.DB do
     error -> {:reply, {:error, error}, state}
   end
 
-  def handle_call(:prepare_schema, _from, %{conn: conn, admission: admission} = state) do
+  def handle_call(
+        {:prepare_schema, tour_birth?},
+        _from,
+        %{conn: conn, admission: admission} = state
+      ) do
     execute_sql!(conn, "BEGIN IMMEDIATE")
 
     try do
@@ -1107,6 +1121,14 @@ defmodule Tightbeam.DB do
         :ok = Tightbeam.Schema.qualify_guard_stamp!(admission.decision, rows)
       end
 
+      fresh_tour? =
+        tour_birth? and match?(%{stamp: :fresh}, admission) and
+          run_query(
+            conn,
+            "SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' LIMIT 1",
+            []
+          ) == []
+
       :ok =
         execute_sql!(conn, """
         CREATE TABLE IF NOT EXISTS schema_stamp (
@@ -1114,6 +1136,10 @@ defmodule Tightbeam.DB do
           stampedAt INTEGER NOT NULL
         );
         """)
+
+      if fresh_tour? do
+        :ok = Tightbeam.Schema.record_fresh_tour_birth_in_txn(%Txn{conn: conn})
+      end
 
       execute_sql!(conn, "COMMIT")
       {:reply, :ok, state}
@@ -1253,7 +1279,9 @@ defmodule Tightbeam.DB do
               transitions = take_row_commits(txn)
               Tightbeam.Recognition.record(txn, after_commit, result, transitions, opts)
             end,
-            fenced_archetypes(state)
+            fenced_archetypes(state),
+            nil,
+            Keyword.get(opts, :rollback_receipt, false)
           )
 
         {:reply, reply, state}
@@ -1351,7 +1379,7 @@ defmodule Tightbeam.DB do
   # casts; later recognition failure cannot undo the first committed phase.
   # Runtime calls inherit their caller's absolute deadline. Explicit deadlines
   # can shorten it; migration callbacks retain an unbounded transaction handle.
-  defp commit_phase(conn, fun, fenced_archetypes, deadline \\ nil) do
+  defp commit_phase(conn, fun, fenced_archetypes, deadline \\ nil, rollback_receipt \\ false) do
     deadline =
       case {deadline, Process.get(@deadline_key, :infinity)} do
         {nil, inherited} -> inherited
@@ -1418,7 +1446,14 @@ defmodule Tightbeam.DB do
 
             case execute_sql(conn, "ROLLBACK") do
               :ok ->
-                {:rolled_back, caller_error(error, failed_phase, origin_stacktrace)}
+                reason = caller_error(error, failed_phase, origin_stacktrace)
+
+                reason =
+                  if rollback_receipt,
+                    do: %RolledBack{reason: reason, phase: failed_phase},
+                    else: reason
+
+                {:rolled_back, reason}
 
               other ->
                 DBObservation.cleanup_failure(other)
@@ -1431,7 +1466,15 @@ defmodule Tightbeam.DB do
         end
       rescue
         error ->
-          {:rolled_back, caller_error(error, Process.get(@commit_phase_key), __STACKTRACE__)}
+          phase = Process.get(@commit_phase_key)
+          reason = caller_error(error, phase, __STACKTRACE__)
+
+          reason =
+            if rollback_receipt and phase in [:before_begin, :begin],
+              do: %NotStarted{reason: reason},
+              else: reason
+
+          {:rolled_back, reason}
       after
         Process.delete(key)
         restore_commit_phase(previous_phase)

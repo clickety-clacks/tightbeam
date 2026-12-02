@@ -410,6 +410,13 @@ defmodule Tightbeam.Schema do
   @agent_reparent_shape "delivery-owner-reparent-v1-019"
   @artifact_origin_shape "artifact-origin-v1-019"
   @fresh_owner_link_origin_table "schema_bootstrap_origin"
+  @fresh_owner_link_origin_ddl """
+  CREATE TABLE IF NOT EXISTS #{@fresh_owner_link_origin_table} (
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    origin TEXT NOT NULL CHECK(origin='fresh'),
+    createdAt INTEGER NOT NULL
+  );
+  """
   @work_item_owner_link_shape "work-item-delivery-owner-v1-019"
   @session_custody_shape "session-custody-v1-0116"
   @assignment_source_replacement_shape "assignment-source-replacement-v1-019"
@@ -475,12 +482,6 @@ defmodule Tightbeam.Schema do
   @terminal_decision_liveness_shape "terminal-operator-decision-parity-liveness-v1-019"
   @operator_decision_shape "operator-decision-requests-v1"
   @model_identity_shape "model-identity-v1"
-  @pi_provider_values "'anthropic','openai','opencode_go','local_openai'" <>
-                        if(Application.compile_env(:tightbeam, :fixture_harness, false),
-                          do: ",'fixture_provider'",
-                          else: ""
-                        )
-
   @sessions_indexes_ddl """
   CREATE INDEX sessions_owner ON sessions (ownerUserId, state);
   CREATE UNIQUE INDEX sessions_cli_token ON sessions(cliToken);
@@ -493,17 +494,6 @@ defmodule Tightbeam.Schema do
                             "thinkingLevel,modelContext,host,clearedThroughSeq,state,createdAt,updatedAt," <>
                             "mechanicalStatus"
   @cursor_marker_columns "id,kind,principal,subagentRef,sourceEventRef,harness,at,assignmentId"
-  @cursor_provider_values "'anthropic','openai','cursor','opencode_go','local_openai'" <>
-                            if(
-                              Application.compile_env(
-                                :tightbeam,
-                                :fixture_harness,
-                                false
-                              ),
-                              do: ",'fixture_provider'",
-                              else: ""
-                            )
-
   # Exact target for the one stamped predecessor. Legacy wakes acquire no
   # classification or batching state: every old row copies with NULL class
   # provenance and false digest/summon flags.
@@ -1953,6 +1943,13 @@ defmodule Tightbeam.Schema do
     # DDL, later migrations and final marker publication. Runtime handles and
     # SQLite busy_timeout are unaffected.
     db = DB.migration_context(db)
+    provider_accounts_enabled = Tightbeam.ProviderAccounts.enabled?()
+
+    unless provider_accounts_enabled do
+      :ok = Tightbeam.AccountWriter.assert_opt_out_safe!(db)
+      :ok = Tightbeam.ProviderAccounts.assert_home_opt_out_safe!(db)
+    end
+
     :ok = ensure_stamp_table(db)
     :ok = ensure_fresh_owner_link_origin(db)
     :ok = check_shape(db)
@@ -2073,6 +2070,7 @@ defmodule Tightbeam.Schema do
     :ok = Tightbeam.NoticeBatcher.ensure_schema(db)
     :ok = ensure_notice_batch_chat_message_format(db)
     :ok = Tightbeam.RowReactions.Store.ensure_schema(db)
+    :ok = Tightbeam.SavedRules.ensure_schema(db)
     # FYI lines are additive current-build storage beside accepted records.
     :ok = Tightbeam.RecordFyis.ensure_schema(db)
     # Model-scoped rate-limit records are additive storage beside harness health.
@@ -2089,12 +2087,14 @@ defmodule Tightbeam.Schema do
     # Build these additive access paths only after the existing migrations and
     # qualifications succeed, but before publishing a successful boot marker.
     :ok = Tightbeam.ConditionFacts.ensure_filing_index(db)
+    :ok = Tightbeam.ConditionFacts.ensure_landing_indexes(db)
     :ok = ensure_lifecycle_runtime_indexes(db)
     :ok = ensure_idle_cleanup_runtime_indexes(db)
     :ok = ensure_rest_collection_indexes(db)
     :ok = ensure_decision_request_collection_indexes(db)
     :ok = ensure_rest_wake_collection_indexes(db)
     :ok = ensure_denied_principal_index(db)
+    :ok = ensure_claim_resume_receipt_index(db)
 
     # Batch-aware supervision guards reference notice_batches, so install them
     # only after all predecessor migrations and refusal checks have completed
@@ -2150,10 +2150,12 @@ defmodule Tightbeam.Schema do
     :ok = Tightbeam.Retirements.ensure_schema(db)
     :ok = upgrade_retirement_cancellation(db)
     :ok = upgrade_session_custody_v1(db)
+    :ok = ensure_wait_links_indexes(db)
     :ok = upgrade_attest_lifecycle_actor(db)
     :ok = upgrade_holder_role_v1(db)
     :ok = Tightbeam.Projection.ensure_submitter_column(db)
     :ok = Tightbeam.Org.ensure_running_model_columns(db)
+    :ok = Tightbeam.Schema.RouteIdentifiers.upgrade(db)
     :ok = Tightbeam.RecordEvents.ensure_schema(db)
     :ok = Tightbeam.HolderProd.ensure_schema(db)
     # This table rebuild follows all predecessor migrations so a refusal above
@@ -2161,9 +2163,15 @@ defmodule Tightbeam.Schema do
     :ok = upgrade_compactor_model_rate_limit_source(db)
     :ok = Tightbeam.Escalation.ensure_coordinator_operator_schema(db)
     :ok = Tightbeam.CoordinatorHoldDecisions.ensure_schema(db)
+    :ok = Tightbeam.HarnessProcess.ensure_fence_owners_schema(db)
+    :ok = Tightbeam.RateLimitReset.ensure_schema(db)
+    :ok = Tightbeam.Wakes.ensure_terminal_retry_schema(db)
 
-    if Tightbeam.ProviderAccounts.enabled?(),
-      do: :ok = Tightbeam.ProviderAccounts.ensure_schema(db)
+    if provider_accounts_enabled do
+      :ok = Tightbeam.ProviderAccounts.ensure_schema(db)
+      :ok = Tightbeam.AccountWriter.ensure_schema(db)
+      :ok = Tightbeam.ProviderAccounts.ensure_home_schema(db)
+    end
 
     case DB.finish_schema(db) do
       :ok -> :ok
@@ -3659,6 +3667,24 @@ defmodule Tightbeam.Schema do
     end
   end
 
+  # Build the exact receipt access path in migration context before runtime.
+  defp ensure_claim_resume_receipt_index(db) do
+    case DB.migration_transaction(db, :claim_resume_receipt_index, [], [], fn txn ->
+           Txn.exec(txn, """
+           CREATE INDEX IF NOT EXISTS events_resume_claim_turn
+           ON events(sessionKey, json_extract(payload,'$.turnSeq'), id)
+           WHERE verb='resume-claim-committed'
+           """)
+         end) do
+      {:ok, :ok} ->
+        :ok
+
+      {:error, error} ->
+        raise ShapeError,
+          message: "claim recovery receipt index migration failed: #{Exception.message(error)}"
+    end
+  end
+
   # Additive access paths, built before runtime consumers start. A copied
   # predecessor can contain tens of millions of lifecycle rows; index creation
   # belongs to the unbounded migration context, never an ordinary DB call.
@@ -3876,7 +3902,9 @@ defmodule Tightbeam.Schema do
     indexes = [
       {"wakes_rest_created_order",
        "CREATE INDEX IF NOT EXISTS wakes_rest_created_order " <>
-         "ON wakes(createdAt, wakeId)"}
+         "ON wakes(createdAt, wakeId)"},
+      {"wakes_wait_links_item",
+       "CREATE INDEX IF NOT EXISTS wakes_wait_links_item ON wakes(work_item_id,createdAt,wakeId)"}
     ]
 
     case DB.migration_transaction(db, :rest_wake_collection_indexes, [], [], fn txn ->
@@ -3889,6 +3917,37 @@ defmodule Tightbeam.Schema do
       {:error, error} ->
         raise ShapeError,
           message: "REST wake collection index migration failed: #{Exception.message(error)}"
+    end
+  end
+
+  defp ensure_wait_links_indexes(db) do
+    indexes = [
+      {"wakes_wait_pending_item",
+       "CREATE INDEX IF NOT EXISTS wakes_wait_pending_item ON wakes(work_item_id,createdAt,wakeId) WHERE state='pending'"},
+      {"wakes_wait_pending_assignment",
+       "CREATE INDEX IF NOT EXISTS wakes_wait_pending_assignment ON wakes(assignmentId,createdAt,wakeId) WHERE state='pending'"},
+      {"wakes_wait_pending_session",
+       "CREATE INDEX IF NOT EXISTS wakes_wait_pending_session ON wakes(sessionKey,createdAt,wakeId) WHERE state='pending'"},
+      {"cannot_proceed_wait_assignment",
+       "CREATE INDEX IF NOT EXISTS cannot_proceed_wait_assignment ON assignment_cannot_proceed(assignmentId,createdAt,id)"},
+      {"decision_requests_wait_item",
+       "CREATE INDEX IF NOT EXISTS decision_requests_wait_item ON decision_requests(CASE WHEN json_valid(context) THEN json_extract(context,'$.workItemId') END)"},
+      {"decision_requests_wait_raiser",
+       "CREATE INDEX IF NOT EXISTS decision_requests_wait_raiser ON decision_requests(COALESCE(currentRaiserSessionKey,raiserSessionKey),raisedAt,id)"},
+      {"turns_wait_item", "CREATE INDEX IF NOT EXISTS turns_wait_item ON turns(jobRef,status)"},
+      {"turns_wait_assignment",
+       "CREATE INDEX IF NOT EXISTS turns_wait_assignment ON turns(assignmentId,status)"}
+    ]
+
+    case DB.migration_transaction(db, :wait_links_indexes, [], [], fn txn ->
+           Enum.each(indexes, fn {_name, sql} -> :ok = Txn.exec(txn, sql) end)
+           :ok
+         end) do
+      {:ok, :ok} ->
+        :ok
+
+      {:error, error} ->
+        raise ShapeError, message: "Wait link index migration failed: #{Exception.message(error)}"
     end
   end
 
@@ -6361,6 +6420,38 @@ defmodule Tightbeam.Schema do
     end
   end
 
+  @doc false
+  def prepare_tour_birth(db, base_dir) do
+    if File.lstat(Path.join(base_dir, "identity")) == {:error, :enoent} do
+      case DB.prepare_schema(DB.migration_context(db), true) do
+        :ok -> :ok
+        {:error, error} -> raise error
+      end
+    end
+
+    :ok
+  end
+
+  @doc false
+  def record_fresh_tour_birth_in_txn(%Txn{} = txn) do
+    at = System.system_time(:millisecond)
+    Txn.exec(txn, @fresh_owner_link_origin_ddl)
+
+    Txn.q(
+      txn,
+      "INSERT INTO #{@fresh_owner_link_origin_table}(id,origin,createdAt) VALUES(1,'fresh',?1)",
+      [at]
+    )
+
+    Txn.q(txn, "INSERT INTO schema_stamp(shape,stampedAt) VALUES(?1,?2)", [
+      @pre_liveness_shape,
+      at
+    ])
+
+    Txn.exec(txn, Tightbeam.Org.settings_ddl())
+    Tightbeam.FirstRunTour.mark_fresh_in_txn(txn)
+  end
+
   defp ensure_fresh_owner_link_origin(db) do
     case DB.query(db, "SELECT shape FROM schema_stamp") do
       {:ok, []} ->
@@ -6369,14 +6460,7 @@ defmodule Tightbeam.Schema do
                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('schema_stamp', '#{@fresh_owner_link_origin_table}') LIMIT 1"
              ) do
           {:ok, []} ->
-            :ok =
-              DB.execute(db, """
-              CREATE TABLE IF NOT EXISTS #{@fresh_owner_link_origin_table} (
-                id INTEGER PRIMARY KEY CHECK(id=1),
-                origin TEXT NOT NULL CHECK(origin='fresh'),
-                createdAt INTEGER NOT NULL
-              );
-              """)
+            :ok = DB.execute(db, @fresh_owner_link_origin_ddl)
 
             {:ok, []} =
               DB.query(
@@ -8724,8 +8808,6 @@ defmodule Tightbeam.Schema do
   end
 
   defp pi_sessions_ddl do
-    harnesses = Enum.map_join(Tightbeam.Harness.all(), ",", &"'#{&1.wire_name()}'")
-
     """
     CREATE TABLE sessions_new (
       sessionKey    TEXT PRIMARY KEY,
@@ -8745,8 +8827,8 @@ defmodule Tightbeam.Schema do
       identityRenderContract TEXT,
       identityGuidanceDigest TEXT,
       cliToken      TEXT,
-      harness       TEXT NOT NULL CHECK (harness IN (#{harnesses})),
-      provider      TEXT NOT NULL CHECK (provider IN (#{@pi_provider_values})),
+      harness       TEXT NOT NULL CHECK (typeof(harness) = 'text' AND trim(harness, char(9,10,11,12,13,32)) <> ''),
+      provider      TEXT NOT NULL CHECK (typeof(provider) = 'text' AND trim(provider, char(9,10,11,12,13,32)) <> ''),
       model         TEXT NOT NULL,
       thinkingLevel TEXT,
       modelContext  TEXT,
@@ -9570,8 +9652,6 @@ defmodule Tightbeam.Schema do
     previous_fk_violations =
       Tightbeam.Schema.migration_foreign_keys_in_txn(txn, ~w(sessions))
 
-    harnesses = Enum.map_join(Tightbeam.Harness.known(), ",", &"'#{&1.wire_name()}'")
-
     session_ddl = """
     CREATE TABLE sessions_cursor_provider_v1_020 (
       sessionKey TEXT PRIMARY KEY, displayName TEXT NOT NULL,
@@ -9581,8 +9661,8 @@ defmodule Tightbeam.Schema do
       spawnedBy TEXT, handle TEXT UNIQUE, archetype TEXT NOT NULL, overrides TEXT,
       identityName TEXT, identityRevision TEXT, identityRenderContract TEXT,
       identityGuidanceDigest TEXT, cliToken TEXT,
-      harness TEXT NOT NULL CHECK (harness IN (#{harnesses})),
-      provider TEXT NOT NULL CHECK (provider IN (#{@cursor_provider_values})),
+      harness TEXT NOT NULL CHECK (typeof(harness) = 'text' AND trim(harness, char(9,10,11,12,13,32)) <> ''),
+      provider TEXT NOT NULL CHECK (typeof(provider) = 'text' AND trim(provider, char(9,10,11,12,13,32)) <> ''),
       model TEXT NOT NULL, thinkingLevel TEXT, modelContext TEXT,
       host TEXT NOT NULL DEFAULT 'local', clearedThroughSeq INTEGER NOT NULL DEFAULT 0,
       state TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active','retired')),
@@ -9598,7 +9678,7 @@ defmodule Tightbeam.Schema do
       kind TEXT NOT NULL CHECK (kind IN ('subagent_start','subagent_stop')),
       principal TEXT NOT NULL REFERENCES sessions(sessionKey),
       subagentRef TEXT NOT NULL, sourceEventRef TEXT NOT NULL,
-      harness TEXT NOT NULL CHECK (harness IN (#{harnesses})),
+      harness TEXT NOT NULL CHECK (typeof(harness) = 'text' AND trim(harness, char(9,10,11,12,13,32)) <> ''),
       at INTEGER NOT NULL, assignmentId TEXT, UNIQUE (kind, sourceEventRef)
     )
     """

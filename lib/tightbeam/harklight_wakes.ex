@@ -5033,7 +5033,7 @@ defmodule Tightbeam.HarklightWakes do
           instruction
       end
 
-    line <>
+    Tightbeam.HarklightMessageView.delivered_line(line) <>
       "\n\n" <>
       instruction <>
       Tightbeam.HarklightBriefings.chat_prompt_context_in_txn(txn, handle, sender, message)
