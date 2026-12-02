@@ -125,8 +125,8 @@ defmodule Tightbeam.Recognition do
   # the table rebuilt; the waits table and its cascade are untouched. The only
   # accepted predecessor on disk is the exact format-1 text above. An in-memory
   # owner, which creates the current definition with its connection, may also
-  # be unmarked with the current definition or, after a fixture replaced its
-  # bootstrap tables, with none. The rewrite and its
+  # be unmarked with the current definition, or have neither table after a
+  # fixture replaced its bootstrap tables; then both are created. The rewrite and its
   # marker commit together or not at all.
   defp upgrade_data_format(db, in_memory?) do
     format_1 = String.trim_trailing(@ddl)
@@ -154,11 +154,25 @@ defmodule Tightbeam.Recognition do
                    [[^current]] when in_memory? ->
                      :ok
 
-                   # Like the two steps above, an in-memory owner trusts its
-                   # connection bootstrap: a test that replaced the bootstrap
-                   # tables with a historical fixture has nothing to migrate.
+                   # An in-memory owner whose bootstrap tables were replaced by
+                   # a historical fixture without them gets the tables its
+                   # connection would have created, so follow-up work can be
+                   # written and settled.
                    [] when in_memory? ->
-                     :ok
+                     case Txn.q(
+                            txn,
+                            "SELECT name FROM sqlite_master WHERE name='pending_recognition_waits'"
+                          ) do
+                       [] ->
+                         Txn.exec(txn, @data_ddl)
+                         Txn.exec(txn, @wait_ddl)
+                         Txn.exec(txn, @wait_index)
+
+                       rows ->
+                         raise Tightbeam.Schema.ShapeError,
+                           message:
+                             "incompatible pending_recognition predecessor: waits without table #{inspect(rows)}"
+                     end
 
                    [[^format_1]] ->
                      [[version]] = Txn.q(txn, "PRAGMA schema_version")

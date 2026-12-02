@@ -281,7 +281,7 @@ defmodule Tightbeam.RecognitionDataFormatTest do
       assert {:ok, []} = DB.query(second, "SELECT id FROM pending_recognition")
     end
 
-    test "an in-memory owner whose bootstrap tables a fixture removed is marked, not refused" do
+    test "an in-memory owner whose bootstrap tables a fixture removed gets usable tables" do
       db =
         start_supervised!(
           Supervisor.child_spec({DB, path: ":memory:", name: :data_format_absent}, id: :absent)
@@ -291,6 +291,43 @@ defmodule Tightbeam.RecognitionDataFormatTest do
       :ok = DB.execute(db, "DROP TABLE pending_recognition")
       :ok = Tightbeam.Schema.ensure_all(db)
       assert marker_count(db) == 1
+      assert definition(db) =~ "CHECK(version IN (1,2))"
+
+      # Owed work is written and settled, and parking can record a wait.
+      :ok = DB.execute(db, Script.schema())
+      assert {:ok, %{mark: "ok"}} = DB.transaction_then(db, fn _ -> %{mark: "ok"} end, Script)
+      {:ok, _} = DB.query(db, "UPDATE recognition_script SET outcome='await'")
+
+      assert {:ok, %{mark: "parked"}} =
+               DB.transaction_then(db, fn _ -> %{mark: "parked"} end, Script)
+
+      assert {:ok, [["ok"], ["parked"]]} =
+               DB.query(db, "SELECT mark FROM recognized_marks ORDER BY mark")
+
+      assert {:ok, [[2]]} = DB.query(db, "SELECT version FROM pending_recognition")
+
+      assert {:ok, [["test-fact", "parked"]]} =
+               DB.query(db, "SELECT kind,scope FROM pending_recognition_waits")
+
+      # A closure-format write also works on the recreated table.
+      assert {:ok, :closure} = DB.transaction_then(db, fn _ -> :closure end, fn _txn, r -> r end)
+      assert {:ok, [["ok"]]} = DB.query(db, "PRAGMA integrity_check")
+    end
+
+    test "an in-memory waits table without its parent table is refused" do
+      db =
+        start_supervised!(
+          Supervisor.child_spec({DB, path: ":memory:", name: :data_format_orphan}, id: :orphan)
+        )
+
+      :ok = DB.execute(db, "PRAGMA foreign_keys=OFF")
+      :ok = DB.execute(db, "DROP TABLE pending_recognition")
+
+      assert_raise Tightbeam.Schema.ShapeError, ~r/waits without table/, fn ->
+        Tightbeam.Schema.ensure_all(db)
+      end
+
+      assert marker_count(db) == 0
     end
 
     test "an unmarked current definition on disk is refused and gains no marker" do
