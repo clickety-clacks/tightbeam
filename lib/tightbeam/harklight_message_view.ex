@@ -32,9 +32,9 @@ defmodule Tightbeam.HarklightMessageView do
     end
   end
 
-  defp message(%{"message_type" => "fyi", "progress" => %{}} = message) do
+  def message(%{"message_type" => "fyi", "progress" => %{}} = message) do
     %{message | "message_type" => "progress"}
   end
 
-  defp message(message), do: message
+  def message(message), do: message
 end

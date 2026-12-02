@@ -1127,14 +1127,14 @@ defmodule Tightbeam.HarklightWakesTest do
     refute_received {:receipt, _}
   end
 
-  test "Progress with Chat settles as Progress and routes replies across updates", %{db: db, call: call} do
+  test "legacy Agent Progress settles as Progress and routes replies across updates", %{db: db, call: call} do
     new_handle = "a04e215a-59f6-45e9-801c-f28fff255dbd"
 
     metadata = %{
       "sender" => "sender",
       "session" => new_handle,
       "message" => %{
-        "message_type" => "progress",
+        "message_type" => "fyi",
         "title" => "A new send",
         "progress" => %{"percent" => 4, "stage" => "Start"}
       },
@@ -1159,7 +1159,7 @@ defmodule Tightbeam.HarklightWakesTest do
         "--title",
         "A new send",
         "--type",
-        "progress",
+        "fyi",
         "--progress",
         "4",
         "--progress-stage",
@@ -1224,6 +1224,7 @@ defmodule Tightbeam.HarklightWakesTest do
       harklight_session: "new",
       sender_id: "sender",
       title: "A new send",
+      message_type: "progress",
       progress: 4,
       progress_stage: "Start",
       reply: true
@@ -1242,9 +1243,19 @@ defmodule Tightbeam.HarklightWakesTest do
              message_type_label: "Progress",
              progress_chat_notice: notice
            } =
-             HarklightSend.settle(db, %{call | params: %{op_id: key}}, runner: runner)
+             settled = HarklightSend.settle(db, %{call | params: %{op_id: key}}, runner: runner)
 
-    assert %{state: "committed", message_id: "server-item", op_id: ^key} =
+    assert get_in(settled, [:result, "prepared", "message", "message_type"]) == "progress"
+
+    assert %{
+             state: "committed",
+             message_id: "server-item",
+             op_id: ^key,
+             request: %{
+               "message" => %{"message_type" => "progress"},
+               "prepared" => ^metadata
+             }
+           } =
              HarklightLifecycle.lookup(db, "server-item")
 
     assert notice =~ "Sent as Progress"

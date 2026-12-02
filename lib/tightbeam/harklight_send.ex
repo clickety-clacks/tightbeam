@@ -1381,7 +1381,7 @@ defmodule Tightbeam.HarklightSend do
       input.title
     ]
 
-    args = args ++ ["--type", input.message_type]
+    args = args ++ ["--type", agent_message_type(input.message_type)]
     args = if input.answer_ui, do: args ++ ["--answer-ui", input.answer_ui], else: args
     args = if input.message_kind, do: args ++ ["--kind", input.message_kind], else: args
     args = if input.importance, do: args ++ ["--importance", input.importance], else: args
@@ -1406,6 +1406,11 @@ defmodule Tightbeam.HarklightSend do
     args = Enum.reduce(input.files, args, fn file, acc -> acc ++ ["--file", file] end)
     Enum.reduce(server_supersedes(targets), args, fn id, acc -> acc ++ ["--supersedes", id] end)
   end
+
+  # Released Agents accept the established Progress carrier. Choose it before
+  # preparation so an Agent never sees two requests for the same operation.
+  defp agent_message_type("progress"), do: "fyi"
+  defp agent_message_type(type), do: type
 
   defp resolve_supersedes(db, runner, input) do
     input.supersedes
@@ -1450,7 +1455,7 @@ defmodule Tightbeam.HarklightSend do
          (prepared["supersedes_local"] || []) == [] and
          Enum.map(files, & &1["name"]) == Enum.map(input.files, &Path.basename/1) and
          message["title"] == input.title and message["body"] == input.body and
-         message["message_type"] == input.message_type and
+         HarklightMessageView.message(message)["message_type"] == input.message_type and
          prepared_progress?(message, input) do
       request = %{
         "protocol" => 2,
@@ -1461,7 +1466,7 @@ defmodule Tightbeam.HarklightSend do
         "prepared" => prepared,
         "supersedes_targets" => targets,
         "message" =>
-          Map.merge(message, %{
+          Map.merge(HarklightMessageView.message(message), %{
             "sender_id" => sender,
             "message_id" => op_id,
             "supersedes" => Enum.map(targets, &hd/1)
