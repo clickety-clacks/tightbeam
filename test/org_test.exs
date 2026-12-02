@@ -1038,6 +1038,25 @@ defmodule Tightbeam.OrgTest do
     assert rows == [["Renamed", "claude-fable-5", "high", "1m", "anthropic"]]
   end
 
+  test "a provider-only change commits even when the harness and model match", %{db: db} do
+    original =
+      Org.create(
+        db,
+        base(%{
+          session_key: "named-pi-route",
+          harness: "pi",
+          provider: "opencode_go",
+          model: Model.new("spark/model")
+        })
+      )
+
+    assert %{harness: "pi", model: model, provider: "local_openai"} =
+             Org.set_model(db, original.session_key, original.model, "local_openai")
+
+    assert model == original.model
+    assert %{provider: "local_openai"} = Org.get(db, original.session_key)
+  end
+
   test "display names are unique across retained sessions and rename preserves identity", %{
     db: db
   } do

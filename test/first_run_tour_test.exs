@@ -65,6 +65,9 @@ defmodule Tightbeam.FirstRunTourTest do
 
     db = open!(path, payload)
     assert :ok = Schema.ensure_all(db)
+    assert :ok = FirstRunTour.ensure(db, %{@defaults | provider: "anthropic"})
+    assert Org.get_setting(db, @setting) == "pending"
+    assert Roles.get(db, "tour-guide") == nil
     assert :ok = FirstRunTour.ensure(db, @defaults)
     tour = Org.get_setting(db, @setting)
     assert tour != main.session_key

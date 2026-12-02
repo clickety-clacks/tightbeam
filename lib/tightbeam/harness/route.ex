@@ -1,0 +1,79 @@
+defmodule Tightbeam.Harness.Route do
+  @moduledoc false
+
+  alias Tightbeam.{Harness, Model, ModelCatalog}
+
+  # Discovery is advisory for model availability. When an exact entry exists,
+  # its credential owner must belong to the selected adapter.
+  def resolve(harness, host, model, retained_provider \\ nil) do
+    case Harness.enabled_module(harness) do
+      nil ->
+        {:error, %{code: "unknown_harness", message: "the selected harness is not enabled"}}
+
+      module ->
+        providers = Harness.credential_providers(module, model)
+
+        provider =
+          case catalog_entry(host, module.wire_name(), model) do
+            {nil, _health} -> fallback_provider(module, providers, retained_provider)
+            {entry, _health} -> Map.get(entry, :provider)
+          end
+
+        case Enum.find(providers, &(&1 == provider or Atom.to_string(&1) == provider)) do
+          nil ->
+            invalid_provider(module.wire_name())
+
+          credential_provider ->
+            {:ok,
+             %{
+               harness: module.wire_name(),
+               harness_id: module.id(),
+               provider: Atom.to_string(credential_provider),
+               credential_provider: credential_provider
+             }}
+        end
+    end
+  end
+
+  # A queued choice or a host move already carries provider evidence. Compare it
+  # to any exact catalog entry. During an inventory gap retain a supported pair.
+  def validate(harness, host, model, provider) do
+    with {:ok, route} <- resolve(harness, host, model, provider) do
+      verify_provider(route, provider)
+    end
+  end
+
+  def from_defaults(%{harness: harness, model: model} = defaults, host) do
+    with {:ok, route} <- resolve(harness, host, model) do
+      case Map.fetch(defaults, :provider) do
+        {:ok, provider} when is_function(provider, 0) -> verify_provider(route, provider.())
+        {:ok, provider} -> verify_provider(route, provider)
+        :error -> {:ok, route}
+      end
+    end
+  end
+
+  defp verify_provider(route, provider) do
+    if provider in [route.provider, route.credential_provider],
+      do: {:ok, route},
+      else: invalid_provider(route.harness)
+  end
+
+  defp catalog_entry(host, harness, %Model{} = model),
+    do: ModelCatalog.entry(host, harness, model)
+
+  defp catalog_entry(_host, _harness, _model), do: {nil, :unavailable}
+
+  defp fallback_provider(_module, [provider], _retained), do: provider
+
+  defp fallback_provider(module, _providers, retained),
+    do: retained || module.credential_provider()
+
+  defp invalid_provider(harness) do
+    {:error,
+     %{
+       code: "invalid_provider",
+       message: "the selected credential provider does not match the #{harness} route"
+     }}
+  end
+end

@@ -235,6 +235,28 @@ defmodule Tightbeam.Harness.Pi do
   def credential_provider, do: :opencode_go
 
   @impl true
+  def route_credential_providers(%Model{family: family}) when is_binary(family) do
+    case String.split(family, "/", parts: 2) do
+      [name, model] when model != "" ->
+        case Enum.find(PiProvider.all(), &(&1.model_prefix() == name <> "/")) do
+          nil ->
+            if Providers.validate_name(name) == {:ok, name},
+              do: [:local_openai],
+              else: route_credential_providers(nil)
+
+          provider ->
+            [provider.id()]
+        end
+
+      _unqualified ->
+        route_credential_providers(nil)
+    end
+  end
+
+  def route_credential_providers(_model),
+    do: Enum.map(PiProvider.all(), & &1.id()) ++ [:local_openai]
+
+  @impl true
   def credential_env_vars, do: []
 
   @impl true

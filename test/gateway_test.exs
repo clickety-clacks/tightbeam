@@ -7057,6 +7057,135 @@ defmodule Tightbeam.GatewayTest do
     refute message =~ "opencode_go"
   end
 
+  test "Pi spawn records the exact named provider selected for readiness", ctx do
+    ensure_global_registry()
+    base_dir = placement_test_base("spawn-pi-named-provider", ["testhost-b"])
+
+    register_hosts(ctx.db, %{
+      "testhost-b" => %{ssh: "testhost-b", base_dir: "/srv/testhost-b", cli_bin: nil}
+    })
+
+    adapter = Tightbeam.Harness.Pi
+    parent = self()
+
+    config =
+      gateway_config(base_dir, ctx.db, 0)
+      |> Map.merge(%{
+        default_harness: :pi,
+        credential_status: fn :local_openai, "testhost-b" -> :onboarded end,
+        sh: fn command ->
+          script = Enum.join(command, " ")
+
+          cond do
+            String.contains?(script, "/#{adapter.install_package()}/package.json") ->
+              {JSON.encode!(%{"version" => adapter.adapter_version()}), 0}
+
+            String.contains?(script, "/pi-local/providers/") ->
+              send(parent, {:named_credential, script})
+              {"", 0}
+
+            true ->
+              {"", 0}
+          end
+        end
+      })
+
+    for name <- ["spark", "ember"] do
+      model = Model.new("#{name}/fixture-model")
+      inventory = if name == "spark", do: [{model.family, [], :local_openai}], else: []
+      put_host_catalog("testhost-b", "pi", inventory)
+      spawn = Gateway.handlers(%{config | default_model: model})["spawn"]
+
+      assert %{session_key: key} =
+               spawn.(%{
+                 origin: "user:flynn",
+                 session_key: nil,
+                 params: %{display_name: "Named route #{name}", idempotency_key: "named-#{name}"}
+               })
+
+      assert %{harness: "pi", provider: "local_openai", model: ^model, host: "testhost-b"} =
+               Org.get(ctx.db, key)
+
+      assert_received {:named_credential, script}
+      assert script =~ "/#{name}.json"
+    end
+  end
+
+  test "invalid catalog provider refuses spawn, switch and retune before mutation", ctx do
+    base_dir = role_test_base("invalid-provider-pair")
+    Archetypes.load!(base_dir)
+
+    config =
+      gateway_config(base_dir, ctx.db, 0)
+      |> Map.put(:credential_status, fn _ -> flunk("invalid route reached credentials") end)
+
+    handlers = Gateway.handlers(config)
+    counts = spawn_creation_counts(ctx.db)
+    before = Org.get(ctx.db, "k1")
+
+    for provider <- [:openai, :unknown_fixture_provider] do
+      put_host_catalog("testhost", "fixture", [{"fixture-model", [], provider}])
+
+      assert %{detail: %{code: "invalid_provider"}} =
+               handlers["spawn"].(%{
+                 origin: "user:flynn",
+                 session_key: nil,
+                 params: %{
+                   harness: "fixture",
+                   model: "fixture-model",
+                   display_name: "Invalid pair",
+                   idempotency_key: "invalid-provider-pair"
+                 }
+               })
+
+      assert %{code: "invalid_provider"} =
+               handlers["tune"].(%{
+                 origin: "user:flynn",
+                 session_key: "k1",
+                 params: %{setting: "set_harness", harness: "fixture", model: "fixture-model"}
+               })
+
+      put_host_catalog("testhost", "claude", [{"claude-other", [], provider}])
+
+      assert %{code: "invalid_provider"} =
+               handlers["tune"].(%{
+                 origin: "user:flynn",
+                 session_key: "k1",
+                 params: %{setting: "set_model", model: "claude-other"}
+               })
+    end
+
+    assert spawn_creation_counts(ctx.db) == counts
+    assert Idempotency.get(ctx.db, "flynn", "spawn", "invalid-provider-pair") == nil
+    assert Org.get(ctx.db, "k1") == before
+    assert Tightbeam.RuntimeChanges.pending(ctx.db, "k1") == []
+  end
+
+  test "a queued switch with a wrong or unknown provider leaves its source untouched", ctx do
+    base_dir = role_test_base("invalid-queued-provider")
+    config = gateway_config(base_dir, ctx.db, 0)
+    before = Org.get(ctx.db, "k1")
+    counts = spawn_creation_counts(ctx.db)
+
+    for provider <- ["anthropic", "unregistered-provider"] do
+      assert %{change_id: id} =
+               Tightbeam.RuntimeChanges.enqueue(ctx.db, "k1", %{
+                 harness: "codex",
+                 provider: provider,
+                 model: %{family: "gpt-5.6-sol", effort: "medium"},
+                 origin: "user:flynn"
+               })
+
+      assert :ok = Gateway.apply_pending_runtime_changes(config, ctx.db, "k1")
+
+      assert %{changeId: ^id, state: "failed", result: %{"code" => "invalid_provider"}} =
+               ctx.db |> Tightbeam.RuntimeChanges.status("k1") |> List.last()
+    end
+
+    assert Org.get(ctx.db, "k1") == before
+    assert spawn_creation_counts(ctx.db) == counts
+  end
+
   test "a credential refusal keeps the reason that chose its remedy sentence", ctx do
     base_dir = role_test_base("spawn-pi-unsupported-detail", false)
     Archetypes.load!(base_dir)
@@ -13016,7 +13145,7 @@ defmodule Tightbeam.GatewayTest do
           efforts: [],
           max_input_tokens: 200_000,
           capabilities: %{},
-          provider: :anthropic
+          provider: Tightbeam.Harness.parse!(harness).credential_provider()
         },
         overrides
       )
@@ -13029,13 +13158,15 @@ defmodule Tightbeam.GatewayTest do
   # A seeded catalog entry names a MODEL and the efforts it offers — the shape
   # `ModelCatalog` really holds, so the stub cannot drift from it.
   defp put_host_catalog(host, harness, models) do
+    default_provider = Tightbeam.Harness.parse!(harness).credential_provider()
+
     entries =
       Enum.map(models, fn spec ->
         {family, efforts, provider} =
           case spec do
             {family, efforts, provider} -> {family, efforts, provider}
-            {family, efforts} -> {family, efforts, :anthropic}
-            family -> {family, [], :anthropic}
+            {family, efforts} -> {family, efforts, default_provider}
+            family -> {family, [], default_provider}
           end
 
         %{
