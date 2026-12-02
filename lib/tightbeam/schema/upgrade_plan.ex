@@ -8,6 +8,7 @@ defmodule Tightbeam.Schema.UpgradePlan do
 
   @marker_tables [
     terminal_decision_parity: "decision_request_terminal_epoch",
+    sentinel_subscriptions: "subscription_schema",
     supervision_receipt_cancellation: "supervision_receipt_cancellation_epoch",
     wake_delivery: "wake_delivery_backfill",
     hot_query_indexes: "hot_query_indexes_migration",
@@ -37,8 +38,15 @@ defmodule Tightbeam.Schema.UpgradePlan do
         Map.new(@marker_tables, fn {step, table} ->
           applied? =
             case step do
-              :supervision_receipt_cancellation -> table_exists?(txn, table)
-              _ -> table_exists?(txn, table) and Txn.q(txn, "SELECT id FROM #{table}") != []
+              :supervision_receipt_cancellation ->
+                table_exists?(txn, table)
+
+              :sentinel_subscriptions ->
+                table_exists?(txn, table) and
+                  Txn.q(txn, "SELECT version FROM subscription_schema") == [[1]]
+
+              _ ->
+                table_exists?(txn, table) and Txn.q(txn, "SELECT id FROM #{table}") != []
             end
 
           {step, applied?}
@@ -96,6 +104,7 @@ defmodule Tightbeam.Schema.UpgradePlan do
           {:stored_shape, :work_item_body, :present}
         ])
         |> insert_before(:stale_turn_settlement, [{:harness_health, :after_cannot_proceed}])
+        |> insert_before(:agent_reparent, [{:marker, :sentinel_subscriptions}])
         |> insert_before(:assignment_source_replacement, [
           {:marker, :supervision_receipt_cancellation}
         ])
@@ -155,10 +164,13 @@ defmodule Tightbeam.Schema.UpgradePlan do
         Enum.flat_map([:message_submitter, :running_model], fn name ->
           List.wrap(stored_shape_step(snapshot, name, :current))
         end) ++
-          route_identifiers_step(snapshot) ++
-          Enum.flat_map([:compactor_model_rate_limit_source, :coordinator_operator], fn name ->
-            List.wrap(stored_shape_step(snapshot, name, :current))
-          end) ++ provider_accounts_step(snapshot.provider_accounts)
+          route_identifiers_steps(snapshot, selected) ++
+          Enum.flat_map(
+            [:record_events, :compactor_model_rate_limit_source, :coordinator_operator],
+            fn name ->
+              List.wrap(stored_shape_step(snapshot, name, :current))
+            end
+          ) ++ provider_accounts_step(snapshot.provider_accounts)
 
       {:ok, selected ++ last}
     else
@@ -201,6 +213,16 @@ defmodule Tightbeam.Schema.UpgradePlan do
     end
   end
 
+  defp stored_shape_step(
+         %{stored_shapes: %{compactor_model_rate_limit_source: :absent}},
+         :compactor_model_rate_limit_source = name,
+         target
+       ) do
+    # Boot first creates the historical model-rate-limit table. The compactor
+    # migration then sees that table without its attempt key.
+    step(name, {:stored_shape, name}, {:missing_columns, ["compactionAttemptKey"]}, target)
+  end
+
   defp stored_shape_step(snapshot, name, target) do
     predecessor = Map.fetch!(snapshot.stored_shapes, name)
 
@@ -210,11 +232,16 @@ defmodule Tightbeam.Schema.UpgradePlan do
     end
   end
 
-  defp route_identifiers_step(%{route_identifiers_rebuild?: true}) do
-    [step(:route_identifiers, {:stored_shape, :route_identifiers}, :restricted, :open)]
+  defp route_identifiers_steps(%{route_identifiers_rebuild?: true}, prior_steps) do
+    # The cursor-provider rebuild already installs open route storage.
+    if Enum.any?(prior_steps, &(&1.name == :cursor_provider)) do
+      []
+    else
+      [step(:route_identifiers, {:stored_shape, :route_identifiers}, :restricted, :open)]
+    end
   end
 
-  defp route_identifiers_step(%{route_identifiers_rebuild?: false}), do: []
+  defp route_identifiers_steps(%{route_identifiers_rebuild?: false}, _prior_steps), do: []
 
   defp insert_before(steps, migration, additions) do
     {earlier, later} = Enum.split_while(steps, &(elem(&1, 0) != migration))

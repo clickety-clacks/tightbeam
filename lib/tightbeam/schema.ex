@@ -2805,6 +2805,7 @@ defmodule Tightbeam.Schema do
         table_shape.("wake_retry_attempts", &wake_retry_source_scope_shape/1),
       retirement_parent_moves: retirement_parent_moves_shape(txn),
       message_submitter: column_shape(table_columns.("messages"), ["submitter"]),
+      record_events: Tightbeam.RecordEvents.upgrade_shape(txn),
       running_model:
         column_shape(
           table_columns.("sessions"),

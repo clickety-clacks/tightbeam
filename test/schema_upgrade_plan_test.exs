@@ -150,29 +150,12 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
     assert {:ok, planned} = UpgradePlan.plan(snapshot)
 
     assert {:ok, actual} = observed_upgrade(db)
-    expected = Enum.map(planned, &Map.delete(&1, :name))
-    assert turn_provenance_steps(actual) == turn_provenance_steps(expected)
-    assert stamped_steps(actual) == stamped_steps(expected)
-
-    assert [%{selected_by: {:stored_shape, :turn_chat_provenance}}] =
-             turn_provenance_steps(actual)
+    assert Enum.map(planned, &Map.delete(&1, :name)) == actual
 
     after_upgrade = UpgradePlan.snapshot(db)
     assert after_upgrade.stored_shapes.neutral_turn_trigger_source == :neutral_rows
     assert {:ok, []} = UpgradePlan.plan(after_upgrade)
     assert {:ok, []} = observed_upgrade(db)
-  end
-
-  defp stamped_steps(steps), do: Enum.filter(steps, &match?(%{selected_by: :schema_stamp}, &1))
-
-  defp turn_provenance_steps(steps) do
-    Enum.filter(steps, fn
-      %{selected_by: {:stored_shape, kind}} ->
-        kind in [:turn_chat_provenance, :neutral_turn_trigger_source]
-
-      _ ->
-        false
-    end)
   end
 
   @tag :tmp_dir
@@ -274,28 +257,63 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
     try do
       assert :ok = Schema.ensure_all(db)
       barrier = :erlang.trace_delivered(db)
-      {:ok, collect_steps(db, barrier, stamp, [])}
+      {:ok, collect_steps(db, barrier, {stamp, [], nil})}
     after
       :erlang.trace(db, false, [:call])
       for call <- calls, do: :erlang.trace_pattern(call, false, [:local])
     end
   end
 
-  defp collect_steps(db, barrier, stamp, steps) do
+  defp collect_steps(db, barrier, state) do
     receive do
       {:trace, ^db, :call, {Exqlite.Sqlite3, :execute, [_conn, sql]}} ->
-        {next_stamp, next_steps} = observe_query(sql, [], stamp, steps)
-        collect_steps(db, barrier, next_stamp, next_steps)
+        collect_steps(db, barrier, observe_statement(sql, [], state))
 
       {:trace, ^db, :call, {DB.Txn, :q, [_txn, sql, params]}} ->
-        {next_stamp, next_steps} = observe_query(sql, params, stamp, steps)
-        collect_steps(db, barrier, next_stamp, next_steps)
+        collect_steps(db, barrier, observe_statement(sql, params, state))
 
       {:trace_delivered, ^db, ^barrier} ->
-        Enum.reverse(steps)
+        {_stamp, reversed, nil} = state
+        Enum.reverse(reversed)
     after
       5_000 -> flunk("schema upgrade trace was not delivered")
     end
+  end
+
+  defp observe_statement("BEGIN" <> _, [], {stamp, steps, nil}), do: {stamp, steps, []}
+
+  defp observe_statement("ROLLBACK", [], {stamp, steps, pending}) when is_list(pending),
+    do: {stamp, steps, nil}
+
+  defp observe_statement("COMMIT", [], {stamp, steps, pending}) when is_list(pending) do
+    {new_stamp, observed} =
+      pending
+      |> Enum.reverse()
+      |> Enum.reduce({stamp, []}, fn {sql, params}, {current, observed} ->
+        observe_query(sql, params, current, observed)
+      end)
+
+    # Treat the DDL inside a committed global stamp transition as part of that
+    # transition. The same SQL can also select an independent unstamped step.
+    observed =
+      case Enum.filter(observed, &match?(%{selected_by: :schema_stamp}, &1)) do
+        [] ->
+          effects = Enum.reject(observed, &match?({:unrecognized_schema_transition, _}, &1))
+          if Enum.any?(effects, &is_map/1), do: effects, else: observed
+
+        stamped ->
+          stamped
+      end
+
+    {new_stamp, observed ++ steps, nil}
+  end
+
+  defp observe_statement(sql, params, {stamp, steps, pending}) when is_list(pending),
+    do: {stamp, steps, [{String.trim_leading(sql), params} | pending]}
+
+  defp observe_statement(sql, params, {stamp, steps, nil}) do
+    {next_stamp, next_steps} = observe_query(String.trim_leading(sql), params, stamp, steps)
+    {next_stamp, next_steps, nil}
   end
 
   defp observe_query("INSERT INTO supervision_liveness_migrations" <> _, [id | _], stamp, steps) do
@@ -423,18 +441,216 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
     {stamp, [step | earlier]}
   end
 
+  defp observe_query("INSERT INTO harness_health_schema_stamp" <> sql, [shape | _], stamp, steps) do
+    predecessor = if String.contains?(sql, "'fresh'"), do: :absent, else: :unstamped_objects
+    {stamp, [observed_step({:marker, "harness_health_schema_stamp"}, predecessor, shape) | steps]}
+  end
+
+  defp observe_query("INSERT INTO work_item_body_activation" <> _, _, stamp, steps),
+    do: {stamp, [observed_step({:stored_shape, :work_item_body}, :missing, :present) | steps]}
+
+  defp observe_query("UPDATE topline_schema_stamp SET shape=?1" <> _, [shape | _], stamp, steps),
+    do:
+      {stamp,
+       [observed_step({:stored_shape, :toplines_titles}, "standalone-toplines-v5", shape) | steps]}
+
+  defp observe_query(
+         "ALTER TABLE assignments ADD COLUMN parentAssignmentId" <> _,
+         [],
+         stamp,
+         steps
+       ),
+       do: {stamp, [column_step(:assignment_parent, ["parentAssignmentId"]) | steps]}
+
+  defp observe_query(
+         "ALTER TABLE notice_batches ADD COLUMN chatMessageFormat" <> _,
+         [],
+         stamp,
+         steps
+       ),
+       do:
+         {stamp, [column_step(:notice_batch_chat_message_format, ["chatMessageFormat"]) | steps]}
+
+  defp observe_query("ALTER TABLE messages ADD COLUMN submitter TEXT", [], stamp, steps),
+    do: {stamp, [column_step(:message_submitter, ["submitter"]) | steps]}
+
+  defp observe_query("ALTER TABLE sessions ADD COLUMN runningModel" <> update, [], stamp, steps) do
+    [suffix, "TEXT"] = String.split(update)
+    column = "runningModel" <> suffix
+
+    case steps do
+      [
+        %{selected_by: {:stored_shape, :running_model}, predecessor: {:missing_columns, earlier}}
+        | rest
+      ] ->
+        {stamp, [column_step(:running_model, earlier ++ [column]) | rest]}
+
+      _ ->
+        {stamp, [column_step(:running_model, [column]) | steps]}
+    end
+  end
+
+  defp observe_query("ALTER TABLE messages ADD COLUMN recordEventIds TEXT", [], stamp, steps),
+    do: {stamp, [observed_step({:stored_shape, :record_events}, :predecessor, :current) | steps]}
+
+  defp observe_query(
+         "ALTER TABLE harness_model_rate_limits RENAME TO harness_model_rate_limits_legacy",
+         [],
+         stamp,
+         steps
+       ),
+       do:
+         {stamp,
+          [column_step(:compactor_model_rate_limit_source, ["compactionAttemptKey"]) | steps]}
+
+  defp observe_query(
+         "UPDATE sqlite_master SET sql=?1 WHERE type='table' AND name='decision_requests'",
+         [_ddl],
+         stamp,
+         steps
+       ),
+       do:
+         {stamp,
+          [observed_step({:stored_shape, :coordinator_operator}, :predecessor, :current) | steps]}
+
+  defp observe_query(
+         "DROP TRIGGER supervision_liveness_sidecar_insert_coherent",
+         [],
+         stamp,
+         steps
+       ),
+       do:
+         {stamp,
+          [
+            observed_step({:stored_shape, :continuation_retry_guard}, :predecessor, :current)
+            | steps
+          ]}
+
+  defp observe_query("DROP TRIGGER supervision_" <> trigger, [], stamp, steps)
+       when trigger in [
+              "lineage_fire_requires_sidecar",
+              "fired_lineage_sidecar_required_delete",
+              "fired_lineage_sidecar_identity_immutable"
+            ] do
+    name = "supervision_" <> trigger
+
+    case steps do
+      [
+        %{
+          selected_by: {:stored_shape, :supervision_batch_delivery_guards},
+          predecessor: {:pending_triggers, earlier}
+        }
+        | rest
+      ] ->
+        {stamp,
+         [
+           observed_step(
+             {:stored_shape, :supervision_batch_delivery_guards},
+             {:pending_triggers, earlier ++ [name]},
+             :current
+           )
+           | rest
+         ]}
+
+      _ ->
+        {stamp,
+         [
+           observed_step(
+             {:stored_shape, :supervision_batch_delivery_guards},
+             {:pending_triggers, [name]},
+             :current
+           )
+           | steps
+         ]}
+    end
+  end
+
+  defp column_step(name, columns),
+    do: observed_step({:stored_shape, name}, {:missing_columns, columns}, :current)
+
+  defp observed_step(discriminator, predecessor, target),
+    do: %{selected_by: discriminator, predecessor: predecessor, target: target}
+
   defp observe_query(sql, _params, stamp, steps) do
     # Fail the comparison if a new destructive change is introduced without a
     # corresponding observation. Routine IF NOT EXISTS bootstrap is idempotent.
-    if String.starts_with?(sql, [
-         "ALTER TABLE",
-         "DROP TABLE",
-         "DROP TRIGGER",
-         "UPDATE sqlite_master"
-       ]) do
-      {stamp, [{:unrecognized_schema_transition, sql} | steps]}
-    else
-      {stamp, steps}
+    cond do
+      match =
+          Regex.run(
+            ~r/\bINSERT INTO (decision_request_terminal_epoch|supervision_liveness_epoch|supervision_receipt_cancellation_epoch|effort_holder_activity_cancellation_epoch|wake_delivery_backfill|subscription_schema|retired_workspace_cleanup_migration|ephemeral_migration|cron_wake_migration)\b/,
+            sql
+          ) ->
+        [_, marker] = match
+
+        observed =
+          if marker == "supervision_liveness_epoch",
+            do:
+              observed_step(
+                {:stored_shape, :supervision_liveness_activation},
+                :uninstalled,
+                :current
+              ),
+            else: observed_step({:marker, marker}, :missing, :present)
+
+        {stamp, [observed | steps]}
+
+      String.contains?(
+        sql,
+        "ALTER TABLE wake_retry_attempts_source_scope RENAME TO wake_retry_attempts"
+      ) ->
+        {stamp,
+         [
+           observed_step({:stored_shape, :wake_retry_source_scope}, :predecessor, :source_scoped)
+           | steps
+         ]}
+
+      match =
+          Regex.run(
+            ~r/\ACREATE (?:TABLE|INDEX|TRIGGER) (session_retirement_parent_moves\w*)/,
+            sql
+          ) ->
+        [_, name] = match
+
+        case steps do
+          [
+            %{
+              selected_by: {:stored_shape, :retirement_parent_moves},
+              predecessor: {:pending_objects, earlier}
+            }
+            | rest
+          ] ->
+            {stamp,
+             [
+               observed_step(
+                 {:stored_shape, :retirement_parent_moves},
+                 {:pending_objects, earlier ++ [name]},
+                 :current
+               )
+               | rest
+             ]}
+
+          _ ->
+            {stamp,
+             [
+               observed_step(
+                 {:stored_shape, :retirement_parent_moves},
+                 {:pending_objects, [name]},
+                 :current
+               )
+               | steps
+             ]}
+        end
+
+      String.starts_with?(sql, [
+        "ALTER TABLE",
+        "DROP TABLE",
+        "DROP TRIGGER",
+        "UPDATE sqlite_master"
+      ]) ->
+        {stamp, [{:unrecognized_schema_transition, sql} | steps]}
+
+      true ->
+        {stamp, steps}
     end
   end
 end

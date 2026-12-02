@@ -287,7 +287,16 @@ defmodule Tightbeam.RecordEvents do
     end
   end
 
-  defp ensure_schema_in_txn(%Txn{} = txn) do
+  @doc false
+  def upgrade_shape(%Txn{} = txn) do
+    case stage_one_state(txn) do
+      {[], :absent, :absent} -> :predecessor
+      {rows, :valid, :valid} when length(rows) == map_size(@activation_keys) -> :current
+      _ -> :incompatible
+    end
+  end
+
+  defp stage_one_state(txn) do
     activation_rows =
       Txn.q(
         txn,
@@ -298,7 +307,11 @@ defmodule Tightbeam.RecordEvents do
     messages_column = record_event_ids_column(txn, "messages")
     wakes_column = record_event_ids_column(txn, "wakes")
 
-    case {activation_rows, messages_column, wakes_column} do
+    {activation_rows, messages_column, wakes_column}
+  end
+
+  defp ensure_schema_in_txn(%Txn{} = txn) do
+    case stage_one_state(txn) do
       {[], :absent, :absent} ->
         activate_stage_one_in_txn(txn)
 
