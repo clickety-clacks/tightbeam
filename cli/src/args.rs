@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::command_contract::{CommandSpec, ParamSpec, ParamType, Surface};
 use crate::harnesses::{HarnessCatalog, Onboarding};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -296,6 +297,13 @@ pub enum Command {
         all: bool,
         message: Option<String>,
         handle: Option<String>,
+    },
+    /// A command parsed from its wire description (`priv/wire_commands.json`)
+    /// because no hand-written parser handles it. Parameters are in wire names.
+    Described {
+        identity: Identity,
+        verb: String,
+        params: Vec<(String, serde_json::Value)>,
     },
     /// Substrate-reserved: the PreToolUse hook reporting that this session is
     /// about to run `artifact-record`. Carries no identity flag because the
@@ -1707,14 +1715,38 @@ pub fn render_help(catalog: Option<&HarnessCatalog>) -> String {
     } else {
         format!("      Registry provider IDs: {}.\n", providers.join(", "))
     };
-    HELP_TEMPLATE
+    let help = HELP_TEMPLATE
         .replace("{{HARNESSES_PIPE}}", &pipe)
         .replace("{{HARNESSES_CSV}}", &csv)
         .replace("{{REGISTERED_PROVIDERS}}\n", &provider_note)
         .replace(
             "{{EXAMPLE_HARNESS}}",
             names.first().map(String::as_str).unwrap_or(pointer),
-        )
+        );
+    with_described_commands(help, crate::command_contract::commands().values())
+}
+
+/// Described CLI commands the manual does not cover yet get an entry generated
+/// from their description.
+fn with_described_commands<'a>(
+    mut help: String,
+    commands: impl Iterator<Item = &'a CommandSpec>,
+) -> String {
+    let missing: Vec<String> = commands
+        .filter(|command| command.surface == Surface::Cli)
+        .filter(|command| !help.lines().any(|line| opens_entry(line, &command.verb)))
+        .map(|command| {
+            let usage = described_usage(command);
+            let syntax = usage.strip_prefix("usage: tightbeam ").unwrap_or(&usage);
+            format!("  {syntax}\n      Described in the wire command description.")
+        })
+        .collect();
+    if !missing.is_empty() {
+        help.push_str("\nDescribed commands:\n");
+        help.push_str(&missing.join("\n"));
+        help.push('\n');
+    }
+    help
 }
 
 /// Each matching syntax line and its indented explanation come from the manual.
@@ -2087,6 +2119,155 @@ fn identity_from(flags: &FlagValues, as_process: Option<String>) -> Result<Ident
                 .to_owned(),
         ),
     }
+}
+
+fn described_cli_command(verb: &str) -> Option<&'static CommandSpec> {
+    crate::command_contract::commands()
+        .get(verb)
+        .filter(|command| command.surface == Surface::Cli)
+}
+
+/// The usage line for a described command, built from its description.
+fn described_usage(command: &CommandSpec) -> String {
+    let callable = || {
+        command
+            .params
+            .values()
+            .filter(|param| !param.substrate_only)
+    };
+    let mut positional: Vec<&ParamSpec> = callable()
+        .filter(|param| param.positional.is_some())
+        .collect();
+    positional.sort_by_key(|param| param.positional);
+    let in_group = |wire: &str| {
+        command
+            .exactly_one
+            .iter()
+            .any(|group| group.iter().any(|w| w == wire))
+    };
+    let spelling = |param: &ParamSpec| match (&param.flag, param.param_type) {
+        (Some(flag), ParamType::Boolean) => format!("--{flag}"),
+        (Some(flag), _) => format!("--{flag} <{}>", param.wire),
+        (None, _) => format!("<{}>", param.wire),
+    };
+    let mut words = vec![format!("usage: tightbeam {}", command.verb)];
+    words.extend(positional.iter().map(|param| spelling(param)));
+    for group in &command.exactly_one {
+        let choices: Vec<String> = group
+            .iter()
+            .map(|wire| spelling(&command.params[wire]))
+            .collect();
+        words.push(format!("({})", choices.join(" | ")));
+    }
+    for param in callable().filter(|param| param.flag.is_some() && !in_group(&param.wire)) {
+        words.push(if param.required {
+            spelling(param)
+        } else {
+            format!("[{}]", spelling(param))
+        });
+    }
+    words.join(" ")
+}
+
+/// Parse a command from its wire description: every caller parameter by its
+/// described flag or position and type. A strict description also refuses
+/// flags it does not describe; otherwise an undescribed flag is ignored and the
+/// CLI warns about it.
+fn parse_described(command: &CommandSpec, parsed: &Flags) -> Result<Command, String> {
+    let flags = &parsed.flags;
+    let usage = described_usage(command);
+    let callable: Vec<&ParamSpec> = command
+        .params
+        .values()
+        .filter(|param| !param.substrate_only)
+        .collect();
+    if command.strict {
+        let described: Vec<&str> = callable
+            .iter()
+            .filter_map(|param| param.flag.as_deref())
+            .collect();
+        closed_command_flags(&command.verb, flags, &described)?;
+    }
+    let positional_count = callable
+        .iter()
+        .filter_map(|param| param.positional)
+        .max()
+        .unwrap_or(0);
+    if parsed.positional.len() != positional_count + 1
+        || callable
+            .iter()
+            .filter_map(|param| param.flag.as_deref())
+            .any(|flag| parsed.duplicates.contains(flag))
+    {
+        return Err(usage);
+    }
+
+    let mut params = Vec::new();
+    for param in &callable {
+        let (name, raw) = match (&param.flag, param.positional) {
+            (_, Some(index)) => (
+                format!("<{}>", param.wire),
+                parsed.positional.get(index).cloned(),
+            ),
+            (Some(flag), None) if param.param_type == ParamType::Boolean => (
+                format!("--{flag}"),
+                flags.contains_key(flag).then(String::new),
+            ),
+            (Some(flag), None) => (format!("--{flag}"), flags.get(flag).cloned()),
+            (None, None) => unreachable!("a CLI command's caller parameters have a spelling"),
+        };
+        let Some(raw) = raw else {
+            if param.required {
+                return Err(format!("{name} is required\n{usage}"));
+            }
+            continue;
+        };
+        let value = match param.param_type {
+            ParamType::Boolean => serde_json::Value::Bool(true),
+            ParamType::String if !raw.is_empty() => serde_json::Value::String(raw),
+            ParamType::String => return Err(format!("{name} requires a value")),
+            ParamType::Integer => raw
+                .parse::<i64>()
+                .map(serde_json::Value::from)
+                .map_err(|_| format!("{name} requires an integer, got {raw:?}"))?,
+            ParamType::Object | ParamType::Array => {
+                let value: serde_json::Value = serde_json::from_str(&raw)
+                    .map_err(|error| format!("{name} requires JSON: {error}"))?;
+                let expected = if param.param_type == ParamType::Object {
+                    value.is_object()
+                } else {
+                    value.is_array()
+                };
+                if !expected {
+                    return Err(format!(
+                        "{name} requires a JSON {}",
+                        if param.param_type == ParamType::Object {
+                            "object"
+                        } else {
+                            "array"
+                        }
+                    ));
+                }
+                value
+            }
+        };
+        params.push((param.wire.clone(), value));
+    }
+    for group in &command.exactly_one {
+        let given = params
+            .iter()
+            .filter(|(wire, _)| group.contains(wire))
+            .count();
+        if given != 1 {
+            return Err(usage);
+        }
+    }
+
+    Ok(Command::Described {
+        identity: identity(flags)?,
+        verb: command.verb.clone(),
+        params,
+    })
 }
 
 /// Reject options outside a command's supported surface before dispatch.
@@ -5032,6 +5213,10 @@ fn parse_flags(
                 dry_run: flags.contains_key("dry-run"),
             }))
         }
+        described if described_cli_command(described).is_some() => parse_described(
+            described_cli_command(described).expect("checked by the guard"),
+            parsed,
+        ),
         unknown => Err(format!(
             "unknown command: {unknown} — run 'tightbeam help' for usage."
         )),
@@ -8893,6 +9078,167 @@ mod tests {
                 kinds: vec!["a.done".to_owned(), "a.failed".to_owned()],
                 live_for_ms: "120000".to_owned(),
             })
+        );
+    }
+
+    fn described_fixture(strict: bool) -> CommandSpec {
+        let document = serde_json::json!({
+            "version": 1,
+            "commands": {
+                "example-new": {
+                    "surface": "cli",
+                    "callers": ["session", "organization"],
+                    "target": "none",
+                    "effects": [],
+                    "strict": strict,
+                    "params": {
+                        "subject": {"type": "string", "positional": 1, "required": true},
+                        "count": {"type": "integer"},
+                        "tags": {"type": "array"},
+                        "meta": {"type": "object"},
+                        "all": {"type": "boolean"},
+                        "messageId": {"type": "string", "flag": "message"},
+                        "turnSeq": {"type": "integer", "substrateOnly": true}
+                    },
+                    "exactlyOne": [["all", "messageId"]]
+                }
+            }
+        });
+        crate::command_contract::parse(&document.to_string()).unwrap()["example-new"].clone()
+    }
+
+    fn parse_described_args(strict: bool, args: &[&str]) -> Result<Command, String> {
+        parse_described(&described_fixture(strict), &split_args(strings(args)))
+    }
+
+    #[test]
+    fn a_described_command_parses_each_parameter_by_its_description() {
+        let command = parse_described_args(
+            true,
+            &[
+                "example-new",
+                "the subject",
+                "--count",
+                "-3",
+                "--tags",
+                r#"["a"]"#,
+                "--meta",
+                r#"{"k":1}"#,
+                "--message",
+                "m_1",
+                "--as-process",
+                "contract",
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            command,
+            Command::Described {
+                identity: Identity::Process("contract".to_owned()),
+                verb: "example-new".to_owned(),
+                params: vec![
+                    ("count".to_owned(), serde_json::json!(-3)),
+                    ("messageId".to_owned(), serde_json::json!("m_1")),
+                    ("meta".to_owned(), serde_json::json!({"k": 1})),
+                    ("subject".to_owned(), serde_json::json!("the subject")),
+                    ("tags".to_owned(), serde_json::json!(["a"])),
+                ],
+            }
+        );
+        let request = crate::dispatch::build_request(&command).unwrap();
+        assert_eq!(request.path, "/agent/dispatch");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&request.body_json).unwrap(),
+            serde_json::json!({
+                "asProcess": "contract",
+                "verb": "example-new",
+                "params": {
+                    "count": -3,
+                    "messageId": "m_1",
+                    "meta": {"k": 1},
+                    "subject": "the subject",
+                    "tags": ["a"]
+                }
+            })
+        );
+        assert_eq!(
+            parse_described_args(true, &["example-new", "s", "--all"]),
+            Ok(Command::Described {
+                identity: Identity::Session,
+                verb: "example-new".to_owned(),
+                params: vec![
+                    ("all".to_owned(), serde_json::json!(true)),
+                    ("subject".to_owned(), serde_json::json!("s")),
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn a_described_command_refuses_what_its_description_does_not_allow() {
+        let usage = described_usage(&described_fixture(true));
+        assert_eq!(
+            usage,
+            "usage: tightbeam example-new <subject> (--all | --message <messageId>) \
+             [--count <count>] [--meta <meta>] [--tags <tags>]"
+        );
+        for (args, error) in [
+            (vec!["example-new", "--all"], usage.clone()),
+            (vec!["example-new", "s", "extra", "--all"], usage.clone()),
+            (vec!["example-new", "s"], usage.clone()),
+            (
+                vec!["example-new", "s", "--all", "--message", "m"],
+                usage.clone(),
+            ),
+            (
+                vec!["example-new", "s", "--message", "m", "--message", "n"],
+                usage.clone(),
+            ),
+            (
+                vec!["example-new", "s", "--all", "--count", "1.5"],
+                r#"--count requires an integer, got "1.5""#.to_owned(),
+            ),
+            (
+                vec!["example-new", "s", "--all", "--meta", "[1]"],
+                "--meta requires a JSON object".to_owned(),
+            ),
+            (
+                vec!["example-new", "s", "--all", "--tags", "{}"],
+                "--tags requires a JSON array".to_owned(),
+            ),
+            (
+                vec!["example-new", "s", "--message", ""],
+                "--message requires a value".to_owned(),
+            ),
+            (
+                vec!["example-new", "s", "--all", "--turn-seq", "1"],
+                "usage: tightbeam example-new does not accept --turn-seq".to_owned(),
+            ),
+        ] {
+            assert_eq!(parse_described_args(true, &args), Err(error), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_lenient_described_command_ignores_an_undescribed_flag_and_reports_it() {
+        let parsed = split_args(strings(&["example-new", "s", "--all", "--bogus", "1"]));
+        assert!(parse_described(&described_fixture(false), &parsed).is_ok());
+        assert_eq!(parsed.ignored_flags(), vec!["bogus".to_owned()]);
+    }
+
+    #[test]
+    fn help_gains_an_entry_for_a_described_command_the_manual_lacks() {
+        let fixture = described_fixture(true);
+        let packaged = &crate::command_contract::commands()["harklight-retry"];
+        let help = with_described_commands(
+            "Commands:\n  harklight-retry --all\n".to_owned(),
+            [&fixture, packaged].into_iter(),
+        );
+        assert_eq!(
+            help,
+            "Commands:\n  harklight-retry --all\n\nDescribed commands:\n  example-new <subject> \
+             (--all | --message <messageId>) [--count <count>] [--meta <meta>] [--tags <tags>]\n      \
+             Described in the wire command description.\n"
         );
     }
 

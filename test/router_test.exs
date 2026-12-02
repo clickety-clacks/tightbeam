@@ -1248,7 +1248,10 @@ defmodule Tightbeam.Wire.RouterTest do
       Regex.scan(~r/\bverb:\s*"([\w-]+)"\.to_owned\(\)/, args, capture: :all_but_first)
       |> List.flatten()
 
-    MapSet.new(literal_requests ++ forwarded_groups ++ forwarded_literals)
+    # The CLI parses and sends described commands straight from the description.
+    described = for {verb, %{surface: :cli}} <- CommandContract.commands(), do: verb
+
+    MapSet.new(literal_requests ++ forwarded_groups ++ forwarded_literals ++ described)
   end
 
   defp cli_source(file) do
