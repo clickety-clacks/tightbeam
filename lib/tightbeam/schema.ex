@@ -410,6 +410,13 @@ defmodule Tightbeam.Schema do
   @agent_reparent_shape "delivery-owner-reparent-v1-019"
   @artifact_origin_shape "artifact-origin-v1-019"
   @fresh_owner_link_origin_table "schema_bootstrap_origin"
+  @fresh_owner_link_origin_ddl """
+  CREATE TABLE IF NOT EXISTS #{@fresh_owner_link_origin_table} (
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    origin TEXT NOT NULL CHECK(origin='fresh'),
+    createdAt INTEGER NOT NULL
+  );
+  """
   @work_item_owner_link_shape "work-item-delivery-owner-v1-019"
   @session_custody_shape "session-custody-v1-0116"
   @assignment_source_replacement_shape "assignment-source-replacement-v1-019"
@@ -2089,6 +2096,7 @@ defmodule Tightbeam.Schema do
     # Build these additive access paths only after the existing migrations and
     # qualifications succeed, but before publishing a successful boot marker.
     :ok = Tightbeam.ConditionFacts.ensure_filing_index(db)
+    :ok = Tightbeam.ConditionFacts.ensure_landing_indexes(db)
     :ok = ensure_lifecycle_runtime_indexes(db)
     :ok = ensure_idle_cleanup_runtime_indexes(db)
     :ok = ensure_rest_collection_indexes(db)
@@ -2151,6 +2159,7 @@ defmodule Tightbeam.Schema do
     :ok = Tightbeam.Retirements.ensure_schema(db)
     :ok = upgrade_retirement_cancellation(db)
     :ok = upgrade_session_custody_v1(db)
+    :ok = ensure_wait_links_indexes(db)
     :ok = upgrade_attest_lifecycle_actor(db)
     :ok = upgrade_holder_role_v1(db)
     :ok = Tightbeam.Projection.ensure_submitter_column(db)
@@ -3898,7 +3907,9 @@ defmodule Tightbeam.Schema do
     indexes = [
       {"wakes_rest_created_order",
        "CREATE INDEX IF NOT EXISTS wakes_rest_created_order " <>
-         "ON wakes(createdAt, wakeId)"}
+         "ON wakes(createdAt, wakeId)"},
+      {"wakes_wait_links_item",
+       "CREATE INDEX IF NOT EXISTS wakes_wait_links_item ON wakes(work_item_id,createdAt,wakeId)"}
     ]
 
     case DB.migration_transaction(db, :rest_wake_collection_indexes, [], [], fn txn ->
@@ -3911,6 +3922,37 @@ defmodule Tightbeam.Schema do
       {:error, error} ->
         raise ShapeError,
           message: "REST wake collection index migration failed: #{Exception.message(error)}"
+    end
+  end
+
+  defp ensure_wait_links_indexes(db) do
+    indexes = [
+      {"wakes_wait_pending_item",
+       "CREATE INDEX IF NOT EXISTS wakes_wait_pending_item ON wakes(work_item_id,createdAt,wakeId) WHERE state='pending'"},
+      {"wakes_wait_pending_assignment",
+       "CREATE INDEX IF NOT EXISTS wakes_wait_pending_assignment ON wakes(assignmentId,createdAt,wakeId) WHERE state='pending'"},
+      {"wakes_wait_pending_session",
+       "CREATE INDEX IF NOT EXISTS wakes_wait_pending_session ON wakes(sessionKey,createdAt,wakeId) WHERE state='pending'"},
+      {"cannot_proceed_wait_assignment",
+       "CREATE INDEX IF NOT EXISTS cannot_proceed_wait_assignment ON assignment_cannot_proceed(assignmentId,createdAt,id)"},
+      {"decision_requests_wait_item",
+       "CREATE INDEX IF NOT EXISTS decision_requests_wait_item ON decision_requests(CASE WHEN json_valid(context) THEN json_extract(context,'$.workItemId') END)"},
+      {"decision_requests_wait_raiser",
+       "CREATE INDEX IF NOT EXISTS decision_requests_wait_raiser ON decision_requests(COALESCE(currentRaiserSessionKey,raiserSessionKey),raisedAt,id)"},
+      {"turns_wait_item", "CREATE INDEX IF NOT EXISTS turns_wait_item ON turns(jobRef,status)"},
+      {"turns_wait_assignment",
+       "CREATE INDEX IF NOT EXISTS turns_wait_assignment ON turns(assignmentId,status)"}
+    ]
+
+    case DB.migration_transaction(db, :wait_links_indexes, [], [], fn txn ->
+           Enum.each(indexes, fn {_name, sql} -> :ok = Txn.exec(txn, sql) end)
+           :ok
+         end) do
+      {:ok, :ok} ->
+        :ok
+
+      {:error, error} ->
+        raise ShapeError, message: "Wait link index migration failed: #{Exception.message(error)}"
     end
   end
 
@@ -6383,6 +6425,39 @@ defmodule Tightbeam.Schema do
     end
   end
 
+  @doc false
+  def prepare_tour_birth(db, base_dir) do
+    if Tightbeam.FirstRunTour.enabled?() and
+         File.lstat(Path.join(base_dir, "identity")) == {:error, :enoent} do
+      case DB.prepare_schema(DB.migration_context(db), true) do
+        :ok -> :ok
+        {:error, error} -> raise error
+      end
+    end
+
+    :ok
+  end
+
+  @doc false
+  def record_fresh_tour_birth_in_txn(%Txn{} = txn) do
+    at = System.system_time(:millisecond)
+    Txn.exec(txn, @fresh_owner_link_origin_ddl)
+
+    Txn.q(
+      txn,
+      "INSERT INTO #{@fresh_owner_link_origin_table}(id,origin,createdAt) VALUES(1,'fresh',?1)",
+      [at]
+    )
+
+    Txn.q(txn, "INSERT INTO schema_stamp(shape,stampedAt) VALUES(?1,?2)", [
+      @pre_liveness_shape,
+      at
+    ])
+
+    Txn.exec(txn, Tightbeam.Org.settings_ddl())
+    Tightbeam.FirstRunTour.mark_fresh_in_txn(txn)
+  end
+
   defp ensure_fresh_owner_link_origin(db) do
     case DB.query(db, "SELECT shape FROM schema_stamp") do
       {:ok, []} ->
@@ -6391,14 +6466,7 @@ defmodule Tightbeam.Schema do
                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('schema_stamp', '#{@fresh_owner_link_origin_table}') LIMIT 1"
              ) do
           {:ok, []} ->
-            :ok =
-              DB.execute(db, """
-              CREATE TABLE IF NOT EXISTS #{@fresh_owner_link_origin_table} (
-                id INTEGER PRIMARY KEY CHECK(id=1),
-                origin TEXT NOT NULL CHECK(origin='fresh'),
-                createdAt INTEGER NOT NULL
-              );
-              """)
+            :ok = DB.execute(db, @fresh_owner_link_origin_ddl)
 
             {:ok, []} =
               DB.query(

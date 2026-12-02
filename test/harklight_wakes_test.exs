@@ -5461,7 +5461,9 @@ defmodule Tightbeam.HarklightWakesTest do
 
         # The slow pace is read from the timer, so a loaded machine cannot use it up.
         # The ordinary ladder would try three more times first.
-        retry_now = fn calls ->
+        # The timer exists only once the last attempt has ended, so changing the
+        # fixture after it cannot reach an attempt still reading the fixture.
+        retry_now = fn calls, before_retry ->
           state = await_manager_state(manager, &Map.has_key?(&1.retry_timers, @handle))
           {timer, token} = state.retry_timers[@handle]
           # read_timer returns false for a timer that has fired, and atoms sort
@@ -5469,12 +5471,13 @@ defmodule Tightbeam.HarklightWakesTest do
           remaining = Process.read_timer(timer)
           assert is_integer(remaining) and remaining > 300_000
           assert length(pending_calls(agent)) == calls
+          before_retry.()
           send(manager, {:retry_listener, @handle, token, :existing})
         end
 
         choose_open(db)
         assert eventually(fn -> pending_calls(agent) == [pending_call(:prepare)] end)
-        retry_now.(1)
+        retry_now.(1, fn -> :ok end)
         assert eventually(fn -> length(pending_calls(agent)) == 2 end)
         assert Enum.uniq(pending_calls(agent)) == [pending_call(:prepare)]
         assert eventually(fn -> match?({:ok, [_]}, DB.query(db, "SELECT prompt FROM wakes")) end)
@@ -5482,8 +5485,7 @@ defmodule Tightbeam.HarklightWakesTest do
         assert {:ok, [[prompt]]} = DB.query(db, "SELECT prompt FROM wakes")
         assert prompt =~ "serves every answer"
         assert {:ok, [[nil, nil, 0, 0]]} = pending_row(db)
-        File.rm!(agent <> ".#{unquote(missing)}")
-        retry_now.(2)
+        retry_now.(2, fn -> File.rm!(agent <> ".#{unquote(missing)}") end)
         assert eventually(fn -> List.last(pending_calls(agent)) == pending_call({:after, 30}) end)
         assert captured_ids(db) == ["before-answer", "answer request", "marked"]
       end
