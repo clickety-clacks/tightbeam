@@ -235,6 +235,76 @@ defmodule Tightbeam.Harness.Pi do
   def credential_provider, do: :opencode_go
 
   @impl true
+  def route_credential_providers(nil),
+    do: Enum.map(PiProvider.all(), & &1.id()) ++ [:local_openai]
+
+  def route_credential_providers(model) do
+    case provider_route(model) do
+      {:static, provider} -> [provider]
+      {:local, _name} -> [:local_openai]
+      :unqualified -> [credential_provider()]
+      :invalid -> []
+    end
+  end
+
+  @impl true
+  def historical_credential_provider(family) when is_binary(family) do
+    # The reserved provider namespace is durable evidence. A local name
+    # needs route evidence that is absent from the retained turn model.
+    case provider_route(%Model{family: family}) do
+      {:static, provider} -> provider
+      _ -> nil
+    end
+  end
+
+  def historical_credential_provider(nil), do: nil
+
+  @impl true
+  def route_credential_names(model, :local_openai, evidence) do
+    with {:local, name} <- provider_route(model),
+         true <- named_route_configured?(evidence, name) do
+      {:ok, [name <> ".json"]}
+    else
+      _ -> :error
+    end
+  end
+
+  def route_credential_names(_model, _provider, _evidence), do: {:ok, []}
+
+  defp provider_route(%Model{family: family}) when is_binary(family) do
+    case String.split(family, "/", parts: 2) do
+      [_model] ->
+        :unqualified
+
+      [name, model] ->
+        cond do
+          model == "" or String.trim(model) != model or String.starts_with?(model, "/") ->
+            :invalid
+
+          provider = Enum.find(PiProvider.all(), &(&1.model_prefix() == name <> "/")) ->
+            {:static, provider.id()}
+
+          Providers.validate_name(name) == {:ok, name} ->
+            {:local, name}
+
+          true ->
+            :invalid
+        end
+    end
+  end
+
+  defp provider_route(_model), do: :unqualified
+
+  defp named_route_configured?(:catalog, _name), do: true
+
+  defp named_route_configured?(target, name) do
+    case target.() do
+      {:ok, target} -> Providers.configured?(target, name)
+      {:error, _reason} -> false
+    end
+  end
+
+  @impl true
   def credential_env_vars, do: []
 
   @impl true
@@ -1009,4 +1079,11 @@ defmodule Tightbeam.Harness.Pi do
         :error
     end
   end
+
+  @impl true
+  def failure_evidence(%{"data" => %{"errorKind" => kind}}, %{origin: :turn})
+      when kind in ["pi_retry_exhausted", "pi_turn_failed"],
+      do: %{adapter_retry?: typed_turn_failures_enabled?()}
+
+  def failure_evidence(_reason, _context), do: %{}
 end

@@ -83,6 +83,82 @@ defmodule Tightbeam.TurnFailureNoticeTest do
     assert prompt =~ @limit_429
   end
 
+  test "terminal wake ownership survives later reporting and session retune", ctx do
+    reviewer = ctx.reviewer.session_key
+
+    assert {:ok, []} =
+             DB.query(ctx.db, "UPDATE sessions SET harness='pi' WHERE sessionKey=?1", [reviewer])
+
+    Application.put_env(:tightbeam, :pi_typed_turn_failures_enabled, true)
+    on_exit(fn -> Application.delete_env(:tightbeam, :pi_typed_turn_failures_enabled) end)
+
+    wake =
+      Wakes.schedule(ctx.db, %{
+        session_key: reviewer,
+        creator_session_key: ctx.lane.session_key,
+        origin: "agent:lane",
+        prompt: "review the change",
+        due_at: 1,
+        assignment_id: ctx.assignment
+      })
+
+    seq =
+      failed_turn!(ctx.db, reviewer,
+        assignment_id: ctx.assignment,
+        wake_id: wake.wake_id,
+        error: @limit_429
+      )
+
+    reason = %{"message" => @limit_429, "data" => %{"errorKind" => "pi_retry_exhausted"}}
+    context = %{origin: :turn, stage: :prompt, model: "fable", observed_at: 10}
+    assessment = Tightbeam.Harness.assess_failure("pi", reason, context)
+    assert assessment.adapter_retry?
+
+    assert {:ok, :not_retryable} =
+             DB.transaction(ctx.db, fn txn ->
+               Wakes.preserve_failed_intent_for_terminal_in_txn(
+                 txn,
+                 seq,
+                 assessment.adapter_retry?
+               )
+             end)
+
+    assert {:ok, [["adapter"]]} =
+             DB.query(ctx.db, "SELECT disposition FROM turn_terminal_retry_dispositions", [])
+
+    # A later reporter must read the terminal projection even if the display
+    # text and the session's current settings would classify differently.
+    assert {:ok, []} =
+             DB.query(ctx.db, "UPDATE sessions SET harness='claude' WHERE sessionKey=?1", [
+               reviewer
+             ])
+
+    assert {:ok, []} =
+             DB.query(ctx.db, "UPDATE turns SET error='redacted display error' WHERE seq=?1", [
+               seq
+             ])
+
+    assert :ok = Wakes.report_failed_delivery(ctx.db, seq)
+    assert {:ok, [[0]]} = DB.query(ctx.db, "SELECT count(*) FROM wake_retry_attempts")
+
+    receipt_id = "wake-undelivered:#{seq}"
+
+    assert {:ok, []} =
+             DB.query(ctx.db, "SELECT 1 FROM messages WHERE clientMessageId=?1", [receipt_id])
+
+    # Pre-upgrade rows have only the persisted display error and follow its
+    # existing failed-delivery route.
+    assert {:ok, []} =
+             DB.query(ctx.db, "DELETE FROM turn_terminal_retry_dispositions WHERE turnSeq=?1", [
+               seq
+             ])
+
+    assert :ok = Wakes.report_failed_delivery(ctx.db, seq)
+
+    assert {:ok, [[_]]} =
+             DB.query(ctx.db, "SELECT 1 FROM messages WHERE clientMessageId=?1", [receipt_id])
+  end
+
   test "health redelivery of a failed batch carrier retains its notice identity", ctx do
     {first, retried} = claim_health_redelivery!(ctx)
 

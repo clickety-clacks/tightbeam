@@ -31,24 +31,24 @@ defmodule Tightbeam.Identity.Provenance do
     do: raise(ArgumentError, "identity base directory and relative path must be strings")
 
   @doc false
-  @spec owner_for_path_at_revision(String.t(), String.t(), String.t()) :: owner()
-  def owner_for_path_at_revision(base_dir, relative_path, revision)
-      when is_binary(base_dir) and is_binary(relative_path) and is_binary(revision) do
+  # Owners of `relative_paths` at `revision`, in order. Each receipt read is a
+  # git process, so the receipts are read once, on the first path, and shared;
+  # no paths reads nothing. Each path is resolved as a single lookup would be:
+  # its own path is normalized first, then each receipt's paths are normalized
+  # lazily up to the first match, so results and errors are unchanged.
+  @spec owners_for_paths_at_revision(String.t(), [String.t()], String.t()) :: [owner()]
+  def owners_for_paths_at_revision(base_dir, relative_paths, revision)
+      when is_binary(base_dir) and is_list(relative_paths) and is_binary(revision) do
     identity_dir = identity_dir(base_dir)
-    path = identity_relative_path!(relative_path)
 
-    receipt_paths_at_revision(identity_dir, revision)
-    |> Enum.reduce(%{}, fn {_receipt_path, receipt}, owners ->
-      if Enum.any?(receipt.paths, &(identity_relative_path!(&1) == path)) do
-        Map.update(owners, path, [receipt.name], &[receipt.name | &1])
-      else
-        owners
-      end
-    end)
-    |> Map.get(path, [])
-    |> Enum.uniq()
-    |> Enum.sort()
-    |> owner_result(path)
+    {owners, _receipts} =
+      Enum.map_reduce(relative_paths, nil, fn relative_path, receipts ->
+        path = identity_relative_path!(relative_path)
+        receipts = receipts || receipt_paths_at_revision(identity_dir, revision)
+        {owner_in_receipts(receipts, path), receipts}
+      end)
+
+    owners
   end
 
   @doc false
@@ -175,6 +175,17 @@ defmodule Tightbeam.Identity.Provenance do
     if is_binary(name) and String.ends_with?(name, ".toml"),
       do: [Path.rootname(name)],
       else: []
+  end
+
+  defp owner_in_receipts(receipts, path) do
+    receipts
+    |> Enum.filter(fn {_receipt_path, receipt} ->
+      Enum.any?(receipt.paths, &(identity_relative_path!(&1) == path))
+    end)
+    |> Enum.map(fn {_receipt_path, receipt} -> receipt.name end)
+    |> Enum.uniq()
+    |> Enum.sort()
+    |> owner_result(path)
   end
 
   defp owner_result([], _path), do: :substrate

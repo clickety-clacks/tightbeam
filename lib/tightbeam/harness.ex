@@ -32,7 +32,7 @@ defmodule Tightbeam.Harness do
   #{@bundle_checklist}
   """
 
-  alias Tightbeam.Harness.Fixture
+  alias Tightbeam.Harness.{FailureEvidence, Fixture}
 
   @type target :: map()
   @type launch_plan :: keyword()
@@ -57,6 +57,13 @@ defmodule Tightbeam.Harness do
   @callback id() :: atom()
   @callback wire_name() :: String.t()
   @callback credential_provider() :: atom()
+  @callback route_credential_providers(Tightbeam.Model.t() | nil) :: [atom()]
+  @callback historical_credential_provider(String.t() | nil) :: atom() | nil
+  @callback route_credential_names(
+              Tightbeam.Model.t() | nil,
+              atom(),
+              :catalog | (-> {:ok, target()} | {:error, term()})
+            ) :: {:ok, [String.t()]} | :error
   @callback credential_env_vars() :: [String.t()]
 
   @doc """
@@ -125,16 +132,39 @@ defmodule Tightbeam.Harness do
   @callback probe_cli(target()) ::
               {:ok, %{bin: String.t(), version: String.t()}}
               | {:error, :not_found | {:exec_failed, String.t()} | launch_refusal()}
+  @type failure_context :: %{
+          required(:origin) => :turn | :compactor,
+          required(:model) => String.t() | nil,
+          required(:observed_at) => integer(),
+          optional(:stage) => term()
+        }
+  @type provider_failure_evidence :: %{
+          optional(:class) => String.t(),
+          optional(:authoritative?) => boolean(),
+          optional(:adapter_retry?) => boolean(),
+          optional(:reset_at) => integer() | nil
+        }
+
+  @doc "Interpret the registered provider's terminal error, without changing durable state."
+  @callback failure_evidence(term(), failure_context()) :: provider_failure_evidence()
+  @callback reset_deadline(term(), integer()) :: integer() | nil
   @callback classify_auth_event(map()) :: :terminal | :transient | :unknown
   @callback classify_subagent_event(map()) ::
               {:subagent_start | :subagent_stop, map()} | :skip
-  @callback fetch_catalog(map()) :: {:ok, [map()]} | {:error, term()}
+  @doc "Fetch one catalog. A positive omission count marks a usable but incomplete listing."
+  @callback fetch_catalog(map()) ::
+              {:ok, [map()]} | {:ok, [map()], pos_integer()} | {:error, term()}
 
   @callback records_tool_calls?() :: boolean()
   @doc "Whether a running turn accepts model tuning without replacing its conversation."
   @callback running_model_tuning_supported?() :: boolean()
 
-  @optional_callbacks conversation_directory: 0,
+  @optional_callbacks route_credential_providers: 1,
+                      historical_credential_provider: 1,
+                      route_credential_names: 3,
+                      failure_evidence: 2,
+                      reset_deadline: 2,
+                      conversation_directory: 0,
                       preflight_launch: 3,
                       check_launch: 3,
                       warm_home: 2,
@@ -279,14 +309,62 @@ defmodule Tightbeam.Harness do
     end
   end
 
-  defp configuration_providers(Tightbeam.Harness.Pi), do: [:opencode_go, :local_openai]
-  defp configuration_providers(module), do: [module.credential_provider()]
+  defp configuration_providers(module) do
+    cond do
+      Tightbeam.FeatureFlags.registry_routes?() -> credential_providers(module)
+      module == Tightbeam.Harness.Pi -> [:opencode_go, :local_openai]
+      true -> [module.credential_provider()]
+    end
+  end
+
+  @doc "Credential providers that may own a route on the registered adapter."
+  def credential_providers(module, model \\ nil) do
+    if Code.ensure_loaded?(module) and function_exported?(module, :route_credential_providers, 1),
+      do: module.route_credential_providers(model),
+      else: [module.credential_provider()]
+  end
+
+  @doc "Infer a credential owner from retained adapter and model evidence alone."
+  def historical_credential_provider(module, family) do
+    if function_exported?(module, :historical_credential_provider, 1) do
+      module.historical_credential_provider(family)
+    else
+      case credential_providers(module) do
+        [provider] -> provider
+        _ -> nil
+      end
+    end
+  end
+
+  @doc false
+  def route_credential_names(module, model, provider, evidence) do
+    if function_exported?(module, :route_credential_names, 3),
+      do: module.route_credential_names(model, provider, evidence),
+      else: {:ok, []}
+  end
 
   @doc "All known harness modules, including dormant entries used by onboarding."
   @spec known() :: [module()]
   def known do
     @production_registry ++ @dormant_registry ++ if(@fixture_harness?, do: [Fixture], else: [])
   end
+
+  @doc "Resolve a retained wire name, including adapters that are currently disabled."
+  def known_module(wire_name) when is_binary(wire_name) do
+    Enum.find(known(), &(&1.wire_name() == wire_name))
+  end
+
+  @doc "Resolve an enabled wire name, ID, or module for a new route."
+  @spec enabled_module(term()) :: module() | nil
+  def enabled_module(value) when is_binary(value) do
+    Enum.find(all(), &(&1.wire_name() == value))
+  end
+
+  def enabled_module(value) when is_atom(value) do
+    Enum.find(all(), &(&1 == value or &1.id() == value))
+  end
+
+  def enabled_module(_value), do: nil
 
   @doc "Whether the registered harness accepts inline image attachments in turn prompts."
   @spec inline_attachments?(atom() | binary()) :: boolean()
@@ -320,10 +398,58 @@ defmodule Tightbeam.Harness do
       raise ArgumentError, "unknown harness: #{inspect(value)}"
   end
 
+  @doc false
+  def assess_failure(harness, reason, context) do
+    FailureEvidence.assess(failure_adapter(harness), reason, context)
+  end
+
+  @doc false
+  def legacy_reset_deadline(harness, cause, observed_at) when is_binary(cause) do
+    with {:ok, evidence} <-
+           cause |> String.split(" reason=", parts: 2) |> List.last() |> JSON.decode() do
+      module = failure_adapter(harness)
+
+      deadline =
+        if module && function_exported?(module, :reset_deadline, 2) do
+          module.reset_deadline(evidence, observed_at)
+        end
+
+      # Older model holds can carry typed Claude reset evidence under any harness.
+      deadline || Tightbeam.Harness.Claude.reset_deadline(evidence, observed_at)
+    else
+      _ -> nil
+    end
+  end
+
+  def legacy_reset_deadline(_harness, _cause, _at), do: nil
+
+  defp failure_adapter(harness) do
+    Enum.find(known(), fn module ->
+      module == harness or module.id() == harness or module.wire_name() == harness
+    end)
+  end
+
+  @doc "Serialize the CLI registry for both the live route and the boot cache."
+  def cli_registry do
+    all()
+    |> Enum.map(fn module ->
+      projection = module.wire_projection() |> JSON.decode!()
+
+      case Enum.find(@registry_rows, &(&1["id"] == Atom.to_string(module.id()))) do
+        %{"providers" => providers} ->
+          Map.put(projection, "providers", Enum.map(providers, &Map.delete(&1, "setup")))
+
+        _ ->
+          projection
+      end
+    end)
+    |> JSON.encode!()
+  end
+
   @doc "Parse a wire harness name, raising instead of selecting another harness."
   @spec parse!(binary()) :: module()
   def parse!(wire_name) when is_binary(wire_name) do
-    Enum.find(all(), &(&1.wire_name() == wire_name)) ||
+    enabled_module(wire_name) ||
       raise ArgumentError,
             "unknown harness #{inspect(wire_name)}; expected one of: " <>
               Enum.map_join(all(), ", ", & &1.wire_name())

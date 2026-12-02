@@ -9,15 +9,15 @@ defmodule Tightbeam.HarnessProcess.Recovery do
   # successor set and the fence instance. A write that lands between
   # observation and settlement makes settlement change nothing and name the
   # failed guard; the caller may retry against a fresh observation.
-  def settle(db, launch_id, adapter_key, requester, receipt) do
+  def settle(db, launch_id, adapter_key, requester, receipt, reason \\ :process) do
     with {:ok, row, fence} <- observe(db, launch_id, adapter_key),
          {:ok, proof} <- proof(row, receipt) do
-      commit(db, row, fence, proof, requester)
+      commit(db, row, fence, proof, requester, reason)
     end
   end
 
   @doc false
-  def settle_process_snapshot_absence(db, launch_id, adapter_key, requester) do
+  def settle_process_snapshot_absence(db, launch_id, adapter_key, requester, reason \\ :process) do
     with {:ok, row, fence} <- observe(db, launch_id, adapter_key),
          {:ok, snapshot} <- HarnessProcess.process_snapshot(row) do
       case recorded_process_absent?(row, snapshot) do
@@ -33,7 +33,8 @@ defmodule Tightbeam.HarnessProcess.Recovery do
             row,
             fence,
             {:process_snapshot_absent, row.os_pid, row.process_group_id},
-            requester
+            requester,
+            reason
           )
       end
     end
@@ -53,7 +54,7 @@ defmodule Tightbeam.HarnessProcess.Recovery do
     end
   end
 
-  defp commit(db, observed, fence, proof, requester) do
+  defp commit(db, observed, fence, proof, requester, reason) do
     {event_kind, event_detail} =
       case proof do
         {:process_snapshot_absent, pid, process_group_id} ->
@@ -95,7 +96,7 @@ defmodule Tightbeam.HarnessProcess.Recovery do
 
           1 = DB.Txn.changes(txn)
 
-          remove_observed_fence(txn, observed.adapter_key, fence)
+          release = remove_observed_fence(txn, observed.adapter_key, fence, reason)
 
           :ok =
             EventLog.lifecycle_in_txn(
@@ -105,12 +106,12 @@ defmodule Tightbeam.HarnessProcess.Recovery do
               inspect(event_detail)
             )
 
-          {:settled, row, proof}
+          {:settled, row, proof, release}
         end
       end)
 
     case result do
-      {:ok, {:settled, row, proof}} ->
+      {:ok, {:settled, row, proof, release}} ->
         case HarnessProcess.remove_identity(row) do
           :ok ->
             :ok
@@ -124,7 +125,10 @@ defmodule Tightbeam.HarnessProcess.Recovery do
             )
         end
 
-        {:ok, %{launch_id: row.launch_id, proof: proof}}
+        settlement = %{launch_id: row.launch_id, proof: proof}
+
+        {:ok,
+         if(reason == :sweep, do: Map.put(settlement, :sweep_release, release), else: settlement)}
 
       {:ok, other} ->
         other
@@ -201,32 +205,11 @@ defmodule Tightbeam.HarnessProcess.Recovery do
     end
   end
 
-  defp remove_observed_fence(_txn, _adapter_key, :none), do: :ok
+  defp remove_observed_fence(_txn, _adapter_key, :none, _reason), do: :standing
 
-  defp remove_observed_fence(txn, adapter_key, generation) do
-    # Preserve the existing rate-limit incident fence, which has a separate owner.
-    incident_guard =
-      if DB.Txn.q(
-           txn,
-           "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='harness_health_incidents'"
-         ) == [[1]] do
-        "AND NOT EXISTS (SELECT 1 FROM harness_health_incidents WHERE state='open' AND failureClass='rate-limit-dead' AND harness || ':shared@' || host = harness_park_fences.adapterKey)"
-      else
-        ""
-      end
-
-    DB.Txn.q(
-      txn,
-      """
-      DELETE FROM harness_park_fences WHERE adapterKey=?1 AND generation=?2
-        AND NOT EXISTS (SELECT 1 FROM harness_processes WHERE adapterKey=?1 AND resolvedAt IS NULL)
-        #{incident_guard}
-      """,
-      [adapter_key, generation]
-    )
-
-    if DB.Txn.changes(txn) == 1, do: Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
-    :ok
+  defp remove_observed_fence(txn, adapter_key, _generation, reason) do
+    # guard_fence already checked the exact fence instance in this transaction.
+    HarnessProcess.release_process_fence_in_txn(txn, adapter_key, reason)
   end
 
   defp proof(row, receipt) do
@@ -310,7 +293,7 @@ defmodule Tightbeam.HarnessProcess.Recovery do
       {:ok, bytes} ->
         case String.split(bytes, "\t") do
           ["tightbeam-launch-failed-v1", launch, step, status] when launch == row.launch_id ->
-            with true <- step in ~w(fork session leader boot start_time write),
+            with true <- step in ~w(fork session leader boot start_time write writer_lock),
                  true <- String.ends_with?(status, "\n"),
                  {code, "\n"} when code > 0 <- Integer.parse(status) do
               {:ok, %{step: step, status: code}}

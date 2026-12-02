@@ -236,6 +236,13 @@ defmodule Tightbeam.AdapterCoordinator do
     :exit, reason -> {:error, {:coordinator_unavailable, reason}}
   end
 
+  @doc false
+  def commit_credential_home(server, key, commit) when is_function(commit, 0) do
+    GenServer.call(server, {:commit_credential_home, key, commit}, :infinity)
+  catch
+    :exit, reason -> {:error, {:coordinator_unavailable, reason}}
+  end
+
   @doc """
   Request planned teardown without synchronously entering the coordinator.
 
@@ -338,7 +345,7 @@ defmodule Tightbeam.AdapterCoordinator do
     keys = Map.keys(state.adapters)
     state = Enum.reduce(keys, state, &cancel_pending_starts(&1, &2))
 
-    case Tightbeam.HarnessProcess.begin_park_many(state.db, keys) do
+    case Tightbeam.HarnessProcess.begin_close_many(state.db, keys) do
       {:ok, pending} ->
         results =
           pending
@@ -537,6 +544,13 @@ defmodule Tightbeam.AdapterCoordinator do
     {:reply, result, state}
   end
 
+  def handle_call({:commit_credential_home, key, commit}, _from, state) do
+    {result, state} = do_close_adapter(key, state, :credential_replacement)
+
+    # Hold coordinator custody until the credential owner publishes the path.
+    {:reply, if(result == :ok, do: commit.(), else: result), state}
+  end
+
   def handle_call({:close_adapter, key}, _from, state) do
     {result, state} = do_close_adapter(key, state)
     {:reply, result, state}
@@ -696,7 +710,7 @@ defmodule Tightbeam.AdapterCoordinator do
   end
 
   defp do_close_adapter_one(key, state, cleanup_scope) do
-    {:ok, process_row} = Tightbeam.HarnessProcess.begin_park(state.db, key)
+    {:ok, process_row} = Tightbeam.HarnessProcess.begin_close(state.db, key)
     state = cancel_pending_starts(key, state)
 
     exited? =
@@ -754,7 +768,7 @@ defmodule Tightbeam.AdapterCoordinator do
 
     result = if reconcile_result == :already_resolved, do: :ok, else: reconcile_result
     state = retire_adapter(key, state)
-    if result == :ok, do: Tightbeam.HarnessProcess.complete_park(state.db, key)
+    :ok = Tightbeam.HarnessProcess.finish_close(state.db, key, process_row, result)
 
     {result, state}
   end
@@ -772,7 +786,7 @@ defmodule Tightbeam.AdapterCoordinator do
         cancel_pending_starts(key, state, deadline)
       end)
 
-    case Tightbeam.HarnessProcess.begin_park_many_until(state.db, keys, deadline) do
+    case Tightbeam.HarnessProcess.begin_close_many_until(state.db, keys, deadline) do
       {:ok, pending} ->
         {pending, state, :ok}
 
@@ -800,7 +814,7 @@ defmodule Tightbeam.AdapterCoordinator do
 
   # Park every recorded process group at once. A serial reduce made the
   # supervisor's 30-second shutdown allowance proportional to the number of
-  # adapters, so later keys could never even reach begin_park/2 in a busy
+  # adapters, so later keys could never even reach begin_close/2 in a busy
   # gateway shutdown.
   defp start_shutdown_tasks(pending, db) do
     Enum.map(pending, fn {key, process_row} ->

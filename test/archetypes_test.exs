@@ -299,6 +299,18 @@ defmodule Tightbeam.ArchetypesTest do
     refute manual =~ "worktree-session"
   end
 
+  test "the operating manual documents Progress as a distinct message type" do
+    manual = Archetypes.builtin_fragments()["operating-manual.md"]
+    [_, progress] = String.split(manual, "Use a Progress message to report ongoing work.", parts: 2)
+    [progress, _] = String.split(progress, "If an operation is definitively unavailable", parts: 2)
+
+    assert progress =~ "--type progress"
+    assert progress =~ "tightbeam harklight-progress"
+    assert progress =~ "`--reply`"
+    refute progress =~ ~r/\bfyi\b/i
+    refute manual =~ ~r/progress with an fyi/i
+  end
+
   test "the operating manual says a filed decision request is a complete ask with an attachable hook" do
     manual = Archetypes.builtin_fragments()["operating-manual.md"]
 

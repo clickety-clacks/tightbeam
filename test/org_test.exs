@@ -1038,6 +1038,45 @@ defmodule Tightbeam.OrgTest do
     assert rows == [["Renamed", "claude-fable-5", "high", "1m", "anthropic"]]
   end
 
+  test "a provider-only change commits even when the harness and model match", %{db: db} do
+    Application.put_env(:tightbeam, :registry_routes, true)
+
+    original =
+      Org.create(
+        db,
+        base(%{
+          session_key: "named-pi-route",
+          harness: "pi",
+          provider: "opencode_go",
+          model: Model.new("spark/model")
+        })
+      )
+
+    assert %{harness: "pi", model: model, provider: "local_openai"} =
+             Org.set_model(db, original.session_key, original.model, "local_openai")
+
+    assert model == original.model
+    assert %{provider: "local_openai"} = Org.get(db, original.session_key)
+  end
+
+  test "without registry routes a provider-only change is a duplicate", %{db: db} do
+    original =
+      Org.create(
+        db,
+        base(%{
+          session_key: "legacy-pi-route",
+          harness: "pi",
+          provider: "opencode_go",
+          model: Model.new("spark/model")
+        })
+      )
+
+    assert %{provider: "opencode_go"} =
+             Org.set_model(db, original.session_key, original.model, "local_openai")
+
+    assert %{provider: "opencode_go"} = Org.get(db, original.session_key)
+  end
+
   test "display names are unique across retained sessions and rename preserves identity", %{
     db: db
   } do
@@ -1181,7 +1220,7 @@ defmodule Tightbeam.OrgTest do
 
   test "schema constraints reject invalid enums and duplicate handles", %{db: db} do
     assert_raise Tightbeam.DB.Error, ~r/CHECK constraint/, fn ->
-      Org.create(db, base(%{session_key: "bad", harness: "other"}))
+      Org.create(db, base(%{session_key: "bad", harness: " "}))
     end
 
     Org.create(db, base(%{session_key: "one", display_name: "First handle", handle: "agent"}))

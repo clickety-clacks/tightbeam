@@ -3,6 +3,34 @@ defmodule Tightbeam.LedgerTest do
 
   alias Tightbeam.{DB, Ledger}
 
+  defmodule UnconfirmedClaimDB do
+    use GenServer
+    def start_link(db), do: GenServer.start_link(__MODULE__, db)
+    def init(db), do: {:ok, %{db: db, inject: true}}
+
+    def handle_call(
+          {:transaction_then, prepare, after_commit, opts},
+          _from,
+          %{inject: true} = state
+        ) do
+      injected = fn txn ->
+        prepare.(txn)
+        # Deliberately close this synthetic transaction before its owner can
+        # certify rollback. The claim is durable, but no runner was called.
+        Tightbeam.DB.Txn.q(txn, "COMMIT")
+        raise "deterministic unconfirmed claim outcome"
+      end
+
+      reply =
+        GenServer.call(state.db, {:transaction_then, injected, after_commit, opts}, :infinity)
+
+      {:reply, reply, %{state | inject: false}}
+    end
+
+    def handle_call(request, _from, state),
+      do: {:reply, GenServer.call(state.db, request, :infinity), state}
+  end
+
   setup do
     name = :"db_#{System.unique_integer([:positive])}"
     start_supervised!({DB, path: ":memory:", name: name})
@@ -38,6 +66,136 @@ defmodule Tightbeam.LedgerTest do
     seq
   end
 
+  test "an uncertain committed claim is reconciled, never parked or claimed twice", %{db: db} do
+    seq = enqueue!(db, "k1", "uncertain claim")
+    proxy = start_supervised!({UnconfirmedClaimDB, db})
+
+    assert {:claim_reconcile, ^seq} = Ledger.claim_next(proxy, "k1", "lane")
+
+    assert {:ok, [["running", diagnostic]]} =
+             DB.query(db, "SELECT status,error FROM turns WHERE seq=?1", [seq])
+
+    assert diagnostic =~ "deterministic unconfirmed claim outcome"
+    assert is_nil(Ledger.claim_hold(db, "k1"))
+    assert :busy = Ledger.claim_next(db, "k1", "lane")
+
+    assert {:ok, [[1]]} =
+             DB.query(
+               db,
+               "SELECT count(*) FROM turn_lifecycle_events WHERE turnSeq=?1 AND kind='claimed'",
+               [seq]
+             )
+  end
+
+  test "successful but inconclusive outcome readback holds its head without changing claim evidence",
+       %{db: db} do
+    seq = enqueue!(db, "k1", "inconclusive readback")
+
+    proxy =
+      start_supervised!(
+        {Tightbeam.ClaimRefusalDB, db: db, session_key: "k1", mode: :inconclusive_readback}
+      )
+
+    assert {:claim_refused, %{seq: ^seq, requiresReconciliation: true}} =
+             Ledger.claim_next(proxy, "k1", "lane")
+
+    assert {:ok, [["queued", nil, nil]]} =
+             DB.query(db, "SELECT status,owner,startedAt FROM turns WHERE seq=?1", [seq])
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               db,
+               "SELECT count(*) FROM turn_lifecycle_events WHERE turnSeq=?1 AND kind='claimed'",
+               [seq]
+             )
+
+    assert {:claim_refused, %{seq: ^seq, requiresReconciliation: true}} =
+             Ledger.claim_next(db, "k1", "replacement")
+  end
+
+  test "a failed uncertainty fence refuses subsequent attempts until the writer proves no effects",
+       %{db: db} do
+    seq = enqueue!(db, "k1", "failed uncertainty fence")
+
+    proxy =
+      start_supervised!(
+        {Tightbeam.ClaimRefusalDB, db: db, session_key: "k1", mode: :failed_fence}
+      )
+
+    assert_raise DB.Error, ~r/claim reconciliation writer fence failed/, fn ->
+      Ledger.claim_next(proxy, "k1", "lane")
+    end
+
+    assert {:error, %DB.Error{message: "benign fixture unusable writer fence"}} =
+             Ledger.claim_next(proxy, "k1", "replacement-lane")
+
+    assert {:ok, [["queued", nil]]} =
+             DB.query(db, "SELECT status,error FROM turns WHERE seq=?1", [seq])
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               db,
+               "SELECT count(*) FROM turn_lifecycle_events WHERE turnSeq=?1 AND kind='claimed'",
+               [seq]
+             )
+
+    :ok = GenServer.call(proxy, {:mode, :clear})
+    assert {:ok, %{seq: ^seq}} = Ledger.claim_next(proxy, "k1", "replacement-lane")
+  end
+
+  test "a generic shared callback ArgumentError is not classified as a local hold", %{db: db} do
+    seq = enqueue!(db, "k1", "shared callback failure")
+
+    proxy =
+      start_supervised!({Tightbeam.ClaimRefusalDB, db: db, session_key: "k1", mode: :shared})
+
+    assert {:error, error} = Ledger.claim_next(proxy, "k1", "lane")
+    assert %ArgumentError{} = Tightbeam.ErrorDiagnostic.classified(error)
+    assert is_nil(Ledger.claim_hold(db, "k1"))
+
+    assert {:ok, [["queued", nil]]} =
+             DB.query(db, "SELECT status,error FROM turns WHERE seq=?1", [seq])
+  end
+
+  for mode <- [:captured_start, :captured_wrong_assignment, :captured_wrong_seq] do
+    test "captured start bridge requires selected claim attribution: #{mode}", %{db: db} do
+      :ok =
+        DB.execute(db, """
+        INSERT INTO assignments
+          (id,subject,holderKey,openedBySession,openedAt,state,holderHarness,holderProvider)
+        VALUES ('asg_capture','capture','k1','k1',1,'open','claude','anthropic')
+        """)
+
+      {:ok, seq} =
+        Ledger.enqueue(db, %{
+          session_key: "k1",
+          message_id: "capture",
+          origin: "process:fixture",
+          prompt: "capture",
+          assignment_id: "asg_capture"
+        })
+
+      proxy =
+        start_supervised!(
+          {Tightbeam.ClaimRefusalDB, db: db, session_key: "k1", mode: unquote(mode)}
+        )
+
+      if unquote(mode) == :captured_start do
+        assert {:claim_refused, %{seq: ^seq}} = Ledger.claim_next(proxy, "k1", "lane")
+        assert %{seq: ^seq} = Ledger.claim_hold(db, "k1")
+      else
+        assert {:error, error} = Ledger.claim_next(proxy, "k1", "lane")
+
+        assert %Tightbeam.RowReactions.CapturedAssignmentStartInvalid{} =
+                 Tightbeam.ErrorDiagnostic.classified(error)
+
+        assert is_nil(Ledger.claim_hold(db, "k1"))
+      end
+
+      assert {:ok, [["queued"]]} = DB.query(db, "SELECT status FROM turns WHERE seq=?1", [seq])
+    end
+  end
+
   # wi_0b608f33: a lane asks for the next turn every time a turn ends, in the
   # database writer. Finding it, or finding there is none, must go through the
   # pending-turns index, not walk every turn the session ever had: on a large
@@ -50,6 +208,35 @@ defmodule Tightbeam.LedgerTest do
       :ok = Ledger.finish(db, seq, "delivered", nil, owner_lease: turn.owner_lease)
     end
 
+    {:ok, :ok} =
+      DB.transaction(db, fn txn ->
+        for n <- 1..200 do
+          Tightbeam.EventLog.append_event_in_txn(
+            txn,
+            "verb",
+            "unrelated-audit",
+            "process:fixture",
+            "k1",
+            %{n: n},
+            {:process, "fixture"},
+            n
+          )
+
+          Tightbeam.EventLog.append_event_in_txn(
+            txn,
+            "verb",
+            "resume-claim-committed",
+            "process:fixture",
+            "k1",
+            JSON.encode!(%{turnSeq: -n, ownerLease: "fixture"}),
+            {:process, "fixture"},
+            n
+          )
+        end
+
+        :ok
+      end)
+
     enqueue!(db, "k1", "next")
 
     assert {{:ok, turn}, claimed} =
@@ -61,10 +248,26 @@ defmodule Tightbeam.LedgerTest do
 
     turn_lookups =
       Enum.filter(claimed ++ busy ++ empty, fn {sql, _params} ->
-        sql =~ ~r/FROM turns(\s+AS t)?\s+WHERE\s+(t\.)?sessionKey\s*=\s*\?1/
+        sql =~
+          ~r/FROM turns(\s+AS t|\s+INDEXED BY turns_pending)?\s+WHERE\s+(t\.)?sessionKey\s*=\s*\?1/
       end)
 
     assert turn_lookups != []
+
+    receipt_lookups =
+      Enum.filter(claimed, fn {sql, _} ->
+        sql =~ "FROM events" and sql =~ "resume-claim-committed"
+      end)
+
+    assert receipt_lookups != [], "must capture the actual ordinary-claim receipt absence query"
+
+    for {sql, params} <- receipt_lookups do
+      {:ok, plan} = DB.query(db, "EXPLAIN QUERY PLAN " <> sql, params)
+      details = Enum.map_join(plan, "\n", &List.last/1)
+      assert details =~ "SEARCH events USING INDEX events_resume_claim_turn", details
+      assert details =~ "sessionKey=? AND <expr>=?", details
+      refute details =~ "USING INDEX events_session", details
+    end
 
     for {sql, params} <- turn_lookups do
       {:ok, plan} = DB.query(db, "EXPLAIN QUERY PLAN " <> sql, params)
@@ -73,6 +276,85 @@ defmodule Tightbeam.LedgerTest do
       refute details =~ "turns_session",
              "walks the session's turn history:\n#{sql}\n#{details}"
     end
+  end
+
+  for legacy <- [false, true] do
+    test "resume writer stores a JSON receipt readable by the exact lookup, legacy=#{legacy}", %{
+      db: db
+    } do
+      seq = enqueue!(db, "k1", "receipt encoding")
+
+      if unquote(legacy) do
+        {:ok, _} =
+          DB.query(db, "UPDATE turn_lifecycle_epoch SET firstTurnSeq=?1 WHERE singleton=1", [
+            seq + 1
+          ])
+      end
+
+      proxy =
+        start_supervised!({Tightbeam.ClaimRefusalDB, db: db, session_key: "k1", mode: :local})
+
+      assert {:claim_refused, %{seq: ^seq}} = Ledger.claim_next(proxy, "k1", "lane")
+      :ok = GenServer.call(proxy, {:mode, :clear})
+
+      assert {:ok, %{seq: ^seq, owner_lease: lease}} =
+               Ledger.claim_next(proxy, "k1", "lane", %{
+                 seq: seq,
+                 assignment_id: nil,
+                 principal: {:process, "fixture"}
+               })
+
+      assert {:ok, [[payload]]} =
+               DB.query(
+                 db,
+                 "SELECT payload FROM events WHERE sessionKey='k1' AND verb='resume-claim-committed'"
+               )
+
+      assert %{"v" => 1, "turnSeq" => ^seq, "ownerLease" => ^lease} = JSON.decode!(payload)
+
+      assert {:ok, [["running", nil, "process:fixture"]]} =
+               Ledger.claim_resume_receipt(db, "k1", seq)
+
+      if unquote(legacy),
+        do:
+          assert(
+            {:ok, [[0]]} =
+              DB.query(db, "SELECT count(*) FROM turn_lifecycle_events WHERE turnSeq=?1", [seq])
+          )
+    end
+  end
+
+  test "a queued head with a recovery receipt remains inconclusive on public replay", %{db: db} do
+    seq = enqueue!(db, "k1", "held receipt")
+
+    {:ok, _} =
+      DB.transaction(db, fn txn ->
+        Tightbeam.EventLog.append_event_in_txn(
+          txn,
+          "verb",
+          "resume-claim-committed",
+          "process:fixture",
+          "k1",
+          JSON.encode!(%{v: 1, turnSeq: seq, ownerLease: "synthetic-receipt"}),
+          {:process, "fixture"},
+          1
+        )
+      end)
+
+    assert {:claim_refused, %{seq: ^seq, requiresReconciliation: true}} =
+             Ledger.claim_next(db, "k1", "lane")
+
+    original = Ledger.claim_hold(db, "k1")
+    handler = Tightbeam.Gateway.handlers(%{db: db})["resume-claim"]
+    call = %{params: %{session_key: "k1", turn_seq: seq}, principal: {:process, "fixture"}}
+
+    assert %{ok: false, disposition: "reconciliation_required", turnStatus: "queued"} =
+             handler.(call)
+
+    assert Ledger.claim_hold(db, "k1") == original
+
+    assert {:ok, [["queued", nil, nil]]} =
+             DB.query(db, "SELECT status,owner,startedAt FROM turns WHERE seq=?1", [seq])
   end
 
   # Every statement the database owner runs while `fun` runs.

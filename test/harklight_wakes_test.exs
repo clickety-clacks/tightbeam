@@ -74,6 +74,10 @@ defmodule Tightbeam.HarklightWakesTest do
   @send_op "0bdb87a0-3a09-4f61-bff4-9a4a704324c8"
   @payload ~s({"request":{"protocol":2,"session_handle":"7d737f62-bbd7-4c51-978d-f6ff5b4d8146","message":{"sender_id":"sender","message_id":"request"}},"files":[]})
   @result ~s({"kind":"sent","session":"7d737f62-bbd7-4c51-978d-f6ff5b4d8146","sender_id":"sender","request":"request"})
+  # How long a test waits for something it expects: the listener manager to
+  # report a state, a retry to answer, or a polled outcome. Only a stuck run
+  # comes near it.
+  @manager_event_bound_ms 30_000
 
   setup tags do
     flag = :harklight_pending_open_enabled
@@ -901,6 +905,10 @@ defmodule Tightbeam.HarklightWakesTest do
     assert %{counts: %{listening: 0}} = HarklightWakes.retry_command(db, %{params: %{all: true}})
     refute File.exists?(agent <> ".calls")
 
+    # The startup check of the held conversation answers a retry as in
+    # progress until it has ended.
+    await_manager_state(HarklightWakes, &(&1.workers == %{} and &1.admission_queue == []))
+
     assert %{counts: %{listening: 1}} =
              HarklightWakes.retry_command(db, %{params: %{handle: @handle}})
 
@@ -1119,7 +1127,23 @@ defmodule Tightbeam.HarklightWakesTest do
     refute_received {:receipt, _}
   end
 
-  test "Agent 0.2 send settles by operation ID and binds the server item", %{db: db, call: call} do
+  test "legacy Agent Progress settles as Progress and routes replies across updates", %{db: db, call: call} do
+    assert_progress_send(db, call, "fyi", {"unknown option --local", 2})
+  end
+
+  test "Agent Progress capability selects native syntax and preserves settlement and Chat", %{
+    db: db,
+    call: call
+  } do
+    capabilities = JSON.encode!(%{
+      "cli_features" => %{"progress_kind" => true},
+      "progress_wire" => "legacy"
+    })
+
+    assert_progress_send(db, call, "progress", {capabilities, 0})
+  end
+
+  defp assert_progress_send(db, call, agent_type, capabilities) do
     new_handle = "a04e215a-59f6-45e9-801c-f28fff255dbd"
 
     metadata = %{
@@ -1136,6 +1160,9 @@ defmodule Tightbeam.HarklightWakesTest do
     }
 
     runner = fn
+      ["capabilities", "--local"] ->
+        capabilities
+
       ["journal-id"] ->
         {JSON.encode!(%{"kind" => "journal", "journal_id" => "journal-1"}), 0}
 
@@ -1151,7 +1178,7 @@ defmodule Tightbeam.HarklightWakesTest do
         "--title",
         "A new send",
         "--type",
-        "fyi",
+        ^agent_type,
         "--progress",
         "4",
         "--progress-stage",
@@ -1171,6 +1198,26 @@ defmodule Tightbeam.HarklightWakesTest do
                  HarklightLifecycle.lookup(db, key)
 
         {JSON.encode!(%{"kind" => "outcome_unknown", "op_id" => key}), 7}
+
+      [
+        "progress",
+        "--session",
+        ^new_handle,
+        "--request",
+        "server-item",
+        "--percent",
+        "42",
+        "--stage",
+        "Review",
+        "--op-id",
+        key
+      ] ->
+        {JSON.encode!(%{
+           "kind" => "committed",
+           "operation" => "progress",
+           "op_id" => key,
+           "response" => %{"message" => %{"item_id" => "server-item", "revision" => 2}}
+         }), 0}
 
       ["retry", "--op-id", key, "--journal-id", "journal-1"] ->
         {JSON.encode!(%{
@@ -1196,20 +1243,69 @@ defmodule Tightbeam.HarklightWakesTest do
       harklight_session: "new",
       sender_id: "sender",
       title: "A new send",
+      message_type: "progress",
       progress: 4,
-      progress_stage: "Start"
+      progress_stage: "Start",
+      reply: true
     }
 
-    assert %{outcome: "outcome_unknown", op_id: key} =
+    assert %{outcome: "outcome_unknown", message_type: "progress", op_id: key} =
              pending = HarklightSend.send_request(db, %{call | params: params}, runner: runner)
 
     refute Map.has_key?(pending, :message_id)
 
-    assert %{outcome: "committed", message_id: "server-item", wake_effect: "subscribed"} =
-             HarklightSend.settle(db, %{call | params: %{op_id: key}}, runner: runner)
+    assert %{
+             outcome: "committed",
+             message_id: "server-item",
+             wake_effect: "subscribed",
+             message_type: "progress",
+             message_type_label: "Progress",
+             progress_chat_notice: notice
+           } =
+             settled = HarklightSend.settle(db, %{call | params: %{op_id: key}}, runner: runner)
 
-    assert %{state: "committed", message_id: "server-item", op_id: ^key} =
+    assert get_in(settled, [:result, "prepared", "message", "message_type"]) == "progress"
+
+    assert %{
+             state: "committed",
+             message_id: "server-item",
+             op_id: ^key,
+             request: %{
+               "message" => %{"message_type" => "progress"},
+               "prepared" => ^metadata
+             }
+           } =
              HarklightLifecycle.lookup(db, "server-item")
+
+    assert notice =~ "Sent as Progress"
+
+    assert :ok =
+             HarklightWakes.capture_feed(
+               db,
+               new_handle,
+               3,
+               [feed_chat(3, "server-item", "before-update")],
+               :live
+             )
+
+    update = %{call | params: %{message_id: "server-item", percent: 42, stage: "Review"}}
+
+    assert %{outcome: "committed", message_type: "progress", revision: 2, wake_effect: "kept"} =
+             HarklightSend.change_request(db, update, "progress", runner: runner)
+
+    entry = put_in(feed_chat(5, "server-item", "after-update"), ["data", "request_revision"], 2)
+    assert :ok = HarklightWakes.capture_feed(db, new_handle, 5, [entry], :live)
+
+    assert {:ok, [["server-item", origin], ["server-item", origin]]} =
+             DB.query(
+               db,
+               """
+               SELECT entries.messageId, wakes.sessionKey FROM harklight_wake_entries entries
+               JOIN wakes ON wakes.wakeId = entries.wakeId ORDER BY entries.feedCursor
+               """
+             )
+
+    assert origin == call.session_key
   end
 
   test "Agent 0.2 Progress settles its exact operation against a migrated item", %{
@@ -1264,7 +1360,7 @@ defmodule Tightbeam.HarklightWakesTest do
     assert %{state: "pending", item_id: "item-1", journal_id: "journal-1"} =
              HarklightLifecycle.lookup_change(db, "request")
 
-    assert %{outcome: "committed", revision: 7, wake_effect: "kept"} =
+    assert %{outcome: "committed", message_type: "progress", revision: 7, wake_effect: "kept"} =
              HarklightSend.settle(db, %{call | params: %{message_id: "request"}}, runner: runner)
 
     assert_received {:retried_op, ^key}
@@ -2310,7 +2406,11 @@ defmodule Tightbeam.HarklightWakesTest do
 
     cases = [
       {Map.delete(valid, :message_type), "harklight_type_required", "--type is required"},
-      {Map.put(valid, :message_type, "notice"), "harklight_type_invalid", "fyi or request"},
+      {
+        Map.put(valid, :message_type, "notice"),
+        "harklight_type_invalid",
+        "--type must be fyi, request, or progress"
+      },
       {
         Map.merge(valid, %{message_type: "fyi", reply: false, choices: ["Ship"]}),
         "harklight_fyi_has_answer_controls",
@@ -5096,12 +5196,13 @@ defmodule Tightbeam.HarklightWakesTest do
 
     defp choose_open(db) do
       # An explicit retry is answered as in progress while the start is checked.
-      assert eventually(fn ->
-               state = :sys.get_state(HarklightWakes)
-               state.workers == %{} and state.admission_queue == []
-             end)
+      await_manager_state(HarklightWakes, &(&1.workers == %{} and &1.admission_queue == []))
+      test = self()
 
-      Task.start(fn -> HarklightWakes.retry_command(db, %{params: %{handle: @handle}}) end)
+      Task.start(fn ->
+        result = HarklightWakes.retry_command(db, %{params: %{handle: @handle}})
+        send(test, {:open_chosen, result})
+      end)
     end
 
     defp captured_ids(db) do
@@ -5139,6 +5240,12 @@ defmodule Tightbeam.HarklightWakesTest do
       start_supervised!({HarklightWakes, pending_opts(db)})
       refute eventually(fn -> File.exists?(agent <> ".calls") end, 20)
       choose_open(db)
+
+      # The retry answers once the feed has caught up, after its live position
+      # is stored.
+      assert_receive {:open_chosen, %{results: [%{outcome: "listening"}]}},
+                     @manager_event_bound_ms
+
       assert_opened(db, agent, [:prepare, {:resume, "T1"}, {:after, 30}])
       assert {:ok, [[40]]} = DB.query(db, "SELECT rev FROM harklight_feed_checkpoints")
 
@@ -5318,9 +5425,11 @@ defmodule Tightbeam.HarklightWakesTest do
           File.touch!(agent <> ".cut")
           choose_open(db)
 
-          assert eventually(fn ->
-                   {:resume, "T1"} |> pending_call() |> Kernel.in(pending_calls(agent))
-                 end)
+          # Reject only after the first read has served rows and been cut: its
+          # retry is armed once it has ended. Rejected while it still runs, it
+          # would have served nothing and the token would be prepared again.
+          await_manager_state(manager, &Map.has_key?(&1.retry_timers, @handle))
+          assert pending_call({:resume, "T1"}) in pending_calls(agent)
 
           File.touch!(agent <> ".reject")
         else
@@ -5328,8 +5437,8 @@ defmodule Tightbeam.HarklightWakesTest do
           choose_open(db)
         end
 
-        assert eventually(fn -> match?({:ok, [[30, "T1", 1, 1]]}, pending_row(db)) end, 1_000)
-        assert eventually(fn -> :sys.get_state(manager).workers == %{} end)
+        assert eventually(fn -> match?({:ok, [[30, "T1", 1, 1]]}, pending_row(db)) end)
+        await_manager_state(manager, &(&1.workers == %{}))
         count = length(pending_calls(agent))
 
         # Nothing starts it: not activation, a restart, or retrying everything.
@@ -5388,20 +5497,23 @@ defmodule Tightbeam.HarklightWakesTest do
 
         # The slow pace is read from the timer, so a loaded machine cannot use it up.
         # The ordinary ladder would try three more times first.
-        retry_now = fn calls ->
-          assert eventually(fn -> Map.has_key?(:sys.get_state(manager).retry_timers, @handle) end)
-          {timer, token} = :sys.get_state(manager).retry_timers[@handle]
+        # The timer exists only once the last attempt has ended, so changing the
+        # fixture after it cannot reach an attempt still reading the fixture.
+        retry_now = fn calls, before_retry ->
+          state = await_manager_state(manager, &Map.has_key?(&1.retry_timers, @handle))
+          {timer, token} = state.retry_timers[@handle]
           # read_timer returns false for a timer that has fired, and atoms sort
           # above numbers.
           remaining = Process.read_timer(timer)
           assert is_integer(remaining) and remaining > 300_000
           assert length(pending_calls(agent)) == calls
+          before_retry.()
           send(manager, {:retry_listener, @handle, token, :existing})
         end
 
         choose_open(db)
         assert eventually(fn -> pending_calls(agent) == [pending_call(:prepare)] end)
-        retry_now.(1)
+        retry_now.(1, fn -> :ok end)
         assert eventually(fn -> length(pending_calls(agent)) == 2 end)
         assert Enum.uniq(pending_calls(agent)) == [pending_call(:prepare)]
         assert eventually(fn -> match?({:ok, [_]}, DB.query(db, "SELECT prompt FROM wakes")) end)
@@ -5409,8 +5521,7 @@ defmodule Tightbeam.HarklightWakesTest do
         assert {:ok, [[prompt]]} = DB.query(db, "SELECT prompt FROM wakes")
         assert prompt =~ "serves every answer"
         assert {:ok, [[nil, nil, 0, 0]]} = pending_row(db)
-        File.rm!(agent <> ".#{unquote(missing)}")
-        retry_now.(2)
+        retry_now.(2, fn -> File.rm!(agent <> ".#{unquote(missing)}") end)
         assert eventually(fn -> List.last(pending_calls(agent)) == pending_call({:after, 30}) end)
         assert captured_ids(db) == ["before-answer", "answer request", "marked"]
       end
@@ -6579,8 +6690,7 @@ defmodule Tightbeam.HarklightWakesTest do
     :sys.get_state(HarklightWakes)
 
     # The gone call is a subprocess started outside the manager, so its output
-    # file is the only observation of it; poll that against the same bound
-    # rather than eventually/1's default 2s window.
+    # file is the only observation of it; poll that against the same bound.
     assert eventually(
              fn -> File.read(calls) == {:ok, "session end --session #{@handle}\n"} end,
              div(@listener_start_bound_ms, 10)
@@ -11973,7 +12083,58 @@ defmodule Tightbeam.HarklightWakesTest do
     end
   end
 
-  defp eventually(fun, attempts \\ 200)
+  # Returns the listener manager's state once `ready?` holds for it: now, or
+  # after a later callback of the manager. A sys debug hook reports each state
+  # the manager produces, so no polling window decides the outcome; a loaded
+  # runner only makes the wait longer. `ready?` runs in the manager and must not
+  # raise.
+  defp await_manager_state(manager, ready?) do
+    pid = GenServer.whereis(manager)
+    test = self()
+    id = make_ref()
+
+    debug = fn
+      :reported, _event, _name ->
+        :reported
+
+      nil, event, _name ->
+        state =
+          case event do
+            {:noreply, state} -> state
+            {:out, _reply, _to, state} -> state
+            _ -> nil
+          end
+
+        if is_map(state) and ready?.(state) do
+          send(test, {id, state})
+          :reported
+        end
+    end
+
+    :ok = :sys.install(pid, {id, debug, nil}, @manager_event_bound_ms)
+    current = :sys.get_state(pid, @manager_event_bound_ms)
+
+    state =
+      if ready?.(current) do
+        current
+      else
+        assert_receive {^id, state}, @manager_event_bound_ms
+        state
+      end
+
+    :ok = :sys.remove(pid, id, @manager_event_bound_ms)
+    state
+  end
+
+  # A positive wait polls until a deadline only a stuck run reaches, so a loaded
+  # runner only makes it slower. Polling is for what sends no event, such as an
+  # Agent subprocess's output or a row written by a timer; manager state is
+  # awaited with await_manager_state/2.
+  defp eventually(fun),
+    do: eventually_until(fun, System.monotonic_time(:millisecond) + @manager_event_bound_ms)
+
+  # An explicit attempt count polls for a fixed attempts x 10 ms. Checks that
+  # something does not happen use it for their short window.
   defp eventually(fun, 0), do: fun.()
 
   defp eventually(fun, attempts) do
@@ -11982,6 +12143,20 @@ defmodule Tightbeam.HarklightWakesTest do
     else
       Process.sleep(10)
       eventually(fun, attempts - 1)
+    end
+  end
+
+  defp eventually_until(fun, deadline) do
+    cond do
+      fun.() ->
+        true
+
+      System.monotonic_time(:millisecond) >= deadline ->
+        fun.()
+
+      true ->
+        Process.sleep(10)
+        eventually_until(fun, deadline)
     end
   end
 end

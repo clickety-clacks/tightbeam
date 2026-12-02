@@ -5,6 +5,7 @@ defmodule Tightbeam.HarklightAgentActions do
     DB,
     HarklightFailures,
     HarklightLifecycle,
+    HarklightMessageView,
     HarklightReceipts,
     HarklightSend,
     HarklightWakes,
@@ -20,7 +21,7 @@ defmodule Tightbeam.HarklightAgentActions do
          {:ok, rows} <- delivered_entries(db, call, handle, nil) do
       output =
         rows
-        |> Enum.map(fn [_wake, _turn, _request, line] -> line end)
+        |> Enum.map(fn [_wake, _turn, _request, line] -> HarklightMessageView.delivered_line(line) end)
         |> Enum.uniq()
         |> Enum.join("\n")
 

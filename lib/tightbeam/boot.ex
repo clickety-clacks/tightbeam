@@ -27,7 +27,7 @@ defmodule Tightbeam.Boot do
 
   defp boot(%{base_dir: base_dir} = config) do
     :ok = Tightbeam.DB.assert_base_admitted!(Tightbeam.DB, base_dir)
-    Tightbeam.Identity.init_after_admission!(base_dir, Tightbeam.DB)
+    Tightbeam.FirstRunTour.init_identity!(base_dir, Tightbeam.DB)
     :ok = Schema.ensure_all(Tightbeam.DB)
     _ = Tightbeam.Identity.RailScopeMigration.run!(base_dir, Tightbeam.DB)
     Tightbeam.Gateway.load_law!(config)
@@ -40,10 +40,7 @@ defmodule Tightbeam.Boot do
     _ = Ledger.recover_running()
     :ok = Escalation.recover_retired()
 
-    projections =
-      "[" <> Enum.map_join(Tightbeam.Harness.all(), ",", & &1.wire_projection()) <> "]"
-
-    write_harnesses!(base_dir, projections)
+    write_harnesses!(base_dir, Tightbeam.Harness.cli_registry())
     :ignore
   end
 

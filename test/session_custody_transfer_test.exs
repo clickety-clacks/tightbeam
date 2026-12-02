@@ -1,6 +1,19 @@
 defmodule Tightbeam.SessionCustodyTransferTest do
   use Tightbeam.TestCase, async: false
 
+  setup do
+    previous = Application.get_env(:tightbeam, :wait_links_enabled)
+    Application.put_env(:tightbeam, :wait_links_enabled, true)
+
+    on_exit(fn ->
+      if is_nil(previous),
+        do: Application.delete_env(:tightbeam, :wait_links_enabled),
+        else: Application.put_env(:tightbeam, :wait_links_enabled, previous)
+    end)
+
+    :ok
+  end
+
   alias Tightbeam.{
     DB,
     Gateway,
@@ -13,7 +26,7 @@ defmodule Tightbeam.SessionCustodyTransferTest do
     Wakes
   }
 
-  setup do
+  setup ctx do
     db = start_supervised!({DB, path: ":memory:", name: nil})
     :ok = Schema.ensure_all(db)
     {:ok, _} = DB.query(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES('owner',0,1)")
@@ -70,158 +83,206 @@ defmodule Tightbeam.SessionCustodyTransferTest do
          'old','owner',2,'question two','{}','open')
       """)
 
+    if ctx[:start_law] do
+      root =
+        Path.join(System.tmp_dir!(), "custody-start-law-#{System.unique_integer([:positive])}")
+
+      on_exit(fn -> File.rm_rf!(root) end)
+      Tightbeam.TerminalReactionFixture.load!(root, Map.keys(Gateway.handlers(%{db: db})))
+    end
+
     %{db: db, wake_id: wake.wake_id}
   end
 
-  test "operator transfer moves current custody and pending notice with replayable readback",
-       ctx do
-    {:ok, _} =
-      DB.query(ctx.db, """
-      INSERT INTO harklight_wake_handles
-        (handle,sessionKey,host,state,createdAt,updatedAt)
-      VALUES ('synthetic-handle','old','synthetic-host','active',1,1)
-      """)
+  for caller <- [{:user, "owner"}, {:session, "old"}, {:session, "holder"}] do
+    @caller caller
+    test "#{inspect(caller)} transfers custody with replayable readback",
+         ctx do
+      {:ok, _} =
+        DB.query(ctx.db, """
+        INSERT INTO harklight_wake_handles
+          (handle,sessionKey,host,state,createdAt,updatedAt)
+        VALUES ('synthetic-handle','old','synthetic-host','active',1,1)
+        """)
 
-    {:ok, _} =
-      DB.query(
-        ctx.db,
-        """
-        INSERT INTO harklight_wake_entries
-          (handle,eventId,feedCursor,senderId,messageId,entryKind,entryAuthor,rawLine,wakeId,capturedAt)
-        VALUES ('synthetic-handle','one',1,'sender','message','discussion','person','{}',?1,1)
-        """,
-        [ctx.wake_id]
-      )
+      {:ok, _} =
+        DB.query(
+          ctx.db,
+          """
+          INSERT INTO harklight_wake_entries
+            (handle,eventId,feedCursor,senderId,messageId,entryKind,entryAuthor,rawLine,wakeId,capturedAt)
+          VALUES ('synthetic-handle','one',1,'sender','message','discussion','person','{}',?1,1)
+          """,
+          [ctx.wake_id]
+        )
 
-    {:ok, _} =
-      DB.query(
-        ctx.db,
-        """
-        INSERT INTO harklight_wake_deliveries(handle,eventId,sessionKey,wakeId)
-        VALUES ('synthetic-handle','one','old',?1)
-        """,
-        [ctx.wake_id]
-      )
+      {:ok, _} =
+        DB.query(
+          ctx.db,
+          """
+          INSERT INTO harklight_wake_deliveries(handle,eventId,sessionKey,wakeId)
+          VALUES ('synthetic-handle','one','old',?1)
+          """,
+          [ctx.wake_id]
+        )
 
-    {:ok, _} =
-      DB.query(ctx.db, """
-      INSERT INTO attests(id,assignmentId,kind,bySession,ts)
-      VALUES ('att_held','asg_opened','cannot-proceed','holder',3)
-      """)
+      {:ok, _} =
+        DB.query(ctx.db, """
+        INSERT INTO attests(id,assignmentId,kind,bySession,ts)
+        VALUES ('att_held','asg_opened','cannot-proceed','holder',3)
+        """)
 
-    {:ok, _} =
-      DB.query(
-        ctx.db,
-        """
-        INSERT INTO assignment_cannot_proceed
-          (id,assignmentId,attestId,decisionRequestId,decisionWakeId,openerRef,
-           disposerRef,reason,state,createdAt)
-        VALUES ('cp_held','asg_opened','att_held','dr_asked',?1,
-                'session:old','session:old','blocked','standing',3)
-        """,
-        [ctx.wake_id]
-      )
+      {:ok, _} =
+        DB.query(
+          ctx.db,
+          """
+          INSERT INTO assignment_cannot_proceed
+            (id,assignmentId,attestId,decisionRequestId,decisionWakeId,openerRef,
+             disposerRef,reason,state,createdAt)
+          VALUES ('cp_held','asg_opened','att_held','dr_asked',?1,
+                  'session:old','session:old','blocked','standing',3)
+          """,
+          [ctx.wake_id]
+        )
 
-    params = %{from_session_key: "old", to_session_key: "successor", idempotency_key: "move-one"}
-    call = %{principal: {:user, "owner"}, params: params}
+      params = %{
+        from_session_key: "old",
+        to_session_key: "successor",
+        idempotency_key: "move-one"
+      }
 
-    result = Gateway.handlers(%{db: ctx.db})["session-custody-transfer"].(call)
-    assert is_binary(result["eventId"])
-    assert result["before"] != result["after"]
-    assert result["principal"] == "user:owner"
+      call = %{principal: @caller, params: params}
 
-    assert Enum.find(result["before"]["assignments"], &(&1["id"] == "asg_held"))[
-             "holderKey"
-           ] == "old"
+      result = Gateway.handlers(%{db: ctx.db})["session-custody-transfer"].(call)
+      assert is_binary(result["eventId"])
+      assert result["before"] != result["after"]
+      assert result["principal"] == "#{elem(@caller, 0)}:#{elem(@caller, 1)}"
 
-    assert Enum.find(result["after"]["assignments"], &(&1["id"] == "asg_held"))[
-             "holderKey"
-           ] == "successor"
+      assert Enum.find(result["before"]["assignments"], &(&1["id"] == "asg_held"))[
+               "holderKey"
+             ] == "old"
 
-    assert rows(
-             ctx.db,
-             "SELECT id,holderKey,openedBySession,currentOpenerSessionKey FROM assignments ORDER BY id"
-           ) ==
-             [
-               ["asg_held", "successor", "holder", nil],
-               ["asg_opened", "holder", "old", "successor"]
+      assert Enum.find(result["after"]["assignments"], &(&1["id"] == "asg_held"))[
+               "holderKey"
+             ] == "successor"
+
+      assert rows(
+               ctx.db,
+               "SELECT id,holderKey,openedBySession,currentOpenerSessionKey FROM assignments ORDER BY id"
+             ) ==
+               [
+                 ["asg_held", "successor", "holder", nil],
+                 ["asg_opened", "holder", "old", "successor"]
+               ]
+
+      assert rows(
+               ctx.db,
+               "SELECT id,raiserSessionKey,currentRaiserSessionKey,expecterSessionKey,currentExpecterSessionKey FROM decision_requests ORDER BY id"
+             ) ==
+               [
+                 ["dr_asked", "holder", nil, "old", "successor"],
+                 ["dr_raised", "old", "successor", "holder", nil]
+               ]
+
+      assert rows(
+               ctx.db,
+               "SELECT sessionKey,creatorSessionKey FROM wakes WHERE wakeId='#{ctx.wake_id}'"
+             ) ==
+               [["successor", nil]]
+
+      assert rows(
+               ctx.db,
+               "SELECT sessionKey,currentRecipientSessionKey,wakeId FROM harklight_wake_deliveries"
+             ) == [["old", "successor", ctx.wake_id]]
+
+      assert rows(
+               ctx.db,
+               "SELECT sessionKey,currentReceiverSessionKey FROM harklight_wake_handles"
+             ) == [["old", "successor"]]
+
+      assert rows(ctx.db, "SELECT openerRef,disposerRef FROM assignment_cannot_proceed") ==
+               [["session:old", "session:successor"]]
+
+      assert SessionCustodyTransfer.handle(ctx.db, call) == result
+
+      assert rows(
+               ctx.db,
+               "SELECT COUNT(*) FROM lifecycle_events WHERE kind='session_custody_transferred'"
+             ) ==
+               [[1]]
+
+      assert %{code: "idempotency_conflict"} =
+               SessionCustodyTransfer.handle(ctx.db, %{
+                 call
+                 | params: %{params | to_session_key: "holder"}
+               })
+
+      assert :ok = Schema.ensure_all(ctx.db)
+    end
+
+    test "#{inspect(caller)} parent correction preserves real caller", ctx do
+      call = %{
+        principal: @caller,
+        params: %{
+          from_session_key: "old",
+          to_session_key: "successor",
+          parent_session_key: "holder",
+          idempotency_key: "move-with-parent"
+        }
+      }
+
+      result = SessionCustodyTransfer.handle(ctx.db, call)
+      assert is_binary(result["eventId"])
+      assert result["before"]["currentParent"] == nil
+      assert result["after"]["currentParent"] == "holder"
+
+      assert rows(ctx.db, "SELECT principalKind,principalRef FROM session_reparent_events") == [
+               [to_string(elem(@caller, 0)), "#{elem(@caller, 0)}:#{elem(@caller, 1)}"]
              ]
 
-    assert rows(
-             ctx.db,
-             "SELECT id,raiserSessionKey,currentRaiserSessionKey,expecterSessionKey,currentExpecterSessionKey FROM decision_requests ORDER BY id"
-           ) ==
-             [
-               ["dr_asked", "holder", nil, "old", "successor"],
-               ["dr_raised", "old", "successor", "holder", nil]
-             ]
+      assert result["after"]["coordinationParents"]["asg_held"] == "holder"
 
-    assert rows(
-             ctx.db,
-             "SELECT sessionKey,creatorSessionKey FROM wakes WHERE wakeId='#{ctx.wake_id}'"
-           ) ==
-             [["successor", nil]]
+      assert rows(ctx.db, "SELECT holderKey FROM assignments WHERE id='asg_held'") ==
+               [["successor"]]
 
-    assert rows(
-             ctx.db,
-             "SELECT sessionKey,currentRecipientSessionKey,wakeId FROM harklight_wake_deliveries"
-           ) == [["old", "successor", ctx.wake_id]]
+      assert SessionCustodyTransfer.handle(ctx.db, call) == result
+      assert rows(ctx.db, "SELECT COUNT(*) FROM session_reparent_events") == [[1]]
 
-    assert rows(
-             ctx.db,
-             "SELECT sessionKey,currentReceiverSessionKey FROM harklight_wake_handles"
-           ) == [["old", "successor"]]
+      assert %{code: "idempotency_conflict"} =
+               SessionCustodyTransfer.handle(ctx.db, %{
+                 call
+                 | params: %{call.params | parent_session_key: "successor"}
+               })
 
-    assert rows(ctx.db, "SELECT openerRef,disposerRef FROM assignment_cannot_proceed") ==
-             [["session:old", "session:successor"]]
-
-    assert SessionCustodyTransfer.handle(ctx.db, call) == result
-
-    assert rows(
-             ctx.db,
-             "SELECT COUNT(*) FROM lifecycle_events WHERE kind='session_custody_transferred'"
-           ) ==
-             [[1]]
-
-    assert %{code: "idempotency_conflict"} =
-             SessionCustodyTransfer.handle(ctx.db, %{
-               call
-               | params: %{params | to_session_key: "holder"}
-             })
-
-    assert :ok = Schema.ensure_all(ctx.db)
+      assert rows(ctx.db, "SELECT COUNT(*) FROM session_reparent_events") == [[1]]
+    end
   end
 
-  test "optional parent correction commits with custody and replays one exact readback", ctx do
-    call = %{
+  test "custody transfer updates the item version and decision wait target", ctx do
+    before_item =
+      Tightbeam.StateResources.query_work_item(ctx.db, "wi_transfer", %{
+        principal: {:user, "owner"}
+      })
+
+    Gateway.handlers(%{db: ctx.db})["session-custody-transfer"].(%{
       principal: {:user, "owner"},
       params: %{
         from_session_key: "old",
         to_session_key: "successor",
-        parent_session_key: "holder",
-        idempotency_key: "move-with-parent"
+        idempotency_key: "wait-link-transfer"
       }
-    }
+    })
 
-    result = SessionCustodyTransfer.handle(ctx.db, call)
-    assert is_binary(result["eventId"])
-    assert result["before"]["currentParent"] == nil
-    assert result["after"]["currentParent"] == "holder"
-    assert result["after"]["coordinationParents"]["asg_held"] == "holder"
+    after_item =
+      Tightbeam.StateResources.query_work_item(ctx.db, "wi_transfer", %{
+        principal: {:user, "owner"}
+      })
 
-    assert rows(ctx.db, "SELECT holderKey FROM assignments WHERE id='asg_held'") ==
-             [["successor"]]
-
-    assert SessionCustodyTransfer.handle(ctx.db, call) == result
-    assert rows(ctx.db, "SELECT COUNT(*) FROM session_reparent_events") == [[1]]
-
-    assert %{code: "idempotency_conflict"} =
-             SessionCustodyTransfer.handle(ctx.db, %{
-               call
-               | params: %{call.params | parent_session_key: "successor"}
-             })
-
-    assert rows(ctx.db, "SELECT COUNT(*) FROM session_reparent_events") == [[1]]
+    assert after_item.row_version > before_item.row_version
+    principal = %{kind: "user", id: "owner", is_admin: false}
+    {:ok, request} = Tightbeam.WaitLinks.request(%{}, "decision", "dr_asked")
+    {:ok, page} = Tightbeam.WaitLinks.page(ctx.db, "decision", "dr_asked", principal, request)
+    assert hd(page.items).to["id"] == "successor"
   end
 
   test "item ownership follows explicit open links, not transferred assignment membership", ctx do
@@ -265,7 +326,11 @@ defmodule Tightbeam.SessionCustodyTransferTest do
 
     assert version > 1
     assert rows(ctx.db, "SELECT * FROM work_items WHERE id<>'wi_bare' ORDER BY id") == before
-    assert rows(ctx.db, "SELECT workItemId FROM work_item_versions") == [["wi_bare"]]
+    # The other item keeps its owner; its transferred question still changes the wait summary.
+    assert rows(ctx.db, "SELECT workItemId FROM work_item_versions ORDER BY workItemId") == [
+             ["wi_bare"],
+             ["wi_transfer"]
+           ]
 
     assert rows(ctx.db, "SELECT holderKey FROM assignments WHERE id='asg_held'") == [
              ["successor"]
@@ -390,12 +455,12 @@ defmodule Tightbeam.SessionCustodyTransferTest do
     assert rows(ctx.db, "SELECT COUNT(*) FROM session_reparent_events") == [[0]]
   end
 
-  test "non-operator and cross-owner calls cannot transfer custody", ctx do
+  test "unknown session and cross-owner calls cannot transfer custody", ctx do
     params = %{from_session_key: "old", to_session_key: "successor", idempotency_key: "refuse"}
 
-    assert %{code: "user_principal_required"} =
+    assert %{code: "not_authorized"} =
              SessionCustodyTransfer.handle(ctx.db, %{
-               principal: {:session, "holder"},
+               principal: {:session, "missing"},
                params: params
              })
 
@@ -403,6 +468,274 @@ defmodule Tightbeam.SessionCustodyTransferTest do
              SessionCustodyTransfer.handle(ctx.db, %{principal: {:user, "other"}, params: params})
 
     assert rows(ctx.db, "SELECT holderKey FROM assignments WHERE id='asg_held'") == [["old"]]
+  end
+
+  for empty <- [false, true],
+      caller <- [{:user, "owner"}, {:session, "old"}],
+      carried <- [false, true] do
+    @carried_start carried
+    @empty_start empty
+    @start_caller caller
+    @tag start_law: true
+    test "first start survives transfer empty=#{empty} caller=#{inspect(caller)} wake=#{carried}",
+         ctx do
+      if @empty_start do
+        DB.query(ctx.db, "UPDATE assignments SET openedBySession='old' WHERE id='asg_held'", [])
+      end
+
+      first = claim_assignment_turn(ctx.db, "old", "initial-start")
+
+      assert :ok =
+               Ledger.finish(ctx.db, first.seq, "delivered", nil, owner_lease: first.owner_lease)
+
+      original =
+        rows(
+          ctx.db,
+          "SELECT event,facts FROM row_reaction_events WHERE eventId='assignment-start:asg_held'"
+        )
+
+      assert [[_, _]] = original
+
+      actions =
+        rows(
+          ctx.db,
+          "SELECT id FROM row_reaction_actions WHERE eventId='assignment-start:asg_held' ORDER BY id"
+        )
+
+      if @empty_start, do: assert(actions == []), else: assert(length(actions) == 1)
+
+      assert %{"eventId" => _} =
+               SessionCustodyTransfer.handle(ctx.db, %{
+                 principal: @start_caller,
+                 params: %{
+                   from_session_key: "old",
+                   to_session_key: "successor",
+                   idempotency_key: "start-custody"
+                 }
+               })
+
+      second = claim_assignment_turn(ctx.db, "successor", "successor-start", @carried_start)
+      assert second.seq != first.seq
+
+      assert rows(
+               ctx.db,
+               "SELECT event,facts FROM row_reaction_events WHERE eventId='assignment-start:asg_held'"
+             ) == original
+
+      assert rows(
+               ctx.db,
+               "SELECT id FROM row_reaction_actions WHERE eventId='assignment-start:asg_held' ORDER BY id"
+             ) == actions
+
+      assert :ok =
+               Ledger.finish(ctx.db, second.seq, "delivered", nil,
+                 owner_lease: second.owner_lease
+               )
+    end
+  end
+
+  for carried <- [false, true] do
+    @reference_carried carried
+    @tag start_law: true
+    test "a prior nonholder reference does not consume first start wake=#{carried}", ctx do
+      reference =
+        claim_assignment_turn(ctx.db, "holder", "nonholder-reference", @reference_carried)
+
+      assert :ok =
+               Ledger.finish(ctx.db, reference.seq, "delivered", nil,
+                 owner_lease: reference.owner_lease
+               )
+
+      assert rows(
+               ctx.db,
+               "SELECT eventId FROM row_reaction_events WHERE eventId='assignment-start:asg_held'"
+             ) == []
+
+      first = claim_assignment_turn(ctx.db, "old", "genuine-holder-start")
+
+      assert [[encoded]] =
+               rows(
+                 ctx.db,
+                 "SELECT event FROM row_reaction_events WHERE eventId='assignment-start:asg_held'"
+               )
+
+      assert get_in(JSON.decode!(encoded), ["source", "id"]) == first.seq
+
+      assert [[1]] =
+               rows(
+                 ctx.db,
+                 "SELECT COUNT(*) FROM row_reaction_actions WHERE eventId='assignment-start:asg_held'"
+               )
+
+      assert :ok =
+               Ledger.finish(ctx.db, first.seq, "delivered", nil, owner_lease: first.owner_lease)
+    end
+  end
+
+  @tag start_law: true
+  test "delivered first-start notice is not re-elected for a successor", ctx do
+    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
+    start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
+    first = claim_assignment_turn(ctx.db, "old", "delivered-start")
+
+    assert :ok =
+             Ledger.finish(ctx.db, first.seq, "delivered", nil, owner_lease: first.owner_lease)
+
+    [[notice]] =
+      rows(
+        ctx.db,
+        "SELECT json_extract(result,'$.wake_id') FROM row_reaction_actions WHERE eventId='assignment-start:asg_held' AND family='r01-attest-notice'"
+      )
+
+    _ = NoticeBatcher.recover(ctx.db, System.system_time(:millisecond) + 1000)
+    assert Wakes.get(ctx.db, notice).delivered_turn_seq != nil
+    assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+
+    original =
+      rows(
+        ctx.db,
+        "SELECT event,facts FROM row_reaction_events WHERE eventId='assignment-start:asg_held'"
+      )
+
+    effects =
+      rows(
+        ctx.db,
+        "SELECT id,status,result FROM row_reaction_actions WHERE eventId='assignment-start:asg_held' ORDER BY id"
+      )
+
+    assert %{"eventId" => _} =
+             SessionCustodyTransfer.handle(ctx.db, %{
+               principal: {:user, "owner"},
+               params: %{
+                 from_session_key: "old",
+                 to_session_key: "successor",
+                 idempotency_key: "delivered-custody"
+               }
+             })
+
+    second = claim_assignment_turn(ctx.db, "successor", "delivered-successor")
+
+    assert rows(
+             ctx.db,
+             "SELECT event,facts FROM row_reaction_events WHERE eventId='assignment-start:asg_held'"
+           ) == original
+
+    assert rows(
+             ctx.db,
+             "SELECT id,status,result FROM row_reaction_actions WHERE eventId='assignment-start:asg_held' ORDER BY id"
+           ) == effects
+
+    assert :ok =
+             Ledger.finish(ctx.db, second.seq, "delivered", nil, owner_lease: second.owner_lease)
+  end
+
+  @tag start_law: true
+  test "legacy started history across holders does not manufacture a retrospective election",
+       ctx do
+    DB.query(ctx.db, "UPDATE assignments SET openedBySession='old' WHERE id='asg_held'", [])
+    first = claim_assignment_turn(ctx.db, "old", "legacy-start")
+
+    assert :ok =
+             Ledger.finish(ctx.db, first.seq, "delivered", nil, owner_lease: first.owner_lease)
+
+    assert rows(
+             ctx.db,
+             "SELECT id FROM row_reaction_actions WHERE eventId='assignment-start:asg_held'"
+           ) == []
+
+    DB.query(
+      ctx.db,
+      "DELETE FROM row_reaction_events WHERE eventId='assignment-start:asg_held'",
+      []
+    )
+
+    assert %{"eventId" => _} =
+             SessionCustodyTransfer.handle(ctx.db, %{
+               principal: {:user, "owner"},
+               params: %{
+                 from_session_key: "old",
+                 to_session_key: "successor",
+                 idempotency_key: "legacy-custody"
+               }
+             })
+
+    second = claim_assignment_turn(ctx.db, "successor", "legacy-successor")
+
+    assert rows(
+             ctx.db,
+             "SELECT eventId FROM row_reaction_events WHERE eventId='assignment-start:asg_held'"
+           ) == []
+
+    assert :ok =
+             Ledger.finish(ctx.db, second.seq, "delivered", nil, owner_lease: second.owner_lease)
+  end
+
+  @tag start_law: true
+  test "an inconsistent captured start still refuses without rewriting history", ctx do
+    first = claim_assignment_turn(ctx.db, "old", "corrupt-start")
+
+    DB.query(
+      ctx.db,
+      "UPDATE row_reaction_events SET event=json_set(event,'$.generation',-1) WHERE eventId='assignment-start:asg_held'",
+      []
+    )
+
+    before =
+      rows(
+        ctx.db,
+        "SELECT event FROM row_reaction_events WHERE eventId='assignment-start:asg_held'"
+      )
+
+    assert {:error,
+            %Tightbeam.RowReactions.CapturedAssignmentStartInvalid{
+              message: "inconsistent captured assignment start"
+            }} =
+             DB.transaction(ctx.db, &Tightbeam.RowReactions.turn_started_in_txn(&1, first.seq))
+
+    assert rows(
+             ctx.db,
+             "SELECT event FROM row_reaction_events WHERE eventId='assignment-start:asg_held'"
+           ) == before
+  end
+
+  defp claim_assignment_turn(db, holder, message, carried \\ false) do
+    wake_id =
+      if carried do
+        {:ok, wake} =
+          DB.transaction(db, fn txn ->
+            Wakes.schedule_in_txn(txn, %{
+              session_key: holder,
+              origin: "process:tightbeam",
+              prompt: "Continue assigned work",
+              due_at: 0,
+              assignment_id: "asg_held"
+            })
+          end)
+
+        wake.wake_id
+      end
+
+    {:ok, seq} =
+      Ledger.enqueue(db, %{
+        session_key: holder,
+        message_id: message,
+        origin: "process:tightbeam",
+        prompt: "Continue assigned work",
+        assignment_id: "asg_held",
+        wake_id: wake_id
+      })
+
+    if wake_id do
+      {:ok, _} =
+        DB.query(db, "UPDATE wakes SET state='fired',deliveredTurnSeq=?2 WHERE wakeId=?1", [
+          wake_id,
+          seq
+        ])
+    end
+
+    assert {:ok, turn} = Ledger.claim_next(db, holder, "custody-continuity")
+    assert turn.seq == seq
+    turn
   end
 
   defp rows(db, sql) do

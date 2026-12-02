@@ -73,6 +73,7 @@ defmodule Tightbeam.Placement do
   alias Tightbeam.{
     AdminProjection,
     Archetypes,
+    Credentials,
     DB,
     Harness,
     HarnessHealth,
@@ -1403,7 +1404,7 @@ defmodule Tightbeam.Placement do
 
     target = harness_target(config, host, host_config, sh)
 
-    projected_home = Homes.home_path(host_config.base_dir, host, module.id())
+    projected_home = Credentials.resolved_home(config, target, module.id(), "shared")
 
     with {:ok, _} <- cursor_locality_before_kind(module, target, projected_home),
          kind = credential_kind(config, module.credential_provider(), host, module.wire_name()),
@@ -1415,6 +1416,7 @@ defmodule Tightbeam.Placement do
         module,
         target,
         checked_opts,
+        projected_home,
         identity_name,
         host,
         host_config,
@@ -1429,6 +1431,7 @@ defmodule Tightbeam.Placement do
          module,
          target,
          checked_opts,
+         projected_home,
          identity_name,
          host,
          host_config,
@@ -1438,7 +1441,7 @@ defmodule Tightbeam.Placement do
     lineage = "tb1-" <> Base.url_encode64("#{harness}@#{host}", padding: false)
 
     deliver_opts =
-      []
+      [resolved_home: projected_home]
       |> then(&if(config[:sh], do: Keyword.put(&1, :sh, config.sh), else: &1))
       |> then(&if(config[:sh_out], do: Keyword.put(&1, :sh_out, config.sh_out), else: &1))
 
@@ -1546,6 +1549,19 @@ defmodule Tightbeam.Placement do
         |> Keyword.put(:on_guidance_verified, fn session_id ->
           module.verify_session_identity_hook(target, session_id)
         end)
+      else
+        base
+      end
+
+    base =
+      if Map.get(config, :provider_accounts_enabled, false) and
+           function_exported?(module, :conversation_directory, 0) do
+        slot_home = Homes.home_path(host_config.base_dir, host, harness)
+
+        base
+        |> Keyword.put(:account_writer_lock, Homes.account_writer_lock(slot_home))
+        |> Keyword.put(:account_writer_home, slot_home)
+        |> Keyword.put(:account_writer_target, target)
       else
         base
       end
@@ -1747,22 +1763,91 @@ defmodule Tightbeam.Placement do
 
   @doc """
   Resolve and execute a harness CLI's version command without contacting the
-  harness service. Codex prefers the projected operator-controlled shim.
+  harness service. A gateway config supplies the local installed-adapter
+  context. A CLI bin directory alone performs standalone detection.
   """
-  @spec harness_binary_probe(atom(), String.t(), keyword()) ::
+  @spec harness_binary_probe(atom(), map() | String.t(), keyword()) ::
           {:ok, %{bin: String.t(), version: String.t()}}
           | {:error, :not_found}
           | {:error, {:exec_failed, String.t()}}
           | {:error, Harness.launch_refusal()}
-  def harness_binary_probe(harness, cli_bin, opts \\ []) do
-    module = Harness.module!(harness)
+  def harness_binary_probe(harness, config_or_bin, opts \\ [])
 
-    Harness.probe_cli(module, %{
+  def harness_binary_probe(harness, %{base_dir: base_dir} = config, opts) do
+    module = Harness.module!(harness)
+    host = local_host_name()
+    local = %{base_dir: base_dir, ssh: nil}
+    context = harness_target(config, host, local, Map.get(config, :sh, &system_cmd/1))
+
+    target =
+      context
+      |> Map.merge(binary_probe_target(local_cli_bin(config), opts))
+      |> Map.merge(%{
+        cwd: Map.get(config, :cwd, File.cwd!()),
+        selector_run: config[:sh_out] || (&system_cmd_out/1),
+        boot?: Keyword.get(opts, :boot?, false),
+        local_probe_env: fn names -> local_probe_env(config, host, module.wire_name(), names) end
+      })
+
+    Harness.probe_cli(module, target)
+  end
+
+  def harness_binary_probe(harness, cli_bin, opts) do
+    Harness.probe_cli(Harness.module!(harness), binary_probe_target(cli_bin, opts))
+  end
+
+  defp binary_probe_target(cli_bin, opts) do
+    %{
       cli_bin: cli_bin,
       find_executable: Keyword.get(opts, :find_executable, &System.find_executable/1),
       timeout: Keyword.get(opts, :timeout, 2_000),
       run: Keyword.get(opts, :run, &system_cmd/1)
-    })
+    }
+  end
+
+  defp local_probe_env(config, host, harness, names) do
+    {dirs, overrides} =
+      read_local_probe_settings(config, fn read ->
+        dirs =
+          read.("SELECT dir FROM host_toolchain_dirs WHERE host=?1 ORDER BY position", [host])
+          |> Enum.map(fn [dir] -> dir end)
+
+        names_sql = Enum.map_join(names, ",", fn _ -> "?" end)
+
+        overrides =
+          read.(
+            """
+            SELECT name,value FROM harness_env_overlays
+            WHERE host=? AND harness=? AND name IN (#{names_sql})
+            ORDER BY name
+            """,
+            [host, harness | names]
+          )
+          |> Enum.map(fn [name, value] -> {name, value} end)
+
+        {dirs, overrides}
+      end)
+
+    local = if dirs == [], do: %{ssh: nil}, else: %{ssh: nil, toolchain_dirs: dirs}
+    [{"PATH", adapter_path(config, local)} | overrides]
+  end
+
+  defp read_local_probe_settings(%{db: db}, read) when not is_nil(db) do
+    read.(fn sql, params ->
+      {:ok, rows} = DB.query(db, sql, params)
+      rows
+    end)
+  end
+
+  defp read_local_probe_settings(config, read) do
+    # The installed-adapter preflight runs before the database owner starts.
+    # Read only the existing local executable settings.
+    case Tightbeam.LiveBaseAdmission.read_existing_state(config.base_dir, fn conn ->
+           read.(&DB.run_query(conn, &1, &2))
+         end) do
+      {:ok, settings} -> settings
+      :absent -> {[], []}
+    end
   end
 
   defp auth_event_handler(config, host, module) do
@@ -1936,8 +2021,6 @@ defmodule Tightbeam.Placement do
       raise ArgumentError, "Cursor execution identity is local-only; SSH hosts are unsupported"
     end
 
-    home = Homes.home_path(host_config.base_dir, host, harness)
-
     sh = Keyword.get(opts, :sh, &system_cmd/1)
 
     sh_out =
@@ -1970,18 +2053,25 @@ defmodule Tightbeam.Placement do
       default_model: Keyword.get(opts, :model) || Map.get(config, :default_model)
     }
 
+    target = %{
+      base_dir: config.base_dir,
+      host_config: host_config,
+      host_name: host,
+      sh: sh,
+      sh_out: sh_out
+    }
+
+    home =
+      Keyword.get_lazy(opts, :resolved_home, fn ->
+        Credentials.resolved_home(config, target, harness, "shared")
+      end)
+
     result =
-      module.reconcile_home(
-        %{
-          base_dir: config.base_dir,
-          host_config: host_config,
-          host_name: host,
-          sh: sh,
-          sh_out: sh_out
-        },
-        home,
-        desired
-      )
+      if home == Homes.home_path(host_config.base_dir, host, harness) do
+        module.reconcile_home(target, home, desired)
+      else
+        Homes.project_account(target, desired, "shared", home)
+      end
 
     cursor_rails_sha256 =
       if harness == :cursor do

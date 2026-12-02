@@ -1,0 +1,37 @@
+#!/usr/bin/env python3
+"""Drop one successful send response after the real server commits and receives a reply."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import uuid
+
+args = sys.argv[1:]
+real = os.environ["E2E_REAL_AGENT"]
+marker = Path(os.environ["E2E_INJECT_FLAG"])
+if "--execute" not in args or marker.exists():
+    os.execv(real, [real, *args])
+
+result = subprocess.run([real, *args], capture_output=True, check=True)
+commit = json.loads(result.stdout)
+assert commit["kind"] == "committed"
+shared = commit["item_id"]
+receiver = Path(os.environ["E2E_RECEIVER"])
+origin = "https://localhost:" + os.environ["HARKLIGHT_DEVICE_PORT"]
+recipients = commit.get("response", {}).get("recipients")
+features = "shared_messages,groups" if isinstance(recipients, dict) and recipients.get("kind") == "group" else "shared_messages"
+curl = [
+    "curl", "--silent", "--show-error", "--fail-with-body", "--cacert", os.environ["HARKLIGHT_CA_FILE"],
+    "--cert", str(receiver / "identity.pem"), "--key", str(receiver / "identity.key"),
+    "-H", "Harklight-Features: " + features,
+]
+rows = json.loads(subprocess.check_output([*curl, origin + "/v2/inbox"]))["items"]
+item = next(row["item_id"] for row in rows if (row.get("shared") or {}).get("shared_id") == shared)
+subprocess.run([
+    *curl, "-H", "Idempotency-Key: " + str(uuid.uuid4()), "-H", "Content-Type: application/json",
+    "--data", '{"text":"Reply before the send report"}', origin + f"/v2/items/{item}/replies",
+], capture_output=True, check=True)
+marker.write_text(shared)
+print(json.dumps({"kind": "outcome_unknown", "op_id": commit["op_id"]}))
+sys.exit(7)

@@ -13,7 +13,10 @@ defmodule Tightbeam.Rules do
   A nil fact never satisfies any operator, including `ne` and `not_in`.
   An empty list is present, however: `caller.roles not_in ["admin"]` fires
   for a caller holding no roles, and `assignment.verdicts not_in
-  ["reviewed-clean"]` fires for an assignment with no verdicts. List facts are
+  ["reviewed-clean"]` fires for an assignment with no verdicts. With the
+  `subtree_rules` switch on, `contains` is also accepted on text and list
+  facts: it holds when any item contains any of the given texts, ignoring
+  case, as plain text (no patterns). List facts are
   `caller.roles`, `assignment.verdicts`,
   `assignment.independent_verdict_kinds`,
   `assignment.qualifying_review_verdict_kinds`,
@@ -54,13 +57,15 @@ defmodule Tightbeam.Rules do
     Devices,
     Escalation,
     EventLog,
+    FeatureFlags,
     ObligationFacts,
     Org,
     RailEpisodes,
     RailRemedy,
     RailScript,
     RuleRuntime,
-    Roles
+    Roles,
+    SubtreeScope
   }
 
   import Bitwise
@@ -239,6 +244,8 @@ defmodule Tightbeam.Rules do
     "verifier.holder_is_other" => :bool
   }
   @operators ~w(eq ne gt gte lt lte in not_in)
+  # Admitted only while role-scoped rules are switched on.
+  @subtree_operators ~w(contains)
   @predicate_binding_keys ~w(
     workItemId assignmentId decisionRequestId artifact
     conditionKind conditionScope conditionAfterId conditionFactId
@@ -488,7 +495,11 @@ defmodule Tightbeam.Rules do
             reason: "duplicate name"
           })
 
-          mark_unavailable([rule.verb], rule.source, unavailable_scope(law_base, rule.owner))
+          mark_unavailable(
+            [rule.verb],
+            rule.source,
+            unavailable_scope(law_base, rule.owner, Map.get(rule, :roles, []))
+          )
 
           true
         else
@@ -499,7 +510,11 @@ defmodule Tightbeam.Rules do
     policies =
       Enum.reject(policies, fn policy ->
         if duplicates[policy.name] > 1 do
-          mark_unavailable(verbs, policy.source, unavailable_scope(law_base, policy.owner))
+          mark_unavailable(
+            verbs,
+            policy.source,
+            unavailable_scope(law_base, policy.owner, Map.get(policy, :roles, []))
+          )
 
           Enum.each(verbs, fn verb ->
             record_unavailable_verb(%{
@@ -519,11 +534,7 @@ defmodule Tightbeam.Rules do
     rules =
       Enum.filter(rules, fn rule ->
         try do
-          validate_producer_existence!(rule)
-          validate_remedy_reachability!(rule, rules, verbs)
-
-          if rule.remedy && not escaping_static_producer?(rule),
-            do: validate_producer_cycles!(rule, rules)
+          validate_rule_graph!(rule, rules, verbs)
 
           true
         rescue
@@ -538,7 +549,11 @@ defmodule Tightbeam.Rules do
               reason: Exception.message(error)
             })
 
-            mark_unavailable([rule.verb], rule.source, unavailable_scope(law_base, rule.owner))
+            mark_unavailable(
+              [rule.verb],
+              rule.source,
+              unavailable_scope(law_base, rule.owner, Map.get(rule, :roles, []))
+            )
 
             false
         end
@@ -555,7 +570,8 @@ defmodule Tightbeam.Rules do
       reactions: reactions,
       declarations: declarations,
       revision: identity_manifest_sha,
-      active_admission_contract: %{"attest" => "legacy"}
+      active_admission_contract: %{"attest" => "legacy"},
+      saved_rule_loader: %{base_dir: base_dir, verbs: verbs}
     })
 
     RuleRuntime.install_admission(&evaluate/2)
@@ -597,6 +613,13 @@ defmodule Tightbeam.Rules do
       event,
       facts
     )
+  end
+
+  @doc false
+  def reaction_plans(db, event, facts) do
+    reactions = Map.get(effective_snapshot(), :reactions, [])
+    saved = Tightbeam.SavedRules.compiled(db, "reaction")
+    Tightbeam.RowReactions.Plan.evaluate(reactions ++ saved, event, facts)
   end
 
   @doc false
@@ -754,8 +777,10 @@ defmodule Tightbeam.Rules do
   @doc "Return the dry statute decision and the actor-owned close/consume work."
   @spec decide(GenServer.server(), map()) :: {term(), [term()], [String.t()]}
   def decide(db, call) do
-    rules = effective_snapshot().rules
-    verb = Map.fetch!(call, :verb)
+    # Inline metadata also has a separate write admission. Its narrowed
+    # values belong to memento-set rules, not the already-checked host verb.
+    verb = Map.get(call, :memento_rule_verb) || Map.fetch!(call, :verb)
+    rules = effective_snapshot().rules ++ Tightbeam.SavedRules.compiled(db, "rule", verb)
     edge = edge(call)
 
     case unavailable_source(db, call, verb) do
@@ -1127,7 +1152,10 @@ defmodule Tightbeam.Rules do
 
     domain = field(transition, :domain)
 
-    :persistent_term.get(@persist_key, [])
+    identity_rules = :persistent_term.get(@persist_key, [])
+    saved_rules = Tightbeam.SavedRules.compiled(txn, "rule", verb)
+
+    (identity_rules ++ saved_rules)
     |> Enum.filter(fn rule ->
       verb in rule.verbs and "row-commit" in rule.edges and
         rule.effect in ["notice", "remedy"] and
@@ -1274,7 +1302,40 @@ defmodule Tightbeam.Rules do
           _ -> nil
         end
     }
+    |> put_anchor_binding(db, rule, call)
   end
+
+  # `{anchor_session}`: the active holder, or Main for an omitted scope.
+  defp put_anchor_binding(bindings, db, rule, call) do
+    if FeatureFlags.subtree_rules?() do
+      target =
+        case rule[:scope_role] do
+          nil ->
+            with owner when is_binary(owner) <- notice_org_owner(db, call) do
+              active_notice_session(db, Org.personal_session_key(owner))
+            end
+
+          role ->
+            SubtreeScope.anchor_holder(db, role)
+        end
+
+      Map.put(bindings, :anchor_session, target)
+    else
+      bindings
+    end
+  end
+
+  defp notice_org_owner(_db, %{predicate_owner_user_id: owner}), do: owner
+  defp notice_org_owner(_db, %{principal: {:user, owner}}), do: owner
+
+  defp notice_org_owner(db, %{principal: {:session, key}}) do
+    case DB.query(db, "SELECT ownerUserId FROM sessions WHERE sessionKey=?1", [key]) do
+      {:ok, [[owner]]} -> owner
+      _ -> nil
+    end
+  end
+
+  defp notice_org_owner(_db, _call), do: nil
 
   # Row-commit notices already execute in the DB owner transaction.
   defp current_delivery_owner(%DB.Txn{} = txn, work_item_id),
@@ -1606,11 +1667,41 @@ defmodule Tightbeam.Rules do
     end
   end
 
+  # Subtree rules (behind the flag) add two optional keys. Neither is accepted,
+  # and the rule maps carry neither field, while the flag is off.
+  defp subtree_keys(keys) do
+    if FeatureFlags.subtree_rules?(),
+      do: keys |> MapSet.put("scope") |> MapSet.put("roles"),
+      else: keys
+  end
+
+  defp subtree_declarations!(entry, _owner, fail) do
+    if FeatureFlags.subtree_rules?(), do: SubtreeScope.parse!(entry, fail), else: %{}
+  end
+
+  # With subtree rules on, an org-written entry that names neither agent types
+  # nor roles concerns every session, matching its default scope at the root.
+  # A kungfu entry keeps naming its own agent types, as rail isolation requires.
+  defp default_archetypes(entry, :substrate, []) do
+    if FeatureFlags.subtree_rules?() and not Map.has_key?(entry, "archetypes") and
+         not Map.has_key?(entry, "roles"),
+       do: ["*"],
+       else: []
+  end
+
+  defp default_archetypes(_entry, _owner, archetypes), do: archetypes
+
+  defp binding_tokens do
+    if FeatureFlags.subtree_rules?(),
+      do: ["anchor_session" | @binding_tokens],
+      else: @binding_tokens
+  end
+
   # An org-written entry without `archetypes` names no agent, so it can only
   # apply to records that involve no agent at all. Say so at load rather than
   # leaving it to be discovered when the entry never fires.
   defp warn_omitted_archetypes(entry, :substrate, path, label) do
-    unless Map.has_key?(entry, "archetypes") do
+    unless Map.has_key?(entry, "archetypes") or FeatureFlags.subtree_rules?() do
       require Logger
 
       Logger.warning(
@@ -1647,20 +1738,127 @@ defmodule Tightbeam.Rules do
   end
 
   defp policy_scope_matches?(rail, db, call) do
-    case participant_archetypes(db, call) do
-      [_ | _] = participants ->
-        Tightbeam.RailScope.matches_agents?(rail.archetypes, participants)
+    who? =
+      case participant_entries(db, call) do
+        [_ | _] = participants ->
+          participants_match?(rail, db, participants)
 
-      [] ->
-        if rail.owner == :substrate,
-          do: true,
-          else: zero_agent_belongs?(rail, db, call)
-    end
+        [] ->
+          if rail.owner == :substrate,
+            do: true,
+            else: zero_agent_belongs?(rail, db, call)
+      end
+
+    who? and where_matches?(rail, db, call)
   rescue
     _ -> false
   end
 
-  defp participant_archetypes(db, call) do
+  # Who: every participant must pass. Without a `roles` list this is exactly
+  # agent-type matching; with one, a participant also passes by holding a
+  # matching role at this moment.
+  defp participants_match?(rail, db, participants) do
+    case Map.get(rail, :roles, []) do
+      [] ->
+        Tightbeam.RailScope.matches_agents?(
+          rail.archetypes,
+          Enum.map(participants, &elem(&1, 1))
+        )
+
+      roles ->
+        Tightbeam.RailScope.matches_participants?(
+          rail.archetypes,
+          roles,
+          Enum.map(participants, fn {key, archetype} ->
+            %{archetype: archetype, roles: SubtreeScope.held_roles(db, key)}
+          end)
+        )
+    end
+  end
+
+  # Where: a rule anchored to a role covers only work owed to that role's
+  # current holder or to a session under it. An unanchored rule covers all.
+  defp where_matches?(rail, db, call) do
+    case Map.get(rail, :scope_role) do
+      nil -> true
+      role -> SubtreeScope.covers?(db, role, scope_refs(db, call))
+    end
+  end
+
+  defp scope_refs(db, call) do
+    params = Map.get(call, :params, %{}) || %{}
+    param = fn key -> present(Map.get(params, key) || Map.get(params, Atom.to_string(key))) end
+
+    caller =
+      case Map.get(call, :principal) do
+        {:session, key} when is_binary(key) -> key
+        _ -> nil
+      end
+
+    case call do
+      %{edge: :row_commit, transition: transition} when is_map(transition) ->
+        domain = Map.get(transition, :domain) || Map.get(transition, "domain")
+        row_id = Map.get(transition, :row_id) || Map.get(transition, "row_id")
+
+        {assignment_id, work_item_id} =
+          row_scope_ids(db, domain, row_id, param.(:assignment_id), param.(:work_item_id))
+
+        %{assignment_id: assignment_id, work_item_id: work_item_id, caller: caller}
+
+      %{verb: verb} when verb in ["assign", "dispatch"] ->
+        # The assignment does not exist yet; its opener is the caller. A
+        # person or process opening it leaves the holder as its owner.
+        %{caller: caller || param.(:session_key) || param.(:holder_key) || call[:session_key]}
+
+      _ ->
+        %{
+          assignment_id: param.(:assignment_id),
+          work_item_id: param.(:work_item_id),
+          caller: caller
+        }
+    end
+  end
+
+  defp row_scope_ids(_db, "assignment", id, _assignment_id, _work_item_id) when is_binary(id),
+    do: {id, nil}
+
+  defp row_scope_ids(_db, "work_item", id, _assignment_id, _work_item_id) when is_binary(id),
+    do: {nil, id}
+
+  defp row_scope_ids(db, domain, id, assignment_id, work_item_id)
+       when domain in ["attest", "artifact", "decision_request"] and is_binary(id) do
+    sql =
+      case domain do
+        "attest" ->
+          "SELECT assignmentId, NULL FROM attests WHERE id=?1"
+
+        "artifact" ->
+          "SELECT producedByAssignmentId, workItemId FROM artifacts WHERE artifactId=?1"
+
+        "decision_request" ->
+          "SELECT assignmentId, NULL FROM decision_requests WHERE id=?1"
+      end
+
+    case DB.query(db, sql, [id]) do
+      {:ok, [[row_assignment, row_work_item]]} ->
+        if domain == "artifact",
+          do: {nil, present(row_work_item) || work_item_id},
+          else: {present(row_assignment) || assignment_id, work_item_id}
+
+      _ ->
+        {assignment_id, work_item_id}
+    end
+  end
+
+  defp row_scope_ids(_db, _domain, _id, assignment_id, work_item_id),
+    do: {assignment_id, work_item_id}
+
+  defp present(value) when is_binary(value) and value != "", do: value
+  defp present(_value), do: nil
+
+  # Each participant as {session_key | nil, archetype}. A spawn's new session
+  # has no key yet.
+  defp participant_entries(db, call) do
     principal_keys =
       case Map.get(call, :principal) do
         {:session, key} when is_binary(key) -> [key]
@@ -1706,11 +1904,11 @@ defmodule Tightbeam.Rules do
     session_archetypes =
       (principal_keys ++ explicit_keys ++ target_keys ++ assignment_keys)
       |> Enum.uniq()
-      |> Enum.map(&session_archetype(db, &1))
+      |> Enum.map(&{&1, session_archetype(db, &1)})
 
     spawn_archetypes =
       if Map.get(call, :verb) == "spawn" do
-        [spawn_archetype(db, params)]
+        [{nil, spawn_archetype(db, params)}]
       else
         []
       end
@@ -1759,14 +1957,14 @@ defmodule Tightbeam.Rules do
   end
 
   defp effect_scope_result(rail, effect, db, call) do
-    base = participant_archetypes(db, call)
-    recipients = effect_recipient_archetypes(rail, effect, db, call)
+    base = participant_entries(db, call)
+    recipients = effect_recipient_entries(rail, effect, db, call)
     participants = base ++ recipients
 
     matches? =
       cond do
         participants != [] ->
-          Tightbeam.RailScope.matches_agents?(rail.archetypes, participants)
+          participants_match?(rail, db, participants)
 
         rail.owner == :substrate ->
           true
@@ -1775,21 +1973,21 @@ defmodule Tightbeam.Rules do
           zero_agent_belongs?(rail, db, call)
       end
 
-    {:ok, matches?}
+    {:ok, matches? and where_matches?(rail, db, call)}
   rescue
     error -> {:error, error}
   catch
     kind, reason -> {:error, {kind, reason}}
   end
 
-  defp effect_recipient_archetypes(rail, "notice", db, call) do
+  defp effect_recipient_entries(rail, "notice", db, call) do
     case RailRemedy.resolve_notice(db, rail.notice, notice_bindings(db, call, rail)) do
-      {:ok, %{bound_session: key}} when is_binary(key) -> [session_archetype(db, key)]
+      {:ok, %{bound_session: key}} when is_binary(key) -> [{key, session_archetype(db, key)}]
       _ -> []
     end
   end
 
-  defp effect_recipient_archetypes(%{remedy: remedy} = rail, "remedy", db, call)
+  defp effect_recipient_entries(%{remedy: remedy} = rail, "remedy", db, call)
        when is_map(remedy) do
     bindings = notice_bindings(db, call, rail)
     target = Map.get(remedy, :target, %{})
@@ -1797,11 +1995,11 @@ defmodule Tightbeam.Rules do
     case remedy.action do
       "spawn" ->
         value = interpolate_scope_value(target[:archetype], bindings)
-        [spawn_archetype(db, %{archetype: value})]
+        [{nil, spawn_archetype(db, %{archetype: value})}]
 
       action when action in ["wake", "assign"] ->
         case remedy_target_session(db, remedy, bindings, action) do
-          key when is_binary(key) -> [session_archetype(db, key)]
+          key when is_binary(key) -> [{key, session_archetype(db, key)}]
           _ -> []
         end
 
@@ -1810,7 +2008,7 @@ defmodule Tightbeam.Rules do
     end
   end
 
-  defp effect_recipient_archetypes(_rail, _effect, _db, _call), do: []
+  defp effect_recipient_entries(_rail, _effect, _db, _call), do: []
 
   defp remedy_target_session(db, remedy, bindings, action) do
     target = Map.get(remedy, :target, %{})
@@ -1849,19 +2047,25 @@ defmodule Tightbeam.Rules do
 
   defp interpolate_scope_value(value, _bindings), do: value
 
-  defp zero_agent_belongs?(%{owner: {:kungfu, name}, base_dir: base_dir}, db, call) do
+  defp zero_agent_belongs?(%{owner: {:kungfu, name}, base_dir: base_dir} = rail, db, call) do
     groups = interaction_record_session_groups(db, call)
 
     own_archetypes = owned_archetypes(base_dir, {:kungfu, name})
+    roles = Map.get(rail, :roles, [])
 
     groups != [] and
       Enum.all?(groups, fn sessions ->
         sessions != [] and
           Enum.all?(sessions, fn key ->
-            case session_archetype(db, key) do
-              archetype when is_binary(archetype) -> MapSet.member?(own_archetypes, archetype)
-              _ -> false
-            end
+            own? =
+              case session_archetype(db, key) do
+                archetype when is_binary(archetype) -> MapSet.member?(own_archetypes, archetype)
+                _ -> false
+              end
+
+            # A role the kungfu names reaches its holder whatever the agent type.
+            own? or
+              (roles != [] and SubtreeScope.role_admits?(roles, SubtreeScope.held_roles(db, key)))
           end)
       end)
   end
@@ -1919,17 +2123,38 @@ defmodule Tightbeam.Rules do
   # applied. A kungfu's refused rule is confined to that kungfu's own archetypes
   # (the way a refused tool-call rail is); substrate and org-written rules stay
   # unavailable for everyone.
-  defp unavailable_scope(base_dir, {:kungfu, _name} = owner) do
+  #
+  # With subtree rules on, a refused kungfu rule that names roles also closes
+  # its verb for the current holders of those roles, and for no one else.
+  defp unavailable_scope(base_dir, owner, roles \\ [])
+
+  defp unavailable_scope(base_dir, {:kungfu, _name} = owner, roles) do
     %{
       owner: owner,
       base_dir: base_dir,
       archetypes: base_dir |> owned_archetypes(owner) |> MapSet.to_list() |> Enum.sort()
     }
+    |> then(fn scope -> if roles == [], do: scope, else: Map.put(scope, :roles, roles) end)
   rescue
     _ -> :all
   end
 
-  defp unavailable_scope(_base_dir, _owner), do: :all
+  defp unavailable_scope(_base_dir, _owner, _roles), do: :all
+
+  # The roles a refused entry names, when it names a well-formed list of them.
+  defp refused_entry_roles(entry) when is_map(entry) do
+    if FeatureFlags.subtree_rules?() do
+      try do
+        SubtreeScope.parse!(Map.delete(entry, "scope"), &raise(ArgumentError, &1)).roles
+      rescue
+        _ -> []
+      end
+    else
+      []
+    end
+  end
+
+  defp refused_entry_roles(_entry), do: []
 
   # The owner of a broken file may itself be unreadable (an unreadable or
   # conflicting receipt); that leaves the verb unavailable for everyone.
@@ -1967,9 +2192,9 @@ defmodule Tightbeam.Rules do
   defp unavailable_scope_applies?(:all, _db, _call), do: true
 
   defp unavailable_scope_applies?(scope, db, call) do
-    case participant_archetypes(db, call) do
+    case participant_entries(db, call) do
       [_ | _] = participants ->
-        Tightbeam.RailScope.matches_agents?(scope.archetypes, participants)
+        participants_match?(scope, db, participants)
 
       [] ->
         zero_agent_belongs?(scope, db, call)
@@ -1979,23 +2204,93 @@ defmodule Tightbeam.Rules do
     _ -> true
   end
 
+  @doc false
+  def compile_saved!(role, kind, definition, hash, revision \\ nil, check_bytes \\ nil) do
+    snapshot = effective_snapshot()
+    %{base_dir: base_dir, verbs: verbs} = snapshot.saved_rule_loader
+    identifier = Base.url_encode64(definition["name"], padding: false)
+    short_name = definition["name"]
+    name = "saved:#{role}/#{short_name}"
+    path = Path.join([base_dir, "identity", "saved-rules", role, "#{identifier}.toml"])
+
+    case kind do
+      "rule" ->
+        definition =
+          if check_bytes do
+            update_in(definition, ["check"], &Map.put(&1, :published_bytes, check_bytes))
+          else
+            definition
+          end
+
+        rule =
+          validate_rule!(path, 1, definition, verbs, base_dir, snapshot.revision, :substrate, [])
+
+        %{rule | name: "#{name}@#{revision || hash}"}
+
+      kind when kind in ["reaction", "reminder"] ->
+        family = "#{name}@#{revision || hash}"
+
+        definition =
+          if kind == "reminder", do: Map.put(definition, "name", family), else: definition
+
+        case Tightbeam.RowReactions.Loader.compile!(
+               %{kind => [definition]},
+               path,
+               base_dir,
+               hash,
+               hash,
+               :substrate
+             ) do
+          [{:reaction, %{mode: :event} = rail}] ->
+            provenance =
+              Map.merge(rail.provenance, %{
+                "content_sha256" => hash,
+                "saved_rule_revision" => revision
+              })
+
+            %{rail | name: name, short_name: short_name, family: family, provenance: provenance}
+
+          _ ->
+            raise ArgumentError, "#{kind} is unavailable or is not an event reaction"
+        end
+    end
+  end
+
+  @doc false
+  def validate_saved_statutes!(definitions) do
+    snapshot = effective_snapshot()
+    rules = snapshot.rules ++ definitions
+    Enum.each(definitions, &validate_rule_graph!(&1, rules, snapshot.saved_rule_loader.verbs))
+  end
+
   defp load_file!(path, valid_verbs, base_dir, identity_manifest_sha) do
     contents = File.read!(path)
+
+    case Toml.decode(contents) do
+      {:ok, manifest} when map_size(manifest) == 0 ->
+        require Logger
+        Logger.warning("rule file #{path} contains no rules, policies, or reactions; skipping")
+        []
+
+      {:ok, manifest} ->
+        compile_file!(manifest, contents, path, valid_verbs, base_dir, identity_manifest_sha)
+
+      {:error, error} ->
+        raise ArgumentError, "#{path}: invalid TOML: #{inspect(error)}"
+    end
+  end
+
+  defp compile_file!(manifest, contents, path, valid_verbs, base_dir, identity_manifest_sha) do
     relative = Path.relative_to(path, Path.join(base_dir, "identity"))
     owner = Tightbeam.Identity.Provenance.owner_for_path(base_dir, relative)
     owned_archetypes = owned_archetypes(base_dir, owner)
 
-    if String.trim(contents) == "" do
-      raise ArgumentError, "#{path}: empty TOML"
-    end
+    root_keys =
+      if Tightbeam.FeatureFlags.subtree_rules?(),
+        do: ["rule", "policy", "reaction", "reminder"],
+        else: ["rule", "policy", "reaction"]
 
-    manifest =
-      case Toml.decode(contents) do
-        {:ok, decoded} -> decoded
-        {:error, error} -> raise ArgumentError, "#{path}: invalid TOML: #{inspect(error)}"
-      end
-
-    unknown = unknown_keys(manifest, MapSet.new(["rule", "policy", "reaction"]))
+    unknown = unknown_keys(manifest, MapSet.new(root_keys))
 
     if unknown != [],
       do: raise(ArgumentError, "#{path}: unknown root keys: #{Enum.join(unknown, ", ")}")
@@ -2028,7 +2323,12 @@ defmodule Tightbeam.Rules do
 
                 verb = if is_map(rule), do: Map.get(rule, "verb"), else: nil
                 affected = if MapSet.member?(valid_verbs, verb), do: [verb], else: valid_verbs
-                mark_unavailable(affected, path, unavailable_scope(base_dir, owner))
+
+                mark_unavailable(
+                  affected,
+                  path,
+                  unavailable_scope(base_dir, owner, refused_entry_roles(rule))
+                )
 
                 Enum.each(affected, fn affected_verb ->
                   record_unavailable_verb(%{
@@ -2187,7 +2487,7 @@ defmodule Tightbeam.Rules do
 
     fail = fn message -> raise ArgumentError, "#{path}: #{label}: #{message}" end
 
-    unknown = unknown_keys(policy, @policy_keys)
+    unknown = unknown_keys(policy, subtree_keys(@policy_keys))
     if unknown != [], do: fail.("unknown keys: #{Enum.join(unknown, ", ")}")
     unless valid_name?(raw_name), do: fail.("invalid or missing name: #{inspect(raw_name)}")
 
@@ -2196,6 +2496,8 @@ defmodule Tightbeam.Rules do
 
     conditions = validate_policy_conditions!(Map.get(policy, "when"), fail)
     archetypes = validate_archetypes!(policy, owner, owned_archetypes, fail)
+    subtree = subtree_declarations!(policy, owner, fail)
+    archetypes = default_archetypes(policy, owner, archetypes)
     warn_omitted_archetypes(policy, owner, path, label)
     validate_kungfu_condition_names!(conditions, owner, owned_archetypes, fail)
     verification = validate_policy_verification!(purpose, Map.get(policy, "verification"), fail)
@@ -2238,6 +2540,7 @@ defmodule Tightbeam.Rules do
       base_dir: base_dir,
       identity_manifest_sha: identity_manifest_sha
     }
+    |> Map.merge(subtree)
   end
 
   defp validate_policy!(
@@ -2303,7 +2606,7 @@ defmodule Tightbeam.Rules do
     label = if valid_name?(raw_name), do: "rule #{inspect(raw_name)}", else: "rule ##{ordinal}"
     fail = fn message -> raise ArgumentError, "#{path}: #{label}: #{message}" end
 
-    unknown = unknown_keys(rule, @rule_keys)
+    unknown = unknown_keys(rule, subtree_keys(@rule_keys))
     if unknown != [], do: fail.("unknown keys: #{Enum.join(unknown, ", ")}")
     unless valid_name?(raw_name), do: fail.("invalid or missing name: #{inspect(raw_name)}")
 
@@ -2317,6 +2620,8 @@ defmodule Tightbeam.Rules do
 
     conditions = validate_conditions!(Map.get(rule, "deny_when"), fail)
     archetypes = validate_archetypes!(rule, owner, owned_archetypes, fail)
+    subtree = subtree_declarations!(rule, owner, fail)
+    archetypes = default_archetypes(rule, owner, archetypes)
     warn_omitted_archetypes(rule, owner, path, label)
     validate_kungfu_condition_names!(conditions, owner, owned_archetypes, fail)
     check = validate_check!(Map.get(rule, "check"), base_dir, owner, fail)
@@ -2391,6 +2696,7 @@ defmodule Tightbeam.Rules do
       base_dir: base_dir,
       identity_manifest_sha: identity_manifest_sha
     }
+    |> Map.merge(subtree)
   end
 
   defp validate_rule!(
@@ -2609,6 +2915,7 @@ defmodule Tightbeam.Rules do
   defp validate_check!(nil, _base_dir, _owner, _fail), do: nil
 
   defp validate_check!(check, base_dir, owner, fail) when is_map(check) do
+    {published_bytes, check} = Map.pop(check, :published_bytes)
     unknown = unknown_keys(check, @check_keys)
     if unknown != [], do: fail.("check has unknown keys: #{Enum.join(unknown, ", ")}")
 
@@ -2618,9 +2925,11 @@ defmodule Tightbeam.Rules do
     identity_path = check_identity_path(base_dir, owner, script, fail)
     path = Path.join([base_dir, "identity", identity_path])
 
-    case File.stat(path) do
-      {:ok, %File.Stat{type: :regular, mode: mode}} when (mode &&& 0o111) != 0 -> :ok
-      _ -> fail.("check script must be an existing executable regular file: #{path}")
+    if is_nil(published_bytes) do
+      case File.stat(path) do
+        {:ok, %File.Stat{type: :regular, mode: mode}} when (mode &&& 0o111) != 0 -> :ok
+        _ -> fail.("check script must be an existing executable regular file: #{path}")
+      end
     end
 
     returns = Map.get(check, "returns")
@@ -2651,6 +2960,9 @@ defmodule Tightbeam.Rules do
       timeout_ms: timeout_ms,
       effects: effects
     }
+    |> then(fn check ->
+      if published_bytes, do: Map.put(check, :published_bytes, published_bytes), else: check
+    end)
   end
 
   defp validate_check!(_check, _base_dir, _owner, fail), do: fail.("check must be a table")
@@ -2825,7 +3137,7 @@ defmodule Tightbeam.Rules do
       Regex.scan(~r/\{([^{}]+)\}/, value, capture: :all_but_first)
       |> List.flatten()
 
-    case Enum.find(tokens, &(&1 not in @binding_tokens)) do
+    case Enum.find(tokens, &(&1 not in binding_tokens())) do
       nil -> :ok
       token -> fail.("remedy uses unknown binding token {#{token}}")
     end
@@ -2869,9 +3181,22 @@ defmodule Tightbeam.Rules do
     type = fact_type(fact)
 
     if is_nil(type), do: fail.("condition ##{index} has unknown fact: #{inspect(fact)}")
-    unless op in @operators, do: fail.("condition ##{index} has unknown op: #{inspect(op)}")
+
+    unless op in @operators or
+             (op in @subtree_operators and Tightbeam.FeatureFlags.subtree_rules?()),
+           do: fail.("condition ##{index} has unknown op: #{inspect(op)}")
+
     validate_value!(type, op, value, index, fail)
     %{fact: fact, op: op, value: value}
+  end
+
+  defp validate_value!(type, "contains", value, index, fail) do
+    unless type in [:string, {:list, :string}],
+      do: fail.("condition ##{index} operator contains is invalid for #{inspect(type)}")
+
+    unless (is_binary(value) or (is_list(value) and value != [])) and
+             Enum.all?(List.wrap(value), &(is_binary(&1) and &1 != "")),
+           do: fail.("condition ##{index} value must be nonempty text or a non-empty list of it")
   end
 
   defp validate_value!({:list, :string}, op, value, index, fail) do
@@ -2917,6 +3242,14 @@ defmodule Tightbeam.Rules do
     |> MapSet.difference(allowed)
     |> MapSet.to_list()
     |> Enum.sort()
+  end
+
+  defp validate_rule_graph!(rule, rules, verbs) do
+    validate_producer_existence!(rule)
+    validate_remedy_reachability!(rule, rules, verbs)
+
+    if rule.remedy && not escaping_static_producer?(rule),
+      do: validate_producer_cycles!(rule, rules)
   end
 
   defp validate_producer_existence!(%{check: check}) when not is_nil(check), do: :ok
@@ -3145,7 +3478,7 @@ defmodule Tightbeam.Rules do
           # where the rest of it was cleaned out. The class no observation carried is
           # exactly what `unreported` exists to say.
           :error ->
-            malfunction(rule, call, "script_error", "unreported", to_close, to_consume)
+            malfunction(rule, call, "script_error", "unreported", to_close, to_consume, true)
         end
     end
   end
@@ -3263,11 +3596,20 @@ defmodule Tightbeam.Rules do
 
   # The one shape every malfunction takes, so the two sites that reach one cannot drift:
   # the deny is byte-identical to what it always was, and the summons rides beside it.
-  defp malfunction(rule, call, reason, exit_class, to_close, to_consume) do
+  defp malfunction(
+         rule,
+         call,
+         reason,
+         exit_class,
+         to_close,
+         to_consume,
+         source_unavailable \\ false
+       ) do
     ctx = %{
       question: malfunction_question(rule, reason, exit_class),
       error: denial_error(rule, call, reason, exit_class),
-      episode_key: exit_class
+      episode_key: exit_class,
+      source_unavailable: source_unavailable
     }
 
     {{:deny_escalate, rule, ctx}, Enum.reverse(to_close), Enum.reverse(to_consume)}
@@ -4880,6 +5222,8 @@ defmodule Tightbeam.Rules do
   defp compare(left, "gte", right), do: left >= right
   defp compare(left, "lt", right), do: left < right
   defp compare(left, "lte", right), do: left <= right
+
+  defp compare(left, "contains", right), do: Tightbeam.SubtreeRules.contains?(left, right)
 
   defp compare(left, "in", right) when is_list(left),
     do: not MapSet.disjoint?(MapSet.new(left), MapSet.new(right))
