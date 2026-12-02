@@ -296,17 +296,21 @@ defmodule Tightbeam.HarklightSend do
   # Both entry points use the original operation and the immutable prepared
   # bytes. Recovery never prepares a second send or changes its inputs.
   def recover_pending(db, opts \\ []) do
+    with {:ok, _summary} <- recover_pending_scan(db, opts), do: :ok
+  end
+
+  @doc false
+  def recover_pending_scan(db, opts) do
     with {:ok, rows} <- HarklightWakes.pending_send_attempts(db) do
-      Enum.each(rows, fn [_op, _session, payload] ->
-        request = JSON.decode!(payload)["request"]
+      recovered =
+        for [op_id, _session, payload] <- rows,
+            %{"protocol" => 2, "message" => %{"message_id" => message}} <-
+              [JSON.decode!(payload)["request"]],
+            %{outcome: "committed", op_id: ^op_id} <- [recover_one(db, message, opts)],
+            do: op_id
 
-        if request && request["protocol"] == 2 do
-          recover_one(db, request["message"]["message_id"], opts)
-        end
-      end)
+      {:ok, %{pending: length(rows), recovered: recovered}}
     end
-
-    :ok
   end
 
   def settle(db, call, opts \\ []) do
