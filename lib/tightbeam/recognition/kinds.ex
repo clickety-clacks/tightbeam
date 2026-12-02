@@ -1,0 +1,32 @@
+defmodule Tightbeam.Recognition.Kinds do
+  @moduledoc """
+  The follow-up kinds this build can write and replay.
+
+  A row whose kind is missing here was written by another build. It is kept
+  for a build that knows it rather than failed.
+  """
+
+  @kinds Map.merge(
+           %{
+             "row-commit-effects" => Tightbeam.Recognition.RowCommitEffects
+           },
+           # Test builds add scripted kinds; release builds compile none.
+           Application.compile_env(:tightbeam, :test_recognition_kinds, %{})
+         )
+
+  @spec fetch(String.t()) :: {:ok, module()} | :error
+  def fetch(kind) when is_binary(kind), do: Map.fetch(@kinds, kind)
+
+  @doc "Refuse a module that is not this build's handler for its own kind."
+  @spec writable!(module()) :: module()
+  def writable!(module) when is_atom(module) do
+    kind =
+      if Code.ensure_loaded?(module) and function_exported?(module, :kind, 0),
+        do: module.kind()
+
+    case is_binary(kind) and fetch(kind) do
+      {:ok, ^module} -> module
+      _ -> raise ArgumentError, "#{inspect(module)} is not a registered follow-up kind"
+    end
+  end
+end
