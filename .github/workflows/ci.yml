@@ -574,3 +574,8 @@ jobs:
           path: ${{ steps.evidence.outputs.path }}
           retention-days: 14
           if-no-files-found: error
+
+  cross-client-conformance:
+    name: Cross-client conformance (disposable runner)
+    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.ref == 'conformance/review-remedy-matrix' }}
+    uses: clickety-clacks/tightbeam/.github/workflows/conformance-matrix.yml@conformance/review-remedy-matrix

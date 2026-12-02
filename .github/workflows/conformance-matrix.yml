@@ -1,0 +1,246 @@
+name: Cross-client conformance matrix
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: conformance-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  matrix:
+    name: Synthetic cross-client matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      NEW_GATEWAY_SHA: a2d0c4bdbd792dd607a281ede6ed8342f297451d
+      OLD_CLIENT_SHA: 21858b93f1e9f6c6fdf22db06c2453afb5e92602
+      CHAT_SHA: 3a590aeb4d1bfc3413be17149724243df1bf4128
+      CONFORMANCE_OVERLAY_PATH: ${{ github.workspace }}/conformance/fixture-overlay.json
+    steps:
+      - name: Checkout workflow harness
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set scratch paths
+        run: |
+          set -euo pipefail
+          echo "CONFORMANCE_CAPTURE_PATH=$RUNNER_TEMP/gateway-capture.json" >> "$GITHUB_ENV"
+          echo "LEGACY_HARNESSES_CAPTURE_PATH=$RUNNER_TEMP/legacy-gateway-harnesses.json" >> "$GITHUB_ENV"
+          echo "TIGHTBEAM_BASE_DIR=$RUNNER_TEMP/tightbeam-conformance-base" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/tightbeam-conformance-base"
+
+      - name: Checkout pinned Gateway and new CLI
+        uses: actions/checkout@v4
+        with:
+          repository: clickety-clacks/tightbeam
+          ref: a2d0c4bdbd792dd607a281ede6ed8342f297451d
+          path: gateway
+          persist-credentials: false
+
+      - name: Verify Gateway pin, tree and lock hashes
+        run: |
+          set -euo pipefail
+          test "$(git -C gateway rev-parse HEAD)" = "$NEW_GATEWAY_SHA"
+          test "$(git -C gateway rev-parse HEAD^{tree})" = 008cb2faa758111281707b84e1dc8246e872a09a
+          test "$(sha256sum gateway/cli/Cargo.lock | awk '{print $1}')" = d6c718c1e3366e23991e58d62d6a8c55beeef1bbc3c1300cf7a0a07ca21b4796
+          test "$(sha256sum gateway/scripts/verify_mix.sh | awk '{print $1}')" = fa1db1b48840850528ffc2eec92556fbcc49c19455472f28de0f9a398e77c699
+
+      - name: Install pinned BEAM toolchain
+        uses: erlef/setup-beam@v1
+        with:
+          otp-version: "28"
+          elixir-version: "1.19.5"
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Read back runner toolchains
+        run: |
+          set -euo pipefail
+          uname -sm
+          elixir --version
+          rustc --version
+          cargo --version
+          node --version
+
+      - name: Checkout pinned old CLI and Gateway
+        uses: actions/checkout@v4
+        with:
+          repository: clickety-clacks/tightbeam
+          ref: 21858b93f1e9f6c6fdf22db06c2453afb5e92602
+          path: old-client
+          persist-credentials: false
+
+      - name: Build old CLI and capture old Gateway registry bytes
+        id: old_cli
+        continue-on-error: true
+        working-directory: old-client
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$OLD_CLIENT_SHA"
+          test "$(sha256sum cli/Cargo.lock | awk '{print $1}')" = d6c718c1e3366e23991e58d62d6a8c55beeef1bbc3c1300cf7a0a07ca21b4796
+          cargo build --locked --manifest-path cli/Cargo.toml
+          cargo test --locked --manifest-path cli/Cargo.toml
+          MIX_ENV=test mix deps.get
+          git config --global user.name "CI Conformance"
+          git config --global user.email "conformance@example.invalid"
+          echo "$GITHUB_WORKSPACE/old-client/priv/harness_cli" >> "$GITHUB_PATH"
+          echo "$GITHUB_WORKSPACE/old-client/cli/target/release" >> "$GITHUB_PATH"
+          export PATH="$GITHUB_WORKSPACE/old-client/priv/harness_cli:$GITHUB_WORKSPACE/old-client/cli/target/release:$PATH"
+          cargo build --release --locked --manifest-path cli/Cargo.toml
+          mkdir -p conformance
+          cp "$GITHUB_WORKSPACE/conformance/legacy_gateway_capture_test.exs" conformance/legacy_gateway_capture_test.exs
+          LEGACY_HARNESSES_CAPTURE_PATH="$LEGACY_HARNESSES_CAPTURE_PATH" scripts/verify_mix.sh conformance/legacy_gateway_capture_test.exs
+
+      - name: Build new CLI and run its registry tests
+        id: new_cli
+        continue-on-error: true
+        working-directory: gateway
+        run: |
+          set -euo pipefail
+          cargo build --locked --manifest-path cli/Cargo.toml
+          cargo test --locked --manifest-path cli/Cargo.toml
+
+      - name: Satisfy canonical verify_mix prerequisites
+        working-directory: gateway
+        run: |
+          set -euo pipefail
+          git config --global user.name "CI Conformance"
+          git config --global user.email "conformance@example.invalid"
+          echo "$GITHUB_WORKSPACE/gateway/priv/harness_cli" >> "$GITHUB_PATH"
+          cargo build --release --locked --manifest-path cli/Cargo.toml
+
+      - name: Build Gateway dependencies and capture synthetic REST, Firehose and registry rows
+        id: gateway_capture
+        continue-on-error: true
+        working-directory: gateway
+        run: |
+          set -euo pipefail
+          MIX_ENV=test mix deps.get
+          mkdir -p "$RUNNER_TEMP/tightbeam-conformance-base"
+          mkdir -p conformance
+          cp "$GITHUB_WORKSPACE/conformance/gateway_capture_test.exs" conformance/gateway_capture_test.exs
+          export OLD_CLI_BINARY="$GITHUB_WORKSPACE/old-client/cli/target/debug/tightbeam"
+          scripts/verify_mix.sh conformance/gateway_capture_test.exs
+
+      - name: Run focused Gateway read-path conformance tests
+        id: gateway_reads
+        continue-on-error: true
+        working-directory: gateway
+        run: |
+          set -euo pipefail
+          scripts/verify_mix.sh test/rest_core_detail_routes_test.exs test/rest_read_plane_d2_conformance_test.exs test/gateway_test.exs:9557 test/gateway_test.exs:9574 test/gateway_test.exs:9621 test/gateway_test.exs:9645 test/gateway_test.exs:9664
+
+      - name: Replay captured new-Gateway registry through old CLI
+        id: old_cli_capture
+        if: steps.gateway_capture.outcome == 'success'
+        continue-on-error: true
+        run: python3 conformance/replay_harnesses.py "$CONFORMANCE_CAPTURE_PATH" "$GITHUB_WORKSPACE/old-client/cli/target/debug/tightbeam" new
+
+      - name: Replay captured new-Gateway registry through new CLI
+        id: new_cli_capture
+        if: steps.gateway_capture.outcome == 'success' && steps.new_cli.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          python3 conformance/replay_harnesses.py "$CONFORMANCE_CAPTURE_PATH" "$GITHUB_WORKSPACE/gateway/cli/target/debug/tightbeam" new
+          python3 conformance/replay_harnesses.py "$LEGACY_HARNESSES_CAPTURE_PATH" "$GITHUB_WORKSPACE/gateway/cli/target/debug/tightbeam" legacy
+
+      - name: Checkout old Chat client
+        uses: actions/checkout@v4
+        with:
+          repository: clickety-clacks/tightbeam-chat
+          ref: 3a590aeb4d1bfc3413be17149724243df1bf4128
+          path: chat
+          persist-credentials: false
+
+      - name: Run old Chat decoders and runtime suites against Gateway captures
+        id: chat
+        if: steps.gateway_capture.outcome == 'success'
+        continue-on-error: true
+        working-directory: chat
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CHAT_SHA"
+          test "$(sha256sum package-lock.json | awk '{print $1}')" = ec12707431d0b2150741d6928da1e7941109bc8d8b3260c5e0b5676f27eac75c
+          npm ci
+          cp "$GITHUB_WORKSPACE/conformance/chat-capture.test.ts" tests/conformance-capture.test.ts
+          CONFORMANCE_CAPTURE_PATH="$CONFORMANCE_CAPTURE_PATH" npx vitest run tests/public019.test.ts tests/runtime.test.ts tests/conformance-capture.test.ts
+
+      - name: Write sanitized matrix receipt
+        if: always()
+        env:
+          GATEWAY_CAPTURE: ${{ steps.gateway_capture.outcome }}
+          GATEWAY_READS: ${{ steps.gateway_reads.outcome }}
+          OLD_CLI: ${{ steps.old_cli.outcome }}
+          OLD_CLI_CAPTURE: ${{ steps.old_cli_capture.outcome }}
+          NEW_CLI: ${{ steps.new_cli.outcome }}
+          NEW_CLI_CAPTURE: ${{ steps.new_cli_capture.outcome }}
+          CHAT: ${{ steps.chat.outcome }}
+        run: |
+          set -u
+          {
+            echo "# Cross-client conformance run"
+            echo
+            echo "- Workflow run: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo "- Runner class: GitHub-hosted ubuntu-24.04 disposable VM"
+            echo "- New Gateway/CLI: ${NEW_GATEWAY_SHA}, tree 008cb2faa758111281707b84e1dc8246e872a09a"
+            echo "- Old CLI/Gateway: ${OLD_CLIENT_SHA}"
+            echo "- Old Chat: ${CHAT_SHA}"
+            echo "- Fixture overlay SHA-256: fb74e43ccb2cc500222ae45215a7f953570a2e7eba61586e8365830493e8d1ab"
+            echo "- New CLI Cargo.lock SHA-256: d6c718c1e3366e23991e58d62d6a8c55beeef1bbc3c1300cf7a0a07ca21b4796"
+            echo "- Old CLI Cargo.lock SHA-256: d6c718c1e3366e23991e58d62d6a8c55beeef1bbc3c1300cf7a0a07ca21b4796"
+            echo "- Chat package-lock SHA-256: ec12707431d0b2150741d6928da1e7941109bc8d8b3260c5e0b5676f27eac75c"
+            echo "- Commands: cargo build/test --locked --manifest-path cli/Cargo.toml; MIX_ENV=test mix deps.get; scripts/verify_mix.sh conformance/legacy_gateway_capture_test.exs; scripts/verify_mix.sh conformance/gateway_capture_test.exs; scripts/verify_mix.sh test/rest_core_detail_routes_test.exs test/rest_read_plane_d2_conformance_test.exs test/gateway_test.exs:9557 test/gateway_test.exs:9574 test/gateway_test.exs:9621 test/gateway_test.exs:9645 test/gateway_test.exs:9664; python3 conformance/replay_harnesses.py <capture> <binary> <new|legacy>; npm ci; npx vitest run tests/public019.test.ts tests/runtime.test.ts tests/conformance-capture.test.ts"
+            echo
+            echo "| Check | Result |"
+            echo "|---|---|"
+            echo "| Gateway synthetic capture | ${GATEWAY_CAPTURE} |"
+            echo "| Gateway REST/read-path suite | ${GATEWAY_READS} |"
+            echo "| Old CLI suite | ${OLD_CLI} |"
+            echo "| Old CLI against captured new Gateway registry and synthetic selection receipt | ${OLD_CLI_CAPTURE} |"
+            echo "| New CLI suite | ${NEW_CLI} |"
+            echo "| New CLI against captured new and old Gateway registries | ${NEW_CLI_CAPTURE} |"
+            echo "| Old Chat against Gateway captures and refresh/reconnect suite | ${CHAT} |"
+            echo
+            echo "Full command output is retained in the workflow run logs. The capture boots the pinned Gateway Router on a loopback-only ephemeral Bandit listener, reads synthetic rows over HTTP, and serializes canonical Firehose envelopes; it does not start a live install or contact any external Tightbeam service."
+            echo "Scope excluded: Chat successor; Antigravity; write-path route validation behind TIGHTBEAM_REGISTRY_ROUTES; composed storage upgrade/rollback acceptance."
+          } | tee "$RUNNER_TEMP/conformance-report.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload synthetic captures and receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cross-client-conformance-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/conformance-report.md
+            ${{ runner.temp }}/gateway-capture.json
+            ${{ runner.temp }}/legacy-gateway-harnesses.json
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Require all matrix checks to pass
+        if: always()
+        env:
+          GATEWAY_CAPTURE: ${{ steps.gateway_capture.outcome }}
+          GATEWAY_READS: ${{ steps.gateway_reads.outcome }}
+          OLD_CLI: ${{ steps.old_cli.outcome }}
+          OLD_CLI_CAPTURE: ${{ steps.old_cli_capture.outcome }}
+          NEW_CLI: ${{ steps.new_cli.outcome }}
+          NEW_CLI_CAPTURE: ${{ steps.new_cli_capture.outcome }}
+          CHAT: ${{ steps.chat.outcome }}
+        run: |
+          set -euo pipefail
+          for result in "$GATEWAY_CAPTURE" "$GATEWAY_READS" "$OLD_CLI" "$OLD_CLI_CAPTURE" "$NEW_CLI" "$NEW_CLI_CAPTURE" "$CHAT"; do
+            test "$result" = success
+          done
