@@ -78,6 +78,70 @@ defmodule Tightbeam.RuntimeConfigTest do
     refute Keyword.has_key?(Keyword.fetch!(production, :tightbeam), :effort_checkin_horizon_ms)
   end
 
+  test "Pi typed turn failures require an explicit runtime opt-in outside test" do
+    key = "TIGHTBEAM_PI_TYPED_TURN_FAILURES"
+    previous = System.get_env(key)
+
+    on_exit(fn ->
+      if previous, do: System.put_env(key, previous), else: System.delete_env(key)
+    end)
+
+    System.put_env(key, "0")
+    disabled = Config.Reader.read!("config/runtime.exs", env: :prod)
+    refute Keyword.has_key?(Keyword.fetch!(disabled, :tightbeam), :pi_typed_turn_failures_enabled)
+
+    System.put_env(key, "1")
+    enabled = Config.Reader.read!("config/runtime.exs", env: :prod)
+    assert Keyword.fetch!(Keyword.fetch!(enabled, :tightbeam), :pi_typed_turn_failures_enabled)
+    assert Config.Reader.read!("config/runtime.exs", env: :test) == []
+  end
+
+  test "packaged harness switch context is default-on with a strict runtime opt-out" do
+    key = "TIGHTBEAM_HARNESS_SWITCH_CONTEXT_ENABLED"
+    previous = System.get_env(key)
+
+    on_exit(fn ->
+      if previous, do: System.put_env(key, previous), else: System.delete_env(key)
+    end)
+
+    System.delete_env(key)
+    defaults = Config.Reader.read!("config/config.exs", env: :prod)
+    assert defaults[:tightbeam][:harness_switch_context_enabled] == true
+    runtime = Config.Reader.read!("config/runtime.exs", env: :prod)
+    refute Keyword.has_key?(runtime[:tightbeam], :harness_switch_context_enabled)
+
+    for {value, expected} <- [{"true", true}, {"false", false}] do
+      System.put_env(key, value)
+      runtime = Config.Reader.read!("config/runtime.exs", env: :prod)
+      assert runtime[:tightbeam][:harness_switch_context_enabled] == expected
+    end
+
+    System.put_env(key, "1")
+
+    assert_raise ArgumentError, "#{key} must be true or false", fn ->
+      Config.Reader.read!("config/runtime.exs", env: :prod)
+    end
+
+    assert Config.Reader.read!("config/runtime.exs", env: :test) == []
+  end
+
+  test "gateway boot defaults harness switch context on without application config" do
+    key = :harness_switch_context_enabled
+    previous = Application.fetch_env!(:tightbeam, key)
+    on_exit(fn -> Application.put_env(:tightbeam, key, previous) end)
+    assert previous == true
+
+    Application.delete_env(:tightbeam, key)
+
+    assert {Tightbeam.Boot, %{harness_switch_context_enabled: true}} =
+             List.keyfind(Tightbeam.Application.children(), Tightbeam.Boot, 0)
+
+    Application.put_env(:tightbeam, key, false)
+
+    assert {Tightbeam.Boot, %{harness_switch_context_enabled: false}} =
+             List.keyfind(Tightbeam.Application.children(), Tightbeam.Boot, 0)
+  end
+
   test "the removed inactivity reminder has no runtime interval setting" do
     {Tightbeam.Boot, config} =
       Enum.find(Tightbeam.Application.children(), &match?({Tightbeam.Boot, _}, &1))

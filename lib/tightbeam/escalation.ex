@@ -814,7 +814,7 @@ defmodule Tightbeam.Escalation do
         Enum.each(rows, fn row ->
           request = request_from_terminal_row(row)
 
-          case validate_terminal_request_in_txn(txn, request, event_counts) do
+          case validate_terminal_request_in_txn(txn, request, event_counts, current_schema?) do
             %{failures: []} ->
               :ok
 
@@ -1082,6 +1082,88 @@ defmodule Tightbeam.Escalation do
       end
     else
       {:error, reason} -> reason
+    end
+  end
+
+  @doc false
+  def validate_people_decision_in_txn(txn, request_id, sender, work, address, choices) do
+    with %{
+           kind: "operator",
+           status: "open",
+           owner_user_id: owner,
+           current_raiser_session_key: ^sender
+         } = request <- request_in_txn_optional(txn, request_id),
+         true <- address == "user:" <> owner,
+         true <-
+           Enum.all?(choices, fn choice ->
+             Enum.any?(request.options, &(&1["label"] == choice["label"]))
+           end),
+         true <- request.context["workItemId"] == work do
+      :ok
+    else
+      _ ->
+        error(
+          "invalid",
+          "decision must be open, belong to the sender, and name its owner as decider"
+        )
+    end
+  end
+
+  @doc false
+  def rule_people_decision_in_txn(txn, message, response, holder) do
+    request_id = message["decision_request_id"]
+    address = message["answer_rule"]["address"]
+    choice = Enum.find(message["choices"], &(&1["id"] == response))
+
+    with %{kind: "operator", status: "open", owner_user_id: owner} = request <-
+           request_in_txn_optional(txn, request_id),
+         true <- address == "user:" <> owner,
+         true <- message["choices"] == [] or is_map(choice) do
+      params = if choice, do: %{decision: choice["label"]}, else: %{response: response}
+
+      call = %{
+        verb: "operator-rule",
+        principal: {:user, owner},
+        origin: "process:tightbeam",
+        session_key: nil,
+        params: Map.put(params, :request_id, request_id)
+      }
+
+      with {:ok, answer} <- normalize_operator_answer(call),
+           {result, fact_id} <- operator_rule_in_txn(txn, call, request_id, answer, []),
+           false <- Map.has_key?(result, :code) do
+        unless coordinator_request?(request) do
+          transition =
+            changed_decision_transition(
+              request,
+              request_in_txn(txn, request_id),
+              call.origin,
+              "operator-rule"
+            )
+
+          Wakes.row_commit_in_txn(txn, List.wrap(transition))
+        end
+
+        wake_id =
+          case Txn.q(
+                 txn,
+                 """
+                 SELECT wakeId FROM wakes WHERE conditionKind=?1 AND conditionScope=?2
+                   AND sessionKey=?3 AND origin='process:tightbeam' AND prompt=?4
+                   AND state='pending'
+                 """,
+                 [@terminal_condition_kind, request_id, holder, terminal_notification(request_id)]
+               ) do
+            [[id]] -> id
+            _ -> nil
+          end
+
+        {:ok, wake_id, fact_id}
+      else
+        _ -> :ineligible
+      end
+    else
+      _ -> :ineligible
     end
   end
 
@@ -1891,46 +1973,40 @@ defmodule Tightbeam.Escalation do
     {:ok, consumed?} =
       DB.transaction_then(
         db,
-        fn txn ->
-          request = request_in_txn_optional(txn, ruling_id)
-
-          Txn.q(
-            txn,
-            "UPDATE decision_requests SET status = 'consumed', consumedAt = ?2 WHERE id = ?1 AND kind = 'statute' AND status = 'ruled'",
-            [ruling_id, now()]
-          )
-
-          consumed? = Txn.changes(txn) == 1
-
-          if consumed? do
-            consumed = request_in_txn(txn, ruling_id)
-            _consumed = publish_decision_transition_in_txn(txn, request, consumed)
-          end
-
-          transition =
-            if consumed?, do: decision_transition(request, "ruled", "consumed", principal, verb)
-
-          {consumed?, List.wrap(transition)}
-        end,
-        fn txn, {consumed?, transitions} ->
-          Tightbeam.Wakes.row_commit_in_txn(txn, transitions)
+        fn txn -> consume_in_txn(txn, ruling_id, verb, principal) end,
+        fn txn, consumed? ->
+          Tightbeam.Wakes.row_commit_in_txn(txn, DB.take_row_commits(txn))
           consumed?
-        end,
-        fallback: fn {consumed?, _transitions} -> consumed? end
+        end
       )
 
     consumed?
   end
 
   @doc false
-  def consume_in_txn(%Txn{} = txn, ruling_id, _verb, _origin) do
+  def consume_in_txn(%Txn{} = txn, ruling_id, verb, principal) do
+    request = request_in_txn_optional(txn, ruling_id)
+
     Txn.q(
       txn,
       "UPDATE decision_requests SET status='consumed', consumedAt=?2 WHERE id=?1 AND kind='statute' AND status='ruled'",
       [ruling_id, now()]
     )
 
-    Txn.changes(txn) == 1
+    consumed? = Txn.changes(txn) == 1
+
+    if consumed? do
+      consumed = request_in_txn(txn, ruling_id)
+      publish_decision_transition_in_txn(txn, request, consumed)
+
+      # Transaction owners forward this transition through post-commit recognition.
+      DB.record_row_commit(
+        txn,
+        decision_transition(request, "ruled", "consumed", principal, verb)
+      )
+    end
+
+    consumed?
   end
 
   @doc "Rule one open request. `:authorized` is supplied by Gateway's admin axis."
@@ -4051,55 +4127,68 @@ defmodule Tightbeam.Escalation do
       |> Enum.map(fn request -> {request, validate_terminal_request_in_txn(txn, request)} end)
       |> Enum.reject(fn {_request, validation} -> validation.failures == [] end)
 
-    case invalid do
-      [] ->
-        assignment_work_items = assignment_work_items_in_txn(txn, parsed)
+    Enum.each(invalid, fn {request, validation} ->
+      record_integrity_evidence_in_txn(txn, request.id, validation, surface, observer_principal)
+    end)
 
-        fyis =
-          RecordFyis.list_many(
-            txn,
-            "decision_request",
-            for(%{kind: "operator", id: id} <- parsed, do: id)
-          )
+    case {surface, invalid} do
+      {_, []} ->
+        project_readable_decision_rows_in_txn(txn, parsed, surface)
 
-        Enum.map(parsed, fn
-          %{kind: "operator"} = request ->
-            projection =
-              request
-              |> operator_projection(surface)
-              |> with_project_attribution(request, assignment_work_items)
-              |> with_coordinator_details(txn, request)
+      {:list, invalid} ->
+        omissions =
+          Enum.map(invalid, fn {request, validation} ->
+            %{request_id: request.id, fields: validation.failures}
+          end)
 
-            case Map.get(fyis, request.id) do
-              nil -> projection
-              fyi -> Map.put(projection, :fyi, fyi)
-            end
+        rejected_ids = MapSet.new(omissions, & &1.request_id)
+        readable = Enum.reject(parsed, &MapSet.member?(rejected_ids, &1.id))
 
-          request ->
-            projected =
-              if surface == :list do
-                list_projection(request)
-              else
-                without_agent_fields(request)
-              end
+        %{
+          decision_requests: project_readable_decision_rows_in_txn(txn, readable, surface),
+          partial: true,
+          omissions: omissions
+        }
 
-            with_project_attribution(projected, request, assignment_work_items)
-        end)
-
-      invalid ->
-        Enum.each(invalid, fn {request, validation} ->
-          record_integrity_evidence_in_txn(
-            txn,
-            request.id,
-            validation,
-            surface,
-            observer_principal
-          )
-        end)
-
-        {request, _failures} = Enum.min_by(invalid, fn {request, _} -> request.id end)
+      {:detail, invalid} ->
+        {request, _} = Enum.min_by(invalid, fn {request, _} -> request.id end)
         integrity_error(request.id)
     end
+  end
+
+  defp project_readable_decision_rows_in_txn(txn, parsed, surface) do
+    assignment_work_items = assignment_work_items_in_txn(txn, parsed)
+
+    fyis =
+      RecordFyis.list_many(
+        txn,
+        "decision_request",
+        for(%{kind: "operator", id: id} <- parsed, do: id)
+      )
+
+    Enum.map(parsed, fn
+      %{kind: "operator"} = request ->
+        projection =
+          request
+          |> operator_projection(surface)
+          |> with_project_attribution(request, assignment_work_items)
+          |> with_coordinator_details(txn, request)
+
+        case Map.get(fyis, request.id) do
+          nil -> projection
+          fyi -> Map.put(projection, :fyi, fyi)
+        end
+
+      request ->
+        projected =
+          if surface == :list do
+            list_projection(request)
+          else
+            without_agent_fields(request)
+          end
+
+        with_project_attribution(projected, request, assignment_work_items)
+    end)
   end
 
   defp with_coordinator_details(projection, txn, request) do
@@ -4313,7 +4402,12 @@ defmodule Tightbeam.Escalation do
     }
   end
 
-  defp validate_terminal_request_in_txn(txn, request, event_counts \\ nil) do
+  defp validate_terminal_request_in_txn(
+         txn,
+         request,
+         event_counts \\ nil,
+         custody_history? \\ true
+       ) do
     unless Txn.q(txn, "SELECT schemaVersion FROM decision_request_terminal_epoch WHERE id=0") == [
              [@terminal_schema_version]
            ],
@@ -4350,7 +4444,7 @@ defmodule Tightbeam.Escalation do
 
     notification_count =
       if epoch == :post_activation,
-        do: terminal_notification_count_in_txn(txn, request),
+        do: terminal_notification_count_in_txn(txn, request, custody_history?),
         else: 0
 
     process_request? = coordinator_request?(request)
@@ -4612,7 +4706,11 @@ defmodule Tightbeam.Escalation do
   defp terminal_cardinality(count) when is_integer(count) and count > 1, do: "many"
   defp terminal_cardinality(_count), do: "unknown"
 
-  defp terminal_notification_count_in_txn(txn, %{raiser_id: @coordinator_raiser} = request) do
+  defp terminal_notification_count_in_txn(
+         txn,
+         %{raiser_id: @coordinator_raiser} = request,
+         _custody_history?
+       ) do
     [[count]] =
       Txn.q(
         txn,
@@ -4627,7 +4725,7 @@ defmodule Tightbeam.Escalation do
     count
   end
 
-  defp terminal_notification_count_in_txn(txn, request) do
+  defp terminal_notification_count_in_txn(txn, request, custody_history?) do
     {settlement_due_at, deadline_relative_due_at} = terminal_notification_due_at_contract(request)
 
     [[count]] =
@@ -4648,7 +4746,9 @@ defmodule Tightbeam.Escalation do
           AND ((state = 'pending' AND firedAt IS NULL AND firedBy IS NULL) OR
                (state = 'pending' AND firedAt IS NOT NULL AND firedBy = 'condition') OR
                (state = 'fired' AND firedAt IS NOT NULL AND firedBy = 'condition'))
-          AND ((?8 = 0 AND sessionKey = ?1) OR (?8 = 1 AND sessionKey != ?1))
+          AND ((?8 = 0 AND (sessionKey = ?1 OR
+                (state = 'fired' AND wakeId IN (SELECT value FROM json_each(?10)))))
+               OR (?8 = 1 AND sessionKey != ?1))
         """,
         [
           request.current_raiser_session_key,
@@ -4659,11 +4759,71 @@ defmodule Tightbeam.Escalation do
           settlement_due_at,
           request.ruled_via_session_key,
           if(late_route_marker_count_in_txn(txn, request.id) == 1, do: 1, else: 0),
-          deadline_relative_due_at
+          deadline_relative_due_at,
+          # The stamped predecessor activation predates custody/delivery linkage.
+          # Its original recipient checks remain exact; current reads always
+          # validate historical custody using the current schema contract.
+          JSON.encode!(
+            if(custody_history?,
+              do: terminal_historical_notification_ids_in_txn(txn, request),
+              else: []
+            )
+          )
         ]
       )
 
     count
+  end
+
+  # A delivered notice is immutable history. A later custody transfer changes
+  # the accountable raiser, not the recipient who actually received that notice.
+  # Accept that historical recipient only through the recorded decision moves.
+  defp terminal_historical_notification_ids_in_txn(txn, request) do
+    Txn.q(
+      txn,
+      """
+      SELECT w.wakeId,w.sessionKey,t.createdAt
+      FROM wakes w JOIN turns t ON t.seq=w.deliveredTurnSeq
+      WHERE w.conditionKind=?1 AND w.conditionScope=?2 AND w.state='fired'
+        AND w.firedAt IS NOT NULL AND t.sessionKey=w.sessionKey
+        AND w.sessionKey!=?3
+      """,
+      [@terminal_condition_kind, request.id, request.current_raiser_session_key]
+    )
+    |> Enum.filter(fn [_id, recipient, delivered_at] ->
+      moves =
+        Txn.q(
+          txn,
+          """
+          SELECT e.ts,json_extract(e.detail,'$.fromSessionKey'),
+                 json_extract(e.detail,'$.toSessionKey'),
+                 COALESCE(json_extract(b.value,'$.currentRaiserSessionKey'),json_extract(b.value,'$.raiserSessionKey')),
+                 COALESCE(json_extract(a.value,'$.currentRaiserSessionKey'),json_extract(a.value,'$.raiserSessionKey'))
+          FROM lifecycle_events e,
+               json_each(e.detail,'$.before.decisions') b,
+               json_each(e.detail,'$.after.decisions') a
+          WHERE e.kind='session_custody_transferred' AND e.ts>=?1
+            AND json_extract(b.value,'$.id')=?2 AND json_extract(a.value,'$.id')=?2
+            AND json_extract(b.value,'$.raiserSessionKey')=?3
+            AND json_extract(a.value,'$.raiserSessionKey')=?3
+            AND COALESCE(json_extract(b.value,'$.currentRaiserSessionKey'),json_extract(b.value,'$.raiserSessionKey'))
+                != COALESCE(json_extract(a.value,'$.currentRaiserSessionKey'),json_extract(a.value,'$.raiserSessionKey'))
+          ORDER BY e.id DESC
+          """,
+          [delivered_at, request.id, request.raiser_session_key]
+        )
+
+      moves != [] and
+        Enum.reduce_while(moves, request.current_raiser_session_key, fn
+          [at, from, to, from, to], current
+          when at > delivered_at and to == current and is_binary(from) ->
+            {:cont, from}
+
+          _, _ ->
+            {:halt, nil}
+        end) == recipient
+    end)
+    |> Enum.map(fn [id, _, _] -> id end)
   end
 
   # New rulings commit a wake that is immediately eligible for durable recovery.

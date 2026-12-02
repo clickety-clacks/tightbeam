@@ -17,7 +17,6 @@ defmodule Tightbeam.HolderProdFloodTest do
   @hour 60 * 60 * 1_000
   @cap 16
   @holders 240
-  @settings %{cap: @cap, report_only: false}
 
   defmodule LaneStub do
     use GenServer
@@ -31,6 +30,8 @@ defmodule Tightbeam.HolderProdFloodTest do
   test "a large scratch org meters first and repeat nudges through a harness outage" do
     db = start_supervised!({DB, path: ":memory:", name: nil})
     :ok = ensure_all_schemas(db)
+    :ok = Org.put_setting(db, "holder-prod-mode", "sending")
+    :ok = Org.put_setting(db, "holder-prod-hourly-cap", to_string(@cap))
     query!(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('fixture-owner',0,1)")
     parent = ensure_main_session(db, "fixture-owner").session_key
 
@@ -281,7 +282,7 @@ defmodule Tightbeam.HolderProdFloodTest do
   end
 
   defp admit(db, at) do
-    assert {:ok, :ok} = DB.transaction(db, &HolderProd.admit_due_in_txn(&1, at, 100, @settings))
+    assert {:ok, {"sending", _count}} = HolderProd.sweep(db, at)
   end
 
   defp max_outstanding(db) do

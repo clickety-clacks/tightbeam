@@ -376,6 +376,48 @@ defmodule Tightbeam.HarklightBriefingsTest do
     assert briefing_wake_count(ctx.db) == 1
   end
 
+  test "catchup marks rejected authorized decisions without staging them", ctx do
+    open = open_request(ctx, "Readable open request?")
+    rejected = open_request(ctx, "Rejected terminal request?")
+    open_id = open.id
+    rejected_id = rejected.id
+
+    assert %{status: "ruled"} =
+             Escalation.operator_rule(
+               ctx.db,
+               %{
+                 verb: "operator-rule",
+                 origin: "user:#{@owner}",
+                 principal: {:user, @owner},
+                 params: %{request_id: rejected_id, decision: "accept"}
+               }, authorized: true)
+
+    assert {:ok, _} =
+             DB.query(
+               ctx.db,
+               """
+               INSERT INTO lifecycle_events (ts, kind, subject, detail)
+               VALUES (?1, 'decision_request_ruled', ?2, NULL)
+               """,
+               [System.system_time(:millisecond), rejected_id]
+             )
+
+    load_briefing_rule(ctx, ctx.consumer.session_key)
+
+    assert %{
+             ok: true,
+             listed: 1,
+             admitted: 0,
+             partial: true,
+             omissions: [%{request_id: ^rejected_id, fields: ["rulingLifecycleEvent"]}],
+             requests: [%{request_id: ^open_id}]
+           } = catchup(ctx, 0)
+
+    assert briefing_wake_count(ctx.db) == 0
+    assert %{ok: true, admitted: 1, requests: [%{request_id: ^open_id}]} = catchup(ctx, 1)
+    assert briefing_wake_count(ctx.db) == 1
+  end
+
   test "catchup refuses callers without the gateway admin authorization", ctx do
     assert %{ok: false, code: "not_owner"} =
              HarklightBriefings.catchup(ctx.db, ctx.call, authorized: false)

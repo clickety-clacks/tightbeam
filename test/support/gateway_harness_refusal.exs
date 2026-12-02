@@ -140,6 +140,8 @@ defmodule GatewayHarnessRefusal do
       SimClient.disconnect(client)
       GenServer.stop(server)
       GenServer.stop(lane_manager)
+      Supervisor.stop(Tightbeam.LaneSupervisor)
+      Supervisor.stop(Tightbeam.TurnTaskSupervisor)
       IO.puts("gateway-harness-refusal: ok")
     end)
   end

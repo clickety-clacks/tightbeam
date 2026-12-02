@@ -31,7 +31,7 @@ exception =
 
 message = Exception.message(exception)
 assert message =~ "no usable harness CLI"
-assert message =~ "codex: exec failed"
-assert message =~ "Install a registered harness CLI"
+assert message =~ ~s(codex: exec failed: exit=1 output="broken")
+assert message =~ "Resolve the reported executable problems, then run `tightbeam doctor`."
 refute File.exists?(base)
 IO.puts("guarded-gateway-refusal: ok")

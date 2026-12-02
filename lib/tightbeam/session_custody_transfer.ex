@@ -8,7 +8,32 @@ defmodule Tightbeam.SessionCustodyTransfer do
     defexception [:code]
   end
 
-  def handle(db, %{principal: {:user, owner}, params: params} = call) do
+  def handle(db, %{principal: {:user, owner}} = call), do: handle_owner(db, owner, call)
+
+  def handle(db, %{principal: {:session, caller}} = call) do
+    case DB.transaction(db, fn txn ->
+           case Txn.q(txn, "SELECT ownerUserId FROM sessions WHERE sessionKey=?1", [caller]) do
+             [[owner]] -> handle_owner_in_txn(txn, owner, call)
+             _ -> refusal("not_authorized")
+           end
+         end) do
+      {:ok, result} -> result
+      {:error, %Refusal{code: code}} -> refusal(code)
+      {:error, error} -> raise error
+    end
+  end
+
+  def handle(_db, _call), do: refusal("user_principal_required")
+
+  defp handle_owner(db, owner, call) do
+    case DB.transaction(db, &handle_owner_in_txn(&1, owner, call)) do
+      {:ok, result} -> result
+      {:error, %Refusal{code: code}} -> refusal(code)
+      {:error, error} -> raise error
+    end
+  end
+
+  defp handle_owner_in_txn(txn, owner, %{params: params} = call) do
     source = params[:from_session_key]
     target = params[:to_session_key]
     parent = params[:parent_session_key]
@@ -16,21 +41,24 @@ defmodule Tightbeam.SessionCustodyTransfer do
 
     if valid_key?(key) and valid_session?(source) and valid_session?(target) and
          (is_nil(parent) or valid_session?(parent)) do
-      case DB.transaction(db, &transfer_in_txn(&1, owner, source, target, parent, key, call)) do
-        {:ok, result} -> result
-        {:error, %Refusal{code: code}} -> refusal(code)
-        {:error, error} -> raise error
-      end
+      transfer_in_txn(txn, owner, source, target, parent, key, call)
     else
       refusal("invalid_message")
     end
   end
 
-  def handle(_db, _call), do: refusal("user_principal_required")
+  defp principal_ref({:user, owner}), do: "user:" <> owner
+  defp principal_ref({:session, caller}), do: "session:" <> caller
+
+  defp fingerprint_fields(%{principal: {:user, _}}, owner, source, target, parent),
+    do: [owner, source, target, parent]
+
+  defp fingerprint_fields(call, owner, source, target, parent),
+    do: [principal_ref(call.principal), owner, source, target, parent]
 
   defp transfer_in_txn(txn, owner, source, target, parent, key, call) do
     fingerprint =
-      :crypto.hash(:sha256, JSON.encode!([owner, source, target, parent]))
+      :crypto.hash(:sha256, JSON.encode!(fingerprint_fields(call, owner, source, target, parent)))
       |> Base.encode16(case: :lower)
 
     case Idempotency.custody_result_in_txn(txn, owner, key) do
@@ -170,7 +198,7 @@ defmodule Tightbeam.SessionCustodyTransfer do
     # A parent correction sees the source's held assignments before custody
     # moves. Both operations share this transaction and its replay key.
     if parent do
-      case SessionReparent.apply_in_txn(txn, owner, %{
+      case SessionReparent.apply_caller_in_txn(txn, call.principal, %{
              session_key: source,
              parent_session_key: parent,
              idempotency_key: "custody:" <> fingerprint
@@ -229,7 +257,12 @@ defmodule Tightbeam.SessionCustodyTransfer do
       wake = Wakes.get_in_txn(txn, wake_id)
 
       unless wake.state == "canceled" and Tightbeam.HolderProd.own_notice?(wake) do
-        case Wakes.readdress_pending_in_txn(txn, wake_id, target) do
+        preserve_gate =
+          wake.condition_kind == "escalation-ruled" and wake.condition_scope in selected.raisers
+
+        case Wakes.readdress_pending_in_txn(txn, wake_id, target,
+               preserve_target_gate: preserve_gate
+             ) do
           {:ok, _wake} -> :ok
           {:error, reason} -> raise Refusal, code: "wake_readdress_failed:#{inspect(reason)}"
         end
@@ -284,7 +317,7 @@ defmodule Tightbeam.SessionCustodyTransfer do
 
     response = %{
       "eventId" => event,
-      "principal" => "user:" <> owner,
+      "principal" => principal_ref(call.principal),
       "fromSessionKey" => source,
       "toSessionKey" => target,
       "parentSessionKey" => parent,

@@ -170,6 +170,15 @@ fn build_identity_apply_step_request(identity: &Identity, cursor: Option<&str>) 
     request(identity, "identity-apply", vec![], params)
 }
 
+pub(crate) fn facts_read_request(identity: &Identity, kind: &str) -> RequestSpec {
+    request(
+        identity,
+        "facts-read",
+        vec![],
+        vec![string_field("kind", kind)],
+    )
+}
+
 /// Build the dispatch request without performing discovery or network I/O.
 pub fn build_request(command: &Command) -> Result<RequestSpec, String> {
     let context = CommandContext::for_command(command);
@@ -565,6 +574,12 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             }
             Ok(request(identity, "artifacts", vec![], params))
         }
+        Command::PeopleMessage { verb, params } => Ok(RequestSpec {
+            attempt_context: None,
+            receipt_base_override: None,
+            path: "/agent/dispatch",
+            body_json: serde_json::json!({ "verb": verb, "params": params }).to_string(),
+        }),
         Command::HarklightSend {
             identity,
             session,
@@ -1625,18 +1640,10 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             identity,
             filters,
             tree,
-            limit,
-            after,
         } => {
             let mut params = filter_params(filters);
             if *tree {
                 params.push("\"tree\":true".to_owned());
-            }
-            if let Some(limit) = limit {
-                params.push(format!("\"limit\":{limit}"));
-            }
-            if let Some(after) = after {
-                params.push(string_field("after", after));
             }
             Ok(request(identity, "execution-map", vec![], params))
         }
@@ -1898,6 +1905,19 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             "wake",
             vec![],
             vec![string_field("cancelWakeId", wake_id)],
+        )),
+        Command::ResumeClaim {
+            identity,
+            session_key,
+            turn_seq,
+        } => Ok(request(
+            identity,
+            "resume-claim",
+            vec![],
+            vec![
+                string_field("sessionKey", session_key),
+                format!("\"turnSeq\":{turn_seq}"),
+            ],
         )),
         Command::SettleTurn {
             identity,
@@ -2202,7 +2222,10 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             setting,
             value,
         } => {
-            let encoded_value = if setting == "default-priority" {
+            let encoded_value = if matches!(
+                setting.as_str(),
+                "default-priority" | "holder-prod-hourly-cap" | "holder-prod-quiet-minutes"
+            ) {
                 format!("\"value\":{value}")
             } else {
                 string_field("value", value)
@@ -2217,6 +2240,20 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
                     encoded_value,
                 ],
             ))
+        }
+        Command::HolderProdReport {
+            identity,
+            since,
+            until,
+        } => {
+            let mut params = Vec::new();
+            if let Some(since) = since {
+                params.push(format!(r#""since":{since}"#));
+            }
+            if let Some(until) = until {
+                params.push(format!(r#""until":{until}"#));
+            }
+            Ok(request(identity, "holder-prod-report", vec![], params))
         }
         Command::HostEnvSet {
             identity,
@@ -4435,6 +4472,7 @@ fn local_harklight_identity_refusal(
 
 fn command_identity(command: &Command) -> Option<&Identity> {
     match command {
+        Command::PeopleMessage { .. } => Some(&Identity::Session),
         Command::Wake { identity, .. }
         | Command::Condition { identity, .. }
         | Command::FactDemand { identity, .. }
@@ -4520,6 +4558,7 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::AssignmentGet { identity, .. }
         | Command::Assignments { identity, .. }
         | Command::CancelWake { identity, .. }
+        | Command::ResumeClaim { identity, .. }
         | Command::SettleTurn { identity, .. }
         | Command::IdentityEdit { identity, .. }
         | Command::SubtreeGuidanceSet { identity, .. }
@@ -4534,6 +4573,7 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::IdentityApply { identity, .. }
         | Command::Onboard { identity, .. }
         | Command::AddUser { identity, .. }
+        | Command::HolderProdReport { identity, .. }
         | Command::ConfigGet { identity, .. }
         | Command::ConfigSet { identity, .. }
         | Command::HostEnvSet { identity, .. }
@@ -5466,6 +5506,22 @@ mod tests {
     }
 
     #[test]
+    fn resume_claim_builds_an_exact_head_request() {
+        assert_eq!(
+            body(&[
+                "resume-claim",
+                "--session",
+                "held-session",
+                "--seq",
+                "42",
+                "--as-user",
+                "test-caller"
+            ]),
+            r#"{"asUser":"test-caller","verb":"resume-claim","params":{"sessionKey":"held-session","turnSeq":42}}"#
+        );
+    }
+
+    #[test]
     fn builds_exact_launch_settlement_request() {
         assert_eq!(
             body(&[
@@ -5478,6 +5534,18 @@ mod tests {
                 "flynn"
             ]),
             r#"{"asUser":"flynn","verb":"harness-process-settle","params":{"launchId":"launch-one","adapterKey":"claude:shared@worker"}}"#
+        );
+    }
+
+    #[test]
+    fn holder_prod_report_dispatches_a_read_with_exact_window() {
+        let command = parse(&["holder-prod-report", "--since", "1000", "--until", "2000"]);
+        let request = build_request(&command).unwrap();
+        let body: Value = serde_json::from_str(&request.body_json).unwrap();
+        assert_eq!(body["verb"], "holder-prod-report");
+        assert_eq!(
+            body["params"],
+            serde_json::json!({"since": 1000, "until": 2000})
         );
     }
 

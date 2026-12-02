@@ -5,7 +5,7 @@ defmodule Tightbeam.Harness.Claude do
 
   @credential_file ".credentials.json"
 
-  alias Tightbeam.Harness.Support
+  alias Tightbeam.Harness.{ClaudeCli, Support}
   alias Tightbeam.Model
 
   # ACP 0.81.0 pins Claude Agent SDK 0.3.280, the first pinned CLI version that
@@ -50,7 +50,7 @@ defmodule Tightbeam.Harness.Claude do
 
   @impl true
   def check_launch(opts, host, run),
-    do: Tightbeam.Harness.ClaudeCli.prepare_launch(opts, host, run)
+    do: ClaudeCli.prepare_launch(opts, host, run)
 
   @impl true
   def cli_binary, do: "claude"
@@ -216,6 +216,9 @@ defmodule Tightbeam.Harness.Claude do
   @impl true
   def owned_home_entries,
     do: Support.owned_home_entries("settings.json")
+
+  @impl true
+  def conversation_directory, do: "projects"
 
   @impl true
   def reconcile_home(target, home, desired) do
@@ -410,7 +413,27 @@ defmodule Tightbeam.Harness.Claude do
   def install_cli_projection(_cli_bin), do: :ok
 
   @impl true
-  def probe_cli(target) do
+  def probe_cli(%{local_probe_env: env, selector_run: run} = target) do
+    binary = adapter_binary(target)
+    custom? = is_binary(target[:adapter_binary])
+
+    if not custom? and File.lstat(Path.expand(binary, target.cwd)) == {:error, :enoent} do
+      probe_standalone_cli(target)
+    else
+      opts = [
+        cmd: [binary],
+        cwd: target.cwd,
+        env: env.(ClaudeCli.selection_env_names()),
+        managed_upgrade: target[:boot?] == true and not custom?
+      ]
+
+      ClaudeCli.probe(opts, target.host_name, run)
+    end
+  end
+
+  def probe_cli(target), do: probe_standalone_cli(target)
+
+  defp probe_standalone_cli(target) do
     find = Map.get(target, :find_executable, &System.find_executable/1)
     Support.bounded_probe(find.(cli_binary()), target)
   end
@@ -964,7 +987,8 @@ defmodule Tightbeam.Harness.Claude do
     end
   end
 
-  defp adapter_binary(target) do
+  @doc false
+  def adapter_binary(target) do
     # One path for both localities, as fixture.ex already does: the adapter lives
     # under the host's own base_dir. The local branch used to point at a sibling
     # checkout of the RETIRED TypeScript project, so the gateway's turn path
@@ -976,4 +1000,34 @@ defmodule Tightbeam.Harness.Claude do
   @doc false
   def installed_adapter(adapter_root),
     do: Path.join([adapter_root, "node_modules", ".bin", "claude-agent-acp"])
+
+  @impl true
+  def failure_evidence(%{"data" => %{"errorKind" => "rate_limit"}} = reason, context) do
+    case context.origin do
+      :compactor ->
+        %{class: "rate-limit-dead", authoritative?: claude_account_quota?(reason)}
+
+      :turn ->
+        %{class: "rate-limit-dead", reset_at: reset_deadline(reason, context.observed_at)}
+    end
+  end
+
+  def failure_evidence(_reason, _context), do: %{}
+
+  @impl true
+  defdelegate reset_deadline(reason, observed_at),
+    to: Tightbeam.Harness.Claude.ResetDeadline,
+    as: :from_error
+
+  # Match only the provider's model-free account messages and optional reset
+  # suffix. Extra wording can carry model scope even after an account-like prefix.
+  defp claude_account_quota?(%{"data" => %{"errorKind" => "rate_limit"}, "message" => message})
+       when is_binary(message) do
+    Regex.match?(
+      ~r/\Ayou(?:['’]ve| have) hit your (?:weekly|[0-9]+-hour|usage) limit[.!]?(?: · resets (?:[A-Za-z]{3} [0-9]{1,2}(?:,| at)? )?[0-9]{1,2}(?::[0-9]{2})?(?:am|pm) (?:UTC|\([A-Za-z0-9_+\/-]+\)))?\z/iu,
+      String.trim(message)
+    )
+  end
+
+  defp claude_account_quota?(_), do: false
 end

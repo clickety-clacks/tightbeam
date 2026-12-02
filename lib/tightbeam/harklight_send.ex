@@ -4,6 +4,7 @@ defmodule Tightbeam.HarklightSend do
   alias Tightbeam.{
     DB,
     HarklightFailures,
+    HarklightItemIds,
     HarklightLifecycle,
     HarklightReceipts,
     HarklightWakes,
@@ -29,7 +30,8 @@ defmodule Tightbeam.HarklightSend do
         {:unresolved, id} ->
           unresolved_result("send", id)
 
-        {:error, "harklight_first_open_pending" = code, reason} ->
+        {:error, code, reason}
+        when code in ["harklight_first_open_pending", "harklight_pending_open_stopped"] ->
           failure("send", code, reason, "refused")
 
         {:error, code, reason} ->
@@ -143,6 +145,9 @@ defmodule Tightbeam.HarklightSend do
       {:error, code, reason, outcome} ->
         failure("send", code, "The message was not sent. " <> reason, outcome, %{op_id: op_id})
 
+      {:error, {:unmapped_item_id, id}} ->
+        unmapped_item("send", id)
+
       {:error, {:refused, code}} ->
         failure("send", code, early_reason(code), "refused", %{op_id: op_id})
 
@@ -221,6 +226,7 @@ defmodule Tightbeam.HarklightSend do
               message_id: item_id
             })
             |> maybe_put_possible_contradictions(command, committed)
+            |> progress_chat_notice(request)
             |> HarklightLifecycle.refresh_acknowledgments_result(db)
           else
             error ->
@@ -262,6 +268,16 @@ defmodule Tightbeam.HarklightSend do
 
     unchanged_targets(result, request["message"]["supersedes"])
   end
+
+  defp progress_chat_notice(result, %{"progress_chat_requested" => true}) do
+    Map.put(
+      result,
+      :progress_chat_notice,
+      "Sent as a session-backed Progress FYI. Chat is available where Harklight exposes the session's reply route. Otherwise the item remains an updatable FYI."
+    )
+  end
+
+  defp progress_chat_notice(result, _request), do: result
 
   defp unchanged_targets(%{outcome: "committed"} = result, _ids), do: result
 
@@ -642,7 +658,7 @@ defmodule Tightbeam.HarklightSend do
     with {:ok, record} <- change_target(db, message, call.params[:handle]),
          :ok <- resolved(record),
          {:ok, runner} <- runner(opts),
-         {:ok, item_id} <- change_item_id(runner, record),
+         {:ok, item_id} <- change_item_id(db, runner, record),
          {:ok, args} <- change_args(command, call.params, Map.put(record, :item_id, item_id)),
          {:ok, journal_id} <- journal_id(runner) do
       op_id = Id.uuid4()
@@ -699,12 +715,25 @@ defmodule Tightbeam.HarklightSend do
       {:error, {:refused, code}} ->
         failure(command, code, early_reason(code), "refused", %{message_id: message})
 
+      {:error, {:unmapped_item_id, id}} ->
+        unmapped_item(command, id)
+
       {:error, {:unresolved, id}} ->
         unresolved_result(command, id)
 
       {:error, code} ->
         failure(command, code, early_reason(code), "failed", %{message_id: message})
     end
+  end
+
+  defp unmapped_item(command, id) do
+    failure(
+      command,
+      "harklight_item_id_unmapped",
+      "No opaque Harklight item ID was captured for message #{id}. The command did not run.",
+      "refused",
+      %{message_id: id}
+    )
   end
 
   defp unresolved_change_result(command, message, send_record, change) do
@@ -897,9 +926,37 @@ defmodule Tightbeam.HarklightSend do
   defp reply_target_args(args, nil), do: args
   defp reply_target_args(args, entry), do: args ++ ["--in-reply-to", entry]
 
-  defp change_item_id(_runner, %{request: %{"protocol" => 2}, message_id: id}), do: {:ok, id}
+  defp change_item_id(_db, _runner, %{request: %{"protocol" => 2}, message_id: id}), do: {:ok, id}
 
-  defp change_item_id(runner, %{request: %{"message" => %{"message_id" => legacy_id}}} = record) do
+  defp change_item_id(db, runner, %{request: %{"message" => %{"message_id" => _}}} = record) do
+    if HarklightItemIds.enabled?() do
+      with {:ok, item_id} <- HarklightItemIds.resolve(db, record),
+           {:ok, message} <- read_change_item(runner, ["message-get", "--item-id", item_id]) do
+        if message["item_id"] == item_id and message["sender"] == record.sender_id and
+             message["session"] in [nil, record.handle],
+           do: {:ok, item_id},
+           else: {:error, {:refused, "harklight_result_mismatch"}}
+      end
+    else
+      legacy_change_item_id(runner, record)
+    end
+  end
+
+  defp change_item_id(_db, runner, %{unrecorded: true} = record) do
+    with {:ok, message} <-
+           read_change_item(runner, ["message-get", "--item-id", record.message_id]) do
+      if message["item_id"] == record.message_id and message["session"] == record.handle,
+        do: {:ok, message["item_id"]},
+        else: {:error, {:refused, "harklight_session_mismatch"}}
+    end
+  end
+
+  defp change_item_id(_db, _runner, record), do: {:ok, record.message_id}
+
+  defp legacy_change_item_id(
+         runner,
+         %{request: %{"message" => %{"message_id" => legacy_id}}} = record
+       ) do
     with {:ok, message} <-
            read_change_item(runner, [
              "message-get",
@@ -914,17 +971,6 @@ defmodule Tightbeam.HarklightSend do
     end
   end
 
-  defp change_item_id(runner, %{unrecorded: true} = record) do
-    with {:ok, message} <-
-           read_change_item(runner, ["message-get", "--item-id", record.message_id]) do
-      if message["item_id"] == record.message_id and message["session"] == record.handle,
-        do: {:ok, message["item_id"]},
-        else: {:error, {:refused, "harklight_session_mismatch"}}
-    end
-  end
-
-  defp change_item_id(_runner, record), do: {:ok, record.message_id}
-
   defp read_change_item(runner, args) do
     case runner.(args) do
       {output, 0} ->
@@ -932,6 +978,12 @@ defmodule Tightbeam.HarklightSend do
           {:ok, %{"message" => %{"item_id" => item} = message}}
           when is_binary(item) and item != "" ->
             {:ok, message}
+
+          {:ok, %{"view" => "account", "item" => %{"item_id" => item} = message}}
+          when is_binary(item) and item != "" ->
+            if HarklightItemIds.enabled?(),
+              do: {:ok, message},
+              else: {:error, "harklight_result_mismatch"}
 
           _ ->
             {:error, "harklight_result_mismatch"}
@@ -1205,7 +1257,7 @@ defmodule Tightbeam.HarklightSend do
 
       not is_nil(progress) and
           (not valid_progress?(progress, stage, note) or message_type != "fyi" or
-             choices != [] or reply == true or not is_nil(answer_ui)) ->
+             choices != [] or not is_nil(answer_ui)) ->
         {:error, "invalid_harklight_progress"}
 
       is_nil(progress) and (not is_nil(stage) or not is_nil(note)) ->
@@ -1253,7 +1305,7 @@ defmodule Tightbeam.HarklightSend do
       not (is_nil(reply) or is_boolean(reply)) ->
         {:error, "harklight_reply_invalid"}
 
-      message_type == "fyi" and (choices != [] or reply == true) ->
+      message_type == "fyi" and (choices != [] or (is_nil(progress) and reply == true)) ->
         {:error, "harklight_fyi_has_answer_controls"}
 
       message_type == "request" and is_nil(answer_ui) and choices == [] and reply != true ->
@@ -1270,7 +1322,8 @@ defmodule Tightbeam.HarklightSend do
            importance: importance,
            stake: stake,
            by_when: by_when,
-           reply: reply == true,
+           reply: is_nil(progress) and reply == true,
+           progress_chat_requested: not is_nil(progress) and reply == true,
            body: body,
            choices: choices,
            files: files,
@@ -1341,7 +1394,7 @@ defmodule Tightbeam.HarklightSend do
       record = HarklightLifecycle.lookup(db, id)
 
       case if(match?(%{sender_id: sender} when sender == input.sender, record),
-             do: change_item_id(runner, record),
+             do: change_item_id(db, runner, record),
              else: {:ok, id}
            ) do
         {:ok, item_id} -> {:cont, {:ok, [[id, item_id] | targets]}}
@@ -1394,6 +1447,9 @@ defmodule Tightbeam.HarklightSend do
             "supersedes" => Enum.map(targets, &hd/1)
           })
       }
+
+      request =
+        put_unless_nil(request, "progress_chat_requested", if(input.progress_chat_requested, do: true))
 
       {:ok, request, files}
     else

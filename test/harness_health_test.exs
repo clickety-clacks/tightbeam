@@ -2820,6 +2820,103 @@ defmodule Tightbeam.HarnessHealthTest do
              )
   end
 
+  test "Pi typed turn failures keep incident evidence but are never redelivered", ctx do
+    Application.put_env(:tightbeam, :pi_typed_turn_failures_enabled, true)
+
+    [first, second, healthy] = pi_sessions!(ctx.db)
+
+    sources =
+      for {ref, message_id, kind, attempts, final_error} <- [
+            {first, "pi-exhausted-timeout", "pi_retry_exhausted", 4, "Request timed out."},
+            {first, "pi-exhausted-rate-limit", "pi_retry_exhausted", 4,
+             "429 rate limit exceeded: usage limit reached"},
+            {second, "pi-failed-rate-limit", "pi_turn_failed", 1,
+             "429 rate limit exceeded: usage limit reached"}
+          ] do
+        fail_health_turn!(
+          ctx.db,
+          ref,
+          message_id,
+          "do not replay this prompt",
+          pi_typed_turn_failure(kind, attempts, final_error)
+        )
+      end
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM health_redelivery_attempts " <>
+                 "WHERE sourceTurnSeq IN (?1,?2,?3)",
+               Enum.map(sources, & &1.seq)
+             )
+
+    # Incident and fact observability is unchanged: the classified failures
+    # still open the rate-limit incident with their own observations.
+    assert [incident] = HarnessHealth.active(ctx.db)
+    assert incident.failureClass == "rate-limit-dead"
+
+    assert incident.harness == "pi"
+
+    assert ConditionFacts.harness_failure_standing?(
+             ctx.db,
+             "pi",
+             "testhost",
+             "rate-limit-dead"
+           )
+
+    assert HarnessHealth.get(ctx.db, incident.id).observations
+           |> Enum.map(& &1.correlation_id)
+           |> MapSet.new() ==
+             sources
+             |> Enum.drop(1)
+             |> Enum.map(&"harness-turn:#{&1.seq}:rate-limit-dead")
+             |> MapSet.new()
+
+    _restoration = restore_health_turn!(ctx.db, healthy, "pi-typed-restoration")
+
+    refute ConditionFacts.harness_failure_standing?(
+             ctx.db,
+             "pi",
+             "testhost",
+             "rate-limit-dead"
+           )
+
+    assert {:ok, [[3, 0]]} =
+             DB.query(
+               ctx.db,
+               "SELECT SUM(status='failed'),SUM(status='queued') FROM turns WHERE messageId IN " <>
+                 "('pi-exhausted-timeout','pi-exhausted-rate-limit','pi-failed-rate-limit')"
+             )
+
+    assert {:ok, [[0]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM health_redelivery_attempts")
+  end
+
+  test "only a Pi session's typed failure skips its redelivery source", ctx do
+    Application.put_env(:tightbeam, :pi_typed_turn_failures_enabled, true)
+
+    [claude | _] = ctx.sessions
+    [pi | _] = pi_sessions!(ctx.db)
+    typed = pi_typed_turn_failure("pi_retry_exhausted", 4, "Request timed out.")
+    untyped = update_in(typed, ["data"], &Map.delete(&1, "errorKind"))
+
+    # Controls: the same typed carrier on another harness, and a Pi failure
+    # without the Pi kind, keep the existing unclassified redelivery source.
+    for {session_key, message_id, reason, expected} <- [
+          {pi, "pi-typed-timeout", typed, []},
+          {claude.session, "non-pi-typed-timeout", typed, [["unclassified"]]},
+          {pi, "pi-untyped-timeout", untyped, [["unclassified"]]}
+        ] do
+      source = fail_health_turn!(ctx.db, session_key, message_id, "prompt", reason)
+
+      assert {:ok, ^expected} =
+               DB.query(
+                 ctx.db,
+                 "SELECT failureClass FROM health_redelivery_attempts WHERE sourceTurnSeq=?1",
+                 [source.seq]
+               )
+    end
+  end
+
   test "unclassified and compaction failures redeliver once on same-harness success", ctx do
     [first, second, healthy | _] = ctx.sessions
 
@@ -4161,6 +4258,297 @@ defmodule Tightbeam.HarnessHealthTest do
     assert second_resumed_turn.prompt == second_failure_prompt
   end
 
+  test "a Claude recovery cycle can lift timed admission while the launch is still running",
+       ctx do
+    key = {:claude, "shared", "testhost"}
+    [first, second, third] = ctx.sessions
+
+    assert {:ok, []} =
+             DB.query(ctx.db, """
+             INSERT INTO harness_processes
+               (launchId,adapterKey,harness,preset,host,helperPath,identityPath,
+                launchSequence,state,createdAt)
+             VALUES ('claude-cycle','claude:shared@testhost','claude','shared','testhost',
+               '/fixture/helper','/fixture/identity',1,'running',1)
+             """)
+
+    for %{session: session, assignment: assignment} <- [first, second] do
+      fail_health_turn!(
+        ctx.db,
+        session,
+        "claude-cycle-#{session}",
+        "Claude quota before reset",
+        @captured_claude_rate_limit,
+        assignment_id: assignment
+      )
+    end
+
+    assert {:ok, [[incident_id]]} =
+             DB.query(ctx.db, """
+             SELECT id FROM harness_health_incidents
+             WHERE harness='claude' AND state='open' AND failureClass='rate-limit-dead'
+             """)
+
+    assert Tightbeam.HarnessProcess.parked?(ctx.db, key)
+
+    assert {:ok, [[2]]} =
+             DB.query(
+               ctx.db,
+               "SELECT count(*) FROM wakes WHERE consumer='rate_limit_reset' AND state='pending'"
+             )
+
+    assert %{state: "running", park_requested_at: nil} = launch_row!(ctx.db, "claude-cycle")
+
+    assert {:ok, due_wakes} =
+             DB.query(ctx.db, """
+             UPDATE wakes SET dueAt=0 WHERE consumer='rate_limit_reset' RETURNING wakeId
+             """)
+
+    for [wake_id] <- due_wakes do
+      assert {:ok, :ok} = Tightbeam.RateLimitReset.release(ctx.db, %{wake_id: wake_id})
+    end
+
+    refute Tightbeam.HarnessProcess.parked?(ctx.db, key)
+    assert HarnessHealth.get(ctx.db, incident_id).state == "open"
+
+    assert {:ok, [[2, 0, 0, 0]]} =
+             DB.query(ctx.db, """
+             SELECT count(*),count(redeliveryTurnSeq),count(cycleReleaseCorrelation),
+                    count(cycleReleaseTurnSeq) FROM health_redelivery_attempts
+             """)
+
+    fail_health_turn!(
+      ctx.db,
+      third.session,
+      "claude-cycle-rearm",
+      "Claude quota after timed admission",
+      @captured_claude_rate_limit,
+      assignment_id: third.assignment
+    )
+
+    assert Tightbeam.HarnessProcess.parked?(ctx.db, key)
+    _release = release_by_recovery_cycle!(ctx.db, incident_id)
+    assert HarnessHealth.get(ctx.db, incident_id).state == "resolved"
+    refute Tightbeam.HarnessProcess.parked?(ctx.db, key)
+    assert %{state: "running", kill_attempted_at: nil} = launch_row!(ctx.db, "claude-cycle")
+  end
+
+  test "a Codex rate-limit park on a live launch lifts when its recovery cycle releases the hold",
+       ctx do
+    key = {:codex, "shared", "testhost"}
+    seed_codex_launch!(ctx.db, "codex-live", 1, "running", os_pid: 4242)
+
+    failure_prompt = "Codex rate limit with a live launch"
+
+    failure_turn =
+      fail_health_turn!(
+        ctx.db,
+        ctx.main_session,
+        "codex-live-launch-recovery",
+        failure_prompt,
+        @captured_codex_rate_limit
+      )
+
+    incident_id = rate_limit_incident_id!(ctx.db, failure_turn)
+    assert Tightbeam.HarnessProcess.parked?(ctx.db, key)
+
+    # The incident holds new turns but never stops the live launch, so it
+    # claims no park on it.
+    assert %{state: "running", park_requested_at: nil, resolved_at: nil} =
+             launch_row!(ctx.db, "codex-live")
+
+    release = release_by_recovery_cycle!(ctx.db, incident_id)
+
+    assert HarnessHealth.get(ctx.db, incident_id).state == "resolved"
+    refute Tightbeam.HarnessProcess.parked?(ctx.db, key)
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM harness_park_fences WHERE adapterKey='codex:shared@testhost'"
+             )
+
+    assert Tightbeam.HarnessHealth.Hold.for_host(ctx.db, "codex", "testhost") == nil
+
+    # The same live launch keeps serving.
+    assert %{state: "running", park_requested_at: nil, resolved_at: nil, os_pid: 4242} =
+             launch_row!(ctx.db, "codex-live")
+
+    start_supervised!({RecoveryLane, {ctx.db, self()}})
+
+    assert :ok =
+             Wakes.redeliver_cycle_release(ctx.db, release.correlation, "codex", "testhost")
+
+    assert {:ok, [[redelivery_seq, "queued"]]} =
+             DB.query(
+               ctx.db,
+               "SELECT a.cycleReleaseTurnSeq,t.status FROM health_redelivery_attempts a " <>
+                 "JOIN turns t ON t.seq=a.cycleReleaseTurnSeq WHERE a.sourceTurnSeq=?1",
+               [failure_turn.seq]
+             )
+
+    assert {:ok, resumed} =
+             Ledger.claim_next(ctx.db, ctx.main_session, "codex-live-launch-recovery")
+
+    assert resumed.seq == redelivery_seq
+    assert resumed.prompt == failure_prompt
+
+    assert {:ok, [[1]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM turns WHERE sessionKey=?1 AND prompt=?2 AND status!='failed'",
+               [ctx.main_session, failure_prompt]
+             )
+
+    # Nothing is left for the background sweep to repair.
+    assert {:ok, []} = Tightbeam.HarnessProcess.reconcile_failed_parks(ctx.db)
+    assert %{state: "running"} = launch_row!(ctx.db, "codex-live")
+  end
+
+  test "normal-turn success keeps the fence of an adapter close begun during a Codex rate-limit incident",
+       ctx do
+    key = {:codex, "shared", "testhost"}
+    seed_codex_launch!(ctx.db, "codex-success-overlap", 1, "running", os_pid: 4245)
+
+    failure_turn =
+      fail_health_turn!(
+        ctx.db,
+        ctx.main_session,
+        "codex-success-overlap",
+        "Codex rate limit, then a close and a success",
+        @captured_codex_rate_limit
+      )
+
+    incident_id = rate_limit_incident_id!(ctx.db, failure_turn)
+
+    assert %{state: "running", park_requested_at: nil} =
+             launch_row!(ctx.db, "codex-success-overlap")
+
+    assert {:ok, %{state: "park_requested", park_requested_at: close_at}} =
+             Tightbeam.HarnessProcess.begin_close(ctx.db, key)
+
+    assert {:resolved, %{id: ^incident_id}} =
+             HarnessHealth.resolve(ctx.db, %{
+               harness: "codex",
+               host: "testhost",
+               failure_class: "rate-limit-dead",
+               session_key: ctx.main_session,
+               assignment_id: nil,
+               observed_at: System.system_time(:millisecond),
+               correlation_id: "normal-turn-codex-success-overlap",
+               cause: "normal turn delivered",
+               principal: "process:tightbeam"
+             })
+
+    assert Tightbeam.HarnessProcess.parked?(ctx.db, key)
+
+    assert %{state: "park_requested", park_requested_at: ^close_at, resolved_at: nil} =
+             launch_row!(ctx.db, "codex-success-overlap")
+
+    assert :ok = Tightbeam.HarnessProcess.complete_park(ctx.db, key)
+    refute Tightbeam.HarnessProcess.parked?(ctx.db, key)
+  end
+
+  test "an independent park reason keeps the Codex fence after its recovery cycle releases the hold",
+       ctx do
+    key = {:codex, "shared", "testhost"}
+
+    # An adapter close asked to park this launch before the incident; that
+    # request is not the incident's and must keep standing.
+    closing_at = System.system_time(:millisecond) - 60_000
+
+    seed_codex_launch!(ctx.db, "codex-closing", 1, "park_requested",
+      os_pid: 4243,
+      park_requested_at: closing_at
+    )
+
+    assert {:ok, []} =
+             DB.query(
+               ctx.db,
+               "INSERT INTO harness_park_fences (adapterKey,requestedAt,generation) VALUES ('codex:shared@testhost',?1,'g-close')",
+               [closing_at]
+             )
+
+    failure_turn =
+      fail_health_turn!(
+        ctx.db,
+        ctx.main_session,
+        "codex-independent-park",
+        "Codex rate limit during a close",
+        @captured_codex_rate_limit
+      )
+
+    incident_id = rate_limit_incident_id!(ctx.db, failure_turn)
+    _release = release_by_recovery_cycle!(ctx.db, incident_id)
+
+    assert HarnessHealth.get(ctx.db, incident_id).state == "resolved"
+    assert Tightbeam.HarnessProcess.parked?(ctx.db, key)
+
+    assert {:ok, [[^closing_at, "g-close"]]} =
+             DB.query(
+               ctx.db,
+               "SELECT requestedAt,generation FROM harness_park_fences WHERE adapterKey='codex:shared@testhost'"
+             )
+
+    assert %{state: "park_requested", park_requested_at: ^closing_at, resolved_at: nil} =
+             launch_row!(ctx.db, "codex-closing")
+
+    assert %{incident_id: nil} =
+             Tightbeam.HarnessHealth.Hold.for_host(ctx.db, "codex", "testhost")
+  end
+
+  test "an adapter close begun during a Codex rate-limit incident keeps its fence through cycle release",
+       ctx do
+    key = {:codex, "shared", "testhost"}
+    seed_codex_launch!(ctx.db, "codex-overlap", 1, "running", os_pid: 4244)
+
+    failure_turn =
+      fail_health_turn!(
+        ctx.db,
+        ctx.main_session,
+        "codex-overlap-close",
+        "Codex rate limit, then a close",
+        @captured_codex_rate_limit
+      )
+
+    incident_id = rate_limit_incident_id!(ctx.db, failure_turn)
+
+    assert {:ok, [[_requested_at, fence_generation]]} =
+             DB.query(
+               ctx.db,
+               "SELECT requestedAt,generation FROM harness_park_fences WHERE adapterKey='codex:shared@testhost'"
+             )
+
+    # The adapter close starts while the incident is open, through the same
+    # seam AdapterCoordinator uses, and has not finished stopping its process.
+    assert {:ok,
+            %{launch_id: "codex-overlap", state: "park_requested", park_requested_at: close_at}} =
+             Tightbeam.HarnessProcess.begin_close(ctx.db, key)
+
+    _release = release_by_recovery_cycle!(ctx.db, incident_id)
+
+    assert HarnessHealth.get(ctx.db, incident_id).state == "resolved"
+    assert Tightbeam.HarnessProcess.parked?(ctx.db, key)
+
+    assert {:ok, [[^fence_generation]]} =
+             DB.query(
+               ctx.db,
+               "SELECT generation FROM harness_park_fences WHERE adapterKey='codex:shared@testhost'"
+             )
+
+    assert %{state: "park_requested", park_requested_at: ^close_at, resolved_at: nil} =
+             launch_row!(ctx.db, "codex-overlap")
+
+    # The background sweep leaves the in-flight close alone too.
+    assert {:ok, []} = Tightbeam.HarnessProcess.reconcile_failed_parks(ctx.db)
+    assert Tightbeam.HarnessProcess.parked?(ctx.db, key)
+    assert %{state: "park_requested"} = launch_row!(ctx.db, "codex-overlap")
+
+    # The close's own completion is what releases the fence.
+    assert :ok = Tightbeam.HarnessProcess.complete_park(ctx.db, key)
+    refute Tightbeam.HarnessProcess.parked?(ctx.db, key)
+  end
+
   @tag :tmp_dir
   test "a retry runs the real Codex check against a CLI that waits for end of input and releases the hold",
        ctx do
@@ -4990,6 +5378,77 @@ defmodule Tightbeam.HarnessHealthTest do
     end
   end
 
+  defp seed_codex_launch!(db, launch_id, sequence, state, opts) do
+    assert {:ok, []} =
+             DB.query(
+               db,
+               """
+               INSERT INTO harness_processes
+                 (launchId, adapterKey, harness, preset, host, helperPath, identityPath,
+                  launchSequence, osPid, processGroupId, state, createdAt, parkRequestedAt)
+               VALUES (?1, 'codex:shared@testhost', 'codex', 'shared', 'testhost',
+                       '/synthetic/helper', '/synthetic/identity', ?2, ?3, ?3, ?4, 1, ?5)
+               """,
+               [launch_id, sequence, opts[:os_pid], state, opts[:park_requested_at]]
+             )
+  end
+
+  defp launch_row!(db, launch_id) do
+    Enum.find(Tightbeam.HarnessProcess.list(db), &(&1.launch_id == launch_id)) ||
+      flunk("no launch #{launch_id}")
+  end
+
+  defp rate_limit_incident_id!(db, failure_turn) do
+    assert {:ok, [[incident_id]]} =
+             DB.query(
+               db,
+               "SELECT incidentId FROM harness_health_observations WHERE correlationId=?1",
+               ["harness-turn:#{failure_turn.seq}:rate-limit-dead"]
+             )
+
+    assert %{state: "open", failureClass: "rate-limit-dead"} = HarnessHealth.get(db, incident_id)
+    incident_id
+  end
+
+  defp release_by_recovery_cycle!(db, incident_id) do
+    assert {:ok, %{"ownerUserId" => owner, "routes" => [route]}} =
+             DB.transaction(db, fn txn ->
+               Tightbeam.RowReactions.Snapshot.harness_health_hold(txn, incident_id)
+             end)
+
+    assert {:ok, cycle_id} =
+             Tightbeam.HarnessHealth.RecoverySchedule.retry_now(db, incident_id)
+
+    started_at = System.system_time(:millisecond)
+
+    assert [%{"cycle_id" => ^cycle_id}] =
+             Tightbeam.HarnessHealth.RecoverySchedule.fire_due(db, started_at)
+
+    seed_running_recovery_checks!(
+      db,
+      incident_id,
+      cycle_id,
+      [route],
+      started_at,
+      owner || "system"
+    )
+
+    assert {:ok, {:released, release}} =
+             DB.transaction(db, fn txn ->
+               RecoveryCheck.record_result_in_txn(
+                 txn,
+                 incident_id,
+                 cycle_id,
+                 RecoveryCheck.route_key(route),
+                 "succeeded",
+                 nil,
+                 started_at + 1
+               )
+             end)
+
+    release
+  end
+
   defp fail_health_turn!(db, session_key, message_id, prompt, reason, opts \\ []) do
     terminal = Keyword.get(opts, :terminal, "failed")
     failed_stage = Keyword.get(opts, :stage, :prompt)
@@ -5068,6 +5527,45 @@ defmodule Tightbeam.HarnessHealthTest do
              end)
 
     turn
+  end
+
+  defp pi_sessions!(db) do
+    for index <- 1..3 do
+      session_key = "agent:harness-health:pi-#{index}"
+
+      Org.create(db, %{
+        session_key: session_key,
+        display_name: "Pi harness health #{index}",
+        owner_user_id: "synthetic-owner",
+        origin: "user:synthetic-owner",
+        archetype: "coder",
+        host: "testhost",
+        harness: "pi",
+        provider: "opencode_go",
+        model: Model.new("opencode-go/gpt-5.6-luna")
+      })
+
+      session_key
+    end
+  end
+
+  # The JSON-RPC error the patched pi-acp 0.0.34 sends (Tightbeam.Harness.Pi).
+  defp pi_typed_turn_failure(kind, attempts, final_error) do
+    message =
+      if kind == "pi_retry_exhausted",
+        do: "pi retry exhausted after #{attempts} attempts: #{final_error}",
+        else: "pi turn failed: #{final_error}"
+
+    %{
+      "code" => -32_603,
+      "message" => "Internal error: " <> message,
+      "data" => %{
+        "errorKind" => kind,
+        "piAttempts" => attempts,
+        "transportAttempts" => "unobserved",
+        "finalError" => final_error
+      }
+    }
   end
 
   defp failure(ref, failure_class, observed_at, correlation_id) do
