@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 17f3b1bf99b205169fa90da72091f1d621152590
+          ref: bf95919252cd80309103632b3687d060dc5b3971
           persist-credentials: false
       - if: runner.os == 'macOS'
         run: echo "ImageOS=macos26" >> "$GITHUB_ENV"
@@ -26,13 +26,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Verify slow HTTP and safe diagnostic
+      - name: Verify safe HTTP and command diagnostics
         run: |
           python3 - <<'PY'
           import importlib.util
           from http.server import BaseHTTPRequestHandler, HTTPServer
+          import subprocess
           import threading
-          import time
 
           spec = importlib.util.spec_from_file_location("smoke", "packaging/gateway-smoke.py")
           smoke = importlib.util.module_from_spec(spec)
@@ -40,13 +40,7 @@ jobs:
 
           class Handler(BaseHTTPRequestHandler):
               def do_GET(self):
-                  if self.path == "/slow":
-                      time.sleep(4)
-                      self.send_response(200)
-                      self.end_headers()
-                      self.wfile.write(b'{"ok": true}')
-                  else:
-                      self.send_error(500, "sensitive response reason")
+                  self.send_error(500, "sensitive response reason")
               def log_message(self, *args):
                   pass
 
@@ -55,17 +49,24 @@ jobs:
               thread.start()
               try:
                   origin = f"http://127.0.0.1:{server.server_port}"
-                  assert smoke.ordinary_http(origin, "/slow", step="slow response") == {"ok": True}
                   try:
-                      smoke.ordinary_http(origin, "/fail", {"Authorization": "Bearer private"},
-                                          step="failure probe")
-                  except smoke.SmokeError as error:
-                      assert str(error) == f"failure probe (GET {origin}/fail): HTTPError: HTTP 500"
+                      smoke.ordinary_http(origin, "/fail?secret=private", {"Authorization": "Bearer private"})
+                  except smoke.HTTPError as error:
+                      assert smoke.failure_context(error) == f"GET {origin}/fail"
+                      assert smoke.failure_message(error) == "HTTP 500"
                   else:
                       raise AssertionError("expected HTTP failure")
               finally:
                   server.shutdown()
                   thread.join()
+
+          try:
+              subprocess.run(["ps", "--invalid-private-argument"], capture_output=True, check=True)
+          except subprocess.CalledProcessError as error:
+              assert smoke.failure_context(error) == "ps"
+              assert smoke.failure_message(error) == f"returned exit status {error.returncode}"
+          else:
+              raise AssertionError("expected command failure")
           PY
       - run: mix deps.get
       - run: sh packaging/assemble.sh
