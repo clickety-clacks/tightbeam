@@ -2426,13 +2426,12 @@ defmodule Tightbeam.StateResources do
       raise ArgumentError, "sessions.harness must be a non-empty string"
     end
 
-    unless harness in registry do
-      raise ArgumentError, "sessions.harness is not registered"
-    end
-
     cond do
       state != "active" ->
         %{"supported" => false, "reason" => "session is not active"}
+
+      harness not in registry ->
+        %{"supported" => false, "reason" => "resident harness is not enabled"}
 
       true ->
         options =
@@ -4097,7 +4096,10 @@ defmodule Tightbeam.StateResources do
             nil
 
           harness when is_binary(harness) ->
-            Harness.parse!(harness).credential_provider() |> to_string()
+            case Enum.find(Harness.known(), &(&1.wire_name() == harness)) do
+              nil -> nil
+              module -> to_string(module.credential_provider())
+            end
 
           _other ->
             raise ArgumentError, "harness must be a string or null"
