@@ -4,6 +4,100 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
   alias Tightbeam.{DB, GuardRuntimeFixture, LiveBaseAdmission, Schema}
   alias Tightbeam.Schema.UpgradePlan
 
+  # Match the identified migration and its specific constituent SQL. A
+  # recognized stamp or marker gives no blanket exemption to other DDL.
+  @constituent_statements %{
+    {:stored_shape, :route_identifiers} => [
+      ~r/\ADROP TABLE (sessions|subagent_markers)\z/
+    ],
+    {:stored_shape, :compactor_model_rate_limit_source} => [
+      ~r/\ADROP TABLE harness_model_rate_limits_legacy\z/
+    ],
+    {:stored_shape, :record_events} => [
+      ~r/\AALTER TABLE wakes ADD COLUMN recordEventIds TEXT\z/
+    ],
+    {:stored_shape, :toplines_titles} => [
+      ~r/\ADROP TABLE (toplines|topline_concerns|toplines_v6_toplines_copy|toplines_v6_topline_concerns_copy)\z/
+    ],
+    {:marker, "wake_delivery_backfill"} => [
+      ~r/\AALTER TABLE wakes ADD COLUMN deliveredTurnSeq INTEGER\z/
+    ],
+    {:marker, "subscription_schema"} => [
+      ~r/\AALTER TABLE sentinel_subscriptions ADD COLUMN (mode|afterFact|fallbackMs|fallbackAt|fulfilledAt)\b[^;]*\z/
+    ],
+    {:marker, "supervision_receipt_cancellation_epoch"} => [
+      ~r/\ADROP TRIGGER (wake_cancellations_pending_insert|wakes_typed_cancellation_required)\z/,
+      ~r/\AALTER TABLE wake_cancellations RENAME TO wake_cancellations_receipt_source_previous_v1\z/,
+      ~r/\ADROP TABLE wake_cancellations_receipt_source_previous_v1\z/
+    ],
+    {:marker, "effort_holder_activity_cancellation_epoch"} => [
+      ~r/\AUPDATE sqlite_master SET sql=\?1 WHERE type='table' AND name='wake_cancellations'\z/
+    ],
+    {:marker, {"supervision_liveness_migrations", "row-reaction-cancellation/v1"}} => [
+      ~r/\AUPDATE sqlite_master SET sql=\?1 WHERE type='table' AND name='wake_cancellations'\z/
+    ],
+    {:marker, {"supervision_liveness_migrations", "retirement-continuation-cancellation/v1"}} => [
+      ~r/\AUPDATE sqlite_master SET sql=\?1 WHERE type='table' AND name='wake_cancellations'\z/
+    ],
+    {:marker, "harness_health_schema_stamp"} => [
+      ~r/\ADROP TRIGGER IF EXISTS harness_health_(observation_(assignment_holder|identity_immutable|attachment_once|no_delete)|incident_(identity_immutable|resolution_once|no_delete)|member_immutable_(update|delete)|assignment_(holder|immutable_update|immutable_delete))\z/,
+      ~r/\AALTER TABLE harness_health_(observations|incidents|members|assignments) RENAME TO harness_health_\1__pre_other\z/,
+      ~r/\ADROP TABLE harness_health_(observations|incidents|members|assignments)__pre_other\z/
+    ],
+    {:stamp, "cannot-proceed-v1-019"} => [
+      ~r/\ADROP TRIGGER (wakes_typed_cancellation_required|wake_cancellations_pending_insert)\z/,
+      ~r/\AALTER TABLE wake_cancellations RENAME TO wake_cancellations_before_cannot_proceed\z/,
+      ~r/\ADROP TABLE (wake_cancellations_before_cannot_proceed|attests)\z/,
+      ~r/\AALTER TABLE attests_cannot_proceed_v1 RENAME TO attests\z/
+    ],
+    {:stamp, "delivery-owner-reparent-v1-019"} => [
+      ~r/\ADROP TABLE (session_reparent_events|session_reparent_events_agent_v1)\z/
+    ],
+    {:stamp, "artifact-origin-v1-019"} => [
+      ~r/\AALTER TABLE artifacts ADD COLUMN (originHost|originWorkspace) TEXT\z/
+    ],
+    {:stamp, "identity-publication-denial-diagnostic-v1-019"} => [
+      ~r/\AALTER TABLE identity_publication_markers ADD COLUMN denialDiagnostic TEXT\z/
+    ],
+    {:stamp, "work-item-delivery-owner-v1-019"} => [
+      ~r/\AALTER TABLE work_items ADD COLUMN deliveryOwnerSessionKey TEXT NULL REFERENCES sessions\(sessionKey\)\z/
+    ],
+    {:stamp, "assignment-source-replacement-v1-019"} => [
+      ~r/\ADROP TRIGGER (wake_cancellations_pending_insert|wakes_typed_cancellation_required)\z/,
+      ~r/\AALTER TABLE wake_cancellations RENAME TO wake_cancellations_assignment_replacement_previous_v1\z/,
+      ~r/\ADROP TABLE wake_cancellations_assignment_replacement_previous_v1\z/
+    ],
+    {:stamp, "notice-source-storage-v1-019"} => [
+      ~r/\AALTER TABLE wakes ADD COLUMN (sourceClientIdentity|sourceAttachments|sourceVisibilityScope|sourceAddress)\b[^;]*\z/,
+      ~r/\ADROP TABLE notice_batch_members; ALTER TABLE notice_source_members_migration RENAME TO notice_batch_members\z/,
+      ~r/\ADROP TABLE (notice_delivery_policies|notice_batching_lane_policies)\z/
+    ],
+    {:stamp, "decision-request-row-schema-v2-019"} => [
+      ~r/\AALTER TABLE decision_requests ADD COLUMN rowSchemaRevision INTEGER NOT NULL DEFAULT 1\z/
+    ],
+    {:stamp, "launch-preparation-boot-v1-0110"} => [
+      ~r/\AALTER TABLE harness_processes ADD COLUMN preparationBootIdentity TEXT\z/,
+      ~r/\AALTER TABLE harness_park_fences ADD COLUMN generation TEXT\z/
+    ],
+    {:stamp, "session-identity-v1-0114"} => [
+      ~r/\AUPDATE sqlite_master table (work_items|work_item_bodies|assignments|attests|assignment_reopenings|assignment_revocations|assignment_cannot_proceed|assignment_commit_ref_corrections|memento_history|session_reparent_events|topline\w*)\z/
+    ],
+    {:stamp, "artifact-process-attribution-v1-015"} => [
+      ~r/\ADROP TRIGGER (artifacts_origin_immutable|artifacts_released_requires_content_insert|artifacts_released_requires_content_update)\z/,
+      ~r/\AALTER TABLE artifacts RENAME TO artifacts_process_attribution_source_v1\z/,
+      ~r/\ADROP TABLE artifacts_process_attribution_source_v1\z/
+    ],
+    {:stamp, "session-custody-artifact-process-attribution-v1-0117"} => [
+      ~r/\ADROP TABLE (session_reparent_events|session_reparent_events_custody)\z/,
+      ~r/\AALTER TABLE assignments ADD COLUMN currentOpenerSessionKey TEXT REFERENCES sessions\(sessionKey\)\z/,
+      ~r/\AALTER TABLE decision_requests ADD COLUMN current(Raiser|Expecter)SessionKey TEXT REFERENCES sessions\(sessionKey\)\z/,
+      ~r/\AALTER TABLE harklight_(wake_deliveries|wake_handles|send_operations) ADD COLUMN current(Recipient|Receiver)SessionKey TEXT REFERENCES sessions\(sessionKey\)\z/
+    ],
+    {:stamp, "attest-lifecycle-actor-v1-0117"} => [
+      ~r/\AUPDATE sqlite_master SET sql=\?1 WHERE type='table' AND name='attests'\z/
+    ]
+  }
+
   for fixture <- Path.wildcard(Path.join(__DIR__, "fixtures/releases/*.sql")) do
     @tag :tmp_dir
     test "plan matches the upgrade of #{Path.basename(fixture)}", %{tmp_dir: tmp} do
@@ -158,6 +252,106 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
     assert {:ok, []} = observed_upgrade(db)
   end
 
+  test "interrupted O2 boot observes activation and stamp in the same commit" do
+    db = start_supervised!({DB, path: ":memory:", name: nil})
+    fixture = Path.join(__DIR__, "fixtures/o2_admission_v1.sql")
+    assert :ok = DB.execute(db, File.read!(fixture))
+
+    :ok = DB.execute(db, "PRAGMA foreign_keys=OFF")
+
+    for name <-
+          ~w(supervision_liveness_retirement_immutable_delete
+      supervision_liveness_retirement_immutable_update
+      supervision_pending_controller_wake_identity_immutable
+      supervision_pending_controller_sidecar_delete supervision_pending_controller_sidecar_update
+      supervision_liveness_sidecar_insert_coherent supervision_checkpoint_binding_insert_coherent
+      supervision_fired_lineage_turn_immutable_delete supervision_fired_lineage_turn_immutable_update
+      supervision_fired_lineage_sidecar_identity_immutable supervision_fired_lineage_sidecar_required_delete
+      supervision_lineage_fire_requires_sidecar wakes_typed_cancellation_required wake_cancellations_pending_insert) do
+      :ok = DB.execute(db, "DROP TRIGGER IF EXISTS #{name}")
+    end
+
+    for name <-
+          ~w(wake_cancellations supervision_liveness_sidecar supervision_progress_absorptions
+      supervision_liveness_receipt_state supervision_liveness_receipts supervision_liveness_checkpoint_bindings
+      supervision_entitlements supervision_liveness_epoch supervision_liveness_migrations) do
+      :ok = DB.execute(db, "DROP TABLE #{name}")
+    end
+
+    :ok = DB.execute(db, "DROP INDEX wakes_cancellation_state")
+
+    :ok =
+      DB.execute(db, "UPDATE schema_stamp SET shape='row-driven-admission-pre-liveness-v1-019'")
+
+    :ok = DB.execute(db, "PRAGMA foreign_keys=ON")
+
+    assert :ok =
+             DB.execute(db, """
+             CREATE TRIGGER fixture_refuse_activation BEFORE UPDATE ON schema_stamp
+             WHEN NEW.shape='row-driven-o2-v1-019'
+             BEGIN SELECT RAISE(ABORT, 'fixture activation failure'); END
+             """)
+
+    assert_raise Schema.ShapeError, fn -> Schema.ensure_all(db) end
+    assert :ok = DB.execute(db, "DROP TRIGGER fixture_refuse_activation")
+
+    snapshot = UpgradePlan.snapshot(db)
+    assert snapshot.stamp == "row-driven-o2-pre-liveness-v1-019"
+    assert {:ok, planned} = UpgradePlan.plan(snapshot)
+    assert {:ok, actual} = observed_upgrade(db)
+
+    activation? = fn
+      %{selected_by: {:stored_shape, :supervision_liveness_activation}} -> true
+      %{selected_by: :schema_stamp, predecessor: "row-driven-o2-pre-liveness-v1-019"} -> true
+      _ -> false
+    end
+
+    activated = Enum.filter(actual, activation?)
+
+    assert [
+             %{selected_by: {:stored_shape, :supervision_liveness_activation}},
+             %{selected_by: :schema_stamp}
+           ] = activated
+
+    assert planned |> Enum.filter(activation?) |> Enum.map(&Map.delete(&1, :name)) == activated
+    assert {:ok, []} = db |> UpgradePlan.snapshot() |> UpgradePlan.plan()
+  end
+
+  test "unexpected DDL stays visible beside recognized route changes in one commit" do
+    {_, observed, nil} =
+      [
+        "BEGIN IMMEDIATE",
+        "DROP TABLE sessions",
+        "ALTER TABLE sessions_route_identifiers_v1 RENAME TO sessions",
+        "ALTER TABLE sessions ADD COLUMN unexpected TEXT",
+        "COMMIT"
+      ]
+      |> Enum.reduce({"fixture", [], nil}, &observe_statement(&1, [], &2))
+
+    assert [
+             %{selected_by: {:stored_shape, :route_identifiers}},
+             {:unrecognized_schema_transition, "ALTER TABLE sessions ADD COLUMN unexpected TEXT"}
+           ] = Enum.reverse(observed)
+  end
+
+  @tag :tmp_dir
+  test "the snapshot and boot both refuse malformed record-event activation evidence", %{
+    tmp_dir: tmp
+  } do
+    fixture = Path.join(__DIR__, "fixtures/releases/0.1.17+5741.sql")
+    db = restore_fixture(tmp, fixture)
+
+    assert {:ok, []} =
+             DB.query(
+               db,
+               "UPDATE org_settings SET value=CAST(updatedAt+1 AS TEXT) WHERE key='record-event-feed-activation:work_item.filed'"
+             )
+
+    error = ~r/incompatible record-event feed stage-one activation rows/
+    assert_raise Tightbeam.RecordEvents.ShapeError, error, fn -> UpgradePlan.snapshot(db) end
+    assert_raise Tightbeam.RecordEvents.ShapeError, error, fn -> Schema.ensure_all(db) end
+  end
+
   @tag :tmp_dir
   test "a rolled-back route identifier rebuild is still pending", %{tmp_dir: tmp} do
     fixture = Path.join(__DIR__, "fixtures/releases/0.1.17+5741.sql")
@@ -293,19 +487,34 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
         observe_query(sql, params, current, observed)
       end)
 
-    # Treat the DDL inside a committed global stamp transition as part of that
-    # transition. The same SQL can also select an independent unstamped step.
-    observed =
-      case Enum.filter(observed, &match?(%{selected_by: :schema_stamp}, &1)) do
-        [] ->
-          effects = Enum.reject(observed, &match?({:unrecognized_schema_transition, _}, &1))
-          if Enum.any?(effects, &is_map/1), do: effects, else: observed
-
-        stamped ->
-          stamped
-      end
+    observed = account_for_migration_statements(observed)
 
     {new_stamp, observed ++ steps, nil}
+  end
+
+  defp account_for_migration_statements(observed) do
+    scopes =
+      for %{selected_by: selected_by, target: target} <- observed do
+        if selected_by == :schema_stamp, do: {:stamp, target}, else: selected_by
+      end
+
+    Enum.reject(observed, fn
+      {:unrecognized_schema_transition, sql} ->
+        Enum.any?(scopes, &constituent_statement?(&1, sql))
+
+      %{selected_by: {:stored_shape, :coordinator_operator}} ->
+        # Session identity also rewrites this table, using the same SQL.
+        {:stamp, "session-identity-v1-0114"} in scopes
+
+      _ ->
+        false
+    end)
+  end
+
+  defp constituent_statement?(scope, sql) do
+    normalized = String.trim(sql)
+    identifiers = Map.get(@constituent_statements, scope, [])
+    Enum.any?(identifiers, &Regex.match?(&1, normalized))
   end
 
   defp observe_statement(sql, params, {stamp, steps, pending}) when is_list(pending),
@@ -392,12 +601,8 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
       target: :open
     }
 
-    if List.first(steps) == step, do: {stamp, steps}, else: {stamp, [step | steps]}
+    if step in steps, do: {stamp, steps}, else: {stamp, [step | steps]}
   end
-
-  defp observe_query(drop, [], stamp, steps)
-       when drop in ["DROP TABLE sessions", "DROP TABLE subagent_markers"],
-       do: {stamp, steps}
 
   defp observe_query(
          "UPDATE turns SET triggerSource='human' WHERE triggerSource=?1" <> _,
@@ -570,6 +775,16 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
 
   defp observed_step(discriminator, predecessor, target),
     do: %{selected_by: discriminator, predecessor: predecessor, target: target}
+
+  defp observe_query(
+         "UPDATE sqlite_master SET sql=?2 WHERE type='table' AND name=?1",
+         [table, _ddl],
+         stamp,
+         steps
+       ),
+       do:
+         {stamp,
+          [{:unrecognized_schema_transition, "UPDATE sqlite_master table " <> table} | steps]}
 
   defp observe_query(sql, _params, stamp, steps) do
     # Fail the comparison if a new destructive change is introduced without a

@@ -290,9 +290,15 @@ defmodule Tightbeam.RecordEvents do
   @doc false
   def upgrade_shape(%Txn{} = txn) do
     case stage_one_state(txn) do
-      {[], :absent, :absent} -> :predecessor
-      {rows, :valid, :valid} when length(rows) == map_size(@activation_keys) -> :current
-      _ -> :incompatible
+      {[], :absent, :absent} ->
+        :predecessor
+
+      {rows, :valid, :valid} when length(rows) == map_size(@activation_keys) ->
+        validate_activation_rows!(rows)
+        :current
+
+      _ ->
+        :incompatible
     end
   end
 
