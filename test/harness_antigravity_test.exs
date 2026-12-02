@@ -215,7 +215,9 @@ defmodule Tightbeam.Harness.AntigravityTest do
           "options" => [
             %{"value" => "gemini-test-one", "name" => "First fixture"},
             %{"value" => "gemini-test-two", "name" => "Second fixture"},
-            %{"value" => "unqualified", "name" => "Hidden fixture"}
+            %{"value" => "claude-test-one", "name" => "Third fixture"},
+            %{"value" => "opaque", "name" => "Gemini 3"},
+            %{"value" => "opaque-hyphenated", "name" => "opaque-hyphenated"}
           ]
         },
         %{"id" => "effort", "options" => [%{"value" => "low"}, %{"value" => "high"}]}
@@ -224,7 +226,8 @@ defmodule Tightbeam.Harness.AntigravityTest do
 
     assert [
              %{family: "gemini-test-one", efforts: ["low", "high"], provider: :antigravity},
-             %{family: "gemini-test-two", efforts: [], provider: :antigravity}
+             %{family: "gemini-test-two", efforts: [], provider: :antigravity},
+             %{family: "claude-test-one", efforts: [], provider: :antigravity}
            ] = Tightbeam.Acp.Adapter.antigravity_catalog_entries(session)
   end
 

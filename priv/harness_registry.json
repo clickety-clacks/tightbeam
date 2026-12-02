@@ -39,6 +39,7 @@
     "install_package": "agy",
     "cli_binary": "agy",
     "process_markers": ["agy acp"],
+    "satellite": false,
     "enabled": false
   }
 ]

@@ -40,7 +40,8 @@ defmodule Tightbeam.Harness.Antigravity do
       wire_name: wire_name(),
       install_package: install_package(),
       cli_binary: cli_binary(),
-      process_markers: ["agy acp"]
+      process_markers: ["agy acp"],
+      satellite: false
     })
   end
 
@@ -262,7 +263,8 @@ defmodule Tightbeam.Harness.Antigravity do
       meta: %{},
       effort_config: "effort",
       resident_model_switch: :in_place,
-      canonical_model_prefixes: ["gemini-", "claude-"]
+      canonical_model_prefixes: ["gemini-", "claude-"],
+      confirmed_model_ids_only: true
     }
   end
 

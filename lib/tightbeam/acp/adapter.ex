@@ -3013,6 +3013,9 @@ defmodule Tightbeam.Acp.Adapter do
       is_binary(Map.get(Map.get(preset, :model_option_aliases, %{}), value)) ->
         Model.parse_ref(preset.model_option_aliases[value])
 
+      Map.get(preset, :confirmed_model_ids_only, false) ->
+        nil
+
       # Wire-by-name presets: the option name IS the public ref — except where
       # the static alias table already names the option's public identity
       # (`auto`, whose display name "Auto Balance" is a label, not a ref).

@@ -1963,9 +1963,7 @@ fn unvalidated_setup_token(error: &str, host: &str) -> String {
 
 fn validate_harnesses(harnesses: &[String], catalog: &HarnessCatalog) -> Result<(), String> {
     for harness in harnesses {
-        if !catalog.contains(harness) {
-            return Err(format!("unsupported harness: {harness}"));
-        }
+        catalog.validate_satellite(harness)?;
     }
     Ok(())
 }
@@ -4683,6 +4681,7 @@ mod tests {
         // binary and gets the absolute path back.
         let catalog = crate::harnesses::HarnessCatalog {
             harnesses: vec![crate::harnesses::HarnessProjection {
+                satellite: true,
                 wire_name: "codex".to_owned(),
                 install_package: "codex".to_owned(),
                 cli_binary: stub.to_string_lossy().into_owned(),
@@ -4968,6 +4967,7 @@ mod tests {
         };
         let catalog = crate::harnesses::HarnessCatalog {
             harnesses: vec![crate::harnesses::HarnessProjection {
+                satellite: true,
                 wire_name: "codex".to_owned(),
                 install_package: "codex".to_owned(),
                 cli_binary: stub.to_string_lossy().into_owned(),
@@ -6832,6 +6832,7 @@ mod tests {
         fixture_args.harnesses = vec!["fixture".to_owned()];
         fixture_args.catalog = HarnessCatalog {
             harnesses: vec![crate::harnesses::HarnessProjection {
+                satellite: true,
                 wire_name: "fixture".to_owned(),
                 install_package: "fixture-package".to_owned(),
                 cli_binary: "fixture".to_owned(),
@@ -7056,6 +7057,7 @@ mod tests {
             .into_iter()
             .map(
                 |(name, install_package)| crate::harnesses::HarnessProjection {
+                    satellite: true,
                     wire_name: name.to_owned(),
                     install_package: install_package.to_owned(),
                     cli_binary: name.to_owned(),

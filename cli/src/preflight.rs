@@ -250,6 +250,7 @@ mod tests {
             harnesses: [("claude", "claude-cli"), ("codex", "codex-cli")]
                 .into_iter()
                 .map(|(name, cli_binary)| HarnessProjection {
+                    satellite: true,
                     wire_name: name.to_owned(),
                     install_package: format!("{name}-package"),
                     cli_binary: cli_binary.to_owned(),
