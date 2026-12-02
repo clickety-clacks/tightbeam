@@ -12,8 +12,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 capture_path, binary, mode, client_generation = sys.argv[1:]
-capture = json.loads(pathlib.Path(capture_path).read_text())
-body = capture["harnessesRaw"].encode()
+capture_bytes = pathlib.Path(capture_path).read_bytes()
+capture = json.loads(capture_bytes)
+body = capture_bytes if isinstance(capture, list) else capture["harnessesRaw"].encode()
 rows = json.loads(body)
 assert rows, "Gateway capture has no harness rows"
 
