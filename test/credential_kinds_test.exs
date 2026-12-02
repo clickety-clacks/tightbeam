@@ -1050,8 +1050,13 @@ defmodule Tightbeam.CredentialKindsTest do
           db: ctx.db,
           provider_accounts_enabled: false,
           sh: fn argv ->
-            assert Enum.any?(argv, &String.contains?(&1, "command -v 'claude'"))
-            {"/fixture/bin/claude\n", 0}
+            assert Enum.any?(argv, &String.contains?(&1, "claude-agent-acp"))
+
+            {JSON.encode!(%{
+               "pinned" => true,
+               "supported" => true,
+               "command" => ["/fixture/bin/claude"]
+             }), 0}
           end,
           onboarding_lease_ms: 1_800_000
         })["onboard"]
@@ -1089,6 +1094,14 @@ defmodule Tightbeam.CredentialKindsTest do
       metadata = Path.join([canonical, ".tightbeam", "credential.json"])
       assert %{"nativeHome" => %{"path" => ^first}} = metadata |> File.read!() |> JSON.decode!()
       refute File.exists?(Path.join(first, ".credentials.json"))
+
+      assert {:error, :native_catalog_unavailable} =
+               Claude.fetch_catalog(%{
+                 base_dir: ctx.base,
+                 host_name: host,
+                 credential_kind: :subscription,
+                 options: %{sh: fn _ -> flunk("native homes must not use legacy renewal") end}
+               })
 
       assert %{status: "ready", staging_path: second, lease_id: second_lease} = onboard.(call)
       cancel = %{call | params: Map.merge(call.params, %{phase: "cancel", lease_id: second_lease})}

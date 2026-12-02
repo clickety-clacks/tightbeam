@@ -262,21 +262,50 @@ defmodule Tightbeam.Credentials do
 
   @doc false
   def native_claude_executable(config, host) do
-    alias Tightbeam.Harness.{Claude, Support}
+    alias Tightbeam.Harness.{Claude, ClaudeCli, Support}
+    alias Tightbeam.Placement
 
-    script =
-      native_claude_path_prefix(config, host) <>
-        "command -v " <> Support.shell_quote(Claude.cli_binary())
+    with {:ok, target} <- Placement.account_target(config, host) do
+      root = Path.join(target.host_config.base_dir, "adapters")
+      adapter = Map.get(target, :adapter_binary) || Claude.installed_adapter(root)
 
-    with {:ok, target} <- Tightbeam.Placement.account_target(config, host),
-         command = Support.catalog_probe_argv(target.host_config.ssh, script),
-         runner = Map.get(config, :sh_out) || target.sh,
-         {:ok, {output, 0}} <- Support.bounded_run(runner, command, @status_budget_ms),
-         executable = String.trim_trailing(output, "\n"),
-         true <- Path.type(executable) == :absolute and not String.contains?(executable, "\n") do
-      {:ok, executable}
+      pin =
+        config
+        |> Map.get(:db, Tightbeam.DB)
+        |> Placement.env_overlays(host, Claude.wire_name())
+        |> Enum.find_value(fn
+          %{name: "CLAUDE_CODE_EXECUTABLE", value: value} ->
+            "CLAUDE_CODE_EXECUTABLE=" <> Support.shell_quote(value) <> " "
+
+          _ ->
+            nil
+        end)
+
+      script =
+        native_claude_path_prefix(config, host) <> (pin || "") <>
+          "exec " <> Enum.map_join(ClaudeCli.selection_args(adapter, ""), " ", &Support.shell_quote/1)
+
+      command = Support.catalog_probe_argv(target.host_config.ssh, script)
+      runner = Map.get(config, :sh_out) || target.sh
+
+      with {:ok, {output, 0}} <- Support.bounded_run(runner, command, 10_000),
+           {:ok, %{"command" => [executable]}} <- ClaudeCli.selection_result(output, host),
+           true <- Path.type(executable) == :absolute do
+        {:ok, executable}
+      else
+        _ -> {:error, :native_claude_executable_unavailable}
+      end
+    end
+  end
+
+  @doc false
+  def native_claude_catalog_home?(machine) do
+    owner = server(machine)
+
+    if GenServer.whereis(owner) do
+      GenServer.call(owner, :native_claude_catalog_home, @status_budget_ms)
     else
-      _ -> {:error, :native_claude_executable_unavailable}
+      false
     end
   end
 
@@ -782,6 +811,19 @@ defmodule Tightbeam.Credentials do
           end
       end
     end
+  end
+
+  def handle_call(:native_claude_catalog_home, _from, state) do
+    native? =
+      case read_effective_metadata(state, :anthropic) do
+        {:ok, metadata} ->
+          native_claude_login?(state.base_dir, state.machine, :anthropic, metadata)
+
+        _ ->
+          false
+      end
+
+    {:reply, native?, state}
   end
 
   def handle_call({:kind, provider}, _from, state) do
