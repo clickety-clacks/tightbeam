@@ -181,6 +181,8 @@ defmodule Tightbeam.Application do
        payload_root: Application.app_dir(:tightbeam)},
       # Schema + boot epoch as a transient one-shot after the DB is up.
       {Tightbeam.Boot, config},
+      # Read-only cold-history segment handles; inert unless an archive exists.
+      {Tightbeam.ColdHistory.Reader, []},
       # Lane naming registry and the task supervisor for turn work.
       {Registry, keys: :unique, name: Tightbeam.LaneRegistry},
       {Task.Supervisor, name: Tightbeam.TurnTaskSupervisor},

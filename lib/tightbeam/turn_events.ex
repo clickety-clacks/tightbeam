@@ -54,7 +54,7 @@ defmodule Tightbeam.TurnEvents do
 
   @select_sql """
   SELECT te.id, te.sessionKey, te.turnSeq, te.turnEventSeq, te.kind,
-         te.messageId, te.toolCallId, te.content, te.toolCall, te.rowVersion,
+         te.messageId, te.toolCallId, te.content, te.toolCall, #{Tightbeam.ColdHistory.members_sql("turn_events", "te.id")}, te.rowVersion,
          (SELECT t.assignmentId FROM turns AS t
           WHERE t.seq=te.turnSeq AND t.sessionKey=te.sessionKey)
   FROM turn_events AS te
@@ -138,9 +138,16 @@ defmodule Tightbeam.TurnEvents do
     ]
 
     Enum.each(expected, fn {type, name, expected_sql} ->
+      # The cold-history reader accepts the archiver stage's scoped update
+      # guard as a compatible shape, so rolling back from it still boots.
+      accepted =
+        if name == "turn_events_no_update",
+          do: [expected_sql, Tightbeam.ColdHistory.turn_event_update_guard_sql()],
+          else: [expected_sql]
+
       case Txn.q(txn, "SELECT sql FROM sqlite_master WHERE type=?1 AND name=?2", [type, name]) do
         [[sql]] ->
-          unless normalize_schema_sql(sql) == normalize_schema_sql(expected_sql) do
+          unless normalize_schema_sql(sql) in Enum.map(accepted, &normalize_schema_sql/1) do
             raise Tightbeam.Schema.ShapeError,
               message: "incompatible_turn_event_schema_object: #{inspect({type, name, sql})}"
           end
@@ -388,6 +395,7 @@ defmodule Tightbeam.TurnEvents do
          tool_call_id,
          content,
          tool_call,
+         cold_members,
          row_version,
          assignment_id
        ]) do
@@ -399,8 +407,14 @@ defmodule Tightbeam.TurnEvents do
       kind: kind,
       message_id: message_id,
       tool_call_id: tool_call_id,
-      content: decode_json(content),
-      tool_call: decode_json(tool_call),
+      content:
+        Tightbeam.ColdHistory.decode_json(
+          Tightbeam.ColdHistory.resolve("turn_events", id, "content", content, cold_members)
+        ),
+      tool_call:
+        Tightbeam.ColdHistory.decode_json(
+          Tightbeam.ColdHistory.resolve("turn_events", id, "toolCall", tool_call, cold_members)
+        ),
       row_version: row_version,
       assignment_id: assignment_id
     }

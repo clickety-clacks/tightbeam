@@ -283,7 +283,7 @@ defmodule Tightbeam.Projection do
           Txn.q(
             txn,
             """
-              SELECT seq, id, sessionKey, role, content, timestamp, sender, deviceId,
+              SELECT seq, id, sessionKey, role, content, #{Tightbeam.ColdHistory.members_sql("messages", "messages.id")}, timestamp, sender, deviceId,
                      clientMessageId, replyToMessageId, replyToClientMessageId,
                      llmVisibleMessageId, attachments, attentionTier,
                      recordEventIds, messageType, markerKind, markerFrom, markerTo, submitter
@@ -467,7 +467,7 @@ defmodule Tightbeam.Projection do
       DB.query(
         db,
         """
-          SELECT seq, id, sessionKey, role, content, timestamp, sender, deviceId,
+          SELECT seq, id, sessionKey, role, content, #{Tightbeam.ColdHistory.members_sql("messages", "messages.id")}, timestamp, sender, deviceId,
                  clientMessageId, replyToMessageId, replyToClientMessageId,
                  llmVisibleMessageId, attachments, attentionTier,
                  recordEventIds, messageType, markerKind, markerFrom, markerTo, submitter
@@ -503,7 +503,7 @@ defmodule Tightbeam.Projection do
       DB.query(
         db,
         """
-          SELECT seq, id, sessionKey, role, content, timestamp, sender, deviceId,
+          SELECT seq, id, sessionKey, role, content, #{Tightbeam.ColdHistory.members_sql("messages", "messages.id")}, timestamp, sender, deviceId,
                  clientMessageId, replyToMessageId, replyToClientMessageId,
                  llmVisibleMessageId, attachments, attentionTier,
                  recordEventIds, messageType, markerKind, markerFrom, markerTo, submitter
@@ -536,7 +536,7 @@ defmodule Tightbeam.Projection do
     Txn.q(
       txn,
       """
-        SELECT seq, id, sessionKey, role, content, timestamp, sender, deviceId,
+        SELECT seq, id, sessionKey, role, content, #{Tightbeam.ColdHistory.members_sql("messages", "messages.id")}, timestamp, sender, deviceId,
                clientMessageId, replyToMessageId, replyToClientMessageId,
                llmVisibleMessageId, attachments, attentionTier, recordEventIds,
                messageType, markerKind, markerFrom, markerTo, submitter
@@ -552,6 +552,7 @@ defmodule Tightbeam.Projection do
          session_key,
          role,
          content,
+         cold_members,
          timestamp,
          sender,
          device_id,
@@ -573,7 +574,7 @@ defmodule Tightbeam.Projection do
       id: id,
       session_key: session_key,
       role: role,
-      content: content,
+      content: Tightbeam.ColdHistory.resolve("messages", id, "content", content, cold_members),
       timestamp: timestamp,
       sender: sender,
       device_id: device_id,

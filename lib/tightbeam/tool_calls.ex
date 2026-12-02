@@ -823,7 +823,7 @@ defmodule Tightbeam.ToolCalls do
     """
     SELECT tc.seq, tc.id, tc.sessionKey, tc.turnSeq, tc.afterMessageSeq,
            tc.harnessToolCallId, tc.title, tc.kind, tc.toolName, tc.status,
-           tc.rawInput, tc.rawOutput, tc.content, tc.truncated,
+           tc.rawInput, tc.rawOutput, tc.content, #{Tightbeam.ColdHistory.members_sql("tool_calls", "tc.id")}, tc.truncated,
            tc.startedAt, tc.endedAt, tc.rowVersion
     FROM tool_calls AS tc
     """
@@ -843,6 +843,7 @@ defmodule Tightbeam.ToolCalls do
          raw_input,
          raw_output,
          content,
+         cold_members,
          truncated,
          started_at,
          ended_at,
@@ -859,9 +860,18 @@ defmodule Tightbeam.ToolCalls do
       kind: kind,
       tool_name: tool_name,
       status: status,
-      raw_input: decode_json(raw_input),
-      raw_output: decode_json(raw_output),
-      content: decode_json(content),
+      raw_input:
+        Tightbeam.ColdHistory.decode_json(
+          Tightbeam.ColdHistory.resolve("tool_calls", id, "rawInput", raw_input, cold_members)
+        ),
+      raw_output:
+        Tightbeam.ColdHistory.decode_json(
+          Tightbeam.ColdHistory.resolve("tool_calls", id, "rawOutput", raw_output, cold_members)
+        ),
+      content:
+        Tightbeam.ColdHistory.decode_json(
+          Tightbeam.ColdHistory.resolve("tool_calls", id, "content", content, cold_members)
+        ),
       truncated: JSON.decode!(truncated),
       started_at: started_at,
       ended_at: ended_at,

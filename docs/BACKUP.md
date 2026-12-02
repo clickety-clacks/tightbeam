@@ -102,6 +102,7 @@ Zero assignments referenced a missing work item.
 | path | back up? | why |
 |---|---|---|
 | `state.db` | **yes** | the only copy of all work state |
+| cold-history root | **yes, once archives exist** | archived payloads of retired sessions; see [Cold-history archive](cold-history.md) for the capture order. Empty until an archiver stage runs |
 | `gateway.json` | **yes** | holds the org `cliToken`. Preserved if present, but **regenerated with a new random token if missing** — lose it and every agent's injected `TIGHTBEAM_TOKEN` silently stops working |
 | `identity/` | **yes** (or push it) | git repo: archetypes, guidance, skills, rails — the org's law. A remote counts |
 | `state/users/<user>/user.md` | **yes** | agent-authored, durable, and nothing in `lib/` regenerates it |

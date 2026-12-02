@@ -2186,6 +2186,10 @@ defmodule Tightbeam.Schema do
       :ok = Tightbeam.AccountWriter.ensure_schema(db)
     end
 
+    # Cold-history reader schema: one stamped step after every predecessor,
+    # so a refusal anywhere above leaves the database untouched.
+    :ok = Tightbeam.ColdHistory.ensure_schema(db)
+
     case DB.finish_schema(db) do
       :ok -> :ok
       {:error, error} -> raise error

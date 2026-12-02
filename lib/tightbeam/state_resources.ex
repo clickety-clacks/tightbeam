@@ -34,7 +34,7 @@ defmodule Tightbeam.StateResources do
   """
 
   @turn_select """
-  SELECT t.seq, t.sessionKey, t.messageId, t.wakeId, t.origin, t.prompt,
+  SELECT t.seq, t.sessionKey, t.messageId, t.wakeId, t.origin, t.prompt, #{Tightbeam.ColdHistory.members_sql("turns", "CAST(t.seq AS TEXT)")},
          t.roleRef, t.roleFallback, t.assignmentId, t.jobRef, t.model, t.thinkingLevel,
          t.modelContext, t.harness, t.replyAttention, t.status, t.owner,
          t.adapterGen, t.requestRef, t.error, t.createdAt, t.startedAt,
@@ -107,7 +107,7 @@ defmodule Tightbeam.StateResources do
   """
 
   @message_select """
-  SELECT m.seq, m.id, m.sessionKey, m.role, m.messageType, m.content,
+  SELECT m.seq, m.id, m.sessionKey, m.role, m.messageType, m.content, #{Tightbeam.ColdHistory.members_sql("messages", "m.id")},
          m.markerKind, m.markerFrom, m.markerTo,
          m.timestamp,
          CASE WHEN NULLIF(m.sender, '') IS NULL AND m.role='user' THEN COALESCE(
@@ -2284,10 +2284,12 @@ defmodule Tightbeam.StateResources do
   defp detail_selection(db, resource, principal, lookup) do
     case DB.read_transaction(db, fn txn ->
            txn = Txn.observe_queries(txn, Map.get(principal, :core_detail_trace))
-           row = lookup.(txn)
+           # Archived payloads resolve only after the visibility grant, so a
+           # refused caller never touches the archive.
+           row = Tightbeam.ColdHistory.with_deferred(fn -> lookup.(txn) end)
 
            if StateVisibility.core_detail_visible?(txn, resource, row, principal),
-             do: row,
+             do: Tightbeam.ColdHistory.force(row),
              else: nil
          end) do
       {:ok, row} -> row
@@ -3600,6 +3602,7 @@ defmodule Tightbeam.StateResources do
          wake_id,
          origin,
          prompt,
+         cold_members,
          role_ref,
          role_fallback,
          assignment_id,
@@ -3630,7 +3633,7 @@ defmodule Tightbeam.StateResources do
       message_id: message_id,
       wake_id: wake_id,
       origin: origin,
-      prompt: prompt,
+      prompt: Tightbeam.ColdHistory.resolve("turns", seq, "prompt", prompt, cold_members),
       role_ref: role_ref,
       role_fallback: role_fallback,
       assignment_id: assignment_id,
@@ -3675,6 +3678,7 @@ defmodule Tightbeam.StateResources do
          role,
          message_type,
          content,
+         cold_members,
          marker_kind,
          marker_from,
          marker_to,
@@ -3715,7 +3719,7 @@ defmodule Tightbeam.StateResources do
       marker_kind: marker_kind,
       marker_from: marker_from,
       marker_to: marker_to,
-      content: content,
+      content: Tightbeam.ColdHistory.resolve("messages", id, "content", content, cold_members),
       at: at,
       sender: sender,
       submitter: if(submitter, do: JSON.decode!(submitter)),
