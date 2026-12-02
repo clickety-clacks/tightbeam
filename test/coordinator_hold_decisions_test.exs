@@ -303,8 +303,9 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
     refute first_scheduler == restarted_scheduler
 
     # The restarted scheduler handles its own :resume_due before this call, so
-    # the due cycle's check is already running under task_sup.
-    :sys.get_state(restarted_scheduler)
+    # the due cycle's check is already running under task_sup. Starting it is
+    # database work only; give it the same budget as the check itself.
+    :sys.get_state(restarted_scheduler, 50_000)
     await_recovery_checks(task_sup)
     assert HarnessHealth.get(ctx.db, incident).state == "resolved"
     refute HarnessProcess.parked?(ctx.db, @park)

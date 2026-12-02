@@ -25,13 +25,15 @@ defmodule Tightbeam.Harness.ClaudeCliReadinessTest do
     """)
 
     path_cli = Path.join(root, "bin/claude")
-    # Expose only Node from the host toolchain. Its real directory can also hold
-    # a host-installed claude, which the probe would select ahead of the bundle.
-    node_dir = Path.join(root, "node-bin")
-    File.mkdir_p!(node_dir)
+    # The probe takes a supported claude from any PATH directory ahead of the
+    # bundle, and host directories (Node's, /usr/bin) can hold one. Link in only
+    # the utilities the probe commands use; fixture CLIs run under absolute /bin/sh.
+    tools = Path.join(root, "fixture-bin")
+    File.mkdir_p!(tools)
     {node, 0} = System.cmd("node", ["-p", "process.execPath"])
-    File.ln_s!(String.trim(node), Path.join(node_dir, "node"))
-    path = Path.dirname(path_cli) <> ":" <> node_dir <> ":/usr/bin:/bin"
+    File.ln_s!(String.trim(node), Path.join(tools, "node"))
+    File.ln_s!(System.find_executable("env"), Path.join(tools, "env"))
+    path = Path.dirname(path_cli) <> ":" <> tools
 
     %{
       root: root,
