@@ -1553,20 +1553,41 @@ defmodule Tightbeam.AdapterCoordinatorTest do
 
     helper = Path.expand("../cli/target/release/tightbeam", __DIR__)
     slow_helper = Path.join(ctx.test_dir, "slow_harness_helper")
+    hung_command = Path.join(ctx.test_dir, "hung_command.js")
+
+    # The group command blocks on stdin until the coordinator's cancellation
+    # kills it, so no park can finish on its own and a successful park result
+    # can never reach collection, however the helper and coordinator schedule.
+    File.write!(hung_command, "process.stdin.resume();\n")
+
+    # Only coordinator cancellation may release a hung command; the helper's
+    # own command deadline must not turn it into an ordinary park failure.
+    timeout_override = Application.fetch_env(:tightbeam, :harness_process_command_timeout_ms)
+    Application.put_env(:tightbeam, :harness_process_command_timeout_ms, 120_000)
+
+    on_exit(fn ->
+      case timeout_override do
+        {:ok, value} ->
+          Application.put_env(:tightbeam, :harness_process_command_timeout_ms, value)
+
+        :error ->
+          Application.delete_env(:tightbeam, :harness_process_command_timeout_ms)
+      end
+    end)
 
     File.write!(
       slow_helper,
       "#!/bin/sh\n" <>
-        "if [ \"$1\" = \"harness-group\" ]; then sleep 2; fi\n" <>
+        "if [ \"$1\" = \"harness-group\" ]; then exec node #{hung_command}; fi\n" <>
         "exec #{helper} \"$@\"\n"
     )
 
     File.chmod!(slow_helper, 0o755)
 
-    # Exhaustion comes from the park window, which the two-second group
-    # command always outlasts: load only makes parking slower. The settlement
-    # reserve is the window the durable outcome must land INSIDE, so it keeps
-    # the production reserve rather than a slice a loaded host can close.
+    # Exhaustion comes from the park window, which a hung group command can
+    # never finish inside. The settlement reserve is the window the durable
+    # outcome must land INSIDE, so it keeps the production reserve rather
+    # than a slice a loaded host can close.
     settlement_ms = 5_000
     park_window_ms = 1_000
     cancel_grace_ms = 100
@@ -1602,17 +1623,19 @@ defmodule Tightbeam.AdapterCoordinatorTest do
         {:claude, "shared", "shutdown-exhaustion-host-#{index}"}
       end
 
-    for key <- keys do
-      assert {:ok, _adapter, 1} = AdapterCoordinator.adapter_for(coordinator, key)
-    end
+    # Adapter boot runs in its continue callback; a call into each adapter
+    # returns only after that boot, including its running ledger row, is done.
+    adapters =
+      for key <- keys do
+        assert {:ok, adapter, 1} = AdapterCoordinator.adapter_for(coordinator, key)
+        assert %Tightbeam.Acp.Adapter{} = :sys.get_state(adapter, :infinity)
+        adapter
+      end
 
-    assert eventually(
-             fn ->
-               rows = HarnessProcess.list(ctx.db)
-               length(rows) == length(keys) and Enum.all?(rows, &(&1.state == "running"))
-             end,
-             300
-           )
+    rows = HarnessProcess.list(ctx.db)
+    assert length(rows) == length(keys)
+    assert Enum.all?(rows, &(&1.state == "running"))
+    adapter_refs = Enum.map(adapters, &Process.monitor/1)
 
     supervisor_allowance_ms =
       AdapterCoordinator.child_spec(shutdown_budget_ms: budget_ms).shutdown
@@ -1636,12 +1659,19 @@ defmodule Tightbeam.AdapterCoordinatorTest do
              )
            ) == length(keys)
 
+    # Retirement kills every adapter; join those exits before the census.
+    for ref <- adapter_refs do
+      assert_receive {:DOWN, ^ref, :process, _pid, _reason}, 30_000
+    end
+
     # The forced path must cancel the port-owned helper as well as record the
     # durable cleanup failure. A Task kill alone can strand the shebang wrapper
     # on macOS, where suite teardown catches it as a leaked fixture process.
+    # Every in-VM owner has now exited; OS reaping of the signalled processes
+    # has no event to await, so this is a check-side wait only.
     assert eventually(
              fn -> HarnessProcessCensus.capture_for_root(ctx.test_dir).count == 0 end,
-             300
+             1_000
            )
   end
 
