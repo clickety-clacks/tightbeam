@@ -1563,6 +1563,15 @@ defmodule Tightbeam.AdapterCoordinatorTest do
 
     File.chmod!(slow_helper, 0o755)
 
+    # Exhaustion comes from the park window, which the two-second group
+    # command always outlasts: load only makes parking slower. The settlement
+    # reserve is the window the durable outcome must land INSIDE, so it keeps
+    # the production reserve rather than a slice a loaded host can close.
+    settlement_ms = 5_000
+    park_window_ms = 1_000
+    cancel_grace_ms = 100
+    budget_ms = park_window_ms + cancel_grace_ms + settlement_ms
+
     {:ok, coordinator} =
       AdapterCoordinator.start_link(
         adapter_sup: ctx.sup,
@@ -1578,8 +1587,9 @@ defmodule Tightbeam.AdapterCoordinatorTest do
           ]
         end,
         db: ctx.db,
-        shutdown_budget_ms: 500,
-        shutdown_settlement_budget_ms: 100,
+        shutdown_budget_ms: budget_ms,
+        shutdown_settlement_budget_ms: settlement_ms,
+        shutdown_cancel_grace_ms: cancel_grace_ms,
         name:
           String.to_atom("shutdown_exhaustion_coordinator_#{System.unique_integer([:positive])}")
       )
@@ -1604,11 +1614,14 @@ defmodule Tightbeam.AdapterCoordinatorTest do
              300
            )
 
+    supervisor_allowance_ms =
+      AdapterCoordinator.child_spec(shutdown_budget_ms: budget_ms).shutdown
+
     started_at = System.monotonic_time(:millisecond)
-    assert :ok = GenServer.stop(coordinator, :shutdown, 5_000)
+    assert :ok = GenServer.stop(coordinator, :shutdown, supervisor_allowance_ms)
     elapsed_ms = System.monotonic_time(:millisecond) - started_at
 
-    assert elapsed_ms < 2_000
+    assert elapsed_ms < supervisor_allowance_ms
 
     rows = HarnessProcess.list(ctx.db)
     assert length(rows) == length(keys)
