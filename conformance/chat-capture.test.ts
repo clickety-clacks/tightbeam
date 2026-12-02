@@ -11,7 +11,12 @@ const capture = JSON.parse(readFileSync(process.env.CONFORMANCE_CAPTURE_PATH!, '
   sessionStatus: Record<string, unknown>;
   sessionFirehose: Record<string, unknown>;
   transcriptPage: { items: Record<string, unknown>[] };
-  messages: { item: Record<string, unknown>; firehose: Record<string, unknown>; expectedProvider: string | null }[];
+  messages: {
+    item: Record<string, unknown>;
+    firehose: Record<string, unknown>;
+    expectedProvider: string | null;
+    expectedRestProvider: string | null;
+  }[];
 };
 
 describe('pinned Gateway capture compatibility', () => {
@@ -33,11 +38,13 @@ describe('pinned Gateway capture compatibility', () => {
 
   it('decodes REST and Firehose transcript items with source-backed provider identity', () => {
     const pageItems = new Map(capture.transcriptPage.items.map((item) => [item.id, item]));
-    for (const { item, firehose, expectedProvider } of capture.messages) {
+    for (const { item, firehose, expectedProvider, expectedRestProvider } of capture.messages) {
       const decoded = decodePublic019Message(item, sessionKey);
       expect(decoded.raw).toEqual(item);
       expect(decoded.raw.provider ?? null).toBe(expectedProvider);
-      expect(pageItems.get(item.id)).toEqual(item);
+      const restItem = pageItems.get(item.id);
+      expect(restItem).toEqual({ ...item, provider: expectedRestProvider });
+      expect(restItem?.provider ?? null).toBe(expectedRestProvider);
       const notice = decodePublic019Notice(firehose, sessionKey);
       expect(notice.operation).toBe('upsert');
       expect((firehose.payload as Record<string, unknown>)).toEqual(item);

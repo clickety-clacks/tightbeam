@@ -79,7 +79,7 @@ defmodule Tightbeam.Conformance.GatewayCaptureTest do
           |> Publisher.encode_wire_notice(%{})
           |> JSON.decode!()
         assert item["provider"] == expected_provider
-        %{item: item, firehose: notice, expectedProvider: expected_provider}
+        %{item: item, firehose: notice, expectedProvider: expected_provider, expectedRestProvider: row["expectedProvider"]}
       end
 
     page = get(ctx, port, "/api/sessions/#{URI.encode(session_key, &URI.char_unreserved?/1)}/messages?limit=50&tail=true")
