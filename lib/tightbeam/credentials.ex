@@ -1881,13 +1881,7 @@ defmodule Tightbeam.Credentials do
   # onboarding that did not finish.
   defp commit_native_shared(config, state, lease) do
     with :ok <- native_claude_ready(config, state, lease) do
-      key = {:claude, "shared", state.machine}
-      commit = fn -> publish_native_shared(state, lease) end
-
-      case state.commit_shared_claude_home do
-        nil -> with :ok <- stop_for_finish(state, :anthropic), do: commit.()
-        commit_under_custody -> commit_under_custody.(key, commit)
-      end
+      commit_shared_home_under_custody(state, fn -> publish_native_shared(state, lease) end)
     end
   end
 
@@ -2012,10 +2006,38 @@ defmodule Tightbeam.Credentials do
   end
 
   defp activate_staged_credential(state, provider, kind, credential) do
-    with :ok <- stop_for_finish(state, provider),
+    with :ok <- stop_for_staged_activation(state, provider),
          :ok <- start_for_finish(state, provider, kind),
          :ok <- mark_onboarded_for_finish(state, provider, kind, credential) do
       :ok
+    end
+  end
+
+  defp stop_for_staged_activation(%{provider_accounts_db: db} = state, :anthropic)
+       when not is_nil(db) do
+    alias Tightbeam.ProviderAccounts
+
+    if ProviderAccounts.committed_claude_home(db, state.machine, "shared") do
+      commit = fn ->
+        case ProviderAccounts.retire_shared_claude_home(db, state.machine) do
+          {:ok, :ok} -> :ok
+          {:ok, {:error, _} = error} -> error
+          {:error, _} = error -> error
+        end
+      end
+
+      commit_shared_home_under_custody(state, commit)
+    else
+      stop_for_finish(state, :anthropic)
+    end
+  end
+
+  defp stop_for_staged_activation(state, provider), do: stop_for_finish(state, provider)
+
+  defp commit_shared_home_under_custody(state, commit) do
+    case state.commit_shared_claude_home do
+      nil -> with :ok <- stop_for_finish(state, :anthropic), do: commit.()
+      commit_under_custody -> commit_under_custody.({:claude, "shared", state.machine}, commit)
     end
   end
 

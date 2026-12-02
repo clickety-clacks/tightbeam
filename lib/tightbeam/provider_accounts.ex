@@ -235,6 +235,25 @@ defmodule Tightbeam.ProviderAccounts do
     end)
   end
 
+  @doc false
+  def retire_shared_claude_home(db, host) do
+    DB.transaction(db, fn txn ->
+      with :ok <- Tightbeam.AccountWriter.idle_in_txn(txn, "claude:shared@#{host}") do
+        Txn.q(
+          txn,
+          """
+          DELETE FROM account_home_epochs WHERE accountId IN (
+            SELECT id FROM provider_accounts WHERE host=?1 AND harness='claude' AND slot='shared'
+          )
+          """,
+          [host]
+        )
+
+        :ok
+      end
+    end)
+  end
+
   @doc "Read the serving account and selection revision for a harness on a host."
   def serving(db \\ DB, harness, host) do
     {:ok, rows} =

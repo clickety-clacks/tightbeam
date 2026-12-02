@@ -300,6 +300,16 @@ defmodule Tightbeam.ProviderAccountsUpgradeTest do
     assert {:ok, :ok} = ProviderAccounts.publish_claude_home(db, @host, "shared", home, nil)
     assert ProviderAccounts.committed_claude_home(db, @host, "shared") == home
     assert ProviderAccounts.get(db, account_id)["signedInAt"] > previous["signedInAt"]
+
+    assert {:ok, {:ok, next_writer}} = AccountWriter.reserve(db, adapter_key)
+
+    assert {:ok, {:error, :credential_writer_active}} =
+             ProviderAccounts.retire_shared_claude_home(db, @host)
+
+    assert ProviderAccounts.committed_claude_home(db, @host, "shared") == home
+    assert {:ok, true} = AccountWriter.settle(db, adapter_key, next_writer)
+    assert {:ok, :ok} = ProviderAccounts.retire_shared_claude_home(db, @host)
+    assert ProviderAccounts.committed_claude_home(db, @host, "shared") == nil
   end
 
   defp load_predecessor(db, filename) do
