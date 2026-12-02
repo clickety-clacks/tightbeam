@@ -1,7 +1,7 @@
 defmodule Tightbeam.Schema.UpgradePlan do
   @moduledoc false
 
-  alias Tightbeam.{DB, ProviderAccounts}
+  alias Tightbeam.{DB, ProviderAccounts, ToolCalls, TurnEvents}
   alias Tightbeam.DB.Txn
   alias Tightbeam.Schema
   alias Tightbeam.Schema.RouteIdentifiers
@@ -42,14 +42,17 @@ defmodule Tightbeam.Schema.UpgradePlan do
         Map.new(@marker_tables, fn {step, table} ->
           applied? =
             case step do
-              step
-              when step in [
-                     :supervision_receipt_cancellation,
-                     :tool_call_transition,
-                     :tool_call_full_output,
-                     :turn_events
-                   ] ->
+              :supervision_receipt_cancellation ->
                 table_exists?(txn, table)
+
+              :tool_call_transition ->
+                ToolCalls.transition_migration_status!(txn) == :applied
+
+              :tool_call_full_output ->
+                ToolCalls.full_output_migration_status!(txn) == :applied
+
+              :turn_events ->
+                TurnEvents.migration_status!(txn) == :applied
 
               :sentinel_subscriptions ->
                 table_exists?(txn, table) and
@@ -203,8 +206,10 @@ defmodule Tightbeam.Schema.UpgradePlan do
   defp marker_step(_snapshot, "decision-request-row-schema-v2-019", :terminal_decision_parity),
     do: nil
 
-  defp marker_step(snapshot, _stamp, name) do
+  defp marker_step(snapshot, stamp, name) do
     unless Map.fetch!(snapshot.markers, name) do
+      if name == :tool_call_transition, do: ToolCalls.assert_transition_predecessor!([[stamp]])
+
       discriminator =
         if marker = @liveness_markers[name],
           do: {"supervision_liveness_migrations", marker},

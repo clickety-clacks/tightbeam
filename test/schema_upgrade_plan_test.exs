@@ -410,6 +410,43 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
     assert {:ok, []} = observed_upgrade(db)
   end
 
+  for {table, refusal} <- [
+        {"tool_call_transition_migration", ~r/incompatible_tool_call_transition_migration_stamp/},
+        {"tool_call_full_output_migration", ~r/incompatible_tool_call_full_output_stamp/},
+        {"turn_event_migration", ~r/incompatible_turn_event_migration_stamp/}
+      ] do
+    @tag :tmp_dir
+    test "snapshot and boot refuse an empty #{table} marker table", %{tmp_dir: tmp} do
+      fixture = Path.join(__DIR__, "fixtures/releases/0.1.17+5741.sql")
+      db = restore_fixture(tmp, fixture)
+      assert :ok = DB.execute(db, "DELETE FROM " <> unquote(table))
+
+      assert_raise Schema.ShapeError, unquote(Macro.escape(refusal)), fn ->
+        UpgradePlan.snapshot(db)
+      end
+
+      assert_raise Schema.ShapeError, unquote(Macro.escape(refusal)), fn ->
+        Schema.ensure_all(db)
+      end
+    end
+  end
+
+  @tag :tmp_dir
+  test "the tool-call migration refuses a missing marker after its admitted predecessor", %{
+    tmp_dir: tmp
+  } do
+    fixture = Path.join(__DIR__, "fixtures/releases/0.1.17+5741.sql")
+    db = restore_fixture(tmp, fixture)
+    assert :ok = DB.execute(db, "DROP TABLE tool_call_transition_migration")
+
+    snapshot = UpgradePlan.snapshot(db)
+    refute snapshot.markers.tool_call_transition
+    refusal = ~r/incompatible_tool_call_transition_predecessor/
+
+    assert_raise Schema.ShapeError, refusal, fn -> UpgradePlan.plan(snapshot) end
+    assert_raise Schema.ShapeError, refusal, fn -> Schema.ensure_all(db) end
+  end
+
   @tag :tmp_dir
   test "a rolled-back route identifier rebuild is still pending", %{tmp_dir: tmp} do
     fixture = Path.join(__DIR__, "fixtures/releases/0.1.17+5741.sql")
