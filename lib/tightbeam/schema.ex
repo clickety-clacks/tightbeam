@@ -2086,6 +2086,7 @@ defmodule Tightbeam.Schema do
     :ok = Tightbeam.NoticeBatcher.ensure_schema(db)
     :ok = ensure_notice_batch_chat_message_format(db)
     :ok = Tightbeam.RowReactions.Store.ensure_schema(db)
+    :ok = Tightbeam.SavedRules.ensure_schema(db)
     # FYI lines are additive current-build storage beside accepted records.
     :ok = Tightbeam.RecordFyis.ensure_schema(db)
     # Model-scoped rate-limit records are additive storage beside harness health.
@@ -6435,8 +6436,7 @@ defmodule Tightbeam.Schema do
 
   @doc false
   def prepare_tour_birth(db, base_dir) do
-    if Tightbeam.FirstRunTour.enabled?() and
-         File.lstat(Path.join(base_dir, "identity")) == {:error, :enoent} do
+    if File.lstat(Path.join(base_dir, "identity")) == {:error, :enoent} do
       case DB.prepare_schema(DB.migration_context(db), true) do
         :ok -> :ok
         {:error, error} -> raise error

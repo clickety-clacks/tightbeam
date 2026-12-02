@@ -499,10 +499,72 @@ def main():
           "archive inventory/control, packaged start/CLI/Chat/durable restart/stop, packaged listener control")
 
 
+def failure_context(error):
+    # Read only the known fields needed to identify a failed operation.
+    # A socket timeout does not carry its request URL, and a failed exec
+    # does not always carry argv on the exception.
+    args = getattr(error, "cmd", None)
+    trace = error.__traceback__
+    step = "package smoke"
+    while trace is not None:
+        frame = trace.tb_frame
+        if frame.f_code is ordinary_http.__code__:
+            origin = frame.f_locals["origin"]
+            path = frame.f_locals["path"].split("?", 1)[0]
+            method = "POST" if frame.f_locals["body"] is not None else "GET"
+            return f"{method} {origin}{path}"
+        if frame.f_globals is globals():
+            step = frame.f_code.co_name
+        if args is None and frame.f_globals is vars(subprocess):
+            args = frame.f_locals.get("args")
+        trace = trace.tb_next
+
+    if isinstance(args, (list, tuple)) and args:
+        name = Path(args[0]).name
+        if name == Path(sys.executable).name and len(args) > 1:
+            if Path(args[1]).name == "extract-payload.py":
+                return "python extract-payload.py"
+        if len(args) > 1 and (
+            (name == "tightbeam-gateway" and args[1] in ("start", "stop", "pid", "eval"))
+            or (name == "tightbeam" and args[1] in ("add-user", "list"))
+        ):
+            return f"{name} {args[1]}"
+        if name in ("ps", "lsof", "cc", "epmd", "smoke-standby"):
+            return name
+    return step
+
+
+def failure_message(error):
+    # Do not publish subprocess arguments or output, HTTP response text,
+    # response bodies, or local filenames from OS exceptions.
+    if isinstance(error, subprocess.CalledProcessError):
+        if error.returncode < 0:
+            return f"terminated by signal {-error.returncode}"
+        return f"returned exit status {error.returncode}"
+    if isinstance(error, subprocess.TimeoutExpired):
+        return f"timed out after {error.timeout} seconds"
+    if isinstance(error, HTTPError):
+        return f"HTTP {error.code}"
+    if isinstance(error, urllib.error.URLError):
+        reason = error.reason
+        if isinstance(reason, OSError):
+            return f"{type(reason).__name__}: {failure_message(reason)}"
+        return "HTTP transport failed"
+    if isinstance(error, OSError) and error.strerror:
+        return f"[Errno {error.errno}] {error.strerror}"
+    if isinstance(error, json.JSONDecodeError):
+        return f"{error.msg} (line {error.lineno}, column {error.colno})"
+    message = redact_homes(str(error))
+    if message.startswith("invalid literal for int()"):
+        message = message.split(": ", 1)[0]
+    return message.replace("\r", r"\r").replace("\n", r"\n")[:400]
+
+
 if __name__ == "__main__":
     try:
         main()
     except SmokeError as error:
         sys.exit("package smoke: " + str(error))
-    except (OSError, ValueError, subprocess.SubprocessError):
-        sys.exit("package smoke: test command or ordinary HTTP request failed")
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        sys.exit(f"package smoke: {failure_context(error)}: "
+                 f"{type(error).__name__}: {failure_message(error)}")

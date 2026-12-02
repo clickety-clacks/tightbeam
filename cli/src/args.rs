@@ -435,6 +435,21 @@ pub enum Command {
         deadline_ms: Option<String>,
         supersedes: Option<String>,
     },
+    SavedRuleSet {
+        identity: Identity,
+        role: String,
+        file: String,
+    },
+    SavedRuleWithdraw {
+        identity: Identity,
+        role: String,
+        name: String,
+    },
+    SavedRuleShow {
+        identity: Identity,
+        role: Option<String>,
+        session: Option<String>,
+    },
     OperatorRule {
         identity: Identity,
         request_id: String,
@@ -1050,6 +1065,10 @@ COMMANDS:
   harness-health-retry <incidentId>
       Run the existing recovery probe now for an open usage-limit incident.
 
+  rule set --role <name> --file <toml>
+  rule withdraw --role <name> --name <rule>
+  rule show [--role <name>] [--session <key>]
+
   artifact-record --kind spec|report|doc|data|other --title <title> --path <originPath>
                   [--description <text>] [--work-item <workItemId>] [--sha256 <hex>]
                   [--produced-by-assignment <assignmentId>] [--content-base64 <bytes>] [--allow-unpinned]
@@ -1065,7 +1084,7 @@ COMMANDS:
       Harklight session and the change is passed to Harklight with no wake or
       subscription effect. Harklight decides whether the change is allowed.
   harklight-progress --message <id> --percent <0..100> --stage <label> [--note <text>]
-      Update progress on the same message, preserving its reply thread.
+      Update a Progress message in place, preserving its reply thread.
   harklight-settle (--message <id> [--op-id <key>] | --op-id <key>)
       Settle one unresolved Harklight operation using its saved request and original operation ID.
       For an unresolved send without a server item ID, use its returned opId.
@@ -1114,15 +1133,15 @@ COMMANDS:
   people-lookup --json '<object>'
       Read the neutral conversation and its delivered revision mappings as the relay.
   harklight-send --session new|<handle> --sender-id <id> --title <text>
-      [--type fyi|request] [--kind blocker|success]
+      [--type fyi|request|progress] [--kind blocker|success]
       [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>]
       [--reply] [--supersedes <id>]...
       [--body <text>] [--choices-json <array>] [--files-json <array>] [--answer-ui <path>]
       [--vendor-session-id <id>] [--decision-request-id <dr_id>]
       [--progress <0..100> --progress-stage <label> [--progress-note <text>]]
       --type is required unless --progress is supplied.
-      Progress uses FYI. Add --reply to request Chat on the existing session route.
-      Chat requires Harklight support. Progress still sends as FYI and remains updatable.
+      Use --type progress with --progress, or supply --progress to infer the type.
+      Add --reply to request Chat on the session route where Harklight supports it.
       Progress excludes choices and answer-ui.
       FYI is acknowledged with Seen; request needs a choice, --reply, or --answer-ui. Importance is
       your view; Harklight's ranking decides the priority the recipient sees.
@@ -1521,9 +1540,9 @@ COMMANDS:
       sessions that are already current are passed quickly.
   onboard --first-run [--check]
       Open Chat to the Tour Guide and start the welcome on a fresh installation.
-      When TIGHTBEAM_FIRST_RUN_ONBOARDING=true, wait up to 30 minutes to open the
-      new project's Chat tab. Ctrl-C leaves the welcome marked complete.
-      --check exits 0 when enabled and pending, without changing anything.
+      Wait up to 30 minutes to open the project's Chat tab. Ctrl-C leaves the
+      welcome marked complete. --check exits 0 when onboarding is pending,
+      without changing anything.
   onboard openai|anthropic [--api-key] [--owner <user>]
       Run this machine's model-provider credential onboarding flow. Without
       --api-key this is the interactive subscription ceremony. With it the flow is
@@ -3041,7 +3060,7 @@ fn parse_with_optional_catalog(
                     )
                 })
             {
-                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--type fyi|request] [--kind blocker|success] [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>] [--reply] [--body <text>] [--choices-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]]".to_owned());
+                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--type fyi|request|progress] [--kind blocker|success] [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>] [--reply] [--body <text>] [--choices-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]]".to_owned());
             }
             let progress = flags
                 .get("progress")
@@ -3062,12 +3081,15 @@ fn parse_with_optional_catalog(
                 {
                     return Err("--progress-stage requires a nonblank label".to_owned());
                 }
-                if flags.get("type").is_some_and(|t| t != "fyi")
+                if flags.get("type").is_some_and(|t| t != "progress" && t != "fyi")
                     || ["choices-json", "answer-ui"]
                         .iter()
                         .any(|f| flags.contains_key(*f))
                 {
-                    return Err("Progress requires FYI without choices or answer-ui".to_owned());
+                    return Err(
+                        "Progress requires --type progress and excludes choices and answer-ui"
+                            .to_owned(),
+                    );
                 }
             } else if progress_stage.is_some() || progress_note.is_some() {
                 return Err("--progress-stage and --progress-note require --progress".to_owned());
@@ -3080,8 +3102,11 @@ fn parse_with_optional_catalog(
                 );
             }
             let message_type = match nonempty(flags, "type") {
+                Some(value) if value == "progress" && progress.is_none() => {
+                    return Err("--type progress requires --progress and --progress-stage".to_owned());
+                }
+                _ if progress.is_some() => "progress".to_owned(),
                 Some(value) => value,
-                None if progress.is_some() => "fyi".to_owned(),
                 None if answer_ui.is_some() => {
                     return Err("--answer-ui requires --type request; add --type request or remove --answer-ui".to_owned());
                 }
@@ -3761,6 +3786,30 @@ fn parse_with_optional_catalog(
                     reason: nonempty(flags, "reason")
                         .ok_or_else(|| "--reason is required".to_owned())?,
                 })
+            }
+        }
+        "rule" => {
+            let role = nonempty(flags, "role");
+            let usage = "usage: tightbeam rule set --role <name> --file <toml> | rule withdraw --role <name> --name <rule> | rule show [--role <name>] [--session <key>]";
+            let required_role = || role.clone().ok_or_else(|| "--role is required".to_owned());
+
+            match parsed.positional.as_slice() {
+                [_, operation] if operation == "set" => Ok(Command::SavedRuleSet {
+                    identity: identity(flags)?,
+                    role: required_role()?,
+                    file: nonempty(flags, "file").ok_or_else(|| "--file is required".to_owned())?,
+                }),
+                [_, operation] if operation == "withdraw" => Ok(Command::SavedRuleWithdraw {
+                    identity: identity(flags)?,
+                    role: required_role()?,
+                    name: nonempty(flags, "name").ok_or_else(|| "--name is required".to_owned())?,
+                }),
+                [_, operation] if operation == "show" => Ok(Command::SavedRuleShow {
+                    identity: identity(flags)?,
+                    role,
+                    session: nonempty(flags, "session"),
+                }),
+                _ => Err(usage.to_owned()),
             }
         }
         "operator-ask" => {
@@ -4828,21 +4877,13 @@ fn parse_with_optional_catalog(
         "holder-prod-report" => {
             closed_command_flags("holder-prod-report", flags, &["since", "until"])?;
             if parsed.positional.len() != 1 {
-                return Err(
-                    "usage: tightbeam holder-prod-report [--since <epochMs>] [--until <epochMs>]"
-                        .to_owned(),
-                );
+                return Err("usage: tightbeam holder-prod-report [--since <epochMs>] [--until <epochMs>]".to_owned());
             }
             let time = |flag: &str| {
                 flags
                     .get(flag)
-                    .map(|value| {
-                        value
-                            .parse::<i64>()
-                            .ok()
-                            .filter(|ms| *ms >= 0)
-                            .ok_or_else(|| format!("--{flag} needs a Unix millisecond timestamp"))
-                    })
+                    .map(|value| value.parse::<i64>().ok().filter(|ms| *ms >= 0)
+                        .ok_or_else(|| format!("--{flag} needs a Unix millisecond timestamp")))
                     .transpose()
             };
             Ok(Command::HolderProdReport {
@@ -5579,7 +5620,7 @@ mod tests {
             assert!(
                 matches!(parse(strings(&["harklight-send", "--session", "new", "--sender-id", "s",
                 "--title", "t", "--progress", percent, "--progress-stage", "custom"])),
-                Ok(Command::HarklightSend { message_type, .. }) if message_type == "fyi")
+                Ok(Command::HarklightSend { message_type, .. }) if message_type == "progress")
             );
         }
         for percent in ["101", "-1", "1.5", ""] {
@@ -5633,8 +5674,12 @@ mod tests {
     }
 
     #[test]
-    fn progress_with_reply_keeps_the_fyi_type() {
-        for extra in [vec![], vec!["--type", "fyi"]] {
+    fn progress_with_reply_uses_the_progress_type() {
+        for extra in [
+            vec![],
+            vec!["--type", "progress"],
+            vec!["--type", "fyi"],
+        ] {
             let mut args = vec![
                 "harklight-send",
                 "--session",
@@ -5657,7 +5702,7 @@ mod tests {
                     reply: true,
                     progress: Some(42),
                     ..
-                }) if message_type == "fyi"
+                }) if message_type == "progress"
             ));
         }
     }
@@ -7265,7 +7310,9 @@ mod tests {
         let entry = render_command_help(None, "harklight-send").unwrap();
 
         for required in [
-            "[--type fyi|request]",
+            "[--type fyi|request|progress]",
+            "Use --type progress with --progress",
+            "Add --reply to request Chat",
             "FYI is acknowledged with Seen",
             "request needs a choice, --reply, or --answer-ui",
             "Importance is",
@@ -8070,6 +8117,7 @@ mod tests {
                 "retire",
                 "retire-withdraw",
                 "role-bind",
+                "rule",
                 "sentinel",
                 "session-connect",
                 "session-reparent",
@@ -9467,7 +9515,6 @@ mod tests {
             "probe",
             "facts-read",
             "artifact-get",
-            "rule",
             "waive",
             "revoke-waiver",
             "withdraw",
