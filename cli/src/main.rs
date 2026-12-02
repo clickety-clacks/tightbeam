@@ -267,7 +267,13 @@ fn main() {
         }
     }
 
-    match args::parse(args) {
+    let (parsed, ignored_flags) = args::parse_with_ignored_flags(args);
+    // A flag the command never read changes nothing. Say so on stderr only, so
+    // stdout and the exit status stay exactly as they were.
+    for flag in ignored_flags {
+        eprintln!("tightbeam: warning: --{flag} was ignored; this command does not read it");
+    }
+    match parsed {
         Ok(args::Command::Help) => {
             println!(
                 "{}",

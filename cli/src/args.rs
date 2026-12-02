@@ -4,6 +4,7 @@
 //! omission lets the gateway derive the principal from the discovered session
 //! credential.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1772,12 +1773,64 @@ pub(crate) const BOOLEAN_FLAGS: &[&str] = &[
     "tree",
 ];
 
+/// Parsed flag values that remember which names the parser read. After a command
+/// is built, a flag it never read was ignored, and the CLI says so on stderr.
+#[derive(Debug, Default)]
+struct ReadTracked<V> {
+    values: HashMap<String, V>,
+    read: RefCell<HashSet<String>>,
+}
+
+type FlagValues = ReadTracked<String>;
+
+impl<V> ReadTracked<V> {
+    fn note(&self, name: &str) {
+        self.read.borrow_mut().insert(name.to_owned());
+    }
+
+    fn get(&self, name: &str) -> Option<&V> {
+        self.note(name);
+        self.values.get(name)
+    }
+
+    fn contains_key(&self, name: &str) -> bool {
+        self.note(name);
+        self.values.contains_key(name)
+    }
+
+    /// Names only: checking which flags were given is not reading them.
+    fn keys(&self) -> std::collections::hash_map::Keys<'_, String, V> {
+        self.values.keys()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    fn was_read(&self, name: &str) -> bool {
+        self.read.borrow().contains(name)
+    }
+}
+
+impl<V> From<HashMap<String, V>> for ReadTracked<V> {
+    fn from(values: HashMap<String, V>) -> Self {
+        Self {
+            values,
+            read: RefCell::default(),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Flags {
     positional: Vec<String>,
-    flags: HashMap<String, String>,
+    flags: FlagValues,
     duplicates: HashSet<String>,
-    repeated: HashMap<String, Vec<String>>,
+    repeated: ReadTracked<Vec<String>>,
     missing_values: HashSet<String>,
     body_operations: Vec<BodyUpdateOperation>,
 }
@@ -1844,9 +1897,9 @@ fn split_args(args: Vec<String>) -> Flags {
     }
     Flags {
         positional,
-        flags,
+        flags: flags.into(),
         duplicates,
-        repeated,
+        repeated: repeated.into(),
         missing_values,
         body_operations: Vec::new(),
     }
@@ -1943,9 +1996,9 @@ fn split_work_item_update_args(args: Vec<String>) -> Flags {
 
     Flags {
         positional,
-        flags,
+        flags: flags.into(),
         duplicates,
-        repeated: HashMap::new(),
+        repeated: ReadTracked::default(),
         missing_values,
         body_operations,
     }
@@ -1969,7 +2022,7 @@ fn inline_mementos(parsed: &Flags) -> Result<Vec<(String, String)>, String> {
         .collect()
 }
 
-fn nonempty(flags: &HashMap<String, String>, name: &str) -> Option<String> {
+fn nonempty(flags: &FlagValues, name: &str) -> Option<String> {
     flags.get(name).filter(|value| !value.is_empty()).cloned()
 }
 
@@ -1997,7 +2050,7 @@ fn complete_decision_request_id(value: &str) -> bool {
 /// "passed empty"; a model selection needs those apart, because an empty
 /// `--context` is the default window and an absent one is a question the
 /// caller did not answer.
-fn named(flags: &HashMap<String, String>, name: &str) -> Option<Option<String>> {
+fn named(flags: &FlagValues, name: &str) -> Option<Option<String>> {
     flags.get(name).map(|value| {
         if value.is_empty() {
             None
@@ -2007,17 +2060,14 @@ fn named(flags: &HashMap<String, String>, name: &str) -> Option<Option<String>> 
     })
 }
 
-fn identity(flags: &HashMap<String, String>) -> Result<Identity, String> {
+fn identity(flags: &FlagValues) -> Result<Identity, String> {
     identity_from(flags, std::env::var("TIGHTBEAM_AS_PROCESS").ok())
 }
 
 /// A call with no identity flag is attributed to the process named by
 /// `TIGHTBEAM_AS_PROCESS` when the environment sets it (a supervised sentinel's
 /// calls), and to this session otherwise. An explicit flag always wins.
-fn identity_from(
-    flags: &HashMap<String, String>,
-    as_process: Option<String>,
-) -> Result<Identity, String> {
+fn identity_from(flags: &FlagValues, as_process: Option<String>) -> Result<Identity, String> {
     let identities = [
         nonempty(flags, "as").map(Identity::Role),
         nonempty(flags, "as-user").map(Identity::User),
@@ -2040,11 +2090,7 @@ fn identity_from(
 }
 
 /// Reject options outside a command's supported surface before dispatch.
-fn closed_command_flags(
-    verb: &str,
-    flags: &HashMap<String, String>,
-    allowed: &[&str],
-) -> Result<(), String> {
+fn closed_command_flags(verb: &str, flags: &FlagValues, allowed: &[&str]) -> Result<(), String> {
     let mut rejected = flags
         .keys()
         .filter(|flag| {
@@ -2108,7 +2154,7 @@ const ROSTER_FILTER_FLAGS: &[&str] = &[
     "session",
 ];
 
-fn topline_filters(flags: &HashMap<String, String>) -> Result<ToplineFilters, String> {
+fn topline_filters(flags: &FlagValues) -> Result<ToplineFilters, String> {
     // The origin enum is closed HERE: the reader treats anything but user or
     // session as "all", so an unrecognised value must never reach it silently.
     let origin = nonempty(flags, "origin");
@@ -2147,7 +2193,7 @@ fn topline_filters(flags: &HashMap<String, String>) -> Result<ToplineFilters, St
 fn topline_mutation(
     verb: &str,
     positional: &[String],
-    flags: &HashMap<String, String>,
+    flags: &FlagValues,
 ) -> Result<Command, String> {
     let allowed = match verb {
         "topline-create" => &["title", "key", "owner"][..],
@@ -2382,6 +2428,7 @@ fn generated_key() -> String {
     format!("cli_{millis}_{}", String::from_utf8_lossy(&suffix))
 }
 
+#[cfg(test)]
 pub fn parse(args: Vec<String>) -> Result<Command, String> {
     parse_with_optional_catalog(args, None)
 }
@@ -2391,11 +2438,51 @@ pub fn parse_with_catalog(args: Vec<String>, catalog: &HarnessCatalog) -> Result
     parse_with_optional_catalog(args, Some(catalog))
 }
 
+#[cfg(test)]
 fn parse_with_optional_catalog(
     args: Vec<String>,
     supplied_catalog: Option<&HarnessCatalog>,
 ) -> Result<Command, String> {
+    parse_reporting_ignored(args, supplied_catalog).0
+}
+
+/// Parse a command line and also name the flags the chosen command never read.
+/// Those flags change nothing; the caller may warn about them. Help and refused
+/// command lines report none.
+pub fn parse_with_ignored_flags(args: Vec<String>) -> (Result<Command, String>, Vec<String>) {
+    parse_reporting_ignored(args, None)
+}
+
+fn parse_reporting_ignored(
+    args: Vec<String>,
+    supplied_catalog: Option<&HarnessCatalog>,
+) -> (Result<Command, String>, Vec<String>) {
     let parsed = split_args(args);
+    let result = parse_flags(&parsed, supplied_catalog);
+    let ignored = match &result {
+        Ok(Command::Help | Command::CommandHelp(_)) | Err(_) => Vec::new(),
+        Ok(_) => parsed.ignored_flags(),
+    };
+    (result, ignored)
+}
+
+impl Flags {
+    fn ignored_flags(&self) -> Vec<String> {
+        let mut ignored: Vec<String> = self
+            .flags
+            .keys()
+            .filter(|name| !self.flags.was_read(name) && !self.repeated.was_read(name))
+            .cloned()
+            .collect();
+        ignored.sort();
+        ignored
+    }
+}
+
+fn parse_flags(
+    parsed: &Flags,
+    supplied_catalog: Option<&HarnessCatalog>,
+) -> Result<Command, String> {
     let command = parsed.positional.first().map(String::as_str);
     // `-h` never becomes a flag: split_args only recognizes `--`-prefixed names, so it
     // arrives as a positional and the old `flags["h"]` test could never fire.
@@ -4951,7 +5038,7 @@ fn parse_with_optional_catalog(
     }
 }
 
-fn parse_host_env_set(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Command, String> {
+fn parse_host_env_set(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
     let usage = if flags.contains_key("sentinel") {
         "usage: tightbeam host-env-set [--host <host>] --sentinel <sentinel> NAME=VALUE"
     } else {
@@ -4983,7 +5070,7 @@ fn parse_host_env_set(parsed: &Flags, flags: &HashMap<String, String>) -> Result
     })
 }
 
-fn parse_host_env_list(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Command, String> {
+fn parse_host_env_list(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
     if parsed.positional.len() != 1 {
         return Err(
             "usage: tightbeam host-env-list [--host <host>] [--harness <harness> | --sentinel <sentinel>]"
@@ -5006,10 +5093,7 @@ fn parse_host_env_list(parsed: &Flags, flags: &HashMap<String, String>) -> Resul
     })
 }
 
-fn parse_host_env_unset(
-    parsed: &Flags,
-    flags: &HashMap<String, String>,
-) -> Result<Command, String> {
+fn parse_host_env_unset(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
     let usage = if flags.contains_key("sentinel") {
         "usage: tightbeam host-env-unset [--host <host>] --sentinel <sentinel> NAME"
     } else {
@@ -5040,7 +5124,7 @@ fn parse_host_env_unset(
 
 /// `--sentinel` selects a sentinel's settings scope instead of a harness's; the
 /// two scopes never mix in one command.
-fn sentinel_scope(flags: &HashMap<String, String>) -> Result<Option<String>, String> {
+fn sentinel_scope(flags: &FlagValues) -> Result<Option<String>, String> {
     match (nonempty(flags, "sentinel"), nonempty(flags, "harness")) {
         (Some(_), Some(_)) => Err(
             "--sentinel and --harness name different settings scopes; pass one of them".to_owned(),
@@ -5049,7 +5133,7 @@ fn sentinel_scope(flags: &HashMap<String, String>) -> Result<Option<String>, Str
     }
 }
 
-fn parse_sentinel(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Command, String> {
+fn parse_sentinel(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
     let usage = "usage: tightbeam sentinel enable <sentinel> | disable <sentinel> | list | events | post --event <event> --key <key> --detail <name=value>... | subscribe --event <event> [--where <name=value>...] [--mode once|standing] [--fallback-after <duration>] | demand [--kind-prefix <prefix>] | subscriptions | unsubscribe <id>";
     match parsed.positional.as_slice() {
         [_, list] if list == "list" => Ok(Command::SentinelList {
@@ -5134,10 +5218,7 @@ fn parse_sentinel(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Com
     }
 }
 
-fn parse_host_toolchain_set(
-    parsed: &Flags,
-    flags: &HashMap<String, String>,
-) -> Result<Command, String> {
+fn parse_host_toolchain_set(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
     let usage = "usage: tightbeam host-toolchain-set --host <host> --dirs '<json-array>'";
     if parsed.positional.len() != 1 {
         return Err(usage.to_owned());
@@ -5154,7 +5235,7 @@ fn parse_host_toolchain_set(
     })
 }
 
-fn parse_tune(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Command, String> {
+fn parse_tune(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
     const USAGE: &str = "usage: tightbeam tune --session <key> (--harness <harness> [--model <model>] [--effort <level>] [--context <variant>] | --model <model> [--effort <level>] [--context <variant>] | --effort <level> | --fast on|off | --host <host>)";
     const ALLOWED: &[&str] = &[
         "session",
@@ -5241,10 +5322,7 @@ fn has_packed_effort(model: &str) -> bool {
         .is_some_and(|suffix| matches!(suffix, "low" | "medium" | "high" | "xhigh" | "max"))
 }
 
-fn parse_harness_process(
-    parsed: &Flags,
-    flags: &HashMap<String, String>,
-) -> Result<Command, String> {
+fn parse_harness_process(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
     match (
         parsed.positional.get(1).map(String::as_str),
         parsed.positional.get(2),
@@ -5266,7 +5344,7 @@ fn parse_harness_process(
     }
 }
 
-fn priority_flag(flags: &HashMap<String, String>) -> Result<Option<String>, String> {
+fn priority_flag(flags: &FlagValues) -> Result<Option<String>, String> {
     nonempty(flags, "priority")
         .map(|value| {
             if value != "-0" && serde_json::from_str::<serde_json::Number>(&value).is_ok() {
@@ -5278,7 +5356,7 @@ fn priority_flag(flags: &HashMap<String, String>) -> Result<Option<String>, Stri
         .transpose()
 }
 
-fn parse_config(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Command, String> {
+fn parse_config(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
     match (
         parsed.positional.get(1).map(String::as_str),
         parsed.positional.get(2).map(String::as_str),
@@ -5329,10 +5407,7 @@ fn parse_config(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Comma
     }
 }
 
-fn parse_identity_command(
-    parsed: &Flags,
-    flags: &HashMap<String, String>,
-) -> Result<Command, String> {
+fn parse_identity_command(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
     match parsed.positional.get(1).map(String::as_str) {
         Some("current") if parsed.positional.len() == 2 && flags.is_empty() => {
             Ok(Command::IdentityCurrent)
@@ -5424,10 +5499,7 @@ fn parse_identity_command(
     }
 }
 
-fn parse_subtree_guidance_command(
-    parsed: &Flags,
-    flags: &HashMap<String, String>,
-) -> Result<Command, String> {
+fn parse_subtree_guidance_command(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
     match parsed.positional.get(1).map(String::as_str) {
         Some("set") if parsed.positional.len() == 3 => {
             let name = parsed.positional[2].clone();
@@ -5476,7 +5548,7 @@ fn parse_subtree_guidance_command(
     }
 }
 
-fn parse_onboard(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Command, String> {
+fn parse_onboard(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
     if parsed.positional.len() != 2 {
         return Err(
             "usage: tightbeam onboard <provider> [--endpoint URL] [--api-key | --daemon-credential] [--hostname HOST]"
@@ -7139,7 +7211,7 @@ mod tests {
 
     #[test]
     fn an_unflagged_call_takes_the_supervised_process_identity() {
-        let none = HashMap::new();
+        let none = FlagValues::default();
         assert_eq!(
             identity_from(&none, Some("sentinel:example-bundle/watch".to_owned())),
             Ok(Identity::Process(
@@ -7151,12 +7223,18 @@ mod tests {
             identity_from(&none, Some(String::new())),
             Ok(Identity::Session)
         );
-        let flagged = HashMap::from([("as-process".to_owned(), "watch".to_owned())]);
+        let flagged = FlagValues::from(HashMap::from([(
+            "as-process".to_owned(),
+            "watch".to_owned(),
+        )]));
         assert_eq!(
             identity_from(&flagged, Some("sentinel:example-bundle/watch".to_owned())),
             Ok(Identity::Process("watch".to_owned()))
         );
-        let as_user = HashMap::from([("as-user".to_owned(), "sample-user".to_owned())]);
+        let as_user = FlagValues::from(HashMap::from([(
+            "as-user".to_owned(),
+            "sample-user".to_owned(),
+        )]));
         assert_eq!(
             identity_from(&as_user, Some("sentinel:example-bundle/watch".to_owned())),
             Ok(Identity::User("sample-user".to_owned()))
@@ -8816,6 +8894,87 @@ mod tests {
                 live_for_ms: "120000".to_owned(),
             })
         );
+    }
+
+    fn ignored(args: &[&str]) -> (bool, Vec<String>) {
+        let (result, ignored) = parse_with_ignored_flags(strings(args));
+        (result.is_ok(), ignored)
+    }
+
+    #[test]
+    fn a_flag_the_command_never_reads_is_reported_as_ignored() {
+        assert_eq!(
+            ignored(&[
+                "wake",
+                "--session",
+                "agent:x",
+                "--prompt",
+                "go",
+                "--wrok-item",
+                "wi_x"
+            ]),
+            (true, vec!["wrok-item".to_owned()])
+        );
+        assert_eq!(
+            ignored(&[
+                "spawn",
+                "--display",
+                "x",
+                "--bogus",
+                "1",
+                "--unused-switch",
+                "2"
+            ]),
+            (true, vec!["bogus".to_owned(), "unused-switch".to_owned()])
+        );
+    }
+
+    #[test]
+    fn flags_the_command_reads_are_not_reported() {
+        // Read through the flag map, through identity, and as presence flags.
+        assert_eq!(
+            ignored(&[
+                "wake",
+                "--session",
+                "agent:x",
+                "--prompt",
+                "go",
+                "--assignment",
+                "asg_x",
+                "--after-turn",
+                "--as",
+                "role",
+            ]),
+            (true, Vec::new())
+        );
+        // Read only through the repeated-flag list.
+        assert_eq!(
+            ignored(&[
+                "fact-producer-claim",
+                "--producer",
+                "p",
+                "--kind",
+                "a.b",
+                "--kind",
+                "c.d",
+                "--live-for",
+                "1m",
+            ]),
+            (true, Vec::new())
+        );
+    }
+
+    #[test]
+    fn refused_and_help_command_lines_report_no_ignored_flags() {
+        assert_eq!(
+            ignored(&["harklight-retry", "--all", "--bogus", "1"]),
+            (false, Vec::new())
+        );
+        assert_eq!(
+            ignored(&["wake", "--help", "--bogus", "1"]),
+            (true, Vec::new())
+        );
+        assert_eq!(ignored(&["help", "--bogus", "1"]), (true, Vec::new()));
     }
 
     fn wake_times(trigger: &[&str]) -> Result<(Option<String>, Option<String>), String> {
