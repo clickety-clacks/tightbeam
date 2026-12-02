@@ -516,10 +516,10 @@ defmodule Tightbeam.RulesTest do
   test "caller facts cover origin, admin, multi-role, unbound, retired, and malformed cases",
        ctx do
     {:paired, _} =
-      Devices.pair(ctx.db, %{device_id: "d1", claimed_name: "the operator", platform: nil, model: nil})
+      Devices.pair(ctx.db, %{device_id: "d1", claimed_name: "Carla", platform: nil, model: nil})
 
     {:pending, _} =
-      Devices.pair(ctx.db, %{device_id: "d2", claimed_name: "the operator", platform: nil, model: nil})
+      Devices.pair(ctx.db, %{device_id: "d2", claimed_name: "Carla", platform: nil, model: nil})
 
     active = session(ctx.db, "active", "carla")
     retired = session(ctx.db, "retired", "nora")

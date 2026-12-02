@@ -50,7 +50,7 @@ defmodule Tightbeam.RestReadPlaneD2ConformanceTest do
     Devices.add_user(db, "outsider", false)
     Devices.add_user(db, "docs", false)
 
-    carla_device = approved_device(db, "d2-carla-device", "the operator", "carla")
+    carla_device = approved_device(db, "d2-carla-device", "Carla", "carla")
     outsider_device = approved_device(db, "d2-outsider-device", "Outsider", "outsider")
     admin_device = approved_device(db, "d2-admin-device", "Admin", "admin")
 
@@ -137,8 +137,16 @@ defmodule Tightbeam.RestReadPlaneD2ConformanceTest do
 
   test "artifacts use canonical filters, visibility, keyset pages, and the closed public shape",
        ctx do
-    assert :ok =
-             Artifacts.archive_session(ctx.db, ctx.docs_session.session_key, nil, "/unused")
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               Artifacts.archive_cleaned_in_txn(
+                 txn,
+                 ctx.artifact_doc.artifact_id,
+                 "/archive/doc.md"
+               )
+             end)
+
+    assert %{state: "released"} = Artifacts.release(ctx.db, ctx.artifact_doc.artifact_id)
 
     assert %{state: "released"} = Artifacts.get(ctx.db, ctx.artifact_doc.artifact_id)
 

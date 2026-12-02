@@ -973,7 +973,7 @@ defmodule Tightbeam.LedgerTest do
         (sessionKey, displayName, ownerUserId, origin, archetype, identityName,
          harness, provider, model, thinkingLevel, modelContext, createdAt, updatedAt)
       VALUES
-        ('agent:main:clawline:carla:main', 'the operator', 'carla', 'user:carla', 'default',
+        ('agent:main:clawline:carla:main', 'Carla', 'carla', 'user:carla', 'default',
          'default', 'claude', 'anthropic', 'claude-sonnet-5', 'medium', NULL, 1, 1);
       """)
 

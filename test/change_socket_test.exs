@@ -13,7 +13,7 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
     :ok = Tightbeam.Schema.ensure_all(db)
 
     {:paired, device} =
-      Devices.pair(db, %{device_id: "d1", claimed_name: "the operator", platform: nil, model: nil})
+      Devices.pair(db, %{device_id: "d1", claimed_name: "Carla", platform: nil, model: nil})
 
     {:ok, state} =
       ChangeSocket.init(%{
@@ -721,7 +721,7 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
     target =
       Org.create(ctx.db, %{
         session_key: "agent:carla-target",
-        display_name: "the operator target",
+        display_name: "Carla target",
         owner_user_id: "carla",
         origin: "user:carla",
         archetype: "default",
@@ -1304,10 +1304,10 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
   end
 
   defp assert_registry_match!(handler_effects, rows) do
-    # Archive/release are lifecycle entry points, not executable Gateway verbs.
-    # ArtifactsTest drives their real commits and verifies the emitted classes.
+    # The cleanup worker and explicit release commit these lifecycle events.
+    # The archival tests verify the emitted classes.
     {:module, Tightbeam.Artifacts} = Code.ensure_loaded(Tightbeam.Artifacts)
-    assert function_exported?(Tightbeam.Artifacts, :archive_session, 4)
+    assert function_exported?(Tightbeam.Artifacts, :archive_cleaned_in_txn, 3)
     assert function_exported?(Tightbeam.Artifacts, :release, 2)
 
     # TurnEvents commits these event rows outside the executable Gateway handlers.

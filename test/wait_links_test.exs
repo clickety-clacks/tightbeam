@@ -56,7 +56,7 @@ defmodule Tightbeam.WaitLinksTest do
     {:paired, admin_device} =
       Devices.pair(db, %{
         device_id: "core-admin-device",
-        claimed_name: "the operator",
+        claimed_name: "Carla",
         platform: nil,
         model: nil
       })

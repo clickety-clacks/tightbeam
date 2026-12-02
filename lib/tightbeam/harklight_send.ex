@@ -216,6 +216,7 @@ defmodule Tightbeam.HarklightSend do
           with {:ok, item_id, result} <- confirmed_result(committed, request, op_id),
                %{state: "registered"} = registration <-
                  bind(db, call, op_id, payload, result, request, item_id) do
+            if on_recovered = opts[:on_recovered], do: on_recovered.(op_id)
             HarklightLifecycle.process_terminals(db, opts)
 
             registration
@@ -296,17 +297,36 @@ defmodule Tightbeam.HarklightSend do
   # Both entry points use the original operation and the immutable prepared
   # bytes. Recovery never prepares a second send or changes its inputs.
   def recover_pending(db, opts \\ []) do
-    with {:ok, rows} <- HarklightWakes.pending_send_attempts(db) do
-      Enum.each(rows, fn [_op, _session, payload] ->
-        request = JSON.decode!(payload)["request"]
+    with {:ok, _summary} <- recover_pending_scan(db, opts), do: :ok
+  end
 
-        if request && request["protocol"] == 2 do
-          recover_one(db, request["message"]["message_id"], opts)
-        end
+  @doc false
+  def recover_pending_scan(db, opts) do
+    with {:ok, rows} <- HarklightWakes.pending_send_attempts(db) do
+      Enum.reduce_while(rows, {:ok, %{pending: length(rows), recovered: 0}}, fn
+        [op_id, _session, payload], {:ok, summary} ->
+          result =
+            with %{"protocol" => 2, "message" => %{"message_id" => message}} <-
+                   JSON.decode!(payload)["request"] do
+              recover_one(db, message, opts)
+            end
+
+          case result do
+            %{outcome: "committed", op_id: ^op_id} ->
+              {:cont, {:ok, %{summary | recovered: summary.recovered + 1}}}
+
+            %{code: code}
+            when code in [
+                   "harklight_recovery_state_unavailable",
+                   "harklight_recovery_guard_unavailable"
+                 ] ->
+              {:halt, {:error, {code, op_id}}}
+
+            _ ->
+              {:cont, {:ok, summary}}
+          end
       end)
     end
-
-    :ok
   end
 
   def settle(db, call, opts \\ []) do

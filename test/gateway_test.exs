@@ -804,14 +804,14 @@ defmodule Tightbeam.GatewayTest do
     {:paired, device} =
       Devices.pair(db, %{
         device_id: "carla-device",
-        claimed_name: "the operator",
+        claimed_name: "Carla",
         platform: nil,
         model: nil
       })
 
     Org.create(db, %{
       session_key: "k1",
-      display_name: "the operator session",
+      display_name: "Carla session",
       owner_user_id: "carla",
       origin: "user:carla",
       archetype: "default",
@@ -2697,7 +2697,7 @@ defmodule Tightbeam.GatewayTest do
   test "retire refuses built-in mains — the fallback target is permanent", ctx do
     Org.create(ctx.db, %{
       session_key: Org.personal_session_key("carla"),
-      display_name: "the operator built-in main",
+      display_name: "Carla built-in main",
       kind: "main",
       is_built_in: true,
       owner_user_id: "carla",

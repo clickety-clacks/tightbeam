@@ -147,7 +147,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     {:paired, admin_device} =
       Devices.pair(db, %{
         device_id: "core-admin-device",
-        claimed_name: "the operator",
+        claimed_name: "Carla",
         platform: nil,
         model: nil
       })
@@ -2777,27 +2777,68 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
   end
 
   test "artifact archive and release notices equal the current ordered REST detail", ctx do
-    workspace =
-      Path.join(System.tmp_dir!(), "artifact-rest-#{System.unique_integer([:positive])}")
+    start_supervised!({Task.Supervisor, name: Tightbeam.TurnTaskSupervisor})
+    owner = ctx.admin_session.owner_user_id
 
-    archive = workspace <> "-archive"
-    File.mkdir_p!(Path.join(workspace, "reports"))
-    File.write!(Path.join(workspace, "reports/core-detail.md"), "retained artifact")
+    session =
+      Org.create(ctx.db, %{
+        session_key: "retired-artifact-writer",
+        display_name: "Retired artifact writer",
+        owner_user_id: owner,
+        origin: "user:#{owner}",
+        archetype: "default",
+        host: Tightbeam.Placement.local_host_name(),
+        harness: "claude",
+        provider: "anthropic",
+        model: Model.new("fable")
+      })
 
-    on_exit(fn ->
-      File.rm_rf(workspace)
-      File.rm_rf(archive)
-    end)
+    config = %{
+      db: ctx.db,
+      base_dir: ctx.opts[:base_dir],
+      workspace_archive_reserve_bytes: 0,
+      workspace_archive_reserve_percent: 0,
+      workspace_cleanup_runner: &Tightbeam.WorkspaceCleanup.system_runner/3
+    }
 
-    :ok = Hub.register(Hub, self(), %{mode: :all, db: ctx.db, user_id: "carla", is_admin: true})
-    :ok = Artifacts.archive_session(ctx.db, ctx.admin_session.session_key, workspace, archive)
+    workspace = Tightbeam.Placement.workdir_path(config, session)
+    relative = "reports/core-detail.md"
+    original = Path.join(workspace, relative)
+    File.mkdir_p!(Path.dirname(original))
+    File.write!(original, "retained artifact")
+
+    artifact =
+      Artifacts.record(ctx.db, %{
+        principal: {:session, session.session_key},
+        session_key: session.session_key,
+        artifact_base_dir: config.base_dir,
+        params: %{
+          kind: "report",
+          title: "Core detail report",
+          origin_path: relative,
+          work_item_id: ctx.work_item.id
+        }
+      })
+
+    :ok = Hub.register(Hub, self(), %{mode: :all, db: ctx.db, user_id: owner, is_admin: true})
+
+    assert {:ok, _} =
+             DB.query(ctx.db, "UPDATE sessions SET state='retired' WHERE sessionKey=?1", [
+               session.session_key
+             ])
+
+    assert %{status: "completed"} =
+             Tightbeam.WorkspaceCleanup.process_session(config, ctx.db, session.session_key)
+
+    refute File.exists?(workspace)
+    assert File.read!(Artifacts.get(ctx.db, artifact.artifact_id).home) == "retained artifact"
     assert_receive {:firehose_notice, %{"class" => "artifact.archived", "payload" => archived}}
 
     for {class, expected} <- [{"artifact.archived", archived}, {"artifact.released", nil}] do
       payload =
         if class == "artifact.released" do
           :ok = Hub.delivered(Hub, self())
-          assert Artifacts.release(ctx.db, ctx.artifact.artifact_id).state == "released"
+          assert Artifacts.release(ctx.db, artifact.artifact_id).state == "released"
 
           assert_receive {:firehose_notice,
                           %{"class" => "artifact.released", "payload" => released}}
@@ -2807,7 +2848,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
           expected
         end
 
-      response = get(ctx, "/api/artifacts/#{ctx.artifact.artifact_id}")
+      response = get(ctx, "/api/artifacts/#{artifact.artifact_id}")
       assert response.status == 200
       bytes = StateResources.encode_item("artifacts", payload, ctx.catalog)
       assert response.resp_body == ~s({"schemaVersion":1,"resource":"artifacts","item":#{bytes}})

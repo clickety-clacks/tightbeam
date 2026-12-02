@@ -24,7 +24,7 @@ defmodule Tightbeam.WorkItemIndicatorsTest do
     :ok = Schema.ensure_all(db)
 
     {:paired, device} =
-      Devices.pair(db, %{device_id: "admin", claimed_name: "the operator", platform: nil, model: nil})
+      Devices.pair(db, %{device_id: "admin", claimed_name: "Carla", platform: nil, model: nil})
 
     holder = session(db, "carla", "holder")
     other = session(db, "carla", "other")

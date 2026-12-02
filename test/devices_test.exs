@@ -20,14 +20,14 @@ defmodule Tightbeam.DevicesTest do
   end
 
   test "first user bootstraps as admin and re-pair rotates the token", %{db: db} do
-    assert {:paired, first} = pair(db, "dev-1", "the operator iPhone")
+    assert {:paired, first} = pair(db, "dev-1", "Carla iPhone")
     assert first.user_id == "carla-iphone"
     assert first.is_admin
     assert first.status == "allowlisted"
     assert first.token =~ ~r/^tbt_[A-Za-z0-9_-]{32}$/
     assert Devices.user(db, "carla-iphone").is_admin
 
-    assert {:paired, second} = pair(db, "dev-1", "the operator iPhone")
+    assert {:paired, second} = pair(db, "dev-1", "Carla iPhone")
     refute second.token == first.token
     assert Devices.by_token(db, first.token) == nil
     assert Devices.by_token(db, second.token).device_id == "dev-1"
@@ -72,8 +72,8 @@ defmodule Tightbeam.DevicesTest do
   end
 
   test "admin follows the user and unknown mutations raise", %{db: db} do
-    assert {:paired, _} = pair(db, "phone-1", "the operator")
-    assert {:pending, _} = pair(db, "phone-2", "the operator")
+    assert {:paired, _} = pair(db, "phone-1", "Carla")
+    assert {:pending, _} = pair(db, "phone-2", "Carla")
     assert Devices.approve(db, "phone-2").is_admin
 
     refute Devices.set_user_admin(db, "carla", false).is_admin

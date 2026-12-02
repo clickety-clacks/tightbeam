@@ -662,7 +662,7 @@ defmodule Tightbeam.SentinelsTest do
       Org.create(ctx.db, %{
         session_key: Org.personal_session_key("carla"),
         kind: "main",
-        display_name: "the operator",
+        display_name: "Carla",
         owner_user_id: "carla",
         origin: "user:carla",
         archetype: "default",
