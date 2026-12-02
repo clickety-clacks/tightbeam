@@ -220,6 +220,16 @@ defmodule Tightbeam.Ledger do
 
       [[seq]] = Txn.q(txn, "SELECT last_insert_rowid()")
 
+      if attrs[:direct_device_post] == true and is_nil(attrs[:wake_id]) and
+           trigger_source == "human" do
+        Tightbeam.EventLog.lifecycle_in_txn(
+          txn,
+          "turn_direct_device_post",
+          Integer.to_string(seq),
+          nil
+        )
+      end
+
       if Tightbeam.Ephemeral.available?(txn),
         do:
           Txn.q(txn, "UPDATE ephemeral_sessions SET turnUsed=1 WHERE sessionKey=?1", [session_key])
@@ -737,11 +747,24 @@ defmodule Tightbeam.Ledger do
                   )
 
                   if Txn.changes(txn) == 1 do
-                    [[seq, message_id, origin, prompt, wake_id]] =
+                    [
+                      [
+                        seq,
+                        message_id,
+                        origin,
+                        prompt,
+                        wake_id,
+                        trigger_source,
+                        assignment_id,
+                        job_ref,
+                        request_ref
+                      ]
+                    ] =
                       Txn.q(
                         txn,
                         """
-                          SELECT seq, messageId, origin, prompt, wakeId FROM turns
+                          SELECT seq, messageId, origin, prompt, wakeId, triggerSource, assignmentId,
+                                 jobRef, requestRef FROM turns
                           WHERE sessionKey = ?1 AND status = 'running'
                             AND status IN ('queued','running')
                         """,
@@ -818,6 +841,17 @@ defmodule Tightbeam.Ledger do
                        origin: origin,
                        prompt: prompt,
                        wake_id: wake_id,
+                       direct_device_post:
+                         is_nil(retry_target) and elem(selected_mind, 3) == "antigravity" and
+                           Txn.q(
+                             txn,
+                             "SELECT 1 FROM lifecycle_events WHERE kind='turn_direct_device_post' AND subject=?1 LIMIT 1",
+                             [Integer.to_string(seq)]
+                           ) == [[1]],
+                       trigger_source: trigger_source,
+                       assignment_id: assignment_id,
+                       job_ref: job_ref,
+                       request_ref: request_ref,
                        owner_lease: owner_lease
                      }}
                   else

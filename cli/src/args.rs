@@ -4853,10 +4853,10 @@ fn parse_with_optional_catalog(
             };
             let harnesses = match nonempty(flags, "harness") {
                 Some(value) => value.split(',').map(str::to_owned).collect::<Vec<_>>(),
-                None => catalog.names(),
+                None => catalog.satellite_names(),
             };
-            if let Some(name) = harnesses.iter().find(|name| !catalog.contains(name)) {
-                return Err(format!("unsupported harness: {name}"));
+            for name in &harnesses {
+                catalog.validate_satellite(name)?;
             }
             Ok(Command::Assimilate(AssimilateArgs {
                 ssh_dest,
@@ -8148,6 +8148,7 @@ mod tests {
     fn help_uses_only_supplied_projection_names() {
         let catalog = HarnessCatalog {
             harnesses: vec![crate::harnesses::HarnessProjection {
+                satellite: true,
                 wire_name: "third".to_owned(),
                 install_package: "third-package".to_owned(),
                 cli_binary: "third-cli".to_owned(),
@@ -8298,6 +8299,7 @@ mod tests {
     fn fixture_projection_drives_spawn_validation_and_assimilation_defaults() {
         let catalog = HarnessCatalog {
             harnesses: vec![crate::harnesses::HarnessProjection {
+                satellite: true,
                 wire_name: "fixture".to_owned(),
                 install_package: "fixture-package".to_owned(),
                 cli_binary: "fixture".to_owned(),
@@ -8352,6 +8354,52 @@ mod tests {
             Ok(Command::Assimilate(AssimilateArgs { harnesses, catalog: parsed_catalog, .. }))
                 if harnesses == vec!["fixture".to_owned()]
                     && parsed_catalog == catalog
+        ));
+    }
+
+    #[test]
+    fn assimilation_omits_local_only_harnesses_in_a_live_projection() {
+        let catalog = HarnessCatalog {
+            harnesses: vec![
+                crate::harnesses::HarnessProjection {
+                    wire_name: "fixture".to_owned(),
+                    install_package: "fixture-package".to_owned(),
+                    cli_binary: "fixture".to_owned(),
+                    process_markers: vec![],
+                    satellite: true,
+                },
+                crate::harnesses::HarnessProjection {
+                    wire_name: "antigravity".to_owned(),
+                    install_package: "agy".to_owned(),
+                    cli_binary: "agy".to_owned(),
+                    process_markers: vec![],
+                    satellite: false,
+                },
+            ],
+        };
+
+        assert!(matches!(
+            parse_with_catalog(
+                strings(&["assimilate", "worker.local", "--as-user", "sample-user"]),
+                &catalog
+            ),
+            Ok(Command::Assimilate(AssimilateArgs { harnesses, .. }))
+                if harnesses == vec!["fixture".to_owned()]
+        ));
+
+        assert!(matches!(
+            parse_with_catalog(
+                strings(&[
+                    "assimilate",
+                    "worker.local",
+                    "--harness",
+                    "antigravity",
+                    "--as-user",
+                    "sample-user",
+                ]),
+                &catalog
+            ),
+            Err(reason) if reason == "harness is local-only and cannot be assimilated: antigravity"
         ));
     }
 

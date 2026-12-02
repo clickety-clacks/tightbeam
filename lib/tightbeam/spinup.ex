@@ -141,10 +141,7 @@ defmodule Tightbeam.Spinup do
     packages =
       (Harness.all() ++ [module])
       |> Enum.uniq()
-      # Cursor is not an npm adapter: its pinned bundle is installed by Cursor's
-      # own installer under the dedicated execution account and verified by
-      # Cursor.verify_installed_cli/1 (`cursor-agent@<version>` is not published).
-      |> Enum.reject(&(&1 == Tightbeam.Harness.Cursor))
+      |> Enum.filter(&Harness.npm_adapter?/1)
       |> Enum.map_join(" ", &"#{&1.install_package()}@#{&1.adapter_version()}")
 
     # `--no-save`, because npm records a CARET RANGE for a version it installed

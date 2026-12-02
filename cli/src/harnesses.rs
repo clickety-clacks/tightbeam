@@ -15,6 +15,7 @@ pub struct HarnessProjection {
     /// The vendor CLI this harness invokes directly, which the operator installs.
     pub cli_binary: String,
     pub process_markers: Vec<String>,
+    pub satellite: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +35,22 @@ impl HarnessCatalog {
         self.harnesses
             .iter()
             .any(|harness| harness.wire_name == name)
+    }
+
+    pub fn satellite_names(&self) -> Vec<String> {
+        self.harnesses
+            .iter()
+            .filter(|harness| harness.satellite)
+            .map(|harness| harness.wire_name.clone())
+            .collect()
+    }
+
+    pub fn validate_satellite(&self, name: &str) -> Result<(), String> {
+        match self.harnesses.iter().find(|harness| harness.wire_name == name) {
+            Some(harness) if harness.satellite => Ok(()),
+            Some(_) => Err(format!("harness is local-only and cannot be assimilated: {name}")),
+            None => Err(format!("unsupported harness: {name}")),
+        }
     }
 }
 
@@ -73,6 +90,7 @@ fn parse(encoded: &str) -> Result<HarnessCatalog, String> {
                 install_package: string("install_package")?,
                 cli_binary: string("cli_binary")?,
                 process_markers,
+                satellite: row.get("satellite").and_then(Value::as_bool).unwrap_or(true),
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -383,6 +401,7 @@ pub fn catalog() -> Result<HarnessCatalog, String> {
         ]
         .into_iter()
         .map(|(name, marker)| HarnessProjection {
+            satellite: true,
             wire_name: name.to_owned(),
             install_package: format!("{name}-package"),
             cli_binary: name.to_owned(),

@@ -734,7 +734,7 @@ defmodule Tightbeam.Harness.Support do
     packages =
       (Tightbeam.Harness.all() ++ [module])
       |> Enum.uniq()
-      |> Enum.reject(&(&1 == Tightbeam.Harness.Cursor))
+      |> Enum.filter(&Tightbeam.Harness.npm_adapter?/1)
       |> Enum.map_join(" ", &"#{&1.install_package()}@#{&1.adapter_version()}")
 
     script = "npm install --prefix '<BASE>/adapters' --no-save " <> packages

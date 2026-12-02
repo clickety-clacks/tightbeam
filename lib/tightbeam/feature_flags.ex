@@ -14,4 +14,9 @@ defmodule Tightbeam.FeatureFlags do
   """
   @spec subtree_rules?() :: boolean()
   def subtree_rules?, do: Application.get_env(:tightbeam, :subtree_rules, false) == true
+
+  @doc "Whether launching the interactive Antigravity CLI is opted in."
+  @spec antigravity_interactive?() :: boolean()
+  def antigravity_interactive?,
+    do: Application.get_env(:tightbeam, :antigravity_interactive, false) == true
 end
