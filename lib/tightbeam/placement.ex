@@ -1793,7 +1793,8 @@ defmodule Tightbeam.Placement do
   end
 
   def harness_binary_probe(harness, cli_bin, opts) do
-    Harness.probe_cli(Harness.module!(harness), binary_probe_target(cli_bin, opts))
+    target = Map.put(binary_probe_target(cli_bin, opts), :host_config, %{ssh: nil})
+    Harness.probe_cli(Harness.module!(harness), target)
   end
 
   defp binary_probe_target(cli_bin, opts) do

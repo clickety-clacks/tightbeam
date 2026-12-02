@@ -10057,6 +10057,52 @@ defmodule Tightbeam.GatewayTest do
       assert Gateway.session_status("k-kind", ctx.db).display.credentialKind == "apiKey"
     end
 
+    test "Antigravity reports native account kind without consulting the credential owner", ctx do
+      settings = [:antigravity_interactive, :antigravity_cli, :antigravity_native_home]
+      prior = Map.new(settings, &{&1, Application.fetch_env(:tightbeam, &1)})
+
+      on_exit(fn ->
+        Enum.each(prior, fn
+          {name, {:ok, value}} -> Application.put_env(:tightbeam, name, value)
+          {name, :error} -> Application.delete_env(:tightbeam, name)
+        end)
+      end)
+
+      Application.put_env(:tightbeam, :antigravity_cli, Path.join(ctx.cred_base, "unavailable-agy"))
+
+      Application.put_env(
+        :tightbeam,
+        :antigravity_native_home,
+        Path.join(ctx.cred_base, "unavailable-native-home")
+      )
+
+      assert {:ok, []} =
+               DB.query(
+                 ctx.db,
+                 "UPDATE sessions SET harness='antigravity', provider='antigravity' WHERE sessionKey='k-kind'"
+               )
+
+      server = owner!(ctx.cred_base)
+      owner = Process.whereis(server)
+      assert is_pid(owner)
+
+      for enabled? <- [false, true] do
+        Application.put_env(:tightbeam, :antigravity_interactive, enabled?)
+        status = Gateway.session_status("k-kind", ctx.db)
+
+        assert %{
+                 harness: "antigravity",
+                 provider: "antigravity",
+                 credentialKind: "subscription",
+                 authMode: nil
+               } = status.display
+
+        assert status.runtimeStatus == "unknown"
+        assert Process.whereis(server) == owner
+        assert Process.alive?(owner)
+      end
+    end
+
     test "dormant Cursor reports its banked credential without offering live choices", ctx do
       refute Tightbeam.Harness.enabled_module("cursor")
 

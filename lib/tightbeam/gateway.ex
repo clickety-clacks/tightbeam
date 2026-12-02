@@ -4073,6 +4073,10 @@ defmodule Tightbeam.Gateway do
   defp credential_kind(session),
     do: credential_kind(session.host, session_credential_provider(session))
 
+  # This is the native profile's account kind. Authentication state is separate.
+  defp credential_kind(_host, :antigravity),
+    do: wire_credential_kind(Tightbeam.Harness.Antigravity.native_account_kind())
+
   defp credential_kind(host, provider) do
     server = Tightbeam.Credentials.server(host)
 
