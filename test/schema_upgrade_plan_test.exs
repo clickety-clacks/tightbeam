@@ -85,7 +85,9 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
       Schema.ensure_all(db)
     end
 
-    assert {:ok, after_failure} = db |> UpgradePlan.snapshot() |> UpgradePlan.plan()
+    after_failure_snapshot = UpgradePlan.snapshot(db)
+    assert after_failure_snapshot.route_identifiers_rebuild?
+    assert {:ok, after_failure} = UpgradePlan.plan(after_failure_snapshot)
 
     assert Enum.find(after_failure, &(&1.name == :route_identifiers)) ==
              Enum.find(before, &(&1.name == :route_identifiers))
@@ -214,7 +216,12 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
   defp observe_query(sql, _params, stamp, steps) do
     # Fail the comparison if a new destructive change is introduced without a
     # corresponding observation. Routine IF NOT EXISTS bootstrap is idempotent.
-    if String.starts_with?(sql, ["ALTER TABLE", "DROP TABLE", "DROP TRIGGER", "UPDATE sqlite_master"]) do
+    if String.starts_with?(sql, [
+         "ALTER TABLE",
+         "DROP TABLE",
+         "DROP TRIGGER",
+         "UPDATE sqlite_master"
+       ]) do
       {stamp, [{:unrecognized_schema_transition, sql} | steps]}
     else
       {stamp, steps}

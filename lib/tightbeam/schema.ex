@@ -2768,6 +2768,11 @@ defmodule Tightbeam.Schema do
     end
 
     %{
+      supervision_liveness_activation: supervision_liveness_object_shape(txn),
+      health_redelivery:
+        Tightbeam.Wakes.health_redelivery_schema_kind(
+          table_columns.("health_redelivery_attempts")
+        ),
       supervision_batch_delivery_guards: supervision_batch_delivery_guard_shape(txn),
       continuation_retry_guard: continuation_retry_guard_shape(txn),
       work_item_body:
@@ -2800,6 +2805,14 @@ defmodule Tightbeam.Schema do
             else: :predecessor
         end)
     }
+  end
+
+  defp supervision_liveness_object_shape(txn) do
+    case Enum.count(@supervision_liveness_objects, &owned_object_present?(txn, &1)) do
+      0 -> :uninstalled
+      count when count == length(@supervision_liveness_objects) -> :current
+      _ -> :incompatible
+    end
   end
 
   defp supervision_batch_delivery_guard_shape(txn) do
@@ -2844,6 +2857,17 @@ defmodule Tightbeam.Schema do
       |> Enum.reject(&owned_object_present?(txn, &1))
       |> Enum.map(& &1.name)
 
+    {previous, current} = retirement_parent_move_guard_shapes()
+
+    guard_pending? =
+      case Txn.q(txn, "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?1", [
+             current.name
+           ]) do
+        [[actual]] -> trigger_shape(actual, current.sql, previous.sql) == :predecessor
+        [] -> false
+      end
+
+    pending = if guard_pending?, do: pending ++ [current.name], else: pending
     if pending == [], do: :current, else: {:pending_objects, pending}
   end
 
@@ -6190,6 +6214,31 @@ defmodule Tightbeam.Schema do
       end
     end)
 
+    {previous, current} = retirement_parent_move_guard_shapes()
+
+    [[actual]] =
+      Txn.q(txn, "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?1", [
+        current.name
+      ])
+
+    case trigger_shape(actual, current.sql, previous.sql) do
+      :current ->
+        :ok
+
+      :predecessor ->
+        :ok = Txn.exec(txn, "DROP TRIGGER #{current.name}")
+        :ok = Txn.exec(txn, current.sql)
+        validate_owned_object!(txn, current)
+
+      :incompatible ->
+        raise ShapeError,
+          message: "incompatible retirement parent move trigger: malformed #{current.name}"
+    end
+
+    :ok
+  end
+
+  defp retirement_parent_move_guard_shapes do
     previous =
       Enum.find(
         reparent_liveness_enforcement_objects(),
@@ -6204,26 +6253,7 @@ defmodule Tightbeam.Schema do
       )
       |> dated_continuation_guard()
 
-    [[actual]] =
-      Txn.q(txn, "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?1", [
-        current.name
-      ])
-
-    cond do
-      normalize_schema_sql(actual) == normalize_schema_sql(current.sql) ->
-        :ok
-
-      normalize_schema_sql(actual) == normalize_schema_sql(previous.sql) ->
-        :ok = Txn.exec(txn, "DROP TRIGGER #{current.name}")
-        :ok = Txn.exec(txn, current.sql)
-        validate_owned_object!(txn, current)
-
-      true ->
-        raise ShapeError,
-          message: "incompatible retirement parent move trigger: malformed #{current.name}"
-    end
-
-    :ok
+    {previous, current}
   end
 
   # Two additive columns, selected by the predecessor stamp: the launch row's
@@ -6721,16 +6751,16 @@ defmodule Tightbeam.Schema do
         validate_owned_object!(txn, expected)
 
       [[actual_sql]] when is_binary(actual_sql) ->
-        cond do
-          same_schema_sql?(actual_sql, expected.sql) ->
+        case trigger_shape(actual_sql, expected.sql, previous_sql) do
+          :current ->
             :ok
 
-          same_schema_sql?(actual_sql, previous_sql) ->
+          :predecessor ->
             :ok = Txn.exec(txn, "DROP TRIGGER #{expected.name}")
             :ok = Txn.exec(txn, expected.sql)
             validate_owned_object!(txn, expected)
 
-          true ->
+          :incompatible ->
             incompatible_supervision_liveness!(
               "malformed owned object #{expected.name} before batched delivery migration"
             )
@@ -6740,6 +6770,14 @@ defmodule Tightbeam.Schema do
         incompatible_supervision_liveness!(
           "malformed owned object #{expected.name}: #{inspect(rows)}"
         )
+    end
+  end
+
+  defp trigger_shape(actual, current, previous) do
+    cond do
+      same_schema_sql?(actual, current) -> :current
+      same_schema_sql?(actual, previous) -> :predecessor
+      true -> :incompatible
     end
   end
 

@@ -7,6 +7,7 @@ defmodule Tightbeam.Schema.UpgradePlan do
   alias Tightbeam.Schema.RouteIdentifiers
 
   @marker_tables [
+    terminal_decision_parity: "decision_request_terminal_epoch",
     supervision_receipt_cancellation: "supervision_receipt_cancellation_epoch",
     wake_delivery: "wake_delivery_backfill",
     hot_query_indexes: "hot_query_indexes_migration",
@@ -84,8 +85,13 @@ defmodule Tightbeam.Schema.UpgradePlan do
     if stamp == current or stamp in supported do
       schedule =
         Schema.stamped_upgrade_steps()
+        |> insert_before(:supervision_liveness, [
+          {:marker, :terminal_decision_parity},
+          {:stored_shape, :supervision_liveness_activation, :current}
+        ])
         |> insert_before(:cursor_provider, [
           {:harness_health, :bootstrap},
+          {:stored_shape, :health_redelivery, :cycle},
           {:marker, :health_redelivery_cycle},
           {:stored_shape, :work_item_body, :present}
         ])
@@ -131,7 +137,7 @@ defmodule Tightbeam.Schema.UpgradePlan do
             {successor, [step(name, :schema_stamp, predecessor, successor) | selected]}
 
           {:marker, name}, {stamp, selected} ->
-            {stamp, [marker_step(snapshot, name) | selected]}
+            {stamp, [marker_step(snapshot, stamp, name) | selected]}
 
           {:harness_health, phase}, {stamp, selected} ->
             {stamp, [harness_health_step(snapshot, stamp, phase) | selected]}
@@ -160,7 +166,13 @@ defmodule Tightbeam.Schema.UpgradePlan do
     end
   end
 
-  defp marker_step(snapshot, name) do
+  defp marker_step(%{stamp: "operator-decision-requests-v1"}, _stamp, :terminal_decision_parity),
+    do: nil
+
+  defp marker_step(_snapshot, "decision-request-row-schema-v2-019", :terminal_decision_parity),
+    do: nil
+
+  defp marker_step(snapshot, _stamp, name) do
     unless Map.fetch!(snapshot.markers, name) do
       discriminator =
         if marker = @liveness_markers[name],

@@ -294,17 +294,23 @@ defmodule Tightbeam.Wakes do
     end
   end
 
+  @doc false
+  def health_redelivery_schema_kind(@health_redelivery_cycle_columns), do: :cycle
+  def health_redelivery_schema_kind(@health_redelivery_old_columns), do: :predecessor
+  def health_redelivery_schema_kind([]), do: :absent
+  def health_redelivery_schema_kind(_columns), do: :incompatible
+
   defp ensure_health_redelivery_cycle_schema(db) do
     case DB.transaction(db, fn txn ->
            columns =
              Txn.q(txn, "PRAGMA table_info(health_redelivery_attempts)")
              |> Enum.map(fn [_cid, name | _rest] -> name end)
 
-           case columns do
-             @health_redelivery_cycle_columns ->
+           case health_redelivery_schema_kind(columns) do
+             :cycle ->
                ensure_cycle_redelivery_indexes!(txn)
 
-             @health_redelivery_old_columns ->
+             :predecessor ->
                Txn.exec(txn, "DROP INDEX IF EXISTS health_redelivery_pending")
 
                Txn.exec(
