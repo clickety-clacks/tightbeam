@@ -287,6 +287,10 @@ defmodule Tightbeam.Harness do
 
   defp dormant_enabled?(module, enabled), do: module.id() in enabled
 
+  @doc false
+  def npm_adapter?(module),
+    do: module not in [Tightbeam.Harness.Cursor, Tightbeam.Harness.Antigravity]
+
   @doc "Whether a harness may be absent from a host without indicating a setup problem."
   @spec optional?(module()) :: boolean()
   def optional?(Tightbeam.Harness.Pi), do: true

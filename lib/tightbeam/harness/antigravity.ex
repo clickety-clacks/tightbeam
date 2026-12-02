@@ -15,6 +15,7 @@ defmodule Tightbeam.Harness.Antigravity do
     "enableTerminalSandbox" => false,
     "toolPermission" => "strict"
   }
+  @interactive_version "1.5.21"
 
   @impl true
   def id, do: :antigravity
@@ -30,6 +31,7 @@ defmodule Tightbeam.Harness.Antigravity do
   def install_package, do: "agy"
   @impl true
   def cli_binary, do: "agy"
+  def adapter_version, do: @interactive_version
 
   @impl true
   def wire_projection do
@@ -302,7 +304,7 @@ defmodule Tightbeam.Harness.Antigravity do
       },
       %{
         platform: :darwin_arm64,
-        version: "1.5.21",
+        version: @interactive_version,
         sha256: "fcfb9a1f8858539d5614be91dd7466becaeeb7df48ef046c6bfa13594478c905",
         args: ["acp"]
       }
