@@ -151,7 +151,7 @@ jobs:
         id: old_cli_capture
         if: steps.gateway_capture.outcome == 'success'
         continue-on-error: true
-        run: python3 conformance/replay_harnesses.py "$CONFORMANCE_CAPTURE_PATH" "$GITHUB_WORKSPACE/old-client/cli/target/debug/tightbeam" new
+        run: python3 conformance/replay_harnesses.py "$CONFORMANCE_CAPTURE_PATH" "$GITHUB_WORKSPACE/old-client/cli/target/debug/tightbeam" new old
 
       - name: Replay captured new-Gateway registry through new CLI
         id: new_cli_capture
@@ -159,8 +159,8 @@ jobs:
         continue-on-error: true
         run: |
           set -euo pipefail
-          python3 conformance/replay_harnesses.py "$CONFORMANCE_CAPTURE_PATH" "$GITHUB_WORKSPACE/gateway/cli/target/debug/tightbeam" new
-          python3 conformance/replay_harnesses.py "$LEGACY_HARNESSES_CAPTURE_PATH" "$GITHUB_WORKSPACE/gateway/cli/target/debug/tightbeam" legacy
+          python3 conformance/replay_harnesses.py "$CONFORMANCE_CAPTURE_PATH" "$GITHUB_WORKSPACE/gateway/cli/target/debug/tightbeam" new new
+          python3 conformance/replay_harnesses.py "$LEGACY_HARNESSES_CAPTURE_PATH" "$GITHUB_WORKSPACE/gateway/cli/target/debug/tightbeam" legacy new
 
       - name: Checkout old Chat client
         uses: actions/checkout@v4

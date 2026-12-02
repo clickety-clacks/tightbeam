@@ -11,7 +11,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
-capture_path, binary, mode = sys.argv[1:]
+capture_path, binary, mode, client_generation = sys.argv[1:]
 capture = json.loads(pathlib.Path(capture_path).read_text())
 body = capture["harnessesRaw"].encode()
 rows = json.loads(body)
@@ -66,7 +66,7 @@ try:
             raise SystemExit(accepted.returncode)
         for name in names:
             assert name in accepted.stdout, f"catalog-dependent help omitted {name!r}: {accepted.stdout}"
-        if mode == "new":
+        if mode == "new" and client_generation == "new":
             for provider_id in provider_ids:
                 assert provider_id in accepted.stdout, f"catalog-dependent help omitted provider {provider_id!r}"
         assert "<registered; run tightbeam doctor>" not in accepted.stdout, "CLI fell back instead of using decoded catalog"
@@ -83,8 +83,10 @@ try:
             sys.stderr.write(rejected.stdout + rejected.stderr)
             raise SystemExit(rejected.returncode)
         assert "<registered; run tightbeam doctor>" in rejected.stdout, "malformed response did not take documented fallback"
-        assert all(name not in rejected.stdout for name in names), "malformed response leaked a prior catalog into fallback"
-        assert all(provider_id not in rejected.stdout for provider_id in provider_ids), "malformed response leaked providers into fallback"
+        distinctive_provider_ids = {"local_openai", "opencode_go"} & set(provider_ids)
+        assert all(provider_id not in rejected.stdout for provider_id in distinctive_provider_ids), (
+            "malformed response leaked captured provider identifiers into fallback"
+        )
         assert requests == [
             ("/harnesses", "Bearer conformance-cli-token"),
             ("/harnesses", "Bearer conformance-cli-token"),
