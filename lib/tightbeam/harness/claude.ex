@@ -979,4 +979,34 @@ defmodule Tightbeam.Harness.Claude do
   @doc false
   def installed_adapter(adapter_root),
     do: Path.join([adapter_root, "node_modules", ".bin", "claude-agent-acp"])
+
+  @impl true
+  def failure_evidence(%{"data" => %{"errorKind" => "rate_limit"}} = reason, context) do
+    case context.origin do
+      :compactor ->
+        %{class: "rate-limit-dead", authoritative?: claude_account_quota?(reason)}
+
+      :turn ->
+        %{class: "rate-limit-dead", reset_at: reset_deadline(reason, context.observed_at)}
+    end
+  end
+
+  def failure_evidence(_reason, _context), do: %{}
+
+  @impl true
+  defdelegate reset_deadline(reason, observed_at),
+    to: Tightbeam.Harness.Claude.ResetDeadline,
+    as: :from_error
+
+  # Match only the provider's model-free account messages and optional reset
+  # suffix. Extra wording can carry model scope even after an account-like prefix.
+  defp claude_account_quota?(%{"data" => %{"errorKind" => "rate_limit"}, "message" => message})
+       when is_binary(message) do
+    Regex.match?(
+      ~r/\Ayou(?:['’]ve| have) hit your (?:weekly|[0-9]+-hour|usage) limit[.!]?(?: · resets (?:[A-Za-z]{3} [0-9]{1,2}(?:,| at)? )?[0-9]{1,2}(?::[0-9]{2})?(?:am|pm) (?:UTC|\([A-Za-z0-9_+\/-]+\)))?\z/iu,
+      String.trim(message)
+    )
+  end
+
+  defp claude_account_quota?(_), do: false
 end

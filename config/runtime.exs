@@ -15,13 +15,6 @@ if config_env() != :test do
     _ -> raise ArgumentError, "TIGHTBEAM_HARKLIGHT_ITEM_ID_MATCHING must be true or false"
   end
 
-  case System.get_env("TIGHTBEAM_EXECUTION_MAP_TURN_BACKFILL") do
-    nil -> :ok
-    "true" -> config :tightbeam, :execution_map_turn_backfill_enabled, true
-    "false" -> config :tightbeam, :execution_map_turn_backfill_enabled, false
-    _ -> raise ArgumentError, "TIGHTBEAM_EXECUTION_MAP_TURN_BACKFILL must be true or false"
-  end
-
   if System.get_env("TIGHTBEAM_PI_TYPED_TURN_FAILURES") == "1" do
     config :tightbeam, :pi_typed_turn_failures_enabled, true
   end
@@ -31,6 +24,27 @@ if config_env() != :test do
     "true" -> config :tightbeam, :coordinator_hold_decisions_enabled, true
     "false" -> config :tightbeam, :coordinator_hold_decisions_enabled, false
     _ -> raise ArgumentError, "TIGHTBEAM_COORDINATOR_HOLD_DECISIONS must be true or false"
+  end
+
+  case System.get_env("TIGHTBEAM_DIAGNOSTIC_EXPIRY") do
+    nil -> :ok
+    "true" -> config :tightbeam, :diagnostic_expiry, true
+    "false" -> config :tightbeam, :diagnostic_expiry, false
+    _ -> raise ArgumentError, "TIGHTBEAM_DIAGNOSTIC_EXPIRY must be true or false"
+  end
+
+  case System.get_env("TIGHTBEAM_SUBTREE_RULES") do
+    nil -> :ok
+    "true" -> config :tightbeam, :subtree_rules, true
+    "false" -> config :tightbeam, :subtree_rules, false
+    _ -> raise ArgumentError, "TIGHTBEAM_SUBTREE_RULES must be true or false"
+  end
+
+  case System.get_env("TIGHTBEAM_HARNESS_SWITCH_CONTEXT_ENABLED") do
+    nil -> :ok
+    "true" -> config :tightbeam, :harness_switch_context_enabled, true
+    "false" -> config :tightbeam, :harness_switch_context_enabled, false
+    _ -> raise ArgumentError, "TIGHTBEAM_HARNESS_SWITCH_CONTEXT_ENABLED must be true or false"
   end
 
   case System.get_env("TIGHTBEAM_PEOPLE_MESSAGING") do
@@ -130,6 +144,22 @@ if config_env() != :test do
     "false" -> :ok
     "true" -> config :tightbeam, :holder_prod_report_only, true
     _ -> raise ArgumentError, "TIGHTBEAM_HOLDER_PROD_REPORT_ONLY must be true or false"
+  end
+
+  case System.get_env("TIGHTBEAM_HOLDER_PROD_MODE") do
+    nil -> :ok
+    mode when mode in ~w(sending report-only off) -> config :tightbeam, :holder_prod_mode, mode
+    _ -> raise ArgumentError, "TIGHTBEAM_HOLDER_PROD_MODE must be sending, report-only, or off"
+  end
+
+  if value = System.get_env("TIGHTBEAM_HOLDER_PROD_QUIET_MINUTES") do
+    case Integer.parse(value) do
+      {minutes, ""} when minutes in 1..525_600 ->
+        config :tightbeam, :holder_prod_quiet_minutes, minutes
+
+      _ ->
+        raise ArgumentError, "TIGHTBEAM_HOLDER_PROD_QUIET_MINUTES must be an integer from 1 through 525600"
+    end
   end
 
   if value = System.get_env("TIGHTBEAM_PROD_LIMIT") do

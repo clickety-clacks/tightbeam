@@ -102,7 +102,8 @@ defmodule Tightbeam.Harness.Codex do
       {:error,
        %{
          code: "codex_sandbox_unavailable",
-         message: "Codex is disabled on this machine until Tightbeam setup can verify its sandbox."
+         message:
+           "Codex is disabled on this machine until Tightbeam setup can verify its sandbox."
        }}
     else
       {:ok, opts}
@@ -1554,4 +1555,10 @@ defmodule Tightbeam.Harness.Codex do
       {output, _exit} -> {:error, %{code: "host_unready", message: String.trim(output)}}
     end
   end
+
+  @impl true
+  def failure_evidence(%{"data" => %{"codexErrorInfo" => "usageLimitExceeded"}}, _context),
+    do: %{class: "rate-limit-dead", authoritative?: true}
+
+  def failure_evidence(_reason, _context), do: %{}
 end

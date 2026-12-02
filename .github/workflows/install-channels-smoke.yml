@@ -7,6 +7,7 @@ on:
       - "packaging/npm/**"
       - "packaging/*install-channels*"
       - "packaging/smoke/install-channels.sh"
+      - "packaging/smoke/verify-setup-entrypoints.sh"
   workflow_dispatch:
     inputs:
       release_tag:
@@ -41,10 +42,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      # Homebrew prepends its bin directory to PATH. Select the smoke job's Node afterward.
+      - uses: Homebrew/actions/setup-homebrew@main
       - uses: actions/setup-node@v6
         with:
           node-version: "24"
           package-manager-cache: false
-      - uses: Homebrew/actions/setup-homebrew@main
       - name: Install, upgrade and refuse a mismatched SHA-256
-        run: bash packaging/smoke/install-channels.sh
+        run: |
+          node -p 'process.execPath + " " + process.version'
+          bash packaging/smoke/install-channels.sh

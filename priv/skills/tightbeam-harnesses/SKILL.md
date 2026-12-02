@@ -76,8 +76,10 @@ The full proof table lives in `harness-support.md`.
   `DIV-COMPACTION-CURSOR-UNPROJECTED`.
 - CAP-015 hash-gated homes: Claude, Codex, and Pi preserve their owned entries.
   Cursor has a local contract and owns only `cli-config.json` and compiled `hooks.json`.
-- CAP-016 harness switching: Claude, Codex, and Pi retain the history barrier;
-  the generic history barrier applies to Cursor locally.
+- CAP-016 harness switching: The Tightbeam session, transcript and assignments
+  continue across a switch. By default, the first turn in the destination
+  harness receives a bounded handoff from the prior conversation. Cursor's
+  support remains gateway-local.
 - CAP-017 auth-event classification: Claude `DIV-AUTH-CLAUDE-UNKNOWN`; Codex
   classifies account updates; Pi has `DIV-PI-ACP-NO-AUTH-EVENT` because pi-acp
   emits no account event. Cursor is negative-tested as always unknown under

@@ -18,14 +18,12 @@ defmodule Tightbeam.HarnessHealth do
     ConditionFacts,
     DB,
     EventLog,
-    ErrorDiagnostic,
     Gateway,
     Harness,
     HarnessProcess,
     HarnessHealth.ModelRateLimit,
     Id,
     Ledger,
-    Model,
     Org,
     Wire.Payloads,
     Projection,
@@ -906,202 +904,38 @@ defmodule Tightbeam.HarnessHealth do
   def unavailable?(db \\ DB, harness, host),
     do: ConditionFacts.harness_unavailable?(db, harness, host)
 
-  @doc "Classify a terminal turn reason without collapsing auth and rate limiting."
-  @spec classify_turn_failure(term()) :: String.t() | nil
-  def classify_turn_failure(%{
-        "data" => %{"codexErrorInfo" => "usageLimitExceeded"}
-      }),
-      do: "rate-limit-dead"
+  @doc false
+  defdelegate classify_turn_failure(reason), to: Tightbeam.Harness.FailureEvidence
 
-  def classify_turn_failure(%{"data" => %{"errorKind" => "rate_limit"}}),
-    do: "rate-limit-dead"
-
-  def classify_turn_failure(:task_crash), do: "task_crash"
-  def classify_turn_failure({:task_crash, _}), do: "task_crash"
-  def classify_turn_failure(:interrupted_outcome_unknown), do: "interrupted-outcome-unknown"
-
-  def classify_turn_failure({:interrupted_outcome_unknown, _}),
-    do: "interrupted-outcome-unknown"
-
-  def classify_turn_failure(%{code: code})
-      when code in ["adapter_unavailable", "model_unavailable"],
-      do: code
-
-  def classify_turn_failure(%{"code" => code})
-      when code in ["adapter_unavailable", "model_unavailable"],
-      do: code
-
-  def classify_turn_failure(reason) do
-    evidence = reason |> evidence_text() |> String.downcase()
-
-    cond do
-      contains_any?(evidence, [
-        "interrupted: outcome unknown",
-        "interrupted-outcome-unknown",
-        "outcome unknown"
-      ]) ->
-        "interrupted-outcome-unknown"
-
-      contains_any?(evidence, ["task_crash", "turn task crash", "turn-task-crash"]) ->
-        "task_crash"
-
-      contains_any?(evidence, [
-        "model_unavailable",
-        "model unavailable",
-        "model is not available",
-        "unknown model",
-        "unsupported model"
-      ]) ->
-        "model_unavailable"
-
-      contains_any?(evidence, [
-        "adapter_unavailable",
-        "adapter unavailable",
-        "adapter for ",
-        "coordinator_unavailable",
-        "adapter boot",
-        "adapter died",
-        "adapter is degraded",
-        "noproc"
-      ]) ->
-        "adapter_unavailable"
-
-      contains_any?(evidence, [
-        "rate limit",
-        "rate_limit",
-        "ratelimit",
-        "too many requests",
-        "quota exceeded",
-        "usage limit",
-        "weekly limit",
-        "http 429",
-        "status 429",
-        "\"status\":429",
-        "\"status_code\":429",
-        "\"statuscode\":429",
-        "status_code\" => 429",
-        "statuscode\" => 429"
-      ]) ->
-        "rate-limit-dead"
-
-      contains_any?(evidence, [
-        "auth expired",
-        "authentication expired",
-        "authentication failed",
-        "authentication required",
-        "invalid token",
-        "expired token",
-        "token expired",
-        "token revoked",
-        "unauthorized",
-        "unauthenticated",
-        "http 401",
-        "status 401",
-        "\"status\":401",
-        "\"status_code\":401",
-        "\"statuscode\":401",
-        "status_code\" => 401",
-        "statuscode\" => 401"
-      ]) ->
-        "auth-dead"
-
-      true ->
-        nil
-    end
+  @doc false
+  def assess_turn_failure_in_txn(txn, session, turn, failed_stage, reason) do
+    Harness.assess_failure(session.harness, reason, %{
+      origin: :turn,
+      stage: failed_stage,
+      model: turn_model_in_txn(txn, turn.seq),
+      observed_at: System.system_time(:millisecond)
+    })
   end
-
-  # Codex's typed provider error makes this single rate-limit observation authoritative.
-  defp authoritative_provider_turn_failure?(%{harness: harness}, %{
-         "data" => %{"codexErrorInfo" => "usageLimitExceeded"}
-       }),
-       do: Tightbeam.Harness.parse!(to_string(harness)) == Tightbeam.Harness.Codex
-
-  defp authoritative_provider_turn_failure?(_session, _reason), do: false
-
-  # Health classification retains legacy text fallback for incident diagnosis.
-  # A replay uses the typed class only when it matches that diagnosis; otherwise
-  # the terminal failure takes the bounded unclassified-recovery path. Assistant
-  # output never reaches this function.
-  defp typed_redelivery_failure_class(:task_crash), do: "task_crash"
-  defp typed_redelivery_failure_class({:task_crash, _}), do: "task_crash"
-
-  defp typed_redelivery_failure_class(:interrupted_outcome_unknown),
-    do: "interrupted-outcome-unknown"
-
-  defp typed_redelivery_failure_class({:interrupted_outcome_unknown, _}),
-    do: "interrupted-outcome-unknown"
-
-  defp typed_redelivery_failure_class({:adapter_unavailable, _}), do: "adapter_unavailable"
-  defp typed_redelivery_failure_class(:adapter_unavailable), do: "adapter_unavailable"
-  defp typed_redelivery_failure_class(:model_unavailable), do: "model_unavailable"
-
-  defp typed_redelivery_failure_class(%{code: code} = reason)
-       when code in ["adapter_unavailable", "model_unavailable"],
-       do: classify_turn_failure(reason)
-
-  defp typed_redelivery_failure_class(%{"code" => code} = reason)
-       when code in ["adapter_unavailable", "model_unavailable"],
-       do: classify_turn_failure(reason)
-
-  defp typed_redelivery_failure_class(%{"status" => status} = reason)
-       when status in [401, 429],
-       do: classify_turn_failure(reason)
-
-  defp typed_redelivery_failure_class(%{status: status} = reason)
-       when status in [401, 429],
-       do: classify_turn_failure(reason)
-
-  defp typed_redelivery_failure_class(%{"status_code" => status} = reason)
-       when status in [401, 429],
-       do: classify_turn_failure(reason)
-
-  defp typed_redelivery_failure_class(%{status_code: status} = reason)
-       when status in [401, 429],
-       do: classify_turn_failure(reason)
-
-  defp typed_redelivery_failure_class(%{"statusCode" => status} = reason)
-       when status in [401, 429],
-       do: classify_turn_failure(reason)
-
-  defp typed_redelivery_failure_class(%{statusCode: status} = reason)
-       when status in [401, 429],
-       do: classify_turn_failure(reason)
-
-  defp typed_redelivery_failure_class(%{"data" => %{"codexErrorInfo" => "usageLimitExceeded"}}),
-    do: "rate-limit-dead"
-
-  defp typed_redelivery_failure_class(%{"data" => %{"errorKind" => "rate_limit"}}),
-    do: "rate-limit-dead"
-
-  defp typed_redelivery_failure_class(%{"message" => message, "data" => data} = reason)
-       when is_binary(message) and is_map(data) do
-    case classify_turn_failure(reason) do
-      # This class is admitted only from the protocol's typed carrier above.
-      # Text inside a generic error map is not enough to authorize a replay.
-      "interrupted-outcome-unknown" -> nil
-      failure_class when failure_class in @redeliverable_failure_classes -> failure_class
-      _ -> nil
-    end
-  end
-
-  defp typed_redelivery_failure_class(_reason), do: nil
 
   @doc "Record classified turn-failure evidence inside the turn's terminal transaction."
   @spec observe_turn_failure_in_txn(Txn.t(), map(), map(), term(), term()) ::
           nil | (-> :ok)
   def observe_turn_failure_in_txn(%Txn{} = txn, session, turn, failed_stage, reason) do
-    diagnostic = ErrorDiagnostic.of(reason)
-    reason = ErrorDiagnostic.classified(reason)
-    pre_request_refusal? = pre_request_model_selection_refusal?(failed_stage, reason, diagnostic)
-    pi_typed_failure? = pi_typed_turn_failure?(session, reason)
+    assessment = assess_turn_failure_in_txn(txn, session, turn, failed_stage, reason)
+    record_turn_failure_in_txn(txn, session, turn, failed_stage, assessment)
+  end
 
-    case classify_turn_failure(reason) do
+  @doc false
+  def record_turn_failure_in_txn(txn, session, turn, failed_stage, assessment) do
+    replay_class = assessment.replay_class
+
+    case assessment.class do
       nil ->
         # The terminal failure path has no assistant output. Preserve a
         # message-bearing unclassified failure so the next successful turn on
         # this harness and host can act as the bounded recovery signal.
-        unless pre_request_refusal? or pi_typed_failure? do
-          Wakes.record_health_redelivery_source_in_txn(txn, turn.seq, "unclassified")
+        if replay_class do
+          Wakes.record_health_redelivery_source_in_txn(txn, turn.seq, replay_class)
         end
 
         nil
@@ -1123,10 +957,10 @@ defmodule Tightbeam.HarnessHealth do
             [] -> nil
           end
 
-        observed_at = System.system_time(:millisecond)
+        observed_at = assessment.observed_at
 
         evidence_kind =
-          if authoritative_provider_turn_failure?(session, reason),
+          if assessment.authoritative?,
             do: "authoritative-provider",
             else: "terminal-failure"
 
@@ -1139,116 +973,58 @@ defmodule Tightbeam.HarnessHealth do
           session_key: turn.session_key,
           assignment_id: assignment_id,
           observed_at: observed_at,
-          cause: "stage=#{failed_stage} reason=#{evidence_text(reason)}",
+          cause: "stage=#{failed_stage} reason=#{assessment.detail}",
           principal: turn.origin || "process:tightbeam"
         }
 
         result =
-          case harness_scope_in_txn(txn, session, turn, observation, reason) do
+          case harness_scope_in_txn(txn, session, turn, observation, assessment.scope) do
             :harness -> observe_in_txn(txn, observation)
             :model -> {:model_scoped, nil}
           end
 
-        unless pre_request_refusal? or pi_typed_failure? do
-          redelivery_failure_class =
-            case typed_redelivery_failure_class(reason) do
-              ^failure_class -> failure_class
-              _ -> "unclassified"
-            end
-
-          Wakes.record_health_redelivery_source_in_txn(
-            txn,
-            turn.seq,
-            redelivery_failure_class
-          )
+        if replay_class do
+          Wakes.record_health_redelivery_source_in_txn(txn, turn.seq, replay_class)
         end
 
-        Tightbeam.RateLimitReset.schedule_in_txn(txn, session, result, reason, observed_at)
+        Tightbeam.RateLimitReset.schedule_in_txn(txn, session, result, assessment.reset_at)
 
         after_harness_health_commit(result)
     end
   end
 
-  @doc """
-  Whether a turn failure on this session is a typed Pi failure from the
-  Tightbeam pi-acp patch. Only a Pi session's failure qualifies; the same error
-  kind from any other harness keeps the normal replay paths.
-
-  Pi retries a failed provider request itself before reporting these kinds, and
-  the turn may have run tools before failing. Replaying the prompt would add
-  attempts Pi already spent, so these failures keep their incident and fact
-  evidence but are never redelivered or retried as a wake.
-  """
-  @spec pi_typed_turn_failure?(map(), term()) :: boolean()
-  def pi_typed_turn_failure?(%{harness: harness}, %{"data" => %{"errorKind" => kind}}),
-    do:
-      to_string(harness) == "pi" and kind in ~w(pi_retry_exhausted pi_turn_failed) and
-        Tightbeam.Harness.Pi.typed_turn_failures_enabled?()
-
-  def pi_typed_turn_failure?(_session, _reason), do: false
-
   # Model observations never feed harness-wide evidence, even when several
   # separate models are limited. Account and authoritative signals still do.
-  defp harness_scope_in_txn(_txn, _session, _turn, %{failure_class: class}, _reason)
-       when class != "rate-limit-dead",
-       do: :harness
+  defp harness_scope_in_txn(_txn, _session, _turn, _observation, :account), do: :harness
 
-  defp harness_scope_in_txn(_txn, _session, _turn, %{evidence_kind: "authoritative-provider"}, _),
-    do: :harness
+  defp harness_scope_in_txn(txn, session, turn, observation, {:model, model}) do
+    ModelRateLimit.record_in_txn(txn, %{
+      harness: observation.harness,
+      host: session.host,
+      model: model,
+      session_key: turn.session_key,
+      assignment_id: observation.assignment_id,
+      turn_seq: turn.seq,
+      observed_at: observation.observed_at,
+      cause: observation.cause,
+      principal: principal_text(observation.principal)
+    })
 
-  defp harness_scope_in_txn(txn, session, turn, observation, reason) do
-    model = turn_model_in_txn(txn, turn.seq)
+    EventLog.lifecycle_in_txn(
+      txn,
+      "harness_health_model_rate_limit",
+      turn.session_key,
+      JSON.encode!(%{
+        harness: observation.harness,
+        host: session.host,
+        model: model,
+        turnSeq: turn.seq,
+        correlationId: observation.correlation_id
+      })
+    )
 
-    case ModelRateLimit.scope(evidence_text(reason), rate_limit_message(reason), model) do
-      :account ->
-        :harness
-
-      {:model, model} ->
-        ModelRateLimit.record_in_txn(txn, %{
-          harness: observation.harness,
-          host: session.host,
-          model: model,
-          session_key: turn.session_key,
-          assignment_id: observation.assignment_id,
-          turn_seq: turn.seq,
-          observed_at: observation.observed_at,
-          cause: observation.cause,
-          principal: principal_text(observation.principal)
-        })
-
-        EventLog.lifecycle_in_txn(
-          txn,
-          "harness_health_model_rate_limit",
-          turn.session_key,
-          JSON.encode!(%{
-            harness: observation.harness,
-            host: session.host,
-            model: model,
-            turnSeq: turn.seq,
-            correlationId: observation.correlation_id
-          })
-        )
-
-        :model
-    end
+    :model
   end
-
-  defp rate_limit_message(reason) when is_binary(reason), do: reason
-
-  defp rate_limit_message(reason) when is_map(reason) do
-    data = reason["data"] || reason[:data]
-
-    [reason["message"] || reason[:message] | rate_limit_details(data)]
-    |> Enum.filter(&is_binary/1)
-    |> Enum.join(" ")
-  end
-
-  defp rate_limit_message(_reason), do: ""
-
-  defp rate_limit_details(data) when is_map(data),
-    do: [data["message"] || data[:message], data["details"] || data[:details]]
-
-  defp rate_limit_details(data), do: [data]
 
   defp turn_model_in_txn(txn, turn_seq) do
     case Txn.q(
@@ -1262,62 +1038,6 @@ defmodule Tightbeam.HarnessHealth do
       [[model]] -> model
       [] -> nil
     end
-  end
-
-  defp pre_request_model_selection_refusal?(:session, reason, diagnostic) do
-    selection_reason = model_application_reason(reason)
-    failure_class = classify_turn_failure(selection_reason)
-
-    model_phase? =
-      match?({:model_apply_failed, _}, reason) or match?(%{"phase" => "model"}, diagnostic)
-
-    # Model application can fail because the adapter or provider is down.
-    # Those failures still need recovery, even when the phase is model selection.
-    if failure_class in [
-         "auth-dead",
-         "rate-limit-dead",
-         "adapter_unavailable",
-         "task_crash",
-         "interrupted-outcome-unknown"
-       ] do
-      false
-    else
-      failure_class == "model_unavailable" or
-        (model_phase? and model_selection_response?(selection_reason)) or
-        model_refusal_text?(selection_reason)
-    end
-  end
-
-  defp pre_request_model_selection_refusal?(_failed_stage, _reason, _diagnostic), do: false
-
-  defp model_application_reason({:model_apply_failed, reason}),
-    do: model_application_reason(reason)
-
-  defp model_application_reason(reason), do: reason
-
-  # Invalid params identifies a rejected model-selection request. Other codes,
-  # including authentication-required (-32000), need model-specific evidence.
-  defp model_selection_response?(%{"code" => -32_602}), do: true
-  defp model_selection_response?(%{code: -32_602}), do: true
-  defp model_selection_response?(_reason), do: false
-
-  defp model_refusal_text?(%{"message" => message}) when is_binary(message),
-    do: model_refusal_text?(message)
-
-  defp model_refusal_text?(%{message: message}) when is_binary(message),
-    do: model_refusal_text?(message)
-
-  defp model_refusal_text?(reason) do
-    evidence = reason |> evidence_text() |> String.downcase()
-
-    contains_any?(evidence, [
-      "model_unavailable",
-      "model unavailable",
-      "model is not available",
-      "unknown model",
-      "unsupported model",
-      "invalid value for config option model"
-    ]) or Regex.match?(~r/\bmodel(?:\s+['"][^'"]+['"])?\s+not found\b/, evidence)
   end
 
   @doc "Record a terminal class whose owner is the lane or boot reconciler."
@@ -1429,7 +1149,7 @@ defmodule Tightbeam.HarnessHealth do
       session_key: nil,
       assignment_id: nil,
       observed_at: System.system_time(:millisecond),
-      cause: evidence_text(event),
+      cause: Tightbeam.Harness.FailureEvidence.evidence_text(event),
       principal: Keyword.get(opts, :principal, "process:tightbeam/provider"),
       conn_registry: Keyword.get(opts, :conn_registry, Tightbeam.ConnRegistry)
     })
@@ -1472,14 +1192,20 @@ defmodule Tightbeam.HarnessHealth do
         observed_at: observed_at
       }) do
     attempt = JSON.encode!([context_id, harness])
-    reason = reason |> ErrorDiagnostic.classified() |> compactor_failure_reason()
 
-    case compactor_failure_class(reason) do
+    assessment =
+      Harness.assess_failure(harness, reason, %{
+        origin: :compactor,
+        model: model,
+        observed_at: observed_at
+      })
+
+    case assessment.class do
       nil ->
         nil
 
       failure_class ->
-        if authoritative_compactor_quota?(harness, reason) do
+        if assessment.authoritative? do
           {status, record} =
             observe(db, %{
               correlation_id: "switch-compaction:" <> attempt,
@@ -1498,11 +1224,10 @@ defmodule Tightbeam.HarnessHealth do
             observation_id: Map.fetch!(record, :observationId)
           }
         else
-          identity = Model.parse_ref(model)
-
           model_rate_limit =
-            if failure_class == "rate-limit-dead" and
-                 ModelRateLimit.model_named?(rate_limit_message(reason), identity) do
+            if match?({:model, _}, assessment.scope) do
+              {:model, identity} = assessment.scope
+
               ModelRateLimit.record_compactor_attempt(db, %{
                 harness: harness,
                 host: host,
@@ -1535,49 +1260,6 @@ defmodule Tightbeam.HarnessHealth do
   def compactor_observation(db, harness, host, observed_at) do
     CompactionObservation.recent(db, harness, host, observed_at - @evidence_window_ms)
   end
-
-  defp compactor_failure_reason({stage, reason})
-       when stage in [
-              :session_create_failed,
-              :prompt_failed,
-              :session_close_failed,
-              :mode_apply_failed,
-              :model_apply_failed
-            ],
-       do: compactor_failure_reason(reason)
-
-  defp compactor_failure_reason({:session_prepare_failed, reason, _id, _cleanup}),
-    do: compactor_failure_reason(reason)
-
-  defp compactor_failure_reason({:timeout_cleanup_failed, _}), do: :timeout
-
-  defp compactor_failure_reason(reason), do: reason
-
-  defp compactor_failure_class(:timeout), do: "adapter_unavailable"
-  defp compactor_failure_class({:adapter_unavailable, _}), do: "adapter_unavailable"
-  defp compactor_failure_class(:route_unavailable), do: "adapter_unavailable"
-
-  defp compactor_failure_class(%{"code" => 429}), do: "rate-limit-dead"
-  defp compactor_failure_class(%{code: 429}), do: "rate-limit-dead"
-  defp compactor_failure_class({:http_status, 429}), do: "rate-limit-dead"
-  defp compactor_failure_class(reason), do: classify_turn_failure(reason)
-
-  defp authoritative_compactor_quota?(harness, reason) do
-    authoritative_provider_turn_failure?(%{harness: harness}, reason) or
-      (harness == Tightbeam.Harness.Claude.wire_name() and claude_account_quota?(reason))
-  end
-
-  # Match only the provider's model-free account messages and optional reset
-  # suffix. Extra wording can carry model scope even after an account-like prefix.
-  defp claude_account_quota?(%{"data" => %{"errorKind" => "rate_limit"}, "message" => message})
-       when is_binary(message) do
-    Regex.match?(
-      ~r/\Ayou(?:['’]ve| have) hit your (?:weekly|[0-9]+-hour|usage) limit[.!]?(?: · resets (?:[A-Za-z]{3} [0-9]{1,2}(?:,| at)? )?[0-9]{1,2}(?::[0-9]{2})?(?:am|pm) (?:UTC|\([A-Za-z0-9_+\/-]+\)))?\z/iu,
-      String.trim(message)
-    )
-  end
-
-  defp claude_account_quota?(_), do: false
 
   @doc "Resolve one class-specific open incident on normal-turn success."
   @spec resolve(DB.server(), map()) ::
@@ -2791,7 +2473,7 @@ defmodule Tightbeam.HarnessHealth do
     )
 
     if input.failure_class == "rate-limit-dead" do
-      HarnessProcess.begin_park_in_txn(txn, adapter_key(input.harness, input.host))
+      HarnessProcess.fence_in_txn(txn, adapter_key(input.harness, input.host))
     end
 
     snapshot_affected_work(txn, incident_id, input)
@@ -2802,6 +2484,10 @@ defmodule Tightbeam.HarnessHealth do
 
     observations_to_attach(txn, input)
     |> Enum.each(&attach_observation(txn, incident_id, &1))
+
+    if input.failure_class == "rate-limit-dead" do
+      Tightbeam.RateLimitReset.bind_in_txn(txn, incident_id)
+    end
 
     EventLog.lifecycle_in_txn(
       txn,
@@ -2891,12 +2577,7 @@ defmodule Tightbeam.HarnessHealth do
 
         if input.failure_class == "rate-limit-dead" do
           key = adapter_key(input.harness, input.host)
-
-          if input[:cycle_release] do
-            complete_recovery_park_if_unneeded_in_txn(txn, incident.id, input, key)
-          else
-            HarnessProcess.complete_park_in_txn(txn, key)
-          end
+          _ = HarnessProcess.release_rate_limit_fence_in_txn(txn, key)
         end
 
         if input[:cycle_release] == true do
@@ -2932,32 +2613,6 @@ defmodule Tightbeam.HarnessHealth do
            resolutionObservationId: observation_id
          })}
     end
-  end
-
-  defp complete_recovery_park_if_unneeded_in_txn(txn, incident_id, input, key) do
-    adapter_key = Atom.to_string(elem(key, 0)) <> ":shared@" <> elem(key, 2)
-
-    [[standing_reasons]] =
-      Txn.q(
-        txn,
-        """
-        SELECT
-          (SELECT COUNT(*) FROM harness_health_incidents
-            WHERE id != ?1 AND harness=?2 AND host=?3
-              AND failureClass='rate-limit-dead' AND state='open') +
-          (SELECT COUNT(*) FROM harness_processes
-            WHERE adapterKey=?4
-              AND state IN ('launching','running','park_requested','kill_failed')
-              AND resolvedAt IS NULL)
-        """,
-        [incident_id, input.harness, input.host, adapter_key]
-      )
-
-    if standing_reasons == 0 do
-      HarnessProcess.complete_park_in_txn(txn, key)
-    end
-
-    :ok
   end
 
   defp distinct_sessions(txn, input) do
@@ -4959,18 +4614,6 @@ defmodule Tightbeam.HarnessHealth do
 
   defp strip_publication(detail) when is_map(detail),
     do: Map.delete(detail, :notice_publication)
-
-  defp contains_any?(text, patterns), do: Enum.any?(patterns, &String.contains?(text, &1))
-
-  defp evidence_text(evidence) when is_binary(evidence), do: evidence
-
-  defp evidence_text(evidence) do
-    try do
-      JSON.encode!(evidence)
-    rescue
-      _ -> inspect(evidence, limit: 50, printable_limit: 4_000)
-    end
-  end
 
   defp transaction!(db, fun) do
     case DB.transaction(db, fun) do
