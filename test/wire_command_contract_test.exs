@@ -102,6 +102,25 @@ defmodule Tightbeam.Wire.CommandContractTest do
     end
   end
 
+  # The CLI reader runs the same cases (cli/src/command_contract.rs), so the two
+  # readers accept exactly the same documents.
+  test "the shared reader cases are accepted or refused as recorded" do
+    %{"base" => base, "cases" => cases} =
+      Path.expand("fixtures/wire_commands_reader_cases.json", __DIR__)
+      |> File.read!()
+      |> JSON.decode!()
+
+    for %{"case" => name, "accepted" => accepted} = test_case <- cases do
+      document =
+        case test_case do
+          %{"set" => path, "value" => value} -> put_in(base, path, value)
+          _ -> base
+        end
+
+      assert match?({:ok, _}, parse(document)) == accepted, name
+    end
+  end
+
   test "a document that is not JSON is refused" do
     assert {:error, "not JSON" <> _} = CommandContract.parse("{")
   end

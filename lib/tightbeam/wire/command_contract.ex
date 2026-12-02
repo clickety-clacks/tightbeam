@@ -53,6 +53,8 @@ defmodule Tightbeam.Wire.CommandContract do
     @command_fields ~w(surface callers target effects params exactlyOne)
     @required_command_fields ~w(surface callers target effects params)
     @param_fields ~w(type flag positional required handler substrateOnly)
+    @max_name_length 64
+    @max_positional 99
 
     def parse(text) when is_binary(text) do
       case JSON.decode(text) do
@@ -108,7 +110,7 @@ defmodule Tightbeam.Wire.CommandContract do
     defp command(verb, _spec), do: {:error, "#{verb}: expected an object"}
 
     defp verb_name(verb) do
-      if verb =~ ~r/\A[a-z][a-z0-9_-]*\z/,
+      if short_name?(verb) and verb =~ ~r/\A[a-z][a-z0-9_-]*\z/,
         do: :ok,
         else: {:error, "#{inspect(verb)}: not a wire verb name"}
     end
@@ -224,8 +226,8 @@ defmodule Tightbeam.Wire.CommandContract do
              optional(
                spec,
                "positional",
-               &(is_integer(&1) and &1 > 0),
-               "a positive integer",
+               &(is_integer(&1) and &1 in 1..@max_positional),
+               "an integer from 1 to #{@max_positional}",
                path
              ),
            {:ok, required} <- optional(spec, "required", &is_boolean/1, "a boolean", path),
@@ -279,13 +281,18 @@ defmodule Tightbeam.Wire.CommandContract do
     end
 
     defp wire_name(wire, path) do
-      if wire =~ ~r/\A[a-z][a-z0-9]*(?:[A-Z][a-z0-9]*)*\z/,
+      if short_name?(wire) and wire =~ ~r/\A[a-z][a-z0-9]*(?:[A-Z][a-z0-9]+)*[A-Z]?\z/,
         do: :ok,
         else: {:error, "#{path}: wire names are lowerCamelCase, no two capitals together"}
     end
 
-    defp flag_name?(flag), do: is_binary(flag) and flag =~ ~r/\A[a-z][a-z0-9]*(-[a-z0-9]+)*\z/
-    defp handler_name?(name), do: is_binary(name) and name =~ ~r/\A[a-z][a-z0-9_]*\z/
+    defp flag_name?(flag),
+      do: short_name?(flag) and flag =~ ~r/\A[a-z][a-z0-9]*(-[a-z0-9]+)*\z/
+
+    defp handler_name?(name), do: short_name?(name) and name =~ ~r/\A[a-z][a-z0-9_]*\z/
+
+    # Every name becomes an atom or a CLI word; both readers cap it the same way.
+    defp short_name?(name), do: is_binary(name) and byte_size(name) <= @max_name_length
 
     defp distinct(params, field, path) do
       values = params |> Map.values() |> Enum.map(& &1[field]) |> Enum.reject(&is_nil/1)

@@ -16,6 +16,9 @@ use serde_json::{Map, Value};
 pub(crate) const PACKAGED_COMMANDS: &str = include_str!("../../priv/wire_commands.json");
 
 const VERSION: u64 = 1;
+/// Every name becomes a server atom or a CLI word; both readers cap it the same way.
+const MAX_NAME_LENGTH: usize = 64;
+const MAX_POSITIONAL: u64 = 99;
 const TARGET_KINDS: &[&str] = &["sessionKey", "role", "userId"];
 const COMMAND_FIELDS: &[&str] = &[
     "surface",
@@ -176,6 +179,9 @@ fn command(verb: &str, spec: &Value) -> Result<CommandSpec, String> {
 }
 
 fn verb_name(verb: &str) -> bool {
+    if verb.len() > MAX_NAME_LENGTH {
+        return false;
+    }
     let mut characters = verb.chars();
     characters
         .next()
@@ -364,8 +370,13 @@ fn param(wire: &str, spec: &Value, surface: Surface, path: &str) -> Result<Param
     let positional = match spec.get("positional") {
         None => None,
         Some(value) => match value.as_u64() {
-            Some(index) if index > 0 => Some(index as usize),
-            _ => return Err(expected("positional", "a positive integer")),
+            Some(index) if (1..=MAX_POSITIONAL).contains(&index) => Some(index as usize),
+            _ => {
+                return Err(expected(
+                    "positional",
+                    &format!("an integer from 1 to {MAX_POSITIONAL}"),
+                ));
+            }
         },
     };
     let required = match spec.get("required") {
@@ -415,6 +426,9 @@ fn param(wire: &str, spec: &Value, surface: Surface, path: &str) -> Result<Param
 /// lowerCamelCase with no two capitals together, so the server's underscoring and
 /// [`router_key`] agree on every accepted name.
 fn wire_name(wire: &str) -> bool {
+    if wire.len() > MAX_NAME_LENGTH {
+        return false;
+    }
     let mut previous_upper = false;
     let mut characters = wire.chars();
     characters
@@ -431,16 +445,20 @@ fn wire_name(wire: &str) -> bool {
 }
 
 fn flag_name(flag: &str) -> bool {
-    flag.split('-').enumerate().all(|(index, part)| {
-        !part.is_empty()
-            && part
-                .chars()
-                .all(|character| character.is_ascii_lowercase() || character.is_ascii_digit())
-            && (index > 0 || part.starts_with(|character: char| character.is_ascii_lowercase()))
-    })
+    flag.len() <= MAX_NAME_LENGTH
+        && flag.split('-').enumerate().all(|(index, part)| {
+            !part.is_empty()
+                && part
+                    .chars()
+                    .all(|character| character.is_ascii_lowercase() || character.is_ascii_digit())
+                && (index > 0 || part.starts_with(|character: char| character.is_ascii_lowercase()))
+        })
 }
 
 fn handler_name(name: &str) -> bool {
+    if name.len() > MAX_NAME_LENGTH {
+        return false;
+    }
     let mut characters = name.chars();
     characters
         .next()
@@ -673,6 +691,33 @@ mod tests {
         assert!(parse("{").unwrap_err().starts_with("not JSON"));
     }
 
+    /// The server reader runs the same cases (test/wire_command_contract_test.exs),
+    /// so the two readers accept exactly the same documents.
+    #[test]
+    fn shared_reader_cases_are_accepted_or_refused_as_recorded() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../test/fixtures/wire_commands_reader_cases.json"
+        ))
+        .unwrap();
+        for case in fixture["cases"].as_array().unwrap() {
+            let mut document = fixture["base"].clone();
+            if let Some(path) = case.get("set").and_then(Value::as_array) {
+                let (last, parents) = path.split_last().unwrap();
+                let mut target = &mut document;
+                for key in parents {
+                    target = &mut target[key.as_str().unwrap()];
+                }
+                target[last.as_str().unwrap()] = case["value"].clone();
+            }
+            assert_eq!(
+                parse_value(&document).is_ok(),
+                case["accepted"].as_bool().unwrap(),
+                "{}",
+                case["case"]
+            );
+        }
+    }
+
     #[test]
     fn router_key_matches_server_underscoring() {
         assert_eq!(router_key("messageId"), "message_id");
@@ -820,25 +865,30 @@ mod tests {
                 );
             }
 
-            for group in &command.exactly_one {
-                let others: Vec<&ParamSpec> = callable
-                    .iter()
-                    .copied()
-                    .filter(|param| param.required)
-                    .collect();
-                let none = described_argv(command, &others);
-                assert!(
-                    emitted(none).is_err(),
-                    "{verb}: accepted no choice of {group:?}"
-                );
-                for pair in group.windows(2) {
-                    let mut doubled = others.clone();
-                    doubled.extend(pair.iter().map(|wire| &command.params[wire]));
-                    let argv = described_argv(command, &doubled);
-                    assert!(
-                        emitted(argv.clone()).is_err(),
-                        "{argv:?} accepted two choices"
+            // Every subset of a group other than a single member is refused, with
+            // the required parameters and every other group satisfied.
+            for (index, group) in command.exactly_one.iter().enumerate() {
+                assert!(group.len() < 16, "{verb}: group too large to enumerate");
+                let mut satisfied = required.clone();
+                for (other, members) in command.exactly_one.iter().enumerate() {
+                    if other != index {
+                        satisfied.push(&command.params[&members[0]]);
+                    }
+                }
+                for mask in 0u32..(1 << group.len()) {
+                    if mask.count_ones() == 1 {
+                        continue;
+                    }
+                    let mut chosen = satisfied.clone();
+                    chosen.extend(
+                        group
+                            .iter()
+                            .enumerate()
+                            .filter(|(bit, _)| mask & (1 << bit) != 0)
+                            .map(|(_, wire)| &command.params[wire]),
                     );
+                    let argv = described_argv(command, &chosen);
+                    assert!(emitted(argv.clone()).is_err(), "{argv:?} accepted");
                 }
             }
 
