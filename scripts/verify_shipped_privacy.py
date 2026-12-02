@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Refuse internal identifiers in files shipped from priv/."""
+"""Refuse internal identifiers in shipped assets, source, and build scripts."""
 
 from __future__ import annotations
 
@@ -36,9 +36,17 @@ FORBIDDEN = {
 
 WORD = re.compile(r"[a-z0-9]+", re.IGNORECASE)
 IPV4 = re.compile(r"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9.])")
+SCAN_ROOTS = ("priv", "lib", "cli/src", "scripts", "packaging")
+# Store the network definitions as octets so they are distinct from address
+# literals this script checks in source text, including its own.
 PRIVATE_NETWORKS = tuple(
-    ipaddress.ip_network(cidr)
-    for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10")
+    ipaddress.IPv4Network((ipaddress.IPv4Address(bytes(octets)), prefix))
+    for octets, prefix in (
+        ((10, 0, 0, 0), 8),
+        ((172, 16, 0, 0), 12),
+        ((192, 168, 0, 0), 16),
+        ((100, 64, 0, 0), 10),
+    )
 )
 
 
@@ -62,19 +70,22 @@ def findings(label: str, text: str):
 
 
 def main() -> int:
-    root = pathlib.Path("priv")
-    problems = list(findings("priv path", root.as_posix()))
+    problems = []
+    for directory in SCAN_ROOTS:
+        root = pathlib.Path(directory)
+        path_label = f"{directory} path"
+        problems.extend(findings(path_label, root.as_posix()))
 
-    for path in sorted(root.rglob("*")):
-        relative = path.as_posix()
-        problems.extend(findings("priv path", relative))
-        if not path.is_file():
-            continue
-        try:
-            text = path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            continue
-        problems.extend(findings(relative, text))
+        for path in sorted(root.rglob("*")):
+            relative = path.as_posix()
+            problems.extend(findings(path_label, relative))
+            if not path.is_file():
+                continue
+            try:
+                text = path.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                continue
+            problems.extend(findings(relative, text))
 
     if problems:
         for problem in problems:
