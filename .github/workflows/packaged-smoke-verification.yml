@@ -1,0 +1,76 @@
+name: Packaged gateway smoke verification
+on:
+  push:
+    branches: [verify/packaged-gateway-smoke]
+permissions:
+  contents: read
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 17f3b1bf99b205169fa90da72091f1d621152590
+          persist-credentials: false
+      - if: runner.os == 'macOS'
+        run: echo "ImageOS=macos26" >> "$GITHUB_ENV"
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "28"
+          elixir-version: "1.19.5"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Verify slow HTTP and safe diagnostic
+        run: |
+          python3 - <<'PY'
+          import importlib.util
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+          import threading
+          import time
+
+          spec = importlib.util.spec_from_file_location("smoke", "packaging/gateway-smoke.py")
+          smoke = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(smoke)
+
+          class Handler(BaseHTTPRequestHandler):
+              def do_GET(self):
+                  if self.path == "/slow":
+                      time.sleep(4)
+                      self.send_response(200)
+                      self.end_headers()
+                      self.wfile.write(b'{"ok": true}')
+                  else:
+                      self.send_error(500, "sensitive response reason")
+              def log_message(self, *args):
+                  pass
+
+          with HTTPServer(("127.0.0.1", 0), Handler) as server:
+              thread = threading.Thread(target=server.serve_forever, daemon=True)
+              thread.start()
+              try:
+                  origin = f"http://127.0.0.1:{server.server_port}"
+                  assert smoke.ordinary_http(origin, "/slow", step="slow response") == {"ok": True}
+                  try:
+                      smoke.ordinary_http(origin, "/fail", {"Authorization": "Bearer private"},
+                                          step="failure probe")
+                  except smoke.SmokeError as error:
+                      assert str(error) == f"failure probe (GET {origin}/fail): HTTPError: HTTP 500"
+                  else:
+                      raise AssertionError("expected HTTP failure")
+              finally:
+                  server.shutdown()
+                  thread.join()
+          PY
+      - run: mix deps.get
+      - run: sh packaging/assemble.sh
+      - name: Exercise packaged gateway
+        run: |
+          for archive in _build/npm/tightbeam-*.tgz; do
+            python3 packaging/gateway-smoke.py "$archive"
+          done
