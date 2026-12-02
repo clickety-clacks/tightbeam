@@ -49,7 +49,7 @@ end
 
 # Complete one ordinary read first. The trigger below must exercise the
 # catalog's real Placement.hosts/2 database read, not a hosts test double.
-catalog_before = ModelCatalog.get(catalog)
+catalog_before = GenServer.call(catalog, :get, progress_ms)
 true = is_map(catalog_before)
 
 parent = self()
@@ -136,8 +136,11 @@ publication_pid =
     progress_ms -> raise "publication callback did not start"
   end
 
-wake_task = Task.async(fn -> Wakes.fire_due(scheduler) end)
-catalog_task = Task.async(fn -> ModelCatalog.get(catalog) end)
+# Wakes.fire_due/1 and ModelCatalog.get/1 call with GenServer's 5 s default,
+# shorter than these waits, and ModelCatalog.get/1 turns its own timeout into
+# an empty catalog; so the fixture makes the same calls with its own budget.
+wake_task = Task.async(fn -> GenServer.call(scheduler, :fire_due, progress_ms) end)
+catalog_task = Task.async(fn -> GenServer.call(catalog, :get, progress_ms) end)
 send(runner_pid, :release_runner)
 
 # Finalization owns its own control scenario. Waiting for the lane's terminal
@@ -179,7 +182,7 @@ assert {:ok, [[1]]} =
 assert {:ok, [[0]]} = DB.query(db, "SELECT COUNT(*) FROM turns WHERE wakeId=?1", [wake_id])
 assert {:ok, before_turns} = DB.query(db, "SELECT * FROM turns ORDER BY seq")
 assert {:ok, before_messages} = DB.query(db, "SELECT * FROM messages ORDER BY seq")
-assert :ok = Wakes.fire_due(scheduler)
+assert :ok = GenServer.call(scheduler, :fire_due, progress_ms)
 assert {:ok, ^before_turns} = DB.query(db, "SELECT * FROM turns ORDER BY seq")
 assert {:ok, ^before_messages} = DB.query(db, "SELECT * FROM messages ORDER BY seq")
 
