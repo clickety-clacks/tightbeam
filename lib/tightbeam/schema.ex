@@ -2767,6 +2767,20 @@ defmodule Tightbeam.Schema do
       end
     end
 
+    turn_columns = table_columns.("turns")
+
+    neutral_turn_trigger_source =
+      if "triggerSource" in turn_columns do
+        table_shape.("turns", fn ddl ->
+          case turn_trigger_source_schema!(ddl) do
+            :unconstrained -> unconstrained_turn_trigger_source!(txn)
+            shape -> shape
+          end
+        end)
+      else
+        :missing_column
+      end
+
     %{
       supervision_liveness_activation: supervision_liveness_object_shape(txn),
       health_redelivery:
@@ -2783,14 +2797,8 @@ defmodule Tightbeam.Schema do
         end,
       assignment_parent: column_shape(table_columns.("assignments"), ["parentAssignmentId"]),
       turn_chat_provenance:
-        column_shape(table_columns.("turns"), ~w(triggerSource batchMemberCount isBatchCarrier)),
-      neutral_turn_trigger_source:
-        table_shape.("turns", fn ddl ->
-          case turn_trigger_source_schema!(ddl) do
-            :unconstrained -> unconstrained_turn_trigger_source!(txn)
-            shape -> shape
-          end
-        end),
+        column_shape(turn_columns, ~w(triggerSource batchMemberCount isBatchCarrier)),
+      neutral_turn_trigger_source: neutral_turn_trigger_source,
       notice_batch_chat_message_format:
         column_shape(table_columns.("notice_batches"), ["chatMessageFormat"]),
       wake_retry_source_scope:

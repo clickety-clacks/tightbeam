@@ -138,6 +138,43 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
     end
   end
 
+  test "the session-reparent predecessor adds provenance without a row normalization" do
+    fixture = Path.join(__DIR__, "fixtures/artifact_durability_reparent_9082cb14.sql")
+    db = start_supervised!({DB, path: ":memory:", name: nil})
+    assert :ok = DB.execute(db, File.read!(fixture))
+    assert :ok = DB.execute(db, "PRAGMA foreign_keys=ON")
+
+    snapshot = UpgradePlan.snapshot(db)
+    assert snapshot.stamp == "session-reparent-v1-019"
+    assert snapshot.stored_shapes.neutral_turn_trigger_source == :missing_column
+    assert {:ok, planned} = UpgradePlan.plan(snapshot)
+
+    assert {:ok, actual} = observed_upgrade(db)
+    expected = Enum.map(planned, &Map.delete(&1, :name))
+    assert turn_provenance_steps(actual) == turn_provenance_steps(expected)
+    assert stamped_steps(actual) == stamped_steps(expected)
+
+    assert [%{selected_by: {:stored_shape, :turn_chat_provenance}}] =
+             turn_provenance_steps(actual)
+
+    after_upgrade = UpgradePlan.snapshot(db)
+    assert after_upgrade.stored_shapes.neutral_turn_trigger_source == :neutral_rows
+    assert {:ok, []} = UpgradePlan.plan(after_upgrade)
+    assert {:ok, []} = observed_upgrade(db)
+  end
+
+  defp stamped_steps(steps), do: Enum.filter(steps, &match?(%{selected_by: :schema_stamp}, &1))
+
+  defp turn_provenance_steps(steps) do
+    Enum.filter(steps, fn
+      %{selected_by: {:stored_shape, kind}} ->
+        kind in [:turn_chat_provenance, :neutral_turn_trigger_source]
+
+      _ ->
+        false
+    end)
+  end
+
   @tag :tmp_dir
   test "a rolled-back route identifier rebuild is still pending", %{tmp_dir: tmp} do
     fixture = Path.join(__DIR__, "fixtures/releases/0.1.17+5741.sql")
@@ -294,6 +331,35 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
       {target, [%{selected_by: :schema_stamp, predecessor: predecessor, target: target} | steps]}
     else
       {stamp, steps}
+    end
+  end
+
+  defp observe_query("ALTER TABLE turns ADD COLUMN " <> add_column, [], stamp, steps)
+       when add_column in [
+              "triggerSource TEXT",
+              "batchMemberCount INTEGER",
+              "isBatchCarrier INTEGER"
+            ] do
+    [column, _type] = String.split(add_column)
+
+    step = %{
+      selected_by: {:stored_shape, :turn_chat_provenance},
+      predecessor: {:missing_columns, [column]},
+      target: :current
+    }
+
+    case steps do
+      [
+        %{
+          selected_by: {:stored_shape, :turn_chat_provenance},
+          predecessor: {:missing_columns, earlier}
+        }
+        | rest
+      ] ->
+        {stamp, [%{step | predecessor: {:missing_columns, earlier ++ [column]}} | rest]}
+
+      _ ->
+        {stamp, [step | steps]}
     end
   end
 
