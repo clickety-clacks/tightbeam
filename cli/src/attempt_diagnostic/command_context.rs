@@ -152,6 +152,7 @@ impl CommandContext {
             AssignmentGet { .. } => ("cli.assignment_get", DispatchPath),
             Assignments { .. } => ("cli.assignments", DispatchPath),
             CancelWake { .. } => ("cli.cancel_wake", DispatchPath),
+            ResumeClaim { .. } => ("cli.resume_claim", DispatchPath),
             SettleTurn { .. } => ("cli.settle_turn", Requests::VersionAndDispatch),
             IdentityEdit { .. } => ("cli.identity_edit", DispatchPath),
             SubtreeGuidanceSet { .. } => ("cli.subtree_guidance_set", DispatchPath),
@@ -179,6 +180,7 @@ impl CommandContext {
             IdentityApply { .. } => ("cli.identity_apply", DispatchPath),
             Onboard { .. } => ("cli.onboard", CatalogAndDispatch),
             AddUser { .. } => ("cli.add_user", DispatchPath),
+            HolderProdReport { .. } => ("cli.holder_prod_report", DispatchPath),
             ConfigGet { .. } => ("cli.config_get", DispatchPath),
             ConfigSet { .. } => ("cli.config_set", DispatchPath),
             HostEnvSet { .. } => ("cli.host_env_set", DispatchPath),
@@ -384,6 +386,7 @@ fn dispatch_effect(command: &Command) -> EffectContract {
         | SentinelDemand { .. }
         | SentinelSubscriptions { .. }
         | SentinelEnvList { .. }
+        | HolderProdReport { .. }
         | ConfigGet { .. }
         | HostEnvList { .. }
         | HarnessProcesses { .. }
@@ -396,7 +399,7 @@ fn dispatch_effect(command: &Command) -> EffectContract {
         // guarded operation itself reports already-settled on a repeat.
         HarnessProcessSettle { .. } => WriteWithoutIdempotency,
 
-        HarklightAck { .. } => WriteWithoutIdempotency,
+        HarklightAck { .. } | ResumeClaim { .. } => WriteWithoutIdempotency,
 
         HarklightReply { op_id, .. } | HarklightResult { op_id, .. } => {
             keyed_write(op_id.as_deref())

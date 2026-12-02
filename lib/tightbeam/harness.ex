@@ -32,7 +32,7 @@ defmodule Tightbeam.Harness do
   #{@bundle_checklist}
   """
 
-  alias Tightbeam.Harness.Fixture
+  alias Tightbeam.Harness.{FailureEvidence, Fixture}
 
   @type target :: map()
   @type launch_plan :: keyword()
@@ -125,16 +125,36 @@ defmodule Tightbeam.Harness do
   @callback probe_cli(target()) ::
               {:ok, %{bin: String.t(), version: String.t()}}
               | {:error, :not_found | {:exec_failed, String.t()} | launch_refusal()}
+  @type failure_context :: %{
+          required(:origin) => :turn | :compactor,
+          required(:model) => String.t() | nil,
+          required(:observed_at) => integer(),
+          optional(:stage) => term()
+        }
+  @type provider_failure_evidence :: %{
+          optional(:class) => String.t(),
+          optional(:authoritative?) => boolean(),
+          optional(:adapter_retry?) => boolean(),
+          optional(:reset_at) => integer() | nil
+        }
+
+  @doc "Interpret the registered provider's terminal error, without changing durable state."
+  @callback failure_evidence(term(), failure_context()) :: provider_failure_evidence()
+  @callback reset_deadline(term(), integer()) :: integer() | nil
   @callback classify_auth_event(map()) :: :terminal | :transient | :unknown
   @callback classify_subagent_event(map()) ::
               {:subagent_start | :subagent_stop, map()} | :skip
-  @callback fetch_catalog(map()) :: {:ok, [map()]} | {:error, term()}
+  @doc "Fetch one catalog. A positive omission count marks a usable but incomplete listing."
+  @callback fetch_catalog(map()) ::
+              {:ok, [map()]} | {:ok, [map()], pos_integer()} | {:error, term()}
 
   @callback records_tool_calls?() :: boolean()
   @doc "Whether a running turn accepts model tuning without replacing its conversation."
   @callback running_model_tuning_supported?() :: boolean()
 
-  @optional_callbacks conversation_directory: 0,
+  @optional_callbacks failure_evidence: 2,
+                      reset_deadline: 2,
+                      conversation_directory: 0,
                       preflight_launch: 3,
                       check_launch: 3,
                       warm_home: 2,
@@ -318,6 +338,37 @@ defmodule Tightbeam.Harness do
   def module!(value) when is_atom(value) do
     Enum.find(known(), &(&1 == value or &1.id() == value)) ||
       raise ArgumentError, "unknown harness: #{inspect(value)}"
+  end
+
+  @doc false
+  def assess_failure(harness, reason, context) do
+    FailureEvidence.assess(failure_adapter(harness), reason, context)
+  end
+
+  @doc false
+  def legacy_reset_deadline(harness, cause, observed_at) when is_binary(cause) do
+    with {:ok, evidence} <-
+           cause |> String.split(" reason=", parts: 2) |> List.last() |> JSON.decode() do
+      module = failure_adapter(harness)
+
+      deadline =
+        if module && function_exported?(module, :reset_deadline, 2) do
+          module.reset_deadline(evidence, observed_at)
+        end
+
+      # Older model holds can carry typed Claude reset evidence under any harness.
+      deadline || Tightbeam.Harness.Claude.reset_deadline(evidence, observed_at)
+    else
+      _ -> nil
+    end
+  end
+
+  def legacy_reset_deadline(_harness, _cause, _at), do: nil
+
+  defp failure_adapter(harness) do
+    Enum.find(known(), fn module ->
+      module == harness or module.id() == harness or module.wire_name() == harness
+    end)
   end
 
   @doc "Parse a wire harness name, raising instead of selecting another harness."

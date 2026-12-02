@@ -494,11 +494,13 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
                  txn,
                  %{session_key: @main, harness: "claude", host: "build-host"},
                  {:opened, %{observationId: observation}},
-                 %{
-                   "data" => %{"errorKind" => "rate_limit"},
-                   "message" => "You've hit your weekly limit · resets 11:00am UTC"
-                 },
-                 observed
+                 Tightbeam.Harness.Claude.reset_deadline(
+                   %{
+                     "data" => %{"errorKind" => "rate_limit"},
+                     "message" => "You've hit your weekly limit · resets 11:00am UTC"
+                   },
+                   observed
+                 )
                )
              end)
 
@@ -521,6 +523,67 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
     end
 
     refute_received {:harklight_called, _}
+  end
+
+  test "a stored non-Claude model hold retains its original advisory reset", ctx do
+    session(ctx.db, @main, "generic", "build-host", "codex")
+    model = "gpt-example"
+    observed = DateTime.to_unix(~U[2025-08-14 23:00:00Z], :millisecond)
+
+    cause =
+      "stage=prompt reason=" <>
+        JSON.encode!(%{
+          "data" => %{"errorKind" => "rate_limit"},
+          "message" => "limit for gpt-example · resets 12am UTC"
+        })
+
+    assert {:ok, seq} =
+             DB.transaction(ctx.db, fn txn ->
+               Txn.q(txn, "UPDATE sessions SET model=?1 WHERE sessionKey=?2", [model, @main])
+
+               {:ok, seq} =
+                 Ledger.enqueue_in_txn(txn, %{
+                   session_key: @main,
+                   message_id: "legacy-model-hold",
+                   origin: "fixture",
+                   prompt: "fixture"
+                 })
+
+               Txn.q(txn, "UPDATE turns SET status='failed',model=?2 WHERE seq=?1", [seq, model])
+
+               :ok =
+                 ModelRateLimit.record_in_txn(txn, %{
+                   harness: "codex",
+                   host: "build-host",
+                   model: model,
+                   session_key: @main,
+                   assignment_id: nil,
+                   turn_seq: seq,
+                   observed_at: observed,
+                   cause: cause,
+                   principal: "process:tightbeam"
+                 })
+
+               seq
+             end)
+
+    assert reconcile(ctx) == nil
+    assert [%{question: question}] = requests(ctx)
+    assert question =~ "codex on build-host has 1 held."
+    assert question =~ "Known provider resets: Aug 15 00:00 UTC."
+
+    assert %{observed_at: ^observed, cause: ^cause, released_at: nil} =
+             ModelRateLimit.for_turn(ctx.db, seq)
+
+    for table_query <- [
+          "SELECT 1 FROM wakes WHERE consumer='rate_limit_reset'",
+          "SELECT 1 FROM harness_park_fences",
+          "SELECT 1 FROM harness_health_incidents",
+          "SELECT 1 FROM health_redelivery_attempts",
+          "SELECT 1 FROM turns WHERE status='queued'"
+        ] do
+      assert {:ok, []} = DB.query(ctx.db, table_query)
+    end
   end
 
   defp reconcile(ctx, at \\ @at), do: CoordinatorHoldDecisions.reconcile(ctx.db, fn -> at end)

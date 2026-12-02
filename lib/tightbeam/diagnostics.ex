@@ -27,12 +27,13 @@ defmodule Tightbeam.Diagnostics do
   @text_fields [:operation, :cause, :principal_ref, :caller]
 
   @health_key {__MODULE__, :health}
-  @health_slots 5
+  @health_slots 6
   @write_failures 1
   @last_failure_at 2
-  @dropped_records 3
+  @oversize_drops 3
   @last_drop_at 4
   @ingress_depth 5
+  @ingress_full_drops 6
 
   @allowed_fields ~w(schema_version observed_at_ms event actor request_id db_call_id
     operation caller effect_kind principal_kind principal_ref queue_ms execute_ms callback_ms
@@ -44,6 +45,8 @@ defmodule Tightbeam.Diagnostics do
     write_failures: 0,
     last_failure_at: nil,
     dropped_records: 0,
+    oversize_drops: 0,
+    ingress_full_drops: 0,
     last_drop_at: nil
   }
 
@@ -70,10 +73,15 @@ defmodule Tightbeam.Diagnostics do
         @empty_health
 
       ref ->
+        oversize = :atomics.get(ref, @oversize_drops)
+        ingress_full = :atomics.get(ref, @ingress_full_drops)
+
         %{
           write_failures: :atomics.get(ref, @write_failures),
           last_failure_at: presence(:atomics.get(ref, @last_failure_at)),
-          dropped_records: :atomics.get(ref, @dropped_records),
+          dropped_records: oversize + ingress_full,
+          oversize_drops: oversize,
+          ingress_full_drops: ingress_full,
           last_drop_at: presence(:atomics.get(ref, @last_drop_at))
         }
     end
@@ -231,14 +239,14 @@ defmodule Tightbeam.Diagnostics do
 
     cond do
       byte_size(json) > @max_record_bytes ->
-        drop(ref)
+        drop(ref, @oversize_drops)
 
       is_nil(ref) ->
         accept(server, record, json, nil)
 
       :atomics.add_get(ref, @ingress_depth, 1) > @ingress_records ->
         :atomics.sub(ref, @ingress_depth, 1)
-        drop(ref)
+        drop(ref, @ingress_full_drops)
 
       true ->
         accept(server, record, json, ref)
@@ -251,10 +259,10 @@ defmodule Tightbeam.Diagnostics do
     :accepted
   end
 
-  defp drop(nil), do: :dropped
+  defp drop(nil, _slot), do: :dropped
 
-  defp drop(ref) do
-    :atomics.add(ref, @dropped_records, 1)
+  defp drop(ref, slot) do
+    :atomics.add(ref, slot, 1)
     :atomics.put(ref, @last_drop_at, System.system_time(:millisecond))
     :dropped
   end
@@ -312,7 +320,7 @@ defmodule Tightbeam.Diagnostics do
   end
 
   # Only these fields carry free text; the rest are bounded IDs, enums, and
-  # integers. Clamping them keeps every record inside the 4,096-byte bound.
+  # integers. The encoded-size check also accounts for JSON escaping.
   defp clamp_text(record) do
     Enum.reduce(@text_fields, record, fn field, acc ->
       case Map.get(acc, field) do

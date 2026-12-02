@@ -116,7 +116,7 @@ defmodule Tightbeam.WorkItems do
       snapshot = Rules.effective_snapshot()
 
       result =
-        transaction(db, fn txn ->
+        transaction_with_row_commits(db, fn txn ->
           Rules.with_snapshot(snapshot, fn ->
             case key && idempotency_item(txn, owner, key) do
               nil ->
@@ -1781,7 +1781,7 @@ defmodule Tightbeam.WorkItems do
   defp principal_label({:remedy, %{statute: statute}}), do: "remedy:#{statute}"
   defp principal_label({:process, process}), do: "process:#{process}"
 
-  defp transaction_with_row_commits(db, fun, transitions) do
+  defp transaction_with_row_commits(db, fun, transitions \\ fn _txn, _result -> [] end) do
     case DB.transaction_then(db, fun, fn txn, result ->
            Tightbeam.Wakes.row_commit_in_txn(txn, transitions.(txn, result))
            result

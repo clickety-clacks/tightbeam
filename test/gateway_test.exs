@@ -42,7 +42,7 @@ defmodule Tightbeam.GatewayTest do
     effects = Tightbeam.Gateway.handler_effects(%{db: :registry_test_unused})
 
     expected =
-      ~w(post wake condition facts-read fact-demand fact-producer-claim fact-producers artifact-record artifact-get artifacts rule waive revoke-waiver withdraw operator-ask operator-rule operator-withdraw decision-requests decision-request approve-device deny-device revoke-device host-env-set host-env-list host-env-unset host-toolchain-set register-host update-clients identity-edit identity-status identity-relearn identity-repoint learn unlearn kungfu-list identity-apply kungfu-scaffold onboard promote-user add-user config harness-processes role-create role-bind role-rm role-list work-item-create work-item-handoff work-item-get work-item-trace transcript attend execution-map execution-map-select toplines topline topline-create topline-update topline-close topline-reopen topline-link-work topline-unlink-work topline-concern-create topline-concern-link-work topline-concern-unlink-work topline-work-leave-unlinked topline-placement-list work-item-list work-item-update work-item-icebox work-item-reopen work-item-close work-item-fail assign dispatch attest attests check-attest assignment-get revoke-assignment reopen-assignment repair-assignment assignments inspect cancel critical spawn tune session-reparent session-custody-transfer assignment-opener-accept session-po-set retire assignment-commitref-correct)
+      ~w(post wake condition facts-read fact-demand fact-producer-claim fact-producers artifact-record artifact-get artifacts rule waive revoke-waiver withdraw operator-ask operator-rule operator-withdraw decision-requests decision-request approve-device deny-device revoke-device host-env-set host-env-list host-env-unset host-toolchain-set register-host update-clients identity-edit identity-status identity-relearn identity-repoint learn unlearn kungfu-list identity-apply kungfu-scaffold onboard promote-user add-user config holder-prod-report harness-processes role-create role-bind role-rm role-list work-item-create work-item-handoff work-item-get work-item-trace transcript attend execution-map execution-map-select toplines topline topline-create topline-update topline-close topline-reopen topline-link-work topline-unlink-work topline-concern-create topline-concern-link-work topline-concern-unlink-work topline-work-leave-unlinked topline-placement-list work-item-list work-item-update work-item-icebox work-item-reopen work-item-close work-item-fail assign dispatch attest attests check-attest assignment-get revoke-assignment reopen-assignment repair-assignment resume-claim assignments inspect cancel critical spawn tune session-reparent session-custody-transfer assignment-opener-accept session-po-set retire assignment-commitref-correct)
 
     expected = expected ++ ~w(assess_attachments)
 
@@ -4463,6 +4463,14 @@ defmodule Tightbeam.GatewayTest do
   end
 
   test "the opener can read a rate-limit hold and queued turns run after it clears", ctx do
+    assert_quota_recovery(ctx, false)
+  end
+
+  test "quota recovery leaves an independent no-launch close fenced until it completes", ctx do
+    assert_quota_recovery(ctx, true)
+  end
+
+  defp assert_quota_recovery(ctx, independent_close?) do
     held = held_behind_fence!(ctx)
     parent = self()
 
@@ -4492,7 +4500,11 @@ defmodule Tightbeam.GatewayTest do
       |> Map.fetch!("assignment-get")
 
     read = fn id ->
-      handler.(%{origin: "user:flynn", principal: {:user, "flynn"}, params: %{assignment_id: id}})
+      handler.(%{
+        origin: "user:flynn",
+        principal: {:user, "flynn"},
+        params: %{assignment_id: id}
+      })
     end
 
     for id <- ["asg_held_linked", "asg_held_after"] do
@@ -4509,7 +4521,12 @@ defmodule Tightbeam.GatewayTest do
       refute Map.has_key?(read.(id), :heldBehind)
     end
 
-    assert {:ok, :no_launch} = HarnessProcess.begin_park(ctx.db, held.adapter_key)
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, &HarnessProcess.fence_in_txn(&1, held.adapter_key))
+
+    if independent_close? do
+      assert {:ok, :no_launch} = HarnessProcess.begin_close(ctx.db, held.adapter_key)
+    end
 
     assert {:resolved, %{id: ^incident_id}} =
              HarnessHealth.resolve(ctx.db, %{
@@ -4522,6 +4539,14 @@ defmodule Tightbeam.GatewayTest do
                cause: "synthetic recovery",
                principal: "process:tightbeam"
              })
+
+    if independent_close? do
+      assert HarnessProcess.parked?(ctx.db, held.adapter_key)
+      assert :ok = SessionLane.nudge("k1")
+      assert %{taskPresent: false} = GenServer.call(lane, :diagnostic_snapshot)
+      refute_received {:ran_held_turn, _}
+      assert :ok = HarnessProcess.finish_close(ctx.db, held.adapter_key, :no_launch, :ok)
+    end
 
     refute HarnessProcess.parked?(ctx.db, held.adapter_key)
     refute Map.has_key?(read.("asg_held_linked"), :heldBehind)
@@ -6282,15 +6307,12 @@ defmodule Tightbeam.GatewayTest do
              to: "codex (gpt-5.6-sol)"
            }
 
-    # It names the change, both ends of it, and explains the context restart
-    # without claiming that earlier transcript rows are hidden.
+    # It names both harnesses and explains what carries across the switch.
     assert tombstone.content =~ "[engine swap]"
     assert tombstone.content =~ "claude (before-model)"
     assert tombstone.content =~ "codex (gpt-5.6-sol)"
-    assert tombstone.content =~ "remain visible in this transcript"
-    assert tombstone.content =~ "fresh working context"
-    refute tombstone.content =~ "no longer shown"
-    assert tombstone.content =~ "expected"
+    assert tombstone.content =~ "The Tightbeam session and its assignments continue"
+    assert tombstone.content =~ "supplies a handoff"
 
     # And the buried rows really are retained, not deleted — the marker's claim
     # has to be true, not merely reassuring.
@@ -6374,7 +6396,13 @@ defmodule Tightbeam.GatewayTest do
     before = Org.get(ctx.db, "swap-context")
     handlers = Gateway.handlers(config)
 
-    assert %{ok: true, harness: "codex", model: "gpt-5.6-sol"} =
+    assert %{
+             ok: true,
+             harness: "codex",
+             model: "gpt-5.6-sol",
+             engine_context: "reset",
+             conversation_handoff: "first_turn"
+           } =
              handlers["tune"].(%{
                origin: "user:context-owner",
                session_key: "swap-context",
@@ -6622,6 +6650,61 @@ defmodule Tightbeam.GatewayTest do
                  idempotency_key: "rail-dispatch:wrong-action:subject:1"
                }
              })
+  end
+
+  test "holder prod config reports persisted, environment, and built-in values", ctx do
+    Application.put_env(:tightbeam, :holder_prod_hourly_cap, 24)
+
+    on_exit(fn ->
+      Application.delete_env(:tightbeam, :holder_prod_hourly_cap)
+      Application.delete_env(:tightbeam, :holder_prod_report_only)
+      Application.delete_env(:tightbeam, :holder_prod_mode)
+    end)
+
+    base_dir = role_test_base("holder-prod-config")
+    handlers = Gateway.handlers(gateway_config(base_dir, ctx.db, 0))
+    config = handlers["config"]
+
+    run = fn params -> config.(%{origin: "user:flynn", params: params}) end
+
+    assert %{value: "off", source: "default"} =
+             run.(%{action: "get", setting: "holder-prod-mode"})
+
+    Application.put_env(:tightbeam, :holder_prod_report_only, false)
+
+    assert %{value: "off", source: "default"} =
+             run.(%{action: "get", setting: "holder-prod-mode"})
+
+    Application.put_env(:tightbeam, :holder_prod_report_only, true)
+    Application.put_env(:tightbeam, :holder_prod_mode, "sending")
+
+    assert %{value: "sending", source: "environment"} =
+             run.(%{action: "get", setting: "holder-prod-mode"})
+
+    Application.delete_env(:tightbeam, :holder_prod_mode)
+
+    for {key, boot_value, source, new_value} <- [
+          {"holder-prod-hourly-cap", 24, "environment", 8},
+          {"holder-prod-mode", "report-only", "environment", "off"},
+          {"holder-prod-quiet-minutes", 30, "default", 45}
+        ] do
+      assert %{setting: ^key, value: ^boot_value, source: ^source} =
+               run.(%{action: "get", setting: key})
+
+      assert %{code: "invalid"} =
+               run.(%{action: "set", setting: key, value: 0})
+
+      assert %{setting: ^key, value: ^new_value, source: "persisted", changed: true} =
+               run.(%{action: "set", setting: key, value: new_value})
+
+      assert %{setting: ^key, value: ^new_value, source: "persisted"} =
+               run.(%{action: "get", setting: key})
+
+      assert %{changed: false} =
+               run.(%{action: "set", setting: key, value: new_value})
+
+      assert Org.get_setting(ctx.db, key) == to_string(new_value)
+    end
   end
 
   test "config validates, persists, and controls only omitted spawn archetypes", ctx do
@@ -9787,6 +9870,72 @@ defmodule Tightbeam.GatewayTest do
     refute encoded =~ "family"
   end
 
+  test "both model pickers expose a partial catalog without changing its rows", ctx do
+    start_supervised!({DB, path: ":memory:", name: DB}, id: :org_picker_db)
+    :ok = Placement.ensure_schema(DB)
+    Archetypes.load!(role_test_base("picker-completeness"))
+    host = Placement.local_host_name()
+    Org.set_host(ctx.db, "k1", host)
+    put_host_catalog(host, "claude", ["first-model", "second-model"])
+
+    opts =
+      Tightbeam.Wire.Router.init(
+        db: ctx.db,
+        session_status: fn key -> Gateway.session_status(key, ctx.db) end
+      )
+
+    get = fn path ->
+      conn =
+        Plug.Test.conn(:get, path)
+        |> Plug.Conn.put_req_header("authorization", "Bearer #{ctx.device.token}")
+        |> Tightbeam.Wire.Router.call(opts)
+
+      assert conn.status == 200
+      JSON.decode!(conn.resp_body)
+    end
+
+    complete_org = get.("/api/org-options")
+    complete_session = get.("/api/session-status?sessionKey=k1")["modelCatalog"]
+    refute Map.has_key?(complete_org, "modelCatalogPartial")
+    refute Map.has_key?(complete_session, "partial")
+    assert complete_session["available"] == true
+
+    assert Enum.map(complete_org["models"][host]["claude"], & &1["model"]) ==
+             ["first-model", "second-model"]
+
+    assert Enum.map(complete_session["models"], & &1["model"]) ==
+             ["first-model", "second-model"]
+
+    replace_catalog_state(fn state ->
+      put_in(state.entries[{host, "claude"}][:omitted], 2)
+    end)
+
+    catalog_pid = Process.whereis(ModelCatalog)
+    :erlang.trace(catalog_pid, true, [:receive])
+
+    partial_org =
+      try do
+        get.("/api/org-options")
+      after
+        :erlang.trace(catalog_pid, false, [:receive])
+      end
+
+    assert_receive {:trace, ^catalog_pid, :receive, {:"$gen_call", _, :snapshot}}
+    refute_received {:trace, ^catalog_pid, :receive, {:"$gen_call", _, _}}
+
+    assert partial_org ==
+             Map.put(complete_org, "modelCatalogPartial", %{host => %{"claude" => true}})
+
+    assert get.("/api/session-status?sessionKey=k1")["modelCatalog"] ==
+             Map.put(complete_session, "partial", true)
+
+    stale_host_catalog(host, "claude")
+    assert get.("/api/org-options") == partial_org
+
+    assert get.("/api/session-status?sessionKey=k1")["modelCatalog"] ==
+             Map.put(complete_session, "partial", true)
+  end
+
   # THE WIRE SEAM, both directions. The ruling names the wire as a seam that
   # carries NAMED FIELDS: a 1M selection that crossed as the bare string
   # `claude-fable-5[1m]`, with nothing saying which part was the context, left
@@ -11337,6 +11486,7 @@ defmodule Tightbeam.GatewayTest do
              ok: true,
              harness: "codex",
              engine_context: "reset",
+             conversation_handoff: "session_guidance",
              cleanup_status: "unverified",
              warning: "runtime close could not be verified",
              lifecycle_event_id: event_id

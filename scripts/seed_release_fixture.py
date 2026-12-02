@@ -82,6 +82,12 @@ def generate(archive, faketime, output):
         claude = scratch / "tools/claude"
         claude.write_text('#!/bin/sh\n[ "${1-}" = --version ] || exit 64\necho "2.1.280"\n')
         claude.chmod(0o700)
+        # Boot starts adapter provisioning asynchronously. This fixture only
+        # seeds database rows and never launches a harness, so keep npm from
+        # writing in scratch after the gateway exits.
+        npm = scratch / "tools/npm"
+        npm.write_text('#!/bin/sh\necho "Adapter installation is disabled for release fixture seeding." >&2\nexit 1\n')
+        npm.chmod(0o700)
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
