@@ -574,3 +574,9 @@ jobs:
           path: ${{ steps.evidence.outputs.path }}
           retention-days: 14
           if-no-files-found: error
+
+
+  cross-client-conformance:
+    name: Cross-client conformance (disposable runner)
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.ref == 'conformance/gh-runner-matrix'
+    uses: ./.github/workflows/conformance-matrix.yml

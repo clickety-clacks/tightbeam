@@ -1,6 +1,7 @@
 name: Cross-client conformance matrix
 
 on:
+  workflow_call:
   push:
     branches: [conformance/gh-runner-matrix]
   pull_request:
@@ -11,7 +12,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: conformance-${{ github.event.pull_request.number }}
+  group: conformance-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
