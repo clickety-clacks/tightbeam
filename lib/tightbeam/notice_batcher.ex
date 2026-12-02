@@ -354,10 +354,6 @@ defmodule Tightbeam.NoticeBatcher do
     }
   end
 
-  @doc false
-  @spec lane_enabled_in_txn(Txn.t(), map()) :: boolean()
-  def lane_enabled_in_txn(%Txn{}, _recipient), do: true
-
   @doc "Keep visibility on the authored source; a reference never selects delivery policy."
   @spec record_policy_in_txn(Txn.t(), map(), keyword()) :: String.t()
   def record_policy_in_txn(%Txn{} = txn, wake, opts \\ []) do
@@ -415,12 +411,6 @@ defmodule Tightbeam.NoticeBatcher do
   def enqueue_or_recover_in_txn(%Txn{} = txn, {:cancel, source_wake_id, cancellation_ref}) do
     cancel_member_in_txn(txn, source_wake_id, cancellation_ref)
   end
-
-  # Historical open/sealed rows are recovered through the same session queue.
-  # Compatibility requests cannot form or arm a second per-address queue.
-  def enqueue_or_recover_in_txn(%Txn{}, {:seal_if_due, _batch_id, _at}), do: :noop
-  def enqueue_or_recover_in_txn(%Txn{}, {:arm, _batch_id}), do: :noop
-  def enqueue_or_recover_in_txn(%Txn{}, {:arm_if_due, _batch_id, _at}), do: :noop
 
   def enqueue_or_recover_in_txn(%Txn{} = txn, {:attempt, delivery_wake_id, at}) do
     update_attempt_in_txn(txn, delivery_wake_id, at)
