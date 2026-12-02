@@ -95,13 +95,21 @@ defmodule Tightbeam.Conformance.GatewayCaptureTest do
     old_cli = System.fetch_env!("OLD_CLI_BINARY")
     scratch = Path.join(System.tmp_dir!(), "tb-old-cli-selection-#{System.unique_integer([:positive])}")
     File.mkdir_p!(scratch)
+    File.write!(
+      Path.join(scratch, ".tightbeam-session"),
+      JSON.encode!(%{
+        url: "http://127.0.0.1:#{port}",
+        token: ctx.opts[:cli_token],
+        sessionKey: session_key
+      })
+    )
     {selection_output, 0} =
       System.cmd(old_cli, ["tune", "--session", session_key, "--harness", "pi"],
         env: [
           {"TIGHTBEAM_URL", "http://127.0.0.1:#{port}"},
           {"TIGHTBEAM_TOKEN", ctx.opts[:cli_token]},
           {"TIGHTBEAM_BASE_DIR", scratch}
-        ], stderr_to_stdout: true)
+        ], cd: scratch, stderr_to_stdout: true)
     on_exit(fn -> File.rm_rf!(scratch) end)
     assert_receive {:legacy_cli_selection, selection_call}, 1_000
     assert selection_call.verb == "tune"
