@@ -174,7 +174,8 @@ defmodule Tightbeam.HarnessProcess do
     end
 
     if target = Keyword.get(opts, :account_writer_target) do
-      Tightbeam.AccountWriter.reconcile(db, key_name(key), target, Keyword.fetch!(opts, :home))
+      slot_home = Keyword.get_lazy(opts, :account_writer_home, fn -> Keyword.fetch!(opts, :home) end)
+      Tightbeam.AccountWriter.reconcile(db, key_name(key), target, slot_home)
     end
 
     case DB.transaction(db, fn txn ->

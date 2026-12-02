@@ -1947,6 +1947,7 @@ defmodule Tightbeam.Schema do
 
     unless provider_accounts_enabled do
       :ok = Tightbeam.AccountWriter.assert_opt_out_safe!(db)
+      :ok = Tightbeam.ProviderAccounts.assert_home_opt_out_safe!(db)
     end
 
     :ok = ensure_stamp_table(db)
@@ -2169,6 +2170,7 @@ defmodule Tightbeam.Schema do
     if provider_accounts_enabled do
       :ok = Tightbeam.ProviderAccounts.ensure_schema(db)
       :ok = Tightbeam.AccountWriter.ensure_schema(db)
+      :ok = Tightbeam.ProviderAccounts.ensure_home_schema(db)
     end
 
     case DB.finish_schema(db) do
