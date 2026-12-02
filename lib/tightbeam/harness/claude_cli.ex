@@ -5,14 +5,16 @@ defmodule Tightbeam.Harness.ClaudeCli do
 
   # The pinned ACP's bundled CLI meets Anthropic's minimum for Opus 5.5.
   @floor "2.1.280"
+  @managed_upgrade_versions ~w(0.59.0 0.66.0 0.73.0 0.79.0)
   @timeout_ms 10_000
+  @selection_env_names ["PATH", "CLAUDE_CODE_EXECUTABLE"]
 
   @probe ~S"""
   const fs = require('node:fs');
   const path = require('node:path');
   const { spawnSync } = require('node:child_process');
   const { pathToFileURL } = require('node:url');
-  const [adapter, cwd] = process.argv.slice(1);
+  const [adapter, cwd, managedUpgrade] = process.argv.slice(1);
 
   function lookup(name) {
     for (const directory of (process.env.PATH || '').split(path.delimiter)) {
@@ -55,13 +57,22 @@ defmodule Tightbeam.Harness.ClaudeCli do
       dir = parent;
     }
     const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
-    if (pkg.name !== '@agentclientprotocol/claude-agent-acp' ||
-        ![expected, '0.59.0'].includes(pkg.version)) {
-      return { problem: 'package' };
-    }
+    if (pkg.name !== packageName) return { problem: 'package' };
 
     const override = process.env.CLAUDE_CODE_EXECUTABLE;
     const pinned = pkg.version === expected;
+
+    // Historical managed pins can reach the existing installer at boot,
+    // provided a supported standalone CLI actually runs on this host.
+    if (managedUpgrade && managedUpgradeVersions.includes(pkg.version) &&
+        dir === fs.realpathSync(path.join(path.dirname(adapter), '..', packageName))) {
+      const cli = override !== undefined
+        ? checkCli(override, 'override')
+        : checkCli(lookup('claude'), 'path');
+      return { ...cli, pinned, managedUpgrade: true };
+    }
+
+    if (!pinned && pkg.version !== '0.59.0') return { problem: 'package' };
     if (override !== undefined) return { ...checkCli(override, 'override'), pinned };
 
     const cliOnPath = checkCli(lookup('claude'), 'path');
@@ -85,11 +96,25 @@ defmodule Tightbeam.Harness.ClaudeCli do
 
   @doc "Check and pin the executable on the launch host before the adapter is started."
   def prepare_launch(opts, host, run) do
+    with {:ok, selection} <- select(opts, host, run) do
+      {:ok, put_executable(opts, selection["executable"])}
+    end
+  end
+
+  @doc false
+  def probe(opts, host, run) do
+    with {:ok, selection} <- select(opts, host, run) do
+      {:ok, %{bin: selection["executable"], version: selection["version"]}}
+    end
+  end
+
+  @doc false
+  def selection_env_names, do: @selection_env_names
+
+  defp select(opts, host, run) do
     case Support.bounded_run(run, command(opts), @timeout_ms) do
       {:ok, {output, 0}} when is_binary(output) ->
-        with {:ok, selection} <- selection_result(output, host) do
-          {:ok, put_executable(opts, selection["executable"])}
-        end
+        selection_result(output, host, Keyword.get(opts, :managed_upgrade, false))
 
       _ ->
         refusal(host, "could not check the Claude Code executable on the launch host")
@@ -102,12 +127,23 @@ defmodule Tightbeam.Harness.ClaudeCli do
 
   @doc false
   def selection_program do
-    "const expected = #{JSON.encode!(Claude.adapter_version())};\n" <>
+    "const packageName = #{JSON.encode!(Claude.install_package())};\n" <>
+      "const expected = #{JSON.encode!(Claude.adapter_version())};\n" <>
+      "const managedUpgradeVersions = #{JSON.encode!(@managed_upgrade_versions)};\n" <>
       "const floor = #{JSON.encode!(@floor)};\n" <> @probe
   end
 
   @doc false
-  def selection_result(output, host), do: check_result(JSON.decode(String.trim(output)), host)
+  def selection_result(output, host, managed_upgrade \\ false) do
+    case JSON.decode(String.trim(output)) do
+      {:ok, %{"managedUpgrade" => true, "supported" => true} = selection}
+      when managed_upgrade ->
+        {:ok, selection}
+
+      result ->
+        check_result(result, host)
+    end
+  end
 
   defp put_executable(opts, executable) do
     if Keyword.get(opts, :process_ssh) do
@@ -144,10 +180,12 @@ defmodule Tightbeam.Harness.ClaudeCli do
       env =
         opts
         |> Keyword.get(:env, [])
-        |> Enum.filter(fn {name, _} -> name in ["PATH", "CLAUDE_CODE_EXECUTABLE"] end)
+        |> Enum.filter(fn {name, _} -> name in @selection_env_names end)
         |> Enum.map(fn {name, value} -> name <> "=" <> value end)
 
-      ["/usr/bin/env" | env ++ selection_args(adapter, Keyword.fetch!(opts, :cwd))]
+      args = selection_args(adapter, Keyword.fetch!(opts, :cwd))
+      args = if Keyword.get(opts, :managed_upgrade), do: args ++ ["managed-upgrade"], else: args
+      ["/usr/bin/env" | env ++ args]
     end
   end
 
