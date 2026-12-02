@@ -617,17 +617,22 @@ defmodule Tightbeam.DB do
   handle followed by the prepared result; it runs in a second transaction after the first
   commit. This is the row-commit recognition seam: the callback cannot recursively enter the
   DB owner.
+
+  `after_commit` may instead name a follow-up kind, a module implementing
+  `Tightbeam.Recognition.Kind`. The commit then stores the kind's facts as data rather
+  than a callback, so any later build that knows the kind can replay it, and the caller
+  receives the prepared result.
   """
   def transaction_then(server \\ __MODULE__, prepare, after_commit)
 
   def transaction_then(server, prepare, after_commit)
-      when is_function(prepare, 1) and is_function(after_commit) do
+      when is_function(prepare, 1) and (is_function(after_commit) or is_atom(after_commit)) do
     transaction_then(server, prepare, after_commit, [])
   end
 
   @doc false
   def transaction_then(server, prepare, after_commit, opts)
-      when is_function(prepare, 1) and is_function(after_commit) do
+      when is_function(prepare, 1) and (is_function(after_commit) or is_atom(after_commit)) do
     startup? = match?(%Migration{}, server) or Process.get(@startup_wait_key)
     deadline = if startup?, do: nil, else: System.monotonic_time(:millisecond) + call_timeout()
 
@@ -1266,7 +1271,7 @@ defmodule Tightbeam.DB do
         _from,
         %{conn: conn} = state
       )
-      when is_function(after_commit) do
+      when is_function(after_commit) or is_atom(after_commit) do
     observed_transaction(prepare, state, fn callback ->
       Process.put(row_commit_key(conn), [])
 
