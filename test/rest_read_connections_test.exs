@@ -8,7 +8,18 @@ defmodule Tightbeam.RestReadConnectionsTest do
   import Plug.Conn
   import Plug.Test
 
-  alias Tightbeam.{DB, Devices, Ledger, Model, Org, Projection, StateResources}
+  alias Tightbeam.{
+    DB,
+    Devices,
+    HarnessProcess,
+    Ledger,
+    Model,
+    Org,
+    Projection,
+    StateResources,
+    WorkState
+  }
+
   alias Tightbeam.Wire.Router
 
   setup do
@@ -148,6 +159,39 @@ defmodule Tightbeam.RestReadConnectionsTest do
     {:ok, [[message_id]]} =
       DB.query(ctx.db, "SELECT id FROM messages WHERE sessionKey=?1 ORDER BY seq LIMIT 1", [key])
 
+    :ok = HarnessProcess.ensure_schema(ctx.db)
+    Devices.add_user(ctx.db, "page-reader", false)
+
+    for n <- 1..2 do
+      :ok =
+        execute!(
+          ctx.db,
+          """
+          INSERT INTO assignments (id, subject, holderKey, openedByUser, openedAt)
+          VALUES (?1, ?1, ?2, ?3, ?4)
+          """,
+          ["assignment-#{n}", key, ctx.device.user_id, n]
+        )
+
+      :ok =
+        execute!(
+          ctx.db,
+          """
+          INSERT INTO harness_processes
+            (launchId, adapterKey, harness, preset, host, helperPath, identityPath,
+             launchSequence, state, createdAt)
+          VALUES (?1, ?1, 'claude', 'default', 'fixture-node', 'helper', 'identity',
+                  ?2, 'launching', ?2)
+          """,
+          ["launch-#{n}", n]
+        )
+    end
+
+    assert %{cursor: work_cursor} = WorkState.emit(ctx.db, "assignment-2", nil)
+    work_path = "/api/work?limit=1"
+    users_path = "/api/users?limit=1&tail=false"
+    processes_path = "/api/harness-processes?limit=1&tail=false"
+
     paths = [
       "/api/sessions",
       "/api/sessions/#{key}/messages/#{message_id}",
@@ -165,7 +209,10 @@ defmodule Tightbeam.RestReadConnectionsTest do
       "/api/facts/1",
       "/api/critical-state/#{key}",
       "/api/devices/d1",
-      "/api/decision-requests/dr_missing"
+      "/api/decision-requests/dr_missing",
+      work_path,
+      users_path,
+      processes_path
     ]
 
     parent = self()
@@ -202,6 +249,31 @@ defmodule Tightbeam.RestReadConnectionsTest do
 
     assert responses["/api/sessions/#{key}/messages/#{message_id}"].status == 200
     assert responses["/api/sessions"].status == 200
+
+    for {path, items_key, expected, tuple, more_before?} <- [
+          {work_path, "work", %{"id" => "assignment-2"}, [2, "assignment-2"], true},
+          {users_path, "items", %{"userId" => ctx.device.user_id, "isAdmin" => true},
+           [ctx.device.user_id], false},
+          {processes_path, "items", %{"id" => "launch-1", "state" => "launching"},
+           [1, "launch-1"], false}
+        ] do
+      response = responses[path]
+      assert response.status == 200, response.resp_body
+      payload = JSON.decode!(response.resp_body)
+      assert [item] = payload[items_key]
+      assert Map.take(item, Map.keys(expected)) == expected
+      more_after? = not more_before?
+
+      assert %{
+               "hasMoreBefore" => ^more_before?,
+               "hasMoreAfter" => ^more_after?,
+               "newestCursor" => cursor
+             } = payload["page"]
+
+      assert %{"tuple" => ^tuple} = cursor |> Base.url_decode64!(padding: false) |> JSON.decode!()
+    end
+
+    assert JSON.decode!(responses[work_path].resp_body)["cursor"] == work_cursor
   end
 
   test "bulk sequence query uses one indexed seek per session without scanning history", ctx do

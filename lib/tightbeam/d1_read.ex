@@ -254,7 +254,7 @@ defmodule Tightbeam.D1Read do
     {filter_where, params} = in_filters(filters)
     where = join_where(base_where, filter_where)
 
-    case DB.transaction(db, fn txn ->
+    case DB.read_transaction(db, fn txn ->
            query = fn sql, query_params -> Txn.q(txn, sql, query_params) end
 
            page =
