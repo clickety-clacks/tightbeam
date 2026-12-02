@@ -258,6 +258,24 @@ defmodule Tightbeam.ReleaseCandidateWorkflowTest do
     refute linux_only_jobs =~ "name: release-candidate-stage-"
     assert workflow =~ "sh packaging/assemble.sh"
 
+    # The full Darwin test defaults to the hosted runner; the self-hosted tb-macos
+    # choice is validated against a manual run of main before any job routes to it.
+    assert workflow =~ "darwin_test_runner:"
+    assert workflow =~ "default: hosted"
+    assert workflow =~ "- self-hosted-tb-macos"
+    assert workflow =~ "unsupported darwin_test_runner"
+
+    assert workflow =~
+             ~s([ "$GITHUB_WORKFLOW_REF" = 'clickety-clacks/tightbeam/.github/workflows/release-candidate.yml@refs/heads/main' ])
+
+    assert workflow =~
+             ~s(needs.metadata.outputs.darwin_test_runner == 'self-hosted-tb-macos' && fromJSON('["self-hosted", "tb-macos"]'\))
+
+    assert workflow =~ "|| 'macos-latest' }}"
+
+    # The Linux-only and Darwin runner selectors cannot be combined.
+    assert workflow =~ "linux_only cannot be combined with darwin_test_runner="
+
     ci_workflow = File.read!(@ci_workflow)
     assert ci_workflow =~ ~s(branches: ["0.1.*"])
 

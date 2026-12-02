@@ -46,7 +46,11 @@ Do not build a release candidate until all three gates hold.
 1. Select the reviewed commit at the current `main` tip and record its full
    40-character SHA.
 2. Manually dispatch `.github/workflows/release-candidate.yml` on `main`, using
-   `candidate_branch=main` and that exact SHA.
+   `candidate_branch=main` and that exact SHA. The full macOS test runs on the
+   hosted `macos-latest` runner by default. Set `darwin_test_runner` to
+   `self-hosted-tb-macos` to run it on the self-hosted `tb-macos` runner
+   instead; the workflow accepts that choice only for a manual run of `main`
+   dispatched from this repository's `main`, and fails otherwise.
 3. The workflow checks that the dispatched SHA is the current `main` tip, runs
    the full Linux and macOS release test gates, builds both native packages,
    verifies the candidate evidence, and uploads the proof artifact
@@ -144,7 +148,8 @@ start the workflow. Then manually dispatch `.github/workflows/release-candidate.
 from that same branch with `candidate_branch` set to the branch, `candidate_sha`
 set to its exact head, and `linux_only` checked. The workflow refuses
 `linux_only` for any other repository, event, ref or SHA, and refuses the
-namespace without `linux_only`.
+namespace without `linux_only`. `linux_only` cannot be combined with a
+`darwin_test_runner` other than `hosted`.
 
 The run tests and packages Linux only, smoke-tests the exact Linux package on a
 fresh Ubuntu 24.04 runner, and checks that the bundled `crypto.so` requires no
