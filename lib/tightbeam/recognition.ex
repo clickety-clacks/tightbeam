@@ -115,7 +115,7 @@ defmodule Tightbeam.Recognition do
 
            :ok
          end) do
-      {:ok, :ok} -> upgrade_data_format(db)
+      {:ok, :ok} -> upgrade_data_format(db, in_memory?)
       {:error, error} -> raise error
     end
   end
@@ -123,10 +123,11 @@ defmodule Tightbeam.Recognition do
   # Row format 2 needs the version check relaxed. Relaxing a CHECK leaves every
   # stored row valid, so the stored definition is rewritten in place rather than
   # the table rebuilt; the waits table and its cascade are untouched. The only
-  # accepted predecessor is the exact format-1 text above. An in-memory owner
-  # creates the current definition with its connection. The rewrite and its
+  # accepted predecessor is the exact format-1 text above; only an in-memory
+  # owner, which creates the current definition with its connection, may be
+  # unmarked with the current definition. The rewrite and its
   # marker commit together or not at all.
-  defp upgrade_data_format(db) do
+  defp upgrade_data_format(db, in_memory?) do
     format_1 = String.trim_trailing(@ddl)
     current = String.trim_trailing(@data_ddl)
 
@@ -149,7 +150,7 @@ defmodule Tightbeam.Recognition do
                         txn,
                         "SELECT sql FROM sqlite_master WHERE type='table' AND name='pending_recognition'"
                       ) do
-                   [[^current]] ->
+                   [[^current]] when in_memory? ->
                      :ok
 
                    [[^format_1]] ->
@@ -239,8 +240,14 @@ defmodule Tightbeam.Recognition do
         unless JSON.decode!(payload)["facts"] == facts,
           do: raise(ArgumentError, "#{module.kind()} facts are not plain JSON data")
 
-        id = insert_in_txn(txn, 2, payload, opts)
-        %Pending{id: id, result: result, transitions: [], payload: payload}
+        {id, inserted?} = insert_in_txn(txn, 2, payload, opts)
+
+        # An explicit id that is already pending keeps its stored row, whatever
+        # its format or parking state; the worker owns it. Only a row this
+        # commit inserted is replayed inline.
+        if inserted?,
+          do: %Pending{id: id, result: result, transitions: [], payload: payload},
+          else: %Pending{id: id, result: result, transitions: []}
     end
   end
 
@@ -253,7 +260,7 @@ defmodule Tightbeam.Recognition do
          Keyword.get(opts, :retry_deliveries, false)}
       )
 
-    id = insert_in_txn(txn, 1, payload, opts)
+    {id, _inserted?} = insert_in_txn(txn, 1, payload, opts)
     %Pending{id: id, result: result, transitions: transitions}
   end
 
@@ -277,9 +284,14 @@ defmodule Tightbeam.Recognition do
       ]
     )
 
+    inserted? = Txn.changes(txn) == 1
     if Keyword.has_key?(opts, :id), do: nudge_in_txn(txn)
-    id
+    {id, inserted?}
   end
+
+  # A duplicate explicit id: the stored row is authoritative and untouched.
+  def inline(_db, %Pending{payload: nil} = pending, kind, _opts, _deadline) when is_atom(kind),
+    do: {:ok, pending.result}
 
   def inline(db, %Pending{payload: payload} = pending, kind, _opts, deadline)
       when is_atom(kind) and is_binary(payload) do
@@ -416,14 +428,18 @@ defmodule Tightbeam.Recognition do
     :settled
   end
 
+  # A parked row stays pending: tell the worker after commit so it arms its
+  # timer for the new due time instead of waiting for the slow sweep.
   defp settle_in_txn(txn, id, {:await_fact, kind, scope})
        when is_binary(kind) and is_binary(scope) do
     await_fact_in_txn(txn, id, kind, scope)
+    nudge_in_txn(txn)
     :settled
   end
 
   defp settle_in_txn(txn, id, {:defer_until, when_ms}) when is_integer(when_ms) do
     defer_in_txn(txn, id, when_ms)
+    nudge_in_txn(txn)
     :settled
   end
 

@@ -280,6 +280,36 @@ defmodule Tightbeam.RecognitionDataFormatTest do
       assert {:ok, [["boot"]]} = DB.query(second, "SELECT mark FROM recognized_marks")
       assert {:ok, []} = DB.query(second, "SELECT id FROM pending_recognition")
     end
+
+    test "an unmarked current definition on disk is refused and gains no marker" do
+      root = Path.join(System.tmp_dir!(), "recognition-data-unmarked-#{Tightbeam.Id.uuid4()}")
+      prepared = Tightbeam.GuardRuntimeFixture.prepare!(root, "schema_shape_runtime.exs")
+      path = Path.join(prepared.base, "state.db")
+      on_exit(fn -> File.rm_rf!(root) end)
+
+      boot = fn ->
+        DB.start_link(path: path, name: nil, guard_inputs: [], payload_root: prepared.payload)
+      end
+
+      {:ok, first} = boot.()
+      :ok = Tightbeam.Schema.ensure_all(first)
+
+      {:ok, _} =
+        DB.query(first, "DELETE FROM supervision_liveness_migrations WHERE migrationId=?1", [
+          @marker
+        ])
+
+      :ok = GenServer.stop(first)
+
+      {:ok, second} = boot.()
+      on_exit(fn -> if Process.alive?(second), do: GenServer.stop(second) end)
+
+      assert_raise Tightbeam.Schema.ShapeError,
+                   ~r/incompatible pending_recognition predecessor/,
+                   fn -> Tightbeam.Schema.ensure_all(second) end
+
+      assert marker_count(second) == 0
+    end
   end
 
   describe "writing" do
@@ -490,6 +520,69 @@ defmodule Tightbeam.RecognitionDataFormatTest do
       assert [["later-version", 0, 0, a], ["unknown-kind", 0, 0, b]] = rows
       assert a >= started + 60 * 60_000 and b >= started + 60 * 60_000
       assert {:ok, []} = DB.query(db, "SELECT mark FROM recognized_marks")
+    end
+
+    test "inline parking arms the worker for the new due time", %{db: db, retry: retry} do
+      at = System.system_time(:millisecond) + 60_000
+      {:ok, _} = DB.query(db, "UPDATE recognition_script SET outcome='defer',deferUntil=?1", [at])
+      assert %{due_at: nil} = :sys.get_state(retry)
+
+      assert {:ok, %{mark: "armed"}} =
+               DB.transaction_then(db, fn _ -> %{mark: "armed"} end, Script)
+
+      # No manual due time: the production worker scheduled itself from the
+      # committed parking result.
+      assert %{due_at: ^at, timer: timer} = :sys.get_state(retry)
+      assert is_reference(timer)
+    end
+
+    test "a duplicate explicit id leaves a parked data row and its wait untouched", %{db: db} do
+      {:ok, _} = DB.query(db, "UPDATE recognition_script SET outcome='await'")
+
+      assert {:ok, %{mark: "first"}} =
+               DB.transaction_then(db, fn _ -> %{mark: "first"} end, Script, id: "dup")
+
+      {:ok, [[payload, next_at]]} =
+        DB.query(db, "SELECT payload,nextAt FROM pending_recognition WHERE id='dup'")
+
+      {:ok, _} = DB.query(db, "UPDATE recognition_script SET outcome='ok'")
+
+      assert {:ok, %{mark: "second"}} =
+               DB.transaction_then(db, fn _ -> %{mark: "second"} end, Script, id: "dup")
+
+      assert {:ok, [["first"]]} = DB.query(db, "SELECT mark FROM recognized_marks")
+
+      assert {:ok, [[^payload, ^next_at, 2]]} =
+               DB.query(
+                 db,
+                 "SELECT payload,nextAt,version FROM pending_recognition WHERE id='dup'"
+               )
+
+      assert {:ok, [["dup", "test-fact", "first"]]} =
+               DB.query(db, "SELECT recognitionId,kind,scope FROM pending_recognition_waits")
+    end
+
+    test "a duplicate explicit id never replays over a pending closure row", %{db: db} do
+      proxy = start_supervised!({EffectRefusal, db})
+
+      capture_log(fn ->
+        assert {:ok, :closure} =
+                 DB.transaction_then(
+                   proxy,
+                   fn _ -> :closure end,
+                   fn txn, r ->
+                     Txn.q(txn, "INSERT INTO recognized_marks VALUES('closure')")
+                     r
+                   end,
+                   id: "dup-closure"
+                 )
+      end)
+
+      assert {:ok, %{mark: "data"}} =
+               DB.transaction_then(db, fn _ -> %{mark: "data"} end, Script, id: "dup-closure")
+
+      assert {:ok, []} = DB.query(db, "SELECT mark FROM recognized_marks")
+      assert {:ok, [[1]]} = DB.query(db, "SELECT version FROM pending_recognition")
     end
 
     test "format-1 rows beside data rows keep their closure behaviour", %{db: db, retry: retry} do
