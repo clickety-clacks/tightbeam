@@ -81,6 +81,15 @@ jobs:
           cargo build --locked --manifest-path cli/Cargo.toml
           cargo test --locked --manifest-path cli/Cargo.toml
 
+      - name: Satisfy canonical verify_mix prerequisites
+        working-directory: gateway
+        run: |
+          set -euo pipefail
+          git config --global user.name "CI Conformance"
+          git config --global user.email "conformance@example.invalid"
+          echo "$GITHUB_WORKSPACE/gateway/priv/harness_cli" >> "$GITHUB_PATH"
+          cargo build --release --locked --manifest-path cli/Cargo.toml
+
       - name: Build Gateway dependencies and capture synthetic REST, Firehose and registry rows
         id: gateway_capture
         continue-on-error: true
