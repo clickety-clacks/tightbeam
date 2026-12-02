@@ -921,6 +921,8 @@ defmodule Tightbeam.Gateway do
                   attachments: attachments,
                   submitter: submitter,
                   human_post: true,
+                  direct_device_post:
+                    call[:post_principal] == :paired_device and call[:direct_device_post] == true,
                   creator_session_key: call.session_key,
                   queue_when_busy: true,
                   conn_registry: config[:conn_registry] || Tightbeam.ConnRegistry,
@@ -3181,6 +3183,8 @@ defmodule Tightbeam.Gateway do
         turn_attrs
       end
 
+    turn_attrs = Map.put(turn_attrs, :direct_device_post, opts[:direct_device_post] == true)
+
     enqueued = Ledger.enqueue_in_txn(txn, turn_attrs)
 
     case enqueued do
@@ -3240,6 +3244,11 @@ defmodule Tightbeam.Gateway do
 
   defp unresponsive_reason_in_txn(txn, target) do
     case DB.Txn.q(txn, "SELECT harness,host FROM sessions WHERE sessionKey=?1", [target]) do
+      [["antigravity", _host]] ->
+        # Unregistered Antigravity has no adapter incident state. The turn
+        # admission boundary supplies the profile-specific refusal.
+        nil
+
       [[harness, host]] ->
         parked? =
           HarnessProcess.parked_in_txn?(txn, {Harness.parse!(harness).id(), "shared", host})
@@ -4891,7 +4900,7 @@ defmodule Tightbeam.Gateway do
       end
 
       outcome =
-        with :ok <- stage(:checkout, admit_turn_route(db, session)),
+        with :ok <- stage(:checkout, admit_turn_route(db, session, turn)),
              {:ok, adapter, generation} <-
                stage(:checkout, checkout_adapter(session, config)),
              {:ok,
@@ -4984,7 +4993,13 @@ defmodule Tightbeam.Gateway do
                    progress:
                      progress_fun(db, turn.session_key, session.owner_user_id, correlation),
                    session_key: turn.session_key,
-                   turn_seq: turn.seq
+                   turn_seq: turn.seq,
+                   served_identity_digest: fn ->
+                     case Org.get(db, turn.session_key) do
+                       %{harness: "antigravity", identity_guidance_digest: digest} -> digest
+                       _ -> nil
+                     end
+                   end
                  ),
                  active_session
                ) do
@@ -5813,7 +5828,22 @@ defmodule Tightbeam.Gateway do
 
   # Check when the lane claims the turn. An accepted or already queued turn
   # can outlive the credentials that made its placement usable.
-  defp admit_turn_route(db, session) do
+  defp admit_turn_route(_db, %{harness: "antigravity"} = session, turn) do
+    with :ok <- Tightbeam.Harness.Antigravity.admit_live(turn),
+         true <-
+           session.host == Placement.local_host_name() and
+             Tightbeam.Harness.Antigravity.configured?() do
+      :ok
+    else
+      {:error, {:antigravity_unavailable, profile}} ->
+        disabled_turn_route(session, "Antigravity #{profile} turns are unavailable.")
+
+      false ->
+        disabled_turn_route(session, "Antigravity requires a supported gateway-local runtime.")
+    end
+  end
+
+  defp admit_turn_route(db, session, _turn) do
     %{harness: harness, host: host} = session
 
     case TerminalCredentialFailure.get_open(db, host, harness) do
@@ -6058,6 +6088,9 @@ defmodule Tightbeam.Gateway do
                         loaded
 
                       {:error, {:codex_identity_projection_failed, _reason}} ->
+                        loaded
+
+                      {:error, _reason} when harness == :antigravity ->
                         loaded
 
                       {:error, lost} ->

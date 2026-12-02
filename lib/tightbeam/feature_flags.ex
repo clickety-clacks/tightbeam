@@ -28,4 +28,9 @@ defmodule Tightbeam.FeatureFlags do
   """
   @spec registry_routes?() :: boolean()
   def registry_routes?, do: Application.get_env(:tightbeam, :registry_routes, false) == true
+
+  @doc "Whether launching the interactive Antigravity CLI is opted in."
+  @spec antigravity_interactive?() :: boolean()
+  def antigravity_interactive?,
+    do: Application.get_env(:tightbeam, :antigravity_interactive, false) == true
 end

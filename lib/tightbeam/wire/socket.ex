@@ -63,6 +63,7 @@ defmodule Tightbeam.Wire.Socket do
           device_id: String.t() | nil,
           is_admin: boolean(),
           selected_session_key: String.t() | nil,
+          auth_principal: :paired_device | :operator | nil,
           phase: :unauthed | :replaying | :live,
           subscriptions: MapSet.t(String.t()) | nil,
           buffer: [tuple()],
@@ -76,6 +77,7 @@ defmodule Tightbeam.Wire.Socket do
             device_id: nil,
             is_admin: false,
             selected_session_key: nil,
+            auth_principal: nil,
             phase: :unauthed,
             subscriptions: nil,
             buffer: [],
@@ -302,6 +304,7 @@ defmodule Tightbeam.Wire.Socket do
           device_id: device_id,
           is_admin: user.is_admin,
           selected_session_key: session.session_key,
+          auth_principal: :operator,
           subscriptions: subscriptions,
           phase: :live
       }
@@ -453,6 +456,7 @@ defmodule Tightbeam.Wire.Socket do
     state = %{
       state
       | conn_ref: conn_ref,
+        auth_principal: :paired_device,
         user_id: device.user_id,
         device_id: device.device_id,
         is_admin: device.is_admin,
@@ -507,6 +511,8 @@ defmodule Tightbeam.Wire.Socket do
       true ->
         call = %{
           verb: "post",
+          post_principal: state.auth_principal,
+          direct_device_post: session.owner_user_id == state.user_id,
           origin: "user:#{state.user_id}",
           session_key: session_key,
           params: %{
