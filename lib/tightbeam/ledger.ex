@@ -17,7 +17,7 @@ defmodule Tightbeam.Ledger do
   - No automatic retries: `failed_unknown` is terminal; nothing here re-sends.
   """
 
-  alias Tightbeam.{DB, HarnessHealth, Org, QueuedMessageSuppression}
+  alias Tightbeam.{DB, FeatureFlags, HarnessHealth, Org, QueuedMessageSuppression}
   alias Tightbeam.TurnLifecycle
   alias Tightbeam.DB.Txn
   alias Tightbeam.Firehose.Publisher
@@ -220,8 +220,8 @@ defmodule Tightbeam.Ledger do
 
       [[seq]] = Txn.q(txn, "SELECT last_insert_rowid()")
 
-      if attrs[:direct_device_post] == true and is_nil(attrs[:wake_id]) and
-           trigger_source == "human" do
+      if FeatureFlags.antigravity_interactive?() and attrs[:direct_device_post] == true and
+           is_nil(attrs[:wake_id]) and trigger_source == "human" do
         Tightbeam.EventLog.lifecycle_in_txn(
           txn,
           "turn_direct_device_post",
@@ -842,7 +842,8 @@ defmodule Tightbeam.Ledger do
                        prompt: prompt,
                        wake_id: wake_id,
                        direct_device_post:
-                         is_nil(retry_target) and elem(selected_mind, 3) == "antigravity" and
+                         FeatureFlags.antigravity_interactive?() and is_nil(retry_target) and
+                           elem(selected_mind, 3) == "antigravity" and
                            Txn.q(
                              txn,
                              "SELECT 1 FROM lifecycle_events WHERE kind='turn_direct_device_post' AND subject=?1 LIMIT 1",

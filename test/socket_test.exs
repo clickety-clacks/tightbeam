@@ -107,6 +107,16 @@ defmodule Tightbeam.Wire.SocketTest do
   end
 
   test "Antigravity turn provenance follows the current owner post, not session history", ctx do
+    previous = Application.fetch_env(:tightbeam, :antigravity_interactive)
+    Application.put_env(:tightbeam, :antigravity_interactive, false)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, :antigravity_interactive, value)
+        :error -> Application.delete_env(:tightbeam, :antigravity_interactive)
+      end
+    end)
+
     lane = :antigravity_fixture_lane
     start_supervised!({LaneDoorbell, {self(), lane}})
 
@@ -136,10 +146,37 @@ defmodule Tightbeam.Wire.SocketTest do
 
     post = %{"type" => "message", "id" => "c_direct", "sessionKey" => session, "content" => "hi"}
 
+    {:push, {:text, disabled_ack}, live} =
+      Socket.handle_in({JSON.encode!(%{post | "id" => "c_flag_off"}), opcode: :text}, live)
+
+    assert JSON.decode!(disabled_ack) == %{"type" => "ack", "id" => "c_flag_off"}
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM lifecycle_events WHERE kind='turn_direct_device_post'"
+             )
+
+    {:ok, disabled_turn} = Tightbeam.Ledger.claim_next(ctx.db, session, "fixture")
+    refute disabled_turn.direct_device_post
+
+    assert :ok =
+             Tightbeam.Ledger.finish(ctx.db, disabled_turn.seq, "delivered", nil,
+               owner_lease: disabled_turn.owner_lease
+             )
+
+    Application.put_env(:tightbeam, :antigravity_interactive, true)
+
     assert {:push, {:text, ack}, live} =
              Socket.handle_in({JSON.encode!(post), opcode: :text}, live)
 
     assert JSON.decode!(ack) == %{"type" => "ack", "id" => "c_direct"}
+
+    assert {:ok, [[1]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM lifecycle_events WHERE kind='turn_direct_device_post'"
+             )
 
     # This isolated fixture represents a future configured row. The production
     # registry and database constraint continue to exclude Antigravity.

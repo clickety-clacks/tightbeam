@@ -3728,18 +3728,24 @@ defmodule Tightbeam.Wakes do
                  is_binary(elem(marker, 1)) and elem(marker, 1) == cycle_release_correlation) do
     if health_redelivery_assignment_open_in_txn?(txn, assignment_id) and
          Ledger.enqueueable_in_txn?(txn, session_key) do
-      case Ledger.enqueue_in_txn(txn, %{
-             session_key: session_key,
-             message_id: message_id,
-             origin: origin,
-             trigger_source: "process",
-             prompt: prompt,
-             role_ref: role_ref,
-             role_fallback: role_fallback == 1,
-             assignment_id: assignment_id,
-             job_ref: job_ref,
-             request_ref: request_ref
-           }) do
+      attrs = %{
+        session_key: session_key,
+        message_id: message_id,
+        origin: origin,
+        prompt: prompt,
+        role_ref: role_ref,
+        role_fallback: role_fallback == 1,
+        assignment_id: assignment_id,
+        job_ref: job_ref,
+        request_ref: request_ref
+      }
+
+      attrs =
+        if Tightbeam.FeatureFlags.antigravity_interactive?(),
+          do: Map.put(attrs, :trigger_source, "process"),
+          else: attrs
+
+      case Ledger.enqueue_in_txn(txn, attrs) do
         {:ok, redelivery_turn_seq} ->
           mark_health_redelivery_enqueued_in_txn(
             txn,
