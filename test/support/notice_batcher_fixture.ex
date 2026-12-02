@@ -84,7 +84,7 @@ defmodule Tightbeam.NoticeBatcherFixture do
     priority = ordinary(db, "algedonic", "priority before readiness")
     canceled = eligible(db, prompt: "withdraw before readiness")
     scheduler = start_scheduler(db, fn wake -> deliver(db, wake) end)
-    assert :ok = Wakes.fire_due(scheduler)
+    assert :ok = fire_due!(scheduler)
     assert count(db, "notice_batches") == 0
 
     for source <- sources do
@@ -94,7 +94,7 @@ defmodule Tightbeam.NoticeBatcherFixture do
 
     withdraw!(db, canceled)
     finish_running_turn(db, running, System.system_time(:millisecond))
-    assert :ok = Wakes.fire_due(scheduler)
+    assert :ok = fire_due!(scheduler)
 
     assert {:ok, [[carrier]]} =
              DB.query(db, "SELECT deliveryWakeId FROM notice_batches WHERE sessionKey=?1", [
@@ -144,7 +144,7 @@ defmodule Tightbeam.NoticeBatcherFixture do
 
     # Admission is durable and exactly once, not a downstream/provider success claim.
     frozen = delivery_snapshot(db)
-    assert :ok = Wakes.fire_due(scheduler)
+    assert :ok = fire_due!(scheduler)
     assert delivery_snapshot(db) == frozen
     :ok = GenServer.stop(scheduler)
 
@@ -260,7 +260,7 @@ defmodule Tightbeam.NoticeBatcherFixture do
 
     {:ok, _} = DB.query(db, "UPDATE wakes SET dueAt=0 WHERE wakeId=?1", [carrier_id])
     scheduler = start_scheduler(db, fn wake -> deliver(db, wake) end)
-    assert :ok = Wakes.fire_due(scheduler)
+    assert :ok = fire_due!(scheduler)
     assert count(db, "turns", "wakeId=?1", [carrier_id]) == 1
   end
 
@@ -280,7 +280,7 @@ defmodule Tightbeam.NoticeBatcherFixture do
     assert NoticeBatcher.source_refs(db, user.wake_id) == []
     assert count(db, "notice_batches") == 0
     scheduler = start_scheduler(db, fn wake -> deliver(db, wake) end)
-    assert :ok = Wakes.fire_due(scheduler)
+    assert :ok = fire_due!(scheduler)
     assert Wakes.get(db, user.wake_id).state == "fired"
 
     assert [%{batch_id: user_batch_id, member_state: "included", batch_state: "delivered"}] =
@@ -971,7 +971,7 @@ defmodule Tightbeam.NoticeBatcherFixture do
     refute Wakes.get(db, owner_carrier).prompt =~ other
     other_carrier = NoticeBatcher.batch(db, other_batch).delivery_wake_id
     assert_actual_carrier!(db, other_carrier, [other])
-    assert :ok = Wakes.fire_due(scheduler)
+    assert :ok = fire_due!(scheduler)
     assert count(db, "turns", "wakeId IN (SELECT deliveryWakeId FROM notice_batches)") == 2
   end
 
@@ -1459,7 +1459,7 @@ defmodule Tightbeam.NoticeBatcherFixture do
 
     {:ok, _} = DB.query(db, "UPDATE wakes SET dueAt=0 WHERE wakeId=?1", [carrier_id])
     scheduler = start_scheduler(db, fn wake -> deliver(db, wake) end)
-    assert :ok = Wakes.fire_due(scheduler)
+    assert :ok = fire_due!(scheduler)
 
     assert Wakes.get(db, malformed.wake_id).state == "fired"
     assert Wakes.get(db, healthy.wake_id).state == "fired"
@@ -2074,6 +2074,13 @@ defmodule Tightbeam.NoticeBatcherFixture do
     assert count(db, "turns", "wakeId=?1", [carrier]) == 0
     {batch, carrier}
   end
+
+  # One synchronous pass may admit megabytes of notice text through the owed
+  # (unbounded) database path; under CI load that legitimately outlasts the 5s
+  # GenServer.call default. Wait for the pass itself, bounded below the
+  # parent test's 60s ExUnit timeout so a real hang still fails with this call.
+  @fire_due_timeout_ms 50_000
+  defp fire_due!(scheduler), do: Wakes.fire_due(scheduler, @fire_due_timeout_ms)
 
   defp start_scheduler(db, deliver) do
     name = :"notice_scheduler_#{System.unique_integer([:positive])}"

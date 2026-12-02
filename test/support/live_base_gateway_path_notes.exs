@@ -195,8 +195,19 @@ defmodule GuardPathNotes do
         a = Path.join(dir, "a.md")
         File.write!(a, "a")
         b = Path.join(dir, "b.md")
-        assign_and_wake!(handlers, "first notice about #{a}")
-        assign_and_wake!(handlers, "second notice about #{b}")
+
+        # Each wake commit nudges the scheduler by itself; a pass that ran
+        # between the two would admit the first notice alone. Both immediate
+        # wakes must be registered before the scheduler can batch them.
+        :ok = :sys.suspend(scheduler)
+
+        try do
+          assign_and_wake!(handlers, "first notice about #{a}")
+          assign_and_wake!(handlers, "second notice about #{b}")
+        after
+          :ok = :sys.resume(scheduler)
+        end
+
         :ok = Wakes.fire_due(scheduler)
         batch = queued_turn!(db)
 
