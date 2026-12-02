@@ -746,6 +746,7 @@ mod tests {
             title: None,
             delivery_owner: "PRIVATE_OWNER".into(),
             brief: "PRIVATE_BRIEF".into(),
+            assignment_id: Some("PRIVATE_ASSIGNMENT".into()),
         };
         let context = CommandContext::for_command(&command).unwrap();
         assert_eq!(
@@ -764,6 +765,7 @@ mod tests {
         assert!(!debug.contains("PRIVATE_ITEM"));
         assert!(!debug.contains("PRIVATE_OWNER"));
         assert!(!debug.contains("PRIVATE_BRIEF"));
+        assert!(!debug.contains("PRIVATE_ASSIGNMENT"));
     }
 
     #[test]
