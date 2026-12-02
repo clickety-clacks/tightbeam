@@ -1181,7 +1181,7 @@ defmodule Tightbeam.OrgTest do
 
   test "schema constraints reject invalid enums and duplicate handles", %{db: db} do
     assert_raise Tightbeam.DB.Error, ~r/CHECK constraint/, fn ->
-      Org.create(db, base(%{session_key: "bad", harness: "other"}))
+      Org.create(db, base(%{session_key: "bad", harness: " "}))
     end
 
     Org.create(db, base(%{session_key: "one", display_name: "First handle", handle: "agent"}))

@@ -482,12 +482,6 @@ defmodule Tightbeam.Schema do
   @terminal_decision_liveness_shape "terminal-operator-decision-parity-liveness-v1-019"
   @operator_decision_shape "operator-decision-requests-v1"
   @model_identity_shape "model-identity-v1"
-  @pi_provider_values "'anthropic','openai','opencode_go','local_openai'" <>
-                        if(Application.compile_env(:tightbeam, :fixture_harness, false),
-                          do: ",'fixture_provider'",
-                          else: ""
-                        )
-
   @sessions_indexes_ddl """
   CREATE INDEX sessions_owner ON sessions (ownerUserId, state);
   CREATE UNIQUE INDEX sessions_cli_token ON sessions(cliToken);
@@ -500,17 +494,6 @@ defmodule Tightbeam.Schema do
                             "thinkingLevel,modelContext,host,clearedThroughSeq,state,createdAt,updatedAt," <>
                             "mechanicalStatus"
   @cursor_marker_columns "id,kind,principal,subagentRef,sourceEventRef,harness,at,assignmentId"
-  @cursor_provider_values "'anthropic','openai','cursor','opencode_go','local_openai'" <>
-                            if(
-                              Application.compile_env(
-                                :tightbeam,
-                                :fixture_harness,
-                                false
-                              ),
-                              do: ",'fixture_provider'",
-                              else: ""
-                            )
-
   # Exact target for the one stamped predecessor. Legacy wakes acquire no
   # classification or batching state: every old row copies with NULL class
   # provenance and false digest/summon flags.
@@ -2171,6 +2154,7 @@ defmodule Tightbeam.Schema do
     :ok = upgrade_holder_role_v1(db)
     :ok = Tightbeam.Projection.ensure_submitter_column(db)
     :ok = Tightbeam.Org.ensure_running_model_columns(db)
+    :ok = Tightbeam.Schema.RouteIdentifiers.upgrade(db)
     :ok = Tightbeam.RecordEvents.ensure_schema(db)
     :ok = Tightbeam.HolderProd.ensure_schema(db)
     # This table rebuild follows all predecessor migrations so a refusal above
@@ -8822,8 +8806,6 @@ defmodule Tightbeam.Schema do
   end
 
   defp pi_sessions_ddl do
-    harnesses = Enum.map_join(Tightbeam.Harness.all(), ",", &"'#{&1.wire_name()}'")
-
     """
     CREATE TABLE sessions_new (
       sessionKey    TEXT PRIMARY KEY,
@@ -8843,8 +8825,8 @@ defmodule Tightbeam.Schema do
       identityRenderContract TEXT,
       identityGuidanceDigest TEXT,
       cliToken      TEXT,
-      harness       TEXT NOT NULL CHECK (harness IN (#{harnesses})),
-      provider      TEXT NOT NULL CHECK (provider IN (#{@pi_provider_values})),
+      harness       TEXT NOT NULL CHECK (typeof(harness) = 'text' AND trim(harness, char(9,10,11,12,13,32)) <> ''),
+      provider      TEXT NOT NULL CHECK (typeof(provider) = 'text' AND trim(provider, char(9,10,11,12,13,32)) <> ''),
       model         TEXT NOT NULL,
       thinkingLevel TEXT,
       modelContext  TEXT,
@@ -9668,8 +9650,6 @@ defmodule Tightbeam.Schema do
     previous_fk_violations =
       Tightbeam.Schema.migration_foreign_keys_in_txn(txn, ~w(sessions))
 
-    harnesses = Enum.map_join(Tightbeam.Harness.known(), ",", &"'#{&1.wire_name()}'")
-
     session_ddl = """
     CREATE TABLE sessions_cursor_provider_v1_020 (
       sessionKey TEXT PRIMARY KEY, displayName TEXT NOT NULL,
@@ -9679,8 +9659,8 @@ defmodule Tightbeam.Schema do
       spawnedBy TEXT, handle TEXT UNIQUE, archetype TEXT NOT NULL, overrides TEXT,
       identityName TEXT, identityRevision TEXT, identityRenderContract TEXT,
       identityGuidanceDigest TEXT, cliToken TEXT,
-      harness TEXT NOT NULL CHECK (harness IN (#{harnesses})),
-      provider TEXT NOT NULL CHECK (provider IN (#{@cursor_provider_values})),
+      harness TEXT NOT NULL CHECK (typeof(harness) = 'text' AND trim(harness, char(9,10,11,12,13,32)) <> ''),
+      provider TEXT NOT NULL CHECK (typeof(provider) = 'text' AND trim(provider, char(9,10,11,12,13,32)) <> ''),
       model TEXT NOT NULL, thinkingLevel TEXT, modelContext TEXT,
       host TEXT NOT NULL DEFAULT 'local', clearedThroughSeq INTEGER NOT NULL DEFAULT 0,
       state TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active','retired')),
@@ -9696,7 +9676,7 @@ defmodule Tightbeam.Schema do
       kind TEXT NOT NULL CHECK (kind IN ('subagent_start','subagent_stop')),
       principal TEXT NOT NULL REFERENCES sessions(sessionKey),
       subagentRef TEXT NOT NULL, sourceEventRef TEXT NOT NULL,
-      harness TEXT NOT NULL CHECK (harness IN (#{harnesses})),
+      harness TEXT NOT NULL CHECK (typeof(harness) = 'text' AND trim(harness, char(9,10,11,12,13,32)) <> ''),
       at INTEGER NOT NULL, assignmentId TEXT, UNIQUE (kind, sourceEventRef)
     )
     """
