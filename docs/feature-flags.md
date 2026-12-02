@@ -18,7 +18,7 @@ a successful soak or explicit release approval from the product owner.
 | HolderProd shipped default of `off` | HolderProd delivery owner | Testable in the first build containing #1021. Run `tightbeam config set holder-prod-mode sending` on the running gateway. The v0.1.17+5741 production scheduler is hard-coded off. | After successful opt-in soak or explicit release approval, remove the temporary shipped default of off. Keep the permanent operator controls. |
 | `TIGHTBEAM_HARKLIGHT_ITEM_ID_CAPTURE` | Harklight gateway integration and Server release owners | Testable on v0.1.17+5741 with gateway environment `TIGHTBEAM_HARKLIGHT_ITEM_ID_CAPTURE=true` while the Server still exposes the migration field. Run capture with matching off. | Supported installs complete capture, and the transition passes soak or receives explicit release approval. Coordinate removal with retirement of the Server field. |
 | `TIGHTBEAM_HARKLIGHT_ITEM_ID_MATCHING` | Harklight gateway integration owner | Testable on v0.1.17+5741 with gateway environment `TIGHTBEAM_HARKLIGHT_ITEM_ID_MATCHING=true` after capture reports zero remaining. Turn capture off before matching. | Opaque-ID-only routing passes soak after supported installs complete capture, or explicit release approval. |
-| `TIGHTBEAM_WORK_ITEM_WAITS_ENABLED` | Runtime delivery owner | No candidate yet. Isolated build of #911 only. | Item waits pass opt-in soak or receive explicit release approval. |
+| `TIGHTBEAM_WORK_ITEM_WAITS_ENABLED` | Runtime | Default off. Testable in an isolated build containing #911 with `TIGHTBEAM_WORK_ITEM_WAITS_ENABLED=true` at gateway startup. No installed candidate yet. | Item waits pass opt-in soak or receive explicit release approval. |
 | `TIGHTBEAM_WAIT_LINKS_ENABLED` | Runtime delivery owner | No candidate yet. Isolated build of #920 only. | Wait-chain behavior passes opt-in soak or receives explicit release approval. |
 
 ## Internal rollout and safety switches
@@ -40,3 +40,8 @@ a successful soak or explicit release approval from the product owner.
 | Automatic account switching on/off | Planned operator control for account selection after exhaustion. The account delivery work owns the setting name. |
 | `TIGHTBEAM_COORDINATOR_HOLD_DECISIONS` | Controls the coordinator hold decision worker. Defaults to on and accepts explicit `false`. |
 | `TIGHTBEAM_PEOPLE_MESSAGE_RELAY_SESSION` | Authorizes one authenticated session to relay people-message operations. Unset until configured. |
+
+The item-wait table is additive upgrade schema and is created even while its flag
+is off. Disabled commands refuse without writing rows; reads omit the wait field
+and reminder logic does not consult item waits. Enabling the flag requires an
+operator configuration change.
