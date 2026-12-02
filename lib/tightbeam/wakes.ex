@@ -6871,14 +6871,15 @@ defmodule Tightbeam.Wakes do
   @doc """
   Claim + deliver every due pending wake NOW (synchronous). The wake verb
   calls this after scheduling an immediate DM so delivery never waits a tick.
+  `timeout` bounds the caller's wait for that pass (GenServer.call default).
   """
-  @spec fire_due(GenServer.server()) :: :ok
-  def fire_due(server \\ Tightbeam.WakeScheduler) do
+  @spec fire_due(GenServer.server(), timeout()) :: :ok
+  def fire_due(server \\ Tightbeam.WakeScheduler, timeout \\ 5_000) do
     if GenServer.whereis(server) == self() do
       GenServer.cast(self(), :wake_ready)
       :ok
     else
-      GenServer.call(server, :fire_due)
+      GenServer.call(server, :fire_due, timeout)
     end
   end
 

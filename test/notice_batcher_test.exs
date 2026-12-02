@@ -1,6 +1,8 @@
 defmodule Tightbeam.NoticeBatcherTest do
   use Tightbeam.TestCase, async: false
   @moduletag tmp_dir: true
+  # Each case runs in a self-bounded subprocess; see NoticeBatcherFixture.
+  @moduletag timeout: Tightbeam.NoticeBatcherFixture.test_timeout_ms()
 
   test "acceptance 1: routine envelope preserves two sources and commits one recipient turn", %{
     tmp_dir: tmp

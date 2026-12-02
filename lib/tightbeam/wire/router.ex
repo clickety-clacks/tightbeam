@@ -999,6 +999,40 @@ defmodule Tightbeam.Wire.Router do
     d1_collection(conn, Map.fetch!(@d1_resources, :work_items))
   end
 
+  get "/api/work-item-indicators" do
+    if work_item_indicators_enabled?(conn),
+      do: work_item_indicators(conn),
+      else: error(conn, 404, "not_found")
+  end
+
+  # Default-off feature flag; see docs/feature-flags.md.
+  defp work_item_indicators_enabled?(conn) do
+    Map.get(
+      deps(conn),
+      :work_item_indicators_enabled,
+      Application.get_env(:tightbeam, :work_item_indicators_enabled, false)
+    )
+  end
+
+  defp work_item_indicators(conn) do
+    with {:ok, auth} <- state_bearer_auth(conn),
+         {:ok, query} <- d1_query(conn.query_string),
+         {:ok, principal} <- state_principal(auth, query, conn),
+         {:ok, request} <- Tightbeam.WorkItemIndicators.request(query) do
+      page =
+        Tightbeam.WorkItemIndicators.read(
+          db(conn),
+          request,
+          core_detail_trace_principal(conn, principal)
+        )
+
+      d1_send(conn, 200, JSON.encode!(page))
+    else
+      {:error, status, code, message} ->
+        d1_error(conn, "work item indicators", status, code, message)
+    end
+  end
+
   get "/api/work-items/:id/trace" do
     d2c_work_item_trace(conn, id)
   end
