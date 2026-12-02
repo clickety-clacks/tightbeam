@@ -71,10 +71,11 @@ defmodule Tightbeam.Harness.Route do
 
   defp catalog_entry(_host, _harness, _model), do: {nil, :unavailable}
 
-  defp fallback_provider(_module, [provider], _retained), do: provider
+  # In a catalog gap a retained provider is the claim to validate.
+  defp fallback_provider(_module, _providers, retained) when not is_nil(retained), do: retained
 
-  defp fallback_provider(module, _providers, retained),
-    do: retained || module.credential_provider()
+  defp fallback_provider(_module, [provider], nil), do: provider
+  defp fallback_provider(module, _providers, nil), do: module.credential_provider()
 
   defp invalid_provider(harness) do
     {:error,
