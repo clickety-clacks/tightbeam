@@ -199,29 +199,20 @@ defmodule Tightbeam.ArtifactDurabilityMigrationTest do
     assert rows(db, "SELECT * FROM artifact_version_floors ORDER BY artifactId") == floors_before
   end
 
-  test "AD6 a row Tightbeam never captured never blocks its session's retirement", %{db: db} do
+  test "AD6 the schema allows uncaptured rows to be released", %{db: db} do
     assert :ok = Schema.ensure_all(db)
     seed_artifact(db, "art_external_1", "in-workspace")
     seed_artifact(db, "art_unread_1", "in-workspace")
 
-    # Two shapes of uncaptured row. Retirement must be able to release both.
-    #
-    # The external shape: `Artifacts.archive_session/4` releases an artifact whose
-    # bytes lie outside the workspace straight from `in-workspace`, home NULL,
-    # never touching the workspace.
+    # The legacy external shape had no archive home or stored content.
     assert {:ok, _} =
              DB.query(
                db,
                "UPDATE artifacts SET state='released' WHERE artifactId='art_external_1'"
              )
 
-    # The archived-but-uncaptured shape, which is the hazard §6 names outright.
-    # `custody_bytes/3` declines custody on a directory origin, an unreadable one,
-    # or bytes that contradict a digest declared at filing, and returns nil. The
-    # workspace still moves and `home` is still set, so an `archived` row exists
-    # that Tightbeam holds no bytes for. Custody is keyed on the stored content
-    # row and NOT on `archived`: a predicate reading `OLD.state = 'archived'`
-    # would abort this release forever and strand the session that owns it.
+    # Cleanup can archive a path even when the artifact has no stored content.
+    # Releasing that row must not create a content claim.
     assert {:ok, _} =
              DB.query(
                db,

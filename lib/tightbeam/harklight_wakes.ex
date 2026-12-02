@@ -1446,7 +1446,6 @@ defmodule Tightbeam.HarklightWakes do
          Keyword.get(opts, :listener, fn manager, handle, _vendor_id ->
            run_listener(manager, handle, state_delays)
          end),
-       send_runner: Keyword.get(opts, :send_runner),
        workers: %{},
        ports: %{},
        refs: %{},
@@ -1517,11 +1516,6 @@ defmodule Tightbeam.HarklightWakes do
           mode = if hold && recorded == 1, do: :fenced, else: :startup
           start_worker(acc, handle, mode)
         end)
-
-      Task.start(fn ->
-        Tightbeam.HarklightSend.recover_pending(state.db, runner: state.send_runner)
-        HarklightLifecycle.process_terminals(state.db, runner: state.send_runner)
-      end)
 
       {:noreply, state}
     else
