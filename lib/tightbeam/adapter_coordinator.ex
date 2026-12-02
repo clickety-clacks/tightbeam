@@ -1714,19 +1714,21 @@ defmodule Tightbeam.AdapterCoordinator do
   end
 
   defp run_generation_fence(entry, lane_pid, gateway_pid, callback) do
-    {:ok, fence} =
-      __MODULE__.GenerationFence.start([lane_pid, gateway_pid, entry.pid], self())
-
     owner = self()
+    owners = [lane_pid, gateway_pid, entry.pid]
+    {:ok, fence} = __MODULE__.GenerationFence.start(owners, owner)
+
+    # The DB writer must be able to check the fence even before its monitor
+    # has handled an owner's DOWN message.
+    watched = [fence, owner | owners]
+    valid? = fn -> __MODULE__.GenerationFence.valid?(watched) end
     work_id = make_ref()
 
     {worker, monitor} =
       spawn_monitor(fn ->
         result =
           try do
-            callback.(entry.pid, entry.generation, fn ->
-              __MODULE__.GenerationFence.valid?(fence)
-            end)
+            callback.(entry.pid, entry.generation, valid?)
           rescue
             error -> {:error, {:callback_exception, error, __STACKTRACE__}}
           catch
@@ -1739,7 +1741,7 @@ defmodule Tightbeam.AdapterCoordinator do
     try do
       receive do
         {:generation_fence_result, ^work_id, callback_result} ->
-          if __MODULE__.GenerationFence.valid?(fence),
+          if valid?.(),
             do: {:ok, callback_result},
             else: {:error, :owner_lost}
 
@@ -1765,7 +1767,7 @@ defmodule Tightbeam.AdapterCoordinator do
     use GenServer
 
     def start(owners, observer), do: GenServer.start(__MODULE__, {owners, observer})
-    def valid?(fence), do: GenServer.call(fence, :valid)
+    def valid?(watched), do: Enum.all?(watched, &Process.alive?/1)
     def stop(fence), do: GenServer.stop(fence, :normal)
 
     @impl true
@@ -1779,15 +1781,6 @@ defmodule Tightbeam.AdapterCoordinator do
          observer: observer,
          observer_monitor: Process.monitor(observer)
        }}
-    end
-
-    @impl true
-    def handle_call(:valid, _from, state) do
-      valid =
-        state.valid and Process.alive?(state.observer) and
-          Enum.all?(Map.values(state.monitors), &Process.alive?/1)
-
-      {:reply, valid, %{state | valid: valid}}
     end
 
     @impl true
