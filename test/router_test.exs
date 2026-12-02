@@ -1061,6 +1061,36 @@ defmodule Tightbeam.Wire.RouterTest do
              JSON.decode!(response.resp_body)
   end
 
+  # Declared once: a verb added to the allow-list after the wire command description
+  # existed must be described there, and strict. The frozen list of earlier verbs only
+  # shrinks: delete a verb from it when the verb is removed.
+  test "every verb added after the description existed is described and strict" do
+    attributes = Router.__info__(:attributes)
+
+    allowed =
+      (persisted_list(attributes, :agent_verbs) ++ persisted_list(attributes, :read_marker_verbs))
+      |> Enum.uniq()
+
+    legacy =
+      Path.expand("fixtures/wire_verbs_before_description.json", __DIR__)
+      |> File.read!()
+      |> JSON.decode!()
+
+    assert legacy == legacy |> Enum.uniq() |> Enum.sort(), "keep the earlier-verb list sorted"
+
+    assert legacy -- allowed == [],
+           "remove verbs that no longer exist from the earlier-verb list: #{inspect(legacy -- allowed)}"
+
+    commands = CommandContract.commands()
+    added = Enum.sort(allowed -- legacy)
+
+    assert Enum.reject(added, &Map.has_key?(commands, &1)) == [],
+           "describe these verbs in priv/wire_commands.json"
+
+    assert Enum.reject(added, &commands[&1].strict) == [],
+           ~s(new verbs are strict from birth: set "strict": true for these)
+  end
+
   test "each described wire command matches the router, handler table and CLI fixture", ctx do
     attributes = Router.__info__(:attributes)
     agent_verbs = persisted_list(attributes, :agent_verbs)
