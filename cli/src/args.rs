@@ -5557,7 +5557,7 @@ mod tests {
             assert!(
                 matches!(parse(strings(&["harklight-send", "--session", "new", "--sender-id", "s",
                 "--title", "t", "--progress", percent, "--progress-stage", "custom"])),
-                Ok(Command::HarklightSend { message_type, .. }) if message_type == "fyi")
+                Ok(Command::HarklightSend { message_type, .. }) if message_type == "progress")
             );
         }
         for percent in ["101", "-1", "1.5", ""] {
