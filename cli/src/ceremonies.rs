@@ -19,7 +19,7 @@ use crate::child_process::{
     supervise,
 };
 use crate::dispatch::{self, Endpoint, RequestSpec};
-use crate::harnesses::HarnessCatalog;
+use crate::harnesses::{self, HarnessCatalog, Onboarding};
 use crate::onboard_emit::{self, Deliverable, Notified};
 use crate::preflight;
 
@@ -178,7 +178,7 @@ where
             .filter(|name| !name.is_empty()),
         provisioned,
     )?;
-    if provider == "cursor" {
+    if harnesses::onboarding(provider) == Some(Onboarding::CursorApiKey) {
         let cursor_machine = machine.clone().unwrap_or_else(this_host);
         cursor_prerequisite(&cursor_machine)?;
     }
@@ -213,7 +213,10 @@ where
     S: Fn(&Endpoint, &RequestSpec, Option<Instant>) -> Result<Option<serde_json::Value>, String>,
     H: Fn(&Endpoint, Instant) -> Result<Option<HarnessCatalog>, String>,
 {
-    let kind = if provider == "local-openai" || api_key || daemon_credential {
+    let implementation = harnesses::onboarding(provider)
+        .ok_or_else(|| format!("no supported onboarding ceremony for {provider}"))?;
+    let named_endpoint = implementation == Onboarding::NamedOpenAiEndpoint;
+    let kind = if named_endpoint || api_key || daemon_credential {
         "apiKey"
     } else {
         "subscription"
@@ -331,7 +334,7 @@ where
         }
     };
 
-    let staged: Result<(), StageFailure> = if provider == "local-openai" {
+    let staged: Result<(), StageFailure> = if named_endpoint {
         run_local_openai_onboarding(
             staging,
             provider_name
@@ -909,11 +912,11 @@ fn run_provider_onboarding(
     machine: Option<&str>,
     ceremony: &Ceremony<'_>,
 ) -> Result<(), StageFailure> {
-    match provider {
-        "openai" => run_openai_onboarding(staging, ceremony),
-        "anthropic" => run_anthropic_onboarding(staging, machine, ceremony),
+    match harnesses::onboarding(provider) {
+        Some(Onboarding::OpenAiLogin) => run_openai_onboarding(staging, ceremony),
+        Some(Onboarding::AnthropicOAuth) => run_anthropic_onboarding(staging, machine, ceremony),
         #[cfg(test)]
-        "fixture-provider" => std::fs::write(
+        Some(Onboarding::Fixture) => std::fs::write(
             std::path::Path::new(staging).join("fixture.json"),
             "fixture-provider-credential",
         )
@@ -936,7 +939,8 @@ fn run_api_key_onboarding(
     ceremony: &Ceremony<'_>,
 ) -> Result<(), String> {
     let key = read_api_key(provider)?;
-    let configured_model = if provider == "opencode-go" {
+    let implementation = harnesses::onboarding(provider);
+    let configured_model = if implementation == Some(Onboarding::OpenCodeGoKey) {
         std::env::var("TIGHTBEAM_DEFAULT_MODEL").ok()
     } else {
         None
@@ -948,14 +952,16 @@ fn run_api_key_onboarding(
         configured_model.as_deref(),
         ceremony.deadline,
     )?;
-    match provider {
-        "openai" => bank_openai_api_key(staging, &key, ceremony),
-        "anthropic" => bank_anthropic_api_key(staging, &key),
-        "cursor" => bank_cursor_api_key(staging, &key),
-        "opencode-go" => bank_opencode_go_api_key(staging, &key),
+    match implementation {
+        Some(Onboarding::OpenAiLogin) => bank_openai_api_key(staging, &key, ceremony),
+        Some(Onboarding::AnthropicOAuth) => bank_anthropic_api_key(staging, &key),
+        Some(Onboarding::CursorApiKey) => bank_cursor_api_key(staging, &key),
+        Some(Onboarding::OpenCodeGoKey) => bank_opencode_go_api_key(staging, &key),
         #[cfg(test)]
-        "fixture-provider" => fs::write(std::path::Path::new(staging).join("fixture.json"), &key)
-            .map_err(|error| error.to_string()),
+        Some(Onboarding::Fixture) => {
+            fs::write(std::path::Path::new(staging).join("fixture.json"), &key)
+                .map_err(|error| error.to_string())
+        }
         _ => Err(format!("unsupported provider: {provider}")),
     }
 }
@@ -992,28 +998,20 @@ fn read_api_key_from(reader: &mut impl io::Read) -> Result<String, String> {
 /// is the whole value of the refusal. Same shape, and same reason, as
 /// `unnamed_machine`.
 fn api_key_needs_a_pipe(provider: &str) -> String {
-    let (variable, command) = match provider {
-        "cursor" => (
-            "CURSOR_API_KEY",
-            format!("tightbeam onboard {provider} --api-key"),
-        ),
-        "openai" => (
-            "OPENAI_API_KEY",
-            format!("tightbeam onboard {provider} --api-key"),
-        ),
-        "opencode-go" => (
-            "OPENCODE_API_KEY",
-            format!("tightbeam onboard {provider} --api-key"),
-        ),
-        "local-openai" => (
-            "LOCAL_OPENAI_API_KEY",
-            format!("tightbeam onboard {provider} --name NAME --endpoint URL --api-key"),
-        ),
-        _ => (
-            "ANTHROPIC_API_KEY",
-            format!("tightbeam onboard {provider} --api-key"),
-        ),
+    let kind = harnesses::onboarding(provider);
+    let variable = match kind {
+        Some(Onboarding::CursorApiKey) => "CURSOR_API_KEY",
+        Some(Onboarding::OpenAiLogin) => "OPENAI_API_KEY",
+        Some(Onboarding::OpenCodeGoKey) => "OPENCODE_API_KEY",
+        Some(Onboarding::NamedOpenAiEndpoint) => "LOCAL_OPENAI_API_KEY",
+        _ => "ANTHROPIC_API_KEY",
     };
+    let options = if kind == Some(Onboarding::NamedOpenAiEndpoint) {
+        " --name NAME --endpoint URL"
+    } else {
+        ""
+    };
+    let command = format!("tightbeam onboard {provider}{options} --api-key");
     format!(
         "--api-key reads the key from stdin and will not read from a terminal, because a key \
          typed at a prompt ends up in your shell scrollback. Pipe it in instead, e.g.\n  \
@@ -1109,13 +1107,13 @@ fn validate_api_key_with_timeout(
     timeout: Duration,
 ) -> Result<(), String> {
     let agent = validation_agent(timeout);
-    let response = match provider {
-        "anthropic" => agent
+    let response = match harnesses::onboarding(provider) {
+        Some(Onboarding::AnthropicOAuth) => agent
             .get("https://api.anthropic.com/v1/models?limit=1")
             .set("x-api-key", key)
             .set("anthropic-version", "2023-06-01")
             .call(),
-        "openai" => agent
+        Some(Onboarding::OpenAiLogin) => agent
             .get("https://api.openai.com/v1/models")
             .set("authorization", &format!("Bearer {key}"))
             .call(),
@@ -1123,11 +1121,11 @@ fn validate_api_key_with_timeout(
         // is the username and the password is empty. A rejected key still comes
         // back HTTP 401, handled by the shared Status(..) arm below exactly as
         // anthropic/openai are.
-        "cursor" => {
+        Some(Onboarding::CursorApiKey) => {
             let (url, (name, value)) = cursor_api_key_probe(key);
             agent.get(url).set(name, &value).call()
         }
-        "opencode-go" => {
+        Some(Onboarding::OpenCodeGoKey) => {
             let model = opencode_go_validation_model(configured_model)?;
             let request_id = opencode_go_validation_request_id();
             agent
@@ -1140,7 +1138,7 @@ fn validate_api_key_with_timeout(
                 .send_string(&opencode_go_validation_body(model).to_string())
         }
         #[cfg(test)]
-        "fixture-provider" => return Ok(()),
+        Some(Onboarding::Fixture) => return Ok(()),
         _ => return Err(format!("unsupported provider: {provider}")),
     };
 
@@ -1174,7 +1172,7 @@ fn api_key_status_error(
     body: &str,
     host: &str,
 ) -> String {
-    if provider == "opencode-go" && status != 401 {
+    if harnesses::onboarding(provider) == Some(Onboarding::OpenCodeGoKey) && status != 401 {
         let selection = configured_model.unwrap_or("<missing>");
         return format!(
             "OpenCode Go validation did not establish that the API key is invalid on {host}: \
@@ -1210,7 +1208,7 @@ fn cursor_api_key_probe(key: &str) -> (&'static str, (&'static str, String)) {
 /// Bounded by the same watchdog as every other ceremony child: a new path that
 /// spawned an unbounded child would reopen the orphan leak the watchdog closed.
 fn bank_openai_api_key(staging: &str, key: &str, ceremony: &Ceremony<'_>) -> Result<(), String> {
-    let codex = harness_cli("openai", ceremony)?;
+    let codex = harness_cli(ceremony.provider, ceremony)?;
     let mut command = ProcessCommand::new(&codex);
     command
         .args(["login", "--with-api-key"])
@@ -1345,34 +1343,21 @@ fn bank_opencode_go_api_key(staging: &str, key: &str) -> Result<(), String> {
 ///
 /// The NAME comes from the harness projection's `cli_binary`, the same field
 /// assimilate's probe uses, so a renamed vendor binary follows the catalog rather than
-/// this file -- and the name checked here is the name exec'd below, so the two cannot
-/// drift apart. The provider-to-harness pairing is not in the projection, so it lives
-/// here; it is the pairing `Harness.credential_provider/0` states on the Elixir side.
-/// When the catalog cannot be reached the harness's own name is used, which is what both
-/// binaries are called today.
+/// this file. The existing lease authorizes the ceremony. A live descriptor
+/// selects the executable, and the packaged recipe supplies the legacy fallback.
 fn harness_cli(provider: &str, ceremony: &Ceremony<'_>) -> Result<String, String> {
-    let harness = match provider {
-        "openai" => "codex",
-        "anthropic" => "claude",
-        _ => return Err(format!("unsupported provider: {provider}")),
-    };
-    let binary = (ceremony.load_harnesses)(ceremony.endpoint, ceremony.deadline)?
-        .and_then(|catalog| {
-            catalog
-                .harnesses
-                .iter()
-                .find(|projection| projection.wire_name == harness)
-                .map(|projection| projection.cli_binary.clone())
-        })
-        .unwrap_or_else(|| harness.to_owned());
-
+    let packaged = harnesses::packaged_provider(provider)
+        .ok_or_else(|| format!("unsupported provider: {provider}"))?;
+    let catalog = (ceremony.load_harnesses)(ceremony.endpoint, ceremony.deadline)?;
+    let selected = harnesses::onboarding_harness(packaged, catalog.as_ref())?;
+    let binary = &selected.cli_binary;
     let search_path = search_path();
     require_on_path(
-        &binary,
+        binary,
         &search_path,
-        &preflight::missing_harness_cli(&binary, harness, &this_host(), &search_path),
+        &preflight::missing_harness_cli(binary, &selected.wire_name, &this_host(), &search_path),
     )?;
-    Ok(binary)
+    Ok(binary.clone())
 }
 
 /// The search path is passed in rather than read here, so the check is exercisable
@@ -1545,7 +1530,7 @@ fn write_delivery_file(provider: &str, minted_ms: i64, contents: &str) -> Option
 /// so the INTERRUPTED classification and lease watchdog are preserved. `attend` itself is
 /// untouched for every other ceremony.
 fn run_openai_onboarding(staging: &str, ceremony: &Ceremony<'_>) -> Result<(), StageFailure> {
-    let codex = harness_cli("openai", ceremony).map_err(StageFailure::from)?;
+    let codex = harness_cli(ceremony.provider, ceremony).map_err(StageFailure::from)?;
     let mut command = ProcessCommand::new(&codex);
     command
         .args(["login", "--device-auth"])
@@ -1963,9 +1948,7 @@ fn unvalidated_setup_token(error: &str, host: &str) -> String {
 
 fn validate_harnesses(harnesses: &[String], catalog: &HarnessCatalog) -> Result<(), String> {
     for harness in harnesses {
-        if !catalog.contains(harness) {
-            return Err(format!("unsupported harness: {harness}"));
-        }
+        catalog.validate_satellite(harness)?;
     }
     Ok(())
 }
@@ -4683,6 +4666,8 @@ mod tests {
         // binary and gets the absolute path back.
         let catalog = crate::harnesses::HarnessCatalog {
             harnesses: vec![crate::harnesses::HarnessProjection {
+                satellite: true,
+                providers: None,
                 wire_name: "codex".to_owned(),
                 install_package: "codex".to_owned(),
                 cli_binary: stub.to_string_lossy().into_owned(),
@@ -4968,6 +4953,8 @@ mod tests {
         };
         let catalog = crate::harnesses::HarnessCatalog {
             harnesses: vec![crate::harnesses::HarnessProjection {
+                satellite: true,
+                providers: None,
                 wire_name: "codex".to_owned(),
                 install_package: "codex".to_owned(),
                 cli_binary: stub.to_string_lossy().into_owned(),
@@ -6832,6 +6819,8 @@ mod tests {
         fixture_args.harnesses = vec!["fixture".to_owned()];
         fixture_args.catalog = HarnessCatalog {
             harnesses: vec![crate::harnesses::HarnessProjection {
+                satellite: true,
+                providers: None,
                 wire_name: "fixture".to_owned(),
                 install_package: "fixture-package".to_owned(),
                 cli_binary: "fixture".to_owned(),
@@ -7056,6 +7045,8 @@ mod tests {
             .into_iter()
             .map(
                 |(name, install_package)| crate::harnesses::HarnessProjection {
+                    satellite: true,
+                    providers: None,
                     wire_name: name.to_owned(),
                     install_package: install_package.to_owned(),
                     cli_binary: name.to_owned(),

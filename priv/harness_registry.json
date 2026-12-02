@@ -5,7 +5,12 @@
     "wire_name": "claude",
     "install_package": "@agentclientprotocol/claude-agent-acp",
     "cli_binary": "claude",
-    "process_markers": ["claude-agent-acp"]
+    "process_markers": ["claude-agent-acp"],
+    "setup_order": 10,
+    "providers": [
+      {"id": "anthropic", "command": "anthropic", "ceremony": "anthropic-oauth",
+       "setup": {"key_env": "ANTHROPIC_API_KEY", "subscription": true}}
+    ]
   },
   {
     "module": "Tightbeam.Harness.Codex",
@@ -13,7 +18,13 @@
     "wire_name": "codex",
     "install_package": "@agentclientprotocol/codex-acp",
     "cli_binary": "codex",
-    "process_markers": ["codex-acp"]
+    "process_markers": ["codex-acp"],
+    "setup_order": 20,
+    "setup_namespace_env": "TIGHTBEAM_DISABLE_LOCAL_CODEX",
+    "providers": [
+      {"id": "openai", "command": "openai", "ceremony": "openai-login",
+       "setup": {"key_env": "OPENAI_API_KEY", "subscription": true}}
+    ]
   },
   {
     "module": "Tightbeam.Harness.Cursor",
@@ -22,6 +33,11 @@
     "install_package": "cursor-agent",
     "cli_binary": "cursor-agent",
     "process_markers": ["cursor-agent acp"],
+    "setup_order": 40,
+    "providers": [
+      {"id": "cursor", "command": "cursor", "ceremony": "cursor-api-key",
+       "setup": {"key_env": "CURSOR_API_KEY"}}
+    ],
     "enabled": false
   },
   {
@@ -30,6 +46,14 @@
     "wire_name": "pi",
     "install_package": "pi-acp",
     "cli_binary": "pi",
-    "process_markers": ["pi-acp"]
+    "process_markers": ["pi-acp"],
+    "setup_order": 30,
+    "providers": [
+      {"id": "local_openai", "command": "local-openai", "ceremony": "named-openai-endpoint",
+       "setup": {"key_env": "LOCAL_OPENAI_API_KEY", "endpoint_env": "TIGHTBEAM_LOCAL_OPENAI_ENDPOINT",
+                 "metadata": "local-openai-credential.json"}},
+      {"id": "opencode_go", "command": "opencode-go", "ceremony": "opencode-go-key",
+       "setup": {"key_env": "OPENCODE_API_KEY", "daemon_credential": true}}
+    ]
   }
 ]

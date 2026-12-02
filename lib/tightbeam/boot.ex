@@ -40,10 +40,7 @@ defmodule Tightbeam.Boot do
     _ = Ledger.recover_running()
     :ok = Escalation.recover_retired()
 
-    projections =
-      "[" <> Enum.map_join(Tightbeam.Harness.all(), ",", & &1.wire_projection()) <> "]"
-
-    write_harnesses!(base_dir, projections)
+    write_harnesses!(base_dir, Tightbeam.Harness.cli_registry())
     :ignore
   end
 
