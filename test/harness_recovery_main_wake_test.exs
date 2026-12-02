@@ -1509,24 +1509,7 @@ defmodule Tightbeam.HarnessRecoveryMainWakeTest do
   end
 
   test "a lone manager restart retries the abandoned Main notice", ctx do
-    parent = self()
-    task_sup = start_supervised!({Task.Supervisor, name: :recovery_notice_tasks})
-
-    lane_sup =
-      start_supervised!({DynamicSupervisor, strategy: :one_for_one, name: :recovery_notice_lanes})
-
-    start_supervised!({Registry, keys: :unique, name: Tightbeam.LaneRegistry})
-
-    start_supervised!(
-      Tightbeam.Application.runtime_child([
-        {LaneManager,
-         db: ctx.db,
-         lane_sup: lane_sup,
-         task_sup: task_sup,
-         runner: fn _turn -> raise "abandoned work must not run again" end,
-         terminal_publisher: fn row -> send(parent, {:recovered_notice, row.seq, row.status}) end}
-      ])
-    )
+    start_recovery_notice_manager!(ctx.db)
 
     %{seq: seq} = claim_interrupted_recovery_notice!(ctx)
     assert notice!(ctx.db, "hold-restart", "owner-a").attempts == 1
@@ -1543,6 +1526,44 @@ defmodule Tightbeam.HarnessRecoveryMainWakeTest do
     assert retried.wake_id == "harness-recovery:hold-restart:owner-a:2"
     assert retried.turn_seq == nil
     assert Wakes.get(ctx.db, retried.wake_id).state == "pending"
+  end
+
+  test "an ordinary lane repair leaves the abandoned Main notice awaiting Main", ctx do
+    start_recovery_notice_manager!(ctx.db)
+    %{seq: seq} = claim_interrupted_recovery_notice!(ctx)
+
+    manager = Process.whereis(LaneManager)
+    :ok = LaneManager.reconcile(manager)
+
+    assert_receive {:recovered_notice, ^seq, "failed_unknown"}, 30_000
+    assert Process.whereis(LaneManager) == manager
+
+    notice = notice!(ctx.db, "hold-restart", "owner-a")
+    assert notice.state == "awaiting_main"
+    assert notice.attempts == 1
+    assert notice.turn_seq == seq
+    assert Wakes.get(ctx.db, "harness-recovery:hold-restart:owner-a:2") == nil
+  end
+
+  defp start_recovery_notice_manager!(db) do
+    parent = self()
+    task_sup = start_supervised!({Task.Supervisor, name: :recovery_notice_tasks})
+
+    lane_sup =
+      start_supervised!({DynamicSupervisor, strategy: :one_for_one, name: :recovery_notice_lanes})
+
+    start_supervised!({Registry, keys: :unique, name: Tightbeam.LaneRegistry})
+
+    start_supervised!(
+      Tightbeam.Application.runtime_child([
+        {LaneManager,
+         db: db,
+         lane_sup: lane_sup,
+         task_sup: task_sup,
+         runner: fn _turn -> raise "abandoned work must not run again" end,
+         terminal_publisher: fn row -> send(parent, {:recovered_notice, row.seq, row.status}) end}
+      ])
+    )
   end
 
   defp claim_interrupted_recovery_notice!(ctx) do

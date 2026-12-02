@@ -91,7 +91,7 @@ defmodule Tightbeam.LaneManager do
     HarnessHealth.resume_other_routes(state.db)
     :ok = Tightbeam.HarnessRecoveryNotice.retry_all(state.db)
     schedule(state.interval)
-    {:ok, do_reconcile(%{state | lanes: lanes})}
+    {:ok, do_reconcile(%{state | lanes: lanes}, :startup)}
   end
 
   @impl true
@@ -157,7 +157,7 @@ defmodule Tightbeam.LaneManager do
   @impl true
   def handle_info(:tick, state) do
     schedule(state.interval)
-    {:noreply, do_reconcile(state, true)}
+    {:noreply, do_reconcile(state, :scheduled)}
   end
 
   def handle_info({ref, {:ok, released}}, %{park_recovery: ref} = state) do
@@ -201,11 +201,12 @@ defmodule Tightbeam.LaneManager do
     end
   end
 
-  defp do_reconcile(state, detect \\ false) do
-    DB.background_pass(fn -> reconcile_pass(state, detect) end, state)
+  defp do_reconcile(state, mode \\ :manual) do
+    DB.background_pass(fn -> reconcile_pass(state, mode) end, state)
   end
 
-  defp reconcile_pass(state, detect) do
+  defp reconcile_pass(state, mode) do
+    detect = mode == :scheduled
     state = recover_failed_parks(state)
     republish_terminals(state, detect)
 
@@ -227,7 +228,7 @@ defmodule Tightbeam.LaneManager do
         if detect and active? do
           acc
         else
-          repair_lane(acc, session_key, detect)
+          repair_lane(acc, session_key, mode)
         end
       end
     )
@@ -266,7 +267,7 @@ defmodule Tightbeam.LaneManager do
     end)
   end
 
-  defp repair_lane(state, session_key, detect \\ false) do
+  defp repair_lane(state, session_key, mode \\ :manual) do
     ensure(state, session_key)
 
     if Enum.any?(state.reaping, fn {_ref, key} -> key == session_key end) do
@@ -274,7 +275,7 @@ defmodule Tightbeam.LaneManager do
     else
       task =
         Task.Supervisor.async_nolink(state.task_sup, fn ->
-          SessionLane.repair(session_key, detect)
+          SessionLane.repair(session_key, mode == :scheduled, retry_interrupted: mode == :startup)
         end)
 
       %{state | reaping: Map.put(state.reaping, task.ref, session_key)}

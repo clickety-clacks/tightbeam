@@ -1510,11 +1510,16 @@ defmodule Tightbeam.Ledger do
   @doc "Recover abandoned running turns for one replacement lane."
   @spec recover_running_for_session(db(), String.t(), String.t()) :: [integer()]
   def recover_running_for_session(db \\ Tightbeam.DB, session_key, replacement_owner) do
+    recover_running_for_session(db, session_key, replacement_owner, [])
+  end
+
+  @doc false
+  def recover_running_for_session(db, session_key, replacement_owner, opts) do
     recover_running_where(
       db,
       "sessionKey = ?1 AND (owner IS NULL OR owner <> ?2)",
       [session_key, replacement_owner],
-      true
+      Keyword.get(opts, :retry_interrupted, false)
     )
   end
 
