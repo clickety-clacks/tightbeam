@@ -37,6 +37,25 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
   @tag timeout: 120_000
   test "boot preserves pending switch context on upgrade without creating a Tour Guide" do
     {runtime, db} = restore("0.1.17+5741.sql")
+    sessions = "SELECT rowid,sessionKey,harness,provider,model FROM sessions ORDER BY rowid"
+    original_sessions = sqlite(db, sessions)
+
+    assert sqlite(db, """
+           INSERT INTO subagent_markers(kind,principal,subagentRef,sourceEventRef,harness,at)
+           VALUES ('subagent_start','agent:fixture:holder','fixture-child','fixture-marker','claude',1);
+           UPDATE sqlite_sequence SET seq=900 WHERE name='subagent_markers';
+           """) == ""
+
+    markers = "SELECT rowid,* FROM subagent_markers ORDER BY id"
+    original_markers = sqlite(db, markers)
+
+    objects = """
+    SELECT type,name,sql FROM sqlite_schema
+    WHERE tbl_name IN ('sessions','subagent_markers') AND type IN ('index','trigger')
+      AND sql IS NOT NULL ORDER BY name
+    """
+
+    original_objects = sqlite(db, objects) |> String.split("\n", trim: true)
 
     assert sqlite(db, """
            INSERT INTO harness_switch_contexts
@@ -55,9 +74,42 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
     {status, ready?, output} = await_exit(boot(runtime, db, false, false))
     assert {status, ready?} == {0, true}, "upgrade boot did not complete:\n#{output}"
     assert intact?(db)
+    assert sqlite(db, sessions) == original_sessions
+    assert sqlite(db, markers) == original_markers
+    assert sqlite(db, "SELECT seq FROM sqlite_sequence WHERE name='subagent_markers'") == "900\n"
+    assert (original_objects -- String.split(sqlite(db, objects), "\n", trim: true)) == []
+    assert_open_route_storage(db)
     assert sqlite(db, "SELECT * FROM harness_switch_contexts ORDER BY contextId") == before
     assert sqlite(db, "SELECT value FROM org_settings WHERE key='first-run-tour'") == ""
     refute File.exists?(Path.join(runtime.base, "identity/archetypes/tour-guide.toml"))
+  end
+
+  defp assert_open_route_storage(db) do
+    assert sqlite(db, """
+           BEGIN;
+           INSERT INTO sessions
+             (sessionKey,displayName,ownerUserId,origin,archetype,harness,provider,model,createdAt,updatedAt)
+           SELECT 'agent:fixture:opaque','Opaque fixture',ownerUserId,origin,archetype,
+                  'opaque-harness','opaque-provider','opaque-model',createdAt,updatedAt
+           FROM sessions WHERE sessionKey='agent:fixture:holder';
+           INSERT INTO subagent_markers(kind,principal,subagentRef,sourceEventRef,harness,at)
+           VALUES ('subagent_start','agent:fixture:opaque','opaque-child','opaque-marker','opaque-harness',1);
+           SELECT sessions.harness, sessions.provider, subagent_markers.id
+           FROM sessions JOIN subagent_markers ON subagent_markers.principal=sessions.sessionKey
+           WHERE sessions.sessionKey='agent:fixture:opaque';
+           ROLLBACK;
+           """) == "opaque-harness|opaque-provider|901\n"
+
+    for sql <- [
+          "UPDATE sessions SET harness=' ' WHERE sessionKey='agent:fixture:holder'",
+          "UPDATE sessions SET provider='' WHERE sessionKey='agent:fixture:holder'",
+          "UPDATE subagent_markers SET kind='unrelated-invalid' WHERE sourceEventRef='fixture-marker'"
+        ] do
+      assert {output, code} =
+               System.cmd("sqlite3", ["-batch", "-bail", db, sql], stderr_to_stdout: true)
+      assert code != 0
+      assert output =~ "CHECK constraint failed"
+    end
   end
 
   @tag timeout: 120_000
