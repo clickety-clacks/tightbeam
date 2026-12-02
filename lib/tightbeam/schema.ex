@@ -6436,8 +6436,7 @@ defmodule Tightbeam.Schema do
 
   @doc false
   def prepare_tour_birth(db, base_dir) do
-    if Tightbeam.FirstRunTour.enabled?() and
-         File.lstat(Path.join(base_dir, "identity")) == {:error, :enoent} do
+    if File.lstat(Path.join(base_dir, "identity")) == {:error, :enoent} do
       case DB.prepare_schema(DB.migration_context(db), true) do
         :ok -> :ok
         {:error, error} -> raise error

@@ -35,11 +35,6 @@ end
 
 false = File.exists?(Path.join(base, "identity"))
 false = File.exists?(Path.join(base, "build-owner.json"))
-if options == ["tour-guide"] do
-  :initialized = Identity.init_after_admission!(base, db, :tour_guide)
-  :noop = Identity.init_after_admission!(base, db, :tour_guide)
-end
-
 :ignore = Boot.start_link(%{base_dir: base})
 true = File.dir?(Path.join(base, "identity/.git"))
 true = File.regular?(Path.join(base, "build-owner.json"))
@@ -55,10 +50,13 @@ true = stamp == hd(Schema.guard_compatible_stamps())
 :ok = DB.assert_base_admitted!(db, base)
 
 tour_path = Path.join(base, "identity/archetypes/tour-guide.toml")
+true = File.regular?(tour_path)
+{:ok, [["pending"]]} = DB.query(db, "SELECT value FROM org_settings WHERE key='first-run-tour'")
+:noop = Tightbeam.FirstRunTour.init_identity!(base, db)
+true = File.regular?(tour_path)
 main = Identity.snapshot!(base, "default", :codex)
 
 if options == ["tour-guide"] do
-  true = File.regular?(tour_path)
   [] = main.archetype.skills
   true = String.contains?(main.guidance, "Harklight over email")
   true = String.contains?(main.guidance, "send authority separately from the preference")
@@ -74,11 +72,6 @@ if options == ["tour-guide"] do
   true = File.regular?(tour_path)
   true = String.contains?(Identity.snapshot!(base, "default", :codex).guidance, "Harklight over email")
   IO.puts("tour-guide-seed-relearn: ok")
-else
-  false = File.exists?(tour_path)
-  ["tightbeam-onboarding"] = main.archetype.skills
-  :noop = Identity.init_after_admission!(base, db, :tour_guide)
-  false = File.exists?(tour_path)
 end
 
 :ok = GenServer.stop(db)

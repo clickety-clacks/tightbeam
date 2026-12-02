@@ -1537,9 +1537,9 @@ COMMANDS:
       sessions that are already current are passed quickly.
   onboard --first-run [--check]
       Open Chat to the Tour Guide and start the welcome on a fresh installation.
-      When TIGHTBEAM_FIRST_RUN_ONBOARDING=true, wait up to 30 minutes to open the
-      new project's Chat tab. Ctrl-C leaves the welcome marked complete.
-      --check exits 0 when enabled and pending, without changing anything.
+      Wait up to 30 minutes to open the project's Chat tab. Ctrl-C leaves the
+      welcome marked complete. --check exits 0 when onboarding is pending,
+      without changing anything.
   onboard openai|anthropic [--api-key] [--owner <user>]
       Run this machine's model-provider credential onboarding flow. Without
       --api-key this is the interactive subscription ceremony. With it the flow is

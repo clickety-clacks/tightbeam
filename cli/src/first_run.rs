@@ -20,18 +20,12 @@ const PROMPT: &str = include_str!("first_run_prompt.md");
 const PROJECT_WAIT: Duration = Duration::from_secs(30 * 60);
 const DONE_MARKER: &str = "first-run-onboarding.done";
 
-fn enabled() -> bool {
-    std::env::var("TIGHTBEAM_FIRST_RUN_ONBOARDING").as_deref() == Ok("true")
-}
-
 pub(crate) fn pending() -> bool {
     let base = crate::base_dir::resolve();
     let database = base.join("state.db");
-    enabled()
-        && base
-            .join(DONE_MARKER)
-            .try_exists()
-            .is_ok_and(|exists| !exists)
+    base.join(DONE_MARKER)
+        .try_exists()
+        .is_ok_and(|exists| !exists)
         && match database.try_exists() {
             Ok(false) => true, // Setup may run the probe before the Gateway starts.
             Ok(true) => tour_target(&database).ok().flatten().is_some(),
@@ -56,10 +50,6 @@ fn tour_target(database: &Path) -> rusqlite::Result<Option<(String, Option<Strin
 }
 
 pub(crate) fn run() -> Result<(), String> {
-    if !enabled() {
-        return Ok(());
-    }
-
     let base = crate::base_dir::resolve();
     let done = base.join(DONE_MARKER);
     let lock = File::options()
