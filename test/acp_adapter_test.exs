@@ -860,6 +860,17 @@ defmodule Tightbeam.Acp.AdapterTest do
     assert {:error, {:acp_request_not_dispatched, :antigravity_identity_hook_unverified}} =
              Adapter.prompt(first, sid, "missing current digest")
 
+    unavailable = {:global, make_ref()}
+    before_lookup_exit = captured_requests(first_capture)
+
+    assert {:error, {:acp_request_not_dispatched, :antigravity_identity_hook_unverified}} =
+             Adapter.prompt(first, sid, "identity lookup exited",
+               served_identity_digest: fn -> GenServer.call(unavailable, :served_identity) end
+             )
+
+    assert Process.alive?(first)
+    assert captured_requests(first_capture) == before_lookup_exit
+
     assert {:ok, %{text: "first identity"}} =
              Adapter.prompt(first, sid, "first prompt", prompt_options)
 
