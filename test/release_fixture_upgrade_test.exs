@@ -55,6 +55,14 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
       AND sql IS NOT NULL ORDER BY name
     """
 
+    assert sqlite(db, """
+           CREATE INDEX fixture_sessions_model ON sessions(model);
+           CREATE TRIGGER fixture_sessions_display_name
+             BEFORE UPDATE OF displayName ON sessions
+             WHEN NEW.displayName = 'Blocked fixture name'
+             BEGIN SELECT RAISE(ABORT, 'fixture display name blocked'); END;
+           """) == ""
+
     original_objects = sqlite(db, objects) |> String.split("\n", trim: true)
 
     assert sqlite(db, """
@@ -80,6 +88,18 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
     assert (original_objects -- String.split(sqlite(db, objects), "\n", trim: true)) == []
     assert_open_route_storage(db)
     assert sqlite(db, "SELECT * FROM harness_switch_contexts ORDER BY contextId") == before
+
+    {status, ready?, output} = await_exit(boot(runtime, db, false, false))
+    assert {status, ready?} == {0, true}, "reopening opaque routes failed:\n#{output}"
+    assert intact?(db)
+
+    assert sqlite(db, """
+           SELECT sessions.harness,sessions.provider,subagent_markers.harness,subagent_markers.id
+           FROM sessions JOIN subagent_markers ON subagent_markers.principal=sessions.sessionKey
+           WHERE sessions.sessionKey='agent:fixture:opaque';
+           """) == "opaque-harness|opaque-provider|opaque-harness|901\n"
+
+    assert (original_objects -- String.split(sqlite(db, objects), "\n", trim: true)) == []
     assert sqlite(db, "SELECT value FROM org_settings WHERE key='first-run-tour'") == ""
     refute File.exists?(Path.join(runtime.base, "identity/archetypes/tour-guide.toml"))
   end
@@ -97,7 +117,7 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
            SELECT sessions.harness, sessions.provider, subagent_markers.id
            FROM sessions JOIN subagent_markers ON subagent_markers.principal=sessions.sessionKey
            WHERE sessions.sessionKey='agent:fixture:opaque';
-           ROLLBACK;
+           COMMIT;
            """) == "opaque-harness|opaque-provider|901\n"
 
     for sql <- [
