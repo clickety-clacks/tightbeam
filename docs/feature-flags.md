@@ -14,7 +14,6 @@ a successful soak or explicit release approval from the product owner.
 | `provider_accounts_enabled` | Provider accounts and capacity delivery owner | Account schema and shared-login backfill are testable on v0.1.17+5741 in an isolated checkout with `config :tightbeam, :provider_accounts_enabled, true`. The complete account-switching and capacity workflows are pending. | Complete account and capacity workflows pass soak, or explicit release approval. Keep the account-switching product setting. |
 | `TIGHTBEAM_PEOPLE_MESSAGING` | Cross-system messaging delivery owner | Off by default. Testable on a build containing #974 and #1015 with gateway environment `TIGHTBEAM_PEOPLE_MESSAGING=true`, a separately authorized relay identity and a configured relay process. | Successful opt-in soak or explicit release approval. Keep relay authorization. |
 | `harklight_pending_open_enabled` | Harklight gateway integration owner | Testable on v0.1.17+5741 with gateway environment `TIGHTBEAM_HARKLIGHT_PENDING_OPEN_ENABLED=true` and a compatible Agent/Server pair. The pre-0.2 first-open hold still applies. | Pending opens pass soak on the real Agent and Server pair, or explicit release approval. |
-| `TIGHTBEAM_FIRST_RUN_ONBOARDING` | Installer onboarding delivery owner | Set `TIGHTBEAM_FIRST_RUN_ONBOARDING=true` during setup to try the Tour Guide on a fresh installation. The guided welcome and the choice of a new or existing project have received release approval. | Remove in the next release after the current release candidate. |
 | HolderProd shipped default of `off` | HolderProd delivery owner | Testable in the first build containing #1021. Run `tightbeam config set holder-prod-mode sending` on the running gateway. The v0.1.17+5741 production scheduler is hard-coded off. | After successful opt-in soak or explicit release approval, remove the temporary shipped default of off. Keep the permanent operator controls. |
 | `TIGHTBEAM_HARKLIGHT_ITEM_ID_CAPTURE` | Harklight gateway integration and Server release owners | Testable on v0.1.17+5741 with gateway environment `TIGHTBEAM_HARKLIGHT_ITEM_ID_CAPTURE=true` while the Server still exposes the migration field. Run capture with matching off. | Supported installs complete capture, and the transition passes soak or receives explicit release approval. Coordinate removal with retirement of the Server field. |
 | `TIGHTBEAM_HARKLIGHT_ITEM_ID_MATCHING` | Harklight gateway integration owner | Testable on v0.1.17+5741 with gateway environment `TIGHTBEAM_HARKLIGHT_ITEM_ID_MATCHING=true` after capture reports zero remaining. Turn capture off before matching. | Opaque-ID-only routing passes soak after supported installs complete capture, or explicit release approval. |
@@ -40,3 +39,9 @@ a successful soak or explicit release approval from the product owner.
 | Automatic account switching on/off | Planned operator control for account selection after exhaustion. The account delivery work owns the setting name. |
 | `TIGHTBEAM_COORDINATOR_HOLD_DECISIONS` | Controls the coordinator hold decision worker. Defaults to on and accepts explicit `false`. |
 | `TIGHTBEAM_PEOPLE_MESSAGE_RELAY_SESSION` | Authorizes one authenticated session to relay people-message operations. Unset until configured. |
+
+## Removed flags
+
+| Flag | Outcome |
+| --- | --- |
+| `TIGHTBEAM_FIRST_RUN_ONBOARDING` | Removed with the first-run onboarding release. Fresh installations open a Tour Guide welcome. Upgrading an existing installation leaves its sessions and identity in place. |

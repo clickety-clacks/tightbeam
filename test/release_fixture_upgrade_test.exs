@@ -30,10 +30,12 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
     assert {status, ready?} == {0, true}, "fresh boot did not complete:\n#{output}"
     assert intact?(db)
     assert_default_schema(db)
+    assert sqlite(db, "SELECT value FROM org_settings WHERE key='first-run-tour'") == "pending\n"
+    assert File.regular?(Path.join(runtime.base, "identity/archetypes/tour-guide.toml"))
   end
 
   @tag timeout: 120_000
-  test "boot preserves pending switch context from the default-on release" do
+  test "boot preserves pending switch context on upgrade without creating a Tour Guide" do
     {runtime, db} = restore("0.1.17+5741.sql")
 
     assert sqlite(db, """
@@ -54,6 +56,8 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
     assert {status, ready?} == {0, true}, "upgrade boot did not complete:\n#{output}"
     assert intact?(db)
     assert sqlite(db, "SELECT * FROM harness_switch_contexts ORDER BY contextId") == before
+    assert sqlite(db, "SELECT value FROM org_settings WHERE key='first-run-tour'") == ""
+    refute File.exists?(Path.join(runtime.base, "identity/archetypes/tour-guide.toml"))
   end
 
   defp assert_default_schema(db) do
