@@ -47,7 +47,7 @@ defmodule Tightbeam.Schema.RouteIdentifiers do
   end
 
   defp rebuild_in_txn(txn) do
-    violations = Schema.migration_foreign_keys_in_txn(txn, @checked_tables)
+    violations = foreign_key_violations(txn)
 
     Enum.each(@tables, fn {table, columns} ->
       [[ddl]] =
@@ -57,7 +57,17 @@ defmodule Tightbeam.Schema.RouteIdentifiers do
       if opened != ddl, do: swap_table(txn, table, opened)
     end)
 
-    if Schema.migration_foreign_keys_in_txn(txn, @checked_tables) -- violations != [],
+    verify_foreign_keys!(txn, violations)
+  end
+
+  @doc false
+  def foreign_key_violations(txn), do: Schema.migration_foreign_keys_in_txn(txn, @checked_tables)
+
+  # Violations already present before the rebuild are kept as they were;
+  # only new ones in the rebuilt tables abort the transaction.
+  @doc false
+  def verify_foreign_keys!(txn, before) do
+    if foreign_key_violations(txn) -- before != [],
       do: incompatible!("rebuild introduced foreign-key violations")
 
     :ok
