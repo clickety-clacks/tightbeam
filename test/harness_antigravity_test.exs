@@ -9,6 +9,41 @@ defmodule Tightbeam.Harness.AntigravityTest do
     assert_raise ArgumentError, fn -> Harness.parse!("antigravity") end
   end
 
+  @tag :tmp_dir
+  test "the dedicated CLI profile is sandbox-off with review and preserves conflicting settings",
+       %{tmp_dir: root} do
+    home = Path.join(root, "home")
+    gemini = Path.join(home, ".gemini")
+    config = Path.join(gemini, "antigravity-cli")
+    settings = Path.join(config, "settings.json")
+
+    for path <- [home, gemini, config] do
+      File.mkdir!(path)
+      File.chmod!(path, 0o700)
+    end
+
+    assert :ok = Antigravity.prepare_cli_home(home)
+
+    assert JSON.decode!(File.read!(settings)) == %{
+             "agentMode" => "",
+             "allowNonWorkspaceAccess" => false,
+             "enableTerminalSandbox" => false,
+             "toolPermission" => "request-review"
+           }
+
+    assert :ok = Antigravity.prepare_cli_home(home)
+    original = ~s({"agentMode":"auto","enableTerminalSandbox":true})
+    File.write!(settings, original)
+
+    assert {:error, :antigravity_cli_settings_unverified} = Antigravity.prepare_cli_home(home)
+    assert File.read!(settings) == original
+  end
+
+  test "the real interactive CLI launch is off by default" do
+    assert {:error, :antigravity_interactive_disabled} =
+             Antigravity.interactive_cli_launch("/fixture/agy", "/fixture/home")
+  end
+
   test "direct classification is bound to the current durable turn" do
     direct = %{
       origin: "user:fixture-owner",

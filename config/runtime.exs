@@ -1,6 +1,13 @@
 import Config
 
 if config_env() != :test do
+  case System.get_env("TIGHTBEAM_ANTIGRAVITY_INTERACTIVE") do
+    nil -> :ok
+    "false" -> :ok
+    "true" -> config :tightbeam, :antigravity_interactive, true
+    _ -> raise ArgumentError, "TIGHTBEAM_ANTIGRAVITY_INTERACTIVE must be true or false"
+  end
+
   case System.get_env("TIGHTBEAM_HARKLIGHT_ITEM_ID_CAPTURE") do
     nil -> :ok
     "false" -> :ok

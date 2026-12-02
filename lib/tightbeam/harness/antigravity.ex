@@ -11,6 +11,13 @@ defmodule Tightbeam.Harness.Antigravity do
   @external_resource Path.expand("../../../priv/antigravity/pre_invocation.py", __DIR__)
   @identity_hook File.read!(@external_resource)
 
+  @cli_settings %{
+    "agentMode" => "",
+    "allowNonWorkspaceAccess" => false,
+    "enableTerminalSandbox" => false,
+    "toolPermission" => "request-review"
+  }
+
   def identity_hook_source, do: @identity_hook
 
   def identity_digest(guidance) when is_binary(guidance),
@@ -95,6 +102,75 @@ defmodule Tightbeam.Harness.Antigravity do
     end
   rescue
     File.Error -> {:error, :unverified_antigravity_runtime}
+  end
+
+  @doc "Build a launch for the pinned interactive CLI and its dedicated native home."
+  def interactive_cli_launch(binary, home) when is_binary(binary) do
+    with true <- Tightbeam.FeatureFlags.antigravity_interactive?(),
+         {:ok, %{platform: :darwin_arm64, argv: argv}} <- runtime(:cli, binary),
+         :ok <- prepare_cli_home(home) do
+      environment = [
+        "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+        "HOME=#{home}",
+        "XDG_CONFIG_HOME=#{Path.join(home, "config")}",
+        "XDG_CACHE_HOME=#{Path.join(home, "cache")}",
+        "XDG_STATE_HOME=#{Path.join(home, "state")}",
+        "XDG_DATA_HOME=#{Path.join(home, "data")}",
+        "AGY_CLI_DISABLE_AUTO_UPDATE=true",
+        "LANG=en_US.UTF-8",
+        "TERM=xterm-256color"
+      ]
+
+      {:ok, cmd: ["/usr/bin/env", "-i"] ++ environment ++ argv ++ ["--disable-telemetry"]}
+    else
+      false -> {:error, :antigravity_interactive_disabled}
+      {:error, _reason} = error -> error
+      _ -> {:error, :unsupported_antigravity_interactive_runtime}
+    end
+  end
+
+  def interactive_cli_launch(_binary, _home), do: {:error, :unverified_antigravity_runtime}
+
+  @doc "Create the launch settings in a dedicated native home or verify the existing settings."
+  def prepare_cli_home(home) when is_binary(home) do
+    config = Path.join([home, ".gemini", "antigravity-cli"])
+    settings = Path.join(config, "settings.json")
+
+    with :absolute <- Path.type(home),
+         :ok <- private_directory(home),
+         :ok <- private_directory(Path.dirname(config)),
+         :ok <- private_directory(config),
+         :ok <- write_or_check_cli_settings(settings) do
+      :ok
+    else
+      _ -> {:error, :antigravity_cli_settings_unverified}
+    end
+  end
+
+  def prepare_cli_home(_home), do: {:error, :antigravity_cli_settings_unverified}
+
+  defp private_directory(path) do
+    with {:ok, %File.Stat{type: :directory, mode: mode}} <- File.lstat(path),
+         0 <- Bitwise.band(mode, 0o077) do
+      :ok
+    else
+      _ -> :error
+    end
+  end
+
+  defp write_or_check_cli_settings(path) do
+    case File.write(path, JSON.encode!(@cli_settings), [:exclusive]) do
+      :ok -> :ok
+      {:error, :eexist} -> check_cli_settings(path)
+      error -> error
+    end
+  end
+
+  defp check_cli_settings(path) do
+    with {:ok, %File.Stat{type: :regular}} <- File.lstat(path),
+         {:ok, bytes} <- File.read(path),
+         {:ok, @cli_settings} <- JSON.decode(bytes),
+         do: :ok
   end
 
   defp sha256(path) do

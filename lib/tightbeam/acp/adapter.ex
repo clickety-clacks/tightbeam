@@ -515,10 +515,30 @@ defmodule Tightbeam.Acp.Adapter do
   defp callback_policy(_harness, true), do: :refuse_unhandled
   defp callback_policy(_harness, false), do: :legacy
 
+  defp launch_command!(:antigravity, opts) do
+    case Keyword.fetch(opts, :antigravity_cli) do
+      {:ok, %{binary: binary, home: home}} ->
+        case Antigravity.interactive_cli_launch(binary, home) do
+          {:ok, launch} -> {launch[:cmd], []}
+          {:error, reason} -> raise ArgumentError, "Antigravity CLI launch refused: #{reason}"
+        end
+
+      {:ok, _invalid} ->
+        raise ArgumentError, "Antigravity CLI launch requires a pinned binary and dedicated home"
+
+      :error ->
+        launch_command!(:fixture, opts)
+    end
+  end
+
+  defp launch_command!(_harness, opts),
+    do: {Keyword.fetch!(opts, :cmd), Keyword.get(opts, :env, [])}
+
   defp boot(opts, stderr_path, offset) do
     harness = Keyword.fetch!(opts, :harness)
     preserve_native_policy = preserve_native_policy!(harness, opts)
     preset = adapter_harness(harness).session_config(%{}, "")
+    {cmd, env} = launch_command!(harness, opts)
 
     # A LAUNCH waits out adapter provisioning in flight for this host (a
     # no-op call in the permanent steady state): npm churn in the shared
@@ -530,8 +550,8 @@ defmodule Tightbeam.Acp.Adapter do
 
     {:ok, conn} =
       Conn.start_link(
-        cmd: Keyword.fetch!(opts, :cmd),
-        env: Keyword.get(opts, :env, []),
+        cmd: cmd,
+        env: env,
         stderr_path: stderr_path,
         subscriber: self(),
         callback_policy: callback_policy(harness, preserve_native_policy),

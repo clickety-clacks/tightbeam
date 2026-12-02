@@ -20,6 +20,7 @@ a successful soak or explicit release approval from the product owner.
 | `TIGHTBEAM_HARKLIGHT_ITEM_ID_MATCHING` | Harklight gateway integration owner | Testable on v0.1.17+5741 with gateway environment `TIGHTBEAM_HARKLIGHT_ITEM_ID_MATCHING=true` after capture reports zero remaining. Turn capture off before matching. | Opaque-ID-only routing passes soak after supported installs complete capture, or explicit release approval. |
 | `TIGHTBEAM_WORK_ITEM_WAITS_ENABLED` | Runtime delivery owner | No candidate yet. Isolated build of #911 only. | Item waits pass opt-in soak or receive explicit release approval. |
 | `TIGHTBEAM_WAIT_LINKS_ENABLED` | Runtime delivery owner | No candidate yet. Isolated build of #920 only. | Wait-chain behavior passes opt-in soak or receives explicit release approval. |
+| `TIGHTBEAM_ANTIGRAVITY_INTERACTIVE` | Antigravity harness delivery owner | Off by default. The launch profile has an isolated test path. Normal session routing is pending. | Supported interactive flows pass opt-in soak or receive explicit release approval. Keep the interactive origin and ACP approval requirements. |
 
 ## Internal rollout and safety switches
 
