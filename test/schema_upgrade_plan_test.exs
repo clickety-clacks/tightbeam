@@ -14,6 +14,9 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
     {:marker, "tool_call_transition_migration"} => [
       ~r/\ADROP INDEX messages_session;\s+DROP INDEX messages_client_dedupe;\s+DROP TABLE messages;\s+ALTER TABLE messages_new RENAME TO messages;\s+CREATE INDEX messages_session ON messages \(sessionKey, seq\);\s+CREATE UNIQUE INDEX messages_client_dedupe\s+ON messages \(sessionKey, deviceId, clientMessageId\)\s+WHERE clientMessageId IS NOT NULL AND deviceId IS NOT NULL;\z/
     ],
+    {:marker, {"supervision_liveness_migrations", "pending-recognition-data-format/v1"}} => [
+      ~r/\AUPDATE sqlite_master SET sql=\?1 WHERE type='table' AND name='pending_recognition'\z/
+    ],
     {:stored_shape, :route_identifiers} => [
       ~r/\ADROP TABLE (sessions|subagent_markers)\z/
     ],
@@ -444,6 +447,28 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
     refusal = ~r/incompatible_tool_call_transition_predecessor/
 
     assert_raise Schema.ShapeError, refusal, fn -> UpgradePlan.plan(snapshot) end
+    assert_raise Schema.ShapeError, refusal, fn -> Schema.ensure_all(db) end
+  end
+
+  @tag :tmp_dir
+  test "on-disk recognition requires its exact format-1 definition while unmarked", %{
+    tmp_dir: tmp
+  } do
+    fixture = Path.join(__DIR__, "fixtures/releases/0.1.17+5741.sql")
+    db = restore_fixture(tmp, fixture)
+
+    assert UpgradePlan.snapshot(db).pending_recognition_data_format == :format_1
+    assert :ok = Schema.ensure_all(db)
+    assert UpgradePlan.snapshot(db).pending_recognition_data_format == :applied
+
+    assert :ok =
+             DB.execute(db, """
+             DELETE FROM supervision_liveness_migrations
+             WHERE migrationId='pending-recognition-data-format/v1'
+             """)
+
+    refusal = ~r/incompatible pending_recognition predecessor/
+    assert_raise Schema.ShapeError, refusal, fn -> UpgradePlan.snapshot(db) end
     assert_raise Schema.ShapeError, refusal, fn -> Schema.ensure_all(db) end
   end
 

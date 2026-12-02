@@ -1,7 +1,7 @@
 defmodule Tightbeam.Schema.UpgradePlan do
   @moduledoc false
 
-  alias Tightbeam.{DB, ProviderAccounts, ToolCalls, TurnEvents}
+  alias Tightbeam.{DB, ProviderAccounts, Recognition, ToolCalls, TurnEvents}
   alias Tightbeam.DB.Txn
   alias Tightbeam.Schema
   alias Tightbeam.Schema.RouteIdentifiers
@@ -29,6 +29,7 @@ defmodule Tightbeam.Schema.UpgradePlan do
     harness_recovery_notices: "harness-recovery-notices/v1",
     pending_recognition: "0.1.9/pending-recognition-v1",
     pending_recognition_fact_wait: "0.1.15/pending-recognition-fact-wait-v1",
+    pending_recognition_data_format: "pending-recognition-data-format/v1",
     row_reaction_cancellation: "row-reaction-cancellation/v1",
     retirement_cancellation: "retirement-continuation-cancellation/v1"
   ]
@@ -94,7 +95,8 @@ defmodule Tightbeam.Schema.UpgradePlan do
           ),
         route_identifiers_rebuild?: RouteIdentifiers.rebuild_required?(txn),
         provider_accounts: provider_accounts_shape(txn),
-        harness_health: harness_health_shape(txn)
+        harness_health: harness_health_shape(txn),
+        pending_recognition_data_format: recognition_data_format(txn, db, liveness_markers)
       }
     end)
   end
@@ -149,6 +151,7 @@ defmodule Tightbeam.Schema.UpgradePlan do
           {:marker, :cron_wake},
           {:marker, :pending_recognition},
           {:marker, :pending_recognition_fact_wait},
+          {:marker, :pending_recognition_data_format},
           {:marker, :effort_holder_activity_cancellation},
           {:marker, :row_reaction_cancellation}
         ])
@@ -305,6 +308,24 @@ defmodule Tightbeam.Schema.UpgradePlan do
   end
 
   defp harness_health_step(_snapshot, _stamp, _phase), do: nil
+
+  defp recognition_data_format(txn, db, markers) do
+    in_memory? = Recognition.in_memory_owner?(db)
+
+    cond do
+      markers.pending_recognition_data_format ->
+        :applied
+
+      not in_memory? and not markers.pending_recognition and
+          not table_exists?(txn, "pending_recognition") ->
+        # The earlier recognition migration creates the on-disk format-1
+        # table before the data-format migration qualifies it.
+        :format_1
+
+      true ->
+        Recognition.data_format_predecessor!(txn, in_memory?)
+    end
+  end
 
   defp provider_accounts_shape(txn) do
     if ProviderAccounts.enabled?() do
