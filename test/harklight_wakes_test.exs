@@ -2406,7 +2406,11 @@ defmodule Tightbeam.HarklightWakesTest do
 
     cases = [
       {Map.delete(valid, :message_type), "harklight_type_required", "--type is required"},
-      {Map.put(valid, :message_type, "notice"), "harklight_type_invalid", "fyi or request"},
+      {
+        Map.put(valid, :message_type, "notice"),
+        "harklight_type_invalid",
+        "--type must be fyi, request, or progress"
+      },
       {
         Map.merge(valid, %{message_type: "fyi", reply: false, choices: ["Ship"]}),
         "harklight_fyi_has_answer_controls",
