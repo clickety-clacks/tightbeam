@@ -602,6 +602,26 @@ defmodule Tightbeam.Acp.AdapterTest do
         capture(m);
         const text = m.params.prompt?.[0]?.text;
         if (unloadedFork(sid)) return sessionNotFound(m.id);
+        if (failMode === "strict-resume-permissions") {
+          if (text === "request permission") {
+            pendingPrompt = m.id;
+            permissionSession = sid;
+            return send({ id: 501, method: "session/request_permission", params: {
+              sessionId: sid,
+              toolCall: {
+                toolCallId: "scratch-command",
+                kind: "execute",
+                name: "run_command",
+                rawInput: { CommandLine: "/usr/bin/true" }
+              },
+              options: [{ optionId: "allow", kind: "allow_once" }]
+            } });
+          }
+          send({ method: "session/update", params: { sessionId: sid, update: {
+            sessionUpdate: "agent_message_chunk", content: { type: "text", text: "no tool" }
+          } } });
+          return send({ id: m.id, result: { stopReason: "end_turn" } });
+        }
         if (failMode === "strict-resume-lifecycle" && text === "permission fixture") {
           pendingPrompt = m.id;
           permissionSession = sid;
@@ -934,6 +954,65 @@ defmodule Tightbeam.Acp.AdapterTest do
     refute Enum.any?(captured_requests(capture), &(&1["method"] == "session/set_mode"))
     refute Enum.any?(captured_requests(first_capture), &(&1["method"] == "session/set_mode"))
     refute Enum.any?(captured_requests(capture), &(&1["method"] == "session/new"))
+  end
+
+  test "Antigravity keeps approval tied to the workspace from session/new and the current prompt" do
+    root = Path.join(System.tmp_dir!(), "antigravity-cwd-#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm_rf!(root) end)
+    original = Path.join(root, "original")
+    reopened = Path.join(root, "reopened")
+    original_wiring = antigravity_test_wiring(original)
+    reopened_wiring = antigravity_test_wiring(reopened)
+    wire_antigravity_identity(original, original_wiring, "original identity")
+    wire_antigravity_identity(reopened, reopened_wiring, "reopened identity")
+
+    opts = [
+      harness: :antigravity,
+      fail_mode: "strict-resume-permissions",
+      identity_hooks: %{original => original_wiring, reopened => reopened_wiring}
+    ]
+
+    {adapter, capture} = start_adapter(opts)
+    assert {:ok, sid} = Adapter.new_session(adapter, nil, original, [], "original identity")
+
+    original_prompt = [
+      served_identity_digest: fn -> Antigravity.identity_digest("original identity") end
+    ]
+
+    original_grant = %{kind: "execute", command_line: "/usr/bin/true", cwd: original}
+    approved = Keyword.put(original_prompt, :antigravity_permission_grants, [original_grant])
+
+    assert {:ok, %{text: "[allow]"}} = Adapter.prompt(adapter, sid, "request permission", approved)
+    assert {:ok, %{text: "no tool"}} = Adapter.prompt(adapter, sid, "no tool request", approved)
+
+    assert {:ok, %{text: "[cancelled]"}} =
+             Adapter.prompt(adapter, sid, "request permission", original_prompt)
+
+    assert {:ok, :unknown} =
+             Adapter.load_session(adapter, sid, nil, reopened, [], "reopened identity")
+
+    reopened_grant = %{original_grant | cwd: reopened}
+
+    assert {:ok, %{text: "[cancelled]"}} =
+             Adapter.prompt(adapter, sid, "request permission",
+               served_identity_digest: fn -> Antigravity.identity_digest("reopened identity") end,
+               antigravity_permission_grants: [reopened_grant]
+             )
+
+    assert Enum.any?(captured_requests(capture), fn rpc ->
+             rpc["method"] == "session/resume" and rpc["cwd"] == reopened
+           end)
+
+    {fresh, fresh_capture} = start_adapter(opts)
+
+    assert {:ok, :unknown} =
+             Adapter.load_session(fresh, sid, nil, original, [], "original identity")
+
+    assert {:ok, %{text: "[cancelled]"}} =
+             Adapter.prompt(fresh, sid, "request permission", approved)
+
+    assert Enum.any?(captured_requests(fresh_capture), &(&1["method"] == "session/prompt"))
+    refute Enum.any?(captured_requests(fresh_capture), &(&1["method"] == "session/new"))
   end
 
   test "advertised close controls explicit close and failed-new cleanup" do

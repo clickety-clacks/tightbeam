@@ -122,6 +122,20 @@ defmodule Tightbeam.Acp.ConnTest do
                prompt_deadline: :infinity,
                permission_grants: [grant]
              )
+
+    incomplete = [%{}, %{"Path" => "/scratch/write-marker"}, %{"Content" => "approved bytes"}]
+
+    for raw <- incomplete do
+      bad_write = put_in(write_request, ["toolCall", "rawInput"], raw)
+
+      assert {:ok, %{"answers" => ["cancelled"]}} =
+               Conn.request(conn, "session/prompt", %{params | permissionFixtures: [bad_write]},
+                 owner: self(),
+                 prompt_deadline: :infinity,
+                 permission_workspace: "/scratch",
+                 permission_grants: [%{write_grant | raw_input: raw}]
+               )
+    end
   end
 
   test "successful and rejected requests report dispatch only after the write" do

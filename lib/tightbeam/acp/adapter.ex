@@ -67,6 +67,7 @@ defmodule Tightbeam.Acp.Adapter do
     :launch_identity_status,
     :identity_hooks,
     identity_sessions: %{},
+    permission_origins: %{},
     reopen_method: {:ok, "session/load"},
     close_supported: true,
     preserve_native_policy: false,
@@ -773,6 +774,7 @@ defmodule Tightbeam.Acp.Adapter do
     residency = [
       :known,
       :identity_sessions,
+      :permission_origins,
       :models,
       :context_usage,
       :unprompted,
@@ -953,6 +955,7 @@ defmodule Tightbeam.Acp.Adapter do
           state
           | known: MapSet.delete(state.known, sid),
             identity_sessions: Map.delete(state.identity_sessions, sid),
+            permission_origins: Map.delete(state.permission_origins, sid),
             models: Map.delete(state.models, sid),
             context_usage: Map.delete(state.context_usage, sid),
             tool_turns: Map.delete(state.tool_turns, sid),
@@ -1258,6 +1261,7 @@ defmodule Tightbeam.Acp.Adapter do
             |> put_in([Access.key(:known)], MapSet.put(state.known, sid))
             |> remember_model(sid, applied_model)
             |> remember_identity(sid, identity)
+            |> remember_permission_origin(sid, identity)
             |> remember_switchable_models(sid, result)
             |> remember_config_options(sid, result)
             |> remember_reported_config(sid, reported)
@@ -1562,7 +1566,7 @@ defmodule Tightbeam.Acp.Adapter do
             max_request_bytes: Keyword.get(opts, :max_request_bytes),
             submission_harness: submission_harness(state.harness),
             permission_grants: antigravity_permission_grants(state, opts),
-            permission_workspace: state.identity_sessions[sid],
+            permission_workspace: permission_workspace(state, sid),
             notify_dispatched: {parent, dispatched}
           )
 
@@ -1646,6 +1650,23 @@ defmodule Tightbeam.Acp.Adapter do
     do: Keyword.get(opts, :antigravity_permission_grants, [])
 
   defp antigravity_permission_grants(_state, _opts), do: []
+
+  # Only session/new establishes an approval workspace. Reopen can verify
+  # identity elsewhere, but cannot replace the original approval binding.
+  defp remember_permission_origin(state, _sid, nil), do: state
+
+  defp remember_permission_origin(state, sid, cwd),
+    do: %{state | permission_origins: Map.put_new(state.permission_origins, sid, cwd)}
+
+  defp permission_workspace(state, sid) do
+    case state.permission_origins[sid] do
+      cwd when is_binary(cwd) ->
+        if state.identity_sessions[sid] == cwd, do: cwd
+
+      nil ->
+        nil
+    end
+  end
 
   defp submission_harness(:antigravity), do: nil
   defp submission_harness(harness), do: harness

@@ -40,7 +40,16 @@ defmodule Tightbeam.Harness.Antigravity.Permission do
       Map.drop(raw, ["Cwd", "WaitMsBeforeAsync", "toolSummary"]) == %{"CommandLine" => command}
   end
 
-  defp matches?(%{kind: "edit", raw_input: raw, cwd: cwd}, "edit", raw, cwd), do: true
+  defp matches?(
+         %{kind: "edit", raw_input: %{"Path" => path, "Content" => content} = raw, cwd: cwd},
+         "edit",
+         raw,
+         cwd
+       )
+       when map_size(raw) == 2 and is_binary(path) and is_binary(content) do
+    path != "/" and Path.type(path) == :absolute
+  end
+
   defp matches?(_grant, _kind, _raw, _cwd), do: false
 
   defp valid_option?(%{"optionId" => id, "kind" => kind}),
