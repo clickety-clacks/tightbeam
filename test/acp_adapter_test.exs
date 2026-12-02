@@ -913,7 +913,7 @@ defmodule Tightbeam.Acp.AdapterTest do
 
     native = Path.join(workspace, "native-hooks.json")
     File.write!(native, saved_hooks)
-    File.symlink!(native, hooks)
+    assert :ok = File.ln_s(native, hooks)
 
     assert {:error, {:acp_request_not_dispatched, :antigravity_identity_hook_unverified}} =
              Adapter.prompt(first, sid, "symlink hook must not dispatch", prompt_options)
