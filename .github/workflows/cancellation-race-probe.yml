@@ -20,7 +20,7 @@ jobs:
     timeout-minutes: 35
     env:
       TARGET_SHA: 4a7d00369c18204db58ade8f8427afe4e8a80365
-      TIGHTBEAM_BASE_DIR: ${{ runner.temp }}/tightbeam-cancel-probe
+      TIGHTBEAM_BASE_DIR: /tmp/tightbeam-cancel-probe
     steps:
       - name: Checkout isolated workflow harness
         uses: actions/checkout@v4
