@@ -3616,7 +3616,10 @@ defmodule Tightbeam.Gateway do
 
       session ->
         canonical_session = StateResources.session(session)
-        _ = ensure_status_residency(config, db, session)
+        enabled = not is_nil(Harness.enabled_module(session.harness))
+
+        {catalog, catalog_health, runtime_projection, fast_projection, credential_kind} =
+          session_status_runtime(config, db, session, enabled)
 
         {:ok, [[depth]]} =
           DB.query(
@@ -3649,9 +3652,7 @@ defmodule Tightbeam.Gateway do
             preferences -> Enum.map(preferences, &wire_preference/1)
           end
 
-        {catalog, catalog_health} = ModelCatalog.get(session.host, session.harness, ModelCatalog)
         unsupported = fn reason -> %{supported: false, reason: reason} end
-        runtime_projection = live_runtime_projection(db, session)
         runtime_model = runtime_projection.model
 
         current_efforts =
@@ -3677,9 +3678,6 @@ defmodule Tightbeam.Gateway do
                 options: Enum.map(efforts, &%{title: &1, value: &1, enabled: true})
               }
           end
-
-        credential_kind = credential_kind(session)
-        fast_projection = live_fast_projection(db, session)
 
         fast_capability =
           case fast_projection.fast_status do
@@ -3726,17 +3724,22 @@ defmodule Tightbeam.Gateway do
           approval: nil,
           capabilities: %{
             cancelCurrentRun: %{supported: true},
-            setModel: %{
-              supported: true,
-              options:
-                Enum.map(
-                  catalog,
-                  &Map.merge(
-                    %{title: &1.name, value: wire_identity(&1), enabled: true},
-                    wire_model(&1)
-                  )
-                )
-            },
+            setModel:
+              if enabled do
+                %{
+                  supported: true,
+                  options:
+                    Enum.map(
+                      catalog,
+                      &Map.merge(
+                        %{title: &1.name, value: wire_identity(&1), enabled: true},
+                        wire_model(&1)
+                      )
+                    )
+                }
+              else
+                unsupported.("resident harness is not enabled")
+              end,
             setThinking: unsupported.("thinking control lands in a later milestone"),
             setReasoning: reasoning_capability,
             setFastMode: fast_capability,
@@ -3744,7 +3747,7 @@ defmodule Tightbeam.Gateway do
             setHarness: canonical_session["capabilities"]["setHarness"],
             setVerbosity: unsupported.("not supported"),
             canCancelCurrentRun: true,
-            canChangeModel: true,
+            canChangeModel: enabled,
             canChangeReasoning: current_efforts != [],
             canChangeFastMode: fast_projection.fast_status == "known",
             canChangeVerbosity: false,
@@ -3752,7 +3755,7 @@ defmodule Tightbeam.Gateway do
           },
           modelCatalog:
             %{
-              available: true,
+              available: enabled,
               # Client Model decoder REQUIRES id + provider + ref (id is the
               # stable identity; ref doubles as it here). One row per vendor
               # model — including each context variant, which is part of the
@@ -3761,7 +3764,10 @@ defmodule Tightbeam.Gateway do
               models:
                 Enum.map(
                   catalog,
-                  &Map.merge(%{name: &1.name, provider: session.provider}, wire_model(&1))
+                  &Map.merge(
+                    %{name: &1.name, provider: Atom.to_string(&1.provider)},
+                    wire_model(&1)
+                  )
                 )
             }
             |> maybe_put(:partial, if(match?({:incomplete, _, _}, catalog_health), do: true)),
@@ -3791,6 +3797,29 @@ defmodule Tightbeam.Gateway do
           _kind ->
             payload
         end
+    end
+  end
+
+  defp session_status_runtime(config, db, session, true) do
+    _ = ensure_status_residency(config, db, session)
+    {catalog, health} = ModelCatalog.get(session.host, session.harness, ModelCatalog)
+
+    {catalog, health, live_runtime_projection(db, session), live_fast_projection(db, session),
+     credential_kind(session)}
+  end
+
+  defp session_status_runtime(_config, _db, session, false) do
+    {[], :unavailable, %{status: "unknown", model: nil, label: nil},
+     %{fast: nil, fast_status: "unknown"}, dormant_credential_kind(session)}
+  end
+
+  defp dormant_credential_kind(session) do
+    with module when not is_nil(module) <- Harness.known_module(session.harness),
+         provider when not is_nil(provider) <-
+           Enum.find(Harness.credential_providers(module), fn provider ->
+             session.provider == Atom.to_string(provider)
+           end) do
+      credential_kind(session.host, provider)
     end
   end
 
@@ -4026,9 +4055,11 @@ defmodule Tightbeam.Gateway do
   # credential on that host for that provider, which is a different sentence from
   # "there is one and it stopped working" — and a client watching the field
   # simply vanish could not tell either from a decoder change.
-  defp credential_kind(session) do
-    provider = session_credential_provider(session)
-    server = Tightbeam.Credentials.server(session.host)
+  defp credential_kind(session),
+    do: credential_kind(session.host, session_credential_provider(session))
+
+  defp credential_kind(host, provider) do
+    server = Tightbeam.Credentials.server(host)
 
     case GenServer.whereis(server) do
       nil ->
