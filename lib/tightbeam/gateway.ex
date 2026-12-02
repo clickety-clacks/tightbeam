@@ -9640,7 +9640,7 @@ defmodule Tightbeam.Gateway do
       {:ok, overrides} ->
         harness = p[:harness] || archetype.defaults[:harness] || defaults.harness
 
-        case spawn_harness_module(harness) do
+        case enabled_spawn_harness(harness) do
           {:error, denial} ->
             denial
 
@@ -9661,16 +9661,18 @@ defmodule Tightbeam.Gateway do
     end
   end
 
-  defp spawn_harness_module(harness) when is_atom(harness), do: {:ok, Harness.module!(harness)}
+  defp enabled_spawn_harness(harness) do
+    case Harness.enabled_module(harness) do
+      nil when is_binary(harness) or is_atom(harness) ->
+        {:error, %{code: "unknown_harness", message: "unknown harness: #{harness}"}}
 
-  defp spawn_harness_module(harness) when is_binary(harness) do
-    case Enum.find(Harness.all(), &(&1.wire_name() == harness)) do
-      nil -> {:error, %{code: "unknown_harness", message: "unknown harness: #{harness}"}}
-      module -> {:ok, module}
+      nil ->
+        {:error, %{code: "unknown_harness", message: "expected a registered harness name"}}
+
+      module ->
+        {:ok, module}
     end
   end
-
-  defp spawn_harness_module(harness), do: {:ok, Harness.parse!(harness)}
 
   defp resolve_spawn_host(config, db, archetype, %{host: host} = p, module, default_model)
        when is_binary(host) do
@@ -9833,31 +9835,22 @@ defmodule Tightbeam.Gateway do
       (first_entry && first_entry.harness) || archetype.defaults[:harness] ||
         defaults(config, db).harness
 
-    module =
-      if is_atom(named_harness),
-        do: Harness.module!(named_harness),
-        else: Harness.parse!(named_harness)
-
-    harness = module.wire_name()
-
-    {:ok, routed} = route_requested_model(host, harness, model)
-
-    route_harness = routed.harness
-    route_module = Harness.parse!(route_harness)
-
-    with nil <- TerminalCredentialFailure.get_open(db, host, route_harness),
-         :ok <- validate_credential(config, route_harness, host, model),
+    with {:ok, module} <- enabled_spawn_harness(named_harness),
+         harness = module.wire_name(),
+         {:ok, routed} <- route_requested_model(host, harness, model),
+         nil <- TerminalCredentialFailure.get_open(db, host, harness),
+         :ok <- validate_credential(config, harness, host, model),
          :ok <-
            Spinup.ensure_ready(
              config,
-             route_module.id(),
+             module.id(),
              host,
-             spinup_opts(config, db, route_harness, host, model)
+             spinup_opts(config, db, harness, host, model)
            ) do
       {:ok,
        %{
          host: host,
-         harness: route_harness,
+         harness: harness,
          provider: routed.provider,
          model: model,
          routed: routed
@@ -10330,7 +10323,7 @@ defmodule Tightbeam.Gateway do
 
           {:ok, session} ->
             harness = p.harness
-            module = Enum.find(Harness.all(), &(&1.wire_name() == harness))
+            module = Harness.enabled_module(harness)
 
             cond do
               is_nil(module) ->

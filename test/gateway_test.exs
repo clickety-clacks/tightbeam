@@ -5748,6 +5748,59 @@ defmodule Tightbeam.GatewayTest do
     assert %{harness: "claude", host: "testhost-d"} = Org.get(ctx.db, key)
   end
 
+  test "spawn refuses a first preference that became disabled after manifest load", ctx do
+    previous = Application.get_env(:tightbeam, :enabled_dormant_harnesses)
+
+    on_exit(fn ->
+      if previous,
+        do: Application.put_env(:tightbeam, :enabled_dormant_harnesses, previous),
+        else: Application.delete_env(:tightbeam, :enabled_dormant_harnesses)
+    end)
+
+    Application.put_env(:tightbeam, :enabled_dormant_harnesses, [:cursor])
+    base_dir = placement_test_base("spawn-disabled-first-preference", ["testhost"])
+    manifest = Path.join([base_dir, "identity", "archetypes", "default.toml"])
+
+    File.write!(
+      manifest,
+      File.read!(manifest) <>
+        """
+
+        [[model_preferences]]
+        harness = "cursor"
+        model = "auto"
+
+        [[model_preferences]]
+        harness = "claude"
+        model = "claude-fable-5"
+        """
+    )
+
+    Archetypes.load!(base_dir)
+
+    register_hosts(ctx.db, %{
+      "testhost" => %{ssh: "testhost", base_dir: "/srv/test", cli_bin: nil}
+    })
+
+    Application.put_env(:tightbeam, :enabled_dormant_harnesses, [])
+    spawn = Gateway.handlers(gateway_config(base_dir, ctx.db, 0))["spawn"]
+    counts = spawn_creation_counts(ctx.db)
+
+    assert %{code: "config_denied", detail: %{code: "unknown_harness"}} =
+             spawn.(%{
+               origin: "user:flynn",
+               session_key: nil,
+               params: %{
+                 display_name: "Disabled first preference",
+                 host: "testhost",
+                 idempotency_key: "disabled-first-preference"
+               }
+             })
+
+    assert spawn_creation_counts(ctx.db) == counts
+    assert Idempotency.get(ctx.db, "flynn", "spawn", "disabled-first-preference") == nil
+  end
+
   test "spawn allows other fence scopes and running launches, and replays success after a fence",
        ctx do
     base_dir = role_test_base("spawn-fence-scopes")
@@ -6094,6 +6147,59 @@ defmodule Tightbeam.GatewayTest do
 
     assert File.read!(Path.join(fixture_home, "fixture.json")) == "fixture-token"
     assert {:ok, %{type: :regular}} = File.lstat(Path.join(fixture_home, "fixture.json"))
+  end
+
+  test "spawn and harness switch refuse disabled and unknown selections before writing", ctx do
+    previous = Application.fetch_env(:tightbeam, :enabled_dormant_harnesses)
+    Application.put_env(:tightbeam, :enabled_dormant_harnesses, [])
+
+    on_exit(fn ->
+      case previous do
+        {:ok, enabled} -> Application.put_env(:tightbeam, :enabled_dormant_harnesses, enabled)
+        :error -> Application.delete_env(:tightbeam, :enabled_dormant_harnesses)
+      end
+    end)
+
+    base_dir = role_test_base("spawn-disabled-harness")
+    Archetypes.load!(base_dir)
+    config = gateway_config(base_dir, ctx.db, 0)
+    handlers = Gateway.handlers(config)
+    default_handlers = Gateway.handlers(%{config | default_harness: :cursor})
+    counts = spawn_creation_counts(ctx.db)
+    before = Org.get(ctx.db, "k1")
+
+    for {spawn, harness, expected} <- [
+          {default_handlers["spawn"], nil, "cursor"},
+          {handlers["spawn"], "cursor", "cursor"},
+          {handlers["spawn"], "unregistered-harness", "unregistered-harness"}
+        ] do
+      params = %{
+        display_name: "Unavailable harness",
+        handle: "unavailable-harness",
+        idempotency_key: "unavailable-harness"
+      }
+
+      params = if harness, do: Map.put(params, :harness, harness), else: params
+
+      assert %{code: "unknown_harness", message: message} =
+               spawn.(%{origin: "user:flynn", session_key: nil, params: params})
+
+      assert message == "unknown harness: #{expected}"
+    end
+
+    for harness <- ["cursor", "unregistered-harness"] do
+      assert %{code: "unknown_harness"} =
+               handlers["tune"].(%{
+                 origin: "user:flynn",
+                 session_key: "k1",
+                 params: %{setting: "set_harness", harness: harness}
+               })
+    end
+
+    assert spawn_creation_counts(ctx.db) == counts
+    assert Roles.get(ctx.db, "unavailable-harness") == nil
+    assert Idempotency.get(ctx.db, "flynn", "spawn", "unavailable-harness") == nil
+    assert Org.get(ctx.db, "k1") == before
   end
 
   test "spawn staffing an item with no recorded delivery owner states it as an FYI", ctx do
