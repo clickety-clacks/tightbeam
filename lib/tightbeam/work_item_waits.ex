@@ -314,7 +314,6 @@ defmodule Tightbeam.WorkItemWaits do
         )
 
         readdress_in_txn(txn, wake_id)
-        Tightbeam.HolderProd.changed_in_txn(txn)
 
         RowReactions.observe_work_item_in_txn(
           txn,
@@ -396,9 +395,13 @@ defmodule Tightbeam.WorkItemWaits do
 
   def readdress_item_in_txn(txn, item_id, source) do
     if enabled?() do
-      case Txn.q(txn, "SELECT wakeId FROM work_item_waits WHERE workItemId=?1 AND releasedAt IS NULL", [
-             item_id
-           ]) do
+      case Txn.q(
+             txn,
+             "SELECT wakeId FROM work_item_waits WHERE workItemId=?1 AND releasedAt IS NULL",
+             [
+               item_id
+             ]
+           ) do
         [[wake_id]] -> readdress_in_txn(txn, wake_id, source)
         [] -> :ok
       end

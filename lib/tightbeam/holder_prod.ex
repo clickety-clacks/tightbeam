@@ -153,15 +153,20 @@ defmodule Tightbeam.HolderProd do
     with %{mode: "sending"} = settings <- HolderProdConfig.scheduler_settings(txn),
          [%{holder: holder, episode: episode, wake: id, since: since, possible: true}] <-
            candidates(txn, wake.assignment_id, at, false),
-         true <- holder == wake.session_key and episode == wake.obligation_ref and id == wake.wake_id,
+         true <-
+           holder == wake.session_key and episode == wake.obligation_ref and id == wake.wake_id,
          true <- delivered_in_hour(txn, at) < settings.cap do
       last_sent =
-        case Txn.q(txn, """
-             SELECT w.firedAt FROM assignment_holder_prod_attempts n
-             JOIN wakes w ON w.wakeId=n.wakeId
-             WHERE n.episodeId=?1 AND w.deliveredTurnSeq IS NOT NULL
-             ORDER BY n.id DESC LIMIT 1
-             """, [episode]) do
+        case Txn.q(
+               txn,
+               """
+               SELECT w.firedAt FROM assignment_holder_prod_attempts n
+               JOIN wakes w ON w.wakeId=n.wakeId
+               WHERE n.episodeId=?1 AND w.deliveredTurnSeq IS NOT NULL
+               ORDER BY n.id DESC LIMIT 1
+               """,
+               [episode]
+             ) do
           [[sent_at]] -> sent_at
           [] -> nil
         end
@@ -442,16 +447,20 @@ defmodule Tightbeam.HolderProd do
   end
 
   defp pending_holder?(txn, holder) do
-    Txn.q(txn, """
-    SELECT 1 FROM wakes INDEXED BY holder_prod_pending
-    WHERE sessionKey=?1 AND #{@pending_prod}
-    UNION ALL
-    SELECT 1 FROM turns t INDEXED BY turns_pending
-    CROSS JOIN wakes w INDEXED BY wakes_delivered_turn ON w.deliveredTurnSeq=t.seq
-    WHERE t.status='queued' AND t.status IN ('queued','running')
-      AND t.sessionKey=?1 AND #{@joined_prod_wake}
-    LIMIT 1
-    """, [holder]) != []
+    Txn.q(
+      txn,
+      """
+      SELECT 1 FROM wakes INDEXED BY holder_prod_pending
+      WHERE sessionKey=?1 AND #{@pending_prod}
+      UNION ALL
+      SELECT 1 FROM turns t INDEXED BY turns_pending
+      CROSS JOIN wakes w INDEXED BY wakes_delivered_turn ON w.deliveredTurnSeq=t.seq
+      WHERE t.status='queued' AND t.status IN ('queued','running')
+        AND t.sessionKey=?1 AND #{@joined_prod_wake}
+      LIMIT 1
+      """,
+      [holder]
+    ) != []
   end
 
   defp slots(_txn, _at, %{mode: "off"}), do: 0
@@ -460,10 +469,14 @@ defmodule Tightbeam.HolderProd do
     used =
       if settings.mode == "report-only" do
         [[n]] =
-          Txn.q(txn, """
-          SELECT COUNT(*) FROM assignment_holder_prod_attempts
-          WHERE wakeId IS NULL AND admittedAt>?1
-          """, [at - @hour_ms])
+          Txn.q(
+            txn,
+            """
+            SELECT COUNT(*) FROM assignment_holder_prod_attempts
+            WHERE wakeId IS NULL AND admittedAt>?1
+            """,
+            [at - @hour_ms]
+          )
 
         n
       else
@@ -482,16 +495,21 @@ defmodule Tightbeam.HolderProd do
   # cannot burst past the cap. Report-only uses a separate simulated budget.
   defp delivered_in_hour(txn, at) do
     [[count]] =
-      Txn.q(txn, """
-      SELECT COUNT(*) FROM wakes INDEXED BY holder_prod_wake_delivery
-      WHERE firedAt>?1 AND deliveredTurnSeq IS NOT NULL AND #{@prod_wake}
-      """, [at - @hour_ms])
+      Txn.q(
+        txn,
+        """
+        SELECT COUNT(*) FROM wakes INDEXED BY holder_prod_wake_delivery
+        WHERE firedAt>?1 AND deliveredTurnSeq IS NOT NULL AND #{@prod_wake}
+        """,
+        [at - @hour_ms]
+      )
 
     count
   end
 
   defp admit_in_txn(txn, candidate, at, settings) do
     repeat = (candidate.repeat || -1) + 1
+
     wake_id =
       if settings.mode == "report-only" do
         Tightbeam.EventLog.lifecycle_in_txn(
@@ -584,13 +602,22 @@ defmodule Tightbeam.HolderProd do
 
   @single_candidate @candidates
                     |> String.replace("/* assignment_filter */", "AND a.id=?1")
-                    |> String.replace("/* pending_assignment_filter */", "AND (w.assignmentId=?1 OR w.assignmentId IS NULL)")
+                    |> String.replace(
+                      "/* pending_assignment_filter */",
+                      "AND (w.assignmentId=?1 OR w.assignmentId IS NULL)"
+                    )
 
   defp candidates(txn, assignment_id, at, report_only) do
     query = if is_nil(assignment_id), do: @candidates, else: @single_candidate
 
     txn
-    |> Txn.q(query, [assignment_id, @marker, at, if(report_only, do: 1, else: 0), if(Tightbeam.WorkItemWaits.enabled?(), do: 1, else: 0)])
+    |> Txn.q(query, [
+      assignment_id,
+      @marker,
+      at,
+      if(report_only, do: 1, else: 0),
+      if(Tightbeam.WorkItemWaits.enabled?(), do: 1, else: 0)
+    ])
     |> Enum.map(fn [
                      id,
                      holder,

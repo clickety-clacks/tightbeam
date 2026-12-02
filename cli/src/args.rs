@@ -3065,9 +3065,7 @@ fn parse_with_optional_catalog(
                         .iter()
                         .any(|f| flags.contains_key(*f))
                 {
-                    return Err(
-                        "Progress requires FYI without choices or answer-ui".to_owned()
-                    );
+                    return Err("Progress requires FYI without choices or answer-ui".to_owned());
                 }
             } else if progress_stage.is_some() || progress_note.is_some() {
                 return Err("--progress-stage and --progress-note require --progress".to_owned());
@@ -4828,13 +4826,21 @@ fn parse_with_optional_catalog(
         "holder-prod-report" => {
             closed_command_flags("holder-prod-report", flags, &["since", "until"])?;
             if parsed.positional.len() != 1 {
-                return Err("usage: tightbeam holder-prod-report [--since <epochMs>] [--until <epochMs>]".to_owned());
+                return Err(
+                    "usage: tightbeam holder-prod-report [--since <epochMs>] [--until <epochMs>]"
+                        .to_owned(),
+                );
             }
             let time = |flag: &str| {
                 flags
                     .get(flag)
-                    .map(|value| value.parse::<i64>().ok().filter(|ms| *ms >= 0)
-                        .ok_or_else(|| format!("--{flag} needs a Unix millisecond timestamp")))
+                    .map(|value| {
+                        value
+                            .parse::<i64>()
+                            .ok()
+                            .filter(|ms| *ms >= 0)
+                            .ok_or_else(|| format!("--{flag} needs a Unix millisecond timestamp"))
+                    })
                     .transpose()
             };
             Ok(Command::HolderProdReport {
