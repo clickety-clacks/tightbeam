@@ -2,7 +2,7 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
   use Tightbeam.TestCase, async: false
 
   alias Tightbeam.{DB, GuardRuntimeFixture, LiveBaseAdmission, Schema}
-  alias Tightbeam.Schema.{RouteIdentifiers, UpgradePlan}
+  alias Tightbeam.Schema.UpgradePlan
 
   for fixture <- Path.wildcard(Path.join(__DIR__, "fixtures/releases/*.sql")) do
     @tag :tmp_dir
@@ -125,7 +125,7 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
   defp observed_upgrade(db) do
     # Observe mutations inside the production transaction. Calls to the
     # migration entry points also occur on the no-op branches.
-    calls = [{RouteIdentifiers, :swap_table, 3}, {DB.Txn, :q, 3}]
+    calls = [{Exqlite.Sqlite3, :execute, 2}, {DB.Txn, :q, 3}]
     for call <- calls, do: assert(1 == :erlang.trace_pattern(call, true, [:local]))
     assert 1 == :erlang.trace(db, true, [:call])
     assert {:ok, [[stamp]]} = DB.query(db, "SELECT shape FROM schema_stamp")
@@ -142,15 +142,9 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
 
   defp collect_steps(db, barrier, stamp, steps) do
     receive do
-      {:trace, ^db, :call, {RouteIdentifiers, :swap_table, _args}} ->
-        step = %{
-          selected_by: {:stored_shape, :route_identifiers},
-          predecessor: :restricted,
-          target: :open
-        }
-
-        updated = if List.first(steps) == step, do: steps, else: [step | steps]
-        collect_steps(db, barrier, stamp, updated)
+      {:trace, ^db, :call, {Exqlite.Sqlite3, :execute, [_conn, sql]}} ->
+        {next_stamp, next_steps} = observe_query(sql, [], stamp, steps)
+        collect_steps(db, barrier, next_stamp, next_steps)
 
       {:trace, ^db, :call, {DB.Txn, :q, [_txn, sql, params]}} ->
         {next_stamp, next_steps} = observe_query(sql, params, stamp, steps)
@@ -199,5 +193,31 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
     end
   end
 
-  defp observe_query(_sql, _params, stamp, steps), do: {stamp, steps}
+  defp observe_query("ALTER TABLE " <> sql, [], stamp, steps)
+       when sql in [
+              "sessions_route_identifiers_v1 RENAME TO sessions",
+              "subagent_markers_route_identifiers_v1 RENAME TO subagent_markers"
+            ] do
+    step = %{
+      selected_by: {:stored_shape, :route_identifiers},
+      predecessor: :restricted,
+      target: :open
+    }
+
+    if List.first(steps) == step, do: {stamp, steps}, else: {stamp, [step | steps]}
+  end
+
+  defp observe_query(drop, [], stamp, steps)
+       when drop in ["DROP TABLE sessions", "DROP TABLE subagent_markers"],
+       do: {stamp, steps}
+
+  defp observe_query(sql, _params, stamp, steps) do
+    # Fail the comparison if a new destructive change is introduced without a
+    # corresponding observation. Routine IF NOT EXISTS bootstrap is idempotent.
+    if String.starts_with?(sql, ["ALTER TABLE", "DROP TABLE", "DROP TRIGGER", "UPDATE sqlite_master"]) do
+      {stamp, [{:unrecognized_schema_transition, sql} | steps]}
+    else
+      {stamp, steps}
+    end
+  end
 end
