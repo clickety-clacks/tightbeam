@@ -392,7 +392,7 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
     end
   end
 
-  defp boot_log(output), do: output |> Enum.take(30) |> Enum.reverse() |> Enum.join("\n")
+  defp boot_log(output), do: output |> Enum.reverse() |> Enum.join("\n")
 
   defp assert_upgrade(runtime, db, original) do
     {status, ready?, output} = await_exit(boot(runtime, db, false))
