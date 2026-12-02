@@ -12073,8 +12073,8 @@ defmodule Tightbeam.HarklightWakesTest do
         end
     end
 
-    :ok = :sys.install(pid, {id, debug, nil})
-    current = :sys.get_state(pid)
+    :ok = :sys.install(pid, {id, debug, nil}, @manager_event_bound_ms)
+    current = :sys.get_state(pid, @manager_event_bound_ms)
 
     state =
       if ready?.(current) do
@@ -12084,7 +12084,7 @@ defmodule Tightbeam.HarklightWakesTest do
         state
       end
 
-    :ok = :sys.remove(pid, id)
+    :ok = :sys.remove(pid, id, @manager_event_bound_ms)
     state
   end
 
