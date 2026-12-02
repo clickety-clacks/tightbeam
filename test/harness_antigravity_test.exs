@@ -115,7 +115,31 @@ defmodule Tightbeam.Harness.AntigravityTest do
     assert :ok = Antigravity.check_identity_wiring(root, wiring, digest)
     assert JSON.decode!(File.read!(hooks)) == configured
 
+    invoke = fn ->
+      request = JSON.encode!(%{hookEventName: "PreInvocation", cwd: root})
+
+      {result, 0} =
+        System.cmd("/bin/sh", [
+          "-c",
+          ~S/printf '%s' "$1" | "$2" -I "$3" invoke "$4" "$5" "$6"/,
+          "hook-fixture",
+          request,
+          python,
+          wrapper,
+          root,
+          identity,
+          digest
+        ])
+
+      JSON.decode!(result)
+    end
+
+    assert %{"injectSteps" => [%{"systemMessage" => %{"systemMessage" => ^guidance}}]} =
+             invoke.()
+
     File.write!(identity, "stale guidance")
+    assert %{"terminationBehavior" => "terminate"} = invoke.()
+
     assert {:error, :antigravity_identity_hook_unverified} =
              Antigravity.check_identity_wiring(root, wiring, digest)
 

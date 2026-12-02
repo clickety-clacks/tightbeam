@@ -1151,7 +1151,7 @@ defmodule Tightbeam.Acp.Adapter do
     digest = Antigravity.identity_digest(guidance)
 
     with :ok <- Antigravity.check_identity_wiring(cwd, state.identity_hooks[cwd], digest),
-         do: {:ok, {cwd, digest}}
+         do: {:ok, cwd}
   end
 
   defp session_identity(%{harness: :antigravity}, _cwd, _guidance),
@@ -1162,14 +1162,19 @@ defmodule Tightbeam.Acp.Adapter do
   defp remember_identity(state, _sid, nil), do: state
   defp remember_identity(state, sid, binding), do: put_in(state.identity_sessions[sid], binding)
 
-  defp verify_prompt_identity(%{harness: :antigravity} = state, sid) do
-    case state.identity_sessions[sid] do
-      {cwd, digest} -> Antigravity.check_identity_wiring(cwd, state.identity_hooks[cwd], digest)
-      nil -> {:error, :antigravity_identity_hook_unverified}
+  defp verify_prompt_identity(%{harness: :antigravity} = state, sid, opts) do
+    with cwd when is_binary(cwd) <- state.identity_sessions[sid],
+         current when is_function(current, 0) <- opts[:served_identity_digest],
+         digest when is_binary(digest) <- current.() do
+      Antigravity.check_identity_wiring(cwd, state.identity_hooks[cwd], digest)
+    else
+      _ -> {:error, :antigravity_identity_hook_unverified}
     end
+  rescue
+    _ -> {:error, :antigravity_identity_hook_unverified}
   end
 
-  defp verify_prompt_identity(_state, _sid), do: :ok
+  defp verify_prompt_identity(_state, _sid, _opts), do: :ok
 
   defp new_session_reply(state, model, cwd, mcp_servers, guidance, timeout, report_cleanup?) do
     case session_identity(state, cwd, guidance) do
@@ -1496,7 +1501,7 @@ defmodule Tightbeam.Acp.Adapter do
         next_prompt(state, sid)
 
       true ->
-        case verify_prompt_identity(state, sid) do
+        case verify_prompt_identity(state, sid, opts) do
           :ok ->
             dispatch_prompt(state, sid, text, opts, from)
 
@@ -1545,7 +1550,7 @@ defmodule Tightbeam.Acp.Adapter do
             session_id: sid,
             owner: elem(from, 0),
             max_request_bytes: Keyword.get(opts, :max_request_bytes),
-            submission_harness: state.harness,
+            submission_harness: submission_harness(state.harness),
             notify_dispatched: {parent, dispatched}
           )
 
@@ -1621,6 +1626,11 @@ defmodule Tightbeam.Acp.Adapter do
         teardown_prompt_connection(state, sid, :prompt_timeout)
     end
   end
+
+  # ACP framing still enforces its receiver byte limit. The private Antigravity
+  # profile has no known text cap and must not use the public harness registry.
+  defp submission_harness(:antigravity), do: nil
+  defp submission_harness(harness), do: harness
 
   defp acp_prompt_content(text) when is_binary(text),
     do: [%{type: "text", text: text}]

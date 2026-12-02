@@ -850,15 +850,43 @@ defmodule Tightbeam.Acp.AdapterTest do
     wire_antigravity_identity(other, other_wiring, "other identity")
     assert {:ok, other_sid} = Adapter.new_session(first, nil, other, [], "other identity")
     refute sid == other_sid
-    assert {:ok, %{text: "other identity"}} = Adapter.prompt(first, other_sid, "separate")
-    assert {:ok, %{text: "first identity"}} = Adapter.prompt(first, sid, "remember this")
+
+    other_options = [served_identity_digest: fn -> Antigravity.identity_digest("other identity") end]
+    assert {:ok, %{text: "other identity"}} = Adapter.prompt(first, other_sid, "separate", other_options)
+
+    digest = start_supervised!({Agent, fn -> Antigravity.identity_digest("first identity") end})
+    prompt_options = [served_identity_digest: fn -> Agent.get(digest, & &1) end]
+
+    assert {:error, {:acp_request_not_dispatched, :antigravity_identity_hook_unverified}} =
+             Adapter.prompt(first, sid, "missing current digest")
+
+    assert {:ok, %{text: "first identity"}} =
+             Adapter.prompt(first, sid, "first prompt", prompt_options)
+
+    Agent.update(digest, fn _ -> Antigravity.identity_digest("updated identity: ") end)
+
+    assert {:error, {:acp_request_not_dispatched, :antigravity_identity_hook_unverified}} =
+             Adapter.prompt(first, sid, "stale identity must not dispatch", prompt_options)
+
+    wire_antigravity_identity(workspace, wiring, "updated identity: ")
+    :ok = projection.(sid, "updated identity: ")
+
+    assert {:ok, %{text: "updated identity: first prompt"}} =
+             Adapter.prompt(first, sid, "remember this", prompt_options)
 
     File.rm!(Path.join(workspace, ".agents/hooks.json"))
     assert {:error, {:acp_request_not_dispatched, :antigravity_identity_hook_unverified}} =
-             Adapter.prompt(first, sid, "must not dispatch")
+             Adapter.prompt(first, sid, "missing hook must not dispatch", prompt_options)
 
-    assert Enum.count(captured_requests(first_capture), &(&1["method"] == "session/new")) == 2
-    assert Enum.count(captured_requests(first_capture), &(&1["method"] == "session/prompt")) == 2
+    requests = captured_requests(first_capture)
+    assert Enum.count(requests, &(&1["method"] == "session/new")) == 2
+
+    prompts =
+      for %{"method" => "session/prompt", "sessionId" => id, "prompt" => [%{"text" => text}]} <-
+            requests,
+          do: {id, text}
+
+    assert prompts == [{other_sid, "separate"}, {sid, "first prompt"}, {sid, "remember this"}]
 
     monitor = Process.monitor(first)
     Adapter.request_close(first)
@@ -877,13 +905,16 @@ defmodule Tightbeam.Acp.AdapterTest do
     assert {:ok, :unknown} =
              Adapter.load_session(second, sid, nil, workspace, [], "resumed identity: ")
 
-    assert {:ok, %{text: "resumed identity: remember this"}} =
-             Adapter.prompt(second, sid, "recall")
+    Agent.update(digest, fn _ -> Antigravity.identity_digest("resumed identity: ") end)
 
-    assert {:ok, %{text: "[cancelled]"}} = Adapter.prompt(second, sid, "permission fixture")
+    assert {:ok, %{text: "resumed identity: remember this"}} =
+             Adapter.prompt(second, sid, "recall", prompt_options)
+
+    assert {:ok, %{text: "[cancelled]"}} =
+             Adapter.prompt(second, sid, "permission fixture", prompt_options)
 
     conn = Adapter.conn(second)
-    caller = Task.async(fn -> Adapter.prompt(second, sid, "stall") end)
+    caller = Task.async(fn -> Adapter.prompt(second, sid, "stall", prompt_options) end)
     assert pending_count?(conn, 1)
     Task.shutdown(caller, :brutal_kill)
     assert pending_count?(conn, 0)

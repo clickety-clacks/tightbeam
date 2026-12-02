@@ -4939,7 +4939,13 @@ defmodule Tightbeam.Gateway do
                    progress:
                      progress_fun(db, turn.session_key, session.owner_user_id, correlation),
                    session_key: turn.session_key,
-                   turn_seq: turn.seq
+                   turn_seq: turn.seq,
+                   served_identity_digest: fn ->
+                     case Org.get(db, turn.session_key) do
+                       %{harness: "antigravity", identity_guidance_digest: digest} -> digest
+                       _ -> nil
+                     end
+                   end
                  ),
                  active_session
                ) do
