@@ -2783,6 +2783,11 @@ defmodule Tightbeam.Schema do
 
     %{
       supervision_liveness_activation: supervision_liveness_object_shape(txn),
+      harklight_outage_checkpoint:
+        column_shape(table_columns.("harklight_listener_outages"), ["checkpoint"]),
+      assignment_commit_ref_corrections:
+        Tightbeam.AssignmentCommitRefCorrections.upgrade_shape(txn),
+      record_fyis: Tightbeam.RecordFyis.upgrade_shape(txn),
       health_redelivery:
         Tightbeam.Wakes.health_redelivery_schema_kind(
           table_columns.("health_redelivery_attempts")

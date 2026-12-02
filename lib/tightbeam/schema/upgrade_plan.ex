@@ -9,6 +9,10 @@ defmodule Tightbeam.Schema.UpgradePlan do
   @marker_tables [
     terminal_decision_parity: "decision_request_terminal_epoch",
     sentinel_subscriptions: "subscription_schema",
+    harklight_pending_supersedes: "harklight_pending_supersedes_migration",
+    tool_call_transition: "tool_call_transition_migration",
+    tool_call_full_output: "tool_call_full_output_migration",
+    turn_events: "turn_event_migration",
     supervision_receipt_cancellation: "supervision_receipt_cancellation_epoch",
     wake_delivery: "wake_delivery_backfill",
     hot_query_indexes: "hot_query_indexes_migration",
@@ -38,7 +42,13 @@ defmodule Tightbeam.Schema.UpgradePlan do
         Map.new(@marker_tables, fn {step, table} ->
           applied? =
             case step do
-              :supervision_receipt_cancellation ->
+              step
+              when step in [
+                     :supervision_receipt_cancellation,
+                     :tool_call_transition,
+                     :tool_call_full_output,
+                     :turn_events
+                   ] ->
                 table_exists?(txn, table)
 
               :sentinel_subscriptions ->
@@ -101,6 +111,9 @@ defmodule Tightbeam.Schema.UpgradePlan do
           {:harness_health, :bootstrap},
           {:stored_shape, :health_redelivery, :cycle},
           {:marker, :health_redelivery_cycle},
+          {:stored_shape, :harklight_outage_checkpoint, :current},
+          {:marker, :harklight_pending_supersedes},
+          {:stored_shape, :assignment_commit_ref_corrections, :current},
           {:stored_shape, :work_item_body, :present}
         ])
         |> insert_before(:stale_turn_settlement, [{:harness_health, :after_cannot_proceed}])
@@ -115,6 +128,7 @@ defmodule Tightbeam.Schema.UpgradePlan do
           {:stored_shape, :notice_batch_chat_message_format, :current},
           {:marker, :terminal_row_reactions},
           {:marker, :terminal_row_reaction_receipts},
+          {:stored_shape, :record_fyis, :current},
           {:marker, :harness_health_recovery_schedules},
           {:marker, :harness_recovery_notices},
           {:stored_shape, :toplines_titles, "standalone-toplines-v6"},
@@ -134,6 +148,11 @@ defmodule Tightbeam.Schema.UpgradePlan do
           {:marker, :pending_recognition_fact_wait},
           {:marker, :effort_holder_activity_cancellation},
           {:marker, :row_reaction_cancellation}
+        ])
+        |> insert_before(:session_identity, [
+          {:marker, :tool_call_transition},
+          {:marker, :tool_call_full_output},
+          {:marker, :turn_events}
         ])
         |> insert_before(:session_custody, [
           {:stored_shape, :retirement_parent_moves, :current},

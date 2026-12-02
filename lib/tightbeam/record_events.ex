@@ -297,8 +297,9 @@ defmodule Tightbeam.RecordEvents do
         validate_activation_rows!(rows)
         :current
 
-      _ ->
-        :incompatible
+      state ->
+        raise ShapeError,
+          message: "incompatible record-event feed stage-one shape: #{inspect(state)}"
     end
   end
 
@@ -317,17 +318,9 @@ defmodule Tightbeam.RecordEvents do
   end
 
   defp ensure_schema_in_txn(%Txn{} = txn) do
-    case stage_one_state(txn) do
-      {[], :absent, :absent} ->
-        activate_stage_one_in_txn(txn)
-
-      {rows, :valid, :valid} when length(rows) == map_size(@activation_keys) ->
-        validate_activation_rows!(rows)
-        :already_active
-
-      state ->
-        raise ShapeError,
-          message: "incompatible record-event feed stage-one shape: #{inspect(state)}"
+    case upgrade_shape(txn) do
+      :predecessor -> activate_stage_one_in_txn(txn)
+      :current -> :already_active
     end
   end
 

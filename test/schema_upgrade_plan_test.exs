@@ -7,6 +7,13 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
   # Match the identified migration and its specific constituent SQL. A
   # recognized stamp or marker gives no blanket exemption to other DDL.
   @constituent_statements %{
+    {:stored_shape, :record_fyis} => [~r/\ADROP TABLE record_fyis\z/],
+    {:stored_shape, :assignment_commit_ref_corrections} => [
+      ~r/\ADROP TABLE assignment_commit_ref_corrections\z/
+    ],
+    {:marker, "tool_call_transition_migration"} => [
+      ~r/\ADROP INDEX messages_session;\s+DROP INDEX messages_client_dedupe;\s+DROP TABLE messages;\s+ALTER TABLE messages_new RENAME TO messages;\s+CREATE INDEX messages_session ON messages \(sessionKey, seq\);\s+CREATE UNIQUE INDEX messages_client_dedupe\s+ON messages \(sessionKey, deviceId, clientMessageId\)\s+WHERE clientMessageId IS NOT NULL AND deviceId IS NOT NULL;\z/
+    ],
     {:stored_shape, :route_identifiers} => [
       ~r/\ADROP TABLE (sessions|subagent_markers)\z/
     ],
@@ -246,6 +253,16 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
     assert {:ok, actual} = observed_upgrade(db)
     assert Enum.map(planned, &Map.delete(&1, :name)) == actual
 
+    delegated_markers =
+      Enum.map(
+        ~w(harklight_pending_supersedes_migration tool_call_transition_migration
+           tool_call_full_output_migration turn_event_migration),
+        &{:marker, &1}
+      )
+
+    assert Enum.filter(Enum.map(actual, & &1.selected_by), &(&1 in delegated_markers)) ==
+             delegated_markers
+
     after_upgrade = UpgradePlan.snapshot(db)
     assert after_upgrade.stored_shapes.neutral_turn_trigger_source == :neutral_rows
     assert {:ok, []} = UpgradePlan.plan(after_upgrade)
@@ -350,6 +367,47 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
     error = ~r/incompatible record-event feed stage-one activation rows/
     assert_raise Tightbeam.RecordEvents.ShapeError, error, fn -> UpgradePlan.snapshot(db) end
     assert_raise Tightbeam.RecordEvents.ShapeError, error, fn -> Schema.ensure_all(db) end
+  end
+
+  @tag :tmp_dir
+  test "the snapshot and boot both refuse a partial record-event activation", %{tmp_dir: tmp} do
+    fixture = Path.join(__DIR__, "fixtures/releases/0.1.17+5741.sql")
+    db = restore_fixture(tmp, fixture)
+
+    assert {:ok, []} =
+             DB.query(
+               db,
+               "DELETE FROM org_settings WHERE key='record-event-feed-activation:work_item.filed'"
+             )
+
+    error = ~r/incompatible record-event feed stage-one shape/
+    assert_raise Tightbeam.RecordEvents.ShapeError, error, fn -> UpgradePlan.snapshot(db) end
+    assert_raise Tightbeam.RecordEvents.ShapeError, error, fn -> Schema.ensure_all(db) end
+  end
+
+  @tag :tmp_dir
+  test "the attest-only FYI rebuild is observed and preserves its row", %{tmp_dir: tmp} do
+    fixture = Path.join(__DIR__, "fixtures/releases/0.1.17+5741.sql")
+    db = restore_fixture(tmp, fixture)
+    assert :ok = DB.execute(db, "DROP TABLE record_fyis")
+    assert :ok = DB.execute(db, Tightbeam.RecordFyis.attest_only_table_sql())
+
+    assert {:ok, []} =
+             DB.query(db, """
+             INSERT INTO record_fyis (recordKind, recordId, fyi, createdAt)
+             VALUES ('attest', 'fixture-attest', '["earlier fact"]', 7)
+             """)
+
+    assert {:ok, planned} = db |> UpgradePlan.snapshot() |> UpgradePlan.plan()
+    assert {:ok, actual} = observed_upgrade(db)
+    assert Enum.map(planned, &Map.delete(&1, :name)) == actual
+    assert Enum.any?(actual, &(&1.selected_by == {:stored_shape, :record_fyis}))
+
+    assert {:ok, [["attest", "fixture-attest", ~s(["earlier fact"]), 7]]} =
+             DB.query(db, "SELECT recordKind, recordId, fyi, createdAt FROM record_fyis")
+
+    assert {:ok, []} = db |> UpgradePlan.snapshot() |> UpgradePlan.plan()
+    assert {:ok, []} = observed_upgrade(db)
   end
 
   @tag :tmp_dir
@@ -695,6 +753,33 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
     end
   end
 
+  defp observe_query(
+         "ALTER TABLE harklight_listener_outages ADD COLUMN checkpoint" <> _,
+         [],
+         stamp,
+         steps
+       ),
+       do: {stamp, [column_step(:harklight_outage_checkpoint, ["checkpoint"]) | steps]}
+
+  defp observe_query("DROP TABLE record_fyis_rebuild", [], stamp, steps),
+    do: {stamp, [observed_step({:stored_shape, :record_fyis}, :attest_only, :current) | steps]}
+
+  defp observe_query(
+         "ALTER TABLE assignment_commit_ref_corrections_unverified_v1 RENAME TO assignment_commit_ref_corrections",
+         [],
+         stamp,
+         steps
+       ) do
+    step =
+      observed_step(
+        {:stored_shape, :assignment_commit_ref_corrections},
+        :required_verification,
+        :current
+      )
+
+    {stamp, [step | steps]}
+  end
+
   defp observe_query("ALTER TABLE messages ADD COLUMN recordEventIds TEXT", [], stamp, steps),
     do: {stamp, [observed_step({:stored_shape, :record_events}, :predecessor, :current) | steps]}
 
@@ -792,7 +877,7 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
     cond do
       match =
           Regex.run(
-            ~r/\bINSERT INTO (decision_request_terminal_epoch|supervision_liveness_epoch|supervision_receipt_cancellation_epoch|effort_holder_activity_cancellation_epoch|wake_delivery_backfill|subscription_schema|retired_workspace_cleanup_migration|ephemeral_migration|cron_wake_migration)\b/,
+            ~r/\bINSERT INTO (decision_request_terminal_epoch|supervision_liveness_epoch|supervision_receipt_cancellation_epoch|effort_holder_activity_cancellation_epoch|wake_delivery_backfill|subscription_schema|harklight_pending_supersedes_migration|tool_call_transition_migration|tool_call_full_output_migration|turn_event_migration|retired_workspace_cleanup_migration|ephemeral_migration|cron_wake_migration)\b/,
             sql
           ) ->
         [_, marker] = match
@@ -855,6 +940,15 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
                | steps
              ]}
         end
+
+      Regex.match?(
+        ~r/\bINSERT INTO \w+(?:_migration|_schema_stamp)\s*(?:\([^)]*\)\s*)?VALUES\b/is,
+        sql
+      ) ->
+        {stamp, [{:unrecognized_migration_marker, sql} | steps]}
+
+      String.starts_with?(sql, "DROP INDEX messages_session;") ->
+        {stamp, [{:unrecognized_schema_transition, sql} | steps]}
 
       String.starts_with?(sql, [
         "ALTER TABLE",
