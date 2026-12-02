@@ -10905,6 +10905,39 @@ defmodule Tightbeam.GatewayTest do
     assert Org.get(ctx.db, "k1").model.effort == "nonexistent"
   end
 
+  test "set_reasoning refuses an unresolved retained Pi provider before runtime mutation", ctx do
+    base_dir = role_test_base("retained-pi-reasoning")
+    Archetypes.load!(base_dir)
+    ensure_global_registry()
+    host = Placement.local_host_name()
+    Org.set_host(ctx.db, "k1", host)
+    Org.set_harness(ctx.db, "k1", "pi", "local_openai", Model.new("legacy-model", effort: "low"))
+    put_host_catalog(host, "pi", [])
+
+    adapter = start_supervised!({CandidateAdapterStub, self()})
+    start_supervised!({CoordinatorStub, {adapter, self()}})
+    start_lane!(ctx.db, "k1")
+    before = Org.get(ctx.db, "k1")
+    pointer = Org.current_pointer(ctx.db, "k1")
+    counts = spawn_creation_counts(ctx.db)
+
+    config = gateway_config(base_dir, ctx.db, 0)
+
+    assert %{ok: false, code: "invalid_provider"} =
+             Gateway.handlers(config)["tune"].(%{
+               origin: "user:flynn",
+               session_key: "k1",
+               params: %{setting: "set_reasoning", reasoningLevel: "medium"}
+             })
+
+    assert Org.get(ctx.db, "k1") == before
+    assert Org.current_pointer(ctx.db, "k1") == pointer
+    assert spawn_creation_counts(ctx.db) == counts
+    refute_received {:ensure_lane_quiet, "k1"}
+    refute_received {:adapter_key, _key}
+    refute_received {:candidate_created, _sid, _model}
+  end
+
   test "cancel addresses the overridden adapter key", ctx do
     base_dir = role_test_base("override-cancel")
     put_skill!(base_dir, "review", "# Review")
