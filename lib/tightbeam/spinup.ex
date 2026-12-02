@@ -368,13 +368,15 @@ defmodule Tightbeam.Spinup do
   end
 
   defp credential_ready?(target, _module, _home, provider, names)
-       when provider == :local_openai and is_list(names),
+       when provider == :local_openai and is_list(names) and names != [],
        do:
          Homes.credential_ready?(
            target,
            Providers.providers_dir(target.host_config.base_dir),
            names
          )
+
+  defp credential_ready?(_target, _module, _home, :local_openai, _names), do: false
 
   defp credential_ready?(target, module, home, _provider, _names),
     do: module.credential_ready?(target, home)

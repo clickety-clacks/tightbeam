@@ -7080,6 +7080,14 @@ defmodule Tightbeam.GatewayTest do
             String.contains?(script, "/#{adapter.install_package()}/package.json") ->
               {JSON.encode!(%{"version" => adapter.adapter_version()}), 0}
 
+            String.contains?(script, "__TIGHTBEAM_API_KEY_ABSENT__") ->
+              if String.contains?(script, "/ember.json") do
+                {~s({"name":"ember","type":"local-openai","endpoint":"https://example.invalid/v1"}) <>
+                   "\n__TIGHTBEAM_API_KEY_ABSENT__\n", 0}
+              else
+                {"", 65}
+              end
+
             String.contains?(script, "/pi-local/providers/") ->
               send(parent, {:named_credential, script})
               {"", 0}
@@ -11519,6 +11527,59 @@ defmodule Tightbeam.GatewayTest do
 
     assert message =~ "Tightbeam has no credential for anthropic on worker"
     assert Org.get(ctx.db, "k1").host == "testhost"
+  end
+
+  test "set_host refuses a Pi local route without exact destination evidence", ctx do
+    base_dir = move_test_base(ctx.db, "pi-unresolved-destination")
+    on_exit(fn -> File.rm_rf!(base_dir) end)
+    source = test_workdir(base_dir, "k1")
+    File.mkdir_p!(source)
+    File.write!(Path.join(source, "memory.md"), "keep")
+    put_host_catalog("worker", "pi", [])
+    parent = self()
+    adapter = Tightbeam.Harness.Pi
+
+    sh = fn command ->
+      script = Enum.join(command, " ")
+
+      cond do
+        hd(command) == "rsync" ->
+          send(parent, :workspace_move)
+          {"", 0}
+
+        String.contains?(script, "/#{adapter.install_package()}/package.json") ->
+          {JSON.encode!(%{"version" => adapter.adapter_version()}), 0}
+
+        String.contains?(script, "/auth.json") ->
+          send(parent, :default_credential_checked)
+          {"", 0}
+
+        String.contains?(script, "/pi-local/providers/") ->
+          {"", 65}
+
+        true ->
+          {"", 0}
+      end
+    end
+
+    tune = Gateway.handlers(gateway_config(base_dir, ctx.db, 0) |> Map.put(:sh, sh))["tune"]
+
+    for family <- ["legacy-model", "spark/model"] do
+      Org.set_harness(ctx.db, "k1", "pi", "local_openai", Model.new(family))
+      before = Org.get(ctx.db, "k1")
+
+      assert %{code: "invalid_provider"} =
+               tune.(%{
+                 origin: "user:flynn",
+                 session_key: "k1",
+                 params: %{setting: "set_host", host: "worker"}
+               })
+
+      assert Org.get(ctx.db, "k1") == before
+      assert File.read!(Path.join(source, "memory.md")) == "keep"
+      refute_received :workspace_move
+      refute_received :default_credential_checked
+    end
   end
 
   test "set_harness readiness denial leaves Org unchanged", ctx do
