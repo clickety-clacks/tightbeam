@@ -884,7 +884,17 @@ defmodule Tightbeam.Escalation do
           |> encode_optional()
 
         context =
-          JSON.encode!(%{verb: Map.fetch!(call, :verb), params: Map.fetch!(call, :params)})
+          %{verb: Map.fetch!(call, :verb), params: Map.fetch!(call, :params)}
+          |> then(fn context ->
+            if Map.get(ctx, :source_unavailable),
+              do:
+                if(Tightbeam.WaitLinks.enabled?(),
+                  do: Map.put(context, :sourceUnavailable, true),
+                  else: context
+                ),
+              else: context
+          end)
+          |> JSON.encode!()
 
         deadline_at = now + decision_deadline_ms()
 
@@ -2499,6 +2509,8 @@ defmodule Tightbeam.Escalation do
           %{"decisionRequestId" => after_row.id},
           hub
         )
+
+        publish_wait_source_in_txn(txn, after_row)
       else
         if before_item != after_item do
           raise DB.Error, message: "invalid decision request public transition"
@@ -2511,6 +2523,18 @@ defmodule Tightbeam.Escalation do
     else
       after_row
     end
+  end
+
+  @doc false
+  # A failed rail source lookup must remain reportable without repeating it.
+  def publish_wait_source_in_txn(_txn, %{context: %{"sourceUnavailable" => true}}), do: :ok
+
+  def publish_wait_source_in_txn(txn, request) do
+    Tightbeam.WaitLinks.publish_source_change_in_txn(
+      txn,
+      if(is_map(request.context), do: request.context["workItemId"], else: nil),
+      request.assignment_id
+    )
   end
 
   defp restore_decision_revision_in_txn(_txn, nil, _after_row), do: :ok
@@ -2887,6 +2911,8 @@ defmodule Tightbeam.Escalation do
 
     request = request_in_txn(txn, request_id)
 
+    publish_wait_source_in_txn(txn, request)
+    if ask.supersedes, do: publish_wait_source_in_txn(txn, request_in_txn(txn, ask.supersedes))
     cause = if coordinator_request?(request), do: "coordinator-hold", else: "operator-ask"
     file_filing_fact_in_txn(txn, request, raiser_id, cause)
 
@@ -3156,6 +3182,7 @@ defmodule Tightbeam.Escalation do
             %{failures: []} ->
               terminal_test_step(opts, :after_validate)
               Wakes.clear_decision_request_notice_in_txn(txn, request.id)
+              publish_wait_source_in_txn(txn, ruled)
 
               {terminal_projection(ruled),
                if(coordinator_request?(ruled), do: nil, else: fact_id)}
@@ -3365,6 +3392,7 @@ defmodule Tightbeam.Escalation do
 
               Wakes.clear_decision_request_notice_in_txn(txn, request.id)
               withdrawn = request_in_txn(txn, request.id)
+              publish_wait_source_in_txn(txn, withdrawn)
               Publisher.maybe_accepted_in_txn(txn, call, withdrawn)
               withdrawn
           end
