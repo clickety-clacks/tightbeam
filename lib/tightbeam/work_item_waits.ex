@@ -55,6 +55,15 @@ defmodule Tightbeam.WorkItemWaits do
           recognitionEvidence: wake.recognition_evidence,
           state: wake.state
         }
+        |> then(fn item ->
+          if Tightbeam.WaitLinks.enabled?(),
+            do:
+              Map.merge(item, %{
+                waitReason: wake.wait_reason,
+                waitOn: Tightbeam.WaitLinks.wake_targets(wake)
+              }),
+            else: item
+        end)
 
       [] ->
         nil

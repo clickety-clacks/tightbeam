@@ -283,6 +283,22 @@ defmodule Tightbeam.SessionCustodyTransfer do
       [target, source, at]
     )
 
+    if Tightbeam.WaitLinks.enabled?() do
+      Enum.each(selected.raisers ++ selected.expecters, fn id ->
+        Tightbeam.Escalation.publish_wait_source_in_txn(
+          txn,
+          Tightbeam.Escalation.raw_by_id_in_txn(txn, id)
+        )
+      end)
+
+      Enum.each(selected.disposers, fn id ->
+        [[assignment_id]] =
+          Txn.q(txn, "SELECT assignmentId FROM assignment_cannot_proceed WHERE id=?1", [id])
+
+        Tightbeam.WaitLinks.publish_source_change_in_txn(txn, nil, assignment_id)
+      end)
+    end
+
     Enum.each(selected.work_items, fn item_id ->
       Tightbeam.WorkItems.transfer_delivery_owner_in_txn(txn, item_id, source, target, %{
         kind: "session_custody_transfer",

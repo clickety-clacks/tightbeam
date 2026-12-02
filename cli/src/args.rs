@@ -955,6 +955,8 @@ COMMANDS:
       Ready-now continuation:
         tightbeam wake --session <holderSession> --assignment <assignmentId>
           --after-turn --wait-reason "<reason>" --prompt "<continuation>" [--key <idempotencyKey>]
+      --wait-reason explains why the wake was scheduled; --prompt says what to do.
+      Other wake forms may also supply the same short, single-line reason.
       --cron uses five numeric fields in gateway local time, such as "*/30 * * * *".
       It repeats until cancel-wake. Lists, ranges and steps are supported.
       --assignment links a recurring wake to that assignment.
@@ -1518,7 +1520,7 @@ COMMANDS:
       reported and passed over. Run it again to continue or to pick those up;
       sessions that are already current are passed quickly.
   onboard --first-run [--check]
-      Open Chat to Main and start the welcome conversation once per installation.
+      Open Chat to the Tour Guide and start the welcome on a fresh installation.
       When TIGHTBEAM_FIRST_RUN_ONBOARDING=true, wait up to 30 minutes to open the
       new project's Chat tab. Ctrl-C leaves the welcome marked complete.
       --check exits 0 when enabled and pending, without changing anything.
