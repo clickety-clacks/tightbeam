@@ -78,7 +78,7 @@ defmodule Tightbeam.Schema.RouteIdentifiers do
     sequence = Txn.q(txn, "SELECT seq FROM sqlite_sequence WHERE name=?1", [table])
     [[count]] = Txn.q(txn, "SELECT COUNT(*) FROM #{table}")
 
-    :ok = Txn.exec(txn, Regex.replace(prefix, ddl, "CREATE TABLE #{replacement} ("))
+    create_replacement!(txn, table, Regex.replace(prefix, ddl, "CREATE TABLE #{replacement} ("))
     :ok = Txn.exec(txn, copy_statement(txn, table, replacement))
     [[copied]] = Txn.q(txn, "SELECT COUNT(*) FROM #{replacement}")
     if copied != count, do: incompatible!("#{table} row count changed")
@@ -97,6 +97,12 @@ defmodule Tightbeam.Schema.RouteIdentifiers do
         Txn.q(txn, "DELETE FROM sqlite_sequence WHERE name=?1", [table])
         Txn.q(txn, "INSERT INTO sqlite_sequence(name,seq) VALUES (?1,?2)", [table, value])
     end
+  end
+
+  defp create_replacement!(txn, table, ddl) do
+    :ok = Txn.exec(txn, ddl)
+  rescue
+    _error in [DB.Error, MatchError] -> incompatible!("could not create the #{table} replacement")
   end
 
   defp copy_statement(txn, "sessions", replacement) do
@@ -125,15 +131,11 @@ defmodule Tightbeam.Schema.RouteIdentifiers do
         Regex.compile!(~S/CHECK\s*\(\s*/ <> column <> ~S/\s+IN\s*\([^()]+\)\s*\)/, "i")
 
       open =
-        Regex.compile!(
-          ~S/CHECK\s*\(\s*length\s*\(\s*trim\s*\(\s*/ <>
-            column <> ~S/\s*\)\s*\)\s*>\s*0\s*\)/,
-          "i"
-        )
+        "CHECK (typeof(#{column}) = 'text' AND trim(#{column}, char(9,10,11,12,13,32)) <> '')"
 
-      case {Regex.scan(enumerated, ddl), Regex.scan(open, ddl)} do
-        {[[match]], []} -> String.replace(ddl, match, "CHECK (length(trim(#{column})) > 0)")
-        {[], [[_]]} -> ddl
+      case {Regex.scan(enumerated, ddl), :binary.matches(ddl, open)} do
+        {[[match]], []} -> String.replace(ddl, match, open)
+        {[], [_]} -> ddl
         _ -> incompatible!("unrecognized #{column} constraint")
       end
     end)

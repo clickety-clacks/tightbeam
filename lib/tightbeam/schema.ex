@@ -8824,8 +8824,8 @@ defmodule Tightbeam.Schema do
       identityRenderContract TEXT,
       identityGuidanceDigest TEXT,
       cliToken      TEXT,
-      harness       TEXT NOT NULL CHECK (length(trim(harness)) > 0),
-      provider      TEXT NOT NULL CHECK (length(trim(provider)) > 0),
+      harness       TEXT NOT NULL CHECK (typeof(harness) = 'text' AND trim(harness, char(9,10,11,12,13,32)) <> ''),
+      provider      TEXT NOT NULL CHECK (typeof(provider) = 'text' AND trim(provider, char(9,10,11,12,13,32)) <> ''),
       model         TEXT NOT NULL,
       thinkingLevel TEXT,
       modelContext  TEXT,
@@ -9658,8 +9658,8 @@ defmodule Tightbeam.Schema do
       spawnedBy TEXT, handle TEXT UNIQUE, archetype TEXT NOT NULL, overrides TEXT,
       identityName TEXT, identityRevision TEXT, identityRenderContract TEXT,
       identityGuidanceDigest TEXT, cliToken TEXT,
-      harness TEXT NOT NULL CHECK (length(trim(harness)) > 0),
-      provider TEXT NOT NULL CHECK (length(trim(provider)) > 0),
+      harness TEXT NOT NULL CHECK (typeof(harness) = 'text' AND trim(harness, char(9,10,11,12,13,32)) <> ''),
+      provider TEXT NOT NULL CHECK (typeof(provider) = 'text' AND trim(provider, char(9,10,11,12,13,32)) <> ''),
       model TEXT NOT NULL, thinkingLevel TEXT, modelContext TEXT,
       host TEXT NOT NULL DEFAULT 'local', clearedThroughSeq INTEGER NOT NULL DEFAULT 0,
       state TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active','retired')),
@@ -9675,7 +9675,7 @@ defmodule Tightbeam.Schema do
       kind TEXT NOT NULL CHECK (kind IN ('subagent_start','subagent_stop')),
       principal TEXT NOT NULL REFERENCES sessions(sessionKey),
       subagentRef TEXT NOT NULL, sourceEventRef TEXT NOT NULL,
-      harness TEXT NOT NULL CHECK (length(trim(harness)) > 0),
+      harness TEXT NOT NULL CHECK (typeof(harness) = 'text' AND trim(harness, char(9,10,11,12,13,32)) <> ''),
       at INTEGER NOT NULL, assignmentId TEXT, UNIQUE (kind, sourceEventRef)
     )
     """

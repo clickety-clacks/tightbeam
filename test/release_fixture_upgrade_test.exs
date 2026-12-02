@@ -79,12 +79,34 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
 
     before = sqlite(db, "SELECT * FROM harness_switch_contexts ORDER BY contextId")
 
+    tables =
+      "SELECT name,sql FROM sqlite_schema WHERE name IN ('sessions','subagent_markers') ORDER BY name"
+
+    original_tables = sqlite(db, tables)
+    sequence = "SELECT seq FROM sqlite_sequence WHERE name='subagent_markers'"
+
+    # The sessions swap has already run when the marker replacement hits this name collision.
+    assert sqlite(db, "CREATE TABLE subagent_markers_route_identifiers_v1 (sentinel TEXT)") == ""
+
+    {failed_status, ready?, output} = await_exit(boot(runtime, db, false, false))
+    assert failed_status != 0
+    refute ready?
+    assert output =~ "could not create the subagent_markers replacement"
+    assert sqlite(db, tables) == original_tables
+    assert sqlite(db, sessions) == original_sessions
+    assert sqlite(db, markers) == original_markers
+    assert sqlite(db, sequence) == "900\n"
+    assert (original_objects -- String.split(sqlite(db, objects), "\n", trim: true)) == []
+    assert intact?(db)
+
+    assert sqlite(db, "DROP TABLE subagent_markers_route_identifiers_v1") == ""
+
     {status, ready?, output} = await_exit(boot(runtime, db, false, false))
     assert {status, ready?} == {0, true}, "upgrade boot did not complete:\n#{output}"
     assert intact?(db)
     assert sqlite(db, sessions) == original_sessions
     assert sqlite(db, markers) == original_markers
-    assert sqlite(db, "SELECT seq FROM sqlite_sequence WHERE name='subagent_markers'") == "900\n"
+    assert sqlite(db, sequence) == "900\n"
     assert (original_objects -- String.split(sqlite(db, objects), "\n", trim: true)) == []
     assert_open_route_storage(db)
     assert sqlite(db, "SELECT * FROM harness_switch_contexts ORDER BY contextId") == before
@@ -94,10 +116,16 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
     assert intact?(db)
 
     assert sqlite(db, """
-           SELECT sessions.harness,sessions.provider,subagent_markers.harness,subagent_markers.id
+           SELECT hex(sessions.harness),hex(sessions.provider),hex(subagent_markers.harness),
+                  subagent_markers.id
            FROM sessions JOIN subagent_markers ON subagent_markers.principal=sessions.sessionKey
            WHERE sessions.sessionKey='agent:fixture:opaque';
-           """) == "opaque-harness|opaque-provider|opaque-harness|901\n"
+           """) ==
+             Enum.join(
+               Enum.map([" opaque-harness", "opaque-provider ", " opaque-harness "], &Base.encode16/1) ++
+                 ["901"],
+               "|"
+             ) <> "\n"
 
     assert (original_objects -- String.split(sqlite(db, objects), "\n", trim: true)) == []
     assert sqlite(db, "SELECT value FROM org_settings WHERE key='first-run-tour'") == ""
@@ -110,26 +138,38 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
            INSERT INTO sessions
              (sessionKey,displayName,ownerUserId,origin,archetype,harness,provider,model,createdAt,updatedAt)
            SELECT 'agent:fixture:opaque','Opaque fixture',ownerUserId,origin,archetype,
-                  'opaque-harness','opaque-provider','opaque-model',createdAt,updatedAt
+                  ' opaque-harness','opaque-provider ','opaque-model',createdAt,updatedAt
            FROM sessions WHERE sessionKey='agent:fixture:holder';
            INSERT INTO subagent_markers(kind,principal,subagentRef,sourceEventRef,harness,at)
-           VALUES ('subagent_start','agent:fixture:opaque','opaque-child','opaque-marker','opaque-harness',1);
+           VALUES ('subagent_start','agent:fixture:opaque','opaque-child','opaque-marker',' opaque-harness ',1);
            SELECT sessions.harness, sessions.provider, subagent_markers.id
            FROM sessions JOIN subagent_markers ON subagent_markers.principal=sessions.sessionKey
            WHERE sessions.sessionKey='agent:fixture:opaque';
            COMMIT;
-           """) == "opaque-harness|opaque-provider|901\n"
+           """) == " opaque-harness|opaque-provider |901\n"
 
-    for sql <- [
-          "UPDATE sessions SET harness=' ' WHERE sessionKey='agent:fixture:holder'",
-          "UPDATE sessions SET provider='' WHERE sessionKey='agent:fixture:holder'",
-          "UPDATE subagent_markers SET kind='unrelated-invalid' WHERE sourceEventRef='fixture-marker'"
-        ] do
-      assert {output, code} =
-               System.cmd("sqlite3", ["-batch", "-bail", db, sql], stderr_to_stdout: true)
-      assert code != 0
-      assert output =~ "CHECK constraint failed"
+    assert_route_storage_types(db)
+
+    assert_sql_check_refused(
+      db,
+      "UPDATE subagent_markers SET kind='unrelated-invalid' WHERE sourceEventRef='fixture-marker'"
+    )
+  end
+
+  defp assert_route_storage_types(db) do
+    columns = [{"sessions", "harness"}, {"sessions", "provider"}, {"subagent_markers", "harness"}]
+
+    for {table, column} <- columns, value <- ["''", "char(9)", "char(10)", "X'616263'"] do
+      assert_sql_check_refused(db, "UPDATE #{table} SET #{column}=#{value}")
     end
+  end
+
+  defp assert_sql_check_refused(db, sql) do
+    {output, code} =
+      System.cmd("sqlite3", ["-batch", "-bail", db, sql], stderr_to_stdout: true)
+
+    assert code != 0
+    assert output =~ "CHECK constraint failed"
   end
 
   @tag timeout: 120_000

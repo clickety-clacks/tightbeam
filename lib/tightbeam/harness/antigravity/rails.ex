@@ -74,7 +74,43 @@ defmodule Tightbeam.Harness.Antigravity.Rails do
       do: {:ok, "Write", %{"file_path" => path, "content" => content}}
   end
 
+  defp rail_input(%{"kind" => "read", "rawInput" => %{"Path" => path} = raw} = call, _cwd)
+       when is_binary(path) and byte_size(path) > 0 do
+    if Map.get(call, "name", "read_file") == "read_file" do
+      normalize_fields("Read", raw, %{
+        "Path" => "file_path",
+        "StartLine" => "start_line",
+        "EndLine" => "end_line",
+        "ByteOffset" => "byte_offset"
+      })
+    end
+  end
+
+  defp rail_input(
+         %{"kind" => "search", "rawInput" => %{"SearchPath" => path, "Query" => query} = raw} =
+           call,
+         _cwd
+       )
+       when is_binary(path) and byte_size(path) > 0 and is_binary(query) and byte_size(query) > 0 do
+    if Map.get(call, "name", "grep_search") == "grep_search" do
+      normalize_fields("Grep", raw, %{
+        "SearchPath" => "path",
+        "Query" => "pattern",
+        "Includes" => "glob",
+        "IsRegex" => "is_regex",
+        "CaseInsensitive" => "case_insensitive",
+        "MatchPerLine" => "match_per_line"
+      })
+    end
+  end
+
   defp rail_input(_call, _cwd), do: :error
+
+  defp normalize_fields(tool, raw, fields) do
+    if Enum.all?(Map.keys(raw), &Map.has_key?(fields, &1)) do
+      {:ok, tool, Map.new(raw, fn {field, value} -> {Map.fetch!(fields, field), value} end)}
+    end
+  end
 
   defp run_gate(command, request, cwd, home, cli_bin) do
     path = Path.join(home, ".rail-request-#{System.unique_integer([:positive])}")
