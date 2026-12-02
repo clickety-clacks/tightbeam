@@ -80,6 +80,13 @@ if config_env() != :test do
             "TIGHTBEAM_HARKLIGHT_GROUPED_OUTAGE_NOTICES_ENABLED must be true or false"
   end
 
+  case System.get_env("TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED") do
+    value when value in ["1", "true"] -> config :tightbeam, :provider_accounts_enabled, true
+    value when value in ["0", "false"] -> config :tightbeam, :provider_accounts_enabled, false
+    nil -> :ok
+    _ -> raise ArgumentError, "TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED must be 1, true, 0, or false"
+  end
+
   if value = System.get_env("TIGHTBEAM_BASE_DIR") do
     config :tightbeam, :base_dir, value
   end
