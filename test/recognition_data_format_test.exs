@@ -562,6 +562,68 @@ defmodule Tightbeam.RecognitionDataFormatTest do
                DB.query(db, "SELECT recognitionId,kind,scope FROM pending_recognition_waits")
     end
 
+    test "a closure submitted under a parked data row's id leaves the row and its wait", %{
+      db: db
+    } do
+      {:ok, _} = DB.query(db, "UPDATE recognition_script SET outcome='await'")
+
+      assert {:ok, %{mark: "data"}} =
+               DB.transaction_then(db, fn _ -> %{mark: "data"} end, Script, id: "dup-data")
+
+      {:ok, [[payload, next_at]]} =
+        DB.query(db, "SELECT payload,nextAt FROM pending_recognition WHERE id='dup-data'")
+
+      for callback <- [
+            fn txn, r ->
+              Txn.q(txn, "INSERT INTO recognized_marks VALUES('closure')")
+              r
+            end,
+            fn r ->
+              {:ok, _} = DB.query(db, "INSERT INTO recognized_marks VALUES('closure')")
+              r
+            end
+          ] do
+        assert {:ok, :closure} =
+                 DB.transaction_then(db, fn _ -> :closure end, callback, id: "dup-data")
+      end
+
+      assert {:ok, [["data"]]} = DB.query(db, "SELECT mark FROM recognized_marks")
+
+      assert {:ok, [[^payload, ^next_at, 2]]} =
+               DB.query(
+                 db,
+                 "SELECT payload,nextAt,version FROM pending_recognition WHERE id='dup-data'"
+               )
+
+      assert {:ok, [["dup-data", "test-fact", "data"]]} =
+               DB.query(db, "SELECT recognitionId,kind,scope FROM pending_recognition_waits")
+    end
+
+    test "a closure submitted under a pending closure row's id keeps its behaviour", %{db: db} do
+      proxy = start_supervised!({EffectRefusal, db})
+
+      capture_log(fn ->
+        assert {:ok, :first} =
+                 DB.transaction_then(proxy, fn _ -> :first end, fn _txn, r -> r end,
+                   id: "dup-legacy"
+                 )
+      end)
+
+      assert {:ok, :second} =
+               DB.transaction_then(
+                 db,
+                 fn _ -> :second end,
+                 fn txn, r ->
+                   Txn.q(txn, "INSERT INTO recognized_marks VALUES('second')")
+                   r
+                 end,
+                 id: "dup-legacy"
+               )
+
+      assert {:ok, [["second"]]} = DB.query(db, "SELECT mark FROM recognized_marks")
+      assert {:ok, []} = DB.query(db, "SELECT id FROM pending_recognition")
+    end
+
     test "a duplicate explicit id never replays over a pending closure row", %{db: db} do
       proxy = start_supervised!({EffectRefusal, db})
 

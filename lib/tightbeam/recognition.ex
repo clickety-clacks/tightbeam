@@ -8,7 +8,7 @@ defmodule Tightbeam.Recognition do
 
   defmodule Pending do
     @moduledoc false
-    defstruct [:id, :result, :transitions, :payload]
+    defstruct [:id, :result, :transitions, :payload, stored_data?: false]
   end
 
   # Row format 1 stores a callback as an Erlang external term, valid for the
@@ -260,8 +260,16 @@ defmodule Tightbeam.Recognition do
          Keyword.get(opts, :retry_deliveries, false)}
       )
 
-    {id, _inserted?} = insert_in_txn(txn, 1, payload, opts)
-    %Pending{id: id, result: result, transitions: transitions}
+    {id, inserted?} = insert_in_txn(txn, 1, payload, opts)
+
+    # A closure never runs over a data row already pending under the same id:
+    # that row and any wait stay with the worker. A pending closure row under
+    # the same id keeps its existing behaviour.
+    stored_data? =
+      not inserted? and
+        Txn.q(txn, "SELECT version FROM pending_recognition WHERE id=?1", [id]) == [[2]]
+
+    %Pending{id: id, result: result, transitions: transitions, stored_data?: stored_data?}
   end
 
   defp insert_in_txn(txn, version, payload, opts) do
@@ -305,6 +313,9 @@ defmodule Tightbeam.Recognition do
         {:ok, pending.result}
     end
   end
+
+  def inline(_db, %Pending{stored_data?: true} = pending, _callback, opts, _deadline),
+    do: {:ok, Keyword.get(opts, :fallback, &Function.identity/1).(pending.result)}
 
   def inline(db, pending, callback, opts, deadline) do
     case invoke(db, pending, callback, true, deadline) do
