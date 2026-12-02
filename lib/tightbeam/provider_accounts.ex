@@ -172,6 +172,29 @@ defmodule Tightbeam.ProviderAccounts do
   end
 
   @doc false
+  def assert_home_opt_out_safe!(db) do
+    {:ok, schema} =
+      DB.query(db, "SELECT 1 FROM sqlite_schema WHERE name='account_home_epochs'")
+
+    if schema != [] do
+      {:ok, active} =
+        DB.query(db, """
+        SELECT 1 FROM account_home_epochs AS home
+        JOIN provider_accounts AS account ON account.id = home.accountId
+        WHERE account.loginState != 'removed'
+        LIMIT 1
+        """)
+
+      if active != [] do
+        raise Schema.ShapeError,
+          message: "cannot disable provider accounts while a managed Claude home is committed"
+      end
+    end
+
+    :ok
+  end
+
+  @doc false
   def committed_claude_home(db, host, slot) do
     {:ok, rows} =
       DB.query(

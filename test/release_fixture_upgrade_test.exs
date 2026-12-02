@@ -102,6 +102,37 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
     assert intact?(db)
   end
 
+  @tag timeout: 120_000
+  test "opt-out refuses a managed native home even when legacy metadata remains" do
+    runtime = fixture_runtime()
+    db = Path.join(runtime.base, "state.db")
+    {status, ready?, output} = await_exit(boot(runtime, db, false))
+    assert {status, ready?} == {0, true}, "opt-in boot did not complete:\n#{output}"
+
+    sqlite(db, """
+    INSERT INTO provider_accounts
+      (id, host, provider, harness, label, kind, slot, loginState, loginReason,
+       identityReason, enabled, updatedAt, rowVersion)
+    VALUES ('acct_fixture', 'fixture', 'anthropic', 'claude', 'default',
+            'subscription', 'shared', 'signed_in', 'ok', 'not_exposed_by_provider', 1, 1, 1);
+    INSERT INTO account_home_epochs VALUES ('acct_fixture', 'committed', '/fixture/claude/committed');
+    """)
+
+    canonical = Path.join([runtime.base, "homes", "fixture", "claude"])
+    metadata = Path.join([canonical, ".tightbeam", "credential.json"])
+    File.mkdir_p!(Path.dirname(metadata))
+    legacy = JSON.encode!(%{"kind" => "api_key", "onboarded" => true})
+    File.write!(metadata, legacy)
+
+    {status, ready?, output} = await_exit(boot(runtime, db, false, false))
+    refute status == 0
+    refute ready?
+    assert output =~ "cannot disable provider accounts while a managed Claude home is committed"
+    assert sqlite(db, "SELECT epoch FROM account_home_epochs") == "committed\n"
+    assert File.read!(metadata) == legacy
+    assert intact?(db)
+  end
+
   defp assert_default_schema(db) do
     assert sqlite(db, """
            SELECT name FROM sqlite_schema
