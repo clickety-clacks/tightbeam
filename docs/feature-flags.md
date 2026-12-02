@@ -20,6 +20,7 @@ a successful soak or explicit release approval from the product owner.
 | `TIGHTBEAM_HARKLIGHT_ITEM_ID_MATCHING` | Harklight gateway integration owner | Testable on v0.1.17+5741 with gateway environment `TIGHTBEAM_HARKLIGHT_ITEM_ID_MATCHING=true` after capture reports zero remaining. Turn capture off before matching. | Opaque-ID-only routing passes soak after supported installs complete capture, or explicit release approval. |
 | `TIGHTBEAM_WORK_ITEM_WAITS_ENABLED` | Runtime | Default off. Testable in an isolated build containing #911 with `TIGHTBEAM_WORK_ITEM_WAITS_ENABLED=true` at gateway startup. No installed candidate yet. | Item waits pass opt-in soak or receive explicit release approval. |
 | `TIGHTBEAM_WAIT_LINKS_ENABLED` | Runtime | Default off. Testable in an isolated build containing #920 with `TIGHTBEAM_WAIT_LINKS_ENABLED=true` at gateway startup. Enable `TIGHTBEAM_WORK_ITEM_WAITS_ENABLED=true` separately for item waits. No installed candidate yet. | Wait-chain behavior passes opt-in soak or receives explicit release approval. |
+| `TIGHTBEAM_WORK_ITEM_INDICATORS_ENABLED` | Gateway reads | Default off. Set `TIGHTBEAM_WORK_ITEM_INDICATORS_ENABLED=true` at gateway startup to enable [work-item indicators](work-item-indicators.md). Set `TIGHTBEAM_WAIT_LINKS_ENABLED=true` separately for waiting, running, waits and questions. | Turn on by default once Chat's work-item pills use it in a release, then remove the flag. |
 
 ## Internal rollout and safety switches
 
@@ -45,3 +46,6 @@ The item-wait table is additive upgrade schema and is created even while its fla
 is off. Disabled commands refuse without writing rows; reads omit the wait field
 and reminder logic does not consult item waits. Enabling the flag requires an
 operator configuration change.
+
+The work-item indicators route answers exactly like an unknown route while off.
+Its waiting, running, waits and questions fields also require wait links.
