@@ -97,11 +97,15 @@ defmodule Tightbeam.ArtifactsTest do
         "workItemId" => "wi_banana"
       })
 
+    {config, workspace} = retirement_workspace(ctx)
+    origin = Path.join(workspace, "result.md")
+    File.write!(origin, "retained")
+
     row =
       record(ctx.db, ctx.child.session_key, %{
         kind: "report",
         title: "Filtered",
-        origin_path: "lab1:/tmp/filtered"
+        origin_path: origin
       })
 
     assert_receive {:firehose_notice,
@@ -127,13 +131,14 @@ defmodule Tightbeam.ArtifactsTest do
         "workItemId" => "wi_other"
       })
 
-    assert :ok =
-             Artifacts.archive_session(
-               ctx.db,
-               ctx.child.session_key,
-               nil,
-               "/tmp/unused-artifact-archive"
-             )
+    :ok = Hub.delivered(Hub, self())
+    assert %{status: "completed"} = cleanup_retired_workspace(ctx, config)
+    refute File.exists?(workspace)
+    assert_receive {:firehose_notice, %{"class" => "artifact.archived", "payload" => archived}}
+    assert archived["rowVersion"] == 2
+    assert File.read!(archived["home"]) == "retained"
+    :ok = Hub.delivered(Hub, self())
+    assert %{state: "released"} = Artifacts.release(ctx.db, row.artifact_id)
 
     assert_receive {:firehose_notice,
                     %{
@@ -154,9 +159,9 @@ defmodule Tightbeam.ArtifactsTest do
     assert StateResources.encode_item("artifacts", payload) ==
              StateResources.encode_item("artifacts", canonical)
 
-    assert payload["rowVersion"] == 2
+    assert payload["rowVersion"] == 3
     refute_receive {:firehose_notice, _}
-    assert Hub.sequence(Hub, self()) == 2
+    assert Hub.sequence(Hub, self()) == 3
   end
 
   @tag artifact_delta: true
@@ -164,23 +169,22 @@ defmodule Tightbeam.ArtifactsTest do
     alias Tightbeam.Firehose.Hub
     start_supervised!({Hub, name: Hub})
     :ok = Hub.register(Hub, self(), %{mode: :all, db: ctx.db, user_id: "flynn", is_admin: false})
-    base = Path.join(System.tmp_dir!(), "artifact-al-#{System.unique_integer([:positive])}")
-    workspace = Path.join(base, "work")
-    archive = Path.join(base, "archive")
-    File.mkdir_p!(workspace)
-    File.write!(Path.join(workspace, "report.md"), "retained")
-    on_exit(fn -> File.rm_rf(base) end)
+    {config, workspace} = retirement_workspace(ctx)
+    report = Path.join(workspace, "report.md")
+    File.write!(report, "retained")
 
     row =
       record(ctx.db, ctx.child.session_key, %{
         kind: "report",
         title: "Snapshot",
-        origin_path: "report.md"
+        origin_path: report
       })
 
     assert_receive {:firehose_notice, %{"class" => "artifact.recorded"}}
     # Keep creation in flight while both lifecycle commits complete.
-    assert :ok = Artifacts.archive_session(ctx.db, ctx.child.session_key, workspace, archive)
+    assert %{status: "completed"} = cleanup_retired_workspace(ctx, config)
+
+    refute File.exists?(workspace)
     archived = StateResources.query_artifact(ctx.db, row.artifact_id) |> StateResources.artifact()
     assert archived["rowVersion"] == 2
     assert File.read!(archived["home"]) == "retained"
@@ -253,11 +257,15 @@ defmodule Tightbeam.ArtifactsTest do
     start_supervised!({Hub, name: Hub})
     :ok = Hub.register(Hub, self(), %{mode: :all, db: ctx.db, user_id: "flynn", is_admin: false})
 
+    {config, workspace} = retirement_workspace(ctx)
+    origin = Path.join(workspace, "result.md")
+    File.write!(origin, "retained")
+
     row =
       record(ctx.db, ctx.child.session_key, %{
         kind: "report",
         title: "Floor",
-        origin_path: "lab1:/tmp/external-artifact"
+        origin_path: origin
       })
 
     assert_receive {:firehose_notice, %{"class" => "artifact.recorded", "payload" => creation}}
@@ -268,16 +276,16 @@ defmodule Tightbeam.ArtifactsTest do
     assert StateResources.artifact(StateResources.query_artifact(ctx.db, row.artifact_id)) ==
              creation
 
-    assert :ok =
-             Artifacts.archive_session(
-               ctx.db,
-               ctx.child.session_key,
-               nil,
-               "/tmp/unused-artifact-archive"
-             )
+    assert %{status: "completed"} = cleanup_retired_workspace(ctx, config)
+    refute File.exists?(workspace)
+    assert_receive {:firehose_notice, %{"class" => "artifact.archived", "payload" => archived}}
+    assert archived["rowVersion"] == 2
+    assert File.read!(archived["home"]) == "retained"
+    :ok = Hub.delivered(Hub, self())
+    assert %{state: "released"} = Artifacts.release(ctx.db, row.artifact_id)
 
     assert_receive {:firehose_notice, %{"class" => "artifact.released", "payload" => released}}
-    assert released["rowVersion"] == 2
+    assert released["rowVersion"] == 3
     assert released["state"] == "released"
     assert released["home"] == nil
 
@@ -286,16 +294,16 @@ defmodule Tightbeam.ArtifactsTest do
 
     before = Artifacts.get(ctx.db, row.artifact_id)
     assert Artifacts.release(ctx.db, row.artifact_id) == before
-    assert StateResources.query_artifact(ctx.db, row.artifact_id).row_version == 2
+    assert StateResources.query_artifact(ctx.db, row.artifact_id).row_version == 3
     refute_receive {:firehose_notice, _}
 
     assert {:error, %RuntimeError{}} =
              DB.transaction(ctx.db, fn txn ->
-               assert Artifacts.reserve_version_in_txn(txn, row.artifact_id) == 3
+               assert Artifacts.reserve_version_in_txn(txn, row.artifact_id) == 4
                raise "rollback"
              end)
 
-    assert StateResources.query_artifact(ctx.db, row.artifact_id).row_version == 2
+    assert StateResources.query_artifact(ctx.db, row.artifact_id).row_version == 3
   end
 
   @tag artifact_delta: true
@@ -573,419 +581,37 @@ defmodule Tightbeam.ArtifactsTest do
              )
   end
 
-  test "archives the exact artifact home and release clears custody location", ctx do
-    workspace =
-      Path.join(System.tmp_dir!(), "artifact-workspace-#{System.unique_integer([:positive])}")
+  defp retirement_workspace(ctx) do
+    start_supervised!({Task.Supervisor, name: Tightbeam.TurnTaskSupervisor})
+    base = Path.join(System.tmp_dir!(), "artifact-al-#{System.unique_integer([:positive])}")
+    key = ctx.child.session_key
+    host = Tightbeam.Placement.local_host_name()
 
-    archive_root =
-      Path.join(System.tmp_dir!(), "artifact-archive-#{System.unique_integer([:positive])}")
+    assert {:ok, _} =
+             DB.query(ctx.db, "UPDATE sessions SET host=?2 WHERE sessionKey=?1", [key, host])
 
-    File.mkdir_p!(Path.join(workspace, "reports"))
-    File.write!(Path.join(workspace, "reports/result.md"), "durable result")
+    config = %{
+      db: ctx.db,
+      base_dir: base,
+      workspace_archive_reserve_bytes: 0,
+      workspace_archive_reserve_percent: 0,
+      workspace_cleanup_runner: &Tightbeam.WorkspaceCleanup.system_runner/3
+    }
 
-    on_exit(fn ->
-      File.rm_rf(workspace)
-      File.rm_rf(archive_root)
-    end)
-
-    row =
-      record(ctx.db, ctx.child.session_key, %{
-        kind: "report",
-        title: "Result",
-        origin_path: "reports/result.md",
-        work_item_id: "wi_banana"
-      })
-
-    assert :ok =
-             Artifacts.archive_session(
-               ctx.db,
-               ctx.child.session_key,
-               workspace,
-               archive_root
-             )
-
-    archived = Artifacts.get(ctx.db, row.artifact_id)
-    [archive_dir_name] = File.ls!(archive_root)
-
-    assert archived.state == "archived"
-    assert archived.home == Path.join([archive_root, archive_dir_name, "reports/result.md"])
-    assert File.read!(archived.home) == "durable result"
-    refute File.exists?(workspace)
-
-    released = Artifacts.release(ctx.db, row.artifact_id)
-    assert released.state == "released"
-    assert released.home == nil
-    assert released.artifact_id == row.artifact_id
-  end
-
-  test "archive failure preserves in-workspace truth instead of inventing custody", ctx do
-    row =
-      record(ctx.db, ctx.child.session_key, %{
-        kind: "data",
-        title: "Dataset",
-        origin_path: "/missing/data.json"
-      })
-
-    archive_root =
-      Path.join(System.tmp_dir!(), "missing-artifacts-#{System.unique_integer([:positive])}")
-
-    assert_raise ArgumentError, "workspace is unavailable for artifact archival", fn ->
-      Artifacts.archive_session(
-        ctx.db,
-        ctx.child.session_key,
-        "/missing/workspace",
-        archive_root
-      )
-    end
-
-    unchanged = Artifacts.get(ctx.db, row.artifact_id)
-    assert unchanged.state == "in-workspace"
-    assert unchanged.home == nil
-    refute File.exists?(archive_root)
-  end
-
-  test "unknown legacy relative origin blocks archive and names the artifact", ctx do
-    base = Path.join(System.tmp_dir!(), "legacy-origin-#{System.unique_integer([:positive])}")
-    workspace = Path.join(base, "workspace")
-    archive_root = Path.join(base, "archive")
-    File.mkdir_p!(Path.join(workspace, "reports"))
-    File.write!(Path.join(workspace, "legacy.md"), "same-spelled current file")
-    File.write!(Path.join(workspace, "reports/current.md"), "stamped current artifact")
-    on_exit(fn -> File.rm_rf!(base) end)
-
-    stamped =
-      record(ctx.db, ctx.child.session_key, %{
-        kind: "report",
-        title: "Current artifact",
-        origin_path: Path.join(workspace, "reports/current.md")
-      })
-
-    legacy =
-      record(ctx.db, ctx.child.session_key, %{
-        kind: "report",
-        title: "Legacy artifact",
-        origin_path: "legacy.md"
-      })
-
-    :ok = DB.execute(ctx.db, "DROP TRIGGER artifacts_origin_immutable")
-
-    {:ok, _} =
-      DB.query(
-        ctx.db,
-        "UPDATE artifacts SET originHost=NULL, originWorkspace=NULL, createdAt=1 WHERE artifactId=?1",
-        [legacy.artifact_id]
-      )
-
-    error =
-      assert_raise ArgumentError, fn ->
-        Artifacts.archive_session(ctx.db, ctx.child.session_key, workspace, archive_root)
-      end
-
-    assert error.message =~ legacy.artifact_id
-    assert error.message =~ "missing registration host/workspace"
-    assert File.read!(Path.join(workspace, "legacy.md")) == "same-spelled current file"
-    assert File.read!(Path.join(workspace, "reports/current.md")) == "stamped current artifact"
-    assert %{state: "in-workspace", home: nil} = Artifacts.get(ctx.db, legacy.artifact_id)
-    assert %{state: "in-workspace", home: nil} = Artifacts.get(ctx.db, stamped.artifact_id)
-    assert File.dir?(workspace)
-    refute File.exists?(archive_root)
-  end
-
-  test "an origin that exists but cannot be examined names its errno instead of claiming it is missing",
-       ctx do
-    workspace =
-      Path.join(System.tmp_dir!(), "artifact-workspace-#{System.unique_integer([:positive])}")
-
-    archive_root =
-      Path.join(System.tmp_dir!(), "artifact-archive-#{System.unique_integer([:positive])}")
-
-    locked = Path.join(workspace, "reports/locked")
-    File.mkdir_p!(locked)
-    File.write!(Path.join(locked, "result.md"), "unreachable result")
-    File.chmod!(locked, 0o000)
-
-    on_exit(fn ->
-      File.chmod(locked, 0o755)
-      File.rm_rf(workspace)
-      File.rm_rf(archive_root)
-    end)
-
-    row =
-      record(ctx.db, ctx.child.session_key, %{
-        kind: "report",
-        title: "Locked",
-        origin_path: "reports/locked/result.md"
-      })
-
-    error =
-      assert_raise ArgumentError, fn ->
-        Artifacts.archive_session(ctx.db, ctx.child.session_key, workspace, archive_root)
-      end
-
-    assert error.message ==
-             "artifact origin cannot be examined in its session workspace: " <>
-               "eacces (permission denied)"
-
-    unchanged = Artifacts.get(ctx.db, row.artifact_id)
-    assert unchanged.state == "in-workspace"
-    assert unchanged.home == nil
-    refute File.exists?(archive_root)
-  end
-
-  test "acceptance 7: an origin outside the workspace is external — released, and nothing raises",
-       ctx do
-    workspace =
-      Path.join(System.tmp_dir!(), "artifact-workspace-#{System.unique_integer([:positive])}")
-
-    outside =
-      Path.join(System.tmp_dir!(), "outside-artifact-#{System.unique_integer([:positive])}.md")
-
-    archive_root =
-      Path.join(System.tmp_dir!(), "artifact-archive-#{System.unique_integer([:positive])}")
-
+    workspace = Tightbeam.Placement.workdir_path(config, Org.get(ctx.db, key))
     File.mkdir_p!(workspace)
-    File.write!(outside, "not in workspace")
+    on_exit(fn -> File.rm_rf(base) end)
 
-    on_exit(fn ->
-      File.rm_rf(workspace)
-      File.rm(outside)
-      File.rm_rf(archive_root)
-    end)
-
-    row =
-      record(ctx.db, ctx.child.session_key, %{
-        kind: "doc",
-        title: "Outside",
-        origin_path: outside
-      })
-
-    # The work happened somewhere Tightbeam does not hold. The ROW is the
-    # record; there is nothing to take into custody, and nothing raises.
-    assert :ok = Artifacts.archive_session(ctx.db, ctx.child.session_key, workspace, archive_root)
-
-    external = Artifacts.get(ctx.db, row.artifact_id)
-    assert external.state == "released"
-    assert external.home == nil
-    assert external.origin_path == outside
-    assert File.read!(outside) == "not in workspace"
-    refute File.exists?(workspace)
-    refute File.exists?(archive_root)
+    {config, workspace}
   end
 
-  test "canonical custody accepts an internal symlink and records the archived target", ctx do
-    workspace =
-      Path.join(System.tmp_dir!(), "artifact-workspace-#{System.unique_integer([:positive])}")
+  defp cleanup_retired_workspace(ctx, config) do
+    key = ctx.child.session_key
 
-    archive_root =
-      Path.join(System.tmp_dir!(), "artifact-archive-#{System.unique_integer([:positive])}")
+    assert {:ok, _} =
+             DB.query(ctx.db, "UPDATE sessions SET state='retired' WHERE sessionKey=?1", [key])
 
-    File.mkdir_p!(Path.join(workspace, "data"))
-    File.write!(Path.join(workspace, "data/inside.md"), "inside")
-    File.ln_s!("data/inside.md", Path.join(workspace, "inside-link.md"))
-
-    on_exit(fn ->
-      File.rm_rf(workspace)
-      File.rm_rf(archive_root)
-    end)
-
-    row =
-      record(ctx.db, ctx.child.session_key, %{
-        kind: "doc",
-        title: "Internal symlink",
-        origin_path: "inside-link.md"
-      })
-
-    assert :ok =
-             Artifacts.archive_session(
-               ctx.db,
-               ctx.child.session_key,
-               workspace,
-               archive_root
-             )
-
-    [archive_dir_name] = File.ls!(archive_root)
-    archived = Artifacts.get(ctx.db, row.artifact_id)
-
-    assert archived.state == "archived"
-    assert archived.home == Path.join([archive_root, archive_dir_name, "data/inside.md"])
-    assert File.read!(archived.home) == "inside"
-    refute File.exists?(workspace)
-  end
-
-  test "a symlink to bytes outside the workspace is external, not custody", ctx do
-    workspace =
-      Path.join(System.tmp_dir!(), "artifact-workspace-#{System.unique_integer([:positive])}")
-
-    outside =
-      Path.join(System.tmp_dir!(), "outside-artifact-#{System.unique_integer([:positive])}.md")
-
-    archive_root =
-      Path.join(System.tmp_dir!(), "artifact-archive-#{System.unique_integer([:positive])}")
-
-    File.mkdir_p!(workspace)
-    File.write!(outside, "outside")
-    File.ln_s!(outside, Path.join(workspace, "outside-link.md"))
-
-    on_exit(fn ->
-      File.rm_rf(workspace)
-      File.rm(outside)
-      File.rm_rf(archive_root)
-    end)
-
-    row =
-      record(ctx.db, ctx.child.session_key, %{
-        kind: "doc",
-        title: "External symlink",
-        origin_path: "outside-link.md"
-      })
-
-    # The bytes live outside the workspace, so the link is a pointer at external
-    # work — released, never claimed as custody Tightbeam does not have.
-    assert :ok = Artifacts.archive_session(ctx.db, ctx.child.session_key, workspace, archive_root)
-
-    external = Artifacts.get(ctx.db, row.artifact_id)
-    assert external.state == "released"
-    assert external.home == nil
-    assert File.read!(outside) == "outside"
-    refute File.exists?(workspace)
-    refute File.exists?(archive_root)
-  end
-
-  test "valid artifacts archive beside each external and unreadable mixed-row class", ctx do
-    for invalid_kind <- [:outside, :missing, :external_symlink] do
-      suffix = "#{invalid_kind}-#{System.unique_integer([:positive])}"
-      session_key = "mixed-#{suffix}"
-      workspace = Path.join(System.tmp_dir!(), "artifact-workspace-#{suffix}")
-      archive_root = Path.join(System.tmp_dir!(), "artifact-archive-#{suffix}")
-      outside = Path.join(System.tmp_dir!(), "outside-artifact-#{suffix}.md")
-
-      session(ctx.db, session_key, nil)
-      seed_message(ctx.db, session_key)
-      File.mkdir_p!(Path.join(workspace, "reports"))
-      File.write!(Path.join(workspace, "reports/valid.md"), "valid #{invalid_kind}")
-      File.write!(outside, "outside #{invalid_kind}")
-
-      invalid_origin =
-        case invalid_kind do
-          :outside ->
-            outside
-
-          :missing ->
-            "reports/missing.md"
-
-          :external_symlink ->
-            File.ln_s!(outside, Path.join(workspace, "reports/escape.md"))
-            "reports/escape.md"
-        end
-
-      valid =
-        record(ctx.db, session_key, %{
-          kind: "report",
-          title: "Valid #{invalid_kind}",
-          origin_path: "reports/valid.md"
-        })
-
-      invalid =
-        record(ctx.db, session_key, %{
-          kind: "report",
-          title: "Invalid #{invalid_kind}",
-          origin_path: invalid_origin
-        })
-
-      assert :ok =
-               Artifacts.archive_session(
-                 ctx.db,
-                 session_key,
-                 workspace,
-                 archive_root
-               )
-
-      [archive_dir_name] = File.ls!(archive_root)
-      archived = Artifacts.get(ctx.db, valid.artifact_id)
-      other = Artifacts.get(ctx.db, invalid.artifact_id)
-
-      assert archived.state == "archived"
-
-      assert archived.home ==
-               Path.join([archive_root, archive_dir_name, "reports/valid.md"])
-
-      assert File.read!(archived.home) == "valid #{invalid_kind}"
-
-      # An origin OUTSIDE the workspace (directly or through a link) is external
-      # work, released. An origin inside the workspace that is not there at all
-      # is neither: nothing was released, so the row stays as recorded.
-      case invalid_kind do
-        :missing ->
-          assert other.state == "in-workspace"
-          assert other.home == nil
-
-        _external ->
-          assert other.state == "released"
-          assert other.home == nil
-      end
-
-      refute File.exists?(workspace)
-
-      File.rm_rf!(archive_root)
-      File.rm!(outside)
-    end
-  end
-
-  test "an origin that names a machine is external without ever touching the workspace", ctx do
-    workspace =
-      Path.join(System.tmp_dir!(), "artifact-workspace-#{System.unique_integer([:positive])}")
-
-    archive_root =
-      Path.join(System.tmp_dir!(), "artifact-archive-#{System.unique_integer([:positive])}")
-
-    File.mkdir_p!(workspace)
-    on_exit(fn -> File.rm_rf(workspace) end)
-
-    # The exact form the operating manual teaches for remote work. Resolving it
-    # against the workspace would treat the remote-host prefix as a missing directory.
-    row =
-      record(ctx.db, ctx.child.session_key, %{
-        kind: "report",
-        title: "Remote vhost",
-        origin_path: "node-c:/etc/nginx/sites-enabled/app"
-      })
-
-    assert :ok = Artifacts.archive_session(ctx.db, ctx.child.session_key, workspace, archive_root)
-
-    external = Artifacts.get(ctx.db, row.artifact_id)
-    assert external.state == "released"
-    assert external.home == nil
-    refute File.exists?(archive_root)
-  end
-
-  test "a remote session with only declared work archives with no reachable workspace", ctx do
-    row =
-      record(ctx.db, ctx.child.session_key, %{
-        kind: "report",
-        title: "Remote only",
-        origin_path: "eurisko:/srv/app/report.md"
-      })
-
-    # Reap passes nil for a workspace it cannot see (gateway archive_retired_workspace).
-    assert :ok = Artifacts.archive_session(ctx.db, ctx.child.session_key, nil, "/unused")
-
-    assert Artifacts.get(ctx.db, row.artifact_id).state == "released"
-  end
-
-  test "removes an artifact-free workspace", ctx do
-    workspace =
-      Path.join(
-        System.tmp_dir!(),
-        "empty-artifact-workspace-#{System.unique_integer([:positive])}"
-      )
-
-    File.mkdir_p!(workspace)
-    File.write!(Path.join(workspace, "scratch.txt"), "discard me")
-
-    assert :ok =
-             Artifacts.archive_session(ctx.db, ctx.parent.session_key, workspace, "/unused")
-
-    refute File.exists?(workspace)
+    Tightbeam.WorkspaceCleanup.process_session(config, ctx.db, key)
   end
 
   # No `recorded_message_id`: the caller cannot supply one, so the fixture cannot

@@ -34,6 +34,7 @@ defmodule Tightbeam.Wakes do
     Keyset,
     Ledger,
     NoticeBatcher,
+    NoticeProgress,
     RuleRuntime,
     Supervision,
     WorkItems
@@ -881,16 +882,16 @@ defmodule Tightbeam.Wakes do
       when is_binary(recipient_session_key) and is_binary(delivered_wake_id) do
     direct_sql = """
     SELECT rowid,wakeId,
-      CASE WHEN deliveredTurnSeq IS NOT NULL THEN 'delivered' ELSE 'delivery-failed' END
+      CASE WHEN #{NoticeProgress.sql("wakes", :has_receipt)} THEN 'delivered' ELSE 'delivery-failed' END
     FROM wakes
     WHERE wakeId=?1 AND sessionKey=?2
       AND ((waitMode IS NOT NULL AND EXISTS (
         SELECT 1 FROM supervision_liveness_sidecar s
         WHERE s.wakeId=wakes.wakeId AND s.controllerOrigin='holder_continuation'
           AND s.controllerState='pending'
-      )) OR (deliveredTurnSeq IS NOT NULL AND
+      )) OR (#{NoticeProgress.sql("wakes", :has_receipt)} AND
         ((obligationRef>=?3 AND obligationRef<?4) OR (obligationRef>=?5 AND obligationRef<?6))))
-      AND (deliveredTurnSeq IS NOT NULL OR EXISTS (
+      AND (#{NoticeProgress.sql("wakes", :has_receipt)} OR EXISTS (
         SELECT 1 FROM wake_cancellations c WHERE c.wakeId=wakes.wakeId
           AND c.causalSourceKind='scheduler_delivery'
           AND c.reasonKind IN ('target_unresolvable','consumer_unavailable')
@@ -903,7 +904,7 @@ defmodule Tightbeam.Wakes do
     JOIN notice_batch_members m ON m.batchId=b.batchId
     JOIN wakes w ON w.wakeId=m.sourceWakeId
     WHERE b.deliveryWakeId=?1 AND b.state='delivered' AND m.state='included'
-      AND w.sessionKey=?2 AND w.deliveredTurnSeq IS NOT NULL
+      AND w.sessionKey=?2 AND #{NoticeProgress.sql("w", :has_receipt)}
       AND ((w.waitMode IS NOT NULL AND EXISTS (
         SELECT 1 FROM supervision_liveness_sidecar s
         WHERE s.wakeId=w.wakeId AND s.controllerOrigin='holder_continuation'
@@ -6814,15 +6815,7 @@ defmodule Tightbeam.Wakes do
         """
         SELECT 1 FROM wakes
         WHERE rumination = 1 AND work_item_id = ?1 AND creatorSessionKey = ?2
-          AND (state = 'fired' OR (state = 'pending' AND (
-            firedAt IS NOT NULL OR EXISTS (
-              SELECT 1 FROM notice_batch_members m
-              JOIN notice_batches b ON b.batchId=m.batchId
-              WHERE m.sourceWakeId=wakes.wakeId
-                AND m.state IN ('active','included')
-                AND b.state IN ('open','sealed','delivery_pending')
-            )
-          )))
+          AND #{NoticeProgress.sql("wakes", :rumination)} IN ('delivered','staged')
         LIMIT 1
         """,
         [work_item_id, caller_session]
@@ -6838,14 +6831,7 @@ defmodule Tightbeam.Wakes do
     case Txn.q(
            txn,
            """
-           SELECT state, firedAt,
-             EXISTS (
-               SELECT 1 FROM notice_batch_members m
-               JOIN notice_batches b ON b.batchId=m.batchId
-               WHERE m.sourceWakeId=wakes.wakeId
-                 AND m.state IN ('active','included')
-                 AND b.state IN ('open','sealed','delivery_pending')
-             )
+           SELECT #{NoticeProgress.sql("wakes", :rumination)}
            FROM wakes
            WHERE rumination=1 AND work_item_id=?1 AND creatorSessionKey=?2
              AND state IN ('pending','fired')
@@ -6854,9 +6840,9 @@ defmodule Tightbeam.Wakes do
            """,
            [work_item_id, caller_session]
          ) do
-      [["fired", _fired_at, _member]] -> :delivered
-      [["pending", fired_at, member]] when not is_nil(fired_at) or member == 1 -> :staged
-      [["pending", nil, 0]] -> :pending
+      [["delivered"]] -> :delivered
+      [["staged"]] -> :staged
+      [["pending"]] -> :pending
       [] -> :none
     end
   end

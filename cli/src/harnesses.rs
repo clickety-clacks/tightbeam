@@ -254,8 +254,9 @@ pub fn local_registry() -> Result<HarnessCatalog, String> {
 
 pub(crate) enum DoctorCatalog {
     Live(HarnessCatalog),
-    Offline {
+    Fallback {
         catalog: HarnessCatalog,
+        source: &'static str,
         reason: String,
     },
     GatewayError(String),
@@ -271,10 +272,10 @@ pub(crate) fn load_for_doctor(base_dir: &Path) -> DoctorCatalog {
     };
 
     match load_endpoint_for_doctor(&endpoint, base_dir) {
-        Ok(live) => DoctorCatalog::Live(cached.unwrap_or(live)),
+        Ok(live) => DoctorCatalog::Live(live),
         Err(DoctorLoadError::Offline(reason)) => offline_doctor_catalog(cached, reason),
-        Err(DoctorLoadError::Gateway(_reason)) if cached.is_some() => {
-            DoctorCatalog::Live(cached.expect("checked above"))
+        Err(DoctorLoadError::Gateway(reason)) if cached.is_some() => {
+            offline_doctor_catalog(cached, reason)
         }
         Err(DoctorLoadError::Gateway(reason)) => DoctorCatalog::GatewayError(reason),
     }
@@ -287,8 +288,20 @@ fn cached_catalog(base_dir: &Path) -> Option<HarnessCatalog> {
 }
 
 fn offline_doctor_catalog(cached: Option<HarnessCatalog>, reason: String) -> DoctorCatalog {
-    match cached.map(Ok).unwrap_or_else(local_registry) {
-        Ok(catalog) => DoctorCatalog::Offline { catalog, reason },
+    if let Some(catalog) = cached {
+        return DoctorCatalog::Fallback {
+            catalog,
+            source: "cached catalog",
+            reason,
+        };
+    }
+
+    match local_registry() {
+        Ok(catalog) => DoctorCatalog::Fallback {
+            catalog,
+            source: "embedded registry",
+            reason,
+        },
         Err(local_reason) => DoctorCatalog::GatewayError(format!(
             "{reason}; local harness registry is invalid: {local_reason}"
         )),
@@ -713,7 +726,7 @@ mod tests {
         ));
 
         match load_for_doctor(&root) {
-            DoctorCatalog::Offline { catalog, .. } => {
+            DoctorCatalog::Fallback { catalog, .. } => {
                 assert_eq!(catalog.names(), vec!["claude", "codex", "pi"]);
             }
             _ => panic!("an absent gateway must use the shipped local registry"),
