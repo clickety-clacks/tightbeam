@@ -1128,6 +1128,22 @@ defmodule Tightbeam.HarklightWakesTest do
   end
 
   test "legacy Agent Progress settles as Progress and routes replies across updates", %{db: db, call: call} do
+    assert_progress_send(db, call, "fyi", {"unknown option --local", 2})
+  end
+
+  test "Agent Progress capability selects native syntax and preserves settlement and Chat", %{
+    db: db,
+    call: call
+  } do
+    capabilities = JSON.encode!(%{
+      "cli_features" => %{"progress_kind" => true},
+      "progress_wire" => "legacy"
+    })
+
+    assert_progress_send(db, call, "progress", {capabilities, 0})
+  end
+
+  defp assert_progress_send(db, call, agent_type, capabilities) do
     new_handle = "a04e215a-59f6-45e9-801c-f28fff255dbd"
 
     metadata = %{
@@ -1144,6 +1160,9 @@ defmodule Tightbeam.HarklightWakesTest do
     }
 
     runner = fn
+      ["capabilities", "--local"] ->
+        capabilities
+
       ["journal-id"] ->
         {JSON.encode!(%{"kind" => "journal", "journal_id" => "journal-1"}), 0}
 
@@ -1159,7 +1178,7 @@ defmodule Tightbeam.HarklightWakesTest do
         "--title",
         "A new send",
         "--type",
-        "fyi",
+        ^agent_type,
         "--progress",
         "4",
         "--progress-stage",

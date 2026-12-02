@@ -130,8 +130,9 @@ defmodule Tightbeam.HarklightSend do
   defp send_with_operation(db, call, input, op_id, runner, opts) do
     with {:ok, targets} <- resolve_supersedes(db, runner, input),
          {:ok, journal_id} <- journal_id(runner),
+         agent_type = agent_message_type(input.message_type, runner),
          {:ok, prepared} <-
-           invoke(runner, prepare_args(input, targets, op_id), "prepared", op_id) do
+           invoke(runner, prepare_args(input, targets, op_id, agent_type), "prepared", op_id) do
       prepare_and_execute(db, call, input, targets, prepared, op_id, journal_id, runner, opts)
     else
       {:internal_error, operation, request_id} ->
@@ -1367,7 +1368,7 @@ defmodule Tightbeam.HarklightSend do
   defp type_label("fyi"), do: "FYI"
   defp type_label("request"), do: "Request"
 
-  defp prepare_args(input, targets, op_id) do
+  defp prepare_args(input, targets, op_id, agent_type) do
     args = [
       "send",
       "--prepare",
@@ -1381,7 +1382,7 @@ defmodule Tightbeam.HarklightSend do
       input.title
     ]
 
-    args = args ++ ["--type", agent_message_type(input.message_type)]
+    args = args ++ ["--type", agent_type]
     args = if input.answer_ui, do: args ++ ["--answer-ui", input.answer_ui], else: args
     args = if input.message_kind, do: args ++ ["--kind", input.message_kind], else: args
     args = if input.importance, do: args ++ ["--importance", input.importance], else: args
@@ -1407,10 +1408,20 @@ defmodule Tightbeam.HarklightSend do
     Enum.reduce(server_supersedes(targets), args, fn id, acc -> acc ++ ["--supersedes", id] end)
   end
 
-  # Released Agents accept the established Progress carrier. Choose it before
-  # preparation so an Agent never sees two requests for the same operation.
-  defp agent_message_type("progress"), do: "fyi"
-  defp agent_message_type(type), do: type
+  # Choose the syntax before preparing the operation. An older Agent can
+  # still deliver Progress using the established carrier.
+  defp agent_message_type("progress", runner) do
+    with {output, 0} <- runner.(["capabilities", "--local"]),
+         {:ok, %{"cli_features" => %{"progress_kind" => true}}} <- JSON.decode(output) do
+      "progress"
+    else
+      _ -> "fyi"
+    end
+  rescue
+    _ -> "fyi"
+  end
+
+  defp agent_message_type(type, _runner), do: type
 
   defp resolve_supersedes(db, runner, input) do
     input.supersedes
