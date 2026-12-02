@@ -753,6 +753,7 @@ defmodule Tightbeam.DBOverloadOwedWorkTest do
       assert_raise DB.Timeout, fn -> DB.query(db, "SELECT 1") end
 
       ran = :counters.new(1, [])
+      signal_logs!()
 
       query = Task.async(fn -> DB.owed_work(fn -> DB.query(db, "SELECT 1") end) end)
 
@@ -766,14 +767,18 @@ defmodule Tightbeam.DBOverloadOwedWorkTest do
           end)
         end)
 
-      log =
-        capture_log(fn ->
-          assert Task.yield(query, 500) == nil
+      # Each read's own report that it is still waiting past the client timeout,
+      # rather than whatever a fixed window happens to hold on a loaded runner.
+      {[query_line, snapshot_line], _log} =
+        with_log(fn ->
+          lines = [elem(await_owed_wait!(query.pid), 2), elem(await_owed_wait!(snapshot.pid), 2)]
+          assert Task.yield(query, 0) == nil
           assert Task.yield(snapshot, 0) == nil
+          lines
         end)
 
-      assert waiting_lines(log, "db.query", inspect(query.pid)) != []
-      assert waiting_lines(log, "db.read_transaction", inspect(snapshot.pid)) != []
+      assert waiting_lines(query_line, "db.query", inspect(query.pid)) != []
+      assert waiting_lines(snapshot_line, "db.read_transaction", inspect(snapshot.pid)) != []
 
       for reader <- readers, do: :sys.resume(reader)
       assert {:ok, [[1]]} = Task.await(query, @progress_ms)
@@ -1010,13 +1015,13 @@ defmodule Tightbeam.DBOverloadOwedWorkTest do
   end
 
   defp http_status(port) do
-    case :gen_tcp.connect(~c"127.0.0.1", port, [:binary, active: false], 1_000) do
+    case :gen_tcp.connect(~c"127.0.0.1", port, [:binary, active: false], @progress_ms) do
       {:ok, socket} ->
         :ok =
           :gen_tcp.send(socket, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
 
         status =
-          case :gen_tcp.recv(socket, 0, 2_000) do
+          case :gen_tcp.recv(socket, 0, @progress_ms) do
             {:ok, <<"HTTP/1.1 ", status::binary-size(3), _::binary>>} -> status
             other -> inspect(other)
           end
