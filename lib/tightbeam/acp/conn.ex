@@ -282,6 +282,7 @@ defmodule Tightbeam.Acp.Conn do
                 owner_monitor: if(is_pid(opts[:owner]), do: Process.monitor(opts[:owner])),
                 owner: opts[:owner],
                 permission_grants: opts[:permission_grants],
+                permission_workspace: opts[:permission_workspace],
                 deadline: deadline,
                 timer: timer,
                 cancel_timer: nil,
@@ -736,9 +737,14 @@ defmodule Tightbeam.Acp.Conn do
     with [{id, entry}] <- active,
          true <- active_permission_prompt?(entry),
          {:ok, grant, option_id} <-
-           Tightbeam.Harness.Antigravity.Permission.match(call, options, entry.permission_grants) do
-      grants = List.delete(entry.permission_grants, grant)
-      {%{outcome: "selected", optionId: option_id}, put_in(state.pending[id].permission_grants, grants)}
+           Tightbeam.Harness.Antigravity.Permission.match(
+             call,
+             options,
+             entry.permission_grants,
+             entry.permission_workspace
+           ) do
+      state = update_in(state.pending[id].permission_grants, &List.delete(&1, grant))
+      {%{outcome: "selected", optionId: option_id}, state}
     else
       _ -> {%{outcome: "cancelled"}, state}
     end

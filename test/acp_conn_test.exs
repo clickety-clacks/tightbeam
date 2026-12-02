@@ -72,8 +72,9 @@ defmodule Tightbeam.Acp.ConnTest do
 
   test "Antigravity approves only a single exact grant on its matching prompt" do
     conn = start_conn("antigravity_scoped_permissions", callback_policy: :antigravity)
-    raw = %{"CommandLine" => "/usr/bin/touch /scratch/marker", "Cwd" => "/scratch"}
-    grant = %{kind: "execute", raw_input: raw}
+    command = "/usr/bin/touch /scratch/marker"
+    raw = %{"CommandLine" => command, "WaitMsBeforeAsync" => 5000, "toolSummary" => "scratch proof"}
+    grant = %{kind: "execute", command_line: command, cwd: "/scratch"}
     tool = %{"toolCallId" => "scratch-tool", "kind" => "execute", "rawInput" => raw}
 
     options = [
@@ -82,20 +83,41 @@ defmodule Tightbeam.Acp.ConnTest do
     ]
 
     request = %{"sessionId" => "resident", "toolCall" => tool, "options" => options}
+    write_raw = %{"Path" => "/scratch/write-marker", "Content" => "approved bytes"}
+    write_grant = %{kind: "edit", raw_input: write_raw, cwd: "/scratch"}
+
+    write_request =
+      %{request | "toolCall" => %{"toolCallId" => "write-tool", "kind" => "edit", "rawInput" => write_raw}}
 
     fixtures = [
       %{request | "sessionId" => "different"},
       put_in(request, ["toolCall", "rawInput", "Cwd"], "/elsewhere"),
       put_in(request, ["toolCall", "rawInput", "BypassSandbox"], true),
+      put_in(request, ["toolCall", "rawInput", "CommandLine"], command <> " different"),
       %{request | "options" => [hd(options)]},
       request,
-      request
+      request,
+      put_in(write_request, ["toolCall", "rawInput", "Content"], "unexpected bytes"),
+      write_request
     ]
 
     params = %{sessionId: "resident", prompt: [], permissionFixtures: fixtures}
 
-    assert {:ok, %{"answers" => ["cancelled", "cancelled", "cancelled", "cancelled", "one", "cancelled"]}} =
+    expected = [
+      "cancelled", "cancelled", "cancelled", "cancelled", "cancelled",
+      "one", "cancelled", "cancelled", "one"
+    ]
+
+    assert {:ok, %{"answers" => ^expected}} =
              Conn.request(conn, "session/prompt", params,
+               owner: self(),
+               prompt_deadline: :infinity,
+               permission_workspace: "/scratch",
+               permission_grants: [grant, write_grant]
+             )
+
+    assert {:ok, %{"answers" => ["cancelled"]}} =
+             Conn.request(conn, "session/prompt", %{params | permissionFixtures: [request]},
                owner: self(),
                prompt_deadline: :infinity,
                permission_grants: [grant]

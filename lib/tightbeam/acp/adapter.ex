@@ -1562,6 +1562,7 @@ defmodule Tightbeam.Acp.Adapter do
             max_request_bytes: Keyword.get(opts, :max_request_bytes),
             submission_harness: submission_harness(state.harness),
             permission_grants: antigravity_permission_grants(state, opts),
+            permission_workspace: state.identity_sessions[sid],
             notify_dispatched: {parent, dispatched}
           )
 
