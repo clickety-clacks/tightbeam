@@ -315,12 +315,7 @@ fn load_endpoint_for_doctor(
         Err(CatalogRequestFailure::Transport(reason)) => Err(DoctorLoadError::Offline(
             gateway_failure(reason, doctor_unavailable),
         )),
-        Err(CatalogRequestFailure::Gateway(reason)) => Err(DoctorLoadError::Gateway(
-            gateway_failure(reason, doctor_unavailable),
-        )),
-        Err(CatalogRequestFailure::Projection(reason)) => {
-            Err(DoctorLoadError::Gateway(doctor_unavailable(&reason)))
-        }
+        Err(failure) => Err(DoctorLoadError::Gateway(failure.render(doctor_unavailable))),
     }
 }
 
@@ -379,37 +374,43 @@ fn load_endpoint_with_context_and_deadline(
     receipt_base: &Path,
     deadline: Option<Instant>,
 ) -> Result<HarnessCatalog, String> {
+    request_catalog_with_deadline(endpoint, context, receipt_base, deadline)
+        .map_err(|failure| failure.render(unavailable))
+}
+
+fn request_catalog_with_deadline(
+    endpoint: &dispatch::Endpoint,
+    context: Option<CommandContext>,
+    receipt_base: &Path,
+    deadline: Option<Instant>,
+) -> Result<HarnessCatalog, CatalogRequestFailure> {
     if let Some(deadline) = deadline {
         let endpoint = endpoint.clone();
         let receipt_base = receipt_base.to_path_buf();
         return crate::lease::until(deadline, move |remaining| {
-            load_endpoint_with_timeout(&endpoint, context, &receipt_base, Some(remaining))
+            request_catalog(&endpoint, context, &receipt_base, Some(remaining))
         })
-        .map_err(|()| harness_lease_expired())?;
+        .map_err(|()| CatalogRequestFailure::LeaseExpired)?;
     }
 
-    load_endpoint_with_timeout(endpoint, context, receipt_base, None)
-}
-
-fn load_endpoint_with_timeout(
-    endpoint: &dispatch::Endpoint,
-    context: Option<CommandContext>,
-    receipt_base: &Path,
-    timeout: Option<Duration>,
-) -> Result<HarnessCatalog, String> {
-    match request_catalog(endpoint, context, receipt_base, timeout) {
-        Ok(catalog) => Ok(catalog),
-        Err(CatalogRequestFailure::Transport(reason) | CatalogRequestFailure::Gateway(reason)) => {
-            Err(gateway_failure(reason, unavailable))
-        }
-        Err(CatalogRequestFailure::Projection(reason)) => Err(unavailable(&reason)),
-    }
+    request_catalog(endpoint, context, receipt_base, None)
 }
 
 enum CatalogRequestFailure {
+    LeaseExpired,
     Transport(String),
     Gateway(String),
     Projection(String),
+}
+
+impl CatalogRequestFailure {
+    fn render(self, wrap: fn(&str) -> String) -> String {
+        match self {
+            Self::LeaseExpired => harness_lease_expired(),
+            Self::Transport(reason) | Self::Gateway(reason) => gateway_failure(reason, wrap),
+            Self::Projection(reason) => wrap(&reason),
+        }
+    }
 }
 
 /// Perform one catalog GET and retain only typed attempt evidence. Catalog
@@ -538,13 +539,15 @@ pub(crate) fn load_optional_from(
 ) -> Result<Option<HarnessCatalog>, String> {
     let receipt_base = home_dir();
     let context = Some(CommandContext::catalog(CatalogOrigin::Onboard));
-    match load_endpoint_with_context_and_deadline(endpoint, context, &receipt_base, Some(deadline))
-    {
+    match request_catalog_with_deadline(endpoint, context, &receipt_base, Some(deadline)) {
         Ok(catalog) => Ok(Some(catalog)),
-        Err(reason) if reason == harness_lease_expired() => Err(reason),
         // Onboarding already holds a Gateway lease here. The old cache can
-        // locate the executable, but never selects or authorizes a ceremony.
-        Err(_) => Ok(cached_catalog(&receipt_base)),
+        // locate the executable only when the live lookup received no response.
+        Err(CatalogRequestFailure::Transport(_)) if Instant::now() < deadline => {
+            Ok(cached_catalog(&receipt_base))
+        }
+        Err(CatalogRequestFailure::Transport(_)) => Err(harness_lease_expired()),
+        Err(failure) => Err(failure.render(unavailable)),
     }
 }
 

@@ -324,7 +324,7 @@ function providerActions(host) {
       const { key_env: key, subscription, daemon_credential, endpoint_env, metadata: file = 'credential.json' } = entry.setup;
       const metadata = jsonFile(path.join(base, 'homes', host, harness, '.tightbeam', file));
       return [{
-        harness, provider: entry.command, key, subscription, daemon_credential,
+        harness, enabled: row.enabled !== false, provider: entry.command, key, subscription, daemon_credential,
         endpoint: endpoint_env && env[endpoint_env], namespaceEnv: row.setup_namespace_env,
         needed: !metadata?.onboarded || metadata.terminal === true,
       }];
@@ -459,6 +459,7 @@ async function setup() {
     const writeChat = chatConfigChanged || !fs.existsSync(chat.file) || receipt?.chatOrigin !== chatOrigin || writeChatMap;
     const startChat = !chatActive || !chat.enabled();
     const providers = providerActions(host);
+    const enabledProviders = providers.filter(({ enabled }) => enabled);
     const withoutKeys = providers.filter(({ key, needed, subscription, daemon_credential, endpoint }) =>
       needed && !env[key] && !endpoint &&
       !(daemon_credential && env.TIGHTBEAM_CREDENTIALS_DIRECTORY) &&
@@ -476,7 +477,7 @@ async function setup() {
     const bwrap = available('bwrap');
     const canBubblewrap = () => command(bwrap, ['--unshare-net', '--ro-bind', '/', '/', '/bin/true']).status === 0;
     const readSysctl = (key) => command('sysctl', ['-n', key]).stdout?.trim();
-    const namespaceProvider = providers.find(({ namespaceEnv }) => namespaceEnv);
+    const namespaceProvider = enabledProviders.find(({ namespaceEnv }) => namespaceEnv);
     const checkNamespaces = !mac && Boolean(namespaceProvider);
     const sandboxUnavailable = checkNamespaces && (!bwrap || !canBubblewrap());
     const needsAppArmor = sandboxUnavailable && bwrap &&
@@ -499,11 +500,11 @@ async function setup() {
     const notes = [];
     const add = (when, text) => { if (when) install.push(text); };
     const missing = ['git', 'npm', 'curl', 'tar'].filter((name) => !available(name));
-    if (!providers.length) {
-      const binaries = registry.filter(({ setup_order }) => setup_order != null)
+    if (!enabledProviders.length) {
+      const binaries = registry.filter(({ enabled, setup_order }) => enabled !== false && setup_order != null)
         .sort((a, b) => a.setup_order - b.setup_order)
         .map(({ cli_binary }) => cli_binary);
-      missing.push(`at least one supported harness CLI (${binaries.join(', ')})`);
+      missing.push(`at least one enabled harness CLI (${binaries.join(', ')})`);
     }
     if (!['darwin', 'linux'].includes(process.platform)) missing.push('a supported operating system');
     if (Number(process.versions.node.split('.')[0]) < 24) missing.push('Node.js 24 or later');
@@ -608,11 +609,12 @@ async function setup() {
         console.error('Codex is disabled on this machine because its sandbox is unavailable.');
       }
       const usable = eligible.filter(({ namespaceEnv }) => !namespaceEnv || !sandboxUnavailable || (namespaceFix && !disableCodex));
+      const usableEnabled = usable.filter(({ enabled }) => enabled);
       const replaceCodexDefault = disableCodex &&
         (!variables.TIGHTBEAM_DEFAULT_HARNESS || variables.TIGHTBEAM_DEFAULT_HARNESS === namespaceProvider.harness);
       if ((!variables.TIGHTBEAM_DEFAULT_HARNESS && !receipt?.main) || replaceCodexDefault) {
         const fallback = registry.find((row) => row.enabled !== false && !row.setup_namespace_env)?.wire_name;
-        if (usable.length || replaceCodexDefault) variables.TIGHTBEAM_DEFAULT_HARNESS = usable[0]?.harness ?? fallback;
+        if (usableEnabled.length || replaceCodexDefault) variables.TIGHTBEAM_DEFAULT_HARNESS = usableEnabled[0]?.harness ?? fallback;
         if (replaceCodexDefault && env.TIGHTBEAM_DEFAULT_HARNESS === namespaceProvider.harness) {
           for (const key of ['TIGHTBEAM_DEFAULT_MODEL', 'TIGHTBEAM_DEFAULT_EFFORT', 'TIGHTBEAM_DEFAULT_CONTEXT']) delete variables[key];
         }
@@ -673,7 +675,7 @@ async function setup() {
             run(cli, onboard, { cwd: home });
           }
         } catch (error) {
-          if (!env[key] && subscription && usable.length === 1) {
+          if (!env[key] && subscription && usableEnabled.length === 1) {
             throw new Error(`${provider} sign-in did not complete. It is the only usable harness. Sign in or configure another harness, then rerun setup.`);
           }
           console.error(`Skipped ${provider} because credential onboarding did not complete: ${error.message}`);
@@ -717,7 +719,7 @@ async function setup() {
       const credential = fs.readFileSync(credentials, 'utf8');
       const checkReadiness = () => getJson(`${localOrigin}/api/setup-readiness`, credential, 8000);
       let report = await checkReadiness();
-      if (!report?.ready && usable.length) {
+      if (!report?.ready && usableEnabled.length) {
         try {
           await waitFor(async () => {
             report = await checkReadiness() ?? report;
