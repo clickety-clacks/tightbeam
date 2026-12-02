@@ -26,7 +26,7 @@ defmodule Tightbeam.SubagentMarkers do
     principal      TEXT NOT NULL REFERENCES sessions(sessionKey),
     subagentRef    TEXT NOT NULL,
     sourceEventRef TEXT NOT NULL,
-    harness        TEXT NOT NULL CHECK (length(trim(harness)) > 0),
+    harness        TEXT NOT NULL CHECK (typeof(harness) = 'text' AND trim(harness, char(9,10,11,12,13,32)) <> ''),
     at             INTEGER NOT NULL,
     assignmentId   TEXT,
     UNIQUE (kind, sourceEventRef)
