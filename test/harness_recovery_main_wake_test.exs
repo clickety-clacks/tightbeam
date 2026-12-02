@@ -1471,31 +1471,7 @@ defmodule Tightbeam.HarnessRecoveryMainWakeTest do
   end
 
   test "gateway startup settles an interrupted attempt and retries through LaneManager", ctx do
-    at = System.system_time(:millisecond)
-    prompt = "Recovery prompt"
-    release!(ctx.db, "hold-restart", "owner-a", prompt, [@route], at)
-    first = notice!(ctx.db, "hold-restart", "owner-a")
-
-    assert {:ok, {:appended, _session_key, _message, _opts}} =
-             DB.transaction(ctx.db, fn txn ->
-               DB.Txn.q(
-                 txn,
-                 "UPDATE wakes SET state='fired',firedAt=?2 WHERE wakeId=?1 AND state='pending'",
-                 [first.wake_id, at]
-               )
-
-               Gateway.deliver_prompt_in_txn(
-                 txn,
-                 ctx.main.session_key,
-                 "process:tightbeam",
-                 prompt,
-                 wake_id: first.wake_id,
-                 sender: "process:tightbeam"
-               )
-             end)
-
-    assert {:ok, running} = Ledger.claim_next(ctx.db, ctx.main.session_key, "main-lane")
-    assert notice!(ctx.db, "hold-restart", "owner-a").turn_seq == running.seq
+    running = claim_interrupted_recovery_notice!(ctx)
 
     # In the gateway, Boot recovers interrupted turns before starting LaneManager.
     assert [running.seq] == Ledger.recover_running(ctx.db)
@@ -1530,6 +1506,73 @@ defmodule Tightbeam.HarnessRecoveryMainWakeTest do
 
     assert {:ok, [["failed_unknown"]]} =
              DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [running.seq])
+  end
+
+  test "a lone manager restart retries the abandoned Main notice", ctx do
+    parent = self()
+    task_sup = start_supervised!({Task.Supervisor, name: :recovery_notice_tasks})
+
+    lane_sup =
+      start_supervised!({DynamicSupervisor, strategy: :one_for_one, name: :recovery_notice_lanes})
+
+    start_supervised!({Registry, keys: :unique, name: Tightbeam.LaneRegistry})
+
+    start_supervised!(
+      Tightbeam.Application.runtime_child([
+        {LaneManager,
+         db: ctx.db,
+         lane_sup: lane_sup,
+         task_sup: task_sup,
+         runner: fn _turn -> raise "abandoned work must not run again" end,
+         terminal_publisher: fn row -> send(parent, {:recovered_notice, row.seq, row.status}) end}
+      ])
+    )
+
+    %{seq: seq} = claim_interrupted_recovery_notice!(ctx)
+    assert notice!(ctx.db, "hold-restart", "owner-a").attempts == 1
+
+    manager = Process.whereis(LaneManager)
+    Process.exit(manager, :kill)
+
+    assert_receive {:recovered_notice, ^seq, "failed_unknown"}, 30_000
+    assert Process.whereis(LaneManager) != manager
+
+    retried = notice!(ctx.db, "hold-restart", "owner-a")
+    assert retried.state == "attempting"
+    assert retried.attempts == 2
+    assert retried.wake_id == "harness-recovery:hold-restart:owner-a:2"
+    assert retried.turn_seq == nil
+    assert Wakes.get(ctx.db, retried.wake_id).state == "pending"
+  end
+
+  defp claim_interrupted_recovery_notice!(ctx) do
+    at = System.system_time(:millisecond)
+    prompt = "Recovery prompt"
+    release!(ctx.db, "hold-restart", "owner-a", prompt, [@route], at)
+    first = notice!(ctx.db, "hold-restart", "owner-a")
+
+    assert {:ok, {:appended, _session_key, _message, _opts}} =
+             DB.transaction(ctx.db, fn txn ->
+               DB.Txn.q(
+                 txn,
+                 "UPDATE wakes SET state='fired',firedAt=?2 WHERE wakeId=?1 AND state='pending'",
+                 [first.wake_id, at]
+               )
+
+               Gateway.deliver_prompt_in_txn(
+                 txn,
+                 ctx.main.session_key,
+                 "process:tightbeam",
+                 prompt,
+                 wake_id: first.wake_id,
+                 sender: "process:tightbeam"
+               )
+             end)
+
+    assert {:ok, running} = Ledger.claim_next(ctx.db, ctx.main.session_key, "main-lane")
+    assert notice!(ctx.db, "hold-restart", "owner-a").turn_seq == running.seq
+
+    running
   end
 
   defp load_seed_reactions! do
