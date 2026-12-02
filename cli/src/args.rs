@@ -1083,7 +1083,7 @@ COMMANDS:
       Harklight session and the change is passed to Harklight with no wake or
       subscription effect. Harklight decides whether the change is allowed.
   harklight-progress --message <id> --percent <0..100> --stage <label> [--note <text>]
-      Update progress on the same message, preserving its reply thread.
+      Update a Progress message in place, preserving its reply thread.
   harklight-settle (--message <id> [--op-id <key>] | --op-id <key>)
       Settle one unresolved Harklight operation using its saved request and original operation ID.
       For an unresolved send without a server item ID, use its returned opId.
@@ -1132,15 +1132,15 @@ COMMANDS:
   people-lookup --json '<object>'
       Read the neutral conversation and its delivered revision mappings as the relay.
   harklight-send --session new|<handle> --sender-id <id> --title <text>
-      [--type fyi|request] [--kind blocker|success]
+      [--type fyi|request|progress] [--kind blocker|success]
       [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>]
       [--reply] [--supersedes <id>]...
       [--body <text>] [--choices-json <array>] [--files-json <array>] [--answer-ui <path>]
       [--vendor-session-id <id>] [--decision-request-id <dr_id>]
       [--progress <0..100> --progress-stage <label> [--progress-note <text>]]
       --type is required unless --progress is supplied.
-      Progress uses FYI. Add --reply to request Chat on the existing session route.
-      Chat requires Harklight support. Progress still sends as FYI and remains updatable.
+      Use --type progress with --progress, or supply --progress to infer the type.
+      Add --reply to request Chat on the session route where Harklight supports it.
       Progress excludes choices and answer-ui.
       FYI is acknowledged with Seen; request needs a choice, --reply, or --answer-ui. Importance is
       your view; Harklight's ranking decides the priority the recipient sees.
@@ -3057,7 +3057,7 @@ fn parse_with_optional_catalog(
                     )
                 })
             {
-                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--type fyi|request] [--kind blocker|success] [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>] [--reply] [--body <text>] [--choices-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]]".to_owned());
+                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--type fyi|request|progress] [--kind blocker|success] [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>] [--reply] [--body <text>] [--choices-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]]".to_owned());
             }
             let progress = flags
                 .get("progress")
@@ -3078,13 +3078,14 @@ fn parse_with_optional_catalog(
                 {
                     return Err("--progress-stage requires a nonblank label".to_owned());
                 }
-                if flags.get("type").is_some_and(|t| t != "fyi")
+                if flags.get("type").is_some_and(|t| t != "progress" && t != "fyi")
                     || ["choices-json", "answer-ui"]
                         .iter()
                         .any(|f| flags.contains_key(*f))
                 {
                     return Err(
-                        "Progress requires FYI without choices or answer-ui".to_owned()
+                        "Progress requires --type progress and excludes choices and answer-ui"
+                            .to_owned(),
                     );
                 }
             } else if progress_stage.is_some() || progress_note.is_some() {
@@ -3098,8 +3099,11 @@ fn parse_with_optional_catalog(
                 );
             }
             let message_type = match nonempty(flags, "type") {
+                Some(value) if value == "progress" && progress.is_none() => {
+                    return Err("--type progress requires --progress and --progress-stage".to_owned());
+                }
+                _ if progress.is_some() => "progress".to_owned(),
                 Some(value) => value,
-                None if progress.is_some() => "fyi".to_owned(),
                 None if answer_ui.is_some() => {
                     return Err("--answer-ui requires --type request; add --type request or remove --answer-ui".to_owned());
                 }
@@ -5596,7 +5600,7 @@ mod tests {
             assert!(
                 matches!(parse(strings(&["harklight-send", "--session", "new", "--sender-id", "s",
                 "--title", "t", "--progress", percent, "--progress-stage", "custom"])),
-                Ok(Command::HarklightSend { message_type, .. }) if message_type == "fyi")
+                Ok(Command::HarklightSend { message_type, .. }) if message_type == "progress")
             );
         }
         for percent in ["101", "-1", "1.5", ""] {
@@ -5650,8 +5654,12 @@ mod tests {
     }
 
     #[test]
-    fn progress_with_reply_keeps_the_fyi_type() {
-        for extra in [vec![], vec!["--type", "fyi"]] {
+    fn progress_with_reply_uses_the_progress_type() {
+        for extra in [
+            vec![],
+            vec!["--type", "progress"],
+            vec!["--type", "fyi"],
+        ] {
             let mut args = vec![
                 "harklight-send",
                 "--session",
@@ -5674,7 +5682,7 @@ mod tests {
                     reply: true,
                     progress: Some(42),
                     ..
-                }) if message_type == "fyi"
+                }) if message_type == "progress"
             ));
         }
     }
@@ -7282,7 +7290,9 @@ mod tests {
         let entry = render_command_help(None, "harklight-send").unwrap();
 
         for required in [
-            "[--type fyi|request]",
+            "[--type fyi|request|progress]",
+            "Use --type progress with --progress",
+            "Add --reply to request Chat",
             "FYI is acknowledged with Seen",
             "request needs a choice, --reply, or --answer-ui",
             "Importance is",

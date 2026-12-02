@@ -114,17 +114,31 @@ original operation ID and report its uncertainty before taking dependent action.
 tightbeam harklight-revise --message "$HARKLIGHT_ITEM" \
   --base-revision "$HARKLIGHT_REVISION" --title "Updated request"
 tightbeam harklight-retract --message "$HARKLIGHT_ITEM"
-tightbeam harklight-progress --message "$HARKLIGHT_ITEM" \
-  --percent 50 --stage "Verification"
 ```
 
 Revise keeps the item and its subscription. A committed retract ends future
 wakes for that item. A new send with `--supersedes "$HARKLIGHT_ITEM"` replaces
 it only as confirmed by the returned effect for each target. An entry captured
-before the change can still be delivered. Create Progress with an FYI using
-`--progress 10 --progress-stage "Build"`. The Progress update retains ordinary
-uploaded attachments on the matched revision. Use the current revision's
-manifest when you need a file.
+before the change can still be delivered.
+
+Use a Progress message to report ongoing work. Add `--reply` when you want
+Chat and Harklight supports the session's reply route. Omit it when you
+only need to report Progress.
+
+```sh
+tightbeam harklight-send --session new --sender-id "$HARKLIGHT_SENDER" \
+  --type progress --title "Product build" --progress 10 --progress-stage "Build"
+```
+
+Use the returned item ID to update the same Progress message:
+
+```sh
+tightbeam harklight-progress --message "$HARKLIGHT_ITEM" \
+  --percent 50 --stage "Verification"
+```
+
+The Progress update retains ordinary uploaded attachments on the matched
+revision. Use the current revision's manifest when you need a file.
 
 If an operation is definitively unavailable, use a supported substitute only
 if its actual effects meet the task and you already have authority for those

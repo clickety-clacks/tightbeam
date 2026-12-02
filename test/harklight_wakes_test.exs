@@ -1127,7 +1127,23 @@ defmodule Tightbeam.HarklightWakesTest do
     refute_received {:receipt, _}
   end
 
-  test "Progress with Chat settles as FYI and routes replies across updates", %{db: db, call: call} do
+  test "legacy Agent Progress settles as Progress and routes replies across updates", %{db: db, call: call} do
+    assert_progress_send(db, call, "fyi", {"unknown option --local", 2})
+  end
+
+  test "Agent Progress capability selects native syntax and preserves settlement and Chat", %{
+    db: db,
+    call: call
+  } do
+    capabilities = JSON.encode!(%{
+      "cli_features" => %{"progress_kind" => true},
+      "progress_wire" => "legacy"
+    })
+
+    assert_progress_send(db, call, "progress", {capabilities, 0})
+  end
+
+  defp assert_progress_send(db, call, agent_type, capabilities) do
     new_handle = "a04e215a-59f6-45e9-801c-f28fff255dbd"
 
     metadata = %{
@@ -1144,6 +1160,9 @@ defmodule Tightbeam.HarklightWakesTest do
     }
 
     runner = fn
+      ["capabilities", "--local"] ->
+        capabilities
+
       ["journal-id"] ->
         {JSON.encode!(%{"kind" => "journal", "journal_id" => "journal-1"}), 0}
 
@@ -1159,7 +1178,7 @@ defmodule Tightbeam.HarklightWakesTest do
         "--title",
         "A new send",
         "--type",
-        "fyi",
+        ^agent_type,
         "--progress",
         "4",
         "--progress-stage",
@@ -1224,12 +1243,13 @@ defmodule Tightbeam.HarklightWakesTest do
       harklight_session: "new",
       sender_id: "sender",
       title: "A new send",
+      message_type: "progress",
       progress: 4,
       progress_stage: "Start",
       reply: true
     }
 
-    assert %{outcome: "outcome_unknown", op_id: key} =
+    assert %{outcome: "outcome_unknown", message_type: "progress", op_id: key} =
              pending = HarklightSend.send_request(db, %{call | params: params}, runner: runner)
 
     refute Map.has_key?(pending, :message_id)
@@ -1238,14 +1258,26 @@ defmodule Tightbeam.HarklightWakesTest do
              outcome: "committed",
              message_id: "server-item",
              wake_effect: "subscribed",
+             message_type: "progress",
+             message_type_label: "Progress",
              progress_chat_notice: notice
            } =
-             HarklightSend.settle(db, %{call | params: %{op_id: key}}, runner: runner)
+             settled = HarklightSend.settle(db, %{call | params: %{op_id: key}}, runner: runner)
 
-    assert %{state: "committed", message_id: "server-item", op_id: ^key} =
+    assert get_in(settled, [:result, "prepared", "message", "message_type"]) == "progress"
+
+    assert %{
+             state: "committed",
+             message_id: "server-item",
+             op_id: ^key,
+             request: %{
+               "message" => %{"message_type" => "progress"},
+               "prepared" => ^metadata
+             }
+           } =
              HarklightLifecycle.lookup(db, "server-item")
 
-    assert notice =~ "remains an updatable FYI"
+    assert notice =~ "Sent as Progress"
 
     assert :ok =
              HarklightWakes.capture_feed(
@@ -1258,7 +1290,7 @@ defmodule Tightbeam.HarklightWakesTest do
 
     update = %{call | params: %{message_id: "server-item", percent: 42, stage: "Review"}}
 
-    assert %{outcome: "committed", revision: 2, wake_effect: "kept"} =
+    assert %{outcome: "committed", message_type: "progress", revision: 2, wake_effect: "kept"} =
              HarklightSend.change_request(db, update, "progress", runner: runner)
 
     entry = put_in(feed_chat(5, "server-item", "after-update"), ["data", "request_revision"], 2)
@@ -1328,7 +1360,7 @@ defmodule Tightbeam.HarklightWakesTest do
     assert %{state: "pending", item_id: "item-1", journal_id: "journal-1"} =
              HarklightLifecycle.lookup_change(db, "request")
 
-    assert %{outcome: "committed", revision: 7, wake_effect: "kept"} =
+    assert %{outcome: "committed", message_type: "progress", revision: 7, wake_effect: "kept"} =
              HarklightSend.settle(db, %{call | params: %{message_id: "request"}}, runner: runner)
 
     assert_received {:retried_op, ^key}
@@ -2374,7 +2406,11 @@ defmodule Tightbeam.HarklightWakesTest do
 
     cases = [
       {Map.delete(valid, :message_type), "harklight_type_required", "--type is required"},
-      {Map.put(valid, :message_type, "notice"), "harklight_type_invalid", "fyi or request"},
+      {
+        Map.put(valid, :message_type, "notice"),
+        "harklight_type_invalid",
+        "--type must be fyi, request, or progress"
+      },
       {
         Map.merge(valid, %{message_type: "fyi", reply: false, choices: ["Ship"]}),
         "harklight_fyi_has_answer_controls",
