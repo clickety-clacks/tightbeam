@@ -13,11 +13,12 @@ defmodule Tightbeam.NoticeBatcher do
 
   alias Tightbeam.{DB, EventLog, Gateway, Harness, Org, SubmissionSize, Wakes}
   alias Tightbeam.DB.Txn
+  alias Tightbeam.NoticeProgress
 
   @doc false
   def recorded_deliveries_sql do
     "SELECT wakeId AS sourceWakeId,deliveredTurnSeq AS turnSeq,assignmentId " <>
-      "FROM wakes WHERE deliveredTurnSeq IS NOT NULL"
+      "FROM wakes WHERE #{NoticeProgress.sql("wakes", :has_receipt)}"
   end
 
   @doc false
@@ -475,9 +476,13 @@ defmodule Tightbeam.NoticeBatcher do
       [[batch_id, state, carrier]] ->
         committed? =
           is_binary(carrier) and
-            Txn.q(txn, "SELECT 1 FROM wakes WHERE wakeId=?1 AND deliveredTurnSeq IS NOT NULL", [
-              carrier
-            ]) != []
+            Txn.q(
+              txn,
+              "SELECT 1 FROM wakes WHERE wakeId=?1 AND #{NoticeProgress.sql("wakes", :has_receipt)}",
+              [
+                carrier
+              ]
+            ) != []
 
         cond do
           committed? or state in ["delivered", "delivery_failed"] ->
@@ -729,7 +734,7 @@ defmodule Tightbeam.NoticeBatcher do
            WHERE b.batchId=?1 AND b.state IN ('open','sealed','delivery_pending')
              AND (b.deliveryWakeId IS NULL OR EXISTS (
                SELECT 1 FROM wakes w WHERE w.wakeId=b.deliveryWakeId AND w.state='pending' AND w.digest=1))
-             AND NOT EXISTS (SELECT 1 FROM wakes w WHERE w.wakeId=b.deliveryWakeId AND w.deliveredTurnSeq IS NOT NULL)
+             AND NOT EXISTS (SELECT 1 FROM wakes w WHERE w.wakeId=b.deliveryWakeId AND #{NoticeProgress.sql("w", :has_receipt)})
            """,
            [batch_id]
          ) do
@@ -1255,10 +1260,10 @@ defmodule Tightbeam.NoticeBatcher do
   defp prepare_elected_source_in_txn(txn, wake_id, at) do
     case Txn.q(
            txn,
-           "SELECT t.sessionKey FROM wakes w JOIN turns t ON t.seq=w.deliveredTurnSeq WHERE w.wakeId=?1",
+           "SELECT #{NoticeProgress.sql("wakes", :receipt_recipient)} FROM wakes WHERE wakeId=?1",
            [wake_id]
          ) do
-      [[delivered_to]] ->
+      [[delivered_to]] when is_binary(delivered_to) ->
         # A pre-batching delivery may have committed its turn before the wake
         # row was marked fired. On recovery, acknowledge that exact source
         # instead of creating a second carrier for an already-visible message.
@@ -1271,7 +1276,7 @@ defmodule Tightbeam.NoticeBatcher do
         if Txn.changes(txn) == 1, do: Wakes.publish_change_in_txn(txn, "wake.fired", wake_id)
         false
 
-      [] ->
+      _ ->
         case Wakes.get_in_txn(txn, wake_id) do
           %{state: "pending"} = wake ->
             if Tightbeam.HolderProd.prepare_in_txn(txn, wake, at) do
@@ -1662,21 +1667,7 @@ defmodule Tightbeam.NoticeBatcher do
 
   @spec pending?(Txn.t(), String.t()) :: boolean()
   def pending?(%Txn{} = txn, source_wake_id) do
-    case Txn.q(
-           txn,
-           """
-           SELECT 1
-           FROM notice_batch_members m
-           JOIN notice_batches b ON b.batchId=m.batchId
-           WHERE m.sourceWakeId=?1 AND m.state IN ('active','included')
-             AND b.state IN ('open','sealed','delivery_pending')
-           LIMIT 1
-           """,
-           [source_wake_id]
-         ) do
-      [[1]] -> true
-      [] -> false
-    end
+    Txn.q(txn, "SELECT #{NoticeProgress.sql("?1", :live_membership)}", [source_wake_id]) == [[1]]
   end
 
   defp source_delivery_target(txn, %{target_role: role}) when is_binary(role),
@@ -1930,11 +1921,11 @@ defmodule Tightbeam.NoticeBatcher do
         db,
         """
         SELECT b.deliveryWakeId,
-               w.deliveredTurnSeq IS NOT NULL
+               #{NoticeProgress.sql("w", :has_receipt)}
         FROM notice_batches b
         LEFT JOIN wakes w ON w.wakeId=b.deliveryWakeId
         WHERE b.state='delivery_pending'
-          AND (w.state='fired' OR w.deliveredTurnSeq IS NOT NULL)
+          AND (w.state='fired' OR #{NoticeProgress.sql("w", :has_receipt)})
         """
       )
 

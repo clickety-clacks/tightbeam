@@ -11,11 +11,13 @@ defmodule Tightbeam.HarklightWakesTest do
     HarklightLifecycle,
     HarklightReceipts,
     HarklightSend,
+    HarklightSendRecovery,
     HarklightWakes,
     Ledger,
     Model,
     Org,
     Placement,
+    SchedulerMisses,
     SessionCustodyTransfer,
     TurnLifecycle,
     Wakes
@@ -2712,6 +2714,131 @@ defmodule Tightbeam.HarklightWakesTest do
              HarklightSend.send_request(db, %{send_call | transport_session_key: nil},
                runner: fn _ -> flunk("sent") end
              )
+  end
+
+  test "send recovery keeps repairs when a later row fails and retries only the pending send", %{
+    db: db,
+    call: call
+  } do
+    watch_send_recovery()
+    parent = self()
+    proxy = start_supervised!({RefusingHarklightDB, {db, parent}})
+    query = "AND s.attemptedAt IS NOT NULL"
+    pause_query = "SELECT diagnostic FROM harklight_operation_pauses"
+
+    send_call = %{
+      call
+      | params: %{
+          harklight_session: @handle,
+          message_type: "fyi",
+          title: "Update",
+          sender_id: "sender"
+        }
+    }
+
+    assert %{outcome: "outcome_unknown", op_id: op_id} =
+             HarklightSend.send_request(db, send_call,
+               runner: lifecycle_runner(db, unknown: true)
+             )
+
+    assert %{outcome: "outcome_unknown", op_id: next_op} =
+             HarklightSend.send_request(db, send_call,
+               runner: lifecycle_runner(db, unknown: true)
+             )
+
+    assert {:ok, _} =
+             DB.query(
+               db,
+               "UPDATE harklight_send_operations SET attemptedAt = CASE opId WHEN ?1 THEN 1 ELSE 2 END WHERE opId IN (?1, ?2)",
+               [op_id, next_op]
+             )
+
+    assert :ok = GenServer.call(proxy, {:refuse, query}, @manager_event_bound_ms)
+    committed = lifecycle_runner(db)
+    committed_next = lifecycle_runner(db, message_id: "next")
+
+    runner = fn
+      ["retry", "--op-id", ^op_id, "--journal-id", "lifecycle-journal"] = args ->
+        send(parent, {:retried, op_id})
+        :ok = GenServer.call(proxy, {:refuse, pause_query}, @manager_event_bound_ms)
+        committed.(args)
+
+      ["retry", "--op-id", ^next_op, "--journal-id", "lifecycle-journal"] = args ->
+        send(parent, {:retried, next_op})
+        committed_next.(args)
+    end
+
+    misses = SchedulerMisses.count()
+    worker = start_supervised!({HarklightSendRecovery, db: proxy, runner: runner})
+
+    assert_receive {:refused_sql, ^query}, @manager_event_bound_ms
+
+    assert_receive {:send_recovery, %{retry_ms: delay}, %{trigger: :startup, outcome: :failed}},
+                   @manager_event_bound_ms
+
+    assert delay >= :timer.minutes(1)
+    refute_received {:retried, _}
+    assert %{state: "pending"} = HarklightLifecycle.lookup(db, op_id)
+
+    deliver_send_recovery_timer(worker)
+    assert_receive {:retried, ^op_id}, @manager_event_bound_ms
+    assert_receive {:refused_sql, ^pause_query}, @manager_event_bound_ms
+
+    assert_receive {:send_recovery, %{retry_ms: next_delay}, %{trigger: :retry, outcome: :failed}},
+                   @manager_event_bound_ms
+
+    assert next_delay > delay
+    assert %{state: "committed"} = HarklightLifecycle.lookup(db, op_id)
+    assert %{state: "pending"} = HarklightLifecycle.lookup(db, next_op)
+    assert SchedulerMisses.count() == misses + 1
+    assert Enum.any?(SchedulerMisses.health().recent, &(&1.record_id == op_id))
+
+    deliver_send_recovery_timer(worker)
+    assert_receive {:retried, ^next_op}, @manager_event_bound_ms
+
+    assert_receive {:send_recovery, %{pending: 1, recovered: 1},
+                    %{trigger: :retry, outcome: :scanned}},
+                   @manager_event_bound_ms
+
+    assert %{state: "committed"} = HarklightLifecycle.lookup(db, next_op)
+    assert SchedulerMisses.count() == misses + 2
+    refute_received {:retried, ^op_id}
+    assert %{timer: nil} = :sys.get_state(worker, @manager_event_bound_ms)
+  end
+
+  defp deliver_send_recovery_timer(worker) do
+    # Deliver the timer's message without waiting a production backoff interval.
+    assert %{timer: timer} = :sys.get_state(worker, @manager_event_bound_ms)
+    assert is_integer(:erlang.cancel_timer(timer))
+    send(worker, {:timeout, timer, :retry})
+  end
+
+  test "an empty send recovery scan reports empty and leaves no retry timer", %{db: db} do
+    watch_send_recovery()
+    runner = fn _args -> flunk("an empty scan invoked the Harklight agent") end
+    worker = start_supervised!({HarklightSendRecovery, db: db, runner: runner})
+
+    assert_receive {:send_recovery, %{pending: 0, recovered: 0},
+                    %{trigger: :startup, outcome: :empty}},
+                   @manager_event_bound_ms
+
+    assert %{timer: nil} = :sys.get_state(worker, @manager_event_bound_ms)
+  end
+
+  defp watch_send_recovery do
+    id = {__MODULE__, self()}
+
+    :ok =
+      :telemetry.attach(
+        id,
+        [:tightbeam, :harklight, :send_recovery],
+        fn _event, measurements, metadata, test ->
+          send(test, {:send_recovery, measurements, metadata})
+        end,
+        self()
+      )
+
+    on_exit(fn -> :telemetry.detach(id) end)
   end
 
   test "recovery binds an operation committed before the local result was saved", %{

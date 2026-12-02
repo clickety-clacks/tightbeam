@@ -1939,25 +1939,30 @@ fn doctor_harness_catalog_from(
     result: crate::harnesses::DoctorCatalog,
 ) -> (Option<crate::harnesses::HarnessCatalog>, Vec<String>) {
     match result {
-        crate::harnesses::DoctorCatalog::Live(catalog) => (Some(catalog), Vec::new()),
+        crate::harnesses::DoctorCatalog::Live(catalog) => (
+            Some(catalog),
+            vec!["harness catalog: live gateway".to_owned()],
+        ),
         crate::harnesses::DoctorCatalog::GatewayError(reason) => (None, vec![reason]),
-        crate::harnesses::DoctorCatalog::Offline { catalog, reason } => {
+        crate::harnesses::DoctorCatalog::Fallback {
+            catalog,
+            source,
+            reason,
+        } => {
             let search_path = std::env::var("PATH").unwrap_or_default();
-            let notes = offline_harness_notes(&catalog, reason, &search_path);
+            let notes = fallback_harness_notes(&catalog, source, reason, &search_path);
             (Some(catalog), notes)
         }
     }
 }
 
-fn offline_harness_notes(
+fn fallback_harness_notes(
     catalog: &crate::harnesses::HarnessCatalog,
+    source: &str,
     reason: String,
     search_path: &str,
 ) -> Vec<String> {
-    let mut notes = vec![
-        "gateway is not running; local registered harness checks still ran".to_owned(),
-        reason,
-    ];
+    let mut notes = vec![format!("harness catalog: fallback ({source})"), reason];
     notes.extend(catalog.harnesses.iter().map(|harness| {
         match crate::preflight::on_path(&harness.cli_binary, search_path) {
             Some(path) => format!(
@@ -2201,16 +2206,14 @@ mod tests {
         fs::set_permissions(&codex, permissions).unwrap();
 
         let catalog = crate::harnesses::local_registry().unwrap();
-        let notes = offline_harness_notes(
+        let notes = fallback_harness_notes(
             &catalog,
+            "embedded registry",
             "gateway route unavailable".to_owned(),
             root.to_str().unwrap(),
         );
 
-        assert_eq!(
-            notes[0],
-            "gateway is not running; local registered harness checks still ran"
-        );
+        assert_eq!(notes[0], "harness catalog: fallback (embedded registry)");
         assert!(notes.iter().any(|note| note
             == "harness claude: claude is missing from PATH; install it and run Tight Beam again"));
         assert!(
@@ -2221,6 +2224,71 @@ mod tests {
         );
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    fn doctor_with_gateway_reply(body: &'static str) -> (Vec<String>, Vec<String>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let root = doctor_credential_root();
+        fs::create_dir_all(&root).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        fs::write(
+            root.join("gateway.json"),
+            serde_json::json!({"port": port, "cliToken": "fixture"}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("harnesses.json"),
+            r#"[{"id":"cached","wire_name":"cached","install_package":"pkg","cli_binary":"cached-cli","process_markers":[]}]"#,
+        )
+        .unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            let _ = stream.read(&mut request).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        });
+        let (catalog, notes) = doctor_harness_catalog(&root);
+        server.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+        (catalog.unwrap().names(), notes)
+    }
+
+    #[test]
+    fn doctor_prefers_and_labels_the_live_catalog() {
+        let (names, notes) = doctor_with_gateway_reply(
+            r#"[{"id":"current","wire_name":"current","install_package":"pkg","cli_binary":"current-cli","process_markers":[]}]"#,
+        );
+
+        assert_eq!(names, ["current"]);
+        assert_eq!(notes, ["harness catalog: live gateway"]);
+    }
+
+    #[test]
+    fn doctor_labels_the_cached_fallback_and_names_the_bad_reply() {
+        let (names, notes) = doctor_with_gateway_reply(r#"[{"id":"incomplete"}]"#);
+
+        assert_eq!(names, ["cached"]);
+        assert_eq!(notes[0], "harness catalog: fallback (cached catalog)");
+        assert!(notes[1].contains("missing process_markers"), "{notes:?}");
+    }
+
+    #[test]
+    fn doctor_labels_the_embedded_fallback_when_no_gateway_is_configured() {
+        let (catalog, notes) = doctor_harness_catalog(&doctor_credential_root());
+
+        assert_eq!(catalog.unwrap().names(), ["claude", "codex", "pi"]);
+        assert_eq!(notes[0], "harness catalog: fallback (embedded registry)");
+        assert!(notes[1].contains("gateway.json"), "{notes:?}");
     }
 
     #[test]
