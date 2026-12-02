@@ -26,6 +26,7 @@ defmodule Tightbeam.Application do
     :persistent_term.erase({__MODULE__, :draining})
     Tightbeam.AdapterHealthSnapshot.clear(Tightbeam.AdapterCoordinator)
     Tightbeam.SchedulerMisses.init()
+    Tightbeam.Wire.UnknownParams.init()
 
     if Application.get_env(:tightbeam, :autostart, true) do
       config = production_config()

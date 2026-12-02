@@ -24,7 +24,7 @@ defmodule Tightbeam.Wire.RouterTest do
   }
 
   alias Tightbeam.Firehose.Hub
-  alias Tightbeam.Wire.{CommandContract, Router}
+  alias Tightbeam.Wire.{CommandContract, Router, UnknownParams}
   alias Tightbeam.TestSupport.DBFailureReportingFixture
 
   # Reads reach the real database; every write transaction is refused the way
@@ -1163,6 +1163,30 @@ defmodule Tightbeam.Wire.RouterTest do
 
         refute_receive {:described_call, _, _}
       end
+
+      # A parameter the verb does not know: a lenient verb keeps it and counts it,
+      # logging its name but never its value; a strict verb refuses it.
+      {params, expected} = hd(described_param_choices(command))
+      sent = Map.put(params, "notADescribedParam", "unlogged-value")
+      before = Map.get(UnknownParams.counts(), verb, 0)
+
+      {response, log} =
+        ExUnit.CaptureLog.with_log(fn ->
+          dispatch_cli(ctx, session.cli_token, %{verb: verb, params: sent})
+        end)
+
+      if command.strict do
+        assert response.status == 400
+        assert JSON.decode!(response.resp_body)["error"]["code"] == "unknown_params"
+        refute_receive {:described_call, _, _}
+      else
+        assert response.status == 200, response.resp_body
+        expected = Map.put(expected, "notADescribedParam", "unlogged-value")
+        assert_receive {:described_call, ^verb, ^expected}
+        assert UnknownParams.counts()[verb] == before + 1
+      end
+
+      refute log =~ "unlogged-value"
     end
   end
 

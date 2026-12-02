@@ -33,7 +33,8 @@ defmodule Tightbeam.Wire.CommandContract do
           target: :none | %{kinds: [String.t()], required: boolean()},
           effects: [String.t()],
           params: %{String.t() => param()},
-          exactly_one: [[String.t()]]
+          exactly_one: [[String.t()]],
+          strict: boolean()
         }
 
   defmodule Parser do
@@ -50,7 +51,7 @@ defmodule Tightbeam.Wire.CommandContract do
       "object" => :object,
       "array" => :array
     }
-    @command_fields ~w(surface callers target effects params exactlyOne)
+    @command_fields ~w(surface callers target effects params exactlyOne strict)
     @required_command_fields ~w(surface callers target effects params)
     @param_fields ~w(type flag positional required handler substrateOnly)
     @max_name_length 64
@@ -93,7 +94,8 @@ defmodule Tightbeam.Wire.CommandContract do
            {:ok, target} <- target(spec["target"], verb),
            {:ok, effects} <- strings(spec["effects"], "#{verb}.effects"),
            {:ok, params} <- params(spec["params"], surface, verb),
-           {:ok, exactly_one} <- exactly_one(Map.get(spec, "exactlyOne", []), params, verb) do
+           {:ok, exactly_one} <- exactly_one(Map.get(spec, "exactlyOne", []), params, verb),
+           {:ok, strict} <- strict(Map.get(spec, "strict", false), verb) do
         {:ok,
          %{
            verb: verb,
@@ -102,12 +104,16 @@ defmodule Tightbeam.Wire.CommandContract do
            target: target,
            effects: effects,
            params: params,
-           exactly_one: exactly_one
+           exactly_one: exactly_one,
+           strict: strict
          }}
       end
     end
 
     defp command(verb, _spec), do: {:error, "#{verb}: expected an object"}
+
+    defp strict(strict, _verb) when is_boolean(strict), do: {:ok, strict}
+    defp strict(_strict, verb), do: {:error, "#{verb}.strict: expected a boolean"}
 
     defp verb_name(verb) do
       if short_name?(verb) and verb =~ ~r/\A[a-z][a-z0-9_-]*\z/,
@@ -351,6 +357,90 @@ defmodule Tightbeam.Wire.CommandContract do
   @doc "The described command for a wire verb."
   @spec fetch(String.t()) :: {:ok, command()} | :error
   def fetch(verb), do: Map.fetch(@commands, verb)
+
+  @doc """
+  What the router takes from the description: the verbs each credential set
+  admits, the untargeted verbs, each verb's parameter keys, aliases and
+  substrate-only keys, and the verbs that refuse unknown parameters.
+
+  A shape the router cannot enforce yet is refused, so a description never
+  promises more than the router does: callers must be session and organization
+  (the agent allow-list) or organization and device (read markers), and a typed
+  target must be the router's generic one, an optional sessionKey, role or userId.
+  """
+  @spec router_entries(%{String.t() => command()}) :: {:ok, map()} | {:error, String.t()}
+  def router_entries(commands \\ @commands) do
+    empty = %{
+      agent_verbs: [],
+      read_marker_verbs: [],
+      non_target_verbs: [],
+      strict_verbs: [],
+      param_keys: %{},
+      param_aliases: %{},
+      substrate_only_params: %{}
+    }
+
+    commands
+    |> Enum.sort_by(&elem(&1, 0))
+    |> Enum.reduce_while({:ok, empty}, fn {verb, command}, {:ok, acc} ->
+      with {:ok, allow_list} <- router_allow_list(command),
+           :ok <- router_target(command) do
+        {:cont, {:ok, add_router_entry(acc, verb, command, allow_list)}}
+      else
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
+  end
+
+  defp router_allow_list(%{callers: callers, verb: verb}) do
+    case Enum.sort(callers) do
+      [:organization, :session] ->
+        {:ok, :agent_verbs}
+
+      [:device, :organization] ->
+        {:ok, :read_marker_verbs}
+
+      _ ->
+        {:error,
+         "#{verb}: the router admits session and organization, or organization and device"}
+    end
+  end
+
+  defp router_target(%{target: :none}), do: :ok
+
+  defp router_target(%{target: %{kinds: kinds, required: false}}) when length(kinds) == 3,
+    do: :ok
+
+  defp router_target(%{verb: verb}),
+    do:
+      {:error,
+       "#{verb}: the router enforces a typed target only as an optional sessionKey, role or userId"}
+
+  defp add_router_entry(acc, verb, command, allow_list) do
+    {substrate, callable} = command.params |> Map.values() |> Enum.split_with(& &1.substrate_only)
+    router_atom = &String.to_atom(router_key(&1.wire))
+
+    aliases =
+      for param <- callable,
+          router_atom.(param) != param.handler,
+          into: %{},
+          do: {router_atom.(param), param.handler}
+
+    acc
+    |> Map.update!(allow_list, &(&1 ++ [verb]))
+    |> Map.update!(:non_target_verbs, &if(command.target == :none, do: &1 ++ [verb], else: &1))
+    |> Map.update!(:strict_verbs, &if(command.strict, do: &1 ++ [verb], else: &1))
+    |> put_in([:param_keys, verb], callable |> Enum.map(router_atom) |> Enum.sort())
+    |> put_nonempty(:param_aliases, verb, aliases)
+    |> put_nonempty(
+      :substrate_only_params,
+      verb,
+      substrate |> Enum.map(router_atom) |> Enum.sort()
+    )
+  end
+
+  defp put_nonempty(acc, _field, _verb, empty) when empty == %{} or empty == [], do: acc
+  defp put_nonempty(acc, field, verb, value), do: put_in(acc, [field, verb], value)
 
   @doc """
   The router-facing name of a wire parameter: the underscored wire name, the key the

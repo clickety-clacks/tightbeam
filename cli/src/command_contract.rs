@@ -27,6 +27,7 @@ const COMMAND_FIELDS: &[&str] = &[
     "effects",
     "params",
     "exactlyOne",
+    "strict",
 ];
 const REQUIRED_COMMAND_FIELDS: &[&str] = &["surface", "callers", "target", "effects", "params"];
 const PARAM_FIELDS: &[&str] = &[
@@ -91,6 +92,8 @@ pub(crate) struct CommandSpec {
     pub effects: Vec<String>,
     pub params: BTreeMap<String, ParamSpec>,
     pub exactly_one: Vec<Vec<String>>,
+    /// Refuses parameters (and CLI flags) it does not describe.
+    pub strict: bool,
 }
 
 /// Every described command, by wire verb, from the description this CLI was
@@ -166,6 +169,11 @@ fn command(verb: &str, spec: &Value) -> Result<CommandSpec, String> {
     let effects = strings(&spec["effects"], &format!("{verb}.effects"))?;
     let params = params(&spec["params"], surface, verb)?;
     let exactly_one = exactly_one(spec.get("exactlyOne"), &params, verb)?;
+    let strict = match spec.get("strict") {
+        None => false,
+        Some(Value::Bool(strict)) => *strict,
+        Some(_) => return Err(format!("{verb}.strict: expected a boolean")),
+    };
 
     Ok(CommandSpec {
         verb: verb.to_owned(),
@@ -175,6 +183,7 @@ fn command(verb: &str, spec: &Value) -> Result<CommandSpec, String> {
         effects,
         params,
         exactly_one,
+        strict,
     })
 }
 
@@ -551,6 +560,8 @@ mod tests {
         assert_eq!(command.callers, vec![Caller::Session, Caller::Organization]);
         assert_eq!(command.target, TargetSpec::None);
         assert!(command.effects.is_empty());
+        // An existing command stays lenient until it is explicitly switched.
+        assert!(!command.strict);
         assert_eq!(
             command.exactly_one,
             vec![vec!["all", "messageId", "handle"]]
@@ -678,6 +689,10 @@ mod tests {
             (
                 |d| d["commands"]["example-verb"]["surface"] = "server-only".into(),
                 "server-only command has no CLI",
+            ),
+            (
+                |d| d["commands"]["example-verb"]["strict"] = "yes".into(),
+                "example-verb.strict: expected a boolean",
             ),
         ];
         for (change, reason) in cases {

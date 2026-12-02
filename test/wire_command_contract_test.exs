@@ -31,6 +31,8 @@ defmodule Tightbeam.Wire.CommandContractTest do
     assert command.target == :none
     assert command.effects == []
     assert command.exactly_one == [["all", "messageId", "handle"]]
+    # An existing command stays lenient until it is explicitly switched.
+    assert command.strict == false
 
     assert %{
              "all" => %{type: :boolean, flag: "all", handler: :all},
@@ -95,7 +97,8 @@ defmodule Tightbeam.Wire.CommandContractTest do
            "undeclared parameter"},
           {&put_in(&1, command ++ ["exactlyOne"], [["workItemId", "at"]]),
            "optional caller parameters"},
-          {&put_in(&1, command ++ ["surface"], "server-only"), "server-only command has no CLI"}
+          {&put_in(&1, command ++ ["surface"], "server-only"), "server-only command has no CLI"},
+          {&put_in(&1, command ++ ["strict"], "yes"), "example-verb.strict: expected a boolean"}
         ] do
       assert {:error, message} = parse(change.(@valid))
       assert message =~ reason
@@ -118,6 +121,70 @@ defmodule Tightbeam.Wire.CommandContractTest do
         end
 
       assert match?({:ok, _}, parse(document)) == accepted, name
+    end
+  end
+
+  test "strict defaults to false and is read when given" do
+    assert {:ok, %{"example-verb" => %{strict: false}}} = parse(@valid)
+
+    assert {:ok, %{"example-verb" => %{strict: true}}} =
+             parse(put_in(@valid, ["commands", "example-verb", "strict"], true))
+  end
+
+  test "the router takes its entries for described commands from the description" do
+    strict =
+      @valid
+      |> put_in(["commands", "example-verb", "strict"], true)
+      |> put_in(["commands", "marker-verb"], %{
+        "surface" => "server-only",
+        "callers" => ["device", "organization"],
+        "target" => %{"kinds" => ["userId", "role", "sessionKey"], "required" => false},
+        "effects" => ["fixture"],
+        "params" => %{"markerId" => %{"type" => "string", "required" => true}}
+      })
+
+    assert {:ok, commands} = parse(strict)
+
+    assert CommandContract.router_entries(commands) ==
+             {:ok,
+              %{
+                agent_verbs: ["example-verb"],
+                read_marker_verbs: ["marker-verb"],
+                non_target_verbs: ["example-verb"],
+                strict_verbs: ["example-verb"],
+                param_keys: %{
+                  "example-verb" => [:all, :at, :reviews, :subject, :work_item_id],
+                  "marker-verb" => [:marker_id]
+                },
+                param_aliases: %{"example-verb" => %{reviews: :reviews_assignment_id}},
+                substrate_only_params: %{"example-verb" => [:turn_seq]}
+              }}
+  end
+
+  test "the packaged description gives the router harklight-retry's entries" do
+    assert {:ok, entries} = CommandContract.router_entries()
+    assert "harklight-retry" in entries.agent_verbs
+    assert "harklight-retry" in entries.non_target_verbs
+    refute "harklight-retry" in entries.strict_verbs
+    assert entries.param_keys["harklight-retry"] == [:all, :handle, :message_id]
+  end
+
+  test "a shape the router cannot enforce yet is refused" do
+    for {change, reason} <- [
+          {&put_in(&1, ["commands", "example-verb", "callers"], ["session"]),
+           "the router admits session and organization, or organization and device"},
+          {&put_in(&1, ["commands", "example-verb", "target"], %{
+             "kinds" => ["sessionKey", "role", "userId"],
+             "required" => true
+           }), "the router enforces a typed target only as"},
+          {&put_in(&1, ["commands", "example-verb", "target"], %{
+             "kinds" => ["sessionKey"],
+             "required" => false
+           }), "the router enforces a typed target only as"}
+        ] do
+      assert {:ok, commands} = parse(change.(@valid))
+      assert {:error, message} = CommandContract.router_entries(commands)
+      assert message =~ "example-verb: " <> reason
     end
   end
 
