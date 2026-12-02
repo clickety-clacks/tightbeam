@@ -251,6 +251,7 @@ mod tests {
                 .into_iter()
                 .map(|(name, cli_binary)| HarnessProjection {
                     satellite: true,
+                    providers: None,
                     wire_name: name.to_owned(),
                     install_package: format!("{name}-package"),
                     cli_binary: cli_binary.to_owned(),

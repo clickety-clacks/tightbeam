@@ -355,6 +355,23 @@ defmodule Tightbeam.Harness do
     Enum.find(known(), &(&1.wire_name() == wire_name))
   end
 
+  @doc "Serialize the CLI registry for both the live route and the boot cache."
+  def cli_registry do
+    all()
+    |> Enum.map(fn module ->
+      projection = module.wire_projection() |> JSON.decode!()
+
+      case Enum.find(@registry_rows, &(&1["id"] == Atom.to_string(module.id()))) do
+        %{"providers" => providers} ->
+          Map.put(projection, "providers", Enum.map(providers, &Map.delete(&1, "setup")))
+
+        _ ->
+          projection
+      end
+    end)
+    |> JSON.encode!()
+  end
+
   @doc "Resolve an enabled wire name, ID, or module for a new route."
   @spec enabled_module(term()) :: module() | nil
   def enabled_module(value) when is_binary(value) do

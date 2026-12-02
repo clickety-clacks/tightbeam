@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -16,6 +17,100 @@ pub struct HarnessProjection {
     pub cli_binary: String,
     pub process_markers: Vec<String>,
     pub satellite: bool,
+    /// None denotes the pre-descriptor wire format.
+    pub providers: Option<Vec<ProviderProjection>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderProjection {
+    pub id: String,
+    pub command: Option<String>,
+    pub ceremony: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Onboarding {
+    OpenAiLogin,
+    AnthropicOAuth,
+    CursorApiKey,
+    OpenCodeGoKey,
+    NamedOpenAiEndpoint,
+    #[cfg(test)]
+    Fixture,
+}
+
+impl Onboarding {
+    fn from_descriptor(implementation: &str) -> Option<Self> {
+        match implementation {
+            "openai-login" => Some(Self::OpenAiLogin),
+            "anthropic-oauth" => Some(Self::AnthropicOAuth),
+            "cursor-api-key" => Some(Self::CursorApiKey),
+            "opencode-go-key" => Some(Self::OpenCodeGoKey),
+            "named-openai-endpoint" => Some(Self::NamedOpenAiEndpoint),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) const PACKAGED_REGISTRY: &str = include_str!("../../priv/harness_registry.json");
+
+pub(crate) fn packaged_provider(
+    command: &str,
+) -> Option<(&'static HarnessProjection, &'static ProviderProjection)> {
+    static REGISTRY: OnceLock<HarnessCatalog> = OnceLock::new();
+    REGISTRY
+        .get_or_init(|| parse_registry(PACKAGED_REGISTRY, true).expect("invalid packaged registry"))
+        .harnesses
+        .iter()
+        .find_map(|harness| {
+            harness
+                .providers
+                .as_ref()?
+                .iter()
+                .find(|provider| provider.command.as_deref() == Some(command))
+                .map(|provider| (harness, provider))
+        })
+}
+
+pub(crate) fn onboarding(command: &str) -> Option<Onboarding> {
+    #[cfg(test)]
+    if command == "fixture-provider" {
+        return Some(Onboarding::Fixture);
+    }
+
+    Onboarding::from_descriptor(packaged_provider(command)?.1.ceremony.as_deref()?)
+}
+
+pub(crate) fn onboarding_harness<'a>(
+    (packaged, provider): (&'a HarnessProjection, &ProviderProjection),
+    live: Option<&'a HarnessCatalog>,
+) -> Result<&'a HarnessProjection, String> {
+    let Some(live) = live else {
+        return Ok(packaged);
+    };
+
+    let mut matches = live
+        .harnesses
+        .iter()
+        .filter(|harness| match &harness.providers {
+            Some(providers) => providers.contains(provider),
+            None => harness.wire_name == packaged.wire_name,
+        });
+    match (matches.next(), matches.next()) {
+        (Some(harness), None) => Ok(harness),
+        (None, None)
+            if live
+                .harnesses
+                .iter()
+                .all(|harness| harness.providers.is_none()) =>
+        {
+            Ok(packaged)
+        }
+        _ => Err(format!(
+            "no unique registered harness for the {} onboarding ceremony",
+            provider.id
+        )),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,9 +141,15 @@ impl HarnessCatalog {
     }
 
     pub fn validate_satellite(&self, name: &str) -> Result<(), String> {
-        match self.harnesses.iter().find(|harness| harness.wire_name == name) {
+        match self
+            .harnesses
+            .iter()
+            .find(|harness| harness.wire_name == name)
+        {
             Some(harness) if harness.satellite => Ok(()),
-            Some(_) => Err(format!("harness is local-only and cannot be assimilated: {name}")),
+            Some(_) => Err(format!(
+                "harness is local-only and cannot be assimilated: {name}"
+            )),
             None => Err(format!("unsupported harness: {name}")),
         }
     }
@@ -61,14 +162,24 @@ fn home_dir() -> PathBuf {
 }
 
 fn parse(encoded: &str) -> Result<HarnessCatalog, String> {
+    parse_registry(encoded, false)
+}
+
+fn parse_registry(encoded: &str, include_disabled: bool) -> Result<HarnessCatalog, String> {
     let rows: Vec<Value> = serde_json::from_str(encoded).map_err(|error| error.to_string())?;
     let harnesses = rows
         .into_iter()
-        .filter(|row| row.get("enabled").and_then(Value::as_bool) != Some(false))
+        .filter(|row| {
+            include_disabled || row.get("enabled").and_then(Value::as_bool) != Some(false)
+        })
         .map(|row| {
+            if row.get("enabled").is_some_and(|value| !value.is_boolean()) {
+                return Err("harness enabled capability must be boolean".to_owned());
+            }
             let string = |key: &str| {
                 row.get(key)
                     .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
                     .map(str::to_owned)
                     .ok_or_else(|| format!("harness projection missing {key}"))
             };
@@ -85,20 +196,65 @@ fn parse(encoded: &str) -> Result<HarnessCatalog, String> {
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             string("id")?;
+            let providers = row.get("providers").map(parse_providers).transpose()?;
+            let satellite = match row.get("satellite") {
+                None => true,
+                Some(value) => value
+                    .as_bool()
+                    .ok_or("harness satellite capability must be boolean")?,
+            };
             Ok(HarnessProjection {
                 wire_name: string("wire_name")?,
                 install_package: string("install_package")?,
                 cli_binary: string("cli_binary")?,
                 process_markers,
-                satellite: row.get("satellite").and_then(Value::as_bool).unwrap_or(true),
+                satellite,
+                providers,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
     Ok(HarnessCatalog { harnesses })
 }
 
+fn parse_providers(value: &Value) -> Result<Vec<ProviderProjection>, String> {
+    let rows = value
+        .as_array()
+        .ok_or("harness providers must be an array")?;
+    let mut providers = Vec::new();
+    for row in rows {
+        let field = |name: &str| {
+            row.get(name)
+                .map(|value| {
+                    value
+                        .as_str()
+                        .filter(|text| !text.is_empty())
+                        .map(str::to_owned)
+                        .ok_or_else(|| format!("harness provider {name} must be a nonempty string"))
+                })
+                .transpose()
+        };
+        let id = field("id")?.ok_or("harness provider missing id")?;
+        let command = field("command")?;
+        let ceremony = field("ceremony")?;
+        if ceremony.is_some() && command.is_none() {
+            return Err("harness provider ceremony missing command".to_owned());
+        }
+        if providers.iter().any(|existing: &ProviderProjection| {
+            existing.id == id || (command.is_some() && existing.command == command)
+        }) {
+            return Err("duplicate harness provider descriptor".to_owned());
+        }
+        providers.push(ProviderProjection {
+            id,
+            command,
+            ceremony,
+        });
+    }
+    Ok(providers)
+}
+
 pub fn local_registry() -> Result<HarnessCatalog, String> {
-    parse(include_str!("../../priv/harness_registry.json"))
+    parse(PACKAGED_REGISTRY)
 }
 
 pub(crate) enum DoctorCatalog {
@@ -355,15 +511,24 @@ pub(crate) fn load_optional(context: Option<CommandContext>) -> Option<HarnessCa
     load_with_context(context).ok()
 }
 
-pub(crate) fn catalog_for(context: Option<CommandContext>) -> Result<HarnessCatalog, String> {
+pub(crate) fn catalog_for(
+    context: Option<CommandContext>,
+    read_only: bool,
+) -> Result<HarnessCatalog, String> {
     #[cfg(test)]
     {
-        let _ = context;
+        let _ = (context, read_only);
         catalog()
     }
     #[cfg(not(test))]
     {
-        load_with_context(context)
+        if read_only {
+            load_with_context(context)
+        } else {
+            let base = home_dir();
+            let endpoint = dispatch::discover().map_err(|reason| unavailable(&reason))?;
+            load_endpoint_with_context_and_deadline(&endpoint, context, &base, None)
+        }
     }
 }
 
@@ -373,12 +538,13 @@ pub(crate) fn load_optional_from(
 ) -> Result<Option<HarnessCatalog>, String> {
     let receipt_base = home_dir();
     let context = Some(CommandContext::catalog(CatalogOrigin::Onboard));
-    match load_from_with(&receipt_base, || {
-        load_endpoint_with_context_and_deadline(endpoint, context, &receipt_base, Some(deadline))
-    }) {
+    match load_endpoint_with_context_and_deadline(endpoint, context, &receipt_base, Some(deadline))
+    {
         Ok(catalog) => Ok(Some(catalog)),
         Err(reason) if reason == harness_lease_expired() => Err(reason),
-        Err(_) => Ok(None),
+        // Onboarding already holds a Gateway lease here. The old cache can
+        // locate the executable, but never selects or authorizes a ceremony.
+        Err(_) => Ok(cached_catalog(&receipt_base)),
     }
 }
 
@@ -402,6 +568,7 @@ pub fn catalog() -> Result<HarnessCatalog, String> {
         .into_iter()
         .map(|(name, marker)| HarnessProjection {
             satellite: true,
+            providers: None,
             wire_name: name.to_owned(),
             install_package: format!("{name}-package"),
             cli_binary: name.to_owned(),
@@ -444,6 +611,88 @@ mod tests {
         assert_eq!(catalog.harnesses[0].install_package, "pkg");
         assert_eq!(catalog.harnesses[0].cli_binary, "third-cli");
         assert_eq!(catalog.harnesses[0].process_markers, vec!["marker"]);
+        assert_eq!(catalog.harnesses[0].providers, None);
+        assert!(catalog.harnesses[0].satellite);
+    }
+
+    #[test]
+    fn additive_descriptors_preserve_exact_ids_and_locality() {
+        let encoded = r#"[
+          {"id":"third","wire_name":"Third-Adapter","install_package":"pkg","cli_binary":"third-cli",
+           "process_markers":["marker"],"satellite":false,
+           "providers":[{"id":"Third.Provider/1","command":"third-provider","ceremony":"future-flow"}]},
+          {"id":"disabled","enabled":false}
+        ]"#;
+        let catalog = parse(encoded).unwrap();
+        assert_eq!(catalog.names(), vec!["Third-Adapter"]);
+        assert!(catalog.satellite_names().is_empty());
+        assert!(
+            catalog
+                .validate_satellite("Third-Adapter")
+                .unwrap_err()
+                .contains("local-only")
+        );
+        assert_eq!(
+            catalog.harnesses[0].providers.as_ref().unwrap()[0],
+            ProviderProjection {
+                id: "Third.Provider/1".to_owned(),
+                command: Some("third-provider".to_owned()),
+                ceremony: Some("future-flow".to_owned()),
+            }
+        );
+        assert!(onboarding("third-provider").is_none());
+        assert!(parse(&encoded.replace("false,", "\"false\",")).is_err());
+    }
+
+    #[test]
+    fn onboarding_resolves_descriptor_or_the_legacy_adapter() {
+        let bundled = local_registry().unwrap();
+        let command = bundled.harnesses[0].providers.as_ref().unwrap()[0]
+            .command
+            .as_deref()
+            .unwrap();
+        let packaged = packaged_provider(command).unwrap();
+        let legacy = parse(
+            &serde_json::json!([{
+                "id": packaged.0.wire_name,
+                "wire_name": packaged.0.wire_name,
+                "install_package": "pkg",
+                "cli_binary": "legacy-executable",
+                "process_markers": [],
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            onboarding_harness(packaged, Some(&legacy))
+                .unwrap()
+                .cli_binary,
+            "legacy-executable"
+        );
+        assert_eq!(
+            onboarding_harness(packaged, None).unwrap().cli_binary,
+            packaged.0.cli_binary
+        );
+
+        let live = parse(&serde_json::json!([{
+            "id": "third",
+            "wire_name": "new-adapter",
+            "install_package": "pkg",
+            "cli_binary": "live-executable",
+            "process_markers": [],
+            "providers": [{"id": packaged.1.id, "command": command, "ceremony": packaged.1.ceremony}],
+        }]).to_string()).unwrap();
+        assert_eq!(
+            onboarding_harness(packaged, Some(&live))
+                .unwrap()
+                .cli_binary,
+            "live-executable"
+        );
+        let mut incompatible = live.clone();
+        incompatible.harnesses[0].providers = Some(vec![]);
+        assert!(onboarding_harness(packaged, Some(&incompatible)).is_err());
+        assert_eq!(onboarding("cursor"), Some(Onboarding::CursorApiKey));
+        assert!(!local_registry().unwrap().contains("cursor"));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::harnesses::HarnessCatalog;
+use crate::harnesses::{HarnessCatalog, Onboarding};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Identity {
@@ -1531,6 +1531,7 @@ COMMANDS:
       never leaves this machine.
       A process without a session uses --owner <user> for sign-in and recovery
       notifications. Session callers retain their session owner.
+{{REGISTERED_PROVIDERS}}
   onboard cursor --api-key
       Cursor is API-key only; --api-key is required (no subscription login).
       The KEY is read from stdin -- never as an argument:
@@ -1674,9 +1675,22 @@ pub fn render_help(catalog: Option<&HarnessCatalog>) -> String {
     } else {
         names.join(",")
     };
+    let providers = catalog
+        .into_iter()
+        .flat_map(|catalog| &catalog.harnesses)
+        .filter_map(|harness| harness.providers.as_ref())
+        .flatten()
+        .map(|provider| provider.id.as_str())
+        .collect::<Vec<_>>();
+    let provider_note = if providers.is_empty() {
+        String::new()
+    } else {
+        format!("      Registry provider IDs: {}.\n", providers.join(", "))
+    };
     HELP_TEMPLATE
         .replace("{{HARNESSES_PIPE}}", &pipe)
         .replace("{{HARNESSES_CSV}}", &csv)
+        .replace("{{REGISTERED_PROVIDERS}}\n", &provider_note)
         .replace(
             "{{EXAMPLE_HARNESS}}",
             names.first().map(String::as_str).unwrap_or(pointer),
@@ -4846,10 +4860,10 @@ fn parse_with_optional_catalog(
             let selected_identity = identity(flags)?;
             let catalog = match supplied_catalog {
                 Some(catalog) => catalog.clone(),
-                None => crate::harnesses::catalog_for(Some(
-                    crate::attempt_diagnostic::command_context::CommandContext::assimilate_catalog(
-                    ),
-                ))?,
+                None => crate::harnesses::catalog_for(
+                    Some(crate::attempt_diagnostic::command_context::CommandContext::assimilate_catalog()),
+                    flags.contains_key("dry-run"),
+                )?,
             };
             let harnesses = match nonempty(flags, "harness") {
                 Some(value) => value.split(',').map(str::to_owned).collect::<Vec<_>>(),
@@ -5407,17 +5421,13 @@ fn parse_onboard(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Comm
         );
     }
     let provider = parsed.positional[1].clone();
-    let fixture_provider = cfg!(test) && provider == "fixture-provider";
-    if !matches!(
-        provider.as_str(),
-        "openai" | "anthropic" | "cursor" | "opencode-go" | "local-openai" | "github"
-    ) && !fixture_provider
-    {
-        return Err(
-            "provider must be openai, anthropic, cursor, opencode-go, local-openai, or github"
-                .to_owned(),
-        );
+    let github = provider == "github";
+    let ceremony = crate::harnesses::onboarding(&provider);
+    if !github && ceremony.is_none() {
+        return Err(format!("no supported onboarding ceremony for {provider}"));
     }
+    let named_endpoint = ceremony == Some(Onboarding::NamedOpenAiEndpoint);
+    let opencode_key = ceremony == Some(Onboarding::OpenCodeGoKey);
     let allowed = [
         "api-key",
         "owner",
@@ -5444,24 +5454,24 @@ fn parse_onboard(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Comm
     if daemon_credential && flags.contains_key("api-key") {
         return Err("--daemon-credential and --api-key are mutually exclusive".to_owned());
     }
-    if daemon_credential && provider != "opencode-go" {
+    if daemon_credential && !opencode_key {
         return Err(
             "--daemon-credential is only valid for tightbeam onboard opencode-go".to_owned(),
         );
     }
-    if provider == "github" && flags.contains_key("api-key") {
+    if github && flags.contains_key("api-key") {
         return Err(
             "tightbeam onboard github does not accept --api-key; use GitHub CLI browser/device auth"
                 .to_owned(),
         );
     }
-    if provider == "opencode-go" && !flags.contains_key("api-key") && !daemon_credential {
+    if opencode_key && !flags.contains_key("api-key") && !daemon_credential {
         return Err(
             "tightbeam onboard opencode-go requires --api-key or --daemon-credential; OpenCode Go has no subscription onboarding path"
                 .to_owned(),
         );
     }
-    if provider == "local-openai" {
+    if named_endpoint {
         if endpoint.is_none() {
             return Err("tightbeam onboard local-openai requires --endpoint URL".to_owned());
         }
@@ -5476,10 +5486,10 @@ fn parse_onboard(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Comm
     } else if endpoint.is_some() {
         return Err("--endpoint is only valid for tightbeam onboard local-openai".to_owned());
     }
-    if provider != "local-openai" && provider_name.is_some() {
+    if !named_endpoint && provider_name.is_some() {
         return Err("--name is only valid for tightbeam onboard local-openai".to_owned());
     }
-    if provider == "github"
+    if github
         && ["as", "as-user", "as-process"]
             .iter()
             .any(|flag| flags.contains_key(*flag))
@@ -5488,10 +5498,10 @@ fn parse_onboard(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Comm
             "tightbeam onboard github is host-local and does not accept identity flags".to_owned(),
         );
     }
-    if provider != "github" && hostname.is_some() {
+    if !github && hostname.is_some() {
         return Err("--hostname is only valid for tightbeam onboard github".to_owned());
     }
-    if provider != "github" && remote.is_some() {
+    if !github && remote.is_some() {
         return Err("--remote is only valid for tightbeam onboard github".to_owned());
     }
     // Cursor authenticates ONLY with an API key -- its `login` writes the OS
@@ -5500,7 +5510,7 @@ fn parse_onboard(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Comm
     // loudly at parse time rather than routing an empty request into the
     // subscription path, which has no cursor branch and would die deeper with a
     // worse message.
-    if provider == "cursor" && !flags.contains_key("api-key") {
+    if ceremony == Some(Onboarding::CursorApiKey) && !flags.contains_key("api-key") {
         return Err(
             "tightbeam onboard cursor requires --api-key; Cursor has no subscription login"
                 .to_owned(),
@@ -8149,6 +8159,7 @@ mod tests {
         let catalog = HarnessCatalog {
             harnesses: vec![crate::harnesses::HarnessProjection {
                 satellite: true,
+                providers: None,
                 wire_name: "third".to_owned(),
                 install_package: "third-package".to_owned(),
                 cli_binary: "third-cli".to_owned(),
@@ -8300,6 +8311,7 @@ mod tests {
         let catalog = HarnessCatalog {
             harnesses: vec![crate::harnesses::HarnessProjection {
                 satellite: true,
+                providers: None,
                 wire_name: "fixture".to_owned(),
                 install_package: "fixture-package".to_owned(),
                 cli_binary: "fixture".to_owned(),
@@ -8367,6 +8379,7 @@ mod tests {
                     cli_binary: "fixture".to_owned(),
                     process_markers: vec![],
                     satellite: true,
+                    providers: None,
                 },
                 crate::harnesses::HarnessProjection {
                     wire_name: "antigravity".to_owned(),
@@ -8374,6 +8387,7 @@ mod tests {
                     cli_binary: "agy".to_owned(),
                     process_markers: vec![],
                     satellite: false,
+                    providers: None,
                 },
             ],
         };

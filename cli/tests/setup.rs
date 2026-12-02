@@ -36,8 +36,9 @@ fn setup_declines_and_dry_run_leave_the_plan_unapplied() {
     );
     executable(&bin.join("codex"), "#!/bin/sh\nexit 0\n");
     let inherited = std::env::var_os("PATH").unwrap();
-    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&inherited)))
-        .unwrap();
+    let path =
+        std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(&inherited)))
+            .unwrap();
 
     for (arguments, answer, prompt) in [
         (vec!["--mode", "quick"], "no\n", true),
@@ -79,5 +80,48 @@ fn setup_declines_and_dry_run_leave_the_plan_unapplied() {
         assert!(!base.exists());
         assert!(!mutation.exists());
     }
+
+    executable(&bin.join("pi"), "#!/bin/sh\nexit 0\n");
+    executable(&bin.join("agy"), "#!/bin/sh\nexit 0\n");
+    for (endpoint, selected, other) in [
+        (None, "opencode-go", "local-openai"),
+        (
+            Some("http://fixture.invalid"),
+            "local-openai",
+            "opencode-go",
+        ),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tightbeam"));
+        command
+            .args(["setup", "--mode", "quick", "--dry-run"])
+            .env("HOME", &temporary)
+            .env("PATH", &path)
+            .env("SETUP_TEST_MUTATION", &mutation)
+            .env("TIGHTBEAM_BASE_DIR", &base)
+            .env("TIGHTBEAM_CREDENTIALS_DIRECTORY", &temporary)
+            .env_remove("TIGHTBEAM_LOCAL_OPENAI_ENDPOINT");
+        if let Some(endpoint) = endpoint {
+            command.env("TIGHTBEAM_LOCAL_OPENAI_ENDPOINT", endpoint);
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            stdout.contains(&format!("Set up your {selected} credential")),
+            "{stdout}"
+        );
+        assert!(
+            !stdout.contains(&format!("your {other} credential")),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("your antigravity credential"), "{stdout}");
+        assert!(!base.exists());
+        assert!(!mutation.exists());
+    }
+
     fs::remove_dir_all(temporary).unwrap();
 }
