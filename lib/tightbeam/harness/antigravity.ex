@@ -23,6 +23,147 @@ defmodule Tightbeam.Harness.Antigravity do
   def identity_digest(guidance) when is_binary(guidance),
     do: Base.encode16(:crypto.hash(:sha256, guidance), case: :lower)
 
+  def project_identity(home, cwd, guidance)
+      when is_binary(home) and is_binary(cwd) and is_binary(guidance) do
+    digest = identity_digest(guidance)
+    wiring = identity_wiring(home, cwd)
+    hooks = Path.join([cwd, ".agents", "hooks.json"])
+    directory = Path.dirname(wiring.wrapper)
+
+    with :absolute <- Path.type(cwd),
+         :absolute <- Path.type(home),
+         true <- String.trim(guidance) != "",
+         :ok <- private_directory(home),
+         :ok <- ensure_identity_directory(Path.dirname(hooks)),
+         :ok <- ensure_identity_directory(Path.dirname(directory)),
+         :ok <- ensure_identity_directory(directory),
+         :ok <- write_identity_entry(wiring.wrapper, @identity_hook),
+         {:ok, current} when is_map(current) <- read_identity_hooks(hooks),
+         :ok <- verify_owned_identity_hook(current, cwd, wiring),
+         {:ok, definition} <- identity_definition(cwd, wiring, digest),
+         :ok <- replace_identity_text(wiring.identity, guidance),
+         :ok <- replace_identity_hooks(hooks, current, Map.merge(current, definition)),
+         :ok <- check_identity_wiring(cwd, wiring, digest) do
+      :ok
+    else
+      _ -> {:error, :antigravity_identity_hook_unverified}
+    end
+  end
+
+  def identity_wiring(home, cwd) do
+    directory = Path.join([home, "tightbeam-identity", identity_digest(cwd)])
+
+    %{
+      python: "/usr/bin/python3",
+      wrapper: Path.join(directory, "pre-invocation.py"),
+      identity: Path.join(directory, "identity.txt")
+    }
+  end
+
+  defp ensure_identity_directory(path) do
+    case File.mkdir(path) do
+      :ok ->
+        :ok
+
+      {:error, :eexist} ->
+        with {:ok, %File.Stat{type: :directory}} <- File.lstat(path), do: :ok
+
+      error ->
+        error
+    end
+  end
+
+  defp write_identity_entry(path, contents) do
+    case File.write(path, contents, [:exclusive]) do
+      :ok ->
+        File.chmod(path, 0o600)
+
+      {:error, :eexist} ->
+        with {:ok, %File.Stat{type: :regular}} <- File.lstat(path),
+             {:ok, ^contents} <- File.read(path),
+             do: :ok
+
+      error ->
+        error
+    end
+  end
+
+  defp read_identity_hooks(path) do
+    case File.lstat(path) do
+      {:error, :enoent} ->
+        {:ok, %{}}
+
+      {:ok, %File.Stat{type: :regular}} ->
+        with {:ok, contents} <- File.read(path),
+             {:ok, hooks} when is_map(hooks) <- JSON.decode(contents),
+             do: {:ok, hooks}
+
+      error ->
+        error
+    end
+  end
+
+  defp verify_owned_identity_hook(hooks, cwd, wiring) do
+    case Map.fetch(hooks, "tightbeam-identity") do
+      :error ->
+        :ok
+
+      {:ok, %{"PreInvocation" => [%{"command" => command}]} = group} when is_binary(command) ->
+        with [digest] <- Regex.run(~r/[a-f0-9]{64}\z/, command),
+             {:ok, %{"tightbeam-identity" => ^group}} <-
+               identity_definition(cwd, wiring, digest),
+             do: :ok
+
+      _ ->
+        :error
+    end
+  end
+
+  defp identity_definition(cwd, %{python: python, wrapper: wrapper, identity: identity}, digest) do
+    command = [python, "-I", wrapper, "definition", python, cwd, identity, digest]
+
+    with {:ok, {json, 0}} <-
+           Support.bounded_run(fn [binary | args] -> System.cmd(binary, args) end, command, 3_000),
+         do: JSON.decode(json)
+  end
+
+  defp replace_identity_hooks(_path, current, current), do: :ok
+
+  defp replace_identity_hooks(path, current, updated) do
+    replace_identity_file(path, JSON.encode!(updated), fn ->
+      read_identity_hooks(path) == {:ok, current}
+    end)
+  end
+
+  defp replace_identity_text(path, guidance) do
+    existing = File.lstat(path)
+
+    case existing do
+      {:error, :enoent} ->
+        write_identity_entry(path, guidance)
+
+      {:ok, %File.Stat{type: :regular}} ->
+        if File.read(path) == {:ok, guidance},
+          do: :ok,
+          else: replace_identity_file(path, guidance, fn -> File.lstat(path) == existing end)
+
+      error ->
+        error
+    end
+  end
+
+  defp replace_identity_file(path, bytes, unchanged?) do
+    temporary = path <> ".tightbeam-#{System.unique_integer([:positive])}"
+
+    with :ok <- write_identity_entry(temporary, bytes) do
+      try do
+        if unchanged?.(), do: File.rename(temporary, path), else: :error
+      after
+        File.rm(temporary)
+      end
+    end
+  end
+
   def session_config(_session, _guidance) do
     %{
       meta: %{},

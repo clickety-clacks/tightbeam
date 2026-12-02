@@ -66,6 +66,7 @@ defmodule Tightbeam.Acp.Adapter do
     :on_running_model,
     :launch_identity_status,
     :identity_hooks,
+    :managed_antigravity_identity,
     identity_sessions: %{},
     permission_origins: %{},
     reopen_method: {:ok, "session/load"},
@@ -501,7 +502,7 @@ defmodule Tightbeam.Acp.Adapter do
 
   defp preserve_native_policy!(:antigravity, opts) do
     with policy when policy in [:error, {:ok, :native}] <- Keyword.fetch(opts, :session_policy),
-         hooks when is_map(hooks) and map_size(hooks) > 0 <- opts[:identity_hooks],
+         true <- managed_antigravity_identity?(opts) or valid_identity_hooks?(opts[:identity_hooks]),
          false <- Keyword.has_key?(opts, :probe_cwd) do
       true
     else
@@ -510,6 +511,9 @@ defmodule Tightbeam.Acp.Adapter do
   end
 
   defp preserve_native_policy!(_harness, opts), do: opts[:session_policy] == :native
+
+  defp managed_antigravity_identity?(opts), do: Keyword.has_key?(opts, :antigravity_cli)
+  defp valid_identity_hooks?(hooks), do: is_map(hooks) and map_size(hooks) > 0
 
   defp callback_policy(:antigravity, true), do: :antigravity
   defp callback_policy(_harness, true), do: :refuse_unhandled
@@ -608,6 +612,7 @@ defmodule Tightbeam.Acp.Adapter do
       preset: preset,
       preserve_native_policy: preserve_native_policy,
       identity_hooks: opts[:identity_hooks],
+      managed_antigravity_identity: get_in(opts, [:antigravity_cli, :home]),
       harness: harness,
       cwd: Keyword.fetch!(opts, :cwd),
       stderr_path: stderr_path,
@@ -1173,6 +1178,11 @@ defmodule Tightbeam.Acp.Adapter do
     end
   end
 
+  defp session_identity(%{harness: :antigravity, managed_antigravity_identity: home}, cwd, guidance)
+       when is_binary(home) and is_binary(guidance) do
+    with :ok <- Antigravity.project_identity(home, cwd, guidance), do: {:ok, cwd}
+  end
+
   defp session_identity(%{harness: :antigravity} = state, cwd, guidance)
        when is_binary(guidance) do
     digest = Antigravity.identity_digest(guidance)
@@ -1193,7 +1203,7 @@ defmodule Tightbeam.Acp.Adapter do
     with cwd when is_binary(cwd) <- state.identity_sessions[sid],
          current when is_function(current, 0) <- opts[:served_identity_digest],
          digest when is_binary(digest) <- read_identity_digest(current) do
-      Antigravity.check_identity_wiring(cwd, state.identity_hooks[cwd], digest)
+      Antigravity.check_identity_wiring(cwd, antigravity_identity_wiring(state, cwd), digest)
     else
       _ -> {:error, :antigravity_identity_hook_unverified}
     end
@@ -1202,6 +1212,12 @@ defmodule Tightbeam.Acp.Adapter do
   end
 
   defp verify_prompt_identity(_state, _sid, _opts), do: :ok
+
+  defp antigravity_identity_wiring(%{managed_antigravity_identity: home}, cwd)
+       when is_binary(home),
+       do: Antigravity.identity_wiring(home, cwd)
+
+  defp antigravity_identity_wiring(state, cwd), do: state.identity_hooks[cwd]
 
   defp read_identity_digest(current) do
     current.()

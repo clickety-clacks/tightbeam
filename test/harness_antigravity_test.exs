@@ -44,6 +44,42 @@ defmodule Tightbeam.Harness.AntigravityTest do
              Antigravity.interactive_cli_launch("/fixture/agy", "/fixture/home")
   end
 
+  @tag :tmp_dir
+  test "managed identity refresh preserves native hooks and rejects a foreign reserved hook",
+       %{tmp_dir: root} do
+    cwd = Path.join(root, "workspace")
+    home = Path.join(root, "home")
+    agents = Path.join(cwd, ".agents")
+    hooks_path = Path.join(agents, "hooks.json")
+    native = %{"native-fixture" => %{"PreInvocation" => []}}
+    File.mkdir!(home)
+    File.chmod!(home, 0o700)
+    File.mkdir_p!(agents)
+    File.write!(hooks_path, JSON.encode!(native))
+
+    assert :ok = Antigravity.project_identity(home, cwd, "first identity")
+    wiring = Antigravity.identity_wiring(home, cwd)
+    first = Antigravity.identity_digest("first identity")
+    second = Antigravity.identity_digest("second identity")
+    assert :ok = Antigravity.check_identity_wiring(cwd, wiring, first)
+
+    assert :ok = Antigravity.project_identity(home, cwd, "second identity")
+    assert :ok = Antigravity.check_identity_wiring(cwd, wiring, second)
+    assert {:error, :antigravity_identity_hook_unverified} =
+             Antigravity.check_identity_wiring(cwd, wiring, first)
+
+    current = JSON.decode!(File.read!(hooks_path))
+    assert Map.drop(current, ["tightbeam-identity"]) == native
+    forged = Map.put(native, "tightbeam-identity", %{"PreInvocation" => []})
+    File.write!(hooks_path, JSON.encode!(forged))
+
+    assert {:error, :antigravity_identity_hook_unverified} =
+             Antigravity.project_identity(home, cwd, "third identity")
+
+    assert JSON.decode!(File.read!(hooks_path)) == forged
+    assert File.read!(wiring.identity) == "second identity"
+  end
+
   test "direct classification is bound to the current durable turn" do
     direct = %{
       origin: "user:fixture-owner",
