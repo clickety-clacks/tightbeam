@@ -1,0 +1,682 @@
+//! The wire command description, embedded from `priv/wire_commands.json`.
+//!
+//! The server reads the same file (`Tightbeam.Wire.CommandContract`). Each entry
+//! describes one dispatch verb: who may call it, whether it takes a typed target,
+//! the state classes its handler emits, and its parameters with types and CLI
+//! spellings. Authorisation is not described; it stays on the server.
+//!
+//! This reader is as strict as the server's: anything it does not understand is
+//! refused and named, so the two cannot silently read the file differently.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
+
+use serde_json::{Map, Value};
+
+pub(crate) const PACKAGED_COMMANDS: &str = include_str!("../../priv/wire_commands.json");
+
+const VERSION: u64 = 1;
+const TARGET_KINDS: &[&str] = &["sessionKey", "role", "userId"];
+const COMMAND_FIELDS: &[&str] = &[
+    "surface",
+    "callers",
+    "target",
+    "effects",
+    "params",
+    "exactlyOne",
+];
+const REQUIRED_COMMAND_FIELDS: &[&str] = &["surface", "callers", "target", "effects", "params"];
+const PARAM_FIELDS: &[&str] = &[
+    "type",
+    "flag",
+    "positional",
+    "required",
+    "handler",
+    "substrateOnly",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Surface {
+    Cli,
+    ServerOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Caller {
+    Session,
+    Organization,
+    Device,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TargetSpec {
+    None,
+    Typed { kinds: Vec<String>, required: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParamType {
+    String,
+    Boolean,
+    Integer,
+    Object,
+    Array,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParamSpec {
+    pub wire: String,
+    pub param_type: ParamType,
+    /// The CLI flag, without `--`. Defaults to the kebab-case wire name for a
+    /// caller parameter of a CLI command that is not positional.
+    pub flag: Option<String>,
+    /// 1 is the first argument after the command name.
+    pub positional: Option<usize>,
+    pub required: bool,
+    /// The server handler's key for this parameter.
+    pub handler: String,
+    /// Filled by the substrate; callers never send it.
+    pub substrate_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CommandSpec {
+    pub verb: String,
+    pub surface: Surface,
+    pub callers: Vec<Caller>,
+    pub target: TargetSpec,
+    pub effects: Vec<String>,
+    pub params: BTreeMap<String, ParamSpec>,
+    pub exactly_one: Vec<Vec<String>>,
+}
+
+/// Every described command, by wire verb, from the description this CLI was
+/// built with.
+pub(crate) fn commands() -> &'static BTreeMap<String, CommandSpec> {
+    static COMMANDS: OnceLock<BTreeMap<String, CommandSpec>> = OnceLock::new();
+    COMMANDS.get_or_init(|| parse(PACKAGED_COMMANDS).expect("invalid packaged wire commands"))
+}
+
+pub(crate) fn parse(text: &str) -> Result<BTreeMap<String, CommandSpec>, String> {
+    let document: Value =
+        serde_json::from_str(text).map_err(|error| format!("not JSON: {error}"))?;
+    let document = document
+        .as_object()
+        .ok_or("expected an object with version and commands")?;
+    match document.get("version").and_then(Value::as_u64) {
+        Some(VERSION) => {}
+        Some(other) => {
+            return Err(format!(
+                "unsupported version {other}; this reader understands {VERSION}"
+            ));
+        }
+        None => return Err("expected an object with version and commands".to_owned()),
+    }
+    let commands = document
+        .get("commands")
+        .and_then(Value::as_object)
+        .ok_or("expected an object with version and commands")?;
+    only_fields(document, &["version", "commands"], "document")?;
+
+    commands
+        .iter()
+        .map(|(verb, spec)| Ok((verb.clone(), command(verb, spec)?)))
+        .collect()
+}
+
+/// The router's name for a wire parameter: `messageId` becomes `message_id`.
+pub(crate) fn router_key(wire: &str) -> String {
+    let mut key = String::with_capacity(wire.len() + 4);
+    for character in wire.chars() {
+        if character.is_ascii_uppercase() {
+            key.push('_');
+            key.push(character.to_ascii_lowercase());
+        } else {
+            key.push(character);
+        }
+    }
+    key
+}
+
+fn command(verb: &str, spec: &Value) -> Result<CommandSpec, String> {
+    if !verb_name(verb) {
+        return Err(format!("{verb:?}: not a wire verb name"));
+    }
+    let spec = spec
+        .as_object()
+        .ok_or_else(|| format!("{verb}: expected an object"))?;
+    only_fields(spec, COMMAND_FIELDS, verb)?;
+    required_fields(spec, REQUIRED_COMMAND_FIELDS, verb)?;
+
+    let surface = match spec["surface"].as_str() {
+        Some("cli") => Surface::Cli,
+        Some("server-only") => Surface::ServerOnly,
+        _ => {
+            return Err(format!(
+                "{verb}.surface: {} is not cli or server-only",
+                spec["surface"]
+            ));
+        }
+    };
+    let callers = callers(&spec["callers"], verb)?;
+    let target = target(&spec["target"], verb)?;
+    let effects = strings(&spec["effects"], &format!("{verb}.effects"))?;
+    let params = params(&spec["params"], surface, verb)?;
+    let exactly_one = exactly_one(spec.get("exactlyOne"), &params, verb)?;
+
+    Ok(CommandSpec {
+        verb: verb.to_owned(),
+        surface,
+        callers,
+        target,
+        effects,
+        params,
+        exactly_one,
+    })
+}
+
+fn verb_name(verb: &str) -> bool {
+    let mut characters = verb.chars();
+    characters
+        .next()
+        .is_some_and(|first| first.is_ascii_lowercase())
+        && characters.all(|character| {
+            character.is_ascii_lowercase()
+                || character.is_ascii_digit()
+                || character == '-'
+                || character == '_'
+        })
+}
+
+fn only_fields(map: &Map<String, Value>, allowed: &[&str], path: &str) -> Result<(), String> {
+    let unknown: Vec<&str> = map
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !allowed.contains(key))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if unknown.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{path}: unknown field(s) {}", unknown.join(", ")))
+    }
+}
+
+fn required_fields(map: &Map<String, Value>, required: &[&str], path: &str) -> Result<(), String> {
+    let missing: Vec<&str> = required
+        .iter()
+        .copied()
+        .filter(|field| !map.contains_key(*field))
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{path}: missing field(s) {}", missing.join(", ")))
+    }
+}
+
+fn unique(values: &[String], path: &str) -> Result<(), String> {
+    if values.iter().collect::<BTreeSet<_>>().len() == values.len() {
+        Ok(())
+    } else {
+        Err(format!("{path}: repeated value"))
+    }
+}
+
+fn strings(value: &Value, path: &str) -> Result<Vec<String>, String> {
+    let values = value
+        .as_array()
+        .and_then(|values| {
+            values
+                .iter()
+                .map(|value| value.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+        })
+        .ok_or_else(|| format!("{path}: expected a list of strings"))?;
+    unique(&values, path)?;
+    Ok(values)
+}
+
+fn callers(value: &Value, verb: &str) -> Result<Vec<Caller>, String> {
+    let path = format!("{verb}.callers");
+    let values = strings(value, &path).map_err(|_| format!("{path}: expected a non-empty list"))?;
+    if values.is_empty() {
+        return Err(format!("{path}: expected a non-empty list"));
+    }
+    values
+        .iter()
+        .map(|caller| match caller.as_str() {
+            "session" => Ok(Caller::Session),
+            "organization" => Ok(Caller::Organization),
+            "device" => Ok(Caller::Device),
+            other => Err(format!(
+                "{path}: {other:?} is not one of session, organization, device"
+            )),
+        })
+        .collect()
+}
+
+fn target(value: &Value, verb: &str) -> Result<TargetSpec, String> {
+    let path = format!("{verb}.target");
+    if value.as_str() == Some("none") {
+        return Ok(TargetSpec::None);
+    }
+    let target = value
+        .as_object()
+        .ok_or_else(|| format!("{path}: expected \"none\" or an object, got {value}"))?;
+    only_fields(target, &["kinds", "required"], &path)?;
+    required_fields(target, &["kinds", "required"], &path)?;
+    let invalid = || {
+        format!(
+            "{path}: expected kinds (a non-empty list of {}) and required (a boolean)",
+            TARGET_KINDS.join(", ")
+        )
+    };
+    let kinds = strings(&target["kinds"], &format!("{path}.kinds"))?;
+    if kinds.is_empty()
+        || kinds
+            .iter()
+            .any(|kind| !TARGET_KINDS.contains(&kind.as_str()))
+    {
+        return Err(invalid());
+    }
+    let required = target["required"].as_bool().ok_or_else(invalid)?;
+    Ok(TargetSpec::Typed { kinds, required })
+}
+
+fn params(
+    value: &Value,
+    surface: Surface,
+    verb: &str,
+) -> Result<BTreeMap<String, ParamSpec>, String> {
+    let params = value
+        .as_object()
+        .ok_or_else(|| format!("{verb}.params: expected an object"))?;
+    let parsed = params
+        .iter()
+        .map(|(wire, spec)| {
+            Ok((
+                wire.clone(),
+                param(wire, spec, surface, &format!("{verb}.params.{wire}"))?,
+            ))
+        })
+        .collect::<Result<BTreeMap<_, _>, String>>()?;
+
+    distinct(
+        parsed.values().filter_map(|param| param.flag.clone()),
+        &format!("{verb}.params: flag"),
+    )?;
+    distinct(
+        parsed
+            .values()
+            .filter_map(|param| param.positional.map(|index| index.to_string())),
+        &format!("{verb}.params: positional"),
+    )?;
+    distinct(
+        parsed.keys().map(|wire| router_key(wire)),
+        &format!("{verb}.params: underscored name"),
+    )?;
+    Ok(parsed)
+}
+
+fn distinct(values: impl Iterator<Item = String>, path: &str) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    for value in values {
+        if !seen.insert(value.clone()) {
+            return Err(format!("{path} {value:?} is used twice"));
+        }
+    }
+    Ok(())
+}
+
+fn param(wire: &str, spec: &Value, surface: Surface, path: &str) -> Result<ParamSpec, String> {
+    if !wire_name(wire) {
+        return Err(format!(
+            "{path}: wire names are lowerCamelCase, no two capitals together"
+        ));
+    }
+    let spec = spec
+        .as_object()
+        .ok_or_else(|| format!("{path}: expected an object"))?;
+    only_fields(spec, PARAM_FIELDS, path)?;
+    required_fields(spec, &["type"], path)?;
+
+    let param_type = match spec["type"].as_str() {
+        Some("string") => ParamType::String,
+        Some("boolean") => ParamType::Boolean,
+        Some("integer") => ParamType::Integer,
+        Some("object") => ParamType::Object,
+        Some("array") => ParamType::Array,
+        _ => {
+            return Err(format!(
+                "{path}.type: {} is not one of array, boolean, integer, object, string",
+                spec["type"]
+            ));
+        }
+    };
+    let expected = |field: &str, what: &str| format!("{path}.{field}: expected {what}");
+    let flag = match spec.get("flag") {
+        None => None,
+        Some(Value::String(flag)) if flag_name(flag) => Some(flag.clone()),
+        Some(_) => return Err(expected("flag", "a kebab-case flag")),
+    };
+    let positional = match spec.get("positional") {
+        None => None,
+        Some(value) => match value.as_u64() {
+            Some(index) if index > 0 => Some(index as usize),
+            _ => return Err(expected("positional", "a positive integer")),
+        },
+    };
+    let required = match spec.get("required") {
+        None => None,
+        Some(Value::Bool(required)) => Some(*required),
+        Some(_) => return Err(expected("required", "a boolean")),
+    };
+    let handler = match spec.get("handler") {
+        None => None,
+        Some(Value::String(handler)) if handler_name(handler) => Some(handler.clone()),
+        Some(_) => return Err(expected("handler", "an underscored name")),
+    };
+    let substrate_only = match spec.get("substrateOnly") {
+        None => false,
+        Some(Value::Bool(substrate_only)) => *substrate_only,
+        Some(_) => return Err(expected("substrateOnly", "a boolean")),
+    };
+    let cli_spelling = flag.is_some() || positional.is_some();
+    if cli_spelling && flag.is_some() && positional.is_some() {
+        return Err(format!("{path}: flag and positional are exclusive"));
+    }
+    if substrate_only && (cli_spelling || required == Some(true)) {
+        return Err(format!(
+            "{path}: a substrate-only parameter has no CLI spelling and is never required"
+        ));
+    }
+    if surface == Surface::ServerOnly && cli_spelling {
+        return Err(format!("{path}: a server-only command has no CLI spelling"));
+    }
+
+    let key = router_key(wire);
+    let flag = match (flag, positional, substrate_only, surface) {
+        (None, None, false, Surface::Cli) => Some(key.replace('_', "-")),
+        (flag, ..) => flag,
+    };
+    Ok(ParamSpec {
+        wire: wire.to_owned(),
+        param_type,
+        flag,
+        positional,
+        required: required == Some(true),
+        handler: handler.unwrap_or(key),
+        substrate_only,
+    })
+}
+
+/// lowerCamelCase with no two capitals together, so the server's underscoring and
+/// [`router_key`] agree on every accepted name.
+fn wire_name(wire: &str) -> bool {
+    let mut previous_upper = false;
+    let mut characters = wire.chars();
+    characters
+        .next()
+        .is_some_and(|first| first.is_ascii_lowercase())
+        && characters.all(|character| {
+            let upper = character.is_ascii_uppercase();
+            let valid = (upper && !previous_upper)
+                || character.is_ascii_lowercase()
+                || character.is_ascii_digit();
+            previous_upper = upper;
+            valid
+        })
+}
+
+fn flag_name(flag: &str) -> bool {
+    flag.split('-').enumerate().all(|(index, part)| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|character| character.is_ascii_lowercase() || character.is_ascii_digit())
+            && (index > 0 || part.starts_with(|character: char| character.is_ascii_lowercase()))
+    })
+}
+
+fn handler_name(name: &str) -> bool {
+    let mut characters = name.chars();
+    characters
+        .next()
+        .is_some_and(|first| first.is_ascii_lowercase())
+        && characters.all(|character| {
+            character.is_ascii_lowercase() || character.is_ascii_digit() || character == '_'
+        })
+}
+
+fn exactly_one(
+    value: Option<&Value>,
+    params: &BTreeMap<String, ParamSpec>,
+    verb: &str,
+) -> Result<Vec<Vec<String>>, String> {
+    let path = format!("{verb}.exactlyOne");
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let groups = value
+        .as_array()
+        .ok_or_else(|| format!("{path}: expected a list of groups"))?;
+    groups
+        .iter()
+        .map(|group| {
+            let group = strings(group, &path).map_err(|error| {
+                if error.ends_with("repeated value") {
+                    error
+                } else {
+                    format!("{path}: expected lists of at least two parameter names")
+                }
+            })?;
+            if group.len() < 2 {
+                return Err(format!(
+                    "{path}: expected lists of at least two parameter names"
+                ));
+            }
+            for wire in &group {
+                match params.get(wire) {
+                    None => return Err(format!("{path}: names an undeclared parameter")),
+                    Some(param) if param.substrate_only || param.required => {
+                        return Err(format!(
+                            "{path}: members must be optional caller parameters"
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+            Ok(group)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid() -> Value {
+        serde_json::json!({
+            "version": 1,
+            "commands": {
+                "example-verb": {
+                    "surface": "cli",
+                    "callers": ["session", "organization"],
+                    "target": "none",
+                    "effects": [],
+                    "params": {
+                        "workItemId": {"type": "string"},
+                        "reviews": {"type": "string", "handler": "reviews_assignment_id"},
+                        "at": {"type": "integer", "required": true},
+                        "subject": {"type": "string", "positional": 1},
+                        "turnSeq": {"type": "integer", "substrateOnly": true},
+                        "all": {"type": "boolean", "flag": "every"}
+                    },
+                    "exactlyOne": [["workItemId", "all"]]
+                }
+            }
+        })
+    }
+
+    fn parse_value(document: &Value) -> Result<BTreeMap<String, CommandSpec>, String> {
+        parse(&document.to_string())
+    }
+
+    #[test]
+    fn packaged_description_parses_and_describes_harklight_retry() {
+        let command = &commands()["harklight-retry"];
+        assert_eq!(command.surface, Surface::Cli);
+        assert_eq!(command.callers, vec![Caller::Session, Caller::Organization]);
+        assert_eq!(command.target, TargetSpec::None);
+        assert!(command.effects.is_empty());
+        assert_eq!(
+            command.exactly_one,
+            vec![vec!["all", "messageId", "handle"]]
+        );
+        let flags: Vec<(&str, Option<&str>, &str)> = command
+            .params
+            .values()
+            .map(|param| {
+                (
+                    param.wire.as_str(),
+                    param.flag.as_deref(),
+                    param.handler.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            flags,
+            vec![
+                ("all", Some("all"), "all"),
+                ("handle", Some("session"), "handle"),
+                ("messageId", Some("message"), "message_id"),
+            ]
+        );
+    }
+
+    #[test]
+    fn parameter_defaults_come_from_the_wire_name() {
+        let commands = parse_value(&valid()).unwrap();
+        let params = &commands["example-verb"].params;
+        let work_item = &params["workItemId"];
+        assert_eq!(work_item.flag.as_deref(), Some("work-item-id"));
+        assert_eq!(work_item.handler, "work_item_id");
+        assert!(!work_item.required && !work_item.substrate_only);
+        assert_eq!(params["subject"].flag, None);
+        assert_eq!(params["subject"].positional, Some(1));
+        assert_eq!(params["turnSeq"].flag, None);
+        assert_eq!(params["turnSeq"].handler, "turn_seq");
+        assert_eq!(params["reviews"].handler, "reviews_assignment_id");
+        assert!(params["at"].required);
+        assert_eq!(params["all"].flag.as_deref(), Some("every"));
+    }
+
+    #[test]
+    fn anything_the_reader_does_not_understand_is_refused_and_named() {
+        type Change = fn(&mut Value);
+        let cases: Vec<(Change, &str)> = vec![
+            (|d| d["version"] = 2.into(), "unsupported version 2"),
+            (
+                |d| d["extra"] = true.into(),
+                "document: unknown field(s) extra",
+            ),
+            (
+                |d| d["commands"]["example-verb"]["owner"] = "x".into(),
+                "example-verb: unknown field(s) owner",
+            ),
+            (
+                |d| {
+                    d["commands"]["example-verb"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("effects");
+                },
+                "example-verb: missing field(s) effects",
+            ),
+            (
+                |d| d["commands"]["example-verb"]["surface"] = "web".into(),
+                "example-verb.surface",
+            ),
+            (
+                |d| d["commands"]["example-verb"]["callers"] = serde_json::json!(["anyone"]),
+                "example-verb.callers",
+            ),
+            (
+                |d| d["commands"]["example-verb"]["callers"] = serde_json::json!([]),
+                "example-verb.callers",
+            ),
+            (
+                |d| {
+                    d["commands"]["example-verb"]["target"] =
+                        serde_json::json!({"kinds": ["host"], "required": false})
+                },
+                "example-verb.target",
+            ),
+            (
+                |d| d["commands"]["example-verb"]["params"]["at"]["type"] = "time".into(),
+                "example-verb.params.at.type",
+            ),
+            (
+                |d| d["commands"]["example-verb"]["params"]["at"]["default"] = 0.into(),
+                "example-verb.params.at: unknown field(s) default",
+            ),
+            (
+                |d| {
+                    d["commands"]["example-verb"]["params"]["Bad_name"] =
+                        serde_json::json!({"type": "string"})
+                },
+                "lowerCamelCase",
+            ),
+            (
+                |d| d["commands"]["example-verb"]["params"]["all"]["flag"] = "work-item-id".into(),
+                "flag \"work-item-id\" is used twice",
+            ),
+            (
+                |d| d["commands"]["example-verb"]["params"]["subject"]["flag"] = "subject".into(),
+                "flag and positional are exclusive",
+            ),
+            (
+                |d| d["commands"]["example-verb"]["params"]["turnSeq"]["flag"] = "turn-seq".into(),
+                "substrate-only",
+            ),
+            (
+                |d| {
+                    d["commands"]["example-verb"]["exactlyOne"] =
+                        serde_json::json!([["workItemId", "missing"]])
+                },
+                "undeclared parameter",
+            ),
+            (
+                |d| {
+                    d["commands"]["example-verb"]["exactlyOne"] =
+                        serde_json::json!([["workItemId", "at"]])
+                },
+                "optional caller parameters",
+            ),
+            (
+                |d| d["commands"]["example-verb"]["surface"] = "server-only".into(),
+                "server-only command has no CLI",
+            ),
+        ];
+        for (change, reason) in cases {
+            let mut document = valid();
+            change(&mut document);
+            match parse_value(&document) {
+                Err(message) => assert!(message.contains(reason), "{reason}: got {message}"),
+                Ok(_) => panic!("{reason}: accepted"),
+            }
+        }
+        assert!(parse("{").unwrap_err().starts_with("not JSON"));
+    }
+
+    #[test]
+    fn router_key_matches_server_underscoring() {
+        assert_eq!(router_key("messageId"), "message_id");
+        assert_eq!(router_key("all"), "all");
+        assert_eq!(router_key("afterMs2"), "after_ms2");
+        assert_eq!(router_key("a1B"), "a1_b");
+        assert!(!wire_name("fooHTTP"));
+    }
+}

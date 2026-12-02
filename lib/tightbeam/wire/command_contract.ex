@@ -1,0 +1,354 @@
+defmodule Tightbeam.Wire.CommandContract do
+  @moduledoc """
+  The wire command description, read from `priv/wire_commands.json`.
+
+  One file describes a dispatch verb for both the server and the CLI: who may call
+  it, whether it takes a typed target, the state classes its handler emits, and its
+  parameters with types and CLI spellings. The CLI embeds the same file
+  (`cli/src/command_contract.rs`). Authorisation is not described here; it stays in
+  the handler.
+
+  The file is read and validated at compile time. Anything this reader does not
+  understand (an unknown version, field, type or caller) refuses compilation and
+  names what it found.
+  """
+
+  @path Application.app_dir(:tightbeam, "priv/wire_commands.json")
+  @external_resource @path
+
+  @type param :: %{
+          wire: String.t(),
+          type: :string | :boolean | :integer | :object | :array,
+          flag: String.t() | nil,
+          positional: pos_integer() | nil,
+          required: boolean(),
+          handler: atom(),
+          substrate_only: boolean()
+        }
+
+  @type command :: %{
+          verb: String.t(),
+          surface: :cli | :server_only,
+          callers: [:session | :organization | :device],
+          target: :none | %{kinds: [String.t()], required: boolean()},
+          effects: [String.t()],
+          params: %{String.t() => param()},
+          exactly_one: [[String.t()]]
+        }
+
+  defmodule Parser do
+    @moduledoc false
+
+    @version 1
+    @surfaces %{"cli" => :cli, "server-only" => :server_only}
+    @callers %{"session" => :session, "organization" => :organization, "device" => :device}
+    @target_kinds ~w(sessionKey role userId)
+    @types %{
+      "string" => :string,
+      "boolean" => :boolean,
+      "integer" => :integer,
+      "object" => :object,
+      "array" => :array
+    }
+    @command_fields ~w(surface callers target effects params exactlyOne)
+    @required_command_fields ~w(surface callers target effects params)
+    @param_fields ~w(type flag positional required handler substrateOnly)
+
+    def parse(text) when is_binary(text) do
+      case JSON.decode(text) do
+        {:ok, document} -> document(document)
+        {:error, error} -> {:error, "not JSON: #{inspect(error)}"}
+      end
+    end
+
+    def router_key(wire), do: Macro.underscore(wire)
+
+    defp document(%{"version" => @version, "commands" => commands} = document)
+         when is_map(commands) do
+      with :ok <- only_fields(document, ~w(version commands), "document") do
+        commands
+        |> Enum.sort_by(&elem(&1, 0))
+        |> Enum.reduce_while({:ok, %{}}, fn {verb, spec}, {:ok, acc} ->
+          case command(verb, spec) do
+            {:ok, command} -> {:cont, {:ok, Map.put(acc, verb, command)}}
+            {:error, reason} -> {:halt, {:error, reason}}
+          end
+        end)
+      end
+    end
+
+    defp document(%{"version" => version}) when version != @version,
+      do: {:error, "unsupported version #{inspect(version)}; this reader understands #{@version}"}
+
+    defp document(_), do: {:error, "expected an object with version and commands"}
+
+    defp command(verb, spec) when is_map(spec) do
+      with :ok <- verb_name(verb),
+           :ok <- only_fields(spec, @command_fields, verb),
+           :ok <- required_fields(spec, @required_command_fields, verb),
+           {:ok, surface} <- enum(spec["surface"], @surfaces, "#{verb}.surface"),
+           {:ok, callers} <- callers(spec["callers"], verb),
+           {:ok, target} <- target(spec["target"], verb),
+           {:ok, effects} <- strings(spec["effects"], "#{verb}.effects"),
+           {:ok, params} <- params(spec["params"], surface, verb),
+           {:ok, exactly_one} <- exactly_one(Map.get(spec, "exactlyOne", []), params, verb) do
+        {:ok,
+         %{
+           verb: verb,
+           surface: surface,
+           callers: callers,
+           target: target,
+           effects: effects,
+           params: params,
+           exactly_one: exactly_one
+         }}
+      end
+    end
+
+    defp command(verb, _spec), do: {:error, "#{verb}: expected an object"}
+
+    defp verb_name(verb) do
+      if verb =~ ~r/\A[a-z][a-z0-9_-]*\z/,
+        do: :ok,
+        else: {:error, "#{inspect(verb)}: not a wire verb name"}
+    end
+
+    defp only_fields(map, allowed, path) do
+      case Map.keys(map) -- allowed do
+        [] -> :ok
+        unknown -> {:error, "#{path}: unknown field(s) #{Enum.join(Enum.sort(unknown), ", ")}"}
+      end
+    end
+
+    defp required_fields(map, required, path) do
+      case Enum.reject(required, &Map.has_key?(map, &1)) do
+        [] -> :ok
+        missing -> {:error, "#{path}: missing field(s) #{Enum.join(missing, ", ")}"}
+      end
+    end
+
+    defp enum(value, allowed, path) do
+      case Map.fetch(allowed, value) do
+        {:ok, atom} ->
+          {:ok, atom}
+
+        :error ->
+          {:error, "#{path}: #{inspect(value)} is not one of #{inspect(Map.keys(allowed))}"}
+      end
+    end
+
+    defp callers(values, verb) when is_list(values) and values != [] do
+      path = "#{verb}.callers"
+
+      with :ok <- unique(values, path) do
+        Enum.reduce_while(values, {:ok, []}, fn value, {:ok, acc} ->
+          case enum(value, @callers, path) do
+            {:ok, caller} -> {:cont, {:ok, acc ++ [caller]}}
+            error -> {:halt, error}
+          end
+        end)
+      end
+    end
+
+    defp callers(_values, verb), do: {:error, "#{verb}.callers: expected a non-empty list"}
+
+    defp target("none", _verb), do: {:ok, :none}
+
+    defp target(%{} = target, verb) do
+      path = "#{verb}.target"
+
+      with :ok <- only_fields(target, ~w(kinds required), path),
+           :ok <- required_fields(target, ~w(kinds required), path),
+           kinds when is_list(kinds) and kinds != [] <- target["kinds"],
+           :ok <- unique(kinds, "#{path}.kinds"),
+           [] <- kinds -- @target_kinds,
+           required when is_boolean(required) <- target["required"] do
+        {:ok, %{kinds: kinds, required: required}}
+      else
+        {:error, _} = error ->
+          error
+
+        _ ->
+          {:error,
+           "#{path}: expected kinds (a non-empty list of #{Enum.join(@target_kinds, ", ")}) " <>
+             "and required (a boolean)"}
+      end
+    end
+
+    defp target(value, verb),
+      do: {:error, "#{verb}.target: expected \"none\" or an object, got #{inspect(value)}"}
+
+    defp strings(values, path) when is_list(values) do
+      if Enum.all?(values, &is_binary/1),
+        do: with(:ok <- unique(values, path), do: {:ok, values}),
+        else: {:error, "#{path}: expected a list of strings"}
+    end
+
+    defp strings(_values, path), do: {:error, "#{path}: expected a list of strings"}
+
+    defp unique(values, path) do
+      if Enum.uniq(values) == values,
+        do: :ok,
+        else: {:error, "#{path}: repeated value"}
+    end
+
+    defp params(params, surface, verb) when is_map(params) do
+      with {:ok, parsed} <-
+             params
+             |> Enum.sort_by(&elem(&1, 0))
+             |> Enum.reduce_while({:ok, %{}}, fn {wire, spec}, {:ok, acc} ->
+               case param(wire, spec, surface, "#{verb}.params.#{wire}") do
+                 {:ok, param} -> {:cont, {:ok, Map.put(acc, wire, param)}}
+                 error -> {:halt, error}
+               end
+             end),
+           :ok <- distinct(parsed, :flag, "#{verb}.params: flag"),
+           :ok <- distinct(parsed, :positional, "#{verb}.params: positional"),
+           :ok <- distinct(parsed, :router_key, "#{verb}.params: underscored name") do
+        {:ok, Map.new(parsed, fn {wire, param} -> {wire, Map.delete(param, :router_key)} end)}
+      end
+    end
+
+    defp params(_params, _surface, verb), do: {:error, "#{verb}.params: expected an object"}
+
+    defp param(wire, spec, surface, path) when is_map(spec) do
+      substrate_only = Map.get(spec, "substrateOnly", false)
+      cli_spelling? = Map.has_key?(spec, "flag") or Map.has_key?(spec, "positional")
+
+      with :ok <- wire_name(wire, path),
+           :ok <- only_fields(spec, @param_fields, path),
+           :ok <- required_fields(spec, ~w(type), path),
+           {:ok, type} <- enum(spec["type"], @types, "#{path}.type"),
+           {:ok, flag} <- optional(spec, "flag", &flag_name?/1, "a kebab-case flag", path),
+           {:ok, positional} <-
+             optional(
+               spec,
+               "positional",
+               &(is_integer(&1) and &1 > 0),
+               "a positive integer",
+               path
+             ),
+           {:ok, required} <- optional(spec, "required", &is_boolean/1, "a boolean", path),
+           {:ok, handler} <-
+             optional(spec, "handler", &handler_name?/1, "an underscored name", path),
+           true <-
+             is_boolean(substrate_only) || {:error, "#{path}.substrateOnly: expected a boolean"},
+           true <-
+             not (flag != nil and positional != nil) ||
+               {:error, "#{path}: flag and positional are exclusive"},
+           true <-
+             not (substrate_only and (cli_spelling? or required == true)) ||
+               {:error,
+                "#{path}: a substrate-only parameter has no CLI spelling and is never required"},
+           true <-
+             not (surface == :server_only and cli_spelling?) ||
+               {:error, "#{path}: a server-only command has no CLI spelling"} do
+        router_key = router_key(wire)
+
+        {:ok,
+         %{
+           wire: wire,
+           type: type,
+           flag: cli_flag(flag, positional, substrate_only, surface, router_key),
+           positional: positional,
+           required: required == true,
+           handler: String.to_atom(handler || router_key),
+           substrate_only: substrate_only,
+           router_key: router_key
+         }}
+      end
+    end
+
+    defp param(_wire, _spec, _surface, path), do: {:error, "#{path}: expected an object"}
+
+    # A CLI command spells each caller parameter as a flag unless it is positional;
+    # the default flag is the kebab-case wire name.
+    defp cli_flag(nil, nil, false, :cli, router_key), do: String.replace(router_key, "_", "-")
+    defp cli_flag(flag, _positional, _substrate_only, _surface, _router_key), do: flag
+
+    defp optional(spec, field, valid?, expected, path) do
+      case Map.fetch(spec, field) do
+        :error ->
+          {:ok, nil}
+
+        {:ok, value} ->
+          if valid?.(value),
+            do: {:ok, value},
+            else: {:error, "#{path}.#{field}: expected #{expected}"}
+      end
+    end
+
+    defp wire_name(wire, path) do
+      if wire =~ ~r/\A[a-z][a-z0-9]*(?:[A-Z][a-z0-9]*)*\z/,
+        do: :ok,
+        else: {:error, "#{path}: wire names are lowerCamelCase, no two capitals together"}
+    end
+
+    defp flag_name?(flag), do: is_binary(flag) and flag =~ ~r/\A[a-z][a-z0-9]*(-[a-z0-9]+)*\z/
+    defp handler_name?(name), do: is_binary(name) and name =~ ~r/\A[a-z][a-z0-9_]*\z/
+
+    defp distinct(params, field, path) do
+      values = params |> Map.values() |> Enum.map(& &1[field]) |> Enum.reject(&is_nil/1)
+
+      case values -- Enum.uniq(values) do
+        [] -> :ok
+        [repeated | _] -> {:error, "#{path} #{inspect(repeated)} is used twice"}
+      end
+    end
+
+    defp exactly_one(groups, params, verb) when is_list(groups) do
+      path = "#{verb}.exactlyOne"
+
+      Enum.reduce_while(groups, {:ok, []}, fn
+        group, {:ok, acc} when is_list(group) and length(group) >= 2 ->
+          cond do
+            Enum.uniq(group) != group ->
+              {:halt, {:error, "#{path}: repeated value"}}
+
+            Enum.any?(group, &(not Map.has_key?(params, &1))) ->
+              {:halt, {:error, "#{path}: names an undeclared parameter"}}
+
+            Enum.any?(group, &(params[&1].substrate_only or params[&1].required)) ->
+              {:halt, {:error, "#{path}: members must be optional caller parameters"}}
+
+            true ->
+              {:cont, {:ok, acc ++ [group]}}
+          end
+
+        _group, _acc ->
+          {:halt, {:error, "#{path}: expected lists of at least two parameter names"}}
+      end)
+    end
+
+    defp exactly_one(_groups, _params, verb),
+      do: {:error, "#{verb}.exactlyOne: expected a list of groups"}
+  end
+
+  @commands (case Parser.parse(File.read!(@path)) do
+               {:ok, commands} ->
+                 commands
+
+               {:error, reason} ->
+                 raise CompileError,
+                   description: "priv/wire_commands.json is invalid: #{reason}"
+             end)
+
+  @doc "Parse and validate a description document."
+  @spec parse(String.t()) :: {:ok, %{String.t() => command()}} | {:error, String.t()}
+  defdelegate parse(text), to: Parser
+
+  @doc "Every described command, by wire verb."
+  @spec commands() :: %{String.t() => command()}
+  def commands, do: @commands
+
+  @doc "The described command for a wire verb."
+  @spec fetch(String.t()) :: {:ok, command()} | :error
+  def fetch(verb), do: Map.fetch(@commands, verb)
+
+  @doc """
+  The router-facing name of a wire parameter: the underscored wire name, the key the
+  router's per-verb parameter list is indexed by.
+  """
+  @spec router_key(String.t()) :: String.t()
+  defdelegate router_key(wire), to: Parser
+end
