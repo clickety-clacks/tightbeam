@@ -188,6 +188,19 @@ defmodule Tightbeam.Schema.UpgradePlan do
     end
   end
 
+  defp stored_shape_step(snapshot, :neutral_turn_trigger_source = name, target) do
+    case snapshot.stored_shapes.neutral_turn_trigger_source do
+      {:legacy_rows, _source} = predecessor ->
+        step(name, {:stored_shape, name}, predecessor, :neutral_rows)
+
+      {:legacy, _source} = predecessor ->
+        step(name, {:stored_shape, name}, predecessor, target)
+
+      _ ->
+        nil
+    end
+  end
+
   defp stored_shape_step(snapshot, name, target) do
     predecessor = Map.fetch!(snapshot.stored_shapes, name)
 

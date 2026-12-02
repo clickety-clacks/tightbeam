@@ -2784,7 +2784,13 @@ defmodule Tightbeam.Schema do
       assignment_parent: column_shape(table_columns.("assignments"), ["parentAssignmentId"]),
       turn_chat_provenance:
         column_shape(table_columns.("turns"), ~w(triggerSource batchMemberCount isBatchCarrier)),
-      neutral_turn_trigger_source: table_shape.("turns", &turn_trigger_source_schema!/1),
+      neutral_turn_trigger_source:
+        table_shape.("turns", fn ddl ->
+          case turn_trigger_source_schema!(ddl) do
+            :unconstrained -> unconstrained_turn_trigger_source!(txn)
+            shape -> shape
+          end
+        end),
       notice_batch_chat_message_format:
         column_shape(table_columns.("notice_batches"), ["chatMessageFormat"]),
       wake_retry_source_scope:
@@ -3689,8 +3695,7 @@ defmodule Tightbeam.Schema do
     end
   end
 
-  @doc false
-  def turn_trigger_source_schema!(table_sql) do
+  defp turn_trigger_source_schema!(table_sql) do
     case Regex.run(@trigger_source_constraint_regex, table_sql, capture: :all_but_first) do
       [encoded_values] ->
         values = parse_trigger_source_values!(encoded_values)
@@ -3761,6 +3766,22 @@ defmodule Tightbeam.Schema do
   end
 
   defp migrate_unconstrained_trigger_source!(txn) do
+    case unconstrained_turn_trigger_source!(txn) do
+      :neutral_rows ->
+        :ok
+
+      {:legacy_rows, legacy_source} ->
+        Txn.q(
+          txn,
+          "UPDATE turns SET triggerSource='human' WHERE triggerSource=?1 AND origin LIKE 'user:%'",
+          [legacy_source]
+        )
+
+        :ok
+    end
+  end
+
+  defp unconstrained_turn_trigger_source!(txn) do
     unrecognized =
       Txn.q(
         txn,
@@ -3775,18 +3796,11 @@ defmodule Tightbeam.Schema do
 
     case unrecognized do
       [] ->
-        :ok
+        :neutral_rows
 
       [legacy_source] ->
         ensure_legacy_trigger_source_is_human!(txn, legacy_source)
-
-        Txn.q(
-          txn,
-          "UPDATE turns SET triggerSource='human' WHERE triggerSource=?1 AND origin LIKE 'user:%'",
-          [legacy_source]
-        )
-
-        :ok
+        {:legacy_rows, legacy_source}
 
       _ ->
         raise ShapeError, message: "neutral_turn_trigger_source_unrecognized_rows"
@@ -4629,8 +4643,7 @@ defmodule Tightbeam.Schema do
   """
   @wake_retry_root_index_ddl "CREATE INDEX wake_retry_root ON wake_retry_attempts (rootWakeId, attempt)"
 
-  @doc false
-  def wake_retry_source_scope_shape(ddl) do
+  defp wake_retry_source_scope_shape(ddl) do
     actual =
       ddl
       |> String.replace(~s("wake_retry_attempts"), "wake_retry_attempts")

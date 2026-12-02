@@ -68,6 +68,77 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
   end
 
   @tag :tmp_dir
+  test "a pending hot-query index marker matches the index changes that run", %{tmp_dir: tmp} do
+    fixture = Path.join(__DIR__, "fixtures/releases/0.1.17+5741.sql")
+    db = restore_fixture(tmp, fixture)
+
+    assert :ok =
+             DB.execute(db, """
+             DROP INDEX assignments_reviews_assignment;
+             DROP INDEX assignment_revocation_generation_reopened;
+             CREATE UNIQUE INDEX assignment_revocation_generation_reopened
+               ON assignment_revocation_generations(assignmentId, reopeningId)
+               WHERE reopeningId IS NOT NULL;
+             DELETE FROM hot_query_indexes_migration;
+             """)
+
+    assert {:ok, planned} = db |> UpgradePlan.snapshot() |> UpgradePlan.plan()
+    assert {:ok, actual} = observed_upgrade(db)
+    assert Enum.map(planned, &Map.delete(&1, :name)) == actual
+    assert Enum.any?(actual, &(&1.selected_by == {:marker, "hot_query_indexes_migration"}))
+
+    assert {:ok, [[0]]} = DB.query(db, "SELECT id FROM hot_query_indexes_migration")
+
+    assert {:ok, [["assignments_reviews_assignment", 0]]} =
+             DB.query(
+               db,
+               "SELECT name, partial FROM pragma_index_list('assignments') WHERE name='assignments_reviews_assignment'"
+             )
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               db,
+               "SELECT partial FROM pragma_index_list('assignment_revocation_generations') WHERE name='assignment_revocation_generation_reopened'"
+             )
+
+    assert {:ok, []} = db |> UpgradePlan.snapshot() |> UpgradePlan.plan()
+    assert {:ok, []} = observed_upgrade(db)
+  end
+
+  for {source, normalization?} <- [{"human", false}, {"legacy-input", true}] do
+    @tag :tmp_dir
+    test "unconstrained turns with #{source} converge after upgrade", %{tmp_dir: tmp} do
+      fixture = Path.join(__DIR__, "fixtures/releases/0.1.17+5741.sql")
+      db = restore_fixture(tmp, fixture, &remove_turn_trigger_source_check/1)
+
+      assert {:ok, _} =
+               DB.query(
+                 db,
+                 """
+                 INSERT INTO turns (sessionKey, messageId, origin, prompt, createdAt, triggerSource)
+                 VALUES ('fixture-session', 'fixture-message', 'user:fixture', 'fixture prompt', 1, ?1)
+                 """,
+                 [unquote(source)]
+               )
+
+      assert {:ok, planned} = db |> UpgradePlan.snapshot() |> UpgradePlan.plan()
+      assert {:ok, actual} = observed_upgrade(db)
+      assert Enum.map(planned, &Map.delete(&1, :name)) == actual
+
+      assert Enum.any?(actual, &(&1.selected_by == {:stored_shape, :neutral_turn_trigger_source})) ==
+               unquote(normalization?)
+
+      assert {:ok, [["human"]]} =
+               DB.query(db, "SELECT triggerSource FROM turns WHERE messageId='fixture-message'")
+
+      after_upgrade = UpgradePlan.snapshot(db)
+      assert after_upgrade.stored_shapes.neutral_turn_trigger_source == :neutral_rows
+      assert {:ok, []} = UpgradePlan.plan(after_upgrade)
+      assert {:ok, []} = observed_upgrade(db)
+    end
+  end
+
+  @tag :tmp_dir
   test "a rolled-back route identifier rebuild is still pending", %{tmp_dir: tmp} do
     fixture = Path.join(__DIR__, "fixtures/releases/0.1.17+5741.sql")
     db = restore_fixture(tmp, fixture)
@@ -97,13 +168,15 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
     assert {:ok, []} = db |> UpgradePlan.snapshot() |> UpgradePlan.plan()
   end
 
-  defp restore_fixture(tmp, fixture) do
+  defp restore_fixture(tmp, fixture, prepare_db \\ fn _path -> :ok end) do
     %{base: base, payload: payload} =
       GuardRuntimeFixture.prepare!(tmp, "release_upgrade_boot.exs")
 
     File.mkdir_p!(base)
     path = Path.join(base, "state.db")
     assert {"", 0} = System.cmd("sqlite3", ["-batch", "-bail", path, ".read \"#{fixture}\""])
+
+    prepare_db.(path)
 
     assert {stamp, 0} =
              System.cmd("sqlite3", ["-batch", "-bail", path, "SELECT shape FROM schema_stamp"])
@@ -122,6 +195,35 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
     start_supervised!(
       {DB, path: path, name: nil, payload_root: payload, guard_inputs: [transition: transition]}
     )
+  end
+
+  defp remove_turn_trigger_source_check(path) do
+    assert {ddl, 0} =
+             System.cmd("sqlite3", [
+               "-batch",
+               "-bail",
+               path,
+               "SELECT sql FROM sqlite_schema WHERE name='turns'"
+             ])
+
+    without_check =
+      Regex.replace(~r/triggerSource TEXT CHECK \(.*?\n  \),/s, ddl, "triggerSource TEXT,")
+
+    refute without_check == ddl
+    escaped = String.replace(without_check, "'", "''")
+
+    assert {:ok, conn} = Exqlite.Sqlite3.open(path)
+
+    try do
+      assert :ok =
+               Exqlite.Sqlite3.execute(conn, """
+               PRAGMA writable_schema=ON;
+               UPDATE sqlite_schema SET sql='#{escaped}' WHERE name='turns';
+               PRAGMA writable_schema=RESET;
+               """)
+    after
+      assert :ok = Exqlite.Sqlite3.close(conn)
+    end
   end
 
   defp observed_upgrade(db) do
@@ -212,6 +314,48 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
   defp observe_query(drop, [], stamp, steps)
        when drop in ["DROP TABLE sessions", "DROP TABLE subagent_markers"],
        do: {stamp, steps}
+
+  defp observe_query(
+         "UPDATE turns SET triggerSource='human' WHERE triggerSource=?1" <> _,
+         [source],
+         stamp,
+         steps
+       ) do
+    step = %{
+      selected_by: {:stored_shape, :neutral_turn_trigger_source},
+      predecessor: {:legacy_rows, source},
+      target: :neutral_rows
+    }
+
+    {stamp, [step | steps]}
+  end
+
+  defp observe_query("CREATE INDEX assignments_reviews_assignment " <> _, [], stamp, steps),
+    do: {stamp, [:create_reviews_index | steps]}
+
+  defp observe_query("DROP INDEX assignment_revocation_generation_reopened", [], stamp, steps),
+    do: {stamp, [:drop_reopening_index | steps]}
+
+  defp observe_query(
+         "CREATE UNIQUE INDEX assignment_revocation_generation_reopened " <> _,
+         [],
+         stamp,
+         steps
+       ),
+       do: {stamp, [:create_reopening_index | steps]}
+
+  defp observe_query("INSERT INTO hot_query_indexes_migration" <> _, [_applied_at], stamp, steps) do
+    assert [:create_reopening_index, :drop_reopening_index, :create_reviews_index | earlier] =
+             steps
+
+    step = %{
+      selected_by: {:marker, "hot_query_indexes_migration"},
+      predecessor: :missing,
+      target: :present
+    }
+
+    {stamp, [step | earlier]}
+  end
 
   defp observe_query(sql, _params, stamp, steps) do
     # Fail the comparison if a new destructive change is introduced without a
