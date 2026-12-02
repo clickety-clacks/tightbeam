@@ -268,6 +268,68 @@ defmodule Tightbeam.WorkspaceCleanupTest do
     end
   end
 
+  test "pinned bytes survive retirement and removal of the archived file", ctx do
+    root = Path.join(ctx.base, "artifact-blobs")
+
+    store =
+      start_supervised!(
+        {Tightbeam.ArtifactBlobStore, root: root, floor_bytes: 0, floor_percent: 0}
+      )
+
+    config = Map.merge(ctx.config, %{artifact_blob_store: store, artifact_blob_root: root})
+    handlers = Gateway.handlers(config)
+    key = ctx.session.session_key
+    relative = "result.bin"
+    original = Path.join(ctx.workspace, relative)
+    bytes = <<0, 255, 128, 10>>
+    digest = Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)
+    File.write!(original, bytes)
+
+    assert %{artifact_id: id, custody: "pinned", content_sha256: ^digest} =
+             handlers["artifact-record"].(%{
+               principal: {:session, key},
+               session_key: key,
+               params: %{
+                 kind: "data",
+                 title: "Pinned retirement result",
+                 origin_path: relative,
+                 work_item_id: "cleanup-work"
+               }
+             })
+
+    assert %{retired_session_keys: [^key]} = retire_call(ctx, key, %{})
+    assert %{status: "completed"} = WorkspaceCleanup.process_session(config, ctx.db, key)
+
+    assert %{cleanup: "completed", archive_path: destination} =
+             WorkspaceCleanup.status(ctx.db, key)
+
+    home = Path.join(destination, relative)
+
+    assert %{state: "archived", custody: "pinned", home: ^home, content_sha256: ^digest} =
+             Artifacts.get(ctx.db, id)
+
+    assert File.read!(home) == bytes
+    File.rm!(home)
+    refute File.exists?(original)
+
+    assert %{
+             artifact_id: ^id,
+             custody: "pinned",
+             source: "pinned_copy",
+             verification_status: "match",
+             content_sha256: ^digest,
+             content_size: 4,
+             content_base64: encoded
+           } =
+             handlers["artifact-content-fetch"].(%{
+               principal: {:session, key},
+               rest_principal: %{kind: "session", id: key, is_admin: false},
+               params: %{artifact_id: id}
+             })
+
+    assert Base.decode64!(encoded) == bytes
+  end
+
   test "configured archive crosses filesystems and resumes after the move before repointing",
        ctx do
     archive_parent = if File.dir?("/dev/shm"), do: "/dev/shm", else: ctx.base
