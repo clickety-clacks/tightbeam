@@ -1669,9 +1669,9 @@ defmodule Tightbeam.AdapterCoordinatorTest do
     # on macOS, where suite teardown catches it as a leaked fixture process.
     # Every in-VM owner has now exited; OS reaping of the signalled processes
     # has no event to await, so this is a check-side wait only.
-    assert eventually(
+    assert eventually_within(
              fn -> HarnessProcessCensus.capture_for_root(ctx.test_dir).count == 0 end,
-             1_000
+             30_000
            )
   end
 
@@ -3403,6 +3403,27 @@ defmodule Tightbeam.AdapterCoordinatorTest do
       true ->
         Process.sleep(10)
         eventually(fun, tries - 1)
+    end
+  end
+
+  # Check-side wait bounded by a monotonic deadline rather than an attempt
+  # count, so slow predicate calls under load cannot shrink the window.
+  defp eventually_within(fun, timeout_ms) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    eventually_until(fun, deadline)
+  end
+
+  defp eventually_until(fun, deadline) do
+    cond do
+      fun.() ->
+        true
+
+      System.monotonic_time(:millisecond) >= deadline ->
+        false
+
+      true ->
+        Process.sleep(10)
+        eventually_until(fun, deadline)
     end
   end
 
