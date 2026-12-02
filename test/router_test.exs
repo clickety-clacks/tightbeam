@@ -4280,6 +4280,7 @@ defmodule Tightbeam.Wire.RouterTest do
        ctx do
     writer = create_session(ctx.db, "fetch-writer", "flynn")
     stranger = create_session(ctx.db, "fetch-stranger", "mike")
+    workspace_owner = create_session(ctx.db, "fetch-workspace-owner", writer.owner_user_id)
     Roles.create!(ctx.db, "fetch-writer-role", "flynn", writer.session_key)
     Roles.create!(ctx.db, "fetch-stranger-role", "mike", stranger.session_key)
 
@@ -4289,7 +4290,17 @@ defmodule Tightbeam.Wire.RouterTest do
         "INSERT INTO work_items(id,title,ownerUserId,createdByUser,createdAt) VALUES('wi_fetch','Fetch','flynn','flynn',1)"
       )
 
-    workspace = Path.join(ctx.base_dir, "fetch-workspace")
+    start_supervised!({Task.Supervisor, name: Tightbeam.TurnTaskSupervisor})
+
+    config = %{
+      db: ctx.db,
+      base_dir: ctx.base_dir,
+      workspace_archive_reserve_bytes: 0,
+      workspace_archive_reserve_percent: 0,
+      workspace_cleanup_runner: &Tightbeam.WorkspaceCleanup.system_runner/3
+    }
+
+    workspace = Tightbeam.Placement.workdir_path(config, workspace_owner)
     File.mkdir_p!(workspace)
     bytes = <<0, 255, 128, 10>>
     File.write!(Path.join(workspace, "bytes.dat"), bytes)
@@ -4301,19 +4312,25 @@ defmodule Tightbeam.Wire.RouterTest do
         params: %{
           kind: "data",
           title: "Bytes",
-          origin_path: "bytes.dat",
+          origin_path: Path.join(workspace, "bytes.dat"),
+          content_base64: Base.encode64(bytes),
           work_item_id: "wi_fetch"
         }
       })
 
-    assert :ok =
-             Tightbeam.Artifacts.archive_session(
+    assert {:ok, _} =
+             DB.query(ctx.db, "UPDATE sessions SET state='retired' WHERE sessionKey=?1", [
+               workspace_owner.session_key
+             ])
+
+    assert %{status: "completed"} =
+             Tightbeam.WorkspaceCleanup.process_session(
+               config,
                ctx.db,
-               writer.session_key,
-               workspace,
-               Path.join(ctx.base_dir, "fetch-archive")
+               workspace_owner.session_key
              )
 
+    refute File.exists?(workspace)
     archived = Tightbeam.Artifacts.get(ctx.db, artifact.artifact_id)
     body = %{verb: "artifact-content-fetch", params: %{artifactId: artifact.artifact_id}}
     changed = "changed after it was recorded"

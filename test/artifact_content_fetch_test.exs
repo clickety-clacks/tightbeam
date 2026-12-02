@@ -37,15 +37,7 @@ defmodule Tightbeam.ArtifactContentFetchTest do
   test "uncaptured external and missing IDs return no content without following origins", ctx do
     artifact = record(ctx.db, "unreachable-fixture-host:/not/a/local/content/source")
 
-    assert :ok =
-             Artifacts.archive_session(
-               ctx.db,
-               "content-fixture",
-               nil,
-               Path.join(ctx.root, "unused")
-             )
-
-    assert Artifacts.get(ctx.db, artifact.artifact_id).state == "released"
+    assert Artifacts.get(ctx.db, artifact.artifact_id).state == "in-workspace"
     assert ArtifactContent.fetch(ctx.db, artifact.artifact_id) == nil
     assert ArtifactContent.fetch(ctx.db, "art_missing") == nil
     handler = Tightbeam.Gateway.handlers(%{db: ctx.db})["artifact-content-fetch"]
