@@ -36,7 +36,7 @@ FORBIDDEN = {
 
 WORD = re.compile(r"[a-z0-9]+", re.IGNORECASE)
 IPV4 = re.compile(r"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9.])")
-SCAN_ROOTS = ("priv", "lib", "cli/src", "scripts", "packaging", "test", "docs", "config")
+SCAN_ROOTS = ("priv", "lib", "cli/src", "scripts", "packaging", "test", "docs", "config", ".github")
 # Store the network definitions as octets so they are distinct from address
 # literals this script checks in source text, including its own.
 PRIVATE_NETWORKS = tuple(
