@@ -4079,14 +4079,14 @@ defmodule Tightbeam.Gateway do
     model = config.default_model
 
     %{
-      # Invariant: only omitted archetypes consult the org default; an explicit
-      # spawn archetype is never replaced by organization policy.
-      archetype: Org.get_setting(db, "default-archetype") || "default",
+      archetype: default_spawn_archetype(db),
       harness: harness,
       provider: fn -> default_seed_provider(module, model) end,
       model: model
     }
   end
+
+  defp default_spawn_archetype(db), do: Org.get_setting(db, "default-archetype") || "default"
 
   defp install_cli_bin(base_dir) do
     bin_dir = Path.join(base_dir, "bin")
@@ -9589,8 +9589,7 @@ defmodule Tightbeam.Gateway do
 
   defp create_spawn(config, db, call, caller) do
     p = call.params
-    defaults = defaults(config, db)
-    archetype_name = p[:archetype] || defaults.archetype
+    archetype_name = p[:archetype] || default_spawn_archetype(db)
 
     # Identity must exist; placement is constitutional set membership
     # (spec §Placement) — Placement denies, we relay, nobody judges.
@@ -9627,7 +9626,6 @@ defmodule Tightbeam.Gateway do
 
   defp create_available_spawn(config, db, call, caller, archetype) do
     p = call.params
-    defaults = defaults(config, db)
 
     override_result =
       if Map.has_key?(p, :overrides) do
@@ -9638,18 +9636,38 @@ defmodule Tightbeam.Gateway do
 
     case override_result do
       {:ok, overrides} ->
-        harness = p[:harness] || archetype.defaults[:harness] || defaults.harness
+        first_entry =
+          if spawn_preference_ring?(archetype, p) do
+            archetype |> Map.get(:model_preference_entries, []) |> List.first()
+          end
+
+        preferred_harness = first_entry && first_entry.harness
+
+        harness =
+          p[:harness] || preferred_harness || archetype.defaults[:harness] ||
+            config.default_harness
 
         case enabled_spawn_harness(harness) do
+          {:error, denial} when not is_nil(preferred_harness) ->
+            classified_spawn_denial(denial, "config_denied", "placement_denied")
+
           {:error, denial} ->
             denial
 
           {:ok, module} ->
-            default_model = archetype.defaults[:model] || defaults.model
+            default_model = archetype.defaults[:model] || config.default_model
 
             with {:ok, placement} <-
                    resolve_spawn_host(config, db, archetype, p, module, default_model) do
-              create_spawn(config, db, call, caller, archetype, placement, overrides)
+              create_spawn(
+                config,
+                db,
+                call,
+                caller,
+                archetype,
+                Map.put(placement, :module, module),
+                overrides
+              )
             else
               {:error, denial} ->
                 classified_spawn_denial(denial, "config_denied", "placement_denied")
@@ -9679,7 +9697,7 @@ defmodule Tightbeam.Gateway do
     with {:ok, resolved} <-
            Placement.resolve(archetype, host, Placement.hosts(config.base_dir, db)) do
       if spawn_preference_ring?(archetype, p) do
-        resolve_spawn_preference_for_host(config, db, archetype, resolved)
+        resolve_spawn_preference_for_host(config, db, archetype, resolved, module)
       else
         {:ok, %{host: resolved}}
       end
@@ -9697,7 +9715,7 @@ defmodule Tightbeam.Gateway do
     with {:ok, resolved} <-
            Placement.resolve(archetype, nil, Placement.hosts(config.base_dir, db)) do
       if spawn_preference_ring?(archetype, p) do
-        resolve_spawn_preference_for_host(config, db, archetype, resolved)
+        resolve_spawn_preference_for_host(config, db, archetype, resolved, module)
       else
         {:ok, %{host: resolved}}
       end
@@ -9711,7 +9729,7 @@ defmodule Tightbeam.Gateway do
     case archetype.where do
       [host] when is_map_key(hosts, host) ->
         if spawn_preference_ring?(archetype, p) do
-          resolve_spawn_preference_for_host(config, db, archetype, host)
+          resolve_spawn_preference_for_host(config, db, archetype, host, module)
         else
           {:ok, %{host: host}}
         end
@@ -9744,13 +9762,13 @@ defmodule Tightbeam.Gateway do
       Enum.reduce_while(archetype.where, %{failures: [], incidents: []}, fn host, acc ->
         candidate =
           if spawn_preference_ring?(archetype, p) do
-            resolve_spawn_preference_for_host(config, db, archetype, host)
+            resolve_spawn_preference_for_host(config, db, archetype, host, module)
           else
             with {:ok, ^host} <- Placement.resolve(archetype, host, hosts),
                  nil <- TerminalCredentialFailure.get_open(db, host, harness),
                  model = spawn_model_selection(host, harness, p, default_model),
                  :ok <- validate_credential(config, harness, host, model),
-                 {:ok, routed} <- route_spawn_candidate(host, harness, model),
+                 {:ok, routed} <- route_spawn_candidate(module, model),
                  :ok <-
                    Spinup.ensure_ready(
                      config,
@@ -9823,22 +9841,11 @@ defmodule Tightbeam.Gateway do
       archetype.model_preferences != []
   end
 
-  defp resolve_spawn_preference_for_host(config, db, archetype, host) do
-    [model | _] = archetype.model_preferences
-    resolve_spawn_preference_candidate(config, db, archetype, host, model)
-  end
+  defp resolve_spawn_preference_for_host(config, db, archetype, host, module) do
+    [%Model{} = model | _] = archetype.model_preferences
+    harness = module.wire_name()
 
-  defp resolve_spawn_preference_candidate(config, db, archetype, host, %Model{} = model) do
-    first_entry = archetype |> Map.get(:model_preference_entries, []) |> List.first()
-
-    named_harness =
-      (first_entry && first_entry.harness) || archetype.defaults[:harness] ||
-        defaults(config, db).harness
-
-    with {:ok, module} <- enabled_spawn_harness(named_harness),
-         harness = module.wire_name(),
-         {:ok, routed} <- route_requested_model(host, harness, model),
-         nil <- TerminalCredentialFailure.get_open(db, host, harness),
+    with nil <- TerminalCredentialFailure.get_open(db, host, harness),
          :ok <- validate_credential(config, harness, host, model),
          :ok <-
            Spinup.ensure_ready(
@@ -9847,14 +9854,7 @@ defmodule Tightbeam.Gateway do
              host,
              spinup_opts(config, db, harness, host, model)
            ) do
-      {:ok,
-       %{
-         host: host,
-         harness: harness,
-         provider: routed.provider,
-         model: model,
-         routed: routed
-       }}
+      {:ok, %{host: host, model: model, routed: requested_model_route(module)}}
     else
       %{} = open_incident ->
         {:error,
@@ -9869,28 +9869,28 @@ defmodule Tightbeam.Gateway do
     end
   end
 
-  defp route_spawn_candidate(host, harness, %Model{} = model),
-    do: route_requested_model(host, harness, model)
+  defp route_spawn_candidate(module, %Model{}), do: {:ok, requested_model_route(module)}
 
-  defp route_spawn_candidate(_host, _harness, _model),
+  defp route_spawn_candidate(_module, _model),
     do: {:error, %{code: "model_unavailable", message: "model must be specified"}}
 
-  defp create_spawn(config, db, call, caller, archetype, placement, overrides) do
+  defp create_spawn(
+         config,
+         db,
+         call,
+         caller,
+         archetype,
+         %{host: host, module: module} = placement,
+         overrides
+       ) do
     p = call.params
     max_live_sessions = Map.get(config, :max_live_sessions_per_user)
-    host = placement.host
-    defaults = defaults(config, db)
-
-    harness =
-      placement[:harness] || p[:harness] || archetype.defaults[:harness] || defaults.harness
-
-    module = if is_atom(harness), do: Harness.module!(harness), else: Harness.parse!(harness)
     harness_string = module.wire_name()
     harness_atom = module.id()
     sessions = Org.list_for_user(db, caller.owner_user_id, false)
 
     # A named model carries only the effort the caller explicitly supplied.
-    default_model = archetype.defaults[:model] || defaults.model
+    default_model = archetype.defaults[:model] || config.default_model
 
     identity_name = Placement.identity_name(config, archetype, overrides, harness_atom)
 
@@ -12187,8 +12187,11 @@ defmodule Tightbeam.Gateway do
   # The selected harness owns model and effort acceptance. Its provider is
   # known from the harness module; discovery data never gates a named request.
   defp route_requested_model(_host, harness, %Model{}) do
-    module = Harness.parse!(harness)
-    {:ok, %{harness: harness, provider: Atom.to_string(module.credential_provider())}}
+    {:ok, requested_model_route(Harness.parse!(harness))}
+  end
+
+  defp requested_model_route(module) do
+    %{harness: module.wire_name(), provider: Atom.to_string(module.credential_provider())}
   end
 
   # Keep the existing result shape for placement callers without consulting

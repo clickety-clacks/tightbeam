@@ -5801,6 +5801,63 @@ defmodule Tightbeam.GatewayTest do
     assert Idempotency.get(ctx.db, "flynn", "spawn", "disabled-first-preference") == nil
   end
 
+  test "spawn uses an enabled first preference despite a disabled cached default", ctx do
+    ensure_global_registry()
+    previous = Application.get_env(:tightbeam, :enabled_dormant_harnesses)
+
+    on_exit(fn ->
+      if previous,
+        do: Application.put_env(:tightbeam, :enabled_dormant_harnesses, previous),
+        else: Application.delete_env(:tightbeam, :enabled_dormant_harnesses)
+    end)
+
+    Application.put_env(:tightbeam, :enabled_dormant_harnesses, [:cursor])
+    base_dir = placement_test_base("spawn-disabled-cached-default", ["testhost-b"])
+    manifest = Path.join([base_dir, "identity", "archetypes", "default.toml"])
+
+    File.write!(
+      manifest,
+      File.read!(manifest) <>
+        """
+
+        [defaults]
+        harness = "cursor"
+        model = "auto"
+
+        [[model_preferences]]
+        harness = "claude"
+        model = "claude-fable-5"
+        """
+    )
+
+    Archetypes.load!(base_dir)
+
+    register_hosts(ctx.db, %{
+      "testhost-b" => %{ssh: "testhost-b", base_dir: "/srv/testhost-b", cli_bin: nil}
+    })
+
+    Application.put_env(:tightbeam, :enabled_dormant_harnesses, [])
+    config = gateway_config(base_dir, ctx.db, 0) |> Map.put(:sh, &successful_readiness_probe/1)
+    spawn = Gateway.handlers(config)["spawn"]
+
+    assert %{session_key: key} =
+             spawn.(%{
+               origin: "user:flynn",
+               session_key: nil,
+               params: %{
+                 display_name: "Enabled first preference",
+                 idempotency_key: "enabled-first-preference"
+               }
+             })
+
+    assert %{
+             harness: "claude",
+             provider: "anthropic",
+             model: %Model{family: "claude-fable-5"},
+             host: "testhost-b"
+           } = Org.get(ctx.db, key)
+  end
+
   test "spawn allows other fence scopes and running launches, and replays success after a fence",
        ctx do
     base_dir = role_test_base("spawn-fence-scopes")
