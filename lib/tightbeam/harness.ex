@@ -407,6 +407,23 @@ defmodule Tightbeam.Harness do
     end)
   end
 
+  @doc "Serialize the CLI registry for both the live route and the boot cache."
+  def cli_registry do
+    all()
+    |> Enum.map(fn module ->
+      projection = module.wire_projection() |> JSON.decode!()
+
+      case Enum.find(@registry_rows, &(&1["id"] == Atom.to_string(module.id()))) do
+        %{"providers" => providers} ->
+          Map.put(projection, "providers", Enum.map(providers, &Map.delete(&1, "setup")))
+
+        _ ->
+          projection
+      end
+    end)
+    |> JSON.encode!()
+  end
+
   @doc "Parse a wire harness name, raising instead of selecting another harness."
   @spec parse!(binary()) :: module()
   def parse!(wire_name) when is_binary(wire_name) do

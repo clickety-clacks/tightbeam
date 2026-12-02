@@ -325,14 +325,9 @@ defmodule Tightbeam.Wire.Router do
 
   get "/harnesses" do
     with {:ok, _auth} <- cli_auth(conn) do
-      bytes =
-        "[" <>
-          Enum.map_join(Tightbeam.Harness.all(), ",", & &1.wire_projection()) <>
-          "]"
-
       conn
       |> Plug.Conn.put_resp_content_type("application/json")
-      |> Plug.Conn.send_resp(200, bytes)
+      |> Plug.Conn.send_resp(200, Tightbeam.Harness.cli_registry())
     else
       {:error, status, code, message} ->
         error(conn, status, code, message)
