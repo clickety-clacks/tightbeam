@@ -11734,6 +11734,72 @@ defmodule Tightbeam.GatewayTest do
     refute_received {:unexpected_command, _}
   end
 
+  test "an Antigravity host move never contacts a satellite under either registry flag", ctx do
+    previous = Application.fetch_env(:tightbeam, :registry_routes)
+    base_dir = move_test_base(ctx.db, "antigravity-local-only")
+
+    on_exit(fn ->
+      File.rm_rf!(base_dir)
+
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, :registry_routes, value)
+        :error -> Application.delete_env(:tightbeam, :registry_routes)
+      end
+    end)
+
+    assert {:ok, []} =
+             DB.query(
+               ctx.db,
+               "UPDATE sessions SET harness='antigravity',provider='antigravity' WHERE sessionKey='k1'"
+             )
+
+    source = test_workdir(base_dir, "k1")
+    File.mkdir_p!(source)
+    File.write!(Path.join(source, "memory.md"), "keep")
+    sh = fn command -> flunk("remote Antigravity move invoked #{inspect(command)}") end
+    tune = Gateway.handlers(gateway_config(base_dir, ctx.db, 0) |> Map.put(:sh, sh))["tune"]
+
+    for routes? <- [false, true] do
+      Application.put_env(:tightbeam, :registry_routes, routes?)
+
+      assert %{code: "antigravity_local_only"} =
+               tune.(%{
+                 origin: "user:flynn",
+                 session_key: "k1",
+                 params: %{setting: "set_host", host: "worker"}
+               })
+
+      assert Org.get(ctx.db, "k1").host == "testhost"
+      assert File.read!(Path.join(source, "memory.md")) == "keep"
+    end
+  end
+
+  test "parked Antigravity still notifies a sender while keeping the original prompt", ctx do
+    assert {:ok, []} =
+             DB.query(
+               ctx.db,
+               "UPDATE sessions SET harness='antigravity',provider='antigravity' WHERE sessionKey='k1'"
+             )
+
+    assert {:ok, :no_launch} =
+             HarnessProcess.begin_park(ctx.db, {:antigravity, "shared", "testhost"})
+
+    assert :appended =
+             Gateway.deliver_prompt("k1", "session:k1", "keep this prompt",
+               db: ctx.db,
+               conn_registry: ctx.registry
+             )
+
+    assert {:ok, [[prompt]]} =
+             DB.query(
+               ctx.db,
+               "SELECT prompt FROM wakes WHERE wakeId LIKE 'w_unresponsive_%' AND sessionKey='k1'"
+             )
+
+    assert prompt =~ "the recipient's harness is parked"
+    assert prompt =~ "The original message remains queued."
+  end
+
   test "set_host readiness denial leaves Org unchanged", ctx do
     base_dir = move_test_base(ctx.db, "readiness-denial")
 

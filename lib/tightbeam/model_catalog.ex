@@ -1018,7 +1018,7 @@ defmodule Tightbeam.ModelCatalog do
   end
 
   defp catalog_credential_kind(Tightbeam.Harness.Antigravity, _target, _state, _host),
-    do: :subscription
+    do: Tightbeam.Harness.Antigravity.native_account_kind()
 
   defp catalog_credential_kind(module, _catalog_state, state, host) do
     credential_kind(state, module.credential_provider(), host)

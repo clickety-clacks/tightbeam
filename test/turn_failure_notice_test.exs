@@ -159,7 +159,17 @@ defmodule Tightbeam.TurnFailureNoticeTest do
              DB.query(ctx.db, "SELECT 1 FROM messages WHERE clientMessageId=?1", [receipt_id])
   end
 
-  test "health redelivery retains owner attribution and uses a system trigger", ctx do
+  test "flag-off health redelivery retains owner attribution and the legacy trigger", ctx do
+    prior = Application.fetch_env(:tightbeam, :antigravity_interactive)
+    Application.put_env(:tightbeam, :antigravity_interactive, false)
+
+    on_exit(fn ->
+      case prior do
+        {:ok, value} -> Application.put_env(:tightbeam, :antigravity_interactive, value)
+        :error -> Application.delete_env(:tightbeam, :antigravity_interactive)
+      end
+    end)
+
     origin = "user:" <> ctx.reviewer.owner_user_id
 
     post = Tightbeam.Gateway.handlers(%{db: ctx.db})["post"]
@@ -194,7 +204,7 @@ defmodule Tightbeam.TurnFailureNoticeTest do
 
     assert {:ok, retried} = Ledger.claim_next(ctx.db, ctx.reviewer.session_key, "notice-test")
     assert retried.origin == origin
-    assert retried.trigger_source == "process"
+    assert retried.trigger_source == "human"
     refute retried.direct_device_post
     assert :background = Tightbeam.Harness.Antigravity.profile(retried)
   end

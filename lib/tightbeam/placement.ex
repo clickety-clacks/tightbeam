@@ -2119,6 +2119,9 @@ defmodule Tightbeam.Placement do
 
   defp cursor_locality_before_kind(_module, _target, _projected_home), do: {:ok, []}
 
+  defp credential_kind(_config, [:antigravity], _host, "antigravity"),
+    do: Tightbeam.Harness.Antigravity.native_account_kind()
+
   defp credential_kind(config, providers, host, harness) when is_list(providers) do
     result =
       Enum.reduce_while(providers, nil, fn provider, first_error ->

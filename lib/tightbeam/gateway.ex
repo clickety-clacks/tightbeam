@@ -3244,14 +3244,15 @@ defmodule Tightbeam.Gateway do
 
   defp unresponsive_reason_in_txn(txn, target) do
     case DB.Txn.q(txn, "SELECT harness,host FROM sessions WHERE sessionKey=?1", [target]) do
-      [["antigravity", _host]] ->
-        # Unregistered Antigravity has no adapter incident state. The turn
-        # admission boundary supplies the profile-specific refusal.
-        nil
-
       [[harness, host]] ->
-        parked? =
-          HarnessProcess.parked_in_txn?(txn, {Harness.parse!(harness).id(), "shared", host})
+        # A retained Antigravity session may still have a park fence while the
+        # adapter is disabled. Sender feedback reads that durable state.
+        module =
+          if harness == "antigravity",
+            do: Tightbeam.Harness.Antigravity,
+            else: Harness.parse!(harness)
+
+        parked? = HarnessProcess.parked_in_txn?(txn, {module.id(), "shared", host})
 
         # Incident membership is a snapshot of affected sessions, not a hold.
         # A rate-limit incident establishes the adapter park fence that stops turns.
@@ -10660,7 +10661,12 @@ defmodule Tightbeam.Gateway do
                 Map.put(denial, :ok, false)
 
               {:ok, host} ->
-                case host_move_ready(config, db, session, host) do
+                result =
+                  if session.harness == "antigravity" and host != Placement.local_host_name(),
+                    do: Tightbeam.Harness.Antigravity.local_only_refusal(),
+                    else: host_move_ready(config, db, session, host)
+
+                case result do
                   {:error, denial} ->
                     denial
 
@@ -12605,6 +12611,15 @@ defmodule Tightbeam.Gateway do
 
   defp validate_credential(config, harness, machine, model),
     do: check_credential(config, selected_credential_provider(harness, machine, model), machine)
+
+  defp check_credential(config, :antigravity, machine) do
+    with {:ok, target} <- Placement.account_target(config, machine) do
+      Tightbeam.Harness.Antigravity.native_ready(target)
+    else
+      {:error, :unknown_host} ->
+        {:error, Placement.unknown_host_denial(machine, "antigravity")}
+    end
+  end
 
   defp check_credential(config, provider, machine) do
     status = credential_status(config, provider, machine)

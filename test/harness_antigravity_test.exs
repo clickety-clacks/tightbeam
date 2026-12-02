@@ -11,6 +11,26 @@ defmodule Tightbeam.Harness.AntigravityTest do
   end
 
   @tag :tmp_dir
+  test "cold Antigravity placement bypasses generic credential-owner metadata", %{tmp_dir: root} do
+    db = start_supervised!({DB, path: ":memory:", name: nil})
+    assert :ok = Tightbeam.Placement.ensure_schema(db)
+
+    config = %{
+      base_dir: root,
+      db: db,
+      credential_kind: fn _provider -> flunk("native profile has no generic credential kind") end
+    }
+
+    key = {:antigravity, "shared", Tightbeam.Placement.local_host_name()}
+    assert [credential_kind: :subscription] = Tightbeam.Placement.adapter_context(config, key)
+
+    assert {:error, %{code: "antigravity_interactive_disabled"}} =
+             Tightbeam.Placement.adapter_opts(config, key)
+
+    refute File.exists?(Path.join(root, "homes"))
+  end
+
+  @tag :tmp_dir
   test "managed launch requires the exact durable local wrapper", %{tmp_dir: root} do
     db = start_supervised!({DB, path: ":memory:", name: nil})
     assert :ok = HarnessProcess.ensure_schema(db)

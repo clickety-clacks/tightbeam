@@ -70,18 +70,45 @@ defmodule Tightbeam.Harness.Antigravity do
 
   @impl true
   def probe_cli(target) do
-    if Support.local?(target) and configured?() do
-      binary = Application.get_env(:tightbeam, :antigravity_cli)
+    cond do
+      not Tightbeam.FeatureFlags.antigravity_interactive?() ->
+        launch_refusal(:antigravity_interactive_disabled)
 
-      with {:ok, %{platform: :darwin_arm64, version: version}} <- runtime(:cli, binary) do
-        {:ok, %{bin: binary, version: version}}
-      else
-        _ -> launch_refusal(:unverified_antigravity_runtime)
-      end
-    else
-      launch_refusal(:unsupported_antigravity_interactive_runtime)
+      not Support.local?(target) ->
+        launch_refusal(:antigravity_local_only)
+
+      configured?() ->
+        binary = Application.get_env(:tightbeam, :antigravity_cli)
+
+        case runtime(:cli, binary) do
+          {:ok, %{platform: :darwin_arm64, version: version}} ->
+            {:ok, %{bin: binary, version: version}}
+
+          _ ->
+            launch_refusal(:unverified_antigravity_runtime)
+        end
+
+      true ->
+        launch_refusal(:unsupported_antigravity_interactive_runtime)
     end
   end
+
+  @doc false
+  def native_ready(target) do
+    home = Application.get_env(:tightbeam, :antigravity_native_home)
+
+    with {:ok, _} <- probe_cli(target),
+         :ok <- configured_native_home(home),
+         :ok <- private_native_home(home) do
+      :ok
+    else
+      {:error, %{code: _}} = refusal -> refusal
+      _ -> launch_refusal(:unverified_antigravity_native_home)
+    end
+  end
+
+  @doc false
+  def native_account_kind, do: :subscription
 
   @impl true
   def owned_home_entries, do: []
@@ -90,7 +117,7 @@ defmodule Tightbeam.Harness.Antigravity do
   def reconcile_home(_target, home, _desired), do: %{home_path: home}
 
   @impl true
-  def credential_ready?(target, _home), do: Support.local?(target) and configured?()
+  def credential_ready?(target, _home), do: native_ready(target) == :ok
 
   @impl true
   def credential_live?(_target, _home, _opts), do: {:unknown, :native_antigravity_sign_in}
@@ -100,6 +127,77 @@ defmodule Tightbeam.Harness.Antigravity do
 
   @impl true
   def fetch_catalog(state), do: Tightbeam.Harness.Antigravity.Catalog.fetch(state)
+
+  @impl true
+  def conformance_vectors do
+    disabled =
+      {:error,
+       %{
+         code: "antigravity_interactive_disabled",
+         message: "Antigravity cannot launch on this placement."
+       }}
+
+    Support.conformance_vectors(__MODULE__, %{
+      native_disabled: true,
+      wire_name: wire_name(),
+      provider: credential_provider(),
+      adapter_bin: "agy",
+      adapter_package: "agy",
+      adapter_bundle: "fixture.js",
+      adapter_version: adapter_version(),
+      source: "unmanaged native fixture",
+      stock_adapter: true,
+      cli_name: "agy",
+      cli_version: adapter_version(),
+      skills_path: ".agents/skills",
+      rails: %{},
+      credential_file: "synthetic-only.json",
+      credential_live: :unsupported,
+      credential_live_unknown_reason: :native_antigravity_sign_in,
+      credential_live_divergence: "DIV-ANTIGRAVITY-NATIVE-SIGN-IN",
+      session_meta: %{},
+      auth_events: [
+        %{
+          case: "positive",
+          envelope: %{},
+          expected: :unknown,
+          divergence: "DIV-ANTIGRAVITY-NATIVE-AUTH-EVENT"
+        },
+        %{case: "negative", envelope: %{}, expected: :unknown}
+      ],
+      subagent_events: [
+        %{
+          case: "positive_start",
+          envelope: %{},
+          expected: :skip,
+          divergence: "DIV-ANTIGRAVITY-SUBAGENT-EVENTS"
+        },
+        %{
+          case: "positive_stop",
+          envelope: %{},
+          expected: :skip,
+          divergence: "DIV-ANTIGRAVITY-SUBAGENT-EVENTS"
+        },
+        %{case: "negative", envelope: %{}, expected: :skip}
+      ],
+      catalog_state: fn _case, base ->
+        %{base_dir: base, host_config: %{base_dir: base, ssh: nil}}
+      end,
+      catalog_expected: %{
+        "valid" => disabled,
+        "valid_api_key" => disabled,
+        "malformed" => disabled,
+        "unavailable" => disabled
+      },
+      wire_projection: %{
+        "id" => "antigravity",
+        "wire_name" => "antigravity",
+        "install_package" => "agy",
+        "cli_binary" => "agy",
+        "process_markers" => ["agy acp"]
+      }
+    })
+  end
 
   def identity_hook_source, do: @identity_hook
 
@@ -389,31 +487,54 @@ defmodule Tightbeam.Harness.Antigravity do
   defp configured_native_home(_home), do: {:error, :unverified_antigravity_native_home}
 
   @impl true
+  def preflight_launch(target, _home, opts) do
+    with :ok <- native_ready(target), do: {:ok, opts}
+  end
+
+  @impl true
   def prepare_launch(target, _home, _opts) do
     runtime_path = Application.get_env(:tightbeam, :antigravity_cli)
     native_home = Application.get_env(:tightbeam, :antigravity_native_home)
     cli_bin = target[:cli_bin]
 
-    if Support.local?(target) and supported_platform?() do
-      case interactive_cli_launch(runtime_path, native_home, cli_bin) do
-        {:ok, launch} ->
-          {:ok,
-           Keyword.put(launch, :antigravity_cli, %{
-             binary: runtime_path,
-             home: native_home,
-             cli_bin: cli_bin
-           })}
+    cond do
+      not Tightbeam.FeatureFlags.antigravity_interactive?() ->
+        launch_refusal(:antigravity_interactive_disabled)
 
-        {:error, reason} ->
-          launch_refusal(reason)
-      end
-    else
-      launch_refusal(:unsupported_antigravity_interactive_runtime)
+      not Support.local?(target) ->
+        launch_refusal(:antigravity_local_only)
+
+      supported_platform?() ->
+        case interactive_cli_launch(runtime_path, native_home, cli_bin) do
+          {:ok, launch} ->
+            {:ok,
+             Keyword.put(launch, :antigravity_cli, %{
+               binary: runtime_path,
+               home: native_home,
+               cli_bin: cli_bin
+             })}
+
+          {:error, reason} ->
+            launch_refusal(reason)
+        end
+
+      true ->
+        launch_refusal(:unsupported_antigravity_interactive_runtime)
     end
   end
 
+  @doc false
+  def local_only_refusal, do: launch_refusal(:antigravity_local_only)
+
   defp launch_refusal(reason) do
-    {:error, %{code: Atom.to_string(reason), message: "Antigravity cannot launch on this placement."}}
+    message =
+      case reason do
+        :antigravity_local_only -> "Antigravity runs only on the gateway host."
+        :unverified_antigravity_native_home -> "Antigravity requires a dedicated private native profile."
+        _ -> "Antigravity cannot launch on this placement."
+      end
+
+    {:error, %{code: Atom.to_string(reason), message: message}}
   end
 
   @impl true
@@ -426,9 +547,7 @@ defmodule Tightbeam.Harness.Antigravity do
     settings = Path.join(config, "settings.json")
 
     with :absolute <- Path.type(home),
-         :ok <- private_directory(home),
-         :ok <- private_directory(Path.dirname(config)),
-         :ok <- private_directory(config),
+         :ok <- private_native_home(home),
          :ok <- write_or_check_cli_settings(settings) do
       :ok
     else
@@ -437,6 +556,14 @@ defmodule Tightbeam.Harness.Antigravity do
   end
 
   def prepare_cli_home(_home), do: {:error, :antigravity_cli_settings_unverified}
+
+  defp private_native_home(home) do
+    gemini = Path.join(home, ".gemini")
+
+    with :ok <- private_directory(home),
+         :ok <- private_directory(gemini),
+         do: private_directory(Path.join(gemini, "antigravity-cli"))
+  end
 
   defp private_directory(path) do
     with {:ok, %File.Stat{type: :directory, mode: mode}} <- File.lstat(path),

@@ -241,6 +241,13 @@ defmodule Tightbeam.Spinup do
       " (reinstall the ACP adapters on #{target.host_name}, then verify the ACP adapter installation on #{target.host_name} produced an executable at #{path})"
   end
 
+  defp ensure_host(target, Tightbeam.Harness.Antigravity, _provider, _names) do
+    case Tightbeam.Harness.Antigravity.native_ready(target) do
+      :ok -> {:ok, "verified local Antigravity executable and dedicated profile"}
+      {:error, denial} -> {{:error, denial}, "DENIED: #{denial.message}"}
+    end
+  end
+
   defp ensure_host(target, module, credential_provider, credential_names) do
     host = target.host_config
 
