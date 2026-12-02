@@ -96,7 +96,9 @@ describe('pinned Gateway capture compatibility', () => {
         return { close: () => { if (callbacks === value) callbacks = undefined; } };
       },
       readSession: async () => capturedSession as SessionRecord,
-      readTail: async () => page(records.slice(-3)),
+      // Include the captured opaque row in the authoritative snapshot so the
+      // later duplicate live notice and reconnect refresh exercise overlap.
+      readTail: async () => page(records),
       readAfter: async (_key: string, cursor: string) => page(records.filter((record) => record.seq > Number(cursor.slice('after:'.length)))),
       readOlder: async () => page([]),
       proveCoverage: () => true,
@@ -115,6 +117,7 @@ describe('pinned Gateway capture compatibility', () => {
         await vi.advanceTimersByTimeAsync(50);
       }
       expect(runtime.getSnapshot().liveConnectionState).toBe('connected');
+      expect(runtime.getSnapshot().records.filter((record) => record.id === target!.id)).toHaveLength(1);
       callbacks?.onNotice({ operation: 'upsert', record: target! });
       callbacks?.onDoubt('synthetic captured-feed disconnect');
       for (let step = 0; step < 100 && runtime.getSnapshot().liveConnectionState !== 'connected'; step++) {

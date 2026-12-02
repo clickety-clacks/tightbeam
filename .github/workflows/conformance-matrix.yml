@@ -26,6 +26,12 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Verify synthetic fixture overlay
+        run: |
+          set -euo pipefail
+          test "$(sha256sum conformance/fixture-overlay.json | awk '{print $1}')" = fb74e43ccb2cc500222ae45215a7f953570a2e7eba61586e8365830493e8d1ab
+          python3 -c 'import json,pathlib; overlay=json.loads(pathlib.Path("conformance/fixture-overlay.json").read_text()); assert overlay["retainedAssistantRows"]; assert overlay["explicitTranscriptProviderOverlays"]'
+
       - name: Set scratch paths
         run: |
           set -euo pipefail
