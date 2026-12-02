@@ -37,8 +37,14 @@ defmodule Tightbeam.FirstRunTour do
   def ensure(db, defaults) do
     if Org.get_setting(db, @setting) == @pending and Archetypes.get(@role) do
       case DB.transaction(db, &seed_in_txn(&1, defaults)) do
-        {:ok, _} -> :ok
-        {:error, error} -> Logger.warning("Tour Guide seed failed: #{Exception.message(error)}")
+        {:ok, {:error, %{message: message}}} ->
+          Logger.warning("Tour Guide seed failed: #{message}")
+
+        {:ok, _} ->
+          :ok
+
+        {:error, error} ->
+          Logger.warning("Tour Guide seed failed: #{Exception.message(error)}")
       end
     end
 
@@ -46,14 +52,14 @@ defmodule Tightbeam.FirstRunTour do
   end
 
   defp seed_in_txn(txn, defaults) do
+    host = Placement.local_host_name()
+
     with [[@pending]] <- Txn.q(txn, "SELECT value FROM org_settings WHERE key=?1", [@setting]),
          [[owner]] <-
            Txn.q(txn, "SELECT userId FROM users WHERE isAdmin=1 ORDER BY createdAt,rowid LIMIT 1"),
          main = Org.personal_session_key(owner),
-         [[1]] <- Txn.q(txn, "SELECT 1 FROM sessions WHERE sessionKey=?1", [main]) do
-      provider = Map.fetch!(defaults, :provider)
-      provider = if is_function(provider, 0), do: provider.(), else: provider
-
+         [[1]] <- Txn.q(txn, "SELECT 1 FROM sessions WHERE sessionKey=?1", [main]),
+         {:ok, route} <- Tightbeam.Harness.Route.seed(defaults, host) do
       session =
         Org.create_in_txn(txn, %{
           display_name: Org.initial_display_name_in_txn(txn, "Tour Guide"),
@@ -63,9 +69,9 @@ defmodule Tightbeam.FirstRunTour do
           origin: "process:tightbeam",
           spawned_by: main,
           archetype: @role,
-          host: Placement.local_host_name(),
-          harness: defaults |> Map.fetch!(:harness) |> to_string(),
-          provider: to_string(provider),
+          host: host,
+          harness: route.harness,
+          provider: route.provider,
           model: Map.fetch!(defaults, :model)
         })
 
@@ -76,8 +82,11 @@ defmodule Tightbeam.FirstRunTour do
         System.system_time(:millisecond),
         @setting
       ])
-    end
 
-    :ok
+      :ok
+    else
+      {:error, _denial} = error -> error
+      _not_eligible -> :ok
+    end
   end
 end

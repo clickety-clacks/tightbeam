@@ -915,6 +915,148 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     refute hidden_product_owner.session_key in page_params
   end
 
+  test "REST and Firehose preserve unavailable historical session routes", ctx do
+    key = ctx.admin_session.session_key
+    detail_path = "/api/sessions/#{key}"
+
+    ctx = %{
+      ctx
+      | opts: Keyword.put(ctx.opts, :session_status, &Gateway.session_status(&1, ctx.db))
+    }
+
+    refute Tightbeam.Harness.enabled_module("cursor")
+
+    for {harness, provider} <- [
+          {"Archive.Adapter+7", "Archive.Provider/1"},
+          {"cursor", "Disabled.Provider/2"}
+        ] do
+      # Supply a retained row on the predecessor's restrictive schema. The
+      # independent storage change owns removal of these SQL checks.
+      assert :ok = DB.execute(ctx.db, "PRAGMA ignore_check_constraints=ON")
+
+      try do
+        query!(ctx.db, "UPDATE sessions SET harness=?, provider=? WHERE sessionKey=?", [
+          harness,
+          provider,
+          key
+        ])
+      after
+        assert :ok = DB.execute(ctx.db, "PRAGMA ignore_check_constraints=OFF")
+      end
+
+      detail = get(ctx, detail_path)
+      assert detail.status == 200, detail.resp_body
+      assert %{"item" => item} = JSON.decode!(detail.resp_body)
+      assert %{"harness" => ^harness, "provider" => ^provider} = item
+
+      capability = %{"supported" => false, "reason" => "resident harness is not enabled"}
+      assert item["capabilities"]["setHarness"] == capability
+
+      collection = get(ctx, "/api/sessions")
+      assert collection.status == 200, collection.resp_body
+      assert item in JSON.decode!(collection.resp_body)["items"]
+
+      wire =
+        Publisher.committed_notice(
+          "session.updated",
+          StateResources.query_session(ctx.db, key),
+          %{}
+        )
+        |> Publisher.encode_wire_notice(ctx.catalog)
+
+      assert JSON.decode!(wire)["payload"] == item
+      assert wire =~ StateResources.encode_item("sessions", item)
+
+      status = get(ctx, "/api/session-status?sessionKey=" <> URI.encode_www_form(key))
+      assert status.status == 200, status.resp_body
+      payload = JSON.decode!(status.resp_body)
+      assert %{"harness" => ^harness, "provider" => ^provider} = payload["display"]
+      assert %{"credentialKind" => nil} = payload["display"]
+      assert payload["runtimeStatus"] == "unknown"
+      assert payload["modelCatalog"] == %{"available" => false, "models" => []}
+      assert payload["capabilities"]["setHarness"] == capability
+      refute payload["capabilities"]["canChangeModel"]
+    end
+  end
+
+  test "REST and Firehose preserve historical assistant harnesses and infer only known providers",
+       ctx do
+    key = ctx.admin_session.session_key
+    path = "/api/sessions/#{key}/messages"
+
+    fixtures =
+      for {harness, model, expected_provider} <- [
+            {"claude", nil, "anthropic"},
+            {"cursor", nil, "cursor"},
+            {"pi", "opencode-go/gpt-fixture", "opencode_go"},
+            {"pi", "spark/model", nil},
+            {"pi", "unqualified-model", nil},
+            {"pi", nil, nil},
+            {"Archive.Adapter+7", nil, nil},
+            {nil, nil, nil}
+          ] do
+        {:appended, input} =
+          Projection.append(ctx.db, %{session_key: key, role: "user", content: "Fixture input"})
+
+        query!(
+          ctx.db,
+          """
+          INSERT INTO turns(sessionKey,messageId,origin,prompt,harness,model,status,createdAt)
+          VALUES (?, ?, 'process:fixture', 'Fixture input', ?, ?, 'delivered', 1000)
+          """,
+          [key, input.id, harness, model]
+        )
+
+        {:appended, reply} =
+          Projection.append(ctx.db, %{
+            session_key: key,
+            role: "assistant",
+            content: "Fixture reply",
+            reply_to_message_id: input.id
+          })
+
+        {reply.id, harness, model, expected_provider}
+      end
+
+    collection = get(ctx, path <> "?limit=50&tail=true")
+    assert collection.status == 200, collection.resp_body
+    items = JSON.decode!(collection.resp_body)["items"]
+
+    for {id, harness, model, provider} <- fixtures do
+      detail = get(ctx, path <> "/" <> id)
+      assert detail.status == 200, detail.resp_body
+      assert %{"item" => item} = JSON.decode!(detail.resp_body)
+      assert %{"harness" => ^harness, "model" => ^model, "provider" => ^provider} = item
+      assert item in items
+
+      row = StateResources.query_message(ctx.db, id)
+      notice = Publisher.committed_notice("message.created", row, %{})
+      wire = Publisher.encode_wire_notice(notice, ctx.catalog)
+      assert JSON.decode!(wire)["payload"] == item
+      assert wire =~ StateResources.encode_item("transcript messages", item)
+    end
+
+    for {harness, provider} <- [
+          {"pi", "local_openai"},
+          {"Archive.Adapter+7", "Archive.Provider/1"}
+        ] do
+      {id, _, _, nil} =
+        Enum.find(fixtures, fn {_, stored, _, inferred} ->
+          stored == harness and is_nil(inferred)
+        end)
+
+      row = Map.put(StateResources.query_message(ctx.db, id), :provider, provider)
+      item = StateResources.message(row)
+      assert item["provider"] == provider
+
+      wire =
+        Publisher.committed_notice("message.created", row, %{})
+        |> Publisher.encode_wire_notice(ctx.catalog)
+
+      assert wire =~ StateResources.encode_item("transcript messages", item)
+    end
+  end
+
   test "REST and Firehose fill sender for direct and historical human messages", ctx do
     device = outsider_device(ctx)
     session = ensure_main_session(ctx.db, "outsider")

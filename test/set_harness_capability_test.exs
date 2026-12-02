@@ -31,13 +31,16 @@ defmodule Tightbeam.SetHarnessCapabilityTest do
            ) == %{"supported" => false, "reason" => "no alternate harness is registered"}
   end
 
-  test "a resident harness outside the ordered registry refuses the complete capability" do
-    assert_raise ArgumentError, "sessions.harness is not registered", fn ->
-      StateResources.set_harness_capability(
-        %{state: "active", harness: "private-harness"},
-        @registry
-      )
-    end
+  test "a historical resident outside the enabled registry has no live choices" do
+    assert StateResources.set_harness_capability(
+             %{state: "active", harness: "private-harness"},
+             @registry
+           ) == %{"supported" => false, "reason" => "resident harness is not enabled"}
+
+    assert StateResources.set_harness_capability(
+             %{state: "retired", harness: "private-harness"},
+             @registry
+           ) == %{"supported" => false, "reason" => "session is not active"}
   end
 
   test "empty, duplicate, or invalid registries refuse rather than inventing options" do

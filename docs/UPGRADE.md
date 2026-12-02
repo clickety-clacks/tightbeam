@@ -1,5 +1,11 @@
 # Upgrading a running instance
 
+## Harness and provider identifiers
+
+The upgrade replaces the closed harness and provider checks in sessions and subagent markers with nonempty identifier checks. Existing values are copied verbatim. Enabled adapters and valid provider pairs for new routes are checked by the runtime registry.
+
+An older build may be unable to run routes written with identifiers it does not know. To roll back after creating such routes, restore the pre-upgrade database snapshot with the older build. This also discards changes made after that snapshot.
+
 ## 0.1.8 to 0.1.9: follow this order
 
 Expect downtime at the service restart: the gateway migrates its database on

@@ -40,6 +40,13 @@ if config_env() != :test do
     _ -> raise ArgumentError, "TIGHTBEAM_SUBTREE_RULES must be true or false"
   end
 
+  case System.get_env("TIGHTBEAM_REGISTRY_ROUTES") do
+    nil -> :ok
+    "true" -> config :tightbeam, :registry_routes, true
+    "false" -> config :tightbeam, :registry_routes, false
+    _ -> raise ArgumentError, "TIGHTBEAM_REGISTRY_ROUTES must be true or false"
+  end
+
   case System.get_env("TIGHTBEAM_HARNESS_SWITCH_CONTEXT_ENABLED") do
     nil -> :ok
     "true" -> config :tightbeam, :harness_switch_context_enabled, true

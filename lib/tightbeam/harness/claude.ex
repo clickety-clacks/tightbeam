@@ -490,17 +490,18 @@ defmodule Tightbeam.Harness.Claude do
   # bounded ssh and return only the model list.
   defp catalog_getter(state) do
     kind = Map.fetch!(state, :credential_kind)
+    host = Map.get(state, :host_name, Tightbeam.Placement.local_host_name())
 
-    credential_path =
-      Tightbeam.Credentials.credential_path(
-        state.base_dir,
-        Map.get(state, :host_name, Tightbeam.Placement.local_host_name()),
-        credential_provider()
-      )
+    if kind == :subscription and Tightbeam.Credentials.native_claude_catalog_home?(host) do
+      {:error, :native_catalog_unavailable}
+    else
+      credential_path =
+        Tightbeam.Credentials.credential_path(state.base_dir, host, credential_provider())
 
-    case Map.get(state, :host_config, %{ssh: nil}).ssh do
-      nil -> local_getter(state, credential_path, kind)
-      dest -> {:ok, catalog_probe_getter(state, dest, credential_path, kind)}
+      case Map.get(state, :host_config, %{ssh: nil}).ssh do
+        nil -> local_getter(state, credential_path, kind)
+        dest -> {:ok, catalog_probe_getter(state, dest, credential_path, kind)}
+      end
     end
   end
 

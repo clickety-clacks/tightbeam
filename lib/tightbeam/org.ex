@@ -231,12 +231,6 @@ defmodule Tightbeam.Org do
           created_at: integer()
         }
 
-  @provider_values "'anthropic','openai','cursor','opencode_go','local_openai'" <>
-                     if(Application.compile_env(:tightbeam, :fixture_harness, false),
-                       do: ",'fixture_provider'",
-                       else: ""
-                     )
-
   @retirement_parent_moves_schema_objects [
     %{
       type: "table",
@@ -322,8 +316,8 @@ defmodule Tightbeam.Org do
     identityRenderContract TEXT,
     identityGuidanceDigest TEXT,
     cliToken      TEXT,
-    harness       TEXT NOT NULL CHECK (harness IN (__TIGHTBEAM_HARNESSES__)),
-    provider      TEXT NOT NULL CHECK (provider IN (__TIGHTBEAM_PROVIDERS__)),
+    harness       TEXT NOT NULL CHECK (typeof(harness) = 'text' AND trim(harness, char(9,10,11,12,13,32)) <> ''),
+    provider      TEXT NOT NULL CHECK (typeof(provider) = 'text' AND trim(provider, char(9,10,11,12,13,32)) <> ''),
     model         TEXT NOT NULL,
     thinkingLevel TEXT,
     modelContext  TEXT,
@@ -378,8 +372,8 @@ defmodule Tightbeam.Org do
     identityRenderContract TEXT,
     identityGuidanceDigest TEXT,
     cliToken      TEXT,
-    harness       TEXT NOT NULL CHECK (harness IN (__TIGHTBEAM_HARNESSES__)),
-    provider      TEXT NOT NULL CHECK (provider IN (__TIGHTBEAM_PROVIDERS__)),
+    harness       TEXT NOT NULL CHECK (typeof(harness) = 'text' AND trim(harness, char(9,10,11,12,13,32)) <> ''),
+    provider      TEXT NOT NULL CHECK (typeof(provider) = 'text' AND trim(provider, char(9,10,11,12,13,32)) <> ''),
     model         TEXT NOT NULL,
     thinkingLevel TEXT,
     modelContext  TEXT,
@@ -428,14 +422,7 @@ defmodule Tightbeam.Org do
   def ensure_schema(db \\ Tightbeam.DB), do: ensure_schema_ddl(db, @ddl)
 
   defp ensure_schema_ddl(db, schema_ddl) do
-    harnesses = Enum.map_join(Tightbeam.Harness.known(), ",", &"'#{&1.wire_name()}'")
-
-    ddl =
-      schema_ddl
-      |> String.replace("__TIGHTBEAM_HARNESSES__", harnesses)
-      |> String.replace("__TIGHTBEAM_PROVIDERS__", @provider_values)
-
-    result = DB.execute(db, ddl)
+    result = DB.execute(db, schema_ddl)
 
     {:ok, _} =
       DB.query(db, "CREATE UNIQUE INDEX IF NOT EXISTS sessions_cli_token ON sessions(cliToken)")
@@ -1089,7 +1076,11 @@ defmodule Tightbeam.Org do
     current = must_get(txn, session_key)
     cleared_through = Keyword.get(opts, :cleared_through, current.cleared_through_seq)
 
-    if current.model == model and current.harness == harness and
+    # With registry routes, a provider-only change is a real route change.
+    same_provider? =
+      not Tightbeam.FeatureFlags.registry_routes?() or current.provider == provider
+
+    if current.model == model and current.harness == harness and same_provider? and
          current.cleared_through_seq == cleared_through do
       {:duplicate, current}
     else

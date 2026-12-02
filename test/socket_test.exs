@@ -948,6 +948,104 @@ defmodule Tightbeam.Wire.SocketTest do
     assert map_size(:sys.get_state(ctx.registry).conns) == 0
   end
 
+  test "fresh Main refuses an invalid provider pair and accepts an exact registered pair", ctx do
+    Application.put_env(:tightbeam, :registry_routes, true)
+
+    {:paired, device} =
+      Devices.pair(ctx.db, %{
+        device_id: "main-pair",
+        claimed_name: "Fixture",
+        platform: nil,
+        model: nil
+      })
+
+    key = Org.personal_session_key(device.user_id)
+    auth = %{"type" => "auth", "token" => device.token, "deviceId" => device.device_id}
+
+    for provider <- ["openai", "unknown-provider"] do
+      defaults = %{harness: :fixture, model: Model.new("fixture-model"), provider: provider}
+      {:ok, state} = Socket.init(%{ctx.deps | defaults: defaults})
+
+      assert {:stop, :normal, 1000, {:text, error_frame}, _state} =
+               Socket.handle_in({JSON.encode!(auth), opcode: :text}, state)
+
+      assert %{"code" => "server_error"} = JSON.decode!(error_frame)
+      assert Org.get(ctx.db, key) == nil
+      assert map_size(:sys.get_state(ctx.registry).conns) == 0
+    end
+
+    defaults = %{harness: :fixture, model: Model.new("fixture-model")}
+    {:ok, state} = Socket.init(%{ctx.deps | defaults: defaults})
+    assert {:push, _frames, _state} = Socket.handle_in({JSON.encode!(auth), opcode: :text}, state)
+    assert %{harness: "fixture", provider: "fixture_provider"} = Org.get(ctx.db, key)
+  end
+
+  test "fresh Pi Main requires a configured route during a catalog gap", ctx do
+    Application.put_env(:tightbeam, :registry_routes, true)
+
+    {:paired, device} =
+      Devices.pair(ctx.db, %{
+        device_id: "pi-main",
+        claimed_name: "Fixture",
+        platform: nil,
+        model: nil
+      })
+
+    key = Org.personal_session_key(device.user_id)
+    auth = %{"type" => "auth", "token" => device.token, "deviceId" => device.device_id}
+    base_dir = Path.join(System.tmp_dir!(), "pi-main-#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm_rf!(base_dir) end)
+
+    path = Tightbeam.LocalOpenAi.Providers.provider_path(base_dir, "spark")
+    File.mkdir_p!(Path.dirname(path))
+
+    File.write!(
+      path,
+      ~s({"name":"spark","type":"local-openai","endpoint":"https://example.invalid/v1"})
+    )
+
+    for family <- ["missing/model", "Invalid/model", "spark/", "spark/ "] do
+      defaults = %{harness: :pi, model: Model.new(family), base_dir: base_dir}
+      {:ok, state} = Socket.init(%{ctx.deps | defaults: defaults})
+
+      assert {:stop, :normal, 1000, {:text, frame}, _state} =
+               Socket.handle_in({JSON.encode!(auth), opcode: :text}, state)
+
+      assert %{"code" => "server_error"} = JSON.decode!(frame)
+      assert Org.get(ctx.db, key) == nil
+      assert map_size(:sys.get_state(ctx.registry).conns) == 0
+    end
+
+    model = Model.new("spark/model")
+    defaults = %{harness: :pi, model: model, base_dir: base_dir}
+    {:ok, state} = Socket.init(%{ctx.deps | defaults: defaults})
+    assert {:push, _frames, _state} = Socket.handle_in({JSON.encode!(auth), opcode: :text}, state)
+    assert %{harness: "pi", provider: "local_openai", model: ^model} = Org.get(ctx.db, key)
+
+    assert {:ok, %{provider: "opencode_go", credential_names: []}} =
+             Tightbeam.Harness.Route.from_defaults(
+               %{defaults | model: Model.new("unqualified-default")},
+               Tightbeam.Placement.local_host_name()
+             )
+  end
+
+  test "without registry routes fresh Main seeds the configured provider unchecked", ctx do
+    {:paired, device} =
+      Devices.pair(ctx.db, %{
+        device_id: "main-legacy",
+        claimed_name: "Fixture",
+        platform: nil,
+        model: nil
+      })
+
+    key = Org.personal_session_key(device.user_id)
+    auth = %{"type" => "auth", "token" => device.token, "deviceId" => device.device_id}
+    defaults = %{harness: :fixture, model: Model.new("fixture-model"), provider: "openai"}
+    {:ok, state} = Socket.init(%{ctx.deps | defaults: defaults})
+    assert {:push, _frames, _state} = Socket.handle_in({JSON.encode!(auth), opcode: :text}, state)
+    assert %{harness: "fixture", provider: "openai"} = Org.get(ctx.db, key)
+  end
+
   test "drain filters a mid-replay push already covered by the replay window", ctx do
     {:paired, device} =
       Devices.pair(ctx.db, %{device_id: "d1", claimed_name: "Flynn", platform: nil, model: nil})
