@@ -1123,7 +1123,7 @@ defmodule Tightbeam.Ledger do
         txn,
         [seq],
         "canceled",
-        [:history, :row_commit, :publish, :recovery_notice, :session_status],
+        :queued_suppression,
         transitions: [transition],
         cause: "queued-message-suppressed"
       )
@@ -1243,7 +1243,7 @@ defmodule Tightbeam.Ledger do
             txn,
             seqs,
             "failed",
-            [:recovery_notice, :history, :row_commit, :publish, :session_status],
+            :unclaimable,
             transitions: transitions,
             session_keys: [session_key],
             cause: "unclaimable:#{reason}"
@@ -1353,7 +1353,7 @@ defmodule Tightbeam.Ledger do
         txn,
         [seq],
         terminal,
-        [:row_commit, :history, :publish, :session_status, :recovery_notice],
+        :normal_finish,
         [transitions: [transition], settled_at: now] ++ opts
       )
     end
@@ -1468,7 +1468,7 @@ defmodule Tightbeam.Ledger do
       txn,
       seqs,
       "canceled",
-      [:row_commit, :recovery_notice, :history, :publish, :retired_session_status],
+      :retirement_drain,
       transitions: transitions,
       session_keys: [session_key],
       cause: "session-retired"
@@ -1548,14 +1548,7 @@ defmodule Tightbeam.Ledger do
               txn,
               seqs,
               "failed_unknown",
-              [
-                :history,
-                :recovery_notice,
-                :interrupted_health,
-                :publish,
-                :session_status,
-                :row_commit
-              ],
+              :interrupted_recovery,
               transitions: transitions,
               session_keys: rows |> Enum.map(fn [_seq, key] -> key end) |> Enum.uniq(),
               settled_at: now,
@@ -1705,7 +1698,7 @@ defmodule Tightbeam.Ledger do
                 txn,
                 [seq],
                 "failed_unknown",
-                [:recovery_notice, :history, :row_commit, :publish, :session_status],
+                :clear_stranded,
                 transitions: [transition],
                 session_keys: [session_key],
                 cause: "operator:clear-stranded",
@@ -1910,10 +1903,10 @@ defmodule Tightbeam.Ledger do
   # Run the follow-ups only for turns whose terminal update won. The order
   # preserves each transition's row reactions and publication order. For a
   # batch, each step runs for every turn before the next step starts.
-  def end_turns_in_txn(_txn, [], _terminal, _steps, _opts), do: []
+  def end_turns_in_txn(_txn, [], _terminal, _kind, _opts), do: []
 
-  def end_turns_in_txn(%Txn{} = txn, seqs, terminal, steps, opts) do
-    Enum.flat_map(steps, fn
+  def end_turns_in_txn(%Txn{} = txn, seqs, terminal, kind, opts) do
+    Enum.flat_map(terminal_effects(kind), fn
       :history ->
         Enum.each(seqs, &append_terminal_in_txn(txn, &1, terminal, opts))
         []
@@ -1972,6 +1965,29 @@ defmodule Tightbeam.Ledger do
         interrupted_health_in_txn(txn, seqs, terminal, Keyword.fetch!(opts, :settled_at))
     end)
   end
+
+  # These sequences preserve the established ordering of row reactions and
+  # publications for each terminal transition.
+  defp terminal_effects(:queued_suppression),
+    do: [:history, :row_commit, :publish, :recovery_notice, :session_status]
+
+  defp terminal_effects(:unclaimable),
+    do: [:recovery_notice, :history, :row_commit, :publish, :session_status]
+
+  defp terminal_effects(:normal_finish),
+    do: [:row_commit, :history, :publish, :session_status, :recovery_notice]
+
+  defp terminal_effects(:retirement_drain),
+    do: [:row_commit, :recovery_notice, :history, :publish, :retired_session_status]
+
+  defp terminal_effects(:interrupted_recovery),
+    do: [:history, :recovery_notice, :interrupted_health, :publish, :session_status, :row_commit]
+
+  defp terminal_effects(:clear_stranded),
+    do: [:recovery_notice, :history, :row_commit, :publish, :session_status]
+
+  defp terminal_effects(:stale_settlement),
+    do: [:row_commit, :recovery_notice, :stale_settlement_history, :publish, :session_status]
 
   defp interrupted_health_in_txn(txn, seqs, terminal, at) do
     publications =

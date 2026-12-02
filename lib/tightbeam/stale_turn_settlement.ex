@@ -330,7 +330,7 @@ defmodule Tightbeam.StaleTurnSettlement do
           txn,
           [request.turn_seq],
           status,
-          [:row_commit, :recovery_notice, :stale_settlement_history, :publish, :session_status],
+          :stale_settlement,
           stale_settlement_event: %{
             producer_event_id: "settle-turn:#{fingerprint(request)}",
             principal: request.principal,
