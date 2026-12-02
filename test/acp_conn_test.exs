@@ -21,6 +21,20 @@ defmodule Tightbeam.Acp.ConnTest do
     else if (m.method === "never") { neverId = m.id; }
     else if (m.method === "slow") setTimeout(() => send({ id: m.id, result: { slow: true } }), 150);
     else if (m.method === "ping.me") send({ method: "session/update", params: { note: "hi" } });
+    else if (m.method === "session/prompt" && m.params.permissionFixtures) {
+      const requests = m.params.permissionFixtures;
+      const answers = [];
+      const next = (index) => {
+        if (index === requests.length) return send({id: m.id, result: {answers}});
+        send({id: 900 + index, method: "session/request_permission", params: requests[index]});
+        rl.once("line", (line) => {
+          const outcome = JSON.parse(line).result.outcome;
+          answers.push(outcome.optionId ?? outcome.outcome);
+          next(index + 1);
+        });
+      };
+      next(0);
+    }
     else if (m.method === "ask.back") {
       send({ id: 900, method: "session/request_permission", params: { options: [
         { optionId: "reject", kind: "reject_once" }, { optionId: "allow-once", kind: "allow_once" } ] } });
@@ -54,6 +68,38 @@ defmodule Tightbeam.Acp.ConnTest do
     assert {:ok, %{"protocolVersion" => 1}} = Conn.request(conn, "initialize", %{})
     assert {:ok, %{"a" => 1}} = Conn.request(conn, "echo", %{a: 1})
     assert {:error, %{"code" => -32000}} = Conn.request(conn, "fail", %{})
+  end
+
+  test "Antigravity approves only a single exact grant on its matching prompt" do
+    conn = start_conn("antigravity_scoped_permissions", callback_policy: :antigravity)
+    raw = %{"CommandLine" => "/usr/bin/touch /scratch/marker", "Cwd" => "/scratch"}
+    grant = %{kind: "execute", raw_input: raw}
+    tool = %{"toolCallId" => "scratch-tool", "kind" => "execute", "rawInput" => raw}
+
+    options = [
+      %{"optionId" => "always", "kind" => "allow_always"},
+      %{"optionId" => "one", "kind" => "allow_once"}
+    ]
+
+    request = %{"sessionId" => "resident", "toolCall" => tool, "options" => options}
+
+    fixtures = [
+      %{request | "sessionId" => "different"},
+      put_in(request, ["toolCall", "rawInput", "Cwd"], "/elsewhere"),
+      put_in(request, ["toolCall", "rawInput", "BypassSandbox"], true),
+      %{request | "options" => [hd(options)]},
+      request,
+      request
+    ]
+
+    params = %{sessionId: "resident", prompt: [], permissionFixtures: fixtures}
+
+    assert {:ok, %{"answers" => ["cancelled", "cancelled", "cancelled", "cancelled", "one", "cancelled"]}} =
+             Conn.request(conn, "session/prompt", params,
+               owner: self(),
+               prompt_deadline: :infinity,
+               permission_grants: [grant]
+             )
   end
 
   test "successful and rejected requests report dispatch only after the write" do

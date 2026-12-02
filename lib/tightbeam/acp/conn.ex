@@ -22,7 +22,7 @@ defmodule Tightbeam.Acp.Conn do
     {:acp_orphan_resolved, session_id}). Dropping the entry early would
     discard the only proof the old prompt stopped.
   - Server→client requests (session/request_permission) are answered here:
-    auto-allow, preferring an allow-kind option (YOLO).
+    Legacy connections select an allow option. Antigravity requires an exact, active prompt grant.
   - Port exit fails all pending with {:error, :closed} and emits
     {:acp_exit, status} to the subscriber. Stderr goes to a file via sh
     redirection — never merged into the ndjson stream.
@@ -177,7 +177,7 @@ defmodule Tightbeam.Acp.Conn do
   @impl true
   def init(opts) do
     callback_policy = Keyword.get(opts, :callback_policy, :legacy)
-    true = callback_policy in [:legacy, :refuse_unhandled]
+    true = callback_policy in [:legacy, :refuse_unhandled, :antigravity]
     cmd = Keyword.fetch!(opts, :cmd)
     stderr = Keyword.get(opts, :stderr_path, "/dev/null")
     env = Keyword.get(opts, :env, [])
@@ -280,6 +280,8 @@ defmodule Tightbeam.Acp.Conn do
                 from: from,
                 monitor: Process.monitor(pid),
                 owner_monitor: if(is_pid(opts[:owner]), do: Process.monitor(opts[:owner])),
+                owner: opts[:owner],
+                permission_grants: opts[:permission_grants],
                 deadline: deadline,
                 timer: timer,
                 cancel_timer: nil,
@@ -516,8 +518,17 @@ defmodule Tightbeam.Acp.Conn do
     end
   end
 
-  defp route(%{"id" => id, "method" => method}, %{callback_policy: :refuse_unhandled} = state)
-       when is_binary(method) do
+  defp route(
+         %{"id" => id, "method" => "session/request_permission"} = msg,
+         %{callback_policy: :antigravity} = state
+       ) do
+    {outcome, state} = antigravity_permission(msg["params"], state)
+    send_json(state.port, %{jsonrpc: "2.0", id: id, result: %{outcome: outcome}})
+    state
+  end
+
+  defp route(%{"id" => id, "method" => method}, %{callback_policy: policy} = state)
+       when is_binary(method) and policy in [:antigravity, :refuse_unhandled] do
     reply =
       case method do
         "session/request_permission" -> %{result: %{outcome: %{outcome: "cancelled"}}}
@@ -710,6 +721,36 @@ defmodule Tightbeam.Acp.Conn do
     JSON.decode(line)
   rescue
     _ -> {:error, :undecodable}
+  end
+
+  defp antigravity_permission(
+         %{"sessionId" => sid, "toolCall" => call, "options" => options},
+         state
+       )
+       when is_binary(sid) and byte_size(sid) > 0 do
+    active =
+      Enum.filter(state.pending, fn {_id, entry} ->
+        entry.method == "session/prompt" and entry.prompt_session_id == sid
+      end)
+
+    with [{id, entry}] <- active,
+         true <- active_permission_prompt?(entry),
+         {:ok, grant, option_id} <-
+           Tightbeam.Harness.Antigravity.Permission.match(call, options, entry.permission_grants) do
+      grants = List.delete(entry.permission_grants, grant)
+      {%{outcome: "selected", optionId: option_id}, put_in(state.pending[id].permission_grants, grants)}
+    else
+      _ -> {%{outcome: "cancelled"}, state}
+    end
+  end
+
+  defp antigravity_permission(_params, state), do: {%{outcome: "cancelled"}, state}
+
+  defp active_permission_prompt?(entry) do
+    not entry.orphaned and not entry.replied and is_nil(entry.cancel_reason) and
+      is_pid(entry.owner) and Process.alive?(entry.owner) and
+      (entry.deadline == :infinity or
+         (is_integer(entry.deadline) and entry.deadline > System.monotonic_time(:millisecond)))
   end
 
   defp pick_allow(params) do

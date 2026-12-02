@@ -510,6 +510,10 @@ defmodule Tightbeam.Acp.Adapter do
 
   defp preserve_native_policy!(_harness, opts), do: opts[:session_policy] == :native
 
+  defp callback_policy(:antigravity, true), do: :antigravity
+  defp callback_policy(_harness, true), do: :refuse_unhandled
+  defp callback_policy(_harness, false), do: :legacy
+
   defp boot(opts, stderr_path, offset) do
     harness = Keyword.fetch!(opts, :harness)
     preserve_native_policy = preserve_native_policy!(harness, opts)
@@ -529,7 +533,7 @@ defmodule Tightbeam.Acp.Adapter do
         env: Keyword.get(opts, :env, []),
         stderr_path: stderr_path,
         subscriber: self(),
-        callback_policy: if(preserve_native_policy, do: :refuse_unhandled, else: :legacy),
+        callback_policy: callback_policy(harness, preserve_native_policy),
         connection_generation: Keyword.get(opts, :connection_generation),
         harness_process_launch_id: Keyword.get(opts, :harness_process_launch_id),
         harness_process_direct_launcher:
@@ -1557,6 +1561,7 @@ defmodule Tightbeam.Acp.Adapter do
             owner: elem(from, 0),
             max_request_bytes: Keyword.get(opts, :max_request_bytes),
             submission_harness: submission_harness(state.harness),
+            permission_grants: antigravity_permission_grants(state, opts),
             notify_dispatched: {parent, dispatched}
           )
 
@@ -1635,6 +1640,12 @@ defmodule Tightbeam.Acp.Adapter do
 
   # ACP framing still enforces its receiver byte limit. The private Antigravity
   # profile has no known text cap and must not use the public harness registry.
+  # Grants arrive from the trusted prompt caller, independently of prompt text.
+  defp antigravity_permission_grants(%{harness: :antigravity}, opts),
+    do: Keyword.get(opts, :antigravity_permission_grants, [])
+
+  defp antigravity_permission_grants(_state, _opts), do: []
+
   defp submission_harness(:antigravity), do: nil
   defp submission_harness(harness), do: harness
 
