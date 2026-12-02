@@ -26,7 +26,9 @@ defmodule Tightbeam.Harness.Antigravity.Permission do
 
   def match(_call, _options, _grants, _cwd), do: :refuse
 
-  defp recognized_tool?("execute", call), do: Map.get(call, "name", "run_command") == "run_command"
+  defp recognized_tool?("execute", call),
+    do: Map.get(call, "name", "run_command") == "run_command"
+
   defp recognized_tool?("edit", call), do: Map.get(call, "name", "write_file") == "write_file"
 
   defp matches?(

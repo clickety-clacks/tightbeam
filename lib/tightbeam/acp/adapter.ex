@@ -506,7 +506,9 @@ defmodule Tightbeam.Acp.Adapter do
          false <- Keyword.has_key?(opts, :probe_cwd) do
       true
     else
-      _ -> raise ArgumentError, "Antigravity launch requires native policy and workspace identity wiring"
+      _ ->
+        raise ArgumentError,
+              "Antigravity launch requires native policy and workspace identity wiring"
     end
   end
 

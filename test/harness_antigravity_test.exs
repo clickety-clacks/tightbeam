@@ -274,6 +274,7 @@ defmodule Tightbeam.Harness.AntigravityTest do
 
     {body, 0} =
       System.cmd(python, ["-I", wrapper, "definition", python, root, identity, digest])
+
     native = %{"native" => %{"enabled" => false}}
     configured = Map.merge(native, JSON.decode!(body))
     File.write!(hooks, JSON.encode!(configured))

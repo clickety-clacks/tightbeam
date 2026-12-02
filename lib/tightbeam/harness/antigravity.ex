@@ -294,7 +294,8 @@ defmodule Tightbeam.Harness.Antigravity do
     end
   end
 
-  def check_identity_wiring(_cwd, _wiring, _digest), do: {:error, :antigravity_identity_hook_unverified}
+  def check_identity_wiring(_cwd, _wiring, _digest),
+    do: {:error, :antigravity_identity_hook_unverified}
 
   @runtimes %{
     cli: [
