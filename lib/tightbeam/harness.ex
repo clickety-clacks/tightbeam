@@ -58,6 +58,11 @@ defmodule Tightbeam.Harness do
   @callback wire_name() :: String.t()
   @callback credential_provider() :: atom()
   @callback route_credential_providers(Tightbeam.Model.t() | nil) :: [atom()]
+  @callback route_credential_names(
+              Tightbeam.Model.t() | nil,
+              atom(),
+              :catalog | (-> {:ok, target()} | {:error, term()})
+            ) :: {:ok, [String.t()]} | :error
   @callback credential_env_vars() :: [String.t()]
 
   @doc """
@@ -154,6 +159,7 @@ defmodule Tightbeam.Harness do
   @callback running_model_tuning_supported?() :: boolean()
 
   @optional_callbacks route_credential_providers: 1,
+                      route_credential_names: 3,
                       failure_evidence: 2,
                       reset_deadline: 2,
                       conversation_directory: 0,
@@ -315,6 +321,13 @@ defmodule Tightbeam.Harness do
     if Code.ensure_loaded?(module) and function_exported?(module, :route_credential_providers, 1),
       do: module.route_credential_providers(model),
       else: [module.credential_provider()]
+  end
+
+  @doc false
+  def route_credential_names(module, model, provider, evidence) do
+    if function_exported?(module, :route_credential_names, 3),
+      do: module.route_credential_names(model, provider, evidence),
+      else: {:ok, []}
   end
 
   @doc "All known harness modules, including dormant entries used by onboarding."

@@ -235,26 +235,62 @@ defmodule Tightbeam.Harness.Pi do
   def credential_provider, do: :opencode_go
 
   @impl true
-  def route_credential_providers(%Model{family: family}) when is_binary(family) do
-    case String.split(family, "/", parts: 2) do
-      [name, model] when model != "" ->
-        case Enum.find(PiProvider.all(), &(&1.model_prefix() == name <> "/")) do
-          nil ->
-            if Providers.validate_name(name) == {:ok, name},
-              do: [:local_openai],
-              else: route_credential_providers(nil)
+  def route_credential_providers(nil),
+    do: Enum.map(PiProvider.all(), & &1.id()) ++ [:local_openai]
 
-          provider ->
-            [provider.id()]
-        end
-
-      _unqualified ->
-        route_credential_providers(nil)
+  def route_credential_providers(model) do
+    case provider_route(model) do
+      {:static, provider} -> [provider]
+      {:local, _name} -> [:local_openai]
+      :unqualified -> [credential_provider()]
+      :invalid -> []
     end
   end
 
-  def route_credential_providers(_model),
-    do: Enum.map(PiProvider.all(), & &1.id()) ++ [:local_openai]
+  @impl true
+  def route_credential_names(model, :local_openai, evidence) do
+    with {:local, name} <- provider_route(model),
+         true <- named_route_configured?(evidence, name) do
+      {:ok, [name <> ".json"]}
+    else
+      _ -> :error
+    end
+  end
+
+  def route_credential_names(_model, _provider, _evidence), do: {:ok, []}
+
+  defp provider_route(%Model{family: family}) when is_binary(family) do
+    case String.split(family, "/", parts: 2) do
+      [_model] ->
+        :unqualified
+
+      [name, model] ->
+        cond do
+          model == "" or String.trim(model) != model or String.starts_with?(model, "/") ->
+            :invalid
+
+          provider = Enum.find(PiProvider.all(), &(&1.model_prefix() == name <> "/")) ->
+            {:static, provider.id()}
+
+          Providers.validate_name(name) == {:ok, name} ->
+            {:local, name}
+
+          true ->
+            :invalid
+        end
+    end
+  end
+
+  defp provider_route(_model), do: :unqualified
+
+  defp named_route_configured?(:catalog, _name), do: true
+
+  defp named_route_configured?(target, name) do
+    case target.() do
+      {:ok, target} -> Providers.configured?(target, name)
+      {:error, _reason} -> false
+    end
+  end
 
   @impl true
   def credential_env_vars, do: []
