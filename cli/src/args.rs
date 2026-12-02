@@ -5465,7 +5465,7 @@ fn parse_onboard(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Comm
     }
     let provider = parsed.positional[1].clone();
     let github = provider == "github";
-    let ceremony = crate::harnesses::onboarding(&provider);
+    let ceremony = crate::ceremonies::onboarding(&provider);
     if !github && ceremony.is_none() {
         return Err(format!("no supported onboarding ceremony for {provider}"));
     }

@@ -73,11 +73,6 @@ pub(crate) fn packaged_provider(
 }
 
 pub(crate) fn onboarding(command: &str) -> Option<Onboarding> {
-    #[cfg(test)]
-    if command == "fixture-provider" {
-        return Some(Onboarding::Fixture);
-    }
-
     Onboarding::from_descriptor(packaged_provider(command)?.1.ceremony.as_deref()?)
 }
 

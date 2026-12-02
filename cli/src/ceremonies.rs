@@ -23,6 +23,18 @@ use crate::harnesses::{self, HarnessCatalog, Onboarding};
 use crate::onboard_emit::{self, Deliverable, Notified};
 use crate::preflight;
 
+/// Onboarding ceremony for a provider command. The test-only fixture provider
+/// is resolved here, inside the provider-literal inventory, so it never needs a
+/// provider-specific branch in the descriptor-driven registry module.
+pub(crate) fn onboarding(command: &str) -> Option<Onboarding> {
+    #[cfg(test)]
+    if command == "fixture-provider" {
+        return Some(Onboarding::Fixture);
+    }
+
+    harnesses::onboarding(command)
+}
+
 /// Read the staging path out of a `begin` phase response.
 ///
 /// The wire is camelCase in BOTH directions: `router.ex`'s `wire_value/1` lower-camelizes
@@ -178,7 +190,7 @@ where
             .filter(|name| !name.is_empty()),
         provisioned,
     )?;
-    if harnesses::onboarding(provider) == Some(Onboarding::CursorApiKey) {
+    if onboarding(provider) == Some(Onboarding::CursorApiKey) {
         let cursor_machine = machine.clone().unwrap_or_else(this_host);
         cursor_prerequisite(&cursor_machine)?;
     }
@@ -213,7 +225,7 @@ where
     S: Fn(&Endpoint, &RequestSpec, Option<Instant>) -> Result<Option<serde_json::Value>, String>,
     H: Fn(&Endpoint, Instant) -> Result<Option<HarnessCatalog>, String>,
 {
-    let implementation = harnesses::onboarding(provider)
+    let implementation = onboarding(provider)
         .ok_or_else(|| format!("no supported onboarding ceremony for {provider}"))?;
     let named_endpoint = implementation == Onboarding::NamedOpenAiEndpoint;
     let kind = if named_endpoint || api_key || daemon_credential {
@@ -912,7 +924,7 @@ fn run_provider_onboarding(
     machine: Option<&str>,
     ceremony: &Ceremony<'_>,
 ) -> Result<(), StageFailure> {
-    match harnesses::onboarding(provider) {
+    match onboarding(provider) {
         Some(Onboarding::OpenAiLogin) => run_openai_onboarding(staging, ceremony),
         Some(Onboarding::AnthropicOAuth) => run_anthropic_onboarding(staging, machine, ceremony),
         #[cfg(test)]
@@ -939,7 +951,7 @@ fn run_api_key_onboarding(
     ceremony: &Ceremony<'_>,
 ) -> Result<(), String> {
     let key = read_api_key(provider)?;
-    let implementation = harnesses::onboarding(provider);
+    let implementation = onboarding(provider);
     let configured_model = if implementation == Some(Onboarding::OpenCodeGoKey) {
         std::env::var("TIGHTBEAM_DEFAULT_MODEL").ok()
     } else {
@@ -998,7 +1010,7 @@ fn read_api_key_from(reader: &mut impl io::Read) -> Result<String, String> {
 /// is the whole value of the refusal. Same shape, and same reason, as
 /// `unnamed_machine`.
 fn api_key_needs_a_pipe(provider: &str) -> String {
-    let kind = harnesses::onboarding(provider);
+    let kind = onboarding(provider);
     let variable = match kind {
         Some(Onboarding::CursorApiKey) => "CURSOR_API_KEY",
         Some(Onboarding::OpenAiLogin) => "OPENAI_API_KEY",
@@ -1107,7 +1119,7 @@ fn validate_api_key_with_timeout(
     timeout: Duration,
 ) -> Result<(), String> {
     let agent = validation_agent(timeout);
-    let response = match harnesses::onboarding(provider) {
+    let response = match onboarding(provider) {
         Some(Onboarding::AnthropicOAuth) => agent
             .get("https://api.anthropic.com/v1/models?limit=1")
             .set("x-api-key", key)
@@ -1172,7 +1184,7 @@ fn api_key_status_error(
     body: &str,
     host: &str,
 ) -> String {
-    if harnesses::onboarding(provider) == Some(Onboarding::OpenCodeGoKey) && status != 401 {
+    if onboarding(provider) == Some(Onboarding::OpenCodeGoKey) && status != 401 {
         let selection = configured_model.unwrap_or("<missing>");
         return format!(
             "OpenCode Go validation did not establish that the API key is invalid on {host}: \
