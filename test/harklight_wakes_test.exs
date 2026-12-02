@@ -74,8 +74,9 @@ defmodule Tightbeam.HarklightWakesTest do
   @send_op "0bdb87a0-3a09-4f61-bff4-9a4a704324c8"
   @payload ~s({"request":{"protocol":2,"session_handle":"7d737f62-bbd7-4c51-978d-f6ff5b4d8146","message":{"sender_id":"sender","message_id":"request"}},"files":[]})
   @result ~s({"kind":"sent","session":"7d737f62-bbd7-4c51-978d-f6ff5b4d8146","sender_id":"sender","request":"request"})
-  # How long a test waits for the listener manager to report a state, or a
-  # retry to answer. Only a stuck manager comes near it.
+  # How long a test waits for something it expects: the listener manager to
+  # report a state, a retry to answer, or a polled outcome. Only a stuck run
+  # comes near it.
   @manager_event_bound_ms 30_000
 
   setup tags do
@@ -5400,7 +5401,7 @@ defmodule Tightbeam.HarklightWakesTest do
           choose_open(db)
         end
 
-        assert eventually(fn -> match?({:ok, [[30, "T1", 1, 1]]}, pending_row(db)) end, 1_000)
+        assert eventually(fn -> match?({:ok, [[30, "T1", 1, 1]]}, pending_row(db)) end)
         await_manager_state(manager, &(&1.workers == %{}))
         count = length(pending_calls(agent))
 
@@ -6651,8 +6652,7 @@ defmodule Tightbeam.HarklightWakesTest do
     :sys.get_state(HarklightWakes)
 
     # The gone call is a subprocess started outside the manager, so its output
-    # file is the only observation of it; poll that against the same bound
-    # rather than eventually/1's default 2s window.
+    # file is the only observation of it; poll that against the same bound.
     assert eventually(
              fn -> File.read(calls) == {:ok, "session end --session #{@handle}\n"} end,
              div(@listener_start_bound_ms, 10)
@@ -12088,7 +12088,15 @@ defmodule Tightbeam.HarklightWakesTest do
     state
   end
 
-  defp eventually(fun, attempts \\ 200)
+  # A positive wait polls until a deadline only a stuck run reaches, so a loaded
+  # runner only makes it slower. Polling is for what sends no event, such as an
+  # Agent subprocess's output or a row written by a timer; manager state is
+  # awaited with await_manager_state/2.
+  defp eventually(fun),
+    do: eventually_until(fun, System.monotonic_time(:millisecond) + @manager_event_bound_ms)
+
+  # An explicit attempt count polls for a fixed attempts x 10 ms. Checks that
+  # something does not happen use it for their short window.
   defp eventually(fun, 0), do: fun.()
 
   defp eventually(fun, attempts) do
@@ -12097,6 +12105,20 @@ defmodule Tightbeam.HarklightWakesTest do
     else
       Process.sleep(10)
       eventually(fun, attempts - 1)
+    end
+  end
+
+  defp eventually_until(fun, deadline) do
+    cond do
+      fun.() ->
+        true
+
+      System.monotonic_time(:millisecond) >= deadline ->
+        fun.()
+
+      true ->
+        Process.sleep(10)
+        eventually_until(fun, deadline)
     end
   end
 end
