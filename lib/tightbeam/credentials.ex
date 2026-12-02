@@ -95,7 +95,7 @@ defmodule Tightbeam.Credentials do
       base_dir: target.host_config.base_dir,
       machine: target.host_name,
       ssh: target.host_config.ssh,
-      ssh_bin: System.find_executable("ssh"),
+      ssh_bin: "ssh",
       sh: Map.get(target, :sh_out) || target.sh
     }
 
@@ -1576,9 +1576,15 @@ defmodule Tightbeam.Credentials do
 
   defp backfill_shared_account(db, state, provider) do
     harness = harness_id(provider)
+    home = Homes.home_path(state.base_dir, state.machine, harness)
+    module = Harness.module!(harness)
+
     if is_nil(Tightbeam.ProviderAccounts.shared_id(db, harness, state.machine)) do
-      with {:ok, metadata} <- read_metadata(state, provider),
-           true <- credential_record_present?(state, provider, metadata) do
+      file_ready? = module.credential_ready?(credential_target(state), home)
+
+      with true <- file_ready? or provider == :anthropic,
+           {:ok, metadata} <- read_metadata(state, provider),
+           true <- file_ready? or native_claude_login?(state.base_dir, state.machine, provider, metadata) do
         {login_state, reason} = backfill_login_state(metadata)
 
         Tightbeam.ProviderAccounts.record_existing_shared(
