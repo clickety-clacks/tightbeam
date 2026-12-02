@@ -8004,6 +8004,8 @@ mod tests {
                     .push((endpoint.base.clone(), deadline));
                 Ok(Some(crate::harnesses::HarnessCatalog {
                     harnesses: vec![crate::harnesses::HarnessProjection {
+                        satellite: true,
+                        providers: None,
                         wire_name: "codex".to_owned(),
                         install_package: "codex-acp".to_owned(),
                         cli_binary: "true".to_owned(),
@@ -8103,6 +8105,8 @@ mod tests {
             |_, _| {
                 Ok(Some(crate::harnesses::HarnessCatalog {
                     harnesses: vec![crate::harnesses::HarnessProjection {
+                        satellite: true,
+                        providers: None,
                         wire_name: "codex".to_owned(),
                         install_package: "codex-acp".to_owned(),
                         cli_binary: "true".to_owned(),
