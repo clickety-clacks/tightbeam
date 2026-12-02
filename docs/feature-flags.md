@@ -19,7 +19,7 @@ a successful soak or explicit release approval from the product owner.
 | `TIGHTBEAM_HARKLIGHT_ITEM_ID_CAPTURE` | Harklight gateway integration and Server release owners | Testable on v0.1.17+5741 with gateway environment `TIGHTBEAM_HARKLIGHT_ITEM_ID_CAPTURE=true` while the Server still exposes the migration field. Run capture with matching off. | Supported installs complete capture, and the transition passes soak or receives explicit release approval. Coordinate removal with retirement of the Server field. |
 | `TIGHTBEAM_HARKLIGHT_ITEM_ID_MATCHING` | Harklight gateway integration owner | Testable on v0.1.17+5741 with gateway environment `TIGHTBEAM_HARKLIGHT_ITEM_ID_MATCHING=true` after capture reports zero remaining. Turn capture off before matching. | Opaque-ID-only routing passes soak after supported installs complete capture, or explicit release approval. |
 | `TIGHTBEAM_WORK_ITEM_WAITS_ENABLED` | Runtime | Default off. Testable in an isolated build containing #911 with `TIGHTBEAM_WORK_ITEM_WAITS_ENABLED=true` at gateway startup. No installed candidate yet. | Item waits pass opt-in soak or receive explicit release approval. |
-| `TIGHTBEAM_WAIT_LINKS_ENABLED` | Runtime delivery owner | No candidate yet. Isolated build of #920 only. | Wait-chain behavior passes opt-in soak or receives explicit release approval. |
+| `TIGHTBEAM_WAIT_LINKS_ENABLED` | Runtime | Default off. Testable in an isolated build containing #920 with `TIGHTBEAM_WAIT_LINKS_ENABLED=true` at gateway startup. Enable `TIGHTBEAM_WORK_ITEM_WAITS_ENABLED=true` separately for item waits. No installed candidate yet. | Wait-chain behavior passes opt-in soak or receives explicit release approval. |
 
 ## Internal rollout and safety switches
 
