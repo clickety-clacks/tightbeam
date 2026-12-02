@@ -2905,23 +2905,18 @@ defmodule Tightbeam.Identity do
       |> Enum.filter(&archetype_identity_path?/1)
 
     owners =
-      if files == [],
-        do: %{},
-        else: Tightbeam.Identity.Provenance.owners_at_revision(identity_dir, revision)
+      Tightbeam.Identity.Provenance.owners_for_paths_at_revision(identity_dir, files, revision)
 
     candidates =
-      Enum.flat_map(files, fn path ->
+      Enum.zip_with(files, owners, fn path, owner ->
         short_name = Path.basename(path, ".toml")
-        owner = Tightbeam.Identity.Provenance.owner_in(owners, path)
 
-        [
-          %{
-            path: path,
-            short_name: short_name,
-            owner: owner,
-            name: Tightbeam.Identity.Provenance.qualify(owner, short_name)
-          }
-        ]
+        %{
+          path: path,
+          short_name: short_name,
+          owner: owner,
+          name: Tightbeam.Identity.Provenance.qualify(owner, short_name)
+        }
       end)
 
     case Enum.find(candidates, &(&1.name == requested_name)) do
