@@ -77,6 +77,7 @@ defmodule Tightbeam.Schema.RouteIdentifiers do
 
   defp swap_table(txn, table, ddl) do
     replacement = table <> "_route_identifiers_v1"
+
     prefix =
       Regex.compile!(
         ~s/\\ACREATE TABLE(?: IF NOT EXISTS)?\\s+(?:"#{table}"|#{table})\\s*\\(/,
@@ -142,8 +143,9 @@ defmodule Tightbeam.Schema.RouteIdentifiers do
     do: "INSERT INTO #{replacement} SELECT * FROM subagent_markers"
 
   defp verify_rows!(txn, source, target) do
-    if Txn.q(txn, "SELECT rowid, * FROM #{source} EXCEPT SELECT rowid, * FROM #{target} LIMIT 1") != [],
-      do: incompatible!("row data changed when rebuilding #{source}")
+    if Txn.q(txn, "SELECT rowid, * FROM #{source} EXCEPT SELECT rowid, * FROM #{target} LIMIT 1") !=
+         [],
+       do: incompatible!("row data changed when rebuilding #{source}")
   end
 
   defp open_constraints(ddl, columns) do
