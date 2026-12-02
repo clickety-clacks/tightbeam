@@ -1,6 +1,19 @@
 defmodule Tightbeam.SessionCustodyTransferTest do
   use Tightbeam.TestCase, async: false
 
+  setup do
+    previous = Application.get_env(:tightbeam, :wait_links_enabled)
+    Application.put_env(:tightbeam, :wait_links_enabled, true)
+
+    on_exit(fn ->
+      if is_nil(previous),
+        do: Application.delete_env(:tightbeam, :wait_links_enabled),
+        else: Application.put_env(:tightbeam, :wait_links_enabled, previous)
+    end)
+
+    :ok
+  end
+
   alias Tightbeam.{
     DB,
     Gateway,
@@ -245,6 +258,33 @@ defmodule Tightbeam.SessionCustodyTransferTest do
     end
   end
 
+  test "custody transfer updates the item version and decision wait target", ctx do
+    before_item =
+      Tightbeam.StateResources.query_work_item(ctx.db, "wi_transfer", %{
+        principal: {:user, "owner"}
+      })
+
+    Gateway.handlers(%{db: ctx.db})["session-custody-transfer"].(%{
+      principal: {:user, "owner"},
+      params: %{
+        from_session_key: "old",
+        to_session_key: "successor",
+        idempotency_key: "wait-link-transfer"
+      }
+    })
+
+    after_item =
+      Tightbeam.StateResources.query_work_item(ctx.db, "wi_transfer", %{
+        principal: {:user, "owner"}
+      })
+
+    assert after_item.row_version > before_item.row_version
+    principal = %{kind: "user", id: "owner", is_admin: false}
+    {:ok, request} = Tightbeam.WaitLinks.request(%{}, "decision", "dr_asked")
+    {:ok, page} = Tightbeam.WaitLinks.page(ctx.db, "decision", "dr_asked", principal, request)
+    assert hd(page.items).to["id"] == "successor"
+  end
+
   test "item ownership follows explicit open links, not transferred assignment membership", ctx do
     {:ok, _} =
       DB.query(ctx.db, """
@@ -286,7 +326,11 @@ defmodule Tightbeam.SessionCustodyTransferTest do
 
     assert version > 1
     assert rows(ctx.db, "SELECT * FROM work_items WHERE id<>'wi_bare' ORDER BY id") == before
-    assert rows(ctx.db, "SELECT workItemId FROM work_item_versions") == [["wi_bare"]]
+    # The other item keeps its owner; its transferred question still changes the wait summary.
+    assert rows(ctx.db, "SELECT workItemId FROM work_item_versions ORDER BY workItemId") == [
+             ["wi_bare"],
+             ["wi_transfer"]
+           ]
 
     assert rows(ctx.db, "SELECT holderKey FROM assignments WHERE id='asg_held'") == [
              ["successor"]
