@@ -66,7 +66,8 @@ defmodule Tightbeam.Conformance.GatewayCaptureTest do
         override = Enum.find(overlay["explicitTranscriptProviderOverlays"], fn item ->
           item["harness"] == harness and item["model"] == model
         end)
-        expected_provider = if override, do: override["provider"], else: row["expectedProvider"]
+        expected_rest_provider = row["expectedProvider"]
+        expected_provider = if override, do: override["provider"], else: expected_rest_provider
         {:appended, input} = Projection.append(ctx.db, %{session_key: session_key, role: "user", content: "Fixture input"})
         {:ok, []} = DB.query(ctx.db, "INSERT INTO turns(sessionKey,messageId,origin,prompt,harness,model,status,createdAt) VALUES (?, ?, 'process:fixture', 'Fixture input', ?, ?, 'delivered', 1000)", [session_key, input.id, harness, model])
         {:appended, reply} = Projection.append(ctx.db, %{session_key: session_key, role: "assistant", content: "Fixture reply", reply_to_message_id: input.id})
@@ -79,7 +80,7 @@ defmodule Tightbeam.Conformance.GatewayCaptureTest do
           |> Publisher.encode_wire_notice(%{})
           |> JSON.decode!()
         assert item["provider"] == expected_provider
-        %{item: item, firehose: notice, expectedProvider: expected_provider, expectedRestProvider: row["expectedProvider"]}
+        %{item: item, firehose: notice, expectedProvider: expected_provider, expectedRestProvider: expected_rest_provider}
       end
 
     page = get(ctx, port, "/api/sessions/#{URI.encode(session_key, &URI.char_unreserved?/1)}/messages?limit=50&tail=true")
