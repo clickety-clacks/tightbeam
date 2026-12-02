@@ -31,20 +31,30 @@ defmodule Tightbeam.Identity.Provenance do
     do: raise(ArgumentError, "identity base directory and relative path must be strings")
 
   @doc false
-  @spec owner_for_path_at_revision(String.t(), String.t(), String.t()) :: owner()
-  def owner_for_path_at_revision(base_dir, relative_path, revision)
-      when is_binary(base_dir) and is_binary(relative_path) and is_binary(revision) do
-    identity_dir = identity_dir(base_dir)
+  # Every receipt claim at `revision`. Each receipt read is a git process, so
+  # a caller resolving several paths at one revision reads the receipts once
+  # and resolves each path with `owner_in/2`.
+  @spec owners_at_revision(String.t(), String.t()) :: %{String.t() => [String.t()]}
+  def owners_at_revision(base_dir, revision) when is_binary(base_dir) and is_binary(revision) do
+    base_dir
+    |> identity_dir()
+    |> receipt_paths_at_revision(revision)
+    |> Enum.reduce(%{}, fn {_receipt_path, receipt}, owners ->
+      receipt.paths
+      |> Enum.map(&identity_relative_path!/1)
+      |> Enum.uniq()
+      |> Enum.reduce(owners, fn path, owners ->
+        Map.update(owners, path, [receipt.name], &[receipt.name | &1])
+      end)
+    end)
+  end
+
+  @doc false
+  @spec owner_in(%{String.t() => [String.t()]}, String.t()) :: owner()
+  def owner_in(owners, relative_path) when is_map(owners) and is_binary(relative_path) do
     path = identity_relative_path!(relative_path)
 
-    receipt_paths_at_revision(identity_dir, revision)
-    |> Enum.reduce(%{}, fn {_receipt_path, receipt}, owners ->
-      if Enum.any?(receipt.paths, &(identity_relative_path!(&1) == path)) do
-        Map.update(owners, path, [receipt.name], &[receipt.name | &1])
-      else
-        owners
-      end
-    end)
+    owners
     |> Map.get(path, [])
     |> Enum.uniq()
     |> Enum.sort()

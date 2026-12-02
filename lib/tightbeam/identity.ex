@@ -2904,16 +2904,15 @@ defmodule Tightbeam.Identity do
       |> String.split("\n", trim: true)
       |> Enum.filter(&archetype_identity_path?/1)
 
+    owners =
+      if files == [],
+        do: %{},
+        else: Tightbeam.Identity.Provenance.owners_at_revision(identity_dir, revision)
+
     candidates =
       Enum.flat_map(files, fn path ->
         short_name = Path.basename(path, ".toml")
-
-        owner =
-          Tightbeam.Identity.Provenance.owner_for_path_at_revision(
-            identity_dir,
-            path,
-            revision
-          )
+        owner = Tightbeam.Identity.Provenance.owner_in(owners, path)
 
         [
           %{
