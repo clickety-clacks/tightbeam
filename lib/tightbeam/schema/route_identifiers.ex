@@ -17,15 +17,17 @@ defmodule Tightbeam.Schema.RouteIdentifiers do
   def checked_tables, do: @checked_tables
 
   def upgrade(db) do
-    changes =
-      Enum.any?(@tables, fn {table, columns} ->
-        {:ok, [[ddl]]} =
-          DB.query(db, "SELECT sql FROM sqlite_master WHERE type='table' AND name=?1", [table])
+    if rebuild_required?(db), do: rebuild(db), else: :ok
+  end
 
-        open_constraints(ddl, columns) != ddl
-      end)
+  @doc false
+  def rebuild_required?(db) do
+    Enum.any?(@tables, fn {table, columns} ->
+      {:ok, [[ddl]]} =
+        DB.query(db, "SELECT sql FROM sqlite_master WHERE type='table' AND name=?1", [table])
 
-    if changes, do: rebuild(db), else: :ok
+      open_constraints(ddl, columns) != ddl
+    end)
   end
 
   defp rebuild(db) do

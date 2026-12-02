@@ -62,6 +62,11 @@ defmodule Tightbeam.Escalation do
                 AND assignmentId IS NULL AND deadlineAt IS NULL))
   """
 
+  @doc false
+  def coordinator_operator_schema_current?(ddl) do
+    String.contains?(ddl, String.trim_trailing(@process_operator_check))
+  end
+
   def ensure_coordinator_operator_schema(db) do
     case DB.migration_transaction(
            db,
@@ -72,7 +77,7 @@ defmodule Tightbeam.Escalation do
              [[ddl]] = Txn.q(txn, "SELECT sql FROM sqlite_master WHERE name='decision_requests'")
              process_check = String.trim_trailing(@process_operator_check)
 
-             unless String.contains?(ddl, process_check) do
+             unless coordinator_operator_schema_current?(ddl) do
                # Change only the operator CHECK. Existing rows, indexes, and triggers stay in place.
                case Regex.scan(@session_operator_check, ddl) do
                  [[_check, _prefix]] ->

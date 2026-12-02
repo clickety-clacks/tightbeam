@@ -1,0 +1,273 @@
+defmodule Tightbeam.Schema.UpgradePlan do
+  @moduledoc false
+
+  alias Tightbeam.{DB, ProviderAccounts}
+  alias Tightbeam.DB.Txn
+  alias Tightbeam.Schema
+  alias Tightbeam.Schema.RouteIdentifiers
+
+  @marker_tables [
+    supervision_receipt_cancellation: "supervision_receipt_cancellation_epoch",
+    wake_delivery: "wake_delivery_backfill",
+    hot_query_indexes: "hot_query_indexes_migration",
+    retired_workspace_cleanup: "retired_workspace_cleanup_migration",
+    ephemeral: "ephemeral_migration",
+    cron_wake: "cron_wake_migration"
+  ]
+
+  @liveness_markers [
+    health_redelivery_cycle: "harness-health-cycle-redelivery/v1",
+    terminal_row_reactions: "terminal-row-reactions/v1",
+    terminal_row_reaction_receipts: "terminal-row-reaction-receipts/v1",
+    harness_health_recovery_schedules: "harness-health-recovery-schedules/v1",
+    harness_recovery_notices: "harness-recovery-notices/v1",
+    pending_recognition: "0.1.9/pending-recognition-v1",
+    pending_recognition_fact_wait: "0.1.15/pending-recognition-fact-wait-v1",
+    row_reaction_cancellation: "row-reaction-cancellation/v1",
+    retirement_cancellation: "retirement-continuation-cancellation/v1"
+  ]
+
+  @doc false
+  def snapshot(db) do
+    DB.read_transaction!(db, fn txn ->
+      [[stamp]] = Txn.q(txn, "SELECT shape FROM schema_stamp")
+
+      markers =
+        Map.new(@marker_tables, fn {step, table} ->
+          applied? =
+            case step do
+              :supervision_receipt_cancellation -> table_exists?(txn, table)
+              _ -> table_exists?(txn, table) and Txn.q(txn, "SELECT id FROM #{table}") != []
+            end
+
+          {step, applied?}
+        end)
+
+      markers =
+        Map.put(
+          markers,
+          :effort_holder_activity_cancellation,
+          Schema.effort_holder_activity_cancellation_active?(txn)
+        )
+
+      liveness_markers =
+        Map.new(@liveness_markers, fn {step, marker} ->
+          {step,
+           table_exists?(txn, "supervision_liveness_migrations") and
+             Txn.q(
+               txn,
+               "SELECT 1 FROM supervision_liveness_migrations WHERE migrationId=?1",
+               [marker]
+             ) == [[1]]}
+        end)
+
+      %{
+        stamp: stamp,
+        markers: Map.merge(markers, liveness_markers),
+        stored_shapes:
+          Map.put(
+            Schema.stored_upgrade_shapes(txn),
+            :toplines_titles,
+            toplines_shape(txn)
+          ),
+        route_identifiers_rebuild?: RouteIdentifiers.rebuild_required?(txn),
+        provider_accounts: provider_accounts_shape(txn),
+        harness_health: harness_health_shape(txn)
+      }
+    end)
+  end
+
+  @doc false
+  def plan(%{stamp: stamp} = snapshot) do
+    [current | supported] = Schema.guard_compatible_stamps()
+
+    if stamp == current or stamp in supported do
+      schedule =
+        Schema.stamped_upgrade_steps()
+        |> insert_before(:cursor_provider, [
+          {:harness_health, :bootstrap},
+          {:marker, :health_redelivery_cycle},
+          {:stored_shape, :work_item_body, :present}
+        ])
+        |> insert_before(:stale_turn_settlement, [{:harness_health, :after_cannot_proceed}])
+        |> insert_before(:assignment_source_replacement, [
+          {:marker, :supervision_receipt_cancellation}
+        ])
+        |> insert_before(:notice_source_payload, [
+          {:stored_shape, :assignment_parent, :current},
+          {:stored_shape, :turn_chat_provenance, :current},
+          {:stored_shape, :neutral_turn_trigger_source, :current},
+          {:stored_shape, :notice_batch_chat_message_format, :current},
+          {:marker, :terminal_row_reactions},
+          {:marker, :terminal_row_reaction_receipts},
+          {:marker, :harness_health_recovery_schedules},
+          {:marker, :harness_recovery_notices},
+          {:stored_shape, :toplines_titles, "standalone-toplines-v6"},
+          {:stored_shape, :supervision_batch_delivery_guards, :current},
+          {:stored_shape, :wake_retry_source_scope, :source_scoped}
+        ])
+        |> insert_before(:decision_request_row_schema, [
+          {:marker, :wake_delivery},
+          {:stored_shape, :continuation_retry_guard, :current}
+        ])
+        |> insert_before(:evidence_release, [
+          {:marker, :hot_query_indexes},
+          {:marker, :retired_workspace_cleanup},
+          {:marker, :ephemeral},
+          {:marker, :cron_wake},
+          {:marker, :pending_recognition},
+          {:marker, :pending_recognition_fact_wait},
+          {:marker, :effort_holder_activity_cancellation},
+          {:marker, :row_reaction_cancellation}
+        ])
+        |> insert_before(:session_custody, [
+          {:stored_shape, :retirement_parent_moves, :current},
+          {:marker, :retirement_cancellation}
+        ])
+
+      {^current, reversed} =
+        Enum.reduce(schedule, {stamp, []}, fn
+          {name, predecessor, successor}, {predecessor, selected} ->
+            {successor, [step(name, :schema_stamp, predecessor, successor) | selected]}
+
+          {:marker, name}, {stamp, selected} ->
+            {stamp, [marker_step(snapshot, name) | selected]}
+
+          {:harness_health, phase}, {stamp, selected} ->
+            {stamp, [harness_health_step(snapshot, stamp, phase) | selected]}
+
+          {:stored_shape, name, target}, {stamp, selected} ->
+            {stamp, [stored_shape_step(snapshot, name, target) | selected]}
+
+          _, state ->
+            state
+        end)
+
+      selected = reversed |> Enum.reject(&is_nil/1) |> Enum.reverse()
+
+      last =
+        Enum.flat_map([:message_submitter, :running_model], fn name ->
+          List.wrap(stored_shape_step(snapshot, name, :current))
+        end) ++
+          route_identifiers_step(snapshot) ++
+          Enum.flat_map([:compactor_model_rate_limit_source, :coordinator_operator], fn name ->
+            List.wrap(stored_shape_step(snapshot, name, :current))
+          end) ++ provider_accounts_step(snapshot.provider_accounts)
+
+      {:ok, selected ++ last}
+    else
+      {:error, {:unsupported_schema_stamp, stamp}}
+    end
+  end
+
+  defp marker_step(snapshot, name) do
+    unless Map.fetch!(snapshot.markers, name) do
+      discriminator =
+        if marker = @liveness_markers[name],
+          do: {"supervision_liveness_migrations", marker},
+          else:
+            Keyword.get(
+              @marker_tables,
+              name,
+              "effort_holder_activity_cancellation_epoch"
+            )
+
+      step(name, {:marker, discriminator}, :missing, :present)
+    end
+  end
+
+  defp stored_shape_step(snapshot, name, target) do
+    predecessor = Map.fetch!(snapshot.stored_shapes, name)
+
+    unless predecessor in [target, :absent, :incompatible] or
+             (name == :toplines_titles and predecessor != "standalone-toplines-v5") do
+      step(name, {:stored_shape, name}, predecessor, target)
+    end
+  end
+
+  defp route_identifiers_step(%{route_identifiers_rebuild?: true}) do
+    [step(:route_identifiers, {:stored_shape, :route_identifiers}, :restricted, :open)]
+  end
+
+  defp route_identifiers_step(%{route_identifiers_rebuild?: false}), do: []
+
+  defp insert_before(steps, migration, additions) do
+    {earlier, later} = Enum.split_while(steps, &(elem(&1, 0) != migration))
+    earlier ++ additions ++ later
+  end
+
+  defp step(name, selected_by, predecessor, target) do
+    %{name: name, selected_by: selected_by, predecessor: predecessor, target: target}
+  end
+
+  defp harness_health_shape(txn) do
+    if table_exists?(txn, "harness_health_schema_stamp") do
+      case Txn.q(txn, "SELECT shape FROM harness_health_schema_stamp") do
+        [[shape]] -> shape
+        [] -> :unstamped_objects
+      end
+    else
+      if Txn.q(txn, "SELECT name FROM sqlite_schema WHERE name GLOB 'harness_health_*' LIMIT 1") ==
+           [],
+         do: :absent,
+         else: :unstamped_objects
+    end
+  end
+
+  defp harness_health_step(snapshot, "cannot-proceed-v1-019", phase) do
+    bootstrap? = snapshot.stamp == "cannot-proceed-v1-019"
+
+    if snapshot.harness_health in [:absent, :unstamped_objects] and
+         bootstrap? == (phase == :bootstrap) do
+      step(
+        :harness_health,
+        {:marker, "harness_health_schema_stamp"},
+        snapshot.harness_health,
+        "harness-health-other-v1-019"
+      )
+    end
+  end
+
+  defp harness_health_step(_snapshot, _stamp, _phase), do: nil
+
+  defp provider_accounts_shape(txn) do
+    if ProviderAccounts.enabled?() do
+      if table_exists?(txn, "provider_account_schema_stamp") do
+        case Txn.q(txn, "SELECT shape FROM provider_account_schema_stamp") do
+          [[shape]] -> shape
+          [] -> :missing
+        end
+      else
+        :missing
+      end
+    else
+      :disabled
+    end
+  end
+
+  defp provider_accounts_step(:missing) do
+    [
+      step(
+        :provider_accounts,
+        {:marker, "provider_account_schema_stamp"},
+        :missing,
+        "provider-accounts-v1"
+      )
+    ]
+  end
+
+  defp provider_accounts_step(_shape), do: []
+
+  defp toplines_shape(txn) do
+    if table_exists?(txn, "topline_schema_stamp") do
+      [[shape]] = Txn.q(txn, "SELECT shape FROM topline_schema_stamp WHERE singleton=1")
+      shape
+    else
+      :absent
+    end
+  end
+
+  defp table_exists?(txn, table) do
+    Txn.q(txn, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1", [table]) == [[1]]
+  end
+end
