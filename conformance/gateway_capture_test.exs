@@ -55,6 +55,7 @@ defmodule Tightbeam.Conformance.GatewayCaptureTest do
     session_item = JSON.decode!(session_detail.resp_body)["item"]
     session_event =
       Publisher.committed_notice("session.updated", StateResources.query_session(ctx.db, session_key), %{})
+      |> Map.merge(%{"type" => "change", "schemaVersion" => 2, "subscriptionId" => "conformance", "seq" => 1})
       |> Publisher.encode_wire_notice(%{})
       |> JSON.decode!()
 
