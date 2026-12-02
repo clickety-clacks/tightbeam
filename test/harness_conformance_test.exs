@@ -62,17 +62,15 @@ defmodule Tightbeam.HarnessConformanceTest do
 
   for harness <- @harnesses do
     test "#{inspect(harness)} satisfies every manifest conformance vector" do
-      if unquote(harness) == Harness.Antigravity do
-        prior = Application.fetch_env(:tightbeam, :antigravity_interactive)
-        Application.put_env(:tightbeam, :antigravity_interactive, false)
+      prior = Application.fetch_env(:tightbeam, :antigravity_interactive)
+      Application.put_env(:tightbeam, :antigravity_interactive, false)
 
-        on_exit(fn ->
-          case prior do
-            {:ok, value} -> Application.put_env(:tightbeam, :antigravity_interactive, value)
-            :error -> Application.delete_env(:tightbeam, :antigravity_interactive)
-          end
-        end)
-      end
+      on_exit(fn ->
+        case prior do
+          {:ok, value} -> Application.put_env(:tightbeam, :antigravity_interactive, value)
+          :error -> Application.delete_env(:tightbeam, :antigravity_interactive)
+        end
+      end)
 
       vectors = unquote(harness).conformance_vectors()
 

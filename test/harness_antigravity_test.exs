@@ -128,13 +128,17 @@ defmodule Tightbeam.Harness.AntigravityTest do
     File.mkdir_p!(agents)
     File.write!(hooks_path, JSON.encode!(native))
 
-    assert :ok = Antigravity.project_identity(home, cwd, "first identity")
-    wiring = Antigravity.identity_wiring(home, cwd)
+    python = System.find_executable("python3")
+    assert is_binary(python)
+    opts = [python: python]
+    wiring = %{Antigravity.identity_wiring(home, cwd) | python: python}
+
+    assert :ok = Antigravity.project_identity(home, cwd, "first identity", opts)
     first = Antigravity.identity_digest("first identity")
     second = Antigravity.identity_digest("second identity")
     assert :ok = Antigravity.check_identity_wiring(cwd, wiring, first)
 
-    assert :ok = Antigravity.project_identity(home, cwd, "second identity")
+    assert :ok = Antigravity.project_identity(home, cwd, "second identity", opts)
     assert :ok = Antigravity.check_identity_wiring(cwd, wiring, second)
     assert {:error, :antigravity_identity_hook_unverified} =
              Antigravity.check_identity_wiring(cwd, wiring, first)
@@ -145,7 +149,7 @@ defmodule Tightbeam.Harness.AntigravityTest do
     File.write!(hooks_path, JSON.encode!(forged))
 
     assert {:error, :antigravity_identity_hook_unverified} =
-             Antigravity.project_identity(home, cwd, "third identity")
+             Antigravity.project_identity(home, cwd, "third identity", opts)
 
     assert JSON.decode!(File.read!(hooks_path)) == forged
     assert File.read!(wiring.identity) == "second identity"
@@ -153,7 +157,7 @@ defmodule Tightbeam.Harness.AntigravityTest do
     File.rm!(hooks_path)
     assert :ok = File.ln_s(wiring.identity, hooks_path)
     assert {:error, :antigravity_identity_hook_unverified} =
-             Antigravity.project_identity(home, cwd, "third identity")
+             Antigravity.project_identity(home, cwd, "third identity", opts)
 
     assert File.read_link!(hooks_path) == wiring.identity
     assert File.read!(wiring.identity) == "second identity"
@@ -173,7 +177,7 @@ defmodule Tightbeam.Harness.AntigravityTest do
       assert File.read!(wiring.identity) == "second identity"
     end
 
-    assert :ok = Antigravity.project_identity(home, cwd, "third identity")
+    assert :ok = Antigravity.project_identity(home, cwd, "third identity", opts)
   end
 
   test "direct classification is bound to the current durable turn" do
