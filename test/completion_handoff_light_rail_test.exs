@@ -1554,9 +1554,13 @@ defmodule Tightbeam.CompletionHandoffLightRailTest do
     {_parent, child, root} = completed_child(ctx)
     forget_reaction_ledger!(ctx.db)
     assert :ok = Tightbeam.RowReactions.recover(ctx.db)
-    assert adopted = Enum.find(terminal_notices(ctx.db), &(&1.wake_id == root.wake_id))
+    assert [adopted] = terminal_notices(ctx.db)
     assert adopted.wake_id == root.wake_id
     assert adopted.due_at == root.due_at
+    assert adopted.session_key == root.session_key
+    assert adopted.prompt == root.prompt
+    assert adopted.state == "pending"
+    assert NoticeBatcher.source_refs(ctx.db, root.wake_id) == []
 
     assert {:ok, {:ok, replay}} =
              DB.transaction(
@@ -1566,10 +1570,16 @@ defmodule Tightbeam.CompletionHandoffLightRailTest do
 
     assert replay.wake_id == root.wake_id
     assert :ok = Tightbeam.RowReactions.recover(ctx.db)
-    assert Enum.count(terminal_notices(ctx.db), &(&1.wake_id == root.wake_id)) == 1
+    assert [^adopted] = terminal_notices(ctx.db)
     start_scheduler(ctx.db)
     assert :ok = Wakes.fire_due(ctx.scheduler)
-    assert_delivered_carrier(ctx.db, root.wake_id)
+    carrier = assert_delivered_carrier(ctx.db, root.wake_id)
+    assert Wakes.get(ctx.db, carrier).session_key == root.session_key
+    assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+    assert :ok = Wakes.fire_due(ctx.scheduler)
+    assert assert_delivered_carrier(ctx.db, root.wake_id) == carrier
+    assert [%{wake_id: root_id}] = terminal_notices(ctx.db)
+    assert root_id == root.wake_id
     assert [_] = pending_reminders(ctx.db, root.wake_id)
   end
 
@@ -1605,6 +1615,9 @@ defmodule Tightbeam.CompletionHandoffLightRailTest do
     assert [adopted] = pending_reminders(ctx.db, root.wake_id)
     assert adopted.wake_id == reminder.wake_id
     assert adopted.due_at == reminder.due_at
+    assert adopted.session_key == reminder.session_key
+    assert adopted.prompt == reminder.prompt
+    assert NoticeBatcher.source_refs(ctx.db, adopted.wake_id) == []
 
     delivery_event_id = "wake-delivery:#{root.wake_id}:#{delivery_seq}"
 

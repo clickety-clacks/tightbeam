@@ -2301,6 +2301,8 @@ defmodule Tightbeam.RulesTest do
 
     Rules.load!(ctx.base_dir, Map.keys(ctx.handlers))
 
+    earliest_due = System.system_time(:millisecond)
+
     request =
       Escalation.operator_ask(
         ctx.db,
@@ -2318,6 +2320,13 @@ defmodule Tightbeam.RulesTest do
     assert wake.session_key == recipient.session_key
     assert wake.prompt == "Investigate decision #{request.id}"
     assert wake.origin == "remedy:filing-notice"
+    assert wake.due_at in earliest_due..System.system_time(:millisecond)
+
+    digest =
+      :crypto.hash(:sha256, "filing-notice\0" <> request.id)
+      |> Base.encode16(case: :lower)
+
+    assert wake.wake_id == "w_rule_" <> digest
 
     assert {:ok, [[fact_id]]} =
              DB.query(ctx.db, "SELECT id FROM condition_facts WHERE scope=?1", [request.id])
@@ -2389,6 +2398,40 @@ defmodule Tightbeam.RulesTest do
              )
 
     assert same_wake.wake_id == wake.wake_id
+
+    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
+    start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
+
+    assert {:ok, _} =
+             DB.transaction(ctx.db, fn txn ->
+               Gateway.deliver_prompt_in_txn(txn, wake.session_key, wake.origin, wake.prompt,
+                 wake_id: wake.wake_id,
+                 sender: wake.origin,
+                 target_gate: wake,
+                 fire_wake_in_txn: true
+               )
+             end)
+
+    _ = Tightbeam.NoticeBatcher.recover(ctx.db, System.system_time(:millisecond) + 60_000)
+    assert {:ok, :ok} = DB.transaction(ctx.db, &Wakes.row_commit_in_txn(&1, [transition]))
+    assert Wakes.get(ctx.db, wake.wake_id).state == "fired"
+    refute Enum.any?(Wakes.list_pending(ctx.db), &(&1.origin == wake.origin))
+
+    assert {:ok, [[wake_id, session_key, "fired", due_at, seq]]} =
+             DB.query(
+               ctx.db,
+               """
+               SELECT w.wakeId, t.sessionKey, w.state, w.dueAt, t.seq
+               FROM wakes w LEFT JOIN turns t ON t.seq=w.deliveredTurnSeq
+               WHERE w.origin=?1
+               """,
+               [wake.origin]
+             )
+
+    assert wake_id == wake.wake_id
+    assert session_key == wake.session_key
+    assert due_at == wake.due_at
+    assert is_integer(seq)
   end
 
   test "refused operator ask does not publish a fabricated supersession", ctx do
