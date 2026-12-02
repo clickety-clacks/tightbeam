@@ -7,6 +7,7 @@ defmodule Tightbeam.Acp.AdapterTest do
   alias Tightbeam.Acp.Adapter
   alias Tightbeam.{Archetypes, DB, Devices, Identity, Ledger, Projection, TurnEvents}
   alias Tightbeam.Firehose.Hub
+  alias Tightbeam.Harness.Antigravity
   alias Tightbeam.Model
   alias Tightbeam.ErrorDiagnostic
 
@@ -358,7 +359,8 @@ defmodule Tightbeam.Acp.AdapterTest do
       case "session/new": {
         newCalls += 1;
         capture(m);
-        const sid = gateMode !== "none" && gateMode !== "delay-setup" && newCalls === 1 ? "probe-sess" : "sess-1";
+        const sid = failMode === "strict-resume-lifecycle" && newCalls > 1 ? "sess-" + newCalls :
+          gateMode !== "none" && gateMode !== "delay-setup" && newCalls === 1 ? "probe-sess" : "sess-1";
         models[sid] = models[sid] || "haiku";
         offeredModels[sid] = [...offeredModelMenu];
         liveSessions.add(sid);
@@ -762,20 +764,78 @@ defmodule Tightbeam.Acp.AdapterTest do
     end
   end
 
+  defp antigravity_test_wiring(workspace) do
+    File.mkdir_p!(Path.join(workspace, ".agents"))
+    wrapper = Path.join(workspace, "pre_invocation.py")
+    File.write!(wrapper, Antigravity.identity_hook_source())
+    %{
+      python: System.find_executable("python3"),
+      wrapper: wrapper,
+      identity: Path.join(workspace, "identity")
+    }
+  end
+
+  defp wire_antigravity_identity(workspace, wiring, guidance) do
+    File.write!(wiring.identity, guidance)
+    digest = Antigravity.identity_digest(guidance)
+
+    {hooks, 0} =
+      System.cmd(wiring.python, [
+        "-I",
+        wiring.wrapper,
+        "definition",
+        wiring.python,
+        workspace,
+        wiring.identity,
+        digest
+      ])
+
+    File.write!(Path.join(workspace, ".agents/hooks.json"), hooks)
+  end
+
+  test "Antigravity refuses an incompatible policy before transport launch" do
+    parent = self()
+
+    opts = [
+      harness: :antigravity,
+      session_policy: :legacy,
+      identity_hooks: %{"/tmp" => %{}},
+      cwd: "/tmp"
+    ]
+
+    spawn(fn ->
+      Process.flag(:trap_exit, true)
+      # No cmd is supplied. An attempt to enter Conn would fail on that key.
+      {:ok, adapter} = Adapter.start_link(opts)
+
+      receive do
+        {:EXIT, ^adapter, reason} -> send(parent, {:antigravity_boot_exit, reason})
+      end
+    end)
+
+    assert_receive {:antigravity_boot_exit, reason}, 2_000
+    assert inspect(reason) =~ "Antigravity launch requires native policy"
+  end
+
   test "synthetic cold resume retains context and projects fresh identity before first prompt" do
     workspace =
       Path.join(System.tmp_dir!(), "antigravity-fixture-#{System.unique_integer([:positive])}")
 
     File.mkdir!(workspace)
     on_exit(fn -> File.rm_rf!(workspace) end)
+    other = Path.join(workspace, "separate-workspace")
+    wiring = antigravity_test_wiring(workspace)
+    other_wiring = antigravity_test_wiring(other)
+    wire_antigravity_identity(workspace, wiring, "first identity")
 
     projection = fn sid, guidance ->
       File.write(Path.join(workspace, "guidance-" <> sid), guidance)
     end
 
     opts = [
+      harness: :antigravity,
       fail_mode: "strict-resume-lifecycle",
-      session_policy: :native,
+      identity_hooks: %{workspace => wiring, other => other_wiring},
       gate_mode: "stall-turn",
       probe: false,
       synthetic_workspace: workspace,
@@ -784,7 +844,21 @@ defmodule Tightbeam.Acp.AdapterTest do
 
     {first, first_capture} = start_adapter(opts)
     assert {:ok, sid} = Adapter.new_session(first, nil, workspace, [], "first identity")
+    assert {:error, :antigravity_identity_hook_unverified} =
+             Adapter.new_session(first, nil, other, [], "other identity")
+
+    wire_antigravity_identity(other, other_wiring, "other identity")
+    assert {:ok, other_sid} = Adapter.new_session(first, nil, other, [], "other identity")
+    refute sid == other_sid
+    assert {:ok, %{text: "other identity"}} = Adapter.prompt(first, other_sid, "separate")
     assert {:ok, %{text: "first identity"}} = Adapter.prompt(first, sid, "remember this")
+
+    File.rm!(Path.join(workspace, ".agents/hooks.json"))
+    assert {:error, {:acp_request_not_dispatched, :antigravity_identity_hook_unverified}} =
+             Adapter.prompt(first, sid, "must not dispatch")
+
+    assert Enum.count(captured_requests(first_capture), &(&1["method"] == "session/new")) == 2
+    assert Enum.count(captured_requests(first_capture), &(&1["method"] == "session/prompt")) == 2
 
     monitor = Process.monitor(first)
     Adapter.request_close(first)
@@ -792,6 +866,13 @@ defmodule Tightbeam.Acp.AdapterTest do
 
     File.rm!(Path.join(workspace, "guidance-" <> sid))
     {second, capture} = start_adapter(opts)
+    wire_antigravity_identity(workspace, wiring, "first identity")
+
+    assert {:error, :antigravity_identity_hook_unverified} =
+             Adapter.load_session(second, sid, nil, workspace, [], "resumed identity: ")
+
+    refute Enum.any?(captured_requests(capture), &(&1["method"] == "session/resume"))
+    wire_antigravity_identity(workspace, wiring, "resumed identity: ")
 
     assert {:ok, :unknown} =
              Adapter.load_session(second, sid, nil, workspace, [], "resumed identity: ")
@@ -967,7 +1048,6 @@ defmodule Tightbeam.Acp.AdapterTest do
     adapter_opts =
       [
         harness: harness,
-        session_policy: opts[:session_policy],
         cmd: [
           System.find_executable("node"),
           path,
@@ -980,6 +1060,7 @@ defmodule Tightbeam.Acp.AdapterTest do
         cwd: "/tmp",
         name: :"adapter_#{System.unique_integer([:positive])}"
       ]
+      |> Keyword.merge(Keyword.take(opts, [:session_policy, :identity_hooks]))
       |> then(fn adapter_opts ->
         case Keyword.fetch(opts, :db) do
           {:ok, db} -> Keyword.put(adapter_opts, :db, db)

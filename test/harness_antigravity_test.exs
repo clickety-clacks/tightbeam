@@ -99,22 +99,31 @@ defmodule Tightbeam.Harness.AntigravityTest do
     File.write!(wrapper, Antigravity.identity_hook_source())
 
     wiring = %{python: python, wrapper: wrapper, identity: identity}
+    guidance = "fixture identity"
+    digest = Antigravity.identity_digest(guidance)
+    File.write!(identity, guidance)
 
     assert {:error, :antigravity_identity_hook_unverified} =
-             Antigravity.check_identity_wiring(root, wiring)
+             Antigravity.check_identity_wiring(root, wiring, digest)
 
-    {body, 0} = System.cmd(python, ["-I", wrapper, "definition", python, root, identity])
+    {body, 0} =
+      System.cmd(python, ["-I", wrapper, "definition", python, root, identity, digest])
     native = %{"native" => %{"enabled" => false}}
     configured = Map.merge(native, JSON.decode!(body))
     File.write!(hooks, JSON.encode!(configured))
 
-    assert :ok = Antigravity.check_identity_wiring(root, wiring)
+    assert :ok = Antigravity.check_identity_wiring(root, wiring, digest)
     assert JSON.decode!(File.read!(hooks)) == configured
 
+    File.write!(identity, "stale guidance")
+    assert {:error, :antigravity_identity_hook_unverified} =
+             Antigravity.check_identity_wiring(root, wiring, digest)
+
+    File.write!(identity, guidance)
     File.write!(hooks, JSON.encode!(put_in(configured, ["tightbeam-identity", "enabled"], false)))
 
     assert {:error, :antigravity_identity_hook_unverified} =
-             Antigravity.check_identity_wiring(root, wiring)
+             Antigravity.check_identity_wiring(root, wiring, digest)
   end
 
   test "runtime discovery refuses relative paths and changed executable bytes" do

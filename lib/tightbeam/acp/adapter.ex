@@ -23,6 +23,7 @@ defmodule Tightbeam.Acp.Adapter do
   require Logger
   alias Tightbeam.{ErrorDiagnostic, Harness, Model}
   alias Tightbeam.Acp.{Conn, ContextUsage}
+  alias Tightbeam.Harness.Antigravity
 
   # Residency calls queue behind handle_continue while ACP boots. A healthy
   # adapter can take longer than any fixed boot budget; its exit resolves calls.
@@ -64,6 +65,8 @@ defmodule Tightbeam.Acp.Adapter do
     :on_subagent_event,
     :on_running_model,
     :launch_identity_status,
+    :identity_hooks,
+    identity_sessions: %{},
     reopen_method: {:ok, "session/load"},
     close_supported: true,
     preserve_native_policy: false,
@@ -492,19 +495,25 @@ defmodule Tightbeam.Acp.Adapter do
     end
   end
 
+  defp adapter_harness(:antigravity), do: Antigravity
+  defp adapter_harness(harness), do: Harness.module!(harness)
+
+  defp preserve_native_policy!(:antigravity, opts) do
+    with policy when policy in [:error, {:ok, :native}] <- Keyword.fetch(opts, :session_policy),
+         hooks when is_map(hooks) and map_size(hooks) > 0 <- opts[:identity_hooks],
+         false <- Keyword.has_key?(opts, :probe_cwd) do
+      true
+    else
+      _ -> raise ArgumentError, "Antigravity launch requires native policy and workspace identity wiring"
+    end
+  end
+
+  defp preserve_native_policy!(_harness, opts), do: opts[:session_policy] == :native
+
   defp boot(opts, stderr_path, offset) do
     harness = Keyword.fetch!(opts, :harness)
-
-    if harness == :antigravity do
-      case Tightbeam.Harness.Antigravity.check_identity_wiring(opts[:cwd], opts[:identity_hook]) do
-        :ok -> :ok
-        {:error, reason} -> raise ArgumentError, "Antigravity launch refused: #{reason}"
-      end
-    end
-
-    module = Harness.module!(harness)
-    preset = module.session_config(%{}, "")
-    preserve_native_policy = opts[:session_policy] == :native
+    preserve_native_policy = preserve_native_policy!(harness, opts)
+    preset = adapter_harness(harness).session_config(%{}, "")
 
     # A LAUNCH waits out adapter provisioning in flight for this host (a
     # no-op call in the permanent steady state): npm churn in the shared
@@ -573,6 +582,7 @@ defmodule Tightbeam.Acp.Adapter do
       conn: conn,
       preset: preset,
       preserve_native_policy: preserve_native_policy,
+      identity_hooks: opts[:identity_hooks],
       harness: harness,
       cwd: Keyword.fetch!(opts, :cwd),
       stderr_path: stderr_path,
@@ -758,6 +768,7 @@ defmodule Tightbeam.Acp.Adapter do
 
     residency = [
       :known,
+      :identity_sessions,
       :models,
       :context_usage,
       :unprompted,
@@ -937,6 +948,7 @@ defmodule Tightbeam.Acp.Adapter do
         state = %{
           state
           | known: MapSet.delete(state.known, sid),
+            identity_sessions: Map.delete(state.identity_sessions, sid),
             models: Map.delete(state.models, sid),
             context_usage: Map.delete(state.context_usage, sid),
             tool_turns: Map.delete(state.tool_turns, sid),
@@ -1134,14 +1146,59 @@ defmodule Tightbeam.Acp.Adapter do
     end
   end
 
-  defp new_session_reply(
+  defp session_identity(%{harness: :antigravity} = state, cwd, guidance)
+       when is_binary(guidance) do
+    digest = Antigravity.identity_digest(guidance)
+
+    with :ok <- Antigravity.check_identity_wiring(cwd, state.identity_hooks[cwd], digest),
+         do: {:ok, {cwd, digest}}
+  end
+
+  defp session_identity(%{harness: :antigravity}, _cwd, _guidance),
+    do: {:error, :antigravity_identity_hook_unverified}
+
+  defp session_identity(_state, _cwd, _guidance), do: {:ok, nil}
+
+  defp remember_identity(state, _sid, nil), do: state
+  defp remember_identity(state, sid, binding), do: put_in(state.identity_sessions[sid], binding)
+
+  defp verify_prompt_identity(%{harness: :antigravity} = state, sid) do
+    case state.identity_sessions[sid] do
+      {cwd, digest} -> Antigravity.check_identity_wiring(cwd, state.identity_hooks[cwd], digest)
+      nil -> {:error, :antigravity_identity_hook_unverified}
+    end
+  end
+
+  defp verify_prompt_identity(_state, _sid), do: :ok
+
+  defp new_session_reply(state, model, cwd, mcp_servers, guidance, timeout, report_cleanup?) do
+    case session_identity(state, cwd, guidance) do
+      {:ok, identity} ->
+        new_verified_session_reply(
+          state,
+          model,
+          cwd,
+          mcp_servers,
+          guidance,
+          timeout,
+          report_cleanup?,
+          identity
+        )
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
+    end
+  end
+
+  defp new_verified_session_reply(
          state,
          model,
          cwd,
          mcp_servers,
          guidance,
          request_timeout,
-         report_cleanup?
+         report_cleanup?,
+         identity
        ) do
     session = %{cwd: cwd}
 
@@ -1161,7 +1218,7 @@ defmodule Tightbeam.Acp.Adapter do
            %{
              cwd: cwd,
              mcpServers: mcp_servers,
-             _meta: Harness.module!(state.harness).session_config(session, guidance).meta
+             _meta: adapter_harness(state.harness).session_config(session, guidance).meta
            },
            timeout: create_timeout,
            diagnostic: true
@@ -1185,6 +1242,7 @@ defmodule Tightbeam.Acp.Adapter do
             state
             |> put_in([Access.key(:known)], MapSet.put(state.known, sid))
             |> remember_model(sid, applied_model)
+            |> remember_identity(sid, identity)
             |> remember_switchable_models(sid, result)
             |> remember_config_options(sid, result)
             |> remember_reported_config(sid, reported)
@@ -1230,8 +1288,11 @@ defmodule Tightbeam.Acp.Adapter do
   end
 
   defp load_session_reply(state, sid, model, cwd, mcp_servers, guidance, request_timeout) do
+    state = %{state | identity_sessions: Map.delete(state.identity_sessions, sid)}
+
     with {:ok, method} <- state.reopen_method,
-         :ok <- project_guidance(state, sid, guidance) do
+         :ok <- project_guidance(state, sid, guidance),
+         {:ok, identity} <- session_identity(state, cwd, guidance) do
       case Conn.request(
              state.conn,
              method,
@@ -1252,6 +1313,7 @@ defmodule Tightbeam.Acp.Adapter do
               |> put_in([Access.key(:models)], Map.delete(state.models, sid))
               |> put_in([Access.key(:context_usage)], Map.delete(state.context_usage, sid))
               |> put_in([Access.key(:unprompted)], MapSet.delete(state.unprompted, sid))
+              |> remember_identity(sid, identity)
               |> remember_switchable_models(sid, result)
               |> remember_config_options(sid, result)
               |> put_in([Access.key(:chunks), sid], [])
@@ -1297,6 +1359,8 @@ defmodule Tightbeam.Acp.Adapter do
       {:error, error} -> {:reply, {:error, error}, state}
     end
   end
+
+  defp session_load_meta(%{harness: :antigravity}, _cwd, _guidance), do: %{}
 
   defp session_load_meta(state, cwd, guidance) do
     Harness.session_load_meta(state.harness, %{cwd: cwd}, guidance)
@@ -1432,7 +1496,14 @@ defmodule Tightbeam.Acp.Adapter do
         next_prompt(state, sid)
 
       true ->
-        dispatch_prompt(state, sid, text, opts, from)
+        case verify_prompt_identity(state, sid) do
+          :ok ->
+            dispatch_prompt(state, sid, text, opts, from)
+
+          {:error, reason} ->
+            GenServer.reply(from, {:error, {:acp_request_not_dispatched, reason}})
+            next_prompt(state, sid)
+        end
     end
   end
 
@@ -2153,7 +2224,7 @@ defmodule Tightbeam.Acp.Adapter do
 
   defp emit_auth_classification(state, event) do
     with classification when classification != :unknown <-
-           Harness.module!(state.harness).classify_auth_event(event),
+           adapter_harness(state.harness).classify_auth_event(event),
          handler when is_function(handler, 2) <- state.on_auth_event do
       handler.(classification, event)
     end
@@ -2200,7 +2271,7 @@ defmodule Tightbeam.Acp.Adapter do
   defp accountable_subagent_root(state, sid, update) do
     root_sid = Map.get(state.subagent_roots, sid, sid)
 
-    case Harness.module!(state.harness).classify_subagent_event(update) do
+    case adapter_harness(state.harness).classify_subagent_event(update) do
       {:subagent_start, %{subagent_ref: child_sid}} when is_binary(child_sid) ->
         state = mark_non_refusal_output(state, root_sid)
         {root_sid, put_in(state.subagent_roots[child_sid], root_sid)}
@@ -2347,6 +2418,8 @@ defmodule Tightbeam.Acp.Adapter do
       _prompt -> put_in(state.prompts[sid][:non_refusal_output], true)
     end
   end
+
+  defp record_tool_call(%{harness: :antigravity} = state, _sid, _update), do: state
 
   defp record_tool_call(state, sid, %{"sessionUpdate" => kind} = update)
        when is_binary(sid) and kind in ["tool_call", "tool_call_update"] do
@@ -2663,6 +2736,7 @@ defmodule Tightbeam.Acp.Adapter do
     %{
       state
       | known: MapSet.delete(state.known, sid),
+        identity_sessions: Map.delete(state.identity_sessions, sid),
         models: Map.delete(state.models, sid),
         context_usage: Map.delete(state.context_usage, sid),
         unprompted: MapSet.delete(state.unprompted, sid),

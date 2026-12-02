@@ -13,9 +13,25 @@ defmodule Tightbeam.Harness.Antigravity do
 
   def identity_hook_source, do: @identity_hook
 
-  def check_identity_wiring(cwd, %{python: python, wrapper: wrapper, identity: identity})
-      when is_binary(cwd) and is_binary(python) and is_binary(wrapper) and is_binary(identity) do
-    command = [python, "-I", wrapper, "check", python, cwd, identity]
+  def identity_digest(guidance) when is_binary(guidance),
+    do: Base.encode16(:crypto.hash(:sha256, guidance), case: :lower)
+
+  def session_config(_session, _guidance) do
+    %{
+      meta: %{},
+      effort_config: "effort",
+      resident_model_switch: :in_place,
+      canonical_model_prefixes: []
+    }
+  end
+
+  def classify_auth_event(_event), do: :unknown
+  def classify_subagent_event(_event), do: :unknown
+
+  def check_identity_wiring(cwd, %{python: python, wrapper: wrapper, identity: identity}, digest)
+      when is_binary(cwd) and is_binary(python) and is_binary(wrapper) and is_binary(identity) and
+             is_binary(digest) do
+    command = [python, "-I", wrapper, "check", python, cwd, identity, digest]
 
     with true <- Enum.all?([python, wrapper, cwd, identity], &(Path.type(&1) == :absolute)),
          {:ok, @identity_hook} <- File.read(wrapper),
@@ -31,7 +47,7 @@ defmodule Tightbeam.Harness.Antigravity do
     end
   end
 
-  def check_identity_wiring(_cwd, _wiring), do: {:error, :antigravity_identity_hook_unverified}
+  def check_identity_wiring(_cwd, _wiring, _digest), do: {:error, :antigravity_identity_hook_unverified}
 
   @runtimes %{
     cli: [
