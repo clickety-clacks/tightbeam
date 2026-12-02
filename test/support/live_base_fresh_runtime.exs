@@ -40,11 +40,8 @@ try do
              "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'harness_processes'"
            )
 
-  expected =
-    "[" <> Enum.map_join(Tightbeam.Harness.all(), ",", & &1.wire_projection()) <> "]"
-
   assert File.read!(Path.join(Application.fetch_env!(:tightbeam, :base_dir), "harnesses.json")) ==
-           expected
+           Tightbeam.Harness.cli_registry()
 
   assert File.regular?(Path.join(base, "build-owner.json"))
   assert :ok = DB.assert_base_admitted!(DB, base)
