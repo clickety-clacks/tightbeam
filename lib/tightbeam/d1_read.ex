@@ -273,7 +273,7 @@ defmodule Tightbeam.D1Read do
            %{items: Enum.map(page.rows, mapper), flags: page}
          end) do
       {:ok, page} -> page
-      {:error, error} -> raise error
+      {:error, error} -> DB.raise_read_error!(error)
     end
   end
 

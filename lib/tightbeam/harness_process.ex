@@ -883,7 +883,7 @@ defmodule Tightbeam.HarnessProcess do
            }
          end) do
       {:ok, page} -> page
-      {:error, error} -> raise error
+      {:error, error} -> DB.raise_read_error!(error)
     end
   end
 

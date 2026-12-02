@@ -329,6 +329,53 @@ defmodule Tightbeam.RestReadConnectionsTest do
              JSON.decode!(response.resp_body)
   end
 
+  test "the users page is retryable when its reader reaches the deadline", ctx do
+    reader = DB.reader(ctx.db, "SELECT 1")
+    assert is_pid(reader)
+    release = make_ref()
+
+    # Authentication also uses the reader. Delay only the page transaction.
+    debug = fn
+      state, {:in, {:"$gen_call", _from, {:read_transaction, _callback, _deadline}}}, _name ->
+        receive do
+          ^release -> state
+        after
+          10_000 -> state
+        end
+
+      state, _event, _name ->
+        state
+    end
+
+    :ok = :sys.install(reader, {release, debug, nil}, 10_000)
+    previous = Application.fetch_env(:tightbeam, :db_call_timeout_ms)
+    Application.put_env(:tightbeam, :db_call_timeout_ms, 500)
+
+    response =
+      try do
+        get(ctx, "/api/users", "tbc_test")
+      after
+        case previous do
+          {:ok, value} -> Application.put_env(:tightbeam, :db_call_timeout_ms, value)
+          :error -> Application.delete_env(:tightbeam, :db_call_timeout_ms)
+        end
+
+        send(reader, release)
+        :ok = :sys.remove(reader, release, 10_000)
+      end
+
+    assert response.status == 503
+
+    assert %{
+             "error" => %{
+               "code" => "db_timeout",
+               "action" => "retry_safe",
+               "timeoutSource" => "reader_deadline",
+               "effectState" => "none"
+             }
+           } = JSON.decode!(response.resp_body)
+  end
+
   test "history pages preserve event ids, ordering and flags with cancellation members", ctx do
     key = ctx.session.session_key
     [first | _] = StateResources.query_messages_for_session(ctx.db, key)

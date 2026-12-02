@@ -126,7 +126,7 @@ defmodule Tightbeam.WorkState do
         }
 
       {:error, error} ->
-        raise error
+        DB.raise_read_error!(error)
     end
   end
 
