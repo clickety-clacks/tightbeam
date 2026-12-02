@@ -1076,7 +1076,7 @@ defmodule Tightbeam.Org do
     current = must_get(txn, session_key)
     cleared_through = Keyword.get(opts, :cleared_through, current.cleared_through_seq)
 
-    if current.model == model and current.harness == harness and
+    if current.model == model and current.harness == harness and current.provider == provider and
          current.cleared_through_seq == cleared_through do
       {:duplicate, current}
     else

@@ -259,6 +259,18 @@ defmodule Tightbeam.Harness.Pi do
 
   def historical_credential_provider(nil), do: nil
 
+  @impl true
+  def route_credential_names(model, :local_openai, evidence) do
+    with {:local, name} <- provider_route(model),
+         true <- named_route_configured?(evidence, name) do
+      {:ok, [name <> ".json"]}
+    else
+      _ -> :error
+    end
+  end
+
+  def route_credential_names(_model, _provider, _evidence), do: {:ok, []}
+
   defp provider_route(%Model{family: family}) when is_binary(family) do
     case String.split(family, "/", parts: 2) do
       [_model] ->
@@ -282,6 +294,15 @@ defmodule Tightbeam.Harness.Pi do
   end
 
   defp provider_route(_model), do: :unqualified
+
+  defp named_route_configured?(:catalog, _name), do: true
+
+  defp named_route_configured?(target, name) do
+    case target.() do
+      {:ok, target} -> Providers.configured?(target, name)
+      {:error, _reason} -> false
+    end
+  end
 
   @impl true
   def credential_env_vars, do: []
