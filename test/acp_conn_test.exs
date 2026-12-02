@@ -27,11 +27,19 @@ defmodule Tightbeam.Acp.ConnTest do
       const next = (index) => {
         if (index === requests.length) return send({id: m.id, result: {answers}});
         send({id: 900 + index, method: "session/request_permission", params: requests[index]});
-        rl.once("line", (line) => {
-          const outcome = JSON.parse(line).result.outcome;
-          answers.push(outcome.optionId ?? outcome.outcome);
+        const onReply = (line) => {
+          const response = JSON.parse(line);
+          if (response.id !== 900 + index || !response.result?.outcome) return;
+          rl.off("line", onReply);
+          const outcome = response.result.outcome;
+          const answer = outcome.optionId ?? outcome.outcome;
+          answers.push(answer);
+          if (m.params.reportPermissionFixture) {
+            send({method: "fixture/permission", params: {answer}});
+          }
           next(index + 1);
-        });
+        };
+        rl.on("line", onReply);
       };
       next(0);
     }
@@ -157,7 +165,18 @@ defmodule Tightbeam.Acp.ConnTest do
     pattern = "blocked_marker"
     """)
 
-    assert [_] = Tightbeam.Rails.load!(root)
+    File.write!(Path.join(rails, "write.toml"), """
+    [[statute]]
+    name = "blocked-write"
+    on = "tool-call"
+    mode = "gate"
+    text = "Fixture write denied by Rails."
+    tool = "Write"
+    archetypes = ["*"]
+    pattern = "blocked_write"
+    """)
+
+    assert [_, _] = Tightbeam.Rails.load!(root)
 
     conn =
       start_conn("antigravity_managed_rails",
@@ -178,13 +197,29 @@ defmodule Tightbeam.Acp.ConnTest do
       }
     end
 
+    callback = fn call ->
+      %{"sessionId" => "resident", "toolCall" => call, "options" => options}
+    end
+
+    write = fn path ->
+      callback.(%{
+        "kind" => "edit",
+        "name" => "write_file",
+        "rawInput" => %{"Path" => path, "Content" => "fixture"}
+      })
+    end
+
     fixtures = [
       fixture.("/usr/bin/touch blocked_marker"),
       fixture.("/usr/bin/touch allowed_marker"),
-      %{fixture.("/usr/bin/touch allowed_marker") | "sessionId" => "different"}
+      %{fixture.("/usr/bin/touch allowed_marker") | "sessionId" => "different"},
+      callback.(%{"kind" => "read", "name" => "read_file"}),
+      write.("blocked_write"),
+      write.("allowed_write"),
+      callback.(%{"kind" => "edit", "name" => "write_file"})
     ]
 
-    assert {:ok, %{"answers" => ["cancelled", "allow-once", "cancelled"]}} =
+    assert {:ok, %{"answers" => answers}} =
              Conn.request(
                conn,
                "session/prompt",
@@ -193,7 +228,122 @@ defmodule Tightbeam.Acp.ConnTest do
                prompt_deadline: :infinity,
                permission_workspace: root
              )
+
+    assert answers == [
+             "cancelled",
+             "allow-once",
+             "cancelled",
+             "allow-once",
+             "cancelled",
+             "allow-once",
+             "cancelled"
+           ]
   end
+
+  @tag :tmp_dir
+  test "managed Antigravity cancels permission when the prompt ends during a slow gate",
+       %{tmp_dir: root} do
+    previous = :persistent_term.get(Tightbeam.Rails, [])
+    on_exit(fn -> :persistent_term.put(Tightbeam.Rails, previous) end)
+    rails = Path.join(root, "identity/rails")
+    File.mkdir_p!(rails)
+
+    File.write!(Path.join(rails, "fixture.toml"), """
+    [[statute]]
+    name = "slow-fixture"
+    on = "tool-call"
+    mode = "gate"
+    text = "Slow fixture gate."
+    tool = "Bash"
+    archetypes = ["*"]
+    action = "git-stash"
+    """)
+
+    File.write!(Path.join(root, "tightbeam"), """
+    #!/bin/sh
+    touch gate-started
+    attempts=0
+    while [ ! -f gate-release ] && [ "$attempts" -lt 100 ]; do
+      sleep 0.02
+      attempts=$((attempts + 1))
+    done
+    exit 1
+    """)
+
+    File.chmod!(Path.join(root, "tightbeam"), 0o700)
+    assert [_] = Tightbeam.Rails.load!(root)
+
+    conn =
+      start_conn("antigravity_slow_gate",
+        callback_policy: :antigravity_managed,
+        antigravity_rails: %{home: root, cli_bin: root}
+      )
+
+    fixture = %{
+      "sessionId" => "resident",
+      "toolCall" => %{"kind" => "execute", "rawInput" => %{"CommandLine" => "true"}},
+      "options" => [%{"optionId" => "allow-once", "kind" => "allow_once"}]
+    }
+
+    for cause <- [:prompt_canceled, :prompt_timeout] do
+      File.rm(Path.join(root, "gate-started"))
+      File.rm(Path.join(root, "gate-release"))
+
+      owner =
+        spawn(fn ->
+          receive do
+            :stop -> :ok
+          end
+        end)
+
+      on_exit(fn -> send(owner, :stop) end)
+
+      deadline =
+        if cause == :prompt_timeout,
+          do: System.monotonic_time(:millisecond) + 1_200,
+          else: :infinity
+
+      prompt =
+        Task.async(fn ->
+          Conn.request(
+            conn,
+            "session/prompt",
+            %{
+              sessionId: "resident",
+              prompt: [],
+              permissionFixtures: [fixture],
+              reportPermissionFixture: true
+            },
+            owner: owner,
+            prompt_deadline: deadline,
+            cancel_grace: 5_000,
+            permission_workspace: root
+          )
+        end)
+
+      assert gate_started?(Path.join(root, "gate-started"), 75)
+      if cause == :prompt_canceled, do: send(owner, :stop)
+      assert_receive {:acp_prompt_cancelling, _, "resident", ^cause}, 1_500
+      File.touch!(Path.join(root, "gate-release"))
+
+      assert_receive {:acp_notification, "fixture/permission", %{"answer" => "cancelled"}},
+                     1_000
+
+      assert {:error, ^cause} = Task.await(prompt)
+      send(owner, :stop)
+    end
+  end
+
+  defp gate_started?(path, remaining) when remaining > 0 do
+    if File.exists?(path) do
+      true
+    else
+      Process.sleep(10)
+      gate_started?(path, remaining - 1)
+    end
+  end
+
+  defp gate_started?(_path, 0), do: false
 
   test "successful and rejected requests report dispatch only after the write" do
     conn = start_conn("dispatch")

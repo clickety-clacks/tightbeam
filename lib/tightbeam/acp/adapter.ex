@@ -21,7 +21,7 @@ defmodule Tightbeam.Acp.Adapter do
 
   use GenServer
   require Logger
-  alias Tightbeam.{ErrorDiagnostic, Harness, Model}
+  alias Tightbeam.{DB, ErrorDiagnostic, Harness, HarnessProcess, Model}
   alias Tightbeam.Acp.{Conn, ContextUsage}
   alias Tightbeam.Harness.Antigravity
 
@@ -544,14 +544,11 @@ defmodule Tightbeam.Acp.Adapter do
     do: {Keyword.fetch!(opts, :cmd), Keyword.get(opts, :env, [])}
 
   defp checked_managed_command(opts, expected) do
-    case {opts[:harness_process_launch_id], opts[:cmd]} do
-      {nil, nil} -> {:ok, expected}
-      {nil, ^expected} -> {:ok, expected}
-      {id, command} when is_binary(id) and is_list(command) ->
-        if Enum.take(command, -length(expected)) == expected,
-          do: {:ok, command},
-          else: {:error, :unverified_antigravity_launch_plan}
-      _ -> {:error, :unverified_antigravity_launch_plan}
+    db = Keyword.get(opts, :db, DB)
+
+    case HarnessProcess.verify_direct_launch(db, opts, "antigravity", expected) do
+      {:ok, _command} = ok -> ok
+      {:error, :unverified_direct_launch} -> {:error, :unverified_antigravity_launch_plan}
     end
   end
 

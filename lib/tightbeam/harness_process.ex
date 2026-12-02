@@ -245,6 +245,22 @@ defmodule Tightbeam.HarnessProcess do
     |> Keyword.put(:harness_process_satellite_host, if(is_binary(ssh), do: elem(key, 2)))
   end
 
+  @doc false
+  def verify_direct_launch(db, opts, harness, expected) do
+    with id when is_binary(id) and byte_size(id) > 0 <- opts[:harness_process_launch_id],
+         true <- opts[:harness_process_direct_launcher],
+         nil <- opts[:process_ssh],
+         {:ok, {:ok, row}} <- DB.transaction(db, &fetch_in_txn(&1, id)),
+         %{harness: ^harness, ssh: nil, state: "launching", resolved_at: nil} <- row,
+         true <- row.helper_path == opts[:process_helper],
+         command = direct_command(row.helper_path, row.identity_path, id, expected),
+         true <- command == opts[:cmd] do
+      {:ok, command}
+    else
+      _ -> {:error, :unverified_direct_launch}
+    end
+  end
+
   @doc "Read and persist identity within an explicit finite deadline."
   def capture_identity(db, launch_id, timeout_ms \\ 5_000, conn \\ nil)
       when is_integer(timeout_ms) and timeout_ms >= 0 do
@@ -1569,7 +1585,7 @@ defmodule Tightbeam.HarnessProcess do
          _root,
          _rails_sha256
        ) do
-    [helper_path, "harness-exec", identity_path, launch_id, "--" | cmd]
+    direct_command(helper_path, identity_path, launch_id, cmd)
   end
 
   defp wrap_command(
@@ -1604,6 +1620,9 @@ defmodule Tightbeam.HarnessProcess do
         raise ArgumentError, "remote harness command does not contain its SSH destination"
     end
   end
+
+  defp direct_command(helper_path, identity_path, launch_id, cmd),
+    do: [helper_path, "harness-exec", identity_path, launch_id, "--" | cmd]
 
   defp cursor_sudo_args, do: ["-n", "-H", "-u", @cursor_account, "--"]
 

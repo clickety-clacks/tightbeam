@@ -1,13 +1,49 @@
 defmodule Tightbeam.Harness.AntigravityTest do
   use ExUnit.Case, async: true
 
-  alias Tightbeam.Harness
+  alias Tightbeam.{DB, Harness, HarnessProcess}
   alias Tightbeam.Harness.Antigravity
 
   test "the production harness registry keeps Antigravity off by default" do
     assert Antigravity in Harness.known()
     refute Antigravity in Harness.all()
     assert_raise ArgumentError, fn -> Harness.parse!("antigravity") end
+  end
+
+  @tag :tmp_dir
+  test "managed launch requires the exact durable local wrapper", %{tmp_dir: root} do
+    db = start_supervised!({DB, path: ":memory:", name: nil})
+    assert :ok = HarnessProcess.ensure_schema(db)
+
+    helper = Path.join(root, "tightbeam")
+    File.write!(helper, "#!/bin/sh\nprintf 'fixture-boot\\n'\n")
+    File.chmod!(helper, 0o700)
+    expected = ["/usr/bin/env", "-i", "/fixture/agy", "acp"]
+
+    prepared =
+      HarnessProcess.prepare_launch(
+        [cmd: expected, process_helper: helper, process_identity_dir: root],
+        db,
+        {:antigravity, "shared", "local"}
+      )
+
+    id = prepared[:harness_process_launch_id]
+    identity = Path.join([root, "harness-processes", id <> ".identity"])
+    assert prepared[:cmd] == [helper, "harness-exec", identity, id, "--" | expected]
+
+    assert HarnessProcess.verify_direct_launch(db, prepared, "antigravity", expected) ==
+             {:ok, prepared[:cmd]}
+
+    for invalid <- [
+          Keyword.delete(prepared, :harness_process_launch_id),
+          Keyword.put(prepared, :harness_process_launch_id, Tightbeam.Id.ulid()),
+          Keyword.put(prepared, :cmd, expected),
+          Keyword.update!(prepared, :cmd, &List.replace_at(&1, 2, root)),
+          Keyword.update!(prepared, :cmd, &List.replace_at(&1, 3, "wrong-launch"))
+        ] do
+      assert HarnessProcess.verify_direct_launch(db, invalid, "antigravity", expected) ==
+               {:error, :unverified_direct_launch}
+    end
   end
 
   @tag :tmp_dir

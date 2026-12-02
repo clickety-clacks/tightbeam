@@ -4,25 +4,48 @@ defmodule Tightbeam.Harness.Antigravity.Rails do
   alias Tightbeam.Harness.Support
 
   def allow?(call, cwd, home, cli_bin) do
-    case Tightbeam.Rails.antigravity_gate_entries() do
-      [] -> true
-      entries -> allowed_by_rails?(entries, call, cwd, home, cli_bin)
-    end
+    tools = rail_tools(call)
+
+    entries =
+      Enum.filter(Tightbeam.Rails.antigravity_gate_entries(), fn %{"matcher" => matcher} ->
+        case Regex.compile(matcher) do
+          {:ok, pattern} -> tools == [] or Enum.any?(tools, &Regex.match?(pattern, &1))
+          {:error, _} -> true
+        end
+      end)
+
+    entries == [] or allowed_by_rails?(entries, call, cwd, home, cli_bin)
   end
+
+  defp rail_tools(call) do
+    [
+      rail_tool(call["kind"], :kind),
+      rail_tool(call["name"], :name)
+    ]
+    |> Enum.reject(&is_nil/1)
+  end
+
+  defp rail_tool("execute", :kind), do: "Bash"
+  defp rail_tool("edit", :kind), do: "Write"
+  defp rail_tool("read", :kind), do: "Read"
+  defp rail_tool("search", :kind), do: "Grep"
+  defp rail_tool("run_command", :name), do: "Bash"
+  defp rail_tool("write_file", :name), do: "Write"
+  defp rail_tool("read_file", :name), do: "Read"
+  defp rail_tool("grep_search", :name), do: "Grep"
+  defp rail_tool(_value, _field), do: nil
 
   defp allowed_by_rails?(entries, call, cwd, home, cli_bin) do
     with {:ok, tool, input} <- rail_input(call, cwd),
+         true <- Enum.all?(rail_tools(call), &(&1 == tool)),
          true <- is_binary(cli_bin) and Path.type(cli_bin) == :absolute,
          true <- is_binary(home) and Path.type(home) == :absolute do
       request = JSON.encode!(%{"tool_name" => tool, "tool_input" => input, "cwd" => cwd})
 
       Enum.all?(entries, fn %{"matcher" => matcher, "hooks" => [%{"command" => command}]} ->
         case Regex.compile(matcher) do
-          {:ok, pattern} ->
-            not Regex.match?(pattern, tool) or run_gate(command, request, cwd, home, cli_bin)
-
-          {:error, _} ->
-            false
+          {:ok, _pattern} -> run_gate(command, request, cwd, home, cli_bin)
+          {:error, _} -> false
         end
       end)
     else

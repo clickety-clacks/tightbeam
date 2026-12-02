@@ -454,6 +454,23 @@ defmodule Tightbeam.Acp.Conn do
     end
   end
 
+  def handle_info({:antigravity_gate_result, callback_id, prompt_id, token, option_id}, state) do
+    unless state.closed do
+      outcome =
+        with %{token: ^token} = entry <- state.pending[prompt_id],
+             true <- active_permission_prompt?(entry),
+             true <- is_binary(option_id) do
+          %{outcome: "selected", optionId: option_id}
+        else
+          _ -> %{outcome: "cancelled"}
+        end
+
+      reply_permission(state, callback_id, outcome)
+    end
+
+    {:noreply, state}
+  end
+
   defp cancel_prompt(state, id, reason) do
     case state.pending[id] do
       %{cancel_reason: nil} = entry ->
@@ -534,8 +551,7 @@ defmodule Tightbeam.Acp.Conn do
          %{"id" => id, "method" => "session/request_permission"} = msg,
          %{callback_policy: :antigravity_managed} = state
        ) do
-    outcome = managed_antigravity_permission(msg["params"], state)
-    send_json(state.port, %{jsonrpc: "2.0", id: id, result: %{outcome: outcome}})
+    managed_antigravity_permission(id, msg["params"], state)
     state
   end
 
@@ -759,23 +775,41 @@ defmodule Tightbeam.Acp.Conn do
   defp antigravity_permission(_params, state), do: {%{outcome: "cancelled"}, state}
 
   defp managed_antigravity_permission(
+         callback_id,
          %{"sessionId" => sid, "toolCall" => call, "options" => options} = params,
          %{antigravity_rails: %{home: home, cli_bin: cli_bin}} = state
        )
        when is_binary(sid) and is_map(call) and is_list(options) do
-    with [{_id, entry}] <- active_permission_entries(state, sid),
+    with [{prompt_id, entry}] <- active_permission_entries(state, sid),
          true <- active_permission_prompt?(entry),
          cwd when is_binary(cwd) <- entry.permission_workspace,
          true <- Enum.all?(options, &is_map/1),
-         true <- Tightbeam.Harness.Antigravity.Rails.allow?(call, cwd, home, cli_bin),
          option_id when is_binary(option_id) <- pick_allow(params) do
-      %{outcome: "selected", optionId: option_id}
+      conn = self()
+      token = entry.token
+
+      spawn(fn ->
+        option_id =
+          try do
+            if Tightbeam.Harness.Antigravity.Rails.allow?(call, cwd, home, cli_bin),
+              do: option_id
+          catch
+            _, _ -> nil
+          end
+
+        send(conn, {:antigravity_gate_result, callback_id, prompt_id, token, option_id})
+      end)
     else
-      _ -> %{outcome: "cancelled"}
+      _ -> reply_permission(state, callback_id, %{outcome: "cancelled"})
     end
   end
 
-  defp managed_antigravity_permission(_params, _state), do: %{outcome: "cancelled"}
+  defp managed_antigravity_permission(callback_id, _params, state),
+    do: reply_permission(state, callback_id, %{outcome: "cancelled"})
+
+  defp reply_permission(state, callback_id, outcome) do
+    send_request_json(state.port, %{jsonrpc: "2.0", id: callback_id, result: %{outcome: outcome}})
+  end
 
   defp active_permission_entries(state, sid) do
     Enum.filter(state.pending, fn {_id, entry} ->

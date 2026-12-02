@@ -1,11 +1,5 @@
 # Upgrading a running instance
 
-## Antigravity session storage
-
-The upgrade widens the session harness and provider constraints to accept Antigravity. It copies existing session rows and recreates their indexes and triggers in the same transaction. The interactive harness remains off by default.
-
-An older build does not understand Antigravity session rows. If an enabled installation has created such rows, restore the pre-upgrade database snapshot along with the older build. A database restore also discards later writes.
-
 ## 0.1.8 to 0.1.9: follow this order
 
 Expect downtime at the service restart: the gateway migrates its database on
