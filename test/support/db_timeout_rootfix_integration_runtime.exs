@@ -7,7 +7,12 @@ false = File.exists?(base)
 {:ok, _} = Application.ensure_all_started(:crypto)
 Application.put_env(:tightbeam, :autostart, false)
 Application.put_env(:tightbeam, :base_dir, base)
-Application.put_env(:ex_unit, :assert_receive_timeout, 1_000)
+# Every wait below is for work that, if the held publication blocked it, would
+# never finish before the publication is released at the end. A budget only
+# bounds how long that failure takes to report, so it is sized for a loaded
+# two-scheduler CI runner, where one boot alone has taken several seconds.
+progress_ms = 10_000
+Application.put_env(:ex_unit, :assert_receive_timeout, progress_ms)
 
 alias Tightbeam.{Boot, DB, Ledger, Model, ModelCatalog, NoticeBatcher, Org, SessionLane, Wakes}
 import ExUnit.Assertions
@@ -104,7 +109,7 @@ end
   receive do
     {:runner_started, ^lane_seq, pid} -> {lane_seq, pid}
   after
-    1_000 -> raise "lane runner did not start"
+    progress_ms -> raise "lane runner did not start"
   end
 
 wake_id = wake.wake_id
@@ -128,7 +133,7 @@ publication_pid =
   receive do
     {:publication_started, pid} -> pid
   after
-    1_000 -> raise "publication callback did not start"
+    progress_ms -> raise "publication callback did not start"
   end
 
 wake_task = Task.async(fn -> Wakes.fire_due(scheduler) end)
@@ -140,10 +145,10 @@ send(runner_pid, :release_runner)
 # deliberately running turn and changing the expected delivery outcome.
 assert_receive {:lane_terminal, "lane-rootfix", ^lane_seq}
 
-wake_before_release = Task.yield(wake_task, 1_000)
-catalog_before_release = Task.yield(catalog_task, 1_000)
+wake_before_release = Task.yield(wake_task, progress_ms)
+catalog_before_release = Task.yield(catalog_task, progress_ms)
 boot_task = Task.async(fn -> Boot.start_link(%{base_dir: base}) end)
-boot_before_release = Task.await(boot_task, 10_000)
+boot_before_release = Task.await(boot_task, 3 * progress_ms)
 
 assert {:ok, :ok} = wake_before_release
 assert {:ok, inventories} = catalog_before_release

@@ -124,26 +124,34 @@ defmodule Tightbeam.DBOverloadOwedWorkTest do
     seq
   end
 
-  # The test process owes nothing, so its own reads are refused while a burst
-  # it made drains; that reads as "not yet".
+  # The probe only observes the lanes, so the overload under test must not be
+  # able to refuse it or, after a stall lowered the client timeout, time it out
+  # while the owner drains the backlog. Like owed work it waits its turn.
   defp status(db, seq) do
-    case DB.query(db, "SELECT status FROM turns WHERE seq=?1", [seq]) do
-      {:ok, [[status]]} -> status
-      {:error, %DB.Overloaded{}} -> :refused
-    end
+    {:ok, [[status]]} =
+      DB.owed_work(fn -> DB.query(db, "SELECT status FROM turns WHERE seq=?1", [seq]) end)
+
+    status
   end
 
-  defp eventually(fun, tries \\ 400) do
+  # Work that is stuck never arrives, so the budget only bounds how long a
+  # failure takes to report; it is generous so a loaded runner cannot hit it.
+  defp eventually(fun, budget_ms \\ 30_000) do
+    deadline = System.monotonic_time(:millisecond) + budget_ms
+    poll(fun, deadline)
+  end
+
+  defp poll(fun, deadline) do
     cond do
       fun.() ->
         true
 
-      tries == 0 ->
+      System.monotonic_time(:millisecond) >= deadline ->
         false
 
       true ->
         Process.sleep(10)
-        eventually(fun, tries - 1)
+        poll(fun, deadline)
     end
   end
 
