@@ -971,6 +971,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
       assert status.status == 200, status.resp_body
       payload = JSON.decode!(status.resp_body)
       assert %{"harness" => ^harness, "provider" => ^provider} = payload["display"]
+      assert %{"credentialKind" => nil} = payload["display"]
       assert payload["runtimeStatus"] == "unknown"
       assert payload["modelCatalog"] == %{"available" => false, "models" => []}
       assert payload["capabilities"]["setHarness"] == capability
@@ -984,11 +985,15 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     path = "/api/sessions/#{key}/messages"
 
     fixtures =
-      for {harness, expected_provider} <- [
-            {"claude", "anthropic"},
-            {"cursor", "cursor"},
-            {"Archive.Adapter+7", nil},
-            {nil, nil}
+      for {harness, model, expected_provider} <- [
+            {"claude", nil, "anthropic"},
+            {"cursor", nil, "cursor"},
+            {"pi", "opencode-go/gpt-fixture", "opencode_go"},
+            {"pi", "spark/model", nil},
+            {"pi", "unqualified-model", nil},
+            {"pi", nil, nil},
+            {"Archive.Adapter+7", nil, nil},
+            {nil, nil, nil}
           ] do
         {:appended, input} =
           Projection.append(ctx.db, %{session_key: key, role: "user", content: "Fixture input"})
@@ -996,10 +1001,10 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
         query!(
           ctx.db,
           """
-          INSERT INTO turns(sessionKey,messageId,origin,prompt,harness,status,createdAt)
-          VALUES (?, ?, 'process:fixture', 'Fixture input', ?, 'delivered', 1000)
+          INSERT INTO turns(sessionKey,messageId,origin,prompt,harness,model,status,createdAt)
+          VALUES (?, ?, 'process:fixture', 'Fixture input', ?, ?, 'delivered', 1000)
           """,
-          [key, input.id, harness]
+          [key, input.id, harness, model]
         )
 
         {:appended, reply} =
@@ -1010,18 +1015,18 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
             reply_to_message_id: input.id
           })
 
-        {reply.id, harness, expected_provider}
+        {reply.id, harness, model, expected_provider}
       end
 
-    collection = get(ctx, path <> "?limit=20&tail=true")
+    collection = get(ctx, path <> "?limit=50&tail=true")
     assert collection.status == 200, collection.resp_body
     items = JSON.decode!(collection.resp_body)["items"]
 
-    for {id, harness, provider} <- fixtures do
+    for {id, harness, model, provider} <- fixtures do
       detail = get(ctx, path <> "/" <> id)
       assert detail.status == 200, detail.resp_body
       assert %{"item" => item} = JSON.decode!(detail.resp_body)
-      assert %{"harness" => ^harness, "provider" => ^provider} = item
+      assert %{"harness" => ^harness, "model" => ^model, "provider" => ^provider} = item
       assert item in items
 
       row = StateResources.query_message(ctx.db, id)
@@ -1031,16 +1036,25 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
       assert wire =~ StateResources.encode_item("transcript messages", item)
     end
 
-    {id, _, _} = Enum.find(fixtures, fn {_, harness, _} -> harness == "Archive.Adapter+7" end)
-    row = Map.put(StateResources.query_message(ctx.db, id), :provider, "Archive.Provider/1")
-    item = StateResources.message(row)
-    assert item["provider"] == "Archive.Provider/1"
+    for {harness, provider} <- [
+          {"pi", "local_openai"},
+          {"Archive.Adapter+7", "Archive.Provider/1"}
+        ] do
+      {id, _, _, nil} =
+        Enum.find(fixtures, fn {_, stored, _, inferred} ->
+          stored == harness and is_nil(inferred)
+        end)
 
-    wire =
-      Publisher.committed_notice("message.created", row, %{})
-      |> Publisher.encode_wire_notice(ctx.catalog)
+      row = Map.put(StateResources.query_message(ctx.db, id), :provider, provider)
+      item = StateResources.message(row)
+      assert item["provider"] == provider
 
-    assert wire =~ StateResources.encode_item("transcript messages", item)
+      wire =
+        Publisher.committed_notice("message.created", row, %{})
+        |> Publisher.encode_wire_notice(ctx.catalog)
+
+      assert wire =~ StateResources.encode_item("transcript messages", item)
+    end
   end
 
   test "REST and Firehose fill sender for direct and historical human messages", ctx do

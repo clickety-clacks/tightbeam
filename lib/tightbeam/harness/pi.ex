@@ -248,6 +248,18 @@ defmodule Tightbeam.Harness.Pi do
   end
 
   @impl true
+  def historical_credential_provider(family) when is_binary(family) do
+    # The reserved provider namespace is durable evidence. A local name
+    # needs route evidence that is absent from the retained turn model.
+    case provider_route(%Model{family: family}) do
+      {:static, provider} -> provider
+      _ -> nil
+    end
+  end
+
+  def historical_credential_provider(nil), do: nil
+
+  @impl true
   def route_credential_names(model, :local_openai, evidence) do
     with {:local, name} <- provider_route(model),
          true <- named_route_configured?(evidence, name) do

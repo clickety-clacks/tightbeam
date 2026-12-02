@@ -58,6 +58,7 @@ defmodule Tightbeam.Harness do
   @callback wire_name() :: String.t()
   @callback credential_provider() :: atom()
   @callback route_credential_providers(Tightbeam.Model.t() | nil) :: [atom()]
+  @callback historical_credential_provider(String.t() | nil) :: atom() | nil
   @callback route_credential_names(
               Tightbeam.Model.t() | nil,
               atom(),
@@ -159,6 +160,7 @@ defmodule Tightbeam.Harness do
   @callback running_model_tuning_supported?() :: boolean()
 
   @optional_callbacks route_credential_providers: 1,
+                      historical_credential_provider: 1,
                       route_credential_names: 3,
                       failure_evidence: 2,
                       reset_deadline: 2,
@@ -314,6 +316,18 @@ defmodule Tightbeam.Harness do
       else: [module.credential_provider()]
   end
 
+  @doc "Infer a credential owner from retained adapter and model evidence alone."
+  def historical_credential_provider(module, family) do
+    if function_exported?(module, :historical_credential_provider, 1) do
+      module.historical_credential_provider(family)
+    else
+      case credential_providers(module) do
+        [provider] -> provider
+        _ -> nil
+      end
+    end
+  end
+
   @doc false
   def route_credential_names(module, model, provider, evidence) do
     if function_exported?(module, :route_credential_names, 3),
@@ -325,6 +339,11 @@ defmodule Tightbeam.Harness do
   @spec known() :: [module()]
   def known do
     @production_registry ++ @dormant_registry ++ if(@fixture_harness?, do: [Fixture], else: [])
+  end
+
+  @doc "Resolve a retained wire name, including adapters that are currently disabled."
+  def known_module(wire_name) when is_binary(wire_name) do
+    Enum.find(known(), &(&1.wire_name() == wire_name))
   end
 
   @doc "Resolve an enabled wire name, ID, or module for a new route."

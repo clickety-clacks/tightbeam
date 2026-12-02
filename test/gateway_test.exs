@@ -9917,6 +9917,30 @@ defmodule Tightbeam.GatewayTest do
       assert Gateway.session_status("k-kind", ctx.db).display.credentialKind == "apiKey"
     end
 
+    test "dormant Cursor reports its banked credential without offering live choices", ctx do
+      refute Tightbeam.Harness.enabled_module("cursor")
+
+      assert {:ok, _} =
+               DB.query(
+                 ctx.db,
+                 "UPDATE sessions SET harness = 'cursor', provider = 'cursor' WHERE sessionKey = 'k-kind'"
+               )
+
+      server = owner!(ctx.cred_base)
+      assert Gateway.session_status("k-kind", ctx.db).display.credentialKind == "none"
+
+      {:ok, staging, lease_id} = Credentials.begin_onboard(:cursor, server)
+      File.write!(Path.join(staging, "api-key"), "fixture-cursor-key\n")
+      assert :ok = Credentials.finish_onboard(:cursor, :api_key, lease_id, server)
+      assert :api_key = Credentials.kind(:cursor, server)
+
+      status = Gateway.session_status("k-kind", ctx.db)
+      assert %{harness: "cursor", provider: "cursor", credentialKind: "apiKey"} = status.display
+      assert status.runtimeStatus == "unknown"
+      assert status.modelCatalog == %{available: false, models: []}
+      assert %{"supported" => false} = status.capabilities.setHarness
+    end
+
     test "an unknown persisted Pi provider fails closed instead of selecting OpenCode", ctx do
       :ok = DB.execute(ctx.db, "PRAGMA ignore_check_constraints = ON")
 
@@ -9934,6 +9958,35 @@ defmodule Tightbeam.GatewayTest do
         :ok = DB.execute(ctx.db, "PRAGMA ignore_check_constraints = OFF")
       end
     end
+  end
+
+  test "session status preserves each provider in a mixed Pi catalog", ctx do
+    Archetypes.load!(role_test_base("session-status-mixed-pi"))
+
+    Org.create(ctx.db, %{
+      session_key: "k-mixed-pi",
+      display_name: "Mixed Pi catalog",
+      owner_user_id: "flynn",
+      origin: "user:flynn",
+      archetype: "default",
+      host: "testhost",
+      harness: "pi",
+      provider: "opencode_go",
+      model: Model.new("opencode-go/gpt-fixture")
+    })
+
+    put_host_catalog("testhost", "pi", [
+      {"opencode-go/gpt-fixture", [], :opencode_go},
+      {"spark/model", [], :local_openai}
+    ])
+
+    status = Gateway.session_status("k-mixed-pi", ctx.db)
+    assert status.display.provider == "opencode_go"
+
+    assert Map.new(status.modelCatalog.models, &{&1.ref, &1.provider}) == %{
+             "opencode-go/gpt-fixture" => "opencode_go",
+             "spark/model" => "local_openai"
+           }
   end
 
   # A named field that is accepted and then dropped is the silent-no-op class

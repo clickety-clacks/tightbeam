@@ -3760,7 +3760,10 @@ defmodule Tightbeam.Gateway do
               models:
                 Enum.map(
                   catalog,
-                  &Map.merge(%{name: &1.name, provider: session.provider}, wire_model(&1))
+                  &Map.merge(
+                    %{name: &1.name, provider: Atom.to_string(&1.provider)},
+                    wire_model(&1)
+                  )
                 )
             }
             |> maybe_put(:partial, if(match?({:incomplete, _, _}, catalog_health), do: true)),
@@ -3801,9 +3804,19 @@ defmodule Tightbeam.Gateway do
      credential_kind(session)}
   end
 
-  defp session_status_runtime(_config, _db, _session, false) do
+  defp session_status_runtime(_config, _db, session, false) do
     {[], :unavailable, %{status: "unknown", model: nil, label: nil},
-     %{fast: nil, fast_status: "unknown"}, wire_credential_kind(:none)}
+     %{fast: nil, fast_status: "unknown"}, dormant_credential_kind(session)}
+  end
+
+  defp dormant_credential_kind(session) do
+    with module when not is_nil(module) <- Harness.known_module(session.harness),
+         provider when not is_nil(provider) <-
+           Enum.find(Harness.credential_providers(module), fn provider ->
+             session.provider == Atom.to_string(provider)
+           end) do
+      credential_kind(session.host, provider)
+    end
   end
 
   defp live_runtime_projection(db, session) do
@@ -4038,9 +4051,11 @@ defmodule Tightbeam.Gateway do
   # credential on that host for that provider, which is a different sentence from
   # "there is one and it stopped working" — and a client watching the field
   # simply vanish could not tell either from a decoder change.
-  defp credential_kind(session) do
-    provider = session_credential_provider(session)
-    server = Tightbeam.Credentials.server(session.host)
+  defp credential_kind(session),
+    do: credential_kind(session.host, session_credential_provider(session))
+
+  defp credential_kind(host, provider) do
+    server = Tightbeam.Credentials.server(host)
 
     case GenServer.whereis(server) do
       nil ->

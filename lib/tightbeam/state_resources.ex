@@ -4096,9 +4096,11 @@ defmodule Tightbeam.StateResources do
             nil
 
           harness when is_binary(harness) ->
-            case Enum.find(Harness.known(), &(&1.wire_name() == harness)) do
-              nil -> nil
-              module -> to_string(module.credential_provider())
+            with module when not is_nil(module) <- Harness.known_module(harness),
+                 family = nullable_string!(value(row, :model), "model"),
+                 provider when not is_nil(provider) <-
+                   Harness.historical_credential_provider(module, family) do
+              Atom.to_string(provider)
             end
 
           _other ->
