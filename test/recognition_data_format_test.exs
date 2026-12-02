@@ -281,6 +281,18 @@ defmodule Tightbeam.RecognitionDataFormatTest do
       assert {:ok, []} = DB.query(second, "SELECT id FROM pending_recognition")
     end
 
+    test "an in-memory owner whose bootstrap tables a fixture removed is marked, not refused" do
+      db =
+        start_supervised!(
+          Supervisor.child_spec({DB, path: ":memory:", name: :data_format_absent}, id: :absent)
+        )
+
+      :ok = DB.execute(db, "DROP TABLE pending_recognition_waits")
+      :ok = DB.execute(db, "DROP TABLE pending_recognition")
+      :ok = Tightbeam.Schema.ensure_all(db)
+      assert marker_count(db) == 1
+    end
+
     test "an unmarked current definition on disk is refused and gains no marker" do
       root = Path.join(System.tmp_dir!(), "recognition-data-unmarked-#{Tightbeam.Id.uuid4()}")
       prepared = Tightbeam.GuardRuntimeFixture.prepare!(root, "schema_shape_runtime.exs")

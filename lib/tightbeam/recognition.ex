@@ -123,9 +123,10 @@ defmodule Tightbeam.Recognition do
   # Row format 2 needs the version check relaxed. Relaxing a CHECK leaves every
   # stored row valid, so the stored definition is rewritten in place rather than
   # the table rebuilt; the waits table and its cascade are untouched. The only
-  # accepted predecessor is the exact format-1 text above; only an in-memory
-  # owner, which creates the current definition with its connection, may be
-  # unmarked with the current definition. The rewrite and its
+  # accepted predecessor on disk is the exact format-1 text above. An in-memory
+  # owner, which creates the current definition with its connection, may also
+  # be unmarked with the current definition or, after a fixture replaced its
+  # bootstrap tables, with none. The rewrite and its
   # marker commit together or not at all.
   defp upgrade_data_format(db, in_memory?) do
     format_1 = String.trim_trailing(@ddl)
@@ -151,6 +152,12 @@ defmodule Tightbeam.Recognition do
                         "SELECT sql FROM sqlite_master WHERE type='table' AND name='pending_recognition'"
                       ) do
                    [[^current]] when in_memory? ->
+                     :ok
+
+                   # Like the two steps above, an in-memory owner trusts its
+                   # connection bootstrap: a test that replaced the bootstrap
+                   # tables with a historical fixture has nothing to migrate.
+                   [] when in_memory? ->
                      :ok
 
                    [[^format_1]] ->
