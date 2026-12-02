@@ -131,7 +131,7 @@ defmodule Tightbeam.Harness.AntigravityTest do
     assert File.read!(wiring.identity) == "second identity"
 
     File.rm!(hooks_path)
-    File.symlink!(wiring.identity, hooks_path)
+    assert :ok = File.ln_s(wiring.identity, hooks_path)
     assert {:error, :antigravity_identity_hook_unverified} =
              Antigravity.project_identity(home, cwd, "third identity")
 
