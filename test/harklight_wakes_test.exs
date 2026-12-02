@@ -1127,14 +1127,14 @@ defmodule Tightbeam.HarklightWakesTest do
     refute_received {:receipt, _}
   end
 
-  test "Progress with Chat settles as FYI and routes replies across updates", %{db: db, call: call} do
+  test "Progress with Chat settles as Progress and routes replies across updates", %{db: db, call: call} do
     new_handle = "a04e215a-59f6-45e9-801c-f28fff255dbd"
 
     metadata = %{
       "sender" => "sender",
       "session" => new_handle,
       "message" => %{
-        "message_type" => "fyi",
+        "message_type" => "progress",
         "title" => "A new send",
         "progress" => %{"percent" => 4, "stage" => "Start"}
       },
@@ -1159,7 +1159,7 @@ defmodule Tightbeam.HarklightWakesTest do
         "--title",
         "A new send",
         "--type",
-        "fyi",
+        "progress",
         "--progress",
         "4",
         "--progress-stage",
@@ -1229,7 +1229,7 @@ defmodule Tightbeam.HarklightWakesTest do
       reply: true
     }
 
-    assert %{outcome: "outcome_unknown", op_id: key} =
+    assert %{outcome: "outcome_unknown", message_type: "progress", op_id: key} =
              pending = HarklightSend.send_request(db, %{call | params: params}, runner: runner)
 
     refute Map.has_key?(pending, :message_id)
@@ -1238,6 +1238,8 @@ defmodule Tightbeam.HarklightWakesTest do
              outcome: "committed",
              message_id: "server-item",
              wake_effect: "subscribed",
+             message_type: "progress",
+             message_type_label: "Progress",
              progress_chat_notice: notice
            } =
              HarklightSend.settle(db, %{call | params: %{op_id: key}}, runner: runner)
@@ -1245,7 +1247,7 @@ defmodule Tightbeam.HarklightWakesTest do
     assert %{state: "committed", message_id: "server-item", op_id: ^key} =
              HarklightLifecycle.lookup(db, "server-item")
 
-    assert notice =~ "remains an updatable FYI"
+    assert notice =~ "Sent as Progress"
 
     assert :ok =
              HarklightWakes.capture_feed(
@@ -1258,7 +1260,7 @@ defmodule Tightbeam.HarklightWakesTest do
 
     update = %{call | params: %{message_id: "server-item", percent: 42, stage: "Review"}}
 
-    assert %{outcome: "committed", revision: 2, wake_effect: "kept"} =
+    assert %{outcome: "committed", message_type: "progress", revision: 2, wake_effect: "kept"} =
              HarklightSend.change_request(db, update, "progress", runner: runner)
 
     entry = put_in(feed_chat(5, "server-item", "after-update"), ["data", "request_revision"], 2)

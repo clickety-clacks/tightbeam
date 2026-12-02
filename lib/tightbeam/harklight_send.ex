@@ -24,8 +24,7 @@ defmodule Tightbeam.HarklightSend do
            {:ok, input, unresolved} <- split_unresolved(db, input),
            {:ok, runner} <- runner(opts) do
         send_with_association(db, call, Map.put(input, :unresolved, unresolved), runner, opts)
-        |> Map.put(:message_type, input.message_type)
-        |> Map.put(:message_type_label, type_label(input.message_type))
+        |> put_message_type(input.message_type)
       else
         {:unresolved, id} ->
           unresolved_result("send", id)
@@ -226,6 +225,7 @@ defmodule Tightbeam.HarklightSend do
               message_id: item_id
             })
             |> maybe_put_possible_contradictions(command, committed)
+            |> put_message_type(request_type(request))
             |> progress_chat_notice(request)
             |> HarklightLifecycle.refresh_acknowledgments_result(db)
           else
@@ -273,7 +273,7 @@ defmodule Tightbeam.HarklightSend do
     Map.put(
       result,
       :progress_chat_notice,
-      "Sent as a session-backed Progress FYI. Chat is available where Harklight exposes the session's reply route. Otherwise the item remains an updatable FYI."
+      "Sent as Progress. Chat is available where Harklight exposes the session's reply route."
     )
   end
 
@@ -650,6 +650,7 @@ defmodule Tightbeam.HarklightSend do
       {:error, code} ->
         failure(command, code, early_reason(code), "failed", %{message_id: message})
     end
+    |> put_message_type(if(command == "progress", do: "progress"))
   end
 
   defp change_request_locked(db, call, command, opts) do
@@ -1130,7 +1131,7 @@ defmodule Tightbeam.HarklightSend do
       "--type is required: use --type fyi for a Seen-only message or --type request for choices or a reply"
 
   defp early_reason("harklight_type_invalid"),
-    do: "--type must be fyi or request"
+    do: "--type must be fyi, request, or progress"
 
   defp early_reason("harklight_fyi_has_answer_controls"),
     do:
@@ -1210,7 +1211,11 @@ defmodule Tightbeam.HarklightSend do
     progress = params[:progress]
     stage = params[:progress_stage]
     note = params[:progress_note]
-    message_type = params[:message_type] || if(not is_nil(progress), do: "fyi")
+    message_type =
+      case params[:message_type] do
+        type when type in [nil, "fyi"] and not is_nil(progress) -> "progress"
+        type -> type
+      end
     message_kind = params[:message_kind]
     importance = params[:importance]
     stake = params[:stake]
@@ -1256,19 +1261,20 @@ defmodule Tightbeam.HarklightSend do
         {:error, "invalid_harklight_send"}
 
       not is_nil(progress) and
-          (not valid_progress?(progress, stage, note) or message_type != "fyi" or
+          (not valid_progress?(progress, stage, note) or message_type != "progress" or
              choices != [] or not is_nil(answer_ui)) ->
         {:error, "invalid_harklight_progress"}
 
-      is_nil(progress) and (not is_nil(stage) or not is_nil(note)) ->
+      is_nil(progress) and
+          (message_type == "progress" or not is_nil(stage) or not is_nil(note)) ->
         {:error, "invalid_harklight_progress"}
 
       is_nil(message_type) ->
         {:error, "harklight_type_required"}
 
-      message_type not in ["fyi", "request"] ->
+      message_type not in ["fyi", "request", "progress"] ->
         {:error, "harklight_type_invalid",
-         "--type must be fyi or request; got #{inspect(message_type)}"}
+         "--type must be fyi, request, or progress; got #{inspect(message_type)}"}
 
       not is_nil(answer_ui) and message_type != "request" ->
         {:error, "harklight_answer_ui_requires_request",
@@ -1305,7 +1311,7 @@ defmodule Tightbeam.HarklightSend do
       not (is_nil(reply) or is_boolean(reply)) ->
         {:error, "harklight_reply_invalid"}
 
-      message_type == "fyi" and (choices != [] or (is_nil(progress) and reply == true)) ->
+      message_type == "fyi" and (choices != [] or reply == true) ->
         {:error, "harklight_fyi_has_answer_controls"}
 
       message_type == "request" and is_nil(answer_ui) and choices == [] and reply != true ->
@@ -1344,6 +1350,18 @@ defmodule Tightbeam.HarklightSend do
 
   defp valid_rfc3339?(_value), do: false
 
+  defp put_message_type(result, nil), do: result
+
+  defp put_message_type(result, type) do
+    Map.merge(result, %{message_type: type, message_type_label: type_label(type)})
+  end
+
+  defp request_type(%{"message" => %{"message_type" => "progress"}}), do: "progress"
+  defp request_type(%{"message" => %{"message_type" => "fyi", "progress" => %{}}}), do: "progress"
+
+  defp request_type(_), do: nil
+
+  defp type_label("progress"), do: "Progress"
   defp type_label("fyi"), do: "FYI"
   defp type_label("request"), do: "Request"
 

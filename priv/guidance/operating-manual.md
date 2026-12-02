@@ -121,10 +121,11 @@ tightbeam harklight-progress --message "$HARKLIGHT_ITEM" \
 Revise keeps the item and its subscription. A committed retract ends future
 wakes for that item. A new send with `--supersedes "$HARKLIGHT_ITEM"` replaces
 it only as confirmed by the returned effect for each target. An entry captured
-before the change can still be delivered. Create Progress with an FYI using
-`--progress 10 --progress-stage "Build"`. The Progress update retains ordinary
-uploaded attachments on the matched revision. Use the current revision's
-manifest when you need a file.
+before the change can still be delivered. Create a Progress message with
+`--type progress --progress 10 --progress-stage "Build"`. Add `--reply` to
+request Chat where the session route supports it. The Progress update retains
+ordinary uploaded attachments on the matched revision. Use the current
+revision's manifest when you need a file.
 
 If an operation is definitively unavailable, use a supported substitute only
 if its actual effects meet the task and you already have authority for those
