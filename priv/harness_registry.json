@@ -31,5 +31,14 @@
     "install_package": "pi-acp",
     "cli_binary": "pi",
     "process_markers": ["pi-acp"]
+  },
+  {
+    "module": "Tightbeam.Harness.Antigravity",
+    "id": "antigravity",
+    "wire_name": "antigravity",
+    "install_package": "agy",
+    "cli_binary": "agy",
+    "process_markers": ["agy acp"],
+    "enabled": false
   }
 ]

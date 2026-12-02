@@ -4,8 +4,9 @@ defmodule Tightbeam.Harness.AntigravityTest do
   alias Tightbeam.Harness
   alias Tightbeam.Harness.Antigravity
 
-  test "the production harness registry has no Antigravity activation" do
-    refute Antigravity in Harness.known()
+  test "the production harness registry keeps Antigravity off by default" do
+    assert Antigravity in Harness.known()
+    refute Antigravity in Harness.all()
     assert_raise ArgumentError, fn -> Harness.parse!("antigravity") end
   end
 
@@ -37,6 +38,20 @@ defmodule Tightbeam.Harness.AntigravityTest do
 
     assert {:error, :antigravity_cli_settings_unverified} = Antigravity.prepare_cli_home(home)
     assert File.read!(settings) == original
+
+    superset =
+      %{
+        "agentMode" => "",
+        "allowNonWorkspaceAccess" => false,
+        "enableTerminalSandbox" => false,
+        "toolPermission" => "strict",
+        "permissions" => %{"allow" => ["command(fixture)"]}
+      }
+      |> JSON.encode!()
+
+    File.write!(settings, superset)
+    assert {:error, :antigravity_cli_settings_unverified} = Antigravity.prepare_cli_home(home)
+    assert File.read!(settings) == superset
   end
 
   test "the real interactive CLI launch is off by default" do
@@ -78,6 +93,31 @@ defmodule Tightbeam.Harness.AntigravityTest do
 
     assert JSON.decode!(File.read!(hooks_path)) == forged
     assert File.read!(wiring.identity) == "second identity"
+
+    File.rm!(hooks_path)
+    File.symlink!(wiring.identity, hooks_path)
+    assert {:error, :antigravity_identity_hook_unverified} =
+             Antigravity.project_identity(home, cwd, "third identity")
+
+    assert File.read_link!(hooks_path) == wiring.identity
+    assert File.read!(wiring.identity) == "second identity"
+
+    File.rm!(hooks_path)
+    File.write!(hooks_path, JSON.encode!(native))
+
+    for {name, source} <- [{"failed", "exit 9"}, {"nonmap", "echo '[]'"}] do
+      definition = Path.join(root, name)
+      File.write!(definition, "#!/bin/sh\n#{source}\n")
+      File.chmod!(definition, 0o700)
+
+      assert {:error, :antigravity_identity_hook_unverified} =
+               Antigravity.project_identity(home, cwd, "third identity", python: definition)
+
+      assert JSON.decode!(File.read!(hooks_path)) == native
+      assert File.read!(wiring.identity) == "second identity"
+    end
+
+    assert :ok = Antigravity.project_identity(home, cwd, "third identity")
   end
 
   test "direct classification is bound to the current durable turn" do
@@ -128,6 +168,28 @@ defmodule Tightbeam.Harness.AntigravityTest do
 
     assert {:error, :invalid_antigravity_initialize} =
              Antigravity.capabilities(%{"protocolVersion" => 2})
+  end
+
+  test "catalog offers only canonical ACP options and does not borrow effort tiers" do
+    session = %{
+      "configOptions" => [
+        %{
+          "id" => "model",
+          "currentValue" => "gemini-test-one",
+          "options" => [
+            %{"value" => "gemini-test-one", "name" => "First fixture"},
+            %{"value" => "gemini-test-two", "name" => "Second fixture"},
+            %{"value" => "unqualified", "name" => "Hidden fixture"}
+          ]
+        },
+        %{"id" => "effort", "options" => [%{"value" => "low"}, %{"value" => "high"}]}
+      ]
+    }
+
+    assert [
+             %{family: "gemini-test-one", efforts: ["low", "high"], provider: :antigravity},
+             %{family: "gemini-test-two", efforts: [], provider: :antigravity}
+           ] = Tightbeam.Acp.Adapter.antigravity_catalog_entries(session)
   end
 
   test "synthetic workspace projects owned skills and preserves native material" do

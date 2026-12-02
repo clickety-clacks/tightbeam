@@ -35,6 +35,11 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
   @tag timeout: 120_000
   test "boot preserves pending switch context from the default-on release" do
     {runtime, db} = restore("0.1.17+5741.sql")
+    sessions =
+      "SELECT rowid, sessionKey, harness, provider, model, host FROM sessions ORDER BY rowid"
+
+    prior_sessions = sqlite(db, sessions)
+    refute sqlite(db, "SELECT sql FROM sqlite_schema WHERE name='sessions'") =~ "'antigravity'"
 
     assert sqlite(db, """
            INSERT INTO harness_switch_contexts
@@ -54,6 +59,19 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
     assert {status, ready?} == {0, true}, "upgrade boot did not complete:\n#{output}"
     assert intact?(db)
     assert sqlite(db, "SELECT * FROM harness_switch_contexts ORDER BY contextId") == before
+    assert sqlite(db, sessions) == prior_sessions
+
+    assert sqlite(db, """
+           BEGIN;
+           INSERT INTO sessions
+             (sessionKey, displayName, ownerUserId, origin, archetype, harness, provider, model,
+              createdAt, updatedAt)
+           SELECT 'agent:fixture:antigravity', 'Fixture Antigravity', ownerUserId, origin,
+                  archetype, 'antigravity', 'antigravity', 'fixture-model', createdAt, updatedAt
+           FROM sessions WHERE sessionKey = 'agent:fixture:holder';
+           SELECT harness, provider FROM sessions WHERE sessionKey = 'agent:fixture:antigravity';
+           ROLLBACK;
+           """) == "antigravity|antigravity\n"
   end
 
   defp assert_default_schema(db) do

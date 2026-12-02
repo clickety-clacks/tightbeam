@@ -905,9 +905,23 @@ defmodule Tightbeam.Acp.AdapterTest do
     assert {:ok, %{text: "updated identity: first prompt"}} =
              Adapter.prompt(first, sid, "remember this", prompt_options)
 
-    File.rm!(Path.join(workspace, ".agents/hooks.json"))
+    hooks = Path.join(workspace, ".agents/hooks.json")
+    saved_hooks = File.read!(hooks)
+    File.rm!(hooks)
     assert {:error, {:acp_request_not_dispatched, :antigravity_identity_hook_unverified}} =
              Adapter.prompt(first, sid, "missing hook must not dispatch", prompt_options)
+
+    native = Path.join(workspace, "native-hooks.json")
+    File.write!(native, saved_hooks)
+    File.symlink!(native, hooks)
+
+    assert {:error, {:acp_request_not_dispatched, :antigravity_identity_hook_unverified}} =
+             Adapter.prompt(first, sid, "symlink hook must not dispatch", prompt_options)
+
+    assert File.read_link!(hooks) == native
+    assert File.read!(native) == saved_hooks
+    assert {:ok, %{text: "other identityseparate"}} =
+             Adapter.prompt(first, other_sid, "healthy workspace", other_options)
 
     requests = captured_requests(first_capture)
     assert Enum.count(requests, &(&1["method"] == "session/new")) == 2
@@ -917,8 +931,14 @@ defmodule Tightbeam.Acp.AdapterTest do
             requests,
           do: {id, text}
 
-    assert prompts == [{other_sid, "separate"}, {sid, "first prompt"}, {sid, "remember this"}]
+    assert prompts == [
+             {other_sid, "separate"},
+             {sid, "first prompt"},
+             {sid, "remember this"},
+             {other_sid, "healthy workspace"}
+           ]
 
+    File.rm!(hooks)
     monitor = Process.monitor(first)
     Adapter.request_close(first)
     assert_receive {:DOWN, ^monitor, :process, ^first, _}, 2_000

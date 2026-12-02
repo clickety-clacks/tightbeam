@@ -5776,7 +5776,9 @@ defmodule Tightbeam.Gateway do
   # can outlive the credentials that made its placement usable.
   defp admit_turn_route(_db, %{harness: "antigravity"} = session, turn) do
     with :ok <- Tightbeam.Harness.Antigravity.admit_live(turn),
-         true <- session.host == Placement.local_host_name() and :os.type() == {:unix, :darwin} do
+         true <-
+           session.host == Placement.local_host_name() and
+             Tightbeam.Harness.Antigravity.configured?() do
       :ok
     else
       {:error, {:antigravity_unavailable, profile}} ->

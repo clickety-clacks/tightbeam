@@ -278,9 +278,14 @@ defmodule Tightbeam.Harness do
     enabled_dormant = Application.get_env(:tightbeam, :enabled_dormant_harnesses, [])
 
     @production_registry ++
-      Enum.filter(@dormant_registry, &(&1.id() in enabled_dormant)) ++
+      Enum.filter(@dormant_registry, &dormant_enabled?(&1, enabled_dormant)) ++
       if(@fixture_harness?, do: [Fixture], else: [])
   end
+
+  defp dormant_enabled?(Tightbeam.Harness.Antigravity, _enabled),
+    do: Tightbeam.Harness.Antigravity.configured?()
+
+  defp dormant_enabled?(module, enabled), do: module.id() in enabled
 
   @doc "Whether a harness may be absent from a host without indicating a setup problem."
   @spec optional?(module()) :: boolean()

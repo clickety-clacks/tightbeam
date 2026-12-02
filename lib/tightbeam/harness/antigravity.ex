@@ -1,11 +1,9 @@
 defmodule Tightbeam.Harness.Antigravity do
   @moduledoc """
-  Credential-free discovery and turn classification for Antigravity ACP.
-
-  This module is outside the harness registry. Both live profiles require
-  independent authorization and evidence before they can acquire a runtime.
+  Antigravity ACP discovery and the opt-in local interactive profile.
   """
 
+  @behaviour Tightbeam.Harness
   alias Tightbeam.Harness.Support
 
   @external_resource Path.expand("../../../priv/antigravity/pre_invocation.py", __DIR__)
@@ -18,15 +16,99 @@ defmodule Tightbeam.Harness.Antigravity do
     "toolPermission" => "strict"
   }
 
+  @impl true
+  def id, do: :antigravity
+  @impl true
+  def wire_name, do: "antigravity"
+  @impl true
+  def credential_provider, do: :antigravity
+  @impl true
+  def credential_env_vars, do: []
+  @impl true
+  def default_model, do: Tightbeam.Model.new("auto")
+  @impl true
+  def install_package, do: "agy"
+  @impl true
+  def cli_binary, do: "agy"
+
+  @impl true
+  def wire_projection do
+    JSON.encode!(%{
+      id: wire_name(),
+      wire_name: wire_name(),
+      install_package: install_package(),
+      cli_binary: cli_binary(),
+      process_markers: ["agy acp"]
+    })
+  end
+
+  def configured? do
+    Tightbeam.FeatureFlags.antigravity_interactive?() and supported_platform?() and
+      Enum.all?([:antigravity_cli, :antigravity_native_home], fn setting ->
+        case Application.get_env(:tightbeam, setting) do
+          path when is_binary(path) -> Path.type(path) == :absolute
+          _ -> false
+        end
+      end)
+  end
+
+  defp supported_platform? do
+    :os.type() == {:unix, :darwin} and
+      String.starts_with?(to_string(:erlang.system_info(:system_architecture)), [
+        "aarch64-",
+        "arm64-"
+      ])
+  end
+
+  @impl true
+  def ensure_adapter(target) do
+    with {:ok, %{bin: bin}} <- probe_cli(target), do: {:ok, bin}
+  end
+
+  @impl true
+  def probe_cli(target) do
+    if Support.local?(target) and configured?() do
+      binary = Application.get_env(:tightbeam, :antigravity_cli)
+
+      with {:ok, %{platform: :darwin_arm64, version: version}} <- runtime(:cli, binary) do
+        {:ok, %{bin: binary, version: version}}
+      else
+        _ -> launch_refusal(:unverified_antigravity_runtime)
+      end
+    else
+      launch_refusal(:unsupported_antigravity_interactive_runtime)
+    end
+  end
+
+  @impl true
+  def owned_home_entries, do: []
+
+  @impl true
+  def reconcile_home(_target, home, _desired), do: %{home_path: home}
+
+  @impl true
+  def credential_ready?(target, _home), do: Support.local?(target) and configured?()
+
+  @impl true
+  def credential_live?(_target, _home, _opts), do: {:unknown, :native_antigravity_sign_in}
+
+  @impl true
+  def install_cli_projection(_cli_bin), do: :ok
+
+  @impl true
+  def fetch_catalog(state), do: Tightbeam.Harness.Antigravity.Catalog.fetch(state)
+
   def identity_hook_source, do: @identity_hook
 
   def identity_digest(guidance) when is_binary(guidance),
     do: Base.encode16(:crypto.hash(:sha256, guidance), case: :lower)
 
-  def project_identity(home, cwd, guidance)
+  def project_identity(home, cwd, guidance, opts \\ [])
+
+  def project_identity(home, cwd, guidance, opts)
       when is_binary(home) and is_binary(cwd) and is_binary(guidance) do
     digest = identity_digest(guidance)
-    wiring = identity_wiring(home, cwd)
+    wiring = %{identity_wiring(home, cwd) | python: Keyword.get(opts, :python, "/usr/bin/python3")}
     hooks = Path.join([cwd, ".agents", "hooks.json"])
     directory = Path.dirname(wiring.wrapper)
 
@@ -35,10 +117,10 @@ defmodule Tightbeam.Harness.Antigravity do
          true <- String.trim(guidance) != "",
          :ok <- private_directory(home),
          :ok <- ensure_identity_directory(Path.dirname(hooks)),
+         {:ok, current} <- read_identity_hooks(hooks),
          :ok <- ensure_identity_directory(Path.dirname(directory)),
          :ok <- ensure_identity_directory(directory),
          :ok <- write_identity_entry(wiring.wrapper, @identity_hook),
-         {:ok, current} when is_map(current) <- read_identity_hooks(hooks),
          :ok <- verify_owned_identity_hook(current, cwd, wiring),
          {:ok, definition} <- identity_definition(cwd, wiring, digest),
          :ok <- replace_identity_text(wiring.identity, guidance),
@@ -95,11 +177,14 @@ defmodule Tightbeam.Harness.Antigravity do
 
       {:ok, %File.Stat{type: :regular}} ->
         with {:ok, contents} <- File.read(path),
-             {:ok, hooks} when is_map(hooks) <- JSON.decode(contents),
-             do: {:ok, hooks}
+             {:ok, hooks} when is_map(hooks) <- JSON.decode(contents) do
+          {:ok, hooks}
+        else
+          _ -> {:error, :antigravity_identity_hook_unverified}
+        end
 
-      error ->
-        error
+      _ ->
+        {:error, :antigravity_identity_hook_unverified}
     end
   end
 
@@ -124,7 +209,12 @@ defmodule Tightbeam.Harness.Antigravity do
 
     with {:ok, {json, 0}} <-
            Support.bounded_run(fn [binary | args] -> System.cmd(binary, args) end, command, 3_000),
-         do: JSON.decode(json)
+         {:ok, %{"tightbeam-identity" => %{"PreInvocation" => [_]}} = definition}
+         when map_size(definition) == 1 <- JSON.decode(json) do
+      {:ok, definition}
+    else
+      _ -> {:error, :antigravity_identity_hook_unverified}
+    end
   end
 
   defp replace_identity_hooks(_path, current, current), do: :ok
@@ -164,17 +254,20 @@ defmodule Tightbeam.Harness.Antigravity do
     end
   end
 
+  @impl true
   def session_config(_session, _guidance) do
     %{
       meta: %{},
       effort_config: "effort",
       resident_model_switch: :in_place,
-      canonical_model_prefixes: []
+      canonical_model_prefixes: ["gemini-", "claude-"]
     }
   end
 
+  @impl true
   def classify_auth_event(_event), do: :unknown
-  def classify_subagent_event(_event), do: :unknown
+  @impl true
+  def classify_subagent_event(_event), do: :skip
 
   def check_identity_wiring(cwd, %{python: python, wrapper: wrapper, identity: identity}, digest)
       when is_binary(cwd) and is_binary(python) and is_binary(wrapper) and is_binary(identity) and
@@ -182,6 +275,8 @@ defmodule Tightbeam.Harness.Antigravity do
     command = [python, "-I", wrapper, "check", python, cwd, identity, digest]
 
     with true <- Enum.all?([python, wrapper, cwd, identity], &(Path.type(&1) == :absolute)),
+         {:ok, %{"tightbeam-identity" => _}} <-
+           read_identity_hooks(Path.join([cwd, ".agents", "hooks.json"])),
          {:ok, @identity_hook} <- File.read(wrapper),
          {:ok, {_, 0}} <-
            Support.bounded_run(
@@ -250,6 +345,7 @@ defmodule Tightbeam.Harness.Antigravity do
 
   def interactive_cli_launch(binary, home, cli_bin) when is_binary(binary) do
     with true <- Tightbeam.FeatureFlags.antigravity_interactive?(),
+         :ok <- configured_native_home(home),
          {:ok, %{platform: :darwin_arm64, argv: argv}} <- runtime(:cli, binary),
          :ok <- prepare_cli_home(home) do
       path = Enum.join(Enum.filter([cli_bin, "/usr/bin:/bin:/usr/sbin:/sbin"], &is_binary/1), ":")
@@ -276,13 +372,24 @@ defmodule Tightbeam.Harness.Antigravity do
 
   def interactive_cli_launch(_binary, _home, _cli_bin), do: {:error, :unverified_antigravity_runtime}
 
-  @doc false
+  defp configured_native_home(home) when is_binary(home) do
+    if home == Application.get_env(:tightbeam, :antigravity_native_home) and
+         Path.type(home) == :absolute and Path.expand(home) == home do
+      :ok
+    else
+      {:error, :unverified_antigravity_native_home}
+    end
+  end
+
+  defp configured_native_home(_home), do: {:error, :unverified_antigravity_native_home}
+
+  @impl true
   def prepare_launch(target, _home, _opts) do
     runtime_path = Application.get_env(:tightbeam, :antigravity_cli)
     native_home = Application.get_env(:tightbeam, :antigravity_native_home)
     cli_bin = target[:cli_bin]
 
-    if Support.local?(target) and :os.type() == {:unix, :darwin} do
+    if Support.local?(target) and supported_platform?() do
       case interactive_cli_launch(runtime_path, native_home, cli_bin) do
         {:ok, launch} ->
           {:ok,
@@ -304,6 +411,7 @@ defmodule Tightbeam.Harness.Antigravity do
     {:error, %{code: Atom.to_string(reason), message: "Antigravity cannot launch on this placement."}}
   end
 
+  @impl true
   def materialize_skills(target, cwd, snapshot),
     do: Tightbeam.Identity.materialize_for_harness!(target, snapshot, cwd, ".agents/skills")
 
@@ -345,7 +453,7 @@ defmodule Tightbeam.Harness.Antigravity do
   defp check_cli_settings(path) do
     with {:ok, %File.Stat{type: :regular}} <- File.lstat(path),
          {:ok, bytes} <- File.read(path),
-         {:ok, @cli_settings} <- JSON.decode(bytes),
+         {:ok, settings} when settings == @cli_settings <- JSON.decode(bytes),
          do: :ok
   end
 

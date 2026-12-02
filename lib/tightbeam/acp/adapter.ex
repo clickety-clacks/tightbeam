@@ -2936,6 +2936,36 @@ defmodule Tightbeam.Acp.Adapter do
     |> Enum.uniq()
   end
 
+  @doc false
+  def antigravity_catalog_entries(result) do
+    preset = Antigravity.session_config(%{}, "")
+    options = result["configOptions"] || []
+    selected = config_value(options, "model")
+
+    efforts =
+      case Enum.find(options, &((&1["id"] || &1["configId"]) == preset.effort_config)) do
+        %{"options" => values} when is_list(values) ->
+          for %{"value" => value} <- values, is_binary(value), do: value
+
+        _ ->
+          []
+      end
+
+    for %{"value" => value} = option <- model_option_entries(result),
+        %Model{} = model <- [public_option_model(preset, option)] do
+      %{
+        family: model.family,
+        context: model.context,
+        display_name: option["name"] || model.family,
+        efforts: if(value == selected, do: Enum.uniq(efforts), else: []),
+        max_input_tokens: nil,
+        capabilities: %{},
+        provider: :antigravity
+      }
+    end
+    |> Enum.uniq_by(&{&1.family, &1.context})
+  end
+
   defp confirmed_option_models(preset, option) do
     case public_option_model(preset, option) do
       %Model{} = model -> [model]
