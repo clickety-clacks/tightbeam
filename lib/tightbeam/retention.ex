@@ -34,7 +34,7 @@ defmodule Tightbeam.Retention do
   @impl true
   def init(opts) do
     enabled =
-      Keyword.get(opts, :enabled, Application.get_env(:tightbeam, :rail_sweep_cleanup, false))
+      Keyword.get(opts, :enabled, Tightbeam.FeatureFlags.read(:rail_sweep_cleanup))
 
     if enabled, do: Process.send_after(self(), :trim, @boot_delay)
 

@@ -1008,7 +1008,7 @@ defmodule Tightbeam.Wire.Router do
     Map.get(
       deps(conn),
       :work_item_indicators_enabled,
-      Application.get_env(:tightbeam, :work_item_indicators_enabled, false)
+      Tightbeam.FeatureFlags.read(:work_item_indicators_enabled)
     )
   end
 
