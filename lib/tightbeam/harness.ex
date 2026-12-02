@@ -57,6 +57,7 @@ defmodule Tightbeam.Harness do
   @callback id() :: atom()
   @callback wire_name() :: String.t()
   @callback credential_provider() :: atom()
+  @callback route_credential_providers(Tightbeam.Model.t() | nil) :: [atom()]
   @callback credential_env_vars() :: [String.t()]
 
   @doc """
@@ -152,7 +153,8 @@ defmodule Tightbeam.Harness do
   @doc "Whether a running turn accepts model tuning without replacing its conversation."
   @callback running_model_tuning_supported?() :: boolean()
 
-  @optional_callbacks failure_evidence: 2,
+  @optional_callbacks route_credential_providers: 1,
+                      failure_evidence: 2,
                       reset_deadline: 2,
                       conversation_directory: 0,
                       preflight_launch: 3,
@@ -291,7 +293,7 @@ defmodule Tightbeam.Harness do
   @spec optional_unconfigured?(module(), (atom() -> term())) :: boolean()
   def optional_unconfigured?(module, credential_status) when is_function(credential_status, 1) do
     if optional?(module) do
-      Enum.all?(configuration_providers(module), fn provider ->
+      Enum.all?(credential_providers(module), fn provider ->
         credential_status.(provider) == {:needs_onboarding, :missing}
       end)
     else
@@ -299,8 +301,12 @@ defmodule Tightbeam.Harness do
     end
   end
 
-  defp configuration_providers(Tightbeam.Harness.Pi), do: [:opencode_go, :local_openai]
-  defp configuration_providers(module), do: [module.credential_provider()]
+  @doc "Credential providers that may own a route on the registered adapter."
+  def credential_providers(module, model \\ nil) do
+    if Code.ensure_loaded?(module) and function_exported?(module, :route_credential_providers, 1),
+      do: module.route_credential_providers(model),
+      else: [module.credential_provider()]
+  end
 
   @doc "All known harness modules, including dormant entries used by onboarding."
   @spec known() :: [module()]
