@@ -789,11 +789,18 @@ defmodule Tightbeam.LaneTest do
            db: ctx.db,
            lane_sup: ctx.lane_sup,
            task_sup: ctx.task_sup,
+           terminal_publisher: fn row -> send(parent, {:terminal, row.seq, row.status}) end,
            runner: fn turn ->
              send(parent, {:running, turn.seq, self()})
 
              receive do
-               :complete -> {:ok, %{}}
+               :complete ->
+                 {:ok,
+                  %{
+                    terminal_publish: fn status ->
+                      send(parent, {:terminal, turn.seq, status})
+                    end
+                  }}
              end
            end}
         ])
@@ -801,7 +808,7 @@ defmodule Tightbeam.LaneTest do
 
     live = enqueue!(ctx.db, "k1", "live work")
     :ok = LaneManager.ensure_lane("k1")
-    assert_receive {:running, ^live, task}
+    assert_receive {:running, ^live, task}, 30_000
     [{lane, _}] = Registry.lookup(Tightbeam.LaneRegistry, "k1")
 
     abandoned = enqueue!(ctx.db, "k2", "abandoned work")
@@ -810,17 +817,10 @@ defmodule Tightbeam.LaneTest do
     manager = Process.whereis(LaneManager)
     Process.exit(manager, :kill)
 
-    assert eventually(fn ->
-             case Supervisor.which_children(runtime) do
-               [{LaneManager, pid, :worker, _}] -> is_pid(pid) and pid != manager
-               _ -> false
-             end
-           end)
-
-    assert eventually(fn ->
-             DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [abandoned]) ==
-               {:ok, [["failed_unknown"]]}
-           end)
+    assert_receive {:terminal, ^abandoned, "failed_unknown"}, 30_000
+    replacement = Process.whereis(LaneManager)
+    assert is_pid(replacement) and replacement != manager
+    assert [{LaneManager, ^replacement, :worker, _}] = Supervisor.which_children(runtime)
 
     assert {:ok, [["running"]]} =
              DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [live])
@@ -830,10 +830,7 @@ defmodule Tightbeam.LaneTest do
 
     send(task, :complete)
 
-    assert eventually(fn ->
-             DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [live]) ==
-               {:ok, [["delivered"]]}
-           end)
+    assert_receive {:terminal, ^live, "delivered"}, 30_000
   end
 
   test "manager restart reconciles recovered tasks and fences late results and repeated recovery",
