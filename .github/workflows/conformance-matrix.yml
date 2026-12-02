@@ -1,6 +1,8 @@
 name: Cross-client conformance matrix
 
 on:
+  push:
+    branches: [conformance/gh-runner-matrix]
   pull_request:
     branches: [harness-ids/landing-integration]
     types: [opened, synchronize, reopened]
