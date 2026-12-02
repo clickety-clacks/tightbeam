@@ -38,7 +38,7 @@ defmodule Tightbeam.ArtifactEvidence do
     case Artifacts.get(db, id) do
       %{custody: "pinned", content_sha256: digest} = row ->
         base =
-          Application.get_env(:tightbeam, :base_dir, Path.join(System.user_home!(), ".tightbeam"))
+          Tightbeam.BaseDir.configured()
 
         root = config[:artifact_blob_root] || ArtifactBlobStore.options(base)[:root]
 
