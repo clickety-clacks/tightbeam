@@ -317,6 +317,18 @@ defmodule Tightbeam.Harness do
     @production_registry ++ @dormant_registry ++ if(@fixture_harness?, do: [Fixture], else: [])
   end
 
+  @doc "Resolve an enabled wire name, ID, or module for a new route."
+  @spec enabled_module(term()) :: module() | nil
+  def enabled_module(value) when is_binary(value) do
+    Enum.find(all(), &(&1.wire_name() == value))
+  end
+
+  def enabled_module(value) when is_atom(value) do
+    Enum.find(all(), &(&1 == value or &1.id() == value))
+  end
+
+  def enabled_module(_value), do: nil
+
   @doc "Whether the registered harness accepts inline image attachments in turn prompts."
   @spec inline_attachments?(atom() | binary()) :: boolean()
   def inline_attachments?(harness) do
@@ -383,7 +395,7 @@ defmodule Tightbeam.Harness do
   @doc "Parse a wire harness name, raising instead of selecting another harness."
   @spec parse!(binary()) :: module()
   def parse!(wire_name) when is_binary(wire_name) do
-    Enum.find(all(), &(&1.wire_name() == wire_name)) ||
+    enabled_module(wire_name) ||
       raise ArgumentError,
             "unknown harness #{inspect(wire_name)}; expected one of: " <>
               Enum.map_join(all(), ", ", & &1.wire_name())
