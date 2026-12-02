@@ -27,6 +27,17 @@ defmodule Tightbeam.NoticeBatcherFixture do
     Wakes
   }
 
+  # Each case runs in its own VM (payload assembly, a VM limited to two
+  # schedulers, a full schema build, then the scenario). Under CPU contention
+  # one case has taken about a minute. The child bounds itself: past
+  # `case_deadline_ms/0` it prints the scenario and halts nonzero, so a real
+  # hang fails this assertion with the child's output rather than leaving an
+  # orphaned VM. Callers size their ExUnit timeout with `test_timeout_ms/0`,
+  # which leaves room for payload assembly in the parent.
+  @case_deadline_ms 240_000
+  def case_deadline_ms, do: @case_deadline_ms
+  def test_timeout_ms, do: @case_deadline_ms + 60_000
+
   def run!(tmp, scenario) do
     %{executable: executable, args: args, env: env} =
       Tightbeam.GuardRuntimeFixture.prepare!(tmp, "notice_batcher_runtime.exs")
@@ -2077,9 +2088,9 @@ defmodule Tightbeam.NoticeBatcherFixture do
 
   # One synchronous pass may admit megabytes of notice text through the owed
   # (unbounded) database path; under CI load that legitimately outlasts the 5s
-  # GenServer.call default. Wait for the pass itself, bounded below the
-  # parent test's 60s ExUnit timeout so a real hang still fails with this call.
-  @fire_due_timeout_ms 50_000
+  # GenServer.call default. Wait for the pass itself, bounded below the case
+  # deadline so a real hang still fails with this call.
+  @fire_due_timeout_ms 120_000
   defp fire_due!(scheduler), do: Wakes.fire_due(scheduler, @fire_due_timeout_ms)
 
   defp start_scheduler(db, deliver) do
