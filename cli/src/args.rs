@@ -2261,6 +2261,20 @@ fn topline_mutation(
     })
 }
 
+/// `--at` keeps JavaScript number coercion for every value that yields a finite
+/// number. A value that does not (`abc`, `Infinity`, `0x`) used to be sent as
+/// null, which the server reads as "now", so it is refused here instead.
+fn parse_at(text: &str) -> Result<String, String> {
+    let value = number_coercion(text);
+    if value.is_finite() {
+        Ok(js_number_json(value))
+    } else {
+        Err(format!(
+            "bad --at value: {text} (use epoch milliseconds, e.g. 1767225600000)"
+        ))
+    }
+}
+
 fn bad_duration(flag: &str, text: &str) -> String {
     format!("bad --{flag} value: {text} (use e.g. 30s, 5m, 2h)")
 }
@@ -2510,7 +2524,9 @@ fn parse_with_optional_catalog(
             {
                 return Err("--cron cannot be combined with another trigger".to_owned());
             }
-            let at = nonempty(flags, "at").map(|value| js_number_json(number_coercion(&value)));
+            let at = nonempty(flags, "at")
+                .map(|value| parse_at(&value))
+                .transpose()?;
             let condition_kind = nonempty(flags, "when-fact");
             let condition_scope = nonempty(flags, "when-scope");
             let predicate = nonempty(flags, "predicate")
@@ -8800,6 +8816,90 @@ mod tests {
                 live_for_ms: "120000".to_owned(),
             })
         );
+    }
+
+    fn wake_times(trigger: &[&str]) -> Result<(Option<String>, Option<String>), String> {
+        let mut args = vec!["wake", "--session", "agent:holder", "--prompt", "continue"];
+        args.extend_from_slice(trigger);
+        match parse(strings(&args))? {
+            Command::Wake { after_ms, at, .. } => Ok((after_ms, at)),
+            other => panic!("{trigger:?} parsed as {other:?}"),
+        }
+    }
+
+    #[test]
+    fn wake_at_keeps_every_finite_number_form() {
+        for (input, expected) in [
+            ("1767225600000", "1767225600000"),
+            ("+1767225600000", "1767225600000"),
+            ("0x10", "16"),
+            ("0X10", "16"),
+            ("0b10", "2"),
+            ("0B10", "2"),
+            ("0o10", "8"),
+            ("0O10", "8"),
+            ("1767225600000.0", "1767225600000"),
+            ("1.5", "1.5"),
+            ("1.7672256e12", "1767225600000"),
+            ("1e21", "1e+21"),
+            ("-5", "-5"),
+            ("-0", "0"),
+            (" 123 ", "123"),
+            ("\u{feff}123\u{feff}", "123"),
+            (" ", "0"),
+        ] {
+            assert_eq!(
+                wake_times(&["--at", input]),
+                Ok((None, Some(expected.to_owned()))),
+                "--at {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wake_at_refuses_a_value_that_is_not_a_finite_number() {
+        for input in [
+            "abc",
+            "Infinity",
+            "+Infinity",
+            "-Infinity",
+            "0x",
+            "0xZ",
+            "1x",
+            "NaN",
+        ] {
+            assert_eq!(
+                wake_times(&["--at", input]),
+                Err(format!(
+                    "bad --at value: {input} (use epoch milliseconds, e.g. 1767225600000)"
+                )),
+                "--at {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wake_after_keeps_every_duration_form_and_refuses_others() {
+        for (input, expected) in [
+            ("500ms", "500"),
+            ("30s", "30000"),
+            ("30m", "1800000"),
+            ("3h", "10800000"),
+            ("0s", "0"),
+        ] {
+            assert_eq!(
+                wake_times(&["--after", input]),
+                Ok((Some(expected.to_owned()), None)),
+                "--after {input:?}"
+            );
+        }
+        for input in ["abc", "30", "1.5h", "-1m", "3d", "m"] {
+            assert_eq!(
+                wake_times(&["--after", input]),
+                Err(format!("bad --after value: {input} (use e.g. 30s, 5m, 2h)")),
+                "--after {input:?}"
+            );
+        }
     }
 
     #[test]
