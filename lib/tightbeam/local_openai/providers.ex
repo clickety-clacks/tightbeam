@@ -79,6 +79,20 @@ defmodule Tightbeam.LocalOpenAi.Providers do
   end
 
   @doc false
+  def configured?(%{host_config: %{ssh: nil, base_dir: base_dir}}, name),
+    do: match?({:ok, _}, read(base_dir, name))
+
+  def configured?(%{host_config: %{ssh: destination, base_dir: base_dir}} = target, name)
+      when is_binary(destination) do
+    with {:ok, ^name} <- validate_name(name),
+         {:ok, ssh} <- absolute_executable(target, "ssh") do
+      match?({:ok, _}, remote_read_redacted(target, ssh, name, provider_path(base_dir, name)))
+    else
+      _ -> false
+    end
+  end
+
+  @doc false
   def read_all(base_dir) when is_binary(base_dir) do
     records =
       base_dir

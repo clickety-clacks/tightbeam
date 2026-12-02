@@ -59,6 +59,11 @@ defmodule Tightbeam.Harness do
   @callback credential_provider() :: atom()
   @callback route_credential_providers(Tightbeam.Model.t() | nil) :: [atom()]
   @callback historical_credential_provider(String.t() | nil) :: atom() | nil
+  @callback route_credential_names(
+              Tightbeam.Model.t() | nil,
+              atom(),
+              :catalog | (-> {:ok, target()} | {:error, term()})
+            ) :: {:ok, [String.t()]} | :error
   @callback credential_env_vars() :: [String.t()]
 
   @doc """
@@ -156,6 +161,7 @@ defmodule Tightbeam.Harness do
 
   @optional_callbacks route_credential_providers: 1,
                       historical_credential_provider: 1,
+                      route_credential_names: 3,
                       failure_evidence: 2,
                       reset_deadline: 2,
                       conversation_directory: 0,
@@ -303,8 +309,13 @@ defmodule Tightbeam.Harness do
     end
   end
 
-  defp configuration_providers(Tightbeam.Harness.Pi), do: [:opencode_go, :local_openai]
-  defp configuration_providers(module), do: [module.credential_provider()]
+  defp configuration_providers(module) do
+    cond do
+      Tightbeam.FeatureFlags.registry_routes?() -> credential_providers(module)
+      module == Tightbeam.Harness.Pi -> [:opencode_go, :local_openai]
+      true -> [module.credential_provider()]
+    end
+  end
 
   @doc "Credential providers that may own a route on the registered adapter."
   def credential_providers(module, model \\ nil) do
@@ -325,6 +336,13 @@ defmodule Tightbeam.Harness do
     end
   end
 
+  @doc false
+  def route_credential_names(module, model, provider, evidence) do
+    if function_exported?(module, :route_credential_names, 3),
+      do: module.route_credential_names(model, provider, evidence),
+      else: {:ok, []}
+  end
+
   @doc "All known harness modules, including dormant entries used by onboarding."
   @spec known() :: [module()]
   def known do
@@ -336,10 +354,14 @@ defmodule Tightbeam.Harness do
     Enum.find(known(), &(&1.wire_name() == wire_name))
   end
 
-  @doc "Resolve an enabled wire name."
+  @doc "Resolve an enabled wire name, ID, or module for a new route."
   @spec enabled_module(term()) :: module() | nil
   def enabled_module(value) when is_binary(value) do
     Enum.find(all(), &(&1.wire_name() == value))
+  end
+
+  def enabled_module(value) when is_atom(value) do
+    Enum.find(all(), &(&1 == value or &1.id() == value))
   end
 
   def enabled_module(_value), do: nil
@@ -427,7 +449,7 @@ defmodule Tightbeam.Harness do
   @doc "Parse a wire harness name, raising instead of selecting another harness."
   @spec parse!(binary()) :: module()
   def parse!(wire_name) when is_binary(wire_name) do
-    Enum.find(all(), &(&1.wire_name() == wire_name)) ||
+    enabled_module(wire_name) ||
       raise ArgumentError,
             "unknown harness #{inspect(wire_name)}; expected one of: " <>
               Enum.map_join(all(), ", ", & &1.wire_name())
