@@ -223,8 +223,12 @@ defmodule Tightbeam.Homes do
   def home_path(base_dir, machine, harness, "shared"), do: home_path(base_dir, machine, harness)
 
   def home_path(base_dir, machine, harness, "acct_" <> _ = slot) do
-    Path.join([base_dir, "homes", machine, Atom.to_string(harness) <> "-accounts", slot])
+    Path.join(account_root(base_dir, machine, harness), slot)
   end
+
+  @doc false
+  def account_root(base_dir, machine, harness),
+    do: Path.join([base_dir, "homes", machine, "#{harness}-accounts"])
 
   @doc false
   def account_writer_lock(home), do: Path.join([home, ".tightbeam", "account-writer.lock"])

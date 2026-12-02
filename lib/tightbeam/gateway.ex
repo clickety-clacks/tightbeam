@@ -484,6 +484,9 @@ defmodule Tightbeam.Gateway do
         ssh: host.ssh,
         gate: fn _provider -> :ok end,
         stop: fn provider -> stop_provider_runtime(provider, machine) end,
+        commit_shared_claude_home: fn key, commit ->
+          AdapterCoordinator.commit_credential_home(AdapterCoordinator, key, commit)
+        end,
         park_edge: Tightbeam.CommandEdge.request_to(Tightbeam.AdapterCoordinator),
         start: fn provider, kind -> start_provider_runtime(provider, kind, machine) end,
         resume: fn _provider -> :ok end,
@@ -7709,7 +7712,7 @@ defmodule Tightbeam.Gateway do
 
     with true <- Map.has_key?(Placement.hosts(config.base_dir, gateway_db(config)), machine),
          {:ok, kind} <- provider_onboarding_kind(provider, params[:kind]),
-         {:ok, source} <- onboarding_source(provider, phase, params[:source]) do
+         {:ok, source} <- onboarding_source(provider, phase, kind, params[:source]) do
       config
       |> onboard_phase(
         provider_atom(provider),
@@ -7799,10 +7802,22 @@ defmodule Tightbeam.Gateway do
          kind,
          _lease_id,
          _reason,
-         :interactive
-       ) do
-    case Tightbeam.Credentials.begin_onboard(provider, Tightbeam.Credentials.server(machine)) do
-      {:ok, path, lease_id} ->
+         source
+       )
+       when source in [:interactive, :native_cli] do
+    server = Tightbeam.Credentials.server(machine)
+
+    result =
+      if source == :native_cli do
+        with {:ok, executable} <- Tightbeam.Credentials.native_claude_executable(config, machine) do
+          Tightbeam.Credentials.begin_native_claude_onboard(server, executable)
+        end
+      else
+        Tightbeam.Credentials.begin_onboard(provider, server)
+      end
+
+    case onboarding_stage(result) do
+      {:ok, stage} ->
         # The lease TTL rides the reply so the CLI's ceremony watchdog and the
         # server's lease are one fact with one home. A matching constant in the
         # Rust CLI would drift from `production_config` the first time either is
@@ -7814,14 +7829,12 @@ defmodule Tightbeam.Gateway do
         # spelling (`wire_credential_kind/1`), like every other surface: the
         # camelizer rewrites keys, not atom values, so a bare `kind` put the
         # store's "api_key" on a wire whose contract says "apiKey".
-        %{
+        Map.merge(stage, %{
           provider: provider,
           kind: wire_credential_kind(kind),
           status: "ready",
-          staging_path: path,
-          lease_id: lease_id,
           lease_ttl_ms: config.onboarding_lease_ms
-        }
+        })
 
       {:error, reason} ->
         onboard_failed(inspect(reason), reason, provider, machine, "begin")
@@ -7857,21 +7870,23 @@ defmodule Tightbeam.Gateway do
   end
 
   defp onboard_phase(
-         _config,
+         config,
          provider,
          "finish",
          machine,
          kind,
          lease_id,
          _reason,
-         _source
+         source
        ) do
-    case Tightbeam.Credentials.finish_onboard(
-           provider,
-           kind,
-           lease_id,
-           Tightbeam.Credentials.server(machine)
-         ) do
+    server = Tightbeam.Credentials.server(machine)
+
+    result =
+      if source == :native_cli,
+        do: Tightbeam.Credentials.finish_native_claude_onboard(config, lease_id, server),
+        else: Tightbeam.Credentials.finish_onboard(provider, kind, lease_id, server)
+
+    case result do
       :ok ->
         # The result the CLI prints. It names the kind that was banked, so a
         # successful ceremony says which of the two it installed rather than
@@ -7900,7 +7915,7 @@ defmodule Tightbeam.Gateway do
          _kind,
          lease_id,
          reason,
-         _source
+         source
        ) do
     # The store records only the classified failure it acts on; the caller's
     # own reason is kept here instead of vanishing at the classification.
@@ -7914,7 +7929,8 @@ defmodule Tightbeam.Gateway do
            provider,
            lease_id,
            onboarding_failure(reason),
-           Tightbeam.Credentials.server(machine)
+           Tightbeam.Credentials.server(machine),
+           onboarding_mode(source)
          ) do
       :ok ->
         %{provider: provider, status: "canceled"}
@@ -8017,15 +8033,30 @@ defmodule Tightbeam.Gateway do
   defp provider_onboarding_kind("local-openai", _kind), do: {:ok, :api_key}
   defp provider_onboarding_kind(_provider, kind), do: onboarding_kind(kind)
 
-  defp onboarding_source(_provider, _phase, nil), do: {:ok, :interactive}
+  defp onboarding_stage({:ok, path, lease_id, executable}),
+    do: {:ok, %{staging_path: path, lease_id: lease_id, claude_executable: executable}}
 
-  defp onboarding_source("opencode-go", "begin", "daemonCredential"),
+  defp onboarding_stage({:ok, path, lease_id}),
+    do: {:ok, %{staging_path: path, lease_id: lease_id}}
+
+  defp onboarding_stage({:error, _} = error), do: error
+
+  defp onboarding_mode(:native_cli), do: :native_cli
+  defp onboarding_mode(_), do: :staged_file
+
+  defp onboarding_source(_provider, _phase, _kind, nil), do: {:ok, :interactive}
+
+  defp onboarding_source("anthropic", phase, :subscription, "nativeCli")
+       when phase in ["begin", "finish", "cancel"],
+       do: {:ok, :native_cli}
+
+  defp onboarding_source("opencode-go", "begin", _kind, "daemonCredential"),
     do: {:ok, :daemon_credential}
 
-  defp onboarding_source(_provider, _phase, "daemonCredential"),
+  defp onboarding_source(_provider, _phase, _kind, "daemonCredential"),
     do: {:error, :daemon_credential_source_unsupported}
 
-  defp onboarding_source(_provider, _phase, _source),
+  defp onboarding_source(_provider, _phase, _kind, _source),
     do: {:error, :unknown_credential_source}
 
   defp onboarding_caller(_db, %{principal: {:user, owner}})
