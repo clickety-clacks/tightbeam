@@ -262,6 +262,7 @@ wire Tightbeam.ListenerLifecycle
 wire Tightbeam.ListenerLifecycle.Plug
 wire Tightbeam.Projection
 wire Tightbeam.RequestContext
+wire Tightbeam.Capacity.AccountView
 wire Tightbeam.StateResources
 wire Tightbeam.StateResources.RawJSON
 wire Tightbeam.StateVisibility
