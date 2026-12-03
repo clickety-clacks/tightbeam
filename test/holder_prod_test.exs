@@ -24,7 +24,6 @@ defmodule Tightbeam.HolderProdTest do
     Model,
     NoticeBatcher,
     Org,
-    SessionCustodyTransfer,
     StateResources,
     Wakes
   }
@@ -864,7 +863,7 @@ defmodule Tightbeam.HolderProdTest do
     assert [[previous, "holder", "pending"]] = notices(ctx.db)
 
     assert %{"appliedAt" => transferred} =
-             SessionCustodyTransfer.handle(ctx.db, %{
+             Tightbeam.Gateway.handlers(%{db: ctx.db})["session-custody-transfer"].(%{
                principal: {:user, "fixture-owner"},
                params: %{
                  from_session_key: "holder",
