@@ -3349,11 +3349,10 @@ defmodule Tightbeam.Gateway do
 
   defp fire_wake_in_txn(txn, opts) do
     if opts[:fire_wake_in_txn] == true and is_binary(opts[:wake_id]) do
-      DB.Txn.q(
-        txn,
-        "UPDATE wakes SET state = 'fired', firedAt = ?2 WHERE wakeId = ?1 AND state = 'pending'",
-        [opts[:wake_id], System.system_time(:millisecond)]
-      )
+      NoticeTransition.apply_in_txn(txn, :mark_fired, [
+        opts[:wake_id],
+        System.system_time(:millisecond)
+      ])
 
       if DB.Txn.changes(txn) == 1,
         do: Wakes.publish_change_in_txn(txn, "wake.fired", opts[:wake_id])
