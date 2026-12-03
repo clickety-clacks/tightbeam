@@ -121,23 +121,37 @@ defmodule Tightbeam.Credentials do
 
   defp metadata_claude_home(_metadata), do: nil
 
-  @doc "Run one owning-host command that completes and persists an idle account write."
+  @doc """
+  Run an idle account writer. Build argv only after reserving the slot and
+  checking that the home and supplied sign-in generation are still current.
+  """
   def with_idle_account_writer(config, account, command, opts \\ [])
       when is_function(command, 1) do
     with {:ok, %{target: target, slot_home: slot_home} = context} <-
            account_target(config, account) do
+      db = Map.get(config, :db, Tightbeam.DB)
       key = "#{account["harness"]}:#{account["slot"]}@#{account["host"]}"
+      harness = Harness.parse!(account["harness"]).id()
 
-      Tightbeam.AccountWriter.run(
-        Map.get(config, :db, Tightbeam.DB),
-        key,
-        target,
-        slot_home,
-        command.(context),
-        opts
-      )
+      build = fn ->
+        home = resolved_home(config, target, harness, account["slot"])
+
+        if home == context.home and writer_sign_in_current?(db, account) do
+          command.(%{context | home: home})
+        else
+          {:error, :account_writer_target_changed}
+        end
+      end
+
+      Tightbeam.AccountWriter.run(db, key, target, slot_home, build, opts)
     end
   end
+
+  defp writer_sign_in_current?(db, %{"id" => id, "signedInAt" => signed_in_at}) do
+    match?(%{"signedInAt" => ^signed_in_at}, Tightbeam.ProviderAccountRows.get(db, id))
+  end
+
+  defp writer_sign_in_current?(_db, _account), do: true
 
   @doc false
   def remove_account(config, id, delete) when delete in [nil, false] do

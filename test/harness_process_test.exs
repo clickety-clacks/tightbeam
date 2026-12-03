@@ -142,6 +142,14 @@ defmodule Tightbeam.HarnessProcessTest do
       end
     }
 
+    assert {:error, :account_writer_target_changed} =
+             Tightbeam.AccountWriter.run(db, key, target, tmp, fn ->
+               assert {:ok, {:error, :credential_writer_active}} =
+                        Tightbeam.AccountWriter.reserve(db, key)
+
+               {:error, :account_writer_target_changed}
+             end, run_command: fn _argv -> flunk("stale writer must never start") end)
+
     assert {:error, :unconfirmed_writer_settlement} =
              Tightbeam.AccountWriter.run(db, key, target, tmp, ["/bin/true"],
                run_command: stdout_runner

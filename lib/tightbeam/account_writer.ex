@@ -58,21 +58,53 @@ defmodule Tightbeam.AccountWriter do
     :ok
   end
 
-  def run(db, adapter_key, target, home, argv, opts \\ []) when is_list(argv) and argv != [] do
+  def run(db, adapter_key, target, home, command, opts \\ [])
+
+  def run(db, adapter_key, target, home, argv, opts) when is_list(argv) and argv != [] do
+    run(db, adapter_key, target, home, fn -> argv end, opts)
+  end
+
+  def run(db, adapter_key, target, home, build, opts) when is_function(build, 0) do
     reconcile(db, adapter_key, target, home)
 
     with {:ok, {:ok, lease}} <- reserve(db, adapter_key) do
-      receipt = receipt_path(home, lease)
-      result = execute(target, home, lease, receipt, argv, opts)
+      case prepare_command(db, adapter_key, lease, build) do
+        {:ok, argv} ->
+          receipt = receipt_path(home, lease)
+          result = execute(target, home, lease, receipt, argv, opts)
 
-      case reconcile_lease(db, adapter_key, target, receipt, lease) do
-        :settled -> {:ok, result}
-        :unconfirmed -> {:error, :unconfirmed_writer_settlement}
+          case reconcile_lease(db, adapter_key, target, receipt, lease) do
+            :settled -> {:ok, result}
+            :unconfirmed -> {:error, :unconfirmed_writer_settlement}
+          end
+
+        {:error, _} = error ->
+          error
       end
     else
       {:ok, {:error, reason}} -> {:error, reason}
       {:error, reason} -> {:error, reason}
     end
+  end
+
+  defp prepare_command(db, key, lease, build) do
+    case build.() do
+      [_ | _] = argv ->
+        {:ok, argv}
+
+      {:error, _} = error ->
+        _ = settle(db, key, lease)
+        error
+
+      _ ->
+        _ = settle(db, key, lease)
+        {:error, :invalid_writer_command}
+    end
+  catch
+    kind, reason ->
+      stacktrace = __STACKTRACE__
+      _ = settle(db, key, lease)
+      :erlang.raise(kind, reason, stacktrace)
   end
 
   def reserve_replacement(db, key, target, home) do
