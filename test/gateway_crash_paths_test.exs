@@ -26,7 +26,8 @@ defmodule Tightbeam.GatewayCrashPathsTest do
   @tag timeout: 180_000
   test "boot and lane repair keep deferred work while a healthy peer completes", %{tmp_dir: tmp} do
     output = runtime_output!(tmp, "record-recovery")
-    assert output =~ "fixture deferred settlement"
+    assert output =~ ~r/recovery unresolved: [^\n]*Tightbeam\.DB\.Error: exception raised/
+    refute output =~ "fixture deferred settlement"
     assert output =~ "gateway recovery: guarded boot, peer service and reconciled original turn"
   end
 
