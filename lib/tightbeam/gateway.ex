@@ -13818,7 +13818,7 @@ defmodule Tightbeam.Gateway do
       retired =
         Enum.map(subtree, fn member ->
           assignments =
-            retire_session_in_txn(
+            Org.retire_member_in_txn(
               txn,
               member.session_key,
               owner,
@@ -13831,15 +13831,7 @@ defmodule Tightbeam.Gateway do
 
       # Resolve receivers only after the whole retiring set is inactive. A
       # parent retiring in this transaction cannot take its child's conversation.
-      Enum.each(retired, fn member ->
-        Tightbeam.PeopleMessages.retire_in_txn(txn, member.session_key)
-
-        Txn.handoff(
-          txn,
-          Tightbeam.HarklightWakes,
-          Tightbeam.HarklightWakes.retirement_handoff_in_txn(txn, member.session_key)
-        )
-      end)
+      Org.finish_retirement_group_in_txn(txn, Enum.map(retired, & &1.session_key))
 
       retired
       |> Enum.flat_map(& &1.assignments)
@@ -13940,24 +13932,6 @@ defmodule Tightbeam.Gateway do
   defp retire_intent_wake_id(root_key, session_key) do
     digest = :crypto.hash(:sha256, root_key <> "\0" <> session_key) |> Base.encode16(case: :lower)
     "w_retire_" <> digest
-  end
-
-  defp retire_session_in_txn(
-         txn,
-         session_key,
-         owner,
-         principal,
-         drain_reason
-       ) do
-    assignments = Assignments.interrupt_for_retire_in_txn(txn, session_key, owner, principal)
-
-    Org.retire_in_txn(txn, session_key, principal,
-      defer_harklight: true,
-      defer_people_messages: true
-    )
-
-    Ledger.drain_queued_for_retire_in_txn(txn, session_key, drain_reason)
-    assignments
   end
 
   # Retire durability owns the ordering: every DB transition commits before
