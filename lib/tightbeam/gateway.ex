@@ -13445,11 +13445,7 @@ defmodule Tightbeam.Gateway do
 
   defp retirement_plan_in_txn(txn, root_key, owner, keep_open_descendants?) do
     rows =
-      Txn.q(
-        txn,
-        "SELECT sessionKey, #{Org.current_parent_sql("sessions")}, state, displayName " <>
-          "FROM sessions ORDER BY createdAt, sessionKey"
-      )
+      Tightbeam.SessionStore.named_lineage_in_txn(txn)
 
     sessions_by_key =
       Map.new(rows, fn [key, parent_key, state, display_name] ->
@@ -13654,10 +13650,7 @@ defmodule Tightbeam.Gateway do
 
   defp retired_subtree_keys(db, root_key) do
     {:ok, rows} =
-      DB.query(
-        db,
-        "SELECT sessionKey, #{Org.current_parent_sql("sessions")}, state FROM sessions ORDER BY createdAt, sessionKey"
-      )
+      Tightbeam.SessionStore.query_lineage(db)
 
     children = Enum.group_by(rows, &Enum.at(&1, 1))
 
