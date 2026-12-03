@@ -624,6 +624,58 @@ defmodule Tightbeam.HarnessProcess do
     count > 0
   end
 
+  def begin_route_park_in_txn(%DB.Txn{} = txn, {harness, "shared", host} = key) do
+    at = now()
+    adapter_key = key_name(key)
+    ensure_fence_in_txn(txn, adapter_key, at)
+    DB.Txn.q(txn, "INSERT OR IGNORE INTO account_route_parks VALUES (?1)", [adapter_key])
+    new_park? = DB.Txn.changes(txn) == 1
+
+    DB.Txn.q(
+      txn,
+      """
+      UPDATE harness_processes SET state='park_requested',parkRequestedAt=COALESCE(parkRequestedAt,?3)
+      WHERE harness=?1 AND host=?2 AND state IN ('launching','running') AND resolvedAt IS NULL
+      """,
+      [to_string(harness), host, at]
+    )
+
+    if new_park? or DB.Txn.changes(txn) > 0 do
+      DB.Txn.handoff(txn, Tightbeam.AdapterCoordinator, {:park_account_route, harness, host})
+    end
+
+    :ok
+  end
+
+  def begin_dead_account_park_in_txn(txn, key, account_id, signed_in_at) do
+    begin_park_in_txn(txn, key)
+
+    DB.Txn.handoff(
+      txn,
+      Tightbeam.AdapterCoordinator,
+      {:park_dead_account, key, account_id, signed_in_at}
+    )
+  end
+
+  def route_parked?(db, key) do
+    DB.transaction(db, &route_parked_in_txn?(&1, key)) == {:ok, true}
+  end
+
+  def unresolved_route_keys(db, harness, host) do
+    {:ok, rows} =
+      DB.query(
+        db,
+        """
+        SELECT DISTINCT preset FROM harness_processes
+        WHERE harness=?1 AND host=?2 AND resolvedAt IS NULL
+          AND state IN ('launching','running','park_requested','kill_failed')
+        """,
+        [to_string(harness), host]
+      )
+
+    Enum.map(rows, fn [slot] -> {harness, slot, host} end)
+  end
+
   def route_parked_in_txn?(txn, {harness, _slot, host}) do
     DB.Txn.q(txn, "SELECT 1 FROM sqlite_schema WHERE name='account_route_parks'") == [[1]] and
       DB.Txn.q(txn, "SELECT 1 FROM account_route_parks WHERE adapterKey=?1", [

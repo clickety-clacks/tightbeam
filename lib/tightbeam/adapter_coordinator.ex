@@ -670,17 +670,9 @@ defmodule Tightbeam.AdapterCoordinator do
     if Tightbeam.Placement.pi_session_adapter?(key) do
       parent = Tightbeam.Placement.placement_adapter_key(key)
 
-      Tightbeam.AccountWriter.replacing?(db, key_name(key)) ->
-        {:error, {:parked, key_name(key)}}
-
-      Tightbeam.Placement.pi_session_adapter?(key) ->
-        parent = Tightbeam.Placement.placement_adapter_key(key)
-
-        if Tightbeam.HarnessProcess.parked?(db, parent),
-          do: {:error, {:park_fenced, key_name(parent)}}
-
-      true ->
-        nil
+      if Tightbeam.HarnessProcess.parked?(db, parent) do
+        {:error, {:park_fenced, key_name(parent)}}
+      end
     end
   end
 
@@ -691,17 +683,20 @@ defmodule Tightbeam.AdapterCoordinator do
 
   def handle_cast({:park_account_route, harness, host}, state) do
     if Tightbeam.HarnessProcess.route_parked?(state.db, {harness, "shared", host}) do
-      live_keys =
-        Enum.filter(Map.keys(state.adapters), fn {kind, _slot, machine} ->
-          kind == harness and machine == host
-        end)
+      resolve_keys = fn state ->
+        live_keys =
+          Enum.filter(Map.keys(state.adapters), fn {kind, _slot, machine} ->
+            kind == harness and machine == host
+          end)
 
-      keys = Tightbeam.HarnessProcess.unresolved_route_keys(state.db, harness, host)
+        admitted = Tightbeam.HarnessProcess.unresolved_route_keys(state.db, harness, host)
+        Enum.uniq(live_keys ++ admitted)
+      end
 
       state =
-        Enum.reduce(Enum.uniq(live_keys ++ keys), state, fn key, acc ->
-          {_result, next} = do_close_adapter_one(key, acc, :process_tree)
-          next
+        order_close_operation(state, resolve_keys, fn
+          state, [] -> state
+          state, keys -> start_close_batch(state, keys, :process_tree, fn _, state -> state end)
         end)
 
       {:noreply, state}
@@ -713,8 +708,7 @@ defmodule Tightbeam.AdapterCoordinator do
   def handle_cast({:park_dead_account, key, account_id, signed_in_at}, state) do
     case Tightbeam.ProviderAccounts.get(state.db, account_id) do
       %{"loginState" => "needs_sign_in", "signedInAt" => ^signed_in_at} ->
-        {_result, state} = do_close_adapter_one(key, state, :process_tree)
-        {:noreply, state}
+        {:noreply, request_close(state, key, :process_tree, fn _, state -> state end)}
 
       _ ->
         {:noreply, state}

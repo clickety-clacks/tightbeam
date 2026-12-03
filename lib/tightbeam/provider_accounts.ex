@@ -287,6 +287,17 @@ defmodule Tightbeam.ProviderAccounts do
     end)
   end
 
+  def for_slot(db, host, harness, slot) do
+    {:ok, rows} =
+      DB.query(
+        db,
+        "SELECT #{@account_select} FROM provider_accounts WHERE host=?1 AND harness=?2 AND slot=?3",
+        [host, to_string(harness), slot]
+      )
+
+    one(rows, &account_row/1)
+  end
+
   @doc "Read the serving account and selection revision for a harness on a host."
   def serving(db \\ DB, harness, host) do
     {:ok, rows} =

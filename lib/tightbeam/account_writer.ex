@@ -297,6 +297,22 @@ defmodule Tightbeam.AccountWriter do
     end
   end
 
+  defp put_lease_in_txn(txn, key, lease) do
+    Txn.q(txn, "INSERT INTO account_writer_leases VALUES (?1, ?2, ?3)", [
+      key,
+      lease,
+      System.system_time(:millisecond)
+    ])
+  end
+
+  defp adapter_unresolved_in_txn?(txn, key) do
+    Txn.q(
+      txn,
+      "SELECT 1 FROM harness_processes WHERE adapterKey=?1 AND resolvedAt IS NULL LIMIT 1",
+      [key]
+    ) != []
+  end
+
   @replacement_sql """
   SELECT 1 FROM account_writer_leases lease
   JOIN account_writer_replacements replacement ON replacement.leaseId=lease.leaseId
