@@ -7,10 +7,18 @@ defmodule Tightbeam.Wire.OperationRegistry do
       get "/api/sessions", operation: "http.api_sessions.list" do
 
   `use Tightbeam.Wire.OperationRegistry`, after `use Plug.Router`, replaces the
-  route macros with ones that refuse a route without a well-formed `operation:`,
+  method route macros (`get`, `post`, `put`, `patch`, `delete`, `head`,
+  `options`) with ones that refuse a route without a well-formed `operation:`,
   carry the name on the matched connection, and record it. So a route cannot
   exist without a name, and a name cannot exist without its route. The
   router's `http_operations/0` lists them in declaration order.
+
+  Plug's `match` and `forward` cannot carry a name this way (`match/2` is also
+  the router's own pipeline function), so when the router compiles its source is
+  parsed and a concrete `match` or `forward` route, in any spelling, is refused:
+  declare it with a method macro instead. The one exception is the catch-all
+  `match _ do`, which answers requests that matched no route. Its name,
+  `http.not_found`, is reserved: no declared route may use it.
 
   `http/1` reads the name from the connection; a request that matched no route
   is `http.not_found`. Names are chosen for an operator reading a log (for
@@ -70,6 +78,10 @@ defmodule Tightbeam.Wire.OperationRegistry do
       )
     end
 
+    if operation == @unmatched do
+      refuse(caller, "#{route}: #{@unmatched} is reserved for requests that matched no route")
+    end
+
     if Keyword.has_key?(options, :private) do
       refuse(caller, "#{route}: private: is reserved for the operation name")
     end
@@ -84,6 +96,19 @@ defmodule Tightbeam.Wire.OperationRegistry do
 
   @doc false
   defmacro __before_compile__(env) do
+    case unnamed_routes(env.file) do
+      [] ->
+        :ok
+
+      unnamed ->
+        raise CompileError,
+          file: env.file,
+          description:
+            "#{inspect(env.module)} declares #{Enum.join(unnamed, ", ")}: a match or " <>
+              "forward route cannot carry an operation name; declare it with a method " <>
+              ~s[macro and operation: "http.<area>.<action>". Only the catch-all match _ is allowed.]
+    end
+
     operations = env.module |> Module.get_attribute(:http_operations) |> Enum.reverse()
 
     case check(operations) do
@@ -128,6 +153,27 @@ defmodule Tightbeam.Wire.OperationRegistry do
   @spec http(Plug.Conn.t()) :: String.t()
   def http(%Plug.Conn{private: %{tightbeam_operation: operation}}), do: operation
   def http(%Plug.Conn{}), do: @unmatched
+
+  # Concrete match and forward routes in the router's source. Parsed, not
+  # pattern-matched as text, so every spelling (spacing, parentheses, options)
+  # reads the same.
+  defp unnamed_routes(file) do
+    {:ok, ast} = file |> File.read!() |> Code.string_to_quoted()
+
+    {_ast, found} =
+      Macro.prewalk(ast, [], fn
+        {:match, _meta, [{:_, _, context} | _]} = node, found when is_atom(context) ->
+          {node, found}
+
+        {macro, meta, [path | _]} = node, found when macro in [:match, :forward] ->
+          {node, ["#{macro} #{Macro.to_string(path)} (line #{meta[:line]})" | found]}
+
+        node, found ->
+          {node, found}
+      end)
+
+    Enum.reverse(found)
+  end
 
   defp refuse(caller, description) do
     raise CompileError, file: caller.file, line: caller.line, description: description

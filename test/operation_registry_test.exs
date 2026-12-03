@@ -52,6 +52,36 @@ defmodule Tightbeam.Wire.OperationRegistryTest do
     end
   end
 
+  test "a concrete match or forward route does not compile; the catch-all does" do
+    for route <- [
+          ~s|match "/probe", via: :get do\n    send_resp(conn, 204, "")\n  end|,
+          ~s|match("/probe") do\n    send_resp(conn, 204, "")\n  end|,
+          ~s|match("/probe", via: [:get, :post], do: send_resp(conn, 204, ""))|,
+          ~s|forward "/probe", to: Plug.Logger|,
+          ~s|forward("/probe", to: Plug.Logger)|
+        ] do
+      assert_raise CompileError, ~r/cannot carry an operation name/, fn ->
+        compile_router(route)
+      end
+    end
+
+    # Every probe router ends with the catch-all, and compiles.
+    router =
+      compile_router(
+        ~s|get "/ok", operation: "http.probe.ok" do\n    send_resp(conn, 204, "")\n  end|
+      )
+
+    assert router.http_operations() == [{{"GET", "/ok"}, "http.probe.ok"}]
+  end
+
+  test "no declared route may take the name reserved for unmatched requests" do
+    assert_raise CompileError, ~r/http.not_found is reserved/, fn ->
+      compile_router(
+        ~s|get "/probe", operation: "http.not_found" do\n    send_resp(conn, 204, "")\n  end|
+      )
+    end
+  end
+
   test "two routes sharing a name do not compile" do
     routes = """
     get "/one", operation: "http.probe.same" do
@@ -145,23 +175,29 @@ defmodule Tightbeam.Wire.OperationRegistryTest do
   defp compile_router(routes) do
     name = "Tightbeam.Wire.OperationRegistryTest.Probe#{System.unique_integer([:positive])}"
 
-    [{module, _bytecode}] =
-      Code.compile_string("""
-      defmodule #{name} do
-        use Plug.Router
-        use Tightbeam.Wire.OperationRegistry
+    # A file, not a string: the router's own source is read when it compiles.
+    dir = Path.join(System.tmp_dir!(), "operation-registry-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(dir)
+    on_exit(fn -> File.rm_rf!(dir) end)
+    file = Path.join(dir, "probe_router.ex")
 
-        plug :match
-        plug :dispatch
+    File.write!(file, """
+    defmodule #{name} do
+      use Plug.Router
+      use Tightbeam.Wire.OperationRegistry
 
-        #{routes}
+      plug :match
+      plug :dispatch
 
-        match _ do
-          send_resp(conn, 404, "")
-        end
+      #{routes}
+
+      match _ do
+        send_resp(conn, 404, "")
       end
-      """)
+    end
+    """)
 
+    [{module, _bytecode}] = Code.compile_file(file)
     module
   end
 end
