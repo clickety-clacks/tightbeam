@@ -2567,6 +2567,73 @@ defmodule Tightbeam.RulesTest do
              )
   end
 
+  test "a new role-addressed filing notice records a completed scheduling action", ctx do
+    owner = "example-owner"
+
+    assert {:ok, []} =
+             DB.query(ctx.db, "INSERT INTO users (userId,isAdmin,createdAt) VALUES (?1,0,1)", [
+               owner
+             ])
+
+    raiser = session(ctx.db, "filing-source", owner)
+    recipient = session(ctx.db, "filing-target", owner)
+
+    role = "filing-briefing"
+    Roles.create!(ctx.db, role, owner, recipient.session_key)
+    rule_name = "filing-brief"
+
+    put_raw(ctx, """
+    [[rule]]
+    name = "#{rule_name}"
+    verb = "condition"
+    edges = ["row-commit"]
+    effect = "notice"
+    text = "brief a decision request"
+    deny_when = [{ fact = "condition_fact.kind", op = "eq", value = "decision-request-filed" }]
+
+    [rule.notice]
+    target_role = "#{role}"
+    prompt = "Brief {decision_request_id}"
+    """)
+
+    Rules.load!(ctx.base_dir, Map.keys(ctx.handlers))
+
+    request =
+      Escalation.operator_ask(
+        ctx.db,
+        operator_ask_call(ctx.db, raiser.session_key, %{question: "New request?"})
+      )
+
+    assert {:ok, [[^rule_name, wake_id, due_at]]} =
+             DB.query(
+               ctx.db,
+               """
+               SELECT json_extract(a.plan,'$.rule'),
+                      json_extract(a.result,'$.scheduled_wake_id'),
+                      json_extract(a.result,'$.due_at')
+               FROM row_reaction_actions a
+               JOIN row_reaction_events e ON e.org=a.org AND e.eventId=a.eventId
+               WHERE e.org=?1 AND json_extract(e.event,'$.decisionRequestId')=?2
+                 AND json_extract(a.plan,'$.kind')='schedule_notice' AND a.status='accepted'
+               """,
+               [owner, request.id]
+             )
+
+    assert %{
+             state: "pending",
+             due_at: ^due_at,
+             session_key: session_key,
+             target_role: ^role,
+             summon: true,
+             prompt: prompt
+           } = Wakes.get(ctx.db, wake_id)
+
+    assert session_key == recipient.session_key
+    assert prompt == "Brief #{request.id}"
+    assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+    assert Wakes.get(ctx.db, wake_id).state == "pending"
+  end
+
   test "refused operator ask does not publish a fabricated supersession", ctx do
     assert {:ok, _} =
              DB.query(

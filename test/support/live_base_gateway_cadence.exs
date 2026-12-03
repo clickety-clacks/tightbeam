@@ -11,7 +11,9 @@ Tightbeam.GuardGatewayFixture.run!(fn %{config: config} ->
 
     {Tightbeam.Wakes, wake_opts} = Enum.find(children, &match?({Tightbeam.Wakes, _}, &1))
 
-    assert Keyword.fetch!(wake_opts, :tick_ms) == wake_tick
+    refute Keyword.has_key?(wake_opts, :tick_ms)
+    assert is_function(Keyword.fetch!(wake_opts, :identity_staleness_check), 0)
+    assert Keyword.fetch!(wake_opts, :identity_staleness_interval_ms) > 0
   end
 end)
 

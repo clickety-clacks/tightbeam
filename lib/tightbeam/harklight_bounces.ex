@@ -25,7 +25,18 @@ defmodule Tightbeam.HarklightBounces do
   use GenServer
   require Logger
 
-  alias Tightbeam.{DB, HarklightItemIds, HarklightSend, Id, Org, Placement, Supervision, Wakes}
+  alias Tightbeam.{
+    DB,
+    HarklightAgent,
+    HarklightItemIds,
+    HarklightSend,
+    Id,
+    Org,
+    Placement,
+    Supervision,
+    Wakes
+  }
+
   alias Tightbeam.DB.Txn
 
   # One wake carries at most this many bounces. A longer list is several wakes
@@ -581,7 +592,7 @@ defmodule Tightbeam.HarklightBounces do
 
   defp ack_one(db, runner, advisory, item, op, journal) do
     with {:ok, journal} <- journal(db, runner, op, journal) do
-      argv = ["advisory-ack", "--item-id", item, "--advisory-id", advisory]
+      argv = HarklightAgent.advisory_ack_args(item, advisory)
 
       result =
         Tightbeam.HarklightReceipts.recover_operation(runner, argv, op, journal, ["advisory-ack"])
@@ -643,7 +654,7 @@ defmodule Tightbeam.HarklightBounces do
   end
 
   defp message_get(runner, item) do
-    {output, status} = runner.(["message-get", "--item-id", item])
+    {output, status} = runner.(HarklightAgent.message_get_args(item))
 
     frames =
       for line <- String.split(output, "\n", trim: true),

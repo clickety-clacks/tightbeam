@@ -6,6 +6,49 @@ defmodule Tightbeam.RowReactions.Notice do
 
   @keys ~w(wake_id session_key owner_user_id origin prompt due_at target_gate creator_session_key assignment_id work_item_id obligation_ref condition_kind condition_scope sender_scheduled)a
 
+  def schedule_filing_rule_in_txn(txn, request_id, rule_name, transition, input) do
+    digest =
+      :crypto.hash(:sha256, rule_name <> "\0" <> request_id)
+      |> Base.encode16(case: :lower)
+
+    wake_id = "w_rule_" <> digest
+
+    # The wake is the delivery record, including when an older build wrote it.
+    if Txn.q(txn, "SELECT 1 FROM wakes WHERE wakeId=?1 AND origin=?2", [wake_id, input.origin]) ==
+         [] do
+      input = Map.put(input, :wake_id, wake_id)
+      record_filing_rule_in_txn(txn, request_id, rule_name, transition, input)
+    end
+  end
+
+  defp record_filing_rule_in_txn(txn, request_id, rule_name, transition, input) do
+    checkpoint = Txn.handoff_checkpoint(txn)
+    :ok = Txn.exec(txn, "SAVEPOINT filing_rule_notice")
+
+    try do
+      wake = Wakes.schedule_in_txn(txn, input)
+
+      event = %{
+        "id" => "decision-request-filed:" <> request_id,
+        "org" => transition.owner_user_id,
+        "kind" => "decision_request_filing_notice",
+        "at" => input.due_at,
+        "source" => %{"kind" => "condition_fact", "id" => transition.row_id},
+        "decisionRequestId" => request_id
+      }
+
+      Store.record_scheduled_notice(txn, event, rule_name, input, wake)
+      :ok = Txn.exec(txn, "RELEASE filing_rule_notice")
+      wake
+    rescue
+      error ->
+        :ok = Txn.exec(txn, "ROLLBACK TO filing_rule_notice")
+        :ok = Txn.exec(txn, "RELEASE filing_rule_notice")
+        :ok = Txn.restore_handoffs(txn, checkpoint)
+        reraise error, __STACKTRACE__
+    end
+  end
+
   def synchronize(txn, %{"status" => "pending", "result" => %{"wake_id" => id}} = action, at) do
     case Wakes.get_in_txn(txn, id) do
       nil ->

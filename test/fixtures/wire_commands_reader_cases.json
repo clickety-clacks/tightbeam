@@ -26,288 +26,508 @@
     {
       "case": "lowerCamelCase wire name ending in a capital",
       "accepted": true,
-      "set": [
-        "commands",
-        "example-verb",
-        "params",
-        "fooB"
-      ],
-      "value": {
-        "type": "string"
-      }
+      "sets": [
+        {
+          "path": [
+            "commands",
+            "example-verb",
+            "params",
+            "fooB"
+          ],
+          "value": {
+            "type": "string"
+          }
+        }
+      ]
     },
     {
       "case": "wire name with digits around a capital",
       "accepted": true,
-      "set": [
-        "commands",
-        "example-verb",
-        "params",
-        "a1B2"
-      ],
-      "value": {
-        "type": "string"
-      }
+      "sets": [
+        {
+          "path": [
+            "commands",
+            "example-verb",
+            "params",
+            "a1B2"
+          ],
+          "value": {
+            "type": "string"
+          }
+        }
+      ]
     },
     {
       "case": "wire name with two adjacent capitals at the end",
       "accepted": false,
-      "set": [
-        "commands",
-        "example-verb",
-        "params",
-        "messageID"
-      ],
-      "value": {
-        "type": "string"
-      }
+      "sets": [
+        {
+          "path": [
+            "commands",
+            "example-verb",
+            "params",
+            "messageID"
+          ],
+          "value": {
+            "type": "string"
+          }
+        }
+      ]
     },
     {
       "case": "wire name with two adjacent capitals inside",
       "accepted": false,
-      "set": [
-        "commands",
-        "example-verb",
-        "params",
-        "aBCd"
-      ],
-      "value": {
-        "type": "string"
-      }
+      "sets": [
+        {
+          "path": [
+            "commands",
+            "example-verb",
+            "params",
+            "aBCd"
+          ],
+          "value": {
+            "type": "string"
+          }
+        }
+      ]
     },
     {
       "case": "wire name of 64 characters",
       "accepted": true,
-      "set": [
-        "commands",
-        "example-verb",
-        "params",
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-      ],
-      "value": {
-        "type": "string"
-      }
+      "sets": [
+        {
+          "path": [
+            "commands",
+            "example-verb",
+            "params",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "value": {
+            "type": "string"
+          }
+        }
+      ]
     },
     {
       "case": "wire name of 65 characters",
       "accepted": false,
-      "set": [
-        "commands",
-        "example-verb",
-        "params",
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-      ],
-      "value": {
-        "type": "string"
-      }
+      "sets": [
+        {
+          "path": [
+            "commands",
+            "example-verb",
+            "params",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "value": {
+            "type": "string"
+          }
+        }
+      ]
     },
     {
-      "case": "positional 99",
+      "case": "positions 1 and 2",
       "accepted": true,
-      "set": [
-        "commands",
-        "example-verb",
-        "params",
-        "late"
-      ],
-      "value": {
-        "type": "string",
-        "positional": 99
-      }
+      "sets": [
+        {
+          "path": [
+            "commands",
+            "example-verb",
+            "params",
+            "subject"
+          ],
+          "value": {
+            "type": "string",
+            "positional": 1
+          }
+        },
+        {
+          "path": [
+            "commands",
+            "example-verb",
+            "params",
+            "late"
+          ],
+          "value": {
+            "type": "string",
+            "positional": 2
+          }
+        }
+      ]
+    },
+    {
+      "case": "a required position before an optional one",
+      "accepted": true,
+      "sets": [
+        {
+          "path": [
+            "commands",
+            "example-verb",
+            "params",
+            "subject"
+          ],
+          "value": {
+            "type": "string",
+            "positional": 1,
+            "required": true
+          }
+        },
+        {
+          "path": [
+            "commands",
+            "example-verb",
+            "params",
+            "late"
+          ],
+          "value": {
+            "type": "string",
+            "positional": 2
+          }
+        }
+      ]
+    },
+    {
+      "case": "positions that do not start at 1",
+      "accepted": false,
+      "sets": [
+        {
+          "path": [
+            "commands",
+            "example-verb",
+            "params",
+            "late"
+          ],
+          "value": {
+            "type": "string",
+            "positional": 2
+          }
+        }
+      ]
+    },
+    {
+      "case": "positions with a gap",
+      "accepted": false,
+      "sets": [
+        {
+          "path": [
+            "commands",
+            "example-verb",
+            "params",
+            "subject"
+          ],
+          "value": {
+            "type": "string",
+            "positional": 1
+          }
+        },
+        {
+          "path": [
+            "commands",
+            "example-verb",
+            "params",
+            "late"
+          ],
+          "value": {
+            "type": "string",
+            "positional": 3
+          }
+        }
+      ]
+    },
+    {
+      "case": "a required position after an optional one",
+      "accepted": false,
+      "sets": [
+        {
+          "path": [
+            "commands",
+            "example-verb",
+            "params",
+            "subject"
+          ],
+          "value": {
+            "type": "string",
+            "positional": 1
+          }
+        },
+        {
+          "path": [
+            "commands",
+            "example-verb",
+            "params",
+            "late"
+          ],
+          "value": {
+            "type": "string",
+            "positional": 2,
+            "required": true
+          }
+        }
+      ]
+    },
+    {
+      "case": "a boolean given a position",
+      "accepted": false,
+      "sets": [
+        {
+          "path": [
+            "commands",
+            "example-verb",
+            "params",
+            "subject"
+          ],
+          "value": {
+            "type": "boolean",
+            "positional": 1
+          }
+        }
+      ]
     },
     {
       "case": "positional 100",
       "accepted": false,
-      "set": [
-        "commands",
-        "example-verb",
-        "params",
-        "late"
-      ],
-      "value": {
-        "type": "string",
-        "positional": 100
-      }
+      "sets": [
+        {
+          "path": [
+            "commands",
+            "example-verb",
+            "params",
+            "late"
+          ],
+          "value": {
+            "type": "string",
+            "positional": 100
+          }
+        }
+      ]
     },
     {
       "case": "positional beyond 64 bits",
       "accepted": false,
-      "set": [
-        "commands",
-        "example-verb",
-        "params",
-        "late"
-      ],
-      "value": {
-        "type": "string",
-        "positional": 18446744073709551616
-      }
+      "sets": [
+        {
+          "path": [
+            "commands",
+            "example-verb",
+            "params",
+            "late"
+          ],
+          "value": {
+            "type": "string",
+            "positional": 18446744073709551616
+          }
+        }
+      ]
     },
     {
       "case": "positional written as a float",
       "accepted": false,
-      "set": [
-        "commands",
-        "example-verb",
-        "params",
-        "late"
-      ],
-      "value": {
-        "type": "string",
-        "positional": 1.0
-      }
+      "sets": [
+        {
+          "path": [
+            "commands",
+            "example-verb",
+            "params",
+            "late"
+          ],
+          "value": {
+            "type": "string",
+            "positional": 1.0
+          }
+        }
+      ]
     },
     {
       "case": "positional zero",
       "accepted": false,
-      "set": [
-        "commands",
-        "example-verb",
-        "params",
-        "late"
-      ],
-      "value": {
-        "type": "string",
-        "positional": 0
-      }
+      "sets": [
+        {
+          "path": [
+            "commands",
+            "example-verb",
+            "params",
+            "late"
+          ],
+          "value": {
+            "type": "string",
+            "positional": 0
+          }
+        }
+      ]
     },
     {
       "case": "handler of 64 characters",
       "accepted": true,
-      "set": [
-        "commands",
-        "example-verb",
-        "params",
-        "subject",
-        "handler"
-      ],
-      "value": "hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"
+      "sets": [
+        {
+          "path": [
+            "commands",
+            "example-verb",
+            "params",
+            "subject",
+            "handler"
+          ],
+          "value": "hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"
+        }
+      ]
     },
     {
       "case": "handler of 65 characters",
       "accepted": false,
-      "set": [
-        "commands",
-        "example-verb",
-        "params",
-        "subject",
-        "handler"
-      ],
-      "value": "hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"
+      "sets": [
+        {
+          "path": [
+            "commands",
+            "example-verb",
+            "params",
+            "subject",
+            "handler"
+          ],
+          "value": "hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"
+        }
+      ]
     },
     {
       "case": "flag of 64 characters",
       "accepted": true,
-      "set": [
-        "commands",
-        "example-verb",
-        "params",
-        "subject",
-        "flag"
-      ],
-      "value": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      "sets": [
+        {
+          "path": [
+            "commands",
+            "example-verb",
+            "params",
+            "subject",
+            "flag"
+          ],
+          "value": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+      ]
     },
     {
       "case": "flag of 65 characters",
       "accepted": false,
-      "set": [
-        "commands",
-        "example-verb",
-        "params",
-        "subject",
-        "flag"
-      ],
-      "value": "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      "sets": [
+        {
+          "path": [
+            "commands",
+            "example-verb",
+            "params",
+            "subject",
+            "flag"
+          ],
+          "value": "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+      ]
     },
     {
       "case": "verb of 64 characters",
       "accepted": true,
-      "set": [
-        "commands",
-        "vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv"
-      ],
-      "value": {
-        "surface": "cli",
-        "callers": [
-          "session",
-          "organization"
-        ],
-        "target": "none",
-        "effects": [],
-        "params": {
-          "subject": {
-            "type": "string"
+      "sets": [
+        {
+          "path": [
+            "commands",
+            "vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv"
+          ],
+          "value": {
+            "surface": "cli",
+            "callers": [
+              "session",
+              "organization"
+            ],
+            "target": "none",
+            "effects": [],
+            "params": {
+              "subject": {
+                "type": "string"
+              }
+            }
           }
         }
-      }
+      ]
     },
     {
       "case": "verb of 65 characters",
       "accepted": false,
-      "set": [
-        "commands",
-        "vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv"
-      ],
-      "value": {
-        "surface": "cli",
-        "callers": [
-          "session",
-          "organization"
-        ],
-        "target": "none",
-        "effects": [],
-        "params": {
-          "subject": {
-            "type": "string"
+      "sets": [
+        {
+          "path": [
+            "commands",
+            "vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv"
+          ],
+          "value": {
+            "surface": "cli",
+            "callers": [
+              "session",
+              "organization"
+            ],
+            "target": "none",
+            "effects": [],
+            "params": {
+              "subject": {
+                "type": "string"
+              }
+            }
           }
         }
-      }
+      ]
     },
     {
       "case": "verb with an uppercase letter",
       "accepted": false,
-      "set": [
-        "commands",
-        "Example"
-      ],
-      "value": {
-        "surface": "cli",
-        "callers": [
-          "session",
-          "organization"
-        ],
-        "target": "none",
-        "effects": [],
-        "params": {
-          "subject": {
-            "type": "string"
+      "sets": [
+        {
+          "path": [
+            "commands",
+            "Example"
+          ],
+          "value": {
+            "surface": "cli",
+            "callers": [
+              "session",
+              "organization"
+            ],
+            "target": "none",
+            "effects": [],
+            "params": {
+              "subject": {
+                "type": "string"
+              }
+            }
           }
         }
-      }
+      ]
     },
     {
       "case": "flag with a doubled hyphen",
       "accepted": false,
-      "set": [
-        "commands",
-        "example-verb",
-        "params",
-        "subject",
-        "flag"
-      ],
-      "value": "a--b"
+      "sets": [
+        {
+          "path": [
+            "commands",
+            "example-verb",
+            "params",
+            "subject",
+            "flag"
+          ],
+          "value": "a--b"
+        }
+      ]
     },
     {
       "case": "handler starting with a digit",
       "accepted": false,
-      "set": [
-        "commands",
-        "example-verb",
-        "params",
-        "subject",
-        "handler"
-      ],
-      "value": "1abc"
+      "sets": [
+        {
+          "path": [
+            "commands",
+            "example-verb",
+            "params",
+            "subject",
+            "handler"
+          ],
+          "value": "1abc"
+        }
+      ]
     }
   ]
 }

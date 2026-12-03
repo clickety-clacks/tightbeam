@@ -221,30 +221,30 @@ defmodule Tightbeam.AssignmentCommitRefCorrections do
     do: "commitRefs were recorded unverified; canonical Git check failed: #{failed_check}"
 
   defp ensure_nullable_verified_at(txn) do
+    case upgrade_shape(txn) do
+      :current -> :ok
+      :required_verification -> rebuild_nullable_verified_at(txn)
+    end
+  end
+
+  @doc false
+  def upgrade_shape(%Txn{} = txn) do
     columns =
       Txn.q(txn, "PRAGMA table_info(assignment_commit_ref_corrections)")
       |> Enum.map(fn [_cid, name, type, not_null, _default, primary_key] ->
         {name, type, not_null, primary_key}
       end)
 
-    shape = Enum.map(columns, &elem(&1, 0))
-    expected = Enum.map(@column_shape, &elem(&1, 0))
+    legacy_columns =
+      List.update_at(@column_shape, 10, fn {name, type, _not_null, primary_key} ->
+        {name, type, 1, primary_key}
+      end)
 
     cond do
-      shape != expected ->
-        raise ArgumentError, "assignment_commit_ref_corrections_incompatible_shape"
-
-      columns == @column_shape ->
-        :ok
-
-      columns ==
-          List.update_at(@column_shape, 10, fn {name, type, _not_null, primary_key} ->
-            {name, type, 1, primary_key}
-          end) ->
-        rebuild_nullable_verified_at(txn)
-
-      true ->
-        raise ArgumentError, "assignment_commit_ref_corrections_incompatible_shape"
+      columns == [] -> :absent
+      columns == @column_shape -> :current
+      columns == legacy_columns -> :required_verification
+      true -> raise ArgumentError, "assignment_commit_ref_corrections_incompatible_shape"
     end
   end
 
