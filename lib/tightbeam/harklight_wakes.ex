@@ -1641,6 +1641,15 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
+  def handle_info({:feed_ready_recorded, pid, handle, token}, state) do
+    if state.workers[handle] == pid and state.launch_owners[handle] == token and
+         not MapSet.member?(state.stopping, handle) and not MapSet.member?(state.restart, handle) do
+      {:noreply, state |> note_feed_ready(handle, pid) |> admit_feed()}
+    else
+      {:noreply, state}
+    end
+  end
+
   def handle_info({:feed_recovered, pid, handle, token}, state) do
     if state.workers[handle] == pid and state.launch_owners[handle] == token and
          not MapSet.member?(state.stopping, handle) and not MapSet.member?(state.restart, handle) do
@@ -2594,6 +2603,7 @@ defmodule Tightbeam.HarklightWakes do
             gate: Map.fetch!(state.write_gates, handle),
             custody_dir: state.custody_dir,
             wall_now: state.wall_now,
+            manual?: MapSet.member?(state.manual_starts, handle),
             handle: handle
           }
 
@@ -2841,7 +2851,7 @@ defmodule Tightbeam.HarklightWakes do
 
     result =
       if valid? and not Map.has_key?(state.pending_failures, handle) do
-        # The worker retries this local write without blocking the manager.
+        # Injected listeners may report catch-up through the manager.
         case DB.refusable(fn ->
                with {:ok, _} <-
                       DB.query(
@@ -2872,32 +2882,36 @@ defmodule Tightbeam.HarklightWakes do
         if valid?, do: {:error, "feed_state_unavailable"}, else: {:error, "listener_fenced"}
       end
 
-    # Catch-up releases the manual wait but does not prove live recovery.
     state =
-      if result == :ok do
-        state = %{
+      case result do
+        :ok ->
+          note_feed_ready(state, handle, elem(from, 0))
+
+        {:error, "feed_state_unavailable"} ->
+          observe_feed_failure(state, handle, "feed_state_unavailable")
+
+        _ ->
           state
-          | manual_starts: MapSet.delete(state.manual_starts, handle),
-            failures: Map.delete(state.failures, handle),
-            starts_in_flight: MapSet.delete(state.starts_in_flight, handle)
-        }
-
-        arm_feed_steady(state, handle, elem(from, 0))
-
-        case Map.get(state.retry_waiters, handle) do
-          nil ->
-            state
-
-          %{started_for: started_for} ->
-            complete_retry_waiter(state, handle, {:listening, started_for})
-        end
-      else
-        if result == {:error, "feed_state_unavailable"},
-          do: observe_feed_failure(state, handle, "feed_state_unavailable"),
-          else: state
       end
 
     {:reply, result, admit_feed(state)}
+  end
+
+  # Catch-up releases the manual wait. A live event or steady feed confirms recovery.
+  defp note_feed_ready(state, handle, pid) do
+    state = %{
+      state
+      | manual_starts: MapSet.delete(state.manual_starts, handle),
+        failures: Map.delete(state.failures, handle),
+        starts_in_flight: MapSet.delete(state.starts_in_flight, handle)
+    }
+
+    arm_feed_steady(state, handle, pid)
+
+    case Map.get(state.retry_waiters, handle) do
+      nil -> state
+      %{started_for: started_for} -> complete_retry_waiter(state, handle, {:listening, started_for})
+    end
   end
 
   def handle_call({:finished, handle, status}, from, state) do
@@ -3549,25 +3563,75 @@ defmodule Tightbeam.HarklightWakes do
     if HarklightItemIds.enabled?(), do: HarklightItemIds.ensure_handle(db, handle), else: :ok
   end
 
-  defp record_feed_ready(manager, handle, delays) do
-    case call_feed_manager(manager, {:feed_ready, handle}) do
-      {:error, "feed_state_unavailable"} ->
-        [delay | rest] = delays
+  defp record_feed_ready(manager, feed, [delay | rest] = delays) do
+    case write_feed_ready(feed) do
+      {:ok, :ok} ->
+        send(manager, {:feed_ready_recorded, self(), feed.handle, feed.token})
+        :ok
 
+      {:error, "listener_fenced"} = fenced ->
+        fenced
+
+      {:error, _} ->
         Logger.warning(
-          "Harklight listener state write failed handle=#{handle}; feed kept, retrying in #{delay}ms"
+          "Harklight listener state write failed handle=#{feed.handle}; feed kept, retrying in #{delay}ms"
         )
 
         receive do
           {:EXIT, ^manager, exit_reason} -> exit(exit_reason)
           {:EXIT, _sender, :shutdown} -> exit(:shutdown)
         after
-          delay -> record_feed_ready(manager, handle, if(rest == [], do: delays, else: rest))
+          delay -> record_feed_ready(manager, feed, if(rest == [], do: delays, else: rest))
         end
-
-      result ->
-        result
     end
+  end
+
+  defp write_feed_ready(%{manual?: true} = feed) do
+    DB.refusable(fn ->
+      DB.transaction(feed.db, fn txn ->
+        :ok = verify_feed_in_txn(txn, feed.handle, feed)
+        update_feed_ready(txn, feed.handle)
+        Txn.q(txn, "DELETE FROM harklight_feed_pauses WHERE handle=?1", [feed.handle])
+        Txn.q(txn, "DELETE FROM harklight_feed_stops WHERE handle=?1", [feed.handle])
+        :ok
+      end)
+    end)
+    |> case do
+      {:error, %RuntimeError{message: "listener_fenced"}} -> {:error, "listener_fenced"}
+      result -> result
+    end
+  end
+
+  defp write_feed_ready(feed) do
+    if :atomics.get(feed.gate, 1) == 0 do
+      DB.refusable(fn ->
+        DB.query(
+          feed.db,
+          """
+          UPDATE harklight_wake_handles SET state='active',lastError=NULL,updatedAt=?2
+          WHERE handle=?1 AND state != 'complete'
+            AND EXISTS (SELECT 1 FROM harklight_feed_launches WHERE handle=?1 AND owner=?3)
+          RETURNING handle
+          """,
+          [feed.handle, System.system_time(:millisecond), feed.token]
+        )
+      end)
+      |> case do
+        {:ok, [[_handle]]} -> {:ok, :ok}
+        {:ok, []} -> {:error, "listener_fenced"}
+        error -> error
+      end
+    else
+      {:error, "listener_fenced"}
+    end
+  end
+
+  defp update_feed_ready(txn, handle) do
+    Txn.q(
+      txn,
+      "UPDATE harklight_wake_handles SET state='active',lastError=NULL,updatedAt=?2 WHERE handle=?1 AND state != 'complete'",
+      [handle, System.system_time(:millisecond)]
+    )
   end
 
   # Keep feed diagnostics separate from captured content and include the observed
@@ -4198,8 +4262,8 @@ defmodule Tightbeam.HarklightWakes do
 
   defp mark_feed_ready(_manager, _handle, %{ready: true} = feed), do: {:ok, feed}
 
-  defp mark_feed_ready(manager, handle, feed) do
-    with :ok <- record_feed_ready(manager, handle, feed.state_delays),
+  defp mark_feed_ready(manager, _handle, feed) do
+    with :ok <- record_feed_ready(manager, feed, feed.state_delays),
          do: {:ok, %{feed | ready: true}}
   end
 
