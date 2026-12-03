@@ -57,10 +57,15 @@ defmodule Tightbeam.LiveBaseAdmissionTest do
     admission = Tightbeam.LiveBaseAdmission.prepare!(ctx.base, ctx.options)
     File.write!(Path.join(ctx.payload, "priv/rule"), "changed-before-write")
 
-    assert_raise Tightbeam.LiveBaseAdmission.Refusal, ~r/payload_manifest_mismatch/, fn ->
-      Tightbeam.LiveBaseAdmission.revalidate!(admission)
-    end
+    log =
+      capture_log(fn ->
+        assert_raise Tightbeam.LiveBaseAdmission.Refusal, ~r/payload_manifest_mismatch/, fn ->
+          Tightbeam.LiveBaseAdmission.revalidate!(admission)
+        end
+      end)
 
+    assert_warning_once(log)
+    assert log =~ "payload_manifest_mismatch"
     refute File.exists?(ctx.base)
   end
 

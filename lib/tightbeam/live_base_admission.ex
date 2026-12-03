@@ -15,7 +15,7 @@ defmodule Tightbeam.LiveBaseAdmission do
       prepare!(
         previous.base,
         [payload_root: previous.payload_root, transition: previous.transition],
-        false
+        previous
       )
 
     if current.files != previous.files and current.manifest_problem == :mismatch,
@@ -79,13 +79,11 @@ defmodule Tightbeam.LiveBaseAdmission do
     files = payload_files!(previous.payload_root)
 
     {manifest, diagnostic} = observed_manifest!(previous.payload_root, files)
-    if diagnostic, do: warn_manifest(diagnostic)
 
-    unless files == previous.files and manifest.identity == previous.identity and
-             manifest.status == previous.manifest_status and
-             manifest.observation == previous.manifest_observation and
-             manifest.problem == previous.manifest_problem,
-           do: refuse!("payload changed after admission")
+    unless same_payload_observation?(previous, files, manifest) do
+      if diagnostic, do: warn_manifest(diagnostic)
+      refuse!("payload changed after admission")
+    end
 
     path = Path.join(previous.base, "build-owner.json")
 
@@ -107,9 +105,9 @@ defmodule Tightbeam.LiveBaseAdmission do
 
   # Options name immutable inputs, never a verified/admitted Boolean. The
   # manifest cannot choose the observed file set. No base writes occur here.
-  def prepare!(base, options), do: prepare!(base, options, true)
+  def prepare!(base, options), do: prepare!(base, options, nil)
 
-  defp prepare!(base, options, warn_unverified?) do
+  defp prepare!(base, options, previous) do
     base = canonical!(Path.expand(base))
     payload = canonical!(Keyword.fetch!(options, :payload_root))
     files = payload_files!(payload)
@@ -129,9 +127,14 @@ defmodule Tightbeam.LiveBaseAdmission do
       refuse!("payload changed during admission")
     end
 
-    if diagnostic || (warn_unverified? and manifest.status == :unverified) do
-      warn_manifest(diagnostic)
-    end
+    warn_unverified? =
+      if previous do
+        diagnostic != nil and not same_payload_observation?(previous, files, manifest)
+      else
+        manifest.status == :unverified
+      end
+
+    if warn_unverified?, do: warn_manifest(diagnostic)
 
     identity = manifest.identity
 
@@ -297,6 +300,13 @@ defmodule Tightbeam.LiveBaseAdmission do
   defp unverified_manifest(identity, observation, problem, diagnostic \\ nil) do
     {%{status: :unverified, identity: identity, observation: observation, problem: problem},
      diagnostic}
+  end
+
+  defp same_payload_observation?(previous, files, manifest) do
+    files == previous.files and manifest.identity == previous.identity and
+      manifest.status == previous.manifest_status and
+      manifest.observation == previous.manifest_observation and
+      manifest.problem == previous.manifest_problem
   end
 
   defp warn_manifest(nil) do
