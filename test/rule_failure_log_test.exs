@@ -2,7 +2,7 @@ defmodule Tightbeam.RuleFailureLogTest do
   use Tightbeam.TestCase, async: false
 
   import ExUnit.CaptureLog
-  alias Tightbeam.{DB, ErrorDiagnostic, Rules, Schema}
+  alias Tightbeam.{DB, ErrorDiagnostic, Rules, Schema, Wakes}
   alias Tightbeam.RowReactions.{Cutover, Plan}
 
   @private_value "private-fixture-value-318"
@@ -236,6 +236,178 @@ defmodule Tightbeam.RuleFailureLogTest do
     refute log =~ "sample-policy"
   end
 
+  test "an unbound notice role and a missing notice binding leave no wake", ctx do
+    load_effect_rule(ctx, "work-item-reopen", """
+    effect = "notice"
+    deny_when = [{ fact = "work_item.state", op = "eq", value = "open" }]
+
+    [rule.notice]
+    target_role = "review:#{@private_value}"
+    prompt = "Review the work item"
+
+    [[rule]]
+    name = "missing-binding-notice"
+    verb = "work-item-reopen"
+    edges = ["row-commit"]
+    effect = "notice"
+    text = "fixture notice"
+    archetypes = ["*"]
+    deny_when = [{ fact = "work_item.state", op = "eq", value = "open" }]
+
+    [rule.notice]
+    target_session = "{holder_key}"
+    prompt = "#{@private_value}"
+    """)
+
+    transition = seed_work_item_transition(ctx.db)
+    :ok = Wakes.activate_wait_recognition(ctx.db)
+
+    log =
+      capture_log(fn ->
+        assert {:ok, :ok} =
+                 DB.transaction(ctx.db, &Wakes.row_commit_in_txn(&1, transition))
+      end)
+
+    assert {:ok, []} =
+             DB.query(ctx.db, "SELECT wakeId FROM wakes WHERE origin LIKE 'remedy:%'")
+
+    assert {:ok, [["fixture-effect"], ["missing-binding-notice"]]} =
+             DB.query(ctx.db, """
+             SELECT subject FROM lifecycle_events
+             WHERE kind = 'rule_notice_failed' ORDER BY subject
+             """)
+
+    assert log =~ "notice recipient resolution refused: unbound_role"
+    assert log =~ "notice recipient resolution refused: missing binding"
+    refute log =~ @private_value
+    refute log =~ "holder_key"
+  end
+
+  test "an unresolved remedy role leaves the filing effect eligible without a recipient", ctx do
+    load_filing_remedy(ctx, ~s(target_role = "review:#{@private_value}"))
+
+    log =
+      capture_log(fn ->
+        assert {:ok, [{:remedy, %{name: "fixture-effect"}, _, _}]} =
+                 DB.transaction(ctx.db, &Rules.row_commit_effects_in_txn(&1, filing_transition()))
+      end)
+
+    assert log =~ "remedy role resolution refused: unknown_role"
+    refute log =~ @private_value
+  end
+
+  test "an unconvertible scope binding leaves the filing effect eligible without a recipient",
+       ctx do
+    load_filing_remedy(ctx, ~s(target_session = "{session_key}"))
+    transition = put_in(filing_transition().bindings[:sessionKey], %{input: @private_value})
+
+    log =
+      capture_log(fn ->
+        assert {:ok, [{:remedy, %{name: "fixture-effect"}, _, _}]} =
+                 DB.transaction(ctx.db, &Rules.row_commit_effects_in_txn(&1, transition))
+      end)
+
+    assert log =~
+             "rule scope binding interpolation failed: Protocol.UndefinedError: message may contain input"
+
+    refute log =~ @private_value
+  end
+
+  test "a failed subject read keeps a notice outside its scope and omits query details", ctx do
+    load_kungfu_rule(ctx, """
+    edges = ["row-commit"]
+    effect = "notice"
+    deny_when = [{ fact = "work_item.state", op = "eq", value = "open" }]
+
+    [rule.notice]
+    target_session = "{holder_key}"
+    prompt = "Review the work item"
+    """)
+
+    transition = seed_work_item_transition(ctx.db)
+    seed_kungfu_session(ctx.db)
+
+    assert {:ok, []} =
+             DB.query(
+               ctx.db,
+               "UPDATE work_items SET deliveryOwnerSessionKey = 'analyst' WHERE id = ?1",
+               [@private_value]
+             )
+
+    assert {:ok, [{:notice, %{name: "fixture.scoped-rule"}, _, _}]} =
+             DB.transaction(ctx.db, &Rules.row_commit_effects_in_txn(&1, transition))
+
+    log =
+      capture_log(fn ->
+        assert {:ok, []} =
+                 DB.transaction(ctx.db, fn txn ->
+                   observed =
+                     DB.Txn.observe_queries(txn, fn
+                       {:sql_query, "SELECT createdBySession,deliveryOwnerSessionKey" <> _,
+                        [@private_value]} ->
+                         raise DB.Error, message: "database is locked: #{@private_value}"
+
+                       _ ->
+                         :ok
+                     end)
+
+                   Rules.row_commit_effects_in_txn(observed, transition)
+                 end)
+      end)
+
+    assert log =~ "rule scope subject lookup failed: Tightbeam.DB.Error: database is locked"
+    refute log =~ @private_value
+    refute log =~ "SELECT createdBySession"
+  end
+
+  test "malformed roles on a refused rule leave its verb closed for the kungfu", ctx do
+    Application.put_env(:tightbeam, :subtree_rules, true)
+    seed_kungfu_session(ctx.db)
+    log = capture_log(fn -> load_kungfu_rule(ctx, "roles = \"#{@private_value}\"") end)
+
+    assert {:deny, %{code: "rule_unavailable"}} =
+             Rules.evaluate(ctx.db, %{
+               call("work-item-reopen", %{})
+               | principal: {:session, "analyst"}
+             })
+
+    assert :ok = Rules.evaluate(ctx.db, call("work-item-reopen", %{}))
+    assert_safe_loader_warning(log, "refused rule role scope parsing failed", ctx.dir)
+  end
+
+  test "conflicting provenance leaves the verb closed for all participants", ctx do
+    for owner <- ["fixture", @private_value] do
+      write_receipt(ctx.dir, owner, ["rules/effect.toml"])
+    end
+
+    log = capture_log(fn -> load_effect_rule(ctx, "work-item-reopen", "") end)
+
+    assert {:deny, %{code: "rule_unavailable"}} =
+             Rules.evaluate(ctx.db, call("work-item-reopen", %{}))
+
+    assert_safe_loader_warning(log, "refused rule scope provenance lookup failed", ctx.dir)
+  end
+
+  test "an exception evaluating refused-rule scope leaves the verb closed", ctx do
+    capture_log(fn ->
+      load_kungfu_rule(ctx, """
+      deny_when = [{ fact = "no.such.fact", op = "eq", value = "open" }]
+      """)
+    end)
+
+    assert :ok = Rules.evaluate(ctx.db, call("work-item-reopen", %{}))
+
+    log =
+      capture_log(fn ->
+        assert {:deny, %{code: "rule_unavailable"}} =
+                 Rules.evaluate(ctx.db, call("work-item-reopen", @private_value))
+      end)
+
+    assert log =~ "refused rule scope evaluation failed: BadMapError: expected a map"
+    refute log =~ @private_value
+    refute log =~ ctx.dir
+  end
+
   test "a Git exit keeps the unpublished revision and omits output and path", ctx do
     log = capture_log(fn -> load_rule(ctx, "post", "caller.origin_class", "user") end)
     assert Rules.active_identity_manifest_sha() == nil
@@ -275,6 +447,105 @@ defmodule Tightbeam.RuleFailureLogTest do
     """)
 
     assert [_] = Rules.load!(ctx.dir, [verb])
+  end
+
+  defp load_filing_remedy(ctx, target) do
+    load_effect_rule(ctx, "condition", """
+    effect = "remedy"
+    deny_when = [{ fact = "condition_fact.kind", op = "eq", value = "decision-request-filed" }]
+
+    [rule.remedy]
+    action = "wake"
+    #{target}
+    [rule.remedy.params]
+    prompt = "Review the request"
+    """)
+  end
+
+  defp load_effect_rule(ctx, verb, body) do
+    File.write!(Path.join(ctx.dir, "identity/rules/effect.toml"), """
+    [[rule]]
+    name = "fixture-effect"
+    verb = "#{verb}"
+    edges = ["row-commit"]
+    text = "fixture effect"
+    archetypes = ["*"]
+    #{body}
+    """)
+
+    Rules.load!(ctx.dir, [verb, "wake"])
+  end
+
+  defp load_kungfu_rule(ctx, body) do
+    path = "kungfu/fixture/rules/scoped.toml"
+    write_receipt(ctx.dir, "fixture", [path, "kungfu/fixture/archetypes/analyst.toml"])
+    path = Path.join(ctx.dir, "identity/#{path}")
+    File.mkdir_p!(Path.dirname(path))
+
+    File.write!(path, """
+    [[rule]]
+    name = "scoped-rule"
+    verb = "work-item-reopen"
+    text = "fixture effect"
+    archetypes = ["fixture.analyst"]
+    #{body}
+    """)
+
+    Rules.load!(ctx.dir, ["work-item-reopen"])
+  end
+
+  defp write_receipt(dir, name, paths) do
+    path = Path.join(dir, "identity/kungfu/#{name}/installed.toml")
+    File.mkdir_p!(Path.dirname(path))
+    File.write!(path, "name = #{inspect(name)}\npaths = #{inspect(paths)}\n")
+  end
+
+  defp seed_kungfu_session(db) do
+    assert {:ok, []} =
+             DB.query(db, """
+             INSERT INTO sessions
+               (sessionKey,displayName,ownerUserId,origin,archetype,harness,provider,model,createdAt,updatedAt)
+             VALUES ('analyst','Analyst','owner','user:owner','fixture.analyst','claude','anthropic','fixture-model',1,1)
+             """)
+  end
+
+  defp seed_work_item_transition(db) do
+    assert {:ok, []} =
+             DB.query(
+               db,
+               """
+               INSERT INTO work_items (id,title,ownerUserId,state,createdByUser,createdAt)
+               VALUES (?1,'Fixture','owner','open','owner',1)
+               """,
+               [@private_value]
+             )
+
+    %{
+      verb: "work-item-reopen",
+      domain: "work_item",
+      row_id: @private_value,
+      owner_user_id: "owner",
+      principal: "user:owner",
+      bindings: %{workItemId: @private_value}
+    }
+  end
+
+  defp filing_transition do
+    %{
+      verb: "condition",
+      domain: "condition_fact",
+      row_id: "fixture-request",
+      owner_user_id: "owner",
+      principal: "user:owner",
+      bindings: %{conditionKind: "decision-request-filed", decisionRequestId: "fixture-request"}
+    }
+  end
+
+  defp assert_safe_loader_warning(log, phase, dir) do
+    warning = Enum.find(String.split(log, "\n"), &String.contains?(&1, phase))
+    assert warning =~ "#{phase}: ArgumentError: invalid argument"
+    refute warning =~ @private_value
+    refute warning =~ dir
   end
 
   defp call(verb, params) do
