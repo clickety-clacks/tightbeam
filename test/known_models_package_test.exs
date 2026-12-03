@@ -4,6 +4,7 @@ defmodule Tightbeam.KnownModelsPackageTest do
   @root Path.expand("..", __DIR__)
   @asset "priv/known-models-v1.json"
   @model "gpt-5.6-sol"
+  @supplied Path.join(__DIR__, "fixtures/known-models/supplied.json")
 
   @tag :tmp_dir
   @tag timeout: :timer.minutes(15)
@@ -28,39 +29,27 @@ defmodule Tightbeam.KnownModelsPackageTest do
     File.cp_r!(Path.join(@root, "deps"), Path.join(checkout, "deps"))
 
     seed = File.read!(Path.join(checkout, @asset))
-    seed_capacity = get_in(JSON.decode!(seed), ["harnesses", "codex", @model, "max_input_tokens"])
-    assert is_integer(seed_capacity) and seed_capacity > 0
+    supplied = File.read!(@supplied)
 
-    supplied_capacity = seed_capacity + 1
-
-    supplied =
-      seed
-      |> JSON.decode!()
-      |> put_in(["harnesses", "codex", @model, "max_input_tokens"], supplied_capacity)
-      |> JSON.encode!()
+    assert get_in(JSON.decode!(seed), ["harnesses", "codex", @model]) !=
+             get_in(JSON.decode!(supplied), ["harnesses", "codex", @model])
 
     supplied_path = Path.join(scratch, "supplied.json")
     File.write!(supplied_path, supplied)
 
-    for {source, input, expected_bytes, expected_capacity} <- [
-          {"seed", nil, seed, seed_capacity},
-          {"input", supplied_path, supplied, supplied_capacity}
+    for {source, input, expected_bytes} <- [
+          {"seed", nil, seed},
+          {"input", supplied_path, supplied}
         ] do
-      output =
-        run!("sh", ["-c", "umask 022 && exec sh packaging/assemble.sh"],
-          cd: checkout,
-          env: [
-            {"GIT_CEILING_DIRECTORIES", scratch},
-            {"GITHUB_EVENT_NAME", nil},
-            {"TIGHTBEAM_KNOWN_MODELS_INPUT", input},
-            {"TIGHTBEAM_BASE_DIR", scratch}
-          ]
-        )
+      {output, status} = assemble(checkout, scratch, input)
+      assert status == 0, "assembling #{source} catalog failed\n#{output}"
 
       digest = Base.encode16(:crypto.hash(:sha256, expected_bytes), case: :lower)
-      assert "Known-model catalog source=#{source} sha256=#{digest}" in String.split(output, "\n")
+      selection = "Known-model catalog source=#{source} sha256=#{digest}"
+      assert selection in String.split(output, "\n")
 
-      assert [archive] = Path.wildcard(Path.join(checkout, "_build/npm/tightbeam-*.tgz"))
+      assert [archive] = package_archives(checkout)
+      archive_digest = file_digest(archive)
       extracted = Path.join(scratch, source)
       File.mkdir!(extracted)
       run!("tar", ["-xzf", archive], cd: extracted)
@@ -76,7 +65,7 @@ defmodule Tightbeam.KnownModelsPackageTest do
       Application.load(:tightbeam)
       {:ok, _pid} = Tightbeam.KnownModels.start_link(base_dir: System.fetch_env!("TIGHTBEAM_BASE_DIR"))
       row = Tightbeam.KnownModels.lookup("codex", #{inspect(@model)})
-      IO.puts(JSON.encode!(row && row["max_input_tokens"]))
+      IO.puts(JSON.encode!(row))
       """
 
       runtime =
@@ -89,9 +78,44 @@ defmodule Tightbeam.KnownModelsPackageTest do
           ]
         )
 
-      assert JSON.decode!(String.trim(runtime)) == expected_capacity
+      expected_row = get_in(JSON.decode!(expected_bytes), ["harnesses", "codex", @model])
+      assert is_map(expected_row)
+      assert JSON.decode!(String.trim(runtime)) == expected_row
+      IO.puts("#{selection} archive_sha256=#{archive_digest} lookup=#{String.trim(runtime)}")
       File.rm_rf!(extracted)
     end
+
+    invalid = Path.join(scratch, "invalid.json")
+    File.write!(invalid, ~s({"version":0,"harnesses":{}}))
+    {output, status} = assemble(checkout, scratch, invalid)
+    assert status != 0, output
+    assert output =~ "invalid_catalog"
+    assert package_archives(checkout) == []
+    IO.puts("Known-model catalog invalid input refused (exit #{status}); no package produced")
+  end
+
+  defp assemble(checkout, scratch, input) do
+    System.cmd("sh", ["-c", "umask 022 && exec sh packaging/assemble.sh"],
+      cd: checkout,
+      stderr_to_stdout: true,
+      env: [
+        {"GIT_CEILING_DIRECTORIES", scratch},
+        {"GITHUB_EVENT_NAME", nil},
+        {"TIGHTBEAM_KNOWN_MODELS_INPUT", input},
+        {"TIGHTBEAM_BASE_DIR", scratch}
+      ]
+    )
+  end
+
+  defp package_archives(checkout),
+    do: Path.wildcard(Path.join(checkout, "_build/npm/tightbeam-*.tgz"))
+
+  defp file_digest(path) do
+    path
+    |> File.stream!(1_048_576)
+    |> Enum.reduce(:crypto.hash_init(:sha256), &:crypto.hash_update(&2, &1))
+    |> :crypto.hash_final()
+    |> Base.encode16(case: :lower)
   end
 
   defp run!(command, args, opts) do
