@@ -242,7 +242,7 @@ defmodule Tightbeam.SentinelSupervisor do
   defp child_exited(state, qualified, child, status) do
     ended_at = System.system_time(:millisecond)
     IO.binwrite(child.log, "[tightbeam] #{iso(ended_at)} exit #{qualified} status=#{status}\n")
-    File.close(child.log)
+    close_log(child.log)
     state = %{state | children: Map.delete(state.children, qualified)}
 
     fast? = ended_at - child.started_at < state.fast_exit_ms
@@ -288,6 +288,9 @@ defmodule Tightbeam.SentinelSupervisor do
 
         :ok
 
+      {:error, %{code: code}} ->
+        Logger.error("sentinel restart notice principal resolution failed (#{code})")
+
       :none ->
         Logger.error(
           "sentinel #{qualified} quick exits have no principal to wake (enabled by #{inspect(enabled_by)})"
@@ -300,7 +303,7 @@ defmodule Tightbeam.SentinelSupervisor do
   defp principal_session(db, "agent:" <> role) do
     case Tightbeam.Origin.resolve_agent(db, role) do
       {:ok, session_key, _fallback} -> {:ok, session_key}
-      {:error, _denial} -> :none
+      {:error, _denial} = error -> error
     end
   end
 
@@ -328,8 +331,15 @@ defmodule Tightbeam.SentinelSupervisor do
           "[tightbeam] #{iso(System.system_time(:millisecond))} stop #{qualified}\n"
         )
 
-        File.close(child.log)
+        close_log(child.log)
         %{state | children: children}
+    end
+  end
+
+  defp close_log(log) do
+    case File.close(log) do
+      :ok -> :ok
+      {:error, reason} -> Logger.warning("sentinel log close failed (#{reason})")
     end
   end
 

@@ -621,7 +621,7 @@ defmodule Tightbeam.SentinelsTest do
       assert reason == Exception.message(write_error)
     end
 
-    test "a failed stop command records its exit status and still closes the child", ctx do
+    test "failed stop and log close keep both causes while the child shuts down", ctx do
       learn_both!(ctx)
       qualified = "alpha-bundle/watch"
       set_settings!(ctx, qualified, %{"WATCH_TARGET" => "test", "WATCH_EXTRA" => "test"})
@@ -629,6 +629,23 @@ defmodule Tightbeam.SentinelsTest do
       supervisor = start_supervisor!(ctx)
       assert %{port: port, os_pid: os_pid} = :sys.get_state(supervisor).children[qualified]
       assert is_integer(os_pid)
+
+      log_device =
+        spawn_link(fn ->
+          receive do
+            {:io_request, from, reply, _request} -> send(from, {:io_reply, reply, :ok})
+          end
+
+          receive do
+            {:file_request, from, reply, :close} ->
+              send(from, {:file_reply, reply, {:error, :eio}})
+          end
+        end)
+
+      :sys.replace_state(supervisor, fn state ->
+        :ok = File.close(state.children[qualified].log)
+        put_in(state.children[qualified].log, log_device)
+      end)
 
       command_dir = Path.join(ctx.root, "stop-command")
       File.mkdir_p!(command_dir)
@@ -658,11 +675,38 @@ defmodule Tightbeam.SentinelsTest do
         end
 
       assert log =~ "sentinel stop signal failed (exit 23)"
+      assert log =~ "sentinel log close failed (eio)"
       refute log =~ "synthetic-stop-output"
       refute log =~ command_dir
       refute Map.has_key?(:sys.get_state(supervisor).children, qualified)
       assert Port.info(port) == nil
       assert %{state: "disabled"} = Sentinels.states(ctx.db, ctx.host)[qualified]
+    end
+
+    test "a missing restart notice principal keeps its refusal without a wake", ctx do
+      qualified = "alpha-bundle/watch"
+      missing_role = "synthetic-missing-role"
+      File.write!(Path.join(ctx.bundles, "alpha-bundle/sentinels/watch"), "#!/bin/sh\nexit 3\n")
+      learn_both!(ctx)
+      set_settings!(ctx, qualified, %{"WATCH_TARGET" => "test", "WATCH_EXTRA" => "test"})
+      {:ok, sentinel} = Sentinels.resolve(ctx.base, qualified)
+
+      assert {:ok, %{state: "enabled"}} =
+               Sentinels.enable(ctx.db, ctx.host, sentinel, "agent:" <> missing_role)
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          supervisor = start_supervisor!(ctx, backoff_unit_ms: 1)
+
+          assert wait_until(fn ->
+                   Map.get(:sys.get_state(supervisor).failures, qualified, 0) >= 5
+                 end)
+        end)
+
+      assert log =~ "sentinel restart notice principal resolution failed (unknown_role)"
+      refute log =~ missing_role
+      assert {:ok, [[0]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM wakes")
+      assert %{state: "enabled"} = Sentinels.states(ctx.db, ctx.host)[qualified]
     end
 
     test "a child runs the published bytes with only its own settings and attribution", ctx do
