@@ -538,6 +538,7 @@ pub enum Command {
         work_item_id: Option<String>,
         title: Option<String>,
         delivery_owner: String,
+        assignment_id: Option<String>,
         brief: String,
     },
     WorkItemUpdate {
@@ -1277,9 +1278,11 @@ COMMANDS:
       it, then route it (assign/dispatch) or icebox it. --key makes create
       idempotent (same key returns the same item).
   work-item-handoff (--work-item <workItemId> | --title "<title>")
-                    --delivery-owner <sessionKey> --brief "<text>"
-      Create or bind a work item, set its delivery owner, and send them the
-      brief in one operation.
+                    --delivery-owner <sessionKey> --brief "<text>" [--assignment <assignmentId>]
+      Set the delivery owner and send the brief atomically with an open
+      coordination card for that owner. Reuse an open card on the item, or
+      select it explicitly with --assignment <assignmentId>. Closed and
+      iceboxed items do not receive a card.
   work-item-update <workItemId> [--title "<title>"] [--spec-ref <name>]
                    [--spec-sha256 <hex>] [--clear-spec-ref] [--delivery-owner <sessionKey> | --clear-delivery-owner] [--priority <0..8>]
       Patch an item's title, governing spec, delivery owner, or priority. Omitted fields
@@ -4423,13 +4426,14 @@ fn parse_flags(
             })
         }
         "work-item-handoff" => {
-            let usage = "usage: tightbeam work-item-handoff (--work-item <workItemId> | --title \"<title>\") --delivery-owner <sessionKey> --brief \"<text>\"";
+            let usage = "usage: tightbeam work-item-handoff (--work-item <workItemId> | --title \"<title>\") --delivery-owner <sessionKey> --brief \"<text>\" [--assignment <assignmentId>]";
             const ALLOWED: &[&str] = &[
                 "work-item",
                 "title",
                 "delivery-owner",
                 "owner",
                 "brief",
+                "assignment",
                 "as",
                 "as-user",
                 "as-process",
@@ -4437,9 +4441,15 @@ fn parse_flags(
 
             if parsed.positional.len() != 1
                 || flags.keys().any(|flag| !ALLOWED.contains(&flag.as_str()))
-                || ["work-item", "title", "delivery-owner", "brief"]
-                    .iter()
-                    .any(|flag| parsed.missing_values.contains(*flag))
+                || [
+                    "work-item",
+                    "title",
+                    "delivery-owner",
+                    "brief",
+                    "assignment",
+                ]
+                .iter()
+                .any(|flag| parsed.missing_values.contains(*flag))
             {
                 return Err(usage.to_owned());
             }
@@ -4457,12 +4467,22 @@ fn parse_flags(
                 .filter(|value| !value.trim().is_empty())
                 .ok_or_else(|| "--brief must be non-blank text".to_owned())?;
 
+            let assignment_id = nonempty(flags, "assignment");
+            if flags.contains_key("assignment")
+                && (work_item_id.is_none() || assignment_id.is_none())
+            {
+                return Err(
+                    "--assignment requires an existing work item and assignment ID".to_owned(),
+                );
+            }
+
             Ok(Command::WorkItemHandoff {
                 identity: identity(flags)?,
                 owner_user_id: nonempty(flags, "owner"),
                 work_item_id,
                 title,
                 delivery_owner,
+                assignment_id,
                 brief,
             })
         }

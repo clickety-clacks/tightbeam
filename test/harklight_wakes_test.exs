@@ -20,7 +20,6 @@ defmodule Tightbeam.HarklightWakesTest do
     Org,
     Placement,
     SchedulerMisses,
-    SessionCustodyTransfer,
     TurnLifecycle,
     Wakes
   }
@@ -1596,7 +1595,7 @@ defmodule Tightbeam.HarklightWakesTest do
     successor_key = successor.session_key
 
     assert %{"eventId" => _} =
-             SessionCustodyTransfer.handle(db, %{
+             Tightbeam.Gateway.handlers(%{db: db})["session-custody-transfer"].(%{
                principal: {:user, "owner"},
                params: %{
                  from_session_key: origin_key,
@@ -1639,7 +1638,7 @@ defmodule Tightbeam.HarklightWakesTest do
     successor = follower_session(db, main, "agent:feed:successor")
 
     assert %{"eventId" => _} =
-             SessionCustodyTransfer.handle(db, %{
+             Tightbeam.Gateway.handlers(%{db: db})["session-custody-transfer"].(%{
                principal: {:user, "owner"},
                params: %{
                  from_session_key: session.session_key,

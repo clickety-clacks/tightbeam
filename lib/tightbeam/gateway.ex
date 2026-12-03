@@ -1963,7 +1963,8 @@ defmodule Tightbeam.Gateway do
       {"session-custody-transfer", ["wake.scheduled", "work_item.updated"]} => fn call ->
         Tightbeam.SessionCustodyTransfer.handle(
           db,
-          Map.put(call, :firehose_work_item_summary, true)
+          Map.put(call, :firehose_work_item_summary, true),
+          &WorkItems.transfer_delivery_owner_in_txn/5
         )
       end,
       {"assignment-opener-accept", ["wake.scheduled"]} => fn call ->

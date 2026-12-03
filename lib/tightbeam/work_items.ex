@@ -40,6 +40,11 @@ defmodule Tightbeam.WorkItems do
       do: "typed routing-bracket cancellation refused for #{wake_id}"
   end
 
+  defmodule HandoffCardRequired do
+    @moduledoc false
+    defexception [:message]
+  end
+
   @ddl """
   CREATE TABLE IF NOT EXISTS work_items (
     id TEXT PRIMARY KEY,
@@ -279,7 +284,7 @@ defmodule Tightbeam.WorkItems do
     end
   end
 
-  ## Handoff — item/owner change and owner wake commit as one operation
+  ## Handoff — item, owner card and brief commit as one operation
 
   defp handoff_result(db, call) do
     params = call.params
@@ -303,12 +308,37 @@ defmodule Tightbeam.WorkItems do
             {:error, error} ->
               {:refused, error}
 
-            {:ok, item, created?, changed?, routing_wake} ->
+            {:ok, item, created?, routing_wake} ->
+              owner = params.delivery_owner_session_key
+
+              {item, {card_state, card_id}, owner_changed?} =
+                write_delivery_owner_in_txn(
+                  txn,
+                  item,
+                  owner,
+                  owner_change_event("delivery_owner_handoff", call.principal),
+                  fn updated ->
+                    case Tightbeam.Assignments.ensure_delivery_owner_card_in_txn(
+                           txn,
+                           updated,
+                           call
+                         ) do
+                      {:error, message} -> raise HandoffCardRequired, message: message
+                      result -> result
+                    end
+                  end
+                )
+
+              changed? = owner_changed? or card_state == :created
+
+              if changed? and not created?, do: stamp_version_in_txn(txn, item.id, now())
+              item = fetch_in_txn(txn, item.id)
+
               if created? or changed? do
                 on_handoff_in_txn(call).(txn, item, created?)
               end
 
-              wake = schedule_handoff_wake_in_txn(txn, call, item)
+              wake = schedule_handoff_wake_in_txn(txn, call, item, card_id)
 
               if is_map(wake) and is_binary(wake[:wake_id]) do
                 Publisher.committed_in_txn(
@@ -346,6 +376,13 @@ defmodule Tightbeam.WorkItems do
           }
       end
     end
+  rescue
+    error in HandoffCardRequired ->
+      error(
+        "handoff_assignment_required",
+        Exception.message(error) <>
+          "; supply --assignment with an open card on this item held by the new delivery owner"
+      )
   end
 
   defp handoff_refusal(%{code: "unknown_work_item"} = error), do: error
@@ -380,10 +417,8 @@ defmodule Tightbeam.WorkItems do
     if is_nil(item) do
       {:error, unknown(call.params[:work_item_id])}
     else
-      case update_metadata_in_txn(txn, item, %{
-             delivery_owner_session_key: call.params[:delivery_owner_session_key]
-           }) do
-        {:updated, updated, changed?} -> {:ok, updated, false, changed?, nil}
+      case valid_delivery_owner(txn, call.params) do
+        :ok -> {:ok, item, false, nil}
         error -> {:error, error}
       end
     end
@@ -432,18 +467,16 @@ defmodule Tightbeam.WorkItems do
       publish_work_item_filed_record_event_in_txn(txn, id)
       put_priority_in_txn(txn, id, priority)
       stamp_version_in_txn(txn, id, created_at)
-      item = fetch_in_txn(txn, id)
-      item = apply_updates(txn, item, delivery_owner_update(params))
       routing_wake = arm_routing_in_txn(txn, id, call.principal, created_at)
       if routing_wake, do: on_routing_wake_scheduled_in_txn(call).(txn, routing_wake)
 
-      {:ok, fetch_in_txn(txn, id), true, true, routing_wake}
+      {:ok, fetch_in_txn(txn, id), true, routing_wake}
     else
       error -> {:error, error}
     end
   end
 
-  defp schedule_handoff_wake_in_txn(txn, call, item) do
+  defp schedule_handoff_wake_in_txn(txn, call, item, card_id) do
     {_user, handing_off_session} = creator(call.principal)
 
     Wakes.schedule_in_txn(txn, %{
@@ -457,7 +490,8 @@ defmodule Tightbeam.WorkItems do
           call.params.brief,
       due_at: now(),
       sender_scheduled: true,
-      work_item_id: item.id
+      work_item_id: item.id,
+      assignment_id: card_id
     })
   end
 
@@ -473,6 +507,7 @@ defmodule Tightbeam.WorkItems do
          :ok <- valid_handoff_reference(params, mode),
          :ok <- valid_handoff_owner_reference(params[:delivery_owner_session_key]),
          :ok <- valid_handoff_brief(params[:brief]),
+         :ok <- valid_handoff_assignment(params, mode),
          :ok <- valid_handoff_item_fields(params, mode) do
       {:ok, mode}
     else
@@ -513,6 +548,15 @@ defmodule Tightbeam.WorkItems do
 
   defp valid_handoff_brief(_brief),
     do: error("invalid_handoff_brief", "brief must be valid non-blank UTF-8 text")
+
+  defp valid_handoff_assignment(params, _mode) when not is_map_key(params, :assignment_id),
+    do: :ok
+
+  defp valid_handoff_assignment(%{assignment_id: id}, :existing) when is_binary(id) and id != "",
+    do: :ok
+
+  defp valid_handoff_assignment(_params, _mode),
+    do: error("invalid_handoff", "--assignment requires an existing work item and assignment ID")
 
   defp valid_handoff_item_fields(params, :existing) do
     creation_fields = [:spec_ref_name, :spec_ref_sha256, :is_bug, :priority]
@@ -584,11 +628,17 @@ defmodule Tightbeam.WorkItems do
          :ok <- valid_delivery_owner(txn, params) do
       priority = if Map.has_key?(params, :priority), do: params.priority, else: item.priority
 
-      updates =
-        patch_updates(params, title, spec_ref_name, spec_ref_sha256, is_bug) ++
-          delivery_owner_update(params)
-
+      updates = patch_updates(params, title, spec_ref_name, spec_ref_sha256, is_bug)
       apply_updates(txn, item, updates)
+
+      if Map.has_key?(params, :delivery_owner_session_key) do
+        write_delivery_owner_in_txn(
+          txn,
+          item,
+          params.delivery_owner_session_key,
+          owner_change_event("delivery_owner_change", params[:principal])
+        )
+      end
 
       if priority != item.priority do
         put_priority_in_txn(txn, item.id, priority)
@@ -596,10 +646,6 @@ defmodule Tightbeam.WorkItems do
 
       updated = fetch_in_txn(txn, item.id)
       changed? = metadata(item) != metadata(updated)
-
-      if item.deliveryOwnerSessionKey != updated.deliveryOwnerSessionKey do
-        Wakes.readdress_accountability_notices_in_txn(txn, item.id)
-      end
 
       if changed?, do: stamp_version_in_txn(txn, item.id, now())
       {:updated, fetch_in_txn(txn, item.id), changed?}
@@ -703,10 +749,44 @@ defmodule Tightbeam.WorkItems do
     updates ++ spec_updates
   end
 
-  defp delivery_owner_update(params) do
-    if Map.has_key?(params, :delivery_owner_session_key),
-      do: [{"deliveryOwnerSessionKey", params[:delivery_owner_session_key]}],
-      else: []
+  defp owner_change_event(kind, principal) do
+    %{kind: kind, id: Tightbeam.Id.uuid4(), at: now(), principal: principal}
+  end
+
+  defp write_delivery_owner_in_txn(txn, item, owner, event, finish \\ fn _ -> nil end) do
+    changed? = item.deliveryOwnerSessionKey != owner
+
+    if changed? do
+      Txn.q(txn, "UPDATE work_items SET deliveryOwnerSessionKey=?2 WHERE id=?1", [item.id, owner])
+    end
+
+    updated = fetch_in_txn(txn, item.id)
+    result = finish.(updated)
+
+    if changed?, do: observe_owner_change_in_txn(txn, item, owner, event)
+    {updated, result, changed?}
+  end
+
+  @doc false
+  def transfer_delivery_owner_in_txn(txn, item_id, source, target, event) do
+    case fetch_in_txn(txn, item_id) do
+      %{state: "open", deliveryOwnerSessionKey: ^source} = item ->
+        write_delivery_owner_in_txn(txn, item, target, event)
+        :ok
+
+      _ ->
+        raise "selected work item changed during custody transfer"
+    end
+  end
+
+  defp observe_owner_change_in_txn(txn, item, receiver, event) do
+    observe_coverage_in_txn(
+      txn,
+      item.id,
+      Map.merge(event, %{receiver: receiver, old_session: item.deliveryOwnerSessionKey})
+    )
+
+    Wakes.readdress_accountability_notices_in_txn(txn, item.id)
   end
 
   defp valid_delivery_owner(_txn, params)
@@ -1035,20 +1115,25 @@ defmodule Tightbeam.WorkItems do
   end
 
   @doc false
-  def arm_slate_in_txn(txn, work_item_id, source \\ nil)
+  def observe_coverage_in_txn(%Txn{} = txn, work_item_id, source)
+      when is_binary(work_item_id) do
+    operation =
+      if source.kind in ["attest", "revocation"],
+        do: "assignment_closed",
+        else: "coverage_changed"
 
-  def arm_slate_in_txn(%Txn{} = txn, work_item_id, source) when is_binary(work_item_id) do
-    observe_item(
-      txn,
-      work_item_id,
-      "assignment_closed",
-      source || %{kind: "observation", id: Tightbeam.Id.uuid4()}
-    )
+    observe_item(txn, work_item_id, operation, source)
+
+    Tightbeam.WorkItemWaits.readdress_item_in_txn(txn, work_item_id, %{
+      "receiver" => source[:receiver],
+      "old_session" => source[:old_session] || get_in(source, [:after, "holderKey"]),
+      "retiring_session" => source[:retiring_session]
+    })
 
     :ok
   end
 
-  def arm_slate_in_txn(_txn, nil, _source), do: :ok
+  def observe_coverage_in_txn(_txn, nil, _source), do: :ok
 
   @doc false
   def rearm_on_fire_in_txn(%Txn{} = txn, wake_id, %{work_item_id: item_id})
@@ -1070,7 +1155,8 @@ defmodule Tightbeam.WorkItems do
             principal: {:process, "tightbeam"},
             at: event["at"],
             before: event["before"],
-            after: event["after"]
+            after: event["after"],
+            receiver: get_in(event, ["delivery", "sessionKey"])
           },
           nil,
           wake_id
