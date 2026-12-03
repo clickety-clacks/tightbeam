@@ -811,17 +811,17 @@ defmodule Tightbeam.GatewayTest do
 
     {:paired, device} =
       Devices.pair(db, %{
-        device_id: "flynn-device",
-        claimed_name: "Flynn",
+        device_id: "carla-device",
+        claimed_name: "Carla",
         platform: nil,
         model: nil
       })
 
     Org.create(db, %{
       session_key: "k1",
-      display_name: "Flynn session",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      display_name: "Carla session",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "claude",
@@ -832,7 +832,7 @@ defmodule Tightbeam.GatewayTest do
     {:ok, _ref, nil} =
       ConnRegistry.register(registry, %{
         pid: self(),
-        user_id: "flynn",
+        user_id: "carla",
         device_id: "d1",
         is_admin: false,
         subscriptions: MapSet.new(["chat"])
@@ -851,8 +851,8 @@ defmodule Tightbeam.GatewayTest do
     Org.create(ctx.db, %{
       session_key: "k2",
       display_name: "Second",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "claude",
@@ -860,8 +860,8 @@ defmodule Tightbeam.GatewayTest do
       model: Model.new("fable")
     })
 
-    Roles.create!(ctx.db, "recipient-r", "flynn", "k1")
-    Roles.create!(ctx.db, "recipient-q", "flynn", "k1")
+    Roles.create!(ctx.db, "recipient-r", "carla", "k1")
+    Roles.create!(ctx.db, "recipient-q", "carla", "k1")
 
     busy =
       for key <- ["k1", "k2"] do
@@ -872,7 +872,7 @@ defmodule Tightbeam.GatewayTest do
           Ledger.enqueue(ctx.db, %{
             session_key: key,
             message_id: message.id,
-            origin: "user:flynn",
+            origin: "user:carla",
             prompt: message.content
           })
 
@@ -894,11 +894,11 @@ defmodule Tightbeam.GatewayTest do
         Wakes.schedule(ctx.db, %{
           session_key: key,
           target_role: role,
-          origin: "user:flynn",
+          origin: "user:carla",
           prompt: prompt,
           due_at: 0,
           class: class,
-          target_user_id: if(prompt == "user-a", do: "flynn")
+          target_user_id: if(prompt == "user-a", do: "carla")
         })
       end
 
@@ -970,7 +970,7 @@ defmodule Tightbeam.GatewayTest do
       assert Wakes.get(ctx.db, wake.wake_id).target_role == wake.target_role
     end
 
-    assert {:ok, [["user:flynn"]]} =
+    assert {:ok, [["user:carla"]]} =
              DB.query(
                ctx.db,
                "SELECT sourceAddress FROM wakes WHERE wakeId=?1",
@@ -1002,8 +1002,8 @@ defmodule Tightbeam.GatewayTest do
     Org.create(ctx.db, %{
       session_key: "k2",
       display_name: "Second",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "claude",
@@ -1011,13 +1011,13 @@ defmodule Tightbeam.GatewayTest do
       model: Model.new("fable")
     })
 
-    Roles.create!(ctx.db, "post-recipient", "flynn", "k2")
+    Roles.create!(ctx.db, "post-recipient", "carla", "k2")
 
     source =
       Wakes.schedule(ctx.db, %{
         session_key: "k2",
         target_role: "post-recipient",
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "urgent role source",
         due_at: 0,
         class: "blocker"
@@ -1035,7 +1035,7 @@ defmodule Tightbeam.GatewayTest do
 
     call = %{
       session_key: "k1",
-      origin: "user:flynn",
+      origin: "user:carla",
       params: %{
         content: "new direct post",
         device_id: "alias-post-device",
@@ -1071,7 +1071,7 @@ defmodule Tightbeam.GatewayTest do
                 human_message_id,
                 "user",
                 "new direct post",
-                "user:flynn",
+                "user:carla",
                 "alias-post-device",
                 "alias-post-1"
               ]
@@ -1132,8 +1132,8 @@ defmodule Tightbeam.GatewayTest do
     Org.create(ctx.db, %{
       session_key: "k2",
       display_name: "Second",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "claude",
@@ -1141,12 +1141,12 @@ defmodule Tightbeam.GatewayTest do
       model: Model.new("fable")
     })
 
-    Roles.create!(ctx.db, "legacy-recipient", "flynn", "k2")
+    Roles.create!(ctx.db, "legacy-recipient", "carla", "k2")
 
     direct =
       Wakes.schedule(ctx.db, %{
         session_key: "k1",
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "original direct",
         due_at: 0,
         class: "fyi"
@@ -1334,14 +1334,14 @@ defmodule Tightbeam.GatewayTest do
     assert length(String.to_charlist(oversized_payload)) == 1_048_576
     assert byte_size(oversized_payload) == 4 * 1_048_576
 
-    sender = Org.personal_session_key("flynn")
+    sender = Org.personal_session_key("carla")
 
     Org.create(ctx.db, %{
       session_key: sender,
       display_name: "Sender",
       kind: "main",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "claude",
@@ -1353,7 +1353,7 @@ defmodule Tightbeam.GatewayTest do
       for i <- 1..51 do
         Tightbeam.Wakes.schedule(ctx.db, %{
           session_key: "k1",
-          origin: "user:flynn",
+          origin: "user:carla",
           prompt: if(i == 51, do: oversized_payload, else: "source #{i}"),
           due_at: 0,
           class: if(i == 51, do: "algedonic", else: "fyi")
@@ -1443,7 +1443,7 @@ defmodule Tightbeam.GatewayTest do
       Tightbeam.Firehose.Hub.register(Tightbeam.Firehose.Hub, self(), %{
         mode: :subscribed,
         db: ctx.db,
-        user_id: "flynn",
+        user_id: "carla",
         is_admin: false
       })
 
@@ -1459,7 +1459,7 @@ defmodule Tightbeam.GatewayTest do
       Tightbeam.Assets.put(
         ctx.db,
         ctx.catalog_base,
-        "flynn",
+        "carla",
         "image/png",
         "diagram.png",
         <<137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3>>
@@ -1469,7 +1469,7 @@ defmodule Tightbeam.GatewayTest do
 
     call = %{
       session_key: "k1",
-      origin: "user:flynn",
+      origin: "user:carla",
       params: %{
         content: "queued human message",
         device_id: "post-device",
@@ -2704,12 +2704,12 @@ defmodule Tightbeam.GatewayTest do
 
   test "retire refuses built-in mains — the fallback target is permanent", ctx do
     Org.create(ctx.db, %{
-      session_key: Org.personal_session_key("flynn"),
-      display_name: "Flynn built-in main",
+      session_key: Org.personal_session_key("carla"),
+      display_name: "Carla built-in main",
       kind: "main",
       is_built_in: true,
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "claude",
@@ -2728,21 +2728,21 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{code: "denied", message: message} =
              handlers["retire"].(%{
-               origin: "user:flynn",
-               principal: {:user, "flynn"},
-               session_key: Org.personal_session_key("flynn"),
+               origin: "user:carla",
+               principal: {:user, "carla"},
+               session_key: Org.personal_session_key("carla"),
                params: %{}
              })
 
     assert message =~ "permanent"
-    assert Org.get(ctx.db, Org.personal_session_key("flynn")).state == "active"
+    assert Org.get(ctx.db, Org.personal_session_key("carla")).state == "active"
   end
 
   test "admin operator handler lists durable harness launches", ctx do
     adapter = start_supervised!({AdapterStub, self()})
     coordinator = start_supervised!({CoordinatorStub, {adapter, self()}})
     handlers = Gateway.handlers(%{db: ctx.db, adapter_coordinator: coordinator})
-    call = %{origin: "user:flynn", session_key: nil, params: %{}}
+    call = %{origin: "user:carla", session_key: nil, params: %{}}
 
     assert %{harness_processes: [%{launch_id: "launch-1", state: "kill_failed"}]} =
              handlers["harness-processes"].(call)
@@ -2760,20 +2760,20 @@ defmodule Tightbeam.GatewayTest do
     {:ok, _ref, nil} =
       ConnRegistry.register(Tightbeam.ConnRegistry, %{
         pid: self(),
-        user_id: "flynn",
+        user_id: "carla",
         device_id: "cascade-device",
         is_admin: false,
         subscriptions: MapSet.new(["chat"])
       })
 
-    root = create_session(ctx.db, "cascade-root", "flynn")
-    child = create_session(ctx.db, "cascade-child", "flynn", root.session_key)
-    grandchild = create_session(ctx.db, "cascade-grandchild", "flynn", child.session_key)
+    root = create_session(ctx.db, "cascade-root", "carla")
+    child = create_session(ctx.db, "cascade-child", "carla", root.session_key)
+    grandchild = create_session(ctx.db, "cascade-grandchild", "carla", child.session_key)
 
     {:ok, _} =
       DB.query(
         ctx.db,
-        "INSERT INTO assignments (id, subject, holderKey, openedByUser, openedAt) VALUES ('asg_retire', 'work', ?1, 'flynn', 1)",
+        "INSERT INTO assignments (id, subject, holderKey, openedByUser, openedAt) VALUES ('asg_retire', 'work', ?1, 'carla', 1)",
         [root.session_key]
       )
 
@@ -2788,8 +2788,8 @@ defmodule Tightbeam.GatewayTest do
 
     result =
       handlers["retire"].(%{
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         session_key: root.session_key,
         params: %{}
       })
@@ -2824,7 +2824,7 @@ defmodule Tightbeam.GatewayTest do
   test "retiring the last live session closes its harness session and shared adapter", ctx do
     ensure_global_registry()
     Org.retire(ctx.db, "k1", "test:gateway", 1_000)
-    session = create_session(ctx.db, "reap-last", "flynn")
+    session = create_session(ctx.db, "reap-last", "carla")
     session = Org.set_identity(ctx.db, session.session_key, nil, "reap-last-identity")
     Org.append_pointer(ctx.db, session.session_key, "harness-last", "created")
 
@@ -2844,8 +2844,8 @@ defmodule Tightbeam.GatewayTest do
         wake_tick_ms: 1_000,
         adapter_coordinator: coordinator
       })["retire"].(%{
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         session_key: session.session_key,
         params: %{}
       })
@@ -2865,7 +2865,7 @@ defmodule Tightbeam.GatewayTest do
 
     on_exit(fn -> File.rm_rf!(base_dir) end)
 
-    session = create_session(ctx.db, "artifact:writer", "flynn")
+    session = create_session(ctx.db, "artifact:writer", "carla")
     local_host = Placement.local_host_name()
 
     {:ok, _} =
@@ -2895,7 +2895,7 @@ defmodule Tightbeam.GatewayTest do
         """
         INSERT INTO work_items
           (id, title, ownerUserId, createdByUser, createdAt)
-        VALUES ('wi_banana', 'Banana', 'flynn', 'flynn', 1)
+        VALUES ('wi_banana', 'Banana', 'carla', 'carla', 1)
         """
       )
 
@@ -2958,8 +2958,8 @@ defmodule Tightbeam.GatewayTest do
         wake_tick_ms: 1_000,
         workspace_cleanup_runner: &Tightbeam.WorkspaceCleanup.system_runner/3
       }).(%{
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         session_key: session.session_key,
         params: %{}
       })
@@ -3038,8 +3038,8 @@ defmodule Tightbeam.GatewayTest do
         wake_tick_ms: 1_000,
         workspace_cleanup_runner: fake_ssh
       }).(%{
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         session_key: fixture.session.session_key,
         params: %{}
       })
@@ -3092,8 +3092,8 @@ defmodule Tightbeam.GatewayTest do
           {"connection refused", 255}
         end
       }).(%{
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         session_key: fixture.session.session_key,
         params: %{}
       })
@@ -3145,8 +3145,8 @@ defmodule Tightbeam.GatewayTest do
     retirement =
       Task.async(fn ->
         handler.(%{
-          origin: "user:flynn",
-          principal: {:user, "flynn"},
+          origin: "user:carla",
+          principal: {:user, "carla"},
           session_key: fixture.session.session_key,
           params: %{}
         })
@@ -3193,8 +3193,8 @@ defmodule Tightbeam.GatewayTest do
           Tightbeam.WorkspaceCleanup.system_runner(["sh", "-c", script], script, input)
         end
       }).(%{
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         session_key: fixture.session.session_key,
         params: %{}
       })
@@ -3264,8 +3264,8 @@ defmodule Tightbeam.GatewayTest do
       })
 
     call = %{
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: fixture.session.session_key,
       params: %{idempotency_key: "retry-cleanup-session"}
     }
@@ -3340,8 +3340,8 @@ defmodule Tightbeam.GatewayTest do
           Tightbeam.WorkspaceCleanup.system_runner(["sh", "-c", script], script, input)
         end
       }).(%{
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         session_key: fixture.session.session_key,
         params: %{}
       })
@@ -3378,8 +3378,8 @@ defmodule Tightbeam.GatewayTest do
           Tightbeam.WorkspaceCleanup.system_runner(["sh", "-c", script], script, input)
         end
       }).(%{
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         session_key: fixture.session.session_key,
         params: %{}
       })
@@ -3397,9 +3397,9 @@ defmodule Tightbeam.GatewayTest do
 
   test "retiring with a live adapter sibling leaves the adapter up and records residency", ctx do
     ensure_global_registry()
-    retired = create_session(ctx.db, "reap-sibling-retired", "flynn")
+    retired = create_session(ctx.db, "reap-sibling-retired", "carla")
     retired = Org.set_identity(ctx.db, retired.session_key, nil, "reap-sibling-identity")
-    sibling = create_session(ctx.db, "reap-sibling-live", "flynn")
+    sibling = create_session(ctx.db, "reap-sibling-live", "carla")
     _sibling = Org.set_identity(ctx.db, sibling.session_key, nil, "reap-sibling-identity")
     Org.append_pointer(ctx.db, retired.session_key, "harness-retired", "created")
 
@@ -3418,8 +3418,8 @@ defmodule Tightbeam.GatewayTest do
         wake_tick_ms: 1_000,
         adapter_coordinator: coordinator
       })["retire"].(%{
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         session_key: retired.session_key,
         params: %{}
       })
@@ -3439,7 +3439,7 @@ defmodule Tightbeam.GatewayTest do
   test "a harness session close error cannot fail the committed retire", ctx do
     ensure_global_registry()
     Org.retire(ctx.db, "k1", "test:gateway", 1_000)
-    session = create_session(ctx.db, "reap-close-error", "flynn")
+    session = create_session(ctx.db, "reap-close-error", "carla")
     session = Org.set_identity(ctx.db, session.session_key, nil, "reap-error-identity")
     Org.append_pointer(ctx.db, session.session_key, "harness-close-error", "created")
 
@@ -3458,8 +3458,8 @@ defmodule Tightbeam.GatewayTest do
         wake_tick_ms: 1_000,
         adapter_coordinator: coordinator
       })["retire"].(%{
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         session_key: session.session_key,
         params: %{}
       })
@@ -3471,9 +3471,9 @@ defmodule Tightbeam.GatewayTest do
   end
 
   test "critical lease renewal is hard-capped and defers the entire cascade idempotently", ctx do
-    ensure_main_session(ctx.db, "flynn")
-    root = create_session(ctx.db, "leased-root", "flynn")
-    child = create_session(ctx.db, "leased-child", "flynn", root.session_key)
+    ensure_main_session(ctx.db, "carla")
+    root = create_session(ctx.db, "leased-root", "carla")
+    child = create_session(ctx.db, "leased-child", "carla", root.session_key)
 
     handlers =
       Gateway.handlers(%{
@@ -3498,8 +3498,8 @@ defmodule Tightbeam.GatewayTest do
     assert renewed.expires_at == first.hard_deadline
 
     call = %{
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: root.session_key,
       params: %{}
     }
@@ -3681,7 +3681,7 @@ defmodule Tightbeam.GatewayTest do
                  """
                  INSERT INTO assignments
                    (id,subject,holderKey,openedByUser,openedAt,state,holderHarness,holderProvider)
-                 VALUES ('asg_runner_repair','continue work','k1','flynn',1,'open',?1,?2)
+                 VALUES ('asg_runner_repair','continue work','k1','carla',1,'open',?1,?2)
                  """,
                  [session.harness, session.provider]
                )
@@ -3723,8 +3723,8 @@ defmodule Tightbeam.GatewayTest do
     handler = Gateway.handlers(gateway_config(ctx.catalog_base, ctx.db, 0))["repair-assignment"]
 
     call = %{
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       lane_manager: lane,
       params: %{
         assignment_id: "asg_runner_repair",
@@ -3769,7 +3769,7 @@ defmodule Tightbeam.GatewayTest do
                  """
                  INSERT INTO assignments
                    (id,subject,holderKey,openedByUser,openedAt,state,holderHarness,holderProvider)
-                 VALUES ('asg_other_repair','continue work','k1','flynn',1,'open',?1,?2)
+                 VALUES ('asg_other_repair','continue work','k1','carla',1,'open',?1,?2)
                  """,
                  [session.harness, session.provider]
                )
@@ -3813,8 +3813,8 @@ defmodule Tightbeam.GatewayTest do
     handler = Gateway.handlers(gateway_config(ctx.catalog_base, ctx.db, 0))["repair-assignment"]
 
     call = %{
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       lane_manager: lane,
       params: %{
         assignment_id: "asg_other_repair",
@@ -3886,7 +3886,7 @@ defmodule Tightbeam.GatewayTest do
                  """
                  INSERT INTO assignments
                    (id,subject,holderKey,openedByUser,openedAt,state,holderHarness,holderProvider)
-                 VALUES ('asg_never_launched','start the work','k1','flynn',2,'open',?1,?2)
+                 VALUES ('asg_never_launched','start the work','k1','carla',2,'open',?1,?2)
                  """,
                  [session.harness, session.provider]
                )
@@ -3898,8 +3898,8 @@ defmodule Tightbeam.GatewayTest do
     handler = Gateway.handlers(gateway_config(ctx.catalog_base, ctx.db, 0))["repair-assignment"]
 
     call = %{
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       conn_registry: ctx.registry,
       lane_manager: lane,
       params: %{
@@ -3993,8 +3993,8 @@ defmodule Tightbeam.GatewayTest do
       |> Map.fetch!("repair-assignment")
 
     call = %{
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       params: %{
         assignment_id: repair.assignment_id,
         action: "restart",
@@ -4060,8 +4060,8 @@ defmodule Tightbeam.GatewayTest do
            end)
 
     call = %{
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       lane_manager: ctx.lane,
       params: %{
         assignment_id: repair.assignment_id,
@@ -4147,8 +4147,8 @@ defmodule Tightbeam.GatewayTest do
       |> Map.fetch!("repair-assignment")
 
     call = %{
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       lane_manager: ctx.lane,
       params: %{
         assignment_id: repair.assignment_id,
@@ -4190,7 +4190,7 @@ defmodule Tightbeam.GatewayTest do
                  """
                  INSERT INTO assignments
                    (id,subject,holderKey,openedByUser,openedAt,state,holderHarness,holderProvider)
-                 VALUES (?1,'continue held work','k1','flynn',?2,'open',?3,?4)
+                 VALUES (?1,'continue held work','k1','carla',?2,'open',?3,?4)
                  """,
                  [id, opened_at, session.harness, session.provider]
                )
@@ -4254,8 +4254,8 @@ defmodule Tightbeam.GatewayTest do
 
   defp held_repair_call(ctx, assignment_id, action) do
     %{
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       lane_manager: ctx.lane,
       params: %{
         assignment_id: assignment_id,
@@ -4294,7 +4294,7 @@ defmodule Tightbeam.GatewayTest do
                """
                INSERT INTO assignments
                  (id,subject,holderKey,openedByUser,openedAt,state,holderHarness,holderProvider)
-               VALUES ('asg_held_behind','later work','k1','flynn',70,'open','claude','anthropic')
+               VALUES ('asg_held_behind','later work','k1','carla',70,'open','claude','anthropic')
                """
              )
 
@@ -4361,7 +4361,7 @@ defmodule Tightbeam.GatewayTest do
                """
                INSERT INTO assignments
                  (id,subject,holderKey,openedByUser,openedAt,state,holderHarness,holderProvider)
-               VALUES (?1,'queued only','k1','flynn',?2,'open',?3,?4)
+               VALUES (?1,'queued only','k1','carla',?2,'open',?3,?4)
                """,
                [assignment_id, observed_at, session.harness, session.provider]
              )
@@ -4511,8 +4511,8 @@ defmodule Tightbeam.GatewayTest do
 
     read = fn id ->
       handler.(%{
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         params: %{assignment_id: id}
       })
     end
@@ -4585,7 +4585,7 @@ defmodule Tightbeam.GatewayTest do
                """
                INSERT INTO assignments
                  (id,subject,holderKey,openedByUser,openedAt,state,holderHarness,holderProvider)
-               VALUES ('asg_running_followup','executing','k1','flynn',10,'open',?1,?2)
+               VALUES ('asg_running_followup','executing','k1','carla',10,'open',?1,?2)
                """,
                [session.harness, session.provider]
              )
@@ -4620,8 +4620,8 @@ defmodule Tightbeam.GatewayTest do
 
     read =
       handler.(%{
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         params: %{assignment_id: "asg_running_followup"}
       })
 
@@ -4679,7 +4679,7 @@ defmodule Tightbeam.GatewayTest do
                """
                INSERT INTO assignments
                  (id,subject,holderKey,openedByUser,openedAt,state,holderHarness,holderProvider)
-               VALUES (?1,'continue held work','k1','flynn',?2,'open',?3,?4)
+               VALUES (?1,'continue held work','k1','carla',?2,'open',?3,?4)
                """,
                [assignment_id, observed_at, session.harness, session.provider]
              )
@@ -4805,7 +4805,7 @@ defmodule Tightbeam.GatewayTest do
       Tightbeam.Firehose.Hub.register(Tightbeam.Firehose.Hub, self(), %{
         mode: :subscribed,
         db: ctx.db,
-        user_id: "flynn",
+        user_id: "carla",
         is_admin: false
       })
 
@@ -4817,7 +4817,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{ok: true, model: "claude-opus-5-5", projection_committed: true} =
              Gateway.handlers(config)["tune"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k1",
                params: %{setting: "set_model", model: "claude-opus-5-5"}
              })
@@ -4847,7 +4847,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{ok: true, model: "claude-opus-5-5", projection_committed: true} =
              Gateway.handlers(config)["tune"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k1",
                params: %{setting: "set_model", model: "claude-opus-5-5"}
              })
@@ -4866,7 +4866,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{ok: true, effort: "high", projection_committed: true} =
              Gateway.handlers(config)["tune"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k1",
                params: %{setting: "set_model", model: "claude-opus-5-5", effort: "high"}
              })
@@ -4892,7 +4892,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{message: message} =
              Gateway.handlers(config)["spawn"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{
                  display_name: "Credential check",
@@ -4932,7 +4932,7 @@ defmodule Tightbeam.GatewayTest do
 
     inspect =
       Gateway.handlers(gateway_config(base_dir, ctx.db, 0))["inspect"].(%{
-        origin: "user:flynn",
+        origin: "user:carla",
         session_key: nil,
         params: %{}
       })
@@ -4940,7 +4940,7 @@ defmodule Tightbeam.GatewayTest do
     assert [%{created_at: created_at}] = inspect.sessions
     assert created_at == session.created_at
     assert [%{topology_parent: topology_parent, spawned_by: spawned_by}] = inspect.sessions
-    assert topology_parent == Org.personal_session_key("flynn")
+    assert topology_parent == Org.personal_session_key("carla")
     assert spawned_by == session.spawned_by
     assert Payloads.stream_session(session)["topologyParent"] == topology_parent
 
@@ -4969,7 +4969,7 @@ defmodule Tightbeam.GatewayTest do
                """
                INSERT INTO assignments
                  (id,subject,holderKey,openedByUser,openedAt,state,holderHarness,holderProvider)
-               VALUES (?1,'continue held work','k1','flynn',70,'open',?2,?3)
+               VALUES (?1,'continue held work','k1','carla',70,'open',?2,?3)
                """,
                [assignment_id, session.harness, session.provider]
              )
@@ -5444,8 +5444,8 @@ defmodule Tightbeam.GatewayTest do
 
     readable =
       inspect.(%{
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         session_key: nil,
         params: %{batch_id: batch_id}
       })
@@ -5464,8 +5464,8 @@ defmodule Tightbeam.GatewayTest do
 
     denied =
       inspect.(%{
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         session_key: nil,
         params: %{batch_id: batch_id}
       })
@@ -5482,7 +5482,7 @@ defmodule Tightbeam.GatewayTest do
     File.write!(Path.join(dir, "helper.toml"), "name = \"helper\"\nephemeral = true\n")
     Archetypes.load!(base_dir)
     ensure_global_registry()
-    Roles.create!(ctx.db, "caller", "flynn", "k1")
+    Roles.create!(ctx.db, "caller", "carla", "k1")
     spawn = Gateway.handlers(gateway_config(base_dir, ctx.db, 0))["spawn"]
     params = %{display_name: "Inspect", archetype: "helper", idempotency_key: "ephemeral-spawn"}
     call = %{origin: "agent:caller", session_key: nil, params: params}
@@ -5505,7 +5505,7 @@ defmodule Tightbeam.GatewayTest do
     assert %{code: "ephemeral_requires_caller"} =
              spawn.(%{
                call
-               | origin: "user:flynn",
+               | origin: "user:carla",
                  params: %{params | idempotency_key: "no-caller"}
              })
 
@@ -5528,7 +5528,7 @@ defmodule Tightbeam.GatewayTest do
     spawn = Gateway.handlers(gateway_config(base_dir, ctx.db, 0))["spawn"]
 
     spawn_call = %{
-      origin: "user:flynn",
+      origin: "user:carla",
       session_key: nil,
       params: %{
         display_name: "Builder",
@@ -5539,7 +5539,7 @@ defmodule Tightbeam.GatewayTest do
 
     created = spawn.(spawn_call)
 
-    assert %{name: "builder", bound_session_key: key, owner_user_id: "flynn"} =
+    assert %{name: "builder", bound_session_key: key, owner_user_id: "carla"} =
              Roles.get(ctx.db, "builder")
 
     assert key == created.session_key
@@ -5594,7 +5594,7 @@ defmodule Tightbeam.GatewayTest do
     {:ok, [[roles_before]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM roles")
     {:ok, [[wakes_before]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM wakes")
 
-    Roles.create!(ctx.db, "taken", "flynn", nil)
+    Roles.create!(ctx.db, "taken", "carla", nil)
 
     assert %{code: "name_taken", message: retired_message} =
              spawn_with_name.(
@@ -5663,7 +5663,7 @@ defmodule Tightbeam.GatewayTest do
 
         assert %{code: "harness_fenced", message: message} =
                  spawn.(%{
-                   origin: "user:flynn",
+                   origin: "user:carla",
                    session_key: nil,
                    params:
                      Map.merge(
@@ -5680,7 +5680,7 @@ defmodule Tightbeam.GatewayTest do
         assert message =~ "testhost"
         assert message =~ "fenced"
         assert spawn_creation_counts(ctx.db) == before
-        assert Idempotency.get(ctx.db, "flynn", "spawn", key) == nil
+        assert Idempotency.get(ctx.db, "carla", "spawn", key) == nil
         assert Roles.get(ctx.db, key) == nil
       end
     end
@@ -5728,7 +5728,7 @@ defmodule Tightbeam.GatewayTest do
     for selection <- [%{}, %{host: "testhost-d"}] do
       assert %{code: "harness_fenced", message: message} =
                spawn.(%{
-                 origin: "user:flynn",
+                 origin: "user:carla",
                  session_key: nil,
                  params:
                    Map.merge(
@@ -5744,7 +5744,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{session_key: key} =
              spawn.(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{
                  display_name: "Explicit alternative",
@@ -5798,7 +5798,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{code: "config_denied", detail: %{code: "unknown_harness"}} =
              spawn.(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{
                  display_name: "Disabled first preference",
@@ -5808,7 +5808,7 @@ defmodule Tightbeam.GatewayTest do
              })
 
     assert spawn_creation_counts(ctx.db) == counts
-    assert Idempotency.get(ctx.db, "flynn", "spawn", "disabled-first-preference") == nil
+    assert Idempotency.get(ctx.db, "carla", "spawn", "disabled-first-preference") == nil
   end
 
   test "spawn uses an enabled first preference despite a disabled cached default", ctx do
@@ -5853,7 +5853,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{session_key: key} =
              spawn.(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{
                  display_name: "Enabled first preference",
@@ -5919,7 +5919,7 @@ defmodule Tightbeam.GatewayTest do
       # An explicit harness turns the preference ring off.
       assert %{session_key: explicit} =
                spawn.(%{
-                 origin: "user:flynn",
+                 origin: "user:carla",
                  session_key: nil,
                  params: %{
                    display_name: "Explicit harness #{routes?}",
@@ -5934,7 +5934,7 @@ defmodule Tightbeam.GatewayTest do
       # Without a harness or model the first preference beats the defaults.
       assert %{session_key: preferred} =
                spawn.(%{
-                 origin: "user:flynn",
+                 origin: "user:carla",
                  session_key: nil,
                  params: %{
                    display_name: "Preferred harness #{routes?}",
@@ -5978,7 +5978,7 @@ defmodule Tightbeam.GatewayTest do
     spawn = Gateway.handlers(gateway_config(base_dir, ctx.db, 0))["spawn"]
 
     call = %{
-      origin: "user:flynn",
+      origin: "user:carla",
       session_key: nil,
       params: %{display_name: "Unfenced spawn", idempotency_key: "unfenced-spawn"}
     }
@@ -6020,7 +6020,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{setting: "default-archetype", value: "agentic-engineering.pdo"} =
              handlers["config"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                params: %{
                  action: "set",
                  setting: "default-archetype",
@@ -6030,7 +6030,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{session_key: default_pdo_key} =
              spawn.(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{
                  display_name: "Fresh default PDO",
@@ -6050,7 +6050,7 @@ defmodule Tightbeam.GatewayTest do
         ] do
       assert %{session_key: key} =
                spawn.(%{
-                 origin: "user:flynn",
+                 origin: "user:carla",
                  session_key: nil,
                  params: %{
                    display_name: "Fresh #{archetype}",
@@ -6066,7 +6066,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{session_key: coder_key} =
              spawn.(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{
                  display_name: "Fresh coder",
@@ -6091,8 +6091,8 @@ defmodule Tightbeam.GatewayTest do
       Org.create(ctx.db, %{
         session_key: "agent:existing-#{index}",
         display_name: "Existing #{index}",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "claude",
@@ -6110,7 +6110,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{session_key: session_key} =
              spawn.(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{
                  display_name: "Fifty-first worker",
@@ -6134,7 +6134,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{code: "cap_exceeded", message: message} =
              spawn.(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{
                  display_name: "Over cap",
@@ -6142,8 +6142,8 @@ defmodule Tightbeam.GatewayTest do
                }
              })
 
-    assert message =~ "live-session cap (1) reached for flynn"
-    assert Idempotency.get(ctx.db, "flynn", "spawn", "spawn-capped") == nil
+    assert message =~ "live-session cap (1) reached for carla"
+    assert Idempotency.get(ctx.db, "carla", "spawn", "spawn-capped") == nil
   end
 
   test "concurrent spawns cannot exceed an explicit positive session cap", ctx do
@@ -6174,7 +6174,7 @@ defmodule Tightbeam.GatewayTest do
       for index <- 1..2 do
         Task.async(fn ->
           spawn.(%{
-            origin: "user:flynn",
+            origin: "user:carla",
             session_key: nil,
             params: %{
               display_name: "Concurrent worker #{index}",
@@ -6200,12 +6200,12 @@ defmodule Tightbeam.GatewayTest do
 
     assert Idempotency.get(
              ctx.db,
-             "flynn",
+             "carla",
              "spawn",
              "spawn-cap-race-#{rejected_index}"
            ) == nil
 
-    assert length(Org.list_for_user(ctx.db, "flynn", false)) == 2
+    assert length(Org.list_for_user(ctx.db, "carla", false)) == 2
   end
 
   test "spawn serves a populated stale catalog while preserving its health", ctx do
@@ -6229,7 +6229,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{session_key: session_key} =
              spawn.(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{
                  display_name: "Stale catalog builder",
@@ -6266,7 +6266,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{session_key: spawned_key} =
              handlers["spawn"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{
                  display_name: "Fixture default",
@@ -6282,7 +6282,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{ok: true, harness: "fixture", model: "fixture-model", effort: nil} =
              handlers["tune"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k1",
                params: %{
                  setting: "set_harness",
@@ -6333,7 +6333,7 @@ defmodule Tightbeam.GatewayTest do
       params = if harness, do: Map.put(params, :harness, harness), else: params
 
       assert %{code: "unknown_harness", message: message} =
-               spawn.(%{origin: "user:flynn", session_key: nil, params: params})
+               spawn.(%{origin: "user:carla", session_key: nil, params: params})
 
       assert message == "unknown harness: #{expected}"
     end
@@ -6341,7 +6341,7 @@ defmodule Tightbeam.GatewayTest do
     for harness <- ["cursor", "unregistered-harness"] do
       assert %{code: "unknown_harness"} =
                handlers["tune"].(%{
-                 origin: "user:flynn",
+                 origin: "user:carla",
                  session_key: "k1",
                  params: %{setting: "set_harness", harness: harness}
                })
@@ -6349,7 +6349,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert spawn_creation_counts(ctx.db) == counts
     assert Roles.get(ctx.db, "unavailable-harness") == nil
-    assert Idempotency.get(ctx.db, "flynn", "spawn", "unavailable-harness") == nil
+    assert Idempotency.get(ctx.db, "carla", "spawn", "unavailable-harness") == nil
     assert Org.get(ctx.db, "k1") == before
   end
 
@@ -6376,8 +6376,8 @@ defmodule Tightbeam.GatewayTest do
 
     item =
       handlers["work-item-create"].(%{
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         params: %{title: "Ownerless spawn staffing"}
       })
 
@@ -6386,8 +6386,8 @@ defmodule Tightbeam.GatewayTest do
         "decide for yourself whether that is acceptable"
 
     spawn_call = %{
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: nil,
       params: %{
         display_name: "Ownerless staffing",
@@ -6408,7 +6408,7 @@ defmodule Tightbeam.GatewayTest do
              |> Map.fetch!("fyi")
 
     inspected =
-      handlers["inspect"].(%{origin: "user:flynn", principal: {:user, "flynn"}, params: %{}})
+      handlers["inspect"].(%{origin: "user:carla", principal: {:user, "carla"}, params: %{}})
 
     assert %{fyi: [^line]} = Enum.find(inspected.sessions, &(&1.session_key == spawned_key))
 
@@ -6416,7 +6416,7 @@ defmodule Tightbeam.GatewayTest do
     assert %{session_key: plain_key} =
              plain =
              handlers["spawn"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{display_name: "Plain spawn", idempotency_key: "spawn-staffing-plain"}
              })
@@ -6444,8 +6444,8 @@ defmodule Tightbeam.GatewayTest do
     Org.create(ctx.db, %{
       session_key: "swapme",
       display_name: "Swap me",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "agentic-engineering.coder",
       host: "testhost",
       harness: "claude",
@@ -6462,7 +6462,7 @@ defmodule Tightbeam.GatewayTest do
       Projection.append(ctx.db, %{
         session_key: "swapme",
         role: "user",
-        sender: "user:flynn",
+        sender: "user:carla",
         content: body
       })
     end
@@ -6471,7 +6471,7 @@ defmodule Tightbeam.GatewayTest do
       Tightbeam.Firehose.Hub.register(Tightbeam.Firehose.Hub, self(), %{
         mode: :subscribed,
         db: ctx.db,
-        user_id: "flynn",
+        user_id: "carla",
         is_admin: false
       })
 
@@ -6483,7 +6483,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{ok: true} =
              handlers["tune"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "swapme",
                params: %{setting: "set_harness", harness: "codex", model: "gpt-5.6-sol"}
              })
@@ -6822,8 +6822,8 @@ defmodule Tightbeam.GatewayTest do
     Org.create(ctx.db, %{
       session_key: "atomic",
       display_name: "Atomic",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "claude",
@@ -6837,7 +6837,7 @@ defmodule Tightbeam.GatewayTest do
       Projection.append(ctx.db, %{
         session_key: "atomic",
         role: "user",
-        sender: "user:flynn",
+        sender: "user:carla",
         content: body
       })
     end
@@ -6850,7 +6850,7 @@ defmodule Tightbeam.GatewayTest do
     # assignment's two checks.
     result =
       handlers["tune"].(%{
-        origin: "user:flynn",
+        origin: "user:carla",
         session_key: "atomic",
         on_swap_interlock: fn _txn -> raise "crash between the barrier and its marker" end,
         params: %{setting: "set_harness", harness: "fixture", model: "fixture-model"}
@@ -6885,7 +6885,7 @@ defmodule Tightbeam.GatewayTest do
       spawn.(%{
         verb: "spawn",
         origin: "remedy:hire-reviewer",
-        principal: {:remedy, %{statute: "hire-reviewer", action: "spawn", owner: "flynn"}},
+        principal: {:remedy, %{statute: "hire-reviewer", action: "spawn", owner: "carla"}},
         session_key: nil,
         params: %{
           display_name: "Remedy Reviewer",
@@ -6895,13 +6895,13 @@ defmodule Tightbeam.GatewayTest do
       })
 
     assert is_binary(created.session_key)
-    assert Org.get(ctx.db, created.session_key).owner_user_id == "flynn"
+    assert Org.get(ctx.db, created.session_key).owner_user_id == "carla"
 
     assert %{code: "unknown_caller"} =
              spawn.(%{
                verb: "spawn",
                origin: "remedy:wrong-action",
-               principal: {:remedy, %{statute: "wrong-action", action: "wake", owner: "flynn"}},
+               principal: {:remedy, %{statute: "wrong-action", action: "wake", owner: "carla"}},
                session_key: nil,
                params: %{
                  display_name: "Rejected",
@@ -6923,7 +6923,7 @@ defmodule Tightbeam.GatewayTest do
     handlers = Gateway.handlers(gateway_config(base_dir, ctx.db, 0))
     config = handlers["config"]
 
-    run = fn params -> config.(%{origin: "user:flynn", params: params}) end
+    run = fn params -> config.(%{origin: "user:carla", params: params}) end
 
     assert %{value: "off", source: "default"} =
              run.(%{action: "get", setting: "holder-prod-mode"})
@@ -6987,13 +6987,13 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{setting: "default-archetype", value: "default"} =
              config.(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                params: %{action: "get", setting: "default-archetype"}
              })
 
     fallback =
       spawn.(%{
-        origin: "user:flynn",
+        origin: "user:carla",
         session_key: nil,
         params: %{display_name: "Fallback", idempotency_key: "spawn-fallback"}
       })
@@ -7010,7 +7010,7 @@ defmodule Tightbeam.GatewayTest do
              running_status: replayed_status
            } =
              spawn.(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{display_name: "Fallback", idempotency_key: "spawn-fallback"}
              })
@@ -7021,7 +7021,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{code: "unknown_archetype", message: "unknown archetype: missing"} =
              config.(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                params: %{action: "set", setting: "default-archetype", value: "missing"}
              })
 
@@ -7029,7 +7029,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{setting: "default-archetype", value: "coder"} =
              config.(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                params: %{action: "set", setting: "default-archetype", value: "coder"}
              })
 
@@ -7037,7 +7037,7 @@ defmodule Tightbeam.GatewayTest do
 
     configured =
       spawn.(%{
-        origin: "user:flynn",
+        origin: "user:carla",
         session_key: nil,
         params: %{display_name: "Configured", idempotency_key: "spawn-configured"}
       })
@@ -7046,7 +7046,7 @@ defmodule Tightbeam.GatewayTest do
 
     explicit =
       spawn.(%{
-        origin: "user:flynn",
+        origin: "user:carla",
         session_key: nil,
         params: %{
           display_name: "Explicit",
@@ -7067,13 +7067,13 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{setting: "default-priority", value: 4} =
              config.(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                params: %{action: "get", setting: "default-priority"}
              })
 
     assert %{code: "invalid_priority"} =
              config.(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                params: %{action: "set", setting: "default-priority", value: 9}
              })
 
@@ -7085,7 +7085,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{setting: "default-priority", value: 6, changed: true} =
              config.(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                params: %{action: "set", setting: "default-priority", value: 6}
              })
 
@@ -7100,7 +7100,7 @@ defmodule Tightbeam.GatewayTest do
 
     result =
       spawn.(%{
-        origin: "user:flynn",
+        origin: "user:carla",
         session_key: nil,
         params: %{
           display_name: "Unready",
@@ -7113,7 +7113,7 @@ defmodule Tightbeam.GatewayTest do
     assert message =~ "Tightbeam has no credential for anthropic on testhost"
     assert {:ok, [[^before_count]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM sessions")
     assert Roles.get(ctx.db, "unready") == nil
-    assert Idempotency.get(ctx.db, "flynn", "spawn", "spawn-unready") == nil
+    assert Idempotency.get(ctx.db, "carla", "spawn", "spawn-unready") == nil
   end
 
   test "Pi spawn validates the selected catalog provider independently", ctx do
@@ -7139,7 +7139,7 @@ defmodule Tightbeam.GatewayTest do
              message: message
            } =
              Gateway.handlers(config)["spawn"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{
                  display_name: "Spark selected provider",
@@ -7201,7 +7201,7 @@ defmodule Tightbeam.GatewayTest do
 
       assert %{session_key: key} =
                spawn.(%{
-                 origin: "user:flynn",
+                 origin: "user:carla",
                  session_key: nil,
                  params: %{display_name: "Named route #{name}", idempotency_key: "named-#{name}"}
                })
@@ -7253,7 +7253,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{session_key: key} =
              Gateway.handlers(config)["spawn"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{display_name: "Legacy named route", idempotency_key: "legacy-named"}
              })
@@ -7283,7 +7283,7 @@ defmodule Tightbeam.GatewayTest do
 
       assert %{detail: %{code: "invalid_provider"}} =
                handlers["spawn"].(%{
-                 origin: "user:flynn",
+                 origin: "user:carla",
                  session_key: nil,
                  params: %{
                    harness: "fixture",
@@ -7295,7 +7295,7 @@ defmodule Tightbeam.GatewayTest do
 
       assert %{code: "invalid_provider"} =
                handlers["tune"].(%{
-                 origin: "user:flynn",
+                 origin: "user:carla",
                  session_key: "k1",
                  params: %{setting: "set_harness", harness: "fixture", model: "fixture-model"}
                })
@@ -7304,14 +7304,14 @@ defmodule Tightbeam.GatewayTest do
 
       assert %{code: "invalid_provider"} =
                handlers["tune"].(%{
-                 origin: "user:flynn",
+                 origin: "user:carla",
                  session_key: "k1",
                  params: %{setting: "set_model", model: "claude-other"}
                })
     end
 
     assert spawn_creation_counts(ctx.db) == counts
-    assert Idempotency.get(ctx.db, "flynn", "spawn", "invalid-provider-pair") == nil
+    assert Idempotency.get(ctx.db, "carla", "spawn", "invalid-provider-pair") == nil
     assert Org.get(ctx.db, "k1") == before
     assert Tightbeam.RuntimeChanges.pending(ctx.db, "k1") == []
   end
@@ -7329,7 +7329,7 @@ defmodule Tightbeam.GatewayTest do
                  harness: "codex",
                  provider: provider,
                  model: %{family: "gpt-5.6-sol", effort: "medium"},
-                 origin: "user:flynn"
+                 origin: "user:carla"
                })
 
       assert :ok = Gateway.apply_pending_runtime_changes(config, ctx.db, "k1")
@@ -7364,7 +7364,7 @@ defmodule Tightbeam.GatewayTest do
              detail: %{code: "needs_onboarding", diagnostic: diagnostic}
            } =
              Gateway.handlers(config)["spawn"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{
                  display_name: "Spark unsupported plan",
@@ -7411,7 +7411,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{session_key: session_key} =
              Gateway.handlers(config)["spawn"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{
                  display_name: "Placed later",
@@ -7444,7 +7444,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{session_key: session_key} =
              Gateway.handlers(config)["spawn"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{
                  display_name: "Catalog placed later",
@@ -7489,7 +7489,7 @@ defmodule Tightbeam.GatewayTest do
     spawn = Gateway.handlers(config)["spawn"]
 
     call = %{
-      origin: "user:flynn",
+      origin: "user:carla",
       session_key: nil,
       params: %{
         display_name: "Terminal redirect",
@@ -7542,7 +7542,7 @@ defmodule Tightbeam.GatewayTest do
              message: message
            } =
              Gateway.handlers(config)["spawn"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{
                  display_name: "Terminal explicit refusal",
@@ -7590,7 +7590,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{session_key: spawned} =
              Gateway.handlers(config)["spawn"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{
                  display_name: "Catalog nowhere",
@@ -7631,7 +7631,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{session_key: session_key} =
              Gateway.handlers(config)["spawn"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{
                  display_name: "Spinup placed later",
@@ -7673,7 +7673,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{session_key: session_key} =
              Gateway.handlers(config)["spawn"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{
                  display_name: "First ready once",
@@ -7717,7 +7717,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{session_key: session_key} =
              Gateway.handlers(config)["spawn"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{
                  display_name: "One route answer",
@@ -7738,7 +7738,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{code: "placement_denied", detail: %{code: "host_unready"}, message: message} =
              Gateway.handlers(config)["spawn"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{
                  display_name: "Missing host",
@@ -7771,7 +7771,7 @@ defmodule Tightbeam.GatewayTest do
              message: message
            } =
              Gateway.handlers(config)["spawn"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{
                  display_name: "Nowhere",
@@ -7815,7 +7815,7 @@ defmodule Tightbeam.GatewayTest do
              message: ^expected_message
            } =
              Gateway.handlers(config)["spawn"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{
                  display_name: "No credential owner",
@@ -7840,7 +7840,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{code: "placement_denied", message: message} =
              Gateway.handlers(config)["spawn"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{
                  display_name: "Slow credential host",
@@ -7906,7 +7906,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{host: %{"host" => ^machine}} =
              handlers["register-host"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{
                  name: machine,
@@ -7929,7 +7929,7 @@ defmodule Tightbeam.GatewayTest do
       reregister =
         Task.async(fn ->
           handlers["register-host"].(%{
-            origin: "user:flynn",
+            origin: "user:carla",
             session_key: nil,
             params: %{
               name: machine,
@@ -7963,7 +7963,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{host: %{"host" => ^machine}} =
              replacement_handlers["register-host"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{
                  name: machine,
@@ -7987,7 +7987,7 @@ defmodule Tightbeam.GatewayTest do
              message: message
            } =
              handlers["spawn"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{
                  display_name: "Fresh remote",
@@ -8010,7 +8010,7 @@ defmodule Tightbeam.GatewayTest do
 
     set =
       handlers["host-env-set"].(%{
-        origin: "user:flynn",
+        origin: "user:carla",
         params: %{
           host: host,
           harness: "claude",
@@ -8029,13 +8029,13 @@ defmodule Tightbeam.GatewayTest do
     assert set.host_environment["rowVersion"] == 1
     assert [stored] = Placement.env_overlays(ctx.db)
     assert stored.value == "example"
-    assert stored.set_by == "user:flynn"
+    assert stored.set_by == "user:carla"
     assert is_integer(stored.set_at)
     assert set.effect == "takes effect on next claude adapter start on #{host}"
 
     assert %{overlays: [listed]} =
              handlers["host-env-list"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                params: %{host: host, harness: "claude"}
              })
 
@@ -8052,12 +8052,12 @@ defmodule Tightbeam.GatewayTest do
              removed: true
            } =
              handlers["host-env-unset"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                params: %{host: host, harness: "claude", name: "EXAMPLE_OVERLAY_VAR"}
              })
 
     assert %{overlays: [%{"value" => nil, "valuePresent" => false, "rowVersion" => 2}]} =
-             handlers["host-env-list"].(%{origin: "user:flynn", params: %{}})
+             handlers["host-env-list"].(%{origin: "user:carla", params: %{}})
   end
 
   test "host-env-set names every reserved and malformed boundary refusal", ctx do
@@ -8082,7 +8082,7 @@ defmodule Tightbeam.GatewayTest do
     for name <- reserved_names do
       assert %{code: "reserved_env_name", message: message} =
                set.(%{
-                 origin: "user:flynn",
+                 origin: "user:carla",
                  params: %{
                    host: host,
                    harness: "claude",
@@ -8097,7 +8097,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{code: "reserved_env_name", message: github_message} =
              set.(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                params: %{
                  host: host,
                  harness: "claude",
@@ -8110,7 +8110,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{code: "invalid_env_name", message: invalid_message} =
              set.(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                params: %{
                  host: host,
                  harness: "claude",
@@ -8123,7 +8123,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{code: "unknown_host", message: host_message} =
              set.(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                params: %{
                  host: "missing-host",
                  harness: "claude",
@@ -8137,7 +8137,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{code: "unknown_harness", message: harness_message} =
              set.(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                params: %{
                  host: host,
                  harness: "unknown-harness",
@@ -8170,7 +8170,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{host_environment: %{"valuePresent" => true, "value" => nil}} =
              handlers["host-env-set"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                params: %{
                  host: host,
                  harness: "claude",
@@ -8208,11 +8208,11 @@ defmodule Tightbeam.GatewayTest do
              ]
            } =
              handlers["host-env-list"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                params: %{host: host, harness: "claude"}
              })
 
-    assert [%{name: "EXAMPLE_OVERLAY_VAR", value: "example", set_by: "user:flynn"}] =
+    assert [%{name: "EXAMPLE_OVERLAY_VAR", value: "example", set_by: "user:carla"}] =
              Placement.env_overlays(ctx.db)
   end
 
@@ -8229,13 +8229,13 @@ defmodule Tightbeam.GatewayTest do
     assert %{
              host: ^host,
              dirs: ["/tools/one", "/tools/two"],
-             set_by: "user:flynn",
+             set_by: "user:carla",
              set_at: set_at,
              effect:
                "this host's adapter PATH is now fully constructed: /local/bin:/tools/one:/tools/two:/usr/local/bin:/usr/bin:/bin"
            } =
              set.(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                params: %{host: host, dirs: ["/tools/one", "/tools/two"]}
              })
 
@@ -8243,8 +8243,8 @@ defmodule Tightbeam.GatewayTest do
 
     assert {:ok,
             [
-              [^host, 0, "/tools/one", "user:flynn", ^set_at],
-              [^host, 1, "/tools/two", "user:flynn", ^set_at]
+              [^host, 0, "/tools/one", "user:carla", ^set_at],
+              [^host, 1, "/tools/two", "user:carla", ^set_at]
             ]} =
              DB.query(
                ctx.db,
@@ -8253,7 +8253,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{code: "unknown_host", message: message} =
              set.(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                params: %{host: "missing-host", dirs: ["/tools"]}
              })
 
@@ -8263,7 +8263,7 @@ defmodule Tightbeam.GatewayTest do
              host: ^host,
              dirs: [],
              effect: "this host's adapter PATH now keeps the inherited value unchanged"
-           } = set.(%{origin: "user:flynn", params: %{host: host, dirs: []}})
+           } = set.(%{origin: "user:carla", params: %{host: host, dirs: []}})
 
     assert {:ok, []} = DB.query(ctx.db, "SELECT host FROM host_toolchain_dirs")
   end
@@ -8293,7 +8293,7 @@ defmodule Tightbeam.GatewayTest do
   test "update-clients refuses non-admin callers and enumerates satellites for admins", ctx do
     register_hosts(ctx.db, %{
       "alpha" => %{
-        ssh: "flynn@alpha.local",
+        ssh: "carla@alpha.local",
         base_dir: "/srv/alpha",
         cli_bin: "/srv/alpha/bin"
       },
@@ -8331,12 +8331,12 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{
              hosts: [
-               %{name: "alpha", ssh: "flynn@alpha.local", cli_bin: "/srv/alpha/bin"},
+               %{name: "alpha", ssh: "carla@alpha.local", cli_bin: "/srv/alpha/bin"},
                %{name: "beta", ssh: "beta.local", cli_bin: nil}
              ]
            } =
              handler.(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{}
              })
@@ -8347,7 +8347,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{user: %{"userId" => "second-admin", "isAdmin" => true}} =
              handler.(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{user_id: "second-admin", is_admin: true}
              })
@@ -8371,7 +8371,7 @@ defmodule Tightbeam.GatewayTest do
 
   test "duplicate add-user returns a typed conflict", ctx do
     handler = Gateway.handlers(gateway_config(ctx.catalog_base, ctx.db, 0))["add-user"]
-    call = %{origin: "user:flynn", session_key: nil, params: %{user_id: "guest"}}
+    call = %{origin: "user:carla", session_key: nil, params: %{user_id: "guest"}}
 
     assert %{user: %{"userId" => "guest"}} = handler.(call)
     assert %{code: "user_exists", message: "user already exists: guest"} = handler.(call)
@@ -8387,14 +8387,14 @@ defmodule Tightbeam.GatewayTest do
         session_key: "k1",
         role: "user",
         content: "do the thing",
-        sender: "user:flynn"
+        sender: "user:carla"
       })
 
     {:ok, seq} =
       Ledger.enqueue(ctx.db, %{
         session_key: "k1",
         message_id: message.id,
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "do the thing"
       })
 
@@ -8410,7 +8410,7 @@ defmodule Tightbeam.GatewayTest do
       Tightbeam.Firehose.Hub.register(Tightbeam.Firehose.Hub, self(), %{
         mode: :subscribed,
         db: ctx.db,
-        user_id: "flynn",
+        user_id: "carla",
         is_admin: false
       })
 
@@ -8489,11 +8489,11 @@ defmodule Tightbeam.GatewayTest do
     # entry for the local name anyway.
     assert %{host: %{"host" => ^local}} =
              handlers["register-host"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{
                  name: local,
-                 ssh: "clu@#{local}",
+                 ssh: "dev@#{local}",
                  base_dir: "/remote/definitely-elsewhere"
                }
              })
@@ -8548,7 +8548,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{host: %{"host" => ^machine}} =
              handlers["register-host"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{name: machine, ssh: machine, base_dir: "/remote/tb"}
              })
@@ -8593,7 +8593,7 @@ defmodule Tightbeam.GatewayTest do
     # advertised url cannot be reached by its own adapters either.
     assert %{code: "advertised_url_missing", message: message} =
              handlers["register-host"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{name: machine, ssh: machine, base_dir: "/remote/tb"}
              })
@@ -8617,7 +8617,7 @@ defmodule Tightbeam.GatewayTest do
                  "failed to start credential server for host #{machine}: :deliberate_start_failure",
                  fn ->
                    handler.(%{
-                     origin: "user:flynn",
+                     origin: "user:carla",
                      session_key: nil,
                      params: %{name: machine, ssh: machine, base_dir: "/remote/failed"}
                    })
@@ -8652,7 +8652,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{session_key: session_key} =
              spawn.(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{
                  display_name: "Remote",
@@ -8693,7 +8693,7 @@ defmodule Tightbeam.GatewayTest do
 
     place = fn host, model, key ->
       spawn.(%{
-        origin: "user:flynn",
+        origin: "user:carla",
         session_key: nil,
         params: %{display_name: "S #{key}", host: host, model: model, idempotency_key: key}
       })
@@ -8714,7 +8714,7 @@ defmodule Tightbeam.GatewayTest do
 
     retune = fn model ->
       tune.(%{
-        origin: "user:flynn",
+        origin: "user:carla",
         session_key: "k1",
         params: %{setting: "set_model", model: model}
       })
@@ -8737,7 +8737,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{code: "host_unready", message: message} =
              Gateway.handlers(config)["tune"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k1",
                params: %{
                  setting: "set_harness",
@@ -8789,7 +8789,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{session_key: session_key} =
              spawn.(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{
                  display_name: "SatOnly",
@@ -8805,7 +8805,7 @@ defmodule Tightbeam.GatewayTest do
     # demanding a grant for a machine that already has one.
     assert %{message: message} =
              spawn.(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{
                  display_name: "OnGateway",
@@ -8847,7 +8847,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{kungfu: "demo", paths: paths} =
              scaffold.(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                params: %{name: "demo", purpose: "Help a team do demo work."}
              })
 
@@ -8933,7 +8933,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert {"2\n", 0} = System.cmd("git", ["rev-list", "--count", "HEAD"], cd: identity_dir)
 
-    assert {"kungfu-scaffold: demo|user:flynn|user-flynn@tightbeam.local\n", 0} =
+    assert {"kungfu-scaffold: demo|user:carla|user-carla@tightbeam.local\n", 0} =
              System.cmd("git", ["log", "-1", "--format=%s|%an|%ae"], cd: identity_dir)
 
     before = Map.new(expected_relatives, &{&1, File.read!(Path.join(identity_dir, &1))})
@@ -8942,7 +8942,7 @@ defmodule Tightbeam.GatewayTest do
                  "kungfu scaffold target already exists: identity/archetypes/demo-role.toml",
                  fn ->
                    scaffold.(%{
-                     origin: "user:flynn",
+                     origin: "user:carla",
                      params: %{name: "demo", purpose: "Help a team do demo work."}
                    })
                  end
@@ -8979,7 +8979,7 @@ defmodule Tightbeam.GatewayTest do
     for {overrides, index} <- Enum.with_index(invalid) do
       result =
         spawn.(%{
-          origin: "user:flynn",
+          origin: "user:carla",
           session_key: nil,
           params: %{
             display_name: "Invalid",
@@ -9003,7 +9003,7 @@ defmodule Tightbeam.GatewayTest do
 
     result =
       Gateway.handlers(gateway_config(base_dir, ctx.db, 0))["spawn"].(%{
-        origin: "user:flynn",
+        origin: "user:carla",
         session_key: nil,
         params: %{
           display_name: "Invalid both",
@@ -9029,7 +9029,7 @@ defmodule Tightbeam.GatewayTest do
 
     created =
       spawn.(%{
-        origin: "user:flynn",
+        origin: "user:carla",
         session_key: nil,
         params: %{
           display_name: "No effective override",
@@ -9075,7 +9075,7 @@ defmodule Tightbeam.GatewayTest do
       Tightbeam.Firehose.Hub.register(Tightbeam.Firehose.Hub, self(), %{
         mode: :subscribed,
         db: ctx.db,
-        user_id: "flynn",
+        user_id: "carla",
         is_admin: false
       })
 
@@ -9091,7 +9091,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{ok: true} =
              Gateway.handlers(config)["tune"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k1",
                params: %{setting: "set_model", model: "claude-sonnet-4-6"}
              })
@@ -9146,7 +9146,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{ok: true, diagnostic: diagnostic} =
              Gateway.handlers(config)["tune"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k1",
                params: %{setting: "set_model", model: "claude-sonnet-4-6"}
              })
@@ -9165,14 +9165,14 @@ defmodule Tightbeam.GatewayTest do
 
   test "runtime tune hides unknown, foreign, retired, and process targets behind one refusal",
        ctx do
-    retired = create_session(ctx.db, "retired-tune", "flynn")
-    Org.retire(ctx.db, retired.session_key, "user:flynn", 1_000)
+    retired = create_session(ctx.db, "retired-tune", "carla")
+    Org.retire(ctx.db, retired.session_key, "user:carla", 1_000)
     tune = Gateway.handlers(gateway_config(ctx.catalog_base, ctx.db, 0))["tune"]
 
     calls = [
       %{origin: "user:other-owner", session_key: "missing-tune"},
       %{origin: "user:other-owner", session_key: "k1"},
-      %{origin: "user:flynn", session_key: retired.session_key},
+      %{origin: "user:carla", session_key: retired.session_key},
       %{origin: "process:automation", session_key: "k1"}
     ]
 
@@ -9197,7 +9197,7 @@ defmodule Tightbeam.GatewayTest do
                  Ledger.enqueue(ctx.db, %{
                    session_key: "k1",
                    message_id: "queued-before-tune",
-                   origin: "user:flynn",
+                   origin: "user:carla",
                    prompt: "queued"
                  })
       end)
@@ -9212,7 +9212,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{ok: false, code: "turn_in_progress"} =
              Gateway.handlers(config)["tune"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k1",
                params: %{setting: "set_model", model: "claude-sonnet-4-6"}
              })
@@ -9229,7 +9229,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{ok: false, code: "same_harness"} =
              Gateway.handlers(gateway_config(ctx.catalog_base, ctx.db, 0))["tune"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k1",
                params: %{setting: "set_harness", harness: "claude", model: "fable"}
              })
@@ -9263,7 +9263,7 @@ defmodule Tightbeam.GatewayTest do
              engine_context: "preserved"
            } =
              Gateway.handlers(config)["tune"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k1",
                params: %{setting: "set_fast_mode", fastMode: "on"}
              })
@@ -9319,7 +9319,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{ok: false, code: "model_apply_failed", message: message, offeredOptions: options} =
              Gateway.handlers(config)["tune"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k1",
                params: %{setting: "set_model", model: "claude-sonnet-4-6"}
              })
@@ -9357,7 +9357,7 @@ defmodule Tightbeam.GatewayTest do
              requested: %{model: "claude-sonnet-4-6"}
            } =
              Gateway.handlers(config)["tune"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k1",
                params: %{setting: "set_model", model: "claude-sonnet-4-6"}
              })
@@ -9480,7 +9480,7 @@ defmodule Tightbeam.GatewayTest do
 
   defp tune_claude_fixture(config, params \\ %{setting: "set_model", model: "claude-sonnet-4-6"}) do
     Gateway.handlers(config)["tune"].(%{
-      origin: "user:flynn",
+      origin: "user:carla",
       session_key: "k1",
       params: params
     })
@@ -9502,7 +9502,7 @@ defmodule Tightbeam.GatewayTest do
              projection_committed: true
            } =
              Gateway.handlers(config)["tune"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k1",
                params: %{setting: "set_model", model: "claude-opus-5-5"}
              })
@@ -9934,8 +9934,8 @@ defmodule Tightbeam.GatewayTest do
       Org.create(ctx.db, %{
         session_key: "k-kind",
         display_name: "Kind",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "kindhost",
         harness: "claude",
@@ -10160,8 +10160,8 @@ defmodule Tightbeam.GatewayTest do
     Org.create(ctx.db, %{
       session_key: "k-mixed-pi",
       display_name: "Mixed Pi catalog",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "pi",
@@ -10208,7 +10208,7 @@ defmodule Tightbeam.GatewayTest do
 
     spawn_with = fn params, key ->
       Gateway.handlers(config)["spawn"].(%{
-        origin: "user:flynn",
+        origin: "user:carla",
         session_key: nil,
         params: Map.merge(%{display_name: "Partial #{key}", idempotency_key: key}, params)
       })
@@ -10256,7 +10256,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{session_key: key} =
              Gateway.handlers(config)["spawn"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{
                  display_name: "Omitted",
@@ -10275,7 +10275,7 @@ defmodule Tightbeam.GatewayTest do
     # nil-dropping `put_named/3` silently made impossible.
     assert %{session_key: explicit} =
              Gateway.handlers(config)["spawn"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{
                  display_name: "Explicit",
@@ -10317,7 +10317,7 @@ defmodule Tightbeam.GatewayTest do
 
       assert %{session_key: spawned} =
                Gateway.handlers(config)["spawn"].(%{
-                 origin: "user:flynn",
+                 origin: "user:carla",
                  session_key: nil,
                  params: %{
                    display_name: "Nil Family #{inspect(empty)}",
@@ -10352,7 +10352,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{session_key: named} =
              Gateway.handlers(config)["spawn"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{display_name: "Named", idempotency_key: "k-blame", effort: "bogus"}
              })
@@ -10363,7 +10363,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{session_key: unlisted} =
              Gateway.handlers(dead)["spawn"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: nil,
                params: %{display_name: "Unlisted", idempotency_key: "k-blame-2"}
              })
@@ -10397,7 +10397,7 @@ defmodule Tightbeam.GatewayTest do
 
     inspected =
       Gateway.handlers(gateway_config(base_dir, ctx.db, 0))["inspect"].(%{
-        origin: "user:flynn",
+        origin: "user:carla",
         session_key: nil,
         params: %{}
       })
@@ -10501,8 +10501,8 @@ defmodule Tightbeam.GatewayTest do
     Org.create(ctx.db, %{
       session_key: "k-wire",
       display_name: "Wire",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "claude",
@@ -10546,7 +10546,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{ok: true} =
              Gateway.handlers(config)["tune"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k-wire",
                params: %{setting: "set_model", model: "claude-fable-5", context: "1m"}
              })
@@ -10568,8 +10568,8 @@ defmodule Tightbeam.GatewayTest do
     Org.create(ctx.db, %{
       session_key: "k-wide",
       display_name: "Wide",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "claude",
@@ -10588,7 +10588,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{ok: true} =
              Gateway.handlers(config)["tune"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k-wide",
                params: %{setting: "set_model", model: default_row.ref}
              })
@@ -10611,8 +10611,8 @@ defmodule Tightbeam.GatewayTest do
     Org.create(ctx.db, %{
       session_key: "k-echo",
       display_name: "Echo",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "claude",
@@ -10632,7 +10632,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{ok: true} =
              Gateway.handlers(config)["tune"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k-echo",
                params: %{setting: "set_model", model: issued}
              })
@@ -10653,8 +10653,8 @@ defmodule Tightbeam.GatewayTest do
     Org.create(ctx.db, %{
       session_key: "k-reasoning",
       display_name: "Reasoning",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "codex",
@@ -10760,7 +10760,7 @@ defmodule Tightbeam.GatewayTest do
              Ledger.enqueue(ctx.db, %{
                session_key: "k1",
                message_id: "status-model-refusal",
-               origin: "user:flynn",
+               origin: "user:carla",
                prompt: "use future-model"
              })
 
@@ -10780,8 +10780,8 @@ defmodule Tightbeam.GatewayTest do
     Org.create(ctx.db, %{
       session_key: "k-untiered",
       display_name: "Untiered",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "claude",
@@ -10826,7 +10826,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{ok: false, code: "model_unknown"} =
              tune.(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k1",
                params: %{setting: "set_reasoning", reasoningLevel: "high"}
              })
@@ -10835,7 +10835,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{ok: true} =
              tune.(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k1",
                params: %{setting: "set_model", model: "claude-sonnet-4-6"}
              })
@@ -10851,8 +10851,8 @@ defmodule Tightbeam.GatewayTest do
     Org.create(ctx.db, %{
       session_key: "k-round-trip",
       display_name: "Codex",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "codex",
@@ -10870,7 +10870,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{ok: true} =
              Gateway.handlers(config)["tune"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k-round-trip",
                params: %{setting: "set_model", model: terra_ref}
              })
@@ -10895,8 +10895,8 @@ defmodule Tightbeam.GatewayTest do
     Org.create(ctx.db, %{
       session_key: "k-provider-offered",
       display_name: "Codex",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "codex",
@@ -10932,7 +10932,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{ok: true} =
              Gateway.handlers(config)["tune"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k-provider-offered",
                params: %{setting: "set_model", model: offered.ref}
              })
@@ -10950,8 +10950,8 @@ defmodule Tightbeam.GatewayTest do
     Org.create(ctx.db, %{
       session_key: "k-codex",
       display_name: "Codex",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "codex",
@@ -10965,7 +10965,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{ok: true} =
              Gateway.handlers(config)["tune"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k-codex",
                params: %{setting: "set_model", model: "gpt-5.6-sol"}
              })
@@ -10982,8 +10982,8 @@ defmodule Tightbeam.GatewayTest do
     Org.create(ctx.db, %{
       session_key: "k-codex-fallback",
       display_name: "Codex",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "codex",
@@ -10997,7 +10997,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{ok: true} =
              Gateway.handlers(config)["tune"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k-codex-fallback",
                params: %{setting: "set_model", model: "gpt-5.6-terra"}
              })
@@ -11014,8 +11014,8 @@ defmodule Tightbeam.GatewayTest do
     Org.create(ctx.db, %{
       session_key: "k-codex-medium",
       display_name: "Codex",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "codex",
@@ -11029,7 +11029,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{ok: true} =
              Gateway.handlers(config)["tune"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k-codex-medium",
                params: %{setting: "set_model", model: "gpt-5.6-sol"}
              })
@@ -11046,8 +11046,8 @@ defmodule Tightbeam.GatewayTest do
     Org.create(ctx.db, %{
       session_key: "k-codex-untiered",
       display_name: "Codex",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "codex",
@@ -11061,7 +11061,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{ok: true} =
              Gateway.handlers(config)["tune"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k-codex-untiered",
                params: %{setting: "set_model", model: "gpt-5.6-classic"}
              })
@@ -11080,8 +11080,8 @@ defmodule Tightbeam.GatewayTest do
     Org.create(ctx.db, %{
       session_key: "k-codex-full-ref",
       display_name: "Codex",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "codex",
@@ -11095,7 +11095,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{ok: true} =
              Gateway.handlers(config)["tune"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k-codex-full-ref",
                params: %{setting: "set_model", model: "gpt-5.6-sol", effort: "low"}
              })
@@ -11111,8 +11111,8 @@ defmodule Tightbeam.GatewayTest do
     Org.create(ctx.db, %{
       session_key: "k-codex-reasoning",
       display_name: "Codex",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "codex",
@@ -11126,7 +11126,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{ok: true} =
              Gateway.handlers(config)["tune"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k-codex-reasoning",
                params: %{setting: "set_reasoning", reasoningLevel: "xhigh"}
              })
@@ -11144,7 +11144,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{ok: true} =
              Gateway.handlers(config)["tune"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k1",
                params: %{setting: "set_reasoning", reasoningLevel: "nonexistent"}
              })
@@ -11173,7 +11173,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{ok: false, code: "invalid_provider"} =
              Gateway.handlers(config)["tune"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k1",
                params: %{setting: "set_reasoning", reasoningLevel: "medium"}
              })
@@ -11210,7 +11210,7 @@ defmodule Tightbeam.GatewayTest do
     start_supervised!({CoordinatorStub, {adapter, self()}})
 
     assert :appended =
-             Gateway.deliver_prompt("k1", "user:flynn", "cancel me",
+             Gateway.deliver_prompt("k1", "user:carla", "cancel me",
                db: ctx.db,
                conn_registry: ctx.registry,
                lane_manager: ctx.lane
@@ -11235,7 +11235,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{ok: true} =
              Gateway.handlers(config)["cancel"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k1",
                params: %{}
              })
@@ -11253,7 +11253,7 @@ defmodule Tightbeam.GatewayTest do
         ctx.db,
         """
         INSERT INTO assignments(id,subject,holderKey,openedByUser,openedAt)
-        VALUES('asg_gateway_stop','gateway stop','k1','flynn',1)
+        VALUES('asg_gateway_stop','gateway stop','k1','carla',1)
         """
       )
 
@@ -11261,7 +11261,7 @@ defmodule Tightbeam.GatewayTest do
       Ledger.enqueue(ctx.db, %{
         session_key: "k1",
         message_id: "m_gateway_stop_current",
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "current",
         assignment_id: "asg_gateway_stop"
       })
@@ -11270,7 +11270,7 @@ defmodule Tightbeam.GatewayTest do
       Ledger.enqueue(ctx.db, %{
         session_key: "k1",
         message_id: "m_gateway_stop_replacement",
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "replacement",
         assignment_id: "asg_gateway_stop"
       })
@@ -11303,8 +11303,8 @@ defmodule Tightbeam.GatewayTest do
 
     result =
       handler.(%{
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         session_key: nil,
         params: %{
           assignment_id: "asg_gateway_stop",
@@ -11344,7 +11344,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert JSON.decode!(detail) == %{
              "assignmentId" => "asg_gateway_stop",
-             "actor" => "user:flynn",
+             "actor" => "user:carla",
              "reason" => "replacement is waiting"
            }
   end
@@ -11362,7 +11362,7 @@ defmodule Tightbeam.GatewayTest do
     start_supervised!({CoordinatorStub, dead_adapter})
 
     assert :appended =
-             Gateway.deliver_prompt("k1", "user:flynn", "cancel dead adapter",
+             Gateway.deliver_prompt("k1", "user:carla", "cancel dead adapter",
                db: ctx.db,
                conn_registry: ctx.registry,
                lane_manager: ctx.lane
@@ -11387,7 +11387,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{ok: true} =
              Gateway.handlers(config)["cancel"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k1",
                params: %{}
              })
@@ -11409,7 +11409,7 @@ defmodule Tightbeam.GatewayTest do
     start_supervised!({CoordinatorStub, adapter})
 
     assert :appended =
-             Gateway.deliver_prompt("k1", "user:flynn", "cancel slow adapter",
+             Gateway.deliver_prompt("k1", "user:carla", "cancel slow adapter",
                db: ctx.db,
                conn_registry: ctx.registry,
                lane_manager: ctx.lane
@@ -11435,7 +11435,7 @@ defmodule Tightbeam.GatewayTest do
     cancel =
       Task.async(fn ->
         Gateway.handlers(config)["cancel"].(%{
-          origin: "user:flynn",
+          origin: "user:carla",
           session_key: "k1",
           params: %{}
         })
@@ -11465,19 +11465,19 @@ defmodule Tightbeam.GatewayTest do
     other_second = create_session(ctx.db, "agent:other-second", "other")
     handlers = Gateway.handlers(gateway_config("/tmp", ctx.db, 0))
 
-    assert %{role: %{owner_user_id: "flynn"}} =
+    assert %{role: %{owner_user_id: "carla"}} =
              handlers["role-create"].(%{
-               origin: "user:flynn",
-               params: %{name: "flynn-office"}
+               origin: "user:carla",
+               params: %{name: "carla-office"}
              })
 
     Roles.create!(ctx.db, "other-office", "other", other.session_key)
 
     process = %{origin: "process:cron", principal: {:process, "cron"}}
 
-    assert %{role: %{owner_user_id: "flynn"}} =
+    assert %{role: %{owner_user_id: "carla"}} =
              handlers["role-create"].(
-               Map.put(process, :params, %{name: "process-office", owner_user_id: "flynn"})
+               Map.put(process, :params, %{name: "process-office", owner_user_id: "carla"})
              )
 
     assert %{role: %{bound_session_key: "k1"}} =
@@ -11491,7 +11491,7 @@ defmodule Tightbeam.GatewayTest do
     assert %{role: %{bound_session_key: "agent:other"}} =
              handlers["role-bind"].(%{
                origin: "user:other",
-               params: %{name: "flynn-office", session_key: other.session_key}
+               params: %{name: "carla-office", session_key: other.session_key}
              })
 
     assert %{role: %{owner_user_id: "other", bound_session_key: "k1"}} =
@@ -11522,19 +11522,19 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{role: %{bound_session_key: "k1"}} =
              handlers["role-bind"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                params: %{name: "other-office", session_key: "k1"}
              })
 
     assert %{removed: "other-office"} =
-             handlers["role-rm"].(%{origin: "user:flynn", params: %{name: "other-office"}})
+             handlers["role-rm"].(%{origin: "user:carla", params: %{name: "other-office"}})
 
     assert %{roles: roles} = handlers["role-list"].(%{origin: "process:cron", params: %{}})
 
     assert Enum.any?(
              roles,
-             &(&1.name == "flynn-office" and
-                 &1.fallback_target == Org.personal_session_key("flynn"))
+             &(&1.name == "carla-office" and
+                 &1.fallback_target == Org.personal_session_key("carla"))
            )
   end
 
@@ -11757,7 +11757,7 @@ defmodule Tightbeam.GatewayTest do
 
     result =
       tune.(%{
-        origin: "user:flynn",
+        origin: "user:carla",
         session_key: "k1",
         params: %{setting: "set_host", host: "worker"}
       })
@@ -11779,7 +11779,7 @@ defmodule Tightbeam.GatewayTest do
     tune = Gateway.handlers(gateway_config(base_dir, ctx.db, 0) |> Map.put(:sh, sh))["tune"]
 
     assert tune.(%{
-             origin: "user:flynn",
+             origin: "user:carla",
              session_key: "k1",
              params: %{setting: "set_host", host: "worker"}
            }) == %{ok: true, host: "worker"}
@@ -11818,7 +11818,7 @@ defmodule Tightbeam.GatewayTest do
 
       assert %{code: "antigravity_interactive_disabled"} =
                tune.(%{
-                 origin: "user:flynn",
+                 origin: "user:carla",
                  session_key: "k1",
                  params: %{setting: "set_host", host: "worker"}
                })
@@ -11909,7 +11909,7 @@ defmodule Tightbeam.GatewayTest do
              message: "Antigravity could not rebind the moved workspace identity."
            } =
              tune.(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k1",
                params: %{setting: "set_host", host: "worker"}
              })
@@ -11958,7 +11958,7 @@ defmodule Tightbeam.GatewayTest do
     onboard = Gateway.handlers(config)["onboard"]
 
     call = %{
-      origin: "user:flynn",
+      origin: "user:carla",
       params: %{provider: "antigravity", machine: "worker", phase: "begin", kind: "subscription"}
     }
 
@@ -12011,7 +12011,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{code: "unverified_antigravity_runtime"} =
              tune.(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k1",
                params: %{setting: "set_host", host: "worker"}
              })
@@ -12040,7 +12040,7 @@ defmodule Tightbeam.GatewayTest do
     session = %{harness: "antigravity", host: "worker"}
 
     direct = %{
-      origin: "user:flynn",
+      origin: "user:carla",
       trigger_source: "human",
       direct_device_post: true,
       wake_id: nil,
@@ -12115,7 +12115,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{code: "host_unready", message: message} =
              tune.(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k1",
                params: %{setting: "set_host", host: "worker"}
              })
@@ -12166,7 +12166,7 @@ defmodule Tightbeam.GatewayTest do
 
       assert %{code: "invalid_provider"} =
                tune.(%{
-                 origin: "user:flynn",
+                 origin: "user:carla",
                  session_key: "k1",
                  params: %{setting: "set_host", host: "worker"}
                })
@@ -12208,7 +12208,7 @@ defmodule Tightbeam.GatewayTest do
     tune = Gateway.handlers(gateway_config(base_dir, ctx.db, 0) |> Map.put(:sh, sh))["tune"]
 
     move = %{
-      origin: "user:flynn",
+      origin: "user:carla",
       session_key: "k1",
       params: %{setting: "set_host", host: "worker"}
     }
@@ -12238,7 +12238,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{code: "host_unready", message: message} =
              tune.(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k1",
                params: %{
                  setting: "set_harness",
@@ -12494,8 +12494,8 @@ defmodule Tightbeam.GatewayTest do
              lifecycle_event_id: event_id
            } =
              Gateway.handlers(config)["tune"].(%{
-               origin: "user:flynn",
-               principal: {:user, "flynn"},
+               origin: "user:carla",
+               principal: {:user, "carla"},
                session_key: "k1",
                params: %{
                  setting: "set_harness",
@@ -12511,7 +12511,7 @@ defmodule Tightbeam.GatewayTest do
     assert Enum.any?(EventLog.lifecycle_events(ctx.db), fn event ->
              event.kind == "runtime_cleanup_unverified" and
                event.subject == "source-runtime" and
-               JSON.decode!(event.detail)["principal"] == inspect({:user, "flynn"})
+               JSON.decode!(event.detail)["principal"] == inspect({:user, "carla"})
            end)
   end
 
@@ -12541,7 +12541,7 @@ defmodule Tightbeam.GatewayTest do
              Ledger.enqueue(ctx.db, %{
                session_key: "k1",
                message_id: "set-harness-running",
-               origin: "user:flynn",
+               origin: "user:carla",
                prompt: "hold the harness boundary"
              })
 
@@ -12564,7 +12564,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{ok: true, accepted: true, applies: "after_turn", change_id: change_id} =
              Gateway.handlers(config)["tune"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k1",
                params: %{
                  setting: "set_harness",
@@ -12595,7 +12595,7 @@ defmodule Tightbeam.GatewayTest do
       Ledger.enqueue(ctx.db, %{
         session_key: "k1",
         message_id: "orphaned-running-turn",
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "still executing after lane restart"
       })
 
@@ -12603,7 +12603,7 @@ defmodule Tightbeam.GatewayTest do
       Ledger.enqueue(ctx.db, %{
         session_key: "k1",
         message_id: "orphaned-running-turn-followup",
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "keep this queued"
       })
 
@@ -12617,7 +12617,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{ok: true, accepted: true, applies: "after_turn", change_id: change_id} =
              Gateway.handlers(config)["tune"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k1",
                params: %{setting: "set_harness", harness: "codex", model: "gpt-5.6-sol"}
              })
@@ -12816,7 +12816,7 @@ defmodule Tightbeam.GatewayTest do
       Projection.append(ctx.db, %{
         session_key: "k1",
         role: "user",
-        sender: "user:flynn",
+        sender: "user:carla",
         content: "prior durable user context"
       })
 
@@ -12834,7 +12834,7 @@ defmodule Tightbeam.GatewayTest do
       DB.execute(ctx.db, """
       INSERT INTO assignments
         (id,subject,holderKey,openedByUser,openedAt,state)
-      VALUES ('asg_handoff','handoff','k1','flynn',1,'open')
+      VALUES ('asg_handoff','handoff','k1','carla',1,'open')
       """)
 
     :ok =
@@ -12847,7 +12847,7 @@ defmodule Tightbeam.GatewayTest do
       enqueue_gateway_prompt!(
         ctx.db,
         "k1",
-        "user:flynn",
+        "user:carla",
         "other suppression reason durable context"
       )
 
@@ -12899,7 +12899,7 @@ defmodule Tightbeam.GatewayTest do
       enqueue_gateway_prompt!(
         ctx.db,
         "k1",
-        "user:flynn",
+        "user:carla",
         "unattributed canceled durable context"
       )
 
@@ -12936,7 +12936,7 @@ defmodule Tightbeam.GatewayTest do
     assert notice_message.seq != notice_seq
 
     {first_seq, first_message} =
-      enqueue_gateway_prompt!(ctx.db, "k1", "user:flynn", "first queued request")
+      enqueue_gateway_prompt!(ctx.db, "k1", "user:carla", "first queued request")
 
     {second_seq, second_message} =
       enqueue_gateway_prompt!(ctx.db, "k1", "agent:reviewer", "second queued request")
@@ -12946,7 +12946,7 @@ defmodule Tightbeam.GatewayTest do
     task =
       Task.async(fn ->
         tune.(%{
-          origin: "user:flynn",
+          origin: "user:carla",
           session_key: "k1",
           params: %{setting: "set_harness", harness: "codex", model: "gpt-5.6-sol"}
         })
@@ -12954,7 +12954,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert_receive {:candidate_handoff_ready, guidance}, 60_000
     assert guidance =~ "Cross-harness handoff from durable session records"
-    assert guidance =~ ~s("sender":"user:flynn")
+    assert guidance =~ ~s("sender":"user:carla")
     assert guidance =~ ~s("sender":"agent:reviewer")
     refute guidance =~ "pending plain notice"
     refute guidance =~ "exact sender replacement source to omit"
@@ -12975,7 +12975,7 @@ defmodule Tightbeam.GatewayTest do
     refute guidance =~ "late queued request"
 
     {late_seq, late_message} =
-      enqueue_gateway_prompt!(ctx.db, "k1", "user:flynn", "late queued request")
+      enqueue_gateway_prompt!(ctx.db, "k1", "user:carla", "late queued request")
 
     send(candidate, :allow_candidate)
 
@@ -13031,17 +13031,17 @@ defmodule Tightbeam.GatewayTest do
     Org.append_pointer(ctx.db, "k1", "source-session", "created")
 
     {first_seq, first_message} =
-      enqueue_gateway_prompt!(ctx.db, "k1", "user:flynn", "first remains queued")
+      enqueue_gateway_prompt!(ctx.db, "k1", "user:carla", "first remains queued")
 
     {second_seq, second_message} =
-      enqueue_gateway_prompt!(ctx.db, "k1", "user:flynn", "second remains queued")
+      enqueue_gateway_prompt!(ctx.db, "k1", "user:carla", "second remains queued")
 
     before = Org.get(ctx.db, "k1")
     before_pointer = Org.current_pointer(ctx.db, "k1")
 
     assert %{ok: false, code: "model_apply_failed", message: message} =
              Gateway.handlers(config)["tune"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k1",
                params: %{setting: "set_harness", harness: "codex", model: "gpt-5.6-sol"}
              })
@@ -13108,7 +13108,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{ok: true, harness: "codex"} =
              Gateway.handlers(config)["tune"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k1",
                params: %{setting: "set_harness", harness: "codex", model: provider_model}
              })
@@ -13156,7 +13156,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{ok: true, harness: "codex"} =
              Gateway.handlers(config)["tune"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: "k1",
                params: %{
                  setting: "set_harness",
@@ -13189,14 +13189,14 @@ defmodule Tightbeam.GatewayTest do
       client_message_id: "c_1"
     ]
 
-    assert Gateway.deliver_prompt("k1", "user:flynn", "hello", opts) == :appended
+    assert Gateway.deliver_prompt("k1", "user:carla", "hello", opts) == :appended
     assert_receive {:push_message, "k1", _seq, %{"type" => "message", "role" => "user"}}
 
     assert_receive {:push,
                     %{"event" => "prompt_turn_state", "payload" => %{"state" => "accepted"}}}
 
     assert_receive {:ensure_lane, "k1"}
-    assert Gateway.deliver_prompt("k1", "user:flynn", "hello", opts) == :duplicate
+    assert Gateway.deliver_prompt("k1", "user:carla", "hello", opts) == :duplicate
     assert {:ok, [[1]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM messages")
     assert {:ok, [[1]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM turns")
   end
@@ -13399,7 +13399,7 @@ defmodule Tightbeam.GatewayTest do
     # 0.1.16 receipt test posts text.
     body = %{
       verb: "post",
-      asUser: "flynn",
+      asUser: "carla",
       sessionKey: "k1",
       params: %{
         clientMessageId: "c_rest_1",
@@ -13424,7 +13424,7 @@ defmodule Tightbeam.GatewayTest do
 
     message = Projection.get(ctx.db, message_id)
     assert message.content == "hello"
-    assert message.sender == "user:flynn"
+    assert message.sender == "user:carla"
     assert message.attachments == []
 
     assert {:ok, [[^turn_seq, ^message_id]]} =
@@ -13454,7 +13454,7 @@ defmodule Tightbeam.GatewayTest do
        ctx do
     body = %{
       verb: "post",
-      asUser: "flynn",
+      asUser: "carla",
       sessionKey: "k1",
       params: %{clientMessageId: "c_rest_2", deviceId: "chat_test", content: "hello"}
     }
@@ -13498,7 +13498,7 @@ defmodule Tightbeam.GatewayTest do
           ]) do
       body = %{
         verb: "post",
-        asUser: "flynn",
+        asUser: "carla",
         sessionKey: "k1",
         params: %{clientMessageId: "c_large_#{index}", deviceId: "chat_test", content: content}
       }
@@ -13525,7 +13525,7 @@ defmodule Tightbeam.GatewayTest do
 
     body = %{
       verb: "post",
-      asUser: "flynn",
+      asUser: "carla",
       sessionKey: "k1",
       params: %{clientMessageId: "c_session_1", deviceId: "chat_test", content: "hello"}
     }
@@ -13543,7 +13543,7 @@ defmodule Tightbeam.GatewayTest do
   end
 
   test "REST post stages behind a running turn and keeps its identity receipt", ctx do
-    Roles.create!(ctx.db, "rest-recipient", "flynn", "k1")
+    Roles.create!(ctx.db, "rest-recipient", "carla", "k1")
 
     {:appended, current_message} =
       Tightbeam.Projection.append(ctx.db, %{
@@ -13567,7 +13567,7 @@ defmodule Tightbeam.GatewayTest do
     Wakes.schedule(ctx.db, %{
       session_key: "k1",
       target_role: "rest-recipient",
-      origin: "user:flynn",
+      origin: "user:carla",
       prompt: "earlier source",
       due_at: 0,
       class: "blocker"
@@ -13575,7 +13575,7 @@ defmodule Tightbeam.GatewayTest do
 
     body = %{
       verb: "post",
-      asUser: "flynn",
+      asUser: "carla",
       sessionKey: "k1",
       params: %{clientMessageId: "c_now", deviceId: "chat_test", content: "now"}
     }
@@ -13645,7 +13645,7 @@ defmodule Tightbeam.GatewayTest do
 
   test "REST retry of a held REST post keeps one message and reports the carrier turn once it exists",
        ctx do
-    Roles.create!(ctx.db, "rest-recipient", "flynn", "k1")
+    Roles.create!(ctx.db, "rest-recipient", "carla", "k1")
 
     {:appended, current_message} =
       Tightbeam.Projection.append(ctx.db, %{
@@ -13669,7 +13669,7 @@ defmodule Tightbeam.GatewayTest do
     Wakes.schedule(ctx.db, %{
       session_key: "k1",
       target_role: "rest-recipient",
-      origin: "user:flynn",
+      origin: "user:carla",
       prompt: "earlier source",
       due_at: 0,
       class: "blocker"
@@ -13677,7 +13677,7 @@ defmodule Tightbeam.GatewayTest do
 
     body = %{
       verb: "post",
-      asUser: "flynn",
+      asUser: "carla",
       sessionKey: "k1",
       params: %{clientMessageId: "c_held", deviceId: "chat_test", content: "held text"}
     }
@@ -13742,7 +13742,7 @@ defmodule Tightbeam.GatewayTest do
   end
 
   test "REST retry does not pull a staged socket post out of the ready-time batch", ctx do
-    Roles.create!(ctx.db, "rest-recipient", "flynn", "k1")
+    Roles.create!(ctx.db, "rest-recipient", "carla", "k1")
 
     {:appended, current_message} =
       Tightbeam.Projection.append(ctx.db, %{
@@ -13766,7 +13766,7 @@ defmodule Tightbeam.GatewayTest do
     Wakes.schedule(ctx.db, %{
       session_key: "k1",
       target_role: "rest-recipient",
-      origin: "user:flynn",
+      origin: "user:carla",
       prompt: "earlier source",
       due_at: 0,
       class: "blocker"
@@ -13777,7 +13777,7 @@ defmodule Tightbeam.GatewayTest do
     assert %{ack: "c_staged"} =
              socket_post.(%{
                session_key: "k1",
-               origin: "user:flynn",
+               origin: "user:carla",
                params: %{
                  content: "staged text",
                  device_id: "chat_test",
@@ -13789,7 +13789,7 @@ defmodule Tightbeam.GatewayTest do
 
     body = %{
       verb: "post",
-      asUser: "flynn",
+      asUser: "carla",
       sessionKey: "k1",
       params: %{clientMessageId: "c_staged", deviceId: "chat_test", content: "staged text"}
     }
@@ -13866,7 +13866,7 @@ defmodule Tightbeam.GatewayTest do
     assert %{ack: "c_socket_direct"} =
              socket_post.(%{
                session_key: "k1",
-               origin: "user:flynn",
+               origin: "user:carla",
                params: %{
                  content: "direct text",
                  device_id: "chat_test",
@@ -13876,7 +13876,7 @@ defmodule Tightbeam.GatewayTest do
 
     body = %{
       verb: "post",
-      asUser: "flynn",
+      asUser: "carla",
       sessionKey: "k1",
       params: %{
         clientMessageId: "c_socket_direct",
@@ -13914,7 +13914,7 @@ defmodule Tightbeam.GatewayTest do
       DB.execute(ctx.db, """
       INSERT INTO work_items
         (id, title, ownerUserId, state, routingWakeId, createdByUser, createdAt)
-      VALUES ('wi_nag', 'Route me', 'flynn', 'open', 'w_nag', 'flynn', 1)
+      VALUES ('wi_nag', 'Route me', 'carla', 'open', 'w_nag', 'carla', 1)
       """)
 
     common = [
@@ -13924,7 +13924,7 @@ defmodule Tightbeam.GatewayTest do
       sender: "process:tightbeam"
     ]
 
-    assert :appended = Gateway.deliver_prompt("k1", "user:flynn", "conversation", common)
+    assert :appended = Gateway.deliver_prompt("k1", "user:carla", "conversation", common)
     assert {:ok, conversation_turn} = Ledger.claim_next(ctx.db, "k1", "conversation-fixture")
 
     assert :ok =
@@ -14556,7 +14556,7 @@ defmodule Tightbeam.GatewayTest do
              live_revision: ^live
            } =
              relearn.(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                params: %{}
              })
 
@@ -14582,7 +14582,7 @@ defmodule Tightbeam.GatewayTest do
     call = %{
       verb: "learn",
       invocation_id: "fixture-served-stamp-replay",
-      origin: "user:flynn",
+      origin: "user:carla",
       params: %{name: "agentic-engineering"}
     }
 
@@ -14624,7 +14624,7 @@ defmodule Tightbeam.GatewayTest do
   end
 
   test "turn end performs no identity staleness query", ctx do
-    session = create_session(ctx.db, "agent:terminal-no-staleness", "flynn")
+    session = create_session(ctx.db, "agent:terminal-no-staleness", "carla")
     ensure_global_registry()
 
     :ok =
@@ -14658,7 +14658,7 @@ defmodule Tightbeam.GatewayTest do
     base_dir = role_test_base("identity-staleness-alarm")
     assert :initialized = Identity.init!(base_dir)
     :ok = Tightbeam.AdminProjection.bootstrap_served(ctx.db, base_dir)
-    ensure_main_session(ctx.db, "flynn")
+    ensure_main_session(ctx.db, "carla")
     ensure_global_registry()
 
     {:ok, [[item, published_at]]} =
@@ -14675,7 +14675,7 @@ defmodule Tightbeam.GatewayTest do
     assert {:ok, [[0]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM wakes")
 
     create = fn key, stamped_revision ->
-      session = create_session(ctx.db, key, "flynn")
+      session = create_session(ctx.db, key, "carla")
 
       if is_binary(stamped_revision),
         do: Org.set_identity_revision(ctx.db, key, stamped_revision)
@@ -14688,7 +14688,7 @@ defmodule Tightbeam.GatewayTest do
         Ledger.enqueue(ctx.db, %{
           session_key: session.session_key,
           message_id: "identity-staleness-#{session.session_key}-#{started_at}",
-          origin: "user:flynn",
+          origin: "user:carla",
           prompt: "fixture"
         })
 
@@ -14758,8 +14758,8 @@ defmodule Tightbeam.GatewayTest do
                "SELECT sessionKey, ownerUserId, prompt, origin, targetGate FROM wakes"
              )
 
-    assert target == Org.personal_session_key("flynn")
-    assert owner == "flynn"
+    assert target == Org.personal_session_key("carla")
+    assert owner == "carla"
 
     assert prompt ==
              "Identity staleness: active sessions late for published revision #{revision}: 2."
@@ -14843,11 +14843,11 @@ defmodule Tightbeam.GatewayTest do
       )
 
     :ok = ensure_all_schemas(db)
-    :ok = DB.execute(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES('flynn',1,1)")
+    :ok = DB.execute(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES('carla',1,1)")
     identity_base = role_test_base("identity-staleness-reader")
     assert :initialized = Identity.init!(identity_base)
     :ok = Tightbeam.AdminProjection.bootstrap_served(db, identity_base)
-    ensure_main_session(db, "flynn")
+    ensure_main_session(db, "carla")
     ensure_global_registry()
 
     {:ok, [[item, published_at]]} =
@@ -14892,14 +14892,14 @@ defmodule Tightbeam.GatewayTest do
     # Nobody is late.
     assert {:ok, :current} = check_while_held.()
 
-    late = create_session(db, "agent:identity-reader-late", "flynn")
+    late = create_session(db, "agent:identity-reader-late", "carla")
     Org.set_identity_revision(db, late.session_key, "older-revision")
 
     {:ok, seq} =
       Ledger.enqueue(db, %{
         session_key: late.session_key,
         message_id: "identity-staleness-reader-#{System.unique_integer([:positive])}",
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "fixture"
       })
 
@@ -14926,7 +14926,7 @@ defmodule Tightbeam.GatewayTest do
     base_dir = role_test_base("identity-staleness-bounded")
     assert :initialized = Identity.init!(base_dir)
     :ok = Tightbeam.AdminProjection.bootstrap_served(ctx.db, base_dir)
-    ensure_main_session(ctx.db, "flynn")
+    ensure_main_session(ctx.db, "carla")
     ensure_global_registry()
 
     {:ok, [[item, published_at]]} =
@@ -14944,7 +14944,7 @@ defmodule Tightbeam.GatewayTest do
         Ledger.enqueue(ctx.db, %{
           session_key: session.session_key,
           message_id: "identity-staleness-bounded-#{System.unique_integer([:positive])}",
-          origin: "user:flynn",
+          origin: "user:carla",
           prompt: "fixture"
         })
 
@@ -14957,7 +14957,7 @@ defmodule Tightbeam.GatewayTest do
     end
 
     behind = fn key ->
-      session = create_session(ctx.db, key, "flynn")
+      session = create_session(ctx.db, key, "carla")
       Org.set_identity_revision(ctx.db, key, "older-revision")
       session
     end
@@ -15015,7 +15015,7 @@ defmodule Tightbeam.GatewayTest do
     retire = handlers["retire"]
 
     assert %{state: "published", kungfu: "agentic-engineering", live_revision: revision} =
-             learn.(%{origin: "user:flynn", params: %{name: "agentic-engineering"}})
+             learn.(%{origin: "user:carla", params: %{name: "agentic-engineering"}})
 
     assert revision == Identity.live_revision!(base_dir)
     assert Archetypes.get("agentic-engineering.coder").name == "agentic-engineering.coder"
@@ -15026,9 +15026,9 @@ defmodule Tightbeam.GatewayTest do
       Org.create(ctx.db, %{
         session_key: "agent:bundle-active",
         display_name: "Bundle active",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        owner_user_id: "carla",
+        origin: "user:carla",
+        principal: {:user, "carla"},
         archetype: "agentic-engineering.coder",
         host: "testhost",
         harness: "claude",
@@ -15040,9 +15040,9 @@ defmodule Tightbeam.GatewayTest do
       Org.create(ctx.db, %{
         session_key: "agent:bundle-retired",
         display_name: "Bundle retired",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        owner_user_id: "carla",
+        origin: "user:carla",
+        principal: {:user, "carla"},
         archetype: "agentic-engineering.coder",
         host: "testhost",
         harness: "claude",
@@ -15057,7 +15057,7 @@ defmodule Tightbeam.GatewayTest do
              message: message,
              sessions: sessions,
              setting: nil
-           } = unlearn.(%{origin: "user:flynn", params: %{name: "agentic-engineering"}})
+           } = unlearn.(%{origin: "user:carla", params: %{name: "agentic-engineering"}})
 
     assert message =~ active.session_key
     assert message =~ retired.session_key
@@ -15067,8 +15067,8 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{state: "repointed", session_key: retired_key, archetype: "default"} =
              repoint.(%{
-               origin: "user:flynn",
-               principal: {:user, "flynn"},
+               origin: "user:carla",
+               principal: {:user, "carla"},
                session_key: retired.session_key,
                params: %{archetype: "default"}
              })
@@ -15077,8 +15077,8 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{retired_session_keys: [active_key]} =
              retire.(%{
-               origin: "user:flynn",
-               principal: {:user, "flynn"},
+               origin: "user:carla",
+               principal: {:user, "carla"},
                session_key: active.session_key,
                params: %{}
              })
@@ -15087,8 +15087,8 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{state: "repointed", session_key: ^active_key, archetype: "default"} =
              repoint.(%{
-               origin: "user:flynn",
-               principal: {:user, "flynn"},
+               origin: "user:carla",
+               principal: {:user, "carla"},
                session_key: active.session_key,
                params: %{archetype: "default"}
              })
@@ -15104,13 +15104,13 @@ defmodule Tightbeam.GatewayTest do
              setting: "agentic-engineering.coder",
              message: setting_message
            } =
-             unlearn.(%{origin: "user:flynn", params: %{name: "agentic-engineering"}})
+             unlearn.(%{origin: "user:carla", params: %{name: "agentic-engineering"}})
 
     assert setting_message =~ "default-archetype setting: agentic-engineering.coder"
     :ok = Org.put_setting(ctx.db, "default-archetype", "default")
 
     assert %{state: "published", kungfu: "agentic-engineering"} =
-             unlearn.(%{origin: "user:flynn", params: %{name: "agentic-engineering"}})
+             unlearn.(%{origin: "user:carla", params: %{name: "agentic-engineering"}})
 
     assert is_nil(Rules.reaction_policy("assignment-inactivity"))
 
@@ -15175,8 +15175,8 @@ defmodule Tightbeam.GatewayTest do
       Org.create(ctx.db, %{
         session_key: "agent:clear-active",
         display_name: "Clear active",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "agentic-engineering.coder",
         host: "testhost",
         harness: "claude",
@@ -15188,8 +15188,8 @@ defmodule Tightbeam.GatewayTest do
       Org.create(ctx.db, %{
         session_key: "agent:clear-retired",
         display_name: "Clear retired",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "agentic-engineering.coder",
         host: "testhost",
         harness: "claude",
@@ -15221,7 +15221,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{state: "referenced", references: references} =
              handlers["unlearn"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                params: %{name: "agentic-engineering"}
              })
 
@@ -15233,7 +15233,7 @@ defmodule Tightbeam.GatewayTest do
 
       result =
         handlers[command.verb].(
-          Map.merge(command, %{origin: "user:flynn", principal: {:user, "flynn"}})
+          Map.merge(command, %{origin: "user:carla", principal: {:user, "carla"}})
         )
 
       refute result[:code], inspect({reference, command, result})
@@ -15247,7 +15247,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{state: "published", kungfu: "agentic-engineering"} =
              handlers["unlearn"].(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                params: %{name: "agentic-engineering"}
              })
   end
@@ -15351,8 +15351,8 @@ defmodule Tightbeam.GatewayTest do
       Org.create(ctx.db, %{
         session_key: "agent:identity-apply",
         display_name: "Identity apply",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "agentic-engineering.coder",
         identity_name: "agentic-engineering.coder",
         identity_revision: revision,
@@ -15385,7 +15385,7 @@ defmodule Tightbeam.GatewayTest do
     {:ok, _ref, nil} =
       ConnRegistry.register(Tightbeam.ConnRegistry, %{
         pid: self(),
-        user_id: "flynn",
+        user_id: "carla",
         device_id: "identity-apply-device",
         is_admin: false,
         subscriptions: MapSet.new(["chat"])
@@ -15393,7 +15393,7 @@ defmodule Tightbeam.GatewayTest do
 
     apply = Gateway.handlers(gateway_config(base_dir, ctx.db, 0))["identity-apply"]
 
-    result = apply.(%{origin: "user:flynn", params: %{session_key: session.session_key}})
+    result = apply.(%{origin: "user:carla", params: %{session_key: session.session_key}})
 
     assert %{
              status: "complete",
@@ -15456,8 +15456,8 @@ defmodule Tightbeam.GatewayTest do
       Org.create(ctx.db, %{
         session_key: "agent:identity-apply-running",
         display_name: "Identity apply running",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "agentic-engineering.coder",
         identity_name: "agentic-engineering.coder",
         identity_revision: revision,
@@ -15495,7 +15495,7 @@ defmodule Tightbeam.GatewayTest do
              Ledger.enqueue(ctx.db, %{
                session_key: session.session_key,
                message_id: "identity-apply-running-turn",
-               origin: "user:flynn",
+               origin: "user:carla",
                prompt: "a turn already in flight"
              })
 
@@ -15512,7 +15512,7 @@ defmodule Tightbeam.GatewayTest do
     apply = Gateway.handlers(gateway_config(base_dir, ctx.db, 0))["identity-apply"]
 
     assert %{status: "complete", applied: [session_key], identity_revision: ^next} =
-             apply.(%{origin: "user:flynn", params: %{session_key: session.session_key}})
+             apply.(%{origin: "user:carla", params: %{session_key: session.session_key}})
 
     assert session_key == session.session_key
 
@@ -15606,8 +15606,8 @@ defmodule Tightbeam.GatewayTest do
       Org.create(ctx.db, %{
         session_key: "agent:identity-apply-unstarted",
         display_name: "Identity apply unstarted",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "agentic-engineering.coder",
         identity_name: "agentic-engineering.coder",
         identity_revision: revision,
@@ -15637,7 +15637,7 @@ defmodule Tightbeam.GatewayTest do
     {:ok, _ref, nil} =
       ConnRegistry.register(Tightbeam.ConnRegistry, %{
         pid: self(),
-        user_id: "flynn",
+        user_id: "carla",
         device_id: "identity-apply-unstarted-device",
         is_admin: false,
         subscriptions: MapSet.new(["chat"])
@@ -15646,7 +15646,7 @@ defmodule Tightbeam.GatewayTest do
     apply = Gateway.handlers(gateway_config(base_dir, ctx.db, 0))["identity-apply"]
 
     assert %{applied: [session_key], identity_revision: ^next} =
-             apply.(%{origin: "user:flynn", params: %{session_key: session.session_key}})
+             apply.(%{origin: "user:carla", params: %{session_key: session.session_key}})
 
     assert session_key == session.session_key
 
@@ -15681,8 +15681,8 @@ defmodule Tightbeam.GatewayTest do
         Org.create(ctx.db, %{
           session_key: key,
           display_name: key,
-          owner_user_id: "flynn",
-          origin: "user:flynn",
+          owner_user_id: "carla",
+          origin: "user:carla",
           archetype: "agentic-engineering.coder",
           identity_name: "agentic-engineering.coder",
           identity_revision: revision,
@@ -15730,7 +15730,7 @@ defmodule Tightbeam.GatewayTest do
     apply = Gateway.handlers(gateway_config(base_dir, ctx.db, 0))["identity-apply"]
 
     assert %{applied: [session_key], identity_revision: ^next} =
-             apply.(%{origin: "user:flynn", params: %{session_key: selected.session_key}})
+             apply.(%{origin: "user:carla", params: %{session_key: selected.session_key}})
 
     assert session_key == selected.session_key
 
@@ -15758,8 +15758,8 @@ defmodule Tightbeam.GatewayTest do
         Org.create(ctx.db, %{
           session_key: key,
           display_name: key,
-          owner_user_id: "flynn",
-          origin: "user:flynn",
+          owner_user_id: "carla",
+          origin: "user:carla",
           archetype: "agentic-engineering.coder",
           identity_name: "agentic-engineering.coder",
           identity_revision: revision,
@@ -15796,7 +15796,7 @@ defmodule Tightbeam.GatewayTest do
              target_session_keys: target_session_keys,
              results: results
            } =
-             apply.(%{origin: "user:flynn", params: %{all: true}})
+             apply.(%{origin: "user:carla", params: %{all: true}})
 
     for key <- [started.session_key, unstarted.session_key], do: assert(key in applied)
 
@@ -15824,8 +15824,8 @@ defmodule Tightbeam.GatewayTest do
         Org.create(ctx.db, %{
           session_key: key,
           display_name: key,
-          owner_user_id: "flynn",
-          origin: "user:flynn",
+          owner_user_id: "carla",
+          origin: "user:carla",
           archetype: "agentic-engineering.coder",
           identity_name: "agentic-engineering.coder",
           identity_revision: revision,
@@ -15859,7 +15859,7 @@ defmodule Tightbeam.GatewayTest do
     ensure_global_registry()
     apply = Gateway.handlers(gateway_config(base_dir, ctx.db, 0))["identity-apply"]
 
-    result = apply.(%{origin: "user:flynn", params: %{all: true}})
+    result = apply.(%{origin: "user:carla", params: %{all: true}})
 
     assert %{status: "partial", complete: false, identity_revision: ^next} = result
     assert first.session_key in result.target_session_keys
@@ -15911,7 +15911,7 @@ defmodule Tightbeam.GatewayTest do
     total = length(ordered)
     assert Enum.all?(keys, &(&1 in ordered))
 
-    first = apply.(%{origin: "user:flynn", params: %{all: true, limit: 2}})
+    first = apply.(%{origin: "user:carla", params: %{all: true, limit: 2}})
 
     assert %{status: "complete", identity_revision: ^next, total: ^total} = first
     assert first.remaining == total - 2
@@ -15926,7 +15926,7 @@ defmodule Tightbeam.GatewayTest do
     end
 
     second =
-      apply.(%{origin: "user:flynn", params: %{all: true, limit: 200, cursor: first.cursor}})
+      apply.(%{origin: "user:carla", params: %{all: true, limit: 200, cursor: first.cursor}})
 
     assert %{status: "complete", identity_revision: ^next, total: ^total, remaining: 0} = second
     assert second.cursor == nil
@@ -15935,7 +15935,7 @@ defmodule Tightbeam.GatewayTest do
 
     # A repeated run passes over current sessions and records nothing new.
     {:ok, [[wakes]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM wakes")
-    again = apply.(%{origin: "user:flynn", params: %{all: true, limit: 200}})
+    again = apply.(%{origin: "user:carla", params: %{all: true, limit: 200}})
 
     assert %{status: "complete", total: ^total, remaining: 0, cursor: nil, applied: ^ordered} =
              again
@@ -15952,7 +15952,7 @@ defmodule Tightbeam.GatewayTest do
           %{all: true, limit: "2"},
           %{all: true, limit: 2, cursor: "not-a-cursor"}
         ] do
-      assert %{code: "invalid"} = apply.(%{origin: "user:flynn", params: params})
+      assert %{code: "invalid"} = apply.(%{origin: "user:carla", params: params})
     end
   end
 
@@ -15977,8 +15977,8 @@ defmodule Tightbeam.GatewayTest do
     apply = Gateway.handlers(gateway_config(base_dir, ctx.db, 0))["identity-apply"]
     started = System.system_time(:millisecond)
 
-    first = apply.(%{origin: "user:flynn", params: %{all: true, limit: 2}})
-    rest = apply.(%{origin: "user:flynn", params: %{all: true, limit: 200, cursor: first.cursor}})
+    first = apply.(%{origin: "user:carla", params: %{all: true, limit: 2}})
+    rest = apply.(%{origin: "user:carla", params: %{all: true, limit: 200, cursor: first.cursor}})
     finished = System.system_time(:millisecond)
     assert %{status: "complete", cursor: nil} = rest
 
@@ -16024,7 +16024,7 @@ defmodule Tightbeam.GatewayTest do
       |> Map.fetch!("identity-apply")
 
     ordered = identity_apply_visiting_order(ctx.db)
-    step = apply.(%{origin: "user:flynn", params: %{all: true, limit: 10}})
+    step = apply.(%{origin: "user:carla", params: %{all: true, limit: 10}})
 
     # With no time left a step still makes progress, one session at a time.
     assert step.total == length(ordered)
@@ -16074,7 +16074,7 @@ defmodule Tightbeam.GatewayTest do
     end
 
     busy_holder = hold.(busy)
-    pass = Task.async(fn -> apply.(%{origin: "user:flynn", params: %{all: true}}) end)
+    pass = Task.async(fn -> apply.(%{origin: "user:carla", params: %{all: true}}) end)
 
     assert {:ok, result} = Task.yield(pass, 10_000) || Task.shutdown(pass, :brutal_kill)
     assert %{status: "partial", complete: false} = result
@@ -16099,7 +16099,7 @@ defmodule Tightbeam.GatewayTest do
     free_holder = hold.(free)
 
     assert %{outcome: "applied", files: "already_current"} =
-             apply.(%{origin: "user:flynn", params: %{session_key: free}}).results |> hd()
+             apply.(%{origin: "user:carla", params: %{session_key: free}}).results |> hd()
 
     send(free_holder, :release)
     assert_receive {:released, ^free}
@@ -16108,7 +16108,7 @@ defmodule Tightbeam.GatewayTest do
 
     # Once the session is free the same command picks it up.
     assert %{status: "complete", applied: [^busy]} =
-             apply.(%{origin: "user:flynn", params: %{session_key: busy}})
+             apply.(%{origin: "user:carla", params: %{session_key: busy}})
 
     assert Org.get(ctx.db, busy).identity_revision == next
   end
@@ -16140,7 +16140,7 @@ defmodule Tightbeam.GatewayTest do
     apply = Gateway.handlers(gateway_config(base_dir, ctx.db, 0))["identity-apply"]
 
     assert [^first, ^second | _] = identity_apply_visiting_order(ctx.db)
-    step = apply.(%{origin: "user:flynn", params: %{all: true, limit: 1}})
+    step = apply.(%{origin: "user:carla", params: %{all: true, limit: 1}})
     assert %{identity_revision: ^started, applied: [^first]} = step
 
     published =
@@ -16152,7 +16152,7 @@ defmodule Tightbeam.GatewayTest do
         "test"
       )
 
-    rest = apply.(%{origin: "user:flynn", params: %{all: true, limit: 200, cursor: step.cursor}})
+    rest = apply.(%{origin: "user:carla", params: %{all: true, limit: 200, cursor: step.cursor}})
 
     # The run keeps its own revision and says the remainder was overtaken.
     assert %{status: "partial", identity_revision: ^started, applied: [], cursor: nil} = rest
@@ -16205,7 +16205,7 @@ defmodule Tightbeam.GatewayTest do
         spawn_link(fn ->
           receive do
             :go ->
-              send(parent, {:handled, handlers[verb].(%{origin: "user:flynn", params: params})})
+              send(parent, {:handled, handlers[verb].(%{origin: "user:carla", params: params})})
           end
 
           receive do
@@ -16261,8 +16261,8 @@ defmodule Tightbeam.GatewayTest do
       Org.create(ctx.db, %{
         session_key: "agent:identity-apply-writer-fail",
         display_name: "Identity apply writer fail",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "agentic-engineering.coder",
         identity_name: "agentic-engineering.coder",
         identity_revision: revision,
@@ -16293,7 +16293,7 @@ defmodule Tightbeam.GatewayTest do
     {:ok, _ref, nil} =
       ConnRegistry.register(Tightbeam.ConnRegistry, %{
         pid: self(),
-        user_id: "flynn",
+        user_id: "carla",
         device_id: "identity-apply-writer-fail-device",
         is_admin: false,
         subscriptions: MapSet.new(["chat"])
@@ -16301,7 +16301,7 @@ defmodule Tightbeam.GatewayTest do
 
     apply = Gateway.handlers(gateway_config(base_dir, ctx.db, 0))["identity-apply"]
 
-    result = apply.(%{origin: "user:flynn", params: %{session_key: session.session_key}})
+    result = apply.(%{origin: "user:carla", params: %{session_key: session.session_key}})
 
     assert %{
              status: "partial",
@@ -16343,8 +16343,8 @@ defmodule Tightbeam.GatewayTest do
       Org.create(ctx.db, %{
         session_key: "agent:identity-apply-retry",
         display_name: "Identity apply retry",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "agentic-engineering.coder",
         identity_name: "agentic-engineering.coder",
         identity_revision: revision,
@@ -16370,7 +16370,7 @@ defmodule Tightbeam.GatewayTest do
     ensure_global_registry()
 
     apply = Gateway.handlers(gateway_config(base_dir, ctx.db, 0))["identity-apply"]
-    call = %{origin: "user:flynn", params: %{session_key: session.session_key}}
+    call = %{origin: "user:carla", params: %{session_key: session.session_key}}
 
     assert %{
              applied: [session_key],
@@ -16418,8 +16418,8 @@ defmodule Tightbeam.GatewayTest do
         Org.create(ctx.db, %{
           session_key: "agent:identity-apply-failed-notice",
           display_name: "Identity apply retry",
-          owner_user_id: "flynn",
-          origin: "user:flynn",
+          owner_user_id: "carla",
+          origin: "user:carla",
           archetype: "agentic-engineering.coder",
           identity_name: "agentic-engineering.coder",
           identity_revision: revision,
@@ -16445,7 +16445,7 @@ defmodule Tightbeam.GatewayTest do
       ensure_global_registry()
 
       apply = Gateway.handlers(gateway_config(base_dir, ctx.db, 0))["identity-apply"]
-      call = %{origin: "user:flynn", params: %{session_key: session.session_key}}
+      call = %{origin: "user:carla", params: %{session_key: session.session_key}}
 
       assert %{identity_revision: ^next, results: [%{wake_id: wake_id}]} = apply.(call)
       opts = [conn_registry: ctx.registry, lane_manager: ctx.lane]
@@ -16529,8 +16529,8 @@ defmodule Tightbeam.GatewayTest do
       Org.create(ctx.db, %{
         session_key: "agent:identity-apply-retired",
         display_name: "Identity apply retired",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "agentic-engineering.coder",
         identity_name: "agentic-engineering.coder",
         identity_revision: revision,
@@ -16561,7 +16561,7 @@ defmodule Tightbeam.GatewayTest do
     apply = Gateway.handlers(gateway_config(base_dir, ctx.db, 0))["identity-apply"]
 
     assert %{code: "not_found"} =
-             apply.(%{origin: "user:flynn", params: %{session_key: session.session_key}})
+             apply.(%{origin: "user:carla", params: %{session_key: session.session_key}})
 
     assert File.read!(skill) == old_body
     assert Org.get(ctx.db, session.session_key).identity_revision == revision
@@ -16582,8 +16582,8 @@ defmodule Tightbeam.GatewayTest do
         Org.create(ctx.db, %{
           session_key: key,
           display_name: key,
-          owner_user_id: "flynn",
-          origin: "user:flynn",
+          owner_user_id: "carla",
+          origin: "user:carla",
           archetype: "agentic-engineering.coder",
           identity_name: "agentic-engineering.coder",
           identity_revision: revision,
@@ -16631,7 +16631,7 @@ defmodule Tightbeam.GatewayTest do
     apply = Gateway.handlers(gateway_config(base_dir, ctx.db, 0))["identity-apply"]
 
     assert %{applied: applied, identity_revision: ^next} =
-             apply.(%{origin: "user:flynn", params: %{all: true}})
+             apply.(%{origin: "user:carla", params: %{all: true}})
 
     assert first.session_key in applied
     refute second.session_key in applied
@@ -16658,8 +16658,8 @@ defmodule Tightbeam.GatewayTest do
       Org.create(ctx.db, %{
         session_key: "agent:identity-apply-newer-revision",
         display_name: "Identity apply newer revision",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "agentic-engineering.coder",
         identity_name: "agentic-engineering.coder",
         identity_revision: original,
@@ -16711,7 +16711,7 @@ defmodule Tightbeam.GatewayTest do
       |> Gateway.handlers()
       |> Map.fetch!("identity-apply")
 
-    result = racing_apply.(%{origin: "user:flynn", params: %{session_key: session.session_key}})
+    result = racing_apply.(%{origin: "user:carla", params: %{session_key: session.session_key}})
     assert_received {:newer, newer}
 
     assert %{
@@ -16747,7 +16747,7 @@ defmodule Tightbeam.GatewayTest do
              results: [
                %{outcome: "applied", files: "materialized", prompt_enqueue: "recorded_pending"}
              ]
-           } = apply.(%{origin: "user:flynn", params: %{session_key: session.session_key}})
+           } = apply.(%{origin: "user:carla", params: %{session_key: session.session_key}})
 
     assert File.read!(skill) == "newer published revision"
     assert Org.get(ctx.db, session.session_key).identity_revision == newer
@@ -16766,8 +16766,8 @@ defmodule Tightbeam.GatewayTest do
       Org.create(ctx.db, %{
         session_key: "agent:identity-apply-partial",
         display_name: "Identity apply partial",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "agentic-engineering.coder",
         identity_name: "agentic-engineering.coder",
         identity_revision: revision,
@@ -16813,7 +16813,7 @@ defmodule Tightbeam.GatewayTest do
     {:ok, _ref, nil} =
       ConnRegistry.register(Tightbeam.ConnRegistry, %{
         pid: self(),
-        user_id: "flynn",
+        user_id: "carla",
         device_id: "identity-apply-partial-device",
         is_admin: false,
         subscriptions: MapSet.new(["chat"])
@@ -16821,7 +16821,7 @@ defmodule Tightbeam.GatewayTest do
 
     apply = Gateway.handlers(gateway_config(base_dir, ctx.db, 0))["identity-apply"]
 
-    result = apply.(%{origin: "user:flynn", params: %{session_key: session.session_key}})
+    result = apply.(%{origin: "user:carla", params: %{session_key: session.session_key}})
 
     assert %{
              status: "partial",
@@ -16860,8 +16860,8 @@ defmodule Tightbeam.GatewayTest do
       Org.create(ctx.db, %{
         session_key: "agent:identity-apply-stamp-fail",
         display_name: "Identity apply stamp fail",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "agentic-engineering.coder",
         identity_name: "agentic-engineering.coder",
         identity_revision: revision,
@@ -16897,7 +16897,7 @@ defmodule Tightbeam.GatewayTest do
     {:ok, _ref, nil} =
       ConnRegistry.register(Tightbeam.ConnRegistry, %{
         pid: self(),
-        user_id: "flynn",
+        user_id: "carla",
         device_id: "identity-apply-stamp-fail-device",
         is_admin: false,
         subscriptions: MapSet.new(["chat"])
@@ -16905,7 +16905,7 @@ defmodule Tightbeam.GatewayTest do
 
     apply = Gateway.handlers(gateway_config(base_dir, ctx.db, 0))["identity-apply"]
 
-    result = apply.(%{origin: "user:flynn", params: %{session_key: session.session_key}})
+    result = apply.(%{origin: "user:carla", params: %{session_key: session.session_key}})
 
     assert %{
              status: "partial",
@@ -16933,7 +16933,7 @@ defmodule Tightbeam.GatewayTest do
     :ok = DB.execute(ctx.db, "DROP TRIGGER identity_apply_stamp_failure")
 
     assert %{status: "complete", applied: [_], identity_revision: ^next} =
-             apply.(%{origin: "user:flynn", params: %{session_key: session.session_key}})
+             apply.(%{origin: "user:carla", params: %{session_key: session.session_key}})
 
     assert Org.get(ctx.db, session.session_key).identity_revision == next
     assert [%{state: "pending"}] = Tightbeam.Wakes.list_for_session(ctx.db, session.session_key)
@@ -16951,8 +16951,8 @@ defmodule Tightbeam.GatewayTest do
       Org.create(ctx.db, %{
         session_key: "agent:identity-apply-nudge-fail",
         display_name: "Identity apply nudge fail",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "agentic-engineering.coder",
         identity_name: "agentic-engineering.coder",
         identity_revision: revision,
@@ -16990,7 +16990,7 @@ defmodule Tightbeam.GatewayTest do
 
     apply = Gateway.handlers(gateway_config(base_dir, ctx.db, 0))["identity-apply"]
 
-    result = apply.(%{origin: "user:flynn", params: %{session_key: session.session_key}})
+    result = apply.(%{origin: "user:carla", params: %{session_key: session.session_key}})
 
     assert %{
              status: "partial",
@@ -17019,7 +17019,7 @@ defmodule Tightbeam.GatewayTest do
     :ok = DB.execute(ctx.db, "DROP TRIGGER identity_apply_nudge_failure")
 
     assert %{status: "complete", applied: [_], identity_revision: ^next} =
-             apply.(%{origin: "user:flynn", params: %{session_key: session.session_key}})
+             apply.(%{origin: "user:carla", params: %{session_key: session.session_key}})
 
     assert Org.get(ctx.db, session.session_key).identity_revision == next
     assert [%{state: "pending"}] = Tightbeam.Wakes.list_for_session(ctx.db, session.session_key)
@@ -17036,8 +17036,8 @@ defmodule Tightbeam.GatewayTest do
       Org.create(ctx.db, %{
         session_key: "agent:identity-apply-lost-response",
         display_name: "Identity apply lost response",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "agentic-engineering.coder",
         identity_name: "agentic-engineering.coder",
         identity_revision: revision,
@@ -17064,7 +17064,7 @@ defmodule Tightbeam.GatewayTest do
     ensure_global_registry()
 
     apply = Gateway.handlers(gateway_config(base_dir, ctx.db, 0))["identity-apply"]
-    call = %{origin: "user:flynn", params: %{session_key: session.session_key}}
+    call = %{origin: "user:carla", params: %{session_key: session.session_key}}
 
     # The call committed, but the caller did not receive its response.
     assert %{
@@ -17120,8 +17120,8 @@ defmodule Tightbeam.GatewayTest do
       Org.create(ctx.db, %{
         session_key: "agent:identity-apply-scheduler-delay",
         display_name: "Identity apply scheduler delay",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "agentic-engineering.coder",
         identity_name: "agentic-engineering.coder",
         identity_revision: revision,
@@ -17174,7 +17174,7 @@ defmodule Tightbeam.GatewayTest do
     :ok = :sys.suspend(scheduler)
 
     apply = Gateway.handlers(gateway_config(base_dir, ctx.db, 0))["identity-apply"]
-    call = %{origin: "user:flynn", params: %{session_key: session.session_key}}
+    call = %{origin: "user:carla", params: %{session_key: session.session_key}}
     task = Task.async(fn -> apply.(call) end)
     fast_result = Task.yield(task, 3_000)
     :ok = :sys.resume(scheduler)
@@ -17263,8 +17263,8 @@ defmodule Tightbeam.GatewayTest do
       Org.create(ctx.db, %{
         session_key: "agent:identity-apply-forbidden",
         display_name: "Identity apply forbidden",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "agentic-engineering.coder",
         identity_name: "agentic-engineering.coder",
         identity_revision: revision,
@@ -17347,7 +17347,7 @@ defmodule Tightbeam.GatewayTest do
   # running, so the true answer was :not_running all along — a timeout exit reads
   # as "something is broken" when the truth is "nothing was running".
   test "cancel waits for the boundary instead of timing out under it", ctx do
-    session = create_session(ctx.db, "agent:lane-cancel-wait", "flynn")
+    session = create_session(ctx.db, "agent:lane-cancel-wait", "carla")
     start_lane!(ctx.db, session.session_key)
     assert [{lane_pid, _}] = Registry.lookup(Tightbeam.LaneRegistry, session.session_key)
 
@@ -17422,17 +17422,17 @@ defmodule Tightbeam.GatewayTest do
       params: %{
         display_name: "Process worker",
         handle: "process-worker",
-        owner_user_id: "flynn",
+        owner_user_id: "carla",
         idempotency_key: "process-spawn"
       }
     }
 
     assert {:ok, created} = Dispatch.dispatch(ctx.db, handlers, call)
     session = Org.get(ctx.db, created.session_key)
-    assert session.owner_user_id == "flynn"
+    assert session.owner_user_id == "carla"
     assert session.origin == "process:automation"
     assert session.spawned_by == nil
-    assert Roles.get(ctx.db, "process-worker").owner_user_id == "flynn"
+    assert Roles.get(ctx.db, "process-worker").owner_user_id == "carla"
     assert {:ok, replayed} = Dispatch.dispatch(ctx.db, handlers, call)
     assert replayed.session_key == created.session_key
 
@@ -17470,7 +17470,7 @@ defmodule Tightbeam.GatewayTest do
 
     typed =
       spawn.(%{
-        origin: "user:flynn",
+        origin: "user:carla",
         session_key: nil,
         params: %{display_name: "Typed", handle: "typed", idempotency_key: "sb-user"}
       })
@@ -17487,13 +17487,13 @@ defmodule Tightbeam.GatewayTest do
     remedied =
       spawn.(%{
         origin: "remedy:review-before-merge",
-        principal: {:remedy, %{action: "spawn", owner: "flynn"}},
+        principal: {:remedy, %{action: "spawn", owner: "carla"}},
         session_key: nil,
         params: %{display_name: "Remedied", idempotency_key: "sb-remedy"}
       })
 
     for {result, origin, started_by} <- [
-          {typed, "user:flynn", "user"},
+          {typed, "user:carla", "user"},
           {hired, "agent:typed", "agent"},
           {remedied, "remedy:review-before-merge", "substrate"}
         ] do
@@ -17512,7 +17512,7 @@ defmodule Tightbeam.GatewayTest do
     {:ok, _ref, nil} =
       ConnRegistry.register(Tightbeam.ConnRegistry, %{
         pid: self(),
-        user_id: "flynn",
+        user_id: "carla",
         device_id: "adopt-device",
         is_admin: false,
         subscriptions: MapSet.new(["chat"])
@@ -17525,7 +17525,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{ok: true} =
              tune.(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: key,
                params: %{setting: "adopt", adopted: true}
              })
@@ -17540,7 +17540,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{ok: true} =
              tune.(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                session_key: key,
                params: %{setting: "adopt", adopted: false}
              })
@@ -18690,7 +18690,7 @@ defmodule Tightbeam.GatewayTest do
     {:ok, _host} =
       Placement.register_host(db, host_name, %{ssh: ssh, base_dir: base_dir})
 
-    session = create_session(db, "remote-cleanup-#{suffix}", "flynn")
+    session = create_session(db, "remote-cleanup-#{suffix}", "carla")
 
     {:ok, _} =
       DB.query(db, "UPDATE sessions SET host=?2 WHERE sessionKey=?1", [
@@ -18705,7 +18705,7 @@ defmodule Tightbeam.GatewayTest do
         db,
         """
         INSERT INTO work_items (id, title, ownerUserId, createdByUser, createdAt)
-        VALUES (?1, 'Remote cleanup', 'flynn', 'flynn', 1)
+        VALUES (?1, 'Remote cleanup', 'carla', 'carla', 1)
         """,
         [work_item_id]
       )
@@ -18871,8 +18871,8 @@ defmodule Tightbeam.GatewayTest do
   defp create_work_item(db, title) do
     WorkItems.__handle__(db, "work-item-create", %{
       verb: "work-item-create",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: nil,
       params: %{title: title}
     })
@@ -18978,8 +18978,8 @@ defmodule Tightbeam.GatewayTest do
     Org.create(db, %{
       session_key: key,
       display_name: key,
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "agentic-engineering.coder",
       identity_name: "agentic-engineering.coder",
       identity_revision: revision,
@@ -19284,8 +19284,8 @@ defmodule Tightbeam.GatewayTest do
 
     call = %{
       verb: "spawn",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: nil,
       params: %{display_name: "Created worker", idempotency_key: "creation-wire"}
     }
@@ -19319,8 +19319,8 @@ defmodule Tightbeam.GatewayTest do
                Org.create_in_txn(txn, %{
                  session_key: "rolled-back-creation",
                  display_name: "Rollback",
-                 owner_user_id: "flynn",
-                 origin: "user:flynn",
+                 owner_user_id: "carla",
+                 origin: "user:carla",
                  archetype: "default",
                  host: "testhost",
                  harness: "claude",

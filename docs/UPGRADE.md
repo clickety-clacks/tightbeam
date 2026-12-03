@@ -463,7 +463,7 @@ cover (`gateway.json` especially — losing it rotates the org token).
 
 Back up **every registered base directory**. Each host owns its own `state.db`.
 The primary database does not migrate a satellite database for it. A macOS host
-whose registry entry says `baseDir=/Users/mike/.tightbeam`, for example, must be
+whose registry entry says `baseDir=/Users/example/.tightbeam`, for example, must be
 stopped, backed up, upgraded, and started on that host.
 
 ## The historical 0.1.7 to 0.1.8 migration chain

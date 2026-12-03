@@ -13,7 +13,7 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
     :ok = Tightbeam.Schema.ensure_all(db)
 
     {:paired, device} =
-      Devices.pair(db, %{device_id: "d1", claimed_name: "Flynn", platform: nil, model: nil})
+      Devices.pair(db, %{device_id: "d1", claimed_name: "Carla", platform: nil, model: nil})
 
     {:ok, state} =
       ChangeSocket.init(%{
@@ -214,7 +214,7 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
       Ledger.enqueue(ctx.db, %{
         session_key: session.session_key,
         message_id: message_id,
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "queued prompt"
       })
     end
@@ -750,10 +750,10 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
 
     target =
       Org.create(ctx.db, %{
-        session_key: "agent:flynn-target",
-        display_name: "Flynn target",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        session_key: "agent:carla-target",
+        display_name: "Carla target",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "claude",
@@ -765,7 +765,7 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
              Ledger.enqueue(ctx.db, %{
                session_key: target.session_key,
                message_id: "queued-message",
-               origin: "user:flynn",
+               origin: "user:carla",
                prompt: "queued prompt"
              })
 
@@ -775,7 +775,7 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
                "INSERT INTO turns " <>
                  "(sessionKey, messageId, origin, prompt, status, createdAt, startedAt) " <>
                  "VALUES (?1, ?2, ?3, ?4, 'running', ?5, ?6)",
-               [target.session_key, "target-message", "user:flynn", "active prompt", 1, 1]
+               [target.session_key, "target-message", "user:carla", "active prompt", 1, 1]
              )
 
     {:push, {:text, auth}, state} =
@@ -865,7 +865,7 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
     {:push, {:text, auth_bytes}, state} =
       inbound(%{"type" => "auth", "token" => ctx.device.token}, ctx.state)
 
-    assert %{"type" => "auth_result", "success" => true, "userId" => "flynn"} =
+    assert %{"type" => "auth_result", "success" => true, "userId" => "carla"} =
              JSON.decode!(auth_bytes)
 
     {:push, {:text, _ready}, state} =
@@ -1058,7 +1058,7 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
     retirement = %{
       "class" => "session.retired",
       "refs" => %{"sessionKey" => "agent:worker"},
-      "payload" => %{"sessionKey" => "agent:worker", "ownerUserId" => "flynn"}
+      "payload" => %{"sessionKey" => "agent:worker", "ownerUserId" => "carla"}
     }
 
     Hub.publish(ctx.hub, retirement)
@@ -1247,11 +1247,11 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
   test "condition facts share owner visibility and critical state is admin-only", ctx do
     fact = %{
       "class" => "condition_fact.filed",
-      "refs" => %{"principal" => "user:flynn"},
-      "payload" => %{"factId" => 1, "origin" => "user:flynn"}
+      "refs" => %{"principal" => "user:carla"},
+      "payload" => %{"factId" => 1, "origin" => "user:carla"}
     }
 
-    assert Tightbeam.StateVisibility.visible?(ctx.db, fact, "flynn", false)
+    assert Tightbeam.StateVisibility.visible?(ctx.db, fact, "carla", false)
     refute Tightbeam.StateVisibility.visible?(ctx.db, fact, "other", false)
 
     critical = %{
@@ -1260,8 +1260,8 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
       "payload" => %{"sessionKey" => "agent:worker"}
     }
 
-    assert Tightbeam.StateVisibility.visible?(ctx.db, critical, "flynn", true)
-    refute Tightbeam.StateVisibility.visible?(ctx.db, critical, "flynn", false)
+    assert Tightbeam.StateVisibility.visible?(ctx.db, critical, "carla", true)
+    refute Tightbeam.StateVisibility.visible?(ctx.db, critical, "carla", false)
   end
 
   # Session writes hand their committed rows to the hub registered under the
@@ -1371,13 +1371,13 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
         ctx.db,
         """
         INSERT INTO work_items(id,title,ownerUserId,state,createdByUser,createdAt)
-        VALUES (?1,'Socket fixture','flynn','open','flynn',1)
+        VALUES (?1,'Socket fixture','carla','open','carla',1)
         """,
         [id]
       )
 
     payload =
-      StateResources.query_work_item(ctx.db, id, %{principal: {:user, "flynn"}})
+      StateResources.query_work_item(ctx.db, id, %{principal: {:user, "carla"}})
       |> StateResources.work_item()
 
     %{
@@ -1385,7 +1385,7 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
       "resource" => "work-items",
       "op" => "upsert",
       "occurredAt" => 1,
-      "refs" => %{"workItemId" => id, "ownerUserId" => "flynn"},
+      "refs" => %{"workItemId" => id, "ownerUserId" => "carla"},
       "payload" => payload
     }
   end

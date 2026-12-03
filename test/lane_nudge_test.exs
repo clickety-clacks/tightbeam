@@ -11,14 +11,14 @@ defmodule Tightbeam.LaneNudgeTest do
 
     :ok =
       DB.execute(db, """
-      INSERT INTO users (userId,isAdmin,createdAt) VALUES ('mike',1,1);
+      INSERT INTO users (userId,isAdmin,createdAt) VALUES ('nora',1,1);
       INSERT INTO sessions
         (sessionKey,displayName,ownerUserId,origin,spawnedBy,archetype,
          harness,provider,model,thinkingLevel,host,createdAt,updatedAt)
       VALUES
-        ('k1','K1','mike','user:mike','k1','default','claude','anthropic',
+        ('k1','K1','nora','user:nora','k1','default','claude','anthropic',
          'claude-sonnet-5','medium','testhost',1,1),
-        ('k2','K2','mike','user:mike','k1','default','claude','anthropic',
+        ('k2','K2','nora','user:nora','k1','default','claude','anthropic',
          'claude-sonnet-5','medium','testhost',2,2);
       """)
 

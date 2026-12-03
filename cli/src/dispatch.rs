@@ -4973,9 +4973,9 @@ mod tests {
                 "--wait-reason",
                 "Waiting for decision",
                 "--as-user",
-                "flynn"
+                "carla"
             ]),
-            r#"{"asUser":"flynn","verb":"work-item-wait","params":{"workItemId":"wi_1","waitReason":"Waiting for decision","decisionRequestId":"dr_2"}}"#
+            r#"{"asUser":"carla","verb":"work-item-wait","params":{"workItemId":"wi_1","waitReason":"Waiting for decision","decisionRequestId":"dr_2"}}"#
         );
         assert_eq!(
             body(&[
@@ -4990,13 +4990,13 @@ mod tests {
                 "--wait-reason",
                 "Waiting for review",
                 "--as-user",
-                "flynn"
+                "carla"
             ]),
-            r#"{"asUser":"flynn","verb":"work-item-wait","params":{"workItemId":"wi_1","waitReason":"Waiting for review","afterMs":10800000,"conditionKind":"dependency-ready","conditionScope":"release-1"}}"#
+            r#"{"asUser":"carla","verb":"work-item-wait","params":{"workItemId":"wi_1","waitReason":"Waiting for review","afterMs":10800000,"conditionKind":"dependency-ready","conditionScope":"release-1"}}"#
         );
         assert_eq!(
-            body(&["work-item-wait-withdraw", "wi_1", "--as-user", "flynn"]),
-            r#"{"asUser":"flynn","verb":"work-item-wait-withdraw","params":{"workItemId":"wi_1"}}"#
+            body(&["work-item-wait-withdraw", "wi_1", "--as-user", "carla"]),
+            r#"{"asUser":"carla","verb":"work-item-wait-withdraw","params":{"workItemId":"wi_1"}}"#
         );
     }
 
@@ -5619,10 +5619,10 @@ mod tests {
             ],
         ] {
             let mut argv = argv;
-            argv.extend(["--owner", "flynn", "--as-process", "automation"]);
+            argv.extend(["--owner", "carla", "--as-process", "automation"]);
             let request: serde_json::Value = serde_json::from_str(&body(&argv)).unwrap();
             assert_eq!(request["asProcess"], "automation");
-            assert_eq!(request["params"]["ownerUserId"], "flynn");
+            assert_eq!(request["params"]["ownerUserId"], "carla");
             assert!(request.get("asUser").is_none());
         }
     }
@@ -5633,7 +5633,7 @@ mod tests {
             "artifact-content-fetch",
             "art_fixture",
             "--as-user",
-            "flynn",
+            "carla",
         ]))
         .unwrap();
         assert_eq!(request.path, "/agent/dispatch");
@@ -5641,7 +5641,7 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&request.body_json).unwrap(),
             serde_json::json!({
                 "verb": "artifact-content-fetch",
-                "asUser": "flynn",
+                "asUser": "carla",
                 "params": {"artifactId": "art_fixture"}
             })
         );
@@ -5907,9 +5907,9 @@ mod tests {
                 "--adapter-key",
                 "claude:shared@worker",
                 "--as-user",
-                "flynn"
+                "carla"
             ]),
-            r#"{"asUser":"flynn","verb":"harness-process-settle","params":{"launchId":"launch-one","adapterKey":"claude:shared@worker"}}"#
+            r#"{"asUser":"carla","verb":"harness-process-settle","params":{"launchId":"launch-one","adapterKey":"claude:shared@worker"}}"#
         );
     }
 
@@ -5928,8 +5928,8 @@ mod tests {
     #[test]
     fn builds_harness_process_list_request() {
         assert_eq!(
-            body(&["harness-process", "list", "--as-user", "flynn"]),
-            r#"{"asUser":"flynn","verb":"harness-processes","params":{}}"#
+            body(&["harness-process", "list", "--as-user", "carla"]),
+            r#"{"asUser":"carla","verb":"harness-processes","params":{}}"#
         );
     }
 
@@ -5990,8 +5990,8 @@ mod tests {
     #[test]
     fn add_user_builds_the_ordinary_authenticated_gateway_request() {
         assert_eq!(
-            body(&["add-user", "guest", "--admin", "--as-user", "flynn"]),
-            r#"{"asUser":"flynn","verb":"add-user","params":{"userId":"guest","isAdmin":true}}"#
+            body(&["add-user", "guest", "--admin", "--as-user", "carla"]),
+            r#"{"asUser":"carla","verb":"add-user","params":{"userId":"guest","isAdmin":true}}"#
         );
     }
 
@@ -6006,7 +6006,7 @@ mod tests {
         let retry_call = parse(&["harklight-retry", "--all"]);
         assert!(requires_session_discovery(&retry_call));
 
-        let explicit_user = parse(&["add-user", "guest", "--as-user", "flynn"]);
+        let explicit_user = parse(&["add-user", "guest", "--as-user", "carla"]);
         assert!(!requires_session_discovery(&explicit_user));
     }
 
@@ -6331,9 +6331,9 @@ mod tests {
                 "--prompt",
                 "go",
                 "--as-user",
-                "flynn"
+                "carla"
             ]),
-            r#"{"asUser":"flynn","verb":"wake","role":"reviewer","params":{"prompt":"go"}}"#
+            r#"{"asUser":"carla","verb":"wake","role":"reviewer","params":{"prompt":"go"}}"#
         );
 
         assert_eq!(
@@ -6369,7 +6369,7 @@ mod tests {
             body(&[
                 "wake",
                 "--user",
-                "mike",
+                "nora",
                 "--prompt",
                 "go",
                 "--at",
@@ -6377,35 +6377,35 @@ mod tests {
                 "--as-process",
                 "cron"
             ]),
-            r#"{"asProcess":"cron","verb":"wake","userId":"mike","params":{"prompt":"go","at":123}}"#
+            r#"{"asProcess":"cron","verb":"wake","userId":"nora","params":{"prompt":"go","at":123}}"#
         );
         assert_eq!(
             body(&[
                 "wake",
                 "--user",
-                "mike",
+                "nora",
                 "--prompt",
                 "go",
                 "--at",
                 "+1",
                 "--as-user",
-                "flynn"
+                "carla"
             ]),
-            r#"{"asUser":"flynn","verb":"wake","userId":"mike","params":{"prompt":"go","at":1}}"#
+            r#"{"asUser":"carla","verb":"wake","userId":"nora","params":{"prompt":"go","at":1}}"#
         );
         assert_eq!(
             body(&[
                 "wake",
                 "--user",
-                "mike",
+                "nora",
                 "--prompt",
                 "go",
                 "--at",
                 "0x10",
                 "--as-user",
-                "flynn"
+                "carla"
             ]),
-            r#"{"asUser":"flynn","verb":"wake","userId":"mike","params":{"prompt":"go","at":16}}"#
+            r#"{"asUser":"carla","verb":"wake","userId":"nora","params":{"prompt":"go","at":16}}"#
         );
         assert_eq!(
             body(&[
@@ -6564,9 +6564,9 @@ mod tests {
                 "--key",
                 "k1",
                 "--as-user",
-                "flynn"
+                "carla"
             ]),
-            r#"{"asUser":"flynn","verb":"spawn","params":{"displayName":"Reviewer","idempotencyKey":"k1","archetype":"worker","harness":"codex","model":"gpt","effort":"high","context":"1m","handle":"reviewer","host":"lab1"}}"#
+            r#"{"asUser":"carla","verb":"spawn","params":{"displayName":"Reviewer","idempotencyKey":"k1","archetype":"worker","harness":"codex","model":"gpt","effort":"high","context":"1m","handle":"reviewer","host":"lab1"}}"#
         );
 
         // A flag NAMED but left empty is a real selection — "the vendor's
@@ -6590,9 +6590,9 @@ mod tests {
                 "--key",
                 "k1",
                 "--as-user",
-                "flynn"
+                "carla"
             ]),
-            r#"{"asUser":"flynn","verb":"spawn","params":{"displayName":"Reviewer","idempotencyKey":"k1","archetype":"worker","harness":"codex","model":"gpt","context":null}}"#
+            r#"{"asUser":"carla","verb":"spawn","params":{"displayName":"Reviewer","idempotencyKey":"k1","archetype":"worker","harness":"codex","model":"gpt","context":null}}"#
         );
 
         assert_eq!(
@@ -6626,12 +6626,12 @@ mod tests {
                 "--key",
                 "k1",
                 "--as-user",
-                "flynn"
+                "carla"
             ]),
-            r#"{"asUser":"flynn","verb":"spawn","params":{"displayName":"Reviewer","idempotencyKey":"k1","archetype":"worker","harness":"codex","model":"gpt"}}"#
+            r#"{"asUser":"carla","verb":"spawn","params":{"displayName":"Reviewer","idempotencyKey":"k1","archetype":"worker","harness":"codex","model":"gpt"}}"#
         );
         let command = Command::IdentityEdit {
-            identity: Identity::User("flynn".to_owned()),
+            identity: Identity::User("carla".to_owned()),
             idempotency_key: "identity-edit-1".to_owned(),
             archetype: "coder".to_owned(),
             manifest: false,
@@ -6641,7 +6641,7 @@ mod tests {
         };
         assert_eq!(
             build_request(&command).unwrap().body_json,
-            r#"{"asUser":"flynn","verb":"identity-edit","params":{"idempotencyKey":"identity-edit-1","archetype":"coder","manifest":false,"remove":false,"skill":"swift","content":"line one\nline two"}}"#
+            r#"{"asUser":"carla","verb":"identity-edit","params":{"idempotencyKey":"identity-edit-1","archetype":"coder","manifest":false,"remove":false,"skill":"swift","content":"line one\nline two"}}"#
         );
     }
 
@@ -6675,9 +6675,9 @@ mod tests {
                 "--session",
                 "agent:writer:app",
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
-            r#"{"asUser":"flynn","verb":"artifacts","params":{"workItemId":"wi_1","sessionKey":"agent:writer:app"}}"#
+            r#"{"asUser":"carla","verb":"artifacts","params":{"workItemId":"wi_1","sessionKey":"agent:writer:app"}}"#
         );
     }
 
@@ -6727,9 +6727,9 @@ mod tests {
                 "--files",
                 "[\"lib/a.ex\",\"test/a_test.exs\"]",
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
-            r#"{"asUser":"flynn","verb":"assign","role":"builder","params":{"subject":"ship","idempotencyKey":"idem","workItemId":"wi_1","reviews":"asg_parent","effectKind":"policy","files":["lib/a.ex","test/a_test.exs"]}}"#
+            r#"{"asUser":"carla","verb":"assign","role":"builder","params":{"subject":"ship","idempotencyKey":"idem","workItemId":"wi_1","reviews":"asg_parent","effectKind":"policy","files":["lib/a.ex","test/a_test.exs"]}}"#
         );
         assert_eq!(
             body(&[
@@ -6749,9 +6749,9 @@ mod tests {
                 "--key",
                 "idem",
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
-            r#"{"asUser":"flynn","verb":"dispatch","sessionKey":"agent:builder","params":{"subject":"ship","brief":"Please ship it.","workItemId":"wi_1","effectKind":"release","workdirRoot":"checkout","idempotencyKey":"idem"}}"#
+            r#"{"asUser":"carla","verb":"dispatch","sessionKey":"agent:builder","params":{"subject":"ship","brief":"Please ship it.","workItemId":"wi_1","effectKind":"release","workdirRoot":"checkout","idempotencyKey":"idem"}}"#
         );
 
         assert_eq!(
@@ -6825,9 +6825,9 @@ mod tests {
                 "--rationale",
                 "ship 013 first",
                 "--as-user",
-                "mike",
+                "nora",
             ]),
-            r#"{"asUser":"mike","verb":"operator-rule","params":{"request":"dr_1","decision":"accept","rationale":"ship 013 first"}}"#
+            r#"{"asUser":"nora","verb":"operator-rule","params":{"request":"dr_1","decision":"accept","rationale":"ship 013 first"}}"#
         );
         assert_eq!(
             body(&[
@@ -6922,9 +6922,9 @@ mod tests {
                 "--state",
                 "all",
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
-            r#"{"asUser":"flynn","verb":"assignments","sessionKey":"s1","params":{"state":"all"}}"#
+            r#"{"asUser":"carla","verb":"assignments","sessionKey":"s1","params":{"state":"all"}}"#
         );
     }
 
@@ -6937,9 +6937,9 @@ mod tests {
                 "--fact-id",
                 "42",
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
-            r#"{"asUser":"flynn","verb":"assignment-get","params":{"assignmentId":"assignment-example","factId":42}}"#
+            r#"{"asUser":"carla","verb":"assignment-get","params":{"assignmentId":"assignment-example","factId":42}}"#
         );
         assert_eq!(
             body(&["assignment-get", "assignment-example"]),
@@ -6990,9 +6990,9 @@ mod tests {
                 "--verdict",
                 "verified",
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
-            r#"{"asUser":"flynn","verb":"attest","params":{"assignmentId":"asg_1","kind":"verdict","verdictKind":"verified"}}"#
+            r#"{"asUser":"carla","verb":"attest","params":{"assignmentId":"asg_1","kind":"verdict","verdictKind":"verified"}}"#
         );
         assert_eq!(
             body(&["attests", "asg_1", "--as", "reviewer"]),
@@ -7041,9 +7041,9 @@ mod tests {
                 "--brief",
                 "Take delivery.",
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
-            r#"{"asUser":"flynn","verb":"work-item-handoff","params":{"title":"Ship","deliveryOwnerSessionKey":"agent:owner","brief":"Take delivery."}}"#
+            r#"{"asUser":"carla","verb":"work-item-handoff","params":{"title":"Ship","deliveryOwnerSessionKey":"agent:owner","brief":"Take delivery."}}"#
         );
         assert_eq!(
             body(&[
@@ -7070,15 +7070,15 @@ mod tests {
                 "--spec-sha256",
                 &sha,
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
             format!(
-                r#"{{"asUser":"flynn","verb":"work-item-create","params":{{"title":"Ship","specRefName":"spec.md","specRefSha256":"{sha}"}}}}"#
+                r#"{{"asUser":"carla","verb":"work-item-create","params":{{"title":"Ship","specRefName":"spec.md","specRefSha256":"{sha}"}}}}"#
             )
         );
         assert_eq!(
-            body(&["work-item-get", "wi_1", "--as-user", "flynn"]),
-            r#"{"asUser":"flynn","verb":"work-item-get","params":{"workItemId":"wi_1"}}"#
+            body(&["work-item-get", "wi_1", "--as-user", "carla"]),
+            r#"{"asUser":"carla","verb":"work-item-get","params":{"workItemId":"wi_1"}}"#
         );
         assert_eq!(
             body(&[
@@ -7087,9 +7087,9 @@ mod tests {
                 "--body",
                 "  Scope\n✓ \"ship\"\n",
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
-            r#"{"asUser":"flynn","verb":"work-item-update","params":{"workItemId":"wi_1","body":"  Scope\n✓ \"ship\"\n"}}"#
+            r#"{"asUser":"carla","verb":"work-item-update","params":{"workItemId":"wi_1","body":"  Scope\n✓ \"ship\"\n"}}"#
         );
         assert_eq!(
             body(&["work-item-update", "wi_1", "--body=--clear-body"]),
@@ -7105,8 +7105,8 @@ mod tests {
         );
 
         assert_eq!(
-            body(&["work-item-update", "wi_1", "--as-user", "flynn"]),
-            r#"{"asUser":"flynn","verb":"work-item-update","params":{"workItemId":"wi_1"}}"#
+            body(&["work-item-update", "wi_1", "--as-user", "carla"]),
+            r#"{"asUser":"carla","verb":"work-item-update","params":{"workItemId":"wi_1"}}"#
         );
         assert_eq!(
             body(&[
@@ -7117,10 +7117,10 @@ mod tests {
                 "--spec-sha256",
                 &sha,
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
             format!(
-                r#"{{"asUser":"flynn","verb":"work-item-update","params":{{"workItemId":"wi_1","title":"Retitled","specRefSha256":"{sha}"}}}}"#
+                r#"{{"asUser":"carla","verb":"work-item-update","params":{{"workItemId":"wi_1","title":"Retitled","specRefSha256":"{sha}"}}}}"#
             )
         );
         assert_eq!(
@@ -7136,10 +7136,10 @@ mod tests {
                 "--priority",
                 "7",
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
             format!(
-                r#"{{"asUser":"flynn","verb":"work-item-update","params":{{"workItemId":"wi_1","title":"Together","specRefName":"governing.md","specRefSha256":"{sha}","priority":7}}}}"#
+                r#"{{"asUser":"carla","verb":"work-item-update","params":{{"workItemId":"wi_1","title":"Together","specRefName":"governing.md","specRefSha256":"{sha}","priority":7}}}}"#
             )
         );
         assert_eq!(
@@ -7151,10 +7151,10 @@ mod tests {
                 "--spec-sha256",
                 class_a_sha,
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
             format!(
-                r#"{{"asUser":"flynn","verb":"work-item-update","params":{{"workItemId":"wi_6d418db1-26b4-4ad0-9886-86e757e93342","specRefName":"patrol-failure-classification-and-escalation-v1.md","specRefSha256":"{class_a_sha}"}}}}"#
+                r#"{{"asUser":"carla","verb":"work-item-update","params":{{"workItemId":"wi_6d418db1-26b4-4ad0-9886-86e757e93342","specRefName":"patrol-failure-classification-and-escalation-v1.md","specRefSha256":"{class_a_sha}"}}}}"#
             )
         );
         assert_eq!(
@@ -7163,13 +7163,13 @@ mod tests {
                 "wi_1",
                 "--clear-spec-ref",
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
-            r#"{"asUser":"flynn","verb":"work-item-update","params":{"workItemId":"wi_1","specRefName":null,"specRefSha256":null}}"#
+            r#"{"asUser":"carla","verb":"work-item-update","params":{"workItemId":"wi_1","specRefName":null,"specRefSha256":null}}"#
         );
         assert_eq!(
-            body(&["work-item-trace", "wi_1", "--as-user", "flynn"]),
-            r#"{"asUser":"flynn","verb":"work-item-trace","params":{"workItemId":"wi_1"}}"#
+            body(&["work-item-trace", "wi_1", "--as-user", "carla"]),
+            r#"{"asUser":"carla","verb":"work-item-trace","params":{"workItemId":"wi_1"}}"#
         );
         assert_eq!(
             body(&[
@@ -7179,9 +7179,9 @@ mod tests {
                 "--key",
                 "k1",
                 "--as-user",
-                "flynn"
+                "carla"
             ]),
-            r#"{"asUser":"flynn","verb":"work-item-create","params":{"title":"Ship","idempotencyKey":"k1"}}"#
+            r#"{"asUser":"carla","verb":"work-item-create","params":{"title":"Ship","idempotencyKey":"k1"}}"#
         );
         assert_eq!(
             body(&[
@@ -7191,9 +7191,9 @@ mod tests {
                 "--priority",
                 "7",
                 "--as-user",
-                "flynn"
+                "carla"
             ]),
-            r#"{"asUser":"flynn","verb":"work-item-create","params":{"title":"Urgent","priority":7}}"#
+            r#"{"asUser":"carla","verb":"work-item-create","params":{"title":"Urgent","priority":7}}"#
         );
         assert_eq!(
             body(&[
@@ -7202,9 +7202,9 @@ mod tests {
                 "--priority",
                 "2",
                 "--as-user",
-                "flynn"
+                "carla"
             ]),
-            r#"{"asUser":"flynn","verb":"work-item-update","params":{"workItemId":"wi_1","priority":2}}"#
+            r#"{"asUser":"carla","verb":"work-item-update","params":{"workItemId":"wi_1","priority":2}}"#
         );
         assert_eq!(
             body(&[
@@ -7214,9 +7214,9 @@ mod tests {
                 "--priority",
                 "1",
                 "--as-user",
-                "flynn"
+                "carla"
             ]),
-            r#"{"asUser":"flynn","verb":"work-item-update","params":{"workItemId":"wi_1","specRefName":null,"specRefSha256":null,"priority":1}}"#
+            r#"{"asUser":"carla","verb":"work-item-update","params":{"workItemId":"wi_1","specRefName":null,"specRefSha256":null,"priority":1}}"#
         );
         assert_eq!(
             body(&[
@@ -7230,12 +7230,12 @@ mod tests {
             r#"{"asUser":"fixture-user","verb":"work-item-icebox","params":{"workItemId":"wi_1","reason":"waiting on a decision"}}"#
         );
         assert_eq!(
-            body(&["work-item-reopen", "wi_1", "--as-user", "flynn"]),
-            r#"{"asUser":"flynn","verb":"work-item-reopen","params":{"workItemId":"wi_1"}}"#
+            body(&["work-item-reopen", "wi_1", "--as-user", "carla"]),
+            r#"{"asUser":"carla","verb":"work-item-reopen","params":{"workItemId":"wi_1"}}"#
         );
         assert_eq!(
-            body(&["work-item-close", "wi_1", "--as-user", "flynn"]),
-            r#"{"asUser":"flynn","verb":"work-item-close","params":{"workItemId":"wi_1"}}"#
+            body(&["work-item-close", "wi_1", "--as-user", "carla"]),
+            r#"{"asUser":"carla","verb":"work-item-close","params":{"workItemId":"wi_1"}}"#
         );
         assert_eq!(
             body(&[
@@ -7244,9 +7244,9 @@ mod tests {
                 "--reason",
                 "cannot repro",
                 "--as-user",
-                "flynn"
+                "carla"
             ]),
-            r#"{"asUser":"flynn","verb":"work-item-fail","params":{"workItemId":"wi_1","reason":"cannot repro"}}"#
+            r#"{"asUser":"carla","verb":"work-item-fail","params":{"workItemId":"wi_1","reason":"cannot repro"}}"#
         );
     }
 
@@ -7254,12 +7254,12 @@ mod tests {
     fn builds_byte_exact_durable_topline_bodies() {
         for (argv, expected) in [
             (
-                &["toplines", "--state", "open", "--as-user", "flynn"][..],
-                r#"{"asUser":"flynn","verb":"toplines","params":{"state":"open"}}"#,
+                &["toplines", "--state", "open", "--as-user", "carla"][..],
+                r#"{"asUser":"carla","verb":"toplines","params":{"state":"open"}}"#,
             ),
             (
-                &["topline", "tl_1", "--history", "--as-user", "flynn"][..],
-                r#"{"asUser":"flynn","verb":"topline","params":{"toplineId":"tl_1","history":true}}"#,
+                &["topline", "tl_1", "--history", "--as-user", "carla"][..],
+                r#"{"asUser":"carla","verb":"topline","params":{"toplineId":"tl_1","history":true}}"#,
             ),
             (
                 &[
@@ -7270,9 +7270,9 @@ mod tests {
                     "--key",
                     "k",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"topline-work-leave-unlinked","params":{"workItemId":"wi_1","reason":"why","idempotencyKey":"k"}}"#,
+                r#"{"asUser":"carla","verb":"topline-work-leave-unlinked","params":{"workItemId":"wi_1","reason":"why","idempotencyKey":"k"}}"#,
             ),
             (
                 &[
@@ -7280,9 +7280,9 @@ mod tests {
                     "--state",
                     "resolved",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"topline-placement-list","params":{"state":"resolved"}}"#,
+                r#"{"asUser":"carla","verb":"topline-placement-list","params":{"state":"resolved"}}"#,
             ),
             (
                 &[
@@ -7292,9 +7292,9 @@ mod tests {
                     "--key",
                     "k",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"topline-create","params":{"title":"Ship","idempotencyKey":"k"}}"#,
+                r#"{"asUser":"carla","verb":"topline-create","params":{"title":"Ship","idempotencyKey":"k"}}"#,
             ),
             (
                 &[
@@ -7307,9 +7307,9 @@ mod tests {
                     "--key",
                     "k",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"topline-update","params":{"toplineId":"tl_1","title":"Ship","reason":"why","idempotencyKey":"k"}}"#,
+                r#"{"asUser":"carla","verb":"topline-update","params":{"toplineId":"tl_1","title":"Ship","reason":"why","idempotencyKey":"k"}}"#,
             ),
             (
                 &[
@@ -7320,9 +7320,9 @@ mod tests {
                     "--key",
                     "k",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"topline-close","params":{"toplineId":"tl_1","reason":"why","idempotencyKey":"k"}}"#,
+                r#"{"asUser":"carla","verb":"topline-close","params":{"toplineId":"tl_1","reason":"why","idempotencyKey":"k"}}"#,
             ),
             (
                 &[
@@ -7333,9 +7333,9 @@ mod tests {
                     "--key",
                     "k",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"topline-reopen","params":{"toplineId":"tl_1","reason":"why","idempotencyKey":"k"}}"#,
+                r#"{"asUser":"carla","verb":"topline-reopen","params":{"toplineId":"tl_1","reason":"why","idempotencyKey":"k"}}"#,
             ),
             (
                 &[
@@ -7347,9 +7347,9 @@ mod tests {
                     "--key",
                     "k",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"topline-link-work","params":{"toplineId":"tl_1","workItemId":"wi_1","reason":"why","idempotencyKey":"k"}}"#,
+                r#"{"asUser":"carla","verb":"topline-link-work","params":{"toplineId":"tl_1","workItemId":"wi_1","reason":"why","idempotencyKey":"k"}}"#,
             ),
             (
                 &[
@@ -7360,9 +7360,9 @@ mod tests {
                     "--key",
                     "k",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"topline-unlink-work","params":{"membershipId":"tlm_1","reason":"why","idempotencyKey":"k"}}"#,
+                r#"{"asUser":"carla","verb":"topline-unlink-work","params":{"membershipId":"tlm_1","reason":"why","idempotencyKey":"k"}}"#,
             ),
             (
                 &[
@@ -7373,9 +7373,9 @@ mod tests {
                     "--key",
                     "k",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"topline-concern-create","params":{"toplineId":"tl_1","title":"Risk","idempotencyKey":"k"}}"#,
+                r#"{"asUser":"carla","verb":"topline-concern-create","params":{"toplineId":"tl_1","title":"Risk","idempotencyKey":"k"}}"#,
             ),
             (
                 &[
@@ -7387,9 +7387,9 @@ mod tests {
                     "--key",
                     "k",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"topline-concern-link-work","params":{"concernId":"tlc_1","workItemId":"wi_1","reason":"why","idempotencyKey":"k"}}"#,
+                r#"{"asUser":"carla","verb":"topline-concern-link-work","params":{"concernId":"tlc_1","workItemId":"wi_1","reason":"why","idempotencyKey":"k"}}"#,
             ),
             (
                 &[
@@ -7401,9 +7401,9 @@ mod tests {
                     "--key",
                     "k",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"topline-concern-unlink-work","params":{"concernId":"tlc_1","workItemId":"wi_1","reason":"why","idempotencyKey":"k"}}"#,
+                r#"{"asUser":"carla","verb":"topline-concern-unlink-work","params":{"concernId":"tlc_1","workItemId":"wi_1","reason":"why","idempotencyKey":"k"}}"#,
             ),
         ] {
             assert_eq!(body(argv), expected);
@@ -7413,8 +7413,8 @@ mod tests {
     #[test]
     fn builds_byte_exact_config_bodies() {
         assert_eq!(
-            body(&["config", "get", "default-archetype", "--as-user", "flynn"]),
-            r#"{"asUser":"flynn","verb":"config","params":{"action":"get","setting":"default-archetype"}}"#
+            body(&["config", "get", "default-archetype", "--as-user", "carla"]),
+            r#"{"asUser":"carla","verb":"config","params":{"action":"get","setting":"default-archetype"}}"#
         );
         assert_eq!(
             body(&[
@@ -7423,13 +7423,13 @@ mod tests {
                 "default-archetype",
                 "coder",
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
-            r#"{"asUser":"flynn","verb":"config","params":{"action":"set","setting":"default-archetype","value":"coder"}}"#
+            r#"{"asUser":"carla","verb":"config","params":{"action":"set","setting":"default-archetype","value":"coder"}}"#
         );
         assert_eq!(
-            body(&["config", "get", "default-priority", "--as-user", "flynn"]),
-            r#"{"asUser":"flynn","verb":"config","params":{"action":"get","setting":"default-priority"}}"#
+            body(&["config", "get", "default-priority", "--as-user", "carla"]),
+            r#"{"asUser":"carla","verb":"config","params":{"action":"get","setting":"default-priority"}}"#
         );
         assert_eq!(
             body(&[
@@ -7438,9 +7438,9 @@ mod tests {
                 "default-priority",
                 "6",
                 "--as-user",
-                "flynn"
+                "carla"
             ]),
-            r#"{"asUser":"flynn","verb":"config","params":{"action":"set","setting":"default-priority","value":6}}"#
+            r#"{"asUser":"carla","verb":"config","params":{"action":"set","setting":"default-priority","value":6}}"#
         );
     }
 
@@ -7467,9 +7467,9 @@ mod tests {
                 "--harness",
                 "claude",
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
-            r#"{"asUser":"flynn","verb":"host-env-list","params":{"host":"node-a","harness":"claude"}}"#
+            r#"{"asUser":"carla","verb":"host-env-list","params":{"host":"node-a","harness":"claude"}}"#
         );
         assert_eq!(
             body(&[
@@ -7480,9 +7480,9 @@ mod tests {
                 "claude",
                 "EXAMPLE_OVERLAY_VAR",
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
-            r#"{"asUser":"flynn","verb":"host-env-unset","params":{"host":"node-a","harness":"claude","name":"EXAMPLE_OVERLAY_VAR"}}"#
+            r#"{"asUser":"carla","verb":"host-env-unset","params":{"host":"node-a","harness":"claude","name":"EXAMPLE_OVERLAY_VAR"}}"#
         );
     }
 
@@ -7495,9 +7495,9 @@ mod tests {
                 "example-bundle/watch",
                 "EXAMPLE_SETTING=example",
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
-            r#"{"asUser":"flynn","verb":"host-env-set","params":{"sentinel":"example-bundle/watch","name":"EXAMPLE_SETTING","value":"example"}}"#
+            r#"{"asUser":"carla","verb":"host-env-set","params":{"sentinel":"example-bundle/watch","name":"EXAMPLE_SETTING","value":"example"}}"#
         );
         assert_eq!(
             body(&[
@@ -7507,9 +7507,9 @@ mod tests {
                 "--sentinel",
                 "watch",
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
-            r#"{"asUser":"flynn","verb":"host-env-list","params":{"sentinel":"watch","host":"example-host"}}"#
+            r#"{"asUser":"carla","verb":"host-env-list","params":{"sentinel":"watch","host":"example-host"}}"#
         );
         assert_eq!(
             body(&[
@@ -7518,13 +7518,13 @@ mod tests {
                 "watch",
                 "EXAMPLE_SETTING",
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
-            r#"{"asUser":"flynn","verb":"host-env-unset","params":{"sentinel":"watch","name":"EXAMPLE_SETTING"}}"#
+            r#"{"asUser":"carla","verb":"host-env-unset","params":{"sentinel":"watch","name":"EXAMPLE_SETTING"}}"#
         );
         assert_eq!(
-            body(&["sentinel", "enable", "watch", "--as-user", "flynn"]),
-            r#"{"asUser":"flynn","verb":"sentinel-enable","params":{"name":"watch"}}"#
+            body(&["sentinel", "enable", "watch", "--as-user", "carla"]),
+            r#"{"asUser":"carla","verb":"sentinel-enable","params":{"name":"watch"}}"#
         );
         assert_eq!(
             body(&[
@@ -7532,17 +7532,17 @@ mod tests {
                 "disable",
                 "example-bundle/watch",
                 "--as-user",
-                "flynn"
+                "carla"
             ]),
-            r#"{"asUser":"flynn","verb":"sentinel-disable","params":{"name":"example-bundle/watch"}}"#
+            r#"{"asUser":"carla","verb":"sentinel-disable","params":{"name":"example-bundle/watch"}}"#
         );
         assert_eq!(
-            body(&["sentinel", "list", "--as-user", "flynn"]),
-            r#"{"asUser":"flynn","verb":"sentinel-list","params":{}}"#
+            body(&["sentinel", "list", "--as-user", "carla"]),
+            r#"{"asUser":"carla","verb":"sentinel-list","params":{}}"#
         );
         assert_eq!(
-            body(&["sentinel", "events", "--as-user", "flynn"]),
-            r#"{"asUser":"flynn","verb":"sentinel-events","params":{}}"#
+            body(&["sentinel", "events", "--as-user", "carla"]),
+            r#"{"asUser":"carla","verb":"sentinel-events","params":{}}"#
         );
         assert_eq!(
             body(&[
@@ -7570,23 +7570,23 @@ mod tests {
                 "--where",
                 "channel=!a:x",
                 "--where",
-                "who=@mike:x",
+                "who=@nora:x",
                 "--as",
                 "reader",
             ]),
-            r#"{"as":"reader","verb":"sentinel-subscribe","params":{"event":"sample/demo/ping","where":["channel=!a:x","who=@mike:x"],"mode":"standing"}}"#
+            r#"{"as":"reader","verb":"sentinel-subscribe","params":{"event":"sample/demo/ping","where":["channel=!a:x","who=@nora:x"],"mode":"standing"}}"#
         );
         assert_eq!(
-            body(&["sentinel", "subscriptions", "--as-user", "flynn"]),
-            r#"{"asUser":"flynn","verb":"sentinel-subscriptions","params":{}}"#
+            body(&["sentinel", "subscriptions", "--as-user", "carla"]),
+            r#"{"asUser":"carla","verb":"sentinel-subscriptions","params":{}}"#
         );
         assert_eq!(
-            body(&["sentinel", "unsubscribe", "sub_1", "--as-user", "flynn"]),
-            r#"{"asUser":"flynn","verb":"sentinel-unsubscribe","params":{"subscriptionId":"sub_1"}}"#
+            body(&["sentinel", "unsubscribe", "sub_1", "--as-user", "carla"]),
+            r#"{"asUser":"carla","verb":"sentinel-unsubscribe","params":{"subscriptionId":"sub_1"}}"#
         );
         assert_eq!(
-            body(&["kungfu", "setup", "example-bundle", "--as-user", "flynn"]),
-            r#"{"asUser":"flynn","verb":"kungfu-setup","params":{"name":"example-bundle"}}"#
+            body(&["kungfu", "setup", "example-bundle", "--as-user", "carla"]),
+            r#"{"asUser":"carla","verb":"kungfu-setup","params":{"name":"example-bundle"}}"#
         );
     }
 
@@ -7600,16 +7600,16 @@ mod tests {
                 "--dirs",
                 r#"["/tools/one","/tools/two"]"#,
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
-            r#"{"asUser":"flynn","verb":"host-toolchain-set","params":{"host":"node-a","dirs":["/tools/one","/tools/two"]}}"#
+            r#"{"asUser":"carla","verb":"host-toolchain-set","params":{"host":"node-a","dirs":["/tools/one","/tools/two"]}}"#
         );
     }
 
     #[test]
     fn onboarding_phase_names_the_machine_without_transporting_credentials() {
         let request = build_onboard_phase_request(
-            &Identity::User("flynn".to_owned()),
+            &Identity::User("carla".to_owned()),
             "openai",
             "begin",
             "subscription",
@@ -7621,7 +7621,7 @@ mod tests {
 
         assert_eq!(
             request.body_json,
-            r#"{"asUser":"flynn","verb":"onboard","params":{"provider":"openai","phase":"begin","kind":"subscription","machine":"work-1"}}"#
+            r#"{"asUser":"carla","verb":"onboard","params":{"provider":"openai","phase":"begin","kind":"subscription","machine":"work-1"}}"#
         );
         assert!(!request.body_json.contains("auth.json"));
         assert!(!request.body_json.contains("token"));
@@ -7630,7 +7630,7 @@ mod tests {
         // new. The key itself is staged on the host being onboarded and never
         // crosses the wire, exactly as the subscription credential never does.
         let keyed = build_onboard_phase_request(
-            &Identity::User("flynn".to_owned()),
+            &Identity::User("carla".to_owned()),
             "anthropic",
             "finish",
             "apiKey",
@@ -7642,12 +7642,12 @@ mod tests {
 
         assert_eq!(
             keyed.body_json,
-            r#"{"asUser":"flynn","verb":"onboard","params":{"provider":"anthropic","phase":"finish","kind":"apiKey","machine":"work-1","leaseId":"lease-7"}}"#
+            r#"{"asUser":"carla","verb":"onboard","params":{"provider":"anthropic","phase":"finish","kind":"apiKey","machine":"work-1","leaseId":"lease-7"}}"#
         );
         assert!(!keyed.body_json.contains("sk-"));
 
         let daemon = build_onboard_phase_request(
-            &Identity::User("flynn".to_owned()),
+            &Identity::User("carla".to_owned()),
             "opencode-go",
             "begin",
             "apiKey",
@@ -7659,7 +7659,7 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&daemon.body_json).unwrap(),
             serde_json::json!({
-                "asUser": "flynn",
+                "asUser": "carla",
                 "verb": "onboard",
                 "params": {
                     "provider": "opencode-go",
@@ -7687,9 +7687,9 @@ mod tests {
                     "--key",
                     "retire-k",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"retire","sessionKey":"agent:r","params":{"idempotencyKey":"retire-k"}}"#,
+                r#"{"asUser":"carla","verb":"retire","sessionKey":"agent:r","params":{"idempotencyKey":"retire-k"}}"#,
             ),
             (
                 &[
@@ -7698,9 +7698,9 @@ mod tests {
                     "agent:r",
                     "--keep-open-descendants",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"retire","sessionKey":"agent:r","params":{"keepOpenDescendants":true}}"#,
+                r#"{"asUser":"carla","verb":"retire","sessionKey":"agent:r","params":{"keepOpenDescendants":true}}"#,
             ),
             (
                 &[
@@ -7709,9 +7709,9 @@ mod tests {
                     "agent:r",
                     "--acknowledge-loss",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"retire","sessionKey":"agent:r","params":{"acknowledgeLoss":true}}"#,
+                r#"{"asUser":"carla","verb":"retire","sessionKey":"agent:r","params":{"acknowledgeLoss":true}}"#,
             ),
             (
                 &[
@@ -7720,9 +7720,9 @@ mod tests {
                     "agent:r",
                     "--dry-run",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"retire","sessionKey":"agent:r","params":{"dryRun":true}}"#,
+                r#"{"asUser":"carla","verb":"retire","sessionKey":"agent:r","params":{"dryRun":true}}"#,
             ),
             (
                 &[
@@ -7732,21 +7732,21 @@ mod tests {
                     "--session",
                     "agent:successor",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"role-bind","params":{"name":"product-office","sessionKey":"agent:successor"}}"#,
+                r#"{"asUser":"carla","verb":"role-bind","params":{"name":"product-office","sessionKey":"agent:successor"}}"#,
             ),
             (
                 &["cancel-wake", "wake-1", "--as-process", "cron"][..],
                 r#"{"asProcess":"cron","verb":"wake","params":{"cancelWakeId":"wake-1"}}"#,
             ),
             (
-                &["identity", "status", "--as-user", "flynn"][..],
-                r#"{"asUser":"flynn","verb":"identity-status","params":{}}"#,
+                &["identity", "status", "--as-user", "carla"][..],
+                r#"{"asUser":"carla","verb":"identity-status","params":{}}"#,
             ),
             (
-                &["identity", "apply", "agent:coder:app", "--as-user", "flynn"][..],
-                r#"{"asUser":"flynn","verb":"identity-apply","params":{"all":false,"sessionKey":"agent:coder:app"}}"#,
+                &["identity", "apply", "agent:coder:app", "--as-user", "carla"][..],
+                r#"{"asUser":"carla","verb":"identity-apply","params":{"all":false,"sessionKey":"agent:coder:app"}}"#,
             ),
             (
                 &[
@@ -7755,13 +7755,13 @@ mod tests {
                     "agent:retired",
                     "default",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"identity-repoint","sessionKey":"agent:retired","params":{"archetype":"default"}}"#,
+                r#"{"asUser":"carla","verb":"identity-repoint","sessionKey":"agent:retired","params":{"archetype":"default"}}"#,
             ),
             (
-                &["kungfu", "list", "--as-user", "flynn"][..],
-                r#"{"asUser":"flynn","verb":"kungfu-list","params":{}}"#,
+                &["kungfu", "list", "--as-user", "carla"][..],
+                r#"{"asUser":"carla","verb":"kungfu-list","params":{}}"#,
             ),
             (
                 &[
@@ -7770,9 +7770,9 @@ mod tests {
                     "--key",
                     "learn-1",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"learn","params":{"idempotencyKey":"learn-1","name":"agentic-engineering"}}"#,
+                r#"{"asUser":"carla","verb":"learn","params":{"idempotencyKey":"learn-1","name":"agentic-engineering"}}"#,
             ),
             (
                 &[
@@ -7781,9 +7781,9 @@ mod tests {
                     "--key",
                     "unlearn-1",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"unlearn","params":{"idempotencyKey":"unlearn-1","name":"agentic-engineering"}}"#,
+                r#"{"asUser":"carla","verb":"unlearn","params":{"idempotencyKey":"unlearn-1","name":"agentic-engineering"}}"#,
             ),
             (
                 &[
@@ -7793,9 +7793,9 @@ mod tests {
                     "--key",
                     "relearn-1",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"identity-relearn","params":{"idempotencyKey":"relearn-1","action":"resolve"}}"#,
+                r#"{"asUser":"carla","verb":"identity-relearn","params":{"idempotencyKey":"relearn-1","action":"resolve"}}"#,
             ),
         ] {
             assert_eq!(body(args), expected);
@@ -8208,7 +8208,7 @@ mod tests {
         let bodies = RefCell::new(Vec::new());
         run_with(
             Command::IdentityApply {
-                identity: Identity::User("flynn".to_owned()),
+                identity: Identity::User("carla".to_owned()),
                 session_key: None,
                 all: true,
             },
@@ -8245,8 +8245,8 @@ mod tests {
         assert_eq!(
             *bodies.borrow(),
             vec![
-                r#"{"asUser":"flynn","verb":"identity-apply","params":{"all":true,"limit":100}}"#,
-                r#"{"asUser":"flynn","verb":"identity-apply","params":{"all":true,"limit":100,"cursor":"next-step"}}"#,
+                r#"{"asUser":"carla","verb":"identity-apply","params":{"all":true,"limit":100}}"#,
+                r#"{"asUser":"carla","verb":"identity-apply","params":{"all":true,"limit":100,"cursor":"next-step"}}"#,
             ]
         );
     }
@@ -8337,8 +8337,8 @@ mod tests {
         let catalog_calls = RefCell::new(Vec::new());
         let result = run_with(
             Command::Onboard {
-                identity: Identity::User("flynn".to_owned()),
-                owner_user_id: Some("flynn".to_owned()),
+                identity: Identity::User("carla".to_owned()),
+                owner_user_id: Some("carla".to_owned()),
                 provider: "openai".to_owned(),
                 api_key: false,
                 daemon_credential: false,
@@ -8357,7 +8357,7 @@ mod tests {
             },
             |endpoint, request, deadline| {
                 let body: serde_json::Value = serde_json::from_str(&request.body_json).unwrap();
-                assert_eq!(body["params"]["ownerUserId"], "flynn");
+                assert_eq!(body["params"]["ownerUserId"], "carla");
                 let phase = if request.body_json.contains(r#""phase":"begin""#) {
                     "begin"
                 } else if request.body_json.contains(r#""phase":"finish""#) {
@@ -8454,7 +8454,7 @@ mod tests {
         let phases = RefCell::new(Vec::new());
         let result = run_with(
             Command::Onboard {
-                identity: Identity::User("flynn".to_owned()),
+                identity: Identity::User("carla".to_owned()),
                 owner_user_id: None,
                 provider: "openai".to_owned(),
                 api_key: false,
@@ -8553,7 +8553,7 @@ mod tests {
             origin: Origin::Provisioned,
         };
         let request = build_onboard_phase_request(
-            &Identity::User("flynn".to_owned()),
+            &Identity::User("carla".to_owned()),
             "openai",
             "finish",
             "subscription",
@@ -9878,8 +9878,8 @@ mod tests {
     #[test]
     fn breathing_serializes_typed_non_session_target_params() {
         assert_eq!(
-            body(&["breathing", "assignment", "asg_1", "--as-user", "flynn"]),
-            r#"{"asUser":"flynn","verb":"breathing","params":{"targetKind":"assignment","targetId":"asg_1"}}"#
+            body(&["breathing", "assignment", "asg_1", "--as-user", "carla"]),
+            r#"{"asUser":"carla","verb":"breathing","params":{"targetKind":"assignment","targetId":"asg_1"}}"#
         );
     }
 }
@@ -9909,7 +9909,7 @@ mod session_diagnose_tests {
             "--session",
             "seat",
             "--as-user",
-            "mike",
+            "nora",
             "--json",
         ])
         .unwrap();
@@ -9919,7 +9919,7 @@ mod session_diagnose_tests {
         assert!(request.receipt_base_override.is_none());
         assert_eq!(
             serde_json::from_str::<Value>(&request.body_json).unwrap(),
-            serde_json::json!({"asUser":"mike", "sessionKey":"seat"})
+            serde_json::json!({"asUser":"nora", "sessionKey":"seat"})
         );
         for (flag, field) in [("--as", "as"), ("--as-process", "asProcess")] {
             let parsed =
@@ -9937,13 +9937,13 @@ mod session_diagnose_tests {
             serde_json::json!({"sessionKey":"seat"})
         );
         for args in [
-            vec!["session-diagnose", "--as-user", "mike"],
+            vec!["session-diagnose", "--as-user", "nora"],
             vec![
                 "session-diagnose",
                 "--session",
                 "seat",
                 "--as-user",
-                "mike",
+                "nora",
                 "--all",
             ],
         ] {
@@ -10048,7 +10048,7 @@ mod session_diagnose_tests {
         for (status, body, expected) in [(200, "x".repeat(4097), "diagnostic_response_limit"),
             (503, r#"{"error":{"code":"CANARY_AUTH_SQL_229693e2","message":"CANARY_AUTH_SQL_229693e2"}}"#.to_owned(), "diagnostic_response_invalid")] {
             let (endpoint, worker) = fixture(status, body, Duration::ZERO);
-            let request = build_request(&command(&["session-diagnose", "--session", "seat", "--as-user", "mike"]).unwrap()).unwrap();
+            let request = build_request(&command(&["session-diagnose", "--session", "seat", "--as-user", "nora"]).unwrap()).unwrap();
             assert_eq!(send_to(&endpoint, &request).unwrap_err(), expected);
             let io = worker.join().expect("fixture thread panicked").expect(
                 "fixture must consume the complete request and write the complete response",
@@ -10086,7 +10086,7 @@ mod session_diagnose_tests {
             Duration::from_millis(2400),
         );
         let request = build_request(
-            &command(&["session-diagnose", "--session", "seat", "--as-user", "mike"]).unwrap(),
+            &command(&["session-diagnose", "--session", "seat", "--as-user", "nora"]).unwrap(),
         )
         .unwrap();
         let started = Instant::now();

@@ -2134,7 +2134,7 @@ defmodule Tightbeam.ModelCatalogTest do
       {local, :fresh} = ModelCatalog.get(@host, "claude", catalog)
       refute Enum.any?(local, &(&1.family == "satellite-only"))
 
-      # The eurisko method: the credential is read by the shell ON the owning
+      # The credential is read by the shell ON the owning
       # host, so no byte of it is in the argv, and each script says so literally.
       # The shell variable is `credential`, not `token`: this file holds whichever
       # KIND the host was onboarded on.

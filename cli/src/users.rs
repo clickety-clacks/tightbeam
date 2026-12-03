@@ -130,9 +130,9 @@ mod tests {
     fn local_empty_database_creates_the_first_user_as_admin() {
         let (root, path) = database();
         assert_eq!(
-            create_first_in(&path, "flynn", false, 42),
+            create_first_in(&path, "carla", false, 42),
             Ok(FirstUser::Created {
-                user_id: "flynn".to_owned(),
+                user_id: "carla".to_owned(),
                 is_admin: true,
                 created_at: 42
             })

@@ -15,7 +15,7 @@ alias Tightbeam.{ConditionFacts, DB, Devices, Model, Org, Schema, TerminalCreden
 try do
   :ok = Schema.ensure_all(db)
   :ok = TerminalCredentialFailure.ensure_schema(db)
-  Devices.add_user(db, "mike", true)
+  Devices.add_user(db, "nora", true)
 
   assert {:opened, incident} =
            TerminalCredentialFailure.open(db, %{
@@ -30,7 +30,7 @@ try do
   assert {:ok, [["pending", nil]]} =
            DB.query(
              db,
-             "SELECT state,messageId FROM terminal_credential_deliveries WHERE incidentId=?1 AND adminUserId='mike'",
+             "SELECT state,messageId FROM terminal_credential_deliveries WHERE incidentId=?1 AND adminUserId='nora'",
              [incident.id]
            )
 
@@ -54,11 +54,11 @@ try do
            )
 
   Org.create(db, %{
-    session_key: Org.personal_session_key("mike"),
+    session_key: Org.personal_session_key("nora"),
     display_name: "Main",
     kind: "main",
-    owner_user_id: "mike",
-    origin: "user:mike",
+    owner_user_id: "nora",
+    origin: "user:nora",
     archetype: "default",
     host: "testhost",
     harness: "codex",
@@ -69,13 +69,13 @@ try do
   assert {:ok, [["resolved", nil]]} =
            DB.query(
              db,
-             "SELECT state,messageId FROM terminal_credential_deliveries WHERE incidentId=?1 AND adminUserId='mike'",
+             "SELECT state,messageId FROM terminal_credential_deliveries WHERE incidentId=?1 AND adminUserId='nora'",
              [incident.id]
            )
 
   assert {:ok, [[0]]} =
            DB.query(db, "SELECT COUNT(*) FROM messages WHERE clientMessageId=?1", [
-             incident.statement_id <> ":mike"
+             incident.statement_id <> ":nora"
            ])
 after
   if Process.alive?(db), do: GenServer.stop(db)

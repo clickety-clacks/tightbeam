@@ -32,18 +32,18 @@ defmodule Tightbeam.RefixRequiresDiagnosisTest do
     })
 
     {:ok, _} =
-      DB.query(db, "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('flynn', 1, 1)")
+      DB.query(db, "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('carla', 1, 1)")
 
     holder = session(db, "fix-holder", "agentic-engineering.coder")
     recon = session(db, "recon-holder", "agentic-engineering.recon")
     po = session(db, "fix-po", "agentic-engineering.product-owner")
     pdo = session(db, "fix-pdo", "agentic-engineering.pdo")
-    Roles.create!(db, "recon", "flynn", recon.session_key)
-    Roles.create!(db, "product-owner:refix", "flynn", po.session_key)
+    Roles.create!(db, "recon", "carla", recon.session_key)
+    Roles.create!(db, "product-owner:refix", "carla", po.session_key)
 
     assert %{"changed" => true} =
              SessionPoAssociations.handle(db, %{
-               principal: {:user, "flynn"},
+               principal: {:user, "carla"},
                params: %{
                  session_key: pdo.session_key,
                  po_role: "product-owner:refix",
@@ -58,7 +58,7 @@ defmodule Tightbeam.RefixRequiresDiagnosisTest do
       )
 
     assert :initialized = Archetypes.init_identity!(base_dir)
-    assert {:ok, _revision} = Identity.learn!(base_dir, "agentic-engineering", "flynn")
+    assert {:ok, _revision} = Identity.learn!(base_dir, "agentic-engineering", "carla")
     _archetypes = Archetypes.load!(base_dir)
 
     handlers = Gateway.handlers(%{db: db, wake_tick_ms: 1_000})
@@ -121,8 +121,8 @@ defmodule Tightbeam.RefixRequiresDiagnosisTest do
       assert %{ok: true} =
                ctx.handlers[verb].(%{
                  verb: verb,
-                 origin: "user:flynn",
-                 principal: {:user, "flynn"},
+                 origin: "user:carla",
+                 principal: {:user, "carla"},
                  session_key: nil,
                  params:
                    if(verb == "work-item-icebox",
@@ -150,7 +150,7 @@ defmodule Tightbeam.RefixRequiresDiagnosisTest do
   defp work_item(ctx, is_bug) do
     item =
       WorkItems.__handle__(ctx.db, "work-item-create", %{
-        principal: {:user, "flynn"},
+        principal: {:user, "carla"},
         params: %{title: "Bug #{System.unique_integer([:positive])}", is_bug: is_bug}
       })
 
@@ -194,8 +194,8 @@ defmodule Tightbeam.RefixRequiresDiagnosisTest do
     assert %{deliveryOwnerSessionKey: ^owner_session_key} =
              WorkItems.__handle__(ctx.db, "work-item-update", %{
                verb: "work-item-update",
-               origin: "user:flynn",
-               principal: {:user, "flynn"},
+               origin: "user:carla",
+               principal: {:user, "carla"},
                session_key: nil,
                params: %{
                  work_item_id: item.id,
@@ -302,8 +302,8 @@ defmodule Tightbeam.RefixRequiresDiagnosisTest do
       session_key: key,
       display_name: key,
       kind: "custom",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: archetype,
       host: "lab1",
       harness: "codex",
