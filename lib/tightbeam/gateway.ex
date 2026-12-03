@@ -1,63 +1,11 @@
 defmodule Tightbeam.Gateway do
   @moduledoc """
-  The composition root (TS reference: src/gateway.ts — every verb handler and
-  the turn pipeline port from there, behavior-for-behavior). Everything below
-  this module is independently tested and knows nothing about the whole; this
-  module wires stores, pipeline, wire, and adapters together and NOTHING
-  else — no logic of its own beyond assembly and the verb handlers.
+  Assembles the gateway's runtime children, builds the command handlers, and
+  implements prompt delivery and turn execution. Startup admits the base,
+  prepares persisted state, and wires the lane runner and HTTP endpoint.
 
-  Composition strategy (the Elixir-shape decision — binding): there is no
-  object graph. Cross-component references are REGISTERED NAMES
-  (Tightbeam.DB, Tightbeam.ConnRegistry, Tightbeam.WakeScheduler,
-  Tightbeam.AdapterCoordinator, Tightbeam.LaneManager), so there is no
-  startup-order circularity: the verb handler table and the turn runner are
-  plain funs built here that call names, and every named process is up before
-  Bandit accepts a first connection (children order in `children/1`).
-
-  Children appended to Tightbeam.Application's tree, in order:
-  ConnRegistry → WakeScheduler → AdapterSupervisor (DynamicSupervisor) →
-  AdapterCoordinator → LaneManager (with the runner built here) → Bandit
-  (Wire.Router; port + WS upgrade). Runtime children use one_for_one under
-  Tightbeam.RuntimeSupervisor, so a service failure preserves its siblings.
-  The rest_for_one application root still restarts runtime services after
-  a DB restart, discarding any state derived from the old database owner.
-
-  The turn pipeline (runner passed to lanes; gateway.ts `runTurn` +
-  fifo wiring, adapted to the Ledger):
-  1. Lane claims a turn (Ledger). Turn start already broadcast
-     accepted/queued by the post/wake handler; the lane's TurnTask broadcasts
-     running + typing(on) + activity(on).
-  2. Resolve the session (Org); checkout adapter (AdapterCoordinator) — if
-     the session's pointer generation is stale, session/load under the load
-     semaphore, appending pointer reason "loaded".
-  3. No pointer yet → Adapter.new_session, append pointer "created".
-  4. Adapter.prompt; append each distinct ACP assistant message to Projection
-     (sender "tightbeam", reply_to the echo) in one transaction, then publish
-     each committed row to Firehose and ConnRegistry in seq order.
-  5. Terminal: Ledger.finish CAS in the lane; broadcast terminal
-     prompt_turn_state + typing(off) + activity(off). Golden frame order for
-     the canonical turn: echo → accepted → running → typing(on) →
-     activity(on) → ack → assistant → terminal state → typing(off) →
-     activity(off).
-
-  Delivery parity (gateway.ts `deliverPrompt`): a user post and a wake are
-  the SAME mechanism — append echo to Projection + enqueue exactly one turn
-  (Ledger, in ONE transaction: message+turn commit together), broadcast the
-  echo, nudge the lane. Wake delivery passes wake_id so the Ledger's UNIQUE
-  dedupes at-least-once firing.
-
-  Verb handlers (all built by `handlers/1`, dispatched via Tightbeam.Dispatch;
-  port each from gateway.ts's dispatcher.register blocks, including):
-  - post (echo+enqueue; dedupe contract), wake (schedule/cancel/immediate
-    fire; a wake MUST carry a prompt), condition (file a literal wake fact),
-    spawn (idempotency, headcount cap,
-    role-name uniqueness, owner inherited from spawn tree), retire (idempotent,
-    owner-only), tune (rename | set_model; live-session apply), cancel,
-    inspect (owned sessions + owned pending wakes + admin: pending devices),
-    approve-device/deny-device/revoke-device/promote-user (admin-gated via
-    the origin's owning USER — user-scoped admin).
-  - Caller resolution (gateway.ts `resolveCaller`): "user:x" → x;
-    "agent:role" → the active role holder's owner; anything else → unknown_caller.
+  See `Tightbeam.Application` for root supervision and
+  `docs/ARCHITECTURE.md` for the generated child order.
   """
 
   @identity_staleness_interval_ms :timer.minutes(5)
@@ -159,7 +107,7 @@ defmodule Tightbeam.Gateway do
 
   @doc """
   The wire/adapter children to append after Tightbeam.Application's base
-  children (see moduledoc order). Also: ensure the complete production schema,
+  children. Also ensure the complete production schema,
   mint + persist the cliToken and gateway.json (mode 0600) in base_dir, and
   install the CLI bin.
   """
