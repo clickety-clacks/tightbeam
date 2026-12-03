@@ -3471,30 +3471,44 @@ defmodule Tightbeam.Gateway do
   def complete_delivery(_db, {:duplicate, _message}), do: :duplicate
   def complete_delivery(_db, {:conflict, _message}), do: :conflict
 
-  # The message is already committed and published. A busy, restarting or
-  # absent lane manager only delays the turn: the manager's first reconcile
-  # after it is up again starts the lane.
+  # The turn is already committed. A starting manager handles the cast after
+  # initialization, and a missing one picks up queued turns on reconciliation.
   defp nudge_lane(lane_manager, session_key) do
-    LaneManager.ensure_lane(lane_manager, session_key)
+    with false <- LaneManager.nudge_if_starting(lane_manager, session_key) do
+      LaneManager.ensure_lane(lane_manager, session_key)
 
-    if Process.whereis(Tightbeam.LaneRegistry) do
-      case Registry.lookup(Tightbeam.LaneRegistry, session_key) do
-        [{pid, _}] -> if Process.alive?(pid), do: :ok, else: :lane_down
-        [] -> :lane_down
+      if Process.whereis(Tightbeam.LaneRegistry) do
+        case Registry.lookup(Tightbeam.LaneRegistry, session_key) do
+          [{pid, _}] -> if Process.alive?(pid), do: :ok, else: :lane_down
+          [] -> :lane_down
+        end
+      else
+        # A caller-supplied manager can accept the nudge without a registry.
+        :ok
       end
     else
-      # The manager accepted the nudge; without a registry there is no lane
-      # state to inspect (for example, a manager supplied by a caller).
-      :ok
+      true -> :manager_unavailable
     end
   catch
-    :exit, reason ->
-      Logger.warning(
-        "lane nudge after a committed delivery to #{session_key} did not complete; " <>
-          "the lane manager's next reconcile starts it: #{inspect(reason)}"
-      )
+    :exit, {:noproc, {GenServer, :call, [^lane_manager, {:ensure_lane, ^session_key}, _]}}
+    when lane_manager == LaneManager ->
+      :manager_unavailable
 
-      :lane_down
+    :exit, reason ->
+      if match?(
+           {:timeout, {GenServer, :call, [^lane_manager, {:ensure_lane, ^session_key}, _]}},
+           reason
+         ) and
+           LaneManager.nudge_if_starting(lane_manager, session_key) do
+        :manager_unavailable
+      else
+        Logger.warning(
+          "lane nudge after a committed delivery to #{session_key} did not complete; " <>
+            "the lane manager's next reconcile starts it: #{inspect(reason)}"
+        )
+
+        :lane_down
+      end
   end
 
   @doc false
