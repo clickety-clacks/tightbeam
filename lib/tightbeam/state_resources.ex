@@ -307,15 +307,8 @@ defmodule Tightbeam.StateResources do
       ~w(name purpose phrases rootArchetype installedRevision status documents rowVersion)
   }
 
-  @item_resource_aliases %{
-    "work-items" => "work items",
-    "decision-requests" => "decision requests",
-    "read-markers" => "read markers",
-    "messages" => "transcript messages",
-    "turn-events" => "turn events",
-    "condition-facts" => "condition facts",
-    "critical-state" => "critical state"
-  }
+  # Derived from the state resource declaration (priv/state_resources.json).
+  @item_resource_aliases Tightbeam.StateResourceContract.item_resource_aliases()
 
   # The normative R7/R7a value schema. Field order remains owned by
   # @item_field_order; these categories own JSON type and nullability.
