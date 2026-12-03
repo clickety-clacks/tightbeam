@@ -487,6 +487,8 @@ defmodule Tightbeam.Acp.Adapter do
       boot(opts, stderr_path, offset)
     rescue
       error ->
+        Logger.warning("ACP adapter boot failed (#{inspect(error.__struct__)}): boot raised")
+
         {:stop,
          adapter_failure_reason(
            {:boot_failed, Exception.message(error)},
