@@ -1,5 +1,6 @@
 mod account_identity;
 mod anthropic_oauth;
+mod accounts_cli;
 mod args;
 mod attempt_diagnostic;
 mod base_dir;
