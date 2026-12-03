@@ -52,7 +52,9 @@ defmodule Tightbeam.FeatureFlags do
      :enable_only},
     {"holder-prod-mode", :holder_prod_mode, "TIGHTBEAM_HOLDER_PROD_MODE", "off", :data, :mode},
     {"holder-prod-quiet-minutes", :holder_prod_quiet_minutes,
-     "TIGHTBEAM_HOLDER_PROD_QUIET_MINUTES", 30, :data, :quiet_minutes}
+     "TIGHTBEAM_HOLDER_PROD_QUIET_MINUTES", 30, :data, :quiet_minutes},
+    {"TIGHTBEAM_FOLLOW_UP_DATA_ROWS", :follow_up_data_rows, "TIGHTBEAM_FOLLOW_UP_DATA_ROWS",
+     false, :data, :boolean}
   ]
   @settings @early_startup ++
               @late_startup ++
@@ -165,6 +167,18 @@ defmodule Tightbeam.FeatureFlags do
   """
   @spec registry_routes?() :: boolean()
   def registry_routes?, do: read(:registry_routes) == true
+
+  @doc """
+  Whether converted post-commit follow-ups are written as data rows (format 2)
+  instead of closure rows (format 1).
+
+  Configured as `config :tightbeam, :follow_up_data_rows, true`, or with
+  `TIGHTBEAM_FOLLOW_UP_DATA_ROWS=true` for a packaged gateway. Disabled by
+  default. Only writes depend on it: every build that has the data reader
+  carries out pending rows of both formats whatever the setting.
+  """
+  @spec follow_up_data_rows?() :: boolean()
+  def follow_up_data_rows?, do: read(:follow_up_data_rows) == true
 
   @doc "Whether launching the interactive Antigravity CLI is opted in."
   @spec antigravity_interactive?() :: boolean()
