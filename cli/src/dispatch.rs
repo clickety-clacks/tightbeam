@@ -854,6 +854,19 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             };
             Ok(request(identity, "harklight-retry", vec![], params))
         }
+        Command::Described {
+            identity,
+            verb,
+            params,
+        } => Ok(request(
+            identity,
+            verb,
+            vec![],
+            params
+                .iter()
+                .map(|(wire, value)| format!("{}:{value}", quoted(wire)))
+                .collect(),
+        )),
         // Not a verb and not on /agent/dispatch: it changes no domain state, it
         // tells the gateway to look at this session's running turn NOW, while the
         // command it observed has not run yet.
@@ -4710,6 +4723,7 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::HarklightResult { identity, .. }
         | Command::HarklightFollow { identity, .. }
         | Command::HarklightRetry { identity, .. }
+        | Command::Described { identity, .. }
         | Command::Spawn { identity, .. }
         | Command::List { identity }
         | Command::RoleBind { identity, .. }

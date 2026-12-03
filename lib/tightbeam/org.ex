@@ -1292,6 +1292,26 @@ defmodule Tightbeam.Org do
     raise ArgumentError, "retirement requires a non-empty principal"
   end
 
+  @doc false
+  def retire_member_in_txn(%Txn{} = txn, session_key, owner, principal, drain_reason) do
+    assignments =
+      Tightbeam.Assignments.interrupt_for_retire_in_txn(txn, session_key, owner, principal)
+
+    retire_in_txn(txn, session_key, principal,
+      defer_harklight: true,
+      defer_people_messages: true,
+      interrupted_work_items: Enum.map(assignments, & &1.work_item_id)
+    )
+
+    Tightbeam.Ledger.drain_queued_for_retire_in_txn(txn, session_key, drain_reason)
+    assignments
+  end
+
+  @doc false
+  def finish_retirement_group_in_txn(%Txn{} = txn, session_keys) do
+    Enum.each(session_keys, &retire_conversations_in_txn(txn, &1, []))
+  end
+
   defp apply_retirement_in_txn(txn, session_key, principal, mode, opts) do
     retirement_epoch = now()
     Tightbeam.Retirements.retiring_in_txn(txn, [session_key])
@@ -1330,18 +1350,7 @@ defmodule Tightbeam.Org do
     if mode == :ordinary and not retired?, do: raise("retirement state changed before commit")
     Tightbeam.Retirements.session_retired_in_txn(txn, session_key)
 
-    if retired? do
-      unless Keyword.get(opts, :defer_people_messages, false),
-        do: Tightbeam.PeopleMessages.retire_in_txn(txn, session_key)
-
-      unless Keyword.get(opts, :defer_harklight, false) do
-        Txn.handoff(
-          txn,
-          Tightbeam.HarklightWakes,
-          Tightbeam.HarklightWakes.retirement_handoff_in_txn(txn, session_key)
-        )
-      end
-    end
+    if retired?, do: retire_conversations_in_txn(txn, session_key, opts)
 
     Tightbeam.SentinelSubscriptions.end_session_in_txn(txn, session_key)
 
@@ -1390,6 +1399,19 @@ defmodule Tightbeam.Org do
     end
 
     session
+  end
+
+  defp retire_conversations_in_txn(txn, session_key, opts) do
+    unless Keyword.get(opts, :defer_people_messages, false),
+      do: Tightbeam.PeopleMessages.retire_in_txn(txn, session_key)
+
+    unless Keyword.get(opts, :defer_harklight, false) do
+      Txn.handoff(
+        txn,
+        Tightbeam.HarklightWakes,
+        Tightbeam.HarklightWakes.retirement_handoff_in_txn(txn, session_key)
+      )
+    end
   end
 
   # SN9: a pending notice to the retiring session is readdressed whatever its

@@ -2795,6 +2795,8 @@ defmodule Tightbeam.Acp.AdapterTest do
     obsolete_monitor = Process.monitor(obsolete)
     assert {:ok, [["queued"]]} = DB.query(db, "SELECT status FROM turns WHERE seq=?1", [second])
     stop_supervised!(LaneManager)
+    # Stage a committed recovery whose lane has not yet released its task.
+    assert [^first] = Ledger.recover_running(db)
     start_supervised!({LaneManager, manager_opts})
     assert_receive {:DOWN, ^obsolete_monitor, :process, ^obsolete, :killed}, 2_000
     assert eventually(fn -> length(:sys.get_state(adapter).queued_prompts) == 1 end)

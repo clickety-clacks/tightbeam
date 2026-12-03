@@ -476,6 +476,17 @@ defmodule Tightbeam.RowReactions.Plan do
 
   defp coverage_notice_event(_rail, event), do: event
 
+  # Adoption supplies a synthetic last-close event for an already written wake.
+  # Keep its wording while allowing normal recipient reconciliation.
+  defp coverage_notice(
+         value,
+         %{kind: "notice", family: "r05-work-item"},
+         _event,
+         %{"legacy_slate_prompt" => prompt, "coverage_recipient" => recipient}
+       )
+       when is_binary(prompt),
+       do: Map.merge(value, %{"prompt" => prompt, "session_key" => recipient})
+
   defp coverage_notice(
          value,
          %{kind: "notice", family: "r05-work-item"},

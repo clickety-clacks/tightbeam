@@ -87,6 +87,7 @@ impl CommandContext {
             HarklightFollow { .. } => ("cli.harklight_follow", DispatchPath),
             HarklightBriefingsCatchup { .. } => ("cli.harklight_briefings_catchup", DispatchPath),
             HarklightRetry { .. } => ("cli.harklight_retry", DispatchPath),
+            Described { .. } => ("cli.described", DispatchPath),
             ArtifactContentFetch { .. } => ("cli.artifact_content_fetch", DispatchPath),
             ArtifactContentPromote { .. } => ("cli.artifact_content_promote", DispatchPath),
             ArtifactContentCapacity { .. } => ("cli.artifact_content_capacity", DispatchPath),
@@ -349,6 +350,9 @@ fn dispatch_effect(command: &Command) -> EffectContract {
     }
     match command {
         IdentityCurrent | GithubAuthCheck { .. } | SessionConnect { .. } => Unknown,
+        // A described command's description does not yet say whether retrying it
+        // is safe, so it gets no retry advice.
+        Described { .. } => Unknown,
         PeopleMessage { verb, params } => match verb.as_str() {
             "people-status" | "people-collect" | "people-lookup" | "people-wait" => Read,
             "people-report" | "people-event" => WriteWithExistingIdempotency,

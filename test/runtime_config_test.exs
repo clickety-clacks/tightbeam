@@ -11,7 +11,7 @@ defmodule Tightbeam.RuntimeConfigTest do
     "TIGHTBEAM_DEFAULT_MODEL" => "claude-sonnet-5",
     "TIGHTBEAM_DEFAULT_EFFORT" => "high",
     "TIGHTBEAM_DEFAULT_CONTEXT" => "large",
-    "TIGHTBEAM_WAKE_TICK_MS" => "101",
+    "TIGHTBEAM_WAKE_TICK_MS" => "not-a-duration",
     "TIGHTBEAM_PROD_LIMIT" => "7",
     "TIGHTBEAM_ESCALATION_DECISION_DEADLINE_MS" => "202",
     "TIGHTBEAM_EFFORT_CHECKIN_HORIZON_MS" => "not-a-duration",
@@ -42,7 +42,7 @@ defmodule Tightbeam.RuntimeConfigTest do
              @runtime_env["TIGHTBEAM_ADVERTISED_URL"]
   end
 
-  test "development and production ignore the retired effort horizon setting" do
+  test "development and production ignore the retired effort horizon and wake tick settings" do
     expected = [
       tightbeam: [
         base_dir: "/tmp/tightbeam-runtime-poison",
@@ -58,7 +58,6 @@ defmodule Tightbeam.RuntimeConfigTest do
           effort: "high",
           context: "large"
         },
-        wake_tick_ms: 101,
         prod_limit: 7,
         escalation_decision_deadline_ms: 202,
         work_item_triage_deadline_ms: 404,

@@ -1,7 +1,7 @@
 defmodule Tightbeam.LaneManager do
   @moduledoc """
   Maintains lanes from admission, lane state reports and process monitors.
-  Boot recovery and a slow consistency check repair work whose signal was lost.
+  A slow consistency check repairs work whose signal was lost.
   """
 
   use GenServer
@@ -26,8 +26,7 @@ defmodule Tightbeam.LaneManager do
   @doc """
   Start the reconciler. Required opts: `:lane_sup` (the lane
   DynamicSupervisor), `:task_sup`, `:runner` (passed through to lanes).
-  Optional: `:db`, `:interval` (scan period, ms), `:name`. Boot recovery runs
-  before the first scan.
+  Optional: `:db`, `:interval` (scan period, ms), `:name`.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts),
@@ -80,18 +79,19 @@ defmodule Tightbeam.LaneManager do
       interval: Keyword.get(opts, :interval, 180_000)
     }
 
-    # Boot recovery happens before the first scan starts nudging lanes.
-    for seq <- Ledger.recover_running(state.db) do
-      {:ok, [[session_key]]} =
-        DB.query(state.db, "SELECT sessionKey FROM turns WHERE seq=?1", [seq])
-
-      SessionLane.release_recovered(session_key, seq)
-    end
+    # Boot owns whole-gateway recovery. The runtime supervisor can replace
+    # this manager while its lanes and their turn tasks are still running.
+    lanes =
+      for {key, pid} <-
+            Registry.select(Tightbeam.LaneRegistry, [{{:"$1", :"$2", :_}, [], [{{:"$1", :"$2"}}]}]),
+          into: %{} do
+        {pid, {Process.monitor(pid), key, nil}}
+      end
 
     HarnessHealth.resume_other_routes(state.db)
     :ok = Tightbeam.HarnessRecoveryNotice.retry_all(state.db)
     schedule(state.interval)
-    {:ok, do_reconcile(state)}
+    {:ok, do_reconcile(%{state | lanes: lanes}, :startup)}
   end
 
   @impl true
@@ -157,7 +157,7 @@ defmodule Tightbeam.LaneManager do
   @impl true
   def handle_info(:tick, state) do
     schedule(state.interval)
-    {:noreply, do_reconcile(state, true)}
+    {:noreply, do_reconcile(state, :scheduled)}
   end
 
   def handle_info({ref, {:ok, released}}, %{park_recovery: ref} = state) do
@@ -201,11 +201,12 @@ defmodule Tightbeam.LaneManager do
     end
   end
 
-  defp do_reconcile(state, detect \\ false) do
-    DB.background_pass(fn -> reconcile_pass(state, detect) end, state)
+  defp do_reconcile(state, mode \\ :manual) do
+    DB.background_pass(fn -> reconcile_pass(state, mode) end, state)
   end
 
-  defp reconcile_pass(state, detect) do
+  defp reconcile_pass(state, mode) do
+    detect = mode == :scheduled
     state = recover_failed_parks(state)
     republish_terminals(state, detect)
 
@@ -227,7 +228,7 @@ defmodule Tightbeam.LaneManager do
         if detect and active? do
           acc
         else
-          repair_lane(acc, session_key, detect)
+          repair_lane(acc, session_key, mode)
         end
       end
     )
@@ -266,7 +267,7 @@ defmodule Tightbeam.LaneManager do
     end)
   end
 
-  defp repair_lane(state, session_key, detect \\ false) do
+  defp repair_lane(state, session_key, mode \\ :manual) do
     ensure(state, session_key)
 
     if Enum.any?(state.reaping, fn {_ref, key} -> key == session_key end) do
@@ -274,7 +275,7 @@ defmodule Tightbeam.LaneManager do
     else
       task =
         Task.Supervisor.async_nolink(state.task_sup, fn ->
-          SessionLane.repair(session_key, detect)
+          SessionLane.repair(session_key, mode == :scheduled, retry_interrupted: mode == :startup)
         end)
 
       %{state | reaping: Map.put(state.reaping, task.ref, session_key)}
