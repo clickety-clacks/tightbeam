@@ -1435,35 +1435,61 @@ defmodule Tightbeam.AssignmentsTest do
         |> put_in([:params, :files], files)
         |> then(&dispatch!(ctx, &1))
 
-      report =
+      record = fn kind, path, bytes ->
         ctx.handlers["artifact-record"].(
           call("artifact-record", principal, holder, %{
-            kind: "report",
-            title: "Recorded findings",
-            origin_path: "notes/result.txt",
+            kind: kind,
+            title: path,
+            origin_path: path,
             work_item_id: item.id,
             produced_by_assignment_id: assignment.id,
-            content_base64: Base.encode64("Recorded findings")
+            content_base64: Base.encode64(bytes)
           })
         )
+      end
 
-      assert %{artifact_id: report_id, content_sha256: digest} = report
-      assert is_binary(digest)
+      assert %{artifact_id: report_id, content_sha256: digest} =
+               record.("report", "notes/result.txt", "Recorded findings")
+
+      assert %{artifact_id: file_id, content_sha256: file_digest} =
+               record.("data", "notes/source.txt", "Source evidence")
+
+      verification =
+        attest_call(principal, assignment.id, "verdict")
+        |> put_in([:params, :verdict_kind], "verified")
+        |> put_in([:params, :artifact_id], file_id)
+        |> put_in([:params, :content_sha256], file_digest)
+
+      assert %{attest: %{id: verification_id, artifactId: ^file_id, contentSha256: ^file_digest}} =
+               dispatch!(ctx, verification)
 
       assert %{assignment: %{state: "closed", outcome: "completed"}, attest: %{id: attest_id}} =
                dispatch!(ctx, attest_call(principal, assignment.id, "completion"))
 
       assert Assignments.declared_files(ctx.db, assignment.id) == files
 
-      assert {:ok, [[^report_id, "report", "notes/result.txt", ^digest]]} =
+      assert {:ok,
+              [
+                [^file_id, "data", "notes/source.txt", ^file_digest],
+                [^report_id, "report", "notes/result.txt", ^digest]
+              ]} =
                DB.query(
                  ctx.db,
                  """
                  SELECT artifactId, kind, originPath, contentSha256 FROM artifacts
                  WHERE producedByAssignmentId=?1 AND workItemId=?2
+                 ORDER BY kind
                  """,
                  [assignment.id, item.id]
                )
+
+      assert %{attests: attests} =
+               ctx.handlers["attests"].(
+                 call("attests", principal, nil, %{assignment_id: assignment.id})
+               )
+
+      assert %{verdictKind: "verified", artifactId: ^file_id, contentSha256: ^file_digest} =
+               Enum.find(attests, &(&1.id == verification_id))
 
       assert {:ok, [[^attest_id, nil]]} =
                DB.query(
