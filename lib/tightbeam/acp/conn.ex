@@ -804,7 +804,7 @@ defmodule Tightbeam.Acp.Conn do
   defp managed_antigravity_permission(
          callback_id,
          %{"sessionId" => sid, "toolCall" => call, "options" => options} = params,
-         %{antigravity_rails: %{home: home, cli_bin: cli_bin}} = state
+         %{antigravity_rails: %{home: home, cli_bin: cli_bin} = rails} = state
        )
        when is_binary(sid) and is_map(call) and is_list(options) do
     with [{prompt_id, entry}] <- active_permission_entries(state, sid),
@@ -818,7 +818,7 @@ defmodule Tightbeam.Acp.Conn do
       spawn(fn ->
         option_id =
           try do
-            if Tightbeam.Harness.Antigravity.Rails.allow?(call, cwd, home, cli_bin),
+            if Tightbeam.Harness.Antigravity.Rails.allow?(call, cwd, home, cli_bin, rails[:destination]),
               do: option_id
           rescue
             error ->

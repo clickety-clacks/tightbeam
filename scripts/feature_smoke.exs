@@ -55,6 +55,8 @@
 # artifact statute never denies and the gate-chain group fails at its third
 # denial, which is exactly what keeps that leg falsifiable.
 
+Code.require_file("../test/support/load_client_e2e.exs", __DIR__)
+
 defmodule FeatureSmoke do
   defmodule Failure do
     defexception [:message]

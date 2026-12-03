@@ -8,7 +8,7 @@ defmodule Tightbeam.Identity.RailScopeMigration do
   """
 
   alias Exqlite.Sqlite3
-  alias Tightbeam.{AdminProjection, DB, Identity}
+  alias Tightbeam.{AdminProjection, DB, Identity, SessionStore}
   alias Tightbeam.DB.Txn
   alias Tightbeam.Identity.{Provenance, TomlEdit}
 
@@ -1375,7 +1375,7 @@ defmodule Tightbeam.Identity.RailScopeMigration do
         Map.has_key?(name_map, archetype),
         next = qualified_name!(name_map, archetype),
         is_binary(next) and next != archetype do
-      Txn.q(txn, "UPDATE sessions SET archetype=?2 WHERE sessionKey=?1", [session_key, next])
+      SessionStore.migrate_archetype_in_txn(txn, session_key, next)
       %{"kind" => "session", "from" => archetype, "to" => next}
     end
   end

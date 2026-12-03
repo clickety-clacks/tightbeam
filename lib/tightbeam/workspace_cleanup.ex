@@ -1377,11 +1377,8 @@ defmodule Tightbeam.WorkspaceCleanup do
         if is_nil(invocation) do
           {:error, %{reason: "retirement_host_unavailable"}}
         else
-          runner =
-            runner ||
-              Application.get_env(:tightbeam, :workspace_cleanup_runner, &system_runner/3)
-
-          response = run_bounded(runner, invocation, script, manifest, timeout_ms)
+          response =
+            run_bounded(runner || (&system_runner/3), invocation, script, manifest, timeout_ms)
 
           {:ok, execution_report(response)}
         end
