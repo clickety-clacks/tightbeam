@@ -10,11 +10,9 @@ defmodule Tightbeam.ProviderAccounts do
   def enabled?, do: Tightbeam.FeatureFlags.read(:provider_accounts_enabled) == true
 
   @shape "provider-accounts-v1"
-  @account_fields ~w(id host provider harness label kind slot loginState loginReason identityKey identityReason enabled signedInAt updatedAt rowVersion)
   @serving_fields ~w(harness host accountId revision reason sinceAt previousAccountId)
   @limit_fields ~w(id accountId identityKey scope observedAt lastObservedAt resetAt resetSource standingId evidenceKind evidenceTurnSeq clearedAt clearCause)
 
-  @account_select Enum.join(@account_fields, ",")
   @serving_select Enum.join(@serving_fields, ",")
   @limit_select Enum.join(@limit_fields, ",")
 
@@ -152,23 +150,10 @@ defmodule Tightbeam.ProviderAccounts do
   def switching_setting_key(harness), do: "account-switching:#{harness}"
 
   @doc "List provider accounts, including removed accounts kept for attribution."
-  def list(db \\ DB) do
-    {:ok, rows} =
-      DB.query(
-        db,
-        "SELECT #{@account_select} FROM provider_accounts ORDER BY host, harness, label, id"
-      )
-
-    Enum.map(rows, &account_row/1)
-  end
+  defdelegate list(db \\ DB), to: Tightbeam.ProviderAccountRows
 
   @doc "Read one account by its stable ID."
-  def get(db \\ DB, id) do
-    {:ok, rows} =
-      DB.query(db, "SELECT #{@account_select} FROM provider_accounts WHERE id = ?1", [id])
-
-    one(rows, &account_row/1)
-  end
+  defdelegate get(db \\ DB, id), to: Tightbeam.ProviderAccountRows
 
   @doc false
   def ensure_home_schema(db) do
@@ -771,13 +756,6 @@ defmodule Tightbeam.ProviderAccounts do
     end
   else
     defp schema_checkpoint, do: :ok
-  end
-
-  defp account_row(values) do
-    @account_fields
-    |> Enum.zip(values)
-    |> Map.new()
-    |> Map.update!("enabled", &(&1 == 1))
   end
 
   defp one([], _decode), do: nil

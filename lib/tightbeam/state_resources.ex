@@ -2431,6 +2431,7 @@ defmodule Tightbeam.StateResources do
       "createdAt" => session_wire_value!(row, :created_at, "createdAt"),
       "updatedAt" => session_wire_value!(row, :updated_at, "updatedAt"),
       "mechanicalStatus" => session_wire_value!(row, :mechanical_status, "mechanicalStatus"),
+      "runningModel" => session_wire_value!(row, :running_model, "runningModel"),
       "capabilities" => %{"setHarness" => set_harness},
       # Rows read from the sessions table carry their stored FYI lines.
       "fyi" => value(row, :fyi) || [],
@@ -4110,7 +4111,7 @@ defmodule Tightbeam.StateResources do
       expected = item_fields(resource)
 
       expected =
-        if resource == "wakes", do: conditional_fields!(resource, expected, row), else: expected
+        if resource in ["wakes", "sessions"], do: conditional_fields!(resource, expected, row), else: expected
 
       unless Enum.sort(keys) == Enum.sort(expected) do
         raise ArgumentError, "#{resource} public item has an extra or missing field"

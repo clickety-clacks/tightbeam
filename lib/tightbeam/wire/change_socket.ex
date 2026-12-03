@@ -58,7 +58,14 @@ defmodule Tightbeam.Wire.ChangeSocket do
     try do
       push(notice, state)
     rescue
-      ArgumentError -> {:stop, :normal, 1008, state}
+      error in ArgumentError ->
+        # Nothing from the frame reaches the log: a fixed phase and the
+        # exception class only.
+        Logger.warning(
+          "change feed notice not delivered phase=encode error=#{inspect(error.__struct__)}"
+        )
+
+        {:stop, :normal, 1008, state}
     end
   end
 

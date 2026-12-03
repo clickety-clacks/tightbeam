@@ -1268,6 +1268,7 @@ defmodule Tightbeam.Wire.Router do
   rescue
     error in [ArgumentError, KeyError, MatchError] ->
       reraise_overload(error, __STACKTRACE__)
+      projection_failed(error, "core_detail", spec.resource)
       state_error(conn, spec.resource, 500, "projection_invalid", nil)
   end
 
@@ -1399,6 +1400,7 @@ defmodule Tightbeam.Wire.Router do
   rescue
     error in [ArgumentError, KeyError, MatchError] ->
       reraise_overload(error, __STACKTRACE__)
+      projection_failed(error, "read_marker_index", "read markers")
       state_error(conn, "read markers", 500, "projection_invalid", nil)
   end
 
@@ -1580,6 +1582,7 @@ defmodule Tightbeam.Wire.Router do
   rescue
     error in [ArgumentError, KeyError, MatchError] ->
       reraise_overload(error, __STACKTRACE__)
+      projection_failed(error, "session_index", "sessions")
       state_error(conn, "sessions", 500, "projection_invalid", nil)
   end
 
@@ -2008,6 +2011,7 @@ defmodule Tightbeam.Wire.Router do
   rescue
     error in [ArgumentError, KeyError, MatchError] ->
       reraise_overload(error, __STACKTRACE__)
+      projection_failed(error, "session_collection", resource)
       state_error(conn, resource, 500, "projection_invalid", nil)
   end
 
@@ -2253,6 +2257,7 @@ defmodule Tightbeam.Wire.Router do
   rescue
     error in [ArgumentError, KeyError, MatchError] ->
       reraise_overload(error, __STACKTRACE__)
+      projection_failed(error, "tool_calls_collection", "tool calls")
       state_error(conn, "tool calls", 500, "projection_invalid", nil)
   end
 
@@ -2318,7 +2323,8 @@ defmodule Tightbeam.Wire.Router do
       {:error, status, code, message} -> state_error(conn, resource, status, code, message)
     end
   rescue
-    _error in [ArgumentError, KeyError, MatchError] ->
+    error in [ArgumentError, KeyError, MatchError] ->
+      projection_failed(error, "turn_events_collection", "turn events")
       state_error(conn, "turn events", 500, "projection_invalid", nil)
   end
 
@@ -2915,6 +2921,7 @@ defmodule Tightbeam.Wire.Router do
   rescue
     error in [ArgumentError, KeyError, MatchError] ->
       reraise_overload(error, __STACKTRACE__)
+      projection_failed(error, "d1_collection", spec.resource)
       d1_error(conn, spec.resource, 500, "projection_invalid", nil)
   end
 
@@ -3184,6 +3191,7 @@ defmodule Tightbeam.Wire.Router do
   rescue
     error in [ArgumentError, KeyError, MatchError] ->
       reraise_overload(error, __STACKTRACE__)
+      projection_failed(error, "execution_map", "execution map")
       d1_error(conn, "execution map", 500, "projection_invalid", nil)
   end
 
@@ -3401,6 +3409,7 @@ defmodule Tightbeam.Wire.Router do
   rescue
     error in [ArgumentError, KeyError, MatchError] ->
       reraise_overload(error, __STACKTRACE__)
+      projection_failed(error, "attests_collection", "attests")
       d1_error(conn, "attests", 500, "projection_invalid", nil)
   end
 
@@ -3421,6 +3430,7 @@ defmodule Tightbeam.Wire.Router do
   rescue
     error in [ArgumentError, KeyError, MatchError] ->
       reraise_overload(error, __STACKTRACE__)
+      projection_failed(error, "d1_detail", spec.resource)
       d1_error(conn, spec.resource, 500, "projection_invalid", nil)
   end
 
@@ -3443,6 +3453,7 @@ defmodule Tightbeam.Wire.Router do
   rescue
     error in [ArgumentError, KeyError, MatchError] ->
       reraise_overload(error, __STACKTRACE__)
+      projection_failed(error, "work_item_trace", "work-item trace")
       d1_error(conn, "work-item trace", 500, "projection_invalid", nil)
   end
 
@@ -5021,6 +5032,16 @@ defmodule Tightbeam.Wire.Router do
 
   # A read that met the overloaded database owner is not an invalid projection.
   # Let the request boundary answer it as the retryable refusal it is.
+  # A projection that raised answers projection_invalid and nothing more; the
+  # server log keeps the exception class and the fixed phase that raised. The
+  # exception message is left out: it can quote row data.
+  defp projection_failed(error, phase, resource) do
+    Logger.warning(
+      "state projection failed phase=#{phase} resource=#{inspect(resource)} " <>
+        "error=#{inspect(error.__struct__)}"
+    )
+  end
+
   defp reraise_overload(error, stacktrace) do
     if DB.overload_error?(error), do: reraise(error, stacktrace), else: :ok
   end

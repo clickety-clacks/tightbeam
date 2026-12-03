@@ -1672,7 +1672,7 @@ defmodule Tightbeam.Placement do
     do: credential_kind(config, module.credential_provider(), host, module.wire_name())
 
   defp adapter_slot_kind(%{provider_accounts_enabled: true} = config, module, host, "acct_" <> _ = id) do
-    account = Tightbeam.ProviderAccounts.get(Map.get(config, :db, DB), id)
+    account = Tightbeam.ProviderAccountRows.get(Map.get(config, :db, DB), id)
     harness = module.wire_name()
 
     case account do
@@ -1856,7 +1856,7 @@ defmodule Tightbeam.Placement do
 
   defp auth_event_handler(config, _host, _module, "acct_" <> _ = account_id) do
     db = Map.get(config, :db, DB)
-    signed_in_at = Tightbeam.ProviderAccounts.get(db, account_id)["signedInAt"]
+    signed_in_at = Tightbeam.ProviderAccountRows.get(db, account_id)["signedInAt"]
 
     fn
       :terminal, %{"authStatus" => %{"kind" => "none"}} ->
