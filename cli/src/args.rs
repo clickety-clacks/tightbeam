@@ -47,8 +47,31 @@ pub enum TuneControl {
     Host(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CapacityAction {
+    Show {
+        account: Option<String>,
+        refresh: bool,
+    },
+    History {
+        account: String,
+    },
+    Forecast {
+        account: Option<String>,
+    },
+    Health,
+    Watch {
+        account: Option<String>,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
+    Capacity {
+        identity: Identity,
+        action: CapacityAction,
+        json: bool,
+    },
     Help,
     /// Help for one named command: `tightbeam assimilate --help`, `tightbeam help
     /// assimilate`. Printing the whole manual in answer to a question about one
@@ -538,6 +561,7 @@ pub enum Command {
         work_item_id: Option<String>,
         title: Option<String>,
         delivery_owner: String,
+        assignment_id: Option<String>,
         brief: String,
     },
     WorkItemUpdate {
@@ -1150,7 +1174,7 @@ COMMANDS:
       --type is required unless --progress is supplied.
       Use --type progress with --progress, or supply --progress to infer the type.
       Add --reply to request Chat on the session route where Harklight supports it.
-      Progress excludes choices and answer-ui.
+      Harklight decides which types, kinds, choices, and answer UI it accepts with progress.
       FYI is acknowledged with Seen; request needs a choice, --reply, or --answer-ui. Importance is
       your view; Harklight's ranking decides the priority the recipient sees.
       Correct and resend only after a definite refusal;
@@ -1222,6 +1246,17 @@ COMMANDS:
   session-rename --session <key> --display-name <label>
       Change a session's display name without changing its stable session key.
 
+  capacity [show] [--account <accountId>] [--refresh] [--json]
+      Show usage, reset times, reading freshness and subscription status.
+      Capacity reads require an administrator credential.
+      --refresh waits for a fresh reading subject to provider availability.
+      capacity history --account <accountId> [--json]
+      capacity forecast [--account <accountId>] [--json]
+      capacity health [--json]
+      capacity watch [--account <accountId>] [--json]
+      Watch prints an initial snapshot and live updates, then rebuilds after reconnect.
+      With --json, watch prints one JSON value per line.
+
   session-connect --session <sessionKey> [--as-user <userId> | --as-process <name>]
       Run the persistent NDJSON stdin/stdout connection for one selected session.
       Its initial snapshot includes existing wake prompts and delivery status.
@@ -1277,9 +1312,11 @@ COMMANDS:
       it, then route it (assign/dispatch) or icebox it. --key makes create
       idempotent (same key returns the same item).
   work-item-handoff (--work-item <workItemId> | --title "<title>")
-                    --delivery-owner <sessionKey> --brief "<text>"
-      Create or bind a work item, set its delivery owner, and send them the
-      brief in one operation.
+                    --delivery-owner <sessionKey> --brief "<text>" [--assignment <assignmentId>]
+      Set the delivery owner and send the brief atomically with an open
+      coordination card for that owner. Reuse an open card on the item, or
+      select it explicitly with --assignment <assignmentId>. Closed and
+      iceboxed items do not receive a card.
   work-item-update <workItemId> [--title "<title>"] [--spec-ref <name>]
                    [--spec-sha256 <hex>] [--clear-spec-ref] [--delivery-owner <sessionKey> | --clear-delivery-owner] [--priority <0..8>]
       Patch an item's title, governing spec, delivery owner, or priority. Omitted fields
@@ -1912,7 +1949,11 @@ fn split_args_with(args: Vec<String>, presence: &dyn Fn(&str, &str) -> Option<bo
             let described = positional
                 .first()
                 .and_then(|verb: &String| presence(verb, name));
-            if described.unwrap_or_else(|| BOOLEAN_FLAGS.contains(&name)) {
+            if described.unwrap_or_else(|| {
+                BOOLEAN_FLAGS.contains(&name)
+                    || (name == "refresh"
+                        && positional.first().is_some_and(|verb| verb == "capacity"))
+            }) {
                 if flags.insert(name.to_owned(), String::new()).is_some() {
                     duplicates.insert(name.to_owned());
                 }
@@ -3424,16 +3465,6 @@ fn parse_flags(
                 {
                     return Err("--progress-stage requires a nonblank label".to_owned());
                 }
-                if flags.get("type").is_some_and(|t| t != "progress" && t != "fyi")
-                    || ["choices-json", "answer-ui"]
-                        .iter()
-                        .any(|f| flags.contains_key(*f))
-                {
-                    return Err(
-                        "Progress requires --type progress and excludes choices and answer-ui"
-                            .to_owned(),
-                    );
-                }
             } else if progress_stage.is_some() || progress_note.is_some() {
                 return Err("--progress-stage and --progress-note require --progress".to_owned());
             }
@@ -3446,10 +3477,12 @@ fn parse_flags(
             }
             let message_type = match nonempty(flags, "type") {
                 Some(value) if value == "progress" && progress.is_none() => {
-                    return Err("--type progress requires --progress and --progress-stage".to_owned());
+                    return Err(
+                        "--type progress requires --progress and --progress-stage".to_owned()
+                    );
                 }
-                _ if progress.is_some() => "progress".to_owned(),
                 Some(value) => value,
+                None if progress.is_some() => "progress".to_owned(),
                 None if answer_ui.is_some() => {
                     return Err("--answer-ui requires --type request; add --type request or remove --answer-ui".to_owned());
                 }
@@ -3457,7 +3490,7 @@ fn parse_flags(
                     return Err("--type is required: use --type fyi for a Seen-only message or --type request for choices or a reply".to_owned());
                 }
             };
-            if answer_ui.is_some() && message_type != "request" {
+            if progress.is_none() && answer_ui.is_some() && message_type != "request" {
                 return Err(
                     "--answer-ui requires --type request; add --type request or remove --answer-ui"
                         .to_owned(),
@@ -3958,6 +3991,7 @@ fn parse_flags(
                     .ok_or("--display-name is required")?,
             })
         }
+        "capacity" => parse_capacity(&parsed),
         "session-connect" => {
             let usage = "usage: tightbeam session-connect --session <sessionKey> [--as-user <userId> | --as-process <name>]";
             if parsed.positional.len() != 1
@@ -4423,13 +4457,14 @@ fn parse_flags(
             })
         }
         "work-item-handoff" => {
-            let usage = "usage: tightbeam work-item-handoff (--work-item <workItemId> | --title \"<title>\") --delivery-owner <sessionKey> --brief \"<text>\"";
+            let usage = "usage: tightbeam work-item-handoff (--work-item <workItemId> | --title \"<title>\") --delivery-owner <sessionKey> --brief \"<text>\" [--assignment <assignmentId>]";
             const ALLOWED: &[&str] = &[
                 "work-item",
                 "title",
                 "delivery-owner",
                 "owner",
                 "brief",
+                "assignment",
                 "as",
                 "as-user",
                 "as-process",
@@ -4437,9 +4472,15 @@ fn parse_flags(
 
             if parsed.positional.len() != 1
                 || flags.keys().any(|flag| !ALLOWED.contains(&flag.as_str()))
-                || ["work-item", "title", "delivery-owner", "brief"]
-                    .iter()
-                    .any(|flag| parsed.missing_values.contains(*flag))
+                || [
+                    "work-item",
+                    "title",
+                    "delivery-owner",
+                    "brief",
+                    "assignment",
+                ]
+                .iter()
+                .any(|flag| parsed.missing_values.contains(*flag))
             {
                 return Err(usage.to_owned());
             }
@@ -4457,12 +4498,22 @@ fn parse_flags(
                 .filter(|value| !value.trim().is_empty())
                 .ok_or_else(|| "--brief must be non-blank text".to_owned())?;
 
+            let assignment_id = nonempty(flags, "assignment");
+            if flags.contains_key("assignment")
+                && (work_item_id.is_none() || assignment_id.is_none())
+            {
+                return Err(
+                    "--assignment requires an existing work item and assignment ID".to_owned(),
+                );
+            }
+
             Ok(Command::WorkItemHandoff {
                 identity: identity(flags)?,
                 owner_user_id: nonempty(flags, "owner"),
                 work_item_id,
                 title,
                 delivery_owner,
+                assignment_id,
                 brief,
             })
         }
@@ -5203,13 +5254,21 @@ fn parse_flags(
         "holder-prod-report" => {
             closed_command_flags("holder-prod-report", flags, &["since", "until"])?;
             if parsed.positional.len() != 1 {
-                return Err("usage: tightbeam holder-prod-report [--since <epochMs>] [--until <epochMs>]".to_owned());
+                return Err(
+                    "usage: tightbeam holder-prod-report [--since <epochMs>] [--until <epochMs>]"
+                        .to_owned(),
+                );
             }
             let time = |flag: &str| {
                 flags
                     .get(flag)
-                    .map(|value| value.parse::<i64>().ok().filter(|ms| *ms >= 0)
-                        .ok_or_else(|| format!("--{flag} needs a Unix millisecond timestamp")))
+                    .map(|value| {
+                        value
+                            .parse::<i64>()
+                            .ok()
+                            .filter(|ms| *ms >= 0)
+                            .ok_or_else(|| format!("--{flag} needs a Unix millisecond timestamp"))
+                    })
                     .transpose()
             };
             Ok(Command::HolderProdReport {
@@ -5269,6 +5328,54 @@ fn parse_flags(
             "unknown command: {unknown} — run 'tightbeam help' for usage."
         )),
     }
+}
+
+fn capacity_identity(parsed: &Flags, allowed: &[&str]) -> Result<Identity, String> {
+    closed_command_flags("capacity", &parsed.flags, allowed)?;
+    if parsed.flags.contains_key("as") {
+        return Err("capacity reads accept --as-user or --as-process".into());
+    }
+    if !parsed.duplicates.is_empty() {
+        return Err("capacity does not accept repeated options".into());
+    }
+    for flag in ["account", "as-user", "as-process"] {
+        if let Some(value) = parsed.flags.get(flag) {
+            if value.trim().is_empty() || value.starts_with("--") {
+                return Err(format!("--{flag} requires a value"));
+            }
+        }
+    }
+    identity(&parsed.flags)
+}
+
+fn parse_capacity(parsed: &Flags) -> Result<Command, String> {
+    let flags = &parsed.flags;
+    let account = nonempty(flags, "account");
+    let args: Vec<_> = parsed.positional[1..].iter().map(String::as_str).collect();
+    let (action, allowed): (_, &[_]) = match args.as_slice() {
+        [] | ["show"] => (
+            CapacityAction::Show {
+                account,
+                refresh: flags.contains_key("refresh"),
+            },
+            &["account", "refresh", "json"],
+        ),
+        ["history"] => (
+            CapacityAction::History {
+                account: account.ok_or("capacity history requires --account")?,
+            },
+            &["account", "json"],
+        ),
+        ["forecast"] => (CapacityAction::Forecast { account }, &["account", "json"]),
+        ["health"] => (CapacityAction::Health, &["json"]),
+        ["watch"] => (CapacityAction::Watch { account }, &["account", "json"]),
+        _ => return Err("usage: tightbeam help capacity".into()),
+    };
+    Ok(Command::Capacity {
+        identity: capacity_identity(parsed, allowed)?,
+        action,
+        json: flags.contains_key("json"),
+    })
 }
 
 fn parse_host_env_set(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
@@ -5948,28 +6055,6 @@ mod tests {
                 .is_err()
             );
         }
-        for extra in [
-            vec!["--type", "request"],
-            vec!["--type", "request", "--reply"],
-            vec!["--choices-json", "[]"],
-            vec!["--answer-ui", "x"],
-        ] {
-            let mut args = vec![
-                "harklight-send",
-                "--session",
-                "new",
-                "--sender-id",
-                "s",
-                "--title",
-                "t",
-                "--progress",
-                "0",
-                "--progress-stage",
-                "s",
-            ];
-            args.extend(extra);
-            assert!(parse(strings(&args)).is_err());
-        }
         assert!(
             parse(strings(&[
                 "harklight-progress",
@@ -5985,11 +6070,50 @@ mod tests {
     }
 
     #[test]
-    fn progress_with_reply_uses_the_progress_type() {
-        for extra in [
-            vec![],
-            vec!["--type", "progress"],
-            vec!["--type", "fyi"],
+    fn progress_send_keeps_independent_input_errors() {
+        let base = [
+            "harklight-send",
+            "--session",
+            "new",
+            "--sender-id",
+            "s",
+            "--title",
+            "title",
+        ];
+        for (extra, expected) in [
+            (
+                vec!["--progress", "101", "--progress-stage", "Review"],
+                "--progress must be an integer from 0 to 100",
+            ),
+            (
+                vec!["--progress", "42"],
+                "--progress-stage requires a nonblank label",
+            ),
+            (
+                vec!["--progress", "42", "--progress-stage", " "],
+                "--progress-stage requires a nonblank label",
+            ),
+            (
+                vec!["--progress-note", "review"],
+                "--progress-stage and --progress-note require --progress",
+            ),
+            (
+                vec!["--type", "progress"],
+                "--type progress requires --progress and --progress-stage",
+            ),
+        ] {
+            let mut args = base.to_vec();
+            args.extend(extra);
+            assert_eq!(parse(strings(&args)).unwrap_err(), expected);
+        }
+    }
+
+    #[test]
+    fn progress_with_reply_preserves_the_requested_type() {
+        for (extra, expected_type) in [
+            (vec![], "progress"),
+            (vec!["--type", "progress"], "progress"),
+            (vec!["--type", "fyi"], "fyi"),
         ] {
             let mut args = vec![
                 "harklight-send",
@@ -6013,7 +6137,7 @@ mod tests {
                     reply: true,
                     progress: Some(42),
                     ..
-                }) if message_type == "progress"
+                }) if message_type == expected_type
             ));
         }
     }
@@ -6428,6 +6552,24 @@ mod tests {
             parse(strings(&empty_choices_conflict)),
             Err("--answer-ui carries its own inputs: remove --choices-json, or drop --answer-ui and use --choices-json/--reply".to_owned())
         );
+
+        for (args, error) in [
+            (
+                &reply_conflict,
+                "--answer-ui carries its own inputs: remove --reply, or drop --answer-ui and use --choices-json/--reply",
+            ),
+            (
+                &empty_choices_conflict,
+                "--answer-ui carries its own inputs: remove --choices-json, or drop --answer-ui and use --choices-json/--reply",
+            ),
+        ] {
+            let with_progress = [
+                args.as_slice(),
+                &["--progress", "42", "--progress-stage", "Review"],
+            ]
+            .concat();
+            assert_eq!(parse(strings(&with_progress)).unwrap_err(), error);
+        }
 
         let empty_path = [base.as_slice(), &["--type", "request", "--answer-ui", ""]].concat();
         assert_eq!(
@@ -8324,6 +8466,55 @@ mod tests {
     }
 
     #[test]
+    fn capacity_grammar_rejects_invalid_options() {
+        assert_eq!(
+            parse(strings(&[
+                "capacity",
+                "--refresh",
+                "--account",
+                "acct_example",
+                "--json",
+                "--as-user",
+                "operator"
+            ])),
+            Ok(Command::Capacity {
+                identity: Identity::User("operator".into()),
+                action: CapacityAction::Show {
+                    account: Some("acct_example".into()),
+                    refresh: true
+                },
+                json: true,
+            })
+        );
+        for args in [
+            &["capacity", "history"][..],
+            &["capacity", "watch", "--refresh"],
+            &["capacity", "health", "--account", "acct_example"],
+            &["capacity", "show", "--account", "--json"],
+            &["capacity", "show", "--json", "--json"],
+            &["capacity", "show", "--as", "operator"],
+        ] {
+            assert!(parse(strings(args)).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn capacity_help_lists_supported_operations() {
+        let capacity = render_command_help(None, "capacity").unwrap();
+        for action in [
+            "show",
+            "history",
+            "forecast",
+            "health",
+            "watch",
+            "--refresh",
+            "--json",
+        ] {
+            assert!(capacity.contains(action), "{capacity}");
+        }
+    }
+
+    #[test]
     fn help_enumerates_exactly_cli_surface_v1() {
         let help = render_help(Some(&crate::harnesses::catalog().unwrap()));
         assert!(
@@ -8356,6 +8547,7 @@ mod tests {
         assert_eq!(
             headings,
             [
+                "capacity",
                 "ask",
                 "answer",
                 "return",

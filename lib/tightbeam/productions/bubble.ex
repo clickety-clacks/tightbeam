@@ -966,11 +966,7 @@ defmodule Tightbeam.Productions.Bubble do
     do: :exhausted
 
   defp next_active_ancestor(db, session_key, hops) do
-    case DB.query(
-           db,
-           "SELECT #{Tightbeam.Org.current_parent_sql("sessions")} FROM sessions WHERE sessionKey = ?1",
-           [session_key]
-         ) do
+    case Tightbeam.SessionStore.query_current_parent(db, session_key) do
       {:ok, [[parent]]} when is_binary(parent) ->
         case DB.query(db, "SELECT state FROM sessions WHERE sessionKey = ?1", [parent]) do
           {:ok, [["active"]]} -> {:ok, parent}

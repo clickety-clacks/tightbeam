@@ -4,8 +4,8 @@ defmodule Tightbeam.Schema.UpgradeRegistry do
 
   New steps advance the global stamp by default. A step conditional on a flag
   or an optional component declares a named domain and explains the condition.
-  A step may also take a named domain unconditionally when it declares that
-  the previous release still starts on its target, and explains the domain.
+  An unconditional step may use a named domain when the previous release starts
+  on the target and the declaration explains why the domain is independent.
   Registered transitions in each domain form one chain from a declared root.
   A transformation names a callback supplied by the module that runs the phase.
 
@@ -17,13 +17,15 @@ defmodule Tightbeam.Schema.UpgradeRegistry do
   stamp may be reached during boot without being admitted as a starting point.
   """
 
-  @component_roots %{pending_recognition: :format_1}
+  @component_roots %{
+    pending_recognition: :format_1,
+    command_execution_storage: :missing_objects,
+    harness_process_storage: :missing_objects
+  }
   @steps [
     %{
       id: :pending_recognition_data_format,
       domain: :pending_recognition,
-      # Existing marker selected the on-disk rewrite independently of the
-      # initial global stamp. Preserve that domain when registering it.
       domain_reason: "The private in-memory owner can already have format 2 from bootstrap.",
       predecessor: :format_1,
       target: "pending-recognition-data-format/v1",
@@ -47,6 +49,31 @@ defmodule Tightbeam.Schema.UpgradeRegistry do
       previous_release:
         {:starts,
          "The previous release ignores the table. Its deletes of recognition rows cascade to their failure records; rows it fails keep the last record this build wrote."}
+    },
+    %{
+      id: :command_execution_storage_v1,
+      domain: :command_execution_storage,
+      domain_reason:
+        "Command execution storage already exists independently of the global stamp.",
+      predecessor: :missing_objects,
+      target: :command_execution_storage_v1,
+      phase: :command_execution_storage,
+      transformation: :install_v1,
+      previous_release:
+        {:starts,
+         "The previous release recognizes the same tables and indexes and its idempotent creates leave them intact."}
+    },
+    %{
+      id: :harness_process_storage_v1,
+      domain: :harness_process_storage,
+      domain_reason: "Process storage already exists independently of the global stamp.",
+      predecessor: :missing_objects,
+      target: :harness_process_storage_v1,
+      phase: :harness_process_storage,
+      transformation: :install_harness_process_storage_v1,
+      previous_release:
+        {:starts,
+         "The previous release recognizes the same tables and indexes and reconciles existing launch and park records."}
     }
   ]
 
@@ -150,6 +177,12 @@ defmodule Tightbeam.Schema.UpgradeRegistry do
        when is_binary(predecessor) and is_binary(target),
        do: :ok
 
+  defp validate_domain!(
+         %{domain: domain, domain_reason: reason, previous_release: {:starts, _}} = step
+       )
+       when domain != :global and not is_map_key(step, :conditional_on),
+       do: require_description!(reason)
+
   defp validate_domain!(%{
          domain: domain,
          conditional_on: {kind, condition},
@@ -159,17 +192,8 @@ defmodule Tightbeam.Schema.UpgradeRegistry do
               not is_nil(condition),
        do: require_description!(reason)
 
-  # Unconditional in a named domain: only when the previous release starts.
-  defp validate_domain!(
-         %{domain: domain, previous_release: {:starts, _}, domain_reason: reason} = step
-       )
-       when domain != :global and not is_map_key(step, :conditional_on),
-       do: require_description!(reason)
-
   defp validate_domain!(%{id: id}) do
-    raise ArgumentError,
-          "upgrade step #{id} requires global stamps, a named conditional domain, " <>
-            "or a named domain whose previous release starts"
+    raise ArgumentError, "upgrade step #{id} requires global stamps or a qualifying named domain"
   end
 
   defp validate_previous_release!(_domain, :refuses_to_start), do: :ok

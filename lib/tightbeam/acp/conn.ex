@@ -170,8 +170,25 @@ defmodule Tightbeam.Acp.Conn do
   def launch_exit(conn, timeout_ms) do
     GenServer.call(conn, :launch_exit, timeout_ms)
   catch
-    :exit, _ -> nil
+    :exit, {:noproc, _call} ->
+      nil
+
+    :exit, reason ->
+      Logger.warning("ACP launch-exit receipt unavailable #{caught_reason(:exit, reason)}")
+      nil
   end
+
+  defp caught_reason(kind, {reason, {GenServer, :call, _args}}),
+    do: caught_reason(kind, reason)
+
+  defp caught_reason(_kind, reason) when reason == :shutdown, do: "(shutdown): process shut down"
+  defp caught_reason(_kind, {:shutdown, _detail}), do: "(shutdown): process shut down"
+  defp caught_reason(_kind, :timeout), do: "(timeout): operation did not reply"
+  defp caught_reason(_kind, :calling_self), do: "(calling_self): process attempted to call itself"
+  defp caught_reason(_kind, :noproc), do: "(noproc): process was unavailable"
+  defp caught_reason(_kind, :killed), do: "(killed): process was killed"
+  defp caught_reason(_kind, :normal), do: "(normal): process exited normally"
+  defp caught_reason(kind, _reason), do: "(#{kind}): operation did not return"
 
   ## Server
 
@@ -343,7 +360,11 @@ defmodule Tightbeam.Acp.Conn do
           Port.close(state.port)
         rescue
           # The Port may have exited before its exit_status was handled.
-          ArgumentError -> :ok
+          ArgumentError ->
+            if Port.info(state.port),
+              do: Logger.warning("ACP port close failed (ArgumentError): port remained open")
+
+            :ok
         end
 
         %{state | closed_by: :closed_by_client}
@@ -414,7 +435,11 @@ defmodule Tightbeam.Acp.Conn do
             Port.close(state.port)
           rescue
             # The Port may have exited before its exit_status was handled.
-            ArgumentError -> :ok
+            ArgumentError ->
+              if Port.info(state.port),
+                do: Logger.warning("ACP port close failed (ArgumentError): port remained open")
+
+              :ok
           end
         end
 
@@ -748,7 +773,9 @@ defmodule Tightbeam.Acp.Conn do
   defp safe_decode(line) do
     JSON.decode(line)
   rescue
-    _ -> {:error, :undecodable}
+    error ->
+      Logger.warning("ACP stdout decode raised (#{inspect(error.__struct__)}): invalid frame")
+      {:error, :undecodable}
   end
 
   defp antigravity_permission(
@@ -777,7 +804,7 @@ defmodule Tightbeam.Acp.Conn do
   defp managed_antigravity_permission(
          callback_id,
          %{"sessionId" => sid, "toolCall" => call, "options" => options} = params,
-         %{antigravity_rails: %{home: home, cli_bin: cli_bin}} = state
+         %{antigravity_rails: %{home: home, cli_bin: cli_bin} = rails} = state
        )
        when is_binary(sid) and is_map(call) and is_list(options) do
     with [{prompt_id, entry}] <- active_permission_entries(state, sid),
@@ -791,10 +818,19 @@ defmodule Tightbeam.Acp.Conn do
       spawn(fn ->
         option_id =
           try do
-            if Tightbeam.Harness.Antigravity.Rails.allow?(call, cwd, home, cli_bin),
+            if Tightbeam.Harness.Antigravity.Rails.allow?(call, cwd, home, cli_bin, rails[:destination]),
               do: option_id
+          rescue
+            error ->
+              Logger.warning(
+                "ACP permission evaluation failed (#{inspect(error.__struct__)}): rails raised"
+              )
+
+              nil
           catch
-            _, _ -> nil
+            kind, reason ->
+              Logger.warning("ACP permission evaluation failed #{caught_reason(kind, reason)}")
+              nil
           end
 
         send(conn, {:antigravity_gate_result, callback_id, prompt_id, token, option_id})

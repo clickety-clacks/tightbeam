@@ -909,11 +909,7 @@ defmodule Tightbeam.PeopleMessages do
 
       (List.flatten(role ++ handovers) ++
          Enum.map(
-           Txn.q(
-             txn,
-             "SELECT #{Org.current_parent_sql("sessions")} FROM sessions WHERE sessionKey=?1",
-             [session]
-           ),
+           Tightbeam.SessionStore.current_parent_rows_in_txn(txn, session),
            &hd/1
          ))
       |> Enum.reject(&is_nil/1)

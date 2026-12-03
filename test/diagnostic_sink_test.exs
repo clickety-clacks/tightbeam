@@ -46,9 +46,16 @@ defmodule Tightbeam.DiagnosticSinkTest do
         Diagnostics.records(sink)
       end)
 
-    assert %{"event" => "diagnostic_sink_unavailable", "actor" => "process:tightbeam"} =
-             JSON.decode!(String.trim(stderr))
+    assert %{
+             "event" => "diagnostic_sink_unavailable",
+             "actor" => "process:tightbeam",
+             "operation" => "append",
+             "cause" => "enoent",
+             "message" => message
+           } = JSON.decode!(String.trim(stderr))
 
+    assert message == to_string(:file.format_error(:enoent))
+    refute stderr =~ path
     refute stderr =~ sentinel
 
     health = Diagnostics.health()
@@ -327,9 +334,16 @@ defmodule Tightbeam.DiagnosticSinkTest do
         Diagnostics.records(sink)
       end)
 
-    assert %{"event" => "diagnostic_sink_unavailable", "actor" => "process:tightbeam"} =
-             JSON.decode!(String.trim(stderr))
+    assert %{
+             "event" => "diagnostic_sink_unavailable",
+             "actor" => "process:tightbeam",
+             "operation" => "rotate",
+             "cause" => "eacces",
+             "message" => message
+           } = JSON.decode!(String.trim(stderr))
 
+    assert message == to_string(:file.format_error(:eacces))
+    refute stderr =~ path
     refute stderr =~ sentinel
 
     health = Diagnostics.health()
