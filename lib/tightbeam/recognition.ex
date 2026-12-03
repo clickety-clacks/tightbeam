@@ -438,9 +438,14 @@ defmodule Tightbeam.Recognition do
       {:ok, :settled} ->
         {:ok, pending.result}
 
-      _ ->
+      other ->
         if pid = worker(db), do: GenServer.cast(pid, :reschedule)
-        Logger.error("post-commit recognition failed; returning committed result")
+
+        Logger.error(
+          "post-commit recognition failed; returning committed result; " <>
+            "id=#{Failure.reference(pending.id)} #{outcome_fields(other)}"
+        )
+
         {:ok, pending.result}
     end
   end
@@ -454,9 +459,14 @@ defmodule Tightbeam.Recognition do
         if is_function(callback, 1) or is_function(callback, 3), do: finish(db, pending.id)
         {:ok, result}
 
-      {:error, _} ->
+      {:error, error} ->
         if pid = worker(db), do: GenServer.cast(pid, :reschedule)
-        Logger.error("post-commit recognition failed; returning committed result")
+
+        Logger.error(
+          "post-commit recognition failed; returning committed result; " <>
+            "id=#{Failure.reference(pending.id)} #{failure_fields(error)}"
+        )
+
         # No failure bookkeeping is needed here: the primary commit already
         # contains the retry row, including a bounded first retry time.
         {:ok, Keyword.get(opts, :fallback, &Function.identity/1).(pending.result)}
@@ -701,8 +711,21 @@ defmodule Tightbeam.Recognition do
     # Retry deletion once without publishing again. If both deletes fail, later
     # replay is at least once, just as after a crash following publication.
     case delete.() do
-      {:ok, _} -> :ok
-      {:error, _} -> delete.()
+      {:ok, _} ->
+        :ok
+
+      {:error, error} ->
+        Logger.warning(
+          "pending recognition delete failed; retrying once; id=#{Failure.reference(id)} #{failure_fields(error)}"
+        )
+
+        with {:error, error} = failed <- delete.() do
+          Logger.error(
+            "pending recognition delete failed twice; it may replay; id=#{Failure.reference(id)} #{failure_fields(error)}"
+          )
+
+          failed
+        end
     end
   end
 
@@ -736,24 +759,31 @@ defmodule Tightbeam.Recognition do
 
   def handle_info(:check_misses, state) do
     if state.ready do
-      safely(fn ->
-        DB.background_pass(fn ->
-          case DB.query(
-                 state.db,
-                 "SELECT id, nextAt FROM pending_recognition WHERE flagged=0 AND nextAt<?1",
-                 [now() - 60_000]
-               ) do
-            {:ok, rows} ->
-              for [id, next_at] <- rows,
-                  do: Tightbeam.SchedulerMisses.record(:recognition, id, max(0, now() - next_at))
+      with {:error, error} <-
+             safely(fn ->
+               DB.background_pass(fn ->
+                 case DB.query(
+                        state.db,
+                        "SELECT id, nextAt FROM pending_recognition WHERE flagged=0 AND nextAt<?1",
+                        [now() - 60_000]
+                      ) do
+                   {:ok, rows} ->
+                     for [id, next_at] <- rows,
+                         do:
+                           Tightbeam.SchedulerMisses.record(
+                             :recognition,
+                             id,
+                             max(0, now() - next_at)
+                           )
 
-              retry_pass(state)
+                     retry_pass(state)
 
-            {:error, error} ->
-              raise error
-          end
-        end)
-      end)
+                   {:error, error} ->
+                     raise error
+                 end
+               end)
+             end),
+           do: Logger.error("pending recognition miss check failed; #{failure_fields(error)}")
     end
 
     Process.send_after(self(), :check_misses, 180_000)
@@ -767,8 +797,11 @@ defmodule Tightbeam.Recognition do
     result = safely(fn -> DB.background_pass(fn -> retry_pass(state) end, :deferred) end)
     delay = if result in [:ok, nil], do: 0, else: 1_000
 
-    if match?({:error, _}, result),
-      do: Logger.error("pending recognition scan failed; retry deferred")
+    with {:error, error} <- result,
+         do:
+           Logger.error(
+             "pending recognition scan failed; retry deferred; #{failure_fields(error)}"
+           )
 
     {:noreply, schedule_retry(state, delay)}
   end
@@ -788,7 +821,11 @@ defmodule Tightbeam.Recognition do
 
         %{state | timer: timer, due_at: due_at}
 
-      {:error, _} ->
+      {:error, error} ->
+        Logger.warning(
+          "pending recognition schedule read failed; retrying in 1s; #{failure_fields(error)}"
+        )
+
         Process.send_after(self(), :reschedule, 1_000)
         state
     end
@@ -836,15 +873,13 @@ defmodule Tightbeam.Recognition do
         # without spending attempts. Every deferral is logged and counted on the
         # recognition event path, which `tightbeam doctor` reports, so a row
         # whose kind is never installed stays visible.
+        kept = kept_fields(kind, version, source)
+
         Logger.error(
-          "pending recognition kept for another build: id=#{id} kind=#{kind} " <>
-            "kindVersion=#{version} source=#{source}"
+          "pending recognition kept for another build; id=#{Failure.reference(id)} #{kept}"
         )
 
-        Tightbeam.SchedulerMisses.record(
-          :recognition,
-          "#{id} kept: kind=#{kind} kindVersion=#{version} source=#{source}"
-        )
+        Tightbeam.SchedulerMisses.record(:recognition, "#{Failure.reference(id)} kept: #{kept}")
 
         DB.transaction(db, &defer_in_txn(&1, id, now() + @unknown_kind_recheck_ms))
 
@@ -924,6 +959,32 @@ defmodule Tightbeam.Recognition do
         %{kind: nil, source_ref: nil}
     end
   end
+
+  # Why a data row is kept for another build: a kind this build registers at a
+  # later version, or a kind it does not register. A registered kind is named;
+  # an unregistered kind and the source are opaque references, since another
+  # build or a caller wrote them.
+  defp kept_fields(kind, version, source) do
+    {code, kind_label} =
+      case Kinds.fetch(kind) do
+        {:ok, _module} -> {"later-kind-version", kind}
+        :error -> {"unknown-kind", Failure.digest("kind", kind)}
+      end
+
+    "code=#{code} kind=#{kind_label} kindVersion=#{version} source=#{Failure.digest("src", source)}"
+  end
+
+  # The sanitised class and code of a failure, for a log line.
+  defp failure_fields(error) do
+    %{class: class, code: code} = Failure.describe(error)
+    "class=#{class} code=#{code || "none"}"
+  end
+
+  # Why an inline data-row settlement did not settle: a failure, or a row kept
+  # because this build does not know its kind.
+  defp outcome_fields({:error, error}), do: failure_fields(error)
+  defp outcome_fields({:ok, _kept}), do: "class=recognition code=kept-unknown-kind"
+  defp outcome_fields(other), do: "class=recognition code=unknown-outcome:#{Failure.tag(other)}"
 
   defp retry_failed(db, id, attempts, error, label) do
     case error do
