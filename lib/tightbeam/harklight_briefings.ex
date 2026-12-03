@@ -1,7 +1,7 @@
 defmodule Tightbeam.HarklightBriefings do
   @moduledoc false
 
-  alias Tightbeam.{DB, Devices, Escalation, Id, Org, Placement, Rules, Wakes}
+  alias Tightbeam.{DB, Devices, Escalation, HarklightFailures, Id, Org, Placement, Rules, Wakes}
   alias Tightbeam.DB.Txn
 
   @rule_name "harklight-decision-request-briefing"
@@ -258,7 +258,9 @@ defmodule Tightbeam.HarklightBriefings do
              session_key: operation.session_key
            }}
         else
-          _ ->
+          {:error, code} ->
+            HarklightFailures.log_local_failure("briefing bound send association", code)
+
             {:error, "harklight_briefing_association_unresolved",
              "bound send does not match its durable request association"}
         end
@@ -1031,27 +1033,45 @@ defmodule Tightbeam.HarklightBriefings do
            is_binary(operation.handle) and is_binary(operation.sender_id) and
              is_binary(operation.message_id),
          {:ok, [[session, state]]} <-
-           DB.query(db, "SELECT sessionKey,state FROM harklight_wake_handles WHERE handle=?1", [
-             operation.handle
-           ]),
+           briefing_thread_query(
+             db,
+             "briefing thread handle lookup",
+             "SELECT sessionKey,state FROM harklight_wake_handles WHERE handle=?1",
+             [operation.handle]
+           ),
          true <- session == operation.session_key and state in ["active", "unavailable"],
          {:ok, [[stored_handle]]} <-
-           DB.query(
+           briefing_thread_query(
              db,
+             "briefing thread subscription lookup",
              "SELECT handle FROM harklight_wake_requests WHERE senderId=?1 AND messageId=?2",
              [operation.sender_id, operation.message_id]
            ),
          true <- stored_handle == operation.handle,
          {:ok, [[owner, "active"]]} <-
-           DB.query(db, "SELECT ownerUserId,state FROM sessions WHERE sessionKey=?1", [
-             operation.session_key
-           ]),
+           briefing_thread_query(
+             db,
+             "briefing thread owner lookup",
+             "SELECT ownerUserId,state FROM sessions WHERE sessionKey=?1",
+             [operation.session_key]
+           ),
          true <- owner == expected_owner do
       :ok
     else
       _ ->
         {:error,
          "existing Harklight operation has no recoverable handle, message subscription, or originating session"}
+    end
+  end
+
+  defp briefing_thread_query(db, step, sql, params) do
+    case DB.query(db, sql, params) do
+      {:error, reason} = error ->
+        HarklightFailures.log_db_failure(step, reason)
+        error
+
+      result ->
+        result
     end
   end
 
