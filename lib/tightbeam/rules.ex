@@ -550,11 +550,7 @@ defmodule Tightbeam.Rules do
           true
         rescue
           error ->
-            require Logger
-
-            Logger.warning(
-              "rule #{rule.name} unavailable: #{inspect(error.__struct__)}: #{Exception.message(error)}"
-            )
+            log_rule_failure("rule graph validation unavailable", error)
 
             record_unavailable_verb(%{
               verb: rule.verb,
@@ -2404,11 +2400,7 @@ defmodule Tightbeam.Rules do
                )}
             rescue
               error ->
-                require Logger
-
-                Logger.warning(
-                  "rule #{path} entry #{ordinal} unavailable: #{inspect(error.__struct__)}: #{Exception.message(error)}"
-                )
+                log_rule_failure("rule entry validation unavailable", error)
 
                 verb = if is_map(rule), do: Map.get(rule, "verb"), else: nil
                 affected = if MapSet.member?(valid_verbs, verb), do: [verb], else: valid_verbs

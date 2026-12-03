@@ -396,10 +396,10 @@ defmodule Tightbeam.RuleFailureLogTest do
         """)
       end)
 
-    assert load_log =~ "entry 1 unavailable: ArgumentError:"
+    assert load_log =~ "rule entry validation unavailable: ArgumentError: invalid argument"
     assert %{unavailable_verbs: [%{verb: "work-item-reopen", reason: reason}]} = Rules.status()
     assert reason =~ ~s(has unknown fact: "no.such.fact")
-    assert load_log =~ reason
+    refute load_log =~ "no.such.fact"
     refute reason =~ "ArgumentError"
 
     assert :ok = Rules.evaluate(ctx.db, call("work-item-reopen", %{}))
@@ -413,6 +413,42 @@ defmodule Tightbeam.RuleFailureLogTest do
     assert log =~ "refused rule scope evaluation failed: BadMapError: expected a map"
     refute log =~ @private_value
     refute log =~ ctx.dir
+  end
+
+  for {step, condition, detail} <- [
+        {"entry", ~s(fact = "target.archetype", op = "in", value = ["#{@private_value}"]),
+         "archetype comparison"},
+        {"graph", ~s(fact = "assignment.verdicts", op = "not_in", value = ["#{@private_value}"]),
+         "F1 unsatisfied verdict gate"}
+      ] do
+    test "a refused #{step} keeps private condition values in the record and out of the warning",
+         ctx do
+      seed_kungfu_session(ctx.db)
+
+      log =
+        capture_log(fn ->
+          assert [] = load_kungfu_rule(ctx, "deny_when = [{ #{unquote(condition)} }]")
+        end)
+
+      assert log =~
+               "rule #{unquote(step)} validation unavailable: ArgumentError: invalid argument"
+
+      refute log =~ @private_value
+      refute log =~ ctx.dir
+
+      assert %{unavailable_verbs: [%{verb: "work-item-reopen", reason: reason}]} = Rules.status()
+      assert reason =~ unquote(detail)
+      assert reason =~ @private_value
+      assert reason =~ ctx.dir
+
+      assert {:deny, %{code: "rule_unavailable"}} =
+               Rules.evaluate(ctx.db, %{
+                 call("work-item-reopen", %{})
+                 | principal: {:session, "analyst"}
+               })
+
+      assert :ok = Rules.evaluate(ctx.db, call("work-item-reopen", %{}))
+    end
   end
 
   test "a rule file read failure keeps the refusal and logs the cause once", ctx do
