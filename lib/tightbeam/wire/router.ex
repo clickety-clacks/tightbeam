@@ -818,6 +818,14 @@ defmodule Tightbeam.Wire.Router do
     core_detail(conn, Map.fetch!(@core_detail_specs, :artifacts), artifact_id)
   end
 
+  get "/api/accounts" do
+    account_read(conn, nil)
+  end
+
+  get "/api/accounts/:account_id" do
+    account_read(conn, account_id)
+  end
+
   get "/api/artifacts" do
     d1_collection(conn, Map.fetch!(@d1_resources, :artifacts))
   end
@@ -3406,6 +3414,39 @@ defmodule Tightbeam.Wire.Router do
     error in [ArgumentError, KeyError, MatchError] ->
       reraise_overload(error, __STACKTRACE__)
       d1_error(conn, "work-item trace", 500, "projection_invalid", nil)
+  end
+
+  defp account_read(conn, id) do
+    with {:ok, auth} <- d1_bearer_auth(conn),
+         {:ok, query} <- d1_query(conn.query_string),
+         {:ok, principal} <- d1_principal(auth, query, conn),
+         true <- principal.is_admin and not match?({:session, _}, auth),
+         :ok <- provider_accounts_available(conn),
+         :ok <- d1_detail_request(query),
+         {:ok, body} <- account_body(conn, id) do
+      d1_send(conn, 200, JSON.encode!(body))
+    else
+      false -> d1_error(conn, "accounts", 404, "not_found", nil)
+      {:error, status, code, message} -> d1_error(conn, "accounts", status, code, message)
+    end
+  end
+
+  defp account_body(conn, nil),
+    do: {:ok, %{"accounts" => Tightbeam.Capacity.AccountView.list(db(conn))}}
+
+  defp account_body(conn, id) do
+    case Tightbeam.Capacity.AccountView.get(db(conn), id) do
+      nil -> {:error, 404, "ACCOUNT_NOT_FOUND", "Provider account not found."}
+      account -> {:ok, account}
+    end
+  end
+
+  defp provider_accounts_available(conn) do
+    if Map.get(deps(conn), :provider_accounts_enabled, false) do
+      :ok
+    else
+      {:error, 503, "PROVIDER_ACCOUNTS_DISABLED", "Provider accounts are disabled on this gateway."}
+    end
   end
 
   defp d1_bearer_auth(conn) do
