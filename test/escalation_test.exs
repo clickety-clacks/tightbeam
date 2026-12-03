@@ -204,13 +204,65 @@ defmodule Tightbeam.EscalationTest do
              DB.query(ctx.db, "SELECT kind FROM condition_facts WHERE scope=?1", [id])
   end
 
+  test "a statute with an unavailable source publishes only its known refs", ctx do
+    alias Tightbeam.Firehose.Hub
+
+    previous = Application.fetch_env(:tightbeam, :wait_links_enabled)
+    Application.put_env(:tightbeam, :wait_links_enabled, true)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, :wait_links_enabled, value)
+        :error -> Application.delete_env(:tightbeam, :wait_links_enabled)
+      end
+    end)
+
+    assignment_id = "a-unavailable-source"
+    insert_assignment!(ctx.db, assignment_id, ctx.raiser.session_key, "open")
+    start_supervised!({Hub, name: Hub})
+
+    :ok =
+      Hub.register(Hub, self(), %{
+        mode: :filtered,
+        db: ctx.db,
+        user_id: "flynn",
+        principal_kind: :user,
+        principal_id: "flynn"
+      })
+
+    :ok = Hub.subscribe(Hub, self(), "scoped", %{"classes" => ["decision_request.changed"]})
+
+    call = call(ctx.raiser, %{assignment_id: assignment_id, kind: "completion"})
+    opts = Map.put(escalation_ctx(), :source_unavailable, true)
+    assert {:decision_pending, id} = Escalation.escalate(ctx.db, call, statute(), opts)
+    assert %{context: %{"sourceUnavailable" => true}} = Escalation.raw_by_id(ctx.db, id)
+
+    assert_receive {:firehose_notice,
+                    %{
+                      "class" => "decision_request.changed",
+                      "subscriptionId" => "scoped",
+                      "refs" => refs,
+                      "payload" => %{"kind" => "statute", "status" => "open"}
+                    }}
+
+    assert refs == %{"decisionRequestId" => id, "assignmentId" => assignment_id}
+    refute_receive {:firehose_notice, _}
+  end
+
   test "statute open, ruling, and consume publish their committed decision snapshots", ctx do
     alias Tightbeam.Firehose.Hub
 
     start_supervised!({Hub, name: Hub})
 
     :ok =
-      Hub.register(Hub, self(), %{mode: :filtered, db: ctx.db, user_id: "flynn", is_admin: true})
+      Hub.register(Hub, self(), %{
+        mode: :filtered,
+        db: ctx.db,
+        user_id: "flynn",
+        is_admin: true,
+        principal_kind: :user,
+        principal_id: "flynn"
+      })
 
     :ok = Hub.subscribe(Hub, self(), "g6-decision", %{"classes" => ["decision_request."]})
 
@@ -239,14 +291,27 @@ defmodule Tightbeam.EscalationTest do
     assert ruled["payload"]["status"] == "ruled"
     Hub.delivered(Hub, self())
 
+    :ok = Hub.subscribe(Hub, self(), "scoped", %{"classes" => ["decision_request.changed"]})
     assert Escalation.consume(ctx.db, id)
-    assert_receive {:firehose_notice, consumed}
+
+    assert_receive {:firehose_notice,
+                    %{
+                      "class" => "decision_request.changed",
+                      "subscriptionId" => "scoped",
+                      "refs" => %{"decisionRequestId" => ^id},
+                      "payload" => %{"status" => "consumed", "sourceVersion" => version}
+                    }}
+
+    assert_receive {:firehose_notice, %{"class" => "decision_request.consumed"} = consumed}
     assert consumed["class"] == "decision_request.consumed"
     assert consumed["schemaVersion"] == 2
     assert consumed["resource"] == "decision requests"
     assert consumed["refs"] == %{"decisionRequestId" => id}
     assert consumed["payload"]["status"] == "consumed"
+    assert version == consumed["payload"]["rowVersion"]
     assert consumed["payload"]["rowVersion"] > ruled["payload"]["rowVersion"]
+    refute Escalation.consume(ctx.db, id)
+    refute_receive {:firehose_notice, _}
     assert Escalation.raw_by_id(ctx.db, id).row_schema_revision == 2
     Hub.delivered(Hub, self())
     :ok = Hub.unsubscribe(Hub, self(), "g6-decision")
@@ -724,6 +789,80 @@ defmodule Tightbeam.EscalationTest do
              DB.query(ctx.db, "SELECT wakeId FROM wakes WHERE obligationRef=?1", [ruled_ref])
   end
 
+  for entry <- [:direct, :ephemeral, :gateway] do
+    @tag tmp_dir: true
+    test "#{entry} retirement withdraws the request and publishes the startup notice", ctx do
+      entry = unquote(entry)
+      key = ctx.raiser.session_key
+      owner = ctx.raiser.owner_user_id
+      %{session_key: observer} = session(ctx.db, "retirement-observer", owner)
+
+      rules_dir = Path.join(ctx.tmp_dir, "identity/rules")
+      File.mkdir_p!(rules_dir)
+
+      File.write!(Path.join(rules_dir, "retirement.toml"), """
+      [[rule]]
+      archetypes = ["*"]
+      name = "retirement-withdrawal-notice"
+      verb = "retire"
+      edges = ["row-commit"]
+      effect = "notice"
+      text = "record the retired raiser's withdrawal"
+      deny_when = [{ fact = "decision_request.status", op = "eq", value = "withdrawn" }]
+      [rule.notice]
+      target_session = "#{observer}"
+      prompt = "Decision withdrawn because its raiser retired"
+      """)
+
+      Tightbeam.Rules.load!(ctx.tmp_dir, ["retire"])
+      :ok = Wakes.activate_wait_recognition(ctx.db)
+
+      {:decision_pending, id} =
+        open(
+          ctx,
+          call(ctx.raiser, %{assignment_id: "retirement-request", kind: "completion"}),
+          statute()
+        )
+
+      assert %{status: "open"} = request(ctx, id)
+
+      case entry do
+        :direct ->
+          assert %{state: "retired"} = Org.retire(ctx.db, key, "user:" <> owner)
+
+        :ephemeral ->
+          assert {:ok, _} =
+                   DB.transaction(ctx.db, &Tightbeam.Ephemeral.stamp_in_txn(&1, key, observer))
+
+          turn = start_busy_turn(ctx.db, key)
+          finish_busy_turn(ctx.db, turn)
+          assert %{state: "retired"} = Org.get(ctx.db, key)
+          assert %{session_key: ^observer} = Wakes.get(ctx.db, "ephemeral-result:" <> key)
+
+        :gateway ->
+          assert %{retired_session_keys: [^key]} =
+                   Gateway.handlers(%{db: ctx.db})["retire"].(%{
+                     origin: "user:" <> owner,
+                     principal: {:user, owner},
+                     session_key: key,
+                     params: %{}
+                   })
+      end
+
+      assert %{status: "withdrawn", withdrawn_reason: "raiser-retired"} = request(ctx, id)
+
+      notices = fn ->
+        Enum.filter(Wakes.list_pending(ctx.db), fn wake ->
+          wake.prompt == "Decision withdrawn because its raiser retired"
+        end)
+      end
+
+      assert [%{session_key: ^observer} = wake] = notices.()
+      :ok = Escalation.recover_retired(ctx.db)
+      assert [^wake] = notices.()
+    end
+  end
+
   test "boot recovery catches a retired session and read surfaces enforce owner or raiser", ctx do
     call = call(ctx.raiser, %{assignment_id: "a6", kind: "completion"})
     {:decision_pending, id} = open(ctx, call, statute())
@@ -735,7 +874,13 @@ defmodule Tightbeam.EscalationTest do
     assert [%{id: ^id}] = Escalation.list(ctx.db, call, "open")
     assert %{id: ^id, context: %{"verb" => "attest"}} = Escalation.get(ctx.db, call, id)
 
-    Org.retire(ctx.db, ctx.raiser.session_key, "user:flynn", 1_000)
+    # Stage a session retired by a build that did not withdraw its requests.
+    assert {:ok, []} =
+             DB.query(ctx.db, "UPDATE sessions SET state='retired' WHERE sessionKey=?1", [
+               ctx.raiser.session_key
+             ])
+
+    assert request(ctx, id).status == "open"
     :ok = Escalation.recover_retired(ctx.db)
     assert request(ctx, id).status == "withdrawn"
   end
@@ -1447,9 +1592,9 @@ defmodule Tightbeam.EscalationTest do
              )
 
     assert %{
-             code: "decision_request_integrity_invalid",
-             message: "decision request integrity check failed",
-             request_id: request_id
+             partial: true,
+             decision_requests: [],
+             omissions: [%{request_id: request_id, fields: _}]
            } = Escalation.list(ctx.db, operator_call(ctx.raiser, %{}), "ruled")
 
     assert request_id == request.id
@@ -1526,7 +1671,7 @@ defmodule Tightbeam.EscalationTest do
         request
       end
 
-    assert %{code: "decision_request_integrity_invalid"} =
+    assert %{partial: true, decision_requests: [], omissions: [_ | _]} =
              Escalation.list(ctx.db, operator_call(ctx.raiser, %{}), "ruled")
 
     assert {:ok, [[shared_digest, fields], [shared_digest, fields]]} =
@@ -1782,7 +1927,7 @@ defmodule Tightbeam.EscalationTest do
                [System.system_time(:millisecond), request.id]
              )
 
-    assert %{code: "decision_request_integrity_invalid"} =
+    assert %{partial: true, decision_requests: [], omissions: [_ | _]} =
              Escalation.list(ctx.db, sibling_call, "ruled")
 
     assert %{code: "decision_request_integrity_invalid"} =
@@ -1900,7 +2045,7 @@ defmodule Tightbeam.EscalationTest do
     assert due_at == ruled.ruled_at
   end
 
-  test "list validates every admitted invalid row and refuses the lexical first id", ctx do
+  test "list validates every authorized terminal row and retains readable rows", ctx do
     requests =
       for question <- ["bad one?", "bad two?"] do
         request =
@@ -1922,10 +2067,21 @@ defmodule Tightbeam.EscalationTest do
         request
       end
 
-    expected = requests |> Enum.map(& &1.id) |> Enum.min()
+    readable =
+      Escalation.operator_ask(ctx.db, operator_call(ctx.raiser, %{question: "Readable?"}))
 
-    assert %{code: "decision_request_integrity_invalid", request_id: ^expected} =
-             Escalation.list(ctx.db, operator_call(ctx.raiser, %{}), "ruled")
+    readable_id = readable.id
+
+    assert %{
+             partial: true,
+             decision_requests: [%{id: ^readable_id}],
+             omissions: omissions
+           } = Escalation.list(ctx.db, operator_call(ctx.raiser, %{}), "all")
+
+    assert Map.new(omissions, &{&1.request_id, &1.fields}) ==
+             Map.new(requests, &{&1.id, ["rulingLifecycleEvent"]})
+
+    assert [%{id: ^readable_id}] = Escalation.list(ctx.db, operator_call(ctx.raiser, %{}), "open")
 
     assert {:ok, [[2]]} =
              DB.query(
@@ -2142,7 +2298,7 @@ defmodule Tightbeam.EscalationTest do
         Escalation.operator_rule(
           ctx.db,
           owner_operator_rule(request.id, %{decision: "accept"}),
-          transaction_step_hook: {:raise, step, "fixture #{step}"}
+          transaction_step_hook: Tightbeam.TerminalStepFixture.raise_at(step, "fixture #{step}")
         )
       end
 
@@ -2372,8 +2528,12 @@ defmodule Tightbeam.EscalationTest do
       winning_task =
         Task.async(fn ->
           hook =
-            {:block, :before_terminal_cas, parent, {:terminal_barrier, winner},
-             {:release_terminal, winner}}
+            Tightbeam.TerminalStepFixture.block_at(
+              :before_terminal_cas,
+              parent,
+              {:terminal_barrier, winner},
+              {:release_terminal, winner}
+            )
 
           terminal_mutation(ctx, request.id, winner, transaction_step_hook: hook)
         end)
@@ -2604,7 +2764,8 @@ defmodule Tightbeam.EscalationTest do
     assert Wakes.get(ctx.db, manual.wake_id).state == "fired"
   end
 
-  test "list integrity refusal covers missing and duplicate fact event and wake relations", ctx do
+  test "list integrity omissions cover missing and duplicate fact event and wake relations",
+       ctx do
     requests =
       for name <- ~w(valid missing_fact missing_event missing_wake duplicate_event duplicate_wake),
           into: %{} do
@@ -2679,12 +2840,10 @@ defmodule Tightbeam.EscalationTest do
       [missing_fact, missing_event, missing_wake, duplicate_event, duplicate_wake]
       |> Enum.map(& &1.id)
 
-    expected = Enum.min(bad_ids)
+    assert %{partial: true, omissions: omissions} =
+             Escalation.list(ctx.db, operator_call(ctx.raiser, %{}), "ruled")
 
-    assert %{
-             code: "decision_request_integrity_invalid",
-             request_id: ^expected
-           } = Escalation.list(ctx.db, operator_call(ctx.raiser, %{}), "ruled")
+    assert Enum.sort(Enum.map(omissions, & &1.request_id)) == Enum.sort(bad_ids)
 
     assert {:ok, evidence} =
              DB.query(

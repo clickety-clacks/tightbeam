@@ -6,12 +6,14 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 
-const [cli, ...args] = process.argv.slice(1);
+const [cli, encodedRegistry, antigravityReleases, antigravityRuntime, ...args] = process.argv.slice(1);
+const registry = JSON.parse(encodedRegistry);
 const home = os.homedir();
 const base = process.env.TIGHTBEAM_BASE_DIR ?? process.env.TIGHTBEAM_HOME ?? path.join(home, '.tightbeam');
 const receiptPath = path.join(base, 'setup.json');
 const mac = process.platform === 'darwin';
 const account = os.userInfo();
+const interactiveWelcome = Boolean(process.stdin.isTTY && process.stdout.isTTY);
 const chatRoot = path.join(home, '.local/share/tightbeam-chat');
 const chatCurrent = path.join(chatRoot, 'current');
 const root = '/opt/tightbeam';
@@ -312,20 +314,37 @@ async function waitFor(read, message) {
   throw new Error(message);
 }
 
-function providerActions(host) {
-  return [
-    ['claude', 'anthropic', 'ANTHROPIC_API_KEY'],
-    ['codex', 'openai', 'OPENAI_API_KEY'],
-    env.TIGHTBEAM_LOCAL_OPENAI_ENDPOINT
-      ? ['pi', 'local-openai', 'LOCAL_OPENAI_API_KEY']
-      : ['pi', 'opencode-go', 'OPENCODE_API_KEY'],
-    ['cursor', 'cursor', 'CURSOR_API_KEY'],
-  ].filter(([harness]) => available(harness))
-    .map(([harness, provider, key]) => {
-      const file = provider === 'local-openai' ? 'local-openai-credential.json' : 'credential.json';
-      const metadata = jsonFile(path.join(base, 'homes', host, harness, '.tightbeam', file));
-      return { provider, key, needed: !metadata?.onboarded || metadata.terminal === true };
+function providerActions(host, variables, receipt) {
+  return registry.filter((row) => row.setup_order != null)
+    .sort((a, b) => a.setup_order - b.setup_order)
+    .flatMap((row) => {
+      const entry = row.providers?.find(({ setup }) =>
+        setup && (!setup.endpoint_env || env[setup.endpoint_env]));
+      if (!entry) return [];
+      const harness = row.wire_name;
+      const { key_env: key, subscription, daemon_credential, endpoint_env, native, enable_env,
+        platforms, metadata: file = 'credential.json' } = entry.setup;
+      const enabled = enable_env ? variables[enable_env] === 'true' : row.enabled !== false;
+      if (native ? !enabled || !platforms.includes(`${process.platform}-${process.arch}`) :
+        !available(row.cli_binary)) return [];
+      const metadata = native ? undefined : jsonFile(path.join(base, 'homes', host, harness, '.tightbeam', file));
+      return [{
+        harness, enabled, provider: entry.command, key, subscription, daemon_credential, native,
+        endpoint: endpoint_env && env[endpoint_env], namespaceEnv: row.setup_namespace_env,
+        needed: native ? receipt?.nativeOnboarded?.[harness] !== true :
+          !metadata?.onboarded || metadata.terminal === true,
+      }];
     });
+}
+
+function provisionAntigravity() {
+  const root = path.join(path.resolve(base), 'antigravity');
+  const pins = Object.fromEntries(JSON.parse(antigravityReleases).map((pin) => [pin.sha256, pin]));
+  const releases = Object.fromEntries(Object.values(pins).filter(({ url }) => url)
+    .map((pin) => [pin.platform, pin]));
+  run('/usr/bin/python3', ['-I', '-c', antigravityRuntime, 'provision', JSON.stringify({
+    binary: path.join(root, 'agy'), home: path.join(root, 'home'), pins, releases,
+  })]);
 }
 
 function gatewayFrame(origin, request, type) {
@@ -440,6 +459,19 @@ async function setup() {
       'TIGHTBEAM_DEFAULT_CONTEXT', 'TIGHTBEAM_CREDENTIALS_DIRECTORY', 'CODEX_PATH']) {
       if (env[key]) variables[key] = env[key];
     }
+    const antigravity = Object.fromEntries([
+      'TIGHTBEAM_ANTIGRAVITY_INTERACTIVE', 'TIGHTBEAM_ANTIGRAVITY_CLI', 'TIGHTBEAM_ANTIGRAVITY_NATIVE_HOME',
+    ].flatMap((key) => {
+      const value = env[key] ?? receipt?.antigravity?.[key];
+      return value ? [[key, value]] : [];
+    }));
+    if (antigravity.TIGHTBEAM_ANTIGRAVITY_INTERACTIVE === 'true' &&
+      Boolean(antigravity.TIGHTBEAM_ANTIGRAVITY_CLI) !== Boolean(antigravity.TIGHTBEAM_ANTIGRAVITY_NATIVE_HOME)) {
+      throw new Error('Set both Antigravity legacy paths or let Tightbeam manage both.');
+    }
+    const antigravityChanged = JSON.stringify(receipt?.antigravity ?? {}) !== JSON.stringify(antigravity);
+    const antigravityOptIn = env.TIGHTBEAM_ANTIGRAVITY_INTERACTIVE === 'true';
+    Object.assign(variables, antigravity);
 
     const gatewayActive = gateway.active();
     const startGateway = !gatewayActive || !gateway.enabled();
@@ -455,12 +487,14 @@ async function setup() {
       }, chatCurrent);
     const writeChat = chatConfigChanged || !fs.existsSync(chat.file) || receipt?.chatOrigin !== chatOrigin || writeChatMap;
     const startChat = !chatActive || !chat.enabled();
-    const providers = providerActions(host);
-    const withoutKeys = providers.filter(({ provider, key, needed }) => needed && !env[key] &&
-      (provider === 'cursor' || (provider === 'opencode-go' && !env.TIGHTBEAM_CREDENTIALS_DIRECTORY) ||
-        (!process.stdin.isTTY && ['openai', 'anthropic'].includes(provider))));
+    const providers = providerActions(host, variables, antigravityChanged ? undefined : receipt);
+    const enabledProviders = providers.filter(({ enabled }) => enabled);
+    const withoutKeys = providers.filter(({ key, needed, subscription, daemon_credential, endpoint }) =>
+      needed && !env[key] && !endpoint &&
+      !(daemon_credential && env.TIGHTBEAM_CREDENTIALS_DIRECTORY) &&
+      !(subscription && process.stdin.isTTY));
     const eligible = providers.filter((provider) => !withoutKeys.includes(provider));
-    const pending = eligible.filter(({ needed }) => needed);
+    const pending = eligible.filter(({ needed, native }) => needed && (!native || antigravityOptIn));
     const onboardingEnv = {
       ...env,
       TIGHTBEAM_CHAT_URL: chatUrl,
@@ -472,7 +506,8 @@ async function setup() {
     const bwrap = available('bwrap');
     const canBubblewrap = () => command(bwrap, ['--unshare-net', '--ro-bind', '/', '/', '/bin/true']).status === 0;
     const readSysctl = (key) => command('sysctl', ['-n', key]).stdout?.trim();
-    const checkNamespaces = !mac && providers.some(({ provider }) => provider === 'openai');
+    const namespaceProvider = enabledProviders.find(({ namespaceEnv }) => namespaceEnv);
+    const checkNamespaces = !mac && Boolean(namespaceProvider);
     const sandboxUnavailable = checkNamespaces && (!bwrap || !canBubblewrap());
     const needsAppArmor = sandboxUnavailable && bwrap &&
       readSysctl('kernel.apparmor_restrict_unprivileged_userns') === '1';
@@ -483,7 +518,7 @@ async function setup() {
     const readiness = !receipt?.ready || versionChanged;
     const codexDisabled = sandboxUnavailable && !namespaceFix;
     const writeGateway = !fs.existsSync(gateway.file) || upgrade || receipt?.advertised !== advertised ||
-      versionChanged || receipt?.codexDisabled !== codexDisabled || namespaceFix;
+      versionChanged || receipt?.codexDisabled !== codexDisabled || namespaceFix || antigravityChanged;
     const appArmor = namespaceFix && needsAppArmor;
     const sysctlKey = namespaceFix && usernsLimit;
     const lingering = !mac && command('loginctl', ['show-user', account.username, '--property=Linger', '--value']).stdout?.trim() === 'yes';
@@ -494,7 +529,13 @@ async function setup() {
     const notes = [];
     const add = (when, text) => { if (when) install.push(text); };
     const missing = ['git', 'npm', 'curl', 'tar'].filter((name) => !available(name));
-    if (!providers.length) missing.push('at least one supported harness CLI (claude, codex, pi, or cursor)');
+    if (enabledProviders.some(({ native }) => native) && !fs.existsSync('/usr/bin/python3')) missing.push('/usr/bin/python3');
+    if (!enabledProviders.length) {
+      const binaries = registry.filter(({ enabled, setup_order }) => enabled !== false && setup_order != null)
+        .sort((a, b) => a.setup_order - b.setup_order)
+        .map(({ cli_binary }) => cli_binary);
+      missing.push(`at least one enabled harness CLI (${binaries.join(', ')})`);
+    }
     if (!['darwin', 'linux'].includes(process.platform)) missing.push('a supported operating system');
     if (Number(process.versions.node.split('.')[0]) < 24) missing.push('Node.js 24 or later');
     if (mode === 'full' && !available('sudo')) missing.push('sudo');
@@ -505,6 +546,9 @@ async function setup() {
     add(stageQuick, 'Copy the verified Tightbeam package to a stable location in your home directory.');
     add(stage, 'Verify and stage the Tightbeam release under /opt/tightbeam and select it for the system service.');
     add(appArmor, 'Grant bubblewrap access to user namespaces through its AppArmor profile.');
+    const provisionNative = antigravityOptIn && !variables.TIGHTBEAM_ANTIGRAVITY_CLI &&
+      enabledProviders.some(({ native }) => native);
+    add(provisionNative, 'Download and verify the pinned Antigravity CLI from storage.googleapis.com.');
     add(namespaceFix && !appArmor && sysctlKey, `Enable Linux user namespaces through ${sysctlKey} for the Codex sandbox.`);
     if (sandboxUnavailable && !appArmor && !sysctlKey) {
       const installBubblewrap = !bwrap ? ' An administrator also needs to install bubblewrap.' : '';
@@ -531,14 +575,17 @@ async function setup() {
     add(linkCli, `Expose the Tightbeam command at ${commandLink}.`);
     add(needsPair, `Pair this computer and create the first Tightbeam administrator for ${account.username}.`);
     for (const { provider } of pending) add(true, `Set up your ${provider} credential for agent turns.`);
-    for (const { provider, key } of withoutKeys) notes.push(`Skip ${provider} credential setup until you provide ${key}.`);
+    for (const { provider, key, native } of withoutKeys) {
+      notes.push(native ? `Run tightbeam onboard ${provider} in a terminal to sign in.` :
+        `Skip ${provider} credential setup until you provide ${key}.`);
+    }
     add(needsMain, 'Create your main Tightbeam conversation.');
     add(installChatPackage, 'Download and verify the published Tightbeam Chat package.');
     add(enableLinger, 'Try to keep your Tightbeam user services running after sign-out with loginctl enable-linger.');
     add(writeChatMap, 'Connect local Chat over loopback and recognize the advertised gateway address as an alias.');
     add(writeChat || startChat, `Start local Tightbeam Chat as a user service.${logoutNote}`);
     add(readiness || pending.length, 'Check whether this installation can run a turn.');
-    add(needsFirstRun, 'Open Tightbeam Chat and ask your main agent to introduce itself.');
+    add(interactiveWelcome && needsFirstRun, 'Open Tightbeam Chat and start the welcome with your Tour Guide.');
     for (const line of [...install, ...notes]) console.log(`- ${line}`);
     if (flags.dryRun || !install.length) return;
     if (!flags.yes && await ask(answers, 'Install yes or no') !== 'yes') return;
@@ -555,6 +602,17 @@ async function setup() {
     }
 
     fs.mkdirSync(base, { recursive: true, mode: 0o700 });
+    let nativeUnavailable = false;
+    if (provisionNative) {
+      try {
+        provisionAntigravity();
+      } catch {
+        const message = 'Could not download or verify the pinned Antigravity CLI from storage.googleapis.com.';
+        if (!eligible.some(({ enabled, native }) => enabled && !native)) throw new Error(message);
+        nativeUnavailable = true;
+        console.error(`${message} Continuing with the other available harnesses.`);
+      }
+    }
     const state = { ...receipt, mode: receipt?.mode ?? mode, host, port };
     const save = () => {
       const temporary = `${receiptPath}.${process.pid}`;
@@ -594,16 +652,18 @@ async function setup() {
       }
       const disableCodex = checkNamespaces && (!bwrap || !canBubblewrap());
       if (disableCodex) {
-        variables.TIGHTBEAM_DISABLE_LOCAL_CODEX = 'true';
+        variables[namespaceProvider.namespaceEnv] = 'true';
         console.error('Codex is disabled on this machine because its sandbox is unavailable.');
       }
-      const usable = eligible.filter(({ provider }) => provider !== 'openai' || !sandboxUnavailable || (namespaceFix && !disableCodex));
+      const usable = eligible.filter(({ namespaceEnv, native }) => !(native && nativeUnavailable) &&
+        (!namespaceEnv || !sandboxUnavailable || (namespaceFix && !disableCodex)));
+      const usableEnabled = usable.filter(({ enabled }) => enabled);
       const replaceCodexDefault = disableCodex &&
-        (!variables.TIGHTBEAM_DEFAULT_HARNESS || variables.TIGHTBEAM_DEFAULT_HARNESS === 'codex');
+        (!variables.TIGHTBEAM_DEFAULT_HARNESS || variables.TIGHTBEAM_DEFAULT_HARNESS === namespaceProvider.harness);
       if ((!variables.TIGHTBEAM_DEFAULT_HARNESS && !receipt?.main) || replaceCodexDefault) {
-        const mapping = { anthropic: 'claude', openai: 'codex', cursor: 'cursor', 'opencode-go': 'pi', 'local-openai': 'pi' };
-        if (usable.length || replaceCodexDefault) variables.TIGHTBEAM_DEFAULT_HARNESS = mapping[usable[0]?.provider] ?? 'claude';
-        if (replaceCodexDefault && env.TIGHTBEAM_DEFAULT_HARNESS === 'codex') {
+        const fallback = registry.find((row) => row.enabled !== false && !row.setup_namespace_env)?.wire_name;
+        if (usableEnabled.length || replaceCodexDefault) variables.TIGHTBEAM_DEFAULT_HARNESS = usableEnabled[0]?.harness ?? fallback;
+        if (replaceCodexDefault && env.TIGHTBEAM_DEFAULT_HARNESS === namespaceProvider.harness) {
           for (const key of ['TIGHTBEAM_DEFAULT_MODEL', 'TIGHTBEAM_DEFAULT_EFFORT', 'TIGHTBEAM_DEFAULT_CONTEXT']) delete variables[key];
         }
       }
@@ -631,7 +691,9 @@ async function setup() {
       Object.assign(state, {
         mode, version, advertised, tag, codexDisabled: disableCodex,
         defaultHarness: variables.TIGHTBEAM_DEFAULT_HARNESS,
+        antigravity,
       });
+      if (antigravityChanged) state.nativeOnboarded = {};
       save();
       removedQuick = false;
 
@@ -648,37 +710,47 @@ async function setup() {
         save();
         fs.writeFileSync(credentials, result.token, { flag: 'wx', mode: 0o600 });
       }
-      for (const { provider, key } of pending) {
+      for (const { harness, provider, key, endpoint, daemon_credential, subscription, native } of pending) {
         if (!usable.some((item) => item.provider === provider)) continue;
         const onboard = ['onboard', provider, '--as-user', state.admin];
-        if (provider === 'local-openai') {
-          onboard.push('--name', 'local', '--endpoint', env.TIGHTBEAM_LOCAL_OPENAI_ENDPOINT);
+        if (endpoint) {
+          onboard.push('--name', 'local', '--endpoint', endpoint);
         }
         try {
           if (env[key]) {
             run(cli, [...onboard, '--api-key'], { input: env[key], stdio: ['pipe', 'inherit', 'inherit'], cwd: home });
-          } else if (provider === 'opencode-go') {
+          } else if (daemon_credential) {
             run(cli, [...onboard, '--daemon-credential'], { cwd: home });
           } else {
             run(cli, onboard, { cwd: home });
           }
+          if (native) {
+            (state.nativeOnboarded ??= {})[harness] = true;
+            save();
+          }
         } catch (error) {
-          if (!env[key] && ['anthropic', 'openai'].includes(provider) && usable.length === 1) {
+          if (!env[key] && subscription && usableEnabled.length === 1) {
             throw new Error(`${provider} sign-in did not complete. It is the only usable harness. Sign in or configure another harness, then rerun setup.`);
           }
           console.error(`Skipped ${provider} because credential onboarding did not complete: ${error.message}`);
         }
       }
       if (installChatPackage) installChat(scratch);
-      if (needsMain) {
+      if (needsMain || needsFirstRun) {
         const auth = await gatewayFrame(localOrigin, {
           type: 'auth', deviceId: state.deviceId, token: fs.readFileSync(credentials, 'utf8'), subscriptions: ['chat'],
-        }, 'auth_result');
-        if (!auth.success) throw new Error('Could not set up the main Tightbeam session.');
-        const streams = await getJson(`${localOrigin}/api/streams`, fs.readFileSync(credentials, 'utf8'));
-        state.main = streams?.streams?.find((stream) => stream.kind === 'main')?.sessionKey;
-        if (!state.main) throw new Error('Could not find the main Tightbeam session.');
-        save();
+        }, 'auth_result').catch((error) => {
+          if (needsMain) throw error;
+          console.error(`Could not retry Tour Guide initialization: ${error.message}`);
+          return { success: false };
+        });
+        if (needsMain) {
+          if (!auth.success) throw new Error('Could not set up the main Tightbeam session.');
+          const streams = await getJson(`${localOrigin}/api/streams`, fs.readFileSync(credentials, 'utf8'));
+          state.main = streams?.streams?.find((stream) => stream.kind === 'main')?.sessionKey;
+          if (!state.main) throw new Error('Could not find the main Tightbeam session.');
+          save();
+        }
       }
       if (writeChatMap) {
         const file = path.join(scratch, 'chat-gateways.json');
@@ -701,7 +773,7 @@ async function setup() {
       const credential = fs.readFileSync(credentials, 'utf8');
       const checkReadiness = () => getJson(`${localOrigin}/api/setup-readiness`, credential, 8000);
       let report = await checkReadiness();
-      if (!report?.ready && usable.length) {
+      if (!report?.ready && usableEnabled.length) {
         try {
           await waitFor(async () => {
             report = await checkReadiness() ?? report;
@@ -720,13 +792,17 @@ async function setup() {
       } else {
         console.log('NOT READY: Tightbeam could not read the gateway readiness check.');
       }
-      if (needsFirstRun && state.ready) {
-        run(targetCli, ['onboard', '--first-run'], {
-          cwd: home, env: onboardingEnv,
-        });
-      } else {
-        console.log(`Open Main in Chat to get started with Uncle Enzo, the recommended kungfu: ${mainLink}`);
+      if (state.ready && command(targetCli, ['onboard', '--first-run', '--check'], { cwd: home, env: onboardingEnv }).status === 0) {
+        if (interactiveWelcome) {
+          const welcome = command(targetCli, ['onboard', '--first-run'], {
+            cwd: home, env: onboardingEnv, stdio: 'inherit',
+          });
+          if (welcome.status === 0) return;
+        } else {
+          console.log('To start the Tour Guide welcome, run tightbeam setup again in an interactive terminal.');
+        }
       }
+      console.log(`Open Main in Chat to get started with Uncle Enzo, the recommended kungfu: ${mainLink}`);
     } catch (error) {
       if (removedQuick && state.gatewayFile) {
         try {

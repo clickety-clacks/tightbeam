@@ -59,8 +59,10 @@ A coordinator can join later:
 tightbeam work-item-handoff --work-item "$WI" --delivery-owner "$COORD" --brief "Coordinate remaining work from the recorded results"
 ```
 
-This changes delivery ownership, not worker custody. If no event producer
-exists, a bounded external check can use
+An open item gets a coordination card for the new delivery owner unless that
+owner already holds an open card on the item. Use `--assignment <id>` to name
+that existing card explicitly. The handoff keeps existing worker assignments
+with their holders. If no event producer exists, a bounded external check can use
 `tightbeam wake --session "$SELF" --after 3h --prompt "Read external build status"`.
 
 ### Manage communications
@@ -114,17 +116,31 @@ original operation ID and report its uncertainty before taking dependent action.
 tightbeam harklight-revise --message "$HARKLIGHT_ITEM" \
   --base-revision "$HARKLIGHT_REVISION" --title "Updated request"
 tightbeam harklight-retract --message "$HARKLIGHT_ITEM"
-tightbeam harklight-progress --message "$HARKLIGHT_ITEM" \
-  --percent 50 --stage "Verification"
 ```
 
 Revise keeps the item and its subscription. A committed retract ends future
 wakes for that item. A new send with `--supersedes "$HARKLIGHT_ITEM"` replaces
 it only as confirmed by the returned effect for each target. An entry captured
-before the change can still be delivered. Create Progress with an FYI using
-`--progress 10 --progress-stage "Build"`. The Progress update retains ordinary
-uploaded attachments on the matched revision. Use the current revision's
-manifest when you need a file.
+before the change can still be delivered.
+
+Use a Progress message to report ongoing work. Add `--reply` when you want
+Chat and Harklight supports the session's reply route. Omit it when you
+only need to report Progress.
+
+```sh
+tightbeam harklight-send --session new --sender-id "$HARKLIGHT_SENDER" \
+  --type progress --title "Product build" --progress 10 --progress-stage "Build"
+```
+
+Use the returned item ID to update the same Progress message:
+
+```sh
+tightbeam harklight-progress --message "$HARKLIGHT_ITEM" \
+  --percent 50 --stage "Verification"
+```
+
+The Progress update retains ordinary uploaded attachments on the matched
+revision. Use the current revision's manifest when you need a file.
 
 If an operation is definitively unavailable, use a supported substitute only
 if its actual effects meet the task and you already have authority for those
@@ -175,7 +191,7 @@ self-assign or fabricate an acknowledgment.
 
 Whoever holds an assignment owns its outcome until it completes, is handed to someone who accepts it, or is disposed by its opener. Nothing else transfers it: not a display name, a role rebind, a retirement, a helper's report, or silence. To delegate, open the obligation as a row (`tightbeam assign --session <key> --subject "..." --work-item <id>`, or `dispatch`, which opens and wakes in one step) and put in the brief everything a stranger needs to act: the task, the facts, the constraints, the authority, and when it is done. A title and a pointer do not brief anyone. Thread every assignment to the work item it serves.
 
-Hire with `tightbeam spawn --display "<Role> — <purpose>" --name <function>:<slug> --archetype <name> [--host <host>] --harness <h> --model <m> --effort <e>`; the archetype supplies identity, the name is what the session is for. Retire with `tightbeam retire --session <key>` when its purpose ends, after its output and unfinished obligations have an accepted home. Reuse a session when its context helps the new work. Otherwise spawn a fresh one: a session carries its whole conversation into every turn, so unrelated history clouds its judgment on the new work and costs tokens each time. An idle session is not a reason to use it. To decide whether two pieces of work should share an author, ask whether two people could do them at the same time without stepping on each other. If they could, give them separate authors under one coordinator so they run in parallel rather than waiting on each other. Harness subagents are helpers under your obligation, not Tightbeam sessions; their reports carry your custody, not theirs. Pass `--key` on any spawn or assign you might retry; for waits, `--key` deduplicates only condition, predicate and after-turn waits.
+Name each session for the function it owns and the outcome it is responsible for delivering. The owner stays accountable through coordination, implementation, review and verification. Hire with `tightbeam spawn --display "<owned outcome>" --name <function>:<purpose-slug> --archetype <name> [--host <host>] --harness <h> --model <m> --effort <e>`. The display name and handle identify the work. The archetype supplies identity. Retire with `tightbeam retire --session <key>` when its purpose ends, after its output and unfinished obligations have an accepted home. Reuse a session when its context helps the new work. Otherwise spawn a fresh one: a session can carry prior conversation context into new work, even across a harness switch, so unrelated history can affect its judgment and use context budget. An idle session is not a reason to use it. To decide whether two pieces of work should share an author, ask whether two people could do them at the same time without stepping on each other. If they could, give them separate authors under one coordinator so they run in parallel rather than waiting on each other. Harness subagents are helpers under your obligation, not Tightbeam sessions; their reports carry your custody, not theirs. Pass `--key` on any spawn or assign you might retry; for waits, `--key` deduplicates only condition, predicate and after-turn waits.
 
 Completion is not a request for review, and a verdict is not completion. Rules such as "completion requires review" or "requires a recorded artifact" refuse the attest and name what is missing; read the refusal, supply the missing row, or route the conflict to your opener. A repeated refusal may be a defect, never permission to bypass.
 

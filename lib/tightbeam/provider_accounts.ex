@@ -7,7 +7,7 @@ defmodule Tightbeam.ProviderAccounts do
   alias Tightbeam.{DB, Id, Schema}
   alias Tightbeam.DB.Txn
 
-  def enabled?, do: Application.get_env(:tightbeam, :provider_accounts_enabled, false) == true
+  def enabled?, do: Tightbeam.FeatureFlags.read(:provider_accounts_enabled) == true
 
   @shape "provider-accounts-v1"
   @account_fields ~w(id host provider harness label kind slot loginState loginReason identityKey identityReason enabled signedInAt updatedAt rowVersion)
@@ -114,17 +114,15 @@ defmodule Tightbeam.ProviderAccounts do
              )
              """)
 
-           case Txn.q(txn, "SELECT shape FROM provider_account_schema_stamp") do
-             [] ->
+           case schema_stamp_status!(
+                  Txn.q(txn, "SELECT shape FROM provider_account_schema_stamp")
+                ) do
+             :missing ->
                :ok = Txn.exec(txn, @schema)
                Txn.q(txn, "INSERT INTO provider_account_schema_stamp VALUES (0, ?1)", [@shape])
 
-             [[@shape]] ->
+             :current ->
                :ok
-
-             rows ->
-               raise Schema.ShapeError,
-                 message: "incompatible provider account schema stamp: #{inspect(rows)}"
            end
 
            schema_checkpoint()
@@ -139,6 +137,15 @@ defmodule Tightbeam.ProviderAccounts do
       {:error, error} ->
         raise Schema.ShapeError, message: "provider account migration failed: #{inspect(error)}"
     end
+  end
+
+  @doc false
+  def schema_stamp_status!([]), do: :missing
+  def schema_stamp_status!([[@shape]]), do: :current
+
+  def schema_stamp_status!(rows) do
+    raise Schema.ShapeError,
+      message: "incompatible provider account schema stamp: #{inspect(rows)}"
   end
 
   @doc "List provider accounts, including removed accounts kept for attribution."
@@ -158,6 +165,123 @@ defmodule Tightbeam.ProviderAccounts do
       DB.query(db, "SELECT #{@account_select} FROM provider_accounts WHERE id = ?1", [id])
 
     one(rows, &account_row/1)
+  end
+
+  @doc false
+  def ensure_home_schema(db) do
+    DB.execute(db, """
+    CREATE TABLE IF NOT EXISTS account_home_epochs (
+      accountId TEXT PRIMARY KEY NOT NULL REFERENCES provider_accounts (id) ON DELETE CASCADE,
+      epoch TEXT NOT NULL,
+      path TEXT NOT NULL
+    )
+    """)
+  end
+
+  @doc false
+  def assert_home_opt_out_safe!(db) do
+    {:ok, schema} =
+      DB.query(db, "SELECT 1 FROM sqlite_schema WHERE name='account_home_epochs'")
+
+    if schema != [] do
+      {:ok, active} =
+        DB.query(db, """
+        SELECT 1 FROM account_home_epochs AS home
+        JOIN provider_accounts AS account ON account.id = home.accountId
+        WHERE account.loginState != 'removed'
+        LIMIT 1
+        """)
+
+      if active != [] do
+        raise Schema.ShapeError,
+          message: "cannot disable provider accounts while a managed Claude home is committed"
+      end
+    end
+
+    :ok
+  end
+
+  @doc false
+  def committed_claude_home(db, host, slot) do
+    {:ok, rows} =
+      DB.query(
+        db,
+        """
+        SELECT home.epoch, home.path FROM account_home_epochs AS home
+        JOIN provider_accounts AS account ON account.id = home.accountId
+        WHERE account.host = ?1 AND account.harness = 'claude' AND account.slot = ?2
+          AND account.loginState != 'removed'
+        """,
+        [host, slot]
+      )
+
+    one(rows, fn [epoch, path] -> %{epoch: epoch, path: path} end)
+  end
+
+  @doc false
+  def publish_claude_home(db, host, slot, %{epoch: epoch, path: path}, registration) do
+    alias Tightbeam.AccountWriter
+
+    {base_dir, ssh} = registration || {nil, nil}
+    now = System.system_time(:millisecond)
+
+    DB.transaction(db, fn txn ->
+      with :ok <- AccountWriter.idle_in_txn(txn, "claude:#{slot}@#{host}") do
+        rows =
+          Txn.q(
+            txn,
+            """
+            UPDATE provider_accounts SET
+              kind='subscription', loginState='signed_in', loginReason='ok',
+              identityReason=CASE WHEN identityKey IS NULL THEN 'not_exposed_by_provider' END,
+              signedInAt=MAX(COALESCE(signedInAt, 0)+1, ?3),
+              updatedAt=?3, rowVersion=MAX(rowVersion+1, ?3)
+            WHERE host=?1 AND harness='claude' AND slot=?2 AND loginState!='removed'
+              AND (?4 IS NULL OR EXISTS (
+                SELECT 1 FROM hosts WHERE name=?1 AND baseDir=?4 AND ssh IS ?5
+              ))
+            RETURNING id
+            """,
+            [host, slot, now, base_dir, ssh]
+          )
+
+        case rows do
+          [[id]] ->
+            Txn.q(
+              txn,
+              """
+              INSERT INTO account_home_epochs (accountId, epoch, path) VALUES (?1, ?2, ?3)
+              ON CONFLICT(accountId) DO UPDATE SET epoch=excluded.epoch, path=excluded.path
+              """,
+              [id, epoch, path]
+            )
+
+            :ok
+
+          [] ->
+            {:error, :account_not_available_for_sign_in}
+        end
+      end
+    end)
+  end
+
+  @doc false
+  def retire_shared_claude_home(db, host) do
+    DB.transaction(db, fn txn ->
+      with :ok <- Tightbeam.AccountWriter.idle_in_txn(txn, "claude:shared@#{host}") do
+        Txn.q(
+          txn,
+          """
+          DELETE FROM account_home_epochs WHERE accountId IN (
+            SELECT id FROM provider_accounts WHERE host=?1 AND harness='claude' AND slot='shared'
+          )
+          """,
+          [host]
+        )
+
+        :ok
+      end
+    end)
   end
 
   @doc "Read the serving account and selection revision for a harness on a host."

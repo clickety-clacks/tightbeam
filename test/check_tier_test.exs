@@ -608,8 +608,9 @@ defmodule Tightbeam.CheckTierTest do
         assert [] = Rules.load!(ctx.base_dir, ["attest"])
       end)
 
-    assert log =~ expected
     assert log =~ "unavailable"
+    assert %{unavailable_verbs: [%{reason: reason}]} = Rules.status()
+    assert reason =~ expected
 
     assert {:deny, %{code: "rule_unavailable"}} =
              Rules.evaluate(ctx.db, call("attest", {:user, "flynn"}, %{}))

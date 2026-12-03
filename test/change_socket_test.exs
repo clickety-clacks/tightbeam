@@ -289,6 +289,36 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
              ChangeSocket.handle_info(:firehose_heartbeat, state)
 
     assert JSON.decode!(heartbeat)["type"] == "heartbeat"
+
+    # A live notice whose payload cannot be encoded closes the feed as before;
+    # the log keeps its class and the exception class, not the payload.
+    unencodable = put_in(notice, ["payload", "messageId"], %{"secret" => "payload-marker"})
+
+    {closed, closed_log} =
+      ExUnit.CaptureLog.with_log(fn ->
+        ChangeSocket.handle_info({:firehose_notice, unencodable}, state)
+      end)
+
+    assert {:stop, :normal, 1008, _state} = closed
+    assert closed_log =~ "change feed notice not delivered phase=encode error=ArgumentError"
+    refute closed_log =~ "payload-marker"
+    refute closed_log =~ "turn.queued"
+
+    # Malformed class values never reach that log: such a notice is delivered
+    # exactly as before this change, and nothing from it is logged.
+    for class <- ["secret-class-marker", %{"secret-class-marker" => 1}, 42] do
+      malformed = Map.put(notice, "class", class)
+
+      {delivered, delivered_log} =
+        ExUnit.CaptureLog.with_log(fn ->
+          ChangeSocket.handle_info({:firehose_notice, malformed}, state)
+        end)
+
+      assert {:push, {:text, _frame}, _state} = delivered
+      refute delivered_log =~ "change feed notice not delivered"
+      refute delivered_log =~ "secret-class-marker"
+    end
+
     ChangeSocket.terminate(:normal, state)
   end
 
@@ -1322,10 +1352,10 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
   end
 
   defp assert_registry_match!(handler_effects, rows) do
-    # Archive/release are lifecycle entry points, not executable Gateway verbs.
-    # ArtifactsTest drives their real commits and verifies the emitted classes.
+    # The cleanup worker and explicit release commit these lifecycle events.
+    # The archival tests verify the emitted classes.
     {:module, Tightbeam.Artifacts} = Code.ensure_loaded(Tightbeam.Artifacts)
-    assert function_exported?(Tightbeam.Artifacts, :archive_session, 4)
+    assert function_exported?(Tightbeam.Artifacts, :archive_cleaned_in_txn, 3)
     assert function_exported?(Tightbeam.Artifacts, :release, 2)
 
     # TurnEvents commits these event rows outside the executable Gateway handlers.

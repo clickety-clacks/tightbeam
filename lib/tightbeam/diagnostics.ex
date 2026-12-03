@@ -27,12 +27,13 @@ defmodule Tightbeam.Diagnostics do
   @text_fields [:operation, :cause, :principal_ref, :caller]
 
   @health_key {__MODULE__, :health}
-  @health_slots 5
+  @health_slots 6
   @write_failures 1
   @last_failure_at 2
-  @dropped_records 3
+  @oversize_drops 3
   @last_drop_at 4
   @ingress_depth 5
+  @ingress_full_drops 6
 
   @allowed_fields ~w(schema_version observed_at_ms event actor request_id db_call_id
     operation caller effect_kind principal_kind principal_ref queue_ms execute_ms callback_ms
@@ -44,6 +45,8 @@ defmodule Tightbeam.Diagnostics do
     write_failures: 0,
     last_failure_at: nil,
     dropped_records: 0,
+    oversize_drops: 0,
+    ingress_full_drops: 0,
     last_drop_at: nil
   }
 
@@ -70,10 +73,15 @@ defmodule Tightbeam.Diagnostics do
         @empty_health
 
       ref ->
+        oversize = :atomics.get(ref, @oversize_drops)
+        ingress_full = :atomics.get(ref, @ingress_full_drops)
+
         %{
           write_failures: :atomics.get(ref, @write_failures),
           last_failure_at: presence(:atomics.get(ref, @last_failure_at)),
-          dropped_records: :atomics.get(ref, @dropped_records),
+          dropped_records: oversize + ingress_full,
+          oversize_drops: oversize,
+          ingress_full_drops: ingress_full,
           last_drop_at: presence(:atomics.get(ref, @last_drop_at))
         }
     end
@@ -231,14 +239,14 @@ defmodule Tightbeam.Diagnostics do
 
     cond do
       byte_size(json) > @max_record_bytes ->
-        drop(ref)
+        drop(ref, @oversize_drops)
 
       is_nil(ref) ->
         accept(server, record, json, nil)
 
       :atomics.add_get(ref, @ingress_depth, 1) > @ingress_records ->
         :atomics.sub(ref, @ingress_depth, 1)
-        drop(ref)
+        drop(ref, @ingress_full_drops)
 
       true ->
         accept(server, record, json, ref)
@@ -251,26 +259,18 @@ defmodule Tightbeam.Diagnostics do
     :accepted
   end
 
-  defp drop(nil), do: :dropped
+  defp drop(nil, _slot), do: :dropped
 
-  defp drop(ref) do
-    :atomics.add(ref, @dropped_records, 1)
+  defp drop(ref, slot) do
+    :atomics.add(ref, slot, 1)
     :atomics.put(ref, @last_drop_at, System.system_time(:millisecond))
     :dropped
   end
 
-  # R6: the fallback carries neither the rejected record nor the raw error, and
-  # the observed domain result does not change.
-  defp record_write_failure(state) do
-    IO.puts(
-      :stderr,
-      JSON.encode!(%{
-        schema_version: "db-gateway-v1",
-        event: "diagnostic_sink_unavailable",
-        actor: "process:tightbeam",
-        observed_at_ms: System.system_time(:millisecond)
-      })
-    )
+  # Keep only the filesystem class and its system message in the fallback.
+  # The rejected record, filesystem path and observed result stay out of it.
+  defp record_write_failure(state, operation, reason) do
+    emit_sink_failure(operation, reason)
 
     if state.health do
       :atomics.add(state.health, @write_failures, 1)
@@ -278,6 +278,26 @@ defmodule Tightbeam.Diagnostics do
     end
 
     state
+  end
+
+  defp emit_sink_failure(operation, reason) do
+    {cause, message} =
+      if is_atom(reason),
+        do: {Atom.to_string(reason), to_string(:file.format_error(reason))},
+        else: {"filesystem_error", "filesystem operation failed"}
+
+    IO.puts(
+      :stderr,
+      JSON.encode!(%{
+        schema_version: "db-gateway-v1",
+        event: "diagnostic_sink_unavailable",
+        actor: "process:tightbeam",
+        observed_at_ms: System.system_time(:millisecond),
+        operation: operation,
+        cause: cause,
+        message: message
+      })
+    )
   end
 
   # The ref is published once per VM so a producer's read stays a plain lookup.
@@ -312,7 +332,7 @@ defmodule Tightbeam.Diagnostics do
   end
 
   # Only these fields carry free text; the rest are bounded IDs, enums, and
-  # integers. Clamping them keeps every record inside the 4,096-byte bound.
+  # integers. The encoded-size check also accounts for JSON escaping.
   defp clamp_text(record) do
     Enum.reduce(@text_fields, record, fn field, acc ->
       case Map.get(acc, field) do
@@ -348,7 +368,7 @@ defmodule Tightbeam.Diagnostics do
       # The counters are deliberately left alone. They describe the active
       # file, which was not rotated, and zeroing them here would let the
       # writer append past both bounds while reporting that it had not.
-      {:error, _reason} -> {:error, record_write_failure(state)}
+      {:error, reason} -> {:error, record_write_failure(state, "rotate", reason)}
     end
   end
 
@@ -362,10 +382,13 @@ defmodule Tightbeam.Diagnostics do
       source = if index == 1, do: path, else: path <> ".#{index - 1}"
       destination = path <> ".#{index}"
 
-      cond do
-        not File.exists?(source) -> {:cont, :ok}
-        File.rename(source, destination) == :ok -> {:cont, :ok}
-        true -> {:halt, {:error, :rename_failed}}
+      if File.exists?(source) do
+        case File.rename(source, destination) do
+          :ok -> {:cont, :ok}
+          {:error, reason} -> {:halt, {:error, reason}}
+        end
+      else
+        {:cont, :ok}
       end
     end)
   end
@@ -375,7 +398,7 @@ defmodule Tightbeam.Diagnostics do
       :ok -> %{state | bytes: state.bytes + bytes, count: state.count + 1}
       # A failed append may have written a prefix. Re-measure before another
       # append so an accepted JSON record never becomes part of a torn line.
-      {:error, _reason} -> record_write_failure(%{state | prepared: false})
+      {:error, reason} -> record_write_failure(%{state | prepared: false}, "append", reason)
     end
   end
 
@@ -414,7 +437,7 @@ defmodule Tightbeam.Diagnostics do
          {:ok, {bytes, count, complete_tail}} <- occupancy(path) do
       {:ok, %{state | prepared: true, bytes: bytes, count: count, complete_tail: complete_tail}}
     else
-      {:error, _reason} -> {:error, record_write_failure(state)}
+      {:error, reason} -> {:error, record_write_failure(state, "prepare", reason)}
     end
   end
 
@@ -448,7 +471,10 @@ defmodule Tightbeam.Diagnostics do
         try do
           newlines(io, 0, true)
         after
-          File.close(io)
+          case File.close(io) do
+            :ok -> :ok
+            {:error, reason} -> emit_sink_failure("close", reason)
+          end
         end
 
       {:error, _reason} = error ->

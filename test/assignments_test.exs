@@ -277,7 +277,7 @@ defmodule Tightbeam.AssignmentsTest do
     assert {:ok, [["open"]]} =
              DB.query(ctx.db, "SELECT state FROM work_items WHERE id=?1", [item.id])
 
-    assert {:ok, [[canceled_notice]]} =
+    assert {:ok, [[first_notice], [retirement_notice]]} =
              DB.query(
                ctx.db,
                """
@@ -288,12 +288,22 @@ defmodule Tightbeam.AssignmentsTest do
                  AND c.causalSourceKind='assignment_transition' AND c.causalSourceId=?1
                  AND c.outcomeKind='disposition'
                  AND c.dispositionKind='assignment_transition' AND c.dispositionId=?1
-                 AND c.livenessTriggerKind IS NULL AND c.actionNeeded=0
+                 AND c.livenessTriggerKind='routing_bracket'
+                 AND c.livenessTriggerId=?2 AND c.actionNeeded=1
                """,
-               [linked.id]
+               [linked.id, item.id]
              )
 
-    assert is_binary(canceled_notice)
+    assert first_notice != retirement_notice
+
+    assert {:ok, [[recipient, "pending"]]} =
+             DB.query(
+               ctx.db,
+               "SELECT w.sessionKey,w.state FROM work_items wi JOIN wakes w ON w.wakeId=wi.slateWakeId WHERE wi.id=?1",
+               [item.id]
+             )
+
+    assert recipient == Org.personal_session_key("flynn")
   end
 
   describe "attest notices to assignment openers" do
@@ -1307,6 +1317,190 @@ defmodule Tightbeam.AssignmentsTest do
       end
     end
 
+    test "completion admits its notice after coverage and files its fact after closing effects",
+         ctx do
+      holder = ctx.holder.session_key
+      owner = ctx.holder.owner_user_id
+      opener = "completion-opener"
+      session(ctx.db, opener, owner)
+      item = create_work_item(ctx, "completion coverage")
+      set_delivery_owner(ctx, item.id, opener)
+
+      assignment =
+        ctx.handlers["assign"].(
+          terminal_notice_assign_call({:session, opener}, "complete linked work", item.id)
+        )
+
+      id = assignment.id
+      {_, remedy_id} = remedy = seed_assignment_remedy(ctx.db, assignment, "completion-remedy")
+
+      prod =
+        Wakes.schedule(ctx.db, %{
+          session_key: holder,
+          assignment_id: id,
+          origin: "process:tightbeam",
+          obligation_ref: "assignment-holder-prod-v1:" <> id,
+          prompt: "pending holder prod",
+          due_at: System.system_time(:millisecond) + 60_000
+        })
+
+      filed_marker = "[completion filed on #{id}]"
+      closed_marker = "[assignment closed: #{id} — completed]"
+
+      :ok =
+        DB.execute(ctx.db, """
+        CREATE TRIGGER fixture_check_completion_notice BEFORE INSERT ON wakes
+        WHEN NEW.wakeId LIKE 'w_terminal_%' AND NEW.assignmentId='#{id}'
+        BEGIN
+          SELECT RAISE(ABORT, 'terminal notice must see the close and slate')
+          WHERE NOT EXISTS (
+            SELECT 1 FROM assignments a
+            JOIN work_items wi ON wi.id=a.workItemId
+            JOIN wakes slate ON slate.wakeId=wi.slateWakeId
+            WHERE a.id=NEW.assignmentId AND a.state='closed' AND a.outcome='completed'
+              AND a.closingAttestId IS NOT NULL AND slate.state='pending'
+          );
+          SELECT RAISE(ABORT, 'terminal notice must precede remedy and holder-prod cancellation')
+          WHERE (
+            SELECT count(*) FROM wakes
+            WHERE wakeId IN ('#{remedy_id}', '#{prod.wake_id}') AND state='pending'
+          ) != 2;
+        END;
+
+        CREATE TRIGGER fixture_check_completion_fact BEFORE INSERT ON condition_facts
+        WHEN NEW.kind='assignment-landed' AND NEW.scope='#{id}'
+        BEGIN
+          SELECT RAISE(ABORT, 'completion fact must see the notice, disposition and transcript')
+          WHERE NOT EXISTS (
+            SELECT 1 FROM wakes terminal, wakes remedy, wakes prod, messages marker
+            WHERE terminal.assignmentId=NEW.scope AND terminal.wakeId LIKE 'w_terminal_%'
+              AND remedy.wakeId='#{remedy_id}' AND remedy.state='canceled'
+              AND prod.wakeId='#{prod.wake_id}' AND prod.state='canceled'
+              AND marker.sessionKey='#{holder}' AND marker.content='#{closed_marker}'
+          );
+        END;
+        """)
+
+      complete = attest_call({:session, holder}, id, "completion")
+
+      assert %{
+               assignment: %{state: "closed", outcome: "completed", closingAttestId: closing_link},
+               attest: %{id: token, ts: closed_at},
+               fact: %{kind: "assignment-landed", scope: ^id, origin: "process:tightbeam"} = fact
+             } = ctx.handlers["attest"].(complete)
+
+      assert closing_link == token
+      assert [notice] = terminal_notices(ctx.db)
+      assert notice.session_key == opener
+      assert notice.assignment_id == id
+      assert notice.due_at == closed_at
+      assert notice.prompt =~ ~s(source_kind="attest")
+      assert notice.prompt =~ ~s(source_token="#{token}")
+
+      assert_assignment_remedy_disposed(ctx.db, remedy, id, "tightbeam:assignments")
+      assert %{state: "canceled"} = Wakes.get(ctx.db, prod.wake_id)
+
+      assert {:ok, [[slate_id]]} =
+               DB.query(ctx.db, "SELECT slateWakeId FROM work_items WHERE id=?1", [item.id])
+
+      assert %{session_key: ^opener, state: "pending", prompt: slate_prompt} =
+               Wakes.get(ctx.db, slate_id)
+
+      assert slate_prompt =~ "Assignment #{id} was completed by session:#{holder}."
+      fact_id = fact.fact_id
+
+      assert {:ok, [[^fact_id, "process:tightbeam", ^owner]]} =
+               DB.query(
+                 ctx.db,
+                 """
+                 SELECT id, origin, ownerUserId FROM condition_facts
+                 WHERE kind='assignment-landed' AND scope=?1
+                 """,
+                 [id]
+               )
+
+      assert ["[assignment opened: #{id}]", filed_marker, closed_marker] ==
+               Enum.filter(marker_contents(ctx.db, holder), &String.contains?(&1, id))
+    end
+
+    test "completion retains report and file evidence without a completion policy", ctx do
+      holder = ctx.holder.session_key
+      principal = {:session, holder}
+      item = create_work_item(ctx, "record a report")
+      files = ["notes/source.txt"]
+
+      assignment =
+        assign_call(principal, "deliver evidence", nil, item.id)
+        |> put_in([:params, :effect_kind], "evidence")
+        |> put_in([:params, :files], files)
+        |> then(&dispatch!(ctx, &1))
+
+      record = fn kind, path, bytes ->
+        ctx.handlers["artifact-record"].(
+          call("artifact-record", principal, holder, %{
+            kind: kind,
+            title: path,
+            origin_path: path,
+            work_item_id: item.id,
+            produced_by_assignment_id: assignment.id,
+            content_base64: Base.encode64(bytes)
+          })
+        )
+      end
+
+      assert %{artifact_id: report_id, content_sha256: digest} =
+               record.("report", "notes/result.txt", "Recorded findings")
+
+      assert is_binary(digest)
+
+      assert %{artifact_id: file_id, content_sha256: file_digest} =
+               record.("data", "notes/source.txt", "Source evidence")
+
+      verification =
+        attest_call(principal, assignment.id, "verdict")
+        |> put_in([:params, :verdict_kind], "verified")
+        |> put_in([:params, :artifact_id], file_id)
+        |> put_in([:params, :content_sha256], file_digest)
+
+      assert %{attest: %{id: verification_id, artifactId: ^file_id, contentSha256: ^file_digest}} =
+               dispatch!(ctx, verification)
+
+      assert %{assignment: %{state: "closed", outcome: "completed"}, attest: %{id: attest_id}} =
+               dispatch!(ctx, attest_call(principal, assignment.id, "completion"))
+
+      assert Assignments.declared_files(ctx.db, assignment.id) == files
+
+      assert {:ok,
+              [
+                [^file_id, "data", "notes/source.txt", ^file_digest],
+                [^report_id, "report", "notes/result.txt", ^digest]
+              ]} =
+               DB.query(
+                 ctx.db,
+                 """
+                 SELECT artifactId, kind, originPath, contentSha256 FROM artifacts
+                 WHERE producedByAssignmentId=?1 AND workItemId=?2
+                 ORDER BY kind
+                 """,
+                 [assignment.id, item.id]
+               )
+
+      assert %{attests: attests} =
+               ctx.handlers["attests"].(
+                 call("attests", principal, nil, %{assignment_id: assignment.id})
+               )
+
+      assert %{verdictKind: "verified", artifactId: ^file_id, contentSha256: ^file_digest} =
+               Enum.find(attests, &(&1.id == verification_id))
+
+      assert {:ok, [[^attest_id, nil]]} =
+               DB.query(
+                 ctx.db,
+                 "SELECT closingAttestId, commitRefs FROM assignments a JOIN attests t ON t.id=a.closingAttestId WHERE a.id=?1",
+                 [assignment.id]
+               )
+    end
+
     test "terminal completion reaches its opener while sibling cannot-proceed stays open", ctx do
       {delegated, sibling, _delegation} = terminal_delegated_fixture(ctx)
 
@@ -2040,6 +2234,152 @@ defmodule Tightbeam.AssignmentsTest do
       :ok
     end
 
+    test "explicit revoke and retirement close successive generations of the same assignment",
+         ctx do
+      {assignment, _, _} = revocation_notice_fixture(ctx)
+      %{id: id, openedBySession: opener_key} = assignment
+      %{owner_user_id: owner} = ctx.holder
+      opener = {:session, opener_key}
+      revoke = revoke_call(opener, id)
+      first_remedy = seed_assignment_remedy(ctx.db, assignment, "first-remedy")
+
+      assert %{state: "closed", outcome: "revoked", closingAttestId: nil, closedAt: first_at} =
+               ctx.handlers["revoke-assignment"].(revoke)
+
+      assert [first_notice] = terminal_notices(ctx.db)
+      first_token = assert_revocation_notice(ctx, assignment, first_notice)
+      assert first_notice.session_key == opener_key
+      assert first_notice.prompt =~ ~s(source_kind="assignment_revocation")
+      assert first_notice.prompt =~ ~s(source_token="#{first_token}")
+      assert_assignment_remedy_disposed(ctx.db, first_remedy, id, "tightbeam:assignments")
+
+      assert %{state: "open"} =
+               ctx.handlers["reopen-assignment"].(reopen_call(opener, id, "try the work again"))
+
+      assert [%{id: reopening_id}] = Assignments.list_reopenings(ctx.db, id)
+
+      second_remedy = seed_assignment_remedy(ctx.db, assignment, "second-remedy")
+
+      assert %{retired_session_keys: ["holder"]} =
+               ctx.handlers["retire"].(
+                 call("retire", {:user, ctx.holder.owner_user_id}, "holder", %{})
+               )
+
+      assert %{state: "closed", outcome: "revoked", closingAttestId: nil, closedAt: second_at} =
+               ctx.handlers["assignment-get"].(assignment_get_call(opener, id))
+
+      assert [second_notice] = terminal_notices(ctx.db) -- [first_notice]
+      second_token = assert_revocation_notice(ctx, assignment, second_notice)
+      assert second_notice.session_key == opener_key
+      assert second_notice.prompt =~ ~s(source_kind="assignment_revocation")
+      assert second_notice.prompt =~ ~s(source_token="#{second_token}")
+      assert_assignment_remedy_disposed(ctx.db, second_remedy, id, "tightbeam:retirement")
+
+      assert {:ok,
+              [
+                [
+                  ^first_token,
+                  nil,
+                  ^first_at,
+                  nil,
+                  ^opener_key,
+                  nil,
+                  "test authorized disposition"
+                ],
+                [
+                  ^second_token,
+                  ^reopening_id,
+                  ^second_at,
+                  ^owner,
+                  nil,
+                  nil,
+                  "holder session retired"
+                ]
+              ]} =
+               DB.query(
+                 ctx.db,
+                 """
+                 SELECT r.id, g.reopeningId, r.revokedAt, r.revokedByUser, r.revokedBySession,
+                        r.revokedByProcess, r.reason
+                 FROM assignment_revocations r
+                 JOIN assignment_revocation_generations g
+                   ON g.revocationId=r.id AND g.assignmentId=r.assignmentId
+                 WHERE r.assignmentId=?1
+                 ORDER BY g.reopeningId
+                 """,
+                 [id]
+               )
+
+      assert {:ok, [["holder", "interrupted-by-retire", ^second_at]]} =
+               DB.query(
+                 ctx.db,
+                 "SELECT sessionKey,reason,ts FROM assignment_interruptions WHERE assignmentId=?1",
+                 [id]
+               )
+
+      assert [
+               "[assignment opened: #{id}]",
+               "[assignment revoked: #{id}]",
+               "[assignment reopened: #{id} by session:#{opener_key} — try the work again]",
+               "[assignment interrupted by retire: #{id}]"
+             ] ==
+               Enum.filter(marker_contents(ctx.db, "holder"), &String.contains?(&1, id))
+    end
+
+    test "retiring a holder leaves its standing cannot-proceed with the opener", ctx do
+      {assignment, _, _} = revocation_notice_fixture(ctx)
+
+      assert %{cannotProceed: condition, decisionWake: decision_wake} =
+               attest_call({:session, "holder"}, assignment.id, "cannot-proceed")
+               |> put_in([:params, :note], "waiting for the opener")
+               |> then(&ctx.handlers["attest"].(&1))
+
+      assert %{retired_session_keys: ["holder"]} =
+               ctx.handlers["retire"].(
+                 call("retire", {:user, ctx.holder.owner_user_id}, "holder", %{})
+               )
+
+      # The ordinary decision withdrawal at retirement must leave the
+      # standing blocker and its disposer request open even before repair.
+      assert {:ok, [["open", "standing", "open"]]} =
+               DB.query(
+                 ctx.db,
+                 """
+                 SELECT a.state, cp.state, dr.status FROM assignments a
+                 JOIN assignment_cannot_proceed cp ON cp.assignmentId=a.id
+                 JOIN decision_requests dr ON dr.id=cp.decisionRequestId
+                 WHERE a.id=?1 AND cp.id=?2
+                 """,
+                 [assignment.id, condition.id]
+               )
+
+      assert :ok = Supervision.close_retired_holder_assignments(ctx.db)
+
+      assert {:ok, [["retired", "open", nil, "standing", "session:notice-parent", "open"]]} =
+               DB.query(
+                 ctx.db,
+                 """
+                 SELECT s.state, a.state, a.outcome, cp.state, cp.disposerRef, dr.status
+                 FROM assignments a
+                 JOIN sessions s ON s.sessionKey=a.holderKey
+                 JOIN assignment_cannot_proceed cp ON cp.assignmentId=a.id
+                 JOIN decision_requests dr ON dr.id=cp.decisionRequestId
+                 WHERE a.id=?1 AND a.holderKey='holder' AND cp.id=?2
+                 """,
+                 [assignment.id, condition.id]
+               )
+
+      assert %{state: "pending", session_key: "notice-parent"} =
+               Wakes.get(ctx.db, decision_wake.wake_id)
+
+      assert [] == terminal_notices(ctx.db)
+
+      assert {:ok, []} =
+               DB.query(ctx.db, "SELECT id FROM assignment_revocations WHERE assignmentId=?1", [
+                 assignment.id
+               ])
+    end
+
     for principal <- [{:session, "notice-parent"}, {:user, "flynn"}, {:user, "admin"}] do
       @notice_revoker principal
       test "ordinary revocation by #{inspect(principal)} binds exact immutable evidence", ctx do
@@ -2401,6 +2741,59 @@ defmodule Tightbeam.AssignmentsTest do
 
       assert accountable_disposition_snapshot(ctx.db) == before
     end
+  end
+
+  defp seed_assignment_remedy(db, assignment, statute) do
+    now = System.system_time(:millisecond)
+
+    assert {:ok, []} =
+             DB.query(
+               db,
+               """
+               INSERT INTO rail_remedy_episodes
+                 (statute,subject,status,occurrence,rewakeCount,claimToken,openedAt)
+               VALUES (?1,?2,'live',1,0,'fixture-claim',?3)
+               """,
+               [statute, assignment.id, now]
+             )
+
+    wake =
+      Wakes.schedule(db, %{
+        session_key: assignment.holderKey,
+        assignment_id: assignment.id,
+        origin: "remedy:" <> statute,
+        prompt: "pending remedy for this assignment",
+        due_at: now + 60_000
+      })
+
+    {statute, wake.wake_id}
+  end
+
+  defp assert_assignment_remedy_disposed(db, {statute, wake_id}, assignment_id, requester) do
+    assert %{state: "canceled", assignment_id: ^assignment_id} = Wakes.get(db, wake_id)
+    assert %{status: "closed"} = Tightbeam.RailRemedy.episode(db, statute, assignment_id)
+
+    assert {:ok,
+            [
+              [
+                ^requester,
+                "obligation_disposed",
+                "assignment_transition",
+                ^assignment_id,
+                "disposition",
+                "assignment_transition",
+                ^assignment_id
+              ]
+            ]} =
+             DB.query(
+               db,
+               """
+               SELECT requesterId,reasonKind,causalSourceKind,causalSourceId,
+                      outcomeKind,dispositionKind,dispositionId
+               FROM wake_cancellations WHERE wakeId=?1
+               """,
+               [wake_id]
+             )
   end
 
   defp revocation_notice_fixture(ctx) do

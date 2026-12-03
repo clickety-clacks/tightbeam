@@ -1,7 +1,7 @@
 defmodule Tightbeam.RowReactions.Cutover do
   @moduledoc false
   require Logger
-  alias Tightbeam.{RowReactions, Wakes}
+  alias Tightbeam.{ErrorDiagnostic, RowReactions, Wakes}
   alias Tightbeam.DB.Txn
   alias Tightbeam.RowReactions.{Snapshot, Store}
   @source "terminal-notices/v1"
@@ -595,7 +595,7 @@ defmodule Tightbeam.RowReactions.Cutover do
     error ->
       Logger.warning(
         "OPERATOR NOTICE: terminal-notice cutover recorded at wake rowid #{watermark}; " <>
-          "the pending-action report failed (#{Exception.message(error)})"
+          "the pending-action report failed (#{ErrorDiagnostic.safe_log_summary(error)})"
       )
   end
 end

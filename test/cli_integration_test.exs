@@ -1,5 +1,19 @@
 defmodule Tightbeam.CliIntegrationTest do
   use Tightbeam.TestCase, async: false
+
+  setup do
+    previous = Application.get_env(:tightbeam, :wait_links_enabled)
+    Application.put_env(:tightbeam, :wait_links_enabled, true)
+
+    on_exit(fn ->
+      if is_nil(previous),
+        do: Application.delete_env(:tightbeam, :wait_links_enabled),
+        else: Application.put_env(:tightbeam, :wait_links_enabled, previous)
+    end)
+
+    :ok
+  end
+
   alias Tightbeam.Model
 
   @moduletag :cli_integration
@@ -214,6 +228,58 @@ defmodule Tightbeam.CliIntegrationTest do
     }
   end
 
+  test "rule set, show, and withdraw reach the gateway as the active role holder", ctx do
+    previous = Application.get_env(:tightbeam, :subtree_rules)
+
+    on_exit(fn ->
+      if is_nil(previous),
+        do: Application.delete_env(:tightbeam, :subtree_rules),
+        else: Application.put_env(:tightbeam, :subtree_rules, previous)
+    end)
+
+    Application.put_env(:tightbeam, :subtree_rules, true)
+    file = Path.join(ctx.workdir, "saved.toml")
+
+    File.write!(file, """
+    [[rule]]
+    name = "example-rule"
+    verb = "work-item-close"
+    text = "Example refusal"
+    deny_when = [{ fact = "caller.origin_class", op = "eq", value = "agent" }]
+    """)
+
+    run = fn args ->
+      System.cmd(ctx.binary, ["rule" | args], cd: ctx.workdir, stderr_to_stdout: true)
+    end
+
+    assert {saved, 0} = run.(["set", "--role", "cli-holder", "--file", "saved.toml"])
+
+    assert %{"rules" => [%{"name" => "example-rule", "revision" => revision}]} =
+             JSON.decode!(saved)
+
+    assert_receive {:cli_call, %{verb: "rule-set", principal: {:session, "cli-holder"}}}
+
+    assert {shown, 0} = run.(["show", "--role", "cli-holder", "--session", "cli-holder"])
+
+    assert %{"rules" => [%{"name" => "example-rule", "revision" => ^revision}]} =
+             JSON.decode!(shown)
+
+    assert {outside, 0} =
+             run.(["show", "--role", "cli-holder", "--session", ctx.worker.session_key])
+
+    assert %{"rules" => []} = JSON.decode!(outside)
+
+    assert {withdrawn, 0} = run.(["withdraw", "--role", "cli-holder", "--name", "example-rule"])
+    assert %{"name" => "example-rule"} = JSON.decode!(withdrawn)
+
+    assert {empty, 0} = run.(["show"])
+    assert %{"rules" => []} = JSON.decode!(empty)
+
+    Application.put_env(:tightbeam, :subtree_rules, false)
+    assert {disabled, 1} = run.(["show"])
+    assert disabled =~ "feature_disabled"
+  end
+
   test "session-connect composes explicit organization identity with automatic session identity",
        ctx do
     start_supervised!({Tightbeam.Firehose.Hub, name: Tightbeam.Firehose.Hub})
@@ -248,7 +314,10 @@ defmodule Tightbeam.CliIntegrationTest do
           {:args, args ++ flags},
           {:env,
            Enum.map(env, fn {key, value} ->
-             {String.to_charlist(key), String.to_charlist(value)}
+             # Automatic session identity uses the fixture marker; an explicit
+             # organization endpoint must win even when cwd has that marker.
+             {String.to_charlist(key),
+              if(flags == [], do: false, else: String.to_charlist(value))}
            end)}
         ])
 
@@ -344,6 +413,67 @@ defmodule Tightbeam.CliIntegrationTest do
                "SELECT state,withdrawalReason,withdrawnBy FROM unfinished_retirements WHERE targetSessionKey=?1",
                [target.session_key]
              )
+  end
+
+  for as_user <- [false, true] do
+    @custody_as_user as_user
+    test "session custody transfer retains caller with as-user=#{as_user}", ctx do
+      run = fn args -> System.cmd(ctx.binary, args, cd: ctx.workdir, stderr_to_stdout: true) end
+      assert {created, 0} = run.(["work-item-create", "--title", "custody wire"])
+      item = JSON.decode!(created)["id"]
+
+      assert {assigned, 0} =
+               run.([
+                 "assign",
+                 "--session",
+                 "cli-holder",
+                 "--subject",
+                 "existing custody",
+                 "--effect-kind",
+                 "coordination",
+                 "--work-item",
+                 item
+               ])
+
+      assignment = JSON.decode!(assigned)["id"]
+
+      args = [
+        "session-custody-transfer",
+        "--from",
+        "cli-holder",
+        "--to",
+        "cli-worker",
+        "--parent",
+        "cli-worker",
+        "--key",
+        "wire-custody"
+      ]
+
+      args = if @custody_as_user, do: args ++ ["--as-user", "flynn"], else: args
+      assert {transferred, 0} = run.(args)
+      result = JSON.decode!(transferred)
+      assert result["principal"] == "session:cli-holder"
+
+      assert_receive {:cli_call,
+                      %{verb: "session-custody-transfer", principal: {:session, "cli-holder"}}}
+
+      assert {replayed, 0} = run.(args)
+      assert JSON.decode!(replayed) == result
+
+      assert {:ok, [["cli-worker", "cli-holder", "cli-worker", "open"]]} =
+               DB.query(
+                 ctx.db,
+                 "SELECT holderKey,openedBySession,currentOpenerSessionKey,state FROM assignments WHERE id=?1",
+                 [assignment]
+               )
+
+      assert {:ok, [["session", "session:cli-holder"]]} =
+               DB.query(
+                 ctx.db,
+                 "SELECT principalKind,principalRef FROM session_reparent_events WHERE assignmentId=?1",
+                 [assignment]
+               )
+    end
   end
 
   test "session reparent crosses the real CLI wire and preserves assignment continuity", ctx do
@@ -849,7 +979,10 @@ defmodule Tightbeam.CliIntegrationTest do
         stderr_to_stdout: true
       )
 
-    other_target = Wakes.get(ctx.db, JSON.decode!(output)["wakeId"])
+    [warning, json] = String.split(output, "\n", parts: 2)
+    reply = JSON.decode!(json)
+    assert [%{"code" => "missing_wait_reason", "message" => ^warning}] = reply["warnings"]
+    other_target = Wakes.get(ctx.db, reply["wakeId"])
     assert other_target.assignment_id == assignment
     assert other_target.obligation_ref == nil
 
@@ -1029,7 +1162,10 @@ defmodule Tightbeam.CliIntegrationTest do
                       params: %{assignment_id: ^assignment, after_ms: 3_600_000}
                     }}
 
-    timed_id = JSON.decode!(timed_output)["wakeId"]
+    [warning, json] = String.split(timed_output, "\n", parts: 2)
+    reply = JSON.decode!(json)
+    assert [%{"code" => "missing_wait_reason", "message" => ^warning}] = reply["warnings"]
+    timed_id = reply["wakeId"]
     assert Wakes.get(ctx.db, timed_id).assignment_id == assignment
 
     fact_wake =
@@ -3559,6 +3695,30 @@ defmodule Tightbeam.CliIntegrationTest do
                "INSERT INTO lifecycle_events (ts, kind, subject, detail) VALUES (?1, 'decision_request_ruled', ?2, NULL)",
                [System.system_time(:millisecond), request.id]
              )
+
+    readable =
+      Escalation.operator_ask(ctx.db, %{
+        origin: "agent:cli-holder",
+        principal: {:session, ctx.session.session_key},
+        params:
+          Tightbeam.TestSupport.OperatorAskFixture.link(ctx.db, ctx.session.session_key, %{
+            question: "readable neighbor?"
+          })
+      })
+
+    readable_id = readable.id
+
+    {partial_bytes, 0} =
+      System.cmd(ctx.binary, ["decision-requests", "--status", "all"],
+        cd: ctx.workdir,
+        stderr_to_stdout: true
+      )
+
+    assert %{
+             "decisionRequests" => [%{"id" => ^readable_id}],
+             "partial" => true,
+             "omissions" => [%{"requestId" => ^request_id, "fields" => ["rulingLifecycleEvent"]}]
+           } = JSON.decode!(partial_bytes)
 
     {refusal, exit_status} =
       System.cmd(ctx.binary, ["decision-request", "--request", request.id],

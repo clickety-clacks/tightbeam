@@ -47,7 +47,12 @@ defmodule Tightbeam.EscalationGuardFixture do
       task =
         Task.async(fn ->
           hook =
-            {:block, :after_schedule, parent, :scheduled_uncommitted, :commit_terminal_ruling}
+            Tightbeam.TerminalStepFixture.block_at(
+              :after_schedule,
+              parent,
+              :scheduled_uncommitted,
+              :commit_terminal_ruling
+            )
 
           Escalation.operator_rule(
             db,
@@ -88,7 +93,8 @@ defmodule Tightbeam.EscalationGuardFixture do
         Escalation.operator_rule(
           db,
           owner_operator_rule(rollback.id, %{decision: "accept"}, raiser.session_key),
-          transaction_step_hook: {:raise, :after_schedule, "fixture after schedule"}
+          transaction_step_hook:
+            Tightbeam.TerminalStepFixture.raise_at(:after_schedule, "fixture after schedule")
         )
       end
 
@@ -124,7 +130,7 @@ defmodule Tightbeam.EscalationGuardFixture do
 
     owner_call = %{origin: "user:flynn", principal: {:user, "flynn"}, params: %{}}
 
-    assert %{code: "decision_request_integrity_invalid"} =
+    assert %{partial: true, decision_requests: [], omissions: [_]} =
              Escalation.list(first, owner_call, "ruled")
 
     assert %{code: "decision_request_integrity_invalid"} =
@@ -149,7 +155,7 @@ defmodule Tightbeam.EscalationGuardFixture do
       assert %{code: "decision_request_integrity_invalid"} =
                Escalation.get(second, owner_call, request.id)
 
-      assert %{code: "decision_request_integrity_invalid"} =
+      assert %{partial: true, decision_requests: [], omissions: [_]} =
                Escalation.list(second, owner_call, "ruled")
 
       refute Escalation.consume(second, request.id)

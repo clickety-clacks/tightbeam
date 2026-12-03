@@ -233,28 +233,67 @@ defmodule Tightbeam.RulesTest do
     assert ExUnit.CaptureLog.capture_log(fn ->
              assert [%{name: "healthy-sibling"}] =
                       Rules.load!(ctx.base_dir, ["post", "wake", "status"])
-           end) =~ "broken"
+           end) =~ "rule entry validation unavailable"
+
+    assert %{unavailable_verbs: [%{name: "broken"}]} = Rules.status()
 
     assert {:deny, %{code: "rule_unavailable"}} = Rules.evaluate(ctx.db, call())
     assert {:deny, %{code: "rule_denied"}} = Rules.evaluate(ctx.db, %{call() | verb: "wake"})
     assert :ok = Rules.evaluate(ctx.db, %{call() | verb: "status"})
   end
 
+  for {description, contents} <- [
+        {"empty", ""},
+        {"comments-only", "# no rules here\n\t # another comment"},
+        {"whitespace-only", " \t\r\n\n "}
+      ] do
+    test "a #{description} rule file warns and leaves sibling rules in force", ctx do
+      path = put_raw(ctx, unquote(contents), "blank.toml")
+      put_rule(ctx, rule("deny-post", "post", "caller.origin_class", "eq", "user"))
+
+      log =
+        ExUnit.CaptureLog.capture_log([level: :warning], fn ->
+          assert [%{name: "deny-post"}] = Rules.load!(ctx.base_dir, ["post", "status"])
+        end)
+
+      assert log =~ "rule file #{path} contains no rules, policies, or reactions; skipping"
+      assert {:deny, %{code: "rule_denied"}} = Rules.evaluate(ctx.db, call())
+      assert :ok = Rules.evaluate(ctx.db, %{call() | verb: "status"})
+    end
+  end
+
+  test "malformed TOML still makes all verbs unavailable", ctx do
+    path = put_raw(ctx, "[[rule]\n", "broken.toml")
+    put_rule(ctx, rule("deny-post", "post", "caller.origin_class", "eq", "user"))
+    error = assert_unavailable(ctx, fn -> Rules.load!(ctx.base_dir, ["post", "status"]) end)
+
+    assert error.log =~ "rule file load unavailable: Toml.Error: invalid TOML"
+    refute error.log =~ "rule file scope readback decode failed"
+    refute error.log =~ path
+
+    assert %{unavailable_verbs: [_, _] = unavailable} = Rules.status()
+    assert Enum.all?(unavailable, &(&1.reason =~ "#{path}: invalid TOML"))
+    assert {:deny, %{code: "rule_unavailable"}} = Rules.evaluate(ctx.db, call())
+
+    assert {:deny, %{code: "rule_unavailable"}} =
+             Rules.evaluate(ctx.db, %{call() | verb: "status"})
+  end
+
   test "file-level validation names only the file", ctx do
     cases = [
-      {"", "empty TOML"},
-      {"[[rule]\n", "invalid TOML"},
       {"answer = 42\n", "unknown root keys"},
-      {"title = \"only metadata\"\n", "unknown root keys"},
-      {"# comment only\n", "must contain one or more"}
+      {"title = \"only metadata\"\n", "unknown root keys"}
     ]
 
     for {contents, reason} <- cases do
       path = put_raw(ctx, contents)
       error = assert_unavailable(ctx, fn -> Rules.load!(ctx.base_dir, ["post"]) end)
-      assert error.message =~ path
-      assert error.message =~ reason
-      refute error.message =~ "rule #"
+      assert error.log =~ "rule file load unavailable: ArgumentError: invalid argument"
+      refute error.log =~ path
+      assert %{unavailable_verbs: [%{name: "<file>", reason: stored_reason}]} = Rules.status()
+      assert stored_reason =~ path
+      assert stored_reason =~ reason
+      refute stored_reason =~ "rule #"
     end
   end
 
@@ -338,9 +377,9 @@ defmodule Tightbeam.RulesTest do
     path = put_raw(ctx, rule("same", "post", "caller.origin_class", "eq", "agent"), "b.toml")
 
     error = assert_unavailable(ctx, fn -> Rules.load!(ctx.base_dir, ["post"]) end)
-    assert error.message =~ "same"
-    assert error.message =~ "rule"
-    assert error.message =~ Path.dirname(path)
+    assert error.log =~ "same"
+    assert error.log =~ "rule"
+    assert error.log =~ Path.dirname(path)
 
     File.rm_rf!(Path.join(ctx.base_dir, "identity/rules"))
 
@@ -352,8 +391,8 @@ defmodule Tightbeam.RulesTest do
       )
 
     error = assert_unavailable(ctx, fn -> Rules.load!(ctx.base_dir, ["post"]) end)
-    assert error.message =~ same_file
-    assert error.message =~ "same-table"
+    assert error.log =~ same_file
+    assert error.log =~ "same-table"
   end
 
   test "scalar and ordered operators cover positive negative and boundaries", ctx do
@@ -1205,9 +1244,18 @@ defmodule Tightbeam.RulesTest do
 
     put_raw(ctx, String.replace(shipped, "external_producer = true", "external_producer = false"))
 
-    assert_unavailable(ctx, ~r/F1 unsatisfied verdict gate/, fn ->
-      Rules.load!(ctx.base_dir, Map.keys(ctx.handlers))
-    end)
+    %{log: log} =
+      assert_unavailable(ctx, ~r/F1 unsatisfied verdict gate/, fn ->
+        Rules.load!(ctx.base_dir, Map.keys(ctx.handlers))
+      end)
+
+    assert log =~ "rule graph validation unavailable: ArgumentError: invalid argument"
+
+    assert %{unavailable_verbs: [%{name: "completion-requires-review", reason: graph_reason}]} =
+             Rules.status()
+
+    assert graph_reason =~ "F1 unsatisfied verdict gate"
+    refute graph_reason =~ "ArgumentError"
 
     assigned =
       shipped
@@ -2271,6 +2319,8 @@ defmodule Tightbeam.RulesTest do
 
     Rules.load!(ctx.base_dir, Map.keys(ctx.handlers))
 
+    earliest_due = System.system_time(:millisecond)
+
     request =
       Escalation.operator_ask(
         ctx.db,
@@ -2288,6 +2338,14 @@ defmodule Tightbeam.RulesTest do
     assert wake.session_key == recipient.session_key
     assert wake.prompt == "Investigate decision #{request.id}"
     assert wake.origin == "remedy:filing-notice"
+    assert wake.summon
+    assert wake.due_at in earliest_due..System.system_time(:millisecond)
+
+    digest =
+      :crypto.hash(:sha256, "filing-notice\0" <> request.id)
+      |> Base.encode16(case: :lower)
+
+    assert wake.wake_id == "w_rule_" <> digest
 
     assert {:ok, [[fact_id]]} =
              DB.query(ctx.db, "SELECT id FROM condition_facts WHERE scope=?1", [request.id])
@@ -2359,6 +2417,239 @@ defmodule Tightbeam.RulesTest do
              )
 
     assert same_wake.wake_id == wake.wake_id
+
+    scheduler = start_rule_notice_scheduler(ctx.db)
+    assert :ok = Wakes.fire_due(scheduler)
+    _ = Tightbeam.NoticeBatcher.recover(ctx.db, System.system_time(:millisecond) + 60_000)
+    assert {:ok, :ok} = DB.transaction(ctx.db, &Wakes.row_commit_in_txn(&1, [transition]))
+    assert :ok = Wakes.fire_due(scheduler)
+    assert_single_rule_notice_delivery(ctx.db, wake)
+  end
+
+  test "an older pending filing notice delivers once under its original identity", ctx do
+    owner = "example-owner"
+
+    assert {:ok, []} =
+             DB.query(ctx.db, "INSERT INTO users (userId,isAdmin,createdAt) VALUES (?1,0,1)", [
+               owner
+             ])
+
+    raiser = session(ctx.db, "filing-source", owner)
+    recipient = session(ctx.db, "filing-target", owner)
+
+    request =
+      Escalation.operator_ask(
+        ctx.db,
+        operator_ask_call(ctx.db, raiser.session_key, %{question: "Original request?"})
+      )
+
+    assert {:ok, [[fact_id]]} =
+             DB.query(ctx.db, "SELECT id FROM condition_facts WHERE scope=?1", [request.id])
+
+    digest =
+      :crypto.hash(:sha256, "filing-brief\0" <> request.id)
+      |> Base.encode16(case: :lower)
+
+    wake_id = "w_rule_" <> digest
+    target = recipient.session_key
+    prompt = "Brief #{request.id}"
+
+    Wakes.schedule(ctx.db, %{
+      wake_id: wake_id,
+      session_key: target,
+      origin: "remedy:filing-brief",
+      due_at: System.system_time(:millisecond) - 60_000,
+      prompt: prompt,
+      summon: true
+    })
+
+    assert %{state: "pending", due_at: original_due} = wake = Wakes.get(ctx.db, wake_id)
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               ctx.db,
+               """
+               SELECT COUNT(*) FROM row_reaction_actions
+               WHERE json_extract(result,'$.wake_id')=?1
+                  OR json_extract(result,'$.scheduled_wake_id')=?1
+               """,
+               [wake_id]
+             )
+
+    put_raw(ctx, """
+    [[rule]]
+    name = "filing-brief"
+    verb = "condition"
+    edges = ["row-commit"]
+    effect = "notice"
+    text = "brief a decision request"
+    deny_when = [{ fact = "condition_fact.kind", op = "eq", value = "decision-request-filed" }]
+
+    [rule.notice]
+    target_session = "#{target}"
+    prompt = "Brief {decision_request_id}"
+    """)
+
+    Rules.load!(ctx.base_dir, Map.keys(ctx.handlers))
+
+    transition = %{
+      verb: "condition",
+      domain: "condition_fact",
+      row_id: fact_id,
+      owner_user_id: owner,
+      principal: "session:#{raiser.session_key}",
+      bindings: %{
+        conditionKind: "decision-request-filed",
+        conditionScope: request.id,
+        conditionFactId: fact_id,
+        decisionRequestId: request.id
+      },
+      field: %{name: "id", old: nil, new: fact_id}
+    }
+
+    assert {:ok, :ok} = DB.transaction(ctx.db, &Wakes.row_commit_in_txn(&1, [transition]))
+
+    assert %{
+             wake_id: ^wake_id,
+             state: "pending",
+             session_key: ^target,
+             prompt: ^prompt,
+             due_at: ^original_due
+           } = Wakes.get(ctx.db, wake_id)
+
+    scheduler = start_rule_notice_scheduler(ctx.db)
+    assert :ok = Wakes.fire_due(scheduler)
+    _ = Tightbeam.NoticeBatcher.recover(ctx.db, System.system_time(:millisecond) + 60_000)
+    assert_single_rule_notice_delivery(ctx.db, wake)
+
+    assert {:ok, :ok} = DB.transaction(ctx.db, &Wakes.row_commit_in_txn(&1, [transition]))
+    assert :ok = Wakes.fire_due(scheduler)
+    assert_single_rule_notice_delivery(ctx.db, wake)
+  end
+
+  defp start_rule_notice_scheduler(db) do
+    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
+    start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
+
+    start_supervised!(
+      {Wakes,
+       db: db,
+       name: :filing_rule_notice_scheduler,
+       tick_ms: 60_000,
+       deliver: fn wake ->
+         {:ok, result} =
+           DB.transaction(db, fn txn ->
+             Gateway.deliver_prompt_in_txn(txn, wake.session_key, wake.origin, wake.prompt,
+               wake_id: wake.wake_id,
+               sender: wake.origin,
+               target_gate: wake,
+               fire_wake_in_txn: true
+             )
+           end)
+
+         case result do
+           {:staged, _} -> result
+           other -> Gateway.complete_delivery(db, other)
+         end
+       end}
+    )
+  end
+
+  defp assert_single_rule_notice_delivery(db, wake) do
+    %{wake_id: id, session_key: target, prompt: prompt, due_at: due_at} = wake
+
+    assert {:ok, [[^id, ^target, ^prompt, ^due_at, "fired", seq]]} =
+             DB.query(
+               db,
+               """
+               SELECT wakeId, sessionKey, prompt, dueAt, state, deliveredTurnSeq
+               FROM wakes WHERE origin=?1
+               """,
+               [wake.origin]
+             )
+
+    assert is_integer(seq)
+
+    assert {:ok, [[^seq, ^target]]} =
+             DB.query(
+               db,
+               """
+               SELECT seq, sessionKey FROM turns
+               WHERE wakeId=?1 OR wakeId IN (
+                 SELECT b.deliveryWakeId FROM notice_batch_members m
+                 JOIN notice_batches b ON b.batchId=m.batchId
+                 WHERE m.sourceWakeId=?1 AND b.state='delivered'
+               )
+               """,
+               [id]
+             )
+  end
+
+  test "a new role-addressed filing notice records a completed scheduling action", ctx do
+    owner = "example-owner"
+
+    assert {:ok, []} =
+             DB.query(ctx.db, "INSERT INTO users (userId,isAdmin,createdAt) VALUES (?1,0,1)", [
+               owner
+             ])
+
+    raiser = session(ctx.db, "filing-source", owner)
+    recipient = session(ctx.db, "filing-target", owner)
+
+    role = "filing-briefing"
+    Roles.create!(ctx.db, role, owner, recipient.session_key)
+    rule_name = "filing-brief"
+
+    put_raw(ctx, """
+    [[rule]]
+    name = "#{rule_name}"
+    verb = "condition"
+    edges = ["row-commit"]
+    effect = "notice"
+    text = "brief a decision request"
+    deny_when = [{ fact = "condition_fact.kind", op = "eq", value = "decision-request-filed" }]
+
+    [rule.notice]
+    target_role = "#{role}"
+    prompt = "Brief {decision_request_id}"
+    """)
+
+    Rules.load!(ctx.base_dir, Map.keys(ctx.handlers))
+
+    request =
+      Escalation.operator_ask(
+        ctx.db,
+        operator_ask_call(ctx.db, raiser.session_key, %{question: "New request?"})
+      )
+
+    assert {:ok, [[^rule_name, wake_id, due_at]]} =
+             DB.query(
+               ctx.db,
+               """
+               SELECT json_extract(a.plan,'$.rule'),
+                      json_extract(a.result,'$.scheduled_wake_id'),
+                      json_extract(a.result,'$.due_at')
+               FROM row_reaction_actions a
+               JOIN row_reaction_events e ON e.org=a.org AND e.eventId=a.eventId
+               WHERE e.org=?1 AND json_extract(e.event,'$.decisionRequestId')=?2
+                 AND json_extract(a.plan,'$.kind')='schedule_notice' AND a.status='accepted'
+               """,
+               [owner, request.id]
+             )
+
+    assert %{
+             state: "pending",
+             due_at: ^due_at,
+             session_key: session_key,
+             target_role: ^role,
+             summon: true,
+             prompt: prompt
+           } = Wakes.get(ctx.db, wake_id)
+
+    assert session_key == recipient.session_key
+    assert prompt == "Brief #{request.id}"
+    assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+    assert Wakes.get(ctx.db, wake_id).state == "pending"
   end
 
   test "refused operator ask does not publish a fabricated supersession", ctx do
@@ -4663,6 +4954,279 @@ defmodule Tightbeam.RulesTest do
     assert notice_count(ctx.db, churn_origin) == 2
   end
 
+  for {kind, rule, key} <- [
+        {:rejection, "ac6a-third-review-rejection", "changes-requested:wi_review_replay:3"},
+        {:review, "ac6a-fourth-review-or-fix-round", "fourth-round:wi_review_replay:review"},
+        {:fix, "ac6a-fourth-review-or-fix-round", "fourth-round:wi_review_replay:fix"}
+      ] do
+    @replay_kind kind
+    @replay_rule rule
+    @replay_notice_key key
+
+    test "stored follow-up delivers the #{kind} notice once after upgrade", ctx do
+      owner = "review-replay-owner"
+      assert %{user_id: ^owner} = Devices.add_user(ctx.db, owner, false)
+      item = "wi_review_replay"
+      opener = engineering_session(ctx.db, Org.personal_session_key(owner), owner, kind: "main")
+      holder = engineering_session(ctx.db, "producer", owner, archetype: "coder")
+      reviewer = engineering_session(ctx.db, "reviewer", owner, archetype: "reviewer-code")
+      create_work_item(ctx, item, owner)
+      set_work_item_owner(ctx, item, opener.session_key)
+
+      transition = review_notice_source(ctx, @replay_kind, owner, item, opener, holder, reviewer)
+      _rules = load_ac6a_rules(ctx)
+      rule = @replay_rule
+      origin = "remedy:#{rule}"
+
+      # The predecessor persisted the transition before running its effects.
+      assert notice_count(ctx.db, origin) == 0
+      replay_stored_review_transition(ctx.db, transition)
+
+      expected_id = historical_review_wake_id(rule, opener.session_key, @replay_notice_key)
+
+      assert %{state: "pending", summon: true} = wake = Wakes.get(ctx.db, expected_id)
+      assert wake.session_key == opener.session_key
+      assert wake.work_item_id == item
+
+      assert {:ok, [[^expected_id]]} =
+               DB.query(
+                 ctx.db,
+                 """
+                 SELECT json_extract(result,'$.scheduled_wake_id') FROM row_reaction_actions
+                 WHERE family=?1 AND status='accepted'
+                 """,
+                 ["row-commit:#{rule}"]
+               )
+
+      replay_stored_review_transition(ctx.db, transition)
+      assert Wakes.get(ctx.db, expected_id) == wake
+
+      scheduler = start_rule_notice_scheduler(ctx.db)
+      assert :ok = Wakes.fire_due(scheduler)
+      _ = Tightbeam.NoticeBatcher.recover(ctx.db, System.system_time(:millisecond) + 60_000)
+      assert_single_rule_notice_delivery(ctx.db, wake)
+
+      replay_stored_review_transition(ctx.db, transition)
+      assert :ok = Wakes.fire_due(scheduler)
+      assert_single_rule_notice_delivery(ctx.db, wake)
+    end
+
+    test "version-1 #{kind} follow-up preserves a ledgerless historical wake", ctx do
+      owner = "review-replay-owner"
+      assert %{user_id: ^owner} = Devices.add_user(ctx.db, owner, false)
+      item = "wi_review_replay"
+      opener = engineering_session(ctx.db, Org.personal_session_key(owner), owner, kind: "main")
+      holder = engineering_session(ctx.db, "producer", owner, archetype: "coder")
+      reviewer = engineering_session(ctx.db, "reviewer", owner, archetype: "reviewer-code")
+      create_work_item(ctx, item, owner)
+      set_work_item_owner(ctx, item, opener.session_key)
+
+      transition =
+        review_notice_source(
+          Map.put(ctx, :retain_v1, true),
+          @replay_kind,
+          owner,
+          item,
+          opener,
+          holder,
+          reviewer
+        )
+
+      assert {:ok, [[row_id, 1, payload]]} =
+               DB.query(ctx.db, "SELECT id,version,payload FROM pending_recognition")
+
+      assert {Assignments, _, callback, _, _, false} = :erlang.binary_to_term(payload)
+      assert is_function(callback, 2)
+
+      rule = @replay_rule
+      origin = "remedy:#{rule}"
+      expected_id = historical_review_wake_id(rule, opener.session_key, @replay_notice_key)
+      assert notice_count(ctx.db, origin) == 0
+
+      Wakes.schedule(ctx.db, %{
+        wake_id: expected_id,
+        session_key: opener.session_key,
+        origin: origin,
+        prompt: "Previously scheduled review notice",
+        due_at: System.system_time(:millisecond) - 60_000,
+        assignment_id: transition["bindings"]["assignmentId"],
+        work_item_id: item,
+        summon: true
+      })
+
+      assert %{state: "pending"} = wake = Wakes.get(ctx.db, expected_id)
+      _rules = load_ac6a_rules(ctx)
+      retry_review_follow_up(ctx.db)
+      assert Wakes.get(ctx.db, expected_id) == wake
+
+      scheduler = start_rule_notice_scheduler(ctx.db)
+      assert :ok = Wakes.fire_due(scheduler)
+      _ = Tightbeam.NoticeBatcher.recover(ctx.db, System.system_time(:millisecond) + 60_000)
+      assert_single_rule_notice_delivery(ctx.db, wake)
+
+      assert {:ok, []} =
+               DB.query(
+                 ctx.db,
+                 "INSERT INTO pending_recognition(id,version,payload,nextAt) VALUES(?1,1,?2,0)",
+                 [row_id, {:blob, payload}]
+               )
+
+      retry_review_follow_up(ctx.db)
+      assert :ok = Wakes.fire_due(scheduler)
+      assert_single_rule_notice_delivery(ctx.db, wake)
+
+      assert {:ok, [[0]]} =
+               DB.query(
+                 ctx.db,
+                 "SELECT COUNT(*) FROM row_reaction_actions WHERE family=?1",
+                 ["row-commit:#{rule}"]
+               )
+
+      refute Enum.any?(EventLog.lifecycle_events(ctx.db), fn event ->
+               event.kind == "rule_notice_failed" and event.subject == rule
+             end)
+    end
+  end
+
+  defp review_notice_source(ctx, :fix, owner, item, _opener, holder, reviewer) do
+    for _ <- 1..3 do
+      prior =
+        assignment(ctx, holder.session_key, {:user, owner},
+          work_item_id: item,
+          effect_kind: "code"
+        )
+
+      refs = verified_code_refs(ctx, prior, holder, reviewer)
+
+      assert %{assignment: %{state: "closed", outcome: "completed"}} =
+               Assignments.__handle__(
+                 ctx.db,
+                 "attest",
+                 p3_call("attest", {:session, holder.session_key}, %{
+                   assignment_id: prior.id,
+                   kind: "completion",
+                   commit_refs: refs
+                 })
+               )
+    end
+
+    current =
+      commit_review_notice_source(ctx, fn ->
+        assignment(ctx, holder.session_key, {:user, owner},
+          work_item_id: item,
+          effect_kind: "code"
+        )
+      end)
+
+    %{
+      "verb" => "assign",
+      "domain" => "assignment",
+      "row_id" => current.id,
+      "owner_user_id" => owner,
+      "principal" => "user:#{owner}",
+      "bindings" => %{"assignmentId" => current.id, "workItemId" => item},
+      "fields" => %{"state" => %{"old" => nil, "new" => "open"}}
+    }
+  end
+
+  defp review_notice_source(ctx, kind, owner, item, opener, holder, reviewer) do
+    threshold = if kind == :rejection, do: 3, else: 4
+
+    [[attest_id, review_id] | _] =
+      for round <- 1..threshold, reduce: [] do
+        ids ->
+          producer =
+            assignment(ctx, holder.session_key, {:session, opener.session_key},
+              work_item_id: item
+            )
+
+          review =
+            assignment(ctx, reviewer.session_key, {:session, opener.session_key},
+              reviews: producer.id
+            )
+
+          commit = fn ->
+            verdict(ctx, reviewer.session_key, review.id, "changes-requested", "Round #{round}")
+          end
+
+          assert %{attest: %{id: id}} =
+                   if(round == threshold,
+                     do: commit_review_notice_source(ctx, commit),
+                     else: commit.()
+                   )
+
+          [[id, review.id] | ids]
+      end
+
+    %{
+      "verb" => "attest",
+      "domain" => "attest",
+      "row_id" => attest_id,
+      "owner_user_id" => owner,
+      "principal" => "session:#{reviewer.session_key}",
+      "bindings" => %{"assignmentId" => review_id, "workItemId" => nil},
+      "fields" => %{
+        "kind" => %{"old" => nil, "new" => "verdict"},
+        "verdictKind" => %{"old" => nil, "new" => "changes-requested"}
+      }
+    }
+  end
+
+  defp commit_review_notice_source(%{retain_v1: true, db: db}, commit) do
+    retry = :sys.get_state(db).retry
+    :ok = :sys.suspend(retry)
+
+    try do
+      assert :ok =
+               DB.execute(db, """
+               CREATE TEMP TRIGGER refuse_review_follow_up
+               BEFORE DELETE ON pending_recognition
+               BEGIN SELECT RAISE(ABORT, 'test interrupted follow-up'); END
+               """)
+
+      result = commit.()
+      assert :ok = DB.execute(db, "UPDATE pending_recognition SET nextAt=9999999999999")
+      assert :ok = DB.execute(db, "DROP TRIGGER refuse_review_follow_up")
+      result
+    after
+      :ok = :sys.resume(retry)
+    end
+  end
+
+  defp commit_review_notice_source(_ctx, commit), do: commit.()
+
+  defp historical_review_wake_id(rule, session, key) do
+    digest = :crypto.hash(:sha256, Enum.intersperse([rule, session, key], <<0>>))
+    "w_rule_" <> Base.encode16(digest, case: :lower)
+  end
+
+  defp replay_stored_review_transition(db, transition) do
+    payload =
+      JSON.encode!(%{
+        "kind" => "row-commit-effects",
+        "kindVersion" => 1,
+        "source" => "#{transition["domain"]}:#{transition["row_id"]}",
+        "facts" => %{"transitions" => [transition]}
+      })
+
+    assert {:ok, []} =
+             DB.query(
+               db,
+               "INSERT INTO pending_recognition(id,version,payload,nextAt) VALUES('old-review-row',2,?1,0)",
+               [{:blob, payload}]
+             )
+
+    retry_review_follow_up(db)
+  end
+
+  defp retry_review_follow_up(db) do
+    assert :ok = DB.execute(db, "UPDATE pending_recognition SET nextAt=0")
+    retry = :sys.get_state(db).retry
+    send(retry, :retry)
+    :sys.get_state(retry)
+    assert {:ok, []} = DB.query(db, "SELECT id FROM pending_recognition")
+  end
+
   test "learned AC6a unowned stretch files an operator decision under its qualified name", ctx do
     Devices.add_user(ctx.db, "scope-test-owner", false)
     agent = engineering_session(ctx.db, "learned-unowned", "scope-test-owner", archetype: "coder")
@@ -5930,13 +6494,13 @@ defmodule Tightbeam.RulesTest do
       ])
   end
 
-  defp create_work_item(ctx, work_item_id) do
+  defp create_work_item(ctx, work_item_id, owner \\ "flynn") do
     {:ok, _} =
       DB.query(
         ctx.db,
         "INSERT INTO work_items (id, title, ownerUserId, state, createdByUser, createdAt) " <>
-          "VALUES (?1, 'AC6a row test', 'flynn', 'open', 'flynn', 1)",
-        [work_item_id]
+          "VALUES (?1, 'AC6a row test', ?2, 'open', ?2, 1)",
+        [work_item_id, owner]
       )
   end
 
@@ -5999,7 +6563,8 @@ defmodule Tightbeam.RulesTest do
       }
     ]
 
-    review = assignment(ctx, reviewer.session_key, {:user, "flynn"}, reviews: producer.id)
+    review =
+      assignment(ctx, reviewer.session_key, {:user, holder.owner_user_id}, reviews: producer.id)
 
     for {session_key, assignment_id, kind} <- [
           {holder.session_key, producer.id, "verified"},
@@ -6204,8 +6769,9 @@ defmodule Tightbeam.RulesTest do
                Rules.evaluate(ctx.db, %{call() | verb: verb})
     end
 
-    if is_struct(expected, Regex), do: assert(log =~ expected)
-    if is_binary(expected), do: assert(log =~ expected)
-    %{message: log}
+    message = Enum.map_join(Rules.status().unavailable_verbs, "\n", & &1.reason)
+    if is_struct(expected, Regex), do: assert(message =~ expected)
+    if is_binary(expected), do: assert(message =~ expected)
+    %{message: message, log: log}
   end
 end

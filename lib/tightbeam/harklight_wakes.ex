@@ -10,7 +10,9 @@ defmodule Tightbeam.HarklightWakes do
   alias Tightbeam.{
     DB,
     ErrorDiagnostic,
+    HarklightAgent,
     HarklightFailures,
+    HarklightHoldReason,
     HarklightItemIds,
     HarklightLifecycle,
     Org,
@@ -205,7 +207,7 @@ defmodule Tightbeam.HarklightWakes do
   """
 
   defp pending_open_enabled?,
-    do: Application.get_env(:tightbeam, :harklight_pending_open_enabled, false)
+    do: Tightbeam.FeatureFlags.read(:harklight_pending_open_enabled)
 
   defp first_open_held_sql do
     if pending_open_enabled?(), do: @pending_first_open_held_sql, else: @earlier_unopened_sql
@@ -217,16 +219,6 @@ defmodule Tightbeam.HarklightWakes do
     else
       "CASE WHEN #{@earlier_unopened_sql} THEN '#{@first_open_pending}' END"
     end
-  end
-
-  defp hold_sql do
-    """
-    COALESCE(#{choice_sql()}, CASE
-      WHEN (s.handle IS NOT NULL OR p.handle IS NOT NULL) AND (
-        h.lastError LIKE '%reason_code=identity_revoked%'
-        OR h.lastError LIKE '%agent feed closed: revoked%') THEN 'harklight_feed_stopped'
-    END)
-    """
   end
 
   @uuid4 ~r/\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/i
@@ -1446,7 +1438,6 @@ defmodule Tightbeam.HarklightWakes do
          Keyword.get(opts, :listener, fn manager, handle, _vendor_id ->
            run_listener(manager, handle, state_delays)
          end),
-       send_runner: Keyword.get(opts, :send_runner),
        workers: %{},
        ports: %{},
        refs: %{},
@@ -1491,13 +1482,13 @@ defmodule Tightbeam.HarklightWakes do
            DB.query(
              state.db,
              """
-             SELECT h.handle,#{hold_sql()} AS hold,
-               s.handle IS NOT NULL OR p.handle IS NOT NULL
+             SELECT h.handle,#{choice_sql()},
+               s.handle IS NOT NULL OR p.handle IS NOT NULL,h.lastError
              FROM harklight_wake_handles h
              LEFT JOIN harklight_feed_stops s ON s.handle=h.handle
              LEFT JOIN harklight_feed_pauses p ON p.handle=h.handle
              WHERE h.state IN ('active','unavailable')
-             ORDER BY hold IS NOT NULL,h.createdAt,h.handle
+             ORDER BY h.createdAt,h.handle
              """
            ),
          {:ok, outages} <- Outage.pending(state.db) do
@@ -1505,7 +1496,12 @@ defmodule Tightbeam.HarklightWakes do
       state = arm_recoveries(state)
 
       # Nothing recovers a held conversation, so its outage is not announced.
-      held = for [handle, hold, _] when is_binary(hold) <- rows, into: MapSet.new(), do: handle
+      rows =
+        Enum.map(rows, fn [handle, choice, recorded, last_error] ->
+          {handle, HarklightHoldReason.from_record(choice, recorded, last_error), recorded}
+        end)
+
+      held = for {handle, hold, _} <- rows, hold != nil, into: MapSet.new(), do: handle
 
       state =
         outages
@@ -1513,15 +1509,12 @@ defmodule Tightbeam.HarklightWakes do
         |> Enum.reduce(state, &arm_outage(&2, &1))
 
       state =
-        Enum.reduce(rows, state, fn [handle, hold, recorded], acc ->
+        rows
+        |> Enum.sort_by(fn {_, hold, _} -> hold != nil end)
+        |> Enum.reduce(state, fn {handle, hold, recorded}, acc ->
           mode = if hold && recorded == 1, do: :fenced, else: :startup
           start_worker(acc, handle, mode)
         end)
-
-      Task.start(fn ->
-        Tightbeam.HarklightSend.recover_pending(state.db, runner: state.send_runner)
-        HarklightLifecycle.process_terminals(state.db, runner: state.send_runner)
-      end)
 
       {:noreply, state}
     else
@@ -1982,11 +1975,8 @@ defmodule Tightbeam.HarklightWakes do
 
   # These need an operator and are no proof the conversation is gone: keep the
   # position and ask again at the slowest pace.
-  defp refused_identity?({:harklight_failure, {_, "feed_refused"}, _, diagnostic}) do
-    diagnostic
-    |> List.wrap()
-    |> Enum.any?(&(&1 =~ ~r/server returned HTTP (401: .*unauthorized|403: .*forbidden)/))
-  end
+  defp refused_identity?({:harklight_failure, {_, "feed_refused"}, _, diagnostic}),
+    do: HarklightFailures.classify_agent_output({:refused_identity, diagnostic})
 
   defp refused_identity?(_), do: false
 
@@ -2305,7 +2295,7 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp send_origin_gone(handle) do
-    case System.find_executable("harklight-agent") do
+    case HarklightAgent.find_executable() do
       nil ->
         Logger.warning(
           "Harklight origin #{handle} could not be marked gone: harklight-agent is unavailable"
@@ -2313,11 +2303,7 @@ defmodule Tightbeam.HarklightWakes do
 
       executable ->
         try do
-          case System.cmd(
-                 executable,
-                 ["session", "end", "--session", handle],
-                 stderr_to_stdout: true
-               ) do
+          case HarklightAgent.run(executable, HarklightAgent.session_args(:end, handle)) do
             {_output, 0} ->
               :ok
 
@@ -2486,7 +2472,7 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp open_feed_child(state, handle, pid, token, executable, args) do
-    case Tightbeam.HarklightChild.open({:handle, handle}, executable, args, state.child_opts) do
+    case HarklightAgent.open_feed(handle, executable, args, state.child_opts) do
       {:ok, port, initial} ->
         true = Port.connect(port, pid)
         next = System.monotonic_time(:millisecond) + state.admission_spacing
@@ -2581,7 +2567,7 @@ defmodule Tightbeam.HarklightWakes do
            state.db,
            """
            SELECT COALESCE(h.currentReceiverSessionKey,h.sessionKey),h.host,h.state,
-             #{hold_sql()}
+             #{choice_sql()},s.handle IS NOT NULL OR p.handle IS NOT NULL,h.lastError
            FROM harklight_wake_handles h
            LEFT JOIN harklight_feed_pauses p ON p.handle=h.handle
            LEFT JOIN harklight_feed_stops s ON s.handle=h.handle
@@ -2589,34 +2575,14 @@ defmodule Tightbeam.HarklightWakes do
            """,
            [handle]
          ) do
-      {:ok, [[^session_key, _host, handle_state, hold]]}
-      when is_binary(hold) and handle_state in ["active", "unavailable"] ->
-        {:reply, {:error, hold}, state}
-
-      {:ok, [[^session_key, host, handle_state, nil]]}
+      {:ok, [[^session_key, host, handle_state, choice, recorded, last_error]]}
       when handle_state in ["active", "unavailable"] ->
-        case listener_eligibility(state.db, handle, host) do
-          {:ok, true} ->
-            already_running? =
-              Map.has_key?(state.workers, handle) and not Map.has_key?(state.failures, handle)
-
-            state =
-              cond do
-                already_running? -> state
-                Map.has_key?(state.workers, handle) -> force_worker(state, handle, :existing)
-                true -> start_worker(state, handle, :existing)
-              end
-
-            {:reply, {:ok, if(already_running?, do: "active", else: "restoring")}, state}
-
-          {:ok, false} ->
-            {:reply, {:error, "harklight_origin_unavailable"}, state}
-
-          {:error, _reason} ->
-            {:reply, {:error, "harklight_listener_unavailable"}, state}
+        case HarklightHoldReason.from_record(choice, recorded, last_error) do
+          nil -> restore_eligible_listener(state, handle, host)
+          hold -> {:reply, {:error, HarklightHoldReason.code(hold)}, state}
         end
 
-      {:ok, [[_other_session, _host, _state, _hold]]} ->
+      {:ok, [[_, _, _, _, _, _]]} ->
         {:reply, {:error, "harklight_origin_mismatch"}, state}
 
       {:ok, []} ->
@@ -3321,41 +3287,69 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
+  defp restore_eligible_listener(state, handle, host) do
+    case listener_eligibility(state.db, handle, host) do
+      {:ok, true} ->
+        already_running? =
+          Map.has_key?(state.workers, handle) and not Map.has_key?(state.failures, handle)
+
+        state =
+          cond do
+            already_running? -> state
+            Map.has_key?(state.workers, handle) -> force_worker(state, handle, :existing)
+            true -> start_worker(state, handle, :existing)
+          end
+
+        {:reply, {:ok, if(already_running?, do: "active", else: "restoring")}, state}
+
+      {:ok, false} ->
+        {:reply, {:error, "harklight_origin_unavailable"}, state}
+
+      {:error, _reason} ->
+        {:reply, {:error, "harklight_listener_unavailable"}, state}
+    end
+  end
+
   defp prepare_listener(state, handle) do
     manual? = MapSet.member?(state.manual_starts, handle)
 
     case DB.query(
            state.db,
            """
-           SELECT sessionKey,host,vendorSessionId,state,#{hold_sql()},
-             s.handle IS NOT NULL OR p.handle IS NOT NULL
+           SELECT sessionKey,host,vendorSessionId,state,#{choice_sql()},
+             s.handle IS NOT NULL OR p.handle IS NOT NULL,h.lastError
            FROM harklight_wake_handles h LEFT JOIN harklight_feed_pauses p ON p.handle=h.handle
            LEFT JOIN harklight_feed_stops s ON s.handle=h.handle
            WHERE h.handle=?1
            """,
            [handle]
          ) do
-      {:ok, [[session_key, host, saved_vendor_id, state_value, hold, recorded]]}
-      when state_value in ["active", "unavailable"] and
-             (manual? or is_nil(hold) or recorded == 0) ->
-        case listener_eligibility(state.db, handle, host) do
-          {:ok, true} when hold != nil and not manual? ->
-            {:skip, state}
+      {:ok, [[session_key, host, saved_vendor_id, state_value, choice, recorded, last_error]]}
+      when state_value in ["active", "unavailable"] ->
+        hold = HarklightHoldReason.from_record(choice, recorded, last_error)
 
-          {:ok, true} ->
-            # A held handle keeps its record until an explicit retry catches up.
-            if is_nil(hold) and recorded == 1 and
-                 match?({:error, _}, clear_recorded_stop(state.db, handle)) do
+        if hold != nil and recorded == 1 and not manual? do
+          {:skip, state}
+        else
+          case listener_eligibility(state.db, handle, host) do
+            {:ok, true} when hold != nil and not manual? ->
+              {:skip, state}
+
+            {:ok, true} ->
+              # A held handle keeps its record until an explicit retry catches up.
+              if is_nil(hold) and recorded == 1 and
+                   match?({:error, _}, clear_recorded_stop(state.db, handle)) do
+                {:defer, state}
+              else
+                prepare_eligible_listener(state, handle, session_key, host, saved_vendor_id)
+              end
+
+            {:ok, false} ->
+              prepare_ineligible_listener(state, handle, host)
+
+            {:error, _reason} ->
               {:defer, state}
-            else
-              prepare_eligible_listener(state, handle, session_key, host, saved_vendor_id)
-            end
-
-          {:ok, false} ->
-            prepare_ineligible_listener(state, handle, host)
-
-          {:error, _reason} ->
-            {:defer, state}
+          end
         end
 
       {:error, _reason} ->
@@ -3422,7 +3416,7 @@ defmodule Tightbeam.HarklightWakes do
   defp run_listener(manager, handle, state_delays) do
     Process.flag(:trap_exit, true)
 
-    with executable when is_binary(executable) <- System.find_executable("harklight-agent"),
+    with executable when is_binary(executable) <- HarklightAgent.find_executable(),
          {:ok, db, start} <- GenServer.call(manager, {:feed_start, handle}, :infinity) do
       case start do
         {:pending, open, older} ->
@@ -3494,7 +3488,7 @@ defmodule Tightbeam.HarklightWakes do
   # be served.
   defp open_pending(manager, db, executable, handle, {_, nil}, older, state_delays) do
     with {:ok, output, status} <-
-           run_agent(manager, handle, executable, pending_args(handle, ["--prepare"])) do
+           run_agent(manager, handle, executable, HarklightAgent.read_args(handle, :prepare)) do
       # Only an attempt that says it serves every answer is used; without that
       # mark nothing is stored, and the Server counts as having no route.
       case {status, pending_records(output)} do
@@ -3525,7 +3519,7 @@ defmodule Tightbeam.HarklightWakes do
 
   defp open_pending(manager, db, executable, handle, {rev, token}, _older, state_delays) do
     with {:ok, resumed?} <- pending_step(manager, handle, {:resuming, token}),
-         args = pending_args(handle, ["--resume", token]),
+         args = HarklightAgent.read_args(handle, {:resume, token}),
          {:ok, output, status} <- run_agent(manager, handle, executable, args) do
       records = pending_records(output)
 
@@ -3561,14 +3555,11 @@ defmodule Tightbeam.HarklightWakes do
   defp pending_step(manager, handle, step),
     do: GenServer.call(manager, {:pending_open, handle, step}, :infinity)
 
-  # Both steps name exactly one conversation.
-  defp pending_args(handle, step), do: ["read", "--session", handle, "--pending" | step]
-
   # Runs to its end as that feed's only child.
   defp run_agent(manager, handle, executable, args) do
-    case GenServer.call(manager, {:launch_child, handle, executable, args}, :infinity) do
+    case HarklightAgent.launch_feed(manager, handle, executable, args) do
       {:ok, port, initial, _token} ->
-        {output, status} = Tightbeam.HarklightChild.collect(port, initial)
+        {output, status} = HarklightAgent.collect_feed(port, initial)
         {:ok, output, status}
 
       {:error, reason} when reason in [:feed_launch_unavailable, :feed_open_accounted] ->
@@ -3622,7 +3613,7 @@ defmodule Tightbeam.HarklightWakes do
         records,
         &match?(%{"kind" => kind} when kind in ["unsupported", "baseline_prepared"], &1)
       ) or
-          (status == 2 and output =~ ~r/unexpected argument '--(?:pending|prepare|resume)'/) ->
+          HarklightFailures.classify_agent_output({:pending_options_refused, status, output}) ->
         failure_status(
           {"pending_unavailable", "no_pending_route"},
           "listen",
@@ -3631,8 +3622,12 @@ defmodule Tightbeam.HarklightWakes do
 
       true ->
         case HarklightFailures.read_error(Enum.join(lines, "\n"), status, "read") do
-          nil -> listener_failure(listener_exit_reason(status, lines), status, lines)
-          internal -> internal_error_status(internal)
+          nil ->
+            reason = HarklightFailures.classify_agent_output({:listen_exit, status, lines})
+            listener_failure(reason, status, lines)
+
+          internal ->
+            internal_error_status(internal)
         end
     end
   end
@@ -3649,7 +3644,7 @@ defmodule Tightbeam.HarklightWakes do
         {:ok, answer}
 
       _ ->
-        case run_agent(manager, handle, executable, ["--version"]) do
+        case run_agent(manager, handle, executable, HarklightAgent.version_args()) do
           {:ok, output, 0} ->
             answer =
               case Regex.run(~r/(\d+\.\d+\.\d+)/, output) do
@@ -3669,13 +3664,6 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  defp feed_args({:after, rev}, true),
-    do: ["--after", to_string(rev), "--on-expired", "exit"]
-
-  defp feed_args({:after, rev}, false), do: ["--after", to_string(rev)]
-  defp feed_args({:after, rev, :agent_recovers}, _), do: ["--after", to_string(rev)]
-  defp feed_args(:snapshot, _), do: ["--snapshot"]
-
   defp follow(manager, db, executable, handle, {:after, _} = start, state_delays) do
     case pending_agent?(manager, handle, executable) do
       {:ok, stops?} -> follow(manager, db, executable, handle, start, stops?, state_delays)
@@ -3687,9 +3675,9 @@ defmodule Tightbeam.HarklightWakes do
     do: follow(manager, db, executable, handle, start, false, state_delays)
 
   defp follow(manager, db, executable, handle, start, stops_on_expiry?, state_delays) do
-    args = ["listen", "--follow", "--session", handle | feed_args(start, stops_on_expiry?)]
+    args = HarklightAgent.listen_args(handle, start, stops_on_expiry?)
 
-    case GenServer.call(manager, {:launch_child, handle, executable, args}, :infinity) do
+    case HarklightAgent.launch_feed(manager, handle, executable, args) do
       {:ok, port, initial, token} ->
         try do
           feed = %{
@@ -3866,11 +3854,12 @@ defmodule Tightbeam.HarklightWakes do
   defp observe_feed_diagnostic({:terminal, _} = evidence, _line), do: evidence
 
   defp observe_feed_diagnostic(evidence, line) do
-    case HarklightFailures.listen_pause(line) || HarklightFailures.listen_refusal(line) do
+    case HarklightFailures.classify_agent_output({:listen_line, line}) do
+      :progress ->
+        evidence
+
       nil ->
-        if String.trim(line) == "" or HarklightFailures.listen_progress?(line),
-          do: evidence,
-          else: :ambiguous
+        if String.trim(line) == "", do: evidence, else: :ambiguous
 
       terminal ->
         {:terminal, terminal}
@@ -3881,7 +3870,7 @@ defmodule Tightbeam.HarklightWakes do
     evidence = observe_feed_diagnostic(drain.evidence, String.replace_invalid(drain.pending))
     diagnostics = append_diagnostic(drain.diagnostics, drain.pending)
     ended? = Tightbeam.HarklightChild.verified_exit?(status)
-    reason = listener_exit_reason(status, diagnostics)
+    reason = HarklightFailures.classify_agent_output({:listen_exit, status, diagnostics})
     failure = listener_failure(reason, status, diagnostics)
 
     cond do
@@ -4110,7 +4099,7 @@ defmodule Tightbeam.HarklightWakes do
 
       :error ->
         with {output, 0} <-
-               System.cmd(executable, ["message-get", "--item-id", id], stderr_to_stdout: true),
+               HarklightAgent.run(executable, HarklightAgent.message_get_args(id)),
              {:ok, %{"message" => %{"item_id" => ^id} = item}} <- JSON.decode(output) do
           {:ok, item}
         else
@@ -4126,35 +4115,6 @@ defmodule Tightbeam.HarklightWakes do
   rescue
     _ -> {:error, "harklight_message_lookup_failed"}
   end
-
-  # The feed writes only stream records to stdout. The Agent's refusals are
-  # reported via exit status and stderr, without a write-operation JSON frame.
-  defp listener_exit_reason(2, _diagnostics), do: {"listener_stopped", "feed_refused"}
-  defp listener_exit_reason(5, _diagnostics), do: {"listener_stopped", "unsupported_version"}
-
-  defp listener_exit_reason(1, diagnostics) do
-    diagnostic = Enum.join(diagnostics, "\n")
-
-    cond do
-      String.contains?(diagnostic, [
-        "invalid agent change or cursor",
-        "invalid agent snapshot",
-        "server sent an unexpected response"
-      ]) ->
-        {"listener_stopped", "invalid_response"}
-
-      Regex.match?(
-        ~r/server request via configured address .* failed:|could not read HTTP [0-9]+ response/,
-        diagnostic
-      ) ->
-        {"listener_stopped", "transport_error"}
-
-      true ->
-        "listener_stopped"
-    end
-  end
-
-  defp listener_exit_reason(_status, _diagnostics), do: "listener_stopped"
 
   defp listener_failure({:internal_error, _, _} = error, _exit_status, _diagnostics),
     do: internal_error_status(error)
@@ -4293,7 +4253,8 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp append_diagnostic(diagnostics, output) do
-    case not HarklightFailures.listen_progress?(output) && sanitize_refusal_output(output) do
+    case HarklightFailures.classify_agent_output({:listen_line, output}) != :progress &&
+           sanitize_refusal_output(output) do
       false -> diagnostics
       nil -> diagnostics
       diagnostic -> Enum.take(diagnostics ++ [diagnostic], -@max_diagnostic_lines)
@@ -5033,7 +4994,7 @@ defmodule Tightbeam.HarklightWakes do
           instruction
       end
 
-    line <>
+    Tightbeam.HarklightMessageView.delivered_line(line) <>
       "\n\n" <>
       instruction <>
       Tightbeam.HarklightBriefings.chat_prompt_context_in_txn(txn, handle, sender, message)

@@ -1,5 +1,6 @@
 defmodule Tightbeam.ArtifactEvidence do
   @moduledoc false
+  require Logger
 
   alias Tightbeam.{ArtifactArchive, ArtifactBlobStore, ArtifactContent, Artifacts}
 
@@ -38,13 +39,27 @@ defmodule Tightbeam.ArtifactEvidence do
     case Artifacts.get(db, id) do
       %{custody: "pinned", content_sha256: digest} = row ->
         base =
-          Application.get_env(:tightbeam, :base_dir, Path.join(System.user_home!(), ".tightbeam"))
+          Tightbeam.BaseDir.configured()
 
         root = config[:artifact_blob_root] || ArtifactBlobStore.options(base)[:root]
 
         case ArtifactBlobStore.inspect_blob(root, digest, limit) do
-          {:ok, blob} -> evidence(row, digest, blob.sha256, blob.bytes)
-          {:error, _} -> nil
+          {:ok, blob} ->
+            evidence(row, digest, blob.sha256, blob.bytes)
+
+          {:error, :archive_home_not_a_regular_file} ->
+            Logger.warning(
+              "Pinned artifact unavailable (archive_home_not_a_regular_file): blob is not a regular file"
+            )
+
+            nil
+
+          {:error, reason} ->
+            Logger.warning(
+              "Pinned artifact read failed (#{reason}): #{:file.format_error(reason)}"
+            )
+
+            nil
         end
 
       nil ->

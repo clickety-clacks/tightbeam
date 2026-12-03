@@ -225,11 +225,7 @@ defmodule Tightbeam.Supervision do
   @doc false
   def ladder_target(db_or_txn, holder_key, rung)
       when is_binary(holder_key) and is_integer(rung) and rung > 0 do
-    case query(
-           db_or_txn,
-           "SELECT ownerUserId, #{Org.current_parent_sql("sessions")} FROM sessions WHERE sessionKey=?1",
-           [holder_key]
-         ) do
+    case Tightbeam.SessionStore.owner_and_current_parent(db_or_txn, holder_key) do
       [[owner, spawned_by]] ->
         chain = lineage(db_or_txn, spawned_by, MapSet.new([holder_key]), [])
 
@@ -339,11 +335,7 @@ defmodule Tightbeam.Supervision do
       Logger.warning("assignment notice lineage contains a cycle at #{inspect(session_key)}")
       Enum.reverse(acc)
     else
-      case query(
-             db_or_txn,
-             "SELECT state, #{Org.current_parent_sql("sessions")} FROM sessions WHERE sessionKey=?1",
-             [session_key]
-           ) do
+      case Tightbeam.SessionStore.state_and_current_parent(db_or_txn, session_key) do
         [[state, parent]] ->
           next = if state == "active", do: [session_key | acc], else: acc
           lineage(db_or_txn, parent, MapSet.put(visited, session_key), next)

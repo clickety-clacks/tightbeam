@@ -1217,7 +1217,7 @@ defmodule Tightbeam.WakesTest do
          internal_consumers: %{
            "exiting" => fn wake ->
              send(test_pid, {:internal_consumer_attempt, wake.wake_id})
-             exit(:consumer_boom)
+             exit(:timeout)
            end
          }}
       )
@@ -1238,13 +1238,13 @@ defmodule Tightbeam.WakesTest do
     # Retrying is correct — a consumer can fail transiently and succeed later.
     # Retrying SILENTLY was not: a consumer raising every tick was
     # indistinguishable from an idle scheduler, so each attempt is now recorded.
-    assert log =~ "consumer_boom"
+    assert log =~ "exit: operation timed out"
 
     assert [%{subject: subject, detail: detail}] =
              Enum.filter(EventLog.lifecycle_events(db), &(&1.kind == "wake_delivery_failed"))
 
     assert subject == wake.wake_id
-    assert detail =~ "consumer_boom"
+    assert detail =~ "exit: operation timed out"
 
     # The retry deadline starts the next attempt without another write. Wait
     # for that attempt, then cross a scheduler barrier so its failure is recorded.

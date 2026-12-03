@@ -302,7 +302,12 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
     restarted_scheduler = start_supervised!({RecoveryScheduler, opts})
     refute first_scheduler == restarted_scheduler
 
-    assert eventually(fn -> HarnessHealth.get(ctx.db, incident).state == "resolved" end)
+    # The restarted scheduler handles its own :resume_due before this call, so
+    # the due cycle's check is already running under task_sup. Starting it is
+    # database work only; give it the same budget as the check itself.
+    :sys.get_state(restarted_scheduler, 50_000)
+    await_recovery_checks(task_sup)
+    assert HarnessHealth.get(ctx.db, incident).state == "resolved"
     refute HarnessProcess.parked?(ctx.db, @park)
     assert File.read!(probe_log) == @model <> "\n"
     assert reconcile(ctx, now + 1) == nil
@@ -494,11 +499,13 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
                  txn,
                  %{session_key: @main, harness: "claude", host: "build-host"},
                  {:opened, %{observationId: observation}},
-                 %{
-                   "data" => %{"errorKind" => "rate_limit"},
-                   "message" => "You've hit your weekly limit · resets 11:00am UTC"
-                 },
-                 observed
+                 Tightbeam.Harness.Claude.reset_deadline(
+                   %{
+                     "data" => %{"errorKind" => "rate_limit"},
+                     "message" => "You've hit your weekly limit · resets 11:00am UTC"
+                   },
+                   observed
+                 )
                )
              end)
 
@@ -521,6 +528,67 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
     end
 
     refute_received {:harklight_called, _}
+  end
+
+  test "a stored non-Claude model hold retains its original advisory reset", ctx do
+    session(ctx.db, @main, "generic", "build-host", "codex")
+    model = "gpt-example"
+    observed = DateTime.to_unix(~U[2025-08-14 23:00:00Z], :millisecond)
+
+    cause =
+      "stage=prompt reason=" <>
+        JSON.encode!(%{
+          "data" => %{"errorKind" => "rate_limit"},
+          "message" => "limit for gpt-example · resets 12am UTC"
+        })
+
+    assert {:ok, seq} =
+             DB.transaction(ctx.db, fn txn ->
+               Txn.q(txn, "UPDATE sessions SET model=?1 WHERE sessionKey=?2", [model, @main])
+
+               {:ok, seq} =
+                 Ledger.enqueue_in_txn(txn, %{
+                   session_key: @main,
+                   message_id: "legacy-model-hold",
+                   origin: "fixture",
+                   prompt: "fixture"
+                 })
+
+               Txn.q(txn, "UPDATE turns SET status='failed',model=?2 WHERE seq=?1", [seq, model])
+
+               :ok =
+                 ModelRateLimit.record_in_txn(txn, %{
+                   harness: "codex",
+                   host: "build-host",
+                   model: model,
+                   session_key: @main,
+                   assignment_id: nil,
+                   turn_seq: seq,
+                   observed_at: observed,
+                   cause: cause,
+                   principal: "process:tightbeam"
+                 })
+
+               seq
+             end)
+
+    assert reconcile(ctx) == nil
+    assert [%{question: question}] = requests(ctx)
+    assert question =~ "codex on build-host has 1 held."
+    assert question =~ "Known provider resets: Aug 15 00:00 UTC."
+
+    assert %{observed_at: ^observed, cause: ^cause, released_at: nil} =
+             ModelRateLimit.for_turn(ctx.db, seq)
+
+    for table_query <- [
+          "SELECT 1 FROM wakes WHERE consumer='rate_limit_reset'",
+          "SELECT 1 FROM harness_park_fences",
+          "SELECT 1 FROM harness_health_incidents",
+          "SELECT 1 FROM health_redelivery_attempts",
+          "SELECT 1 FROM turns WHERE status='queued'"
+        ] do
+      assert {:ok, []} = DB.query(ctx.db, table_query)
+    end
   end
 
   defp reconcile(ctx, at \\ @at), do: CoordinatorHoldDecisions.reconcile(ctx.db, fn -> at end)
@@ -671,15 +739,13 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
     Path.join(bin, "fixture-probe.log")
   end
 
-  defp eventually(fun, attempts \\ 500)
-  defp eventually(fun, 0), do: fun.()
-
-  defp eventually(fun, attempts) do
-    if fun.() do
-      true
-    else
-      Process.sleep(10)
-      eventually(fun, attempts - 1)
+  # Each check records its outcome before its task exits. Await the task instead of
+  # polling against a fixed deadline: its few local process starts can be slow
+  # under load, and RecoveryProbe bounds the check by the policy timeout anyway.
+  defp await_recovery_checks(task_sup) do
+    for pid <- Task.Supervisor.children(task_sup) do
+      ref = Process.monitor(pid)
+      assert_receive {:DOWN, ^ref, :process, ^pid, _reason}, 50_000
     end
   end
 

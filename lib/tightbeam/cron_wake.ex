@@ -1,6 +1,7 @@
 defmodule Tightbeam.CronWake do
-  @moduledoc "Five-field cron schedules in the gateway's local time zone."
+  @moduledoc "Elect, store, list and claim recurring wakes in the gateway’s local time zone."
   alias Tightbeam.{DB, Wakes}
+  alias Tightbeam.NoticeTransition
   alias Tightbeam.DB.Txn
   require Logger
 
@@ -34,6 +35,44 @@ defmodule Tightbeam.CronWake do
       {:ok, :ok} -> :ok
       {:error, error} -> {:error, error}
     end
+  end
+
+  @doc false
+  def elect_root(input, clock) do
+    case Map.get(input, :cron) do
+      nil ->
+        input
+
+      schedule ->
+        if Enum.any?([:condition_kind, :wait_mode], &Map.get(input, &1)),
+          do: raise(ArgumentError, "cron cannot be combined with another trigger")
+
+        Map.merge(input, %{consumer: "cron", classify: true, due_at: next_at(schedule, clock.())})
+    end
+  end
+
+  @doc false
+  def store_schedule_in_txn(%Txn{}, _wake_id, nil), do: :ok
+
+  def store_schedule_in_txn(%Txn{} = txn, wake_id, schedule) do
+    Txn.q(txn, "INSERT INTO cron_wake_schedules(wakeId,schedule) VALUES(?1,?2)", [
+      wake_id,
+      schedule
+    ])
+  end
+
+  @doc false
+  def with_schedule_in_txn(%{consumer: "cron"} = wake, %Txn{} = txn) do
+    case schedule_in_txn(txn, wake.wake_id) do
+      [[schedule]] -> Map.put(wake, :cron, schedule)
+      [] -> wake
+    end
+  end
+
+  def with_schedule_in_txn(wake, %Txn{}), do: wake
+
+  defp schedule_in_txn(txn, id) do
+    Txn.q(txn, "SELECT schedule FROM cron_wake_schedules WHERE wakeId=?1", [id])
   end
 
   def valid?(schedule) do
@@ -135,7 +174,8 @@ defmodule Tightbeam.CronWake do
           [[1]] ->
             Txn.q(txn, """
             SELECT w.wakeId, w.sessionKey, w.targetRole, w.prompt, w.dueAt, s.schedule,
-                   w.origin, w.creatorSessionKey
+                   w.origin, w.creatorSessionKey,
+                   (SELECT reason FROM wake_wait_reasons WHERE wakeId=w.wakeId)
             FROM wakes w JOIN cron_wake_schedules s ON s.wakeId=w.wakeId
             WHERE w.state='pending' AND w.consumer='cron'
             ORDER BY w.dueAt, w.wakeId
@@ -143,7 +183,7 @@ defmodule Tightbeam.CronWake do
         end
       end)
 
-    Enum.map(rows, fn [id, session, role, prompt, due_at, schedule, origin, creator] ->
+    Enum.map(rows, fn [id, session, role, prompt, due_at, schedule, origin, creator, reason] ->
       %{
         wake_id: id,
         session_key: session,
@@ -154,6 +194,9 @@ defmodule Tightbeam.CronWake do
         origin: origin,
         creator_session_key: creator
       }
+      |> then(fn row ->
+        if Tightbeam.WaitLinks.enabled?(), do: Map.put(row, :wait_reason, reason), else: row
+      end)
     end)
   end
 
@@ -170,33 +213,7 @@ defmodule Tightbeam.CronWake do
 
     Enum.each(rows, fn [id] ->
       try do
-        {:ok, :ok} =
-          DB.transaction(db, fn txn ->
-            case Wakes.get_in_txn(txn, id) do
-              %{state: "pending", due_at: due} = wake when due <= at ->
-                [[schedule]] =
-                  Txn.q(txn, "SELECT schedule FROM cron_wake_schedules WHERE wakeId=?1", [id])
-
-                next = next_at(schedule, at)
-
-                input =
-                  if wake.class_election == "classifier", do: Map.delete(wake, :class), else: wake
-
-                input
-                |> Map.delete(:wake_id)
-                |> Map.merge(%{consumer: "prompt", due_at: at})
-                |> then(&Wakes.schedule_in_txn(txn, &1))
-
-                Txn.q(txn, "UPDATE wakes SET dueAt=?2, firedAt=?3 WHERE wakeId=?1", [id, next, at])
-
-                Wakes.schedule_changed_in_txn(txn, {:schedule_changed, next})
-
-              _ ->
-                :ok
-            end
-
-            :ok
-          end)
+        {:ok, :ok} = DB.transaction(db, &claim_due_in_txn(&1, id, at))
       rescue
         error in DB.Overloaded ->
           reraise error, __STACKTRACE__
@@ -210,5 +227,29 @@ defmodule Tightbeam.CronWake do
           Logger.warning("cron wake #{id} deferred: #{Exception.message(error)}")
       end
     end)
+  end
+
+  # The due scan is advisory. Recheck the root inside the transaction that
+  # creates the prompt occurrence and advances the root.
+  defp claim_due_in_txn(txn, id, at) do
+    case Wakes.get_in_txn(txn, id) do
+      %{state: "pending", due_at: due} = wake when due <= at ->
+        [[schedule]] = schedule_in_txn(txn, id)
+        next = next_at(schedule, at)
+        input = if wake.class_election == "classifier", do: Map.delete(wake, :class), else: wake
+
+        input
+        |> Map.delete(:wake_id)
+        |> Map.merge(%{consumer: "prompt", due_at: at})
+        |> then(&Wakes.schedule_in_txn(txn, &1))
+
+        NoticeTransition.apply_in_txn(txn, :advance_cron, [id, next, at])
+        Wakes.schedule_changed_in_txn(txn, {:schedule_changed, next})
+
+      _ ->
+        :ok
+    end
+
+    :ok
   end
 end

@@ -1710,8 +1710,11 @@ defmodule Tightbeam.IdentityTest do
         assert [] = Gateway.load_law!(%{base_dir: ctx.base}, ["post"])
       end)
 
-    assert log =~ "invalid.toml"
-    assert log =~ "missing or blank verb"
+    assert log =~ "rule entry validation unavailable"
+
+    assert Enum.any?(Tightbeam.Rules.status().unavailable_verbs, fn refusal ->
+             refusal.file == "rules/invalid.toml" and refusal.reason =~ "missing or blank verb"
+           end)
 
     assert {:deny, %{code: "rule_unavailable"}} =
              Tightbeam.Rules.evaluate(nil, %{verb: "post", origin: "user:test", params: %{}})
@@ -1727,8 +1730,11 @@ defmodule Tightbeam.IdentityTest do
         assert [] = Gateway.load_law!(%{base_dir: ctx.base}, ["post"])
       end)
 
-    assert log =~ "invalid.toml"
-    assert log =~ "missing or blank verb"
+    assert log =~ "rule entry validation unavailable"
+
+    assert Enum.any?(Tightbeam.Rules.status().unavailable_verbs, fn refusal ->
+             refusal.file == "rules/invalid.toml" and refusal.reason =~ "missing or blank verb"
+           end)
 
     assert {:deny, %{code: "rule_unavailable"}} =
              Tightbeam.Rules.evaluate(nil, %{verb: "post", origin: "user:test", params: %{}})
@@ -2045,6 +2051,7 @@ defmodule Tightbeam.IdentityTest do
     assert :noop = Identity.init!(ctx.base)
     assert File.regular?(Path.join(dir, "kungfu/agentic-engineering/installed.toml"))
     assert File.read!(Path.join(dir, "archetypes/default.toml")) == enriched_default
+    refute File.exists?(Path.join(dir, "archetypes/tour-guide.toml"))
     assert git!(dir, ["log", "-1", "--format=%s"]) == "learn-receipt: agentic-engineering"
 
     assert :noop = Identity.init!(ctx.base)

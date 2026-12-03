@@ -20,7 +20,6 @@ defmodule Tightbeam.HarnessHealth.ModelRateLimit do
 
   alias Tightbeam.DB
   alias Tightbeam.DB.Txn
-  alias Tightbeam.Model
 
   @ddl """
   CREATE TABLE IF NOT EXISTS harness_model_rate_limits (
@@ -44,100 +43,9 @@ defmodule Tightbeam.HarnessHealth.ModelRateLimit do
     ON harness_model_rate_limits(harness,host,model,releasedAt);
   """
 
-  # Wording of plan, usage and quota limits. These are account-wide even when a
-  # typed provider error carries them with the same kind as a request-rate 429.
-  @account_wide_markers [
-    "you've hit your",
-    "you have hit your",
-    "you’ve hit your",
-    "usage limit",
-    "usagelimitexceeded",
-    "session limit",
-    "hour limit",
-    "daily limit",
-    "weekly limit",
-    "monthly limit",
-    "quota exceeded",
-    "quota_exceeded",
-    "insufficient_quota",
-    "extra usage",
-    "limit reached"
-  ]
-
-  # A stated reset time ("resets 6:30pm (UTC)") belongs to a plan window.
-  @plan_reset ~r/\bresets\s+(?:[a-z]{3}\s+\d|\d)/
-
   @doc false
   @spec ensure_schema(DB.server()) :: :ok | {:error, term()}
   def ensure_schema(db \\ DB), do: DB.execute(db, @ddl)
-
-  @doc """
-  The scope of a `rate-limit-dead` failure on a turn that ran on `model`.
-
-  A request-rate limit or a limit explicitly scoped to the turn's model
-  returns `{:model, model}`. Plan and usage evidence returns `:account`.
-  """
-  @spec scope(String.t(), String.t() | nil) :: {:model, String.t()} | :account
-  def scope(evidence, model), do: scope(evidence, evidence, model)
-
-  @doc false
-  def scope(_evidence, _message, model) when not is_binary(model) or model == "", do: :account
-
-  def scope(evidence, message, model) when is_binary(evidence) and is_binary(message) do
-    text = String.downcase(evidence)
-
-    cond do
-      names_model?(String.downcase(message), model) -> {:model, model}
-      Enum.any?(@account_wide_markers, &String.contains?(text, &1)) -> :account
-      Regex.match?(@plan_reset, text) -> :account
-      true -> {:model, model}
-    end
-  end
-
-  def scope(_evidence, _message, _model), do: :account
-
-  defp names_model?(text, model) do
-    model = String.downcase(model)
-
-    [model, family_token(model)]
-    |> Enum.filter(&(is_binary(&1) and String.length(&1) >= 4))
-    |> Enum.any?(&limit_names?(text, &1, "\\b", "\\b"))
-  end
-
-  defp family_token(model) do
-    # The family is a word inside the model id after its leading vendor word,
-    # for example "opus" in an "<vendor>-opus-5-5" id.
-    case String.split(model, ["-", "_", "."], trim: true) do
-      [_vendor | rest] -> Enum.find(rest, &Regex.match?(~r/\A[a-z]+\z/, &1))
-      _ -> nil
-    end
-  end
-
-  defp limit_names?(text, name, left, right) do
-    qualifier = left <> Regex.escape(name) <> right
-
-    Regex.match?(
-      ~r/#{qualifier}(?:['’]s)?\s+(?:(?:model|session|hourly|daily|weekly|monthly|usage|rate|request)\s+)*(?:limit|quota)\b|\b(?:limit|quota)(?:\s+(?:reached|exceeded))?\s+(?:for|on)\s+(?:the\s+)?#{qualifier}/u,
-      text
-    )
-  end
-
-  @doc "True only when provider wording explicitly names the attempted model or its family."
-  @spec model_named?(String.t(), Model.t()) :: boolean()
-  def model_named?(message, %Model{} = model) when is_binary(message) do
-    text = String.downcase(message)
-    family = String.downcase(model.family)
-    ref = model |> Model.to_ref() |> String.downcase()
-
-    # A word boundary alone would also accept the prefix of a longer model ID.
-    # A final period is punctuation unless another identifier segment follows.
-    [ref, family, family_token(family)]
-    |> Enum.filter(&(is_binary(&1) and &1 != ""))
-    |> Enum.uniq()
-    |> Enum.any?(&limit_names?(text, &1, "(?<![\\w./-])", "(?![\\w/\\[-]|\\.\\w)"))
-  end
-
-  def model_named?(_message, _model), do: false
 
   @doc "Record one model-scoped limit."
   @spec record_in_txn(Txn.t(), map()) :: :ok | :recorded | :duplicate

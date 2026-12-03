@@ -1,12 +1,12 @@
 defmodule Tightbeam.LaneManager do
   @moduledoc """
   Maintains lanes from admission, lane state reports and process monitors.
-  Boot recovery and a slow consistency check repair work whose signal was lost.
+  A slow consistency check repairs work whose signal was lost.
   """
 
   use GenServer
   require Logger
-  alias Tightbeam.{DB, HarnessHealth, HarnessProcess, Ledger, SessionLane}
+  alias Tightbeam.{DB, HarnessHealth, HarnessProcess, Ledger, SessionLane, StartupPhase}
 
   defstruct [
     :db,
@@ -26,8 +26,7 @@ defmodule Tightbeam.LaneManager do
   @doc """
   Start the reconciler. Required opts: `:lane_sup` (the lane
   DynamicSupervisor), `:task_sup`, `:runner` (passed through to lanes).
-  Optional: `:db`, `:interval` (scan period, ms), `:name`. Boot recovery runs
-  before the first scan.
+  Optional: `:db`, `:interval` (scan period, ms), `:name`.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts),
@@ -38,9 +37,22 @@ defmodule Tightbeam.LaneManager do
   def reconcile(server \\ __MODULE__), do: GenServer.call(server, :reconcile)
 
   @doc "Ensure a lane exists for a session (idempotent) and nudge it."
-  @spec ensure_lane(GenServer.server(), String.t()) :: :ok
+  @spec ensure_lane(GenServer.server(), String.t()) ::
+          :ok | {:error, :lane_supervisor_unavailable}
   def ensure_lane(server \\ __MODULE__, session_key),
     do: GenServer.call(server, {:ensure_lane, session_key})
+
+  @doc false
+  def nudge_if_starting(server, session_key) do
+    with pid when is_pid(pid) <- GenServer.whereis(server),
+         registry when is_pid(registry) <- Process.whereis(Tightbeam.LaneRegistry),
+         [{^pid, nil}] <- Registry.lookup(Tightbeam.LaneRegistry, {__MODULE__, :starting, pid}) do
+      GenServer.cast(pid, {:ensure_lane, session_key})
+      true
+    else
+      _ -> false
+    end
+  end
 
   @doc """
   Ensure a lane exists (idempotent) WITHOUT ringing its doorbell.
@@ -52,7 +64,8 @@ defmodule Tightbeam.LaneManager do
   A lane created here still self-nudges once from `init/1`; what this avoids is
   the caller ADDING a doorbell to a lane that already exists.
   """
-  @spec ensure_lane_quiet(GenServer.server(), String.t()) :: :ok
+  @spec ensure_lane_quiet(GenServer.server(), String.t()) ::
+          :ok | {:error, :lane_supervisor_unavailable}
   def ensure_lane_quiet(server \\ __MODULE__, session_key),
     do: GenServer.call(server, {:ensure_lane_quiet, session_key})
 
@@ -63,7 +76,15 @@ defmodule Tightbeam.LaneManager do
     do: GenServer.call(server, {:ensure_settlement_lane, session_key}, :infinity)
 
   @impl true
-  def init(opts) do
+  def init(opts), do: StartupPhase.run(:reconcile_lanes, fn -> start_lanes(opts) end)
+
+  defp start_lanes(opts) do
+    starting_key = {__MODULE__, :starting, self()}
+
+    if Process.whereis(Tightbeam.LaneRegistry) do
+      {:ok, _} = Registry.register(Tightbeam.LaneRegistry, starting_key, nil)
+    end
+
     Tightbeam.DB.owed_work()
 
     state = %__MODULE__{
@@ -78,32 +99,51 @@ defmodule Tightbeam.LaneManager do
       interval: Keyword.get(opts, :interval, 180_000)
     }
 
-    # Boot recovery happens before the first scan starts nudging lanes.
-    for seq <- Ledger.recover_running(state.db) do
-      {:ok, [[session_key]]} =
-        DB.query(state.db, "SELECT sessionKey FROM turns WHERE seq=?1", [seq])
-
-      SessionLane.release_recovered(session_key, seq)
-    end
+    # Boot owns whole-gateway recovery. The runtime supervisor can replace
+    # this manager while its lanes and their turn tasks are still running.
+    lanes =
+      for {key, pid} <-
+            Registry.select(Tightbeam.LaneRegistry, [
+              {{:"$1", :"$2", :_}, [{:is_binary, :"$1"}], [{{:"$1", :"$2"}}]}
+            ]),
+          into: %{} do
+        {pid, {Process.monitor(pid), key, nil}}
+      end
 
     HarnessHealth.resume_other_routes(state.db)
     :ok = Tightbeam.HarnessRecoveryNotice.retry_all(state.db)
     schedule(state.interval)
-    {:ok, do_reconcile(state)}
+    state = do_reconcile(%{state | lanes: lanes}, :startup)
+
+    if Process.whereis(Tightbeam.LaneRegistry) do
+      Registry.unregister(Tightbeam.LaneRegistry, starting_key)
+    end
+
+    {:ok, state}
   end
 
   @impl true
   def handle_call(:reconcile, _from, state), do: {:reply, :ok, do_reconcile(state)}
 
   def handle_call({:ensure_lane, session_key}, _from, state) do
-    ensure(state, session_key)
-    SessionLane.nudge(session_key)
-    {:reply, :ok, state}
+    case ensure(state, session_key) do
+      {:error, :lane_supervisor_unavailable} = error ->
+        {:reply, error, state}
+
+      _ ->
+        SessionLane.nudge(session_key)
+        {:reply, :ok, state}
+    end
   end
 
   def handle_call({:ensure_lane_quiet, session_key}, _from, state) do
-    ensure(state, session_key)
-    {:reply, :ok, state}
+    reply =
+      case ensure(state, session_key) do
+        {:error, :lane_supervisor_unavailable} = error -> error
+        _ -> :ok
+      end
+
+    {:reply, reply, state}
   end
 
   def handle_call({:ensure_settlement_lane, session_key}, {owner, _tag}, state) do
@@ -115,17 +155,15 @@ defmodule Tightbeam.LaneManager do
         [] ->
           token = make_ref()
 
-          case DynamicSupervisor.start_child(
-                 state.lane_sup,
-                 {SessionLane,
-                  lane_opts(state, session_key,
-                    settlement_reservation: token,
-                    settlement_owner: owner
-                  )}
+          case start_lane(state, session_key,
+                 settlement_reservation: token,
+                 settlement_owner: owner
                ) do
-            {:ok, pid} -> {:ok, pid, token}
-            {:error, {:already_started, _pid}} -> {:error, :reservation_lost}
-            {:error, _reason} -> {:error, :reservation_lost}
+            {:ok, pid} ->
+              {:ok, pid, token}
+
+            {:error, _reason} ->
+              {:error, :reservation_lost}
           end
       end
 
@@ -149,51 +187,66 @@ defmodule Tightbeam.LaneManager do
   @impl true
   def handle_info(:tick, state) do
     schedule(state.interval)
-    {:noreply, do_reconcile(state, true)}
+    {:noreply, do_reconcile(state, :scheduled)}
   end
 
   def handle_info({ref, {:ok, released}}, %{park_recovery: ref} = state) do
     Process.demonitor(ref, [:flush])
 
-    # Only an observed release rings these doorbells. An empty recovery pass
-    # must not race the ordinary missed-doorbell detector or declare health.
-    if released != [] do
-      for session_key <- Ledger.pending_sessions(state.db) do
-        ensure(state, session_key)
-        SessionLane.nudge(session_key)
-      end
+    # The sweep owns these post-commit doorbells, including those for timed
+    # quota releases. Preserve the ordinary sweep's wider notification when
+    # it also removes a non-quota fence, without nudging a session twice.
+    timed = for {:timed, sessions} <- released, session_key <- sessions, do: session_key
+
+    ordinary =
+      if Enum.any?(released, &is_binary/1), do: Ledger.pending_sessions(state.db), else: []
+
+    for session_key <- Enum.uniq(timed ++ ordinary) do
+      ensure(state, session_key)
+      SessionLane.nudge(session_key)
     end
 
     {:noreply, %{state | park_recovery: nil}}
   end
 
   def handle_info({:DOWN, ref, :process, _pid, reason}, %{park_recovery: ref} = state) do
-    Logger.error("failed park recovery task exited: #{inspect(reason)}")
+    log_failure("failed park recovery task exited", "exit", reason)
     {:noreply, %{state | park_recovery: nil}}
   end
 
   def handle_info({ref, result}, state) when is_map_key(state.reaping, ref) do
     Process.demonitor(ref, [:flush])
-    if match?({:ok, [_ | _]}, result), do: republish_terminals(state, false)
+
+    case result do
+      {:ok, [_ | _]} -> republish_terminals(state, false)
+      {:error, reason} -> log_failure("lane repair task failed", "error", reason)
+      _ -> :ok
+    end
+
     {:noreply, %{state | reaping: Map.delete(state.reaping, ref)}}
   end
 
-  def handle_info({:DOWN, ref, :process, pid, _reason}, state) do
+  def handle_info({:DOWN, ref, :process, pid, reason}, state) do
     case Map.pop(state.lanes, pid) do
       {{^ref, key, _seq}, lanes} ->
         state = %{state | lanes: lanes}
         {:noreply, repair_lane(state, key)}
 
       _ ->
+        if reason != :normal and Map.has_key?(state.reaping, ref) do
+          log_failure("lane repair task exited", "exit", reason)
+        end
+
         {:noreply, %{state | reaping: Map.delete(state.reaping, ref)}}
     end
   end
 
-  defp do_reconcile(state, detect \\ false) do
-    DB.background_pass(fn -> reconcile_pass(state, detect) end, state)
+  defp do_reconcile(state, mode \\ :manual) do
+    DB.background_pass(fn -> reconcile_pass(state, mode) end, state)
   end
 
-  defp reconcile_pass(state, detect) do
+  defp reconcile_pass(state, mode) do
+    detect = mode == :scheduled
     state = recover_failed_parks(state)
     republish_terminals(state, detect)
 
@@ -205,20 +258,30 @@ defmodule Tightbeam.LaneManager do
       fn session_key, acc ->
         active? =
           Enum.any?(acc.lanes, fn {_pid, {_ref, key, seq}} ->
-            key == session_key and not is_nil(seq) and
-              match?(
-                {:ok, [["running"]]},
-                DB.query(state.db, "SELECT status FROM turns WHERE seq=?1", [seq])
-              )
+            key == session_key and not is_nil(seq) and running_turn?(state.db, seq)
           end)
 
         if detect and active? do
           acc
         else
-          repair_lane(acc, session_key, detect)
+          repair_lane(acc, session_key, mode)
         end
       end
     )
+  end
+
+  defp running_turn?(db, seq) do
+    case DB.query(db, "SELECT status FROM turns WHERE seq=?1", [seq]) do
+      {:ok, [["running"]]} ->
+        true
+
+      {:error, reason} ->
+        log_failure("could not read the running turn status", "error", reason)
+        false
+
+      _ ->
+        false
+    end
   end
 
   defp recover_failed_parks(%{park_recovery: nil} = state) do
@@ -254,7 +317,7 @@ defmodule Tightbeam.LaneManager do
     end)
   end
 
-  defp repair_lane(state, session_key, detect \\ false) do
+  defp repair_lane(state, session_key, mode \\ :manual) do
     ensure(state, session_key)
 
     if Enum.any?(state.reaping, fn {_ref, key} -> key == session_key end) do
@@ -262,7 +325,7 @@ defmodule Tightbeam.LaneManager do
     else
       task =
         Task.Supervisor.async_nolink(state.task_sup, fn ->
-          SessionLane.repair(session_key, detect)
+          SessionLane.repair(session_key, mode == :scheduled, retry_interrupted: mode == :startup)
         end)
 
       %{state | reaping: Map.put(state.reaping, task.ref, session_key)}
@@ -279,8 +342,27 @@ defmodule Tightbeam.LaneManager do
     end
   end
 
-  defp start_lane(state, session_key) do
-    DynamicSupervisor.start_child(state.lane_sup, {SessionLane, lane_opts(state, session_key)})
+  defp start_lane(state, session_key, extra \\ []) do
+    case DynamicSupervisor.start_child(
+           state.lane_sup,
+           {SessionLane, lane_opts(state, session_key, extra)}
+         ) do
+      {:error, {:already_started, _pid}} = result ->
+        result
+
+      {:error, reason} = result ->
+        log_failure("could not start session lane", "error", reason)
+        result
+
+      result ->
+        result
+    end
+  catch
+    # The root supervisor owns recovery of this shared dependency. A lane
+    # monitor may arrive during its restart; do not crash the manager too.
+    :exit, {:noproc, {GenServer, :call, _}} ->
+      Logger.error("cannot ensure session lane: lane supervisor unavailable")
+      {:error, :lane_supervisor_unavailable}
   end
 
   defp lane_opts(state, session_key, extra \\ []) do
@@ -295,6 +377,60 @@ defmodule Tightbeam.LaneManager do
       before_turn: state.before_turn
     ] ++ extra
   end
+
+  defp log_failure(operation, kind, reason) do
+    Logger.error("#{operation}: #{kind} #{failure_detail(reason)}")
+  end
+
+  defp failure_detail({reason, {GenServer, :call, _arguments}}), do: failure_detail(reason)
+
+  defp failure_detail({reason, [{module, function, _, _} | _]})
+       when is_atom(module) and is_atom(function),
+       do: failure_detail(reason)
+
+  defp failure_detail(%MatchError{term: {:error, reason}}),
+    do: "MatchError: #{failure_detail(reason)}"
+
+  defp failure_detail(%CaseClauseError{term: {:error, reason}}),
+    do: "CaseClauseError: #{failure_detail(reason)}"
+
+  defp failure_detail({:shutdown, reason}), do: "shutdown: #{failure_detail(reason)}"
+
+  defp failure_detail({:failed_to_start_child, _child, reason}),
+    do: "failed_to_start_child: #{failure_detail(reason)}"
+
+  defp failure_detail(%DB.Error{message: message}) when is_binary(message),
+    do: "Tightbeam.DB.Error: #{failure_detail(message)}"
+
+  defp failure_detail(%type{}) when type in [DB.Timeout, DB.Overloaded, DB.DeadlineExceeded],
+    do: "#{inspect(type)}: #{Exception.message(struct(type))}"
+
+  defp failure_detail(%{__exception__: true, __struct__: type}),
+    do: "#{inspect(type)} (no explicit diagnostic message)"
+
+  defp failure_detail(%{code: code}) when is_atom(code),
+    do: "#{code} (diagnostic text omitted)"
+
+  defp failure_detail({kind, _context}) when is_atom(kind), do: Atom.to_string(kind)
+  defp failure_detail(reason) when is_atom(reason), do: Atom.to_string(reason)
+
+  # SQLite's fixed errors and identifier-only diagnostics carry no row data.
+  defp failure_detail(reason)
+       when reason in [
+              "database is locked",
+              "database table is locked",
+              "database disk image is malformed",
+              "disk I/O error"
+            ],
+       do: reason
+
+  defp failure_detail(reason) when is_binary(reason) and byte_size(reason) <= 256 do
+    if Regex.match?(~r/\Ano such (table|column): [a-zA-Z_][a-zA-Z_0-9.]*\z/, reason),
+      do: reason,
+      else: "unclassified failure (no safe diagnostic message)"
+  end
+
+  defp failure_detail(_reason), do: "unclassified failure (no safe diagnostic message)"
 
   defp schedule(interval), do: Process.send_after(self(), :tick, interval)
 end

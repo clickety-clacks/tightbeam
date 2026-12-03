@@ -1,6 +1,19 @@
 defmodule Tightbeam.Firehose.PublisherTest do
   use Tightbeam.TestCase, async: false
 
+  setup do
+    previous = Application.get_env(:tightbeam, :wait_links_enabled)
+    Application.put_env(:tightbeam, :wait_links_enabled, true)
+
+    on_exit(fn ->
+      if is_nil(previous),
+        do: Application.delete_env(:tightbeam, :wait_links_enabled),
+        else: Application.put_env(:tightbeam, :wait_links_enabled, previous)
+    end)
+
+    :ok
+  end
+
   alias Tightbeam.{
     ConnRegistry,
     DB,
@@ -16,6 +29,17 @@ defmodule Tightbeam.Firehose.PublisherTest do
 
   alias Tightbeam.NoticeBatcher
   alias Tightbeam.Firehose.{Hub, Publisher}
+
+  # A database stand-in whose every call exits with the reason it was given.
+  defmodule ExitingDB do
+    use GenServer
+    def start_link({name, reason}), do: GenServer.start_link(__MODULE__, reason, name: name)
+    @impl true
+    def init(reason), do: {:ok, reason}
+    @impl true
+    def handle_call(_request, _from, :raise), do: raise("callback failed secret-marker")
+    def handle_call(_request, _from, reason), do: {:stop, reason, reason}
+  end
 
   defmodule LaneStub do
     use GenServer
@@ -192,6 +216,24 @@ defmodule Tightbeam.Firehose.PublisherTest do
     assert Wakes.get(db, wake_id).work_item_id == item.id
     assert %{"class" => "verb.accepted"} = receive_notice()
     assert %{"class" => "work_item.created"} = receive_notice()
+
+    assert Tightbeam.WaitLinks.summaries(db, [item.id])[item.id].waiting == %{
+             agent: false,
+             time: false,
+             event: false,
+             userIds: []
+           }
+
+    principal = %{kind: "user", id: "flynn", is_admin: true}
+
+    for kind <- ["work-item", "session"], ended <- ["true", "false"] do
+      id = if kind == "work-item", do: item.id, else: Wakes.get(db, wake_id).session_key
+      {:ok, request} = Tightbeam.WaitLinks.request(%{"includeEnded" => ended}, kind, id)
+      {:ok, page} = Tightbeam.WaitLinks.page(db, kind, id, principal, request)
+      refute Enum.any?(page.items, &(&1[:id] == "wake:" <> wake_id))
+    end
+
+    assert StateResources.wake(StateResources.query_wake(db, wake_id))["waitOn"] == []
 
     declared = Gateway.handler_effects(%{db: db})["work-item-create"]
     observed = ["wake.scheduled", "work_item.created"]
@@ -1352,7 +1394,7 @@ defmodule Tightbeam.Firehose.PublisherTest do
     }
 
     assert {:ok, %{status: "open"} = request} = Dispatch.dispatch(db, handlers, ask)
-    assert observed_state_classes() == ["decision_request.opened"]
+    assert observed_state_classes() == ["work_item.updated", "decision_request.opened"]
     assert Gateway.handler_effects(%{db: db})["operator-ask"] == ["decision_request.opened"]
 
     assert {:ok, %{id: replay_id}} = Dispatch.dispatch(db, handlers, ask)
@@ -1416,7 +1458,7 @@ defmodule Tightbeam.Firehose.PublisherTest do
     assert {:ok, %{status: "open"} = withdraw_request} =
              Dispatch.dispatch(db, handlers, ask_withdraw)
 
-    assert observed_state_classes() == ["decision_request.opened"]
+    assert observed_state_classes() == ["work_item.updated", "decision_request.opened"]
 
     withdraw = %{
       verb: "operator-withdraw",
@@ -1430,7 +1472,11 @@ defmodule Tightbeam.Firehose.PublisherTest do
     assert {:ok, %{status: "withdrawn"}} = Dispatch.dispatch(db, handlers, withdraw)
     # The future deadline reminder is retracted with the request (0.1.16's
     # filing design sends no opening notice). Its cancellation is observable.
-    assert observed_state_classes() == ["wake.canceled", "decision_request.withdrawn"]
+    assert observed_state_classes() == [
+             "wake.canceled",
+             "work_item.updated",
+             "decision_request.withdrawn"
+           ]
 
     assert Gateway.handler_effects(%{db: db})["operator-withdraw"] == [
              "decision_request.withdrawn"
@@ -2076,10 +2122,56 @@ defmodule Tightbeam.Firehose.PublisherTest do
       params: %{name: "worker"}
     }
 
-    assert :ok = Publisher.accepted(:firehose_absent_db, call, %{name: "worker"})
+    {result, log} =
+      ExUnit.CaptureLog.with_log(fn ->
+        Publisher.accepted(:firehose_absent_db, call, %{name: "worker"})
+      end)
+
+    assert result == :ok
+
+    # The exit's OTP cause is kept; the call it interrupted, with its
+    # arguments, is not.
+    assert log =~ ~s(firehose state notice not built verb="role-create" failure=exit:noproc)
+    refute log =~ "firehose_absent_db"
+
     assert %{"class" => "verb.accepted", "refs" => %{"origin" => "user:flynn"}} = receive_notice()
     refute_receive {:firehose_notice, _notice}
     assert Process.alive?(GenServer.whereis(Hub))
+  end
+
+  test "a canonical read exit names only a standard OTP cause" do
+    call = %{
+      verb: "role-create",
+      origin: "user:flynn",
+      principal: {:user, "flynn"},
+      params: %{name: "worker"}
+    }
+
+    forged = %{__struct__: :secret_marker_module, __exception__: true, message: "forged"}
+
+    for {reason, cause} <- [
+          {:secret_marker_reason, "other"},
+          {:killed, "killed"},
+          {:raise, "RuntimeError"},
+          {forged, "other"}
+        ] do
+      name = :"firehose_exiting_db_#{System.unique_integer([:positive])}"
+      start_supervised!({ExitingDB, {name, reason}}, id: name, restart: :temporary)
+
+      {result, log} =
+        ExUnit.CaptureLog.with_log(fn -> Publisher.accepted(name, call, %{name: "worker"}) end)
+
+      assert result == :ok
+      # Only this module's warning is checked; OTP's own crash report for the
+      # stand-in process names its stop reason.
+      [warning] = Regex.run(~r/firehose state notice not built[^\n]*/, log)
+
+      assert warning ==
+               ~s(firehose state notice not built verb="role-create" failure=exit:#{cause})
+
+      assert %{"class" => "verb.accepted"} = receive_notice()
+      refute_receive {:firehose_notice, _notice}
+    end
   end
 
   test "a rail denial emits both observational classes" do
