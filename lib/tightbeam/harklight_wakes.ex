@@ -1642,7 +1642,7 @@ defmodule Tightbeam.HarklightWakes do
   def handle_info({:feed_ready_recorded, pid, handle, token}, state) do
     if state.workers[handle] == pid and state.launch_owners[handle] == token and
          not MapSet.member?(state.stopping, handle) and not MapSet.member?(state.restart, handle) do
-      {:noreply, state |> note_feed_ready(handle, pid) |> admit_feed()}
+      {:noreply, state |> note_feed_ready(handle) |> admit_feed()}
     else
       {:noreply, state}
     end
@@ -2853,7 +2853,8 @@ defmodule Tightbeam.HarklightWakes do
     state =
       case result do
         :ok ->
-          note_feed_ready(state, handle, elem(from, 0))
+          arm_feed_steady(state, handle, elem(from, 0))
+          note_feed_ready(state, handle)
 
         {:error, "feed_state_unavailable"} ->
           observe_feed_failure(state, handle, "feed_state_unavailable")
@@ -2899,15 +2900,13 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   # Catch-up releases the manual wait. A live event or steady feed confirms recovery.
-  defp note_feed_ready(state, handle, pid) do
+  defp note_feed_ready(state, handle) do
     state = %{
       state
       | manual_starts: MapSet.delete(state.manual_starts, handle),
         failures: Map.delete(state.failures, handle),
         starts_in_flight: MapSet.delete(state.starts_in_flight, handle)
     }
-
-    arm_feed_steady(state, handle, pid)
 
     case Map.get(state.retry_waiters, handle) do
       nil -> state
@@ -3329,7 +3328,7 @@ defmodule Tightbeam.HarklightWakes do
 
     feed =
       state
-      |> Map.take([:db, :custody_dir, :wall_now, :state_delays, :child_opts])
+      |> Map.take([:db, :custody_dir, :wall_now, :state_delays, :child_opts, :feed_steady_delay])
       |> Map.merge(%{handle: handle, gate: gate, manual?: manual?})
 
     {:ok, pid} =
@@ -3574,6 +3573,7 @@ defmodule Tightbeam.HarklightWakes do
     case write_feed_ready(feed) do
       {:ok, :ok} ->
         send(manager, {:feed_ready_recorded, self(), feed.handle, feed.token})
+        arm_worker_feed_steady(feed)
         :ok
 
       {:error, "listener_fenced"} = fenced ->
@@ -3947,6 +3947,10 @@ defmodule Tightbeam.HarklightWakes do
       {:EXIT, _sender, :shutdown} ->
         exit(:shutdown)
 
+      {:feed_steady, token} when token == feed.token ->
+        confirm_worker_feed_recovery(manager, feed)
+        receive_lines(manager, port, handle, pending, diagnostics, feed)
+
       {^port, {:data, bytes}} ->
         case consume_feed_lines(manager, handle, pending <> bytes, diagnostics, feed) do
           {:ok, remainder, diagnostics, feed} ->
@@ -3964,6 +3968,26 @@ defmodule Tightbeam.HarklightWakes do
       {^port, {:exit_status, status}} ->
         drain = %{drain_state(feed, diagnostics, :running) | pending: pending}
         send_feed_result(manager, feed, drained_result(status, drain))
+    end
+  end
+
+  defp arm_worker_feed_steady(feed) do
+    Process.send_after(self(), {:feed_steady, feed.token}, feed.feed_steady_delay)
+  end
+
+  defp confirm_worker_feed_recovery(manager, feed) do
+    result =
+      DB.refusable(fn ->
+        DB.transaction(feed.db, fn txn ->
+          :ok = verify_feed_in_txn(txn, feed.handle, feed)
+          Outage.finish_in_txn(txn, feed.handle, true, feed.wall_now.())
+        end)
+      end)
+
+    case result do
+      {:ok, _} -> send(manager, {:feed_recovered, self(), feed.handle, feed.token})
+      {:error, %RuntimeError{message: "listener_fenced"}} -> :ok
+      {:error, _} -> arm_worker_feed_steady(feed)
     end
   end
 
