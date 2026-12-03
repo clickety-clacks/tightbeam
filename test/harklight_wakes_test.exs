@@ -12659,4 +12659,61 @@ defmodule Tightbeam.HarklightWakesTest do
     refute File.exists?(intent)
     refute_received {:listener_started, _}
   end
+
+  test "listener replacement settles a revoked drain after a refused custody read", %{
+    db: db,
+    call: call
+  } do
+    assert :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+
+    fake_harklight_agent!("""
+    printf '%s\n' "$*" >> "$0.calls"
+    printf '%s\n' '{"kind":"caught_up","rev":8}'
+    while [ ! -e "$0.revoke" ]; do sleep 0.02; done
+    printf '%s\n' 'agent feed closed: revoked' >&2
+    exec sleep 300
+    """)
+
+    manager =
+      start_supervised!({HarklightWakes, db: db, retry_delays: [1], retry_jitter: false})
+
+    port = await_listener_port()
+    state = :sys.get_state(manager, @manager_event_bound_ms)
+    worker = state.workers[@handle]
+    agent = System.find_executable("harklight-agent")
+    key = :crypto.hash(:sha256, @handle) |> Base.encode16(case: :lower)
+    intent = Path.join(state.custody_dir, key <> ".intent")
+    File.mkdir_p!(intent)
+    assert {:error, :eisdir} = HarklightFeedCustody.pending(state.custody_dir, @handle)
+
+    1 = :erlang.trace(worker, true, [:receive])
+    File.touch!(agent <> ".revoke")
+
+    assert_receive {:trace, ^worker, :receive, {^port, {:data, bytes}}}, @manager_event_bound_ms
+    assert bytes =~ "agent feed closed: revoked"
+
+    HarklightWakes.activate(@handle, true)
+
+    await_manager_state(manager, fn state ->
+      match?({:read_exit, _, {:replace, :new_request}}, state.retry_actions[@handle])
+    end)
+
+    expected = "listen --follow --session #{@handle} --after 8\n"
+    assert File.read!(agent <> ".calls") == expected
+    File.rmdir!(intent)
+
+    await_manager_state(manager, fn state ->
+      match?(
+        {:harklight_failure, {_, "identity_revoked"}, _, _},
+        state.failures[@handle]
+      ) and not Map.has_key?(state.recovery_owners, @handle)
+    end)
+
+    assert %{outcome: "refused", code: "harklight_feed_stopped"} =
+             HarklightWakes.restore_listener(db, call, @handle)
+
+    assert {:ok, [[@handle]]} = DB.query(db, "SELECT handle FROM harklight_feed_stops")
+    assert {:ok, [[8]]} = DB.query(db, "SELECT rev FROM harklight_feed_checkpoints")
+    assert File.read!(agent <> ".calls") == expected
+  end
 end

@@ -1859,10 +1859,16 @@ defmodule Tightbeam.HarklightWakes do
                  retry_waiter_started_for(state, handle)}
               )
 
-            if Map.has_key?(state.pending_failures, handle) do
-              {:noreply, schedule_listener_retry(state, handle, @feed_read_retry_delay, :recover)}
-            else
-              {:noreply, state |> cancel_outage_timer(handle) |> stop_recovery_owner(handle)}
+            cond do
+              unread_exit_custody?(state, handle) ->
+                {:noreply, read_exit_custody(state, handle, :recover)}
+
+              Map.has_key?(state.pending_failures, handle) ->
+                {:noreply,
+                 schedule_listener_retry(state, handle, @feed_read_retry_delay, :recover)}
+
+              true ->
+                {:noreply, state |> cancel_outage_timer(handle) |> stop_recovery_owner(handle)}
             end
 
           MapSet.member?(state.restart, handle) ->
@@ -1877,7 +1883,11 @@ defmodule Tightbeam.HarklightWakes do
                   state.restart |> MapSet.delete(handle) |> MapSet.delete({handle, :new_request})
             }
 
-            {:noreply, start_worker(state, handle, mode)}
+            if unread_exit_custody?(state, handle) do
+              {:noreply, read_exit_custody(state, handle, {:replace, mode})}
+            else
+              {:noreply, start_worker(state, handle, mode)}
+            end
 
           deferred_start ->
             {:noreply, resume_deferred_start(state, handle, deferred_start)}
@@ -1912,10 +1922,8 @@ defmodule Tightbeam.HarklightWakes do
       state.failures[handle] == :uncertain ->
         project_pending_failure(state, handle, {:read_exit, :uncertain, action})
 
-      match?({:unread_custody, _, _}, state.failures[handle]) ->
-        {:unread_custody, status, ended?} = state.failures[handle]
-        fallback = {status, state.wall_now.(), ended?}
-        project_pending_failure(state, handle, {:read_exit, fallback, action})
+      unread_exit_custody?(state, handle) ->
+        read_exit_custody(state, handle, action)
 
       Map.has_key?(state.failures, handle) ->
         project_pending_failure(state, handle, action)
@@ -1924,6 +1932,15 @@ defmodule Tightbeam.HarklightWakes do
         fallback = {"listener_terminated", state.wall_now.(), not launched?}
         project_pending_failure(state, handle, {:read_exit, fallback, action})
     end
+  end
+
+  defp unread_exit_custody?(state, handle),
+    do: match?({:unread_custody, _, _}, state.failures[handle])
+
+  defp read_exit_custody(state, handle, action) do
+    {:unread_custody, status, ended?} = state.failures[handle]
+    observed = {status, state.wall_now.(), ended?}
+    project_pending_failure(state, handle, {:read_exit, observed, action})
   end
 
   defp recover_exit_with_custody(state, handle, fallback, action, {:error, _}) do
@@ -2001,6 +2018,20 @@ defmodule Tightbeam.HarklightWakes do
 
   defp resume_after_projection(state, handle, :manual_failure),
     do: check_recovery(state, handle, :failure_reason, :failure_reason)
+
+  defp resume_after_projection(state, handle, {:replace, mode}) do
+    cond do
+      retryable_failure?(Map.fetch!(state.failures, handle)) ->
+        start_worker(state, handle, mode)
+
+      MapSet.member?(state.manual_starts, handle) ->
+        state = %{state | manual_starts: MapSet.delete(state.manual_starts, handle)}
+        resume_after_projection(state, handle, :manual_failure)
+
+      true ->
+        resume_after_projection(state, handle, :recover)
+    end
+  end
 
   defp resume_after_projection(state, handle, mode), do: start_worker(state, handle, mode)
 
