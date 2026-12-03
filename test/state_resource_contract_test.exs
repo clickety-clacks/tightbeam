@@ -127,7 +127,7 @@ defmodule Tightbeam.StateResourceContractTest do
                "key" => "host_environment",
                "route" => "other.collection",
                "filters" => [],
-               "order" => []
+               "order" => ["host"]
              }
            }), "[:host_environment] used as a d1Read key more than once"}
         ] do
@@ -136,6 +136,36 @@ defmodule Tightbeam.StateResourceContractTest do
     end
 
     assert {:error, "not JSON" <> _} = StateResourceContract.parse("{")
+  end
+
+  test "a D1 collection must name at least one cursor field; its filters may be empty" do
+    d1 = ["resources", "host environment", "d1Read"]
+
+    assert {:error, message} = parse(put_in(@valid, d1 ++ ["order"], []))
+    assert message =~ "host environment.d1Read.order: name at least one cursor field"
+
+    assert {:ok, resources} = parse(put_in(@valid, d1 ++ ["filters"], []))
+    assert StateResourceContract.d1_resources(resources).host_environment.filters == []
+  end
+
+  test "aliases and their targets are checked against every read-model item name" do
+    canonical = ["work items", "sessions", "host environment"]
+    assert {:ok, resources} = parse(@valid)
+    assert StateResourceContract.check_item_names(resources, canonical) == :ok
+
+    # sessions has no entry in the declaration, but is a read-model item name.
+    assert {:ok, resources} =
+             parse(put_in(@valid, ["resources", "work-items", "aliases"], ["sessions"]))
+
+    assert {:error, message} = StateResourceContract.check_item_names(resources, canonical)
+    assert message =~ ~s(work-items: alias "sessions" is itself a read-model item name)
+
+    # An alias whose target the read model does not have.
+    assert {:ok, resources} =
+             parse(put_in(@valid, ["resources", "work-items", "itemName"], "work things"))
+
+    assert {:error, message} = StateResourceContract.check_item_names(resources, canonical)
+    assert message =~ ~s(work-items: itemName "work things" is not a read-model item name)
   end
 
   defp parse(document), do: document |> JSON.encode!() |> StateResourceContract.parse()

@@ -310,6 +310,11 @@ defmodule Tightbeam.StateResources do
   # Derived from the state resource declaration (priv/state_resources.json).
   @item_resource_aliases Tightbeam.StateResourceContract.item_resource_aliases()
 
+  case Tightbeam.StateResourceContract.check_item_names(Map.keys(@item_field_order)) do
+    :ok -> :ok
+    {:error, reason} -> raise CompileError, description: "priv/state_resources.json: #{reason}"
+  end
+
   # The normative R7/R7a value schema. Field order remains owned by
   # @item_field_order; these categories own JSON type and nullability.
   @item_wire_categories %{

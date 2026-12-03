@@ -94,12 +94,18 @@ defmodule Tightbeam.StateResourceContract do
            {:ok, route} <- optional(spec, "route", &route_name?/1, "a dotted name", path),
            {:ok, filters} <- strings(spec["filters"], "#{path}.filters"),
            {:ok, order} <- strings(spec["order"], "#{path}.order"),
+           :ok <- cursor_order(order, path),
            :ok <- each(filters ++ order, &field_name(&1, path)) do
         {:ok, %{key: String.to_atom(key), route: route, filters: filters, order: order}}
       end
     end
 
     defp d1_read(_spec, path), do: {:error, "#{path}: expected an object"}
+
+    # The order fields are the page cursor; with none, every item has the same
+    # cursor and a truncated page cannot say whether more rows follow.
+    defp cursor_order([], path), do: {:error, "#{path}.order: name at least one cursor field"}
+    defp cursor_order(_order, _path), do: :ok
 
     defp d1_key(%{d1_read: nil}), do: []
     defp d1_key(%{d1_read: %{key: key}}), do: [key]
@@ -192,6 +198,39 @@ defmodule Tightbeam.StateResourceContract do
   def d1_resources(resources \\ @resources) do
     for %{name: name, d1_read: %{} = d1} <- Map.values(resources), into: %{} do
       {d1.key, %{resource: name, route: d1.route, filters: d1.filters, order: d1.order}}
+    end
+  end
+
+  @doc """
+  Check the declaration against the read model's complete set of canonical item
+  names: each resource's `itemName` (the target of its aliases) must be one, and
+  no alias may be one, or a reader would get another resource's fields.
+  `Tightbeam.StateResources` runs this at compile time with its field-order
+  names.
+  """
+  @spec check_item_names(map(), [String.t()]) :: :ok | {:error, String.t()}
+  def check_item_names(resources \\ @resources, canonical) do
+    canonical = MapSet.new(canonical)
+
+    problems =
+      for %{name: name, item_name: item, aliases: aliases} <- Enum.sort(Map.values(resources)),
+          problem <-
+            [
+              unless(MapSet.member?(canonical, item),
+                do: "#{name}: itemName #{inspect(item)} is not a read-model item name"
+              )
+            ] ++
+              for(
+                alias <- aliases,
+                MapSet.member?(canonical, alias),
+                do: "#{name}: alias #{inspect(alias)} is itself a read-model item name"
+              ),
+          problem != nil,
+          do: problem
+
+    case problems do
+      [] -> :ok
+      problems -> {:error, Enum.join(problems, "; ")}
     end
   end
 
