@@ -450,6 +450,42 @@ defmodule Tightbeam.HarklightFollowupDiagnosticsTest do
     end)
   end
 
+  test "bounce worker rescue logs the safe class and preserves acknowledgment retry" do
+    db = start_supervised!({DB, path: ":memory:", name: nil})
+    marker = "private-bounce-worker-row"
+
+    proxy =
+      start_proxy(db, [
+        {"SELECT advisoryId,itemId,ackOpId,ackJournalId", {:ok, [marker]}}
+      ])
+
+    log =
+      capture_log(fn ->
+        assert {:ok, state} =
+                 HarklightBounces.init(
+                   db: proxy,
+                   ack_delays: [60_000],
+                   runner: fn _ -> flunk("unexpected Agent call") end
+                 )
+
+        assert_received :ack_tick
+        assert_received :read_tick
+
+        assert {:noreply, %{ack: %{ref: ref}} = started} =
+                 HarklightBounces.handle_info(:ack_tick, state)
+
+        assert_receive {^ref, {:ack, {:ok, true}}} = reply, 5_000
+
+        assert {:noreply, %{ack: nil, ack_attempts: 1, ack_timer: timer}} =
+                 HarklightBounces.handle_info(reply, started)
+
+        assert is_integer(Process.cancel_timer(timer))
+      end)
+
+    assert log =~ "Harklight bounce worker failed (acknowledgment, FunctionClauseError)"
+    refute log =~ marker
+  end
+
   test "bounce journal persistence failure keeps the acknowledgment pending" do
     db = start_supervised!({DB, path: ":memory:", name: nil})
     marker = "private-bounce-journal"

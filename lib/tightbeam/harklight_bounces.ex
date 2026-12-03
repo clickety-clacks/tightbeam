@@ -795,7 +795,11 @@ defmodule Tightbeam.HarklightBounces do
         task =
           Task.async(fn ->
             {:read,
-             guarded(fn -> read_pass(db, opts) end, {:error, "harklight_bounce_read_crashed"})}
+             guarded(
+               "read",
+               fn -> read_pass(db, opts) end,
+               {:error, "harklight_bounce_read_crashed"}
+             )}
           end)
 
         {:noreply, %{state | read: task}}
@@ -874,17 +878,25 @@ defmodule Tightbeam.HarklightBounces do
   defp start_ack(%{ack: nil} = state) do
     if state.ack_timer, do: Process.cancel_timer(state.ack_timer)
     %{db: db, opts: opts} = state
-    task = Task.async(fn -> {:ack, guarded(fn -> ack_owed(db, opts) end, {:ok, true})} end)
+
+    task =
+      Task.async(fn ->
+        {:ack, guarded("acknowledgment", fn -> ack_owed(db, opts) end, {:ok, true})}
+      end)
+
     %{state | ack: task, ack_timer: nil}
   end
 
   defp start_ack(state), do: %{state | ack_again: true}
 
-  defp guarded(fun, default) do
+  defp guarded(operation, fun, default) do
     fun.()
   rescue
     error ->
-      Logger.warning("Harklight bounce worker failed: #{Exception.message(error)}")
+      Logger.warning(
+        "Harklight bounce worker failed (#{operation}, #{HarklightFailures.local_class(error)})"
+      )
+
       default
   catch
     kind, reason ->
