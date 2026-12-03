@@ -1717,9 +1717,10 @@ COMMANDS:
       and reports the version each replaced copy was written for. Start a
       fresh agent session afterwards.
 
-DISCOVERY: the CLI walks up from cwd for .tightbeam-session first, then uses
-  TIGHTBEAM_URL + TIGHTBEAM_TOKEN, then
+DISCOVERY: explicit TIGHTBEAM_URL + TIGHTBEAM_TOKEN wins, then the CLI walks
+  up from cwd for .tightbeam-session, then uses
   <TIGHTBEAM_BASE_DIR|TIGHTBEAM_HOME|~/.tightbeam>/gateway.json.
+  TIGHTBEAM_SESSION_DISCOVERY_ROOT bounds the session walk to that directory.
 
 DURATIONS (for --after and --fallback-after): <n>ms | <n>s | <n>m | <n>h
   (e.g. 30s, 5m, 2h).

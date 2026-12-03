@@ -39,6 +39,11 @@ if System.get_env("TIGHTBEAM_AUTHORITATIVE_GATE") == "1" do
     System.halt(1)
   end
 
+  # Tests select synthetic endpoints or create session fixtures inside the bounded
+  # temporary tree. Clear the wrapper's default pair so those fixtures can resolve.
+  System.delete_env("TIGHTBEAM_URL")
+  System.delete_env("TIGHTBEAM_TOKEN")
+
   # One top-level synthetic diagnostic VM; never inherit this capture in children.
   diagnostic_dir = System.get_env("DD36_DARWIN_DIAGNOSTIC_DIR")
   System.delete_env("DD36_DARWIN_DIAGNOSTIC_DIR")
