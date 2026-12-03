@@ -1687,15 +1687,15 @@ defmodule Tightbeam.DB do
 
   @doc false
   def run_query(conn, sql, params) do
-    DBObservation.sqlite(fn -> run_query_measured(conn, sql, params) end)
+    DBObservation.sqlite(sql, fn -> run_query_measured(conn, sql, params) end)
   end
 
   @doc false
-  def execute_sql(conn, sql), do: DBObservation.sqlite(fn -> Sqlite3.execute(conn, sql) end)
+  def execute_sql(conn, sql), do: DBObservation.sqlite(sql, fn -> Sqlite3.execute(conn, sql) end)
 
   @doc false
   def execute_sql!(conn, sql),
-    do: DBObservation.sqlite(fn -> :ok = Sqlite3.execute(conn, sql) end)
+    do: DBObservation.sqlite(sql, fn -> :ok = Sqlite3.execute(conn, sql) end)
 
   defp run_query_measured(conn, sql, params) do
     {stmt, cached?} = prepare_statement(conn, sql)
