@@ -626,9 +626,10 @@ defmodule Tightbeam.ModelCatalog do
 
             {:noreply, put_in(state, [:entries, key], cache)}
 
-          :error ->
+          {:error, kind, cause} ->
             Logger.error(
-              "model catalog #{harness} on #{host} terminal credential persistence failure"
+              "model catalog #{harness} on #{host} terminal credential persistence failure: " <>
+                ErrorDiagnostic.log_summary(kind, cause)
             )
 
             cache =
@@ -1120,9 +1121,9 @@ defmodule Tightbeam.ModelCatalog do
     try do
       {:ok, state.terminal_open.(state.db, input)}
     rescue
-      _error -> :error
+      error -> {:error, :error, error}
     catch
-      _kind, _reason -> :error
+      kind, reason -> {:error, kind, reason}
     end
   end
 
@@ -1166,9 +1167,22 @@ defmodule Tightbeam.ModelCatalog do
     try do
       {:ok, GenServer.call(server, request)}
     catch
-      :exit, _ -> :unavailable
+      :exit, {:noproc, {GenServer, :call, _}} ->
+        :unavailable
+
+      :exit, reason ->
+        summary = ErrorDiagnostic.log_summary(:exit, catalog_call_cause(reason))
+        Logger.warning("model catalog request failed: #{summary}")
+        :unavailable
     end
   end
+
+  defp catalog_call_cause({{%{__exception__: true} = error, stack}, {GenServer, :call, _}})
+       when is_list(stack),
+       do: error
+
+  defp catalog_call_cause({reason, {GenServer, :call, _}}), do: reason
+  defp catalog_call_cause(reason), do: reason
 
   defp harness_names, do: Enum.map(Harness.all(), & &1.wire_name())
 end

@@ -624,44 +624,77 @@ defmodule Tightbeam.ModelCatalogTest do
 
   test "a terminal persistence failure fails closed without starting another provider task",
        ctx do
-    attempts = :counters.new(1, [])
     forbidden = "fixture-db-path-and-statement"
+
+    for {terminal_open, summary} <- [
+          {fn _db, _input -> raise forbidden end, "error RuntimeError: exception raised"},
+          {fn _db, _input -> throw({:closed, forbidden}) end, "throw closed: connection closed"}
+        ] do
+      attempts = :counters.new(1, [])
+
+      log =
+        capture_log(fn ->
+          catalog =
+            start_catalog(ctx,
+              sh: fn command ->
+                if codex_catalog_command?(command) do
+                  :counters.add(attempts, 1, 1)
+                  catalog_reply(~s({"detail":"fixture rejected"}), 401)
+                else
+                  ctx.codex_sh.(command)
+                end
+              end,
+              terminal_open: terminal_open
+            )
+
+          await(fn ->
+            ModelCatalog.get(@host, "codex", catalog) ==
+              {[], {:unavailable, :terminal_credential_persistence_failed}}
+          end)
+
+          assert :counters.get(attempts, 1) == 1
+
+          Enum.each(1..1_000, fn _ ->
+            assert ModelCatalog.get(@host, "codex", catalog) ==
+                     {[], {:unavailable, :terminal_credential_persistence_failed}}
+
+            ModelCatalog.credential_present(@host, :openai, catalog)
+          end)
+
+          _state_after_casts = :sys.get_state(catalog, 60_000)
+          assert :counters.get(attempts, 1) == 1
+        end)
+
+      refute log =~ forbidden
+      assert log =~ "terminal credential persistence failure: #{summary}"
+    end
+  end
+
+  test "a catalog call reports an unexpected exit without exposing call data" do
+    private = "private-catalog-call-data"
 
     log =
       capture_log(fn ->
-        catalog =
-          start_catalog(ctx,
-            sh: fn command ->
-              if codex_catalog_command?(command) do
-                :counters.add(attempts, 1, 1)
-                catalog_reply(~s({"detail":"fixture rejected"}), 401)
-              else
-                ctx.codex_sh.(command)
-              end
-            end,
-            terminal_open: fn _db, _input -> raise forbidden end
-          )
+        server =
+          spawn(fn ->
+            receive do
+              {:"$gen_call", _from, {:get, {^private, "codex"}}} -> exit({:shutdown, private})
+            end
+          end)
 
-        await(fn ->
-          ModelCatalog.get(@host, "codex", catalog) ==
-            {[], {:unavailable, :terminal_credential_persistence_failed}}
-        end)
-
-        assert :counters.get(attempts, 1) == 1
-
-        Enum.each(1..1_000, fn _ ->
-          assert ModelCatalog.get(@host, "codex", catalog) ==
-                   {[], {:unavailable, :terminal_credential_persistence_failed}}
-
-          ModelCatalog.credential_present(@host, :openai, catalog)
-        end)
-
-        _state_after_casts = :sys.get_state(catalog, 60_000)
-        assert :counters.get(attempts, 1) == 1
+        assert {[], {:unavailable, :catalog_not_started}} =
+                 ModelCatalog.get(private, "codex", server)
       end)
 
-    refute log =~ forbidden
-    assert log =~ "terminal credential persistence failure"
+    assert log =~ "model catalog request failed: exit shutdown: process shut down"
+    refute log =~ private
+
+    absent_log =
+      capture_log(fn ->
+        assert %{} == ModelCatalog.get(unique_name(:absent_catalog))
+      end)
+
+    refute absent_log =~ "model catalog request failed"
   end
 
   test "one newer credential fact runs recovery and publishes before routing resumes", ctx do
