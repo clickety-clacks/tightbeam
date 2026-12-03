@@ -1216,7 +1216,7 @@ defmodule Tightbeam.Placement do
       destination = host_workdir_path(new_host, session_key)
       sh = Map.get(config, :sh) || (&system_cmd/1)
 
-      if source != destination do
+      if {old_host.ssh, source} != {new_host.ssh, destination} do
         move_workdir(sh, config.base_dir, old_host, source, new_host, destination)
       end
 

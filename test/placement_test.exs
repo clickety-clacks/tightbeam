@@ -841,6 +841,36 @@ defmodule Tightbeam.PlacementTest do
            ]
   end
 
+  test "move_workdir copies equal path strings across different hosts", %{
+    base_dir: base_dir,
+    db: db
+  } do
+    register_hosts(db, %{
+      "source" => %{ssh: nil, base_dir: base_dir, cli_bin: nil},
+      "remote" => %{ssh: "remote", base_dir: base_dir, cli_bin: nil}
+    })
+
+    path = test_workdir(base_dir, "same-path-session")
+    File.mkdir_p!(path)
+    parent = self()
+
+    sh = fn command ->
+      send(parent, {:command, command})
+      {"", 0}
+    end
+
+    assert :ok =
+             Placement.move_workdir(
+               %{base_dir: base_dir, db: db, sh: sh},
+               "same-path-session",
+               "source",
+               "remote"
+             )
+
+    assert [_mkdir, rsync] = collect_commands([])
+    assert List.last(rsync) == "remote:#{path}/"
+  end
+
   test "move_workdir rsyncs remote to local", %{base_dir: base_dir, db: db} do
     new_base = Path.join(base_dir, "new-local")
 

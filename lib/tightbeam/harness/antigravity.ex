@@ -109,7 +109,12 @@ defmodule Tightbeam.Harness.Antigravity do
     with :ok <- configured_native_home(config.home),
          true <- is_binary(config.binary) and Path.type(config.binary) == :absolute,
          {:ok, %{"version" => version}} when is_binary(version) <-
-           Target.run(config.destination, "probe", target_request(config), target.sh) do
+           Target.run(
+             config.destination,
+             "probe",
+             target_request(config),
+             Map.get(target, :sh, &Support.system_cmd_out/1)
+           ) do
       {:ok, %{bin: config.binary, version: version}}
     else
       _ -> launch_refusal(:unverified_antigravity_target)
@@ -122,7 +127,7 @@ defmodule Tightbeam.Harness.Antigravity do
 
     with {:ok, _} <- probe_cli(target),
          :ok <- configured_native_home(home),
-         :ok <- if(Support.local?(target), do: private_native_home(home), else: :ok) do
+         :ok <- if(Support.local?(target), do: inspect_cli_home(home), else: :ok) do
       :ok
     else
       {:error, %{code: _}} = refusal -> refusal
@@ -626,6 +631,33 @@ defmodule Tightbeam.Harness.Antigravity do
   end
 
   def prepare_cli_home(_home), do: {:error, :antigravity_cli_settings_unverified}
+
+  defp inspect_cli_home(home) do
+    settings = Path.join([home, ".gemini", "antigravity-cli", "settings.json"])
+
+    with :ok <- private_native_home(home) do
+      case File.lstat(settings) do
+        {:error, :enoent} -> :ok
+        {:ok, _} -> check_cli_settings(settings)
+        _ -> :error
+      end
+    end
+  end
+
+  @doc false
+  def discard_moved_identity_hook(target, source, cwd) do
+    request = %{
+      home: Application.get_env(:tightbeam, :antigravity_native_home),
+      source: source,
+      cwd: cwd,
+      hook: @identity_hook
+    }
+
+    case Target.stream(target.host_config.ssh, "discard_moved_hook", request) do
+      {:ok, _} -> :ok
+      _ -> {:error, "Antigravity could not rebind the moved workspace identity."}
+    end
+  end
 
   defp private_native_home(home) do
     gemini = Path.join(home, ".gemini")

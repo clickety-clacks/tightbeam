@@ -11808,7 +11808,7 @@ defmodule Tightbeam.GatewayTest do
     for routes? <- [false, true] do
       Application.put_env(:tightbeam, :registry_routes, routes?)
 
-      assert %{code: _code} =
+      assert %{code: "antigravity_interactive_disabled"} =
                tune.(%{
                  origin: "user:flynn",
                  session_key: "k1",

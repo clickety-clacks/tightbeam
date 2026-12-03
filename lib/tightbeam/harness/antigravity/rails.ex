@@ -123,7 +123,7 @@ defmodule Tightbeam.Harness.Antigravity.Rails do
       environment: %{"PATH" => "#{cli_bin}:/usr/bin:/bin:/usr/sbin:/sbin", "HOME" => home}
     }
 
-    match?({:ok, %{"allowed" => true}}, Target.run(destination, "rail", request))
+    match?({:ok, %{"allowed" => true}}, Target.stream(destination, "rail", request))
   end
 
   defp run_gate(command, request, cwd, home, cli_bin, nil) do

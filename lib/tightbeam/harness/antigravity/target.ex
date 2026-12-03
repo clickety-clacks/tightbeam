@@ -21,6 +21,47 @@ defmodule Tightbeam.Harness.Antigravity.Target do
     end
   end
 
+  def stream(destination, action, request) do
+    directory = Path.join(System.tmp_dir!(), "tb-antigravity-#{Tightbeam.Id.uuid4()}")
+
+    with :ok <- File.mkdir(directory) do
+      try do
+        path = Path.join(directory, "request")
+
+        with :ok <- File.chmod(directory, 0o700),
+             :ok <- File.write(path, JSON.encode!(request), [:exclusive]) do
+          argv = stream_command(destination, action)
+
+          run = fn command ->
+            System.cmd("/bin/sh", [
+              "-c",
+              ~s(input=$1; shift; exec "$@" < "$input"),
+              "sh",
+              path | command
+            ])
+          end
+
+          with {:ok, {output, 0}} <- Support.bounded_run(run, argv, 8_000),
+               {:ok, result} when is_map(result) <- JSON.decode(output) do
+            {:ok, result}
+          else
+            _ -> {:error, :unverified_antigravity_target}
+          end
+        end
+      after
+        File.rm(Path.join(directory, "request"))
+        File.rmdir(directory)
+      end
+    end
+  end
+
+  defp stream_command(nil, action), do: ["/usr/bin/python3", "-I", "-c", @script, action]
+
+  defp stream_command(destination, action) do
+    ["ssh" | Support.ssh_opts()] ++
+      [destination, "exec" | Enum.map(stream_command(nil, action), &Support.shell_quote/1)]
+  end
+
   def identity(destination, home, action, cwd, digest, guidance \\ nil) do
     request = %{
       home: home,
@@ -30,7 +71,7 @@ defmodule Tightbeam.Harness.Antigravity.Target do
       hook: Antigravity.identity_hook_source()
     }
 
-    case run(destination, action, request) do
+    case stream(destination, action, request) do
       {:ok, _} -> :ok
       {:error, _} -> {:error, :antigravity_identity_hook_unverified}
     end

@@ -62,13 +62,17 @@ def runtime(request):
     return pin, config
 
 
+def same_settings(current, expected):
+    return json.dumps(current, sort_keys=True) == json.dumps(expected, sort_keys=True)
+
+
 def verified_settings(config, expected):
     path = config / "settings.json"
     try:
         with path.open("x", encoding="utf-8") as stream:
             json.dump(expected, stream)
     except FileExistsError:
-        if json.loads(regular_bytes(path)) != expected:
+        if not same_settings(json.loads(regular_bytes(path)), expected):
             raise ValueError("unexpected profile settings")
 
 
@@ -130,9 +134,45 @@ def identity(request, project):
         raise ValueError("identity wiring unavailable")
 
 
+def discard_moved_hook(request):
+    profile(request["home"])
+    source = Path(request["source"])
+    destination = Path(request["cwd"])
+    if not source.is_absolute() or not destination.is_absolute():
+        raise ValueError("invalid workspace")
+    agents = destination / ".agents"
+    if agents.is_symlink():
+        raise ValueError("invalid identity directory")
+    hooks_path = agents / "hooks.json"
+    try:
+        hooks = json.loads(regular_bytes(hooks_path))
+    except FileNotFoundError:
+        return
+    if not isinstance(hooks, dict):
+        raise ValueError("invalid hooks")
+    group = "tightbeam-identity"
+    if group not in hooks:
+        return
+
+    source_identity = Path(request["home"]) / "tightbeam-identity" / digest(os.fsencode(source))
+    wrapper = source_identity / "pre-invocation.py"
+    carrier = source_identity / "identity.txt"
+    wiring = {"__file__": str(wrapper), "__name__": "tightbeam_hook"}
+    exec(compile(request["hook"], str(wrapper), "exec"), wiring)
+    owned = hooks[group]
+    match = re.search(r"[a-f0-9]{64}$", owned["PreInvocation"][0]["command"])
+    if not match or owned != wiring["definition"](
+            "/usr/bin/python3", str(source), str(carrier), match[0]):
+        raise ValueError("foreign identity hook")
+    del hooks[group]
+    replace(hooks_path, json.dumps(hooks).encode())
+
+
 def main(action, request):
     if action in ("project", "check"):
         identity(request, action == "project")
+    elif action == "discard_moved_hook":
+        discard_moved_hook(request)
     elif action == "rail":
         profile(request["home"])
         result = subprocess.run(
@@ -165,7 +205,7 @@ def main(action, request):
             raise ValueError("unsupported operation")
         try:
             current = json.loads(regular_bytes(config / "settings.json"))
-            if current != request["settings"]:
+            if not same_settings(current, request["settings"]):
                 raise ValueError("unexpected profile settings")
         except FileNotFoundError:
             pass
@@ -176,6 +216,7 @@ def main(action, request):
 if __name__ == "__main__":
     try:
         os.umask(0o077)
-        print(json.dumps(main(sys.argv[1], json.loads(sys.argv[2]))))
+        request = json.loads(sys.argv[2]) if len(sys.argv) == 3 else json.load(sys.stdin)
+        print(json.dumps(main(sys.argv[1], request)))
     except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, subprocess.TimeoutExpired):
         sys.exit(1)

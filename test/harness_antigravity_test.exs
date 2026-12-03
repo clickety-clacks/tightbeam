@@ -59,6 +59,45 @@ defmodule Tightbeam.Harness.AntigravityTest do
   end
 
   @tag :tmp_dir
+  test "streamed identity supports large guidance and rebinds a copied managed hook", %{
+    tmp_dir: root
+  } do
+    alias Tightbeam.Harness.Antigravity.Target
+
+    home = Path.join(root, "native")
+    source = Path.join(root, "source")
+    destination = Path.join(root, "destination")
+    config = Path.join([home, ".gemini", "antigravity-cli"])
+    File.mkdir_p!(config)
+
+    for directory <- [home, Path.dirname(config), config], do: File.chmod!(directory, 0o700)
+    File.mkdir_p!(Path.join(source, ".agents"))
+
+    hook_path = Path.join([source, ".agents", "hooks.json"])
+    unrelated = %{"unrelated" => %{"PreInvocation" => []}}
+    File.write!(hook_path, JSON.encode!(unrelated))
+    guidance = String.duplicate("fixture guidance ", 12_000)
+
+    request = %{
+      home: home,
+      cwd: source,
+      guidance: guidance,
+      digest: Antigravity.identity_digest(guidance),
+      hook: Antigravity.identity_hook_source()
+    }
+
+    assert {:ok, %{}} = Target.stream(nil, "project", request)
+    assert {:ok, %{}} = Target.stream(nil, "check", Map.delete(request, :guidance))
+    File.cp_r!(source, destination)
+
+    move = %{home: home, source: source, cwd: destination, hook: request.hook}
+    assert {:ok, %{}} = Target.stream(nil, "discard_moved_hook", move)
+    assert JSON.decode!(File.read!(Path.join([destination, ".agents", "hooks.json"]))) == unrelated
+    assert {:ok, %{}} = Target.stream(nil, "project", %{request | cwd: destination})
+    assert {:ok, %{}} = Target.stream(nil, "check", %{request | cwd: destination})
+  end
+
+  @tag :tmp_dir
   test "cold Antigravity placement bypasses generic credential-owner metadata", %{tmp_dir: root} do
     db = start_supervised!({DB, path: ":memory:", name: nil})
     assert :ok = Tightbeam.Placement.ensure_schema(db)
