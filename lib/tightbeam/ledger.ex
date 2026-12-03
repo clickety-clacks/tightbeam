@@ -1518,25 +1518,31 @@ defmodule Tightbeam.Ledger do
   """
   @spec recover_running(db()) :: [integer()]
   def recover_running(db \\ Tightbeam.DB) do
-    recover_running_where(db, "1=1", [])
+    recover_running_where(db, "1=1", [], false)
   end
 
   @doc "Recover abandoned running turns for one replacement lane."
   @spec recover_running_for_session(db(), String.t(), String.t()) :: [integer()]
   def recover_running_for_session(db \\ Tightbeam.DB, session_key, replacement_owner) do
+    recover_running_for_session(db, session_key, replacement_owner, [])
+  end
+
+  @doc false
+  def recover_running_for_session(db, session_key, replacement_owner, opts) do
     recover_running_where(
       db,
       "sessionKey = ?1 AND (owner IS NULL OR owner <> ?2)",
-      [session_key, replacement_owner]
+      [session_key, replacement_owner],
+      Keyword.get(opts, :retry_interrupted, false)
     )
   end
 
-  defp recover_running_where(db, predicate, predicate_params) do
+  defp recover_running_where(db, predicate, predicate_params, retry_interrupted_notices?) do
     {:ok, rows} = DB.query(db, recover_running_rows_sql(predicate), predicate_params)
 
     Enum.flat_map(rows, fn [seq, _session] ->
       try do
-        recover_running_turn(db, "seq = ?1", [seq])
+        recover_running_turn(db, "seq = ?1", [seq], retry_interrupted_notices?)
       rescue
         error ->
           Logger.warning("turn #{seq} recovery unresolved: #{Exception.message(error)}")
@@ -1545,7 +1551,7 @@ defmodule Tightbeam.Ledger do
     end)
   end
 
-  defp recover_running_turn(db, predicate, predicate_params) do
+  defp recover_running_turn(db, predicate, predicate_params, retry_interrupted_notices?) do
     now = System.system_time(:millisecond)
 
     {:ok, {seqs, publications}} =
@@ -1586,7 +1592,8 @@ defmodule Tightbeam.Ledger do
               transitions: transitions,
               session_keys: rows |> Enum.map(fn [_seq, key] -> key end) |> Enum.uniq(),
               settled_at: now,
-              cause: "boot-recovery"
+              cause: "boot-recovery",
+              retry_interrupted: retry_interrupted_notices?
             )
 
           {seqs, publications}
@@ -1989,7 +1996,8 @@ defmodule Tightbeam.Ledger do
           at = Keyword.get_lazy(opts, :settled_at, fn -> System.system_time(:millisecond) end)
 
           Tightbeam.HarnessRecoveryNotice.settle_turn_in_txn(txn, seq, terminal, at,
-            prompt_received: opts[:work_outcome] == :did_not_perform
+            prompt_received: opts[:work_outcome] == :did_not_perform,
+            retry_interrupted: Keyword.get(opts, :retry_interrupted, false)
           )
         end)
 
