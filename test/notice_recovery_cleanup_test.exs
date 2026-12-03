@@ -64,8 +64,11 @@ defmodule Tightbeam.NoticeRecoveryCleanupTest do
       """)
 
     {[], log} = with_log(fn -> NoticeBatcher.recover(db, 1) end)
-    assert log =~ "notice source preparation cleanup failed: MatchError:"
-    assert log =~ "preparation failed: Tightbeam.DB.Error: no such function"
+
+    assert log =~
+             "notice source preparation cleanup failed: MatchError: no such savepoint. " <>
+               "Source preparation failed: Tightbeam.DB.Error: no such function"
+
     assert log =~ "notice session drain refused"
     refute log =~ @private_input
     assert %{state: "pending"} = Wakes.get(db, wake.wake_id)
@@ -120,8 +123,11 @@ defmodule Tightbeam.NoticeRecoveryCleanupTest do
       with_log(fn -> Wakes.reconcile_delivered_sources(db, "recipient", wake.wake_id) end)
 
     assert message =~ "no such savepoint"
-    assert log =~ "notice source action cleanup failed: MatchError:"
-    assert log =~ "action failed: Tightbeam.DB.Error: no such function"
+
+    assert log =~
+             "notice source action cleanup failed: MatchError: no such savepoint. " <>
+               "Source action failed: Tightbeam.DB.Error: no such function"
+
     refute log =~ @private_input
 
     assert {:ok, [["pending"]]} =
