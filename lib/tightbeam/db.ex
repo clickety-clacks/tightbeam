@@ -631,6 +631,9 @@ defmodule Tightbeam.DB do
   transaction-followup adapter. The commit then stores the kind's facts as data rather
   than a callback, so any later build that knows the kind can replay it, and the caller
   receives the prepared result.
+
+  A caller converting a closure passes the closure with `data_kind: <kind name>`. The
+  transaction-followup adapter decides which of the two the commit stores.
   """
   def transaction_then(server \\ __MODULE__, prepare, after_commit)
 
@@ -642,6 +645,7 @@ defmodule Tightbeam.DB do
   @doc false
   def transaction_then(server, prepare, after_commit, opts)
       when is_function(prepare, 1) and (is_function(after_commit) or is_atom(after_commit)) do
+    {after_commit, opts} = owner_adapter!(:transaction_followups).follow_up(after_commit, opts)
     startup? = match?(%Migration{}, server) or Process.get(@startup_wait_key)
     deadline = if startup?, do: nil, else: System.monotonic_time(:millisecond) + call_timeout()
 
