@@ -11958,7 +11958,7 @@ defmodule Tightbeam.GatewayTest do
     onboard = Gateway.handlers(config)["onboard"]
 
     call = %{
-      origin: "user:flynn",
+      origin: "user:carla",
       params: %{provider: "antigravity", machine: "worker", phase: "begin", kind: "subscription"}
     }
 
