@@ -35,6 +35,22 @@ defmodule Tightbeam.Schema.UpgradeRegistry do
         {:starts, "The previous release marks a pending new-format row failed after five reads."}
     },
     %{
+      id: :pending_recognition_failures,
+      domain: :pending_recognition,
+      # A companion table beside the recognition rows. It leaves the previous
+      # release able to start, so it extends the recognition domain rather
+      # than the global stamp.
+      domain_reason:
+        "The failure record is a companion table of the recognition rows and is created whenever they exist.",
+      predecessor: "pending-recognition-data-format/v1",
+      target: "pending-recognition-failures/v1",
+      phase: :recognition_data_format,
+      transformation: :apply_failure_record_upgrade,
+      previous_release:
+        {:starts,
+         "The previous release ignores the table. Its deletes of recognition rows cascade to their failure records; rows it fails keep the last record this build wrote."}
+    },
+    %{
       id: :command_execution_storage_v1,
       domain: :command_execution_storage,
       domain_reason:
