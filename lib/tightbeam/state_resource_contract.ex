@@ -32,6 +32,9 @@ defmodule Tightbeam.StateResourceContract do
       `Tightbeam.StateResources` function of one argument) and `primaryRefs`,
       and may name the `primaryRef` its notices are keyed by when that is not
       the first of them.
+    * `admin`: the resource's change-stream classes are admin resources, whose
+      visibility a non-admin gets from the resource's own predicate in
+      `Tightbeam.StateVisibility`.
     * `rebuild`: for a resource whose rows can be rebuilt, the `query`
       (`Tightbeam.StateResources`), `visibility` (`Tightbeam.StateVisibility`)
       and `versionSource` (where the durable version comes from). A class
@@ -48,7 +51,7 @@ defmodule Tightbeam.StateResourceContract do
       only: [only_fields: 3, required_fields: 3, strings: 2, optional: 5, short_name?: 1]
 
     @version 1
-    @resource_fields ~w(itemName aliases serializer primaryRefs primaryRef rebuild classes d1Read)
+    @resource_fields ~w(itemName aliases admin serializer primaryRefs primaryRef rebuild classes d1Read)
     @d1_fields ~w(key route filters order)
     @class_fields ~w(op verbs direct snapshotOnly rebuild)
     @rebuild_fields ~w(query visibility versionSource)
@@ -94,18 +97,31 @@ defmodule Tightbeam.StateResourceContract do
            :ok <- resource_name(spec["itemName"], "#{name}.itemName"),
            {:ok, aliases} <- aliases(Map.get(spec, "aliases", []), "#{name}.aliases"),
            {:ok, d1} <- d1_read(Map.get(spec, "d1Read"), "#{name}.d1Read"),
-           {:ok, change} <- change(spec, name) do
+           {:ok, change} <- change(spec, name),
+           {:ok, admin} <- admin(Map.fetch(spec, "admin"), change, name) do
         {:ok,
          Map.merge(change, %{
            name: name,
            item_name: spec["itemName"],
            aliases: aliases,
+           admin: admin,
            d1_read: d1
          })}
       end
     end
 
     defp resource(name, _spec), do: {:error, "#{name}: expected an object"}
+
+    # Only true is written, and only on a resource published on the change stream.
+    defp admin(:error, _change, _name), do: {:ok, false}
+
+    defp admin({:ok, true}, %{classes: classes}, name) when classes == %{},
+      do: {:error, "#{name}.admin: only a resource with classes has admin visibility"}
+
+    defp admin({:ok, true}, _change, _name), do: {:ok, true}
+
+    defp admin({:ok, _value}, _change, name),
+      do: {:error, "#{name}.admin: expected true, or omit it"}
 
     defp aliases(values, path) do
       with {:ok, aliases} <- strings(values, path),
@@ -484,6 +500,23 @@ defmodule Tightbeam.StateResourceContract do
       [] -> :ok
       unknown -> {:error, "#{Enum.join(unknown, "; ")} is not a declared change-stream class"}
     end
+  end
+
+  @doc "The change-stream classes of the `admin` resources, sorted."
+  @spec admin_classes(map()) :: [String.t()]
+  def admin_classes(resources \\ @resources) do
+    classes =
+      for %{admin: true, classes: classes} <- Map.values(resources),
+          class <- Map.keys(classes),
+          do: class
+
+    Enum.sort(classes)
+  end
+
+  @doc "The change-stream classes of one declared resource, sorted."
+  @spec resource_classes(String.t(), map()) :: [String.t()]
+  def resource_classes(resource, resources \\ @resources) do
+    resources |> Map.fetch!(resource) |> Map.fetch!(:classes) |> Map.keys() |> Enum.sort()
   end
 
   @doc "The read model's alias table: each alias to the item name it spells."

@@ -4,13 +4,11 @@ defmodule Tightbeam.StateVisibility do
   alias Tightbeam.{DB, Org}
   alias Tightbeam.DB.Txn
 
-  @admin_classes ~w(config.updated host_env.updated host.registered user.added user.promoted user.demoted identity.updated kungfu.updated)
+  # The admin resources' classes and the decision request classes are derived
+  # from the state resource declaration (priv/state_resources.json).
+  @admin_classes Tightbeam.StateResourceContract.admin_classes()
   @topline_invalidation_classes ~w(topline.created topline_work_membership.linked topline_work_membership.unlinked)
-  @decision_request_classes ~w(
-    decision_request.opened decision_request.updated decision_request.answered
-    decision_request.returned decision_request.ruled decision_request.consumed
-    decision_request.withdrawn decision_request.superseded
-  )
+  @decision_request_classes Tightbeam.StateResourceContract.resource_classes("decision requests")
 
   @spec visible?(DB.server(), map(), map()) :: boolean()
   @spec visible?(DB.server(), map(), String.t(), boolean()) :: boolean()
