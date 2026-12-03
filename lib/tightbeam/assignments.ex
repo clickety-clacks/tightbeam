@@ -2153,7 +2153,9 @@ defmodule Tightbeam.Assignments do
 
             result
           end,
-          fn txn, _result -> DB.take_row_commits(txn) end
+          fn txn, _result -> DB.take_row_commits(txn) end,
+          # Only the commit's recorded transitions, which the data kind runs.
+          data_kind: "row-commit-effects"
         )
 
       if not Map.has_key?(result, :code) and match?({:ok, _}, from) do
@@ -5888,11 +5890,16 @@ defmodule Tightbeam.Assignments do
     end
   end
 
-  defp transaction_with_row_commits(db, fun, transitions) do
-    case DB.transaction_then(db, fun, fn txn, result ->
-           Tightbeam.Wakes.row_commit_in_txn(txn, transitions.(txn, result))
-           result
-         end) do
+  defp transaction_with_row_commits(db, fun, transitions, opts \\ []) do
+    case DB.transaction_then(
+           db,
+           fun,
+           fn txn, result ->
+             Tightbeam.Wakes.row_commit_in_txn(txn, transitions.(txn, result))
+             result
+           end,
+           opts
+         ) do
       {:ok, result} -> result
       {:error, error} -> raise error
     end
