@@ -1,6 +1,8 @@
 defmodule Tightbeam.HarklightSend do
   @moduledoc false
 
+  require Logger
+
   alias Tightbeam.{
     DB,
     HarklightAgent,
@@ -392,9 +394,15 @@ defmodule Tightbeam.HarklightSend do
            """,
            [String.downcase(op_id)]
          ) do
-      {:ok, []} -> :ok
-      {:ok, [[1]]} -> {:error, "harklight_native_action"}
-      {:error, _} -> {:error, "harklight_operation_lookup_unavailable"}
+      {:ok, []} ->
+        :ok
+
+      {:ok, [[1]]} ->
+        {:error, "harklight_native_action"}
+
+      {:error, reason} ->
+        log_lookup_failure("native action settlement lookup", diagnostic_class(reason))
+        {:error, "harklight_operation_lookup_unavailable"}
     end
   end
 
@@ -579,9 +587,15 @@ defmodule Tightbeam.HarklightSend do
 
   defp allow_send_recovery(db, op_id, :automatic) do
     case HarklightFailures.operation_pause(db, op_id) do
-      {:ok, nil} -> :ok
-      {:ok, diagnostic} -> {:held, diagnostic}
-      {:error, _reason} -> {:error, "harklight_recovery_state_unavailable"}
+      {:ok, nil} ->
+        :ok
+
+      {:ok, diagnostic} ->
+        {:held, diagnostic}
+
+      {:error, reason} ->
+        log_lookup_failure("recovery pause lookup", diagnostic_class(reason))
+        {:error, "harklight_recovery_state_unavailable"}
     end
   end
 
@@ -994,6 +1008,7 @@ defmodule Tightbeam.HarklightSend do
             {:error, {:refused, token}}
 
           _ ->
+            log_lookup_failure("message lookup refusal decoding", "exit status #{status}")
             {:error, "harklight_message_lookup_failed"}
         end
 
@@ -1002,7 +1017,9 @@ defmodule Tightbeam.HarklightSend do
           {:error, "harklight_message_lookup_failed"}
     end
   rescue
-    _ -> {:error, "harklight_message_lookup_failed"}
+    error ->
+      log_lookup_failure("message lookup runner", diagnostic_class(error))
+      {:error, "harklight_message_lookup_failed"}
   end
 
   @doc false
@@ -1012,11 +1029,32 @@ defmodule Tightbeam.HarklightSend do
          true <- is_binary(id) and id != "" do
       {:ok, id}
     else
-      _ -> {:error, "harklight_journal_unavailable"}
+      {_output, status} when is_integer(status) ->
+        log_lookup_failure("journal ID command", "exit status #{status}")
+        {:error, "harklight_journal_unavailable"}
+
+      {:error, reason} ->
+        log_lookup_failure("journal ID decoding", diagnostic_class(reason))
+        {:error, "harklight_journal_unavailable"}
+
+      _ ->
+        log_lookup_failure("journal ID validation", "unexpected journal response")
+        {:error, "harklight_journal_unavailable"}
     end
   rescue
-    _ -> {:error, "harklight_journal_unavailable"}
+    error ->
+      log_lookup_failure("journal ID runner", diagnostic_class(error))
+      {:error, "harklight_journal_unavailable"}
   end
+
+  defp log_lookup_failure(step, class) do
+    Logger.warning("Harklight #{step} failed (#{class}).")
+  end
+
+  defp diagnostic_class(%module{}), do: inspect(module)
+  defp diagnostic_class(reason) when is_atom(reason), do: "atom error"
+  defp diagnostic_class(reason) when is_tuple(reason), do: "tuple error"
+  defp diagnostic_class(_reason), do: "unclassified error"
 
   defp retry_change(runner, %{
          journal_id: id,
@@ -1234,11 +1272,13 @@ defmodule Tightbeam.HarklightSend do
 
       not (session == "new" or (is_binary(session) and Regex.match?(@uuid4, session))) ->
         {:error, "invalid_harklight_send"}
+
       not (is_binary(sender) and sender != "" and is_binary(title) and title != "") ->
         {:error, "invalid_harklight_send"}
 
       not (is_nil(body) or is_binary(body)) or not (is_nil(vendor) or is_binary(vendor)) ->
         {:error, "invalid_harklight_send"}
+
       not (is_list(choices) and Enum.all?(choices, &(is_binary(&1) and &1 != ""))) ->
         {:error, "invalid_harklight_send"}
 
@@ -1439,7 +1479,11 @@ defmodule Tightbeam.HarklightSend do
       }
 
       request =
-        put_unless_nil(request, "progress_chat_requested", if(input.progress_chat_requested, do: true))
+        put_unless_nil(
+          request,
+          "progress_chat_requested",
+          if(input.progress_chat_requested, do: true)
+        )
 
       {:ok, request, files}
     else
