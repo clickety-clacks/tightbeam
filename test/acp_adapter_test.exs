@@ -263,6 +263,11 @@ defmodule Tightbeam.Acp.AdapterTest do
 
     assert {:ok, ["claude-opus-5-5", "claude-fable-5[1m]"]} =
              Adapter.advertised_model_ids(adapter, "sess-1")
+
+    assert {:ok, canonical_models} = Adapter.switchable_models(adapter, "sess-1")
+
+    assert Enum.map(canonical_models, &Model.to_ref/1) ==
+             ["claude-opus-5-5", "claude-fable-5[1m]"]
   end
 
   test "an explicit empty model notification wins over session initialization" do

@@ -10906,6 +10906,46 @@ defmodule Tightbeam.GatewayTest do
     assert_receive {:switchable_models_read, "switchable-session"}
   end
 
+  test "retained disabled and opaque harness sessions skip switchable model adapter reads", ctx do
+    previous = Application.get_env(:tightbeam, :enabled_dormant_harnesses)
+    Application.put_env(:tightbeam, :enabled_dormant_harnesses, [])
+
+    on_exit(fn ->
+      if is_nil(previous) do
+        Application.delete_env(:tightbeam, :enabled_dormant_harnesses)
+      else
+        Application.put_env(:tightbeam, :enabled_dormant_harnesses, previous)
+      end
+    end)
+
+    start_supervised!(
+      {CoordinatorStub, {fn _key -> {:error, :unexpected_adapter_lookup} end, self()}}
+    )
+
+    for {harness, index} <- Enum.with_index(["cursor", "opaque-retained-harness"]) do
+      assert {:ok, []} =
+               DB.query(
+                 ctx.db,
+                 "UPDATE sessions SET harness = ?1, provider = ?2 WHERE sessionKey = 'k1'",
+                 [harness, harness]
+               )
+
+      Org.append_pointer(ctx.db, "k1", "retained-#{index}", "created")
+
+      assert Gateway.switchable_model_status("k1", ctx.db, %{}) == %{
+               status: "unavailable",
+               ids: []
+             }
+
+      assert %{switchableModels: %{status: "unavailable", ids: []}, modelCatalog: catalog} =
+               Gateway.session_status("k1", ctx.db)
+
+      refute catalog.available
+      refute_receive {:ready_adapter_key, _key}
+      refute_receive {:adapter_key, _key}
+    end
+  end
+
   test "discovery skips a cold Codex adapter without entering its startup gate", ctx do
     Org.set_harness(ctx.db, "k1", "codex", "openai", Model.new("gpt-5.6-sol"))
 

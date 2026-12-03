@@ -3672,15 +3672,21 @@ defmodule Tightbeam.Gateway do
         nil
 
       session ->
-        case discovery_session(db, session, config) do
-          {:ok, adapter, sid} ->
-            switchable_model_projection(adapter, sid)
-
-          {:error, :session_not_initialized} ->
-            %{status: "not_initialized", ids: []}
-
-          {:error, _reason} ->
+        case Harness.enabled_module(session.harness) do
+          nil ->
             %{status: "unavailable", ids: []}
+
+          _module ->
+            case discovery_session(db, session, config) do
+              {:ok, adapter, sid} ->
+                switchable_model_projection(adapter, sid)
+
+              {:error, :session_not_initialized} ->
+                %{status: "not_initialized", ids: []}
+
+              {:error, _reason} ->
+                %{status: "unavailable", ids: []}
+            end
         end
     end
   end
@@ -3929,33 +3935,37 @@ defmodule Tightbeam.Gateway do
   end
 
   defp live_switchable_models(db, session) do
-    case Org.current_pointer(db, session.session_key) do
-      %{harness_session_id: sid} ->
-        case resident_adapter(session) do
-          {:ok, adapter, _generation} ->
-            case Adapter.switchable_models(adapter, sid) do
-              {:ok, []} ->
-                %{status: "empty", ids: []}
+    if is_nil(Harness.enabled_module(session.harness)) do
+      %{status: "unavailable", ids: []}
+    else
+      case Org.current_pointer(db, session.session_key) do
+        %{harness_session_id: sid} ->
+          case resident_adapter(session) do
+            {:ok, adapter, _generation} ->
+              case Adapter.switchable_models(adapter, sid) do
+                {:ok, []} ->
+                  %{status: "empty", ids: []}
 
-              {:ok, models} ->
-                %{status: "available", ids: Enum.map(models, &Model.to_ref/1)}
+                {:ok, models} ->
+                  %{status: "available", ids: Enum.map(models, &Model.to_ref/1)}
 
-              {:error, :session_not_initialized} ->
-                %{status: "not_initialized", ids: []}
+                {:error, :session_not_initialized} ->
+                  %{status: "not_initialized", ids: []}
 
-              {:error, :model_capability_unavailable} ->
-                %{status: "unsupported", ids: []}
+                {:error, :model_capability_unavailable} ->
+                  %{status: "unsupported", ids: []}
 
-              {:error, _reason} ->
-                %{status: "unavailable", ids: []}
-            end
+                {:error, _reason} ->
+                  %{status: "unavailable", ids: []}
+              end
 
-          {:error, _reason} ->
-            %{status: "unavailable", ids: []}
-        end
+            {:error, _reason} ->
+              %{status: "unavailable", ids: []}
+          end
 
-      _ ->
-        %{status: "not_initialized", ids: []}
+        _ ->
+          %{status: "not_initialized", ids: []}
+      end
     end
   end
 
@@ -4022,13 +4032,21 @@ defmodule Tightbeam.Gateway do
     coordinator = Map.get(config || %{}, :adapter_coordinator, AdapterCoordinator)
     ready = fn key -> AdapterCoordinator.ready_adapter(coordinator, key) end
 
-    if Harness.parse!(session.harness).id() == :pi do
-      with {:ok, _readiness_adapter, _readiness_generation} <-
-             ready.(placement_adapter_key(session)) do
-        ready.(adapter_key(session))
-      end
-    else
-      ready.(adapter_key(session))
+    case Harness.enabled_module(session.harness) do
+      nil ->
+        {:error, :harness_unavailable}
+
+      module ->
+        key = Harness.session_adapter_key(module, session)
+
+        if Harness.session_adapter_scope?(module) do
+          with {:ok, _readiness_adapter, _readiness_generation} <-
+                 ready.({module.id(), "shared", session.host}) do
+            ready.(key)
+          end
+        else
+          ready.(key)
+        end
     end
   catch
     :exit, reason -> {:error, {:coordinator_unavailable, reason}}
@@ -5452,9 +5470,6 @@ defmodule Tightbeam.Gateway do
 
   defp turn_failure_context({failed_stage, reason}, fallback),
     do: {failed_stage, reason, fallback}
-
-  defp placement_adapter_key(session),
-    do: {Harness.parse!(session.harness).id(), "shared", session.host}
 
   @doc false
   def adapter_key(%{harness: harness} = session) do

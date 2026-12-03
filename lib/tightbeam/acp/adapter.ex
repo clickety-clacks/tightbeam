@@ -2942,7 +2942,7 @@ defmodule Tightbeam.Acp.Adapter do
 
     case model_config_option(result) do
       %{"options" => []} -> put_in(state.switchable_models[sid], [])
-      _ when models == [] -> update_in(state.switchable_models, &Map.delete(&1, sid))
+      _ when models == [] -> state
       _ -> put_in(state.switchable_models[sid], models)
     end
   end
