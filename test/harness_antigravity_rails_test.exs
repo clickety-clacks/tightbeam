@@ -20,7 +20,9 @@ defmodule Tightbeam.Harness.Antigravity.RailsTest do
 
       log = capture_log(fn -> refute Rails.allow?(@call, root, root, root) end)
 
-      assert [_, offset] = Regex.run(~r/Antigravity rail matcher is invalid at byte (\d+)/, log)
+      assert [[_, offset]] =
+               Regex.scan(~r/Antigravity rail matcher is invalid at byte (\d+)/, log)
+
       assert offset == Integer.to_string(byte_size(matcher))
       assert log =~ "(#{cause})"
       refute log =~ "private-matcher-fixture"

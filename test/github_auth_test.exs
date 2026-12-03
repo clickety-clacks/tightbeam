@@ -36,9 +36,15 @@ defmodule Tightbeam.GithubAuthTest do
       File.chmod!(gh, 0o700)
 
       assert {output, 0} = probe_in_subprocess(ctx.tmp_dir)
-      assert output =~ inspect({"fixture-account", protocol})
-      warning = "GitHub protocol lookup failed (exit #{status})"
-      if status == 23, do: assert(output =~ warning), else: refute(output =~ warning)
+      result = inspect({"fixture-account", protocol}) <> "\n"
+
+      if status == 23 do
+        assert output =~ result
+        assert output =~ "GitHub protocol lookup failed (exit 23)"
+      else
+        assert output == result
+      end
+
       refute output =~ "private-protocol-stdout"
       refute output =~ "/private-protocol-stderr"
       refute output =~ "ghp_private_fixture"
