@@ -573,6 +573,31 @@ defmodule Tightbeam.LocalOpenAiRuntimeTest do
                PiProvider.fetch_pi_catalog(state)
     end
 
+    test "OpenCode Go logs safe reasons for invalid catalog bodies with the existing refusal" do
+      for {body, reason} <- [
+            {"!private-catalog-data", :invalid_byte},
+            {~s(["private-catalog-data"]), :non_object},
+            {"{}", :empty_catalog}
+          ] do
+        state = %{
+          host_config: %{ssh: nil},
+          find_executable: fn
+            "sh" -> "/bin/sh"
+            "curl" -> "/usr/bin/curl"
+          end,
+          options: %{sh: fn _command -> {body <> "\n200", 0} end}
+        }
+
+        log =
+          ExUnit.CaptureLog.capture_log(fn ->
+            assert PiProvider.OpenCodeGo.fetch_catalog(state) == {:error, :malformed_catalog}
+          end)
+
+        assert log =~ "OpenCode Go model catalog is malformed (#{reason})"
+        refute log =~ "private-catalog-data"
+      end
+    end
+
     test "preserves a named local provider key on a sole catalog failure" do
       base =
         Path.join(System.tmp_dir!(), "tb-pi-local-failure-#{System.unique_integer([:positive])}")
