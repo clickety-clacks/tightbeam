@@ -159,7 +159,8 @@ defmodule Tightbeam.PlacementTest do
   end
 
   test "Antigravity readiness and the durable wrapper use the selected satellite", %{
-    base_dir: base_dir
+    base_dir: base_dir,
+    db: db
   } do
     alias Tightbeam.Harness.{Antigravity, Support}
     alias Tightbeam.HarnessProcess
@@ -204,9 +205,6 @@ defmodule Tightbeam.PlacementTest do
     assert launch[:antigravity_cli].home == "/provisioned/native"
     assert Enum.take(launch[:cmd], length(ssh_prefix)) == ssh_prefix
     assert "'launch'" in launch[:cmd]
-
-    db = start_supervised!({DB, path: ":memory:", name: nil})
-    assert :ok = HarnessProcess.ensure_schema(db)
 
     prepared =
       launch
