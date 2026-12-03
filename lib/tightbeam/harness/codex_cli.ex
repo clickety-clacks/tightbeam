@@ -10,7 +10,6 @@ defmodule Tightbeam.Harness.CodexCli do
   # Stock codex-acp uses CODEX_PATH or its package-local dependency. Choose the
   # native executable in the target's launch environment before starting ACP.
   @selection ~S"""
-  tightbeam_codex_discovery_attempted=
   tightbeam_codex_discovery_version=
   if [ "${CODEX_PATH+x}" != x ]; then
     selected=$(command -v codex 2>/dev/null || :)
@@ -23,7 +22,6 @@ defmodule Tightbeam.Harness.CodexCli do
         if [ ! -x "$tightbeam_codex_adapter" ]; then
           export CODEX_PATH="$selected"
         else
-          tightbeam_codex_discovery_attempted=1
           if tightbeam_codex_discovery_version=$(node -e '
             const {spawnSync} = require("node:child_process");
             const result = spawnSync(process.argv[1], ["--version"],
@@ -120,29 +118,29 @@ defmodule Tightbeam.Harness.CodexCli do
   def probe(adapter, target, env) do
     cwd = Support.shell_quote(target.cwd)
 
-    # The outer timer also pays for shell and Node startup. Reserve part of
-    # the remaining budget for the bundle if discovery already ran.
-    available = max(target.timeout - @probe_overhead_ms, 1)
-    discovery_timeout = min(@version_timeout_ms, max(div(available * 2, 3), 1))
-    fallback_timeout = min(@version_timeout_ms, max(available - discovery_timeout, 1))
-    bundle_timeout = min(@version_timeout_ms, available)
+    deadline = System.monotonic_time(:millisecond) + target.timeout
+    discovery_timeout = min(@version_timeout_ms, max(target.timeout - @probe_overhead_ms, 1))
+    enter_cwd = "if [ -d #{cwd} ]; then cd #{cwd} || exit 69; fi\n"
+    adapter_path = Support.shell_quote(adapter)
 
     script =
-      "if [ -d #{cwd} ]; then cd #{cwd} || exit 69; fi\n" <>
-        selection(Support.shell_quote(adapter), discovery_timeout) <>
+      enter_cwd <>
+        selection(adapter_path, discovery_timeout) <>
         ~s"""
+        if [ -z "${CODEX_PATH:-}" ] && [ -x #{adapter_path} ]; then exit 125; fi
         exec 2>&1
-        if [ -n "$tightbeam_codex_discovery_attempted" ]; then
-          tightbeam_codex_bundle_timeout=#{fallback_timeout}
-        else
-          tightbeam_codex_bundle_timeout=#{bundle_timeout}
-        fi
-        """ <> version_script(adapter, true, ~S("$tightbeam_codex_bundle_timeout"))
+        """ <> version_script(adapter, true, @version_timeout_ms)
 
     env = Enum.map(env, fn {key, value} -> key <> "=" <> value end)
-    argv = ["/usr/bin/env" | env ++ ["/bin/sh", "-c", script]]
+    result = run_probe(target, env, script, target.timeout)
 
-    case Support.bounded_run(target.selector_run, argv, target.timeout) do
+    result =
+      case result do
+        {:ok, {"", 125}} -> probe_bundle(adapter, target, env, enter_cwd, deadline)
+        result -> result
+      end
+
+    case result do
       {:ok, {output, 0}} ->
         case String.split(output, "\n", parts: 2) do
           [bin, version] when byte_size(version) > 0 ->
@@ -165,5 +163,22 @@ defmodule Tightbeam.Harness.CodexCli do
       _ ->
         {:error, {:exec_failed, "could not execute the selected Codex CLI"}}
     end
+  end
+
+  defp probe_bundle(adapter, target, env, enter_cwd, deadline) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+
+    if remaining > 0 do
+      timeout = min(@version_timeout_ms, max(remaining - @probe_overhead_ms, 1))
+      script = enter_cwd <> "exec 2>&1\n" <> version_script(adapter, true, timeout)
+      run_probe(target, env, script, remaining)
+    else
+      {:error, {:timeout, target.timeout}}
+    end
+  end
+
+  defp run_probe(target, env, script, timeout) do
+    argv = ["/usr/bin/env" | env ++ ["/bin/sh", "-c", script]]
+    Support.bounded_run(target.selector_run, argv, timeout)
   end
 end

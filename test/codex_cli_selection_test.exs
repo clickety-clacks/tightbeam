@@ -54,7 +54,7 @@ defmodule Tightbeam.CodexCliSelectionTest do
 
   @tag :tmp_dir
   test "readiness reuses a slow PATH version and bounds bundled fallback", %{tmp_dir: dir} do
-    {adapter, bundle, native, _, _, _} = fixture!(dir)
+    {adapter, bundle, native, _, _, broken_bin} = fixture!(dir)
     node = node_bin!(dir)
     marker = Path.join(dir, "engine-invocation")
     version_calls = Path.join(dir, "version-calls")
@@ -72,6 +72,16 @@ defmodule Tightbeam.CodexCliSelectionTest do
              Codex.probe_cli(target(adapter, dir, slow_path, 2_000))
 
     assert File.read!(version_calls) == native <> "\n"
+
+    fast_failure =
+      env
+      |> List.keystore("PATH", 0, {"PATH", broken_bin <> ":" <> node})
+      |> Kernel.++([{"CODEX_BUNDLE_VERSION_DELAY", "850"}])
+
+    assert {:ok, %{bin: ^bundle, version: "codex-cli 0.200.0"}} =
+             Codex.probe_cli(target(adapter, dir, fast_failure, 2_000))
+
+    assert File.read!(marker) == bundle <> "\n--version"
 
     stalled_path = env ++ [{"CODEX_NATIVE_VERSION_DELAY", "3000"}]
 
