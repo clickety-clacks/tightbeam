@@ -50,7 +50,7 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
       assert [[^attempt, "test-script", ^source, "RuntimeError", ^code]] = failure(ctx, id)
 
       assert_logged(
-        "pending recognition failed; id=#{id} kind=test-script source=#{source} " <>
+        "pending recognition failed; id=#{ref(id)} kind=test-script source=#{source} " <>
           "attempt=#{attempt} flagged=#{flagged} class=RuntimeError code=#{code}"
       )
     end
@@ -77,7 +77,7 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
              ] = failure(ctx, id)
 
       assert_logged(
-        "pending recognition failed; id=#{id} kind=closure:Tightbeam.RecognitionFailureRecordTest " <>
+        "pending recognition failed; id=#{ref(id)} kind=closure:Tightbeam.RecognitionFailureRecordTest " <>
           "source=none attempt=#{attempt} flagged=#{flagged} class=recognition code=callback-exit:timeout"
       )
     end
@@ -211,7 +211,7 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
     log = logged()
 
     assert log =~
-             "pending recognition failed and the attempt was not recorded; id=#{id} " <>
+             "pending recognition failed and the attempt was not recorded; id=#{ref(id)} " <>
                "kind=test-script source=#{Failure.digest("src", ~s(test:"unrecorded"))} attempt=5 " <>
                "class=RuntimeError code=#{Failure.digest("msg", "scripted replay failure")} " <>
                "recordClass=Tightbeam.DB.Error recordCode=msg:"
@@ -254,6 +254,19 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
         )
       )
 
+    # Caller-supplied ids of each shape this build generates itself. A supplied
+    # id is not told apart from a generated one by its spelling.
+    uuid_id = "0f1e2d3c-4b5a-4968-8776-655443322110"
+    remedy_id = "filing-remedy:" <> String.duplicate("0123456789abcdef", 4)
+
+    for id <- [uuid_id, remedy_id] do
+      {:ok, %Recognition.Pending{id: ^id}} =
+        DB.transaction(
+          ctx.db,
+          &Recognition.record(&1, fn _txn, _r -> raise "x" end, :owed, [], id: id, next_at: 0)
+        )
+    end
+
     # Data rows whose source and facts both carry the secret.
     data_ids =
       for outcome <- ["raise-facts", "exit-facts"] do
@@ -268,7 +281,7 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
         id
       end
 
-    for id <- ids ++ [odd_id, shaped_id | data_ids],
+    for id <- ids ++ [odd_id, shaped_id, uuid_id, remedy_id | data_ids],
         do: assert([[_attempt | _]] = failure(ctx, id))
 
     # Every stored diagnostic column; the row's own id is the key, not a copy.
@@ -278,12 +291,15 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
                "SELECT attempt,kind,sourceRef,errorClass,errorCode,failedAt FROM pending_recognition_failures"
              )
 
-    assert length(rows) == 9
+    assert length(rows) == 11
     refute inspect(rows) =~ secret
     log = logged()
-    assert log =~ "id=#{Failure.reference(odd_id)} "
-    assert "ref:" <> _ = Failure.reference(shaped_id)
-    assert log =~ "id=#{Failure.reference(shaped_id)} "
+
+    for id <- [odd_id, shaped_id, uuid_id, remedy_id] do
+      assert log =~ "id=#{ref(id)} "
+      refute log =~ id
+    end
+
     refute log =~ secret
   end
 
@@ -496,6 +512,11 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
     :sys.get_state(ctx.retry, 30_000)
     :ok
   end
+
+  # The opaque reference a log line carries for a row id, computed here rather
+  # than by the module under test.
+  defp ref(id),
+    do: "ref:" <> binary_part(Base.encode16(:crypto.hash(:sha256, id), case: :lower), 0, 16)
 
   defp row(ctx, id) do
     {:ok, rows} =

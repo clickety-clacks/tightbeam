@@ -43,7 +43,7 @@ defmodule Tightbeam.Schema.UpgradeRegistry do
       predecessor: "pending-recognition-data-format/v1",
       target: "pending-recognition-failures/v1",
       phase: :recognition_data_format,
-      transformation: {Tightbeam.Recognition, :apply_failure_record_upgrade},
+      transformation: :apply_failure_record_upgrade,
       previous_release:
         {:starts,
          "The previous release ignores the table. Its deletes of recognition rows cascade to their failure records; rows it fails keep the last record this build wrote."}

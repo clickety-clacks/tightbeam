@@ -18,8 +18,8 @@ defmodule Tightbeam.Recognition.Failure do
 
   Nothing else is kept. A message, payload, closure, prompt text or any other
   free-form term can embed request contents, so no string from the failure,
-  however identifier-like, is copied into a code. Row ids and sources that are
-  not of a shape this build generates are replaced by an opaque reference.
+  however identifier-like, is copied into a code. Row ids and sources are
+  replaced by an opaque reference.
 
   The worker raises this exception where it used to raise a generic database
   error with a fixed message, so the cause reaches the attempt record.
@@ -52,22 +52,14 @@ defmodule Tightbeam.Recognition.Failure do
 
   def describe(other), do: %{class: "term", code: tag(other)}
 
-  # Row ids of the shapes this build generates: a random UUID, or a filing
-  # remedy's occurrence digest. Both are hex only, so no caller text fits.
-  @generated_ids [
-    ~r/\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/,
-    ~r/\Afiling-remedy:[0-9a-f]{64}\z/
-  ]
-
   @doc """
-  A row id for a log line: the id itself when it has a shape this build
-  generates (hex only), otherwise an opaque reference to it.
+  A row id for a log line: always an opaque reference to it. A caller may
+  supply a row's id, and a supplied id cannot be told from a generated one by
+  its spelling, so no id is logged as it is. The reference is stable, so an
+  operator holding the id can find its log lines.
   """
   @spec reference(term()) :: String.t()
-  def reference(id) when is_binary(id) do
-    if Enum.any?(@generated_ids, &(id =~ &1)), do: id, else: digest("ref", id)
-  end
-
+  def reference(id) when is_binary(id), do: digest("ref", id)
   def reference(_id), do: "ref:other"
 
   @doc "An opaque reference to a free-form value such as a follow-up's source."
