@@ -35,6 +35,7 @@ defmodule Tightbeam.Wakes do
     Ledger,
     NoticeBatcher,
     NoticeProgress,
+    RetiredEffortWakes,
     RuleRuntime,
     Supervision,
     WorkItems
@@ -3118,7 +3119,20 @@ defmodule Tightbeam.Wakes do
         wake =
           case filing_rule_notice_request_id(call) do
             nil ->
-              schedule_legacy_rule_notice_in_txn(txn, rule_notice_wake_id(rule, resolved), input)
+              case Tightbeam.RowReactions.Notice.schedule_review_rule_in_txn(
+                     txn,
+                     rule.name,
+                     call,
+                     resolved,
+                     input
+                   ) do
+                :not_applicable ->
+                  wake_id = Tightbeam.RowReactions.Notice.rule_wake_id(rule.name, resolved)
+                  schedule_legacy_rule_notice_in_txn(txn, wake_id, input)
+
+                {:handled, wake} ->
+                  wake
+              end
 
             request_id ->
               Tightbeam.RowReactions.Notice.schedule_filing_rule_in_txn(
@@ -3226,17 +3240,6 @@ defmodule Tightbeam.Wakes do
       schedule_in_txn(txn, Map.put(input, :wake_id, wake_id))
     end
   end
-
-  defp rule_notice_wake_id(rule, %{bound_session: session_key, idempotency_key: key})
-       when is_binary(session_key) and is_binary(key) do
-    digest =
-      :crypto.hash(:sha256, rule.name <> "\0" <> session_key <> "\0" <> key)
-      |> Base.encode16(case: :lower)
-
-    "w_rule_" <> digest
-  end
-
-  defp rule_notice_wake_id(_rule, _resolved), do: nil
 
   defp principal_session({:session, session_key}), do: session_key
   defp principal_session(_principal), do: nil
@@ -6264,8 +6267,7 @@ defmodule Tightbeam.Wakes do
         FROM wakes
         WHERE state = 'pending' AND consumer = 'prompt' AND digest = 0
           AND deliveryRule = ?1
-          AND COALESCE(obligationRef,'') NOT LIKE 'effort-holder-prod:%'
-          AND COALESCE(prompt,'') NOT LIKE 'Effort check-in % expired after 24 hours%'
+          AND #{RetiredEffortWakes.retired_prompt_sql(:exclude)}
         """,
         [@legacy_digest_rule]
       )
@@ -6341,8 +6343,7 @@ defmodule Tightbeam.Wakes do
       FROM wakes
       WHERE state = 'pending' AND consumer = 'prompt' AND digest = 0
         AND deliveryRule = ?1 AND targetRole = ?2 AND class = ?3
-        AND COALESCE(obligationRef,'') NOT LIKE 'effort-holder-prod:%'
-        AND COALESCE(prompt,'') NOT LIKE 'Effort check-in % expired after 24 hours%'
+        AND #{RetiredEffortWakes.retired_prompt_sql(:exclude)}
       ORDER BY createdAt ASC, rowid ASC
       """,
       [@legacy_digest_rule, role, class]
@@ -6358,8 +6359,7 @@ defmodule Tightbeam.Wakes do
       FROM wakes
       WHERE state = 'pending' AND consumer = 'prompt' AND digest = 0
         AND deliveryRule = ?1 AND targetRole IS NULL AND sessionKey = ?2 AND class = ?3
-        AND COALESCE(obligationRef,'') NOT LIKE 'effort-holder-prod:%'
-        AND COALESCE(prompt,'') NOT LIKE 'Effort check-in % expired after 24 hours%'
+        AND #{RetiredEffortWakes.retired_prompt_sql(:exclude)}
       ORDER BY createdAt ASC, rowid ASC
       """,
       [@legacy_digest_rule, session_key, class]
@@ -7152,8 +7152,7 @@ defmodule Tightbeam.Wakes do
   defp prompt_eligibility_sql do
     """
     digest=0 AND COALESCE(deliveryRule,'')<>'turn-boundary-digest r1'
-    AND COALESCE(obligationRef,'') NOT LIKE 'effort-holder-prod:%'
-    AND COALESCE(prompt,'') NOT LIKE 'Effort check-in % expired after 24 hours%'
+    AND #{RetiredEffortWakes.retired_prompt_sql(:exclude)}
     AND (conditionKind IS NULL OR firedAt IS NOT NULL)
     AND (waitMode IS NULL OR recognitionAt IS NOT NULL)
     AND (originatingTurnSeq IS NULL OR EXISTS (
@@ -7359,10 +7358,7 @@ defmodule Tightbeam.Wakes do
           SELECT wakeId FROM wakes
           WHERE state='pending' AND (
             consumer IN ('effort_probe','effort_deadline') OR
-            (consumer='prompt' AND (
-              COALESCE(obligationRef,'') LIKE 'effort-holder-prod:%' OR
-              COALESCE(prompt,'') LIKE 'Effort check-in % expired after 24 hours%'
-            ))
+            (consumer='prompt' AND #{RetiredEffortWakes.retired_prompt_sql(:match)})
           )
           ORDER BY rowid
           """,

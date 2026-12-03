@@ -56,10 +56,6 @@ if config_env() != :test do
     config :tightbeam, :default_model, model
   end
 
-  if value = System.get_env("TIGHTBEAM_WAKE_TICK_MS") do
-    config :tightbeam, :wake_tick_ms, String.to_integer(value)
-  end
-
   for {key, value} <- Tightbeam.FeatureFlags.startup_overrides(:late) do
     config :tightbeam, key, value
   end

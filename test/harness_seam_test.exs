@@ -183,7 +183,7 @@ defmodule Tightbeam.HarnessSeamTest do
   end
 
   test "Claude ACP pin supports Opus 5.5's minimum CLI version" do
-    assert Tightbeam.Harness.Claude.adapter_version() == "0.81.0"
+    assert Tightbeam.Harness.Claude.adapter_version() == "0.102.0"
   end
 
   test "claude carries no model alias table" do
