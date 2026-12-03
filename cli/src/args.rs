@@ -47,8 +47,25 @@ pub enum TuneControl {
     Host(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccountAction {
+    List,
+    Show(String),
+    Use(String),
+    Rename { account: String, label: String },
+    Enable(String),
+    Disable(String),
+    Remove(String),
+    Verify(String),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
+    Accounts {
+        identity: Identity,
+        action: AccountAction,
+        json: bool,
+    },
     Help,
     /// Help for one named command: `tightbeam assimilate --help`, `tightbeam help
     /// assimilate`. Printing the whole manual in answer to a question about one
@@ -1593,6 +1610,15 @@ COMMANDS:
       Add a user, optionally as an admin. An existing admin may run this over
       the ordinary gateway path. On an empty local org, the first user is
       created directly and becomes admin by the existing cold-start rule.
+  accounts list | show <accountId>
+      List provider accounts and see their login and serving status.
+      Pass --json for the API response. With an organization credential,
+      select read visibility with --as-user or --as-process.
+      accounts use <accountId>
+      accounts rename <accountId> <label>
+      accounts enable|disable|remove|verify <accountId>
+      Enable and disable change one login’s eligibility.
+
   config get default-archetype|default-priority  read an organization default
   config set default-archetype <name>            set the default spawn archetype
   config set default-priority <0..8>              set the default card priority
@@ -5207,6 +5233,7 @@ fn parse_flags(
                 admin: flags.contains_key("admin"),
             })
         }
+        "accounts" => parse_accounts(&parsed),
         "config" => parse_config(&parsed, flags),
         "holder-prod-report" => {
             closed_command_flags("holder-prod-report", flags, &["since", "until"])?;
@@ -5597,6 +5624,62 @@ fn priority_flag(flags: &FlagValues) -> Result<Option<String>, String> {
         .transpose()
 }
 
+fn validate_account_flags(
+    verb: &str,
+    parsed: &Flags,
+    allowed: &[&str],
+    read: bool,
+) -> Result<Identity, String> {
+    closed_command_flags(verb, &parsed.flags, allowed)?;
+    if read && parsed.flags.contains_key("as") {
+        return Err(format!("{verb} reads accept --as-user or --as-process"));
+    }
+    if !parsed.duplicates.is_empty() || !parsed.missing_values.is_empty() {
+        return Err(format!("{verb} does not accept repeated options or options missing values"));
+    }
+    for flag in ["as", "as-user", "as-process"] {
+        if let Some(value) = parsed.flags.get(flag) {
+            if value.trim().is_empty() || value.starts_with("--") {
+                return Err(format!("--{flag} requires a value"));
+            }
+        }
+    }
+    identity(&parsed.flags)
+}
+
+fn parse_accounts(parsed: &Flags) -> Result<Command, String> {
+    let args: Vec<_> = parsed.positional[1..].iter().map(String::as_str).collect();
+    let action = match args.as_slice() {
+        ["list"] => AccountAction::List,
+        [verb, account] if !account.trim().is_empty() => {
+            let account = (*account).to_owned();
+            match *verb {
+                "show" => AccountAction::Show(account),
+                "use" => AccountAction::Use(account),
+                "enable" => AccountAction::Enable(account),
+                "disable" => AccountAction::Disable(account),
+                "remove" => AccountAction::Remove(account),
+                "verify" => AccountAction::Verify(account),
+                _ => return Err("usage: tightbeam help accounts".into()),
+            }
+        }
+        ["rename", account, label] if !account.trim().is_empty() && !label.trim().is_empty() => {
+            AccountAction::Rename {
+                account: (*account).into(),
+                label: (*label).into(),
+            }
+        }
+        _ => return Err("usage: tightbeam help accounts".into()),
+    };
+    let read = matches!(action, AccountAction::List | AccountAction::Show(_));
+    let flags: &[&str] = if read { &["json"] } else { &[] };
+    Ok(Command::Accounts {
+        identity: validate_account_flags("accounts", parsed, flags, read)?,
+        action,
+        json: parsed.flags.contains_key("json"),
+    })
+}
+
 fn parse_config(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
     let account_switching = parsed
         .positional
@@ -5964,6 +6047,27 @@ fn parse_onboard(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn accounts_distinguishes_rest_reads_from_mutations() {
+        assert!(matches!(
+            parse(strings(&["accounts", "show", "acct_test", "--json", "--as-user", "operator"])),
+            Ok(Command::Accounts {
+                action: AccountAction::Show(id),
+                identity: Identity::User(user),
+                json: true,
+            }) if id == "acct_test" && user == "operator"
+        ));
+        assert!(matches!(
+            parse(strings(&["accounts", "rename", "acct_test", "Second login"])),
+            Ok(Command::Accounts {
+                action: AccountAction::Rename { account, label },
+                ..
+            }) if account == "acct_test" && label == "Second login"
+        ));
+        assert!(parse(strings(&["accounts", "enable", "acct_test", "--json"])).is_err());
+        assert!(parse(strings(&["accounts", "list", "--as", "reader"])).is_err());
+    }
+
     #[test]
     fn item_wait_rejects_record_fallbacks() {
         for target in ["--assignment", "--decision"] {

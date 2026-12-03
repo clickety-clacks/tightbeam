@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::attempt_diagnostic::command_context::CommandContext;
 
-use crate::args::{Command, Identity, Target, ToplineSelection, TuneControl};
+use crate::args::{AccountAction, Command, Identity, Target, ToplineSelection, TuneControl};
 use crate::attempt_diagnostic::{
     Action, AttemptCause, AttemptRender, DiagnosticCode, DiagnosticOperation, EffectKind,
     EffectState, FailureDiagnostic, FailurePresentation, GatewayAccepted, ReceiptAvailability,
@@ -222,6 +222,29 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
         | Command::Assimilate(_)
         | Command::SessionConnect { .. } => {
             Err("command does not dispatch through /agent/dispatch".to_owned())
+        }
+        Command::Accounts {
+            identity, action, ..
+        } => {
+            let (action, account, label) = match action {
+                AccountAction::Use(account) => ("use", account, None),
+                AccountAction::Rename { account, label } => ("rename", account, Some(label)),
+                AccountAction::Enable(account) => ("enable", account, None),
+                AccountAction::Disable(account) => ("disable", account, None),
+                AccountAction::Remove(account) => ("remove", account, None),
+                AccountAction::Verify(account) => ("verify", account, None),
+                AccountAction::List | AccountAction::Show(_) => {
+                    return Err("account reads use REST".into());
+                }
+            };
+            let mut params = vec![
+                string_field("action", action),
+                string_field("accountId", account),
+            ];
+            if let Some(label) = label {
+                params.push(string_field("label", label));
+            }
+            Ok(request(identity, "accounts", vec![], params))
         }
         Command::Wake {
             identity,
@@ -4362,6 +4385,11 @@ where
         Command::Help | Command::CommandHelp(_) => {
             unreachable!("help is handled before dispatch")
         }
+        Command::Accounts {
+            action: action @ (AccountAction::List | AccountAction::Show(_)),
+            identity,
+            json,
+        } => crate::accounts_cli::run_accounts(&discover_endpoint()?, &identity, &action, json),
         Command::IdentityCurrent => print_current_session_identity(),
         Command::Doctor {
             identity,
@@ -4840,6 +4868,7 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::Unlearn { identity, .. }
         | Command::KungfuList { identity }
         | Command::IdentityApply { identity, .. }
+        | Command::Accounts { identity, .. }
         | Command::Onboard { identity, .. }
         | Command::AddUser { identity, .. }
         | Command::HolderProdReport { identity, .. }
