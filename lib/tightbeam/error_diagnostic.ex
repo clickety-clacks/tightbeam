@@ -319,30 +319,59 @@ defmodule Tightbeam.ErrorDiagnostic do
   @spec encode_term(term()) :: term()
   def encode_term(term), do: encode(term, 0)
 
-  @doc "Render a log summary without inspecting exception fields, stack frames, or raw terms."
+  @log_reason_codes %{
+    "badarg" => "invalid argument",
+    "closed" => "connection closed",
+    "function_clause" => "no matching clause",
+    "killed" => "process killed",
+    "noproc" => "process unavailable",
+    "normal" => "process exited normally",
+    "shutdown" => "process shut down",
+    "timeout" => "operation timed out"
+  }
+
+  @doc "Render a log summary from exception classes and recognized reason codes."
   def log_summary(kind, %MatchError{term: {:error, %{__exception__: true} = cause}}) do
     "#{kind} MatchError, caused by #{log_summary(:error, cause)}"
   end
 
   def log_summary(kind, %{__exception__: true, __struct__: type} = exception) do
-    case Map.get(exception, :message) do
-      message when is_binary(message) -> "#{kind} #{inspect(type)}: #{log_text(message)}"
-      _ -> "#{kind} #{inspect(type)}"
-    end
+    "#{kind} #{inspect(type)}: #{log_exception_description(Map.get(exception, :message))}"
   end
 
   def log_summary(:error, :function_clause), do: "error FunctionClauseError: no matching clause"
-  def log_summary(kind, reason) when is_binary(reason), do: "#{kind}: #{log_text(reason)}"
 
-  def log_summary(kind, reason) when is_atom(reason),
-    do: "#{kind}: #{log_text(Atom.to_string(reason))}"
+  def log_summary(kind, %{"$type" => "tuple", "items" => [tag | _]}),
+    do: log_summary(kind, tag)
 
-  def log_summary(kind, _reason), do: "#{kind}: structured reason omitted"
+  def log_summary(kind, %{"$type" => "atom", "value" => tag}),
+    do: log_reason_code(kind, tag)
 
-  defp log_text(message), do: message |> text() |> log_text_value()
-  defp log_text_value(message) when is_binary(message), do: message
-  defp log_text_value(%{"$type" => "truncated_string", "prefix" => prefix}), do: prefix <> "…"
-  defp log_text_value(%{"$type" => "binary", "text" => message}), do: log_text_value(message)
+  def log_summary(kind, {tag, _payload}) when is_atom(tag),
+    do: log_reason_code(kind, Atom.to_string(tag))
+
+  def log_summary(kind, tag) when is_atom(tag), do: log_reason_code(kind, Atom.to_string(tag))
+  def log_summary(kind, _reason), do: "#{kind}: unspecified reason"
+
+  defp log_reason_code(kind, tag) do
+    case Map.fetch(@log_reason_codes, tag) do
+      {:ok, description} -> "#{kind} #{tag}: #{description}"
+      :error -> "#{kind}: unrecognized reason code"
+    end
+  end
+
+  defp log_exception_description("database is locked"), do: "database is locked"
+  defp log_exception_description("database table is locked"), do: "database table is locked"
+  defp log_exception_description("UNIQUE constraint failed" <> _), do: "unique constraint failed"
+
+  defp log_exception_description("FOREIGN KEY constraint failed"),
+    do: "foreign key constraint failed"
+
+  defp log_exception_description("NOT NULL constraint failed" <> _),
+    do: "not-null constraint failed"
+
+  defp log_exception_description("CHECK constraint failed" <> _), do: "check constraint failed"
+  defp log_exception_description(_message), do: "exception raised"
 
   @doc "Replace secrets inside free text, keeping everything else in place."
   @spec redact_text(String.t()) :: String.t()

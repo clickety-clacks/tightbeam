@@ -4,6 +4,7 @@ defmodule Tightbeam.DBErrorDiagnosticsTest do
   alias Tightbeam.{DB, Ledger, Model, Org}
 
   @secret "tbs_synthetic_test_secret"
+  @private_text "unlabelled private message"
 
   defmodule LogSignal do
     def log(%{msg: {:string, message}, meta: %{pid: pid}}, %{config: %{test: test}}) do
@@ -33,20 +34,44 @@ defmodule Tightbeam.DBErrorDiagnosticsTest do
   test "a failed audit records its exception without the secret", %{db: db} do
     GenServer.cast(
       db,
-      {:dispatch_audit, fn _txn -> raise "audit rejected token=#{@secret}" end, nil}
+      {:dispatch_audit, fn _txn -> raise "audit rejected #{@private_text} token=#{@secret}" end,
+       nil}
     )
 
     assert_receive {:diagnostic_log, ^db, "dispatch audit could not be recorded: " <> summary},
                    5_000
 
-    assert summary =~ "RuntimeError: audit rejected"
+    assert summary =~ "RuntimeError: exception raised"
+    refute summary =~ @private_text
     refute summary =~ @secret
+  end
+
+  for tag <- [:timeout, :shutdown] do
+    test "a failed audit preserves the #{tag} reason without its contents", %{db: db} do
+      tag = unquote(tag)
+
+      GenServer.cast(
+        db,
+        {:dispatch_audit, fn _txn -> exit({tag, {@private_text, @secret}}) end, nil}
+      )
+
+      assert_receive {:diagnostic_log, ^db, "dispatch audit could not be recorded: " <> summary},
+                     5_000
+
+      assert summary =~ "exit #{tag}:"
+      refute summary =~ @private_text
+      refute summary =~ @secret
+    end
   end
 
   test "a failed handoff records the transport reason without its message", %{db: db} do
     assert {:ok, :ok} =
              DB.transaction(db, fn txn ->
-               DB.Txn.handoff(txn, {:invalid_destination, @secret}, {:private_handoff, @secret})
+               DB.Txn.handoff(
+                 txn,
+                 {:invalid_destination, @secret},
+                 {:private_handoff, @private_text, @secret}
+               )
              end)
 
     assert_receive {:diagnostic_log, ^db, "post-commit handoff transport failed: " <> summary},
@@ -54,6 +79,7 @@ defmodule Tightbeam.DBErrorDiagnosticsTest do
 
     assert summary =~ "FunctionClauseError: no matching clause"
     refute summary =~ @secret
+    refute summary =~ @private_text
     refute summary =~ "private_handoff"
     refute summary =~ "invalid_destination"
   end
@@ -87,7 +113,7 @@ defmodule Tightbeam.DBErrorDiagnosticsTest do
       DB.execute(db, """
       CREATE TRIGGER fail_recovery BEFORE UPDATE OF status ON turns
       WHEN NEW.status='failed_unknown'
-      BEGIN SELECT RAISE(ABORT, 'recovery rejected token=#{@secret}'); END
+      BEGIN SELECT RAISE(ABORT, 'UNIQUE constraint failed: #{@private_text} token=#{@secret}'); END
       """)
 
     assert [] = Ledger.recover_running(db)
@@ -96,7 +122,8 @@ defmodule Tightbeam.DBErrorDiagnosticsTest do
 
     assert_receive {:diagnostic_log, ^caller, message}, 5_000
     assert String.starts_with?(message, prefix)
-    assert message =~ "Tightbeam.DB.Error: recovery rejected"
+    assert message =~ "Tightbeam.DB.Error: unique constraint failed"
+    refute message =~ @private_text
     refute message =~ @secret
   end
 end

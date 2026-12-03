@@ -1360,15 +1360,7 @@ defmodule Tightbeam.DB do
   end
 
   defp audit_failure_summary(%CallbackFailure{kind: kind, diagnostic: diagnostic}) do
-    reason = get_in(diagnostic, ["cause", "reason"])
-
-    case reason do
-      %{"$type" => "atom", "value" => value} ->
-        ErrorDiagnostic.log_summary(kind, value)
-
-      other ->
-        ErrorDiagnostic.log_summary(kind, other)
-    end
+    ErrorDiagnostic.log_summary(kind, get_in(diagnostic, ["cause", "reason"]))
   end
 
   defp audit_failure_summary(error), do: ErrorDiagnostic.log_summary(:error, error)
