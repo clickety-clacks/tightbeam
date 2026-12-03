@@ -9,6 +9,8 @@ defmodule Tightbeam.Org do
   and append-only harness-session pointer chains.
   """
 
+  require Logger
+
   alias Tightbeam.{
     AdminProjection,
     DB,
@@ -814,17 +816,53 @@ defmodule Tightbeam.Org do
            "SELECT sessionKey FROM sessions WHERE cliToken = ?1 AND state = 'active'",
            [token]
          ) do
-      {:ok, [[session_key]]} -> session_key
-      {:ok, []} -> nil
+      {:ok, [[session_key]]} ->
+        session_key
+
+      {:ok, []} ->
+        nil
+
       # A partial synthetic database may intentionally omit the session
       # catalog. It cannot establish a session principal, so let the caller
       # continue to the exact device-token lookup instead of crashing before
       # that authority can be checked.
-      {:error, _reason} -> nil
+      {:error, reason} ->
+        {kind, message} = session_token_lookup_failure(reason)
+        Logger.warning("active session token lookup failed (#{kind}): #{message}")
+        nil
     end
   end
 
   def active_session_key_by_cli_token(_db, _token), do: nil
+
+  # SQLite and exception messages can contain data. Only known database
+  # diagnostics and exception types from this read are safe to log.
+  defp session_token_lookup_failure(%MatchError{term: {:error, message}}),
+    do: {MatchError, session_token_sqlite_message(message)}
+
+  defp session_token_lookup_failure(%DB.Error{message: message}),
+    do: {DB.Error, session_token_sqlite_message(message)}
+
+  defp session_token_lookup_failure(%kind{} = error)
+       when kind in [DB.Overloaded, DB.DeadlineExceeded, DB.Timeout],
+       do: {kind, Exception.message(error)}
+
+  defp session_token_lookup_failure(%kind{}), do: {kind, "database read failed"}
+  defp session_token_lookup_failure(_), do: {:unknown, "database read failed"}
+
+  defp session_token_sqlite_message(message)
+       when message in [
+              "no such table: sessions",
+              "no such column: cliToken",
+              "database is locked",
+              "database table is locked",
+              "database disk image is malformed",
+              "disk I/O error",
+              "interrupted"
+            ],
+       do: message
+
+  defp session_token_sqlite_message(_), do: "SQLite read failed"
 
   @doc "Fetch a session by key, or nil."
   @spec get(db(), String.t()) :: session() | nil
@@ -878,16 +916,20 @@ defmodule Tightbeam.Org do
         [to_session(row)]
       rescue
         error in JSON.DecodeError ->
-          require Logger
-
           Logger.warning(
-            "session #{hd(row)} unavailable: invalid overrides: #{Exception.message(error)}"
+            "session unavailable: invalid overrides (#{JSON.DecodeError}): " <>
+              "#{overrides_decode_detail(error.message)} at byte offset #{error.offset}"
           )
 
           []
       end
     end)
   end
+
+  defp overrides_decode_detail("unexpected end of JSON binary" <> _), do: "unexpected end of JSON"
+  defp overrides_decode_detail("invalid byte " <> _), do: "invalid byte"
+  defp overrides_decode_detail("unexpected sequence " <> _), do: "unexpected sequence"
+  defp overrides_decode_detail(_), do: "invalid JSON"
 
   @doc "Return one bounded owner-only active-session page in the existing UI order."
   def list_for_user_page(db, user_id, boundary, limit) do
