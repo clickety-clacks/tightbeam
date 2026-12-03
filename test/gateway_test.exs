@@ -11853,11 +11853,21 @@ defmodule Tightbeam.GatewayTest do
     File.write!(Path.join(source, "memory.md"), "fixture workspace")
     File.write!(Path.join(source, ".tightbeam-session"), "synthetic session fixture")
 
+    test_pid = self()
+
     run = fn
       ["rsync" | _] = argv ->
-        assert "--exclude=/.tightbeam-session" in argv
+        send(test_pid, {:move_rsync, argv})
         File.mkdir_p!(destination_fixture)
         File.cp!(Path.join(source, "memory.md"), Path.join(destination_fixture, "memory.md"))
+
+        unless "--exclude=/.tightbeam-session" in argv do
+          File.cp!(
+            Path.join(source, ".tightbeam-session"),
+            Path.join(destination_fixture, ".tightbeam-session")
+          )
+        end
+
         {"", 0}
 
       ["ssh" | _] = argv ->
@@ -11868,10 +11878,14 @@ defmodule Tightbeam.GatewayTest do
         end
     end
 
-    stream = fn "worker", "discard_moved_hook", request ->
-      assert request.source == source
-      assert File.exists?(Path.join(source, ".tightbeam-session"))
-      assert File.exists?(Path.join(destination_fixture, "memory.md"))
+    stream = fn host, action, request ->
+      send(
+        test_pid,
+        {:move_verification, host, action, request.source,
+         File.exists?(Path.join(source, ".tightbeam-session")),
+         File.exists?(Path.join(destination_fixture, "memory.md"))}
+      )
+
       {:error, :unverified_antigravity_target}
     end
 
@@ -11882,13 +11896,20 @@ defmodule Tightbeam.GatewayTest do
 
     tune = Gateway.handlers(config)["tune"]
 
-    assert %{code: "workdir_move_failed"} =
+    assert %{
+             code: "workdir_move_failed",
+             message: "Antigravity could not rebind the moved workspace identity."
+           } =
              tune.(%{
                origin: "user:flynn",
                session_key: "k1",
                params: %{setting: "set_host", host: "worker"}
              })
 
+    assert_received {:move_rsync, argv}
+    assert "--exclude=/.tightbeam-session" in argv
+    assert_received {:move_verification, "worker", "discard_moved_hook", ^source, true, true}
+    assert File.read!(Path.join(destination_fixture, "memory.md")) == "fixture workspace"
     assert Org.get(ctx.db, "k1").host == "testhost"
     assert File.exists?(Path.join(source, ".tightbeam-session"))
     refute File.exists?(Path.join(destination_fixture, ".tightbeam-session"))
