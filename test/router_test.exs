@@ -1068,6 +1068,61 @@ defmodule Tightbeam.Wire.RouterTest do
     )
   end
 
+  test "health replay preserves its admin read, request forms, and invalid results", ctx do
+    ctx = %{ctx | opts: Keyword.put(ctx.opts, :handlers, Gateway.handlers(%{db: ctx.db}))}
+    body = %{verb: "harness-health-transitions", asUser: ctx.device.user_id, params: %{}}
+
+    snapshot = dispatch_cli(ctx, "tbc_test", %{body | params: %{snapshot: true}})
+    assert snapshot.status == 200
+
+    assert %{"result" => %{"openIncidents" => [], "nextCursor" => 0}} =
+             JSON.decode!(snapshot.resp_body)
+
+    last_cursor = 9_223_372_036_854_775_807
+    params = %{after: last_cursor, limit: 100}
+    replay = dispatch_cli(ctx, "tbc_test", %{body | params: params})
+    assert replay.status == 200
+
+    assert %{"result" => %{"transitions" => [], "hasMore" => false, "nextCursor" => ^last_cursor}} =
+             JSON.decode!(replay.resp_body)
+
+    invalid = %{
+      "code" => "invalid",
+      "message" => "supply snapshot or a nonnegative after cursor with a limit of 1 to 100"
+    }
+
+    for params <- [
+          %{},
+          %{snapshot: false},
+          %{snapshot: "true"},
+          %{snapshot: true, after: 0, limit: 1},
+          %{after: 0},
+          %{limit: 1},
+          %{after: "0", limit: 1},
+          %{after: 0, limit: 1.0},
+          %{after: -1, limit: 1},
+          %{after: last_cursor + 1, limit: 1},
+          %{after: 0, limit: 0},
+          %{after: 0, limit: 101}
+        ] do
+      response = dispatch_cli(ctx, "tbc_test", %{body | params: params})
+      assert response.status == 400, inspect(params)
+      assert JSON.decode!(response.resp_body)["error"] == invalid, inspect(params)
+    end
+
+    reader = approved_device(ctx.db, "health-replay-reader", "Reader")
+
+    forbidden =
+      dispatch_cli(ctx, "tbc_test", %{body | asUser: reader.user_id, params: %{snapshot: true}})
+
+    assert forbidden.status == 403
+
+    assert JSON.decode!(forbidden.resp_body)["error"] == %{
+             "code" => "forbidden",
+             "message" => "admin required"
+           }
+  end
+
   test "holder prod report reaches the real handler through agent dispatch", ctx do
     handlers = Gateway.handlers(%{db: ctx.db, base_dir: ctx.base_dir})
     ctx = %{ctx | opts: Keyword.put(ctx.opts, :handlers, handlers)}
