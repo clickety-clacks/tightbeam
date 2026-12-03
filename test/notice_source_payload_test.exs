@@ -553,6 +553,94 @@ defmodule Tightbeam.NoticeSourcePayloadTest do
     assert :ok = Schema.ensure_all(db)
   end
 
+  test "unresolved source migrations warn with the exception class and reason", %{
+    db: db,
+    db_opts: db_opts
+  } do
+    source =
+      Wakes.schedule(db, %{
+        session_key: "payload-recipient",
+        origin: "user:owner",
+        prompt: "legacy notice",
+        due_at: 0
+      })
+
+    predecessor!(db, db_opts)
+    secret = "fixture-secret-37d494"
+
+    assert {:ok, _} =
+             DB.query(db, "INSERT INTO staged_message_dedupes VALUES (?1,?2,?3,?4,?5,?6)", [
+               "payload-recipient",
+               "fixture-device",
+               secret,
+               source.wake_id,
+               String.duplicate("0", 64),
+               source.created_at
+             ])
+
+    assert {:ok, _} =
+             DB.query(db, "INSERT INTO notice_batch_source_attachments VALUES (?1,?2)", [
+               source.wake_id,
+               JSON.encode!([%{name: secret}])
+             ])
+
+    assert {:ok, _} =
+             DB.query(
+               db,
+               "INSERT INTO notice_delivery_policies VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+               [
+                 "fixture-policy",
+                 source.wake_id,
+                 "role:fixture",
+                 "payload-recipient",
+                 "fixture",
+                 secret,
+                 "fixture-revision",
+                 123,
+                 0,
+                 source.created_at
+               ]
+             )
+
+    assert :ok =
+             DB.execute(db, """
+             CREATE TRIGGER fixture_refuse_source_client BEFORE UPDATE OF sourceClientIdentity ON wakes
+             BEGIN SELECT RAISE(ABORT, 'fixture client copy refused'); END;
+             CREATE TRIGGER fixture_refuse_source_attachment BEFORE UPDATE OF sourceAttachments ON wakes
+             BEGIN SELECT RAISE(ABORT, 'fixture attachment copy refused'); END;
+             CREATE TRIGGER fixture_refuse_source_policy BEFORE UPDATE OF sourceVisibilityScope ON wakes
+             BEGIN SELECT RAISE(ABORT, 'fixture policy copy refused'); END;
+             """)
+
+    log = ExUnit.CaptureLog.capture_log(fn -> assert :ok = Schema.ensure_all(db) end)
+
+    assert log =~ "client migration unresolved: Tightbeam.DB.Error: fixture client copy refused"
+
+    assert log =~
+             "attachment migration unresolved: Tightbeam.DB.Error: fixture attachment copy refused"
+
+    assert log =~ "migration unresolved: Tightbeam.DB.Error: fixture policy copy refused"
+    refute log =~ secret
+  end
+
+  test "an optional delivery index failure keeps the exception class and reason in the warning",
+       %{db: db} do
+    assert :ok =
+             DB.execute(db, """
+             DROP INDEX notice_batch_members_source;
+             CREATE TABLE notice_batch_members_source (secret TEXT);
+             INSERT INTO notice_batch_members_source VALUES ('fixture-secret-f46f9f');
+             """)
+
+    log = ExUnit.CaptureLog.capture_log(fn -> assert :ok = Schema.ensure_all(db) end)
+
+    assert log =~
+             "notice delivery index notice_batch_members_source was not built; continuing without it: MatchError"
+
+    assert log =~ "there is already a table named notice_batch_members_source"
+    refute log =~ "fixture-secret-f46f9f"
+  end
+
   test "orphan attachment sidecar is retained while a healthy source upgrades", %{
     db: db,
     db_opts: db_opts

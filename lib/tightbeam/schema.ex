@@ -4292,7 +4292,7 @@ defmodule Tightbeam.Schema do
                          Txn.exec(txn, "RELEASE source_client")
 
                          Logger.warning(
-                           "notice source #{wake} client migration unresolved: #{Exception.message(error)}"
+                           "notice source #{wake} client migration unresolved: #{inspect(error.__struct__)}: #{Exception.message(error)}"
                          )
                      end
                    end
@@ -4329,7 +4329,7 @@ defmodule Tightbeam.Schema do
                          Txn.exec(txn, "RELEASE source_attachment")
 
                          Logger.warning(
-                           "notice source #{wake} attachment migration unresolved: #{Exception.message(error)}"
+                           "notice source #{wake} attachment migration unresolved: #{inspect(error.__struct__)}: #{Exception.message(error)}"
                          )
                      end
                    end
@@ -4494,7 +4494,7 @@ defmodule Tightbeam.Schema do
             Txn.exec(txn, "RELEASE source_policy")
 
             Logger.warning(
-              "notice policy #{ref} source #{wake} migration unresolved: #{Exception.message(error)}"
+              "notice policy #{ref} source #{wake} migration unresolved: #{inspect(error.__struct__)}: #{Exception.message(error)}"
             )
         end
       end
@@ -4896,7 +4896,7 @@ defmodule Tightbeam.Schema do
              error ->
                Logger.warning(
                  "notice delivery index notice_batch_members_source was not built; " <>
-                   "continuing without it: #{Exception.message(error)}"
+                   "continuing without it: #{inspect(error.__struct__)}: #{Exception.message(error)}"
                )
 
                :skipped
