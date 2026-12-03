@@ -5215,7 +5215,9 @@ defmodule Tightbeam.Gateway do
                 active_session,
                 turn,
                 failed_stage,
-                assessment
+                assessment,
+                confirmed_account_auth: confirmed_account_auth?,
+                provider_accounts_enabled: Map.get(config, :provider_accounts_enabled, false)
               )
             end
 
