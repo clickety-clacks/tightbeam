@@ -8405,6 +8405,14 @@ defmodule Tightbeam.Gateway do
 
   defp onboarding_stage({:error, _} = error), do: error
 
+  defp begin_onboarding_mode(config, machine, :native_cli) do
+    with {:ok, executable} <- Tightbeam.Credentials.native_claude_executable(config, machine) do
+      {:ok, {:native_cli, executable}}
+    end
+  end
+
+  defp begin_onboarding_mode(_config, _machine, :staged_file), do: {:ok, :staged_file}
+
   defp onboarding_mode(:native_cli), do: :native_cli
   defp onboarding_mode(_), do: :staged_file
 

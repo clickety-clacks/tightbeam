@@ -1,7 +1,7 @@
 defmodule Tightbeam.Harness.RecoveryProbe do
   @moduledoc false
 
-  alias Tightbeam.{Credentials, DB, ErrorDiagnostic, Placement}
+  alias Tightbeam.{Credentials, DB, ErrorDiagnostic, Placement, ProviderAccounts}
   alias Tightbeam.Harness.{Claude, ClaudeCli, Support}
 
   @supported_harnesses ~w(claude codex)
@@ -136,10 +136,8 @@ defmodule Tightbeam.Harness.RecoveryProbe do
          {:ok, host_config} <- Map.fetch(Placement.hosts(base_dir, db), host),
          path when is_binary(path) and path != "" <-
            Placement.toolchain_path_preview(%{base_dir: base_dir, db: db}, host),
-         {:ok, credential_kind} <- selected_credential_kind(harness, host),
-         {:ok, target} <- Placement.account_target(config, host) do
-      home = Credentials.resolved_home(config, target, harness_atom(harness), "shared")
-
+         {:ok, host_config, home, credential_kind} <-
+           credential_context(config, host_config, route) do
       pin_name = if harness == "codex", do: "CODEX_PATH", else: "CLAUDE_CODE_EXECUTABLE"
 
       pin =
