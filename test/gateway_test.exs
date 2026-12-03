@@ -11820,6 +11820,120 @@ defmodule Tightbeam.GatewayTest do
     end
   end
 
+  test "Antigravity move refusal preserves the source session file and skips copying it", ctx do
+    base_dir = move_test_base(ctx.db, "antigravity-rebind-refusal")
+    on_exit(fn -> File.rm_rf!(base_dir) end)
+
+    for {key, value} <- [
+          registry_routes: false,
+          antigravity_interactive: true,
+          antigravity_cli: "/provisioned/agy",
+          antigravity_native_home: "/provisioned/native"
+        ] do
+      previous = Application.fetch_env(:tightbeam, key)
+      Application.put_env(:tightbeam, key, value)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, original} -> Application.put_env(:tightbeam, key, original)
+          :error -> Application.delete_env(:tightbeam, key)
+        end
+      end)
+    end
+
+    assert {:ok, []} =
+             DB.query(
+               ctx.db,
+               "UPDATE sessions SET harness='antigravity',provider='antigravity' WHERE sessionKey='k1'"
+             )
+
+    source = test_workdir(base_dir, "k1")
+    destination_fixture = Path.join(base_dir, "destination-fixture")
+    File.mkdir_p!(source)
+    File.write!(Path.join(source, "memory.md"), "fixture workspace")
+    File.write!(Path.join(source, ".tightbeam-session"), "synthetic session fixture")
+
+    run = fn
+      ["rsync" | _] = argv ->
+        assert "--exclude=/.tightbeam-session" in argv
+        File.mkdir_p!(destination_fixture)
+        File.cp!(Path.join(source, "memory.md"), Path.join(destination_fixture, "memory.md"))
+        {"", 0}
+
+      ["ssh" | _] = argv ->
+        cond do
+          "'probe'" in argv -> {~s({"version":"1.5.22"}), 0}
+          "mkdir" in argv -> {"", 0}
+          true -> flunk("Unexpected move command: #{inspect(argv)}")
+        end
+    end
+
+    stream = fn "worker", "discard_moved_hook", request ->
+      assert request.source == source
+      assert File.exists?(Path.join(source, ".tightbeam-session"))
+      assert File.exists?(Path.join(destination_fixture, "memory.md"))
+      {:error, :unverified_antigravity_target}
+    end
+
+    config =
+      gateway_config(base_dir, ctx.db, 0)
+      |> Map.put(:sh, run)
+      |> Map.put(:harness_target_overrides, %{stream: stream})
+
+    tune = Gateway.handlers(config)["tune"]
+
+    assert %{code: "workdir_move_failed"} =
+             tune.(%{
+               origin: "user:flynn",
+               session_key: "k1",
+               params: %{setting: "set_host", host: "worker"}
+             })
+
+    assert Org.get(ctx.db, "k1").host == "testhost"
+    assert File.exists?(Path.join(source, ".tightbeam-session"))
+    refute File.exists?(Path.join(destination_fixture, ".tightbeam-session"))
+  end
+
+  test "an opted-in Antigravity move with missing profile paths refuses before SSH", ctx do
+    base_dir = move_test_base(ctx.db, "antigravity-incomplete-configuration")
+    on_exit(fn -> File.rm_rf!(base_dir) end)
+
+    for {key, value} <- [
+          registry_routes: false,
+          antigravity_interactive: true,
+          antigravity_cli: nil,
+          antigravity_native_home: nil
+        ] do
+      previous = Application.fetch_env(:tightbeam, key)
+      Application.put_env(:tightbeam, key, value)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, original} -> Application.put_env(:tightbeam, key, original)
+          :error -> Application.delete_env(:tightbeam, key)
+        end
+      end)
+    end
+
+    assert {:ok, []} =
+             DB.query(
+               ctx.db,
+               "UPDATE sessions SET harness='antigravity',provider='antigravity' WHERE sessionKey='k1'"
+             )
+
+    sh = fn command -> flunk("Incomplete Antigravity move invoked #{inspect(command)}") end
+    tune = Gateway.handlers(gateway_config(base_dir, ctx.db, 0) |> Map.put(:sh, sh))["tune"]
+
+    assert %{code: "unverified_antigravity_runtime"} =
+             tune.(%{
+               origin: "user:flynn",
+               session_key: "k1",
+               params: %{setting: "set_host", host: "worker"}
+             })
+
+    assert Org.get(ctx.db, "k1").host == "testhost"
+  end
+
   test "parked Antigravity still notifies a sender while keeping the original prompt", ctx do
     assert {:ok, []} =
              DB.query(

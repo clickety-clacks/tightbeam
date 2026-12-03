@@ -1207,7 +1207,11 @@ defmodule Tightbeam.Placement do
   """
   @spec move_workdir(map(), String.t(), String.t(), String.t()) ::
           :ok | {:error, String.t()}
-  def move_workdir(config, session_key, old_host_name, new_host_name) do
+  def move_workdir(config, session_key, old_host_name, new_host_name),
+    do: move_workdir(config, session_key, old_host_name, new_host_name, nil)
+
+  @doc false
+  def move_workdir(config, session_key, old_host_name, new_host_name, after_copy) do
     try do
       configured_hosts = hosts_for(config)
       old_host = Map.fetch!(configured_hosts, old_host_name)
@@ -1217,65 +1221,71 @@ defmodule Tightbeam.Placement do
       sh = Map.get(config, :sh) || (&system_cmd/1)
 
       if {old_host.ssh, source} != {new_host.ssh, destination} do
-        move_workdir(sh, config.base_dir, old_host, source, new_host, destination)
-      end
+        copy_workdir(sh, config.base_dir, old_host, source, new_host, destination, after_copy)
 
-      :ok
+        with :ok <- verify_copied_workdir(after_copy, source, destination) do
+          case old_host.ssh do
+            nil -> ensure_local_token_absent!(source)
+            ssh -> ensure_remote_token_absent!(sh, ssh, source)
+          end
+        end
+      else
+        :ok
+      end
     rescue
       error -> {:error, Exception.message(error)}
     end
   end
 
-  defp move_workdir(_sh, _base_dir, %{ssh: nil}, source, %{ssh: nil}, destination) do
+  defp copy_workdir(_sh, _base_dir, %{ssh: nil}, source, %{ssh: nil}, destination, after_copy) do
     if File.dir?(source) do
       File.mkdir_p!(Path.dirname(destination))
-      File.cp_r!(source, destination)
-    end
+      if after_copy do
+        File.mkdir_p!(destination)
 
-    ensure_local_token_absent!(source)
+        for entry <- File.ls!(source), entry != ".tightbeam-session" do
+          File.cp_r!(Path.join(source, entry), Path.join(destination, entry))
+        end
+      else
+        File.cp_r!(source, destination)
+      end
+    end
   end
 
-  defp move_workdir(sh, _base_dir, %{ssh: nil}, source, %{ssh: destination_host}, destination) do
+  defp copy_workdir(sh, _base_dir, %{ssh: nil}, source, %{ssh: destination_host}, destination, after_copy) do
     if File.dir?(source) do
       run!(sh, ["ssh" | @ssh_opts] ++ [destination_host, "mkdir", "-p", destination])
 
-      run!(sh, [
-        "rsync",
-        "-a",
+      run!(sh, rsync_args(after_copy) ++ [
         "-e",
         Enum.join(["ssh" | @ssh_opts], " "),
         source <> "/",
         "#{destination_host}:#{destination}/"
       ])
     end
-
-    ensure_local_token_absent!(source)
   end
 
-  defp move_workdir(sh, _base_dir, %{ssh: source_host}, source, %{ssh: nil}, destination) do
+  defp copy_workdir(sh, _base_dir, %{ssh: source_host}, source, %{ssh: nil}, destination, after_copy) do
     if remote_dir?(sh, source_host, source) do
       File.mkdir_p!(destination)
 
-      run!(sh, [
-        "rsync",
-        "-a",
+      run!(sh, rsync_args(after_copy) ++ [
         "-e",
         Enum.join(["ssh" | @ssh_opts], " "),
         "#{source_host}:#{source}/",
         destination <> "/"
       ])
     end
-
-    ensure_remote_token_absent!(sh, source_host, source)
   end
 
-  defp move_workdir(
+  defp copy_workdir(
          sh,
          base_dir,
          %{ssh: source_host},
          source,
          %{ssh: destination_host},
-         destination
+         destination,
+         after_copy
        ) do
     if remote_dir?(sh, source_host, source) do
       digest = Path.basename(source)
@@ -1283,9 +1293,7 @@ defmodule Tightbeam.Placement do
       File.mkdir_p!(stage)
 
       try do
-        run!(sh, [
-          "rsync",
-          "-a",
+        run!(sh, rsync_args(after_copy) ++ [
           "-e",
           Enum.join(["ssh" | @ssh_opts], " "),
           "#{source_host}:#{source}/",
@@ -1294,9 +1302,7 @@ defmodule Tightbeam.Placement do
 
         run!(sh, ["ssh" | @ssh_opts] ++ [destination_host, "mkdir", "-p", destination])
 
-        run!(sh, [
-          "rsync",
-          "-a",
+        run!(sh, rsync_args(after_copy) ++ [
           "-e",
           Enum.join(["ssh" | @ssh_opts], " "),
           stage <> "/",
@@ -1306,9 +1312,13 @@ defmodule Tightbeam.Placement do
         File.rm_rf!(stage)
       end
     end
-
-    ensure_remote_token_absent!(sh, source_host, source)
   end
+
+  defp rsync_args(nil), do: ["rsync", "-a"]
+  defp rsync_args(_after_copy), do: ["rsync", "-a", "--exclude=/.tightbeam-session"]
+
+  defp verify_copied_workdir(nil, _source, _destination), do: :ok
+  defp verify_copied_workdir(after_copy, source, destination), do: after_copy.(source, destination)
 
   defp ensure_local_token_absent!(source) do
     case File.rm(Path.join(source, ".tightbeam-session")) do

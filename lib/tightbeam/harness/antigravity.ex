@@ -84,10 +84,13 @@ defmodule Tightbeam.Harness.Antigravity do
       not Tightbeam.FeatureFlags.antigravity_interactive?() ->
         launch_refusal(:antigravity_interactive_disabled)
 
+      not configured?() ->
+        launch_refusal(:unverified_antigravity_runtime)
+
       not Support.local?(target) ->
         probe_satellite(target)
 
-      configured?() and not is_nil(platform) ->
+      not is_nil(platform) ->
         binary = Application.get_env(:tightbeam, :antigravity_cli)
 
         case runtime(:cli, binary) do
@@ -653,7 +656,9 @@ defmodule Tightbeam.Harness.Antigravity do
       hook: @identity_hook
     }
 
-    case Target.stream(target.host_config.ssh, "discard_moved_hook", request) do
+    stream = Map.get(target, :stream, &Target.stream/3)
+
+    case stream.(target.host_config.ssh, "discard_moved_hook", request) do
       {:ok, _} -> :ok
       _ -> {:error, "Antigravity could not rebind the moved workspace identity."}
     end
