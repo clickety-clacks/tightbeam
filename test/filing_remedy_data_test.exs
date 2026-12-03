@@ -310,6 +310,99 @@ defmodule Tightbeam.FilingRemedyDataTest do
       assert %{"team:alpha" => [2, 0, 0]} = saved_rows(ctx, request.id)
       assert lifecycle_count(ctx, "filing_remedy_statute_missing") == 1
     end
+
+    @tag data_rows: true
+    test "a first resume after a revision change fires under the installed revision", ctx do
+      request =
+        while_held(ctx, fn ->
+          request = file_request(ctx, "Wake after a revision?")
+          revise_alpha(ctx, "Alpha revised {decision_request_id}")
+          request
+        end)
+
+      capture_log(fn -> drain(ctx) end)
+
+      assert remedy_prompts(ctx) == ["Alpha revised #{request.id}", "Beta #{request.id}"]
+      assert [statute] = alpha_episodes(ctx, request.id)
+      assert statute == alpha_statute(ctx)
+      assert lifecycle_count(ctx, "filing_remedy_statute_changed") == 1
+      assert saved_rows(ctx, request.id) == %{}
+    end
+
+    @tag data_rows: true
+    test "a claimed occurrence keeps its episode across a revision change", ctx do
+      first = alpha_statute(ctx)
+
+      request =
+        while_held(ctx, fn ->
+          request = file_request(ctx, "Wake after a claimed revision?")
+
+          {:ok, _} =
+            DB.query(
+              ctx.db,
+              """
+              INSERT INTO rail_remedy_episodes
+                (statute,subject,status,occurrence,rewakeCount,claimToken,openedAt)
+              VALUES (?1,?2,'claimed',1,0,'other-runner',?3)
+              """,
+              [first, request.id, System.system_time(:millisecond)]
+            )
+
+          revise_alpha(ctx, "Alpha revised {decision_request_id}")
+          request
+        end)
+
+      capture_log(fn -> drain(ctx) end)
+
+      # The claim made under the first revision still holds the occurrence.
+      assert remedy_prompts(ctx) == ["Beta #{request.id}"]
+      assert %{"team:alpha" => [2, 0, 0]} = saved_rows(ctx, request.id)
+      assert alpha_episodes(ctx, request.id) == [first]
+
+      {:ok, _} =
+        DB.query(
+          ctx.db,
+          "UPDATE rail_remedy_episodes SET openedAt=?3 WHERE statute=?1 AND subject=?2",
+          [first, request.id, System.system_time(:millisecond) - 61_000]
+        )
+
+      due_now(ctx, occurrence_id(first, request.id))
+      capture_log(fn -> drain(ctx) end)
+
+      assert remedy_prompts(ctx) == ["Alpha revised #{request.id}", "Beta #{request.id}"]
+      assert alpha_episodes(ctx, request.id) == [first]
+      assert ["live", 1, token] = episode(ctx, first, request.id)
+      assert token != "other-runner"
+      assert saved_rows(ctx, request.id) == %{}
+    end
+
+    @tag data_rows: true
+    test "a settled occurrence retried across a revision change does not fire again", ctx do
+      first = alpha_statute(ctx)
+      request = while_held(ctx, fn -> file_request(ctx, "Wake once across a revision?") end)
+      id = occurrence_id(first, request.id)
+      owed = payload(ctx, id)
+      drain(ctx)
+
+      assert remedy_prompts(ctx) == ["Alpha #{request.id}", "Beta #{request.id}"]
+      assert pending(ctx, id) == []
+
+      # A crash after the remedy fired and before its row settled leaves the
+      # row pending; the statute is revised before the retry.
+      {:ok, _} =
+        DB.query(
+          ctx.db,
+          "INSERT INTO pending_recognition(id,version,payload,nextAt) VALUES(?1,2,?2,0)",
+          [id, {:blob, owed}]
+        )
+
+      revise_alpha(ctx, "Alpha revised {decision_request_id}")
+      capture_log(fn -> drain(ctx) end)
+
+      assert remedy_prompts(ctx) == ["Alpha #{request.id}", "Beta #{request.id}"]
+      assert alpha_episodes(ctx, request.id) == [first]
+      assert pending(ctx, id) == []
+    end
   end
 
   defp remedy_rule(name, prompt) do
@@ -533,6 +626,36 @@ defmodule Tightbeam.FilingRemedyDataTest do
              env,
              &match?(%{edge: :row_commit, params: %{decision_request_id: ^request_id}}, &1)
            )
+  end
+
+  defp revise_alpha(ctx, prompt) do
+    assert %{rules: [%{name: "filing-review"}]} =
+             saved_command(ctx, "rule-set", "filing-data-alpha-lead", %{
+               role: "team:alpha",
+               toml: remedy_rule("filing-review", prompt)
+             })
+  end
+
+  # The compiled name of alpha's current saved statute.
+  defp alpha_statute(ctx) do
+    {:ok, [[revision]]} =
+      DB.query(
+        ctx.db,
+        "SELECT revision FROM saved_rules WHERE role='team:alpha' AND name='filing-review' AND endedAt IS NULL"
+      )
+
+    "saved:team:alpha/filing-review@#{revision}"
+  end
+
+  defp alpha_episodes(ctx, request_id) do
+    {:ok, rows} =
+      DB.query(
+        ctx.db,
+        "SELECT statute FROM rail_remedy_episodes WHERE subject=?1 AND statute LIKE 'saved:team:alpha/%' ORDER BY statute",
+        [request_id]
+      )
+
+    List.flatten(rows)
   end
 
   defp spawned_by(ctx, key, parent) do

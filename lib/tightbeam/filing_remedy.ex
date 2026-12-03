@@ -22,7 +22,9 @@ defmodule Tightbeam.FilingRemedy do
   * Statute changed since the remedy was owed, including a new revision of the
     same saved rule: it fires under the installed statute and records a
     `filing_remedy_statute_changed` lifecycle event. The filing already matched
-    when it committed, so conditions are not evaluated again.
+    when it committed, so conditions are not evaluated again. An occurrence
+    whose episode was already claimed keeps that episode's identity, so a
+    retry finds its own claim or settled producer instead of opening another.
 
   A run commits its own effects, so it runs outside a transaction and is at
   least once; the `rail_remedy_episodes` lease and producer identity keep a
@@ -156,9 +158,45 @@ defmodule Tightbeam.FilingRemedy do
               call.verb
             )
 
-        resume(db, rule, request_id, call)
+        resume(db, established_identity(db, statute, rule, request_id), request_id, call)
     end
   end
+
+  # A filing occurrence keeps the episode its first claim opened, even when its
+  # saved statute has a newer revision now: episodes are keyed by the compiled
+  # name, which for a saved rule carries the revision. Without a claim yet, the
+  # occurrence takes the installed revision's name. Installed law names carry no
+  # revision.
+  defp established_identity(
+         db,
+         %{"source" => "saved", "role" => role, "name" => name},
+         rule,
+         request_id
+       ) do
+    prefix = "saved:#{role}/#{name}@"
+
+    {:ok, rows} =
+      DB.query(
+        db,
+        """
+        SELECT statute FROM rail_remedy_episodes
+        WHERE subject=?1 AND substr(statute,1,?3)=?2
+        ORDER BY openedAt DESC
+        """,
+        [request_id, prefix, length(String.codepoints(prefix))]
+      )
+
+    # The rest of the name must be a revision or content digest, so a saved
+    # rule whose own name extends this one never matches.
+    case Enum.find(List.flatten(rows), fn statute ->
+           String.replace_prefix(statute, prefix, "") =~ ~r/\A[0-9a-f]+\z/
+         end) do
+      nil -> rule
+      statute -> %{rule | name: statute}
+    end
+  end
+
+  defp established_identity(_db, _selector, rule, _request_id), do: rule
 
   defp statute_missing(db, statute, request_id, verb) do
     Logger.error(
