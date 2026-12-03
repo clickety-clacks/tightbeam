@@ -1,0 +1,69 @@
+{
+    "account": {
+        "status": 200,
+        "body": {
+            "activity": null,
+            "enabled": true,
+            "harness": "codex",
+            "host": "test-host",
+            "id": "acct_65c5abb4-0250-41f5-9070-4757ebeb777b",
+            "identityReason": null,
+            "kind": "subscription",
+            "label": "default",
+            "lastCheckedAt": null,
+            "lastError": null,
+            "limits": [],
+            "loginReason": "ok",
+            "loginState": "signed_in",
+            "provider": "openai",
+            "rowVersion": 1795572101401,
+            "serving": true,
+            "signedInAt": 1795572101401,
+            "slot": "shared",
+            "switchingEnabled": true,
+            "updatedAt": 1795572101401,
+            "working": true
+        }
+    },
+    "accounts": {
+        "status": 200,
+        "body": {
+            "accounts": [
+                {
+                    "activity": null,
+                    "enabled": true,
+                    "harness": "codex",
+                    "host": "test-host",
+                    "id": "acct_65c5abb4-0250-41f5-9070-4757ebeb777b",
+                    "identityReason": null,
+                    "kind": "subscription",
+                    "label": "default",
+                    "lastCheckedAt": null,
+                    "lastError": null,
+                    "limits": [],
+                    "loginReason": "ok",
+                    "loginState": "signed_in",
+                    "provider": "openai",
+                    "rowVersion": 1795572101401,
+                    "serving": true,
+                    "signedInAt": 1795572101401,
+                    "slot": "shared",
+                    "switchingEnabled": true,
+                    "updatedAt": 1795572101401,
+                    "working": true
+                }
+            ]
+        }
+    },
+    "missing": {
+        "status": 404,
+        "body": {
+            "error": {
+                "code": "ACCOUNT_NOT_FOUND",
+                "message": "Provider account not found."
+            },
+            "resource": "accounts",
+            "schemaVersion": 1
+        }
+    }
+}

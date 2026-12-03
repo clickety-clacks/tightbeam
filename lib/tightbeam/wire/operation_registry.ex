@@ -26,6 +26,8 @@ defmodule Tightbeam.Wire.OperationRegistry do
     {{"POST", "/agent/dispatch"}, "http.agent_dispatch"},
     {{"POST", "/agent/terminal"}, "http.agent_terminal"},
     {{"POST", "/agent/tool-call-observed"}, "http.agent_tool_call_observed"},
+    {{"GET", "/api/accounts"}, "http.api_accounts.list"},
+    {{"GET", "/api/accounts/:account_id"}, "http.api_accounts.get"},
     {{"GET", "/api/streams"}, "http.api_streams.list"},
     {{"GET", "/api/org-options"}, "http.api_org_options.get"},
     {{"GET", "/api/trackable-sessions"}, "http.api_trackable_sessions.list"},
