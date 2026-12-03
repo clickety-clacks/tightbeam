@@ -265,9 +265,18 @@ defmodule Tightbeam.SpinupTest do
     sh = fn command ->
       send(parent, {:command, command})
 
-      if String.contains?(List.last(command), "cat "),
-        do: {JSON.encode!(%{"version" => Tightbeam.Harness.Claude.adapter_version()}), 0},
-        else: {"", 0}
+      script = List.last(command)
+
+      cond do
+        String.contains?(script, "cat ") ->
+          {JSON.encode!(%{"version" => Tightbeam.Harness.Claude.adapter_version()}), 0}
+
+        String.contains?(script, "node -e") ->
+          {"tightbeam adapter patch: already present\n", 0}
+
+        true ->
+          {"", 0}
+      end
     end
 
     assert :ok =
@@ -291,6 +300,7 @@ defmodule Tightbeam.SpinupTest do
     assert List.last(Enum.at(commands, 1)) =~ "tight beam"
     refute Enum.any?(commands, &(hd(&1) in ["scp", "rsync"]))
     assert [%{kind: "spinup", detail: detail}] = EventLog.lifecycle_events(ctx.db)
+    assert detail =~ "claude adapter patch already present"
     assert detail =~ "credentials present"
   end
 
@@ -303,11 +313,16 @@ defmodule Tightbeam.SpinupTest do
       send(parent, {:command, command})
       script = List.last(command)
 
-      if String.contains?(script, "test -x") do
-        check = Agent.get_and_update(checks, &{&1, &1 + 1})
-        if check == 0, do: {"", 1}, else: {"", 0}
-      else
-        {"", 0}
+      cond do
+        String.contains?(script, "test -x") ->
+          check = Agent.get_and_update(checks, &{&1, &1 + 1})
+          if check == 0, do: {"", 1}, else: {"", 0}
+
+        String.contains?(script, "node -e") ->
+          {"tightbeam adapter patch: applied\n", 0}
+
+        true ->
+          {"", 0}
       end
     end
 
@@ -341,7 +356,7 @@ defmodule Tightbeam.SpinupTest do
 
     assert Enum.count(commands, &String.contains?(List.last(&1), "test -x")) == 2
     assert [%{detail: detail}] = EventLog.lifecycle_events(ctx.db)
-    assert detail =~ "deployed adapters"
+    assert detail =~ "deployed adapters; codex adapter patch applied"
   end
 
   test "remote npm failure denies with command output", ctx do
