@@ -57,7 +57,8 @@ defmodule Tightbeam.Application do
 
   defp start_tree(config) do
     with {:ok, supervisor} <- Supervisor.start_link(children(config), root_opts()) do
-      {runtime_children, bind_owner} = Tightbeam.Gateway.runtime_after_preflight(config)
+      {runtime_children, bind_owner} =
+        Tightbeam.Gateway.runtime_after_preflight(config, &capacity_children/1)
 
       {:ok, _pid} =
         Supervisor.start_child(
@@ -75,6 +76,13 @@ defmodule Tightbeam.Application do
       {:ok, supervisor}
     end
   end
+
+  defp capacity_children(%{provider_accounts_enabled: true, db: db} = config) do
+    :ok = Tightbeam.Capacity.Store.ensure_schema(db)
+    [{Tightbeam.Capacity.Service, config}]
+  end
+
+  defp capacity_children(_config), do: []
 
   # AN EXPECTED REFUSAL IS NOT A CRASH.
   #
