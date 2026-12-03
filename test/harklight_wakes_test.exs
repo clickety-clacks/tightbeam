@@ -6,6 +6,7 @@ defmodule Tightbeam.HarklightWakesTest do
     Ephemeral,
     HarklightAgentActions,
     HarklightBounces,
+    HarklightFeedCustody,
     HarklightFollows,
     HarklightItemIds,
     HarklightLifecycle,
@@ -70,6 +71,35 @@ defmodule Tightbeam.HarklightWakesTest do
 
     def handle_call(request, _from, {db, _, _} = state),
       do: {:reply, GenServer.call(db, request, :infinity), state}
+  end
+
+  defmodule BlockedRecoveryDB do
+    use GenServer
+
+    def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
+
+    def init({db, test, handle}), do: {:ok, %{db: db, test: test, handle: handle, blocked: []}}
+
+    def handle_call(
+          {:query, "SELECT sessionKey,host,state FROM harklight_wake_handles WHERE handle=?1",
+           [handle]} = request,
+          {pid, _} = from,
+          %{handle: handle} = state
+        ) do
+      send(state.test, {:recovery_read_blocked, pid})
+      {:noreply, %{state | blocked: [{from, request} | state.blocked]}}
+    end
+
+    def handle_call(:release, _from, state) do
+      for {caller, request} <- state.blocked do
+        GenServer.reply(caller, GenServer.call(state.db, request, 5_000))
+      end
+
+      {:reply, :ok, %{state | handle: nil, blocked: []}}
+    end
+
+    def handle_call(request, _from, state),
+      do: {:reply, GenServer.call(state.db, request, 5_000), state}
   end
 
   @handle "7d737f62-bbd7-4c51-978d-f6ff5b4d8146"
@@ -12501,4 +12531,127 @@ defmodule Tightbeam.HarklightWakesTest do
     assert :ok = HarklightSend.recover_pending(db, runner: runner)
     refute_received {:retried, _}
   end
+
+  test "a blocked recovery read leaves another listener free and repeated recovery crashes hold only its conversation",
+       %{db: db, call: call, session: session} do
+    parent = self()
+    timeout = @manager_event_bound_ms
+    second = Tightbeam.Id.uuid4()
+    proxy = start_supervised!({BlockedRecoveryDB, {db, parent, @handle}})
+    assert :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+
+    listener = fn
+      manager, @handle, _ ->
+        send(parent, {:first_listener, self()})
+
+        receive do
+          :fail -> :ok
+          :recover ->
+            :ok = GenServer.call(manager, {:feed_ready, @handle}, timeout)
+            receive do: (:finish -> :ok)
+        end
+
+      manager, ^second, _ ->
+        :ok =
+          GenServer.call(
+            manager,
+            {:feed_capture, second, 1, [feed_chat(1, "other", "entry")], :baseline},
+            timeout
+          )
+
+        send(parent, {:independent_capture, self()})
+        receive do: (:finish -> :ok)
+    end
+
+    manager =
+      start_supervised!(
+        {HarklightWakes, db: proxy, listener: listener, feed_start_spacing_ms: 1}
+      )
+
+    assert_receive {:first_listener, original}, timeout
+    send(original, :fail)
+    assert_receive {:recovery_read_blocked, blocked}, timeout
+
+    seed_completion_handle(db, session.session_key, second, "other")
+    HarklightWakes.activate(second)
+    assert_receive {:independent_capture, other}, timeout
+    assert Process.alive?(blocked)
+    assert {:ok, [[1]]} =
+             DB.query(db, "SELECT rev FROM harklight_feed_checkpoints WHERE handle=?1", [second])
+
+    Process.exit(blocked, :kill)
+
+    for _ <- 1..3 do
+      assert_receive {:recovery_read_blocked, replacement}, timeout
+      Process.exit(replacement, :kill)
+    end
+
+    await_manager_state(manager, fn state ->
+      state.failures[@handle] == "listener_owner_crash_limit" and
+        not Map.has_key?(state.recovery_owners, @handle)
+    end)
+
+    assert %{outcome: "refused", code: "listener_owner_crash_limit"} =
+             HarklightWakes.restore_listener(db, call, @handle)
+
+    assert Process.alive?(other)
+    refute_received {:first_listener, _}
+    refute_received {:recovery_read_blocked, _}
+
+    :ok = GenServer.call(proxy, :release, timeout)
+    retry = Task.async(fn -> HarklightWakes.retry_command(db, %{params: %{handle: @handle}}) end)
+    assert_receive {:first_listener, resumed}, timeout
+    send(resumed, :recover)
+    assert %{counts: %{listening: 1}} = Task.await(retry, timeout)
+    assert {:ok, []} = DB.query(db, "SELECT handle FROM harklight_feed_stops")
+  end
+
+  test "a refused exit custody read preserves a terminal intent and retires its recovery worker",
+       %{db: db, call: call} do
+    parent = self()
+
+    listener = fn _manager, _handle, _vendor ->
+      send(parent, {:listener_started, self()})
+      receive do: (:finish -> :ok)
+    end
+
+    manager = start_supervised!({HarklightWakes, db: db, listener: listener})
+    assert_receive {:listener_started, worker}, @manager_event_bound_ms
+
+    dir = :sys.get_state(manager, @manager_event_bound_ms).custody_dir
+    key = :crypto.hash(:sha256, @handle) |> Base.encode16(case: :lower)
+    intent = Path.join(dir, key <> ".intent")
+    retained = intent <> ".retained"
+    terminal = {:harklight_failure, {"listener_stopped", "identity_revoked"}, "listen", "revoked"}
+
+    HarklightFeedCustody.remember(dir, @handle, {terminal, System.system_time(:millisecond), true})
+    :ok = HarklightFeedCustody.retry_write(dir, @handle)
+    File.rename!(intent, retained)
+    File.mkdir!(intent)
+
+    send(worker, :finish)
+
+    await_manager_state(manager, fn state ->
+      match?({:read_exit, _, _}, state.retry_actions[@handle])
+    end)
+
+    assert {:error, :eisdir} = HarklightFeedCustody.pending(dir, @handle)
+    assert File.dir?(intent)
+    refute_received {:listener_started, _}
+
+    File.rmdir!(intent)
+    File.rename!(retained, intent)
+
+    await_manager_state(manager, fn state ->
+      state.failures[@handle] == terminal and not Map.has_key?(state.recovery_owners, @handle)
+    end)
+
+    assert %{outcome: "refused", code: "harklight_feed_stopped"} =
+             HarklightWakes.restore_listener(db, call, @handle)
+
+    assert {:ok, [[@handle]]} = DB.query(db, "SELECT handle FROM harklight_feed_stops")
+    refute File.exists?(intent)
+    refute_received {:listener_started, _}
+  end
+
 end
