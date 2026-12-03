@@ -4165,7 +4165,9 @@ defmodule Tightbeam.Wire.RouterTest do
   end
 
   test "coordinator catch-up pages over unreadable holds and keeps owner scope", ctx do
+    owner = "primary-hold-owner"
     other = "other-hold-owner"
+    Devices.add_user(ctx.db, owner, false)
     Devices.add_user(ctx.db, other, false)
 
     file = fn owner, key, at ->
@@ -4184,9 +4186,9 @@ defmodule Tightbeam.Wire.RouterTest do
       request
     end
 
-    first = file.("flynn", "first", 100)
-    broken = file.("flynn", "broken", 200)
-    last = file.("flynn", "last", 300)
+    first = file.(owner, "first", 100)
+    broken = file.(owner, "broken", 200)
+    last = file.(owner, "last", 300)
     _unrelated = file.(other, "hidden", 150)
 
     assert {:ok, _} =
@@ -4202,7 +4204,7 @@ defmodule Tightbeam.Wire.RouterTest do
       })
     end
 
-    first_page = run.("flynn", %{limit: 2})
+    first_page = run.(owner, %{limit: 2})
     assert first_page.status == 200
 
     assert %{
@@ -4218,7 +4220,7 @@ defmodule Tightbeam.Wire.RouterTest do
     assert first_version == first.row_version
     assert broken_id == broken.id
 
-    second_page = run.("flynn", %{limit: 2, cursor: cursor})
+    second_page = run.(owner, %{limit: 2, cursor: cursor})
     assert second_page.status == 200
 
     assert %{"result" => %{"decisionRequests" => [%{"id" => last_id}], "nextCursor" => nil}} =
@@ -4226,7 +4228,7 @@ defmodule Tightbeam.Wire.RouterTest do
 
     assert last_id == last.id
 
-    omitted_only = run.("flynn", %{limit: 1, cursor: %{raisedAt: 100, requestId: first.id}})
+    omitted_only = run.(owner, %{limit: 1, cursor: %{raisedAt: 100, requestId: first.id}})
     assert omitted_only.status == 200
 
     assert %{
@@ -4237,8 +4239,8 @@ defmodule Tightbeam.Wire.RouterTest do
              }
            } = JSON.decode!(omitted_only.resp_body)
 
-    assert run.("flynn", %{limit: 101}).status == 400
-    assert run.("flynn", %{cursor: %{raisedAt: 50}}).status == 400
+    assert run.(owner, %{limit: 101}).status == 400
+    assert run.(owner, %{cursor: %{raisedAt: 50}}).status == 400
   end
 
   test "session and org credentials reserve process:tightbeam while other process origins attribute",
