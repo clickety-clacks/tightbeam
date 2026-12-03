@@ -32,6 +32,7 @@ defmodule Tightbeam.Wakes do
     ConditionFacts,
     DB,
     Escalation,
+    ErrorDiagnostic,
     EventLog,
     Gateway,
     Keyset,
@@ -1012,16 +1013,14 @@ defmodule Tightbeam.Wakes do
         :ok = Txn.exec(txn, "ROLLBACK TO reconcile_notice_source")
         :ok = Txn.exec(txn, "RELEASE reconcile_notice_source")
 
-        Logger.warning(
-          "notice source action deferred for #{wake_id}: #{Exception.message(error)}"
-        )
+        Logger.warning("notice source action deferred: #{ErrorDiagnostic.safe_log_summary(error)}")
 
         {:error, error}
     catch
       kind, reason ->
         :ok = Txn.exec(txn, "ROLLBACK TO reconcile_notice_source")
         :ok = Txn.exec(txn, "RELEASE reconcile_notice_source")
-        Logger.warning("notice source action deferred for #{wake_id}: #{inspect({kind, reason})}")
+        Logger.warning("notice source action deferred: #{ErrorDiagnostic.safe_log_summary({kind, reason})}")
         {:error, {kind, reason}}
     end
   end
@@ -6846,7 +6845,15 @@ defmodule Tightbeam.Wakes do
         :ok
     end
   catch
-    :exit, _reason -> :ok
+    :exit, :noproc ->
+      :ok
+
+    :exit, {:noproc, _call} ->
+      :ok
+
+    :exit, reason ->
+      Logger.warning("notice outcome nudge failed: #{ErrorDiagnostic.safe_log_summary({:exit, reason})}")
+      :ok
   end
 
   def delivery_outcome_committed(_db, _recipient_session_key, _wake_id), do: :ok
@@ -7002,7 +7009,17 @@ defmodule Tightbeam.Wakes do
     cancel_retired_effort_wakes(state.db)
     # Release pre-crash, unclaimed memberships once. Later drains are driven
     # only by recipient readiness and due events.
-    NoticeBatcher.recover(state.db, now(), state.delivery_opts)
+    try do
+      NoticeBatcher.recover(state.db, now(), state.delivery_opts)
+    rescue
+      error ->
+        Logger.warning("notice startup recovery failed: #{ErrorDiagnostic.safe_log_summary(error)}")
+        reraise error, __STACKTRACE__
+    catch
+      kind, reason ->
+        Logger.warning("notice startup recovery failed: #{ErrorDiagnostic.safe_log_summary({kind, reason})}")
+        :erlang.raise(kind, reason, __STACKTRACE__)
+    end
     # Follow-through missed across a restart is repaired by the turn-end
     # sweeper from each finished turn's delivered records.
     {:noreply, state}
@@ -7015,7 +7032,10 @@ defmodule Tightbeam.Wakes do
     case result do
       :overloaded -> Process.send_after(self(), :backfill_wake_delivery, 5_000)
       :more -> Process.send_after(self(), :backfill_wake_delivery, 100)
-      {:error, _error} -> Process.send_after(self(), :backfill_wake_delivery, 5_000)
+      {:error, error} ->
+        Logger.warning("wake delivery backfill retry: #{ErrorDiagnostic.safe_log_summary(error)}")
+        Process.send_after(self(), :backfill_wake_delivery, 5_000)
+
       :done -> :ok
     end
 
@@ -7731,7 +7751,7 @@ defmodule Tightbeam.Wakes do
         true
     end
   rescue
-    error -> internal_delivery_failed(db, wake, Exception.message(error))
+    error -> internal_delivery_failed(db, wake, ErrorDiagnostic.safe_log_summary(error))
   catch
     kind, reason -> internal_delivery_failed(db, wake, inspect({kind, reason}))
   end
@@ -7748,18 +7768,26 @@ defmodule Tightbeam.Wakes do
   defp best_effort_lifecycle(db, kind, subject, detail) do
     EventLog.lifecycle(db, kind, subject, detail)
   rescue
-    _ -> :ok
+    error ->
+      Logger.warning("recording wake delivery failure failed: #{ErrorDiagnostic.safe_log_summary(error)}")
+      :ok
   catch
-    _, _ -> :ok
+    failure_kind, reason ->
+      Logger.warning("recording wake delivery failure failed: #{ErrorDiagnostic.safe_log_summary({failure_kind, reason})}")
+      :ok
   end
 
   defp attempt_delivery(delivery) do
     try do
       {:ok, delivery.()}
     rescue
-      _ -> :retry
+      error ->
+        Logger.warning("wake delivery retry: #{ErrorDiagnostic.safe_log_summary(error)}")
+        :retry
     catch
-      :exit, _ -> :retry
+      :exit, reason ->
+        Logger.warning("wake delivery retry: #{ErrorDiagnostic.safe_log_summary({:exit, reason})}")
+        :retry
     end
   end
 
