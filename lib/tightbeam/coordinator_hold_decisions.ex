@@ -44,6 +44,9 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
     PRIMARY KEY(requestId,holdId)
   );
 
+  """
+
+  @account_ddl """
   CREATE TABLE IF NOT EXISTS account_outage_episodes (
     id TEXT PRIMARY KEY,
     ownerUserId TEXT NOT NULL,
@@ -59,6 +62,7 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
   """
 
   def ensure_schema(db), do: DB.execute(db, @ddl)
+  def ensure_account_schema(db), do: DB.execute(db, @account_ddl)
 
   def start_link(opts),
     do: GenServer.start_link(__MODULE__, opts, name: Keyword.get(opts, :name, __MODULE__))
@@ -126,21 +130,25 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
   end
 
   defp reconcile_owner(txn, owner, at, accounts_enabled) do
-    outages = if accounts_enabled, do: AccountSelection.outages_in_txn(txn, owner, at), else: %{}
-    refresh_account_episodes(txn, owner, outages, at)
+    if AccountSelection.recovery_storage?(txn) do
+      outages = if accounts_enabled, do: AccountSelection.outages_in_txn(txn, owner, at), else: %{}
+      refresh_account_episodes(txn, owner, outages, at)
 
-    coordinator_due =
-      reconcile_coordinator(
-        txn,
-        owner,
-        at,
-        accounts_enabled,
-        open_capacity_request(txn, owner, "account-outage:")
-      )
+      coordinator_due =
+        reconcile_coordinator(
+          txn,
+          owner,
+          at,
+          accounts_enabled,
+          open_capacity_request(txn, owner, "account-outage:")
+        )
 
-    account_due = reconcile_account_requests(txn, owner, at)
+      account_due = reconcile_account_requests(txn, owner, at)
 
-    [coordinator_due, account_due] |> Enum.reject(&is_nil/1) |> Enum.min(fn -> nil end)
+      [coordinator_due, account_due] |> Enum.reject(&is_nil/1) |> Enum.min(fn -> nil end)
+    else
+      reconcile_coordinator(txn, owner, at, false, nil)
+    end
   end
 
   defp reconcile_coordinator(txn, owner, at, accounts_enabled, account_request) do
@@ -308,12 +316,16 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
   end
 
   def account_context_in_txn(txn, %{action_key: "account-outage:" <> _, id: id}) do
-    Txn.q(
-      txn,
-      "SELECT harness,detailJson FROM account_outage_episodes WHERE requestId=?1 ORDER BY harness",
-      [id]
-    )
-    |> decode_account_context()
+    if AccountSelection.recovery_storage?(txn) do
+      Txn.q(
+        txn,
+        "SELECT harness,detailJson FROM account_outage_episodes WHERE requestId=?1 ORDER BY harness",
+        [id]
+      )
+      |> decode_account_context()
+    else
+      []
+    end
   end
 
   def account_context_in_txn(txn, %{status: "open"} = request),
@@ -322,15 +334,19 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
   def account_context_in_txn(_txn, _request), do: []
 
   defp active_account_context(txn, owner) do
-    Txn.q(
-      txn,
-      """
-      SELECT harness,detailJson FROM account_outage_episodes
-      WHERE ownerUserId=?1 AND closedAt IS NULL ORDER BY harness
-      """,
-      [owner]
-    )
-    |> decode_account_context()
+    if AccountSelection.recovery_storage?(txn) do
+      Txn.q(
+        txn,
+        """
+        SELECT harness,detailJson FROM account_outage_episodes
+        WHERE ownerUserId=?1 AND closedAt IS NULL ORDER BY harness
+        """,
+        [owner]
+      )
+      |> decode_account_context()
+    else
+      []
+    end
   end
 
   defp decode_account_context(rows) do
@@ -487,15 +503,25 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
 
   @doc false
   def retry_results_in_txn(txn, id) do
+    {account_columns, account_join} =
+      if AccountSelection.recovery_storage?(txn) do
+        {
+          "json_extract(c.routeJson,'$.accountId'),account.label",
+          "LEFT JOIN provider_accounts account ON account.id=json_extract(c.routeJson,'$.accountId')"
+        }
+      else
+        {"NULL,NULL", ""}
+      end
+
     Txn.q(
       txn,
       """
       SELECT c.harness,CASE WHEN c.host=?2 THEN c.host ELSE h.name END,c.outcome,c.errorExcerpt,
-             json_extract(c.routeJson,'$.accountId'),account.label
+             #{account_columns}
         FROM coordinator_outage_retries r
         JOIN harness_health_recovery_checks c ON c.holdId=r.holdId AND c.cycleId=r.cycleId
         LEFT JOIN hosts h ON h.name=c.host
-        LEFT JOIN provider_accounts account ON account.id=json_extract(c.routeJson,'$.accountId')
+        #{account_join}
         WHERE r.requestId=?1
         ORDER BY c.harness,h.name,c.routeKey,c.holdId
       """,

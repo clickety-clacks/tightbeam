@@ -353,14 +353,24 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
 
   defp notify_operator_retry_in_txn(txn, hold_id, cycle_id, owner, result, at)
        when is_binary(owner) and owner != "system" do
+    {account_label, account_join} =
+      if AccountSelection.recovery_storage?(txn) do
+        {
+          "account.label",
+          "LEFT JOIN provider_accounts account ON account.id=json_extract(check_row.routeJson,'$.accountId')"
+        }
+      else
+        {"NULL", ""}
+      end
+
     rows =
       Txn.q(
         txn,
         """
         SELECT check_row.harness,check_row.host,check_row.model,check_row.outcome,
-               check_row.errorExcerpt,account.label
+               check_row.errorExcerpt,#{account_label}
         FROM harness_health_recovery_checks check_row
-        LEFT JOIN provider_accounts account ON account.id=json_extract(check_row.routeJson,'$.accountId')
+        #{account_join}
         WHERE check_row.holdId=?1 AND check_row.cycleId=?2 ORDER BY check_row.routeKey
         """,
         [hold_id, cycle_id]

@@ -3259,6 +3259,7 @@ defmodule Tightbeam.Schema do
       :ok = Tightbeam.ProviderAccounts.ensure_pointer_schema(db)
       :ok = Tightbeam.HarnessHealth.ModelRateLimit.ensure_account_schema(db)
       :ok = Tightbeam.AccountSelection.ensure_schema(db)
+      :ok = Tightbeam.CoordinatorHoldDecisions.ensure_account_schema(db)
       :ok = Tightbeam.HarnessProcess.ensure_route_park_schema(db)
     end
 

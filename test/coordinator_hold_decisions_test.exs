@@ -45,7 +45,7 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
   @wait %{"label" => "Wait"}
   @retry %{"label" => "Capacity is restored, retry now"}
 
-  setup %{tmp_dir: base_dir} do
+  setup %{tmp_dir: base_dir} = context do
     previous_archetypes = :persistent_term.get(Archetypes, %{})
     rules_dir = Path.join(base_dir, "identity/rules")
     bundle = Path.join(base_dir, "identity/kungfu/fixture")
@@ -73,7 +73,8 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
 
     Rules.load!(base_dir, [])
     db = start_supervised!({DB, path: ":memory:", name: nil})
-    :ok = Tightbeam.Schema.ensure_all(db)
+    :ok =
+      Tightbeam.Schema.ensure_all(db, provider_accounts_enabled: context[:provider_accounts] == true)
     :ok = Wakes.activate_wait_recognition(db)
     Devices.add_user(db, @owner, true)
 
@@ -164,6 +165,7 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
     assert_no_notifications(ctx)
   end
 
+  @tag provider_accounts: true
   test "a model hold follows the serving account for the coordinator decision", ctx do
     session(ctx.db, @main, "generic", "build-host")
 
@@ -197,6 +199,7 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
     assert ModelRateLimit.account_held?(ctx.db, "claude", "build-host", @model, first)
   end
 
+  @tag provider_accounts: true
   test "outage context follows the existing decision without taking its question or floor", ctx do
     session(ctx.db, @main, "generic", "build-host")
     session(ctx.db, @worker, "generic", "build-host")
@@ -257,6 +260,7 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
     assert_no_notifications(ctx)
   end
 
+  @tag provider_accounts: true
   test "an all-out retry adds the missing account to a cycle already checking another", ctx do
     load_recovery_policy(ctx)
     session(ctx.db, @worker, "generic", "build-host")
@@ -336,6 +340,7 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
     assert_no_notifications(ctx)
   end
 
+  @tag provider_accounts: true
   test "off-mode hold and decision name the available manual account", ctx do
     load_recovery_policy(ctx)
     session(ctx.db, @main, "generic", "build-host")
@@ -418,6 +423,7 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
     assert_no_notifications(ctx)
   end
 
+  @tag provider_accounts: true
   test "retry rules the held routes in place and a failed check is readable on the same request",
        ctx do
     load_recovery_policy(ctx)
@@ -466,6 +472,7 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
     assert_no_notifications(ctx)
   end
 
+  @tag provider_accounts: true
   test "a scheduled retry survives scheduler restart and clears the hold after a successful probe",
        ctx do
     load_recovery_policy(ctx)
@@ -558,6 +565,7 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
     end
   end
 
+  @tag provider_accounts: true
   test "one ruling covers each held incident and joins a check already running", ctx do
     load_recovery_policy(ctx)
     session(ctx.db, @main, "generic", "build-host")
@@ -590,6 +598,7 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
     assert_no_notifications(ctx)
   end
 
+  @tag provider_accounts: true
   test "the supported retry ruling succeeds if the route recovered after filing", ctx do
     load_recovery_policy(ctx)
     session(ctx.db, @main, "generic", "build-host")
@@ -649,6 +658,7 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
     refute_received {:harklight_called, _}
   end
 
+  @tag provider_accounts: true
   test "only safe owner work titles and explicit deadlines enter the request", ctx do
     session(ctx.db, @main, "generic", "build-host")
     Org.rename(ctx.db, @main, "Display secret=private-display")
