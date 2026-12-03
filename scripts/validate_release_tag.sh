@@ -56,7 +56,8 @@ if [ "$mode" = --selected-candidate-branch ]; then
     *) echo "release: invalid selected candidate branch ref" >&2; exit 1 ;;
   esac
   git check-ref-format "$selected_ref"
-  branch_head=$(git ls-remote --refs origin "$selected_ref" | awk -v ref="$selected_ref" '$2 == ref {print $1}')
+  remote_refs=$(git ls-remote --exit-code --refs origin "$selected_ref")
+  branch_head=$(printf '%s\n' "$remote_refs" | awk -v ref="$selected_ref" '$2 == ref {print $1}')
   [ "$tagged_sha" = "$branch_head" ] || {
     echo "release: selected candidate is not the exact remote branch head" >&2
     exit 1
