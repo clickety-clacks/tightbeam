@@ -228,8 +228,16 @@ defmodule Tightbeam.DB do
         cond do
           waited >= call_timeout() and stopping?() ->
             case :gen_server.receive_response(id, 0) do
-              {:reply, reply} -> reply
-              _ -> exit({:timeout, {GenServer, :call, [:redacted]}})
+              {:reply, reply} ->
+                reply
+
+              {:error, {reason, _server}} ->
+                cause = ErrorDiagnostic.log_summary(:exit, reason)
+                Logger.warning("database owed-work shutdown recheck failed: #{cause}")
+                exit({:timeout, {GenServer, :call, [:redacted]}})
+
+              _ ->
+                exit({:timeout, {GenServer, :call, [:redacted]}})
             end
 
           waited < report_at ->
@@ -1168,7 +1176,7 @@ defmodule Tightbeam.DB do
       {:reply, :ok, state}
     rescue
       error ->
-        execute_sql!(conn, "ROLLBACK")
+        rollback_with_diagnostic!(conn, "schema preparation", cleanup_class(:error, error))
         {:reply, {:error, error}, state}
     end
   end
@@ -1200,8 +1208,17 @@ defmodule Tightbeam.DB do
       errors ->
         primary =
           case result do
-            {:error, error} -> Exception.message(error)
-            {:ok, _} -> "transaction committed"
+            {:error, error} ->
+              primary_class = cleanup_class(:error, error)
+
+              Logger.warning(
+                "migration PRAGMA restoration failed after transaction failure: #{primary_class}"
+              )
+
+              Exception.message(error)
+
+            {:ok, _} ->
+              "transaction committed"
           end
 
         error = %Error{
@@ -1559,10 +1576,27 @@ defmodule Tightbeam.DB do
   end
 
   defp log_rollback_failure(result) do
-    case DBObservation.sqlite_class(result) do
+    case sqlite_failure_class(result) do
       nil -> Logger.error("transaction rollback failed")
       result_class -> Logger.error("transaction rollback failed (#{result_class})")
     end
+  end
+
+  defp rollback_with_diagnostic!(conn, operation, primary_class) do
+    execute_sql!(conn, "ROLLBACK")
+  catch
+    kind, reason ->
+      rollback_class =
+        case reason do
+          %MatchError{term: result} -> sqlite_failure_class(result) || cleanup_class(kind, reason)
+          _ -> cleanup_class(kind, reason)
+        end
+
+      Logger.warning(
+        "#{operation} rollback failed: primary #{primary_class}, rollback #{rollback_class}"
+      )
+
+      :erlang.raise(kind, reason, __STACKTRACE__)
   end
 
   defp restore_commit_phase(nil), do: Process.delete(@commit_phase_key)
@@ -1616,16 +1650,22 @@ defmodule Tightbeam.DB do
           {:ok, value}
 
         {:error, reason} ->
-          execute_sql!(conn, "ROLLBACK")
+          primary_class = ErrorDiagnostic.log_summary(:error, reason)
+          rollback_with_diagnostic!(conn, "reference fence check", "rejected (#{primary_class})")
           {:error, reason}
 
         other ->
-          execute_sql!(conn, "ROLLBACK")
+          rollback_with_diagnostic!(
+            conn,
+            "reference fence check",
+            "invalid_reference_fence_check"
+          )
+
           {:error, {:invalid_reference_fence_check, other}}
       end
     rescue
       error ->
-        execute_sql!(conn, "ROLLBACK")
+        rollback_with_diagnostic!(conn, "reference fence check", cleanup_class(:error, error))
         {:error, error}
     end
   end
@@ -1666,14 +1706,18 @@ defmodule Tightbeam.DB do
     end
   end
 
-  defp log_statement_release_failure({:error, reason} = failure) do
-    cause = DBObservation.sqlite_class(failure) || ErrorDiagnostic.log_summary(:error, reason)
-    Logger.warning("uncached statement release failed: #{cause}")
+  defp log_statement_release_failure({:error, _reason} = failure) do
+    Logger.warning("uncached statement release failed: #{sqlite_failure_class(failure)}")
   end
 
   defp log_statement_release_failure(_failure) do
     Logger.warning("uncached statement release failed: unexpected result")
   end
+
+  defp sqlite_failure_class({:error, reason} = failure),
+    do: DBObservation.sqlite_class(failure) || ErrorDiagnostic.log_summary(:error, reason)
+
+  defp sqlite_failure_class(failure), do: DBObservation.sqlite_class(failure)
 
   defp prepare_statement(conn, sql) do
     key = {@statement_cache_key, conn}

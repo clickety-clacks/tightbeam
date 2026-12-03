@@ -15,6 +15,10 @@ defmodule Tightbeam.DBErrorDiagnosticsTest do
            "dispatch audit callback failed:",
            "1 dispatch audits could not be recorded:",
            "post-commit handoff transport failed:",
+           "migration PRAGMA restoration failed after transaction failure:",
+           "reference fence check rollback failed:",
+           "schema preparation rollback failed:",
+           "transaction rollback failed",
            "turn "
          ]) do
         send(test, {:diagnostic_log, pid, text})
@@ -132,6 +136,104 @@ defmodule Tightbeam.DBErrorDiagnosticsTest do
     assert summary =~ "exit shutdown: process shut down"
     refute summary =~ @private_text
     refute summary =~ @secret
+  end
+
+  test "a schema preparation rollback failure retains both failure classes" do
+    {:ok, conn} = Exqlite.Sqlite3.open(":memory:")
+    on_exit(fn -> Exqlite.Sqlite3.close(conn) end)
+
+    # The fresh-schema check sees the empty main schema. Its unqualified stamp
+    # insert hits the temp trigger, which has already rolled the transaction back.
+    :ok =
+      Exqlite.Sqlite3.execute(conn, """
+      CREATE TEMP TABLE schema_stamp (shape TEXT, stampedAt INTEGER);
+      CREATE TEMP TRIGGER reject_stamp BEFORE INSERT ON schema_stamp
+      BEGIN SELECT RAISE(ROLLBACK, '#{@private_text} #{@secret}'); END;
+      """)
+
+    state = %{conn: conn, admission: %{stamp: :fresh}}
+
+    assert_raise MatchError, fn ->
+      DB.handle_call({:prepare_schema, true}, {self(), make_ref()}, state)
+    end
+
+    caller = self()
+
+    assert_receive {:diagnostic_log, ^caller,
+                    "schema preparation rollback failed: primary Tightbeam.DB.Error, rollback sqlite_error"},
+                   5_000
+  end
+
+  test "failed migration cleanup records the prior class and still stops the owner" do
+    db = start_temporary_database!()
+    monitor = Process.monitor(db)
+
+    assert {:error, %DB.Error{} = failure} =
+             DB.migration_transaction(db, :restore_failure, [], ["invalid #{@secret}"], fn _ ->
+               raise ArgumentError, @private_text
+             end)
+
+    assert failure.message =~ "pragma restoration failed"
+
+    assert_receive {:diagnostic_log, ^db,
+                    "migration PRAGMA restoration failed after transaction failure: ArgumentError"},
+                   5_000
+
+    assert_receive {:DOWN, ^monitor, :process, ^db, ^failure}, 5_000
+  end
+
+  test "a rollback on a closed connection retains the native category", %{db: db} do
+    assert {:error, %RuntimeError{message: @private_text}} =
+             DB.transaction(db, fn txn ->
+               :ok = Exqlite.Sqlite3.close(txn.conn)
+               raise @private_text
+             end)
+
+    assert_receive {:diagnostic_log, ^db, message}, 5_000
+    assert message == "transaction rollback failed (error connection_closed: connection closed)"
+  end
+
+  for {name, outcome, primary_class} <- [
+        {:rejected, {:error, {:shutdown, @secret}},
+         "rejected (error shutdown: process shut down)"},
+        {:invalid, {:unexpected, @secret}, "invalid_reference_fence_check"},
+        {:raised, :raise, "ArgumentError"}
+      ] do
+    test "a failed fence rollback retains the #{name} classification" do
+      db = start_temporary_database!()
+      monitor = Process.monitor(db)
+      outcome = unquote(Macro.escape(outcome))
+
+      catch_exit(
+        DB.begin_reference_fence(db, ["fixture"], fn txn ->
+          :ok = DB.Txn.exec(txn, "ROLLBACK")
+          if outcome == :raise, do: raise(ArgumentError, @private_text), else: outcome
+        end)
+      )
+
+      expected =
+        "reference fence check rollback failed: primary #{unquote(primary_class)}, rollback sqlite_error"
+
+      assert_receive {:diagnostic_log, ^db, ^expected}, 5_000
+
+      if outcome != :raise do
+        assert_receive {:diagnostic_log, ^db,
+                        "reference fence check rollback failed: primary MatchError, rollback sqlite_error"},
+                       5_000
+      end
+
+      assert_receive {:DOWN, ^monitor, :process, ^db, {%MatchError{}, _stacktrace}}, 5_000
+      refute_receive {:diagnostic_log, ^db, _}, 0
+    end
+  end
+
+  defp start_temporary_database! do
+    start_supervised!(
+      Supervisor.child_spec({DB, path: ":memory:", name: nil},
+        id: :temporary_db,
+        restart: :temporary
+      )
+    )
   end
 
   defp fail_event_writes!(db) do
