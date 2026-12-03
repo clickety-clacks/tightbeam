@@ -1,6 +1,7 @@
 //! Read subscription usage on the credential host. Only normalized capacity or fixed error
 //! codes cross stdout. This command neither refreshes nor writes a credential.
 
+use std::io::{self, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -47,7 +48,10 @@ fn credential(path: &std::path::Path) -> ProbeResult {
             error("CREDENTIAL_UNREADABLE")
         }
     })?;
-    serde_json::from_slice(&raw).map_err(|_| error("CREDENTIAL_REJECTED"))
+    serde_json::from_slice(&raw).map_err(|cause| {
+        warn_parse("credential JSON", cause.classify());
+        error("CREDENTIAL_REJECTED")
+    })
 }
 
 fn usage_agent() -> ureq::Agent {
@@ -178,8 +182,10 @@ fn require_unexpired(expiry: Option<i64>) -> Result<(), Value> {
 fn request(request: ureq::Request) -> ProbeResult {
     match request.call() {
         Ok(response) if response.status() / 100 == 2 => {
-            serde_json::from_reader(response.into_reader())
-                .map_err(|_| error("UPSTREAM_CONTRACT_CHANGED"))
+            serde_json::from_reader(response.into_reader()).map_err(|cause| {
+                warn_parse("upstream response JSON", cause.classify());
+                error("UPSTREAM_CONTRACT_CHANGED")
+            })
         }
         Err(ureq::Error::Status(401 | 403, _)) => Err(error("CREDENTIAL_REJECTED")),
         Err(ureq::Error::Status(429, response)) => Err(json!({
@@ -201,19 +207,40 @@ fn request(request: ureq::Request) -> ProbeResult {
 }
 
 fn retry_after(header: Option<&str>, now: i64) -> i64 {
-    let header = header.unwrap_or_default().trim();
-    if header.bytes().all(|byte| byte.is_ascii_digit()) {
-        if let Ok(seconds) = header.parse::<i64>() {
-            return seconds.clamp(1, i64::MAX / 1000);
-        }
+    let Some(header) = header.map(str::trim) else {
+        return 60;
+    };
+    if !header.is_empty() && header.bytes().all(|byte| byte.is_ascii_digit()) {
+        return match header.parse::<i64>() {
+            Ok(seconds) => seconds.clamp(1, i64::MAX / 1000),
+            Err(cause) => {
+                warn_parse("Retry-After duration", cause.kind());
+                60
+            }
+        };
     }
 
-    DateTime::parse_from_rfc2822(header)
-        .ok()
-        .map(|date| date.timestamp_millis().saturating_sub(now))
-        .filter(|delay| *delay > 0)
-        .map(|delay| (delay - 1) / 1000 + 1)
-        .unwrap_or(60)
+    match DateTime::parse_from_rfc2822(header) {
+        Ok(date) => {
+            let delay = date.timestamp_millis().saturating_sub(now);
+            if delay > 0 {
+                (delay - 1) / 1000 + 1
+            } else {
+                60
+            }
+        }
+        Err(cause) => {
+            warn_parse("Retry-After date", cause.kind());
+            60
+        }
+    }
+}
+
+fn warn_parse(field: &str, category: impl std::fmt::Debug) {
+    let _ = writeln!(
+        io::stderr().lock(),
+        "capacity probe: invalid {field} ({category:?})"
+    );
 }
 
 fn error(code: &str) -> Value {
@@ -270,9 +297,13 @@ fn field(document: &Value, name: &str) -> Result<Option<Value>, ()> {
 
 fn provider_time(value: &Value) -> Option<i64> {
     if let Some(string) = value.as_str() {
-        return DateTime::parse_from_rfc3339(string)
-            .ok()
-            .map(|date| date.timestamp_millis());
+        return match DateTime::parse_from_rfc3339(string) {
+            Ok(date) => Some(date.timestamp_millis()),
+            Err(cause) => {
+                warn_parse("provider timestamp", cause.kind());
+                None
+            }
+        };
     }
     if let Some(integer) = value.as_i64() {
         return if integer.unsigned_abs() > 100_000_000_000 {
@@ -291,12 +322,12 @@ fn codex_subscription(identity: Option<&str>, observed: i64) -> Value {
         .and_then(|claims| {
             ["chatgpt_subscription_last_checked", "iat"]
                 .into_iter()
-                .find_map(|name| {
-                    field(claims, name)
-                        .ok()
-                        .flatten()
-                        .as_ref()
-                        .and_then(provider_time)
+                .find_map(|name| match field(claims, name) {
+                    Ok(value) => value.as_ref().and_then(provider_time),
+                    Err(()) => {
+                        warn_parse("provider statement time", "duplicate field");
+                        None
+                    }
                 })
         })
         .unwrap_or(observed);
@@ -861,13 +892,31 @@ mod tests {
 
     #[test]
     fn retry_after_is_honored_for_duration_and_http_date() {
+        assert_eq!(retry_after(None, 0), 60);
         assert_eq!(retry_after(Some("0"), 0), 1);
         assert_eq!(retry_after(Some("97"), 0), 97);
         assert_eq!(
             retry_after(Some("Thu, 01 Jan 1970 00:02:00 GMT"), 60_001),
             60
         );
-        assert_eq!(retry_after(Some("invalid"), 0), 60);
+        assert_eq!(retry_after(Some("private-invalid-retry-after"), 0), 60);
+        assert_eq!(retry_after(Some("9999999999999999999999"), 0), 60);
+    }
+
+    #[test]
+    fn invalid_and_conflicting_statement_times_keep_the_existing_fallback() {
+        let invalid = json!("private-invalid-statement-time");
+        assert_eq!(provider_time(&invalid), None);
+        assert_eq!(provider_time(&json!("1970-01-01T00:00:05Z")), Some(5_000));
+
+        let payload = json!({
+            "chatgpt_subscription_last_checked": 10,
+            "private_account": { "chatgpt_subscription_last_checked": 20 },
+            "iat": 5
+        });
+        let claims = URL_SAFE_NO_PAD.encode(payload.to_string());
+        let identity = format!("ignored.{claims}.ignored");
+        assert_eq!(codex_subscription(Some(&identity), 99)["observedAt"], 5_000);
     }
 
     fn check_pinned_lachesis_usage_fixtures() {
