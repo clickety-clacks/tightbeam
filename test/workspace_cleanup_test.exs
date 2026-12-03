@@ -99,6 +99,33 @@ defmodule Tightbeam.WorkspaceCleanupTest do
              JSON.decode!(stored)
   end
 
+  test "a cleanup plan query failure keeps its detail out of the warning", ctx do
+    retire(ctx)
+    key = ctx.session.session_key
+
+    assert :ok =
+             DB.execute(
+               ctx.db,
+               "ALTER TABLE artifacts RENAME COLUMN originWorkspace TO origin_fixture"
+             )
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert %{
+                 status: "incomplete",
+                 blockers: [%{reason: "cleanup_plan_failed", detail: detail}],
+                 result_confirmed: false
+               } = WorkspaceCleanup.process_session(ctx.config, ctx.db, key)
+
+        assert detail =~ "originWorkspace"
+      end)
+
+    assert log =~ "workspace cleanup planning failed (sqlite_error)"
+    refute log =~ "originWorkspace"
+    refute log =~ key
+    assert File.dir?(ctx.workspace)
+  end
+
   test "failed runner manifest removal retains the command result", ctx do
     original = System.get_env("TMPDIR")
     System.put_env("TMPDIR", ctx.base)
@@ -464,8 +491,19 @@ defmodule Tightbeam.WorkspaceCleanupTest do
         "CREATE TRIGGER refuse_archive BEFORE UPDATE OF state ON artifacts WHEN NEW.state='archived' BEGIN SELECT RAISE(ABORT,'archive update unavailable'); END"
       )
 
-    assert %{status: "incomplete"} =
-             WorkspaceCleanup.process_session(ctx.config, ctx.db, ctx.session.session_key)
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert %{
+                 status: "incomplete",
+                 blockers: [%{reason: "cleanup_failed", detail: detail}]
+               } = WorkspaceCleanup.process_session(ctx.config, ctx.db, ctx.session.session_key)
+
+        assert detail =~ "archive update unavailable"
+      end)
+
+    assert log =~ "workspace cleanup execution failed (Tightbeam.DB.Error)"
+    refute log =~ "archive update unavailable"
+    refute log =~ archive
 
     assert WorkspaceCleanup.health(ctx.db).count == 1
     refute File.exists?(ctx.workspace)

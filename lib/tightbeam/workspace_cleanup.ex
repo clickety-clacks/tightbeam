@@ -402,22 +402,19 @@ defmodule Tightbeam.WorkspaceCleanup do
             [key, destination]
           )
 
-        report =
-          reap(db,
-            session_key: key,
-            host_name: session.host,
-            host: host,
-            hosts: hosts,
-            workspace: workspace,
-            archive_path: destination,
-            acknowledged_losses: acknowledged,
-            archive_limits: archive_limits(config),
-            runner: Map.get(config, :workspace_cleanup_runner),
-            runner_timeout_ms:
-              Map.get(config, :workspace_cleanup_timeout_ms, @default_runner_timeout_ms)
-          )
-
-        {report, false}
+        reap_with_logged_failure(db,
+          session_key: key,
+          host_name: session.host,
+          host: host,
+          hosts: hosts,
+          workspace: workspace,
+          archive_path: destination,
+          acknowledged_losses: acknowledged,
+          archive_limits: archive_limits(config),
+          runner: Map.get(config, :workspace_cleanup_runner),
+          runner_timeout_ms:
+            Map.get(config, :workspace_cleanup_timeout_ms, @default_runner_timeout_ms)
+        )
       rescue
         error ->
           Logger.warning("workspace cleanup incomplete (#{cleanup_error_class(error)})")
@@ -546,30 +543,38 @@ defmodule Tightbeam.WorkspaceCleanup do
 
   @doc false
   def reap(db, opts) do
+    {report, _cause_logged?} = reap_with_logged_failure(db, opts)
+    report
+  end
+
+  defp reap_with_logged_failure(db, opts) do
     session_key = Keyword.fetch!(opts, :session_key)
 
-    report =
+    {report, cause_logged?} =
       try do
         case DB.transaction(db, fn txn -> cleanup_plan_in_txn(txn, opts) end) do
           {:ok, {:ok, plan}} ->
             run_cleanup_plan(db, plan, opts)
 
           {:ok, {:error, blocker}} ->
-            blocked_report(opts, blocker)
+            {blocked_report(opts, blocker), false}
 
           {:error, reason} ->
-            failed_report(opts, "cleanup_plan_failed", inspect(reason))
+            error = Exception.normalize(:error, reason)
+            Logger.warning("workspace cleanup planning failed (#{cleanup_error_class(error)})")
+            {failed_report(opts, "cleanup_plan_failed", inspect(reason)), true}
         end
       rescue
         error ->
-          failed_report(opts, "cleanup_plan_failed", Exception.message(error))
+          Logger.warning("workspace cleanup planning failed (#{cleanup_error_class(error)})")
+          {failed_report(opts, "cleanup_plan_failed", Exception.message(error)), true}
       catch
         kind, reason ->
-          failed_report(opts, "cleanup_plan_failed", "#{kind}: #{inspect(reason)}")
+          Logger.warning("workspace cleanup planning failed (#{kind})")
+          {failed_report(opts, "cleanup_plan_failed", "#{kind}: #{inspect(reason)}"), true}
       end
-      |> Map.put_new(:session_key, session_key)
 
-    record_report(db, report)
+    {record_report(db, Map.put_new(report, :session_key, session_key)), cause_logged?}
   end
 
   @doc false
@@ -654,22 +659,24 @@ defmodule Tightbeam.WorkspaceCleanup do
             end)
         end
 
-        Map.merge(execution, %{
-          session_key: plan.session_key,
-          host: plan.host_name,
-          workspace: plan.workspace,
-          preserved_artifacts: plan.keep.artifacts
-        })
+        {Map.merge(execution, %{
+           session_key: plan.session_key,
+           host: plan.host_name,
+           workspace: plan.workspace,
+           preserved_artifacts: plan.keep.artifacts
+         }), false}
 
       {:error, blocker} ->
-        blocked_report(opts, blocker)
+        {blocked_report(opts, blocker), false}
     end
   rescue
     error ->
-      failed_report(opts, "cleanup_failed", Exception.message(error))
+      Logger.warning("workspace cleanup execution failed (#{cleanup_error_class(error)})")
+      {failed_report(opts, "cleanup_failed", Exception.message(error)), true}
   catch
     kind, reason ->
-      failed_report(opts, "cleanup_failed", "#{kind}: #{inspect(reason)}")
+      Logger.warning("workspace cleanup execution failed (#{kind})")
+      {failed_report(opts, "cleanup_failed", "#{kind}: #{inspect(reason)}"), true}
   end
 
   defp blocked_report(opts, blocker) do
