@@ -750,8 +750,7 @@ defmodule Tightbeam.HarnessProcess do
 
     ready? =
       if route_park_marker_in_txn?(txn, adapter_key) do
-        not route_unresolved_in_txn?(txn, to_string(harness), host) and
-          not route_close_pending_in_txn?(txn, to_string(harness), host, adapter_key)
+        route_settled_in_txn?(txn, harness, host)
       else
         DB.Txn.q(txn, """
         SELECT 1 FROM harness_park_fence_owners WHERE adapterKey=?1 AND closePending=1
@@ -760,6 +759,14 @@ defmodule Tightbeam.HarnessProcess do
 
     if ready?, do: delete_fence_in_txn(txn, adapter_key)
     :ok
+  end
+
+  def route_settled_in_txn?(txn, harness, host) do
+    adapter_key = key_name({harness, "shared", host})
+    harness = to_string(harness)
+
+    not route_unresolved_in_txn?(txn, harness, host) and
+      not route_close_pending_in_txn?(txn, harness, host, adapter_key)
   end
 
   defp route_close_pending_in_txn?(txn, harness, host, adapter_key) do

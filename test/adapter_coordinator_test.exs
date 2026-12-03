@@ -94,6 +94,8 @@ defmodule Tightbeam.AdapterCoordinatorTest do
   end
 
   test "a route park interrupts an in-flight prompt and closes every account adapter", ctx do
+    :ok = Tightbeam.ProviderAccounts.ensure_schema(ctx.db)
+    :ok = HarnessProcess.ensure_route_park_schema(ctx.db)
     path = Path.join(ctx.test_dir, "fake-acp.js")
 
     File.write!(

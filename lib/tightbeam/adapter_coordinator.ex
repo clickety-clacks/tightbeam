@@ -666,13 +666,20 @@ defmodule Tightbeam.AdapterCoordinator do
     end
   end
 
-  defp explicit_pi_park_error(key, db) do
-    if Tightbeam.Placement.pi_session_adapter?(key) do
-      parent = Tightbeam.Placement.placement_adapter_key(key)
+  defp explicit_pi_park_error({harness, _slot, host} = key, db) do
+    cond do
+      Tightbeam.HarnessProcess.route_parked?(db, key) ->
+        {:error, {:park_fenced, key_name({harness, "shared", host})}}
 
-      if Tightbeam.HarnessProcess.parked?(db, parent) do
-        {:error, {:park_fenced, key_name(parent)}}
-      end
+      Tightbeam.Placement.pi_session_adapter?(key) ->
+        parent = Tightbeam.Placement.placement_adapter_key(key)
+
+        if Tightbeam.HarnessProcess.parked?(db, parent) do
+          {:error, {:park_fenced, key_name(parent)}}
+        end
+
+      true ->
+        nil
     end
   end
 

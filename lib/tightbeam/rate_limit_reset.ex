@@ -218,7 +218,7 @@ defmodule Tightbeam.RateLimitReset do
     key = {Tightbeam.Harness.parse!(harness).id(), "shared", host}
 
     if HarnessProcess.parked_in_txn?(txn, key) and
-         not HarnessProcess.route_unresolved_in_txn?(txn, harness, host) do
+         HarnessProcess.route_settled_in_txn?(txn, harness, host) do
       Txn.q(
         txn,
         """

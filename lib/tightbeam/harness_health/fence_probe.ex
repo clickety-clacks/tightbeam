@@ -23,6 +23,15 @@ defmodule Tightbeam.HarnessHealth.FenceProbe do
     AND (account.kind='subscription' OR (account.kind='api_key' AND account.slot='shared'))
     AND NOT EXISTS (SELECT 1 FROM account_fence_probe_runs run WHERE run.accountId=account.id)
     AND NOT EXISTS (
+      SELECT 1 FROM harness_park_fence_owners owner
+      WHERE owner.closePending=1 AND (
+        owner.adapterKey=fence.adapterKey OR owner.adapterKey IN (
+          SELECT slot.harness || ':' || slot.slot || '@' || slot.host FROM provider_accounts slot
+          WHERE slot.harness=account.harness AND slot.host=account.host
+        )
+      )
+    )
+    AND NOT EXISTS (
       SELECT 1 FROM harness_health_incidents incident
       WHERE incident.harness=account.harness AND incident.host=account.host
         AND incident.state='open' AND incident.failureClass='rate-limit-dead'
@@ -182,6 +191,7 @@ defmodule Tightbeam.HarnessHealth.FenceProbe do
     route = check.route
 
     HarnessProcess.route_parked_in_txn?(txn, key) and
+      HarnessProcess.route_settled_in_txn?(txn, route["harness"], route["host"]) and
       Txn.q(
         txn,
         """
