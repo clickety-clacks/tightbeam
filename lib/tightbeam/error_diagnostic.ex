@@ -540,6 +540,65 @@ defmodule Tightbeam.ErrorDiagnostic do
     _ -> entry |> inspect(limit: 20) |> text()
   end
 
+  @doc """
+  Summarize a failure for a log that cannot carry input or raw error terms.
+  Native messages may render arguments or database contents. Keep the class
+  and use only the input-independent part of known messages.
+  """
+  def safe_log_summary(%{__exception__: true, __struct__: type} = error) do
+    "#{inspect(type)}: #{safe_log_message(error)}"
+  end
+
+  def safe_log_summary({:error, reason}),
+    do: safe_log_summary(Exception.normalize(:error, reason))
+
+  def safe_log_summary({kind, {reason, _call}})
+      when kind in [:exit, :throw] and reason in [:noproc, :timeout],
+      do: safe_log_summary({kind, reason})
+
+  def safe_log_summary({kind, :noproc}) when kind in [:exit, :throw],
+    do: "#{kind}: process unavailable"
+
+  def safe_log_summary({kind, :timeout}) when kind in [:exit, :throw],
+    do: "#{kind}: operation timed out"
+
+  def safe_log_summary({kind, _reason}) when kind in [:exit, :throw],
+    do: "#{kind}: message may contain input"
+
+  def safe_log_summary(_reason), do: "failure: message may contain input"
+
+  defp safe_log_message(%Tightbeam.DB.Error{message: message}) when is_binary(message),
+    do: sqlite_log_message(message) || "SQLite message may contain input"
+
+  # SQLite prepare returns a native error tuple before DB's binding/step
+  # wrapper can raise its own exception.
+  defp safe_log_message(%MatchError{term: {:error, message}}) when is_binary(message),
+    do: sqlite_log_message(message) || "no match of right hand side value"
+
+  defp safe_log_message(%Tightbeam.DB.Timeout{}), do: "database operation timed out"
+
+  defp safe_log_message(%Tightbeam.DB.DeadlineExceeded{}),
+    do: "database transaction deadline exceeded"
+
+  defp safe_log_message(%Tightbeam.DB.Overloaded{}), do: "database owner overloaded"
+  defp safe_log_message(%BadMapError{}), do: "expected a map"
+  defp safe_log_message(%KeyError{}), do: "key not found"
+  defp safe_log_message(%MatchError{}), do: "no match of right hand side value"
+  defp safe_log_message(%CaseClauseError{}), do: "no case clause matched"
+  defp safe_log_message(%FunctionClauseError{}), do: "no function clause matched"
+  defp safe_log_message(%ArgumentError{}), do: "invalid argument"
+  defp safe_log_message(_error), do: "message may contain input"
+
+  defp sqlite_log_message(message) do
+    case Regex.run(
+           ~r/\A(no such (?:table|column|function)|database is (?:locked|busy|malformed)|(?:CHECK|UNIQUE|NOT NULL|FOREIGN KEY) constraint failed)\b/i,
+           message
+         ) do
+      [_, cause] -> cause
+      nil -> nil
+    end
+  end
+
   defp safe_message(exception) do
     Exception.message(exception)
   rescue

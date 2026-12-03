@@ -38,7 +38,8 @@ defmodule Tightbeam.Recognition do
     FOREIGN KEY (recognitionId) REFERENCES pending_recognition(id) ON DELETE CASCADE
   )
   """
-  @data_ddl """
+  # Frozen target of the pending-recognition data-format migration.
+  @format_2_ddl """
   CREATE TABLE pending_recognition (
     id TEXT PRIMARY KEY,
     version INTEGER NOT NULL CHECK(version IN (1,2)),
@@ -52,10 +53,9 @@ defmodule Tightbeam.Recognition do
   # A row whose kind this build does not know waits this long between checks.
   @unknown_kind_recheck_ms 60 * 60_000
   @max_attempts 5
-  @data_format_migration "pending-recognition-data-format/v1"
 
   def ensure_sqlite_schema(conn) do
-    :ok = Exqlite.Sqlite3.execute(conn, @data_ddl)
+    :ok = Exqlite.Sqlite3.execute(conn, @format_2_ddl)
     :ok = Exqlite.Sqlite3.execute(conn, @wait_ddl)
     Exqlite.Sqlite3.execute(conn, @wait_index)
   end
@@ -120,8 +120,13 @@ defmodule Tightbeam.Recognition do
 
            :ok
          end) do
-      {:ok, :ok} -> upgrade_data_format(db, in_memory?)
-      {:error, error} -> raise error
+      {:ok, :ok} ->
+        Enum.each(Tightbeam.Schema.recognition_data_format_upgrades(), fn step ->
+          :ok = apply(__MODULE__, step.transformation, [db, in_memory?, step])
+        end)
+
+      {:error, error} ->
+        raise error
     end
   end
 
@@ -133,8 +138,9 @@ defmodule Tightbeam.Recognition do
   # be unmarked with the current definition, or have neither table after a
   # fixture replaced its bootstrap tables; then both are created. The rewrite and its
   # marker commit together or not at all.
-  defp upgrade_data_format(db, in_memory?) do
-    current = String.trim_trailing(@data_ddl)
+  @doc false
+  def apply_data_format_upgrade(db, in_memory?, %{predecessor: predecessor, target: marker}) do
+    current = String.trim_trailing(@format_2_ddl)
 
     case DB.migration_transaction(
            db,
@@ -145,7 +151,7 @@ defmodule Tightbeam.Recognition do
              case Txn.q(
                     txn,
                     "SELECT 1 FROM supervision_liveness_migrations WHERE migrationId=?1",
-                    [@data_format_migration]
+                    [marker]
                   ) do
                [[1]] ->
                  :ok
@@ -156,11 +162,11 @@ defmodule Tightbeam.Recognition do
                      :ok
 
                    :uninstalled ->
-                     Txn.exec(txn, @data_ddl)
+                     Txn.exec(txn, @format_2_ddl)
                      Txn.exec(txn, @wait_ddl)
                      Txn.exec(txn, @wait_index)
 
-                   :format_1 ->
+                   ^predecessor ->
                      [[version]] = Txn.q(txn, "PRAGMA schema_version")
                      :ok = Txn.exec(txn, "PRAGMA writable_schema = ON")
 
@@ -178,7 +184,7 @@ defmodule Tightbeam.Recognition do
                  Txn.q(
                    txn,
                    "INSERT INTO supervision_liveness_migrations(migrationId,appliedAt,affectedRows,cause,principal) VALUES(?1,?2,0,'release_upgrade','process:tightbeam')",
-                   [@data_format_migration, now()]
+                   [marker, now()]
                  )
 
                  :ok
@@ -193,7 +199,7 @@ defmodule Tightbeam.Recognition do
   @doc false
   def data_format_predecessor!(txn, in_memory?) do
     format_1 = String.trim_trailing(@ddl)
-    current = String.trim_trailing(@data_ddl)
+    current = String.trim_trailing(@format_2_ddl)
 
     case Txn.q(
            txn,
@@ -331,6 +337,12 @@ defmodule Tightbeam.Recognition do
     if Keyword.has_key?(opts, :id), do: nudge_in_txn(txn)
     {id, inserted?}
   end
+
+  @doc false
+  def inline_result(db, {:ok, %Pending{} = pending}, callback, opts, deadline),
+    do: inline(db, pending, callback, opts, deadline)
+
+  def inline_result(_db, result, _callback, _opts, _deadline), do: result
 
   # A duplicate explicit id: the stored row is authoritative and untouched.
   def inline(_db, %Pending{payload: nil} = pending, kind, _opts, _deadline) when is_atom(kind),

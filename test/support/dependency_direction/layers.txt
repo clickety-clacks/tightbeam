@@ -8,6 +8,8 @@ kernel Tightbeam.EventLog
 kernel Tightbeam.Id
 kernel Tightbeam.Idempotency
 kernel Tightbeam.Keyset
+kernel Tightbeam.NoticeProgress
+kernel Tightbeam.NoticeTransition
 kernel Tightbeam.RecordEvents
 kernel Tightbeam.RecordEvents.ShapeError
 kernel Tightbeam.Schema
@@ -34,7 +36,6 @@ core Tightbeam.LaneManager
 core Tightbeam.Ledger
 core Tightbeam.Model
 core Tightbeam.NoticeBatcher
-core Tightbeam.NoticeProgress
 core Tightbeam.NoticeSubmission
 core Tightbeam.Origin
 core Tightbeam.PathNotes
@@ -92,6 +93,7 @@ coordination Tightbeam.Roles
 coordination Tightbeam.SessionPoAssociations
 coordination Tightbeam.WaitLinks
 coordination Tightbeam.WaitReason
+coordination Tightbeam.WorkItemCoverage
 coordination Tightbeam.WorkItemIndicators
 coordination Tightbeam.WorkItemSummary
 coordination Tightbeam.WorkItemWaits

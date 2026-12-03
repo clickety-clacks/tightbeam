@@ -69,6 +69,11 @@ config :tightbeam, :recognition_kinds, %{
   "filing-remedy" => Tightbeam.FilingRemedy.Data
 }
 
+config :tightbeam, :db_owner_adapters,
+  transaction_followups: Tightbeam.Recognition,
+  audit_worker: Tightbeam.DispatchAudit,
+  owner_registrations: [Tightbeam.DispatchAudit, Tightbeam.Recognition, Tightbeam.FilingRemedy]
+
 if config_env() == :test do
   import_config "test.exs"
 end
