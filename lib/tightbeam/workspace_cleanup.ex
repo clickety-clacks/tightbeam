@@ -229,21 +229,37 @@ defmodule Tightbeam.WorkspaceCleanup do
 
     case run_bounded(runner, ["sh", "-c", script], script, "", @default_runner_timeout_ms) do
       {_, 0} ->
-        :ok
+        repoint_relocated_entry(db, old, target)
 
       {_, 3} ->
-        throw({:archive_missing, old, target})
+        Logger.warning(
+          "archive relocation skipped: source #{old} and target #{target} are missing"
+        )
+
+        :missing
 
       {:runner_timeout, timeout_ms} ->
-        raise "archive move timed out after #{timeout_ms}ms"
+        Logger.warning("archive move timed out after #{timeout_ms}ms")
+        :retry
 
-      {:runner_exception, detail} ->
-        raise "archive move runner failed: #{detail}"
+      {:runner_exception, _detail} ->
+        :retry
 
       {output, status} when is_binary(output) and is_integer(status) ->
-        raise "archive move exited with status #{status}: #{String.trim(output)}"
+        Logger.warning("archive move exited with status #{status}")
+        :retry
     end
+  rescue
+    error ->
+      Logger.warning("archive relocation deferred (#{cleanup_error_class(error)})")
+      :retry
+  catch
+    kind, reason ->
+      Logger.warning("archive relocation deferred (#{kind}: #{cleanup_exit_class(reason)})")
+      :retry
+  end
 
+  defp repoint_relocated_entry(db, old, target) do
     {:ok, missing} =
       DB.transaction(db, fn txn ->
         missing =
@@ -289,18 +305,6 @@ defmodule Tightbeam.WorkspaceCleanup do
           do: :missing,
           else: :retry
     end
-  rescue
-    error ->
-      Logger.warning("archive relocation deferred for #{entry}: #{Exception.message(error)}")
-      :retry
-  catch
-    {:archive_missing, old, target} ->
-      Logger.warning("archive relocation skipped: source #{old} and target #{target} are missing")
-      :missing
-
-    kind, error ->
-      Logger.warning("archive relocation deferred for #{entry}: #{kind}: #{inspect(error)}")
-      :retry
   end
 
   defp archive_name(key), do: Base.url_encode64(key, padding: false)
@@ -1222,6 +1226,16 @@ defmodule Tightbeam.WorkspaceCleanup do
 
   defp cleanup_error_class(error), do: inspect(error.__struct__)
 
+  defp cleanup_exit_class({reason, {GenServer, :call, _}}), do: cleanup_exit_class(reason)
+
+  defp cleanup_exit_class({error, _stacktrace}) when is_exception(error),
+    do: cleanup_error_class(error)
+
+  defp cleanup_exit_class(reason) when reason in [:noproc, :timeout, :shutdown, :killed, :normal],
+    do: Atom.to_string(reason)
+
+  defp cleanup_exit_class(_), do: "unclassified reason"
+
   defp current_route(txn, session_key, host_name, requested_workspace, opts) do
     {session_host, session_state} =
       case Txn.q(txn, "SELECT host, state FROM sessions WHERE sessionKey=?1", [session_key]) do
@@ -1461,6 +1475,7 @@ defmodule Tightbeam.WorkspaceCleanup do
         {:runner_exception, detail}
 
       {:exit, reason} ->
+        Logger.warning("Workspace cleanup runner exited (#{cleanup_exit_class(reason)})")
         {:runner_exception, inspect(reason)}
 
       nil ->

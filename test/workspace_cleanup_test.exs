@@ -797,8 +797,16 @@ defmodule Tightbeam.WorkspaceCleanupTest do
       )
 
     worker = start_supervised!({WorkspaceCleanup, config: ctx.config})
-    send(worker, :drain)
-    :sys.get_state(worker)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        send(worker, :drain)
+        :sys.get_state(worker)
+      end)
+
+    assert log =~ "archive relocation deferred (Tightbeam.DB.Error)"
+    refute log =~ "archive repoint unavailable"
+    refute log =~ old_home
     # The moved entry remains discoverable through its old database prefix.
     assert Artifacts.get(ctx.db, artifact.artifact_id).home == old_home
     :ok = DB.execute(ctx.db, "DROP TRIGGER refuse_archive_repoint")
@@ -1263,10 +1271,14 @@ defmodule Tightbeam.WorkspaceCleanupTest do
     Application.put_env(:tightbeam, :archive_dir, Path.join(ctx.base, "destination"))
     on_exit(fn -> Application.delete_env(:tightbeam, :archive_dir) end)
 
-    for {runner, reason} <- [
-          {fn _, _, _ -> raise "archive runner exploded" end, "archive runner exploded"},
-          {fn _, _, _ -> throw(:fixture_runner_stopped) end, "throw: :fixture_runner_stopped"},
-          {fn _, _, _ -> {:runner_timeout, 123} end, "timed out after 123ms"}
+    for {runner, cause, detail} <- [
+          {fn _, _, _ -> raise "archive runner exploded" end, "runner failed (RuntimeError)",
+           "archive runner exploded"},
+          {fn _, _, _ -> throw(:fixture_runner_stopped) end, "runner failed (throw)",
+           "fixture_runner_stopped"},
+          {fn _, _, _ -> {"private-archive-command-output", 23} end, "exited with status 23",
+           "private-archive-command-output"},
+          {fn _, _, _ -> {:runner_timeout, 123} end, "timed out after 123ms", nil}
         ] do
       config = Map.put(ctx.config, :workspace_cleanup_runner, runner)
       {:ok, state} = WorkspaceCleanup.init(config: config)
@@ -1278,9 +1290,9 @@ defmodule Tightbeam.WorkspaceCleanupTest do
           Process.cancel_timer(updated.timer)
         end)
 
-      assert log =~ reason
-      if reason == "archive runner exploded", do: assert(log =~ "runner failed (RuntimeError)")
-      if reason == "throw: :fixture_runner_stopped", do: assert(log =~ "runner failed (throw)")
+      assert log =~ cause
+      if detail, do: refute(log =~ detail)
+      refute log =~ ctx.base
       refute log =~ "String.trim"
     end
   end
