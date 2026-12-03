@@ -445,6 +445,24 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
                    ~r/incompatible pending_recognition_failures/,
                    fn -> Tightbeam.Schema.ensure_all(second) end
     end
+
+    # A historical schema loaded into an in-memory database replaces the table
+    # its connection created. Upgrading it creates the table, so a copy written
+    # to disk afterwards carries the table and its marker together.
+    test "an in-memory database without the record or its marker gains both" do
+      db = start_supervised!({DB, path: ":memory:", name: nil}, id: :historical_in_memory)
+      :ok = Tightbeam.Schema.ensure_all(db)
+      definition = failure_definition(db)
+      :ok = DB.execute(db, "DROP TABLE pending_recognition_failures")
+
+      {:ok, _} =
+        DB.query(db, "DELETE FROM supervision_liveness_migrations WHERE migrationId=?1", [@marker])
+
+      assert {:ok, []} = DB.query(db, @failure_table)
+      :ok = Tightbeam.Schema.ensure_all(db)
+      assert marker_count(db) == 1
+      assert failure_definition(db) == definition
+    end
   end
 
   # A database restored from a shipped release, opened by this build the way

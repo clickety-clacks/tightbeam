@@ -222,9 +222,12 @@ defmodule Tightbeam.Recognition do
                :ok
 
              :missing ->
-               # A private in-memory database created the table with its
-               # connection, so only the marker is owed.
-               unless in_memory?, do: Txn.exec(txn, @failure_ddl)
+               Txn.exec(txn, @failure_ddl)
+               mark_upgrade(txn, marker)
+
+             # A private in-memory database created the table with its
+             # connection, so only the marker is owed.
+             :unmarked ->
                mark_upgrade(txn, marker)
            end
          end) do
@@ -234,10 +237,11 @@ defmodule Tightbeam.Recognition do
   end
 
   @doc """
-  Whether the failure record is in place (`:applied`) or still owed
-  (`:missing`). A table present without its marker, a marker without its table,
-  or a table of another shape is refused. The upgrade plan and boot both read
-  the state here.
+  Whether the failure record is in place (`:applied`) or still owed: no table
+  and no marker (`:missing`), or, in a private in-memory database, the table its
+  connection created without the marker (`:unmarked`). Any other table without
+  its marker, a marker without its table, or a table of another shape is
+  refused. The upgrade plan and boot both read the state here.
   """
   def failure_record_state!(txn, in_memory?, marker) do
     marked? =
@@ -254,9 +258,9 @@ defmodule Tightbeam.Recognition do
         :applied
 
       {false, [[^current]]} when in_memory? ->
-        :missing
+        :unmarked
 
-      {false, []} when not in_memory? ->
+      {false, []} ->
         :missing
 
       {marked?, rows} ->
