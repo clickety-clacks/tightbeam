@@ -120,6 +120,51 @@ defmodule Tightbeam.RecognitionFailureLogTest do
     refute inspect(Tightbeam.SchedulerMisses.health().recent) =~ @secret
   end
 
+  test "an overdue row is counted late by reference, without its values", ctx do
+    id = "row-#{@secret}"
+    kind = "kind-#{@secret}"
+
+    payload =
+      JSON.encode!(%{"kind" => kind, "kindVersion" => 1, "source" => @secret, "facts" => %{}})
+
+    overdue_by = 5 * 60_000
+
+    {:ok, _} =
+      DB.query(
+        ctx.db,
+        "INSERT INTO pending_recognition(id,version,payload,nextAt) VALUES(?1,2,?2,?3)",
+        [id, {:blob, payload}, System.system_time(:millisecond) - overdue_by]
+      )
+
+    before = Tightbeam.SchedulerMisses.health()
+    send(ctx.retry, :check_misses)
+    :sys.get_state(ctx.retry, 30_000)
+    after_check = Tightbeam.SchedulerMisses.health()
+
+    # Counted twice: once overdue, once kept for another build.
+    assert after_check.by_loop.recognition - before.by_loop.recognition == 2
+    recent = Enum.take(after_check.recent, 2)
+
+    assert %{late_ms: late_ms} = Enum.find(recent, &(&1.record_id == digest("ref", id)))
+    assert late_ms >= overdue_by
+    assert Enum.any?(recent, &String.starts_with?(&1.record_id, digest("ref", id) <> " kept: "))
+    refute inspect(recent) =~ @secret
+
+    log = logged()
+    assert log =~ "record=#{digest("ref", id)} late_ms="
+    refute log =~ @secret
+
+    # The row is kept for a build that knows its kind: deferred, nothing spent.
+    assert {:ok, [[0, 0, next_at]]} =
+             DB.query(
+               ctx.db,
+               "SELECT attempts,flagged,nextAt FROM pending_recognition WHERE id=?1",
+               [id]
+             )
+
+    assert next_at > System.system_time(:millisecond)
+  end
+
   # An opaque reference as diagnostics write it, computed here rather than by
   # the module under test.
   defp digest(prefix, value),

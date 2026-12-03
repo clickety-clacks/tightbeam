@@ -772,7 +772,7 @@ defmodule Tightbeam.Recognition do
                          do:
                            Tightbeam.SchedulerMisses.record(
                              :recognition,
-                             id,
+                             Failure.reference(id),
                              max(0, now() - next_at)
                            )
 
