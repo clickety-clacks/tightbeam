@@ -4111,7 +4111,7 @@ defmodule Tightbeam.StateResources do
       expected = item_fields(resource)
 
       expected =
-        if resource == "wakes", do: conditional_fields!(resource, expected, row), else: expected
+        if resource in ["wakes", "sessions"], do: conditional_fields!(resource, expected, row), else: expected
 
       unless Enum.sort(keys) == Enum.sort(expected) do
         raise ArgumentError, "#{resource} public item has an extra or missing field"

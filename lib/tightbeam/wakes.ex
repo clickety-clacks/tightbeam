@@ -3026,7 +3026,7 @@ defmodule Tightbeam.Wakes do
           end
 
         {:remedy, rule, call, _evidence} ->
-          Tightbeam.FilingRemedy.enqueue_in_txn(txn, rule, call)
+          RuleRuntime.enqueue_remedy_in_txn(txn, rule, call)
 
         {:error, rule, message} ->
           EventLog.lifecycle_in_txn(txn, "rule_effect_failed", rule.name, message)

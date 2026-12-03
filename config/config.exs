@@ -78,6 +78,12 @@ config :tightbeam, :harness_switch_context, %{
   ]
 }
 
+# Follow-up kinds whose handlers live above the recognition worker. The worker
+# only looks kinds up by name; this is where the build wires them in.
+config :tightbeam, :recognition_kinds, %{
+  "filing-remedy" => Tightbeam.FilingRemedy.Data
+}
+
 config :tightbeam, :db_owner_adapters,
   transaction_followups: Tightbeam.Recognition,
   audit_worker: Tightbeam.DispatchAudit,

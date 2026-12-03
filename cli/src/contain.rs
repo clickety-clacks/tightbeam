@@ -96,7 +96,8 @@ fn parse(args: &[String]) -> Result<RailExecArgs, String> {
 
 fn run(args: RailExecArgs) -> i32 {
     let mut input = Vec::new();
-    if io::stdin().lock().read_until(b'\n', &mut input).is_err() {
+    if let Err(cause) = io::stdin().lock().read_until(b'\n', &mut input) {
+        report_rail_io(&mut io::stderr(), "read call input", &cause);
         write_wrapper_diagnostic(b"rail-exec/v1 wrapper_input_read io\n");
         return SCRIPT_ERROR;
     }
@@ -279,15 +280,20 @@ fn run_with_input(args: RailExecArgs, input: Vec<u8>) -> i32 {
 
         if started.elapsed() >= args.timeout {
             let pgid = child.id() as libc::pid_t;
-            unsafe {
-                // killpg sends SIGKILL to every process in the child's process group.
-                libc::killpg(pgid, libc::SIGKILL);
+            // killpg sends SIGKILL to every process in the child's process group.
+            if unsafe { libc::killpg(pgid, libc::SIGKILL) } == -1 {
+                let cause = io::Error::last_os_error();
+                if cause.raw_os_error() != Some(libc::ESRCH) {
+                    report_rail_io(&mut io::stderr(), "stop timed-out script group", &cause);
+                }
             }
 
             // Reaped only here, after the signal has gone out. Nothing above this line
             // has ever waited the leader, so the pgid just named was still this
             // wrapper's own — and the kernel could not have handed it to anyone else.
-            let _ = child.wait();
+            if let Err(cause) = child.wait() {
+                report_rail_io(&mut io::stderr(), "reap timed-out script", &cause);
+            }
 
             break true;
         }
@@ -315,22 +321,19 @@ fn run_with_input(args: RailExecArgs, input: Vec<u8>) -> i32 {
         }
     };
 
+    let mut diagnostics = io::stderr();
     let stdin_delivered = match stdin_writer {
         None => true,
-        Some(writer) => matches!(writer.join(), Ok(Ok(()))),
+        Some(writer) => {
+            rail_worker_result(writer.join(), "write script input", &mut diagnostics).is_some()
+        }
     };
-    let stdout = stdout_reader
-        .join()
-        .ok()
-        .and_then(Result::ok)
+    let stdout = rail_worker_result(stdout_reader.join(), "read script stdout", &mut diagnostics)
         .unwrap_or_default();
-    let stderr = stderr_reader
-        .join()
-        .ok()
-        .and_then(Result::ok)
+    let stderr = rail_worker_result(stderr_reader.join(), "read script stderr", &mut diagnostics)
         .unwrap_or_default();
 
-    let _ = io::stderr().write_all(&stderr);
+    let _ = diagnostics.write_all(&stderr);
 
     if !stdin_delivered {
         // The script never received the call it was supposed to judge, so whatever it
@@ -345,7 +348,10 @@ fn run_with_input(args: RailExecArgs, input: Vec<u8>) -> i32 {
     }
 
     if status.success() {
-        let _ = io::stdout().write_all(&stdout);
+        let mut output = io::stdout().lock();
+        if let Err(cause) = output.write_all(&stdout).and_then(|()| output.flush()) {
+            report_rail_io(&mut diagnostics, "forward script stdout", &cause);
+        }
         return PASS;
     }
 
@@ -359,6 +365,32 @@ fn run_with_input(args: RailExecArgs, input: Vec<u8>) -> i32 {
         .unwrap_or(1);
     eprintln!("tightbeam rail-exec child exit: {child_code}");
     SCRIPT_ERROR
+}
+
+fn rail_worker_result<T>(
+    result: thread::Result<io::Result<T>>,
+    operation: &str,
+    diagnostics: &mut impl Write,
+) -> Option<T> {
+    match result {
+        Ok(Ok(value)) => Some(value),
+        Ok(Err(cause)) => {
+            report_rail_io(diagnostics, operation, &cause);
+            None
+        }
+        Err(_panic) => {
+            let _ = writeln!(diagnostics, "rail-exec: {operation} failed (worker panic)");
+            None
+        }
+    }
+}
+
+fn report_rail_io(diagnostics: &mut impl Write, operation: &str, cause: &io::Error) {
+    let _ = writeln!(
+        diagnostics,
+        "rail-exec: {operation} failed ({:?}): {cause}",
+        cause.kind()
+    );
 }
 
 /// Build the child's stdin pipe and push as much of `input` into it as it will hold,
@@ -1240,6 +1272,22 @@ mod tests {
             },
             b"{}\n".to_vec(),
         )
+    }
+
+    #[test]
+    fn reader_io_and_panic_keep_empty_output_and_distinct_diagnostics() {
+        let mut diagnostics = Vec::new();
+        let error = io::Error::from_raw_os_error(libc::EIO);
+        let read: thread::Result<io::Result<Vec<u8>>> = Ok(Err(error));
+        let panic: thread::Result<io::Result<Vec<u8>>> = Err(Box::new("private-panic-payload"));
+        assert!(rail_worker_result(read, "read script stdout", &mut diagnostics).is_none());
+        assert!(rail_worker_result(panic, "read script stderr", &mut diagnostics).is_none());
+
+        let warning = String::from_utf8(diagnostics).unwrap();
+        assert!(warning.contains("read script stdout failed ("));
+        assert!(warning.contains(&io::Error::from_raw_os_error(libc::EIO).to_string()));
+        assert!(warning.contains("read script stderr failed (worker panic)"));
+        assert!(!warning.contains("private-panic-payload"));
     }
 
     #[test]

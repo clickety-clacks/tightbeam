@@ -54,6 +54,7 @@ impl CommandContext {
                 action: AccountAction::List | AccountAction::Show(_),
                 ..
             }
+            | Capacity { .. }
             | SessionConnect { .. }
             | SessionDiagnose { .. } => {
                 return None;
@@ -357,6 +358,7 @@ fn dispatch_effect(command: &Command) -> EffectContract {
         IdentityCurrent
         | GithubAuthCheck { .. }
         | SessionConnect { .. }
+        | Capacity { .. }
         | Accounts {
             action: AccountAction::List | AccountAction::Show(_),
             ..

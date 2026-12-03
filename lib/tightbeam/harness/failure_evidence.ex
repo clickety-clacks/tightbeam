@@ -1,5 +1,6 @@
 defmodule Tightbeam.Harness.FailureEvidence do
   @moduledoc false
+  require Logger
 
   # Keep historical text and error-carrier behavior for turns without
   # provider-specific evidence. The selected adapter alone may give its
@@ -356,7 +357,14 @@ defmodule Tightbeam.Harness.FailureEvidence do
     try do
       JSON.encode!(evidence)
     rescue
-      _ -> inspect(evidence, limit: 50, printable_limit: 4_000)
+      error ->
+        unless match?(%Protocol.UndefinedError{protocol: JSON.Encoder}, error) do
+          Logger.warning(
+            "Harness failure evidence JSON encoding failed: #{ErrorDiagnostic.log_summary(:error, error)}"
+          )
+        end
+
+        inspect(evidence, limit: 50, printable_limit: 4_000)
     end
   end
 
