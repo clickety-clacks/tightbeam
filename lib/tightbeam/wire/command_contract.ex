@@ -33,7 +33,8 @@ defmodule Tightbeam.Wire.CommandContract do
           target: :none | %{kinds: [String.t()], required: boolean()},
           effects: [String.t()],
           params: %{String.t() => param()},
-          exactly_one: [[String.t()]]
+          exactly_one: [[String.t()]],
+          strict: boolean()
         }
 
   defmodule Parser do
@@ -50,7 +51,7 @@ defmodule Tightbeam.Wire.CommandContract do
       "object" => :object,
       "array" => :array
     }
-    @command_fields ~w(surface callers target effects params exactlyOne)
+    @command_fields ~w(surface callers target effects params exactlyOne strict)
     @required_command_fields ~w(surface callers target effects params)
     @param_fields ~w(type flag positional required handler substrateOnly)
     @max_name_length 64
@@ -93,7 +94,8 @@ defmodule Tightbeam.Wire.CommandContract do
            {:ok, target} <- target(spec["target"], verb),
            {:ok, effects} <- strings(spec["effects"], "#{verb}.effects"),
            {:ok, params} <- params(spec["params"], surface, verb),
-           {:ok, exactly_one} <- exactly_one(Map.get(spec, "exactlyOne", []), params, verb) do
+           {:ok, exactly_one} <- exactly_one(Map.get(spec, "exactlyOne", []), params, verb),
+           {:ok, strict} <- strict(Map.get(spec, "strict", false), verb) do
         {:ok,
          %{
            verb: verb,
@@ -102,12 +104,16 @@ defmodule Tightbeam.Wire.CommandContract do
            target: target,
            effects: effects,
            params: params,
-           exactly_one: exactly_one
+           exactly_one: exactly_one,
+           strict: strict
          }}
       end
     end
 
     defp command(verb, _spec), do: {:error, "#{verb}: expected an object"}
+
+    defp strict(strict, _verb) when is_boolean(strict), do: {:ok, strict}
+    defp strict(_strict, verb), do: {:error, "#{verb}.strict: expected a boolean"}
 
     defp verb_name(verb) do
       if short_name?(verb) and verb =~ ~r/\A[a-z][a-z0-9_-]*\z/,
@@ -206,6 +212,7 @@ defmodule Tightbeam.Wire.CommandContract do
              end),
            :ok <- distinct(parsed, :flag, "#{verb}.params: flag"),
            :ok <- distinct(parsed, :positional, "#{verb}.params: positional"),
+           :ok <- positions(parsed, verb),
            :ok <- distinct(parsed, :router_key, "#{verb}.params: underscored name") do
         {:ok, Map.new(parsed, fn {wire, param} -> {wire, Map.delete(param, :router_key)} end)}
       end
@@ -238,6 +245,9 @@ defmodule Tightbeam.Wire.CommandContract do
            true <-
              not (flag != nil and positional != nil) ||
                {:error, "#{path}: flag and positional are exclusive"},
+           true <-
+             not (type == :boolean and positional != nil) ||
+               {:error, "#{path}: a boolean is a flag, never a position"},
            true <-
              not (substrate_only and (cli_spelling? or required == true)) ||
                {:error,
@@ -293,6 +303,30 @@ defmodule Tightbeam.Wire.CommandContract do
 
     # Every name becomes an atom or a CLI word; both readers cap it the same way.
     defp short_name?(name), do: is_binary(name) and byte_size(name) <= @max_name_length
+
+    # Positions run 1, 2, 3 with no gap, and a required one never follows an optional
+    # one, so the CLI can tell which positional word is which.
+    defp positions(params, verb) do
+      positional =
+        params |> Map.values() |> Enum.filter(& &1.positional) |> Enum.sort_by(& &1.positional)
+
+      positional
+      |> Enum.with_index(1)
+      |> Enum.reduce_while(:ok, fn {param, index}, :ok ->
+        previous = if index > 1, do: Enum.at(positional, index - 2)
+
+        cond do
+          param.positional != index ->
+            {:halt, {:error, "#{verb}.params: positions must run 1, 2, 3 with no gap"}}
+
+          param.required == true and previous != nil and previous.required != true ->
+            {:halt, {:error, "#{verb}.params: a required position cannot follow an optional one"}}
+
+          true ->
+            {:cont, :ok}
+        end
+      end)
+    end
 
     defp distinct(params, field, path) do
       values = params |> Map.values() |> Enum.map(& &1[field]) |> Enum.reject(&is_nil/1)
@@ -351,6 +385,105 @@ defmodule Tightbeam.Wire.CommandContract do
   @doc "The described command for a wire verb."
   @spec fetch(String.t()) :: {:ok, command()} | :error
   def fetch(verb), do: Map.fetch(@commands, verb)
+
+  @doc """
+  What the router takes from the description: the verbs each credential set
+  admits, the untargeted verbs, each verb's parameter keys, aliases and
+  substrate-only keys, and the verbs that refuse unknown parameters.
+
+  A shape the router cannot enforce yet is refused, so a description never
+  promises more than the router does: callers must be session and organization
+  (the agent allow-list) or organization and device (read markers), and a typed
+  target must be the router's generic one, an optional sessionKey, role or userId.
+  """
+  @spec router_entries(%{String.t() => command()}) :: {:ok, map()} | {:error, String.t()}
+  def router_entries(commands \\ @commands) do
+    empty = %{
+      verbs: [],
+      agent_verbs: [],
+      read_marker_verbs: [],
+      non_target_verbs: [],
+      strict_verbs: [],
+      param_keys: %{},
+      param_aliases: %{},
+      substrate_only_params: %{}
+    }
+
+    commands
+    |> Enum.sort_by(&elem(&1, 0))
+    |> Enum.reduce_while({:ok, empty}, fn {verb, command}, {:ok, acc} ->
+      with {:ok, allow_list} <- router_allow_list(command),
+           :ok <- router_target(command) do
+        {:cont, {:ok, add_router_entry(acc, verb, command, allow_list)}}
+      else
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
+  end
+
+  @doc """
+  One router table with described verbs taken from the description alone: a
+  hand-written entry for a described verb is dropped, so a stale declaration
+  cannot keep a removed parameter or an old caller set alive. Entries for
+  undescribed verbs are kept as written.
+  """
+  @spec override(list() | map(), map(), atom()) :: list() | map()
+  def override(hand, entries, table) when is_list(hand),
+    do: (hand -- entries.verbs) ++ Map.fetch!(entries, table)
+
+  def override(hand, entries, table) when is_map(hand),
+    do: hand |> Map.drop(entries.verbs) |> Map.merge(Map.fetch!(entries, table))
+
+  defp router_allow_list(%{callers: callers, verb: verb}) do
+    case Enum.sort(callers) do
+      [:organization, :session] ->
+        {:ok, :agent_verbs}
+
+      [:device, :organization] ->
+        {:ok, :read_marker_verbs}
+
+      _ ->
+        {:error,
+         "#{verb}: the router admits session and organization, or organization and device"}
+    end
+  end
+
+  defp router_target(%{target: :none}), do: :ok
+
+  defp router_target(%{target: %{kinds: kinds, required: false}}) when length(kinds) == 3,
+    do: :ok
+
+  defp router_target(%{verb: verb}),
+    do:
+      {:error,
+       "#{verb}: the router enforces a typed target only as an optional sessionKey, role or userId"}
+
+  defp add_router_entry(acc, verb, command, allow_list) do
+    {substrate, callable} = command.params |> Map.values() |> Enum.split_with(& &1.substrate_only)
+    router_atom = &String.to_atom(router_key(&1.wire))
+
+    aliases =
+      for param <- callable,
+          router_atom.(param) != param.handler,
+          into: %{},
+          do: {router_atom.(param), param.handler}
+
+    acc
+    |> Map.update!(:verbs, &(&1 ++ [verb]))
+    |> Map.update!(allow_list, &(&1 ++ [verb]))
+    |> Map.update!(:non_target_verbs, &if(command.target == :none, do: &1 ++ [verb], else: &1))
+    |> Map.update!(:strict_verbs, &if(command.strict, do: &1 ++ [verb], else: &1))
+    |> put_in([:param_keys, verb], callable |> Enum.map(router_atom) |> Enum.sort())
+    |> put_nonempty(:param_aliases, verb, aliases)
+    |> put_nonempty(
+      :substrate_only_params,
+      verb,
+      substrate |> Enum.map(router_atom) |> Enum.sort()
+    )
+  end
+
+  defp put_nonempty(acc, _field, _verb, empty) when empty == %{} or empty == [], do: acc
+  defp put_nonempty(acc, field, verb, value), do: put_in(acc, [field, verb], value)
 
   @doc """
   The router-facing name of a wire parameter: the underscored wire name, the key the
