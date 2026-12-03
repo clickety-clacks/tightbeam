@@ -2848,7 +2848,8 @@ defmodule Tightbeam.Schema do
           if Tightbeam.Escalation.coordinator_operator_schema_current?(ddl),
             do: :current,
             else: :predecessor
-        end)
+        end),
+      work_item_close_reason: column_shape(table_columns.("work_items"), ["closeReason"])
     }
   end
 

@@ -837,14 +837,14 @@ defmodule Tightbeam.WorkItemsTest do
     assert {:ok, [[2]]} =
              DB.query(ctx.db, "SELECT COUNT(*) FROM assignments WHERE workItemId=?1", [item.id])
 
-    for verb <- ["work-item-close", "work-item-icebox"] do
+    for {verb, reason} <- [{"work-item-close", "canceled"}, {"work-item-icebox", "Parked"}] do
       item = create(ctx, principal, %{title: "Park work"})
 
       assert %{ok: true} =
                WorkItems.__handle__(
                  ctx.db,
                  verb,
-                 call(verb, principal, %{work_item_id: item.id, reason: "Parked"})
+                 call(verb, principal, %{work_item_id: item.id, reason: reason})
                )
 
       assert %{workItem: %{deliveryOwnerSessionKey: ^owner}} =
