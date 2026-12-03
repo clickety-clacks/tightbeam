@@ -3949,6 +3949,321 @@ defmodule Tightbeam.RulesTest do
     GenServer.stop(db)
   end
 
+  for enabled <- [false, true] do
+    @subtree_rules_enabled enabled
+
+    test "AC6a queue findings retain their wake contracts with subtree rules #{enabled}", ctx do
+      set_notice_subtree_rules(@subtree_rules_enabled)
+      holder = engineering_session(ctx.db, "queue-holder", "carla", archetype: "coder")
+      sender = engineering_session(ctx.db, "queue-sender", "carla", archetype: "coder")
+      opened = assignment(ctx, holder.session_key, {:user, "carla"})
+      item = "wi_queue_notice_contract"
+      attach_work_item(ctx, opened.id, item)
+      load_ac6a_rules(ctx)
+
+      enqueue = fn attrs ->
+        Ledger.enqueue(
+          ctx.db,
+          Map.merge(
+            %{
+              session_key: holder.session_key,
+              assignment_id: opened.id,
+              prompt: "Queued work"
+            },
+            attrs
+          )
+        )
+      end
+
+      sender_origin = "session:#{sender.session_key}"
+
+      sender_rows =
+        for index <- 1..3 do
+          assert {:ok, seq} = enqueue.(%{message_id: "sender-#{index}", origin: sender_origin})
+          seq
+        end
+
+      # Coalesce the sender enqueues into a single crossing millisecond
+      # before backlog makes them eligible for a flood notice.
+      assert {:ok, []} =
+               DB.query(
+                 ctx.db,
+                 "UPDATE turns SET createdAt=(SELECT createdAt FROM turns WHERE seq=?1) WHERE origin=?2",
+                 [hd(sender_rows), sender_origin]
+               )
+
+      for index <- 1..16 do
+        assert {:ok, _} = enqueue.(%{message_id: "seed-#{index}", origin: "process:seed"})
+      end
+
+      backlog = "ac6a-queue-backlog"
+      flood = "ac6a-sender-flood"
+      assert notice_count(ctx.db, "remedy:#{backlog}") == 0
+      assert notice_count(ctx.db, "remedy:#{flood}") == 0
+
+      # The enqueue that makes the queue backlogged is protected traffic. The
+      # backlog falls back to the holder and the flood identifies a prior sender.
+      before = System.system_time(:millisecond)
+
+      assert {:ok, trigger} =
+               enqueue.(%{
+                 message_id: "protected-trigger",
+                 wake_id: "protected-source",
+                 request_ref: "decision:protected",
+                 origin: "process:protected"
+               })
+
+      after_enqueue = System.system_time(:millisecond)
+
+      assert {:ok, [[crossed_at, "queued", "decision:protected"]]} =
+               DB.query(ctx.db, "SELECT createdAt,status,requestRef FROM turns WHERE seq=?1", [
+                 trigger
+               ])
+
+      episode = "queue:#{holder.session_key}:#{crossed_at}"
+      backlog_id = historical_review_wake_id(backlog, holder.session_key, "backlog:#{episode}")
+
+      flood_id =
+        historical_review_wake_id(
+          flood,
+          sender.session_key,
+          "flood:#{episode}:#{hd(sender_rows)}"
+        )
+
+      backlog_wake = Wakes.get(ctx.db, backlog_id)
+      flood_wake = Wakes.get(ctx.db, flood_id)
+
+      assert_notice_wake_contract(
+        backlog_wake,
+        holder.session_key,
+        opened.id,
+        item,
+        before,
+        after_enqueue
+      )
+
+      assert_notice_wake_contract(
+        flood_wake,
+        sender.session_key,
+        opened.id,
+        item,
+        before,
+        after_enqueue
+      )
+
+      assert %{origin: "remedy:#{backlog}", creator_session_key: nil} ==
+               Map.take(backlog_wake, [:origin, :creator_session_key])
+
+      assert %{origin: "remedy:#{flood}", creator_session_key: sender.session_key} ==
+               Map.take(flood_wake, [:origin, :creator_session_key])
+
+      transition =
+        operational_notice_transition(
+          "queued_turn",
+          trigger,
+          holder.session_key,
+          "process:protected",
+          "process:protected",
+          opened.id,
+          item
+        )
+
+      replay_operational_notice(ctx.db, transition)
+      assert Wakes.get(ctx.db, backlog_id) == backlog_wake
+      assert Wakes.get(ctx.db, flood_id) == flood_wake
+
+      # The holder's notice waits behind the work that made it backlogged.
+      for _ <- 1..20 do
+        assert {:ok, claimed} = Ledger.claim_next(ctx.db, holder.session_key, "drain-queue")
+        finish_claim(ctx.db, claimed)
+      end
+
+      scheduler = start_rule_notice_scheduler(ctx.db)
+      assert :ok = Wakes.fire_due(scheduler)
+      _ = Tightbeam.NoticeBatcher.recover(ctx.db, System.system_time(:millisecond) + 60_000)
+      replay_operational_notice(ctx.db, transition)
+      assert :ok = Wakes.fire_due(scheduler)
+      assert_single_rule_notice_delivery(ctx.db, backlog_wake)
+      assert_single_rule_notice_delivery(ctx.db, flood_wake)
+    end
+
+    test "AC6a unassigned stretches retain their routing and decision with subtree rules #{enabled}",
+         ctx do
+      set_notice_subtree_rules(@subtree_rules_enabled)
+      assert %{user_id: "carla"} = Devices.add_user(ctx.db, "carla", false)
+      holder = engineering_session(ctx.db, "stretch-holder", "carla", archetype: "coder")
+      unowned = engineering_session(ctx.db, "stretch-unowned", "carla", archetype: "coder")
+
+      opener =
+        engineering_session(ctx.db, Org.personal_session_key("carla"), "carla", kind: "main")
+
+      item = "wi_stretch_notice_contract"
+      create_work_item(ctx, item)
+
+      opened =
+        assignment(ctx, holder.session_key, {:session, opener.session_key}, work_item_id: item)
+
+      assert %{outcome: "revoked"} =
+               Assignments.__handle__(
+                 ctx.db,
+                 "revoke-assignment",
+                 p3_call("revoke-assignment", {:user, "carla"}, %{
+                   assignment_id: opened.id,
+                   reason: "Start an unassigned stretch"
+                 })
+               )
+
+      assert {:ok, [[closed_at]]} =
+               DB.query(ctx.db, "SELECT closedAt FROM assignments WHERE id=?1", [opened.id])
+
+      load_ac6a_rules(ctx)
+
+      claim = fn session, assignment_id ->
+        before = System.system_time(:millisecond)
+
+        assert {:ok, seq} =
+                 Ledger.enqueue(ctx.db, %{
+                   session_key: session.session_key,
+                   origin: "session:#{session.session_key}",
+                   assignment_id: assignment_id,
+                   message_id: "start-#{session.session_key}",
+                   wake_id: "source-#{session.session_key}",
+                   prompt: "Work started by the agent"
+                 })
+
+        assert {:ok, %{seq: ^seq}} =
+                 Ledger.claim_next(ctx.db, session.session_key, "claim-stretch")
+
+        {seq, before, System.system_time(:millisecond)}
+      end
+
+      {routed_seq, before, after_claim} = claim.(holder, opened.id)
+      rule = "ac6a-unassigned-agent-turn"
+      key = "unassigned:after-assignment:#{opened.id}:#{closed_at}"
+      id = historical_review_wake_id(rule, opener.session_key, key)
+      wake = Wakes.get(ctx.db, id)
+      assert_notice_wake_contract(wake, opener.session_key, opened.id, item, before, after_claim)
+
+      assert %{origin: "remedy:#{rule}", creator_session_key: nil} ==
+               Map.take(wake, [:origin, :creator_session_key])
+
+      replay_operational_notice(
+        ctx.db,
+        operational_notice_transition(
+          "running_turn",
+          routed_seq,
+          holder.session_key,
+          "session:#{holder.session_key}",
+          "process:tightbeam",
+          opened.id,
+          item
+        )
+      )
+
+      assert Wakes.get(ctx.db, id) == wake
+      assert notice_count(ctx.db, wake.origin) == 1
+
+      {unowned_seq, before, after_claim} = claim.(unowned, nil)
+      raiser = "session:#{unowned.session_key}"
+
+      action_key =
+        :crypto.hash(:sha256, [
+          rule,
+          <<0>>,
+          unowned.session_key,
+          <<0>>,
+          "initial:#{unowned.session_key}"
+        ])
+        |> Base.encode16(case: :lower)
+
+      query = """
+      SELECT id,status,raiserId,raiserSessionKey,actionKey,raisedAt,deadlineAt
+      FROM decision_requests WHERE kind='operator'
+      """
+
+      assert {:ok, [[request_id, "open", ^raiser, unowned_key, ^action_key, raised_at, deadline]]} =
+               decision = DB.query(ctx.db, query)
+
+      assert unowned_key == unowned.session_key
+      assert raised_at in before..after_claim
+
+      assert deadline - raised_at ==
+               Application.get_env(:tightbeam, :escalation_decision_deadline_ms, 86_400_000)
+
+      assert {:ok, [[deadline_id, target, ^deadline, 0]]} =
+               DB.query(
+                 ctx.db,
+                 "SELECT wakeId, sessionKey, dueAt, targetGate FROM wakes WHERE prompt LIKE ?1",
+                 ["%#{request_id}%"]
+               )
+
+      assert target == opener.session_key
+      deadline_wake = Wakes.get(ctx.db, deadline_id)
+
+      replay_operational_notice(
+        ctx.db,
+        operational_notice_transition(
+          "running_turn",
+          unowned_seq,
+          unowned.session_key,
+          raiser,
+          "process:tightbeam",
+          nil,
+          nil
+        )
+      )
+
+      assert DB.query(ctx.db, query) == decision
+      assert Wakes.get(ctx.db, deadline_id) == deadline_wake
+      assert notice_count(ctx.db, wake.origin) == 1
+    end
+  end
+
+  defp set_notice_subtree_rules(enabled) do
+    previous = Application.fetch_env(:tightbeam, :subtree_rules)
+    Application.put_env(:tightbeam, :subtree_rules, enabled)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, :subtree_rules, value)
+        :error -> Application.delete_env(:tightbeam, :subtree_rules)
+      end
+    end)
+  end
+
+  defp assert_notice_wake_contract(wake, target, assignment, item, before, after_trigger) do
+    assert %{
+             state: "pending",
+             session_key: ^target,
+             assignment_id: ^assignment,
+             work_item_id: ^item,
+             due_at: due_at,
+             summon: true
+           } = wake
+
+    assert due_at in before..after_trigger
+  end
+
+  defp operational_notice_transition(domain, seq, session, caller, principal, assignment, item) do
+    %{
+      verb: "wake",
+      domain: domain,
+      row_id: seq,
+      owner_user_id: "carla",
+      principal: principal,
+      bindings: %{
+        sessionKey: session,
+        callerOrigin: caller,
+        assignmentId: assignment,
+        workItemId: item
+      }
+    }
+  end
+
+  defp replay_operational_notice(db, transition) do
+    assert {:ok, :ok} = DB.transaction(db, &Wakes.row_commit_in_txn(&1, [transition]))
+  end
+
   test "AC6a backlog crosses at 20, preserves protected traffic, and replays without a notice loop",
        ctx do
     holder = engineering_session(ctx.db, "ac6a-backlog-self-holder", "carla", archetype: "coder")
