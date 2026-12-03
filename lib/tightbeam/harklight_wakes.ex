@@ -1434,13 +1434,13 @@ defmodule Tightbeam.HarklightWakes do
        refs: %{},
        failures: %{},
        pending_failures: %{},
-       attempts: %{},
        owner_crashes: %{},
        retry_waiters: %{},
        starts_in_flight: MapSet.new(),
        manual_starts: MapSet.new(),
        retry_timers: %{},
        recovery_checks: %{},
+       recovery_owners: %{},
        outage_timers: %{},
        outage_notice_delay: Keyword.get(opts, :outage_notice_delay_ms, 600_000),
        wall_now: Keyword.get(opts, :wall_now, fn -> System.system_time(:millisecond) end),
@@ -1484,10 +1484,9 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  def handle_info({ref, {:recovery_checked, handle, decision}}, state) do
+  def handle_info({:recovery_checked, handle, ref, decision}, state) do
     case Map.get(state.recovery_checks, handle) do
       {^ref, _gate} ->
-        Process.demonitor(ref, [:flush])
         state = %{state | recovery_checks: Map.delete(state.recovery_checks, handle)}
         {:noreply, apply_recovery_decision(state, handle, decision)}
 
@@ -1579,10 +1578,9 @@ defmodule Tightbeam.HarklightWakes do
         end
 
       {nil, _} ->
-        case Enum.find(state.recovery_checks, fn {_handle, {monitor, _}} -> monitor == ref end) do
+        case Enum.find(state.recovery_owners, fn {_handle, {_pid, monitor}} -> monitor == ref end) do
           {handle, _} ->
-            state = %{state | recovery_checks: Map.delete(state.recovery_checks, handle)}
-            {:noreply, apply_recovery_decision(state, handle, :defer)}
+            {:noreply, recovery_owner_down(state, handle)}
 
           nil ->
             {:noreply, state} = worker_down(state, ref, reason)
@@ -1867,16 +1865,76 @@ defmodule Tightbeam.HarklightWakes do
     if Map.has_key?(state.recovery_checks, handle) do
       state
     else
-      settings = Map.take(state, [:db, :sustain_retries, :retry_delays, :retry_jitter])
-      attempt = Map.get(state.attempts, handle, 0)
+      {pid, state} = find_recovery_owner(state, handle)
       gate = :atomics.new(1, [])
+      check = make_ref()
 
-      task =
-        Task.async(fn ->
-          {:recovery_checked, handle, recovery_decision(settings, handle, status, attempt, gate)}
-        end)
+      send(pid, {:check_retry, check, status, gate})
+      %{state | recovery_checks: Map.put(state.recovery_checks, handle, {check, gate})}
+    end
+  end
 
-      %{state | recovery_checks: Map.put(state.recovery_checks, handle, {task.ref, gate})}
+  defp find_recovery_owner(state, handle) do
+    case Map.fetch(state.recovery_owners, handle) do
+      {:ok, {pid, _}} ->
+        {pid, state}
+
+      :error ->
+        manager = self()
+        settings = Map.take(state, [:db, :sustain_retries, :retry_delays, :retry_jitter])
+        {:ok, pid} = Task.start_link(fn -> own_recovery(manager, settings, handle, 0) end)
+        owners = Map.put(state.recovery_owners, handle, {pid, Process.monitor(pid)})
+        {pid, %{state | recovery_owners: owners}}
+    end
+  end
+
+  defp own_recovery(manager, settings, handle, attempt) do
+    receive do
+      {:check_retry, ref, status, gate} ->
+        if :atomics.get(gate, 1) == 0 do
+          decision = recovery_decision(settings, handle, status, attempt, gate)
+          send(manager, {:recovery_checked, handle, ref, decision})
+        end
+
+        own_recovery(manager, settings, handle, attempt)
+
+      {:set_attempt, next} ->
+        own_recovery(manager, settings, handle, next)
+
+      :stop ->
+        :ok
+    end
+  end
+
+  defp recovery_owner_down(state, handle) do
+    {check, checks} = Map.pop(state.recovery_checks, handle)
+    state = %{
+      state
+      | recovery_checks: checks,
+        recovery_owners: Map.delete(state.recovery_owners, handle)
+    }
+
+    case check do
+      nil ->
+        state
+
+      {_ref, gate} ->
+        :atomics.put(gate, 1, 1)
+        apply_recovery_decision(state, handle, :defer)
+    end
+  end
+
+  defp stop_recovery_owner(state, handle) do
+    state = cancel_recovery_check(state, handle)
+
+    case Map.pop(state.recovery_owners, handle) do
+      {nil, _} ->
+        state
+
+      {{pid, monitor}, owners} ->
+        Process.demonitor(monitor, [:flush])
+        send(pid, :stop)
+        %{state | recovery_owners: owners}
     end
   end
 
@@ -1918,7 +1976,8 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp apply_recovery_decision(state, handle, {:retry, delay, attempt}) do
-    state = %{state | attempts: Map.put(state.attempts, handle, attempt)}
+    {owner, _} = Map.fetch!(state.recovery_owners, handle)
+    send(owner, {:set_attempt, attempt})
     schedule_listener_retry(state, handle, delay, :existing)
   end
 
@@ -2974,13 +3033,17 @@ defmodule Tightbeam.HarklightWakes do
   defp arm_recoveries(state), do: state
 
   defp confirm_feed_recovery(state, handle) do
-    state = state |> cancel_outage_timer(handle) |> arm_recoveries()
+    state =
+      state
+      |> cancel_outage_timer(handle)
+      |> stop_recovery_owner(handle)
+      |> arm_recoveries()
+
     if state.admission_timer, do: Process.cancel_timer(elem(state.admission_timer, 0))
 
     admit_feed(%{
       state
-      | attempts: Map.delete(state.attempts, handle),
-        owner_crashes: Map.delete(state.owner_crashes, handle),
+      | owner_crashes: Map.delete(state.owner_crashes, handle),
         transport_failures: Map.delete(state.transport_failures, handle),
         admission_timer: nil,
         cooldown_until: nil,
@@ -3357,17 +3420,19 @@ defmodule Tightbeam.HarklightWakes do
     }
   end
 
-  defp cancel_retry(state, handle) do
-    state =
-      case Map.pop(state.recovery_checks, handle) do
-        {nil, _} ->
-          state
+  defp cancel_recovery_check(state, handle) do
+    case Map.pop(state.recovery_checks, handle) do
+      {nil, _} ->
+        state
 
-        {{ref, gate}, checks} ->
-          :atomics.put(gate, 1, 1)
-          Process.demonitor(ref, [:flush])
-          %{state | recovery_checks: checks}
-      end
+      {{_ref, gate}, checks} ->
+        :atomics.put(gate, 1, 1)
+        %{state | recovery_checks: checks}
+    end
+  end
+
+  defp cancel_retry(state, handle) do
+    state = cancel_recovery_check(state, handle)
 
     case Map.pop(state.retry_timers, handle) do
       {nil, _} ->

@@ -4855,7 +4855,7 @@ defmodule Tightbeam.HarklightWakesTest do
 
       assert eventually(fn -> count.("w_harklight_listening_%") == round end)
       assert {:ok, []} = Tightbeam.HarklightListenerOutage.pending(db)
-      refute Map.has_key?(:sys.get_state(manager).attempts, @handle)
+      await_manager_state(manager, &(not Map.has_key?(&1.recovery_owners, @handle)))
     end
 
     # A short outage that ends by itself is not reported.
