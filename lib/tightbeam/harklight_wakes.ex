@@ -1427,10 +1427,8 @@ defmodule Tightbeam.HarklightWakes do
        restore_task: nil,
        launch_owners: %{},
        write_gates: %{},
-       listener:
-         Keyword.get(opts, :listener, fn manager, handle, _vendor_id ->
-           run_listener(manager, handle, state_delays)
-         end),
+       listener: Keyword.get(opts, :listener),
+       state_delays: state_delays,
        workers: %{},
        ports: %{},
        refs: %{},
@@ -2593,41 +2591,11 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  def handle_call({:feed_context, handle}, from, state) do
+  def handle_call({:feed_registered, handle, token}, from, state) do
     if valid_worker?(state, handle, from) do
-      case reserve_feed_token(state, handle) do
-        {:ok, token, state} ->
-          context = %{
-            db: state.db,
-            token: token,
-            gate: Map.fetch!(state.write_gates, handle),
-            custody_dir: state.custody_dir,
-            wall_now: state.wall_now,
-            manual?: MapSet.member?(state.manual_starts, handle),
-            handle: handle
-          }
-
-          {:reply, {:ok, context}, state}
-
-        {:error, _} ->
-          {:reply, {:error, "capture_unavailable"}, state}
-      end
+      {:reply, :ok, %{state | launch_owners: Map.put(state.launch_owners, handle, token)}}
     else
       {:reply, {:error, "listener_fenced"}, state}
-    end
-  end
-
-  defp reserve_feed_token(state, handle) do
-    case Map.fetch(state.launch_owners, handle) do
-      {:ok, token} ->
-        {:ok, token, state}
-
-      :error ->
-        token = Tightbeam.Id.uuid4()
-
-        with :ok <- FeedCustody.arm_launch(state.db, handle, token) do
-          {:ok, token, %{state | launch_owners: Map.put(state.launch_owners, handle, token)}}
-        end
     end
   end
 
@@ -2897,23 +2865,6 @@ defmodule Tightbeam.HarklightWakes do
     {:reply, result, admit_feed(state)}
   end
 
-  # Catch-up releases the manual wait. A live event or steady feed confirms recovery.
-  defp note_feed_ready(state, handle, pid) do
-    state = %{
-      state
-      | manual_starts: MapSet.delete(state.manual_starts, handle),
-        failures: Map.delete(state.failures, handle),
-        starts_in_flight: MapSet.delete(state.starts_in_flight, handle)
-    }
-
-    arm_feed_steady(state, handle, pid)
-
-    case Map.get(state.retry_waiters, handle) do
-      nil -> state
-      %{started_for: started_for} -> complete_retry_waiter(state, handle, {:listening, started_for})
-    end
-  end
-
   def handle_call({:finished, handle, status}, from, state) do
     if valid_worker?(state, handle, from) do
       state = observe_feed_failure(state, handle, status, true)
@@ -2930,6 +2881,37 @@ defmodule Tightbeam.HarklightWakes do
       {:reply, :ok, state}
     else
       {:reply, :ok, state}
+    end
+  end
+
+  defp reserve_feed_token(state, handle) do
+    case Map.fetch(state.launch_owners, handle) do
+      {:ok, token} ->
+        {:ok, token, state}
+
+      :error ->
+        token = Tightbeam.Id.uuid4()
+
+        with :ok <- FeedCustody.arm_launch(state.db, handle, token) do
+          {:ok, token, %{state | launch_owners: Map.put(state.launch_owners, handle, token)}}
+        end
+    end
+  end
+
+  # Catch-up releases the manual wait. A live event or steady feed confirms recovery.
+  defp note_feed_ready(state, handle, pid) do
+    state = %{
+      state
+      | manual_starts: MapSet.delete(state.manual_starts, handle),
+        failures: Map.delete(state.failures, handle),
+        starts_in_flight: MapSet.delete(state.starts_in_flight, handle)
+    }
+
+    arm_feed_steady(state, handle, pid)
+
+    case Map.get(state.retry_waiters, handle) do
+      nil -> state
+      %{started_for: started_for} -> complete_retry_waiter(state, handle, {:listening, started_for})
     end
   end
 
@@ -3345,13 +3327,24 @@ defmodule Tightbeam.HarklightWakes do
     manual? = MapSet.member?(state.manual_starts, handle)
     %{db: db, listener: listener} = state
 
+    feed =
+      state
+      |> Map.take([:db, :custody_dir, :wall_now, :state_delays, :child_opts])
+      |> Map.merge(%{handle: handle, gate: gate, manual?: manual?})
+
     {:ok, pid} =
       Task.start_link(fn ->
         reply = prepare_listener(db, handle, manual?, gate)
 
         case call_feed_manager(manager, {:feed_prepared, handle, reply}) do
-          {:listen, vendor_id} -> listener.(manager, handle, vendor_id)
-          stop when stop in [:skip, :defer] -> :ok
+          {:listen, vendor_id} when is_function(listener) ->
+            listener.(manager, handle, vendor_id)
+
+          {:listen, _vendor_id} ->
+            run_listener(manager, feed)
+
+          stop when stop in [:skip, :defer] ->
+            :ok
         end
       end)
 
@@ -3523,25 +3516,39 @@ defmodule Tightbeam.HarklightWakes do
     :ok
   end
 
-  defp run_listener(manager, handle, state_delays) do
+  defp run_listener(manager, %{handle: handle} = feed) do
     Process.flag(:trap_exit, true)
 
     with executable when is_binary(executable) <- HarklightAgent.find_executable(),
-         {:ok, context} <- call_feed_manager(manager, {:feed_context, handle}),
-         :ok <- ensure_feed_item_ids(context.db, handle),
-         {:ok, start} <- worker_feed_start(context, handle) do
-      feed = Map.merge(context, %{executable: executable, state_delays: state_delays})
-
+         {:ok, token} <- arm_worker_launch(feed),
+         :ok <- call_feed_manager(manager, {:feed_registered, handle, token}),
+         :ok <- ensure_feed_item_ids(feed.db, handle),
+         feed = Map.merge(feed, %{token: token, executable: executable}),
+         {:ok, start} <- worker_feed_start(feed, handle) do
       case start do
         {:pending, open, older} -> open_pending(manager, feed, handle, open, older)
         start -> follow(manager, feed, handle, start)
       end
     else
       nil -> finish(manager, handle, "cli_missing")
+      {:error, "listener_fenced"} -> :ok
       {:error, reason} -> finish(manager, handle, reason)
     end
   rescue
     _ -> finish(manager, handle, "listener_failed")
+  end
+
+  defp arm_worker_launch(feed) do
+    token = Tightbeam.Id.uuid4()
+
+    case DB.transaction(feed.db, fn txn ->
+           :ok = verify_write_gate(feed.gate)
+           FeedCustody.arm_launch_in_txn(txn, feed.handle, token)
+         end) do
+      {:ok, :ok} -> {:ok, token}
+      {:error, %RuntimeError{message: "listener_fenced"}} -> {:error, "listener_fenced"}
+      {:error, _} -> {:error, "capture_unavailable"}
+    end
   end
 
   defp worker_feed_start(feed, handle) do
@@ -3664,7 +3671,7 @@ defmodule Tightbeam.HarklightWakes do
   # be served.
   defp open_pending(manager, feed, handle, {_, nil}, older) do
     with {:ok, output, status} <-
-           run_agent(manager, handle, feed.executable, HarklightAgent.read_args(handle, :prepare)) do
+           run_agent(manager, feed, HarklightAgent.read_args(handle, :prepare)) do
       # Only an attempt that says it serves every answer is used; without that
       # mark nothing is stored, and the Server counts as having no route.
       case {status, pending_records(output)} do
@@ -3696,7 +3703,7 @@ defmodule Tightbeam.HarklightWakes do
   defp open_pending(manager, feed, handle, {rev, token}, _older) do
     with {:ok, resumed?} <- pending_step(manager, feed, handle, {:resuming, token}),
          args = HarklightAgent.read_args(handle, {:resume, token}),
-         {:ok, output, status} <- run_agent(manager, handle, feed.executable, args) do
+         {:ok, output, status} <- run_agent(manager, feed, args) do
       records = pending_records(output)
 
       case {status, pending_rows(records, rev)} do
@@ -3750,8 +3757,8 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   # Runs to its end as that feed's only child.
-  defp run_agent(manager, handle, executable, args) do
-    case HarklightAgent.launch_feed(manager, handle, executable, args) do
+  defp run_agent(manager, feed, args) do
+    case open_worker_feed(manager, feed, args) do
       {:ok, port, initial, _token} ->
         {output, status} = HarklightAgent.collect_feed(port, initial)
         {:ok, output, status}
@@ -3829,7 +3836,7 @@ defmodule Tightbeam.HarklightWakes do
   # Only listening with --on-expired needs to know the Agent: older ones refuse
   # the flag. Asked once per installed Agent, as that feed's child, so one that
   # does not answer holds back nothing else. Only an answer makes it older.
-  defp pending_agent?(manager, handle, executable) do
+  defp pending_agent?(manager, %{executable: executable} = feed) do
     key = {__MODULE__, :pending_agent, executable}
     identity = with {:ok, stat} <- File.stat(executable), do: {stat.inode, stat.mtime, stat.size}
 
@@ -3838,7 +3845,7 @@ defmodule Tightbeam.HarklightWakes do
         {:ok, answer}
 
       _ ->
-        case run_agent(manager, handle, executable, HarklightAgent.version_args()) do
+        case run_agent(manager, feed, HarklightAgent.version_args()) do
           {:ok, output, 0} ->
             answer =
               case Regex.run(~r/(\d+\.\d+\.\d+)/, output) do
@@ -3859,7 +3866,7 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp follow(manager, feed, handle, {:after, _} = start) do
-    case pending_agent?(manager, handle, feed.executable) do
+    case pending_agent?(manager, feed) do
       {:ok, stops?} -> follow(manager, feed, handle, start, stops?)
       other -> finish_pending(other, manager, handle)
     end
@@ -3871,7 +3878,7 @@ defmodule Tightbeam.HarklightWakes do
   defp follow(manager, feed, handle, start, stops_on_expiry?) do
     args = HarklightAgent.listen_args(handle, start, stops_on_expiry?)
 
-    case HarklightAgent.launch_feed(manager, handle, feed.executable, args) do
+    case open_worker_feed(manager, feed, args) do
       {:ok, port, initial, _token} ->
         try do
           feed =
@@ -3902,6 +3909,21 @@ defmodule Tightbeam.HarklightWakes do
 
       {:error, reason} ->
         finish(manager, handle, failure_status("listener_failed", "listen", inspect(reason)))
+    end
+  end
+
+  defp open_worker_feed(manager, feed, args) do
+    if :atomics.get(feed.gate, 1) == 0 do
+      HarklightAgent.launch_feed(
+        manager,
+        feed.handle,
+        feed.executable,
+        args,
+        feed.token,
+        feed.child_opts
+      )
+    else
+      {:error, :listener_fenced}
     end
   end
 
