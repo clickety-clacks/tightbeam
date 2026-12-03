@@ -1,7 +1,7 @@
 defmodule Tightbeam.RateLimitReset do
   @moduledoc false
 
-  alias Tightbeam.{DB, EventLog, HarnessProcess, Wakes}
+  alias Tightbeam.{AccountSelection, DB, EventLog, HarnessProcess, Wakes}
   alias Tightbeam.DB.Txn
   alias Tightbeam.Harness.Claude
 
@@ -156,8 +156,20 @@ defmodule Tightbeam.RateLimitReset do
              "SELECT prompt,dueAt FROM wakes WHERE wakeId=?1 AND consumer=?2 AND state='pending'",
              [wake_id, @consumer]
            ) do
-        [[observation_id, due_at]] when due_at <= at ->
-          consume_reset_in_txn(txn, wake_id, open_incident(txn, observation_id))
+        [[reference, due_at]] when due_at <= at ->
+          case wake_id do
+            <<@account_prefix, _::binary>> ->
+              Wakes.consume_internal_in_txn(txn, wake_id)
+
+              if account_trials_available?(txn) do
+                release_account_in_txn(txn, reference, wake_id, due_at, at)
+              end
+
+              :ok
+
+            _ ->
+              consume_reset_in_txn(txn, wake_id, open_incident(txn, reference))
+          end
 
         [[_, _]] ->
           {:deferred, :before_reset}
@@ -166,6 +178,124 @@ defmodule Tightbeam.RateLimitReset do
           :already_consumed
       end
     end)
+  end
+
+  defp account_wake_id(id, reset_at, evidence_turn_seq),
+    do: "#{@account_prefix}#{id}:#{reset_at}:#{evidence_turn_seq}"
+
+  defp release_account_in_txn(txn, limit_id, wake_id, due_at, at) do
+    case Txn.q(
+           txn,
+           """
+           SELECT standing.resetSource,standing.evidenceTurnSeq,account.id,account.harness,account.host
+           FROM account_limits standing JOIN provider_accounts account ON account.id=standing.accountId
+           WHERE standing.id=?1 AND standing.scope='account'
+             AND standing.resetAt=?2 AND standing.clearedAt IS NULL
+           """,
+           [limit_id, due_at]
+         ) do
+      [[reset_source, evidence_turn_seq, account_id, harness, host]] ->
+        if wake_id == account_wake_id(limit_id, due_at, evidence_turn_seq) do
+          cause = if reset_source == "assumed", do: "assumed_expiry", else: "reset_passed"
+
+          if reset_source == "provider_stated" and harness == Claude.wire_name() and
+               admit_claude_trial_in_txn(txn, account_id, host, at) do
+            AccountSelection.clear_limit_in_txn(txn, limit_id, at, cause)
+          else
+            AccountSelection.settle_limit_in_txn(txn, limit_id, at, cause)
+          end
+        end
+
+      [] ->
+        :ok
+    end
+
+    :ok
+  end
+
+  defp admit_claude_trial_in_txn(txn, account_id, host, at) do
+    harness = Claude.wire_name()
+    key = {Tightbeam.Harness.parse!(harness).id(), "shared", host}
+
+    if HarnessProcess.parked_in_txn?(txn, key) and
+         not HarnessProcess.route_unresolved_in_txn?(txn, harness, host) do
+      Txn.q(
+        txn,
+        """
+        INSERT OR IGNORE INTO account_reset_trials(accountId)
+        SELECT account.id FROM provider_accounts account
+        JOIN account_serving serving
+          ON serving.accountId=account.id AND serving.harness=account.harness AND serving.host=account.host
+        WHERE account.id=?1 AND account.enabled=1 AND account.loginState='signed_in'
+          AND EXISTS (
+            SELECT 1 FROM harness_health_incidents incident
+            WHERE incident.harness=account.harness AND incident.host=account.host
+              AND incident.failureClass='rate-limit-dead' AND incident.state='open'
+          )
+        """,
+        [account_id]
+      )
+
+      if Txn.changes(txn) == 1 do
+        HarnessProcess.complete_proven_park_in_txn(txn, key)
+
+        EventLog.lifecycle_in_txn(
+          txn,
+          "rate_limit_hold_released",
+          account_id,
+          JSON.encode!(%{accountId: account_id, releasedAt: at})
+        )
+
+        HarnessProcess.resume_queued_in_txn(txn, harness, host)
+        true
+      else
+        false
+      end
+    else
+      false
+    end
+  end
+
+  def claim_account_trial_in_txn(txn, account_id, turn_seq) do
+    Txn.q(
+      txn,
+      "UPDATE account_reset_trials SET firstTurnSeq=?2 WHERE accountId=?1 AND firstTurnSeq IS NULL",
+      [account_id, turn_seq]
+    )
+
+    :ok
+  end
+
+  def account_trials_available?(txn) do
+    Txn.q(txn, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='account_reset_trials'") !=
+      []
+  end
+
+  def finish_account_trial_in_txn(txn, turn_seq, succeeded?, at) do
+    case Txn.q(
+           txn,
+           """
+           SELECT account.id,account.harness,account.host FROM account_reset_trials trial
+           JOIN provider_accounts account ON account.id=trial.accountId
+           WHERE trial.firstTurnSeq=?1
+           """,
+           [turn_seq]
+         ) do
+      [[account_id, harness, host]] ->
+        Txn.q(txn, "DELETE FROM account_reset_trials WHERE firstTurnSeq=?1", [turn_seq])
+
+        if succeeded? do
+          HarnessProcess.resume_queued_in_txn(txn, harness, host)
+        else
+          HarnessProcess.begin_route_park_in_txn(txn, {Tightbeam.Harness.parse!(harness).id(), "shared", host})
+          AccountSelection.request_probe_in_txn(txn, account_id, at)
+        end
+
+      [] ->
+        :ok
+    end
+
+    :ok
   end
 
   defp consume_reset_in_txn(txn, wake_id, [[incident_id, harness, host]]) do
