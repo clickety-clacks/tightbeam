@@ -295,6 +295,55 @@ defmodule Tightbeam.LocalOpenAiRuntimeTest do
     refute Enum.any?(commands, &(inspect(&1) =~ secret))
   end
 
+  test "remote Node probes retain failure causes while trying the next candidate" do
+    secret = "private-probe-output"
+
+    target = %{
+      host_config: %{
+        ssh: "fixture@remote",
+        base_dir: "/fixture/remote-base",
+        toolchain_dirs: ["/fixture/absent", "/fixture/closed"]
+      },
+      find_executable: fn "ssh" -> "/usr/bin/ssh" end,
+      sh: fn command ->
+        joined = Enum.join(command, " ")
+
+        cond do
+          joined =~ "/bin/ls -1" ->
+            {"spark.json\n", 0}
+
+          joined =~ "/fixture/absent/node" ->
+            {"", 1}
+
+          joined =~ "/fixture/closed/node" ->
+            {:error, {:closed, secret}}
+
+          joined =~ "/usr/bin/node" ->
+            {secret, 255}
+
+          joined =~ "/bin/test -x" and joined =~ "/opt/homebrew/bin/node" ->
+            {"", 0}
+
+          joined =~ "/opt/homebrew/bin/node" and joined =~ "JSON.parse" ->
+            {~s({"name":"spark","type":"local-openai","endpoint":"https://spark.example/v1"}) <>
+               "\n__TIGHTBEAM_API_KEY_ABSENT__\n", 0}
+        end
+      end
+    }
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:ok, [%{name: "spark"}]} = Providers.read_all_target(target)
+      end)
+
+    assert log =~ "Remote Node executable probe failed (transport closed: connection closed)"
+    assert log =~ "Remote Node executable probe failed (exit status 255)"
+    refute log =~ "probe failed (exit status 1)"
+    refute log =~ secret
+    refute log =~ "/fixture/"
+    refute log =~ "fixture@remote"
+  end
+
   test "remote provider read refuses when the redaction parser is unavailable" do
     secret = "TB_REMOTE_REDACTION_NO_PARSER_SECRET"
 
