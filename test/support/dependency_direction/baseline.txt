@@ -131,7 +131,6 @@ Tightbeam.Gateway -> Tightbeam.HarklightSendRecovery
 Tightbeam.Gateway -> Tightbeam.HarklightWakes
 Tightbeam.Gateway -> Tightbeam.Harness
 Tightbeam.Gateway -> Tightbeam.Harness.Antigravity
-Tightbeam.Gateway -> Tightbeam.Harness.Pi
 Tightbeam.Gateway -> Tightbeam.Harness.Route
 Tightbeam.Gateway -> Tightbeam.Harness.Support
 Tightbeam.Gateway -> Tightbeam.HarnessHealth
