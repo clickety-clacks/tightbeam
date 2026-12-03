@@ -60,7 +60,8 @@ defmodule Tightbeam.Recognition do
     Exqlite.Sqlite3.execute(conn, @wait_index)
   end
 
-  def ensure_schema(db) do
+  @doc false
+  def in_memory_owner?(db) do
     owner =
       case db do
         %DB.Migration{server: server} -> server
@@ -69,7 +70,11 @@ defmodule Tightbeam.Recognition do
 
     # The owner stamps its reader list at initialization. An empty list means
     # its private in-memory table was already created with the connection.
-    in_memory? = :persistent_term.get({DB, GenServer.whereis(owner)}) == []
+    :persistent_term.get({DB, GenServer.whereis(owner)}) == []
+  end
+
+  def ensure_schema(db) do
+    in_memory? = in_memory_owner?(db)
 
     case DB.transaction(db, fn txn ->
            id = "0.1.9/pending-recognition-v1"
@@ -129,7 +134,6 @@ defmodule Tightbeam.Recognition do
   # fixture replaced its bootstrap tables; then both are created. The rewrite and its
   # marker commit together or not at all.
   defp upgrade_data_format(db, in_memory?) do
-    format_1 = String.trim_trailing(@ddl)
     current = String.trim_trailing(@data_ddl)
 
     case DB.migration_transaction(
@@ -147,34 +151,16 @@ defmodule Tightbeam.Recognition do
                  :ok
 
                [] ->
-                 case Txn.q(
-                        txn,
-                        "SELECT sql FROM sqlite_master WHERE type='table' AND name='pending_recognition'"
-                      ) do
-                   [[^current]] when in_memory? ->
+                 case data_format_predecessor!(txn, in_memory?) do
+                   :format_2 ->
                      :ok
 
-                   # An in-memory owner whose bootstrap tables were replaced by
-                   # a historical fixture without them gets the tables its
-                   # connection would have created, so follow-up work can be
-                   # written and settled.
-                   [] when in_memory? ->
-                     case Txn.q(
-                            txn,
-                            "SELECT name FROM sqlite_master WHERE name='pending_recognition_waits'"
-                          ) do
-                       [] ->
-                         Txn.exec(txn, @data_ddl)
-                         Txn.exec(txn, @wait_ddl)
-                         Txn.exec(txn, @wait_index)
+                   :uninstalled ->
+                     Txn.exec(txn, @data_ddl)
+                     Txn.exec(txn, @wait_ddl)
+                     Txn.exec(txn, @wait_index)
 
-                       rows ->
-                         raise Tightbeam.Schema.ShapeError,
-                           message:
-                             "incompatible pending_recognition predecessor: waits without table #{inspect(rows)}"
-                     end
-
-                   [[^format_1]] ->
+                   :format_1 ->
                      [[version]] = Txn.q(txn, "PRAGMA schema_version")
                      :ok = Txn.exec(txn, "PRAGMA writable_schema = ON")
 
@@ -187,10 +173,6 @@ defmodule Tightbeam.Recognition do
                      1 = Txn.changes(txn)
                      :ok = Txn.exec(txn, "PRAGMA schema_version = #{version + 1}")
                      :ok = Txn.exec(txn, "PRAGMA writable_schema = RESET")
-
-                   rows ->
-                     raise Tightbeam.Schema.ShapeError,
-                       message: "incompatible pending_recognition predecessor: #{inspect(rows)}"
                  end
 
                  Txn.q(
@@ -205,6 +187,38 @@ defmodule Tightbeam.Recognition do
          ) do
       {:ok, :ok} -> :ok
       {:error, error} -> raise error
+    end
+  end
+
+  @doc false
+  def data_format_predecessor!(txn, in_memory?) do
+    format_1 = String.trim_trailing(@ddl)
+    current = String.trim_trailing(@data_ddl)
+
+    case Txn.q(
+           txn,
+           "SELECT sql FROM sqlite_master WHERE type='table' AND name='pending_recognition'"
+         ) do
+      [[^format_1]] ->
+        :format_1
+
+      [[^current]] when in_memory? ->
+        :format_2
+
+      [] when in_memory? ->
+        case Txn.q(txn, "SELECT name FROM sqlite_master WHERE name='pending_recognition_waits'") do
+          [] ->
+            :uninstalled
+
+          rows ->
+            raise Tightbeam.Schema.ShapeError,
+              message:
+                "incompatible pending_recognition predecessor: waits without table #{inspect(rows)}"
+        end
+
+      rows ->
+        raise Tightbeam.Schema.ShapeError,
+          message: "incompatible pending_recognition predecessor: #{inspect(rows)}"
     end
   end
 

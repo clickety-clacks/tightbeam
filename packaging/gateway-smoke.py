@@ -241,14 +241,14 @@ def prepare_provider(root, fixture):
     for path in (adapter / "dist", provider / ".bin", home / ".tightbeam"):
         path.mkdir(parents=True, exist_ok=True)
     (adapter / "package.json").write_text(
-        '{"name":"@agentclientprotocol/claude-agent-acp","version":"0.81.0"}'
+        '{"name":"@agentclientprotocol/claude-agent-acp","version":"0.102.0"}'
     )
     (adapter / "dist/acp-agent.js").write_text(
         'content: { type: "text", text: lastRefusalExplanation },\n'
         'const findUnsettledTurn = (uuid) => (session.turnQueue ?? []).find((t) => '
         't.promptUuid === uuid && !t.settled);\n'
-        'const isAutonomousResult = message.origin != null && '
-        'AUTONOMOUS_RESULT_ORIGINS.has(message.origin.kind);\n'
+        'const isAutonomousResult = startedByClaudeCode && '
+        '!answersPendingPrompt(message);\n'
         '// Turn-over is when a title may have landed or become\n'
     )
     # Executable selection resolves the shim and checks its enclosing package.
@@ -448,7 +448,7 @@ def smoke(archive, lsof):
         epmd_attribution_control(root, lsof)
         discovery = root / "tools/claude"
         discovery.write_text(
-            '#!/bin/sh\ncase "${1-}" in --version) echo "2.1.280 (generated discovery)";; *) exit 64;; esac\n'
+            '#!/bin/sh\ncase "${1-}" in --version) echo "2.1.321 (generated discovery)";; *) exit 64;; esac\n'
         )
         discovery.chmod(0o700)
         with socket.socket() as reservation:

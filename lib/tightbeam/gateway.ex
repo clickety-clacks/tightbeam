@@ -151,7 +151,6 @@ defmodule Tightbeam.Gateway do
           default_harness: atom(),
           default_model: Model.t(),
           max_live_sessions_per_user: pos_integer() | nil,
-          wake_tick_ms: pos_integer(),
           prod_limit: non_neg_integer(),
           escalation_decision_deadline_ms: pos_integer(),
           critical_lease_hard_cap_ms: pos_integer(),
@@ -388,7 +387,6 @@ defmodule Tightbeam.Gateway do
             "effort_probe" => &EffortCheckin.ignore_retired_wake(db, &1),
             "effort_deadline" => &EffortCheckin.ignore_retired_wake(db, &1)
           },
-          tick_ms: config.wake_tick_ms,
           identity_staleness_check: fn -> emit_identity_staleness_alarm(db) end,
           identity_staleness_interval_ms: @identity_staleness_interval_ms,
           name: Tightbeam.WakeScheduler},
@@ -399,7 +397,7 @@ defmodule Tightbeam.Gateway do
           child_opts: [base_dir: config.base_dir, cli_path: Path.join(cli_bin, "tightbeam")]},
          {Tightbeam.HarklightSendRecovery,
           db: db, runner: Map.get(config, :harklight_send_runner)},
-         if(Application.get_env(:tightbeam, :coordinator_hold_decisions_enabled, true),
+         if(FeatureFlags.read(:coordinator_hold_decisions_enabled),
            do: {Tightbeam.CoordinatorHoldDecisions, db: db}
          ),
          {Tightbeam.Spinup.Flight, name: Tightbeam.Spinup.Flight},
@@ -869,7 +867,7 @@ defmodule Tightbeam.Gateway do
     item_change = fn work_item_id, kind -> emit_item_change(db, work_item_id, kind) end
 
     people_dispatch = fn call ->
-      relay = Application.get_env(:tightbeam, :people_message_relay_session)
+      relay = FeatureFlags.read(:people_message_relay_session)
       Tightbeam.PeopleMessages.dispatch(db, call, relay)
     end
 
@@ -3544,8 +3542,7 @@ defmodule Tightbeam.Gateway do
   """
   @spec org_options() :: map()
   def org_options do
-    base_dir =
-      Application.get_env(:tightbeam, :base_dir, Path.join(System.user_home!(), ".tightbeam"))
+    base_dir = Tightbeam.BaseDir.configured()
 
     {models, partial} = picker_catalog(base_dir, Tightbeam.DB)
 
@@ -13815,7 +13812,7 @@ defmodule Tightbeam.Gateway do
       retired =
         Enum.map(subtree, fn member ->
           assignments =
-            retire_session_in_txn(
+            Org.retire_member_in_txn(
               txn,
               member.session_key,
               owner,
@@ -13828,15 +13825,7 @@ defmodule Tightbeam.Gateway do
 
       # Resolve receivers only after the whole retiring set is inactive. A
       # parent retiring in this transaction cannot take its child's conversation.
-      Enum.each(retired, fn member ->
-        Tightbeam.PeopleMessages.retire_in_txn(txn, member.session_key)
-
-        Txn.handoff(
-          txn,
-          Tightbeam.HarklightWakes,
-          Tightbeam.HarklightWakes.retirement_handoff_in_txn(txn, member.session_key)
-        )
-      end)
+      Org.finish_retirement_group_in_txn(txn, Enum.map(retired, & &1.session_key))
 
       retired
       |> Enum.flat_map(& &1.assignments)
@@ -13937,24 +13926,6 @@ defmodule Tightbeam.Gateway do
   defp retire_intent_wake_id(root_key, session_key) do
     digest = :crypto.hash(:sha256, root_key <> "\0" <> session_key) |> Base.encode16(case: :lower)
     "w_retire_" <> digest
-  end
-
-  defp retire_session_in_txn(
-         txn,
-         session_key,
-         owner,
-         principal,
-         drain_reason
-       ) do
-    assignments = Assignments.interrupt_for_retire_in_txn(txn, session_key, owner, principal)
-
-    Org.retire_in_txn(txn, session_key, principal,
-      defer_harklight: true,
-      defer_people_messages: true
-    )
-
-    Ledger.drain_queued_for_retire_in_txn(txn, session_key, drain_reason)
-    assignments
   end
 
   # Retire durability owns the ordering: every DB transition commits before

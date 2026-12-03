@@ -7,6 +7,86 @@ defmodule Tightbeam.RowReactions.Notice do
 
   @keys ~w(wake_id session_key owner_user_id origin prompt due_at target_gate creator_session_key assignment_id work_item_id obligation_ref condition_kind condition_scope sender_scheduled)a
 
+  @review_rules ~w(ac6a-third-review-rejection ac6a-fourth-review-or-fix-round
+                   agentic-engineering.ac6a-third-review-rejection
+                   agentic-engineering.ac6a-fourth-review-or-fix-round)
+
+  def schedule_filing_rule_in_txn(txn, request_id, rule_name, transition, input) do
+    wake_id = rule_wake_id([rule_name, request_id])
+
+    event = %{
+      "id" => "decision-request-filed:" <> request_id,
+      "org" => transition.owner_user_id,
+      "kind" => "decision_request_filing_notice",
+      "at" => input.due_at,
+      "source" => %{"kind" => "condition_fact", "id" => transition.row_id},
+      "decisionRequestId" => request_id
+    }
+
+    schedule_rule_in_txn(txn, event, rule_name, input, wake_id)
+  end
+
+  def schedule_review_rule_in_txn(txn, name, %{edge: :row_commit} = call, resolved, input)
+      when name in @review_rules do
+    wake_id = rule_wake_id(name, resolved) || "w_" <> Tightbeam.Id.uuid4()
+    transition = call.transition
+
+    # Several transitions can elect the same round. The existing rule wake ID
+    # includes the recipient and defines which elections represent one notice.
+    event = %{
+      "id" => "review-rule-notice:" <> wake_id,
+      "org" => call.predicate_owner_user_id,
+      "kind" => "review_rule_notice",
+      "at" => input.due_at,
+      "source" => %{
+        "kind" => transition[:domain] || transition["domain"],
+        "id" => transition[:row_id] || transition["row_id"]
+      }
+    }
+
+    {:handled, schedule_rule_in_txn(txn, event, name, input, wake_id)}
+  end
+
+  def schedule_review_rule_in_txn(_txn, _name, _call, _resolved, _input), do: :not_applicable
+
+  def rule_wake_id(name, %{bound_session: session_key, idempotency_key: key})
+      when is_binary(session_key) and is_binary(key),
+      do: rule_wake_id([name, session_key, key])
+
+  def rule_wake_id(_name, _resolved), do: nil
+
+  defp rule_wake_id(parts) do
+    digest = :crypto.hash(:sha256, Enum.intersperse(parts, "\0")) |> Base.encode16(case: :lower)
+    "w_rule_" <> digest
+  end
+
+  defp schedule_rule_in_txn(txn, event, rule_name, input, wake_id) do
+    # The wake is the delivery record, including when an older build wrote it.
+    if Txn.q(txn, "SELECT 1 FROM wakes WHERE wakeId=?1 AND origin=?2", [wake_id, input.origin]) ==
+         [] do
+      input = Map.put(input, :wake_id, wake_id)
+      record_rule_in_txn(txn, event, rule_name, input)
+    end
+  end
+
+  defp record_rule_in_txn(txn, event, rule_name, input) do
+    checkpoint = Txn.handoff_checkpoint(txn)
+    :ok = Txn.exec(txn, "SAVEPOINT schedule_rule_notice")
+
+    try do
+      wake = Wakes.schedule_in_txn(txn, input)
+      Store.record_scheduled_notice(txn, event, rule_name, input, wake)
+      :ok = Txn.exec(txn, "RELEASE schedule_rule_notice")
+      wake
+    rescue
+      error ->
+        :ok = Txn.exec(txn, "ROLLBACK TO schedule_rule_notice")
+        :ok = Txn.exec(txn, "RELEASE schedule_rule_notice")
+        :ok = Txn.restore_handoffs(txn, checkpoint)
+        reraise error, __STACKTRACE__
+    end
+  end
+
   def synchronize(txn, %{"status" => "pending", "result" => %{"wake_id" => id}} = action, at) do
     case Wakes.get_in_txn(txn, id) do
       nil ->

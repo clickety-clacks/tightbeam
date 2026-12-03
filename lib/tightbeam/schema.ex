@@ -2685,6 +2685,221 @@ defmodule Tightbeam.Schema do
     |> Map.fetch!(:sql)
   end
 
+  # This inventory describes the existing selector. Boot still selects and
+  # executes its own migrations.
+  @doc false
+  def stamped_upgrade_steps do
+    [
+      {:model_identity, @model_identity_shape, @terminal_decision_liveness_shape},
+      {:operator_decision, @operator_decision_shape, @terminal_decision_liveness_shape},
+      {:notice_batching, @terminal_decision_shape, @effort_request_exit_previous_shape},
+      {:notice_batching, @terminal_decision_liveness_shape, @effort_request_exit_previous_shape},
+      {:effort_request_exit, @effort_request_exit_previous_shape, @effort_request_exit_shape},
+      {:identity_render_stamp, @identity_render_stamp_previous_shape,
+       @liveness_progress_receipts_previous_shape},
+      {:identity_render_stamp, @notice_batching_pre_liveness_shape, @pre_liveness_identity_shape},
+      {:liveness_progress_receipts, @liveness_progress_receipts_previous_shape,
+       @row_driven_waits_previous_shape},
+      {:liveness_progress_receipts, @pre_liveness_identity_shape, @pre_liveness_rules_shape},
+      {:row_driven_rules, @row_driven_rules_previous_shape, @row_driven_waits_previous_shape},
+      {:row_driven_waits, @row_driven_waits_previous_shape, @row_driven_coverage_previous_shape},
+      {:row_driven_waits, @pre_liveness_rules_shape, @coverage_pre_liveness_previous_shape},
+      {:row_driven_coverage, @row_driven_coverage_previous_shape, @shape},
+      {:row_driven_coverage, @coverage_pre_liveness_previous_shape, @pre_liveness_shape},
+      {:wait_admission, @admission_previous_shape, @shape},
+      {:wait_admission, @admission_pre_liveness_previous_shape, @pre_liveness_shape},
+      {:o2, @shape, @o2_shape},
+      {:o2, @pre_liveness_shape, @o2_pre_liveness_shape},
+      {:supervision_liveness, @o2_pre_liveness_shape, @o2_shape},
+      {:r1, @o2_shape, @r1_shape},
+      {:firehose_r1, @r1_shape, @firehose_shape},
+      {:session_reparent, @firehose_shape, @reparent_shape},
+      {:artifact_durability, @reparent_shape, @durability_shape},
+      {:pi_providers, @durability_shape, @pi_shape},
+      {:addressed_po_consultation, @pi_shape, @addressed_po_shape},
+      {:addressed_po_consultation, @legacy_cursor_provider_shape, @cursor_provider_shape},
+      {:cursor_provider, @addressed_po_shape, @cursor_provider_shape},
+      {:cannot_proceed, @cursor_provider_shape, @cannot_proceed_shape},
+      {:stale_turn_settlement, @cannot_proceed_shape, @settlement_shape},
+      {:terminal_credential_failure, @settlement_shape, @terminal_credential_shape},
+      {:agent_reparent, @terminal_credential_shape, @agent_reparent_shape},
+      {:artifact_origins, @agent_reparent_shape, @artifact_origin_shape},
+      {:identity_publication_denial_diagnostic,
+       @identity_publication_denial_diagnostic_previous_shape,
+       @identity_publication_denial_diagnostic_shape},
+      {:work_item_delivery_owner_link, @identity_publication_denial_diagnostic_shape,
+       @work_item_owner_link_shape},
+      {:assignment_source_replacement, @work_item_owner_link_shape,
+       @assignment_source_replacement_shape},
+      {:notice_source_payload, @assignment_source_replacement_shape,
+       @notice_source_payload_shape},
+      {:decision_request_row_schema, @notice_source_payload_shape,
+       @decision_request_row_schema_shape},
+      {:launch_preparation_boot, @decision_request_row_schema_shape,
+       @launch_preparation_boot_shape},
+      {:evidence_release, @launch_preparation_boot_shape, @evidence_release_shape},
+      {:session_identity, @evidence_release_shape, @session_identity_shape},
+      {:closed_assignment_reconciliation, @session_identity_shape,
+       @closed_assignment_reconciliation_shape},
+      {:artifact_process_attribution, @closed_assignment_reconciliation_shape,
+       @artifact_process_attribution_shape},
+      {:artifact_process_attribution, @session_custody_shape,
+       @session_custody_artifact_process_shape},
+      {:session_custody, @artifact_process_attribution_shape,
+       @session_custody_artifact_process_shape},
+      {:attest_lifecycle_actor, @session_custody_artifact_process_shape,
+       @attest_lifecycle_actor_shape},
+      {:holder_role, @attest_lifecycle_actor_shape, @holder_role_shape}
+    ]
+  end
+
+  @doc false
+  def stored_upgrade_shapes(%Txn{} = txn) do
+    table_columns = fn table ->
+      Txn.q(txn, "SELECT name FROM pragma_table_info(?1)", [table])
+      |> List.flatten()
+    end
+
+    table_shape = fn table, classify ->
+      case Txn.q(txn, "SELECT sql FROM sqlite_master WHERE type='table' AND name=?1", [table]) do
+        [[ddl]] -> classify.(ddl)
+        [] -> :absent
+      end
+    end
+
+    turn_columns = table_columns.("turns")
+
+    neutral_turn_trigger_source =
+      if "triggerSource" in turn_columns do
+        table_shape.("turns", fn ddl ->
+          case turn_trigger_source_schema!(ddl) do
+            :unconstrained -> unconstrained_turn_trigger_source!(txn)
+            shape -> shape
+          end
+        end)
+      else
+        :missing_column
+      end
+
+    %{
+      supervision_liveness_activation: supervision_liveness_object_shape(txn),
+      harklight_outage_checkpoint:
+        column_shape(table_columns.("harklight_listener_outages"), ["checkpoint"]),
+      assignment_commit_ref_corrections:
+        Tightbeam.AssignmentCommitRefCorrections.upgrade_shape(txn),
+      record_fyis: Tightbeam.RecordFyis.upgrade_shape(txn),
+      health_redelivery:
+        Tightbeam.Wakes.health_redelivery_schema_kind(
+          table_columns.("health_redelivery_attempts")
+        ),
+      supervision_batch_delivery_guards: supervision_batch_delivery_guard_shape(txn),
+      continuation_retry_guard: continuation_retry_guard_shape(txn),
+      work_item_body:
+        case Enum.count(@work_item_body_objects, &owned_object_present?(txn, &1)) do
+          0 -> :missing
+          2 -> :present
+          _ -> :incompatible
+        end,
+      assignment_parent: column_shape(table_columns.("assignments"), ["parentAssignmentId"]),
+      turn_chat_provenance:
+        column_shape(turn_columns, ~w(triggerSource batchMemberCount isBatchCarrier)),
+      neutral_turn_trigger_source: neutral_turn_trigger_source,
+      notice_batch_chat_message_format:
+        column_shape(table_columns.("notice_batches"), ["chatMessageFormat"]),
+      wake_retry_source_scope:
+        table_shape.("wake_retry_attempts", &wake_retry_source_scope_shape/1),
+      retirement_parent_moves: retirement_parent_moves_shape(txn),
+      message_submitter: column_shape(table_columns.("messages"), ["submitter"]),
+      record_events: Tightbeam.RecordEvents.upgrade_shape(txn),
+      running_model:
+        column_shape(
+          table_columns.("sessions"),
+          ~w(runningModelId runningModelLabel runningModelHarness)
+        ),
+      compactor_model_rate_limit_source:
+        column_shape(table_columns.("harness_model_rate_limits"), ["compactionAttemptKey"]),
+      coordinator_operator:
+        table_shape.("decision_requests", fn ddl ->
+          if Tightbeam.Escalation.coordinator_operator_schema_current?(ddl),
+            do: :current,
+            else: :predecessor
+        end)
+    }
+  end
+
+  defp supervision_liveness_object_shape(txn) do
+    case Enum.count(@supervision_liveness_objects, &owned_object_present?(txn, &1)) do
+      0 -> :uninstalled
+      count when count == length(@supervision_liveness_objects) -> :current
+      _ -> :incompatible
+    end
+  end
+
+  defp supervision_batch_delivery_guard_shape(txn) do
+    pending =
+      Enum.flat_map(@supervision_batch_delivery_previous_triggers, fn {name, previous_sql} ->
+        expected = Enum.find(@supervision_liveness_enforcement_objects, &(&1.name == name))
+
+        case Txn.q(txn, "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?1", [name]) do
+          [] ->
+            [name]
+
+          [[actual]] ->
+            if same_schema_sql?(actual, previous_sql) and
+                 not same_schema_sql?(actual, expected.sql),
+               do: [name],
+               else: []
+        end
+      end)
+
+    if pending == [], do: :current, else: {:pending_triggers, pending}
+  end
+
+  defp continuation_retry_guard_shape(txn) do
+    {name, current, supported} = continuation_retry_guard_shapes(txn)
+
+    case Txn.q(txn, "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?1", [name]) do
+      [[actual]] ->
+        cond do
+          same_schema_sql?(actual, current.sql) -> :current
+          continuation_retry_guard_predecessor(actual, supported) -> :predecessor
+          true -> :incompatible
+        end
+
+      [] ->
+        :absent
+    end
+  end
+
+  defp retirement_parent_moves_shape(txn) do
+    pending =
+      Tightbeam.Org.retirement_parent_moves_schema_objects()
+      |> Enum.reject(&owned_object_present?(txn, &1))
+      |> Enum.map(& &1.name)
+
+    {previous, current} = retirement_parent_move_guard_shapes()
+
+    guard_pending? =
+      case Txn.q(txn, "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?1", [
+             current.name
+           ]) do
+        [[actual]] -> trigger_shape(actual, current.sql, previous.sql) == :predecessor
+        [] -> false
+      end
+
+    pending = if guard_pending?, do: pending ++ [current.name], else: pending
+    if pending == [], do: :current, else: {:pending_objects, pending}
+  end
+
+  defp column_shape([], _required), do: :absent
+
+  defp column_shape(columns, required) do
+    case required -- columns do
+      [] -> :current
+      missing -> {:missing_columns, missing}
+    end
+  end
+
   @doc false
   def guard_compatible_stamps do
     # The first entry is the target stamp a successful boot must reach.
@@ -3565,6 +3780,22 @@ defmodule Tightbeam.Schema do
   end
 
   defp migrate_unconstrained_trigger_source!(txn) do
+    case unconstrained_turn_trigger_source!(txn) do
+      :neutral_rows ->
+        :ok
+
+      {:legacy_rows, legacy_source} ->
+        Txn.q(
+          txn,
+          "UPDATE turns SET triggerSource='human' WHERE triggerSource=?1 AND origin LIKE 'user:%'",
+          [legacy_source]
+        )
+
+        :ok
+    end
+  end
+
+  defp unconstrained_turn_trigger_source!(txn) do
     unrecognized =
       Txn.q(
         txn,
@@ -3579,18 +3810,11 @@ defmodule Tightbeam.Schema do
 
     case unrecognized do
       [] ->
-        :ok
+        :neutral_rows
 
       [legacy_source] ->
         ensure_legacy_trigger_source_is_human!(txn, legacy_source)
-
-        Txn.q(
-          txn,
-          "UPDATE turns SET triggerSource='human' WHERE triggerSource=?1 AND origin LIKE 'user:%'",
-          [legacy_source]
-        )
-
-        :ok
+        {:legacy_rows, legacy_source}
 
       _ ->
         raise ShapeError, message: "neutral_turn_trigger_source_unrecognized_rows"
@@ -4421,6 +4645,19 @@ defmodule Tightbeam.Schema do
   """
   @wake_retry_root_index_ddl "CREATE INDEX wake_retry_root ON wake_retry_attempts (rootWakeId, attempt)"
 
+  defp wake_retry_source_scope_shape(ddl) do
+    actual =
+      ddl
+      |> String.replace(~s("wake_retry_attempts"), "wake_retry_attempts")
+      |> normalize_schema_sql()
+
+    cond do
+      actual == normalize_schema_sql(@wake_retry_source_scoped_ddl) -> :source_scoped
+      actual == normalize_schema_sql(@wake_retry_previous_ddl) -> :predecessor
+      true -> :incompatible
+    end
+  end
+
   # A failed carrier is one invocation of several independent semantic sources.
   # Each source retains its own retry root and may bind to that same invocation.
   # Qualify the exact historical/current table; preserve rows and all other guards.
@@ -4438,11 +4675,6 @@ defmodule Tightbeam.Schema do
                  "SELECT sql FROM sqlite_master WHERE type='table' AND name='wake_retry_attempts'"
                )
 
-             actual =
-               actual
-               |> String.replace(~s("wake_retry_attempts"), "wake_retry_attempts")
-               |> normalize_schema_sql()
-
              objects =
                Txn.q(txn, """
                SELECT type,name,sql FROM sqlite_master
@@ -4459,11 +4691,11 @@ defmodule Tightbeam.Schema do
 
              root_index_sql = objects |> hd() |> List.last()
 
-             cond do
-               actual == normalize_schema_sql(@wake_retry_source_scoped_ddl) ->
+             case wake_retry_source_scope_shape(actual) do
+               :source_scoped ->
                  :ok
 
-               actual == normalize_schema_sql(@wake_retry_previous_ddl) ->
+               :predecessor ->
                  previous_fk_violations =
                    Tightbeam.Schema.migration_foreign_keys_in_txn(txn, ~w(wake_retry_attempts))
 
@@ -4509,7 +4741,7 @@ defmodule Tightbeam.Schema do
 
                  :ok
 
-               true ->
+               :incompatible ->
                  raise ShapeError,
                    message: "incompatible_wake_retry_source_scope: malformed retry table"
              end
@@ -5277,7 +5509,8 @@ defmodule Tightbeam.Schema do
     end
   end
 
-  defp effort_holder_activity_cancellation_active?(txn) do
+  @doc false
+  def effort_holder_activity_cancellation_active?(txn) do
     marker =
       Enum.find(@effort_holder_activity_cancellation_objects, fn object ->
         object.name == "effort_holder_activity_cancellation_epoch"
@@ -5893,22 +6126,25 @@ defmodule Tightbeam.Schema do
     }
   end
 
-  defp migrate_continuation_retry_guard(db) do
-    parent_objects =
-      case DB.query(
-             db,
-             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_retirement_parent_moves'"
-           ) do
-        {:ok, [[1]]} ->
-          retirement_parent_move_liveness_enforcement_objects()
+  defp continuation_parent_objects(db) do
+    case DB.query(
+           db,
+           "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_retirement_parent_moves'"
+         ) do
+      {:ok, [[1]]} ->
+        retirement_parent_move_liveness_enforcement_objects()
 
-        {:ok, []} ->
-          reparent_liveness_enforcement_objects()
+      {:ok, []} ->
+        reparent_liveness_enforcement_objects()
 
-        other ->
-          raise ShapeError,
-            message: "incompatible retirement parent move table probe: #{inspect(other)}"
-      end
+      other ->
+        raise ShapeError,
+          message: "incompatible retirement parent move table probe: #{inspect(other)}"
+    end
+  end
+
+  defp continuation_retry_guard_shapes(db) do
+    parent_objects = continuation_parent_objects(db)
 
     previous =
       Enum.find(parent_objects, &(&1.name == "supervision_liveness_sidecar_insert_coherent"))
@@ -5924,17 +6160,27 @@ defmodule Tightbeam.Schema do
       current
     ]
 
+    {previous.name, current, supported}
+  end
+
+  defp continuation_retry_guard_predecessor(actual, supported) do
+    Enum.find(supported, &same_schema_sql?(&1.sql, actual))
+  end
+
+  defp migrate_continuation_retry_guard(db) do
+    {name, current, supported} = continuation_retry_guard_shapes(db)
+
     case DB.transaction(db, fn txn ->
            [[actual]] =
              Txn.q(txn, "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?1", [
-               previous.name
+               name
              ])
 
            predecessor =
-             Enum.find(supported, &(normalize_schema_sql(&1.sql) == normalize_schema_sql(actual)))
+             continuation_retry_guard_predecessor(actual, supported)
 
            if is_nil(predecessor),
-             do: incompatible_supervision_liveness!("malformed owned object #{previous.name}")
+             do: incompatible_supervision_liveness!("malformed owned object #{name}")
 
            migrate_owned_liveness_trigger_in_txn(txn, current, predecessor.sql)
          end) do
@@ -5983,6 +6229,31 @@ defmodule Tightbeam.Schema do
       end
     end)
 
+    {previous, current} = retirement_parent_move_guard_shapes()
+
+    [[actual]] =
+      Txn.q(txn, "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?1", [
+        current.name
+      ])
+
+    case trigger_shape(actual, current.sql, previous.sql) do
+      :current ->
+        :ok
+
+      :predecessor ->
+        :ok = Txn.exec(txn, "DROP TRIGGER #{current.name}")
+        :ok = Txn.exec(txn, current.sql)
+        validate_owned_object!(txn, current)
+
+      :incompatible ->
+        raise ShapeError,
+          message: "incompatible retirement parent move trigger: malformed #{current.name}"
+    end
+
+    :ok
+  end
+
+  defp retirement_parent_move_guard_shapes do
     previous =
       Enum.find(
         reparent_liveness_enforcement_objects(),
@@ -5997,26 +6268,7 @@ defmodule Tightbeam.Schema do
       )
       |> dated_continuation_guard()
 
-    [[actual]] =
-      Txn.q(txn, "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?1", [
-        current.name
-      ])
-
-    cond do
-      normalize_schema_sql(actual) == normalize_schema_sql(current.sql) ->
-        :ok
-
-      normalize_schema_sql(actual) == normalize_schema_sql(previous.sql) ->
-        :ok = Txn.exec(txn, "DROP TRIGGER #{current.name}")
-        :ok = Txn.exec(txn, current.sql)
-        validate_owned_object!(txn, current)
-
-      true ->
-        raise ShapeError,
-          message: "incompatible retirement parent move trigger: malformed #{current.name}"
-    end
-
-    :ok
+    {previous, current}
   end
 
   # Two additive columns, selected by the predecessor stamp: the launch row's
@@ -6514,20 +6766,16 @@ defmodule Tightbeam.Schema do
         validate_owned_object!(txn, expected)
 
       [[actual_sql]] when is_binary(actual_sql) ->
-        current = normalize_schema_sql(expected.sql)
-        actual = normalize_schema_sql(actual_sql)
-        previous = normalize_schema_sql(previous_sql)
-
-        cond do
-          actual == current ->
+        case trigger_shape(actual_sql, expected.sql, previous_sql) do
+          :current ->
             :ok
 
-          actual == previous ->
+          :predecessor ->
             :ok = Txn.exec(txn, "DROP TRIGGER #{expected.name}")
             :ok = Txn.exec(txn, expected.sql)
             validate_owned_object!(txn, expected)
 
-          true ->
+          :incompatible ->
             incompatible_supervision_liveness!(
               "malformed owned object #{expected.name} before batched delivery migration"
             )
@@ -6539,6 +6787,16 @@ defmodule Tightbeam.Schema do
         )
     end
   end
+
+  defp trigger_shape(actual, current, previous) do
+    cond do
+      same_schema_sql?(actual, current) -> :current
+      same_schema_sql?(actual, previous) -> :predecessor
+      true -> :incompatible
+    end
+  end
+
+  defp same_schema_sql?(a, b), do: normalize_schema_sql(a) == normalize_schema_sql(b)
 
   @doc false
   @spec upgrade_supervision_receipt_cancellation_v1(DB.server()) :: :ok

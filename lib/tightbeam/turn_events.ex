@@ -70,11 +70,8 @@ defmodule Tightbeam.TurnEvents do
   end
 
   defp migrate_in_txn(%Txn{} = txn) do
-    case Txn.q(
-           txn,
-           "SELECT sql FROM sqlite_master WHERE type='table' AND name='turn_event_migration'"
-         ) do
-      [] ->
+    case migration_status!(txn) do
+      :missing ->
         assert_tool_call_predecessor!(txn)
         :ok = Txn.exec(txn, @stamp_ddl)
         :ok = Txn.exec(txn, @ddl)
@@ -92,6 +89,22 @@ defmodule Tightbeam.TurnEvents do
 
         :applied
 
+      :applied ->
+        assert_tool_call_predecessor!(txn)
+        validate_applied_shape!(txn)
+        :already_applied
+    end
+  end
+
+  @doc false
+  def migration_status!(%Txn{} = txn) do
+    case Txn.q(
+           txn,
+           "SELECT sql FROM sqlite_master WHERE type='table' AND name='turn_event_migration'"
+         ) do
+      [] ->
+        :missing
+
       [[sql]] ->
         unless normalize_schema_sql(sql) == normalize_schema_sql(@stamp_ddl) do
           raise Tightbeam.Schema.ShapeError,
@@ -100,9 +113,7 @@ defmodule Tightbeam.TurnEvents do
 
         case Txn.q(txn, "SELECT id, shape, appliedAt FROM turn_event_migration") do
           [[0, @shape, applied_at]] when is_integer(applied_at) and applied_at >= 0 ->
-            assert_tool_call_predecessor!(txn)
-            validate_applied_shape!(txn)
-            :already_applied
+            :applied
 
           rows ->
             raise Tightbeam.Schema.ShapeError,
