@@ -73,6 +73,8 @@ defmodule Tightbeam.ErrorDiagnostic do
   runs before truncation so a cut can never expose a partial secret.
   """
 
+  require Logger
+
   @max_string_bytes 8192
   @max_list_items 100
   @max_depth 12
@@ -605,7 +607,9 @@ defmodule Tightbeam.ErrorDiagnostic do
   defp frame(entry) do
     entry |> Exception.format_stacktrace_entry() |> text()
   rescue
-    _ -> entry |> inspect(limit: 20) |> text()
+    error ->
+      Logger.warning("Diagnostic stack frame formatting failed (#{inspect(error.__struct__)})")
+      entry |> inspect(limit: 20) |> text()
   end
 
   @doc """
