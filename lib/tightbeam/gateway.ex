@@ -1980,7 +1980,9 @@ defmodule Tightbeam.Gateway do
     |> compile_handler_specs!()
   end
 
-  @direct_state_classes ~w(message.created transition.recorded tool_call.started tool_call.ended wake.fired turn.started turn.ended artifact.archived artifact.released decision_request.consumed decision_request.superseded decision_request.updated)
+  # Classes the runtime emits itself, outside any verb's declared effects,
+  # derived from the state resource declaration (priv/state_resources.json).
+  @direct_state_classes Tightbeam.StateResourceContract.direct_state_classes()
 
   @doc false
   @spec compile_handler_specs!(map()) ::
