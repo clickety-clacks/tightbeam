@@ -18,8 +18,8 @@ defmodule GuardMcpFallback do
       Org.create(db, %{
         session_key: "k1",
         display_name: "Main",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "claude",
@@ -35,7 +35,7 @@ defmodule GuardMcpFallback do
       {:ok, _ref, nil} =
         ConnRegistry.register(exact_registry, %{
           pid: self(),
-          user_id: "flynn",
+          user_id: "carla",
           device_id: "golden",
           is_admin: false,
           subscriptions: MapSet.new(["chat"])
@@ -82,7 +82,7 @@ defmodule GuardMcpFallback do
         runner = Keyword.fetch!(lane_opts, :runner)
 
         assert :appended =
-                 Gateway.deliver_prompt("k1", "user:flynn", "ping",
+                 Gateway.deliver_prompt("k1", "user:carla", "ping",
                    db: db,
                    conn_registry: exact_registry,
                    lane_manager: lane,

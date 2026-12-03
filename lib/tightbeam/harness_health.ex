@@ -4623,10 +4623,15 @@ defmodule Tightbeam.HarnessHealth do
   end
 
   defp transaction_with_row_commits!(db, fun) do
-    case DB.transaction_then(db, fun, fn txn, result ->
-           Tightbeam.Wakes.row_commit_in_txn(txn, [])
-           result
-         end) do
+    case DB.transaction_then(
+           db,
+           fun,
+           fn txn, result ->
+             Tightbeam.Wakes.row_commit_in_txn(txn, [])
+             result
+           end,
+           data_kind: "row-commit-effects"
+         ) do
       {:ok, result} -> result
       {:error, error} -> raise error
     end

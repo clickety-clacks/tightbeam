@@ -46,9 +46,9 @@ defmodule Tightbeam.LedgerTest do
         (sessionKey, displayName, ownerUserId, origin, archetype, identityName,
          harness, provider, model, thinkingLevel, modelContext, createdAt, updatedAt)
       VALUES
-        ('k1', 'K1', 'flynn', 'user:flynn', 'default', 'default',
+        ('k1', 'K1', 'carla', 'user:carla', 'default', 'default',
          'claude', 'anthropic', 'claude-sonnet-5', 'medium', NULL, 1, 1),
-        ('k2', 'K2', 'flynn', 'user:flynn', 'default', 'default',
+        ('k2', 'K2', 'carla', 'user:carla', 'default', 'default',
          'claude', 'anthropic', 'claude-sonnet-5', 'medium', NULL, 1, 1);
       """)
   end
@@ -486,12 +486,12 @@ defmodule Tightbeam.LedgerTest do
     db: db
   } do
     alias Tightbeam.Firehose.Hub
-    :ok = DB.execute(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES('flynn',0,1)")
+    :ok = DB.execute(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES('carla',0,1)")
     seq = enqueue!(db, "k1", "terminal publication")
     assert {:ok, claimed} = Ledger.claim_next(db, "k1", "lane")
     :ok = DB.execute(db, "UPDATE sessions SET mechanicalStatus='running' WHERE sessionKey='k1'")
     hub = start_supervised!({Hub, name: Hub})
-    :ok = Hub.register(hub, self(), %{mode: :all, db: db, user_id: "flynn", is_admin: false})
+    :ok = Hub.register(hub, self(), %{mode: :all, db: db, user_id: "carla", is_admin: false})
 
     assert {:error, %RuntimeError{message: "rollback terminal"}} =
              DB.transaction(db, fn txn ->
@@ -532,9 +532,9 @@ defmodule Tightbeam.LedgerTest do
 
   test "Firehose enqueue and claim publish mechanical state and one winning start", %{db: db} do
     alias Tightbeam.Firehose.Hub
-    :ok = DB.execute(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES('flynn',0,1)")
+    :ok = DB.execute(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES('carla',0,1)")
     hub = start_supervised!({Hub, name: Hub})
-    :ok = Hub.register(hub, self(), %{mode: :all, db: db, user_id: "flynn", is_admin: false})
+    :ok = Hub.register(hub, self(), %{mode: :all, db: db, user_id: "carla", is_admin: false})
     seq = enqueue!(db, "k1", "start publication")
     assert_receive {:firehose_notice, %{"class" => "session.updated", "payload" => session}}
     assert session["mechanicalStatus"] == "running"
@@ -561,10 +561,10 @@ defmodule Tightbeam.LedgerTest do
     db: db
   } do
     alias Tightbeam.Firehose.Hub
-    :ok = DB.execute(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES('flynn',0,1)")
+    :ok = DB.execute(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES('carla',0,1)")
     seq = enqueue!(db, "k1", "retirement")
     hub = start_supervised!({Hub, name: Hub})
-    :ok = Hub.register(hub, self(), %{mode: :all, db: db, user_id: "flynn", is_admin: false})
+    :ok = Hub.register(hub, self(), %{mode: :all, db: db, user_id: "carla", is_admin: false})
 
     assert {:error, %RuntimeError{message: "retire rollback"}} =
              DB.transaction(db, fn txn ->
@@ -608,12 +608,12 @@ defmodule Tightbeam.LedgerTest do
     db: db
   } do
     alias Tightbeam.Firehose.Hub
-    :ok = DB.execute(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES('flynn',0,1)")
+    :ok = DB.execute(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES('carla',0,1)")
     failed = enqueue!(db, "k1", "unclaimable")
     active = enqueue!(db, "k2", "active")
     :ok = DB.execute(db, "UPDATE sessions SET state='retired' WHERE sessionKey='k1'")
     hub = start_supervised!({Hub, name: Hub})
-    :ok = Hub.register(hub, self(), %{mode: :all, db: db, user_id: "flynn", is_admin: false})
+    :ok = Hub.register(hub, self(), %{mode: :all, db: db, user_id: "carla", is_admin: false})
     assert [^failed] = Ledger.fail_unclaimable(db, "k1", :session_retired)
 
     assert_receive {:firehose_notice,
@@ -903,7 +903,7 @@ defmodule Tightbeam.LedgerTest do
   test "enqueue refuses a turn addressed to a session that has no row", %{db: db} do
     assert {:error, :no_session} =
              Ledger.enqueue(db, %{
-               session_key: "agent:main:clawline:flynn:main",
+               session_key: "agent:main:clawline:carla:main",
                message_id: "m-phantom",
                origin: "process:tightbeam",
                prompt: "a prompt nobody can claim"
@@ -936,16 +936,16 @@ defmodule Tightbeam.LedgerTest do
   test "claim_next separates an empty queue from work nobody can claim", %{db: db} do
     assert :none = Ledger.claim_next(db, "k1", "lane")
 
-    insert_orphan_turn(db, "agent:main:clawline:flynn:main")
+    insert_orphan_turn(db, "agent:main:clawline:carla:main")
 
     assert {:unclaimable, :no_session} =
-             Ledger.claim_next(db, "agent:main:clawline:flynn:main", "lane")
+             Ledger.claim_next(db, "agent:main:clawline:carla:main", "lane")
   end
 
   test "unclaimable turns age into failed carrying the reason", %{db: db} do
-    seq = insert_orphan_turn(db, "agent:main:clawline:flynn:main")
+    seq = insert_orphan_turn(db, "agent:main:clawline:carla:main")
 
-    assert [^seq] = Ledger.fail_unclaimable(db, "agent:main:clawline:flynn:main", :no_session)
+    assert [^seq] = Ledger.fail_unclaimable(db, "agent:main:clawline:carla:main", :no_session)
 
     assert {:ok, [["failed", error]]} =
              DB.query(db, "SELECT status, error FROM turns WHERE seq = ?1", [seq])
@@ -954,7 +954,7 @@ defmodule Tightbeam.LedgerTest do
 
     # The named terminal rides the existing at-least-once publication feed.
     assert [%{seq: ^seq, status: "failed"}] = Ledger.unpublished_terminals(db)
-    assert Ledger.fail_unclaimable(db, "agent:main:clawline:flynn:main", :no_session) == []
+    assert Ledger.fail_unclaimable(db, "agent:main:clawline:carla:main", :no_session) == []
   end
 
   # Review finding 3. The diagnosis and the failure are separate transactions,
@@ -962,10 +962,10 @@ defmodule Tightbeam.LedgerTest do
   # in that window makes the turn claimable again, and aging it anyway destroys
   # live work on the strength of a reading that had already expired.
   test "a session appearing after the diagnosis spares its turn", %{db: db} do
-    seq = insert_orphan_turn(db, "agent:main:clawline:flynn:main")
+    seq = insert_orphan_turn(db, "agent:main:clawline:carla:main")
 
     assert {:unclaimable, :no_session} =
-             Ledger.claim_next(db, "agent:main:clawline:flynn:main", "lane")
+             Ledger.claim_next(db, "agent:main:clawline:carla:main", "lane")
 
     :ok =
       DB.execute(db, """
@@ -973,13 +973,13 @@ defmodule Tightbeam.LedgerTest do
         (sessionKey, displayName, ownerUserId, origin, archetype, identityName,
          harness, provider, model, thinkingLevel, modelContext, createdAt, updatedAt)
       VALUES
-        ('agent:main:clawline:flynn:main', 'Flynn', 'flynn', 'user:flynn', 'default',
+        ('agent:main:clawline:carla:main', 'Carla', 'carla', 'user:carla', 'default',
          'default', 'claude', 'anthropic', 'claude-sonnet-5', 'medium', NULL, 1, 1);
       """)
 
-    assert Ledger.fail_unclaimable(db, "agent:main:clawline:flynn:main", :no_session) == []
+    assert Ledger.fail_unclaimable(db, "agent:main:clawline:carla:main", :no_session) == []
     assert {:ok, [["queued"]]} = DB.query(db, "SELECT status FROM turns WHERE seq = ?1", [seq])
-    assert {:ok, %{seq: ^seq}} = Ledger.claim_next(db, "agent:main:clawline:flynn:main", "lane")
+    assert {:ok, %{seq: ^seq}} = Ledger.claim_next(db, "agent:main:clawline:carla:main", "lane")
   end
 
   # Re-review finding. Identifying the aged rows by the error string this
@@ -987,11 +987,11 @@ defmodule Tightbeam.LedgerTest do
   # lane announces rows it did not touch. Only the statement that did the work
   # knows what it did.
   test "aging reports the rows it transitioned, never a previous batch", %{db: db} do
-    first = insert_orphan_turn(db, "agent:main:clawline:flynn:main")
-    assert [^first] = Ledger.fail_unclaimable(db, "agent:main:clawline:flynn:main", :no_session)
+    first = insert_orphan_turn(db, "agent:main:clawline:carla:main")
+    assert [^first] = Ledger.fail_unclaimable(db, "agent:main:clawline:carla:main", :no_session)
 
-    second = insert_orphan_turn(db, "agent:main:clawline:flynn:main")
-    assert [^second] = Ledger.fail_unclaimable(db, "agent:main:clawline:flynn:main", :no_session)
+    second = insert_orphan_turn(db, "agent:main:clawline:carla:main")
+    assert [^second] = Ledger.fail_unclaimable(db, "agent:main:clawline:carla:main", :no_session)
   end
 
   # A turn the ledger would refuse today, written the way the pre-guard gateway

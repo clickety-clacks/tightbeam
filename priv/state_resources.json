@@ -100,6 +100,7 @@
     },
     "config": {
       "itemName": "config",
+      "admin": true,
       "serializer": "config",
       "primaryRefs": [
         "key"
@@ -230,6 +231,7 @@
     },
     "host environment": {
       "itemName": "host environment",
+      "admin": true,
       "serializer": "host_environment",
       "primaryRefs": [
         "host",
@@ -263,6 +265,7 @@
     },
     "hosts": {
       "itemName": "hosts",
+      "admin": true,
       "serializer": "host",
       "primaryRefs": [
         "host"
@@ -290,6 +293,7 @@
     },
     "identity": {
       "itemName": "identity",
+      "admin": true,
       "serializer": "identity",
       "primaryRefs": [
         "name"
@@ -318,6 +322,7 @@
     },
     "kungfu": {
       "itemName": "kungfu",
+      "admin": true,
       "serializer": "kungfu",
       "primaryRefs": [
         "name"
@@ -527,6 +532,7 @@
     },
     "users": {
       "itemName": "users",
+      "admin": true,
       "serializer": "user",
       "primaryRefs": [
         "userId"

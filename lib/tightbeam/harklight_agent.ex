@@ -22,13 +22,51 @@ defmodule Tightbeam.HarklightAgent do
   def run(executable, args), do: System.cmd(executable, args, stderr_to_stdout: true)
 
   # Listener calls go through the manager's custody and lifetime-lock path.
-  def launch_feed(manager, handle, executable, args),
-    do: GenServer.call(manager, {:launch_child, handle, executable, args}, :infinity)
+  @feed_admission_timeout 30_000
+
+  def launch_feed(manager, handle, executable, args) do
+    with {:ok, token, opts} <-
+           GenServer.call(manager, {:launch_child, handle}, @feed_admission_timeout) do
+      opts =
+        Keyword.put(opts, :register_port, fn port ->
+          GenServer.call(manager, {:listener_port, handle, token, port}, @feed_admission_timeout)
+        end)
+
+      result = open_feed(handle, executable, args, opts)
+
+      try do
+        case GenServer.call(
+               manager,
+               {:launch_result, handle, token, result},
+               @feed_admission_timeout
+             ) do
+          {:ok, _, _, _} = success ->
+            success
+
+          error ->
+            close_unregistered_feed(result)
+            error
+        end
+      catch
+        :exit, reason ->
+          close_unregistered_feed(result)
+          exit(reason)
+      end
+    end
+  end
+
+  defp close_unregistered_feed({:ok, port, _initial}) do
+    HarklightChild.request_stop(port)
+    if Port.info(port), do: Port.close(port)
+  end
+
+  defp close_unregistered_feed({:error, _}), do: :ok
 
   def open_feed(handle, executable, args, opts),
     do: HarklightChild.open({:handle, handle}, executable, args, opts)
 
-  def collect_feed(port, initial), do: HarklightChild.collect(port, initial)
+  def collect_feed(port, initial, admission \\ :waiting),
+    do: HarklightChild.collect(port, initial, admission)
 
   def version_args, do: ["--version"]
   def capabilities_args, do: ["capabilities", "--local"]
