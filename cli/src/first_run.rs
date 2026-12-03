@@ -421,11 +421,24 @@ fn open_browser(link: &Url) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
-    if let Ok(mut child) = child {
-        // Some desktop launchers remain running as long as the browser.
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
+    match child {
+        Ok(mut child) => {
+            // Some desktop launchers remain running as long as the browser.
+            std::thread::spawn(move || match child.wait() {
+                Ok(status) if status.success() => {}
+                Ok(status) => {
+                    onboarding_diagnostic(format_args!("browser launcher failed ({status})"));
+                }
+                Err(cause) => onboarding_diagnostic(format_args!(
+                    "could not wait for browser launcher ({:?})",
+                    cause.kind()
+                )),
+            });
+        }
+        Err(cause) => onboarding_diagnostic(format_args!(
+            "could not start browser launcher ({:?})",
+            cause.kind()
+        )),
     }
 }
 

@@ -234,3 +234,97 @@ fn onboarding_logs_safe_config_causes_and_keeps_the_existing_guidance() {
     assert!(!base.join("first-run-onboarding.opened").exists());
     fs::remove_dir_all(base).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn onboarding_keeps_the_chat_link_when_the_browser_launcher_is_missing() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!(
+        "tightbeam-onboarding-browser-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir(&base).unwrap();
+    rusqlite::Connection::open(base.join("state.db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE org_settings (key TEXT, value TEXT);
+             CREATE TABLE sessions (sessionKey TEXT, ownerUserId TEXT, state TEXT);
+             INSERT INTO org_settings VALUES ('first-run-tour', 'fixture-tour');
+             INSERT INTO sessions VALUES ('fixture-tour', 'fixture-owner', 'active');",
+        )
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    fs::write(
+        base.join("gateway.json"),
+        serde_json::json!({"url": url}).to_string(),
+    )
+    .unwrap();
+    let chat_config = serde_json::json!({"gateway": url, "principalKey": "fixture-owner"});
+    let server = std::thread::spawn(move || {
+        for (path, body) in [
+            ("GET /chat-config.json ", chat_config.to_string()),
+            ("POST /agent/dispatch ", r#"{"result":{}}"#.to_owned()),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = BufReader::new(&stream);
+            let mut line = String::new();
+            request.read_line(&mut line).unwrap();
+            assert!(line.starts_with(path), "{line}");
+            let mut length = 0;
+            loop {
+                line.clear();
+                request.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            request.read_exact(&mut vec![0; length]).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+
+    let output = Command::new(env!("CARGO_BIN_EXE_tightbeam"))
+        .args(["onboard", "--first-run"])
+        .env("TIGHTBEAM_BASE_DIR", &base)
+        .env("TIGHTBEAM_CHAT_URL", &url)
+        .env("DISPLAY", ":0")
+        .env("PATH", &base)
+        .env_remove("SSH_CONNECTION")
+        .env_remove("CHAT_GATEWAY_MAP_FILE")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.starts_with("Open Tightbeam Chat (Tour Guide): "));
+    assert!(stdout.contains("session=fixture-tour"));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("could not start browser launcher (NotFound)"));
+    assert!(
+        stderr.ends_with("First-run onboarding: the Gateway did not confirm the onboarding wake\n")
+    );
+    assert!(!stderr.contains(&url) && !stderr.contains("fixture-tour"));
+    assert!(base.join("first-run-onboarding.opened").exists());
+    assert!(!base.join("first-run-onboarding.done").exists());
+    server.join().unwrap();
+    fs::remove_dir_all(base).unwrap();
+}
