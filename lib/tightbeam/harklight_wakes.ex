@@ -43,6 +43,13 @@ defmodule Tightbeam.HarklightWakes do
   @max_diagnostic_line_chars 240
   @max_diagnostic_chars 768
 
+  @reported_agent_errors ~w(identity_revoked missing_journal configuration_error
+    not_found forbidden operation_conflict invalid_field unsupported_version
+    feed_gap feed_conflict invalid_notice invalid_response feed_refused internal_error
+    feed_custody_uncertain)
+  @reported_record_errors ~w(cli_missing event_identity_invalid event_identity_mismatch
+    event_order_invalid invalid_listener_line unexpected_feed_record cursor_expired)
+
   @ddl """
   CREATE TABLE IF NOT EXISTS harklight_send_operations (
     opId TEXT PRIMARY KEY,
@@ -1133,10 +1140,7 @@ defmodule Tightbeam.HarklightWakes do
     end
   rescue
     error ->
-      HarklightFailures.log_local_failure(
-        "listener retry message lookup",
-        HarklightFailures.local_class(error)
-      )
+      HarklightFailures.log_db_failure("listener retry message lookup", error)
 
       {:error, "harklight_retry_state_unavailable", "could not resolve the selected message"}
   end
@@ -1433,12 +1437,29 @@ defmodule Tightbeam.HarklightWakes do
 
   defp log_retry_manager_exit(_step, {{:shutdown, _}, _call}), do: :ok
 
-  defp log_retry_manager_exit(step, reason) do
+  defp log_retry_manager_exit(step, reason), do: log_listener_exit(step, reason)
+
+  defp log_listener_exit(step, {reason, {module, :call, args}})
+       when module in [GenServer, :gen_server] and is_list(args),
+       do: log_listener_exit(step, reason)
+
+  defp log_listener_exit(step, {error, stacktrace})
+       when is_exception(error) and is_list(stacktrace) do
     HarklightFailures.log_local_failure(
       step,
-      Tightbeam.ErrorDiagnostic.safe_log_summary({:exit, reason})
+      "exit, #{HarklightFailures.local_class(error)}"
     )
   end
+
+  defp log_listener_exit(step, {:shutdown, _}), do: log_listener_exit(step, :shutdown)
+
+  defp log_listener_exit(step, reason)
+       when reason in [:killed, :kill, :noconnection, :noproc, :timeout, :normal, :shutdown],
+       do: HarklightFailures.log_local_failure(step, "exit, #{reason}")
+
+  defp log_listener_exit(step, reason),
+    do:
+      HarklightFailures.log_local_failure(step, ErrorDiagnostic.safe_log_summary({:exit, reason}))
 
   def origin_ready(session_key) do
     if pid = Process.whereis(__MODULE__), do: GenServer.cast(pid, {:origin_ready, session_key})
@@ -1679,11 +1700,7 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   def handle_info({:DOWN, ref, :process, _pid, reason}, %{restore_task: ref} = state) do
-    HarklightFailures.log_local_failure(
-      "listener restore task",
-      Tightbeam.ErrorDiagnostic.safe_log_summary({:exit, reason})
-    )
-
+    log_listener_exit("listener restore task", reason)
     retry_restore(state)
   end
 
@@ -1694,10 +1711,7 @@ defmodule Tightbeam.HarklightWakes do
 
     case request do
       {:outage_notice, _, _, _, _} ->
-        HarklightFailures.log_local_failure(
-          "listener outage notice task",
-          Tightbeam.ErrorDiagnostic.safe_log_summary({:exit, reason})
-        )
+        log_listener_exit("listener outage notice task", reason)
 
       _ ->
         :ok
@@ -1801,11 +1815,12 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  def handle_info({:listener_start_failed, pid, handle, status}, state) do
+  def handle_info({:listener_start_failed, pid, handle, status, diagnosed?}, state) do
     if state.workers[handle] == pid and not MapSet.member?(state.stopping, handle) and
          not MapSet.member?(state.restart, handle) do
       {:noreply, apply_feed_result(state, handle, nil, {:unread_custody, status, true})}
     else
+      unless diagnosed?, do: log_fenced_listener_failure(state, handle, status)
       {:noreply, state}
     end
   end
@@ -2641,18 +2656,12 @@ defmodule Tightbeam.HarklightWakes do
 
   # A failure the Agent or the capture path identified, as opposed to a lost
   # connection or an unexplained exit. These outrank a closing child's silence.
-  defp reported_failure?({:harklight_failure, {_error, code}, _, _}) do
-    code in ~w(identity_revoked missing_journal configuration_error
-      not_found forbidden operation_conflict invalid_field unsupported_version
-      feed_gap feed_conflict invalid_notice invalid_response feed_refused internal_error
-      feed_custody_uncertain)
-  end
+  defp reported_failure?({:harklight_failure, {_error, code}, _, _}),
+    do: code in @reported_agent_errors
 
   defp reported_failure?({:harklight_failure, error, _, _}), do: reported_failure?(error)
 
-  defp reported_failure?(error),
-    do: error in ~w(cli_missing event_identity_invalid event_identity_mismatch
-      event_order_invalid invalid_listener_line unexpected_feed_record cursor_expired)
+  defp reported_failure?(error), do: error in @reported_record_errors
 
   defp identity_revoked?({:harklight_failure, {_, "identity_revoked"}, _, _}), do: true
   defp identity_revoked?(_), do: false
@@ -3383,34 +3392,47 @@ defmodule Tightbeam.HarklightWakes do
 
       {:reply, :ok, state}
     else
-      if status not in [:complete, "listener_fenced"] and state.failures[handle] != status do
-        HarklightFailures.log_local_failure(
-          "fenced listener finish",
-          fenced_listener_failure_class(status)
-        )
-      end
-
+      log_fenced_listener_failure(state, handle, status)
       {:reply, :ok, state}
     end
   end
 
-  defp fenced_listener_failure_class({:harklight_failure, {_, code}, _, _} = status),
-    do: if(reported_failure?(status), do: code, else: "terminal_failure")
+  defp log_fenced_listener_failure(_state, _handle, status)
+       when status in [:complete, :fenced, "listener_fenced"],
+       do: :ok
+
+  defp log_fenced_listener_failure(state, handle, status) do
+    case state.failures[handle] do
+      ^status ->
+        :ok
+
+      {:unread_custody, ^status, _} ->
+        :ok
+
+      _ ->
+        HarklightFailures.log_local_failure(
+          "fenced listener finish",
+          fenced_listener_failure_class(status)
+        )
+    end
+  end
+
+  defp fenced_listener_failure_class({:harklight_failure, {status, code}, _, _}) do
+    if code in @reported_agent_errors or code in ["transport_error", "no_pending_route"],
+      do: code,
+      else: fenced_listener_failure_class(status)
+  end
 
   defp fenced_listener_failure_class({:harklight_failure, status, _, _}),
     do: fenced_listener_failure_class(status)
 
   defp fenced_listener_failure_class(status)
-       when status in [
-              "listener_stopped",
-              "listener_failed",
-              "cli_missing",
-              "capture_unavailable"
-            ],
+       when status in @reported_record_errors or
+              status in ~w(listener_stopped listener_failed capture_unavailable
+                incomplete_line pending_token_invalid harklight_item_id_unmapped),
        do: status
 
-  defp fenced_listener_failure_class(status),
-    do: if(reported_failure?(status), do: status, else: "terminal_failure")
+  defp fenced_listener_failure_class(_status), do: "terminal_failure"
 
   defp reserve_feed_token(state, handle) do
     case Map.fetch(state.launch_owners, handle) do
@@ -4321,14 +4343,22 @@ defmodule Tightbeam.HarklightWakes do
         start -> follow(manager, feed, handle, start)
       end
     else
-      nil -> finish(manager, handle, "cli_missing")
-      {:error, "listener_fenced"} -> :ok
-      {:error, reason} -> finish(manager, handle, reason)
+      nil ->
+        finish(manager, handle, "cli_missing")
+
+      {:error, "listener_fenced"} ->
+        :ok
+
+      {:error, reason} when reason in ["capture_unavailable", "harklight_item_id_unavailable"] ->
+        finish(manager, handle, reason, true)
+
+      {:error, reason} ->
+        finish(manager, handle, reason)
     end
   rescue
     error ->
       HarklightFailures.log_local_failure("listener run", HarklightFailures.local_class(error))
-      finish(manager, handle, "listener_failed")
+      finish(manager, handle, "listener_failed", true)
   end
 
   defp arm_worker_launch(feed) do
@@ -5424,8 +5454,8 @@ defmodule Tightbeam.HarklightWakes do
   defp call_feed_manager(manager, request),
     do: GenServer.call(manager, request, @feed_manager_call_timeout)
 
-  defp finish(manager, handle, status) do
-    send(manager, {:listener_start_failed, self(), handle, status})
+  defp finish(manager, handle, status, diagnosed? \\ false) do
+    send(manager, {:listener_start_failed, self(), handle, status, diagnosed?})
     :ok
   end
 
