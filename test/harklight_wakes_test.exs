@@ -6712,6 +6712,38 @@ defmodule Tightbeam.HarklightWakesTest do
     assert :ok = Task.await(child, @manager_event_bound_ms)
   end
 
+  @tag :tmp_dir
+  test "a quiet listener consumes catch-up delivered with the startup acknowledgement", %{
+    db: db,
+    tmp_dir: tmp
+  } do
+    assert :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+    fake_harklight_agent!("exit 2")
+    helper = Path.join(tmp, "child")
+
+    File.write!(helper, """
+    #!/bin/sh
+    printf '%s\n' 'TIGHTBEAM_CHILD_LOCKED'
+    IFS= read -r control
+    [ "$control" = continue ] || exit 0
+    case "$*" in
+      *--version*) printf '%s\n' 'TIGHTBEAM_CHILD_READY' 'harklight-agent 0.2.3'; exit 0 ;;
+    esac
+    printf '%s\n' 'TIGHTBEAM_CHILD_READY
+    {"kind":"caught_up","rev":9}'
+    IFS= read -r control
+    """)
+
+    File.chmod!(helper, 0o700)
+    manager = start_supervised!({HarklightWakes, db: db, child_opts: [cli_path: helper]})
+
+    await_manager_state(manager, fn state ->
+      Map.has_key?(state.workers, @handle) and not MapSet.member?(state.starts_in_flight, @handle)
+    end)
+
+    assert {:ok, [[9]]} = DB.query(db, "SELECT rev FROM harklight_feed_checkpoints")
+  end
+
   test "retirement and host movement fence new captures without losing old wakes", %{
     db: db,
     call: call,

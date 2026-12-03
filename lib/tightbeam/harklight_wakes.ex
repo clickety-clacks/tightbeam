@@ -4511,7 +4511,7 @@ defmodule Tightbeam.HarklightWakes do
               ready: false
             })
 
-          receive_lines(manager, port, handle, initial, [], feed)
+          receive_feed_bytes(manager, port, handle, initial, [], feed)
         after
           close_listener_port(port)
         end
@@ -4582,22 +4582,26 @@ defmodule Tightbeam.HarklightWakes do
         receive_lines(manager, port, handle, pending, diagnostics, feed)
 
       {^port, {:data, bytes}} ->
-        case consume_feed_lines(manager, handle, pending <> bytes, diagnostics, feed) do
-          {:ok, remainder, diagnostics, feed} ->
-            receive_lines(manager, port, handle, remainder, diagnostics, feed)
-
-          {:error, reason, unread, diagnostics, feed} ->
-            mode =
-              if reason == "listener_fenced",
-                do: :closing,
-                else: {:failed, listener_failure(reason, nil, diagnostics)}
-
-            stop_and_drain(manager, port, feed, unread, diagnostics, mode, drain_deadline())
-        end
+        receive_feed_bytes(manager, port, handle, pending <> bytes, diagnostics, feed)
 
       {^port, {:exit_status, status}} ->
         drain = %{drain_state(feed, diagnostics, :running) | pending: pending}
         send_feed_result(manager, feed, drained_result(status, drain))
+    end
+  end
+
+  defp receive_feed_bytes(manager, port, handle, bytes, diagnostics, feed) do
+    case consume_feed_lines(manager, handle, bytes, diagnostics, feed) do
+      {:ok, remainder, diagnostics, feed} ->
+        receive_lines(manager, port, handle, remainder, diagnostics, feed)
+
+      {:error, reason, unread, diagnostics, feed} ->
+        mode =
+          if reason == "listener_fenced",
+            do: :closing,
+            else: {:failed, listener_failure(reason, nil, diagnostics)}
+
+        stop_and_drain(manager, port, feed, unread, diagnostics, mode, drain_deadline())
     end
   end
 
