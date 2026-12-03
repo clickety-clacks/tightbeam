@@ -572,14 +572,16 @@ defmodule Tightbeam.Homes do
   end
 
   defp staged_link_recovery_is_redundant?(staged, source) do
-    case File.lstat(staged) do
+    case observe_migration_file(File.lstat(staged), "stat recovery stage", [:enoent]) do
       {:error, :enoent} ->
         true
 
       {:ok, %{type: :regular}} ->
         with true <- private_legacy_stage_file?(staged),
-             {:ok, staged_bytes} <- File.read(staged),
-             {:ok, source_bytes} <- File.read(source) do
+             {:ok, staged_bytes} <-
+               observe_migration_file(File.read(staged), "read recovery stage"),
+             {:ok, source_bytes} <-
+               observe_migration_file(File.read(source), "read recovery source") do
           staged_bytes == source_bytes
         else
           _ -> false
@@ -591,8 +593,10 @@ defmodule Tightbeam.Homes do
   end
 
   defp same_file?(left, right) do
-    with {:ok, left_stat} <- File.stat(left),
-         {:ok, right_stat} <- File.stat(right) do
+    with {:ok, left_stat} <-
+           observe_migration_file(File.stat(left), "stat first credential entry", [:enoent]),
+         {:ok, right_stat} <-
+           observe_migration_file(File.stat(right), "stat second credential entry", [:enoent]) do
       left_stat.inode == right_stat.inode and
         left_stat.major_device == right_stat.major_device and
         left_stat.minor_device == right_stat.minor_device

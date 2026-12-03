@@ -133,6 +133,29 @@ defmodule Tightbeam.LegacyCredentialMigrationTest do
     end
   end
 
+  test "recovery read failure logs the cause and keeps the stage and restored link",
+       %{base_dir: base_dir} do
+    fixture = hd(@fixtures)
+    paths = create_linked_fixture!(base_dir, @host, fixture)
+    stage_dir = simulate_interrupted_migration!(paths)
+    File.rm!(paths.source)
+    File.mkdir!(paths.source)
+    target = %{host_name: @host, host_config: %{base_dir: base_dir, ssh: nil}}
+
+    log =
+      capture_log(fn ->
+        assert {:error, %{reason: :source_not_regular}} =
+                 Homes.materialize_legacy_auth_link(target, paths.home, paths.source)
+      end)
+
+    assert log =~ "read recovery source failed (eisdir)"
+    refute log =~ stage_dir
+    refute log =~ Path.basename(paths.source)
+    refute log =~ fixture.bytes
+    assert {:ok, %{type: :symlink}} = File.lstat(paths.entry)
+    assert File.read!(Path.join(stage_dir, Path.basename(paths.source))) == fixture.bytes
+  end
+
   test "local and remote readiness refuse conflicting recovery stages without discarding either",
        ctx do
     fixture = hd(@fixtures)
