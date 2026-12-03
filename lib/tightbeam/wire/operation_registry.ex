@@ -16,8 +16,10 @@ defmodule Tightbeam.Wire.OperationRegistry do
   Plug's `match` and `forward` cannot carry a name this way (`match/2` is also
   the router's own pipeline function). So when the router compiles, every route
   Plug compiled (one `do_match/4` clause per route, however it was declared) is
-  checked: a clause that does not carry an operation name is refused, so
-  declare the route with a method macro instead. The one exception is the
+  paired with the route a method macro registered on the same line, whose name
+  that clause sets on the connection. A clause left unpaired is refused (reading
+  or copying the operation key does not register a route), so declare the route
+  with a method macro instead. The one exception is a single
   unconstrained catch-all `match _ do` (any method, any path, any host, no
   guard), which answers requests that matched no route. Its name,
   `http.not_found`, is reserved: no declared route may use it.
@@ -45,6 +47,7 @@ defmodule Tightbeam.Wire.OperationRegistry do
       import Plug.Router, except: unquote(@route_macros)
       import Tightbeam.Wire.OperationRegistry, only: unquote(@route_macros)
       Module.register_attribute(__MODULE__, :http_operations, accumulate: true)
+      Module.register_attribute(__MODULE__, :http_route_lines, accumulate: true)
       @before_compile Tightbeam.Wire.OperationRegistry
     end
   end
@@ -92,13 +95,14 @@ defmodule Tightbeam.Wire.OperationRegistry do
 
     quote do
       @http_operations {{unquote(http_method), unquote(path)}, unquote(operation)}
+      @http_route_lines {unquote(caller.line), unquote(operation)}
       Plug.Router.unquote(method)(unquote(path), unquote(options), unquote(contents))
     end
   end
 
   @doc false
   defmacro __before_compile__(env) do
-    case unnamed_routes(env.module) do
+    case unregistered_routes(env.module) do
       [] ->
         :ok
 
@@ -156,28 +160,48 @@ defmodule Tightbeam.Wire.OperationRegistry do
   def http(%Plug.Conn{private: %{tightbeam_operation: operation}}), do: operation
   def http(%Plug.Conn{}), do: @unmatched
 
-  # The routes Plug compiled that carry no operation name, by declaring line.
+  # The routes Plug compiled that no method macro registered, by declaring line.
   # Plug.Router compiles each route, whatever macro declared it, into one
-  # do_match(conn, method, path, host) clause; a named route's clause merges
-  # its operation into conn.private.
-  defp unnamed_routes(module) do
+  # do_match(conn, method, path, host) clause. Each registered route is paired
+  # with exactly one clause: the one declared on its line that merges its
+  # operation name into conn.private. A clause left unpaired is refused, except
+  # one unconstrained catch-all. Mentioning the operation key is not enough.
+  defp unregistered_routes(module) do
     {:v1, _kind, _meta, clauses} = Module.get_definition(module, {:do_match, 4})
+    rows = Module.get_attribute(module, :http_route_lines)
 
-    for {meta, args, guards, body} <- clauses,
-        not named?(body),
-        not catch_all?(args, guards),
-        do: "line #{meta[:line]}"
+    {unpaired, unpaired_rows} =
+      Enum.reduce(clauses, {[], rows}, fn {meta, _args, _guards, body} = clause,
+                                          {unpaired, rows} ->
+        case Enum.find_index(rows, &registers?(&1, meta[:line], body)) do
+          nil -> {[clause | unpaired], rows}
+          index -> {unpaired, List.delete_at(rows, index)}
+        end
+      end)
+
+    unpaired =
+      case Enum.split_with(Enum.reverse(unpaired), fn {_meta, args, guards, _body} ->
+             catch_all?(args, guards)
+           end) do
+        {[_fallback | extra_fallbacks], others} -> others ++ extra_fallbacks
+        {[], others} -> others
+      end
+
+    Enum.map(unpaired, fn {meta, _args, _guards, _body} -> "line #{meta[:line]}" end) ++
+      Enum.map(unpaired_rows, fn {line, _operation} -> "line #{line}" end)
   end
 
-  defp named?(body) do
+  defp registers?({line, operation}, line, body) do
     {_body, found} =
       Macro.prewalk(body, false, fn
-        :tightbeam_operation = node, _found -> {node, true}
+        {:tightbeam_operation, ^operation} = node, _found -> {node, true}
         node, found -> {node, found}
       end)
 
     found
   end
+
+  defp registers?(_row, _line, _body), do: false
 
   defp catch_all?([_conn, method, path, host], guards),
     do: variable?(method) and variable?(path) and variable?(host) and guards in [[], [true]]

@@ -63,7 +63,12 @@ defmodule Tightbeam.Wire.OperationRegistryTest do
           ~s|forward "/probe", to: Plug.Logger|,
           ~s|match "/wild/*glob" do\n    #{body}\n  end|,
           ~s|match _, host: "probe." do\n    #{body}\n  end|,
-          ~s|match _, via: :get do\n    #{body}\n  end|
+          ~s|match _, via: :get do\n    #{body}\n  end|,
+          # A clause that only reads, or copies, the operation key is not registered.
+          ~s|match "/peek" do\n    send_resp(conn, 200, inspect(conn.private[:tightbeam_operation]))\n  end|,
+          ~s|match "/peek", private: %{tightbeam_operation: "http.probe.peek"} do\n    #{body}\n  end|,
+          # A second catch-all is not the one fallback.
+          ~s|match _ do\n    #{body}\n  end|
         ] do
       assert_raise CompileError, ~r/routes without an operation name/, fn ->
         compile_router(route)
