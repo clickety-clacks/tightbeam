@@ -319,6 +319,31 @@ defmodule Tightbeam.ErrorDiagnostic do
   @spec encode_term(term()) :: term()
   def encode_term(term), do: encode(term, 0)
 
+  @doc "Render a log summary without inspecting exception fields, stack frames, or raw terms."
+  def log_summary(kind, %MatchError{term: {:error, %{__exception__: true} = cause}}) do
+    "#{kind} MatchError, caused by #{log_summary(:error, cause)}"
+  end
+
+  def log_summary(kind, %{__exception__: true, __struct__: type} = exception) do
+    case Map.get(exception, :message) do
+      message when is_binary(message) -> "#{kind} #{inspect(type)}: #{log_text(message)}"
+      _ -> "#{kind} #{inspect(type)}"
+    end
+  end
+
+  def log_summary(:error, :function_clause), do: "error FunctionClauseError: no matching clause"
+  def log_summary(kind, reason) when is_binary(reason), do: "#{kind}: #{log_text(reason)}"
+
+  def log_summary(kind, reason) when is_atom(reason),
+    do: "#{kind}: #{log_text(Atom.to_string(reason))}"
+
+  def log_summary(kind, _reason), do: "#{kind}: structured reason omitted"
+
+  defp log_text(message), do: message |> text() |> log_text_value()
+  defp log_text_value(message) when is_binary(message), do: message
+  defp log_text_value(%{"$type" => "truncated_string", "prefix" => prefix}), do: prefix <> "…"
+  defp log_text_value(%{"$type" => "binary", "text" => message}), do: log_text_value(message)
+
   @doc "Replace secrets inside free text, keeping everything else in place."
   @spec redact_text(String.t()) :: String.t()
   def redact_text(text) when is_binary(text) do
