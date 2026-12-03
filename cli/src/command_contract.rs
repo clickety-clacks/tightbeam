@@ -328,11 +328,35 @@ fn params(
             .filter_map(|param| param.positional.map(|index| index.to_string())),
         &format!("{verb}.params: positional"),
     )?;
+    positions(&parsed, verb)?;
     distinct(
         parsed.keys().map(|wire| router_key(wire)),
         &format!("{verb}.params: underscored name"),
     )?;
     Ok(parsed)
+}
+
+/// Positions run 1, 2, 3 with no gap, and a required one never follows an
+/// optional one, so the CLI can tell which positional word is which.
+fn positions(params: &BTreeMap<String, ParamSpec>, verb: &str) -> Result<(), String> {
+    let mut positional: Vec<&ParamSpec> = params
+        .values()
+        .filter(|param| param.positional.is_some())
+        .collect();
+    positional.sort_by_key(|param| param.positional);
+    for (index, param) in positional.iter().enumerate() {
+        if param.positional != Some(index + 1) {
+            return Err(format!(
+                "{verb}.params: positions must run 1, 2, 3 with no gap"
+            ));
+        }
+        if param.required && index > 0 && !positional[index - 1].required {
+            return Err(format!(
+                "{verb}.params: a required position cannot follow an optional one"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn distinct(values: impl Iterator<Item = String>, path: &str) -> Result<(), String> {
@@ -523,7 +547,7 @@ fn exactly_one(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::args::{self, BOOLEAN_FLAGS};
+    use crate::args;
     use crate::dispatch::build_request;
 
     fn valid() -> Value {
@@ -716,13 +740,19 @@ mod tests {
         .unwrap();
         for case in fixture["cases"].as_array().unwrap() {
             let mut document = fixture["base"].clone();
-            if let Some(path) = case.get("set").and_then(Value::as_array) {
+            for set in case
+                .get("sets")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let path = set["path"].as_array().unwrap();
                 let (last, parents) = path.split_last().unwrap();
                 let mut target = &mut document;
                 for key in parents {
                     target = &mut target[key.as_str().unwrap()];
                 }
-                target[last.as_str().unwrap()] = case["value"].clone();
+                target[last.as_str().unwrap()] = set["value"].clone();
             }
             assert_eq!(
                 parse_value(&document).is_ok(),
@@ -770,12 +800,9 @@ mod tests {
             .filter(|param| param.positional.is_some())
             .collect();
         positional.sort_by_key(|param| param.positional);
+        // Flags first, so a presence flag is followed by a positional when there is
+        // one: the tokenizer must not take that word as the flag's value.
         let mut argv = vec![command.verb.clone()];
-        argv.extend(
-            positional
-                .iter()
-                .map(|param| sample_arg(param.param_type).to_owned()),
-        );
         for param in chosen {
             if let Some(flag) = &param.flag {
                 argv.push(format!("--{flag}"));
@@ -784,6 +811,11 @@ mod tests {
                 }
             }
         }
+        argv.extend(
+            positional
+                .iter()
+                .map(|param| sample_arg(param.param_type).to_owned()),
+        );
         argv
     }
 
@@ -816,15 +848,6 @@ mod tests {
                 .values()
                 .filter(|param| !param.substrate_only)
                 .collect();
-            for param in &callable {
-                if param.param_type == ParamType::Boolean {
-                    let flag = param.flag.as_deref().expect("boolean parameters are flags");
-                    assert!(
-                        BOOLEAN_FLAGS.contains(&flag),
-                        "{verb}: --{flag} must be a presence flag"
-                    );
-                }
-            }
             let required: Vec<&ParamSpec> = callable
                 .iter()
                 .copied()

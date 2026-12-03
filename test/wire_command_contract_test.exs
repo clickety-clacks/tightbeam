@@ -115,10 +115,11 @@ defmodule Tightbeam.Wire.CommandContractTest do
 
     for %{"case" => name, "accepted" => accepted} = test_case <- cases do
       document =
-        case test_case do
-          %{"set" => path, "value" => value} -> put_in(base, path, value)
-          _ -> base
-        end
+        test_case
+        |> Map.get("sets", [])
+        |> Enum.reduce(base, fn %{"path" => path, "value" => value}, document ->
+          put_in(document, path, value)
+        end)
 
       assert match?({:ok, _}, parse(document)) == accepted, name
     end
@@ -148,6 +149,7 @@ defmodule Tightbeam.Wire.CommandContractTest do
     assert CommandContract.router_entries(commands) ==
              {:ok,
               %{
+                verbs: ["example-verb", "marker-verb"],
                 agent_verbs: ["example-verb"],
                 read_marker_verbs: ["marker-verb"],
                 non_target_verbs: ["example-verb"],
@@ -167,6 +169,45 @@ defmodule Tightbeam.Wire.CommandContractTest do
     assert "harklight-retry" in entries.non_target_verbs
     refute "harklight-retry" in entries.strict_verbs
     assert entries.param_keys["harklight-retry"] == [:all, :handle, :message_id]
+  end
+
+  test "a described verb's router entries come only from the description" do
+    assert {:ok, commands} = parse(@valid)
+    assert {:ok, entries} = CommandContract.router_entries(commands)
+
+    # A stale hand entry for the described verb is dropped, not merged.
+    assert CommandContract.override(~w(example-verb other-verb), entries, :agent_verbs) ==
+             ~w(other-verb example-verb)
+
+    assert CommandContract.override(~w(example-verb other-verb), entries, :read_marker_verbs) ==
+             ~w(other-verb)
+
+    hand = %{
+      "example-verb" => [:stale_param],
+      "other-verb" => [:kept]
+    }
+
+    assert CommandContract.override(hand, entries, :param_keys) == %{
+             "example-verb" => [:all, :at, :reviews, :subject, :work_item_id],
+             "other-verb" => [:kept]
+           }
+
+    assert CommandContract.override(hand, entries, :substrate_only_params) == %{
+             "example-verb" => [:turn_seq],
+             "other-verb" => [:kept]
+           }
+
+    without_aliases =
+      put_in(@valid, ["commands", "example-verb", "params", "reviews"], %{"type" => "string"})
+
+    assert {:ok, commands} = parse(without_aliases)
+    assert {:ok, entries} = CommandContract.router_entries(commands)
+
+    assert CommandContract.override(
+             %{"example-verb" => %{stale: :alias}, "other-verb" => %{kept: :alias}},
+             entries,
+             :param_aliases
+           ) == %{"other-verb" => %{kept: :alias}}
   end
 
   test "a shape the router cannot enforce yet is refused" do

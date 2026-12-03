@@ -1062,8 +1062,10 @@ defmodule Tightbeam.Wire.RouterTest do
   end
 
   # Declared once: a verb added to the allow-list after the wire command description
-  # existed must be described there, and strict. The frozen list of earlier verbs only
-  # shrinks: delete a verb from it when the verb is removed.
+  # existed must be described there, and strict. The earlier verbs are frozen by
+  # hash, so the list cannot grow; a verb removed from the router simply drops out.
+  @verbs_before_description_sha256 "c47204fe2ea5a5ba0d87c7997da6a22de912f3f52bbe41eff127a58ca27fba79"
+
   test "every verb added after the description existed is described and strict" do
     attributes = Router.__info__(:attributes)
 
@@ -1071,24 +1073,66 @@ defmodule Tightbeam.Wire.RouterTest do
       (persisted_list(attributes, :agent_verbs) ++ persisted_list(attributes, :read_marker_verbs))
       |> Enum.uniq()
 
-    legacy =
-      Path.expand("fixtures/wire_verbs_before_description.json", __DIR__)
-      |> File.read!()
-      |> JSON.decode!()
+    frozen = File.read!(Path.expand("fixtures/wire_verbs_before_description.json", __DIR__))
 
-    assert legacy == legacy |> Enum.uniq() |> Enum.sort(), "keep the earlier-verb list sorted"
+    assert Base.encode16(:crypto.hash(:sha256, frozen), case: :lower) ==
+             @verbs_before_description_sha256,
+           "the verbs that predate the description are frozen; describe a new verb instead"
 
-    assert legacy -- allowed == [],
-           "remove verbs that no longer exist from the earlier-verb list: #{inspect(legacy -- allowed)}"
+    assert new_verb_violations(allowed, JSON.decode!(frozen), CommandContract.commands()) == []
+  end
 
-    commands = CommandContract.commands()
-    added = Enum.sort(allowed -- legacy)
+  test "the new-verb check allows retiring an earlier verb and refuses an undescribed one" do
+    {:ok, commands} =
+      CommandContract.parse(
+        JSON.encode!(%{
+          "version" => 1,
+          "commands" => %{
+            "new-strict" => described_fixture_command(true),
+            "new-lenient" => described_fixture_command(false)
+          }
+        })
+      )
 
-    assert Enum.reject(added, &Map.has_key?(commands, &1)) == [],
-           "describe these verbs in priv/wire_commands.json"
+    frozen = ["old-a", "old-b"]
 
-    assert Enum.reject(added, &commands[&1].strict) == [],
-           ~s(new verbs are strict from birth: set "strict": true for these)
+    # Retiring an earlier verb needs no change to the frozen list.
+    assert new_verb_violations(["old-a"], frozen, commands) == []
+    assert new_verb_violations(["old-a", "new-strict"], frozen, commands) == []
+
+    assert new_verb_violations(["old-a", "new-lenient", "new-undescribed"], frozen, commands) ==
+             [
+               {"new-lenient", ~s(new verbs are strict from birth: set "strict": true)},
+               {"new-undescribed", "describe it in priv/wire_commands.json"}
+             ]
+  end
+
+  defp new_verb_violations(allowed, frozen, commands) do
+    (allowed -- frozen)
+    |> Enum.sort()
+    |> Enum.flat_map(fn verb ->
+      case Map.fetch(commands, verb) do
+        :error ->
+          [{verb, "describe it in priv/wire_commands.json"}]
+
+        {:ok, %{strict: false}} ->
+          [{verb, ~s(new verbs are strict from birth: set "strict": true)}]
+
+        {:ok, %{strict: true}} ->
+          []
+      end
+    end)
+  end
+
+  defp described_fixture_command(strict) do
+    %{
+      "surface" => "server-only",
+      "callers" => ["session", "organization"],
+      "target" => "none",
+      "effects" => [],
+      "strict" => strict,
+      "params" => %{}
+    }
   end
 
   test "each described wire command matches the router, handler table and CLI fixture", ctx do
@@ -1216,6 +1260,60 @@ defmodule Tightbeam.Wire.RouterTest do
         assert UnknownParams.counts()[verb] == before + 1
       end
 
+      refute log =~ "unlogged-value"
+    end
+  end
+
+  test "the two dedicated Chat paths keep an unexpected parameter and report it", ctx do
+    parent = self()
+    session = create_session(ctx.db, "chat-report-target", ctx.device.user_id)
+
+    handlers =
+      ctx.opts[:handlers]
+      |> Map.put("post", fn call ->
+        send(parent, {:chat_call, call.verb, call.params})
+        %{}
+      end)
+      |> Map.put("assess_attachments", fn call ->
+        send(parent, {:chat_call, call.verb, call.params})
+        %{"attachments" => []}
+      end)
+
+    ctx = %{ctx | opts: Keyword.put(ctx.opts, :handlers, handlers)}
+
+    for {verb, params} <- [
+          {"post",
+           %{"deviceId" => ctx.device.device_id, "content" => "hello", "attachments" => []}},
+          {"assess_attachments", %{"assetIds" => ["asset-1"]}}
+        ] do
+      send_chat = fn client_message_id, extra ->
+        dispatch_cli(ctx, "tbc_test", %{
+          verb: verb,
+          asUser: ctx.device.user_id,
+          sessionKey: session.session_key,
+          params: params |> Map.put("clientMessageId", client_message_id) |> Map.merge(extra)
+        })
+      end
+
+      plain = send_chat.("c_plain_#{verb}", %{})
+      assert_receive {:chat_call, ^verb, plain_params}
+      before = Map.get(UnknownParams.counts(), verb, 0)
+
+      {reported, log} =
+        ExUnit.CaptureLog.with_log(fn ->
+          send_chat.("c_extra_#{verb}", %{"notAChatParam" => "unlogged-value"})
+        end)
+
+      assert_receive {:chat_call, ^verb, reported_params}
+
+      assert {reported.status, JSON.decode!(reported.resp_body)} ==
+               {plain.status, JSON.decode!(plain.resp_body)}
+
+      assert Map.delete(reported_params, :client_message_id) ==
+               Map.delete(plain_params, :client_message_id)
+
+      assert UnknownParams.counts()[verb] == before + 1
+      assert log =~ ~s(verb=#{verb} keys="notAChatParam")
       refute log =~ "unlogged-value"
     end
   end

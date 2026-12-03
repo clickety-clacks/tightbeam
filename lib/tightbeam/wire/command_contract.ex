@@ -212,6 +212,7 @@ defmodule Tightbeam.Wire.CommandContract do
              end),
            :ok <- distinct(parsed, :flag, "#{verb}.params: flag"),
            :ok <- distinct(parsed, :positional, "#{verb}.params: positional"),
+           :ok <- positions(parsed, verb),
            :ok <- distinct(parsed, :router_key, "#{verb}.params: underscored name") do
         {:ok, Map.new(parsed, fn {wire, param} -> {wire, Map.delete(param, :router_key)} end)}
       end
@@ -300,6 +301,30 @@ defmodule Tightbeam.Wire.CommandContract do
     # Every name becomes an atom or a CLI word; both readers cap it the same way.
     defp short_name?(name), do: is_binary(name) and byte_size(name) <= @max_name_length
 
+    # Positions run 1, 2, 3 with no gap, and a required one never follows an optional
+    # one, so the CLI can tell which positional word is which.
+    defp positions(params, verb) do
+      positional =
+        params |> Map.values() |> Enum.filter(& &1.positional) |> Enum.sort_by(& &1.positional)
+
+      positional
+      |> Enum.with_index(1)
+      |> Enum.reduce_while(:ok, fn {param, index}, :ok ->
+        previous = if index > 1, do: Enum.at(positional, index - 2)
+
+        cond do
+          param.positional != index ->
+            {:halt, {:error, "#{verb}.params: positions must run 1, 2, 3 with no gap"}}
+
+          param.required == true and previous != nil and previous.required != true ->
+            {:halt, {:error, "#{verb}.params: a required position cannot follow an optional one"}}
+
+          true ->
+            {:cont, :ok}
+        end
+      end)
+    end
+
     defp distinct(params, field, path) do
       values = params |> Map.values() |> Enum.map(& &1[field]) |> Enum.reject(&is_nil/1)
 
@@ -371,6 +396,7 @@ defmodule Tightbeam.Wire.CommandContract do
   @spec router_entries(%{String.t() => command()}) :: {:ok, map()} | {:error, String.t()}
   def router_entries(commands \\ @commands) do
     empty = %{
+      verbs: [],
       agent_verbs: [],
       read_marker_verbs: [],
       non_target_verbs: [],
@@ -391,6 +417,19 @@ defmodule Tightbeam.Wire.CommandContract do
       end
     end)
   end
+
+  @doc """
+  One router table with described verbs taken from the description alone: a
+  hand-written entry for a described verb is dropped, so a stale declaration
+  cannot keep a removed parameter or an old caller set alive. Entries for
+  undescribed verbs are kept as written.
+  """
+  @spec override(list() | map(), map(), atom()) :: list() | map()
+  def override(hand, entries, table) when is_list(hand),
+    do: (hand -- entries.verbs) ++ Map.fetch!(entries, table)
+
+  def override(hand, entries, table) when is_map(hand),
+    do: hand |> Map.drop(entries.verbs) |> Map.merge(Map.fetch!(entries, table))
 
   defp router_allow_list(%{callers: callers, verb: verb}) do
     case Enum.sort(callers) do
@@ -427,6 +466,7 @@ defmodule Tightbeam.Wire.CommandContract do
           do: {router_atom.(param), param.handler}
 
     acc
+    |> Map.update!(:verbs, &(&1 ++ [verb]))
     |> Map.update!(allow_list, &(&1 ++ [verb]))
     |> Map.update!(:non_target_verbs, &if(command.target == :none, do: &1 ++ [verb], else: &1))
     |> Map.update!(:strict_verbs, &if(command.strict, do: &1 ++ [verb], else: &1))

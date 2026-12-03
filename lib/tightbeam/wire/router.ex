@@ -88,8 +88,9 @@ defmodule Tightbeam.Wire.Router do
   Module.register_attribute(__MODULE__, :param_aliases, persist: true)
   Module.register_attribute(__MODULE__, :substrate_only_params, persist: true)
 
-  # Described commands take their router entries from priv/wire_commands.json; the
-  # hand-written lists below hold the commands described nowhere else yet.
+  # Described commands take their router entries from priv/wire_commands.json alone;
+  # the hand-written lists below hold the commands described nowhere else yet. A
+  # described verb listed in them is dropped by CommandContract.override/3.
   @described (case CommandContract.router_entries() do
                 {:ok, entries} ->
                   entries
@@ -99,11 +100,13 @@ defmodule Tightbeam.Wire.Router do
                     description: "priv/wire_commands.json: #{reason}"
               end)
 
-  @read_marker_verbs Enum.uniq(
-                       ~w(read-marker-set read-marker-clear) ++ @described.read_marker_verbs
+  @read_marker_verbs CommandContract.override(
+                       ~w(read-marker-set read-marker-clear),
+                       @described,
+                       :read_marker_verbs
                      )
   @people_verbs ~w(people-send people-update people-reply people-withdraw people-status people-collect people-report people-event people-lookup people-wait)
-  @agent_verbs ~w(ask answer return wake condition facts-read artifact-record artifact-get artifacts memento-set mementos harklight-send harklight-read harklight-ack harklight-reply harklight-result harklight-progress harklight-revise harklight-retract harklight-settle harklight-listener-restore harklight-retry harklight-briefings-catchup harklight-follow spawn session-reparent session-po-set retire retire-withdraw critical inspect cancel settle-turn resume-claim tune approve-device deny-device revoke-device promote-user add-user config register-host host-env-set host-env-list host-env-unset host-toolchain-set update-clients identity-edit identity-status identity-relearn identity-repoint learn unlearn kungfu-list kungfu-setup sentinel-enable sentinel-disable sentinel-list sentinel-events sentinel-post sentinel-subscribe sentinel-subscriptions sentinel-unsubscribe identity-apply kungfu-scaffold onboard role-create role-bind role-rm role-list assign dispatch assignment-get attest attests check-attest revoke-assignment reopen-assignment repair-assignment assignments work-item-create work-item-handoff work-item-wait work-item-wait-withdraw work-item-get breathing work-item-trace work-item-list work-item-update work-item-icebox work-item-reopen work-item-close work-item-fail rule rule-set rule-withdraw rule-show waive revoke-waiver withdraw operator-ask operator-rule operator-withdraw decision-requests decision-request transcript attend execution-map execution-map-select toplines topline topline-create topline-update topline-close topline-reopen topline-link-work topline-unlink-work topline-concern-create topline-concern-link-work topline-concern-unlink-work topline-work-leave-unlinked topline-placement-list harness-processes harness-process-settle)
+  @agent_verbs ~w(ask answer return wake condition facts-read artifact-record artifact-get artifacts memento-set mementos harklight-send harklight-read harklight-ack harklight-reply harklight-result harklight-progress harklight-revise harklight-retract harklight-settle harklight-listener-restore harklight-briefings-catchup harklight-follow spawn session-reparent session-po-set retire retire-withdraw critical inspect cancel settle-turn resume-claim tune approve-device deny-device revoke-device promote-user add-user config register-host host-env-set host-env-list host-env-unset host-toolchain-set update-clients identity-edit identity-status identity-relearn identity-repoint learn unlearn kungfu-list kungfu-setup sentinel-enable sentinel-disable sentinel-list sentinel-events sentinel-post sentinel-subscribe sentinel-subscriptions sentinel-unsubscribe identity-apply kungfu-scaffold onboard role-create role-bind role-rm role-list assign dispatch assignment-get attest attests check-attest revoke-assignment reopen-assignment repair-assignment assignments work-item-create work-item-handoff work-item-wait work-item-wait-withdraw work-item-get breathing work-item-trace work-item-list work-item-update work-item-icebox work-item-reopen work-item-close work-item-fail rule rule-set rule-withdraw rule-show waive revoke-waiver withdraw operator-ask operator-rule operator-withdraw decision-requests decision-request transcript attend execution-map execution-map-select toplines topline topline-create topline-update topline-close topline-reopen topline-link-work topline-unlink-work topline-concern-create topline-concern-link-work topline-concern-unlink-work topline-work-leave-unlinked topline-placement-list harness-processes harness-process-settle)
   @agent_verbs @agent_verbs ++ @people_verbs
   @agent_verbs @agent_verbs ++
                  [
@@ -130,7 +133,7 @@ defmodule Tightbeam.Wire.Router do
                    "subtree-guidance-withdraw",
                    "subtree-guidance-show"
                  ]
-  @agent_verbs Enum.uniq(@agent_verbs ++ @described.agent_verbs)
+  @agent_verbs CommandContract.override(@agent_verbs, @described, :agent_verbs)
 
   # Verbs whose description is strict refuse parameters they do not know; every
   # other verb keeps them and reports them (Tightbeam.Wire.UnknownParams).
@@ -4040,10 +4043,25 @@ defmodule Tightbeam.Wire.Router do
 
   defp allowed_agent_verb(verb, _auth), do: allowed_agent_verb(verb)
 
+  # The parameters the two dedicated Chat paths read. They keep and ignore anything
+  # else, as before, and report it like every other verb.
+  @rest_post_param_keys ~w(clientMessageId deviceId content attachments submitter)
+  @assess_attachment_param_keys ~w(clientMessageId assetIds)
+
+  defp report_unknown_params(verb, params, wire_keys, auth, conn) do
+    known = Map.new(wire_keys, &{Macro.underscore(&1), true})
+
+    case UnknownParams.unknown(params, known) do
+      [] -> :ok
+      keys -> UnknownParams.record(verb, keys, credential_kind(auth), dispatch_client(conn))
+    end
+  end
+
   defp dispatch_rest_post(conn, auth, body) do
     with {:ok, user_id} <- rest_post_user(auth, body),
          {:ok, session_key} <- rest_post_target(body, user_id, conn),
-         {:ok, params} <- rest_post_params(body["params"]) do
+         {:ok, params} <- rest_post_params(body["params"]),
+         :ok <- report_unknown_params("post", body["params"], @rest_post_param_keys, auth, conn) do
       case AttachmentDelivery.validate_post(
              db(conn),
              deps(conn).base_dir,
@@ -4102,7 +4120,15 @@ defmodule Tightbeam.Wire.Router do
   defp dispatch_rest_assess_attachments(conn, auth, body) do
     with {:ok, user_id} <- rest_post_user(auth, body),
          {:ok, session_key} <- rest_post_target(body, user_id, conn),
-         {:ok, params} <- rest_assess_attachment_params(body["params"]) do
+         {:ok, params} <- rest_assess_attachment_params(body["params"]),
+         :ok <-
+           report_unknown_params(
+             "assess_attachments",
+             body["params"],
+             @assess_attachment_param_keys,
+             auth,
+             conn
+           ) do
       call = %{
         verb: "assess_attachments",
         origin: "user:#{user_id}",
@@ -4371,7 +4397,7 @@ defmodule Tightbeam.Wire.Router do
   # `--session <key>` is a COHORT FILTER over creator identity, not a target, so
   # resolving it as one would turn a roster filter into a session-existence
   # oracle. Both verbs' selectors travel as ordinary body params.
-  @non_target_verbs ~w(harklight-send harklight-read harklight-ack harklight-reply harklight-result harklight-progress harklight-revise harklight-retract harklight-settle harklight-listener-restore harklight-retry harklight-briefings-catchup harklight-follow settle-turn resume-claim answer return transcript execution-map execution-map-select breathing toplines topline topline-create topline-update topline-close topline-reopen topline-link-work topline-unlink-work topline-concern-create topline-concern-link-work topline-concern-unlink-work topline-work-leave-unlinked topline-placement-list)
+  @non_target_verbs ~w(harklight-send harklight-read harklight-ack harklight-reply harklight-result harklight-progress harklight-revise harklight-retract harklight-settle harklight-listener-restore harklight-briefings-catchup harklight-follow settle-turn resume-claim answer return transcript execution-map execution-map-select breathing toplines topline topline-create topline-update topline-close topline-reopen topline-link-work topline-unlink-work topline-concern-create topline-concern-link-work topline-concern-unlink-work topline-work-leave-unlinked topline-placement-list)
 
   @non_target_verbs @non_target_verbs ++
                       [
@@ -4386,7 +4412,7 @@ defmodule Tightbeam.Wire.Router do
                         "harness-health-close-promotion",
                         "harness-health-retry"
                       ]
-  @non_target_verbs Enum.uniq(@non_target_verbs ++ @described.non_target_verbs)
+  @non_target_verbs CommandContract.override(@non_target_verbs, @described, :non_target_verbs)
 
   # PRESENCE of the field, not the type of its value. `sessionKey: null` — and a
   # number, a boolean or an object — is still a caller volunteering a typed target
@@ -4930,9 +4956,11 @@ defmodule Tightbeam.Wire.Router do
     "attend" => ~w(turn_seq session_key reply_attention attention_tier)a
   }
 
-  @substrate_only_params Map.merge(@substrate_only_params, @described.substrate_only_params, fn
-                           _verb, hand, described -> Enum.uniq(hand ++ described)
-                         end)
+  @substrate_only_params CommandContract.override(
+                           @substrate_only_params,
+                           @described,
+                           :substrate_only_params
+                         )
 
   # WIRE WORD -> HANDLER ATOM, PER VERB: the few params whose wire spelling and
   # handler spelling are deliberately different, because the word the caller says
@@ -4952,9 +4980,7 @@ defmodule Tightbeam.Wire.Router do
     }
   }
 
-  @param_aliases Map.merge(@param_aliases, @described.param_aliases, fn _verb, hand, described ->
-                   Map.merge(hand, described)
-                 end)
+  @param_aliases CommandContract.override(@param_aliases, @described, :param_aliases)
 
   @param_keys %{
     "harklight-send" => ~w(
@@ -4973,7 +4999,6 @@ defmodule Tightbeam.Wire.Router do
     "harklight-result" => ~w(handle request_id in_reply_to status op_id)a,
     "harklight-follow" => ~w(message_id handle)a,
     "harklight-briefings-catchup" => ~w(limit)a,
-    "harklight-retry" => ~w(all message_id handle)a,
     "work-item-list" =>
       ~w(state status owner_user_id created_by_session created_by_user is_bug spec_ref_name holder_key limit after)a,
     "topline-placement-list" => ~w(state)a,
@@ -5133,9 +5158,7 @@ defmodule Tightbeam.Wire.Router do
       ~w(work_item_id title is_bug priority spec_ref_name spec_ref_sha256 delivery_owner_session_key body clear_body)a
   }
 
-  @param_keys Map.merge(@param_keys, @described.param_keys, fn _verb, hand, described ->
-                Enum.uniq(hand ++ described)
-              end)
+  @param_keys CommandContract.override(@param_keys, @described, :param_keys)
 
   @param_keys Map.new(@param_keys, fn {verb, keys} ->
                 {verb,
