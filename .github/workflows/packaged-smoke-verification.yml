@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: bf95919252cd80309103632b3687d060dc5b3971
+          ref: 3dc5fb065a81ba686b152a3f546313b6521bd6a1
           persist-credentials: false
       - if: runner.os == 'macOS'
         run: echo "ImageOS=macos26" >> "$GITHUB_ENV"
@@ -26,47 +26,51 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Verify safe HTTP and command diagnostics
+      - name: Verify bounded cleanup recovery
         run: |
           python3 - <<'PY'
+          import errno
           import importlib.util
-          from http.server import BaseHTTPRequestHandler, HTTPServer
-          import subprocess
-          import threading
+          from pathlib import Path
+          from unittest.mock import patch
 
           spec = importlib.util.spec_from_file_location("smoke", "packaging/gateway-smoke.py")
           smoke = importlib.util.module_from_spec(spec)
           spec.loader.exec_module(smoke)
 
-          class Handler(BaseHTTPRequestHandler):
-              def do_GET(self):
-                  self.send_error(500, "sensitive response reason")
-              def log_message(self, *args):
-                  pass
+          with smoke.tempfile.TemporaryDirectory() as scratch:
+              root = Path(scratch)
+              (root / "tmp").mkdir()
+              directory = smoke.tempfile.TemporaryDirectory(dir=root / "tmp")
+              fixture = Path(directory.name)
+              real_cleanup = directory.cleanup
+              def late_write():
+                  (fixture / "late-file").touch()
+                  raise OSError(errno.ENOTEMPTY, "Directory not empty")
+              with patch.object(directory, "cleanup", side_effect=[None]) as retry:
+                  def cleanup():
+                      if retry.call_count == 1:
+                          late_write()
+                      real_cleanup()
+                  retry.side_effect = cleanup
+                  smoke.remove_smoke_directory(directory)
+                  assert retry.call_count == 2
+              assert not fixture.exists()
 
-          with HTTPServer(("127.0.0.1", 0), Handler) as server:
-              thread = threading.Thread(target=server.serve_forever, daemon=True)
-              thread.start()
+              directory = smoke.tempfile.TemporaryDirectory(dir=root)
               try:
-                  origin = f"http://127.0.0.1:{server.server_port}"
-                  try:
-                      smoke.ordinary_http(origin, "/fail?secret=private", {"Authorization": "Bearer private"})
-                  except smoke.HTTPError as error:
-                      assert smoke.failure_context(error) == f"GET {origin}/fail"
-                      assert smoke.failure_message(error) == "HTTP 500"
-                  else:
-                      raise AssertionError("expected HTTP failure")
+                  error = OSError(errno.ENOTEMPTY, "Directory not empty")
+                  with patch.object(directory, "cleanup", side_effect=error), patch.object(
+                      smoke.time, "monotonic", side_effect=[0, 31]
+                  ):
+                      try:
+                          smoke.remove_smoke_directory(directory)
+                      except smoke.SmokeError as failure:
+                          assert "after 30 seconds" in str(failure)
+                      else:
+                          raise AssertionError("persistent cleanup failure passed")
               finally:
-                  server.shutdown()
-                  thread.join()
-
-          try:
-              subprocess.run(["ps", "--invalid-private-argument"], capture_output=True, check=True)
-          except subprocess.CalledProcessError as error:
-              assert smoke.failure_context(error) == "ps"
-              assert smoke.failure_message(error) == f"returned exit status {error.returncode}"
-          else:
-              raise AssertionError("expected command failure")
+                  directory.cleanup()
           PY
       - run: mix deps.get
       - run: sh packaging/assemble.sh
