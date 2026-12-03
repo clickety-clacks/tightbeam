@@ -431,6 +431,9 @@ fn param(wire: &str, spec: &Value, surface: Surface, path: &str) -> Result<Param
     if cli_spelling && flag.is_some() && positional.is_some() {
         return Err(format!("{path}: flag and positional are exclusive"));
     }
+    if param_type == ParamType::Boolean && positional.is_some() {
+        return Err(format!("{path}: a boolean is a flag, never a position"));
+    }
     if substrate_only && (cli_spelling || required == Some(true)) {
         return Err(format!(
             "{path}: a substrate-only parameter has no CLI spelling and is never required"

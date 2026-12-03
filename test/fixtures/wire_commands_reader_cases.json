@@ -266,6 +266,24 @@
       ]
     },
     {
+      "case": "a boolean given a position",
+      "accepted": false,
+      "sets": [
+        {
+          "path": [
+            "commands",
+            "example-verb",
+            "params",
+            "subject"
+          ],
+          "value": {
+            "type": "boolean",
+            "positional": 1
+          }
+        }
+      ]
+    },
+    {
       "case": "positional 100",
       "accepted": false,
       "sets": [

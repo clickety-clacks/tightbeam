@@ -1265,6 +1265,8 @@ defmodule Tightbeam.Wire.RouterTest do
   end
 
   test "the two dedicated Chat paths keep an unexpected parameter and report it", ctx do
+    # Both paths read keys by exact spelling, so an underscored spelling of a known
+    # key is ignored, and reported, like any other unexpected key.
     parent = self()
     session = create_session(ctx.db, "chat-report-target", ctx.device.user_id)
 
@@ -1301,7 +1303,10 @@ defmodule Tightbeam.Wire.RouterTest do
 
       {reported, log} =
         ExUnit.CaptureLog.with_log(fn ->
-          send_chat.("c_extra_#{verb}", %{"notAChatParam" => "unlogged-value"})
+          send_chat.("c_extra_#{verb}", %{
+            "notAChatParam" => "unlogged-value",
+            "client_message_id" => "c_unlogged_shadow"
+          })
         end)
 
       assert_receive {:chat_call, ^verb, reported_params}
@@ -1313,8 +1318,10 @@ defmodule Tightbeam.Wire.RouterTest do
                Map.delete(plain_params, :client_message_id)
 
       assert UnknownParams.counts()[verb] == before + 1
-      assert log =~ ~s(verb=#{verb} keys="notAChatParam")
+      assert reported_params.client_message_id == "c_extra_#{verb}"
+      assert log =~ ~s(verb=#{verb} keys="client_message_id","notAChatParam")
       refute log =~ "unlogged-value"
+      refute log =~ "c_unlogged_shadow"
     end
   end
 

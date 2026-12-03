@@ -4043,15 +4043,21 @@ defmodule Tightbeam.Wire.Router do
 
   defp allowed_agent_verb(verb, _auth), do: allowed_agent_verb(verb)
 
-  # The parameters the two dedicated Chat paths read. They keep and ignore anything
-  # else, as before, and report it like every other verb.
+  # The parameters the two dedicated Chat paths read, by their exact spelling (these
+  # paths do not underscore keys, unlike the generic router). They keep and ignore
+  # anything else, as before, and report it like every other verb.
   @rest_post_param_keys ~w(clientMessageId deviceId content attachments submitter)
   @assess_attachment_param_keys ~w(clientMessageId assetIds)
 
   defp report_unknown_params(verb, params, wire_keys, auth, conn) do
-    known = Map.new(wire_keys, &{Macro.underscore(&1), true})
+    unknown =
+      params
+      |> Map.keys()
+      |> Enum.reject(&(&1 in wire_keys))
+      |> Enum.map(&to_string/1)
+      |> Enum.sort()
 
-    case UnknownParams.unknown(params, known) do
+    case unknown do
       [] -> :ok
       keys -> UnknownParams.record(verb, keys, credential_kind(auth), dispatch_client(conn))
     end

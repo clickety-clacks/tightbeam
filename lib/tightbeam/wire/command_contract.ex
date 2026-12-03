@@ -246,6 +246,9 @@ defmodule Tightbeam.Wire.CommandContract do
              not (flag != nil and positional != nil) ||
                {:error, "#{path}: flag and positional are exclusive"},
            true <-
+             not (type == :boolean and positional != nil) ||
+               {:error, "#{path}: a boolean is a flag, never a position"},
+           true <-
              not (substrate_only and (cli_spelling? or required == true)) ||
                {:error,
                 "#{path}: a substrate-only parameter has no CLI spelling and is never required"},

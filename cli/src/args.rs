@@ -1875,26 +1875,27 @@ enum BodyUpdateOperation {
 }
 
 fn split_args(args: Vec<String>) -> Flags {
-    split_args_with(args, &described_presence_flag)
+    split_args_with(args, &described_flag_is_presence)
 }
 
-/// A described command's boolean parameter is a presence flag: it takes no value,
-/// so the word after it stays a positional or the next flag.
-fn described_presence_flag(verb: &str, flag: &str) -> bool {
-    described_cli_command(verb).is_some_and(|command| presence_flag_of(command, flag))
+/// For a described command, its description decides whether a flag it describes
+/// is a presence flag (a boolean, which takes no value) or takes a value, ahead of
+/// the shared list. `None` leaves an undescribed flag to the shared list.
+fn described_flag_is_presence(verb: &str, flag: &str) -> Option<bool> {
+    described_cli_command(verb).and_then(|command| flag_is_presence_in(command, flag))
 }
 
-fn presence_flag_of(command: &CommandSpec, flag: &str) -> bool {
-    command.params.values().any(|param| {
-        !param.substrate_only
-            && param.param_type == ParamType::Boolean
-            && param.flag.as_deref() == Some(flag)
-    })
+fn flag_is_presence_in(command: &CommandSpec, flag: &str) -> Option<bool> {
+    command
+        .params
+        .values()
+        .find(|param| !param.substrate_only && param.flag.as_deref() == Some(flag))
+        .map(|param| param.param_type == ParamType::Boolean)
 }
 
-/// `presence(verb, flag)` names presence flags beyond the shared list, once the
-/// command word is known.
-fn split_args_with(args: Vec<String>, presence: &dyn Fn(&str, &str) -> bool) -> Flags {
+/// `presence(verb, flag)` decides, once the command word is known, whether a
+/// flag takes no value; `None` defers to the shared list.
+fn split_args_with(args: Vec<String>, presence: &dyn Fn(&str, &str) -> Option<bool>) -> Flags {
     if work_item_update_after_identity_prefix(&args) {
         return split_work_item_update_args(args);
     }
@@ -1908,11 +1909,10 @@ fn split_args_with(args: Vec<String>, presence: &dyn Fn(&str, &str) -> bool) -> 
     while index < args.len() {
         let arg = &args[index];
         if let Some(name) = arg.strip_prefix("--") {
-            if BOOLEAN_FLAGS.contains(&name)
-                || positional
-                    .first()
-                    .is_some_and(|verb: &String| presence(verb, name))
-            {
+            let described = positional
+                .first()
+                .and_then(|verb: &String| presence(verb, name));
+            if described.unwrap_or_else(|| BOOLEAN_FLAGS.contains(&name)) {
                 if flags.insert(name.to_owned(), String::new()).is_some() {
                     duplicates.insert(name.to_owned());
                 }
@@ -2324,7 +2324,13 @@ fn closed_command_flags(verb: &str, flags: &FlagValues, allowed: &[&str]) -> Res
 }
 
 pub fn parse_after(text: &str) -> Result<String, String> {
-    parse_duration("after", text)
+    let after = parse_duration("after", text)?;
+    // Too many digits overflow to infinity, which would be sent as null ("now").
+    // Other duration flags keep sending what they always have.
+    if after == "null" {
+        return Err(bad_duration("after", text));
+    }
+    Ok(after)
 }
 
 fn parse_duration(flag: &str, text: &str) -> Result<String, String> {
@@ -2346,10 +2352,6 @@ fn parse_duration(flag: &str, text: &str) -> Result<String, String> {
         .parse::<f64>()
         .expect("an ASCII digit sequence parses as a JavaScript number")
         * multiplier;
-    // Too many digits overflow to infinity, which would be sent as null ("now").
-    if !value.is_finite() {
-        return Err(bad_duration(flag, text));
-    }
     Ok(js_number_json(value))
 }
 
@@ -9481,15 +9483,38 @@ mod tests {
             wake_times(&["--after", &huge]),
             Err(format!("bad --after value: {huge} (use e.g. 30s, 5m, 2h)"))
         );
+        // Other duration flags send what they always have: here, a null deadline.
+        let command = parse(strings(&[
+            "operator-ask",
+            "--question",
+            "q",
+            "--work-item",
+            "wi_1",
+            "--deadline",
+            &huge,
+        ]))
+        .unwrap();
+        let request = crate::dispatch::build_request(&command).unwrap();
+        let sent: serde_json::Value = serde_json::from_str(&request.body_json).unwrap();
+        assert_eq!(sent["params"]["deadline"], serde_json::Value::Null);
+        assert!(sent["params"].as_object().unwrap().contains_key("deadline"));
         let huge_fallback = format!("{}h", "9".repeat(400));
-        assert!(
-            wake_times(&[
+        assert_eq!(
+            parse(strings(&[
+                "wake",
+                "--session",
+                "agent:holder",
+                "--assignment",
+                "asg_a",
                 "--when-fact",
                 "build-finished",
                 "--fallback-after",
-                &huge_fallback
-            ])
-            .is_err()
+                &huge_fallback,
+                "--prompt",
+                "continue",
+            ]))
+            .map(|_| ()),
+            Ok(())
         );
     }
 
@@ -9530,7 +9555,8 @@ mod tests {
                     "params": {
                         "subject": {"type": "string", "positional": 1, "required": true},
                         "detail": {"type": "string", "positional": 2},
-                        "preview": {"type": "boolean"}
+                        "preview": {"type": "boolean"},
+                        "json": {"type": "array"}
                     }
                 }
             }
@@ -9541,7 +9567,9 @@ mod tests {
     fn sent_params(args: &[&str]) -> Result<serde_json::Value, String> {
         let fixture = presence_fixture();
         let parsed = split_args_with(strings(args), &|verb, flag| {
-            verb == "example-new" && presence_flag_of(&fixture, flag)
+            (verb == "example-new")
+                .then(|| flag_is_presence_in(&fixture, flag))
+                .flatten()
         });
         let command = parse_described(&fixture, &parsed)?;
         let request = crate::dispatch::build_request(&command)?;
@@ -9550,7 +9578,8 @@ mod tests {
     }
 
     #[test]
-    fn a_described_boolean_takes_no_value_and_a_trailing_optional_position_may_be_left_out() {
+    fn a_described_flag_type_decides_whether_it_takes_a_value_and_trailing_positions_may_be_left_out()
+     {
         // "preview" is not one of the shared presence flags; the description makes it one.
         assert!(!BOOLEAN_FLAGS.contains(&"preview"));
         assert_eq!(
@@ -9565,10 +9594,16 @@ mod tests {
             sent_params(&["example-new", "s"]),
             Ok(serde_json::json!({"subject": "s"}))
         );
+        // "json" is a shared presence flag, but this description gives it a value.
+        assert!(BOOLEAN_FLAGS.contains(&"json"));
+        assert_eq!(
+            sent_params(&["example-new", "--json", "[1]", "s"]),
+            Ok(serde_json::json!({"json": [1], "subject": "s"}))
+        );
         let usage = described_usage(&presence_fixture());
         assert_eq!(
             usage,
-            "usage: tightbeam example-new <subject> [<detail>] [--preview]"
+            "usage: tightbeam example-new <subject> [<detail>] [--json <json>] [--preview]"
         );
         assert_eq!(
             sent_params(&["example-new", "--preview"]),
