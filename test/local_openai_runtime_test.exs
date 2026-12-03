@@ -18,7 +18,16 @@ defmodule Tightbeam.LocalOpenAiRuntimeTest do
       assert LocalOpenAi.parse_model_ids(~s({"models":[{"id":"spark"}]})) == []
       assert LocalOpenAi.parse_model_ids(~s({"data":[{"name":"spark"}]})) == []
       assert LocalOpenAi.parse_model_ids(~s({"data":[{"id":"   "}]})) == []
-      assert LocalOpenAi.parse_model_ids("not json") == []
+    end
+
+    test "malformed JSON retains its decoder cause while returning an empty list" do
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert LocalOpenAi.parse_model_ids("!private-response") == []
+        end)
+
+      assert log =~ "Local OpenAI model catalog JSON decoding failed (invalid_byte)"
+      refute log =~ "private-response"
     end
   end
 
@@ -510,6 +519,28 @@ defmodule Tightbeam.LocalOpenAiRuntimeTest do
                command: ["/bin/sh", "-c", "probe"],
                response: :catalog
              })
+  end
+
+  test "catalog fetch logs a decoder cause without exposing the response or changing the refusal" do
+    body = ~s({"private-response": [)
+    record = %{name: "lab", endpoint: "https://lab.example/v1", api_key: nil}
+
+    state = %{
+      host_config: %{ssh: nil},
+      find_executable: fn
+        "sh" -> "/bin/sh"
+        "curl" -> "/usr/bin/curl"
+      end,
+      options: %{sh: fn _command -> {body <> "\n200", 0} end}
+    }
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert LocalOpenAi.fetch_catalog(state, record) == {:error, {:malformed_catalog, "lab"}}
+      end)
+
+    assert log =~ "Local OpenAI model catalog JSON decoding failed (unexpected_end)"
+    refute log =~ "private-response"
   end
 
   describe "fetch_pi_catalog/1" do

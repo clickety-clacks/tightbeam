@@ -2,6 +2,7 @@ defmodule Tightbeam.PiProvider.LocalOpenAi do
   @moduledoc false
 
   alias Tightbeam.Harness.Support
+  require Logger
 
   @default_max_output 32_768
 
@@ -69,11 +70,9 @@ defmodule Tightbeam.PiProvider.LocalOpenAi do
 
   @doc false
   def parse_model_ids(body) when is_binary(body) do
-    with {:ok, decoded} <- JSON.decode(body),
-         ids when is_list(ids) <- model_ids(decoded) do
-      ids
-    else
-      _ -> []
+    case decode_models_body(body) do
+      {:ok, decoded} -> model_ids(decoded)
+      :invalid_json -> []
     end
   end
 
@@ -130,14 +129,33 @@ defmodule Tightbeam.PiProvider.LocalOpenAi do
   end
 
   defp decode_catalog(body, name) when is_binary(body) do
-    with {:ok, decoded} <- JSON.decode(body),
+    with {:ok, decoded} <- decode_models_body(body),
          entries when entries != [] <- catalog_entries(decoded, name) do
       {:ok, entries}
     else
       [] -> {:error, {:malformed_catalog, :no_usable_model_ids, name}}
-      _ -> {:error, {:malformed_catalog, name}}
+      :invalid_json -> {:error, {:malformed_catalog, name}}
     end
   end
+
+  defp decode_models_body(body) do
+    case JSON.decode(body) do
+      {:ok, decoded} ->
+        {:ok, decoded}
+
+      {:error, reason} ->
+        Logger.warning(
+          "Local OpenAI model catalog JSON decoding failed (#{json_error_code(reason)})"
+        )
+
+        :invalid_json
+    end
+  end
+
+  defp json_error_code({:unexpected_end, _offset}), do: :unexpected_end
+  defp json_error_code({:invalid_byte, _offset, _byte}), do: :invalid_byte
+  defp json_error_code({:unexpected_sequence, _offset, _bytes}), do: :unexpected_sequence
+  defp json_error_code(_reason), do: :invalid_json
 
   defp catalog_entries(decoded, name) do
     decoded
