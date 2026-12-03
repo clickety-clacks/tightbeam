@@ -11915,14 +11915,14 @@ defmodule Tightbeam.GatewayTest do
     refute File.exists?(Path.join(destination_fixture, ".tightbeam-session"))
   end
 
-  test "an opted-in Antigravity move with missing profile paths refuses before SSH", ctx do
+  test "an opted-in Antigravity move with an incomplete override refuses before SSH", ctx do
     base_dir = move_test_base(ctx.db, "antigravity-incomplete-configuration")
     on_exit(fn -> File.rm_rf!(base_dir) end)
 
     for {key, value} <- [
           registry_routes: false,
           antigravity_interactive: true,
-          antigravity_cli: nil,
+          antigravity_cli: "/fixture/agy",
           antigravity_native_home: nil
         ] do
       previous = Application.fetch_env(:tightbeam, key)
