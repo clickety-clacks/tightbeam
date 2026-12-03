@@ -135,8 +135,20 @@ defmodule Tightbeam.Capacity.Service do
     end
   end
 
-  # Track A provides the authoritative account_target seam with its writer
-  # lifecycle. Until then only the already-established shared path is eligible.
+  # A shared Claude login can live in an epoch directory after native sign-in.
+  defp read_only(config, %{"slot" => "shared", "provider" => "anthropic"} = account) do
+    case Credentials.account_target(config, account) do
+      {:ok, %{target: target, home: home}} ->
+        target = Map.put(target, :sh, config[:sh_out] || (&Support.system_cmd_out/1))
+        executable = Path.join(target.host_config[:cli_bin] || target.cli_bin, "tightbeam")
+        path = Credentials.credential_path(home, :anthropic)
+        CapacityProbe.read(target, executable, "anthropic", path)
+
+      {:error, :unknown_host} ->
+        {:error, %{code: "HOST_UNREACHABLE"}}
+    end
+  end
+
   defp read_only(config, %{"slot" => "shared", "host" => host, "provider" => provider}) do
     case Map.fetch(Placement.hosts(config.base_dir, config.db), host) do
       {:ok, host_config} ->
