@@ -621,6 +621,32 @@ defmodule Tightbeam.SentinelsTest do
       assert reason == Exception.message(write_error)
     end
 
+    test "an abnormal sentinel port exit logs its cause without changing supervision", ctx do
+      learn_both!(ctx)
+      qualified = "alpha-bundle/watch"
+      set_settings!(ctx, qualified, %{"WATCH_TARGET" => "test", "WATCH_EXTRA" => "test"})
+      enable!(ctx, qualified)
+      supervisor = start_supervisor!(ctx)
+      before = :sys.get_state(supervisor)
+      port = before.children[qualified].port
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          send(supervisor, {:EXIT, port, :eio})
+          send(supervisor, {:EXIT, port, {:shutdown, "private-exit-detail"}})
+          send(supervisor, {:EXIT, port, :normal})
+          send(supervisor, {:EXIT, self(), :eio})
+          assert :sys.get_state(supervisor) == before
+        end)
+
+      assert log =~ "sentinel port exited abnormally (eio)"
+      assert log =~ "sentinel port exited abnormally (shutdown)"
+      assert length(Regex.scan(~r/sentinel port exited abnormally/, log)) == 2
+      refute log =~ "private-exit-detail"
+      refute log =~ qualified
+      assert Sentinels.states(ctx.db, ctx.host)[qualified].state == "enabled"
+    end
+
     test "failed stop and log close keep both causes while the child shuts down", ctx do
       learn_both!(ctx)
       qualified = "alpha-bundle/watch"

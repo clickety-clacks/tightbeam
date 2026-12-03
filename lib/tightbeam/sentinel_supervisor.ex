@@ -95,6 +95,14 @@ defmodule Tightbeam.SentinelSupervisor do
     {:noreply, do_reconcile(state, [], [qualified])}
   end
 
+  def handle_info({:EXIT, port, reason}, state) when is_port(port) and reason != :normal do
+    if find_by_port(state, port) do
+      Logger.warning("sentinel port exited abnormally (#{port_exit_class(reason)})")
+    end
+
+    {:noreply, state}
+  end
+
   def handle_info({:EXIT, _from, _reason}, state), do: {:noreply, state}
 
   @impl true
@@ -342,6 +350,13 @@ defmodule Tightbeam.SentinelSupervisor do
       {:error, reason} -> Logger.warning("sentinel log close failed (#{reason})")
     end
   end
+
+  defp port_exit_class(reason)
+       when reason in [:badsig, :ebadf, :einval, :eio, :epipe, :killed, :shutdown],
+       do: reason
+
+  defp port_exit_class({:shutdown, _detail}), do: :shutdown
+  defp port_exit_class(_reason), do: :exit
 
   defp find_by_port(state, port), do: Enum.find(state.children, fn {_q, c} -> c.port == port end)
 
