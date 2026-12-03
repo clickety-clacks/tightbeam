@@ -5802,24 +5802,21 @@ defmodule Tightbeam.Gateway do
 
   # Check when the lane claims the turn. An accepted or already queued turn
   # can outlive the credentials that made its placement usable.
-  defp admit_turn_route(_db, %{harness: "antigravity"} = session, turn) do
+  @doc false
+  def admit_turn_route(_db, %{harness: "antigravity"} = session, turn) do
     with :ok <- Tightbeam.Harness.Antigravity.admit_live(turn),
-         true <-
-           session.host == Placement.local_host_name() and
-             Tightbeam.Harness.Antigravity.configured?() do
+         true <- Tightbeam.Harness.Antigravity.configured?() do
       :ok
     else
       {:error, {:antigravity_unavailable, profile}} ->
         disabled_turn_route(session, "Antigravity #{profile} turns are unavailable.")
 
       false ->
-        disabled_turn_route(session, "Antigravity requires a supported gateway-local runtime.")
+        disabled_turn_route(session, "Antigravity requires a configured runtime and native profile.")
     end
   end
 
-  defp admit_turn_route(db, session, _turn) do
-    %{harness: harness, host: host} = session
-
+  def admit_turn_route(db, %{harness: harness, host: host} = session, _turn) do
     case TerminalCredentialFailure.get_open(db, host, harness) do
       %{id: id} ->
         disabled_turn_route(session, "Credential failure #{id} is still open.")
@@ -10593,17 +10590,12 @@ defmodule Tightbeam.Gateway do
                 Map.put(denial, :ok, false)
 
               {:ok, host} ->
-                result =
-                  if session.harness == "antigravity" and host != Placement.local_host_name(),
-                    do: Tightbeam.Harness.Antigravity.local_only_refusal(),
-                    else: host_move_ready(config, db, session, host)
-
-                case result do
+                case host_move_ready(config, db, session, host) do
                   {:error, denial} ->
                     denial
 
                   :ok ->
-                    case Placement.move_workdir(config, call.session_key, session.host, host) do
+                    case move_session_workdir(config, session, host) do
                       :ok ->
                         case commit_host_update(db, session, host) do
                           :ok ->
@@ -12515,8 +12507,37 @@ defmodule Tightbeam.Gateway do
     end
   end
 
+  defp move_session_workdir(config, %{harness: "antigravity"} = session, host)
+       when session.host != host do
+    with {:ok, destination} <- Placement.account_target(config, host) do
+      verify_copy = fn source_path, destination_path ->
+        Tightbeam.Harness.Antigravity.discard_moved_identity_hook(
+          destination,
+          source_path,
+          destination_path
+        )
+      end
+
+      Placement.move_workdir(config, session.session_key, session.host, host, verify_copy)
+    else
+      {:error, :unknown_host} -> {:error, "Antigravity workspace placement is unavailable."}
+    end
+  end
+
+  defp move_session_workdir(config, session, host),
+    do: Placement.move_workdir(config, session.session_key, session.host, host)
+
+  defp host_move_ready(config, db, %{harness: "antigravity"} = session, host) do
+    if Tightbeam.Harness.Antigravity.configured?(),
+      do: validate_host_move(config, db, session, host),
+      else: check_credential(config, :antigravity, host)
+  end
+
+  defp host_move_ready(config, db, session, host),
+    do: validate_host_move(config, db, session, host)
+
   # A host move checks the destination before the workdir moves.
-  defp host_move_ready(config, db, session, host) do
+  defp validate_host_move(config, db, session, host) do
     if FeatureFlags.registry_routes?() do
       with {:ok, route} <-
              Route.validate(

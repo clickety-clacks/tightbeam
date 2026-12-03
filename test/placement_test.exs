@@ -164,6 +164,84 @@ defmodule Tightbeam.PlacementTest do
            ]
   end
 
+  test "Antigravity readiness and the durable wrapper use the selected satellite", %{
+    base_dir: base_dir,
+    db: db
+  } do
+    alias Tightbeam.Harness.{Antigravity, Support}
+    alias Tightbeam.HarnessProcess
+
+    for {key, value} <- [
+          antigravity_interactive: true,
+          antigravity_cli: "/provisioned/agy",
+          antigravity_native_home: "/provisioned/native"
+        ] do
+      previous = Application.fetch_env(:tightbeam, key)
+      Application.put_env(:tightbeam, key, value)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, value} -> Application.put_env(:tightbeam, key, value)
+          :error -> Application.delete_env(:tightbeam, key)
+        end
+      end)
+    end
+
+    destination = "fixture@worker"
+    ssh_prefix = ["ssh" | Support.ssh_opts()] ++ [destination, "exec"]
+    test_pid = self()
+
+    run = fn argv ->
+      send(test_pid, {:probe, argv})
+      {~s({"version":"1.5.22"}), 0}
+    end
+
+    target = %{host_config: %{ssh: destination, cli_bin: "/target/bin"}, sh: run}
+
+    assert :ok = Antigravity.native_ready(target)
+    assert_receive {:probe, argv}
+    assert Enum.take(argv, length(ssh_prefix)) == ssh_prefix
+    assert "'probe'" in argv
+
+    assert {:error, %{code: "unverified_antigravity_target"}} =
+             Antigravity.native_ready(%{target | sh: fn _ -> {"", 1} end})
+
+    assert {:ok, launch} = Antigravity.prepare_launch(target, nil, [])
+    assert launch[:antigravity_cli].destination == destination
+    assert launch[:antigravity_cli].home == "/provisioned/native"
+    assert Enum.take(launch[:cmd], length(ssh_prefix)) == ssh_prefix
+    assert "'launch'" in launch[:cmd]
+
+    prepared =
+      launch
+      |> Keyword.merge(
+        process_ssh: destination,
+        process_helper: "/target/bin/tightbeam",
+        process_identity_dir: base_dir
+      )
+      |> HarnessProcess.prepare_launch(db, {:antigravity, "shared", "worker"})
+
+    assert {:ok, wrapped} =
+             HarnessProcess.verify_satellite_launch(
+               db,
+               prepared,
+               "antigravity",
+               launch[:cmd],
+               destination
+             )
+
+    assert "harness-exec" in wrapped
+
+    assert {:error, :unverified_satellite_launch} =
+             HarnessProcess.verify_satellite_launch(
+               db,
+               Keyword.put(prepared, :cmd, launch[:cmd]),
+               "antigravity",
+               launch[:cmd],
+               destination
+             )
+  end
+
   test "a bounded run that outlives its budget is a tagged timeout" do
     assert {:error, {:timeout, 10}} =
              Tightbeam.Harness.Support.bounded_run(fn _ -> Process.sleep(100) end, [], 10)
@@ -765,6 +843,41 @@ defmodule Tightbeam.PlacementTest do
              source <> "/",
              "remote:#{destination}/"
            ]
+  end
+
+  test "verified moves copy equal path strings across different hosts", %{
+    base_dir: base_dir,
+    db: db
+  } do
+    register_hosts(db, %{
+      "source" => %{ssh: nil, base_dir: base_dir, cli_bin: nil},
+      "remote" => %{ssh: "remote", base_dir: base_dir, cli_bin: nil}
+    })
+
+    path = test_workdir(base_dir, "same-path-session")
+    File.mkdir_p!(path)
+    parent = self()
+
+    sh = fn command ->
+      send(parent, {:command, command})
+      {"", 0}
+    end
+
+    config = %{base_dir: base_dir, db: db, sh: sh}
+    assert :ok = Placement.move_workdir(config, "same-path-session", "source", "remote")
+    assert [] = collect_commands([])
+
+    assert :ok =
+             Placement.move_workdir(
+               config,
+               "same-path-session",
+               "source",
+               "remote",
+               fn ^path, ^path -> :ok end
+             )
+
+    assert [_mkdir, rsync] = collect_commands([])
+    assert List.last(rsync) == "remote:#{path}/"
   end
 
   test "move_workdir rsyncs remote to local", %{base_dir: base_dir, db: db} do
