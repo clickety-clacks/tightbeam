@@ -1,10 +1,13 @@
 defmodule Tightbeam.Schema.RouteIdentifiers do
   @moduledoc false
 
+  require Logger
+  require Tightbeam.Schema.Restoration
+
   alias Tightbeam.DB
   alias Tightbeam.DB.Txn
   alias Tightbeam.Schema
-  alias Tightbeam.Schema.ShapeError
+  alias Tightbeam.Schema.{Restoration, ShapeError}
 
   @tables [{"sessions", ~w(harness provider)}, {"subagent_markers", ~w(harness)}]
   @checked_tables Enum.map(@tables, &elem(&1, 0))
@@ -36,11 +39,20 @@ defmodule Tightbeam.Schema.RouteIdentifiers do
     :ok = DB.execute(db, "PRAGMA foreign_keys = OFF")
     :ok = DB.execute(db, "PRAGMA legacy_alter_table = ON")
 
-    try do
+    Restoration.with_diagnostics :route_identifier_rebuild do
       case DB.transaction(db, &rebuild_in_txn/1) do
-        {:ok, :ok} -> :ok
-        {:error, %ShapeError{} = error} -> raise error
-        {:error, _reason} -> incompatible!("table rebuild rolled back")
+        {:ok, :ok} ->
+          :ok
+
+        {:error, %ShapeError{} = error} ->
+          raise error
+
+        {:error, reason} ->
+          Logger.warning(
+            "route identifier table rebuild rolled back: #{Restoration.failure_class(:error, reason)}"
+          )
+
+          incompatible!("table rebuild rolled back")
       end
     after
       :ok = DB.execute(db, "PRAGMA legacy_alter_table = #{legacy_alter}")
@@ -124,7 +136,12 @@ defmodule Tightbeam.Schema.RouteIdentifiers do
   defp create_replacement!(txn, table, ddl) do
     :ok = Txn.exec(txn, ddl)
   rescue
-    _error in [DB.Error, MatchError] -> incompatible!("could not create the #{table} replacement")
+    error in [DB.Error, MatchError] ->
+      Logger.warning(
+        "route identifier replacement creation failed for #{table}: #{Restoration.failure_class(:error, error)}"
+      )
+
+      incompatible!("could not create the #{table} replacement")
   end
 
   defp copy_statement(txn, "sessions", replacement) do

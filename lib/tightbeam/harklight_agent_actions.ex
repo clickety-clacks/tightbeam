@@ -22,7 +22,9 @@ defmodule Tightbeam.HarklightAgentActions do
          {:ok, rows} <- delivered_entries(db, call, handle, nil) do
       output =
         rows
-        |> Enum.map(fn [_wake, _turn, _request, line] -> HarklightMessageView.delivered_line(line) end)
+        |> Enum.map(fn [_wake, _turn, _request, line] ->
+          HarklightMessageView.delivered_line(line)
+        end)
         |> Enum.uniq()
         |> Enum.join("\n")
 
@@ -132,9 +134,15 @@ defmodule Tightbeam.HarklightAgentActions do
              """,
              [handle, host, session]
            ) do
-        {:ok, [[1]]} -> {:ok, handle}
-        {:ok, []} -> {:error, "harklight_origin_mismatch"}
-        {:error, _} -> {:error, "harklight_origin_unavailable"}
+        {:ok, [[1]]} ->
+          {:ok, handle}
+
+        {:ok, []} ->
+          {:error, "harklight_origin_mismatch"}
+
+        {:error, reason} ->
+          HarklightFailures.log_db_failure("action origin lookup", reason)
+          {:error, "harklight_origin_unavailable"}
       end
     else
       {:error, code} -> {:error, code}
@@ -169,8 +177,12 @@ defmodule Tightbeam.HarklightAgentActions do
            """,
            [handle, call.session_key, event]
          ) do
-      {:ok, rows} -> {:ok, rows}
-      {:error, _} -> {:error, "harklight_event_unavailable"}
+      {:ok, rows} ->
+        {:ok, rows}
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("action delivered entry lookup", reason)
+        {:error, "harklight_event_unavailable"}
     end
   end
 
@@ -216,17 +228,36 @@ defmodule Tightbeam.HarklightAgentActions do
 
       {:ok, [[session, host, payload]]} when session == call.session_key ->
         with true <- host == Placement.local_host_name(),
-             {:ok, saved} when is_map(saved) <- JSON.decode(payload),
-             {journal, ^input} when is_binary(journal) <- Map.pop(saved, "journal_id") do
+             {:ok, %{"journal_id" => journal} = saved} when is_binary(journal) <-
+               JSON.decode(payload),
+             ^input <- Map.delete(saved, "journal_id") do
           {:ok, journal}
         else
-          _ -> {:error, "harklight_send_mismatch"}
+          {:error, error} ->
+            HarklightFailures.log_local_failure(
+              "action saved journal decoding",
+              HarklightFailures.local_class(error)
+            )
+
+            {:error, "harklight_send_mismatch"}
+
+          {:ok, _} ->
+            HarklightFailures.log_local_failure(
+              "action saved journal decoding",
+              "unexpected payload shape"
+            )
+
+            {:error, "harklight_send_mismatch"}
+
+          _ ->
+            {:error, "harklight_send_mismatch"}
         end
 
       {:ok, _} ->
         {:error, "harklight_send_mismatch"}
 
-      {:error, _} ->
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("action saved journal lookup", reason)
         {:error, "harklight_action_unavailable"}
     end
   end
@@ -247,7 +278,8 @@ defmodule Tightbeam.HarklightAgentActions do
       {:ok, []} ->
         {:ok, nil}
 
-      {:error, _} ->
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("action cached result lookup", reason)
         {:error, "harklight_action_unavailable"}
     end
   end
@@ -287,7 +319,9 @@ defmodule Tightbeam.HarklightAgentActions do
       {:ok, _} ->
         result
 
-      {:error, _} ->
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("action result persistence", reason)
+
         failure(
           result.command,
           "harklight_action_unavailable",

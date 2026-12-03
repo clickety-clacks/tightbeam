@@ -8,6 +8,7 @@ defmodule Tightbeam.ToolCalls do
   """
 
   require Logger
+  require Tightbeam.Schema.Restoration
 
   alias Tightbeam.{DB, Projection, StateResources}
   alias Tightbeam.DB.Txn
@@ -124,7 +125,7 @@ defmodule Tightbeam.ToolCalls do
     :ok = DB.execute(db, "PRAGMA foreign_keys = OFF")
 
     result =
-      try do
+      Tightbeam.Schema.Restoration.with_diagnostics :tool_call_transition_records do
         DB.migration_transaction(db, :tool_call_transition_records, [], [], &migrate_in_txn/1)
       after
         :ok = DB.execute(db, "PRAGMA foreign_keys = ON")

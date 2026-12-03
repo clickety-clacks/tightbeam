@@ -2,6 +2,10 @@ import Config
 
 config :tightbeam, :escalation_decision_deadline_ms, 86_400_000
 
+config :tightbeam, :ledger_callbacks,
+  decorate_prompt: {Tightbeam.HarklightLifecycle, :decorate_turn_in_txn},
+  measure_finish: {Tightbeam.HolderProd.TurnFinishMetrics, :measure}
+
 # Compaction uses the host's existing gateway ACP access. The selected model
 # must be offered in the exact host/harness catalog and cheaper than the source.
 config :tightbeam, :harness_switch_context_enabled, true
@@ -62,6 +66,11 @@ config :tightbeam, :harness_switch_context, %{
     }
   ]
 }
+
+config :tightbeam, :db_owner_adapters,
+  transaction_followups: Tightbeam.Recognition,
+  audit_worker: Tightbeam.DispatchAudit,
+  owner_registrations: [Tightbeam.DispatchAudit, Tightbeam.Recognition, Tightbeam.FilingRemedy]
 
 if config_env() == :test do
   import_config "test.exs"

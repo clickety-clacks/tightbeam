@@ -40,6 +40,17 @@ defmodule Tightbeam.Wire.CommandContract do
   defmodule Parser do
     @moduledoc false
 
+    import Tightbeam.Description,
+      only: [
+        only_fields: 3,
+        required_fields: 3,
+        enum: 3,
+        strings: 2,
+        unique: 2,
+        optional: 5,
+        short_name?: 1
+      ]
+
     @version 1
     @surfaces %{"cli" => :cli, "server-only" => :server_only}
     @callers %{"session" => :session, "organization" => :organization, "device" => :device}
@@ -54,14 +65,10 @@ defmodule Tightbeam.Wire.CommandContract do
     @command_fields ~w(surface callers target effects params exactlyOne strict)
     @required_command_fields ~w(surface callers target effects params)
     @param_fields ~w(type flag positional required handler substrateOnly)
-    @max_name_length 64
     @max_positional 99
 
     def parse(text) when is_binary(text) do
-      case JSON.decode(text) do
-        {:ok, document} -> document(document)
-        {:error, error} -> {:error, "not JSON: #{inspect(error)}"}
-      end
+      with {:ok, document} <- Tightbeam.Description.decode(text), do: document(document)
     end
 
     def router_key(wire), do: Macro.underscore(wire)
@@ -121,30 +128,6 @@ defmodule Tightbeam.Wire.CommandContract do
         else: {:error, "#{inspect(verb)}: not a wire verb name"}
     end
 
-    defp only_fields(map, allowed, path) do
-      case Map.keys(map) -- allowed do
-        [] -> :ok
-        unknown -> {:error, "#{path}: unknown field(s) #{Enum.join(Enum.sort(unknown), ", ")}"}
-      end
-    end
-
-    defp required_fields(map, required, path) do
-      case Enum.reject(required, &Map.has_key?(map, &1)) do
-        [] -> :ok
-        missing -> {:error, "#{path}: missing field(s) #{Enum.join(missing, ", ")}"}
-      end
-    end
-
-    defp enum(value, allowed, path) do
-      case Map.fetch(allowed, value) do
-        {:ok, atom} ->
-          {:ok, atom}
-
-        :error ->
-          {:error, "#{path}: #{inspect(value)} is not one of #{inspect(Map.keys(allowed))}"}
-      end
-    end
-
     defp callers(values, verb) when is_list(values) and values != [] do
       path = "#{verb}.callers"
 
@@ -185,20 +168,6 @@ defmodule Tightbeam.Wire.CommandContract do
 
     defp target(value, verb),
       do: {:error, "#{verb}.target: expected \"none\" or an object, got #{inspect(value)}"}
-
-    defp strings(values, path) when is_list(values) do
-      if Enum.all?(values, &is_binary/1),
-        do: with(:ok <- unique(values, path), do: {:ok, values}),
-        else: {:error, "#{path}: expected a list of strings"}
-    end
-
-    defp strings(_values, path), do: {:error, "#{path}: expected a list of strings"}
-
-    defp unique(values, path) do
-      if Enum.uniq(values) == values,
-        do: :ok,
-        else: {:error, "#{path}: repeated value"}
-    end
 
     defp params(params, surface, verb) when is_map(params) do
       with {:ok, parsed} <-
@@ -278,18 +247,6 @@ defmodule Tightbeam.Wire.CommandContract do
     defp cli_flag(nil, nil, false, :cli, router_key), do: String.replace(router_key, "_", "-")
     defp cli_flag(flag, _positional, _substrate_only, _surface, _router_key), do: flag
 
-    defp optional(spec, field, valid?, expected, path) do
-      case Map.fetch(spec, field) do
-        :error ->
-          {:ok, nil}
-
-        {:ok, value} ->
-          if valid?.(value),
-            do: {:ok, value},
-            else: {:error, "#{path}.#{field}: expected #{expected}"}
-      end
-    end
-
     defp wire_name(wire, path) do
       if short_name?(wire) and wire =~ ~r/\A[a-z][a-z0-9]*(?:[A-Z][a-z0-9]+)*[A-Z]?\z/,
         do: :ok,
@@ -300,9 +257,6 @@ defmodule Tightbeam.Wire.CommandContract do
       do: short_name?(flag) and flag =~ ~r/\A[a-z][a-z0-9]*(-[a-z0-9]+)*\z/
 
     defp handler_name?(name), do: short_name?(name) and name =~ ~r/\A[a-z][a-z0-9_]*\z/
-
-    # Every name becomes an atom or a CLI word; both readers cap it the same way.
-    defp short_name?(name), do: is_binary(name) and byte_size(name) <= @max_name_length
 
     # Positions run 1, 2, 3 with no gap, and a required one never follows an optional
     # one, so the CLI can tell which positional word is which.

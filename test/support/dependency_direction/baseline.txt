@@ -36,7 +36,6 @@ Tightbeam.AttestEvidence -> Tightbeam.FileEffectEvidence
 Tightbeam.AttestEvidence -> Tightbeam.OperationalEvidence
 Tightbeam.AttestEvidence -> Tightbeam.Rules
 Tightbeam.AttestFileCheck -> Tightbeam.Placement
-Tightbeam.ClientE2E.SimClient -> Tightbeam.CliCompatibility
 Tightbeam.CommandEdge.CredentialPark -> Tightbeam.Placement
 Tightbeam.ConditionFacts -> Tightbeam.Assignments
 Tightbeam.ConditionFacts -> Tightbeam.Firehose.Publisher
@@ -50,11 +49,7 @@ Tightbeam.CoordinatorHoldDecisions -> Tightbeam.HarnessHealth.RecoverySchedule
 Tightbeam.CoordinatorHoldDecisions -> Tightbeam.HarnessHealth.RecoveryScheduler
 Tightbeam.CoordinatorHoldDecisions -> Tightbeam.Placement
 Tightbeam.CriticalLeases -> Tightbeam.Firehose.Publisher
-Tightbeam.DB -> Tightbeam.DispatchAudit
-Tightbeam.DB -> Tightbeam.FilingRemedy
 Tightbeam.DB -> Tightbeam.LiveBaseAdmission
-Tightbeam.DB -> Tightbeam.Recognition
-Tightbeam.DB -> Tightbeam.Recognition.Pending
 Tightbeam.DB -> Tightbeam.RequestContext
 Tightbeam.DBObservation -> Tightbeam.Diagnostics
 Tightbeam.DBObservation -> Tightbeam.RequestContext
@@ -135,7 +130,6 @@ Tightbeam.Gateway -> Tightbeam.HarklightSendRecovery
 Tightbeam.Gateway -> Tightbeam.HarklightWakes
 Tightbeam.Gateway -> Tightbeam.Harness
 Tightbeam.Gateway -> Tightbeam.Harness.Antigravity
-Tightbeam.Gateway -> Tightbeam.Harness.Pi
 Tightbeam.Gateway -> Tightbeam.Harness.Route
 Tightbeam.Gateway -> Tightbeam.Harness.Support
 Tightbeam.Gateway -> Tightbeam.HarnessHealth
@@ -226,10 +220,8 @@ Tightbeam.LaneManager -> Tightbeam.HarnessRecoveryNotice
 Tightbeam.LaneManager -> Tightbeam.SchedulerMisses
 Tightbeam.Ledger -> Tightbeam.FeatureFlags
 Tightbeam.Ledger -> Tightbeam.Firehose.Publisher
-Tightbeam.Ledger -> Tightbeam.HarklightLifecycle
 Tightbeam.Ledger -> Tightbeam.HarnessHealth
 Tightbeam.Ledger -> Tightbeam.HarnessRecoveryNotice
-Tightbeam.Ledger -> Tightbeam.HolderProd.TurnFinishMetrics
 Tightbeam.Ledger -> Tightbeam.Org
 Tightbeam.Ledger -> Tightbeam.Recognition.RowCommitEffects
 Tightbeam.Ledger -> Tightbeam.ReminderDelivery
