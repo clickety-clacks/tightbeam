@@ -1116,7 +1116,8 @@ defmodule Tightbeam.Wire.SocketTest do
     for {error, class} <- [
           {%Tightbeam.DB.Error{message: "database refused secret-marker"}, "Tightbeam.DB.Error"},
           {%RuntimeError{message: "callback failed secret-marker"}, "RuntimeError"},
-          {:secret_marker_reason, "other"}
+          {:secret_marker_reason, "other"},
+          {%{__struct__: :secret_marker_module, __exception__: true, message: "forged"}, "other"}
         ] do
       proxy = :"main_seed_create_failure_#{System.unique_integer([:positive])}"
       start_supervised!({MainSeedFailureDB, {proxy, ctx.db, error}}, id: proxy)

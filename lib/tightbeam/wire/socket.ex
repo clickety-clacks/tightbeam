@@ -672,8 +672,15 @@ defmodule Tightbeam.Wire.Socket do
   defp denial_code(:unknown_host), do: "unknown_host"
   defp denial_code(_denial), do: "other"
 
-  # An exception is named by its module; a transaction's own atom reason is not.
-  defp failure_class(%{__exception__: true, __struct__: module}), do: inspect(module)
+  # An exception is named by its module, only when that is a loaded exception
+  # module (a map can claim any __struct__); a transaction's own atom reason is
+  # not named.
+  defp failure_class(%{__exception__: true, __struct__: module}) when is_atom(module) do
+    if Code.ensure_loaded?(module) and function_exported?(module, :exception, 1),
+      do: inspect(module),
+      else: "other"
+  end
+
   defp failure_class(_reason), do: "other"
 
   defp main_seed_error do

@@ -37,6 +37,7 @@ defmodule Tightbeam.Firehose.PublisherTest do
     @impl true
     def init(reason), do: {:ok, reason}
     @impl true
+    def handle_call(_request, _from, :raise), do: raise("callback failed secret-marker")
     def handle_call(_request, _from, reason), do: {:stop, reason, reason}
   end
 
@@ -1816,7 +1817,14 @@ defmodule Tightbeam.Firehose.PublisherTest do
       params: %{name: "worker"}
     }
 
-    for {reason, cause} <- [{:secret_marker_reason, "other"}, {:killed, "killed"}] do
+    forged = %{__struct__: :secret_marker_module, __exception__: true, message: "forged"}
+
+    for {reason, cause} <- [
+          {:secret_marker_reason, "other"},
+          {:killed, "killed"},
+          {:raise, "RuntimeError"},
+          {forged, "other"}
+        ] do
       name = :"firehose_exiting_db_#{System.unique_integer([:positive])}"
       start_supervised!({ExitingDB, {name, reason}}, id: name, restart: :temporary)
 
