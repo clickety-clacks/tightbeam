@@ -11,7 +11,18 @@ defmodule Tightbeam.NoticeBatcher do
   wake is never rewritten merely because it became a batch member.
   """
 
-  alias Tightbeam.{DB, ErrorDiagnostic, EventLog, Gateway, Harness, Org, RetiredEffortWakes, SubmissionSize, Wakes}
+  alias Tightbeam.{
+    DB,
+    ErrorDiagnostic,
+    EventLog,
+    Gateway,
+    Harness,
+    Org,
+    RetiredEffortWakes,
+    SubmissionSize,
+    Wakes
+  }
+
   alias Tightbeam.DB.Txn
   alias Tightbeam.{NoticeProgress, NoticeTransition}
 
@@ -296,7 +307,10 @@ defmodule Tightbeam.NoticeBatcher do
     end
   rescue
     error ->
-      Logger.warning("notice attachments decode failed: #{ErrorDiagnostic.safe_log_summary(error)}")
+      Logger.warning(
+        "notice attachments decode failed: #{ErrorDiagnostic.safe_log_summary(error)}"
+      )
+
       []
   end
 
@@ -313,7 +327,6 @@ defmodule Tightbeam.NoticeBatcher do
     do: "unexpected_end at byte #{offset}"
 
   defp attachment_decode_summary(_reason), do: "invalid JSON"
-
 
   @doc false
   def ensure_bootstrap_schema(db \\ Tightbeam.DB), do: DB.execute(db, @ddl)
@@ -884,7 +897,10 @@ defmodule Tightbeam.NoticeBatcher do
     end
   rescue
     error ->
-      Logger.warning("notice source recipient read failed: #{ErrorDiagnostic.safe_log_summary(error)}")
+      Logger.warning(
+        "notice source recipient read failed: #{ErrorDiagnostic.safe_log_summary(error)}"
+      )
+
       :unresolved
   end
 
@@ -941,7 +957,10 @@ defmodule Tightbeam.NoticeBatcher do
         reason =
           if match?(%DB.Error{}, error), do: :persistence_refused, else: :recognition_failed
 
-        Logger.warning("notice source #{wake_id} preparation deferred (#{reason}): #{ErrorDiagnostic.safe_log_summary(error)}")
+        Logger.warning(
+          "notice source #{wake_id} preparation deferred (#{reason}): #{ErrorDiagnostic.safe_log_summary(error)}"
+        )
+
         nil
     end
   end

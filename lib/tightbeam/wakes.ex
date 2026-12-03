@@ -878,7 +878,10 @@ defmodule Tightbeam.Wakes do
         :ok
 
       {:error, error} ->
-        Logger.warning("delivered source turn lookup failed: #{ErrorDiagnostic.safe_log_summary(error)}")
+        Logger.warning(
+          "delivered source turn lookup failed: #{ErrorDiagnostic.safe_log_summary(error)}"
+        )
+
         {:error, error}
     end
   end
@@ -1014,14 +1017,20 @@ defmodule Tightbeam.Wakes do
         :ok = Txn.exec(txn, "ROLLBACK TO reconcile_notice_source")
         :ok = Txn.exec(txn, "RELEASE reconcile_notice_source")
 
-        Logger.warning("notice source action deferred: #{ErrorDiagnostic.safe_log_summary(error)}")
+        Logger.warning(
+          "notice source action deferred: #{ErrorDiagnostic.safe_log_summary(error)}"
+        )
 
         {:error, error}
     catch
       kind, reason ->
         :ok = Txn.exec(txn, "ROLLBACK TO reconcile_notice_source")
         :ok = Txn.exec(txn, "RELEASE reconcile_notice_source")
-        Logger.warning("notice source action deferred: #{ErrorDiagnostic.safe_log_summary({kind, reason})}")
+
+        Logger.warning(
+          "notice source action deferred: #{ErrorDiagnostic.safe_log_summary({kind, reason})}"
+        )
+
         {:error, {kind, reason}}
     end
   end
@@ -4754,7 +4763,9 @@ defmodule Tightbeam.Wakes do
 
   defp capture_clock(clock) do
     case clock.() do
-      value when is_integer(value) and value >= 0 -> {:ok, value}
+      value when is_integer(value) and value >= 0 ->
+        {:ok, value}
+
       _ ->
         Logger.warning("wake cancellation clock failed: invalid timestamp")
         :error
@@ -6864,7 +6875,10 @@ defmodule Tightbeam.Wakes do
       :ok
 
     :exit, reason ->
-      Logger.warning("notice outcome nudge failed: #{ErrorDiagnostic.safe_log_summary({:exit, reason})}")
+      Logger.warning(
+        "notice outcome nudge failed: #{ErrorDiagnostic.safe_log_summary({:exit, reason})}"
+      )
+
       :ok
   end
 
@@ -7025,13 +7039,20 @@ defmodule Tightbeam.Wakes do
       NoticeBatcher.recover(state.db, now(), state.delivery_opts)
     rescue
       error ->
-        Logger.warning("notice startup recovery failed: #{ErrorDiagnostic.safe_log_summary(error)}")
+        Logger.warning(
+          "notice startup recovery failed: #{ErrorDiagnostic.safe_log_summary(error)}"
+        )
+
         reraise error, __STACKTRACE__
     catch
       kind, reason ->
-        Logger.warning("notice startup recovery failed: #{ErrorDiagnostic.safe_log_summary({kind, reason})}")
+        Logger.warning(
+          "notice startup recovery failed: #{ErrorDiagnostic.safe_log_summary({kind, reason})}"
+        )
+
         :erlang.raise(kind, reason, __STACKTRACE__)
     end
+
     # Follow-through missed across a restart is repaired by the turn-end
     # sweeper from each finished turn's delivered records.
     {:noreply, state}
@@ -7042,13 +7063,18 @@ defmodule Tightbeam.Wakes do
       DB.background_pass(fn -> Tightbeam.Schema.backfill_wake_delivery(state.db) end, :overloaded)
 
     case result do
-      :overloaded -> Process.send_after(self(), :backfill_wake_delivery, 5_000)
-      :more -> Process.send_after(self(), :backfill_wake_delivery, 100)
+      :overloaded ->
+        Process.send_after(self(), :backfill_wake_delivery, 5_000)
+
+      :more ->
+        Process.send_after(self(), :backfill_wake_delivery, 100)
+
       {:error, error} ->
         Logger.warning("wake delivery backfill retry: #{ErrorDiagnostic.safe_log_summary(error)}")
         Process.send_after(self(), :backfill_wake_delivery, 5_000)
 
-      :done -> :ok
+      :done ->
+        :ok
     end
 
     {:noreply, state}
@@ -7789,11 +7815,17 @@ defmodule Tightbeam.Wakes do
     EventLog.lifecycle(db, kind, subject, detail)
   rescue
     error ->
-      Logger.warning("recording wake delivery failure failed: #{ErrorDiagnostic.safe_log_summary(error)}")
+      Logger.warning(
+        "recording wake delivery failure failed: #{ErrorDiagnostic.safe_log_summary(error)}"
+      )
+
       :ok
   catch
     failure_kind, reason ->
-      Logger.warning("recording wake delivery failure failed: #{ErrorDiagnostic.safe_log_summary({failure_kind, reason})}")
+      Logger.warning(
+        "recording wake delivery failure failed: #{ErrorDiagnostic.safe_log_summary({failure_kind, reason})}"
+      )
+
       :ok
   end
 
@@ -7806,7 +7838,10 @@ defmodule Tightbeam.Wakes do
         :retry
     catch
       :exit, reason ->
-        Logger.warning("wake delivery retry: #{ErrorDiagnostic.safe_log_summary({:exit, reason})}")
+        Logger.warning(
+          "wake delivery retry: #{ErrorDiagnostic.safe_log_summary({:exit, reason})}"
+        )
+
         :retry
     end
   end
@@ -8497,7 +8532,9 @@ defmodule Tightbeam.Wakes do
               Tightbeam.SchedulerMisses.record(:wake, wake.wake_id, max(0, at - eligible_at))
 
             {:error, error} ->
-              Logger.warning("wake scheduler miss confirmation failed: #{ErrorDiagnostic.safe_log_summary(error)}")
+              Logger.warning(
+                "wake scheduler miss confirmation failed: #{ErrorDiagnostic.safe_log_summary(error)}"
+              )
 
             _ ->
               :ok
