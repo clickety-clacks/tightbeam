@@ -301,6 +301,28 @@ defmodule Tightbeam.RowReactions.Store do
     end)
   end
 
+  def action(txn, id) do
+    case Txn.q(
+           txn,
+           "SELECT org,eventId,plan,status,result,lastError FROM row_reaction_actions WHERE id=?1",
+           [id]
+         ) do
+      [[org, event_id, plan, status, result, error]] ->
+        %{
+          "id" => id,
+          "org" => org,
+          "event_id" => event_id,
+          "plan" => JSON.decode!(plan),
+          "status" => status,
+          "result" => if(result, do: JSON.decode!(result)),
+          "error" => error
+        }
+
+      [] ->
+        nil
+    end
+  end
+
   def pending_events(txn) do
     Txn.q(txn, """
     SELECT DISTINCT e.event,e.facts FROM row_reaction_actions a INDEXED BY row_reaction_pending

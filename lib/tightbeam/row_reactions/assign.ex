@@ -1,0 +1,152 @@
+defmodule Tightbeam.RowReactions.Assign do
+  @moduledoc """
+  Carries an elected assignment action through the ordinary command after
+  its source transaction commits. The RowReactions action remains the source
+  of its plan, attempts, and accepted assignment ID; Recognition holds only a
+  versioned work pointer.
+
+  The registered `row-reaction-assign` kind has facts version 1:
+  `actionId`, `org`, and `eventId`. The pointer is keyed by the existing
+  reaction action ID. A reader without this registered kind retains an
+  unknown version-2 pointer; the older version-1 closure reader flags an
+  unsupported row. New pointers are written only when an
+  explicitly installed reaction elects an `assign` effect.
+  """
+
+  @behaviour Tightbeam.Recognition.Kind
+
+  alias Tightbeam.{DB, Dispatch, ErrorDiagnostic, RailRemedy, Recognition, RowReactions}
+  alias Tightbeam.RowReactions.Store
+
+  @impl true
+  def kind, do: "row-reaction-assign"
+
+  @impl true
+  def version, do: 1
+
+  @impl true
+  def describe(%{"id" => id, "plan" => plan}, _transitions) do
+    [org, _family, event_id, _slot] = plan["identity"]
+    {:owe, id, %{"actionId" => id, "org" => org, "eventId" => event_id}}
+  end
+
+  @doc false
+  def enqueue_in_txn(txn, %{"status" => "pending", "plan" => %{"kind" => "assign"}} = action) do
+    Recognition.record(txn, __MODULE__, action, [], id: action["id"], next_at: now())
+    :ok
+  end
+
+  def enqueue_in_txn(_txn, _action), do: :ok
+
+  @impl true
+  def run(db, id, 1, %{"actionId" => id, "org" => org, "eventId" => event_id}) do
+    case current_action(db, id, org, event_id) do
+      nil ->
+        :ok
+
+      action ->
+        case assign_call(db, action, org) do
+          {:ok, call} ->
+            outcome =
+              try do
+                Dispatch.dispatch(db, handlers(db), call)
+              rescue
+                error -> {:error, ErrorDiagnostic.safe_log_summary(error)}
+              catch
+                kind, reason -> {:error, ErrorDiagnostic.safe_log_summary({kind, reason})}
+              end
+
+            case outcome do
+              {:ok, %{id: assignment_id}} when is_binary(assignment_id) ->
+                accept(db, id, assignment_id)
+
+              {:ok, %{assignment: %{id: assignment_id}}} when is_binary(assignment_id) ->
+                accept(db, id, assignment_id)
+
+              outcome ->
+                fail(db, id, inspect(outcome))
+            end
+
+          {:error, reason} ->
+            fail(db, id, inspect(reason))
+        end
+    end
+  end
+
+  defp current_action(db, id, org, event_id) do
+    case DB.transaction(db, fn txn ->
+           case Store.action(txn, id) do
+             %{"org" => ^org, "event_id" => ^event_id, "status" => "pending"} ->
+               {event, _} = Store.event(txn, org, event_id)
+               RowReactions.reconcile(txn, event)
+
+               case Store.action(txn, id) do
+                 %{"status" => "pending"} = action -> action
+                 _ -> nil
+               end
+
+             _ ->
+               nil
+           end
+         end) do
+      {:ok, action} -> action
+      {:error, error} -> raise error
+    end
+  end
+
+  defp assign_call(db, %{"id" => id, "plan" => plan}, owner) do
+    value = plan["value"]
+
+    with %{
+           "target_role" => role,
+           "session_key" => session,
+           "work_item_id" => work_item_id,
+           "subject" => subject
+         } <- value,
+         true <- Enum.all?([role, session, work_item_id, subject], &is_binary/1),
+         {:ok, call} <-
+           RailRemedy.assign_action_call(
+             db,
+             plan["rule"],
+             owner,
+             role,
+             %{subject: subject, work_item: work_item_id},
+             id
+           ),
+         true <- call.session_key == session do
+      {:ok, call}
+    else
+      _ -> {:error, :reaction_assignment_target_unavailable}
+    end
+  end
+
+  defp accept(db, id, assignment_id) do
+    settle(db, id, "accepted", %{"assignment_id" => assignment_id}, nil)
+    :ok
+  end
+
+  defp fail(db, id, message) do
+    settle(db, id, "pending", nil, message)
+    raise "reaction assignment action failed: #{message}"
+  end
+
+  defp settle(db, id, status, result, error) do
+    case DB.transaction(db, fn txn ->
+           case Store.action(txn, id) do
+             %{"status" => "pending"} = action ->
+               Store.record(txn, action, status, result || action["result"], now(), error)
+
+             _ ->
+               :ok
+           end
+         end) do
+      {:ok, _} -> :ok
+      {:error, error} -> raise error
+    end
+  end
+
+  defp handlers(db),
+    do: :persistent_term.get({Tightbeam.FilingRemedy, GenServer.whereis(db)}, nil)
+
+  defp now, do: System.system_time(:millisecond)
+end

@@ -101,7 +101,7 @@ defmodule Tightbeam.RowReactions.Plan do
       fields!(effect, ~w(slot kind when value), ~w(withdraw))
       text!(effect["slot"])
 
-      unless effect["kind"] in ["notice", "cancel_notice"],
+      unless effect["kind"] in ["notice", "cancel_notice", "assign"],
         do: raise(ArgumentError, "unsupported reaction effect")
 
       Enum.each(~w(when value withdraw), fn key ->

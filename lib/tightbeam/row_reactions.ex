@@ -4,7 +4,7 @@ defmodule Tightbeam.RowReactions do
   alias Tightbeam.DB.Txn
   alias Tightbeam.HarnessHealth.RecoverySchedule
   alias Tightbeam.HarnessHealth.RecoveryScheduler
-  alias Tightbeam.RowReactions.{Cutover, Notice, Snapshot, Store}
+  alias Tightbeam.RowReactions.{Assign, Cutover, Notice, Snapshot, Store}
   require Logger
 
   defmodule CapturedAssignmentStartInvalid do
@@ -742,10 +742,16 @@ defmodule Tightbeam.RowReactions do
   end
 
   defp execute_action(txn, event, action, at) do
-    if recovery_notice_action?(event, action) do
-      execute_recovery_notice_safely(txn, event, action, at)
-    else
-      Notice.execute(txn, action, at)
+    case action["plan"]["kind"] do
+      "assign" ->
+        Assign.enqueue_in_txn(txn, action)
+
+      _ ->
+        if recovery_notice_action?(event, action) do
+          execute_recovery_notice_safely(txn, event, action, at)
+        else
+          Notice.execute(txn, action, at)
+        end
     end
   end
 
