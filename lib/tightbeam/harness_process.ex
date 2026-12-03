@@ -68,6 +68,12 @@ defmodule Tightbeam.HarnessProcess do
   );
   """
 
+  @route_park_ddl """
+  CREATE TABLE IF NOT EXISTS account_route_parks (
+    adapterKey TEXT PRIMARY KEY REFERENCES harness_park_fences(adapterKey) ON DELETE CASCADE
+  );
+  """
+
   @doc false
   def ensure_fence_owners_schema(db), do: DB.execute(db, @fence_owners_ddl)
 
@@ -449,7 +455,9 @@ defmodule Tightbeam.HarnessProcess do
 
   defp begin_close_in_txn(txn, key) do
     launch = begin_park_in_txn(txn, key)
-    claim_close_in_txn(txn, key_name(key))
+    adapter_key = key_name(key)
+    ensure_fence_in_txn(txn, adapter_key, now())
+    claim_close_in_txn(txn, adapter_key)
     launch
   end
 
@@ -501,7 +509,8 @@ defmodule Tightbeam.HarnessProcess do
       do: release_owned_fence_in_txn(txn, adapter_key, reason)
 
   defp release_owned_fence_in_txn(txn, adapter_key, reason) do
-    with [[known_owner]] <- releasable_fence(txn, adapter_key, reason),
+    with false <- route_park_marker_in_txn?(txn, adapter_key),
+         [[known_owner]] <- releasable_fence(txn, adapter_key, reason),
          {:ok, reset} <- admission_release(txn, adapter_key, reason, known_owner) do
       delete_fence_in_txn(txn, adapter_key)
 
@@ -677,10 +686,12 @@ defmodule Tightbeam.HarnessProcess do
   end
 
   def route_parked_in_txn?(txn, {harness, _slot, host}) do
+    route_park_marker_in_txn?(txn, key_name({harness, "shared", host}))
+  end
+
+  defp route_park_marker_in_txn?(txn, adapter_key) do
     DB.Txn.q(txn, "SELECT 1 FROM sqlite_schema WHERE name='account_route_parks'") == [[1]] and
-      DB.Txn.q(txn, "SELECT 1 FROM account_route_parks WHERE adapterKey=?1", [
-        key_name({harness, "shared", host})
-      ]) != []
+      DB.Txn.q(txn, "SELECT 1 FROM account_route_parks WHERE adapterKey=?1", [adapter_key]) != []
   end
 
   def route_unresolved_in_txn?(%DB.Txn{} = txn, harness, host) do
@@ -735,16 +746,36 @@ defmodule Tightbeam.HarnessProcess do
   end
 
   def complete_proven_park_in_txn(txn, {harness, "shared", host} = key) do
-    if route_parked_in_txn?(txn, key) do
-      unless route_unresolved_in_txn?(txn, to_string(harness), host) do
-        DB.Txn.q(txn, "DELETE FROM account_route_parks WHERE adapterKey=?1", [key_name(key)])
-        complete_park_in_txn(txn, key)
-      end
-    else
-      complete_park_in_txn(txn, key)
-    end
+    adapter_key = key_name(key)
 
+    ready? =
+      if route_park_marker_in_txn?(txn, adapter_key) do
+        not route_unresolved_in_txn?(txn, to_string(harness), host) and
+          not route_close_pending_in_txn?(txn, to_string(harness), host, adapter_key)
+      else
+        DB.Txn.q(txn, """
+        SELECT 1 FROM harness_park_fence_owners WHERE adapterKey=?1 AND closePending=1
+        """, [adapter_key]) == []
+      end
+
+    if ready?, do: delete_fence_in_txn(txn, adapter_key)
     :ok
+  end
+
+  defp route_close_pending_in_txn?(txn, harness, host, adapter_key) do
+    DB.Txn.q(
+      txn,
+      """
+      SELECT 1 FROM harness_park_fence_owners owner
+      WHERE closePending=1 AND (
+        owner.adapterKey=?1 OR owner.adapterKey IN (
+          SELECT harness || ':' || slot || '@' || host FROM provider_accounts
+          WHERE harness=?2 AND host=?3
+        )
+      ) LIMIT 1
+      """,
+      [adapter_key, harness, host]
+    ) != []
   end
 
   def resume_queued_in_txn(txn, harness, host) do

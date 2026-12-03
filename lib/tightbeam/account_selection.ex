@@ -679,7 +679,12 @@ defmodule Tightbeam.AccountSelection do
              ON observation.correlationId='harness-turn:' || attempt.failedTurnSeq || ':rate-limit-dead'
            JOIN turns failed ON failed.seq=attempt.failedTurnSeq
            WHERE observation.incidentId=?1
-           ORDER BY observation.observedAt DESC, failed.seq DESC LIMIT 1
+           UNION ALL
+           SELECT login.accountId, observation.observedAt
+           FROM harness_health_observations observation
+           JOIN account_login_failures login ON login.failureId=observation.correlationId
+           WHERE observation.incidentId=?1
+           ORDER BY 2 DESC LIMIT 1
            """,
            [incident_id]
          ) do

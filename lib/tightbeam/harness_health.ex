@@ -1263,11 +1263,9 @@ defmodule Tightbeam.HarnessHealth do
     harness = to_string(session.harness)
     now = System.system_time(:millisecond)
 
-    account_switching? =
-      Keyword.get(opts, :provider_accounts_enabled, false) and
-        Tightbeam.AccountSelection.switching_enabled_in_txn?(txn, harness)
+    accounts_enabled? = Keyword.get(opts, :provider_accounts_enabled, false)
 
-    if account_switching? do
+    if accounts_enabled? do
       Tightbeam.AccountSelection.clear_from_success_in_txn(txn, turn.seq, now)
     end
 
@@ -1297,7 +1295,7 @@ defmodule Tightbeam.HarnessHealth do
       }
 
       if failure_class != @other_failure_class and
-           (not account_switching? or
+           (not accounts_enabled? or
               Tightbeam.AccountSelection.success_can_resolve_incident_in_txn?(
                 txn,
                 incident_id,
@@ -1614,6 +1612,10 @@ defmodule Tightbeam.HarnessHealth do
 
           case resolve_open(txn, input) do
             {:resolved, incident} ->
+              if match?({:account, _, _}, witness) do
+                :ok = HarnessProcess.complete_proven_park_in_txn(txn, adapter_key(harness, host))
+              end
+
               {:resolved, Map.put(incident, :account_slot, slot), correlation_id}
 
             _ ->
