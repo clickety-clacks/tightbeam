@@ -20,6 +20,45 @@ defmodule Tightbeam.Harness.AntigravityTest do
   end
 
   @tag :tmp_dir
+  test "target identity projection checks the bound workspace and current digest", %{tmp_dir: root} do
+    alias Tightbeam.Harness.Antigravity.Target
+
+    home = Path.join(root, "native")
+    cwd = Path.join(root, "workspace")
+    config = Path.join([home, ".gemini", "antigravity-cli"])
+    File.mkdir_p!(config)
+    File.mkdir!(cwd)
+
+    for directory <- [home, Path.dirname(config), config], do: File.chmod!(directory, 0o700)
+
+    destination = "fixture@worker"
+
+    run = fn argv ->
+      [_destination, "exec" | command] = Enum.drop_while(argv, &(&1 != destination))
+      System.cmd("/bin/sh", ["-c", "exec " <> Enum.join(command, " ")])
+    end
+
+    guidance = "fixture identity"
+
+    request = %{
+      home: home,
+      cwd: cwd,
+      guidance: guidance,
+      digest: Antigravity.identity_digest(guidance),
+      hook: Antigravity.identity_hook_source()
+    }
+
+    assert {:ok, %{}} = Target.run(destination, "project", request, run)
+    assert {:ok, %{}} = Target.run(destination, "check", request, run)
+
+    stale = %{request | digest: Antigravity.identity_digest("stale identity")}
+    assert {:error, :unverified_antigravity_target} = Target.run(destination, "check", stale, run)
+
+    other = %{request | cwd: root}
+    assert {:error, :unverified_antigravity_target} = Target.run(destination, "check", other, run)
+  end
+
+  @tag :tmp_dir
   test "cold Antigravity placement bypasses generic credential-owner metadata", %{tmp_dir: root} do
     db = start_supervised!({DB, path: ":memory:", name: nil})
     assert :ok = Tightbeam.Placement.ensure_schema(db)

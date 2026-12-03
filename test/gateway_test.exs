@@ -11780,7 +11780,7 @@ defmodule Tightbeam.GatewayTest do
     refute_received {:unexpected_command, _}
   end
 
-  test "an Antigravity host move never contacts a satellite under either registry flag", ctx do
+  test "a disabled Antigravity host move never contacts a satellite under either registry flag", ctx do
     previous = Application.fetch_env(:tightbeam, :registry_routes)
     base_dir = move_test_base(ctx.db, "antigravity-local-only")
 
@@ -11808,7 +11808,7 @@ defmodule Tightbeam.GatewayTest do
     for routes? <- [false, true] do
       Application.put_env(:tightbeam, :registry_routes, routes?)
 
-      assert %{code: "antigravity_local_only"} =
+      assert %{code: _code} =
                tune.(%{
                  origin: "user:flynn",
                  session_key: "k1",

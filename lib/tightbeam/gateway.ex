@@ -10663,12 +10663,7 @@ defmodule Tightbeam.Gateway do
                 Map.put(denial, :ok, false)
 
               {:ok, host} ->
-                result =
-                  if session.harness == "antigravity" and host != Placement.local_host_name(),
-                    do: Tightbeam.Harness.Antigravity.local_only_refusal(),
-                    else: host_move_ready(config, db, session, host)
-
-                case result do
+                case host_move_ready(config, db, session, host) do
                   {:error, denial} ->
                     denial
 

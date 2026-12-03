@@ -1,9 +1,10 @@
 defmodule Tightbeam.Harness.Antigravity.Rails do
   @moduledoc false
 
+  alias Tightbeam.Harness.Antigravity.Target
   alias Tightbeam.Harness.Support
 
-  def allow?(call, cwd, home, cli_bin) do
+  def allow?(call, cwd, home, cli_bin, destination \\ nil) do
     tools = rail_tools(call)
 
     entries =
@@ -14,7 +15,7 @@ defmodule Tightbeam.Harness.Antigravity.Rails do
         end
       end)
 
-    entries == [] or allowed_by_rails?(entries, call, cwd, home, cli_bin)
+    entries == [] or allowed_by_rails?(entries, call, cwd, home, cli_bin, destination)
   end
 
   defp rail_tools(call) do
@@ -35,7 +36,7 @@ defmodule Tightbeam.Harness.Antigravity.Rails do
   defp rail_tool("grep_search", :name), do: "Grep"
   defp rail_tool(_value, _field), do: nil
 
-  defp allowed_by_rails?(entries, call, cwd, home, cli_bin) do
+  defp allowed_by_rails?(entries, call, cwd, home, cli_bin, destination) do
     with {:ok, tool, input} <- rail_input(call, cwd),
          true <- Enum.all?(rail_tools(call), &(&1 == tool)),
          true <- is_binary(cli_bin) and Path.type(cli_bin) == :absolute,
@@ -44,7 +45,7 @@ defmodule Tightbeam.Harness.Antigravity.Rails do
 
       Enum.all?(entries, fn %{"matcher" => matcher, "hooks" => [%{"command" => command}]} ->
         case Regex.compile(matcher) do
-          {:ok, _pattern} -> run_gate(command, request, cwd, home, cli_bin)
+          {:ok, _pattern} -> run_gate(command, request, cwd, home, cli_bin, destination)
           {:error, _} -> false
         end
       end)
@@ -112,7 +113,20 @@ defmodule Tightbeam.Harness.Antigravity.Rails do
     end
   end
 
-  defp run_gate(command, request, cwd, home, cli_bin) do
+  defp run_gate(command, request, cwd, home, cli_bin, destination)
+       when is_binary(destination) do
+    request = %{
+      command: command,
+      input: request,
+      cwd: cwd,
+      home: home,
+      environment: %{"PATH" => "#{cli_bin}:/usr/bin:/bin:/usr/sbin:/sbin", "HOME" => home}
+    }
+
+    match?({:ok, %{"allowed" => true}}, Target.run(destination, "rail", request))
+  end
+
+  defp run_gate(command, request, cwd, home, cli_bin, nil) do
     path = Path.join(home, ".rail-request-#{System.unique_integer([:positive])}")
 
     case File.write(path, request, [:exclusive]) do
