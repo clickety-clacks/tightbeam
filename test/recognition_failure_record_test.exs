@@ -360,6 +360,51 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
     refute log =~ secret
   end
 
+  describe "row-commit-effects rows that cannot carry out their work" do
+    defp insert_row(ctx, id, version, facts) do
+      payload =
+        JSON.encode!(%{
+          "kind" => "row-commit-effects",
+          "kindVersion" => version,
+          "source" => "fixture",
+          "facts" => facts
+        })
+
+      {:ok, _} =
+        DB.query(
+          ctx.db,
+          "INSERT INTO pending_recognition(id,version,payload,nextAt) VALUES(?1,2,?2,0)",
+          [id, {:blob, payload}]
+        )
+    end
+
+    test "a version-1 row keeps its handler, whatever else its facts carry", ctx do
+      insert_row(ctx, "v1-row", 1, %{
+        "transitions" => [],
+        "unbuildable" => %{"class" => "RuntimeError", "code" => "msg:0"}
+      })
+
+      retry_now(ctx)
+      assert {:ok, []} = DB.query(ctx.db, "SELECT id FROM pending_recognition")
+      assert failure(ctx, "v1-row") == []
+    end
+
+    test "a cause that could not be built fails with checked fields only", ctx do
+      secret = @secret
+
+      insert_row(ctx, "v2-row", 2, %{
+        "unbuildable" => %{"class" => "Not a class #{secret}", "code" => "#{secret} code"}
+      })
+
+      retry_now(ctx)
+
+      assert [[1, "row-commit-effects", _source, "recognition", "unbuildable:unknown"]] =
+               failure(ctx, "v2-row")
+
+      refute logged() =~ secret
+    end
+  end
+
   test "the failure record goes with its row", ctx do
     {:ok, _} = DB.query(ctx.db, "UPDATE recognition_script SET outcome='raise'")
     id = owe_data(ctx, "deleted")

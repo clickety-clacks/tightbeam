@@ -45,12 +45,16 @@ defmodule Tightbeam.FollowUpDataKindTest do
 
   test "with the setting on the named kind is stored instead" do
     Application.put_env(:tightbeam, :follow_up_data_rows, true)
-    step = prepare()
 
-    assert Recognition.follow_up(step, closure(),
-             data_kind: "row-commit-effects",
-             rollback_receipt: true
-           ) == {step, RowCommitEffects, [rollback_receipt: true]}
+    assert {marked, RowCommitEffects, [rollback_receipt: true]} =
+             Recognition.follow_up(prepare(), closure(),
+               data_kind: "row-commit-effects",
+               rollback_receipt: true
+             )
+
+    # The converted site's result is marked for recording; the caller still
+    # receives the prepared value.
+    assert %Tightbeam.Recognition.Owed{value: :prepared, unbuildable: nil} = marked.(nil)
   end
 
   test "a site that names no kind is unaffected by the setting" do
@@ -77,7 +81,7 @@ defmodule Tightbeam.FollowUpDataKindTest do
         data_transitions: fn _txn, {value, transitions} -> {value, transitions} end
       )
 
-    assert {:ok, {:value, [^carried, ^recorded]}} =
+    assert {:ok, {%Tightbeam.Recognition.Owed{value: :value}, [^carried, ^recorded]}} =
              DB.transaction(db, fn txn ->
                value = recording.(txn)
                {value, DB.take_row_commits(txn)}
