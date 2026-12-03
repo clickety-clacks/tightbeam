@@ -941,7 +941,7 @@ defmodule Tightbeam.NoticeBatcher do
         reason =
           if match?(%DB.Error{}, error), do: :persistence_refused, else: :recognition_failed
 
-        Logger.warning("notice source preparation deferred (#{reason}): #{ErrorDiagnostic.safe_log_summary(error)}")
+        Logger.warning("notice source #{wake_id} preparation deferred (#{reason}): #{ErrorDiagnostic.safe_log_summary(error)}")
         nil
     end
   end

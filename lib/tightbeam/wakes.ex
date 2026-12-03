@@ -2430,17 +2430,11 @@ defmodule Tightbeam.Wakes do
     end
   end
 
-  defp log_wake_deferral(wake_id, operation, error) do
-    key = {__MODULE__, :deferred_wake_ids}
-    logged = Process.get(key, MapSet.new())
-
-    unless MapSet.member?(logged, wake_id) do
-      Process.put(key, MapSet.put(logged, wake_id))
-      Logger.warning("wake #{wake_id} #{operation} deferred: #{Exception.message(error)}")
-    end
+  defp log_wake_deferral(operation, error) do
+    Logger.warning("wake #{operation} deferred: #{ErrorDiagnostic.safe_log_summary(error)}")
   end
 
-  defp recognize_wake_in_savepoint(txn, wake_id, recognize) do
+  defp recognize_wake_in_savepoint(txn, recognize) do
     :ok = Txn.exec(txn, "SAVEPOINT wake_recognition")
 
     try do
@@ -2451,7 +2445,7 @@ defmodule Tightbeam.Wakes do
       error ->
         :ok = Txn.exec(txn, "ROLLBACK TO wake_recognition")
         :ok = Txn.exec(txn, "RELEASE wake_recognition")
-        log_wake_deferral(wake_id, "recognition", error)
+        log_wake_deferral("recognition", error)
         []
     end
   end
@@ -2500,7 +2494,7 @@ defmodule Tightbeam.Wakes do
                         verifier,
                         verification_state
                       ] ->
-        recognize_wake_in_savepoint(txn, wake_id, fn ->
+        recognize_wake_in_savepoint(txn, fn ->
           wake = %{
             wake_id: wake_id,
             owner_user_id: owner_user_id,
@@ -6250,9 +6244,21 @@ defmodule Tightbeam.Wakes do
   defp safe_materialize_digest(db, group_key, at) do
     materialize_digest(db, group_key, at)
   rescue
-    error -> file_materialization_failure(db, group_key, Exception.message(error))
+    error ->
+      file_materialization_failure(
+        db,
+        group_key,
+        Exception.message(error),
+        ErrorDiagnostic.safe_log_summary(error)
+      )
   catch
-    kind, reason -> file_materialization_failure(db, group_key, inspect({kind, reason}))
+    kind, reason ->
+      file_materialization_failure(
+        db,
+        group_key,
+        inspect({kind, reason}),
+        ErrorDiagnostic.safe_log_summary({kind, reason})
+      )
   end
 
   # SIGNED LIKE THE SUCCESS PATH (Sol xhigh review, finding 3 — §8
@@ -6261,10 +6267,10 @@ defmodule Tightbeam.Wakes do
   # needs to know which reflex to inhibit — `@digest_rule` names the batcher
   # revision that was attempting this materialization when it failed, not
   # just where and why.
-  defp file_materialization_failure(db, group_key, detail) do
+  defp file_materialization_failure(db, group_key, detail, diagnostic) do
     label = group_label(group_key)
     record = "rule=#{@legacy_digest_rule} target=#{label} reason=#{detail}"
-    Logger.error("wake digest materialization failed for #{label}: #{detail}")
+    Logger.error("wake digest materialization failed: #{diagnostic}")
     best_effort_lifecycle(db, "wake_digest_materialization_failed", label, record)
     nil
   end
@@ -6894,7 +6900,7 @@ defmodule Tightbeam.Wakes do
       [fact_id]
     )
     |> Enum.flat_map(fn [wake_id] ->
-      recognize_wake_in_savepoint(txn, wake_id, fn ->
+      recognize_wake_in_savepoint(txn, fn ->
         case Txn.q(txn, select_wake_sql() <> " WHERE wakeId=?1", [wake_id]) do
           [row] ->
             case fire_in_txn(txn, to_wake(row), fact_id) do
@@ -7259,7 +7265,7 @@ defmodule Tightbeam.Wakes do
           [{to_wake(wake_row), Enum.reject(carriers, &is_nil/1)}]
         rescue
           error ->
-            log_wake_deferral(hd(row), "due delivery", error)
+            log_wake_deferral("due delivery", error)
             []
         end
       end)
@@ -7375,7 +7381,7 @@ defmodule Tightbeam.Wakes do
           raise error
 
         {:error, error} ->
-          log_wake_deferral(wake_id, "dependency recognition", error)
+          log_wake_deferral("dependency recognition", error)
       end
     end)
 
@@ -7460,7 +7466,7 @@ defmodule Tightbeam.Wakes do
           raise error
 
         {:error, error} ->
-          log_wake_deferral(wake_id, "wait delivery", error)
+          log_wake_deferral("wait delivery", error)
           []
       end
     end)
@@ -7960,7 +7966,7 @@ defmodule Tightbeam.Wakes do
         raise error
 
       {:error, error} ->
-        log_wake_deferral(wake_id, "condition delivery", error)
+        log_wake_deferral("condition delivery", error)
     end
   end
 
