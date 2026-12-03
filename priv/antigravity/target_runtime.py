@@ -5,7 +5,6 @@ import os
 from pathlib import Path
 import platform
 import re
-import shutil
 import stat
 import subprocess
 import sys
@@ -96,15 +95,19 @@ def provision(request):
         archive = Path(scratch) / "release.tar.gz"
         executable = Path(scratch) / "agy"
         with urlopen(release["url"], timeout=20) as source, archive.open("wb") as output:
-            shutil.copyfileobj(source, output)
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                if output.tell() + len(chunk) > 160 * 1024 * 1024:
+                    raise ValueError("download exceeded its bound")
+                output.write(chunk)
         if file_digest(archive, "sha512") != release["sha512"]:
             raise ValueError("archive checksum mismatch")
         with tarfile.open(archive, "r:gz") as package:
             member = package.getmember("antigravity")
-            if not member.isfile():
+            if not member.isfile() or member.size > 400 * 1024 * 1024:
                 raise ValueError("invalid executable member")
             with package.extractfile(member) as source, executable.open("xb") as output:
-                shutil.copyfileobj(source, output)
+                for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                    output.write(chunk)
         if file_digest(executable, "sha256") != release["sha256"]:
             raise ValueError("executable checksum mismatch")
         executable.chmod(0o700)

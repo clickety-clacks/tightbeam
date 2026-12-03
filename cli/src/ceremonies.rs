@@ -184,24 +184,12 @@ where
     H: Fn(&Endpoint, Instant) -> Result<Option<HarnessCatalog>, String>,
     P: Fn(&str) -> Result<(), String>,
 {
-    let requested_machine = std::env::var("TIGHTBEAM_MACHINE")
-        .ok()
-        .filter(|name| !name.is_empty());
-    if onboarding(provider) == Some(Onboarding::AntigravityNativeLogin) {
-        if api_key || daemon_credential {
-            return Err("Antigravity uses its native terminal sign-in.".to_owned());
-        }
-        return onboard_antigravity(
-            identity,
-            endpoint,
-            provisioned,
-            requested_machine.as_deref(),
-            io::stdin().is_terminal(),
-            send_request,
-            |mut command| command.status(),
-        );
-    }
-    let machine = onboard_machine(requested_machine, provisioned)?;
+    let machine = onboard_machine(
+        std::env::var("TIGHTBEAM_MACHINE")
+            .ok()
+            .filter(|name| !name.is_empty()),
+        provisioned,
+    )?;
     if onboarding(provider) == Some(Onboarding::CursorApiKey) {
         let cursor_machine = machine.clone().unwrap_or_else(this_host);
         cursor_prerequisite(&cursor_machine)?;
@@ -239,6 +227,19 @@ where
 {
     let implementation = onboarding(provider)
         .ok_or_else(|| format!("no supported onboarding ceremony for {provider}"))?;
+    if implementation == Onboarding::AntigravityNativeLogin {
+        if api_key || daemon_credential {
+            return Err("Antigravity uses its native terminal sign-in.".to_owned());
+        }
+        return onboard_antigravity(
+            identity,
+            endpoint,
+            machine,
+            io::stdin().is_terminal(),
+            send_request,
+            |mut command| command.status(),
+        );
+    }
     let named_endpoint = implementation == Onboarding::NamedOpenAiEndpoint;
     let kind = if named_endpoint || api_key || daemon_credential {
         "apiKey"
@@ -455,8 +456,7 @@ where
 fn onboard_antigravity<S, R>(
     identity: &Identity,
     endpoint: &Endpoint,
-    provisioned: dispatch::Provisioned,
-    requested_machine: Option<&str>,
+    machine: Option<&str>,
     terminal: bool,
     send: S,
     run: R,
@@ -474,23 +474,6 @@ where
             "Run tightbeam onboard antigravity in a terminal on the execution host.".into(),
         );
     }
-    // This command owns the local terminal. Use the gateway this installation is
-    // paired with, and derive the execution target from the same local provisioning.
-    if endpoint.origin != dispatch::Origin::Provisioned {
-        return Err("Use the execution host's provisioned gateway for Antigravity sign-in. Run outside a Tightbeam session with an explicit operator identity.".into());
-    }
-    let machine = match &provisioned {
-        dispatch::Provisioned::GatewayHost if requested_machine.is_none() => None,
-        dispatch::Provisioned::Satellite {
-            machine: Some(local),
-        } if requested_machine.is_none_or(|requested| requested == local) => Some(local.as_str()),
-        dispatch::Provisioned::Absent | dispatch::Provisioned::Satellite { machine: None } => {
-            return Err("Antigravity sign-in requires a provisioned execution host with a registered placement. Re-provision this host before retrying.".into());
-        }
-        _ => {
-            return Err("Antigravity sign-in must target this provisioned execution host. Clear TIGHTBEAM_MACHINE to use its registered placement.".into());
-        }
-    };
     let begin = dispatch::build_onboard_phase_request(
         identity,
         "antigravity",
@@ -515,10 +498,8 @@ where
     let (Some(binary), Some(home)) = (path("binary"), path("home")) else {
         return Err("The gateway did not return verified Antigravity paths.".into());
     };
-    let confirmed = plan["machine"].as_str().filter(|name| !name.is_empty());
     if plan["status"] != "native_login"
-        || confirmed.is_none()
-        || machine.is_some_and(|expected| confirmed != Some(expected))
+        || machine.is_some_and(|expected| plan["machine"].as_str() != Some(expected))
     {
         return Err("The gateway did not confirm the selected Antigravity execution host.".into());
     }
@@ -3770,30 +3751,16 @@ mod tests {
             "status": "native_login", "machine": "fixture-target",
             "binary": "/fixture/antigravity/agy", "home": "/fixture/antigravity/home"
         });
-        use dispatch::Provisioned;
-        let satellite = Provisioned::Satellite {
-            machine: Some("fixture-target".into()),
-        };
-        for (code, placement, requested, expected) in [
-            (0, Provisioned::GatewayHost, None, None),
-            (0, satellite.clone(), None, Some("fixture-target")),
-            (
-                130,
-                satellite.clone(),
-                Some("fixture-target"),
-                Some("fixture-target"),
-            ),
-        ] {
+        for code in [0, 130] {
             let result = onboard_antigravity(
                 &identity,
                 &endpoint,
-                placement,
-                requested,
+                Some("fixture-target"),
                 true,
                 |_, request, _| {
                     let body: serde_json::Value = serde_json::from_str(&request.body_json).unwrap();
                     assert_eq!(body["params"]["phase"], "begin");
-                    assert_eq!(body["params"]["machine"].as_str(), expected);
+                    assert_eq!(body["params"]["machine"], "fixture-target");
                     assert!(body["params"].get("leaseId").is_none());
                     Ok(Some(plan.clone()))
                 },
@@ -3813,24 +3780,18 @@ mod tests {
             );
             assert_eq!(result.is_ok(), code == 0);
         }
-        let mut wrong_plan = plan;
-        for returned in [serde_json::json!("other-worker"), serde_json::Value::Null] {
-            wrong_plan["machine"] = returned;
-            let refusal = onboard_antigravity(
-                &identity,
-                &endpoint,
-                satellite.clone(),
-                None,
-                true,
-                |_, _, _| Ok(Some(wrong_plan.clone())),
-                |_| panic!("unconfirmed host must not launch"),
-            );
-            assert!(refusal.unwrap_err().contains("execution host"));
-        }
         let refusal = onboard_antigravity(
             &identity,
             &endpoint,
-            Provisioned::GatewayHost,
+            Some("wrong-target"),
+            true,
+            |_, _, _| Ok(Some(plan)),
+            |_| panic!("wrong host must not launch"),
+        );
+        assert!(refusal.unwrap_err().contains("execution host"));
+        let refusal = onboard_antigravity(
+            &identity,
+            &endpoint,
             None,
             false,
             |_, _, _| panic!("no terminal must not provision"),
@@ -3840,77 +3801,12 @@ mod tests {
         let refusal = onboard_antigravity(
             &identity,
             &endpoint,
-            Provisioned::GatewayHost,
             None,
             true,
             |_, _, _| Err("Antigravity is disabled".into()),
             |_| panic!("server refusal must not launch"),
         );
         assert_eq!(refusal.unwrap_err(), "Antigravity is disabled");
-    }
-
-    #[test]
-    fn antigravity_refuses_foreign_or_unconfirmed_placement_before_provisioning() {
-        use dispatch::{Origin, Provisioned};
-
-        let satellite = Provisioned::Satellite {
-            machine: Some("local-worker".into()),
-        };
-        for (origin, provisioned, requested, reason) in [
-            (
-                Origin::Provisioned,
-                Provisioned::GatewayHost,
-                Some("other-worker"),
-                "this provisioned execution host",
-            ),
-            (
-                Origin::Provisioned,
-                satellite.clone(),
-                Some("other-worker"),
-                "this provisioned execution host",
-            ),
-            (
-                Origin::Provisioned,
-                Provisioned::Satellite { machine: None },
-                Some("local-worker"),
-                "registered placement",
-            ),
-            (
-                Origin::Provisioned,
-                Provisioned::Absent,
-                Some("local-worker"),
-                "registered placement",
-            ),
-            (
-                Origin::Named,
-                satellite.clone(),
-                Some("local-worker"),
-                "provisioned gateway",
-            ),
-            (
-                Origin::Session("fixture-session".into()),
-                satellite,
-                None,
-                "provisioned gateway",
-            ),
-        ] {
-            let endpoint = Endpoint {
-                base: "http://fixture.invalid".into(),
-                token: "fixture-token".into(),
-                origin,
-            };
-            let error = onboard_antigravity(
-                &Identity::User("fixture-user".into()),
-                &endpoint,
-                provisioned,
-                requested,
-                true,
-                |_, _, _| panic!("unconfirmed host must not provision"),
-                |_| panic!("unconfirmed host must not launch"),
-            )
-            .unwrap_err();
-            assert!(error.contains(reason), "{error}");
-        }
     }
 
     #[test]
