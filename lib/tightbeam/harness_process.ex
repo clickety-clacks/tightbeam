@@ -694,19 +694,6 @@ defmodule Tightbeam.HarnessProcess do
       DB.Txn.q(txn, "SELECT 1 FROM account_route_parks WHERE adapterKey=?1", [adapter_key]) != []
   end
 
-  def route_unresolved_in_txn?(%DB.Txn{} = txn, harness, host) do
-    DB.Txn.q(
-      txn,
-      """
-      SELECT 1 FROM harness_processes
-      WHERE harness=?1 AND host=?2 AND resolvedAt IS NULL
-        AND state IN ('launching','running','park_requested','kill_failed')
-      LIMIT 1
-      """,
-      [harness, host]
-    ) != []
-  end
-
   @doc "True while any unresolved durable launch or park request fences the key."
   @spec fenced?(DB.server(), tuple()) :: boolean()
   def fenced?(db, key) do
@@ -750,7 +737,7 @@ defmodule Tightbeam.HarnessProcess do
 
     ready? =
       if route_park_marker_in_txn?(txn, adapter_key) do
-        route_settled_in_txn?(txn, harness, host)
+        Tightbeam.HarnessRouteCustody.route_settled_in_txn?(txn, harness, host)
       else
         DB.Txn.q(txn, """
         SELECT 1 FROM harness_park_fence_owners WHERE adapterKey=?1 AND closePending=1
@@ -759,30 +746,6 @@ defmodule Tightbeam.HarnessProcess do
 
     if ready?, do: delete_fence_in_txn(txn, adapter_key)
     :ok
-  end
-
-  def route_settled_in_txn?(txn, harness, host) do
-    adapter_key = key_name({harness, "shared", host})
-    harness = to_string(harness)
-
-    not route_unresolved_in_txn?(txn, harness, host) and
-      not route_close_pending_in_txn?(txn, harness, host, adapter_key)
-  end
-
-  defp route_close_pending_in_txn?(txn, harness, host, adapter_key) do
-    DB.Txn.q(
-      txn,
-      """
-      SELECT 1 FROM harness_park_fence_owners owner
-      WHERE closePending=1 AND (
-        owner.adapterKey=?1 OR owner.adapterKey IN (
-          SELECT harness || ':' || slot || '@' || host FROM provider_accounts
-          WHERE harness=?2 AND host=?3
-        )
-      ) LIMIT 1
-      """,
-      [adapter_key, harness, host]
-    ) != []
   end
 
   def resume_queued_in_txn(txn, harness, host) do

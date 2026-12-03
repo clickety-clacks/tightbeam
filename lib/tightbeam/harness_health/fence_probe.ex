@@ -203,7 +203,7 @@ defmodule Tightbeam.HarnessHealth.FenceProbe do
     route = check.route
 
     HarnessProcess.route_parked_in_txn?(txn, key) and
-      HarnessProcess.route_settled_in_txn?(txn, route["harness"], route["host"]) and
+      Tightbeam.HarnessRouteCustody.route_settled_in_txn?(txn, route["harness"], route["host"]) and
       Txn.q(
         txn,
         """

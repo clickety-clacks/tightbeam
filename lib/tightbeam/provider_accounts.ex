@@ -10,11 +10,9 @@ defmodule Tightbeam.ProviderAccounts do
   def enabled?, do: Tightbeam.FeatureFlags.read(:provider_accounts_enabled) == true
 
   @shape "provider-accounts-v1"
-  @account_fields ~w(id host provider harness label kind slot loginState loginReason identityKey identityReason enabled signedInAt updatedAt rowVersion)
   @serving_fields ~w(harness host accountId revision reason sinceAt previousAccountId)
   @limit_fields ~w(id accountId identityKey scope observedAt lastObservedAt resetAt resetSource standingId evidenceKind evidenceTurnSeq clearedAt clearCause)
 
-  @account_select Enum.join(@account_fields, ",")
   @serving_select Enum.join(@serving_fields, ",")
   @limit_select Enum.join(@limit_fields, ",")
 
@@ -152,23 +150,10 @@ defmodule Tightbeam.ProviderAccounts do
   def switching_setting_key(harness), do: "account-switching:#{harness}"
 
   @doc "List provider accounts, including removed accounts kept for attribution."
-  def list(db \\ DB) do
-    {:ok, rows} =
-      DB.query(
-        db,
-        "SELECT #{@account_select} FROM provider_accounts ORDER BY host, harness, label, id"
-      )
-
-    Enum.map(rows, &account_row/1)
-  end
+  defdelegate list(db \\ DB), to: Tightbeam.ProviderAccountRows
 
   @doc "Read one account by its stable ID."
-  def get(db \\ DB, id) do
-    {:ok, rows} =
-      DB.query(db, "SELECT #{@account_select} FROM provider_accounts WHERE id = ?1", [id])
-
-    one(rows, &account_row/1)
-  end
+  defdelegate get(db \\ DB, id), to: Tightbeam.ProviderAccountRows
 
   @doc false
   def ensure_home_schema(db) do
@@ -287,16 +272,7 @@ defmodule Tightbeam.ProviderAccounts do
     end)
   end
 
-  def for_slot(db, host, harness, slot) do
-    {:ok, rows} =
-      DB.query(
-        db,
-        "SELECT #{@account_select} FROM provider_accounts WHERE host=?1 AND harness=?2 AND slot=?3",
-        [host, to_string(harness), slot]
-      )
-
-    one(rows, &account_row/1)
-  end
+  defdelegate for_slot(db, host, harness, slot), to: Tightbeam.ProviderAccountRows
 
   @doc "Read the serving account and selection revision for a harness on a host."
   def serving(db \\ DB, harness, host) do
@@ -688,43 +664,6 @@ defmodule Tightbeam.ProviderAccounts do
   end
 
   @doc false
-  def mark_login_unusable_in_txn(txn, id, signed_in_at, now) do
-    Txn.q(
-      txn,
-      """
-      UPDATE provider_accounts SET loginState = 'needs_sign_in', loginReason = 'rejected_by_provider',
-        updatedAt = ?2, rowVersion = MAX(rowVersion + 1, ?2)
-      WHERE id = ?1 AND loginState = 'signed_in' AND kind='subscription' AND signedInAt IS ?3
-      RETURNING harness,host,slot
-      """,
-      [id, now, signed_in_at]
-    )
-    |> case do
-      [[harness, host, slot]] ->
-        fact = "account-login:#{id}:#{signed_in_at || "initial"}"
-
-        Txn.q(
-          txn,
-          "INSERT INTO account_login_failures (failureId,accountId,signedInAt,observedAt) VALUES (?1,?2,?3,?4)",
-          [fact, id, signed_in_at, now]
-        )
-
-        Tightbeam.EventLog.lifecycle_in_txn(
-          txn,
-          "account_login_unusable",
-          id,
-          JSON.encode!(%{signedInAt: signed_in_at, reason: "rejected_by_provider"})
-        )
-
-        Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
-        {:confirmed, %{id: id, harness: harness, host: host, slot: slot, evidence: fact}}
-
-      [] ->
-        :unchanged
-    end
-  end
-
-  @doc false
   def mark_replacement_pending(db, account_id) do
     now = System.system_time(:millisecond)
 
@@ -800,22 +739,6 @@ defmodule Tightbeam.ProviderAccounts do
       """,
       [id, epoch, path]
     )
-  end
-
-  def confirmed_login_failure_in_txn(txn, id, signed_in_at) do
-    case Txn.q(
-           txn,
-           """
-           SELECT failure.failureId FROM account_login_failures failure
-           JOIN provider_accounts account ON account.id=failure.accountId
-           WHERE account.id=?1 AND account.signedInAt IS ?2 AND failure.signedInAt IS ?2
-             AND account.loginState='needs_sign_in' AND account.loginReason='rejected_by_provider'
-           """,
-           [id, signed_in_at]
-         ) do
-      [[failure_id]] -> failure_id
-      [] -> nil
-    end
   end
 
   defp reserve_onboarding_account(db, host, provider, harness, label) do
@@ -927,13 +850,6 @@ defmodule Tightbeam.ProviderAccounts do
     end
   else
     defp schema_checkpoint, do: :ok
-  end
-
-  defp account_row(values) do
-    @account_fields
-    |> Enum.zip(values)
-    |> Map.new()
-    |> Map.update!("enabled", &(&1 == 1))
   end
 
   defp one([], _decode), do: nil

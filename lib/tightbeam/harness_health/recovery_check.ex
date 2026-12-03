@@ -7,7 +7,6 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
     ErrorDiagnostic,
     EventLog,
     Harness,
-    HarnessProcess,
     Org,
     Wakes
   }
@@ -539,7 +538,7 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
   def recovery_witness_in_txn(_txn, _hold, _cycle_id), do: nil
 
   defp account_witness_in_txn(txn, hold, cycle_id) do
-    if HarnessProcess.route_settled_in_txn?(txn, hold["harness"], hold["host"]) do
+    if Tightbeam.HarnessRouteCustody.route_settled_in_txn?(txn, hold["harness"], hold["host"]) do
       case Txn.q(
              txn,
              """

@@ -954,7 +954,7 @@ defmodule Tightbeam.HarnessHealth do
       {_decision, publication} = account_login_unusable_in_txn(txn, account_id, signed_in_at)
 
       if fact =
-           Tightbeam.ProviderAccounts.confirmed_login_failure_in_txn(
+           Tightbeam.HarnessHealth.AccountLogin.confirmed_login_failure_in_txn(
              txn,
              account_id,
              signed_in_at
@@ -1346,7 +1346,7 @@ defmodule Tightbeam.HarnessHealth do
   def account_login_unusable_in_txn(txn, account_id, signed_in_at) do
     now = System.system_time(:millisecond)
 
-    case Tightbeam.ProviderAccounts.mark_login_unusable_in_txn(txn, account_id, signed_in_at, now) do
+    case Tightbeam.HarnessHealth.AccountLogin.mark_login_unusable_in_txn(txn, account_id, signed_in_at, now) do
       {:confirmed, account} ->
         harness_id = Harness.parse!(account.harness).id()
         slot_key = {harness_id, account.slot, account.host}
@@ -2828,7 +2828,7 @@ defmodule Tightbeam.HarnessHealth do
     key = adapter_key(input.harness, input.host)
 
     if HarnessProcess.route_parked_in_txn?(txn, key) and
-         (HarnessProcess.route_unresolved_in_txn?(txn, input.harness, input.host) or
+         (Tightbeam.HarnessRouteCustody.route_unresolved_in_txn?(txn, input.harness, input.host) or
             (input[:cycle_release] != true and
                Tightbeam.AccountSelection.probe_pending_in_txn?(txn, input.harness, input.host))) do
       :already_healthy

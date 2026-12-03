@@ -1697,7 +1697,7 @@ defmodule Tightbeam.Placement do
     do: credential_kind(config, module.credential_provider(), host, module.wire_name())
 
   defp adapter_slot_kind(%{provider_accounts_enabled: true} = config, module, host, "acct_" <> _ = id) do
-    account = Tightbeam.ProviderAccounts.get(Map.get(config, :db, DB), id)
+    account = Tightbeam.ProviderAccountRows.get(Map.get(config, :db, DB), id)
     harness = module.wire_name()
 
     case account do
@@ -1911,7 +1911,7 @@ defmodule Tightbeam.Placement do
   defp managed_account(config, host, module, slot) do
     if Map.get(config, :provider_accounts_enabled, false) and
          function_exported?(module, :conversation_directory, 0) do
-      Tightbeam.ProviderAccounts.for_slot(Map.get(config, :db, DB), host, module.id(), slot)
+      Tightbeam.ProviderAccountRows.for_slot(Map.get(config, :db, DB), host, module.id(), slot)
     end
   end
 
