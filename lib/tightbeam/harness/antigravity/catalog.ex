@@ -3,13 +3,15 @@ defmodule Tightbeam.Harness.Antigravity.Catalog do
 
   alias Tightbeam.Acp.{Adapter, Conn}
   alias Tightbeam.Harness.Antigravity
+  alias Tightbeam.Harness.Antigravity.Target
 
   @timeout 5_000
 
   def fetch(target) do
     with {:ok, launch} <- Antigravity.prepare_launch(target, nil, []),
-         workspace <- Path.join(launch[:antigravity_cli].home, "catalog-#{Tightbeam.Id.uuid4()}"),
-         :ok <- File.mkdir(workspace) do
+         config <- launch[:antigravity_cli],
+         workspace <- Path.join(config.home, "catalog-#{Tightbeam.Id.uuid4()}"),
+         :ok <- catalog_workspace(config, workspace, "catalog_create") do
       try do
         with {:ok, conn} <- Conn.start_link(cmd: launch[:cmd], callback_policy: :refuse_unhandled) do
           try do
@@ -19,12 +21,21 @@ defmodule Tightbeam.Harness.Antigravity.Catalog do
           end
         end
       after
-        File.rm_rf(workspace)
+        catalog_workspace(config, workspace, "catalog_remove")
       end
     end
   catch
     :exit, _reason -> {:error, :antigravity_catalog_unavailable}
   end
+
+  defp catalog_workspace(%{destination: destination, home: home}, workspace, operation)
+       when is_binary(destination) do
+    with {:ok, _} <- Target.run(destination, operation, %{home: home, workspace: workspace}),
+         do: :ok
+  end
+
+  defp catalog_workspace(_config, workspace, "catalog_create"), do: File.mkdir(workspace)
+  defp catalog_workspace(_config, workspace, "catalog_remove"), do: File.rm_rf(workspace)
 
   defp probe(conn, cwd) do
     with {:ok, initialized} <- Conn.initialize(conn, timeout: @timeout),

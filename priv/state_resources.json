@@ -1,0 +1,131 @@
+{
+  "version": 1,
+  "resources": {
+    "condition-facts": {
+      "itemName": "condition facts",
+      "aliases": [
+        "condition-facts"
+      ]
+    },
+    "config": {
+      "itemName": "config",
+      "d1Read": {
+        "key": "config",
+        "route": "config.collection",
+        "filters": [
+          "key"
+        ],
+        "order": [
+          "key"
+        ]
+      }
+    },
+    "critical-state": {
+      "itemName": "critical state",
+      "aliases": [
+        "critical-state"
+      ]
+    },
+    "decision requests": {
+      "itemName": "decision requests",
+      "aliases": [
+        "decision-requests"
+      ]
+    },
+    "host environment": {
+      "itemName": "host environment",
+      "d1Read": {
+        "key": "host_environment",
+        "route": "host_environment.collection",
+        "filters": [
+          "host",
+          "harness",
+          "name"
+        ],
+        "order": [
+          "host",
+          "harness",
+          "name"
+        ]
+      }
+    },
+    "hosts": {
+      "itemName": "hosts",
+      "d1Read": {
+        "key": "hosts",
+        "route": "hosts.collection",
+        "filters": [
+          "host"
+        ],
+        "order": [
+          "host"
+        ]
+      }
+    },
+    "identity": {
+      "itemName": "identity",
+      "d1Read": {
+        "key": "identity",
+        "route": "identity.collection",
+        "filters": [
+          "name",
+          "state"
+        ],
+        "order": [
+          "name"
+        ]
+      }
+    },
+    "kungfu": {
+      "itemName": "kungfu",
+      "d1Read": {
+        "key": "kungfu",
+        "route": "kungfu.collection",
+        "filters": [
+          "status",
+          "rootArchetype"
+        ],
+        "order": [
+          "name"
+        ]
+      }
+    },
+    "messages": {
+      "itemName": "transcript messages",
+      "aliases": [
+        "messages"
+      ]
+    },
+    "read-markers": {
+      "itemName": "read markers",
+      "aliases": [
+        "read-markers"
+      ]
+    },
+    "turn events": {
+      "itemName": "turn events",
+      "aliases": [
+        "turn-events"
+      ]
+    },
+    "users": {
+      "itemName": "users",
+      "d1Read": {
+        "key": "users",
+        "route": "users.collection",
+        "filters": [
+          "userId"
+        ],
+        "order": [
+          "userId"
+        ]
+      }
+    },
+    "work-items": {
+      "itemName": "work items",
+      "aliases": [
+        "work-items"
+      ]
+    }
+  }
+}
