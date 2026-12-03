@@ -44,15 +44,23 @@ defmodule Tightbeam.HarnessHealth.FenceProbe do
   """
 
   def next_due_at(db) do
-    {:ok, [[at]]} =
-      DB.query(db, """
-      SELECT MIN(requestedAt) FROM (#{@candidates}) WHERE model IS NOT NULL
-      """)
+    if AccountSelection.recovery_storage?(db) do
+      {:ok, [[at]]} =
+        DB.query(db, """
+        SELECT MIN(requestedAt) FROM (#{@candidates}) WHERE model IS NOT NULL
+        """)
 
-    at
+      at
+    end
   end
 
-  def recover_running(db), do: DB.execute(db, "DELETE FROM account_fence_probe_runs")
+  def recover_running(db) do
+    if AccountSelection.recovery_storage?(db) do
+      DB.execute(db, "DELETE FROM account_fence_probe_runs")
+    else
+      :ok
+    end
+  end
 
   def start_due(db, base_dir, task_sup) do
     now = System.system_time(:millisecond)
@@ -79,38 +87,42 @@ defmodule Tightbeam.HarnessHealth.FenceProbe do
   end
 
   def claim_due_in_txn(txn, now) do
-    Txn.q(
-      txn,
-      """
-      SELECT * FROM (#{@candidates}) WHERE model IS NOT NULL AND requestedAt<=?1
-      ORDER BY requestedAt,id
-      """,
-      [now]
-    )
-    |> Enum.map(fn [id, slot, version, harness, host, requested, generation, revision, model] ->
-      token = Id.uuid4()
+    if AccountSelection.recovery_storage?(txn) do
+      Txn.q(
+        txn,
+        """
+        SELECT * FROM (#{@candidates}) WHERE model IS NOT NULL AND requestedAt<=?1
+        ORDER BY requestedAt,id
+        """,
+        [now]
+      )
+      |> Enum.map(fn [id, slot, version, harness, host, requested, generation, revision, model] ->
+        token = Id.uuid4()
 
-      Txn.q(txn, "INSERT INTO account_fence_probe_runs(accountId,token) VALUES (?1,?2)", [
-        id,
-        token
-      ])
+        Txn.q(txn, "INSERT INTO account_fence_probe_runs(accountId,token) VALUES (?1,?2)", [
+          id,
+          token
+        ])
 
-      %{
-        route: %{
-          "accountId" => id,
-          "accountVersion" => version,
-          "sharedAccount" => slot,
-          "harness" => harness,
-          "host" => host,
-          "model" => model
-        },
-        token: token,
-        requested_at: requested,
-        started_at: now,
-        fence_generation: generation,
-        serving_revision: revision
-      }
-    end)
+        %{
+          route: %{
+            "accountId" => id,
+            "accountVersion" => version,
+            "sharedAccount" => slot,
+            "harness" => harness,
+            "host" => host,
+            "model" => model
+          },
+          token: token,
+          requested_at: requested,
+          started_at: now,
+          fence_generation: generation,
+          serving_revision: revision
+        }
+      end)
+    else
+      []
+    end
   end
 
   defp finish(db, check, outcome) do

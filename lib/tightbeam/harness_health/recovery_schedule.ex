@@ -223,10 +223,11 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
                [incident_id]
              ) do
           [[cycle_id, status]] when status in ["pending", "due"] ->
-            if caller == :account_outage or
-                 (caller == :operator and
-                    AccountSelection.switching_enabled_in_txn?(txn, hold["harness"]) and
-                    AccountSelection.scoped_recovery_in_txn?(txn, hold)) do
+            if AccountSelection.recovery_storage?(txn) and
+                 (caller == :account_outage or
+                    (caller == :operator and
+                       AccountSelection.switching_enabled_in_txn?(txn, hold["harness"]) and
+                       AccountSelection.scoped_recovery_in_txn?(txn, hold))) do
               AccountSelection.request_fenced_route_probes_in_txn(
                 txn,
                 hold["harness"],
@@ -331,8 +332,8 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
   end
 
   def next_due_at(db) do
-    case DB.query(
-           db,
+    sql =
+      if AccountSelection.recovery_storage?(db) do
            """
            SELECT MIN(schedule.dueAt)
            FROM harness_health_recovery_schedules schedule
@@ -347,7 +348,11 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
              )
            ))
            """
-         ) do
+      else
+        "SELECT MIN(dueAt) FROM harness_health_recovery_schedules WHERE status='pending'"
+      end
+
+    case DB.query(db, sql) do
       {:ok, [[nil]]} ->
         nil
 
@@ -363,16 +368,17 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
   end
 
   def unchecked_requested_accounts_in_txn?(txn, hold_id, cycle_id) do
-    Txn.q(
-      txn,
-      """
-      SELECT 1 FROM harness_health_recovery_schedules schedule
-      JOIN harness_health_incidents incident ON incident.id=schedule.holdId
-      WHERE schedule.holdId=?1 AND schedule.cycleId=?2 AND schedule.status='due'
-        AND EXISTS (#{@unchecked_accounts})
-      """,
-      [hold_id, cycle_id]
-    ) == [[1]]
+    AccountSelection.recovery_storage?(txn) and
+      Txn.q(
+        txn,
+        """
+        SELECT 1 FROM harness_health_recovery_schedules schedule
+        JOIN harness_health_incidents incident ON incident.id=schedule.holdId
+        WHERE schedule.holdId=?1 AND schedule.cycleId=?2 AND schedule.status='due'
+          AND EXISTS (#{@unchecked_accounts})
+        """,
+        [hold_id, cycle_id]
+      ) == [[1]]
   end
 
   def probe_timeout_ms do
@@ -450,19 +456,21 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
   end
 
   defp advance_account_probe_in_txn(txn, %{"routesComplete" => true} = hold, now) do
-    Txn.q(
-      txn,
-      """
-      UPDATE harness_health_recovery_schedules SET dueAt=MIN(dueAt,?2)
-      WHERE holdId=?1 AND status='pending' AND EXISTS (
-        SELECT 1 FROM account_recovery_due due JOIN provider_accounts account ON account.id=due.accountId
-        WHERE account.harness=?3 AND account.host=?4 AND account.enabled=1
-          AND account.loginState='signed_in'
-          AND (account.kind='subscription' OR (account.kind='api_key' AND account.slot='shared'))
+    if AccountSelection.recovery_storage?(txn) do
+      Txn.q(
+        txn,
+        """
+        UPDATE harness_health_recovery_schedules SET dueAt=MIN(dueAt,?2)
+        WHERE holdId=?1 AND status='pending' AND EXISTS (
+          SELECT 1 FROM account_recovery_due due JOIN provider_accounts account ON account.id=due.accountId
+          WHERE account.harness=?3 AND account.host=?4 AND account.enabled=1
+            AND account.loginState='signed_in'
+            AND (account.kind='subscription' OR (account.kind='api_key' AND account.slot='shared'))
+        )
+        """,
+        [hold["id"], now, hold["harness"], hold["host"]]
       )
-      """,
-      [hold["id"], now, hold["harness"], hold["host"]]
-    )
+    end
   end
 
   defp advance_account_probe_in_txn(_txn, _hold, _now), do: :ok

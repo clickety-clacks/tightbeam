@@ -567,41 +567,54 @@ defmodule Tightbeam.AccountSelection do
     end
   end
 
+  @recovery_storage_sql """
+  SELECT 1 FROM sqlite_schema WHERE type='table' AND name='account_recovery_due'
+  """
+
+  def recovery_storage?(%Txn{} = txn), do: Txn.q(txn, @recovery_storage_sql) == [[1]]
+
+  def recovery_storage?(db) do
+    {:ok, rows} = DB.query(db, @recovery_storage_sql)
+    rows == [[1]]
+  end
+
   def scoped_recovery_in_txn?(txn, %{"failureClass" => "rate-limit-dead"} = hold) do
-    Txn.q(
-      txn,
-      """
-      SELECT 1 FROM harness_health_observations observation
-      JOIN account_turn_limit_attempts attempt
-        ON observation.correlationId='harness-turn:' || attempt.failedTurnSeq || ':rate-limit-dead'
-      WHERE observation.incidentId=?1
-      UNION ALL
-      SELECT 1 FROM account_recovery_due due
-      JOIN provider_accounts account ON account.id=due.accountId
-      WHERE account.harness=?2 AND account.host=?3
-      UNION ALL
-      SELECT 1 FROM harness_health_recovery_checks check_row
-      WHERE check_row.holdId=?1 AND json_extract(check_row.routeJson,'$.accountId') IS NOT NULL
-      LIMIT 1
-      """,
-      [hold["id"], hold["harness"], hold["host"]]
-    ) != []
+    recovery_storage?(txn) and
+      Txn.q(
+        txn,
+        """
+        SELECT 1 FROM harness_health_observations observation
+        JOIN account_turn_limit_attempts attempt
+          ON observation.correlationId='harness-turn:' || attempt.failedTurnSeq || ':rate-limit-dead'
+        WHERE observation.incidentId=?1
+        UNION ALL
+        SELECT 1 FROM account_recovery_due due
+        JOIN provider_accounts account ON account.id=due.accountId
+        WHERE account.harness=?2 AND account.host=?3
+        UNION ALL
+        SELECT 1 FROM harness_health_recovery_checks check_row
+        WHERE check_row.holdId=?1 AND json_extract(check_row.routeJson,'$.accountId') IS NOT NULL
+        LIMIT 1
+        """,
+        [hold["id"], hold["harness"], hold["host"]]
+      ) != []
   end
 
   def scoped_recovery_in_txn?(_txn, _hold), do: false
 
   def probe_pending_in_txn?(txn, harness, host) do
-    Txn.q(
-      txn,
-      """
-      SELECT 1 FROM account_recovery_due due JOIN provider_accounts account ON account.id=due.accountId
-      WHERE account.harness=?1 AND account.host=?2 AND account.enabled=1
-        AND account.loginState='signed_in'
-        AND (account.kind='subscription' OR (account.kind='api_key' AND account.slot='shared'))
-      LIMIT 1
-      """,
-      [harness, host]
-    ) != []
+    recovery_storage?(txn) and
+      Txn.q(
+        txn,
+        """
+        SELECT 1 FROM account_recovery_due due JOIN provider_accounts account ON account.id=due.accountId
+        WHERE account.harness=?1 AND account.host=?2 AND account.enabled=1
+          AND account.loginState='signed_in'
+          AND (account.kind='subscription' OR (account.kind='api_key' AND account.slot='shared'))
+        LIMIT 1
+        """,
+        [harness, host]
+      ) != []
   end
 
   def accept_recovery_in_txn(txn, account_id, harness, host, now) do
