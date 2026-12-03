@@ -18,54 +18,67 @@ defmodule Tightbeam.StateResources do
   @running_turn_scan_limit 4_096
   @max_wire_turn_seq 9_007_199_254_740_991
 
-  @session_select """
-  SELECT sessions.sessionKey, sessions.displayName, sessions.kind, sessions.orderIndex,
-         sessions.isBuiltIn, sessions.adopted, sessions.ownerUserId, sessions.origin,
-         sessions.spawnedBy, sessions.handle, sessions.archetype, sessions.overrides,
-         sessions.identityName, sessions.identityRevision, sessions.harness,
-         sessions.provider, sessions.model, sessions.thinkingLevel, sessions.modelContext,
-         sessions.host, sessions.clearedThroughSeq, sessions.state, sessions.createdAt,
-         sessions.updatedAt, sessions.mechanicalStatus, sessions.updatedAt,
-         sessions.runningModelId, sessions.runningModelLabel, sessions.runningModelHarness,
-         #{Tightbeam.Org.topology_parent_sql("sessions")},
-         (SELECT fyi FROM record_fyis
-          WHERE recordKind = 'session' AND recordId = sessions.sessionKey),
-         latest_claim.accountId, latest_account.label
-  FROM sessions
-  LEFT JOIN turns AS latest_claim ON latest_claim.seq = (
-    SELECT recent.seq FROM turns AS recent
-    WHERE recent.sessionKey = sessions.sessionKey AND recent.startedAt IS NOT NULL
-    ORDER BY recent.seq DESC LIMIT 1
-  )
-  LEFT JOIN provider_accounts AS latest_account ON latest_account.id = latest_claim.accountId
-  """
+  defp session_select(source) do
+    {columns, joins} =
+      if account_projection_storage?(source) do
+        {"latest_claim.accountId, latest_account.label",
+         """
+          LEFT JOIN turns AS latest_claim ON latest_claim.seq = (
+            SELECT recent.seq FROM turns AS recent
+            WHERE recent.sessionKey = sessions.sessionKey AND recent.startedAt IS NOT NULL
+            ORDER BY recent.seq DESC LIMIT 1
+          )
+          LEFT JOIN provider_accounts AS latest_account ON latest_account.id = latest_claim.accountId
+         """}
+      else
+        {"NULL, NULL", ""}
+      end
 
-  @turn_select """
-  SELECT t.seq, t.sessionKey, t.messageId, t.wakeId, t.origin, t.prompt,
-         t.roleRef, t.roleFallback, t.assignmentId, t.jobRef, t.model, t.thinkingLevel,
-         t.modelContext, t.harness, t.replyAttention, t.status, t.owner,
-         t.adapterGen, t.requestRef, t.error, t.createdAt, t.startedAt,
-         t.endedAt, t.publishedAt,
-         CASE
-           WHEN t.triggerSource IN ('batch','human','agent','process','other') THEN t.triggerSource
-           WHEN t.triggerSource IS NOT NULL AND t.origin LIKE 'user:%' THEN 'human'
-           WHEN t.triggerSource IS NOT NULL THEN t.triggerSource
-           WHEN EXISTS (
-             SELECT 1 FROM wakes AS carrier
-             WHERE carrier.wakeId=t.wakeId AND carrier.digest=1
-           ) THEN NULL
-           WHEN t.origin LIKE 'user:%' THEN 'human'
-           WHEN t.origin LIKE 'agent:%' THEN 'agent'
-           WHEN t.origin LIKE 'process:%' THEN 'process'
-           WHEN t.origin IS NULL THEN NULL
-           ELSE 'other'
-         END,
-         t.batchMemberCount, t.accountId,
-         (SELECT account.label FROM provider_accounts AS account WHERE account.id = t.accountId),
-         #{Tightbeam.HarnessHealth.Hold.turn_columns_sql()}
-  FROM turns AS t
-  #{Tightbeam.HarnessHealth.Hold.turn_join_sql()}
-  """
+    """
+    SELECT sessions.sessionKey, sessions.displayName, sessions.kind, sessions.orderIndex,
+           sessions.isBuiltIn, sessions.adopted, sessions.ownerUserId, sessions.origin,
+           sessions.spawnedBy, sessions.handle, sessions.archetype, sessions.overrides,
+           sessions.identityName, sessions.identityRevision, sessions.harness,
+           sessions.provider, sessions.model, sessions.thinkingLevel, sessions.modelContext,
+           sessions.host, sessions.clearedThroughSeq, sessions.state, sessions.createdAt,
+           sessions.updatedAt, sessions.mechanicalStatus, sessions.updatedAt,
+           sessions.runningModelId, sessions.runningModelLabel, sessions.runningModelHarness,
+           #{Tightbeam.Org.topology_parent_sql("sessions")},
+           (SELECT fyi FROM record_fyis
+            WHERE recordKind = 'session' AND recordId = sessions.sessionKey),
+           #{columns}
+    FROM sessions
+    #{joins}
+    """
+  end
+
+  defp turn_select(source) do
+    """
+    SELECT t.seq, t.sessionKey, t.messageId, t.wakeId, t.origin, t.prompt,
+           t.roleRef, t.roleFallback, t.assignmentId, t.jobRef, t.model, t.thinkingLevel,
+           t.modelContext, t.harness, t.replyAttention, t.status, t.owner,
+           t.adapterGen, t.requestRef, t.error, t.createdAt, t.startedAt,
+           t.endedAt, t.publishedAt,
+           CASE
+             WHEN t.triggerSource IN ('batch','human','agent','process','other') THEN t.triggerSource
+             WHEN t.triggerSource IS NOT NULL AND t.origin LIKE 'user:%' THEN 'human'
+             WHEN t.triggerSource IS NOT NULL THEN t.triggerSource
+             WHEN EXISTS (
+               SELECT 1 FROM wakes AS carrier
+               WHERE carrier.wakeId=t.wakeId AND carrier.digest=1
+             ) THEN NULL
+             WHEN t.origin LIKE 'user:%' THEN 'human'
+             WHEN t.origin LIKE 'agent:%' THEN 'agent'
+             WHEN t.origin LIKE 'process:%' THEN 'process'
+             WHEN t.origin IS NULL THEN NULL
+             ELSE 'other'
+           END,
+           t.batchMemberCount, #{turn_account_columns(source)},
+           #{Tightbeam.HarnessHealth.Hold.turn_columns_sql()}
+    FROM turns AS t
+    #{Tightbeam.HarnessHealth.Hold.turn_join_sql()}
+    """
+  end
 
   @assignment_select """
   SELECT a.id, a.subject, a.holderKey, a.holderRole, a.holderFallback,
@@ -114,147 +127,135 @@ defmodule Tightbeam.StateResources do
   LEFT JOIN work_items AS wi ON wi.id = a.workItemId
   """
 
-  @message_select """
-  SELECT m.seq, m.id, m.sessionKey, m.role, m.messageType, m.content,
-         m.markerKind, m.markerFrom, m.markerTo,
-         m.timestamp,
-         CASE WHEN NULLIF(m.sender, '') IS NULL AND m.role='user' THEN COALESCE(
-           NULLIF(CASE WHEN t.messageId=m.id THEN t.origin END, ''),
-           NULLIF((
-             SELECT source.origin
-             FROM wakes AS source INDEXED BY notice_source_client_identity
-             WHERE m.deviceId IS NOT NULL AND m.clientMessageId IS NOT NULL
-               AND source.sourceClientIdentity IS NOT NULL
-               AND json_extract(source.sourceClientIdentity,'$.targetSessionKey')=+m.sessionKey
-               AND json_extract(source.sourceClientIdentity,'$.deviceId')=+m.deviceId
-               AND json_extract(source.sourceClientIdentity,'$.clientMessageId')=+m.clientMessageId
-           ), ''),
-           'user:' || session_owner.ownerUserId
-         ) ELSE m.sender END,
-         m.submitter, m.deviceId, m.clientMessageId,
-         m.replyToMessageId, m.replyToClientMessageId, m.llmVisibleMessageId,
-         m.attachments, m.attentionTier,
-         t.seq, t.assignmentId, t.jobRef, t.harness, t.model,
-         t.thinkingLevel, t.modelContext, t.accountId,
-         (SELECT account.label FROM provider_accounts AS account WHERE account.id = t.accountId),
-         CASE WHEN m.id=t.messageId AND t.isBatchCarrier=1 THEN 1 ELSE 0 END,
-         CASE
-           WHEN t.seq IS NULL THEN NULL
-           WHEN EXISTS (
-             SELECT 1 FROM messages AS human
-             WHERE human.id=t.messageId AND human.sessionKey=t.sessionKey
-               AND human.role='user'
-               AND COALESCE(NULLIF(human.sender, ''), NULLIF(t.origin, ''))='user:' || session_owner.ownerUserId
-           ) OR EXISTS (
-             SELECT 1
-             FROM wakes AS batch_source INDEXED BY wakes_delivered_turn
-             JOIN messages AS human INDEXED BY messages_client_dedupe
-               ON human.sessionKey=json_extract(batch_source.sourceClientIdentity,'$.targetSessionKey')
-              AND human.deviceId=json_extract(batch_source.sourceClientIdentity,'$.deviceId')
-              AND human.clientMessageId=json_extract(batch_source.sourceClientIdentity,'$.clientMessageId')
-             WHERE batch_source.deliveredTurnSeq=t.seq
-               AND batch_source.sourceClientIdentity IS NOT NULL
-               AND human.sessionKey=t.sessionKey
-               AND human.deviceId IS NOT NULL
-               AND human.clientMessageId IS NOT NULL
-               AND human.role='user'
-               AND COALESCE(NULLIF(human.sender, ''), NULLIF(batch_source.origin, ''))='user:' || session_owner.ownerUserId
-           ) THEN 1
-           WHEN t.triggerSource='batch' AND t.batchMemberCount = (
-             SELECT COUNT(*) FROM wakes AS batch_source INDEXED BY wakes_delivered_turn
-             WHERE batch_source.deliveredTurnSeq=t.seq AND batch_source.wakeId IS NOT t.wakeId
-           ) AND NOT EXISTS (
-             SELECT 1 FROM wakes AS batch_source INDEXED BY wakes_delivered_turn
-             WHERE batch_source.deliveredTurnSeq=t.seq
-               AND batch_source.wakeId IS NOT t.wakeId
-               AND batch_source.origin='user:' || session_owner.ownerUserId
-           ) THEN 0
-           WHEN t.triggerSource='batch' THEN NULL
-           WHEN EXISTS (
-             SELECT 1 FROM messages AS trigger_message
-             WHERE trigger_message.id=t.messageId AND trigger_message.sessionKey=t.sessionKey
-               AND trigger_message.role='user'
-               AND COALESCE(NULLIF(trigger_message.sender, ''), NULLIF(t.origin, '')) LIKE 'user:%'
-           ) THEN 0
-           WHEN EXISTS (
-             SELECT 1 FROM wakes AS carrier
-             WHERE carrier.wakeId=t.wakeId AND carrier.digest=1
-           ) THEN NULL
-           WHEN t.origin LIKE 'agent:%' OR t.origin LIKE 'process:%' THEN 0
-           ELSE NULL
-         END,
-         COALESCE((
-           SELECT json_group_array(json_object(
-             'assetId', latest.assetId,
-             'outcome', latest.outcome,
-             'reason', json(latest.reason)
-           ))
-           FROM message_attachment_delivery_results AS latest
-           WHERE latest.messageId=m.id
-             AND latest.seq=(
-               SELECT MAX(previous.seq)
-               FROM message_attachment_delivery_results AS previous
-               WHERE previous.messageId=latest.messageId
-                 AND previous.assetId=latest.assetId
-             )
-         ), '[]'),
-         (SELECT COUNT(*) FROM message_attachment_delivery_results AS delivery_count
-           WHERE delivery_count.messageId=m.id),
-         COALESCE((
-           SELECT json_group_array(event_id)
-           FROM (
-             SELECT DISTINCT event_id
+  defp message_select(source) do
+    """
+    SELECT m.seq, m.id, m.sessionKey, m.role, m.messageType, m.content,
+           m.markerKind, m.markerFrom, m.markerTo,
+           m.timestamp,
+           CASE WHEN NULLIF(m.sender, '') IS NULL AND m.role='user' THEN COALESCE(
+             NULLIF(CASE WHEN t.messageId=m.id THEN t.origin END, ''),
+             NULLIF((
+               SELECT source.origin
+               FROM wakes AS source INDEXED BY notice_source_client_identity
+               WHERE m.deviceId IS NOT NULL AND m.clientMessageId IS NOT NULL
+                 AND source.sourceClientIdentity IS NOT NULL
+                 AND json_extract(source.sourceClientIdentity,'$.targetSessionKey')=+m.sessionKey
+                 AND json_extract(source.sourceClientIdentity,'$.deviceId')=+m.deviceId
+                 AND json_extract(source.sourceClientIdentity,'$.clientMessageId')=+m.clientMessageId
+             ), ''),
+             'user:' || session_owner.ownerUserId
+           ) ELSE m.sender END,
+           m.submitter, m.deviceId, m.clientMessageId,
+           m.replyToMessageId, m.replyToClientMessageId, m.llmVisibleMessageId,
+           m.attachments, m.attentionTier,
+           t.seq, t.assignmentId, t.jobRef, t.harness, t.model,
+           t.thinkingLevel, t.modelContext, #{turn_account_columns(source)},
+           CASE WHEN m.id=t.messageId AND t.isBatchCarrier=1 THEN 1 ELSE 0 END,
+           CASE
+             WHEN t.seq IS NULL THEN NULL
+             WHEN EXISTS (
+               SELECT 1 FROM messages AS human
+               WHERE human.id=t.messageId AND human.sessionKey=t.sessionKey
+                 AND human.role='user'
+                 AND COALESCE(NULLIF(human.sender, ''), NULLIF(t.origin, ''))='user:' || session_owner.ownerUserId
+             ) OR EXISTS (
+               SELECT 1
+               FROM wakes AS batch_source INDEXED BY wakes_delivered_turn
+               JOIN messages AS human INDEXED BY messages_client_dedupe
+                 ON human.sessionKey=json_extract(batch_source.sourceClientIdentity,'$.targetSessionKey')
+                AND human.deviceId=json_extract(batch_source.sourceClientIdentity,'$.deviceId')
+                AND human.clientMessageId=json_extract(batch_source.sourceClientIdentity,'$.clientMessageId')
+               WHERE batch_source.deliveredTurnSeq=t.seq
+                 AND batch_source.sourceClientIdentity IS NOT NULL
+                 AND human.sessionKey=t.sessionKey
+                 AND human.deviceId IS NOT NULL
+                 AND human.clientMessageId IS NOT NULL
+                 AND human.role='user'
+                 AND COALESCE(NULLIF(human.sender, ''), NULLIF(batch_source.origin, ''))='user:' || session_owner.ownerUserId
+             ) THEN 1
+             WHEN t.triggerSource='batch' AND t.batchMemberCount = (
+               SELECT COUNT(*) FROM wakes AS batch_source INDEXED BY wakes_delivered_turn
+               WHERE batch_source.deliveredTurnSeq=t.seq AND batch_source.wakeId IS NOT t.wakeId
+             ) AND NOT EXISTS (
+               SELECT 1 FROM wakes AS batch_source INDEXED BY wakes_delivered_turn
+               WHERE batch_source.deliveredTurnSeq=t.seq
+                 AND batch_source.wakeId IS NOT t.wakeId
+                 AND batch_source.origin='user:' || session_owner.ownerUserId
+             ) THEN 0
+             WHEN t.triggerSource='batch' THEN NULL
+             WHEN EXISTS (
+               SELECT 1 FROM messages AS trigger_message
+               WHERE trigger_message.id=t.messageId AND trigger_message.sessionKey=t.sessionKey
+                 AND trigger_message.role='user'
+                 AND COALESCE(NULLIF(trigger_message.sender, ''), NULLIF(t.origin, '')) LIKE 'user:%'
+             ) THEN 0
+             WHEN EXISTS (
+               SELECT 1 FROM wakes AS carrier
+               WHERE carrier.wakeId=t.wakeId AND carrier.digest=1
+             ) THEN NULL
+             WHEN t.origin LIKE 'agent:%' OR t.origin LIKE 'process:%' THEN 0
+             ELSE NULL
+           END,
+           COALESCE((
+             SELECT json_group_array(json_object(
+               'assetId', latest.assetId,
+               'outcome', latest.outcome,
+               'reason', json(latest.reason)
+             ))
+             FROM message_attachment_delivery_results AS latest
+             WHERE latest.messageId=m.id
+               AND latest.seq=(
+                 SELECT MAX(previous.seq)
+                 FROM message_attachment_delivery_results AS previous
+                 WHERE previous.messageId=latest.messageId
+                   AND previous.assetId=latest.assetId
+               )
+           ), '[]'),
+           (SELECT COUNT(*) FROM message_attachment_delivery_results AS delivery_count
+             WHERE delivery_count.messageId=m.id),
+           COALESCE((
+             SELECT json_group_array(event_id)
              FROM (
-               SELECT direct_id.value AS event_id
-               FROM json_each(COALESCE(m.recordEventIds, '[]')) AS direct_id
-               UNION ALL
-               SELECT wake_id.value AS event_id
-               FROM wakes AS notice_wake
-               CROSS JOIN json_each(COALESCE(notice_wake.recordEventIds, '[]')) AS wake_id
-               WHERE notice_wake.wakeId = t.wakeId
+               SELECT DISTINCT event_id
+               FROM (
+                 SELECT direct_id.value AS event_id
+                 FROM json_each(COALESCE(m.recordEventIds, '[]')) AS direct_id
+                 UNION ALL
+                 SELECT wake_id.value AS event_id
+                 FROM wakes AS notice_wake
+                 CROSS JOIN json_each(COALESCE(notice_wake.recordEventIds, '[]')) AS wake_id
+                 WHERE notice_wake.wakeId = t.wakeId
+               )
+               ORDER BY event_id
              )
-             ORDER BY event_id
-           )
-         ), '[]') AS recordEventIds
-  FROM messages AS m
-  LEFT JOIN turns AS t
-    ON t.seq IN (
-      SELECT direct.seq
-      FROM turns AS direct
-      WHERE direct.messageId = CASE m.role WHEN 'user' THEN m.id ELSE m.replyToMessageId END
-      UNION
-      SELECT source.deliveredTurnSeq
-      FROM wakes AS source INDEXED BY notice_source_client_identity
-      WHERE m.role='user' AND m.deviceId IS NOT NULL AND m.clientMessageId IS NOT NULL
-        AND source.sourceClientIdentity IS NOT NULL
-        AND json_extract(source.sourceClientIdentity,'$.targetSessionKey')=+m.sessionKey
-        AND json_extract(source.sourceClientIdentity,'$.deviceId')=+m.deviceId
-        AND json_extract(source.sourceClientIdentity,'$.clientMessageId')=+m.clientMessageId
-        AND source.deliveredTurnSeq IS NOT NULL
-    )
-   AND NOT EXISTS (
-     SELECT 1 FROM turn_repair_attempts AS r WHERE r.attemptSeq = t.seq
-   )
-  LEFT JOIN sessions AS session_owner ON session_owner.sessionKey=m.sessionKey
-  """
+           ), '[]') AS recordEventIds
+    FROM messages AS m
+    LEFT JOIN turns AS t
+      ON t.seq IN (
+        SELECT direct.seq
+        FROM turns AS direct
+        WHERE direct.messageId = CASE m.role WHEN 'user' THEN m.id ELSE m.replyToMessageId END
+        UNION
+        SELECT source.deliveredTurnSeq
+        FROM wakes AS source INDEXED BY notice_source_client_identity
+        WHERE m.role='user' AND m.deviceId IS NOT NULL AND m.clientMessageId IS NOT NULL
+          AND source.sourceClientIdentity IS NOT NULL
+          AND json_extract(source.sourceClientIdentity,'$.targetSessionKey')=+m.sessionKey
+          AND json_extract(source.sourceClientIdentity,'$.deviceId')=+m.deviceId
+          AND json_extract(source.sourceClientIdentity,'$.clientMessageId')=+m.clientMessageId
+          AND source.deliveredTurnSeq IS NOT NULL
+      )
+     AND NOT EXISTS (
+       SELECT 1 FROM turn_repair_attempts AS r WHERE r.attemptSeq = t.seq
+     )
+    LEFT JOIN sessions AS session_owner ON session_owner.sessionKey=m.sessionKey
+    """
+  end
 
   @read_marker_select """
   SELECT userId, scopeKey, marker, updatedAt
   FROM read_markers
   """
-
-  @turn_account_columns """
-  t.accountId,
-           (SELECT account.label FROM provider_accounts AS account WHERE account.id = t.accountId)
-  """
-  @turn_account_columns String.trim_trailing(@turn_account_columns)
-
-  @legacy_session_select @session_select
-                         |> String.replace("latest_claim.accountId, latest_account.label", "NULL, NULL")
-                         |> String.split("LEFT JOIN turns AS latest_claim", parts: 2)
-                         |> hd()
-  @legacy_turn_select String.replace(@turn_select, @turn_account_columns, "NULL, NULL")
-  @legacy_message_select String.replace(@message_select, @turn_account_columns, "NULL, NULL")
 
   alias Tightbeam.{
     AdminProjection,
@@ -4284,14 +4285,13 @@ defmodule Tightbeam.StateResources do
     end
   end
 
-  defp session_select(source),
-    do: if(account_projection_storage?(source), do: @session_select, else: @legacy_session_select)
-
-  defp turn_select(source),
-    do: if(account_projection_storage?(source), do: @turn_select, else: @legacy_turn_select)
-
-  defp message_select(source),
-    do: if(account_projection_storage?(source), do: @message_select, else: @legacy_message_select)
+  defp turn_account_columns(source) do
+    if account_projection_storage?(source) do
+      "t.accountId, (SELECT account.label FROM provider_accounts AS account WHERE account.id = t.accountId)"
+    else
+      "NULL, NULL"
+    end
+  end
 
   defp account_projection_storage?(source) do
     query(source, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='provider_accounts'", []) ==

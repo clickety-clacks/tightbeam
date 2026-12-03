@@ -1,4 +1,5 @@
 {
+  "accounts": ["accounts", "verify", "acct_fixture"],
   "add-user": ["add-user", "fixture-user"],
   "answer": ["answer", "--request", "dr_12345678-1234-1234-1234-123456789abc", "--answer", "fixture"],
   "artifact-content-capacity": ["artifact-content-capacity"],

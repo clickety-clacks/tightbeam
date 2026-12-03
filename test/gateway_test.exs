@@ -46,7 +46,7 @@ defmodule Tightbeam.GatewayTest do
 
     expected = expected ++ ~w(assess_attachments)
 
-    expected = expected ++ ~w(breathing)
+    expected = expected ++ ~w(accounts breathing)
 
     expected =
       expected ++

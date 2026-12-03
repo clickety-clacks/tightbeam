@@ -196,6 +196,28 @@ defmodule Tightbeam.LedgerTest do
     end
   end
 
+  test "projections work before provider account storage is installed", %{db: db} do
+    alias Tightbeam.StateResources
+
+    assert {:ok, []} =
+             DB.query(db, "SELECT 1 FROM sqlite_schema WHERE name='provider_accounts'")
+
+    {:appended, message} =
+      Tightbeam.Projection.append(db, %{
+        session_key: "k1",
+        role: "user",
+        content: "legacy transcript",
+        sender: "user:fixture"
+      })
+
+    seq = enqueue!(db, "k1", "legacy turn", message_id: message.id)
+    assert {:ok, %{seq: ^seq}} = Ledger.claim_next(db, "k1", "lane")
+
+    refute Map.has_key?(StateResources.session(StateResources.query_session(db, "k1")), "accountId")
+    refute Map.has_key?(StateResources.turn(StateResources.query_turn_by_seq(db, seq)), "accountId")
+    refute Map.has_key?(StateResources.message(StateResources.query_message(db, message.id)), "accountId")
+  end
+
   test "claim pins the selected account and a null selection keeps the next turn queued", %{
     db: db
   } do
