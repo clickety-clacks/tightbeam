@@ -6,14 +6,12 @@ defmodule Tightbeam.Recognition.Kinds do
   for a build that knows it rather than failed.
   """
 
-  @kinds Map.merge(
-           %{
-             "row-commit-effects" => Tightbeam.Recognition.RowCommitEffects,
-             "filing-remedy" => Tightbeam.FilingRemedy.Data
-           },
-           # Test builds add scripted kinds; release builds compile none.
-           Application.compile_env(:tightbeam, :test_recognition_kinds, %{})
-         )
+  @kinds %{"row-commit-effects" => Tightbeam.Recognition.RowCommitEffects}
+         # Kinds handled above this layer, such as filing remedies, are wired in
+         # by the build's configuration.
+         |> Map.merge(Application.compile_env!(:tightbeam, :recognition_kinds))
+         # Test builds add scripted kinds; release builds compile none.
+         |> Map.merge(Application.compile_env(:tightbeam, :test_recognition_kinds, %{}))
 
   @spec fetch(String.t()) :: {:ok, module()} | :error
   def fetch(kind) when is_binary(kind), do: Map.fetch(@kinds, kind)

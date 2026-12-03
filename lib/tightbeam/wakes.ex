@@ -3068,10 +3068,7 @@ defmodule Tightbeam.Wakes do
           end
 
         {:remedy, rule, call, _evidence} ->
-          # Closure rows stay the default until data rows are switched on.
-          if Tightbeam.FeatureFlags.follow_up_data_rows?(),
-            do: Tightbeam.FilingRemedy.Data.enqueue_in_txn(txn, rule, call),
-            else: Tightbeam.FilingRemedy.enqueue_in_txn(txn, rule, call)
+          RuleRuntime.enqueue_remedy_in_txn(txn, rule, call)
 
         {:error, rule, message} ->
           EventLog.lifecycle_in_txn(txn, "rule_effect_failed", rule.name, message)

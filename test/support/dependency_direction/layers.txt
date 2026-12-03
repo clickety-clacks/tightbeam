@@ -118,6 +118,7 @@ policy Tightbeam.FeatureSmokeHome
 policy Tightbeam.FeatureSmokePlan
 policy Tightbeam.FeatureSmokeTopology
 policy Tightbeam.FileEffectEvidence
+policy Tightbeam.FilingRemedy.Data
 policy Tightbeam.HarnessHealth
 policy Tightbeam.HarnessHealth.CompactionObservation
 policy Tightbeam.HarnessHealth.Hold

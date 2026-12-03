@@ -63,6 +63,12 @@ config :tightbeam, :harness_switch_context, %{
   ]
 }
 
+# Follow-up kinds whose handlers live above the recognition worker. The worker
+# only looks kinds up by name; this is where the build wires them in.
+config :tightbeam, :recognition_kinds, %{
+  "filing-remedy" => Tightbeam.FilingRemedy.Data
+}
+
 if config_env() == :test do
   import_config "test.exs"
 end
