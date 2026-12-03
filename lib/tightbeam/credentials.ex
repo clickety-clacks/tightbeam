@@ -1183,7 +1183,7 @@ defmodule Tightbeam.Credentials do
                    account_id,
                    nil
                  ),
-               {:ok, identity} <- install_account_stage(config, state, provider, account, path) do
+               {:ok, identity} <- install_account_stage(config, state, provider, account, path, :subscription) do
             {:ok, %{identity_unverified: identity["identityUnverified"] == true}}
           end
 
@@ -2364,129 +2364,7 @@ defmodule Tightbeam.Credentials do
 
   defp native_claude_path_prefix(_config, _host), do: ""
 
-  # A FAILED ONBOARDING LEAVES THE ORG FAILED — it never restores the previous
-  # credential. Ruled by Mike 2026-08-14 after the credential-swap incident:
-  # "we have no business adding security ON TOP of codex or claude logins."
-  #
-  # The substrate stores what the operator gave it and reports what the vendor
-  # said when it was used. It holds no opinion about whether a vendor login is
-  # valid — the vendor owns that, and the only honest test is a real turn.
-  #
-  # The restore this replaced was worse than a wedge. An operator whose login
-  # fails believes the system is stopped, and may have CHOSEN that ("I was
-  # running out of tokens anyway, I'll leave it logged out"). Silently reviving
-  # the previous credential resumed real spend against an account they believed
-  # was disconnected — a state contradicting the operator's model, which the
-  # substrate must never construct. It also deadlocked recovery: activation
-  # fails while the adapter's circuit is latched open, so every attempt to
-  # install a WORKING credential was reverted, and the latch is guaranteed
-  # precisely when the old credential has stopped working — the only reason
-  # anyone swaps one. Failure correlated with need.
-  #
-  # ACCEPTED COST, explicitly: a bad login can now displace a working
-  # credential. That is recoverable by signing in again, and it is honest.
-  # ORDER IS THE INVARIANT: the durable not-onboarded marker commits BEFORE the
-  # credential is installed (Sol xhigh review, blocking 1 and 2). Installing
-  # first leaves two windows in which the PRIOR credential's `onboarded: true`
-  # metadata outlives it and comes to describe the new, never-activated
-  # candidate — so a restarted gateway reads the org healthy on a credential
-  # nothing ever verified. That is the same lie the rollback told, reached from
-  # the other side.
-  #
-  # Marking first means a metadata failure refuses while the store is still
-  # untouched: prior credential, prior metadata, consistent with each other and
-  # with what the operator was told. And a crash at any point after the mark
-  # leaves the org readably failed, which is the honest reading of an
-  # onboarding that did not finish.
-  defp commit_native_shared(config, state, lease) do
-    with :ok <- native_claude_ready(config, state, lease) do
-      commit_shared_home_under_custody(state, fn -> publish_native_shared(state, lease) end)
-    end
-  end
-
-  defp publish_native_shared(%{provider_accounts_db: nil} = state, lease) do
-    write_metadata_result(state, :anthropic, %{
-      "provider" => "anthropic",
-      "kind" => "subscription",
-      "onboarded" => true,
-      "terminal" => false,
-      "last_health" => "onboarded",
-      "onboarded_at_ms" => System.system_time(:millisecond),
-      "nativeHome" => %{"epoch" => lease.id, "path" => lease.path}
-    })
-  end
-
-  defp publish_native_shared(state, lease) do
-    alias Tightbeam.ProviderAccounts
-
-    db = state.provider_accounts_db
-    host = state.machine
-    registration = state.provider_accounts_registration
-    home = %{epoch: lease.id, path: lease.path}
-
-    with {:ok, :ok} <-
-           ProviderAccounts.record_existing_shared(
-             db, host, :anthropic, :claude, :subscription,
-             "needs_sign_in", "never_verified", nil, registration
-           ),
-         {:ok, :ok} <- ProviderAccounts.publish_claude_home(db, host, "shared", home, registration) do
-      :ok
-    else
-      {:ok, {:error, _} = error} -> error
-      {:error, _} = error -> error
-    end
-  end
-
-  defp native_claude_ready(config, state, %{path: home, executable: executable}) do
-    alias Tightbeam.Harness.Support
-
-    argv = [
-      "env",
-      "-u",
-      "ANTHROPIC_API_KEY",
-      "-u",
-      "ANTHROPIC_AUTH_TOKEN",
-      "-u",
-      "CLAUDE_CODE_OAUTH_TOKEN",
-      "CLAUDE_CONFIG_DIR=#{home}",
-      executable,
-      "auth",
-      "status",
-      "--json"
-    ]
-
-    # The CLI has exited before finish is sent, and no adapter can resolve this
-    # pending home. Status can refresh, so never run it against the serving home.
-    script =
-      native_claude_path_prefix(config, state.machine) <>
-        "exec " <> Enum.map_join(argv, " ", &Support.shell_quote/1)
-
-    command = Support.catalog_probe_argv(state.ssh, script)
-
-    with {:ok, {output, 0}} <- Support.bounded_run(state.sh_out, command, @status_budget_ms),
-         {:ok,
-          %{
-            "loggedIn" => true,
-            "authMethod" => "claude.ai",
-            "apiProvider" => "firstParty",
-            "configDirectory" => ^home
-          }} <- JSON.decode(output) do
-      :ok
-    else
-      _ -> {:error, :native_claude_login_not_ready}
-    end
-  end
-
-  defp native_claude_path_prefix(%{base_dir: _} = config, host) do
-    path = Tightbeam.Placement.toolchain_path_preview(config, host)
-    prefix = String.trim_trailing(path, ":$PATH")
-    suffix = if prefix == path, do: "", else: ~s(:"$PATH")
-    "PATH=" <> Tightbeam.Harness.Support.shell_quote(prefix) <> suffix <> " "
-  end
-
-  defp native_claude_path_prefix(_config, _host), do: ""
-
-  defp install_account_stage(config, state, provider, account, staging_dir) do
+  defp install_account_stage(config, state, provider, account, staging_dir, kind) do
     alias Tightbeam.Harness.Support
 
     source = staged_path(provider, staging_dir)
@@ -2692,6 +2570,40 @@ defmodule Tightbeam.Credentials do
   defp finish_staged_onboard(state, provider, kind, path),
     do: finish_legacy_staged_onboard(state, provider, kind, path)
 
+  # A FAILED ONBOARDING LEAVES THE ORG FAILED — it never restores the previous
+  # credential. Ruled by Mike 2026-08-14 after the credential-swap incident:
+  # "we have no business adding security ON TOP of codex or claude logins."
+  #
+  # The substrate stores what the operator gave it and reports what the vendor
+  # said when it was used. It holds no opinion about whether a vendor login is
+  # valid — the vendor owns that, and the only honest test is a real turn.
+  #
+  # The restore this replaced was worse than a wedge. An operator whose login
+  # fails believes the system is stopped, and may have CHOSEN that ("I was
+  # running out of tokens anyway, I'll leave it logged out"). Silently reviving
+  # the previous credential resumed real spend against an account they believed
+  # was disconnected — a state contradicting the operator's model, which the
+  # substrate must never construct. It also deadlocked recovery: activation
+  # fails while the adapter's circuit is latched open, so every attempt to
+  # install a WORKING credential was reverted, and the latch is guaranteed
+  # precisely when the old credential has stopped working — the only reason
+  # anyone swaps one. Failure correlated with need.
+  #
+  # ACCEPTED COST, explicitly: a bad login can now displace a working
+  # credential. That is recoverable by signing in again, and it is honest.
+  # ORDER IS THE INVARIANT: the durable not-onboarded marker commits BEFORE the
+  # credential is installed (Sol xhigh review, blocking 1 and 2). Installing
+  # first leaves two windows in which the PRIOR credential's `onboarded: true`
+  # metadata outlives it and comes to describe the new, never-activated
+  # candidate — so a restarted gateway reads the org healthy on a credential
+  # nothing ever verified. That is the same lie the rollback told, reached from
+  # the other side.
+  #
+  # Marking first means a metadata failure refuses while the store is still
+  # untouched: prior credential, prior metadata, consistent with each other and
+  # with what the operator was told. And a crash at any point after the mark
+  # leaves the org readably failed, which is the honest reading of an
+  # onboarding that did not finish.
   defp finish_legacy_staged_onboard(state, provider, kind, path) do
     with :ok <- prepare_staged_activation(state, provider, kind),
          {:ok, credential} <- install_staged!(state, provider, kind, path) do

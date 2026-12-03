@@ -621,6 +621,10 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
         sources: sources,
         incident_id: incident_id,
         model_reset: Tightbeam.Harness.legacy_reset_deadline(harness, cause, observed_at),
+        manual_account:
+          if(manual_at && parked_at,
+            do: AccountSelection.manual_alternative_in_txn(txn, harness, host, manual_at)
+          ),
         coordinator: coordinator_label(owner, key, Map.get(catalog, archetype))
       }
     end)
