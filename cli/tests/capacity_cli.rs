@@ -5,9 +5,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 use tungstenite::{Message, WebSocket};
 
-// Subset of the gateway fixture captured from the capacity route implementation.
-// Source: test/support/fixtures/capacity/wire.json at c16bc3ee.
-const WIRE: &str = include_str!("fixtures/capacity_wire_931.json");
+const WIRE: &str = include_str!("../../test/support/fixtures/capacity/wire.json");
 
 fn fixture_socket(listener: &TcpListener) -> TcpStream {
     let (socket, _) = listener.accept().unwrap();
