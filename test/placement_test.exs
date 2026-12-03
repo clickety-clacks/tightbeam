@@ -2100,13 +2100,63 @@ defmodule Tightbeam.PlacementTest do
              "CODEX_HOME=#{remote_home}",
              "TIGHTBEAM_HOME=/srv/tb",
              "TIGHTBEAM_MACHINE=worker",
-             "TIGHTBEAM_URL=http://gateway.example:4000",
              "PATH=/srv/tb/bin:$PATH",
              "TIGHTBEAM_LINEAGE=tb1-Y29kZXhAd29ya2Vy",
              "GH_CONFIG_DIR='/srv/tb/auth/github/gh'",
              "CODEX_CONFIG=#{Tightbeam.Harness.Support.shell_quote(inventory_config())}",
              "/srv/tb/adapters/node_modules/.bin/codex-acp"
            ]
+
+    # Exercise the CLI with the launcher's actual endpoint-related environment.
+    # A session marker owns both URL and credential; a partial explicit URL here
+    # would refuse before the CLI can reach this synthetic listener.
+    refute Enum.any?(opts[:cmd], &String.starts_with?(&1, "TIGHTBEAM_URL="))
+    refute Enum.any?(opts[:cmd], &String.starts_with?(&1, "TIGHTBEAM_TOKEN="))
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+    {:ok, {_, port}} = :inet.sockname(listener)
+    on_exit(fn -> :gen_tcp.close(listener) end)
+
+    peer =
+      Task.async(fn ->
+        {:ok, socket} = :gen_tcp.accept(listener, 5_000)
+        {:ok, request} = :gen_tcp.recv(socket, 0, 5_000)
+
+        :ok =
+          :gen_tcp.send(
+            socket,
+            "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+          )
+
+        :gen_tcp.close(socket)
+        request
+      end)
+
+    File.write!(
+      Path.join(base_dir, ".tightbeam-session"),
+      JSON.encode!(%{
+        url: "http://127.0.0.1:#{port}",
+        token: "synthetic-session",
+        sessionKey: "fixture"
+      })
+    )
+
+    launch_env =
+      for arg <- opts[:cmd], String.starts_with?(arg, "TIGHTBEAM_") do
+        [name, value] = String.split(arg, "=", parts: 2)
+        {name, value}
+      end
+
+    {output, status} =
+      System.cmd(@release_binary, ["list"],
+        cd: base_dir,
+        env: launch_env ++ [{"TIGHTBEAM_URL", nil}, {"TIGHTBEAM_TOKEN", nil}],
+        stderr_to_stdout: true
+      )
+
+    request = Task.await(peer, 10_000)
+    assert request =~ "GET /version HTTP/1.1"
+    assert status != 0, output
+    refute output =~ "explicit gateway settings require both"
 
     assert opts[:home] == remote_home
     assert opts[:stderr_path] == Path.join(base_dir, "adapter-codex:default@worker.stderr.log")
