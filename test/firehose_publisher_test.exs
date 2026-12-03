@@ -1781,7 +1781,18 @@ defmodule Tightbeam.Firehose.PublisherTest do
       params: %{name: "worker"}
     }
 
-    assert :ok = Publisher.accepted(:firehose_absent_db, call, %{name: "worker"})
+    {result, log} =
+      ExUnit.CaptureLog.with_log(fn ->
+        Publisher.accepted(:firehose_absent_db, call, %{name: "worker"})
+      end)
+
+    assert result == :ok
+
+    # The exit's OTP cause is kept; the call it interrupted, with its
+    # arguments, is not.
+    assert log =~ ~s(firehose state notice not built verb="role-create" failure=exit:noproc)
+    refute log =~ "firehose_absent_db"
+
     assert %{"class" => "verb.accepted", "refs" => %{"origin" => "user:flynn"}} = receive_notice()
     refute_receive {:firehose_notice, _notice}
     assert Process.alive?(GenServer.whereis(Hub))

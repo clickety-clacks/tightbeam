@@ -53,6 +53,7 @@ defmodule Tightbeam.Wire.Socket do
 
   @behaviour WebSock
 
+  require Logger
   alias Tightbeam.{ConnRegistry, DB, Devices, Dispatch, ErrorDiagnostic, Org, Projection}
   alias Tightbeam.Wire.{OperatorSession, Payloads}
 
@@ -587,7 +588,7 @@ defmodule Tightbeam.Wire.Socket do
 
       case Tightbeam.Harness.Route.seed(defaults, host) do
         {:ok, route} -> create_main_stream(user_id, key, state, defaults.model, host, route)
-        {:error, _denial} -> main_seed_error()
+        {:error, denial} -> main_seed_failed("route", denial_code(denial))
       end
     end
   end
@@ -630,18 +631,20 @@ defmodule Tightbeam.Wire.Socket do
       {:error, %Tightbeam.Org.DisplayNameError{} = error} ->
         {:error, error.code, error.message}
 
-      {:error, %Tightbeam.DB.Error{}} ->
+      # A concurrent creation of the same session still succeeds; otherwise the
+      # failure's class is logged before the generic refusal.
+      {:error, %Tightbeam.DB.Error{} = error} ->
         if Org.get(db(state), key) do
           :ok
         else
-          main_seed_error()
+          main_seed_failed("create", inspect(error.__struct__))
         end
 
-      {:error, _error} ->
+      {:error, error} ->
         if Org.get(db(state), key) do
           :ok
         else
-          main_seed_error()
+          main_seed_failed("create", failure_class(error))
         end
     end
   end
@@ -655,6 +658,21 @@ defmodule Tightbeam.Wire.Socket do
       :ok
     end
   end
+
+  # Logged server-side only: the fixed phase and a class or refusal code, never
+  # the error's message or the session's settings.
+  defp main_seed_failed(phase, cause) do
+    Logger.warning("personal session seed failed phase=#{phase} cause=#{cause}")
+    main_seed_error()
+  end
+
+  defp denial_code(%{code: code}) when is_binary(code), do: code
+  defp denial_code(reason) when is_atom(reason), do: Atom.to_string(reason)
+  defp denial_code(_denial), do: "other"
+
+  defp failure_class(%{__exception__: true, __struct__: module}), do: inspect(module)
+  defp failure_class(reason) when is_atom(reason), do: Atom.to_string(reason)
+  defp failure_class(_reason), do: "other"
 
   defp main_seed_error do
     {:error, "server_error", "could not initialize the personal session"}

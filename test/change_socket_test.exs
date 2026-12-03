@@ -289,6 +289,19 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
              ChangeSocket.handle_info(:firehose_heartbeat, state)
 
     assert JSON.decode!(heartbeat)["type"] == "heartbeat"
+
+    # A live notice whose payload cannot be encoded closes the feed as before;
+    # the log keeps its class and the exception class, not the payload.
+    unencodable = put_in(notice, ["payload", "messageId"], %{"secret" => "payload-marker"})
+
+    {closed, closed_log} =
+      ExUnit.CaptureLog.with_log(fn ->
+        ChangeSocket.handle_info({:firehose_notice, unencodable}, state)
+      end)
+
+    assert {:stop, :normal, 1008, _state} = closed
+    assert closed_log =~ "change feed notice not delivered class=turn.queued error=ArgumentError"
+    refute closed_log =~ "payload-marker"
     ChangeSocket.terminate(:normal, state)
   end
 

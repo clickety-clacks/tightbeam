@@ -60,11 +60,22 @@ defmodule Tightbeam.Firehose.Publisher do
       rescue
         error -> state_notice_unavailable(call, inspect(error.__struct__))
       catch
-        :exit, _reason -> state_notice_unavailable(call, "exit")
+        :exit, reason -> state_notice_unavailable(call, "exit:" <> exit_cause(reason))
       end
 
     Hub.publish_all(hub(call), notices)
   end
+
+  # The OTP cause of an exit, without the call it interrupted: a GenServer
+  # call's exit wraps its cause with the call tuple, which carries arguments.
+  defp exit_cause({reason, {module, function, args}})
+       when is_atom(module) and is_atom(function) and is_list(args),
+       do: exit_cause(reason)
+
+  defp exit_cause({:shutdown, _detail}), do: "shutdown"
+  defp exit_cause(%{__exception__: true, __struct__: module}), do: inspect(module)
+  defp exit_cause(reason) when is_atom(reason), do: Atom.to_string(reason)
+  defp exit_cause(_reason), do: "other"
 
   defp state_notice_unavailable(call, failure) do
     Logger.warning(
