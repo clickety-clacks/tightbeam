@@ -310,13 +310,12 @@ defmodule Tightbeam.Ledger do
   @spec enqueue(db(), map()) ::
           {:ok, integer()} | {:error, :duplicate_wake | :no_session | term()}
   def enqueue(db \\ Tightbeam.DB, attrs) do
+    # The follow-up is stored as data (row-commit-effects), so a later build
+    # replays it even after this module changes.
     case DB.transaction_then(
            db,
            fn txn -> enqueue_in_txn(txn, attrs) end,
-           fn txn, result ->
-             Tightbeam.Wakes.row_commit_in_txn(txn, [])
-             result
-           end
+           Tightbeam.Recognition.RowCommitEffects
          ) do
       {:ok, {:ok, seq}} ->
         {:ok, seq}
