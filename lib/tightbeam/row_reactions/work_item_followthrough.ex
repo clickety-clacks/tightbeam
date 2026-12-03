@@ -1,4 +1,4 @@
-defmodule Tightbeam.WorkItemFollowthrough do
+defmodule Tightbeam.RowReactions.WorkItemFollowthrough do
   @moduledoc false
   alias Tightbeam.DB.Txn
   alias Tightbeam.RowReactions.Store

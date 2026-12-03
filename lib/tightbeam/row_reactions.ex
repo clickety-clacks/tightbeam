@@ -17,6 +17,18 @@ defmodule Tightbeam.RowReactions do
     ]
   end
 
+  defdelegate work_item_followthrough_enabled?(),
+    to: Tightbeam.RowReactions.WorkItemFollowthrough,
+    as: :enabled?
+
+  defdelegate work_item_delivery_context(txn, wake_id, item_id),
+    to: Tightbeam.RowReactions.WorkItemFollowthrough,
+    as: :delivery_context
+
+  defdelegate work_item_terminal_in_txn(txn, seq, terminal, work_outcome),
+    to: Tightbeam.RowReactions.WorkItemFollowthrough,
+    as: :terminal_in_txn
+
   def observe_work_item_in_txn(txn, id, operation, source, before, transition \\ nil) do
     Cutover.adopt(txn)
 

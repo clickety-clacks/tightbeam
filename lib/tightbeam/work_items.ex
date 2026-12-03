@@ -1157,12 +1157,12 @@ defmodule Tightbeam.WorkItems do
             at: event["at"],
             before: event["before"],
             after:
-              if(Tightbeam.WorkItemFollowthrough.enabled?(),
+              if(Tightbeam.RowReactions.work_item_followthrough_enabled?(),
                 do:
                   Map.put(
                     event["after"],
                     "followThrough",
-                    Tightbeam.WorkItemFollowthrough.delivery_context(
+                    Tightbeam.RowReactions.work_item_delivery_context(
                       txn,
                       wake_id,
                       item_id

@@ -1969,7 +1969,7 @@ defmodule Tightbeam.Ledger do
 
       :work_item_followthrough ->
         Enum.each(seqs, fn seq ->
-          Tightbeam.WorkItemFollowthrough.terminal_in_txn(txn, seq, terminal, opts[:work_outcome])
+          Tightbeam.RowReactions.work_item_terminal_in_txn(txn, seq, terminal, opts[:work_outcome])
         end)
 
         []

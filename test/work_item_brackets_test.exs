@@ -388,15 +388,21 @@ defmodule Tightbeam.WorkItemBracketsTest do
     assert item_wake_count(ctx.db, item.id) == 1
   end
 
-  test "successor starts a new missed-turn episode after pending follow-up moves", ctx do
+  test "successor starts a new episode after coverage replaces the pending follow-up", ctx do
     enable_followthrough()
     session(ctx.db, "successor-owner", "flynn")
     {item, first} = followthrough_item(ctx)
     finish_notice(ctx, first)
     pending = slate_wake_id(ctx.db, item.id)
     update(ctx, item.id, %{delivery_owner_session_key: "successor-owner"})
-    assert Wakes.get(ctx.db, pending).session_key == "successor-owner"
-    finish_notice(ctx, pending)
+    successor = slate_wake_id(ctx.db, item.id)
+    assert successor != pending
+    assert Wakes.get(ctx.db, pending).state == "canceled"
+    assert Wakes.get(ctx.db, successor).session_key == "successor-owner"
+    assert item_wake_count(ctx.db, item.id) == 1
+    assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+    assert slate_wake_id(ctx.db, item.id) == successor
+    finish_notice(ctx, successor)
 
     {:ok, [[encoded]]} =
       DB.query(
@@ -459,7 +465,7 @@ defmodule Tightbeam.WorkItemBracketsTest do
   test "follow-through stays disabled when recorded item waits are disabled", ctx do
     enable_followthrough()
     Application.put_env(:tightbeam, :work_item_waits_enabled, false)
-    refute Tightbeam.WorkItemFollowthrough.enabled?()
+    refute Tightbeam.RowReactions.work_item_followthrough_enabled?()
     {item, first} = followthrough_item(ctx)
     finish_notice(ctx, first)
 
@@ -525,7 +531,15 @@ defmodule Tightbeam.WorkItemBracketsTest do
     session(ctx.db, "retry-successor", "flynn")
     update(ctx, item.id, %{delivery_owner_session_key: "retry-successor"})
 
-    for attempt <- 2..9 do
+    successor = slate_wake_id(ctx.db, item.id)
+    assert successor != retry
+    assert Wakes.get(ctx.db, retry).state == "canceled"
+    assert Wakes.get(ctx.db, successor).session_key == "retry-successor"
+    assert item_wake_count(ctx.db, item.id) == 1
+
+    # The ownership transition elects a new coverage notice. Its first failed
+    # attempt starts a fresh retry chain; later failures still reach the cap.
+    for attempt <- 1..9 do
       previous = slate_wake_id(ctx.db, item.id)
       before = System.system_time(:millisecond)
 
@@ -720,10 +734,16 @@ defmodule Tightbeam.WorkItemBracketsTest do
     File.write!(rules_path, rules)
     Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
     DB.query(ctx.db, "UPDATE sessions SET harness='codex' WHERE sessionKey='holder'", [])
-    {item, first} = followthrough_item(ctx)
+    {item, coverage} = followthrough_item(ctx)
+    assert Wakes.get(ctx.db, coverage).prompt =~ "Open a card, record a wait"
+    # Coverage events have a substrate prompt. Actual delivery rearms the
+    # ordinary slate using the elected rule's oversized rendered prompt.
+    finish_notice(ctx, coverage)
+    first = slate_wake_id(ctx.db, item.id)
+    assert first != coverage
     assert byte_size(Wakes.get(ctx.db, first).prompt) == 1_100_000
     at = System.system_time(:millisecond)
-    _ = NoticeBatcher.recover(ctx.db, at + 1000)
+    _ = NoticeBatcher.recover(ctx.db, Wakes.get(ctx.db, first).due_at + 1000)
     retry = slate_wake_id(ctx.db, item.id)
     assert retry != first
     assert Wakes.get(ctx.db, first).state == "canceled"

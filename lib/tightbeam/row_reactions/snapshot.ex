@@ -180,8 +180,8 @@ defmodule Tightbeam.RowReactions.Snapshot do
           {source, _} -> source["id"] == event["id"]
           _ -> false
         end,
-      "work_item_followthrough_enabled" => Tightbeam.WorkItemFollowthrough.enabled?(),
-      "work_item_supervision" => Tightbeam.WorkItemFollowthrough.route(txn, item),
+      "work_item_followthrough_enabled" => Tightbeam.RowReactions.WorkItemFollowthrough.enabled?(),
+      "work_item_supervision" => Tightbeam.RowReactions.WorkItemFollowthrough.route(txn, item),
       "work_item_wait_active" => Tightbeam.WorkItemWaits.active_in_txn?(txn, id),
       "has_assignments" =>
         Txn.q(txn, "SELECT 1 FROM assignments WHERE workItemId=?1 LIMIT 1", [id]) != [],
