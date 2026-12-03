@@ -422,6 +422,31 @@ defmodule Tightbeam.Recognition do
     {id, inserted?}
   end
 
+  @doc """
+  The follow-up a commit stores. A caller that names a data kind with
+  `data_kind:` also passes the closure it has always stored. The kind is stored
+  when follow-up data rows are enabled (`TIGHTBEAM_FOLLOW_UP_DATA_ROWS`);
+  otherwise the closure and the remaining options are stored exactly as before.
+  An unknown kind name is refused before anything commits.
+  """
+  @spec follow_up(function() | module(), keyword()) :: {function() | module(), keyword()}
+  def follow_up(after_commit, opts) do
+    case Keyword.pop(opts, :data_kind) do
+      {nil, opts} ->
+        {after_commit, opts}
+
+      {name, opts} when is_binary(name) ->
+        case Kinds.fetch(name) do
+          {:ok, kind} -> {if(data_rows?(), do: kind, else: after_commit), opts}
+          :error -> raise ArgumentError, "#{inspect(name)} is not a registered follow-up kind"
+        end
+    end
+  end
+
+  # Read where it is used, as the feature-flag register describes; the register
+  # owns the setting's name, default and parsing.
+  defp data_rows?, do: Application.get_env(:tightbeam, :follow_up_data_rows, false) == true
+
   @doc false
   def inline_result(db, {:ok, %Pending{} = pending}, callback, opts, deadline),
     do: inline(db, pending, callback, opts, deadline)

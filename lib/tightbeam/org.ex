@@ -1153,7 +1153,8 @@ defmodule Tightbeam.Org do
              Tightbeam.Wakes.row_commit_in_txn(txn, [])
              session
            end,
-           fallback: fn session -> session end
+           fallback: fn session -> session end,
+           data_kind: "row-commit-effects"
          ) do
       {:ok, session} -> Map.put(session, :cli_token, token)
       {:error, error} -> raise error
