@@ -190,6 +190,7 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
 
   describe "schema" do
     @marker "pending-recognition-failures/v1"
+    @failure_table "SELECT name FROM sqlite_master WHERE name='pending_recognition_failures'"
 
     test "a database from before the record gains it once, and a second boot keeps it" do
       {root, boot} = file_database("upgrade")
@@ -222,6 +223,39 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
       :ok = Tightbeam.Schema.ensure_all(third)
       assert marker_count(third) == 1
       assert failure_definition(third) == definition
+    end
+
+    @tag :tmp_dir
+    test "the shipped 0.1.17 release database gains the record on upgrade", %{tmp_dir: tmp} do
+      db = restore_release(tmp, "0.1.17+5741.sql")
+      assert marker_count(db) == 0
+      assert {:ok, []} = DB.query(db, @failure_table)
+
+      :ok = Tightbeam.Schema.ensure_all(db)
+      assert marker_count(db) == 1
+      definition = failure_definition(db)
+      assert definition =~ "REFERENCES pending_recognition(id) ON DELETE CASCADE"
+
+      # A failure record on the upgraded release's own recognition table goes
+      # with its row.
+      {:ok, %Recognition.Pending{id: id}} =
+        DB.transaction(db, &Recognition.record(&1, fn _txn, r -> r end, :owed, [], []))
+
+      {:ok, _} =
+        DB.query(
+          db,
+          "INSERT INTO pending_recognition_failures VALUES(?1,1,NULL,NULL,'RuntimeError',NULL,0)",
+          [id]
+        )
+
+      assert [[1, nil, nil, "RuntimeError", nil]] = failure(%{db: db}, id)
+      {:ok, _} = DB.query(db, "DELETE FROM pending_recognition WHERE id=?1", [id])
+      assert failure(%{db: db}, id) == []
+
+      # Booting the upgraded database again changes nothing.
+      :ok = Tightbeam.Schema.ensure_all(db)
+      assert marker_count(db) == 1
+      assert failure_definition(db) == definition
     end
 
     test "a record table without its marker is refused" do
@@ -264,6 +298,37 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
                    ~r/incompatible pending_recognition_failures/,
                    fn -> Tightbeam.Schema.ensure_all(second) end
     end
+  end
+
+  # A database restored from a shipped release, opened by this build the way
+  # an upgrade admits it.
+  defp restore_release(tmp, fixture) do
+    %{base: base, payload: payload} =
+      Tightbeam.GuardRuntimeFixture.prepare!(tmp, "release_upgrade_boot.exs")
+
+    File.mkdir_p!(base)
+    path = Path.join(base, "state.db")
+    dump = Path.join([__DIR__, "fixtures/releases", fixture])
+    assert {"", 0} = System.cmd("sqlite3", ["-batch", "-bail", path, ".read \"#{dump}\""])
+
+    assert {stamp, 0} =
+             System.cmd("sqlite3", ["-batch", "-bail", path, "SELECT shape FROM schema_stamp"])
+
+    %{identity: target} =
+      Tightbeam.LiveBaseAdmission.prepare!(base <> "-unpopulated", payload_root: payload)
+
+    transition =
+      JSON.encode!(%{
+        "base" => Tightbeam.LiveBaseAdmission.canonical!(base),
+        "source" => "unmarked",
+        "target" => target,
+        "expectedSchema" => String.trim(stamp)
+      })
+
+    start_supervised!(
+      {DB, path: path, name: nil, payload_root: payload, guard_inputs: [transition: transition]},
+      id: :release_database
+    )
   end
 
   defp file_database(name) do
