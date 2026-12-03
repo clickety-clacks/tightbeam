@@ -46,7 +46,7 @@ defmodule Tightbeam.Harness.Antigravity do
   end
 
   def configured? do
-    Tightbeam.FeatureFlags.antigravity_interactive?() and supported_platform?() and
+    Tightbeam.FeatureFlags.antigravity_interactive?() and not is_nil(execution_platform()) and
       Enum.all?([:antigravity_cli, :antigravity_native_home], fn setting ->
         case Application.get_env(:tightbeam, setting) do
           path when is_binary(path) -> Path.type(path) == :absolute
@@ -55,12 +55,19 @@ defmodule Tightbeam.Harness.Antigravity do
       end)
   end
 
-  defp supported_platform? do
-    :os.type() == {:unix, :darwin} and
-      String.starts_with?(to_string(:erlang.system_info(:system_architecture)), [
-        "aarch64-",
-        "arm64-"
-      ])
+  defp execution_platform do
+    architecture = :erlang.system_info(:system_architecture) |> to_string()
+    runtime_platform(:os.type(), architecture)
+  end
+
+  @doc false
+  def runtime_platform(os, architecture) do
+    case {os, String.split(architecture, "-", parts: 2) |> hd()} do
+      {{:unix, :darwin}, cpu} when cpu in ["aarch64", "arm64"] -> :darwin_arm64
+      {{:unix, :linux}, cpu} when cpu in ["aarch64", "arm64"] -> :linux_arm64
+      {{:unix, :linux}, cpu} when cpu in ["x86_64", "amd64"] -> :linux_x86_64
+      _ -> nil
+    end
   end
 
   @impl true
@@ -70,6 +77,8 @@ defmodule Tightbeam.Harness.Antigravity do
 
   @impl true
   def probe_cli(target) do
+    platform = execution_platform()
+
     cond do
       not Tightbeam.FeatureFlags.antigravity_interactive?() ->
         launch_refusal(:antigravity_interactive_disabled)
@@ -81,7 +90,7 @@ defmodule Tightbeam.Harness.Antigravity do
         binary = Application.get_env(:tightbeam, :antigravity_cli)
 
         case runtime(:cli, binary) do
-          {:ok, %{platform: :darwin_arm64, version: version}} ->
+          {:ok, %{platform: ^platform, version: version}} ->
             {:ok, %{bin: binary, version: version}}
 
           _ ->
@@ -399,6 +408,18 @@ defmodule Tightbeam.Harness.Antigravity do
     cli: [
       %{
         platform: :linux_x86_64,
+        version: "1.5.22",
+        sha256: "315ce537334df8812d7936b417e2e1adb6327fd4671b1826227b954b8163fb7f",
+        args: ["acp"]
+      },
+      %{
+        platform: :linux_arm64,
+        version: "1.5.22",
+        sha256: "7168f58a1793e4aa793206aef3b5b250b4d0db22f145a631235f71953d4723bf",
+        args: ["acp"]
+      },
+      %{
+        platform: :linux_x86_64,
         version: "1.5.18",
         sha256: "7c96ad8c944c1a8d195ca34d2041a3d74d5166c96662b52183b748a3c455d52f",
         args: ["acp"]
@@ -447,9 +468,11 @@ defmodule Tightbeam.Harness.Antigravity do
   def interactive_cli_launch(binary, home, cli_bin \\ nil)
 
   def interactive_cli_launch(binary, home, cli_bin) when is_binary(binary) do
+    platform = execution_platform()
+
     with true <- Tightbeam.FeatureFlags.antigravity_interactive?(),
          :ok <- configured_native_home(home),
-         {:ok, %{platform: :darwin_arm64, argv: argv}} <- runtime(:cli, binary),
+         {:ok, %{platform: ^platform, argv: argv}} <- runtime(:cli, binary),
          :ok <- prepare_cli_home(home) do
       path = Enum.join(Enum.filter([cli_bin, "/usr/bin:/bin:/usr/sbin:/sbin"], &is_binary/1), ":")
 
@@ -504,7 +527,7 @@ defmodule Tightbeam.Harness.Antigravity do
       not Support.local?(target) ->
         launch_refusal(:antigravity_local_only)
 
-      supported_platform?() ->
+      not is_nil(execution_platform()) ->
         case interactive_cli_launch(runtime_path, native_home, cli_bin) do
           {:ok, launch} ->
             {:ok,

@@ -10,6 +10,15 @@ defmodule Tightbeam.Harness.AntigravityTest do
     assert_raise ArgumentError, fn -> Harness.parse!("antigravity") end
   end
 
+  test "runtime pins distinguish Linux and Darwin execution architectures" do
+    assert Antigravity.runtime_platform({:unix, :darwin}, "aarch64-apple-darwin") ==
+             :darwin_arm64
+
+    assert Antigravity.runtime_platform({:unix, :linux}, "x86_64-pc-linux-gnu") == :linux_x86_64
+    assert Antigravity.runtime_platform({:unix, :linux}, "aarch64-unknown-linux-gnu") == :linux_arm64
+    assert Antigravity.runtime_platform({:unix, :darwin}, "x86_64-apple-darwin") == nil
+  end
+
   @tag :tmp_dir
   test "cold Antigravity placement bypasses generic credential-owner metadata", %{tmp_dir: root} do
     db = start_supervised!({DB, path: ":memory:", name: nil})
