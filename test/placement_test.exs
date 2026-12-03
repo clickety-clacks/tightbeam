@@ -40,6 +40,34 @@ defmodule Tightbeam.PlacementTest do
     %{base_dir: base_dir, db: db}
   end
 
+  test "account adapter context and projection follow the selected slot", %{
+    base_dir: base_dir,
+    db: db
+  } do
+    host = Placement.local_host_name()
+    alias Tightbeam.ProviderAccounts
+
+    {:ok, account} =
+      ProviderAccounts.onboarding_target(db, host, "openai", "codex", "new", "Second")
+
+    id = account["id"]
+    key = {:codex, id, host}
+    config = %{base_dir: base_dir, db: db, provider_accounts_enabled: true}
+
+    assert Placement.adapter_context(config, key) == [credential_kind: :none]
+    assert {:ok, :ok} = ProviderAccounts.mark_signed_in(db, id, %{"identityKey" => "fixture-key"})
+    assert Placement.adapter_context(config, key) == [credential_kind: :subscription]
+
+    assert Placement.adapter_context(%{config | provider_accounts_enabled: false}, key) ==
+             [credential_kind: :none]
+
+    home = Placement.deliver_home(config, key)
+    assert home == Homes.home_path(base_dir, host, :codex, id)
+
+    assert File.read_link!(Path.join(home, "sessions")) ==
+             Path.join(Homes.home_path(base_dir, host, :codex), "sessions")
+  end
+
   test "account targets resolve against the owning host", %{base_dir: base_dir, db: db} do
     register_hosts(db, %{
       "remote" => %{ssh: "worker", base_dir: "/srv/tightbeam", cli_bin: "/srv/bin"}

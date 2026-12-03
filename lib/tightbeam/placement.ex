@@ -1404,10 +1404,10 @@ defmodule Tightbeam.Placement do
 
     target = harness_target(config, host, host_config, sh)
 
-    projected_home = Credentials.resolved_home(config, target, module.id(), "shared")
+    projected_home = Credentials.resolved_home(config, target, module.id(), account_slot(identity_name))
 
     with {:ok, _} <- cursor_locality_before_kind(module, target, projected_home),
-         kind = credential_kind(config, module.credential_provider(), host, module.wire_name()),
+         kind = launch_credential_kind(config, module, host, identity_name),
          {:ok, checked_opts} <-
            Harness.preflight_launch(module, target, projected_home, credential_kind: kind) do
       build_adapter_opts(
@@ -1438,7 +1438,12 @@ defmodule Tightbeam.Placement do
          sh
        ) do
     ensure_toolchain_dirs!(host, host_config, sh)
-    lineage = "tb1-" <> Base.url_encode64("#{harness}@#{host}", padding: false)
+    slot = account_slot(identity_name)
+
+    lineage_key =
+      if slot == "shared", do: "#{harness}@#{host}", else: "#{harness}:#{slot}@#{host}"
+
+    lineage = "tb1-" <> Base.url_encode64(lineage_key, padding: false)
 
     deliver_opts =
       [resolved_home: projected_home]
@@ -1517,7 +1522,10 @@ defmodule Tightbeam.Placement do
       if harness == :pi do
         launch_opts
         |> Keyword.put(:pi_private_home, pi_private_home(host_config, identity_name))
-        |> Keyword.put(:statutes, identity_name == "shared" and Rails.statutes?())
+        |> Keyword.put(
+          :statutes,
+          (identity_name == "shared" or slot != "shared") and Rails.statutes?()
+        )
       else
         launch_opts
       end
@@ -1535,7 +1543,7 @@ defmodule Tightbeam.Placement do
       process_ssh: host_config.ssh,
       process_identity_dir: process_identity_dir,
       process_helper: Path.join(host_config[:cli_bin] || config.cli_bin, "tightbeam"),
-      on_auth_event: auth_event_handler(config, host, module),
+      on_auth_event: auth_event_handler(config, host, module, slot),
       on_subagent_event: subagent_event_handler(config, host, module),
       env: []
     ]
@@ -1675,19 +1683,42 @@ defmodule Tightbeam.Placement do
   lifecycle read must complete before the Adapter process is started.
   """
   @spec adapter_context(map(), adapter_key()) :: keyword()
-  def adapter_context(config, {harness, _identity_name, host}) do
+  def adapter_context(config, {harness, identity_name, host}) do
     module = Harness.module!(harness)
 
-    [
-      credential_kind:
-        credential_kind(
-          config,
-          adapter_credential_providers(module),
-          host,
-          module.wire_name()
-        )
-    ]
+    [credential_kind: adapter_slot_kind(config, module, host, identity_name)]
   end
+
+  defp launch_credential_kind(config, module, host, "acct_" <> _ = id),
+    do: adapter_slot_kind(config, module, host, id)
+
+  defp launch_credential_kind(config, module, host, _identity_name),
+    do: credential_kind(config, module.credential_provider(), host, module.wire_name())
+
+  defp adapter_slot_kind(config, module, host, "acct_" <> _ = id) do
+    account = Tightbeam.ProviderAccounts.get(Map.get(config, :db, DB), id)
+    harness = module.wire_name()
+
+    case account do
+      %{
+        "host" => ^host,
+        "harness" => ^harness,
+        "slot" => ^id,
+        "kind" => "subscription",
+        "loginState" => "signed_in"
+      } ->
+        if Map.get(config, :provider_accounts_enabled, false), do: :subscription, else: :none
+
+      _ ->
+        :none
+    end
+  end
+
+  defp adapter_slot_kind(config, module, host, _identity_name),
+    do: credential_kind(config, adapter_credential_providers(module), host, module.wire_name())
+
+  defp account_slot("acct_" <> _ = slot), do: slot
+  defp account_slot(_identity_name), do: "shared"
 
   defp adapter_credential_providers(module) do
     if module.id() == :pi,
@@ -1851,7 +1882,27 @@ defmodule Tightbeam.Placement do
     end
   end
 
-  defp auth_event_handler(config, host, module) do
+  defp auth_event_handler(config, _host, _module, "acct_" <> _ = account_id) do
+    db = Map.get(config, :db, DB)
+    signed_in_at = Tightbeam.ProviderAccounts.get(db, account_id)["signedInAt"]
+
+    fn
+      :terminal, %{"authStatus" => %{"kind" => "none"}} ->
+        :ok
+
+      :terminal, _event ->
+        Task.Supervisor.start_child(Tightbeam.TurnTaskSupervisor, fn ->
+          Tightbeam.ProviderAccounts.mark_login_unusable(db, account_id, signed_in_at)
+        end)
+
+        :ok
+
+      _classification, _event ->
+        :ok
+    end
+  end
+
+  defp auth_event_handler(config, host, module, "shared") do
     db = Map.get(config, :db, DB)
 
     fn classification, event ->
@@ -2014,7 +2065,7 @@ defmodule Tightbeam.Placement do
     home
   end
 
-  defp deliver_home_with_metadata(config, {harness, _identity_name, host}, opts) do
+  defp deliver_home_with_metadata(config, {harness, identity_name, host}, opts) do
     host_config = Map.fetch!(hosts_for(config), host)
     module = Harness.module!(harness)
 
@@ -2062,16 +2113,18 @@ defmodule Tightbeam.Placement do
       sh_out: sh_out
     }
 
+    slot = account_slot(identity_name)
+
     home =
       Keyword.get_lazy(opts, :resolved_home, fn ->
-        Credentials.resolved_home(config, target, harness, "shared")
+        Credentials.resolved_home(config, target, harness, slot)
       end)
 
     result =
-      if home == Homes.home_path(host_config.base_dir, host, harness) do
+      if slot == "shared" and home == Homes.home_path(host_config.base_dir, host, harness) do
         module.reconcile_home(target, home, desired)
       else
-        Homes.project_account(target, desired, "shared", home)
+        Homes.project_account(target, desired, slot, home)
       end
 
     cursor_rails_sha256 =

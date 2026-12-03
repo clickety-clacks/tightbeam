@@ -173,7 +173,7 @@ struct Renewal {
 /// place while the other wrote through its descriptor — modifying the live credential
 /// non-atomically — and `.mode(0o600)` is ignored for a file that already exists, so a
 /// pre-existing permissive staging file would have received the secret.
-fn write_credential(credential_path: &str, json: &str) -> Result<(), String> {
+pub(crate) fn write_credential(credential_path: &str, json: &str) -> Result<(), String> {
     let path = std::path::Path::new(credential_path);
     let directory = path.parent().unwrap_or_else(|| std::path::Path::new("."));
     let name = path

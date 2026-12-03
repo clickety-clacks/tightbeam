@@ -1,3 +1,4 @@
+mod account_identity;
 mod anthropic_oauth;
 mod args;
 mod attempt_diagnostic;
@@ -141,6 +142,22 @@ fn main() {
                 std::process::exit(1);
             }
         }
+    }
+
+    if args.first().is_some_and(|arg| arg == "account-promote") {
+        if let Err(error) = account_identity::promote(&args[1..]) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if args.first().is_some_and(|arg| arg == "account-identity") {
+        if let Err(error) = account_identity::inspect(&args[1..]) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
     }
 
     if args.first().is_some_and(|arg| arg == "catalog-probe") {

@@ -589,13 +589,21 @@ defmodule Tightbeam.Ledger do
           | {:claim_stale, map()}
           | {:claim_reconcile, integer()}
           | {:error, term()}
-  def claim_next(db \\ Tightbeam.DB, session_key, owner, retry_target \\ nil) do
+  def claim_next(db \\ Tightbeam.DB, session_key, owner, retry_target \\ nil)
+
+  def claim_next(db, session_key, owner, enabled) when is_boolean(enabled),
+    do: claim_next(db, session_key, owner, nil, enabled)
+
+  def claim_next(db, session_key, owner, retry_target),
+    do: claim_next(db, session_key, owner, retry_target, false)
+
+  def claim_next(db, session_key, owner, retry_target, provider_accounts_enabled) do
     case claim_candidate(db, session_key) do
       {:ok, {:inconclusive, seq, reason}} ->
         park_claim(db, session_key, seq, %RuntimeError{message: reason}, true)
 
       {:ok, expected_seq} ->
-        claim_expected(db, session_key, owner, retry_target, expected_seq)
+        claim_expected(db, session_key, owner, retry_target, expected_seq, provider_accounts_enabled)
 
       {:error, reason} ->
         {:error, reason}
@@ -661,7 +669,7 @@ defmodule Tightbeam.Ledger do
     end)
   end
 
-  defp claim_expected(db, session_key, owner, retry_target, expected_seq) do
+  defp claim_expected(db, session_key, owner, retry_target, expected_seq, provider_accounts_enabled) do
     recovery_principal =
       case retry_target && retry_target[:principal] do
         {kind, id} -> "#{kind}:#{id}"
@@ -701,6 +709,8 @@ defmodule Tightbeam.Ledger do
                   :busy
 
                 [] ->
+                  route = claim_account_route(txn, session_key, provider_accounts_enabled)
+
                   selected_mind =
                     case Txn.q(
                            txn,
@@ -731,7 +741,7 @@ defmodule Tightbeam.Ledger do
                                        WHERE s.sessionKey = t.sessionKey AND s.state = 'active'
                                      )
                                    ORDER BY seq LIMIT 1)
-                        AND status = 'queued' AND seq = ?8
+                        AND status = 'queued' AND seq = ?8 AND ?9 = 1
                     """,
                     [
                       session_key,
@@ -741,7 +751,8 @@ defmodule Tightbeam.Ledger do
                       elem(selected_mind, 3),
                       elem(selected_mind, 1),
                       elem(selected_mind, 2),
-                      expected_seq
+                      expected_seq,
+                      if(route == :held, do: 0, else: 1)
                     ]
                   )
 
@@ -769,6 +780,11 @@ defmodule Tightbeam.Ledger do
                         """,
                         [session_key]
                       )
+
+                    if is_tuple(route) do
+                      {account_id, _slot} = route
+                      Txn.q(txn, "UPDATE turns SET accountId = ?2 WHERE seq = ?1", [seq, account_id])
+                    end
 
                     decorated_prompt =
                       Tightbeam.HarklightLifecycle.decorate_turn_in_txn(txn, wake_id, prompt)
@@ -853,9 +869,10 @@ defmodule Tightbeam.Ledger do
                        job_ref: job_ref,
                        request_ref: request_ref,
                        owner_lease: owner_lease
-                     }}
+                     }
+                     |> put_claim_account(route)}
                   else
-                    no_claim(txn, session_key)
+                    if route == :held, do: :held, else: no_claim(txn, session_key)
                   end
               end
           end
@@ -1137,6 +1154,31 @@ defmodule Tightbeam.Ledger do
 
     {:claim_refused, hold}
   end
+
+  defp claim_account_route(_txn, _session_key, false), do: :legacy
+
+  defp claim_account_route(txn, session_key, true) do
+    case Txn.q(
+           txn,
+           """
+           SELECT serving.accountId, account.slot, account.loginState
+           FROM sessions INNER JOIN account_serving AS serving
+             ON sessions.harness = serving.harness AND sessions.host = serving.host
+           LEFT JOIN provider_accounts AS account ON account.id = serving.accountId
+           WHERE sessions.sessionKey = ?1
+           """,
+           [session_key]
+         ) do
+      [[id, slot, "signed_in"]] when is_binary(id) and is_binary(slot) -> {id, slot}
+      [] -> :legacy
+      _ -> :held
+    end
+  end
+
+  defp put_claim_account(turn, {id, slot}),
+    do: Map.merge(turn, %{account_id: id, account_slot: slot})
+
+  defp put_claim_account(turn, _route), do: turn
 
   @doc "Cancel one queued turn through the normal terminal publication seam."
   @spec cancel_queued_in_txn(Txn.t(), integer(), String.t()) :: boolean()

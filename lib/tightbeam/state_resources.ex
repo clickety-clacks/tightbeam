@@ -29,8 +29,15 @@ defmodule Tightbeam.StateResources do
          sessions.runningModelId, sessions.runningModelLabel, sessions.runningModelHarness,
          #{Tightbeam.Org.topology_parent_sql("sessions")},
          (SELECT fyi FROM record_fyis
-          WHERE recordKind = 'session' AND recordId = sessions.sessionKey)
+          WHERE recordKind = 'session' AND recordId = sessions.sessionKey),
+         latest_claim.accountId, latest_account.label
   FROM sessions
+  LEFT JOIN turns AS latest_claim ON latest_claim.seq = (
+    SELECT recent.seq FROM turns AS recent
+    WHERE recent.sessionKey = sessions.sessionKey AND recent.startedAt IS NOT NULL
+    ORDER BY recent.seq DESC LIMIT 1
+  )
+  LEFT JOIN provider_accounts AS latest_account ON latest_account.id = latest_claim.accountId
   """
 
   @turn_select """
@@ -53,7 +60,8 @@ defmodule Tightbeam.StateResources do
            WHEN t.origin IS NULL THEN NULL
            ELSE 'other'
          END,
-         t.batchMemberCount,
+         t.batchMemberCount, t.accountId,
+         (SELECT account.label FROM provider_accounts AS account WHERE account.id = t.accountId),
          #{Tightbeam.HarnessHealth.Hold.turn_columns_sql()}
   FROM turns AS t
   #{Tightbeam.HarnessHealth.Hold.turn_join_sql()}
@@ -127,7 +135,8 @@ defmodule Tightbeam.StateResources do
          m.replyToMessageId, m.replyToClientMessageId, m.llmVisibleMessageId,
          m.attachments, m.attentionTier,
          t.seq, t.assignmentId, t.jobRef, t.harness, t.model,
-         t.thinkingLevel, t.modelContext,
+         t.thinkingLevel, t.modelContext, t.accountId,
+         (SELECT account.label FROM provider_accounts AS account WHERE account.id = t.accountId),
          CASE WHEN m.id=t.messageId AND t.isBatchCarrier=1 THEN 1 ELSE 0 END,
          CASE
            WHEN t.seq IS NULL THEN NULL
@@ -278,11 +287,11 @@ defmodule Tightbeam.StateResources do
     "wakes" =>
       ~w(wakeId sessionKey targetRole origin prompt consumer dueAt state createdAt firedAt reresolve reresolveSeed reresolveRung conditionKind conditionScope conditionAfterId firedBy creatorSessionKey rumination workItemId assignmentId canceledAt targetGate class classElection deliveryRule digest summon deliveryStatus rowVersion),
     "turns" =>
-      ~w(seq sessionKey messageId wakeId origin prompt roleRef roleFallback assignmentId jobRef model thinkingLevel modelContext harness replyAttention status owner adapterGen requestRef error createdAt startedAt endedAt publishedAt triggerSource batchMemberCount holdSince holdIncidentId holdFailureClass holdRelease rowVersion),
+      ~w(seq sessionKey messageId wakeId origin prompt roleRef roleFallback assignmentId jobRef model thinkingLevel modelContext harness replyAttention status owner adapterGen requestRef error createdAt startedAt endedAt publishedAt triggerSource batchMemberCount accountId accountLabel holdSince holdIncidentId holdFailureClass holdRelease rowVersion),
     "decision requests" =>
       ~w(id kind raiserId raiserSessionKey ownerUserId assignmentId expecterSessionKey expecterUserId lineageRung effortGeneration deadlineWakeId raisedAt deadlineAt statuteName question options context status decision rationale ruledBy ruledAt consumedAt withdrawnBy withdrawnReason withdrawnAt askedOfRole answer answeredBy answeredAt rowVersion),
     "sessions" =>
-      ~w(sessionKey displayName kind orderIndex isBuiltIn adopted ownerUserId origin spawnedBy topologyParent handle archetype overrides identityName identityRevision harness provider model thinkingLevel modelContext host clearedThroughSeq state createdAt updatedAt mechanicalStatus runningModel capabilities fyi rowVersion),
+      ~w(sessionKey displayName kind orderIndex isBuiltIn adopted ownerUserId origin spawnedBy topologyParent handle archetype overrides identityName identityRevision harness provider model thinkingLevel modelContext host clearedThroughSeq state createdAt updatedAt mechanicalStatus runningModel capabilities fyi accountId accountLabel rowVersion),
     "roles" => ~w(name boundSessionKey ownerUserId createdAt updatedAt rowVersion),
     "users" => ~w(userId isAdmin createdAt rowVersion),
     "devices" => ~w(deviceId userId claimedName status platform model createdAt rowVersion),
@@ -291,11 +300,11 @@ defmodule Tightbeam.StateResources do
       ~w(artifactId kind title description createdBySession createdByProcess workItemId parentSession originPath contentSha256 recordedMessageId recordedTurnEvidence state home createdAt updatedAt rowVersion),
     "read markers" => ~w(userId scopeKey marker updatedAt rowVersion),
     "transcript messages" =>
-      ~w(id seq sessionKey role messageType marker content at sender submitter deviceId clientMessageId replyToMessageId replyToClientMessageId llmVisibleMessageId attachments recordEventIds attentionTier turnSeq turnIncludesHuman isBatchCarrier assignmentId jobRef harness provider model effort context rowVersion),
+      ~w(id seq sessionKey role messageType marker content at sender submitter deviceId clientMessageId replyToMessageId replyToClientMessageId llmVisibleMessageId attachments recordEventIds attentionTier turnSeq turnIncludesHuman isBatchCarrier assignmentId jobRef harness provider model effort context accountId accountLabel rowVersion),
     "tool calls" =>
       ~w(id seq sessionKey turnSeq afterMessageSeq harnessToolCallId title kind toolName status rawInput rawOutput content truncated startedAt endedAt rowVersion),
     "turn events" =>
-      ~w(id sessionKey turnSeq turnEventSeq kind messageId toolCallId content toolCall rowVersion),
+      ~w(id sessionKey turnSeq turnEventSeq kind messageId toolCallId content toolCall accountId accountLabel rowVersion),
     "condition facts" => ~w(id ts kind scope origin rowVersion),
     "critical state" =>
       ~w(sessionKey reason startedAt expiresAt hardDeadline updatedAt rowVersion),
@@ -374,7 +383,7 @@ defmodule Tightbeam.StateResources do
     },
     "turns" => %{
       strings:
-        ~w(sessionKey messageId wakeId origin prompt roleRef roleFallback assignmentId jobRef model thinkingLevel modelContext harness status owner requestRef error triggerSource holdIncidentId holdFailureClass holdRelease),
+        ~w(sessionKey messageId wakeId origin prompt roleRef roleFallback assignmentId jobRef model thinkingLevel modelContext harness status owner requestRef error triggerSource accountId accountLabel holdIncidentId holdFailureClass holdRelease),
       integers:
         ~w(seq replyAttention adapterGen createdAt startedAt endedAt publishedAt batchMemberCount holdSince rowVersion),
       booleans: [],
@@ -392,7 +401,7 @@ defmodule Tightbeam.StateResources do
     },
     "sessions" => %{
       strings:
-        ~w(sessionKey displayName kind ownerUserId origin spawnedBy topologyParent handle archetype identityName identityRevision harness provider model thinkingLevel modelContext host state mechanicalStatus),
+        ~w(sessionKey displayName kind ownerUserId origin spawnedBy topologyParent handle archetype identityName identityRevision harness provider model thinkingLevel modelContext host state mechanicalStatus accountId accountLabel),
       integers: ~w(orderIndex clearedThroughSeq createdAt updatedAt rowVersion),
       booleans: ~w(isBuiltIn adopted),
       nullable:
@@ -438,7 +447,7 @@ defmodule Tightbeam.StateResources do
     },
     "transcript messages" => %{
       strings:
-        ~w(id sessionKey role messageType content sender deviceId clientMessageId replyToMessageId replyToClientMessageId llmVisibleMessageId assignmentId jobRef harness provider model effort),
+        ~w(id sessionKey role messageType content sender deviceId clientMessageId replyToMessageId replyToClientMessageId llmVisibleMessageId assignmentId jobRef harness provider model effort accountId accountLabel),
       integers: ~w(seq at attentionTier turnSeq rowVersion),
       booleans: ~w(turnIncludesHuman isBatchCarrier),
       nullable:
@@ -451,7 +460,7 @@ defmodule Tightbeam.StateResources do
       nullable: ~w(toolName rawInput rawOutput content endedAt)
     },
     "turn events" => %{
-      strings: ~w(id sessionKey kind messageId toolCallId),
+      strings: ~w(id sessionKey kind messageId toolCallId accountId accountLabel),
       integers: ~w(turnSeq turnEventSeq rowVersion),
       booleans: [],
       nullable: ~w(messageId toolCallId content toolCall)
@@ -1396,7 +1405,9 @@ defmodule Tightbeam.StateResources do
          running_model_label,
          running_model_harness,
          topology_parent,
-         fyi
+         fyi,
+         account_id,
+         account_label
        ]) do
     %{
       session_key: session_key,
@@ -1431,6 +1442,7 @@ defmodule Tightbeam.StateResources do
           %{id: running_model_id, label: running_model_label, harness: running_model_harness},
       fyi: record_fyi(fyi)
     }
+    |> put_turn_account(account_id, account_label)
   end
 
   def query_role(db, %{key: id, principal: principal}) do
@@ -2376,43 +2388,40 @@ defmodule Tightbeam.StateResources do
     harness_registry = registered_harness_names()
     set_harness = set_harness_capability(row, harness_registry)
 
-    exact!(
-      "sessions",
-      %{
-        "sessionKey" => session_wire_value!(row, :session_key, "sessionKey"),
-        "displayName" => session_wire_value!(row, :display_name, "displayName"),
-        "kind" => session_wire_value!(row, :kind, "kind"),
-        "orderIndex" => session_wire_value!(row, :order_index, "orderIndex"),
-        "isBuiltIn" => session_wire_value!(row, :is_built_in, "isBuiltIn"),
-        "adopted" => session_wire_value!(row, :adopted, "adopted"),
-        "ownerUserId" => session_wire_value!(row, :owner_user_id, "ownerUserId"),
-        "origin" => session_wire_value!(row, :origin, "origin"),
-        "spawnedBy" => session_wire_value!(row, :spawned_by, "spawnedBy"),
-        "topologyParent" => session_wire_value!(row, :topology_parent, "topologyParent"),
-        "handle" => session_wire_value!(row, :handle, "handle"),
-        "archetype" => session_wire_value!(row, :archetype, "archetype"),
-        "overrides" => session_wire_value!(row, :overrides, "overrides"),
-        "identityName" => session_wire_value!(row, :identity_name, "identityName"),
-        "identityRevision" => session_wire_value!(row, :identity_revision, "identityRevision"),
-        "harness" => session_wire_value!(row, :harness, "harness"),
-        "provider" => session_wire_value!(row, :provider, "provider"),
-        "model" => session_wire_value!(row, :model, "model"),
-        "thinkingLevel" => session_wire_value!(row, :thinking_level, "thinkingLevel"),
-        "modelContext" => session_wire_value!(row, :model_context, "modelContext"),
-        "host" => session_wire_value!(row, :host, "host"),
-        "clearedThroughSeq" =>
-          session_wire_value!(row, :cleared_through_seq, "clearedThroughSeq"),
-        "state" => session_wire_value!(row, :state, "state"),
-        "createdAt" => session_wire_value!(row, :created_at, "createdAt"),
-        "updatedAt" => session_wire_value!(row, :updated_at, "updatedAt"),
-        "mechanicalStatus" => session_wire_value!(row, :mechanical_status, "mechanicalStatus"),
-        "runningModel" => session_wire_value!(row, :running_model, "runningModel"),
-        "capabilities" => %{"setHarness" => set_harness},
-        # Rows read from the sessions table carry their stored FYI lines.
-        "fyi" => value(row, :fyi) || [],
-        "rowVersion" => session_wire_value!(row, :row_version, "rowVersion")
-      }
-    )
+    item = %{
+      "sessionKey" => session_wire_value!(row, :session_key, "sessionKey"),
+      "displayName" => session_wire_value!(row, :display_name, "displayName"),
+      "kind" => session_wire_value!(row, :kind, "kind"),
+      "orderIndex" => session_wire_value!(row, :order_index, "orderIndex"),
+      "isBuiltIn" => session_wire_value!(row, :is_built_in, "isBuiltIn"),
+      "adopted" => session_wire_value!(row, :adopted, "adopted"),
+      "ownerUserId" => session_wire_value!(row, :owner_user_id, "ownerUserId"),
+      "origin" => session_wire_value!(row, :origin, "origin"),
+      "spawnedBy" => session_wire_value!(row, :spawned_by, "spawnedBy"),
+      "topologyParent" => session_wire_value!(row, :topology_parent, "topologyParent"),
+      "handle" => session_wire_value!(row, :handle, "handle"),
+      "archetype" => session_wire_value!(row, :archetype, "archetype"),
+      "overrides" => session_wire_value!(row, :overrides, "overrides"),
+      "identityName" => session_wire_value!(row, :identity_name, "identityName"),
+      "identityRevision" => session_wire_value!(row, :identity_revision, "identityRevision"),
+      "harness" => session_wire_value!(row, :harness, "harness"),
+      "provider" => session_wire_value!(row, :provider, "provider"),
+      "model" => session_wire_value!(row, :model, "model"),
+      "thinkingLevel" => session_wire_value!(row, :thinking_level, "thinkingLevel"),
+      "modelContext" => session_wire_value!(row, :model_context, "modelContext"),
+      "host" => session_wire_value!(row, :host, "host"),
+      "clearedThroughSeq" => session_wire_value!(row, :cleared_through_seq, "clearedThroughSeq"),
+      "state" => session_wire_value!(row, :state, "state"),
+      "createdAt" => session_wire_value!(row, :created_at, "createdAt"),
+      "updatedAt" => session_wire_value!(row, :updated_at, "updatedAt"),
+      "mechanicalStatus" => session_wire_value!(row, :mechanical_status, "mechanicalStatus"),
+      "capabilities" => %{"setHarness" => set_harness},
+      # Rows read from the sessions table carry their stored FYI lines.
+      "fyi" => value(row, :fyi) || [],
+      "rowVersion" => session_wire_value!(row, :row_version, "rowVersion")
+    }
+
+    exact!("sessions", put_wire_account(item, row))
   end
 
   @doc false
@@ -2533,7 +2542,7 @@ defmodule Tightbeam.StateResources do
         do: item,
         else: Map.put(item, "turnIncludesHuman", required_boolean!(row, :turn_includes_human))
 
-    exact!("transcript messages", item)
+    exact!("transcript messages", put_wire_account(item, row))
   end
 
   defp message_record_event_ids!(row) do
@@ -2587,6 +2596,18 @@ defmodule Tightbeam.StateResources do
       "toolCall" => value(row, :tool_call),
       "rowVersion" => required_integer!(row, :row_version)
     }
+
+    item =
+      case value(row, :account_id) do
+        nil ->
+          item
+
+        id ->
+          Map.merge(item, %{
+            "accountId" => required_wire_string!(id, "accountId"),
+            "accountLabel" => required_wire_string!(value(row, :account_label), "accountLabel")
+          })
+      end
 
     exact!("turn events", item)
   end
@@ -2890,13 +2911,26 @@ defmodule Tightbeam.StateResources do
         do: fields,
         else: List.delete(fields, "batchMemberCount")
 
+    fields =
+      if Map.has_key?(item, "accountId"),
+        do: fields,
+        else: fields -- ~w(accountId accountLabel)
+
     # Present only on a queued turn read behind a standing park fence.
     if Map.has_key?(item, "holdSince"),
       do: fields,
       else: fields -- ~w(holdSince holdIncidentId holdFailureClass holdRelease)
   end
 
+  defp conditional_fields!("turn events", fields, item) do
+    if Map.has_key?(item, "accountId"), do: fields, else: fields -- ~w(accountId accountLabel)
+  end
+
+  defp conditional_fields!("sessions", fields, item), do: account_fields(fields, item)
+
   defp conditional_fields!("transcript messages", fields, item) do
+    fields = account_fields(fields, item)
+
     fields =
       if Map.has_key?(item, "turnIncludesHuman"),
         do: fields,
@@ -2934,6 +2968,23 @@ defmodule Tightbeam.StateResources do
     do: fields ++ ["activeTurnSeqs"]
 
   defp conditional_fields!(_resource, fields, _item), do: fields
+
+  defp account_fields(fields, item) do
+    if Map.has_key?(item, "accountId"), do: fields, else: fields -- ~w(accountId accountLabel)
+  end
+
+  defp put_wire_account(item, row) do
+    case value(row, :account_id) do
+      nil ->
+        item
+
+      id ->
+        Map.merge(item, %{
+          "accountId" => required_wire_string!(id, "accountId"),
+          "accountLabel" => required_wire_string!(value(row, :account_label), "accountLabel")
+        })
+    end
+  end
 
   defp exact_item_keys!(resource, item, fields) do
     unless Enum.sort(Map.keys(item)) == Enum.sort(fields) do
@@ -3619,6 +3670,8 @@ defmodule Tightbeam.StateResources do
          published_at,
          trigger_source,
          batch_member_count,
+         account_id,
+         account_label,
          hold_since,
          hold_incident_id,
          hold_failure_class
@@ -3651,8 +3704,14 @@ defmodule Tightbeam.StateResources do
       trigger_source: trigger_source,
       batch_member_count: batch_member_count
     }
+    |> put_turn_account(account_id, account_label)
     |> put_turn_hold(hold_since, hold_incident_id, hold_failure_class)
   end
+
+  defp put_turn_account(row, nil, _label), do: row
+
+  defp put_turn_account(row, id, label),
+    do: Map.merge(row, %{account_id: id, account_label: label})
 
   # A queued turn behind a standing park fence says so. The fields exist only
   # while held; the release wording is shared with the repair refusal.
@@ -3694,6 +3753,8 @@ defmodule Tightbeam.StateResources do
          model,
          effort,
          context,
+         account_id,
+         account_label,
          is_batch_carrier,
          turn_includes_human,
          delivery_results,
@@ -3746,6 +3807,7 @@ defmodule Tightbeam.StateResources do
       row_version:
         max(seq, at) + if(is_integer(turn_seq), do: turn_seq, else: 0) + delivery_result_count
     }
+    |> put_turn_account(account_id, account_label)
   end
 
   defp project_attachment_delivery(attachments, encoded_results) do

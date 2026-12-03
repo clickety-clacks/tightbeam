@@ -2264,11 +2264,19 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             identity,
             provider,
             owner_user_id,
+            account,
+            label,
             ..
         } => {
             let mut params = vec![string_field("provider", provider)];
             if let Some(owner) = owner_user_id {
                 params.push(string_field("ownerUserId", owner));
+            }
+            if let Some(account) = account {
+                params.push(string_field("account", account));
+            }
+            if let Some(label) = label {
+                params.push(string_field("label", label));
             }
             Ok(request(identity, "onboard", vec![], params))
         }
@@ -4426,6 +4434,8 @@ where
             provider_name: local_provider_name,
             hostname,
             remote,
+            account,
+            label,
         } => {
             if provider == "github" {
                 return crate::github_auth::onboard(
@@ -4435,6 +4445,7 @@ where
             }
             let endpoint = discover_endpoint()?;
             require_session_endpoint(&identity, &endpoint)?;
+            let selected_account = std::cell::RefCell::new(account.clone());
             crate::ceremonies::onboard(
                 &identity,
                 &provider,
@@ -4445,15 +4456,46 @@ where
                 &endpoint,
                 |endpoint, request, deadline| {
                     let mut request = request.clone();
+                    if owner_user_id.is_none() && account.is_none() {
+                        return send_request(endpoint, &request, deadline);
+                    }
+
+                    let mut body: serde_json::Value = serde_json::from_str(&request.body_json)
+                        .expect("onboarding requests contain JSON");
+                    if body["verb"] != "onboard" {
+                        return send_request(endpoint, &request, deadline);
+                    }
+                    let begin = body["params"]["phase"] == "begin";
                     if let Some(owner) = &owner_user_id {
-                        let mut body: serde_json::Value = serde_json::from_str(&request.body_json)
-                            .expect("onboarding requests contain JSON");
-                        if body["verb"] == "onboard" {
-                            body["params"]["ownerUserId"] = owner.clone().into();
-                            request.body_json = body.to_string();
+                        body["params"]["ownerUserId"] = owner.clone().into();
+                    }
+                    if let Some(id) = selected_account.borrow().as_ref() {
+                        body["params"]["account"] = id.clone().into();
+                    }
+                    if begin {
+                        if let Some(label) = &label {
+                            body["params"]["label"] = label.clone().into();
                         }
                     }
-                    send_request(endpoint, &request, deadline)
+                    request.body_json = body.to_string();
+                    let result = send_request(endpoint, &request, deadline)?;
+                    if begin && account.is_some() {
+                        let id = result
+                            .as_ref()
+                            .and_then(|value| value["accountId"].as_str())
+                            .filter(|id| id.starts_with("acct_"))
+                            .ok_or("gateway did not bind the sign-in lease to an account")?;
+                        if account
+                            .as_deref()
+                            .is_some_and(|selector| selector != "new" && selector != id)
+                        {
+                            return Err(
+                                "gateway returned a different account for sign-in".to_owned()
+                            );
+                        }
+                        selected_account.replace(Some(id.to_owned()));
+                    }
+                    Ok(result)
                 },
                 load_harnesses,
             )
@@ -8189,6 +8231,8 @@ mod tests {
                 provider_name: None,
                 hostname: None,
                 remote: None,
+                account: None,
+                label: None,
             },
             || {
                 discoveries.set(discoveries.get() + 1);
@@ -8306,6 +8350,8 @@ mod tests {
                 provider_name: None,
                 hostname: None,
                 remote: None,
+                account: None,
+                label: None,
             },
             || {
                 Ok(Endpoint {

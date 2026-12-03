@@ -3255,6 +3255,7 @@ defmodule Tightbeam.Schema do
       :ok = Tightbeam.ProviderAccounts.ensure_schema(db)
       :ok = Tightbeam.AccountWriter.ensure_schema(db)
       :ok = Tightbeam.ProviderAccounts.ensure_home_schema(db)
+      :ok = Tightbeam.ProviderAccounts.ensure_pointer_schema(db)
     end
 
     case DB.finish_schema(db) do
