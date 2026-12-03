@@ -1329,6 +1329,36 @@ defmodule Tightbeam.PlacementTest do
     refute_receive {:credential_kind_read, _}
   end
 
+  test "adapter launch and credential writer use the same logical slot home", %{
+    base_dir: base_dir,
+    db: db
+  } do
+    host = Placement.local_host_name()
+    config = %{
+      base_dir: base_dir,
+      db: db,
+      cwd: "/work",
+      cli_bin: "/local/bin",
+      provider_accounts_enabled: true,
+      sh: &inventory_shell/1,
+      sh_out: &inventory_shell/1
+    }
+
+    for slot <- ["shared", "acct_fixture"] do
+      opts = Placement.adapter_opts!(config, {:codex, slot, host})
+
+      assert {:ok, %{slot_home: slot_home}} =
+               Credentials.account_target(config, %{
+                 "host" => host,
+                 "harness" => "codex",
+                 "slot" => slot
+               })
+
+      assert opts[:account_writer_home] == slot_home
+      assert opts[:account_writer_lock] == Homes.account_writer_lock(slot_home)
+    end
+  end
+
   test "adapter_opts preserves the pre-placement local shape", %{base_dir: base_dir, db: db} do
     parent = self()
 

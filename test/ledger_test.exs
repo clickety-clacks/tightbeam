@@ -296,6 +296,13 @@ defmodule Tightbeam.LedgerTest do
 
     assert :ok = Ledger.finish(db, seq, "delivered", nil, owner_lease: turn.owner_lease)
 
+    assert {:ok, :ok} = ProviderAccounts.set_enabled(db, second_id, false)
+    queued = enqueue!(db, "k1", "hold this")
+    assert :held = Ledger.claim_next(db, "k1", "lane", true)
+
+    assert {:ok, [[^first_id]]} =
+             DB.query(db, "SELECT accountId FROM turns WHERE seq = ?1", [seq])
+
     assert {:ok, {:ok, 3}} =
              DB.transaction(db, fn txn ->
                ProviderAccounts.choose_serving_in_txn(
@@ -308,7 +315,6 @@ defmodule Tightbeam.LedgerTest do
                )
              end)
 
-    queued = enqueue!(db, "k1", "hold this")
     assert :held = Ledger.claim_next(db, "k1", "lane", true)
 
     assert {:ok, [["queued", nil]]} =

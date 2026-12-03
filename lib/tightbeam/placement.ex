@@ -1564,7 +1564,7 @@ defmodule Tightbeam.Placement do
     base =
       if Map.get(config, :provider_accounts_enabled, false) and
            function_exported?(module, :conversation_directory, 0) do
-        slot_home = Homes.home_path(host_config.base_dir, host, harness)
+        slot_home = Homes.home_path(host_config.base_dir, host, harness, slot)
 
         base
         |> Keyword.put(:account_writer_lock, Homes.account_writer_lock(slot_home))

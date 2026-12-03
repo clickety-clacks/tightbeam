@@ -1161,7 +1161,7 @@ defmodule Tightbeam.Ledger do
     case Txn.q(
            txn,
            """
-           SELECT serving.accountId, account.slot, account.loginState
+           SELECT serving.accountId, account.slot, account.loginState, account.enabled
            FROM sessions INNER JOIN account_serving AS serving
              ON sessions.harness = serving.harness AND sessions.host = serving.host
            LEFT JOIN provider_accounts AS account ON account.id = serving.accountId
@@ -1169,7 +1169,7 @@ defmodule Tightbeam.Ledger do
            """,
            [session_key]
          ) do
-      [[id, slot, "signed_in"]] when is_binary(id) and is_binary(slot) -> {id, slot}
+      [[id, slot, "signed_in", 1]] when is_binary(id) and is_binary(slot) -> {id, slot}
       [] -> :legacy
       _ -> :held
     end
