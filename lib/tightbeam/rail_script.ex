@@ -101,6 +101,9 @@ defmodule Tightbeam.RailScript do
   defp failure_class(:error, %File.Error{reason: reason}) when is_atom(reason),
     do: "File.Error/#{reason}"
 
+  defp failure_class(:error, %Placement.Refusal{code: "unknown_host"}),
+    do: "Placement.Refusal/unknown_host"
+
   defp failure_class(:error, %{__exception__: true, __struct__: module}) when is_atom(module),
     do: inspect(module)
 
@@ -284,7 +287,7 @@ defmodule Tightbeam.RailScript do
           bytes
 
         {:error, reason} ->
-          Logger.warning("Rail wrapper diagnostic read failed (#{reason})")
+          Logger.warning("Rail wrapper stderr read failed (#{reason})")
           ""
       end
 
@@ -385,7 +388,10 @@ defmodule Tightbeam.RailScript do
       EventLog.lifecycle(db, "rail_script", rule.name, JSON.encode!(detail))
     rescue
       error ->
-        Logger.warning("Rail outcome recording failed (#{failure_class(:error, error)})")
+        Logger.warning(
+          "Rail outcome recording failed (#{ErrorDiagnostic.log_summary(:error, error)})"
+        )
+
         :ok
     catch
       kind, reason ->

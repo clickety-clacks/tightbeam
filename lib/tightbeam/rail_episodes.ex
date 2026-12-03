@@ -159,7 +159,7 @@ defmodule Tightbeam.RailEpisodes do
   rescue
     error ->
       Logger.warning(
-        "Rail episode unavailability recording failed (#{inspect(error.__struct__)})"
+        "Rail episode unavailability recording failed (#{ErrorDiagnostic.log_summary(:error, error)})"
       )
 
       :ok
@@ -178,6 +178,10 @@ defmodule Tightbeam.RailEpisodes do
 
   defp exit_class({reason, {GenServer, :call, _}}), do: exit_class(reason)
   defp exit_class(reason) when reason in [:noproc, :timeout, :normal], do: "exit/#{reason}"
+
+  defp exit_class({exception, stacktrace}) when is_exception(exception) and is_list(stacktrace),
+    do: ErrorDiagnostic.log_summary(:exit, exception)
+
   defp exit_class(reason), do: ErrorDiagnostic.log_summary(:exit, reason)
 
   defp summon_seq(state, id) do

@@ -199,7 +199,7 @@ defmodule Tightbeam.RailScriptTest do
           assert error.reason == :eloop
         end)
 
-      assert log =~ "Rail wrapper diagnostic read failed (eloop)"
+      assert log =~ "Rail wrapper stderr read failed (eloop)"
       assert log =~ "Rail scratch cleanup failed (File.Error/eloop); replaced #{unquote(prior)}"
       refute log =~ ctx.base_dir
       refute log =~ "private-child-output"
@@ -210,10 +210,12 @@ defmodule Tightbeam.RailScriptTest do
        ctx do
     assert :ok =
              DB.execute(ctx.db, """
+             CREATE TABLE private_rail_audit (marker INTEGER UNIQUE);
+             INSERT INTO private_rail_audit VALUES (1);
              CREATE TRIGGER refuse_rail_event
              BEFORE INSERT ON lifecycle_events
              WHEN NEW.kind IN ('rail_script', 'rail_episode_writer_unavailable')
-             BEGIN SELECT RAISE(FAIL, 'private-event-reason'); END
+             BEGIN INSERT INTO private_rail_audit VALUES (1); END
              """)
 
     log =
@@ -224,11 +226,40 @@ defmodule Tightbeam.RailScriptTest do
         assert is_nil(RailEpisodes.evaluating(ctx.db, "private-statute", :missing_rail_writer))
       end)
 
-    assert log =~ "Rail outcome recording failed (MatchError)"
+    cause = "error MatchError, caused by error Tightbeam.DB.Error: unique constraint failed"
+    assert log =~ "Rail outcome recording failed (#{cause})"
     assert log =~ "Rail episode writer call failed (exit/noproc)"
-    assert log =~ "Rail episode unavailability recording failed (MatchError)"
+    assert log =~ "Rail episode unavailability recording failed (#{cause})"
     refute log =~ "private-statute"
-    refute log =~ "private-event-reason"
+    refute log =~ "private_rail_audit"
+  end
+
+  test "a crashing episode writer retains its safe exception cause and still degrades", ctx do
+    writer =
+      spawn(fn ->
+        receive do
+          {:"$gen_call", _from, {:evaluating, _db, _statute}} ->
+            try do
+              raise DB.Error, message: "UNIQUE constraint failed: private_writer_table"
+            rescue
+              error -> exit({error, __STACKTRACE__})
+            end
+        end
+      end)
+
+    on_exit(fn -> Process.exit(writer, :kill) end)
+
+    log =
+      capture_log(fn ->
+        assert is_nil(RailEpisodes.evaluating(ctx.db, "private-writer-statute", writer))
+      end)
+
+    assert log =~
+             "Rail episode writer call failed (exit Tightbeam.DB.Error: unique constraint failed)"
+
+    refute log =~ "private_writer_table"
+    refute log =~ "private-writer-statute"
+    refute log =~ "rail_script_test.exs"
   end
 
   test "rail audits retain known shutdown reasons without exposing their data", ctx do
@@ -546,6 +577,26 @@ defmodule Tightbeam.RailScriptTest do
     test "a rail script cannot write outside its scratch root" do
       flunk("release binary is required when this test is enabled")
     end
+  end
+
+  test "unconfigured holder host fails closed and logs the placement refusal code", ctx do
+    assert {:ok, []} =
+             DB.query(ctx.db, "UPDATE sessions SET host = ?2 WHERE sessionKey = ?1", [
+               ctx.holder.session_key,
+               "private-unconfigured-host"
+             ])
+
+    log =
+      capture_log(fn ->
+        assert {:error, "script_error", "unreported"} =
+                 RailScript.run(ctx.db, ctx.base_dir, rule("rail-pass"), call(), %{
+                   holder_key: ctx.holder.session_key
+                 })
+      end)
+
+    assert log =~ "Rail script execution failed (Placement.Refusal/unknown_host)"
+    refute log =~ "private-unconfigured-host"
+    refute log =~ ctx.holder.session_key
   end
 
   test "remote holder fails closed before ensuring its workdir", ctx do

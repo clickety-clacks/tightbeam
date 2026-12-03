@@ -527,7 +527,9 @@ defmodule Tightbeam.RailRemedyTest do
       |> String.split("\n")
       |> Enum.find(&String.contains?(&1, "Rail remedy outcome recording failed"))
 
-    assert warning =~ "Rail remedy outcome recording failed (MatchError)"
+    assert warning =~
+             "Rail remedy outcome recording failed (error MatchError, caused by error Tightbeam.DB.Error: exception raised)"
+
     refute warning =~ "private-remedy-event-reason"
     refute warning =~ assignment.id
   end
