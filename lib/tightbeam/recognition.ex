@@ -38,7 +38,8 @@ defmodule Tightbeam.Recognition do
     FOREIGN KEY (recognitionId) REFERENCES pending_recognition(id) ON DELETE CASCADE
   )
   """
-  @data_ddl """
+  # Frozen target of the pending-recognition data-format migration.
+  @format_2_ddl """
   CREATE TABLE pending_recognition (
     id TEXT PRIMARY KEY,
     version INTEGER NOT NULL CHECK(version IN (1,2)),
@@ -64,14 +65,12 @@ defmodule Tightbeam.Recognition do
     FOREIGN KEY (recognitionId) REFERENCES pending_recognition(id) ON DELETE CASCADE
   )
   """
-  @failure_migration "pending-recognition-failures/v1"
   # A row whose kind this build does not know waits this long between checks.
   @unknown_kind_recheck_ms 60 * 60_000
   @max_attempts 5
-  @data_format_migration "pending-recognition-data-format/v1"
 
   def ensure_sqlite_schema(conn) do
-    :ok = Exqlite.Sqlite3.execute(conn, @data_ddl)
+    :ok = Exqlite.Sqlite3.execute(conn, @format_2_ddl)
     :ok = Exqlite.Sqlite3.execute(conn, @wait_ddl)
     :ok = Exqlite.Sqlite3.execute(conn, @wait_index)
     Exqlite.Sqlite3.execute(conn, @failure_ddl)
@@ -138,66 +137,14 @@ defmodule Tightbeam.Recognition do
            :ok
          end) do
       {:ok, :ok} ->
-        upgrade_data_format(db, in_memory?)
-        add_failure_table(db, in_memory?)
+        Enum.each(Tightbeam.Schema.recognition_data_format_upgrades(), fn step ->
+          {module, function} = step.transformation
+          :ok = apply(module, function, [db, in_memory?, step])
+        end)
 
       {:error, error} ->
         raise error
     end
-  end
-
-  # The failure record is a new companion table. Nothing else changes, so the
-  # step only creates it. A table already present without the marker is an
-  # unknown shape and is refused. The table and its marker commit together.
-  defp add_failure_table(db, in_memory?) do
-    case DB.migration_transaction(db, :pending_recognition_failures, [], [], fn txn ->
-           marked? =
-             Txn.q(
-               txn,
-               "SELECT 1 FROM supervision_liveness_migrations WHERE migrationId=?1",
-               [@failure_migration]
-             ) == [[1]]
-
-           present =
-             Txn.q(
-               txn,
-               "SELECT sql FROM sqlite_master WHERE name='pending_recognition_failures'"
-             )
-
-           current = String.trim_trailing(@failure_ddl)
-
-           case {marked?, present} do
-             {true, [[^current]]} ->
-               :ok
-
-             # A private in-memory database created the table with its
-             # connection, so only the marker is owed.
-             {false, [[^current]]} when in_memory? ->
-               mark_failure_table(txn)
-
-             {false, []} ->
-               Txn.exec(txn, @failure_ddl)
-               mark_failure_table(txn)
-
-             {marked?, rows} ->
-               raise Tightbeam.Schema.ShapeError,
-                 message:
-                   "incompatible pending_recognition_failures: marked=#{marked?} definition=#{inspect(rows)}"
-           end
-         end) do
-      {:ok, :ok} -> :ok
-      {:error, error} -> raise error
-    end
-  end
-
-  defp mark_failure_table(txn) do
-    Txn.q(
-      txn,
-      "INSERT INTO supervision_liveness_migrations(migrationId,appliedAt,affectedRows,cause,principal) VALUES(?1,?2,0,'release_upgrade','process:tightbeam')",
-      [@failure_migration, now()]
-    )
-
-    :ok
   end
 
   # Row format 2 needs the version check relaxed. Relaxing a CHECK leaves every
@@ -208,8 +155,9 @@ defmodule Tightbeam.Recognition do
   # be unmarked with the current definition, or have neither table after a
   # fixture replaced its bootstrap tables; then both are created. The rewrite and its
   # marker commit together or not at all.
-  defp upgrade_data_format(db, in_memory?) do
-    current = String.trim_trailing(@data_ddl)
+  @doc false
+  def apply_data_format_upgrade(db, in_memory?, %{predecessor: predecessor, target: marker}) do
+    current = String.trim_trailing(@format_2_ddl)
 
     case DB.migration_transaction(
            db,
@@ -220,7 +168,7 @@ defmodule Tightbeam.Recognition do
              case Txn.q(
                     txn,
                     "SELECT 1 FROM supervision_liveness_migrations WHERE migrationId=?1",
-                    [@data_format_migration]
+                    [marker]
                   ) do
                [[1]] ->
                  :ok
@@ -231,11 +179,11 @@ defmodule Tightbeam.Recognition do
                      :ok
 
                    :uninstalled ->
-                     Txn.exec(txn, @data_ddl)
+                     Txn.exec(txn, @format_2_ddl)
                      Txn.exec(txn, @wait_ddl)
                      Txn.exec(txn, @wait_index)
 
-                   :format_1 ->
+                   ^predecessor ->
                      [[version]] = Txn.q(txn, "PRAGMA schema_version")
                      :ok = Txn.exec(txn, "PRAGMA writable_schema = ON")
 
@@ -253,7 +201,7 @@ defmodule Tightbeam.Recognition do
                  Txn.q(
                    txn,
                    "INSERT INTO supervision_liveness_migrations(migrationId,appliedAt,affectedRows,cause,principal) VALUES(?1,?2,0,'release_upgrade','process:tightbeam')",
-                   [@data_format_migration, now()]
+                   [marker, now()]
                  )
 
                  :ok
@@ -265,10 +213,65 @@ defmodule Tightbeam.Recognition do
     end
   end
 
+  # The failure record is a new companion table. Nothing else changes, so the
+  # step only creates it. A table already present without the marker is an
+  # unknown shape and is refused. The table and its marker commit together.
+  @doc false
+  def apply_failure_record_upgrade(db, in_memory?, %{target: marker}) do
+    case DB.migration_transaction(db, :pending_recognition_failures, [], [], fn txn ->
+           marked? =
+             Txn.q(
+               txn,
+               "SELECT 1 FROM supervision_liveness_migrations WHERE migrationId=?1",
+               [marker]
+             ) == [[1]]
+
+           present =
+             Txn.q(
+               txn,
+               "SELECT sql FROM sqlite_master WHERE name='pending_recognition_failures'"
+             )
+
+           current = String.trim_trailing(@failure_ddl)
+
+           case {marked?, present} do
+             {true, [[^current]]} ->
+               :ok
+
+             # A private in-memory database created the table with its
+             # connection, so only the marker is owed.
+             {false, [[^current]]} when in_memory? ->
+               mark_upgrade(txn, marker)
+
+             {false, []} ->
+               Txn.exec(txn, @failure_ddl)
+               mark_upgrade(txn, marker)
+
+             {marked?, rows} ->
+               raise Tightbeam.Schema.ShapeError,
+                 message:
+                   "incompatible pending_recognition_failures: marked=#{marked?} definition=#{inspect(rows)}"
+           end
+         end) do
+      {:ok, :ok} -> :ok
+      {:error, error} -> raise error
+    end
+  end
+
+  defp mark_upgrade(txn, marker) do
+    Txn.q(
+      txn,
+      "INSERT INTO supervision_liveness_migrations(migrationId,appliedAt,affectedRows,cause,principal) VALUES(?1,?2,0,'release_upgrade','process:tightbeam')",
+      [marker, now()]
+    )
+
+    :ok
+  end
+
   @doc false
   def data_format_predecessor!(txn, in_memory?) do
     format_1 = String.trim_trailing(@ddl)
-    current = String.trim_trailing(@data_ddl)
+    current = String.trim_trailing(@format_2_ddl)
 
     case Txn.q(
            txn,

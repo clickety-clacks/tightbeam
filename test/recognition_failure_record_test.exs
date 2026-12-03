@@ -225,6 +225,18 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
       assert failure_definition(third) == definition
     end
 
+    test "the record is a registered recognition step after the data format" do
+      assert [
+               %{id: :pending_recognition_data_format},
+               %{
+                 id: :pending_recognition_failures,
+                 domain: :pending_recognition,
+                 predecessor: "pending-recognition-data-format/v1",
+                 target: @marker
+               }
+             ] = Tightbeam.Schema.recognition_data_format_upgrades()
+    end
+
     @tag :tmp_dir
     test "the shipped 0.1.17 release database gains the record on upgrade", %{tmp_dir: tmp} do
       db = restore_release(tmp, "0.1.17+5741.sql")
