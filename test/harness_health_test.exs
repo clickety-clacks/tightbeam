@@ -47,6 +47,9 @@ defmodule Tightbeam.HarnessHealthTest do
     end
   end
 
+  @judgment_words ~w(must required requires should please invalid error forbidden refus denied violat cannot) ++
+                    ["not allowed", "blocked by"]
+
   setup do
     db = :"harness_health_#{System.unique_integer([:positive])}"
     start_supervised!({DB, path: ":memory:", name: db})
@@ -1387,13 +1390,25 @@ defmodule Tightbeam.HarnessHealthTest do
                  })
              })
 
+    # The cited attest must carry the cited review artifact (H1); citing the
+    # unrelated spec as the review artifact still refuses.
     assert %{code: "invalid_promotion_close", message: "invalid_promotion_close"} =
              handlers["harness-health-close-promotion"].(%{
                principal: {:user, "flynn"},
                params:
                  Map.merge(close_params, %{
-                   spec_artifact_id: unrelated_spec_id,
-                   idempotency_key: "public-promotion-unrelated-spec"
+                   review_artifact_id: unrelated_spec_id,
+                   idempotency_key: "public-promotion-unrelated-review-artifact"
+                 })
+             })
+
+    assert %{code: "invalid_promotion_close", message: "invalid_promotion_close"} =
+             handlers["harness-health-close-promotion"].(%{
+               principal: {:user, "flynn"},
+               params:
+                 Map.merge(close_params, %{
+                   spec_artifact_id: "art_public_promotion_missing_spec",
+                   idempotency_key: "public-promotion-missing-spec"
                  })
              })
 
@@ -1403,48 +1418,21 @@ defmodule Tightbeam.HarnessHealthTest do
                params: close_params
              })
 
-    assert {:ok, []} =
-             DB.query(ctx.db, "UPDATE assignments SET holderKey=?1 WHERE id=?2", [
-               member.session,
-               review_id
-             ])
-
-    assert {:ok, []} =
-             DB.query(ctx.db, "UPDATE attests SET bySession=?1 WHERE id=?2", [
-               member.session,
-               attest_id
-             ])
-
-    assert %{code: "invalid_promotion_close", message: "invalid_promotion_close"} =
-             handlers["harness-health-close-promotion"].(%{
-               principal: {:user, "flynn"},
-               params: %{close_params | idempotency_key: "public-promotion-same-holder"}
-             })
-
-    assert {:ok, []} =
-             DB.query(ctx.db, "UPDATE assignments SET holderKey=?1 WHERE id=?2", [
-               ctx.outside_session,
-               review_id
-             ])
-
-    assert {:ok, []} =
-             DB.query(ctx.db, "UPDATE attests SET bySession=?1 WHERE id=?2", [
-               ctx.outside_session,
-               attest_id
-             ])
-
     assert %{
              ok: true,
-             promotion: %{
-               state: "closed",
-               namedClass: "provider-network-drift",
-               reviewAttestId: ^attest_id
-             }
+             promotion:
+               %{
+                 state: "closed",
+                 namedClass: "provider-network-drift",
+                 reviewAttestId: ^attest_id
+               } = closed
            } =
              handlers["harness-health-close-promotion"].(%{
                principal: {:user, "flynn"},
                params: close_params
              })
+
+    refute Map.has_key?(closed, :fyi)
 
     assert %{ok: true, promotion: duplicate} =
              handlers["harness-health-close-promotion"].(%{
@@ -1470,11 +1458,257 @@ defmodule Tightbeam.HarnessHealthTest do
                [String.duplicate("e", 64), report_id]
              )
 
-    assert %{code: "invalid_promotion_close", message: "invalid_promotion_close"} =
+    # The close is already recorded. Repeating it after the report's recorded
+    # hash changed returns the closed promotion and states the new mismatch.
+    assert %{ok: true, promotion: %{state: "closed", fyi: [line]}} =
              handlers["harness-health-close-promotion"].(%{
                principal: {:user, "flynn"},
                params: %{close_params | idempotency_key: "public-promotion-mutated-report"}
              })
+
+    assert line ==
+             "FYI: review attest #{attest_id} cites sha256 #{report_sha}; review artifact " <>
+               "#{report_id} is sha256 #{String.duplicate("e", 64)}; decide for yourself whether that is acceptable"
+
+    assert {:ok, [["closed", "tightbeam-specs/public-promotion.md", ^spec_sha]]} =
+             DB.query(
+               ctx.db,
+               "SELECT state,specRef,specSha256 FROM harness_health_class_promotions WHERE id=?1",
+               [promotion_id]
+             )
+  end
+
+  test "recurring review outcomes and promotion-close mismatches are recorded with FYIs", ctx do
+    [member | _] = ctx.sessions
+    handlers = Gateway.handlers(%{db: ctx.db})
+    {first, second, promotion_id} = recurring_other_incidents(ctx, "recurring FYI evidence")
+
+    # HH6: a recurring description with an open case may close its review with
+    # another outcome. The case stays linked and open for its own close.
+    line =
+      "FYI: incidents with this description have recurred 2 times and promotion case " <>
+        "#{promotion_id} is open; this review records confirmed_other; " <>
+        "decide for yourself whether that is acceptable"
+
+    review = %{
+      principal: {:session, member.session},
+      params: %{
+        incident_id: second.id,
+        outcome: "confirmed_other",
+        cause: "the recurrence is a known operating condition",
+        idempotency_key: "recurring-fyi-review"
+      }
+    }
+
+    assert %{ok: true, review: %{state: "closed", outcome: "confirmed_other", fyi: [^line]}} =
+             handlers["harness-health-review-other"].(review)
+
+    assert {:ok, [["closed", "confirmed_other", ^promotion_id]]} =
+             DB.query(
+               ctx.db,
+               "SELECT state,outcome,promotionCaseId FROM harness_health_other_reviews WHERE incidentId=?1",
+               [second.id]
+             )
+
+    assert {:ok, [["open"]]} =
+             DB.query(ctx.db, "SELECT state FROM harness_health_class_promotions WHERE id=?1", [
+               promotion_id
+             ])
+
+    assert %{ok: true, review: %{"fyi" => [^line]}} =
+             handlers["harness-health-review-other"].(review)
+
+    # An unknown review outcome still refuses (HH8).
+    assert {:error, %{code: "invalid_review_outcome"}} =
+             HarnessHealth.review_other(ctx.db, %{
+               incident_id: first.id,
+               outcome: "no-such-outcome",
+               cause: "unknown outcome",
+               principal: {:session, member.session},
+               idempotency_key: "recurring-fyi-unknown-outcome"
+             })
+
+    # H2 and H3: the close stores the spec artifact's own path and hash, and
+    # states each difference from the cited records.
+    at = System.system_time(:millisecond)
+    work_item_id = "wi_recurring_fyi"
+    candidate_id = "asg_recurring_fyi_candidate"
+    review_id = "asg_recurring_fyi_review"
+    spec_id = "art_recurring_fyi_spec"
+    report_id = "art_recurring_fyi_report"
+    attest_id = "att_recurring_fyi_clean"
+    bound_sha = String.duplicate("a", 64)
+    spec_sha = String.duplicate("f", 64)
+    report_sha = String.duplicate("b", 64)
+    candidate_commit = String.duplicate("c", 40)
+
+    assert {:ok, []} =
+             DB.query(
+               ctx.db,
+               "INSERT INTO work_items(id,title,specRefName,specRefSha256,ownerUserId,createdByUser,createdAt) VALUES(?1,'recurring fyi','specs/x.md',?2,'flynn','flynn',?3)",
+               [work_item_id, bound_sha, at]
+             )
+
+    assert {:ok, []} =
+             DB.query(
+               ctx.db,
+               "INSERT INTO assignments(id,subject,holderKey,openedByUser,openedAt,state,workItemId) VALUES(?1,'candidate',?2,'flynn',?3,'open',?4)",
+               [candidate_id, member.session, at, work_item_id]
+             )
+
+    # The reviewer holds the review card and is also the candidate holder and
+    # the source session of both incidents.
+    assert {:ok, []} =
+             DB.query(
+               ctx.db,
+               "INSERT INTO assignments(id,subject,holderKey,openedByUser,openedAt,state,workItemId,reviewsAssignmentId) VALUES(?1,'self review',?2,'flynn',?3,'open',?4,?5)",
+               [review_id, member.session, at, work_item_id, candidate_id]
+             )
+
+    for {id, kind, path, sha} <- [
+          {spec_id, "spec", "specs/x.md", spec_sha},
+          {report_id, "report", "reports/x.md", report_sha}
+        ] do
+      assert {:ok, []} =
+               DB.query(
+                 ctx.db,
+                 "INSERT INTO artifacts(artifactId,kind,title,createdBySession,workItemId,originPath,contentSha256,state,createdAt,updatedAt) VALUES(?1,?2,?1,?3,?4,?5,?6,'in-workspace',?7,?7)",
+                 [id, kind, member.session, work_item_id, path, sha, at]
+               )
+    end
+
+    assert {:ok, []} =
+             DB.query(
+               ctx.db,
+               "INSERT INTO attests(id,assignmentId,kind,verdictKind,bySession,commitRefs,artifactId,contentSha256,ts) VALUES(?1,?2,'verdict','reviewed-clean',?3,?4,?5,?6,?7)",
+               [
+                 attest_id,
+                 review_id,
+                 member.session,
+                 JSON.encode!([%{"repo" => "node-b", "commit" => candidate_commit}]),
+                 report_id,
+                 report_sha,
+                 at
+               ]
+             )
+
+    close = %{
+      principal: {:session, member.session},
+      params: %{
+        promotion_id: promotion_id,
+        named_class: "provider-network-drift",
+        spec_artifact_id: spec_id,
+        review_artifact_id: report_id,
+        review_attest_id: attest_id,
+        review_assignment_id: review_id,
+        candidate_commit: candidate_commit,
+        idempotency_key: "recurring-fyi-close"
+      }
+    }
+
+    # H1 still refuses: a cited attest that is not a reviewed-clean verdict.
+    assert {:ok, []} =
+             DB.query(ctx.db, "UPDATE attests SET verdictKind='changes-requested' WHERE id=?1", [
+               attest_id
+             ])
+
+    assert %{code: "invalid_promotion_close"} =
+             handlers["harness-health-close-promotion"].(
+               put_in(close, [:params, :idempotency_key], "recurring-fyi-not-clean")
+             )
+
+    assert {:ok, []} =
+             DB.query(ctx.db, "UPDATE attests SET verdictKind='reviewed-clean' WHERE id=?1", [
+               attest_id
+             ])
+
+    suffix = "; decide for yourself whether that is acceptable"
+
+    expected = [
+      "FYI: work item #{work_item_id} binds spec specs/x.md sha256 #{bound_sha}; " <>
+        "spec artifact #{spec_id} is specs/x.md sha256 #{spec_sha}" <> suffix,
+      "FYI: reviewer session #{member.session} is also the candidate holder" <> suffix,
+      "FYI: reviewer session #{member.session} is also the source session of incident #{first.id}" <>
+        suffix,
+      "FYI: reviewer session #{member.session} is also the source session of incident #{second.id}" <>
+        suffix,
+      "FYI: reviewer session #{member.session} is also the caller" <> suffix
+    ]
+
+    assert %{ok: true, promotion: %{state: "closed", fyi: ^expected}} =
+             handlers["harness-health-close-promotion"].(close)
+
+    assert {:ok, [["closed", "specs/x.md", ^spec_sha, ^report_id, ^attest_id, 1]]} =
+             DB.query(
+               ctx.db,
+               "SELECT state,specRef,specSha256,reviewArtifactId,reviewAttestId,reviewedClean FROM harness_health_class_promotions WHERE id=?1",
+               [promotion_id]
+             )
+
+    assert %{ok: true, promotion: %{"fyi" => ^expected}} =
+             handlers["harness-health-close-promotion"].(close)
+
+    assert %{ok: true, promotion: %{fyi: ^expected}} =
+             handlers["harness-health-close-promotion"].(
+               put_in(close, [:params, :idempotency_key], "recurring-fyi-close-again")
+             )
+
+    for line <- expected, word <- @judgment_words do
+      refute String.contains?(String.downcase(line), word)
+    end
+  end
+
+  defp recurring_other_incidents(ctx, description) do
+    [member | _] = ctx.sessions
+    at = System.system_time(:millisecond)
+
+    common = %{
+      harness: "claude",
+      host: "testhost",
+      source_session_key: member.session,
+      principal: {:session, member.session},
+      description: description,
+      evidence_mode: "exact_error",
+      observed_state: "provider route failed",
+      exact_observed_error: "recurring reset",
+      exact_probe: "provider health probe",
+      recovery_condition: "a normal provider turn completes",
+      not_known_class_reason: "not one of the named classes",
+      world_status: "UNKNOWN",
+      redaction_confirmed: true
+    }
+
+    assert {:opened, first} =
+             HarnessHealth.observe_other(
+               ctx.db,
+               Map.merge(common, %{
+                 observed_at: at - 100,
+                 accepted_at: at - 100,
+                 valid_until: at - 1,
+                 idempotency_key: description <> " first"
+               })
+             )
+
+    assert {:opened, second} =
+             HarnessHealth.observe_other(
+               ctx.db,
+               Map.merge(common, %{
+                 observed_at: at,
+                 accepted_at: at,
+                 valid_until: at + 500,
+                 idempotency_key: description <> " second"
+               })
+             )
+
+    assert {:ok, [[promotion_id]]} =
+             DB.query(
+               ctx.db,
+               "SELECT promotionCaseId FROM harness_health_other_reviews WHERE incidentId=?1",
+               [second.id]
+             )
+
+    assert is_binary(promotion_id)
+    {first, second, promotion_id}
   end
 
   test "captured terminal errors preserve auth, rate-limit, and unrelated classes" do
@@ -2586,6 +2820,103 @@ defmodule Tightbeam.HarnessHealthTest do
              )
   end
 
+  test "Pi typed turn failures keep incident evidence but are never redelivered", ctx do
+    Application.put_env(:tightbeam, :pi_typed_turn_failures_enabled, true)
+
+    [first, second, healthy] = pi_sessions!(ctx.db)
+
+    sources =
+      for {ref, message_id, kind, attempts, final_error} <- [
+            {first, "pi-exhausted-timeout", "pi_retry_exhausted", 4, "Request timed out."},
+            {first, "pi-exhausted-rate-limit", "pi_retry_exhausted", 4,
+             "429 rate limit exceeded: usage limit reached"},
+            {second, "pi-failed-rate-limit", "pi_turn_failed", 1,
+             "429 rate limit exceeded: usage limit reached"}
+          ] do
+        fail_health_turn!(
+          ctx.db,
+          ref,
+          message_id,
+          "do not replay this prompt",
+          pi_typed_turn_failure(kind, attempts, final_error)
+        )
+      end
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM health_redelivery_attempts " <>
+                 "WHERE sourceTurnSeq IN (?1,?2,?3)",
+               Enum.map(sources, & &1.seq)
+             )
+
+    # Incident and fact observability is unchanged: the classified failures
+    # still open the rate-limit incident with their own observations.
+    assert [incident] = HarnessHealth.active(ctx.db)
+    assert incident.failureClass == "rate-limit-dead"
+
+    assert incident.harness == "pi"
+
+    assert ConditionFacts.harness_failure_standing?(
+             ctx.db,
+             "pi",
+             "testhost",
+             "rate-limit-dead"
+           )
+
+    assert HarnessHealth.get(ctx.db, incident.id).observations
+           |> Enum.map(& &1.correlation_id)
+           |> MapSet.new() ==
+             sources
+             |> Enum.drop(1)
+             |> Enum.map(&"harness-turn:#{&1.seq}:rate-limit-dead")
+             |> MapSet.new()
+
+    _restoration = restore_health_turn!(ctx.db, healthy, "pi-typed-restoration")
+
+    refute ConditionFacts.harness_failure_standing?(
+             ctx.db,
+             "pi",
+             "testhost",
+             "rate-limit-dead"
+           )
+
+    assert {:ok, [[3, 0]]} =
+             DB.query(
+               ctx.db,
+               "SELECT SUM(status='failed'),SUM(status='queued') FROM turns WHERE messageId IN " <>
+                 "('pi-exhausted-timeout','pi-exhausted-rate-limit','pi-failed-rate-limit')"
+             )
+
+    assert {:ok, [[0]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM health_redelivery_attempts")
+  end
+
+  test "only a Pi session's typed failure skips its redelivery source", ctx do
+    Application.put_env(:tightbeam, :pi_typed_turn_failures_enabled, true)
+
+    [claude | _] = ctx.sessions
+    [pi | _] = pi_sessions!(ctx.db)
+    typed = pi_typed_turn_failure("pi_retry_exhausted", 4, "Request timed out.")
+    untyped = update_in(typed, ["data"], &Map.delete(&1, "errorKind"))
+
+    # Controls: the same typed carrier on another harness, and a Pi failure
+    # without the Pi kind, keep the existing unclassified redelivery source.
+    for {session_key, message_id, reason, expected} <- [
+          {pi, "pi-typed-timeout", typed, []},
+          {claude.session, "non-pi-typed-timeout", typed, [["unclassified"]]},
+          {pi, "pi-untyped-timeout", untyped, [["unclassified"]]}
+        ] do
+      source = fail_health_turn!(ctx.db, session_key, message_id, "prompt", reason)
+
+      assert {:ok, ^expected} =
+               DB.query(
+                 ctx.db,
+                 "SELECT failureClass FROM health_redelivery_attempts WHERE sourceTurnSeq=?1",
+                 [source.seq]
+               )
+    end
+  end
+
   test "unclassified and compaction failures redeliver once on same-harness success", ctx do
     [first, second, healthy | _] = ctx.sessions
 
@@ -2747,7 +3078,8 @@ defmodule Tightbeam.HarnessHealthTest do
         "interrupted-dispatched-source",
         "original dispatched prompt",
         :interrupted_outcome_unknown,
-        assignment_id: dispatched.assignment
+        assignment_id: dispatched.assignment,
+        stored_error: "interrupted: adapter exited before reporting its result"
       )
 
     parented_source =
@@ -2757,7 +3089,8 @@ defmodule Tightbeam.HarnessHealthTest do
         "interrupted-parented-source",
         "original parented prompt",
         :interrupted_outcome_unknown,
-        assignment_id: parented.assignment
+        assignment_id: parented.assignment,
+        stored_error: "interrupted: adapter exited before reporting its result"
       )
 
     main_session = ctx.main_session
@@ -2781,7 +3114,11 @@ defmodule Tightbeam.HarnessHealthTest do
 
     assert Enum.all?(wake_rows, fn [session_key, prompt] ->
              session_key == ctx.main_session and
-               String.contains?(prompt, "Should the original message be redelivered?")
+               String.contains?(prompt, "Should the original message be redelivered?") and
+               String.contains?(
+                 prompt,
+                 "Reason: interrupted: adapter exited before reporting its result"
+               )
            end)
 
     assert Enum.any?(wake_rows, fn [_session_key, prompt] ->
@@ -2829,6 +3166,41 @@ defmodule Tightbeam.HarnessHealthTest do
                  "('interrupted-dispatched-source','interrupted-parented-source') " <>
                  "AND status='queued'"
              )
+  end
+
+  for {enabled, trigger_source} <- [{false, "human"}, {true, "process"}] do
+    test "health redelivery provenance with Antigravity interactive #{enabled}", ctx do
+      previous = Application.fetch_env(:tightbeam, :antigravity_interactive)
+      Application.put_env(:tightbeam, :antigravity_interactive, unquote(enabled))
+
+      on_exit(fn ->
+        case previous do
+          {:ok, value} -> Application.put_env(:tightbeam, :antigravity_interactive, value)
+          :error -> Application.delete_env(:tightbeam, :antigravity_interactive)
+        end
+      end)
+
+      [failed, _, healthy | _] = ctx.sessions
+      origin = "user:" <> Org.get(ctx.db, failed.session).owner_user_id
+
+      fail_health_turn!(
+        ctx.db,
+        failed.session,
+        "interactive-provenance-source",
+        "synthetic health redelivery",
+        %{"status" => 401, "error" => "unauthorized"},
+        origin: origin
+      )
+
+      restore_health_turn!(ctx.db, healthy.session, "interactive-provenance-restoration")
+
+      assert {:ok, [[^origin, unquote(trigger_source)]]} =
+               DB.query(
+                 ctx.db,
+                 "SELECT origin,triggerSource FROM turns WHERE sessionKey=?1 AND status='queued'",
+                 [failed.session]
+               )
+    end
   end
 
   test "single-session typed failure redelivers on next successful same-harness turn", ctx do
@@ -3921,6 +4293,390 @@ defmodule Tightbeam.HarnessHealthTest do
     assert second_resumed_turn.prompt == second_failure_prompt
   end
 
+  test "a Claude recovery cycle can lift timed admission while the launch is still running",
+       ctx do
+    key = {:claude, "shared", "testhost"}
+    [first, second, third] = ctx.sessions
+
+    assert {:ok, []} =
+             DB.query(ctx.db, """
+             INSERT INTO harness_processes
+               (launchId,adapterKey,harness,preset,host,helperPath,identityPath,
+                launchSequence,state,createdAt)
+             VALUES ('claude-cycle','claude:shared@testhost','claude','shared','testhost',
+               '/fixture/helper','/fixture/identity',1,'running',1)
+             """)
+
+    for %{session: session, assignment: assignment} <- [first, second] do
+      fail_health_turn!(
+        ctx.db,
+        session,
+        "claude-cycle-#{session}",
+        "Claude quota before reset",
+        @captured_claude_rate_limit,
+        assignment_id: assignment
+      )
+    end
+
+    assert {:ok, [[incident_id]]} =
+             DB.query(ctx.db, """
+             SELECT id FROM harness_health_incidents
+             WHERE harness='claude' AND state='open' AND failureClass='rate-limit-dead'
+             """)
+
+    assert Tightbeam.HarnessProcess.parked?(ctx.db, key)
+
+    assert {:ok, [[2]]} =
+             DB.query(
+               ctx.db,
+               "SELECT count(*) FROM wakes WHERE consumer='rate_limit_reset' AND state='pending'"
+             )
+
+    assert %{state: "running", park_requested_at: nil} = launch_row!(ctx.db, "claude-cycle")
+
+    assert {:ok, due_wakes} =
+             DB.query(ctx.db, """
+             UPDATE wakes SET dueAt=0 WHERE consumer='rate_limit_reset' RETURNING wakeId
+             """)
+
+    for [wake_id] <- due_wakes do
+      assert {:ok, :ok} = Tightbeam.RateLimitReset.release(ctx.db, %{wake_id: wake_id})
+    end
+
+    refute Tightbeam.HarnessProcess.parked?(ctx.db, key)
+    assert HarnessHealth.get(ctx.db, incident_id).state == "open"
+
+    assert {:ok, [[2, 0, 0, 0]]} =
+             DB.query(ctx.db, """
+             SELECT count(*),count(redeliveryTurnSeq),count(cycleReleaseCorrelation),
+                    count(cycleReleaseTurnSeq) FROM health_redelivery_attempts
+             """)
+
+    fail_health_turn!(
+      ctx.db,
+      third.session,
+      "claude-cycle-rearm",
+      "Claude quota after timed admission",
+      @captured_claude_rate_limit,
+      assignment_id: third.assignment
+    )
+
+    assert Tightbeam.HarnessProcess.parked?(ctx.db, key)
+    _release = release_by_recovery_cycle!(ctx.db, incident_id)
+    assert HarnessHealth.get(ctx.db, incident_id).state == "resolved"
+    refute Tightbeam.HarnessProcess.parked?(ctx.db, key)
+    assert %{state: "running", kill_attempted_at: nil} = launch_row!(ctx.db, "claude-cycle")
+  end
+
+  test "a Codex rate-limit park on a live launch lifts when its recovery cycle releases the hold",
+       ctx do
+    key = {:codex, "shared", "testhost"}
+    seed_codex_launch!(ctx.db, "codex-live", 1, "running", os_pid: 4242)
+
+    failure_prompt = "Codex rate limit with a live launch"
+
+    failure_turn =
+      fail_health_turn!(
+        ctx.db,
+        ctx.main_session,
+        "codex-live-launch-recovery",
+        failure_prompt,
+        @captured_codex_rate_limit
+      )
+
+    incident_id = rate_limit_incident_id!(ctx.db, failure_turn)
+    assert Tightbeam.HarnessProcess.parked?(ctx.db, key)
+
+    # The incident holds new turns but never stops the live launch, so it
+    # claims no park on it.
+    assert %{state: "running", park_requested_at: nil, resolved_at: nil} =
+             launch_row!(ctx.db, "codex-live")
+
+    release = release_by_recovery_cycle!(ctx.db, incident_id)
+
+    assert HarnessHealth.get(ctx.db, incident_id).state == "resolved"
+    refute Tightbeam.HarnessProcess.parked?(ctx.db, key)
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM harness_park_fences WHERE adapterKey='codex:shared@testhost'"
+             )
+
+    assert Tightbeam.HarnessHealth.Hold.for_host(ctx.db, "codex", "testhost") == nil
+
+    # The same live launch keeps serving.
+    assert %{state: "running", park_requested_at: nil, resolved_at: nil, os_pid: 4242} =
+             launch_row!(ctx.db, "codex-live")
+
+    start_supervised!({RecoveryLane, {ctx.db, self()}})
+
+    assert :ok =
+             Wakes.redeliver_cycle_release(ctx.db, release.correlation, "codex", "testhost")
+
+    assert {:ok, [[redelivery_seq, "queued"]]} =
+             DB.query(
+               ctx.db,
+               "SELECT a.cycleReleaseTurnSeq,t.status FROM health_redelivery_attempts a " <>
+                 "JOIN turns t ON t.seq=a.cycleReleaseTurnSeq WHERE a.sourceTurnSeq=?1",
+               [failure_turn.seq]
+             )
+
+    assert {:ok, resumed} =
+             Ledger.claim_next(ctx.db, ctx.main_session, "codex-live-launch-recovery")
+
+    assert resumed.seq == redelivery_seq
+    assert resumed.prompt == failure_prompt
+
+    assert {:ok, [[1]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM turns WHERE sessionKey=?1 AND prompt=?2 AND status!='failed'",
+               [ctx.main_session, failure_prompt]
+             )
+
+    # Nothing is left for the background sweep to repair.
+    assert {:ok, []} = Tightbeam.HarnessProcess.reconcile_failed_parks(ctx.db)
+    assert %{state: "running"} = launch_row!(ctx.db, "codex-live")
+  end
+
+  test "normal-turn success keeps the fence of an adapter close begun during a Codex rate-limit incident",
+       ctx do
+    key = {:codex, "shared", "testhost"}
+    seed_codex_launch!(ctx.db, "codex-success-overlap", 1, "running", os_pid: 4245)
+
+    failure_turn =
+      fail_health_turn!(
+        ctx.db,
+        ctx.main_session,
+        "codex-success-overlap",
+        "Codex rate limit, then a close and a success",
+        @captured_codex_rate_limit
+      )
+
+    incident_id = rate_limit_incident_id!(ctx.db, failure_turn)
+
+    assert %{state: "running", park_requested_at: nil} =
+             launch_row!(ctx.db, "codex-success-overlap")
+
+    assert {:ok, %{state: "park_requested", park_requested_at: close_at}} =
+             Tightbeam.HarnessProcess.begin_close(ctx.db, key)
+
+    assert {:resolved, %{id: ^incident_id}} =
+             HarnessHealth.resolve(ctx.db, %{
+               harness: "codex",
+               host: "testhost",
+               failure_class: "rate-limit-dead",
+               session_key: ctx.main_session,
+               assignment_id: nil,
+               observed_at: System.system_time(:millisecond),
+               correlation_id: "normal-turn-codex-success-overlap",
+               cause: "normal turn delivered",
+               principal: "process:tightbeam"
+             })
+
+    assert Tightbeam.HarnessProcess.parked?(ctx.db, key)
+
+    assert %{state: "park_requested", park_requested_at: ^close_at, resolved_at: nil} =
+             launch_row!(ctx.db, "codex-success-overlap")
+
+    assert :ok = Tightbeam.HarnessProcess.complete_park(ctx.db, key)
+    refute Tightbeam.HarnessProcess.parked?(ctx.db, key)
+  end
+
+  test "an independent park reason keeps the Codex fence after its recovery cycle releases the hold",
+       ctx do
+    key = {:codex, "shared", "testhost"}
+
+    # An adapter close asked to park this launch before the incident; that
+    # request is not the incident's and must keep standing.
+    closing_at = System.system_time(:millisecond) - 60_000
+
+    seed_codex_launch!(ctx.db, "codex-closing", 1, "park_requested",
+      os_pid: 4243,
+      park_requested_at: closing_at
+    )
+
+    assert {:ok, []} =
+             DB.query(
+               ctx.db,
+               "INSERT INTO harness_park_fences (adapterKey,requestedAt,generation) VALUES ('codex:shared@testhost',?1,'g-close')",
+               [closing_at]
+             )
+
+    failure_turn =
+      fail_health_turn!(
+        ctx.db,
+        ctx.main_session,
+        "codex-independent-park",
+        "Codex rate limit during a close",
+        @captured_codex_rate_limit
+      )
+
+    incident_id = rate_limit_incident_id!(ctx.db, failure_turn)
+    _release = release_by_recovery_cycle!(ctx.db, incident_id)
+
+    assert HarnessHealth.get(ctx.db, incident_id).state == "resolved"
+    assert Tightbeam.HarnessProcess.parked?(ctx.db, key)
+
+    assert {:ok, [[^closing_at, "g-close"]]} =
+             DB.query(
+               ctx.db,
+               "SELECT requestedAt,generation FROM harness_park_fences WHERE adapterKey='codex:shared@testhost'"
+             )
+
+    assert %{state: "park_requested", park_requested_at: ^closing_at, resolved_at: nil} =
+             launch_row!(ctx.db, "codex-closing")
+
+    assert %{incident_id: nil} =
+             Tightbeam.HarnessHealth.Hold.for_host(ctx.db, "codex", "testhost")
+  end
+
+  test "an adapter close begun during a Codex rate-limit incident keeps its fence through cycle release",
+       ctx do
+    key = {:codex, "shared", "testhost"}
+    seed_codex_launch!(ctx.db, "codex-overlap", 1, "running", os_pid: 4244)
+
+    failure_turn =
+      fail_health_turn!(
+        ctx.db,
+        ctx.main_session,
+        "codex-overlap-close",
+        "Codex rate limit, then a close",
+        @captured_codex_rate_limit
+      )
+
+    incident_id = rate_limit_incident_id!(ctx.db, failure_turn)
+
+    assert {:ok, [[_requested_at, fence_generation]]} =
+             DB.query(
+               ctx.db,
+               "SELECT requestedAt,generation FROM harness_park_fences WHERE adapterKey='codex:shared@testhost'"
+             )
+
+    # The adapter close starts while the incident is open, through the same
+    # seam AdapterCoordinator uses, and has not finished stopping its process.
+    assert {:ok,
+            %{launch_id: "codex-overlap", state: "park_requested", park_requested_at: close_at}} =
+             Tightbeam.HarnessProcess.begin_close(ctx.db, key)
+
+    _release = release_by_recovery_cycle!(ctx.db, incident_id)
+
+    assert HarnessHealth.get(ctx.db, incident_id).state == "resolved"
+    assert Tightbeam.HarnessProcess.parked?(ctx.db, key)
+
+    assert {:ok, [[^fence_generation]]} =
+             DB.query(
+               ctx.db,
+               "SELECT generation FROM harness_park_fences WHERE adapterKey='codex:shared@testhost'"
+             )
+
+    assert %{state: "park_requested", park_requested_at: ^close_at, resolved_at: nil} =
+             launch_row!(ctx.db, "codex-overlap")
+
+    # The background sweep leaves the in-flight close alone too.
+    assert {:ok, []} = Tightbeam.HarnessProcess.reconcile_failed_parks(ctx.db)
+    assert Tightbeam.HarnessProcess.parked?(ctx.db, key)
+    assert %{state: "park_requested"} = launch_row!(ctx.db, "codex-overlap")
+
+    # The close's own completion is what releases the fence.
+    assert :ok = Tightbeam.HarnessProcess.complete_park(ctx.db, key)
+    refute Tightbeam.HarnessProcess.parked?(ctx.db, key)
+  end
+
+  @tag :tmp_dir
+  test "a retry runs the real Codex check against a CLI that waits for end of input and releases the hold",
+       ctx do
+    base_dir = ctx.tmp_dir
+    register_hosts(ctx.db, [{"testhost", %{ssh: nil, base_dir: base_dir}}])
+
+    help =
+      "--ephemeral --ignore-user-config --ignore-rules --skip-git-repo-check -C -m -s -c " <>
+        "--disable --output-schema --json"
+
+    features =
+      ~w(shell_tool unified_exec code_mode_host multi_agent apps plugins hooks browser_use
+         browser_use_external computer_use in_app_browser image_generation view_image sleep_tool
+         goals tool_suggest skill_search memories workspace_dependencies
+         skill_mcp_dependency_install)
+      |> Enum.join(" ")
+
+    fake = Path.join(base_dir, "codex")
+
+    File.write!(fake, """
+    #!/bin/sh
+    # Like codex exec: read standard input to end of file before answering.
+    cat >/dev/null
+    case "$1 $2" in
+      "exec --help") echo "#{help}" ;;
+      "features list") echo "#{features}" ;;
+      *) : ;;
+    esac
+    """)
+
+    File.chmod!(fake, 0o755)
+
+    assert {:ok, _} =
+             Tightbeam.Placement.set_env_overlay(
+               ctx.db,
+               "testhost",
+               "codex",
+               "CODEX_PATH",
+               fake,
+               "test"
+             )
+
+    failure_turn =
+      fail_health_turn!(
+        ctx.db,
+        ctx.main_session,
+        "codex-real-check",
+        "Codex usage limit",
+        @captured_codex_rate_limit
+      )
+
+    assert {:ok, [[incident_id]]} =
+             DB.query(
+               ctx.db,
+               "SELECT incidentId FROM harness_health_observations WHERE correlationId=?1",
+               ["harness-turn:#{failure_turn.seq}:rate-limit-dead"]
+             )
+
+    assert Tightbeam.HarnessProcess.parked?(ctx.db, {:codex, "shared", "testhost"})
+
+    assert {:ok, cycle_id} =
+             Tightbeam.HarnessHealth.RecoverySchedule.retry_now(ctx.db, incident_id)
+
+    assert [%{"cycle_id" => ^cycle_id}] =
+             Tightbeam.HarnessHealth.RecoverySchedule.fire_due(
+               ctx.db,
+               System.system_time(:millisecond)
+             )
+
+    task_sup = start_supervised!(Task.Supervisor)
+    assert :ok = RecoveryCheck.start_cycle(ctx.db, base_dir, task_sup, incident_id, cycle_id)
+
+    # The check records its outcome before its task exits. Await the task, not a
+    # fixed polling deadline: its process starts can be slow under load, and
+    # RecoveryProbe bounds the check by the policy timeout anyway. A check that
+    # already finished is no longer listed.
+    for check <- Task.Supervisor.children(task_sup) do
+      ref = Process.monitor(check)
+      assert_receive {:DOWN, ^ref, :process, ^check, _reason}, 50_000
+    end
+
+    assert HarnessHealth.get(ctx.db, incident_id).state == "resolved"
+
+    assert {:ok, [["succeeded"]]} =
+             DB.query(
+               ctx.db,
+               "SELECT outcome FROM harness_health_recovery_checks WHERE holdId=?1",
+               [incident_id]
+             )
+
+    refute Tightbeam.HarnessProcess.parked?(ctx.db, {:codex, "shared", "testhost"})
+  end
+
   test "operator retry reports provider limit and credential refusal without releasing the fence",
        ctx do
     failure_turn =
@@ -4486,7 +5242,7 @@ defmodule Tightbeam.HarnessHealthTest do
     assert {:ok, [[^wake_count_before]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM wakes")
   end
 
-  test "recovery CLI selection follows pin, validated PATH, then adapter bundle" do
+  test "Codex recovery CLI selection follows pin, validated PATH, then adapter bundle" do
     # Resolve version-manager shims before running with the fixture PATH.
     {node, 0} = System.cmd("node", ["-p", "process.execPath"])
     node = String.trim(node)
@@ -4508,35 +5264,29 @@ defmodule Tightbeam.HarnessHealthTest do
 
     on_exit(fn -> File.rm_rf!(root) end)
 
-    Enum.each(["claude", "codex"], fn harness ->
-      bundles = create_recovery_adapter_bundle!(node, adapter_root, harness)
-      cli = Path.join(path_dir, harness)
-      bad_cli = Path.join(bad_path_dir, harness)
-      File.write!(cli, "#!/bin/sh\necho 'fixture 1.0.0'\n")
-      File.chmod!(cli, 0o755)
-      File.write!(bad_cli, "#!/bin/sh\nexit 1\n")
-      File.chmod!(bad_cli, 0o755)
+    bundle = create_codex_recovery_adapter_bundle!(adapter_root)
+    cli = Path.join(path_dir, "codex")
+    bad_cli = Path.join(bad_path_dir, "codex")
+    File.write!(cli, "#!/bin/sh\necho 'fixture 1.0.0'\n")
+    File.chmod!(cli, 0o755)
+    File.write!(bad_cli, "#!/bin/sh\nexit 1\n")
+    File.chmod!(bad_cli, 0o755)
 
-      pin = Path.join(root, "pinned-#{harness}")
+    pin = Path.join(root, "pinned-codex")
 
-      assert %{"command" => [^pin], "source" => "pin"} =
-               recovery_binary_selection!(node, adapter_root, harness, path_dir, pin)
+    assert %{"command" => [^pin], "source" => "pin"} =
+             codex_recovery_binary_selection!(node, adapter_root, path_dir, pin)
 
-      assert %{"command" => [^cli], "source" => "path"} =
-               recovery_binary_selection!(node, adapter_root, harness, path_dir, "")
+    assert %{"command" => [selected_cli], "source" => "path"} =
+             codex_recovery_binary_selection!(node, adapter_root, path_dir, "")
 
-      selected = recovery_binary_selection!(node, adapter_root, harness, bad_path_dir, "")
+    assert same_file?(cli, selected_cli)
 
-      if harness == "codex" do
-        bundle = bundles
-        assert %{"command" => [selected_node, selected_bundle], "source" => "bundle"} = selected
-        assert same_file?(node, selected_node)
-        assert same_file?(bundle, selected_bundle)
-      else
-        assert %{"command" => [bundle], "source" => "bundle"} = selected
-        assert Enum.any?(bundles, &same_file?(&1, bundle))
-      end
-    end)
+    assert %{"command" => [selected_node, selected_bundle], "source" => "bundle"} =
+             codex_recovery_binary_selection!(node, adapter_root, bad_path_dir, "")
+
+    assert same_file?(node, selected_node)
+    assert same_file?(bundle, selected_bundle)
   end
 
   test "resolution withdraws the hold cycle before its deadline", ctx do
@@ -4625,13 +5375,13 @@ defmodule Tightbeam.HarnessHealthTest do
     end)
   end
 
-  defp recovery_binary_selection!(node, adapter_root, harness, path, pin) do
-    script = RecoveryCheck.binary_selection_program(harness)
+  defp codex_recovery_binary_selection!(node, adapter_root, path, pin) do
+    script = RecoveryCheck.binary_selection_program("codex")
 
     {output, 0} =
       System.cmd(
         node,
-        ["-e", script, adapter_root, harness, pin],
+        ["-e", script, adapter_root, "codex", pin],
         env: [{"PATH", path}],
         stderr_to_stdout: true
       )
@@ -4639,7 +5389,7 @@ defmodule Tightbeam.HarnessHealthTest do
     JSON.decode!(output)
   end
 
-  defp create_recovery_adapter_bundle!(_node, adapter_root, "codex") do
+  defp create_codex_recovery_adapter_bundle!(adapter_root) do
     adapter = Path.join(adapter_root, "node_modules/@agentclientprotocol/codex-acp")
     codex = Path.join(adapter_root, "node_modules/@openai/codex/bin/codex.js")
     File.mkdir_p!(adapter)
@@ -4661,45 +5411,6 @@ defmodule Tightbeam.HarnessHealthTest do
     codex
   end
 
-  defp create_recovery_adapter_bundle!(node, adapter_root, "claude") do
-    adapter = Path.join(adapter_root, "node_modules/@agentclientprotocol/claude-agent-acp")
-    sdk = Path.join(adapter_root, "node_modules/@anthropic-ai/claude-agent-sdk")
-    File.mkdir_p!(adapter)
-    File.mkdir_p!(sdk)
-
-    File.write!(
-      Path.join(adapter, "package.json"),
-      ~s|{"name":"@agentclientprotocol/claude-agent-acp","main":"index.js"}|
-    )
-
-    entry = Path.join(adapter, "index.js")
-    File.write!(entry, "")
-
-    File.write!(
-      Path.join(sdk, "package.json"),
-      ~s|{"name":"@anthropic-ai/claude-agent-sdk","main":"index.js"}|
-    )
-
-    File.write!(Path.join(sdk, "index.js"), "")
-    {runtime, 0} = System.cmd(node, ["-p", "process.platform + ' ' + process.arch"])
-    [platform, arch] = String.split(String.trim(runtime))
-
-    packages =
-      if platform == "linux" do
-        ["claude-agent-sdk-linux-#{arch}", "claude-agent-sdk-linux-#{arch}-musl"]
-      else
-        ["claude-agent-sdk-#{platform}-#{arch}"]
-      end
-
-    Enum.map(packages, fn package ->
-      binary = Path.join([adapter_root, "node_modules/@anthropic-ai", package, "claude"])
-      File.mkdir_p!(Path.dirname(binary))
-      File.write!(binary, "")
-      File.chmod!(binary, 0o755)
-      binary
-    end)
-  end
-
   defp same_file?(left, right) do
     with {:ok, left_stat} <- File.stat(left),
          {:ok, right_stat} <- File.stat(right) do
@@ -4711,6 +5422,77 @@ defmodule Tightbeam.HarnessHealthTest do
     end
   end
 
+  defp seed_codex_launch!(db, launch_id, sequence, state, opts) do
+    assert {:ok, []} =
+             DB.query(
+               db,
+               """
+               INSERT INTO harness_processes
+                 (launchId, adapterKey, harness, preset, host, helperPath, identityPath,
+                  launchSequence, osPid, processGroupId, state, createdAt, parkRequestedAt)
+               VALUES (?1, 'codex:shared@testhost', 'codex', 'shared', 'testhost',
+                       '/synthetic/helper', '/synthetic/identity', ?2, ?3, ?3, ?4, 1, ?5)
+               """,
+               [launch_id, sequence, opts[:os_pid], state, opts[:park_requested_at]]
+             )
+  end
+
+  defp launch_row!(db, launch_id) do
+    Enum.find(Tightbeam.HarnessProcess.list(db), &(&1.launch_id == launch_id)) ||
+      flunk("no launch #{launch_id}")
+  end
+
+  defp rate_limit_incident_id!(db, failure_turn) do
+    assert {:ok, [[incident_id]]} =
+             DB.query(
+               db,
+               "SELECT incidentId FROM harness_health_observations WHERE correlationId=?1",
+               ["harness-turn:#{failure_turn.seq}:rate-limit-dead"]
+             )
+
+    assert %{state: "open", failureClass: "rate-limit-dead"} = HarnessHealth.get(db, incident_id)
+    incident_id
+  end
+
+  defp release_by_recovery_cycle!(db, incident_id) do
+    assert {:ok, %{"ownerUserId" => owner, "routes" => [route]}} =
+             DB.transaction(db, fn txn ->
+               Tightbeam.RowReactions.Snapshot.harness_health_hold(txn, incident_id)
+             end)
+
+    assert {:ok, cycle_id} =
+             Tightbeam.HarnessHealth.RecoverySchedule.retry_now(db, incident_id)
+
+    started_at = System.system_time(:millisecond)
+
+    assert [%{"cycle_id" => ^cycle_id}] =
+             Tightbeam.HarnessHealth.RecoverySchedule.fire_due(db, started_at)
+
+    seed_running_recovery_checks!(
+      db,
+      incident_id,
+      cycle_id,
+      [route],
+      started_at,
+      owner || "system"
+    )
+
+    assert {:ok, {:released, release}} =
+             DB.transaction(db, fn txn ->
+               RecoveryCheck.record_result_in_txn(
+                 txn,
+                 incident_id,
+                 cycle_id,
+                 RecoveryCheck.route_key(route),
+                 "succeeded",
+                 nil,
+                 started_at + 1
+               )
+             end)
+
+    release
+  end
+
   defp fail_health_turn!(db, session_key, message_id, prompt, reason, opts \\ []) do
     terminal = Keyword.get(opts, :terminal, "failed")
     failed_stage = Keyword.get(opts, :stage, :prompt)
@@ -4720,7 +5502,7 @@ defmodule Tightbeam.HarnessHealthTest do
         session_key: session_key,
         message_id: message_id,
         wake_id: Keyword.get(opts, :wake_id),
-        origin: "agent:health-redelivery",
+        origin: Keyword.get(opts, :origin, "agent:health-redelivery"),
         prompt: prompt,
         assignment_id: Keyword.get(opts, :assignment_id)
       })
@@ -4735,10 +5517,11 @@ defmodule Tightbeam.HarnessHealthTest do
                         txn,
                         source_seq,
                         terminal,
-                        if(terminal == "failed_unknown",
-                          do: "interrupted: outcome unknown",
-                          else: "HTTP 401"
-                        ),
+                        Keyword.get_lazy(opts, :stored_error, fn ->
+                          if terminal == "failed_unknown",
+                            do: "interrupted: outcome unknown",
+                            else: "HTTP 401"
+                        end),
                         owner_lease: turn.owner_lease
                       )
 
@@ -4788,6 +5571,45 @@ defmodule Tightbeam.HarnessHealthTest do
              end)
 
     turn
+  end
+
+  defp pi_sessions!(db) do
+    for index <- 1..3 do
+      session_key = "agent:harness-health:pi-#{index}"
+
+      Org.create(db, %{
+        session_key: session_key,
+        display_name: "Pi harness health #{index}",
+        owner_user_id: "synthetic-owner",
+        origin: "user:synthetic-owner",
+        archetype: "coder",
+        host: "testhost",
+        harness: "pi",
+        provider: "opencode_go",
+        model: Model.new("opencode-go/gpt-5.6-luna")
+      })
+
+      session_key
+    end
+  end
+
+  # The JSON-RPC error the patched pi-acp 0.0.34 sends (Tightbeam.Harness.Pi).
+  defp pi_typed_turn_failure(kind, attempts, final_error) do
+    message =
+      if kind == "pi_retry_exhausted",
+        do: "pi retry exhausted after #{attempts} attempts: #{final_error}",
+        else: "pi turn failed: #{final_error}"
+
+    %{
+      "code" => -32_603,
+      "message" => "Internal error: " <> message,
+      "data" => %{
+        "errorKind" => kind,
+        "piAttempts" => attempts,
+        "transportAttempts" => "unobserved",
+        "finalError" => final_error
+      }
+    }
   end
 
   defp failure(ref, failure_class, observed_at, correlation_id) do

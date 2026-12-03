@@ -1,5 +1,19 @@
 defmodule Tightbeam.CliIntegrationTest do
   use Tightbeam.TestCase, async: false
+
+  setup do
+    previous = Application.get_env(:tightbeam, :wait_links_enabled)
+    Application.put_env(:tightbeam, :wait_links_enabled, true)
+
+    on_exit(fn ->
+      if is_nil(previous),
+        do: Application.delete_env(:tightbeam, :wait_links_enabled),
+        else: Application.put_env(:tightbeam, :wait_links_enabled, previous)
+    end)
+
+    :ok
+  end
+
   alias Tightbeam.Model
 
   @moduletag :cli_integration
@@ -54,7 +68,7 @@ defmodule Tightbeam.CliIntegrationTest do
     {:ok, binary: binary}
   end
 
-  setup %{binary: binary} do
+  setup %{binary: binary} = test do
     db = :"cli_integration_db_#{System.unique_integer([:positive])}"
     start_supervised!({DB, path: ":memory:", name: db})
 
@@ -122,6 +136,32 @@ defmodule Tightbeam.CliIntegrationTest do
       wake_tick_ms: 1_000
     }
 
+    gateway_config =
+      if test[:artifact_pin_store] do
+        root = Path.join(base_dir, "artifact-blobs")
+
+        store =
+          start_supervised!(
+            {Tightbeam.ArtifactBlobStore,
+             root: root, budget_bytes: 140_006, floor_bytes: 0, floor_percent: 0}
+          )
+
+        receiver = self()
+
+        capture_runner = fn argv, collector ->
+          send(receiver, {:remote_artifact_capture, argv})
+          {Enum.into([:binary.copy(<<0, 255>>, 70_000)], collector), 0}
+        end
+
+        Map.merge(gateway_config, %{
+          artifact_blob_root: root,
+          artifact_blob_store: store,
+          artifact_capture_runner: capture_runner
+        })
+      else
+        gateway_config
+      end
+
     Archetypes.load!(base_dir)
     real_handlers = Gateway.handlers(gateway_config)
     Rules.load!(base_dir, Map.keys(real_handlers))
@@ -154,6 +194,7 @@ defmodule Tightbeam.CliIntegrationTest do
         db: db,
         base_dir: base_dir,
         handlers: handlers,
+        artifact_blob_store: gateway_config[:artifact_blob_store],
         cli_token: "tbc_cli_integration",
         session_status: fn _ -> nil end
       )
@@ -185,6 +226,58 @@ defmodule Tightbeam.CliIntegrationTest do
       workdir: workdir,
       outside: outside
     }
+  end
+
+  test "rule set, show, and withdraw reach the gateway as the active role holder", ctx do
+    previous = Application.get_env(:tightbeam, :subtree_rules)
+
+    on_exit(fn ->
+      if is_nil(previous),
+        do: Application.delete_env(:tightbeam, :subtree_rules),
+        else: Application.put_env(:tightbeam, :subtree_rules, previous)
+    end)
+
+    Application.put_env(:tightbeam, :subtree_rules, true)
+    file = Path.join(ctx.workdir, "saved.toml")
+
+    File.write!(file, """
+    [[rule]]
+    name = "example-rule"
+    verb = "work-item-close"
+    text = "Example refusal"
+    deny_when = [{ fact = "caller.origin_class", op = "eq", value = "agent" }]
+    """)
+
+    run = fn args ->
+      System.cmd(ctx.binary, ["rule" | args], cd: ctx.workdir, stderr_to_stdout: true)
+    end
+
+    assert {saved, 0} = run.(["set", "--role", "cli-holder", "--file", "saved.toml"])
+
+    assert %{"rules" => [%{"name" => "example-rule", "revision" => revision}]} =
+             JSON.decode!(saved)
+
+    assert_receive {:cli_call, %{verb: "rule-set", principal: {:session, "cli-holder"}}}
+
+    assert {shown, 0} = run.(["show", "--role", "cli-holder", "--session", "cli-holder"])
+
+    assert %{"rules" => [%{"name" => "example-rule", "revision" => ^revision}]} =
+             JSON.decode!(shown)
+
+    assert {outside, 0} =
+             run.(["show", "--role", "cli-holder", "--session", ctx.worker.session_key])
+
+    assert %{"rules" => []} = JSON.decode!(outside)
+
+    assert {withdrawn, 0} = run.(["withdraw", "--role", "cli-holder", "--name", "example-rule"])
+    assert %{"name" => "example-rule"} = JSON.decode!(withdrawn)
+
+    assert {empty, 0} = run.(["show"])
+    assert %{"rules" => []} = JSON.decode!(empty)
+
+    Application.put_env(:tightbeam, :subtree_rules, false)
+    assert {disabled, 1} = run.(["show"])
+    assert disabled =~ "feature_disabled"
   end
 
   test "session-connect composes explicit organization identity with automatic session identity",
@@ -317,6 +410,67 @@ defmodule Tightbeam.CliIntegrationTest do
                "SELECT state,withdrawalReason,withdrawnBy FROM unfinished_retirements WHERE targetSessionKey=?1",
                [target.session_key]
              )
+  end
+
+  for as_user <- [false, true] do
+    @custody_as_user as_user
+    test "session custody transfer retains caller with as-user=#{as_user}", ctx do
+      run = fn args -> System.cmd(ctx.binary, args, cd: ctx.workdir, stderr_to_stdout: true) end
+      assert {created, 0} = run.(["work-item-create", "--title", "custody wire"])
+      item = JSON.decode!(created)["id"]
+
+      assert {assigned, 0} =
+               run.([
+                 "assign",
+                 "--session",
+                 "cli-holder",
+                 "--subject",
+                 "existing custody",
+                 "--effect-kind",
+                 "coordination",
+                 "--work-item",
+                 item
+               ])
+
+      assignment = JSON.decode!(assigned)["id"]
+
+      args = [
+        "session-custody-transfer",
+        "--from",
+        "cli-holder",
+        "--to",
+        "cli-worker",
+        "--parent",
+        "cli-worker",
+        "--key",
+        "wire-custody"
+      ]
+
+      args = if @custody_as_user, do: args ++ ["--as-user", "flynn"], else: args
+      assert {transferred, 0} = run.(args)
+      result = JSON.decode!(transferred)
+      assert result["principal"] == "session:cli-holder"
+
+      assert_receive {:cli_call,
+                      %{verb: "session-custody-transfer", principal: {:session, "cli-holder"}}}
+
+      assert {replayed, 0} = run.(args)
+      assert JSON.decode!(replayed) == result
+
+      assert {:ok, [["cli-worker", "cli-holder", "cli-worker", "open"]]} =
+               DB.query(
+                 ctx.db,
+                 "SELECT holderKey,openedBySession,currentOpenerSessionKey,state FROM assignments WHERE id=?1",
+                 [assignment]
+               )
+
+      assert {:ok, [["session", "session:cli-holder"]]} =
+               DB.query(
+                 ctx.db,
+                 "SELECT principalKind,principalRef FROM session_reparent_events WHERE assignmentId=?1",
+                 [assignment]
+               )
+    end
   end
 
   test "session reparent crosses the real CLI wire and preserves assignment continuity", ctx do
@@ -684,7 +838,8 @@ defmodule Tightbeam.CliIntegrationTest do
         System.cmd(
           ctx.binary,
           ["wake", "--session", "cli-holder", "--assignment", assignment] ++
-            timing_args ++ ["--prompt", prompt],
+            timing_args ++
+            ["--prompt", prompt, "--wait-reason", "Waiting on the fixture checkpoint"],
           cd: ctx.workdir
         )
 
@@ -755,13 +910,34 @@ defmodule Tightbeam.CliIntegrationTest do
 
     assignment = JSON.decode!(assignment_output)["id"]
     future = Integer.to_string(System.system_time(:millisecond) + 3_600_000)
+    reason = "Waiting for the external deadline"
+
+    {refusal, 1} =
+      System.cmd(
+        ctx.binary,
+        [
+          "wake",
+          "--session",
+          "cli-holder",
+          "--assignment",
+          assignment,
+          "--after",
+          "1h",
+          "--prompt",
+          "continue the same assignment"
+        ],
+        cd: ctx.workdir,
+        stderr_to_stdout: true
+      )
+
+    assert refusal =~ "Recording a wait requires a nonblank --wait-reason"
 
     for timing <- [["--after", "1h"], ["--at", future]] do
       {output, 0} =
         System.cmd(
           ctx.binary,
           ["wake", "--session", "cli-holder", "--assignment", assignment] ++
-            timing ++ ["--prompt", "continue the same assignment"],
+            timing ++ ["--prompt", "continue the same assignment", "--wait-reason", reason],
           cd: ctx.workdir,
           stderr_to_stdout: true
         )
@@ -770,6 +946,7 @@ defmodule Tightbeam.CliIntegrationTest do
       assert wake.assignment_id == assignment
       assert wake.obligation_ref == assignment
       assert wake.creator_session_key == "cli-holder"
+      assert wake.wait_reason == reason
       assert wake.wait_mode == nil
       assert wake.due_at > wake.created_at
 
@@ -799,7 +976,10 @@ defmodule Tightbeam.CliIntegrationTest do
         stderr_to_stdout: true
       )
 
-    other_target = Wakes.get(ctx.db, JSON.decode!(output)["wakeId"])
+    [warning, json] = String.split(output, "\n", parts: 2)
+    reply = JSON.decode!(json)
+    assert [%{"code" => "missing_wait_reason", "message" => ^warning}] = reply["warnings"]
+    other_target = Wakes.get(ctx.db, reply["wakeId"])
     assert other_target.assignment_id == assignment
     assert other_target.obligation_ref == nil
 
@@ -979,12 +1159,17 @@ defmodule Tightbeam.CliIntegrationTest do
                       params: %{assignment_id: ^assignment, after_ms: 3_600_000}
                     }}
 
-    timed_id = JSON.decode!(timed_output)["wakeId"]
+    [warning, json] = String.split(timed_output, "\n", parts: 2)
+    reply = JSON.decode!(json)
+    assert [%{"code" => "missing_wait_reason", "message" => ^warning}] = reply["warnings"]
+    timed_id = reply["wakeId"]
     assert Wakes.get(ctx.db, timed_id).assignment_id == assignment
 
     fact_wake =
       schedule_assignment_wake.(
         [
+          "--wait-reason",
+          "Waiting for the build",
           "--when-fact",
           "build-finished",
           "--when-scope",
@@ -997,6 +1182,7 @@ defmodule Tightbeam.CliIntegrationTest do
 
     assert fact_wake.condition_kind == "build-finished"
     assert fact_wake.condition_scope == "build-1"
+    assert fact_wake.wait_reason == "Waiting for the build"
 
     {:ok, _} =
       Ledger.enqueue(ctx.db, %{
@@ -1010,13 +1196,19 @@ defmodule Tightbeam.CliIntegrationTest do
 
     after_prompt = "D3 manual: continue the named assignment"
 
-    after_wake = schedule_assignment_wake.(["--after-turn"], after_prompt)
+    after_wake =
+      schedule_assignment_wake.(
+        ["--after-turn", "--wait-reason", "Waiting for this turn to end"],
+        after_prompt
+      )
+
     after_id = after_wake.wake_id
     assert after_wake.assignment_id == assignment
     assert after_wake.obligation_ref == assignment
     assert after_wake.creator_session_key == "cli-holder"
     assert after_wake.originating_turn_seq == turn.seq
     assert after_wake.wait_mode == "after-turn"
+    assert after_wake.wait_reason == "Waiting for this turn to end"
     assert after_wake.prompt == after_prompt
 
     assert {:ok, [[0]]} =
@@ -1034,7 +1226,14 @@ defmodule Tightbeam.CliIntegrationTest do
 
     dependency =
       schedule_assignment_wake.(
-        ["--predicate", JSON.encode!(predicate), "--fallback-after", "1h"],
+        [
+          "--predicate",
+          JSON.encode!(predicate),
+          "--fallback-after",
+          "1h",
+          "--wait-reason",
+          "Waiting for the resolver disposition"
+        ],
         dependency_prompt
       )
 
@@ -1042,6 +1241,7 @@ defmodule Tightbeam.CliIntegrationTest do
     assert dependency.assignment_id == assignment
     assert dependency.obligation_ref == assignment
     assert dependency.creator_session_key == "cli-holder"
+    assert dependency.wait_reason == "Waiting for the resolver disposition"
     assert dependency.originating_turn_seq == turn.seq
     assert dependency.verification_assignment_id == nil
     assert dependency.verification_state == nil
@@ -1132,6 +1332,90 @@ defmodule Tightbeam.CliIntegrationTest do
     assert_receive {:cli_call, %{verb: "inspect"}}
   end
 
+  test "list passes through the scoped model catalog partial marker", ctx do
+    outside_host = "outside-inspect-scope"
+    host_config = %{base_dir: ctx.base_dir, ssh: nil}
+    hosts = %{"testhost" => host_config, outside_host => host_config}
+    model_ids = ["second-model", "first-model"]
+
+    entries =
+      Enum.map(model_ids, fn id ->
+        %{
+          family: id,
+          context: nil,
+          display_name: id,
+          efforts: [],
+          max_input_tokens: nil,
+          capabilities: %{},
+          provider: :anthropic
+        }
+      end)
+
+    catalog =
+      start_supervised!(
+        {Tightbeam.ModelCatalog,
+         base_dir: ctx.base_dir,
+         hosts: fn -> hosts end,
+         now: fn -> 0 end,
+         credential_status: fn _ -> {:needs_onboarding, :missing} end}
+      )
+
+    complete_cache = %{
+      entries: entries,
+      derived_at: 0,
+      attempted_at: 0,
+      reason: nil,
+      refreshing: false
+    }
+
+    put_cache = fn host, cache ->
+      key = {host, "claude"}
+
+      :sys.replace_state(catalog, fn state ->
+        state
+        |> put_in([:entries, key], cache)
+        |> update_in([:versions, key], &((&1 || 0) + 1))
+      end)
+    end
+
+    put_cache.(outside_host, Map.put(complete_cache, :omitted, 1))
+    put_cache.("testhost", complete_cache)
+
+    list = fn ->
+      assert {output, 0} = System.cmd(ctx.binary, ["list"], cd: ctx.workdir)
+      assert_receive {:cli_call, %{verb: "inspect"}}
+      JSON.decode!(output)
+    end
+
+    complete = list.()
+    refute Map.has_key?(complete, "modelCatalogPartial")
+    refute Map.has_key?(complete["models"], outside_host)
+    assert Enum.map(complete["models"]["testhost"]["claude"], & &1["model"]) == model_ids
+
+    put_cache.("testhost", Map.put(complete_cache, :omitted, 2))
+
+    :erlang.trace(catalog, true, [:receive])
+
+    partial =
+      try do
+        list.()
+      after
+        :erlang.trace(catalog, false, [:receive])
+      end
+
+    assert_receive {:trace, ^catalog, :receive, {:"$gen_call", _, :snapshot}}
+    refute_received {:trace, ^catalog, :receive, {:"$gen_call", _, _}}
+
+    assert partial ==
+             Map.put(complete, "modelCatalogPartial", %{"testhost" => %{"claude" => true}})
+
+    put_cache.("testhost", %{complete_cache | entries: []})
+
+    unavailable = list.()
+    assert unavailable["models"]["testhost"]["claude"] == []
+    refute Map.has_key?(unavailable, "modelCatalogPartial")
+  end
+
   test "real CLI build is the exact gateway-required version", ctx do
     {version, 0} = System.cmd(ctx.binary, ["version"])
     version = String.trim(version)
@@ -1209,6 +1493,194 @@ defmodule Tightbeam.CliIntegrationTest do
 
     assert JSON.decode!(payload) == nil
     refute payload =~ Base.encode64(bytes)
+  end
+
+  @tag artifact_pin_store: true
+  test "real CLI streams large pins, deduplicates, and makes the capacity fallback explicit",
+       ctx do
+    bytes = :binary.copy(<<0, 255>>, 70_000)
+    path = Path.join(ctx.workdir, "artifact.bin")
+    File.write!(path, bytes)
+
+    item =
+      ctx.handlers["work-item-create"].(%{
+        principal: {:user, "flynn"},
+        params: %{title: "Pinned capture"}
+      })
+
+    run = fn args -> System.cmd(ctx.binary, args, cd: ctx.workdir, stderr_to_stdout: true) end
+
+    record = [
+      "artifact-record",
+      "--kind",
+      "data",
+      "--title",
+      "Pinned",
+      "--path",
+      path,
+      "--work-item",
+      item.id
+    ]
+
+    {pinned, 0} = run.(record)
+    pinned = JSON.decode!(pinned)
+    assert pinned["custody"] == "pinned"
+    assert pinned["contentSha256"] == Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)
+    {duplicate, 0} = run.(record)
+    assert JSON.decode!(duplicate)["contentSha256"] == pinned["contentSha256"]
+
+    assert {:ok, _} =
+             Tightbeam.Placement.register_host(ctx.db, "capture-fixture", %{
+               base_dir: "/remote/base",
+               ssh: "fixture@capture-fixture"
+             })
+
+    remote_path = "capture-fixture:/remote/base/file with spaces"
+    {remote, 0} = run.(List.replace_at(record, 6, remote_path))
+    assert %{"custody" => "pinned", "contentSha256" => digest} = JSON.decode!(remote)
+    assert digest == pinned["contentSha256"]
+    assert_receive {:remote_artifact_capture, ["ssh" | args]}
+    assert "fixture@capture-fixture" in args
+    assert List.last(args) =~ "/remote/base/file with spaces"
+
+    File.write!(path, "new version")
+    {fetched, 0} = run.(["artifact-content-fetch", pinned["artifactId"]])
+
+    assert %{"custody" => "pinned", "source" => "pinned_copy", "contentBase64" => encoded} =
+             JSON.decode!(fetched)
+
+    assert Base.decode64!(encoded) == bytes
+
+    config = %{
+      db: ctx.db,
+      artifact_blob_root: Path.join(ctx.base_dir, "artifact-blobs"),
+      artifact_archive_inline_limit_bytes: byte_size(bytes) - 1
+    }
+
+    limited =
+      Gateway.handlers(config)["artifact-content-fetch"].(%{
+        principal: {:session, ctx.session.session_key},
+        rest_principal: %{kind: "session", id: ctx.session.session_key, is_admin: false},
+        params: %{artifact_id: pinned["artifactId"]}
+      })
+
+    assert limited.verification_status == "match"
+    assert limited.content_size == byte_size(bytes)
+    assert limited.content_sha256 == pinned["contentSha256"]
+    assert limited.content_unavailable_reason =~ "too large to return inline"
+    refute Map.has_key?(limited, :content_base64)
+
+    {mismatch, 1} = run.(record ++ ["--sha256", pinned["contentSha256"], "--allow-unpinned"])
+    assert mismatch =~ "content_sha256_mismatch"
+    {full, 1} = run.(record)
+    assert full =~ "artifact_store_full"
+    assert full =~ "--allow-unpinned"
+    {unpinned, 0} = run.(record ++ ["--allow-unpinned"])
+    assert %{"custody" => "unpinned", "warning" => _, "artifactId" => id} = JSON.decode!(unpinned)
+    {unavailable, 1} = run.(["artifact-content-fetch", id])
+    assert unavailable =~ "unpinned"
+
+    {list, 0} = run.(["artifacts", "--work-item", item.id])
+
+    assert Enum.any?(
+             JSON.decode!(list)["artifacts"],
+             &(&1["artifactId"] == id and &1["custody"] == "unpinned")
+           )
+
+    {capacity, 0} = run.(["artifact-content-capacity"])
+
+    assert %{"usedBytes" => 140_000, "stagedBytes" => 0, "effectiveLimitBytes" => 140_006} =
+             JSON.decode!(capacity)
+
+    legacy =
+      Tightbeam.Artifacts.record(ctx.db, %{
+        principal: {:session, ctx.session.session_key},
+        session_key: ctx.session.session_key,
+        params: %{
+          kind: "data",
+          title: "Legacy capture",
+          origin_path: "legacy.bin",
+          content_base64: Base.encode64(bytes),
+          work_item_id: item.id
+        }
+      })
+
+    {promoted, 0} = run.(["artifact-content-promote", legacy.artifact_id])
+    assert JSON.decode!(promoted)["custody"] == "pinned"
+
+    {directory, 1} = run.(List.replace_at(record, 6, ctx.workdir))
+    assert directory =~ "artifact origin is a directory"
+
+    encoded_inline = Base.encode64("inline")
+    inline_sha = Base.encode16(:crypto.hash(:sha256, "inline"), case: :lower)
+
+    for origin <- ["https://example.test/report", "tightbeam-transcript:example-session"] do
+      {pointer, 0} = run.(List.replace_at(record, 6, origin))
+
+      assert %{"custody" => "external_pointer", "originPath" => ^origin, "artifactId" => id} =
+               JSON.decode!(pointer)
+
+      {unavailable, 1} = run.(["artifact-content-fetch", id])
+      assert unavailable =~ "external pointer"
+      assert unavailable =~ "external_pointer"
+
+      inline =
+        List.replace_at(record, 6, origin) ++
+          ["--content-base64", encoded_inline, "--sha256", inline_sha]
+
+      {pinned_reference, 0} = run.(inline)
+
+      assert %{"custody" => "pinned", "originPath" => ^origin, "artifactId" => pinned_id} =
+               JSON.decode!(pinned_reference)
+
+      {reference_bytes, 0} = run.(["artifact-content-fetch", pinned_id])
+      assert %{"contentBase64" => ^encoded_inline} = JSON.decode!(reference_bytes)
+
+      {bad_sha, 1} = run.(List.replace_at(inline, -1, String.duplicate("0", 64)))
+      assert bad_sha =~ "content_sha256_mismatch"
+    end
+
+    origin = "https://example.test/streamed"
+    {version, 0} = run.(["version"])
+
+    metadata =
+      %{
+        verb: "artifact-record",
+        params: %{
+          kind: "data",
+          title: "Streamed reference",
+          originPath: origin,
+          contentSha256: inline_sha,
+          workItemId: item.id
+        }
+      }
+      |> JSON.encode!()
+      |> Base.url_encode64(padding: false)
+
+    assert {:ok, {{_, 200, _}, _, response}} =
+             :httpc.request(
+               :post,
+               {~c"http://127.0.0.1:#{ctx.port}/agent/dispatch",
+                [
+                  {~c"authorization", ~c"Bearer #{ctx.session.cli_token}"},
+                  {~c"x-tightbeam-cli-version", version |> String.trim() |> String.to_charlist()},
+                  {~c"x-tightbeam-artifact-record", String.to_charlist(metadata)}
+                ], ~c"application/octet-stream", "inline"},
+               [],
+               body_format: :binary
+             )
+
+    assert %{"result" => %{"custody" => "pinned", "originPath" => ^origin}} =
+             JSON.decode!(response)
+
+    {empty, 0} = run.(List.replace_at(record, 6, origin) ++ ["--content-base64", ""])
+    assert %{"custody" => "pinned", "artifactId" => empty_id} = JSON.decode!(empty)
+    {empty_content, 0} = run.(["artifact-content-fetch", empty_id])
+    assert %{"contentBase64" => "", "contentSize" => 0} = JSON.decode!(empty_content)
+
+    unreadable = List.replace_at(record, 6, "unknown-fixture:/remote/file")
+    {failure, 1} = run.(unreadable ++ ["--allow-unpinned"])
+    assert failure =~ "unknown_artifact_host"
   end
 
   test "real CLI writes and reads declared record metadata", ctx do
@@ -2792,9 +3264,9 @@ defmodule Tightbeam.CliIntegrationTest do
            } = machine_line!(refused)
   end
 
-  # Code-completion evidence remains required even when the org has no learned
-  # statutes; the refusal creates no remedy episode or wake.
-  test "real CLI requires code completion evidence on a rule-free org", ctx do
+  # Substrate evidence checks report missing facts without refusing completion;
+  # accepting the write creates no remedy episode or wake.
+  test "real CLI records missing code completion evidence as FYIs on a rule-free org", ctx do
     Rules.load!(ctx.base_dir, Map.keys(ctx.handlers))
 
     coder =
@@ -2843,21 +3315,31 @@ defmodule Tightbeam.CliIntegrationTest do
 
     work_id = JSON.decode!(assigned)["id"]
 
-    {denied, denied_status} =
+    {accepted, accepted_status} =
       System.cmd(ctx.binary, ["attest", work_id, "--kind", "completion"],
         cd: coder_dir,
         stderr_to_stdout: true
       )
 
-    assert denied_status != 0
-    assert denied =~ "inapplicable_code_evidence"
+    assert accepted_status == 0
+    result = JSON.decode!(accepted)
 
-    assert {:ok, [["open", nil]]} =
+    expected = [
+      "FYI: this code assignment has no verified verdict from its holder; decide for yourself whether that is acceptable",
+      "FYI: this code assignment has no review conclusion; decide for yourself whether that is acceptable"
+    ]
+
+    assert result["fyi"] == expected
+    assert result["attest"]["fyi"] == expected
+
+    assert {:ok, [["closed", closing_attest_id]]} =
              DB.query(ctx.db, "SELECT state,closingAttestId FROM assignments WHERE id=?1", [
                work_id
              ])
 
-    assert {:ok, [[0]]} =
+    assert closing_attest_id == result["attest"]["id"]
+
+    assert {:ok, [[1]]} =
              DB.query(
                ctx.db,
                "SELECT count(*) FROM attests WHERE assignmentId=?1 AND kind='completion'",
@@ -3211,6 +3693,30 @@ defmodule Tightbeam.CliIntegrationTest do
                [System.system_time(:millisecond), request.id]
              )
 
+    readable =
+      Escalation.operator_ask(ctx.db, %{
+        origin: "agent:cli-holder",
+        principal: {:session, ctx.session.session_key},
+        params:
+          Tightbeam.TestSupport.OperatorAskFixture.link(ctx.db, ctx.session.session_key, %{
+            question: "readable neighbor?"
+          })
+      })
+
+    readable_id = readable.id
+
+    {partial_bytes, 0} =
+      System.cmd(ctx.binary, ["decision-requests", "--status", "all"],
+        cd: ctx.workdir,
+        stderr_to_stdout: true
+      )
+
+    assert %{
+             "decisionRequests" => [%{"id" => ^readable_id}],
+             "partial" => true,
+             "omissions" => [%{"requestId" => ^request_id, "fields" => ["rulingLifecycleEvent"]}]
+           } = JSON.decode!(partial_bytes)
+
     {refusal, exit_status} =
       System.cmd(ctx.binary, ["decision-request", "--request", request.id],
         cd: ctx.workdir,
@@ -3377,7 +3883,34 @@ defmodule Tightbeam.CliIntegrationTest do
        ]},
       {"harklight-retract", ["harklight-retract", "--message", "message-example"]},
       {"harklight-settle", ["harklight-settle", "--message", "message-example"]},
-      {"harklight-follow", ["harklight-follow", "--message", "message-example"]}
+      {"harklight-follow", ["harklight-follow", "--message", "message-example"]},
+      {"harklight-read", ["harklight-read", "--handle", "handle-example"]},
+      {"harklight-ack",
+       ["harklight-ack", "--handle", "handle-example", "--event", "event-example"]},
+      {"harklight-reply",
+       [
+         "harklight-reply",
+         "--handle",
+         "handle-example",
+         "--request",
+         "request-example",
+         "--in-reply-to",
+         "event-example",
+         "--body",
+         "Example"
+       ]},
+      {"harklight-result",
+       [
+         "harklight-result",
+         "--handle",
+         "handle-example",
+         "--request",
+         "request-example",
+         "--in-reply-to",
+         "event-example",
+         "--status",
+         "received"
+       ]}
     ]
 
     for {flag, identity, principal} <- [
@@ -3468,6 +4001,27 @@ defmodule Tightbeam.CliIntegrationTest do
     end
   end
 
+  test "real CLI harklight-briefings-catchup retains the authenticated caller through the router",
+       ctx do
+    Org.set_host(ctx.db, ctx.session.session_key, Tightbeam.Placement.local_host_name())
+
+    {catchup_output, 0} =
+      System.cmd(ctx.binary, ["harklight-briefings-catchup"],
+        cd: ctx.workdir,
+        stderr_to_stdout: true
+      )
+
+    assert %{"ok" => true, "listed" => 0} = JSON.decode!(catchup_output)
+
+    assert_receive {:cli_call,
+                    %{
+                      verb: "harklight-briefings-catchup",
+                      session_key: "cli-holder",
+                      principal: {:session, "cli-holder"},
+                      transport_session_key: "cli-holder"
+                    }}
+  end
+
   test "real CLI keeps explicit Harklight identities local with session credentials",
        ctx do
     commands = [
@@ -3501,7 +4055,36 @@ defmodule Tightbeam.CliIntegrationTest do
       {"harklight-follow", ["harklight-follow", "--message", "message-example"],
        "invalid Harklight command flags"},
       {"harklight-listener-restore", ["harklight-listener-restore", "--handle", "handle-example"],
-       "invalid Harklight command flags"}
+       "invalid Harklight command flags"},
+      {"harklight-read", ["harklight-read", "--handle", "handle-example"],
+       "invalid Harklight command flags"},
+      {"harklight-ack",
+       ["harklight-ack", "--handle", "handle-example", "--event", "event-example"],
+       "invalid Harklight command flags"},
+      {"harklight-reply",
+       [
+         "harklight-reply",
+         "--handle",
+         "handle-example",
+         "--request",
+         "request-example",
+         "--in-reply-to",
+         "event-example",
+         "--body",
+         "Example"
+       ], "invalid Harklight command flags"},
+      {"harklight-result",
+       [
+         "harklight-result",
+         "--handle",
+         "handle-example",
+         "--request",
+         "request-example",
+         "--in-reply-to",
+         "event-example",
+         "--status",
+         "received"
+       ], "invalid Harklight command flags"}
     ]
 
     endpoint = "http://127.0.0.1:#{ctx.port}"

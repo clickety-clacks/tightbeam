@@ -264,83 +264,6 @@ defmodule Tightbeam.Harness.Support do
 
   def shell_quote(script), do: "'" <> String.replace(script, "'", "'\\''") <> "'"
 
-  @doc false
-  def executable_selection_command(binary, env_name, cli_name, opts \\ []) do
-    [
-      "sh",
-      "-c",
-      executable_selection_script(env_name, cli_name, opts),
-      "tightbeam-launch",
-      binary
-    ]
-  end
-
-  @doc false
-  def remote_executable_selection_command(binary, env_name, cli_name, opts \\ []) do
-    [
-      "sh",
-      "-c",
-      shell_quote(executable_selection_script(env_name, cli_name, opts)),
-      shell_quote("tightbeam-launch"),
-      shell_quote(binary)
-    ]
-  end
-
-  defp executable_selection_script(env_name, cli_name, opts) do
-    explicit =
-      if Keyword.get(opts, :absolute_executable?, false) do
-        """
-        if [ "${#{env_name}+x}" = x ]; then
-          case "$#{env_name}" in
-            /*) ;;
-            *) echo "#{env_name} must be an absolute executable path" >&2; exit 69 ;;
-          esac
-          if [ ! -f "$#{env_name}" ] || [ ! -x "$#{env_name}" ]; then
-            echo "#{env_name} is not an executable file" >&2
-            exit 69
-          fi
-        fi
-        """
-      else
-        ""
-      end
-
-    resolve_selected =
-      if Keyword.get(opts, :absolute_executable?, false) do
-        """
-        case "$selected" in
-          /*) ;;
-          *)
-            selected_dir=${selected%/*}
-            [ "$selected_dir" != "$selected" ] || selected_dir=.
-            selected_name=${selected##*/}
-            selected_dir=$(CDPATH= cd -P "$selected_dir" 2>/dev/null && pwd) || exit 69
-            selected="$selected_dir/$selected_name"
-            ;;
-        esac
-        """
-      else
-        ""
-      end
-
-    """
-    if [ "${#{env_name}+x}" = x ]; then
-      if [ -z "$#{env_name}" ]; then
-        echo "#{env_name} is set but empty" >&2
-        exit 64
-      fi
-    else
-      selected=$(command -v #{shell_quote(cli_name)} 2>/dev/null || :)
-      if [ -n "$selected" ]; then
-        #{resolve_selected}
-        export #{env_name}="$selected"
-      fi
-    fi
-    #{explicit}
-    exec "$@"
-    """
-  end
-
   def bounded_probe(binary, target) do
     run = Map.get(target, :run, &system_cmd/1)
     timeout = Map.get(target, :timeout, 2_000)
@@ -555,6 +478,9 @@ defmodule Tightbeam.Harness.Support do
     })
   end
 
+  defp expected_launch(%{native_disabled: true}, _locality, _rails, _kind),
+    do: disabled_native_refusal()
+
   defp expected_launch(profile, locality, rails, kind) do
     if kind in Map.get(profile, :unsupported_launch_kinds, []) do
       {:error, %{code: "DIV-CURSOR-API-KEY-ONLY", message: "Cursor requires a banked API key"}}
@@ -628,7 +554,7 @@ defmodule Tightbeam.Harness.Support do
         end
 
       [
-        cmd: Map.get(profile, :local_command, fn binary -> [binary] end).(adapter),
+        cmd: [adapter],
         env: home_entries ++ [{"COMMON", "1"} | extra]
       ]
     else
@@ -646,8 +572,7 @@ defmodule Tightbeam.Harness.Support do
       [
         cmd:
           [ssh | ssh_opts()] ++
-            ["vector@remote", "exec", env | remote_env] ++
-            Map.get(profile, :remote_command, fn binary -> [binary] end).(adapter),
+            ["vector@remote", "exec", env | remote_env] ++ [adapter],
         env: [{"TIGHTBEAM_LINEAGE", "tb-vector"}]
       ]
     end
@@ -781,6 +706,15 @@ defmodule Tightbeam.Harness.Support do
     end)
   end
 
+  defp expected_adapter(_module, %{native_disabled: true} = profile, _locality, _presence) do
+    %{
+      result: disabled_native_refusal(),
+      install_contribution: "",
+      bundle: profile.source,
+      mode: 0o751
+    }
+  end
+
   defp expected_adapter(module, profile, locality, presence) do
     expected_adapter_npm(module, profile, locality, presence)
   end
@@ -812,7 +746,7 @@ defmodule Tightbeam.Harness.Support do
     packages =
       (Tightbeam.Harness.all() ++ [module])
       |> Enum.uniq()
-      |> Enum.reject(&(&1 == Tightbeam.Harness.Cursor))
+      |> Enum.filter(&Tightbeam.Harness.npm_adapter?/1)
       |> Enum.map_join(" ", &"#{&1.install_package()}@#{&1.adapter_version()}")
 
     script = "npm install --prefix '<BASE>/adapters' --no-save " <> packages
@@ -935,14 +869,8 @@ defmodule Tightbeam.Harness.Support do
 
   defp credential_vectors(_module, profile) do
     for case_name <- ["present", "absent", "rotated"] do
-      expected =
-        case case_name do
-          "present" -> %{ready?: true}
-          "absent" -> %{ready?: false}
-          "rotated" -> %{ready?: true}
-        end
-
-      vector(case_name, expected, %{profile: profile, case: case_name})
+      ready? = case_name != "absent" and not Map.get(profile, :native_disabled, false)
+      vector(case_name, %{ready?: ready?}, %{profile: profile, case: case_name})
     end
   end
 
@@ -1182,6 +1110,10 @@ defmodule Tightbeam.Harness.Support do
   defp restore_env(name, nil), do: System.delete_env(name)
   defp restore_env(name, value), do: System.put_env(name, value)
 
+  defp probe_cli_vectors(_module, %{native_disabled: true} = profile) do
+    [vector("fake_cli", disabled_native_refusal(), %{profile: profile})]
+  end
+
   defp probe_cli_vectors(_module, profile) do
     expected_path =
       if pinned = Map.get(profile, :pinned_cli_path) do
@@ -1255,6 +1187,14 @@ defmodule Tightbeam.Harness.Support do
     [
       vector("round_trip", profile.wire_projection, %{})
     ]
+  end
+
+  defp disabled_native_refusal do
+    {:error,
+     %{
+       code: "antigravity_interactive_disabled",
+       message: "Antigravity cannot launch on this placement."
+     }}
   end
 
   defp vector(case_name, expected, input, support \\ :supported),

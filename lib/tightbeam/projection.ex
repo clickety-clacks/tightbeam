@@ -92,12 +92,7 @@ defmodule Tightbeam.Projection do
   CREATE UNIQUE INDEX IF NOT EXISTS messages_client_dedupe
     ON messages (sessionKey, deviceId, clientMessageId)
     WHERE clientMessageId IS NOT NULL AND deviceId IS NOT NULL;
-  CREATE TABLE IF NOT EXISTS read_states (
-    userId            TEXT NOT NULL,
-    sessionKey        TEXT NOT NULL,
-    lastReadMessageId TEXT NOT NULL,
-    PRIMARY KEY (userId, sessionKey)
-  );
+  DROP TABLE IF EXISTS read_states;
   """
 
   @spec ensure_schema(db()) :: :ok | {:error, term()}
@@ -537,37 +532,6 @@ defmodule Tightbeam.Projection do
     end
   end
 
-  @doc "Upsert a user's last-read pointer for a session (client display state only)."
-  @spec set_read_state(db(), String.t(), String.t(), String.t()) :: :ok
-  def set_read_state(db \\ Tightbeam.DB, user_id, session_key, last_read_message_id) do
-    transaction!(db, fn txn ->
-      Txn.q(
-        txn,
-        """
-          INSERT INTO read_states (userId, sessionKey, lastReadMessageId) VALUES (?1, ?2, ?3)
-          ON CONFLICT (userId, sessionKey) DO UPDATE
-            SET lastReadMessageId = excluded.lastReadMessageId
-        """,
-        [user_id, session_key, last_read_message_id]
-      )
-
-      :ok
-    end)
-  end
-
-  @doc "All of a user's read pointers, as `%{session_key => last_read_message_id}`."
-  @spec read_states(db(), String.t()) :: %{optional(String.t()) => String.t()}
-  def read_states(db \\ Tightbeam.DB, user_id) do
-    {:ok, rows} =
-      DB.query(db, "SELECT sessionKey, lastReadMessageId FROM read_states WHERE userId = ?1", [
-        user_id
-      ])
-
-    Map.new(rows, fn [session_key, last_read_message_id] ->
-      {session_key, last_read_message_id}
-    end)
-  end
-
   defp select_by_id(txn, id) do
     Txn.q(
       txn,
@@ -684,9 +648,8 @@ defmodule Tightbeam.Projection do
   defp marker_content("harness-switch", from, to) do
     "[engine swap]\n\n" <>
       "This session's engine changed from #{marker_endpoint(from)} to #{marker_endpoint(to)}.\n\n" <>
-      "Earlier messages are retained and remain visible in this transcript. A new " <>
-      "engine cannot load the previous engine's session, so the agent starts with a " <>
-      "fresh working context. This is expected after a harness swap, not a fault."
+      "The Tightbeam session and its assignments continue. Tightbeam retains its " <>
+      "earlier messages and supplies a handoff for the new harness's own conversation."
   end
 
   defp marker_content("model-retune", from, to) do

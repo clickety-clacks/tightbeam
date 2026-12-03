@@ -195,7 +195,9 @@ defmodule Tightbeam.RailsTest do
       "name = \"agentic-engineering\"\npaths = #{inspect(paths)}\n"
     )
 
-    source = Path.expand("../priv/kungfu/agentic-engineering/rails/engineering.toml", __DIR__)
+    source =
+      Path.expand("support/fixtures/kungfu/agentic-engineering/rails/engineering.toml", __DIR__)
+
     File.cp!(source, Path.join(ctx.rails_dir, "engineering.toml"))
 
     assert statutes = Rails.load!(ctx.base_dir)
@@ -551,7 +553,7 @@ defmodule Tightbeam.RailsTest do
 
   defp assert_unavailable(expected \\ nil, load) do
     log =
-      ExUnit.CaptureLog.capture_log(fn ->
+      ExUnit.CaptureLog.capture_log([colors: [enabled: false]], fn ->
         result = load.()
         assert is_list(result)
         assert Enum.all?(result, &(&1.pattern == ".*" and &1.action == nil))

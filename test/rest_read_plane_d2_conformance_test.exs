@@ -27,7 +27,7 @@ defmodule Tightbeam.RestReadPlaneD2ConformanceTest do
   )
   @attest_fields ~w(
     id assignmentId kind verdictKind note bySession byUser producer producerCommand
-    byHarness byProvider commitRefs ts rowVersion
+    byHarness byProvider commitRefs fyi ts rowVersion
   )
   @harness_process_fields ~w(id host harness pid state createdAt resolvedAt)
 
@@ -137,8 +137,16 @@ defmodule Tightbeam.RestReadPlaneD2ConformanceTest do
 
   test "artifacts use canonical filters, visibility, keyset pages, and the closed public shape",
        ctx do
-    assert :ok =
-             Artifacts.archive_session(ctx.db, ctx.docs_session.session_key, nil, "/unused")
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               Artifacts.archive_cleaned_in_txn(
+                 txn,
+                 ctx.artifact_doc.artifact_id,
+                 "/archive/doc.md"
+               )
+             end)
+
+    assert %{state: "released"} = Artifacts.release(ctx.db, ctx.artifact_doc.artifact_id)
 
     assert %{state: "released"} = Artifacts.get(ctx.db, ctx.artifact_doc.artifact_id)
 
@@ -743,6 +751,28 @@ defmodule Tightbeam.RestReadPlaneD2ConformanceTest do
     assert {:au4_visibility, "attests"} in attest_events
     assert {:serializer, "attests", :attest} in attest_events
     assert Enum.count(attest_events, &match?({:serializer, "attests", _}, &1)) == 1
+  end
+
+  test "HarnessProcesses lists and filters historical harness strings exactly", ctx do
+    assert :ok = HarnessProcess.ensure_schema(ctx.db)
+    insert_harness_process_rows(ctx)
+
+    for {id, harness} <- [{"launch-e", "Archive.Adapter+7"}, {"launch-f", "cursor"}] do
+      assert {:ok, _} =
+               DB.query(ctx.db, "UPDATE harness_processes SET harness=? WHERE launchId=?", [
+                 harness,
+                 id
+               ])
+
+      path = "/api/harness-processes?harness=" <> URI.encode_www_form(harness)
+      response = get(ctx, path, ctx.admin_token)
+      assert response.status == 200, response.resp_body
+
+      assert [%{"id" => ^id, "harness" => ^harness} = item] =
+               JSON.decode!(response.resp_body)["items"]
+
+      assert Enum.sort(Map.keys(item)) == Enum.sort(@harness_process_fields)
+    end
   end
 
   test "HarnessProcesses collection follows the rev-5 launch-ledger contract", ctx do

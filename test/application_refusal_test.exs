@@ -82,10 +82,6 @@ defmodule Tightbeam.ApplicationRefusalTest do
   end
 
   defp boot_with(env, path, tmp) do
-    executable_overrides =
-      Tightbeam.Harness.executable_path_env_vars()
-      |> Enum.map(&{&1, nil})
-
     {output, status} =
       System.cmd(System.find_executable("elixir"), ["-S", "mix", "run", "--no-halt"],
         cd: File.cwd!(),
@@ -93,11 +89,13 @@ defmodule Tightbeam.ApplicationRefusalTest do
         env:
           [
             {"PATH", path},
+            {"CODEX_PATH", nil},
+            {"CLAUDE_CODE_EXECUTABLE", nil},
             {"MIX_ENV", "prod"},
             {"TIGHTBEAM_BASE_DIR", tmp},
             {"TIGHTBEAM_CWD", tmp},
             {"TIGHTBEAM_PORT", "0"}
-          ] ++ executable_overrides ++ env
+          ] ++ env
       )
 
     {output, status}

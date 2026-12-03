@@ -29,7 +29,22 @@ harklight-follow --message <id>` or `tightbeam harklight-follow --handle <handle
 receive wakes about another session's Tightbeam-sent message or conversation. Only
 messages and conversations sent through `tightbeam harklight-send` can be followed.
 A follow ends when the conversation is finished, or when its message is retracted or
-superseded. Replies stay on raw `harklight-agent` commands.
+superseded. Use the native commands below to act on entries delivered to this session.
+
+## Harklight entries
+
+Use the native Tightbeam commands for entries delivered to this session. The handle in the delivered entry belongs to its originating session:
+
+```sh
+tightbeam harklight-read --handle <handle>
+tightbeam harklight-ack --handle <handle> --event <event-id>
+tightbeam harklight-reply --handle <handle> --request <request-id> \
+  --in-reply-to <event-id> --body "Here is the requested detail." [--op-id <uuid>]
+tightbeam harklight-result --handle <handle> --request <request-id> \
+  --in-reply-to <event-id> --status received|applied|refused [--op-id <uuid>]
+```
+
+Reading an entry does not acknowledge it. With Harklight Agent 0.2, use `harklight-ack` to confirm handoff of a delivered person chat or answer. Read closed lifecycle notices without acknowledging them. Reply to the request and event from a delivered person chat, or report a result for a delivered answer. Use received when the answer arrived but its effect is not confirmed, applied after applying the authorized outcome, and refused when it cannot be applied. For reply and result, an operation ID is optional. If the outcome is uncertain, retry the same native command with unchanged inputs and the operation ID returned in the response. Do not repeat an effect under a different ID while the first operation is unresolved.
 
 ## Start from the assignment
 
@@ -67,6 +82,74 @@ Recover the card in this order:
 
 After context loss, repeat this recovery from rows. Do not reconstruct state from chat
 memory.
+
+### Read conversation history
+
+Use `tightbeam transcript --session '<exact session key>' --limit 20 --no-notices --format text` from the
+assignment worktree. If you only have a display name, use
+`tightbeam transcript --name '<display name>'` to find candidate session keys.
+Page back with `--before <oldestId>` or catch up with `--after <newestId>`, using
+the returned cursor. Never open or query `state.db`. The gateway applies your
+transcript access through the CLI.
+
+
+Recovery keeps all roles; `--no-notices` hides process-authored user notices and
+batches whose included members are all process-authored. Mixed agent batches stay.
+Use `--role assistant` for just your replies (roles repeat or accept commas).
+Text has UTC headers and paging cursors; JSON is the default. Filters precede
+`--limit` and require a gateway advertising `transcript-filters-v1` (older gateways
+fail clearly). `--since` accepts ISO 8601 with timezone or `30m`, `2h`, `1d`;
+keep filters unchanged and use an absolute time for a stable paging boundary.
+
+### Watch one session live
+
+Use `tightbeam session-connect` for a snapshot followed by live updates to one
+selected session. It uses Firehose and writes one JSON object per line. Expect
+`snapshot.begin`, `snapshot.item` records, `snapshot.end`, then `ready` and live
+`event` frames as updates arrive. Reconnects can produce a fresh snapshot.
+
+For a read-only watch, keep stdin open without writing any bytes. The command
+can send messages when given input, and stdin EOF ends the connection. This
+example holds stdin open for 20 seconds and sends nothing.
+
+```sh
+sleep 20 | tightbeam session-connect --session '<exact session key>'
+```
+
+### Watch across sessions with Firehose
+
+For broader subscriptions, use an already provisioned Firehose client. Connect
+to the configured gateway's WebSocket endpoint `/ws/changes?protocolVersion=2`.
+Use `wss://` when the gateway is served over HTTPS. Have the client send the auth
+frame using its provisioned credential. Never extract or copy credentials from
+Tightbeam files. Ask the gateway operator for client access if needed.
+
+For a bounded example, set a 20-second deadline before connecting. Send the
+following JSON text frames in order. Keep the credential inside the client
+process and out of command arguments, logs, and output.
+
+1. Send `{"type":"auth","token":"<client credential>"}`. Wait for
+   `auth_result` with `success: true`. When using an organization credential,
+   include the authorized user's ID in `asUser`.
+2. Send
+   `{"type":"subscribe","subscriptionId":"messages","filters":{"classes":["message.created"]}}`.
+   Wait for `subscription_ready` and close when the deadline expires.
+
+The example watches new-message notices across sessions visible to the client.
+`classes` matches class prefixes. Add `sessionKey`, `workItemId`, `origin`,
+`principal`, or `archetype` to narrow the feed. Filters do not widen access.
+Message notices identify changes. Raw Firehose has no replay. After a disconnect,
+authenticate and resubscribe first. Once the subscription is ready, buffer live
+notices and catch up separately for each watched session, using that session’s
+last processed message ID.
+
+```sh
+tightbeam transcript --session '<session key>' --after '<that session’s last message ID>'
+```
+
+Continue with the returned `newestId` when there are more pages. If you have no
+saved cursor for a session, read its transcript normally and page back as
+needed. Reconcile buffered notices by message ID.
 
 ## Perform only the obligation
 
@@ -172,15 +255,18 @@ Choose the wait instrument by what can observe the event:
 
 1. For an in-organization row, subscribe with a condition wake that names the existing fact
    kind and scope (`--when-fact <kind> --when-scope <scope>`), or a dependency wait
-   (`--assignment <assignment-id> --predicate '<JSON>'`). Supply a fallback; three hours
+   (`--assignment <assignment-id> --predicate '<JSON>'`). Use
+   `--wait-reason "<why you are waiting>"` and supply a fallback. Three hours
    (`--fallback-after 3h`) is the usual default. Do not poll the row on a timer. Ask Main
    when no established fact names the event.
 2. For an external system that Tightbeam cannot observe, schedule a timed wake to this
-   session with the exact probe to run. Record each probe result. After three unchanged
+   session with `--wait-reason "<why you are waiting>"` and the exact probe to run. Record
+   each probe result. After three unchanged
    probes, report the stuck boundary to the assignment opener.
 3. For a human answer, use a decision request. Do not schedule a human poll.
-4. To resume your own work, wake this session: `--after-turn` continues as soon as the
-   current turn ends, and `--after <duration>` resumes at a chosen time.
+4. To resume your own work, wake this session with `--wait-reason "<reason>"`.
+   `--after-turn` continues as soon as the current turn ends, and
+   `--after <duration>` resumes at a chosen time.
 
 Before a turn ends with the assignment open, leave one valid liveness receipt: a material
 progress row, a bounded checkpoint, a completion, a cannot-proceed filing, or a concrete continuation

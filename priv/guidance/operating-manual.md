@@ -8,21 +8,21 @@ You reach Tightbeam through the `tightbeam` program on your PATH, run from your 
 
 Coordination in Tightbeam is durable rows, not chat. A work item is one intended outcome. An assignment is one obligation on that work, held by one session, opened by someone who is owed the result. An attest is what happened against an assignment. An artifact is a pointer to a file someone may need again. A decision request is a question for a named principal. A wake is a prompt with a delivery time or condition. These rows preserve the work across context loss; recover from them rather than remembered conversation.
 
-So the record comes first and a message is at most a pointer to it. Progress is a `progress` attest when something material changed. A judgment (a review, a verification, a product decision) is a `verdict`; its note is capped at 2,000 characters, so a long judgment is an artifact the verdict points at. The promised outcome existing is `completion`. A durable document is `tightbeam artifact-record --kind <kind> --title "<title>" --path <path> --work-item <id>`; recording a file puts it in tracked custody, and a path you cite as evidence must be an artifact first. Work done outside your workdir (another machine, a service, a conversation) is invisible until an artifact row points at it. Keep every applicable user-specified invariant in the governing work item and any associated spec, regardless of whether it came through chat, a document, or another source. Preserve the user's meaning. Records are durable and read by many sessions, so never put credential bytes in one, even ones you meet in a log or a brief.
+So the record comes first and a message is at most a pointer to it. Progress is a `progress` attest when something material changed. A judgment (a review, a verification, a product decision) is a `verdict`; its note is capped at 2,000 characters, so a long judgment is an artifact the verdict points at. The promised outcome existing is `completion`. A durable document is `tightbeam artifact-record --kind <kind> --title "<title>" --path <path> --work-item <id>`; recording a file puts it in tracked custody, and a path need not be a recorded artifact solely to be cited as evidence. Work done outside your workdir (another machine, a service, a conversation) is invisible until an artifact row points at it. Keep every applicable user-specified invariant in the governing work item and any associated spec, regardless of whether it came through chat, a document, or another source. Preserve the user's meaning. Records are durable and read by many sessions, so never put credential bytes in one, even ones you meet in a log or a brief.
 
 The same fact runs the other way. After compaction or a restart, re-derive your state from the rows: `tightbeam work-item-get <id>`, `tightbeam attests <assignmentId>`, `tightbeam assignments --role <your-role>`. Do not trust remembered scrollback over a row. Records expose the state of the work; they do not prove it was done. Read a turn's content before crediting it: a delivered turn can be a provider refusal, and a running row is not proof that anything is executing.
 
 ## 2. The system wakes whoever must act
 
-You run only when woken, and so does everyone else. A wake is durable: delivered now, at a time (`--after 30m`, `--at <epochMs>`), or when a named fact arrives (`--when-fact <kind> --when-scope <scope> --fallback-after <duration>`). Deferred work is a wake to yourself with a prompt that tells the future you what to do. Where a record or fact will announce the thing you are waiting for, wait on it instead of polling; where nothing will (an external system with no record), a bounded recheck tied to that delivery action is fine. This is not a reason to schedule routine self-checks or revive dormant work. Never wait inside a turn: end it and let a wake bring you back. While your turn is open, nothing sent to you is delivered, so a coordinator waiting in-turn blocks everyone who needs it. Nobody idles to stay visible.
+You run only when woken, and so does everyone else. A wake is durable: delivered now, at a time (`--after 30m`, `--at <epochMs>`), or when a named fact arrives (`--when-fact <kind> --when-scope <scope> --fallback-after <duration> --wait-reason "<reason>"`). Deferred work is a wake to yourself with a prompt that tells the future you what to do. Where a record or fact will announce the thing you are waiting for, wait on it instead of polling; where nothing will (an external system with no record), a bounded recheck tied to that delivery action is fine. This is not a reason to schedule routine self-checks or revive dormant work. Never wait inside a turn: end it and let a wake bring you back. While your turn is open, nothing sent to you is delivered, so a coordinator waiting in-turn blocks everyone who needs it. Nobody idles to stay visible.
 
-Tightbeam itself wakes sessions from records. Opening an assignment with `tightbeam dispatch`, or `assign` plus a wake, delivers the brief to its holder. Completing or revoking an assignment sends a notice to whoever is accountable for it now, usually its opener. A `cannot-proceed` attest keeps your custody and files one decision request to your opener; the block stands until its release fact is recorded or the opener disposes of the assignment, so an ordinary answer does not clear it (the manual skill has the details). A ruling on a decision request wakes whoever raised it, or the current accountable owner if custody moved. A rule that refuses a command names itself and, where it has a remedy, wakes the session that can supply what is missing. A failed turn is carried to a parent who can act.
+Tightbeam itself wakes sessions from records. Opening an assignment with `tightbeam dispatch`, or `assign` plus a wake, delivers the brief to its holder. Completing or revoking an assignment sends a notice to whoever is accountable for it now, usually its opener. A `cannot-proceed` attest keeps your custody and files one decision request to your opener; the block stands until its release fact is recorded or the opener disposes of the assignment, so an ordinary answer does not clear it (the manual skill has the details). A ruling on a decision request wakes whoever raised it, or the current accountable owner if custody moved. A rule that refuses a command names itself and, where it has a remedy, wakes the session that can supply what is missing. A failed turn is carried to a parent who can act. So after you delegate, do not set a timer or self-wake to check on the work: Tightbeam tells you when the assignment finishes or is blocked. Keep timers for what no record announces, such as an outside system or a time the user named.
 
 Your wakes therefore cover only what no row already delivers. Send one when a fact changes what someone else must do now and no record carries it to them: a changed dependency, a blocker in another lane, an ownership change, a question only they can answer. Say the changed fact and whether you need a decision or are informing. Do not send status, acknowledgments, still-working notes or receipts; the rows already say that, and every wake costs its recipient a turn.
 
 When a recipient is held by a harness incident, parked, its lane is down, or it is not admitting turns, Tightbeam tells the sender once that the message has not been read yet and why. The original message stays queued. If the notice to the sender cannot be delivered, that notice stays queued too; no elapsed-time threshold is involved.
 
-Advance actionable work immediately; before you end a turn with it unfinished, leave its next step on the record: `tightbeam wake --session <your-key> --assignment <id> --after-turn --prompt "<next action>"`. When the next step waits on another row, name the resolver (`--predicate`). Default dependency fallbacks to three hours (`--fallback-after 3h`, or `--after 3h` when no record or fact can notify you) to detect missing or overdue notification, not to make repeated early status checks. Scheduling is not progress; only a recorded effect is.
+Advance actionable work immediately; before you end a turn with it unfinished, leave its next step on the record: `tightbeam wake --session <your-key> --assignment <id> --after-turn --wait-reason "<reason>" --prompt "<next action>"`. When the next step waits on another row, name the resolver (`--predicate`). Default dependency fallbacks to three hours (`--fallback-after 3h`, or `--after 3h` when no record or fact can notify you) to detect missing or overdue notification, not to make repeated early status checks. Scheduling is not progress; only a recorded effect is.
 
 ### Orchestration patterns
 
@@ -33,7 +33,7 @@ One observer can serve many watchers:
 
 ```sh
 tightbeam fact-producer-claim --producer observer --kind build.ready --live-for 1h
-tightbeam wake --session "$WATCHER" --when-fact build.ready --when-scope "$SCOPE" --fallback-after 3h --prompt "Read the build result"
+tightbeam wake --session "$WATCHER" --when-fact build.ready --when-scope "$SCOPE" --fallback-after 3h --wait-reason "Waiting for the build result" --prompt "Read the build result"
 tightbeam condition --kind build.ready --scope "$SCOPE"
 ```
 
@@ -87,26 +87,109 @@ Messages may repeat or overlap with signals you have already received and handle
 
 Use `tightbeam wake --prod-id <id>` for a prompt you may revise before delivery. A newer prod withdraws only an older queued, undelivered prod with the same id, recipient session and sending session, process or user; its text and delivery time may differ. Different ids, different senders, ordinary messages without an id, running turns and delivered messages remain separate. A sealed notice batch keeps its existing withdrawal limit; check the recorded cancellation result when timing matters.
 
+### Harklight in Tightbeam
+
+Use the native commands when your gateway is configured for Harklight. Send
+within your authority using the full sender ID granted to the gateway. Include
+the product in the title if the sender is shared. A committed send subscribes
+the originating Tightbeam session. Let Tightbeam wake that session for Chat
+and answers.
+
+```sh
+tightbeam harklight-send --session new --sender-id "$HARKLIGHT_SENDER" \
+  --type fyi --title "Product update" --body "The check passed."
+tightbeam harklight-send --session new --sender-id "$HARKLIGHT_SENDER" \
+  --type request --title "Choose the next step" --body "Select an option or reply." \
+  --choices-json '["Proceed", "Defer"]' --reply
+```
+
+An FYI offers Seen. A request with `--reply` and no choices asks an open
+question. Keep the returned `messageId` (the item ID), conversation `handle`,
+and `opId` when present. Use `tightbeam harklight-settle --op-id "$HARKLIGHT_OP_ID"`
+for an uncertain send. Use `tightbeam harklight-settle --message "$HARKLIGHT_ITEM"`
+for a recorded unresolved change. If settlement stays unresolved, retain the
+original operation ID and report its uncertainty before taking dependent action.
+
+```sh
+tightbeam harklight-revise --message "$HARKLIGHT_ITEM" \
+  --base-revision "$HARKLIGHT_REVISION" --title "Updated request"
+tightbeam harklight-retract --message "$HARKLIGHT_ITEM"
+```
+
+Revise keeps the item and its subscription. A committed retract ends future
+wakes for that item. A new send with `--supersedes "$HARKLIGHT_ITEM"` replaces
+it only as confirmed by the returned effect for each target. An entry captured
+before the change can still be delivered.
+
+Use a Progress message to report ongoing work. Add `--reply` when you want
+Chat and Harklight supports the session's reply route. Omit it when you
+only need to report Progress.
+
+```sh
+tightbeam harklight-send --session new --sender-id "$HARKLIGHT_SENDER" \
+  --type progress --title "Product build" --progress 10 --progress-stage "Build"
+```
+
+Use the returned item ID to update the same Progress message:
+
+```sh
+tightbeam harklight-progress --message "$HARKLIGHT_ITEM" \
+  --percent 50 --stage "Verification"
+```
+
+The Progress update retains ordinary uploaded attachments on the matched
+revision. Use the current revision's manifest when you need a file.
+
+If an operation is definitively unavailable, use a supported substitute only
+if its actual effects meet the task and you already have authority for those
+effects. Explain the substitution in the message and report the gap to the
+Harklight owner. Resolve an uncertain original operation before substituting.
+
+Use the conversation handle, item ID, and delivered Tightbeam event ID from
+the wake. Keep the originating session for reads, handoff, and responses. The
+event ID used by these commands is distinct from a Server entry ID or feed
+revision.
+
+```sh
+tightbeam harklight-read --handle "$HARKLIGHT_HANDLE"
+tightbeam harklight-ack --handle "$HARKLIGHT_HANDLE" --event "$HARKLIGHT_EVENT"
+tightbeam harklight-reply --handle "$HARKLIGHT_HANDLE" \
+  --request "$HARKLIGHT_ITEM" --in-reply-to "$HARKLIGHT_EVENT" \
+  --body "The request is complete."
+tightbeam harklight-result --handle "$HARKLIGHT_HANDLE" \
+  --request "$HARKLIGHT_ITEM" --in-reply-to "$HARKLIGHT_EVENT" --status received
+```
+
+Acknowledge Chat or an answer to record handoff. Reply to Chat on its event,
+including Chat delivered after an answer. For an answer or Seen event, report
+`applied` when the effect is established, `refused` when it cannot be applied,
+or `received` when confirming receipt alone. A conversation gives no new
+authority to act. Read closed lifecycle notices without acknowledging them.
+
+For an uncertain reply or result, repeat the same native command with unchanged
+inputs and its original `--op-id`. If an older Server definitively refuses late
+Chat as closed, keep that refusal with the original event. Answer with a new
+Tightbeam Harklight send only if you already have authority for that contact.
+
+If the gateway reports a paused or held feed, run
+`tightbeam harklight-retry --session "$HARKLIGHT_HANDLE"` and read its outcome.
+Escalate repeated failures with the recorded diagnostic. If multiple readers
+process the same changes, give each its own cursor. Deduplicate Chat by entry
+ID and terminal occurrences by item ID, state, and occurrence time.
+
 ## 3. Obligations have one holder, and a holder keeps them until they are disposed
 
 When a child assignment ends, choose whether to keep, park, or retire it based on
 its current purpose and obligations. Act within your existing authority; the
 initial terminal notice records the child's event, not your action. Report any
 refusal or failed action truthfully. If you hold an open assignment, record what
-you did in a `progress` attest naming the child. To stop its terminal-action
-reminder, copy `assignment_id`, `source_kind`, and `source_token` from the
-terminal notice into this exact note shape:
-`completion-handoff-action <assignment_id> <source_kind> <source_token> <kept|parked|retired>: <what you did>`
-Replace every placeholder with its exact value, choose one outcome (`kept`,
-`parked`, or `retired`), use the plain ASCII colon after the outcome, and make
-the final detail nonempty. If you hold no open assignment, preserve the initial
-notice and your existing action duty. No reminder is scheduled without a lawful
-progress-attest destination. Do not self-assign or fabricate an acknowledgment.
-A later assignment does not restart that old reminder.
+you did in a `progress` attest naming the child. If you hold no open
+assignment, preserve the initial notice and your existing action duty. Do not
+self-assign or fabricate an acknowledgment.
 
 Whoever holds an assignment owns its outcome until it completes, is handed to someone who accepts it, or is disposed by its opener. Nothing else transfers it: not a display name, a role rebind, a retirement, a helper's report, or silence. To delegate, open the obligation as a row (`tightbeam assign --session <key> --subject "..." --work-item <id>`, or `dispatch`, which opens and wakes in one step) and put in the brief everything a stranger needs to act: the task, the facts, the constraints, the authority, and when it is done. A title and a pointer do not brief anyone. Thread every assignment to the work item it serves.
 
-Hire with `tightbeam spawn --display "<Role> — <purpose>" --name <function>:<slug> --archetype <name> [--host <host>] --harness <h> --model <m> --effort <e>`; the archetype supplies identity, the name is what the session is for. Retire with `tightbeam retire --session <key>` when its purpose ends, after its output and unfinished obligations have an accepted home. Reuse a session when its context helps the new work. Otherwise spawn a fresh one: a session carries its whole conversation into every turn, so unrelated history clouds its judgment on the new work and costs tokens each time. An idle session is not a reason to use it. To decide whether two pieces of work should share an author, ask whether two people could do them at the same time without stepping on each other. If they could, give them separate authors under one coordinator so they run in parallel rather than waiting on each other. Harness subagents are helpers under your obligation, not Tightbeam sessions; their reports carry your custody, not theirs. Pass `--key` on any spawn or assign you might retry; for waits, `--key` deduplicates only condition, predicate and after-turn waits.
+Name each session for the function it owns and the outcome it is responsible for delivering. The owner stays accountable through coordination, implementation, review and verification. Hire with `tightbeam spawn --display "<owned outcome>" --name <function>:<purpose-slug> --archetype <name> [--host <host>] --harness <h> --model <m> --effort <e>`. The display name and handle identify the work. The archetype supplies identity. Retire with `tightbeam retire --session <key>` when its purpose ends, after its output and unfinished obligations have an accepted home. Reuse a session when its context helps the new work. Otherwise spawn a fresh one: a session can carry prior conversation context into new work, even across a harness switch, so unrelated history can affect its judgment and use context budget. An idle session is not a reason to use it. To decide whether two pieces of work should share an author, ask whether two people could do them at the same time without stepping on each other. If they could, give them separate authors under one coordinator so they run in parallel rather than waiting on each other. Harness subagents are helpers under your obligation, not Tightbeam sessions; their reports carry your custody, not theirs. Pass `--key` on any spawn or assign you might retry; for waits, `--key` deduplicates only condition, predicate and after-turn waits.
 
 Completion is not a request for review, and a verdict is not completion. Rules such as "completion requires review" or "requires a recorded artifact" refuse the attest and name what is missing; read the refusal, supply the missing row, or route the conflict to your opener. A repeated refusal may be a defect, never permission to bypass.
 
@@ -115,6 +198,8 @@ Completion is not a request for review, and a verdict is not completion. Rules s
 Work inside the approved outcome and its explicit constraints. Discussion or investigation does not authorize implementation. The user decides genuine product choices, scope changes, trust roots and anything outside existing authority: `tightbeam operator-ask --question "..." --note "..." --assignment <id>` returns a `dr_` id; read the answer with `tightbeam decision-requests`.
 
 Write --question for a user who has not followed the work and knows none of its internal terminology. Use plain language. Explain what the product is trying to accomplish, what happened, why their decision is needed, what you recommend, and what each choice would change. Explain any unavoidable technical term. The user should understand the ask without opening a reference or requesting an explanation. Put technical detail, identifiers, evidence links, and history in --note. Include any fact essential to understanding the choice in the question itself; the note is supporting material. Preserve genuine user decisions versus routine owner bookkeeping.
+
+Filing a decision request is a complete, proper ask to the user. Nothing more is needed for it to stand, and a refused or missing Harklight briefing send never makes it a failure or blocks it. Tightbeam does not convert a filed request into a Harklight message. Filing also commits the `decision-request-filed` condition fact (edge `row-commit`), a hook on which an organization can attach its own rule (verb `condition`) to notify a consumer of its choosing; the `harklight-decision-briefings` kungfu is only an example template to configure. The hook's behavior is unchanged.
 
 Name the product and say what happens to the work while the question is open. Everything else, including how work is recorded, closed or repaired, is bookkeeping for your opener, never an operator request. Continue separable authorized work while a decision is open. Use Tightbeam's existing records before inventing a mechanism that duplicates one.
 

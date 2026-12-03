@@ -18,19 +18,21 @@ defmodule Tightbeam.HarnessHealth do
     ConditionFacts,
     DB,
     EventLog,
-    ErrorDiagnostic,
     Gateway,
     Harness,
     HarnessProcess,
+    HarnessHealth.ModelRateLimit,
     Id,
     Ledger,
     Org,
     Wire.Payloads,
     Projection,
+    RecordFyis,
     Wakes
   }
 
   alias Tightbeam.DB.Txn
+  alias Tightbeam.HarnessHealth.CompactionObservation
 
   @failure_classes ~w(
     auth-dead rate-limit-dead adapter_unavailable model_unavailable task_crash
@@ -902,201 +904,38 @@ defmodule Tightbeam.HarnessHealth do
   def unavailable?(db \\ DB, harness, host),
     do: ConditionFacts.harness_unavailable?(db, harness, host)
 
-  @doc "Classify a terminal turn reason without collapsing auth and rate limiting."
-  @spec classify_turn_failure(term()) :: String.t() | nil
-  def classify_turn_failure(%{
-        "data" => %{"codexErrorInfo" => "usageLimitExceeded"}
-      }),
-      do: "rate-limit-dead"
+  @doc false
+  defdelegate classify_turn_failure(reason), to: Tightbeam.Harness.FailureEvidence
 
-  def classify_turn_failure(%{"data" => %{"errorKind" => "rate_limit"}}),
-    do: "rate-limit-dead"
-
-  def classify_turn_failure(:task_crash), do: "task_crash"
-  def classify_turn_failure({:task_crash, _}), do: "task_crash"
-  def classify_turn_failure(:interrupted_outcome_unknown), do: "interrupted-outcome-unknown"
-
-  def classify_turn_failure({:interrupted_outcome_unknown, _}),
-    do: "interrupted-outcome-unknown"
-
-  def classify_turn_failure(%{code: code})
-      when code in ["adapter_unavailable", "model_unavailable"],
-      do: code
-
-  def classify_turn_failure(%{"code" => code})
-      when code in ["adapter_unavailable", "model_unavailable"],
-      do: code
-
-  def classify_turn_failure(reason) do
-    evidence = reason |> evidence_text() |> String.downcase()
-
-    cond do
-      contains_any?(evidence, [
-        "interrupted: outcome unknown",
-        "interrupted-outcome-unknown",
-        "outcome unknown"
-      ]) ->
-        "interrupted-outcome-unknown"
-
-      contains_any?(evidence, ["task_crash", "turn task crash", "turn-task-crash"]) ->
-        "task_crash"
-
-      contains_any?(evidence, [
-        "model_unavailable",
-        "model unavailable",
-        "model is not available",
-        "unknown model",
-        "unsupported model"
-      ]) ->
-        "model_unavailable"
-
-      contains_any?(evidence, [
-        "adapter_unavailable",
-        "adapter unavailable",
-        "adapter for ",
-        "coordinator_unavailable",
-        "adapter boot",
-        "adapter died",
-        "adapter is degraded",
-        "noproc"
-      ]) ->
-        "adapter_unavailable"
-
-      contains_any?(evidence, [
-        "rate limit",
-        "rate_limit",
-        "ratelimit",
-        "too many requests",
-        "quota exceeded",
-        "usage limit",
-        "weekly limit",
-        "http 429",
-        "status 429",
-        "\"status\":429",
-        "\"status_code\":429",
-        "\"statuscode\":429",
-        "status_code\" => 429",
-        "statuscode\" => 429"
-      ]) ->
-        "rate-limit-dead"
-
-      contains_any?(evidence, [
-        "auth expired",
-        "authentication expired",
-        "authentication failed",
-        "authentication required",
-        "invalid token",
-        "expired token",
-        "token expired",
-        "token revoked",
-        "unauthorized",
-        "unauthenticated",
-        "http 401",
-        "status 401",
-        "\"status\":401",
-        "\"status_code\":401",
-        "\"statuscode\":401",
-        "status_code\" => 401",
-        "statuscode\" => 401"
-      ]) ->
-        "auth-dead"
-
-      true ->
-        nil
-    end
+  @doc false
+  def assess_turn_failure_in_txn(txn, session, turn, failed_stage, reason) do
+    Harness.assess_failure(session.harness, reason, %{
+      origin: :turn,
+      stage: failed_stage,
+      model: turn_model_in_txn(txn, turn.seq),
+      observed_at: System.system_time(:millisecond)
+    })
   end
-
-  # Codex's typed provider error makes this single rate-limit observation authoritative.
-  defp authoritative_provider_turn_failure?(%{harness: harness}, %{
-         "data" => %{"codexErrorInfo" => "usageLimitExceeded"}
-       }),
-       do: Tightbeam.Harness.parse!(to_string(harness)) == Tightbeam.Harness.Codex
-
-  defp authoritative_provider_turn_failure?(_session, _reason), do: false
-
-  # Health classification retains legacy text fallback for incident diagnosis.
-  # A replay uses the typed class only when it matches that diagnosis; otherwise
-  # the terminal failure takes the bounded unclassified-recovery path. Assistant
-  # output never reaches this function.
-  defp typed_redelivery_failure_class(:task_crash), do: "task_crash"
-  defp typed_redelivery_failure_class({:task_crash, _}), do: "task_crash"
-
-  defp typed_redelivery_failure_class(:interrupted_outcome_unknown),
-    do: "interrupted-outcome-unknown"
-
-  defp typed_redelivery_failure_class({:interrupted_outcome_unknown, _}),
-    do: "interrupted-outcome-unknown"
-
-  defp typed_redelivery_failure_class({:adapter_unavailable, _}), do: "adapter_unavailable"
-  defp typed_redelivery_failure_class(:adapter_unavailable), do: "adapter_unavailable"
-  defp typed_redelivery_failure_class(:model_unavailable), do: "model_unavailable"
-
-  defp typed_redelivery_failure_class(%{code: code} = reason)
-       when code in ["adapter_unavailable", "model_unavailable"],
-       do: classify_turn_failure(reason)
-
-  defp typed_redelivery_failure_class(%{"code" => code} = reason)
-       when code in ["adapter_unavailable", "model_unavailable"],
-       do: classify_turn_failure(reason)
-
-  defp typed_redelivery_failure_class(%{"status" => status} = reason)
-       when status in [401, 429],
-       do: classify_turn_failure(reason)
-
-  defp typed_redelivery_failure_class(%{status: status} = reason)
-       when status in [401, 429],
-       do: classify_turn_failure(reason)
-
-  defp typed_redelivery_failure_class(%{"status_code" => status} = reason)
-       when status in [401, 429],
-       do: classify_turn_failure(reason)
-
-  defp typed_redelivery_failure_class(%{status_code: status} = reason)
-       when status in [401, 429],
-       do: classify_turn_failure(reason)
-
-  defp typed_redelivery_failure_class(%{"statusCode" => status} = reason)
-       when status in [401, 429],
-       do: classify_turn_failure(reason)
-
-  defp typed_redelivery_failure_class(%{statusCode: status} = reason)
-       when status in [401, 429],
-       do: classify_turn_failure(reason)
-
-  defp typed_redelivery_failure_class(%{"data" => %{"codexErrorInfo" => "usageLimitExceeded"}}),
-    do: "rate-limit-dead"
-
-  defp typed_redelivery_failure_class(%{"data" => %{"errorKind" => "rate_limit"}}),
-    do: "rate-limit-dead"
-
-  defp typed_redelivery_failure_class(%{"message" => message, "data" => data} = reason)
-       when is_binary(message) and is_map(data) do
-    case classify_turn_failure(reason) do
-      # This class is admitted only from the protocol's typed carrier above.
-      # Text inside a generic error map is not enough to authorize a replay.
-      "interrupted-outcome-unknown" -> nil
-      failure_class when failure_class in @redeliverable_failure_classes -> failure_class
-      _ -> nil
-    end
-  end
-
-  defp typed_redelivery_failure_class(_reason), do: nil
 
   @doc "Record classified turn-failure evidence inside the turn's terminal transaction."
   @spec observe_turn_failure_in_txn(Txn.t(), map(), map(), term(), term()) ::
           nil | (-> :ok)
   def observe_turn_failure_in_txn(%Txn{} = txn, session, turn, failed_stage, reason) do
-    diagnostic = ErrorDiagnostic.of(reason)
-    reason = ErrorDiagnostic.classified(reason)
-    pre_request_refusal? = pre_request_model_selection_refusal?(failed_stage, reason, diagnostic)
+    assessment = assess_turn_failure_in_txn(txn, session, turn, failed_stage, reason)
+    record_turn_failure_in_txn(txn, session, turn, failed_stage, assessment)
+  end
 
-    case classify_turn_failure(reason) do
+  @doc false
+  def record_turn_failure_in_txn(txn, session, turn, failed_stage, assessment) do
+    replay_class = assessment.replay_class
+
+    case assessment.class do
       nil ->
         # The terminal failure path has no assistant output. Preserve a
         # message-bearing unclassified failure so the next successful turn on
         # this harness and host can act as the bounded recovery signal.
-        unless pre_request_refusal? do
-          Wakes.record_health_redelivery_source_in_txn(txn, turn.seq, "unclassified")
+        if replay_class do
+          Wakes.record_health_redelivery_source_in_txn(txn, turn.seq, replay_class)
         end
 
         nil
@@ -1118,101 +957,87 @@ defmodule Tightbeam.HarnessHealth do
             [] -> nil
           end
 
-        observed_at = System.system_time(:millisecond)
+        observed_at = assessment.observed_at
 
         evidence_kind =
-          if authoritative_provider_turn_failure?(session, reason),
+          if assessment.authoritative?,
             do: "authoritative-provider",
             else: "terminal-failure"
 
+        observation = %{
+          correlation_id: "harness-turn:#{turn.seq}:#{failure_class}",
+          harness: to_string(session.harness),
+          host: session.host,
+          failure_class: failure_class,
+          evidence_kind: evidence_kind,
+          session_key: turn.session_key,
+          assignment_id: assignment_id,
+          observed_at: observed_at,
+          cause: "stage=#{failed_stage} reason=#{assessment.detail}",
+          principal: turn.origin || "process:tightbeam"
+        }
+
         result =
-          observe_in_txn(txn, %{
-            correlation_id: "harness-turn:#{turn.seq}:#{failure_class}",
-            harness: to_string(session.harness),
-            host: session.host,
-            failure_class: failure_class,
-            evidence_kind: evidence_kind,
-            session_key: turn.session_key,
-            assignment_id: assignment_id,
-            observed_at: observed_at,
-            cause: "stage=#{failed_stage} reason=#{evidence_text(reason)}",
-            principal: turn.origin || "process:tightbeam"
-          })
+          case harness_scope_in_txn(txn, session, turn, observation, assessment.scope) do
+            :harness -> observe_in_txn(txn, observation)
+            :model -> {:model_scoped, nil}
+          end
 
-        unless pre_request_refusal? do
-          redelivery_failure_class =
-            case typed_redelivery_failure_class(reason) do
-              ^failure_class -> failure_class
-              _ -> "unclassified"
-            end
-
-          Wakes.record_health_redelivery_source_in_txn(
-            txn,
-            turn.seq,
-            redelivery_failure_class
-          )
+        if replay_class do
+          Wakes.record_health_redelivery_source_in_txn(txn, turn.seq, replay_class)
         end
 
-        Tightbeam.RateLimitReset.schedule_in_txn(txn, session, result, reason, observed_at)
+        Tightbeam.RateLimitReset.schedule_in_txn(txn, session, result, assessment.reset_at)
 
         after_harness_health_commit(result)
     end
   end
 
-  defp pre_request_model_selection_refusal?(:session, reason, diagnostic) do
-    selection_reason = model_application_reason(reason)
-    failure_class = classify_turn_failure(selection_reason)
+  # Model observations never feed harness-wide evidence, even when several
+  # separate models are limited. Account and authoritative signals still do.
+  defp harness_scope_in_txn(_txn, _session, _turn, _observation, :account), do: :harness
 
-    model_phase? =
-      match?({:model_apply_failed, _}, reason) or match?(%{"phase" => "model"}, diagnostic)
+  defp harness_scope_in_txn(txn, session, turn, observation, {:model, model}) do
+    ModelRateLimit.record_in_txn(txn, %{
+      harness: observation.harness,
+      host: session.host,
+      model: model,
+      session_key: turn.session_key,
+      assignment_id: observation.assignment_id,
+      turn_seq: turn.seq,
+      observed_at: observation.observed_at,
+      cause: observation.cause,
+      principal: principal_text(observation.principal)
+    })
 
-    # Model application can fail because the adapter or provider is down.
-    # Those failures still need recovery, even when the phase is model selection.
-    if failure_class in [
-         "auth-dead",
-         "rate-limit-dead",
-         "adapter_unavailable",
-         "task_crash",
-         "interrupted-outcome-unknown"
-       ] do
-      false
-    else
-      failure_class == "model_unavailable" or
-        (model_phase? and model_selection_response?(selection_reason)) or
-        model_refusal_text?(selection_reason)
-    end
+    EventLog.lifecycle_in_txn(
+      txn,
+      "harness_health_model_rate_limit",
+      turn.session_key,
+      JSON.encode!(%{
+        harness: observation.harness,
+        host: session.host,
+        model: model,
+        turnSeq: turn.seq,
+        correlationId: observation.correlation_id
+      })
+    )
+
+    :model
   end
 
-  defp pre_request_model_selection_refusal?(_failed_stage, _reason, _diagnostic), do: false
-
-  defp model_application_reason({:model_apply_failed, reason}),
-    do: model_application_reason(reason)
-
-  defp model_application_reason(reason), do: reason
-
-  # Invalid params identifies a rejected model-selection request. Other codes,
-  # including authentication-required (-32000), need model-specific evidence.
-  defp model_selection_response?(%{"code" => -32_602}), do: true
-  defp model_selection_response?(%{code: -32_602}), do: true
-  defp model_selection_response?(_reason), do: false
-
-  defp model_refusal_text?(%{"message" => message}) when is_binary(message),
-    do: model_refusal_text?(message)
-
-  defp model_refusal_text?(%{message: message}) when is_binary(message),
-    do: model_refusal_text?(message)
-
-  defp model_refusal_text?(reason) do
-    evidence = reason |> evidence_text() |> String.downcase()
-
-    contains_any?(evidence, [
-      "model_unavailable",
-      "model unavailable",
-      "model is not available",
-      "unknown model",
-      "unsupported model",
-      "invalid value for config option model"
-    ]) or Regex.match?(~r/\bmodel(?:\s+['"][^'"]+['"])?\s+not found\b/, evidence)
+  defp turn_model_in_txn(txn, turn_seq) do
+    case Txn.q(
+           txn,
+           """
+           SELECT COALESCE(t.model,s.model) FROM turns t
+           JOIN sessions s ON s.sessionKey=t.sessionKey WHERE t.seq=?1
+           """,
+           [turn_seq]
+         ) do
+      [[model]] -> model
+      [] -> nil
+    end
   end
 
   @doc "Record a terminal class whose owner is the lane or boot reconciler."
@@ -1270,6 +1095,9 @@ defmodule Tightbeam.HarnessHealth do
   def resolve_normal_turn_in_txn(%Txn{} = txn, session, turn) do
     harness = to_string(session.harness)
 
+    # A normal answer on a model releases that model's own rate-limit records.
+    ModelRateLimit.release_in_txn(txn, harness, session.host, turn.seq)
+
     Txn.q(
       txn,
       """
@@ -1321,7 +1149,7 @@ defmodule Tightbeam.HarnessHealth do
       session_key: nil,
       assignment_id: nil,
       observed_at: System.system_time(:millisecond),
-      cause: evidence_text(event),
+      cause: Tightbeam.Harness.FailureEvidence.evidence_text(event),
       principal: Keyword.get(opts, :principal, "process:tightbeam/provider"),
       conn_registry: Keyword.get(opts, :conn_registry, Tightbeam.ConnRegistry)
     })
@@ -1352,6 +1180,85 @@ defmodule Tightbeam.HarnessHealth do
       nil -> recognize_new_observation(txn, input)
       prior -> duplicate_or_refuse!(txn, prior, input, input.evidence_kind)
     end
+  end
+
+  @doc "Record a failed temporary compaction on its actual route before trying another."
+  def observe_compactor_failure(db, %{
+        context_id: context_id,
+        harness: harness,
+        host: host,
+        model: model,
+        reason: reason,
+        observed_at: observed_at
+      }) do
+    attempt = JSON.encode!([context_id, harness])
+
+    assessment =
+      Harness.assess_failure(harness, reason, %{
+        origin: :compactor,
+        model: model,
+        observed_at: observed_at
+      })
+
+    case assessment.class do
+      nil ->
+        nil
+
+      failure_class ->
+        if assessment.authoritative? do
+          {status, record} =
+            observe(db, %{
+              correlation_id: "switch-compaction:" <> attempt,
+              harness: harness,
+              host: host,
+              failure_class: failure_class,
+              evidence_kind: "authoritative-provider",
+              observed_at: observed_at,
+              cause: "compactor #{model}: account quota exhausted",
+              principal: "process:tightbeam"
+            })
+
+          %{
+            status: status,
+            incident_id: Map.get(record, :id),
+            observation_id: Map.fetch!(record, :observationId)
+          }
+        else
+          model_rate_limit =
+            if match?({:model, _}, assessment.scope) do
+              {:model, identity} = assessment.scope
+
+              ModelRateLimit.record_compactor_attempt(db, %{
+                harness: harness,
+                host: host,
+                model: identity.family,
+                model_context: identity.context,
+                compaction_attempt_key: attempt,
+                observed_at: observed_at,
+                cause: "compactor: provider limit explicitly named this model",
+                principal: "process:tightbeam"
+              })
+            end
+
+          observation =
+            CompactionObservation.record(
+              db,
+              attempt,
+              harness,
+              host,
+              model,
+              failure_class,
+              observed_at
+            )
+
+          Map.put(observation, :model_rate_limit, model_rate_limit)
+        end
+    end
+  end
+
+  @doc "Recent steering evidence from a temporary compactor, independent of lane admission."
+  def compactor_observation(db, harness, host, observed_at) do
+    CompactionObservation.recent(db, harness, host, observed_at - @evidence_window_ms)
   end
 
   @doc "Resolve one class-specific open incident on normal-turn success."
@@ -1657,8 +1564,27 @@ defmodule Tightbeam.HarnessHealth do
         [description_digest]
       )
 
-    if recurrence > 1 and outcome != "promotion_required",
-      do: raise(ArgumentError, "invalid_review_outcome")
+    promotion_case_id = promotion_case_id(txn, description_digest, recurrence)
+
+    # A recurring description with an open promotion case may still be
+    # reviewed with another outcome; the case stays linked and open, and the
+    # recurrence is stated as an FYI. With no open case this stays a refusal.
+    fyi =
+      cond do
+        recurrence > 1 and outcome != "promotion_required" and is_nil(promotion_case_id) ->
+          raise ArgumentError, "invalid_review_outcome"
+
+        recurrence > 1 and outcome != "promotion_required" ->
+          [
+            RecordFyis.line(
+              "incidents with this description have recurred #{recurrence} times and " <>
+                "promotion case #{promotion_case_id} is open; this review records #{outcome}"
+            )
+          ]
+
+        true ->
+          []
+      end
 
     if recurrence <= 1 and outcome == "promotion_required",
       do: raise(ArgumentError, "promotion_required")
@@ -1667,8 +1593,6 @@ defmodule Tightbeam.HarnessHealth do
       do: raise(ArgumentError, "invalid_review_outcome")
 
     cause = required_review_cause!(input)
-
-    promotion_case_id = promotion_case_id(txn, description_digest, recurrence)
 
     if recurrence > 1 and is_nil(promotion_case_id),
       do: raise(ArgumentError, "promotion_required")
@@ -1715,7 +1639,9 @@ defmodule Tightbeam.HarnessHealth do
       ["hhore_" <> Id.uuid4(), incident_id, reviewer, JSON.encode!(event), now(input)]
     )
 
+    :ok = RecordFyis.put_in_txn(txn, "harness_health_review", incident_id, fyi)
     result = %{incidentId: incident_id, state: "closed", outcome: outcome}
+    result = if fyi == [], do: result, else: Map.put(result, :fyi, fyi)
 
     store_other_idempotency(
       txn,
@@ -1834,6 +1760,7 @@ defmodule Tightbeam.HarnessHealth do
                 namedClass: named_class,
                 reviewAttestId: provenance.existing_review_attest_id || review_attest_id
               }
+              |> then(&promotion_fyi(txn, promotion_id, &1, provenance.fyi))
 
             [["closed", _named, _ref, _sha, _artifact, _attest, _first]] ->
               raise ArgumentError, "promotion_closed"
@@ -1883,12 +1810,21 @@ defmodule Tightbeam.HarnessHealth do
                 ]
               )
 
+              :ok =
+                RecordFyis.put_in_txn(
+                  txn,
+                  "harness_health_promotion",
+                  promotion_id,
+                  provenance.fyi
+                )
+
               %{
                 promotionId: promotion_id,
                 state: "closed",
                 namedClass: named_class,
                 reviewAttestId: review_attest_id
               }
+              |> then(&promotion_fyi(txn, promotion_id, &1, provenance.fyi))
 
             [] ->
               raise ArgumentError, "promotion_not_found"
@@ -1939,26 +1875,23 @@ defmodule Tightbeam.HarnessHealth do
       stored_review_attest_id
     ] = promotion
 
+    # H1: the closed row stores the spec artifact's path and hash and the
+    # cited reviewed-clean verdict, so those must exist and be well formed.
     spec =
       case Txn.q(
              txn,
              "SELECT kind,originPath,contentSha256,workItemId FROM artifacts WHERE artifactId=?1",
              [spec_artifact_id]
            ) do
-        [["spec", ref, sha, work_item_id]]
+        [[kind, ref, sha, work_item_id]]
         when is_binary(ref) and is_binary(sha) and is_binary(work_item_id) ->
           if sha256_digest?(sha),
-            do: %{spec_ref: ref, spec_sha256: sha, work_item_id: work_item_id},
+            do: %{kind: kind, spec_ref: ref, spec_sha256: sha, work_item_id: work_item_id},
             else: raise(ArgumentError, "invalid_promotion_close")
 
         _ ->
           raise ArgumentError, "invalid_promotion_close"
       end
-
-    unless Txn.q(txn, "SELECT specRefName,specRefSha256 FROM work_items WHERE id=?1", [
-             spec.work_item_id
-           ]) == [[spec.spec_ref, spec.spec_sha256]],
-           do: raise(ArgumentError, "invalid_promotion_close")
 
     review =
       case Txn.q(
@@ -1966,9 +1899,9 @@ defmodule Tightbeam.HarnessHealth do
              "SELECT kind,contentSha256,workItemId FROM artifacts WHERE artifactId=?1",
              [review_artifact_id]
            ) do
-        [["report", sha, work_item_id]] when is_binary(sha) and is_binary(work_item_id) ->
+        [[kind, sha, work_item_id]] when is_binary(sha) and is_binary(work_item_id) ->
           if sha256_digest?(sha),
-            do: %{content_sha256: sha, work_item_id: work_item_id},
+            do: %{kind: kind, content_sha256: sha, work_item_id: work_item_id},
             else: raise(ArgumentError, "invalid_promotion_close")
 
         _ ->
@@ -2005,19 +1938,11 @@ defmodule Tightbeam.HarnessHealth do
           raise ArgumentError, "invalid_promotion_close"
       end
 
-    unless attest.content_sha256 == review.content_sha256 and
-             commit_ref_matches?(attest.commit_refs, candidate_commit),
+    unless Regex.match?(~r/\A[0-9a-f]{40}\z/, candidate_commit) and
+             review_assignment_id != promotion_id,
            do: raise(ArgumentError, "invalid_promotion_close")
 
-    candidate_work_item_id = review_work_item_id(txn, review_assignment_id)
-
-    unless review_assignment_id != promotion_id and
-             is_binary(candidate_work_item_id) and
-             review.work_item_id == candidate_work_item_id and
-             spec.work_item_id == candidate_work_item_id and
-             review_bound_to_candidate?(txn, review_assignment_id, attest.reviewer_session),
-           do: raise(ArgumentError, "invalid_promotion_close")
-
+    # H4: the promotion's own two incidents must agree with its stored digest.
     unless is_binary(first_incident) and is_binary(second_incident) and
              first_incident != second_incident and
              Txn.q(
@@ -2027,23 +1952,27 @@ defmodule Tightbeam.HarnessHealth do
              ) == [[2]],
            do: raise(ArgumentError, "invalid_promotion_close")
 
-    source_sessions =
-      Txn.q(
-        txn,
-        "SELECT DISTINCT sessionKey FROM harness_health_observations WHERE id IN ((SELECT openObservationId FROM harness_health_incidents WHERE id=?1),(SELECT openObservationId FROM harness_health_incidents WHERE id=?2)) AND sessionKey IS NOT NULL",
-        [first_incident, second_incident]
-      )
-      |> List.flatten()
-
-    unless attest.reviewer_session not in source_sessions and
-             attest.reviewer_session != principal_session(input),
-           do: raise(ArgumentError, "invalid_promotion_close")
-
-    if input[:spec_ref] && input.spec_ref != spec.spec_ref,
-      do: raise(ArgumentError, "invalid_promotion_close")
-
-    if input[:spec_sha256] && input.spec_sha256 != spec.spec_sha256,
-      do: raise(ArgumentError, "invalid_promotion_close")
+    # H2 and H3: comparisons between the cited records are stated as FYIs.
+    facts =
+      promotion_record_facts(spec, spec_artifact_id, review, review_artifact_id, input) ++
+        promotion_review_facts(
+          txn,
+          attest,
+          review,
+          review_attest_id,
+          review_artifact_id,
+          review_assignment_id,
+          candidate_commit,
+          spec,
+          spec_artifact_id
+        ) ++
+        promotion_reviewer_facts(
+          txn,
+          attest.reviewer_session,
+          first_incident,
+          second_incident,
+          input
+        )
 
     existing_review_attest_id =
       if promotion_state == "closed" do
@@ -2059,43 +1988,191 @@ defmodule Tightbeam.HarnessHealth do
       end
 
     spec
+    |> Map.take([:spec_ref, :spec_sha256, :work_item_id])
     |> Map.put(:reviewer_session, attest.reviewer_session)
     |> Map.put(:reviewer_user, attest.reviewer_user)
     |> Map.put(:review_artifact_sha256, review.content_sha256)
     |> Map.put(:existing_review_attest_id, existing_review_attest_id)
+    |> Map.put(:fyi, facts |> Enum.uniq() |> Enum.map(&RecordFyis.line/1))
   end
 
-  defp review_bound_to_candidate?(txn, assignment_id, reviewer_session) do
+  # A close returns the FYIs recorded with the promotion's close, followed by
+  # any this request's own comparisons found that are not already among them.
+  defp promotion_fyi(txn, promotion_id, result, current) do
+    recorded =
+      txn
+      |> RecordFyis.list_many("harness_health_promotion", [promotion_id])
+      |> Map.get(promotion_id, [])
+
+    case Enum.uniq(recorded ++ current) do
+      [] -> result
+      fyi -> Map.put(result, :fyi, fyi)
+    end
+  end
+
+  defp promotion_record_facts(spec, spec_artifact_id, review, review_artifact_id, input) do
+    [
+      if(spec.kind != "spec",
+        do: "spec artifact #{spec_artifact_id} is recorded with kind #{spec.kind}, not spec"
+      ),
+      if(review.kind != "report",
+        do:
+          "review artifact #{review_artifact_id} is recorded with kind #{review.kind}, not report"
+      ),
+      if(input[:spec_ref] && input.spec_ref != spec.spec_ref,
+        do:
+          "this close names spec #{input.spec_ref}; spec artifact #{spec_artifact_id} is #{spec.spec_ref}"
+      ),
+      if(input[:spec_sha256] && input.spec_sha256 != spec.spec_sha256,
+        do:
+          "this close names spec sha256 #{input.spec_sha256}; " <>
+            "spec artifact #{spec_artifact_id} is sha256 #{spec.spec_sha256}"
+      )
+    ]
+    |> Enum.reject(&is_nil/1)
+  end
+
+  defp promotion_review_facts(
+         txn,
+         attest,
+         review,
+         review_attest_id,
+         review_artifact_id,
+         review_assignment_id,
+         candidate_commit,
+         spec,
+         spec_artifact_id
+       ) do
+    binding =
+      case Txn.q(txn, "SELECT specRefName,specRefSha256 FROM work_items WHERE id=?1", [
+             spec.work_item_id
+           ]) do
+        [[ref, sha]] when ref == spec.spec_ref and sha == spec.spec_sha256 ->
+          nil
+
+        [[nil, nil]] ->
+          "work item #{spec.work_item_id} binds no spec; " <>
+            "spec artifact #{spec_artifact_id} is #{spec.spec_ref} sha256 #{spec.spec_sha256}"
+
+        [[ref, sha]] ->
+          "work item #{spec.work_item_id} binds spec #{ref} sha256 #{sha}; " <>
+            "spec artifact #{spec_artifact_id} is #{spec.spec_ref} sha256 #{spec.spec_sha256}"
+      end
+
+    review_work_item_id = review_work_item_id(txn, review_assignment_id)
+
+    [
+      binding,
+      if(attest.content_sha256 != review.content_sha256,
+        do:
+          "review attest #{review_attest_id} cites sha256 #{attest.content_sha256}; " <>
+            "review artifact #{review_artifact_id} is sha256 #{review.content_sha256}"
+      ),
+      if(not commit_ref_matches?(attest.commit_refs, candidate_commit),
+        do:
+          "review attest #{review_attest_id} lists commits #{listed_commits(attest.commit_refs)}; " <>
+            "the candidate commit is #{candidate_commit}"
+      ),
+      cond do
+        is_nil(review_work_item_id) ->
+          "review assignment #{review_assignment_id} records no work item"
+
+        review.work_item_id != review_work_item_id ->
+          "review artifact #{review_artifact_id} is on work item #{review.work_item_id}; " <>
+            "review assignment #{review_assignment_id} is on work item #{review_work_item_id}"
+
+        true ->
+          nil
+      end,
+      if(is_binary(review_work_item_id) and spec.work_item_id != review_work_item_id,
+        do:
+          "spec artifact #{spec_artifact_id} is on work item #{spec.work_item_id}; " <>
+            "review assignment #{review_assignment_id} is on work item #{review_work_item_id}"
+      )
+    ]
+    |> Enum.reject(&is_nil/1)
+    |> Kernel.++(review_binding_facts(txn, review_assignment_id, attest, review_attest_id))
+  end
+
+  defp listed_commits(encoded) do
+    case is_binary(encoded) && JSON.decode(encoded) do
+      {:ok, [_ | _] = refs} ->
+        refs
+        |> Enum.map(fn ref -> if is_map(ref), do: ref["commit"], else: nil end)
+        |> Enum.reject(&is_nil/1)
+        |> case do
+          [] -> "none"
+          commits -> Enum.join(commits, ", ")
+        end
+
+      _ ->
+        "none"
+    end
+  end
+
+  # The review card is bound to the candidate when the verdict's author holds
+  # it, it reviews an assignment on its own work item, and that assignment is
+  # not itself a review card held by the reviewer.
+  defp review_binding_facts(txn, review_assignment_id, attest, review_attest_id) do
+    reviewer = attest.reviewer_session
+
     case Txn.q(
            txn,
            """
-           SELECT review.holderKey,review.state,review.workItemId,review.reviewsAssignmentId,
+           SELECT review.holderKey,review.workItemId,
                   candidate.id,candidate.holderKey,candidate.workItemId,candidate.reviewsAssignmentId
            FROM assignments review
-           JOIN assignments candidate ON candidate.id=review.reviewsAssignmentId
+           LEFT JOIN assignments candidate ON candidate.id=review.reviewsAssignmentId
            WHERE review.id=?1
            """,
-           [assignment_id]
+           [review_assignment_id]
          ) do
-      [
-        [
-          ^reviewer_session,
-          state,
-          review_work_item_id,
-          _parent,
-          _candidate_id,
-          candidate_holder,
-          candidate_work_item_id,
-          nil
-        ]
-      ]
-      when state in ["open", "closed"] and review_work_item_id == candidate_work_item_id and
-             candidate_holder != reviewer_session ->
-        true
+      [[_holder, _work_item, nil, _candidate_holder, _candidate_item, _candidate_reviews]] ->
+        ["review assignment #{review_assignment_id} does not review another assignment"]
 
-      _ ->
-        false
+      [[holder, work_item, candidate, candidate_holder, candidate_item, candidate_reviews]] ->
+        [
+          if(holder != reviewer,
+            do:
+              "review attest #{review_attest_id} was filed by session #{reviewer}; " <>
+                "review assignment #{review_assignment_id} is held by session #{holder}"
+          ),
+          if(work_item != candidate_item,
+            do:
+              "review assignment #{review_assignment_id} is on work item #{inspect_item(work_item)}; " <>
+                "assignment #{candidate} it reviews is on work item #{inspect_item(candidate_item)}"
+          ),
+          if(is_binary(candidate_reviews),
+            do:
+              "assignment #{candidate} that review assignment #{review_assignment_id} reviews is itself a review card"
+          ),
+          if(candidate_holder == reviewer,
+            do: "reviewer session #{reviewer} is also the candidate holder"
+          )
+        ]
+        |> Enum.reject(&is_nil/1)
     end
+  end
+
+  defp inspect_item(nil), do: "none"
+  defp inspect_item(work_item_id), do: work_item_id
+
+  defp promotion_reviewer_facts(txn, reviewer, first_incident, second_incident, input) do
+    source_facts =
+      for incident_id <- Enum.uniq([first_incident, second_incident]),
+          Txn.q(
+            txn,
+            "SELECT 1 FROM harness_health_observations WHERE id=(SELECT openObservationId FROM harness_health_incidents WHERE id=?1) AND sessionKey=?2",
+            [incident_id, reviewer]
+          ) == [[1]],
+          do: "reviewer session #{reviewer} is also the source session of incident #{incident_id}"
+
+    caller_facts =
+      if reviewer == principal_session(Map.get(input, :principal)),
+        do: ["reviewer session #{reviewer} is also the caller"],
+        else: []
+
+    source_facts ++ caller_facts
   end
 
   defp review_work_item_id(txn, assignment_id) do
@@ -2396,7 +2473,7 @@ defmodule Tightbeam.HarnessHealth do
     )
 
     if input.failure_class == "rate-limit-dead" do
-      HarnessProcess.begin_park_in_txn(txn, adapter_key(input.harness, input.host))
+      HarnessProcess.fence_in_txn(txn, adapter_key(input.harness, input.host))
     end
 
     snapshot_affected_work(txn, incident_id, input)
@@ -2407,6 +2484,10 @@ defmodule Tightbeam.HarnessHealth do
 
     observations_to_attach(txn, input)
     |> Enum.each(&attach_observation(txn, incident_id, &1))
+
+    if input.failure_class == "rate-limit-dead" do
+      Tightbeam.RateLimitReset.bind_in_txn(txn, incident_id)
+    end
 
     EventLog.lifecycle_in_txn(
       txn,
@@ -2496,12 +2577,7 @@ defmodule Tightbeam.HarnessHealth do
 
         if input.failure_class == "rate-limit-dead" do
           key = adapter_key(input.harness, input.host)
-
-          if input[:cycle_release] do
-            complete_recovery_park_if_unneeded_in_txn(txn, incident.id, input, key)
-          else
-            HarnessProcess.complete_park_in_txn(txn, key)
-          end
+          _ = HarnessProcess.release_rate_limit_fence_in_txn(txn, key)
         end
 
         if input[:cycle_release] == true do
@@ -2537,32 +2613,6 @@ defmodule Tightbeam.HarnessHealth do
            resolutionObservationId: observation_id
          })}
     end
-  end
-
-  defp complete_recovery_park_if_unneeded_in_txn(txn, incident_id, input, key) do
-    adapter_key = Atom.to_string(elem(key, 0)) <> ":shared@" <> elem(key, 2)
-
-    [[standing_reasons]] =
-      Txn.q(
-        txn,
-        """
-        SELECT
-          (SELECT COUNT(*) FROM harness_health_incidents
-            WHERE id != ?1 AND harness=?2 AND host=?3
-              AND failureClass='rate-limit-dead' AND state='open') +
-          (SELECT COUNT(*) FROM harness_processes
-            WHERE adapterKey=?4
-              AND state IN ('launching','running','park_requested','kill_failed')
-              AND resolvedAt IS NULL)
-        """,
-        [incident_id, input.harness, input.host, adapter_key]
-      )
-
-    if standing_reasons == 0 do
-      HarnessProcess.complete_park_in_txn(txn, key)
-    end
-
-    :ok
   end
 
   defp distinct_sessions(txn, input) do
@@ -4564,18 +4614,6 @@ defmodule Tightbeam.HarnessHealth do
 
   defp strip_publication(detail) when is_map(detail),
     do: Map.delete(detail, :notice_publication)
-
-  defp contains_any?(text, patterns), do: Enum.any?(patterns, &String.contains?(text, &1))
-
-  defp evidence_text(evidence) when is_binary(evidence), do: evidence
-
-  defp evidence_text(evidence) do
-    try do
-      JSON.encode!(evidence)
-    rescue
-      _ -> inspect(evidence, limit: 50, printable_limit: 4_000)
-    end
-  end
 
   defp transaction!(db, fun) do
     case DB.transaction(db, fun) do

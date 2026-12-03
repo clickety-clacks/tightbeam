@@ -34,7 +34,7 @@ Cursor is API-key-only in Tightbeam. There is no subscription login; the CLI
 requires `--api-key` and reads the key from stdin. At launch the harness injects
 `CURSOR_API_KEY` with `AGENT_CLI_CREDENTIAL_STORE=memory` — the uniform
 file-backed-cred + env-injection model. Cursor placement is gateway-local only;
-see `priv/kungfu/agentic-engineering/guidance/harness-support.md`.
+see `priv/skills/tightbeam-harnesses/SKILL.md`.
 
 `--api-key` will not read from a terminal — a key typed at a prompt lands in
 shell scrollback.
@@ -203,7 +203,7 @@ Login status and file presence are not liveness.
 Run these checks when model-catalog or credential-home code changes. They use
 fixture credentials and never contact a provider.
 
-0. Complete the README's [From source](../README.md#from-source) setup through
+0. Complete the [development setup](DEVELOPMENT.md#from-source) through
    the release CLI build.
 
    PASS: every prerequisite command exits zero, including `mix deps.get` and

@@ -7,6 +7,70 @@ defmodule Tightbeam.RowReactions do
   alias Tightbeam.RowReactions.{Cutover, Notice, Snapshot, Store}
   require Logger
 
+  defmodule CapturedAssignmentStartInvalid do
+    defexception [
+      :assignment_id,
+      :selected_turn_seq,
+      :historical_source_seq,
+      :reason,
+      message: "inconsistent captured assignment start"
+    ]
+  end
+
+  def observe_work_item_in_txn(txn, id, operation, source, before, transition \\ nil) do
+    Cutover.adopt(txn)
+
+    after_row =
+      Snapshot.current(txn, %{"kind" => "work_item_observation", "workItemId" => id}, %{})[
+        "work_item"
+      ]
+
+    if after_row do
+      event = %{
+        "id" => "work-item:#{id}:#{operation}:#{source.kind}:#{source[:generation] || source.id}",
+        "org" => after_row["ownerUserId"],
+        "kind" => "work_item_observation",
+        "workItemId" => id,
+        "operation" => operation,
+        "at" => source[:at] || after_row["createdAt"],
+        "generation" => source[:generation] || source.id,
+        "source" => stringify(Map.take(source, [:kind, :id])),
+        "principal" => observation_principal(source[:principal]),
+        "before" =>
+          Map.merge(before || %{}, %{
+            "workItem" => source[:work_item_before],
+            "sourceRow" => source[:before]
+          }),
+        "after" => after_row,
+        "sourceAfter" => source[:after],
+        "transition" => if(transition, do: JSON.decode!(JSON.encode!(transition)))
+      }
+
+      # Expressions and durable replay must see the same nested key types.
+      event = event |> JSON.encode!() |> JSON.decode!()
+
+      # A repeated observation reads its captured event, rather than inventing
+      # another occurrence or changing the occurrence timestamp.
+      event =
+        case Store.event(txn, event["org"], event["id"]) do
+          {stored, _} -> stored
+          nil -> event
+        end
+
+      admit(txn, event)
+    else
+      []
+    end
+  end
+
+  defp observation_principal({kind, id}) when kind in [:user, :session, :process],
+    do: %{"kind" => Atom.to_string(kind), "id" => id}
+
+  defp observation_principal({:remedy, %{statute: statute, action: action, owner: owner}}),
+    do: %{"kind" => "remedy", "id" => statute, "action" => action, "ownerUserId" => owner}
+
+  defp observation_principal(nil), do: nil
+
   def harness_health_hold_in_txn(
         txn,
         incident_id,
@@ -180,6 +244,160 @@ defmodule Tightbeam.RowReactions do
     event
   end
 
+  # The occurrence is assignment-wide, including an election with no actions.
+  # Check its immutable source rather than rebuilding it from current custody.
+  defp captured_assignment_start?(txn, assignment_id, selected_turn_seq) do
+    assignment = Snapshot.assignment(txn, assignment_id)
+    org = assignment_owner!(txn, assignment)
+    id = "assignment-start:" <> assignment_id
+
+    # The database read remains outside interpretation: writer failures are not
+    # selected-claim refusals. Only one successfully read capture is decoded here.
+    case Txn.q(txn, "SELECT event,facts FROM row_reaction_events WHERE org=?1 AND eventId=?2", [
+           org,
+           id
+         ]) do
+      [] ->
+        false
+
+      [[encoded_event, encoded_facts]] ->
+        {event, turn, seq} =
+          decode_assignment_start_capture!(
+            encoded_event,
+            encoded_facts,
+            assignment_id,
+            selected_turn_seq
+          )
+
+        delivery =
+          if is_map(turn),
+            do: %{
+              "wakeId" => turn["wakeId"],
+              "assignmentId" => assignment_id,
+              "sessionKey" => turn["sessionKey"],
+              "deliveredTurnSeq" => seq
+            }
+
+        valid =
+          is_map(turn) and is_integer(seq) and
+            event["id"] == id and event["org"] == org and event["kind"] == "assignment_start" and
+            event["generation"] == seq and event["source"]["kind"] == "turn" and
+            event["at"] == turn["startedAt"] and turn["seq"] == seq and
+            turn["assignmentId"] == assignment_id and turn["status"] == "running" and
+            event["principal"] == %{"kind" => "process", "id" => "tightbeam"} and
+            event["before"] == %{
+              "status" => "queued",
+              "turn" => turn |> Map.delete("startedAt") |> Map.put("status", "queued"),
+              "delivery" => delivery
+            } and
+            get_in(event, ["after", "status"]) == "running" and
+            get_in(event, ["after", "delivery"]) == delivery and
+            get_in(event, ["after", "assignment", "id"]) == assignment_id and
+            get_in(event, ["after", "assignment", "holderKey"]) == turn["sessionKey"] and
+            Txn.q(
+              txn,
+              "SELECT sessionKey,createdAt,startedAt,assignmentId,wakeId FROM turns WHERE seq=?1",
+              [seq]
+            ) ==
+              [
+                [
+                  turn["sessionKey"],
+                  turn["createdAt"],
+                  turn["startedAt"],
+                  assignment_id,
+                  turn["wakeId"]
+                ]
+              ]
+
+        unless valid do
+          raise CapturedAssignmentStartInvalid,
+            assignment_id: assignment_id,
+            selected_turn_seq: selected_turn_seq,
+            historical_source_seq: seq,
+            reason: :captured_start_invariant
+        end
+
+        true
+    end
+  end
+
+  @doc false
+  def decode_assignment_start_capture!(
+        encoded_event,
+        encoded_facts,
+        assignment_id,
+        selected_turn_seq
+      ) do
+    decoded_event = decode_capture_json(encoded_event)
+    decoded_facts = decode_capture_json(encoded_facts)
+
+    case {decoded_event, decoded_facts} do
+      {{:ok, %{"source" => source, "after" => after_state} = event}, {:ok, _facts}}
+      when is_map(source) and is_map(after_state) ->
+        case after_state do
+          %{"turn" => turn, "assignment" => assignment}
+          when is_map(turn) and is_map(assignment) ->
+            {event, turn, source["id"]}
+
+          _ ->
+            reject_capture_shape!(assignment_id, selected_turn_seq, source["id"])
+        end
+
+      _ ->
+        reject_capture_shape!(assignment_id, selected_turn_seq, nil)
+    end
+  end
+
+  defp decode_capture_json(value) when is_binary(value), do: JSON.decode(value)
+  defp decode_capture_json(_value), do: {:error, :not_json_text}
+
+  defp reject_capture_shape!(assignment_id, selected_turn_seq, historical_seq) do
+    raise CapturedAssignmentStartInvalid,
+      assignment_id: assignment_id,
+      selected_turn_seq: selected_turn_seq,
+      historical_source_seq: if(is_integer(historical_seq), do: historical_seq),
+      reason: :captured_start_interpretation
+  end
+
+  # Old turns can mention an assignment without having held it. Reconstruct
+  # holder custody at their start rather than counting every reference. A tied
+  # timestamp cannot prove which side of a transfer a legacy start occurred on;
+  # keep that case non-retrospective instead of manufacturing a new election.
+  defp historical_holder_start(txn, assignment_id, holder, session, started_at) do
+    moves =
+      Txn.q(
+        txn,
+        """
+        SELECT e.ts,json_extract(e.detail,'$.fromSessionKey'),
+               json_extract(e.detail,'$.toSessionKey'),
+               json_extract(b.value,'$.holderKey'),json_extract(a.value,'$.holderKey')
+        FROM lifecycle_events e,
+             json_each(e.detail,'$.before.assignments') b,
+             json_each(e.detail,'$.after.assignments') a
+        WHERE e.kind='session_custody_transferred' AND e.ts>=?1
+          AND json_extract(b.value,'$.id')=?2 AND json_extract(a.value,'$.id')=?2
+          AND json_extract(b.value,'$.holderKey')!=json_extract(a.value,'$.holderKey')
+        ORDER BY e.id DESC
+        """,
+        [started_at, assignment_id]
+      )
+
+    historical =
+      Enum.reduce_while(moves, holder, fn
+        [at, from, to, from, to], current when at > started_at and to == current ->
+          {:cont, from}
+
+        _, _ ->
+          {:halt, :unknown}
+      end)
+
+    cond do
+      historical == :unknown -> :unknown
+      historical == session -> :eligible
+      true -> :ineligible
+    end
+  end
+
   def turn_started_in_txn(txn, seq) do
     Cutover.adopt(txn)
 
@@ -220,27 +438,33 @@ defmodule Tightbeam.RowReactions do
              (is_nil(wake_id) or
                 (wake_assignment_id == assignment_id and wake_session == session and
                    wake_seq == seq)) ->
-        [[started_count]] =
-          Txn.q(
-            txn,
-            """
-            -- Keep this assignment-scoped probe on the assignment index. Without
-            -- the pin SQLite may choose turns_session and scan the holder's full
-            -- turn history for every assignment-bound start.
-            SELECT COUNT(*) FROM turns t INDEXED BY turns_assignment_id
-            LEFT JOIN wakes w ON w.wakeId=t.wakeId
-            JOIN assignments a ON a.id=t.assignmentId
-            WHERE t.assignmentId=?1 AND t.startedAt IS NOT NULL
-              AND (t.startedAt<?2 OR (t.startedAt=?2 AND t.seq<=?3))
-              AND t.sessionKey=a.holderKey
-              AND (t.wakeId IS NULL OR
-                   (w.assignmentId=t.assignmentId AND w.sessionKey=t.sessionKey
-                    AND w.deliveredTurnSeq=t.seq))
-            """,
-            [assignment_id, started_at, seq]
-          )
+        captured = captured_assignment_start?(txn, assignment_id, seq)
 
-        if started_count == 1 do
+        prior_start? =
+          if captured do
+            true
+          else
+            Txn.q(
+              txn,
+              """
+              SELECT t.sessionKey,t.startedAt
+              FROM turns t INDEXED BY turns_assignment_id
+              LEFT JOIN wakes w ON w.wakeId=t.wakeId
+              WHERE t.assignmentId=?1 AND t.startedAt IS NOT NULL AND t.seq!=?3
+                AND (t.startedAt<?2 OR (t.startedAt=?2 AND t.seq<?3))
+                AND (t.wakeId IS NULL OR
+                     (w.assignmentId=t.assignmentId AND w.sessionKey=t.sessionKey
+                      AND w.deliveredTurnSeq=t.seq))
+              """,
+              [assignment_id, started_at, seq]
+            )
+            |> Enum.any?(fn [prior_session, prior_at] ->
+              historical_holder_start(txn, assignment_id, holder, prior_session, prior_at) !=
+                :ineligible
+            end)
+          end
+
+        if not prior_start? do
           assignment = Snapshot.assignment(txn, assignment_id)
 
           turn = %{
@@ -320,7 +544,13 @@ defmodule Tightbeam.RowReactions do
   end
 
   def admit(txn, event) do
-    facts = event_scope_facts(event, Snapshot.current(txn, event, %{}))
+    facts =
+      event_scope_facts(
+        txn,
+        event,
+        Snapshot.subtree_facts(txn, event, Snapshot.current(txn, event, %{}))
+      )
+
     actions = Store.admit(txn, event, facts)
     Enum.each(actions, &execute_action(txn, event, &1, event["at"]))
     Store.actions(txn, event["org"], event["id"])
@@ -330,6 +560,8 @@ defmodule Tightbeam.RowReactions do
     case DB.transaction(db, fn txn ->
            if ready?(txn) do
              Cutover.adopt(txn)
+             superseded = Store.resume_unloaded_rail_holds(txn)
+             for event <- superseded, do: reconcile_safely(txn, event)
              for {event, _} <- Store.pending_events(txn), do: reconcile_safely(txn, event)
              RecoverySchedule.reconcile_open_holds_in_txn(txn, System.system_time(:millisecond))
            end
@@ -394,6 +626,7 @@ defmodule Tightbeam.RowReactions do
             SELECT DISTINCT a.org,a.eventId FROM row_reaction_actions a
             JOIN row_reaction_events e ON e.org=a.org AND e.eventId=a.eventId
             WHERE a.status='pending' AND (json_extract(e.event,'$.terminal.work_item_id')=?1
+              OR json_extract(e.event,'$.workItemId')=?1
               OR EXISTS (SELECT 1 FROM json_each(e.facts,'$.terminal_sources') s
                 WHERE json_extract(s.value,'$.workItemId')=?1))
             """,
@@ -439,7 +672,11 @@ defmodule Tightbeam.RowReactions do
     {_event, original} = Store.event(txn, event["org"], event["id"])
 
     facts =
-      event_scope_facts(event, Snapshot.current(txn, event, original))
+      event_scope_facts(
+        txn,
+        event,
+        Snapshot.subtree_facts(txn, event, Snapshot.current(txn, event, original))
+      )
       |> Map.put("transition", transition)
       |> Map.put(
         "reaction_actions",
@@ -659,7 +896,7 @@ defmodule Tightbeam.RowReactions do
   defp attest_principal(_attest, principal),
     do: raise(ArgumentError, "attest source has unsupported principal: #{inspect(principal)}")
 
-  defp event_scope_facts(event, facts) do
+  defp event_scope_facts(txn, event, facts) do
     record_keys =
       case event["kind"] do
         "assignment" ->
@@ -695,6 +932,87 @@ defmodule Tightbeam.RowReactions do
     facts
     |> Map.put("scope_participant_archetypes", participant_archetypes)
     |> Map.put("scope_record_session_groups", record_groups)
+    |> put_subtree_facts(txn, event, participant_keys)
+  end
+
+  # Subtree rules read who holds which role now and where the work's owner
+  # sits in the session tree. They are recomputed at every evaluation,
+  # including the re-check before a delayed notice is delivered, and are never
+  # stored with the event.
+  defp put_subtree_facts(facts, txn, event, participant_keys) do
+    if Tightbeam.FeatureFlags.subtree_rules?() do
+      main = Tightbeam.Org.personal_session_key(event["org"])
+      anchors = active_anchors(txn, main)
+
+      Map.put(facts, Tightbeam.RowReactions.Plan.subtree_facts_key(), %{
+        "participants" => participant_keys,
+        "role_bindings" => Tightbeam.SubtreeScope.role_bindings(txn),
+        "anchors" => anchors,
+        "holder_archetypes" =>
+          Map.new(anchors, fn {_, anchor} ->
+            {anchor["session_key"], anchor["archetype"]}
+          end),
+        "owner_lineage" =>
+          case Tightbeam.SubtreeScope.work_owner(txn, subtree_refs(event)) do
+            key when is_binary(key) -> Tightbeam.SubtreeScope.lineage(txn, key)
+            _ -> []
+          end
+      })
+    else
+      facts
+    end
+  end
+
+  defp active_anchors(txn, main) do
+    Txn.q(
+      txn,
+      """
+      SELECT r.name, s.sessionKey, s.displayName, s.archetype FROM roles r
+      JOIN sessions s ON s.sessionKey = r.boundSessionKey
+      WHERE s.state = 'active'
+      UNION ALL
+      SELECT NULL, sessionKey, displayName, archetype FROM sessions
+      WHERE sessionKey = ?1 AND state = 'active'
+      """,
+      [main]
+    )
+    |> Map.new(fn [role, key, name, archetype] ->
+      {role, %{"session_key" => key, "name" => name, "archetype" => archetype}}
+    end)
+  end
+
+  defp subtree_refs(event) do
+    caller =
+      if get_in(event, ["principal", "kind"]) == "session",
+        do: get_in(event, ["principal", "id"])
+
+    assignment_id =
+      case event["kind"] do
+        "assignment" ->
+          get_in(event, ["terminal", "assignment_id"])
+
+        kind when kind in ["assignment_attest", "assignment_start"] ->
+          get_in(event, ["after", "assignment", "id"])
+
+        "wake_delivery" ->
+          get_in(event, ["after", "assignmentId"])
+
+        _ ->
+          nil
+      end
+
+    work_item_id =
+      case event["kind"] do
+        "work_item_observation" -> event["workItemId"]
+        "assignment" -> get_in(event, ["terminal", "work_item_id"])
+        _ -> nil
+      end
+
+    %{
+      assignment_id: assignment_id,
+      work_item_id: work_item_id,
+      caller: caller || get_in(event, ["delivery", "sessionKey"])
+    }
   end
 
   defp stringify(map),

@@ -73,13 +73,41 @@ defmodule Tightbeam.Wire.Router do
     WorkState
   }
 
-  alias Tightbeam.Wire.{ChangeSocket, Payloads, Socket}
+  alias Tightbeam.Wire.{ChangeSocket, CommandContract, Payloads, Socket, UnknownParams}
   alias Tightbeam.{ModelCatalog, StateResources}
 
   Module.register_attribute(__MODULE__, :agent_verbs, persist: true)
 
-  @read_marker_verbs ~w(read-marker-set read-marker-clear)
-  @agent_verbs ~w(ask answer return wake condition facts-read artifact-record artifact-get artifacts memento-set mementos harklight-send harklight-revise harklight-retract harklight-settle harklight-listener-restore harklight-cover harklight-retry harklight-briefings-catchup harklight-follow spawn session-reparent session-po-set retire retire-withdraw critical inspect cancel settle-turn tune approve-device deny-device revoke-device promote-user add-user config register-host host-env-set host-env-list host-env-unset host-toolchain-set update-clients identity-edit identity-status identity-relearn identity-repoint learn unlearn kungfu-list kungfu-setup sentinel-enable sentinel-disable sentinel-list sentinel-events sentinel-post sentinel-subscribe sentinel-subscriptions sentinel-unsubscribe identity-apply kungfu-scaffold onboard role-create role-bind role-rm role-list assign dispatch assignment-get attest attests check-attest revoke-assignment reopen-assignment repair-assignment assignments work-item-create work-item-handoff work-item-get breathing work-item-trace work-item-list work-item-update work-item-icebox work-item-reopen work-item-close work-item-fail rule waive revoke-waiver withdraw operator-ask operator-rule operator-withdraw decision-requests decision-request transcript attend execution-map execution-map-select toplines topline topline-create topline-update topline-close topline-reopen topline-link-work topline-unlink-work topline-concern-create topline-concern-link-work topline-concern-unlink-work topline-work-leave-unlinked topline-placement-list harness-processes harness-process-settle)
+  Module.register_attribute(__MODULE__, :read_marker_verbs, persist: true)
+
+  # Read by the wire command description's tests, which prove each described verb
+  # against these hand-written lists.
+  Module.register_attribute(__MODULE__, :people_verbs, persist: true)
+  Module.register_attribute(__MODULE__, :non_target_verbs, persist: true)
+  Module.register_attribute(__MODULE__, :param_keys, persist: true)
+  Module.register_attribute(__MODULE__, :param_aliases, persist: true)
+  Module.register_attribute(__MODULE__, :substrate_only_params, persist: true)
+
+  # Described commands take their router entries from priv/wire_commands.json alone;
+  # the hand-written lists below hold the commands described nowhere else yet. A
+  # described verb listed in them is dropped by CommandContract.override/3.
+  @described (case CommandContract.router_entries() do
+                {:ok, entries} ->
+                  entries
+
+                {:error, reason} ->
+                  raise CompileError,
+                    description: "priv/wire_commands.json: #{reason}"
+              end)
+
+  @read_marker_verbs CommandContract.override(
+                       ~w(read-marker-set read-marker-clear),
+                       @described,
+                       :read_marker_verbs
+                     )
+  @people_verbs ~w(people-send people-update people-reply people-withdraw people-status people-collect people-report people-event people-lookup people-wait)
+  @agent_verbs ~w(ask answer return wake condition facts-read artifact-record artifact-get artifacts memento-set mementos harklight-send harklight-read harklight-ack harklight-reply harklight-result harklight-progress harklight-revise harklight-retract harklight-settle harklight-listener-restore harklight-briefings-catchup harklight-follow spawn session-reparent session-po-set retire retire-withdraw critical inspect cancel settle-turn resume-claim tune approve-device deny-device revoke-device promote-user add-user config register-host host-env-set host-env-list host-env-unset host-toolchain-set update-clients identity-edit identity-status identity-relearn identity-repoint learn unlearn kungfu-list kungfu-setup sentinel-enable sentinel-disable sentinel-list sentinel-events sentinel-post sentinel-subscribe sentinel-subscriptions sentinel-unsubscribe identity-apply kungfu-scaffold onboard role-create role-bind role-rm role-list assign dispatch assignment-get attest attests check-attest revoke-assignment reopen-assignment repair-assignment assignments work-item-create work-item-handoff work-item-wait work-item-wait-withdraw work-item-get breathing work-item-trace work-item-list work-item-update work-item-icebox work-item-reopen work-item-close work-item-fail rule rule-set rule-withdraw rule-show waive revoke-waiver withdraw operator-ask operator-rule operator-withdraw decision-requests decision-request transcript attend execution-map execution-map-select toplines topline topline-create topline-update topline-close topline-reopen topline-link-work topline-unlink-work topline-concern-create topline-concern-link-work topline-concern-unlink-work topline-work-leave-unlinked topline-placement-list harness-processes harness-process-settle)
+  @agent_verbs @agent_verbs ++ @people_verbs
   @agent_verbs @agent_verbs ++
                  [
                    "assess_attachments",
@@ -90,6 +118,10 @@ defmodule Tightbeam.Wire.Router do
                    "fact-producer-claim",
                    "fact-producers",
                    "artifact-content-fetch",
+                   "artifact-content-capacity",
+                   "artifact-content-promote",
+                   "workspace-cleanup",
+                   "holder-prod-report",
                    "assignment-commitref-correct",
                    "harness-health-observe-other",
                    "harness-health-resolve-other",
@@ -101,6 +133,11 @@ defmodule Tightbeam.Wire.Router do
                    "subtree-guidance-withdraw",
                    "subtree-guidance-show"
                  ]
+  @agent_verbs CommandContract.override(@agent_verbs, @described, :agent_verbs)
+
+  # Verbs whose description is strict refuse parameters they do not know; every
+  # other verb keeps them and reports them (Tightbeam.Wire.UnknownParams).
+  @strict_verbs @described.strict_verbs
 
   @max_upload_bytes 32 * 1024 * 1024
   @state_malformed_percent_escape ~r/%(?![0-9A-Fa-f]{2})/
@@ -296,7 +333,7 @@ defmodule Tightbeam.Wire.Router do
       "version" => Tightbeam.CliCompatibility.required_version(),
       "build" => Tightbeam.BuildStamp.build(),
       "sha" => Tightbeam.BuildStamp.sha(),
-      "features" => ["stale-turn-settlement-v1"],
+      "features" => ["stale-turn-settlement-v1", "transcript-filters-v1"],
       "adapters" => snapshot.adapters,
       "adaptersAsOf" => snapshot.as_of,
       "diagnostics" => diagnostic_health(),
@@ -312,20 +349,17 @@ defmodule Tightbeam.Wire.Router do
       "writeFailures" => health.write_failures,
       "lastFailureAt" => health.last_failure_at,
       "droppedRecords" => health.dropped_records,
+      "oversizeDrops" => health.oversize_drops,
+      "ingressFullDrops" => health.ingress_full_drops,
       "lastDropAt" => health.last_drop_at
     }
   end
 
   get "/harnesses" do
     with {:ok, _auth} <- cli_auth(conn) do
-      bytes =
-        "[" <>
-          Enum.map_join(Tightbeam.Harness.all(), ",", & &1.wire_projection()) <>
-          "]"
-
       conn
       |> Plug.Conn.put_resp_content_type("application/json")
-      |> Plug.Conn.send_resp(200, bytes)
+      |> Plug.Conn.send_resp(200, Tightbeam.Harness.cli_registry())
     else
       {:error, status, code, message} ->
         error(conn, status, code, message)
@@ -341,7 +375,7 @@ defmodule Tightbeam.Wire.Router do
 
   post "/agent/dispatch" do
     with {:ok, auth} <- agent_dispatch_auth(conn) do
-      with_json(conn, fn body, conn ->
+      with_agent_body(conn, fn body, conn ->
         cond do
           body["verb"] == "post" and auth == :org ->
             dispatch_rest_post(conn, auth, body)
@@ -361,7 +395,8 @@ defmodule Tightbeam.Wire.Router do
                  :ok <- allowed_agent_verb(verb, auth),
                  {:ok, origin, principal} <- agent_identity(body, auth, conn),
                  {:ok, session_key, target_meta} <- typed_target(verb, body, conn),
-                 :ok <- visible_cancel_target(verb, session_key, principal, conn) do
+                 :ok <- visible_cancel_target(verb, session_key, principal, conn),
+                 :ok <- unknown_params(verb, body["params"], auth, conn) do
               call = %{
                 verb: verb,
                 origin: origin,
@@ -382,24 +417,27 @@ defmodule Tightbeam.Wire.Router do
 
               call =
                 case {verb, principal} do
-                  {"artifact-content-fetch", {:session, session_key}} ->
+                  {verb, {:session, session_key}}
+                  when verb in ["artifact-content-fetch", "artifact-content-promote"] ->
                     Map.put(call, :rest_principal, %{
                       kind: "session",
                       id: session_key,
                       is_admin: false
                     })
 
-                  {"artifact-content-fetch", {:process, name}} ->
+                  {verb, {:process, name}}
+                  when verb in ["artifact-content-fetch", "artifact-content-promote"] ->
                     Map.put(call, :rest_principal, %{kind: "process", id: name, is_admin: true})
 
-                  {"artifact-content-fetch", {:user, user_id}} ->
+                  {verb, {:user, user_id}}
+                  when verb in ["artifact-content-fetch", "artifact-content-promote"] ->
                     Map.put(call, :rest_principal, state_principal_view({:user, user_id}, conn))
 
                   _ ->
                     call
                 end
 
-              dispatch_response(conn, call, 200, &%{"result" => &1})
+              dispatch_with_artifact_upload(conn, call)
             else
               {:error, status, code, message} ->
                 error(conn, status, code, message)
@@ -415,6 +453,52 @@ defmodule Tightbeam.Wire.Router do
 
       {:error, status, code, message, diagnostic} ->
         error(conn, status, code, message, diagnostic)
+    end
+  end
+
+  defp with_agent_body(conn, fun) do
+    case Plug.Conn.get_req_header(conn, "x-tightbeam-artifact-record") do
+      [] ->
+        with_json(conn, fun)
+
+      [metadata] ->
+        with {:ok, json} <- Base.url_decode64(metadata, padding: false),
+             {:ok, %{"verb" => "artifact-record", "params" => params} = body}
+             when is_map(params) <- JSON.decode(json),
+             false <- Map.has_key?(params, "contentBase64"),
+             origin when is_binary(origin) and origin != "" <- params["originPath"] do
+          fun.(body, Plug.Conn.put_private(conn, :artifact_body_upload, true))
+        else
+          _ -> error(conn, 400, "invalid_artifact_upload", "expected artifact record metadata")
+        end
+
+      _ ->
+        error(conn, 400, "invalid_artifact_upload", "expected one artifact metadata header")
+    end
+  end
+
+  defp dispatch_with_artifact_upload(conn, call) do
+    if conn.private[:artifact_body_upload] do
+      case deps(conn)[:artifact_blob_store] do
+        nil ->
+          error(conn, 503, "artifact_store_unavailable")
+
+        store ->
+          case Tightbeam.ArtifactCapture.upload(conn, store, call.params) do
+            {%{custody: _} = capture, conn} ->
+              dispatch_response(
+                conn,
+                Map.put(call, :artifact_capture, capture),
+                200,
+                &%{"result" => &1}
+              )
+
+            {%{code: _} = result, conn} ->
+              dispatch_error(conn, call, 400, result)
+          end
+      end
+    else
+      dispatch_response(conn, call, 200, &%{"result" => &1})
     end
   end
 
@@ -460,6 +544,17 @@ defmodule Tightbeam.Wire.Router do
 
       {:error, status, code, message, diagnostic} ->
         error(conn, status, code, message, diagnostic)
+    end
+  end
+
+  get "/api/setup-readiness" do
+    with {:ok, %{is_admin: true}} <- device_auth(conn),
+         check when is_function(check, 0) <- deps(conn)[:setup_readiness] do
+      json(conn, 200, check.())
+    else
+      {:ok, _} -> error(conn, 403, "admin_required", nil)
+      nil -> error(conn, 404, "not_found", nil)
+      {:error, status, code, message} -> error(conn, status, code, message)
     end
   end
 
@@ -565,6 +660,22 @@ defmodule Tightbeam.Wire.Router do
 
   get "/api/assignments" do
     d1_collection(conn, Map.fetch!(@d1_resources, :assignments))
+  end
+
+  get "/api/assignments/:assignment_id/wait-links" do
+    wait_links_page(conn, "assignment", assignment_id)
+  end
+
+  get "/api/work-items/:id/wait-links" do
+    wait_links_page(conn, "work-item", id)
+  end
+
+  get "/api/sessions/:session_key/wait-links" do
+    wait_links_page(conn, "session", session_key)
+  end
+
+  get "/api/decision-requests/:id/wait-links" do
+    wait_links_page(conn, "decision", id)
   end
 
   get "/api/assignments/:assignment_id" do
@@ -916,6 +1027,40 @@ defmodule Tightbeam.Wire.Router do
     d1_collection(conn, Map.fetch!(@d1_resources, :work_items))
   end
 
+  get "/api/work-item-indicators" do
+    if work_item_indicators_enabled?(conn),
+      do: work_item_indicators(conn),
+      else: error(conn, 404, "not_found")
+  end
+
+  # Default-off feature flag; see docs/feature-flags.md.
+  defp work_item_indicators_enabled?(conn) do
+    Map.get(
+      deps(conn),
+      :work_item_indicators_enabled,
+      Tightbeam.FeatureFlags.read(:work_item_indicators_enabled)
+    )
+  end
+
+  defp work_item_indicators(conn) do
+    with {:ok, auth} <- state_bearer_auth(conn),
+         {:ok, query} <- d1_query(conn.query_string),
+         {:ok, principal} <- state_principal(auth, query, conn),
+         {:ok, request} <- Tightbeam.WorkItemIndicators.request(query) do
+      page =
+        Tightbeam.WorkItemIndicators.read(
+          db(conn),
+          request,
+          core_detail_trace_principal(conn, principal)
+        )
+
+      d1_send(conn, 200, JSON.encode!(page))
+    else
+      {:error, status, code, message} ->
+        d1_error(conn, "work item indicators", status, code, message)
+    end
+  end
+
   get "/api/work-items/:id/trace" do
     d2c_work_item_trace(conn, id)
   end
@@ -1019,6 +1164,19 @@ defmodule Tightbeam.Wire.Router do
     error(conn, 404, "not_found")
   end
 
+  defp wait_links_page(conn, kind, id) do
+    with {:ok, auth} <- state_bearer_auth(conn),
+         {:ok, query} <- d1_query(conn.query_string),
+         {:ok, principal} <- state_principal(auth, query, conn),
+         {:ok, request} <- Tightbeam.WaitLinks.request(query, kind, id),
+         {:ok, page} <- Tightbeam.WaitLinks.page(db(conn), kind, id, principal, request) do
+      d1_send(conn, 200, JSON.encode!(page))
+    else
+      {:error, :not_found} -> state_not_found(conn, "wait links")
+      {:error, status, code, message} -> state_error(conn, "wait links", status, code, message)
+    end
+  end
+
   defp core_detail(conn, spec, raw_key) do
     with {:ok, auth} <-
            core_detail_operation(conn, spec.resource, :bearer_auth, fn ->
@@ -1040,7 +1198,7 @@ defmodule Tightbeam.Wire.Router do
              conn,
              spec.resource,
              :request_validation,
-             fn -> state_detail_request(query) end
+             fn -> core_detail_request(query, spec.resource) end
            ),
          {:ok, key} <-
            core_detail_operation(
@@ -1055,6 +1213,11 @@ defmodule Tightbeam.Wire.Router do
           not_found_when_empty?: true
         )
       else
+        principal =
+          if spec.resource == "work items" and query["activeTurnSeqs"] == ["true"],
+            do: Map.put(principal, :include_active_turn, true),
+            else: principal
+
         core_detail_item(conn, spec, key, principal)
       end
     else
@@ -1069,6 +1232,11 @@ defmodule Tightbeam.Wire.Router do
       reraise_overload(error, __STACKTRACE__)
       state_error(conn, spec.resource, 500, "projection_invalid", nil)
   end
+
+  defp core_detail_request(%{"activeTurnSeqs" => ["true"]} = query, "work items"),
+    do: state_detail_request(Map.delete(query, "activeTurnSeqs"))
+
+  defp core_detail_request(query, _resource), do: state_detail_request(query)
 
   defp core_detail_item(conn, spec, key, principal) do
     with :ok <- core_detail_probe(conn, spec.resource, :lookup),
@@ -1558,11 +1726,12 @@ defmodule Tightbeam.Wire.Router do
            true <- cursor != "",
            {:ok, bytes} <- Base.url_decode64(cursor, padding: false),
            {:ok, payload} when is_map(payload) <- JSON.decode(bytes),
-           true <- Enum.sort(Map.keys(payload)) == d1_cursor_keys(),
            true <- payload["version"] == @d1_cursor_version,
            true <- payload["route"] == route and payload["resource"] == resource,
            true <- payload["direction"] == direction,
            true <- payload["filters"] == d1_filter_fingerprint(filters),
+           true <- payload["principalKind"] in ~w(observer session user user-admin),
+           true <- is_binary(payload["principalId"]) and payload["principalId"] != "",
            true <-
              payload["principalKind"] != state_cursor_principal_kind(principal) or
                payload["principalId"] != Map.get(principal, :id),
@@ -1602,7 +1771,6 @@ defmodule Tightbeam.Wire.Router do
   defp state_cursor_decode(cursor, direction, route, resource, filters, principal, tuple_valid?) do
     with {:ok, bytes} <- Base.url_decode64(cursor, padding: false),
          {:ok, payload} when is_map(payload) <- JSON.decode(bytes),
-         true <- Enum.sort(Map.keys(payload)) == d1_cursor_keys(),
          true <- payload["version"] == @d1_cursor_version,
          true <- payload["route"] == route and payload["resource"] == resource,
          true <- payload["direction"] == direction,
@@ -2232,6 +2400,7 @@ defmodule Tightbeam.Wire.Router do
     call = %{
       principal: core_detail_principal(principal),
       rest_principal: principal,
+      include_active_turn: Map.get(principal, :include_active_turn, false),
       params: %{}
     }
 
@@ -2654,6 +2823,9 @@ defmodule Tightbeam.Wire.Router do
         resource when resource in [:assignments, :wakes, :turns] ->
           d1_core_state_collection(conn, request, boundary, principal, spec)
 
+        :work_items ->
+          d1_work_item_collection(conn, request, boundary, principal, spec)
+
         :decision_requests ->
           {items, page} = d1_decision_request_page(conn, request, boundary, principal, spec)
           d1_send(conn, 200, d1_collection_envelope(spec, items, page))
@@ -2661,24 +2833,6 @@ defmodule Tightbeam.Wire.Router do
         resource ->
           result =
             cond do
-              spec.resource == "work items" ->
-                page =
-                  StateResources.query_work_item_page(
-                    db(conn),
-                    request.filters,
-                    %{rest_principal: principal},
-                    boundary,
-                    request.limit
-                  )
-
-                %{
-                  items: Enum.map(page.rows, &StateResources.work_item/1),
-                  flags: %{
-                    has_more_before: page.has_more_before,
-                    has_more_after: page.has_more_after
-                  }
-                }
-
               resource == :harness_processes ->
                 if D1Read.visible?(resource, principal.is_admin) do
                   page =
@@ -2726,6 +2880,51 @@ defmodule Tightbeam.Wire.Router do
       d1_error(conn, spec.resource, 500, "projection_invalid", nil)
   end
 
+  defp d1_work_item_collection(conn, request, boundary, principal, spec) do
+    page =
+      StateResources.query_work_item_page(
+        db(conn),
+        request.filters,
+        %{
+          rest_principal: core_detail_trace_principal(conn, principal),
+          include_active_turn: Map.get(request.filters, "createdBySession", []) != []
+        },
+        boundary,
+        request.limit
+      )
+
+    result = %{
+      items: Enum.map(page.rows, &StateResources.work_item/1),
+      flags: %{has_more_before: page.has_more_before, has_more_after: page.has_more_after}
+    }
+
+    {selected, page} =
+      if Map.has_key?(request.filters, "ids"),
+        do: {result.items, %{oldest: nil, newest: nil, before: false, after: false}},
+        else: d1_keyset_page(result, request, principal, spec, conn)
+
+    {encoded, partial?} =
+      Enum.reduce(selected, {[], false}, fn item, {items, partial?} ->
+        try do
+          {[d1_encode(:work_items, item) | items], partial?}
+        rescue
+          error in [ArgumentError, KeyError, MatchError] ->
+            reraise_overload(error, __STACKTRACE__)
+
+            Logger.warning("Scoped work item projection omitted a row",
+              work_item_id: item["id"],
+              projection_error: error.__struct__
+            )
+
+            {items, true}
+        end
+      end)
+
+    encoded_items = encoded |> Enum.reverse() |> Enum.join(",")
+    page = if partial?, do: Map.put(page, :partial, true), else: page
+    d1_send(conn, 200, d1_encoded_collection_envelope(spec, encoded_items, page))
+  end
+
   defp d1_core_state_collection(conn, request, boundary, principal, spec) do
     traced_principal = core_detail_trace_principal(conn, principal)
 
@@ -2762,9 +2961,24 @@ defmodule Tightbeam.Wire.Router do
   defp d1_d2_collection_request(query, spec) do
     case d1_resource(spec) do
       :artifacts -> d1_artifact_collection_request(query, spec)
+      :work_items when is_map_key(query, "ids") -> work_item_subset_request(query)
       _resource -> d1_collection_request(query, spec)
     end
   end
+
+  defp work_item_subset_request(%{"ids" => ids, "createdBySession" => [creator]} = query)
+       when creator != "" and length(ids) in 1..50 do
+    if Enum.all?(Map.keys(query), &(&1 in ~w(asUser createdBySession ids))) and
+         Enum.all?(ids, &(&1 != "")) do
+      ids = Enum.uniq(ids)
+      filters = %{"createdBySession" => [creator], "ids" => ids}
+      {:ok, %{before: nil, after: nil, tail: nil, limit: length(ids), filters: filters}}
+    else
+      {:error, 400, "invalid_filter", nil}
+    end
+  end
+
+  defp work_item_subset_request(_query), do: {:error, 400, "invalid_filter", nil}
 
   defp d1_artifact_collection_request(query, spec) do
     states = Map.get(query, "state", [])
@@ -3380,7 +3594,6 @@ defmodule Tightbeam.Wire.Router do
   defp d1_decode_cursor(cursor, direction, request, principal, spec, _conn) do
     with {:ok, payload_bytes} <- Base.url_decode64(cursor, padding: false),
          {:ok, payload} when is_map(payload) <- JSON.decode(payload_bytes),
-         true <- Enum.sort(Map.keys(payload)) == d1_cursor_keys(),
          true <- payload["version"] == @d1_cursor_version,
          true <- payload["route"] == spec.route and payload["resource"] == spec.resource,
          true <-
@@ -3492,10 +3705,6 @@ defmodule Tightbeam.Wire.Router do
     Base.url_encode64(payload, padding: false)
   end
 
-  defp d1_cursor_keys do
-    Enum.sort(~w(direction filters principalId principalKind resource route tuple version))
-  end
-
   defp d1_filter_fingerprint(filters),
     do:
       filters
@@ -3528,6 +3737,12 @@ defmodule Tightbeam.Wire.Router do
   defp d1_collection_envelope(spec, items, page) do
     encoded_items = Enum.map_join(items, ",", &d1_encode(d1_resource(spec), &1))
 
+    d1_encoded_collection_envelope(spec, encoded_items, page)
+  end
+
+  defp d1_encoded_collection_envelope(spec, encoded_items, page) do
+    partial = if Map.get(page, :partial), do: ",\"partial\":true", else: ""
+
     "{\"schemaVersion\":1,\"resource\":" <>
       JSON.encode!(spec.resource) <>
       ",\"items\":[" <>
@@ -3537,7 +3752,8 @@ defmodule Tightbeam.Wire.Router do
       ",\"newestCursor\":" <>
       JSON.encode!(page.newest) <>
       ",\"hasMoreBefore\":" <>
-      JSON.encode!(page.before) <> ",\"hasMoreAfter\":" <> JSON.encode!(page.after) <> "}}"
+      JSON.encode!(page.before) <>
+      ",\"hasMoreAfter\":" <> JSON.encode!(page.after) <> partial <> "}}"
   end
 
   defp d1_detail_envelope(spec, item),
@@ -3818,15 +4034,40 @@ defmodule Tightbeam.Wire.Router do
 
   defp allowed_agent_verb(verb, {:device, _device}) when verb in @read_marker_verbs, do: :ok
 
+  # The Chat server signs in with the org CLI token plus `asUser` for both human
+  # send and read markers; the handler still requires that `asUser` names a user.
+  defp allowed_agent_verb(verb, :org) when verb in @read_marker_verbs, do: :ok
+
   defp allowed_agent_verb(_verb, {:device, _device}),
     do: {:error, 401, "auth_failed", nil}
 
   defp allowed_agent_verb(verb, _auth), do: allowed_agent_verb(verb)
 
+  # The parameters the two dedicated Chat paths read, by their exact spelling (these
+  # paths do not underscore keys, unlike the generic router). They keep and ignore
+  # anything else, as before, and report it like every other verb.
+  @rest_post_param_keys ~w(clientMessageId deviceId content attachments submitter)
+  @assess_attachment_param_keys ~w(clientMessageId assetIds)
+
+  defp report_unknown_params(verb, params, wire_keys, auth, conn) do
+    unknown =
+      params
+      |> Map.keys()
+      |> Enum.reject(&(&1 in wire_keys))
+      |> Enum.map(&to_string/1)
+      |> Enum.sort()
+
+    case unknown do
+      [] -> :ok
+      keys -> UnknownParams.record(verb, keys, credential_kind(auth), dispatch_client(conn))
+    end
+  end
+
   defp dispatch_rest_post(conn, auth, body) do
     with {:ok, user_id} <- rest_post_user(auth, body),
          {:ok, session_key} <- rest_post_target(body, user_id, conn),
-         {:ok, params} <- rest_post_params(body["params"]) do
+         {:ok, params} <- rest_post_params(body["params"]),
+         :ok <- report_unknown_params("post", body["params"], @rest_post_param_keys, auth, conn) do
       case AttachmentDelivery.validate_post(
              db(conn),
              deps(conn).base_dir,
@@ -3885,7 +4126,15 @@ defmodule Tightbeam.Wire.Router do
   defp dispatch_rest_assess_attachments(conn, auth, body) do
     with {:ok, user_id} <- rest_post_user(auth, body),
          {:ok, session_key} <- rest_post_target(body, user_id, conn),
-         {:ok, params} <- rest_assess_attachment_params(body["params"]) do
+         {:ok, params} <- rest_assess_attachment_params(body["params"]),
+         :ok <-
+           report_unknown_params(
+             "assess_attachments",
+             body["params"],
+             @assess_attachment_param_keys,
+             auth,
+             conn
+           ) do
       call = %{
         verb: "assess_attachments",
         origin: "user:#{user_id}",
@@ -4010,9 +4259,6 @@ defmodule Tightbeam.Wire.Router do
         not is_binary(device_id) or device_id == "" or not is_binary(content) or
         not is_list(attachments) or not Enum.all?(attachments, &rest_post_attachment?/1) ->
         {:error, 400, "invalid_message", nil}
-
-      byte_size(content) > 64 * 1024 ->
-        {:error, 400, "payload_too_large", nil}
 
       true ->
         post_params = %{
@@ -4157,17 +4403,22 @@ defmodule Tightbeam.Wire.Router do
   # `--session <key>` is a COHORT FILTER over creator identity, not a target, so
   # resolving it as one would turn a roster filter into a session-existence
   # oracle. Both verbs' selectors travel as ordinary body params.
-  @non_target_verbs ~w(harklight-send harklight-revise harklight-retract harklight-settle harklight-listener-restore harklight-cover harklight-retry harklight-briefings-catchup harklight-follow settle-turn answer return transcript execution-map execution-map-select breathing toplines topline topline-create topline-update topline-close topline-reopen topline-link-work topline-unlink-work topline-concern-create topline-concern-link-work topline-concern-unlink-work topline-work-leave-unlinked topline-placement-list)
+  @non_target_verbs ~w(harklight-send harklight-read harklight-ack harklight-reply harklight-result harklight-progress harklight-revise harklight-retract harklight-settle harklight-listener-restore harklight-briefings-catchup harklight-follow settle-turn resume-claim answer return transcript execution-map execution-map-select breathing toplines topline topline-create topline-update topline-close topline-reopen topline-link-work topline-unlink-work topline-concern-create topline-concern-link-work topline-concern-unlink-work topline-work-leave-unlinked topline-placement-list)
 
   @non_target_verbs @non_target_verbs ++
                       [
                         "artifact-content-fetch",
+                        "artifact-content-promote",
+                        "artifact-content-capacity",
+                        "workspace-cleanup",
+                        "holder-prod-report",
                         "assignment-commitref-correct",
                         "harness-health-observe-other",
                         "harness-health-resolve-other",
                         "harness-health-close-promotion",
                         "harness-health-retry"
                       ]
+  @non_target_verbs CommandContract.override(@non_target_verbs, @described, :non_target_verbs)
 
   # PRESENCE of the field, not the type of its value. `sessionKey: null` — and a
   # number, a boolean or an object — is still a caller volunteering a typed target
@@ -4183,7 +4434,7 @@ defmodule Tightbeam.Wire.Router do
     given = Enum.filter(@target_fields, &is_binary(body[&1]))
 
     cond do
-      verb in @non_target_verbs and volunteers_typed_target?(body) ->
+      (verb in @non_target_verbs or verb in @people_verbs) and volunteers_typed_target?(body) ->
         {:error, 400, "invalid_message", "#{verb} takes no typed target"}
 
       is_binary(body["target"]) ->
@@ -4262,7 +4513,7 @@ defmodule Tightbeam.Wire.Router do
     do: session_key
 
   defp artifact_caller_session(verb, nil, {:session, session_key})
-       when verb in ~w(harklight-send harklight-revise harklight-retract harklight-settle harklight-listener-restore harklight-cover harklight-retry harklight-follow),
+       when verb in ~w(harklight-send harklight-read harklight-ack harklight-reply harklight-result harklight-progress harklight-revise harklight-retract harklight-settle harklight-listener-restore harklight-retry harklight-follow harklight-briefings-catchup),
        do: session_key
 
   defp artifact_caller_session(_verb, session_key, _principal), do: session_key
@@ -4596,6 +4847,8 @@ defmodule Tightbeam.Wire.Router do
   end
 
   defp error_status("forbidden"), do: 403
+  defp error_status("people_messaging_not_enabled"), do: 403
+  defp error_status("people_readiness_unavailable"), do: 503
 
   defp error_status(code)
        when code in ["not_holder", "not_authorized", "process_denied", "principal_required"],
@@ -4709,6 +4962,12 @@ defmodule Tightbeam.Wire.Router do
     "attend" => ~w(turn_seq session_key reply_attention attention_tier)a
   }
 
+  @substrate_only_params CommandContract.override(
+                           @substrate_only_params,
+                           @described,
+                           :substrate_only_params
+                         )
+
   # WIRE WORD -> HANDLER ATOM, PER VERB: the few params whose wire spelling and
   # handler spelling are deliberately different, because the word the caller says
   # and the edge it sets are not the same noun. `assign --reviews <id>` names the
@@ -4727,19 +4986,25 @@ defmodule Tightbeam.Wire.Router do
     }
   }
 
+  @param_aliases CommandContract.override(@param_aliases, @described, :param_aliases)
+
   @param_keys %{
     "harklight-send" => ~w(
         harklight_session sender_id title message_type message_kind importance stake by_when reply
-        body choices files answer_ui vendor_session_id supersedes decision_request_id
+        body choices files answer_ui vendor_session_id supersedes decision_request_id progress progress_stage progress_note
       )a,
-    "harklight-revise" => ~w(message_id base_revision title body choices clear_choices handle)a,
-    "harklight-retract" => ~w(message_id handle)a,
+    "harklight-progress" => ~w(message_id percent stage note)a,
+    "harklight-revise" =>
+      ~w(message_id base_revision title body choices clear_choices handle in_reply_to)a,
+    "harklight-retract" => ~w(message_id handle in_reply_to)a,
     "harklight-settle" => ~w(message_id op_id)a,
     "harklight-listener-restore" => ~w(handle)a,
+    "harklight-read" => ~w(handle)a,
+    "harklight-ack" => ~w(handle event_id)a,
+    "harklight-reply" => ~w(handle request_id in_reply_to body op_id)a,
+    "harklight-result" => ~w(handle request_id in_reply_to status op_id)a,
     "harklight-follow" => ~w(message_id handle)a,
-    "harklight-cover" => ~w(handle)a,
     "harklight-briefings-catchup" => ~w(limit)a,
-    "harklight-retry" => ~w(all message_id handle)a,
     "work-item-list" =>
       ~w(state status owner_user_id created_by_session created_by_user is_bug spec_ref_name holder_key limit after)a,
     "topline-placement-list" => ~w(state)a,
@@ -4766,9 +5031,12 @@ defmodule Tightbeam.Wire.Router do
     "add-user" => ~w(is_admin user_id)a,
     "answer" => ~w(answer idempotency_key reason request request_id)a,
     "artifact-content-fetch" => ~w(artifact_id)a,
+    "artifact-content-promote" => ~w(artifact_id)a,
+    "artifact-content-capacity" => [],
+    "workspace-cleanup" => ~w(action session_key)a,
     "artifact-get" => ~w(artifact_id)a,
     "artifact-record" =>
-      ~w(content_base64 content_sha256 description kind origin_path produced_by_assignment_id title work_item_id)a,
+      ~w(allow_unpinned content_base64 content_sha256 description kind origin_path produced_by_assignment_id title work_item_id)a,
     "artifacts" => ~w(session_key work_item_id kind)a,
     "memento-set" => ~w(record name values clear)a,
     "mementos" => ~w(record history name limit cursor)a,
@@ -4788,6 +5056,7 @@ defmodule Tightbeam.Wire.Router do
     "cancel" => ~w(assignment_id reason)a,
     "condition" => ~w(idempotency_key kind payload scope)a,
     "config" => ~w(action key setting value)a,
+    "holder-prod-report" => ~w(since until)a,
     "critical" => ~w(for_ms reason)a,
     "decision-request" => ~w(request request_id)a,
     "decision-requests" => ~w(status)a,
@@ -4835,7 +5104,7 @@ defmodule Tightbeam.Wire.Router do
     "reopen-assignment" => ~w(assignment_id reason)a,
     "repair-assignment" =>
       ~w(action assignment_id context effort idempotency_key model outcome turn_seq)a,
-    "retire" => ~w(idempotency_key keep_open_descendants session_key)a,
+    "retire" => ~w(acknowledge_loss dry_run idempotency_key keep_open_descendants session_key)a,
     "retire-withdraw" => ~w(reason session_key)a,
     "return" => ~w(idempotency_key reason request request_id)a,
     "revoke-assignment" => ~w(assignment_id reason)a,
@@ -4845,6 +5114,9 @@ defmodule Tightbeam.Wire.Router do
     "role-create" => ~w(name bind description session_key owner_user_id)a,
     "role-list" => ~w()a,
     "role-rm" => ~w(name)a,
+    "rule-set" => ~w(role toml)a,
+    "rule-withdraw" => ~w(role name)a,
+    "rule-show" => ~w(role session_key)a,
     "rule" => ~w(request request_id decision rationale reason scope expires_at idempotency_key)a,
     "sentinel-disable" => ~w(name)a,
     "sentinel-enable" => ~w(name)a,
@@ -4860,6 +5132,7 @@ defmodule Tightbeam.Wire.Router do
     "session-custody-transfer" =>
       ~w(from_session_key idempotency_key parent_session_key to_session_key)a,
     "assignment-opener-accept" => ~w(assignment_id to_session_key)a,
+    "resume-claim" => ~w(session_key turn_seq)a,
     "settle-turn" => ~w(idempotency_key outcome reason session_key turn_seq)a,
     "spawn" =>
       ~w(archetype context display_name effort handle harness host idempotency_key model overrides work_item_id owner_user_id)a,
@@ -4868,17 +5141,20 @@ defmodule Tightbeam.Wire.Router do
     "subtree-guidance-withdraw" => ~w(name)a,
     "topline" => ~w(history origin owner quiet_over session spec spec_sha state topline_id)a,
     "toplines" => ~w(origin owner quiet_over session spec spec_sha state)a,
-    "transcript" => ~w(after before limit name session_key)a,
+    "transcript" => ~w(after before limit name session_key roles no_notices since)a,
     "tune" =>
       ~w(adopted context display_name effort fast_mode harness host idempotency_key mode model reasoning_level session_key setting skill guidance thinking_level verbosity)a,
     "unlearn" => ~w(idempotency_key name)a,
     "wake" =>
-      ~w(prompt after_ms after_turn assignment_id at cancel_wake_id class cron condition_kind condition_scope idempotency_key predicate prod_id replace_queued reresolve reresolve_rung reresolve_seed nudge)a,
+      ~w(prompt after_ms after_turn assignment_id at cancel_wake_id class cron condition_kind condition_scope idempotency_key predicate prod_id replace_queued reresolve reresolve_rung reresolve_seed nudge wait_reason)a,
     "work-item-close" => ~w(work_item_id)a,
     "work-item-create" =>
       ~w(title is_bug priority spec_ref_name spec_ref_sha256 idempotency_key body mementos owner_user_id)a,
     "work-item-fail" => ~w(reason work_item_id)a,
     "work-item-get" => ~w(work_item_id)a,
+    "work-item-wait" =>
+      ~w(work_item_id assignment_id decision_request_id condition_kind condition_scope after_ms wait_reason)a,
+    "work-item-wait-withdraw" => ~w(work_item_id)a,
     "work-item-handoff" =>
       ~w(work_item_id title delivery_owner_session_key brief owner_user_id spec_ref_name spec_ref_sha256 is_bug priority)a,
     "work-item-icebox" => ~w(reason work_item_id)a,
@@ -4887,6 +5163,8 @@ defmodule Tightbeam.Wire.Router do
     "work-item-update" =>
       ~w(work_item_id title is_bug priority spec_ref_name spec_ref_sha256 delivery_owner_session_key body clear_body)a
   }
+
+  @param_keys CommandContract.override(@param_keys, @described, :param_keys)
 
   @param_keys Map.new(@param_keys, fn {verb, keys} ->
                 {verb,
@@ -4952,6 +5230,40 @@ defmodule Tightbeam.Wire.Router do
 
   defp strip_notification_assignment(params, _verb), do: params
 
+  # Parameters the verb does not know: a strict described verb refuses them; every
+  # other verb keeps them, as it always has, and they are counted and logged by
+  # name only.
+  defp unknown_params(verb, params, auth, conn) when is_map(params) do
+    keys = UnknownParams.unknown(params, Map.get(@param_keys, verb, %{}))
+
+    case UnknownParams.verdict(verb, keys, verb in @strict_verbs) do
+      :ok ->
+        :ok
+
+      :report ->
+        UnknownParams.record(verb, keys, credential_kind(auth), dispatch_client(conn))
+
+      {:refuse, message} ->
+        {:error, 400, "unknown_params", message}
+    end
+  end
+
+  defp unknown_params(_verb, _params, _auth, _conn), do: :ok
+
+  defp credential_kind({:session, _session}), do: "session"
+  defp credential_kind({:device, _device}), do: "device"
+  defp credential_kind(:org), do: "organization"
+
+  defp dispatch_client(conn) do
+    case Plug.Conn.get_req_header(conn, "x-tightbeam-cli-version") do
+      [version | _] ->
+        "cli/" <> (version |> String.slice(0, 32) |> String.replace(~r/[^\w.+-]/u, "?"))
+
+      [] ->
+        "other"
+    end
+  end
+
   defp json(conn, status, body) do
     data = JSON.encode!(wire_value(body))
 
@@ -4970,11 +5282,22 @@ defmodule Tightbeam.Wire.Router do
   end
 
   defp dispatch_error(conn, %{verb: verb}, status, result)
-       when verb in ~w(harklight-send harklight-revise harklight-retract harklight-settle harklight-listener-restore harklight-cover harklight-retry harklight-follow) do
+       when verb in ~w(harklight-send harklight-read harklight-ack harklight-reply harklight-result harklight-progress harklight-revise harklight-retract harklight-settle harklight-listener-restore harklight-retry harklight-follow) do
     json(conn, status, %{"error" => wire_value(result)})
   end
 
-  defp dispatch_error(conn, %{verb: "tune"}, status, result) do
+  defp dispatch_error(conn, %{verb: verb}, status, result)
+       when verb in ["tune", "resume-claim"] do
+    json(conn, status, %{"error" => Map.delete(result, :ok)})
+  end
+
+  defp dispatch_error(
+         conn,
+         %{verb: verb},
+         status,
+         result
+       )
+       when verb in ["artifact-record", "artifact-content-fetch", "artifact-content-promote"] do
     json(conn, status, %{"error" => Map.delete(result, :ok)})
   end
 

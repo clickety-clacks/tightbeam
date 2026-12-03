@@ -35,8 +35,8 @@ defmodule Tightbeam.Wire.Socket do
   - Keepalive: WebSock ping/pong with a pong deadline (Process.send_after);
     silence past the deadline closes the socket. Defaults: ping every 30s,
     pong timeout 90s.
-  - Rate limits are GLOBAL per deviceId and live in ConnRegistry (a
-    per-process window would reset on reconnect): typing 2/s, pair 5/min.
+  - Pairing is rate-limited GLOBAL per deviceId in ConnRegistry (a
+    per-process window would reset on reconnect): pair 5/min.
 
   Inbound frames (server.ts message handler, same semantics):
   - pair_request: protocolVersion must be 1; pair via Devices; reply
@@ -48,8 +48,6 @@ defmodule Tightbeam.Wire.Socket do
   - message: id must start with "c_" (else invalid_message); session ownership
     enforced (not_found); then verb "post" through Dispatch. dedupe: :duplicate → ack again;
     :conflict → invalid_message and NO ack.
-  - stream_read: write read state, echo stream_read_state.
-  - typing: rate-limited, otherwise dropped silently (not fanned out in v1).
   - anything else: invalid_message.
   """
 
@@ -65,6 +63,7 @@ defmodule Tightbeam.Wire.Socket do
           device_id: String.t() | nil,
           is_admin: boolean(),
           selected_session_key: String.t() | nil,
+          auth_principal: :paired_device | :operator | nil,
           phase: :unauthed | :replaying | :live,
           subscriptions: MapSet.t(String.t()) | nil,
           buffer: [tuple()],
@@ -78,6 +77,7 @@ defmodule Tightbeam.Wire.Socket do
             device_id: nil,
             is_admin: false,
             selected_session_key: nil,
+            auth_principal: nil,
             phase: :unauthed,
             subscriptions: nil,
             buffer: [],
@@ -212,12 +212,11 @@ defmodule Tightbeam.Wire.Socket do
     push(Payloads.wire_error("auth_failed", "not authenticated"), state)
   end
 
-  defp route(%{"type" => type} = msg, state)
-       when type in ["message", "stream_read", "typing"] do
+  defp route(%{"type" => "message"} = msg, state) do
     if MapSet.member?(state.subscriptions, "chat") do
       route_chat(msg, state)
     else
-      push(Payloads.wire_error("invalid_message", "unsupported type: #{type}"), state)
+      push(Payloads.wire_error("invalid_message", "unsupported type: message"), state)
     end
   end
 
@@ -229,26 +228,6 @@ defmodule Tightbeam.Wire.Socket do
   end
 
   defp route_chat(%{"type" => "message"} = msg, state), do: client_message(msg, state)
-
-  defp route_chat(%{"type" => "stream_read"} = msg, state) do
-    session_key = string(msg["sessionKey"])
-    last = string(msg["lastReadMessageId"])
-    :ok = Projection.set_read_state(db(state), state.user_id, session_key, last)
-    push(Payloads.stream_read_state(session_key, last), state)
-  end
-
-  defp route_chat(%{"type" => "typing"}, state) do
-    _ =
-      ConnRegistry.within_rate_limit(
-        conn_registry(state),
-        state.device_id,
-        :typing,
-        typing_limit(state),
-        1_000
-      )
-
-    {:ok, state}
-  end
 
   defp pair(msg, state) do
     device_id = string(msg["deviceId"])
@@ -314,7 +293,6 @@ defmodule Tightbeam.Wire.Socket do
           replay_truncated: false,
           history_reset: false,
           session_keys: [session.session_key],
-          stream_read_states: %{},
           stream_tail_states: %{},
           features: ["tightbeam"],
           dm_scope: nil
@@ -326,6 +304,7 @@ defmodule Tightbeam.Wire.Socket do
           device_id: device_id,
           is_admin: user.is_admin,
           selected_session_key: session.session_key,
+          auth_principal: :operator,
           subscriptions: subscriptions,
           phase: :live
       }
@@ -445,8 +424,6 @@ defmodule Tightbeam.Wire.Socket do
 
     replay = Enum.reverse(reversed)
 
-    read_states = if chat?, do: Projection.read_states(db(state), device.user_id), else: %{}
-
     tail_states =
       Map.new(keys, fn key -> {key, Projection.tail(db(state), key)} end)
       |> Enum.reject(fn {_key, value} -> is_nil(value) end)
@@ -468,7 +445,6 @@ defmodule Tightbeam.Wire.Socket do
         replay_truncated: MapSet.size(pending) > 0,
         history_reset: false,
         session_keys: keys,
-        stream_read_states: read_states,
         stream_tail_states: tail_states,
         features: ["tightbeam"],
         dm_scope: if(device.is_admin, do: "admin", else: nil)
@@ -480,6 +456,7 @@ defmodule Tightbeam.Wire.Socket do
     state = %{
       state
       | conn_ref: conn_ref,
+        auth_principal: :paired_device,
         user_id: device.user_id,
         device_id: device.device_id,
         is_admin: device.is_admin,
@@ -534,6 +511,8 @@ defmodule Tightbeam.Wire.Socket do
       true ->
         call = %{
           verb: "post",
+          post_principal: state.auth_principal,
+          direct_device_post: session.owner_user_id == state.user_id,
           origin: "user:#{state.user_id}",
           session_key: session_key,
           params: %{
@@ -604,65 +583,77 @@ defmodule Tightbeam.Wire.Socket do
       :ok
     else
       defaults = Map.fetch!(state.deps, :defaults)
-      provider = Map.fetch!(defaults, :provider)
-      provider = if is_function(provider, 0), do: provider.(), else: provider
+      host = Tightbeam.Placement.local_host_name()
 
-      case DB.transaction(db(state), fn txn ->
-             case DB.Txn.q(txn, "SELECT 1 FROM sessions WHERE sessionKey = ?1", [key]) do
-               [[1]] ->
-                 :ok
-
-               [] ->
-                 archetype =
-                   case DB.Txn.q(
-                          txn,
-                          "SELECT value FROM org_settings WHERE key = 'default-archetype'"
-                        ) do
-                     [[configured]] -> configured
-                     [] -> "default"
-                   end
-
-                 Org.create_in_txn(txn, %{
-                   session_key: key,
-                   display_name: Org.initial_display_name_in_txn(txn, "Main"),
-                   kind: "main",
-                   is_built_in: true,
-                   order_index: 0,
-                   owner_user_id: user_id,
-                   origin: "user:#{user_id}",
-                   archetype: archetype,
-                   host: Tightbeam.Placement.local_host_name(),
-                   harness: defaults |> Map.fetch!(:harness) |> to_string(),
-                   provider: to_string(provider),
-                   model: Map.fetch!(defaults, :model)
-                 })
-             end
-           end) do
-        {:ok, _session} ->
-          :ok
-
-        {:error, %Tightbeam.Org.DisplayNameError{} = error} ->
-          {:error, error.code, error.message}
-
-        {:error, %Tightbeam.DB.Error{}} ->
-          if Org.get(db(state), key) do
-            :ok
-          else
-            main_seed_error()
-          end
-
-        {:error, _error} ->
-          if Org.get(db(state), key) do
-            :ok
-          else
-            main_seed_error()
-          end
+      case Tightbeam.Harness.Route.seed(defaults, host) do
+        {:ok, route} -> create_main_stream(user_id, key, state, defaults.model, host, route)
+        {:error, _denial} -> main_seed_error()
       end
     end
   end
 
+  defp create_main_stream(user_id, key, state, model, host, route) do
+    case DB.transaction(db(state), fn txn ->
+           case DB.Txn.q(txn, "SELECT 1 FROM sessions WHERE sessionKey = ?1", [key]) do
+             [[1]] ->
+               :ok
+
+             [] ->
+               archetype =
+                 case DB.Txn.q(
+                        txn,
+                        "SELECT value FROM org_settings WHERE key = 'default-archetype'"
+                      ) do
+                   [[configured]] -> configured
+                   [] -> "default"
+                 end
+
+               Org.create_in_txn(txn, %{
+                 session_key: key,
+                 display_name: Org.initial_display_name_in_txn(txn, "Main"),
+                 kind: "main",
+                 is_built_in: true,
+                 order_index: 0,
+                 owner_user_id: user_id,
+                 origin: "user:#{user_id}",
+                 archetype: archetype,
+                 host: host,
+                 harness: route.harness,
+                 provider: route.provider,
+                 model: model
+               })
+           end
+         end) do
+      {:ok, _session} ->
+        :ok
+
+      {:error, %Tightbeam.Org.DisplayNameError{} = error} ->
+        {:error, error.code, error.message}
+
+      {:error, %Tightbeam.DB.Error{}} ->
+        if Org.get(db(state), key) do
+          :ok
+        else
+          main_seed_error()
+        end
+
+      {:error, _error} ->
+        if Org.get(db(state), key) do
+          :ok
+        else
+          main_seed_error()
+        end
+    end
+  end
+
   defp seed_main_stream_for_chat(subscriptions, user_id, state) do
-    if MapSet.member?(subscriptions, "chat"), do: seed_main_stream(user_id, state), else: :ok
+    if MapSet.member?(subscriptions, "chat") do
+      with :ok <- seed_main_stream(user_id, state) do
+        Tightbeam.FirstRunTour.ensure(db(state), Map.fetch!(state.deps, :defaults))
+      end
+    else
+      :ok
+    end
   end
 
   defp main_seed_error do
@@ -726,7 +717,6 @@ defmodule Tightbeam.Wire.Socket do
   defp string(value), do: to_string(value)
   defp db(state), do: Map.get(state.deps, :db, Tightbeam.DB)
   defp conn_registry(state), do: Map.get(state.deps, :conn_registry, Tightbeam.ConnRegistry)
-  defp typing_limit(state), do: Map.get(state.deps, :typing_per_sec, 2)
   defp pair_limit(state), do: Map.get(state.deps, :pair_per_min, 5)
   defp cancel_timer(nil), do: :ok
   defp cancel_timer(timer), do: Process.cancel_timer(timer, async: true, info: false)

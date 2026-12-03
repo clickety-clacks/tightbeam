@@ -1,7 +1,19 @@
 import Config
 
 if config_env() != :test do
-  if value = System.get_env("TIGHTBEAM_BASE_DIR") do
+  for {key, value} <- Tightbeam.FeatureFlags.startup_overrides(:early) do
+    config :tightbeam, key, value
+  end
+
+  if binary = System.get_env("TIGHTBEAM_ANTIGRAVITY_CLI") do
+    config :tightbeam, :antigravity_cli, binary
+  end
+
+  if home = System.get_env("TIGHTBEAM_ANTIGRAVITY_NATIVE_HOME") do
+    config :tightbeam, :antigravity_native_home, home
+  end
+
+  if value = Tightbeam.BaseDir.runtime_override() do
     config :tightbeam, :base_dir, value
   end
 
@@ -10,6 +22,14 @@ if config_env() != :test do
   # strict decoding, base/source/target matching, and schema qualification.
   if value = System.get_env("TIGHTBEAM_LIVE_BASE_TRANSITION") do
     config :tightbeam, :live_base_guard, transition: value
+  end
+
+  if System.get_env("TIGHTBEAM_LOOPBACK_ONLY") == "true" do
+    config :tightbeam, :loopback_only, true
+  end
+
+  if System.get_env("TIGHTBEAM_DISABLE_LOCAL_CODEX") == "true" do
+    config :tightbeam, :disable_local_codex, true
   end
 
   if value = System.get_env("TIGHTBEAM_PORT") do
@@ -32,17 +52,12 @@ if config_env() != :test do
 
   # The default selection is FIELDS, not one packed string: a packed default is one
   # vendor collision away from reading a context variant as a reasoning level.
-  if value = System.get_env("TIGHTBEAM_DEFAULT_MODEL") do
-    config :tightbeam,
-           :default_model,
-           Tightbeam.Model.new(value,
-             effort: System.get_env("TIGHTBEAM_DEFAULT_EFFORT"),
-             context: System.get_env("TIGHTBEAM_DEFAULT_CONTEXT")
-           )
+  if model = Tightbeam.Model.default_from_env() do
+    config :tightbeam, :default_model, model
   end
 
-  if value = System.get_env("TIGHTBEAM_WAKE_TICK_MS") do
-    config :tightbeam, :wake_tick_ms, String.to_integer(value)
+  for {key, value} <- Tightbeam.FeatureFlags.startup_overrides(:late) do
+    config :tightbeam, key, value
   end
 
   if value = System.get_env("TIGHTBEAM_PROD_LIMIT") do
@@ -69,6 +84,34 @@ if config_env() != :test do
 
   if value = System.get_env("TIGHTBEAM_ARCHIVE_DIR") do
     config :tightbeam, :archive_dir, value
+  end
+
+  for {variable, key} <- [
+        {"TIGHTBEAM_WORKSPACE_ARCHIVE_MAX_ENTRIES", :workspace_archive_max_entries},
+        {"TIGHTBEAM_WORKSPACE_ARCHIVE_MAX_BYTES", :workspace_archive_max_bytes},
+        {"TIGHTBEAM_WORKSPACE_ARCHIVE_RESERVE_BYTES", :workspace_archive_reserve_bytes},
+        {"TIGHTBEAM_WORKSPACE_ARCHIVE_RESERVE_PERCENT", :workspace_archive_reserve_percent},
+        {"TIGHTBEAM_WORKSPACE_CLEANUP_STUCK_ATTEMPTS", :workspace_cleanup_stuck_attempts}
+      ],
+      value = System.get_env(variable) do
+    config :tightbeam, key, String.to_integer(value)
+  end
+
+  if value = System.get_env("TIGHTBEAM_ARTIFACT_ARCHIVE_INLINE_LIMIT_BYTES") do
+    config :tightbeam, :artifact_archive_inline_limit_bytes, String.to_integer(value)
+  end
+
+  if root = System.get_env("TIGHTBEAM_ARTIFACT_BLOB_ROOT") do
+    config :tightbeam, :artifact_blob_root, root
+  end
+
+  for {var, key} <- [
+        {"TIGHTBEAM_ARTIFACT_BLOB_BUDGET_BYTES", :artifact_blob_budget_bytes},
+        {"TIGHTBEAM_ARTIFACT_BLOB_FREE_FLOOR_BYTES", :artifact_blob_free_floor_bytes},
+        {"TIGHTBEAM_ARTIFACT_BLOB_FREE_FLOOR_PERCENT", :artifact_blob_free_floor_percent}
+      ],
+      value = System.get_env(var) do
+    config :tightbeam, key, String.to_integer(value)
   end
 
   if value = System.get_env("TIGHTBEAM_DB_CALL_TIMEOUT_MS") do

@@ -50,9 +50,24 @@ defmodule Tightbeam.DB do
   @typedoc "One result row, positional (SELECT column order)."
   @type row :: [term()]
 
+  defmodule NotStarted do
+    @moduledoc false
+    defstruct [:reason]
+  end
+
+  defmodule RolledBack do
+    @moduledoc false
+    defstruct [:reason, :phase]
+  end
+
   defmodule Error do
     @moduledoc "SQLite failure surfaced as an exception (exqlite returns tuples; we raise)."
     defexception [:message]
+  end
+
+  defmodule CallbackFailure do
+    @moduledoc "An exit or throw caught while executing a transaction callback."
+    defexception [:kind, :diagnostic, message: "database transaction callback failed"]
   end
 
   defmodule Timeout do
@@ -95,6 +110,8 @@ defmodule Tightbeam.DB do
   @admission_poll_ms 10
   @admission_poll_max_ms 250
   @admission_report_ms 10_000
+  @owed_wait_ms 1_000
+  @owed_report_ms 30_000
   @startup_progress_ms 5_000
   @deadline_key {__MODULE__, :deadline}
   @statement_cache_key {__MODULE__, :statement_cache}
@@ -128,15 +145,22 @@ defmodule Tightbeam.DB do
   again cannot repeat an effect.
 
   Inside this scope a refused call therefore waits outside the owner's queue
-  until the queue is back under its limit and is then sent again as an ordinary
-  call with its ordinary timeout. The queue limit is unchanged and binds every
-  other caller. Each wait is logged. Calls that carry their own deadline
-  (`transaction_until/3`, `query_until/4`) keep returning the refusal.
+  until the queue is back under its limit and is then sent again. The queue
+  limit is unchanged and binds every other caller. Each wait is logged.
+
+  Once sent, an owed call waits for its answer without a client timeout, for
+  the same reason: a timeout raised in a lane, a coordinator or an adapter drops
+  the work. It is also the only safe wait for a write, whose effect a timeout
+  would leave unknown. The wait ends with the database process, and once the
+  waiting process has been told to stop it is bounded by the ordinary timeout.
+  A wait is logged every 30 s, naming its caller. Calls that carry their own deadline (`transaction_until/3`,
+  `query_until/4`) keep their deadline and the refusal.
 
   `owed_work/0` marks the calling process for its lifetime; `owed_work/1` marks
   it while `fun` runs. `refusable/1` is the way back: inside a marked process it
   runs `fun` with the ordinary refusal, for the calls that process makes on
-  behalf of a caller who can be told to retry.
+  behalf of a caller who can be told to retry. A call it does send is still
+  waited for: a timeout would end the process that owes the other work.
   """
   @spec owed_work() :: :ok
   def owed_work do
@@ -160,7 +184,8 @@ defmodule Tightbeam.DB do
 
   @spec refusable((-> result)) :: result when result: term()
   def refusable(fun) when is_function(fun, 0) do
-    previous = Process.delete(@owed_work_key)
+    previous = Process.get(@owed_work_key)
+    if previous != nil, do: Process.put(@owed_work_key, :refusable)
 
     try do
       fun.()
@@ -173,16 +198,104 @@ defmodule Tightbeam.DB do
   def owed_work?, do: Process.get(@owed_work_key) == true
 
   @doc false
-  # Block until the owner's queue is back under its limit. Returns the wait in ms.
+  def waits_for_answer?, do: Process.get(@owed_work_key) != nil
+
+  @doc false
+  # `GenServer.call/3` for owed work, sent once: it ends with an answer or the
+  # server.
+  def owed_call(server, request, operation) do
+    now = System.monotonic_time(:millisecond)
+    owed_wait(:gen_server.send_request(server, request), operation, now, owed_report_ms())
+  end
+
+  @doc false
+  # Not the client timeout, which an installation may set to minutes.
+  def owed_report_ms, do: min(@owed_report_ms, call_timeout())
+
+  defp owed_wait(id, operation, started, report_at) do
+    case :gen_server.wait_response(id, min(@owed_wait_ms, owed_report_ms())) do
+      {:reply, reply} ->
+        reply
+
+      {:error, {reason, _server}} ->
+        exit({reason, {GenServer, :call, [:redacted]}})
+
+      :timeout ->
+        waited = System.monotonic_time(:millisecond) - started
+
+        cond do
+          waited >= call_timeout() and stopping?() ->
+            case :gen_server.receive_response(id, 0) do
+              {:reply, reply} -> reply
+              _ -> exit({:timeout, {GenServer, :call, [:redacted]}})
+            end
+
+          waited < report_at ->
+            owed_wait(id, operation, started, report_at)
+
+          true ->
+            Logger.warning(
+              "database has not answered owed #{operation} after #{waited}ms; " <>
+                "caller=#{owed_caller()} pid=#{inspect(self())}"
+            )
+
+            owed_wait(id, operation, started, waited + owed_report_ms())
+        end
+    end
+  end
+
+  # A process that traps exits finds its supervisor's stop in its mailbox, where
+  # a blocked call would never read it. Leave it there for the process to handle.
+  defp stopping? do
+    parent =
+      case Process.get(:"$ancestors") do
+        [parent | _] when is_atom(parent) -> Process.whereis(parent)
+        [parent | _] -> parent
+        _ -> nil
+      end
+
+    receive do
+      {:EXIT, ^parent, _reason} = stop ->
+        send(self(), stop)
+        true
+    after
+      0 -> false
+    end
+  end
+
+  # A tail call leaves no frame; the process then names itself.
+  defp owed_caller do
+    {:current_stacktrace, frames} = Process.info(self(), :current_stacktrace)
+
+    process =
+      case {Process.info(self(), :registered_name), Process.get(:"$initial_call")} do
+        {{:registered_name, name}, _} when is_atom(name) -> inspect(name)
+        {_, {module, function, arity}} -> Exception.format_mfa(module, function, arity)
+        _ -> "unknown"
+      end
+
+    Enum.find_value(frames, process, fn {module, function, arity, _location} ->
+      name = Atom.to_string(module)
+
+      if String.starts_with?(name, "Elixir.Tightbeam.") and
+           module not in [__MODULE__, DBObservation, __MODULE__.Reader],
+         do: Exception.format_mfa(module, function, arity)
+    end)
+  end
+
+  @doc false
+  # Block until the owner's queue is back under its limit, or the process is
+  # told to stop. Returns whether the call may be sent.
   def await_admission(server, operation) do
     started = System.monotonic_time(:millisecond)
     Logger.warning("database overloaded; owed work is waiting to send #{operation}")
-    waited = admission_wait(server, operation, started, started, @admission_poll_ms)
+    admitted? = admission_wait(server, operation, started, started, @admission_poll_ms)
+    waited = System.monotonic_time(:millisecond) - started
 
-    if waited >= @admission_report_ms,
+    if admitted? and waited >= @admission_report_ms,
       do: Logger.warning("database overload passed; owed #{operation} sent after #{waited}ms")
 
-    waited
+    admitted?
   end
 
   defp admission_wait(server, operation, started, reported, pause) do
@@ -192,7 +305,10 @@ defmodule Tightbeam.DB do
 
     cond do
       not overloaded?(server) ->
-        now - started
+        true
+
+      now - started >= call_timeout() and stopping?() ->
+        false
 
       now - reported >= @admission_report_ms ->
         Logger.warning(
@@ -403,8 +519,9 @@ defmodule Tightbeam.DB do
   @doc """
   Run `fun` inside BEGIN IMMEDIATE … COMMIT, in the owner process — THE way to
   make a multi-statement change atomic. `fun` receives a `Txn` handle
-  (`q/3`, `exec/2`, `changes/1`); any raise rolls back and is returned as
-  `{:error, exception}`. Returns `{:ok, fun_result}` on commit.
+  (`q/3`, `exec/2`, `changes/1`). A raise, exit or throw rolls back and
+  returns `{:error, exception}`; exits and throws are wrapped in
+  `CallbackFailure`. Returns `{:ok, fun_result}` on commit.
   """
   @spec transaction(server(), (Tightbeam.DB.Txn.t() -> result)) ::
           {:ok, result} | {:error, Exception.t()}
@@ -455,7 +572,8 @@ defmodule Tightbeam.DB do
     else
       case reader(server, "SELECT 1") do
         reader when is_pid(reader) ->
-          Tightbeam.DB.Reader.read_transaction(reader, fun, call_timeout())
+          timeout = if waits_for_answer?(), do: :infinity, else: call_timeout()
+          Tightbeam.DB.Reader.read_transaction(reader, fun, timeout)
 
         _ ->
           # Private in-memory databases have no separate connection pool.
@@ -505,17 +623,22 @@ defmodule Tightbeam.DB do
   handle followed by the prepared result; it runs in a second transaction after the first
   commit. This is the row-commit recognition seam: the callback cannot recursively enter the
   DB owner.
+
+  `after_commit` may instead name a follow-up kind, a module implementing
+  `Tightbeam.Recognition.Kind`. The commit then stores the kind's facts as data rather
+  than a callback, so any later build that knows the kind can replay it, and the caller
+  receives the prepared result.
   """
   def transaction_then(server \\ __MODULE__, prepare, after_commit)
 
   def transaction_then(server, prepare, after_commit)
-      when is_function(prepare, 1) and is_function(after_commit) do
+      when is_function(prepare, 1) and (is_function(after_commit) or is_atom(after_commit)) do
     transaction_then(server, prepare, after_commit, [])
   end
 
   @doc false
   def transaction_then(server, prepare, after_commit, opts)
-      when is_function(prepare, 1) and is_function(after_commit) do
+      when is_function(prepare, 1) and (is_function(after_commit) or is_atom(after_commit)) do
     startup? = match?(%Migration{}, server) or Process.get(@startup_wait_key)
     deadline = if startup?, do: nil, else: System.monotonic_time(:millisecond) + call_timeout()
 
@@ -716,8 +839,8 @@ defmodule Tightbeam.DB do
   ## Server
 
   @doc false
-  def prepare_schema(server),
-    do: observed_call(server, :prepare_schema, "schema.ensure", call_timeout())
+  def prepare_schema(server, tour_birth? \\ false),
+    do: observed_call(server, {:prepare_schema, tour_birth?}, "schema.ensure", call_timeout())
 
   @doc false
   def finish_schema(server),
@@ -768,12 +891,10 @@ defmodule Tightbeam.DB do
 
       # A refused call was never sent. Owed work asks again once the queue has
       # room; every other caller is handed the refusal.
-      if unsent? and owed_work?() and match?({:error, %Overloaded{}}, reply) do
-        await_admission(server, operation)
-        observed_call(server, request, operation, budget)
-      else
-        reply
-      end
+      if unsent? and owed_work?() and match?({:error, %Overloaded{}}, reply) and
+           await_admission(server, operation),
+         do: observed_call(server, request, operation, budget),
+         else: reply
     end
   end
 
@@ -849,16 +970,31 @@ defmodule Tightbeam.DB do
       :ok = load_topline_unicode(conn)
       if path == ":memory:", do: :ok = Tightbeam.Recognition.ensure_sqlite_schema(conn)
       {:ok, retry} = Tightbeam.Recognition.start_link(self(), path == ":memory:")
+      audits = start_audits(path)
       readers = open_readers(path)
       :persistent_term.put({__MODULE__, self()}, readers)
 
       {:ok,
-       %{conn: conn, readers: readers, retry: retry, admission: admission, reference_fences: %{}}}
+       %{
+         conn: conn,
+         readers: readers,
+         retry: retry,
+         audits: audits,
+         admission: admission,
+         reference_fences: %{}
+       }}
     rescue
       error ->
         :ok = Sqlite3.close(conn)
         reraise error, __STACKTRACE__
     end
+  end
+
+  defp start_audits(":memory:"), do: nil
+
+  defp start_audits(_path) do
+    {:ok, audits} = Tightbeam.DispatchAudit.start_link(self())
+    audits
   end
 
   defp open_readers(":memory:"), do: []
@@ -895,9 +1031,13 @@ defmodule Tightbeam.DB do
   end
 
   @impl true
-  def terminate(_reason, %{conn: conn, readers: readers, retry: retry}) do
-    Process.unlink(retry)
-    Process.exit(retry, :shutdown)
+  def terminate(_reason, %{conn: conn, readers: readers, retry: retry, audits: audits}) do
+    for child <- [retry, audits], is_pid(child) do
+      Process.unlink(child)
+      Process.exit(child, :shutdown)
+    end
+
+    :persistent_term.erase({Tightbeam.DispatchAudit, self()})
     :persistent_term.erase({Tightbeam.Recognition, self()})
     :persistent_term.erase({Tightbeam.FilingRemedy, self()})
     :persistent_term.erase({__MODULE__, self()})
@@ -974,7 +1114,11 @@ defmodule Tightbeam.DB do
     error -> {:reply, {:error, error}, state}
   end
 
-  def handle_call(:prepare_schema, _from, %{conn: conn, admission: admission} = state) do
+  def handle_call(
+        {:prepare_schema, tour_birth?},
+        _from,
+        %{conn: conn, admission: admission} = state
+      ) do
     execute_sql!(conn, "BEGIN IMMEDIATE")
 
     try do
@@ -988,6 +1132,14 @@ defmodule Tightbeam.DB do
         :ok = Tightbeam.Schema.qualify_guard_stamp!(admission.decision, rows)
       end
 
+      fresh_tour? =
+        tour_birth? and match?(%{stamp: :fresh}, admission) and
+          run_query(
+            conn,
+            "SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' LIMIT 1",
+            []
+          ) == []
+
       :ok =
         execute_sql!(conn, """
         CREATE TABLE IF NOT EXISTS schema_stamp (
@@ -995,6 +1147,10 @@ defmodule Tightbeam.DB do
           stampedAt INTEGER NOT NULL
         );
         """)
+
+      if fresh_tour? do
+        :ok = Tightbeam.Schema.record_fresh_tour_birth_in_txn(%Txn{conn: conn})
+      end
 
       execute_sql!(conn, "COMMIT")
       {:reply, :ok, state}
@@ -1121,7 +1277,7 @@ defmodule Tightbeam.DB do
         _from,
         %{conn: conn} = state
       )
-      when is_function(after_commit) do
+      when is_function(after_commit) or is_atom(after_commit) do
     observed_transaction(prepare, state, fn callback ->
       Process.put(row_commit_key(conn), [])
 
@@ -1134,7 +1290,9 @@ defmodule Tightbeam.DB do
               transitions = take_row_commits(txn)
               Tightbeam.Recognition.record(txn, after_commit, result, transitions, opts)
             end,
-            fenced_archetypes(state)
+            fenced_archetypes(state),
+            nil,
+            Keyword.get(opts, :rollback_receipt, false)
           )
 
         {:reply, reply, state}
@@ -1232,7 +1390,7 @@ defmodule Tightbeam.DB do
   # casts; later recognition failure cannot undo the first committed phase.
   # Runtime calls inherit their caller's absolute deadline. Explicit deadlines
   # can shorten it; migration callbacks retain an unbounded transaction handle.
-  defp commit_phase(conn, fun, fenced_archetypes, deadline \\ nil) do
+  defp commit_phase(conn, fun, fenced_archetypes, deadline \\ nil, rollback_receipt \\ false) do
     deadline =
       case {deadline, Process.get(@deadline_key, :infinity)} do
         {nil, inherited} -> inherited
@@ -1270,7 +1428,7 @@ defmodule Tightbeam.DB do
           changes_before =
             if DBObservation.audit_active?(), do: Txn.q(txn, "SELECT total_changes()")
 
-          result = DBObservation.callback(fn -> fun.(txn) end)
+          result = DBObservation.callback(fn -> invoke_callback(fun, txn) end)
 
           if changes_before do
             changes_after = Txn.q(txn, "SELECT total_changes()")
@@ -1299,7 +1457,14 @@ defmodule Tightbeam.DB do
 
             case execute_sql(conn, "ROLLBACK") do
               :ok ->
-                {:rolled_back, caller_error(error, failed_phase, origin_stacktrace)}
+                reason = caller_error(error, failed_phase, origin_stacktrace)
+
+                reason =
+                  if rollback_receipt,
+                    do: %RolledBack{reason: reason, phase: failed_phase},
+                    else: reason
+
+                {:rolled_back, reason}
 
               other ->
                 DBObservation.cleanup_failure(other)
@@ -1312,7 +1477,15 @@ defmodule Tightbeam.DB do
         end
       rescue
         error ->
-          {:rolled_back, caller_error(error, Process.get(@commit_phase_key), __STACKTRACE__)}
+          phase = Process.get(@commit_phase_key)
+          reason = caller_error(error, phase, __STACKTRACE__)
+
+          reason =
+            if rollback_receipt and phase in [:before_begin, :begin],
+              do: %NotStarted{reason: reason},
+              else: reason
+
+          {:rolled_back, reason}
       after
         Process.delete(key)
         restore_commit_phase(previous_phase)
@@ -1326,6 +1499,17 @@ defmodule Tightbeam.DB do
       {:rolled_back, error} ->
         {:error, error}
     end
+  end
+
+  defp invoke_callback(fun, txn) do
+    fun.(txn)
+  catch
+    kind, reason when kind in [:exit, :throw] ->
+      Logger.error("database transaction callback failed (#{kind})")
+
+      raise CallbackFailure,
+        kind: kind,
+        diagnostic: ErrorDiagnostic.caught(kind, reason, __STACKTRACE__, [])
   end
 
   defp caller_error(error, phase, stacktrace, cleanup \\ nil) do
@@ -1388,7 +1572,7 @@ defmodule Tightbeam.DB do
     try do
       result =
         DBObservation.callback(fn ->
-          check.(%Txn{
+          invoke_callback(check, %Txn{
             conn: conn,
             fenced_archetypes: fenced_archetypes,
             deadline: Process.get(@deadline_key, :infinity)

@@ -34,6 +34,8 @@ defmodule Tightbeam.Wakes do
     Keyset,
     Ledger,
     NoticeBatcher,
+    NoticeProgress,
+    RetiredEffortWakes,
     RuleRuntime,
     Supervision,
     WorkItems
@@ -84,6 +86,7 @@ defmodule Tightbeam.Wakes do
           owner_user_id: String.t() | nil,
           obligation_ref: String.t() | nil,
           wait_mode: String.t() | nil,
+          wait_reason: String.t() | nil,
           predicate: map() | nil,
           resolver_kind: String.t() | nil,
           resolver_id: String.t() | nil,
@@ -110,6 +113,16 @@ defmodule Tightbeam.Wakes do
 
   @type cancellation_result ::
           false | true | {:accepted_in_txn, pos_integer(), %{canceled: true}}
+
+  @doc false
+  def ensure_terminal_retry_schema(db) do
+    DB.execute(db, """
+    CREATE TABLE IF NOT EXISTS turn_terminal_retry_dispositions (
+      turnSeq INTEGER PRIMARY KEY,
+      disposition TEXT NOT NULL CHECK (disposition IN ('wake','adapter','notify'))
+    )
+    """)
+  end
 
   @ddl """
   CREATE TABLE IF NOT EXISTS wakes (
@@ -207,6 +220,10 @@ defmodule Tightbeam.Wakes do
   CREATE TABLE IF NOT EXISTS wake_activity_exclusions (
     wakeId TEXT PRIMARY KEY
   );
+  CREATE TABLE IF NOT EXISTS wake_wait_reasons (
+    wakeId TEXT PRIMARY KEY,
+    reason TEXT NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS wake_retry_attempts (
     wakeId TEXT PRIMARY KEY REFERENCES wakes(wakeId),
     rootWakeId TEXT NOT NULL REFERENCES wakes(wakeId),
@@ -278,17 +295,23 @@ defmodule Tightbeam.Wakes do
     end
   end
 
+  @doc false
+  def health_redelivery_schema_kind(@health_redelivery_cycle_columns), do: :cycle
+  def health_redelivery_schema_kind(@health_redelivery_old_columns), do: :predecessor
+  def health_redelivery_schema_kind([]), do: :absent
+  def health_redelivery_schema_kind(_columns), do: :incompatible
+
   defp ensure_health_redelivery_cycle_schema(db) do
     case DB.transaction(db, fn txn ->
            columns =
              Txn.q(txn, "PRAGMA table_info(health_redelivery_attempts)")
              |> Enum.map(fn [_cid, name | _rest] -> name end)
 
-           case columns do
-             @health_redelivery_cycle_columns ->
+           case health_redelivery_schema_kind(columns) do
+             :cycle ->
                ensure_cycle_redelivery_indexes!(txn)
 
-             @health_redelivery_old_columns ->
+             :predecessor ->
                Txn.exec(txn, "DROP INDEX IF EXISTS health_redelivery_pending")
 
                Txn.exec(
@@ -603,14 +626,7 @@ defmodule Tightbeam.Wakes do
     "status-query" => %{immediacy: :digest, ceiling_ms: 30 * @minute},
     # "principal at next turn boundary" — ceiling is the avasarala floor.
     "input-needed" => %{immediacy: :digest, ceiling_ms: 30 * @minute},
-    # "principal immediately". NO CEILING (O7): `immediate`/`bypass` classes
-    # never pass through the ceiling arithmetic (`apply_delivery_policy`'s
-    # ceiling branch only runs for `policy.immediacy == :digest`), so `0` here
-    # was inert but FALSE — a datum nobody read today that a future Phase 6
-    # policy-extraction pass could still lift and publish as "blocker's
-    # ceiling is zero," which is not what §7 says (no ceiling governs an
-    # immediate/bypass delivery at all). `nil` is the honest value: there is
-    # no ceiling to report.
+    # Immediate and bypass policies have no ceiling.
     "blocker" => %{immediacy: :immediate, ceiling_ms: nil},
     # "bypasses every bone and every desk. Never batched, never digested."
     #
@@ -866,16 +882,16 @@ defmodule Tightbeam.Wakes do
       when is_binary(recipient_session_key) and is_binary(delivered_wake_id) do
     direct_sql = """
     SELECT rowid,wakeId,
-      CASE WHEN deliveredTurnSeq IS NOT NULL THEN 'delivered' ELSE 'delivery-failed' END
+      CASE WHEN #{NoticeProgress.sql("wakes", :has_receipt)} THEN 'delivered' ELSE 'delivery-failed' END
     FROM wakes
     WHERE wakeId=?1 AND sessionKey=?2
       AND ((waitMode IS NOT NULL AND EXISTS (
         SELECT 1 FROM supervision_liveness_sidecar s
         WHERE s.wakeId=wakes.wakeId AND s.controllerOrigin='holder_continuation'
           AND s.controllerState='pending'
-      )) OR (deliveredTurnSeq IS NOT NULL AND
+      )) OR (#{NoticeProgress.sql("wakes", :has_receipt)} AND
         ((obligationRef>=?3 AND obligationRef<?4) OR (obligationRef>=?5 AND obligationRef<?6))))
-      AND (deliveredTurnSeq IS NOT NULL OR EXISTS (
+      AND (#{NoticeProgress.sql("wakes", :has_receipt)} OR EXISTS (
         SELECT 1 FROM wake_cancellations c WHERE c.wakeId=wakes.wakeId
           AND c.causalSourceKind='scheduler_delivery'
           AND c.reasonKind IN ('target_unresolvable','consumer_unavailable')
@@ -888,7 +904,7 @@ defmodule Tightbeam.Wakes do
     JOIN notice_batch_members m ON m.batchId=b.batchId
     JOIN wakes w ON w.wakeId=m.sourceWakeId
     WHERE b.deliveryWakeId=?1 AND b.state='delivered' AND m.state='included'
-      AND w.sessionKey=?2 AND w.deliveredTurnSeq IS NOT NULL
+      AND w.sessionKey=?2 AND #{NoticeProgress.sql("w", :has_receipt)}
       AND ((w.waitMode IS NOT NULL AND EXISTS (
         SELECT 1 FROM supervision_liveness_sidecar s
         WHERE s.wakeId=w.wakeId AND s.controllerOrigin='holder_continuation'
@@ -1024,9 +1040,23 @@ defmodule Tightbeam.Wakes do
   def delivery_prompt_in_txn(%Txn{} = txn, wake_id) when is_binary(wake_id) do
     case get_in_txn(txn, wake_id) do
       nil -> nil
-      wake -> render_delivery_prompt(wake)
+      wake -> append_people_ruling_context(txn, wake, render_delivery_prompt(wake))
     end
   end
+
+  defp append_people_ruling_context(
+         txn,
+         %{condition_kind: "escalation-ruled", wake_id: id},
+         prompt
+       ) do
+    if Tightbeam.PeopleMessages.enabled?() do
+      Tightbeam.PeopleMessages.append_ruling_context_in_txn(txn, id, prompt)
+    else
+      prompt
+    end
+  end
+
+  defp append_people_ruling_context(_txn, _wake, prompt), do: prompt
 
   defp render_delivery_prompt(%{wait_mode: mode, recognition_path: path} = wake)
        when is_binary(mode) and is_binary(path),
@@ -1104,6 +1134,7 @@ defmodule Tightbeam.Wakes do
   @doc false
   def assignment_closed_in_txn(%Txn{} = txn, assignment_id) do
     Tightbeam.Retirements.blocker_changed_in_txn(txn, "assignment", assignment_id)
+    Tightbeam.HolderProd.cancel_pending_in_txn(txn, assignment_id)
 
     case Txn.q(txn, "SELECT holderKey FROM assignments WHERE id=?1 AND state='closed'", [
            assignment_id
@@ -1599,7 +1630,7 @@ defmodule Tightbeam.Wakes do
     created_at = now()
     {class, class_election} = elected_class(input)
 
-    {delivery_rule, due_at} = apply_delivery_policy(txn, input, class, created_at, condition_kind)
+    {delivery_rule, due_at} = apply_delivery_policy(input, class)
     dated_assignment_id = Map.get(input, :dated_continuation_assignment_id)
     dated_continuation? = is_binary(dated_assignment_id) and due_at > created_at
 
@@ -1615,6 +1646,7 @@ defmodule Tightbeam.Wakes do
       created_at: created_at,
       fired_at: nil,
       delivered_turn_seq: nil,
+      wait_reason: Map.get(input, :wait_reason),
       condition_kind: condition_kind,
       condition_scope: Map.get(input, :condition_scope),
       condition_after_id: condition_after_id,
@@ -1744,6 +1776,13 @@ defmodule Tightbeam.Wakes do
       admit_continuation_in_txn(txn, wake)
     end
 
+    if is_binary(wake.wait_reason) do
+      Txn.q(txn, "INSERT INTO wake_wait_reasons(wakeId,reason) VALUES (?1,?2)", [
+        wake.wake_id,
+        wake.wait_reason
+      ])
+    end
+
     if schedule = Map.get(input, :cron) do
       Txn.q(txn, "INSERT INTO cron_wake_schedules(wakeId,schedule) VALUES(?1,?2)", [
         wake.wake_id,
@@ -1811,6 +1850,10 @@ defmodule Tightbeam.Wakes do
     end
 
     schedule_changed_in_txn(txn, {:schedule_changed, wake.due_at})
+
+    unless input[:wait_link_excluded],
+      do: Tightbeam.WaitLinks.publish_wake_change_in_txn(txn, wake)
+
     wake
   end
 
@@ -1834,6 +1877,7 @@ defmodule Tightbeam.Wakes do
   @spec register_wait_in_txn(Txn.t(), map()) :: wake() | {:error, map()}
   def register_wait_in_txn(%Txn{} = txn, input) do
     with :ok <- validate_wait_input(input),
+         :ok <- Tightbeam.WaitReason.validate(input[:wait_reason], "--wait-reason"),
          {:ok, obligation} <- wait_obligation_in_txn(txn, input),
          :ok <- wait_target_allowed(input, obligation),
          :ok <- recheck_wait_admission_in_txn(txn, input) do
@@ -1842,6 +1886,50 @@ defmodule Tightbeam.Wakes do
       else
         register_dependency_in_txn(txn, input, obligation)
       end
+    end
+  end
+
+  @doc false
+  def no_deadline, do: 253_402_300_799_000
+
+  @doc false
+  def register_work_item_wait_in_txn(txn, input, declaration) do
+    if Tightbeam.WorkItemWaits.enabled?() do
+      register_enabled_work_item_wait_in_txn(txn, input, declaration)
+    else
+      {:error, Tightbeam.WorkItemWaits.disabled_error()}
+    end
+  end
+
+  defp register_enabled_work_item_wait_in_txn(txn, input, declaration) do
+    with :ok <- Tightbeam.WaitReason.validate(input[:wait_reason], "--wait-reason"),
+         {:ok, _contracts} <- dependency_contracts(declaration.conditions),
+         {:ok, resolver} <-
+           item_resolver_in_txn(txn, declaration.resolver_ref, input.owner_user_id),
+         {:ok, evaluation} <-
+           RuleRuntime.evaluate_predicate_in_txn(txn, %{
+             owner_user_id: input.owner_user_id,
+             conditions: declaration.conditions,
+             bindings: declaration.bindings
+           }) do
+      :ok = activate_wait_recognition_in_txn(txn)
+
+      wake =
+        schedule_in_txn(
+          txn,
+          Map.merge(input, %{
+            obligation_ref: input.work_item_id,
+            wait_mode: "dependency",
+            predicate: evaluation.canonical,
+            resolver_kind: resolver.kind,
+            resolver_id: resolver.id,
+            resolver_holder: resolver.holder,
+            resolver_addressee: resolver.addressee
+          })
+        )
+
+      Tightbeam.WorkItemWaits.link_in_txn(txn, input.work_item_id, wake)
+      recognize_from_snapshot_in_txn(txn, wake, evaluation, resolver, nil)
     end
   end
 
@@ -1900,6 +1988,7 @@ defmodule Tightbeam.Wakes do
             owner_user_id: obligation.owner_user_id,
             obligation_ref: obligation.id,
             wait_mode: "after-turn",
+            wait_reason: input[:wait_reason],
             originating_turn_seq: turn_seq,
             recognition_at: now,
             recognition_path: "after-turn",
@@ -1948,6 +2037,7 @@ defmodule Tightbeam.Wakes do
           owner_user_id: obligation.owner_user_id,
           obligation_ref: obligation.id,
           wait_mode: "dependency",
+          wait_reason: input[:wait_reason],
           predicate: evaluation.canonical,
           resolver_kind: resolver.kind,
           resolver_id: resolver.id,
@@ -2317,7 +2407,7 @@ defmodule Tightbeam.Wakes do
            id: id,
            holder: "user:" <> request_owner,
            addressee: addressee,
-           terminal: status in ~w(ruled consumed withdrawn superseded),
+           terminal: status in ~w(answered returned ruled consumed withdrawn superseded),
            disposition: status
          }}
 
@@ -2611,6 +2701,54 @@ defmodule Tightbeam.Wakes do
   defp transition_new(%{fields: fields}, name), do: get_in(fields, [String.to_atom(name), :new])
   defp transition_new(_transition, _name), do: nil
 
+  @doc false
+  def pending_fact_wait_in_txn?(txn, session_key, fact) do
+    Txn.q(
+      txn,
+      """
+      SELECT wakeId FROM wakes
+      WHERE state='pending' AND consumer='prompt'
+        AND (conditionKind=?2 OR waitMode='dependency')
+        AND ((targetRole IS NULL AND sessionKey=?1)
+          OR targetRole IN (SELECT name FROM roles WHERE boundSessionKey=?1))
+      """,
+      [session_key, fact.kind]
+    )
+    |> Enum.any?(fn [wake_id] ->
+      wake = get_in_txn(txn, wake_id)
+
+      predicate =
+        if wake.wait_mode == "dependency" do
+          stored_dependency_contracts!(wake)
+          wake.predicate
+        else
+          %{
+            "conditions" => [%{"fact" => "condition_fact.matches", "op" => "eq", "value" => true}],
+            "bindings" => %{
+              "conditionKind" => wake.condition_kind,
+              "conditionScope" => wake.condition_scope,
+              "conditionAfterId" => wake.condition_after_id
+            }
+          }
+        end
+
+      case RuleRuntime.evaluate_predicate_in_txn(txn, %{
+             owner_user_id: wake.owner_user_id,
+             conditions: predicate["conditions"],
+             bindings: Map.put_new(predicate["bindings"], "conditionFactId", fact.fact_id)
+           }) do
+        {:ok, %{matched: true, condition_match: %{id: id}}} ->
+          id == fact.fact_id
+
+        {:ok, _} ->
+          false
+
+        {:error, error} ->
+          raise DB.Error, message: "stored wait predicate refused: #{error.message}"
+      end
+    end)
+  end
+
   defp evaluate_wait_predicate_in_txn(txn, wake) do
     # The deadline sweep must refuse corrupt stored vocabulary too, before it
     # can stamp a later success as a registration snapshot.
@@ -2629,8 +2767,22 @@ defmodule Tightbeam.Wakes do
     end
   end
 
+  # A fact occurrence has a predicate and safety deadline, but no record
+  # resolver. Keep the existing nullable resolver columns rather than inventing
+  # an assignment or another scheduler for event waits.
+  defp item_resolver_in_txn(_txn, %{kind: kind}, _owner) when kind in [nil, "condition_fact"] do
+    {:ok, %{kind: nil, id: nil, holder: nil, addressee: nil, terminal: false, disposition: nil}}
+  end
+
+  defp item_resolver_in_txn(txn, ref, owner), do: resolver_in_txn(txn, ref, owner)
+
   defp resolver_for_wake_in_txn(txn, %{resolver_kind: kind, resolver_id: id} = wake) do
-    case resolver_in_txn(txn, %{kind: kind, id: id}, wake.owner_user_id) do
+    result =
+      if Tightbeam.WorkItemWaits.linked_in_txn?(txn, wake.wake_id),
+        do: item_resolver_in_txn(txn, %{kind: kind, id: id}, wake.owner_user_id),
+        else: resolver_in_txn(txn, %{kind: kind, id: id}, wake.owner_user_id)
+
+    case result do
       {:ok, resolver} -> resolver
       {:error, error} -> raise DB.Error, message: "stored wait resolver refused: #{error.message}"
     end
@@ -2676,6 +2828,8 @@ defmodule Tightbeam.Wakes do
 
     if Txn.changes(txn) == 1 do
       schedule_changed_in_txn(txn, :wake_ready)
+      Tightbeam.WorkItemWaits.release_in_txn(txn, wake.wake_id)
+      Tightbeam.WaitLinks.publish_wake_change_in_txn(txn, wake)
 
       EventLog.lifecycle_in_txn(
         txn,
@@ -2717,7 +2871,7 @@ defmodule Tightbeam.Wakes do
         value
 
       {"decision_request.status", value}
-      when value in ~w(ruled consumed withdrawn superseded) ->
+      when value in ~w(answered returned ruled consumed withdrawn superseded) ->
         value
 
       _ ->
@@ -2950,31 +3104,47 @@ defmodule Tightbeam.Wakes do
   defp deliver_rule_notice_in_txn(txn, rule, call, evidence) do
     case RuleRuntime.resolve_notice_in_txn(txn, rule, call) do
       {:ok, resolved} ->
-        wake_id = rule_notice_wake_id(rule, resolved, call)
+        input = %{
+          session_key: resolved.bound_session,
+          target_role: resolved.target[:target_role],
+          origin: "remedy:#{rule.name}",
+          prompt: resolved.params.prompt,
+          due_at: System.system_time(:millisecond),
+          creator_session_key: principal_session(call.principal),
+          assignment_id: resolved[:assignment_id] || Map.get(call.params, :assignment_id),
+          work_item_id: resolved[:work_item_id] || Map.get(call.params, :work_item_id),
+          summon: true
+        }
 
-        if is_binary(wake_id) and
-             Txn.q(
-               txn,
-               "SELECT 1 FROM wakes WHERE wakeId=?1 AND origin=?2",
-               [wake_id, "remedy:#{rule.name}"]
-             ) != [] do
-          :ok
-        else
-          input = %{
-            session_key: resolved.bound_session,
-            target_role: resolved.target[:target_role],
-            origin: "remedy:#{rule.name}",
-            prompt: resolved.params.prompt,
-            due_at: System.system_time(:millisecond),
-            creator_session_key: principal_session(call.principal),
-            assignment_id: resolved[:assignment_id] || Map.get(call.params, :assignment_id),
-            work_item_id: resolved[:work_item_id] || Map.get(call.params, :work_item_id),
-            summon: true
-          }
+        wake =
+          case filing_rule_notice_request_id(call) do
+            nil ->
+              case Tightbeam.RowReactions.Notice.schedule_review_rule_in_txn(
+                     txn,
+                     rule.name,
+                     call,
+                     resolved,
+                     input
+                   ) do
+                :not_applicable ->
+                  wake_id = Tightbeam.RowReactions.Notice.rule_wake_id(rule.name, resolved)
+                  schedule_legacy_rule_notice_in_txn(txn, wake_id, input)
 
-          input = if is_binary(wake_id), do: Map.put(input, :wake_id, wake_id), else: input
-          wake = schedule_in_txn(txn, input)
+                {:handled, wake} ->
+                  wake
+              end
 
+            request_id ->
+              Tightbeam.RowReactions.Notice.schedule_filing_rule_in_txn(
+                txn,
+                request_id,
+                rule.name,
+                call.transition,
+                input
+              )
+          end
+
+        if wake do
           EventLog.lifecycle_in_txn(
             txn,
             "rule_notice",
@@ -3050,33 +3220,26 @@ defmodule Tightbeam.Wakes do
   defp request_unowned_agent_stretch_decision_in_txn(_txn, _rule, _call, _evidence),
     do: :not_applicable
 
-  defp rule_notice_wake_id(rule, resolved, %{transition: transition, params: params})
-       when is_map(transition) do
-    if is_binary(params[:decision_request_id]) and transition[:domain] == "condition_fact" and
-         get_in(params, [:decision_request_id]) == transition[:bindings][:decisionRequestId] and
-         transition[:bindings][:conditionKind] == "decision-request-filed" do
-      digest =
-        :crypto.hash(:sha256, rule.name <> "\0" <> params.decision_request_id)
-        |> Base.encode16(case: :lower)
+  defp filing_rule_notice_request_id(%{
+         transition: %{
+           domain: "condition_fact",
+           bindings: %{conditionKind: "decision-request-filed", decisionRequestId: request_id}
+         },
+         params: %{decision_request_id: request_id}
+       })
+       when is_binary(request_id),
+       do: request_id
 
-      "w_rule_" <> digest
-    else
-      rule_notice_wake_id(rule, resolved, nil)
+  defp filing_rule_notice_request_id(_call), do: nil
+
+  defp schedule_legacy_rule_notice_in_txn(txn, nil, input), do: schedule_in_txn(txn, input)
+
+  defp schedule_legacy_rule_notice_in_txn(txn, wake_id, input) do
+    if Txn.q(txn, "SELECT 1 FROM wakes WHERE wakeId=?1 AND origin=?2", [wake_id, input.origin]) ==
+         [] do
+      schedule_in_txn(txn, Map.put(input, :wake_id, wake_id))
     end
   end
-
-  defp rule_notice_wake_id(_rule, %{idempotency_key: nil}, _call), do: nil
-
-  defp rule_notice_wake_id(rule, %{bound_session: session_key, idempotency_key: key}, _call)
-       when is_binary(session_key) and is_binary(key) do
-    digest =
-      :crypto.hash(:sha256, rule.name <> "\0" <> session_key <> "\0" <> key)
-      |> Base.encode16(case: :lower)
-
-    "w_rule_" <> digest
-  end
-
-  defp rule_notice_wake_id(_rule, _resolved, _call), do: nil
 
   defp principal_session({:session, session_key}), do: session_key
   defp principal_session(_principal), do: nil
@@ -3112,7 +3275,9 @@ defmodule Tightbeam.Wakes do
   end
 
   @doc false
-  def preserve_failed_intent_for_terminal_in_txn(%Txn{} = txn, turn_seq)
+  def preserve_failed_intent_for_terminal_in_txn(txn, turn_seq, adapter_retry? \\ false)
+
+  def preserve_failed_intent_for_terminal_in_txn(%Txn{} = txn, turn_seq, adapter_retry?)
       when is_integer(turn_seq) and turn_seq > 0 do
     case Txn.q(
            txn,
@@ -3120,21 +3285,35 @@ defmodule Tightbeam.Wakes do
            [turn_seq]
          ) do
       [[^turn_seq, "failed", error, wake_id, request_ref, prompt, ended_at]] ->
-        failure_class = Tightbeam.HarnessHealth.classify_turn_failure(error)
+        disposition = Tightbeam.Harness.FailureEvidence.terminal_retry(error, adapter_retry?)
 
-        preserve_failed_intent_in_txn(
+        Txn.q(
           txn,
-          %{
-            seq: turn_seq,
-            status: "failed",
-            error: error,
-            wake_id: wake_id,
-            request_ref: request_ref,
-            prompt: prompt,
-            ended_at: ended_at
-          },
-          failure_class
+          "INSERT INTO turn_terminal_retry_dispositions (turnSeq,disposition) VALUES (?1,?2) ON CONFLICT(turnSeq) DO NOTHING",
+          [turn_seq, disposition]
         )
+
+        case retry_disposition_in_txn(txn, turn_seq, error) do
+          "adapter" ->
+            :not_retryable
+
+          disposition ->
+            failure_class = if disposition == "wake", do: "rate-limit-dead"
+
+            preserve_failed_intent_in_txn(
+              txn,
+              %{
+                seq: turn_seq,
+                status: "failed",
+                error: error,
+                wake_id: wake_id,
+                request_ref: request_ref,
+                prompt: prompt,
+                ended_at: ended_at
+              },
+              failure_class
+            )
+        end
 
       [[^turn_seq, _status, _error, _wake_id, _request_ref, _prompt, _ended_at]] ->
         :not_retryable
@@ -3144,14 +3323,15 @@ defmodule Tightbeam.Wakes do
     end
   end
 
-  def preserve_failed_intent_for_terminal_in_txn(%Txn{}, _turn_seq), do: :not_retryable
+  def preserve_failed_intent_for_terminal_in_txn(%Txn{}, _turn_seq, _adapter_retry?),
+    do: :not_retryable
 
   # A captured discussion remains in custody until its carrying turn finishes
   # normally. Restore each original source, including sources inside a batch;
   # never replay the other notices in that batch on the discussion's authority.
   # The existing wake retry lineage supplies persistence and exponential backoff.
   @doc false
-  def preserve_harklight_discussions_in_txn(%Txn{} = txn, turn_seq, terminal) do
+  def preserve_harklight_discussions_in_txn(%Txn{} = txn, turn_seq, terminal, work_outcome) do
     sources =
       Txn.q(
         txn,
@@ -3174,17 +3354,23 @@ defmodule Tightbeam.Wakes do
       )
 
     Enum.each(sources, fn [wake_id, ended_at] ->
-      if terminal == "delivered" do
-        settle_retry_attempt_in_txn(txn, wake_id, turn_seq, "acted", ended_at)
-      else
-        wake = get_in_txn(txn, wake_id)
+      cond do
+        work_outcome == :did_not_perform ->
+          # The provider replied. Close any existing attempt without replaying the prompt.
+          settle_retry_attempt_in_txn(txn, wake_id, turn_seq, "failed", ended_at)
 
-        schedule_retry_in_txn(
-          txn,
-          wake,
-          %{seq: turn_seq, prompt: wake.prompt, ended_at: ended_at},
-          "harklight-discussion-unreceived"
-        )
+        terminal == "delivered" ->
+          settle_retry_attempt_in_txn(txn, wake_id, turn_seq, "acted", ended_at)
+
+        true ->
+          wake = get_in_txn(txn, wake_id)
+
+          schedule_retry_in_txn(
+            txn,
+            wake,
+            %{seq: turn_seq, prompt: wake.prompt, ended_at: ended_at},
+            "harklight-discussion-unreceived"
+          )
       end
     end)
 
@@ -3208,7 +3394,7 @@ defmodule Tightbeam.Wakes do
            txn,
            """
            SELECT t.sessionKey,t.messageId,t.wakeId,t.origin,t.prompt,t.roleRef,t.roleFallback,
-                  t.assignmentId,t.jobRef,t.requestRef,s.harness,s.host
+                  t.assignmentId,t.jobRef,t.requestRef,s.harness,s.host,t.error
            FROM turns t JOIN sessions s ON s.sessionKey=t.sessionKey
            WHERE t.seq=?1 AND t.messageId IS NOT NULL
              AND (t.status='failed' OR
@@ -3229,7 +3415,8 @@ defmodule Tightbeam.Wakes do
           job_ref,
           request_ref,
           source_harness,
-          source_host
+          source_host,
+          error
         ]
       ]
       when is_binary(source_harness) and is_binary(source_host) ->
@@ -3292,9 +3479,11 @@ defmodule Tightbeam.Wakes do
             parent_session_key,
             session_key,
             source_turn_seq,
+            assignment_id,
             message_id,
             origin,
-            prompt
+            prompt,
+            error
           )
         end
 
@@ -3309,40 +3498,12 @@ defmodule Tightbeam.Wakes do
   end
 
   defp interrupted_redelivery_parent_in_txn(txn, source_session_key, assignment_id) do
-    assignment_parent =
-      if is_binary(assignment_id) do
-        case Txn.q(
-               txn,
-               """
-               SELECT parent.sessionKey
-               FROM assignments assignment
-               JOIN sessions parent ON parent.sessionKey=COALESCE(assignment.currentOpenerSessionKey,assignment.openedBySession)
-               WHERE assignment.id=?1 AND parent.state='active'
-                 AND parent.sessionKey!=?2
-               """,
-               [assignment_id, source_session_key]
-             ) do
-          [[parent_session_key]] -> parent_session_key
-          _ -> nil
-        end
-      end
-
-    assignment_parent ||
-      case Txn.q(
-             txn,
-             """
-             SELECT parent.sessionKey
-             FROM sessions source
-             JOIN sessions parent
-               ON parent.sessionKey=#{Tightbeam.Org.current_parent_sql("source")}
-             WHERE source.sessionKey=?1 AND parent.state='active'
-               AND parent.sessionKey!=source.sessionKey
-             """,
-             [source_session_key]
-           ) do
-        [[parent_session_key]] -> parent_session_key
-        _ -> nil
-      end
+    # Without an opener or ancestor the existing health policy retries on
+    # recovery. The owner's stream can still receive the initial failure notice.
+    case Tightbeam.TurnFailureNotice.recipient(txn, source_session_key, assignment_id, false) do
+      {recipient, _route} -> recipient
+      nil -> nil
+    end
   end
 
   defp ask_interrupted_redelivery_parent_in_txn(
@@ -3350,9 +3511,11 @@ defmodule Tightbeam.Wakes do
          parent_session_key,
          source_session_key,
          source_turn_seq,
+         assignment_id,
          message_id,
          origin,
-         original_prompt
+         original_prompt,
+         error
        ) do
     wake_id = "w_health_redelivery_parent_#{source_turn_seq}"
 
@@ -3361,6 +3524,7 @@ defmodule Tightbeam.Wakes do
         "interrupted-outcome-unknown. No automatic retry was queued. " <>
         "Should the original message be redelivered?\n" <>
         "Source turn: #{source_turn_seq}; message: #{message_id}; sender: #{origin}.\n" <>
+        "Reason: #{Tightbeam.Gateway.recorded_turn_failure_sentence(error)}\n" <>
         "Original message:\n#{original_prompt}\n" <>
         "If you want it retried, use the ordinary dispatch path for that session; " <>
         "otherwise leave the failed turn unchanged."
@@ -3368,6 +3532,7 @@ defmodule Tightbeam.Wakes do
     schedule_in_txn(txn, %{
       wake_id: wake_id,
       session_key: parent_session_key,
+      assignment_id: assignment_id,
       origin: "health-redelivery-parent",
       prompt: prompt,
       due_at: now(),
@@ -3411,6 +3576,15 @@ defmodule Tightbeam.Wakes do
                 'harness-turn:' || a.sourceTurnSeq || ':' || a.failureClass
                 AND observation.evidenceKind IN ('terminal-failure','authoritative-provider')
                 AND incident.state='open'
+            )
+          )
+          -- Another model answering is no evidence for a model-scoped limit;
+          -- only that model's own success (which releases it) or the source
+          -- session itself, for example after a retune, redelivers.
+          AND (
+            a.sessionKey=?3 OR NOT EXISTS (
+              SELECT 1 FROM harness_model_rate_limits held
+              WHERE held.turnSeq=a.sourceTurnSeq AND held.releasedAt IS NULL
             )
           )
           AND NOT EXISTS (
@@ -3564,17 +3738,24 @@ defmodule Tightbeam.Wakes do
                  is_binary(elem(marker, 1)) and elem(marker, 1) == cycle_release_correlation) do
     if health_redelivery_assignment_open_in_txn?(txn, assignment_id) and
          Ledger.enqueueable_in_txn?(txn, session_key) do
-      case Ledger.enqueue_in_txn(txn, %{
-             session_key: session_key,
-             message_id: message_id,
-             origin: origin,
-             prompt: prompt,
-             role_ref: role_ref,
-             role_fallback: role_fallback == 1,
-             assignment_id: assignment_id,
-             job_ref: job_ref,
-             request_ref: request_ref
-           }) do
+      attrs = %{
+        session_key: session_key,
+        message_id: message_id,
+        origin: origin,
+        prompt: prompt,
+        role_ref: role_ref,
+        role_fallback: role_fallback == 1,
+        assignment_id: assignment_id,
+        job_ref: job_ref,
+        request_ref: request_ref
+      }
+
+      attrs =
+        if Tightbeam.FeatureFlags.antigravity_interactive?(),
+          do: Map.put(attrs, :trigger_source, "process"),
+          else: attrs
+
+      case Ledger.enqueue_in_txn(txn, attrs) do
         {:ok, redelivery_turn_seq} ->
           mark_health_redelivery_enqueued_in_txn(
             txn,
@@ -3691,6 +3872,7 @@ defmodule Tightbeam.Wakes do
 
   defp retryable_prompt_wake?(wake, turn) do
     wake.consumer == "prompt" and not wake.digest and
+      not Tightbeam.HolderProd.own_notice?(wake) and
       not String.starts_with?(turn.request_ref || "", "bubble:")
   end
 
@@ -3915,6 +4097,8 @@ defmodule Tightbeam.Wakes do
       retry_wake_id
     )
 
+    copy_wait_reason_in_txn(txn, wake.wake_id, retry_wake_id)
+
     Tightbeam.QueuedMessageSuppression.copy_prod_request_in_txn(txn, wake.wake_id, retry_wake_id)
 
     publish_change_in_txn(txn, "wake.scheduled", retry_wake_id)
@@ -3985,73 +4169,25 @@ defmodule Tightbeam.Wakes do
     end
   end
 
-  defp apply_delivery_policy(txn, input, class, created_at, condition_kind) do
-    if is_binary(class) and not Map.get(input, :digest, false) and
-         not batcher_inhibited?(input, condition_kind) do
-      {@digest_rule, Map.fetch!(input, :due_at)}
-    else
-      apply_class_delivery_policy(txn, input, class, created_at, condition_kind)
-    end
-  end
-
-  defp apply_class_delivery_policy(_txn, input, nil, _created_at, _condition_kind),
-    do: {nil, Map.fetch!(input, :due_at)}
-
-  defp apply_class_delivery_policy(txn, input, class, created_at, condition_kind) do
-    policy = delivery_policy(class)
+  defp apply_delivery_policy(input, class) do
+    due_at = Map.fetch!(input, :due_at)
 
     cond do
-      # The carrier the batcher itself just built. Signed with the rule that
-      # produced it, delivered at the moment that rule chose, and never a
-      # member of anything: `digest = 1` is what keeps it out of its own group.
-      Map.get(input, :digest, false) ->
-        {Map.get(input, :delivery_rule, @digest_rule), Map.fetch!(input, :due_at)}
+      is_nil(class) ->
+        {nil, due_at}
 
-      # THE CLASS CHECK PRECEDES THE INHIBITION BRANCH (Sol xhigh review,
-      # finding 1). `immediate` and `bypass` classes were never the batcher's
-      # to hold in the first place — §7: algedonic "bypasses every bone...
-      # never batched, never digested, never triaged" — so there is nothing
-      # for `batcher-inhibited` to name here. A sender's own --after/--at on
-      # one of these classes is not the batcher inhibiting anything; it is
-      # the sender's own election, unchanged, and the row must say so: the
-      # rule stays `algedonic-bypass`/`immediate-delivery`, never
-      # `batcher-inhibited`. `due_at` is exactly what the caller supplied
-      # either way — scheduled or not, an alarm is never delayed BY POLICY.
-      policy.immediacy == :digest and batcher_inhibited?(input, condition_kind) ->
-        {@inhibited_rule, Map.fetch!(input, :due_at)}
+      is_binary(class) and Map.get(input, :digest, false) ->
+        {Map.get(input, :delivery_rule, @digest_rule), due_at}
 
-      policy.immediacy == :digest and not batch_eligible?(input, class, condition_kind) ->
-        {@legacy_digest_rule, created_at + policy.ceiling_ms}
+      is_binary(class) and Map.get(input, :consumer, "prompt") == "prompt" ->
+        {@digest_rule, due_at}
 
-      policy.immediacy == :digest and not NoticeBatcher.lane_enabled_in_txn(txn, input) ->
-        {@legacy_digest_rule, created_at + policy.ceiling_ms}
-
-      policy.immediacy != :digest ->
-        {policy.rule, Map.fetch!(input, :due_at)}
-
-      batcher_inhibited?(input, condition_kind) ->
-        {@inhibited_rule, Map.fetch!(input, :due_at)}
-
-      # THE CEILING IS THE EXIT (Invariant 3). The wake is due at its class
-      # ceiling from the moment it is filed; the batcher may materialize the
-      # digest EARLIER at a turn boundary, but nothing can make it later, and
-      # an idle session's digest materializes its own turn right here.
       true ->
-        {@digest_rule, created_at + policy.ceiling_ms}
+        case delivery_policy(class) do
+          %{immediacy: :digest} -> {@inhibited_rule, due_at}
+          %{rule: rule} -> {rule, due_at}
+        end
     end
-  end
-
-  # Trigger mechanics decide when a source becomes ready. They do not grant it
-  # a separate recipient turn: timed, condition, dependency, replacement,
-  # rumination, and typed terminal prompt sources join the same ordered batch.
-  # Internal consumers are not agent attention and remain outside this lane.
-  defp batcher_inhibited?(input, _condition_kind) do
-    Map.get(input, :consumer, "prompt") != "prompt"
-  end
-
-  defp batch_eligible?(input, class, _condition_kind) do
-    is_binary(class) and not Map.get(input, :digest, false) and
-      Map.get(input, :consumer, "prompt") == "prompt"
   end
 
   defp batch_source?(wake), do: v1_batch_source?(wake) or v2_batch_source?(wake)
@@ -4109,7 +4245,9 @@ defmodule Tightbeam.Wakes do
   @doc false
   @spec readdress_pending_in_txn(Txn.t(), String.t(), String.t()) ::
           {:ok, wake()} | {:error, term()}
-  def readdress_pending_in_txn(%Txn{} = txn, wake_id, replacement_target)
+  def readdress_pending_in_txn(txn, wake_id, replacement_target, opts \\ [])
+
+  def readdress_pending_in_txn(%Txn{} = txn, wake_id, replacement_target, opts)
       when is_binary(wake_id) and is_binary(replacement_target) do
     case Txn.q(
            txn,
@@ -4129,8 +4267,12 @@ defmodule Tightbeam.Wakes do
                :ok <- Tightbeam.NoticeBatcher.readdress_source_in_txn(txn, wake_id) do
             Txn.q(
               txn,
-              "UPDATE wakes SET sessionKey=?2,targetGate=1 WHERE wakeId=?1 AND state='pending' AND deliveredTurnSeq IS NULL",
-              [wake_id, replacement_target]
+              "UPDATE wakes SET sessionKey=?2,targetGate=CASE WHEN ?3 THEN targetGate ELSE 1 END WHERE wakeId=?1 AND state='pending' AND deliveredTurnSeq IS NULL",
+              [
+                wake_id,
+                replacement_target,
+                if(Keyword.get(opts, :preserve_target_gate, false), do: 1, else: 0)
+              ]
             )
 
             if Txn.changes(txn) == 1 do
@@ -4164,13 +4306,18 @@ defmodule Tightbeam.Wakes do
     end
   end
 
-  def readdress_pending_in_txn(%Txn{}, _wake_id, _replacement_target),
+  def readdress_pending_in_txn(%Txn{}, _wake_id, _replacement_target, _opts),
     do: {:error, :invalid_readdress_input}
 
   @doc false
   def readdress_accountability_notices_in_txn(%Txn{} = txn, work_item_id)
-      when is_binary(work_item_id),
-      do: Tightbeam.RowReactions.reconcile_work_item_in_txn(txn, work_item_id)
+      when is_binary(work_item_id) do
+    for [wake_id] <-
+          Txn.q(txn, "SELECT wakeId FROM work_item_waits WHERE workItemId=?1", [work_item_id]),
+        do: Tightbeam.WorkItemWaits.readdress_in_txn(txn, wake_id)
+
+    Tightbeam.RowReactions.reconcile_work_item_in_txn(txn, work_item_id)
+  end
 
   def readdress_accountability_notices_in_txn(%Txn{}, _), do: :ok
 
@@ -4376,6 +4523,7 @@ defmodule Tightbeam.Wakes do
         )
 
         Tightbeam.QueuedMessageSuppression.copy_prod_request_in_txn(txn, wake_id, replacement_id)
+        copy_wait_reason_in_txn(txn, wake_id, replacement_id)
 
         [row] = Txn.q(txn, select_wake_sql() <> " WHERE wakeId=?1", [replacement_id])
         wake = to_wake(row)
@@ -4520,6 +4668,8 @@ defmodule Tightbeam.Wakes do
       result = commit_cancellation(txn, wake, cancellation)
 
       if result != false do
+        Tightbeam.WorkItemWaits.release_in_txn(txn, wake.wake_id)
+
         Tightbeam.HarnessRecoveryNotice.settle_wake_cancellation_in_txn(
           txn,
           wake.wake_id,
@@ -4545,6 +4695,9 @@ defmodule Tightbeam.Wakes do
       sender_replaced_own_prod?(txn, command, wake) ->
         {:ok, %{kind: nil, id: nil, impact: "no_linked_work"}}
 
+      holder_prod_superseded?(command, wake) ->
+        {:ok, %{kind: nil, id: nil, impact: "no_linked_work"}}
+
       scheduler_delivery_without_source?(command, wake) ->
         {:ok, %{kind: nil, id: nil, impact: "no_linked_work"}}
 
@@ -4564,6 +4717,19 @@ defmodule Tightbeam.Wakes do
        do: true
 
   defp sender_withdrew_own_notice?(_command), do: false
+
+  defp holder_prod_superseded?(
+         %{
+           requester: %{kind: "process", id: "tightbeam:rail-remedy"},
+           reason_kind: "superseded",
+           causal_source: %{kind: "wake", id: wake_id},
+           outcome: %{kind: "no_replacement"}
+         },
+         %{wake_id: wake_id} = wake
+       ),
+       do: Tightbeam.HolderProd.own_notice?(wake)
+
+  defp holder_prod_superseded?(_command, _wake), do: false
 
   # A sender's prod revision replaces its message, not the assignment or work
   # item mentioned by that message. A closed link must not block withdrawal.
@@ -4723,6 +4889,18 @@ defmodule Tightbeam.Wakes do
 
   defp pending_wake(_txn, _command), do: :error
 
+  # The work-item command has checked owner/admin or current delivery custody.
+  # This withdraws that item's wait, not any other sender's notice.
+  defp authorize_cancel(
+         %{
+           requester: %{kind: kind},
+           reason_kind: "requester_withdrew",
+           item_wait_withdrawal: true
+         },
+         %{work_item_id: id, assignment_id: nil}
+       )
+       when kind in ["user", "session"] and is_binary(id), do: :ok
+
   defp authorize_cancel(
          %{
            requester: %{kind: "session", id: id},
@@ -4736,22 +4914,11 @@ defmodule Tightbeam.Wakes do
 
   defp authorize_cancel(
          %{requester: %{kind: kind, id: id}, reason_kind: "requester_withdrew"},
-         %{origin: origin, creator_session_key: creator_session_key}
+         %{origin: _, creator_session_key: _} = wake
        )
        when kind in ["user", "session"] and is_binary(id) and id != "" do
-    case {kind, origin, creator_session_key} do
-      {"session", _origin, sender} when is_binary(sender) ->
-        if id == sender, do: :ok, else: :error
-
-      {"session", "session:" <> sender, nil} ->
-        if id == sender, do: :ok, else: :error
-
-      {"user", "user:" <> sender, _creator} ->
-        if id == sender, do: :ok, else: :error
-
-      _ ->
-        :error
-    end
+    principal = if kind == "session", do: {:session, id}, else: {:user, id}
+    if sent_by?(wake, principal), do: :ok, else: :error
   end
 
   defp authorize_cancel(
@@ -4766,6 +4933,18 @@ defmodule Tightbeam.Wakes do
   end
 
   defp authorize_cancel(_command, _wake), do: :error
+
+  @doc false
+  def sent_by?(%{creator_session_key: id}, {:session, id}) when is_binary(id) and id != "",
+    do: true
+
+  def sent_by?(%{creator_session_key: nil, origin: "session:" <> id}, {:session, id})
+      when id != "",
+      do: true
+
+  def sent_by?(%{origin: "user:" <> id}, {:user, id}) when id != "", do: true
+
+  def sent_by?(_wake, _principal), do: false
 
   defp primary_work(_txn, %{assignment_id: nil, work_item_id: nil}),
     do: {:ok, %{kind: nil, id: nil, impact: "no_linked_work"}}
@@ -5566,7 +5745,7 @@ defmodule Tightbeam.Wakes do
         nil
 
       [row] ->
-        wake_with_delivery_projection(row)
+        wake_with_delivery_projection(row) |> Tightbeam.WaitLinks.with_wait_metadata(txn)
     end
   end
 
@@ -5574,11 +5753,13 @@ defmodule Tightbeam.Wakes do
     ", (SELECT status FROM turns WHERE turns.wakeId=wakes.wakeId)" <>
       ", (SELECT createdAt FROM turns WHERE turns.wakeId=wakes.wakeId)" <>
       ", (SELECT startedAt FROM turns WHERE turns.wakeId=wakes.wakeId)" <>
-      ", (SELECT endedAt FROM turns WHERE turns.wakeId=wakes.wakeId)"
+      ", (SELECT endedAt FROM turns WHERE turns.wakeId=wakes.wakeId)" <>
+      ", " <>
+      if(Tightbeam.WaitLinks.enabled?(), do: Tightbeam.WaitLinks.excluded_sql("wakes"), else: "0")
   end
 
   defp wake_with_delivery_projection(row) do
-    {wake_columns, [status, created_at, started_at, ended_at]} = Enum.split(row, -4)
+    {wake_columns, [status, created_at, started_at, ended_at, excluded]} = Enum.split(row, -5)
     wake = to_wake(wake_columns)
 
     # Keep the existing maximum-durable-timestamp version convention, now
@@ -5588,7 +5769,10 @@ defmodule Tightbeam.Wakes do
       |> Enum.filter(&is_integer/1)
       |> Enum.max()
 
-    wake |> Map.put(:delivery_status, status) |> Map.put(:row_version, version)
+    wake
+    |> Map.put(:delivery_status, status)
+    |> Map.put(:row_version, version)
+    |> Map.put(:wait_link_excluded, excluded == 1)
   end
 
   @doc "Record a failed carrier's outcome in its sender's existing transcript, without a turn."
@@ -5602,23 +5786,29 @@ defmodule Tightbeam.Wakes do
                       w.sessionKey,w.assignmentId
                FROM turns t JOIN wakes w ON w.wakeId=t.wakeId
                WHERE t.seq=?1 AND t.status IN ('failed','failed_unknown')
+                 AND NOT #{Tightbeam.TurnLifecycle.provider_refusal_sql("t.seq")}
                  AND w.consumer='prompt' AND COALESCE(w.targetGate,1)!=0
                """,
                [seq]
              ) do
           [[wake_id, creator, origin, status, error, digest, target, assignment_id]] ->
-            retry_safe? = failed_delivery_retry_owned?(status, error)
+            retry_safe? = failed_delivery_retry_owned?(txn, seq, status, error)
 
             carrier? =
               Txn.q(txn, "SELECT 1 FROM notice_batches WHERE deliveryWakeId=?1", [wake_id]) != []
 
             cond do
-              retry_safe? ->
-                :retry_owned
-
               carrier? ->
                 sources = carrier_failure_sources_in_txn(txn, wake_id)
-                record_sender_failure_in_txn(txn, seq, sources, status)
+
+                if retry_safe? and not mixed_dispatch_sources?(txn, sources) do
+                  :retry_owned
+                else
+                  record_sender_failure_in_txn(txn, seq, sources, status)
+                end
+
+              retry_safe? ->
+                :retry_owned
 
               digest == 0 ->
                 record_sender_failure_in_txn(
@@ -5678,9 +5868,19 @@ defmodule Tightbeam.Wakes do
 
   # This is the same closed classification used by supervision. Its
   # rate-limit retry may not yet have run: the two recognizers are async.
-  defp failed_delivery_retry_owned?(status, error) do
-    status == "failed" and
-      Tightbeam.HarnessHealth.classify_turn_failure(error) == "rate-limit-dead"
+  defp failed_delivery_retry_owned?(txn, seq, status, error) do
+    status == "failed" and retry_disposition_in_txn(txn, seq, error) in ["wake", "adapter"]
+  end
+
+  defp retry_disposition_in_txn(txn, seq, error) do
+    case Txn.q(
+           txn,
+           "SELECT disposition FROM turn_terminal_retry_dispositions WHERE turnSeq=?1",
+           [seq]
+         ) do
+      [[disposition]] -> disposition
+      [] -> Tightbeam.Harness.FailureEvidence.terminal_retry(error)
+    end
   end
 
   # An assignment brief delivered straight into an idle holder's queue is a
@@ -5690,29 +5890,32 @@ defmodule Tightbeam.Wakes do
     case Txn.q(
            txn,
            """
-           SELECT t.sessionKey,t.assignmentId,t.status,t.error FROM turns t
+           SELECT t.sessionKey,t.assignmentId,t.status,t.error,t.origin,t.prompt FROM turns t
            WHERE t.seq=?1 AND t.status IN ('failed','failed_unknown')
              AND t.wakeId IS NULL AND t.assignmentId IS NOT NULL
+             AND NOT #{Tightbeam.TurnLifecycle.provider_refusal_sql("t.seq")}
            """,
            [seq]
          ) do
-      [[holder, assignment_id, status, error]] ->
-        recipient = interrupted_redelivery_parent_in_txn(txn, holder, assignment_id)
+      [[holder, assignment_id, status, error, origin, prompt]] ->
+        brief = String.replace_prefix(prompt, "[from #{origin}]\n\n", "")
 
-        cond do
-          failed_delivery_retry_owned?(status, error) ->
-            :retry_owned
+        with true <- dispatch_brief?(brief, assignment_id),
+             false <- failed_delivery_retry_owned?(txn, seq, status, error),
+             {recipient, _route} <-
+               Tightbeam.TurnFailureNotice.recipient(txn, holder, assignment_id),
+             {cause, original_error} <-
+               Tightbeam.TurnFailureNotice.original_cause_in_txn(txn, seq),
+             false <- Tightbeam.TurnFailureNotice.initial_admitted?(txn, cause, original_error) do
+          content =
+            "Assignment #{assignment_id} brief to #{holder} undelivered: " <>
+              "delivery turn #{seq} is #{status}." <>
+              failed_delivery_uncertainty(status) <> failed_dispatch_reason(original_error)
 
-          is_binary(recipient) ->
-            content =
-              "Assignment #{assignment_id} brief to #{holder} undelivered: " <>
-                "delivery turn #{seq} is #{status}." <> failed_delivery_uncertainty(status)
-
-            {:notices,
-             List.wrap(append_failed_delivery_notice_in_txn(txn, seq, recipient, content))}
-
-          true ->
-            :not_applicable
+          {:notices,
+           List.wrap(append_failed_delivery_notice_in_txn(txn, cause, recipient, content))}
+        else
+          _ -> :not_applicable
         end
 
       [] ->
@@ -5721,41 +5924,75 @@ defmodule Tightbeam.Wakes do
   end
 
   defp record_sender_failure_in_txn(txn, seq, sources, status) do
+    {cause, original_error} = Tightbeam.TurnFailureNotice.original_cause_in_txn(txn, seq)
+
+    dispatch_recipient =
+      case Txn.q(txn, "SELECT sessionKey,assignmentId FROM turns WHERE seq=?1", [seq]) do
+        [[holder, assignment_id]] ->
+          Tightbeam.TurnFailureNotice.recipient(txn, holder, assignment_id)
+      end
+
+    mixed? = mixed_dispatch_sources?(txn, sources)
+
+    source_order =
+      sources
+      |> Enum.with_index()
+      |> Map.new(fn {[wake_id | _], order} -> {wake_id, order} end)
+
     notices =
       sources
       |> Enum.reduce(%{}, fn [wake_id, creator, origin, target, assignment_id], recipients ->
-        # Stored creator identity is the sender, not the receiver's ancestry.
-        # A substrate marker is readable even if that sender session retired.
-        # A source with no sending session (a system notice) is surfaced once to
-        # its recipient's accountable owner instead; it is never replayed.
+        # Ordinary senders are owed the status of their own messages, separately
+        # from the actionable notice that an assignment turn failed.
         {recipient, told_as} =
-          case failed_source_recipient_in_txn(
-                 txn,
-                 wake_id,
-                 target,
-                 assignment_id,
-                 creator,
-                 origin
-               ) do
-            recipient when is_binary(recipient) ->
+          case failed_source_recipient_in_txn(txn, wake_id, assignment_id, creator, origin) do
+            :dispatch ->
+              case Tightbeam.TurnFailureNotice.recipient(txn, target, assignment_id) do
+                {recipient, _route} -> {recipient, :dispatch}
+                nil -> {nil, nil}
+              end
+
+            {recipient, :sender} when is_binary(recipient) ->
               {recipient, :sender}
 
-            nil ->
-              # A bubble notice's own failure continues its climb instead.
-              if String.starts_with?(wake_id, "bubble:"),
+            _ ->
+              # Mixed dispatch members already own their actionable notices.
+              # A senderless member adds no receipt. A bubble notice's own
+              # failure continues its climb instead.
+              if mixed? or String.starts_with?(wake_id, "bubble:"),
                 do: {nil, nil},
-                else:
-                  {interrupted_redelivery_parent_in_txn(txn, target, assignment_id) ||
-                     failed_source_owner_in_txn(txn, target), {:owner, target}}
+                else: {notice_owner_recipient(dispatch_recipient, txn, target), {:owner, target}}
           end
 
-        if is_binary(recipient) do
-          Map.update(recipients, recipient, [{wake_id, told_as}], &[{wake_id, told_as} | &1])
-        else
-          recipients
+        member_assignment = if mixed? and told_as == :dispatch, do: assignment_id
+
+        cond do
+          not is_binary(recipient) ->
+            recipients
+
+          is_binary(member_assignment) and
+              Tightbeam.TurnFailureNotice.member_admitted?(
+                txn,
+                cause,
+                member_assignment,
+                recipient
+              ) ->
+            recipients
+
+          is_nil(member_assignment) and initial_failure_receipt?(told_as) and
+              Tightbeam.TurnFailureNotice.initial_admitted?(txn, cause, original_error) ->
+            recipients
+
+          true ->
+            key = {recipient, member_assignment}
+            Map.update(recipients, key, [{wake_id, told_as}], &[{wake_id, told_as} | &1])
         end
       end)
-      |> Enum.flat_map(fn {recipient, sources} ->
+      |> Enum.sort_by(fn {_recipient, members} ->
+        {first_wake_id, _route} = List.last(members)
+        Map.fetch!(source_order, first_wake_id)
+      end)
+      |> Enum.flat_map(fn {{recipient, member_assignment}, sources} ->
         sources = Enum.reverse(sources)
         source_names = sources |> Enum.map(&elem(&1, 0)) |> Enum.join(", ")
 
@@ -5769,37 +6006,69 @@ defmodule Tightbeam.Wakes do
               ""
           end
 
+        initial? = Enum.any?(sources, fn {_wake_id, route} -> initial_failure_receipt?(route) end)
+        reason = if initial?, do: failed_dispatch_reason(original_error), else: ""
+
+        receipt_id =
+          cond do
+            member_assignment -> "#{cause}:#{member_assignment}"
+            initial? -> cause
+            true -> seq
+          end
+
         content =
           "Wake #{source_names} undelivered: delivery turn #{seq} is #{status}." <>
-            owner_context <> failed_delivery_uncertainty(status)
+            owner_context <> failed_delivery_uncertainty(status) <> reason
 
-        List.wrap(append_failed_delivery_notice_in_txn(txn, seq, recipient, content))
+        List.wrap(append_failed_delivery_notice_in_txn(txn, receipt_id, recipient, content))
       end)
 
     {:notices, notices}
   end
 
-  defp failed_source_recipient_in_txn(txn, wake_id, target, assignment_id, creator, origin) do
+  defp mixed_dispatch_sources?(txn, [_, _ | _] = sources) do
+    Enum.any?(sources, fn [wake_id, creator, origin, _target, assignment_id] ->
+      failed_source_recipient_in_txn(txn, wake_id, assignment_id, creator, origin) == :dispatch
+    end)
+  end
+
+  defp mixed_dispatch_sources?(_txn, _sources), do: false
+
+  defp failed_source_recipient_in_txn(txn, wake_id, assignment_id, creator, origin) do
     # Dispatch stages this canonical brief when its holder is busy. Assignment
     # attribution alone also occurs on ordinary wakes, whose sender stays owed.
     dispatch? =
       is_binary(assignment_id) and
         case Txn.q(txn, "SELECT prompt FROM wakes WHERE wakeId=?1", [wake_id]) do
-          [[prompt]] -> String.starts_with?(prompt, "[assignment: #{assignment_id}]\n\n")
+          [[prompt]] -> dispatch_brief?(prompt, assignment_id)
           _ -> false
         end
 
     if dispatch?,
-      do: interrupted_redelivery_parent_in_txn(txn, target, assignment_id),
-      else: sender_failure_recipient(creator, origin)
+      do: :dispatch,
+      else: {sender_failure_recipient(creator, origin), :sender}
   end
 
-  defp failed_source_owner_in_txn(txn, target) do
-    # The existing terminal failure route alerts the user's personal stream
-    # when there is no active ancestor. A parentless Main can be that stream.
-    case Txn.q(txn, "SELECT ownerUserId FROM sessions WHERE sessionKey=?1", [target]) do
-      [[owner]] when is_binary(owner) -> Tightbeam.Org.personal_session_key(owner)
-      _ -> nil
+  defp dispatch_brief?(prompt, assignment_id),
+    do: String.starts_with?(prompt, "[assignment: #{assignment_id}]\n\n")
+
+  defp failed_dispatch_reason(error),
+    do: "\nReason: " <> Tightbeam.Gateway.recorded_turn_failure_sentence(error)
+
+  defp initial_failure_receipt?(:dispatch), do: true
+  defp initial_failure_receipt?({:owner, _target}), do: true
+  defp initial_failure_receipt?(_route), do: false
+
+  defp notice_owner_recipient({recipient, _route}, _txn, _target), do: recipient
+
+  defp notice_owner_recipient(nil, txn, target) do
+    # A parentless Main still gets its own senderless source receipt as a
+    # transcript entry. Canonical routing never queues another turn to itself.
+    case Txn.q(txn, "SELECT sessionKey FROM sessions WHERE sessionKey=?1 AND kind='main'", [
+           target
+         ]) do
+      [[main]] -> main
+      [] -> nil
     end
   end
 
@@ -5832,13 +6101,21 @@ defmodule Tightbeam.Wakes do
 
         if disposition in [:appended, :duplicate],
           do: {recipient, owner, marker},
-          else: raise("wake undelivered notice conflicts with delivery turn #{seq}")
+          else: historical_failed_delivery_receipt!(seq, content, marker)
 
       _ ->
         # There is no lawful transcript to write. The durable carrier and
         # authorized source projection still expose the incomplete outcome.
         nil
     end
+  end
+
+  # A sweeper replay can encounter the immutable status-only receipt from an
+  # older build. Leave it in place so the terminal route can supply its reason.
+  defp historical_failed_delivery_receipt!(seq, content, %{content: prior}) do
+    if String.starts_with?(content, prior <> "\nReason: "),
+      do: nil,
+      else: raise("wake undelivered notice conflicts with delivery turn #{seq}")
   end
 
   defp sender_failure_recipient(creator, _origin) when is_binary(creator), do: creator
@@ -5881,20 +6158,31 @@ defmodule Tightbeam.Wakes do
     case DB.transaction(db, fn txn ->
            query = fn sql, params -> Txn.q(txn, sql, params) end
 
-           Keyset.page(
-             query,
-             select_from,
-             "wakes",
-             "sessionKey = ?",
-             [session_key],
-             ["createdAt", "wakeId"],
-             boundary,
-             limit,
-             fn row -> [Enum.at(row, 8), hd(row)] end
-           )
+           page =
+             Keyset.page(
+               query,
+               select_from,
+               "wakes",
+               "sessionKey = ?",
+               [session_key],
+               ["createdAt", "wakeId"],
+               boundary,
+               limit,
+               fn row -> [Enum.at(row, 8), hd(row)] end
+             )
+
+           %{
+             rows:
+               Enum.map(
+                 page.rows,
+                 &(wake_with_delivery_projection(&1)
+                   |> Tightbeam.WaitLinks.with_wait_metadata(txn))
+               ),
+             flags: page
+           }
          end) do
       {:ok, page} ->
-        %{rows: Enum.map(page.rows, &wake_with_delivery_projection/1), flags: page}
+        page
 
       {:error, error} ->
         raise error
@@ -5979,8 +6267,7 @@ defmodule Tightbeam.Wakes do
         FROM wakes
         WHERE state = 'pending' AND consumer = 'prompt' AND digest = 0
           AND deliveryRule = ?1
-          AND COALESCE(obligationRef,'') NOT LIKE 'effort-holder-prod:%'
-          AND COALESCE(prompt,'') NOT LIKE 'Effort check-in % expired after 24 hours%'
+          AND #{RetiredEffortWakes.retired_prompt_sql(:exclude)}
         """,
         [@legacy_digest_rule]
       )
@@ -6056,8 +6343,7 @@ defmodule Tightbeam.Wakes do
       FROM wakes
       WHERE state = 'pending' AND consumer = 'prompt' AND digest = 0
         AND deliveryRule = ?1 AND targetRole = ?2 AND class = ?3
-        AND COALESCE(obligationRef,'') NOT LIKE 'effort-holder-prod:%'
-        AND COALESCE(prompt,'') NOT LIKE 'Effort check-in % expired after 24 hours%'
+        AND #{RetiredEffortWakes.retired_prompt_sql(:exclude)}
       ORDER BY createdAt ASC, rowid ASC
       """,
       [@legacy_digest_rule, role, class]
@@ -6073,8 +6359,7 @@ defmodule Tightbeam.Wakes do
       FROM wakes
       WHERE state = 'pending' AND consumer = 'prompt' AND digest = 0
         AND deliveryRule = ?1 AND targetRole IS NULL AND sessionKey = ?2 AND class = ?3
-        AND COALESCE(obligationRef,'') NOT LIKE 'effort-holder-prod:%'
-        AND COALESCE(prompt,'') NOT LIKE 'Effort check-in % expired after 24 hours%'
+        AND #{RetiredEffortWakes.retired_prompt_sql(:exclude)}
       ORDER BY createdAt ASC, rowid ASC
       """,
       [@legacy_digest_rule, session_key, class]
@@ -6488,15 +6773,7 @@ defmodule Tightbeam.Wakes do
         """
         SELECT 1 FROM wakes
         WHERE rumination = 1 AND work_item_id = ?1 AND creatorSessionKey = ?2
-          AND (state = 'fired' OR (state = 'pending' AND (
-            firedAt IS NOT NULL OR EXISTS (
-              SELECT 1 FROM notice_batch_members m
-              JOIN notice_batches b ON b.batchId=m.batchId
-              WHERE m.sourceWakeId=wakes.wakeId
-                AND m.state IN ('active','included')
-                AND b.state IN ('open','sealed','delivery_pending')
-            )
-          )))
+          AND #{NoticeProgress.sql("wakes", :rumination)} IN ('delivered','staged')
         LIMIT 1
         """,
         [work_item_id, caller_session]
@@ -6512,14 +6789,7 @@ defmodule Tightbeam.Wakes do
     case Txn.q(
            txn,
            """
-           SELECT state, firedAt,
-             EXISTS (
-               SELECT 1 FROM notice_batch_members m
-               JOIN notice_batches b ON b.batchId=m.batchId
-               WHERE m.sourceWakeId=wakes.wakeId
-                 AND m.state IN ('active','included')
-                 AND b.state IN ('open','sealed','delivery_pending')
-             )
+           SELECT #{NoticeProgress.sql("wakes", :rumination)}
            FROM wakes
            WHERE rumination=1 AND work_item_id=?1 AND creatorSessionKey=?2
              AND state IN ('pending','fired')
@@ -6528,9 +6798,9 @@ defmodule Tightbeam.Wakes do
            """,
            [work_item_id, caller_session]
          ) do
-      [["fired", _fired_at, _member]] -> :delivered
-      [["pending", fired_at, member]] when not is_nil(fired_at) or member == 1 -> :staged
-      [["pending", nil, 0]] -> :pending
+      [["delivered"]] -> :delivered
+      [["staged"]] -> :staged
+      [["pending"]] -> :pending
       [] -> :none
     end
   end
@@ -6552,14 +6822,15 @@ defmodule Tightbeam.Wakes do
   @doc """
   Claim + deliver every due pending wake NOW (synchronous). The wake verb
   calls this after scheduling an immediate DM so delivery never waits a tick.
+  `timeout` bounds the caller's wait for that pass (GenServer.call default).
   """
-  @spec fire_due(GenServer.server()) :: :ok
-  def fire_due(server \\ Tightbeam.WakeScheduler) do
+  @spec fire_due(GenServer.server(), timeout()) :: :ok
+  def fire_due(server \\ Tightbeam.WakeScheduler, timeout \\ 5_000) do
     if GenServer.whereis(server) == self() do
       GenServer.cast(self(), :wake_ready)
       :ok
     else
-      GenServer.call(server, :fire_due)
+      GenServer.call(server, :fire_due, timeout)
     end
   end
 
@@ -6881,8 +7152,7 @@ defmodule Tightbeam.Wakes do
   defp prompt_eligibility_sql do
     """
     digest=0 AND COALESCE(deliveryRule,'')<>'turn-boundary-digest r1'
-    AND COALESCE(obligationRef,'') NOT LIKE 'effort-holder-prod:%'
-    AND COALESCE(prompt,'') NOT LIKE 'Effort check-in % expired after 24 hours%'
+    AND #{RetiredEffortWakes.retired_prompt_sql(:exclude)}
     AND (conditionKind IS NULL OR firedAt IS NOT NULL)
     AND (waitMode IS NULL OR recognitionAt IS NOT NULL)
     AND (originatingTurnSeq IS NULL OR EXISTS (
@@ -7088,10 +7358,7 @@ defmodule Tightbeam.Wakes do
           SELECT wakeId FROM wakes
           WHERE state='pending' AND (
             consumer IN ('effort_probe','effort_deadline') OR
-            (consumer='prompt' AND (
-              COALESCE(obligationRef,'') LIKE 'effort-holder-prod:%' OR
-              COALESCE(prompt,'') LIKE 'Effort check-in % expired after 24 hours%'
-            ))
+            (consumer='prompt' AND #{RetiredEffortWakes.retired_prompt_sql(:match)})
           )
           ORDER BY rowid
           """,
@@ -7228,6 +7495,8 @@ defmodule Tightbeam.Wakes do
   end
 
   defp deliver_wait_in_txn(txn, wake_id, delivery_opts) do
+    Tightbeam.WorkItemWaits.readdress_in_txn(txn, wake_id)
+
     case wait_in_txn(txn, wake_id) do
       %{state: "pending", recognition_path: path} = wake when is_binary(path) ->
         if wait_eligible_in_txn?(txn, wake) do
@@ -7774,7 +8043,7 @@ defmodule Tightbeam.Wakes do
           do: "[woke: fact #{kind}/#{match.scope || "nil"}]",
           else: "[woke: fallback deadline]"
 
-      stamped_prompt = stamp <> "\n\n" <> wake.prompt
+      stamped_prompt = append_people_ruling_context(txn, wake, stamp <> "\n\n" <> wake.prompt)
 
       Txn.q(
         txn,
@@ -7889,6 +8158,8 @@ defmodule Tightbeam.Wakes do
           wake,
           %{"wakeId" => wake_id, "sessionKey" => wake.session_key}
         )
+
+        Tightbeam.WaitLinks.publish_wake_change_in_txn(txn, wake)
     end
   end
 
@@ -7927,7 +8198,7 @@ defmodule Tightbeam.Wakes do
   end
 
   defp select_wake_sql(extra_columns \\ "") do
-    "SELECT wakeId, sessionKey, targetRole, origin, prompt, consumer, dueAt, state, createdAt, firedAt, reresolve, reresolveSeed, reresolveRung, conditionKind, conditionScope, conditionAfterId, firedBy, creatorSessionKey, rumination, work_item_id, assignmentId, canceledAt, targetGate, class, classElection, deliveryRule, digest, summon, ownerUserId, obligationRef, waitMode, predicate, resolverKind, resolverId, resolverHolder, resolverAddressee, necessity, verificationAssignmentId, verificationHolderKey, selectedPolicyName, verificationState, verificationAttestId, verificationNoticeWakeId, originatingTurnSeq, recognitionAt, recognitionPath, recognitionReason, recognitionEvidence, recognitionDisposition, recognitionTransition, deliveredTurnSeq#{extra_columns} FROM wakes"
+    "SELECT wakeId, sessionKey, targetRole, origin, prompt, consumer, dueAt, state, createdAt, firedAt, reresolve, reresolveSeed, reresolveRung, conditionKind, conditionScope, conditionAfterId, firedBy, creatorSessionKey, rumination, work_item_id, assignmentId, canceledAt, targetGate, class, classElection, deliveryRule, digest, summon, ownerUserId, obligationRef, waitMode, predicate, resolverKind, resolverId, resolverHolder, resolverAddressee, necessity, verificationAssignmentId, verificationHolderKey, selectedPolicyName, verificationState, verificationAttestId, verificationNoticeWakeId, originatingTurnSeq, recognitionAt, recognitionPath, recognitionReason, recognitionEvidence, recognitionDisposition, recognitionTransition, deliveredTurnSeq,(SELECT reason FROM wake_wait_reasons WHERE wakeId=wakes.wakeId)#{extra_columns} FROM wakes"
   end
 
   defp to_wake([
@@ -7981,7 +8252,8 @@ defmodule Tightbeam.Wakes do
          recognition_evidence,
          recognition_disposition,
          recognition_transition,
-         delivered_turn_seq
+         delivered_turn_seq,
+         wait_reason
        ]) do
     %{
       wake_id: wake_id,
@@ -8034,8 +8306,20 @@ defmodule Tightbeam.Wakes do
       recognition_evidence: decode_optional(recognition_evidence),
       recognition_disposition: recognition_disposition,
       recognition_transition: decode_optional(recognition_transition),
-      delivered_turn_seq: delivered_turn_seq
+      delivered_turn_seq: delivered_turn_seq,
+      wait_reason: wait_reason
     }
+  end
+
+  defp copy_wait_reason_in_txn(txn, source, replacement) do
+    Txn.q(
+      txn,
+      """
+      INSERT INTO wake_wait_reasons(wakeId,reason)
+      SELECT ?2, reason FROM wake_wait_reasons WHERE wakeId=?1
+      """,
+      [source, replacement]
+    )
   end
 
   defp encode_optional(nil), do: nil

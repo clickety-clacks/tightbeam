@@ -308,12 +308,23 @@ defmodule Tightbeam.LiveBaseAdmission do
     end
   end
 
-  # A plain read-only observation of the stamp, nothing more. Every sidecar the
-  # connection may touch must already be an ordinary file: a symlink here would
-  # let an unadmitted base redirect the read at a target outside it, so refuse
-  # rather than open. A read-only connection cannot checkpoint or write the main
-  # database or committed WAL frames; it may create only the SHM.
   defp read_schema_stamp!(path) do
+    with_readonly_db(path, &Tightbeam.DB.run_query(&1, "SELECT shape FROM schema_stamp", []))
+  end
+
+  @doc false
+  def read_existing_state(base, read) do
+    path = Path.join(base, "state.db")
+
+    case File.lstat(path) do
+      {:error, :enoent} -> :absent
+      _existing -> {:ok, with_readonly_db(path, read)}
+    end
+  end
+
+  # A read-only connection cannot checkpoint or write the database or WAL.
+  # Refuse symlinked sidecars before opening, including the SHM it may create.
+  defp with_readonly_db(path, read) do
     alias Exqlite.Sqlite3
 
     for file <- [path, path <> "-wal", path <> "-shm", path <> "-journal"] do
@@ -327,7 +338,7 @@ defmodule Tightbeam.LiveBaseAdmission do
     {:ok, conn} = Sqlite3.open(path, mode: :readonly)
 
     try do
-      Tightbeam.DB.run_query(conn, "SELECT shape FROM schema_stamp", [])
+      read.(conn)
     after
       :ok = Sqlite3.close(conn)
     end

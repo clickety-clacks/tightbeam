@@ -2,14 +2,20 @@ mod anthropic_oauth;
 mod args;
 mod attempt_diagnostic;
 mod base_dir;
+mod capacity_probe;
 mod catalog_probe;
 mod ceremonies;
 mod child_process;
+// The wire command description. Its tests prove described commands against the
+// parser and request builder; production code reads it once commands derive from it.
+#[cfg_attr(not(test), allow(dead_code))]
+mod command_contract;
 mod command_execution;
 mod contain;
 mod cursor_execution_identity;
 mod cursor_rails;
 mod dispatch;
+mod first_run;
 mod github_auth;
 mod harklight_child;
 mod harness_process;
@@ -23,7 +29,9 @@ mod process_tree;
 mod rail_action;
 mod session_connect;
 mod session_rail_scope;
+mod setup;
 mod skills;
+mod transcript;
 mod transport_receipt;
 mod users;
 
@@ -37,6 +45,18 @@ fn main() {
             "Cursor execution launcher refused: only cursor-exec is permitted (rail guards only when invoked unprivileged)"
         );
         std::process::exit(1);
+    }
+
+    if args == ["onboard", "--first-run", "--check"] {
+        std::process::exit(if first_run::pending() { 0 } else { 1 });
+    }
+
+    if args == ["onboard", "--first-run"] {
+        if let Err(error) = first_run::run() {
+            eprintln!("First-run onboarding: {error}");
+            std::process::exit(1);
+        }
+        return;
     }
 
     if args.first().is_some_and(|arg| arg == "harklight-child") {
@@ -100,6 +120,19 @@ fn main() {
         }
     }
 
+    if args
+        .first()
+        .is_some_and(|arg| arg == "harness-writer-revoke")
+    {
+        match harness_process::revoke_writer(&args[1..]) {
+            Ok(()) => std::process::exit(0),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     if args.first().is_some_and(|arg| arg == "command-exec") {
         match command_execution::run(&args[1..]) {
             Ok(status) => std::process::exit(status),
@@ -112,6 +145,16 @@ fn main() {
 
     if args.first().is_some_and(|arg| arg == "catalog-probe") {
         match catalog_probe::probe(&args[1..]) {
+            Ok(status) => std::process::exit(status),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if args.first().is_some_and(|arg| arg == "capacity-probe") {
+        match capacity_probe::probe(&args[1..]) {
             Ok(status) => std::process::exit(status),
             Err(error) => {
                 eprintln!("{error}");
@@ -212,7 +255,25 @@ fn main() {
         std::process::exit(0);
     }
 
-    match args::parse(args) {
+    if args.first().is_some_and(|arg| arg == "setup")
+        && !args.iter().any(|arg| arg == "--help" || arg == "-h")
+    {
+        match setup::run(&args[1..]) {
+            Ok(status) => std::process::exit(status),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    let (parsed, ignored_flags) = args::parse_with_ignored_flags(args);
+    // A flag the command never read changes nothing. Say so on stderr only, so
+    // stdout and the exit status stay exactly as they were.
+    for flag in ignored_flags {
+        eprintln!("tightbeam: warning: --{flag} was ignored; this command does not read it");
+    }
+    match parsed {
         Ok(args::Command::Help) => {
             println!(
                 "{}",

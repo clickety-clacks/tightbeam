@@ -26,7 +26,7 @@ defmodule Tightbeam.SubagentMarkers do
     principal      TEXT NOT NULL REFERENCES sessions(sessionKey),
     subagentRef    TEXT NOT NULL,
     sourceEventRef TEXT NOT NULL,
-    harness        TEXT NOT NULL CHECK (harness IN (__TIGHTBEAM_HARNESSES__)),
+    harness        TEXT NOT NULL CHECK (typeof(harness) = 'text' AND trim(harness, char(9,10,11,12,13,32)) <> ''),
     at             INTEGER NOT NULL,
     assignmentId   TEXT,
     UNIQUE (kind, sourceEventRef)
@@ -39,8 +39,7 @@ defmodule Tightbeam.SubagentMarkers do
 
   @spec ensure_schema(DB.server()) :: :ok | {:error, term()}
   def ensure_schema(db \\ DB) do
-    harnesses = Enum.map_join(Tightbeam.Harness.known(), ",", &"'#{&1.wire_name()}'")
-    DB.execute(db, String.replace(@ddl, "__TIGHTBEAM_HARNESSES__", harnesses))
+    DB.execute(db, @ddl)
   end
 
   @doc false

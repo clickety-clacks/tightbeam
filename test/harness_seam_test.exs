@@ -39,9 +39,23 @@ defmodule Tightbeam.HarnessSeamTest do
     modules = Enum.map(enabled_rows, &(&1["module"] |> String.split(".") |> Module.concat()))
     assert modules == Enum.reject(Harness.all(), &(&1 == Harness.Fixture))
 
+    projected = Map.new(JSON.decode!(Harness.cli_registry()), &{&1["wire_name"], &1})
+
     Enum.zip(enabled_rows, modules)
     |> Enum.each(fn {row, module} ->
-      assert row |> Map.drop(["module", "enabled"]) == JSON.decode!(module.wire_projection())
+      projection = Map.fetch!(projected, module.wire_name())
+      providers = Enum.map(row["providers"], &Map.delete(&1, "setup"))
+
+      assert row |> Map.drop(~w(module enabled setup_order setup_namespace_env providers)) ==
+               JSON.decode!(module.wire_projection())
+
+      assert projection["providers"] == providers
+
+      assert Enum.sort(Enum.map(providers, & &1["id"])) ==
+               module
+               |> Harness.credential_providers()
+               |> Enum.map(&Atom.to_string/1)
+               |> Enum.sort()
     end)
 
     assert Enum.find(rows, &(&1["wire_name"] == "cursor"))["enabled"] == false
@@ -76,7 +90,7 @@ defmodule Tightbeam.HarnessSeamTest do
     refute File.exists?(Path.join(base_dir, "auth"))
   end
 
-  test "literal scan passes, fails on a scoped reintroduction, and wire projection has two consumers" do
+  test "literal scan passes, fails on reintroduction, and cache and route share the projection" do
     scan_root = Path.join(System.tmp_dir!(), "harness-seam-scan")
 
     Enum.each(
@@ -139,6 +153,12 @@ defmodule Tightbeam.HarnessSeamTest do
       )
 
     assert calls |> String.split("\n", trim: true) |> Enum.sort() ==
+             ["lib/tightbeam/harness.ex"]
+
+    {consumers, 0} =
+      System.cmd("grep", ["-RlF", "Tightbeam.Harness.cli_registry()", "lib"], cd: scan_root)
+
+    assert consumers |> String.split("\n", trim: true) |> Enum.sort() ==
              ["lib/tightbeam/boot.ex", "lib/tightbeam/wire/router.ex"]
 
     assert {"", 1} =
@@ -163,7 +183,7 @@ defmodule Tightbeam.HarnessSeamTest do
   end
 
   test "Claude ACP pin supports Opus 5.5's minimum CLI version" do
-    assert Tightbeam.Harness.Claude.adapter_version() == "0.81.0"
+    assert Tightbeam.Harness.Claude.adapter_version() == "0.102.0"
   end
 
   test "claude carries no model alias table" do

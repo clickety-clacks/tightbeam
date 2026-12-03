@@ -99,6 +99,18 @@ defmodule Tightbeam.ConditionFacts do
   def ensure_filing_index(db), do: DB.execute(db, @filing_index)
 
   @doc false
+  def ensure_landing_indexes(db) do
+    DB.execute(db, """
+    CREATE INDEX IF NOT EXISTS condition_facts_landing_commit
+      ON condition_facts(json_extract(payload,'$.commit'),ts,id)
+      WHERE kind='landing.observed-merge';
+    CREATE INDEX IF NOT EXISTS condition_facts_landing_head
+      ON condition_facts(json_extract(payload,'$.headCommit'),ts,id)
+      WHERE kind='landing.observed-merge';
+    """)
+  end
+
+  @doc false
   def wake_hint(kind, scope) when is_binary(kind) do
     scope_arg = if is_binary(scope), do: " --when-scope #{shell_quote(scope)}", else: ""
 
@@ -106,9 +118,10 @@ defmodule Tightbeam.ConditionFacts do
       kind: kind,
       scope: scope,
       fallback_after: "2h",
-      message: "Wait for this fact with --when-fact #{kind}#{scope_arg} --fallback-after 2h.",
+      message:
+        "Wait for this fact with --when-fact #{kind}#{scope_arg} --fallback-after 2h and a short --wait-reason.",
       example:
-        "tightbeam wake --session <session> --when-fact #{kind}#{scope_arg} --fallback-after 2h --prompt \"re-read the fact\""
+        "tightbeam wake --session <session> --when-fact #{kind}#{scope_arg} --fallback-after 2h --wait-reason \"Waiting for this fact\" --prompt \"re-read the fact\""
     }
   end
 
@@ -915,14 +928,17 @@ defmodule Tightbeam.ConditionFacts do
           source,
           """
           SELECT id, ts, scope, payload
-          FROM condition_facts
-          WHERE kind = ?1 AND payload IS NOT NULL AND (
-            json_extract(payload, '$.commit') IN (SELECT value FROM json_each(?2)) OR
-            json_extract(payload, '$.headCommit') IN (SELECT value FROM json_each(?2))
-          )
+          FROM condition_facts INDEXED BY condition_facts_landing_commit
+          WHERE kind = 'landing.observed-merge' AND payload IS NOT NULL
+            AND json_extract(payload, '$.commit') IN (SELECT value FROM json_each(?1))
+          UNION
+          SELECT id, ts, scope, payload
+          FROM condition_facts INDEXED BY condition_facts_landing_head
+          WHERE kind = 'landing.observed-merge' AND payload IS NOT NULL
+            AND json_extract(payload, '$.headCommit') IN (SELECT value FROM json_each(?1))
           ORDER BY ts, id
           """,
-          ["landing.observed-merge", JSON.encode!(commits)]
+          [JSON.encode!(commits)]
         )
 
       rows
@@ -943,10 +959,8 @@ defmodule Tightbeam.ConditionFacts do
 
   defp landing_record!([id, ts, scope, encoded_payload]) do
     payload = JSON.decode!(encoded_payload)
-    fields = ~w(branch commit headCommit)
 
     unless is_integer(id) and is_integer(ts) and is_map(payload) and
-             Enum.sort(Map.keys(payload)) == Enum.sort(fields) and
              is_binary(payload["branch"]) and payload["branch"] != "" and
              valid_commit_oid?(payload["commit"]) and valid_commit_oid?(payload["headCommit"]) do
       raise ArgumentError, "invalid stored observed merge record"

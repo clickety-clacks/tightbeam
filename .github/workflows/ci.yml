@@ -49,29 +49,105 @@ env:
   CI_SOURCE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name != 'workflow_dispatch' && github.sha || inputs.candidate_sha }}
 
 jobs:
+  pr-mac-scope:
+    name: macOS PR scope
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      scope: ${{ steps.classify.outputs.scope }}
+    steps:
+      - uses: actions/checkout@v4
+        id: scope-checkout
+        continue-on-error: true
+        with:
+          ref: ${{ env.CI_SOURCE_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Classify exact PR change set
+        id: classify
+        if: steps.scope-checkout.outcome == 'success'
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          scope=smoke
+          classifier=$(mktemp "$RUNNER_TEMP/tightbeam-mac-scope.XXXXXX")
+          trap 'rm -f "$classifier"' EXIT
+          # A PR cannot make its own classifier decide that it is inert.
+          if [[ "$PR_BASE_SHA" =~ ^[0-9a-f]{40}$ ]] &&
+             [[ "$CI_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] &&
+             git fetch --no-tags origin "$PR_BASE_SHA" &&
+             git show "$PR_BASE_SHA:scripts/ci_pr_mac_scope.py" > "$classifier" &&
+             cmp -s "$classifier" scripts/ci_pr_mac_scope.py &&
+             [[ "$(python3 -I "$classifier" "$PR_BASE_SHA" "$CI_SOURCE_SHA")" == inert ]]; then
+            scope=inert
+          fi
+          echo "scope=$scope" >> "$GITHUB_OUTPUT"
+          printf 'Mac PR scope for `%s`: **%s**.\n' "$CI_SOURCE_SHA" "$scope" >> "$GITHUB_STEP_SUMMARY"
+
+  pr-mac-smoke:
+    name: ${{ github.event_name == 'pull_request' && 'macos' || 'macOS PR smoke' }}
+    needs: pr-mac-scope
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && (needs.pr-mac-scope.result != 'success' || needs.pr-mac-scope.outputs.scope != 'inert') }}
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CI_SOURCE_SHA }}
+          persist-credentials: false
+
+      - name: Verify exact native source
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$CI_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$CI_SOURCE_SHA"
+          test "$(uname -sm)" = 'Darwin arm64'
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "28"
+          elixir-version: "1.19.5"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/registry
+          key: cargo-registry-macos-${{ hashFiles('cli/Cargo.lock') }}
+
+      - name: Native macOS PR smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GIT_CONFIG_GLOBAL="$RUNNER_TEMP/tightbeam-smoke.gitconfig"
+          git config --global user.name "tightbeam ci"
+          git config --global user.email "ci@tightbeam.invalid"
+          cargo build --locked --release --manifest-path cli/Cargo.toml
+          export PATH="$PWD/priv/harness_cli:$PWD/cli/target/release:$PATH"
+          MIX_ENV=test mix deps.get
+          scripts/verify_mix.sh test/application_test.exs test/containment_test.exs
+          cargo test --locked --manifest-path cli/Cargo.toml --test doctor_exit --test harness_group_authority
+
   test:
     if: github.event_name != 'workflow_dispatch' || inputs.docs_validation != 'on'
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # Pinned: the release line was proved on 24.04, and the release
-          # packages are built on 24.04 hosts.
-          - os: ubuntu-24.04
-            name: linux
-          - os: macos-latest
-            name: macos
+        name: ${{ github.event_name == 'pull_request' && fromJSON('["linux"]') || fromJSON('["linux", "macos"]') }}
     name: ${{ matrix.name }}
-    # Every event runs the full mix and cargo suites on both platforms: pull
-    # requests, the merge queue, branch and tag pushes, and manual runs. No
-    # event, path or label turns them into a compile-only check; a failure of
-    # either suite fails the check.
-    #
-    # Pull requests, the merge queue and manual runs outside main use hosted
-    # runners. macOS push suites and trusted manual main suites use the
-    # existing self-hosted pool; Linux keeps its hosted matrix runner.
-    # The main-ref comparison uses Actions' case-insensitive string equality.
-    runs-on: ${{ matrix.name == 'macos' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && fromJSON('["self-hosted", "tb-macos"]') || matrix.os }}
+    # PRs keep full Linux. Group heads, legacy pushes/tags and manual gates
+    # retain both full suites. No PR job can select a persistent runner.
+    runs-on: ${{ matrix.name == 'linux' && 'ubuntu-24.04' || (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && fromJSON('["self-hosted", "tb-macos"]') || 'macos-latest' }}
     steps:
       - name: Validate exact source SHA
         shell: bash
@@ -89,8 +165,28 @@ jobs:
         shell: bash
         run: test "$(git rev-parse HEAD)" = "$CI_SOURCE_SHA"
 
+      - name: Require a fixture for the latest published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          [[ "$tag" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)\+[0-9]+$ ]]
+          if (( BASH_REMATCH[1] == 0 && BASH_REMATCH[2] == 1 && BASH_REMATCH[3] < 17 )); then
+            exit 0
+          fi
+          fixture="test/fixtures/releases/${tag#v}.sql"
+          if [ ! -s "$fixture" ]; then
+            echo "::error::Latest stable release $tag has no database fixture ($fixture)"
+            exit 1
+          fi
+
       - name: Verify exact-candidate CI contract
         run: python3 test/exact_head_ci_test.py
+
+      - name: Verify Enzo GitHub observations
+        run: python3 test/enzo_github_watch_test.py
 
       - name: Shipped assets contain no internal identifiers
         run: python3 scripts/verify_shipped_privacy.py
@@ -228,7 +324,13 @@ jobs:
         run: mix compile
 
       - name: mix test
+        env:
+          DEPENDENCY_DIRECTION_PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: scripts/verify_mix.sh
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
 
       - name: cargo test
         working-directory: cli
@@ -313,8 +415,24 @@ jobs:
       - name: mix deps.get
         run: mix deps.get
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
       - name: Assemble the npm package
         run: sh packaging/assemble.sh
+
+      - name: Smoke the assembled gateway package
+        run: |
+          if ! grep -Fq setup-build.json packaging/assemble.sh; then
+            echo "The selected source predates setup build identity. Skipped the setup stamp check." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          for package in _build/npm/tightbeam-*.tgz; do
+            if grep -Fq setup-build.json packaging/assemble.sh; then
+              sh packaging/verify-setup-build.sh "$package" "$CI_SOURCE_SHA" || exit
+            fi
+            python3 packaging/gateway-smoke.py "$package" || exit
+          done
 
       - name: Stamp provenance
         run: |

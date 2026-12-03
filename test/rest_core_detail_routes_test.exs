@@ -1,6 +1,19 @@
 defmodule Tightbeam.RestCoreDetailRoutesTest do
   use Tightbeam.TestCase, async: false
 
+  setup do
+    previous = Application.get_env(:tightbeam, :wait_links_enabled)
+    Application.put_env(:tightbeam, :wait_links_enabled, true)
+
+    on_exit(fn ->
+      if is_nil(previous),
+        do: Application.delete_env(:tightbeam, :wait_links_enabled),
+        else: Application.put_env(:tightbeam, :wait_links_enabled, previous)
+    end)
+
+    :ok
+  end
+
   import Plug.Conn
   import Plug.Test
 
@@ -32,17 +45,17 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
 
   @r7_fields %{
     "work items" =>
-      ~w(id title specRefName specRefSha256 isBug ownerUserId state failReason routingWakeId slateWakeId createdByUser createdBySession createdInTurnSeq createdContextKnown createdAt priority holders started attestCounts verdictCounts effectiveCommitRefs landings rowVersion),
+      ~w(id title specRefName specRefSha256 isBug ownerUserId state failReason routingWakeId slateWakeId createdByUser createdBySession createdInTurnSeq createdContextKnown createdAt priority holders started attestCounts verdictCounts effectiveCommitRefs landings waiting running rowVersion),
     "assignments" =>
-      ~w(id subject holderKey holderRole holderFallback openedByUser openedBySession openedAt state outcome closedAt closedByUser closedBySession closedByProcess closingAttestId revocationReason workItemId reviewsAssignmentId parentAssignmentId holderHarness holderProvider files effectKind derivedStatus rowVersion),
+      ~w(id subject holderKey holderRole holderFallback openedByUser openedBySession openedAt state outcome closedAt closedByUser closedBySession closedByProcess closingAttestId revocationReason workItemId reviewsAssignmentId parentAssignmentId holderHarness holderProvider files effectKind derivedStatus fyi rowVersion),
     "wakes" =>
-      ~w(wakeId sessionKey targetRole origin prompt consumer dueAt state createdAt firedAt reresolve reresolveSeed reresolveRung conditionKind conditionScope conditionAfterId firedBy creatorSessionKey rumination workItemId assignmentId canceledAt targetGate class classElection deliveryRule digest summon deliveryStatus rowVersion),
+      ~w(wakeId sessionKey targetRole origin prompt consumer dueAt state createdAt firedAt reresolve reresolveSeed reresolveRung conditionKind conditionScope conditionAfterId firedBy creatorSessionKey rumination workItemId assignmentId canceledAt targetGate class classElection deliveryRule digest summon deliveryStatus rowVersion waitOn),
     "turns" =>
       ~w(seq sessionKey messageId wakeId origin prompt roleRef roleFallback assignmentId jobRef model thinkingLevel modelContext harness replyAttention status owner adapterGen requestRef error createdAt startedAt endedAt publishedAt triggerSource batchMemberCount rowVersion),
     "decision requests" =>
       ~w(id kind raiserId raiserSessionKey ownerUserId assignmentId expecterSessionKey expecterUserId lineageRung effortGeneration deadlineWakeId raisedAt deadlineAt statuteName question options context status decision rationale ruledBy ruledAt consumedAt withdrawnBy withdrawnReason withdrawnAt askedOfRole answer answeredBy answeredAt rowVersion),
     "sessions" =>
-      ~w(sessionKey displayName kind orderIndex isBuiltIn adopted ownerUserId origin spawnedBy topologyParent handle archetype overrides identityName identityRevision harness provider model thinkingLevel modelContext host clearedThroughSeq state createdAt updatedAt mechanicalStatus capabilities rowVersion),
+      ~w(sessionKey displayName kind orderIndex isBuiltIn adopted ownerUserId origin spawnedBy topologyParent handle archetype overrides identityName identityRevision harness provider model thinkingLevel modelContext host clearedThroughSeq state createdAt updatedAt mechanicalStatus runningModel capabilities fyi rowVersion),
     "roles" => ~w(name boundSessionKey ownerUserId createdAt updatedAt rowVersion),
     "devices" => ~w(deviceId userId claimedName status platform model createdAt rowVersion),
     "artifacts" =>
@@ -62,7 +75,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     "decision requests" =>
       ~w(raiserId raiserSessionKey ownerUserId assignmentId expecterSessionKey expecterUserId deadlineWakeId deadlineAt statuteName decision rationale ruledBy ruledAt consumedAt withdrawnBy withdrawnReason withdrawnAt askedOfRole answer answeredBy answeredAt context),
     "sessions" =>
-      ~w(ownerUserId spawnedBy topologyParent handle identityName identityRevision provider model thinkingLevel modelContext host clearedThroughSeq overrides),
+      ~w(ownerUserId spawnedBy topologyParent handle identityName identityRevision provider model thinkingLevel modelContext host clearedThroughSeq overrides runningModel),
     "devices" => ~w(claimedName platform model),
     "artifacts" =>
       ~w(description createdBySession createdByProcess parentSession contentSha256 recordedMessageId home),
@@ -85,7 +98,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
   }
 
   @boolean_fields %{
-    "work items" => ~w(isBug createdContextKnown started),
+    "work items" => ~w(isBug createdContextKnown started running),
     "assignments" => ~w(holderFallback),
     "wakes" => ~w(rumination digest summon),
     "turns" => [],
@@ -301,7 +314,290 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     }
   end
 
+  @tag :wait_links
+  test "wait links use org asUser auth and bounded exact-record pages", ctx do
+    path = "/api/work-items/#{ctx.work_item.id}/wait-links?asUser=flynn&limit=1"
+    response = get(ctx, path, "tbc_core_detail")
+    assert response.status == 200
+    page = JSON.decode!(response.resp_body)
+    assert [edge] = page["items"]
+    assert edge["from"] == %{"kind" => "work-item", "id" => ctx.work_item.id}
+    assert is_integer(page["asOf"])
+    assert is_integer(page["rowVersion"])
+    assert page["truncated"]
+    assert is_binary(page["nextCursor"])
+    second = get(ctx, path <> "&cursor=" <> page["nextCursor"], "tbc_core_detail")
+    assert second.status == 200
+    assert [next] = JSON.decode!(second.resp_body)["items"]
+    refute edge["id"] == next["id"]
+
+    for {kind, id} <- [
+          {"assignments", ctx.assignment.id},
+          {"sessions", ctx.admin_session.session_key},
+          {"decision-requests", ctx.decision_request_id}
+        ] do
+      response =
+        get(
+          ctx,
+          "/api/#{kind}/#{URI.encode_www_form(id)}/wait-links?asUser=flynn",
+          "tbc_core_detail"
+        )
+
+      assert response.status == 200
+      assert is_list(JSON.decode!(response.resp_body)["items"])
+    end
+
+    assert get(ctx, "/api/work-items/missing/wait-links?asUser=flynn", "tbc_core_detail").status ==
+             404
+
+    assert get(ctx, path <> "&includeEnded=wrong", "tbc_core_detail").status == 400
+    assert get(ctx, path <> "&cursor=wrong", "tbc_core_detail").status == 400
+  end
+
+  @tag :wait_links
+  test "wait targets preserve fact scope and distinguish fallback from due time", ctx do
+    wake =
+      Wakes.schedule(ctx.db, %{
+        session_key: ctx.admin_session.session_key,
+        origin: "user:flynn",
+        prompt: "Resume",
+        due_at: System.system_time(:millisecond) + 60_000,
+        condition_kind: "custom-ready",
+        condition_scope: ctx.assignment.id,
+        wait_reason: "Waiting for the recorded event",
+        assignment_id: ctx.assignment.id
+      })
+
+    path = "/api/assignments/#{ctx.assignment.id}/wait-links?asUser=flynn"
+    response = get(ctx, path, "tbc_core_detail")
+    assert response.status == 200
+    edge = Enum.find(JSON.decode!(response.resp_body)["items"], &(&1["wakeId"] == wake.wake_id))
+    assert edge["waitReason"] == "Waiting for the recorded event"
+    assert edge["to"]["kind"] == "event"
+    assert edge["to"]["scope"] == ctx.assignment.id
+    assert [%{"kind" => "event"}, %{"kind" => "time", "role" => "fallback"}] = edge["waitOn"]
+    detail = get(ctx, "/api/wakes/#{wake.wake_id}?asUser=flynn", "tbc_core_detail")
+    assert detail.status == 200
+
+    assert JSON.decode!(detail.resp_body)["item"]["waitOn"] ==
+             Enum.map(edge["waitOn"], &Map.delete(&1, "visible"))
+  end
+
+  @tag :wait_links
+  test "wait links retain cycles and hidden targets and end the page explicitly", ctx do
+    outsider_device(ctx)
+    other = ensure_main_session(ctx.db, "outsider")
+
+    for {session, reason} <- [
+          {ctx.admin_session.session_key, "Waiting on this assignment"},
+          {other.session_key, "Waiting on a record whose visibility changed"}
+        ] do
+      Wakes.schedule(ctx.db, %{
+        session_key: session,
+        origin: "process:tightbeam",
+        prompt: "Resume",
+        due_at: Wakes.no_deadline(),
+        wait_mode: "dependency",
+        wait_reason: reason,
+        assignment_id: if(session == other.session_key, do: nil, else: ctx.assignment.id),
+        resolver_kind: "assignment",
+        resolver_id: ctx.assignment.id,
+        predicate: %{"bindings" => %{"assignmentId" => ctx.assignment.id}}
+      })
+    end
+
+    response =
+      get(ctx, "/api/assignments/#{ctx.assignment.id}/wait-links?asUser=flynn", "tbc_core_detail")
+
+    assert response.status == 200
+    page = JSON.decode!(response.resp_body)
+    cycle = Enum.find(page["items"], &(&1["waitReason"] == "Waiting on this assignment"))
+    assert cycle["to"]["id"] == ctx.assignment.id
+    assert cycle["from"]["id"] == ctx.assignment.id
+    assert page["nextCursor"] == nil
+    refute page["truncated"]
+
+    response =
+      get(ctx, "/api/sessions/#{other.session_key}/wait-links?asUser=outsider", "tbc_core_detail")
+
+    assert response.status == 200
+    assert [hidden] = JSON.decode!(response.resp_body)["items"]
+    assert hidden["to"] == %{"kind" => "assignment", "id" => nil, "visible" => false}
+    assert hidden["waitReason"] == "Waiting on a record whose visibility changed"
+
+    assert {:ok, %{limit: 50}} =
+             Tightbeam.WaitLinks.request(%{"limit" => ["200"]}, "session", other.session_key)
+  end
+
+  @tag :wait_links
+  test "work item summary tracks running turns and wake targets match committed events", ctx do
+    path = "/api/work-items/#{ctx.work_item.id}"
+    initial = JSON.decode!(get(ctx, path).resp_body)["item"]
+    assert initial["waiting"]["time"]
+    refute initial["running"]
+    assert {:ok, turn} = Ledger.claim_next(ctx.db, ctx.admin_session.session_key, "wait-summary")
+    running = JSON.decode!(get(ctx, path).resp_body)["item"]
+    assert running["running"]
+    assert running["rowVersion"] > initial["rowVersion"]
+    assert :ok = Ledger.finish(ctx.db, turn.seq, "delivered", nil, owner_lease: turn.owner_lease)
+    finished = JSON.decode!(get(ctx, path).resp_body)["item"]
+    refute finished["running"]
+    assert finished["rowVersion"] > running["rowVersion"]
+
+    row = StateResources.query_wake(ctx.db, ctx.wake.wake_id)
+    notice = Publisher.committed_notice("wake.scheduled", row, %{"wakeId" => ctx.wake.wake_id})
+    detail = JSON.decode!(get(ctx, "/api/wakes/#{ctx.wake.wake_id}").resp_body)["item"]
+    assert notice["payload"]["waitOn"] == detail["waitOn"]
+    assert [%{"kind" => "time", "role" => "due"}] = detail["waitOn"]
+  end
+
+  @tag :wait_links
+  test "ended wakes require explicit history and standing blocks retain their target", ctx do
+    handlers = Gateway.handlers(%{db: ctx.db})
+    wake_id = ctx.wake.wake_id
+
+    assert {:accepted_in_txn, _, %{canceled: true}} =
+             handlers["wake"].(%{
+               verb: "wake",
+               origin: "user:flynn",
+               principal: {:user, "flynn"},
+               session_key: nil,
+               params: %{cancel_wake_id: wake_id}
+             })
+
+    path = "/api/assignments/#{ctx.assignment.id}/wait-links?asUser=flynn"
+    active = get(ctx, path, "tbc_core_detail")
+    assert active.status == 200
+    refute Enum.any?(JSON.decode!(active.resp_body)["items"], &(&1["wakeId"] == wake_id))
+    history = get(ctx, path <> "&includeEnded=true", "tbc_core_detail")
+    assert history.status == 200
+
+    assert Enum.any?(
+             JSON.decode!(history.resp_body)["items"],
+             &(&1["wakeId"] == wake_id and &1["state"] == "canceled")
+           )
+
+    result =
+      Assignments.__handle__(ctx.db, "attest", %{
+        verb: "attest",
+        origin: "session:" <> ctx.admin_session.session_key,
+        principal: {:session, ctx.admin_session.session_key},
+        session_key: nil,
+        params: %{
+          assignment_id: ctx.assignment.id,
+          kind: "cannot-proceed",
+          note: "Waiting for the opener"
+        }
+      })
+
+    assert %{attest: %{kind: "cannot-proceed"}} = result
+    response = get(ctx, path, "tbc_core_detail")
+    assert response.status == 200
+
+    block =
+      Enum.find(JSON.decode!(response.resp_body)["items"], &(&1["kind"] == "cannot-proceed"))
+
+    assert block["to"] == %{"kind" => "user", "id" => "flynn", "visible" => true}
+    assert block["state"] == "standing"
+    item = JSON.decode!(get(ctx, "/api/work-items/#{ctx.work_item.id}").resp_body)["item"]
+    assert "flynn" in item["waiting"]["userIds"]
+  end
+
+  @tag :wait_links
+  test "exact work item reads seek the primary key and scoped notices carry its id", ctx do
+    {response, trace} =
+      traced_get(ctx, "/api/work-items/#{ctx.work_item.id}?asUser=flynn", "tbc_core_detail")
+
+    assert response.status == 200
+
+    sql =
+      Enum.find_value(trace, fn
+        {:sql_query, sql, _} -> if String.contains?(sql, "FROM work_items AS wi"), do: sql
+        _ -> nil
+      end)
+
+    assert sql =~ "WHERE wi.id = ?1"
+    refute sql =~ "?1 IS NULL OR"
+
+    assert {:ok, plan} =
+             DB.query(ctx.db, "EXPLAIN QUERY PLAN " <> sql, [
+               ctx.work_item.id,
+               1,
+               "user",
+               "flynn",
+               nil,
+               nil,
+               nil,
+               nil,
+               nil,
+               nil,
+               nil
+             ])
+
+    assert Enum.any?(plan, fn row -> String.contains?(List.last(row), "SEARCH wi") end)
+
+    wake =
+      Wakes.schedule(ctx.db, %{
+        session_key: ctx.admin_session.session_key,
+        origin: "user:flynn",
+        prompt: "Resume",
+        due_at: System.system_time(:millisecond) + 60_000,
+        assignment_id: ctx.assignment.id,
+        wait_reason: "Waiting for processing"
+      })
+
+    notice = Publisher.state_notice(ctx.db, %{verb: "wake", params: %{}}, wake)
+    assert notice["refs"]["workItemId"] == ctx.work_item.id
+    assert Hub.matches?(notice, %{"workItemId" => ctx.work_item.id})
+
+    assert :ok =
+             Hub.register(Hub, self(), %{
+               mode: :subscribed,
+               db: ctx.db,
+               user_id: "flynn",
+               is_admin: true
+             })
+
+    assert :ok =
+             Hub.subscribe(Hub, self(), "wait-records", %{
+               "workItemId" => ctx.work_item.id,
+               "classes" => ["wake.", "decision_request."]
+             })
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               Wakes.publish_change_in_txn(txn, "wake.scheduled", wake.wake_id)
+               decision = Escalation.raw_by_id_in_txn(txn, ctx.decision_request_ids.effort)
+
+               Publisher.committed_in_txn(txn, "decision_request.opened", decision, %{
+                 "decisionRequestId" => decision.id
+               })
+             end)
+
+    item_id = ctx.work_item.id
+
+    assert_receive {:firehose_notice,
+                    %{"class" => "wake.scheduled", "refs" => %{"workItemId" => ^item_id}}}
+
+    assert_receive {:firehose_notice,
+                    %{"class" => "decision_request.opened", "refs" => %{"workItemId" => ^item_id}}}
+  end
+
   test "real reopen returns the canonical REST assignment and summary notice", ctx do
+    law =
+      Path.join(
+        System.tmp_dir!(),
+        "rest-reopen-reminder-law-#{System.unique_integer([:positive])}"
+      )
+
+    on_exit(fn -> File.rm_rf!(law) end)
+
+    Tightbeam.TerminalReactionFixture.load_work_items!(
+      law,
+      Map.keys(Gateway.handlers(%{db: ctx.db})),
+      false
+    )
+
     call = %{
       verb: "revoke-assignment",
       origin: "user:flynn",
@@ -617,6 +913,148 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     assert outsider.user_id in page_params
     assert "product-owner" in page_params
     refute hidden_product_owner.session_key in page_params
+  end
+
+  test "REST and Firehose preserve unavailable historical session routes", ctx do
+    key = ctx.admin_session.session_key
+    detail_path = "/api/sessions/#{key}"
+
+    ctx = %{
+      ctx
+      | opts: Keyword.put(ctx.opts, :session_status, &Gateway.session_status(&1, ctx.db))
+    }
+
+    refute Tightbeam.Harness.enabled_module("cursor")
+
+    for {harness, provider} <- [
+          {"Archive.Adapter+7", "Archive.Provider/1"},
+          {"cursor", "Disabled.Provider/2"}
+        ] do
+      # Supply a retained row on the predecessor's restrictive schema. The
+      # independent storage change owns removal of these SQL checks.
+      assert :ok = DB.execute(ctx.db, "PRAGMA ignore_check_constraints=ON")
+
+      try do
+        query!(ctx.db, "UPDATE sessions SET harness=?, provider=? WHERE sessionKey=?", [
+          harness,
+          provider,
+          key
+        ])
+      after
+        assert :ok = DB.execute(ctx.db, "PRAGMA ignore_check_constraints=OFF")
+      end
+
+      detail = get(ctx, detail_path)
+      assert detail.status == 200, detail.resp_body
+      assert %{"item" => item} = JSON.decode!(detail.resp_body)
+      assert %{"harness" => ^harness, "provider" => ^provider} = item
+
+      capability = %{"supported" => false, "reason" => "resident harness is not enabled"}
+      assert item["capabilities"]["setHarness"] == capability
+
+      collection = get(ctx, "/api/sessions")
+      assert collection.status == 200, collection.resp_body
+      assert item in JSON.decode!(collection.resp_body)["items"]
+
+      wire =
+        Publisher.committed_notice(
+          "session.updated",
+          StateResources.query_session(ctx.db, key),
+          %{}
+        )
+        |> Publisher.encode_wire_notice(ctx.catalog)
+
+      assert JSON.decode!(wire)["payload"] == item
+      assert wire =~ StateResources.encode_item("sessions", item)
+
+      status = get(ctx, "/api/session-status?sessionKey=" <> URI.encode_www_form(key))
+      assert status.status == 200, status.resp_body
+      payload = JSON.decode!(status.resp_body)
+      assert %{"harness" => ^harness, "provider" => ^provider} = payload["display"]
+      assert %{"credentialKind" => nil} = payload["display"]
+      assert payload["runtimeStatus"] == "unknown"
+      assert payload["modelCatalog"] == %{"available" => false, "models" => []}
+      assert payload["capabilities"]["setHarness"] == capability
+      refute payload["capabilities"]["canChangeModel"]
+    end
+  end
+
+  test "REST and Firehose preserve historical assistant harnesses and infer only known providers",
+       ctx do
+    key = ctx.admin_session.session_key
+    path = "/api/sessions/#{key}/messages"
+
+    fixtures =
+      for {harness, model, expected_provider} <- [
+            {"claude", nil, "anthropic"},
+            {"cursor", nil, "cursor"},
+            {"pi", "opencode-go/gpt-fixture", "opencode_go"},
+            {"pi", "spark/model", nil},
+            {"pi", "unqualified-model", nil},
+            {"pi", nil, nil},
+            {"Archive.Adapter+7", nil, nil},
+            {nil, nil, nil}
+          ] do
+        {:appended, input} =
+          Projection.append(ctx.db, %{session_key: key, role: "user", content: "Fixture input"})
+
+        query!(
+          ctx.db,
+          """
+          INSERT INTO turns(sessionKey,messageId,origin,prompt,harness,model,status,createdAt)
+          VALUES (?, ?, 'process:fixture', 'Fixture input', ?, ?, 'delivered', 1000)
+          """,
+          [key, input.id, harness, model]
+        )
+
+        {:appended, reply} =
+          Projection.append(ctx.db, %{
+            session_key: key,
+            role: "assistant",
+            content: "Fixture reply",
+            reply_to_message_id: input.id
+          })
+
+        {reply.id, harness, model, expected_provider}
+      end
+
+    collection = get(ctx, path <> "?limit=50&tail=true")
+    assert collection.status == 200, collection.resp_body
+    items = JSON.decode!(collection.resp_body)["items"]
+
+    for {id, harness, model, provider} <- fixtures do
+      detail = get(ctx, path <> "/" <> id)
+      assert detail.status == 200, detail.resp_body
+      assert %{"item" => item} = JSON.decode!(detail.resp_body)
+      assert %{"harness" => ^harness, "model" => ^model, "provider" => ^provider} = item
+      assert item in items
+
+      row = StateResources.query_message(ctx.db, id)
+      notice = Publisher.committed_notice("message.created", row, %{})
+      wire = Publisher.encode_wire_notice(notice, ctx.catalog)
+      assert JSON.decode!(wire)["payload"] == item
+      assert wire =~ StateResources.encode_item("transcript messages", item)
+    end
+
+    for {harness, provider} <- [
+          {"pi", "local_openai"},
+          {"Archive.Adapter+7", "Archive.Provider/1"}
+        ] do
+      {id, _, _, nil} =
+        Enum.find(fixtures, fn {_, stored, _, inferred} ->
+          stored == harness and is_nil(inferred)
+        end)
+
+      row = Map.put(StateResources.query_message(ctx.db, id), :provider, provider)
+      item = StateResources.message(row)
+      assert item["provider"] == provider
+
+      wire =
+        Publisher.committed_notice("message.created", row, %{})
+        |> Publisher.encode_wire_notice(ctx.catalog)
+
+      assert wire =~ StateResources.encode_item("transcript messages", item)
+    end
   end
 
   test "REST and Firehose fill sender for direct and historical human messages", ctx do
@@ -1808,13 +2246,14 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     assert first.status == 200
     cursor = JSON.decode!(first.resp_body)["page"]["newestCursor"]
 
-    one_field =
-      cursor
-      |> Base.url_decode64!(padding: false)
-      |> JSON.decode!()
-      |> Map.put("tuple", [1])
-      |> JSON.encode!()
-      |> Base.url_encode64(padding: false)
+    additive = rewrite_cursor(cursor, &Map.put(&1, "futureMetadata", %{"producer" => 2}))
+    prior_format = get(ctx, path <> "?after=" <> cursor, outsider_device.token)
+    new_format = get(ctx, path <> "?after=" <> additive, outsider_device.token)
+    assert prior_format.status == 200
+    assert new_format.status == 200
+    assert JSON.decode!(prior_format.resp_body) == JSON.decode!(new_format.resp_body)
+
+    one_field = rewrite_cursor(additive, &Map.put(&1, "tuple", [1]))
 
     response = get(ctx, path <> "?after=" <> one_field, outsider_device.token)
     assert response.status == 400
@@ -2151,6 +2590,114 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
              rest_session["capabilities"]["setHarness"]
   end
 
+  test "CLI list exposes the active cron root through firing and cancellation", ctx do
+    outsider_device(ctx)
+    outsider = ensure_main_session(ctx.db, "outsider")
+    owner = ctx.admin_session
+    cli = cli_dispatch(ctx)
+    dispatch = fn session, request -> cli.(session.cli_token, request) end
+
+    list = fn session -> dispatch.(session, %{verb: "inspect", params: %{}}) end
+
+    cancel = fn session, id ->
+      dispatch.(session, %{verb: "wake", params: %{cancelWakeId: id}})
+    end
+
+    before = list.(owner)
+    assert before["recurringWakes"] == []
+    assert Enum.any?(before["wakes"], &(&1["wakeId"] == ctx.wake.wake_id))
+
+    schedule = "*/30 * * * *"
+    prompt = "Recurring list fixture"
+
+    assert %{"wakeId" => id, "dueAt" => first_due} =
+             dispatch.(owner, %{
+               verb: "wake",
+               sessionKey: owner.session_key,
+               params: %{prompt: prompt, cron: schedule}
+             })
+
+    recipient = owner.session_key
+    listed = list.(owner)
+
+    assert [
+             %{
+               "wakeId" => ^id,
+               "sessionKey" => ^recipient,
+               "prompt" => ^prompt,
+               "schedule" => ^schedule,
+               "dueAt" => ^first_due
+             }
+           ] = listed["recurringWakes"]
+
+    assert listed["wakes"] == before["wakes"]
+    hidden = list.(outsider)
+    assert hidden["recurringWakes"] == []
+    refute Enum.any?(hidden["wakes"], &(&1["wakeId"] == ctx.wake.wake_id))
+    assert %{"canceled" => false} = cancel.(outsider, id)
+
+    Tightbeam.CronWake.fire_due(ctx.db, first_due)
+    after_tick = list.(owner)
+
+    assert [%{"wakeId" => listed_id, "dueAt" => next_due, "schedule" => ^schedule}] =
+             after_tick["recurringWakes"]
+
+    assert listed_id == id
+    assert next_due > first_due
+    assert [emitted] = Enum.filter(after_tick["wakes"], &(&1["prompt"] == prompt))
+    assert emitted["consumer"] == "prompt"
+    refute emitted["wakeId"] == listed_id
+    refute Map.has_key?(emitted, "schedule")
+    assert List.delete(after_tick["wakes"], emitted) == before["wakes"]
+
+    assert %{"canceled" => true} = cancel.(owner, listed_id)
+    after_cancel = list.(owner)
+    assert after_cancel["recurringWakes"] == []
+    assert after_cancel["wakes"] == after_tick["wakes"]
+
+    Tightbeam.CronWake.fire_due(ctx.db, next_due)
+    assert list.(owner)["wakes"] == after_cancel["wakes"]
+    assert list.(owner)["recurringWakes"] == []
+  end
+
+  test "CLI list exposes cross-owner cron roots to the sender and recipient", ctx do
+    outsider_device(ctx)
+    recipient = ensure_main_session(ctx.db, "outsider")
+    cli = cli_dispatch(ctx)
+    inspect_request = %{verb: "inspect", params: %{}}
+    schedule = "*/30 * * * *"
+    recipient_before = cli.(recipient.cli_token, inspect_request)
+
+    for {token, attribution} <- [
+          {ctx.admin_session.cli_token, %{}},
+          {ctx.opts[:cli_token], %{asUser: ctx.admin_session.owner_user_id}}
+        ] do
+      sender = fn request -> cli.(token, Map.merge(request, attribution)) end
+      before = sender.(inspect_request)
+      refute Enum.any?(before["sessions"], &(&1["sessionKey"] == recipient.session_key))
+
+      assert %{"wakeId" => id} =
+               sender.(%{
+                 verb: "wake",
+                 sessionKey: recipient.session_key,
+                 params: %{prompt: "Cross-owner recurring fixture", cron: schedule}
+               })
+
+      sender_list = sender.(inspect_request)
+      recipient_list = cli.(recipient.cli_token, inspect_request)
+      assert [%{"wakeId" => ^id, "schedule" => ^schedule}] = sender_list["recurringWakes"]
+      assert recipient_list["recurringWakes"] == sender_list["recurringWakes"]
+      assert sender_list["wakes"] == before["wakes"]
+      assert recipient_list["wakes"] == recipient_before["wakes"]
+
+      cancel = %{verb: "wake", params: %{cancelWakeId: id}}
+      assert %{"canceled" => false} = cli.(recipient.cli_token, cancel)
+      assert %{"canceled" => true} = sender.(cancel)
+      assert sender.(inspect_request)["recurringWakes"] == []
+      assert cli.(recipient.cli_token, inspect_request)["recurringWakes"] == []
+    end
+  end
+
   test "a session whose recorded model left the served catalog reads as recorded", ctx do
     # The served catalog is not empty: it lists fable on testhost/claude. The
     # session's stored selection is history and is reported as recorded.
@@ -2185,28 +2732,113 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     assert item in JSON.decode!(collection.resp_body)["items"]
   end
 
-  test "artifact archive and release notices equal the current ordered REST detail", ctx do
-    workspace =
-      Path.join(System.tmp_dir!(), "artifact-rest-#{System.unique_integer([:positive])}")
+  test "REST serves the stored running model and reading it loads no agent", ctx do
+    session =
+      Org.create(ctx.db, %{
+        session_key: "running-model-session",
+        display_name: "Running model",
+        owner_user_id: "flynn",
+        origin: "user:flynn",
+        archetype: "default",
+        host: "testhost",
+        harness: "claude",
+        provider: "anthropic",
+        model: Model.new("sonnet")
+      })
 
-    archive = workspace <> "-archive"
-    File.mkdir_p!(Path.join(workspace, "reports"))
-    File.write!(Path.join(workspace, "reports/core-detail.md"), "retained artifact")
-
-    on_exit(fn ->
-      File.rm_rf(workspace)
-      File.rm_rf(archive)
-    end)
+    path = "/api/sessions/#{session.session_key}"
+    assert JSON.decode!(get(ctx, path).resp_body)["item"]["runningModel"] == nil
 
     :ok = Hub.register(Hub, self(), %{mode: :all, db: ctx.db, user_id: "flynn", is_admin: true})
-    :ok = Artifacts.archive_session(ctx.db, ctx.admin_session.session_key, workspace, archive)
+
+    assert :changed =
+             Org.set_running_model(ctx.db, session.session_key, %{id: "opus", label: "Opus"})
+
+    expected = %{"id" => "opus", "label" => "Opus", "harness" => "claude"}
+    detail = get(ctx, path)
+    assert detail.status == 200, detail.resp_body
+    assert JSON.decode!(detail.resp_body)["item"]["runningModel"] == expected
+
+    # The Firehose row is the REST row.
+    assert_receive {:firehose_notice,
+                    %{"class" => "session.updated", "payload" => %{"sessionKey" => key} = row}}
+                   when key == "running-model-session"
+
+    assert row == JSON.decode!(detail.resp_body)["item"]
+
+    collection = JSON.decode!(get(ctx, "/api/sessions").resp_body)["items"]
+
+    assert Enum.find(collection, &(&1["sessionKey"] == session.session_key))["runningModel"] ==
+             expected
+
+    # The value is stored. No adapter coordinator runs in this fixture, so a read
+    # that tried to load an agent to learn the model could not have succeeded.
+    assert Process.whereis(Tightbeam.AdapterCoordinator) == nil
+  end
+
+  test "artifact archive and release notices equal the current ordered REST detail", ctx do
+    start_supervised!({Task.Supervisor, name: Tightbeam.TurnTaskSupervisor})
+    owner = ctx.admin_session.owner_user_id
+
+    session =
+      Org.create(ctx.db, %{
+        session_key: "retired-artifact-writer",
+        display_name: "Retired artifact writer",
+        owner_user_id: owner,
+        origin: "user:#{owner}",
+        archetype: "default",
+        host: Tightbeam.Placement.local_host_name(),
+        harness: "claude",
+        provider: "anthropic",
+        model: Model.new("fable")
+      })
+
+    config = %{
+      db: ctx.db,
+      base_dir: ctx.opts[:base_dir],
+      workspace_archive_reserve_bytes: 0,
+      workspace_archive_reserve_percent: 0,
+      workspace_cleanup_runner: &Tightbeam.WorkspaceCleanup.system_runner/3
+    }
+
+    workspace = Tightbeam.Placement.workdir_path(config, session)
+    relative = "reports/core-detail.md"
+    original = Path.join(workspace, relative)
+    File.mkdir_p!(Path.dirname(original))
+    File.write!(original, "retained artifact")
+
+    artifact =
+      Artifacts.record(ctx.db, %{
+        principal: {:session, session.session_key},
+        session_key: session.session_key,
+        artifact_base_dir: config.base_dir,
+        params: %{
+          kind: "report",
+          title: "Core detail report",
+          origin_path: relative,
+          work_item_id: ctx.work_item.id
+        }
+      })
+
+    :ok = Hub.register(Hub, self(), %{mode: :all, db: ctx.db, user_id: owner, is_admin: true})
+
+    assert {:ok, _} =
+             DB.query(ctx.db, "UPDATE sessions SET state='retired' WHERE sessionKey=?1", [
+               session.session_key
+             ])
+
+    assert %{status: "completed"} =
+             Tightbeam.WorkspaceCleanup.process_session(config, ctx.db, session.session_key)
+
+    refute File.exists?(workspace)
+    assert File.read!(Artifacts.get(ctx.db, artifact.artifact_id).home) == "retained artifact"
     assert_receive {:firehose_notice, %{"class" => "artifact.archived", "payload" => archived}}
 
     for {class, expected} <- [{"artifact.archived", archived}, {"artifact.released", nil}] do
       payload =
         if class == "artifact.released" do
           :ok = Hub.delivered(Hub, self())
-          assert Artifacts.release(ctx.db, ctx.artifact.artifact_id).state == "released"
+          assert Artifacts.release(ctx.db, artifact.artifact_id).state == "released"
 
           assert_receive {:firehose_notice,
                           %{"class" => "artifact.released", "payload" => released}}
@@ -2216,7 +2848,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
           expected
         end
 
-      response = get(ctx, "/api/artifacts/#{ctx.artifact.artifact_id}")
+      response = get(ctx, "/api/artifacts/#{artifact.artifact_id}")
       assert response.status == 200
       bytes = StateResources.encode_item("artifacts", payload, ctx.catalog)
       assert response.resp_body == ~s({"schemaVersion":1,"resource":"artifacts","item":#{bytes}})
@@ -2284,62 +2916,66 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     :ok = WS.close(ws)
   end
 
-  test "AC11 captures real committed raw frames and compares payload bytes to HTTP item bytes",
-       ctx do
-    {:ok, queued_turn} =
-      Ledger.claim_next(ctx.db, ctx.admin_session.session_key, "raw-a6-fixture-drain")
+  for enabled <- [false, true] do
+    test "AC11 captures real committed raw frames and compares payload bytes to HTTP item bytes (wait links #{enabled})",
+         ctx do
+      Application.put_env(:tightbeam, :wait_links_enabled, unquote(enabled))
 
-    :ok =
-      Ledger.finish(ctx.db, queued_turn.seq, "delivered", nil,
-        owner_lease: queued_turn.owner_lease
-      )
+      {:ok, queued_turn} =
+        Ledger.claim_next(ctx.db, ctx.admin_session.session_key, "raw-a6-fixture-drain")
 
-    {port, ws} = start_change_server(ctx)
-    {frames, ws} = committed_core_frames(ctx, port, ws)
+      :ok =
+        Ledger.finish(ctx.db, queued_turn.seq, "delivered", nil,
+          owner_lease: queued_turn.owner_lease
+        )
 
-    for %{
-          class: class,
-          resource: resource,
-          path: path,
-          raw: raw,
-          http_status: http_status,
-          http_headers: headers,
-          http_body: body,
-          source_refs: source_refs
-        } <-
-          frames do
-      notice = JSON.decode!(raw)
-      {:ok, registry} = Registry.fetch(class)
+      {port, ws} = start_change_server(ctx)
+      {frames, ws} = committed_core_frames(ctx, port, ws)
 
-      assert http_status == 200, path
-      assert notice["class"] == class
-      assert notice["op"] == "upsert"
-      assert notice["resource"] == registry.resource
+      for %{
+            class: class,
+            resource: resource,
+            path: path,
+            raw: raw,
+            http_status: http_status,
+            http_headers: headers,
+            http_body: body,
+            source_refs: source_refs
+          } <-
+            frames do
+        notice = JSON.decode!(raw)
+        {:ok, registry} = Registry.fetch(class)
 
-      assert Map.take(notice["refs"], registry.primary_refs) ==
-               Map.take(source_refs, registry.primary_refs)
+        assert http_status == 200, path
+        assert notice["class"] == class
+        assert notice["op"] == "upsert"
+        assert notice["resource"] == registry.resource
 
-      assert_source_ref_values(resource, notice["payload"], source_refs)
-      assert is_integer(notice["payload"]["rowVersion"])
-      assert application_header(headers, "content-type") == "application/json; charset=utf-8"
-      assert application_header(headers, "cache-control") == "no-store"
-      payload_bytes = raw_json_value(raw, "payload")
-      item_bytes = raw_json_value(body, "item")
+        assert Map.take(notice["refs"], registry.primary_refs) ==
+                 Map.take(source_refs, registry.primary_refs)
 
-      assert payload_bytes == item_bytes,
-             "#{class}\npayload=#{payload_bytes}\nitem=#{item_bytes}"
+        assert_source_ref_values(resource, notice["payload"], source_refs)
+        assert is_integer(notice["payload"]["rowVersion"])
+        assert application_header(headers, "content-type") == "application/json; charset=utf-8"
+        assert application_header(headers, "cache-control") == "no-store"
+        payload_bytes = raw_json_value(raw, "payload")
+        item_bytes = raw_json_value(body, "item")
 
-      assert item_bytes == StateResources.encode_item(resource, notice["payload"], ctx.catalog)
+        assert payload_bytes == item_bytes,
+               "#{class}\npayload=#{payload_bytes}\nitem=#{item_bytes}"
+
+        assert item_bytes == StateResources.encode_item(resource, notice["payload"], ctx.catalog)
+      end
+
+      turn = Enum.find(frames, &(&1.resource == "turns")) |> then(&JSON.decode!(&1.raw))
+      device = Enum.find(frames, &(&1.resource == "devices")) |> then(&JSON.decode!(&1.raw))
+
+      assert turn["payload"]["seq"] == turn["refs"]["turnSeq"]
+      refute Map.has_key?(turn["payload"], "turnSeq")
+      assert device["payload"]["deviceId"] == device["refs"]["deviceId"]
+      refute Map.has_key?(device["payload"], "id")
+      :ok = WS.close(ws)
     end
-
-    turn = Enum.find(frames, &(&1.resource == "turns")) |> then(&JSON.decode!(&1.raw))
-    device = Enum.find(frames, &(&1.resource == "devices")) |> then(&JSON.decode!(&1.raw))
-
-    assert turn["payload"]["seq"] == turn["refs"]["turnSeq"]
-    refute Map.has_key?(turn["payload"], "turnSeq")
-    assert device["payload"]["deviceId"] == device["refs"]["deviceId"]
-    refute Map.has_key?(device["payload"], "id")
-    :ok = WS.close(ws)
   end
 
   test "AC4 rejects every alternate string and numeric key spelling with the closed 404", ctx do
@@ -2616,6 +3252,19 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
 
     assert JSON.decode!(observer_with_admin_cursor.resp_body)["items"] ==
              JSON.decode!(anonymous_sessions.resp_body)["items"]
+
+    additive = rewrite_cursor(org_session_cursor, &Map.put(&1, "futureMetadata", true))
+
+    from_additive =
+      get_without_authorization(ctx, "/api/sessions?limit=1&after=#{additive}")
+
+    assert from_additive.status == 200
+    assert from_additive.resp_body == observer_with_admin_cursor.resp_body
+
+    unbound = rewrite_cursor(additive, &Map.delete(&1, "principalId"))
+    refused = get_without_authorization(ctx, "/api/sessions?limit=1&after=#{unbound}")
+    assert refused.status == 400
+    assert JSON.decode!(refused.resp_body)["error"]["code"] == "invalid_cursor"
 
     anonymous_session = get_without_authorization(ctx, "/api/sessions/#{session_key}")
     org_session = get(ctx, "/api/sessions/#{session_key}", ctx.opts[:cli_token])
@@ -3525,6 +4174,18 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
         field in Map.fetch!(@boolean_fields, resource) ->
           assert is_boolean(value), "#{resource}.#{field} is not a boolean"
 
+        {resource, field} == {"work items", "waiting"} ->
+          assert is_boolean(value["agent"]) and is_boolean(value["time"])
+          assert is_boolean(value["event"])
+          assert is_list(value["userIds"])
+
+        {resource, field} == {"wakes", "waitOn"} ->
+          assert is_list(value)
+          assert Enum.all?(value, &is_binary(&1["kind"]))
+
+        field == "fyi" ->
+          assert is_list(value) and Enum.all?(value, &is_binary/1)
+
         {resource, field} == {"assignments", "files"} ->
           assert Enum.all?(value, &is_binary/1)
 
@@ -3765,6 +4426,16 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     prior = get(ctx, "/api/work-items?state=open&limit=2&before=" <> URI.encode_www_form(cursor))
     assert prior.status == 200
     assert JSON.decode!(prior.resp_body)["items"] ++ page["items"] == items
+    additive = rewrite_cursor(cursor, &Map.put(&1, "futureMetadata", %{"producer" => 2}))
+    newer_prior = get(ctx, "/api/work-items?state=open&limit=2&before=" <> additive)
+    assert newer_prior.status == 200
+    assert JSON.decode!(newer_prior.resp_body) == JSON.decode!(prior.resp_body)
+
+    bad_version = rewrite_cursor(additive, &Map.put(&1, "version", "1"))
+    invalid = get(ctx, "/api/work-items?state=open&before=" <> bad_version)
+    assert invalid.status == 400
+    assert JSON.decode!(invalid.resp_body)["error"]["code"] == "invalid_cursor"
+
     mismatch = get(ctx, "/api/work-items?state=closed&before=" <> URI.encode_www_form(cursor))
     assert mismatch.status == 400
     assert JSON.decode!(mismatch.resp_body)["error"]["code"] == "invalid_cursor"
@@ -3780,6 +4451,642 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     empty = get(ctx, "/api/work-items?ownerUserId=absent-owner")
     assert empty.status == 200
     assert JSON.decode!(empty.resp_body)["items"] == []
+  end
+
+  test "scoped work item list and detail project an accepted extended commit reference", ctx do
+    creator = ctx.admin_session.session_key
+    item_id = ctx.work_item.id
+    neighbour = projection_fixture_item(ctx, creator, 10, "flynn")
+
+    assert {:ok, _} =
+             DB.query(
+               ctx.db,
+               "UPDATE work_items SET createdBySession=?, createdAt=? WHERE id=?",
+               [
+                 creator,
+                 20,
+                 item_id
+               ]
+             )
+
+    reference = %{
+      "repo" => "testhost:/tmp/projection-evidence",
+      "commit" => String.duplicate("a", 40),
+      "remote" => "https://example.invalid/projection/repo.git",
+      "ref" => "refs/heads/main"
+    }
+
+    holder = ctx.assignment.holderKey
+
+    assert %{attest: %{id: attest_id, commitRefs: [^reference]}} =
+             Assignments.__handle__(ctx.db, "attest", %{
+               verb: "attest",
+               origin: "session:" <> holder,
+               principal: {:session, holder},
+               session_key: holder,
+               params: %{
+                 assignment_id: ctx.assignment.id,
+                 kind: "progress",
+                 note: "Recorded commit evidence",
+                 commit_refs: [reference]
+               }
+             })
+
+    query = "/api/work-items?asUser=flynn&createdBySession=" <> URI.encode_www_form(creator)
+    list = get(ctx, query <> "&limit=2&tail=true", "tbc_core_detail")
+    detail = get(ctx, "/api/work-items/" <> item_id <> "?asUser=flynn", "tbc_core_detail")
+    assert list.status == 200
+    assert detail.status == 200
+
+    assert %{"items" => [first, item], "page" => page} = JSON.decode!(list.resp_body)
+    assert first["id"] == neighbour
+    assert Map.delete(item, "activeTurnSeqs") == JSON.decode!(detail.resp_body)["item"]
+    assert item["effectiveCommitRefs"] == [Map.take(reference, ["repo", "commit"])]
+    refute Map.has_key?(page, "partial")
+
+    assert {:ok, [[stored]]} =
+             DB.query(ctx.db, "SELECT commitRefs FROM attests WHERE id=?", [attest_id])
+
+    assert JSON.decode!(stored) == [reference]
+  end
+
+  test "creator-scoped list reports only running turns attributed to its items", ctx do
+    creator = ctx.admin_session.session_key
+    owner = ctx.admin_device.user_id
+    id = ctx.work_item.id
+    other = projection_fixture_item(ctx, creator, 10, owner)
+
+    query!(ctx.db, "UPDATE work_items SET createdBySession=? WHERE id=?", [creator, id])
+
+    query!(
+      ctx.db,
+      "INSERT INTO assignments(id,subject,holderKey,openedByUser,openedAt,state,workItemId) VALUES (?,?,?,?,?,'open',?)",
+      ["asg_other_activity", "Other work", creator, owner, 1, other]
+    )
+
+    path = "/api/work-items?createdBySession=" <> URI.encode_www_form(creator)
+
+    active_turns = fn ->
+      response = get(ctx, path)
+      assert response.status == 200
+
+      Map.new(
+        JSON.decode!(response.resp_body)["items"],
+        &{&1["id"], Map.fetch!(&1, "activeTurnSeqs")}
+      )
+    end
+
+    assert active_turns.() == %{id => [], other => []}
+    assert {:ok, running} = Ledger.claim_next(ctx.db, creator, "active-turn-fixture")
+    assert running.seq == ctx.turn_seq
+    assert active_turns.() == %{id => [running.seq], other => []}
+
+    detail_path = "/api/work-items/" <> id <> "?activeTurnSeqs=true"
+    {detail, trace} = traced_get(ctx, detail_path, ctx.token)
+    assert detail.status == 200
+    assert JSON.decode!(detail.resp_body)["item"]["activeTurnSeqs"] == [running.seq]
+
+    assert Enum.count(trace, fn
+             {:sql_query, sql, _} -> String.contains?(sql, "INDEXED BY turns_pending")
+             _ -> false
+           end) == 1
+
+    assert {:sql_query, lookup_sql, lookup_params} =
+             Enum.find(trace, fn
+               {:sql_query, sql, _} -> String.contains?(sql, "FROM work_items AS wi")
+               _ -> false
+             end)
+
+    assert {:ok, plan} = DB.query(ctx.db, "EXPLAIN QUERY PLAN " <> lookup_sql, lookup_params)
+
+    assert Enum.any?(plan, fn [_, _, _, description] ->
+             String.contains?(description, "SEARCH wi") and
+               String.contains?(description, "(id=?)")
+           end)
+
+    for limit <- [1, 2] do
+      {response, trace} = traced_get(ctx, path <> "&limit=#{limit}", ctx.token)
+      assert response.status == 200
+
+      assert [{:sql_query, sql, params}] =
+               Enum.filter(trace, fn
+                 {:sql_query, sql, _} -> String.contains?(sql, "INDEXED BY turns_pending")
+                 _ -> false
+               end)
+
+      assert length(JSON.decode!(hd(params))) == limit
+      assert {:ok, plan} = DB.query(ctx.db, "EXPLAIN QUERY PLAN " <> sql, params)
+
+      assert Enum.any?(plan, fn [_, _, _, description] ->
+               String.contains?(description, "SEARCH t USING INDEX turns_pending (status=?)")
+             end)
+    end
+
+    # A job ref without a recorded assignment does not qualify.
+    query!(ctx.db, "UPDATE turns SET assignmentId=NULL WHERE seq=?", [running.seq])
+    assert active_turns.() == %{id => [], other => []}
+
+    query!(ctx.db, "UPDATE turns SET assignmentId=? WHERE seq=?", [ctx.assignment.id, running.seq])
+
+    query!(ctx.db, "UPDATE turns SET jobRef=? WHERE seq=?", [other, running.seq])
+    assert active_turns.() == %{id => [], other => []}
+
+    # The item subscription cannot receive turn events without this ref.
+    query!(ctx.db, "UPDATE turns SET jobRef=NULL WHERE seq=?", [running.seq])
+    assert active_turns.() == %{id => [], other => []}
+
+    query!(ctx.db, "UPDATE turns SET jobRef=? WHERE seq=?", [id, running.seq])
+
+    query!(
+      ctx.db,
+      "INSERT OR REPLACE INTO work_item_priorities(workItemId,priority) VALUES (?,4.5)",
+      [id]
+    )
+
+    partial = get(ctx, path)
+    assert partial.status == 200
+
+    assert %{
+             "items" => [%{"id" => ^other, "activeTurnSeqs" => []}],
+             "page" => %{"partial" => true}
+           } = JSON.decode!(partial.resp_body)
+
+    query!(ctx.db, "DELETE FROM work_item_priorities WHERE workItemId=?", [id])
+
+    query!(
+      ctx.db,
+      "INSERT OR REPLACE INTO work_item_priorities(workItemId,priority) VALUES (?,4.5)",
+      [other]
+    )
+
+    assert %{
+             "items" => [%{"id" => ^id, "activeTurnSeqs" => [seq]}],
+             "page" => %{"partial" => true}
+           } = JSON.decode!(get(ctx, path).resp_body)
+
+    assert seq == running.seq
+    query!(ctx.db, "DELETE FROM work_item_priorities WHERE workItemId=?", [other])
+
+    detail = get(ctx, "/api/work-items/" <> id)
+    assert detail.status == 200
+    refute Map.has_key?(JSON.decode!(detail.resp_body)["item"], "activeTurnSeqs")
+    legacy = get(ctx, "/api/work-items")
+    assert legacy.status == 200
+    refute Enum.any?(JSON.decode!(legacy.resp_body)["items"], &Map.has_key?(&1, "activeTurnSeqs"))
+
+    assert %{attest: %{id: _}} =
+             Assignments.__handle__(ctx.db, "attest", %{
+               verb: "attest",
+               origin: "session:" <> creator,
+               principal: {:session, creator},
+               session_key: creator,
+               params: %{assignment_id: ctx.assignment.id, kind: "completion", note: "Done"}
+             })
+
+    assert {:ok, [["running"]]} =
+             DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?", [running.seq])
+
+    assert active_turns.() == %{id => [], other => []}
+    assert JSON.decode!(get(ctx, detail_path).resp_body)["item"]["activeTurnSeqs"] == []
+
+    assert :ok =
+             Ledger.finish(ctx.db, running.seq, "delivered", nil,
+               owner_lease: running.owner_lease
+             )
+
+    assert active_turns.() == %{id => [], other => []}
+  end
+
+  test "creator-scoped list omits an overflowing active-turn set", ctx do
+    creator = ctx.admin_session.session_key
+    id = ctx.work_item.id
+    query!(ctx.db, "UPDATE work_items SET createdBySession=? WHERE id=?", [creator, id])
+
+    query!(
+      ctx.db,
+      """
+      WITH RECURSIVE numbers(n) AS (
+        SELECT 1
+        UNION ALL SELECT n + 1 FROM numbers WHERE n < 33
+      )
+      INSERT INTO turns(sessionKey,messageId,origin,prompt,assignmentId,jobRef,status,createdAt)
+      SELECT ?1, 'active-turn-overflow-' || n, 'process:test', 'fixture', ?2, ?3, 'running', n
+      FROM numbers
+      """,
+      [creator, ctx.assignment.id, id]
+    )
+
+    path = "/api/work-items?createdBySession=" <> URI.encode_www_form(creator)
+    {response, trace} = traced_get(ctx, path, ctx.token)
+    assert response.status == 200
+    assert %{"items" => [%{"id" => ^id} = row], "page" => page} = JSON.decode!(response.resp_body)
+    refute Map.has_key?(row, "activeTurnSeqs")
+    refute Map.has_key?(page, "partial")
+
+    assert [{:sql_query, sql, params}] =
+             Enum.filter(trace, fn
+               {:sql_query, sql, _} -> String.contains?(sql, "INDEXED BY turns_pending")
+               _ -> false
+             end)
+
+    assert {:ok, [[^id, first] | _] = candidates} = DB.query(ctx.db, sql, params)
+    assert length(candidates) == 33
+
+    query!(ctx.db, "UPDATE turns SET status='delivered' WHERE seq=?", [first])
+
+    assert %{"items" => [%{"id" => ^id, "activeTurnSeqs" => retained}]} =
+             JSON.decode!(get(ctx, path).resp_body)
+
+    expected = candidates |> Enum.map(&List.last/1) |> Enum.sort() |> List.delete(first)
+    assert retained == expected
+    assert length(retained) == 32
+  end
+
+  test "creator-scoped list omits active-turn decoration after the running-row budget", ctx do
+    creator = ctx.admin_session.session_key
+    id = ctx.work_item.id
+    query!(ctx.db, "UPDATE work_items SET createdBySession=? WHERE id=?", [creator, id])
+
+    query!(
+      ctx.db,
+      """
+      WITH RECURSIVE numbers(n) AS (
+        SELECT 1
+        UNION ALL SELECT n + 1 FROM numbers WHERE n < 4097
+      )
+      INSERT INTO turns(sessionKey,messageId,origin,prompt,status,createdAt)
+      SELECT ?1, 'active-turn-budget-' || n, 'process:test', 'fixture', 'running', n
+      FROM numbers
+      """,
+      [creator]
+    )
+
+    path = "/api/work-items?createdBySession=" <> URI.encode_www_form(creator)
+    response = get(ctx, path)
+    assert response.status == 200
+    assert %{"items" => [%{"id" => ^id} = row], "page" => page} = JSON.decode!(response.resp_body)
+    refute Map.has_key?(row, "activeTurnSeqs")
+    refute Map.has_key?(page, "partial")
+
+    query!(ctx.db, "DELETE FROM turns WHERE messageId='active-turn-budget-4097'", [])
+
+    assert %{"items" => [%{"id" => ^id, "activeTurnSeqs" => []}]} =
+             JSON.decode!(get(ctx, path).resp_body)
+  end
+
+  test "scoped work item pages advance across mixed, trailing and all unprojectable rows", ctx do
+    reader = outsider_device(ctx)
+    creator = ctx.admin_session.session_key
+    oldest = projection_fixture_item(ctx, creator, 10, reader.user_id)
+    bad_older = projection_fixture_item(ctx, creator, 20, reader.user_id)
+    bad_newer = projection_fixture_item(ctx, creator, 30, reader.user_id)
+    newest = projection_fixture_item(ctx, creator, 40, reader.user_id)
+    _hidden = projection_fixture_item(ctx, creator, 25, "flynn")
+    _other_creator = projection_fixture_item(ctx, nil, 35, reader.user_id)
+
+    # REAL values satisfy the storage range constraint but cannot encode as an
+    # integer priority. This corruption is independent of commit metadata.
+    for id <- [bad_older, bad_newer] do
+      assert {:ok, _} = DB.query(ctx.db, "INSERT INTO work_item_priorities VALUES (?, 4.5)", [id])
+    end
+
+    query = "/api/work-items?createdBySession=" <> URI.encode_www_form(creator)
+
+    read_page = fn suffix ->
+      response = get(ctx, query <> suffix, reader.token)
+      assert response.status == 200
+      assert %{"items" => items, "page" => page} = JSON.decode!(response.resp_body)
+      {Enum.map(items, & &1["id"]), page}
+    end
+
+    assert {[first, last], %{"partial" => true}} = read_page.("&limit=4&tail=true")
+    assert [first, last] == [oldest, newest]
+
+    assert {[old], %{"oldestCursor" => oldest_cursor}} = read_page.("&limit=1")
+    assert old == newest
+
+    assert {[rendered],
+            %{
+              "partial" => true,
+              "oldestCursor" => mixed_cursor,
+              "newestCursor" => mixed_newest,
+              "hasMoreBefore" => true
+            }} =
+             read_page.("&limit=3&tail=true")
+
+    assert rendered == newest
+    assert mixed_cursor != oldest_cursor
+
+    assert {[],
+            %{
+              "partial" => true,
+              "oldestCursor" => bad_cursor,
+              "newestCursor" => bad_newest,
+              "hasMoreBefore" => true
+            }} =
+             read_page.("&limit=2&before=" <> URI.encode_www_form(oldest_cursor))
+
+    assert is_binary(bad_newest)
+    assert bad_newest != mixed_newest
+    assert mixed_cursor == bad_cursor
+    assert bad_cursor != oldest_cursor
+
+    assert {[prior], prior_page} =
+             read_page.("&limit=2&before=" <> URI.encode_www_form(bad_cursor))
+
+    assert prior == oldest
+    refute prior_page["hasMoreBefore"]
+    refute Map.has_key?(prior_page, "partial")
+
+    assert {[leading], %{"partial" => true, "newestCursor" => trailing_cursor}} =
+             read_page.("&limit=3&tail=false")
+
+    assert leading == oldest
+    assert trailing_cursor == bad_newest
+
+    assert {[following], following_page} =
+             read_page.("&limit=2&after=" <> URI.encode_www_form(trailing_cursor))
+
+    assert following == newest
+    refute Map.has_key?(following_page, "partial")
+
+    detail = get(ctx, "/api/work-items/" <> bad_older, reader.token)
+    assert detail.status == 500
+    assert JSON.decode!(detail.resp_body)["error"]["code"] == "projection_invalid"
+  end
+
+  test "creator-scoped work item subsets read only authorized IDs in creation order", ctx do
+    reader = outsider_device(ctx)
+    creator = ctx.admin_session.session_key
+    old = projection_fixture_item(ctx, creator, 10, reader.user_id)
+    newest = projection_fixture_item(ctx, creator, 20, reader.user_id)
+    _unselected = projection_fixture_item(ctx, creator, 30, reader.user_id)
+    private = projection_fixture_item(ctx, creator, 40, ctx.admin_device.user_id)
+    wrong_creator = projection_fixture_item(ctx, nil, 50, reader.user_id)
+    unknown = "wi_" <> Tightbeam.Id.uuid4()
+
+    base =
+      "/api/work-items?asUser=#{reader.user_id}&createdBySession=" <> URI.encode_www_form(creator)
+
+    ids = Enum.map_join([newest, unknown, private, old, wrong_creator, newest], &("&ids=" <> &1))
+    {response, trace} = traced_get(ctx, base <> ids, "tbc_core_detail")
+
+    assert response.status == 200
+    assert %{"items" => items, "page" => page} = JSON.decode!(response.resp_body)
+    assert Enum.map(items, & &1["id"]) == [old, newest]
+
+    assert page == %{
+             "oldestCursor" => nil,
+             "newestCursor" => nil,
+             "hasMoreBefore" => false,
+             "hasMoreAfter" => false
+           }
+
+    assert [{:sql_query, sql, params}] =
+             Enum.filter(trace, fn
+               {:sql_query, sql, _} -> String.contains?(sql, "json_each(?) AS selected_ids")
+               _ -> false
+             end)
+
+    assert length(JSON.decode!(hd(params))) == 5
+    assert {:ok, plan} = DB.query(ctx.db, "EXPLAIN QUERY PLAN " <> sql, params)
+
+    assert Enum.any?(plan, fn [_, _, _, description] ->
+             String.contains?(description, "SEARCH wi") and
+               Regex.match?(~r/\(id=\?(?:\)| AND )/, description)
+           end)
+
+    query!(
+      ctx.db,
+      "INSERT OR REPLACE INTO work_item_priorities(workItemId,priority) VALUES (?,4.5)",
+      [newest]
+    )
+
+    partial = get(ctx, base <> ids, "tbc_core_detail")
+    assert partial.status == 200
+
+    assert %{"items" => [%{"id" => ^old}], "page" => partial_page} =
+             JSON.decode!(partial.resp_body)
+
+    assert partial_page == Map.put(page, "partial", true)
+
+    empty = get(ctx, base <> "&ids=" <> unknown, "tbc_core_detail")
+    assert empty.status == 200
+    assert JSON.decode!(empty.resp_body)["items"] == []
+
+    accepted = get(ctx, base <> String.duplicate("&ids=" <> old, 50), "tbc_core_detail")
+    assert accepted.status == 200
+    assert %{"items" => [%{"id" => ^old}]} = JSON.decode!(accepted.resp_body)
+
+    for path <- [
+          "/api/work-items?ids=" <> old,
+          base <> "&ids=",
+          base <> "&ids=" <> old <> "&createdBySession=" <> URI.encode_www_form(creator),
+          base <> "&ids=" <> old <> "&before=cursor",
+          base <> "&ids=" <> old <> "&after=cursor",
+          base <> "&ids=" <> old <> "&tail=true",
+          base <> "&ids=" <> old <> "&limit=50",
+          base <> String.duplicate("&ids=" <> old, 51)
+        ] do
+      response = get(ctx, path, "tbc_core_detail")
+      assert response.status == 400
+      assert JSON.decode!(response.resp_body)["error"]["code"] == "invalid_filter"
+    end
+  end
+
+  defp projection_fixture_item(ctx, creator, created_at, owner) do
+    id = "wi_" <> Tightbeam.Id.uuid4()
+
+    assert {:ok, _} =
+             DB.query(
+               ctx.db,
+               "INSERT INTO work_items(id,title,ownerUserId,createdBySession,createdAt) VALUES (?,?,?,?,?)",
+               [id, "Projection fixture", owner, creator, created_at]
+             )
+
+    id
+  end
+
+  test "work item reads with a recorded landing succeed on detail, list page and change notice",
+       ctx do
+    commit = String.duplicate("a", 40)
+    head = String.duplicate("b", 40)
+
+    neighbour =
+      WorkItems.__handle__(ctx.db, "work-item-create", %{
+        verb: "work-item-create",
+        origin: "user:flynn",
+        principal: {:user, "flynn"},
+        session_key: nil,
+        params: %{title: "Landing neighbour"}
+      })
+
+    assert {:ok, _} =
+             DB.query(
+               ctx.db,
+               "INSERT INTO attests (id, assignmentId, kind, bySession, commitRefs, ts) VALUES (?1, ?2, 'completion', ?3, ?4, ?5)",
+               [
+                 "att_landing_projection",
+                 ctx.assignment.id,
+                 ctx.assignment.holderKey,
+                 JSON.encode!([%{"repo" => "Example/Repo", "commit" => commit}]),
+                 1
+               ]
+             )
+
+    hub = Hub
+
+    :ok =
+      Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "flynn", is_admin: false})
+
+    input = %{
+      kind: "landing.observed-merge",
+      scope: "Example/Repo#12",
+      origin: "process:landing-watch",
+      payload: %{"branch" => "main", "commit" => commit, "headCommit" => head},
+      idempotency_key: "landing-record:Example/Repo#12:merged:#{commit}"
+    }
+
+    call = %{
+      verb: "condition",
+      principal: {:user, "flynn"},
+      rest_principal: %{kind: "user", id: "flynn", is_admin: false},
+      params: %{kind: input.kind, scope: input.scope},
+      firehose_in_txn: true,
+      firehose_hub: hub
+    }
+
+    assert {%{kind: "landing.observed-merge"}, true} =
+             Tightbeam.ConditionFacts.file_idempotent_with_effect(
+               ctx.db,
+               :landing_projection_scheduler,
+               input,
+               call
+             )
+
+    detail = get(ctx, "/api/work-items/" <> ctx.work_item.id)
+    assert detail.status == 200
+    item = JSON.decode!(detail.resp_body)["item"]
+
+    assert [
+             %{
+               "repository" => "Example/Repo",
+               "branch" => "main",
+               "commit" => ^commit,
+               "headCommit" => ^head,
+               "pullRequest" => 12,
+               "observedAt" => observed_at
+             }
+           ] = item["landings"]
+
+    assert is_integer(observed_at)
+
+    list = get(ctx, "/api/work-items?state=open")
+    assert list.status == 200
+    items = JSON.decode!(list.resp_body)["items"]
+    assert item in items
+    assert %{"landings" => []} = Enum.find(items, &(&1["id"] == neighbour.id))
+
+    notices =
+      for _ <- 1..20, reduce: [] do
+        acc ->
+          receive do
+            {:firehose, notice} -> [notice | acc]
+            other -> [other | acc]
+          after
+            50 -> acc
+          end
+      end
+
+    assert Enum.any?(notices, fn notice ->
+             inspect(notice) =~ "work_item.updated" and inspect(notice) =~ "Example/Repo"
+           end)
+
+    # Simulate the same record written by a newer producer. Its added metadata
+    # remains stored, while the existing list and detail emit the same fields.
+    additive = Map.put(input.payload, "futureMetadata", %{"producer" => 2})
+
+    assert {:ok, _} =
+             DB.query(ctx.db, "UPDATE condition_facts SET payload=? WHERE kind=? AND scope=?", [
+               JSON.encode!(additive),
+               input.kind,
+               input.scope
+             ])
+
+    newer_list = get(ctx, "/api/work-items?state=open")
+    newer_detail = get(ctx, "/api/work-items/" <> ctx.work_item.id)
+    assert newer_list.status == 200
+    assert newer_detail.status == 200
+    assert JSON.decode!(newer_list.resp_body) == JSON.decode!(list.resp_body)
+    assert JSON.decode!(newer_detail.resp_body) == JSON.decode!(detail.resp_body)
+
+    # Match via the merge commit but reject an invalid consumed head commit.
+    assert {:ok, _} =
+             DB.query(ctx.db, "UPDATE condition_facts SET payload=? WHERE kind=? AND scope=?", [
+               JSON.encode!(Map.put(additive, "headCommit", "invalid")),
+               input.kind,
+               input.scope
+             ])
+
+    invalid = get(ctx, "/api/work-items/" <> ctx.work_item.id)
+    assert invalid.status == 500
+    assert JSON.decode!(invalid.resp_body)["error"]["code"] == "projection_invalid"
+  end
+
+  test "REST attest pages and notices keep their wire shape with additive stored commit refs",
+       ctx do
+    attest_id = "att_additive_refs"
+    core = %{"repo" => "Example/Repo", "commit" => String.duplicate("a", 40)}
+
+    enriched =
+      Map.merge(core, %{
+        "remote" => "https://example.invalid/repo.git",
+        "ref" => "refs/heads/main",
+        "futureMetadata" => %{"producer" => 2}
+      })
+
+    query!(
+      ctx.db,
+      "INSERT INTO attests(id,assignmentId,kind,bySession,commitRefs,ts) VALUES (?,?,'progress',?,?,?)",
+      [attest_id, ctx.assignment.id, ctx.assignment.holderKey, JSON.encode!([core]), 1]
+    )
+
+    path = "/api/attests/" <> attest_id
+    list_path = "/api/attests?assignmentId=" <> ctx.assignment.id
+    old_detail = get(ctx, path)
+    old_list = get(ctx, list_path)
+    assert old_detail.status == 200
+    assert old_list.status == 200
+    item = JSON.decode!(old_detail.resp_body)["item"]
+    assert item["commitRefs"] == [core]
+
+    query!(ctx.db, "UPDATE attests SET commitRefs=? WHERE id=?", [
+      JSON.encode!([enriched]),
+      attest_id
+    ])
+
+    new_detail = get(ctx, path)
+    new_list = get(ctx, list_path)
+    assert new_detail.status == 200
+    assert new_list.status == 200
+    assert new_detail.resp_body == old_detail.resp_body
+    assert new_list.resp_body == old_list.resp_body
+
+    row = StateResources.query_attest(ctx.db, attest_id)
+    assert row.commit_refs == [enriched]
+    notice = Publisher.committed_notice("attest.filed", row, %{})
+    assert JSON.decode!(Publisher.encode_wire_notice(notice, %{}))["payload"] == item
+
+    invalid = Map.put(enriched, "commit", 42)
+
+    query!(ctx.db, "UPDATE attests SET commitRefs=? WHERE id=?", [
+      JSON.encode!([invalid]),
+      attest_id
+    ])
+
+    refused = get(ctx, path)
+    assert refused.status == 500
+    assert JSON.decode!(refused.resp_body)["error"]["code"] == "projection_invalid"
   end
 
   test "B2 missing priority sidecar preserves configured and fallback defaults across reads and notices",
@@ -4336,6 +5643,15 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     end
   end
 
+  defp rewrite_cursor(cursor, edit) do
+    cursor
+    |> Base.url_decode64!(padding: false)
+    |> JSON.decode!()
+    |> edit.()
+    |> JSON.encode!()
+    |> Base.url_encode64(padding: false)
+  end
+
   defp get(ctx, path, bearer \\ nil, headers \\ []) do
     Enum.reduce(headers, conn(:get, path), fn {name, value}, conn ->
       put_req_header(conn, name, value)
@@ -4512,6 +5828,25 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
       })
 
     Devices.approve(ctx.db, "outsider-device", "outsider")
+  end
+
+  defp cli_dispatch(ctx) do
+    handlers = Gateway.handlers(%{db: ctx.db, base_dir: ctx.opts[:base_dir]})
+    router = Router.init(Keyword.put(ctx.opts, :handlers, handlers))
+
+    fn token, request ->
+      response =
+        conn(:post, "/agent/dispatch", JSON.encode!(request))
+        |> put_req_header("authorization", "Bearer #{token}")
+        |> put_req_header(
+          "x-tightbeam-cli-version",
+          Tightbeam.CliCompatibility.required_version()
+        )
+        |> Router.call(router)
+
+      assert response.status == 200, response.resp_body
+      JSON.decode!(response.resp_body)["result"]
+    end
   end
 
   defp decision_kind_rows(ctx) do

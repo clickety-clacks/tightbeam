@@ -1,4 +1,4 @@
-[payload, base] = System.argv()
+[payload, base | options] = System.argv()
 payload = Path.expand(payload)
 ^payload = Application.app_dir(:tightbeam) |> Path.expand()
 false = File.exists?(base)
@@ -6,7 +6,7 @@ false = File.exists?(base)
 {:ok, _} = Application.ensure_all_started(:crypto)
 Application.put_env(:tightbeam, :autostart, false)
 Application.put_env(:tightbeam, :base_dir, base)
-alias Tightbeam.{Boot, DB, Gateway, Schema}
+alias Tightbeam.{Boot, DB, Gateway, Identity, Schema}
 
 {:ok, db} =
   DB.start_link(path: Path.join(base, "state.db"), name: DB, guard_inputs: [])
@@ -48,5 +48,31 @@ true = is_integer(epoch) and epoch > 0
 {:ok, [[stamp]]} = DB.query(db, "SELECT shape FROM schema_stamp", [])
 true = stamp == hd(Schema.guard_compatible_stamps())
 :ok = DB.assert_base_admitted!(db, base)
+
+tour_path = Path.join(base, "identity/archetypes/tour-guide.toml")
+true = File.regular?(tour_path)
+{:ok, [["pending"]]} = DB.query(db, "SELECT value FROM org_settings WHERE key='first-run-tour'")
+:noop = Tightbeam.FirstRunTour.init_identity!(base, db)
+true = File.regular?(tour_path)
+main = Identity.snapshot!(base, "default", :codex)
+
+if options == ["tour-guide"] do
+  [] = main.archetype.skills
+  true = String.contains?(main.guidance, "Harklight over email")
+  true = String.contains?(main.guidance, "send authority separately from the preference")
+  true = String.contains?(main.guidance, "shipped `tightbeam-onboarding` skill")
+
+  tour = Identity.snapshot!(base, "tour-guide", :codex)
+  ["tightbeam-onboarding"] = tour.archetype.skills
+  true = String.contains?(tour.guidance, "Main remains their root contact")
+  true = String.contains?(tour.guidance, "tightbeam doctor")
+
+  {:ok, candidate} = Identity.relearn!(base, "operator")
+  {:ok, _revision} = Identity.publish_live!(base, candidate)
+  true = File.regular?(tour_path)
+  true = String.contains?(Identity.snapshot!(base, "default", :codex).guidance, "Harklight over email")
+  IO.puts("tour-guide-seed-relearn: ok")
+end
+
 :ok = GenServer.stop(db)
 IO.puts("boot-admission-ordering: ok")

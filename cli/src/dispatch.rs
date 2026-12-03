@@ -1,8 +1,10 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use base64::Engine;
 use serde_json::Value;
 
 use crate::attempt_diagnostic::command_context::CommandContext;
@@ -13,6 +15,31 @@ use crate::attempt_diagnostic::{
     EffectState, FailureDiagnostic, FailurePresentation, GatewayAccepted, ReceiptAvailability,
     TimeoutBudget,
 };
+
+pub(crate) const DEFAULT_GATEWAY_TIMEOUT: Duration = Duration::from_secs(300);
+pub(crate) const GATEWAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy)]
+pub(crate) enum GatewayBudget {
+    Explicit(Option<Duration>),
+    Default(Duration),
+}
+
+impl GatewayBudget {
+    pub(crate) fn request(self) -> Option<Duration> {
+        match self {
+            Self::Explicit(timeout) => timeout,
+            Self::Default(timeout) => Some(timeout),
+        }
+    }
+
+    pub(crate) fn connect(self) -> Duration {
+        match self {
+            Self::Explicit(timeout) => timeout.unwrap_or(GATEWAY_CONNECT_TIMEOUT),
+            Self::Default(timeout) => timeout.min(GATEWAY_CONNECT_TIMEOUT),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestSpec {
@@ -169,6 +196,15 @@ fn build_identity_apply_step_request(identity: &Identity, cursor: Option<&str>) 
     request(identity, "identity-apply", vec![], params)
 }
 
+pub(crate) fn facts_read_request(identity: &Identity, kind: &str) -> RequestSpec {
+    request(
+        identity,
+        "facts-read",
+        vec![],
+        vec![string_field("kind", kind)],
+    )
+}
+
 /// Build the dispatch request without performing discovery or network I/O.
 pub fn build_request(command: &Command) -> Result<RequestSpec, String> {
     let context = CommandContext::for_command(command);
@@ -199,6 +235,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             predicate,
             assignment_id,
             after_turn,
+            wait_reason,
             replace_queued,
             prod_id,
             idempotency_key,
@@ -238,6 +275,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
                 ("cron", cron),
                 ("conditionKind", condition_kind),
                 ("conditionScope", condition_scope),
+                ("waitReason", wait_reason),
                 ("idempotencyKey", idempotency_key),
                 ("class", class),
             ] {
@@ -490,6 +528,17 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             vec![],
             vec![string_field("artifactId", artifact_id)],
         )),
+        Command::WorkspaceCleanup {
+            identity,
+            action,
+            session_key,
+        } => {
+            let mut params = vec![string_field("action", action)];
+            if let Some(session_key) = session_key {
+                params.push(string_field("sessionKey", session_key));
+            }
+            Ok(request(identity, "workspace-cleanup", vec![], params))
+        }
         Command::ArtifactRecord {
             identity,
             kind,
@@ -500,6 +549,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             content_sha256,
             content_base64,
             produced_by_assignment_id,
+            allow_unpinned,
         } => {
             let mut params = vec![
                 string_field("kind", kind),
@@ -517,16 +567,25 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
                     params.push(string_field(name, value));
                 }
             }
+            if *allow_unpinned {
+                params.push("\"allowUnpinned\":true".to_owned());
+            }
             Ok(request(identity, "artifact-record", vec![], params))
         }
-        Command::ArtifactContentFetch {
+        Command::ArtifactContentPromote {
             identity,
             artifact_id,
         } => Ok(request(
             identity,
-            "artifact-content-fetch",
+            "artifact-content-promote",
             vec![],
             vec![string_field("artifactId", artifact_id)],
+        )),
+        Command::ArtifactContentCapacity { identity } => Ok(request(
+            identity,
+            "artifact-content-capacity",
+            vec![],
+            vec![],
         )),
         Command::Artifacts {
             identity,
@@ -541,6 +600,12 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             }
             Ok(request(identity, "artifacts", vec![], params))
         }
+        Command::PeopleMessage { verb, params } => Ok(RequestSpec {
+            attempt_context: None,
+            receipt_base_override: None,
+            path: "/agent/dispatch",
+            body_json: serde_json::json!({ "verb": verb, "params": params }).to_string(),
+        }),
         Command::HarklightSend {
             identity,
             session,
@@ -559,6 +624,9 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             vendor_session_id,
             supersedes,
             decision_request_id,
+            progress,
+            progress_stage,
+            progress_note,
         } => {
             let mut params = vec![
                 format!(
@@ -603,7 +671,33 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             if let Some(value) = decision_request_id {
                 params.push(string_field("decisionRequestId", value));
             }
+            if let Some(value) = progress {
+                params.push(format!("\"progress\":{value}"));
+            }
+            if let Some(value) = progress_stage {
+                params.push(string_field("progressStage", value));
+            }
+            if let Some(value) = progress_note {
+                params.push(string_field("progressNote", value));
+            }
             Ok(request(identity, "harklight-send", vec![], params))
+        }
+        Command::HarklightProgress {
+            identity,
+            message,
+            percent,
+            stage,
+            note,
+        } => {
+            let mut params = vec![
+                string_field("messageId", message),
+                format!("\"percent\":{percent}"),
+                string_field("stage", stage),
+            ];
+            if let Some(value) = note {
+                params.push(string_field("note", value));
+            }
+            Ok(request(identity, "harklight-progress", vec![], params))
         }
         Command::HarklightRevise {
             identity,
@@ -614,6 +708,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             choices,
             clear_choices,
             session,
+            in_reply_to,
         } => {
             let mut params = vec![
                 string_field("messageId", message),
@@ -631,16 +726,23 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             if let Some(session) = session {
                 params.push(string_field("handle", session));
             }
+            if let Some(entry) = in_reply_to {
+                params.push(string_field("inReplyTo", entry));
+            }
             Ok(request(identity, "harklight-revise", vec![], params))
         }
         Command::HarklightRetract {
             identity,
             message,
             session,
+            in_reply_to,
         } => {
             let mut params = vec![string_field("messageId", message)];
             if let Some(session) = session {
                 params.push(string_field("handle", session));
+            }
+            if let Some(entry) = in_reply_to {
+                params.push(string_field("inReplyTo", entry));
             }
             Ok(request(identity, "harklight-retract", vec![], params))
         }
@@ -649,24 +751,78 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             message,
             op_id,
         } => {
-            let mut params = vec![string_field("messageId", message)];
+            let mut params = Vec::new();
+            if let Some(message) = message {
+                params.push(string_field("messageId", message));
+            }
             if let Some(op_id) = op_id {
                 params.push(string_field("opId", op_id));
             }
             Ok(request(identity, "harklight-settle", vec![], params))
         }
-        Command::HarklightCover { identity, session } => Ok(request(
-            identity,
-            "harklight-cover",
-            vec![],
-            vec![string_field("handle", session)],
-        )),
         Command::HarklightListenerRestore { identity, handle } => Ok(request(
             identity,
             "harklight-listener-restore",
             vec![],
             vec![string_field("handle", handle)],
         )),
+        Command::HarklightRead { identity, handle } => Ok(request(
+            identity,
+            "harklight-read",
+            vec![],
+            vec![string_field("handle", handle)],
+        )),
+        Command::HarklightAck {
+            identity,
+            handle,
+            event,
+        } => Ok(request(
+            identity,
+            "harklight-ack",
+            vec![],
+            vec![
+                string_field("handle", handle),
+                string_field("eventId", event),
+            ],
+        )),
+        Command::HarklightReply {
+            identity,
+            handle,
+            request: request_id,
+            in_reply_to,
+            body,
+            op_id,
+        } => {
+            let mut params = vec![
+                string_field("handle", handle),
+                string_field("requestId", request_id),
+                string_field("inReplyTo", in_reply_to),
+                string_field("body", body),
+            ];
+            if let Some(op_id) = op_id {
+                params.push(string_field("opId", op_id));
+            }
+            Ok(request(identity, "harklight-reply", vec![], params))
+        }
+        Command::HarklightResult {
+            identity,
+            handle,
+            request: request_id,
+            in_reply_to,
+            status,
+            op_id,
+        } => {
+            let mut params = vec![
+                string_field("handle", handle),
+                string_field("requestId", request_id),
+                string_field("inReplyTo", in_reply_to),
+                string_field("status", status),
+            ];
+            if let Some(op_id) = op_id {
+                params.push(string_field("opId", op_id));
+            }
+            Ok(request(identity, "harklight-result", vec![], params))
+        }
         Command::HarklightFollow {
             identity,
             message,
@@ -698,6 +854,19 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             };
             Ok(request(identity, "harklight-retry", vec![], params))
         }
+        Command::Described {
+            identity,
+            verb,
+            params,
+        } => Ok(request(
+            identity,
+            verb,
+            vec![],
+            params
+                .iter()
+                .map(|(wire, value)| format!("{}:{value}", quoted(wire)))
+                .collect(),
+        )),
         // Not a verb and not on /agent/dispatch: it changes no domain state, it
         // tells the gateway to look at this session's running turn NOW, while the
         // command it observed has not run yet.
@@ -783,6 +952,8 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             session_key,
             idempotency_key,
             keep_open_descendants,
+            acknowledge_loss,
+            dry_run,
         } => {
             let mut params = Vec::new();
             if let Some(value) = idempotency_key.as_ref() {
@@ -790,6 +961,12 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             }
             if *keep_open_descendants {
                 params.push("\"keepOpenDescendants\":true".to_owned());
+            }
+            if *acknowledge_loss {
+                params.push("\"acknowledgeLoss\":true".to_owned());
+            }
+            if *dry_run {
+                params.push("\"dryRun\":true".to_owned());
             }
             Ok(request(
                 identity,
@@ -1101,6 +1278,44 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             }
             Ok(request(identity, "operator-ask", vec![], params))
         }
+        Command::SavedRuleSet {
+            identity,
+            role,
+            file,
+        } => {
+            let toml =
+                fs::read_to_string(file).map_err(|error| format!("cannot read {file}: {error}"))?;
+            Ok(request(
+                identity,
+                "rule-set",
+                vec![],
+                vec![string_field("role", role), string_field("toml", &toml)],
+            ))
+        }
+        Command::SavedRuleWithdraw {
+            identity,
+            role,
+            name,
+        } => Ok(request(
+            identity,
+            "rule-withdraw",
+            vec![],
+            vec![string_field("role", role), string_field("name", name)],
+        )),
+        Command::SavedRuleShow {
+            identity,
+            role,
+            session,
+        } => {
+            let mut params = Vec::new();
+            if let Some(role) = role {
+                params.push(string_field("role", role));
+            }
+            if let Some(session) = session {
+                params.push(string_field("sessionKey", session));
+            }
+            Ok(request(identity, "rule-show", vec![], params))
+        }
         Command::OperatorRule {
             identity,
             request_id,
@@ -1374,6 +1589,44 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             }
             Ok(request(identity, "work-item-update", vec![], params))
         }
+        Command::WorkItemWait {
+            identity,
+            work_item_id,
+            assignment,
+            decision,
+            condition_kind,
+            condition_scope,
+            after_ms,
+            wait_reason,
+        } => {
+            let mut params = vec![
+                string_field("workItemId", work_item_id),
+                string_field("waitReason", wait_reason),
+            ];
+            if let Some(value) = after_ms {
+                params.push(format!("\"afterMs\":{value}"));
+            }
+            for (key, value) in [
+                ("assignmentId", assignment),
+                ("decisionRequestId", decision),
+                ("conditionKind", condition_kind),
+                ("conditionScope", condition_scope),
+            ] {
+                if let Some(value) = value {
+                    params.push(string_field(key, value));
+                }
+            }
+            Ok(request(identity, "work-item-wait", vec![], params))
+        }
+        Command::WorkItemWaitWithdraw {
+            identity,
+            work_item_id,
+        } => Ok(request(
+            identity,
+            "work-item-wait-withdraw",
+            vec![],
+            vec![string_field("workItemId", work_item_id)],
+        )),
         Command::WorkItemGet {
             identity,
             work_item_id,
@@ -1416,6 +1669,10 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             ],
         )),
         Command::Transcript {
+            roles,
+            no_notices,
+            since,
+            text: _,
             identity,
             session,
             name,
@@ -1441,6 +1698,18 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             }
             if let Some(limit) = limit {
                 params.push(format!("\"limit\":{limit}"));
+            }
+            if !roles.is_empty() {
+                params.push(format!(
+                    "\"roles\":{}",
+                    serde_json::to_string(roles).unwrap()
+                ));
+            }
+            if *no_notices {
+                params.push("\"noNotices\":true".to_owned());
+            }
+            if let Some(since) = since {
+                params.push(string_field("since", since));
             }
             Ok(request(identity, "transcript", vec![], params))
         }
@@ -1713,6 +1982,19 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             "wake",
             vec![],
             vec![string_field("cancelWakeId", wake_id)],
+        )),
+        Command::ResumeClaim {
+            identity,
+            session_key,
+            turn_seq,
+        } => Ok(request(
+            identity,
+            "resume-claim",
+            vec![],
+            vec![
+                string_field("sessionKey", session_key),
+                format!("\"turnSeq\":{turn_seq}"),
+            ],
         )),
         Command::SettleTurn {
             identity,
@@ -2017,7 +2299,10 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             setting,
             value,
         } => {
-            let encoded_value = if setting == "default-priority" {
+            let encoded_value = if matches!(
+                setting.as_str(),
+                "default-priority" | "holder-prod-hourly-cap" | "holder-prod-quiet-minutes"
+            ) {
                 format!("\"value\":{value}")
             } else {
                 string_field("value", value)
@@ -2032,6 +2317,20 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
                     encoded_value,
                 ],
             ))
+        }
+        Command::HolderProdReport {
+            identity,
+            since,
+            until,
+        } => {
+            let mut params = Vec::new();
+            if let Some(since) = since {
+                params.push(format!(r#""since":{since}"#));
+            }
+            if let Some(until) = until {
+                params.push(format!(r#""until":{until}"#));
+            }
+            Ok(request(identity, "holder-prod-report", vec![], params))
         }
         Command::HostEnvSet {
             identity,
@@ -2467,6 +2766,15 @@ pub(crate) fn send_to_with_deadline(
     request: &RequestSpec,
     deadline: Option<Instant>,
 ) -> Result<Option<Value>, String> {
+    send_to_with_default_deadline(endpoint, request, deadline, Instant::now())
+}
+
+fn send_to_with_default_deadline(
+    endpoint: &Endpoint,
+    request: &RequestSpec,
+    deadline: Option<Instant>,
+    started: Instant,
+) -> Result<Option<Value>, String> {
     if request.path == "/agent/session-diagnose" {
         let limit = (Instant::now() + Duration::from_secs(2))
             .min(deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(2)));
@@ -2485,7 +2793,68 @@ pub(crate) fn send_to_with_deadline(
         .map_err(|()| ceremony_expired())?;
     }
 
-    send_to_with_timeout(endpoint, request, None)
+    send_with_gateway_timeout(endpoint, request, started, DEFAULT_GATEWAY_TIMEOUT)
+}
+
+fn send_with_gateway_timeout(
+    endpoint: &Endpoint,
+    request: &RequestSpec,
+    started: Instant,
+    timeout: Duration,
+) -> Result<Option<Value>, String> {
+    let deadline = started + timeout;
+    let endpoint = endpoint.clone();
+    let worker_request = request.clone();
+    let state = Arc::new(Mutex::new(DeadlineAttempt::default()));
+    let worker_state = Arc::clone(&state);
+    crate::lease::until(deadline, move |remaining| {
+        send_to_with_attempt_state(
+            &endpoint,
+            &worker_request,
+            GatewayBudget::Default(remaining),
+            &worker_state,
+        )
+    })
+    .map_err(|()| expire_gateway_attempt(request, timeout, &state))?
+}
+
+fn expire_gateway_attempt(
+    request: &RequestSpec,
+    timeout: Duration,
+    state: &Mutex<DeadlineAttempt>,
+) -> String {
+    let mut state = state.lock().expect("gateway attempt lock");
+    state.expired = true;
+    if let Some(attempt) = state.attempt.take() {
+        state.completed_failure = Some(attempt.fail_deadline(&receipt_base(request)));
+    }
+    let attempt = state.completed_failure.as_ref().map(|item| item.render());
+    let message = format!("gateway request timed out after {} ms", timeout.as_millis());
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        "error".to_owned(),
+        serde_json::json!({"code": "request_timeout", "message": message}),
+    );
+    insert_attempt(&mut fields, attempt);
+    if is_tune(request) {
+        machine_line(flattened(fields))
+    } else {
+        two_readings(human_with_attempt(message, attempt), fields)
+    }
+}
+
+#[derive(Default)]
+struct DeadlineAttempt {
+    attempt: Option<Arc<crate::attempt_diagnostic::observation::Attempt>>,
+    completed_failure: Option<crate::attempt_diagnostic::observation::CompletedAttempt>,
+    expired: bool,
+}
+
+fn receipt_base(request: &RequestSpec) -> PathBuf {
+    request
+        .receipt_base_override
+        .clone()
+        .unwrap_or_else(crate::base_dir::resolve)
 }
 
 // Bounds the caller's whole exchange, including synchronous DNS/proxy lookup.
@@ -2541,11 +2910,60 @@ fn send_diagnostic_with_timeout(
         .ok_or_else(|| "diagnostic_response_invalid".to_owned())
 }
 
+fn artifact_upload_file(request: &RequestSpec) -> Result<Option<fs::File>, String> {
+    if request.path != "/agent/dispatch" {
+        return Ok(None);
+    }
+    let Ok(body) = serde_json::from_str::<Value>(&request.body_json) else {
+        return Ok(None);
+    };
+    let params = &body["params"];
+    if body["verb"] != "artifact-record" || params.get("contentBase64").is_some() {
+        return Ok(None);
+    }
+    let Some(path) = params["originPath"].as_str() else {
+        return Ok(None);
+    };
+    let path = Path::new(path);
+    if !path.is_absolute() && path.to_string_lossy().contains(':') {
+        return Ok(None);
+    }
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("could not inspect artifact file: {error}")),
+    };
+    if metadata.is_dir() {
+        return Err("artifact origin is a directory; record a file or package the directory into an archive file".to_owned());
+    }
+    if !metadata.is_file() {
+        return Err("artifact origin must be a regular file".to_owned());
+    }
+    fs::File::open(path)
+        .map(Some)
+        .map_err(|error| format!("could not open artifact file: {error}"))
+}
+
 fn send_to_with_timeout(
     endpoint: &Endpoint,
     request: &RequestSpec,
     timeout: Option<Duration>,
 ) -> Result<Option<Value>, String> {
+    send_to_with_attempt_state(
+        endpoint,
+        request,
+        GatewayBudget::Explicit(timeout),
+        &Mutex::default(),
+    )
+}
+
+fn send_to_with_attempt_state(
+    endpoint: &Endpoint,
+    request: &RequestSpec,
+    budget: GatewayBudget,
+    state: &Mutex<DeadlineAttempt>,
+) -> Result<Option<Value>, String> {
+    let artifact_upload = artifact_upload_file(request)?;
     let tune = is_tune(request);
     let presentation = if tune {
         FailurePresentation::Tune
@@ -2555,26 +2973,35 @@ fn send_to_with_timeout(
     // Consume an explicit Doctor destination before measuring the actual
     // transport attempt. Ordinary calls use the same resolved CLI base dir as
     // the rest of the local projection cache.
-    let receipt_base = request
-        .receipt_base_override
-        .clone()
-        .unwrap_or_else(crate::base_dir::resolve);
+    let receipt_base = receipt_base(request);
     let method = if request.path == "/version" {
         "GET"
     } else {
         "POST"
     };
-    let gateway = gateway_request(method, endpoint, request.path, timeout);
-    let mut attempt = crate::attempt_diagnostic::observation::begin_gateway_attempt(
-        request.attempt_context,
-        method,
-        request.path,
-        timeout,
-    );
-    let gateway =
-        crate::attempt_diagnostic::observation::attach_request_id(gateway, attempt.as_ref());
+    let gateway = gateway_request_with_budget(method, endpoint, request.path, budget);
+    let gateway = {
+        let mut state = state.lock().expect("gateway attempt lock");
+        if state.expired {
+            return Err("gateway request timed out before transmission".to_owned());
+        }
+        state.attempt = crate::attempt_diagnostic::observation::begin_gateway_attempt(
+            request.attempt_context,
+            method,
+            request.path,
+            budget,
+        )
+        .map(Arc::new);
+        crate::attempt_diagnostic::observation::attach_request_id(gateway, state.attempt.as_deref())
+    };
     let call = if method == "GET" {
         gateway.call()
+    } else if let Some(file) = artifact_upload {
+        let metadata = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&request.body_json);
+        gateway
+            .set("content-type", "application/octet-stream")
+            .set("x-tightbeam-artifact-record", &metadata)
+            .send(file)
     } else {
         gateway
             .set("content-type", "application/json")
@@ -2585,37 +3012,44 @@ fn send_to_with_timeout(
         Ok(response) => (response.status(), response),
         Err(ureq::Error::Status(status, response)) => (status, response),
         Err(ureq::Error::Transport(error)) => {
-            return Err(match attempt.take() {
-                Some(attempt) => {
-                    let completed = attempt.fail_transport(&error, &receipt_base);
-                    transport_failure_with_attempt(&error, Some(completed.render()), presentation)
-                }
-                None => transport_failure_with_attempt(&error, None, presentation),
-            });
+            let mut state = state.lock().expect("gateway attempt lock");
+            if let Some(attempt) = state.attempt.take() {
+                state.completed_failure = Some(attempt.fail_transport(&error, &receipt_base));
+            }
+            let attempt = state.completed_failure.as_ref().map(|item| item.render());
+            return Err(transport_failure_with_attempt(
+                &error,
+                attempt,
+                presentation,
+            ));
         }
     };
-    if let Some(attempt) = attempt.as_mut() {
-        attempt.observe_response(&response);
+    if let Some(attempt) = state.lock().expect("gateway attempt lock").attempt.as_mut() {
+        Arc::get_mut(attempt)
+            .expect("attempt has not reached response decoding")
+            .observe_response(&response);
     }
     let encoded = match read_dispatch_body(response) {
         Ok(encoded) => encoded,
         Err(error) => {
-            return Err(match attempt.take() {
-                Some(attempt) => {
-                    let completed = attempt.fail_body(&error, &receipt_base);
-                    unreadable_response_with_attempt(
-                        status,
-                        &error,
-                        Some(completed.render()),
-                        presentation,
-                    )
-                }
-                None => unreadable_response_with_attempt(status, &error, None, presentation),
-            });
+            let mut state = state.lock().expect("gateway attempt lock");
+            if let Some(attempt) = state.attempt.take() {
+                state.completed_failure = Some(attempt.fail_body(&error, &receipt_base));
+            }
+            let attempt = state.completed_failure.as_ref().map(|item| item.render());
+            return Err(unreadable_response_with_attempt(
+                status,
+                &error,
+                attempt,
+                presentation,
+            ));
         }
     };
+    // Keep the attempt in shared state until the caller accepts the result.
+    // Response decoding reads it without taking responsibility for a receipt.
+    let attempt = state.lock().expect("gateway attempt lock").attempt.clone();
     let completed = attempt
-        .take()
+        .as_ref()
         .map(|attempt| attempt.complete_response(status, &encoded));
     let attempt_render = completed.as_ref().map(|completed| completed.render());
     if !(200..300).contains(&status) && tune {
@@ -2701,12 +3135,38 @@ pub(crate) fn gateway_request(
     path: &str,
     timeout: Option<Duration>,
 ) -> ureq::Request {
+    gateway_request_with_budget(method, endpoint, path, GatewayBudget::Explicit(timeout))
+}
+
+pub(crate) fn gateway_request_with_budget(
+    method: &str,
+    endpoint: &Endpoint,
+    path: &str,
+    budget: GatewayBudget,
+) -> ureq::Request {
     // Gateway exchanges are single attempts. Redirects can change the target
     // after identity-bearing headers have been attached, so leave them to the
     // caller as an ordinary HTTP response.
     let mut builder = ureq::AgentBuilder::new().redirects(0);
-    if let Some(timeout) = timeout {
-        builder = builder.timeout(timeout).timeout_connect(timeout);
+    if let Some(timeout) = budget.request() {
+        let connect_timeout = budget.connect();
+        let lookup_deadline = Instant::now() + connect_timeout;
+        builder = builder
+            .timeout(timeout)
+            .timeout_connect(connect_timeout)
+            .resolver(move |netloc: &str| {
+                use std::net::ToSocketAddrs as _;
+                let netloc = netloc.to_owned();
+                crate::lease::until(lookup_deadline, move |_| {
+                    netloc.to_socket_addrs().map(Iterator::collect)
+                })
+                .unwrap_or_else(|()| {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "DNS lookup timed out",
+                    ))
+                })
+            });
     }
     let request = builder
         .build()
@@ -3839,6 +4299,18 @@ pub fn run(command: Command) -> Result<(), String> {
     // Keep the current target's local first-user bootstrap exception and its
     // session-only ToolCallObserved behavior when entering the shared dispatcher.
     let session_identity = requires_session_discovery(&command);
+    let command_started = Instant::now();
+    // A ceremony has its own lease. The resumable identity sweep bounds each
+    // step so a large fleet can finish the sweep across multiple requests.
+    let budget_each_exchange = matches!(
+        command,
+        Command::Onboard { .. }
+            | Command::IdentityApply {
+                session_key: None,
+                all: true,
+                ..
+            }
+    );
     run_with(
         command,
         move || {
@@ -3849,7 +4321,14 @@ pub fn run(command: Command) -> Result<(), String> {
                 discover()
             }
         },
-        send_to_with_deadline,
+        move |endpoint, request, deadline| {
+            let started = if budget_each_exchange {
+                Instant::now()
+            } else {
+                command_started
+            };
+            send_to_with_default_deadline(endpoint, request, deadline, started)
+        },
         crate::harnesses::load_optional_from,
     )
 }
@@ -4025,6 +4504,35 @@ where
                     return Err("capability_missing: stale-turn-settlement-v1".to_owned());
                 }
             }
+            if let Command::Transcript {
+                roles,
+                no_notices,
+                since,
+                ..
+            } = &command
+            {
+                if !roles.is_empty() || *no_notices || since.is_some() {
+                    let version = RequestSpec {
+                        attempt_context,
+                        receipt_base_override: None,
+                        path: "/version",
+                        body_json: String::new(),
+                    };
+                    let advertised = send_request(&endpoint, &version, None)?;
+                    if !advertised
+                        .as_ref()
+                        .and_then(|v| v.get("features"))
+                        .and_then(Value::as_array)
+                        .is_some_and(|features| {
+                            features
+                                .iter()
+                                .any(|f| f.as_str() == Some("transcript-filters-v1"))
+                        })
+                    {
+                        return Err("capability_missing: transcript-filters-v1; upgrade the gateway to use transcript filters".to_owned());
+                    }
+                }
+            }
             let request = build_request(&command)?;
             let mut command_failure = None;
             if let Some(result) = send_request(&endpoint, &request, None)? {
@@ -4046,10 +4554,24 @@ where
                     command_failure =
                         Some("harklight-retry: one or more selected handles remain unavailable");
                 }
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&result).expect("JSON value serializes")
-                );
+                if matches!(command, Command::Transcript { text: true, .. }) {
+                    print!(
+                        "{}",
+                        crate::transcript::render_text_with_cursor(
+                            &result,
+                            match &command {
+                                Command::Transcript { before, after, .. } =>
+                                    before.as_deref().or(after.as_deref()),
+                                _ => None,
+                            }
+                        )?
+                    );
+                } else {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&result).expect("JSON value serializes")
+                    );
+                }
             }
             match command_failure {
                 Some(message) => Err(message.to_owned()),
@@ -4146,12 +4668,16 @@ fn local_harklight_identity_refusal(
         {
             Some("harklight-briefings-catchup requires an active admin-owned session")
         }
-        Command::HarklightRevise { identity, .. }
+        Command::HarklightProgress { identity, .. }
+        | Command::HarklightRevise { identity, .. }
         | Command::HarklightRetract { identity, .. }
         | Command::HarklightSettle { identity, .. }
         | Command::HarklightListenerRestore { identity, .. }
+        | Command::HarklightRead { identity, .. }
+        | Command::HarklightAck { identity, .. }
+        | Command::HarklightReply { identity, .. }
+        | Command::HarklightResult { identity, .. }
         | Command::HarklightFollow { identity, .. }
-        | Command::HarklightCover { identity, .. }
             if matches!(identity, Identity::User(_) | Identity::Process(_)) =>
         {
             Some("invalid Harklight command flags")
@@ -4162,6 +4688,7 @@ fn local_harklight_identity_refusal(
 
 fn command_identity(command: &Command) -> Option<&Identity> {
     match command {
+        Command::PeopleMessage { .. } => Some(&Identity::Session),
         Command::Wake { identity, .. }
         | Command::Condition { identity, .. }
         | Command::FactDemand { identity, .. }
@@ -4175,16 +4702,24 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::HarnessHealthRetry { identity, .. }
         | Command::ArtifactRecord { identity, .. }
         | Command::ArtifactContentFetch { identity, .. }
+        | Command::ArtifactContentPromote { identity, .. }
+        | Command::ArtifactContentCapacity { identity, .. }
+        | Command::WorkspaceCleanup { identity, .. }
         | Command::Artifacts { identity, .. }
         | Command::HarklightSend { identity, .. }
         | Command::HarklightBriefingsCatchup { identity, .. }
+        | Command::HarklightProgress { identity, .. }
         | Command::HarklightRevise { identity, .. }
         | Command::HarklightRetract { identity, .. }
         | Command::HarklightSettle { identity, .. }
         | Command::HarklightListenerRestore { identity, .. }
+        | Command::HarklightRead { identity, .. }
+        | Command::HarklightAck { identity, .. }
+        | Command::HarklightReply { identity, .. }
+        | Command::HarklightResult { identity, .. }
         | Command::HarklightFollow { identity, .. }
-        | Command::HarklightCover { identity, .. }
         | Command::HarklightRetry { identity, .. }
+        | Command::Described { identity, .. }
         | Command::Spawn { identity, .. }
         | Command::List { identity }
         | Command::RoleBind { identity, .. }
@@ -4202,6 +4737,9 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::Answer { identity, .. }
         | Command::Return { identity, .. }
         | Command::OperatorAsk { identity, .. }
+        | Command::SavedRuleSet { identity, .. }
+        | Command::SavedRuleWithdraw { identity, .. }
+        | Command::SavedRuleShow { identity, .. }
         | Command::OperatorRule { identity, .. }
         | Command::OperatorWithdraw { identity, .. }
         | Command::DecisionRequests { identity, .. }
@@ -4217,6 +4755,8 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::WorkItemHandoff { identity, .. }
         | Command::WorkItemUpdate { identity, .. }
         | Command::WorkItemGet { identity, .. }
+        | Command::WorkItemWait { identity, .. }
+        | Command::WorkItemWaitWithdraw { identity, .. }
         | Command::WorkItemTrace { identity, .. }
         | Command::Attend { identity, .. }
         | Command::Breathing { identity, .. }
@@ -4238,6 +4778,7 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::AssignmentGet { identity, .. }
         | Command::Assignments { identity, .. }
         | Command::CancelWake { identity, .. }
+        | Command::ResumeClaim { identity, .. }
         | Command::SettleTurn { identity, .. }
         | Command::IdentityEdit { identity, .. }
         | Command::SubtreeGuidanceSet { identity, .. }
@@ -4252,6 +4793,7 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::IdentityApply { identity, .. }
         | Command::Onboard { identity, .. }
         | Command::AddUser { identity, .. }
+        | Command::HolderProdReport { identity, .. }
         | Command::ConfigGet { identity, .. }
         | Command::ConfigSet { identity, .. }
         | Command::HostEnvSet { identity, .. }
@@ -4360,6 +4902,44 @@ fn current_session_key_from(cwd: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn item_wait_commands_preserve_target_reason_and_fallback() {
+        assert_eq!(
+            body(&[
+                "work-item-wait",
+                "wi_1",
+                "--decision",
+                "dr_2",
+                "--wait-reason",
+                "Waiting for decision",
+                "--as-user",
+                "flynn"
+            ]),
+            r#"{"asUser":"flynn","verb":"work-item-wait","params":{"workItemId":"wi_1","waitReason":"Waiting for decision","decisionRequestId":"dr_2"}}"#
+        );
+        assert_eq!(
+            body(&[
+                "work-item-wait",
+                "wi_1",
+                "--when-fact",
+                "dependency-ready",
+                "--when-scope",
+                "release-1",
+                "--fallback-after",
+                "3h",
+                "--wait-reason",
+                "Waiting for review",
+                "--as-user",
+                "flynn"
+            ]),
+            r#"{"asUser":"flynn","verb":"work-item-wait","params":{"workItemId":"wi_1","waitReason":"Waiting for review","afterMs":10800000,"conditionKind":"dependency-ready","conditionScope":"release-1"}}"#
+        );
+        assert_eq!(
+            body(&["work-item-wait-withdraw", "wi_1", "--as-user", "flynn"]),
+            r#"{"asUser":"flynn","verb":"work-item-wait-withdraw","params":{"workItemId":"wi_1"}}"#
+        );
+    }
+
+    #[test]
     fn parent_assignment_is_forwarded_for_both_opening_routes() {
         for args in [
             vec![
@@ -4453,7 +5033,6 @@ mod tests {
                 vec!["harklight-follow", "--handle", "h"],
                 "harklight-follow",
             ),
-            (vec!["harklight-cover", "--session", "h"], "harklight-cover"),
             (vec!["harklight-retry", "--all"], "harklight-retry"),
             (vec!["harklight-retry", "--message", "m"], "harklight-retry"),
             (vec!["harklight-retry", "--session", "h"], "harklight-retry"),
@@ -4475,9 +5054,7 @@ mod tests {
                 assert_eq!(body["params"]["stake"], "the demo slips");
                 assert_eq!(body["params"]["byWhen"], "2026-11-01T17:00:00Z");
                 assert_eq!(body["params"]["reply"], true);
-            } else if (verb == "harklight-follow" || verb == "harklight-cover")
-                && body["params"].get("handle").is_some()
-            {
+            } else if verb == "harklight-follow" && body["params"].get("handle").is_some() {
                 assert_eq!(body["params"]["handle"], "h");
             } else if verb == "harklight-listener-restore" {
                 assert_eq!(body["params"]["handle"], "h");
@@ -4495,6 +5072,70 @@ mod tests {
             if verb == "harklight-revise" {
                 assert_eq!(body["params"]["baseRevision"], 2);
                 assert_eq!(body["params"]["clearChoices"], true);
+            }
+        }
+    }
+
+    #[test]
+    fn harklight_agent_actions_wire_the_existing_server_inputs() {
+        let commands: &[&[&str]] = &[
+            &["harklight-read", "--handle", "h"],
+            &["harklight-ack", "--handle", "h", "--event", "e"],
+            &[
+                "harklight-reply",
+                "--handle",
+                "h",
+                "--request",
+                "m",
+                "--in-reply-to",
+                "e",
+                "--body",
+                "answer",
+                "--op-id",
+                "op-1",
+            ],
+            &[
+                "harklight-result",
+                "--handle",
+                "h",
+                "--request",
+                "m",
+                "--in-reply-to",
+                "e",
+                "--status",
+                "received",
+            ],
+        ];
+        let verbs = [
+            "harklight-read",
+            "harklight-ack",
+            "harklight-reply",
+            "harklight-result",
+        ];
+
+        for (args, verb) in commands.iter().zip(verbs) {
+            let command =
+                crate::args::parse(args.iter().map(|value| (*value).to_owned()).collect()).unwrap();
+            let request = build_request(&command).unwrap();
+            let body: serde_json::Value = serde_json::from_str(&request.body_json).unwrap();
+            assert_eq!(body["verb"], verb);
+            assert_eq!(body["params"]["handle"], "h");
+            match verb {
+                "harklight-read" => {}
+                "harklight-ack" => assert_eq!(body["params"]["eventId"], "e"),
+                "harklight-reply" => {
+                    assert_eq!(body["params"]["requestId"], "m");
+                    assert_eq!(body["params"]["inReplyTo"], "e");
+                    assert_eq!(body["params"]["body"], "answer");
+                    assert_eq!(body["params"]["opId"], "op-1");
+                }
+                "harklight-result" => {
+                    assert_eq!(body["params"]["requestId"], "m");
+                    assert_eq!(body["params"]["inReplyTo"], "e");
+                    assert_eq!(body["params"]["status"], "received");
+                    assert!(body["params"].get("opId").is_none());
+                }
+                _ => unreachable!(),
             }
         }
     }
@@ -4672,6 +5313,58 @@ mod tests {
     }
 
     #[test]
+    fn cli_dispatch_contract_parses_and_emits_each_wire_verb() {
+        let cases: std::collections::BTreeMap<String, Option<Vec<String>>> = serde_json::from_str(
+            include_str!("../../test/fixtures/cli_dispatch_contract.json"),
+        )
+        .unwrap();
+        let catalog = crate::harnesses::catalog().unwrap();
+        let mut failures = Vec::new();
+
+        for (expected, argv) in cases {
+            let result = match argv {
+                Some(argv) => {
+                    args::parse_with_catalog(argv, &catalog).and_then(|command| match command {
+                        Command::Assimilate(_) => Ok(build_register_host_request(
+                            &Identity::Session,
+                            "fixture",
+                            "fixture",
+                            "/fixture",
+                            "/fixture/cli",
+                            "/fixture/adapters",
+                        )),
+                        Command::UpdateClients { identity } => {
+                            Ok(build_update_clients_request(&identity))
+                        }
+                        _ => build_request(&command),
+                    })
+                }
+                // First-run polls the gateway through this internal helper.
+                None if expected == "facts-read" => {
+                    Ok(facts_read_request(&Identity::Session, "fixture"))
+                }
+                None => Err("missing CLI arguments".to_owned()),
+            };
+
+            match result {
+                Ok(request) => match serde_json::from_str::<Value>(&request.body_json) {
+                    Ok(body) if request.path == "/agent/dispatch" && body["verb"] == expected => {}
+                    Ok(body) => failures.push(format!(
+                        "{expected}: emitted {} with verb {}",
+                        request.path, body["verb"]
+                    )),
+                    Err(error) => {
+                        failures.push(format!("{expected}: invalid request JSON: {error}"))
+                    }
+                },
+                Err(error) => failures.push(format!("{expected}: {error}")),
+            }
+        }
+
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
     fn send_command_builds_one_request_without_caller_origin() {
         let request: Value = serde_json::from_str(&body(&[
             "harklight-send",
@@ -4846,6 +5539,40 @@ mod tests {
                 "verb": "artifact-content-fetch",
                 "asUser": "flynn",
                 "params": {"artifactId": "art_fixture"}
+            })
+        );
+    }
+
+    #[test]
+    fn workspace_cleanup_commands_send_action_and_optional_session_scope() {
+        let status = build_request(&parse(&[
+            "workspace-cleanup",
+            "status",
+            "--as-user",
+            "owner",
+        ]))
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&status.body_json).unwrap(),
+            serde_json::json!({
+                "verb": "workspace-cleanup",
+                "asUser": "owner",
+                "params": {"action": "status"}
+            })
+        );
+
+        let retry = build_request(&parse(&[
+            "workspace-cleanup",
+            "retry",
+            "--session",
+            "retired-key",
+        ]))
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&retry.body_json).unwrap(),
+            serde_json::json!({
+                "verb": "workspace-cleanup",
+                "params": {"action": "retry", "sessionKey": "retired-key"}
             })
         );
     }
@@ -5051,6 +5778,22 @@ mod tests {
     }
 
     #[test]
+    fn resume_claim_builds_an_exact_head_request() {
+        assert_eq!(
+            body(&[
+                "resume-claim",
+                "--session",
+                "held-session",
+                "--seq",
+                "42",
+                "--as-user",
+                "test-caller"
+            ]),
+            r#"{"asUser":"test-caller","verb":"resume-claim","params":{"sessionKey":"held-session","turnSeq":42}}"#
+        );
+    }
+
+    #[test]
     fn builds_exact_launch_settlement_request() {
         assert_eq!(
             body(&[
@@ -5063,6 +5806,18 @@ mod tests {
                 "flynn"
             ]),
             r#"{"asUser":"flynn","verb":"harness-process-settle","params":{"launchId":"launch-one","adapterKey":"claude:shared@worker"}}"#
+        );
+    }
+
+    #[test]
+    fn holder_prod_report_dispatches_a_read_with_exact_window() {
+        let command = parse(&["holder-prod-report", "--since", "1000", "--until", "2000"]);
+        let request = build_request(&command).unwrap();
+        let body: Value = serde_json::from_str(&request.body_json).unwrap();
+        assert_eq!(body["verb"], "holder-prod-report");
+        assert_eq!(
+            body["params"],
+            serde_json::json!({"since": 1000, "until": 2000})
         );
     }
 
@@ -5225,6 +5980,66 @@ mod tests {
             first_user_for_target(false, || panic!("remote target attempted local mutation")),
             Ok(crate::users::FirstUser::Dispatch)
         );
+    }
+
+    #[test]
+    fn transcript_filters_probe_capability_and_preserve_request_filters() {
+        use std::cell::RefCell;
+        for supported in [false, true] {
+            let paths = RefCell::new(Vec::new());
+            let command = parse(&[
+                "transcript",
+                "--session",
+                "session-key",
+                "--role",
+                "user",
+                "--role",
+                "assistant",
+                "--no-notices",
+                "--since",
+                "2h",
+                "--limit",
+                "2",
+                "--as",
+                "fixture",
+            ]);
+            let result = run_with(
+                command,
+                || {
+                    Ok(Endpoint {
+                        base: "http://gateway.test".to_owned(),
+                        token: "fixture".to_owned(),
+                        origin: Origin::Provisioned,
+                    })
+                },
+                |_, request, _| {
+                    paths.borrow_mut().push(request.path);
+                    if request.path == "/version" {
+                        return Ok(Some(
+                            serde_json::json!({"features": if supported { vec!["transcript-filters-v1"] } else { vec![] }}),
+                        ));
+                    }
+                    let body: Value = serde_json::from_str(&request.body_json).unwrap();
+                    assert_eq!(
+                        body["params"],
+                        serde_json::json!({"sessionKey": "session-key", "roles": ["user", "assistant"], "noNotices": true, "since": "2h", "limit": 2})
+                    );
+                    Ok(None)
+                },
+                |_, _| panic!("unexpected harness lookup"),
+            );
+            if supported {
+                assert!(result.is_ok());
+                assert_eq!(*paths.borrow(), vec!["/version", "/agent/dispatch"]);
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .contains("capability_missing: transcript-filters-v1")
+                );
+                assert_eq!(*paths.borrow(), vec!["/version"]);
+            }
+        }
     }
 
     #[test]
@@ -6785,6 +7600,28 @@ mod tests {
             ),
             (
                 &[
+                    "retire",
+                    "--session",
+                    "agent:r",
+                    "--acknowledge-loss",
+                    "--as-user",
+                    "flynn",
+                ][..],
+                r#"{"asUser":"flynn","verb":"retire","sessionKey":"agent:r","params":{"acknowledgeLoss":true}}"#,
+            ),
+            (
+                &[
+                    "retire",
+                    "--session",
+                    "agent:r",
+                    "--dry-run",
+                    "--as-user",
+                    "flynn",
+                ][..],
+                r#"{"asUser":"flynn","verb":"retire","sessionKey":"agent:r","params":{"dryRun":true}}"#,
+            ),
+            (
+                &[
                     "role-bind",
                     "--role",
                     "product-office",
@@ -7398,6 +8235,8 @@ mod tests {
                     .push((endpoint.base.clone(), deadline));
                 Ok(Some(crate::harnesses::HarnessCatalog {
                     harnesses: vec![crate::harnesses::HarnessProjection {
+                        satellite: true,
+                        providers: None,
                         wire_name: "codex".to_owned(),
                         install_package: "codex-acp".to_owned(),
                         cli_binary: "true".to_owned(),
@@ -7497,6 +8336,8 @@ mod tests {
             |_, _| {
                 Ok(Some(crate::harnesses::HarnessCatalog {
                     harnesses: vec![crate::harnesses::HarnessProjection {
+                        satellite: true,
+                        providers: None,
                         wire_name: "codex".to_owned(),
                         install_package: "codex-acp".to_owned(),
                         cli_binary: "true".to_owned(),
@@ -7572,6 +8413,156 @@ mod tests {
         .unwrap_err();
 
         assert!(error.contains("onboarding lease expired"), "{error}");
+    }
+
+    #[test]
+    fn ordinary_dispatch_times_out_when_the_gateway_accepts_but_never_replies() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = Endpoint {
+            base: format!("http://{}", listener.local_addr().unwrap()),
+            token: "test-token".to_owned(),
+            origin: Origin::Provisioned,
+        };
+        let (release, held) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut lines = BufReader::new(stream).lines();
+            assert!(
+                lines
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .starts_with("POST /agent/dispatch ")
+            );
+            let request_id = lines
+                .by_ref()
+                .map(Result::unwrap)
+                .take_while(|line| !line.is_empty())
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("x-tightbeam-request-id")
+                        .then(|| value.trim().to_owned())
+                })
+                .expect("the mutation carries a request ID");
+            held.recv_timeout(Duration::from_secs(5)).unwrap();
+            request_id
+        });
+
+        let base = std::env::temp_dir().join(format!(
+            "tightbeam-dispatch-deadline-{}",
+            std::process::id()
+        ));
+        let mut request = build_request(&parse(&[
+            "wake",
+            "--session",
+            "agent:fixture",
+            "--prompt",
+            "fixture",
+        ]))
+        .unwrap();
+        request.receipt_base_override = Some(base.clone());
+        let error = send_with_gateway_timeout(
+            &endpoint,
+            &request,
+            Instant::now(),
+            Duration::from_millis(200),
+        )
+        .unwrap_err();
+        release.send(()).unwrap();
+        let request_id = server.join().unwrap();
+        let (human, machine) = readings(&error);
+        let receipt = fs::read_to_string(base.join("diagnostics/cli-transport-v1.log")).unwrap();
+        fs::remove_dir_all(base).unwrap();
+        let receipt: Value = serde_json::from_str(&receipt).unwrap();
+
+        assert!(human.contains("timed out"), "{human}");
+        assert_eq!(machine["attempt"]["requestId"], request_id);
+        assert_eq!(machine["attempt"]["diagnostic"]["cause"], "request_timeout");
+        assert_eq!(machine["attempt"]["diagnostic"]["effectState"], "unknown");
+        assert_eq!(machine["attempt"]["receipt"], "recorded");
+        assert_eq!(receipt["request_id"], request_id);
+    }
+
+    #[test]
+    fn deadline_after_gateway_io_keeps_the_id_and_writes_one_receipt() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        for reply in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let endpoint = Endpoint {
+                base: format!("http://{}", listener.local_addr().unwrap()),
+                token: "test-token".to_owned(),
+                origin: Origin::Provisioned,
+            };
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut request_id = None;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("x-tightbeam-request-id") {
+                            request_id = Some(value.trim().to_owned());
+                        }
+                    }
+                }
+                if reply {
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n{\"result\":{}}")
+                        .unwrap();
+                }
+                request_id.unwrap()
+            });
+            let base = std::env::temp_dir().join(format!(
+                "tightbeam-dispatch-handoff-{}-{reply}",
+                std::process::id()
+            ));
+            let mut request = build_request(&parse(&[
+                "wake",
+                "--session",
+                "agent:fixture",
+                "--prompt",
+                "fixture",
+            ]))
+            .unwrap();
+            request.receipt_base_override = Some(base.clone());
+            let state = Mutex::default();
+            let budget = Duration::from_secs(3);
+            let result = send_to_with_attempt_state(
+                &endpoint,
+                &request,
+                GatewayBudget::Default(budget),
+                &state,
+            );
+            assert_eq!(result.is_ok(), reply, "{result:?}");
+
+            // Force the caller's deadline branch after I/O finishes, before
+            // it accepts the worker result. No scheduler timing is needed.
+            let (_, machine) = readings(&expire_gateway_attempt(&request, budget, &state));
+            let request_id = server.join().unwrap();
+            assert_eq!(machine["attempt"]["requestId"], request_id);
+            assert_eq!(machine["attempt"]["receipt"], "recorded");
+            let receipt =
+                fs::read_to_string(base.join("diagnostics/cli-transport-v1.log")).unwrap();
+            fs::remove_dir_all(base).unwrap();
+            let receipt: Value = serde_json::from_str(&receipt).unwrap();
+            assert_eq!(receipt["request_id"], request_id);
+        }
     }
 
     /// The human sentence and the JSON line of one rendered gateway failure.

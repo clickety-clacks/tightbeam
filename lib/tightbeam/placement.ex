@@ -73,6 +73,7 @@ defmodule Tightbeam.Placement do
   alias Tightbeam.{
     AdminProjection,
     Archetypes,
+    Credentials,
     DB,
     Harness,
     HarnessHealth,
@@ -1401,20 +1402,9 @@ defmodule Tightbeam.Placement do
     host_config = Map.fetch!(hosts_for(config), host)
     sh = Map.get(config, :sh, &system_cmd/1)
 
-    target =
-      Map.merge(
-        %{
-          base_dir: config.base_dir,
-          host_config: host_config,
-          host_name: host,
-          sh: sh,
-          cli_bin: config.cli_bin,
-          default_model: Map.get(config, :default_model)
-        },
-        Map.get(config, :harness_target_overrides, %{})
-      )
+    target = harness_target(config, host, host_config, sh)
 
-    projected_home = Homes.home_path(host_config.base_dir, host, module.id())
+    projected_home = Credentials.resolved_home(config, target, module.id(), "shared")
 
     with {:ok, _} <- cursor_locality_before_kind(module, target, projected_home),
          kind = credential_kind(config, module.credential_provider(), host, module.wire_name()),
@@ -1426,6 +1416,7 @@ defmodule Tightbeam.Placement do
         module,
         target,
         checked_opts,
+        projected_home,
         identity_name,
         host,
         host_config,
@@ -1440,6 +1431,7 @@ defmodule Tightbeam.Placement do
          module,
          target,
          checked_opts,
+         projected_home,
          identity_name,
          host,
          host_config,
@@ -1449,7 +1441,7 @@ defmodule Tightbeam.Placement do
     lineage = "tb1-" <> Base.url_encode64("#{harness}@#{host}", padding: false)
 
     deliver_opts =
-      []
+      [resolved_home: projected_home]
       |> then(&if(config[:sh], do: Keyword.put(&1, :sh, config.sh), else: &1))
       |> then(&if(config[:sh_out], do: Keyword.put(&1, :sh_out, config.sh_out), else: &1))
 
@@ -1561,9 +1553,45 @@ defmodule Tightbeam.Placement do
         base
       end
 
+    base =
+      if Map.get(config, :provider_accounts_enabled, false) and
+           function_exported?(module, :conversation_directory, 0) do
+        slot_home = Homes.home_path(host_config.base_dir, host, harness)
+
+        base
+        |> Keyword.put(:account_writer_lock, Homes.account_writer_lock(slot_home))
+        |> Keyword.put(:account_writer_home, slot_home)
+        |> Keyword.put(:account_writer_target, target)
+      else
+        base
+      end
+
     with {:ok, plan} <- Harness.prepare_launch(module, target, home, launch_opts) do
       {:ok, Keyword.merge(base, plan)}
     end
+  end
+
+  @doc false
+  def account_target(config, host) do
+    with {:ok, host_config} <- Map.fetch(hosts_for(config), host) do
+      {:ok, harness_target(config, host, host_config, Map.get(config, :sh, &system_cmd/1))}
+    else
+      :error -> {:error, :unknown_host}
+    end
+  end
+
+  defp harness_target(config, host, host_config, sh) do
+    Map.merge(
+      %{
+        base_dir: config.base_dir,
+        host_config: host_config,
+        host_name: host,
+        sh: sh,
+        cli_bin: Map.get(config, :cli_bin, Path.join(config.base_dir, "bin")),
+        default_model: Map.get(config, :default_model)
+      },
+      Map.get(config, :harness_target_overrides, %{})
+    )
   end
 
   @doc false
@@ -1734,125 +1762,98 @@ defmodule Tightbeam.Placement do
   end
 
   @doc """
-  Resolve and execute the same vendor CLI version selected at adapter launch,
-  without contacting the harness service.
+  Resolve and execute a harness CLI's version command without contacting the
+  harness service. A gateway config supplies the local installed-adapter
+  context. A CLI bin directory alone performs standalone detection.
   """
-  @spec harness_binary_probe(atom(), String.t(), keyword()) ::
+  @spec harness_binary_probe(atom(), map() | String.t(), keyword()) ::
           {:ok, %{bin: String.t(), version: String.t()}}
           | {:error, :not_found}
           | {:error, {:exec_failed, String.t()}}
           | {:error, Harness.launch_refusal()}
-  def harness_binary_probe(harness, cli_bin, opts \\ []) do
+  def harness_binary_probe(harness, config_or_bin, opts \\ [])
+
+  def harness_binary_probe(harness, %{base_dir: base_dir} = config, opts) do
     module = Harness.module!(harness)
-    base_dir = Keyword.get(opts, :base_dir, Path.dirname(cli_bin))
-    db = opts |> Keyword.get(:db, DB) |> available_probe_db()
-    host = Keyword.get(opts, :host, local_host_name())
-
-    launch_path =
-      Keyword.get(opts, :launch_path) || probe_launch_path(cli_bin, base_dir, db, host)
-
-    override =
-      case Keyword.fetch(opts, :executable_override) do
-        {:ok, value} -> {:ok, value}
-        :error -> configured_executable_override(module, db, host)
-      end
-
-    find =
-      Keyword.get(opts, :find_executable) ||
-        fn executable -> find_launch_path_executable(executable, launch_path) end
-
-    run =
-      Keyword.get(opts, :run) ||
-        fn [executable | args] ->
-          System.cmd(executable, args,
-            stderr_to_stdout: true,
-            env: [{"PATH", launch_path}]
-          )
-        end
-
-    adapter_bin = Path.basename(module.install_package())
-
-    target = %{
-      base_dir: base_dir,
-      cli_bin: cli_bin,
-      launch_path: launch_path,
-      find_executable: find,
-      timeout: Keyword.get(opts, :timeout, 2_000),
-      run: run,
-      managed_adapter_available?:
-        File.exists?(Path.join([base_dir, "adapters", "node_modules", ".bin", adapter_bin]))
-    }
+    host = local_host_name()
+    local = %{base_dir: base_dir, ssh: nil}
+    context = harness_target(config, host, local, Map.get(config, :sh, &system_cmd/1))
 
     target =
-      case Harness.managed_cli_path(module, base_dir) do
-        nil -> target
-        path -> Map.put(target, :managed_cli, path)
-      end
-
-    target =
-      if match?({:ok, _}, override),
-        do: Map.put(target, :executable_override, elem(override, 1)),
-        else: target
+      context
+      |> Map.merge(binary_probe_target(local_cli_bin(config), opts))
+      |> Map.merge(%{
+        cwd: Map.get(config, :cwd, File.cwd!()),
+        selector_run: config[:sh_out] || (&system_cmd_out/1),
+        boot?: Keyword.get(opts, :boot?, false),
+        local_probe_env: fn names -> local_probe_env(config, host, module.wire_name(), names) end
+      })
 
     Harness.probe_cli(module, target)
   end
 
-  defp available_probe_db(nil), do: nil
+  def harness_binary_probe(harness, cli_bin, opts) do
+    target = Map.put(binary_probe_target(cli_bin, opts), :host_config, %{ssh: nil})
+    Harness.probe_cli(Harness.module!(harness), target)
+  end
 
-  defp available_probe_db(server) do
-    case GenServer.whereis(server) do
+  defp binary_probe_target(cli_bin, opts) do
+    %{
+      cli_bin: cli_bin,
+      find_executable: Keyword.get(opts, :find_executable, &System.find_executable/1),
+      timeout: Keyword.get(opts, :timeout, 2_000),
+      run: Keyword.get(opts, :run, &system_cmd/1)
+    }
+  end
+
+  defp local_probe_env(config, host, harness, names) do
+    {dirs, overrides} =
+      read_local_probe_settings(config, fn read ->
+        dirs =
+          read.("SELECT dir FROM host_toolchain_dirs WHERE host=?1 ORDER BY position", [host])
+          |> Enum.map(fn [dir] -> dir end)
+
+        names_sql = Enum.map_join(names, ",", fn _ -> "?" end)
+
+        overrides =
+          read.(
+            """
+            SELECT name,value FROM harness_env_overlays
+            WHERE host=? AND harness=? AND name IN (#{names_sql})
+            ORDER BY name
+            """,
+            [host, harness | names]
+          )
+          |> Enum.map(fn [name, value] -> {name, value} end)
+
+        {dirs, overrides}
+      end)
+
+    local = if dirs == [], do: %{ssh: nil}, else: %{ssh: nil, toolchain_dirs: dirs}
+    [{"PATH", adapter_path(config, local)} | overrides]
+  end
+
+  defp read_local_probe_settings(config, read) do
+    case config[:db] && GenServer.whereis(config.db) do
       pid when is_pid(pid) ->
-        if Process.alive?(pid), do: server
+        read.(fn sql, params ->
+          {:ok, rows} = DB.query(pid, sql, params)
+          rows
+        end)
 
       _ ->
-        nil
+        read_existing_local_probe_settings(config.base_dir, read)
     end
   end
 
-  defp probe_launch_path(cli_bin, _base_dir, nil, _host) do
-    [cli_bin, System.get_env("PATH") || ""]
-    |> Enum.reject(&(&1 == ""))
-    |> Enum.join(":")
-  end
-
-  defp probe_launch_path(_cli_bin, base_dir, db, host) do
-    toolchain_path_preview(%{base_dir: base_dir, db: db}, host)
-  end
-
-  defp find_launch_path_executable(executable, launch_path) do
-    Enum.find_value(String.split(launch_path, ":", trim: false), fn directory ->
-      candidate =
-        if directory == "",
-          do: Path.expand(executable),
-          else: Path.expand(Path.join(directory, executable))
-
-      case File.stat(candidate) do
-        {:ok, %File.Stat{type: :regular, mode: mode}} ->
-          if Bitwise.band(mode, 0o111) != 0, do: candidate
-
-        _ ->
-          nil
-      end
-    end)
-  end
-
-  defp configured_executable_override(module, db, host) do
-    variable = Harness.executable_path_env_var(module)
-
-    if is_nil(variable) do
-      :error
-    else
-      overlay =
-        if is_nil(db) do
-          nil
-        else
-          Enum.find(env_overlays(db, host, module.wire_name()), &(&1.name == variable))
-        end
-
-      case overlay do
-        %{value: value} -> {:ok, value}
-        nil -> System.fetch_env(variable)
-      end
+  defp read_existing_local_probe_settings(base_dir, read) do
+    # The installed-adapter preflight runs before the database owner starts.
+    # Read only the existing local executable settings.
+    case Tightbeam.LiveBaseAdmission.read_existing_state(base_dir, fn conn ->
+           read.(&DB.run_query(conn, &1, &2))
+         end) do
+      {:ok, settings} -> settings
+      :absent -> {[], []}
     end
   end
 
@@ -2027,8 +2028,6 @@ defmodule Tightbeam.Placement do
       raise ArgumentError, "Cursor execution identity is local-only; SSH hosts are unsupported"
     end
 
-    home = Homes.home_path(host_config.base_dir, host, harness)
-
     sh = Keyword.get(opts, :sh, &system_cmd/1)
 
     sh_out =
@@ -2061,18 +2060,25 @@ defmodule Tightbeam.Placement do
       default_model: Keyword.get(opts, :model) || Map.get(config, :default_model)
     }
 
+    target = %{
+      base_dir: config.base_dir,
+      host_config: host_config,
+      host_name: host,
+      sh: sh,
+      sh_out: sh_out
+    }
+
+    home =
+      Keyword.get_lazy(opts, :resolved_home, fn ->
+        Credentials.resolved_home(config, target, harness, "shared")
+      end)
+
     result =
-      module.reconcile_home(
-        %{
-          base_dir: config.base_dir,
-          host_config: host_config,
-          host_name: host,
-          sh: sh,
-          sh_out: sh_out
-        },
-        home,
-        desired
-      )
+      if home == Homes.home_path(host_config.base_dir, host, harness) do
+        module.reconcile_home(target, home, desired)
+      else
+        Homes.project_account(target, desired, "shared", home)
+      end
 
     cursor_rails_sha256 =
       if harness == :cursor do
@@ -2119,6 +2125,9 @@ defmodule Tightbeam.Placement do
   end
 
   defp cursor_locality_before_kind(_module, _target, _projected_home), do: {:ok, []}
+
+  defp credential_kind(_config, [:antigravity], _host, "antigravity"),
+    do: Tightbeam.Harness.Antigravity.native_account_kind()
 
   defp credential_kind(config, providers, host, harness) when is_list(providers) do
     result =

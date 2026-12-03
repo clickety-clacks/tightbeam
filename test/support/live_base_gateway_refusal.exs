@@ -11,6 +11,8 @@ File.chmod!(codex, 0o755)
 Application.put_env(:tightbeam, :base_dir, base)
 Application.put_env(:tightbeam, :fixture_harness, false)
 System.put_env("PATH", bin)
+System.delete_env("CODEX_PATH")
+System.delete_env("CLAUDE_CODE_EXECUTABLE")
 refute File.exists?(base)
 # Preflight must refuse before DB admission or any org artifact creation.
 exception =
@@ -31,7 +33,7 @@ exception =
 
 message = Exception.message(exception)
 assert message =~ "no usable harness CLI"
-assert message =~ "codex: selected executable failed: exit=1 output=\"broken\""
-assert message =~ "Install a registered harness CLI"
+assert message =~ ~s(codex: exec failed: exit=1 output="broken")
+assert message =~ "Resolve the reported executable problems, then run `tightbeam doctor`."
 refute File.exists?(base)
 IO.puts("guarded-gateway-refusal: ok")

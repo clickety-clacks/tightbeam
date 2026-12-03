@@ -150,7 +150,10 @@ defmodule Tightbeam.Homes do
 
   defp reconcile_remote(target, remote_home, desired, mechanics) do
     stage_base = Path.join([target.base_dir, "staging", target.host_name])
-    staged_home = home_path(stage_base, desired.machine, desired.harness)
+
+    staged_home =
+      home_path(stage_base, desired.machine, desired.harness, Map.get(desired, :slot, "shared"))
+
     File.rm_rf!(staged_home)
 
     staged =
@@ -215,6 +218,94 @@ defmodule Tightbeam.Homes do
   @spec home_path(String.t(), String.t(), harness()) :: String.t()
   def home_path(base_dir, machine, harness),
     do: Path.join([base_dir, "homes", machine, Atom.to_string(harness)])
+
+  @doc "Find the home for a provider account slot."
+  def home_path(base_dir, machine, harness, "shared"), do: home_path(base_dir, machine, harness)
+
+  def home_path(base_dir, machine, harness, "acct_" <> _ = slot) do
+    Path.join(account_root(base_dir, machine, harness), slot)
+  end
+
+  @doc false
+  def account_root(base_dir, machine, harness),
+    do: Path.join([base_dir, "homes", machine, "#{harness}-accounts"])
+
+  @doc false
+  def account_writer_lock(home), do: Path.join([home, ".tightbeam", "account-writer.lock"])
+
+  @doc false
+  def claude_epoch_root(slot_home), do: Path.join([slot_home, ".tightbeam", "login-homes"])
+
+  @doc false
+  def claude_epoch_home(slot_home, epoch),
+    do: Path.expand(Path.join(claude_epoch_root(slot_home), epoch))
+
+  @doc "Project an account home and link its conversation directory to the shared home."
+  def project_account(target, desired, slot) do
+    home = home_path(target.host_config.base_dir, desired.machine, desired.harness, slot)
+    project_account(target, desired, slot, home)
+  end
+
+  @doc false
+  def project_account(target, desired, slot, home) do
+    harness = Harness.module!(desired.harness)
+    link_account_conversations(target, desired.machine, harness, home)
+    harness.reconcile_home(target, home, Map.put(desired, :slot, slot))
+  end
+
+  @doc false
+  def link_account_conversations(target, machine, harness, home) do
+    shared_home = home_path(target.host_config.base_dir, machine, harness.id())
+
+    if home != shared_home do
+      directory = harness.conversation_directory()
+      link_conversations(target, home, directory, Path.join(shared_home, directory))
+    end
+
+    :ok
+  end
+
+  defp link_conversations(target, home, directory, shared) do
+    link = Path.join(home, directory)
+
+    if Support.local?(target) do
+      File.mkdir_p!(shared)
+      File.mkdir_p!(home)
+
+      case File.ln_s(shared, link) do
+        :ok ->
+          :ok
+
+        {:error, :eexist} ->
+          unless File.read_link(link) == {:ok, shared} do
+            raise "account conversation link conflicts with an existing entry at #{link}"
+          end
+
+        {:error, reason} ->
+          raise File.Error, reason: reason, action: "link account conversations", path: link
+      end
+    else
+      shared_arg = Support.shell_quote(shared)
+      home_arg = Support.shell_quote(home)
+      link_arg = Support.shell_quote(link)
+
+      script = """
+      set -eu
+      mkdir -p #{shared_arg} #{home_arg}
+      if [ -L #{link_arg} ]; then
+        [ "$(readlink #{link_arg})" = #{shared_arg} ]
+      else
+        [ ! -e #{link_arg} ] && ln -s #{shared_arg} #{link_arg}
+      fi
+      """
+
+      Support.run!(
+        target,
+        ["ssh" | Support.ssh_opts()] ++
+          [target.host_config.ssh, "sh", "-c", Support.shell_quote(script)]
+      )
+    end
+  end
 
   @doc false
   def materialize_legacy_auth_link(target, home, source) do

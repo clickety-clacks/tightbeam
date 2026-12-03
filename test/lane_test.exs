@@ -17,6 +17,26 @@ defmodule Tightbeam.LaneTest do
     SessionLane
   }
 
+  defmodule BusyClaimOnceDB do
+    use GenServer
+    def start_link({db, parent}), do: GenServer.start_link(__MODULE__, {db, parent})
+    def init({db, parent}), do: {:ok, %{db: db, parent: parent, busy: true}}
+
+    def handle_call(
+          {:transaction_then, _prepare, _after, [rollback_receipt: true]},
+          _from,
+          %{busy: true} = state
+        ) do
+      send(state.parent, :claim_contended)
+
+      {:reply, {:error, %DB.NotStarted{reason: %DB.Error{message: "database is locked"}}},
+       %{state | busy: false}}
+    end
+
+    def handle_call(request, _from, state),
+      do: {:reply, GenServer.call(state.db, request, :infinity), state}
+  end
+
   setup do
     db = :"db_#{System.unique_integer([:positive])}"
     start_supervised!({DB, path: ":memory:", name: db})
@@ -46,6 +66,170 @@ defmodule Tightbeam.LaneTest do
       )
 
     %{db: db, reg: reg, task_sup: task_sup, lane_sup: lane_sup}
+  end
+
+  test "unreadable holds stay visible and stale resume cannot consume a successor", ctx do
+    first = enqueue!(ctx.db, "k1", "held")
+    second = enqueue!(ctx.db, "k1", "successor")
+
+    {:ok, _} =
+      DB.query(ctx.db, "UPDATE turns SET error='claim-refused/v1:{unreadable' WHERE seq=?1", [
+        first
+      ])
+
+    parent = self()
+
+    lane =
+      start_supervised!(
+        {SessionLane,
+         session_key: "k1",
+         db: ctx.db,
+         task_sup: ctx.task_sup,
+         runner: fn turn ->
+           send(parent, {:unreadable_runner, turn.seq})
+           {:ok, %{text: "done"}}
+         end}
+      )
+
+    assert %{readable: false, seq: ^first, reason: reason} =
+             GenServer.call(lane, :diagnostic_snapshot).claimFailure
+
+    assert reason =~ "unreadable"
+    for _ <- 1..10, do: SessionLane.nudge("k1")
+    assert {:error, _} = SessionLane.retry_claim("k1", nil, first)
+    assert Process.alive?(lane)
+    refute_received {:unreadable_runner, _}
+
+    assert {:ok, true} =
+             DB.transaction(
+               ctx.db,
+               &Ledger.cancel_queued_in_txn(&1, first, "fixture cancellation")
+             )
+
+    assert {:error, _} = SessionLane.retry_claim("k1", nil, first)
+    refute_received {:unreadable_runner, _}
+    SessionLane.nudge("k1")
+    assert_receive {:unreadable_runner, ^second}, 1_000
+  end
+
+  test "reconciled absent claim effects remain held across lane recreation", ctx do
+    first = enqueue!(ctx.db, "k1", "uncertain rollback")
+    parent = self()
+
+    proxy =
+      start_supervised!(
+        {Tightbeam.ClaimRefusalDB, db: ctx.db, session_key: "k1", mode: :uncertain_queued}
+      )
+
+    opts = [
+      session_key: "k1",
+      db: proxy,
+      task_sup: ctx.task_sup,
+      runner: fn turn ->
+        send(parent, {:reconciled_runner, turn.seq})
+        {:ok, %{text: "done"}}
+      end
+    ]
+
+    lane = start_supervised!({SessionLane, opts})
+
+    assert %{seq: ^first, readable: true} =
+             hold = GenServer.call(lane, :diagnostic_snapshot).claimFailure
+
+    refute_received {:reconciled_runner, _}
+    :ok = stop_supervised(SessionLane)
+    replacement = start_supervised!({SessionLane, opts})
+    assert GenServer.call(replacement, :diagnostic_snapshot).claimFailure == hold
+    :ok = GenServer.call(proxy, {:mode, :clear})
+    assert {:ok, ^first} = SessionLane.retry_claim("k1", nil, first)
+    assert_receive {:reconciled_runner, ^first}, 1_000
+    refute_receive {:reconciled_runner, _}
+  end
+
+  test "a committed uncertain claim enters normal owned-turn reconciliation without dispatch",
+       ctx do
+    seq = enqueue!(ctx.db, "k1", "uncertain commit")
+    parent = self()
+
+    proxy =
+      start_supervised!(
+        {Tightbeam.ClaimRefusalDB, db: ctx.db, session_key: "k1", mode: :uncertain_committed}
+      )
+
+    lane =
+      start_supervised!(
+        {SessionLane,
+         session_key: "k1",
+         db: proxy,
+         task_sup: ctx.task_sup,
+         runner: fn _ ->
+           send(parent, :unexpected_uncertain_dispatch)
+           {:ok, %{text: "wrong"}}
+         end}
+      )
+
+    _ = GenServer.call(lane, :diagnostic_snapshot)
+
+    assert {:ok, [["failed_unknown", reason]]} =
+             DB.query(ctx.db, "SELECT status,error FROM turns WHERE seq=?1", [seq])
+
+    assert reason =~ "unconfirmed commit"
+    refute_received :unexpected_uncertain_dispatch
+    assert Process.alive?(lane)
+
+    assert {:ok, [[1]]} =
+             DB.query(
+               ctx.db,
+               "SELECT count(*) FROM turn_lifecycle_events WHERE turnSeq=?1 AND kind='claimed'",
+               [seq]
+             )
+  end
+
+  test "a transient claim refusal leaves no hold and the next nudge proceeds", ctx do
+    seq = enqueue!(ctx.db, "k1", "after contention")
+    parent = self()
+    proxy = start_supervised!({BusyClaimOnceDB, {ctx.db, parent}})
+
+    lane =
+      start_supervised!(
+        {SessionLane,
+         session_key: "k1",
+         db: proxy,
+         task_sup: ctx.task_sup,
+         runner: fn turn ->
+           send(parent, {:claimed_after_contention, turn.seq})
+           {:ok, %{text: "done"}}
+         end}
+      )
+
+    assert_receive :claim_contended
+    assert is_nil(GenServer.call(lane, :diagnostic_snapshot).claimFailure)
+
+    assert {:ok, [["queued", nil]]} =
+             DB.query(ctx.db, "SELECT status,error FROM turns WHERE seq=?1", [seq])
+
+    refute_received {:claimed_after_contention, _}
+    SessionLane.nudge("k1")
+    assert_receive {:claimed_after_contention, ^seq}, 1_000
+    assert Process.alive?(lane)
+  end
+
+  test "an unavailable lane supervisor refuses ensure without taking down the manager", ctx do
+    manager =
+      start_supervised!(
+        {LaneManager,
+         name: :claim_missing_supervisor_manager,
+         db: ctx.db,
+         lane_sup: :claim_missing_supervisor,
+         task_sup: ctx.task_sup,
+         runner: fn _ -> flunk("must not dispatch without a lane") end}
+      )
+
+    assert {:error, :lane_supervisor_unavailable} = LaneManager.ensure_lane(manager, "k1")
+    assert {:error, :lane_supervisor_unavailable} = LaneManager.ensure_lane_quiet(manager, "k1")
+    assert {:error, :reservation_lost} = LaneManager.ensure_settlement_lane(manager, "k1")
+    assert Process.alive?(manager)
+    assert :ok = LaneManager.reconcile(manager)
   end
 
   test "durable changes wait for the terminal result and precede the next prompt", ctx do
@@ -594,7 +778,62 @@ defmodule Tightbeam.LaneTest do
     assert Agent.get(agent, &Enum.reverse(&1)) == ["first", "second"]
   end
 
-  test "manager restart releases surviving tasks and fences late results and repeated recovery",
+  test "restarting only the runtime manager preserves live work and repairs an abandoned turn",
+       ctx do
+    parent = self()
+
+    runtime =
+      start_supervised!(
+        Tightbeam.Application.runtime_child([
+          {LaneManager,
+           db: ctx.db,
+           lane_sup: ctx.lane_sup,
+           task_sup: ctx.task_sup,
+           terminal_publisher: fn row -> send(parent, {:terminal, row.seq, row.status}) end,
+           runner: fn turn ->
+             send(parent, {:running, turn.seq, self()})
+
+             receive do
+               :complete ->
+                 {:ok,
+                  %{
+                    terminal_publish: fn status ->
+                      send(parent, {:terminal, turn.seq, status})
+                    end
+                  }}
+             end
+           end}
+        ])
+      )
+
+    live = enqueue!(ctx.db, "k1", "live work")
+    :ok = LaneManager.ensure_lane("k1")
+    assert_receive {:running, ^live, task}, 30_000
+    [{lane, _}] = Registry.lookup(Tightbeam.LaneRegistry, "k1")
+
+    abandoned = enqueue!(ctx.db, "k2", "abandoned work")
+    assert {:ok, %{seq: ^abandoned}} = Ledger.claim_next(ctx.db, "k2", "lost-lane")
+
+    manager = Process.whereis(LaneManager)
+    Process.exit(manager, :kill)
+
+    assert_receive {:terminal, ^abandoned, "failed_unknown"}, 30_000
+    replacement = Process.whereis(LaneManager)
+    assert is_pid(replacement) and replacement != manager
+    assert [{LaneManager, ^replacement, :worker, _}] = Supervisor.which_children(runtime)
+
+    assert {:ok, [["running"]]} =
+             DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [live])
+
+    assert Registry.lookup(Tightbeam.LaneRegistry, "k1") == [{lane, nil}]
+    assert Process.alive?(task)
+
+    send(task, :complete)
+
+    assert_receive {:terminal, ^live, "delivered"}, 30_000
+  end
+
+  test "manager restart reconciles recovered tasks and fences late results and repeated recovery",
        ctx do
     parent = self()
     first = enqueue!(ctx.db, "k1", "blocked")
@@ -629,6 +868,8 @@ defmodule Tightbeam.LaneTest do
     obsolete_monitor = Process.monitor(obsolete)
     GenServer.stop(manager)
 
+    # Stage a recovery that already committed before the lane was notified.
+    assert [^first] = Ledger.recover_running(ctx.db)
     {:ok, restarted} = LaneManager.start_link(opts)
     assert_receive {:DOWN, ^obsolete_monitor, :process, ^obsolete, :killed}
     assert_receive {:running, ^second, successor}
@@ -696,7 +937,7 @@ defmodule Tightbeam.LaneTest do
     assert_receive {:running, ^first, obsolete}
     monitor = Process.monitor(obsolete)
     assert [^first] = Ledger.recover_running(ctx.db)
-    # The recovering manager died here, before release_recovered could be sent.
+    # Simulate an interruption before the lane was notified.
     {:ok, manager} =
       LaneManager.start_link(
         db: ctx.db,
@@ -1086,7 +1327,24 @@ defmodule Tightbeam.LaneTest do
 
   test "a placement refusal reaches the turn publisher by name, not as task_crash", ctx do
     parent = self()
-    seq = enqueue!(ctx.db, "k1", "vanished host")
+    seq = enqueue!(ctx.db, "k2", "[assignment: asg_placement]\n\nvanished host")
+
+    assert {:ok, []} =
+             DB.query(ctx.db, "UPDATE sessions SET spawnedBy=NULL WHERE sessionKey='k2'")
+
+    assert {:ok, []} =
+             DB.query(
+               ctx.db,
+               """
+               INSERT INTO assignments (id,subject,holderKey,openedBySession,openedAt,state)
+               VALUES ('asg_placement','review','k2','k1',1,'open')
+               """
+             )
+
+    assert {:ok, []} =
+             DB.query(ctx.db, "UPDATE turns SET assignmentId='asg_placement' WHERE seq=?1", [seq])
+
+    start_supervised!({ConnRegistry, name: Tightbeam.ConnRegistry})
 
     expected =
       "host eurisko is not configured for codex; run tightbeam assimilate <ssh-dest> " <>
@@ -1106,16 +1364,22 @@ defmodule Tightbeam.LaneTest do
         end,
         interval: 60_000,
         terminal_publisher: fn payload -> send(parent, {:turn_payload, payload}) end,
+        on_terminal: fn _session, terminal_seq ->
+          send(
+            parent,
+            {:recognized, Tightbeam.Productions.Bubble.recognize_terminal(ctx.db, terminal_seq)}
+          )
+        end,
         name: :placement_refusal_lane_manager
       )
 
-    :ok = LaneManager.ensure_lane(:placement_refusal_lane_manager, "k1")
+    :ok = LaneManager.ensure_lane(:placement_refusal_lane_manager, "k2")
 
     assert_receive {:turn_payload,
                     %{
                       status: "failed",
                       error: error,
-                      session_key: "k1"
+                      session_key: "k2"
                     }}
 
     assert error == expected
@@ -1125,6 +1389,19 @@ defmodule Tightbeam.LaneTest do
 
     assert status == "failed"
     assert stored_error == expected
+    assert_receive {:recognized, :ok}
+
+    assert {:ok, [["k1", content]]} =
+             DB.query(
+               ctx.db,
+               "SELECT sessionKey,content FROM messages WHERE clientMessageId=?1",
+               [
+                 "wake-undelivered:#{seq}"
+               ]
+             )
+
+    assert content =~ "Reason: " <> expected
+    assert Ledger.pending_count(ctx.db, "k1") == 0
   end
 
   defp eventually(fun, tries \\ 60) do

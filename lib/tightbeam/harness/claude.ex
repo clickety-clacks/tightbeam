@@ -5,15 +5,14 @@ defmodule Tightbeam.Harness.Claude do
 
   @credential_file ".credentials.json"
 
-  alias Tightbeam.Harness.Support
+  alias Tightbeam.Harness.{ClaudeCli, Support}
   alias Tightbeam.Model
 
-  # ACP 0.81.0 pins Claude Agent SDK 0.3.280, the first pinned CLI version that
-  # meets Anthropic's 2.1.280 minimum for Opus 5.5.
-  @adapter_version "0.81.0"
+  # ACP 0.102.0 pins Claude Agent SDK 0.3.321, which bundles Claude Code
+  # 2.1.321 with Fable 5.2 support.
+  @adapter_version "0.102.0"
   @adapter_package "claude-agent-acp"
   @adapter_bundle "acp-agent.js"
-  @managed_cli_version "Claude Code 2.1.280 (managed by claude-agent-acp@0.81.0)"
   @warm_timeout_ms 30_000
   @credential_env_vars %{
     subscription: "CLAUDE_CODE_OAUTH_TOKEN",
@@ -50,9 +49,11 @@ defmodule Tightbeam.Harness.Claude do
   def install_package, do: "@agentclientprotocol/claude-agent-acp"
 
   @impl true
-  def cli_binary, do: "claude"
+  def check_launch(opts, host, run),
+    do: ClaudeCli.prepare_launch(opts, host, run)
+
   @impl true
-  def executable_path_env_var, do: "CLAUDE_CODE_EXECUTABLE"
+  def cli_binary, do: "claude"
 
   @impl true
   def wire_projection do
@@ -89,15 +90,7 @@ defmodule Tightbeam.Harness.Claude do
           {:api_key, _} -> []
         end
 
-      [
-        cmd:
-          Support.executable_selection_command(
-            binary,
-            "CLAUDE_CODE_EXECUTABLE",
-            cli_binary()
-          ),
-        env: [{"CLAUDE_CONFIG_DIR", home} | common ++ credential_env]
-      ]
+      [cmd: [binary], env: [{"CLAUDE_CONFIG_DIR", home} | common ++ credential_env]]
     else
       remote_env =
         case kind do
@@ -115,12 +108,7 @@ defmodule Tightbeam.Harness.Claude do
       [
         cmd:
           ["ssh" | Support.ssh_opts()] ++
-            [target.host_config.ssh, "exec", "env" | remote_env] ++
-            Support.remote_executable_selection_command(
-              binary,
-              "CLAUDE_CODE_EXECUTABLE",
-              cli_binary()
-            ),
+            [target.host_config.ssh, "exec", "env" | remote_env] ++ [binary],
         env: [{"TIGHTBEAM_LINEAGE", Keyword.fetch!(opts, :lineage)}]
       ]
     end
@@ -187,9 +175,19 @@ defmodule Tightbeam.Harness.Claude do
 
     case Map.fetch(session, :cwd) do
       {:ok, cwd} ->
-        Map.put(meta, :claudeCode, %{
-          options: %{settings: %{claudeMdExcludes: ancestor_instruction_paths(cwd)}}
-        })
+        options = %{settings: %{claudeMdExcludes: ancestor_instruction_paths(cwd)}}
+
+        options =
+          case Map.get(session, :compactor_model) do
+            %Model{} = model ->
+              # The pinned ACP forwards these SDK options to this session only.
+              Map.merge(options, %{model: Model.to_ref(model), tools: []})
+
+            nil ->
+              options
+          end
+
+        Map.put(meta, :claudeCode, %{options: options})
 
       :error ->
         meta
@@ -218,6 +216,9 @@ defmodule Tightbeam.Harness.Claude do
   @impl true
   def owned_home_entries,
     do: Support.owned_home_entries("settings.json")
+
+  @impl true
+  def conversation_directory, do: "projects"
 
   @impl true
   def reconcile_home(target, home, desired) do
@@ -412,41 +413,29 @@ defmodule Tightbeam.Harness.Claude do
   def install_cli_projection(_cli_bin), do: :ok
 
   @impl true
-  def probe_cli(target) do
-    find = Map.get(target, :find_executable, &System.find_executable/1)
+  def probe_cli(%{local_probe_env: env, selector_run: run} = target) do
+    binary = adapter_binary(target)
+    custom? = is_binary(target[:adapter_binary])
 
-    case Map.fetch(target, :executable_override) do
-      {:ok, ""} ->
-        {:error, {:exec_failed, "CLAUDE_CODE_EXECUTABLE is set but empty"}}
+    if not custom? and File.lstat(Path.expand(binary, target.cwd)) == {:error, :enoent} do
+      probe_standalone_cli(target)
+    else
+      opts = [
+        cmd: [binary],
+        cwd: target.cwd,
+        env: env.(ClaudeCli.selection_env_names()),
+        managed_upgrade: target[:boot?] == true and not custom?
+      ]
 
-      {:ok, executable} ->
-        Support.bounded_probe(resolve_explicit_executable(executable, find), target)
-
-      :error ->
-        case find.(cli_binary()) do
-          executable when is_binary(executable) ->
-            Support.bounded_probe(executable, target)
-
-          nil ->
-            if Map.get(target, :managed_adapter_available?, false) do
-              {:ok,
-               %{
-                 bin: "managed by @agentclientprotocol/claude-agent-acp@#{@adapter_version}",
-                 version: @managed_cli_version
-               }}
-            else
-              {:error, :not_found}
-            end
-        end
+      ClaudeCli.probe(opts, target.host_name, run)
     end
   end
 
-  defp resolve_explicit_executable(executable, find) do
-    if Path.type(executable) == :absolute or String.contains?(executable, "/") do
-      executable
-    else
-      find.(executable)
-    end
+  def probe_cli(target), do: probe_standalone_cli(target)
+
+  defp probe_standalone_cli(target) do
+    find = Map.get(target, :find_executable, &System.find_executable/1)
+    Support.bounded_probe(find.(cli_binary()), target)
   end
 
   @impl true
@@ -501,17 +490,18 @@ defmodule Tightbeam.Harness.Claude do
   # bounded ssh and return only the model list.
   defp catalog_getter(state) do
     kind = Map.fetch!(state, :credential_kind)
+    host = Map.get(state, :host_name, Tightbeam.Placement.local_host_name())
 
-    credential_path =
-      Tightbeam.Credentials.credential_path(
-        state.base_dir,
-        Map.get(state, :host_name, Tightbeam.Placement.local_host_name()),
-        credential_provider()
-      )
+    if kind == :subscription and Tightbeam.Credentials.native_claude_catalog_home?(host) do
+      {:error, :native_catalog_unavailable}
+    else
+      credential_path =
+        Tightbeam.Credentials.credential_path(state.base_dir, host, credential_provider())
 
-    case Map.get(state, :host_config, %{ssh: nil}).ssh do
-      nil -> local_getter(state, credential_path, kind)
-      dest -> {:ok, catalog_probe_getter(state, dest, credential_path, kind)}
+      case Map.get(state, :host_config, %{ssh: nil}).ssh do
+        nil -> local_getter(state, credential_path, kind)
+        dest -> {:ok, catalog_probe_getter(state, dest, credential_path, kind)}
+      end
     end
   end
 
@@ -601,25 +591,59 @@ defmodule Tightbeam.Harness.Claude do
     sh = Map.get(state.options, :sh, &Support.system_cmd_out/1)
 
     fn path ->
-      # The script's own stderr is folded into its stdout so a failure carries a
-      # reason; ssh's is NOT, because an ssh warning on a SUCCESSFUL connection
-      # would land in the middle of the JSON body.
-      # The CLI reads the credential, not this shell. It is installed in the local base
-      # dir and on every assimilated host, and the gateway already execs it there for
-      # `harness-group`. Only remote calls carry this script over ssh.
-      script = """
-      exec 2>&1
-      set -eu
-      exec #{Support.shell_quote(cli_path(state))} catalog-probe anthropic #{kind} \
-        #{Support.shell_quote(credential_path)} #{Support.shell_quote("#{@api_base}#{path}")}
-      """
+      host = Map.get(state, :host_name) || dest || Tightbeam.Placement.local_host_name()
+      probe_args = ["anthropic", to_string(kind), credential_path, "#{@api_base}#{path}"]
 
-      host = if dest, do: Map.get(state, :host_name) || dest
+      case {kind, Map.get(state.options, :account_writer_config)} do
+        {:subscription, config} when is_map(config) ->
+          account = %{"host" => host, "harness" => wire_name(), "slot" => "shared"}
 
-      case Support.catalog_probe(sh, Support.catalog_probe_argv(dest, script), host) do
-        {:ok, body, _trailer} -> {:ok, body}
-        {:error, reason} -> {:error, reason}
+          case Tightbeam.Credentials.with_idle_account_writer(
+                 config,
+                 account,
+                 fn _context -> [cli_path(state), "catalog-probe" | probe_args] end,
+                 run_command: sh
+               ) do
+            {:ok, result} ->
+              parse_catalog_probe(fn _argv -> result end, [], host)
+
+            {:error, reason} when reason in [:adapter_unresolved, :credential_writer_active] ->
+              case run_catalog_probe(sh, dest, state, ["--read-only" | probe_args], host) do
+                {:error, {:http_status, 401, _}} -> {:error, :credential_writer_busy}
+                result -> result
+              end
+
+            {:error, reason} ->
+              {:error, reason}
+          end
+
+        _ ->
+          run_catalog_probe(sh, dest, state, probe_args, host)
       end
+    end
+  end
+
+  defp run_catalog_probe(sh, dest, state, args, host) do
+    {mode, ["anthropic", kind, credential_path, url]} =
+      case args do
+        ["--read-only" | rest] -> {"--read-only ", rest}
+        _ -> {"", args}
+      end
+
+    script = """
+    exec 2>&1
+    set -eu
+    exec #{Support.shell_quote(cli_path(state))} catalog-probe #{mode}anthropic #{kind} \
+      #{Support.shell_quote(credential_path)} #{Support.shell_quote(url)}
+    """
+
+    parse_catalog_probe(sh, Support.catalog_probe_argv(dest, script), if(dest, do: host))
+  end
+
+  defp parse_catalog_probe(sh, argv, host) do
+    case Support.catalog_probe(sh, argv, host) do
+      {:ok, body, _trailer} -> {:ok, body}
+      {:error, reason} -> {:error, reason}
     end
   end
 
@@ -657,16 +681,6 @@ defmodule Tightbeam.Harness.Claude do
         subscription: [],
         api_key: [{"ANTHROPIC_API_KEY", "vector-token"}]
       },
-      local_command: fn adapter ->
-        Support.executable_selection_command(adapter, "CLAUDE_CODE_EXECUTABLE", cli_binary())
-      end,
-      remote_command: fn adapter ->
-        Support.remote_executable_selection_command(
-          adapter,
-          "CLAUDE_CODE_EXECUTABLE",
-          cli_binary()
-        )
-      end,
       rails_env: nil,
       remote_prefix: fn _base, home, kind ->
         case kind do
@@ -1008,18 +1022,47 @@ defmodule Tightbeam.Harness.Claude do
     end
   end
 
-  defp adapter_binary(target) do
+  @doc false
+  def adapter_binary(target) do
     # One path for both localities, as fixture.ex already does: the adapter lives
     # under the host's own base_dir. The local branch used to point at a sibling
     # checkout of the RETIRED TypeScript project, so the gateway's turn path
     # depended on a directory nothing in this repo owns or installs.
     Map.get(target, :adapter_binary) ||
-      Path.join([
-        target.host_config.base_dir,
-        "adapters",
-        "node_modules",
-        ".bin",
-        "claude-agent-acp"
-      ])
+      installed_adapter(Path.join(target.host_config.base_dir, "adapters"))
   end
+
+  @doc false
+  def installed_adapter(adapter_root),
+    do: Path.join([adapter_root, "node_modules", ".bin", "claude-agent-acp"])
+
+  @impl true
+  def failure_evidence(%{"data" => %{"errorKind" => "rate_limit"}} = reason, context) do
+    case context.origin do
+      :compactor ->
+        %{class: "rate-limit-dead", authoritative?: claude_account_quota?(reason)}
+
+      :turn ->
+        %{class: "rate-limit-dead", reset_at: reset_deadline(reason, context.observed_at)}
+    end
+  end
+
+  def failure_evidence(_reason, _context), do: %{}
+
+  @impl true
+  defdelegate reset_deadline(reason, observed_at),
+    to: Tightbeam.Harness.Claude.ResetDeadline,
+    as: :from_error
+
+  # Match only the provider's model-free account messages and optional reset
+  # suffix. Extra wording can carry model scope even after an account-like prefix.
+  defp claude_account_quota?(%{"data" => %{"errorKind" => "rate_limit"}, "message" => message})
+       when is_binary(message) do
+    Regex.match?(
+      ~r/\Ayou(?:['’]ve| have) hit your (?:weekly|[0-9]+-hour|usage) limit[.!]?(?: · resets (?:[A-Za-z]{3} [0-9]{1,2}(?:,| at)? )?[0-9]{1,2}(?::[0-9]{2})?(?:am|pm) (?:UTC|\([A-Za-z0-9_+\/-]+\)))?\z/iu,
+      String.trim(message)
+    )
+  end
+
+  defp claude_account_quota?(_), do: false
 end

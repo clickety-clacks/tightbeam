@@ -121,6 +121,8 @@ defmodule Tightbeam.Gateway do
 
   alias Tightbeam.Acp.Adapter
   alias Tightbeam.DB.Txn
+  alias Tightbeam.FeatureFlags
+  alias Tightbeam.Harness.Route
   alias Tightbeam.Wire.Payloads
   require Logger
 
@@ -129,6 +131,9 @@ defmodule Tightbeam.Gateway do
   @harness_handoff_content_limit 1_200
   @harness_handoff_attachment_limit 4
   @harness_handoff_metadata_limit 120
+  @harness_switch_compactor_attempt_ms 45_000
+  @harness_switch_compactor_open_ms 15_000
+  @harness_switch_compactor_checkout_ms 10_000
   @harness_switch_compactor_timeout_ms 30_000
   @harness_switch_compactor_close_timeout_ms 5_000
 
@@ -145,7 +150,6 @@ defmodule Tightbeam.Gateway do
           default_harness: atom(),
           default_model: Model.t(),
           max_live_sessions_per_user: pos_integer() | nil,
-          wake_tick_ms: pos_integer(),
           prod_limit: non_neg_integer(),
           escalation_decision_deadline_ms: pos_integer(),
           critical_lease_hard_cap_ms: pos_integer(),
@@ -175,9 +179,18 @@ defmodule Tightbeam.Gateway do
     db = Map.get(config, :db, Tightbeam.DB)
     # The handler and lane closures need the same DB that this composition
     # root admitted. `served_snapshot/4` uses it to read session-scoped state.
-    config = Map.put(config, :db, db)
+    blob_options =
+      Tightbeam.ArtifactBlobStore.options(config.base_dir, config[:artifact_blob_options] || [])
+
+    config =
+      Map.merge(config, %{
+        db: db,
+        artifact_blob_store: Keyword.fetch!(blob_options, :name),
+        artifact_blob_root: Keyword.fetch!(blob_options, :root)
+      })
+
     :ok = DB.assert_base_admitted!(db, config.base_dir)
-    Identity.init_after_admission!(config.base_dir, db)
+    Tightbeam.FirstRunTour.init_identity!(config.base_dir, db)
     prod_limit = Map.get(config, :prod_limit, 3)
 
     unless is_integer(prod_limit) and prod_limit >= 0 do
@@ -214,9 +227,7 @@ defmodule Tightbeam.Gateway do
     # LATER process can carry the same command line (a second gateway started the
     # same way), and only the start time tells this process apart from such a
     # successor.
-    # R1/R4: also record `node` — the instance's ACTUAL booted RELEASE_NODE — so
-    # the debug verbs `rpc`/`remote` resolve the node FROM the descriptor (custom
-    # `TIGHTBEAM_NODE` instances included), never from an ambient/inherited node.
+    # Keep the node field for descriptor readers, including developer nodes.
     # `cliToken` is preserved (read above); `port`/`node`/`ownedPid`/
     # `ownedCommand`/`ownedStart` are overwritten every boot.
     owned_pid = System.pid()
@@ -237,12 +248,12 @@ defmodule Tightbeam.Gateway do
     provision_host_endpoints(db, config, cli_token)
     cli_bin = install_cli_bin(config.base_dir)
     defaults = defaults(config, db)
+    :ok = Tightbeam.FirstRunTour.ensure(db, defaults)
     # Bubble recognition stays outside the lane transaction; it can enqueue
     # turns and therefore must not run synchronously inside LaneManager.
-    on_terminal = fn session_key, seq ->
+    on_terminal = fn _session_key, seq ->
       Tightbeam.HarnessHealth.reconcile_delivered_turn(db, seq)
       Tightbeam.Productions.BubbleSweeper.recognize(seq)
-      Tightbeam.HarklightWakes.origin_turn_ended(session_key)
     end
 
     handler_table =
@@ -269,10 +280,13 @@ defmodule Tightbeam.Gateway do
     adapter_config = config |> Map.put(:cli_bin, cli_bin) |> Map.put(:db, db)
     adapter_context = fn key -> Placement.adapter_context(adapter_config, key) end
 
-    adapter_opts = fn key, context ->
-      adapter_config
-      |> Map.merge(Map.new(context))
-      |> Placement.adapter_opts(key)
+    adapter_opts = fn {harness, _, host} = key, context ->
+      config = Map.merge(adapter_config, Map.new(context))
+
+      with {:ok, opts} <- Placement.adapter_opts(config, key) do
+        run = config[:sh_out] || (&Tightbeam.Harness.Support.system_cmd_out/1)
+        Harness.check_launch(Harness.module!(harness), opts, host, run)
+      end
     end
 
     socket_deps = %{
@@ -286,10 +300,17 @@ defmodule Tightbeam.Gateway do
     router_deps =
       Map.merge(socket_deps, %{
         base_dir: config.base_dir,
+        artifact_blob_store: config.artifact_blob_store,
         cli_token: cli_token,
         diagnostic_scope: config[:diagnostic_scope] || %{},
         session_status: fn session_key -> session_status(session_key, db, config) end,
-        adapter_coordinator: Tightbeam.AdapterCoordinator
+        adapter_coordinator: Tightbeam.AdapterCoordinator,
+        setup_readiness: fn ->
+          readiness =
+            Tightbeam.Readiness.summary(config, Tightbeam.ModelCatalog, Archetypes.all())
+
+          %{ready: readiness.runnable?, lines: Tightbeam.Readiness.render(readiness, config)}
+        end
       })
 
     # EDGE half of the heal trigger. Off the coordinator's process: the sweep
@@ -330,10 +351,16 @@ defmodule Tightbeam.Gateway do
 
     (credential_children(config, db) ++
        [
-         {ModelCatalog, base_dir: config.base_dir, db: db},
+         {ModelCatalog,
+          base_dir: config.base_dir,
+          db: db,
+          account_writer_config: if(Map.get(config, :provider_accounts_enabled), do: config)},
          {Tightbeam.Retention, db: db},
+         if(Tightbeam.DiagnosticExpiry.enabled?(), do: {Tightbeam.DiagnosticExpiry, db: db}),
          {WorkspaceCleanup, config: Map.put(config, :db, db)},
+         {Tightbeam.ArtifactBlobStore, blob_options},
          {Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry},
+         if(Tightbeam.PeopleMessages.enabled?(), do: Tightbeam.PeopleReadiness),
          {Task, fn -> DB.owed_work(fn -> HarnessHealth.resume_other_routes(db) end) end},
          {Tightbeam.Firehose.Hub, name: Tightbeam.Firehose.Hub, db: db},
          # Ahead of Supervision and Bandit deliberately: both can reach a check-tier
@@ -359,20 +386,22 @@ defmodule Tightbeam.Gateway do
             "effort_probe" => &EffortCheckin.ignore_retired_wake(db, &1),
             "effort_deadline" => &EffortCheckin.ignore_retired_wake(db, &1)
           },
-          tick_ms: config.wake_tick_ms,
           identity_staleness_check: fn -> emit_identity_staleness_alarm(db) end,
           identity_staleness_interval_ms: @identity_staleness_interval_ms,
           name: Tightbeam.WakeScheduler},
+         {Tightbeam.HarklightReceipts, db: db},
+         {Tightbeam.HarklightBounces, db: db, runner: Map.get(config, :harklight_bounce_runner)},
          {Tightbeam.HarklightWakes,
           db: db,
-          send_runner: Map.get(config, :harklight_send_runner),
           child_opts: [base_dir: config.base_dir, cli_path: Path.join(cli_bin, "tightbeam")]},
-         {Tightbeam.HarklightOriginListener,
-          db: db,
-          runner: Map.get(config, :harklight_send_runner),
-          child_opts: [base_dir: config.base_dir, cli_path: Path.join(cli_bin, "tightbeam")]},
+         {Tightbeam.HarklightSendRecovery,
+          db: db, runner: Map.get(config, :harklight_send_runner)},
+         if(FeatureFlags.read(:coordinator_hold_decisions_enabled),
+           do: {Tightbeam.CoordinatorHoldDecisions, db: db}
+         ),
          {Tightbeam.Spinup.Flight, name: Tightbeam.Spinup.Flight},
          {DynamicSupervisor, strategy: :one_for_one, name: Tightbeam.AdapterSupervisor},
+         {Tightbeam.RunningModel, db: db, name: Tightbeam.RunningModel},
          {Tightbeam.AdapterCoordinator,
           adapter_sup: Tightbeam.AdapterSupervisor,
           adapter_context: adapter_context,
@@ -380,6 +409,8 @@ defmodule Tightbeam.Gateway do
           db: db,
           name: Tightbeam.AdapterCoordinator},
          {Tightbeam.Productions.BubbleSweeper, db: db},
+         {Tightbeam.PathNotes,
+          db: db, stat_config: Map.take(config, [:file_stat, :ssh_executable])},
          {Tightbeam.LaneManager,
           db: db,
           lane_sup: Tightbeam.LaneSupervisor,
@@ -389,6 +420,7 @@ defmodule Tightbeam.Gateway do
           on_terminal: on_terminal,
           before_turn: &apply_pending_runtime_changes(config, db, &1),
           name: Tightbeam.LaneManager},
+         {Tightbeam.HolderProd.Scheduler, db: db},
          {Tightbeam.HarnessHealth.RecoveryScheduler,
           db: db,
           base_dir: config.base_dir,
@@ -397,8 +429,11 @@ defmodule Tightbeam.Gateway do
          {Tightbeam.SentinelSupervisor,
           db: db, base_dir: config.base_dir, cli_bin: Path.join(cli_bin, "tightbeam")},
          Tightbeam.ListenerLifecycle.listener_spec(
-           plug: {Tightbeam.Wire.Router, router_deps},
-           port: config.port
+           [plug: {Tightbeam.Wire.Router, router_deps}, port: config.port] ++
+             if(Application.get_env(:tightbeam, :loopback_only, false),
+               do: [ip: {127, 0, 0, 1}],
+               else: []
+             )
          )
        ])
     |> Enum.reject(&is_nil/1)
@@ -440,6 +475,9 @@ defmodule Tightbeam.Gateway do
     opts =
       [
         name: Tightbeam.Credentials.server(machine),
+        provider_accounts_db: if(Tightbeam.ProviderAccounts.enabled?(), do: db),
+        provider_accounts_registration:
+          if(machine != Placement.local_host_name(), do: {host.base_dir, host.ssh}),
         base_dir: host.base_dir,
         credentials_directory: Map.get(config, :credentials_directory),
         staging_base_dir: config.base_dir,
@@ -447,6 +485,9 @@ defmodule Tightbeam.Gateway do
         ssh: host.ssh,
         gate: fn _provider -> :ok end,
         stop: fn provider -> stop_provider_runtime(provider, machine) end,
+        commit_shared_claude_home: fn key, commit ->
+          AdapterCoordinator.commit_credential_home(AdapterCoordinator, key, commit)
+        end,
         park_edge: Tightbeam.CommandEdge.request_to(Tightbeam.AdapterCoordinator),
         start: fn provider, kind -> start_provider_runtime(provider, kind, machine) end,
         resume: fn _provider -> :ok end,
@@ -489,32 +530,58 @@ defmodule Tightbeam.Gateway do
     fn provider ->
       scope = "#{machine}:#{provider}"
 
-      case DB.transaction_then(
-             db,
-             fn txn ->
-               ConditionFacts.file_in_txn(txn, %{
-                 kind: "credential-present",
-                 scope: scope,
-                 origin: "process:tightbeam"
-               })
-             end,
-             fn txn, fact ->
-               Tightbeam.Wakes.row_commit_in_txn(txn, [])
-               {fact, ConditionFacts.recognize_in_txn(txn, fact.fact_id)}
-             end,
-             fallback: fn fact -> {fact, []} end,
-             retry_deliveries: true
-           ) do
-        {:ok, {%{fact_id: fact_id}, deliveries}} ->
-          Enum.each(deliveries, &complete_delivery(db, &1))
-          Tightbeam.Productions.CatalogRederive.recognize(db, catalog, fact_id)
+      contained(scope, fn ->
+        case DB.transaction_then(
+               db,
+               fn txn ->
+                 ConditionFacts.file_in_txn(txn, %{
+                   kind: "credential-present",
+                   scope: scope,
+                   origin: "process:tightbeam"
+                 })
+               end,
+               fn txn, fact ->
+                 Tightbeam.Wakes.row_commit_in_txn(txn, [])
+                 {fact, ConditionFacts.recognize_in_txn(txn, fact.fact_id)}
+               end,
+               fallback: fn fact -> {fact, []} end,
+               retry_deliveries: true
+             ) do
+          {:ok, {%{fact_id: fact_id}, deliveries}} ->
+            # A matching wait yields {:condition_batch_ready, _}; only
+            # complete_deliveries/2 leaves those to the scheduler, which the
+            # nudge then wakes.
+            contained(scope, fn ->
+              ConditionFacts.complete_deliveries(db, deliveries)
+              Tightbeam.Wakes.nudge_matching(Tightbeam.WakeScheduler, fact_id)
+            end)
 
-        other ->
-          Logger.error("credential-present fact for #{scope} not filed: #{inspect(other)}")
-      end
+            Tightbeam.Productions.CatalogRederive.recognize(db, catalog, fact_id)
+
+          other ->
+            Logger.error("credential-present fact for #{scope} not filed: #{inspect(other)}")
+        end
+      end)
 
       :ok
     end
+  end
+
+  # The fact is best-effort and must never raise into the sign-in commit.
+  defp contained(scope, fun) do
+    fun.()
+  rescue
+    error ->
+      Logger.error(
+        "credential-present fact for #{scope} crashed and was contained: " <>
+          Exception.format(:error, error, __STACKTRACE__)
+      )
+  catch
+    kind, reason ->
+      Logger.error(
+        "credential-present fact for #{scope} failed and was contained: " <>
+          inspect({kind, reason})
+      )
   end
 
   defp start_credential_child(config, db, machine, previous_host, host) do
@@ -673,15 +740,9 @@ defmodule Tightbeam.Gateway do
   defp provision_detail(_name, reason), do: inspect(reason)
 
   defp harness_binary_readiness(config) do
-    cli_bin = Path.join(config.base_dir, "bin")
-
     results =
       Enum.map(Harness.all(), fn module ->
-        {module.id(),
-         Placement.harness_binary_probe(module.id(), cli_bin,
-           base_dir: config.base_dir,
-           db: Map.get(config, :db)
-         )}
+        {module.id(), Placement.harness_binary_probe(module.id(), config, boot?: true)}
       end)
 
     cond do
@@ -698,7 +759,7 @@ defmodule Tightbeam.Gateway do
         # different facts; probing both and reporting one is the house defect.
         for {harness, {:error, reason}} <- results do
           Logger.warning(
-            "harness #{harness} is installed but CANNOT RUN: " <>
+            "harness #{harness} CANNOT RUN: " <>
               describe_probe_failure(reason) <>
               " — no session will be placed on it until this is fixed."
           )
@@ -721,27 +782,24 @@ defmodule Tightbeam.Gateway do
           Enum.map_join(results, "; ", fn {harness, result} ->
             reason =
               case result do
-                {:error, :not_found} ->
-                  "not found"
-
-                {:error, {:exec_failed, exec_detail}} ->
-                  "selected executable failed: #{exec_detail}"
-
-                {:error, %{code: code, message: message}} ->
-                  "#{code}: #{message}"
+                {:error, :not_found} -> "not found"
+                {:error, {:exec_failed, exec_detail}} -> "exec failed: #{exec_detail}"
+                {:error, %{code: code, message: message}} -> "#{code}: #{message}"
               end
 
             "#{harness}: #{reason}"
           end)
 
-        raise "no usable harness CLI is installed (#{detail}). Install a registered harness CLI and ensure it is on PATH."
+        raise "no usable harness CLI is installed (#{detail}). Resolve the reported executable problems, then run `tightbeam doctor`."
     end
   end
 
   defp describe_probe_failure(:not_found), do: "its CLI is not on PATH"
 
   defp describe_probe_failure({:exec_failed, detail}),
-    do: "its selected executable failed (#{String.trim(detail)})"
+    do: "its CLI is on PATH but failed to execute (#{String.trim(detail)})"
+
+  defp describe_probe_failure(%{message: message}), do: message
 
   defp describe_probe_failure(other), do: inspect(other)
 
@@ -807,6 +865,11 @@ defmodule Tightbeam.Gateway do
 
     item_change = fn work_item_id, kind -> emit_item_change(db, work_item_id, kind) end
 
+    people_dispatch = fn call ->
+      relay = FeatureFlags.read(:people_message_relay_session)
+      Tightbeam.PeopleMessages.dispatch(db, call, relay)
+    end
+
     %{
       {"assess_attachments", []} => fn call ->
         case {call[:principal], Org.get(db, call.session_key)} do
@@ -857,6 +920,8 @@ defmodule Tightbeam.Gateway do
                   attachments: attachments,
                   submitter: submitter,
                   human_post: true,
+                  direct_device_post:
+                    call[:post_principal] == :paired_device and call[:direct_device_post] == true,
                   creator_session_key: call.session_key,
                   queue_when_busy: true,
                   conn_registry: config[:conn_registry] || Tightbeam.ConnRegistry,
@@ -1037,16 +1102,81 @@ defmodule Tightbeam.Gateway do
       {"memento-set", []} => fn call -> Tightbeam.Mementos.__handle__(db, "memento-set", call) end,
       {"mementos", []} => fn call -> Tightbeam.Mementos.__handle__(db, "mementos", call) end,
       {"artifact-record", ["artifact.recorded"]} => fn call ->
-        Artifacts.record(db, Map.put(call, :artifact_base_dir, config[:base_dir]))
+        Tightbeam.ArtifactCapture.record(
+          db,
+          Map.put(call, :artifact_base_dir, config[:base_dir]),
+          config
+        )
       end,
       {"artifact-content-fetch", []} => fn call ->
-        Tightbeam.ArtifactContent.fetch_call(db, call)
+        Tightbeam.ArtifactContent.fetch_call(db, call, config)
+      end,
+      {"artifact-content-capacity", []} => fn _call ->
+        Tightbeam.ArtifactContent.capacity(config)
+      end,
+      {"artifact-content-promote", ["artifact.custody_pinned"]} => fn call ->
+        Tightbeam.ArtifactContent.promote_call(db, call, config)
+      end,
+      {"workspace-cleanup", []} => fn call ->
+        owner = principal_caller(db, call)[:owner_user_id]
+        admin? = admin_caller?(db, call)
+        p = call.params
+
+        case p[:action] do
+          "status" ->
+            rows = WorkspaceCleanup.statuses(db, if(admin?, do: nil, else: owner || ""), config)
+
+            rows =
+              if is_binary(p[:session_key]),
+                do: Enum.filter(rows, &(&1.session_key == p.session_key)),
+                else: rows
+
+            %{cleanups: rows}
+
+          "retry" ->
+            session = Org.get(db, p[:session_key])
+
+            cond do
+              not is_binary(p[:session_key]) or p[:session_key] == "" ->
+                %{code: "invalid", message: "retry requires a retired session key"}
+
+              is_nil(session) or session.state != "retired" ->
+                %{code: "cleanup_not_found", message: "no retired session cleanup for that key"}
+
+              not admin? and (is_nil(owner) or owner != session.owner_user_id) ->
+                %{
+                  code: "forbidden",
+                  message: "only the session owner or an admin may retry cleanup"
+                }
+
+              true ->
+                WorkspaceCleanup.retry(db, p[:session_key], call.origin)
+            end
+
+          _ ->
+            %{code: "invalid", message: "workspace-cleanup action must be status or retry"}
+        end
       end,
       {"artifact-get", []} => fn call ->
         Artifacts.get(db, call.params[:artifact_id]) || %{code: "not_found"}
       end,
+      {"people-send", []} => people_dispatch,
+      {"people-update", []} => people_dispatch,
+      {"people-reply", []} => people_dispatch,
+      {"people-withdraw", []} => people_dispatch,
+      {"people-status", []} => people_dispatch,
+      {"people-collect", []} => people_dispatch,
+      {"people-report", []} => people_dispatch,
+      {"people-event", []} => people_dispatch,
+      {"people-lookup", []} => people_dispatch,
+      {"people-wait", []} => people_dispatch,
       {"harklight-send", []} => fn call ->
         HarklightSend.send_request(db, call, runner: Map.get(config, :harklight_send_runner))
+      end,
+      {"harklight-progress", []} => fn call ->
+        HarklightSend.change_request(db, call, "progress",
+          runner: Map.get(config, :harklight_send_runner)
+        )
       end,
       {"harklight-revise", []} => fn call ->
         HarklightSend.change_request(db, call, "revise",
@@ -1060,9 +1190,6 @@ defmodule Tightbeam.Gateway do
       end,
       {"harklight-settle", []} => fn call ->
         HarklightSend.settle(db, call, runner: Map.get(config, :harklight_send_runner))
-      end,
-      {"harklight-cover", []} => fn call ->
-        Tightbeam.HarklightOriginListener.cover(call)
       end,
       {"harklight-listener-restore", []} => fn call ->
         HarklightWakes.restore_listener(db, call, call.params[:handle])
@@ -1078,7 +1205,30 @@ defmodule Tightbeam.Gateway do
       {"harklight-retry", []} => fn call ->
         Tightbeam.HarklightWakes.retry_command(db, call)
       end,
+      {"harklight-read", []} => fn call ->
+        Tightbeam.HarklightAgentActions.read(db, call)
+      end,
+      {"harklight-ack", []} => fn call ->
+        Tightbeam.HarklightAgentActions.acknowledge(db, call,
+          runner: Map.get(config, :harklight_send_runner)
+        )
+      end,
+      {"harklight-reply", []} => fn call ->
+        Tightbeam.HarklightAgentActions.reply(db, call,
+          runner: Map.get(config, :harklight_send_runner)
+        )
+      end,
+      {"harklight-result", []} => fn call ->
+        Tightbeam.HarklightAgentActions.result(db, call,
+          runner: Map.get(config, :harklight_send_runner)
+        )
+      end,
       {"artifacts", []} => fn call -> %{artifacts: Artifacts.list(db, call.params)} end,
+      {"rule-set", []} => fn call -> Tightbeam.SavedRules.command(db, "rule-set", call) end,
+      {"rule-withdraw", []} => fn call ->
+        Tightbeam.SavedRules.command(db, "rule-withdraw", call)
+      end,
+      {"rule-show", []} => fn call -> Tightbeam.SavedRules.command(db, "rule-show", call) end,
       {"rule", ["decision_request.ruled"]} => fn call ->
         Escalation.rule(db, call,
           authorized: admin_caller?(db, call),
@@ -1121,6 +1271,7 @@ defmodule Tightbeam.Gateway do
                    admin: admin_caller?(db, call)
                  ) do
               %{code: _} = error -> error
+              %{decision_requests: _} = partial -> partial
               requests -> %{decision_requests: requests}
             end
 
@@ -1259,7 +1410,8 @@ defmodule Tightbeam.Gateway do
               if(admin_caller?(db, call),
                 do: nil,
                 else: principal_caller(db, call)[:owner_user_id] || ""
-              )
+              ),
+              config
             ),
           setup: Sentinels.setup_all(config.base_dir, db, host)
         }
@@ -1526,6 +1678,15 @@ defmodule Tightbeam.Gateway do
       end,
       {"config", ["config.updated"]} =>
         admin_call_handler(db, fn call -> config_result(db, call) end),
+      {"holder-prod-report", []} =>
+        admin_handler(db, fn params ->
+          Tightbeam.HolderProd.Report.read(
+            db,
+            params[:since],
+            params[:until],
+            System.system_time(:millisecond)
+          )
+        end),
       {"harness-process-settle", []} =>
         admin_call_handler(db, fn call ->
           case Tightbeam.HarnessProcess.settle(
@@ -1635,6 +1796,12 @@ defmodule Tightbeam.Gateway do
       {"topline-placement-list", []} => fn call ->
         Tightbeam.Toplines.__handle__(db, "topline-placement-list", call)
       end,
+      {"work-item-wait", ["work_item.updated", "wake.scheduled"]} => fn call ->
+        WorkItems.__handle__(db, "work-item-wait", call)
+      end,
+      {"work-item-wait-withdraw", ["work_item.updated"]} => fn call ->
+        WorkItems.__handle__(db, "work-item-wait-withdraw", call)
+      end,
       {"work-item-list", []} => fn call -> WorkItems.__handle__(db, "work-item-list", call) end,
       {"work-item-update", ["work_item.updated"]} => fn call ->
         WorkItems.__handle__(
@@ -1685,6 +1852,10 @@ defmodule Tightbeam.Gateway do
           "attest",
           call
           |> Map.put(:on_assignment_change, assignment_change)
+          |> Map.put(
+            :artifact_evidence_config,
+            Map.take(config, [:artifact_blob_root, :artifact_archive_inline_limit_bytes])
+          )
           |> Map.put(:wake_scheduler, Map.get(config, :wake_scheduler, Tightbeam.WakeScheduler))
         )
       end,
@@ -1775,6 +1946,7 @@ defmodule Tightbeam.Gateway do
           cancel_result(db, call)
         end
       end,
+      {"resume-claim", []} => fn call -> resume_claim_result(db, call) end,
       {"settle-turn", ["turn.ended", "session.updated"]} => fn call ->
         settle_turn_result(db, call)
       end,
@@ -1788,8 +1960,11 @@ defmodule Tightbeam.Gateway do
           tune_result(config, db, call)
         end,
       {"session-reparent", []} => fn call -> Tightbeam.SessionReparent.handle(db, call) end,
-      {"session-custody-transfer", ["wake.scheduled"]} => fn call ->
-        Tightbeam.SessionCustodyTransfer.handle(db, call)
+      {"session-custody-transfer", ["wake.scheduled", "work_item.updated"]} => fn call ->
+        Tightbeam.SessionCustodyTransfer.handle(
+          db,
+          Map.put(call, :firehose_work_item_summary, true)
+        )
       end,
       {"assignment-opener-accept", ["wake.scheduled"]} => fn call ->
         Tightbeam.AssignmentOpenerAcceptance.handle(db, call)
@@ -2028,7 +2203,8 @@ defmodule Tightbeam.Gateway do
       with {:ok, session} <- repair_holder(db, assignment),
            :ok <- refuse_held(db, assignment),
            {:ok, incident} <- repair_incident(db, assignment, session, call.params[:action]) do
-        {execute_assignment_repair(config, db, call, assignment, session, incident), incident}
+        {execute_assignment_repair(config, db, call, assignment, session, incident)
+         |> with_repair_fyi(incident), incident}
       else
         {:error, code, message} -> {%{ok: false, code: code, message: message}, nil}
       end
@@ -2129,7 +2305,25 @@ defmodule Tightbeam.Gateway do
     end
   end
 
-  defp repair_incident(db, assignment, session, action) do
+  defp repair_incident(db, assignment, session, "resume") do
+    case Ledger.claim_hold(db, session.session_key) do
+      nil ->
+        repair_harness_incident(db, assignment, session, "resume")
+
+      %{assignmentId: assignment_id, seq: seq, readable: true}
+      when assignment_id == assignment.id ->
+        {:ok, %{id: nil, failure_class: "claim-refused", action: "resume", seq: seq}}
+
+      _ ->
+        {:error, "claim_resume_mismatch",
+         "held head belongs to another assignment or its diagnostic is unreadable"}
+    end
+  end
+
+  defp repair_incident(db, assignment, session, action),
+    do: repair_harness_incident(db, assignment, session, action)
+
+  defp repair_harness_incident(db, assignment, session, action) do
     {:ok, rows} =
       DB.query(
         db,
@@ -2147,11 +2341,22 @@ defmodule Tightbeam.Gateway do
       [[id, failure_class] | _] ->
         guidance = HarnessHealth.get(db, id).repair
 
+        # A repair other than the incident's recommended one runs as
+        # requested; the difference is stated as an FYI with its result.
         if action == guidance.action do
           {:ok, %{id: id, failure_class: failure_class, action: action}}
         else
-          {:error, "wrong_repair",
-           "#{failure_class} requires repair action #{guidance.action}, not #{inspect(action)}"}
+          {:ok,
+           %{
+             id: id,
+             failure_class: failure_class,
+             action: action,
+             fyi: [
+               Tightbeam.RecordFyis.line(
+                 "incident #{id} recommends #{guidance.action}; this repair requests #{action}"
+               )
+             ]
+           }}
         end
 
       [] when action == "relaunch" ->
@@ -2160,6 +2365,23 @@ defmodule Tightbeam.Gateway do
       [] ->
         {:error, "no_open_incident",
          "no open harness incident covers this assignment; use relaunch only for a holder with no turn"}
+    end
+  end
+
+  defp execute_assignment_repair(_config, _db, _call, assignment, session, %{
+         action: "resume",
+         failure_class: "claim-refused",
+         seq: seq
+       }) do
+    case Tightbeam.SessionLane.retry_claim(session.session_key, assignment.id, seq) do
+      {:ok, ^seq} ->
+        %{ok: true, action: "resume", assignmentId: assignment.id, turnSeq: seq}
+
+      :no_lane ->
+        %{ok: false, code: "no_lane", message: "no session lane is available"}
+
+      {:error, failure} ->
+        %{ok: false, code: "claim_refused", message: failure.reason}
     end
   end
 
@@ -2357,6 +2579,10 @@ defmodule Tightbeam.Gateway do
         end
     end
   end
+
+  defp with_repair_fyi(%{code: _} = result, _incident), do: result
+  defp with_repair_fyi(result, %{fyi: fyi}), do: Map.put(result, :fyi, fyi)
+  defp with_repair_fyi(result, _incident), do: result
 
   # The public message stays the inspected classification; the reason's own
   # structure and any carried node ride in the diagnostic.
@@ -2956,6 +3182,8 @@ defmodule Tightbeam.Gateway do
         turn_attrs
       end
 
+    turn_attrs = Map.put(turn_attrs, :direct_device_post, opts[:direct_device_post] == true)
+
     enqueued = Ledger.enqueue_in_txn(txn, turn_attrs)
 
     case enqueued do
@@ -3016,8 +3244,14 @@ defmodule Tightbeam.Gateway do
   defp unresponsive_reason_in_txn(txn, target) do
     case DB.Txn.q(txn, "SELECT harness,host FROM sessions WHERE sessionKey=?1", [target]) do
       [[harness, host]] ->
-        parked? =
-          HarnessProcess.parked_in_txn?(txn, {Harness.parse!(harness).id(), "shared", host})
+        # A retained Antigravity session may still have a park fence while the
+        # adapter is disabled. Sender feedback reads that durable state.
+        module =
+          if harness == "antigravity",
+            do: Tightbeam.Harness.Antigravity,
+            else: Harness.parse!(harness)
+
+        parked? = HarnessProcess.parked_in_txn?(txn, {module.id(), "shared", host})
 
         # Incident membership is a snapshot of affected sessions, not a hold.
         # A rate-limit incident establishes the adapter park fence that stops turns.
@@ -3311,12 +3545,13 @@ defmodule Tightbeam.Gateway do
   """
   @spec org_options() :: map()
   def org_options do
-    base_dir =
-      Application.get_env(:tightbeam, :base_dir, Path.join(System.user_home!(), ".tightbeam"))
+    base_dir = Tightbeam.BaseDir.configured()
+
+    {models, partial} = picker_catalog(base_dir, Tightbeam.DB)
 
     %{
       harnesses: Enum.map(Harness.all(), & &1.wire_name()),
-      models: picker_models(base_dir, Tightbeam.DB),
+      models: models,
       hosts: base_dir |> Placement.hosts() |> Map.keys() |> Enum.sort(),
       archetypes:
         Enum.map(Archetypes.names(), fn name ->
@@ -3324,14 +3559,32 @@ defmodule Tightbeam.Gateway do
           %{name: a.name, where: a.where, defaults: wire_defaults(a.defaults)}
         end)
     }
+    |> maybe_put(:modelCatalogPartial, partial)
+  end
+
+  defp picker_catalog(base_dir, db) do
+    snapshot = ModelCatalog.snapshot()
+    catalog = Map.new(snapshot, fn {key, {entries, _health}} -> {key, entries} end)
+    models = picker_models(base_dir, db, catalog)
+
+    partial =
+      Enum.reduce(snapshot, %{}, fn
+        {{host, harness}, {_entries, {:incomplete, _freshness, _omitted}}}, acc ->
+          if is_list(get_in(models, [host, harness])),
+            do: Map.update(acc, host, %{harness => true}, &Map.put(&1, harness, true)),
+            else: acc
+
+        _, acc ->
+          acc
+      end)
+
+    {models, if(partial != %{}, do: partial)}
   end
 
   # %{host => %{harness => [model]}} — the shape both pickers (org-options) and
   # inspect publish. Hosts come from the registry, so a host whose catalog is
   # still degraded appears with an empty list rather than vanishing.
-  defp picker_models(base_dir, db) do
-    catalog = ModelCatalog.get()
-
+  defp picker_models(base_dir, db, catalog) do
     base_dir
     |> Placement.hosts(db)
     |> Map.keys()
@@ -3376,7 +3629,10 @@ defmodule Tightbeam.Gateway do
 
       session ->
         canonical_session = StateResources.session(session)
-        _ = ensure_status_residency(config, db, session)
+        enabled = not is_nil(Harness.enabled_module(session.harness))
+
+        {catalog, catalog_health, runtime_projection, fast_projection, credential_kind} =
+          session_status_runtime(config, db, session, enabled)
 
         {:ok, [[depth]]} =
           DB.query(
@@ -3409,9 +3665,7 @@ defmodule Tightbeam.Gateway do
             preferences -> Enum.map(preferences, &wire_preference/1)
           end
 
-        {catalog, _health} = ModelCatalog.get(session.host, session.harness, ModelCatalog)
         unsupported = fn reason -> %{supported: false, reason: reason} end
-        runtime_projection = live_runtime_projection(db, session)
         runtime_model = runtime_projection.model
 
         current_efforts =
@@ -3437,9 +3691,6 @@ defmodule Tightbeam.Gateway do
                 options: Enum.map(efforts, &%{title: &1, value: &1, enabled: true})
               }
           end
-
-        credential_kind = credential_kind(session)
-        fast_projection = live_fast_projection(db, session)
 
         fast_capability =
           case fast_projection.fast_status do
@@ -3486,17 +3737,22 @@ defmodule Tightbeam.Gateway do
           approval: nil,
           capabilities: %{
             cancelCurrentRun: %{supported: true},
-            setModel: %{
-              supported: true,
-              options:
-                Enum.map(
-                  catalog,
-                  &Map.merge(
-                    %{title: &1.name, value: wire_identity(&1), enabled: true},
-                    wire_model(&1)
-                  )
-                )
-            },
+            setModel:
+              if enabled do
+                %{
+                  supported: true,
+                  options:
+                    Enum.map(
+                      catalog,
+                      &Map.merge(
+                        %{title: &1.name, value: wire_identity(&1), enabled: true},
+                        wire_model(&1)
+                      )
+                    )
+                }
+              else
+                unsupported.("resident harness is not enabled")
+              end,
             setThinking: unsupported.("thinking control lands in a later milestone"),
             setReasoning: reasoning_capability,
             setFastMode: fast_capability,
@@ -3504,25 +3760,30 @@ defmodule Tightbeam.Gateway do
             setHarness: canonical_session["capabilities"]["setHarness"],
             setVerbosity: unsupported.("not supported"),
             canCancelCurrentRun: true,
-            canChangeModel: true,
+            canChangeModel: enabled,
             canChangeReasoning: current_efforts != [],
             canChangeFastMode: fast_projection.fast_status == "known",
             canChangeVerbosity: false,
             readOnlyStatus: false
           },
-          modelCatalog: %{
-            available: true,
-            # Client Model decoder REQUIRES id + provider + ref (id is the
-            # stable identity; ref doubles as it here). One row per vendor
-            # model — including each context variant, which is part of the
-            # identity — with the effort tier owned by the reasoning picker.
-            # `model`/`context`/`efforts` are the row's named fields.
-            models:
-              Enum.map(
-                catalog,
-                &Map.merge(%{name: &1.name, provider: session.provider}, wire_model(&1))
-              )
-          },
+          modelCatalog:
+            %{
+              available: enabled,
+              # Client Model decoder REQUIRES id + provider + ref (id is the
+              # stable identity; ref doubles as it here). One row per vendor
+              # model — including each context variant, which is part of the
+              # identity — with the effort tier owned by the reasoning picker.
+              # `model`/`context`/`efforts` are the row's named fields.
+              models:
+                Enum.map(
+                  catalog,
+                  &Map.merge(
+                    %{name: &1.name, provider: Atom.to_string(&1.provider)},
+                    wire_model(&1)
+                  )
+                )
+            }
+            |> maybe_put(:partial, if(match?({:incomplete, _, _}, catalog_health), do: true)),
           runtimeStatus: runtime_projection.status,
           runtimeChanges: Tightbeam.RuntimeChanges.status(db, session_key),
           lastTurnError: last_turn_error,
@@ -3549,6 +3810,29 @@ defmodule Tightbeam.Gateway do
           _kind ->
             payload
         end
+    end
+  end
+
+  defp session_status_runtime(config, db, session, true) do
+    _ = ensure_status_residency(config, db, session)
+    {catalog, health} = ModelCatalog.get(session.host, session.harness, ModelCatalog)
+
+    {catalog, health, live_runtime_projection(db, session), live_fast_projection(db, session),
+     credential_kind(session)}
+  end
+
+  defp session_status_runtime(_config, _db, session, false) do
+    {[], :unavailable, %{status: "unknown", model: nil, label: nil},
+     %{fast: nil, fast_status: "unknown"}, dormant_credential_kind(session)}
+  end
+
+  defp dormant_credential_kind(session) do
+    with module when not is_nil(module) <- Harness.known_module(session.harness),
+         provider when not is_nil(provider) <-
+           Enum.find(Harness.credential_providers(module), fn provider ->
+             session.provider == Atom.to_string(provider)
+           end) do
+      credential_kind(session.host, provider)
     end
   end
 
@@ -3759,7 +4043,15 @@ defmodule Tightbeam.Gateway do
       |> Map.merge(published_identity(session.model))
       |> Map.put(:capabilities, StateResources.session(session)["capabilities"])
 
-    Map.put(item, :po_association, SessionPoAssociations.get(db, session.session_key))
+    item = Map.put(item, :po_association, SessionPoAssociations.get(db, session.session_key))
+
+    case Map.get(
+           Tightbeam.RecordFyis.list_many(db, "session", [session.session_key]),
+           session.session_key
+         ) do
+      nil -> item
+      fyi -> Map.put(item, :fyi, fyi)
+    end
   end
 
   # A catalog entry for a reader who has to pick one — an operator reading a
@@ -3776,9 +4068,15 @@ defmodule Tightbeam.Gateway do
   # credential on that host for that provider, which is a different sentence from
   # "there is one and it stopped working" — and a client watching the field
   # simply vanish could not tell either from a decoder change.
-  defp credential_kind(session) do
-    provider = session_credential_provider(session)
-    server = Tightbeam.Credentials.server(session.host)
+  defp credential_kind(session),
+    do: credential_kind(session.host, session_credential_provider(session))
+
+  # This is the native profile's account kind. Authentication state is separate.
+  defp credential_kind(_host, :antigravity),
+    do: wire_credential_kind(Tightbeam.Harness.Antigravity.native_account_kind())
+
+  defp credential_kind(host, provider) do
+    server = Tightbeam.Credentials.server(host)
 
     case GenServer.whereis(server) do
       nil ->
@@ -3837,8 +4135,9 @@ defmodule Tightbeam.Gateway do
       # Invariant: only omitted archetypes consult the org default; an explicit
       # spawn archetype is never replaced by organization policy.
       archetype: Org.get_setting(db, "default-archetype") || "default",
+      base_dir: config.base_dir,
       harness: harness,
-      provider: fn -> default_seed_provider(module, model) end,
+      provider: fn -> default_seed_provider(config, module, model) end,
       model: model
     }
   end
@@ -4001,133 +4300,172 @@ defmodule Tightbeam.Gateway do
   end
 
   defp prepare_switch_context(db, turn, session, prepared, config) do
-    if Map.get(config, :harness_switch_context_enabled, false) do
-      coordinator = Map.get(config, :adapter_coordinator, AdapterCoordinator)
-      host = session.host
+    coordinator = Map.get(config, :adapter_coordinator, AdapterCoordinator)
+
+    compactor_call = fn compactor, input, instructions ->
       cwd = Placement.holder_workdir(config, session)
 
-      compactor_call = fn compactor, input, instructions ->
-        harness_switch_compactor_call(coordinator, host, cwd, compactor, input, instructions)
-      end
+      harness_switch_compactor_call(
+        coordinator,
+        session.host,
+        cwd,
+        compactor,
+        input,
+        instructions
+      )
+    end
 
-      config =
-        config
-        |> Map.put_new(
-          :harness_switch_context,
-          Application.get_env(:tightbeam, :harness_switch_context, %{})
-        )
-        |> Map.put(:harness_switch_compactor_call, compactor_call)
+    config =
+      config
+      |> Map.put_new(
+        :harness_switch_context,
+        Application.get_env(:tightbeam, :harness_switch_context, %{})
+      )
+      |> Map.put(:harness_switch_compactor_call, compactor_call)
 
-      case HarnessSwitchContext.prepare_turn(db, turn, session, prepared, config) do
-        {:ok, prepared_turn} ->
-          {:ok, Map.put(prepared, :content, prepared_turn.prompt)}
-
-        {:error, reason} ->
-          {:error, {:context, reason}}
-      end
-    else
-      {:ok, prepared}
+    case HarnessSwitchContext.prepare_turn(db, turn, session, prepared, config) do
+      {:ok, prepared_turn} -> {:ok, Map.put(prepared, :content, prepared_turn.prompt)}
+      {:error, reason} -> {:error, {:context, reason}}
     end
   end
 
   @doc false
   def harness_switch_compactor_call(coordinator, host, cwd, compactor, input, instructions) do
-    with :codex_acp <- Map.get(compactor, :route),
-         harness_module when is_atom(harness_module) <- Map.get(compactor, :harness),
-         harness <- Harness.module!(harness_module),
-         model when is_binary(model) <- Map.get(compactor, :model),
-         {:ok, adapter, _generation} <-
-           AdapterCoordinator.adapter_for_turn(coordinator, {harness.id(), "shared", host}) do
+    harness_switch_compactor_call(
+      coordinator,
+      host,
+      cwd,
+      compactor,
+      input,
+      instructions,
+      @harness_switch_compactor_attempt_ms
+    )
+  end
+
+  @doc false
+  def harness_switch_compactor_call(
+        coordinator,
+        host,
+        cwd,
+        compactor,
+        input,
+        instructions,
+        timeout
+      )
+      when is_integer(timeout) and timeout in 1..@harness_switch_compactor_attempt_ms do
+    deadline = System.monotonic_time(:millisecond) + timeout
+
+    with true <- HarnessSwitchContext.supported_compactor_route?(compactor),
+         harness <- compactor.harness,
+         model when is_binary(model) <- compactor.model,
+         key <- {harness.id(), "shared", host},
+         {:ok, adapter, _generation} <- compactor_checkout(coordinator, key, deadline) do
       selected_model =
         Model.new(model,
           effort: Map.get(compactor, :effort),
           context: Map.get(compactor, :context)
         )
 
-      case Adapter.new_session(adapter, selected_model, cwd, [], instructions) do
+      open_deadline =
+        min(System.monotonic_time(:millisecond) + @harness_switch_compactor_open_ms, deadline)
+
+      case Adapter.new_compactor_session(
+             adapter,
+             selected_model,
+             cwd,
+             instructions,
+             open_deadline
+           ) do
         {:ok, acp_session_id} ->
+          prompt_timeout =
+            min(@harness_switch_compactor_timeout_ms, compactor_remaining(deadline) - 17_000)
+
           prompt_result =
-            compactor_adapter_call(fn ->
-              Adapter.prompt(adapter, acp_session_id, input,
-                timeout: @harness_switch_compactor_timeout_ms
-              )
-            end)
+            if prompt_timeout > 0 do
+              Adapter.prompt(adapter, acp_session_id, input, timeout: prompt_timeout)
+            else
+              {:error, :timeout}
+            end
+
+          close_timeout =
+            min(
+              @harness_switch_compactor_close_timeout_ms,
+              max(1, compactor_remaining(deadline) - 5_000)
+            )
 
           close_result =
-            compactor_adapter_call(fn ->
-              Adapter.close_session(adapter, acp_session_id,
-                request_timeout: @harness_switch_compactor_close_timeout_ms
-              )
-            end)
+            Adapter.close_session(adapter, acp_session_id, request_timeout: close_timeout)
 
-          compactor_result(prompt_result, close_result, selected_model, input)
+          compactor_result(prompt_result, close_result, compactor, selected_model, input)
 
         {:error, reason} ->
           {:error, {:session_create_failed, reason}}
       end
     else
+      {:error, _} = error -> error
       _ -> {:error, :route_unavailable}
     end
-  rescue
-    _error -> {:error, :route_unavailable}
-  catch
-    :exit, _reason -> {:error, :route_unavailable}
   end
 
-  defp compactor_adapter_call(fun) do
-    fun.()
-  rescue
-    _error -> {:error, :route_unavailable}
-  catch
-    :exit, _reason -> {:error, :route_unavailable}
+  defp compactor_checkout(coordinator, key, deadline) do
+    timeout = min(@harness_switch_compactor_checkout_ms, compactor_remaining(deadline))
+    AdapterCoordinator.adapter_for_compaction(coordinator, key, timeout)
   end
+
+  defp compactor_remaining(deadline), do: max(0, deadline - System.monotonic_time(:millisecond))
 
   defp compactor_result(
          {:ok, %{stop_reason: "end_turn", text: text}},
          :ok,
+         compactor,
          selected_model,
          input
        )
        when is_binary(text) and byte_size(text) > 0 do
     {:ok, text,
      %{
-       route: "codex_acp",
+       route: Atom.to_string(compactor.route),
        model: Model.to_ref(selected_model),
        input_bytes: byte_size(input),
        output_bytes: byte_size(text)
      }}
   end
 
-  defp compactor_result(prompt_result, _close_result, _model, _input)
+  defp compactor_result(prompt_result, close_result, _compactor, _model, _input)
        when prompt_result in [
               {:error, :timeout},
               {:error, :prompt_timeout},
               {:error, {:acp_request_not_dispatched, :prompt_timeout}}
             ],
-       do: {:error, :timeout}
+       do: compactor_timeout(close_result)
 
   defp compactor_result(
          {:error, {:prompt_interrupted, {:cancel_unacknowledged, _session_id}}},
-         _close_result,
+         close_result,
+         _compactor,
          _model,
          _input
        ),
-       do: {:error, :timeout}
+       do: compactor_timeout(close_result)
 
-  defp compactor_result({:error, reason}, _close_result, _model, _input),
+  defp compactor_result({:error, reason}, _close_result, _compactor, _model, _input),
     do: {:error, {:prompt_failed, reason}}
 
   defp compactor_result(
          {:ok, %{stop_reason: "end_turn", text: text}},
          {:error, reason},
+         _compactor,
          _model,
          _input
        )
        when is_binary(text) and byte_size(text) > 0,
        do: {:error, {:session_close_failed, reason}}
 
-  defp compactor_result(_prompt_result, _close_result, _model, _input),
+  defp compactor_result(_prompt_result, _close_result, _compactor, _model, _input),
     do: {:error, :incomplete_or_unusable_response}
+
+  defp compactor_timeout(:ok), do: {:error, :timeout}
+  defp compactor_timeout({:error, reason}), do: {:error, {:timeout_cleanup_failed, reason}}
 
   defp turn_human_messages(db, turn, session_key) do
     rows =
@@ -4531,6 +4869,9 @@ defmodule Tightbeam.Gateway do
 
     runner = fn turn ->
       session = Org.get(db, turn.session_key)
+      # Path checks start before anything else so they have the most time to
+      # return; the prompt below never waits for them.
+      path_plan = Tightbeam.PathNotes.claimed(db, turn)
       echo = Projection.get(db, turn.message_id)
       correlation = (echo && echo.client_message_id) || turn.message_id
       publish_turn_state(db, turn.session_key, correlation, "running", nil)
@@ -4546,9 +4887,8 @@ defmodule Tightbeam.Gateway do
         })
       )
 
-      terminal_publish = fn terminal ->
-        state = if terminal == "delivered", do: "delivered", else: "failed"
-        publish_turn_state(db, turn.session_key, correlation, state, nil)
+      terminal_publish = fn terminal, error ->
+        publish_turn_state(db, turn.session_key, correlation, terminal, error)
         publish_session_indicator(db, turn.session_key, session.owner_user_id)
 
         broadcast(
@@ -4563,7 +4903,8 @@ defmodule Tightbeam.Gateway do
       end
 
       outcome =
-        with {:ok, adapter, generation} <-
+        with :ok <- stage(:checkout, admit_turn_route(db, session, turn)),
+             {:ok, adapter, generation} <-
                stage(:checkout, checkout_adapter(session, config)),
              {:ok,
               %{
@@ -4627,54 +4968,46 @@ defmodule Tightbeam.Gateway do
                    db,
                    prompt_adapter,
                    harness_session_id,
-                   prepared_prompt,
+                   Tightbeam.PathNotes.annotate(prepared_prompt, path_plan),
                    trace_dispatch: fn request_id ->
-                     case Tightbeam.TurnLifecycle.append(db, turn.seq, %{
-                            event_key: "prompt:dispatched",
-                            producer_event_id:
-                              "acp:#{turn.owner_lease}:request:#{request_id}:prompt-dispatched",
-                            kind: "prompt_dispatched",
-                            stage: "prompt",
-                            outcome: "dispatched",
-                            cause: "acp:port-write",
-                            principal: "process:tightbeam",
-                            owner_lease: turn.owner_lease,
-                            adapter_gen: prompt_generation,
-                            acp_request_id: request_id,
-                            detail: %{v: 1}
-                          }) do
-                       result when result in [:ok, :duplicate] ->
-                         case Task.start(fn ->
-                                Tightbeam.HarklightWakes.ack2_for_dispatched_turn(
-                                  db,
-                                  turn.seq,
-                                  turn.session_key,
-                                  active_session.display_name
-                                )
-                              end) do
-                           {:ok, _pid} ->
-                             :ok
+                     result =
+                       DB.owed_work(fn ->
+                         Tightbeam.TurnLifecycle.append(db, turn.seq, %{
+                           event_key: "prompt:dispatched",
+                           producer_event_id:
+                             "acp:#{turn.owner_lease}:request:#{request_id}:prompt-dispatched",
+                           kind: "prompt_dispatched",
+                           stage: "prompt",
+                           outcome: "dispatched",
+                           cause: "acp:port-write",
+                           principal: "process:tightbeam",
+                           owner_lease: turn.owner_lease,
+                           adapter_gen: prompt_generation,
+                           acp_request_id: request_id,
+                           detail: %{v: 1, harklight_receipt_agent: active_session.display_name}
+                         })
+                       end)
 
-                           {:error, reason} ->
-                             Logger.error(
-                               "Harklight ACK2 task could not start for dispatched turn #{turn.seq}: #{inspect(reason)}"
-                             )
-                         end
+                     if result in [:ok, :duplicate],
+                       do: Tightbeam.HarklightReceipts.dispatched(turn.seq)
 
-                         result
-
-                       result ->
-                         result
-                     end
+                     result
                    end,
                    progress:
                      progress_fun(db, turn.session_key, session.owner_user_id, correlation),
                    session_key: turn.session_key,
-                   turn_seq: turn.seq
+                   turn_seq: turn.seq,
+                   served_identity_digest: fn ->
+                     case Org.get(db, turn.session_key) do
+                       %{harness: "antigravity", identity_guidance_digest: digest} -> digest
+                       _ -> nil
+                     end
+                   end
                  ),
                  active_session
                ) do
           attention_tier = elected_attention(db, turn.seq)
+          refused? = match?(%{work_outcome: :did_not_perform}, result)
 
           # The lane's terminal CAS owns success publication. Recovery can
           # terminalize this turn while its adapter result is in flight; a
@@ -4689,7 +5022,8 @@ defmodule Tightbeam.Gateway do
             )
 
             health_publication =
-              HarnessHealth.resolve_normal_turn_in_txn(txn, active_session, turn)
+              unless refused?,
+                do: HarnessHealth.resolve_normal_turn_in_txn(txn, active_session, turn)
 
             fn ->
               Enum.each(replies, &publish_message(db, turn.session_key, &1))
@@ -4697,7 +5031,28 @@ defmodule Tightbeam.Gateway do
             end
           end
 
-          {:ok, %{terminal_publish: terminal_publish, record_in_txn: record_in_txn}}
+          if refused? do
+            reason = "The provider refused the prompt."
+
+            failure_publish = fn terminal ->
+              append_turn_failed_marker(db, turn.session_key, reason)
+              terminal_publish.(terminal, reason)
+            end
+
+            {:error,
+             %{
+               work_outcome: :did_not_perform,
+               reason: reason,
+               terminal_publish: failure_publish,
+               record_in_txn: record_in_txn
+             }}
+          else
+            {:ok,
+             %{
+               terminal_publish: fn terminal -> terminal_publish.(terminal, nil) end,
+               record_in_txn: record_in_txn
+             }}
+          end
         else
           {:error, failure} ->
             {failed_stage, reason, active_session} = turn_failure_context(failure, session)
@@ -4734,11 +5089,7 @@ defmodule Tightbeam.Gateway do
             prewrite_evidence =
               Tightbeam.NoticeSubmission.prewrite_evidence(failed_stage, raw_reason)
 
-            reason =
-              case turn_credential_refusal(active_session) do
-                {:refused, message} -> message
-                :not_applicable -> selection_refusal_text(reason) || classified_reason
-              end
+            reason = turn_failure_reason(reason, classified_reason, active_session)
 
             role_model_choices =
               role_model_choices_for_failure(
@@ -4824,14 +5175,27 @@ defmodule Tightbeam.Gateway do
                 Tightbeam.NoticeSubmission.restore_in_txn(txn, turn, prewrite_evidence)
               end
 
-              Tightbeam.Wakes.preserve_failed_intent_for_terminal_in_txn(txn, turn.seq)
+              assessment =
+                HarnessHealth.assess_turn_failure_in_txn(
+                  txn,
+                  active_session,
+                  turn,
+                  failed_stage,
+                  ErrorDiagnostic.diagnosed(raw_reason, diagnostic)
+                )
 
-              HarnessHealth.observe_turn_failure_in_txn(
+              Tightbeam.Wakes.preserve_failed_intent_for_terminal_in_txn(
+                txn,
+                turn.seq,
+                assessment.adapter_retry?
+              )
+
+              HarnessHealth.record_turn_failure_in_txn(
                 txn,
                 active_session,
                 turn,
                 failed_stage,
-                ErrorDiagnostic.diagnosed(raw_reason, diagnostic)
+                assessment
               )
             end
 
@@ -4918,7 +5282,8 @@ defmodule Tightbeam.Gateway do
   defp placement_adapter_key(session),
     do: {Harness.parse!(session.harness).id(), "shared", session.host}
 
-  defp adapter_key(%{harness: harness} = session) do
+  @doc false
+  def adapter_key(%{harness: harness} = session) do
     case Harness.parse!(harness).id() do
       :pi -> Placement.pi_session_adapter_key(session.session_key, session.host)
       id -> {id, "shared", session.host}
@@ -5269,6 +5634,97 @@ defmodule Tightbeam.Gateway do
     end
   end
 
+  # The durable receipt describes the present recovery action, not a claim
+  # reconstructed across the historical lifecycle epoch.
+  defp resume_claim_result(db, call) do
+    key = call.params[:session_key]
+    seq = call.params[:turn_seq]
+
+    with true <- is_binary(key) and key != "" and is_integer(seq) and seq > 0,
+         :ok <- repair_authorized(db, call, nil),
+         {:ok, receipt} <- Ledger.claim_resume_receipt(db, key, seq) do
+      case receipt do
+        [_] ->
+          resume_claim_receipt_result(key, seq, receipt, true)
+
+        [] ->
+          case Ledger.claim_hold(db, key) do
+            %{seq: ^seq, assignmentId: nil, readable: true} ->
+              with :ok <- LaneManager.ensure_lane_quiet(key) do
+                # Whether the lane acknowledged or reconciled the claim, read
+                # the same durable disposition used by a subsequent replay.
+                Tightbeam.SessionLane.retry_claim(key, nil, seq, call.principal)
+
+                case Ledger.claim_resume_receipt(db, key, seq) do
+                  {:ok, [_] = recorded} ->
+                    resume_claim_receipt_result(key, seq, recorded, false)
+
+                  {:ok, []} ->
+                    %{
+                      ok: false,
+                      code: "claim_not_resumed",
+                      message:
+                        "exact head remains unresolved; inspect session-diagnose before retry"
+                    }
+
+                  {:error, reason} ->
+                    %{ok: false, code: "claim_read_failed", message: inspect(reason)}
+                end
+              else
+                _ ->
+                  %{ok: false, code: "claim_not_resumed", message: "session lane is unavailable"}
+              end
+
+            _ ->
+              resume_claim_mismatch()
+          end
+      end
+    else
+      {:error, code, message} ->
+        %{ok: false, code: code, message: message}
+
+      {:error, reason} ->
+        %{ok: false, code: "claim_read_failed", message: inspect(reason)}
+
+      _ ->
+        %{
+          ok: false,
+          code: "invalid_request",
+          message: "resume-claim requires exact sessionKey and positive turnSeq"
+        }
+    end
+  end
+
+  defp resume_claim_receipt_result(key, seq, [[status, _error, principal]], replay) do
+    common = %{
+      sessionKey: key,
+      turnSeq: seq,
+      action: "resume",
+      alreadyResumed: replay,
+      principal: principal,
+      turnStatus: status
+    }
+
+    if status in ["queued", "failed_unknown"] do
+      Map.merge(common, %{
+        ok: false,
+        code: "claim_outcome_unknown",
+        disposition: "reconciliation_required",
+        message:
+          "recovery receipt exists but the turn requires reconciliation; no new claim was attempted"
+      })
+    else
+      Map.merge(common, %{ok: true, disposition: "claim_committed"})
+    end
+  end
+
+  defp resume_claim_mismatch,
+    do: %{
+      ok: false,
+      code: "claim_resume_mismatch",
+      message: "expected readable unassigned held head; assigned heads use repair-assignment"
+    }
+
   defp settle_turn_result(db, call) do
     with true <- admin_caller?(db, call),
          {:ok, request} <- StaleTurnSettlement.request(call.params, call.principal) do
@@ -5372,6 +5828,56 @@ defmodule Tightbeam.Gateway do
     do: "after #{failures} consecutive failures (last failure unknown)"
 
   defp degraded_detail(_node), do: "(host unreachable or adapter failing; cause unknown)"
+
+  # Check when the lane claims the turn. An accepted or already queued turn
+  # can outlive the credentials that made its placement usable.
+  defp admit_turn_route(_db, %{harness: "antigravity"} = session, turn) do
+    with :ok <- Tightbeam.Harness.Antigravity.admit_live(turn),
+         true <-
+           session.host == Placement.local_host_name() and
+             Tightbeam.Harness.Antigravity.configured?() do
+      :ok
+    else
+      {:error, {:antigravity_unavailable, profile}} ->
+        disabled_turn_route(session, "Antigravity #{profile} turns are unavailable.")
+
+      false ->
+        disabled_turn_route(session, "Antigravity requires a supported gateway-local runtime.")
+    end
+  end
+
+  defp admit_turn_route(db, session, _turn) do
+    %{harness: harness, host: host} = session
+
+    case TerminalCredentialFailure.get_open(db, host, harness) do
+      %{id: id} ->
+        disabled_turn_route(session, "Credential failure #{id} is still open.")
+
+      nil ->
+        case turn_credential_refusal(session) do
+          {:refused, reason} -> disabled_turn_route(session, reason)
+          :not_applicable -> :ok
+        end
+    end
+  end
+
+  defp disabled_turn_route(%{harness: harness, host: host}, reason) do
+    {:error,
+     %{
+       code: "harness_route_disabled",
+       message: "Tightbeam cannot run #{harness} on host #{host}. #{reason}"
+     }}
+  end
+
+  defp turn_failure_reason(%{code: "harness_route_disabled", message: message}, _, _),
+    do: message
+
+  defp turn_failure_reason(reason, classified, session) do
+    case turn_credential_refusal(session) do
+      {:refused, message} -> message
+      :not_applicable -> selection_refusal_text(reason) || classified
+    end
+  end
 
   defp checkout_adapter(session, config) do
     coordinator = Map.get(config, :adapter_coordinator, Tightbeam.AdapterCoordinator)
@@ -5587,6 +6093,9 @@ defmodule Tightbeam.Gateway do
                       {:error, {:codex_identity_projection_failed, _reason}} ->
                         loaded
 
+                      {:error, _reason} when harness == :antigravity ->
+                        loaded
+
                       {:error, lost} ->
                         # Spec §pointer chain: reason "fallback" — the harness lost
                         # the session; start fresh, on the record, model context
@@ -5777,7 +6286,8 @@ defmodule Tightbeam.Gateway do
   end
 
   defp append_transcript_self_inspection(guidance, session_key) do
-    transcript_command = "tightbeam transcript --session #{inspect(session_key)} --limit 50"
+    transcript_command =
+      "tightbeam transcript --session #{inspect(session_key)} --limit 50 --no-notices --format text"
 
     guidance <>
       "\n\n## Inspect recent Tightbeam transcript\n\n" <>
@@ -5849,15 +6359,13 @@ defmodule Tightbeam.Gateway do
   defp identity_relearn_result(config, db, %{params: %{action: "resolve"}} = call) do
     candidate = Identity.resolve_relearn!(config.base_dir, call.origin)
 
-    publish_identity_candidate(config, db, call, candidate, %{state: "published"})
-    |> with_relearn_setup(config, db)
+    publish_relearn(config, db, call, candidate)
   end
 
   defp identity_relearn_result(config, db, call) do
     case Identity.relearn!(config.base_dir, call.origin) do
       {:ok, candidate} ->
-        publish_identity_candidate(config, db, call, candidate, %{state: "published"})
-        |> with_relearn_setup(config, db)
+        publish_relearn(config, db, call, candidate)
 
       {:conflict, paths} ->
         %{
@@ -5865,6 +6373,7 @@ defmodule Tightbeam.Gateway do
           conflicting_paths: paths,
           live_revision: Identity.live_revision!(config.base_dir)
         }
+        |> Map.merge(Identity.relearn_conflict_details(config.base_dir))
 
       {:error, message} ->
         %{
@@ -5874,6 +6383,16 @@ defmodule Tightbeam.Gateway do
           live_revision: Identity.live_revision!(config.base_dir)
         }
     end
+  end
+
+  defp publish_relearn(config, db, call, candidate) do
+    dispositions = Identity.relearn_dispositions(config.base_dir, candidate.candidate_revision)
+
+    publish_identity_candidate(config, db, call, candidate, %{
+      state: "published",
+      path_dispositions: dispositions
+    })
+    |> with_relearn_setup(config, db)
   end
 
   defp with_relearn_setup(%{state: "published"} = result, config, db) do
@@ -6063,6 +6582,7 @@ defmodule Tightbeam.Gateway do
           state: "relearn-conflicted",
           kungfu: call.params.name,
           conflicting_paths: paths,
+          provenance_conflicts: Identity.provenance_conflicts(config.base_dir),
           live_revision: Identity.live_revision!(config.base_dir)
         }
 
@@ -6415,10 +6935,17 @@ defmodule Tightbeam.Gateway do
       Identity.with_recovery_law!(config.base_dir, fn law_base, revision ->
         Archetypes.load!(law_base)
         Rails.load!(law_base)
-        Rules.load!(config.base_dir, verbs, law_base: law_base, revision: revision)
+        Tightbeam.RuleReferences.warn!(Path.join(law_base, "identity"))
+
+        Rules.load!(config.base_dir, verbs,
+          law_base: law_base,
+          revision: revision,
+          builtin_defaults: true
+        )
       end)
 
     Tightbeam.RowReactions.recover(Map.get(config, :db, Tightbeam.DB))
+    Tightbeam.CoordinatorHoldDecisions.changed()
     rules
   end
 
@@ -7255,7 +7782,7 @@ defmodule Tightbeam.Gateway do
 
     with true <- Map.has_key?(Placement.hosts(config.base_dir, gateway_db(config)), machine),
          {:ok, kind} <- provider_onboarding_kind(provider, params[:kind]),
-         {:ok, source} <- onboarding_source(provider, phase, params[:source]) do
+         {:ok, source} <- onboarding_source(provider, phase, kind, params[:source]) do
       config
       |> onboard_phase(
         provider_atom(provider),
@@ -7345,10 +7872,22 @@ defmodule Tightbeam.Gateway do
          kind,
          _lease_id,
          _reason,
-         :interactive
-       ) do
-    case Tightbeam.Credentials.begin_onboard(provider, Tightbeam.Credentials.server(machine)) do
-      {:ok, path, lease_id} ->
+         source
+       )
+       when source in [:interactive, :native_cli] do
+    server = Tightbeam.Credentials.server(machine)
+
+    result =
+      if source == :native_cli do
+        with {:ok, executable} <- Tightbeam.Credentials.native_claude_executable(config, machine) do
+          Tightbeam.Credentials.begin_native_claude_onboard(server, executable)
+        end
+      else
+        Tightbeam.Credentials.begin_onboard(provider, server)
+      end
+
+    case onboarding_stage(result) do
+      {:ok, stage} ->
         # The lease TTL rides the reply so the CLI's ceremony watchdog and the
         # server's lease are one fact with one home. A matching constant in the
         # Rust CLI would drift from `production_config` the first time either is
@@ -7360,14 +7899,12 @@ defmodule Tightbeam.Gateway do
         # spelling (`wire_credential_kind/1`), like every other surface: the
         # camelizer rewrites keys, not atom values, so a bare `kind` put the
         # store's "api_key" on a wire whose contract says "apiKey".
-        %{
+        Map.merge(stage, %{
           provider: provider,
           kind: wire_credential_kind(kind),
           status: "ready",
-          staging_path: path,
-          lease_id: lease_id,
           lease_ttl_ms: config.onboarding_lease_ms
-        }
+        })
 
       {:error, reason} ->
         onboard_failed(inspect(reason), reason, provider, machine, "begin")
@@ -7403,21 +7940,23 @@ defmodule Tightbeam.Gateway do
   end
 
   defp onboard_phase(
-         _config,
+         config,
          provider,
          "finish",
          machine,
          kind,
          lease_id,
          _reason,
-         _source
+         source
        ) do
-    case Tightbeam.Credentials.finish_onboard(
-           provider,
-           kind,
-           lease_id,
-           Tightbeam.Credentials.server(machine)
-         ) do
+    server = Tightbeam.Credentials.server(machine)
+
+    result =
+      if source == :native_cli,
+        do: Tightbeam.Credentials.finish_native_claude_onboard(config, lease_id, server),
+        else: Tightbeam.Credentials.finish_onboard(provider, kind, lease_id, server)
+
+    case result do
       :ok ->
         # The result the CLI prints. It names the kind that was banked, so a
         # successful ceremony says which of the two it installed rather than
@@ -7446,7 +7985,7 @@ defmodule Tightbeam.Gateway do
          _kind,
          lease_id,
          reason,
-         _source
+         source
        ) do
     # The store records only the classified failure it acts on; the caller's
     # own reason is kept here instead of vanishing at the classification.
@@ -7460,7 +7999,8 @@ defmodule Tightbeam.Gateway do
            provider,
            lease_id,
            onboarding_failure(reason),
-           Tightbeam.Credentials.server(machine)
+           Tightbeam.Credentials.server(machine),
+           onboarding_mode(source)
          ) do
       :ok ->
         %{provider: provider, status: "canceled"}
@@ -7563,15 +8103,30 @@ defmodule Tightbeam.Gateway do
   defp provider_onboarding_kind("local-openai", _kind), do: {:ok, :api_key}
   defp provider_onboarding_kind(_provider, kind), do: onboarding_kind(kind)
 
-  defp onboarding_source(_provider, _phase, nil), do: {:ok, :interactive}
+  defp onboarding_stage({:ok, path, lease_id, executable}),
+    do: {:ok, %{staging_path: path, lease_id: lease_id, claude_executable: executable}}
 
-  defp onboarding_source("opencode-go", "begin", "daemonCredential"),
+  defp onboarding_stage({:ok, path, lease_id}),
+    do: {:ok, %{staging_path: path, lease_id: lease_id}}
+
+  defp onboarding_stage({:error, _} = error), do: error
+
+  defp onboarding_mode(:native_cli), do: :native_cli
+  defp onboarding_mode(_), do: :staged_file
+
+  defp onboarding_source(_provider, _phase, _kind, nil), do: {:ok, :interactive}
+
+  defp onboarding_source("anthropic", phase, :subscription, "nativeCli")
+       when phase in ["begin", "finish", "cancel"],
+       do: {:ok, :native_cli}
+
+  defp onboarding_source("opencode-go", "begin", _kind, "daemonCredential"),
     do: {:ok, :daemon_credential}
 
-  defp onboarding_source(_provider, _phase, "daemonCredential"),
+  defp onboarding_source(_provider, _phase, _kind, "daemonCredential"),
     do: {:error, :daemon_credential_source_unsupported}
 
-  defp onboarding_source(_provider, _phase, _source),
+  defp onboarding_source(_provider, _phase, _kind, _source),
     do: {:error, :unknown_credential_source}
 
   defp onboarding_caller(_db, %{principal: {:user, owner}})
@@ -7795,6 +8350,8 @@ defmodule Tightbeam.Gateway do
     end
   end
 
+  require Tightbeam.HolderProdConfig
+
   defp config_result(db, %{params: %{action: "get", setting: "default-archetype"}}) do
     item = StateResources.query_config(db, "default-archetype")
 
@@ -7918,10 +8475,59 @@ defmodule Tightbeam.Gateway do
     end
   end
 
+  defp config_result(db, %{params: %{action: "get", setting: key}})
+       when Tightbeam.HolderProdConfig.is_setting(key) do
+    {:ok, result} =
+      DB.read_transaction(db, fn txn ->
+        txn |> Tightbeam.HolderProdConfig.effective() |> Map.fetch!(key)
+      end)
+
+    Map.put(result, :setting, key)
+  end
+
+  defp config_result(db, %{params: %{action: "set", setting: key, value: value}} = call)
+       when Tightbeam.HolderProdConfig.is_setting(key) do
+    case Tightbeam.HolderProdConfig.validate(key, value) do
+      :ok ->
+        {:ok, result} =
+          DB.transaction(db, fn txn ->
+            result = Org.put_setting_projected_in_txn(txn, key, to_string(value))
+
+            Tightbeam.Firehose.Publisher.maybe_observed_accepted_in_txn(txn, call)
+
+            if result.changed do
+              Tightbeam.HolderProd.Scheduler.changed_in_txn(txn)
+
+              Tightbeam.Firehose.Publisher.committed_in_txn(
+                txn,
+                "config.updated",
+                result.projection,
+                %{"key" => key}
+              )
+            end
+
+            result
+          end)
+
+        %{
+          setting: key,
+          value: value,
+          source: "persisted",
+          changed: result.changed,
+          config: StateResources.config(result.projection)
+        }
+
+      {:error, message} ->
+        %{code: "invalid", message: message}
+    end
+  end
+
   defp config_result(_db, _call) do
     %{
       code: "invalid",
-      message: "config supports get/set default-archetype or default-priority"
+      message:
+        "config supports get/set default-archetype, default-priority, holder-prod-hourly-cap, " <>
+          "holder-prod-mode, or holder-prod-quiet-minutes"
     }
   end
 
@@ -8125,6 +8731,8 @@ defmodule Tightbeam.Gateway do
           |> Enum.filter(&MapSet.member?(keys, &1.session_key))
           |> Enum.map(&inspect_wake(db, &1))
 
+        {models, partial} = picker_catalog(config.base_dir, gateway_db(config))
+
         # Discovery beats documentation: the org's SHAPE — what archetypes
         # exist (and their WHERE), what hosts are known, what model refs are
         # valid — is not a secret from its members. Without this, agents
@@ -8142,18 +8750,26 @@ defmodule Tightbeam.Gateway do
               }
             end),
           hosts:
-            config.base_dir |> Placement.hosts(gateway_db(config)) |> Map.keys() |> Enum.sort(),
-          models: picker_models(config.base_dir, gateway_db(config))
+            config.base_dir |> Placement.hosts(gateway_db(config)) |> Map.keys() |> Enum.sort()
         }
 
-        result = %{
-          sessions: Enum.map(sessions, &inspect_session(db, &1)),
-          wakes: wakes,
-          roles: role_list_result(db).roles,
-          archetypes: org_shape.archetypes,
-          hosts: org_shape.hosts,
-          models: org_shape.models
-        }
+        result =
+          %{
+            sessions: Enum.map(sessions, &inspect_session(db, &1)),
+            wakes: wakes,
+            recurring_wakes:
+              db
+              |> Tightbeam.CronWake.list_active()
+              |> Enum.filter(fn wake ->
+                MapSet.member?(keys, wake.session_key) or Wakes.sent_by?(wake, call[:principal])
+              end)
+              |> Enum.map(&Map.drop(&1, [:origin, :creator_session_key])),
+            roles: role_list_result(db).roles,
+            archetypes: org_shape.archetypes,
+            hosts: org_shape.hosts,
+            models: models
+          }
+          |> maybe_put(:modelCatalogPartial, partial)
 
         result =
           if admin_caller?(db, call) do
@@ -8398,6 +9014,7 @@ defmodule Tightbeam.Gateway do
 
         if is_map(wake) and is_binary(wake[:wake_id]) do
           wake_response(wake)
+          |> maybe_add_wait_reason(wake)
           |> maybe_add_replaced_wake_ids(wake)
           |> maybe_add_producer_warning(wake)
           |> maybe_add_after_fact_hint(db, p)
@@ -8459,9 +9076,32 @@ defmodule Tightbeam.Gateway do
       if is_map(wake) and is_binary(wake[:wake_id]),
         do: Tightbeam.Firehose.Publisher.maybe_accepted_in_txn(txn, call, wake)
 
-      maybe_warn_unserved_in_txn(txn, wake, p[:condition_kind])
+      warn_unserved_condition_in_txn(txn, wake, p[:condition_kind])
+      |> warn_missing_wait_reason(call, due_at)
     end
   end
+
+  defp warn_missing_wait_reason(%{wake_id: _} = wake, %{principal: {:session, _}} = call, due_at) do
+    p = call.params
+
+    waiting? =
+      is_binary(p[:cron]) or is_binary(p[:condition_kind]) or is_map(p[:predicate]) or
+        p[:after_turn] == true or due_at > System.system_time(:millisecond)
+
+    if Tightbeam.WaitLinks.enabled?() and waiting? and is_nil(wake[:wait_reason]) do
+      warning = %{
+        code: "missing_wait_reason",
+        message:
+          "Wait scheduled without a reason. Add --wait-reason with a short explanation (at most 140 characters)."
+      }
+
+      Map.update(wake, :warnings, [warning], &(&1 ++ [warning]))
+    else
+      wake
+    end
+  end
+
+  defp warn_missing_wait_reason(wake, _call, _due_at), do: wake
 
   defp replay_wake_replacement_in_txn(wake, txn, owner, key) when is_map(wake) do
     case DB.Txn.q(
@@ -8485,7 +9125,8 @@ defmodule Tightbeam.Gateway do
 
   defp maybe_add_replaced_wake_ids(response, _wake), do: response
 
-  defp maybe_warn_unserved_in_txn(txn, %{wake_id: _} = wake, kind) when is_binary(kind) do
+  @doc false
+  def warn_unserved_condition_in_txn(txn, %{wake_id: _} = wake, kind) when is_binary(kind) do
     if ConditionFacts.substrate_defined_kind?(kind) or FactProducers.served_in_txn?(txn, kind) do
       wake
     else
@@ -8497,7 +9138,7 @@ defmodule Tightbeam.Gateway do
     end
   end
 
-  defp maybe_warn_unserved_in_txn(_txn, wake, _kind), do: wake
+  def warn_unserved_condition_in_txn(_txn, wake, _kind), do: wake
 
   defp maybe_add_producer_warning(response, %{warnings: warnings}),
     do: Map.put(response, :warnings, warnings)
@@ -8579,6 +9220,7 @@ defmodule Tightbeam.Gateway do
           replacement_assignment_id: replacement_assignment_id,
           predicate: p[:predicate],
           after_turn: p[:after_turn] == true,
+          wait_reason: p[:wait_reason],
           registrant_session_key: creator_session_key(call[:principal]),
           owner_user_id: wait_owner_user_id_in_txn(txn, call[:principal])
         })
@@ -8771,15 +9413,34 @@ defmodule Tightbeam.Gateway do
        ) do
     p = call.params
     assignment_id = wake_assignment_id_in_txn(txn, call)
+    continuation = dated_continuation_assignment_id_in_txn(txn, call, session_key)
+    future? = due_at > System.system_time(:millisecond)
 
-    # Immediate assignment pointers and recurring crons are references, not holder work.
-    # Keep the assignment on each wake without counting its creation as activity.
-    activity_assignment_id =
-      if immediate_assignment_pointer_request?(p) or is_binary(p[:cron]),
-        do: nil,
-        else: assignment_id
+    explicit_timed_wait? =
+      Map.has_key?(p, :wait_reason) and future? and call.principal == {:session, session_key} and
+        is_nil(p[:cron]) and p[:replace_queued] != true
 
-    wake =
+    wait? =
+      is_binary(condition_kind) or (future? and is_binary(continuation)) or explicit_timed_wait?
+
+    # Optional paths historically accept null/blank as omitted. Existing explicit
+    # holder waits still require their reason; malformed nonblank values are refused.
+    reason = p[:wait_reason]
+
+    omitted? = is_nil(reason) or (is_binary(reason) and String.trim(reason) == "")
+
+    with :ok <-
+           if(wait? or (Tightbeam.WaitLinks.enabled?() and not omitted?),
+             do: Tightbeam.WaitReason.validate(reason, "--wait-reason"),
+             else: :ok
+           ) do
+      # Immediate assignment pointers and recurring crons are references, not holder work.
+      # Keep the assignment on each wake without counting its creation as activity.
+      activity_assignment_id =
+        if immediate_assignment_pointer_request?(p) or is_binary(p[:cron]),
+          do: nil,
+          else: assignment_id
+
       Wakes.schedule_in_txn(txn, %{
         session_key: session_key,
         target_role: Map.get(call, :target_role),
@@ -8790,6 +9451,8 @@ defmodule Tightbeam.Gateway do
         due_at: due_at,
         condition_kind: condition_kind,
         condition_scope: condition_scope,
+        wait_reason:
+          if(not omitted? and (wait? or Tightbeam.WaitLinks.enabled?()), do: reason, else: nil),
         creator_session_key: creator_session_key(call[:principal]),
         # A class is the sender's election. An explicit time is also the
         # sender's election and inhibits batching without discarding the class.
@@ -8801,8 +9464,7 @@ defmodule Tightbeam.Gateway do
         reresolve: p[:reresolve],
         reresolve_seed: p[:reresolve_seed],
         reresolve_rung: p[:reresolve_rung],
-        dated_continuation_assignment_id:
-          dated_continuation_assignment_id_in_txn(txn, call, session_key),
+        dated_continuation_assignment_id: continuation,
         # Typed waits validate the assignment through register_wait_in_txn/2.
         # Internal process and bound remedy wakes continue to use their carriers.
         assignment_id: assignment_id,
@@ -8810,8 +9472,7 @@ defmodule Tightbeam.Gateway do
         prod_sender: prod_sender(call[:principal]),
         activity_assignment_id: activity_assignment_id
       })
-
-    wake
+    end
   end
 
   defp replacement_assignment_id_in_txn(txn, call, session_key) do
@@ -8939,6 +9600,11 @@ defmodule Tightbeam.Gateway do
   defp wake_response(wake) do
     %{wake_id: wake.wake_id, due_at: wake.due_at, state: wake.state}
   end
+
+  defp maybe_add_wait_reason(response, %{wait_reason: reason}) when is_binary(reason),
+    do: Map.put(response, :wait_reason, reason)
+
+  defp maybe_add_wait_reason(response, _wake), do: response
 
   defp maybe_add_after_fact_hint(response, db, params) do
     if is_integer(params[:after_ms]) and params.after_ms > 0 and is_nil(params[:at]) and
@@ -9078,26 +9744,87 @@ defmodule Tightbeam.Gateway do
 
     case override_result do
       {:ok, overrides} ->
-        harness = p[:harness] || archetype.defaults[:harness] || defaults.harness
+        if FeatureFlags.registry_routes?() do
+          create_routed_spawn(config, db, call, caller, archetype, overrides)
+        else
+          harness = p[:harness] || archetype.defaults[:harness] || defaults.harness
 
-        case spawn_harness_module(harness) do
-          {:error, denial} ->
-            denial
+          case spawn_harness_module(harness) do
+            {:error, denial} ->
+              denial
 
-          {:ok, module} ->
-            default_model = archetype.defaults[:model] || defaults.model
+            {:ok, module} ->
+              default_model = archetype.defaults[:model] || defaults.model
 
-            with {:ok, placement} <-
-                   resolve_spawn_host(config, db, archetype, p, module, default_model) do
-              create_spawn(config, db, call, caller, archetype, placement, overrides)
-            else
-              {:error, denial} ->
-                classified_spawn_denial(denial, "config_denied", "placement_denied")
-            end
+              with {:ok, placement} <-
+                     resolve_spawn_host(config, db, archetype, p, module, default_model) do
+                create_spawn(config, db, call, caller, archetype, placement, overrides)
+              else
+                {:error, denial} ->
+                  classified_spawn_denial(denial, "config_denied", "placement_denied")
+              end
+          end
         end
 
       {:error, denial} ->
         classified_spawn_denial(denial, "config_denied", "placement_denied")
+    end
+  end
+
+  # Registry routes: an explicit `--harness` wins over the archetype's first
+  # model preference, and the one selected module is used throughout.
+  defp create_routed_spawn(config, db, call, caller, archetype, overrides) do
+    p = call.params
+
+    first_entry =
+      if spawn_preference_ring?(archetype, p) do
+        archetype |> Map.get(:model_preference_entries, []) |> List.first()
+      end
+
+    preferred_harness = first_entry && first_entry.harness
+
+    harness =
+      p[:harness] || preferred_harness || archetype.defaults[:harness] ||
+        config.default_harness
+
+    case enabled_spawn_harness(harness) do
+      {:error, denial} when not is_nil(preferred_harness) ->
+        classified_spawn_denial(denial, "config_denied", "placement_denied")
+
+      {:error, denial} ->
+        denial
+
+      {:ok, module} ->
+        default_model = archetype.defaults[:model] || config.default_model
+
+        with {:ok, placement} <-
+               resolve_spawn_host(config, db, archetype, p, module, default_model) do
+          create_spawn(
+            config,
+            db,
+            call,
+            caller,
+            archetype,
+            Map.put(placement, :module, module),
+            overrides
+          )
+        else
+          {:error, denial} ->
+            classified_spawn_denial(denial, "config_denied", "placement_denied")
+        end
+    end
+  end
+
+  defp enabled_spawn_harness(harness) do
+    case Harness.enabled_module(harness) do
+      nil when is_binary(harness) or is_atom(harness) ->
+        {:error, %{code: "unknown_harness", message: "unknown harness: #{harness}"}}
+
+      nil ->
+        {:error, %{code: "unknown_harness", message: "expected a registered harness name"}}
+
+      module ->
+        {:ok, module}
     end
   end
 
@@ -9117,7 +9844,7 @@ defmodule Tightbeam.Gateway do
     with {:ok, resolved} <-
            Placement.resolve(archetype, host, Placement.hosts(config.base_dir, db)) do
       if spawn_preference_ring?(archetype, p) do
-        resolve_spawn_preference_for_host(config, db, archetype, resolved)
+        resolve_spawn_preference_for_host(config, db, archetype, resolved, module)
       else
         {:ok, %{host: resolved}}
       end
@@ -9135,7 +9862,7 @@ defmodule Tightbeam.Gateway do
     with {:ok, resolved} <-
            Placement.resolve(archetype, nil, Placement.hosts(config.base_dir, db)) do
       if spawn_preference_ring?(archetype, p) do
-        resolve_spawn_preference_for_host(config, db, archetype, resolved)
+        resolve_spawn_preference_for_host(config, db, archetype, resolved, module)
       else
         {:ok, %{host: resolved}}
       end
@@ -9149,7 +9876,7 @@ defmodule Tightbeam.Gateway do
     case archetype.where do
       [host] when is_map_key(hosts, host) ->
         if spawn_preference_ring?(archetype, p) do
-          resolve_spawn_preference_for_host(config, db, archetype, host)
+          resolve_spawn_preference_for_host(config, db, archetype, host, module)
         else
           {:ok, %{host: host}}
         end
@@ -9182,20 +9909,13 @@ defmodule Tightbeam.Gateway do
       Enum.reduce_while(archetype.where, %{failures: [], incidents: []}, fn host, acc ->
         candidate =
           if spawn_preference_ring?(archetype, p) do
-            resolve_spawn_preference_for_host(config, db, archetype, host)
+            resolve_spawn_preference_for_host(config, db, archetype, host, module)
           else
             with {:ok, ^host} <- Placement.resolve(archetype, host, hosts),
                  nil <- TerminalCredentialFailure.get_open(db, host, harness),
                  model = spawn_model_selection(host, harness, p, default_model),
-                 :ok <- validate_credential(config, harness, host, model),
-                 {:ok, routed} <- route_spawn_candidate(host, harness, model),
-                 :ok <-
-                   Spinup.ensure_ready(
-                     config,
-                     module.id(),
-                     host,
-                     spinup_opts(config, db, harness, host, model)
-                   ) do
+                 {:ok, routed} <-
+                   spawn_candidate_route(config, db, host, harness, module, model, p) do
               {:ok, %{host: host, model: model, routed: routed}}
             else
               %{} = open_incident ->
@@ -9261,9 +9981,64 @@ defmodule Tightbeam.Gateway do
       archetype.model_preferences != []
   end
 
-  defp resolve_spawn_preference_for_host(config, db, archetype, host) do
-    [model | _] = archetype.model_preferences
-    resolve_spawn_preference_candidate(config, db, archetype, host, model)
+  defp spawn_candidate_route(config, db, host, harness, module, model, p) do
+    if FeatureFlags.registry_routes?() do
+      with {:ok, routed} <-
+             validate_catalog_model(config, host, harness, model, from_default?(p)),
+           :ok <- validate_credential(config, routed, host),
+           :ok <-
+             Spinup.ensure_ready(config, module.id(), host, spinup_opts(config, db, routed)),
+           do: {:ok, routed}
+    else
+      with :ok <- validate_credential(config, harness, host, model),
+           {:ok, routed} <- route_spawn_candidate(host, harness, model),
+           :ok <-
+             Spinup.ensure_ready(
+               config,
+               module.id(),
+               host,
+               spinup_opts(config, db, harness, host, model)
+             ),
+           do: {:ok, routed}
+    end
+  end
+
+  defp resolve_spawn_preference_for_host(config, db, archetype, host, module) do
+    if FeatureFlags.registry_routes?() do
+      resolve_routed_spawn_preference(config, db, archetype, host, module)
+    else
+      [model | _] = archetype.model_preferences
+      resolve_spawn_preference_candidate(config, db, archetype, host, model)
+    end
+  end
+
+  defp resolve_routed_spawn_preference(config, db, archetype, host, module) do
+    [%Model{} = model | _] = archetype.model_preferences
+    harness = module.wire_name()
+
+    with nil <- TerminalCredentialFailure.get_open(db, host, harness),
+         {:ok, routed} <- Route.resolve(module, host, model, route_target(config, host)),
+         :ok <- validate_credential(config, routed, host),
+         :ok <-
+           Spinup.ensure_ready(
+             config,
+             module.id(),
+             host,
+             spinup_opts(config, db, routed)
+           ) do
+      {:ok, %{host: host, model: model, routed: routed}}
+    else
+      %{} = open_incident ->
+        {:error,
+         %{
+           code: "terminal_credential_failure",
+           message: "catalog suppressed by incident #{open_incident.id}",
+           incident: open_incident
+         }}
+
+      {:error, denial} ->
+        {:error, denial}
+    end
   end
 
   defp resolve_spawn_preference_candidate(config, db, archetype, host, %Model{} = model) do
@@ -9328,10 +10103,20 @@ defmodule Tightbeam.Gateway do
     host = placement.host
     defaults = defaults(config, db)
 
-    harness =
-      placement[:harness] || p[:harness] || archetype.defaults[:harness] || defaults.harness
+    module =
+      case placement do
+        # A registry-routed spawn selected its module before placement.
+        %{module: module} ->
+          module
 
-    module = if is_atom(harness), do: Harness.module!(harness), else: Harness.parse!(harness)
+        _legacy ->
+          harness =
+            placement[:harness] || p[:harness] || archetype.defaults[:harness] ||
+              defaults.harness
+
+          if is_atom(harness), do: Harness.module!(harness), else: Harness.parse!(harness)
+      end
+
     harness_string = module.wire_name()
     harness_atom = module.id()
     sessions = Org.list_for_user(db, caller.owner_user_id, false)
@@ -9350,15 +10135,15 @@ defmodule Tightbeam.Gateway do
           model = spawn_model_selection(host, harness_string, p, default_model)
 
           with nil <- TerminalCredentialFailure.get_open(db, host, harness_string),
-               :ok <- validate_credential(config, harness_string, host, model),
                {:ok, routed} <-
-                 validate_catalog_model(host, harness_string, model, from_default?(p)),
-               :ok <-
-                 Spinup.ensure_ready(
+                 ready_route(
                    config,
-                   harness_atom,
+                   db,
                    host,
-                   spinup_opts(config, db, harness_string, host, model)
+                   harness_string,
+                   harness_atom,
+                   model,
+                   from_default?(p)
                  ) do
             {:ok, {model, routed}}
           else
@@ -9422,8 +10207,20 @@ defmodule Tightbeam.Gateway do
                     )
 
                   case staffing do
-                    :ok ->
+                    %{code: _} = denial ->
+                      {:delivery_owner_denied, denial}
+
+                    staffing ->
                       session = Org.create_in_txn(txn, input)
+
+                      # Staffing-owner facts are stated as FYIs on the spawned session.
+                      :ok =
+                        Tightbeam.RecordFyis.put_in_txn(
+                          txn,
+                          "session",
+                          session.session_key,
+                          staffing_fyi(staffing)
+                        )
 
                       if is_nil(caller.caller_session) and
                            String.starts_with?(call.origin, "user:") and
@@ -9480,9 +10277,6 @@ defmodule Tightbeam.Gateway do
                       )
 
                       {:created, session}
-
-                    %{code: _} = denial ->
-                      {:delivery_owner_denied, denial}
                   end
                 end
               else
@@ -9610,23 +10404,33 @@ defmodule Tightbeam.Gateway do
   defp finish_spawn(db, _call, caller, session) do
     stream = Payloads.stream_session(session)
     broadcast(db, caller.owner_user_id, Payloads.stream_created(stream))
-    spawn_result(session, stream)
+    spawned_session_result(db, session, stream)
   end
 
   defp spawn_replay(db, session_key) do
     session = Org.get(db, session_key)
-    spawn_result(session, Payloads.stream_session(session))
+    spawned_session_result(db, session, Payloads.stream_session(session))
   end
 
-  defp spawn_result(session, stream) do
-    %{
+  defp spawned_session_result(db, session, stream) do
+    result = %{
       stream: stream,
       session_key: session.session_key,
       handle: session.handle,
       requested: published_identity(session.model),
       running_status: "not reported by #{session.harness}"
     }
+
+    fyis = Tightbeam.RecordFyis.list_many(db, "session", [session.session_key])
+
+    case Map.get(fyis, session.session_key) do
+      nil -> result
+      fyi -> Map.put(result, :fyi, fyi)
+    end
   end
+
+  defp staffing_fyi({:ok, facts}), do: Enum.map(facts, &Tightbeam.RecordFyis.line/1)
+  defp staffing_fyi(:ok), do: []
 
   defp held_spawn_name_refusal(_db, nil), do: nil
 
@@ -9784,20 +10588,15 @@ defmodule Tightbeam.Gateway do
                     resolve_selection(session.host, harness, p, selection_base)
                   )
 
-                with :ok <- validate_credential(config, harness, session.host, model),
-                     {:ok, routed} <-
-                       validate_catalog_model(
+                with {:ok, routed} <-
+                       ready_route(
+                         config,
+                         db,
                          session.host,
                          harness,
+                         harness_atom,
                          model,
                          from_default?(p)
-                       ),
-                     :ok <-
-                       Spinup.ensure_ready(
-                         config,
-                         harness_atom,
-                         session.host,
-                         spinup_opts(config, db, harness, session.host, model)
                        ) do
                   LaneManager.ensure_lane_quiet(
                     config[:lane_manager] || LaneManager,
@@ -9809,11 +10608,14 @@ defmodule Tightbeam.Gateway do
                     fn ->
                       run_session_mutation(session.session_key, fn ->
                         with :ok <-
-                               Spinup.ensure_ready(
+                               recheck_route_ready(
                                  config,
-                                 harness_atom,
+                                 db,
                                  session.host,
-                                 spinup_opts(config, db, harness, session.host, model)
+                                 harness,
+                                 harness_atom,
+                                 model,
+                                 routed
                                ) do
                           apply_harness_change(
                             config,
@@ -9861,14 +10663,12 @@ defmodule Tightbeam.Gateway do
                 Map.put(denial, :ok, false)
 
               {:ok, host} ->
-                harness = Harness.parse!(session.harness).id()
+                result =
+                  if session.harness == "antigravity" and host != Placement.local_host_name(),
+                    do: Tightbeam.Harness.Antigravity.local_only_refusal(),
+                    else: host_move_ready(config, db, session, host)
 
-                case Spinup.ensure_ready(
-                       config,
-                       harness,
-                       host,
-                       spinup_opts(config, db, session.harness, host, session.model)
-                     ) do
+                case result do
                   {:error, denial} ->
                     denial
 
@@ -10332,7 +11132,8 @@ defmodule Tightbeam.Gateway do
         }
 
         harness = request["harness"]
-        module = Harness.parse!(harness)
+        # Registry routes validate the queued harness and provider at apply time.
+        module = unless FeatureFlags.registry_routes?(), do: Harness.parse!(harness)
 
         call = %{
           session_key: session_key,
@@ -10349,12 +11150,15 @@ defmodule Tightbeam.Gateway do
               tune_error("not_found", "session is no longer active")
 
             true ->
-              with :ok <-
-                     Spinup.ensure_ready(
+              with {:ok, harness_id, provider} <-
+                     queued_harness_ready(
                        config,
-                       module.id(),
-                       session.host,
-                       spinup_opts(config, db, harness, session.host, model)
+                       db,
+                       session,
+                       harness,
+                       module,
+                       model,
+                       request["provider"]
                      ) do
                 apply_harness_change(
                   config,
@@ -10362,9 +11166,9 @@ defmodule Tightbeam.Gateway do
                   call,
                   session,
                   harness,
-                  module.id(),
+                  harness_id,
                   model,
-                  request["provider"]
+                  provider
                 )
               else
                 {:error, denial} -> normalize_tune_denial(denial)
@@ -10383,6 +11187,36 @@ defmodule Tightbeam.Gateway do
     end)
 
     :ok
+  end
+
+  defp queued_harness_ready(config, db, session, harness, nil, model, provider) do
+    with {:ok, route} <-
+           Route.validate(
+             harness,
+             session.host,
+             model,
+             provider,
+             route_target(config, session.host)
+           ),
+         :ok <-
+           Spinup.ensure_ready(
+             config,
+             route.harness_id,
+             session.host,
+             spinup_opts(config, db, route)
+           ),
+         do: {:ok, route.harness_id, route.provider}
+  end
+
+  defp queued_harness_ready(config, db, session, harness, module, model, provider) do
+    with :ok <-
+           Spinup.ensure_ready(
+             config,
+             module.id(),
+             session.host,
+             spinup_opts(config, db, harness, session.host, model)
+           ),
+         do: {:ok, module.id(), provider}
   end
 
   defp apply_harness_change(
@@ -10469,11 +11303,6 @@ defmodule Tightbeam.Gateway do
               :stale -> raise "harness mutation race inside serialized tune"
             end
 
-            case Map.get(call, :on_swap_interlock) do
-              fun when is_function(fun, 1) -> fun.(txn)
-              _ -> :ok
-            end
-
             if context_enabled? do
               {:ok, _context_id} =
                 HarnessSwitchContext.capture_switch_in_txn(
@@ -10483,6 +11312,13 @@ defmodule Tightbeam.Gateway do
                   model,
                   destination_payload_evidence
                 )
+            else
+              HarnessSwitchContext.supersede_in_txn(txn, session.session_key)
+            end
+
+            case Map.get(call, :on_swap_interlock) do
+              fun when is_function(fun, 1) -> fun.(txn)
+              _ -> :ok
             end
 
             {:appended, marker} =
@@ -10525,6 +11361,10 @@ defmodule Tightbeam.Gateway do
               )
 
             runtime_success(db, call.session_key, "reset", true, cleanup.status)
+            |> Map.put(
+              :conversation_handoff,
+              if(context_enabled?, do: "first_turn", else: "session_guidance")
+            )
             |> Map.merge(Map.drop(cleanup, [:status, :diagnostic]))
 
           {:error, error} ->
@@ -10874,7 +11714,7 @@ defmodule Tightbeam.Gateway do
   # order can deadlock a reload against a lane-owned mutation. Idle Claude
   # changes retain their existing fork path; active changes use ACP in place.
   defp apply_model_change(config, db, call, session, new_ref) do
-    with {:ok, routed} <- validate_catalog_model(session.host, session.harness, new_ref, false) do
+    with {:ok, routed} <- model_change_route(config, session, new_ref) do
       allow_queued = repair_tune_authorized?(db, call, session)
 
       {boundary, applies} =
@@ -10929,6 +11769,14 @@ defmodule Tightbeam.Gateway do
           |> model_change_readback(applies)
           |> ErrorDiagnostic.put(ErrorDiagnostic.of(boundary))
 
+        {:ok, :next_turn} ->
+          runtime_success(db, session.session_key, "preserved", true, "not_applicable")
+          |> Map.merge(%{
+            accepted: true,
+            applies: "next_turn",
+            message: "Configuration saved; applies on the next turn."
+          })
+
         {:ok, {:runtime_projection_failed, %Model{} = actual}} ->
           tune_error(
             "runtime_projection_failed",
@@ -10938,7 +11786,7 @@ defmodule Tightbeam.Gateway do
           |> Map.put(:projection_committed, false)
 
         {:ok, {:error, {:runtime_config_mismatch, %Model{} = actual}}} ->
-          case project_verified_mismatch(db, session, actual, routed.provider) do
+          case project_verified_mismatch(config, db, session, actual, routed.provider) do
             :ok ->
               tune_error(
                 "runtime_config_mismatch",
@@ -11134,10 +11982,25 @@ defmodule Tightbeam.Gateway do
     end
   end
 
-  defp project_verified_mismatch(db, session, actual, provider) do
+  defp project_verified_mismatch(config, db, session, actual, provider) do
     try do
-      _ = Org.set_model(db, session.session_key, actual, provider)
-      :ok
+      if FeatureFlags.registry_routes?() do
+        # The runtime's actual model owns the recorded provider.
+        with {:ok, route} <-
+               Route.resolve(
+                 session.harness,
+                 session.host,
+                 actual,
+                 route_target(config, session.host),
+                 retained_route_provider(session, actual)
+               ) do
+          _ = Org.set_model(db, session.session_key, actual, route.provider)
+          :ok
+        end
+      else
+        _ = Org.set_model(db, session.session_key, actual, provider)
+        :ok
+      end
     rescue
       error -> {:error, error}
     end
@@ -11155,72 +12018,107 @@ defmodule Tightbeam.Gateway do
         with true <- is_pid(coordinator),
              {:ok, adapter, _generation} <-
                adapter_for_session(coordinator, session, false) do
-          case Adapter.knows_session?(adapter, pointer.harness_session_id) do
-            # Claude moves the conversation to a fresh fork; harnesses with a
-            # live model set update in place. The caller holds the turn
-            # boundary, so no switch can land mid-turn. The old Claude session
-            # remains resident until the replacement pointer commits below.
-            true ->
+          sid = pointer.harness_session_id
+
+          case Adapter.knows_session?(adapter, sid) do
+            resident? when is_boolean(resident?) ->
               cwd = Placement.holder_workdir(config, session)
               revision = session.identity_revision || Identity.live_revision!(config.base_dir)
               snapshot = served_snapshot(config, session, harness, revision)
+              mcp = mcp_servers_for_archetype(session.archetype)
 
               with_home_pin_lock(harness, session.host, fn ->
                 pin_home_to_session_model(config, Map.put(session, :model, new_ref), harness)
 
-                with {:ok, switched_sid} <-
-                       AdapterCoordinator.with_load_slot(coordinator, session.host, fn ->
-                         Adapter.switch_model_session(
-                           adapter,
-                           pointer.harness_session_id,
-                           new_ref,
-                           cwd,
-                           mcp_servers_for_archetype(session.archetype),
-                           snapshot.guidance
-                         )
-                       end) do
-                  project_tuned_model(
-                    config,
-                    db,
-                    session,
-                    adapter,
-                    pointer.harness_session_id,
-                    switched_sid,
-                    new_ref,
-                    provider
-                  )
-                end
-              end)
+                result =
+                  AdapterCoordinator.with_load_slot(coordinator, session.host, fn ->
+                    if resident? do
+                      case Adapter.switch_model_session(
+                             adapter,
+                             sid,
+                             new_ref,
+                             cwd,
+                             mcp,
+                             snapshot.guidance
+                           ) do
+                        {:error, :fork_requires_prompted_session} ->
+                          # The local guard knows no prompt was dispatched. Vendor fork
+                          # errors carry diagnostics and must preserve the old runtime.
+                          with {:ok, fresh_sid} <-
+                                 Adapter.new_candidate_session(
+                                   adapter,
+                                   new_ref,
+                                   cwd,
+                                   mcp,
+                                   snapshot.guidance
+                                 ),
+                               do: {:ok, fresh_sid, "created"}
 
-            false ->
-              cwd = Placement.holder_workdir(config, session)
-              revision = session.identity_revision || Identity.live_revision!(config.base_dir)
-              snapshot = served_snapshot(config, session, harness, revision)
+                        {:ok, switched_sid} ->
+                          {:ok, switched_sid, "loaded"}
 
-              with_home_pin_lock(harness, session.host, fn ->
-                pin_home_to_session_model(config, Map.put(session, :model, new_ref), harness)
+                        {:error, _reason} = error ->
+                          error
+                      end
+                    else
+                      case Adapter.load_session(
+                             adapter,
+                             sid,
+                             new_ref,
+                             cwd,
+                             mcp,
+                             snapshot.guidance
+                           ) do
+                        {:ok, _reported} -> {:ok, sid, "loaded"}
+                        {:error, reason} -> defer_missing_tune_session(harness, reason)
+                      end
+                    end
+                  end)
 
-                with {:ok, _reported} <-
-                       AdapterCoordinator.with_load_slot(coordinator, session.host, fn ->
-                         Adapter.load_session(
-                           adapter,
-                           pointer.harness_session_id,
-                           new_ref,
-                           cwd,
-                           mcp_servers_for_archetype(session.archetype),
-                           snapshot.guidance
-                         )
-                       end) do
-                  project_tuned_model(
-                    config,
-                    db,
-                    session,
-                    adapter,
-                    pointer.harness_session_id,
-                    pointer.harness_session_id,
-                    new_ref,
-                    provider
-                  )
+                case result do
+                  {:ok, switched_sid, pointer_reason} ->
+                    project_tuned_model(
+                      config,
+                      db,
+                      session,
+                      adapter,
+                      sid,
+                      switched_sid,
+                      new_ref,
+                      provider,
+                      pointer_reason
+                    )
+
+                  :next_turn ->
+                    with :ok <-
+                           project_tuned_model(
+                             config,
+                             db,
+                             session,
+                             adapter,
+                             sid,
+                             sid,
+                             new_ref,
+                             provider,
+                             nil
+                           ),
+                         do: :next_turn
+
+                  {:error, {:session_prepare_failed, reason, candidate_sid, cleanup}} ->
+                    cleanup =
+                      report_candidate_cleanup(db, candidate_sid, reason, principal, cleanup)
+
+                    {:error,
+                     ErrorDiagnostic.diagnosed(
+                       ErrorDiagnostic.classified(reason),
+                       ErrorDiagnostic.with_facts(reason,
+                         phase: "prepare",
+                         cleanup: {:node, cleanup_node(cleanup, candidate_sid)}
+                       )
+                     )}
+
+                  {:error, _reason} = error ->
+                    error
                 end
               end)
 
@@ -11231,6 +12129,20 @@ defmodule Tightbeam.Gateway do
           false -> {:error, :adapter_unavailable}
           {:error, reason} -> {:error, reason}
         end
+    end
+  end
+
+  defp defer_missing_tune_session(harness, reason) do
+    preset = Harness.module!(harness).session_config(%{}, "")
+
+    case {preset.resident_model_switch, ErrorDiagnostic.of(reason)} do
+      {:fork, %{"operation" => "session/load", "reason" => %{"code" => -32002}}} ->
+        # The same refusal can mean an empty or lost transcript, or a failed
+        # resume. Keep the pointer so the next turn can recover any history.
+        :next_turn
+
+      _ ->
+        {:error, reason}
     end
   end
 
@@ -11380,7 +12292,8 @@ defmodule Tightbeam.Gateway do
          prior_sid,
          switched_sid,
          new_ref,
-         provider
+         provider,
+         pointer_reason \\ "loaded"
        ) do
     result =
       DB.transaction(db, fn txn ->
@@ -11394,7 +12307,7 @@ defmodule Tightbeam.Gateway do
              ) do
           {:ok, _updated} ->
             if switched_sid != prior_sid do
-              Org.append_pointer_in_txn(txn, session.session_key, switched_sid, "loaded")
+              Org.append_pointer_in_txn(txn, session.session_key, switched_sid, pointer_reason)
             end
 
             {:appended, marker} =
@@ -11415,7 +12328,7 @@ defmodule Tightbeam.Gateway do
 
           {:duplicate, _current} ->
             if switched_sid != prior_sid do
-              Org.append_pointer_in_txn(txn, session.session_key, switched_sid, "loaded")
+              Org.append_pointer_in_txn(txn, session.session_key, switched_sid, pointer_reason)
             end
 
             :duplicate
@@ -11436,6 +12349,9 @@ defmodule Tightbeam.Gateway do
       {:ok, :duplicate} ->
         close_superseded_model_session(session, adapter, prior_sid, switched_sid)
         |> then(&ErrorDiagnostic.diagnosed(:ok, &1))
+
+      {:error, error} when is_nil(pointer_reason) ->
+        {:error, {:runtime_config_not_sent, error}}
 
       {:error, error} ->
         if switched_sid == prior_sid do
@@ -11572,12 +12488,142 @@ defmodule Tightbeam.Gateway do
     end
   end
 
+  # Registry routes: the catalog entry's credential provider must belong to the
+  # selected adapter. Without the flag each write path keeps its original checks.
+  defp retained_route_provider(%{model: %Model{} = current, provider: provider}, %Model{} = model) do
+    if ModelCatalog.names_same_model?(current, model), do: provider
+  end
+
+  defp retained_route_provider(_session, _model), do: nil
+
+  defp validate_catalog_model(config, host, harness, model, configured_default?, retained \\ nil)
+
+  defp validate_catalog_model(
+         config,
+         host,
+         harness,
+         %Model{} = model,
+         _configured_default?,
+         retained
+       ) do
+    Route.resolve(harness, host, model, route_target(config, host), retained)
+  end
+
+  defp validate_catalog_model(_config, host, harness, model, configured_default?, _retained) do
+    warn_dead_default(host, harness, model, configured_default?)
+    {:error, %{code: "model_unavailable", message: "model must be specified"}}
+  end
+
+  defp route_target(config, host), do: fn -> Placement.account_target(config, host) end
+
+  defp model_change_route(config, session, new_ref) do
+    if FeatureFlags.registry_routes?() do
+      validate_catalog_model(
+        config,
+        session.host,
+        session.harness,
+        new_ref,
+        false,
+        retained_route_provider(session, new_ref)
+      )
+    else
+      validate_catalog_model(session.host, session.harness, new_ref, false)
+    end
+  end
+
+  # Credential, catalog and spinup checks for a new route on `host`.
+  defp ready_route(config, db, host, harness, harness_atom, model, configured_default?) do
+    if FeatureFlags.registry_routes?() do
+      with {:ok, routed} <-
+             validate_catalog_model(config, host, harness, model, configured_default?),
+           :ok <- validate_credential(config, routed, host),
+           :ok <-
+             Spinup.ensure_ready(config, harness_atom, host, spinup_opts(config, db, routed)),
+           do: {:ok, routed}
+    else
+      with :ok <- validate_credential(config, harness, host, model),
+           {:ok, routed} <- validate_catalog_model(host, harness, model, configured_default?),
+           :ok <-
+             Spinup.ensure_ready(
+               config,
+               harness_atom,
+               host,
+               spinup_opts(config, db, harness, host, model)
+             ),
+           do: {:ok, routed}
+    end
+  end
+
+  # The in-lane re-check of a harness switch, after the lane is quiet.
+  defp recheck_route_ready(config, db, host, harness, harness_atom, model, routed) do
+    if FeatureFlags.registry_routes?() do
+      with {:ok, current_route} <-
+             Route.validate(harness, host, model, routed.provider, route_target(config, host)),
+           do:
+             Spinup.ensure_ready(
+               config,
+               harness_atom,
+               host,
+               spinup_opts(config, db, current_route)
+             )
+    else
+      Spinup.ensure_ready(
+        config,
+        harness_atom,
+        host,
+        spinup_opts(config, db, harness, host, model)
+      )
+    end
+  end
+
+  # A host move checks the destination before the workdir moves.
+  defp host_move_ready(config, db, session, host) do
+    if FeatureFlags.registry_routes?() do
+      with {:ok, route} <-
+             Route.validate(
+               session.harness,
+               host,
+               session.model,
+               session.provider,
+               route_target(config, host)
+             ),
+           do:
+             Spinup.ensure_ready(
+               config,
+               route.harness_id,
+               host,
+               spinup_opts(config, db, route)
+             )
+    else
+      Spinup.ensure_ready(
+        config,
+        Harness.parse!(session.harness).id(),
+        host,
+        spinup_opts(config, db, session.harness, host, session.model)
+      )
+    end
+  end
+
   defp routing_error(%Unroutable{} = unroutable) do
     %{code: Unroutable.code(unroutable), message: Unroutable.message(unroutable)}
   end
 
-  defp validate_credential(config, harness, machine, model) do
-    provider = selected_credential_provider(harness, machine, model)
+  defp validate_credential(config, %{credential_provider: provider}, machine),
+    do: check_credential(config, provider, machine)
+
+  defp validate_credential(config, harness, machine, model),
+    do: check_credential(config, selected_credential_provider(harness, machine, model), machine)
+
+  defp check_credential(config, :antigravity, machine) do
+    with {:ok, target} <- Placement.account_target(config, machine) do
+      Tightbeam.Harness.Antigravity.native_ready(target)
+    else
+      {:error, :unknown_host} ->
+        {:error, Placement.unknown_host_denial(machine, "antigravity")}
+    end
+  end
+
+  defp check_credential(config, provider, machine) do
     status = credential_status(config, provider, machine)
 
     case status do
@@ -12055,6 +13101,16 @@ defmodule Tightbeam.Gateway do
 
   defp selected_credential_names(_provider, _model), do: nil
 
+  defp spinup_opts(config, db, route) do
+    [
+      db: db,
+      credential_provider: route.credential_provider,
+      credential_names: route.credential_names
+    ]
+    |> maybe_put_opt(:sh, config[:sh])
+    |> maybe_put_opt(:patch_adapter, config[:patch_adapter])
+  end
+
   defp maybe_put_opt(opts, _key, nil), do: opts
   defp maybe_put_opt(opts, key, value), do: Keyword.put(opts, key, value)
 
@@ -12127,13 +13183,21 @@ defmodule Tightbeam.Gateway do
     prior = if p[:idempotency_key], do: Idempotency.get(db, owner, "retire", p.idempotency_key)
 
     cond do
-      prior && prior.session_key == call.session_key ->
+      p[:dry_run] == true ->
+        retire_preview(config, db, owner, call)
+
+      prior && prior.session_key == call.session_key && p[:acknowledge_loss] != true ->
         retired_keys = retired_subtree_keys(db, call.session_key)
 
         kept_descendants =
           retirement_move_replay(db, call.session_key, owner, p[:idempotency_key])
 
-        %{deleted_session_key: call.session_key, retired_session_keys: retired_keys, deferred: []}
+        %{
+          deleted_session_key: call.session_key,
+          retired_session_keys: retired_keys,
+          retired_sessions: Enum.map(retired_keys, &retired_workspace_entry(config, db, &1)),
+          deferred: []
+        }
         |> maybe_put_kept_descendants(kept_descendants)
         |> then(&retire_replay_observation(db, call, &1))
 
@@ -12150,7 +13214,7 @@ defmodule Tightbeam.Gateway do
             }
 
           %{owner_user_id: ^owner} = session ->
-            if session.state == "active" do
+            if session.state == "active" and p[:acknowledge_loss] != true do
               principal = retirement_principal_ref(call.principal)
               retirement_request_id = "rtr_" <> Tightbeam.Id.uuid4()
 
@@ -12241,9 +13305,12 @@ defmodule Tightbeam.Gateway do
                 %{
                   deleted_session_key: session.session_key,
                   retired_session_keys: Enum.map(result.retired, & &1.session_key),
+                  retired_sessions:
+                    Enum.map(result.retired, &retired_workspace_entry(config, db, &1.session_key)),
                   deferred: result.deferred
                 }
                 |> maybe_put_kept_descendants(result.kept_descendants)
+                |> maybe_put_retired_rules(result[:saved_rules])
                 |> then(fn response ->
                   if result[:unfinished_retirement],
                     do: Map.put(response, :unfinished_retirement, result.unfinished_retirement),
@@ -12251,21 +13318,140 @@ defmodule Tightbeam.Gateway do
                 end)
               end
             else
-              retire_replay_observation(
-                db,
-                call,
-                %{
-                  deleted_session_key: session.session_key,
-                  retired_session_keys: [],
-                  deferred: []
-                }
-              )
+              retired_workspace_response(config, db, call, session, p[:acknowledge_loss] == true)
             end
 
           _ ->
             %{code: "not_found"}
         end
     end
+  end
+
+  # Retiring an already-retired session reports the work its workspace
+  # cleanup is holding back, and `acknowledge_loss` lets that cleanup delete it.
+  defp retired_workspace_response(config, db, call, session, acknowledge?) do
+    keys = [session.session_key | retired_subtree_keys(db, session.session_key)] |> Enum.uniq()
+
+    held =
+      Enum.flat_map(keys, fn key ->
+        db
+        |> WorkspaceCleanup.held_losses(key)
+        |> Enum.map(
+          &Map.merge(&1, %{"session_key" => key, "display_name" => retired_display_name(db, key)})
+        )
+      end)
+
+    cond do
+      acknowledge? and held == [] ->
+        %{code: "invalid", message: "no held workspace losses to acknowledge"}
+
+      acknowledge? ->
+        by = retirement_principal_ref(call.principal)
+        Enum.each(keys, &WorkspaceCleanup.acknowledge(db, &1, by))
+        workspace_response(config, db, call, session, keys, %{acknowledged_losses: held})
+
+      held != [] ->
+        workspace_response(config, db, call, session, keys, %{held_losses: held})
+
+      true ->
+        workspace_response(config, db, call, session, keys, %{})
+    end
+  end
+
+  # Retire returns before any workspace is touched: cleanup is queued and runs
+  # one session at a time. Each entry says where the workdir is and how its
+  # cleanup stands (queued, held, blocked, completed).
+  defp retired_workspace_entry(config, db, key) do
+    session = Org.get(db, key)
+
+    workdir =
+      try do
+        Tightbeam.Placement.workdir_path(config, session)
+      rescue
+        _ -> nil
+      end
+
+    status = WorkspaceCleanup.status(db, key) || %{cleanup: "queued", reasons: []}
+
+    archive_path =
+      if status.cleanup == "completed",
+        do: status[:archive_path],
+        else: status[:archive_path] || WorkspaceCleanup.projected_archive(config, db, session)
+
+    Map.merge(status, %{
+      session_key: key,
+      display_name: session && session.display_name,
+      host: session && session.host,
+      workdir: workdir,
+      archive_host: session && session.host,
+      archive_path: archive_path
+    })
+  end
+
+  defp retired_display_name(db, key) do
+    case Org.get(db, key) do
+      %{display_name: name} -> name
+      _ -> nil
+    end
+  end
+
+  # Read-only. Shows the blast radius of a retire: every session it would
+  # remove (with what its workspace scan finds on its own host), every
+  # session it would keep, and whether it would refuse without
+  # --keep-open-descendants. Nothing is written.
+  defp retire_preview(config, db, owner, call) do
+    case Org.get(db, call.session_key) do
+      %{owner_user_id: ^owner, is_built_in: true} ->
+        %{
+          code: "denied",
+          message:
+            "main sessions are permanent — they are the fallback for roles and user references"
+        }
+
+      %{owner_user_id: ^owner, state: "active"} ->
+        {:ok, {plan, saved_rules}} =
+          DB.transaction(db, fn txn ->
+            plan = retirement_plan_in_txn(txn, call.session_key, owner, true)
+            keys = Enum.map(plan.retired, & &1.session_key)
+            {plan, Tightbeam.SavedRules.anchored_to(txn, keys)}
+          end)
+
+        scans =
+          WorkspaceCleanup.preview(config, db, Enum.map(plan.retired, & &1.session_key))
+
+        %{
+          dry_run: true,
+          session_key: call.session_key,
+          would_retire: scans,
+          would_keep: Enum.map(plan.kept, &session_details/1),
+          would_keep_protected_roots: Enum.map(plan.frontiers, &protected_descendant_details/1),
+          requires_keep_open_descendants: plan.frontiers != [],
+          sessions_with_held_work: Enum.count(scans, &(&1.losses != []))
+        }
+        |> maybe_put_retired_rules(saved_rules)
+
+      %{owner_user_id: ^owner} = session ->
+        retired_workspace_response(config, db, call, session, false)
+
+      _ ->
+        %{code: "not_found"}
+    end
+  end
+
+  defp workspace_response(config, db, call, session, keys, extra) do
+    retire_replay_observation(
+      db,
+      call,
+      Map.merge(
+        %{
+          deleted_session_key: session.session_key,
+          retired_session_keys: [],
+          retired_sessions: Enum.map(keys, &retired_workspace_entry(config, db, &1)),
+          deferred: []
+        },
+        extra
+      )
+    )
   end
 
   defp retire_withdraw_result(db, call) do
@@ -12386,6 +13572,7 @@ defmodule Tightbeam.Gateway do
           end)
 
         retired = Enum.reject(active_subtree, &MapSet.member?(kept_keys, &1.session_key))
+        kept = Enum.filter(active_subtree, &MapSet.member?(kept_keys, &1.session_key))
 
         if protected != [] and not keep_open_descendants? do
           %{
@@ -12403,6 +13590,7 @@ defmodule Tightbeam.Gateway do
             owner: owner,
             keep_open_descendants: keep_open_descendants?,
             retired: retired,
+            kept: kept,
             frontiers: frontiers,
             accountable_parent: accountable_parent
           }
@@ -12563,6 +13751,11 @@ defmodule Tightbeam.Gateway do
     walk.(walk, root_key)
   end
 
+  defp maybe_put_retired_rules(result, rules) when rules in [nil, []], do: result
+
+  defp maybe_put_retired_rules(result, rules),
+    do: Map.put(result, :saved_rules_without_anchor, rules)
+
   defp retire_cascade_in_txn(
          txn,
          plan,
@@ -12588,7 +13781,9 @@ defmodule Tightbeam.Gateway do
       end)
 
     if leased == [] do
-      Tightbeam.Retirements.retiring_in_txn(txn, Enum.map(subtree, & &1.session_key))
+      keys = Enum.map(subtree, & &1.session_key)
+      saved_rules = Tightbeam.SavedRules.anchored_to(txn, keys)
+      Tightbeam.Retirements.retiring_in_txn(txn, keys)
 
       kept_descendants =
         Enum.flat_map(plan.frontiers, fn frontier ->
@@ -12620,7 +13815,7 @@ defmodule Tightbeam.Gateway do
       retired =
         Enum.map(subtree, fn member ->
           assignments =
-            retire_session_in_txn(
+            Org.retire_member_in_txn(
               txn,
               member.session_key,
               owner,
@@ -12633,13 +13828,7 @@ defmodule Tightbeam.Gateway do
 
       # Resolve receivers only after the whole retiring set is inactive. A
       # parent retiring in this transaction cannot take its child's conversation.
-      Enum.each(retired, fn member ->
-        Txn.handoff(
-          txn,
-          Tightbeam.HarklightWakes,
-          Tightbeam.HarklightWakes.retirement_handoff_in_txn(txn, member.session_key)
-        )
-      end)
+      Org.finish_retirement_group_in_txn(txn, Enum.map(retired, & &1.session_key))
 
       retired
       |> Enum.flat_map(& &1.assignments)
@@ -12648,7 +13837,12 @@ defmodule Tightbeam.Gateway do
       |> Enum.uniq()
       |> Enum.each(&Tightbeam.WorkItemSummary.publish_change_in_txn(txn, &1, call))
 
-      %{retired: retired, deferred: [], kept_descendants: kept_descendants}
+      %{
+        retired: retired,
+        deferred: [],
+        kept_descendants: kept_descendants,
+        saved_rules: saved_rules
+      }
     else
       deadline = Enum.max_by(leased, & &1.hard_deadline).hard_deadline
 
@@ -12735,19 +13929,6 @@ defmodule Tightbeam.Gateway do
   defp retire_intent_wake_id(root_key, session_key) do
     digest = :crypto.hash(:sha256, root_key <> "\0" <> session_key) |> Base.encode16(case: :lower)
     "w_retire_" <> digest
-  end
-
-  defp retire_session_in_txn(
-         txn,
-         session_key,
-         owner,
-         principal,
-         drain_reason
-       ) do
-    assignments = Assignments.interrupt_for_retire_in_txn(txn, session_key, owner, principal)
-    Org.retire_in_txn(txn, session_key, principal, defer_harklight: true)
-    Ledger.drain_queued_for_retire_in_txn(txn, session_key, drain_reason)
-    assignments
   end
 
   # Retire durability owns the ordering: every DB transition commits before
@@ -12925,7 +14106,22 @@ defmodule Tightbeam.Gateway do
   end
 
   # The built-in Main stream is seeded on the gateway's own host (see
-  # `Wire.Socket.seed_main_stream/2`), so that is the catalog to read.
+  # `Wire.Socket.seed_main_stream/2`), so that is the catalog to read. With
+  # registry routes the seed resolves its own route; this derived provider is
+  # that route's provider, so it adds no separate claim to verify.
+  defp default_seed_provider(config, module, ref) do
+    if FeatureFlags.registry_routes?() do
+      defaults = %{harness: module, model: ref, base_dir: config.base_dir}
+
+      case Route.from_defaults(defaults, Placement.local_host_name()) do
+        {:ok, route} -> route.provider
+        {:error, _denial} -> nil
+      end
+    else
+      default_seed_provider(module, ref)
+    end
+  end
+
   defp default_seed_provider(module, ref) do
     case ModelCatalog.entry(Placement.local_host_name(), module.wire_name(), ref) do
       {%{provider: provider}, _health} -> Atom.to_string(provider)
@@ -12976,6 +14172,18 @@ defmodule Tightbeam.Gateway do
   end
 
   defp error_sentence(reason), do: inspect(reason)
+
+  @doc false
+  def recorded_turn_failure_sentence(error) when is_binary(error) do
+    case JSON.decode(error) do
+      {:ok, reason} when is_map(reason) -> error_sentence(reason)
+      _ -> error
+    end
+  rescue
+    _ -> error
+  end
+
+  def recorded_turn_failure_sentence(nil), do: "reason unrecorded"
 
   defp append_turn_failed_marker(db, session_key, reason),
     do: append_turn_failed_marker(db, session_key, reason, false)

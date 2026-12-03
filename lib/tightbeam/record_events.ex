@@ -287,7 +287,23 @@ defmodule Tightbeam.RecordEvents do
     end
   end
 
-  defp ensure_schema_in_txn(%Txn{} = txn) do
+  @doc false
+  def upgrade_shape(%Txn{} = txn) do
+    case stage_one_state(txn) do
+      {[], :absent, :absent} ->
+        :predecessor
+
+      {rows, :valid, :valid} when length(rows) == map_size(@activation_keys) ->
+        validate_activation_rows!(rows)
+        :current
+
+      state ->
+        raise ShapeError,
+          message: "incompatible record-event feed stage-one shape: #{inspect(state)}"
+    end
+  end
+
+  defp stage_one_state(txn) do
     activation_rows =
       Txn.q(
         txn,
@@ -298,17 +314,13 @@ defmodule Tightbeam.RecordEvents do
     messages_column = record_event_ids_column(txn, "messages")
     wakes_column = record_event_ids_column(txn, "wakes")
 
-    case {activation_rows, messages_column, wakes_column} do
-      {[], :absent, :absent} ->
-        activate_stage_one_in_txn(txn)
+    {activation_rows, messages_column, wakes_column}
+  end
 
-      {rows, :valid, :valid} when length(rows) == map_size(@activation_keys) ->
-        validate_activation_rows!(rows)
-        :already_active
-
-      state ->
-        raise ShapeError,
-          message: "incompatible record-event feed stage-one shape: #{inspect(state)}"
+  defp ensure_schema_in_txn(%Txn{} = txn) do
+    case upgrade_shape(txn) do
+      :predecessor -> activate_stage_one_in_txn(txn)
+      :current -> :already_active
     end
   end
 

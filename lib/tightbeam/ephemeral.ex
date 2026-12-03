@@ -142,36 +142,7 @@ defmodule Tightbeam.Ephemeral do
   # R2.2: the terminal CAS owns retirement, including failed and canceled turns.
   def retire_in_txn(txn, key) do
     if session?(txn, key) do
-      Tightbeam.Retirements.retiring_in_txn(txn, [key])
-
-      Txn.q(
-        txn,
-        """
-        UPDATE sessions SET state='retired', mechanicalStatus='idle', updatedAt=MAX(updatedAt+1,?2)
-        WHERE sessionKey=?1 AND state='active'
-        """,
-        [key, System.system_time(:millisecond)]
-      )
-
-      retired? = Txn.changes(txn) == 1
-
-      Tightbeam.Retirements.session_retired_in_txn(txn, key)
-
-      if retired? do
-        Txn.handoff(
-          txn,
-          Tightbeam.HarklightWakes,
-          Tightbeam.HarklightWakes.retirement_handoff_in_txn(txn, key)
-        )
-      end
-
-      Tightbeam.SentinelSubscriptions.end_session_in_txn(txn, key)
-
-      session = Org.get_in_txn(txn, key)
-
-      Tightbeam.Firehose.Publisher.committed_in_txn(txn, "session.retired", session, %{
-        "sessionKey" => key
-      })
+      Org.retire_in_txn(txn, key, "process:tightbeam", mode: :ephemeral)
     end
 
     :ok

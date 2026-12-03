@@ -13,8 +13,17 @@ defmodule GuardDispatchIdentityRefresh do
   alias Tightbeam.{DB, Gateway, Identity, Ledger, Model, NoticeBatcher, Org, Placement, Wakes}
   alias Tightbeam.GatewayTurnFixture.{AdapterStub, CoordinatorStub}
 
+  # The engineering bundle is no longer shipped; learn it from the test fixture root.
+  @fixture_kungfu Path.expand("fixtures/kungfu", __DIR__)
+
+  # Hang bound for every wait and synchronous call in this proof; it stays
+  # inside the test's 180s ExUnit timeout.
+  @hang_bound_ms 60_000
+
   def run do
     Tightbeam.GuardGatewayFixture.run!(fn %{base: base, db: db, config: config} ->
+      Application.put_env(:tightbeam, :kungfu_bundle_root_dir, @fixture_kungfu)
+
       assert {:ok, candidate} = Identity.learn!(base, "agentic-engineering", "test")
       assert {:ok, _revision} = Identity.publish_live!(base, candidate)
       Tightbeam.Archetypes.load!(base)
@@ -91,7 +100,7 @@ defmodule GuardDispatchIdentityRefresh do
         assert Org.get(db, session.session_key).identity_revision == first
 
         assert Ledger.finish(db, busy.seq, "delivered", nil, owner_lease: busy.owner_lease)
-        :ok = Wakes.fire_due(scheduler)
+        :ok = Wakes.fire_due(scheduler, @hang_bound_ms)
         queued = run_next!(db, runner, adapter, session.session_key)
         assert assignment_id(db, queued)
         assert Org.get(db, session.session_key).identity_revision == second
@@ -127,7 +136,7 @@ defmodule GuardDispatchIdentityRefresh do
                  })
 
         assert File.read!(skill) == "second served revision"
-        :ok = Wakes.fire_due(scheduler)
+        :ok = Wakes.fire_due(scheduler, @hang_bound_ms)
         wake_turn = run_next!(db, runner, adapter, session.session_key)
         assert assignment_id(db, wake_turn) == assignment_id
         assert Org.get(db, session.session_key).identity_revision == third
@@ -135,14 +144,21 @@ defmodule GuardDispatchIdentityRefresh do
 
         fourth = publish_skill!(base, "fourth served revision")
 
-        {first_assignment, first_wake} =
-          assign_and_wake!(handlers, session.session_key, "mixed batch assignment brief")
+        # Both immediate wakes must be registered before the scheduler can batch them.
+        :ok = :sys.suspend(scheduler, @hang_bound_ms)
 
-        {second_assignment, second_wake} =
-          assign_and_wake!(handlers, session.session_key, "another assignment notice")
+        {{first_assignment, first_wake}, {second_assignment, second_wake}} =
+          try do
+            {
+              assign_and_wake!(handlers, session.session_key, "mixed batch assignment brief"),
+              assign_and_wake!(handlers, session.session_key, "another assignment notice")
+            }
+          after
+            :ok = :sys.resume(scheduler, @hang_bound_ms)
+          end
 
         assert first_assignment != second_assignment
-        :ok = Wakes.fire_due(scheduler)
+        :ok = Wakes.fire_due(scheduler, @hang_bound_ms)
         mixed_turn = run_next!(db, runner, adapter, session.session_key)
         assert assignment_id(db, mixed_turn) == nil
 
@@ -223,12 +239,12 @@ defmodule GuardDispatchIdentityRefresh do
     task = Task.async(fn -> runner.(Map.put(turn, :session_key, session_key)) end)
 
     try do
-      assert_receive {:prompt_started, ^adapter}, 60_000
-      assert_receive {:prompt_content, prompt}, 60_000
+      assert_receive {:prompt_started, ^adapter}, @hang_bound_ms
+      assert_receive {:prompt_content, prompt}, @hang_bound_ms
       assert prompt =~ "Tightbeam identity files were refreshed to revision"
       assert prompt =~ "Re-read your Tightbeam skills before working."
       send(adapter, :continue_prompt)
-      assert {:ok, %{record_in_txn: record}} = Task.await(task, 60_000)
+      assert {:ok, %{record_in_txn: record}} = Task.await(task, @hang_bound_ms)
       :ok = Tightbeam.GatewayTurnFixture.commit_success!(db, turn, record)
       turn
     after

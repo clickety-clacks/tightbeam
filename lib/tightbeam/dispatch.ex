@@ -16,7 +16,8 @@ defmodule Tightbeam.Dispatch do
 
   Rules evaluate each call before its handler runs. Handler database writes
   record an identity audit in their transaction. Dispatch records remaining
-  audits and publication asynchronously for successful reads.
+  audits and publication asynchronously for successful reads, outside the
+  database owner's queue (`Tightbeam.DispatchAudit`).
   Read audits contain identity and verb rather than the returned content.
   """
 
@@ -25,6 +26,7 @@ defmodule Tightbeam.Dispatch do
   alias Tightbeam.{
     Assignments,
     DB,
+    DispatchAudit,
     ErrorDiagnostic,
     Escalation,
     EventLog,
@@ -64,11 +66,11 @@ defmodule Tightbeam.Dispatch do
 
   @type handlers :: %{optional(String.t()) => handler()}
 
-  @read_verbs ~w(facts-read fact-demand fact-producers artifact-content-fetch artifact-get artifacts mementos decision-requests
-    decision-request host-env-list sentinel-list sentinel-events sentinel-subscriptions identity-status kungfu-list harness-processes
+  @read_verbs ~w(facts-read fact-demand fact-producers artifact-content-fetch artifact-content-capacity artifact-get artifacts mementos decision-requests
+    decision-request holder-prod-report host-env-list sentinel-list sentinel-events sentinel-subscriptions identity-status kungfu-list harness-processes
     role-list breathing work-item-get work-item-trace transcript execution-map execution-map-select
     toplines topline topline-placement-list work-item-list attests check-attest assignment-get assignments inspect
-    harness-health-evidence-other)
+    harness-health-evidence-other people-wait)
 
   @db_transaction_diagnostic_fields ~w(
     kind operation origin phase cause reasonCause exception cleanup
@@ -196,6 +198,10 @@ defmodule Tightbeam.Dispatch do
         best_effort_denial(db, verb, origin, principal, session_key, error)
         {:error, error}
 
+      prepared when verb == "memento-set" ->
+        # The single write evaluates and spends its approval in its transaction.
+        dispatch_to_handler(db, handlers, prepared, verb, origin, principal, session_key)
+
       prepared ->
         dispatch_prepared_through_rail(
           db,
@@ -238,55 +244,6 @@ defmodule Tightbeam.Dispatch do
     Enum.each(to_close, &close(db, &1))
 
     case decision do
-      {:deny, error} ->
-        best_effort_denial(db, verb, origin, principal, session_key, error)
-        {:error, error}
-
-      {:remedy, statute, ref, error} ->
-        outcome = RailRemedy.fire(db, handlers, statute, ref, call)
-
-        if Map.get(statute.remedy, :accountable_notice, false) and verb == "attest" and
-             call.params[:kind] == "completion" and notice_routed?(outcome) do
-          # An accountable-notice remedy keeps the assignment open, but it does
-          # not erase the holder's completion report. The remedy's notice is
-          # stored before the handler records it.
-          dispatch_to_handler(
-            db,
-            handlers,
-            Map.put(call, :review_pending, true),
-            verb,
-            origin,
-            principal,
-            session_key
-          )
-        else
-          error = remedy_error(error, outcome)
-          best_effort_denial(db, verb, origin, principal, session_key, error)
-          {:error, error}
-        end
-
-      {:escalate, statute, ctx, dr_id} ->
-        outcome =
-          case dr_id do
-            nil -> Escalation.escalate(db, call, statute, Map.put(ctx, :dr_id, nil))
-            id -> {:decision_pending, id}
-          end
-
-        best_effort_denial(db, verb, origin, principal, session_key, ctx.error)
-        outcome
-
-      # A sensor malfunction denies AND summons (§A3). The caller gets the denial it
-      # already got — never `{:decision_pending, _}` — while the escalation engine opens
-      # the request that puts a mind on the sensor. The episode key in `ctx` is what
-      # makes the one-open-request index dedupe on the CONDITION, so a retry loop cannot
-      # storm the engine. The deny is settled FIRST and the summons is `summon/4`, which
-      # cannot raise: the summons is subordinate to the deny (§B3), so an unreachable
-      # mind is a recorded gap and never a crashed call.
-      {:deny_escalate, statute, ctx} ->
-        best_effort_denial(db, verb, origin, principal, session_key, ctx.error)
-        :ok = RailEpisodes.summon(db, call, statute, Map.put(ctx, :dr_id, nil))
-        {:error, ctx.error}
-
       :allow ->
         consumed = Enum.map(to_consume, &{&1, Escalation.consume(db, &1, verb, origin)})
 
@@ -310,6 +267,72 @@ defmodule Tightbeam.Dispatch do
             best_effort_denial(db, verb, origin, principal, session_key, error)
             {:error, error}
         end
+
+      refusal ->
+        continue_with_notice = fn ->
+          dispatch_to_handler(
+            db,
+            handlers,
+            Map.put(call, :review_pending, true),
+            verb,
+            origin,
+            principal,
+            session_key
+          )
+        end
+
+        dispatch_rule_refusal(db, handlers, call, refusal, continue_with_notice)
+    end
+  end
+
+  defp dispatch_rule_refusal(db, handlers, call, refusal, continue_with_notice) do
+    deny = fn error ->
+      best_effort_denial(
+        db,
+        call.verb,
+        call.origin,
+        Map.get(call, :principal),
+        Map.get(call, :session_key),
+        error
+      )
+
+      {:error, error}
+    end
+
+    case refusal do
+      {:deny, error} ->
+        deny.(error)
+
+      {:remedy, statute, ref, error} ->
+        outcome = RailRemedy.fire(db, handlers, statute, ref, call)
+
+        if is_function(continue_with_notice, 0) and
+             Map.get(statute.remedy, :accountable_notice, false) and
+             call.verb == "attest" and call.params[:kind] == "completion" and
+             notice_routed?(outcome) do
+          # Only a host refusal can continue into the handler to record a
+          # review-pending completion. A rolled-back write stays refused.
+          continue_with_notice.()
+        else
+          deny.(remedy_error(error, outcome))
+        end
+
+      {:escalate, statute, ctx, dr_id} ->
+        outcome =
+          case dr_id do
+            nil -> Escalation.escalate(db, call, statute, Map.put(ctx, :dr_id, nil))
+            id -> {:decision_pending, id}
+          end
+
+        deny.(ctx.error)
+        outcome
+
+      {:deny_escalate, statute, ctx} ->
+        # A sensor malfunction denies the call and summons a decision maker
+        # separately. Keep the denial as the caller's result.
+        denial = deny.(ctx.error)
+        :ok = RailEpisodes.summon(db, call, statute, Map.put(ctx, :dr_id, nil))
+        denial
     end
   end
 
@@ -379,6 +402,12 @@ defmodule Tightbeam.Dispatch do
           end
 
         case invoke_with_audit(handler, handler_call) do
+          {:returned, {:memento_admission, admitted_call, refusal, to_close}} ->
+            # The handler has rolled back. Enact the rule effects using the
+            # refused write's context while keeping the host call refused.
+            close_rule_effects(db, handlers, to_close)
+            dispatch_rule_refusal(db, handlers, admitted_call, refusal, nil)
+
           {:returned, %{code: _} = error} ->
             # A denial's diagnostic is caller evidence, like a crash's stack below:
             # the audit row and the firehose keep the denial's existing shape.
@@ -442,6 +471,16 @@ defmodule Tightbeam.Dispatch do
                   principal
                 )
             else
+              read? = verb in @read_verbs
+
+              # A read changes no state, so its notice is the observation alone
+              # and its result is never sent to the database owner.
+              handoff =
+                if read?,
+                  do: &Publisher.observed_accepted_in_txn(&1, publisher_call),
+                  else:
+                    &Publisher.accepted_in_txn(&1, publisher_call, caller_only_stripped(result))
+
               :ok =
                 append_event_with_handoff(
                   db,
@@ -451,8 +490,8 @@ defmodule Tightbeam.Dispatch do
                   session_key,
                   payload,
                   principal,
-                  &Publisher.accepted_in_txn(&1, publisher_call, caller_only_stripped(result)),
-                  verb in @read_verbs
+                  handoff,
+                  read?
                 )
             end
 
@@ -570,22 +609,27 @@ defmodule Tightbeam.Dispatch do
           handoff.(txn)
         end)
     else
-      if DB.overloaded?(db) do
-        Logger.warning("dispatch audit for #{verb} skipped: database overloaded")
-      else
-        side_task = fn txn ->
-          record.(txn)
-          if handoff, do: handoff.(txn), else: :ok
-        end
-
-        GenServer.cast(
-          db,
-          {:dispatch_audit, side_task, System.monotonic_time(:millisecond) + 2_000}
-        )
+      side_task = fn txn ->
+        record.(txn)
+        if handoff, do: handoff.(txn), else: :ok
       end
+
+      if not async or DispatchAudit.record(db, verb, side_task) == :no_process,
+        do: queue_audit(db, verb, side_task)
     end
 
     :ok
+  end
+
+  defp queue_audit(db, verb, side_task) do
+    if DB.overloaded?(db) do
+      Logger.warning("dispatch audit for #{verb} skipped: database overloaded")
+    else
+      GenServer.cast(
+        db,
+        {:dispatch_audit, side_task, System.monotonic_time(:millisecond) + 2_000}
+      )
+    end
   end
 
   defp identity_invocation_id(call, verb, origin) do

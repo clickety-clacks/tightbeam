@@ -1,14 +1,39 @@
 defmodule Tightbeam.SessionCustodyTransfer do
   @moduledoc "Operator transfer of current session custody without changing origin records."
 
-  alias Tightbeam.{DB, EventLog, Idempotency, Org, SessionReparent, Wakes}
+  alias Tightbeam.{DB, EventLog, Idempotency, Org, SessionReparent, Wakes, WorkItemSummary}
   alias Tightbeam.DB.Txn
 
   defmodule Refusal do
     defexception [:code]
   end
 
-  def handle(db, %{principal: {:user, owner}, params: params}) do
+  def handle(db, %{principal: {:user, owner}} = call), do: handle_owner(db, owner, call)
+
+  def handle(db, %{principal: {:session, caller}} = call) do
+    case DB.transaction(db, fn txn ->
+           case Txn.q(txn, "SELECT ownerUserId FROM sessions WHERE sessionKey=?1", [caller]) do
+             [[owner]] -> handle_owner_in_txn(txn, owner, call)
+             _ -> refusal("not_authorized")
+           end
+         end) do
+      {:ok, result} -> result
+      {:error, %Refusal{code: code}} -> refusal(code)
+      {:error, error} -> raise error
+    end
+  end
+
+  def handle(_db, _call), do: refusal("user_principal_required")
+
+  defp handle_owner(db, owner, call) do
+    case DB.transaction(db, &handle_owner_in_txn(&1, owner, call)) do
+      {:ok, result} -> result
+      {:error, %Refusal{code: code}} -> refusal(code)
+      {:error, error} -> raise error
+    end
+  end
+
+  defp handle_owner_in_txn(txn, owner, %{params: params} = call) do
     source = params[:from_session_key]
     target = params[:to_session_key]
     parent = params[:parent_session_key]
@@ -16,21 +41,24 @@ defmodule Tightbeam.SessionCustodyTransfer do
 
     if valid_key?(key) and valid_session?(source) and valid_session?(target) and
          (is_nil(parent) or valid_session?(parent)) do
-      case DB.transaction(db, &transfer_in_txn(&1, owner, source, target, parent, key)) do
-        {:ok, result} -> result
-        {:error, %Refusal{code: code}} -> refusal(code)
-        {:error, error} -> raise error
-      end
+      transfer_in_txn(txn, owner, source, target, parent, key, call)
     else
       refusal("invalid_message")
     end
   end
 
-  def handle(_db, _call), do: refusal("user_principal_required")
+  defp principal_ref({:user, owner}), do: "user:" <> owner
+  defp principal_ref({:session, caller}), do: "session:" <> caller
 
-  defp transfer_in_txn(txn, owner, source, target, parent, key) do
+  defp fingerprint_fields(%{principal: {:user, _}}, owner, source, target, parent),
+    do: [owner, source, target, parent]
+
+  defp fingerprint_fields(call, owner, source, target, parent),
+    do: [principal_ref(call.principal), owner, source, target, parent]
+
+  defp transfer_in_txn(txn, owner, source, target, parent, key, call) do
     fingerprint =
-      :crypto.hash(:sha256, JSON.encode!([owner, source, target, parent]))
+      :crypto.hash(:sha256, JSON.encode!(fingerprint_fields(call, owner, source, target, parent)))
       |> Base.encode16(case: :lower)
 
     case Idempotency.custody_result_in_txn(txn, owner, key) do
@@ -38,20 +66,26 @@ defmodule Tightbeam.SessionCustodyTransfer do
         response
 
       nil ->
-        transfer_new_in_txn(txn, owner, source, target, parent, key, fingerprint)
+        transfer_new_in_txn(txn, owner, source, target, parent, key, fingerprint, call)
 
       _ ->
         refusal("idempotency_conflict")
     end
   end
 
-  defp transfer_new_in_txn(txn, owner, source, target, parent, key, fingerprint) do
+  defp transfer_new_in_txn(txn, owner, source, target, parent, key, fingerprint, call) do
     if source == target, do: raise(Refusal, code: "no_change")
 
     active_owner_host!(txn, source, owner)
     target_host = active_owner_host!(txn, target, owner)
 
     selected = %{
+      work_items:
+        ids(
+          txn,
+          "SELECT id FROM work_items WHERE deliveryOwnerSessionKey=?1 AND state='open' ORDER BY createdAt,id",
+          [source]
+        ),
       holders:
         ids(
           txn,
@@ -164,7 +198,7 @@ defmodule Tightbeam.SessionCustodyTransfer do
     # A parent correction sees the source's held assignments before custody
     # moves. Both operations share this transaction and its replay key.
     if parent do
-      case SessionReparent.apply_in_txn(txn, owner, %{
+      case SessionReparent.apply_caller_in_txn(txn, call.principal, %{
              session_key: source,
              parent_session_key: parent,
              idempotency_key: "custody:" <> fingerprint
@@ -179,6 +213,15 @@ defmodule Tightbeam.SessionCustodyTransfer do
       txn,
       selected.holders,
       "UPDATE assignments SET holderKey=?2 WHERE id=?1 AND holderKey=?3 AND state='open'",
+      [target, source]
+    )
+
+    Tightbeam.HolderProd.custody_changed_in_txn(txn, selected.holders, at)
+
+    update_ids!(
+      txn,
+      selected.work_items,
+      "UPDATE work_items SET deliveryOwnerSessionKey=?2 WHERE id=?1 AND deliveryOwnerSessionKey=?3 AND state='open'",
       [target, source]
     )
 
@@ -211,9 +254,18 @@ defmodule Tightbeam.SessionCustodyTransfer do
     )
 
     Enum.each(selected.wakes, fn wake_id ->
-      case Wakes.readdress_pending_in_txn(txn, wake_id, target) do
-        {:ok, _wake} -> :ok
-        {:error, reason} -> raise Refusal, code: "wake_readdress_failed:#{inspect(reason)}"
+      wake = Wakes.get_in_txn(txn, wake_id)
+
+      unless wake.state == "canceled" and Tightbeam.HolderProd.own_notice?(wake) do
+        preserve_gate =
+          wake.condition_kind == "escalation-ruled" and wake.condition_scope in selected.raisers
+
+        case Wakes.readdress_pending_in_txn(txn, wake_id, target,
+               preserve_target_gate: preserve_gate
+             ) do
+          {:ok, _wake} -> :ok
+          {:error, reason} -> raise Refusal, code: "wake_readdress_failed:#{inspect(reason)}"
+        end
       end
     end)
 
@@ -238,13 +290,34 @@ defmodule Tightbeam.SessionCustodyTransfer do
       [target, source, at]
     )
 
+    if Tightbeam.WaitLinks.enabled?() do
+      Enum.each(selected.raisers ++ selected.expecters, fn id ->
+        Tightbeam.Escalation.publish_wait_source_in_txn(
+          txn,
+          Tightbeam.Escalation.raw_by_id_in_txn(txn, id)
+        )
+      end)
+
+      Enum.each(selected.disposers, fn id ->
+        [[assignment_id]] =
+          Txn.q(txn, "SELECT assignmentId FROM assignment_cannot_proceed WHERE id=?1", [id])
+
+        Tightbeam.WaitLinks.publish_source_change_in_txn(txn, nil, assignment_id)
+      end)
+    end
+
+    Enum.each(selected.work_items, fn item_id ->
+      Wakes.readdress_accountability_notices_in_txn(txn, item_id)
+      WorkItemSummary.publish_change_in_txn(txn, item_id, call)
+    end)
+
     after_state = snapshot(txn, source, selected, captured)
 
     if before == after_state, do: raise(Refusal, code: "no_change")
 
     response = %{
       "eventId" => event,
-      "principal" => "user:" <> owner,
+      "principal" => principal_ref(call.principal),
       "fromSessionKey" => source,
       "toSessionKey" => target,
       "parentSessionKey" => parent,
@@ -287,6 +360,24 @@ defmodule Tightbeam.SessionCustodyTransfer do
   defp snapshot(txn, source, selected, captured) do
     %{
       "currentParent" => Org.current_parent(txn, source),
+      "workItems" =>
+        rows_for(
+          txn,
+          "work_items",
+          "id,deliveryOwnerSessionKey,createdByUser,createdBySession,state",
+          "id",
+          selected.work_items
+        )
+        |> Enum.map(fn row ->
+          [[version]] =
+            Txn.q(
+              txn,
+              "SELECT COALESCE((SELECT rowVersion FROM work_item_versions WHERE workItemId=work_items.id),createdAt) FROM work_items WHERE id=?1",
+              [row["id"]]
+            )
+
+          Map.put(row, "rowVersion", version)
+        end),
       "coordinationParents" =>
         Map.new(selected.holders, fn id ->
           {id, SessionReparent.current_coordination_parent(txn, id)}

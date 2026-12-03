@@ -7,6 +7,7 @@ defmodule Tightbeam.Acp.AdapterTest do
   alias Tightbeam.Acp.Adapter
   alias Tightbeam.{Archetypes, DB, Devices, Identity, Ledger, Projection, TurnEvents}
   alias Tightbeam.Firehose.Hub
+  alias Tightbeam.Harness.Antigravity
   alias Tightbeam.Model
   alias Tightbeam.ErrorDiagnostic
 
@@ -66,6 +67,8 @@ defmodule Tightbeam.Acp.AdapterTest do
       send(owner, {:matching_fired, fact_id, resident?})
       {:reply, :ok, state}
     end
+
+    @impl true
   end
 
   # The defect this refactor exists to fix, in one assertion. A vendor
@@ -223,6 +226,7 @@ defmodule Tightbeam.Acp.AdapterTest do
   const capturePath = process.argv[2];
   const failMode = process.argv[3] || "none";
   const gateMode = process.argv[4] || "none";
+  const syntheticWorkspace = process.argv[5];
   // When this harness came up. A deadline the adapter enforces AFTER the spawn can only
   // be timed from here; timing it from before the spawn bills `node` startup to it.
   fs.writeFileSync(capturePath + ".boot", String(Date.now()));
@@ -312,17 +316,18 @@ defmodule Tightbeam.Acp.AdapterTest do
     },
     { id: "effort", currentValue: efforts[sid] || "default" },
     { id: "reasoning_effort", currentValue: efforts[sid] || "medium" }
-  ] });
+  ].filter((option) => !(failMode === "no-model-option" && option.id === "model")) });
   const capture = (m) => fs.appendFileSync(capturePath, JSON.stringify({ method: m.method, clientCapabilities: m.params.clientCapabilities, mcpServers: m.params.mcpServers, modeId: m.params.modeId, configId: m.params.configId, value: m.params.value, cwd: m.params.cwd, sessionId: m.params.sessionId, prompt: m.params.prompt, meta: m.params._meta }) + "\n");
   let pendingPrompt = null;
+  let permissionSession = null;
   const stalledPrompts = new Map();
   rl.on("line", (line) => {
     if (!line.trim()) return;
     const m = JSON.parse(line);
     if (m.id !== undefined && m.method === undefined) {
       if (pendingPrompt !== null) {
-        const opt = m.result && m.result.outcome ? m.result.outcome.optionId : "none";
-        send({ method: "session/update", params: { sessionId: "sess-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "[" + opt + "]" } } } });
+        const opt = m.result?.outcome?.optionId ?? m.result?.outcome?.outcome ?? "none";
+        send({ method: "session/update", params: { sessionId: permissionSession, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "[" + opt + "]" } } } });
         send({ id: pendingPrompt, result: { stopReason: "end_turn" } });
         pendingPrompt = null;
       }
@@ -331,6 +336,18 @@ defmodule Tightbeam.Acp.AdapterTest do
     switch (m.method) {
       case "initialize":
         capture(m);
+        if (["close-registry", "close-cli"].includes(failMode)) {
+          const sessionCapabilities = { resume: {} };
+          if (failMode === "close-cli") sessionCapabilities.close = {};
+          return send({ id: m.id, result: { protocolVersion: 1,
+            agentCapabilities: { loadSession: true, sessionCapabilities }
+          } });
+        }
+        if (failMode.startsWith("strict-resume")) {
+          return send({ id: m.id, result: { protocolVersion: 1,
+            agentCapabilities: { sessionCapabilities: { resume: {} } }
+          } });
+        }
         if (gateMode === "delay-setup") return setTimeout(() => send({ id: m.id, result: { protocolVersion: 1 } }), 75);
         if (failMode === "resident-two-claude-models") {
           return send({ id: m.id, result: {
@@ -342,7 +359,8 @@ defmodule Tightbeam.Acp.AdapterTest do
       case "session/new": {
         newCalls += 1;
         capture(m);
-        const sid = gateMode !== "none" && gateMode !== "delay-setup" && newCalls === 1 ? "probe-sess" : "sess-1";
+        const sid = failMode === "strict-resume-lifecycle" && newCalls > 1 ? "sess-" + newCalls :
+          gateMode !== "none" && gateMode !== "delay-setup" && newCalls === 1 ? "probe-sess" : "sess-1";
         models[sid] = models[sid] || "haiku";
         offeredModels[sid] = [...offeredModelMenu];
         liveSessions.add(sid);
@@ -350,6 +368,18 @@ defmodule Tightbeam.Acp.AdapterTest do
         if (failMode === "resident-default-context-variant") offeredModels[sid].push("orbit-9[1m]");
         if (gateMode === "delay-setup") return setTimeout(() => send({ id: m.id, result: { sessionId: sid, ...configOptions(sid) } }), 75);
         return send({ id: m.id, result: { sessionId: sid, ...configOptions(sid) } });
+      }
+      case "session/resume": {
+        capture(m);
+        if (failMode === "strict-resume-refusal") {
+          return send({ id: m.id, error: { code: -32002, message: "Resource not found" } });
+        }
+        liveSessions.add(m.params.sessionId);
+        if (failMode === "strict-resume-lifecycle" &&
+            !fs.existsSync(syntheticWorkspace + "/history-" + m.params.sessionId)) {
+          return send({ id: m.id, error: { code: -32002, message: "Synthetic history missing" } });
+        }
+        return send({ id: m.id, result: configOptions(m.params.sessionId) });
       }
       case "session/load": {
         liveSessions.add(m.params.sessionId);
@@ -412,6 +442,11 @@ defmodule Tightbeam.Acp.AdapterTest do
             m.params.configId === "model" &&
             m.params.value === "gpt-new") {
           return;
+        }
+        if (failMode === "strict-resume-options" &&
+            ((m.params.configId === "model" && !defaultOfferedModels.includes(m.params.value)) ||
+             (m.params.configId === "effort" && !["low", "high"].includes(m.params.value)))) {
+          return send({ id: m.id, error: { code: -32602, message: "Synthetic option unavailable" } });
         }
         if (failMode === "model-refusal") {
           return send({ id: m.id, error: { code: -32000, message: "Invalid value for config option model" } });
@@ -567,6 +602,49 @@ defmodule Tightbeam.Acp.AdapterTest do
         capture(m);
         const text = m.params.prompt?.[0]?.text;
         if (unloadedFork(sid)) return sessionNotFound(m.id);
+        if (failMode === "strict-resume-permissions") {
+          if (text === "request permission") {
+            pendingPrompt = m.id;
+            permissionSession = sid;
+            return send({ id: 501, method: "session/request_permission", params: {
+              sessionId: sid,
+              toolCall: {
+                toolCallId: "scratch-command",
+                kind: "execute",
+                name: "run_command",
+                rawInput: { CommandLine: "/usr/bin/true" }
+              },
+              options: [{ optionId: "allow", kind: "allow_once" }]
+            } });
+          }
+          send({ method: "session/update", params: { sessionId: sid, update: {
+            sessionUpdate: "agent_message_chunk", content: { type: "text", text: "no tool" }
+          } } });
+          return send({ id: m.id, result: { stopReason: "end_turn" } });
+        }
+        if (failMode === "strict-resume-lifecycle" && text === "permission fixture") {
+          pendingPrompt = m.id;
+          permissionSession = sid;
+          return send({ id: 501, method: "session/request_permission", params: {
+            sessionId: sid, options: [{ optionId: "allow", kind: "allow_once" }]
+          } });
+        }
+        if (failMode === "strict-resume-lifecycle" && text !== "stall") {
+          const identity = syntheticWorkspace + "/guidance-" + sid;
+          if (!fs.existsSync(identity)) {
+            return send({ id: m.id, error: { code: -32000, message: "Synthetic identity missing" } });
+          }
+          const history = syntheticWorkspace + "/history-" + sid;
+          const retained = fs.existsSync(history) ? fs.readFileSync(history, "utf8") : "";
+          const guidance = fs.readFileSync(identity, "utf8");
+          fs.writeFileSync(history, text);
+          for (const part of [guidance, retained]) {
+            send({ method: "session/update", params: { sessionId: sid, update: {
+              sessionUpdate: "agent_message_chunk", content: { type: "text", text: part }
+            } } });
+          }
+          return send({ id: m.id, result: { stopReason: "end_turn" } });
+        }
         if (failMode === "resident-two-claude-models") {
           if (sid.startsWith("sess-fork-") &&
               !conversationHistory[sid]?.includes("persist the resident Claude conversation")) {
@@ -574,6 +652,20 @@ defmodule Tightbeam.Acp.AdapterTest do
           }
           conversationHistory[sid] ||= [];
           conversationHistory[sid].push(text);
+        }
+        if (text?.startsWith("refusal fixture: ")) {
+          const mode = text.slice("refusal fixture: ".length);
+          const update = (body) => send({ method: "session/update", params: { sessionId: sid, update: body } });
+          const message = (text, extra = {}) => update({
+            sessionUpdate: "agent_message_chunk", content: { type: "text", text }, ...extra
+          });
+          if (mode === "other output") message("Completed the report.", { messageId: "report" });
+          if (mode === "tool") update({ sessionUpdate: "tool_call", toolCallId: "tool-1", status: "completed" });
+          if (mode === "untyped") message("I refuse this request.");
+          if (mode !== "untyped" && mode !== "empty") {
+            message("The request was declined.", { _meta: { "tightbeam.dev/providerRefusal": true } });
+          }
+          return send({ id: m.id, result: { stopReason: mode === "untyped" ? "end_turn" : "refusal" } });
         }
         if (text === "fail after dispatch") {
           return send({ id: m.id, error: { code: -32000, message: "post-dispatch failure" } });
@@ -644,6 +736,7 @@ defmodule Tightbeam.Acp.AdapterTest do
         send({ method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "po" } } } });
         send({ method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ng" } } } });
         pendingPrompt = m.id;
+        permissionSession = sid;
         send({ id: 500, method: "session/request_permission", params: { options: [ { optionId: "reject", kind: "reject_once" }, { optionId: "allow-once", kind: "allow_once" } ] } });
         return;
       }
@@ -691,6 +784,385 @@ defmodule Tightbeam.Acp.AdapterTest do
     end
   end
 
+  defp antigravity_test_wiring(workspace) do
+    File.mkdir_p!(Path.join(workspace, ".agents"))
+    wrapper = Path.join(workspace, "pre_invocation.py")
+    File.write!(wrapper, Antigravity.identity_hook_source())
+    %{
+      python: System.find_executable("python3"),
+      wrapper: wrapper,
+      identity: Path.join(workspace, "identity")
+    }
+  end
+
+  defp wire_antigravity_identity(workspace, wiring, guidance) do
+    File.write!(wiring.identity, guidance)
+    digest = Antigravity.identity_digest(guidance)
+
+    {hooks, 0} =
+      System.cmd(wiring.python, [
+        "-I",
+        wiring.wrapper,
+        "definition",
+        wiring.python,
+        workspace,
+        wiring.identity,
+        digest
+      ])
+
+    File.write!(Path.join(workspace, ".agents/hooks.json"), hooks)
+  end
+
+  test "Antigravity refuses an incompatible policy before transport launch" do
+    parent = self()
+
+    opts = [
+      harness: :antigravity,
+      session_policy: :legacy,
+      identity_hooks: %{"/tmp" => %{}},
+      cwd: "/tmp"
+    ]
+
+    spawn(fn ->
+      Process.flag(:trap_exit, true)
+      # No cmd is supplied. An attempt to enter Conn would fail on that key.
+      {:ok, adapter} = Adapter.start_link(opts)
+
+      receive do
+        {:EXIT, ^adapter, reason} -> send(parent, {:antigravity_boot_exit, reason})
+      end
+    end)
+
+    assert_receive {:antigravity_boot_exit, reason}, 2_000
+    assert inspect(reason) =~ "Antigravity launch requires native policy"
+  end
+
+  test "synthetic cold resume retains context and projects fresh identity before first prompt" do
+    workspace =
+      Path.join(System.tmp_dir!(), "antigravity-fixture-#{System.unique_integer([:positive])}")
+
+    File.mkdir!(workspace)
+    on_exit(fn -> File.rm_rf!(workspace) end)
+    other = Path.join(workspace, "separate-workspace")
+    wiring = antigravity_test_wiring(workspace)
+    other_wiring = antigravity_test_wiring(other)
+    wire_antigravity_identity(workspace, wiring, "first identity")
+
+    projection = fn sid, guidance ->
+      File.write(Path.join(workspace, "guidance-" <> sid), guidance)
+    end
+
+    opts = [
+      harness: :antigravity,
+      fail_mode: "strict-resume-lifecycle",
+      identity_hooks: %{workspace => wiring, other => other_wiring},
+      gate_mode: "stall-turn",
+      probe: false,
+      synthetic_workspace: workspace,
+      on_guidance: projection
+    ]
+
+    {first, first_capture} = start_adapter(opts)
+    assert {:ok, sid} = Adapter.new_session(first, nil, workspace, [], "first identity")
+    assert {:error, :antigravity_identity_hook_unverified} =
+             Adapter.new_session(first, nil, other, [], "other identity")
+
+    wire_antigravity_identity(other, other_wiring, "other identity")
+    assert {:ok, other_sid} = Adapter.new_session(first, nil, other, [], "other identity")
+    refute sid == other_sid
+
+    other_options = [served_identity_digest: fn -> Antigravity.identity_digest("other identity") end]
+    assert {:ok, %{text: "other identity"}} = Adapter.prompt(first, other_sid, "separate", other_options)
+
+    digest = start_supervised!({Agent, fn -> Antigravity.identity_digest("first identity") end})
+    prompt_options = [served_identity_digest: fn -> Agent.get(digest, & &1) end]
+
+    assert {:error, {:acp_request_not_dispatched, :antigravity_identity_hook_unverified}} =
+             Adapter.prompt(first, sid, "missing current digest")
+
+    unavailable = {:global, make_ref()}
+    before_lookup_exit = captured_requests(first_capture)
+
+    assert {:error, {:acp_request_not_dispatched, :antigravity_identity_hook_unverified}} =
+             Adapter.prompt(first, sid, "identity lookup exited",
+               served_identity_digest: fn -> GenServer.call(unavailable, :served_identity) end
+             )
+
+    assert Process.alive?(first)
+    assert captured_requests(first_capture) == before_lookup_exit
+
+    assert {:ok, %{text: "first identity"}} =
+             Adapter.prompt(first, sid, "first prompt", prompt_options)
+
+    Agent.update(digest, fn _ -> Antigravity.identity_digest("updated identity: ") end)
+
+    assert {:error, {:acp_request_not_dispatched, :antigravity_identity_hook_unverified}} =
+             Adapter.prompt(first, sid, "stale identity must not dispatch", prompt_options)
+
+    wire_antigravity_identity(workspace, wiring, "updated identity: ")
+    :ok = projection.(sid, "updated identity: ")
+
+    assert {:ok, %{text: "updated identity: first prompt"}} =
+             Adapter.prompt(first, sid, "remember this", prompt_options)
+
+    hooks = Path.join(workspace, ".agents/hooks.json")
+    saved_hooks = File.read!(hooks)
+    File.rm!(hooks)
+    assert {:error, {:acp_request_not_dispatched, :antigravity_identity_hook_unverified}} =
+             Adapter.prompt(first, sid, "missing hook must not dispatch", prompt_options)
+
+    native = Path.join(workspace, "native-hooks.json")
+    File.write!(native, saved_hooks)
+    assert :ok = File.ln_s(native, hooks)
+
+    assert {:error, {:acp_request_not_dispatched, :antigravity_identity_hook_unverified}} =
+             Adapter.prompt(first, sid, "symlink hook must not dispatch", prompt_options)
+
+    assert File.read_link!(hooks) == native
+    assert File.read!(native) == saved_hooks
+    assert {:ok, %{text: "other identityseparate"}} =
+             Adapter.prompt(first, other_sid, "healthy workspace", other_options)
+
+    requests = captured_requests(first_capture)
+    assert Enum.count(requests, &(&1["method"] == "session/new")) == 2
+
+    prompts =
+      for %{"method" => "session/prompt", "sessionId" => id, "prompt" => [%{"text" => text}]} <-
+            requests,
+          do: {id, text}
+
+    assert prompts == [
+             {other_sid, "separate"},
+             {sid, "first prompt"},
+             {sid, "remember this"},
+             {other_sid, "healthy workspace"}
+           ]
+
+    File.rm!(hooks)
+    monitor = Process.monitor(first)
+    Adapter.request_close(first)
+    assert_receive {:DOWN, ^monitor, :process, ^first, _}, 2_000
+
+    File.rm!(Path.join(workspace, "guidance-" <> sid))
+    {second, capture} = start_adapter(opts)
+    wire_antigravity_identity(workspace, wiring, "first identity")
+
+    assert {:error, :antigravity_identity_hook_unverified} =
+             Adapter.load_session(second, sid, nil, workspace, [], "resumed identity: ")
+
+    refute Enum.any?(captured_requests(capture), &(&1["method"] == "session/resume"))
+    wire_antigravity_identity(workspace, wiring, "resumed identity: ")
+
+    assert {:ok, :unknown} =
+             Adapter.load_session(second, sid, nil, workspace, [], "resumed identity: ")
+
+    Agent.update(digest, fn _ -> Antigravity.identity_digest("resumed identity: ") end)
+
+    assert {:ok, %{text: "resumed identity: remember this"}} =
+             Adapter.prompt(second, sid, "recall", prompt_options)
+
+    assert {:ok, %{text: "[cancelled]"}} =
+             Adapter.prompt(second, sid, "permission fixture", prompt_options)
+
+    conn = Adapter.conn(second)
+    caller = Task.async(fn -> Adapter.prompt(second, sid, "stall", prompt_options) end)
+    assert pending_count?(conn, 1)
+    Task.shutdown(caller, :brutal_kill)
+    assert pending_count?(conn, 0)
+    assert Enum.any?(captured_requests(capture), &(&1["method"] == "session/cancel"))
+
+    refute Enum.any?(captured_requests(capture), &(&1["method"] == "session/set_mode"))
+    refute Enum.any?(captured_requests(first_capture), &(&1["method"] == "session/set_mode"))
+    refute Enum.any?(captured_requests(capture), &(&1["method"] == "session/new"))
+  end
+
+  test "Antigravity keeps approval tied to the workspace from session/new and the current prompt" do
+    root = Path.join(System.tmp_dir!(), "antigravity-cwd-#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm_rf!(root) end)
+    original = Path.join(root, "original")
+    reopened = Path.join(root, "reopened")
+    original_wiring = antigravity_test_wiring(original)
+    reopened_wiring = antigravity_test_wiring(reopened)
+    wire_antigravity_identity(original, original_wiring, "original identity")
+    wire_antigravity_identity(reopened, reopened_wiring, "reopened identity")
+
+    opts = [
+      harness: :antigravity,
+      fail_mode: "strict-resume-permissions",
+      identity_hooks: %{original => original_wiring, reopened => reopened_wiring}
+    ]
+
+    {adapter, capture} = start_adapter(opts)
+    assert {:ok, sid} = Adapter.new_session(adapter, nil, original, [], "original identity")
+
+    original_prompt = [
+      served_identity_digest: fn -> Antigravity.identity_digest("original identity") end
+    ]
+
+    original_grant = %{kind: "execute", command_line: "/usr/bin/true", cwd: original}
+    approved = Keyword.put(original_prompt, :antigravity_permission_grants, [original_grant])
+
+    assert {:ok, %{text: "[allow]"}} = Adapter.prompt(adapter, sid, "request permission", approved)
+    assert {:ok, %{text: "no tool"}} = Adapter.prompt(adapter, sid, "no tool request", approved)
+
+    assert {:ok, %{text: "[cancelled]"}} =
+             Adapter.prompt(adapter, sid, "request permission", original_prompt)
+
+    assert {:ok, :unknown} =
+             Adapter.load_session(adapter, sid, nil, reopened, [], "reopened identity")
+
+    reopened_grant = %{original_grant | cwd: reopened}
+
+    assert {:ok, %{text: "[cancelled]"}} =
+             Adapter.prompt(adapter, sid, "request permission",
+               served_identity_digest: fn -> Antigravity.identity_digest("reopened identity") end,
+               antigravity_permission_grants: [reopened_grant]
+             )
+
+    assert Enum.any?(captured_requests(capture), fn rpc ->
+             rpc["method"] == "session/resume" and rpc["cwd"] == reopened
+           end)
+
+    {fresh, fresh_capture} = start_adapter(opts)
+
+    assert {:ok, :unknown} =
+             Adapter.load_session(fresh, sid, nil, original, [], "original identity")
+
+    assert {:ok, %{text: "[cancelled]"}} =
+             Adapter.prompt(fresh, sid, "request permission", approved)
+
+    assert Enum.any?(captured_requests(fresh_capture), &(&1["method"] == "session/prompt"))
+    refute Enum.any?(captured_requests(fresh_capture), &(&1["method"] == "session/new"))
+  end
+
+  test "advertised close controls explicit close and failed-new cleanup" do
+    for {peer, supported?} <- [{"close-registry", false}, {"close-cli", true}] do
+      {adapter, capture} = start_adapter(fail_mode: peer, session_policy: :native)
+      assert {:ok, sid} = Adapter.new_session(adapter, nil, "/tmp", [], "identity")
+
+      if supported? do
+        assert :ok = Adapter.close_session(adapter, sid)
+        refute Adapter.knows_session?(adapter, sid)
+      else
+        assert {:error, :session_close_unsupported} = Adapter.close_session(adapter, sid)
+        assert Adapter.knows_session?(adapter, sid)
+      end
+
+      {failing, failing_capture} =
+        start_adapter(
+          fail_mode: peer,
+          session_policy: :native,
+          on_guidance: fn _sid, _guidance -> {:error, :fixture_identity_missing} end
+        )
+
+      assert {:error, {:session_prepare_failed, :fixture_identity_missing, ^sid, cleanup}} =
+               Adapter.new_session(failing, nil, "/tmp", [], "identity")
+
+      refute Adapter.knows_session?(failing, sid)
+
+      if supported? do
+        assert %{status: "verified", reason: nil} = cleanup
+      else
+        assert %{status: "unverified", reason: :session_close_unsupported} = cleanup
+      end
+
+      for wire <- [capture, failing_capture] do
+        assert Enum.any?(captured_requests(wire), &(&1["method"] == "session/close")) ==
+                 supported?
+      end
+    end
+  end
+
+  test "synthetic resumed options expose model choices and preserve readback on refusal" do
+    {adapter, _capture} =
+      start_adapter(fail_mode: "strict-resume-options", session_policy: :native)
+
+    sid = "fixture-history"
+    initial = Model.new("haiku", effort: "low")
+    selected = Model.new("sonnet", effort: "high")
+
+    assert {:ok, ^initial} = Adapter.load_session(adapter, sid, initial, "/tmp", [], "identity")
+    assert {:ok, offered} = Adapter.switchable_models(adapter, sid)
+    assert Model.new("claude-sonnet-5") in offered
+
+    assert {:ok, ^selected} = Adapter.apply_model_strict(adapter, sid, selected, initial)
+    assert {:ok, ^selected} = Adapter.current_model(adapter, sid)
+
+    assert {:error, _reason} =
+             Adapter.apply_model_strict(adapter, sid, Model.new("unavailable"), selected)
+
+    assert {:ok, :unknown} = Adapter.load_session(adapter, sid, nil, "/tmp", [], "identity")
+    assert {:ok, ^selected} = Adapter.current_model(adapter, sid)
+
+    assert {:error, _reason} =
+             Adapter.apply_model_strict(
+               adapter,
+               sid,
+               Model.new("sonnet", effort: "max"),
+               selected
+             )
+
+    assert {:ok, :unknown} = Adapter.load_session(adapter, sid, nil, "/tmp", [], "identity")
+    assert {:ok, ^selected} = Adapter.current_model(adapter, sid)
+  end
+
+  test "synthetic identity projection failure prevents the cold reopen request" do
+    {adapter, capture} =
+      start_adapter(
+        fail_mode: "strict-resume",
+        session_policy: :native,
+        on_guidance: fn _sid, _guidance -> {:error, :fixture_identity_missing} end
+      )
+
+    assert {:error, :fixture_identity_missing} =
+             Adapter.load_session(adapter, "fixture-history", nil, "/tmp", [], "")
+
+    assert Enum.map(captured_requests(capture), & &1["method"]) == ["initialize"]
+  end
+
+  test "advertised resume reopens the same fixture session without allocating a new one" do
+    {adapter, capture} =
+      start_adapter(fail_mode: "strict-resume", session_policy: :native)
+
+    assert {:ok, :unknown} =
+             Adapter.load_session(adapter, "prior-session", nil, "/tmp", [], "fixture guidance")
+
+    assert Adapter.knows_session?(adapter, "prior-session")
+
+    assert Enum.any?(captured_requests(capture), fn request ->
+             request["method"] == "session/resume" and request["sessionId"] == "prior-session"
+           end)
+
+    refute Enum.any?(
+             captured_requests(capture),
+             &(&1["method"] in ["session/load", "session/new"])
+           )
+  end
+
+  test "advertised resume failure does not retry by loading or creating" do
+    {adapter, capture} =
+      start_adapter(fail_mode: "strict-resume-refusal", session_policy: :native)
+
+    assert {:error, _reason} =
+             Adapter.load_session(adapter, "prior-session", nil, "/tmp", [], "fixture guidance")
+
+    refute Adapter.knows_session?(adapter, "prior-session")
+
+    refute Enum.any?(
+             captured_requests(capture),
+             &(&1["method"] in ["session/load", "session/new"])
+           )
+  end
+
+  test "advertised reopen refuses when initialize exposes neither capability" do
+    {adapter, capture} = start_adapter(session_policy: :native)
+
+    assert {:error, :session_reopen_unsupported} =
+             Adapter.load_session(adapter, "prior-session", nil, "/tmp", [], "fixture guidance")
+
+    assert Enum.map(captured_requests(capture), & &1["method"]) == ["initialize"]
+  end
+
   defp start_adapter(opts \\ []) do
     # Per-run private dir: unique_integer resets across VM restarts, so
     # bare /tmp names collide with stale files from prior/concurrent runs.
@@ -717,11 +1189,19 @@ defmodule Tightbeam.Acp.AdapterTest do
     adapter_opts =
       [
         harness: harness,
-        cmd: [System.find_executable("node"), path, capture_path, fail_mode, gate_mode],
+        cmd: [
+          System.find_executable("node"),
+          path,
+          capture_path,
+          fail_mode,
+          gate_mode,
+          Keyword.get(opts, :synthetic_workspace, "")
+        ],
         home: "/tmp",
         cwd: "/tmp",
         name: :"adapter_#{System.unique_integer([:positive])}"
       ]
+      |> Keyword.merge(Keyword.take(opts, [:session_policy, :identity_hooks]))
       |> then(fn adapter_opts ->
         case Keyword.fetch(opts, :db) do
           {:ok, db} -> Keyword.put(adapter_opts, :db, db)
@@ -780,6 +1260,12 @@ defmodule Tightbeam.Acp.AdapterTest do
         case Keyword.get(opts, :on_subagent_event) do
           nil -> adapter_opts
           handler -> Keyword.put(adapter_opts, :on_subagent_event, handler)
+        end
+      end)
+      |> then(fn adapter_opts ->
+        case Keyword.get(opts, :on_running_model) do
+          nil -> adapter_opts
+          hook -> Keyword.put(adapter_opts, :on_running_model, hook)
         end
       end)
 
@@ -932,6 +1418,41 @@ defmodule Tightbeam.Acp.AdapterTest do
             }} = Adapter.prompt(a, "sess-1", "say pong")
   end
 
+  test "Claude classifies only a refusal stop without other turn output" do
+    {adapter, _capture_path} = start_adapter(harness: :claude)
+
+    assert {:ok,
+            %{
+              stop_reason: "refusal",
+              work_outcome: :did_not_perform,
+              text: "The request was declined."
+            }} = Adapter.prompt(adapter, "sess-1", "refusal fixture: only")
+
+    for mode <- ["tool", "other output"] do
+      assert {:ok, %{stop_reason: "refusal"} = result} =
+               Adapter.prompt(adapter, "sess-1", "refusal fixture: " <> mode)
+
+      refute Map.has_key?(result, :work_outcome)
+    end
+
+    # A prior prompt's tool or text must not bleed into the next prompt.
+    assert {:ok, %{work_outcome: :did_not_perform, text: ""}} =
+             Adapter.prompt(adapter, "sess-1", "refusal fixture: empty")
+
+    assert {:error, _reason} = Adapter.prompt(adapter, "sess-1", "fail after dispatch")
+  end
+
+  for harness <- [:claude, :codex, :pi] do
+    test "#{harness} ordinary text mentioning refusal stays an ordinary reply" do
+      {adapter, _capture_path} = start_adapter(harness: unquote(harness))
+
+      assert {:ok, %{stop_reason: "end_turn", text: "I refuse this request."} = result} =
+               Adapter.prompt(adapter, "sess-1", "refusal fixture: untyped")
+
+      refute Map.has_key?(result, :work_outcome)
+    end
+  end
+
   test "prompt preserves the text-only frame and forwards ordered inline image blocks" do
     {adapter, capture_path} = start_adapter()
 
@@ -1002,7 +1523,8 @@ defmodule Tightbeam.Acp.AdapterTest do
              Adapter.load_session(a, "sess-1", nil, "/tmp", [], "guidance")
 
     assert Adapter.knows_session?(a, "sess-1")
-    assert {:error, :model_readback_unavailable} = Adapter.current_model(a, "sess-1")
+    # The harness answered with the model it resumed; that is the readback.
+    assert {:ok, %Model{family: "owner-model"}} = Adapter.current_model(a, "sess-1")
 
     refute Enum.any?(
              captured_requests(capture_path),
@@ -1470,6 +1992,24 @@ defmodule Tightbeam.Acp.AdapterTest do
 
     assert %{"operation" => "session/fork", "reason" => %{"code" => -32002}} =
              ErrorDiagnostic.of(fork_result)
+
+    assert Enum.any?(captured_requests(capture_path), &(&1["method"] == "session/fork"))
+  end
+
+  test "a dispatched Claude prompt can leave history even if it returns an error" do
+    {adapter, capture_path} = start_adapter(harness: :claude)
+    assert {:ok, sid} = Adapter.new_session(adapter, Model.new("haiku"), "/tmp", [], "guidance")
+    assert {:error, _} = Adapter.prompt(adapter, sid, "fail after dispatch")
+
+    assert {:ok, "sess-fork-1"} =
+             Adapter.switch_model_session(
+               adapter,
+               sid,
+               Model.new("claude-sonnet-5"),
+               "/tmp",
+               [],
+               "guidance"
+             )
 
     assert Enum.any?(captured_requests(capture_path), &(&1["method"] == "session/fork"))
   end
@@ -2255,6 +2795,8 @@ defmodule Tightbeam.Acp.AdapterTest do
     obsolete_monitor = Process.monitor(obsolete)
     assert {:ok, [["queued"]]} = DB.query(db, "SELECT status FROM turns WHERE seq=?1", [second])
     stop_supervised!(LaneManager)
+    # Stage a committed recovery whose lane has not yet released its task.
+    assert [^first] = Ledger.recover_running(db)
     start_supervised!({LaneManager, manager_opts})
     assert_receive {:DOWN, ^obsolete_monitor, :process, ^obsolete, :killed}, 2_000
     assert eventually(fn -> length(:sys.get_state(adapter).queued_prompts) == 1 end)
@@ -2758,7 +3300,7 @@ defmodule Tightbeam.Acp.AdapterTest do
   test "bounded continuity guidance uses the supported harness channel on new and load" do
     guidance =
       "served guidance\n\n" <>
-        "Run `tightbeam transcript --session \"same-key\" --limit 50`. " <>
+        "Run `tightbeam transcript --session \"same-key\" --limit 50 --no-notices --format text`. " <>
         "Do not replay or inject earlier messages."
 
     for {harness, expected} <- [
@@ -5120,5 +5662,180 @@ defmodule Tightbeam.Acp.AdapterTest do
     assert ["initialize"] =
              captured_requests(capture_path)
              |> Enum.map(& &1["method"])
+  end
+
+  # The adapter reports each change to the model a session runs through one hook,
+  # from whichever path changed it, and reports nothing when nothing changed.
+  describe "running model reports" do
+    defp start_reporting_adapter(opts \\ []) do
+      owner = self()
+
+      start_adapter(
+        Keyword.put(opts, :on_running_model, fn sid, report ->
+          send(owner, {:running_model, sid, report})
+        end)
+      )
+    end
+
+    test "a created session reports the model the harness selected" do
+      {adapter, _capture} = start_reporting_adapter()
+
+      assert {:ok, "sess-1"} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+
+      assert_receive {:running_model, "sess-1", %{id: "haiku", label: label}}
+      assert label == Adapter.current_model_label(adapter, "sess-1")
+      refute_receive {:running_model, _sid, _report}, 50
+    end
+
+    test "a loaded session reports the model it was loaded with" do
+      {adapter, _capture} = start_reporting_adapter(fail_mode: "load-owner")
+
+      assert {:ok, _model} =
+               Adapter.load_session(adapter, "sess-2", Model.new("stale-record"), "/tmp", [], "g")
+
+      assert_receive {:running_model, "sess-2", %{id: "stale-record"}}
+    end
+
+    test "a load with no selection reports what the harness answered, and nothing when it names none" do
+      {adapter, capture_path} = start_reporting_adapter(fail_mode: "load-owner")
+
+      assert {:ok, :unknown} = Adapter.load_session(adapter, "sess-1", nil, "/tmp", [], "g")
+      assert_receive {:running_model, "sess-1", %{id: "owner-model"}}
+
+      # Nothing was applied: reporting reads the harness's answer, never the
+      # configured selection.
+      refute Enum.any?(
+               captured_requests(capture_path),
+               &(&1["method"] == "session/set_config_option")
+             )
+
+      {unreadable, _capture} = start_reporting_adapter(fail_mode: "no-model-option")
+      assert {:ok, :unknown} = Adapter.load_session(unreadable, "sess-1", nil, "/tmp", [], "g")
+      assert {:error, :model_readback_unavailable} = Adapter.current_model(unreadable, "sess-1")
+      refute_receive {:running_model, _sid, _report}, 100
+    end
+
+    test "a create with no selection reports what the harness answered, and nothing when it names none" do
+      {adapter, _capture} = start_reporting_adapter()
+      assert {:ok, "sess-1"} = Adapter.new_session(adapter, nil, "/tmp", [], "g")
+      assert_receive {:running_model, "sess-1", %{id: "haiku"}}
+
+      {unreadable, _capture} = start_reporting_adapter(fail_mode: "no-model-option")
+      assert {:ok, "sess-1"} = Adapter.new_session(unreadable, nil, "/tmp", [], "g")
+      refute_receive {:running_model, _sid, _report}, 100
+    end
+
+    test "a tuned model reports once, and applying the same model reports nothing" do
+      {adapter, _capture} = start_reporting_adapter()
+      assert {:ok, "sess-1"} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+      assert_receive {:running_model, "sess-1", %{id: "haiku"}}
+
+      assert :ok = Adapter.apply_model(adapter, "sess-1", Model.new("sonnet"))
+      assert_receive {:running_model, "sess-1", %{id: "sonnet"}}
+
+      assert :ok = Adapter.apply_model(adapter, "sess-1", Model.new("sonnet"))
+      assert {:ok, _turn} = Adapter.prompt(adapter, "sess-1", "a turn changes no model")
+      refute_receive {:running_model, _sid, _report}, 100
+    end
+
+    test "a switch the harness makes by itself reports, and an unreadable one reports unknown" do
+      {adapter, _capture} = start_reporting_adapter()
+      assert {:ok, "sess-1"} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+      assert_receive {:running_model, "sess-1", %{id: "haiku"}}
+
+      update = fn options ->
+        send(
+          adapter,
+          {:acp_notification, "session/update",
+           %{
+             "sessionId" => "sess-1",
+             "update" => %{"sessionUpdate" => "config_option_update", "configOptions" => options}
+           }}
+        )
+      end
+
+      update.([%{"id" => "model", "currentValue" => "opus"}])
+      assert_receive {:running_model, "sess-1", %{id: "opus"}}
+
+      update.([%{"id" => "model", "currentValue" => 7}])
+      assert_receive {:running_model, "sess-1", nil}
+    end
+
+    test "a refused model reports unknown" do
+      {adapter, _capture} = start_reporting_adapter(fail_mode: "model-refusal")
+      assert {:ok, "sess-1"} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+      assert_receive {:running_model, "sess-1", %{id: "haiku"}}
+
+      assert {:error, _refusal} = Adapter.apply_model(adapter, "sess-1", Model.new("sonnet"))
+      assert_receive {:running_model, "sess-1", nil}
+    end
+
+    test "a session the adapter lets go of reports unknown" do
+      {adapter, _capture} = start_reporting_adapter()
+      assert {:ok, "sess-1"} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+      assert_receive {:running_model, "sess-1", %{id: "haiku"}}
+
+      assert :ok = Adapter.close_session(adapter, "sess-1")
+      assert_receive {:running_model, "sess-1", nil}
+    end
+
+    test "a label that only repeats the model id is reported as null" do
+      {adapter, _capture} = start_reporting_adapter()
+      assert {:ok, "sess-1"} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+      assert_receive {:running_model, "sess-1", %{id: "haiku", label: "Haiku"}}
+
+      # An option the harness names by its raw id has no readable name.
+      :sys.replace_state(adapter, fn state ->
+        options =
+          for option <- state.config_options["sess-1"] do
+            if option["id"] == "model",
+              do: Map.put(option, "options", [%{"value" => "haiku", "name" => "haiku"}]),
+              else: option
+          end
+
+        %{state | config_options: Map.put(state.config_options, "sess-1", options)}
+      end)
+
+      Adapter.resend_running_models(adapter)
+      assert_receive {:running_model, "sess-1", %{id: "haiku", label: nil}}
+    end
+
+    test "a stream of usage updates costs no report, and stop paths still work" do
+      {adapter, _capture} = start_reporting_adapter()
+      assert {:ok, "sess-1"} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+      assert_receive {:running_model, "sess-1", %{id: "haiku"}}
+
+      for used <- 1..20 do
+        send(
+          adapter,
+          {:acp_notification, "session/update",
+           %{
+             "sessionId" => "sess-1",
+             "update" => %{"sessionUpdate" => "usage_update", "used" => used, "size" => 100}
+           }}
+        )
+      end
+
+      _ = :sys.get_state(adapter)
+      refute_received {:running_model, _sid, _report}
+
+      monitor = Process.monitor(adapter)
+      Adapter.request_close(adapter)
+      assert_receive {:DOWN, ^monitor, :process, ^adapter, :normal}
+    end
+
+    test "a hook that raises does not stop the adapter" do
+      {adapter, _capture} = start_adapter(on_running_model: fn _sid, _report -> raise "boom" end)
+
+      log =
+        capture_log(fn ->
+          assert {:ok, "sess-1"} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+          # The report runs as the callback returns; wait for that callback.
+          _ = :sys.get_state(adapter)
+        end)
+
+      assert log =~ "running-model report failed"
+      assert Adapter.knows_session?(adapter, "sess-1")
+    end
   end
 end

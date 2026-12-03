@@ -34,8 +34,15 @@ defmodule Tightbeam.ModelCatalog do
   }
 
   @default_ttl_ms :timer.minutes(15)
+  @credential_retry_ms :timer.seconds(60)
 
-  @type health :: :fresh | :stale | {:unavailable, term()}
+  defguardp credential_probe_failure?(reason)
+            when is_tuple(reason) and tuple_size(reason) == 2 and
+                   elem(reason, 0) in [:needs_onboarding, :credential_status_unavailable]
+
+  @type freshness :: :fresh | :stale
+  @type usable_health :: freshness() | {:incomplete, freshness(), pos_integer()}
+  @type health :: usable_health() | {:unavailable, term()}
   @type key :: {host :: String.t(), harness :: String.t()}
   @typedoc """
   One vendor model on one host, as fields. `family` and `context` are the
@@ -66,7 +73,16 @@ defmodule Tightbeam.ModelCatalog do
     end
   end
 
-  @doc "Return one host's cached harness inventory and its freshness health."
+  @doc "Return the cached entries and health for every inventory from one snapshot."
+  @spec snapshot(GenServer.server()) :: %{key() => {[entry()], health()}}
+  def snapshot(server \\ __MODULE__) do
+    case safe_call(server, :snapshot) do
+      {:ok, inventories} -> inventories
+      :unavailable -> %{}
+    end
+  end
+
+  @doc "Return one host's cached harness inventory and its freshness and completeness health."
   @spec get(String.t(), String.t(), GenServer.server()) :: {[entry()], health()}
   def get(host, harness, server) when is_binary(host) and is_binary(harness) do
     _ = Harness.parse!(harness)
@@ -106,7 +122,7 @@ defmodule Tightbeam.ModelCatalog do
           harness: String.t(),
           provider: String.t(),
           entry: entry(),
-          health: :fresh | :stale
+          health: usable_health()
         }
 
   @doc """
@@ -346,6 +362,17 @@ defmodule Tightbeam.ModelCatalog do
      enqueue_background({:info, :refresh_due}, state)}
   end
 
+  def handle_call(:snapshot, _from, state) do
+    now = now_ms(state)
+
+    inventories =
+      Map.new(state.entries, fn {key, cache} ->
+        {key, {cache.entries, health(cache, now, state.ttl_ms)}}
+      end)
+
+    {:reply, inventories, enqueue_background({:info, :refresh_due}, state)}
+  end
+
   def handle_call({:get, key}, _from, state) do
     answer =
       case state.entries[key] do
@@ -542,24 +569,18 @@ defmodule Tightbeam.ModelCatalog do
   end
 
   defp background_info({:catalog_refresh, key, {:ok, entries}}, state) do
+    background_info({:catalog_refresh, key, {:ok, entries, 0}}, state)
+  end
+
+  defp background_info({:catalog_refresh, key, {:ok, entries, omitted}}, state) do
     case terminal_incident(state, key) do
       %{id: incident_id} ->
         cache = terminal_cache(Map.get(state.entries, key, new_cache()), incident_id)
         {:noreply, put_in(state, [:entries, key], cache)}
 
       nil ->
-        now = now_ms(state)
         recheck? = match?(%{recheck: true}, state.entries[key])
-
-        cache = %{
-          entries: entries,
-          derived_at: now,
-          attempted_at: now,
-          reason: nil,
-          refreshing: false,
-          recheck: false
-        }
-
+        cache = successful_cache(entries, omitted, now_ms(state))
         state = put_in(state, [:entries, key], cache)
         {:noreply, maybe_recheck(state, key, recheck?)}
     end
@@ -602,21 +623,26 @@ defmodule Tightbeam.ModelCatalog do
         end
 
       _ ->
-        unless optional_harness_absence?(harness, reason) do
-          Logger.warning(
-            "model catalog #{harness} on #{host} refresh degraded: #{inspect(reason)}"
-          )
-        end
-
         case state.entries[key] do
           nil ->
             {:noreply, state}
 
           cache ->
+            credential_failure? = credential_probe_failure?(reason)
+
+            unless optional_harness_absence?(harness, reason) or
+                     (credential_failure? and cache.reason == reason) do
+              Logger.warning(
+                "model catalog #{harness} on #{host} refresh degraded: #{inspect(reason)}"
+              )
+            end
+
             recheck? = Map.get(cache, :recheck, false)
+            attempted_at = if credential_failure?, do: now_ms(state), else: cache.attempted_at
 
             cache =
               cache
+              |> Map.put(:attempted_at, attempted_at)
               |> Map.put(:reason, reason)
               |> Map.put(:refreshing, false)
               |> Map.put(:recheck, false)
@@ -633,7 +659,7 @@ defmodule Tightbeam.ModelCatalog do
   defp optional_harness_absence?(_harness, _reason), do: false
 
   defp background_info({:catalog_recovery, key, incident_id, fact_id, result}, state) do
-    {outcome, entries} = recovery_outcome(result)
+    {outcome, entries, omitted} = recovery_outcome(result)
 
     resolution =
       TerminalCredentialFailure.finish_recovery(state.db, incident_id, fact_id, outcome)
@@ -641,16 +667,7 @@ defmodule Tightbeam.ModelCatalog do
     state =
       case {resolution, entries} do
         {{:resolved, _incident}, [_ | _]} ->
-          now = now_ms(state)
-
-          put_in(state, [:entries, key], %{
-            entries: entries,
-            derived_at: now,
-            attempted_at: now,
-            reason: nil,
-            refreshing: false,
-            recheck: false
-          })
+          put_in(state, [:entries, key], successful_cache(entries, omitted, now_ms(state)))
 
         {{:open, incident, successor}, _} ->
           state =
@@ -839,6 +856,18 @@ defmodule Tightbeam.ModelCatalog do
     %{entries: [], derived_at: nil, attempted_at: nil, reason: :not_derived, refreshing: false}
   end
 
+  defp successful_cache(entries, omitted, now) do
+    %{
+      entries: entries,
+      omitted: omitted,
+      derived_at: now,
+      attempted_at: now,
+      reason: nil,
+      refreshing: false,
+      recheck: false
+    }
+  end
+
   # What the probe sees is the OWNING host: its base_dir (where its credential
   # and its harness home live) and its ssh destination, which is what decides
   # local read versus remote probe inside the harness module.
@@ -965,6 +994,12 @@ defmodule Tightbeam.ModelCatalog do
     end
   end
 
+  defp catalog_onboarding_status(Tightbeam.Harness.Antigravity, target, _state, _host) do
+    if Tightbeam.Harness.Antigravity.credential_ready?(target, nil),
+      do: :onboarded,
+      else: {:needs_onboarding, :native_antigravity_profile_unavailable}
+  end
+
   defp catalog_onboarding_status(module, _catalog_state, state, host) do
     credential_status(state, module.credential_provider(), host)
   end
@@ -981,6 +1016,9 @@ defmodule Tightbeam.ModelCatalog do
         :api_key
     end
   end
+
+  defp catalog_credential_kind(Tightbeam.Harness.Antigravity, _target, _state, _host),
+    do: Tightbeam.Harness.Antigravity.native_account_kind()
 
   defp catalog_credential_kind(module, _catalog_state, state, host) do
     credential_kind(state, module.credential_provider(), host)
@@ -1039,17 +1077,19 @@ defmodule Tightbeam.ModelCatalog do
     do: {:unavailable, reason}
 
   defp health(cache, now, ttl) do
-    if now - cache.derived_at < ttl, do: :fresh, else: :stale
+    freshness = if now - cache.derived_at < ttl, do: :fresh, else: :stale
+
+    case cache do
+      %{omitted: omitted} when omitted > 0 -> {:incomplete, freshness, omitted}
+      _ -> freshness
+    end
   end
 
-  # A needs_onboarding outcome is world-state that can change at any instant (a
-  # credential lands mid-TTL), so it is NEVER cached as durable truth: it stays
-  # eligible to re-derive, so the next refresh pass — a read, or the
-  # credential-present recognition — reaches the new world-state rather than
-  # waiting a full TTL later (O4/I5, the DELETE). The `refreshing` guard still
-  # bounds this to one in-flight derive per key.
-  defp expired?(%{reason: {:needs_onboarding, _}}, _now, _ttl), do: true
-  defp expired?(%{reason: {:credential_status_unavailable, _}}, _now, _ttl), do: true
+  # Reads retry credential failures on a shorter interval than the catalog TTL.
+  # A credential-present event bypasses the interval via a forced refresh.
+  defp expired?(%{reason: reason, attempted_at: attempted_at}, now, _ttl)
+       when credential_probe_failure?(reason),
+       do: now - attempted_at >= @credential_retry_ms
 
   defp expired?(%{derived_at: nil, attempted_at: nil}, _now, _ttl), do: true
 
@@ -1095,11 +1135,15 @@ defmodule Tightbeam.ModelCatalog do
 
   defp final_401?(_reason), do: false
 
-  defp recovery_outcome({:ok, [_ | _] = entries}), do: {"catalog_published", entries}
-  defp recovery_outcome({:ok, []}), do: {"empty_catalog", []}
+  defp recovery_outcome({:ok, [_ | _] = entries}), do: {"catalog_published", entries, 0}
+
+  defp recovery_outcome({:ok, [_ | _] = entries, omitted}),
+    do: {"catalog_published", entries, omitted}
+
+  defp recovery_outcome({:ok, []}), do: {"empty_catalog", [], 0}
 
   defp recovery_outcome({:error, reason}) do
-    {if(final_401?(reason), do: "final_401", else: "transient_failure"), []}
+    {if(final_401?(reason), do: "final_401", else: "transient_failure"), [], 0}
   end
 
   defp safe_call(server, request) do

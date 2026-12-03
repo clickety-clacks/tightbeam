@@ -2,7 +2,7 @@ defmodule Tightbeam.SchemaShapeRuntimeFixture do
   @moduledoc false
   import ExUnit.Assertions
   alias Tightbeam.{DB, NoticeBatcher, Schema}
-  @shape "attest-lifecycle-actor-v1-0117"
+  @shape "holder-role-provenance-v1-0118"
   @row_driven_rules_shape "row-driven-rules-v1-019"
   @identity_render_stamp_previous_shape "effort-request-exit-v1-019"
   @effort_request_exit_previous_shape "notice-batching-v1-019"
@@ -763,6 +763,8 @@ defmodule Tightbeam.SchemaShapeRuntimeFixture do
                "SELECT COUNT(*) FROM wire_idempotency WHERE operation='session-custody-transfer'"
              )
 
+    assert :ok = DB.execute(db, "DROP INDEX IF EXISTS decision_requests_wait_raiser")
+
     for {table, column} <- [
           {"assignments", "currentOpenerSessionKey"},
           {"decision_requests", "currentRaiserSessionKey"},
@@ -846,7 +848,7 @@ defmodule Tightbeam.SchemaShapeRuntimeFixture do
         :ok =
           DB.execute(
             db,
-            "DROP INDEX wakes_delivered_turn; DROP INDEX IF EXISTS wakes_delivered_obligation; ALTER TABLE wakes DROP COLUMN deliveredTurnSeq; DROP TABLE wake_delivery_backfill"
+            "DROP INDEX IF EXISTS holder_prod_wake_delivery; DROP INDEX IF EXISTS holder_prod_pending; DROP INDEX IF EXISTS holder_prod_quiet_wake; DROP INDEX wakes_delivered_turn; DROP INDEX IF EXISTS wakes_delivered_obligation; ALTER TABLE wakes DROP COLUMN deliveredTurnSeq; DROP TABLE wake_delivery_backfill"
           )
 
         assert {:ok, source_before} =

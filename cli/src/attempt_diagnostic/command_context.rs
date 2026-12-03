@@ -73,16 +73,25 @@ impl CommandContext {
             }
             HarnessHealthRetry { .. } => ("cli.harness_health_retry", DispatchPath),
             ArtifactRecord { .. } => ("cli.artifact_record", DispatchPath),
+            PeopleMessage { .. } => ("cli.people_message", DispatchPath),
             HarklightSend { .. } => ("cli.harklight_send", DispatchPath),
+            HarklightProgress { .. } => ("cli.harklight_progress", DispatchPath),
             HarklightRevise { .. } => ("cli.harklight_revise", DispatchPath),
             HarklightRetract { .. } => ("cli.harklight_retract", DispatchPath),
             HarklightSettle { .. } => ("cli.harklight_settle", DispatchPath),
             HarklightListenerRestore { .. } => ("cli.harklight_listener_restore", DispatchPath),
+            HarklightRead { .. } => ("cli.harklight_read", DispatchPath),
+            HarklightAck { .. } => ("cli.harklight_ack", DispatchPath),
+            HarklightReply { .. } => ("cli.harklight_reply", DispatchPath),
+            HarklightResult { .. } => ("cli.harklight_result", DispatchPath),
             HarklightFollow { .. } => ("cli.harklight_follow", DispatchPath),
-            HarklightCover { .. } => ("cli.harklight_cover", DispatchPath),
             HarklightBriefingsCatchup { .. } => ("cli.harklight_briefings_catchup", DispatchPath),
             HarklightRetry { .. } => ("cli.harklight_retry", DispatchPath),
+            Described { .. } => ("cli.described", DispatchPath),
             ArtifactContentFetch { .. } => ("cli.artifact_content_fetch", DispatchPath),
+            ArtifactContentPromote { .. } => ("cli.artifact_content_promote", DispatchPath),
+            ArtifactContentCapacity { .. } => ("cli.artifact_content_capacity", DispatchPath),
+            WorkspaceCleanup { .. } => ("cli.workspace_cleanup", DispatchPath),
             Artifacts { .. } => ("cli.artifacts", DispatchPath),
             ToolCallObserved => ("cli.tool_call_observed", Requests::ToolCallObserved),
             Spawn { .. } => ("cli.spawn", CatalogAndDispatch),
@@ -102,6 +111,9 @@ impl CommandContext {
             // Current spelling changed; preserve the existing operation.
             Return { .. } => ("cli.return_request", DispatchPath),
             OperatorAsk { .. } => ("cli.operator_ask", DispatchPath),
+            SavedRuleSet { .. } => ("cli.rule_set", DispatchPath),
+            SavedRuleWithdraw { .. } => ("cli.rule_withdraw", DispatchPath),
+            SavedRuleShow { .. } => ("cli.rule_show", DispatchPath),
             OperatorRule { .. } => ("cli.operator_rule", DispatchPath),
             OperatorWithdraw { .. } => ("cli.operator_withdraw", DispatchPath),
             DecisionRequests { .. } => ("cli.decision_requests", DispatchPath),
@@ -118,6 +130,8 @@ impl CommandContext {
             WorkItemCreate { .. } => ("cli.work_item_create", DispatchPath),
             WorkItemHandoff { .. } => ("cli.work_item_handoff", DispatchPath),
             WorkItemUpdate { .. } => ("cli.work_item_update", DispatchPath),
+            WorkItemWait { .. } => ("cli.work_item_wait", DispatchPath),
+            WorkItemWaitWithdraw { .. } => ("cli.work_item_wait_withdraw", DispatchPath),
             WorkItemGet { .. } => ("cli.work_item_get", DispatchPath),
             WorkItemTrace { .. } => ("cli.work_item_trace", DispatchPath),
             Attend { .. } => ("cli.attend", DispatchPath),
@@ -142,6 +156,7 @@ impl CommandContext {
             AssignmentGet { .. } => ("cli.assignment_get", DispatchPath),
             Assignments { .. } => ("cli.assignments", DispatchPath),
             CancelWake { .. } => ("cli.cancel_wake", DispatchPath),
+            ResumeClaim { .. } => ("cli.resume_claim", DispatchPath),
             SettleTurn { .. } => ("cli.settle_turn", Requests::VersionAndDispatch),
             IdentityEdit { .. } => ("cli.identity_edit", DispatchPath),
             SubtreeGuidanceSet { .. } => ("cli.subtree_guidance_set", DispatchPath),
@@ -169,6 +184,7 @@ impl CommandContext {
             IdentityApply { .. } => ("cli.identity_apply", DispatchPath),
             Onboard { .. } => ("cli.onboard", CatalogAndDispatch),
             AddUser { .. } => ("cli.add_user", DispatchPath),
+            HolderProdReport { .. } => ("cli.holder_prod_report", DispatchPath),
             ConfigGet { .. } => ("cli.config_get", DispatchPath),
             ConfigSet { .. } => ("cli.config_set", DispatchPath),
             HostEnvSet { .. } => ("cli.host_env_set", DispatchPath),
@@ -325,15 +341,32 @@ impl Eq for CommandContext {}
 fn dispatch_effect(command: &Command) -> EffectContract {
     use Command::*;
     use EffectContract::*;
+    if let WorkspaceCleanup { action, .. } = command {
+        return if action == "status" {
+            Read
+        } else {
+            WriteWithoutIdempotency
+        };
+    }
     match command {
         IdentityCurrent | GithubAuthCheck { .. } | SessionConnect { .. } => Unknown,
+        // A described command's description does not yet say whether retrying it
+        // is safe, so it gets no retry advice.
+        Described { .. } => Unknown,
+        PeopleMessage { verb, params } => match verb.as_str() {
+            "people-status" | "people-collect" | "people-lookup" | "people-wait" => Read,
+            "people-report" | "people-event" => WriteWithExistingIdempotency,
+            _ => keyed_write(params["key"].as_str()),
+        },
         Help
         | CommandHelp(_)
         | Doctor { .. }
         | SessionDiagnose { .. }
         | HarnessHealthEvidenceOther { .. }
         | ArtifactContentFetch { .. }
+        | ArtifactContentCapacity { .. }
         | Artifacts { .. }
+        | SavedRuleShow { .. }
         | FactDemand { .. }
         | FactProducers { .. }
         | List { .. }
@@ -361,15 +394,24 @@ fn dispatch_effect(command: &Command) -> EffectContract {
         | SentinelDemand { .. }
         | SentinelSubscriptions { .. }
         | SentinelEnvList { .. }
+        | HolderProdReport { .. }
         | ConfigGet { .. }
         | HostEnvList { .. }
         | HarnessProcesses { .. }
         | UpdateClients { .. } => Read,
 
+        HarklightRead { .. } => Read,
+
         // Settlement resolves the launch row, may remove its park fence and
         // records a lifecycle event. It carries no idempotency key; the
         // guarded operation itself reports already-settled on a repeat.
         HarnessProcessSettle { .. } => WriteWithoutIdempotency,
+
+        HarklightAck { .. } | ResumeClaim { .. } => WriteWithoutIdempotency,
+
+        HarklightReply { op_id, .. } | HarklightResult { op_id, .. } => {
+            keyed_write(op_id.as_deref())
+        }
 
         SentinelPost { key, .. } => keyed_write(Some(key)),
 
@@ -463,15 +505,16 @@ fn dispatch_effect(command: &Command) -> EffectContract {
         },
 
         ArtifactRecord { .. }
+        | ArtifactContentPromote { .. }
         | HarnessHealthRetry { .. }
         | FactProducerClaim { .. }
         | HarklightSend { .. }
+        | HarklightProgress { .. }
         | HarklightRevise { .. }
         | HarklightRetract { .. }
         | HarklightSettle { .. }
         | HarklightListenerRestore { .. }
         | HarklightFollow { .. }
-        | HarklightCover { .. }
         | HarklightBriefingsCatchup { .. }
         | HarklightRetry { .. }
         | ToolCallObserved
@@ -482,12 +525,16 @@ fn dispatch_effect(command: &Command) -> EffectContract {
         | Return { .. }
         | OperatorAsk { .. }
         | OperatorRule { .. }
+        | SavedRuleSet { .. }
+        | SavedRuleWithdraw { .. }
         | OperatorWithdraw { .. }
         | AssignmentStopTurn { .. }
         | CancelTurn { .. }
         | RevokeAssignment { .. }
         | AssignmentOpenerAccept { .. }
         | ReopenAssignment { .. }
+        | WorkItemWait { .. }
+        | WorkItemWaitWithdraw { .. }
         | WorkItemUpdate { .. }
         | Attend { .. }
         | WorkItemIcebox { .. }
@@ -513,6 +560,7 @@ fn dispatch_effect(command: &Command) -> EffectContract {
         | SentinelEnvSet { .. }
         | SentinelEnvUnset { .. }
         | HostToolchainSet { .. }
+        | WorkspaceCleanup { .. }
         | Assimilate(_) => WriteWithoutIdempotency,
     }
 }
@@ -783,6 +831,8 @@ mod tests {
                 session_key: "PRIVATE_TARGET".into(),
                 idempotency_key: key.map(str::to_owned),
                 keep_open_descendants: false,
+                acknowledge_loss: false,
+                dry_run: false,
             };
             let context = CommandContext::for_command(&command).unwrap();
             assert_eq!(effect(context, "POST", "/agent/dispatch"), expected);
@@ -909,6 +959,66 @@ mod tests {
                 .operation_for_request("POST", "/agent/dispatch")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn harklight_native_actions_have_read_and_write_effects() {
+        let commands = [
+            (
+                Command::HarklightRead {
+                    identity: Identity::Session,
+                    handle: "PRIVATE_HANDLE".into(),
+                },
+                "cli.harklight_read",
+                EffectContract::Read,
+            ),
+            (
+                Command::HarklightAck {
+                    identity: Identity::Session,
+                    handle: "PRIVATE_HANDLE".into(),
+                    event: "PRIVATE_EVENT".into(),
+                },
+                "cli.harklight_ack",
+                EffectContract::WriteWithoutIdempotency,
+            ),
+            (
+                Command::HarklightReply {
+                    identity: Identity::Session,
+                    handle: "PRIVATE_HANDLE".into(),
+                    request: "PRIVATE_REQUEST".into(),
+                    in_reply_to: "PRIVATE_EVENT".into(),
+                    body: "PRIVATE_BODY".into(),
+                    op_id: Some("PRIVATE_OP".into()),
+                },
+                "cli.harklight_reply",
+                EffectContract::WriteWithExistingIdempotency,
+            ),
+            (
+                Command::HarklightResult {
+                    identity: Identity::Session,
+                    handle: "PRIVATE_HANDLE".into(),
+                    request: "PRIVATE_REQUEST".into(),
+                    in_reply_to: "PRIVATE_EVENT".into(),
+                    status: "applied".into(),
+                    op_id: None,
+                },
+                "cli.harklight_result",
+                EffectContract::WriteWithoutIdempotency,
+            ),
+        ];
+
+        for (command, operation, expected_effect) in commands {
+            let context = CommandContext::for_command(&command).unwrap();
+            assert_eq!(
+                context
+                    .operation_for_request("POST", "/agent/dispatch")
+                    .unwrap()
+                    .as_str(),
+                operation
+            );
+            assert_eq!(effect(context, "POST", "/agent/dispatch"), expected_effect);
+            assert!(!format!("{context:?}").contains("PRIVATE_"));
+        }
     }
 
     #[test]

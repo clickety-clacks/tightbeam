@@ -35,8 +35,12 @@ defmodule ItemlessSpawnDispatchRuntime do
   @staffing_rule "agentic-engineering.engineering-spawn-staffing-needs-work-item"
   @staffing_message "#{@staffing_rule}: Worker staffing requires a known work item. Create or link the work item before retrying."
 
+  # The engineering bundle is no longer shipped; learn it from the test fixture root.
+  @fixture_kungfu Path.expand("fixtures/kungfu", __DIR__)
+
   def run do
     Tightbeam.GuardGatewayFixture.run!(fn %{db: db, config: initial_config, base: base} ->
+      Application.put_env(:tightbeam, :kungfu_bundle_root_dir, @fixture_kungfu)
       {:ok, candidate} = Identity.learn!(base, "agentic-engineering", "test")
       {:ok, _revision} = Identity.publish_live!(base, candidate)
 
@@ -150,20 +154,6 @@ defmodule ItemlessSpawnDispatchRuntime do
         )
       end
 
-      # R7: substrate participants never receive the engineering rail's refusal.
-      assert_substrate_staffing_refusal!(
-        db,
-        handlers,
-        spawn_call("unqualified", "session:unqualified", "helper")
-      )
-
-      assert_substrate_staffing_refusal!(
-        db,
-        handlers,
-        spawn_call("default-caller", "session:default-caller", "agentic-engineering.coder")
-        |> Map.update!(:params, &Map.merge(&1, %{harness: "fixture", model: "fixture-model"}))
-      )
-
       count_before = count_sessions(db)
 
       assert {:error, %{code: "qualified_archetype_required", message: message}} =
@@ -176,6 +166,22 @@ defmodule ItemlessSpawnDispatchRuntime do
       assert message =~ "agentic-engineering.coder"
       assert count_sessions(db) == count_before
 
+      # This bare helper archetype has no configured staffing rule. The W9
+      # substrate check now accepts its missing item and records the fact.
+      line =
+        "FYI: this production staffing names no work item; decide for yourself whether that is acceptable"
+
+      assert {:ok, %{session_key: unqualified_helper, fyi: [^line]}} =
+               Dispatch.dispatch(
+                 db,
+                 handlers,
+                 spawn_call("unqualified", "session:unqualified", "helper")
+                 |> put_in([:params, :display_name], "WI3FE unqualified helper")
+               )
+
+      assert count_sessions(db) == count_before + 1
+      assert Tightbeam.StateResources.query_session(db, unqualified_helper).fyi == [line]
+
       # R5 is independent of the caller's archetype.
       for caller <- ["caller", "engineering-caller"] do
         assert_ephemeral_obligation_refusal!(db, handlers, caller)
@@ -186,16 +192,15 @@ defmodule ItemlessSpawnDispatchRuntime do
   defp report_loaded_rule_set!(base) do
     shipped = Application.app_dir(:tightbeam, "priv")
 
-    expected =
-      (Path.wildcard(Path.join([shipped, "seed", "rules", "*.toml"])) ++
-         Path.wildcard(Path.join([shipped, "kungfu", "agentic-engineering", "rules", "*.toml"])))
-      |> Enum.map(fn path ->
-        relative = Path.relative_to(path, shipped)
+    seed =
+      Path.wildcard(Path.join([shipped, "seed", "rules", "*.toml"]))
+      |> Enum.map(&("identity/" <> Path.relative_to(&1, Path.join(shipped, "seed"))))
 
-        String.replace_prefix(relative, "seed/", "identity/")
-        |> String.replace_prefix("kungfu/", "identity/kungfu/")
-      end)
-      |> Enum.sort()
+    engineering =
+      Path.wildcard(Path.join([@fixture_kungfu, "agentic-engineering", "rules", "*.toml"]))
+      |> Enum.map(&("identity/kungfu/" <> Path.relative_to(&1, @fixture_kungfu)))
+
+    expected = Enum.sort(seed ++ engineering)
 
     files =
       (Path.wildcard(Path.join([base, "identity", "rules", "*.toml"])) ++
@@ -258,18 +263,6 @@ defmodule ItemlessSpawnDispatchRuntime do
 
     assert {:error, %{code: "rule_denied", rule: @staffing_rule, message: @staffing_message}} =
              Dispatch.dispatch(db, handlers, call)
-
-    assert count_sessions(db) == count_before
-  end
-
-  defp assert_substrate_staffing_refusal!(db, handlers, call) do
-    count_before = count_sessions(db)
-
-    assert {:error, %{code: "work_item_required", message: message}} =
-             Dispatch.dispatch(db, handlers, call)
-
-    assert message ==
-             "production staffing requires an exact work item; create or link the item before staffing"
 
     assert count_sessions(db) == count_before
   end

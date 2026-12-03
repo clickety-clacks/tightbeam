@@ -7,16 +7,22 @@ defmodule Tightbeam.Identity.RailScopeMigration do
   identity repository so it survives a refused boot without becoming served law.
   """
 
+  alias Exqlite.Sqlite3
   alias Tightbeam.{AdminProjection, DB, Identity}
   alias Tightbeam.DB.Txn
   alias Tightbeam.Identity.{Provenance, TomlEdit}
 
   @report_name "rail-scope-migration-report.json"
   @migration_id "rail-scope-v1"
+  # One reaction name per seed file: the file is planted once and carries all
+  # of its reactions.
   @seed_reactions %{
     "assignment-terminal-handoff" => "rules/row-reaction-handoff.toml",
-    "terminal-child-action-reminder" => "rules/row-reaction-terminal-action.toml"
+    "r04-work-item-notice" => "rules/row-reaction-work-items.toml"
   }
+  # Shipped in 0.1.16 and no longer shipped: an unedited legacy copy is removed
+  # and not replanted, while pending rows keep their substrate rule name.
+  @retired_seed_reactions ["terminal-child-action-reminder"]
   @seed_rails %{
     "github-auth" => "rails/github-auth.toml",
     "tightbeam-probe" => "rails/tightbeam-probe.toml"
@@ -219,6 +225,7 @@ defmodule Tightbeam.Identity.RailScopeMigration do
 
       {:ok, {:migrated, final_report}} ->
         write_report!(report_path, final_report)
+        Tightbeam.RuleReferences.warn_legacy!(plan.entries)
         final_report
 
       {:error, error} ->
@@ -270,7 +277,7 @@ defmodule Tightbeam.Identity.RailScopeMigration do
       archetypes: archetypes,
       name_map: name_map,
       rail_map: %{},
-      reaction_names: Map.keys(@seed_reactions),
+      reaction_names: Map.keys(@seed_reactions) ++ @retired_seed_reactions,
       writes: %{},
       removals: reaction_scan.removed_paths,
       skip_paths: reaction_scan.candidate_paths,
@@ -310,6 +317,65 @@ defmodule Tightbeam.Identity.RailScopeMigration do
               Enum.map(upstream.flagged_conditions, &Map.put(&1, "ref", "tightbeam/upstream"))
       }
     end)
+  end
+
+  @doc false
+  def with_preview!(base_dir, load) do
+    plan = plan!(base_dir)
+
+    if plan.stops != [] do
+      raise ArgumentError, "rail scoping migration stopped: #{stop_summary(plan.stops)}"
+    end
+
+    Identity.with_law_revision!(base_dir, plan.source_revision, fn scratch, revision ->
+      write_identity_plan!(Path.join(scratch, "identity"), plan)
+      result = load.(scratch, revision)
+      {result, Tightbeam.RuleReferences.legacy_archetype_diagnostics(plan.entries)}
+    end)
+  end
+
+  @doc false
+  def pending_for_database!(path) do
+    {:ok, conn} = Sqlite3.open(path, mode: :readonly)
+
+    try do
+      :ok = Sqlite3.execute(conn, "BEGIN")
+
+      case marker_rows!(conn, """
+           SELECT name FROM sqlite_schema
+           WHERE type = 'table' AND name = 'rail_scope_migrations'
+           """) do
+        [] ->
+          true
+
+        [["rail_scope_migrations"]] ->
+          conn
+          |> marker_rows!(
+            "SELECT reportJson FROM rail_scope_migrations WHERE migrationId = '#{@migration_id}'"
+          )
+          |> decode_completed_report!()
+          |> case do
+            :not_complete -> true
+            {:complete, _} -> false
+          end
+      end
+    after
+      Sqlite3.close(conn)
+    end
+  rescue
+    error ->
+      raise ArgumentError, "cannot read the rail migration marker: #{Exception.message(error)}"
+  end
+
+  defp marker_rows!(conn, sql) do
+    {:ok, statement} = Sqlite3.prepare(conn, sql)
+
+    try do
+      {:ok, rows} = Sqlite3.fetch_all(conn, statement)
+      rows
+    after
+      Sqlite3.release(conn, statement)
+    end
   end
 
   # 0.1.16 shipped this org-wide rule in an optional bundle. Preserve its
@@ -392,7 +458,7 @@ defmodule Tightbeam.Identity.RailScopeMigration do
     branch = git_output!(dir, ["branch", "--show-current"])
     main = git_output!(dir, ["rev-parse", "main"])
     live = git_output!(dir, ["rev-parse", "tightbeam/live"])
-    dirty = git_output!(dir, ["status", "--porcelain"])
+    dirty = git_output!(dir, ["--no-optional-locks", "status", "--porcelain"])
 
     cond do
       branch != "main" ->
@@ -964,6 +1030,7 @@ defmodule Tightbeam.Identity.RailScopeMigration do
 
   defp plan_seed_reactions(plan, seed_reactions, reaction_scan) do
     substrate_reactions = substrate_reaction_index(plan)
+    bundle_reactions = reaction_index(plan, &match?({:kungfu, _}, &1))
 
     Enum.reduce(@seed_reactions, plan, fn {name, relative}, acc ->
       existing = Map.get(substrate_reactions, name, [])
@@ -979,6 +1046,12 @@ defmodule Tightbeam.Identity.RailScopeMigration do
             )
 
           %{acc | stops: [stop | acc.stops]}
+
+        # Keep a scoped handoff already owned by a receipt. Startup supplies
+        # the default for other participants, and import restores the stock seed.
+        name == "assignment-terminal-handoff" and existing == [] and
+            Map.has_key?(bundle_reactions, name) ->
+          acc
 
         existing == [] ->
           case Map.fetch(seed_reactions, relative) do
@@ -1239,7 +1312,15 @@ defmodule Tightbeam.Identity.RailScopeMigration do
     try do
       write_identity_plan!(scratch, plan)
       git!(scratch, ["add", "-A"])
-      git!(scratch, ["commit", "-m", "identity: namespace upstream rail baseline"], "tightbeam")
+
+      args =
+        Identity.without_auto_maintenance([
+          "commit",
+          "-m",
+          "identity: namespace upstream rail baseline"
+        ])
+
+      git!(scratch, args, "tightbeam")
       git_output!(scratch, ["rev-parse", "HEAD"])
     after
       git!(dir, ["worktree", "remove", "--force", scratch])
@@ -1249,7 +1330,10 @@ defmodule Tightbeam.Identity.RailScopeMigration do
   defp publish_identity!(_base_dir, prior, candidate) when prior == candidate, do: :ok
 
   defp publish_identity!(base_dir, prior, candidate) do
-    case Identity.publish_live!(base_dir, %{candidate_revision: candidate, expected_prior: prior}) do
+    case Identity.publish_rail_scope_migration!(base_dir, %{
+           candidate_revision: candidate,
+           expected_prior: prior
+         }) do
       {:ok, _revision} -> :ok
       {:error, error} -> raise ArgumentError, "identity publication failed: #{inspect(error)}"
     end
@@ -1869,10 +1953,12 @@ defmodule Tightbeam.Identity.RailScopeMigration do
     end)
   end
 
-  defp substrate_reaction_index(plan) do
+  defp substrate_reaction_index(plan), do: reaction_index(plan, &(&1 == :substrate))
+
+  defp reaction_index(plan, owner?) do
     merged_entries(plan)
     |> Enum.filter(fn {path, _} ->
-      scoped_rail_path?(path) and owner_for_destination(plan, path) == :substrate
+      scoped_rail_path?(path) and owner?.(owner_for_destination(plan, path))
     end)
     |> Enum.reduce(%{}, fn {path, bytes}, index ->
       case Toml.decode(bytes) do

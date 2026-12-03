@@ -6,7 +6,8 @@
 //! NDJSON stream one owner and makes the accepted-wake-before-event rule
 //! enforceable without inventing another delivery path.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque, hash_map::RandomState};
+use std::hash::BuildHasher;
 use std::io::{self, BufRead, Write};
 use std::net::TcpStream;
 use std::sync::{
@@ -15,7 +16,7 @@ use std::sync::{
     mpsc::{self, Sender},
 };
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tungstenite::stream::MaybeTlsStream;
@@ -34,12 +35,16 @@ extern "C" fn session_signal_handler(signal: libc::c_int) {
     let _ = SESSION_SIGNAL.compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst);
 }
 
-struct SessionSignalGuard {
+pub(crate) struct SessionSignalGuard {
     previous: Vec<(libc::c_int, libc::sigaction)>,
 }
 
 impl SessionSignalGuard {
-    fn install() -> Result<Self, String> {
+    pub(crate) fn interrupted(&self) -> bool {
+        SESSION_SIGNAL.load(Ordering::SeqCst) != 0
+    }
+
+    pub(crate) fn install() -> Result<Self, String> {
         let mut previous = Vec::new();
         for signal in [libc::SIGINT, libc::SIGTERM] {
             let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
@@ -556,6 +561,7 @@ pub fn run(session_key: String, identity: Identity) -> Result<(), String> {
     })();
 
     stopped.store(true, Ordering::SeqCst);
+    socket_worker.thread().unpark();
     let _ = socket_worker.join();
     let signal_status = signal_exit_status(session_signal());
     drop(signal_guard);
@@ -617,6 +623,14 @@ fn spawn_socket_worker(
     )
 }
 
+const RECONNECT_STABLE_AFTER: Duration = Duration::from_secs(30);
+
+fn reconnect_delay(failures: u32, jitter: u64) -> Duration {
+    let max_ms = (500u64 << failures.min(4)).min(8_000);
+    let min_ms = max_ms / 2;
+    Duration::from_millis(min_ms + jitter % (max_ms - min_ms + 1))
+}
+
 fn spawn_socket_worker_with_selection(
     endpoint: Endpoint,
     session_key: String,
@@ -627,8 +641,10 @@ fn spawn_socket_worker_with_selection(
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut generation = 0u64;
+        let mut failures = 0u32;
         while !stopped.load(Ordering::SeqCst) {
             generation = generation.saturating_add(1);
+            let started = Instant::now();
             let result = connect_and_read_with_selection(
                 &endpoint,
                 &session_key,
@@ -639,6 +655,11 @@ fn spawn_socket_worker_with_selection(
                 &lifecycle,
             );
             if let Err(error) = result {
+                if lifecycle_generation(&lifecycle) == generation
+                    && started.elapsed() >= RECONNECT_STABLE_AFTER
+                {
+                    failures = 0;
+                }
                 invalidate_lifecycle_generation(&lifecycle, generation);
                 if stopped.load(Ordering::SeqCst) {
                     break;
@@ -648,7 +669,9 @@ fn spawn_socket_worker_with_selection(
                     break;
                 }
                 let _ = tx.send(Worker::Closed(generation, error));
-                thread::sleep(Duration::from_millis(250));
+                let jitter = RandomState::new().hash_one(generation);
+                thread::park_timeout(reconnect_delay(failures, jitter));
+                failures = failures.saturating_add(1);
             }
         }
     })
@@ -1008,6 +1031,7 @@ fn spawn_send(
             predicate: None,
             assignment_id: None,
             after_turn: false,
+            wait_reason: None,
             replace_queued: false,
             prod_id: None,
             idempotency_key: frame.idempotency_key,
@@ -1824,7 +1848,7 @@ fn session_item_capability_compatible(item: &Value) -> bool {
     let Some(capability) = capabilities.get("setHarness") else {
         return true;
     };
-    capabilities.len() == 1 && set_harness_capability_compatible(capability)
+    set_harness_capability_compatible(capability)
 }
 
 fn set_harness_capability_compatible(capability: &Value) -> bool {
@@ -1833,25 +1857,25 @@ fn set_harness_capability_compatible(capability: &Value) -> bool {
     };
     match capability.get("supported") {
         Some(Value::Bool(false)) => {
-            capability.len() == 2 && capability.get("reason").is_some_and(Value::is_string)
+            !capability.contains_key("options")
+                && capability.get("reason").is_some_and(Value::is_string)
         }
         Some(Value::Bool(true)) => {
             let Some(options) = capability.get("options").and_then(Value::as_array) else {
                 return false;
             };
-            capability.len() == 2
+            !capability.contains_key("reason")
                 && options.iter().all(|option| {
                     let Some(option) = option.as_object() else {
                         return false;
                     };
-                    option.len() == 3
-                        && option
-                            .get("title")
-                            .and_then(Value::as_str)
-                            .is_some_and(|title| {
-                                !title.is_empty()
-                                    && option.get("value").and_then(Value::as_str) == Some(title)
-                            })
+                    option
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .is_some_and(|title| {
+                            !title.is_empty()
+                                && option.get("value").and_then(Value::as_str) == Some(title)
+                        })
                         && option.get("enabled").is_some_and(Value::is_boolean)
                 })
                 && options
@@ -3417,12 +3441,40 @@ mod tests {
     }
 
     #[test]
-    fn socket_worker_stops_joined_after_normal_close() {
+    fn reconnect_jitter_stays_in_the_exponential_window_and_caps() {
+        for (failures, max_ms) in [
+            (0, 500),
+            (1, 1_000),
+            (2, 2_000),
+            (3, 4_000),
+            (4, 8_000),
+            (u32::MAX, 8_000),
+        ] {
+            let min_ms = max_ms / 2;
+            assert_eq!(reconnect_delay(failures, 0), Duration::from_millis(min_ms));
+            assert_eq!(
+                reconnect_delay(failures, min_ms),
+                Duration::from_millis(max_ms)
+            );
+            let delay = reconnect_delay(failures, u64::MAX);
+            assert!(
+                (Duration::from_millis(min_ms)..=Duration::from_millis(max_ms)).contains(&delay)
+            );
+        }
+    }
+
+    #[test]
+    fn idle_session_stream_stays_open_and_stops_joined_after_normal_close() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             let (mut socket, _) = accept_subscribed_socket(stream, 2);
+            // Keep an idle subscription open across several socket read timeouts.
+            thread::sleep(Duration::from_millis(175));
+            socket
+                .send(Message::Text(json!({"type": "heartbeat"}).to_string()))
+                .unwrap();
             loop {
                 match socket.read().unwrap() {
                     Message::Close(frame) => return frame,
@@ -3448,6 +3500,17 @@ mod tests {
         assert!(matches!(
             rx.recv_timeout(Duration::from_secs(5)).unwrap(),
             Worker::Connected(1)
+        ));
+        // The worker forwards both handshake frames before any stream frames.
+        for _ in 0..2 {
+            assert!(matches!(
+                rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                Worker::Frame(1, _)
+            ));
+        }
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Worker::Frame(1, frame) if frame["type"] == "heartbeat"
         ));
         stopped.store(true, Ordering::SeqCst);
         worker.join().unwrap();
@@ -3713,7 +3776,34 @@ mod tests {
     }
 
     #[test]
-    fn session_reader_rejects_mixed_or_open_capability_shapes() {
+    fn session_readers_accept_additive_capability_fields() {
+        for capability in [
+            json!({"supported": false, "reason": "inactive", "hint": "retry"}),
+            json!({
+                "supported": true,
+                "optionSource": "gateway",
+                "options": [
+                    {"title": "codex", "value": "codex", "enabled": true, "label": "Codex"}
+                ]
+            }),
+        ] {
+            let item = json!({
+                "sessionKey": "s",
+                "capabilities": {
+                    "setHarness": capability,
+                    "anotherCapability": {"supported": true}
+                }
+            });
+            assert!(session_item_capability_compatible(&item));
+            assert!(session_change_frame_compatible(&json!({
+                "class": "session.updated",
+                "payload": item
+            })));
+        }
+    }
+
+    #[test]
+    fn session_reader_rejects_mixed_or_invalid_consumed_capability_shapes() {
         for item in [
             json!({
                 "capabilities": {
@@ -3721,14 +3811,6 @@ mod tests {
                         "supported": false,
                         "reason": "session is not active",
                         "options": []
-                    }
-                }
-            }),
-            json!({
-                "capabilities": {
-                    "setHarness": {
-                        "supported": true,
-                        "options": [{"title": "codex", "value": "codex", "enabled": true, "extra": true}]
                     }
                 }
             }),
@@ -3750,7 +3832,7 @@ mod tests {
             }),
             json!({
                 "capabilities": {
-                    "setHarness": {"supported": false, "reason": "session is not active"},
+                    "setHarness": {"supported": false, "reason": false},
                     "anotherCapability": {"supported": true}
                 }
             }),

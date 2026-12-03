@@ -91,6 +91,58 @@ defmodule Tightbeam.AdapterCoordinatorTest do
     assert length(Regex.scan(~r/GenServer\.call\([^\n]+:infinity\)/, source)) >= 3
   end
 
+  test "credential writer contention defers readiness without changing adapter health", ctx do
+    alias Tightbeam.AccountWriter
+    :ok = AccountWriter.ensure_schema(ctx.db)
+    key = {:claude, "shared", "writer-fixture"}
+    key_name = "claude:shared@writer-fixture"
+    assert {:ok, {:ok, lease}} = AccountWriter.reserve(ctx.db, key_name)
+
+    path = Path.join(ctx.test_dir, "fake-acp.js")
+    lock = Tightbeam.Homes.account_writer_lock(ctx.test_dir)
+    File.write!(path, @fake)
+    File.mkdir_p!(Path.dirname(lock))
+    owner = self()
+
+    coordinator =
+      start_supervised!(
+        {AdapterCoordinator,
+         name: :writer_wait_coordinator,
+         adapter_sup: ctx.sup,
+         db: ctx.db,
+         readiness_timeout_ms: 2_000,
+         adapter_context: fn _ -> [] end,
+         adapter_opts: fn _, _ ->
+           send(owner, :preparing_writer_slot)
+
+           [
+             harness: :claude,
+             cmd: [System.find_executable("node"), path],
+             home: ctx.test_dir,
+             cwd: ctx.test_dir,
+             process_identity_dir: ctx.test_dir,
+             process_helper: @process_helper,
+             account_writer_lock: lock
+           ]
+         end}
+      )
+
+    checkout = Task.async(fn -> AdapterCoordinator.adapter_for(coordinator, key) end)
+    assert_receive :preparing_writer_slot
+    assert Task.yield(checkout, 150) == nil
+    assert HarnessProcess.list(ctx.db) == []
+
+    assert {:error, {:launch_refused, %{code: "credential_writer_busy"}}} = Task.await(checkout)
+    assert %{failures: 0, circuit: :closed, pid: nil} = :sys.get_state(coordinator).adapters[key]
+
+    checkout = Task.async(fn -> AdapterCoordinator.adapter_for(coordinator, key) end)
+    assert_receive :preparing_writer_slot
+    assert Task.yield(checkout, 150) == nil
+    assert {:ok, true} = AccountWriter.settle(ctx.db, key_name, lease)
+    assert {:ok, _pid, _generation} = Task.await(checkout)
+    assert [_single_launch] = HarnessProcess.list(ctx.db)
+  end
+
   test "gateway turn checkout reuses an ordinary live adapter while initialize is pending", ctx do
     path = Path.join(ctx.test_dir, "slow-untracked.js")
     marker = Path.join(ctx.test_dir, "slow-untracked.initializing")
@@ -1366,11 +1418,9 @@ defmodule Tightbeam.AdapterCoordinatorTest do
     assert {:ok, adapter, 1} = AdapterCoordinator.adapter_for(coordinator, key)
     ref = Process.monitor(adapter)
 
-    # Order the two messages the way ONLY a park can order them. Suspending the
-    # coordinator puts the close request in its mailbox ahead of the death, so
-    # do_close_adapter's selective receive is what collects the :DOWN and
-    # handle_info/2 never sees it. That is the whole hazard: the park window is
-    # a second, silent path a genuine death can leave by.
+    # Queue the close before the death, but let the adapter die before the
+    # close worker starts. The coordinator's original monitor still supplies
+    # the fault reason even though a new monitor could only report :noproc.
     :erlang.suspend_process(coordinator)
     :ok = AdapterCoordinator.request_close_adapter(coordinator, key)
     send(adapter, {:acp_exit, 137})
@@ -1553,15 +1603,45 @@ defmodule Tightbeam.AdapterCoordinatorTest do
 
     helper = Path.expand("../cli/target/release/tightbeam", __DIR__)
     slow_helper = Path.join(ctx.test_dir, "slow_harness_helper")
+    hung_command = Path.join(ctx.test_dir, "hung_command.js")
+
+    # The group command blocks on stdin until the coordinator's cancellation
+    # kills it, so no park can finish on its own and a successful park result
+    # can never reach collection, however the helper and coordinator schedule.
+    File.write!(hung_command, "process.stdin.resume();\n")
+
+    # Only coordinator cancellation may release a hung command; the helper's
+    # own command deadline must not turn it into an ordinary park failure.
+    timeout_override = Application.fetch_env(:tightbeam, :harness_process_command_timeout_ms)
+    Application.put_env(:tightbeam, :harness_process_command_timeout_ms, 120_000)
+
+    on_exit(fn ->
+      case timeout_override do
+        {:ok, value} ->
+          Application.put_env(:tightbeam, :harness_process_command_timeout_ms, value)
+
+        :error ->
+          Application.delete_env(:tightbeam, :harness_process_command_timeout_ms)
+      end
+    end)
 
     File.write!(
       slow_helper,
       "#!/bin/sh\n" <>
-        "if [ \"$1\" = \"harness-group\" ]; then sleep 2; fi\n" <>
+        "if [ \"$1\" = \"harness-group\" ]; then exec node #{hung_command}; fi\n" <>
         "exec #{helper} \"$@\"\n"
     )
 
     File.chmod!(slow_helper, 0o755)
+
+    # Exhaustion comes from the park window, which a hung group command can
+    # never finish inside. The settlement reserve is the window the durable
+    # outcome must land INSIDE, so it keeps the production reserve rather
+    # than a slice a loaded host can close.
+    settlement_ms = 5_000
+    park_window_ms = 1_000
+    cancel_grace_ms = 100
+    budget_ms = park_window_ms + cancel_grace_ms + settlement_ms
 
     {:ok, coordinator} =
       AdapterCoordinator.start_link(
@@ -1578,8 +1658,9 @@ defmodule Tightbeam.AdapterCoordinatorTest do
           ]
         end,
         db: ctx.db,
-        shutdown_budget_ms: 500,
-        shutdown_settlement_budget_ms: 100,
+        shutdown_budget_ms: budget_ms,
+        shutdown_settlement_budget_ms: settlement_ms,
+        shutdown_cancel_grace_ms: cancel_grace_ms,
         name:
           String.to_atom("shutdown_exhaustion_coordinator_#{System.unique_integer([:positive])}")
       )
@@ -1592,23 +1673,28 @@ defmodule Tightbeam.AdapterCoordinatorTest do
         {:claude, "shared", "shutdown-exhaustion-host-#{index}"}
       end
 
-    for key <- keys do
-      assert {:ok, _adapter, 1} = AdapterCoordinator.adapter_for(coordinator, key)
-    end
+    # Adapter boot runs in its continue callback; a call into each adapter
+    # returns only after that boot, including its running ledger row, is done.
+    adapters =
+      for key <- keys do
+        assert {:ok, adapter, 1} = AdapterCoordinator.adapter_for(coordinator, key)
+        assert %Tightbeam.Acp.Adapter{} = :sys.get_state(adapter, :infinity)
+        adapter
+      end
 
-    assert eventually(
-             fn ->
-               rows = HarnessProcess.list(ctx.db)
-               length(rows) == length(keys) and Enum.all?(rows, &(&1.state == "running"))
-             end,
-             300
-           )
+    rows = HarnessProcess.list(ctx.db)
+    assert length(rows) == length(keys)
+    assert Enum.all?(rows, &(&1.state == "running"))
+    adapter_refs = Enum.map(adapters, &Process.monitor/1)
+
+    supervisor_allowance_ms =
+      AdapterCoordinator.child_spec(shutdown_budget_ms: budget_ms).shutdown
 
     started_at = System.monotonic_time(:millisecond)
-    assert :ok = GenServer.stop(coordinator, :shutdown, 5_000)
+    assert :ok = GenServer.stop(coordinator, :shutdown, supervisor_allowance_ms)
     elapsed_ms = System.monotonic_time(:millisecond) - started_at
 
-    assert elapsed_ms < 2_000
+    assert elapsed_ms < supervisor_allowance_ms
 
     rows = HarnessProcess.list(ctx.db)
     assert length(rows) == length(keys)
@@ -1623,12 +1709,19 @@ defmodule Tightbeam.AdapterCoordinatorTest do
              )
            ) == length(keys)
 
+    # Retirement kills every adapter; join those exits before the census.
+    for ref <- adapter_refs do
+      assert_receive {:DOWN, ^ref, :process, _pid, _reason}, 30_000
+    end
+
     # The forced path must cancel the port-owned helper as well as record the
     # durable cleanup failure. A Task kill alone can strand the shebang wrapper
     # on macOS, where suite teardown catches it as a leaked fixture process.
-    assert eventually(
+    # Every in-VM owner has now exited; OS reaping of the signalled processes
+    # has no event to await, so this is a check-side wait only.
+    assert eventually_within(
              fn -> HarnessProcessCensus.capture_for_root(ctx.test_dir).count == 0 end,
-             300
+             30_000
            )
   end
 
@@ -2636,6 +2729,165 @@ defmodule Tightbeam.AdapterCoordinatorTest do
              EventLog.lifecycle_events(ctx.db)
   end
 
+  test "a slow adapter close leaves other keys available for checkout", ctx do
+    coordinator = start_fake_coordinator(ctx, :independent_close_coordinator, :pi)
+    key_a = Tightbeam.Placement.pi_session_adapter_key("first", "testhost")
+    key_b = Tightbeam.Placement.pi_session_adapter_key("second", "testhost")
+
+    assert {:ok, adapter_a, 1} = AdapterCoordinator.adapter_for(coordinator, key_a)
+    await_ready!(coordinator, key_a)
+    :ok = :sys.suspend(adapter_a)
+
+    try do
+      close = :gen_server.send_request(coordinator, {:close_adapter, key_a, :process_tree})
+      waiting = :gen_server.send_request(coordinator, {:adapter_for, key_a})
+      checkout = :gen_server.send_request(coordinator, {:adapter_for, key_b})
+      assert {:reply, {:ok, adapter_b, 1}} = :gen_server.receive_response(checkout, 2_000)
+      assert adapter_b != adapter_a
+      assert :timeout = :gen_server.wait_response(waiting, 0)
+      assert :timeout = :gen_server.wait_response(close, 0)
+      :ok = :sys.resume(adapter_a)
+      assert {:reply, :ok} = :gen_server.receive_response(close, 2_000)
+      assert {:reply, {:ok, _successor, 2}} = :gen_server.receive_response(waiting, 2_000)
+    after
+      if Process.alive?(adapter_a), do: :sys.resume(adapter_a)
+    end
+  end
+
+  test "checkouts queued during a close share exactly one successor", ctx do
+    coordinator = start_fake_coordinator(ctx, :queued_close_coordinator)
+    key = {:claude, "shared", "testhost"}
+    assert {:ok, adapter, 1} = AdapterCoordinator.adapter_for(coordinator, key)
+    await_ready!(coordinator, key)
+    :ok = :sys.suspend(adapter)
+    monitor = Process.monitor(adapter)
+
+    try do
+      close = :gen_server.send_request(coordinator, {:close_adapter, key, :process_tree})
+      first = :gen_server.send_request(coordinator, {:adapter_for, key, []})
+      second = :gen_server.send_request(coordinator, {:adapter_for, key})
+
+      assert %{deferred_close_operations: [_, _]} = :sys.get_state(coordinator)
+      assert :timeout = :gen_server.wait_response(first, 0)
+      assert :timeout = :gen_server.wait_response(second, 0)
+      assert DynamicSupervisor.count_children(ctx.sup).active == 1
+
+      :ok = :sys.resume(adapter)
+      assert {:reply, :ok} = :gen_server.receive_response(close, 2_000)
+      assert_receive {:DOWN, ^monitor, :process, ^adapter, :normal}
+      assert {:reply, {:ok, successor, 2}} = :gen_server.receive_response(first, 2_000)
+      assert {:reply, {:ok, ^successor, 2}} = :gen_server.receive_response(second, 2_000)
+      refute successor == adapter
+      assert DynamicSupervisor.count_children(ctx.sup).active == 1
+    after
+      if Process.alive?(adapter), do: :sys.resume(adapter)
+    end
+  end
+
+  test "shared Pi close starts each worker close and holds new worker checkout", ctx do
+    coordinator = start_fake_coordinator(ctx, :shared_pi_close_coordinator, :pi)
+    parent = {:pi, "shared", "testhost"}
+    first = Tightbeam.Placement.pi_session_adapter_key("first", "testhost")
+    second = Tightbeam.Placement.pi_session_adapter_key("second", "testhost")
+    fresh = Tightbeam.Placement.pi_session_adapter_key("fresh", "testhost")
+
+    assert {:ok, adapter, 1} = AdapterCoordinator.adapter_for(coordinator, first)
+    assert {:ok, other, 1} = AdapterCoordinator.adapter_for(coordinator, second)
+    await_ready!(coordinator, first)
+    await_ready!(coordinator, second)
+    :ok = :sys.suspend(adapter)
+    monitor = Process.monitor(other)
+
+    try do
+      close = :gen_server.send_request(coordinator, {:close_adapter, parent, :process_tree})
+      assert_receive {:DOWN, ^monitor, :process, ^other, :normal}, 2_000
+      checkout = :gen_server.send_request(coordinator, {:adapter_for, fresh})
+      assert %{deferred_close_operations: [_]} = :sys.get_state(coordinator)
+      assert :timeout = :gen_server.wait_response(checkout, 0)
+      assert :timeout = :gen_server.wait_response(close, 0)
+
+      :ok = :sys.resume(adapter)
+      assert {:reply, :ok} = :gen_server.receive_response(close, 2_000)
+      assert {:reply, {:ok, _new_worker, 1}} = :gen_server.receive_response(checkout, 2_000)
+    after
+      if Process.alive?(adapter), do: :sys.resume(adapter)
+    end
+  end
+
+  test "a deferred shared Pi close waits for a newly admitted child's close", ctx do
+    coordinator = start_fake_coordinator(ctx, :deferred_pi_close_coordinator, :pi)
+    parent = {:pi, "shared", "testhost"}
+    first = Tightbeam.Placement.pi_session_adapter_key("first", "testhost")
+    fresh = Tightbeam.Placement.pi_session_adapter_key("fresh", "testhost")
+    fresh_name = AdapterCoordinator.key_name(fresh)
+
+    assert {:ok, adapter, 1} = AdapterCoordinator.adapter_for(coordinator, first)
+    await_ready!(coordinator, first)
+    :ok = :sys.suspend(adapter)
+
+    {initial_close, checkout, child_close, shared_close} =
+      try do
+        initial_close =
+          :gen_server.send_request(coordinator, {:close_adapter, parent, :process_tree})
+
+        checkout = :gen_server.send_request(coordinator, {:adapter_for, fresh})
+
+        child_close =
+          :gen_server.send_request(coordinator, {:close_adapter, fresh, :process_tree})
+
+        shared_close =
+          :gen_server.send_request(coordinator, {:close_adapter, parent, :process_tree})
+
+        assert %{deferred_close_operations: [_, _, _]} = :sys.get_state(coordinator)
+        {initial_close, checkout, child_close, shared_close}
+      after
+        :ok = :sys.resume(adapter)
+      end
+
+    assert {:reply, :ok} = :gen_server.receive_response(initial_close, 2_000)
+
+    assert {:reply, {:error, {:parked, ^fresh_name}}} =
+             :gen_server.receive_response(checkout, 2_000)
+
+    assert {:reply, :ok} = :gen_server.receive_response(child_close, 2_000)
+    assert {:reply, :ok} = :gen_server.receive_response(shared_close, 2_000)
+
+    subsequent = :gen_server.send_request(coordinator, {:adapter_for, fresh})
+    assert {:reply, {:ok, _adapter, 3}} = :gen_server.receive_response(subsequent, 2_000)
+    assert DynamicSupervisor.count_children(ctx.sup).active == 1
+  end
+
+  test "a stale close completion cannot settle a different generation", ctx do
+    coordinator = start_fake_coordinator(ctx, :stale_close_coordinator)
+    key = {:claude, "shared", "testhost"}
+    assert {:ok, adapter, 1} = AdapterCoordinator.adapter_for(coordinator, key)
+    await_ready!(coordinator, key)
+    :ok = :sys.suspend(adapter)
+
+    try do
+      close = :gen_server.send_request(coordinator, {:close_adapter, key, :process_tree})
+      assert %{task: task, generation: 1} = :sys.get_state(coordinator).closing[key]
+
+      send(coordinator, {task.ref, {key, 0, :ok}})
+      assert %{task: ^task, generation: 1} = :sys.get_state(coordinator).closing[key]
+      assert HarnessProcess.parked?(ctx.db, key)
+      assert :timeout = :gen_server.wait_response(close, 0)
+
+      :ok = :sys.resume(adapter)
+      assert {:reply, :ok} = :gen_server.receive_response(close, 2_000)
+      assert {:ok, successor, 2} = AdapterCoordinator.adapter_for(coordinator, key)
+      await_ready!(coordinator, key)
+      entry = :sys.get_state(coordinator).adapters[key]
+
+      send(coordinator, {task.ref, {key, 1, :ok}})
+      assert ^entry = :sys.get_state(coordinator).adapters[key]
+      assert Process.alive?(successor)
+      refute HarnessProcess.parked?(ctx.db, key)
+    after
+      if Process.alive?(adapter), do: :sys.resume(adapter)
+    end
+  end
+
   test "planned close tears down the adapter without crash restart bookkeeping", ctx do
     path = Path.join(ctx.test_dir, "fake_harness.js")
     File.write!(path, @fake)
@@ -3360,6 +3612,27 @@ defmodule Tightbeam.AdapterCoordinatorTest do
       true ->
         Process.sleep(10)
         eventually(fun, tries - 1)
+    end
+  end
+
+  # Check-side wait bounded by a monotonic deadline rather than an attempt
+  # count, so slow predicate calls under load cannot shrink the window.
+  defp eventually_within(fun, timeout_ms) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    eventually_until(fun, deadline)
+  end
+
+  defp eventually_until(fun, deadline) do
+    cond do
+      fun.() ->
+        true
+
+      System.monotonic_time(:millisecond) >= deadline ->
+        false
+
+      true ->
+        Process.sleep(10)
+        eventually_until(fun, deadline)
     end
   end
 

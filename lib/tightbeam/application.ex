@@ -23,8 +23,10 @@ defmodule Tightbeam.Application do
   @impl true
   def start(_type, _args) do
     :persistent_term.erase({__MODULE__, :shutdown_deadline})
+    :persistent_term.erase({__MODULE__, :draining})
     Tightbeam.AdapterHealthSnapshot.clear(Tightbeam.AdapterCoordinator)
     Tightbeam.SchedulerMisses.init()
+    Tightbeam.Wire.UnknownParams.init()
 
     if Application.get_env(:tightbeam, :autostart, true) do
       config = production_config()
@@ -155,7 +157,7 @@ defmodule Tightbeam.Application do
 
   @doc "The production child list (also started manually by the app test)."
   @spec children() :: [Supervisor.child_spec() | {module(), term()} | module()]
-  def children, do: children(production_config())
+  def children, do: production_config() |> apply_installed_defaults([]) |> children()
 
   @doc false
   @spec children(Tightbeam.Gateway.config()) ::
@@ -242,23 +244,29 @@ defmodule Tightbeam.Application do
   # order still decides — a real choice between working harnesses, not a broken
   # install.
   @doc false
-  @spec apply_installed_defaults(map(), [atom()]) :: map()
-  def apply_installed_defaults(config, installed) do
+  @spec apply_installed_defaults(map(), [atom()], keyword()) :: map()
+  def apply_installed_defaults(config, installed, opts \\ []) do
+    harness =
+      Keyword.get_lazy(opts, :harness, fn -> Application.get_env(:tightbeam, :default_harness) end)
+
+    model =
+      Keyword.get_lazy(opts, :model, fn -> Application.get_env(:tightbeam, :default_model) end)
+
     onboarded = Enum.filter(installed, &onboarded_harness?(config.base_dir, &1))
     runnable = if onboarded == [], do: installed, else: onboarded
 
     chosen =
       cond do
-        Application.get_env(:tightbeam, :default_harness) -> Tightbeam.Harness.default()
+        is_atom(harness) and not is_nil(harness) -> Tightbeam.Harness.module!(harness)
+        is_binary(harness) -> Tightbeam.Harness.parse!(harness)
         match?([_only], runnable) -> Tightbeam.Harness.module!(hd(runnable))
-        true -> Tightbeam.Harness.default()
+        true -> hd(Tightbeam.Harness.all())
       end
 
-    model =
-      Application.get_env(:tightbeam, :default_model) || chosen.default_model()
+    model = model || chosen.default_model()
 
     if match?([_only], onboarded) and
-         is_nil(Application.get_env(:tightbeam, :default_harness)) do
+         is_nil(harness) and Keyword.get(opts, :log?, true) do
       Logger.info(
         "Boot default derived from onboarding: #{chosen.id()} is the only onboarded " <>
           "harness on this machine, so a no-preference boot defaults to #{chosen.id()} " <>
@@ -269,6 +277,9 @@ defmodule Tightbeam.Application do
     %{config | default_harness: chosen.id(), default_model: model}
   end
 
+  # A native profile can be configured without evidence of a current sign-in.
+  defp onboarded_harness?(_base_dir, :antigravity), do: false
+
   # Onboarded == a credential is present on disk for this harness's provider on
   # THIS machine (synchronous read, boot-safe). `kind_at` returns `:none` when
   # no onboarded credential metadata exists for the provider.
@@ -278,10 +289,8 @@ defmodule Tightbeam.Application do
   end
 
   defp production_config do
-    wake_tick_ms = Application.get_env(:tightbeam, :wake_tick_ms, 1_000)
-
     %{
-      base_dir: Application.get_env(:tightbeam, :base_dir, default_base_dir()),
+      base_dir: Tightbeam.BaseDir.configured(),
       guard_inputs: Application.get_env(:tightbeam, :live_base_guard, []),
       cwd: Application.get_env(:tightbeam, :cwd, File.cwd!()),
       # 11373: the Expanse's 1373 colonized worlds, plus one for Earth (Flynn's
@@ -291,22 +300,17 @@ defmodule Tightbeam.Application do
       # failed exactly there (2026-08-04). The default IS the convention now.
       port: Application.get_env(:tightbeam, :port, 11_373),
       default_harness: Tightbeam.Harness.default().id(),
-      default_model:
-        Application.get_env(
-          :tightbeam,
-          :default_model,
-          Tightbeam.Model.new("claude-sonnet-5", effort: "medium")
-        ),
+      default_model: Application.get_env(:tightbeam, :default_model),
       max_live_sessions_per_user: Application.get_env(:tightbeam, :max_live_sessions_per_user),
-      wake_tick_ms: wake_tick_ms,
       prod_limit: Application.get_env(:tightbeam, :prod_limit, 3),
       escalation_decision_deadline_ms:
         Application.get_env(:tightbeam, :escalation_decision_deadline_ms, 86_400_000),
       critical_lease_hard_cap_ms:
         Application.get_env(:tightbeam, :critical_lease_hard_cap_ms, 14_400_000),
       onboarding_lease_ms: Application.get_env(:tightbeam, :onboarding_lease_ms, 1_800_000),
+      provider_accounts_enabled: Tightbeam.FeatureFlags.read(:provider_accounts_enabled),
       harness_switch_context_enabled:
-        Application.get_env(:tightbeam, :harness_switch_context_enabled, false),
+        Tightbeam.FeatureFlags.read(:harness_switch_context_enabled),
       harness_switch_context: Application.get_env(:tightbeam, :harness_switch_context, %{}),
       credentials_directory: Application.get_env(:tightbeam, :credentials_directory)
     }
@@ -403,9 +407,4 @@ defmodule Tightbeam.Application do
         drain_until(deadline)
     end
   end
-
-  # The app config is already set from TIGHTBEAM_BASE_DIR by config/runtime.exs,
-  # so this is only the fallback — but it shares the one definition of the default
-  # so a change cannot land in three places and miss one.
-  defp default_base_dir, do: Tightbeam.BaseDir.default()
 end

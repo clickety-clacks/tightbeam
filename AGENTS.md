@@ -8,17 +8,40 @@ version-branch work onto `main` without losing work or delaying the pending
 release. Preserve old branches and history; this transition does not authorize
 deleting branches or rewriting history.
 
-Keep large features behind default-off flags so unfinished work can merge without
-changing default behavior. Document each flag, its owner and removal condition in
-[the feature-flag register](docs/feature-flags.md).
+Develop major multi-commit work behind a default-off feature flag on main. When the feature is testable, tell the operator and, with the operator's approval, enable it on the operator's test installation. Shipped releases keep the flag off by default so other users opt in. Release the feature by removing the flag, so it is on for everyone, after its soak or on the operator's explicit instruction. Record each flag's owner, testable state and removal condition in the feature-flag register.
+
+### Release pauses
+
+During a release pause, merge to `main` only if the work is behind a feature flag
+and the release owner explicitly allows the merge. Work a flag cannot switch
+off, such as new stored records, schema changes, or install-time upgrade steps,
+waits until the release is cut. After the cut, follow the feature-flag policy above.
+
+When lifting or re-imposing a pause, the release owner tells every owner with
+pending merges and confirms each received the update. A previous reopening
+does not carry over to a re-imposed pause.
+
+### Release and install work
+
+Run measurements as soon as they are needed. Measurements on a disposable copy
+of production data run off the production host need no extra approval. Measure
+only timings, counts, and internal code names. Never measure content or
+identities.
+
+Run release and install steps back to back. Start the next step as soon as the
+previous one finishes and the next step's requirements are met. Do not insert
+timed waits, due times, or scheduled checkpoints between steps.
+
+### Cutting a release
 
 Before building a candidate, pass all three gates in
 [the release train](docs/RELEASE_TRAIN.md): every change in earlier releases is
 on `main` or accounted for as an equivalent or an intentional removal ruled by
 the product owner; the proposed release boots and migrates from a database
 shaped like the previous release's on an isolated host; and every pull request
-to `main` runs the full Linux and macOS test suites. Both checks must pass
-before a candidate is built. Do not merge a pull request with either check red;
+to `main` runs the full Linux suite, plus native macOS smoke unless the change
+set is proven inert for macOS. Check both contexts before building a candidate.
+Do not merge a pull request with either check red;
 at present, the checks report results but do not block merges automatically.
 A missing feature blocks the candidate; a **Breaking changes** entry does not
 replace release parity. Then CI builds a candidate and `SHA256SUMS` from the
@@ -107,8 +130,10 @@ data shows whether the event path ever drops anything.
 
 ## Verification
 
+Release database fixtures in `test/fixtures/releases` come from the corresponding release packages.
+
 - The Evidence section of
-  `priv/kungfu/agentic-engineering/guidance/engineering-core.md` decides which
+  `test/support/fixtures/kungfu/agentic-engineering/guidance/engineering-core.md` decides which
   tests to add or require. Established tests and gates, including CI
   configuration, stay; take one you believe is wrong to its owner. Adding a
   gate, check or process step needs the user's approval.

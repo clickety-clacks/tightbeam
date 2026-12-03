@@ -1682,7 +1682,7 @@ fn event_paths_lines(status: &Result<Value, String>) -> Vec<String> {
 }
 
 fn workspace_cleanup_lines(health: &Value) -> Vec<String> {
-    match health["count"].as_u64() {
+    let mut lines = match health["count"].as_u64() {
         Some(0)
             if health["reasons"]
                 .as_array()
@@ -1703,7 +1703,7 @@ fn workspace_cleanup_lines(health: &Value) -> Vec<String> {
                         if row["completed"].as_bool().unwrap_or(false) {
                             "finished"
                         } else {
-                            "pending"
+                            row["state"].as_str().unwrap_or("pending")
                         }
                     ));
                 }
@@ -1716,7 +1716,42 @@ fn workspace_cleanup_lines(health: &Value) -> Vec<String> {
                 .as_str()
                 .unwrap_or("gateway did not report cleanup status")
         )],
+    };
+
+    if let Some(sessions) = health["sessions"].as_array() {
+        for session in sessions {
+            let key = session["session_key"].as_str().unwrap_or("unknown session");
+            let state = session["cleanup"].as_str().unwrap_or("unknown");
+            let blocker_state = session["blocker_state"]
+                .as_str()
+                .map(|value| format!(" ({value})"))
+                .unwrap_or_default();
+            let archive = session["archive_path"]
+                .as_str()
+                .unwrap_or("archive location unavailable");
+            lines.push(format!(
+                "  {state}{blocker_state} session={key} archive={archive}"
+            ));
+            if let Some(blockers) = session["blockers"].as_array() {
+                for blocker in blockers {
+                    lines.push(format!(
+                        "    {} path={}",
+                        blocker["reason"].as_str().unwrap_or("blocked"),
+                        blocker["path"].as_str().unwrap_or("unknown")
+                    ));
+                }
+            }
+            if let Some(actions) = session["operator_actions"].as_array() {
+                for action in actions.iter().filter_map(Value::as_str) {
+                    lines.push(format!("    action: {action}"));
+                }
+            } else if let Some(action) = session["operator_action"].as_str() {
+                lines.push(format!("    action: {action}"));
+            }
+        }
     }
+
+    lines
 }
 
 /// What the gateway reports about this host's sentinels, or why it could not.
@@ -1904,25 +1939,30 @@ fn doctor_harness_catalog_from(
     result: crate::harnesses::DoctorCatalog,
 ) -> (Option<crate::harnesses::HarnessCatalog>, Vec<String>) {
     match result {
-        crate::harnesses::DoctorCatalog::Live(catalog) => (Some(catalog), Vec::new()),
+        crate::harnesses::DoctorCatalog::Live(catalog) => (
+            Some(catalog),
+            vec!["harness catalog: live gateway".to_owned()],
+        ),
         crate::harnesses::DoctorCatalog::GatewayError(reason) => (None, vec![reason]),
-        crate::harnesses::DoctorCatalog::Offline { catalog, reason } => {
+        crate::harnesses::DoctorCatalog::Fallback {
+            catalog,
+            source,
+            reason,
+        } => {
             let search_path = std::env::var("PATH").unwrap_or_default();
-            let notes = offline_harness_notes(&catalog, reason, &search_path);
+            let notes = fallback_harness_notes(&catalog, source, reason, &search_path);
             (Some(catalog), notes)
         }
     }
 }
 
-fn offline_harness_notes(
+fn fallback_harness_notes(
     catalog: &crate::harnesses::HarnessCatalog,
+    source: &str,
     reason: String,
     search_path: &str,
 ) -> Vec<String> {
-    let mut notes = vec![
-        "gateway is not running; local registered harness checks still ran".to_owned(),
-        reason,
-    ];
+    let mut notes = vec![format!("harness catalog: fallback ({source})"), reason];
     notes.extend(catalog.harnesses.iter().map(|harness| {
         match crate::preflight::on_path(&harness.cli_binary, search_path) {
             Some(path) => format!(
@@ -1959,6 +1999,57 @@ mod tests {
         assert!(
             workspace_cleanup_lines(&serde_json::json!({"unavailable": "offline"}))[0]
                 .contains("offline")
+        );
+    }
+
+    #[test]
+    fn doctor_surfaces_stuck_cleanup_paths_and_recovery_action() {
+        let lines = workspace_cleanup_lines(&serde_json::json!({
+            "count": 1,
+            "reasons": [{"count": 1, "reason": "entry_remove_failed", "state": "blocked", "completed": false}],
+            "sessions": [{
+                "session_key": "retired-session",
+                "cleanup": "blocked",
+                "blocker_state": "stuck",
+                "archive_path": "/archive/retired-session",
+                "blockers": [{"reason": "entry_remove_failed", "path": "cache/file"}],
+                "operator_action": "Resolve the filesystem error, then retry."
+            }]
+        }));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("blocked (stuck) session=retired-session"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("entry_remove_failed path=cache/file"))
+        );
+        assert!(lines.iter().any(|line| line.contains("then retry")));
+    }
+
+    #[test]
+    fn doctor_includes_completed_cleanup_and_archive_location() {
+        let lines = workspace_cleanup_lines(&serde_json::json!({
+            "count": 0,
+            "reasons": [],
+            "sessions": [{
+                "session_key": "retired-session",
+                "cleanup": "completed",
+                "archive_path": "/archive/retired-session",
+                "blockers": []
+            }]
+        }));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("completed session=retired-session"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("archive=/archive/retired-session"))
         );
     }
 
@@ -2115,16 +2206,14 @@ mod tests {
         fs::set_permissions(&codex, permissions).unwrap();
 
         let catalog = crate::harnesses::local_registry().unwrap();
-        let notes = offline_harness_notes(
+        let notes = fallback_harness_notes(
             &catalog,
+            "embedded registry",
             "gateway route unavailable".to_owned(),
             root.to_str().unwrap(),
         );
 
-        assert_eq!(
-            notes[0],
-            "gateway is not running; local registered harness checks still ran"
-        );
+        assert_eq!(notes[0], "harness catalog: fallback (embedded registry)");
         assert!(notes.iter().any(|note| note
             == "harness claude: claude is missing from PATH; install it and run Tight Beam again"));
         assert!(
@@ -2135,6 +2224,71 @@ mod tests {
         );
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    fn doctor_with_gateway_reply(body: &'static str) -> (Vec<String>, Vec<String>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let root = doctor_credential_root();
+        fs::create_dir_all(&root).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        fs::write(
+            root.join("gateway.json"),
+            serde_json::json!({"port": port, "cliToken": "fixture"}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("harnesses.json"),
+            r#"[{"id":"cached","wire_name":"cached","install_package":"pkg","cli_binary":"cached-cli","process_markers":[]}]"#,
+        )
+        .unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            let _ = stream.read(&mut request).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        });
+        let (catalog, notes) = doctor_harness_catalog(&root);
+        server.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+        (catalog.unwrap().names(), notes)
+    }
+
+    #[test]
+    fn doctor_prefers_and_labels_the_live_catalog() {
+        let (names, notes) = doctor_with_gateway_reply(
+            r#"[{"id":"current","wire_name":"current","install_package":"pkg","cli_binary":"current-cli","process_markers":[]}]"#,
+        );
+
+        assert_eq!(names, ["current"]);
+        assert_eq!(notes, ["harness catalog: live gateway"]);
+    }
+
+    #[test]
+    fn doctor_labels_the_cached_fallback_and_names_the_bad_reply() {
+        let (names, notes) = doctor_with_gateway_reply(r#"[{"id":"incomplete"}]"#);
+
+        assert_eq!(names, ["cached"]);
+        assert_eq!(notes[0], "harness catalog: fallback (cached catalog)");
+        assert!(notes[1].contains("missing process_markers"), "{notes:?}");
+    }
+
+    #[test]
+    fn doctor_labels_the_embedded_fallback_when_no_gateway_is_configured() {
+        let (catalog, notes) = doctor_harness_catalog(&doctor_credential_root());
+
+        assert_eq!(catalog.unwrap().names(), ["claude", "codex", "pi"]);
+        assert_eq!(notes[0], "harness catalog: fallback (embedded registry)");
+        assert!(notes[1].contains("gateway.json"), "{notes:?}");
     }
 
     #[test]
