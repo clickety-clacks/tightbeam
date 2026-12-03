@@ -371,7 +371,10 @@ defmodule Tightbeam.BootRecordIsolationTest do
     script = "absent.sh"
     """)
 
-    assert capture_log(fn -> Rules.load!(base, ["post", "status"]) end) =~ "broken.toml"
+    assert capture_log(fn -> Rules.load!(base, ["post", "status"]) end) =~
+             "rule entry validation unavailable"
+
+    assert %{unavailable_verbs: [%{file: "rules/broken.toml"}]} = Rules.status()
 
     assert {:deny, %{code: "rule_unavailable"}} =
              Rules.evaluate(db, %{verb: "post", params: %{}, origin: "user:owner"})

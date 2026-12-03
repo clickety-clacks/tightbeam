@@ -47,6 +47,9 @@ defmodule Tightbeam.Capacity.Refresh do
 
   def trigger(server, account_id), do: GenServer.cast(server, {:trigger, account_id})
 
+  def account_changed(server, account_id, reason),
+    do: GenServer.cast(server, {:account_changed, account_id, reason})
+
   # The owner supplies initial accounts and updates this set on account lifecycle events.
   def track(server, account_ids), do: GenServer.cast(server, {:track, account_ids})
 
@@ -56,6 +59,7 @@ defmodule Tightbeam.Capacity.Refresh do
      %{
        entry: Keyword.fetch!(opts, :entry),
        collect: Keyword.fetch!(opts, :collect),
+       eligible?: Keyword.get(opts, :eligible?, fn _ -> true end),
        task_supervisor: Keyword.fetch!(opts, :task_supervisor),
        now: Keyword.get(opts, :now, fn -> System.system_time(:millisecond) end),
        active: %{},
@@ -103,6 +107,32 @@ defmodule Tightbeam.Capacity.Refresh do
       end)
 
     {:noreply, schedule(%{state | due_by_account: due})}
+  end
+
+  def handle_cast({:account_changed, account_id, :removed}, state) do
+    {:noreply, schedule(%{state | due_by_account: Map.delete(state.due_by_account, account_id)})}
+  end
+
+  def handle_cast({:account_changed, account_id, reason}, state)
+      when reason in [:signed_in, :resigned_same_identity, :limit_observed] do
+    if state.eligible?.(account_id) do
+      state =
+        case state.active do
+          %{^account_id => task} ->
+            state
+            |> put_in([:due_by_account, account_id], nil)
+            |> put_in([:active, account_id], %{task | refresh_again?: true})
+
+          _ ->
+            state
+            |> put_in([:due_by_account, account_id], state.now.())
+            |> schedule()
+        end
+
+      {:noreply, state}
+    else
+      {:noreply, state}
+    end
   end
 
   def handle_cast({:forget, account_id, ref}, state) do
@@ -196,7 +226,8 @@ defmodule Tightbeam.Capacity.Refresh do
 
       state = %{
         state
-        | active: Map.put(state.active, account_id, %{waiters: MapSet.new()}),
+        | active:
+            Map.put(state.active, account_id, %{waiters: MapSet.new(), refresh_again?: false}),
           task_ids: Map.put(state.task_ids, task.ref, account_id)
       }
 
@@ -217,9 +248,10 @@ defmodule Tightbeam.Capacity.Refresh do
         now = state.now.()
 
         due =
-          case outcome do
-            {:ok, entry} -> ReadPolicy.due_at(entry, now)
-            {:error, _} -> now + @schedule_retry_ms
+          case {task.refresh_again?, outcome} do
+            {true, _} -> now
+            {false, {:ok, entry}} -> ReadPolicy.due_at(entry, now)
+            {false, {:error, _}} -> now + @schedule_retry_ms
           end
 
         update_tracking(state, account_id, due)
