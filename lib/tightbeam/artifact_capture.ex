@@ -1,5 +1,6 @@
 defmodule Tightbeam.ArtifactCapture do
   @moduledoc false
+  require Logger
   alias Tightbeam.{ArtifactBlobStore, ArtifactOrigins, DB, Placement}
   alias Tightbeam.Harness.Support
 
@@ -216,8 +217,13 @@ defmodule Tightbeam.ArtifactCapture do
       {:ok, {%RemoteStream{result: result}, 0}} ->
         result
 
-      {:ok, {%RemoteStream{}, 2}} ->
+      {:ok, {%RemoteStream{result: result}, 2}} ->
+        log_masked_staging_error(result, 2)
         {:error, :directory_origin}
+
+      {:ok, {%RemoteStream{result: result}, status}} when is_integer(status) ->
+        log_masked_staging_error(result, status)
+        {:error, {:remote_artifact_read_failed, status}}
 
       {:ok, {_, status}} when is_integer(status) ->
         {:error, {:remote_artifact_read_failed, status}}
@@ -228,6 +234,46 @@ defmodule Tightbeam.ArtifactCapture do
       {:error, reason} ->
         {:error, reason}
     end
+  end
+
+  defp log_masked_staging_error(:ok, _status), do: :ok
+
+  defp log_masked_staging_error({:error, reason}, status) do
+    class =
+      case reason do
+        reason
+        when reason in [
+               :artifact_filesystem_capacity_unavailable,
+               :eacces,
+               :ebadf,
+               :edquot,
+               :eexist,
+               :efbig,
+               :eintr,
+               :einval,
+               :eio,
+               :eisdir,
+               :eloop,
+               :emfile,
+               :enametoolong,
+               :enfile,
+               :enoent,
+               :enomem,
+               :enospc,
+               :enotdir,
+               :eperm,
+               :erofs,
+               :estale
+             ] ->
+          reason
+
+        _ ->
+          :unclassified
+      end
+
+    Logger.warning(
+      "Remote artifact read exited with status #{status} after staging failed (#{class})"
+    )
   end
 
   defp remote_command([command | args], collect), do: System.cmd(command, args, into: collect)
