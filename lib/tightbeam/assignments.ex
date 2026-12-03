@@ -556,7 +556,7 @@ defmodule Tightbeam.Assignments do
     :ok
   end
 
-  @doc "Close every open assignment held by a retiring session and record why."
+  @doc "Revoke open assignments held by a retiring session, except those with a standing blocker."
   @spec interrupt_for_retire_in_txn(Txn.t(), String.t(), String.t(), String.t()) :: [map()]
   def interrupt_for_retire_in_txn(%Txn{} = txn, session_key, owner_user_id, principal)
       when is_binary(principal) and principal != "" do
@@ -584,87 +584,25 @@ defmodule Tightbeam.Assignments do
       end)
 
     Enum.each(assignments, fn %{assignment_id: assignment_id, work_item_id: work_item_id} ->
-      reaction_before = Tightbeam.RowReactions.Snapshot.assignment(txn, assignment_id)
-      ts = now()
-
-      reopening_id = current_reopening_id(txn, assignment_id)
-
       {revoked_by_user, revoked_by_session, revoked_by_process} =
-        retirement_provenance_actor(txn, principal, owner_user_id)
+        actor = retirement_provenance_actor(txn, principal, owner_user_id)
 
-      revocation_id = id("rev_")
+      coverage_principal =
+        cond do
+          is_binary(revoked_by_user) -> {:user, revoked_by_user}
+          is_binary(revoked_by_session) -> {:session, revoked_by_session}
+          is_binary(revoked_by_process) -> {:process, revoked_by_process}
+          true -> {:process, principal}
+        end
 
-      Txn.q(
-        txn,
-        """
-        INSERT INTO assignment_revocations
-          (id, assignmentId, revokedAt, revokedByUser, revokedBySession, revokedByProcess, reason)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'holder session retired')
-        """,
-        [
-          revocation_id,
-          assignment_id,
-          ts,
-          revoked_by_user,
-          revoked_by_session,
-          revoked_by_process
-        ]
-      )
-
-      Txn.q(
-        txn,
-        """
-        INSERT INTO assignment_revocation_generations
-          (revocationId, assignmentId, reopeningId)
-        VALUES (?1, ?2, ?3)
-        """,
-        [revocation_id, assignment_id, reopening_id]
-      )
-
-      close_assignment_row_in_txn(txn, assignment_id, work_item_id, %{
-        outcome: "revoked",
-        at: ts,
-        by_user: revoked_by_user,
-        by_session: revoked_by_session,
-        by_process: revoked_by_process,
-        source: %{
-          kind: "revocation",
-          id: revocation_id,
-          at: ts,
-          retiring_session: session_key,
-          principal:
-            cond do
-              is_binary(revoked_by_user) -> {:user, revoked_by_user}
-              is_binary(revoked_by_session) -> {:session, revoked_by_session}
-              is_binary(revoked_by_process) -> {:process, revoked_by_process}
-              true -> {:process, principal}
-            end,
-          before: reaction_before
-        }
+      revoke_open_assignment_in_txn(txn, assignment_id, work_item_id, %{
+        actor: actor,
+        reason: "holder session retired",
+        coverage: %{principal: coverage_principal, retiring_session: session_key},
+        requester: "tightbeam:retirement",
+        settle_blocker_as: nil,
+        retirement: {session_key, "[assignment interrupted by retire: #{assignment_id}]"}
       })
-
-      Txn.q(
-        txn,
-        "INSERT INTO assignment_interruptions (assignmentId, sessionKey, reason, ts) VALUES (?1, ?2, 'interrupted-by-retire', ?3)",
-        [assignment_id, session_key, ts]
-      )
-
-      admit_revocation_notice!(txn, assignment_id, revocation_id, reaction_before)
-
-      append_substrate(txn, session_key, "[assignment interrupted by retire: #{assignment_id}]")
-
-      liveness_trigger = disposition_liveness_trigger!(txn, work_item_id)
-
-      disposition =
-        assignment_disposition_command(
-          assignment_id,
-          "tightbeam:retirement",
-          liveness_trigger
-        )
-
-      RailRemedy.dispose_assignment_in_txn(txn, assignment_id, disposition)
-
-      Supervision.assignment_closed_in_txn(txn, assignment_id)
 
       DB.record_row_commit(txn, %{
         verb: "retire",
@@ -4216,15 +4154,32 @@ defmodule Tightbeam.Assignments do
               # Release and disposition each use a state-qualified CAS. The
               # winner settles the standing row; the other route observes the
               # committed state and contributes no duplicate settlement.
-              revoke_open_assignment_in_txn(txn, call, assignment_id)
+              revoke_explicitly_in_txn(txn, call, assignment)
             end
         end
     end
   end
 
-  defp revoke_open_assignment_in_txn(txn, call, assignment_id) do
+  defp revoke_explicitly_in_txn(txn, call, assignment) do
+    {by_user, by_session} = opener(call.principal)
+
+    revoked_assignment =
+      revoke_open_assignment_in_txn(txn, assignment.id, assignment.workItemId, %{
+        actor: {by_user, by_session, nil},
+        reason: call.params[:reason],
+        coverage: %{principal: call.principal},
+        requester: "tightbeam:assignments",
+        settle_blocker_as: principal_id(call.principal),
+        retirement: nil
+      })
+
+    append_assignment_marker(txn, revoked_assignment, :revoked)
+    revoked_assignment
+  end
+
+  defp revoke_open_assignment_in_txn(txn, assignment_id, work_item_id, options) do
     reaction_before = Tightbeam.RowReactions.Snapshot.assignment(txn, assignment_id)
-    {closed_user, closed_session} = opener(call.principal)
+    {by_user, by_session, by_process} = options.actor
     closed_at = now()
     revocation_id = id("rev_")
     reopening_id = current_reopening_id(txn, assignment_id)
@@ -4233,17 +4188,10 @@ defmodule Tightbeam.Assignments do
       txn,
       """
       INSERT INTO assignment_revocations
-        (id, assignmentId, revokedAt, revokedByUser, revokedBySession, reason)
-      VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        (id, assignmentId, revokedAt, revokedByUser, revokedBySession, revokedByProcess, reason)
+      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
       """,
-      [
-        revocation_id,
-        assignment_id,
-        closed_at,
-        closed_user,
-        closed_session,
-        call.params[:reason]
-      ]
+      [revocation_id, assignment_id, closed_at, by_user, by_session, by_process, options.reason]
     )
 
     Txn.q(
@@ -4256,46 +4204,66 @@ defmodule Tightbeam.Assignments do
       [revocation_id, assignment_id, reopening_id]
     )
 
-    close_assignment_row_in_txn(txn, assignment_id, reaction_before["workItemId"], %{
+    # Notice admission must see the coverage recorded by the close operation.
+    close_assignment_row_in_txn(txn, assignment_id, work_item_id, %{
       outcome: "revoked",
       at: closed_at,
-      by_user: closed_user,
-      by_session: closed_session,
-      source: %{
-        kind: "revocation",
-        id: revocation_id,
-        at: closed_at,
-        principal: call.principal,
-        before: reaction_before
-      }
+      by_user: by_user,
+      by_session: by_session,
+      by_process: by_process,
+      source:
+        Map.merge(options.coverage, %{
+          kind: "revocation",
+          id: revocation_id,
+          at: closed_at,
+          before: reaction_before
+        })
     })
 
-    revoked_assignment = fetch_assignment!(txn, assignment_id)
+    revoked_assignment =
+      case options.retirement do
+        {session_key, _marker} ->
+          Txn.q(
+            txn,
+            """
+            INSERT INTO assignment_interruptions (assignmentId, sessionKey, reason, ts)
+            VALUES (?1, ?2, 'interrupted-by-retire', ?3)
+            """,
+            [assignment_id, session_key, closed_at]
+          )
+
+          nil
+
+        nil ->
+          fetch_assignment!(txn, assignment_id)
+      end
 
     admit_revocation_notice!(txn, assignment_id, revocation_id, reaction_before)
-    liveness_trigger = disposition_liveness_trigger!(txn, revoked_assignment.workItemId)
 
-    settle_cannot_proceed_by_disposition_in_txn(
-      txn,
-      assignment_id,
-      principal_id(call.principal),
-      closed_at,
-      %{kind: "revocation", id: revocation_id},
-      liveness_trigger
-    )
+    if options.retirement do
+      {session_key, marker} = options.retirement
+      append_substrate(txn, session_key, marker)
+    end
 
-    disposition =
-      assignment_disposition_command(
+    liveness_trigger = disposition_liveness_trigger!(txn, work_item_id)
+
+    if options.settle_blocker_as do
+      settle_cannot_proceed_by_disposition_in_txn(
+        txn,
         assignment_id,
-        "tightbeam:assignments",
+        options.settle_blocker_as,
+        closed_at,
+        %{kind: "revocation", id: revocation_id},
         liveness_trigger
       )
+    end
+
+    disposition =
+      assignment_disposition_command(assignment_id, options.requester, liveness_trigger)
 
     RailRemedy.dispose_assignment_in_txn(txn, assignment_id, disposition)
-
     Supervision.assignment_closed_in_txn(txn, assignment_id)
 
-    append_assignment_marker(txn, revoked_assignment, :revoked)
     revoked_assignment
   end
 
