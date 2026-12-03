@@ -2,7 +2,7 @@ defmodule Tightbeam.LedgerEnqueueFollowupTest do
   use Tightbeam.TestCase, async: false
   import ExUnit.CaptureIO
   import ExUnit.CaptureLog
-  alias Tightbeam.{DB, Gateway, Ledger, Model, Org, Rules}
+  alias Tightbeam.{DB, Gateway, Ledger, Model, NoticeBatcher, Org, Rules}
   alias Tightbeam.Recognition.RowCommitEffects
 
   # Refuses the first effect transaction, so the enqueue commits and its
@@ -19,6 +19,7 @@ defmodule Tightbeam.LedgerEnqueueFollowupTest do
   end
 
   @rule_name "enqueue-followup-probe"
+  @holder "enqueue-followup-holder"
 
   setup do
     db = :"enqueue_followup_#{System.unique_integer([:positive])}"
@@ -60,7 +61,7 @@ defmodule Tightbeam.LedgerEnqueueFollowupTest do
     Rules.load!(base_dir, Map.keys(handlers))
 
     Org.create(db, %{
-      session_key: "enqueue-followup-holder",
+      session_key: @holder,
       display_name: "holder",
       kind: "custom",
       owner_user_id: "flynn",
@@ -72,7 +73,17 @@ defmodule Tightbeam.LedgerEnqueueFollowupTest do
       model: Model.new("fable")
     })
 
-    %{db: db, retry: :sys.get_state(GenServer.whereis(db)).retry}
+    registry = :"enqueue_followup_registry_#{System.unique_integer([:positive])}"
+    lane = :"enqueue_followup_lane_#{System.unique_integer([:positive])}"
+    start_supervised!({Tightbeam.ConnRegistry, name: registry})
+    start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, lane})
+
+    %{
+      db: db,
+      registry: registry,
+      lane: lane,
+      retry: :sys.get_state(GenServer.whereis(db)).retry
+    }
   end
 
   # Ledger.enqueue/2 has no production caller; converting it proves the data
@@ -83,7 +94,7 @@ defmodule Tightbeam.LedgerEnqueueFollowupTest do
     {{:ok, seq}, _log} =
       with_log(fn ->
         Ledger.enqueue(proxy, %{
-          session_key: "enqueue-followup-holder",
+          session_key: @holder,
           message_id: "enqueue-followup-1",
           origin: "agent:enqueue-caller",
           prompt: "queued while the follow-up is owed"
@@ -130,10 +141,57 @@ defmodule Tightbeam.LedgerEnqueueFollowupTest do
       retry_now(ctx.db, ctx.retry)
     end)
 
-    assert notice_count(ctx.db) == 1
+    # The replay produced exactly one notice, addressed to the holder, with
+    # its prompt expanded from the committed turn.
+    assert {:ok, [[notice_id, @holder, "queued by agent:enqueue-caller", "pending"]]} =
+             DB.query(
+               ctx.db,
+               "SELECT wakeId,sessionKey,prompt,state FROM wakes WHERE origin=?1",
+               ["remedy:" <> @rule_name]
+             )
 
     assert {:ok, [[1, 2]]} =
              DB.query(ctx.db, "SELECT version,attempts FROM pending_recognition")
+
+    # Normal due delivery: once the holder's turn has run, the notice batcher
+    # delivers the notice as one batch carrier turn.
+    {:ok, claimed} = Ledger.claim_next(ctx.db, @holder, "enqueue-followup")
+
+    :ok =
+      Ledger.finish(ctx.db, claimed.seq, "delivered", nil, owner_lease: claimed.owner_lease)
+
+    assert [carrier_id] = deliver_due(ctx)
+    assert {:ok, [[@holder, "queued", prompt]]} = carrier_turn(ctx.db, carrier_id)
+    assert prompt =~ "source=#{notice_id}"
+    assert prompt =~ "queued by agent:enqueue-caller"
+    assert linked_turns(ctx.db, notice_id) == [carrier_id]
+
+    # Further retries and delivery passes add nothing.
+    capture_log(fn -> retry_now(ctx.db, ctx.retry) end)
+    assert deliver_due(ctx) == []
+    assert notice_count(ctx.db) == 1
+    assert linked_turns(ctx.db, notice_id) == [carrier_id]
+  end
+
+  defp deliver_due(ctx) do
+    NoticeBatcher.recover(ctx.db, System.system_time(:millisecond) + 1_000,
+      conn_registry: ctx.registry,
+      lane_manager: ctx.lane
+    )
+  end
+
+  defp carrier_turn(db, carrier_id),
+    do: DB.query(db, "SELECT sessionKey,status,prompt FROM turns WHERE wakeId=?1", [carrier_id])
+
+  # Turns delivering the notice, named by the wake each turn carried.
+  defp linked_turns(db, notice_id) do
+    {:ok, rows} =
+      DB.transaction(db, &NoticeBatcher.source_delivery_turns_in_txn(&1, notice_id))
+
+    for [seq, _status, _assignment] <- rows do
+      {:ok, [[wake_id]]} = DB.query(db, "SELECT wakeId FROM turns WHERE seq=?1", [seq])
+      wake_id
+    end
   end
 
   defp notice_count(db) do
