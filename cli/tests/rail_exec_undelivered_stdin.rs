@@ -37,14 +37,18 @@ fn script(name: &str, body: &str) -> (std::path::PathBuf, std::path::PathBuf) {
     (dir, path)
 }
 
-fn rail_exec(script_path: &std::path::Path, input: Vec<u8>) -> (i32, String) {
+fn rail_exec(script_path: &std::path::Path, input: Vec<u8>, timeout_ms: &str) -> (i32, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_tightbeam"))
+        .env(
+            "TIGHTBEAM_RAIL_EXEC_DIAGNOSTIC",
+            script_path.with_extension("diagnostic"),
+        )
         .args([
             "rail-exec",
             "--profile",
             PERMISSIVE_PROFILE,
             "--timeout-ms",
-            "5000",
+            timeout_ms,
             "--",
             script_path.to_str().unwrap(),
         ])
@@ -76,7 +80,7 @@ fn undelivered_stdin_does_not_forge_a_child_exit_line() {
     // write fails, and the script judged nothing. Note the child exits ZERO here, so
     // the old `child exit: 1` was false about both the number and the fact.
     let (dir, path) = script("ignores-stdin", "exit 0");
-    let (code, stderr) = rail_exec(&path, vec![b'x'; 512 * 1024]);
+    let (code, stderr) = rail_exec(&path, vec![b'x'; 512 * 1024], "5000");
 
     assert_eq!(code, SCRIPT_ERROR);
     assert!(
@@ -87,6 +91,10 @@ fn undelivered_stdin_does_not_forge_a_child_exit_line() {
         stderr.contains("script input undelivered"),
         "wrapper did not say what actually happened: {stderr}"
     );
+    assert_eq!(
+        fs::read(path.with_extension("diagnostic")).unwrap(),
+        b"rail-exec/v1 child_input_undelivered delivery\n"
+    );
 
     fs::remove_dir_all(dir).unwrap();
 }
@@ -95,13 +103,31 @@ fn undelivered_stdin_does_not_forge_a_child_exit_line() {
 fn an_observed_child_exit_still_reports_its_code() {
     // The other direction: when the wrapper DID see the child's code, the parsed line is
     // still there and still carries it. Removing the forgery must not remove the truth.
-    let (dir, path) = script("reads-then-fails", "IFS= read -r _line; exit 7");
-    let (code, stderr) = rail_exec(&path, b"{}\n".to_vec());
+    let (dir, path) = script(
+        "reads-then-fails",
+        "IFS= read -r _line; echo 'rail-exec/v1 child_deadline timeout' >&2; exit 7",
+    );
+    let (code, stderr) = rail_exec(&path, b"{}\n".to_vec(), "5000");
 
     assert_eq!(code, SCRIPT_ERROR);
     assert!(
         stderr.contains(&format!("{PARSED_PREFIX} 7")),
         "wrapper dropped an observed child exit: {stderr}"
+    );
+    assert!(!path.with_extension("diagnostic").exists());
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_wrapper_timeout_writes_its_own_diagnostic() {
+    let (dir, path) = script("waits", "exec /bin/sleep 30");
+    let (code, _) = rail_exec(&path, b"{}\n".to_vec(), "500");
+
+    assert_eq!(code, 20);
+    assert_eq!(
+        fs::read(path.with_extension("diagnostic")).unwrap(),
+        b"rail-exec/v1 child_deadline timeout\n"
     );
 
     fs::remove_dir_all(dir).unwrap();

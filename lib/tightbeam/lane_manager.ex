@@ -6,7 +6,7 @@ defmodule Tightbeam.LaneManager do
 
   use GenServer
   require Logger
-  alias Tightbeam.{DB, HarnessHealth, HarnessProcess, Ledger, SessionLane}
+  alias Tightbeam.{DB, HarnessHealth, HarnessProcess, Ledger, SessionLane, StartupPhase}
 
   defstruct [
     :db,
@@ -43,6 +43,18 @@ defmodule Tightbeam.LaneManager do
   def ensure_lane(server \\ __MODULE__, session_key),
     do: GenServer.call(server, {:ensure_lane, session_key})
 
+  @doc false
+  def nudge_if_starting(server, session_key) do
+    with pid when is_pid(pid) <- GenServer.whereis(server),
+         registry when is_pid(registry) <- Process.whereis(Tightbeam.LaneRegistry),
+         [{^pid, nil}] <- Registry.lookup(Tightbeam.LaneRegistry, {__MODULE__, :starting, pid}) do
+      GenServer.cast(pid, {:ensure_lane, session_key})
+      true
+    else
+      _ -> false
+    end
+  end
+
   @doc """
   Ensure a lane exists (idempotent) WITHOUT ringing its doorbell.
 
@@ -65,7 +77,15 @@ defmodule Tightbeam.LaneManager do
     do: GenServer.call(server, {:ensure_settlement_lane, session_key}, :infinity)
 
   @impl true
-  def init(opts) do
+  def init(opts), do: StartupPhase.run(:reconcile_lanes, fn -> start_lanes(opts) end)
+
+  defp start_lanes(opts) do
+    starting_key = {__MODULE__, :starting, self()}
+
+    if Process.whereis(Tightbeam.LaneRegistry) do
+      {:ok, _} = Registry.register(Tightbeam.LaneRegistry, starting_key, nil)
+    end
+
     Tightbeam.DB.owed_work()
 
     state = %__MODULE__{
@@ -85,7 +105,9 @@ defmodule Tightbeam.LaneManager do
     # this manager while its lanes and their turn tasks are still running.
     lanes =
       for {key, pid} <-
-            Registry.select(Tightbeam.LaneRegistry, [{{:"$1", :"$2", :_}, [], [{{:"$1", :"$2"}}]}]),
+            Registry.select(Tightbeam.LaneRegistry, [
+              {{:"$1", :"$2", :_}, [{:is_binary, :"$1"}], [{{:"$1", :"$2"}}]}
+            ]),
           into: %{} do
         {pid, {Process.monitor(pid), key, nil}}
       end
@@ -93,7 +115,13 @@ defmodule Tightbeam.LaneManager do
     HarnessHealth.resume_other_routes(state.db)
     :ok = Tightbeam.HarnessRecoveryNotice.retry_all(state.db)
     schedule(state.interval)
-    {:ok, do_reconcile(%{state | lanes: lanes}, :startup)}
+    state = do_reconcile(%{state | lanes: lanes}, :startup)
+
+    if Process.whereis(Tightbeam.LaneRegistry) do
+      Registry.unregister(Tightbeam.LaneRegistry, starting_key)
+    end
+
+    {:ok, state}
   end
 
   @impl true

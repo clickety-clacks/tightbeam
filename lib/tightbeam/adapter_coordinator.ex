@@ -5,7 +5,7 @@ defmodule Tightbeam.AdapterCoordinator do
 
   One `Tightbeam.Acp.Adapter` per adapter key `{harness, identity, host}`
   (§Placement — a host is part of WHERE an adapter is, so it is part of WHICH
-  adapter it is). Most harnesses use placement-scoped `shared` keys; Pi has a
+  adapter it is). Most harnesses use placement-scoped `shared` keys; adapters can have a
   placement readiness key and one worker key per Tightbeam session. Adapters start
   lazily under a DynamicSupervisor with restart: :temporary — the coordinator
   owns ALL restarts, so `normal` exits and crashes take the same path (no
@@ -47,6 +47,7 @@ defmodule Tightbeam.AdapterCoordinator do
   require Logger
   alias Tightbeam.AdapterHealthSnapshot
   alias Tightbeam.ErrorDiagnostic
+  alias Tightbeam.Harness
 
   @adapter_readiness_timeout :infinity
   @shutdown_budget_ms :infinity
@@ -279,9 +280,7 @@ defmodule Tightbeam.AdapterCoordinator do
     Tightbeam.DB.owed_work()
 
     db = Keyword.get(opts, :db, Tightbeam.DB)
-    :ok = Tightbeam.HarnessProcess.ensure_schema(db)
     :ok = Tightbeam.HarnessProcess.reconcile(db)
-    :ok = Tightbeam.CommandExecutions.ensure_schema(db)
     :ok = Tightbeam.CommandExecutions.reconcile(db)
     {:ok, close_supervisor} = Task.Supervisor.start_link()
 
@@ -293,6 +292,7 @@ defmodule Tightbeam.AdapterCoordinator do
       snapshot_publication: true,
       running_model: Keyword.get(opts, :running_model, Tightbeam.RunningModel),
       db: db,
+      harness_process_runner: Keyword.get(opts, :harness_process_runner),
       park_grace_ms: Keyword.get(opts, :park_grace_ms, 10_000),
       backoff_base_ms: Keyword.get(opts, :backoff_base_ms, 1_000),
       load_soft_cap: Application.get_env(:tightbeam, :adapter_load_soft_cap, 3),
@@ -359,7 +359,7 @@ defmodule Tightbeam.AdapterCoordinator do
       {:ok, pending} ->
         results =
           pending
-          |> start_shutdown_tasks(state.db)
+          |> start_shutdown_tasks(state.db, state.harness_process_runner)
           |> Enum.map(fn {key, process_row, task} ->
             result =
               case Task.yield(task, :infinity) do
@@ -420,7 +420,7 @@ defmodule Tightbeam.AdapterCoordinator do
             budget_exhausted_results(pending)
           else
             pending
-            |> start_shutdown_tasks(state.db)
+            |> start_shutdown_tasks(state.db, state.harness_process_runner)
             |> collect_shutdown_results(
               park_deadline,
               settle_start,
@@ -457,7 +457,7 @@ defmodule Tightbeam.AdapterCoordinator do
 
   def handle_call({:adapter_for, key, context}, from, state) do
     # Authoritative checkout can replace a live adapter, including a shared
-    # Pi adapter with workers of its own.
+    # readiness adapter with workers of its own.
     checkout = fn state, keys ->
       reply_to(from, adapter_for_reply(key, context, from, state, true, keys))
     end
@@ -589,7 +589,7 @@ defmodule Tightbeam.AdapterCoordinator do
   defp reply_to(_from, {:noreply, state}), do: state
 
   defp checkout_current(key, from, state) do
-    park_error = explicit_pi_park_error(key, state.db)
+    park_error = parent_park_error(key, state.db)
     entry = Map.get(state.adapters, key, fresh_entry())
 
     cond do
@@ -614,7 +614,7 @@ defmodule Tightbeam.AdapterCoordinator do
   end
 
   defp adapter_for_reply(key, context, from, state, authoritative?, keys) do
-    park_error = explicit_pi_park_error(key, state.db)
+    park_error = parent_park_error(key, state.db)
     entry = Map.get(state.adapters, key, fresh_entry())
 
     cond do
@@ -666,8 +666,8 @@ defmodule Tightbeam.AdapterCoordinator do
     end
   end
 
-  defp explicit_pi_park_error(key, db) do
-    if Tightbeam.Placement.pi_session_adapter?(key) do
+  defp parent_park_error(key, db) do
+    if match?({:session, _}, Harness.adapter_key_scope(key)) do
       parent = Tightbeam.Placement.placement_adapter_key(key)
 
       if Tightbeam.HarnessProcess.parked?(db, parent) do
@@ -710,24 +710,30 @@ defmodule Tightbeam.AdapterCoordinator do
     {:noreply, state}
   end
 
-  # A shared Pi close occupies its own key and the current workers' keys.
-  # New worker checkouts also depend on the parent, so they cannot slip in
-  # while the close is still taking down the workers it found.
-  defp close_keys(state, {:pi, "shared", host} = key) do
-    state.adapters
-    |> Map.keys()
-    |> Enum.filter(fn
-      {:pi, _identity, ^host} = child -> Tightbeam.Placement.pi_session_adapter?(child)
-      _ -> false
-    end)
-    |> Enum.sort()
-    |> Kernel.++([key])
+  # Closing a readiness adapter also occupies its current workers' keys.
+  # New worker checkouts depend on the parent for the duration of that close.
+  defp close_keys(state, {harness, _identity, host} = key) do
+    if Harness.adapter_key_scope(key) == :readiness do
+      state.adapters
+      |> Map.keys()
+      |> Enum.filter(fn
+        {^harness, _identity, ^host} = child ->
+          match?({:session, _}, Harness.adapter_key_scope(child))
+
+        _ ->
+          false
+      end)
+      |> Enum.sort()
+      |> Kernel.++([key])
+    else
+      [key]
+    end
   end
 
   defp close_keys(_state, key), do: [key]
 
   defp checkout_dependencies(key) do
-    if Tightbeam.Placement.pi_session_adapter?(key),
+    if match?({:session, _}, Harness.adapter_key_scope(key)),
       do: [Tightbeam.Placement.placement_adapter_key(key)],
       else: []
   end
@@ -992,22 +998,22 @@ defmodule Tightbeam.AdapterCoordinator do
   # supervisor's 30-second shutdown allowance proportional to the number of
   # adapters, so later keys could never even reach begin_close/2 in a busy
   # gateway shutdown.
-  defp start_shutdown_tasks(pending, db) do
+  defp start_shutdown_tasks(pending, db, runner) do
     Enum.map(pending, fn {key, process_row} ->
       task =
         Task.async(fn ->
-          shutdown_process(db, process_row)
+          shutdown_process(db, process_row, runner)
         end)
 
       {key, process_row, task}
     end)
   end
 
-  defp shutdown_process(_db, :no_launch), do: :ok
+  defp shutdown_process(_db, :no_launch, _runner), do: :ok
 
-  defp shutdown_process(db, row) do
+  defp shutdown_process(db, row, runner) do
     try do
-      Tightbeam.HarnessProcess.park(db, row)
+      Tightbeam.HarnessProcess.park(db, Map.put(row, :command_runner, runner))
     rescue
       error -> {:error, {:exception, error, __STACKTRACE__}}
     catch
@@ -1351,38 +1357,34 @@ defmodule Tightbeam.AdapterCoordinator do
   # still gets its row; the turn that asked for it gets its own spawn error.
   defp told_sessions(_db, _key, false = _was_ready?), do: []
 
-  # The placement-scoped Pi adapter is only the readiness/cache owner. Pi turns
-  # run on session-keyed workers, so losing this entry does not stop any active
-  # session worker and must not send them an adapter-down notice.
-  defp told_sessions(_db, {:pi, "shared", _host}, true), do: []
+  defp told_sessions(db, {harness, _identity, host} = key, true) do
+    case Harness.adapter_key_scope(key) do
+      :shared ->
+        {:ok, rows} =
+          Tightbeam.DB.query(
+            db,
+            "SELECT sessionKey FROM sessions WHERE state = 'active' AND harness = ?1 AND host = ?2",
+            [Atom.to_string(harness), host]
+          )
 
-  defp told_sessions(db, {harness, "shared", host}, true) do
-    {:ok, rows} =
-      Tightbeam.DB.query(
-        db,
-        "SELECT sessionKey FROM sessions WHERE state = 'active' AND harness = ?1 AND host = ?2",
-        [Atom.to_string(harness), host]
-      )
+        Enum.map(rows, fn [session_key] -> session_key end)
 
-    Enum.map(rows, fn [session_key] -> session_key end)
-  end
+      {:session, session_key} ->
+        case Tightbeam.DB.query(
+               db,
+               "SELECT sessionKey FROM sessions WHERE state = 'active' AND harness = ?1 AND host = ?2 AND sessionKey = ?3",
+               [Atom.to_string(harness), host, session_key]
+             ) do
+          {:ok, [[^session_key]]} -> [session_key]
+          _ -> []
+        end
 
-  defp told_sessions(db, {:pi, _identity, host} = key, true) do
-    with {:ok, session_key} <- Tightbeam.Placement.pi_session_key(key),
-         {:ok, [[^session_key]]} <-
-           Tightbeam.DB.query(
-             db,
-             "SELECT sessionKey FROM sessions WHERE state = 'active' AND harness = 'pi' AND host = ?1 AND sessionKey = ?2",
-             [host, session_key]
-           ) do
-      [session_key]
-    else
-      _ -> []
+      # Losing the readiness adapter does not stop any active session worker.
+      _ ->
+        []
     end
   end
 
-  # Sessions reach a key the way the gateway builds one — harness and host,
-  # shared archetype — so a key of any other shape is resident to nobody.
   defp told_sessions(_db, _key, _was_ready?), do: []
 
   defp retire_shutdown_adapter(key, state) do
@@ -1600,6 +1602,9 @@ defmodule Tightbeam.AdapterCoordinator do
             state = put_adapter(state, key, entry)
             {:noreply, start_adapter_unfenced(key, entry, state, opts)}
 
+          {:error, %{code: "credential_writer_busy"} = refusal} ->
+            {:noreply, finish_readiness(state, key, {:error, {:launch_refused, refusal}})}
+
           {:error, refusal} ->
             state =
               retry_open_circuit_after_failure(
@@ -1689,8 +1694,13 @@ defmodule Tightbeam.AdapterCoordinator do
       end
 
     adapter_opts = state.adapter_opts
+    runner = state.harness_process_runner
     adapter_context = state.adapter_context
     db = state.db
+
+    writer_deadline =
+      System.monotonic_time(:millisecond) +
+        min(8_000, max_readiness_writer_wait(state.readiness_timeout_ms))
 
     {task, monitor} =
       spawn_monitor(fn ->
@@ -1700,11 +1710,12 @@ defmodule Tightbeam.AdapterCoordinator do
 
             case adapter_opts.(key, resolved_context) do
               {:ok, opts} when is_list(opts) ->
-                opts = Keyword.put(opts, :db, db)
+                opts =
+                  opts |> Keyword.put(:db, db) |> Keyword.put_new(:harness_process_runner, runner)
 
                 opts =
                   if Keyword.has_key?(opts, :process_identity_dir),
-                    do: Tightbeam.HarnessProcess.prepare_launch(opts, db, key),
+                    do: Tightbeam.HarnessProcess.prepare_launch(opts, db, key, writer_deadline),
                     else: opts
 
                 {:ok, opts, normalize_context(resolved_context)}
@@ -1713,11 +1724,12 @@ defmodule Tightbeam.AdapterCoordinator do
                 {:error, refusal}
 
               opts when is_list(opts) ->
-                opts = Keyword.put(opts, :db, db)
+                opts =
+                  opts |> Keyword.put(:db, db) |> Keyword.put_new(:harness_process_runner, runner)
 
                 opts =
                   if Keyword.has_key?(opts, :process_identity_dir),
-                    do: Tightbeam.HarnessProcess.prepare_launch(opts, db, key),
+                    do: Tightbeam.HarnessProcess.prepare_launch(opts, db, key, writer_deadline),
                     else: opts
 
                 {:ok, opts, normalize_context(resolved_context)}
@@ -1725,6 +1737,13 @@ defmodule Tightbeam.AdapterCoordinator do
           rescue
             error ->
               {:error, %{code: "adapter_readiness_failed", message: Exception.message(error)}}
+          catch
+            :credential_writer_busy ->
+              {:error,
+               %{
+                 code: "credential_writer_busy",
+                 message: "The account credential writer is busy. Retry checkout."
+               }}
           end
 
         send(owner, {:adapter_readiness_result, key, generation, token, self(), result})
@@ -1745,6 +1764,9 @@ defmodule Tightbeam.AdapterCoordinator do
     state = put_adapter(state, key, entry)
     if from, do: add_waiter(key, from, state), else: state
   end
+
+  defp max_readiness_writer_wait(:infinity), do: 8_000
+  defp max_readiness_writer_wait(timeout_ms), do: max(timeout_ms - 100, 0)
 
   defp replace_pending_readiness(key, entry, state, context, from) do
     waiters = live_waiters(entry.waiters)
