@@ -897,14 +897,58 @@ defmodule Tightbeam.WorkspaceCleanupTest do
     :ok =
       DB.execute(
         ctx.db,
-        "CREATE TRIGGER refuse_cleanup_audit BEFORE INSERT ON lifecycle_events WHEN NEW.kind='retired_workspace_cleanup_completed' BEGIN SELECT RAISE(ABORT,'audit unavailable'); END"
+        "CREATE TRIGGER refuse_cleanup_audit BEFORE INSERT ON lifecycle_events WHEN NEW.kind='retired_workspace_cleanup_completed' BEGIN SELECT RAISE(ABORT,'private-audit-error'); END"
       )
 
-    assert %{status: "completed"} =
-             WorkspaceCleanup.process_session(ctx.config, ctx.db, ctx.session.session_key)
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert %{status: "completed"} =
+                 WorkspaceCleanup.process_session(ctx.config, ctx.db, ctx.session.session_key)
+      end)
 
+    assert log =~ "workspace cleanup audit failed (Tightbeam.DB.Error)"
+    refute log =~ "private-audit-error"
+    refute log =~ ctx.session.session_key
     refute File.exists?(ctx.workspace)
     assert WorkspaceCleanup.health(ctx.db).count == 0
+  end
+
+  test "an unavailable drain queue retains the database error class and retry delay", ctx do
+    unopened_schema =
+      start_supervised!(
+        {DB, path: ":memory:", name: nil, guard_inputs: []},
+        id: :empty_drain_queue
+      )
+
+    {:ok, state} = WorkspaceCleanup.init(config: Map.put(ctx.config, :db, unopened_schema))
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:noreply, updated} = WorkspaceCleanup.handle_info(:drain, state)
+        assert Process.read_timer(updated.timer) in 58_000..60_000
+        Process.cancel_timer(updated.timer)
+      end)
+
+    assert log =~ "workspace cleanup drain deferred (sqlite_error)"
+    refute log =~ "retired_workspace_cleanup"
+  end
+
+  test "an unreadable relocation root retains the filesystem reason and backoff", ctx do
+    File.write!(Path.join(ctx.base, "archive"), "fixture")
+    Application.put_env(:tightbeam, :archive_dir, Path.join(ctx.base, "destination"))
+    on_exit(fn -> Application.delete_env(:tightbeam, :archive_dir) end)
+    {:ok, state} = WorkspaceCleanup.init(config: ctx.config)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:noreply, updated} = WorkspaceCleanup.handle_info(:drain, state)
+        assert updated.relocation_backoff == state.relocation_backoff
+        assert Process.read_timer(updated.timer) in 298_000..300_000
+        Process.cancel_timer(updated.timer)
+      end)
+
+    assert log =~ "archive relocation deferred (enotdir)"
+    refute log =~ ctx.base
   end
 
   test "an interrupted archive copy preserves originals and retries the copy", ctx do

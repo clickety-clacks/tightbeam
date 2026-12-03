@@ -80,7 +80,7 @@ defmodule Tightbeam.WorkspaceCleanup do
         end
       rescue
         error ->
-          Logger.warning("workspace cleanup deferred: #{Exception.message(error)}")
+          Logger.warning("workspace cleanup drain deferred (#{cleanup_error_class(error)})")
           60_000
       catch
         kind, error ->
@@ -202,7 +202,7 @@ defmodule Tightbeam.WorkspaceCleanup do
     end
   rescue
     error ->
-      Logger.warning("archive relocation deferred: #{Exception.message(error)}")
+      Logger.warning("archive relocation deferred (#{cleanup_error_class(error)})")
       {300_000, failures, backoff}
   catch
     kind, error ->
@@ -1188,13 +1188,24 @@ defmodule Tightbeam.WorkspaceCleanup do
     report
   rescue
     error ->
-      Logger.warning("workspace cleanup audit failed: #{Exception.message(error)}")
+      Logger.warning("workspace cleanup audit failed (#{cleanup_error_class(error)})")
       report
   catch
     kind, reason ->
       Logger.warning("workspace cleanup audit failed: #{kind}: #{inspect(reason)}")
       report
   end
+
+  defp cleanup_error_class(%MatchError{term: {:error, error}}) when is_exception(error),
+    do: cleanup_error_class(error)
+
+  defp cleanup_error_class(%MatchError{term: result}),
+    do: Tightbeam.DBObservation.sqlite_class(result) || "MatchError"
+
+  defp cleanup_error_class(%File.Error{reason: reason}) when is_atom(reason),
+    do: Atom.to_string(reason)
+
+  defp cleanup_error_class(error), do: inspect(error.__struct__)
 
   defp current_route(txn, session_key, host_name, requested_workspace, opts) do
     {session_host, session_state} =
