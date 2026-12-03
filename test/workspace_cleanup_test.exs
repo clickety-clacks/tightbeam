@@ -49,6 +49,49 @@ defmodule Tightbeam.WorkspaceCleanupTest do
     %{db: db, base: base, config: config, session: session, workspace: workspace}
   end
 
+  test "archive projection logs its failure class and preserves the unavailable result", ctx do
+    private_value = "private-workspace-projection"
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert WorkspaceCleanup.projected_archive(%{private: private_value}, ctx.db, ctx.session) ==
+                 nil
+      end)
+
+    assert log =~ "Workspace archive projection failed (KeyError)"
+    refute log =~ private_value
+    refute log =~ ctx.base
+  end
+
+  test "failed runner manifest removal retains the command result", ctx do
+    original = System.get_env("TMPDIR")
+    System.put_env("TMPDIR", ctx.base)
+
+    script = """
+    for entry in "$1"/tightbeam-cleanup-*; do
+      rm "$entry" && mkdir "$entry" || exit 1
+    done
+    printf 'complete'
+    """
+
+    log =
+      try do
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert WorkspaceCleanup.system_runner(
+                   ["sh", "-c", script, "fixture", ctx.base],
+                   "",
+                   "private-manifest-content"
+                 ) == {"complete", 0}
+        end)
+      after
+        if original, do: System.put_env("TMPDIR", original), else: System.delete_env("TMPDIR")
+      end
+
+    assert log =~ ~r/Workspace cleanup manifest removal failed \((eisdir|eperm)\)/
+    refute log =~ ctx.base
+    refute log =~ "private-manifest-content"
+  end
+
   test "retirement records pending cleanup without waiting for filesystem work", ctx do
     parent = self()
 
@@ -1081,6 +1124,7 @@ defmodule Tightbeam.WorkspaceCleanupTest do
         end)
 
       assert log =~ reason
+      if reason == "archive runner exploded", do: assert(log =~ "runner failed (RuntimeError)")
       refute log =~ "String.trim"
     end
   end

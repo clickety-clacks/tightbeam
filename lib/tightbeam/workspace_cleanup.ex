@@ -312,7 +312,9 @@ defmodule Tightbeam.WorkspaceCleanup do
     hosts = Tightbeam.Placement.hosts(config.base_dir, db)
     archive_destination(Map.fetch!(hosts, session.host), session.session_key)
   rescue
-    _ -> nil
+    error ->
+      Logger.warning("Workspace archive projection failed (#{inspect(error.__struct__)})")
+      nil
   end
 
   defp archive_limits(config) do
@@ -584,7 +586,13 @@ defmodule Tightbeam.WorkspaceCleanup do
 
       System.cmd("sh", ["-c", command], stderr_to_stdout: true)
     after
-      File.rm(manifest)
+      case File.rm(manifest) do
+        result when result in [:ok, {:error, :enoent}] ->
+          :ok
+
+        {:error, reason} ->
+          Logger.warning("Workspace cleanup manifest removal failed (#{reason})")
+      end
     end
   end
 
@@ -1391,7 +1399,9 @@ defmodule Tightbeam.WorkspaceCleanup do
         try do
           {:runner_result, runner.(invocation, script, manifest)}
         rescue
-          error -> {:runner_exception, Exception.message(error)}
+          error ->
+            Logger.warning("Workspace cleanup runner failed (#{inspect(error.__struct__)})")
+            {:runner_exception, Exception.message(error)}
         catch
           kind, reason -> {:runner_exception, "#{kind}: #{inspect(reason)}"}
         end
