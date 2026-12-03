@@ -1671,7 +1671,7 @@ defmodule Tightbeam.Placement do
   defp launch_credential_kind(config, module, host, _identity_name),
     do: credential_kind(config, module.credential_provider(), host, module.wire_name())
 
-  defp adapter_slot_kind(config, module, host, "acct_" <> _ = id) do
+  defp adapter_slot_kind(%{provider_accounts_enabled: true} = config, module, host, "acct_" <> _ = id) do
     account = Tightbeam.ProviderAccounts.get(Map.get(config, :db, DB), id)
     harness = module.wire_name()
 
@@ -1683,12 +1683,14 @@ defmodule Tightbeam.Placement do
         "kind" => "subscription",
         "loginState" => "signed_in"
       } ->
-        if Map.get(config, :provider_accounts_enabled, false), do: :subscription, else: :none
+        :subscription
 
       _ ->
         :none
     end
   end
+
+  defp adapter_slot_kind(_config, _module, _host, "acct_" <> _), do: :none
 
   defp adapter_slot_kind(config, module, host, _identity_name),
     do: credential_kind(config, Harness.runtime_credential_providers(module), host, module.wire_name())
