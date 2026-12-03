@@ -641,7 +641,7 @@ defmodule Tightbeam.NoticeSourcePayloadTest do
     refute log =~ "fixture-secret-f46f9f"
   end
 
-  test "orphan attachment sidecar is retained while a healthy source upgrades", %{
+  test "orphan sidecars keep their missing-source warnings while a healthy source upgrades", %{
     db: db,
     db_opts: db_opts
   } do
@@ -664,10 +664,52 @@ defmodule Tightbeam.NoticeSourcePayloadTest do
         source.wake_id
       ])
 
+    assert {:ok, _} =
+             DB.query(db, "INSERT INTO staged_message_dedupes VALUES (?1,?2,?3,?4,?5,?6)", [
+               "payload-recipient",
+               "fixture-device",
+               "fixture-client",
+               "missing-source",
+               String.duplicate("0", 64),
+               source.created_at
+             ])
+
+    assert {:ok, _} =
+             DB.query(
+               db,
+               "INSERT INTO notice_delivery_policies VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+               [
+                 "fixture-policy",
+                 "missing-source",
+                 "role:fixture",
+                 "payload-recipient",
+                 "fixture",
+                 "private",
+                 "fixture-revision",
+                 123,
+                 0,
+                 source.created_at
+               ]
+             )
+
     :ok = DB.execute(db, "PRAGMA foreign_keys=ON")
 
-    assert ExUnit.CaptureLog.capture_log(fn -> assert :ok = Schema.ensure_all(db) end) =~
-             "missing-source"
+    log = ExUnit.CaptureLog.capture_log(fn -> assert :ok = Schema.ensure_all(db) end)
+
+    assert log =~
+             "missing-source client migration unresolved: Tightbeam.DB.Error: source_client_identity_already_bound_or_missing"
+
+    assert log =~
+             "missing-source attachment migration unresolved: RuntimeError: attachment source missing"
+
+    assert log =~
+             "fixture-policy source missing-source migration unresolved: RuntimeError: policy source missing"
+
+    assert {:ok, [["missing-source"]]} =
+             DB.query(db, "SELECT sourceWakeId FROM staged_message_dedupes_unresolved")
+
+    assert {:ok, [["missing-source"]]} =
+             DB.query(db, "SELECT sourceWakeId FROM notice_delivery_policies_unresolved")
 
     assert {:ok, [["missing-source", "[]"]]} =
              DB.query(db, "SELECT * FROM notice_batch_source_attachments_unresolved")

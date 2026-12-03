@@ -4293,7 +4293,7 @@ defmodule Tightbeam.Schema do
                          Txn.exec(txn, "RELEASE source_client")
 
                          Logger.warning(
-                           "notice source #{wake} client migration unresolved: #{inspect(error.__struct__)}: client identity copy failed"
+                           "notice source #{wake} client migration unresolved: #{inspect(error.__struct__)}: #{notice_source_failure(:client, error)}"
                          )
                      end
                    end
@@ -4330,7 +4330,7 @@ defmodule Tightbeam.Schema do
                          Txn.exec(txn, "RELEASE source_attachment")
 
                          Logger.warning(
-                           "notice source #{wake} attachment migration unresolved: #{inspect(error.__struct__)}: attachment copy failed"
+                           "notice source #{wake} attachment migration unresolved: #{inspect(error.__struct__)}: #{notice_source_failure(:attachment, error)}"
                          )
                      end
                    end
@@ -4457,6 +4457,21 @@ defmodule Tightbeam.Schema do
     :ok
   end
 
+  defp notice_source_failure(:client, %DB.Error{
+         message: "source_client_identity_already_bound_or_missing"
+       }),
+       do: "source_client_identity_already_bound_or_missing"
+
+  defp notice_source_failure(:attachment, %RuntimeError{message: "attachment source missing"}),
+    do: "attachment source missing"
+
+  defp notice_source_failure(:policy, %RuntimeError{message: "policy source missing"}),
+    do: "policy source missing"
+
+  defp notice_source_failure(:client, _error), do: "client identity copy failed"
+  defp notice_source_failure(:attachment, _error), do: "attachment copy failed"
+  defp notice_source_failure(:policy, _error), do: "policy copy failed"
+
   defp retire_notice_policy_storage_in_txn!(txn, present) do
     if "notice_delivery_policies" in present do
       rows =
@@ -4495,7 +4510,7 @@ defmodule Tightbeam.Schema do
             Txn.exec(txn, "RELEASE source_policy")
 
             Logger.warning(
-              "notice policy #{ref} source #{wake} migration unresolved: #{inspect(error.__struct__)}: policy copy failed"
+              "notice policy #{ref} source #{wake} migration unresolved: #{inspect(error.__struct__)}: #{notice_source_failure(:policy, error)}"
             )
         end
       end
