@@ -1014,8 +1014,7 @@ defmodule Tightbeam.Wakes do
       {:ok, effects}
     rescue
       error ->
-        :ok = Txn.exec(txn, "ROLLBACK TO reconcile_notice_source")
-        :ok = Txn.exec(txn, "RELEASE reconcile_notice_source")
+        rollback_source_reconciliation_in_txn(txn, error)
 
         Logger.warning(
           "notice source action deferred: #{ErrorDiagnostic.safe_log_summary(error)}"
@@ -1024,8 +1023,7 @@ defmodule Tightbeam.Wakes do
         {:error, error}
     catch
       kind, reason ->
-        :ok = Txn.exec(txn, "ROLLBACK TO reconcile_notice_source")
-        :ok = Txn.exec(txn, "RELEASE reconcile_notice_source")
+        rollback_source_reconciliation_in_txn(txn, {kind, reason})
 
         Logger.warning(
           "notice source action deferred: #{ErrorDiagnostic.safe_log_summary({kind, reason})}"
@@ -1033,6 +1031,18 @@ defmodule Tightbeam.Wakes do
 
         {:error, {kind, reason}}
     end
+  end
+
+  defp rollback_source_reconciliation_in_txn(txn, original_failure) do
+    :ok = Txn.exec(txn, "ROLLBACK TO reconcile_notice_source")
+    :ok = Txn.exec(txn, "RELEASE reconcile_notice_source")
+  rescue
+    cleanup_error ->
+      Logger.warning(
+        "notice source action cleanup failed: #{ErrorDiagnostic.safe_log_summary(cleanup_error)}. Source action failed: #{ErrorDiagnostic.safe_log_summary(original_failure)}"
+      )
+
+      reraise cleanup_error, __STACKTRACE__
   end
 
   defp reconcile_terminal_action_delivery_in_txn(txn, wake),
