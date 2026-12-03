@@ -1795,8 +1795,15 @@ defmodule Tightbeam.Org do
       {:ok, token, :clear} ->
         try do
           {:released, release.(prepare.())}
-        after
-          :ok = DB.end_reference_fence(db, token)
+        catch
+          kind, reason ->
+            stacktrace = __STACKTRACE__
+            end_failed_release_fence(db, token, release_failure_class(kind, reason))
+            :erlang.raise(kind, reason, stacktrace)
+        else
+          result ->
+            :ok = DB.end_reference_fence(db, token)
+            result
         end
 
       {:error, {:referenced, references}} ->
@@ -1806,6 +1813,24 @@ defmodule Tightbeam.Org do
         raise error
     end
   end
+
+  defp end_failed_release_fence(db, token, release_class) do
+    :ok = DB.end_reference_fence(db, token)
+  catch
+    kind, reason ->
+      stacktrace = __STACKTRACE__
+      require Logger
+
+      Logger.warning(
+        "release_archetypes: end_reference_fence failed " <>
+          "(cleanup=#{release_failure_class(kind, reason)}, release=#{release_class})"
+      )
+
+      :erlang.raise(kind, reason, stacktrace)
+  end
+
+  defp release_failure_class(:error, %{__exception__: true, __struct__: type}), do: type
+  defp release_failure_class(kind, _reason), do: kind
 
   defp archetype_references_in_txn(txn, archetypes) do
     placeholders = Enum.map_join(archetypes, ",", fn _ -> "?" end)
