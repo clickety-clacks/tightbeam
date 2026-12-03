@@ -1114,12 +1114,17 @@ defmodule Tightbeam.RailRemedy do
     catch
       kind, reason ->
         Logger.warning(
-          "Rail remedy outcome recording failed (#{ErrorDiagnostic.log_summary(kind, reason)})"
+          "Rail remedy outcome recording failed (#{lifecycle_failure(kind, reason)})"
         )
 
         :ok
     end
   end
+
+  defp lifecycle_failure(:exit, {reason, {GenServer, :call, _}}),
+    do: lifecycle_failure(:exit, reason)
+
+  defp lifecycle_failure(kind, reason), do: ErrorDiagnostic.log_summary(kind, reason)
 
   defp prepare_first_recurrence(
          _db,

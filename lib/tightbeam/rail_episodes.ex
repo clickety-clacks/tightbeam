@@ -176,9 +176,8 @@ defmodule Tightbeam.RailEpisodes do
       :ok
   end
 
-  defp exit_class({reason, {GenServer, :call, _}}) when reason in [:noproc, :timeout, :normal],
-    do: "exit/#{reason}"
-
+  defp exit_class({reason, {GenServer, :call, _}}), do: exit_class(reason)
+  defp exit_class(reason) when reason in [:noproc, :timeout, :normal], do: "exit/#{reason}"
   defp exit_class(reason), do: ErrorDiagnostic.log_summary(:exit, reason)
 
   defp summon_seq(state, id) do

@@ -1,7 +1,7 @@
 defmodule Tightbeam.RailScript do
   @moduledoc "Contained, synchronous executor for dispatch-tier rail checks."
 
-  alias Tightbeam.{Containment, EventLog, Org, Placement}
+  alias Tightbeam.{Containment, ErrorDiagnostic, EventLog, Org, Placement}
   require Logger
 
   # The exit class for a deny reached WITHOUT the observation that names it.
@@ -107,10 +107,9 @@ defmodule Tightbeam.RailScript do
   defp failure_class(:error, reason),
     do: inspect(Exception.normalize(:error, reason).__struct__)
 
-  defp failure_class(:exit, {reason, {GenServer, :call, _}}) when reason in [:noproc, :timeout],
-    do: "exit/#{reason}"
-
-  defp failure_class(kind, _reason), do: kind
+  defp failure_class(:exit, {reason, {GenServer, :call, _}}), do: failure_class(:exit, reason)
+  defp failure_class(:exit, reason) when reason in [:noproc, :timeout], do: "exit/#{reason}"
+  defp failure_class(kind, reason), do: ErrorDiagnostic.log_summary(kind, reason)
 
   defp execute(db, base_dir, scratch, rule, call, assignment) do
     case invocation_context(db, base_dir, assignment) do

@@ -231,26 +231,33 @@ defmodule Tightbeam.RailScriptTest do
     refute log =~ "private-event-reason"
   end
 
-  test "an episode audit retains a known shutdown reason without exposing its data" do
-    private = "private-episode-audit-failure"
+  test "rail audits retain known shutdown reasons without exposing their data", ctx do
+    private = "private-rail-audit-failure"
 
-    db =
-      spawn(fn ->
-        receive do
-          {:"$gen_call", _from, _request} -> exit({:shutdown, private})
-        end
-      end)
+    exiting_writer = fn ->
+      db =
+        spawn(fn ->
+          receive do
+            {:"$gen_call", _from, _request} -> exit({:shutdown, private})
+          end
+        end)
 
-    on_exit(fn -> Process.exit(db, :kill) end)
+      on_exit(fn -> Process.exit(db, :kill) end)
+      db
+    end
 
     log =
       capture_log(fn ->
-        assert is_nil(RailEpisodes.evaluating(db, private, :missing_rail_writer))
+        assert is_nil(RailEpisodes.evaluating(exiting_writer.(), private, :missing_rail_writer))
+
+        assert {:ok, "pass", "returned"} =
+                 RailScript.run(exiting_writer.(), ctx.base_dir, rule("rail-pass"), call(), nil)
       end)
 
     assert log =~
              "Rail episode unavailability recording failed (exit shutdown: process shut down)"
 
+    assert log =~ "Rail outcome recording failed (exit shutdown: process shut down)"
     refute log =~ private
   end
 
