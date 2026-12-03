@@ -1588,20 +1588,13 @@ defmodule Tightbeam.HarklightWakes do
   def handle_info({:outage_notice, handle, episode, token}, state) do
     case Map.get(state.outage_arms, handle) do
       {_, ^token} ->
-        state = cancel_outage_timer(state, handle)
+        db = state.db
         now = state.wall_now.()
         delay = state.outage_notice_delay
 
-        case Outage.notify(state.db, handle, episode, now, delay) do
-          {:ok, {:early, row}} ->
-            {:noreply, arm_outage(state, row)}
-
-          {:ok, _} ->
-            {:noreply, state}
-
-          {:error, _} ->
-            {:noreply, arm_outage(state, [handle, episode, now - delay + 1_000, nil])}
-        end
+        read_listener_command(state, {:outage_notice, handle, episode, token, now}, nil, fn ->
+          Outage.notify(db, handle, episode, now, delay)
+        end)
 
       _ ->
         {:noreply, state}
@@ -3766,6 +3759,22 @@ defmodule Tightbeam.HarklightWakes do
          not Map.has_key?(state.retry_timers, handle) and
          not Map.has_key?(state.recovery_checks, handle) and
          not List.keymember?(state.admission_queue, handle, 0))
+  end
+
+  defp finish_listener_command(state, {:outage_notice, handle, episode, token, now}, _from, reply) do
+    case Map.get(state.outage_arms, handle) do
+      {_, ^token} ->
+        state = cancel_outage_timer(state, handle)
+
+        case reply do
+          {:ok, {:early, row}} -> arm_outage(state, row)
+          {:ok, _} -> state
+          {:error, _} -> arm_outage(state, [handle, episode, now - state.outage_notice_delay + 1_000, nil])
+        end
+
+      _ ->
+        state
+    end
   end
 
   defp finish_listener_command(state, {:owner_hold, handle}, _from, {:ok, _}) do
