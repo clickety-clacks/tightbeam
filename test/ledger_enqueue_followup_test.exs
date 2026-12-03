@@ -166,11 +166,30 @@ defmodule Tightbeam.LedgerEnqueueFollowupTest do
     assert prompt =~ "queued by agent:enqueue-caller"
     assert linked_turns(ctx.db, notice_id) == [carrier_id]
 
-    # Further retries and delivery passes add nothing.
+    # The database holds exactly the enqueued turn and the carrier. Checking
+    # every turn, not only the notice's receipt, catches an extra delivery.
+    {:ok, [[carrier_seq]]} =
+      DB.query(ctx.db, "SELECT seq FROM turns WHERE wakeId=?1", [carrier_id])
+
+    assert all_turn_seqs(ctx.db) == [seq, carrier_seq]
+
+    # Run the carrier so the holder is idle, then retry and deliver again.
+    assert {:ok, %{seq: ^carrier_seq} = carrier} =
+             Ledger.claim_next(ctx.db, @holder, "enqueue-followup")
+
+    :ok =
+      Ledger.finish(ctx.db, carrier_seq, "delivered", nil, owner_lease: carrier.owner_lease)
+
     capture_log(fn -> retry_now(ctx.db, ctx.retry) end)
     assert deliver_due(ctx) == []
     assert notice_count(ctx.db) == 1
     assert linked_turns(ctx.db, notice_id) == [carrier_id]
+    assert all_turn_seqs(ctx.db) == [seq, carrier_seq]
+  end
+
+  defp all_turn_seqs(db) do
+    {:ok, rows} = DB.query(db, "SELECT seq FROM turns ORDER BY seq")
+    List.flatten(rows)
   end
 
   defp deliver_due(ctx) do
