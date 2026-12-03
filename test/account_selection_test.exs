@@ -478,6 +478,10 @@ defmodule Tightbeam.AccountSelectionTest do
     fail_turn(db, "failure", failure)
     [%{"observedAt" => observed_at, "clearedAt" => nil}] = ProviderAccounts.limits(db, first)
 
+    # Turning off future automatic switches must not make existing account
+    # evidence releasable by an unrelated login.
+    :ok = Org.put_setting(db, AccountSelection.setting_key("codex"), "off")
+
     for {session_key, turn, started_at} <- [
           {"other-account", other, observed_at + 1},
           {"older", older, observed_at - 1}
