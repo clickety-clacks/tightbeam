@@ -2759,8 +2759,12 @@ defmodule Tightbeam.Schema do
     {:holder_role, @attest_lifecycle_actor_shape, @holder_role_shape, {2, 1}}
   ]
   @recognition_upgrade_phase :recognition_data_format
+  @command_execution_upgrade_phase :command_execution_storage
+  @harness_process_upgrade_phase :harness_process_storage
   @upgrade_registry Tightbeam.Schema.UpgradeRegistry.assemble!(@legacy_upgrade_edges, [
-                      @recognition_upgrade_phase
+                      @recognition_upgrade_phase,
+                      @command_execution_upgrade_phase,
+                      @harness_process_upgrade_phase
                     ])
 
   @doc false
@@ -2926,6 +2930,48 @@ defmodule Tightbeam.Schema do
   @doc false
   def recognition_data_format_upgrades do
     Map.get(@upgrade_registry.phases, @recognition_upgrade_phase, [])
+  end
+
+  @doc false
+  def ensure_command_execution_storage(db) do
+    run_storage_steps(
+      db,
+      @command_execution_upgrade_phase,
+      Tightbeam.Schema.CommandExecutionStorage
+    )
+  end
+
+  defp ensure_harness_process_storage(db) do
+    run_storage_steps(db, @harness_process_upgrade_phase, __MODULE__)
+  end
+
+  @doc false
+  def install_harness_process_storage_v1(db) do
+    case DB.query(db, """
+         SELECT count(*) FROM sqlite_schema
+         WHERE (type='table' AND name IN ('harness_processes', 'harness_park_fences', 'harness_park_fence_owners'))
+            OR (type='index' AND name='harness_processes_adapter_launch_sequence')
+         """) do
+      {:ok, [[4]]} ->
+        :ok
+
+      {:ok, [[_missing_objects]]} ->
+        Tightbeam.HarnessProcess.ensure_schema(db)
+
+      {:error, error} ->
+        {:error, error}
+    end
+  end
+
+  defp run_storage_steps(db, phase, owner) do
+    @upgrade_registry.phases
+    |> Map.fetch!(phase)
+    |> Enum.reduce_while(:ok, fn step, :ok ->
+      case apply(owner, step.transformation, [db]) do
+        :ok -> {:cont, :ok}
+        {:error, _reason} = error -> {:halt, error}
+      end
+    end)
   end
 
   @doc false
@@ -3220,7 +3266,8 @@ defmodule Tightbeam.Schema do
     :ok = upgrade_compactor_model_rate_limit_source(db)
     :ok = Tightbeam.Escalation.ensure_coordinator_operator_schema(db)
     :ok = Tightbeam.CoordinatorHoldDecisions.ensure_schema(db)
-    :ok = Tightbeam.HarnessProcess.ensure_fence_owners_schema(db)
+    :ok = ensure_harness_process_storage(db)
+    :ok = ensure_command_execution_storage(db)
     :ok = Tightbeam.RateLimitReset.ensure_schema(db)
     :ok = Tightbeam.Wakes.ensure_terminal_retry_schema(db)
 
