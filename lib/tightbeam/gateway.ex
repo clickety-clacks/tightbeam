@@ -7908,7 +7908,8 @@ defmodule Tightbeam.Gateway do
     with true <- Map.get(config, :provider_accounts_enabled, false),
          provider when provider in ["openai", "anthropic"] <- params[:provider],
          {:ok, :subscription} <- provider_onboarding_kind(provider, params[:kind]),
-         {:ok, :interactive} <- onboarding_source(provider, params[:phase], params[:source]),
+         {:ok, :interactive} <-
+           onboarding_source(provider, params[:phase], :subscription, params[:source]),
          true <- Map.has_key?(Placement.hosts(config.base_dir, db), machine) do
       phase = params[:phase]
       server = Tightbeam.Credentials.server(machine)
