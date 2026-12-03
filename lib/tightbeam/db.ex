@@ -11,6 +11,9 @@ defmodule Tightbeam.DB do
   alias Exqlite.Sqlite3
   alias Tightbeam.{DBObservation, ErrorDiagnostic}
 
+  @default_owner_adapters Application.compile_env!(:tightbeam, :db_owner_adapters)
+  @default_admission_adapter Application.compile_env!(:tightbeam, :db_admission_adapter)
+
   defmodule Migration do
     @moduledoc false
     @enforce_keys [:server]
@@ -50,9 +53,24 @@ defmodule Tightbeam.DB do
   @typedoc "One result row, positional (SELECT column order)."
   @type row :: [term()]
 
+  defmodule NotStarted do
+    @moduledoc false
+    defstruct [:reason]
+  end
+
+  defmodule RolledBack do
+    @moduledoc false
+    defstruct [:reason, :phase]
+  end
+
   defmodule Error do
     @moduledoc "SQLite failure surfaced as an exception (exqlite returns tuples; we raise)."
     defexception [:message]
+  end
+
+  defmodule CallbackFailure do
+    @moduledoc "An exit or throw caught while executing a transaction callback."
+    defexception [:kind, :diagnostic, message: "database transaction callback failed"]
   end
 
   defmodule Timeout do
@@ -211,8 +229,16 @@ defmodule Tightbeam.DB do
         cond do
           waited >= call_timeout() and stopping?() ->
             case :gen_server.receive_response(id, 0) do
-              {:reply, reply} -> reply
-              _ -> exit({:timeout, {GenServer, :call, [:redacted]}})
+              {:reply, reply} ->
+                reply
+
+              {:error, {reason, _server}} ->
+                cause = ErrorDiagnostic.log_summary(:exit, reason)
+                Logger.warning("database owed-work shutdown recheck failed: #{cause}")
+                exit({:timeout, {GenServer, :call, [:redacted]}})
+
+              _ ->
+                exit({:timeout, {GenServer, :call, [:redacted]}})
             end
 
           waited < report_at ->
@@ -382,13 +408,20 @@ defmodule Tightbeam.DB do
   def clear_statement_cache(conn) do
     case Process.delete({@statement_cache_key, conn}) do
       cache when is_map(cache) ->
-        Enum.each(Map.values(cache), &Sqlite3.release(conn, &1))
+        release_cached_statements(conn, cache, "statement cache clear")
 
       _ ->
         :ok
     end
 
     :ok
+  end
+
+  @doc false
+  def close_connection(conn, operation) do
+    result = Sqlite3.close(conn)
+    log_sqlite_cleanup_failure(operation, result)
+    result
   end
 
   @doc false
@@ -504,8 +537,9 @@ defmodule Tightbeam.DB do
   @doc """
   Run `fun` inside BEGIN IMMEDIATE … COMMIT, in the owner process — THE way to
   make a multi-statement change atomic. `fun` receives a `Txn` handle
-  (`q/3`, `exec/2`, `changes/1`); any raise rolls back and is returned as
-  `{:error, exception}`. Returns `{:ok, fun_result}` on commit.
+  (`q/3`, `exec/2`, `changes/1`). A raise, exit or throw rolls back and
+  returns `{:error, exception}`; exits and throws are wrapped in
+  `CallbackFailure`. Returns `{:ok, fun_result}` on commit.
   """
   @spec transaction(server(), (Tightbeam.DB.Txn.t() -> result)) ::
           {:ok, result} | {:error, Exception.t()}
@@ -588,7 +622,7 @@ defmodule Tightbeam.DB do
   @spec raise_read_error!(Exception.t() | term()) :: no_return()
   def raise_read_error!(%DeadlineExceeded{}) do
     raise Timeout,
-      request_id: Tightbeam.RequestContext.capture().request_id,
+      request_id: DBObservation.request_id(),
       operation: "db.read_transaction",
       effect_kind: "read",
       budget_ms: call_timeout(),
@@ -607,35 +641,47 @@ defmodule Tightbeam.DB do
   handle followed by the prepared result; it runs in a second transaction after the first
   commit. This is the row-commit recognition seam: the callback cannot recursively enter the
   DB owner.
+
+  `after_commit` may instead name a follow-up kind registered by the
+  transaction-followup adapter. The commit then stores the kind's facts as data rather
+  than a callback, so any later build that knows the kind can replay it, and the caller
+  receives the prepared result.
+
+  A caller converting a closure passes the closure with `data_kind: <kind name>`. The
+  transaction-followup adapter decides which of the two the commit stores.
   """
   def transaction_then(server \\ __MODULE__, prepare, after_commit)
 
   def transaction_then(server, prepare, after_commit)
-      when is_function(prepare, 1) and is_function(after_commit) do
+      when is_function(prepare, 1) and (is_function(after_commit) or is_atom(after_commit)) do
     transaction_then(server, prepare, after_commit, [])
   end
 
   @doc false
   def transaction_then(server, prepare, after_commit, opts)
-      when is_function(prepare, 1) and is_function(after_commit) do
+      when is_function(prepare, 1) and (is_function(after_commit) or is_atom(after_commit)) do
+    {after_commit, opts} = owner_adapter!(:transaction_followups).follow_up(after_commit, opts)
     startup? = match?(%Migration{}, server) or Process.get(@startup_wait_key)
     deadline = if startup?, do: nil, else: System.monotonic_time(:millisecond) + call_timeout()
 
-    case observed_call(
-           server,
-           if(opts == [],
-             do: {:transaction_then, prepare, after_commit},
-             else: {:transaction_then, prepare, after_commit, opts}
-           ),
-           "db.transaction",
-           call_timeout()
-         ) do
-      {:ok, %Tightbeam.Recognition.Pending{} = pending} ->
-        Tightbeam.Recognition.inline(server, pending, after_commit, opts, deadline)
+    result =
+      observed_call(
+        server,
+        if(opts == [],
+          do: {:transaction_then, prepare, after_commit},
+          else: {:transaction_then, prepare, after_commit, opts}
+        ),
+        "db.transaction",
+        call_timeout()
+      )
 
-      other ->
-        other
-    end
+    owner_adapter!(:transaction_followups).inline_result(
+      server,
+      result,
+      after_commit,
+      opts,
+      deadline
+    )
   end
 
   @doc false
@@ -818,8 +864,8 @@ defmodule Tightbeam.DB do
   ## Server
 
   @doc false
-  def prepare_schema(server),
-    do: observed_call(server, :prepare_schema, "schema.ensure", call_timeout())
+  def prepare_schema(server, tour_birth? \\ false),
+    do: observed_call(server, {:prepare_schema, tour_birth?}, "schema.ensure", call_timeout())
 
   @doc false
   def finish_schema(server),
@@ -919,6 +965,16 @@ defmodule Tightbeam.DB do
     end
   end
 
+  defp owner_adapter!(name) do
+    :tightbeam
+    |> Application.get_env(:db_owner_adapters, @default_owner_adapters)
+    |> Keyword.fetch!(name)
+  end
+
+  defp admission_adapter do
+    Application.get_env(:tightbeam, :db_admission_adapter, @default_admission_adapter)
+  end
+
   @impl true
   def init(opts) do
     # Before the connection: a bad call timeout stops this owner starting, which
@@ -930,7 +986,7 @@ defmodule Tightbeam.DB do
     {path, admission} = prepare_persistent_admission!(path, opts)
 
     if admission do
-      _ = Tightbeam.LiveBaseAdmission.revalidate!(admission)
+      _ = admission_adapter().revalidate!(admission)
       File.mkdir_p!(admission.base)
     end
 
@@ -947,8 +1003,11 @@ defmodule Tightbeam.DB do
       end
 
       :ok = load_topline_unicode(conn)
-      if path == ":memory:", do: :ok = Tightbeam.Recognition.ensure_sqlite_schema(conn)
-      {:ok, retry} = Tightbeam.Recognition.start_link(self(), path == ":memory:")
+
+      if path == ":memory:",
+        do: :ok = owner_adapter!(:transaction_followups).ensure_sqlite_schema(conn)
+
+      {:ok, retry} = owner_adapter!(:transaction_followups).start_link(self(), path == ":memory:")
       audits = start_audits(path)
       readers = open_readers(path)
       :persistent_term.put({__MODULE__, self()}, readers)
@@ -972,7 +1031,7 @@ defmodule Tightbeam.DB do
   defp start_audits(":memory:"), do: nil
 
   defp start_audits(_path) do
-    {:ok, audits} = Tightbeam.DispatchAudit.start_link(self())
+    {:ok, audits} = owner_adapter!(:audit_worker).start_link(self())
     audits
   end
 
@@ -988,24 +1047,23 @@ defmodule Tightbeam.DB do
   defp prepare_persistent_admission!(":memory:", _opts), do: {":memory:", nil}
 
   defp prepare_persistent_admission!(path, opts) when is_binary(path) do
-    alias Tightbeam.LiveBaseAdmission
-
     if String.starts_with?(path, "file:") or Path.basename(path) != "state.db",
       do: raise(ArgumentError, "persistent DB requires a canonical base/state.db path")
 
-    base = LiveBaseAdmission.canonical!(Path.dirname(Path.expand(path)))
+    guard = admission_adapter()
+    base = guard.canonical!(Path.dirname(Path.expand(path)))
 
     payload =
       opts
       |> Keyword.get(:payload_root, Application.app_dir(:tightbeam))
-      |> LiveBaseAdmission.canonical!()
+      |> guard.canonical!()
 
     inputs = Keyword.fetch!(opts, :guard_inputs)
 
     unless Keyword.keyword?(inputs) and Enum.all?(Keyword.keys(inputs), &(&1 == :transition)),
       do: raise(ArgumentError, "guard inputs accept only an exact transition")
 
-    admission = LiveBaseAdmission.prepare!(base, Keyword.put(inputs, :payload_root, payload))
+    admission = guard.prepare!(base, Keyword.put(inputs, :payload_root, payload))
     {Path.join(base, "state.db"), admission}
   end
 
@@ -1016,15 +1074,13 @@ defmodule Tightbeam.DB do
       Process.exit(child, :shutdown)
     end
 
-    :persistent_term.erase({Tightbeam.DispatchAudit, self()})
-    :persistent_term.erase({Tightbeam.Recognition, self()})
-    :persistent_term.erase({Tightbeam.FilingRemedy, self()})
+    Enum.each(owner_adapter!(:owner_registrations), &:persistent_term.erase({&1, self()}))
     :persistent_term.erase({__MODULE__, self()})
     Enum.each(readers, &GenServer.stop/1)
     :ok = clear_statement_cache(conn)
     # close_v2 may defer destruction until remaining statements finalize.
     # Abnormal process death uses the same Exqlite resource destructor.
-    Sqlite3.close(conn)
+    close_connection(conn, "database owner close")
     :ok
   end
 
@@ -1070,10 +1126,10 @@ defmodule Tightbeam.DB do
   end
 
   def handle_call({:assert_base_admitted, base}, _from, state) do
-    unless state.admission && Tightbeam.LiveBaseAdmission.canonical!(base) == state.admission.base,
+    unless state.admission && admission_adapter().canonical!(base) == state.admission.base,
       do: raise(ArgumentError, "startup requires this base's persistent DB admission")
 
-    :ok = Tightbeam.LiveBaseAdmission.validate_owned_files!(state.admission)
+    :ok = admission_adapter().validate_owned_files!(state.admission)
     {:reply, :ok, state}
   rescue
     error -> {:reply, {:error, error}, state}
@@ -1086,14 +1142,18 @@ defmodule Tightbeam.DB do
 
   def handle_call(:finish_schema, _from, %{conn: conn, admission: admission} = state) do
     rows = run_query(conn, "SELECT shape FROM schema_stamp", [])
-    current = Tightbeam.LiveBaseAdmission.publish_marker!(admission, rows)
+    current = admission_adapter().publish_marker!(admission, rows)
     :ok = enable_statement_cache(conn)
     {:reply, :ok, %{state | admission: current}}
   rescue
     error -> {:reply, {:error, error}, state}
   end
 
-  def handle_call(:prepare_schema, _from, %{conn: conn, admission: admission} = state) do
+  def handle_call(
+        {:prepare_schema, tour_birth?},
+        _from,
+        %{conn: conn, admission: admission} = state
+      ) do
     execute_sql!(conn, "BEGIN IMMEDIATE")
 
     try do
@@ -1107,6 +1167,14 @@ defmodule Tightbeam.DB do
         :ok = Tightbeam.Schema.qualify_guard_stamp!(admission.decision, rows)
       end
 
+      fresh_tour? =
+        tour_birth? and match?(%{stamp: :fresh}, admission) and
+          run_query(
+            conn,
+            "SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' LIMIT 1",
+            []
+          ) == []
+
       :ok =
         execute_sql!(conn, """
         CREATE TABLE IF NOT EXISTS schema_stamp (
@@ -1115,11 +1183,15 @@ defmodule Tightbeam.DB do
         );
         """)
 
+      if fresh_tour? do
+        :ok = Tightbeam.Schema.record_fresh_tour_birth_in_txn(%Txn{conn: conn})
+      end
+
       execute_sql!(conn, "COMMIT")
       {:reply, :ok, state}
     rescue
       error ->
-        execute_sql!(conn, "ROLLBACK")
+        rollback_with_diagnostic!(conn, "schema preparation", cleanup_class(:error, error))
         {:reply, {:error, error}, state}
     end
   end
@@ -1151,8 +1223,17 @@ defmodule Tightbeam.DB do
       errors ->
         primary =
           case result do
-            {:error, error} -> Exception.message(error)
-            {:ok, _} -> "transaction committed"
+            {:error, error} ->
+              primary_class = cleanup_class(:error, error)
+
+              Logger.warning(
+                "migration PRAGMA restoration failed after transaction failure: #{primary_class}"
+              )
+
+              Exception.message(error)
+
+            {:ok, _} ->
+              "transaction committed"
           end
 
         error = %Error{
@@ -1240,7 +1321,7 @@ defmodule Tightbeam.DB do
         _from,
         %{conn: conn} = state
       )
-      when is_function(after_commit) do
+      when is_function(after_commit) or is_atom(after_commit) do
     observed_transaction(prepare, state, fn callback ->
       Process.put(row_commit_key(conn), [])
 
@@ -1251,9 +1332,18 @@ defmodule Tightbeam.DB do
             fn txn ->
               result = callback.(txn)
               transitions = take_row_commits(txn)
-              Tightbeam.Recognition.record(txn, after_commit, result, transitions, opts)
+
+              owner_adapter!(:transaction_followups).record(
+                txn,
+                after_commit,
+                result,
+                transitions,
+                opts
+              )
             end,
-            fenced_archetypes(state)
+            fenced_archetypes(state),
+            nil,
+            Keyword.get(opts, :rollback_receipt, false)
           )
 
         {:reply, reply, state}
@@ -1310,12 +1400,22 @@ defmodule Tightbeam.DB do
   @impl true
   def handle_cast({:dispatch_audit, record, deadline}, %{conn: conn} = state) do
     case commit_phase(conn, record, fenced_archetypes(state), deadline) do
-      {:ok, _} -> :ok
-      {:error, _} -> Logger.warning("dispatch audit could not be recorded")
+      {:ok, _} ->
+        :ok
+
+      {:error, error} ->
+        Logger.warning("dispatch audit could not be recorded: #{audit_failure_summary(error)}")
     end
 
     {:noreply, state}
   end
+
+  @doc false
+  def audit_failure_summary(%CallbackFailure{kind: kind, diagnostic: diagnostic}) do
+    ErrorDiagnostic.log_summary(kind, get_in(diagnostic, ["cause", "reason"]))
+  end
+
+  def audit_failure_summary(error), do: ErrorDiagnostic.log_summary(:error, error)
 
   @impl true
   def handle_info({:DOWN, monitor, :process, owner, _reason}, %{reference_fences: fences} = state) do
@@ -1351,7 +1451,7 @@ defmodule Tightbeam.DB do
   # casts; later recognition failure cannot undo the first committed phase.
   # Runtime calls inherit their caller's absolute deadline. Explicit deadlines
   # can shorten it; migration callbacks retain an unbounded transaction handle.
-  defp commit_phase(conn, fun, fenced_archetypes, deadline \\ nil) do
+  defp commit_phase(conn, fun, fenced_archetypes, deadline \\ nil, rollback_receipt \\ false) do
     deadline =
       case {deadline, Process.get(@deadline_key, :infinity)} do
         {nil, inherited} -> inherited
@@ -1389,7 +1489,7 @@ defmodule Tightbeam.DB do
           changes_before =
             if DBObservation.audit_active?(), do: Txn.q(txn, "SELECT total_changes()")
 
-          result = DBObservation.callback(fn -> fun.(txn) end)
+          result = DBObservation.callback(fn -> invoke_callback(fun, txn) end)
 
           if changes_before do
             changes_after = Txn.q(txn, "SELECT total_changes()")
@@ -1418,7 +1518,14 @@ defmodule Tightbeam.DB do
 
             case execute_sql(conn, "ROLLBACK") do
               :ok ->
-                {:rolled_back, caller_error(error, failed_phase, origin_stacktrace)}
+                reason = caller_error(error, failed_phase, origin_stacktrace)
+
+                reason =
+                  if rollback_receipt,
+                    do: %RolledBack{reason: reason, phase: failed_phase},
+                    else: reason
+
+                {:rolled_back, reason}
 
               other ->
                 DBObservation.cleanup_failure(other)
@@ -1431,7 +1538,15 @@ defmodule Tightbeam.DB do
         end
       rescue
         error ->
-          {:rolled_back, caller_error(error, Process.get(@commit_phase_key), __STACKTRACE__)}
+          phase = Process.get(@commit_phase_key)
+          reason = caller_error(error, phase, __STACKTRACE__)
+
+          reason =
+            if rollback_receipt and phase in [:before_begin, :begin],
+              do: %NotStarted{reason: reason},
+              else: reason
+
+          {:rolled_back, reason}
       after
         Process.delete(key)
         restore_commit_phase(previous_phase)
@@ -1445,6 +1560,17 @@ defmodule Tightbeam.DB do
       {:rolled_back, error} ->
         {:error, error}
     end
+  end
+
+  defp invoke_callback(fun, txn) do
+    fun.(txn)
+  catch
+    kind, reason when kind in [:exit, :throw] ->
+      Logger.error("database transaction callback failed (#{kind})")
+
+      raise CallbackFailure,
+        kind: kind,
+        diagnostic: ErrorDiagnostic.caught(kind, reason, __STACKTRACE__, [])
   end
 
   defp caller_error(error, phase, stacktrace, cleanup \\ nil) do
@@ -1465,10 +1591,27 @@ defmodule Tightbeam.DB do
   end
 
   defp log_rollback_failure(result) do
-    case DBObservation.sqlite_class(result) do
+    case sqlite_failure_class(result) do
       nil -> Logger.error("transaction rollback failed")
       result_class -> Logger.error("transaction rollback failed (#{result_class})")
     end
+  end
+
+  defp rollback_with_diagnostic!(conn, operation, primary_class) do
+    execute_sql!(conn, "ROLLBACK")
+  catch
+    kind, reason ->
+      rollback_class =
+        case reason do
+          %MatchError{term: result} -> sqlite_failure_class(result) || cleanup_class(kind, reason)
+          _ -> cleanup_class(kind, reason)
+        end
+
+      Logger.warning(
+        "#{operation} rollback failed: primary #{primary_class}, rollback #{rollback_class}"
+      )
+
+      :erlang.raise(kind, reason, __STACKTRACE__)
   end
 
   defp restore_commit_phase(nil), do: Process.delete(@commit_phase_key)
@@ -1477,10 +1620,12 @@ defmodule Tightbeam.DB do
   defp deliver_handoff({server, message}) do
     GenServer.cast(server, message)
   catch
-    _, _ ->
+    kind, reason ->
       # A transport failure is not a database rollback or a consumer receipt.
-      # Do not log arbitrary message, destination or exception contents.
-      Logger.error("post-commit handoff transport failed")
+      Logger.error(
+        "post-commit handoff transport failed: #{ErrorDiagnostic.log_summary(kind, reason)}"
+      )
+
       :ok
   end
 
@@ -1507,7 +1652,7 @@ defmodule Tightbeam.DB do
     try do
       result =
         DBObservation.callback(fn ->
-          check.(%Txn{
+          invoke_callback(check, %Txn{
             conn: conn,
             fenced_archetypes: fenced_archetypes,
             deadline: Process.get(@deadline_key, :infinity)
@@ -1520,16 +1665,22 @@ defmodule Tightbeam.DB do
           {:ok, value}
 
         {:error, reason} ->
-          execute_sql!(conn, "ROLLBACK")
+          primary_class = ErrorDiagnostic.log_summary(:error, reason)
+          rollback_with_diagnostic!(conn, "reference fence check", "rejected (#{primary_class})")
           {:error, reason}
 
         other ->
-          execute_sql!(conn, "ROLLBACK")
+          rollback_with_diagnostic!(
+            conn,
+            "reference fence check",
+            "invalid_reference_fence_check"
+          )
+
           {:error, {:invalid_reference_fence_check, other}}
       end
     rescue
       error ->
-        execute_sql!(conn, "ROLLBACK")
+        rollback_with_diagnostic!(conn, "reference fence check", cleanup_class(:error, error))
         {:error, error}
     end
   end
@@ -1561,8 +1712,28 @@ defmodule Tightbeam.DB do
 
       collect(conn, stmt, [])
     after
-      unless cached?, do: Sqlite3.release(conn, stmt)
+      unless cached? do
+        log_sqlite_cleanup_failure("uncached statement release", Sqlite3.release(conn, stmt))
+      end
     end
+  end
+
+  defp log_sqlite_cleanup_failure(_operation, :ok), do: :ok
+
+  defp log_sqlite_cleanup_failure(operation, failure) do
+    cause = sqlite_failure_class(failure) || "unexpected result"
+    Logger.warning("#{operation} failed: #{cause}")
+  end
+
+  defp sqlite_failure_class({:error, reason} = failure),
+    do: DBObservation.sqlite_class(failure) || ErrorDiagnostic.log_summary(:error, reason)
+
+  defp sqlite_failure_class(failure), do: DBObservation.sqlite_class(failure)
+
+  defp release_cached_statements(conn, cache, operation) do
+    Enum.each(Map.values(cache), fn stmt ->
+      log_sqlite_cleanup_failure(operation, Sqlite3.release(conn, stmt))
+    end)
   end
 
   defp prepare_statement(conn, sql) do
@@ -1581,7 +1752,7 @@ defmodule Tightbeam.DB do
 
           :error ->
             Process.put(key, %{})
-            Enum.each(Map.values(cache), &Sqlite3.release(conn, &1))
+            release_cached_statements(conn, cache, "statement cache eviction")
             {:ok, stmt} = Sqlite3.prepare(conn, sql)
             Process.put(key, %{sql => stmt})
             {stmt, true}
@@ -1611,13 +1782,42 @@ defmodule Tightbeam.DB do
     path = Application.app_dir(:tightbeam, "priv/topline_unicode#{extension}")
     :ok = Sqlite3.enable_load_extension(conn, true)
 
-    try do
-      [[nil]] =
-        run_query(conn, "SELECT load_extension(?1, 'sqlite3_topline_unicode_init')", [path])
+    load =
+      try do
+        [[nil]] =
+          run_query(conn, "SELECT load_extension(?1, 'sqlite3_topline_unicode_init')", [path])
 
-      :ok
-    after
+        :ok
+      catch
+        kind, reason -> {:failed, kind, reason, __STACKTRACE__}
+      end
+
+    try do
       :ok = Sqlite3.enable_load_extension(conn, false)
+    catch
+      kind, reason ->
+        case load do
+          {:failed, load_kind, load_reason, _stacktrace} ->
+            load_cause = ErrorDiagnostic.log_summary(load_kind, load_reason)
+            disable_cause = ErrorDiagnostic.log_summary(kind, reason)
+
+            Logger.warning(
+              "SQLite extension load and disable both failed: load #{load_cause}, disable #{disable_cause}"
+            )
+
+          :ok ->
+            :ok
+        end
+
+        :erlang.raise(kind, reason, __STACKTRACE__)
+    end
+
+    case load do
+      :ok -> :ok
+      {:failed, kind, reason, stacktrace} -> :erlang.raise(kind, reason, stacktrace)
     end
   end
+
+  defp cleanup_class(_kind, %{__exception__: true, __struct__: type}), do: inspect(type)
+  defp cleanup_class(kind, _reason), do: Atom.to_string(kind)
 end

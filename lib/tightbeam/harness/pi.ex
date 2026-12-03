@@ -235,6 +235,127 @@ defmodule Tightbeam.Harness.Pi do
   def credential_provider, do: :opencode_go
 
   @impl true
+  def legacy_credential_names(:local_openai, %Model{family: family}) do
+    case String.split(family, "/", parts: 2) do
+      [name, _model] -> ["#{name}.json"]
+      _ -> nil
+    end
+  end
+
+  def legacy_credential_names(_provider, _model), do: nil
+
+  @impl true
+  def runtime_credential_providers, do: [:opencode_go, :local_openai]
+
+  @impl true
+  def persisted_credential_provider(provider) when provider in ["opencode_go", :opencode_go],
+    do: :opencode_go
+
+  def persisted_credential_provider(provider) when provider in ["local_openai", :local_openai],
+    do: :local_openai
+
+  def persisted_credential_provider(other) do
+    raise ArgumentError, "unsupported persisted Pi credential provider #{inspect(other)}"
+  end
+
+  @session_identity_prefix "pi-session:"
+
+  @impl true
+  def session_adapter_key(session_key, host) when is_binary(session_key) and is_binary(host),
+    do: {:pi, @session_identity_prefix <> session_key, host}
+
+  @impl true
+  def adapter_identity_scope("shared"), do: :readiness
+  def adapter_identity_scope(@session_identity_prefix <> session_key), do: {:session, session_key}
+  def adapter_identity_scope(_identity), do: :none
+
+  @impl true
+  def runtime_launch_opts(opts, host, identity) do
+    opts
+    |> Keyword.put(:pi_private_home, private_home(host, identity))
+    |> Keyword.put(:statutes, identity == "shared" and Tightbeam.Rails.statutes?())
+  end
+
+  @doc false
+  def private_home(%{base_dir: base_dir}, "shared") do
+    Path.join([base_dir, "work", "pi-readiness-home"])
+  end
+
+  def private_home(%{base_dir: _base_dir} = host, @session_identity_prefix <> session_key) do
+    Path.join([Tightbeam.Placement.host_workdir_path(host, session_key), ".tightbeam", "pi-home"])
+  end
+
+  @impl true
+  def route_credential_providers(nil),
+    do: Enum.map(PiProvider.all(), & &1.id()) ++ [:local_openai]
+
+  def route_credential_providers(model) do
+    case provider_route(model) do
+      {:static, provider} -> [provider]
+      {:local, _name} -> [:local_openai]
+      :unqualified -> [credential_provider()]
+      :invalid -> []
+    end
+  end
+
+  @impl true
+  def historical_credential_provider(family) when is_binary(family) do
+    # The reserved provider namespace is durable evidence. A local name
+    # needs route evidence that is absent from the retained turn model.
+    case provider_route(%Model{family: family}) do
+      {:static, provider} -> provider
+      _ -> nil
+    end
+  end
+
+  def historical_credential_provider(nil), do: nil
+
+  @impl true
+  def route_credential_names(model, :local_openai, evidence) do
+    with {:local, name} <- provider_route(model),
+         true <- named_route_configured?(evidence, name) do
+      {:ok, [name <> ".json"]}
+    else
+      _ -> :error
+    end
+  end
+
+  def route_credential_names(_model, _provider, _evidence), do: {:ok, []}
+
+  defp provider_route(%Model{family: family}) when is_binary(family) do
+    case String.split(family, "/", parts: 2) do
+      [_model] ->
+        :unqualified
+
+      [name, model] ->
+        cond do
+          model == "" or String.trim(model) != model or String.starts_with?(model, "/") ->
+            :invalid
+
+          provider = Enum.find(PiProvider.all(), &(&1.model_prefix() == name <> "/")) ->
+            {:static, provider.id()}
+
+          Providers.validate_name(name) == {:ok, name} ->
+            {:local, name}
+
+          true ->
+            :invalid
+        end
+    end
+  end
+
+  defp provider_route(_model), do: :unqualified
+
+  defp named_route_configured?(:catalog, _name), do: true
+
+  defp named_route_configured?(target, name) do
+    case target.() do
+      {:ok, target} -> Providers.configured?(target, name)
+      {:error, _reason} -> false
+    end
+  end
+
+  @impl true
   def credential_env_vars, do: []
 
   @impl true
@@ -415,7 +536,7 @@ defmodule Tightbeam.Harness.Pi do
 
   @doc false
   def typed_turn_failures_enabled?,
-    do: Application.get_env(:tightbeam, :pi_typed_turn_failures_enabled, false)
+    do: Tightbeam.FeatureFlags.read(:pi_typed_turn_failures_enabled)
 
   @impl true
   def ensure_adapter(target) do
@@ -969,10 +1090,10 @@ defmodule Tightbeam.Harness.Pi do
 
     command = "node -e " <> Support.shell_quote(script)
 
-    case target.sh.(Support.catalog_probe_argv(target.host_config.ssh, command)) do
-      {_output, 0} -> {:ok, detail <> "; pi adapter patched"}
-      {output, _exit} -> {:error, %{code: "host_unready", message: String.trim(output)}}
-    end
+    target.host_config.ssh
+    |> Support.catalog_probe_argv(command)
+    |> then(target.sh)
+    |> Tightbeam.Harness.AdapterPatch.remote_result(detail, "pi")
   end
 
   defp local_real_home, do: System.get_env("HOME") || System.user_home!()
@@ -1009,4 +1130,11 @@ defmodule Tightbeam.Harness.Pi do
         :error
     end
   end
+
+  @impl true
+  def failure_evidence(%{"data" => %{"errorKind" => kind}}, %{origin: :turn})
+      when kind in ["pi_retry_exhausted", "pi_turn_failed"],
+      do: %{adapter_retry?: typed_turn_failures_enabled?()}
+
+  def failure_evidence(_reason, _context), do: %{}
 end

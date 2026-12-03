@@ -2,11 +2,18 @@ import Config
 
 config :tightbeam, :escalation_decision_deadline_ms, 86_400_000
 
+config :tightbeam, :ledger_callbacks,
+  decorate_prompt: {Tightbeam.HarklightLifecycle, :decorate_turn_in_txn},
+  measure_finish: {Tightbeam.HolderProd.TurnFinishMetrics, :measure}
+
 # Compaction uses the host's existing gateway ACP access. The selected model
 # must be offered in the exact host/harness catalog and cheaper than the source.
 config :tightbeam, :harness_switch_context_enabled, true
 config :tightbeam, :harklight_pending_open_enabled, false
 config :tightbeam, :harklight_grouped_outage_notices_enabled, false
+
+# GET /api/work-item-indicators; off means the route answers as if it did not exist.
+config :tightbeam, :work_item_indicators_enabled, false
 
 source = %{
   source_model: "gpt-6-sol",
@@ -59,6 +66,19 @@ config :tightbeam, :harness_switch_context, %{
     }
   ]
 }
+
+# Follow-up kinds whose handlers live above the recognition worker. The worker
+# only looks kinds up by name; this is where the build wires them in.
+config :tightbeam, :recognition_kinds, %{
+  "filing-remedy" => Tightbeam.FilingRemedy.Data
+}
+
+config :tightbeam, :db_owner_adapters,
+  transaction_followups: Tightbeam.Recognition,
+  audit_worker: Tightbeam.DispatchAudit,
+  owner_registrations: [Tightbeam.DispatchAudit, Tightbeam.Recognition, Tightbeam.FilingRemedy]
+
+config :tightbeam, :db_admission_adapter, Tightbeam.LiveBaseAdmission
 
 if config_env() == :test do
   import_config "test.exs"

@@ -52,6 +52,35 @@ defmodule Tightbeam.SubtreeRulesScopeTest do
     %{db: db, base_dir: base_dir}
   end
 
+  test "an omitted audience reaches every session only after opt-in", ctx do
+    Application.delete_env(:tightbeam, :subtree_rules)
+    refute Tightbeam.FeatureFlags.subtree_rules?()
+
+    write_org_rules!(ctx.base_dir, """
+    [[rule]]
+    name = "shipped-default"
+    verb = "work-item-close"
+    text = "denied"
+    deny_when = [{ fact = "caller.origin_class", op = "eq", value = "agent" }]
+    """)
+
+    ExUnit.CaptureLog.capture_log(fn -> load!(ctx.base_dir) end)
+
+    for caller <- ~w(member reviewer analyst) do
+      assert :ok = Rules.evaluate(ctx.db, session_call("work-item-close", caller))
+    end
+
+    Application.put_env(:tightbeam, :subtree_rules, true)
+    load!(ctx.base_dir)
+
+    for caller <- ~w(member reviewer analyst) do
+      assert_denied_by(
+        Rules.evaluate(ctx.db, session_call("work-item-close", caller)),
+        "shipped-default"
+      )
+    end
+  end
+
   describe "with the flag off" do
     test "scope and roles stay unknown keys and refuse the rule, as before", ctx do
       write_org_rules!(ctx.base_dir, """
@@ -73,13 +102,18 @@ defmodule Tightbeam.SubtreeRulesScopeTest do
       """)
 
       log = ExUnit.CaptureLog.capture_log(fn -> load!(ctx.base_dir) end)
-      assert log =~ "unknown keys: scope"
-      assert log =~ "unknown keys: roles"
+      assert log =~ "rule entry validation unavailable"
 
       assert %{unavailable_verbs: unavailable} = Rules.status()
 
-      assert Enum.map(unavailable, & &1.verb) |> Enum.sort() ==
-               ["work-item-close", "work-item-reopen"]
+      assert [
+               %{verb: "work-item-close", reason: scope},
+               %{verb: "work-item-reopen", reason: roles}
+             ] =
+               unavailable
+
+      assert scope =~ "unknown keys: scope"
+      assert roles =~ "unknown keys: roles"
     end
 
     test "an org rule without archetypes still warns and still applies to no agent", ctx do
@@ -99,7 +133,9 @@ defmodule Tightbeam.SubtreeRulesScopeTest do
     test "{anchor_session} is not a binding token", ctx do
       write_org_rules!(ctx.base_dir, notice_rule(""))
       log = ExUnit.CaptureLog.capture_log(fn -> load!(ctx.base_dir) end)
-      assert log =~ "unknown binding token {anchor_session}"
+      assert log =~ "rule entry validation unavailable"
+      assert %{unavailable_verbs: [%{reason: reason}]} = Rules.status()
+      assert reason =~ "unknown binding token {anchor_session}"
     end
 
     test "loaded rules carry no subtree fields", ctx do
@@ -364,8 +400,10 @@ defmodule Tightbeam.SubtreeRulesScopeTest do
       """)
 
       log = ExUnit.CaptureLog.capture_log(fn -> load!(ctx.base_dir) end)
-      assert log =~ ~s(scope must be a table with only subtree_of = "role:<name>")
-      assert log =~ ~s(roles entry "review:*:*")
+      assert log =~ "rule entry validation unavailable"
+      reasons = Enum.map_join(Rules.status().unavailable_verbs, "\n", & &1.reason)
+      assert reasons =~ ~s(scope must be a table with only subtree_of = "role:<name>")
+      assert reasons =~ ~s(roles entry "review:*:*")
     end
   end
 
@@ -490,7 +528,9 @@ defmodule Tightbeam.SubtreeRulesScopeTest do
       """)
 
       log = ExUnit.CaptureLog.capture_log(fn -> load!(ctx.base_dir) end)
-      assert log =~ "may name only its own archetypes"
+      assert log =~ "rule entry validation unavailable"
+      assert %{unavailable_verbs: [%{reason: reason}]} = Rules.status()
+      assert reason =~ "may name only its own archetypes"
     end
 
     test "a refused kungfu rule closes its verb for its types and named role holders only",
@@ -754,6 +794,313 @@ defmodule Tightbeam.SubtreeRulesScopeTest do
   end
 
   defp load!(base_dir), do: Rules.load!(base_dir, @verbs)
+
+  describe "saved rules" do
+    setup ctx do
+      Application.put_env(:tightbeam, :subtree_rules, true)
+      load!(ctx.base_dir)
+      :ok
+    end
+
+    test "a saved row-commit notice follows its role scope and the subtree flag", ctx do
+      toml = """
+      [[rule]]
+      name = "saved-close-notice"
+      verb = "work-item-close"
+      edges = ["row-commit"]
+      effect = "notice"
+      text = "notify the role holder when work closes"
+      archetypes = ["*"]
+      deny_when = [{ fact = "work_item.state", op = "eq", value = "closed" }]
+
+      [rule.notice]
+      target_session = "{anchor_session}"
+      prompt = "Closed {work_item_id}."
+      idempotency_key = "close:{work_item_id}"
+      """
+
+      assert %{rules: [%{name: "saved-close-notice", revision: revision}]} =
+               saved_call(ctx, "rule-set", "lead", %{role: "team:alpha", toml: toml})
+
+      verb = "work-item-close"
+
+      for {id, delivery_owner, enabled} <- [
+            {"wi-close-member", "member", true},
+            {"wi-close-outsider", "outsider", true},
+            {"wi-close-disabled", "member", false}
+          ] do
+        Application.put_env(:tightbeam, :subtree_rules, enabled)
+        seed_work_item!(ctx.db, id, delivery_owner, nil)
+
+        assert %{ok: true, workItem: %{state: "closed"}} =
+                 Tightbeam.WorkItems.__handle__(ctx.db, verb, user_call(verb, id))
+      end
+
+      assert {:ok, [["lead", "Closed wi-close-member.", "pending", 1]]} =
+               DB.query(
+                 ctx.db,
+                 "SELECT sessionKey,prompt,state,summon FROM wakes WHERE origin=?1",
+                 ["remedy:saved:team:alpha/saved-close-notice@#{revision}"]
+               )
+    end
+
+    test "saves atomically, applies immediately, and keeps revision history", ctx do
+      seed_work_item!(ctx.db, "wi-member", "member", nil)
+      seed_work_item!(ctx.db, "wi-outsider", "outsider", nil)
+      toml = scoped_rule("saved-close", "work-item-close", nil)
+      params = %{role: "team:alpha", toml: toml}
+      name = %{role: "team:alpha", name: "saved-close"}
+
+      assert %{code: "denied"} = saved_call(ctx, "rule-set", "outsider", params)
+
+      assert %{code: "invalid_saved_rule"} =
+               saved_call(ctx, "rule-set", "lead", %{
+                 params
+                 | toml: toml <> "\n[[rule]]\nname = \"bad\""
+               })
+
+      assert %{rules: []} = saved_call(ctx, "rule-show", "lead", %{})
+
+      assert %{rules: [%{revision: first, content_sha256: hash}]} =
+               saved_call(ctx, "rule-set", "lead", params)
+
+      assert byte_size(hash) == 64
+
+      assert_denied_by(
+        Rules.evaluate(ctx.db, user_call("work-item-close", "wi-member")),
+        "saved-close"
+      )
+
+      assert :ok = Rules.evaluate(ctx.db, user_call("work-item-close", "wi-outsider"))
+
+      Application.put_env(:tightbeam, :subtree_rules, false)
+      assert %{code: "feature_disabled"} = saved_call(ctx, "rule-show", "lead", %{})
+      assert :ok = Rules.evaluate(ctx.db, user_call("work-item-close", "wi-member"))
+      Application.put_env(:tightbeam, :subtree_rules, true)
+
+      :ok = Tightbeam.Roles.bind(ctx.db, "team:alpha", "successor")
+      assert %{code: "denied"} = saved_call(ctx, "rule-withdraw", "lead", name)
+      assert :ok = Rules.evaluate(ctx.db, user_call("work-item-close", "wi-member"))
+
+      assert %{rules: [%{revision: second}]} =
+               saved_call(ctx, "rule-set", "successor", params)
+
+      assert second > first
+      assert %{withdrawn_revision: ^second} = saved_call(ctx, "rule-withdraw", "successor", name)
+      assert %{rules: []} = saved_call(ctx, "rule-show", "lead", %{})
+
+      assert {:ok, [[^first, "lead", "successor"], [^second, "successor", "successor"]]} =
+               DB.query(
+                 ctx.db,
+                 "SELECT revision,authoredBy,endedBy FROM saved_rules ORDER BY revision"
+               )
+    end
+
+    test "rejects foreign scope and reports inactive anchors", ctx do
+      toml = scoped_rule("checked-scope", "work-item-close", "review:alpha")
+      params = %{role: "team:alpha", toml: toml}
+
+      assert %{code: "invalid_saved_rule"} = saved_call(ctx, "rule-set", "lead", params)
+
+      params = %{params | toml: scoped_rule("checked-scope", "work-item-close", "team:alpha")}
+      assert %{rules: [_]} = saved_call(ctx, "rule-set", "lead", params)
+
+      assert %{rules: [%{name: "checked-scope", covers_nobody: false}]} =
+               saved_call(ctx, "rule-show", "lead", %{session_key: "member"})
+
+      assert %{rules: []} = saved_call(ctx, "rule-show", "lead", %{session_key: "outsider"})
+
+      assert {:ok, [%{role: "team:alpha", name: "checked-scope"}]} =
+               DB.transaction(ctx.db, &Tightbeam.SavedRules.anchored_to(&1, ["lead"]))
+
+      :ok = DB.execute(ctx.db, "UPDATE sessions SET state='retired' WHERE sessionKey='lead'")
+
+      assert %{rules: [%{anchor_session_key: nil, covers_nobody: true}]} =
+               saved_call(ctx, "rule-show", "member", %{session_key: "member"})
+    end
+
+    test "incompatible stored revisions are skipped and reported without disabling healthy rules",
+         ctx do
+      names = ~w(broken-definition broken-json healthy-definition)
+      toml = Enum.map_join(names, &scoped_rule(&1, "work-item-close", nil))
+
+      assert %{rules: [%{revision: incompatible}, %{revision: malformed}, _]} =
+               saved_call(ctx, "rule-set", "lead", %{role: "team:alpha", toml: toml})
+
+      assert {:ok, []} =
+               DB.query(
+                 ctx.db,
+                 "UPDATE saved_rules SET definition=json_remove(definition,'$.text') WHERE revision=?1",
+                 [incompatible]
+               )
+
+      assert {:ok, []} =
+               DB.query(ctx.db, "UPDATE saved_rules SET definition='{' WHERE revision=?1", [
+                 malformed
+               ])
+
+      seed_work_item!(ctx.db, "wi-member", "member", nil)
+      call = user_call("work-item-close", "wi-member")
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert_denied_by(Rules.evaluate(ctx.db, call), "healthy-definition")
+        end)
+
+      assert log =~ "saved rule team:alpha/broken-definition revision #{incompatible} unavailable"
+      assert log =~ "saved rule team:alpha/broken-json revision #{malformed} unavailable"
+
+      for params <- [%{}, %{role: "team:alpha", session_key: "member"}] do
+        assert %{
+                 rules: [
+                   %{revision: ^incompatible, covers_nobody: true, unavailable_reason: reason},
+                   %{
+                     revision: ^malformed,
+                     covers_nobody: true,
+                     unavailable_reason: malformed_reason
+                   },
+                   %{name: "healthy-definition", covers_nobody: false}
+                 ]
+               } = saved_call(ctx, "rule-show", "lead", params)
+
+        assert reason =~ "missing or blank text"
+        assert is_binary(malformed_reason)
+      end
+
+      assert %{rules: []} =
+               saved_call(ctx, "rule-show", "lead", %{session_key: "outsider"})
+
+      assert %{withdrawn_revision: ^incompatible} =
+               saved_call(ctx, "rule-withdraw", "lead", %{
+                 role: "team:alpha",
+                 name: "broken-definition"
+               })
+    end
+
+    test "a saved check keeps the executable used to validate its revision", ctx do
+      bytes = "#!/bin/sh\nprintf 'blocked\\n'\n"
+      script = Path.join(ctx.base_dir, "identity/rails/scripts/check-saved")
+      File.mkdir_p!(Path.dirname(script))
+      File.write!(script, bytes)
+      File.chmod!(script, 0o700)
+
+      toml = """
+      [[rule]]
+      name = "with-check"
+      verb = "work-item-close"
+      text = "blocked"
+
+      [rule.check]
+      script = "check-saved"
+      returns = ["blocked"]
+      effects = { blocked = "deny" }
+      """
+
+      assert %{rules: [%{name: "with-check"}]} =
+               saved_call(ctx, "rule-set", "lead", %{role: "team:alpha", toml: toml})
+
+      File.rm!(script)
+
+      assert [%{check: %{published_bytes: ^bytes}}] =
+               Tightbeam.SavedRules.compiled(ctx.db, "rule", "work-item-close")
+    end
+
+    test "saved reminders use the identity reminder compiler when available", ctx do
+      toml = """
+      [[reminder]]
+      name = "check-new-work"
+      on = "work-item-created"
+
+      [[reminder.notify]]
+      to = "anchor"
+      after = "1h"
+      text = "Review the new work, {anchor_name}."
+      """
+
+      result = saved_call(ctx, "rule-set", "lead", %{role: "team:alpha", toml: toml})
+
+      if Code.ensure_loaded?(Tightbeam.RowReactions.Reminder) do
+        assert %{rules: [%{kind: "reminder", revision: revision}]} = result
+        create_role!(ctx.db, "team:beta", "lead")
+
+        assert %{rules: [%{revision: second_revision}]} =
+                 saved_call(ctx, "rule-set", "lead", %{role: "team:beta", toml: toml})
+
+        seed_work_item!(ctx.db, "wi-reminder", "member", nil)
+
+        DB.transaction(ctx.db, fn txn ->
+          Tightbeam.RowReactions.observe_work_item_in_txn(
+            txn,
+            "wi-reminder",
+            "created",
+            %{kind: "fixture", id: "saved-reminder", at: 1_000, principal: {:user, @owner}},
+            %{}
+          )
+        end)
+
+        assert {:ok,
+                [
+                  ["lead", "Review the new work, lead.", 3_601_000, "pending", ^revision],
+                  ["lead", "Review the new work, lead.", 3_601_000, "pending", ^second_revision]
+                ]} =
+                 DB.query(ctx.db, """
+                 SELECT w.sessionKey,w.prompt,w.dueAt,w.state,
+                        json_extract(a.plan,'$.provenance.saved_rule_revision')
+                 FROM row_reaction_actions a
+                 JOIN wakes w ON w.wakeId=json_extract(a.result,'$.wake_id')
+                 ORDER BY json_extract(a.plan,'$.provenance.saved_rule_revision')
+                 """)
+      else
+        assert %{code: "invalid_saved_rule"} = result
+        assert %{rules: []} = saved_call(ctx, "rule-show", "lead", %{})
+      end
+    end
+
+    test "saved reactions carry their revision and withdrawal cancels pending delivery", ctx do
+      toml = scoped_reaction_toml()
+      params = %{role: "team:alpha", toml: toml}
+
+      assert %{rules: [%{revision: revision, content_sha256: hash}]} =
+               saved_call(ctx, "rule-set", "lead", params)
+
+      seed_work_item!(ctx.db, "wi-member", "member", nil)
+
+      DB.transaction(ctx.db, fn txn ->
+        Tightbeam.RowReactions.observe_work_item_in_txn(
+          txn,
+          "wi-member",
+          "created",
+          %{kind: "fixture", id: "saved-observation", at: 1_000, principal: {:user, @owner}},
+          %{}
+        )
+      end)
+
+      assert {:ok, [[wake_id, "lead", "scoped notice", 3_601_000, "pending", ^revision, ^hash]]} =
+               DB.query(ctx.db, """
+               SELECT w.wakeId,w.sessionKey,w.prompt,w.dueAt,w.state,
+                      json_extract(a.plan,'$.provenance.saved_rule_revision'),
+                      json_extract(a.plan,'$.provenance.content_sha256')
+               FROM row_reaction_actions a
+               JOIN wakes w ON w.wakeId=json_extract(a.result,'$.wake_id')
+               """)
+
+      assert %{withdrawn_revision: ^revision} =
+               saved_call(ctx, "rule-withdraw", "lead", %{
+                 role: "team:alpha",
+                 name: "scoped-observe"
+               })
+
+      assert {:ok, :held} =
+               DB.transaction(ctx.db, &Tightbeam.RowReactions.prepare_in_txn(&1, wake_id))
+
+      assert {:ok, [["canceled"]]} =
+               DB.query(ctx.db, "SELECT state FROM wakes WHERE wakeId=?1", [wake_id])
+    end
+  end
+
+  defp saved_call(ctx, verb, session, params) do
+    Tightbeam.SavedRules.command(ctx.db, verb, %{principal: {:session, session}, params: params})
+  end
 
   defp scoped_rule(name, verb, role) do
     scope = if role, do: ~s(scope = { subtree_of = "role:#{role}" }\n), else: ""

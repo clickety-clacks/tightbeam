@@ -30,18 +30,18 @@ defmodule Tightbeam.ImplementationRequiresPostureTest do
     })
 
     {:ok, _} =
-      DB.query(db, "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('flynn', 1, 1)")
+      DB.query(db, "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('carla', 1, 1)")
 
     coder = session(db, "proportionate-coder", "agentic-engineering.coder")
     orchestrator = session(db, "proportionate-orchestrator", "agentic-engineering.orchestrator")
     reviewer = session(db, "proportionate-reviewer", "agentic-engineering.reviewer-spec")
     po = session(db, "proportionate-po", "agentic-engineering.product-owner")
 
-    Roles.create!(db, "product-owner:posture", "flynn", po.session_key)
+    Roles.create!(db, "product-owner:posture", "carla", po.session_key)
 
     assert %{"changed" => true} =
              SessionPoAssociations.handle(db, %{
-               principal: {:user, "flynn"},
+               principal: {:user, "carla"},
                params: %{
                  session_key: orchestrator.session_key,
                  po_role: "product-owner:posture",
@@ -56,7 +56,7 @@ defmodule Tightbeam.ImplementationRequiresPostureTest do
       )
 
     assert :initialized = Archetypes.init_identity!(base_dir)
-    assert {:ok, _revision} = Identity.learn!(base_dir, "agentic-engineering", "flynn")
+    assert {:ok, _revision} = Identity.learn!(base_dir, "agentic-engineering", "carla")
     _archetypes = Archetypes.load!(base_dir)
 
     handlers = Gateway.handlers(%{db: db, wake_tick_ms: 1_000})
@@ -268,7 +268,7 @@ defmodule Tightbeam.ImplementationRequiresPostureTest do
   defp work_item(ctx) do
     item =
       WorkItems.__handle__(ctx.db, "work-item-create", %{
-        principal: {:user, "flynn"},
+        principal: {:user, "carla"},
         params: %{title: "Proportionate work #{System.unique_integer([:positive])}"}
       })
 
@@ -282,8 +282,8 @@ defmodule Tightbeam.ImplementationRequiresPostureTest do
     assert %{deliveryOwnerSessionKey: ^owner_session_key} =
              WorkItems.__handle__(ctx.db, "work-item-update", %{
                verb: "work-item-update",
-               origin: "user:flynn",
-               principal: {:user, "flynn"},
+               origin: "user:carla",
+               principal: {:user, "carla"},
                session_key: nil,
                params: %{
                  work_item_id: item.id,
@@ -331,8 +331,8 @@ defmodule Tightbeam.ImplementationRequiresPostureTest do
   defp user_assign_call(holder_key, item_id, subject, options) do
     %{
       verb: "assign",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: holder_key,
       target_role: nil,
       role_fallback: false,
@@ -403,8 +403,8 @@ defmodule Tightbeam.ImplementationRequiresPostureTest do
     Tightbeam.Org.create(db, %{
       session_key: key,
       display_name: key,
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: archetype,
       harness: "codex",
       provider: "openai",

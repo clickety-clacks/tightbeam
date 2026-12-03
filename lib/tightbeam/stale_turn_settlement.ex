@@ -13,14 +13,11 @@ defmodule Tightbeam.StaleTurnSettlement do
     HarnessHealth,
     Idempotency,
     Ledger,
-    Org,
-    Placement,
-    TurnLifecycle
+    Org
   }
 
   alias Tightbeam.Acp.{Adapter, Conn}
   alias Tightbeam.DB.Txn
-  alias Tightbeam.Firehose.Publisher
 
   defmodule FenceLost do
     @moduledoc false
@@ -105,14 +102,7 @@ defmodule Tightbeam.StaleTurnSettlement do
   def settle(db, request, fence_valid? \\ fn -> true end) do
     case preliminary(db, request) do
       {:ok, %{adapter_gen: adapter_gen, harness: harness, host: host}} ->
-        harness_id = Harness.parse!(harness).id()
-
-        key =
-          if harness_id == :pi do
-            Placement.pi_session_adapter_key(request.session_key, host)
-          else
-            {harness_id, "shared", host}
-          end
+        key = Harness.session_adapter_key(Harness.parse!(harness), request.session_key, host)
 
         callback = fn adapter, connection_generation, coordinator_fence_valid? ->
           valid? = fn -> fence_valid?.() and coordinator_fence_valid?.() end
@@ -242,7 +232,8 @@ defmodule Tightbeam.StaleTurnSettlement do
            fn txn, result ->
              Tightbeam.Wakes.row_commit_in_txn(txn, [])
              result
-           end
+           end,
+           data_kind: "row-commit-effects"
          ) do
       {:ok, {:ok, result}} ->
         {publication, result} = Map.pop(result, :route_publication)
@@ -328,24 +319,20 @@ defmodule Tightbeam.StaleTurnSettlement do
       )
 
       if Txn.changes(txn) == 1 do
-        if transition, do: DB.record_row_commit(txn, transition)
-        Tightbeam.HarnessRecoveryNotice.settle_turn_in_txn(txn, request.turn_seq, status, now)
-
-        TurnLifecycle.append_in_txn(txn, request.turn_seq, %{
-          event_key: "terminal:committed",
-          producer_event_id: "settle-turn:#{fingerprint(request)}",
-          kind: "terminal_committed",
-          outcome: status,
-          cause: "operator:stale-running-turn",
-          principal: request.principal,
-          detail: %{v: 1, status: status},
-          at: now
-        })
-
-        Tightbeam.Ephemeral.retire_turn_in_txn(txn, request.turn_seq)
-        Tightbeam.PathNotes.terminal_in_txn(txn, request.turn_seq)
-        Publisher.turn_in_txn(txn, "turn.ended", request.turn_seq)
-        Org.sync_mechanical_status_in_txn(txn, request.session_key)
+        Ledger.end_turns_in_txn(
+          txn,
+          [request.turn_seq],
+          status,
+          :stale_settlement,
+          stale_settlement_event: %{
+            producer_event_id: "settle-turn:#{fingerprint(request)}",
+            principal: request.principal,
+            at: now
+          },
+          transitions: [transition],
+          session_keys: [request.session_key],
+          settled_at: now
+        )
 
         result = result(request, status, true, false, turn.message_id, stored_error)
         put_replay_in_txn(txn, request, result)

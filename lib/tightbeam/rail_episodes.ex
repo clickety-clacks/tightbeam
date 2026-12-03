@@ -43,8 +43,9 @@ defmodule Tightbeam.RailEpisodes do
   """
 
   use GenServer
+  require Logger
 
-  alias Tightbeam.{DB, Escalation, EventLog}
+  alias Tightbeam.{DB, ErrorDiagnostic, Escalation, EventLog}
 
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts \\ []) do
@@ -148,16 +149,40 @@ defmodule Tightbeam.RailEpisodes do
   defp call(server, message, on_unavailable) do
     GenServer.call(server, message)
   catch
-    :exit, _ -> on_unavailable.()
+    :exit, reason ->
+      Logger.warning("Rail episode writer call failed (#{exit_class(reason)})")
+      on_unavailable.()
   end
 
   defp unavailable(db, statute, verb) do
     EventLog.lifecycle(db, "rail_episode_writer_unavailable", statute || "unknown", verb)
   rescue
-    _ -> :ok
+    error ->
+      Logger.warning(
+        "Rail episode unavailability recording failed (#{ErrorDiagnostic.log_summary(:error, error)})"
+      )
+
+      :ok
   catch
-    _, _ -> :ok
+    :exit, reason ->
+      Logger.warning("Rail episode unavailability recording failed (#{exit_class(reason)})")
+      :ok
+
+    kind, reason ->
+      Logger.warning(
+        "Rail episode unavailability recording failed (#{ErrorDiagnostic.log_summary(kind, reason)})"
+      )
+
+      :ok
   end
+
+  defp exit_class({reason, {GenServer, :call, _}}), do: exit_class(reason)
+  defp exit_class(reason) when reason in [:noproc, :timeout, :normal], do: "exit/#{reason}"
+
+  defp exit_class({exception, stacktrace}) when is_exception(exception) and is_list(stacktrace),
+    do: ErrorDiagnostic.log_summary(:exit, exception)
+
+  defp exit_class(reason), do: ErrorDiagnostic.log_summary(:exit, reason)
 
   defp summon_seq(state, id) do
     case Map.get(state.last_summon, id) do

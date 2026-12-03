@@ -62,6 +62,11 @@ defmodule Tightbeam.Escalation do
                 AND assignmentId IS NULL AND deadlineAt IS NULL))
   """
 
+  @doc false
+  def coordinator_operator_schema_current?(ddl) do
+    String.contains?(ddl, String.trim_trailing(@process_operator_check))
+  end
+
   def ensure_coordinator_operator_schema(db) do
     case DB.migration_transaction(
            db,
@@ -72,7 +77,7 @@ defmodule Tightbeam.Escalation do
              [[ddl]] = Txn.q(txn, "SELECT sql FROM sqlite_master WHERE name='decision_requests'")
              process_check = String.trim_trailing(@process_operator_check)
 
-             unless String.contains?(ddl, process_check) do
+             unless coordinator_operator_schema_current?(ddl) do
                # Change only the operator CHECK. Existing rows, indexes, and triggers stay in place.
                case Regex.scan(@session_operator_check, ddl) do
                  [[_check, _prefix]] ->
@@ -814,7 +819,7 @@ defmodule Tightbeam.Escalation do
         Enum.each(rows, fn row ->
           request = request_from_terminal_row(row)
 
-          case validate_terminal_request_in_txn(txn, request, event_counts) do
+          case validate_terminal_request_in_txn(txn, request, event_counts, current_schema?) do
             %{failures: []} ->
               :ok
 
@@ -884,7 +889,17 @@ defmodule Tightbeam.Escalation do
           |> encode_optional()
 
         context =
-          JSON.encode!(%{verb: Map.fetch!(call, :verb), params: Map.fetch!(call, :params)})
+          %{verb: Map.fetch!(call, :verb), params: Map.fetch!(call, :params)}
+          |> then(fn context ->
+            if Map.get(ctx, :source_unavailable),
+              do:
+                if(Tightbeam.WaitLinks.enabled?(),
+                  do: Map.put(context, :sourceUnavailable, true),
+                  else: context
+                ),
+              else: context
+          end)
+          |> JSON.encode!()
 
         deadline_at = now + decision_deadline_ms()
 
@@ -964,7 +979,8 @@ defmodule Tightbeam.Escalation do
             fn txn, request ->
               Wakes.row_commit_in_txn(txn, [])
               request
-            end
+            end,
+            data_kind: "row-commit-effects"
           )
 
         {:decision_pending, request.id}
@@ -1504,7 +1520,8 @@ defmodule Tightbeam.Escalation do
            fn txn, result ->
              Wakes.row_commit_in_txn(txn, [])
              result
-           end
+           end,
+           data_kind: "row-commit-effects"
          ) do
       {:ok, %{request: request}} -> request
       {:ok, error} -> error
@@ -1660,73 +1677,86 @@ defmodule Tightbeam.Escalation do
     answered_at = now()
 
     {:ok, result} =
-      DB.transaction(db, fn txn ->
-        before = request_in_txn(txn, request.id)
+      DB.transaction_then(
+        db,
+        fn txn ->
+          before = request_in_txn(txn, request.id)
 
-        Txn.q(
-          txn,
-          """
-          UPDATE decision_requests
-          SET status = 'answered', answer = ?2, answeredBy = ?3, answeredAt = ?4
-          WHERE id = ?1 AND kind = 'agent' AND status = 'open'
-          """,
-          [request.id, text, answered_by, answered_at]
-        )
-
-        if Txn.changes(txn) == 1 do
-          if cannot_proceed_request?(before) do
-            Wakes.clear_decision_request_notice_in_txn(txn, request.id)
-
-            :ok =
-              Tightbeam.Assignments.settle_cannot_proceed_by_answer_in_txn(
-                txn,
-                request.id,
-                answered_by,
-                answered_at
-              )
-          end
-
-          EventLog.lifecycle_in_txn(
+          Txn.q(
             txn,
-            "decision_request_answered",
-            request.id,
-            "by=#{answered_by} askedOf=#{request.expecter_session_key}"
+            """
+            UPDATE decision_requests
+            SET status = 'answered', answer = ?2, answeredBy = ?3, answeredAt = ?4
+            WHERE id = ?1 AND kind = 'agent' AND status = 'open'
+            """,
+            [request.id, text, answered_by, answered_at]
           )
 
-          # Preserve the asker's existing prompt wake; the state notice below
-          # is a separate best-effort snapshot for Firehose clients.
-          Wakes.schedule_in_txn(txn, %{
-            session_key: request.current_raiser_session_key,
-            origin: "process:tightbeam",
-            prompt: answer_notification(request, text, answered_by),
-            due_at: answered_at,
-            target_gate: 0
-          })
+          if Txn.changes(txn) == 1 do
+            if cannot_proceed_request?(before) do
+              Wakes.clear_decision_request_notice_in_txn(txn, request.id)
 
-          answered = request_in_txn(txn, request.id)
-          Publisher.maybe_accepted_in_txn(txn, call, answered)
+              :ok =
+                Tightbeam.Assignments.settle_cannot_proceed_by_answer_in_txn(
+                  txn,
+                  request.id,
+                  answered_by,
+                  answered_at
+                )
+            end
 
-          answered =
-            publish_decision_transition_in_txn(
+            EventLog.lifecycle_in_txn(
               txn,
-              before,
-              answered,
-              Map.get(call, :firehose_hub, Hub)
+              "decision_request_answered",
+              request.id,
+              "by=#{answered_by} askedOf=#{request.expecter_session_key}"
             )
 
-          answered
-        else
-          current = request_in_txn(txn, request.id)
+            # Preserve the asker's existing prompt wake; the state notice below
+            # is a separate best-effort snapshot for Firehose clients.
+            Wakes.schedule_in_txn(txn, %{
+              session_key: request.current_raiser_session_key,
+              origin: "process:tightbeam",
+              prompt: answer_notification(request, text, answered_by),
+              due_at: answered_at,
+              target_gate: 0
+            })
 
-          if current.status == "answered" and current.answered_by == answered_by and
-               current.answer == text do
-            Publisher.maybe_observed_accepted_in_txn(txn, call)
-            current
+            answered = request_in_txn(txn, request.id)
+            Publisher.maybe_accepted_in_txn(txn, call, answered)
+
+            answered =
+              publish_decision_transition_in_txn(
+                txn,
+                before,
+                answered,
+                Map.get(call, :firehose_hub, Hub)
+              )
+
+            DB.record_row_commit(
+              txn,
+              decision_transition(before, "open", "answered", answered_by, "answer")
+            )
+
+            answered
           else
-            error("not_open", "decision request is not open")
+            current = request_in_txn(txn, request.id)
+
+            if current.status == "answered" and current.answered_by == answered_by and
+                 current.answer == text do
+              Publisher.maybe_observed_accepted_in_txn(txn, call)
+              current
+            else
+              error("not_open", "decision request is not open")
+            end
           end
-        end
-      end)
+        end,
+        fn txn, result ->
+          Wakes.row_commit_in_txn(txn, [])
+          result
+        end,
+        data_kind: "row-commit-effects"
+      )
 
     result
   end
@@ -1735,59 +1765,72 @@ defmodule Tightbeam.Escalation do
     returned_at = now()
 
     {:ok, result} =
-      DB.transaction(db, fn txn ->
-        before = request_in_txn(txn, request.id)
+      DB.transaction_then(
+        db,
+        fn txn ->
+          before = request_in_txn(txn, request.id)
 
-        Txn.q(
-          txn,
-          """
-          UPDATE decision_requests
-          SET status = 'returned', returnedBy = ?2, returnReason = ?3, returnedAt = ?4
-          WHERE id = ?1 AND kind = 'agent' AND status = 'open'
-          """,
-          [request.id, returned_by, reason, returned_at]
-        )
-
-        if Txn.changes(txn) == 1 do
-          EventLog.lifecycle_in_txn(
+          Txn.q(
             txn,
-            "decision_request_returned",
-            request.id,
-            "by=#{returned_by} askedOf=#{request.expecter_session_key}"
+            """
+            UPDATE decision_requests
+            SET status = 'returned', returnedBy = ?2, returnReason = ?3, returnedAt = ?4
+            WHERE id = ?1 AND kind = 'agent' AND status = 'open'
+            """,
+            [request.id, returned_by, reason, returned_at]
           )
 
-          Wakes.schedule_in_txn(txn, %{
-            session_key: request.current_raiser_session_key,
-            origin: "process:tightbeam",
-            prompt: return_notification(request, reason, returned_by),
-            due_at: returned_at,
-            target_gate: 0
-          })
-
-          returned = request_in_txn(txn, request.id)
-          Publisher.maybe_accepted_in_txn(txn, call, returned)
-
-          returned =
-            publish_decision_transition_in_txn(
+          if Txn.changes(txn) == 1 do
+            EventLog.lifecycle_in_txn(
               txn,
-              before,
-              returned,
-              Map.get(call, :firehose_hub, Hub)
+              "decision_request_returned",
+              request.id,
+              "by=#{returned_by} askedOf=#{request.expecter_session_key}"
             )
 
-          returned
-        else
-          current = request_in_txn(txn, request.id)
+            Wakes.schedule_in_txn(txn, %{
+              session_key: request.current_raiser_session_key,
+              origin: "process:tightbeam",
+              prompt: return_notification(request, reason, returned_by),
+              due_at: returned_at,
+              target_gate: 0
+            })
 
-          if current.status == "returned" and current.returned_by == returned_by and
-               current.return_reason == reason do
-            Publisher.maybe_observed_accepted_in_txn(txn, call)
-            current
+            returned = request_in_txn(txn, request.id)
+            Publisher.maybe_accepted_in_txn(txn, call, returned)
+
+            returned =
+              publish_decision_transition_in_txn(
+                txn,
+                before,
+                returned,
+                Map.get(call, :firehose_hub, Hub)
+              )
+
+            DB.record_row_commit(
+              txn,
+              decision_transition(before, "open", "returned", returned_by, "return")
+            )
+
+            returned
           else
-            error("not_open", "decision request is not open")
+            current = request_in_txn(txn, request.id)
+
+            if current.status == "returned" and current.returned_by == returned_by and
+                 current.return_reason == reason do
+              Publisher.maybe_observed_accepted_in_txn(txn, call)
+              current
+            else
+              error("not_open", "decision request is not open")
+            end
           end
-        end
-      end)
+        end,
+        fn txn, result ->
+          Wakes.row_commit_in_txn(txn, [])
+          result
+        end,
+        data_kind: "row-commit-effects"
+      )
 
     result
   end
@@ -1943,7 +1986,8 @@ defmodule Tightbeam.Escalation do
         fn txn, consumed? ->
           Tightbeam.Wakes.row_commit_in_txn(txn, DB.take_row_commits(txn))
           consumed?
-        end
+        end,
+        data_kind: "row-commit-effects"
       )
 
     consumed?
@@ -2139,55 +2183,7 @@ defmodule Tightbeam.Escalation do
       DB.transaction_then(
         db,
         fn txn ->
-          rows =
-            Txn.q(
-              txn,
-              "SELECT id, ownerUserId, context FROM decision_requests WHERE COALESCE(currentRaiserSessionKey,raiserSessionKey) = ?1 AND kind != 'operator' AND status = 'open'",
-              [session_key]
-            )
-            |> Enum.reject(fn [_id, _owner_user_id, context] ->
-              match?(%{"verb" => "cannot-proceed"}, decode_json_safe(context))
-            end)
-
-          withdrawn_rows =
-            Enum.filter(rows, fn [id, _owner_user_id, _context] ->
-              Txn.exec(txn, "SAVEPOINT retired_request")
-
-              try do
-                request = request_in_txn(txn, id)
-
-                Txn.q(
-                  txn,
-                  "UPDATE decision_requests SET status = 'withdrawn', withdrawnBy = 'process:tightbeam', withdrawnReason = 'raiser-retired', withdrawnAt = ?2 WHERE id = ?1 AND status = 'open'",
-                  [id, at]
-                )
-
-                if Txn.changes(txn) == 1 do
-                  withdrawn = request_in_txn(txn, id)
-                  _withdrawn = publish_decision_transition_in_txn(txn, request, withdrawn)
-
-                  EventLog.lifecycle_in_txn(
-                    txn,
-                    "decision_request_withdrawn",
-                    id,
-                    "by=process:tightbeam reason=raiser-retired"
-                  )
-                end
-
-                Txn.exec(txn, "RELEASE retired_request")
-                true
-              rescue
-                error ->
-                  Txn.exec(txn, "ROLLBACK TO retired_request")
-                  Txn.exec(txn, "RELEASE retired_request")
-
-                  Logger.warning(
-                    "decision request #{id} withdrawal unresolved: #{Exception.message(error)}"
-                  )
-
-                  false
-              end
-            end)
+          withdraw_retiring_requests_in_txn(txn, session_key, at)
 
           waivers =
             Txn.q(
@@ -2208,24 +2204,83 @@ defmodule Tightbeam.Escalation do
             end
           end)
 
-          Enum.map(withdrawn_rows, fn [id, owner_user_id, _context] ->
-            decision_transition(
-              %{id: id, owner_user_id: owner_user_id},
-              "open",
-              "withdrawn",
-              "process:tightbeam",
-              "retire"
-            )
-          end)
-        end,
-        fn txn, transitions ->
-          Tightbeam.Wakes.row_commit_in_txn(txn, transitions)
           :ok
         end,
-        fallback: fn _transitions -> :ok end
+        fn txn, :ok -> Tightbeam.Wakes.row_commit_in_txn(txn, []) end,
+        fallback: fn :ok -> :ok end,
+        data_kind: "row-commit-effects"
       )
 
     :ok
+  end
+
+  @doc false
+  def withdraw_retiring_requests_in_txn(%Txn{} = txn, session_key, at) do
+    txn
+    |> withdraw_requests_in_txn(session_key, at)
+    |> Enum.each(&DB.record_row_commit(txn, &1))
+  end
+
+  defp withdraw_requests_in_txn(txn, session_key, at) do
+    rows =
+      Txn.q(
+        txn,
+        "SELECT id, ownerUserId, context FROM decision_requests WHERE COALESCE(currentRaiserSessionKey,raiserSessionKey) = ?1 AND kind != 'operator' AND status = 'open'",
+        [session_key]
+      )
+      |> Enum.reject(fn [_id, _owner_user_id, context] ->
+        match?(%{"verb" => "cannot-proceed"}, decode_json_safe(context))
+      end)
+
+    withdrawn_rows =
+      Enum.filter(rows, fn [id, _owner_user_id, _context] ->
+        Txn.exec(txn, "SAVEPOINT retired_request")
+
+        try do
+          request = request_in_txn(txn, id)
+
+          Txn.q(
+            txn,
+            "UPDATE decision_requests SET status = 'withdrawn', withdrawnBy = 'process:tightbeam', withdrawnReason = 'raiser-retired', withdrawnAt = ?2 WHERE id = ?1 AND status = 'open'",
+            [id, at]
+          )
+
+          if Txn.changes(txn) == 1 do
+            withdrawn = request_in_txn(txn, id)
+            _withdrawn = publish_decision_transition_in_txn(txn, request, withdrawn)
+
+            EventLog.lifecycle_in_txn(
+              txn,
+              "decision_request_withdrawn",
+              id,
+              "by=process:tightbeam reason=raiser-retired"
+            )
+          end
+
+          Txn.exec(txn, "RELEASE retired_request")
+          true
+        rescue
+          error ->
+            Txn.exec(txn, "ROLLBACK TO retired_request")
+            Txn.exec(txn, "RELEASE retired_request")
+
+            Logger.warning(
+              "decision request #{id} withdrawal unresolved: #{Exception.message(error)}"
+            )
+
+            false
+        end
+      end)
+
+    Enum.map(withdrawn_rows, fn [id, owner_user_id, _context] ->
+      decision_transition(
+        %{id: id, owner_user_id: owner_user_id},
+        "open",
+        "withdrawn",
+        "process:tightbeam",
+        "retire"
+      )
+    end)
   end
 
   @doc """
@@ -2525,6 +2580,7 @@ defmodule Tightbeam.Escalation do
   @spec publish_decision_transition_in_txn(Txn.t(), map() | nil, map(), term()) :: map()
   def publish_decision_transition_in_txn(%Txn{} = txn, before, after_row, hub \\ Hub) do
     after_row = request_in_txn(txn, after_row.id)
+    publish_lifecycle_transition_in_txn(txn, before, after_row, hub)
 
     if before && before.status == "open" && after_row.status != "open" do
       Wakes.clear_decision_request_notice_in_txn(txn, after_row.id)
@@ -2553,6 +2609,8 @@ defmodule Tightbeam.Escalation do
           %{"decisionRequestId" => after_row.id},
           hub
         )
+
+        publish_wait_source_in_txn(txn, after_row)
       else
         if before_item != after_item do
           raise DB.Error, message: "invalid decision request public transition"
@@ -2565,6 +2623,108 @@ defmodule Tightbeam.Escalation do
     else
       after_row
     end
+  end
+
+  defp publish_lifecycle_transition_in_txn(txn, before, request, hub \\ Hub) do
+    if is_nil(before) or before.status != request.status or
+         (request.kind == "effort" and before.row_version != request.row_version) do
+      work_item_id = lifecycle_assignment_work_item(txn, request)
+
+      context_work_item_id =
+        case request.context do
+          %{"workItemId" => id} -> id
+          _ -> nil
+        end
+
+      refs =
+        %{
+          "decisionRequestId" => request.id,
+          "assignmentId" => request.assignment_id,
+          "workItemId" => work_item_id || context_work_item_id
+        }
+        |> Map.reject(fn {_key, value} -> not (is_binary(value) and value != "") end)
+
+      Publisher.decision_lifecycle_in_txn(
+        txn,
+        hub,
+        request.row_version,
+        now(),
+        refs,
+        request.kind,
+        request.status,
+        lifecycle_audience(request)
+      )
+    end
+
+    :ok
+  end
+
+  defp lifecycle_assignment_work_item(
+         _txn,
+         %{kind: "statute", context: %{"sourceUnavailable" => true}}
+       ),
+       do: nil
+
+  defp lifecycle_assignment_work_item(_txn, %{assignment_id: nil}), do: nil
+
+  defp lifecycle_assignment_work_item(txn, %{assignment_id: id, kind: kind}) do
+    case Txn.q(txn, "SELECT workItemId FROM assignments WHERE id = ?1", [id]) do
+      [[work_item_id]] -> work_item_id
+      [] -> nil
+    end
+  rescue
+    error in [DB.Error, MatchError] ->
+      # A statute can file precisely because assignment lookup failed. Optional
+      # event enrichment must not abort the decision that reports that failure.
+      unavailable? =
+        case error do
+          %DB.Error{message: "no such table: assignments"} -> true
+          %MatchError{term: {:error, "no such table: assignments"}} -> true
+          _ -> false
+        end
+
+      if kind == "statute" and unavailable? do
+        Logger.warning("Decision lifecycle event could not resolve its assignment work item")
+        nil
+      else
+        reraise error, __STACKTRACE__
+      end
+  end
+
+  defp lifecycle_audience(request) do
+    owner = {:owner, request.owner_user_id}
+
+    raiser =
+      case request.raiser_id do
+        "user:" <> user -> [{:user, user}]
+        "session:" <> session -> [{:session, session}]
+        _ -> []
+      end
+
+    expecters = [
+      {:user, request.expecter_user_id},
+      {:session, request.current_expecter_session_key}
+    ]
+
+    case request.kind do
+      "operator" -> [owner]
+      "statute" -> [owner | raiser]
+      "effort" -> expecters
+      "agent" -> [owner | raiser ++ expecters]
+    end
+    |> Enum.filter(fn {_kind, id} -> is_binary(id) and id != "" end)
+  end
+
+  @doc false
+  # A failed rail source lookup must remain reportable without repeating it.
+  def publish_wait_source_in_txn(_txn, %{context: %{"sourceUnavailable" => true}}), do: :ok
+
+  def publish_wait_source_in_txn(txn, request) do
+    Tightbeam.WaitLinks.publish_source_change_in_txn(
+      txn,
+      if(is_map(request.context), do: request.context["workItemId"], else: nil),
+      request.assignment_id
+    )
   end
 
   defp restore_decision_revision_in_txn(_txn, nil, _after_row), do: :ok
@@ -2902,7 +3062,8 @@ defmodule Tightbeam.Escalation do
     deadline_at = if ask.deadline_ms, do: raised_at + ask.deadline_ms
 
     if ask.supersedes do
-      terminal_test_step(opts, :before_terminal_cas)
+      previous = request_in_txn(txn, ask.supersedes)
+      observe_terminal_step(opts, :before_terminal_cas)
 
       Txn.q(
         txn,
@@ -2914,6 +3075,7 @@ defmodule Tightbeam.Escalation do
         do: raise(DB.Error, message: "operator supersede lost its open-row CAS")
 
       Wakes.clear_decision_request_notice_in_txn(txn, ask.supersedes)
+      publish_lifecycle_transition_in_txn(txn, previous, request_in_txn(txn, ask.supersedes))
     end
 
     Txn.q(
@@ -2941,6 +3103,9 @@ defmodule Tightbeam.Escalation do
 
     request = request_in_txn(txn, request_id)
 
+    publish_lifecycle_transition_in_txn(txn, nil, request)
+    publish_wait_source_in_txn(txn, request)
+    if ask.supersedes, do: publish_wait_source_in_txn(txn, request_in_txn(txn, ask.supersedes))
     cause = if coordinator_request?(request), do: "coordinator-hold", else: "operator-ask"
     file_filing_fact_in_txn(txn, request, raiser_id, cause)
 
@@ -3132,8 +3297,8 @@ defmodule Tightbeam.Escalation do
 
       true ->
         with {:ok, notification_session, late?} <- ruling_recipient_in_txn(txn, request) do
-          terminal_test_step(opts, :after_load)
-          terminal_test_step(opts, :before_terminal_cas)
+          observe_terminal_step(opts, :after_load)
+          observe_terminal_step(opts, :before_terminal_cas)
           ruled_at = now()
 
           if notification_session do
@@ -3149,7 +3314,7 @@ defmodule Tightbeam.Escalation do
             })
           end
 
-          terminal_test_step(opts, :after_schedule)
+          observe_terminal_step(opts, :after_schedule)
 
           %{fact_id: fact_id} =
             ConditionFacts.file_in_txn(txn, %{
@@ -3168,7 +3333,7 @@ defmodule Tightbeam.Escalation do
             })
           end
 
-          terminal_test_step(opts, :after_fact)
+          observe_terminal_step(opts, :after_fact)
 
           Txn.q(
             txn,
@@ -3189,7 +3354,7 @@ defmodule Tightbeam.Escalation do
           if Txn.changes(txn) != 1,
             do: raise(DB.Error, message: "operator ruling lost its open-row CAS")
 
-          terminal_test_step(opts, :after_cas)
+          observe_terminal_step(opts, :after_cas)
 
           EventLog.lifecycle_in_txn(
             txn,
@@ -3198,7 +3363,7 @@ defmodule Tightbeam.Escalation do
             "by=#{ruled_by} decision=#{decision} factId=#{fact_id} mode=#{answer.mode} via=#{via || "direct"}"
           )
 
-          terminal_test_step(opts, :after_event)
+          observe_terminal_step(opts, :after_event)
 
           if coordinator_request?(request) do
             Tightbeam.CoordinatorHoldDecisions.ruling_in_txn(txn, request, decision, ruled_at)
@@ -3208,8 +3373,10 @@ defmodule Tightbeam.Escalation do
 
           case validate_terminal_request_in_txn(txn, ruled) do
             %{failures: []} ->
-              terminal_test_step(opts, :after_validate)
+              observe_terminal_step(opts, :after_validate)
+              publish_lifecycle_transition_in_txn(txn, request, ruled)
               Wakes.clear_decision_request_notice_in_txn(txn, request.id)
+              publish_wait_source_in_txn(txn, ruled)
 
               {terminal_projection(ruled),
                if(coordinator_request?(ruled), do: nil, else: fact_id)}
@@ -3307,11 +3474,7 @@ defmodule Tightbeam.Escalation do
     else
       next_acc = [session_key | acc]
 
-      case Txn.q(
-             txn,
-             "SELECT ownerUserId, #{Org.current_parent_sql("sessions")} FROM sessions WHERE sessionKey = ?1",
-             [session_key]
-           ) do
+      case Tightbeam.SessionStore.owner_and_current_parent(txn, session_key) do
         [[owner_user_id, operational_parent]] ->
           next = operational_parent || Org.personal_session_key(owner_user_id)
 
@@ -3399,7 +3562,7 @@ defmodule Tightbeam.Escalation do
               error("not_open", "decision request is not open")
 
             true ->
-              terminal_test_step(opts, :before_terminal_cas)
+              observe_terminal_step(opts, :before_terminal_cas)
 
               Txn.q(
                 txn,
@@ -3419,6 +3582,8 @@ defmodule Tightbeam.Escalation do
 
               Wakes.clear_decision_request_notice_in_txn(txn, request.id)
               withdrawn = request_in_txn(txn, request.id)
+              publish_lifecycle_transition_in_txn(txn, request, withdrawn)
+              publish_wait_source_in_txn(txn, withdrawn)
               Publisher.maybe_accepted_in_txn(txn, call, withdrawn)
               withdrawn
           end
@@ -4234,6 +4399,11 @@ defmodule Tightbeam.Escalation do
             |> with_coordinator_details(txn, request)
           end
 
+        projection =
+          if surface == :detail,
+            do: Map.put(projection, :row_version, request.row_version),
+            else: projection
+
         case Map.get(fyis, request.id) do
           nil -> projection
           fyi -> Map.put(projection, :fyi, fyi)
@@ -4462,7 +4632,12 @@ defmodule Tightbeam.Escalation do
     }
   end
 
-  defp validate_terminal_request_in_txn(txn, request, event_counts \\ nil) do
+  defp validate_terminal_request_in_txn(
+         txn,
+         request,
+         event_counts \\ nil,
+         custody_history? \\ true
+       ) do
     unless Txn.q(txn, "SELECT schemaVersion FROM decision_request_terminal_epoch WHERE id=0") == [
              [@terminal_schema_version]
            ],
@@ -4499,7 +4674,7 @@ defmodule Tightbeam.Escalation do
 
     notification_count =
       if epoch == :post_activation,
-        do: terminal_notification_count_in_txn(txn, request),
+        do: terminal_notification_count_in_txn(txn, request, custody_history?),
         else: 0
 
     process_request? = coordinator_request?(request)
@@ -4761,7 +4936,11 @@ defmodule Tightbeam.Escalation do
   defp terminal_cardinality(count) when is_integer(count) and count > 1, do: "many"
   defp terminal_cardinality(_count), do: "unknown"
 
-  defp terminal_notification_count_in_txn(txn, %{raiser_id: @coordinator_raiser} = request) do
+  defp terminal_notification_count_in_txn(
+         txn,
+         %{raiser_id: @coordinator_raiser} = request,
+         _custody_history?
+       ) do
     [[count]] =
       Txn.q(
         txn,
@@ -4776,7 +4955,7 @@ defmodule Tightbeam.Escalation do
     count
   end
 
-  defp terminal_notification_count_in_txn(txn, request) do
+  defp terminal_notification_count_in_txn(txn, request, custody_history?) do
     {settlement_due_at, deadline_relative_due_at} = terminal_notification_due_at_contract(request)
 
     [[count]] =
@@ -4797,7 +4976,9 @@ defmodule Tightbeam.Escalation do
           AND ((state = 'pending' AND firedAt IS NULL AND firedBy IS NULL) OR
                (state = 'pending' AND firedAt IS NOT NULL AND firedBy = 'condition') OR
                (state = 'fired' AND firedAt IS NOT NULL AND firedBy = 'condition'))
-          AND ((?8 = 0 AND sessionKey = ?1) OR (?8 = 1 AND sessionKey != ?1))
+          AND ((?8 = 0 AND (sessionKey = ?1 OR
+                (state = 'fired' AND wakeId IN (SELECT value FROM json_each(?10)))))
+               OR (?8 = 1 AND sessionKey != ?1))
         """,
         [
           request.current_raiser_session_key,
@@ -4808,11 +4989,71 @@ defmodule Tightbeam.Escalation do
           settlement_due_at,
           request.ruled_via_session_key,
           if(late_route_marker_count_in_txn(txn, request.id) == 1, do: 1, else: 0),
-          deadline_relative_due_at
+          deadline_relative_due_at,
+          # The stamped predecessor activation predates custody/delivery linkage.
+          # Its original recipient checks remain exact; current reads always
+          # validate historical custody using the current schema contract.
+          JSON.encode!(
+            if(custody_history?,
+              do: terminal_historical_notification_ids_in_txn(txn, request),
+              else: []
+            )
+          )
         ]
       )
 
     count
+  end
+
+  # A delivered notice is immutable history. A later custody transfer changes
+  # the accountable raiser, not the recipient who actually received that notice.
+  # Accept that historical recipient only through the recorded decision moves.
+  defp terminal_historical_notification_ids_in_txn(txn, request) do
+    Txn.q(
+      txn,
+      """
+      SELECT w.wakeId,w.sessionKey,t.createdAt
+      FROM wakes w JOIN turns t ON t.seq=w.deliveredTurnSeq
+      WHERE w.conditionKind=?1 AND w.conditionScope=?2 AND w.state='fired'
+        AND w.firedAt IS NOT NULL AND t.sessionKey=w.sessionKey
+        AND w.sessionKey!=?3
+      """,
+      [@terminal_condition_kind, request.id, request.current_raiser_session_key]
+    )
+    |> Enum.filter(fn [_id, recipient, delivered_at] ->
+      moves =
+        Txn.q(
+          txn,
+          """
+          SELECT e.ts,json_extract(e.detail,'$.fromSessionKey'),
+                 json_extract(e.detail,'$.toSessionKey'),
+                 COALESCE(json_extract(b.value,'$.currentRaiserSessionKey'),json_extract(b.value,'$.raiserSessionKey')),
+                 COALESCE(json_extract(a.value,'$.currentRaiserSessionKey'),json_extract(a.value,'$.raiserSessionKey'))
+          FROM lifecycle_events e,
+               json_each(e.detail,'$.before.decisions') b,
+               json_each(e.detail,'$.after.decisions') a
+          WHERE e.kind='session_custody_transferred' AND e.ts>=?1
+            AND json_extract(b.value,'$.id')=?2 AND json_extract(a.value,'$.id')=?2
+            AND json_extract(b.value,'$.raiserSessionKey')=?3
+            AND json_extract(a.value,'$.raiserSessionKey')=?3
+            AND COALESCE(json_extract(b.value,'$.currentRaiserSessionKey'),json_extract(b.value,'$.raiserSessionKey'))
+                != COALESCE(json_extract(a.value,'$.currentRaiserSessionKey'),json_extract(a.value,'$.raiserSessionKey'))
+          ORDER BY e.id DESC
+          """,
+          [delivered_at, request.id, request.raiser_session_key]
+        )
+
+      moves != [] and
+        Enum.reduce_while(moves, request.current_raiser_session_key, fn
+          [at, from, to, from, to], current
+          when at > delivered_at and to == current and is_binary(from) ->
+            {:cont, from}
+
+          _, _ ->
+            {:halt, nil}
+        end) == recipient
+    end)
+    |> Enum.map(fn [id, _, _] -> id end)
   end
 
   # New rulings commit a wake that is immediately eligible for durable recovery.
@@ -4956,21 +5197,8 @@ defmodule Tightbeam.Escalation do
   defp non_blank?(value), do: is_binary(value) and String.trim(value) != ""
   defp normalized_text?(value), do: non_blank?(value) and String.trim(value) == value
 
-  defp terminal_test_step(opts, step) do
-    case Keyword.get(opts, :transaction_step_hook) do
-      {:raise, ^step, message} when is_binary(message) ->
-        raise message
-
-      {:block, ^step, observer, ready_tag, release_message} when is_pid(observer) ->
-        send(observer, {ready_tag, self()})
-
-        receive do
-          ^release_message -> :ok
-        end
-
-      _other ->
-        :ok
-    end
+  defp observe_terminal_step(opts, step) do
+    if observer = Keyword.get(opts, :transaction_step_hook), do: observer.(step)
   end
 
   defp canonical_principal?("user:" <> suffix), do: non_blank?(suffix)

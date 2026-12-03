@@ -54,6 +54,65 @@ defmodule Tightbeam.CredentialsTest do
     %{base: base}
   end
 
+  test "disabling accounts after native shared finish cannot expose an older credential", %{
+    base: base
+  } do
+    alias Tightbeam.{DB, Homes, ProviderAccounts, Schema}
+
+    previous = Application.fetch_env(:tightbeam, :provider_accounts_enabled)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, enabled} -> Application.put_env(:tightbeam, :provider_accounts_enabled, enabled)
+        :error -> Application.delete_env(:tightbeam, :provider_accounts_enabled)
+      end
+    end)
+
+    Application.put_env(:tightbeam, :provider_accounts_enabled, true)
+    db = start_supervised!({DB, path: ":memory:", name: :native_opt_out_db})
+    :ok = Schema.ensure_all(db)
+    host = "fixture-host"
+    status = start_supervised!({Agent, fn -> {"", 1} end})
+
+    server =
+      start_supervised!(
+        {Credentials,
+         name: :native_opt_out_credential_owner,
+         machine: host,
+         base_dir: base,
+         provider_accounts_db: db,
+         sh: fn _argv -> Agent.get(status, & &1) end}
+      )
+
+    assert {:ok, home, lease, "/fixture/claude"} =
+             Credentials.begin_native_claude_onboard(server, "/fixture/claude")
+
+    Agent.update(status, fn _ ->
+      {JSON.encode!(%{
+         "loggedIn" => true,
+         "authMethod" => "claude.ai",
+         "apiProvider" => "firstParty",
+         "configDirectory" => home
+       }), 0}
+    end)
+
+    assert :ok = Credentials.finish_native_claude_onboard(%{}, lease, server)
+    assert ProviderAccounts.committed_claude_home(db, host, "shared") == %{epoch: lease, path: home}
+
+    legacy = Path.join([Homes.home_path(base, host, :claude), ".tightbeam", "credential.json"])
+    refute File.exists?(legacy)
+
+    Application.put_env(:tightbeam, :provider_accounts_enabled, false)
+
+    assert_raise Schema.ShapeError, ~r/managed Claude home is committed/, fn ->
+      Schema.ensure_all(db)
+    end
+
+    assert File.dir?(home)
+    assert ProviderAccounts.committed_claude_home(db, host, "shared") == %{epoch: lease, path: home}
+    refute File.exists?(legacy)
+  end
+
   test "Cursor onboarding commands require the API-key ceremony" do
     assert Credentials.onboard_command(:cursor) ==
              "tightbeam onboard cursor --api-key"
@@ -1527,7 +1586,7 @@ defmodule Tightbeam.CredentialsTest do
 
       # The operator's credential stays where they put it: the substrate holds no
       # opinion about a vendor login, and reverting one silently resumes spend on
-      # an account the operator believes is disconnected (Mike, 2026-08-14).
+      # an account the operator believes is disconnected (the operator, 2026-08-14).
       assert File.read!(Path.join([ctx.base, "homes", "lab1", "codex", "auth.json"])) ==
                ~S({"token":"candidate"})
 

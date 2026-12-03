@@ -21,8 +21,8 @@ defmodule GuardCredentialTransition do
       Org.create(db, %{
         session_key: "k1",
         display_name: "Main",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "claude",
@@ -57,8 +57,8 @@ defmodule GuardCredentialTransition do
       Org.create(db, %{
         session_key: "agent:credential-first",
         display_name: "Credential first",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "codex",
@@ -70,8 +70,8 @@ defmodule GuardCredentialTransition do
       Org.create(db, %{
         session_key: "agent:credential-second",
         display_name: "Credential second",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "codex",
@@ -83,8 +83,8 @@ defmodule GuardCredentialTransition do
       Org.create(db, %{
         session_key: "agent:credential-fixture",
         display_name: "Credential fixture",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "fixture",
@@ -96,8 +96,8 @@ defmodule GuardCredentialTransition do
       Org.create(db, %{
         session_key: "agent:credential-pi-local",
         display_name: "Pi Spark",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "pi",
@@ -109,8 +109,8 @@ defmodule GuardCredentialTransition do
       Org.create(db, %{
         session_key: "agent:credential-pi-opencode",
         display_name: "Pi OpenCodeGo",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "pi",
@@ -118,11 +118,25 @@ defmodule GuardCredentialTransition do
         model: Model.new("gpt-5.6-luna")
       })
 
+    for provider <- ["local_openai", "opencode_go"] do
+      Org.create(db, %{
+        session_key: "agent:credential-other-host:#{provider}",
+        display_name: "Pi other host #{provider}",
+        owner_user_id: pi_opencode.owner_user_id,
+        origin: pi_opencode.origin,
+        archetype: "default",
+        host: "otherhost",
+        harness: "pi",
+        provider: provider,
+        model: Model.new("gpt-5.6-luna")
+      })
+    end
+
     Org.create(db, %{
       session_key: "agent:credential-nonmatching",
       display_name: "Credential nonmatching",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "claude",
@@ -133,7 +147,7 @@ defmodule GuardCredentialTransition do
     {:ok, _ref, nil} =
       ConnRegistry.register(Tightbeam.ConnRegistry, %{
         pid: self(),
-        user_id: "flynn",
+        user_id: "carla",
         device_id: "credential-emission-device",
         is_admin: false,
         subscriptions: MapSet.new(["chat"])
@@ -147,8 +161,8 @@ defmodule GuardCredentialTransition do
       Org.create(db, %{
         session_key: "agent:credential-late",
         display_name: "Credential late",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "codex",
@@ -297,7 +311,7 @@ defmodule GuardCredentialTransition do
         assert notice["class"] == "message.created"
         assert notice["refs"]["messageId"] == notice["payload"]["id"]
         assert notice["refs"]["sessionKey"] == notice["payload"]["sessionKey"]
-        assert notice["refs"]["ownerUserId"] == "flynn"
+        assert notice["refs"]["ownerUserId"] == "carla"
         assert notice["payload"]["sender"] == "process:tightbeam"
         refute JSON.encode!(notice) =~ "replacement"
         Hub.delivered(hub, self())

@@ -6,8 +6,9 @@ false = File.exists?(base)
 Application.put_env(:tightbeam, :autostart, false)
 Application.put_env(:tightbeam, :base_dir, base)
 import ExUnit.Assertions
-alias Tightbeam.{Artifacts, DB, Model, Org, Schema, StateResources}
+alias Tightbeam.{Artifacts, DB, Model, Org, Placement, Schema, StateResources, WorkspaceCleanup}
 alias Tightbeam.Firehose.Hub
+{:ok, _} = Task.Supervisor.start_link(name: Tightbeam.TurnTaskSupervisor)
 {:ok, hub} = Hub.start_link(name: Hub)
 
 {:ok, db} =
@@ -21,16 +22,16 @@ try do
   :ok =
     DB.execute(
       db,
-      "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('flynn',0,1),('linked',0,1)"
+      "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('carla',0,1),('linked',0,1)"
     )
 
   Org.create(db, %{
     session_key: "al_owner",
     display_name: "AL",
-    owner_user_id: "flynn",
-    origin: "user:flynn",
+    owner_user_id: "carla",
+    origin: "user:carla",
     archetype: "default",
-    host: "testhost",
+    host: Placement.local_host_name(),
     harness: "fixture",
     provider: "fixture_provider",
     model: Model.new("fixture-model")
@@ -39,10 +40,24 @@ try do
   :ok =
     DB.execute(
       db,
-      "INSERT INTO work_items(id,title,ownerUserId,createdByUser,createdAt) VALUES ('wi_al','AL','flynn','flynn',1)"
+      "INSERT INTO work_items(id,title,ownerUserId,createdByUser,createdAt) VALUES ('wi_al','AL','carla','carla',1)"
     )
 
-  :ok = Hub.register(Hub, self(), %{mode: :all, db: db, user_id: "flynn", is_admin: false})
+  :ok = Hub.register(Hub, self(), %{mode: :all, db: db, user_id: "carla", is_admin: false})
+
+  config = %{
+    db: db,
+    base_dir: base,
+    workspace_archive_reserve_bytes: 0,
+    workspace_archive_reserve_percent: 0,
+    workspace_cleanup_runner: &WorkspaceCleanup.system_runner/3
+  }
+
+  key = "al_owner"
+  work = Placement.workdir_path(config, Org.get(db, key))
+  File.mkdir_p!(work)
+  origin = Path.join(work, "result")
+  File.write!(origin, "archived bytes")
 
   row =
     Artifacts.record(db, %{
@@ -51,7 +66,7 @@ try do
       params: %{
         kind: "report",
         title: "AL",
-        origin_path: "synthetic-host:/unavailable/artifact",
+        origin_path: origin,
         work_item_id: "wi_al"
       }
     })
@@ -60,11 +75,11 @@ try do
   Hub.delivered(Hub, self())
   :ok = DB.execute(db, "UPDATE work_items SET ownerUserId='linked' WHERE id='wi_al'")
   :ok = GenServer.stop(hub)
-  work = Path.join(base, "synthetic-work")
-  File.mkdir_p!(work)
-
-  assert :ok =
-           Artifacts.archive_session(db, "al_owner", work, Path.join(base, "synthetic-archive"))
+  assert {:ok, _} = DB.query(db, "UPDATE sessions SET state='retired' WHERE sessionKey=?1", [key])
+  assert %{status: "completed"} = WorkspaceCleanup.process_session(config, db, key)
+  refute File.exists?(work)
+  assert File.read!(Artifacts.get(db, row.artifact_id).home) == "archived bytes"
+  assert Artifacts.release(db, row.artifact_id).state == "released"
 
   refute_receive {:firehose_notice, _}, 100
   :ok = GenServer.stop(db)
@@ -86,7 +101,7 @@ try do
         |> StateResources.artifact()
 
       assert restored["state"] == "released"
-      assert restored["rowVersion"] == 2
+      assert restored["rowVersion"] == 3
       assert old["rowVersion"] < restored["rowVersion"]
     end
 
@@ -115,7 +130,7 @@ try do
 
     assert {:error, %RuntimeError{message: "delete rollback"}} =
              DB.transaction(reopened, fn txn ->
-               assert Artifacts.reserve_version_in_txn(txn, row.artifact_id) == 3
+               assert Artifacts.reserve_version_in_txn(txn, row.artifact_id) == 4
                Txn.q(txn, "DELETE FROM artifacts WHERE artifactId=?1", [row.artifact_id])
                raise "delete rollback"
              end)
@@ -123,7 +138,7 @@ try do
     assert StateResources.query_artifact(reopened, row.artifact_id) == released
     :ok = DB.execute(reopened, "CREATE TEMP TABLE saved_artifact AS SELECT * FROM artifacts")
 
-    assert {:ok, 3} =
+    assert {:ok, 4} =
              DB.transaction(reopened, fn txn ->
                version = Artifacts.reserve_version_in_txn(txn, row.artifact_id)
                Txn.q(txn, "DELETE FROM artifacts WHERE artifactId=?1", [row.artifact_id])
@@ -132,14 +147,14 @@ try do
 
     assert StateResources.query_artifact(reopened, row.artifact_id) == nil
 
-    assert {:ok, [[3]]} =
+    assert {:ok, [[4]]} =
              DB.query(
                reopened,
                "SELECT rowVersion FROM artifact_version_floors WHERE artifactId=?1",
                [row.artifact_id]
              )
 
-    assert {:ok, 4} =
+    assert {:ok, 5} =
              DB.transaction(reopened, fn txn ->
                version = Artifacts.reserve_version_in_txn(txn, row.artifact_id)
                Txn.q(txn, "INSERT INTO artifacts SELECT * FROM saved_artifact")
@@ -147,13 +162,13 @@ try do
              end)
 
     recreated = StateResources.query_artifact(reopened, row.artifact_id)
-    assert recreated.row_version == 4
-    buffered = [{:upsert, released.row_version, released}, {:delete, 3, nil}]
+    assert recreated.row_version == 5
+    buffered = [{:upsert, released.row_version, released}, {:delete, 4, nil}]
 
-    assert Enum.reduce(buffered, {4, recreated}, fn {_op, version, payload},
+    assert Enum.reduce(buffered, {5, recreated}, fn {_op, version, payload},
                                                     {seen, _} = current ->
              if version > seen, do: {version, payload}, else: current
-           end) == {4, recreated}
+           end) == {5, recreated}
 
     assert File.read!(Path.join(base, "build-owner.json")) == marker
   after
@@ -166,7 +181,7 @@ try do
   try do
     :ok = Schema.ensure_all(final_db)
     :ok = DB.assert_base_admitted!(final_db, base)
-    assert StateResources.query_artifact(final_db, row.artifact_id).row_version == 4
+    assert StateResources.query_artifact(final_db, row.artifact_id).row_version == 5
     assert File.read!(Path.join(base, "build-owner.json")) == marker
   after
     GenServer.stop(final_db)

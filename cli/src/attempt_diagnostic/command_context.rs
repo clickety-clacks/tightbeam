@@ -50,7 +50,9 @@ impl CommandContext {
             // dedicated transport callers are explicitly integrated.
             IdentityCurrent
             | GithubAuthCheck { .. }
+            | Capacity { .. }
             | SessionConnect { .. }
+            | DecisionWatch { .. }
             | SessionDiagnose { .. } => {
                 return None;
             }
@@ -87,6 +89,7 @@ impl CommandContext {
             HarklightFollow { .. } => ("cli.harklight_follow", DispatchPath),
             HarklightBriefingsCatchup { .. } => ("cli.harklight_briefings_catchup", DispatchPath),
             HarklightRetry { .. } => ("cli.harklight_retry", DispatchPath),
+            Described { .. } => ("cli.described", DispatchPath),
             ArtifactContentFetch { .. } => ("cli.artifact_content_fetch", DispatchPath),
             ArtifactContentPromote { .. } => ("cli.artifact_content_promote", DispatchPath),
             ArtifactContentCapacity { .. } => ("cli.artifact_content_capacity", DispatchPath),
@@ -110,6 +113,9 @@ impl CommandContext {
             // Current spelling changed; preserve the existing operation.
             Return { .. } => ("cli.return_request", DispatchPath),
             OperatorAsk { .. } => ("cli.operator_ask", DispatchPath),
+            SavedRuleSet { .. } => ("cli.rule_set", DispatchPath),
+            SavedRuleWithdraw { .. } => ("cli.rule_withdraw", DispatchPath),
+            SavedRuleShow { .. } => ("cli.rule_show", DispatchPath),
             OperatorRule { .. } => ("cli.operator_rule", DispatchPath),
             OperatorWithdraw { .. } => ("cli.operator_withdraw", DispatchPath),
             DecisionRequests { .. } => ("cli.decision_requests", DispatchPath),
@@ -126,6 +132,8 @@ impl CommandContext {
             WorkItemCreate { .. } => ("cli.work_item_create", DispatchPath),
             WorkItemHandoff { .. } => ("cli.work_item_handoff", DispatchPath),
             WorkItemUpdate { .. } => ("cli.work_item_update", DispatchPath),
+            WorkItemWait { .. } => ("cli.work_item_wait", DispatchPath),
+            WorkItemWaitWithdraw { .. } => ("cli.work_item_wait_withdraw", DispatchPath),
             WorkItemGet { .. } => ("cli.work_item_get", DispatchPath),
             WorkItemTrace { .. } => ("cli.work_item_trace", DispatchPath),
             Attend { .. } => ("cli.attend", DispatchPath),
@@ -150,6 +158,7 @@ impl CommandContext {
             AssignmentGet { .. } => ("cli.assignment_get", DispatchPath),
             Assignments { .. } => ("cli.assignments", DispatchPath),
             CancelWake { .. } => ("cli.cancel_wake", DispatchPath),
+            ResumeClaim { .. } => ("cli.resume_claim", DispatchPath),
             SettleTurn { .. } => ("cli.settle_turn", Requests::VersionAndDispatch),
             IdentityEdit { .. } => ("cli.identity_edit", DispatchPath),
             SubtreeGuidanceSet { .. } => ("cli.subtree_guidance_set", DispatchPath),
@@ -177,6 +186,7 @@ impl CommandContext {
             IdentityApply { .. } => ("cli.identity_apply", DispatchPath),
             Onboard { .. } => ("cli.onboard", CatalogAndDispatch),
             AddUser { .. } => ("cli.add_user", DispatchPath),
+            HolderProdReport { .. } => ("cli.holder_prod_report", DispatchPath),
             ConfigGet { .. } => ("cli.config_get", DispatchPath),
             ConfigSet { .. } => ("cli.config_set", DispatchPath),
             HostEnvSet { .. } => ("cli.host_env_set", DispatchPath),
@@ -341,7 +351,14 @@ fn dispatch_effect(command: &Command) -> EffectContract {
         };
     }
     match command {
-        IdentityCurrent | GithubAuthCheck { .. } | SessionConnect { .. } => Unknown,
+        IdentityCurrent
+        | GithubAuthCheck { .. }
+        | SessionConnect { .. }
+        | DecisionWatch { .. }
+        | Capacity { .. } => Unknown,
+        // A described command's description does not yet say whether retrying it
+        // is safe, so it gets no retry advice.
+        Described { .. } => Unknown,
         PeopleMessage { verb, params } => match verb.as_str() {
             "people-status" | "people-collect" | "people-lookup" | "people-wait" => Read,
             "people-report" | "people-event" => WriteWithExistingIdempotency,
@@ -355,6 +372,7 @@ fn dispatch_effect(command: &Command) -> EffectContract {
         | ArtifactContentFetch { .. }
         | ArtifactContentCapacity { .. }
         | Artifacts { .. }
+        | SavedRuleShow { .. }
         | FactDemand { .. }
         | FactProducers { .. }
         | List { .. }
@@ -382,6 +400,7 @@ fn dispatch_effect(command: &Command) -> EffectContract {
         | SentinelDemand { .. }
         | SentinelSubscriptions { .. }
         | SentinelEnvList { .. }
+        | HolderProdReport { .. }
         | ConfigGet { .. }
         | HostEnvList { .. }
         | HarnessProcesses { .. }
@@ -394,7 +413,7 @@ fn dispatch_effect(command: &Command) -> EffectContract {
         // guarded operation itself reports already-settled on a repeat.
         HarnessProcessSettle { .. } => WriteWithoutIdempotency,
 
-        HarklightAck { .. } => WriteWithoutIdempotency,
+        HarklightAck { .. } | ResumeClaim { .. } => WriteWithoutIdempotency,
 
         HarklightReply { op_id, .. } | HarklightResult { op_id, .. } => {
             keyed_write(op_id.as_deref())
@@ -512,12 +531,16 @@ fn dispatch_effect(command: &Command) -> EffectContract {
         | Return { .. }
         | OperatorAsk { .. }
         | OperatorRule { .. }
+        | SavedRuleSet { .. }
+        | SavedRuleWithdraw { .. }
         | OperatorWithdraw { .. }
         | AssignmentStopTurn { .. }
         | CancelTurn { .. }
         | RevokeAssignment { .. }
         | AssignmentOpenerAccept { .. }
         | ReopenAssignment { .. }
+        | WorkItemWait { .. }
+        | WorkItemWaitWithdraw { .. }
         | WorkItemUpdate { .. }
         | Attend { .. }
         | WorkItemIcebox { .. }
@@ -739,6 +762,7 @@ mod tests {
             title: None,
             delivery_owner: "PRIVATE_OWNER".into(),
             brief: "PRIVATE_BRIEF".into(),
+            assignment_id: Some("PRIVATE_ASSIGNMENT".into()),
         };
         let context = CommandContext::for_command(&command).unwrap();
         assert_eq!(
@@ -757,6 +781,7 @@ mod tests {
         assert!(!debug.contains("PRIVATE_ITEM"));
         assert!(!debug.contains("PRIVATE_OWNER"));
         assert!(!debug.contains("PRIVATE_BRIEF"));
+        assert!(!debug.contains("PRIVATE_ASSIGNMENT"));
     }
 
     #[test]
@@ -1056,7 +1081,7 @@ mod tests {
                     identity: identity.clone(),
                     event: "sample/demo/ping".into(),
                     key: "PRIVATE_EVENT_KEY".into(),
-                    details: vec!["channel=!a:x".into(), "who=@mike:x".into()],
+                    details: vec!["channel=!a:x".into(), "who=@nora:x".into()],
                 },
                 "cli.sentinel_post",
                 "sentinel-post",

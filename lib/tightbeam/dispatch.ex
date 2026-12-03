@@ -40,7 +40,7 @@ defmodule Tightbeam.Dispatch do
   }
 
   @typedoc """
-  A verb call. `origin` is WHO (\"user:flynn\" | \"agent:<handle>\") — never
+  A verb call. `origin` is WHO (\"user:carla\" | \"agent:<handle>\") — never
   trusted from params, always set by the transport from its authenticated
   identity. `session_key` is the TARGET (nil for verbs without one).
   """
@@ -67,7 +67,7 @@ defmodule Tightbeam.Dispatch do
   @type handlers :: %{optional(String.t()) => handler()}
 
   @read_verbs ~w(facts-read fact-demand fact-producers artifact-content-fetch artifact-content-capacity artifact-get artifacts mementos decision-requests
-    decision-request host-env-list sentinel-list sentinel-events sentinel-subscriptions identity-status kungfu-list harness-processes
+    decision-request holder-prod-report host-env-list sentinel-list sentinel-events sentinel-subscriptions identity-status kungfu-list harness-processes
     role-list breathing work-item-get work-item-trace transcript execution-map execution-map-select
     toplines topline topline-placement-list work-item-list attests check-attest assignment-get assignments inspect
     harness-health-evidence-other people-wait)
@@ -596,7 +596,10 @@ defmodule Tightbeam.Dispatch do
           )
         end
       rescue
-        _ -> Logger.warning("dispatch audit for #{verb} could not be recorded")
+        error ->
+          Logger.warning(
+            "dispatch audit callback failed: " <> ErrorDiagnostic.log_summary(:error, error)
+          )
       end
 
       :ok

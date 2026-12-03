@@ -10,7 +10,6 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
     Id,
     Org,
     Placement,
-    RateLimitReset,
     Wakes
   }
 
@@ -97,7 +96,8 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
              # Filing is committed before any elected rule evaluates its consequence.
              Wakes.row_commit_in_txn(txn, [])
              due_at
-           end
+           end,
+           data_kind: "row-commit-effects"
          ) do
       {:ok, due_at} -> due_at
       {:error, error} -> raise error
@@ -316,7 +316,7 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
         model_hold: model_hold,
         sources: sources,
         incident_id: incident_id,
-        model_reset: model_reset(cause, observed_at),
+        model_reset: Tightbeam.Harness.legacy_reset_deadline(harness, cause, observed_at),
         coordinator: coordinator_label(owner, key, Map.get(catalog, archetype))
       }
     end)
@@ -333,17 +333,6 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
       end
     end
   end
-
-  defp model_reset(cause, observed_at) when is_binary(cause) do
-    evidence = cause |> String.split(" reason=", parts: 2) |> List.last()
-
-    case JSON.decode(evidence) do
-      {:ok, evidence} -> RateLimitReset.from_error(evidence, observed_at)
-      _ -> nil
-    end
-  end
-
-  defp model_reset(_cause, _at), do: nil
 
   defp question(txn, owner, coordinators, held, retryable) do
     roles = coordinators |> Enum.map(& &1.coordinator) |> Enum.uniq() |> Enum.join(", ")

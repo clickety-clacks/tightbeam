@@ -1152,7 +1152,8 @@ defmodule Tightbeam.Harness.Codex do
       adapter_version: @adapter_version,
       source: source,
       patched: patch_adapter_source(source),
-      remote_patch_detail: "; codex adapter patched",
+      local_patch_detail: "; codex adapter patch applied",
+      remote_patch_detail: "; codex adapter patch applied",
       session_meta: %{},
       cli_name: "codex",
       cli_version: "codex vector 1.0",
@@ -1550,9 +1551,15 @@ defmodule Tightbeam.Harness.Codex do
 
     command = "node -e " <> Support.shell_quote(script)
 
-    case target.sh.(Support.catalog_probe_argv(target.host_config.ssh, command)) do
-      {_output, 0} -> {:ok, detail <> "; codex adapter patched"}
-      {output, _exit} -> {:error, %{code: "host_unready", message: String.trim(output)}}
-    end
+    target.host_config.ssh
+    |> Support.catalog_probe_argv(command)
+    |> then(target.sh)
+    |> AdapterPatch.remote_result(detail, "codex")
   end
+
+  @impl true
+  def failure_evidence(%{"data" => %{"codexErrorInfo" => "usageLimitExceeded"}}, _context),
+    do: %{class: "rate-limit-dead", authoritative?: true}
+
+  def failure_evidence(_reason, _context), do: %{}
 end

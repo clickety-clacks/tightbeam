@@ -15,20 +15,29 @@ use `npx tightbeam@latest` to explicitly select npm's latest tag.
 
 ## Release publication
 
-The stable GitHub release workflow publishes the matching npm tarball and
-updates the tap from the published archives' verified checksums. Candidates
-only render and dry-run the npm package.
+Candidate workflows render and dry-run the npm package. After an approved
+release soak, **publish-release.yml** stages the exact GitHub assets as a public
+prerelease and publishes the sealed npm tarball under a per-release candidate
+tag. npm writes use the source repository's **NPM_TOKEN** Actions secret.
+For an approved stage dispatch, set `publication_confirmation` to
+`stage:<release-tag>:<full-candidate-sha>`.
 
-Configure the source repository's Actions secret **HOMEBREW_TAP_TOKEN** with
-Contents read/write access to the tap. For the first release, configure
-**NPM_TOKEN** with an npm token that can create the public package and publish
-with 2FA bypass. For subsequent releases, configure GitHub Actions Trusted
-Publishing on the npm package for owner **clickety-clacks**, repository
-**tightbeam**, workflow **publish-release.yml**, with direct publish enabled.
-Trusted Publishing can replace the npm token after the bootstrap release.
+Use the successful stage run's sealed formula for the separately authorized
+tap update. Record the exact tap main commit. The new formula and exact npm
+version are publicly installable at this point. GitHub and npm `latest` still
+refer to their previous releases.
 
-If GitHub publication succeeds and distribution fails, correct the cause and
-rerun the failed job in the same release workflow within the 30-day artifact retention window. The job verifies the exact
-release is still GitHub's latest, accepts an existing npm version only if its
-tarball integrity matches, and verifies npm latest and the remote tap after
-updating them.
+Dispatch the promotion phase with the successful stage run ID and tap
+commit, and set `publication_confirmation` to
+`promote:<release-tag>:<full-candidate-sha>:<stage-run-id>:<tap-commit>`.
+These confirmations bind the requested inputs to each phase. Follow the
+release approval process before dispatch. For each phase provide the SHA-256
+of its separately approved release receipt and the approved UTC epoch window
+in `START:EXPIRY` form. Retries use the same approval and stop after expiry.
+The promotion phase verifies both
+public installers against the exact candidate,
+promotes the same GitHub release, and then advances npm `latest`. Keep the
+original stage and verification receipts. Within their 30-day retention
+window, rerun failed jobs to resume. A retry verifies any state already
+published and refuses mismatched bytes, unexpected tap state or a different
+latest release. Keep partial or mismatched releases in place for review.

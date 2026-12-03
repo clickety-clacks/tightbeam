@@ -59,6 +59,18 @@ defmodule Tightbeam.HarnessProcess do
   );
   """
 
+  # Additive ownership evidence. An existing fence without a row here has
+  # unknown provenance, so a timer alone cannot release it.
+  @fence_owners_ddl """
+  CREATE TABLE IF NOT EXISTS harness_park_fence_owners (
+    adapterKey TEXT PRIMARY KEY REFERENCES harness_park_fences(adapterKey) ON DELETE CASCADE,
+    closePending INTEGER NOT NULL DEFAULT 0 CHECK (closePending IN (0,1))
+  );
+  """
+
+  @doc false
+  def ensure_fence_owners_schema(db), do: DB.execute(db, @fence_owners_ddl)
+
   @type row :: %{
           launch_id: String.t(),
           adapter_key: String.t(),
@@ -118,6 +130,7 @@ defmodule Tightbeam.HarnessProcess do
         else: @ddl
 
     DB.Txn.exec(txn, ddl)
+    if version == :current, do: DB.Txn.exec(txn, @fence_owners_ddl)
 
     DB.Txn.exec(
       txn,
@@ -129,7 +142,10 @@ defmodule Tightbeam.HarnessProcess do
 
   @doc "Insert the durable launch event and wrap the target command to record its identity."
   @spec prepare_launch(keyword(), DB.server(), tuple()) :: keyword()
-  def prepare_launch(opts, db, {harness, preset, host} = key) do
+  def prepare_launch(opts, db, key), do: prepare_launch(opts, db, key, nil)
+
+  @doc false
+  def prepare_launch(opts, db, {harness, preset, host} = key, writer_deadline) do
     launch_id = Id.ulid()
     ssh = Keyword.get(opts, :process_ssh)
     helper_path = Keyword.fetch!(opts, :process_helper)
@@ -142,6 +158,7 @@ defmodule Tightbeam.HarnessProcess do
 
     identity_path = Path.join([root, "harness-processes", launch_id <> ".identity"])
     dedicated_cursor? = Keyword.get(opts, :cursor_execution_identity, false)
+    writer_lock = Keyword.get(opts, :account_writer_lock)
 
     preparation_boot =
       if is_nil(ssh) do
@@ -159,58 +176,77 @@ defmodule Tightbeam.HarnessProcess do
       if dedicated_cursor?, do: File.chmod!(Path.dirname(identity_path), 0o2770)
     end
 
-    case DB.transaction(db, fn txn ->
-           case DB.Txn.q(
-                  txn,
-                  """
-                  SELECT 1 FROM harness_processes
-                   WHERE adapterKey = ?1
-                     AND state IN ('launching','running','park_requested','kill_failed')
-                     AND resolvedAt IS NULL
-                  UNION ALL
-                  SELECT 1 FROM harness_park_fences WHERE adapterKey = ?1
-                  LIMIT 1
-                  """,
-                  [key_name(key)]
-                ) do
-             [] ->
-               [[launch_sequence]] =
-                 DB.Txn.q(
-                   txn,
-                   "SELECT COALESCE(MAX(launchSequence), 0) + 1 FROM harness_processes"
-                 )
+    if is_nil(writer_deadline) do
+      reconcile_writer(db, key, opts)
+    end
 
-               DB.Txn.q(
-                 txn,
-                 """
-                 INSERT INTO harness_processes
-                   (launchId, adapterKey, harness, preset, host, ssh, helperPath,
-                    identityPath, launchSequence, state, createdAt, preparationBootIdentity)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'launching', ?10, ?11)
-                 """,
-                 [
-                   launch_id,
-                   key_name(key),
-                   to_string(harness),
-                   preset,
-                   host,
-                   ssh,
-                   helper_path,
-                   identity_path,
-                   launch_sequence,
-                   now(),
-                   preparation_boot
-                 ]
-               )
+    admit = fn txn ->
+      if writer_lock && Tightbeam.AccountWriter.reserved?(txn, key_name(key)) do
+        :writer_active
+      else
+        case DB.Txn.q(
+               txn,
+               """
+               SELECT 1 FROM harness_processes
+                WHERE adapterKey = ?1
+                  AND state IN ('launching','running','park_requested','kill_failed')
+                  AND resolvedAt IS NULL
+               UNION ALL
+               SELECT 1 FROM harness_park_fences WHERE adapterKey = ?1
+               LIMIT 1
+               """,
+               [key_name(key)]
+             ) do
+          [] ->
+            [[launch_sequence]] =
+              DB.Txn.q(
+                txn,
+                "SELECT COALESCE(MAX(launchSequence), 0) + 1 FROM harness_processes"
+              )
 
-               :ok
+            DB.Txn.q(
+              txn,
+              """
+              INSERT INTO harness_processes
+                (launchId, adapterKey, harness, preset, host, ssh, helperPath,
+                 identityPath, launchSequence, state, createdAt, preparationBootIdentity)
+              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'launching', ?10, ?11)
+              """,
+              [
+                launch_id,
+                key_name(key),
+                to_string(harness),
+                preset,
+                host,
+                ssh,
+                helper_path,
+                identity_path,
+                launch_sequence,
+                now(),
+                preparation_boot
+              ]
+            )
 
-             [[1]] ->
-               :fenced
-           end
-         end) do
-      {:ok, :ok} -> :ok
-      {:ok, :fenced} -> raise "adapter park in progress for #{key_name(key)}"
+            :ok
+
+          [[1]] ->
+            :fenced
+        end
+      end
+    end
+
+    case admit_launch(db, key, opts, admit, writer_deadline) do
+      {:ok, :ok} ->
+        :ok
+
+      {:ok, :fenced} ->
+        raise "adapter park in progress for #{key_name(key)}"
+
+      {:ok, :writer_active} when is_nil(writer_deadline) ->
+        raise "credential writer active for #{key_name(key)}"
+
+      {:ok, :writer_active} ->
+        throw(:credential_writer_busy)
     end
 
     opts
@@ -224,7 +260,8 @@ defmodule Tightbeam.HarnessProcess do
         identity_path,
         launch_id,
         root,
-        Keyword.get(opts, :cursor_rails_sha256)
+        Keyword.get(opts, :cursor_rails_sha256),
+        writer_lock
       )
     )
     |> Keyword.put(:harness_process_launch_id, launch_id)
@@ -232,10 +269,100 @@ defmodule Tightbeam.HarnessProcess do
     |> Keyword.put(:harness_process_satellite_host, if(is_binary(ssh), do: elem(key, 2)))
   end
 
+  @doc false
+  def verify_direct_launch(db, opts, harness, expected) do
+    with id when is_binary(id) and byte_size(id) > 0 <- opts[:harness_process_launch_id],
+         true <- opts[:harness_process_direct_launcher],
+         nil <- opts[:process_ssh],
+         {:ok, {:ok, row}} <- DB.transaction(db, &fetch_in_txn(&1, id)),
+         %{harness: ^harness, ssh: nil, state: "launching", resolved_at: nil} <- row,
+         true <- row.helper_path == opts[:process_helper],
+         command =
+           direct_command(row.helper_path, row.identity_path, id, expected, opts[:account_writer_lock]),
+         true <- command == opts[:cmd] do
+      {:ok, command}
+    else
+      _ -> {:error, :unverified_direct_launch}
+    end
+  end
+
+  @doc false
+  def verify_satellite_launch(db, opts, harness, expected, destination) do
+    with id when is_binary(id) and byte_size(id) > 0 <- opts[:harness_process_launch_id],
+         false <- opts[:harness_process_direct_launcher],
+         ^destination <- opts[:process_ssh],
+         {:ok, {:ok, row}} <- DB.transaction(db, &fetch_in_txn(&1, id)),
+         %{harness: ^harness, ssh: ^destination, state: "launching", resolved_at: nil} <- row,
+         true <- row.helper_path == opts[:process_helper],
+         command =
+           wrap_command(
+             :satellite,
+             expected,
+             destination,
+             row.helper_path,
+             row.identity_path,
+             id,
+             nil,
+             nil,
+             opts[:account_writer_lock]
+           ),
+         true <- command == opts[:cmd] do
+      {:ok, command}
+    else
+      _ -> {:error, :unverified_satellite_launch}
+    end
+  end
+
+  defp admit_launch(db, key, opts, admit, deadline) do
+    case DB.transaction(db, admit) do
+      {:ok, :writer_active} when is_integer(deadline) ->
+        wait_for_writer(db, key, opts, admit, deadline)
+
+      result ->
+        result
+    end
+  end
+
+  defp wait_for_writer(db, key, opts, admit, deadline) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+
+    if remaining > 0 do
+      Tightbeam.Harness.Support.bounded_run(
+        fn _ -> reconcile_writer(db, key, opts) end,
+        [],
+        min(remaining, 1_500)
+      )
+
+      delay = deadline - System.monotonic_time(:millisecond)
+
+      if delay > 0, do: Process.sleep(min(delay, 100))
+
+      case DB.transaction_until(db, admit, deadline) do
+        {:ok, :writer_active} ->
+          wait_for_writer(db, key, opts, admit, deadline)
+
+        {:error, %DB.DeadlineExceeded{}} ->
+          {:ok, :writer_active}
+
+        result ->
+          result
+      end
+    else
+      {:ok, :writer_active}
+    end
+  end
+
+  defp reconcile_writer(db, key, opts) do
+    if target = Keyword.get(opts, :account_writer_target) do
+      slot_home = Keyword.get_lazy(opts, :account_writer_home, fn -> Keyword.fetch!(opts, :home) end)
+      Tightbeam.AccountWriter.reconcile(db, key_name(key), target, slot_home)
+    end
+  end
+
   @doc "Read and persist identity within an explicit finite deadline."
-  def capture_identity(db, launch_id, timeout_ms \\ 5_000, conn \\ nil)
+  def capture_identity(db, launch_id, timeout_ms \\ 5_000, conn \\ nil, runner \\ nil)
       when is_integer(timeout_ms) and timeout_ms >= 0 do
-    row = fetch!(db, launch_id)
+    row = db |> fetch!(launch_id) |> Map.put(:command_runner, runner)
 
     case await_identity(row, deadline(timeout_ms), conn) do
       {:ok, pid, pgid, boot, token} ->
@@ -273,38 +400,44 @@ defmodule Tightbeam.HarnessProcess do
   def settle(db, launch_id, adapter_key, requester, receipt \\ nil),
     do: Tightbeam.HarnessProcess.Recovery.settle(db, launch_id, adapter_key, requester, receipt)
 
-  @doc "Atomically establish the durable park fence and return the launch it protects."
+  @doc "Establish a fence for a direct park, whose outstanding stop is tracked by the launch."
   @spec begin_park(DB.server(), tuple()) :: {:ok, row() | :no_launch}
   def begin_park(db, key) do
     DB.transaction(db, &begin_park_in_txn(&1, key))
   end
 
+  @doc "Hold admission until the coordinator finishes retiring the adapter, even without a launch."
+  @spec begin_close(DB.server(), tuple()) :: {:ok, row() | :no_launch}
+  def begin_close(db, key) do
+    DB.transaction(db, &begin_close_in_txn(&1, key))
+  end
+
   @doc false
-  @spec begin_park_many(DB.server(), [tuple()]) ::
+  @spec begin_close_many(DB.server(), [tuple()]) ::
           {:ok, [{tuple(), row() | :no_launch}]} | {:error, term()}
-  def begin_park_many(db, keys) do
+  def begin_close_many(db, keys) do
     DB.transaction(db, fn txn ->
-      Enum.map(keys, fn key -> {key, begin_park_in_txn(txn, key)} end)
+      Enum.map(keys, fn key -> {key, begin_close_in_txn(txn, key)} end)
     end)
   end
 
   @doc false
-  @spec begin_park_many_until(DB.server(), [tuple()], integer()) ::
+  @spec begin_close_many_until(DB.server(), [tuple()], integer()) ::
           {:ok, [{tuple(), row() | :no_launch}]} | {:error, term()}
-  def begin_park_many_until(db, keys, deadline) do
+  def begin_close_many_until(db, keys, deadline) do
     DB.transaction_until(
       db,
       fn txn ->
         Enum.map(keys, fn key ->
           DB.Txn.ensure_before_deadline(txn)
-          {key, begin_park_in_txn(txn, key)}
+          {key, begin_close_in_txn(txn, key)}
         end)
       end,
       deadline
     )
   end
 
-  @doc "Establish the park fence as part of a caller-owned incident transaction."
+  @doc "Establish a direct park fence inside a caller-owned transaction."
   @spec begin_park_in_txn(DB.Txn.t(), tuple()) :: row() | :no_launch
   def begin_park_in_txn(%DB.Txn{} = txn, key) do
     at = now()
@@ -328,6 +461,161 @@ defmodule Tightbeam.HarnessProcess do
         )
 
         %{row | state: "park_requested", park_requested_at: row.park_requested_at || at}
+    end
+  end
+
+  defp begin_close_in_txn(txn, key) do
+    launch = begin_park_in_txn(txn, key)
+    claim_close_in_txn(txn, key_name(key))
+    launch
+  end
+
+  defp claim_close_in_txn(txn, adapter_key) do
+    DB.Txn.q(
+      txn,
+      """
+      INSERT INTO harness_park_fence_owners (adapterKey,closePending) VALUES (?1,1)
+      ON CONFLICT(adapterKey) DO UPDATE SET closePending=1 WHERE closePending=0
+      """,
+      [adapter_key]
+    )
+
+    DB.Txn.changes(txn) == 1
+  end
+
+  @doc """
+  Establish only the durable park fence, inside a caller-owned transaction.
+
+  A rate-limit incident holds new turns without stopping the live launch, so
+  it claims no launch: any `park_requested` row stays the mark of a park that
+  will stop its process (an adapter close or shutdown) and that park's own
+  completion releases the fence.
+  """
+  @spec fence_in_txn(DB.Txn.t(), tuple()) :: :ok
+  def fence_in_txn(%DB.Txn{} = txn, key), do: ensure_fence_in_txn(txn, key_name(key), now())
+
+  @doc false
+  def release_rate_limit_fence_in_txn(%DB.Txn{} = txn, key),
+    do: release_owned_fence_in_txn(txn, key_name(key), :recovery)
+
+  @doc false
+  def release_reset_fence_in_txn(%DB.Txn{} = txn, adapter_key, wake_id),
+    do: release_owned_fence_in_txn(txn, adapter_key, {:reset, wake_id})
+
+  @doc false
+  def release_process_fence_in_txn(txn, adapter_key, reason \\ :process)
+
+  def release_process_fence_in_txn(%DB.Txn{} = txn, adapter_key, :boot) do
+    # Only startup can take over a previous coordinator's close. For proved
+    # absence this runs inside the exact launch settlement transaction, so a
+    # failed fence deletion rolls back the terminal launch and owner together.
+    clear_close_in_txn(txn, adapter_key)
+    release_owned_fence_in_txn(txn, adapter_key, :process)
+  end
+
+  def release_process_fence_in_txn(%DB.Txn{} = txn, adapter_key, reason)
+      when reason in [:process, :sweep],
+      do: release_owned_fence_in_txn(txn, adapter_key, reason)
+
+  defp release_owned_fence_in_txn(txn, adapter_key, reason) do
+    with [[known_owner]] <- releasable_fence(txn, adapter_key, reason),
+         {:ok, reset} <- admission_release(txn, adapter_key, reason, known_owner) do
+      delete_fence_in_txn(txn, adapter_key)
+
+      if reset do
+        Tightbeam.RateLimitReset.released_in_txn(txn, reset)
+        sessions = queued_shared_lanes_in_txn(txn, adapter_key)
+
+        if reason != :sweep do
+          Enum.each(sessions, &DB.Txn.handoff(txn, Tightbeam.LaneManager, {:ensure_lane, &1}))
+        end
+
+        {:timed, sessions}
+      else
+        :released
+      end
+    else
+      _ -> :standing
+    end
+  end
+
+  defp releasable_fence(txn, adapter_key, reason) do
+    # A running launch is compatible with a quota release. Process
+    # settlement still requires that the launch ledger is clear.
+    process_guard =
+      if reason in [:process, :sweep],
+        do: "",
+        else: "AND state IN ('park_requested','kill_failed')"
+
+    DB.Txn.q(
+      txn,
+      """
+      SELECT owner.adapterKey IS NOT NULL FROM harness_park_fences f
+      LEFT JOIN harness_park_fence_owners owner USING (adapterKey)
+      WHERE f.adapterKey=?1 AND COALESCE(owner.closePending,0)=0
+        AND NOT EXISTS (
+          SELECT 1 FROM harness_processes
+          WHERE adapterKey=?1 AND resolvedAt IS NULL #{process_guard}
+        )
+      """,
+      [adapter_key]
+    )
+  end
+
+  defp admission_release(txn, adapter_key, reason, known_owner) do
+    case {open_quota_incident_in_txn(txn, adapter_key), reason, known_owner} do
+      {[], reason, _} when reason in [:process, :sweep, :recovery] ->
+        {:ok, nil}
+
+      {[[incident_id]], reason, 1} when reason in [:process, :sweep] ->
+        fired_reset(txn, incident_id, nil)
+
+      {[[incident_id]], {:reset, wake_id}, 1} ->
+        fired_reset(txn, incident_id, wake_id)
+
+      _ ->
+        :standing
+    end
+  end
+
+  defp fired_reset(txn, incident_id, expected_wake_id) do
+    case Tightbeam.RateLimitReset.fired_reset_in_txn(txn, incident_id, expected_wake_id) do
+      nil -> :standing
+      reset -> {:ok, reset}
+    end
+  end
+
+  defp queued_shared_lanes_in_txn(txn, adapter_key) do
+    [harness, host] = String.split(adapter_key, ":shared@", parts: 2)
+
+    DB.Txn.q(
+      txn,
+      """
+      SELECT DISTINCT s.sessionKey FROM sessions s
+      JOIN turns t ON t.sessionKey=s.sessionKey
+      WHERE s.harness=?1 AND s.host=?2 AND s.state='active' AND t.status='queued'
+      """,
+      [harness, host]
+    )
+    |> Enum.map(&hd/1)
+  end
+
+  defp open_quota_incident_in_txn(txn, adapter_key) do
+    if DB.Txn.q(
+         txn,
+         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='harness_health_incidents'"
+       ) == [[1]] do
+      DB.Txn.q(
+        txn,
+        """
+        SELECT id FROM harness_health_incidents
+        WHERE state='open' AND failureClass='rate-limit-dead'
+          AND harness || ':shared@' || host=?1
+        """,
+        [adapter_key]
+      )
+    else
+      []
     end
   end
 
@@ -373,21 +661,18 @@ defmodule Tightbeam.HarnessProcess do
     count > 0
   end
 
-  @doc "Release the per-key fence after the park has reached a terminal state."
+  @doc "Explicitly lift the fence for an authorized operator repair."
   @spec complete_park(DB.server(), tuple()) :: :ok
   def complete_park(db, key) do
-    {:ok, :ok} = DB.transaction(db, &complete_park_in_txn(&1, key))
+    {:ok, :ok} = DB.transaction(db, &delete_fence_in_txn(&1, key_name(key)))
 
     :ok
   end
 
-  @doc "Release the park fence as part of a caller-owned recovery transaction."
-  @spec complete_park_in_txn(DB.Txn.t(), tuple()) :: :ok
-  def complete_park_in_txn(%DB.Txn{} = txn, key) do
-    DB.Txn.q(txn, "DELETE FROM harness_park_fences WHERE adapterKey = ?1", [key_name(key)])
+  defp delete_fence_in_txn(txn, adapter_key) do
+    DB.Txn.q(txn, "DELETE FROM harness_park_fences WHERE adapterKey = ?1", [adapter_key])
 
     if DB.Txn.changes(txn) == 1 do
-      Tightbeam.HolderProd.changed_in_txn(txn)
       Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
     end
 
@@ -453,8 +738,41 @@ defmodule Tightbeam.HarnessProcess do
     end
   end
 
-  defp settle_park_result_in_txn(txn, key, _process_row, result)
-       when result in [:ok, :already_resolved], do: complete_park_in_txn(txn, key)
+  @doc false
+  def finish_close(db, key, process_row, result) do
+    {:ok, :ok} =
+      DB.transaction(db, fn txn ->
+        finish_close_in_txn(txn, key_name(key), process_row, result)
+      end)
+
+    :ok
+  end
+
+  defp finish_close_in_txn(txn, adapter_key, process_row, result) do
+    # A failed launch-backed close leaves kill_failed in the launch ledger.
+    # With no launch, there is no such evidence and failure keeps the owner.
+    if result in [:ok, :already_resolved] or is_map(process_row) do
+      clear_close_in_txn(txn, adapter_key)
+
+      if result in [:ok, :already_resolved] do
+        release_process_fence_in_txn(txn, adapter_key)
+      end
+    end
+
+    :ok
+  end
+
+  defp clear_close_in_txn(txn, adapter_key) do
+    DB.Txn.q(
+      txn,
+      "UPDATE harness_park_fence_owners SET closePending=0 WHERE adapterKey=?1",
+      [adapter_key]
+    )
+  end
+
+  defp settle_park_result_in_txn(txn, key, process_row, result)
+       when result in [:ok, :already_resolved],
+       do: finish_close_in_txn(txn, key_name(key), process_row, result)
 
   defp settle_park_result_in_txn(txn, key, process_row, failure) do
     if is_map(process_row) do
@@ -464,6 +782,8 @@ defmodule Tightbeam.HarnessProcess do
         [process_row.launch_id, inspect(failure)]
       )
     end
+
+    :ok = finish_close_in_txn(txn, key_name(key), process_row, failure)
 
     :ok =
       EventLog.lifecycle_in_txn(
@@ -477,15 +797,15 @@ defmodule Tightbeam.HarnessProcess do
   end
 
   @doc "Retry failed parks and clear orphan fences while preserving open rate-limit incident fences."
-  @spec reconcile_failed_parks(DB.server()) :: {:ok, [String.t()]}
+  @spec reconcile_failed_parks(DB.server()) :: {:ok, [String.t() | {:timed, [String.t()]}]}
   def reconcile_failed_parks(db) do
     recovered =
       for row <- unresolved(db), row.state == "kill_failed", reduce: [] do
         released ->
           :ok = ensure_fence(db, row.adapter_key)
 
-          case reconcile_boot_row(db, row) do
-            result when result in [:ok, :settled] ->
+          case reconcile_boot_row(db, row, :sweep) do
+            result when result == :ok or elem(result, 0) == :settled ->
               :ok =
                 EventLog.lifecycle(
                   db,
@@ -494,36 +814,68 @@ defmodule Tightbeam.HarnessProcess do
                   inspect(%{launch_id: row.launch_id})
                 )
 
-              if result == :ok do
-                :ok = complete_reconciled_park_name(db, row.adapter_key)
-              end
+              release =
+                case result do
+                  {:settled, release} ->
+                    release
 
-              if park_fence_exists?(db, row.adapter_key),
-                do: released,
-                else: [row.adapter_key | released]
+                  :ok ->
+                    {:ok, release} =
+                      DB.transaction(
+                        db,
+                        &release_process_fence_in_txn(&1, row.adapter_key, :sweep)
+                      )
+
+                    release
+                end
+
+              record_sweep_release(release, row.adapter_key, released)
 
             _other_result ->
               released
           end
       end
 
-    {:ok, Enum.uniq(recovered ++ clear_orphan_fence_names(db))}
+    {:ok, Enum.uniq(recovered ++ clear_orphan_fence_names(db, :sweep))}
   end
+
+  defp record_sweep_release(:standing, _key, releases), do: releases
+  defp record_sweep_release(:released, key, releases), do: [key | releases]
+  defp record_sweep_release({:timed, _} = release, _key, releases), do: [release | releases]
 
   @doc "Reconcile every unresolved launch left by an earlier coordinator."
   @spec reconcile(DB.server()) :: :ok
   def reconcile(db) do
-    :ok = clear_orphan_fences(db)
+    # A former coordinator's no-launch close cannot continue through boot.
+    # Launch-backed cleanup below takes over ownership until termination proof.
+    {:ok, _} =
+      DB.query(
+        db,
+        """
+        UPDATE harness_park_fence_owners AS owner SET closePending=0
+        WHERE closePending=1 AND NOT EXISTS (
+          SELECT 1 FROM harness_processes
+          WHERE adapterKey=owner.adapterKey AND resolvedAt IS NULL
+        )
+        """
+      )
 
     Enum.each(unresolved(db), fn row ->
-      :ok = ensure_fence(db, row.adapter_key)
+      hold_cleanup_fence(db, row.adapter_key)
 
-      if reconcile_boot_row(db, row) == :ok do
-        :ok = complete_reconciled_park_name(db, row.adapter_key)
+      case reconcile_boot_row(db, row, :boot) do
+        :settled ->
+          :ok
+
+        result ->
+          case DB.transaction(db, &finish_close_in_txn(&1, row.adapter_key, row, result)) do
+            {:ok, :ok} -> :ok
+            {:error, reason} -> Logger.error("boot park settlement failed: #{inspect(reason)}")
+          end
       end
     end)
 
-    :ok
+    :ok = clear_orphan_fences(db)
   end
 
   @doc "Reconcile the latest unresolved launch for one adapter after its BEAM owner goes down."
@@ -540,36 +892,48 @@ defmodule Tightbeam.HarnessProcess do
         :ok
 
       row ->
-        :ok = ensure_fence(db, row.adapter_key)
+        with_cleanup_fence(db, row.adapter_key, row, fn ->
+          terminal_state =
+            if row.state == "park_requested", do: "closed_gracefully", else: "exited"
 
-        terminal_state = if row.state == "park_requested", do: "closed_gracefully", else: "exited"
-
-        case reconcile_row(db, row, terminal_state, cleanup_scope) do
-          :settled -> :ok
-          :ok -> complete_park(db, key)
-          :already_resolved -> :already_resolved
-          {:error, _reason} = error -> error
-        end
+          reconcile_row(db, row, terminal_state, cleanup_scope)
+        end)
     end
   end
 
   @doc "Settle cleanup after the coordinator observes its current adapter instance die."
-  @spec settle_proven_dead(DB.server(), tuple()) :: :ok | :already_resolved
+  @spec settle_proven_dead(DB.server(), tuple()) :: :ok | :already_resolved | {:error, term()}
   def settle_proven_dead(db, key) do
-    :ok = ensure_fence(db, key_name(key))
+    row = latest_unresolved(db, key)
 
-    result =
-      case latest_unresolved(db, key) do
-        nil -> :already_resolved
-        row -> settle_proven_dead_row(db, row)
-      end
+    with_cleanup_fence(db, key_name(key), row, fn ->
+      if row, do: reconcile_row(db, row, "exited"), else: :already_resolved
+    end)
+  end
 
-    # :settled released the fence inside the settlement transaction; :ok and
-    # :already_resolved leave no unresolved launch behind, so the fence taken
-    # above must come back out or every untracked-launch death parks the key
-    # forever. Only an error keeps the key fenced.
-    if result in [:ok, :already_resolved], do: complete_park(db, key)
-    if result == :settled, do: :ok, else: result
+  defp hold_cleanup_fence(db, adapter_key) do
+    {:ok, claimed?} =
+      DB.transaction(db, fn txn ->
+        ensure_fence_in_txn(txn, adapter_key, now())
+        claim_close_in_txn(txn, adapter_key)
+      end)
+
+    claimed?
+  end
+
+  defp with_cleanup_fence(db, adapter_key, row, cleanup) do
+    claimed? = hold_cleanup_fence(db, adapter_key)
+    result = cleanup.()
+    result = if result == :settled, do: :ok, else: result
+
+    # Cleanup invoked inside a close leaves the outer close's owner in place
+    # until the coordinator retires its adapter.
+    if claimed? do
+      {:ok, :ok} =
+        DB.transaction(db, &finish_close_in_txn(&1, adapter_key, row, result))
+    end
+
+    result
   end
 
   @doc "Operator-facing launch ledger, newest first."
@@ -596,7 +960,7 @@ defmodule Tightbeam.HarnessProcess do
       when is_map(filters) and is_integer(limit) and limit > 0 do
     {where, params} = rest_collection_filters(filters)
 
-    case DB.transaction(db, fn txn ->
+    case DB.read_transaction(db, fn txn ->
            query = fn sql, query_params -> DB.Txn.q(txn, sql, query_params) end
 
            page =
@@ -621,7 +985,7 @@ defmodule Tightbeam.HarnessProcess do
            }
          end) do
       {:ok, page} -> page
-      {:error, error} -> raise error
+      {:error, error} -> DB.raise_read_error!(error)
     end
   end
 
@@ -677,47 +1041,42 @@ defmodule Tightbeam.HarnessProcess do
     }
   end
 
-  defp reconcile_boot_row(db, %{os_pid: nil, process_group_id: nil} = row) do
-    case Tightbeam.HarnessProcess.Recovery.settle(
-           db,
-           row.launch_id,
-           row.adapter_key,
-           "automatic-reconcile",
-           nil
-         ) do
-      {:ok, _settled} ->
-        :settled
+  defp reconcile_boot_row(db, %{os_pid: nil, process_group_id: nil} = row, reason) do
+    case settle_for_reconcile(db, row, reason) do
+      {:ok, settled} ->
+        reconcile_settlement(settled)
 
       :already_resolved ->
         :already_resolved
 
       {:error, {:termination_unproved, _reason}} ->
-        recover_boot_identity_and_reconcile(db, row)
+        recover_boot_identity_and_reconcile(db, row, reason)
 
       {:error, :termination_unproved} ->
-        recover_boot_identity_and_reconcile(db, row)
+        recover_boot_identity_and_reconcile(db, row, reason)
 
       {:error, reason} ->
         boot_uncertain(db, row, reason)
     end
   end
 
-  defp reconcile_boot_row(db, row) do
+  defp reconcile_boot_row(db, row, reason) do
     case Tightbeam.HarnessProcess.Recovery.settle_process_snapshot_absence(
            db,
            row.launch_id,
            row.adapter_key,
-           "automatic-reconcile"
+           "automatic-reconcile",
+           reason
          ) do
-      {:ok, _settled} ->
-        :settled
+      {:ok, settled} ->
+        reconcile_settlement(settled)
 
       :already_resolved ->
         :already_resolved
 
-      {:error, reason}
-      when reason in [:process_snapshot_present, :process_identity_missing] ->
-        reconcile_row(db, row)
+      {:error, error}
+      when error in [:process_snapshot_present, :process_identity_missing] ->
+        reconcile_row(db, row, "killed", :process_tree, reason)
 
       {:error, reason} ->
         boot_uncertain(db, row, reason)
@@ -727,7 +1086,7 @@ defmodule Tightbeam.HarnessProcess do
   # Old identity files can provide PID and process-group values for an absence
   # census without authorizing a signal. Live or ambiguous groups return to the
   # existing authority-checked reconciliation path.
-  defp recover_boot_identity_and_reconcile(db, row) do
+  defp recover_boot_identity_and_reconcile(db, row, reason) do
     case read_identity(row, command_timeout_ms()) do
       {:ok, pid, process_group_id, boot_identity, identity_token} ->
         :ok =
@@ -741,17 +1100,21 @@ defmodule Tightbeam.HarnessProcess do
             false
           )
 
-        reconcile_boot_row(db, %{
-          row
-          | os_pid: pid,
-            process_group_id: process_group_id,
-            boot_identity: boot_identity,
-            identity_token: identity_token
-        })
+        reconcile_boot_row(
+          db,
+          %{
+            row
+            | os_pid: pid,
+              process_group_id: process_group_id,
+              boot_identity: boot_identity,
+              identity_token: identity_token
+          },
+          reason
+        )
 
       {:error, _identity_reason} ->
         case recover_identity_until(db, row, deadline(identity_wait_ms())) do
-          {:ok, recovered} -> reconcile_boot_row(db, recovered)
+          {:ok, recovered} -> reconcile_boot_row(db, recovered, reason)
           {:error, reason} -> unidentified(db, row, reason)
         end
     end
@@ -786,8 +1149,9 @@ defmodule Tightbeam.HarnessProcess do
 
   @doc false
   @spec process_snapshot(row()) :: {:ok, map()} | {:error, term()}
-  def process_snapshot(%{ssh: nil}) do
-    case bounded_command(
+  def process_snapshot(%{ssh: nil} = row) do
+    case run_command(
+           row,
            "ps",
            ["-A", "-o", "pid=", "-o", "pgid=", "-o", "stat="],
            command_timeout_ms()
@@ -798,8 +1162,9 @@ defmodule Tightbeam.HarnessProcess do
     end
   end
 
-  def process_snapshot(%{ssh: destination}) do
-    case bounded_command(
+  def process_snapshot(%{ssh: destination} = row) do
+    case run_command(
+           row,
            "ssh",
            @ssh_opts ++
              [destination, "ps", "-A", "-o", "pid=", "-o", "pgid=", "-o", "stat="],
@@ -853,30 +1218,31 @@ defmodule Tightbeam.HarnessProcess do
          db,
          row,
          terminal_state \\ "killed",
-         cleanup_scope \\ :process_tree
+         cleanup_scope \\ :process_tree,
+         reason \\ :process
        )
 
   # A graceful park close keeps its own terminal state and its park
   # completion; settlement always records the launch as exited. Settle only
   # a launch whose identity cannot be recovered, and keep the identity
   # failure as the recorded reason when settlement also refuses.
-  defp reconcile_row(db, row, "closed_gracefully" = terminal_state, cleanup_scope) do
+  defp reconcile_row(db, row, "closed_gracefully" = terminal_state, cleanup_scope, reason) do
     with {:ok, recovered} <- recover_identity_until(db, row, deadline(identity_wait_ms())) do
       kill(db, recovered, terminal_state, cleanup_scope)
     else
       {:error, identity_failure} ->
-        case settle(db, row.launch_id, row.adapter_key, "automatic-reconcile") do
-          {:ok, _} -> :settled
+        case settle_for_reconcile(db, row, reason) do
+          {:ok, settled} -> reconcile_settlement(settled)
           :already_resolved -> :already_resolved
           {:error, _} -> unidentified(db, row, identity_failure)
         end
     end
   end
 
-  defp reconcile_row(db, row, terminal_state, cleanup_scope) do
-    case settle(db, row.launch_id, row.adapter_key, "automatic-reconcile") do
-      {:ok, _} ->
-        :settled
+  defp reconcile_row(db, row, terminal_state, cleanup_scope, reason) do
+    case settle_for_reconcile(db, row, reason) do
+      {:ok, settled} ->
+        reconcile_settlement(settled)
 
       :already_resolved ->
         :already_resolved
@@ -890,7 +1256,19 @@ defmodule Tightbeam.HarnessProcess do
     end
   end
 
-  defp settle_proven_dead_row(db, row), do: reconcile_row(db, row, "exited")
+  defp settle_for_reconcile(db, row, reason) do
+    Tightbeam.HarnessProcess.Recovery.settle(
+      db,
+      row.launch_id,
+      row.adapter_key,
+      "automatic-reconcile",
+      nil,
+      reason
+    )
+  end
+
+  defp reconcile_settlement(%{sweep_release: release}), do: {:settled, release}
+  defp reconcile_settlement(_settled), do: :settled
 
   # The comparison value comes from the SAME code that recorded it: the Rust
   # launcher's boot_identity(), via the helper's `boot-identity` subcommand on
@@ -899,8 +1277,8 @@ defmodule Tightbeam.HarnessProcess do
   # format drift would read live processes as reboot orphans and resolve
   # their fences. A helper that is missing or predates the subcommand answers
   # {:error, _}, and the row keeps its fence — refusal stays the default.
-  def local_boot_identity(%{helper_path: helper}) when is_binary(helper) do
-    case bounded_command(helper, ["boot-identity"], command_timeout_ms()) do
+  def local_boot_identity(%{helper_path: helper} = row) when is_binary(helper) do
+    case run_command(row, helper, ["boot-identity"], command_timeout_ms()) do
       {output, 0} ->
         case String.trim(output) do
           "" -> {:error, :boot_identity_empty}
@@ -959,7 +1337,7 @@ defmodule Tightbeam.HarnessProcess do
   end
 
   defp send_sigkill(row, cleanup_scope) do
-    case run_group_command(row, command_timeout_ms()) do
+    case signal_output(run_group_command(row, command_timeout_ms())) do
       {_output, 0} ->
         :ok
 
@@ -972,7 +1350,7 @@ defmodule Tightbeam.HarnessProcess do
         if cleanup_scope == :credential_replacement and
              reason ==
                "harness session leader #{row.process_group_id} disappeared while process group still has members; group left unsignalled" do
-          case run_tracked_group_command(row, command_timeout_ms()) do
+          case signal_output(run_tracked_group_command(row, command_timeout_ms())) do
             {_output, 0} -> :ok
             # The helper's status 4 means the recorded group no longer has live members.
             {_output, 4} -> {:refused, reason}
@@ -983,6 +1361,26 @@ defmodule Tightbeam.HarnessProcess do
         end
     end
   end
+
+  # The helper writes these controlled warnings to stderr before its terminal
+  # result. Local and SSH runners combine the streams, so log the warnings
+  # separately and leave the existing result classification intact.
+  defp signal_output({output, status}) when is_binary(output) do
+    {warnings, result} =
+      output
+      |> String.split("\n")
+      |> Enum.split_with(
+        &Regex.match?(
+          ~r/\Aprocess identity: invalid stat (parent PID|process group|start time) \((Empty|InvalidDigit|PosOverflow|NegOverflow)\)\z/,
+          &1
+        )
+      )
+
+    Enum.each(warnings, fn warning -> Logger.warning(warning) end)
+    {Enum.join(result, "\n"), status}
+  end
+
+  defp signal_output(result), do: result
 
   defp classify_signal_result({:error, :timeout}, _row),
     do: {:error, :sigkill_delivery_unconfirmed}
@@ -1149,8 +1547,9 @@ defmodule Tightbeam.HarnessProcess do
     end
   end
 
-  def read_identity_file(%{ssh: destination, identity_path: path}, timeout_ms) do
-    case bounded_command(
+  def read_identity_file(%{ssh: destination, identity_path: path} = row, timeout_ms) do
+    case run_command(
+           row,
            "ssh",
            @ssh_opts ++ [destination, "cat", "--", shell_quote(path)],
            timeout_ms
@@ -1168,7 +1567,8 @@ defmodule Tightbeam.HarnessProcess do
     do: run_local_group_command(row, timeout_ms)
 
   defp run_group_command(%{ssh: destination} = row, timeout_ms) do
-    bounded_command(
+    run_command(
+      row,
       "ssh",
       @ssh_opts ++
         [
@@ -1185,7 +1585,8 @@ defmodule Tightbeam.HarnessProcess do
     do: run_cursor_group_command(row, timeout_ms, :tracked_group_only)
 
   defp run_tracked_group_command(%{ssh: nil} = row, timeout_ms) do
-    bounded_command(
+    run_command(
+      row,
       row.helper_path,
       ["harness-group", "--tracked-group-only" | group_args(row)],
       timeout_ms
@@ -1193,7 +1594,8 @@ defmodule Tightbeam.HarnessProcess do
   end
 
   defp run_tracked_group_command(%{ssh: destination} = row, timeout_ms) do
-    bounded_command(
+    run_command(
+      row,
       "ssh",
       @ssh_opts ++
         [
@@ -1218,7 +1620,8 @@ defmodule Tightbeam.HarnessProcess do
         :tracked_group_only -> ["--tracked-group-only" | group_args(row)]
       end
 
-    bounded_command(
+    run_command(
+      row,
       "/usr/bin/sudo",
       cursor_sudo_args() ++
         [
@@ -1235,7 +1638,8 @@ defmodule Tightbeam.HarnessProcess do
   end
 
   defp run_local_group_command(row, timeout_ms) do
-    bounded_command(
+    run_command(
+      row,
       row.helper_path,
       ["harness-group" | group_args(row)],
       timeout_ms
@@ -1260,7 +1664,8 @@ defmodule Tightbeam.HarnessProcess do
          _identity_path,
          _launch_id,
          _root,
-         _rails_sha256
+         _rails_sha256,
+         _writer_lock
        )
        when not is_nil(destination) do
     raise ArgumentError, "Cursor execution identity is local-only; SSH hosts are unsupported"
@@ -1274,7 +1679,8 @@ defmodule Tightbeam.HarnessProcess do
          identity_path,
          launch_id,
          _root,
-         rails_sha256
+         rails_sha256,
+         _writer_lock
        ) do
     [
       "/usr/bin/sudo"
@@ -1305,9 +1711,10 @@ defmodule Tightbeam.HarnessProcess do
          identity_path,
          launch_id,
          _root,
-         _rails_sha256
+         _rails_sha256,
+         writer_lock
        ) do
-    [helper_path, "harness-exec", identity_path, launch_id, "--" | cmd]
+    direct_command(helper_path, identity_path, launch_id, cmd, writer_lock)
   end
 
   defp wrap_command(
@@ -1318,7 +1725,8 @@ defmodule Tightbeam.HarnessProcess do
          identity_path,
          launch_id,
          _root,
-         _rails_sha256
+         _rails_sha256,
+         writer_lock
        ) do
     {prefix, remote} = Enum.split_while(rest, &(&1 != destination))
 
@@ -1333,15 +1741,21 @@ defmodule Tightbeam.HarnessProcess do
             helper_path,
             "harness-exec",
             identity_path,
-            launch_id,
-            "--"
-            | remote_cmd
-          ]
+            launch_id
+          ] ++ writer_lock_args(writer_lock && shell_quote(writer_lock)) ++ ["--" | remote_cmd]
 
       _ ->
         raise ArgumentError, "remote harness command does not contain its SSH destination"
     end
   end
+
+  defp direct_command(helper_path, identity_path, launch_id, cmd, writer_lock) do
+    [helper_path, "harness-exec", identity_path, launch_id] ++
+      writer_lock_args(writer_lock) ++ ["--" | cmd]
+  end
+
+  defp writer_lock_args(nil), do: []
+  defp writer_lock_args(path), do: ["--writer-lock", path]
 
   defp cursor_sudo_args, do: ["-n", "-H", "-u", @cursor_account, "--"]
 
@@ -1358,14 +1772,12 @@ defmodule Tightbeam.HarnessProcess do
     |> Path.dirname()
   end
 
-  defp bounded_command(executable, args, timeout_ms) do
-    case Application.get_env(:tightbeam, :harness_process_command_runner_for_test) do
-      runner when is_function(runner, 3) -> runner.(executable, args, timeout_ms)
-      nil -> bounded_command_real(executable, args, timeout_ms)
-    end
+  defp run_command(row, executable, args, timeout_ms) do
+    runner = Map.get(row, :command_runner) || (&bounded_command/3)
+    runner.(executable, args, timeout_ms)
   end
 
-  defp bounded_command_real(executable, args, timeout_ms) do
+  defp bounded_command(executable, args, timeout_ms) do
     # `:spawn_executable` NEVER searches PATH -- it wants a real path and raises
     # `:enoent` for a bare name. Callers pass "ssh", so every remote identity read and
     # every remote `harness-group` failed before it was attempted, and the rescue below
@@ -1629,7 +2041,8 @@ defmodule Tightbeam.HarnessProcess do
 
     result =
       if row.ssh do
-        bounded_command(
+        run_command(
+          row,
           "ssh",
           @ssh_opts ++
             [
@@ -1641,7 +2054,8 @@ defmodule Tightbeam.HarnessProcess do
         )
       else
         if row.harness == "cursor" do
-          bounded_command(
+          run_command(
+            row,
             "/usr/bin/sudo",
             cursor_sudo_args() ++
               [
@@ -1656,7 +2070,7 @@ defmodule Tightbeam.HarnessProcess do
             command_timeout_ms()
           )
         else
-          bounded_command(row.helper_path, ["harness-check" | args], command_timeout_ms())
+          run_command(row, row.helper_path, ["harness-check" | args], command_timeout_ms())
         end
       end
 
@@ -1699,91 +2113,42 @@ defmodule Tightbeam.HarnessProcess do
       [adapter_key, at, Id.ulid()]
     )
 
-    if DB.Txn.changes(txn) == 1, do: Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
-    :ok
-  end
-
-  defp complete_reconciled_park_name(db, adapter_key) do
-    incident_guard = rate_limit_incident_guard(db)
-
-    {:ok, deleted} =
-      DB.query(
-        db,
-        """
-        DELETE FROM harness_park_fences
-         WHERE adapterKey = ?1
-         #{incident_guard}
-         RETURNING adapterKey
-        """,
-        [adapter_key]
-      )
-
-    if deleted != [], do: Tightbeam.CoordinatorHoldDecisions.changed()
-    :ok
-  end
-
-  defp park_fence_exists?(db, adapter_key) do
-    {:ok, [[count]]} =
-      DB.query(db, "SELECT COUNT(*) FROM harness_park_fences WHERE adapterKey = ?1", [
+    if DB.Txn.changes(txn) == 1 do
+      DB.Txn.q(txn, "INSERT INTO harness_park_fence_owners (adapterKey) VALUES (?1)", [
         adapter_key
       ])
 
-    count > 0
-  end
+      Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
+    end
 
-  defp clear_orphan_fences(db) do
-    _released = clear_orphan_fence_names(db)
     :ok
   end
 
-  defp clear_orphan_fence_names(db) do
-    incident_guard = rate_limit_incident_guard(db)
+  defp clear_orphan_fences(db) do
+    _released = clear_orphan_fence_names(db, :process)
+    :ok
+  end
 
+  defp clear_orphan_fence_names(db, reason) do
     {:ok, released} =
-      DB.query(
-        db,
-        """
-        DELETE FROM harness_park_fences
-         WHERE NOT EXISTS (
-           SELECT 1
-             FROM harness_processes
-            WHERE harness_processes.adapterKey = harness_park_fences.adapterKey
-              AND state IN ('launching','running','park_requested','kill_failed')
-              AND resolvedAt IS NULL
-         )
-         #{incident_guard}
-         RETURNING adapterKey
-        """
-      )
+      DB.transaction(db, fn txn ->
+        rows =
+          DB.Txn.q(txn, """
+          SELECT f.adapterKey FROM harness_park_fences f
+          LEFT JOIN harness_park_fence_owners owner USING (adapterKey)
+          WHERE COALESCE(owner.closePending,0)=0 AND NOT EXISTS (
+            SELECT 1 FROM harness_processes
+            WHERE adapterKey=f.adapterKey AND resolvedAt IS NULL
+          )
+          """)
 
-    if released != [], do: Tightbeam.CoordinatorHoldDecisions.changed()
-    Enum.map(released, fn [adapter_key] -> adapter_key end)
-  end
+        Enum.reduce(rows, [], fn [adapter_key], released ->
+          release = release_owned_fence_in_txn(txn, adapter_key, reason)
+          record_sweep_release(release, adapter_key, released)
+        end)
+      end)
 
-  defp rate_limit_incident_guard(db) do
-    if harness_health_schema?(db) do
-      """
-      AND NOT EXISTS (
-        SELECT 1
-          FROM harness_health_incidents
-         WHERE state = 'open'
-           AND failureClass = 'rate-limit-dead'
-           AND harness || ':shared@' || host = harness_park_fences.adapterKey
-      )
-      """
-    else
-      ""
-    end
-  end
-
-  defp harness_health_schema?(db) do
-    {:ok, [[count]]} =
-      DB.query(
-        db,
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='harness_health_incidents'"
-      )
-
-    count == 1
+    released
   end
 
   defp resolve(db, row, state) do
@@ -1834,8 +2199,9 @@ defmodule Tightbeam.HarnessProcess do
     end)
   end
 
-  def remove_identity(%{ssh: destination, identity_path: path}) do
-    case bounded_command(
+  def remove_identity(%{ssh: destination, identity_path: path} = row) do
+    case run_command(
+           row,
            "ssh",
            @ssh_opts ++
              [

@@ -8,7 +8,18 @@ defmodule Tightbeam.RestReadConnectionsTest do
   import Plug.Conn
   import Plug.Test
 
-  alias Tightbeam.{DB, Devices, Ledger, Model, Org, Projection, StateResources}
+  alias Tightbeam.{
+    DB,
+    Devices,
+    HarnessProcess,
+    Ledger,
+    Model,
+    Org,
+    Projection,
+    StateResources,
+    WorkState
+  }
+
   alias Tightbeam.Wire.Router
 
   setup do
@@ -45,7 +56,7 @@ defmodule Tightbeam.RestReadConnectionsTest do
     :ok = ensure_all_schemas(db)
 
     {:paired, device} =
-      Devices.pair(db, %{device_id: "d1", claimed_name: "Flynn", platform: nil, model: nil})
+      Devices.pair(db, %{device_id: "d1", claimed_name: "Carla", platform: nil, model: nil})
 
     session =
       Org.create(db, %{
@@ -148,6 +159,39 @@ defmodule Tightbeam.RestReadConnectionsTest do
     {:ok, [[message_id]]} =
       DB.query(ctx.db, "SELECT id FROM messages WHERE sessionKey=?1 ORDER BY seq LIMIT 1", [key])
 
+    :ok = HarnessProcess.ensure_schema(ctx.db)
+    Devices.add_user(ctx.db, "page-reader", false)
+
+    for n <- 1..2 do
+      :ok =
+        execute!(
+          ctx.db,
+          """
+          INSERT INTO assignments (id, subject, holderKey, openedByUser, openedAt)
+          VALUES (?1, ?1, ?2, ?3, ?4)
+          """,
+          ["assignment-#{n}", key, ctx.device.user_id, n]
+        )
+
+      :ok =
+        execute!(
+          ctx.db,
+          """
+          INSERT INTO harness_processes
+            (launchId, adapterKey, harness, preset, host, helperPath, identityPath,
+             launchSequence, state, createdAt)
+          VALUES (?1, ?1, 'claude', 'default', 'fixture-node', 'helper', 'identity',
+                  ?2, 'launching', ?2)
+          """,
+          ["launch-#{n}", n]
+        )
+    end
+
+    assert %{cursor: work_cursor} = WorkState.emit(ctx.db, "assignment-2", nil)
+    work_path = "/api/work?limit=1"
+    users_path = "/api/users?limit=1&tail=false"
+    processes_path = "/api/harness-processes?limit=1&tail=false"
+
     paths = [
       "/api/sessions",
       "/api/sessions/#{key}/messages/#{message_id}",
@@ -165,7 +209,10 @@ defmodule Tightbeam.RestReadConnectionsTest do
       "/api/facts/1",
       "/api/critical-state/#{key}",
       "/api/devices/d1",
-      "/api/decision-requests/dr_missing"
+      "/api/decision-requests/dr_missing",
+      work_path,
+      users_path,
+      processes_path
     ]
 
     parent = self()
@@ -202,6 +249,31 @@ defmodule Tightbeam.RestReadConnectionsTest do
 
     assert responses["/api/sessions/#{key}/messages/#{message_id}"].status == 200
     assert responses["/api/sessions"].status == 200
+
+    for {path, items_key, expected, tuple, more_before?} <- [
+          {work_path, "work", %{"id" => "assignment-2"}, [2, "assignment-2"], true},
+          {users_path, "items", %{"userId" => ctx.device.user_id, "isAdmin" => true},
+           [ctx.device.user_id], false},
+          {processes_path, "items", %{"id" => "launch-1", "state" => "launching"},
+           [1, "launch-1"], false}
+        ] do
+      response = responses[path]
+      assert response.status == 200, response.resp_body
+      payload = JSON.decode!(response.resp_body)
+      assert [item] = payload[items_key]
+      assert Map.take(item, Map.keys(expected)) == expected
+      more_after? = not more_before?
+
+      assert %{
+               "hasMoreBefore" => ^more_before?,
+               "hasMoreAfter" => ^more_after?,
+               "newestCursor" => cursor
+             } = payload["page"]
+
+      assert %{"tuple" => ^tuple} = cursor |> Base.url_decode64!(padding: false) |> JSON.decode!()
+    end
+
+    assert JSON.decode!(responses[work_path].resp_body)["cursor"] == work_cursor
   end
 
   test "bulk sequence query uses one indexed seek per session without scanning history", ctx do
@@ -255,6 +327,53 @@ defmodule Tightbeam.RestReadConnectionsTest do
              }
            } =
              JSON.decode!(response.resp_body)
+  end
+
+  test "the users page is retryable when its reader reaches the deadline", ctx do
+    reader = DB.reader(ctx.db, "SELECT 1")
+    assert is_pid(reader)
+    release = make_ref()
+
+    # Authentication also uses the reader. Delay only the page transaction.
+    debug = fn
+      state, {:in, {:"$gen_call", _from, {:read_transaction, _callback, _deadline}}}, _name ->
+        receive do
+          ^release -> state
+        after
+          10_000 -> state
+        end
+
+      state, _event, _name ->
+        state
+    end
+
+    :ok = :sys.install(reader, {release, debug, nil}, 10_000)
+    previous = Application.fetch_env(:tightbeam, :db_call_timeout_ms)
+    Application.put_env(:tightbeam, :db_call_timeout_ms, 500)
+
+    response =
+      try do
+        get(ctx, "/api/users", "tbc_test")
+      after
+        case previous do
+          {:ok, value} -> Application.put_env(:tightbeam, :db_call_timeout_ms, value)
+          :error -> Application.delete_env(:tightbeam, :db_call_timeout_ms)
+        end
+
+        send(reader, release)
+        :ok = :sys.remove(reader, release, 10_000)
+      end
+
+    assert response.status == 503
+
+    assert %{
+             "error" => %{
+               "code" => "db_timeout",
+               "action" => "retry_safe",
+               "timeoutSource" => "reader_deadline",
+               "effectState" => "none"
+             }
+           } = JSON.decode!(response.resp_body)
   end
 
   test "history pages preserve event ids, ordering and flags with cancellation members", ctx do

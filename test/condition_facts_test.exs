@@ -1,5 +1,19 @@
 defmodule Tightbeam.ConditionFactsTest do
   use Tightbeam.TestCase, async: false
+
+  setup do
+    previous = Application.get_env(:tightbeam, :wait_links_enabled)
+    Application.put_env(:tightbeam, :wait_links_enabled, true)
+
+    on_exit(fn ->
+      if is_nil(previous),
+        do: Application.delete_env(:tightbeam, :wait_links_enabled),
+        else: Application.put_env(:tightbeam, :wait_links_enabled, previous)
+    end)
+
+    :ok
+  end
+
   alias Tightbeam.Model
 
   alias Tightbeam.{
@@ -52,7 +66,7 @@ defmodule Tightbeam.ConditionFactsTest do
     {:ok, _} =
       DB.query(
         db,
-        "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('flynn', 0, 1)"
+        "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('carla', 0, 1)"
       )
 
     Rules.load!(
@@ -64,8 +78,8 @@ defmodule Tightbeam.ConditionFactsTest do
       Org.create(db, %{
         session_key: "agent:condition:app",
         display_name: "Condition target",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "claude",
@@ -100,7 +114,7 @@ defmodule Tightbeam.ConditionFactsTest do
        ctx do
     attrs = %{
       session_key: ctx.session.session_key,
-      origin: "user:flynn",
+      origin: "user:carla",
       prompt: "ready",
       due_at: System.system_time(:millisecond) + 60_000,
       condition_kind: "isolation-ready",
@@ -122,7 +136,7 @@ defmodule Tightbeam.ConditionFactsTest do
                    [[id]] =
                      DB.Txn.q(
                        txn,
-                       "INSERT INTO condition_facts(ts,kind,origin) VALUES (1,'isolation-ready','user:flynn') RETURNING id"
+                       "INSERT INTO condition_facts(ts,kind,origin) VALUES (1,'isolation-ready','user:carla') RETURNING id"
                      )
 
                    Wakes.recognize_condition_fact_in_txn(txn, id)
@@ -151,13 +165,13 @@ defmodule Tightbeam.ConditionFactsTest do
   test "Firehose condition Dispatch files once and replays observation only", ctx do
     alias Tightbeam.{Dispatch, Firehose.Hub}
     hub = start_supervised!({Hub, name: Hub})
-    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "flynn", is_admin: false})
+    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "carla", is_admin: false})
     handlers = Gateway.handlers(%{db: ctx.db, wake_scheduler: ctx.scheduler})
 
     call = %{
       verb: "condition",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: nil,
       params: %{
         kind: "fixture-ready",
@@ -191,7 +205,7 @@ defmodule Tightbeam.ConditionFactsTest do
     assert {:ok, [[1]]} =
              DB.query(ctx.db, "SELECT COUNT(*) FROM condition_facts WHERE kind='fixture-ready'")
 
-    assert {:ok, [["flynn"]]} =
+    assert {:ok, [["carla"]]} =
              DB.query(ctx.db, "SELECT ownerUserId FROM condition_facts WHERE id=?1", [
                fact.fact_id
              ])
@@ -202,24 +216,24 @@ defmodule Tightbeam.ConditionFactsTest do
   test "Firehose cancellation emits once and preserves rollback and authorization", ctx do
     alias Tightbeam.Firehose.Hub
     hub = start_supervised!({Hub, name: Hub})
-    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "flynn", is_admin: false})
+    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "carla", is_admin: false})
 
     wake =
       Wakes.schedule(ctx.db, %{
         session_key: ctx.session.session_key,
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "Cancel fixture",
         due_at: System.system_time(:millisecond) + 60_000
       })
 
     command = %{
       wake_id: wake.wake_id,
-      expected_origin: "user:flynn",
-      requester: %{kind: "user", id: "flynn"},
+      expected_origin: "user:carla",
+      requester: %{kind: "user", id: "carla"},
       reason_kind: "requester_withdrew",
       causal_source: %{
         kind: "verb_call",
-        accepted_event: %{origin: "user:flynn", session_key: nil, principal: {:user, "flynn"}}
+        accepted_event: %{origin: "user:carla", session_key: nil, principal: {:user, "carla"}}
       },
       outcome: %{kind: "no_replacement"}
     }
@@ -272,7 +286,7 @@ defmodule Tightbeam.ConditionFactsTest do
   test "Firehose condition publication keeps tenant matching and one queued delivery", ctx do
     alias Tightbeam.Firehose.Hub
     hub = start_supervised!({Hub, name: Hub})
-    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "flynn", is_admin: false})
+    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "carla", is_admin: false})
 
     assert {:ok, _} =
              DB.query(ctx.db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES('other',0,1)")
@@ -297,8 +311,8 @@ defmodule Tightbeam.ConditionFactsTest do
       ConditionFacts.file(ctx.db, ctx.scheduler, %{
         kind: "deployment-ready",
         scope: "fixture",
-        origin: "user:flynn",
-        owner_user_id: "flynn"
+        origin: "user:carla",
+        owner_user_id: "carla"
       })
 
     assert is_integer(matched.fact_id)
@@ -380,7 +394,7 @@ defmodule Tightbeam.ConditionFactsTest do
         kind: "deploy-succeeded",
         scope: "prod",
         origin: "process:ci",
-        owner_user_id: "flynn"
+        owner_user_id: "carla"
       })
 
     wake = condition_wake(ctx, "deploy-succeeded", "prod")
@@ -393,7 +407,7 @@ defmodule Tightbeam.ConditionFactsTest do
         kind: "deploy-succeeded",
         scope: "staging",
         origin: "process:ci",
-        owner_user_id: "flynn"
+        owner_user_id: "carla"
       })
 
     assert mismatch.fact_id > preexisting.fact_id
@@ -405,7 +419,7 @@ defmodule Tightbeam.ConditionFactsTest do
         kind: "deploy-succeeded",
         scope: "prod",
         origin: "process:ci",
-        owner_user_id: "flynn"
+        owner_user_id: "carla"
       })
 
     assert %{state: "fired", fired_by: "condition"} = Wakes.get(ctx.db, wake.wake_id)
@@ -428,7 +442,7 @@ defmodule Tightbeam.ConditionFactsTest do
       kind: "deploy-succeeded",
       scope: "prod",
       origin: "process:ci",
-      owner_user_id: "flynn"
+      owner_user_id: "carla"
     })
 
     assert [
@@ -529,7 +543,7 @@ defmodule Tightbeam.ConditionFactsTest do
             kind: "older-kind",
             scope: "prod",
             origin: "process:ci",
-            owner_user_id: "flynn"
+            owner_user_id: "carla"
           })
 
         newer =
@@ -537,7 +551,7 @@ defmodule Tightbeam.ConditionFactsTest do
             kind: "newer-kind",
             scope: "prod",
             origin: "process:ci",
-            owner_user_id: "flynn"
+            owner_user_id: "carla"
           })
 
         {older, newer}
@@ -624,7 +638,7 @@ defmodule Tightbeam.ConditionFactsTest do
                ConditionFacts.file(ctx.db, ctx.scheduler, %{
                  kind: kind,
                  scope: "asg_fixture",
-                 origin: "user:flynn"
+                 origin: "user:carla"
                })
     end
 
@@ -672,7 +686,7 @@ defmodule Tightbeam.ConditionFactsTest do
     assert scoped_hint.example =~ "--when-scope 'prod east'"
 
     assert condition_handler.(%{
-             origin: "user:flynn",
+             origin: "user:carla",
              params: %{kind: "escalation-ruled"}
            }).code == "reserved_kind"
   end
@@ -705,6 +719,7 @@ defmodule Tightbeam.ConditionFactsTest do
     end
   end
 
+  @tag :landing_seek
   test "observed merge payloads persist once and associate by exact merge or head commit", ctx do
     merge_commit = String.duplicate("a", 40)
     head_commit = String.duplicate("b", 40)
@@ -760,6 +775,44 @@ defmodule Tightbeam.ConditionFactsTest do
                "observedAt" => first.ts
              }
            ]
+
+    observer = self()
+
+    assert {:ok, [_landing]} =
+             DB.read_transaction(ctx.db, fn txn ->
+               trace = fn {:sql_query, sql, _count} ->
+                 send(observer, {:landing_lookup_sql, sql})
+               end
+
+               ConditionFacts.landings_for_commits(Tightbeam.DB.Txn.observe_queries(txn, trace), [
+                 merge_commit
+               ])
+             end)
+
+    assert_receive {:landing_lookup_sql, sql}
+
+    assert {:ok, plan} =
+             DB.query(ctx.db, "EXPLAIN QUERY PLAN " <> sql, [JSON.encode!([merge_commit])])
+
+    details = Enum.map(plan, &List.last/1)
+
+    assert Enum.any?(
+             details,
+             &String.contains?(
+               &1,
+               "SEARCH condition_facts USING INDEX condition_facts_landing_commit"
+             )
+           )
+
+    assert Enum.any?(
+             details,
+             &String.contains?(
+               &1,
+               "SEARCH condition_facts USING INDEX condition_facts_landing_head"
+             )
+           )
+
+    refute Enum.any?(details, &String.contains?(&1, "SCAN condition_facts"))
 
     assert ConditionFacts.landings_for_commits(ctx.db, [head_commit]) ==
              ConditionFacts.landings_for_commits(ctx.db, [merge_commit])
@@ -827,7 +880,7 @@ defmodule Tightbeam.ConditionFactsTest do
       ConditionFacts.file(ctx.db, ctx.scheduler, %{
         kind: "tour-given",
         scope: "agent:first:app",
-        origin: "user:flynn"
+        origin: "user:carla"
       })
 
     second =
@@ -846,7 +899,7 @@ defmodule Tightbeam.ConditionFactsTest do
                ts: first.ts,
                kind: "tour-given",
                scope: "agent:first:app",
-               origin: "user:flynn"
+               origin: "user:carla"
              }
            }
 
@@ -867,7 +920,7 @@ defmodule Tightbeam.ConditionFactsTest do
     ConditionFacts.file(ctx.db, ctx.scheduler, %{
       kind: "build-green",
       scope: "staging",
-      origin: "user:flynn"
+      origin: "user:carla"
     })
 
     # Wait for the delivery pass the condition nudge queued.
@@ -886,7 +939,7 @@ defmodule Tightbeam.ConditionFactsTest do
     ConditionFacts.file(ctx.db, ctx.scheduler, %{
       kind: "release-ready",
       scope: "prod",
-      origin: "user:flynn"
+      origin: "user:carla"
     })
 
     # Wait for the delivery pass the condition nudge queued.
@@ -956,7 +1009,7 @@ defmodule Tightbeam.ConditionFactsTest do
           kind: "seq-kind",
           scope: "a",
           origin: "process:ci",
-          owner_user_id: "flynn"
+          owner_user_id: "carla"
         })
       end)
 
@@ -966,7 +1019,7 @@ defmodule Tightbeam.ConditionFactsTest do
           kind: "seq-kind",
           scope: "b",
           origin: "process:ci",
-          owner_user_id: "flynn"
+          owner_user_id: "carla"
         })
       end)
 
@@ -1019,7 +1072,7 @@ defmodule Tightbeam.ConditionFactsTest do
       kind: "batch-scope",
       scope: "wanted",
       origin: "process:ci",
-      owner_user_id: "flynn"
+      owner_user_id: "carla"
     })
 
     # Wait for the delivery pass the condition nudge queued.
@@ -1049,7 +1102,7 @@ defmodule Tightbeam.ConditionFactsTest do
     ConditionFacts.file(ctx.db, ctx.scheduler, %{
       kind: "tenant-scoped",
       scope: "same-scope",
-      origin: "user:flynn"
+      origin: "user:carla"
     })
 
     assert %{state: "fired", fired_by: "condition"} = Wakes.get(ctx.db, wake.wake_id)
@@ -1198,10 +1251,10 @@ defmodule Tightbeam.ConditionFactsTest do
         file.(%{
           kind: "fixture-nullable-owner",
           scope: "owned",
-          origin: "user:flynn"
+          origin: "user:carla"
         })
 
-      assert {:ok, [["flynn", "user:flynn"]]} =
+      assert {:ok, [["carla", "user:carla"]]} =
                DB.query(ctx.db, "SELECT ownerUserId, origin FROM condition_facts WHERE id=?1", [
                  owned_fact.fact_id
                ])
@@ -1273,7 +1326,7 @@ defmodule Tightbeam.ConditionFactsTest do
           kind: "recovery-scope",
           scope: "wanted",
           origin: "process:ci",
-          owner_user_id: "flynn"
+          owner_user_id: "carla"
         })
       end)
 
@@ -1489,7 +1542,7 @@ defmodule Tightbeam.ConditionFactsTest do
         due_at: System.system_time(:millisecond) + 60_000,
         condition_kind: "urgent-condition",
         condition_scope: nil,
-        owner_user_id: "flynn",
+        owner_user_id: "carla",
         creator_session_key: "agent:owner:app",
         class: "algedonic"
       })
@@ -1509,7 +1562,7 @@ defmodule Tightbeam.ConditionFactsTest do
       kind: "urgent-condition",
       scope: "prod",
       origin: "process:ci",
-      owner_user_id: "flynn"
+      owner_user_id: "carla"
     })
 
     staged = Wakes.get(ctx.db, wake.wake_id)
@@ -1527,7 +1580,7 @@ defmodule Tightbeam.ConditionFactsTest do
       kind: "urgent-condition",
       scope: "later",
       origin: "process:ci",
-      owner_user_id: "flynn"
+      owner_user_id: "carla"
     })
 
     assert Wakes.get(ctx.db, wake.wake_id).prompt == wake.prompt

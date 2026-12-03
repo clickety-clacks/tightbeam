@@ -155,9 +155,31 @@ defmodule Tightbeam.RowReactions.Snapshot do
 
     personal = if item, do: Org.personal_session_key(item["ownerUserId"])
 
+    legacy_slate_prompt =
+      case event do
+        %{
+          "historical" => true,
+          "operation" => "assignment_closed",
+          "source" => %{"kind" => "wake", "id" => wake_id}
+        } ->
+          case Wakes.get_in_txn(txn, wake_id) do
+            %{prompt: prompt} -> prompt
+            _ -> nil
+          end
+
+        _ ->
+          nil
+      end
+
     %{
       "work_item" => item,
+      "legacy_slate_prompt" => legacy_slate_prompt,
       "open_assignment_count" => count,
+      "work_item_wait_active" => Tightbeam.WorkItemWaits.active_in_txn?(txn, id),
+      "has_assignments" =>
+        Txn.q(txn, "SELECT 1 FROM assignments WHERE workItemId=?1 LIMIT 1", [id]) != [],
+      "coverage_recipient" =>
+        item && Tightbeam.WorkItemCoverage.recipient_in_txn(txn, id, event["coverage"] || %{}),
       "personal_session_key" => personal,
       "sessions" =>
         sessions(txn, [

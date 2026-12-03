@@ -1,0 +1,200 @@
+defmodule Tightbeam.HarklightAgent do
+  @moduledoc false
+
+  alias Tightbeam.HarklightChild
+
+  def find_executable, do: System.find_executable("harklight-agent")
+
+  def runner(opts, missing_error) do
+    case Keyword.get(opts, :runner) do
+      fun when is_function(fun, 1) ->
+        {:ok, fun}
+
+      nil ->
+        case find_executable() do
+          nil -> {:error, missing_error}
+          executable -> {:ok, fn args -> run(executable, args) end}
+        end
+    end
+  end
+
+  # Direct calls keep System.cmd's inherited environment and working directory.
+  def run(executable, args), do: System.cmd(executable, args, stderr_to_stdout: true)
+
+  # Listener calls go through the manager's custody and lifetime-lock path.
+  @feed_admission_timeout 30_000
+
+  def launch_feed(manager, handle, executable, args) do
+    with {:ok, token, opts} <-
+           GenServer.call(manager, {:launch_child, handle}, @feed_admission_timeout) do
+      opts =
+        Keyword.put(opts, :register_port, fn port ->
+          GenServer.call(manager, {:listener_port, handle, token, port}, @feed_admission_timeout)
+        end)
+
+      result = open_feed(handle, executable, args, opts)
+
+      try do
+        case GenServer.call(
+               manager,
+               {:launch_result, handle, token, result},
+               @feed_admission_timeout
+             ) do
+          {:ok, _, _, _} = success ->
+            success
+
+          error ->
+            close_unregistered_feed(result)
+            error
+        end
+      catch
+        :exit, reason ->
+          close_unregistered_feed(result)
+          exit(reason)
+      end
+    end
+  end
+
+  defp close_unregistered_feed({:ok, port, _initial}) do
+    HarklightChild.request_stop(port)
+    if Port.info(port), do: Port.close(port)
+  end
+
+  defp close_unregistered_feed({:error, _}), do: :ok
+
+  def open_feed(handle, executable, args, opts),
+    do: HarklightChild.open({:handle, handle}, executable, args, opts)
+
+  def collect_feed(port, initial, admission \\ :waiting),
+    do: HarklightChild.collect(port, initial, admission)
+
+  def version_args, do: ["--version"]
+  def capabilities_args, do: ["capabilities", "--local"]
+  def journal_id_args, do: ["journal-id"]
+
+  def retry_args(op_id), do: operation_args(["retry"], op_id)
+  def retry_args(op_id, journal_id), do: retry_args(op_id) ++ ["--journal-id", journal_id]
+
+  def retry_journal_id(["retry", "--op-id", _key, "--journal-id", id]), do: id
+  def retry_journal_id(_args), do: nil
+
+  def operation_args(args, op_id), do: args ++ ["--op-id", op_id]
+
+  def session_args(:end, handle), do: ["session", "end", "--session", handle]
+
+  def read_args(handle, :prepare), do: ["read", "--session", handle, "--pending", "--prepare"]
+
+  def read_args(handle, {:resume, token}),
+    do: ["read", "--session", handle, "--pending", "--resume", token]
+
+  def listen_args(handle, start, stops_on_expiry?),
+    do: ["listen", "--follow", "--session", handle | feed_args(start, stops_on_expiry?)]
+
+  defp feed_args({:after, rev}, true), do: ["--after", to_string(rev), "--on-expired", "exit"]
+  defp feed_args({:after, rev}, false), do: ["--after", to_string(rev)]
+  defp feed_args({:after, rev, :agent_recovers}, _), do: ["--after", to_string(rev)]
+  defp feed_args(:snapshot, _), do: ["--snapshot"]
+
+  def message_get_args(item), do: ["message-get", "--item-id", item]
+
+  def message_get_args(sender, message),
+    do: ["message-get", "--sender-id", sender, "--message-id", message]
+
+  def messages_args(token), do: if(token, do: ["messages", "--page", token], else: ["messages"])
+
+  def advisory_ack_args(item, advisory),
+    do: ["advisory-ack", "--item-id", item, "--advisory-id", advisory]
+
+  def receipt_args(item, nil), do: ["receipt", "--item-id", item]
+  def receipt_args(item, entry), do: ["receipt", "--item-id", item, "--entry-id", entry]
+
+  def receipt_args(args, agent, rerouted?) do
+    args = args ++ ["--agent", agent]
+    if rerouted?, do: args ++ ["--rerouted"], else: args
+  end
+
+  def reply_args(item, entry, body),
+    do: ["reply", "--item-id", item, "--in-reply-to", entry, "--body", body]
+
+  def result_args(item, status), do: ["result", "--item-id", item, "--status", status]
+
+  def progress_args(handle, item, percent, stage, note) do
+    args = [
+      "progress",
+      "--session",
+      handle,
+      "--request",
+      item,
+      "--percent",
+      to_string(percent),
+      "--stage",
+      stage
+    ]
+
+    if is_nil(note), do: args, else: args ++ ["--note", note]
+  end
+
+  def retract_args(item, entry), do: reply_target_args(["retract", "--item-id", item], entry)
+
+  def revise_args(item, params, choices) do
+    args = [
+      "revise",
+      "--item-id",
+      item,
+      "--base-revision",
+      to_string(params.base_revision),
+      "--title",
+      params.title
+    ]
+
+    args = if params[:body], do: args ++ ["--body", params.body], else: args
+    args = if params[:clear_choices], do: args ++ ["--clear-choices"], else: args
+    args = reply_target_args(args, params[:in_reply_to])
+    Enum.reduce(choices, args, fn choice, acc -> acc ++ ["--choice", choice] end)
+  end
+
+  defp reply_target_args(args, nil), do: args
+  defp reply_target_args(args, entry), do: args ++ ["--in-reply-to", entry]
+
+  def send_args({:execute, op_id}), do: ["send", "--execute", "--op-id", op_id]
+
+  def send_args({:prepare, input, supersedes, op_id, agent_type}) do
+    args = [
+      "send",
+      "--prepare",
+      "--op-id",
+      op_id,
+      "--session",
+      input.session,
+      "--sender-id",
+      input.sender,
+      "--title",
+      input.title
+    ]
+
+    args = if is_nil(agent_type), do: args, else: args ++ ["--type", agent_type]
+    args = if input.answer_ui, do: args ++ ["--answer-ui", input.answer_ui], else: args
+    args = if input.message_kind, do: args ++ ["--kind", input.message_kind], else: args
+    args = if input.importance, do: args ++ ["--importance", input.importance], else: args
+    args = if input.stake, do: args ++ ["--stake", input.stake], else: args
+    args = if input.by_when, do: args ++ ["--by-when", input.by_when], else: args
+    args = if input.reply, do: args ++ ["--reply"], else: args
+    args = if input.body, do: args ++ ["--body", input.body], else: args
+
+    args =
+      if is_nil(input.progress),
+        do: args,
+        else:
+          args ++
+            ["--progress", to_string(input.progress), "--progress-stage", input.progress_stage]
+
+    args =
+      if is_nil(input.progress_note),
+        do: args,
+        else: args ++ ["--progress-note", input.progress_note]
+
+    args = Enum.reduce(input.choices, args, fn choice, acc -> acc ++ ["--choice", choice] end)
+    args = Enum.reduce(input.files, args, fn file, acc -> acc ++ ["--file", file] end)
+    Enum.reduce(supersedes, args, fn id, acc -> acc ++ ["--supersedes", id] end)
+  end
+end

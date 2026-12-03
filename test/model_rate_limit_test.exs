@@ -2,6 +2,7 @@ defmodule Tightbeam.HarnessHealth.ModelRateLimitTest do
   use Tightbeam.TestCase, async: false
 
   alias Tightbeam.{ConditionFacts, DB, HarnessHealth, HarnessProcess, Ledger, Model, Org}
+  alias Tightbeam.Harness.FailureEvidence
   alias Tightbeam.HarnessHealth.ModelRateLimit
 
   # The shape the Claude adapter reports: the same typed kind carries both a
@@ -25,7 +26,7 @@ defmodule Tightbeam.HarnessHealth.ModelRateLimitTest do
     start_supervised!({DB, path: ":memory:", name: db})
     :ok = Tightbeam.Schema.ensure_all(db)
 
-    main = Org.personal_session_key("flynn")
+    main = Org.personal_session_key("carla")
     session(db, main, "codex", "gpt-5", "main")
 
     sessions =
@@ -75,6 +76,31 @@ defmodule Tightbeam.HarnessHealth.ModelRateLimitTest do
     assert queued(ctx.db, ctx.sessions.fable_2) == 1
   end
 
+  test "retuning the source preserves its original model and limits replay to that source", ctx do
+    original = ctx.sessions.fable_1
+    failed_seq = fail_turn!(ctx.db, original, @model_429)
+    saved = ModelRateLimit.for_turn(ctx.db, failed_seq)
+    assert saved.model == "claude-fable-5-2"
+    assert saved.cause =~ @model_429["message"]
+
+    assert {:ok, []} =
+             DB.query(
+               ctx.db,
+               "UPDATE sessions SET model='claude-sonnet-5-5' WHERE sessionKey=?1",
+               [
+                 original
+               ]
+             )
+
+    succeed_turn!(ctx.db, ctx.sessions.sonnet)
+    assert ModelRateLimit.for_turn(ctx.db, failed_seq) == saved
+    assert queued(ctx.db, original) == 0
+
+    succeed_turn!(ctx.db, original)
+    assert ModelRateLimit.for_turn(ctx.db, failed_seq) == saved
+    assert queued(ctx.db, original) == 1
+  end
+
   test "an account-wide limit from two sessions still fences the harness", ctx do
     failure = fn model ->
       put_in(@weekly_limit["data"]["model"], model)
@@ -112,39 +138,39 @@ defmodule Tightbeam.HarnessHealth.ModelRateLimitTest do
 
   test "scope separates request-rate limits from plan limits" do
     model = "claude-fable-5-2"
-    assert {:model, ^model} = ModelRateLimit.scope(@model_429["message"], model)
-    assert {:model, ^model} = ModelRateLimit.scope("HTTP 429 Too Many Requests", model)
-    assert :account = ModelRateLimit.scope(@weekly_limit["message"], model)
-    assert :account = ModelRateLimit.scope("You've hit your usage limit.", model)
-    assert :account = ModelRateLimit.scope("You've hit your 5-hour limit", model)
-    assert :account = ModelRateLimit.scope("Limit reached · resets 4:00pm UTC", model)
-    assert :account = ModelRateLimit.scope("rate limit · resets Oct 23, 5pm (UTC)", model)
+    assert {:model, ^model} = FailureEvidence.scope(@model_429["message"], model)
+    assert {:model, ^model} = FailureEvidence.scope("HTTP 429 Too Many Requests", model)
+    assert :account = FailureEvidence.scope(@weekly_limit["message"], model)
+    assert :account = FailureEvidence.scope("You've hit your usage limit.", model)
+    assert :account = FailureEvidence.scope("You've hit your 5-hour limit", model)
+    assert :account = FailureEvidence.scope("Limit reached · resets 4:00pm UTC", model)
+    assert :account = FailureEvidence.scope("rate limit · resets Oct 23, 5pm (UTC)", model)
     # A limit that names the turn's model family is that model's.
     assert {:model, "claude-opus-5-5"} =
-             ModelRateLimit.scope("You've hit your Opus weekly limit", "claude-opus-5-5")
+             FailureEvidence.scope("You've hit your Opus weekly limit", "claude-opus-5-5")
 
-    assert :account = ModelRateLimit.scope("You've hit your Opus weekly limit", model)
+    assert :account = FailureEvidence.scope("You've hit your Opus weekly limit", model)
     # No known model keeps today's harness-wide behaviour.
-    assert :account = ModelRateLimit.scope(@model_429["message"], nil)
+    assert :account = FailureEvidence.scope(@model_429["message"], nil)
   end
 
   test "compactor model evidence requires an explicit model name and a replay-safe attempt key",
        ctx do
     model = "claude-haiku-5-5"
     identity = Model.new(model, context: "1m")
-    assert ModelRateLimit.model_named?("You've hit your Haiku weekly limit", identity)
-    assert ModelRateLimit.model_named?("Rate limit for claude-haiku-5-5.", identity)
-    assert ModelRateLimit.model_named?("Rate limit for claude-haiku-5-5[1m].", identity)
-    refute ModelRateLimit.model_named?("Rate limit for claude-haiku-5-5-preview", identity)
-    refute ModelRateLimit.model_named?("Rate limit for claude-haiku-5-5[2m]", identity)
-    refute ModelRateLimit.model_named?("You've hit your other-haiku weekly limit", identity)
+    assert FailureEvidence.model_named?("You've hit your Haiku weekly limit", identity)
+    assert FailureEvidence.model_named?("Rate limit for claude-haiku-5-5.", identity)
+    assert FailureEvidence.model_named?("Rate limit for claude-haiku-5-5[1m].", identity)
+    refute FailureEvidence.model_named?("Rate limit for claude-haiku-5-5-preview", identity)
+    refute FailureEvidence.model_named?("Rate limit for claude-haiku-5-5[2m]", identity)
+    refute FailureEvidence.model_named?("You've hit your other-haiku weekly limit", identity)
 
-    refute ModelRateLimit.model_named?(
+    refute FailureEvidence.model_named?(
              "You've hit your weekly limit. Model was not changed.",
              identity
            )
 
-    refute ModelRateLimit.model_named?("HTTP 429 Too Many Requests", identity)
+    refute FailureEvidence.model_named?("HTTP 429 Too Many Requests", identity)
 
     input = %{
       harness: "claude",
@@ -323,8 +349,8 @@ defmodule Tightbeam.HarnessHealth.ModelRateLimitTest do
       session_key: key,
       display_name: key,
       kind: kind,
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: harness,

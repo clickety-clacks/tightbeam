@@ -152,7 +152,7 @@ defmodule Tightbeam.EscalationDeliveryFixture do
            ] =
              notification_wakes(ctx.db)
 
-    assert main == Org.personal_session_key("flynn")
+    assert main == Org.personal_session_key("carla")
     assert deadline_wake.due_at == request.deadline_at
     assert deadline_wake.prompt =~ request.id
     assert deadline_wake.prompt =~ request.raiser_id
@@ -624,7 +624,7 @@ defmodule Tightbeam.EscalationDeliveryFixture do
       })
 
     assert control.target_gate == 1
-    assert %{state: "retired"} = Org.retire(ctx.db, "mid", "user:flynn", 1_000)
+    assert %{state: "retired"} = Org.retire(ctx.db, "mid", "user:carla", 1_000)
 
     assert %{session_key: "top", state: "pending"} =
              Wakes.get(ctx.db, addressed_wake.wake_id)
@@ -662,7 +662,7 @@ defmodule Tightbeam.EscalationDeliveryFixture do
     :ok =
       DB.execute(
         db,
-        "INSERT OR IGNORE INTO users (userId, isAdmin, createdAt) VALUES ('flynn',0,1)"
+        "INSERT OR IGNORE INTO users (userId, isAdmin, createdAt) VALUES ('carla',0,1)"
       )
 
     host = Placement.local_host_name()
@@ -670,7 +670,7 @@ defmodule Tightbeam.EscalationDeliveryFixture do
     create_session(db, "mid", host, "top")
     create_session(db, "holder", host, "mid")
     create_session(db, "raiser", host)
-    create_session(db, Org.personal_session_key("flynn"), host)
+    create_session(db, Org.personal_session_key("carla"), host)
     :ok
   end
 
@@ -678,9 +678,9 @@ defmodule Tightbeam.EscalationDeliveryFixture do
     Org.create(db, %{
       session_key: key,
       display_name: key,
-      kind: if(key == Org.personal_session_key("flynn"), do: "main", else: "custom"),
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      kind: if(key == Org.personal_session_key("carla"), do: "main", else: "custom"),
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: host,
       harness: "claude",
@@ -740,8 +740,8 @@ defmodule Tightbeam.EscalationDeliveryFixture do
     item =
       WorkItems.__handle__(ctx.db, "work-item-create", %{
         verb: "work-item-create",
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         session_key: nil,
         params: %{title: "Delivery trace"}
       })
@@ -749,8 +749,8 @@ defmodule Tightbeam.EscalationDeliveryFixture do
     assert %{deliveryOwnerSessionKey: "mid"} =
              WorkItems.__handle__(ctx.db, "work-item-update", %{
                verb: "work-item-update",
-               origin: "user:flynn",
-               principal: {:user, "flynn"},
+               origin: "user:carla",
+               principal: {:user, "carla"},
                session_key: nil,
                params: %{work_item_id: item.id, delivery_owner_session_key: "mid"}
              })

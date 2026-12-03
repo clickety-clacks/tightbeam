@@ -13,7 +13,7 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
     :ok = Tightbeam.Schema.ensure_all(db)
 
     {:paired, device} =
-      Devices.pair(db, %{device_id: "d1", claimed_name: "Flynn", platform: nil, model: nil})
+      Devices.pair(db, %{device_id: "d1", claimed_name: "Carla", platform: nil, model: nil})
 
     {:ok, state} =
       ChangeSocket.init(%{
@@ -214,7 +214,7 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
       Ledger.enqueue(ctx.db, %{
         session_key: session.session_key,
         message_id: message_id,
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "queued prompt"
       })
     end
@@ -289,6 +289,36 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
              ChangeSocket.handle_info(:firehose_heartbeat, state)
 
     assert JSON.decode!(heartbeat)["type"] == "heartbeat"
+
+    # A live notice whose payload cannot be encoded closes the feed as before;
+    # the log keeps its class and the exception class, not the payload.
+    unencodable = put_in(notice, ["payload", "messageId"], %{"secret" => "payload-marker"})
+
+    {closed, closed_log} =
+      ExUnit.CaptureLog.with_log(fn ->
+        ChangeSocket.handle_info({:firehose_notice, unencodable}, state)
+      end)
+
+    assert {:stop, :normal, 1008, _state} = closed
+    assert closed_log =~ "change feed notice not delivered phase=encode error=ArgumentError"
+    refute closed_log =~ "payload-marker"
+    refute closed_log =~ "turn.queued"
+
+    # Malformed class values never reach that log: such a notice is delivered
+    # exactly as before this change, and nothing from it is logged.
+    for class <- ["secret-class-marker", %{"secret-class-marker" => 1}, 42] do
+      malformed = Map.put(notice, "class", class)
+
+      {delivered, delivered_log} =
+        ExUnit.CaptureLog.with_log(fn ->
+          ChangeSocket.handle_info({:firehose_notice, malformed}, state)
+        end)
+
+      assert {:push, {:text, _frame}, _state} = delivered
+      refute delivered_log =~ "change feed notice not delivered"
+      refute delivered_log =~ "secret-class-marker"
+    end
+
     ChangeSocket.terminate(:normal, state)
   end
 
@@ -720,10 +750,10 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
 
     target =
       Org.create(ctx.db, %{
-        session_key: "agent:flynn-target",
-        display_name: "Flynn target",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        session_key: "agent:carla-target",
+        display_name: "Carla target",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "claude",
@@ -735,7 +765,7 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
              Ledger.enqueue(ctx.db, %{
                session_key: target.session_key,
                message_id: "queued-message",
-               origin: "user:flynn",
+               origin: "user:carla",
                prompt: "queued prompt"
              })
 
@@ -745,7 +775,7 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
                "INSERT INTO turns " <>
                  "(sessionKey, messageId, origin, prompt, status, createdAt, startedAt) " <>
                  "VALUES (?1, ?2, ?3, ?4, 'running', ?5, ?6)",
-               [target.session_key, "target-message", "user:flynn", "active prompt", 1, 1]
+               [target.session_key, "target-message", "user:carla", "active prompt", 1, 1]
              )
 
     {:push, {:text, auth}, state} =
@@ -835,7 +865,7 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
     {:push, {:text, auth_bytes}, state} =
       inbound(%{"type" => "auth", "token" => ctx.device.token}, ctx.state)
 
-    assert %{"type" => "auth_result", "success" => true, "userId" => "flynn"} =
+    assert %{"type" => "auth_result", "success" => true, "userId" => "carla"} =
              JSON.decode!(auth_bytes)
 
     {:push, {:text, _ready}, state} =
@@ -1028,7 +1058,7 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
     retirement = %{
       "class" => "session.retired",
       "refs" => %{"sessionKey" => "agent:worker"},
-      "payload" => %{"sessionKey" => "agent:worker", "ownerUserId" => "flynn"}
+      "payload" => %{"sessionKey" => "agent:worker", "ownerUserId" => "carla"}
     }
 
     Hub.publish(ctx.hub, retirement)
@@ -1217,11 +1247,11 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
   test "condition facts share owner visibility and critical state is admin-only", ctx do
     fact = %{
       "class" => "condition_fact.filed",
-      "refs" => %{"principal" => "user:flynn"},
-      "payload" => %{"factId" => 1, "origin" => "user:flynn"}
+      "refs" => %{"principal" => "user:carla"},
+      "payload" => %{"factId" => 1, "origin" => "user:carla"}
     }
 
-    assert Tightbeam.StateVisibility.visible?(ctx.db, fact, "flynn", false)
+    assert Tightbeam.StateVisibility.visible?(ctx.db, fact, "carla", false)
     refute Tightbeam.StateVisibility.visible?(ctx.db, fact, "other", false)
 
     critical = %{
@@ -1230,8 +1260,8 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
       "payload" => %{"sessionKey" => "agent:worker"}
     }
 
-    assert Tightbeam.StateVisibility.visible?(ctx.db, critical, "flynn", true)
-    refute Tightbeam.StateVisibility.visible?(ctx.db, critical, "flynn", false)
+    assert Tightbeam.StateVisibility.visible?(ctx.db, critical, "carla", true)
+    refute Tightbeam.StateVisibility.visible?(ctx.db, critical, "carla", false)
   end
 
   # Session writes hand their committed rows to the hub registered under the
@@ -1304,10 +1334,10 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
   end
 
   defp assert_registry_match!(handler_effects, rows) do
-    # Archive/release are lifecycle entry points, not executable Gateway verbs.
-    # ArtifactsTest drives their real commits and verifies the emitted classes.
+    # The cleanup worker and explicit release commit these lifecycle events.
+    # The archival tests verify the emitted classes.
     {:module, Tightbeam.Artifacts} = Code.ensure_loaded(Tightbeam.Artifacts)
-    assert function_exported?(Tightbeam.Artifacts, :archive_session, 4)
+    assert function_exported?(Tightbeam.Artifacts, :archive_cleaned_in_txn, 3)
     assert function_exported?(Tightbeam.Artifacts, :release, 2)
 
     # TurnEvents commits these event rows outside the executable Gateway handlers.
@@ -1341,13 +1371,13 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
         ctx.db,
         """
         INSERT INTO work_items(id,title,ownerUserId,state,createdByUser,createdAt)
-        VALUES (?1,'Socket fixture','flynn','open','flynn',1)
+        VALUES (?1,'Socket fixture','carla','open','carla',1)
         """,
         [id]
       )
 
     payload =
-      StateResources.query_work_item(ctx.db, id, %{principal: {:user, "flynn"}})
+      StateResources.query_work_item(ctx.db, id, %{principal: {:user, "carla"}})
       |> StateResources.work_item()
 
     %{
@@ -1355,7 +1385,7 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
       "resource" => "work-items",
       "op" => "upsert",
       "occurredAt" => 1,
-      "refs" => %{"workItemId" => id, "ownerUserId" => "flynn"},
+      "refs" => %{"workItemId" => id, "ownerUserId" => "carla"},
       "payload" => payload
     }
   end

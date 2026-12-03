@@ -1,7 +1,7 @@
 defmodule Tightbeam.RetireOpenDescendantsTest do
   use Tightbeam.TestCase, async: false
 
-  alias Tightbeam.{DB, Gateway, Ledger, Model, Org, Projection, Roles, Wakes}
+  alias Tightbeam.{DB, Gateway, Ledger, Model, Org, Projection, Roles, StateResources, Wakes}
 
   @owner "retire-owner"
   @main Org.personal_session_key(@owner)
@@ -19,6 +19,23 @@ defmodule Tightbeam.RetireOpenDescendantsTest do
 
     ensure_main_session(name, @owner)
     %{db: name}
+  end
+
+  test "retiring a session with only queued work publishes it as idle", %{db: db} do
+    key = "session:queued"
+    create_session(db, key, @main, "Queued session")
+    {_wake, turn_seq} = add_pending_work(db, key)
+
+    assert %{"mechanicalStatus" => "running"} = StateResources.session(Org.get(db, key))
+    assert {:ok, [["queued"]]} = DB.query(db, "SELECT status FROM turns WHERE seq=?1", [turn_seq])
+
+    assert %{retired_session_keys: [^key]} = retire(db, key, %{})
+
+    assert {:ok, [["canceled"]]} =
+             DB.query(db, "SELECT status FROM turns WHERE seq=?1", [turn_seq])
+
+    assert %{"state" => "retired", "mechanicalStatus" => "idle"} =
+             StateResources.session(Org.get(db, key))
   end
 
   test "refuses before effects and lists protected work, the retired set, and its accountable parent",

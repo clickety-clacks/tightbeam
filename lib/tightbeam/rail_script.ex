@@ -1,7 +1,8 @@
 defmodule Tightbeam.RailScript do
   @moduledoc "Contained, synchronous executor for dispatch-tier rail checks."
 
-  alias Tightbeam.{Containment, EventLog, Org, Placement}
+  alias Tightbeam.{Containment, ErrorDiagnostic, EventLog, Org, Placement}
+  require Logger
 
   # The exit class for a deny reached WITHOUT the observation that names it.
   #
@@ -21,6 +22,16 @@ defmodule Tightbeam.RailScript do
   # reason-reading consumers stay exactly as they were. Only the class splits.
   @unreported "unreported"
 
+  @wrapper_diagnostics %{
+    {10, "rail-exec/v1 wrapper_input_read io\n"} => "cause=wrapper_input_read class=io",
+    {10, "rail-exec/v1 child_input_stage io\n"} => "cause=child_input_stage class=io",
+    {10, "rail-exec/v1 child_input_undelivered delivery\n"} =>
+      "cause=child_input_undelivered class=delivery",
+    {10, "rail-exec/v1 child_exit_observation io\n"} => "cause=child_exit_observation class=io",
+    {10, "rail-exec/v1 child_wait io\n"} => "cause=child_wait class=io",
+    {20, "rail-exec/v1 child_deadline timeout\n"} => "cause=child_deadline class=timeout"
+  }
+
   @type result ::
           {:ok, token :: String.t(), exit_class :: String.t()}
           | {:error, reason :: String.t(), exit_class :: String.t()}
@@ -30,50 +41,100 @@ defmodule Tightbeam.RailScript do
     scratch = Path.join([base_dir, "rails", "scratch", Tightbeam.Id.uuid4()])
     started = System.monotonic_time(:millisecond)
 
-    try do
-      {result, context, diagnostic} =
-        try do
-          File.mkdir_p!(scratch)
-          File.chmod!(scratch, 0o700)
-          execute(db, base_dir, scratch, rule, call, assignment)
-        rescue
-          _ -> {{:error, "script_error", @unreported}, empty_context(), nil}
-        catch
-          _, _ -> {{:error, "script_error", @unreported}, empty_context(), nil}
-        end
+    outcome =
+      try do
+        {result, context, diagnostic} =
+          try do
+            File.mkdir_p!(scratch)
+            File.chmod!(scratch, 0o700)
+            execute(db, base_dir, scratch, rule, call, assignment)
+          rescue
+            error ->
+              Logger.warning("Rail script execution failed (#{failure_class(:error, error)})")
+              {{:error, "script_error", @unreported}, empty_context(), nil}
+          catch
+            kind, reason ->
+              Logger.warning("Rail script execution failed (#{failure_class(kind, reason)})")
+              {{:error, "script_error", @unreported}, empty_context(), nil}
+          end
 
-      record(
-        db,
-        rule,
-        call,
-        context,
-        result,
-        System.monotonic_time(:millisecond) - started,
-        diagnostic
-      )
+        record(
+          db,
+          rule,
+          call,
+          context,
+          result,
+          System.monotonic_time(:millisecond) - started,
+          diagnostic
+        )
 
-      result
-    after
-      File.rm_rf!(scratch)
+        {:returned, result}
+      catch
+        kind, reason -> {:raised, kind, reason, __STACKTRACE__}
+      end
+
+    remove_scratch!(scratch, outcome)
+
+    case outcome do
+      {:returned, result} -> result
+      {:raised, kind, reason, stacktrace} -> :erlang.raise(kind, reason, stacktrace)
     end
   end
+
+  defp remove_scratch!(scratch, outcome) do
+    File.rm_rf!(scratch)
+  catch
+    kind, reason ->
+      Logger.warning(
+        "Rail scratch cleanup failed (#{failure_class(kind, reason)}); replaced #{outcome_class(outcome)}"
+      )
+
+      :erlang.raise(kind, reason, __STACKTRACE__)
+  end
+
+  defp outcome_class({:returned, {:ok, _token, _exit_class}}), do: "a successful verdict"
+  defp outcome_class({:returned, {:error, reason, _exit_class}}), do: "a refusal (#{reason})"
+
+  defp outcome_class({:raised, kind, reason, _stacktrace}),
+    do: "a failure (#{failure_class(kind, reason)})"
+
+  defp failure_class(:error, %File.Error{reason: reason}) when is_atom(reason),
+    do: "File.Error/#{reason}"
+
+  defp failure_class(:error, %Placement.Refusal{code: "unknown_host"}),
+    do: "Placement.Refusal/unknown_host"
+
+  defp failure_class(:error, %{__exception__: true, __struct__: module}) when is_atom(module),
+    do: inspect(module)
+
+  defp failure_class(:error, reason),
+    do: inspect(Exception.normalize(:error, reason).__struct__)
+
+  defp failure_class(:exit, {reason, {GenServer, :call, _}}), do: failure_class(:exit, reason)
+  defp failure_class(:exit, reason) when reason in [:noproc, :timeout], do: "exit/#{reason}"
+  defp failure_class(kind, reason), do: ErrorDiagnostic.log_summary(kind, reason)
 
   defp execute(db, base_dir, scratch, rule, call, assignment) do
     case invocation_context(db, base_dir, assignment) do
       {:ok, context, cwd} ->
         input = invocation_input(call, context)
-        profile = Containment.rail_profile([scratch])
-        script = check_script!(base_dir, scratch, rule.check)
+        child_scratch = Path.join(scratch, "child")
+        File.mkdir!(child_scratch)
+        File.chmod!(child_scratch, 0o700)
+        profile = Containment.rail_profile([child_scratch])
+        script = check_script!(base_dir, child_scratch, rule.check)
         wrapper = Path.join([base_dir, "bin", "tightbeam"])
+        # The wrapper writes beside the child's granted write root.
+        diagnostic_path = Path.join(scratch, "wrapper.diagnostic")
 
         {result, diagnostic} =
           run_wrapper(
             wrapper,
             profile,
-            rule.check.timeout_ms,
             script,
             cwd,
-            scratch,
+            child_scratch,
+            diagnostic_path,
             rule,
             input
           )
@@ -141,9 +202,13 @@ defmodule Tightbeam.RailScript do
       workdir = Placement.holder_workdir(config, holder)
       {:ok, %{context | holder_workdir: workdir}, workdir}
     rescue
-      _ -> {:error, context}
+      error ->
+        Logger.warning("Rail holder workdir preparation failed (#{failure_class(:error, error)})")
+        {:error, context}
     catch
-      _, _ -> {:error, context}
+      kind, reason ->
+        Logger.warning("Rail holder workdir preparation failed (#{failure_class(kind, reason)})")
+        {:error, context}
     end
   end
 
@@ -175,7 +240,8 @@ defmodule Tightbeam.RailScript do
 
   defp serialize_principal({kind, value}), do: "#{kind}:#{value}"
 
-  defp run_wrapper(wrapper, profile, timeout_ms, script, cwd, scratch, rule, input) do
+  defp run_wrapper(wrapper, profile, script, cwd, scratch, diagnostic_path, rule, input) do
+    timeout_ms = rule.check.timeout_ms
     stderr_path = Path.join(scratch, "rail-exec.stderr")
     cwd = cwd || scratch
     path = System.get_env("PATH") || "/usr/bin:/bin"
@@ -185,6 +251,7 @@ defmodule Tightbeam.RailScript do
       "PATH=#{path}",
       "HOME=#{scratch}",
       "TIGHTBEAM_RAIL=#{rule.name}",
+      "TIGHTBEAM_RAIL_EXEC_DIAGNOSTIC=#{diagnostic_path}",
       "/bin/sh",
       "-c",
       ~s(stderr_path=$1; shift; exec "$@" 2>"$stderr_path"),
@@ -212,16 +279,45 @@ defmodule Tightbeam.RailScript do
     true = Port.command(port, input <> "\n")
     deadline = System.monotonic_time(:millisecond) + timeout_ms + 2_000
     {stdout, status} = await(port, [], deadline)
+    log_wrapper_diagnostic(status, diagnostic_path)
 
     stderr =
       case File.read(stderr_path) do
-        {:ok, bytes} -> bytes
-        _ -> ""
+        {:ok, bytes} ->
+          bytes
+
+        {:error, reason} ->
+          Logger.warning("Rail wrapper stderr read failed (#{reason})")
+          ""
       end
 
     result = classify(status, stdout, stderr, rule.check.returns)
     {result, refusal_diagnostic(result, stderr)}
   end
+
+  defp log_wrapper_diagnostic(status, path) when status in [10, 20] do
+    case File.open(path, [:read, :binary], &IO.binread(&1, 128)) do
+      {:ok, {:error, reason}} ->
+        Logger.warning("Rail wrapper diagnostic read failed (#{diagnostic_io_class(reason)})")
+
+      {:ok, record} ->
+        case Map.fetch(@wrapper_diagnostics, {status, record}) do
+          {:ok, message} -> Logger.warning("rail-exec wrapper diagnostic #{message}")
+          :error -> :ok
+        end
+
+      {:error, :enoent} ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning("Rail wrapper diagnostic open failed (#{diagnostic_io_class(reason)})")
+    end
+  end
+
+  defp log_wrapper_diagnostic(_status, _path), do: :ok
+
+  defp diagnostic_io_class(reason) when is_atom(reason), do: Atom.to_string(reason)
+  defp diagnostic_io_class(_reason), do: "unknown I/O error"
 
   # The wrapper names WHY containment could not be applied — kernel below the Landlock
   # floor, no Landlock at all, a profile it cannot read — on its stderr. That stderr lives
@@ -304,9 +400,16 @@ defmodule Tightbeam.RailScript do
     try do
       EventLog.lifecycle(db, "rail_script", rule.name, JSON.encode!(detail))
     rescue
-      _ -> :ok
+      error ->
+        Logger.warning(
+          "Rail outcome recording failed (#{ErrorDiagnostic.log_summary(:error, error)})"
+        )
+
+        :ok
     catch
-      _, _ -> :ok
+      kind, reason ->
+        Logger.warning("Rail outcome recording failed (#{failure_class(kind, reason)})")
+        :ok
     end
   end
 

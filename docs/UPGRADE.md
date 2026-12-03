@@ -1,5 +1,11 @@
 # Upgrading a running instance
 
+## Harness and provider identifiers
+
+The upgrade replaces the closed harness and provider checks in sessions and subagent markers with nonempty identifier checks. Existing values are copied verbatim. Enabled adapters and valid provider pairs for new routes are checked by the runtime registry.
+
+An older build may be unable to run routes written with identifiers it does not know. To roll back after creating such routes, restore the pre-upgrade database snapshot with the older build. This also discards changes made after that snapshot.
+
 ## 0.1.8 to 0.1.9: follow this order
 
 Expect downtime at the service restart: the gateway migrates its database on
@@ -102,11 +108,7 @@ new yes before acting; read-only inventory can proceed while waiting.
    through its service manager, using the selector procedure's separate
    [start phase](#start-after-pre-start-preparation) if the service was moved.
    The gateway performs the supported database migration on first boot; do
-   not issue manual schema
-   changes. On a large database the first process can exit once after the
-   migration finishes, when the wake scheduler runs before the lane manager is
-   up. The service manager restarts it and the second start serves normally.
-   Expect one such restart; investigate a second.
+   not issue manual schema changes.
 6. Require `/version` to match the selected receipt's version and source SHA,
    verify the migrated database and important existing records, and complete
    the runtime checks below. Compare the retained process/fence/incident
@@ -461,7 +463,7 @@ cover (`gateway.json` especially — losing it rotates the org token).
 
 Back up **every registered base directory**. Each host owns its own `state.db`.
 The primary database does not migrate a satellite database for it. A macOS host
-whose registry entry says `baseDir=/Users/mike/.tightbeam`, for example, must be
+whose registry entry says `baseDir=/Users/example/.tightbeam`, for example, must be
 stopped, backed up, upgraded, and started on that host.
 
 ## The historical 0.1.7 to 0.1.8 migration chain

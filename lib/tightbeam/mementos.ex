@@ -229,7 +229,8 @@ defmodule Tightbeam.Mementos do
           fn txn, value ->
             Tightbeam.Wakes.row_commit_in_txn(txn, [])
             value
-          end
+          end,
+          data_kind: "row-commit-effects"
         )
 
       case result do
@@ -495,6 +496,26 @@ defmodule Tightbeam.Mementos do
   end
 
   def current(db, kind, id) do
+    Map.new(current_rows(db, kind, id), fn [name, values] -> {name, JSON.decode!(values)} end)
+  end
+
+  @doc false
+  def attach_for_list(db, kind, %{id: id} = record) do
+    db
+    |> current_rows(kind, id)
+    |> Enum.reduce_while(%{}, fn [name, values], mementos ->
+      case JSON.decode(values) do
+        {:ok, decoded} -> {:cont, Map.put(mementos, name, decoded)}
+        {:error, _} -> {:halt, :invalid_json}
+      end
+    end)
+    |> case do
+      :invalid_json -> {:error, "mementos"}
+      mementos -> {:ok, Map.put(record, :mementos, mementos)}
+    end
+  end
+
+  defp current_rows(db, kind, id) do
     {:ok, rows} =
       query(
         db,
@@ -502,7 +523,7 @@ defmodule Tightbeam.Mementos do
         [kind, id]
       )
 
-    Map.new(rows, fn [name, values] -> {name, JSON.decode!(values)} end)
+    rows
   end
 
   @doc "Read one current list without consulting history."

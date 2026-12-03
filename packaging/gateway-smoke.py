@@ -241,14 +241,14 @@ def prepare_provider(root, fixture):
     for path in (adapter / "dist", provider / ".bin", home / ".tightbeam"):
         path.mkdir(parents=True, exist_ok=True)
     (adapter / "package.json").write_text(
-        '{"name":"@agentclientprotocol/claude-agent-acp","version":"0.81.0"}'
+        '{"name":"@agentclientprotocol/claude-agent-acp","version":"0.102.0"}'
     )
     (adapter / "dist/acp-agent.js").write_text(
         'content: { type: "text", text: lastRefusalExplanation },\n'
         'const findUnsettledTurn = (uuid) => (session.turnQueue ?? []).find((t) => '
         't.promptUuid === uuid && !t.settled);\n'
-        'const isAutonomousResult = message.origin != null && '
-        'AUTONOMOUS_RESULT_ORIGINS.has(message.origin.kind);\n'
+        'const isAutonomousResult = startedByClaudeCode && '
+        '!answersPendingPrompt(message);\n'
         '// Turn-over is when a title may have landed or become\n'
     )
     # Executable selection resolves the shim and checks its enclosing package.
@@ -307,11 +307,13 @@ def onboard_provider(root, fixture, origin, headers):
 
 
 @contextmanager
-def start_gateway(gateway, root, env, port, lsof, log, expected):
+def start_gateway(gateway, root, env, port, lsof, log, expected, *, on_start=None):
     process = subprocess.Popen([gateway, "start"], cwd=root, env=env, stdout=log, stderr=log,
                                start_new_session=True)
     origin = f"http://{LOOPBACK}:{port}"
     try:
+        if on_start is not None:
+            on_start(process.pid)
         deadline = time.monotonic() + 75
         while time.monotonic() < deadline and process.poll() is None:
             check_epmd(root / "tightbeam", process.pid, lsof)
@@ -446,7 +448,7 @@ def smoke(archive, lsof):
         epmd_attribution_control(root, lsof)
         discovery = root / "tools/claude"
         discovery.write_text(
-            '#!/bin/sh\ncase "${1-}" in --version) echo "2.1.280 (generated discovery)";; *) exit 64;; esac\n'
+            '#!/bin/sh\ncase "${1-}" in --version) echo "2.1.321 (generated discovery)";; *) exit 64;; esac\n'
         )
         discovery.chmod(0o700)
         with socket.socket() as reservation:
@@ -497,10 +499,72 @@ def main():
           "archive inventory/control, packaged start/CLI/Chat/durable restart/stop, packaged listener control")
 
 
+def failure_context(error):
+    # Read only the known fields needed to identify a failed operation.
+    # A socket timeout does not carry its request URL, and a failed exec
+    # does not always carry argv on the exception.
+    args = getattr(error, "cmd", None)
+    trace = error.__traceback__
+    step = "package smoke"
+    while trace is not None:
+        frame = trace.tb_frame
+        if frame.f_code is ordinary_http.__code__:
+            origin = frame.f_locals["origin"]
+            path = frame.f_locals["path"].split("?", 1)[0]
+            method = "POST" if frame.f_locals["body"] is not None else "GET"
+            return f"{method} {origin}{path}"
+        if frame.f_globals is globals():
+            step = frame.f_code.co_name
+        if args is None and frame.f_globals is vars(subprocess):
+            args = frame.f_locals.get("args")
+        trace = trace.tb_next
+
+    if isinstance(args, (list, tuple)) and args:
+        name = Path(args[0]).name
+        if name == Path(sys.executable).name and len(args) > 1:
+            if Path(args[1]).name == "extract-payload.py":
+                return "python extract-payload.py"
+        if len(args) > 1 and (
+            (name == "tightbeam-gateway" and args[1] in ("start", "stop", "pid", "eval"))
+            or (name == "tightbeam" and args[1] in ("add-user", "list"))
+        ):
+            return f"{name} {args[1]}"
+        if name in ("ps", "lsof", "cc", "epmd", "smoke-standby"):
+            return name
+    return step
+
+
+def failure_message(error):
+    # Do not publish subprocess arguments or output, HTTP response text,
+    # response bodies, or local filenames from OS exceptions.
+    if isinstance(error, subprocess.CalledProcessError):
+        if error.returncode < 0:
+            return f"terminated by signal {-error.returncode}"
+        return f"returned exit status {error.returncode}"
+    if isinstance(error, subprocess.TimeoutExpired):
+        return f"timed out after {error.timeout} seconds"
+    if isinstance(error, HTTPError):
+        return f"HTTP {error.code}"
+    if isinstance(error, urllib.error.URLError):
+        reason = error.reason
+        if isinstance(reason, OSError):
+            return f"{type(reason).__name__}: {failure_message(reason)}"
+        return "HTTP transport failed"
+    if isinstance(error, OSError) and error.strerror:
+        return f"[Errno {error.errno}] {error.strerror}"
+    if isinstance(error, json.JSONDecodeError):
+        return f"{error.msg} (line {error.lineno}, column {error.colno})"
+    message = redact_homes(str(error))
+    if message.startswith("invalid literal for int()"):
+        message = message.split(": ", 1)[0]
+    return message.replace("\r", r"\r").replace("\n", r"\n")[:400]
+
+
 if __name__ == "__main__":
     try:
         main()
     except SmokeError as error:
         sys.exit("package smoke: " + str(error))
-    except (OSError, ValueError, subprocess.SubprocessError):
-        sys.exit("package smoke: test command or ordinary HTTP request failed")
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        sys.exit(f"package smoke: {failure_context(error)}: "
+                 f"{type(error).__name__}: {failure_message(error)}")

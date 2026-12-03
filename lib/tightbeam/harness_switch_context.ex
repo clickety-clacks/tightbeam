@@ -23,6 +23,7 @@ defmodule Tightbeam.HarnessSwitchContext do
   }
 
   alias Tightbeam.DB.Txn
+  alias Tightbeam.KnownModels.Lookup
 
   @table "harness_switch_contexts"
   @candidate_message_limit 256
@@ -84,6 +85,62 @@ defmodule Tightbeam.HarnessSwitchContext do
     ON harness_switch_contexts(sessionKey, boundMessageId, createdAt);
   """
 
+  # A committed swap appends the destination pointer immediately after capture.
+  # Later pointers on the same route can represent ordinary restore or retune.
+  # A pointer on another route ends this handoff even if the session comes back.
+  @destination_ownership_sql """
+  c.destinationHarness=?2 AND EXISTS (
+    SELECT 1 FROM harness_pointers AS p
+    WHERE p.id=(
+      SELECT MIN(next.id) FROM harness_pointers AS next
+      WHERE next.sessionKey=c.sessionKey AND next.id>COALESCE(c.sourcePointerId,0)
+    )
+      AND p.harness=c.destinationHarness AND p.machine=?3 AND p.reason='created'
+      AND NOT EXISTS (
+        SELECT 1 FROM harness_pointers AS later
+        WHERE later.sessionKey=p.sessionKey AND later.id>p.id
+          AND (later.harness<>p.harness OR later.machine<>p.machine)
+      )
+  )
+  """
+
+  # Both retry ledgers name the failed source of an exact queued attempt.
+  # Terminal timing and older bound pointers identify the source generation.
+  @cross_generation_retry_sql """
+  EXISTS (
+    SELECT 1
+    FROM (
+      SELECT sourceSeq FROM turn_repair_attempts WHERE attemptSeq=?5
+      UNION ALL
+      SELECT sourceTurnSeq FROM health_redelivery_attempts
+      WHERE sessionKey=?1 AND sourceMessageId=?4
+        AND (redeliveryTurnSeq=?5 OR cycleReleaseTurnSeq=?5)
+    ) AS lineage
+    JOIN turns AS attempt ON attempt.seq=?5
+    JOIN turns AS source ON source.seq=lineage.sourceSeq
+    WHERE attempt.sessionKey=c.sessionKey AND attempt.messageId=?4
+      AND source.sessionKey=attempt.sessionKey AND source.messageId=attempt.messageId
+      AND source.seq<attempt.seq
+      AND (
+        source.harness<>c.destinationHarness OR source.endedAt<c.createdAt OR EXISTS (
+          SELECT 1 FROM #{@table} AS prior
+          WHERE prior.sessionKey=c.sessionKey AND prior.boundMessageId=source.messageId
+            AND prior.boundTurnSeq=source.seq
+            AND COALESCE(prior.sourcePointerId,0)<COALESCE(c.sourcePointerId,0)
+        )
+      )
+  )
+  """
+
+  @doc false
+  def supersede_in_txn(%Txn{} = txn, session_key) do
+    Txn.q(
+      txn,
+      "UPDATE #{@table} SET state='superseded' WHERE sessionKey=?1 AND state IN ('pending','bound')",
+      [session_key]
+    )
+  end
+
   @spec ensure_schema(DB.server()) :: :ok | {:error, term()}
   def ensure_schema(db \\ Tightbeam.DB), do: DB.execute(db, @ddl)
 
@@ -112,6 +169,11 @@ defmodule Tightbeam.HarnessSwitchContext do
             WHERE t.sessionKey=m.sessionKey
               AND t.messageId=CASE m.role WHEN 'user' THEN m.id ELSE m.replyToMessageId END
               AND t.status IN ('delivered','failed','failed_unknown')
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM turns AS t
+            WHERE t.sessionKey=m.sessionKey AND t.messageId=m.id
+              AND t.status IN ('queued','running')
           )
         ORDER BY m.seq DESC
         LIMIT ?3
@@ -181,12 +243,7 @@ defmodule Tightbeam.HarnessSwitchContext do
       )
       |> Enum.map(fn [message_id] -> message_id end)
 
-    Txn.q(
-      txn,
-      "UPDATE #{@table} SET state='superseded' WHERE sessionKey=?1 AND state='pending'",
-      [session.session_key]
-    )
-
+    supersede_in_txn(txn, session.session_key)
     context_id = "hsc_" <> Tightbeam.Id.uuid4()
 
     Txn.q(
@@ -252,7 +309,7 @@ defmodule Tightbeam.HarnessSwitchContext do
           {turn.prompt, []}
       end
 
-    with {:ok, bound} <- bound_prompt_for_message(db, turn.session_key, turn.message_id) do
+    with {:ok, bound} <- bound_prompt_for_message(db, session, turn) do
       case bound do
         %{prompt: prompt} ->
           bind_retry_prompt(db, turn, prompt)
@@ -390,14 +447,32 @@ defmodule Tightbeam.HarnessSwitchContext do
   end
 
   defp prepare_pending_turn(db, turn, session, current_content, attachments, config) do
-    with {:ok, context} <- pending_context(db, turn.session_key) do
+    with {:ok, context} <- pending_context(db, session, turn),
+         {:ok, context} <- expire_delivered_pending(db, context, turn) do
       case context do
         nil ->
           {:ok, %{turn | prompt: current_content}}
 
+        %{cross_generation_retry?: true} ->
+          # Leave the handoff eligible until there is evidence of dispatch.
+          {:ok, %{turn | prompt: current_content}}
+
         context ->
+          # Older snapshots could list one message as both processed and pending.
+          # Preserve the stored capture while excluding that overlap from excerpts.
+          pending_ids = MapSet.new(context.pending_message_ids)
+
+          processed_ids =
+            Enum.reject(context.processed_message_ids, &MapSet.member?(pending_ids, &1))
+
+          context = %{
+            context
+            | processed_message_ids: processed_ids,
+              processed_window_count: length(processed_ids)
+          }
+
           with {:ok, entries, membership_changed?} <-
-                 fetch_processed_messages(db, context.session_key, context.processed_message_ids) do
+                 fetch_processed_messages(db, context.session_key, processed_ids) do
             budget =
               destination_budget(
                 config,
@@ -439,12 +514,22 @@ defmodule Tightbeam.HarnessSwitchContext do
     end
   end
 
-  defp bound_prompt_for_message(db, session_key, message_id) do
-    case DB.query(
-           db,
-           "SELECT boundPrompt FROM #{@table} WHERE sessionKey=?1 AND state='bound' AND boundMessageId=?2 ORDER BY createdAt DESC LIMIT 1",
-           [session_key, message_id]
-         ) do
+  defp bound_prompt_for_message(db, session, turn) do
+    sql = """
+    SELECT c.boundPrompt FROM #{@table} AS c
+    WHERE c.sessionKey=?1 AND c.state='bound' AND c.boundMessageId=?4
+      AND #{@destination_ownership_sql}
+      AND NOT #{@cross_generation_retry_sql}
+    ORDER BY c.createdAt DESC LIMIT 1
+    """
+
+    case DB.query(db, sql, [
+           session.session_key,
+           session.harness,
+           session.host,
+           turn.message_id,
+           turn.seq
+         ]) do
       {:ok, [[encoded_prompt]]} when is_binary(encoded_prompt) ->
         with {:ok, prompt} <- decode_bound_prompt(encoded_prompt) do
           {:ok, %{prompt: prompt}}
@@ -493,10 +578,11 @@ defmodule Tightbeam.HarnessSwitchContext do
     DB.transaction(db, fn txn ->
       case Txn.q(
              txn,
-             "SELECT status,prompt FROM turns WHERE seq=?1 AND sessionKey=?2",
+             "SELECT status,messageId,prompt FROM turns WHERE seq=?1 AND sessionKey=?2",
              [turn.seq, turn.session_key]
            ) do
-        [["running", original_prompt]] when original_prompt == turn.prompt ->
+        [["running", message_id, original_prompt]]
+        when message_id == turn.message_id and original_prompt == turn.prompt ->
           {:ok, prompt}
 
         _ ->
@@ -510,20 +596,27 @@ defmodule Tightbeam.HarnessSwitchContext do
     end
   end
 
-  defp pending_context(db, session_key) do
+  defp pending_context(db, session, turn) do
     sql = """
     SELECT contextId,sessionKey,sourceHarness,sourceModel,sourceModelContext,
            sourcePointerId,sourceNativeSessionId,sourceClearedThroughSeq,
            processedMessageIds,processedWindowCount,processedWindowTruncated,processedWindowStartsAtSeq,
            pendingMessageIds,excludedMessageIds,excludedWindowCount,excludedWindowTruncated,excludedWindowStartsAtSeq,
            summaryReason,destinationHarness,
-           destinationModel,destinationModelContext,destinationPayloadEvidence
-    FROM #{@table}
-    WHERE sessionKey=?1 AND state='pending'
-    ORDER BY createdAt DESC LIMIT 1
+           destinationModel,destinationModelContext,destinationPayloadEvidence,
+           #{@cross_generation_retry_sql}
+    FROM #{@table} AS c
+    WHERE c.sessionKey=?1 AND c.state='pending' AND #{@destination_ownership_sql}
+    ORDER BY c.createdAt DESC LIMIT 1
     """
 
-    case DB.query(db, sql, [session_key]) do
+    case DB.query(db, sql, [
+           session.session_key,
+           session.harness,
+           session.host,
+           turn.message_id,
+           turn.seq
+         ]) do
       {:ok,
        [
          [
@@ -548,7 +641,8 @@ defmodule Tightbeam.HarnessSwitchContext do
            destination_harness,
            destination_model,
            destination_context,
-           destination_payload_json
+           destination_payload_json,
+           cross_generation_retry
          ]
        ]} ->
         {:ok,
@@ -574,7 +668,8 @@ defmodule Tightbeam.HarnessSwitchContext do
            destination_harness: destination_harness,
            destination_model: destination_model,
            destination_model_context: destination_context,
-           destination_payload_evidence: JSON.decode!(destination_payload_json)
+           destination_payload_evidence: JSON.decode!(destination_payload_json),
+           cross_generation_retry?: cross_generation_retry == 1
          }}
 
       {:ok, []} ->
@@ -586,6 +681,35 @@ defmodule Tightbeam.HarnessSwitchContext do
       {:error, error} ->
         {:error, {:context_read_failed, Exception.message(error)}}
     end
+  end
+
+  defp expire_delivered_pending(_db, nil, _turn), do: {:ok, nil}
+
+  # A retry can dispatch without binding here, as could an older disabled
+  # runner. Use dispatch evidence before preparing another first input.
+  defp expire_delivered_pending(db, context, turn) do
+    DB.transaction(db, fn txn ->
+      Txn.q(
+        txn,
+        """
+        UPDATE #{@table} AS c SET state='superseded'
+        WHERE c.contextId=?1 AND c.state='pending' AND EXISTS (
+          SELECT 1 FROM turns AS t
+          WHERE t.sessionKey=c.sessionKey AND t.seq<?2 AND t.harness=c.destinationHarness
+            AND t.startedAt>=c.createdAt
+            AND (
+              t.status='delivered' OR EXISTS (
+                SELECT 1 FROM turn_lifecycle_events AS e
+                WHERE e.turnSeq=t.seq AND e.kind='prompt_dispatched'
+              )
+            )
+        )
+        """,
+        [context.context_id, turn.seq]
+      )
+
+      if Txn.changes(txn) == 1, do: nil, else: context
+    end)
   end
 
   defp fetch_processed_messages(_db, _session_key, []), do: {:ok, [], false}
@@ -1299,9 +1423,11 @@ defmodule Tightbeam.HarnessSwitchContext do
             "#{@handoff_reserve_tokens} shared output/protocol reserve",
         component_sources: %{
           catalog_input_limit_tokens:
-            "#{session.host}/#{session.harness}/#{model.family} default-context catalog entry",
+            capacity.default_source ||
+              "#{session.host}/#{session.harness}/#{model.family} default-context catalog entry",
           selected_context_limit_tokens:
-            "#{session.host}/#{session.harness}/#{Model.to_ref(model)} catalog entry",
+            capacity.selected_source ||
+              "#{session.host}/#{session.harness}/#{Model.to_ref(model)} catalog entry",
           identity_tokens_upper: get(component_sources, :identity_tokens_upper),
           tool_definition_tokens_upper: get(component_sources, :tool_definition_tokens_upper),
           pending_input_tokens_upper:
@@ -1345,6 +1471,13 @@ defmodule Tightbeam.HarnessSwitchContext do
           {entry, _health} when is_map(entry) -> entry
           _ -> nil
         end
+    end || known_capacity_entry(harness, model)
+  end
+
+  defp known_capacity_entry(harness, model) do
+    case Lookup.lookup(harness, model) do
+      nil -> nil
+      metadata -> Map.put(metadata, :catalog_source, "known-models v1 #{harness}/#{Model.to_ref(model)}")
     end
   end
 
@@ -1359,7 +1492,9 @@ defmodule Tightbeam.HarnessSwitchContext do
            %{
              catalog_input_limit_tokens: limit,
              selected_context_limit_tokens: limit,
-             context_tokens: limit
+             context_tokens: limit,
+             default_source: get(selected_entry, :catalog_source),
+             selected_source: get(selected_entry, :catalog_source)
            }}
 
         _ ->
@@ -1376,7 +1511,9 @@ defmodule Tightbeam.HarnessSwitchContext do
            %{
              catalog_input_limit_tokens: limit,
              selected_context_limit_tokens: selected,
-             context_tokens: min(limit, selected)
+             context_tokens: min(limit, selected),
+             default_source: get(default_entry, :catalog_source),
+             selected_source: get(selected_entry, :catalog_source)
            }}
 
         {nil, _} ->
@@ -1443,7 +1580,7 @@ defmodule Tightbeam.HarnessSwitchContext do
     credential_status = get(config, :harness_switch_credential_status, &compactor_credential/2)
 
     with :ok <- compactor_placement(config, db, host, harness),
-         {:ok, selection} <- ModelCatalog.route(host, harness.wire_name(), model, catalog),
+         {:ok, selection} <- compactor_selection(host, harness, model, catalog),
          :onboarded <- credential_status.(host, selection.entry.provider),
          limit when is_integer(limit) and limit > 0 <- positive_input_limit(selection.entry) do
       {:ok,
@@ -1460,6 +1597,28 @@ defmodule Tightbeam.HarnessSwitchContext do
       {:error, _} -> {:error, :catalog_route_unavailable}
       nil -> {:error, :capacity_unknown}
       _ -> {:error, :credential_unavailable}
+    end
+  end
+
+  defp compactor_selection(host, harness, model, catalog) do
+    wire = harness.wire_name()
+
+    case ModelCatalog.route(host, wire, model, catalog) do
+      {:error, %Tightbeam.Unroutable{cause: cause, health: [{^wire, health}]}} = error
+      when cause in [:family_absent, :no_catalog] ->
+        with true <- Harness.compactor_metadata_fallback?(harness),
+             false <- match?({:unavailable, {:terminal_credential_failure, _}}, health),
+             false <- health == {:unavailable, :terminal_credential_persistence_failed},
+             %{"efforts" => efforts} = metadata when is_list(efforts) <-
+               Lookup.lookup(wire, model),
+             true <- ModelCatalog.offers_effort?(%{efforts: efforts}, model.effort) do
+          {:ok, %{entry: Map.put(metadata, :provider, harness.credential_provider())}}
+        else
+          _ -> error
+        end
+
+      result ->
+        result
     end
   end
 

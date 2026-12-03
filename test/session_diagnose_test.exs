@@ -1,10 +1,11 @@
 defmodule Tightbeam.SessionDiagnoseTest do
   use Tightbeam.TestCase, async: false
+  import ExUnit.CaptureLog
   import Plug.Test
   alias Tightbeam.{SessionDiagnose, SessionLane}
   alias Tightbeam.Wire.Router
 
-  @key "agent:main:clawline:mike:main s_8d73770a"
+  @key "agent:main:clawline:nora:main s_8d73770a"
   @secret "CANARY_AUTH_SQL_MAILBOX_229693e2"
 
   setup do
@@ -30,7 +31,7 @@ defmodule Tightbeam.SessionDiagnoseTest do
     |> Router.call(Map.to_list(deps))
   end
 
-  defp body, do: %{"sessionKey" => @key, "asUser" => "mike"}
+  defp body, do: %{"sessionKey" => @key, "asUser" => "nora"}
 
   defp lane(state) do
     parent = self()
@@ -66,6 +67,24 @@ defmodule Tightbeam.SessionDiagnoseTest do
     assert data["ledgerCounts"] == "unavailable_without_db_query"
     refute response.resp_body =~ @secret
     assert byte_size(response.resp_body) <= 4096
+  end
+
+  test "failed authentication lookup retains the diagnostic response and logs its class", %{
+    deps: deps
+  } do
+    log =
+      capture_log(fn ->
+        response = request(deps, body(), "private-invalid-token")
+        assert response.status == 503
+
+        assert JSON.decode!(response.resp_body) == %{
+                 "error" => %{"code" => "diagnostic_unavailable"}
+               }
+      end)
+
+    assert log =~ "Session diagnostic request failed (exit/noproc)"
+    refute log =~ "private-invalid-token"
+    refute log =~ @key
   end
 
   test "actual lane callback reports active and stale tasks without changing state", %{deps: deps} do
@@ -301,6 +320,52 @@ defmodule Tightbeam.SessionDiagnoseTest do
     Process.exit(caller, :kill)
     assert_receive {:DOWN, ^monitor, :process, ^helper, _}, 1000
     assert Process.alive?(self())
+  end
+
+  test "a killed lane retains its safe exit class and unavailable response", %{deps: deps} do
+    parent = self()
+
+    pid =
+      spawn(fn ->
+        {:ok, _} = Registry.register(SessionDiagnoseTest.Registry, @key, nil)
+        send(parent, {:fixture_lane_ready, self()})
+
+        receive do
+          {:"$gen_call", _from, :diagnostic_snapshot} -> Process.exit(self(), :kill)
+        end
+      end)
+
+    on_exit(fn -> Process.exit(pid, :kill) end)
+    assert_receive {:fixture_lane_ready, ^pid}
+
+    log =
+      capture_log(fn ->
+        response = request(deps, body())
+        assert response.status == 200
+
+        assert JSON.decode!(response.resp_body)["result"]["lane"]["recorded"]["status"] ==
+                 "unavailable_busy_or_exited"
+      end)
+
+    assert log =~ "Session diagnostic lane snapshot failed (exit/killed)"
+    refute log =~ @key
+    refute log =~ @secret
+  end
+
+  test "snapshot failure logs safe classes and keeps the unavailable result" do
+    log =
+      capture_log(fn ->
+        assert :unavailable == SessionDiagnose.bounded_snapshot(fn -> raise @secret end)
+        assert :unavailable == SessionDiagnose.bounded_snapshot(fn -> throw(@secret) end)
+
+        assert :unavailable ==
+                 SessionDiagnose.bounded_snapshot(fn -> Process.exit(self(), :kill) end)
+      end)
+
+    assert log =~ "Session diagnostic snapshot failed (RuntimeError)"
+    assert log =~ "Session diagnostic snapshot failed (throw)"
+    assert log =~ "Session diagnostic snapshot worker stopped (exit/killed)"
+    refute log =~ @secret
   end
 
   test "a result deliberately delayed past timeout cannot enter the caller mailbox" do

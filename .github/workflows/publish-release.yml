@@ -3,6 +3,30 @@ name: publish release
 on:
   workflow_dispatch:
     inputs:
+      phase:
+        description: "Stage exact public installer inputs, or verify and promote an already staged release"
+        type: choice
+        options: [stage, adopt-first-publication, promote]
+        default: stage
+        required: true
+      prepared_run_id:
+        description: "Successful stage publisher run ID (required for promotion)"
+        type: string
+      recovery_run_id:
+        description: "Successful exact +5741 adoption run ID (recovery promotion only)"
+        type: string
+      tap_commit:
+        description: "Exact public tap main commit that publishes the generated formula (required for promotion)"
+        type: string
+      publication_confirmation:
+        description: "Exact phase confirmation for installer publication"
+        type: string
+      publication_authority_sha256:
+        description: "SHA-256 of the separately approved exact phase receipt"
+        type: string
+      publication_window:
+        description: "Approved UTC epoch seconds as START:EXPIRY"
+        type: string
       candidate_run_id:
         description: "Successful release-candidate workflow run ID"
         required: true
@@ -37,9 +61,13 @@ concurrency:
   group: publish-release
   cancel-in-progress: false
 
+env:
+  PUBLICATION_AUTHORITY_SHA256: ${{ inputs.publication_authority_sha256 }}
+  PUBLICATION_WINDOW: ${{ inputs.publication_window }}
+
 jobs:
   prepare:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && inputs.phase == 'stage'
     runs-on: ubuntu-latest
     outputs:
       install_channels: ${{ steps.channels.outputs.enabled }}
@@ -244,7 +272,85 @@ jobs:
             ' > release-provenance.json
           )
 
+      - uses: actions/setup-node@v6
+        if: steps.channels.outputs.enabled == 'true'
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - uses: actions/checkout@v4
+        if: steps.channels.outputs.enabled == 'true'
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: publisher-tooling
+          persist-credentials: false
+
+      - name: Seal installer payload and previous public pointers
+        if: steps.channels.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HAS_NPM_TOKEN: ${{ secrets.NPM_TOKEN != '' }}
+          CONFIRMATION: ${{ inputs.publication_confirmation }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = clickety-clacks/tightbeam
+          test "$GITHUB_REF" = refs/heads/main
+          test "$CONFIRMATION" = "stage:$RELEASE_TAG:$CANDIDATE_SHA"
+          bash publisher-tooling/packaging/check-publication-window.sh
+          test "$HAS_NPM_TOKEN" = true || {
+            echo "release: set the NPM_TOKEN Actions secret before staging a public release" >&2
+            exit 1
+          }
+          payload="$RUNNER_TEMP/installer"
+          mkdir "$payload"
+          cp -R "$RUNNER_TEMP/release" "$payload/release"
+          node packaging/prepare-install-channels.mjs "$RELEASE_TAG" "$payload/release/SHA256SUMS" "$payload/channels"
+          npm pack "$payload/channels/npm" --pack-destination "$payload" --json > "$RUNNER_TEMP/npm-pack.json"
+          npm_file=$(jq -er '.[0].filename' "$RUNNER_TEMP/npm-pack.json")
+          npm_version=$(jq -er .version "$payload/channels/npm/package.json")
+          test "$npm_file" = "tightbeam-$npm_version.tgz"
+          npm_integrity=$(jq -er '.[0].integrity' "$RUNNER_TEMP/npm-pack.json")
+          github_latest=$(bash publisher-tooling/packaging/read-github-release-latest.sh)
+          status=$(curl -sS --retry 4 -o "$RUNNER_TEMP/npm-latest.json" -w '%{http_code}' \
+            https://registry.npmjs.org/tightbeam/latest)
+          case "$status" in
+            200) npm_latest=$(jq -er .version "$RUNNER_TEMP/npm-latest.json") ;;
+            404) npm_latest= ;;
+            *) echo "release: npm latest lookup failed (HTTP $status)" >&2; exit 1 ;;
+          esac
+          tap_ref=$(git ls-remote --exit-code https://github.com/clickety-clacks/homebrew-tap.git refs/heads/main)
+          tap_previous=${tap_ref%%$'	'*}
+          [[ "$tap_previous" =~ ^[0-9a-f]{40}$ ]]
+          jq -n --arg tag "$RELEASE_TAG" --arg source "$CANDIDATE_SHA" \
+            --arg candidate_run "$CANDIDATE_RUN_ID" --arg run "$GITHUB_RUN_ID" \
+            --arg workflow "$GITHUB_WORKFLOW_SHA" --arg tarball "$npm_file" \
+            --arg version "$npm_version" --arg integrity "$npm_integrity" \
+            --arg gh_latest "$github_latest" --arg npm_latest "$npm_latest" \
+            --arg previous_tap "$tap_previous" --argjson prepared_at "$(date -u +%s)" \
+            --arg authority "$PUBLICATION_AUTHORITY_SHA256" --arg window "$PUBLICATION_WINDOW" '
+              {tag: $tag, source_sha: $source, candidate_run_id: $candidate_run,
+               stage_run_id: $run, workflow_sha: $workflow, npm_tarball: $tarball,
+               npm_version: $version, npm_integrity: $integrity, npm_previous_latest: $npm_latest,
+               github_previous_latest: $gh_latest, previous_tap_commit: $previous_tap,
+               prepared_at: $prepared_at, stage_authority_sha256: $authority, stage_window: $window}
+            ' > "$payload/installer-stage.json"
+          (
+            cd "$payload"
+            find release channels -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum
+            sha256sum "$npm_file" installer-stage.json
+          ) > "$payload/payload.sha256"
+
       - uses: actions/upload-artifact@v4
+        if: steps.channels.outputs.enabled == 'true'
+        with:
+          name: installer-stage-${{ inputs.candidate_sha }}
+          path: ${{ runner.temp }}/installer/
+          retention-days: 30
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: steps.channels.outputs.enabled != 'true'
         with:
           name: release-payload-${{ inputs.candidate_sha }}
           path: ${{ runner.temp }}/release/
@@ -253,7 +359,7 @@ jobs:
 
   publish:
     needs: prepare
-    if: needs.prepare.result == 'success'
+    if: needs.prepare.result == 'success' && needs.prepare.outputs.install_channels != 'true'
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -323,95 +429,422 @@ jobs:
         if: needs.prepare.outputs.install_channels != 'true'
         run: echo "Published GitHub release. The selected candidate predates npm and Homebrew distribution." >> "$GITHUB_STEP_SUMMARY"
 
-  distribute:
-    needs: [prepare, publish]
+  stage-installers:
+    needs: prepare
     if: needs.prepare.outputs.install_channels == 'true'
     runs-on: ubuntu-latest
     permissions:
-      contents: read
-      id-token: write
+      contents: write
     env:
-      RELEASE_TAG: ${{ inputs.release_tag }}
-      CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+      GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Check publication credentials
-        env:
-          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [ -z "$TAP_TOKEN" ]; then
-            echo "Set HOMEBREW_TAP_TOKEN with Contents write access to clickety-clacks/homebrew-tap" >&2
-            exit 1
-          fi
-          status=$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' https://registry.npmjs.org/tightbeam)
-          case "$status" in
-            200)
-              if [ -z "$NODE_AUTH_TOKEN" ] &&
-                 { [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; }; then
-                echo "Set NPM_TOKEN or enable npm Trusted Publishing with GitHub Actions OIDC" >&2
-                exit 1
-              fi
-              ;;
-            404) test -n "$NODE_AUTH_TOKEN" || {
-                   echo "Set NPM_TOKEN to bootstrap the unclaimed tightbeam package" >&2
-                   exit 1
-                 } ;;
-            *) echo "npm registry lookup failed (HTTP $status)" >&2; exit 1 ;;
-          esac
-
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.candidate_sha }}
           persist-credentials: false
-
       - uses: actions/setup-node@v6
         with:
           node-version: "24"
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
-
       - uses: actions/download-artifact@v4
         with:
-          name: release-payload-${{ inputs.candidate_sha }}
-          path: verified-release
-
-      - name: Confirm this is the latest stable GitHub release with the verified archives
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          gh api "repos/$GITHUB_REPOSITORY/releases/latest" |
-            jq -e --arg tag "$RELEASE_TAG" '.tag_name == $tag and (.draft or .prerelease | not)'
-          gh release download "$RELEASE_TAG" --dir published-release \
-            --pattern SHA256SUMS --pattern 'tightbeam-*.tgz' --pattern release-candidate-manifest.json
-          cmp verified-release/SHA256SUMS published-release/SHA256SUMS
-          (cd published-release && sha256sum --check SHA256SUMS)
-          node packaging/prepare-install-channels.mjs "$RELEASE_TAG" published-release/SHA256SUMS channels
-
-      - uses: actions/checkout@v4
-        with:
-          repository: clickety-clacks/homebrew-tap
-          ref: main
-          path: homebrew-tap
-          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-
-      - name: Publish npm and Homebrew and verify both public channels
+          name: installer-stage-${{ inputs.candidate_sha }}
+          path: payload
+      - name: Publish exact GitHub prerelease and npm candidate
+        shell: bash
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: bash packaging/publish-install-channels.sh "$PWD/channels" "$PWD/homebrew-tap"
+          CONFIRMATION: ${{ inputs.publication_confirmation }}
+        run: |
+          set -euo pipefail
+          test -n "$NODE_AUTH_TOKEN"
+          plan=payload/installer-stage.json
+          (cd payload && sha256sum --strict --check payload.sha256)
+          tag=$(jq -er .tag "$plan")
+          source_sha=$(jq -er .source_sha "$plan")
+          test "$CONFIRMATION" = "stage:$tag:$source_sha"
+          bash packaging/check-publication-window.sh
+          jq -e --arg run "$GITHUB_RUN_ID" --arg authority "$PUBLICATION_AUTHORITY_SHA256" \
+            --arg window "$PUBLICATION_WINDOW" --argjson now "$(date -u +%s)" '
+              .stage_run_id == $run and .stage_authority_sha256 == $authority and .stage_window == $window
+              and (.prepared_at | type) == "number" and .prepared_at <= $now
+              and .prepared_at >= ($window | split(":")[0] | tonumber)
+            ' "$plan" >/dev/null
+          version=$(jq -er .npm_version "$plan")
+          previous=$(jq -r .npm_previous_latest "$plan")
+          tarball=$(jq -er .npm_tarball "$plan")
+          [[ "$tarball" == "tightbeam-$version.tgz" ]]
+          identity=${tag#v}
+          notes="docs/releases/${identity%%+*}.md"
+          if [[ -f "$notes" ]]; then
+            UPGRADE_NOTES=$(sed -n '/^Direct upgrades\{0,1\}: /{p;q;}' "$notes")
+            export UPGRADE_NOTES
+          fi
+          mkdir receipts
+          env -u NODE_AUTH_TOKEN bash packaging/publish-release-assets.sh stage payload > receipts/github.json
+          bash packaging/publish-npm-install-channel.sh stage "payload/$tarball" "$version" "$previous" > receipts/npm.json
+          jq -e --slurpfile plan "$plan" '.integrity == $plan[0].npm_integrity' receipts/npm.json >/dev/null
+          bash packaging/check-publication-window.sh
+          sha256sum payload/payload.sha256 payload/channels/tightbeam.rb > receipts/publication-inputs.sha256
+          cp "$plan" receipts/installer-stage.json
+          jq -n --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" --argjson staged_at "$(date -u +%s)" '
+            {stage_run_id: $run, attempt: $attempt, staged_at: $staged_at}
+          ' > receipts/staged.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-stage-receipt-${{ inputs.candidate_sha }}-${{ github.run_attempt }}
+          path: receipts/
+          retention-days: 30
+          if-no-files-found: error
 
-      - uses: Homebrew/actions/setup-homebrew@main
-        if: ${{ hashFiles('packaging/smoke/verify-setup-entrypoints.sh') != '' }}
-
-      - name: Verify setup through the published npm and Homebrew commands
-        if: ${{ hashFiles('packaging/smoke/verify-setup-entrypoints.sh') != '' }}
+  adopt-first-publication:
+    if: github.ref == 'refs/heads/main' && inputs.phase == 'adopt-first-publication'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      STAGE_RUN: ${{ inputs.prepared_run_id }}
+      CANDIDATE_RUN: ${{ inputs.candidate_run_id }}
+      CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      APPROVED_SHA: ${{ inputs.install_approved_sha }}
+      SOAKED_SHA: ${{ inputs.soaked_sha }}
+      SOAK_OUTCOME: ${{ inputs.soak_outcome }}
+      CONFIRMATION: ${{ inputs.publication_confirmation }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify the original sealed publication without public writes
         shell: bash
         run: |
-          source packaging/smoke/verify-setup-entrypoints.sh
-          verify_public_setup_entrypoints "$PWD/channels/npm/package.json" "$CANDIDATE_SHA"
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = clickety-clacks/tightbeam
+          test "$STAGE_RUN:$CANDIDATE_RUN" = 46521628814:46211334877
+          test "$CANDIDATE_SHA:$APPROVED_SHA:$SOAKED_SHA" = "21858b93f1e9f6c6fdf22db06c2453afb5e92602:$CANDIDATE_SHA:$CANDIDATE_SHA"
+          test "$RELEASE_TAG:$SOAK_OUTCOME" = 'v0.1.17+5741:healthy'
+          test "$CONFIRMATION" = "adopt:$RELEASE_TAG:$CANDIDATE_SHA:$STAGE_RUN:15427377006"
+          bash packaging/check-publication-window.sh
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$STAGE_RUN" |
+            jq -e '.conclusion == "failure" and .status == "completed" and .run_attempt == 1
+              and .head_sha == "d6105a22a3907937d739fa7bd8cc1e282437a113"
+              and .head_branch == "main" and .event == "workflow_dispatch"
+              and .path == ".github/workflows/publish-release.yml"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/15427377006" |
+            jq -e '.id == 15427377006 and .workflow_run.id == 46521628814 and .expired == false' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/15427377006/zip" > "$RUNNER_TEMP/prepared.zip"
+          printf '%s  %s\n' 9a327cda7c8ecfebe8b075d14d4314f2e1a561e7f5b692511578e254b6792077 "$RUNNER_TEMP/prepared.zip" |
+            sha256sum --strict --check
+          unzip -q "$RUNNER_TEMP/prepared.zip" -d payload
+          bash packaging/adopt-first-npm-publication.sh payload receipts
+          bash packaging/check-publication-window.sh
+          jq -n --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            --arg workflow "$GITHUB_WORKFLOW_SHA" --arg authority "$PUBLICATION_AUTHORITY_SHA256" \
+            --arg window "$PUBLICATION_WINDOW" --argjson at "$(date -u +%s)" '
+              ($window | split(":") | map(tonumber)) as $bounds
+              | if $at >= $bounds[0] and $at < $bounds[1] then
+                {kind: "first-publication-5741", stage_run_id: "46521628814", original_attempt: "1",
+                 artifact_id: "15427377006", recovery_run_id: $run, attempt: $attempt,
+                 workflow_sha: $workflow, staged_at: $at, authority_sha256: $authority, window: $window}
+                else error("recovery receipt is outside its authorized window") end
+            ' > receipts/staged.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-recovery-5741-${{ github.run_attempt }}
+          path: receipts/
+          if-no-files-found: error
+          retention-days: 30
+
+  verify-installers:
+    if: github.ref == 'refs/heads/main' && inputs.phase == 'promote'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      STAGE_RUN: ${{ inputs.prepared_run_id }}
+      RECOVERY_RUN: ${{ inputs.recovery_run_id }}
+      RECOVERY_WORKFLOW_SHA: b6c9cd8f2c6b215b4303d284f9c3c5c8b6bb5067
+      CANDIDATE_RUN: ${{ inputs.candidate_run_id }}
+      CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      TAP_COMMIT: ${{ inputs.tap_commit }}
+      APPROVED_SHA: ${{ inputs.install_approved_sha }}
+      SOAKED_SHA: ${{ inputs.soaked_sha }}
+      SOAK_OUTCOME: ${{ inputs.soak_outcome }}
+      CONFIRMATION: ${{ inputs.publication_confirmation }}
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_ANALYTICS: "1"
+    steps:
+      - name: Validate the input and successful original publication-stage run
+        id: staged-run
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = clickety-clacks/tightbeam
+          test "$GITHUB_REF" = refs/heads/main
+          [[ "$STAGE_RUN" =~ ^[0-9]+$ && "$CANDIDATE_RUN" =~ ^[0-9]+$ ]]
+          [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ && "$TAP_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+\+[0-9]+$ ]]
+          [[ "$APPROVED_SHA" == "$CANDIDATE_SHA" && "$SOAKED_SHA" == "$CANDIDATE_SHA" && "$SOAK_OUTCOME" == healthy ]]
+          if [[ -n "$RECOVERY_RUN" ]]; then
+            test "$CONFIRMATION" = "promote:$RELEASE_TAG:$CANDIDATE_SHA:$STAGE_RUN:$TAP_COMMIT:$RECOVERY_RUN"
+            [[ "$RECOVERY_RUN" == 46555840704 && "$STAGE_RUN" == 46521628814 ]]
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RECOVERY_RUN" > "$RUNNER_TEMP/recovery-run.json"
+            jq -e --arg run "$RECOVERY_RUN" --arg workflow "$RECOVERY_WORKFLOW_SHA" '
+              (.id | tostring) == $run and .head_sha == $workflow and .head_branch == "main" and .event == "workflow_dispatch"
+              and .status == "completed" and .conclusion == "success" and .run_attempt == 1
+              and .path == ".github/workflows/publish-release.yml"
+            ' "$RUNNER_TEMP/recovery-run.json" >/dev/null
+            attempt=$(jq -er '.run_attempt | tostring | select(test("^[1-9][0-9]*$"))' "$RUNNER_TEMP/recovery-run.json")
+            echo "receipt_run=$RECOVERY_RUN" >> "$GITHUB_OUTPUT"
+            echo "receipt_name=installer-recovery-5741-$attempt" >> "$GITHUB_OUTPUT"
+          else
+            test "$CONFIRMATION" = "promote:$RELEASE_TAG:$CANDIDATE_SHA:$STAGE_RUN:$TAP_COMMIT"
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$STAGE_RUN" > "$RUNNER_TEMP/stage-run.json"
+          jq -e --arg run "$STAGE_RUN" --arg recovery "$RECOVERY_RUN" '
+            (.id | tostring) == $run and .event == "workflow_dispatch" and .head_branch == "main"
+            and .status == "completed"
+            and (if $recovery == "" then .conclusion == "success" else .conclusion == "failure" and .run_attempt == 1 end)
+            and .path == ".github/workflows/publish-release.yml"
+          ' "$RUNNER_TEMP/stage-run.json" >/dev/null
+          attempt=$(jq -er '.run_attempt | tostring | select(test("^[1-9][0-9]*$"))' "$RUNNER_TEMP/stage-run.json")
+          if [[ -z "$RECOVERY_RUN" ]]; then
+            echo "receipt_run=$STAGE_RUN" >> "$GITHUB_OUTPUT"
+            echo "receipt_name=installer-stage-receipt-$CANDIDATE_SHA-$attempt" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.candidate_sha }}
+          path: candidate
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.prepared_run_id }}
+          github-token: ${{ github.token }}
+          name: installer-stage-${{ inputs.candidate_sha }}
+          path: payload
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ steps.staged-run.outputs.receipt_run }}
+          github-token: ${{ github.token }}
+          name: ${{ steps.staged-run.outputs.receipt_name }}
+          path: staged-receipt
+      - name: Check bound stage bytes and public channels
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash packaging/check-publication-window.sh
+          workflow=$(jq -er .head_sha "$RUNNER_TEMP/stage-run.json")
+          plan=payload/installer-stage.json
+          cmp "$plan" staged-receipt/installer-stage.json
+          sha256sum --strict --check staged-receipt/publication-inputs.sha256
+          (cd payload && sha256sum --strict --check payload.sha256)
+          jq -e --arg tag "$RELEASE_TAG" --arg sha "$CANDIDATE_SHA" --arg run "$STAGE_RUN" \
+            --arg candidate_run "$CANDIDATE_RUN" --arg workflow "$workflow" '
+              .tag == $tag and .source_sha == $sha and .stage_run_id == $run
+              and .candidate_run_id == $candidate_run and .workflow_sha == $workflow
+            ' "$plan" >/dev/null
+          if [[ -n "$RECOVERY_RUN" ]]; then
+            recovery_attempt=$(jq -er '.run_attempt | tostring' "$RUNNER_TEMP/recovery-run.json")
+            jq -e --arg run "$RECOVERY_RUN" --arg attempt "$recovery_attempt" --arg workflow "$RECOVERY_WORKFLOW_SHA" '
+              .kind == "first-publication-5741" and .stage_run_id == "46521628814"
+              and .original_attempt == "1" and .artifact_id == "15427377006"
+              and .recovery_run_id == $run and .attempt == $attempt and .workflow_sha == $workflow
+              and (.authority_sha256 | test("^[0-9a-f]{64}$"))
+              and (.window | test("^[1-9][0-9]{9}:[1-9][0-9]{9}$"))
+              and (.staged_at | type) == "number"
+              and ((.window | split(":") | map(tonumber)) as $bounds
+                | .staged_at >= $bounds[0] and .staged_at < $bounds[1])
+            ' staged-receipt/staged.json >/dev/null
+            bash packaging/adopt-first-npm-publication.sh payload "$RUNNER_TEMP/adoption-readback"
+            cmp staged-receipt/github.json "$RUNNER_TEMP/adoption-readback/github.json"
+            cmp staged-receipt/npm.json "$RUNNER_TEMP/adoption-readback/npm.json"
+          else
+            stage_attempt=$(jq -er '.run_attempt | tostring' "$RUNNER_TEMP/stage-run.json")
+            jq -e --arg run "$STAGE_RUN" --arg attempt "$stage_attempt" --slurpfile plan "$plan" '
+              .stage_run_id == $run and .attempt == $attempt
+              and ($plan[0].prepared_at | type) == "number" and (.staged_at | type) == "number"
+              and ($plan[0].stage_authority_sha256 | test("^[0-9a-f]{64}$"))
+              and ($plan[0].stage_window | test("^[1-9][0-9]{9}:[1-9][0-9]{9}$"))
+              and .staged_at >= $plan[0].prepared_at
+              and .staged_at < ($plan[0].stage_window | split(":")[1] | tonumber)
+            ' staged-receipt/staged.json >/dev/null
+          fi
+          previous_tap=$(jq -er .previous_tap_commit "$plan")
+          bash packaging/verify-tap-publication-history.sh "$previous_tap" "$TAP_COMMIT"
+          mkdir verification
+          tarball=$(jq -er .npm_tarball "$plan")
+          version=$(jq -er .npm_version "$plan")
+          previous=$(jq -r .npm_previous_latest "$plan")
+          [[ "$tarball" == "tightbeam-$version.tgz" ]]
+          bash packaging/publish-release-assets.sh verify payload > verification/github.json
+          jq -e '.prerelease == true' verification/github.json >/dev/null
+          npm_state=prerelease
+          if [[ -n "$RECOVERY_RUN" ]]; then npm_state=first-publication-5741; fi
+          bash packaging/publish-npm-install-channel.sh verify "payload/$tarball" "$version" "$previous" "$npm_state" > verification/npm.json
+          bash packaging/verify-public-install-channels.sh payload/channels "payload/$tarball" "$TAP_COMMIT" > verification/channels.json
+          jq -e --slurpfile plan "$plan" --slurpfile npm staged-receipt/npm.json '
+            .npm.version == $plan[0].npm_version and .npm.integrity == $plan[0].npm_integrity
+            and .npm.integrity == $npm[0].integrity
+          ' verification/channels.json >/dev/null
+          jq -e --slurpfile stage staged-receipt/github.json '.id == $stage[0].id' verification/github.json >/dev/null
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - uses: Homebrew/actions/setup-homebrew@main
+      - name: Verify setup through the published npm and Homebrew commands
+        shell: bash
+        run: |
+          source candidate/packaging/smoke/verify-setup-entrypoints.sh
+          verify_public_setup_entrypoints "$PWD/payload/channels/npm/package.json" "$CANDIDATE_SHA"
+      - name: Seal public installer verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          plan=payload/installer-stage.json
+          tarball=$(jq -er .npm_tarball "$plan")
+          version=$(jq -er .npm_version "$plan")
+          previous=$(jq -r .npm_previous_latest "$plan")
+          bash packaging/verify-public-install-channels.sh payload/channels "payload/$tarball" "$TAP_COMMIT" > verification/channels-after.json
+          cmp verification/channels.json verification/channels-after.json
+          bash packaging/publish-release-assets.sh verify payload > "$RUNNER_TEMP/github-after.json"
+          cmp verification/github.json "$RUNNER_TEMP/github-after.json"
+          npm_state=prerelease
+          if [[ -n "$RECOVERY_RUN" ]]; then npm_state=first-publication-5741; fi
+          bash packaging/publish-npm-install-channel.sh verify "payload/$tarball" "$version" "$previous" "$npm_state" > "$RUNNER_TEMP/npm-after.json"
+          jq -n --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            --arg stage_run "$STAGE_RUN" --arg tap "$TAP_COMMIT" --arg recovery "$RECOVERY_RUN" \
+            --arg authority "$PUBLICATION_AUTHORITY_SHA256" --arg window "$PUBLICATION_WINDOW" \
+            --argjson verified_at "$(date -u +%s)" --slurpfile stage staged-receipt/staged.json '
+              {public_setup_passed: true, run_id: $run, attempt: $attempt, stage_run_id: $stage_run,
+               tap_commit: $tap, recovery_run_id: $recovery, staged_at: $stage[0].staged_at, verified_at: $verified_at,
+               promotion_authority_sha256: $authority, promotion_window: $window}
+            ' > verification/setup.json
+          bash packaging/check-publication-window.sh
+          sha256sum payload/payload.sha256 > verification/payload.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-verification-${{ github.run_attempt }}
+          path: verification/
+          retention-days: 30
+          if-no-files-found: error
+      - name: Record verification attempt
+        id: verification-attempt
+        run: echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+    outputs:
+      verified_attempt: ${{ steps.verification-attempt.outputs.attempt }}
+
+  promote:
+    needs: verify-installers
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAP_COMMIT: ${{ inputs.tap_commit }}
+      RECOVERY_RUN: ${{ inputs.recovery_run_id }}
+      VERIFIED_ATTEMPT: ${{ needs.verify-installers.outputs.verified_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.prepared_run_id }}
+          github-token: ${{ github.token }}
+          name: installer-stage-${{ inputs.candidate_sha }}
+          path: payload
+      - uses: actions/download-artifact@v4
+        with:
+          name: installer-verification-${{ needs.verify-installers.outputs.verified_attempt }}
+          path: verification
+      - name: Promote the verified GitHub release and npm latest
+        shell: bash
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          CONFIRMATION: ${{ inputs.publication_confirmation }}
+        run: |
+          set -euo pipefail
+          test -n "$NODE_AUTH_TOKEN"
+          plan=payload/installer-stage.json
+          sha256sum --strict --check verification/payload.sha256
+          (cd payload && sha256sum --strict --check payload.sha256)
+          tag=$(jq -er .tag "$plan")
+          source_sha=$(jq -er .source_sha "$plan")
+          stage_run=$(jq -er .stage_run_id "$plan")
+          test "$CONFIRMATION" = "promote:$tag:$source_sha:$stage_run:$TAP_COMMIT${RECOVERY_RUN:+:$RECOVERY_RUN}"
+          bash packaging/check-publication-window.sh
+          jq -e --arg run "$GITHUB_RUN_ID" --arg attempt "$VERIFIED_ATTEMPT" --arg tap "$TAP_COMMIT" \
+            --arg stage "$stage_run" --arg recovery "$RECOVERY_RUN" --argjson now "$(date -u +%s)" \
+            --arg authority "$PUBLICATION_AUTHORITY_SHA256" --arg window "$PUBLICATION_WINDOW" '
+              .public_setup_passed == true and .run_id == $run and .attempt == $attempt
+              and .stage_run_id == $stage and .tap_commit == $tap and .recovery_run_id == $recovery
+              and .promotion_authority_sha256 == $authority and .promotion_window == $window
+              and (.staged_at | type) == "number" and (.verified_at | type) == "number"
+              and .verified_at >= .staged_at and .verified_at <= $now
+              and .verified_at >= ($window | split(":")[0] | tonumber)
+              and .verified_at < ($window | split(":")[1] | tonumber)
+            ' verification/setup.json >/dev/null
+          jq -e '.prerelease == true' verification/github.json >/dev/null
+          tarball=$(jq -er .npm_tarball "$plan")
+          version=$(jq -er .npm_version "$plan")
+          previous=$(jq -r .npm_previous_latest "$plan")
+          [[ "$tarball" == "tightbeam-$version.tgz" ]]
+          mkdir receipts
+          env -u NODE_AUTH_TOKEN bash packaging/verify-public-install-channels.sh payload/channels "payload/$tarball" "$TAP_COMMIT" > receipts/channels.json
+          cmp receipts/channels.json verification/channels-after.json
+          env -u NODE_AUTH_TOKEN bash packaging/publish-release-assets.sh verify payload > "$RUNNER_TEMP/github.json"
+          jq -e --slurpfile prior verification/github.json '.id == $prior[0].id' "$RUNNER_TEMP/github.json" >/dev/null
+          github_state=$(jq -er 'if .prerelease then "prerelease" else "latest" end' "$RUNNER_TEMP/github.json")
+          if [[ -n "$RECOVERY_RUN" ]]; then github_state=first-publication-5741; fi
+          env -u NODE_AUTH_TOKEN bash packaging/publish-npm-install-channel.sh verify "payload/$tarball" "$version" "$previous" "$github_state" > "$RUNNER_TEMP/npm.json"
+          # Begin installer promotion effects (covered by the offline fixture).
+          env -u NODE_AUTH_TOKEN bash packaging/publish-release-assets.sh promote payload > receipts/github.json
+          if [[ -n "$RECOVERY_RUN" ]]; then
+            if ! env -u NODE_AUTH_TOKEN bash packaging/publish-npm-install-channel.sh verify \
+              "payload/$tarball" "$version" "$previous" first-publication-5741 > receipts/npm.json; then
+              echo "release: partial promotion: GitHub is stable/latest but npm first-publication readback failed; hold for Release" >&2
+              exit 1
+            fi
+          else
+            bash packaging/publish-npm-install-channel.sh promote "payload/$tarball" "$version" "$previous" > receipts/npm.json
+          fi
+          # End installer promotion effects.
+          env -u NODE_AUTH_TOKEN bash packaging/publish-release-assets.sh verify payload > "$RUNNER_TEMP/github-final.json"
+          cmp receipts/github.json "$RUNNER_TEMP/github-final.json"
+          env -u NODE_AUTH_TOKEN bash packaging/verify-public-install-channels.sh payload/channels "payload/$tarball" "$TAP_COMMIT" > "$RUNNER_TEMP/channels-final.json"
+          cmp receipts/channels.json "$RUNNER_TEMP/channels-final.json"
+          cp "$plan" receipts/installer-stage.json
+          cp payload/payload.sha256 receipts/
+          cp verification/setup.json receipts/verification.json
+          jq -n --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            --argjson promoted_at "$(date -u +%s)" \
+            '{run_id: $run, attempt: $attempt, promoted_at: $promoted_at}' > receipts/promotion.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-promotion-${{ github.run_attempt }}
+          path: receipts/
+          retention-days: 90
+          if-no-files-found: error
+
   generate-fixture:
-    needs: publish
+    needs: [publish, promote]
+    if: always() && (needs.publish.result == 'success' || needs.promote.result == 'success')
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -520,7 +953,8 @@ jobs:
           echo "Fixture PR $pr" >> "$GITHUB_STEP_SUMMARY"
 
   installer-smoke:
-    needs: publish
+    needs: [publish, promote]
+    if: always() && (needs.publish.result == 'success' || needs.promote.result == 'success')
     runs-on: ubuntu-latest
     permissions:
       actions: write

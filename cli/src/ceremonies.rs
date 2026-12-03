@@ -1,7 +1,7 @@
 //! Interactive `setup` and `assimilate` ceremonies.
 
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
@@ -19,9 +19,21 @@ use crate::child_process::{
     supervise,
 };
 use crate::dispatch::{self, Endpoint, RequestSpec};
-use crate::harnesses::HarnessCatalog;
+use crate::harnesses::{self, HarnessCatalog, Onboarding};
 use crate::onboard_emit::{self, Deliverable, Notified};
 use crate::preflight;
+
+/// Onboarding ceremony for a provider command. The test-only fixture provider
+/// is resolved here, inside the provider-literal inventory, so it never needs a
+/// provider-specific branch in the descriptor-driven registry module.
+pub(crate) fn onboarding(command: &str) -> Option<Onboarding> {
+    #[cfg(test)]
+    if command == "fixture-provider" {
+        return Some(Onboarding::Fixture);
+    }
+
+    harnesses::onboarding(command)
+}
 
 /// Read the staging path out of a `begin` phase response.
 ///
@@ -178,7 +190,7 @@ where
             .filter(|name| !name.is_empty()),
         provisioned,
     )?;
-    if provider == "cursor" {
+    if onboarding(provider) == Some(Onboarding::CursorApiKey) {
         let cursor_machine = machine.clone().unwrap_or_else(this_host);
         cursor_prerequisite(&cursor_machine)?;
     }
@@ -213,7 +225,23 @@ where
     S: Fn(&Endpoint, &RequestSpec, Option<Instant>) -> Result<Option<serde_json::Value>, String>,
     H: Fn(&Endpoint, Instant) -> Result<Option<HarnessCatalog>, String>,
 {
-    let kind = if provider == "local-openai" || api_key || daemon_credential {
+    let implementation = onboarding(provider)
+        .ok_or_else(|| format!("no supported onboarding ceremony for {provider}"))?;
+    if implementation == Onboarding::AntigravityNativeLogin {
+        if api_key || daemon_credential {
+            return Err("Antigravity uses its native terminal sign-in.".to_owned());
+        }
+        return onboard_antigravity(
+            identity,
+            endpoint,
+            machine,
+            io::stdin().is_terminal(),
+            send_request,
+            |mut command| command.status(),
+        );
+    }
+    let named_endpoint = implementation == Onboarding::NamedOpenAiEndpoint;
+    let kind = if named_endpoint || api_key || daemon_credential {
         "apiKey"
     } else {
         "subscription"
@@ -331,7 +359,7 @@ where
         }
     };
 
-    let staged: Result<(), StageFailure> = if provider == "local-openai" {
+    let staged: Result<(), StageFailure> = if named_endpoint {
         run_local_openai_onboarding(
             staging,
             provider_name
@@ -423,6 +451,94 @@ where
         }
     }
     Ok(())
+}
+
+fn onboard_antigravity<S, R>(
+    identity: &Identity,
+    endpoint: &Endpoint,
+    machine: Option<&str>,
+    terminal: bool,
+    send: S,
+    run: R,
+) -> Result<(), String>
+where
+    S: FnOnce(
+        &Endpoint,
+        &RequestSpec,
+        Option<Instant>,
+    ) -> Result<Option<serde_json::Value>, String>,
+    R: FnOnce(ProcessCommand) -> io::Result<ExitStatus>,
+{
+    if !terminal {
+        return Err(
+            "Run tightbeam onboard antigravity in a terminal on the execution host.".into(),
+        );
+    }
+    let begin = dispatch::build_onboard_phase_request(
+        identity,
+        "antigravity",
+        "begin",
+        "subscription",
+        machine,
+        None,
+        None,
+        None,
+    );
+    let plan = send(
+        endpoint,
+        &begin,
+        Some(Instant::now() + Duration::from_secs(130)),
+    )?
+    .ok_or("The gateway did not return a native Antigravity login plan.")?;
+    let path = |field| {
+        plan[field]
+            .as_str()
+            .filter(|value| Path::new(value).is_absolute())
+    };
+    let (Some(binary), Some(home)) = (path("binary"), path("home")) else {
+        return Err("The gateway did not return verified Antigravity paths.".into());
+    };
+    if plan["status"] != "native_login"
+        || machine.is_some_and(|expected| plan["machine"].as_str() != Some(expected))
+    {
+        return Err("The gateway did not confirm the selected Antigravity execution host.".into());
+    }
+
+    // Render only a fixed vendor ceremony. The gateway supplies paths, never a
+    // command or credential. Verify the local binary again before the exec.
+    let releases: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("../../priv/antigravity/releases.json"))
+            .expect("invalid packaged Antigravity releases");
+    let pins: serde_json::Map<String, serde_json::Value> = releases
+        .into_iter()
+        .map(|pin| {
+            (
+                pin["sha256"]
+                    .as_str()
+                    .expect("missing packaged Antigravity digest")
+                    .to_owned(),
+                pin,
+            )
+        })
+        .collect();
+    let request = serde_json::json!({"binary": binary, "home": home, "pins": pins});
+    let mut command = ProcessCommand::new("/usr/bin/python3");
+    command.args([
+        "-I",
+        "-c",
+        include_str!("../../priv/antigravity/target_runtime.py"),
+        "login",
+        &request.to_string(),
+    ]);
+    command
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    match run(command) {
+        Ok(status) if status.success() => Ok(()),
+        Ok(_) => Err("Antigravity sign-in did not complete. Retry on the execution host.".into()),
+        Err(_) => Err("Could not start Antigravity sign-in on the execution host.".into()),
+    }
 }
 
 /// The gateway has to SAY it onboarded. A 2xx only says the request arrived.
@@ -909,11 +1025,11 @@ fn run_provider_onboarding(
     machine: Option<&str>,
     ceremony: &Ceremony<'_>,
 ) -> Result<(), StageFailure> {
-    match provider {
-        "openai" => run_openai_onboarding(staging, ceremony),
-        "anthropic" => run_anthropic_onboarding(staging, machine, ceremony),
+    match onboarding(provider) {
+        Some(Onboarding::OpenAiLogin) => run_openai_onboarding(staging, ceremony),
+        Some(Onboarding::AnthropicOAuth) => run_anthropic_onboarding(staging, machine, ceremony),
         #[cfg(test)]
-        "fixture-provider" => std::fs::write(
+        Some(Onboarding::Fixture) => std::fs::write(
             std::path::Path::new(staging).join("fixture.json"),
             "fixture-provider-credential",
         )
@@ -936,7 +1052,8 @@ fn run_api_key_onboarding(
     ceremony: &Ceremony<'_>,
 ) -> Result<(), String> {
     let key = read_api_key(provider)?;
-    let configured_model = if provider == "opencode-go" {
+    let implementation = onboarding(provider);
+    let configured_model = if implementation == Some(Onboarding::OpenCodeGoKey) {
         std::env::var("TIGHTBEAM_DEFAULT_MODEL").ok()
     } else {
         None
@@ -948,14 +1065,16 @@ fn run_api_key_onboarding(
         configured_model.as_deref(),
         ceremony.deadline,
     )?;
-    match provider {
-        "openai" => bank_openai_api_key(staging, &key, ceremony),
-        "anthropic" => bank_anthropic_api_key(staging, &key),
-        "cursor" => bank_cursor_api_key(staging, &key),
-        "opencode-go" => bank_opencode_go_api_key(staging, &key),
+    match implementation {
+        Some(Onboarding::OpenAiLogin) => bank_openai_api_key(staging, &key, ceremony),
+        Some(Onboarding::AnthropicOAuth) => bank_anthropic_api_key(staging, &key),
+        Some(Onboarding::CursorApiKey) => bank_cursor_api_key(staging, &key),
+        Some(Onboarding::OpenCodeGoKey) => bank_opencode_go_api_key(staging, &key),
         #[cfg(test)]
-        "fixture-provider" => fs::write(std::path::Path::new(staging).join("fixture.json"), &key)
-            .map_err(|error| error.to_string()),
+        Some(Onboarding::Fixture) => {
+            fs::write(std::path::Path::new(staging).join("fixture.json"), &key)
+                .map_err(|error| error.to_string())
+        }
         _ => Err(format!("unsupported provider: {provider}")),
     }
 }
@@ -992,28 +1111,20 @@ fn read_api_key_from(reader: &mut impl io::Read) -> Result<String, String> {
 /// is the whole value of the refusal. Same shape, and same reason, as
 /// `unnamed_machine`.
 fn api_key_needs_a_pipe(provider: &str) -> String {
-    let (variable, command) = match provider {
-        "cursor" => (
-            "CURSOR_API_KEY",
-            format!("tightbeam onboard {provider} --api-key"),
-        ),
-        "openai" => (
-            "OPENAI_API_KEY",
-            format!("tightbeam onboard {provider} --api-key"),
-        ),
-        "opencode-go" => (
-            "OPENCODE_API_KEY",
-            format!("tightbeam onboard {provider} --api-key"),
-        ),
-        "local-openai" => (
-            "LOCAL_OPENAI_API_KEY",
-            format!("tightbeam onboard {provider} --name NAME --endpoint URL --api-key"),
-        ),
-        _ => (
-            "ANTHROPIC_API_KEY",
-            format!("tightbeam onboard {provider} --api-key"),
-        ),
+    let kind = onboarding(provider);
+    let variable = match kind {
+        Some(Onboarding::CursorApiKey) => "CURSOR_API_KEY",
+        Some(Onboarding::OpenAiLogin) => "OPENAI_API_KEY",
+        Some(Onboarding::OpenCodeGoKey) => "OPENCODE_API_KEY",
+        Some(Onboarding::NamedOpenAiEndpoint) => "LOCAL_OPENAI_API_KEY",
+        _ => "ANTHROPIC_API_KEY",
     };
+    let options = if kind == Some(Onboarding::NamedOpenAiEndpoint) {
+        " --name NAME --endpoint URL"
+    } else {
+        ""
+    };
+    let command = format!("tightbeam onboard {provider}{options} --api-key");
     format!(
         "--api-key reads the key from stdin and will not read from a terminal, because a key \
          typed at a prompt ends up in your shell scrollback. Pipe it in instead, e.g.\n  \
@@ -1109,13 +1220,13 @@ fn validate_api_key_with_timeout(
     timeout: Duration,
 ) -> Result<(), String> {
     let agent = validation_agent(timeout);
-    let response = match provider {
-        "anthropic" => agent
+    let response = match onboarding(provider) {
+        Some(Onboarding::AnthropicOAuth) => agent
             .get("https://api.anthropic.com/v1/models?limit=1")
             .set("x-api-key", key)
             .set("anthropic-version", "2023-06-01")
             .call(),
-        "openai" => agent
+        Some(Onboarding::OpenAiLogin) => agent
             .get("https://api.openai.com/v1/models")
             .set("authorization", &format!("Bearer {key}"))
             .call(),
@@ -1123,11 +1234,11 @@ fn validate_api_key_with_timeout(
         // is the username and the password is empty. A rejected key still comes
         // back HTTP 401, handled by the shared Status(..) arm below exactly as
         // anthropic/openai are.
-        "cursor" => {
+        Some(Onboarding::CursorApiKey) => {
             let (url, (name, value)) = cursor_api_key_probe(key);
             agent.get(url).set(name, &value).call()
         }
-        "opencode-go" => {
+        Some(Onboarding::OpenCodeGoKey) => {
             let model = opencode_go_validation_model(configured_model)?;
             let request_id = opencode_go_validation_request_id();
             agent
@@ -1140,7 +1251,7 @@ fn validate_api_key_with_timeout(
                 .send_string(&opencode_go_validation_body(model).to_string())
         }
         #[cfg(test)]
-        "fixture-provider" => return Ok(()),
+        Some(Onboarding::Fixture) => return Ok(()),
         _ => return Err(format!("unsupported provider: {provider}")),
     };
 
@@ -1174,7 +1285,7 @@ fn api_key_status_error(
     body: &str,
     host: &str,
 ) -> String {
-    if provider == "opencode-go" && status != 401 {
+    if onboarding(provider) == Some(Onboarding::OpenCodeGoKey) && status != 401 {
         let selection = configured_model.unwrap_or("<missing>");
         return format!(
             "OpenCode Go validation did not establish that the API key is invalid on {host}: \
@@ -1210,7 +1321,7 @@ fn cursor_api_key_probe(key: &str) -> (&'static str, (&'static str, String)) {
 /// Bounded by the same watchdog as every other ceremony child: a new path that
 /// spawned an unbounded child would reopen the orphan leak the watchdog closed.
 fn bank_openai_api_key(staging: &str, key: &str, ceremony: &Ceremony<'_>) -> Result<(), String> {
-    let codex = harness_cli("openai", ceremony)?;
+    let codex = harness_cli(ceremony.provider, ceremony)?;
     let mut command = ProcessCommand::new(&codex);
     command
         .args(["login", "--with-api-key"])
@@ -1345,34 +1456,21 @@ fn bank_opencode_go_api_key(staging: &str, key: &str) -> Result<(), String> {
 ///
 /// The NAME comes from the harness projection's `cli_binary`, the same field
 /// assimilate's probe uses, so a renamed vendor binary follows the catalog rather than
-/// this file -- and the name checked here is the name exec'd below, so the two cannot
-/// drift apart. The provider-to-harness pairing is not in the projection, so it lives
-/// here; it is the pairing `Harness.credential_provider/0` states on the Elixir side.
-/// When the catalog cannot be reached the harness's own name is used, which is what both
-/// binaries are called today.
+/// this file. The existing lease authorizes the ceremony. A live descriptor
+/// selects the executable, and the packaged recipe supplies the legacy fallback.
 fn harness_cli(provider: &str, ceremony: &Ceremony<'_>) -> Result<String, String> {
-    let harness = match provider {
-        "openai" => "codex",
-        "anthropic" => "claude",
-        _ => return Err(format!("unsupported provider: {provider}")),
-    };
-    let binary = (ceremony.load_harnesses)(ceremony.endpoint, ceremony.deadline)?
-        .and_then(|catalog| {
-            catalog
-                .harnesses
-                .iter()
-                .find(|projection| projection.wire_name == harness)
-                .map(|projection| projection.cli_binary.clone())
-        })
-        .unwrap_or_else(|| harness.to_owned());
-
+    let packaged = harnesses::packaged_provider(provider)
+        .ok_or_else(|| format!("unsupported provider: {provider}"))?;
+    let catalog = (ceremony.load_harnesses)(ceremony.endpoint, ceremony.deadline)?;
+    let selected = harnesses::onboarding_harness(packaged, catalog.as_ref())?;
+    let binary = &selected.cli_binary;
     let search_path = search_path();
     require_on_path(
-        &binary,
+        binary,
         &search_path,
-        &preflight::missing_harness_cli(&binary, harness, &this_host(), &search_path),
+        &preflight::missing_harness_cli(binary, &selected.wire_name, &this_host(), &search_path),
     )?;
-    Ok(binary)
+    Ok(binary.clone())
 }
 
 /// The search path is passed in rather than read here, so the check is exercisable
@@ -1545,7 +1643,7 @@ fn write_delivery_file(provider: &str, minted_ms: i64, contents: &str) -> Option
 /// so the INTERRUPTED classification and lease watchdog are preserved. `attend` itself is
 /// untouched for every other ceremony.
 fn run_openai_onboarding(staging: &str, ceremony: &Ceremony<'_>) -> Result<(), StageFailure> {
-    let codex = harness_cli("openai", ceremony).map_err(StageFailure::from)?;
+    let codex = harness_cli(ceremony.provider, ceremony).map_err(StageFailure::from)?;
     let mut command = ProcessCommand::new(&codex);
     command
         .args(["login", "--device-auth"])
@@ -1963,9 +2061,7 @@ fn unvalidated_setup_token(error: &str, host: &str) -> String {
 
 fn validate_harnesses(harnesses: &[String], catalog: &HarnessCatalog) -> Result<(), String> {
     for harness in harnesses {
-        if !catalog.contains(harness) {
-            return Err(format!("unsupported harness: {harness}"));
-        }
+        catalog.validate_satellite(harness)?;
     }
     Ok(())
 }
@@ -2137,12 +2233,6 @@ fn parse_local_release_identity(bytes: &[u8]) -> Result<ReleaseIdentity, String>
     let Some(object) = value.as_object() else {
         return Err("local release provenance is not an object".to_owned());
     };
-    let expected_keys = ["commit", "format", "repository", "tag"];
-    if object.len() != expected_keys.len()
-        || expected_keys.iter().any(|key| !object.contains_key(*key))
-    {
-        return Err("local release provenance has unexpected fields".to_owned());
-    }
     if object.get("format").and_then(serde_json::Value::as_str)
         != Some("tightbeam-release-provenance/v1")
         || object.get("repository").and_then(serde_json::Value::as_str) != Some(RELEASE_REPOSITORY)
@@ -2324,19 +2414,6 @@ fn validate_published_release(
     let object = value
         .as_object()
         .ok_or_else(|| "published release provenance is not an object".to_owned())?;
-    let expected_keys = [
-        "assets",
-        "checksums",
-        "commit",
-        "repository",
-        "tag",
-        "workflow",
-    ];
-    if object.len() != expected_keys.len()
-        || expected_keys.iter().any(|key| !object.contains_key(*key))
-    {
-        return Err("published release provenance has unexpected fields".to_owned());
-    }
     if object.get("repository").and_then(serde_json::Value::as_str) != Some(RELEASE_REPOSITORY)
         || object.get("tag").and_then(serde_json::Value::as_str) != Some(identity.tag.as_str())
         || object.get("commit").and_then(serde_json::Value::as_str)
@@ -3125,7 +3202,7 @@ fn ship_cli_binary(
                 // LITERALLY -- there is no remote shell to remove quotes, so quoting it
                 // makes the quotes part of the filename and the parent directory does not
                 // exist. Measured on OpenSSH_9.6p1:
-                //   dest open "'/home/clu/.tightbeam/bin/.tightbeam.update-...'": No such
+                //   dest open "'/home/example/.tightbeam/bin/.tightbeam.update-...'": No such
                 //   file or directory
                 // while the same unquoted destination lands. Spaces survive regardless,
                 // because SFTP never word-splits; the quoting only ever existed to survive
@@ -3663,6 +3740,76 @@ mod tests {
     static DELIVERY_CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
+    fn antigravity_native_login_uses_only_the_owning_hosts_verified_plan() {
+        let endpoint = Endpoint {
+            base: "http://fixture.invalid".into(),
+            token: "fixture-token".into(),
+            origin: crate::dispatch::Origin::Provisioned,
+        };
+        let identity = Identity::User("fixture-user".into());
+        let plan = serde_json::json!({
+            "status": "native_login", "machine": "fixture-target",
+            "binary": "/fixture/antigravity/agy", "home": "/fixture/antigravity/home"
+        });
+        for code in [0, 130] {
+            let result = onboard_antigravity(
+                &identity,
+                &endpoint,
+                Some("fixture-target"),
+                true,
+                |_, request, _| {
+                    let body: serde_json::Value = serde_json::from_str(&request.body_json).unwrap();
+                    assert_eq!(body["params"]["phase"], "begin");
+                    assert_eq!(body["params"]["machine"], "fixture-target");
+                    assert!(body["params"].get("leaseId").is_none());
+                    Ok(Some(plan.clone()))
+                },
+                |command| {
+                    assert_eq!(command.get_program(), "/usr/bin/python3");
+                    let args: Vec<_> = command.get_args().collect();
+                    assert_eq!(args[3], "login");
+                    let request: serde_json::Value =
+                        serde_json::from_str(args[4].to_str().unwrap()).unwrap();
+                    assert_eq!(request["home"], plan["home"]);
+                    assert_eq!(request["binary"], plan["binary"]);
+                    assert!(request["pins"].as_object().unwrap().len() >= 3);
+                    ProcessCommand::new("/bin/sh")
+                        .args(["-c", &format!("exit {code}")])
+                        .status()
+                },
+            );
+            assert_eq!(result.is_ok(), code == 0);
+        }
+        let refusal = onboard_antigravity(
+            &identity,
+            &endpoint,
+            Some("wrong-target"),
+            true,
+            |_, _, _| Ok(Some(plan)),
+            |_| panic!("wrong host must not launch"),
+        );
+        assert!(refusal.unwrap_err().contains("execution host"));
+        let refusal = onboard_antigravity(
+            &identity,
+            &endpoint,
+            None,
+            false,
+            |_, _, _| panic!("no terminal must not provision"),
+            |_| panic!("no terminal must not launch"),
+        );
+        assert!(refusal.unwrap_err().contains("in a terminal"));
+        let refusal = onboard_antigravity(
+            &identity,
+            &endpoint,
+            None,
+            true,
+            |_, _, _| Err("Antigravity is disabled".into()),
+            |_| panic!("server refusal must not launch"),
+        );
+        assert_eq!(refusal.unwrap_err(), "Antigravity is disabled");
+    }
+
+    #[test]
     fn daemon_credential_onboarding_never_requests_or_receives_staging_path() {
         let endpoint = Endpoint {
             base: "http://daemon-credential-fixture.invalid".to_owned(),
@@ -4136,8 +4283,8 @@ mod tests {
     fn a_ceremony_outliving_its_lease_is_killed_with_its_whole_group() {
         // The stub forks a GRANDCHILD and records its pid, so this asserts the whole group
         // died rather than just the process we spawned. A wrapper that killed only its
-        // direct child would leave the grandchild behind -- which is the eurisko orphan's
-        // exact shape: `script` gone, `claude setup-token` still running.
+        // direct child would leave the grandchild behind: `script` would exit while
+        // `claude setup-token` kept running.
         let marker = std::env::temp_dir().join(format!(
             "tightbeam-ceremony-watchdog-{}-{:?}",
             std::process::id(),
@@ -4584,11 +4731,11 @@ mod tests {
             endpoint: &endpoint,
             deadline: Instant::now() + Duration::from_secs(30),
             load_harnesses: &|_, _| Ok(None),
-            identity: &Identity::User("mike".to_owned()),
+            identity: &Identity::User("nora".to_owned()),
             send: &send,
             provider: "openai",
             machine: Some("node-c"),
-            owner_user_id: Some("mike".to_owned()),
+            owner_user_id: Some("nora".to_owned()),
         };
 
         let mut emitted = false;
@@ -4610,7 +4757,7 @@ mod tests {
         assert_eq!(sent.len(), 1, "expected exactly one wake, got {sent:?}");
         let body = &sent[0];
         assert!(body.contains(r#""verb":"wake""#), "{body}");
-        assert!(body.contains(r#""userId":"mike""#), "{body}");
+        assert!(body.contains(r#""userId":"nora""#), "{body}");
         // The real capture's code and URL, carried on the durable wake row.
         assert!(
             body.contains("VG6S-L35ON"),
@@ -4683,6 +4830,8 @@ mod tests {
         // binary and gets the absolute path back.
         let catalog = crate::harnesses::HarnessCatalog {
             harnesses: vec![crate::harnesses::HarnessProjection {
+                satellite: true,
+                providers: None,
                 wire_name: "codex".to_owned(),
                 install_package: "codex".to_owned(),
                 cli_binary: stub.to_string_lossy().into_owned(),
@@ -4694,11 +4843,11 @@ mod tests {
             endpoint: &endpoint,
             deadline: Instant::now() + Duration::from_secs(30),
             load_harnesses: &load,
-            identity: &Identity::User("mike".to_owned()),
+            identity: &Identity::User("nora".to_owned()),
             send: &send,
             provider: "openai",
             machine: Some("node-c"),
-            owner_user_id: Some("mike".to_owned()),
+            owner_user_id: Some("nora".to_owned()),
         };
 
         let _cwd_guard = DELIVERY_CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -4802,11 +4951,11 @@ mod tests {
             endpoint: &endpoint,
             deadline,
             load_harnesses: &|_, _| Ok(None),
-            identity: &Identity::User("mike".to_owned()),
+            identity: &Identity::User("nora".to_owned()),
             send: &send,
             provider: "openai",
             machine: Some("node-c"),
-            owner_user_id: Some("mike".to_owned()),
+            owner_user_id: Some("nora".to_owned()),
         };
 
         let mut emitted = false;
@@ -4968,6 +5117,8 @@ mod tests {
         };
         let catalog = crate::harnesses::HarnessCatalog {
             harnesses: vec![crate::harnesses::HarnessProjection {
+                satellite: true,
+                providers: None,
                 wire_name: "codex".to_owned(),
                 install_package: "codex".to_owned(),
                 cli_binary: stub.to_string_lossy().into_owned(),
@@ -4979,11 +5130,11 @@ mod tests {
             endpoint: &endpoint,
             deadline: Instant::now() + Duration::from_secs(30),
             load_harnesses: &load,
-            identity: &Identity::User("mike".to_owned()),
+            identity: &Identity::User("nora".to_owned()),
             send: &send,
             provider: "openai",
             machine: Some("node-c"),
-            owner_user_id: Some("mike".to_owned()),
+            owner_user_id: Some("nora".to_owned()),
         };
 
         let _cwd_guard = DELIVERY_CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -5060,11 +5211,11 @@ mod tests {
             endpoint: &endpoint,
             deadline: Instant::now() + Duration::from_millis(200),
             load_harnesses: &|_, _| Ok(None),
-            identity: &Identity::User("mike".to_owned()),
+            identity: &Identity::User("nora".to_owned()),
             send: &|_, _, _| panic!("a ceremony that emitted nothing must send no wake"),
             provider: "openai",
             machine: Some("node-c"),
-            owner_user_id: Some("mike".to_owned()),
+            owner_user_id: Some("nora".to_owned()),
         };
 
         let mut emitted = false;
@@ -5120,7 +5271,7 @@ mod tests {
         let sent = std::cell::RefCell::new(Vec::new());
 
         let reason = cancel_after_begin(
-            &Identity::User("flynn".to_owned()),
+            &Identity::User("carla".to_owned()),
             "anthropic",
             "subscription",
             Some("worker"),
@@ -5167,7 +5318,7 @@ mod tests {
         let cancel_failure = r#"{"code":"lease_unknown","status":404}"#;
 
         let reason = cancel_after_begin(
-            &Identity::User("flynn".to_owned()),
+            &Identity::User("carla".to_owned()),
             "anthropic",
             "subscription",
             Some("worker"),
@@ -5183,8 +5334,8 @@ mod tests {
 
     #[test]
     fn owner_user_id_reads_the_begin_reply_field() {
-        let present = serde_json::json!({ "stagingPath": "/s", "ownerUserId": "mike" });
-        assert_eq!(owner_user_id(&present), Some("mike".to_owned()));
+        let present = serde_json::json!({ "stagingPath": "/s", "ownerUserId": "nora" });
+        assert_eq!(owner_user_id(&present), Some("nora".to_owned()));
         // Absent (an older gateway) or empty -> None, so the CLI degrades loudly.
         assert_eq!(
             owner_user_id(&serde_json::json!({ "stagingPath": "/s" })),
@@ -5212,11 +5363,11 @@ mod tests {
             endpoint: &endpoint,
             deadline: Instant::now() + Duration::from_secs(60),
             load_harnesses: &|_, _| Ok(None),
-            identity: &Identity::User("mike".to_owned()),
+            identity: &Identity::User("nora".to_owned()),
             send: &send,
             provider: "openai",
             machine: Some("node-c"),
-            owner_user_id: Some("mike".to_owned()),
+            owner_user_id: Some("nora".to_owned()),
         };
         let deliverable = Deliverable::DeviceCode {
             url: "https://auth.openai.com/codex/device".to_owned(),
@@ -5228,13 +5379,13 @@ mod tests {
         assert_eq!(
             notified,
             Notified::Waked {
-                user_id: "mike".to_owned(),
+                user_id: "nora".to_owned(),
                 wake_id: Some("w_test".to_owned()),
             }
         );
         let body = &sent.borrow()[0];
         assert!(body.contains(r#""verb":"wake""#), "{body}");
-        assert!(body.contains(r#""userId":"mike""#), "{body}");
+        assert!(body.contains(r#""userId":"nora""#), "{body}");
         // The wake row carries the code text itself -- it IS the durable delivery record.
         assert!(body.contains("VG6S-L35ON"), "{body}");
     }
@@ -5585,6 +5736,37 @@ mod tests {
                 .iter()
                 .any(|call| call.contains("linux-x86_64"))
         );
+    }
+
+    #[test]
+    fn release_readers_ignore_additive_metadata_but_validate_consumed_fields() {
+        let fixture = test_release_fixture(b"candidate-darwin-cli", "darwin", "arm64", None);
+        let mut local = serde_json::json!({
+            "format": "tightbeam-release-provenance/v1",
+            "repository": RELEASE_REPOSITORY,
+            "tag": fixture.identity.tag,
+            "commit": fixture.identity.commit,
+            "buildMetadata": {"runnerVersion": 2}
+        });
+        let parsed = parse_local_release_identity(&serde_json::to_vec(&local).unwrap()).unwrap();
+        assert_eq!(parsed.commit, fixture.identity.commit);
+        local["commit"] = serde_json::json!(17);
+        assert!(parse_local_release_identity(&serde_json::to_vec(&local).unwrap()).is_err());
+
+        let key = format!("{}/release-provenance.json", fixture.identity.tag);
+        let mut published: serde_json::Value =
+            serde_json::from_slice(&fixture.assets[&key]).unwrap();
+        published["buildMetadata"] = serde_json::json!({"runnerVersion": 2});
+        let validate = |value: &serde_json::Value| {
+            validate_published_release(
+                &serde_json::to_vec(value).unwrap(),
+                &fixture.identity,
+                &fixture.package_name,
+            )
+        };
+        assert!(validate(&published).is_ok());
+        published["workflow"] = serde_json::json!(false);
+        assert!(validate(&published).is_err());
     }
 
     #[test]
@@ -6433,11 +6615,11 @@ mod tests {
             ..FakeIo::default()
         };
 
-        let error = update_clients_with(&mut io, &Identity::User("flynn".to_owned())).unwrap_err();
+        let error = update_clients_with(&mut io, &Identity::User("carla".to_owned())).unwrap_err();
 
         assert_eq!(
             io.dispatched,
-            vec![r#"{"asUser":"flynn","verb":"update-clients","params":{}}"#]
+            vec![r#"{"asUser":"carla","verb":"update-clients","params":{}}"#]
         );
         assert_eq!(io.commands[0].0, "ssh");
         assert_eq!(
@@ -6507,7 +6689,7 @@ mod tests {
             ..FakeIo::default()
         };
 
-        update_clients_with(&mut io, &Identity::User("flynn".to_owned())).unwrap();
+        update_clients_with(&mut io, &Identity::User("carla".to_owned())).unwrap();
 
         assert_eq!(
             io.commands[0].1,
@@ -6548,7 +6730,7 @@ mod tests {
             "Welcome to satellite.local\nmaintenance tonight\n{current}\n"
         ))]);
 
-        let error = update_clients_with(&mut io, &Identity::User("flynn".to_owned())).unwrap_err();
+        let error = update_clients_with(&mut io, &Identity::User("carla".to_owned())).unwrap_err();
 
         assert_eq!(
             io.commands
@@ -6571,7 +6753,7 @@ mod tests {
             let mut io = one_update_host(vec![Ok(answer.to_owned())]);
 
             let error =
-                update_clients_with(&mut io, &Identity::User("flynn".to_owned())).unwrap_err();
+                update_clients_with(&mut io, &Identity::User("carla".to_owned())).unwrap_err();
 
             assert_eq!(io.commands.len(), 1, "answer {answer:?} must not ship");
             assert!(io.logs[0].contains("question failed"));
@@ -6583,7 +6765,7 @@ mod tests {
     fn failed_version_question_does_not_ship() {
         let mut io = one_update_host(vec![Err(exec_failure("tightbeam: version refused"))]);
 
-        let error = update_clients_with(&mut io, &Identity::User("flynn".to_owned())).unwrap_err();
+        let error = update_clients_with(&mut io, &Identity::User("carla".to_owned())).unwrap_err();
 
         assert_eq!(
             io.commands
@@ -6605,7 +6787,7 @@ mod tests {
         };
         let mut io = one_update_host(vec![Ok("0.0.9\n".to_owned()), Ok(format!("{remote}\n"))]);
 
-        let error = update_clients_with(&mut io, &Identity::User("flynn".to_owned())).unwrap_err();
+        let error = update_clients_with(&mut io, &Identity::User("carla".to_owned())).unwrap_err();
 
         assert_eq!(
             io.commands
@@ -6631,7 +6813,7 @@ mod tests {
             Ok(String::new()),
         ]);
 
-        let error = update_clients_with(&mut io, &Identity::User("flynn".to_owned())).unwrap_err();
+        let error = update_clients_with(&mut io, &Identity::User("carla".to_owned())).unwrap_err();
         let remote_scripts = io
             .commands
             .iter()
@@ -6795,8 +6977,8 @@ mod tests {
 
     fn args() -> AssimilateArgs {
         AssimilateArgs {
-            ssh_dest: "flynn@work-1.local".to_owned(),
-            identity: Identity::User("flynn".to_owned()),
+            ssh_dest: "carla@work-1.local".to_owned(),
+            identity: Identity::User("carla".to_owned()),
             name: None,
             base_dir: "~/.tightbeam".to_owned(),
             harnesses: vec!["claude".to_owned(), "codex".to_owned()],
@@ -6832,6 +7014,8 @@ mod tests {
         fixture_args.harnesses = vec!["fixture".to_owned()];
         fixture_args.catalog = HarnessCatalog {
             harnesses: vec![crate::harnesses::HarnessProjection {
+                satellite: true,
+                providers: None,
                 wire_name: "fixture".to_owned(),
                 install_package: "fixture-package".to_owned(),
                 cli_binary: "fixture".to_owned(),
@@ -6892,7 +7076,7 @@ mod tests {
         let probe = io.commands[0].1.last().unwrap();
         assert_eq!(
             io.commands[0].1[..4],
-            ["-o", "BatchMode=yes", "--", "flynn@work-1.local"]
+            ["-o", "BatchMode=yes", "--", "carla@work-1.local"]
         );
         for expected in [
             "uname -sm",
@@ -6927,7 +7111,7 @@ mod tests {
         assert_eq!(
             io.dispatched,
             vec![
-                r#"{"asUser":"flynn","verb":"register-host","params":{"name":"work-1.local","ssh":"flynn@work-1.local","baseDir":"/Users/remote/.tightbeam","cliBin":"/Users/remote/.tightbeam/bin","adapterBinDir":"/Users/remote/.tightbeam/adapters/node_modules/.bin"}}"#
+                r#"{"asUser":"carla","verb":"register-host","params":{"name":"work-1.local","ssh":"carla@work-1.local","baseDir":"/Users/remote/.tightbeam","cliBin":"/Users/remote/.tightbeam/bin","adapterBinDir":"/Users/remote/.tightbeam/adapters/node_modules/.bin"}}"#
             ]
         );
         assert!(io.logs.contains(&"[assimilate] PROBE... ok".to_owned()));
@@ -7012,7 +7196,7 @@ mod tests {
         let reason = assimilate_with(&mut io, dry_args).unwrap_err();
 
         assert!(reason.contains("claude"), "{reason}");
-        assert!(reason.contains("flynn@work-1.local"), "{reason}");
+        assert!(reason.contains("carla@work-1.local"), "{reason}");
         assert!(reason.contains("never the vendors' software"), "{reason}");
         assert!(
             io.logs
@@ -7056,6 +7240,8 @@ mod tests {
             .into_iter()
             .map(
                 |(name, install_package)| crate::harnesses::HarnessProjection {
+                    satellite: true,
+                    providers: None,
                     wire_name: name.to_owned(),
                     install_package: install_package.to_owned(),
                     cli_binary: name.to_owned(),
@@ -7197,7 +7383,7 @@ mod tests {
     fn default_name_strips_user_prefix() {
         assert_eq!(default_assimilate_name("worker.local"), "worker.local");
         assert_eq!(
-            default_assimilate_name("flynn@worker.local"),
+            default_assimilate_name("carla@worker.local"),
             "worker.local"
         );
     }
@@ -7262,17 +7448,17 @@ mod tests {
             let reason = require_on_path(
                 binary,
                 &empty,
-                &preflight::missing_harness_cli(binary, harness, "eurisko", &empty),
+                &preflight::missing_harness_cli(binary, harness, "worker1", &empty),
             )
             .unwrap_err();
             assert!(reason.contains(binary), "{reason}");
-            assert!(reason.contains("eurisko"), "{reason}");
+            assert!(reason.contains("worker1"), "{reason}");
             assert!(
                 reason.contains(&empty),
                 "the PATH searched must be shown: {reason}"
             );
             assert!(
-                reason.contains(&format!("Install {binary} on eurisko and re-run")),
+                reason.contains(&format!("Install {binary} on worker1 and re-run")),
                 "{reason}"
             );
             assert!(

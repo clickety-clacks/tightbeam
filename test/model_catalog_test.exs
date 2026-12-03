@@ -355,6 +355,40 @@ defmodule Tightbeam.ModelCatalogTest do
     refute Enum.any?(claude ++ codex, &(&1.context != nil))
   end
 
+  test "Claude catalog reads without renewal while the account writer is busy", ctx do
+    db =
+      start_supervised!(
+        Supervisor.child_spec({Tightbeam.DB, path: ":memory:", name: :catalog_writer_fixture},
+          id: :catalog_writer_fixture
+        )
+      )
+
+    :ok = Tightbeam.Schema.ensure_all(db)
+    :ok = Tightbeam.AccountWriter.ensure_schema(db)
+    register_hosts(db, %{"remote" => %{ssh: "fixture-host", base_dir: ctx.base_dir}})
+    assert {:ok, {:ok, _}} = Tightbeam.AccountWriter.reserve(db, "claude:shared@remote")
+
+    sh = fn command ->
+      if Enum.any?(command, &String.contains?(&1, "catalog-probe")) do
+        assert Enum.any?(command, &String.contains?(&1, "catalog-probe --read-only anthropic"))
+        {"fixture refusal\n401", 0}
+      else
+        {"no writer receipt", 1}
+      end
+    end
+
+    config = %{db: db, base_dir: ctx.base_dir, sh: sh}
+
+    assert {:error, :credential_writer_busy} =
+             Tightbeam.Harness.Claude.fetch_catalog(%{
+               base_dir: ctx.base_dir,
+               host_name: "remote",
+               host_config: %{ssh: "fixture-host"},
+               credential_kind: :subscription,
+               options: %{sh: sh, account_writer_config: config}
+             })
+  end
+
   test "an expired local subscription uses catalog-probe on the initial catalog derivation",
        ctx do
     credential_path =
@@ -857,6 +891,54 @@ defmodule Tightbeam.ModelCatalogTest do
     assert entry.display_name == "Claude Haiku 4.5"
     assert entry.max_input_tokens == 200_000
     assert get_in(entry.capabilities, ["thinking", "supported"])
+  end
+
+  test "shipped Claude metadata agrees with the captured catalog and public Haiku specs", ctx do
+    previous = Application.fetch_env(:tightbeam, :known_models)
+    Application.put_env(:tightbeam, :known_models, true)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, :known_models, value)
+        :error -> Application.delete_env(:tightbeam, :known_models)
+      end
+    end)
+
+    start_supervised!({Tightbeam.KnownModels, base_dir: ctx.base_dir})
+    # The retained capture predates Haiku 5.5. Add a synthetic row using the
+    # documented context window and efforts, without claiming account evidence.
+    haiku = %{
+      "id" => "claude-haiku-5-5",
+      "display_name" => "Claude Haiku 5.5",
+      "max_input_tokens" => 1_000_000,
+      "capabilities" => %{
+        "effort" =>
+          Map.new(~w(low medium high xhigh max), &{&1, %{"supported" => true}})
+          |> Map.put("supported", true)
+      }
+    }
+
+    capture = fixture_json("claude_models.jsonc")
+    body = JSON.encode!(Map.update!(capture, "data", &[haiku | &1]))
+    catalog = start_catalog(ctx, claude_fetch: fn _, _ -> {:ok, body} end)
+    await_fresh(catalog, "claude")
+
+    shipped = Application.app_dir(:tightbeam, "priv/known-models-v1.json")
+    {:ok, %{"claude" => models}} = shipped |> File.read!() |> Tightbeam.KnownModels.decode()
+
+    for {id, metadata} <- models do
+      model = Model.parse_ref(id)
+      assert Tightbeam.KnownModels.lookup("claude", model) == metadata
+
+      case ModelCatalog.entry(@host, "claude", model, catalog) do
+        {%{max_input_tokens: tokens, efforts: efforts}, :fresh} ->
+          assert %{"max_input_tokens" => ^tokens, "efforts" => shipped_efforts} = metadata
+          assert MapSet.new(shipped_efforts) == MapSet.new(efforts)
+
+        {nil, :fresh} ->
+          assert %{"max_input_tokens" => nil, "efforts" => nil} = metadata
+      end
+    end
   end
 
   test "claude preserves every provider capability without imposing a tier allowlist", ctx do
@@ -2100,7 +2182,7 @@ defmodule Tightbeam.ModelCatalogTest do
       {local, :fresh} = ModelCatalog.get(@host, "claude", catalog)
       refute Enum.any?(local, &(&1.family == "satellite-only"))
 
-      # The eurisko method: the credential is read by the shell ON the owning
+      # The credential is read by the shell ON the owning
       # host, so no byte of it is in the argv, and each script says so literally.
       # The shell variable is `credential`, not `token`: this file holds whichever
       # KIND the host was onboarded on.

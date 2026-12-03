@@ -1,6 +1,19 @@
 defmodule Tightbeam.RestCoreDetailRoutesTest do
   use Tightbeam.TestCase, async: false
 
+  setup do
+    previous = Application.get_env(:tightbeam, :wait_links_enabled)
+    Application.put_env(:tightbeam, :wait_links_enabled, true)
+
+    on_exit(fn ->
+      if is_nil(previous),
+        do: Application.delete_env(:tightbeam, :wait_links_enabled),
+        else: Application.put_env(:tightbeam, :wait_links_enabled, previous)
+    end)
+
+    :ok
+  end
+
   import Plug.Conn
   import Plug.Test
 
@@ -32,11 +45,11 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
 
   @r7_fields %{
     "work items" =>
-      ~w(id title specRefName specRefSha256 isBug ownerUserId state failReason routingWakeId slateWakeId createdByUser createdBySession createdInTurnSeq createdContextKnown createdAt priority holders started attestCounts verdictCounts effectiveCommitRefs landings rowVersion),
+      ~w(id title specRefName specRefSha256 isBug ownerUserId state failReason routingWakeId slateWakeId createdByUser createdBySession createdInTurnSeq createdContextKnown createdAt priority holders started attestCounts verdictCounts effectiveCommitRefs landings waiting running rowVersion),
     "assignments" =>
       ~w(id subject holderKey holderRole holderFallback openedByUser openedBySession openedAt state outcome closedAt closedByUser closedBySession closedByProcess closingAttestId revocationReason workItemId reviewsAssignmentId parentAssignmentId holderHarness holderProvider files effectKind derivedStatus fyi rowVersion),
     "wakes" =>
-      ~w(wakeId sessionKey targetRole origin prompt consumer dueAt state createdAt firedAt reresolve reresolveSeed reresolveRung conditionKind conditionScope conditionAfterId firedBy creatorSessionKey rumination workItemId assignmentId canceledAt targetGate class classElection deliveryRule digest summon deliveryStatus rowVersion),
+      ~w(wakeId sessionKey targetRole origin prompt consumer dueAt state createdAt firedAt reresolve reresolveSeed reresolveRung conditionKind conditionScope conditionAfterId firedBy creatorSessionKey rumination workItemId assignmentId canceledAt targetGate class classElection deliveryRule digest summon deliveryStatus rowVersion waitOn),
     "turns" =>
       ~w(seq sessionKey messageId wakeId origin prompt roleRef roleFallback assignmentId jobRef model thinkingLevel modelContext harness replyAttention status owner adapterGen requestRef error createdAt startedAt endedAt publishedAt triggerSource batchMemberCount rowVersion),
     "decision requests" =>
@@ -85,7 +98,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
   }
 
   @boolean_fields %{
-    "work items" => ~w(isBug createdContextKnown started),
+    "work items" => ~w(isBug createdContextKnown started running),
     "assignments" => ~w(holderFallback),
     "wakes" => ~w(rumination digest summon),
     "turns" => [],
@@ -134,18 +147,18 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     {:paired, admin_device} =
       Devices.pair(db, %{
         device_id: "core-admin-device",
-        claimed_name: "Flynn",
+        claimed_name: "Carla",
         platform: nil,
         model: nil
       })
 
-    admin_session = ensure_main_session(db, "flynn")
+    admin_session = ensure_main_session(db, "carla")
 
     work_item =
       WorkItems.__handle__(db, "work-item-create", %{
         verb: "work-item-create",
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         session_key: nil,
         params: %{title: "Core detail fixture"}
       })
@@ -153,8 +166,8 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     assignment =
       Assignments.__handle__(db, "assign", %{
         verb: "assign",
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         session_key: admin_session.session_key,
         target_role: nil,
         role_fallback: false,
@@ -171,7 +184,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     wake =
       Wakes.schedule(db, %{
         session_key: admin_session.session_key,
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "Core detail wake",
         due_at: System.system_time(:millisecond) + 60_000,
         creator_session_key: admin_session.session_key,
@@ -183,7 +196,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
       Ledger.enqueue(db, %{
         session_key: admin_session.session_key,
         message_id: "core-detail-message",
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "Core detail turn",
         assignment_id: assignment.id,
         job_ref: work_item.id
@@ -201,7 +214,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
         INSERT INTO decision_requests
           (id, kind, raiserId, ownerUserId, raisedAt, deadlineAt, statuteName,
            actionKey, question, context, status)
-        VALUES (?1, 'statute', 'user:flynn', 'flynn', ?2, ?3, 'core-detail',
+        VALUES (?1, 'statute', 'user:carla', 'carla', ?2, ?3, 'core-detail',
                 'read', 'Allow the read?', '{}', 'open')
         """,
         [decision_request_id, now, now + 60_000]
@@ -215,7 +228,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
           (id, kind, raiserId, ownerUserId, assignmentId, expecterSessionKey,
            lineageRung, effortGeneration, deadlineWakeId, raisedAt, deadlineAt,
            question, context, status)
-        VALUES (?1, 'effort', 'process:tightbeam', 'flynn', ?2, ?3,
+        VALUES (?1, 'effort', 'process:tightbeam', 'carla', ?2, ?3,
                 2, 1, ?4, ?5, ?6, 'Continue the effort?', '{}', 'open')
         """,
         [
@@ -236,7 +249,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
           (id, kind, raiserId, raiserSessionKey, ownerUserId,
            expecterSessionKey, expecterUserId, raisedAt, question, context,
            status, askedOfRole)
-        VALUES (?1, 'agent', ?2, ?3, 'flynn', ?3, 'flynn', ?4,
+        VALUES (?1, 'agent', ?2, ?3, 'carla', ?3, 'carla', ?4,
                 'Answer the agent?', '{}', 'open', 'coder:core-detail')
         """,
         [
@@ -260,7 +273,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
       })
 
     {:ok, true, %{marker: "cursor"}} =
-      ReadMarkers.set(db, "flynn", "core-scope", "cursor")
+      ReadMarkers.set(db, "carla", "core-scope", "cursor")
 
     catalog = %{
       {"testhost", "claude"} => [
@@ -301,6 +314,275 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     }
   end
 
+  @tag :wait_links
+  test "wait links use org asUser auth and bounded exact-record pages", ctx do
+    path = "/api/work-items/#{ctx.work_item.id}/wait-links?asUser=carla&limit=1"
+    response = get(ctx, path, "tbc_core_detail")
+    assert response.status == 200
+    page = JSON.decode!(response.resp_body)
+    assert [edge] = page["items"]
+    assert edge["from"] == %{"kind" => "work-item", "id" => ctx.work_item.id}
+    assert is_integer(page["asOf"])
+    assert is_integer(page["rowVersion"])
+    assert page["truncated"]
+    assert is_binary(page["nextCursor"])
+    second = get(ctx, path <> "&cursor=" <> page["nextCursor"], "tbc_core_detail")
+    assert second.status == 200
+    assert [next] = JSON.decode!(second.resp_body)["items"]
+    refute edge["id"] == next["id"]
+
+    for {kind, id} <- [
+          {"assignments", ctx.assignment.id},
+          {"sessions", ctx.admin_session.session_key},
+          {"decision-requests", ctx.decision_request_id}
+        ] do
+      response =
+        get(
+          ctx,
+          "/api/#{kind}/#{URI.encode_www_form(id)}/wait-links?asUser=carla",
+          "tbc_core_detail"
+        )
+
+      assert response.status == 200
+      assert is_list(JSON.decode!(response.resp_body)["items"])
+    end
+
+    assert get(ctx, "/api/work-items/missing/wait-links?asUser=carla", "tbc_core_detail").status ==
+             404
+
+    assert get(ctx, path <> "&includeEnded=wrong", "tbc_core_detail").status == 400
+    assert get(ctx, path <> "&cursor=wrong", "tbc_core_detail").status == 400
+  end
+
+  @tag :wait_links
+  test "wait targets preserve fact scope and distinguish fallback from due time", ctx do
+    wake =
+      Wakes.schedule(ctx.db, %{
+        session_key: ctx.admin_session.session_key,
+        origin: "user:carla",
+        prompt: "Resume",
+        due_at: System.system_time(:millisecond) + 60_000,
+        condition_kind: "custom-ready",
+        condition_scope: ctx.assignment.id,
+        wait_reason: "Waiting for the recorded event",
+        assignment_id: ctx.assignment.id
+      })
+
+    path = "/api/assignments/#{ctx.assignment.id}/wait-links?asUser=carla"
+    response = get(ctx, path, "tbc_core_detail")
+    assert response.status == 200
+    edge = Enum.find(JSON.decode!(response.resp_body)["items"], &(&1["wakeId"] == wake.wake_id))
+    assert edge["waitReason"] == "Waiting for the recorded event"
+    assert edge["to"]["kind"] == "event"
+    assert edge["to"]["scope"] == ctx.assignment.id
+    assert [%{"kind" => "event"}, %{"kind" => "time", "role" => "fallback"}] = edge["waitOn"]
+    detail = get(ctx, "/api/wakes/#{wake.wake_id}?asUser=carla", "tbc_core_detail")
+    assert detail.status == 200
+
+    assert JSON.decode!(detail.resp_body)["item"]["waitOn"] ==
+             Enum.map(edge["waitOn"], &Map.delete(&1, "visible"))
+  end
+
+  @tag :wait_links
+  test "wait links retain cycles and hidden targets and end the page explicitly", ctx do
+    outsider_device(ctx)
+    other = ensure_main_session(ctx.db, "outsider")
+
+    for {session, reason} <- [
+          {ctx.admin_session.session_key, "Waiting on this assignment"},
+          {other.session_key, "Waiting on a record whose visibility changed"}
+        ] do
+      Wakes.schedule(ctx.db, %{
+        session_key: session,
+        origin: "process:tightbeam",
+        prompt: "Resume",
+        due_at: Wakes.no_deadline(),
+        wait_mode: "dependency",
+        wait_reason: reason,
+        assignment_id: if(session == other.session_key, do: nil, else: ctx.assignment.id),
+        resolver_kind: "assignment",
+        resolver_id: ctx.assignment.id,
+        predicate: %{"bindings" => %{"assignmentId" => ctx.assignment.id}}
+      })
+    end
+
+    response =
+      get(ctx, "/api/assignments/#{ctx.assignment.id}/wait-links?asUser=carla", "tbc_core_detail")
+
+    assert response.status == 200
+    page = JSON.decode!(response.resp_body)
+    cycle = Enum.find(page["items"], &(&1["waitReason"] == "Waiting on this assignment"))
+    assert cycle["to"]["id"] == ctx.assignment.id
+    assert cycle["from"]["id"] == ctx.assignment.id
+    assert page["nextCursor"] == nil
+    refute page["truncated"]
+
+    response =
+      get(ctx, "/api/sessions/#{other.session_key}/wait-links?asUser=outsider", "tbc_core_detail")
+
+    assert response.status == 200
+    assert [hidden] = JSON.decode!(response.resp_body)["items"]
+    assert hidden["to"] == %{"kind" => "assignment", "id" => nil, "visible" => false}
+    assert hidden["waitReason"] == "Waiting on a record whose visibility changed"
+
+    assert {:ok, %{limit: 50}} =
+             Tightbeam.WaitLinks.request(%{"limit" => ["200"]}, "session", other.session_key)
+  end
+
+  @tag :wait_links
+  test "work item summary tracks running turns and wake targets match committed events", ctx do
+    path = "/api/work-items/#{ctx.work_item.id}"
+    initial = JSON.decode!(get(ctx, path).resp_body)["item"]
+    assert initial["waiting"]["time"]
+    refute initial["running"]
+    assert {:ok, turn} = Ledger.claim_next(ctx.db, ctx.admin_session.session_key, "wait-summary")
+    running = JSON.decode!(get(ctx, path).resp_body)["item"]
+    assert running["running"]
+    assert running["rowVersion"] > initial["rowVersion"]
+    assert :ok = Ledger.finish(ctx.db, turn.seq, "delivered", nil, owner_lease: turn.owner_lease)
+    finished = JSON.decode!(get(ctx, path).resp_body)["item"]
+    refute finished["running"]
+    assert finished["rowVersion"] > running["rowVersion"]
+
+    row = StateResources.query_wake(ctx.db, ctx.wake.wake_id)
+    notice = Publisher.committed_notice("wake.scheduled", row, %{"wakeId" => ctx.wake.wake_id})
+    detail = JSON.decode!(get(ctx, "/api/wakes/#{ctx.wake.wake_id}").resp_body)["item"]
+    assert notice["payload"]["waitOn"] == detail["waitOn"]
+    assert [%{"kind" => "time", "role" => "due"}] = detail["waitOn"]
+  end
+
+  @tag :wait_links
+  test "ended wakes require explicit history and standing blocks retain their target", ctx do
+    handlers = Gateway.handlers(%{db: ctx.db})
+    wake_id = ctx.wake.wake_id
+
+    assert {:accepted_in_txn, _, %{canceled: true}} =
+             handlers["wake"].(%{
+               verb: "wake",
+               origin: "user:carla",
+               principal: {:user, "carla"},
+               session_key: nil,
+               params: %{cancel_wake_id: wake_id}
+             })
+
+    path = "/api/assignments/#{ctx.assignment.id}/wait-links?asUser=carla"
+    active = get(ctx, path, "tbc_core_detail")
+    assert active.status == 200
+    refute Enum.any?(JSON.decode!(active.resp_body)["items"], &(&1["wakeId"] == wake_id))
+    history = get(ctx, path <> "&includeEnded=true", "tbc_core_detail")
+    assert history.status == 200
+
+    assert Enum.any?(
+             JSON.decode!(history.resp_body)["items"],
+             &(&1["wakeId"] == wake_id and &1["state"] == "canceled")
+           )
+
+    result =
+      Assignments.__handle__(ctx.db, "attest", %{
+        verb: "attest",
+        origin: "session:" <> ctx.admin_session.session_key,
+        principal: {:session, ctx.admin_session.session_key},
+        session_key: nil,
+        params: %{
+          assignment_id: ctx.assignment.id,
+          kind: "cannot-proceed",
+          note: "Waiting for the opener"
+        }
+      })
+
+    assert %{attest: %{kind: "cannot-proceed"}} = result
+    response = get(ctx, path, "tbc_core_detail")
+    assert response.status == 200
+
+    block =
+      Enum.find(JSON.decode!(response.resp_body)["items"], &(&1["kind"] == "cannot-proceed"))
+
+    assert block["to"] == %{"kind" => "user", "id" => "carla", "visible" => true}
+    assert block["state"] == "standing"
+    item = JSON.decode!(get(ctx, "/api/work-items/#{ctx.work_item.id}").resp_body)["item"]
+    assert "carla" in item["waiting"]["userIds"]
+  end
+
+  @tag :wait_links
+  test "exact work item reads seek the primary key and scoped notices carry its id", ctx do
+    {response, trace} =
+      traced_get(ctx, "/api/work-items/#{ctx.work_item.id}?asUser=carla", "tbc_core_detail")
+
+    assert response.status == 200
+
+    sql =
+      Enum.find_value(trace, fn
+        {:sql_query, sql, _} -> if String.contains?(sql, "FROM work_items AS wi"), do: sql
+        _ -> nil
+      end)
+
+    assert sql =~ "WHERE wi.id = ?1"
+    refute sql =~ "?1 IS NULL OR"
+
+    assert {:ok, plan} =
+             DB.query(ctx.db, "EXPLAIN QUERY PLAN " <> sql, [
+               ctx.work_item.id,
+               1,
+               "user",
+               "carla",
+               nil,
+               nil,
+               nil,
+               nil,
+               nil,
+               nil,
+               nil
+             ])
+
+    assert Enum.any?(plan, fn row -> String.contains?(List.last(row), "SEARCH wi") end)
+
+    wake =
+      Wakes.schedule(ctx.db, %{
+        session_key: ctx.admin_session.session_key,
+        origin: "user:carla",
+        prompt: "Resume",
+        due_at: System.system_time(:millisecond) + 60_000,
+        assignment_id: ctx.assignment.id,
+        wait_reason: "Waiting for processing"
+      })
+
+    notice = Publisher.state_notice(ctx.db, %{verb: "wake", params: %{}}, wake)
+    assert notice["refs"]["workItemId"] == ctx.work_item.id
+    assert Hub.matches?(notice, %{"workItemId" => ctx.work_item.id})
+
+    assert :ok =
+             Hub.register(Hub, self(), %{
+               mode: :subscribed,
+               db: ctx.db,
+               user_id: "carla",
+               is_admin: true
+             })
+
+    assert :ok =
+             Hub.subscribe(Hub, self(), "wait-records", %{
+               "workItemId" => ctx.work_item.id,
+               "classes" => ["wake.", "decision_request."]
+             })
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               Wakes.publish_change_in_txn(txn, "wake.scheduled", wake.wake_id)
+               decision = Escalation.raw_by_id_in_txn(txn, ctx.decision_request_ids.effort)
+
+               Publisher.committed_in_txn(txn, "decision_request.opened", decision, %{
+                 "decisionRequestId" => decision.id
+               })
+             end)
+
+    item_id = ctx.work_item.id
+
+    assert_receive {:firehose_notice,
+                    %{"class" => "wake.scheduled", "refs" => %{"workItemId" => ^item_id}}}
+
+    assert_receive {:firehose_notice,
+                    %{"class" => "decision_request.opened", "refs" => %{"workItemId" => ^item_id}}}
+  end
+
   test "real reopen returns the canonical REST assignment and summary notice", ctx do
     law =
       Path.join(
@@ -318,8 +600,8 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
 
     call = %{
       verb: "revoke-assignment",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: nil,
       params: %{assignment_id: ctx.assignment.id, reason: "first REST close"}
     }
@@ -332,7 +614,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     assert JSON.decode!(get(ctx, "/api/assignments/#{ctx.assignment.id}").resp_body)["item"] ==
              closed_notice["payload"]
 
-    :ok = Hub.register(Hub, self(), %{mode: :all, db: ctx.db, user_id: "flynn", is_admin: true})
+    :ok = Hub.register(Hub, self(), %{mode: :all, db: ctx.db, user_id: "carla", is_admin: true})
 
     handlers =
       Tightbeam.Gateway.handlers(%{db: ctx.db, wake_tick_ms: 60_000, base_dir: System.tmp_dir!()})
@@ -374,7 +656,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     assert message["messageType"] == "substrate"
 
     assert message["content"] ==
-             "[assignment reopened: #{ctx.assignment.id} by user:flynn — REST parity]"
+             "[assignment reopened: #{ctx.assignment.id} by user:carla — REST parity]"
 
     assert refs["assignmentId"] == ctx.assignment.id
     assert work_item["id"] == ctx.work_item.id
@@ -389,7 +671,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     assert JSON.decode!(response.resp_body)["item"] == payload
     assert payload["revocationReason"] == nil
     notice = %{"class" => "assignment.reopened", "payload" => payload, "refs" => refs}
-    assert StateVisibility.visible?(ctx.db, notice, "flynn", false)
+    assert StateVisibility.visible?(ctx.db, notice, "carla", false)
     refute StateVisibility.visible?(ctx.db, notice, "unrelated-user", false)
     assert StateVisibility.visible?(ctx.db, notice, "admin", true)
     assert get(ctx, "/api/assignments/#{ctx.assignment.id}", "invalid-token").status == 401
@@ -631,6 +913,148 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     assert outsider.user_id in page_params
     assert "product-owner" in page_params
     refute hidden_product_owner.session_key in page_params
+  end
+
+  test "REST and Firehose preserve unavailable historical session routes", ctx do
+    key = ctx.admin_session.session_key
+    detail_path = "/api/sessions/#{key}"
+
+    ctx = %{
+      ctx
+      | opts: Keyword.put(ctx.opts, :session_status, &Gateway.session_status(&1, ctx.db))
+    }
+
+    refute Tightbeam.Harness.enabled_module("cursor")
+
+    for {harness, provider} <- [
+          {"Archive.Adapter+7", "Archive.Provider/1"},
+          {"cursor", "Disabled.Provider/2"}
+        ] do
+      # Supply a retained row on the predecessor's restrictive schema. The
+      # independent storage change owns removal of these SQL checks.
+      assert :ok = DB.execute(ctx.db, "PRAGMA ignore_check_constraints=ON")
+
+      try do
+        query!(ctx.db, "UPDATE sessions SET harness=?, provider=? WHERE sessionKey=?", [
+          harness,
+          provider,
+          key
+        ])
+      after
+        assert :ok = DB.execute(ctx.db, "PRAGMA ignore_check_constraints=OFF")
+      end
+
+      detail = get(ctx, detail_path)
+      assert detail.status == 200, detail.resp_body
+      assert %{"item" => item} = JSON.decode!(detail.resp_body)
+      assert %{"harness" => ^harness, "provider" => ^provider} = item
+
+      capability = %{"supported" => false, "reason" => "resident harness is not enabled"}
+      assert item["capabilities"]["setHarness"] == capability
+
+      collection = get(ctx, "/api/sessions")
+      assert collection.status == 200, collection.resp_body
+      assert item in JSON.decode!(collection.resp_body)["items"]
+
+      wire =
+        Publisher.committed_notice(
+          "session.updated",
+          StateResources.query_session(ctx.db, key),
+          %{}
+        )
+        |> Publisher.encode_wire_notice(ctx.catalog)
+
+      assert JSON.decode!(wire)["payload"] == item
+      assert wire =~ StateResources.encode_item("sessions", item)
+
+      status = get(ctx, "/api/session-status?sessionKey=" <> URI.encode_www_form(key))
+      assert status.status == 200, status.resp_body
+      payload = JSON.decode!(status.resp_body)
+      assert %{"harness" => ^harness, "provider" => ^provider} = payload["display"]
+      assert %{"credentialKind" => nil} = payload["display"]
+      assert payload["runtimeStatus"] == "unknown"
+      assert payload["modelCatalog"] == %{"available" => false, "models" => []}
+      assert payload["capabilities"]["setHarness"] == capability
+      refute payload["capabilities"]["canChangeModel"]
+    end
+  end
+
+  test "REST and Firehose preserve historical assistant harnesses and infer only known providers",
+       ctx do
+    key = ctx.admin_session.session_key
+    path = "/api/sessions/#{key}/messages"
+
+    fixtures =
+      for {harness, model, expected_provider} <- [
+            {"claude", nil, "anthropic"},
+            {"cursor", nil, "cursor"},
+            {"pi", "opencode-go/gpt-fixture", "opencode_go"},
+            {"pi", "spark/model", nil},
+            {"pi", "unqualified-model", nil},
+            {"pi", nil, nil},
+            {"Archive.Adapter+7", nil, nil},
+            {nil, nil, nil}
+          ] do
+        {:appended, input} =
+          Projection.append(ctx.db, %{session_key: key, role: "user", content: "Fixture input"})
+
+        query!(
+          ctx.db,
+          """
+          INSERT INTO turns(sessionKey,messageId,origin,prompt,harness,model,status,createdAt)
+          VALUES (?, ?, 'process:fixture', 'Fixture input', ?, ?, 'delivered', 1000)
+          """,
+          [key, input.id, harness, model]
+        )
+
+        {:appended, reply} =
+          Projection.append(ctx.db, %{
+            session_key: key,
+            role: "assistant",
+            content: "Fixture reply",
+            reply_to_message_id: input.id
+          })
+
+        {reply.id, harness, model, expected_provider}
+      end
+
+    collection = get(ctx, path <> "?limit=50&tail=true")
+    assert collection.status == 200, collection.resp_body
+    items = JSON.decode!(collection.resp_body)["items"]
+
+    for {id, harness, model, provider} <- fixtures do
+      detail = get(ctx, path <> "/" <> id)
+      assert detail.status == 200, detail.resp_body
+      assert %{"item" => item} = JSON.decode!(detail.resp_body)
+      assert %{"harness" => ^harness, "model" => ^model, "provider" => ^provider} = item
+      assert item in items
+
+      row = StateResources.query_message(ctx.db, id)
+      notice = Publisher.committed_notice("message.created", row, %{})
+      wire = Publisher.encode_wire_notice(notice, ctx.catalog)
+      assert JSON.decode!(wire)["payload"] == item
+      assert wire =~ StateResources.encode_item("transcript messages", item)
+    end
+
+    for {harness, provider} <- [
+          {"pi", "local_openai"},
+          {"Archive.Adapter+7", "Archive.Provider/1"}
+        ] do
+      {id, _, _, nil} =
+        Enum.find(fixtures, fn {_, stored, _, inferred} ->
+          stored == harness and is_nil(inferred)
+        end)
+
+      row = Map.put(StateResources.query_message(ctx.db, id), :provider, provider)
+      item = StateResources.message(row)
+      assert item["provider"] == provider
+
+      wire =
+        Publisher.committed_notice("message.created", row, %{})
+        |> Publisher.encode_wire_notice(ctx.catalog)
+
+      assert wire =~ StateResources.encode_item("transcript messages", item)
+    end
   end
 
   test "REST and Firehose fill sender for direct and historical human messages", ctx do
@@ -960,8 +1384,8 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
         session_key: "denial-pages-#{System.unique_integer([:positive])}",
         display_name: "Denial pages",
         kind: "custom",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         harness: "claude",
         provider: "anthropic",
@@ -1074,8 +1498,8 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
         session_key: "denial-scale-#{System.unique_integer([:positive])}",
         display_name: "Denial scale",
         kind: "custom",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         harness: "claude",
         provider: "anthropic",
@@ -1158,8 +1582,8 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
         session_key: "denial-target-#{System.unique_integer([:positive])}",
         display_name: "Denial target",
         kind: "custom",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         harness: "claude",
         provider: "anthropic",
@@ -1880,20 +2304,20 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
       },
       {
         "SELECT sessionKey FROM sessions WHERE ownerUserId = ? ORDER BY createdAt, sessionKey LIMIT ?",
-        ["flynn", 6],
+        ["carla", 6],
         "sessions_rest_owner_created_order"
       },
       {
         "SELECT sessionKey FROM sessions WHERE ownerUserId = ? " <>
           "AND (createdAt > ? OR (createdAt = ? AND sessionKey > ?)) " <>
           "ORDER BY createdAt, sessionKey LIMIT ?",
-        ["flynn", 1, 1, "session_0", 6],
+        ["carla", 1, 1, "session_0", 6],
         "sessions_rest_owner_created_order"
       },
       {
         "SELECT sessionKey FROM sessions WHERE ownerUserId = ? AND state = 'active' " <>
           "ORDER BY orderIndex, createdAt, sessionKey LIMIT ?",
-        ["flynn", 6],
+        ["carla", 6],
         "sessions_rest_stream_owner_order"
       },
       {
@@ -1901,12 +2325,12 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
           "(orderIndex > ? OR (orderIndex = ? AND createdAt > ?) OR " <>
           "(orderIndex = ? AND createdAt = ? AND sessionKey > ?)) " <>
           "ORDER BY orderIndex, createdAt, sessionKey LIMIT ?",
-        ["flynn", 0, 0, 1, 0, 1, "session_0", 6],
+        ["carla", 0, 0, 1, 0, 1, "session_0", 6],
         "sessions_rest_stream_owner_order"
       },
       {
         "SELECT wakeId FROM wakes WHERE sessionKey = ? ORDER BY createdAt, wakeId LIMIT ?",
-        ["agent:main:clawline:flynn:main", 6],
+        ["agent:main:clawline:carla:main", 6],
         "wakes_rest_session_created_order"
       },
       {
@@ -1934,22 +2358,22 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
       },
       {
         "SELECT seq FROM messages WHERE sessionKey = ? ORDER BY seq LIMIT ?",
-        ["agent:main:clawline:flynn:main", 6],
+        ["agent:main:clawline:carla:main", 6],
         "messages_session"
       },
       {
         "SELECT seq FROM messages WHERE sessionKey = ? AND seq > ? ORDER BY seq LIMIT ?",
-        ["agent:main:clawline:flynn:main", 10, 6],
+        ["agent:main:clawline:carla:main", 10, 6],
         "messages_session"
       },
       {
         "SELECT seq FROM turns WHERE sessionKey = ? ORDER BY seq LIMIT ?",
-        ["agent:main:clawline:flynn:main", 6],
+        ["agent:main:clawline:carla:main", 6],
         "turns_session"
       },
       {
         "SELECT seq FROM turns WHERE sessionKey = ? AND seq > ? ORDER BY seq LIMIT ?",
-        ["agent:main:clawline:flynn:main", 10, 6],
+        ["agent:main:clawline:carla:main", 10, 6],
         "turns_session"
       },
       {
@@ -1971,14 +2395,14 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
       },
       {
         "SELECT id FROM work_items WHERE ownerUserId = ? ORDER BY createdAt, id LIMIT ?",
-        ["flynn", 6],
+        ["carla", 6],
         "work_items_rest_owner_order"
       },
       {
         "SELECT id FROM work_items WHERE ownerUserId = ? " <>
           "AND (createdAt > ? OR (createdAt = ? AND id > ?)) " <>
           "ORDER BY createdAt, id LIMIT ?",
-        ["flynn", 1, 1, "wi_synthetic", 6],
+        ["carla", 1, 1, "wi_synthetic", 6],
         "work_items_rest_owner_order"
       },
       {
@@ -2140,7 +2564,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     handlers = Gateway.handlers(%{db: ctx.db, base_dir: ctx.opts[:base_dir]})
     opts = Keyword.put(ctx.opts, :handlers, handlers)
 
-    request = JSON.encode!(%{"verb" => "inspect", "asUser" => "flynn", "params" => %{}})
+    request = JSON.encode!(%{"verb" => "inspect", "asUser" => "carla", "params" => %{}})
 
     cli =
       conn(:post, "/agent/dispatch", request)
@@ -2283,8 +2707,8 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
       Org.create(ctx.db, %{
         session_key: "recorded-model-session",
         display_name: "Recorded model",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "claude",
@@ -2313,8 +2737,8 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
       Org.create(ctx.db, %{
         session_key: "running-model-session",
         display_name: "Running model",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "claude",
@@ -2325,7 +2749,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     path = "/api/sessions/#{session.session_key}"
     assert JSON.decode!(get(ctx, path).resp_body)["item"]["runningModel"] == nil
 
-    :ok = Hub.register(Hub, self(), %{mode: :all, db: ctx.db, user_id: "flynn", is_admin: true})
+    :ok = Hub.register(Hub, self(), %{mode: :all, db: ctx.db, user_id: "carla", is_admin: true})
 
     assert :changed =
              Org.set_running_model(ctx.db, session.session_key, %{id: "opus", label: "Opus"})
@@ -2353,27 +2777,68 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
   end
 
   test "artifact archive and release notices equal the current ordered REST detail", ctx do
-    workspace =
-      Path.join(System.tmp_dir!(), "artifact-rest-#{System.unique_integer([:positive])}")
+    start_supervised!({Task.Supervisor, name: Tightbeam.TurnTaskSupervisor})
+    owner = ctx.admin_session.owner_user_id
 
-    archive = workspace <> "-archive"
-    File.mkdir_p!(Path.join(workspace, "reports"))
-    File.write!(Path.join(workspace, "reports/core-detail.md"), "retained artifact")
+    session =
+      Org.create(ctx.db, %{
+        session_key: "retired-artifact-writer",
+        display_name: "Retired artifact writer",
+        owner_user_id: owner,
+        origin: "user:#{owner}",
+        archetype: "default",
+        host: Tightbeam.Placement.local_host_name(),
+        harness: "claude",
+        provider: "anthropic",
+        model: Model.new("fable")
+      })
 
-    on_exit(fn ->
-      File.rm_rf(workspace)
-      File.rm_rf(archive)
-    end)
+    config = %{
+      db: ctx.db,
+      base_dir: ctx.opts[:base_dir],
+      workspace_archive_reserve_bytes: 0,
+      workspace_archive_reserve_percent: 0,
+      workspace_cleanup_runner: &Tightbeam.WorkspaceCleanup.system_runner/3
+    }
 
-    :ok = Hub.register(Hub, self(), %{mode: :all, db: ctx.db, user_id: "flynn", is_admin: true})
-    :ok = Artifacts.archive_session(ctx.db, ctx.admin_session.session_key, workspace, archive)
+    workspace = Tightbeam.Placement.workdir_path(config, session)
+    relative = "reports/core-detail.md"
+    original = Path.join(workspace, relative)
+    File.mkdir_p!(Path.dirname(original))
+    File.write!(original, "retained artifact")
+
+    artifact =
+      Artifacts.record(ctx.db, %{
+        principal: {:session, session.session_key},
+        session_key: session.session_key,
+        artifact_base_dir: config.base_dir,
+        params: %{
+          kind: "report",
+          title: "Core detail report",
+          origin_path: relative,
+          work_item_id: ctx.work_item.id
+        }
+      })
+
+    :ok = Hub.register(Hub, self(), %{mode: :all, db: ctx.db, user_id: owner, is_admin: true})
+
+    assert {:ok, _} =
+             DB.query(ctx.db, "UPDATE sessions SET state='retired' WHERE sessionKey=?1", [
+               session.session_key
+             ])
+
+    assert %{status: "completed"} =
+             Tightbeam.WorkspaceCleanup.process_session(config, ctx.db, session.session_key)
+
+    refute File.exists?(workspace)
+    assert File.read!(Artifacts.get(ctx.db, artifact.artifact_id).home) == "retained artifact"
     assert_receive {:firehose_notice, %{"class" => "artifact.archived", "payload" => archived}}
 
     for {class, expected} <- [{"artifact.archived", archived}, {"artifact.released", nil}] do
       payload =
         if class == "artifact.released" do
           :ok = Hub.delivered(Hub, self())
-          assert Artifacts.release(ctx.db, ctx.artifact.artifact_id).state == "released"
+          assert Artifacts.release(ctx.db, artifact.artifact_id).state == "released"
 
           assert_receive {:firehose_notice,
                           %{"class" => "artifact.released", "payload" => released}}
@@ -2383,7 +2848,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
           expected
         end
 
-      response = get(ctx, "/api/artifacts/#{ctx.artifact.artifact_id}")
+      response = get(ctx, "/api/artifacts/#{artifact.artifact_id}")
       assert response.status == 200
       bytes = StateResources.encode_item("artifacts", payload, ctx.catalog)
       assert response.resp_body == ~s({"schemaVersion":1,"resource":"artifacts","item":#{bytes}})
@@ -2451,62 +2916,66 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     :ok = WS.close(ws)
   end
 
-  test "AC11 captures real committed raw frames and compares payload bytes to HTTP item bytes",
-       ctx do
-    {:ok, queued_turn} =
-      Ledger.claim_next(ctx.db, ctx.admin_session.session_key, "raw-a6-fixture-drain")
+  for enabled <- [false, true] do
+    test "AC11 captures real committed raw frames and compares payload bytes to HTTP item bytes (wait links #{enabled})",
+         ctx do
+      Application.put_env(:tightbeam, :wait_links_enabled, unquote(enabled))
 
-    :ok =
-      Ledger.finish(ctx.db, queued_turn.seq, "delivered", nil,
-        owner_lease: queued_turn.owner_lease
-      )
+      {:ok, queued_turn} =
+        Ledger.claim_next(ctx.db, ctx.admin_session.session_key, "raw-a6-fixture-drain")
 
-    {port, ws} = start_change_server(ctx)
-    {frames, ws} = committed_core_frames(ctx, port, ws)
+      :ok =
+        Ledger.finish(ctx.db, queued_turn.seq, "delivered", nil,
+          owner_lease: queued_turn.owner_lease
+        )
 
-    for %{
-          class: class,
-          resource: resource,
-          path: path,
-          raw: raw,
-          http_status: http_status,
-          http_headers: headers,
-          http_body: body,
-          source_refs: source_refs
-        } <-
-          frames do
-      notice = JSON.decode!(raw)
-      {:ok, registry} = Registry.fetch(class)
+      {port, ws} = start_change_server(ctx)
+      {frames, ws} = committed_core_frames(ctx, port, ws)
 
-      assert http_status == 200, path
-      assert notice["class"] == class
-      assert notice["op"] == "upsert"
-      assert notice["resource"] == registry.resource
+      for %{
+            class: class,
+            resource: resource,
+            path: path,
+            raw: raw,
+            http_status: http_status,
+            http_headers: headers,
+            http_body: body,
+            source_refs: source_refs
+          } <-
+            frames do
+        notice = JSON.decode!(raw)
+        {:ok, registry} = Registry.fetch(class)
 
-      assert Map.take(notice["refs"], registry.primary_refs) ==
-               Map.take(source_refs, registry.primary_refs)
+        assert http_status == 200, path
+        assert notice["class"] == class
+        assert notice["op"] == "upsert"
+        assert notice["resource"] == registry.resource
 
-      assert_source_ref_values(resource, notice["payload"], source_refs)
-      assert is_integer(notice["payload"]["rowVersion"])
-      assert application_header(headers, "content-type") == "application/json; charset=utf-8"
-      assert application_header(headers, "cache-control") == "no-store"
-      payload_bytes = raw_json_value(raw, "payload")
-      item_bytes = raw_json_value(body, "item")
+        assert Map.take(notice["refs"], registry.primary_refs) ==
+                 Map.take(source_refs, registry.primary_refs)
 
-      assert payload_bytes == item_bytes,
-             "#{class}\npayload=#{payload_bytes}\nitem=#{item_bytes}"
+        assert_source_ref_values(resource, notice["payload"], source_refs)
+        assert is_integer(notice["payload"]["rowVersion"])
+        assert application_header(headers, "content-type") == "application/json; charset=utf-8"
+        assert application_header(headers, "cache-control") == "no-store"
+        payload_bytes = raw_json_value(raw, "payload")
+        item_bytes = raw_json_value(body, "item")
 
-      assert item_bytes == StateResources.encode_item(resource, notice["payload"], ctx.catalog)
+        assert payload_bytes == item_bytes,
+               "#{class}\npayload=#{payload_bytes}\nitem=#{item_bytes}"
+
+        assert item_bytes == StateResources.encode_item(resource, notice["payload"], ctx.catalog)
+      end
+
+      turn = Enum.find(frames, &(&1.resource == "turns")) |> then(&JSON.decode!(&1.raw))
+      device = Enum.find(frames, &(&1.resource == "devices")) |> then(&JSON.decode!(&1.raw))
+
+      assert turn["payload"]["seq"] == turn["refs"]["turnSeq"]
+      refute Map.has_key?(turn["payload"], "turnSeq")
+      assert device["payload"]["deviceId"] == device["refs"]["deviceId"]
+      refute Map.has_key?(device["payload"], "id")
+      :ok = WS.close(ws)
     end
-
-    turn = Enum.find(frames, &(&1.resource == "turns")) |> then(&JSON.decode!(&1.raw))
-    device = Enum.find(frames, &(&1.resource == "devices")) |> then(&JSON.decode!(&1.raw))
-
-    assert turn["payload"]["seq"] == turn["refs"]["turnSeq"]
-    refute Map.has_key?(turn["payload"], "turnSeq")
-    assert device["payload"]["deviceId"] == device["refs"]["deviceId"]
-    refute Map.has_key?(device["payload"], "id")
-    :ok = WS.close(ws)
   end
 
   test "AC4 rejects every alternate string and numeric key spelling with the closed 404", ctx do
@@ -2545,11 +3014,11 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
         {path, "invalid-token", 401, "auth_failed", nil, [:bearer_auth]},
         {path <> "?asUser=", "tbc_core_detail", 400, "invalid_message", nil,
          [:bearer_auth, :query_decode, :principal_resolution]},
-        {path <> "?asUser=flynn&asUser=flynn", "tbc_core_detail", 400, "invalid_as_user", nil,
+        {path <> "?asUser=carla&asUser=carla", "tbc_core_detail", 400, "invalid_as_user", nil,
          [:bearer_auth, :query_decode, :principal_resolution]},
-        {path <> "?asUser=flynn", nil, 400, "invalid_as_user", nil,
+        {path <> "?asUser=carla", nil, 400, "invalid_as_user", nil,
          [:bearer_auth, :query_decode, :principal_resolution]},
-        {path <> "?asUser=flynn%zz", nil, 400, "malformed_query", nil,
+        {path <> "?asUser=carla%zz", nil, 400, "malformed_query", nil,
          [:bearer_auth, :query_decode]},
         {path <> "?unsupported=1", nil, 400, "invalid_filter", nil,
          [:bearer_auth, :query_decode, :principal_resolution, :request_validation]}
@@ -2612,7 +3081,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
 
   test "AC7 covers every nine-resource AU4 grant and all decision-request kinds", ctx do
     admin = %{kind: "user", id: "admin", is_admin: true}
-    owner = %{kind: "user", id: "flynn", is_admin: false}
+    owner = %{kind: "user", id: "carla", is_admin: false}
     session = %{kind: "session", id: ctx.admin_session.session_key, is_admin: false}
     denied_user = %{kind: "user", id: "outsider", is_admin: false}
     outsider = outsider_device(ctx)
@@ -2697,21 +3166,21 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     alice = Devices.approve(ctx.db, "alice-device", "alice")
     {:ok, true, _row} = ReadMarkers.set(ctx.db, "alice", "core-scope", "alice-cursor")
 
-    flynn_response = get(ctx, "/api/read-markers/core-scope")
+    carla_response = get(ctx, "/api/read-markers/core-scope")
     alice_response = get(ctx, "/api/read-markers/core-scope", alice.token)
 
-    assert JSON.decode!(flynn_response.resp_body)["item"] == %{
+    assert JSON.decode!(carla_response.resp_body)["item"] == %{
              "marker" => "cursor",
-             "rowVersion" => JSON.decode!(flynn_response.resp_body)["item"]["rowVersion"],
+             "rowVersion" => JSON.decode!(carla_response.resp_body)["item"]["rowVersion"],
              "scopeKey" => "core-scope",
-             "updatedAt" => JSON.decode!(flynn_response.resp_body)["item"]["updatedAt"],
-             "userId" => "flynn"
+             "updatedAt" => JSON.decode!(carla_response.resp_body)["item"]["updatedAt"],
+             "userId" => "carla"
            }
 
     assert JSON.decode!(alice_response.resp_body)["item"]["userId"] == "alice"
     assert JSON.decode!(alice_response.resp_body)["item"]["marker"] == "alice-cursor"
-    refute flynn_response.resp_body == alice_response.resp_body
-    assert_application_headers(flynn_response)
+    refute carla_response.resp_body == alice_response.resp_body
+    assert_application_headers(carla_response)
     assert_application_headers(alice_response)
   end
 
@@ -2726,7 +3195,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
       """
       INSERT INTO messages
         (id, sessionKey, role, content, timestamp, sender, llmVisibleMessageId, attachments)
-      VALUES (?1, ?2, 'user', 'observer question', 1, 'user:flynn', ?1, '[]')
+      VALUES (?1, ?2, 'user', 'observer question', 1, 'user:carla', ?1, '[]')
       """,
       [user_message_id, session_key]
     )
@@ -2869,21 +3338,21 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
                JSON.decode!(org_message.resp_body)["item"]
     end
 
-    selected_sessions = get_without_authorization(ctx, "/api/sessions?asUser=flynn")
-    selected_sessions_org = get(ctx, "/api/sessions?asUser=flynn", ctx.opts[:cli_token])
+    selected_sessions = get_without_authorization(ctx, "/api/sessions?asUser=carla")
+    selected_sessions_org = get(ctx, "/api/sessions?asUser=carla", ctx.opts[:cli_token])
     assert selected_sessions.status == 200
     assert selected_sessions.resp_body == selected_sessions_org.resp_body
 
-    selected_session = get_without_authorization(ctx, "/api/sessions/#{session_key}?asUser=flynn")
+    selected_session = get_without_authorization(ctx, "/api/sessions/#{session_key}?asUser=carla")
 
     selected_session_org =
-      get(ctx, "/api/sessions/#{session_key}?asUser=flynn", ctx.opts[:cli_token])
+      get(ctx, "/api/sessions/#{session_key}?asUser=carla", ctx.opts[:cli_token])
 
     assert selected_session.status == 200
     assert selected_session.resp_body == selected_session_org.resp_body
 
     selected_session_bearer =
-      get(ctx, "/api/sessions/#{session_key}?asUser=flynn", ctx.admin_session.cli_token)
+      get(ctx, "/api/sessions/#{session_key}?asUser=carla", ctx.admin_session.cli_token)
 
     assert selected_session_bearer.status == 200
     assert selected_session_bearer.resp_body == selected_session_org.resp_body
@@ -2891,28 +3360,28 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     assert get_without_authorization(ctx, "/api/sessions/#{session_key}?asUser=").resp_body ==
              anonymous_session.resp_body
 
-    assert get_without_authorization(ctx, "/api/sessions/#{session_key}?asUser=flynn%zz").resp_body ==
+    assert get_without_authorization(ctx, "/api/sessions/#{session_key}?asUser=carla%zz").resp_body ==
              anonymous_session.resp_body
 
     repeated_session_last =
-      get_without_authorization(ctx, "/api/sessions/#{session_key}?asUser=alice&asUser=flynn")
+      get_without_authorization(ctx, "/api/sessions/#{session_key}?asUser=alice&asUser=carla")
 
     assert repeated_session_last.status == 200
     assert repeated_session_last.resp_body == selected_session_org.resp_body
 
-    selected_messages = get_without_authorization(ctx, message_path <> "?asUser=flynn")
-    selected_messages_org = get(ctx, message_path <> "?asUser=flynn", ctx.opts[:cli_token])
+    selected_messages = get_without_authorization(ctx, message_path <> "?asUser=carla")
+    selected_messages_org = get(ctx, message_path <> "?asUser=carla", ctx.opts[:cli_token])
     assert selected_messages.status == 200
     assert selected_messages.resp_body == selected_messages_org.resp_body
 
     selected_messages_bearer =
-      get(ctx, message_path <> "?asUser=flynn", ctx.admin_session.cli_token)
+      get(ctx, message_path <> "?asUser=carla", ctx.admin_session.cli_token)
 
     assert selected_messages_bearer.status == 200
     assert selected_messages_bearer.resp_body == selected_messages_org.resp_body
 
     for message_id <- [user_message_id, reply_message_id] do
-      path = message_path <> "/#{message_id}?asUser=flynn"
+      path = message_path <> "/#{message_id}?asUser=carla"
       selected = get_without_authorization(ctx, path)
       selected_org = get(ctx, path, ctx.opts[:cli_token])
       assert selected.status == 200
@@ -2922,7 +3391,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     assert get_without_authorization(ctx, "/api/sessions?asUser=").resp_body ==
              anonymous_sessions.resp_body
 
-    assert get_without_authorization(ctx, "/api/sessions?asUser=flynn%zz").resp_body ==
+    assert get_without_authorization(ctx, "/api/sessions?asUser=carla%zz").resp_body ==
              anonymous_sessions.resp_body
 
     assert get_without_authorization(ctx, "/api/sessions?asUser=alice&asUser=").resp_body ==
@@ -2931,7 +3400,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     assert get_without_authorization(ctx, message_path <> "?asUser=").resp_body ==
              anonymous_messages.resp_body
 
-    assert get_without_authorization(ctx, message_path <> "?asUser=flynn%zz").resp_body ==
+    assert get_without_authorization(ctx, message_path <> "?asUser=carla%zz").resp_body ==
              anonymous_messages.resp_body
 
     for message_id <- [user_message_id, reply_message_id] do
@@ -2940,49 +3409,49 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
       assert get_without_authorization(ctx, path <> "?asUser=").resp_body ==
                get_without_authorization(ctx, path).resp_body
 
-      assert get_without_authorization(ctx, path <> "?asUser=flynn%zz").resp_body ==
+      assert get_without_authorization(ctx, path <> "?asUser=carla%zz").resp_body ==
                get_without_authorization(ctx, path).resp_body
     end
 
     Devices.add_user(ctx.db, "alice", false)
     ensure_main_session(ctx.db, "alice")
 
-    flynn_session_page =
-      get_without_authorization(ctx, "/api/sessions?asUser=flynn&limit=1")
+    carla_session_page =
+      get_without_authorization(ctx, "/api/sessions?asUser=carla&limit=1")
 
     alice_session_page =
       get_without_authorization(ctx, "/api/sessions?asUser=alice&limit=1")
 
-    flynn_with_alice_session_cursor =
+    carla_with_alice_session_cursor =
       get_without_authorization(
         ctx,
-        "/api/sessions?asUser=flynn&limit=1&after=#{URI.encode_www_form(JSON.decode!(alice_session_page.resp_body)["page"]["newestCursor"])}"
+        "/api/sessions?asUser=carla&limit=1&after=#{URI.encode_www_form(JSON.decode!(alice_session_page.resp_body)["page"]["newestCursor"])}"
       )
 
-    alice_with_flynn_session_cursor =
+    alice_with_carla_session_cursor =
       get_without_authorization(
         ctx,
-        "/api/sessions?asUser=alice&limit=1&after=#{URI.encode_www_form(JSON.decode!(flynn_session_page.resp_body)["page"]["newestCursor"])}"
+        "/api/sessions?asUser=alice&limit=1&after=#{URI.encode_www_form(JSON.decode!(carla_session_page.resp_body)["page"]["newestCursor"])}"
       )
 
-    assert flynn_with_alice_session_cursor.status == 200
-    assert alice_with_flynn_session_cursor.status == 200
+    assert carla_with_alice_session_cursor.status == 200
+    assert alice_with_carla_session_cursor.status == 200
 
-    assert JSON.decode!(flynn_with_alice_session_cursor.resp_body)["items"] ==
-             JSON.decode!(flynn_session_page.resp_body)["items"]
+    assert JSON.decode!(carla_with_alice_session_cursor.resp_body)["items"] ==
+             JSON.decode!(carla_session_page.resp_body)["items"]
 
-    assert JSON.decode!(alice_with_flynn_session_cursor.resp_body)["items"] ==
+    assert JSON.decode!(alice_with_carla_session_cursor.resp_body)["items"] ==
              JSON.decode!(alice_session_page.resp_body)["items"]
 
     repeated_last =
-      get_without_authorization(ctx, "/api/sessions?asUser=flynn&asUser=alice")
+      get_without_authorization(ctx, "/api/sessions?asUser=carla&asUser=alice")
 
     repeated_last_org = get(ctx, "/api/sessions?asUser=alice", ctx.opts[:cli_token])
     assert repeated_last.status == 200
     assert repeated_last.resp_body == repeated_last_org.resp_body
 
     repeated_messages_last =
-      get_without_authorization(ctx, message_path <> "?asUser=alice&asUser=flynn")
+      get_without_authorization(ctx, message_path <> "?asUser=alice&asUser=carla")
 
     assert repeated_messages_last.status == 200
     assert repeated_messages_last.resp_body == selected_messages_org.resp_body
@@ -3019,7 +3488,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
           {"/api/sessions/#{session_key}", ctx.admin_device.token},
           {message_path, ctx.admin_device.token}
         ],
-        selector <- ["asUser=", "asUser=flynn%zz"] do
+        selector <- ["asUser=", "asUser=carla%zz"] do
       expected = get(ctx, path, token)
       response = get(ctx, path <> "?" <> selector, token)
       assert response.status == 200
@@ -3027,7 +3496,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     end
 
     current_selected_sessions_org =
-      get(ctx, "/api/sessions?asUser=flynn", ctx.opts[:cli_token])
+      get(ctx, "/api/sessions?asUser=carla", ctx.opts[:cli_token])
 
     for authorization <- ["", "Bearer ", "Basic malformed", "Bearer invalid-token"] do
       headers = [{"authorization", authorization}]
@@ -3048,16 +3517,16 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
                JSON.decode!(anonymous_messages.resp_body)["items"]
 
       selected_session_fallback =
-        get_without_authorization(ctx, "/api/sessions?asUser=flynn%zz", headers)
+        get_without_authorization(ctx, "/api/sessions?asUser=carla%zz", headers)
 
       selected_message_fallback =
-        get_without_authorization(ctx, message_path <> "?asUser=flynn%zz", headers)
+        get_without_authorization(ctx, message_path <> "?asUser=carla%zz", headers)
 
       selected_session_with_bad_bearer =
-        get_without_authorization(ctx, "/api/sessions?asUser=flynn", headers)
+        get_without_authorization(ctx, "/api/sessions?asUser=carla", headers)
 
       selected_message_with_bad_bearer =
-        get_without_authorization(ctx, message_path <> "?asUser=flynn", headers)
+        get_without_authorization(ctx, message_path <> "?asUser=carla", headers)
 
       assert selected_session_fallback.status == 200
 
@@ -3120,7 +3589,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
 
     assert {:ok, true, _marker} = ReadMarkers.set(ctx.db, "bob", "chat:one", "bob-cursor-one")
     assert {:ok, true, _marker} = ReadMarkers.set(ctx.db, "bob", "chat:other", "bob-cursor")
-    assert {:ok, true, _marker} = ReadMarkers.set(ctx.db, "flynn", "chat:admin", "admin-cursor")
+    assert {:ok, true, _marker} = ReadMarkers.set(ctx.db, "carla", "chat:admin", "admin-cursor")
 
     all_markers = get_without_authorization(ctx, "/api/read-markers")
     admin_markers = get(ctx, "/api/read-markers", ctx.opts[:cli_token])
@@ -3129,27 +3598,27 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     all_marker_users = JSON.decode!(all_markers.resp_body)["items"] |> Enum.map(& &1["userId"])
     assert "alice" in all_marker_users
     assert "bob" in all_marker_users
-    assert "flynn" in all_marker_users
+    assert "carla" in all_marker_users
 
     admin_marker_users =
       JSON.decode!(admin_markers.resp_body)["items"] |> Enum.map(& &1["userId"])
 
-    assert admin_marker_users == ["flynn", "flynn"]
+    assert admin_marker_users == ["carla", "carla"]
 
     admin_marker_scopes =
       JSON.decode!(admin_markers.resp_body)["items"] |> Enum.map(& &1["scopeKey"])
 
     assert admin_marker_scopes == ["chat:admin", "core-scope"]
 
-    selected_admin_markers = get_without_authorization(ctx, "/api/read-markers?asUser=flynn")
+    selected_admin_markers = get_without_authorization(ctx, "/api/read-markers?asUser=carla")
     assert selected_admin_markers.status == 200
 
     selected_admin_items = JSON.decode!(selected_admin_markers.resp_body)["items"]
-    assert Enum.map(selected_admin_items, & &1["userId"]) == ["flynn", "flynn"]
+    assert Enum.map(selected_admin_items, & &1["userId"]) == ["carla", "carla"]
     assert Enum.map(selected_admin_items, & &1["scopeKey"]) == ["chat:admin", "core-scope"]
 
     selected_admin_org =
-      get(ctx, "/api/read-markers?asUser=flynn", ctx.opts[:cli_token])
+      get(ctx, "/api/read-markers?asUser=carla", ctx.opts[:cli_token])
 
     assert selected_admin_org.status == 200
     assert selected_admin_org.resp_body == selected_admin_markers.resp_body
@@ -3263,7 +3732,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
 
     for response <- [session_markers, get(ctx, "/api/read-markers", ctx.admin_device.token)] do
       items = JSON.decode!(response.resp_body)["items"]
-      assert Enum.map(items, & &1["userId"]) == ["flynn", "flynn"]
+      assert Enum.map(items, & &1["userId"]) == ["carla", "carla"]
       assert Enum.map(items, & &1["scopeKey"]) == ["chat:admin", "core-scope"]
     end
 
@@ -3362,8 +3831,13 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
       end
 
       faulted = %{ctx | opts: Keyword.put(ctx.opts, :core_detail_probe, probe)}
-      response = get(faulted, path)
+      {response, log} = ExUnit.CaptureLog.with_log(fn -> get(faulted, path) end)
       assert_error(response, 500, resource, "projection_invalid")
+
+      # The server log keeps the exception class and phase, not its message.
+      assert log =~ "state projection failed phase="
+      assert log =~ ~s(resource=#{inspect(resource)} error=ArgumentError)
+      refute log =~ "forced core-detail"
       assert_application_headers(response)
       refute response.resp_body =~ ~s("item":)
     end
@@ -3458,8 +3932,8 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
 
   defp core_detail_cases(ctx) do
     call = %{
-      principal: {:user, "flynn"},
-      rest_principal: %{kind: "user", id: "flynn", is_admin: true},
+      principal: {:user, "carla"},
+      rest_principal: %{kind: "user", id: "carla", is_admin: true},
       params: %{}
     }
 
@@ -3532,8 +4006,8 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
         "read markers",
         "/api/read-markers/core-scope",
         "read_marker.updated",
-        %{"userId" => "flynn", "scopeKey" => "core-scope"},
-        StateResources.query_read_marker(ctx.db, "flynn", "core-scope"),
+        %{"userId" => "carla", "scopeKey" => "core-scope"},
+        StateResources.query_read_marker(ctx.db, "carla", "core-scope"),
         &StateResources.read_marker/1
       )
     ]
@@ -3620,7 +4094,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
       """
       UPDATE decision_requests
       SET question = ?2, options = ?3, context = ?4, status = 'ruled',
-          decision = 'allow', rationale = ?2, ruledBy = 'user:flynn', ruledAt = ?5
+          decision = 'allow', rationale = ?2, ruledBy = 'user:carla', ruledAt = ?5
       WHERE id = ?1
       """,
       [
@@ -3672,7 +4146,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     )
 
     assert {:ok, true, _marker} =
-             ReadMarkers.set(ctx.db, "flynn", "core-scope", opaque)
+             ReadMarkers.set(ctx.db, "carla", "core-scope", opaque)
   end
 
   defp query!(db, sql, params) do
@@ -3704,6 +4178,15 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
 
         field in Map.fetch!(@boolean_fields, resource) ->
           assert is_boolean(value), "#{resource}.#{field} is not a boolean"
+
+        {resource, field} == {"work items", "waiting"} ->
+          assert is_boolean(value["agent"]) and is_boolean(value["time"])
+          assert is_boolean(value["event"])
+          assert is_list(value["userIds"])
+
+        {resource, field} == {"wakes", "waitOn"} ->
+          assert is_list(value)
+          assert Enum.all?(value, &is_binary(&1["kind"]))
 
         field == "fyi" ->
           assert is_list(value) and Enum.all?(value, &is_binary/1)
@@ -3917,8 +4400,8 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
       assert %{id: _} =
                WorkItems.__handle__(ctx.db, "work-item-create", %{
                  verb: "work-item-create",
-                 origin: "user:flynn",
-                 principal: {:user, "flynn"},
+                 origin: "user:carla",
+                 principal: {:user, "carla"},
                  session_key: nil,
                  params: %{title: "B2 priority #{priority}", priority: priority}
                })
@@ -3978,7 +4461,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
   test "scoped work item list and detail project an accepted extended commit reference", ctx do
     creator = ctx.admin_session.session_key
     item_id = ctx.work_item.id
-    neighbour = projection_fixture_item(ctx, creator, 10, "flynn")
+    neighbour = projection_fixture_item(ctx, creator, 10, "carla")
 
     assert {:ok, _} =
              DB.query(
@@ -4014,9 +4497,9 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
                }
              })
 
-    query = "/api/work-items?asUser=flynn&createdBySession=" <> URI.encode_www_form(creator)
+    query = "/api/work-items?asUser=carla&createdBySession=" <> URI.encode_www_form(creator)
     list = get(ctx, query <> "&limit=2&tail=true", "tbc_core_detail")
-    detail = get(ctx, "/api/work-items/" <> item_id <> "?asUser=flynn", "tbc_core_detail")
+    detail = get(ctx, "/api/work-items/" <> item_id <> "?asUser=carla", "tbc_core_detail")
     assert list.status == 200
     assert detail.status == 200
 
@@ -4263,7 +4746,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     bad_older = projection_fixture_item(ctx, creator, 20, reader.user_id)
     bad_newer = projection_fixture_item(ctx, creator, 30, reader.user_id)
     newest = projection_fixture_item(ctx, creator, 40, reader.user_id)
-    _hidden = projection_fixture_item(ctx, creator, 25, "flynn")
+    _hidden = projection_fixture_item(ctx, creator, 25, "carla")
     _other_creator = projection_fixture_item(ctx, nil, 35, reader.user_id)
 
     # REAL values satisfy the storage range constraint but cannot encode as an
@@ -4337,6 +4820,85 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     assert JSON.decode!(detail.resp_body)["error"]["code"] == "projection_invalid"
   end
 
+  test "creator-scoped work item subsets read only authorized IDs in creation order", ctx do
+    reader = outsider_device(ctx)
+    creator = ctx.admin_session.session_key
+    old = projection_fixture_item(ctx, creator, 10, reader.user_id)
+    newest = projection_fixture_item(ctx, creator, 20, reader.user_id)
+    _unselected = projection_fixture_item(ctx, creator, 30, reader.user_id)
+    private = projection_fixture_item(ctx, creator, 40, ctx.admin_device.user_id)
+    wrong_creator = projection_fixture_item(ctx, nil, 50, reader.user_id)
+    unknown = "wi_" <> Tightbeam.Id.uuid4()
+
+    base =
+      "/api/work-items?asUser=#{reader.user_id}&createdBySession=" <> URI.encode_www_form(creator)
+
+    ids = Enum.map_join([newest, unknown, private, old, wrong_creator, newest], &("&ids=" <> &1))
+    {response, trace} = traced_get(ctx, base <> ids, "tbc_core_detail")
+
+    assert response.status == 200
+    assert %{"items" => items, "page" => page} = JSON.decode!(response.resp_body)
+    assert Enum.map(items, & &1["id"]) == [old, newest]
+
+    assert page == %{
+             "oldestCursor" => nil,
+             "newestCursor" => nil,
+             "hasMoreBefore" => false,
+             "hasMoreAfter" => false
+           }
+
+    assert [{:sql_query, sql, params}] =
+             Enum.filter(trace, fn
+               {:sql_query, sql, _} -> String.contains?(sql, "json_each(?) AS selected_ids")
+               _ -> false
+             end)
+
+    assert length(JSON.decode!(hd(params))) == 5
+    assert {:ok, plan} = DB.query(ctx.db, "EXPLAIN QUERY PLAN " <> sql, params)
+
+    assert Enum.any?(plan, fn [_, _, _, description] ->
+             String.contains?(description, "SEARCH wi") and
+               Regex.match?(~r/\(id=\?(?:\)| AND )/, description)
+           end)
+
+    query!(
+      ctx.db,
+      "INSERT OR REPLACE INTO work_item_priorities(workItemId,priority) VALUES (?,4.5)",
+      [newest]
+    )
+
+    partial = get(ctx, base <> ids, "tbc_core_detail")
+    assert partial.status == 200
+
+    assert %{"items" => [%{"id" => ^old}], "page" => partial_page} =
+             JSON.decode!(partial.resp_body)
+
+    assert partial_page == Map.put(page, "partial", true)
+
+    empty = get(ctx, base <> "&ids=" <> unknown, "tbc_core_detail")
+    assert empty.status == 200
+    assert JSON.decode!(empty.resp_body)["items"] == []
+
+    accepted = get(ctx, base <> String.duplicate("&ids=" <> old, 50), "tbc_core_detail")
+    assert accepted.status == 200
+    assert %{"items" => [%{"id" => ^old}]} = JSON.decode!(accepted.resp_body)
+
+    for path <- [
+          "/api/work-items?ids=" <> old,
+          base <> "&ids=",
+          base <> "&ids=" <> old <> "&createdBySession=" <> URI.encode_www_form(creator),
+          base <> "&ids=" <> old <> "&before=cursor",
+          base <> "&ids=" <> old <> "&after=cursor",
+          base <> "&ids=" <> old <> "&tail=true",
+          base <> "&ids=" <> old <> "&limit=50",
+          base <> String.duplicate("&ids=" <> old, 51)
+        ] do
+      response = get(ctx, path, "tbc_core_detail")
+      assert response.status == 400
+      assert JSON.decode!(response.resp_body)["error"]["code"] == "invalid_filter"
+    end
+  end
+
   defp projection_fixture_item(ctx, creator, created_at, owner) do
     id = "wi_" <> Tightbeam.Id.uuid4()
 
@@ -4358,8 +4920,8 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     neighbour =
       WorkItems.__handle__(ctx.db, "work-item-create", %{
         verb: "work-item-create",
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         session_key: nil,
         params: %{title: "Landing neighbour"}
       })
@@ -4380,7 +4942,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     hub = Hub
 
     :ok =
-      Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "flynn", is_admin: false})
+      Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "carla", is_admin: false})
 
     input = %{
       kind: "landing.observed-merge",
@@ -4392,8 +4954,8 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
 
     call = %{
       verb: "condition",
-      principal: {:user, "flynn"},
-      rest_principal: %{kind: "user", id: "flynn", is_admin: false},
+      principal: {:user, "carla"},
+      rest_principal: %{kind: "user", id: "carla", is_admin: false},
       params: %{kind: input.kind, scope: input.scope},
       firehose_in_txn: true,
       firehose_hub: hub
@@ -4530,6 +5092,11 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     refused = get(ctx, path)
     assert refused.status == 500
     assert JSON.decode!(refused.resp_body)["error"]["code"] == "projection_invalid"
+
+    {refused_list, log} = ExUnit.CaptureLog.with_log(fn -> get(ctx, list_path) end)
+    assert refused_list.status == 500
+    assert JSON.decode!(refused_list.resp_body)["error"]["code"] == "projection_invalid"
+    assert log =~ ~s(state projection failed phase=attests_collection resource="attests")
   end
 
   test "B2 missing priority sidecar preserves configured and fallback defaults across reads and notices",
@@ -4538,8 +5105,8 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
       created =
         WorkItems.__handle__(ctx.db, "work-item-create", %{
           verb: "work-item-create",
-          origin: "user:flynn",
-          principal: {:user, "flynn"},
+          origin: "user:carla",
+          principal: {:user, "carla"},
           session_key: nil,
           params: %{title: "B2 sidecar fallback #{inspect(configured_default)}", priority: 8}
         })
@@ -4577,8 +5144,8 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
 
       call = %{
         verb: "work-item-update",
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         session_key: nil,
         params: %{work_item_id: created.id, title: created.title <> " updated"}
       }
@@ -4643,13 +5210,13 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     assert org_page.status == 200
     assert JSON.decode!(org_page.resp_body)["items"] == JSON.decode!(page.resp_body)["items"]
 
-    org_as_user_page = get(ctx, path <> "&asUser=flynn", "tbc_core_detail")
+    org_as_user_page = get(ctx, path <> "&asUser=carla", "tbc_core_detail")
     assert org_as_user_page.status == 200
 
     assert JSON.decode!(org_as_user_page.resp_body)["items"] ==
              JSON.decode!(page.resp_body)["items"]
 
-    session_as_user = get(ctx, path <> "&asUser=flynn", ctx.admin_session.cli_token)
+    session_as_user = get(ctx, path <> "&asUser=carla", ctx.admin_session.cli_token)
     assert session_as_user.status == 200
 
     assert JSON.decode!(session_as_user.resp_body)["items"] ==
@@ -4663,12 +5230,12 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
 
     for {suffix, token, status, code} <- [
           {"?unknown=x", "bad-token", 401, "auth_failed"},
-          {"?asUser=flynn", ctx.token, 400, "invalid_as_user"},
-          {"?asUser=flynn&asUser=flynn", "tbc_core_detail", 400, "invalid_as_user"},
-          {"?asUser=flynn%zz", ctx.token, 400, "malformed_query"}
+          {"?asUser=carla", ctx.token, 400, "invalid_as_user"},
+          {"?asUser=carla&asUser=carla", "tbc_core_detail", 400, "invalid_as_user"},
+          {"?asUser=carla%zz", ctx.token, 400, "malformed_query"}
         ] do
       response = get(ctx, "/api/work-items" <> suffix, token)
-      message = if code == "identity_not_yours", do: "this session belongs to flynn", else: nil
+      message = if code == "identity_not_yours", do: "this session belongs to carla", else: nil
       assert_error(response, status, "work items", code, message)
     end
   end
@@ -4747,7 +5314,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
       assert session_wake["deliveryStatus"] == @carrier_terminal
       assert session_wake["rowVersion"] == item["rowVersion"]
 
-      call = %{verb: "wake", origin: "user:flynn", principal: {:user, "flynn"}, params: %{}}
+      call = %{verb: "wake", origin: "user:carla", principal: {:user, "carla"}, params: %{}}
       notice = Publisher.state_notice(ctx.db, call, ctx.wake)
       assert notice["payload"]["deliveryStatus"] == @carrier_terminal
       assert notice["payload"]["rowVersion"] == item["rowVersion"]
@@ -5294,7 +5861,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
 
   defp decision_kind_rows(ctx) do
     admin = %{kind: "user", id: "admin", is_admin: true}
-    owner = %{kind: "user", id: "flynn", is_admin: false}
+    owner = %{kind: "user", id: "carla", is_admin: false}
     session = %{kind: "session", id: ctx.admin_session.session_key, is_admin: false}
     denied = %{kind: "user", id: "outsider", is_admin: false}
 
@@ -5395,7 +5962,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     wake =
       Wakes.schedule(ctx.db, %{
         session_key: ctx.admin_session.session_key,
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "Raw A6 wake",
         due_at: System.system_time(:millisecond) + 60_000,
         creator_session_key: ctx.admin_session.session_key,
@@ -5415,7 +5982,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
       Ledger.enqueue(ctx.db, %{
         session_key: ctx.admin_session.session_key,
         message_id: "raw-a6-message",
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "Raw A6 turn",
         assignment_id: assignment.id,
         job_ref: work.id
@@ -5434,8 +6001,8 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     Org.create(ctx.db, %{
       session_key: "raw-a6-reader",
       display_name: "Raw A6 reader",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "claude",
@@ -5470,8 +6037,8 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
       Org.create(ctx.db, %{
         session_key: "raw-a6-session",
         display_name: "Raw A6 session",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "claude",
@@ -5496,7 +6063,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
       })
 
     device_call = firehose_call("approve-device", nil, %{device_id: "raw-a6-device"})
-    device = Devices.approve_with_firehose(ctx.db, "raw-a6-device", "flynn", device_call)
+    device = Devices.approve_with_firehose(ctx.db, "raw-a6-device", "carla", device_call)
     {device_raw, ws} = receive_raw_change(ws, "device.approved")
 
     device_frame =
@@ -5529,7 +6096,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     marker_call = firehose_call("read-marker-set", nil, %{scope_key: "raw-a6-scope"})
 
     assert {:ok, true, marker} =
-             ReadMarkers.set(ctx.db, "flynn", "raw-a6-scope", "raw-a6-cursor",
+             ReadMarkers.set(ctx.db, "carla", "raw-a6-scope", "raw-a6-cursor",
                firehose_call: marker_call
              )
 
@@ -5563,8 +6130,8 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
   defp firehose_call(verb, session_key, params) do
     %{
       verb: verb,
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: session_key,
       params: params,
       firehose_in_txn: true,
@@ -5767,8 +6334,8 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
 
   test "role detail shares canonical item bytes for user and session principals", ctx do
     role_name = "g7-route-role"
-    _role = Tightbeam.Roles.create!(ctx.db, role_name, "flynn", nil)
-    principal = %{kind: "user", id: "flynn", is_admin: true}
+    _role = Tightbeam.Roles.create!(ctx.db, role_name, "carla", nil)
+    principal = %{kind: "user", id: "carla", is_admin: true}
     role = StateResources.query_role(ctx.db, %{key: role_name, principal: principal})
     item = StateResources.role(role)
     expected = StateResources.encode_item("roles", item, ctx.catalog)
@@ -5788,7 +6355,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
 
     for {token, path} <- [
           {ctx.token, "/api/roles/#{role_name}"},
-          {ctx.admin_session.cli_token, "/api/roles/#{role_name}?asUser=flynn"}
+          {ctx.admin_session.cli_token, "/api/roles/#{role_name}?asUser=carla"}
         ] do
       response = get(ctx, path, token)
       body = JSON.decode!(response.resp_body)
@@ -6035,7 +6602,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
                  raw_json_value(Publisher.encode_wire_notice(notice, ctx.catalog), "payload")
       end
 
-      as_user = get(ctx, path <> "?asUser=flynn", "tbc_core_detail")
+      as_user = get(ctx, path <> "?asUser=carla", "tbc_core_detail")
       assert as_user.status == 200
       assert_application_headers(as_user)
       assert raw_json_value(as_user.resp_body, "item") == item_bytes
