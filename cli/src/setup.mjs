@@ -13,6 +13,7 @@ const base = process.env.TIGHTBEAM_BASE_DIR ?? process.env.TIGHTBEAM_HOME ?? pat
 const receiptPath = path.join(base, 'setup.json');
 const mac = process.platform === 'darwin';
 const account = os.userInfo();
+const interactiveWelcome = Boolean(process.stdin.isTTY && process.stdout.isTTY);
 const chatRoot = path.join(home, '.local/share/tightbeam-chat');
 const chatCurrent = path.join(chatRoot, 'current');
 const root = '/opt/tightbeam';
@@ -549,7 +550,7 @@ async function setup() {
     add(writeChatMap, 'Connect local Chat over loopback and recognize the advertised gateway address as an alias.');
     add(writeChat || startChat, `Start local Tightbeam Chat as a user service.${logoutNote}`);
     add(readiness || pending.length, 'Check whether this installation can run a turn.');
-    add(needsFirstRun, 'Open Tightbeam Chat and start the welcome with your Tour Guide.');
+    add(interactiveWelcome && needsFirstRun, 'Open Tightbeam Chat and start the welcome with your Tour Guide.');
     for (const line of [...install, ...notes]) console.log(`- ${line}`);
     if (flags.dryRun || !install.length) return;
     if (!flags.yes && await ask(answers, 'Install yes or no') !== 'yes') return;
@@ -739,10 +740,14 @@ async function setup() {
         console.log('NOT READY: Tightbeam could not read the gateway readiness check.');
       }
       if (state.ready && command(targetCli, ['onboard', '--first-run', '--check'], { cwd: home, env: onboardingEnv }).status === 0) {
-        const welcome = command(targetCli, ['onboard', '--first-run'], {
-          cwd: home, env: onboardingEnv, stdio: 'inherit',
-        });
-        if (welcome.status === 0) return;
+        if (interactiveWelcome) {
+          const welcome = command(targetCli, ['onboard', '--first-run'], {
+            cwd: home, env: onboardingEnv, stdio: 'inherit',
+          });
+          if (welcome.status === 0) return;
+        } else {
+          console.log('To start the Tour Guide welcome, run tightbeam setup again in an interactive terminal.');
+        }
       }
       console.log(`Open Main in Chat to get started with Uncle Enzo, the recommended kungfu: ${mainLink}`);
     } catch (error) {
