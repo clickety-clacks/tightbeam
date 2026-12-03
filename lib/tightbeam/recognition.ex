@@ -338,6 +338,12 @@ defmodule Tightbeam.Recognition do
     {id, inserted?}
   end
 
+  @doc false
+  def inline_result(db, {:ok, %Pending{} = pending}, callback, opts, deadline),
+    do: inline(db, pending, callback, opts, deadline)
+
+  def inline_result(_db, result, _callback, _opts, _deadline), do: result
+
   # A duplicate explicit id: the stored row is authoritative and untouched.
   def inline(_db, %Pending{payload: nil} = pending, kind, _opts, _deadline) when is_atom(kind),
     do: {:ok, pending.result}

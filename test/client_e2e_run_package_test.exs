@@ -202,9 +202,10 @@ defmodule Tightbeam.ClientE2E.RunPackageTest do
     File.mkdir_p!(Path.join(package, "bin"))
     launcher = Path.join(package, "bin/tightbeam-gateway")
 
+    # Keep the fake launcher alive until the driver closes its input.
     File.write!(
       launcher,
-      "#!/bin/sh\nprintf 'package-launch:%s:%s:%s:%s:%s\\n' \"$TIGHTBEAM_PORT\" \"$TIGHTBEAM_DEFAULT_HARNESS\" \"$ERL_FLAGS\" \"${RELEASE_NODE-unset}\" \"${TIGHTBEAM_NODE-unset}\"\n"
+      "#!/bin/sh\nprintf 'package-launch:%s:%s:%s:%s:%s\\n' \"$TIGHTBEAM_PORT\" \"$TIGHTBEAM_DEFAULT_HARNESS\" \"$ERL_FLAGS\" \"${RELEASE_NODE-unset}\" \"${TIGHTBEAM_NODE-unset}\"\nIFS= read -r _\n"
     )
 
     File.chmod!(launcher, 0o755)

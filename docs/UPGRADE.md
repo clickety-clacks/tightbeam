@@ -108,11 +108,7 @@ new yes before acting; read-only inventory can proceed while waiting.
    through its service manager, using the selector procedure's separate
    [start phase](#start-after-pre-start-preparation) if the service was moved.
    The gateway performs the supported database migration on first boot; do
-   not issue manual schema
-   changes. On a large database the first process can exit once after the
-   migration finishes, when the wake scheduler runs before the lane manager is
-   up. The service manager restarts it and the second start serves normally.
-   Expect one such restart; investigate a second.
+   not issue manual schema changes.
 6. Require `/version` to match the selected receipt's version and source SHA,
    verify the migrated database and important existing records, and complete
    the runtime checks below. Compare the retained process/fence/incident

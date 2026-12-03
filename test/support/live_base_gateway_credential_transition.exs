@@ -118,6 +118,20 @@ defmodule GuardCredentialTransition do
         model: Model.new("gpt-5.6-luna")
       })
 
+    for provider <- ["local_openai", "opencode_go"] do
+      Org.create(db, %{
+        session_key: "agent:credential-other-host:#{provider}",
+        display_name: "Pi other host #{provider}",
+        owner_user_id: pi_opencode.owner_user_id,
+        origin: pi_opencode.origin,
+        archetype: "default",
+        host: "otherhost",
+        harness: "pi",
+        provider: provider,
+        model: Model.new("gpt-5.6-luna")
+      })
+    end
+
     Org.create(db, %{
       session_key: "agent:credential-nonmatching",
       display_name: "Credential nonmatching",

@@ -29,8 +29,7 @@ defmodule Tightbeam.Placement do
      agents learn the law by hitting it.
 
   2. `adapter_opts/2` — build Acp.Adapter start opts for a placement key
-     {harness, "shared", host}; Pi also uses one session-keyed worker key:
-     {pi, "pi-session:" <> sessionKey, host}.
+     {harness, "shared", host}. A harness may also allocate session-scoped worker keys.
      - local: exactly the previous behavior (local binary path, local home
        from Homes.project, env in the local Port).
      - remote: cmd is SSH-WRAPPED — ["ssh", dest, "exec", "env", "K=V"...,
@@ -105,36 +104,11 @@ defmodule Tightbeam.Placement do
           optional(:toolchain_dirs) => [String.t()]
         }
 
-  @typedoc "Adapter key. `shared` is placement-scoped; Pi also has private session keys."
+  @typedoc "Adapter key. `shared` is placement-scoped; harnesses may also have private session keys."
   @type adapter_key :: {harness :: atom(), archetype :: String.t(), host :: String.t()}
-
-  @pi_session_identity_prefix "pi-session:"
-
-  @doc false
-  def pi_session_adapter_key(session_key, host) when is_binary(session_key) and is_binary(host),
-    do: {:pi, @pi_session_identity_prefix <> session_key, host}
-
-  @doc false
-  def pi_session_adapter?({:pi, @pi_session_identity_prefix <> _session_key, _host}), do: true
-  def pi_session_adapter?(_key), do: false
-
-  @doc false
-  def pi_session_key({:pi, @pi_session_identity_prefix <> session_key, _host}),
-    do: {:ok, session_key}
-
-  def pi_session_key(_key), do: :error
 
   @doc false
   def placement_adapter_key({harness, _identity, host}), do: {harness, "shared", host}
-
-  @doc false
-  def pi_private_home(%{base_dir: base_dir}, "shared") do
-    Path.join([base_dir, "work", "pi-readiness-home"])
-  end
-
-  def pi_private_home(%{base_dir: _base_dir} = host, @pi_session_identity_prefix <> session_key) do
-    Path.join([host_workdir_path(host, session_key), ".tightbeam", "pi-home"])
-  end
 
   @hosts_ddl """
   CREATE TABLE IF NOT EXISTS hosts (
@@ -1207,7 +1181,11 @@ defmodule Tightbeam.Placement do
   """
   @spec move_workdir(map(), String.t(), String.t(), String.t()) ::
           :ok | {:error, String.t()}
-  def move_workdir(config, session_key, old_host_name, new_host_name) do
+  def move_workdir(config, session_key, old_host_name, new_host_name),
+    do: move_workdir(config, session_key, old_host_name, new_host_name, nil)
+
+  @doc false
+  def move_workdir(config, session_key, old_host_name, new_host_name, after_copy) do
     try do
       configured_hosts = hosts_for(config)
       old_host = Map.fetch!(configured_hosts, old_host_name)
@@ -1216,66 +1194,74 @@ defmodule Tightbeam.Placement do
       destination = host_workdir_path(new_host, session_key)
       sh = Map.get(config, :sh) || (&system_cmd/1)
 
-      if source != destination do
-        move_workdir(sh, config.base_dir, old_host, source, new_host, destination)
-      end
+      different_host = not is_nil(after_copy) and old_host.ssh != new_host.ssh
 
-      :ok
+      if source != destination or different_host do
+        copy_workdir(sh, config.base_dir, old_host, source, new_host, destination, after_copy)
+
+        with :ok <- verify_copied_workdir(after_copy, source, destination) do
+          case old_host.ssh do
+            nil -> ensure_local_token_absent!(source)
+            ssh -> ensure_remote_token_absent!(sh, ssh, source)
+          end
+        end
+      else
+        :ok
+      end
     rescue
       error -> {:error, Exception.message(error)}
     end
   end
 
-  defp move_workdir(_sh, _base_dir, %{ssh: nil}, source, %{ssh: nil}, destination) do
+  defp copy_workdir(_sh, _base_dir, %{ssh: nil}, source, %{ssh: nil}, destination, after_copy) do
     if File.dir?(source) do
       File.mkdir_p!(Path.dirname(destination))
-      File.cp_r!(source, destination)
-    end
+      if after_copy do
+        File.mkdir_p!(destination)
 
-    ensure_local_token_absent!(source)
+        for entry <- File.ls!(source), entry != ".tightbeam-session" do
+          File.cp_r!(Path.join(source, entry), Path.join(destination, entry))
+        end
+      else
+        File.cp_r!(source, destination)
+      end
+    end
   end
 
-  defp move_workdir(sh, _base_dir, %{ssh: nil}, source, %{ssh: destination_host}, destination) do
+  defp copy_workdir(sh, _base_dir, %{ssh: nil}, source, %{ssh: destination_host}, destination, after_copy) do
     if File.dir?(source) do
       run!(sh, ["ssh" | @ssh_opts] ++ [destination_host, "mkdir", "-p", destination])
 
-      run!(sh, [
-        "rsync",
-        "-a",
+      run!(sh, rsync_args(after_copy) ++ [
         "-e",
         Enum.join(["ssh" | @ssh_opts], " "),
         source <> "/",
         "#{destination_host}:#{destination}/"
       ])
     end
-
-    ensure_local_token_absent!(source)
   end
 
-  defp move_workdir(sh, _base_dir, %{ssh: source_host}, source, %{ssh: nil}, destination) do
+  defp copy_workdir(sh, _base_dir, %{ssh: source_host}, source, %{ssh: nil}, destination, after_copy) do
     if remote_dir?(sh, source_host, source) do
       File.mkdir_p!(destination)
 
-      run!(sh, [
-        "rsync",
-        "-a",
+      run!(sh, rsync_args(after_copy) ++ [
         "-e",
         Enum.join(["ssh" | @ssh_opts], " "),
         "#{source_host}:#{source}/",
         destination <> "/"
       ])
     end
-
-    ensure_remote_token_absent!(sh, source_host, source)
   end
 
-  defp move_workdir(
+  defp copy_workdir(
          sh,
          base_dir,
          %{ssh: source_host},
          source,
          %{ssh: destination_host},
-         destination
+         destination,
+         after_copy
        ) do
     if remote_dir?(sh, source_host, source) do
       digest = Path.basename(source)
@@ -1283,9 +1269,7 @@ defmodule Tightbeam.Placement do
       File.mkdir_p!(stage)
 
       try do
-        run!(sh, [
-          "rsync",
-          "-a",
+        run!(sh, rsync_args(after_copy) ++ [
           "-e",
           Enum.join(["ssh" | @ssh_opts], " "),
           "#{source_host}:#{source}/",
@@ -1294,9 +1278,7 @@ defmodule Tightbeam.Placement do
 
         run!(sh, ["ssh" | @ssh_opts] ++ [destination_host, "mkdir", "-p", destination])
 
-        run!(sh, [
-          "rsync",
-          "-a",
+        run!(sh, rsync_args(after_copy) ++ [
           "-e",
           Enum.join(["ssh" | @ssh_opts], " "),
           stage <> "/",
@@ -1306,9 +1288,13 @@ defmodule Tightbeam.Placement do
         File.rm_rf!(stage)
       end
     end
-
-    ensure_remote_token_absent!(sh, source_host, source)
   end
+
+  defp rsync_args(nil), do: ["rsync", "-a"]
+  defp rsync_args(_after_copy), do: ["rsync", "-a", "--exclude=/.tightbeam-session"]
+
+  defp verify_copied_workdir(nil, _source, _destination), do: :ok
+  defp verify_copied_workdir(after_copy, source, destination), do: after_copy.(source, destination)
 
   defp ensure_local_token_absent!(source) do
     case File.rm(Path.join(source, ".tightbeam-session")) do
@@ -1513,14 +1499,7 @@ defmodule Tightbeam.Placement do
       end)
       |> Kernel.++(checked_opts)
 
-    launch_opts =
-      if harness == :pi do
-        launch_opts
-        |> Keyword.put(:pi_private_home, pi_private_home(host_config, identity_name))
-        |> Keyword.put(:statutes, identity_name == "shared" and Rails.statutes?())
-      else
-        launch_opts
-      end
+    launch_opts = Harness.runtime_launch_opts(module, launch_opts, host_config, identity_name)
 
     process_identity_dir =
       if harness == :cursor and is_nil(host_config.ssh),
@@ -1682,17 +1661,11 @@ defmodule Tightbeam.Placement do
       credential_kind:
         credential_kind(
           config,
-          adapter_credential_providers(module),
+          Harness.runtime_credential_providers(module),
           host,
           module.wire_name()
         )
     ]
-  end
-
-  defp adapter_credential_providers(module) do
-    if module.id() == :pi,
-      do: [:opencode_go, :local_openai],
-      else: [module.credential_provider()]
   end
 
   @doc "Derive the stored name for a normalized overridden identity."
