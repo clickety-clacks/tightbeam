@@ -626,6 +626,43 @@ defmodule Tightbeam.IdentityTest do
     assert File.read!(Path.join(cwd, ".codex/skills/role-skill/SKILL.md")) == "product"
   end
 
+  test "materialization logs local stage cleanup failure while returning the snapshot", ctx do
+    private = "private-materialized-skill"
+    snapshot = %{skills: %{"fixture" => private}}
+    session = "fixture-session"
+    stage = Path.join([ctx.base, "staging", "fixture-peer", "session-identity", session])
+
+    run = fn
+      ["rsync" | _] ->
+        on_exit(fn -> File.chmod(stage, 0o700) end)
+        File.chmod!(stage, 0o500)
+        {"", 0}
+
+      ["ssh" | _] ->
+        {"", 0}
+    end
+
+    target = %{
+      base_dir: ctx.base,
+      host_name: "fixture-peer",
+      host_config: %{ssh: "fixture@peer"},
+      session_key: session,
+      sh: run
+    }
+
+    {result, log} =
+      ExUnit.CaptureLog.with_log(fn ->
+        Identity.materialize_for_harness!(target, snapshot, "/fixture/workspace", ".codex/skills")
+      end)
+
+    assert result == snapshot
+    assert {:error, reason, _path} = File.rm_rf(stage)
+    assert log =~ "Identity cleanup could not remove materialization stage (#{reason})"
+    refute log =~ ctx.base
+    refute log =~ private
+    refute log =~ session
+  end
+
   test "real repo exclusion hides only reserved materialized skills", ctx do
     learn_test_bundle!(ctx)
     repo = Path.join(ctx.root, "repo")
