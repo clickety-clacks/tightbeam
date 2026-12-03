@@ -596,7 +596,10 @@ defmodule Tightbeam.Dispatch do
           )
         end
       rescue
-        _ -> Logger.warning("dispatch audit for #{verb} could not be recorded")
+        error ->
+          Logger.warning(
+            "dispatch audit callback failed: " <> ErrorDiagnostic.log_summary(:error, error)
+          )
       end
 
       :ok

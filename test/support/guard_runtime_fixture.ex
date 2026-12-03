@@ -8,6 +8,7 @@ defmodule Tightbeam.GuardRuntimeFixture do
     {output, status} =
       System.cmd(executable, args ++ Keyword.get(opts, :args, []),
         env: env,
+        cd: Keyword.get(opts, :cd, File.cwd!()),
         stderr_to_stdout: true
       )
 
@@ -53,7 +54,7 @@ defmodule Tightbeam.GuardRuntimeFixture do
         [
           "-pa",
           Path.join(payload, "ebin"),
-          Path.join("test/support", script),
+          Path.expand(Path.join("test/support", script)),
           payload,
           base
         ]
@@ -66,7 +67,13 @@ defmodule Tightbeam.GuardRuntimeFixture do
       )
       |> Enum.map(&{&1, nil})
 
-    env = env ++ [{"TMPDIR", tmp}, {"TIGHTBEAM_BASE_DIR", base}]
+    env =
+      env ++
+        [
+          {"TMPDIR", tmp},
+          {"TIGHTBEAM_BASE_DIR", base},
+          {"TIGHTBEAM_SESSION_DISCOVERY_ROOT", Tightbeam.LiveBaseAdmission.canonical!(tmp)}
+        ]
 
     %{
       executable: System.find_executable("elixir"),

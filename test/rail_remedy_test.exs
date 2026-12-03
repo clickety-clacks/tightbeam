@@ -1,5 +1,6 @@
 defmodule Tightbeam.RailRemedyTest do
   use Tightbeam.TestCase, async: false
+  import ExUnit.CaptureLog
   alias Tightbeam.Model
 
   @user_id "test-user"
@@ -498,6 +499,39 @@ defmodule Tightbeam.RailRemedyTest do
 
     assert %{status: "live", occurrence: 2} =
              RailRemedy.episode(ctx.db, "completion-needs-review", subject)
+  end
+
+  test "remedy audit failure retains the outcome and logs a safe cause", ctx do
+    assignment = assignment(ctx, "remedy audit fixture", "policy")
+    load_review_gate(ctx)
+
+    assert :ok =
+             DB.execute(ctx.db, """
+             CREATE TRIGGER refuse_remedy_event
+             BEFORE INSERT ON lifecycle_events
+             WHEN NEW.kind = 'rail_remedy'
+             BEGIN SELECT RAISE(FAIL, 'private-remedy-event-reason'); END
+             """)
+
+    log =
+      capture_log(fn ->
+        assert {:error, %{producer: producer}} =
+                 Dispatch.dispatch(ctx.db, ctx.handlers, completion_call(assignment.id))
+
+        assert %{status: "live", producer_key: ^producer} =
+                 RailRemedy.episode(ctx.db, "completion-needs-review", assignment.id)
+      end)
+
+    warning =
+      log
+      |> String.split("\n")
+      |> Enum.find(&String.contains?(&1, "Rail remedy outcome recording failed"))
+
+    assert warning =~
+             "Rail remedy outcome recording failed (error MatchError, caused by error Tightbeam.DB.Error: exception raised)"
+
+    refute warning =~ "private-remedy-event-reason"
+    refute warning =~ assignment.id
   end
 
   test "remedy producer assign traverses dispatch and is denied by a script statute", ctx do
@@ -1903,6 +1937,6 @@ defmodule Tightbeam.RailRemedyTest do
                Rules.evaluate(ctx.db, %{verb: verb, origin: "user:#{@user_id}", params: %{}})
     end
 
-    %{message: log}
+    %{message: Enum.map_join(Rules.status().unavailable_verbs, "\n", & &1.reason)}
   end
 end

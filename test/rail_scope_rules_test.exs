@@ -165,10 +165,11 @@ defmodule Tightbeam.RailScopeRulesTest do
     File.write!(path, foreign_list)
 
     log = ExUnit.CaptureLog.capture_log(fn -> load_rules!(ctx.base_dir) end)
-    assert log =~ "foreign-list"
-    assert log =~ "support-agent"
-    assert log =~ @qualified
-    assert log =~ "may name only its own archetypes"
+    assert log =~ "rule entry validation unavailable"
+    assert %{unavailable_verbs: [%{name: "foreign-list", reason: reason}]} = Rules.status()
+    assert reason =~ "support-agent"
+    assert reason =~ @qualified
+    assert reason =~ "may name only its own archetypes"
 
     foreign_condition = """
     [[rule]]
@@ -181,9 +182,10 @@ defmodule Tightbeam.RailScopeRulesTest do
 
     File.write!(path, foreign_condition)
     log = ExUnit.CaptureLog.capture_log(fn -> load_rules!(ctx.base_dir) end)
-    assert log =~ "foreign-condition"
-    assert log =~ "support-agent"
-    assert log =~ "archetype comparison"
+    assert log =~ "rule entry validation unavailable"
+    assert %{unavailable_verbs: [%{name: "foreign-condition", reason: reason}]} = Rules.status()
+    assert reason =~ "support-agent"
+    assert reason =~ "archetype comparison"
   end
 
   test "a refused kungfu rule makes its verb unavailable only for that kungfu's agents", ctx do
@@ -308,7 +310,11 @@ defmodule Tightbeam.RailScopeRulesTest do
     )
 
     log = ExUnit.CaptureLog.capture_log(fn -> load_rules!(ctx.base_dir) end)
-    assert log =~ "claimed by multiple kungfu receipts"
+    assert log =~ "rule file load unavailable: ArgumentError: invalid argument"
+    refute log =~ "claimed by multiple kungfu receipts"
+
+    assert %{unavailable_verbs: unavailable} = Rules.status()
+    assert Enum.any?(unavailable, &(&1.reason =~ "claimed by multiple kungfu receipts"))
 
     assert {:deny, %{code: "rule_unavailable"}} =
              Rules.evaluate(
