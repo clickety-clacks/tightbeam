@@ -1,10 +1,9 @@
 defmodule Tightbeam.Harness.RecoveryProbe do
   @moduledoc false
 
-  alias Tightbeam.{Credentials, DB, ErrorDiagnostic, Placement}
+  alias Tightbeam.{Credentials, DB, ErrorDiagnostic, Harness, Placement}
   alias Tightbeam.Harness.{Claude, ClaudeCli, Support}
 
-  @supported_harnesses ~w(claude codex)
   @error_limit 512
   @help_output_limit 65_536
   @selection_output_limit 4_096
@@ -53,8 +52,20 @@ defmodule Tightbeam.Harness.RecoveryProbe do
   def run_route(base_dir, db, route, timeout_ms) do
     deadline = System.monotonic_time(:millisecond) + timeout_ms
 
-    case route_context(base_dir, db, route) do
-      {:ok, host_config, path, home, pin, harness, credential_kind} ->
+    case probe_adapter(route) do
+      nil -> {:uncheckable, "the constituent route cannot be resolved"}
+      adapter -> adapter.recovery_probe(base_dir, db, route, deadline)
+    end
+  rescue
+    error -> {:inconclusive, diagnostic(error)}
+  catch
+    kind, reason -> {:inconclusive, diagnostic({kind, reason})}
+  end
+
+  @doc false
+  def run_adapter_route(harness, base_dir, db, route, deadline) do
+    case route_context(base_dir, db, harness, route["host"]) do
+      {:ok, host_config, path, home, pin, credential_kind} ->
         case select_binary(host_config, path, home, harness, pin, deadline) do
           {:ok, command} ->
             case preflight(harness, command, host_config, path, home, deadline) do
@@ -96,35 +107,30 @@ defmodule Tightbeam.Harness.RecoveryProbe do
       {:uncheckable, reason} ->
         {:uncheckable, reason}
     end
-  rescue
-    error -> {:inconclusive, diagnostic(error)}
-  catch
-    kind, reason -> {:inconclusive, diagnostic({kind, reason})}
   end
 
   @doc false
-  def supported_route?(%{
-        "harness" => harness,
-        "host" => host,
-        "model" => model,
-        "sharedAccount" => "shared"
-      }),
-      do:
-        harness in @supported_harnesses and is_binary(host) and host != "" and is_binary(model) and
-          model != ""
+  def supported_route?(route), do: not is_nil(probe_adapter(route))
 
-  def supported_route?(_route), do: false
+  defp probe_adapter(%{
+         "harness" => harness,
+         "host" => host,
+         "model" => model,
+         "sharedAccount" => "shared"
+       })
+       when is_binary(host) and host != "" and is_binary(model) and model != "",
+       do: Harness.recovery_probe_adapter(harness)
 
-  defp route_context(base_dir, db, route) do
+  defp probe_adapter(_route), do: nil
+
+  defp route_context(base_dir, db, harness, host) do
     config = %{
       base_dir: base_dir,
       db: db,
       provider_accounts_enabled: Tightbeam.ProviderAccounts.enabled?()
     }
 
-    with true <- supported_route?(route),
-         %{"harness" => harness, "host" => host} <- route,
-         {:ok, host_config} <- Map.fetch(Placement.hosts(base_dir, db), host),
+    with {:ok, host_config} <- Map.fetch(Placement.hosts(base_dir, db), host),
          path when is_binary(path) and path != "" <-
            Placement.toolchain_path_preview(%{base_dir: base_dir, db: db}, host),
          {:ok, credential_kind} <- selected_credential_kind(harness, host),
@@ -139,7 +145,7 @@ defmodule Tightbeam.Harness.RecoveryProbe do
           _ -> nil
         end)
 
-      {:ok, host_config, path, home, pin, harness, credential_kind}
+      {:ok, host_config, path, home, pin, credential_kind}
     else
       _ -> {:uncheckable, "the constituent route cannot be resolved"}
     end

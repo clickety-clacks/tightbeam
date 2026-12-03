@@ -1,8 +1,8 @@
 defmodule Tightbeam.RecoveryProbeStdinTest do
   use Tightbeam.TestCase, async: false
 
-  alias Tightbeam.{DB, Placement}
-  alias Tightbeam.Harness.{Claude, ClaudeCli, RecoveryProbe, Support}
+  alias Tightbeam.{DB, Harness, Placement}
+  alias Tightbeam.Harness.{Claude, ClaudeCli, Codex, RecoveryProbe, Support}
 
   @codex_help ~w(--ephemeral --ignore-user-config --ignore-rules --skip-git-repo-check -C -m -s -c
                  --disable --output-schema --json)
@@ -18,6 +18,35 @@ defmodule Tightbeam.RecoveryProbeStdinTest do
     start_supervised!({DB, path: ":memory:", name: db})
     :ok = Tightbeam.Schema.ensure_all(db)
     {:ok, db: db}
+  end
+
+  test "registry recovery callbacks admit only supported shared routes" do
+    route = %{
+      "harness" => "codex",
+      "host" => "fixture-host",
+      "model" => "fixture-model",
+      "sharedAccount" => "shared"
+    }
+
+    assert Harness.recovery_probe_adapter("claude") == Claude
+    assert Harness.recovery_probe_adapter("codex") == Codex
+    assert RecoveryProbe.supported_route?(route)
+    assert RecoveryProbe.supported_route?(%{route | "harness" => "claude"})
+
+    for unsupported <- [
+          %{route | "harness" => "pi"},
+          %{route | "harness" => "antigravity"},
+          %{route | "harness" => "unknown"},
+          %{route | "harness" => :codex},
+          %{route | "host" => ""},
+          %{route | "model" => ""},
+          %{route | "sharedAccount" => "named"}
+        ] do
+      refute RecoveryProbe.supported_route?(unsupported)
+
+      assert RecoveryProbe.run_route("/unused", :unused, unsupported, 100) ==
+               {:uncheckable, "the constituent route cannot be resolved"}
+    end
   end
 
   # Every CLI call reads standard input to end of file before answering, as

@@ -28,6 +28,11 @@ defmodule Tightbeam.Harness.Claude do
   def id, do: :claude
 
   @impl true
+  def recovery_probe(base_dir, db, route, deadline) do
+    Tightbeam.Harness.RecoveryProbe.run_adapter_route(wire_name(), base_dir, db, route, deadline)
+  end
+
+  @impl true
   def records_tool_calls?, do: true
 
   @impl true
