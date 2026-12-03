@@ -55,6 +55,7 @@ defmodule Tightbeam.Rules do
     DB,
     DeliveryResponsibilities,
     Devices,
+    ErrorDiagnostic,
     Escalation,
     EventLog,
     FeatureFlags,
@@ -1931,6 +1932,7 @@ defmodule Tightbeam.Rules do
   defp assignment_holder(db, id) do
     case DB.query(db, "SELECT holderKey FROM assignments WHERE id=?1", [id]) do
       {:ok, [[key]]} -> key
+      {:error, reason} -> log_rule_failure("assignment holder lookup failed", reason)
       _ -> nil
     end
   end
@@ -1941,18 +1943,36 @@ defmodule Tightbeam.Rules do
         Org.get_setting(db, "default-archetype") || "default"
 
     case Tightbeam.Archetypes.resolve(raw) do
-      {:ok, archetype} -> archetype.name
-      {:error, %{code: "qualified_archetype_required"}} -> nil
-      {:error, _} -> nil
+      {:ok, archetype} ->
+        archetype.name
+
+      {:error, %{code: "qualified_archetype_required"}} ->
+        nil
+
+      {:error, %{code: "unknown_archetype"}} ->
+        require Logger
+
+        message =
+          if is_binary(raw), do: "unknown archetype", else: "archetype name must be a string"
+
+        Logger.warning("spawn archetype lookup failed (unknown_archetype): #{message}")
+        nil
+
+      {:error, reason} ->
+        log_rule_failure("spawn archetype lookup failed", reason)
     end
   rescue
-    _ -> nil
+    error -> log_rule_failure("spawn archetype lookup failed", error)
   end
 
   defp effect_scope_matches?(rail, effect, db, call) do
     case effect_scope_result(rail, effect, db, call) do
-      {:ok, matches?} -> matches?
-      {:error, _reason} -> false
+      {:ok, matches?} ->
+        matches?
+
+      {:error, reason} ->
+        log_rule_failure("rule #{rail.name} scope evaluation failed", reason)
+        false
     end
   end
 
@@ -3405,7 +3425,9 @@ defmodule Tightbeam.Rules do
           {:ok, false} ->
             decide_rules(rest, db, call, cache, to_close, to_consume)
 
-          {:error, _reason} ->
+          {:error, reason} ->
+            log_rule_failure("rule #{rule.name} scope evaluation failed", reason)
+
             error =
               denial_error(rule, call, "scope_unavailable", nil)
               |> Map.merge(%{
@@ -3718,8 +3740,20 @@ defmodule Tightbeam.Rules do
       {value, cache} = compute_fact(fact, db, call, cache)
       {:ok, value, Map.put(cache, fact, value)}
     catch
-      _kind, _reason -> :error
+      kind, reason ->
+        log_rule_failure("rule fact #{fact} evaluation failed", {kind, reason})
+        :error
     end
+  end
+
+  defp log_rule_failure(message, reason) do
+    require Logger
+
+    Logger.warning(
+      "#{ErrorDiagnostic.redact_text(message)}: #{ErrorDiagnostic.safe_log_summary(reason)}"
+    )
+
+    nil
   end
 
   defp compute_fact("caller.origin_class", _db, call, cache),

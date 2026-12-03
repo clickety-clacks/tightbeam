@@ -1,7 +1,8 @@
 defmodule Tightbeam.RowReactions.Plan do
   @moduledoc false
-  alias Tightbeam.{FeatureFlags, SubtreeScope}
+  alias Tightbeam.{ErrorDiagnostic, FeatureFlags, SubtreeScope}
   alias Tightbeam.RowReactions.Expression
+  require Logger
 
   @subtree_facts "scope_subtree"
 
@@ -300,7 +301,13 @@ defmodule Tightbeam.RowReactions.Plan do
   defp scope_matches?(rail, event, facts, value) do
     who_matches?(rail, event, facts, value) and where_matches?(rail, facts)
   rescue
-    _ -> false
+    error ->
+      Logger.warning(
+        "reaction #{ErrorDiagnostic.redact_text(rail.name)} scope evaluation failed: " <>
+          ErrorDiagnostic.safe_log_summary(error)
+      )
+
+      false
   end
 
   defp who_matches?(%{policy_context: "organization"}, _event, _facts, _value), do: true
