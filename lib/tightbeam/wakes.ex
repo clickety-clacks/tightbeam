@@ -3070,11 +3070,14 @@ defmodule Tightbeam.Wakes do
         :ok
 
       {:error, error} ->
+        Logger.warning("rule notice delivery failed: #{ErrorDiagnostic.safe_log_summary(error)}")
         _ = EventLog.lifecycle(db, "rule_notice_failed", rule.name, Exception.message(error))
         :ok
     end
   rescue
-    _error -> :ok
+    error ->
+      Logger.warning("rule notice execution failed: #{ErrorDiagnostic.safe_log_summary(error)}")
+      :ok
   end
 
   defp deliver_rule_notice_in_txn(txn, rule, call, evidence) do
@@ -4757,7 +4760,9 @@ defmodule Tightbeam.Wakes do
   defp capture_clock(clock) do
     case clock.() do
       value when is_integer(value) and value >= 0 -> {:ok, value}
-      _ -> :error
+      _ ->
+        Logger.warning("wake cancellation clock failed: invalid timestamp")
+        :error
     end
   end
 
@@ -7722,6 +7727,10 @@ defmodule Tightbeam.Wakes do
       {:canceled, {wake_id, sender_notice}} ->
         publish_undeliverable_notice_safely(sender_notice)
         delivery_outcome_committed(db, wake.session_key, wake_id)
+
+      :unresolved ->
+        Logger.warning("undeliverable wake cancellation failed: unresolved")
+        :ok
 
       _ ->
         :ok
