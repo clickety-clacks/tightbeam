@@ -1,7 +1,7 @@
 //! Interactive `setup` and `assimilate` ceremonies.
 
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
@@ -227,6 +227,19 @@ where
 {
     let implementation = onboarding(provider)
         .ok_or_else(|| format!("no supported onboarding ceremony for {provider}"))?;
+    if implementation == Onboarding::AntigravityNativeLogin {
+        if api_key || daemon_credential {
+            return Err("Antigravity uses its native terminal sign-in.".to_owned());
+        }
+        return onboard_antigravity(
+            identity,
+            endpoint,
+            machine,
+            io::stdin().is_terminal(),
+            send_request,
+            |mut command| command.status(),
+        );
+    }
     let named_endpoint = implementation == Onboarding::NamedOpenAiEndpoint;
     let kind = if named_endpoint || api_key || daemon_credential {
         "apiKey"
@@ -438,6 +451,94 @@ where
         }
     }
     Ok(())
+}
+
+fn onboard_antigravity<S, R>(
+    identity: &Identity,
+    endpoint: &Endpoint,
+    machine: Option<&str>,
+    terminal: bool,
+    send: S,
+    run: R,
+) -> Result<(), String>
+where
+    S: FnOnce(
+        &Endpoint,
+        &RequestSpec,
+        Option<Instant>,
+    ) -> Result<Option<serde_json::Value>, String>,
+    R: FnOnce(ProcessCommand) -> io::Result<ExitStatus>,
+{
+    if !terminal {
+        return Err(
+            "Run tightbeam onboard antigravity in a terminal on the execution host.".into(),
+        );
+    }
+    let begin = dispatch::build_onboard_phase_request(
+        identity,
+        "antigravity",
+        "begin",
+        "subscription",
+        machine,
+        None,
+        None,
+        None,
+    );
+    let plan = send(
+        endpoint,
+        &begin,
+        Some(Instant::now() + Duration::from_secs(130)),
+    )?
+    .ok_or("The gateway did not return a native Antigravity login plan.")?;
+    let path = |field| {
+        plan[field]
+            .as_str()
+            .filter(|value| Path::new(value).is_absolute())
+    };
+    let (Some(binary), Some(home)) = (path("binary"), path("home")) else {
+        return Err("The gateway did not return verified Antigravity paths.".into());
+    };
+    if plan["status"] != "native_login"
+        || machine.is_some_and(|expected| plan["machine"].as_str() != Some(expected))
+    {
+        return Err("The gateway did not confirm the selected Antigravity execution host.".into());
+    }
+
+    // Render only a fixed vendor ceremony. The gateway supplies paths, never a
+    // command or credential. Verify the local binary again before the exec.
+    let releases: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("../../priv/antigravity/releases.json"))
+            .expect("invalid packaged Antigravity releases");
+    let pins: serde_json::Map<String, serde_json::Value> = releases
+        .into_iter()
+        .map(|pin| {
+            (
+                pin["sha256"]
+                    .as_str()
+                    .expect("missing packaged Antigravity digest")
+                    .to_owned(),
+                pin,
+            )
+        })
+        .collect();
+    let request = serde_json::json!({"binary": binary, "home": home, "pins": pins});
+    let mut command = ProcessCommand::new("/usr/bin/python3");
+    command.args([
+        "-I",
+        "-c",
+        include_str!("../../priv/antigravity/target_runtime.py"),
+        "login",
+        &request.to_string(),
+    ]);
+    command
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    match run(command) {
+        Ok(status) if status.success() => Ok(()),
+        Ok(_) => Err("Antigravity sign-in did not complete. Retry on the execution host.".into()),
+        Err(_) => Err("Could not start Antigravity sign-in on the execution host.".into()),
+    }
 }
 
 /// The gateway has to SAY it onboarded. A 2xx only says the request arrived.
@@ -3637,6 +3738,76 @@ mod tests {
     /// assertion in one test must surface as that test's failure, not as a poison error masking it
     /// in the next.
     static DELIVERY_CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn antigravity_native_login_uses_only_the_owning_hosts_verified_plan() {
+        let endpoint = Endpoint {
+            base: "http://fixture.invalid".into(),
+            token: "fixture-token".into(),
+            origin: crate::dispatch::Origin::Provisioned,
+        };
+        let identity = Identity::User("fixture-user".into());
+        let plan = serde_json::json!({
+            "status": "native_login", "machine": "fixture-target",
+            "binary": "/fixture/antigravity/agy", "home": "/fixture/antigravity/home"
+        });
+        for code in [0, 130] {
+            let result = onboard_antigravity(
+                &identity,
+                &endpoint,
+                Some("fixture-target"),
+                true,
+                |_, request, _| {
+                    let body: serde_json::Value = serde_json::from_str(&request.body_json).unwrap();
+                    assert_eq!(body["params"]["phase"], "begin");
+                    assert_eq!(body["params"]["machine"], "fixture-target");
+                    assert!(body["params"].get("leaseId").is_none());
+                    Ok(Some(plan.clone()))
+                },
+                |command| {
+                    assert_eq!(command.get_program(), "/usr/bin/python3");
+                    let args: Vec<_> = command.get_args().collect();
+                    assert_eq!(args[3], "login");
+                    let request: serde_json::Value =
+                        serde_json::from_str(args[4].to_str().unwrap()).unwrap();
+                    assert_eq!(request["home"], plan["home"]);
+                    assert_eq!(request["binary"], plan["binary"]);
+                    assert!(request["pins"].as_object().unwrap().len() >= 3);
+                    ProcessCommand::new("/bin/sh")
+                        .args(["-c", &format!("exit {code}")])
+                        .status()
+                },
+            );
+            assert_eq!(result.is_ok(), code == 0);
+        }
+        let refusal = onboard_antigravity(
+            &identity,
+            &endpoint,
+            Some("wrong-target"),
+            true,
+            |_, _, _| Ok(Some(plan)),
+            |_| panic!("wrong host must not launch"),
+        );
+        assert!(refusal.unwrap_err().contains("execution host"));
+        let refusal = onboard_antigravity(
+            &identity,
+            &endpoint,
+            None,
+            false,
+            |_, _, _| panic!("no terminal must not provision"),
+            |_| panic!("no terminal must not launch"),
+        );
+        assert!(refusal.unwrap_err().contains("in a terminal"));
+        let refusal = onboard_antigravity(
+            &identity,
+            &endpoint,
+            None,
+            true,
+            |_, _, _| Err("Antigravity is disabled".into()),
+            |_| panic!("server refusal must not launch"),
+        );
+        assert_eq!(refusal.unwrap_err(), "Antigravity is disabled");
+    }
 
     #[test]
     fn daemon_credential_onboarding_never_requests_or_receives_staging_path() {

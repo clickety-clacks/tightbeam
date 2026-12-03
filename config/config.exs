@@ -8,6 +8,8 @@ config :tightbeam, :ledger_callbacks,
   claim_account_trial: {Tightbeam.RateLimitReset, :claim_account_trial_in_txn},
   finish_account_trial: {Tightbeam.RateLimitReset, :finish_ledger_account_trial_in_txn}
 
+config :tightbeam, :account_capacity_service, Tightbeam.Capacity.Service
+
 config :tightbeam, :account_fence_probe_callbacks,
   probe: {Tightbeam.Harness.RecoveryProbe, :run_route},
   release_circuit: {Tightbeam.AdapterCoordinator, :release_account_recovery_circuit},

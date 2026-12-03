@@ -1,11 +1,9 @@
 defmodule Tightbeam.Capacity.Service do
   @moduledoc false
 
-  alias Tightbeam.{Credentials, Placement, ProviderAccounts}
+  alias Tightbeam.{Credentials, ProviderAccounts}
   alias Tightbeam.Capacity.{Collector, ReadPolicy, Refresh, Store, View}
   alias Tightbeam.Harness.{CapacityProbe, Support}
-
-  @claude_harness Tightbeam.Harness.Claude.wire_name()
 
   def start_link(config) do
     db = config.db
@@ -14,6 +12,7 @@ defmodule Tightbeam.Capacity.Service do
            name: __MODULE__,
            task_supervisor: Tightbeam.TurnTaskSupervisor,
            entry: &Store.entry(db, &1),
+           eligible?: &eligible?(ProviderAccounts.get(db, &1)),
            collect: &collect(config, &1, &2)
          ) do
       {:ok, server} ->
@@ -34,10 +33,14 @@ defmodule Tightbeam.Capacity.Service do
   end
 
   def accounts(db) do
-    Enum.filter(ProviderAccounts.list(db), fn account ->
-      account["kind"] == "subscription" and account["loginState"] != "removed"
-    end)
+    Enum.filter(ProviderAccounts.list(db), &eligible?/1)
   end
+
+  defp eligible?(%{"kind" => "subscription", "loginState" => state}), do: state != "removed"
+  defp eligible?(_), do: false
+
+  def account_changed(account_id, reason),
+    do: Refresh.account_changed(__MODULE__, account_id, reason)
 
   def usage(db, server, mode) do
     case accounts(db) do
@@ -137,15 +140,11 @@ defmodule Tightbeam.Capacity.Service do
     end
   end
 
-  # A shared Claude login can live in an epoch directory after native sign-in.
-  defp read_only(
-         config,
-         %{"slot" => "shared", "harness" => @claude_harness, "provider" => provider} = account
-       ) do
+  defp read_only(config, %{"provider" => provider} = account) do
     case Credentials.account_target(config, account) do
       {:ok, %{target: target, home: home}} ->
         target = Map.put(target, :sh, config[:sh_out] || (&Support.system_cmd_out/1))
-        executable = Path.join(target.host_config[:cli_bin] || target.cli_bin, "tightbeam")
+        executable = Path.join(probe_bin_dir(target), "tightbeam")
         path = Credentials.credential_path(home, CapacityProbe.provider_atom(provider))
         CapacityProbe.read(target, executable, provider, path)
 
@@ -154,20 +153,10 @@ defmodule Tightbeam.Capacity.Service do
     end
   end
 
-  defp read_only(config, %{"slot" => "shared", "host" => host, "provider" => provider}) do
-    case Map.fetch(Placement.hosts(config.base_dir, config.db), host) do
-      {:ok, host_config} ->
-        target = %{host_config: host_config, sh: config[:sh_out] || (&Support.system_cmd_out/1)}
-        executable = host_config.cli_bin || Path.join([host_config.base_dir, "bin", "tightbeam"])
-        name = CapacityProbe.provider_atom(provider)
-        path = Credentials.credential_path(host_config.base_dir, host, name)
-        CapacityProbe.read(target, executable, provider, path)
+  defp probe_bin_dir(%{host_config: %{ssh: nil}, cli_bin: cli_bin}), do: cli_bin
 
-      :error ->
-        {:error, %{code: "HOST_UNREACHABLE"}}
-    end
-  end
+  defp probe_bin_dir(%{host_config: host}),
+    do: host[:cli_bin] || Path.join(host.base_dir, "bin")
 
-  defp read_only(_, _), do: {:error, %{code: "CREDENTIAL_STORE_BUSY"}}
   defp now, do: System.system_time(:millisecond)
 end

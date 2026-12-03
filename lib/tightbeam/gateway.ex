@@ -1997,7 +1997,9 @@ defmodule Tightbeam.Gateway do
     |> compile_handler_specs!()
   end
 
-  @direct_state_classes ~w(message.created transition.recorded tool_call.started tool_call.ended wake.fired turn.started turn.ended artifact.archived artifact.released decision_request.consumed decision_request.superseded decision_request.updated)
+  # Classes the runtime emits itself, outside any verb's declared effects,
+  # derived from the state resource declaration (priv/state_resources.json).
+  @direct_state_classes Tightbeam.StateResourceContract.direct_state_classes()
 
   @doc false
   @spec compile_handler_specs!(map()) ::
@@ -6141,7 +6143,10 @@ defmodule Tightbeam.Gateway do
                       {:error, {:codex_identity_projection_failed, _reason}} ->
                         loaded
 
-                      {:error, _reason} when harness == :antigravity or changed_account? or slot != "shared" ->
+                      {:error, _reason} when harness == :antigravity ->
+                        loaded
+
+                      {:error, _reason} when changed_account? or slot != "shared" ->
                         loaded
 
                       {:error, lost} ->
@@ -7950,8 +7955,32 @@ defmodule Tightbeam.Gateway do
     end
   end
 
+  defp onboard_antigravity_result(config, params) do
+    machine = params[:machine] || Placement.local_host_name()
+
+    with true <-
+           params[:phase] == "begin" and params[:kind] == "subscription" and
+             is_nil(params[:source]),
+         {:ok, target} <- Placement.account_target(config, machine),
+         {:ok, result} <- Tightbeam.Harness.Antigravity.native_onboarding(target) do
+      Map.put(result, :machine, machine)
+    else
+      false ->
+        %{code: "invalid_message", message: "Antigravity uses its native terminal sign-in."}
+
+      {:error, :unknown_host} ->
+        %{code: "unknown_host", message: "unknown onboarding machine"}
+
+      {:error, denial} ->
+        denial
+    end
+  end
+
   defp onboard_result(config, %{params: %{provider: command} = params} = call) do
     case Harness.onboarding_provider(command) do
+      {_provider, "antigravity-native-login"} ->
+        onboard_antigravity_result(config, params)
+
       {provider, ceremony} ->
         case params[:phase] do
           phase when phase in ["begin", "finish", "cancel"] ->
@@ -8608,7 +8637,7 @@ defmodule Tightbeam.Gateway do
   defp config_result(config, db, %{params: %{setting: "account-switching", action: action} = params})
        when action in ["get", "set"] do
     supported =
-      Enum.map([:openai, :anthropic], &Tightbeam.Credentials.account_harness/1)
+      Enum.map([:anthropic, :openai], &Tightbeam.Credentials.account_harness/1)
 
     selected = if params[:harness], do: [params.harness], else: supported
 

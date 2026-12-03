@@ -162,9 +162,13 @@ defmodule Tightbeam.RowDrivenWaitsTest do
              ])
 
     assert {:ok, _} = DB.query(ctx.db, "UPDATE wakes SET dueAt=2 WHERE wakeId=?1", [good.wake_id])
-    log = ExUnit.CaptureLog.capture_log(fn -> assert :ok = Wakes.fire_due(ctx.scheduler) end)
-    assert log =~ bad.wake_id
-    assert log =~ "dependency recognition deferred"
+
+    for _attempt <- 1..2 do
+      log = ExUnit.CaptureLog.capture_log(fn -> assert :ok = Wakes.fire_due(ctx.scheduler) end)
+      assert log =~ "dependency recognition deferred for #{bad.wake_id}:"
+      refute log =~ good.wake_id
+    end
+
     assert turn_count(ctx.db, good.wake_id) == 1
 
     assert {:ok, [["pending", "{}", nil]]} =

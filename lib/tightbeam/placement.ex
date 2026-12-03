@@ -34,14 +34,14 @@ defmodule Tightbeam.Placement do
        from Homes.project, env in the local Port).
      - remote: cmd is SSH-WRAPPED — ["ssh", dest, "exec", "env", "K=V"...,
        binary] — because a remote process ignores the local Port env, ALL
-       agent env (harness home var, TIGHTBEAM_URL, PATH with the
+       agent env (harness home var, PATH with the
        remote cli_bin) is embedded in the remote command line. The home var
        points at the REMOTE home path (remote base_dir). stderr_path stays
        LOCAL and unchanged: the Conn's `sh -c '... 2>>log'` wraps the ssh
        client, so remote stderr rides the ssh connection into the local log.
-       The advertised URL (config :tightbeam, :advertised_url) is used for
-       TIGHTBEAM_URL — never 127.0.0.1 — so the session-file-aware CLI reaches
-       the gateway over the network; the org token is never placed in remote env.
+       The CLI uses the advertised URL and session credential from each session's
+       marker. The launcher leaves explicit endpoint settings unset; the org token
+       is never placed in remote env.
 
   3. `deliver_home/3` — materialize the generic `{harness, machine}` home on
      the session's host. Regeneration owns only the rails artifact, projection
@@ -1464,7 +1464,6 @@ defmodule Tightbeam.Placement do
         [
           "TIGHTBEAM_HOME=#{host_config.base_dir}",
           "TIGHTBEAM_MACHINE=#{host}",
-          "TIGHTBEAM_URL=#{Application.fetch_env!(:tightbeam, :advertised_url)}",
           "PATH=#{path}",
           "TIGHTBEAM_LINEAGE=#{lineage}",
           # Unconditional on satellites: existence of the banked dir cannot be

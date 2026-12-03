@@ -36,6 +36,7 @@ pub(crate) enum Onboarding {
     CursorApiKey,
     OpenCodeGoKey,
     NamedOpenAiEndpoint,
+    AntigravityNativeLogin,
     #[cfg(test)]
     Fixture,
 }
@@ -48,6 +49,7 @@ impl Onboarding {
             "cursor-api-key" => Some(Self::CursorApiKey),
             "opencode-go-key" => Some(Self::OpenCodeGoKey),
             "named-openai-endpoint" => Some(Self::NamedOpenAiEndpoint),
+            "antigravity-native-login" => Some(Self::AntigravityNativeLogin),
             _ => None,
         }
     }

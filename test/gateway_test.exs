@@ -212,6 +212,7 @@ defmodule Tightbeam.GatewayTest do
     {:main_session_seed, "lib/tightbeam/wire/socket.ex", "Org.create_in_txn"},
     {:tour_guide_seed, "lib/tightbeam/first_run_tour.ex", "Org.create_in_txn"},
     {:typed_spawn, "lib/tightbeam/gateway.ex", "Org.create_in_txn"},
+    {:account_switching_setting, "lib/tightbeam/account_selection.ex", "Org.put_setting_in_txn"},
     {:default_setting, "lib/tightbeam/gateway.ex", "Org.put_setting_in_txn"},
     {:identity_repoint, "lib/tightbeam/gateway.ex", "Org.repoint_archetype_in_txn"}
   ]
@@ -7096,6 +7097,7 @@ defmodule Tightbeam.GatewayTest do
        ctx do
     base_dir = role_test_base("account-switching-warning")
     base_config = gateway_config(base_dir, ctx.db, 0)
+    :ok = Tightbeam.Schema.ensure_all(ctx.db, provider_accounts_enabled: true)
     config = Gateway.handlers(Map.put(base_config, :provider_accounts_enabled, true))["config"]
 
     hub = Tightbeam.Firehose.Hub
@@ -11993,14 +11995,70 @@ defmodule Tightbeam.GatewayTest do
     refute File.exists?(Path.join(destination_fixture, ".tightbeam-session"))
   end
 
-  test "an opted-in Antigravity move with missing profile paths refuses before SSH", ctx do
+  test "registered Antigravity onboarding provisions only an opted-in native begin", ctx do
+    base_dir = move_test_base(ctx.db, "antigravity-onboarding")
+    on_exit(fn -> File.rm_rf!(base_dir) end)
+
+    for key <- [:antigravity_interactive, :antigravity_cli, :antigravity_native_home] do
+      previous = Application.fetch_env(:tightbeam, key)
+      Application.delete_env(:tightbeam, key)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, original} -> Application.put_env(:tightbeam, key, original)
+          :error -> Application.delete_env(:tightbeam, key)
+        end
+      end)
+    end
+
+    %{binary: binary, home: home} = Tightbeam.Harness.Antigravity.managed_paths("/remote/tb")
+    parent = self()
+
+    config =
+      gateway_config(base_dir, ctx.db, 0)
+      |> Map.put(:harness_target_overrides, %{
+        antigravity_provision: fn "worker", %{binary: ^binary, home: ^home} ->
+          send(parent, :antigravity_provisioned)
+          {:ok, %{}}
+        end
+      })
+      |> Map.put(:sh, fn argv ->
+        assert "worker" in argv
+        {~s({"version":"1.5.22"}), 0}
+      end)
+
+    onboard = Gateway.handlers(config)["onboard"]
+
+    call = %{
+      origin: "user:flynn",
+      params: %{provider: "antigravity", machine: "worker", phase: "begin", kind: "subscription"}
+    }
+
+    assert Tightbeam.Harness.onboarding_provider("antigravity") ==
+             {:antigravity, "antigravity-native-login"}
+
+    assert %{code: "antigravity_interactive_disabled"} = onboard.(call)
+    refute_received :antigravity_provisioned
+
+    Application.put_env(:tightbeam, :antigravity_interactive, true)
+
+    assert %{code: "invalid_message"} = onboard.(put_in(call.params.phase, "finish"))
+    refute_received :antigravity_provisioned
+
+    assert %{status: "native_login", machine: "worker", binary: ^binary, home: ^home} =
+             onboard.(call)
+
+    assert_received :antigravity_provisioned
+  end
+
+  test "an opted-in Antigravity move with an incomplete override refuses before SSH", ctx do
     base_dir = move_test_base(ctx.db, "antigravity-incomplete-configuration")
     on_exit(fn -> File.rm_rf!(base_dir) end)
 
     for {key, value} <- [
           registry_routes: false,
           antigravity_interactive: true,
-          antigravity_cli: nil,
+          antigravity_cli: "/fixture/agy",
           antigravity_native_home: nil
         ] do
       previous = Application.fetch_env(:tightbeam, key)

@@ -131,7 +131,7 @@ defmodule Tightbeam.HarnessHealthTest do
   end
 
   test "legacy recovery can start before any provider-account tables exist" do
-    db = start_supervised!({DB, path: ":memory:", name: nil})
+    db = start_supervised!({DB, path: ":memory:", name: :legacy_account_recovery_db})
     :ok = Tightbeam.Schema.ensure_all(db, provider_accounts_enabled: false)
 
     assert {:ok, []} =

@@ -1,7 +1,7 @@
 defmodule Tightbeam.HarnessHealth.ModelRateLimitTest do
   use Tightbeam.TestCase, async: false
 
-  alias Tightbeam.{ConditionFacts, DB, HarnessHealth, HarnessProcess, Ledger, Model, Org}
+  alias Tightbeam.{ConditionFacts, DB, HarnessHealth, HarnessProcess, Ledger, Model, Org, ProviderAccounts}
   alias Tightbeam.Harness.FailureEvidence
   alias Tightbeam.HarnessHealth.ModelRateLimit
 

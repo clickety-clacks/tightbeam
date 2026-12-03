@@ -5,6 +5,9 @@ defmodule Tightbeam.AccountSelection do
   alias Tightbeam.DB.Txn
   alias Tightbeam.HarnessHealth.{RecoverySchedule, RecoveryScheduler}
 
+  @fresh_ms 30 * 60 * 1_000
+  @capacity_service Application.compile_env!(:tightbeam, :account_capacity_service)
+
   @fence_callbacks Application.compile_env!(:tightbeam, :account_fence_probe_callbacks)
 
   defp fence_callback(key, args) do
@@ -205,7 +208,7 @@ defmodule Tightbeam.AccountSelection do
     if Txn.changes(txn) == 1 do
       Txn.handoff(
         txn,
-        Tightbeam.Capacity.Service,
+        @capacity_service,
         {:account_changed, account_id, :limit_observed}
       )
     end

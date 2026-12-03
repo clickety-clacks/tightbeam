@@ -161,9 +161,11 @@ defmodule Tightbeam.LaneManager do
                  settlement_reservation: token,
                  settlement_owner: owner
                ) do
-            {:ok, pid} -> {:ok, pid, token}
-            {:error, {:already_started, _pid}} -> {:error, :reservation_lost}
-            {:error, _reason} -> {:error, :reservation_lost}
+            {:ok, pid} ->
+              {:ok, pid, token}
+
+            {:error, _reason} ->
+              {:error, :reservation_lost}
           end
       end
 
@@ -210,23 +212,33 @@ defmodule Tightbeam.LaneManager do
   end
 
   def handle_info({:DOWN, ref, :process, _pid, reason}, %{park_recovery: ref} = state) do
-    Logger.error("failed park recovery task exited: #{inspect(reason)}")
+    log_failure("failed park recovery task exited", "exit", reason)
     {:noreply, %{state | park_recovery: nil}}
   end
 
   def handle_info({ref, result}, state) when is_map_key(state.reaping, ref) do
     Process.demonitor(ref, [:flush])
-    if match?({:ok, [_ | _]}, result), do: republish_terminals(state, false)
+
+    case result do
+      {:ok, [_ | _]} -> republish_terminals(state, false)
+      {:error, reason} -> log_failure("lane repair task failed", "error", reason)
+      _ -> :ok
+    end
+
     {:noreply, %{state | reaping: Map.delete(state.reaping, ref)}}
   end
 
-  def handle_info({:DOWN, ref, :process, pid, _reason}, state) do
+  def handle_info({:DOWN, ref, :process, pid, reason}, state) do
     case Map.pop(state.lanes, pid) do
       {{^ref, key, _seq}, lanes} ->
         state = %{state | lanes: lanes}
         {:noreply, repair_lane(state, key)}
 
       _ ->
+        if reason != :normal and Map.has_key?(state.reaping, ref) do
+          log_failure("lane repair task exited", "exit", reason)
+        end
+
         {:noreply, %{state | reaping: Map.delete(state.reaping, ref)}}
     end
   end
@@ -248,11 +260,7 @@ defmodule Tightbeam.LaneManager do
       fn session_key, acc ->
         active? =
           Enum.any?(acc.lanes, fn {_pid, {_ref, key, seq}} ->
-            key == session_key and not is_nil(seq) and
-              match?(
-                {:ok, [["running"]]},
-                DB.query(state.db, "SELECT status FROM turns WHERE seq=?1", [seq])
-              )
+            key == session_key and not is_nil(seq) and running_turn?(state.db, seq)
           end)
 
         if detect and active? do
@@ -262,6 +270,20 @@ defmodule Tightbeam.LaneManager do
         end
       end
     )
+  end
+
+  defp running_turn?(db, seq) do
+    case DB.query(db, "SELECT status FROM turns WHERE seq=?1", [seq]) do
+      {:ok, [["running"]]} ->
+        true
+
+      {:error, reason} ->
+        log_failure("could not read the running turn status", "error", reason)
+        false
+
+      _ ->
+        false
+    end
   end
 
   defp recover_failed_parks(%{park_recovery: nil} = state) do
@@ -323,10 +345,20 @@ defmodule Tightbeam.LaneManager do
   end
 
   defp start_lane(state, session_key, extra \\ []) do
-    DynamicSupervisor.start_child(
-      state.lane_sup,
-      {SessionLane, lane_opts(state, session_key, extra)}
-    )
+    case DynamicSupervisor.start_child(
+           state.lane_sup,
+           {SessionLane, lane_opts(state, session_key, extra)}
+         ) do
+      {:error, {:already_started, _pid}} = result ->
+        result
+
+      {:error, reason} = result ->
+        log_failure("could not start session lane", "error", reason)
+        result
+
+      result ->
+        result
+    end
   catch
     # The root supervisor owns recovery of this shared dependency. A lane
     # monitor may arrive during its restart; do not crash the manager too.
@@ -348,6 +380,60 @@ defmodule Tightbeam.LaneManager do
       before_turn: state.before_turn
     ] ++ extra
   end
+
+  defp log_failure(operation, kind, reason) do
+    Logger.error("#{operation}: #{kind} #{failure_detail(reason)}")
+  end
+
+  defp failure_detail({reason, {GenServer, :call, _arguments}}), do: failure_detail(reason)
+
+  defp failure_detail({reason, [{module, function, _, _} | _]})
+       when is_atom(module) and is_atom(function),
+       do: failure_detail(reason)
+
+  defp failure_detail(%MatchError{term: {:error, reason}}),
+    do: "MatchError: #{failure_detail(reason)}"
+
+  defp failure_detail(%CaseClauseError{term: {:error, reason}}),
+    do: "CaseClauseError: #{failure_detail(reason)}"
+
+  defp failure_detail({:shutdown, reason}), do: "shutdown: #{failure_detail(reason)}"
+
+  defp failure_detail({:failed_to_start_child, _child, reason}),
+    do: "failed_to_start_child: #{failure_detail(reason)}"
+
+  defp failure_detail(%DB.Error{message: message}) when is_binary(message),
+    do: "Tightbeam.DB.Error: #{failure_detail(message)}"
+
+  defp failure_detail(%type{}) when type in [DB.Timeout, DB.Overloaded, DB.DeadlineExceeded],
+    do: "#{inspect(type)}: #{Exception.message(struct(type))}"
+
+  defp failure_detail(%{__exception__: true, __struct__: type}),
+    do: "#{inspect(type)} (no explicit diagnostic message)"
+
+  defp failure_detail(%{code: code}) when is_atom(code),
+    do: "#{code} (diagnostic text omitted)"
+
+  defp failure_detail({kind, _context}) when is_atom(kind), do: Atom.to_string(kind)
+  defp failure_detail(reason) when is_atom(reason), do: Atom.to_string(reason)
+
+  # SQLite's fixed errors and identifier-only diagnostics carry no row data.
+  defp failure_detail(reason)
+       when reason in [
+              "database is locked",
+              "database table is locked",
+              "database disk image is malformed",
+              "disk I/O error"
+            ],
+       do: reason
+
+  defp failure_detail(reason) when is_binary(reason) and byte_size(reason) <= 256 do
+    if Regex.match?(~r/\Ano such (table|column): [a-zA-Z_][a-zA-Z_0-9.]*\z/, reason),
+      do: reason,
+      else: "unclassified failure (no safe diagnostic message)"
+  end
+
+  defp failure_detail(_reason), do: "unclassified failure (no safe diagnostic message)"
 
   defp schedule(interval), do: Process.send_after(self(), :tick, interval)
 end
