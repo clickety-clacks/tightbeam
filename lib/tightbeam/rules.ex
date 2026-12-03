@@ -393,8 +393,7 @@ defmodule Tightbeam.Rules do
           end)
         rescue
           error ->
-            require Logger
-            Logger.warning("rule file #{path} unavailable: #{Exception.message(error)}")
+            log_rule_load_failure("rule file load unavailable", error)
 
             affected =
               case File.read(path) do
@@ -416,11 +415,22 @@ defmodule Tightbeam.Rules do
                           MapSet.to_list(verbs)
                       end
 
-                    _ ->
+                    {:error, reason} ->
+                      unless match?(%Toml.Error{reason: ^reason}, error) do
+                        log_rule_warning("rule file scope readback decode failed: invalid TOML")
+                      end
+
                       MapSet.to_list(verbs)
                   end
 
-                _ ->
+                {:error, reason} ->
+                  unless match?(
+                           %File.Error{action: "read file", path: ^path, reason: ^reason},
+                           error
+                         ) do
+                    log_rule_warning("rule file scope readback failed: File.Error: #{reason}")
+                  end
+
                   MapSet.to_list(verbs)
               end
 
@@ -541,7 +551,10 @@ defmodule Tightbeam.Rules do
         rescue
           error ->
             require Logger
-            Logger.warning("rule #{rule.name} unavailable: #{Exception.message(error)}")
+
+            Logger.warning(
+              "rule #{rule.name} unavailable: #{inspect(error.__struct__)}: #{Exception.message(error)}"
+            )
 
             record_unavailable_verb(%{
               verb: rule.verb,
@@ -1608,7 +1621,7 @@ defmodule Tightbeam.Rules do
     loaded
   rescue
     error ->
-      Logger.warning("built-in default rule #{name} unavailable: #{Exception.message(error)}")
+      log_rule_load_failure("built-in default rule #{name} load unavailable", error)
       []
   end
 
@@ -2352,7 +2365,7 @@ defmodule Tightbeam.Rules do
         compile_file!(manifest, contents, path, valid_verbs, base_dir, identity_manifest_sha)
 
       {:error, error} ->
-        raise ArgumentError, "#{path}: invalid TOML: #{inspect(error)}"
+        raise %Toml.Error{reason: error, message: "#{path}: invalid TOML: #{inspect(error)}"}
     end
   end
 
@@ -3805,6 +3818,16 @@ defmodule Tightbeam.Rules do
   defp log_rule_failure(message, reason) do
     log_rule_warning("#{message}: #{ErrorDiagnostic.safe_log_summary(reason)}")
   end
+
+  defp log_rule_load_failure(message, %File.Error{reason: reason}) when is_atom(reason) do
+    log_rule_warning("#{message}: File.Error: #{reason}")
+  end
+
+  defp log_rule_load_failure(message, %Toml.Error{}) do
+    log_rule_warning("#{message}: Toml.Error: invalid TOML")
+  end
+
+  defp log_rule_load_failure(message, error), do: log_rule_failure(message, error)
 
   defp log_rule_warning(message) do
     require Logger

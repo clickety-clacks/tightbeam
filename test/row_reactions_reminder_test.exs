@@ -131,15 +131,16 @@ defmodule Tightbeam.RowReactionsReminderTest do
 
       log = ExUnit.CaptureLog.capture_log(fn -> assert [] = load(ctx) end)
 
-      assert log =~ "rule file #{reminder} unavailable: #{reminder}: unknown root keys: reminder"
-      assert log =~ "rule file #{unknown} unavailable: #{unknown}: unknown root keys: bogus"
+      assert length(Regex.scan(~r/rule file load unavailable: ArgumentError/, log)) == 2
+      refute log =~ reminder
+      refute log =~ unknown
       assert Rules.reaction_plans(completed_event(), facts()) == []
     end
 
     test "a file mixing a reaction and a reminder is refused, not half-loaded", ctx do
       put_file(ctx, "mixed.toml", @plain <> "\n" <> plain_reaction())
       log = ExUnit.CaptureLog.capture_log(fn -> assert [] = load(ctx) end)
-      assert log =~ "unknown root keys: reminder"
+      assert log =~ "rule file load unavailable: ArgumentError: invalid argument"
     end
 
     test "an ordinary reaction file loads and plans as before", ctx do

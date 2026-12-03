@@ -265,8 +265,12 @@ defmodule Tightbeam.RulesTest do
     put_rule(ctx, rule("deny-post", "post", "caller.origin_class", "eq", "user"))
     error = assert_unavailable(ctx, fn -> Rules.load!(ctx.base_dir, ["post", "status"]) end)
 
-    assert error.message =~ "rule file #{path} unavailable"
-    assert error.message =~ "invalid TOML"
+    assert error.message =~ "rule file load unavailable: Toml.Error: invalid TOML"
+    refute error.message =~ "rule file scope readback decode failed"
+    refute error.message =~ path
+
+    assert %{unavailable_verbs: [_, _] = unavailable} = Rules.status()
+    assert Enum.all?(unavailable, &(&1.reason =~ "#{path}: invalid TOML"))
     assert {:deny, %{code: "rule_unavailable"}} = Rules.evaluate(ctx.db, call())
 
     assert {:deny, %{code: "rule_unavailable"}} =
@@ -282,9 +286,12 @@ defmodule Tightbeam.RulesTest do
     for {contents, reason} <- cases do
       path = put_raw(ctx, contents)
       error = assert_unavailable(ctx, fn -> Rules.load!(ctx.base_dir, ["post"]) end)
-      assert error.message =~ path
-      assert error.message =~ reason
-      refute error.message =~ "rule #"
+      assert error.message =~ "rule file load unavailable: ArgumentError: invalid argument"
+      refute error.message =~ path
+      assert %{unavailable_verbs: [%{name: "<file>", reason: stored_reason}]} = Rules.status()
+      assert stored_reason =~ path
+      assert stored_reason =~ reason
+      refute stored_reason =~ "rule #"
     end
   end
 
@@ -1235,9 +1242,18 @@ defmodule Tightbeam.RulesTest do
 
     put_raw(ctx, String.replace(shipped, "external_producer = true", "external_producer = false"))
 
-    assert_unavailable(ctx, ~r/F1 unsatisfied verdict gate/, fn ->
-      Rules.load!(ctx.base_dir, Map.keys(ctx.handlers))
-    end)
+    %{message: log} =
+      assert_unavailable(ctx, ~r/F1 unsatisfied verdict gate/, fn ->
+        Rules.load!(ctx.base_dir, Map.keys(ctx.handlers))
+      end)
+
+    assert log =~ "rule completion-requires-review unavailable: ArgumentError:"
+
+    assert %{unavailable_verbs: [%{name: "completion-requires-review", reason: graph_reason}]} =
+             Rules.status()
+
+    assert graph_reason =~ "F1 unsatisfied verdict gate"
+    refute graph_reason =~ "ArgumentError"
 
     assigned =
       shipped

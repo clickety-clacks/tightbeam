@@ -308,7 +308,11 @@ defmodule Tightbeam.RailScopeRulesTest do
     )
 
     log = ExUnit.CaptureLog.capture_log(fn -> load_rules!(ctx.base_dir) end)
-    assert log =~ "claimed by multiple kungfu receipts"
+    assert log =~ "rule file load unavailable: ArgumentError: invalid argument"
+    refute log =~ "claimed by multiple kungfu receipts"
+
+    assert %{unavailable_verbs: unavailable} = Rules.status()
+    assert Enum.any?(unavailable, &(&1.reason =~ "claimed by multiple kungfu receipts"))
 
     assert {:deny, %{code: "rule_unavailable"}} =
              Rules.evaluate(

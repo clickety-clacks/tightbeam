@@ -415,6 +415,25 @@ defmodule Tightbeam.RuleFailureLogTest do
     refute log =~ ctx.dir
   end
 
+  test "a rule file read failure keeps the refusal and logs the cause once", ctx do
+    path = Path.join(ctx.dir, "identity/rules/#{@private_value}.toml")
+    File.mkdir!(path)
+
+    log =
+      capture_log(fn ->
+        assert [] = Rules.load!(ctx.dir, ["post"])
+      end)
+
+    assert log =~ "rule file load unavailable: File.Error: eisdir"
+    refute log =~ "rule file scope readback failed"
+    refute log =~ @private_value
+    refute log =~ ctx.dir
+
+    assert %{unavailable_verbs: [%{verb: "post", reason: reason}]} = Rules.status()
+    assert reason =~ path
+    assert {:deny, %{code: "rule_unavailable"}} = Rules.evaluate(ctx.db, call("post", %{}))
+  end
+
   test "a failed caller candidate query keeps the original queued-turn caller", ctx do
     transition = seed_queue_transition(ctx.db)
 
