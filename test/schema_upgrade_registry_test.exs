@@ -75,4 +75,51 @@ defmodule Tightbeam.SchemaUpgradeRegistryTest do
       Schema.qualify_guard_stamp!(%{expected_schema: nil}, [["unknown"]])
     end
   end
+
+  test "registered transitions run from the declared predecessor in chain order" do
+    first = step(:first, "v1", "v2")
+    second = step(:second, "v2", "v3")
+
+    assert Enum.map(UpgradeRegistry.order!([second, first], %{global: "v1"}), & &1.id) ==
+             [:first, :second]
+  end
+
+  test "a registered domain rejects duplicate IDs, forks, gaps and cycles" do
+    first = step(:first, "v1", "v2")
+
+    for {message, second} <- [
+          {~r/duplicate upgrade step ID/, step(:first, "v2", "v3")},
+          {~r/fork in upgrade domain/, step(:second, "v1", "v3")},
+          {~r/unreachable upgrade predecessor/, step(:second, "v3", "v4")},
+          {~r/cycle in upgrade chain/, step(:second, "v2", "v1")}
+        ] do
+      assert_raise ArgumentError, message, fn ->
+        UpgradeRegistry.order!([first, second], %{global: "v1"})
+      end
+    end
+  end
+
+  test "a named domain requires a flag or optional component, and every step declares downgrade behaviour" do
+    global = step(:update, "v1", "v2")
+    local = Map.put(global, :domain, :optional)
+
+    assert_raise ArgumentError, ~r/named conditional domain/, fn ->
+      UpgradeRegistry.order!([local], %{optional: "v1"})
+    end
+
+    assert_raise ArgumentError, ~r/invalid registered upgrade step/, fn ->
+      UpgradeRegistry.order!([Map.delete(global, :previous_release)], %{global: "v1"})
+    end
+  end
+
+  defp step(id, predecessor, target) do
+    %{
+      id: id,
+      predecessor: predecessor,
+      target: target,
+      phase: :upgrade,
+      transformation: {Schema, :qualify_guard_stamp!},
+      previous_release: :refuses_to_start
+    }
+  end
 end
