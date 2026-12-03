@@ -330,12 +330,17 @@ defmodule Tightbeam.ErrorDiagnostic do
     "noconnection" => "node connection lost",
     "noproc" => "process unavailable",
     "normal" => "process exited normally",
+    "referenced" => "references still exist",
     "shutdown" => "process shut down",
     "timeout" => "operation timed out"
   }
 
   @doc "Render a log summary from exception classes and recognized reason codes."
   def log_summary(kind, %MatchError{term: {:error, %{__exception__: true} = cause}}) do
+    "#{kind} MatchError, caused by #{log_summary(:error, cause)}"
+  end
+
+  def log_summary(kind, %MatchError{term: {:error, cause}}) when is_atom(cause) do
     "#{kind} MatchError, caused by #{log_summary(:error, cause)}"
   end
 
@@ -366,6 +371,7 @@ defmodule Tightbeam.ErrorDiagnostic do
 
   defp log_exception_description("database is locked"), do: "database is locked"
   defp log_exception_description("database table is locked"), do: "database table is locked"
+  defp log_exception_description("interrupted"), do: "operation interrupted"
   defp log_exception_description("UNIQUE constraint failed" <> _), do: "unique constraint failed"
 
   defp log_exception_description("FOREIGN KEY constraint failed"),

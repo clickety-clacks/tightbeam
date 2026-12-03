@@ -195,7 +195,12 @@ defmodule Tightbeam.DBObservation do
         case response do
           {{:error, %{message: message}}, _} when is_binary(message) ->
             if String.contains?(message, "readonly") do
-              Logger.warning("database query rerouted to owner: sqlite_readonly")
+              cause =
+                if message == "attempt to write a readonly database",
+                  do: "sqlite_readonly",
+                  else: sqlite_class({:error, message})
+
+              Logger.warning("database query rerouted to owner: #{cause}")
               owner_request(server, request, envelope, remaining(envelope))
             else
               response

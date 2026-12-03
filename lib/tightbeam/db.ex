@@ -1790,9 +1790,11 @@ defmodule Tightbeam.DB do
       kind, reason ->
         case load do
           {:failed, load_kind, load_reason, _stacktrace} ->
+            load_cause = ErrorDiagnostic.log_summary(load_kind, load_reason)
+            disable_cause = ErrorDiagnostic.log_summary(kind, reason)
+
             Logger.warning(
-              "SQLite extension load and disable both failed: load #{cleanup_class(load_kind, load_reason)}, " <>
-                "disable #{cleanup_class(kind, reason)}"
+              "SQLite extension load and disable both failed: load #{load_cause}, disable #{disable_cause}"
             )
 
           :ok ->

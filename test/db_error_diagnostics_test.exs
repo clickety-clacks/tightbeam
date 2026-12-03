@@ -2,7 +2,7 @@ defmodule Tightbeam.DBErrorDiagnosticsTest do
   use Tightbeam.TestCase, async: false
 
   alias Exqlite.Sqlite3
-  alias Tightbeam.{DB, Dispatch, DispatchAudit, Ledger, Model, Org}
+  alias Tightbeam.{DB, Dispatch, DispatchAudit, ErrorDiagnostic, Ledger, Model, Org}
 
   @secret "tbs_synthetic_test_secret"
   @private_text "unlabelled private message"
@@ -146,7 +146,7 @@ defmodule Tightbeam.DBErrorDiagnosticsTest do
   end
 
   @tag :tmp_dir
-  test "the read-only reader reroute records its cause and returns the owner result", %{
+  test "reader reroutes distinguish read-only failures from other errors", %{
     db: db,
     tmp_dir: tmp
   } do
@@ -173,6 +173,14 @@ defmodule Tightbeam.DBErrorDiagnosticsTest do
                       "database query rerouted to owner: sqlite_readonly"}
 
       assert {:ok, [[7]]} = DB.transaction(db, &DB.Txn.q(&1, "SELECT id FROM reroute_rows"))
+
+      invalid_path = "readonly #{@secret}"
+
+      assert {:error, %DB.Error{message: message}} =
+               DB.query(db, "SELECT json_extract('{}', ?1)", [invalid_path])
+
+      assert message =~ invalid_path
+      assert_receive {:diagnostic_log, ^caller, "database query rerouted to owner: sqlite_error"}
     after
       :persistent_term.put({DB, db}, [])
     end
@@ -200,7 +208,31 @@ defmodule Tightbeam.DBErrorDiagnosticsTest do
     caller = self()
 
     assert_receive {:diagnostic_log, ^caller,
-                    "database reader query failed before deadline reply: error Tightbeam.DB.Error: exception raised"}
+                    "database reader query failed before deadline reply: error Tightbeam.DB.Error: operation interrupted"}
+  end
+
+  test "wrapped extension disable errors retain the native reason" do
+    {:ok, conn} = Sqlite3.open(":memory:")
+    on_exit(fn -> Sqlite3.close(conn) end)
+    :ok = Sqlite3.enable_load_extension(conn, true)
+
+    load_error =
+      assert_raise DB.Error, fn ->
+        DB.run_query(conn, "SELECT load_extension(?1)", [@secret])
+      end
+
+    assert ErrorDiagnostic.log_summary(:error, load_error) ==
+             "error Tightbeam.DB.Error: exception raised"
+
+    :ok = Sqlite3.close(conn)
+
+    disable_error =
+      assert_raise MatchError, fn ->
+        :ok = Sqlite3.enable_load_extension(conn, false)
+      end
+
+    assert ErrorDiagnostic.log_summary(:error, disable_error) ==
+             "error MatchError, caused by error connection_closed: connection closed"
   end
 
   for {operation, size} <- [{:clear, 2}, {:eviction, 64}] do
@@ -304,8 +336,8 @@ defmodule Tightbeam.DBErrorDiagnosticsTest do
   end
 
   for {name, outcome, primary_class} <- [
-        {:rejected, {:error, {:shutdown, @secret}},
-         "rejected (error shutdown: process shut down)"},
+        {:referenced, {:error, {:referenced, [%{kind: "session", session_key: @secret}]}},
+         "rejected (error referenced: references still exist)"},
         {:invalid, {:unexpected, @secret}, "invalid_reference_fence_check"},
         {:raised, :raise, "ArgumentError"}
       ] do
