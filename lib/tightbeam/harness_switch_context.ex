@@ -1618,7 +1618,7 @@ defmodule Tightbeam.HarnessSwitchContext do
   end
 
   defp compactor_model_available(db, host, harness, model, %{account_id: id}) do
-    if HarnessHealth.ModelRateLimit.account_held?(
+    if Tightbeam.ModelLimitReads.account_held?(
          db,
          harness.wire_name(),
          host,

@@ -3021,6 +3021,34 @@ defmodule Tightbeam.Schema do
     end)
   end
 
+  defp ensure_account_selection_schema(db) do
+    DB.execute(db, """
+    CREATE TABLE IF NOT EXISTS account_turn_limit_attempts (
+      failedTurnSeq INTEGER PRIMARY KEY REFERENCES turns(seq),
+      standingId TEXT NOT NULL,
+      redeliveryTurnSeq INTEGER UNIQUE REFERENCES turns(seq)
+    );
+    CREATE TABLE IF NOT EXISTS account_recovery_due (
+      accountId TEXT PRIMARY KEY REFERENCES provider_accounts(id),
+      requestedAt INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS account_fence_probe_runs (
+      accountId TEXT PRIMARY KEY REFERENCES provider_accounts(id),
+      token TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS account_login_failures (
+      failureId TEXT PRIMARY KEY,
+      accountId TEXT NOT NULL REFERENCES provider_accounts(id),
+      signedInAt INTEGER,
+      observedAt INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS account_reset_trials (
+      accountId TEXT PRIMARY KEY REFERENCES provider_accounts(id),
+      firstTurnSeq INTEGER UNIQUE REFERENCES turns(seq)
+    );
+    """)
+  end
+
   @spec ensure_all(DB.server(), keyword()) :: :ok
   def ensure_all(db, opts \\ []) do
     # All delegates receive this boot-only context, including queries, module
@@ -3258,7 +3286,7 @@ defmodule Tightbeam.Schema do
       :ok = Tightbeam.ProviderAccounts.ensure_home_schema(db)
       :ok = Tightbeam.ProviderAccounts.ensure_pointer_schema(db)
       :ok = Tightbeam.HarnessHealth.ModelRateLimit.ensure_account_schema(db)
-      :ok = Tightbeam.AccountSelection.ensure_schema(db)
+      :ok = ensure_account_selection_schema(db)
       :ok = Tightbeam.CoordinatorHoldDecisions.ensure_account_schema(db)
       :ok = Tightbeam.HarnessProcess.ensure_route_park_schema(db)
     end

@@ -8,34 +8,6 @@ defmodule Tightbeam.AccountSelection do
   @fresh_ms 30 * 60 * 1_000
   @automatic_switching_harnesses ~w(claude codex)
 
-  def ensure_schema(db) do
-    DB.execute(db, """
-    CREATE TABLE IF NOT EXISTS account_turn_limit_attempts (
-      failedTurnSeq INTEGER PRIMARY KEY REFERENCES turns(seq),
-      standingId TEXT NOT NULL,
-      redeliveryTurnSeq INTEGER UNIQUE REFERENCES turns(seq)
-    );
-    CREATE TABLE IF NOT EXISTS account_recovery_due (
-      accountId TEXT PRIMARY KEY REFERENCES provider_accounts(id),
-      requestedAt INTEGER NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS account_fence_probe_runs (
-      accountId TEXT PRIMARY KEY REFERENCES provider_accounts(id),
-      token TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS account_login_failures (
-      failureId TEXT PRIMARY KEY,
-      accountId TEXT NOT NULL REFERENCES provider_accounts(id),
-      signedInAt INTEGER,
-      observedAt INTEGER NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS account_reset_trials (
-      accountId TEXT PRIMARY KEY REFERENCES provider_accounts(id),
-      firstTurnSeq INTEGER UNIQUE REFERENCES turns(seq)
-    );
-    """)
-  end
-
   def setting_key(harness), do: "account-switching:" <> harness
   def automatic_switching_harnesses, do: @automatic_switching_harnesses
 

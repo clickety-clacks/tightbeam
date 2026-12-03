@@ -3,7 +3,7 @@ defmodule Tightbeam.HarnessHealth.CompactionObservation do
 
   alias Tightbeam.DB
   alias Tightbeam.DB.Txn
-  alias Tightbeam.HarnessHealth.ModelRateLimit
+  alias Tightbeam.ModelLimitReads
 
   @ddl """
   CREATE TABLE IF NOT EXISTS harness_compaction_observations (
@@ -44,7 +44,7 @@ defmodule Tightbeam.HarnessHealth.CompactionObservation do
 
   def recent(db, harness, host, earliest, account_id \\ nil) do
     {joins, filter, args} =
-      if ModelRateLimit.account_schema?(db) do
+      if ModelLimitReads.account_schema?(db) do
         {
           """
           LEFT JOIN harness_model_rate_limits held ON held.compactionAttemptKey=observation.attemptKey

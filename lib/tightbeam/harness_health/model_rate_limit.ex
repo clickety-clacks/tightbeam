@@ -56,16 +56,6 @@ defmodule Tightbeam.HarnessHealth.ModelRateLimit do
     """)
   end
 
-  def account_schema?(db) do
-    case DB.query(
-           db,
-           "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='harness_model_rate_limit_accounts'"
-         ) do
-      {:ok, [[1]]} -> true
-      {:ok, []} -> false
-    end
-  end
-
   @doc "Record one model-scoped limit."
   @spec record_in_txn(Txn.t(), map()) :: :ok | :recorded | :duplicate
   def record_in_txn(%Txn{} = txn, input) do
@@ -96,7 +86,7 @@ defmodule Tightbeam.HarnessHealth.ModelRateLimit do
         )
 
         if Txn.changes(txn) == 1 do
-          if account_schema?(txn) do
+          if Tightbeam.ModelLimitReads.account_schema?(txn) do
             Txn.q(
               txn,
               """
@@ -138,7 +128,7 @@ defmodule Tightbeam.HarnessHealth.ModelRateLimit do
         )
 
         if Txn.changes(txn) == 1 do
-          if account_schema?(txn) do
+          if Tightbeam.ModelLimitReads.account_schema?(txn) do
             Txn.q(
               txn,
               """
@@ -169,7 +159,7 @@ defmodule Tightbeam.HarnessHealth.ModelRateLimit do
   @doc "Release every held record for the model a normal turn just answered on."
   @spec release_in_txn(Txn.t(), String.t(), String.t(), integer()) :: non_neg_integer()
   def release_in_txn(%Txn{} = txn, harness, host, turn_seq) do
-    if account_schema?(txn) do
+    if Tightbeam.ModelLimitReads.account_schema?(txn) do
       release_scoped_in_txn(txn, harness, host, turn_seq)
     else
       release_legacy_in_txn(txn, harness, host, turn_seq)
@@ -245,24 +235,6 @@ defmodule Tightbeam.HarnessHealth.ModelRateLimit do
         0
     end
   end
-
-  def account_held?(db, harness, host, model, account_id) when is_binary(account_id) do
-    {:ok, rows} =
-      DB.query(
-        db,
-        """
-        SELECT 1 FROM harness_model_rate_limits held
-        JOIN harness_model_rate_limit_accounts scope ON scope.limitId=held.id
-        WHERE held.harness=?1 AND held.host=?2 AND held.model=?3
-          AND scope.accountId=?4 AND held.releasedAt IS NULL LIMIT 1
-        """,
-        [harness, host, model, account_id]
-      )
-
-    rows != []
-  end
-
-  def account_held?(_db, _harness, _host, _model, _account_id), do: false
 
   @doc "Held (unreleased) model-scoped records on one harness and host."
   @spec held(DB.server(), String.t(), String.t()) :: [map()]

@@ -3617,7 +3617,7 @@ defmodule Tightbeam.Wakes do
       # pending prompt on its next normal turn. Keep other sessions gated on
       # recovery of the source route; this does not resolve that shared incident.
       model_hold_filter =
-        if Tightbeam.HarnessHealth.ModelRateLimit.account_schema?(txn) do
+        if Tightbeam.ModelLimitReads.account_schema?(txn) do
           """
           AND NOT EXISTS (
             SELECT 1 FROM harness_model_rate_limits held

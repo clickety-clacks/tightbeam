@@ -196,7 +196,7 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
     assert reconcile(ctx, @at + 1) == nil
     assert requests(ctx) == []
     assert [%{status: "withdrawn"}] = requests(ctx, "all")
-    assert ModelRateLimit.account_held?(ctx.db, "claude", "build-host", @model, first)
+    assert Tightbeam.ModelLimitReads.account_held?(ctx.db, "claude", "build-host", @model, first)
   end
 
   @tag provider_accounts: true

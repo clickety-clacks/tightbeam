@@ -553,7 +553,7 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
     catalog = Archetypes.all()
 
     {serving_join, scope_join, scope_filter} =
-      if Tightbeam.HarnessHealth.ModelRateLimit.account_schema?(txn) do
+      if Tightbeam.ModelLimitReads.account_schema?(txn) do
         {
           "LEFT JOIN account_serving serving ON serving.harness=s.harness AND serving.host=s.host",
           "LEFT JOIN harness_model_rate_limit_accounts scope ON scope.limitId=held.id",

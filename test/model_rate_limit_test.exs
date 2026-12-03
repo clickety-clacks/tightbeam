@@ -169,8 +169,8 @@ defmodule Tightbeam.HarnessHealth.ModelRateLimitTest do
                observed_at: now
              })
 
-    assert ModelRateLimit.account_held?(db, "claude", "testhost", model, first)
-    refute ModelRateLimit.account_held?(db, "claude", "testhost", model, second)
+    assert Tightbeam.ModelLimitReads.account_held?(db, "claude", "testhost", model, first)
+    refute Tightbeam.ModelLimitReads.account_held?(db, "claude", "testhost", model, second)
 
     assert %{model: ^model} =
              HarnessHealth.compactor_observation(db, "claude", "testhost", now, first)

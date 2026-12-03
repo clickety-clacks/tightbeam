@@ -493,7 +493,7 @@ defmodule Tightbeam.HarnessSwitchContextTest do
     assert {:ok, {:ok, 2}} = ProviderAccounts.use_account(db, other, 1)
     assert compact_history(plan).outcome == "compacted"
     assert_received {:account_compaction, ^other, ^other, ^model}
-    assert ModelRateLimit.account_held?(db, "codex", host, model, first)
+    assert Tightbeam.ModelLimitReads.account_held?(db, "codex", host, model, first)
   end
 
   test "destination allowance tracks the captured instructions, tools, and actual current input" do
@@ -616,7 +616,7 @@ defmodule Tightbeam.HarnessSwitchContextTest do
     host = Tightbeam.Placement.local_host_name()
     db = start_supervised!({Tightbeam.DB, path: ":memory:", name: nil})
     :ok = Tightbeam.Schema.ensure_all(db, provider_accounts_enabled: false)
-    refute Tightbeam.HarnessHealth.ModelRateLimit.account_schema?(db)
+    refute Tightbeam.ModelLimitReads.account_schema?(db)
 
     catalog = %{
       "codex" => {[catalog_entry("gpt-6-luna", :openai)], :fresh},
