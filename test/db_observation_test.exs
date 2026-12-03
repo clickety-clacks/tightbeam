@@ -202,7 +202,10 @@ defmodule Tightbeam.DBObservationTest do
 
     events =
       for _ <- 1..6 do
-        assert_receive {:diagnostic, %{operation: "db.transaction"} = event}, 1_000
+        assert_receive {:diagnostic, %{operation: "db.transaction", event: kind} = event}
+                       when kind in ["db_server_completed", "db_caller_completed"],
+                       1_000
+
         event
       end
 
