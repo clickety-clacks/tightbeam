@@ -891,6 +891,61 @@ defmodule Tightbeam.Rules do
     |> Enum.flat_map(&evaluate_row_transition_in_txn(txn, &1))
   end
 
+  @doc """
+  A stable, source-qualified selector for a row-commit remedy statute, as plain
+  data. A saved rule is named by its role and name, without its revision; a
+  statute from installed law by its owner and name. A filing remedy owed
+  earlier stores this and resolves it with `row_commit_remedy/3` when it runs.
+  """
+  @spec remedy_selector(map()) :: map()
+  def remedy_selector(%{owner: owner, name: name} = rule) do
+    case saved_rule_identity(rule) do
+      {role, saved_name} -> %{"source" => "saved", "role" => role, "name" => saved_name}
+      nil -> %{"source" => "identity", "owner" => owner_label(owner), "name" => name}
+    end
+  end
+
+  @doc """
+  The installed row-commit remedy statute a selector names, if it covers the
+  verb, or nil. Only that exact source is searched: another statute that shares
+  the name, from another role or source, never answers for it. A withdrawn
+  saved rule, or saved rules while `subtree_rules` is off, resolve to nil.
+  """
+  @spec row_commit_remedy(DB.server(), map(), String.t()) :: map() | nil
+  def row_commit_remedy(db, %{"source" => source} = selector, verb) when is_binary(verb) do
+    candidates =
+      case source do
+        "saved" -> Tightbeam.SavedRules.compiled(db, "rule", verb)
+        "identity" -> :persistent_term.get(@persist_key, [])
+      end
+
+    Enum.find(candidates, &(remedy_for?(&1, verb) and remedy_selector(&1) == selector))
+  end
+
+  # `compile_saved!/6` places a saved rule at
+  # identity/saved-rules/<role>/<url-safe base64 of its name>.toml.
+  defp saved_rule_identity(%{source: source, base_dir: base_dir})
+       when is_binary(source) and is_binary(base_dir) do
+    saved_dir = Path.join([base_dir, "identity", "saved-rules"]) <> "/"
+
+    with true <- String.starts_with?(source, saved_dir),
+         relative = String.replace_prefix(source, saved_dir, ""),
+         role when role not in [".", ""] <- Path.dirname(relative),
+         {:ok, name} <- Base.url_decode64(Path.basename(relative, ".toml"), padding: false) do
+      {role, name}
+    else
+      _ -> nil
+    end
+  end
+
+  defp saved_rule_identity(_rule), do: nil
+
+  defp remedy_for?(rule, verb),
+    do: verb in rule.verbs and "row-commit" in rule.edges and rule.effect == "remedy"
+
+  defp owner_label(:substrate), do: "substrate"
+  defp owner_label({:kungfu, bundle}) when is_binary(bundle), do: "kungfu:" <> bundle
+
   @doc "Resolve a validated notice against the same transaction snapshot as its rule."
   @spec resolve_notice_in_txn(DB.Txn.t(), map(), map()) :: {:ok, map()} | {:error, term()}
   def resolve_notice_in_txn(%DB.Txn{} = txn, rule, call) do
