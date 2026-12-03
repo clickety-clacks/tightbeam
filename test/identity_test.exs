@@ -1665,6 +1665,34 @@ defmodule Tightbeam.IdentityTest do
     assert Identity.live_revision!(ctx.base) == divergent
   end
 
+  test "identity export cleanup records both failures and preserves exception precedence", ctx do
+    assert :initialized = Identity.init!(ctx.base)
+    revision = Identity.live_revision!(ctx.base)
+    private = "private-export-loader-data"
+
+    assert_raise ArgumentError, private, fn ->
+      Identity.with_law_revision!(ctx.base, revision, fn _snapshot, ^revision ->
+        raise ArgumentError, private
+      end)
+    end
+
+    {error, log} =
+      ExUnit.CaptureLog.with_log(fn ->
+        assert_raise File.Error, fn ->
+          Identity.with_law_revision!(ctx.base, revision, fn snapshot, ^revision ->
+            on_exit(fn -> File.chmod(snapshot, 0o700) end)
+            File.chmod!(snapshot, 0o500)
+            raise ArgumentError, private
+          end)
+        end
+      end)
+
+    assert log =~ "Published identity export cleanup failed (error File.Error/#{error.reason})"
+    assert log =~ "previous export failed (error ArgumentError: exception raised)"
+    refute log =~ private
+    refute log =~ ctx.base
+  end
+
   test "pending recovery loads published law and runs published checks without changing the merge",
        ctx do
     alias Tightbeam.{DB, Gateway, Rails, RailScript, Schema}

@@ -13,7 +13,7 @@ defmodule Tightbeam.Identity do
 
   require Logger
 
-  alias Tightbeam.{Archetypes, Credentials, Harness}
+  alias Tightbeam.{Archetypes, Credentials, ErrorDiagnostic, Harness}
   alias Tightbeam.Harness.Support
   alias Tightbeam.Identity.{Provenance, Renderer}
   alias Tightbeam.RowReactions.Plan
@@ -497,10 +497,36 @@ defmodule Tightbeam.Identity do
       export_law!(dir, ["read-tree", revision], env)
       export_law!(dir, ["checkout-index", "--all", "--prefix=#{tree}/"], env)
       load.(snapshot, revision)
-    after
-      File.rm_rf!(snapshot)
+    catch
+      kind, reason ->
+        stacktrace = __STACKTRACE__
+        cleanup_failed_identity_export!(snapshot, kind, reason)
+        :erlang.raise(kind, reason, stacktrace)
+    else
+      result ->
+        File.rm_rf!(snapshot)
+        result
     end
   end
+
+  defp cleanup_failed_identity_export!(snapshot, kind, reason) do
+    File.rm_rf!(snapshot)
+  catch
+    cleanup_kind, cleanup_reason ->
+      stacktrace = __STACKTRACE__
+
+      Logger.warning(
+        "Published identity export cleanup failed (#{export_failure_summary(cleanup_kind, cleanup_reason)}); " <>
+          "previous export failed (#{export_failure_summary(kind, reason)})"
+      )
+
+      :erlang.raise(cleanup_kind, cleanup_reason, stacktrace)
+  end
+
+  defp export_failure_summary(:error, %File.Error{reason: reason}) when is_atom(reason),
+    do: "error File.Error/#{reason}"
+
+  defp export_failure_summary(kind, reason), do: ErrorDiagnostic.log_summary(kind, reason)
 
   defp export_law!(dir, args, env) do
     case System.cmd("git", args, cd: dir, env: env, stderr_to_stdout: true) do
