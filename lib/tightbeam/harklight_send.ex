@@ -5,6 +5,7 @@ defmodule Tightbeam.HarklightSend do
 
   alias Tightbeam.{
     DB,
+    DBObservation,
     HarklightAgent,
     HarklightFailures,
     HarklightItemIds,
@@ -401,7 +402,7 @@ defmodule Tightbeam.HarklightSend do
         {:error, "harklight_native_action"}
 
       {:error, reason} ->
-        log_lookup_failure("native action settlement lookup", diagnostic_class(reason))
+        log_lookup_failure("native action settlement lookup", db_diagnostic_class(reason))
         {:error, "harklight_operation_lookup_unavailable"}
     end
   end
@@ -594,7 +595,7 @@ defmodule Tightbeam.HarklightSend do
         {:held, diagnostic}
 
       {:error, reason} ->
-        log_lookup_failure("recovery pause lookup", diagnostic_class(reason))
+        log_lookup_failure("recovery pause lookup", db_diagnostic_class(reason))
         {:error, "harklight_recovery_state_unavailable"}
     end
   end
@@ -1008,7 +1009,11 @@ defmodule Tightbeam.HarklightSend do
             {:error, {:refused, token}}
 
           _ ->
-            log_lookup_failure("message lookup refusal decoding", "exit status #{status}")
+            log_lookup_failure(
+              "message lookup refusal decoding",
+              "missing or mismatched refusal frame, exit status #{status}"
+            )
+
             {:error, "harklight_message_lookup_failed"}
         end
 
@@ -1024,14 +1029,28 @@ defmodule Tightbeam.HarklightSend do
 
   @doc false
   def journal_id(runner) do
-    with {output, 0} <- runner.(HarklightAgent.journal_id_args()),
-         {:ok, %{"kind" => "journal", "journal_id" => id}} <- JSON.decode(output),
-         true <- is_binary(id) and id != "" do
-      {:ok, id}
-    else
+    case runner.(HarklightAgent.journal_id_args()) do
+      {output, 0} ->
+        decode_journal_id(output)
+
       {_output, status} when is_integer(status) ->
         log_lookup_failure("journal ID command", "exit status #{status}")
         {:error, "harklight_journal_unavailable"}
+
+      _ ->
+        log_lookup_failure("journal ID command", "unexpected command result")
+        {:error, "harklight_journal_unavailable"}
+    end
+  rescue
+    error ->
+      log_lookup_failure("journal ID runner", diagnostic_class(error))
+      {:error, "harklight_journal_unavailable"}
+  end
+
+  defp decode_journal_id(output) do
+    case JSON.decode(output) do
+      {:ok, %{"kind" => "journal", "journal_id" => id}} when is_binary(id) and id != "" ->
+        {:ok, id}
 
       {:error, reason} ->
         log_lookup_failure("journal ID decoding", diagnostic_class(reason))
@@ -1041,11 +1060,18 @@ defmodule Tightbeam.HarklightSend do
         log_lookup_failure("journal ID validation", "unexpected journal response")
         {:error, "harklight_journal_unavailable"}
     end
-  rescue
-    error ->
-      log_lookup_failure("journal ID runner", diagnostic_class(error))
-      {:error, "harklight_journal_unavailable"}
   end
+
+  defp db_diagnostic_class(%MatchError{term: {:error, "no such table: " <> _}}),
+    do: "sqlite_missing_table"
+
+  defp db_diagnostic_class(%MatchError{term: {:error, "no such column: " <> _}}),
+    do: "sqlite_missing_column"
+
+  defp db_diagnostic_class(%MatchError{term: term} = error),
+    do: DBObservation.sqlite_class(term) || diagnostic_class(error)
+
+  defp db_diagnostic_class(error), do: diagnostic_class(error)
 
   defp log_lookup_failure(step, class) do
     Logger.warning("Harklight #{step} failed (#{class}).")
