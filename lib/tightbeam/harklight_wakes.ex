@@ -1442,6 +1442,7 @@ defmodule Tightbeam.HarklightWakes do
        starts_in_flight: MapSet.new(),
        manual_starts: MapSet.new(),
        retry_timers: %{},
+       recovery_checks: %{},
        outage_timers: %{},
        outage_notice_delay: Keyword.get(opts, :outage_notice_delay_ms, 600_000),
        wall_now: Keyword.get(opts, :wall_now, fn -> System.system_time(:millisecond) end),
@@ -1454,7 +1455,6 @@ defmodule Tightbeam.HarklightWakes do
        admission_timer: nil,
        admission_next: nil,
        admission_spacing: Keyword.get(opts, :feed_start_spacing_ms, 250),
-       launching: MapSet.new(),
        recovery_timer: nil,
        recovery_gather_delay: Keyword.get(opts, :recovery_gather_ms, @recovery_gather_delay),
        feed_steady_delay: Keyword.get(opts, :feed_steady_delay_ms, @feed_steady_delay),
@@ -1483,6 +1483,18 @@ defmodule Tightbeam.HarklightWakes do
     case result do
       {:ok, rows, outages} -> restore_conversations(state, rows, outages)
       {:error, _} -> retry_restore(state)
+    end
+  end
+
+  def handle_info({ref, {:recovery_checked, handle, decision}}, state) do
+    case Map.get(state.recovery_checks, handle) do
+      {^ref, _gate} ->
+        Process.demonitor(ref, [:flush])
+        state = %{state | recovery_checks: Map.delete(state.recovery_checks, handle)}
+        {:noreply, apply_recovery_decision(state, handle, decision)}
+
+      _ ->
+        {:noreply, state}
     end
   end
 
@@ -1569,8 +1581,15 @@ defmodule Tightbeam.HarklightWakes do
         end
 
       {nil, _} ->
-        {:noreply, state} = worker_down(state, ref, reason)
-        {:noreply, admit_feed(state)}
+        case Enum.find(state.recovery_checks, fn {_handle, {monitor, _}} -> monitor == ref end) do
+          {handle, _} ->
+            state = %{state | recovery_checks: Map.delete(state.recovery_checks, handle)}
+            {:noreply, apply_recovery_decision(state, handle, :defer)}
+
+          nil ->
+            {:noreply, state} = worker_down(state, ref, reason)
+            {:noreply, admit_feed(state)}
+        end
     end
   end
 
@@ -1713,7 +1732,6 @@ defmodule Tightbeam.HarklightWakes do
           state
           | refs: refs,
             workers: Map.delete(state.workers, handle),
-            launching: MapSet.delete(state.launching, handle),
             starts_in_flight: MapSet.delete(state.starts_in_flight, handle),
             ports: Map.delete(state.ports, handle),
             launch_owners: Map.delete(state.launch_owners, handle),
@@ -1839,47 +1857,69 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp recover_worker(state, handle, status) do
+    if Map.has_key?(state.recovery_checks, handle) do
+      state
+    else
+      settings = Map.take(state, [:db, :sustain_retries, :retry_delays, :retry_jitter])
+      attempt = Map.get(state.attempts, handle, 0)
+      gate = :atomics.new(1, [])
+
+      task =
+        Task.async(fn ->
+          {:recovery_checked, handle, recovery_decision(settings, handle, status, attempt, gate)}
+        end)
+
+      %{state | recovery_checks: Map.put(state.recovery_checks, handle, {task.ref, gate})}
+    end
+  end
+
+  defp recovery_decision(settings, handle, status, attempt, gate) do
     case DB.query(
-           state.db,
+           settings.db,
            "SELECT sessionKey,host,state FROM harklight_wake_handles WHERE handle=?1",
            [handle]
          ) do
       {:ok, [[_session_key, host, handle_state]]} when handle_state != "complete" ->
-        attempt = Map.get(state.attempts, handle, 0)
-        fallback = if state.sustain_retries, do: List.last(state.retry_delays)
+        fallback = if settings.sustain_retries, do: List.last(settings.retry_delays)
 
         delay =
           if refused_identity?(status) or no_pending_route?(status),
-            do: List.last(state.retry_delays),
-            else: Enum.at(state.retry_delays, attempt, fallback)
+            do: List.last(settings.retry_delays),
+            else: Enum.at(settings.retry_delays, attempt, fallback)
 
-        case listener_eligibility(state.db, handle, host) do
-          {:ok, eligible} ->
-            if eligible and is_integer(delay) and retryable_failure?(status) do
-              next_attempt = min(attempt + 1, length(state.retry_delays))
-              state = %{state | attempts: Map.put(state.attempts, handle, next_attempt)}
-              schedule_listener_retry(state, handle, jitter(delay, state.retry_jitter), :existing)
-            else
-              case finish_recovery(state.db, handle, status) do
-                {:ok, _} ->
-                  cancel_outage_timer(state, handle)
+        case listener_eligibility(settings.db, handle, host) do
+          {:ok, true} when is_integer(delay) ->
+            next = min(attempt + 1, length(settings.retry_delays))
+            {:retry, jitter(delay, settings.retry_jitter), next}
 
-                {:error, _} ->
-                  schedule_listener_retry(state, handle, @feed_read_retry_delay, :recover)
-              end
+          {:ok, _} ->
+            case finish_recovery(settings.db, handle, status, gate) do
+              {:ok, _} -> :finished
+              {:error, _} -> :defer
             end
 
-          {:error, _reason} ->
-            schedule_listener_retry(state, handle, @feed_read_retry_delay, :recover)
+          {:error, _} ->
+            :defer
         end
 
-      {:error, _reason} ->
-        schedule_listener_retry(state, handle, @feed_read_retry_delay, :recover)
+      {:error, _} ->
+        :defer
 
       _ ->
-        state
+        :finished
     end
   end
+
+  defp apply_recovery_decision(state, handle, {:retry, delay, attempt}) do
+    state = %{state | attempts: Map.put(state.attempts, handle, attempt)}
+    schedule_listener_retry(state, handle, delay, :existing)
+  end
+
+  defp apply_recovery_decision(state, handle, :defer),
+    do: schedule_listener_retry(state, handle, @feed_read_retry_delay, :recover)
+
+  defp apply_recovery_decision(state, handle, :finished),
+    do: cancel_outage_timer(state, handle)
 
   defp observe_feed_failure(state, handle, status, ended? \\ false) do
     state = observe_transport_failure(state, handle, status)
@@ -2130,6 +2170,7 @@ defmodule Tightbeam.HarklightWakes do
     if state.admission_timer, do: Process.cancel_timer(elem(state.admission_timer, 0))
     Enum.each(state.retry_timers, fn {_, {timer, _}} -> Process.cancel_timer(timer) end)
     Enum.each(state.outage_timers, fn {_, {timer, _}} -> Process.cancel_timer(timer) end)
+    Enum.each(state.recovery_checks, fn {_, {_, gate}} -> :atomics.put(gate, 1, 1) end)
 
     Enum.each(state.pending_failures, fn {handle, _} ->
       FeedCustody.retry_write(state.custody_dir, handle)
@@ -2511,6 +2552,7 @@ defmodule Tightbeam.HarklightWakes do
     List.keymember?(state.admission_queue, handle, 0) or
       MapSet.member?(state.starts_in_flight, handle) or
       Map.has_key?(state.retry_timers, handle) or
+      Map.has_key?(state.recovery_checks, handle) or
       Map.has_key?(state.retry_waiters, handle) or
       MapSet.member?(state.restart, handle)
   end
@@ -2532,15 +2574,7 @@ defmodule Tightbeam.HarklightWakes do
     if valid_worker?(state, handle, from) do
       case reserve_feed_token(state, handle) do
         {:ok, token, state} ->
-          next = System.monotonic_time(:millisecond) + state.admission_spacing
-
-          state = %{
-            state
-            | launching: MapSet.delete(state.launching, handle),
-              admission_next: next
-          }
-
-          {:reply, {:ok, token, state.child_opts}, admit_feed(state)}
+          {:reply, {:ok, token, state.child_opts}, state}
 
         {:error, :feed_launch_unavailable} = error ->
           {:reply, error, %{state | restart: MapSet.put(state.restart, {handle, :deferred_read})}}
@@ -2554,13 +2588,10 @@ defmodule Tightbeam.HarklightWakes do
     if valid_worker?(state, handle, from) do
       case reserve_feed_token(state, handle) do
         {:ok, token, state} ->
-          gate = :atomics.new(1, [])
-          state = %{state | write_gates: Map.put(state.write_gates, handle, gate)}
-
           context = %{
             db: state.db,
             token: token,
-            gate: gate,
+            gate: Map.fetch!(state.write_gates, handle),
             custody_dir: state.custody_dir,
             wall_now: state.wall_now,
             handle: handle
@@ -2629,6 +2660,7 @@ defmodule Tightbeam.HarklightWakes do
       Map.has_key?(state.retry_waiters, handle) or
           (listener_start_in_flight?(state, handle) and
              not Map.has_key?(state.retry_timers, handle) and
+             not Map.has_key?(state.recovery_checks, handle) and
              not List.keymember?(state.admission_queue, handle, 0)) ->
         {:reply, :in_progress, state}
 
@@ -2771,23 +2803,22 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  def handle_call({:start_feed, handle}, from, state) do
+  def handle_call({:feed_prepared, handle, reply}, from, state) do
     if valid_worker?(state, handle, from) do
-      {reply, state} = prepare_listener(state, handle)
-
       state = %{state | restart: MapSet.delete(state.restart, {handle, :deciding})}
 
-      state =
+      {reply, state} =
         case reply do
-          :skip ->
-            %{state | stopping: MapSet.put(state.stopping, handle)}
+          {:skip, gone?} ->
+            state = %{state | stopping: MapSet.put(state.stopping, handle)}
+            {:skip, if(gone?, do: start_gone(state, handle), else: state)}
 
           :defer ->
             state = observe_feed_failure(state, handle, "feed_preparation_unavailable")
-            %{state | restart: MapSet.put(state.restart, {handle, :deferred_read})}
+            {:defer, %{state | restart: MapSet.put(state.restart, {handle, :deferred_read})}}
 
           {:listen, _} ->
-            state
+            {reply, %{state | failures: Map.delete(state.failures, handle)}}
         end
 
       {:reply, reply, state}
@@ -2848,7 +2879,6 @@ defmodule Tightbeam.HarklightWakes do
           state
           | manual_starts: MapSet.delete(state.manual_starts, handle),
             failures: Map.delete(state.failures, handle),
-            launching: MapSet.delete(state.launching, handle),
             starts_in_flight: MapSet.delete(state.starts_in_flight, handle)
         }
 
@@ -3039,11 +3069,13 @@ defmodule Tightbeam.HarklightWakes do
     nil
   end
 
-  defp finish_recovery(db, handle, status) do
+  defp finish_recovery(db, handle, status, gate) do
     {error, operation, diagnostic} = failure_details(status)
     now = System.system_time(:millisecond)
 
     DB.transaction(db, fn txn ->
+      :ok = verify_write_gate(gate)
+
       case Txn.q(
              txn,
              """
@@ -3281,9 +3313,6 @@ defmodule Tightbeam.HarklightWakes do
     due = max(state.admission_next || now, state.cooldown_until || now)
 
     cond do
-      MapSet.size(state.launching) > 0 ->
-        state
-
       due > now ->
         token = make_ref()
         timer = Process.send_after(self(), {:admit_feed, token}, due - now)
@@ -3298,11 +3327,16 @@ defmodule Tightbeam.HarklightWakes do
 
   defp spawn_feed_worker(state, handle) do
     manager = self()
+    gate = :atomics.new(1, [])
+    manual? = MapSet.member?(state.manual_starts, handle)
+    %{db: db, listener: listener} = state
 
     {:ok, pid} =
       Task.start_link(fn ->
-        case call_feed_manager(manager, {:start_feed, handle}) do
-          {:listen, vendor_id} -> state.listener.(manager, handle, vendor_id)
+        reply = prepare_listener(db, handle, manual?, gate)
+
+        case call_feed_manager(manager, {:feed_prepared, handle, reply}) do
+          {:listen, vendor_id} -> listener.(manager, handle, vendor_id)
           stop when stop in [:skip, :defer] -> :ok
         end
       end)
@@ -3310,7 +3344,7 @@ defmodule Tightbeam.HarklightWakes do
     %{
       state
       | workers: Map.put(state.workers, handle, pid),
-        launching: MapSet.put(state.launching, handle),
+        write_gates: Map.put(state.write_gates, handle, gate),
         starts_in_flight: MapSet.put(state.starts_in_flight, handle),
         refs: Map.put(state.refs, Process.monitor(pid), handle),
         restart: MapSet.put(state.restart, {handle, :deciding})
@@ -3318,6 +3352,17 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp cancel_retry(state, handle) do
+    state =
+      case Map.pop(state.recovery_checks, handle) do
+        {nil, _} ->
+          state
+
+        {{ref, gate}, checks} ->
+          :atomics.put(gate, 1, 1)
+          Process.demonitor(ref, [:flush])
+          %{state | recovery_checks: checks}
+      end
+
     case Map.pop(state.retry_timers, handle) do
       {nil, _} ->
         state
@@ -3351,11 +3396,9 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  defp prepare_listener(state, handle) do
-    manual? = MapSet.member?(state.manual_starts, handle)
-
+  defp prepare_listener(db, handle, manual?, gate) do
     case DB.query(
-           state.db,
+           db,
            """
            SELECT sessionKey,host,vendorSessionId,state,#{choice_sql()},
              s.handle IS NOT NULL OR p.handle IS NOT NULL,h.lastError
@@ -3370,47 +3413,48 @@ defmodule Tightbeam.HarklightWakes do
         hold = HarklightHoldReason.from_record(choice, recorded, last_error)
 
         if hold != nil and recorded == 1 and not manual? do
-          {:skip, state}
+          {:skip, false}
         else
-          case listener_eligibility(state.db, handle, host) do
+          case listener_eligibility(db, handle, host) do
             {:ok, true} when hold != nil and not manual? ->
-              {:skip, state}
+              {:skip, false}
 
             {:ok, true} ->
               # A held handle keeps its record until an explicit retry catches up.
               if is_nil(hold) and recorded == 1 and
-                   match?({:error, _}, clear_recorded_stop(state.db, handle)) do
-                {:defer, state}
+                   match?({:error, _}, clear_recorded_stop(db, handle, gate)) do
+                :defer
               else
-                prepare_eligible_listener(state, handle, session_key, host, saved_vendor_id)
+                prepare_eligible_listener(db, handle, session_key, host, saved_vendor_id, gate)
               end
 
             {:ok, false} ->
-              prepare_ineligible_listener(state, handle, host)
+              prepare_ineligible_listener(db, handle, host, gate)
 
             {:error, _reason} ->
-              {:defer, state}
+              :defer
           end
         end
 
       {:error, _reason} ->
-        {:defer, state}
+        :defer
 
       _ ->
-        {:skip, state}
+        {:skip, false}
     end
   end
 
-  defp clear_recorded_stop(db, handle) do
+  defp clear_recorded_stop(db, handle, gate) do
     DB.transaction(db, fn txn ->
+      :ok = verify_write_gate(gate)
       Txn.q(txn, "DELETE FROM harklight_feed_pauses WHERE handle=?1", [handle])
       Txn.q(txn, "DELETE FROM harklight_feed_stops WHERE handle=?1", [handle])
     end)
   end
 
-  defp prepare_eligible_listener(state, handle, session_key, host, saved_vendor_id) do
+  defp prepare_eligible_listener(db, handle, session_key, host, saved_vendor_id, gate) do
     vendor_identity =
-      DB.read_transaction(state.db, fn txn ->
+      DB.read_transaction(db, fn txn ->
         case Org.get_in_txn(txn, session_key) do
           %{state: "active", host: ^host} ->
             case Org.current_pointer_snapshot_in_txn(txn, session_key) do
@@ -3424,34 +3468,45 @@ defmodule Tightbeam.HarklightWakes do
       end)
 
     with {:ok, vendor_id} <- vendor_identity,
-         :ok <- store_vendor_identity(state.db, handle, vendor_id, saved_vendor_id) do
-      {{:listen, vendor_id}, %{state | failures: Map.delete(state.failures, handle)}}
+         :ok <- store_vendor_identity(db, handle, vendor_id, saved_vendor_id, gate) do
+      {:listen, vendor_id}
     else
-      {:error, _reason} -> {:defer, state}
+      {:error, _reason} -> :defer
     end
   end
 
-  defp store_vendor_identity(_db, _handle, id, id), do: :ok
+  defp store_vendor_identity(_db, _handle, id, id, _gate), do: :ok
 
-  defp store_vendor_identity(db, handle, vendor_id, _saved_vendor_id) do
+  defp store_vendor_identity(db, handle, vendor_id, _saved_vendor_id, gate) do
     with {:ok, _} <-
-           DB.query(
-             db,
-             "UPDATE harklight_wake_handles SET vendorSessionId=?2,updatedAt=?3 WHERE handle=?1",
-             [handle, vendor_id, System.system_time(:millisecond)]
-           ) do
+           DB.transaction(db, fn txn ->
+             :ok = verify_write_gate(gate)
+             Txn.q(
+               txn,
+               "UPDATE harklight_wake_handles SET vendorSessionId=?2,updatedAt=?3 WHERE handle=?1",
+               [handle, vendor_id, System.system_time(:millisecond)]
+             )
+           end) do
       :ok
     end
   end
 
-  defp prepare_ineligible_listener(state, handle, host) do
+  defp prepare_ineligible_listener(db, handle, host, gate) do
     local = host == Placement.local_host_name()
     reason = if local, do: "origin_unavailable", else: "origin_host_mismatch"
 
-    case mark_finished(state.db, handle, reason) do
-      :ok -> {:skip, if(local, do: start_gone(state, handle), else: state)}
-      {:error, _reason} -> {:defer, state}
+    case DB.transaction(db, fn txn ->
+           :ok = verify_write_gate(gate)
+           mark_finished_in_txn(txn, handle, reason, System.system_time(:millisecond))
+         end) do
+      {:ok, :ok} -> {:skip, local}
+      {:error, _reason} -> :defer
     end
+  end
+
+  defp verify_write_gate(gate) do
+    if :atomics.get(gate, 1) != 0, do: raise("listener_fenced")
+    :ok
   end
 
   defp run_listener(manager, handle, state_delays) do
@@ -3486,7 +3541,7 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp verify_feed_in_txn(txn, handle, %{gate: gate, token: token}) do
-    if :atomics.get(gate, 1) != 0, do: raise("listener_fenced")
+    :ok = verify_write_gate(gate)
     FeedCustody.verify_launch_in_txn(txn, handle, token)
   end
 
