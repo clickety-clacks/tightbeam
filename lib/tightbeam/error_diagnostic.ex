@@ -341,7 +341,11 @@ defmodule Tightbeam.ErrorDiagnostic do
   end
 
   def log_summary(:error, {:badmatch, {:error, cause}}) when is_atom(cause) do
-    "error MatchError, caused by #{log_summary(:error, cause)}"
+    log_summary(:error, %MatchError{term: {:error, cause}})
+  end
+
+  def log_summary(kind, %MatchError{term: {:error, cause}}) when is_atom(cause) do
+    "#{kind} MatchError, caused by #{log_summary(:error, cause)}"
   end
 
   def log_summary(kind, %{__exception__: true, __struct__: type} = exception) do

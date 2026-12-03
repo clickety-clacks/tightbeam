@@ -211,7 +211,7 @@ defmodule Tightbeam.DBErrorDiagnosticsTest do
                     "database reader query failed before deadline reply: error Tightbeam.DB.Error: operation interrupted"}
   end
 
-  test "wrapped extension disable errors retain the native reason" do
+  test "wrapped extension load and disable errors retain the native reason" do
     {:ok, conn} = Sqlite3.open(":memory:")
     on_exit(fn -> Sqlite3.close(conn) end)
     :ok = Sqlite3.enable_load_extension(conn, true)
@@ -226,6 +226,17 @@ defmodule Tightbeam.DBErrorDiagnosticsTest do
 
     :ok = Sqlite3.close(conn)
 
+    closed_load_error =
+      try do
+        DB.run_query(conn, "SELECT load_extension(?1)", [@secret])
+      catch
+        :error, reason -> reason
+      end
+
+    assert %MatchError{term: {:error, :connection_closed}} = closed_load_error
+    expected = "error MatchError, caused by error connection_closed: connection closed"
+    assert ErrorDiagnostic.log_summary(:error, closed_load_error) == expected
+
     disable_error =
       try do
         :ok = Sqlite3.enable_load_extension(conn, false)
@@ -235,8 +246,7 @@ defmodule Tightbeam.DBErrorDiagnosticsTest do
 
     assert disable_error == {:badmatch, {:error, :connection_closed}}
 
-    assert ErrorDiagnostic.log_summary(:error, disable_error) ==
-             "error MatchError, caused by error connection_closed: connection closed"
+    assert ErrorDiagnostic.log_summary(:error, disable_error) == expected
   end
 
   for {operation, size} <- [{:clear, 2}, {:eviction, 64}] do
