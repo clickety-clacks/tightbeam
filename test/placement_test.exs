@@ -2154,7 +2154,7 @@ defmodule Tightbeam.PlacementTest do
       )
 
     request = Task.await(peer, 10_000)
-    assert request =~ "GET /version HTTP/1.1"
+    assert request =~ "POST /agent/dispatch HTTP/1.1"
     assert status != 0, output
     refute output =~ "explicit gateway settings require both"
 
