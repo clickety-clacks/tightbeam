@@ -11955,6 +11955,63 @@ defmodule Tightbeam.GatewayTest do
     assert Org.get(ctx.db, "k1").host == "testhost"
   end
 
+  test "Antigravity admits a satellite direct-device turn and retains origin and opt-in checks",
+       ctx do
+    for {key, value} <- [
+          antigravity_interactive: true,
+          antigravity_cli: "/provisioned/agy",
+          antigravity_native_home: "/provisioned/native"
+        ] do
+      previous = Application.fetch_env(:tightbeam, key)
+      Application.put_env(:tightbeam, key, value)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, original} -> Application.put_env(:tightbeam, key, original)
+          :error -> Application.delete_env(:tightbeam, key)
+        end
+      end)
+    end
+
+    session = %{harness: "antigravity", host: "worker"}
+
+    direct = %{
+      origin: "user:flynn",
+      trigger_source: "human",
+      direct_device_post: true,
+      wake_id: nil,
+      assignment_id: nil,
+      job_ref: nil,
+      request_ref: nil
+    }
+
+    assert :ok = Gateway.admit_turn_route(ctx.db, session, direct)
+
+    for noninteractive <- [
+          %{direct | direct_device_post: false},
+          %{direct | wake_id: "fixture-wake"},
+          %{direct | assignment_id: "fixture-assignment"}
+        ] do
+      assert {:error, %{code: "harness_route_disabled", message: message}} =
+               Gateway.admit_turn_route(ctx.db, session, noninteractive)
+
+      assert message =~ "Antigravity background turns are unavailable."
+    end
+
+    Application.delete_env(:tightbeam, :antigravity_native_home)
+
+    assert {:error, %{code: "harness_route_disabled", message: message}} =
+             Gateway.admit_turn_route(ctx.db, session, direct)
+
+    assert message =~ "requires a configured runtime and native profile"
+
+    Application.put_env(:tightbeam, :antigravity_native_home, "/provisioned/native")
+    Application.put_env(:tightbeam, :antigravity_interactive, false)
+
+    assert {:error, %{code: "harness_route_disabled"}} =
+             Gateway.admit_turn_route(ctx.db, session, direct)
+  end
+
   test "parked Antigravity still notifies a sender while keeping the original prompt", ctx do
     assert {:ok, []} =
              DB.query(
