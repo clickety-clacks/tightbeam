@@ -14,10 +14,12 @@ defmodule Tightbeam.Wire.OperationRegistry do
   router's `http_operations/0` lists them in declaration order.
 
   Plug's `match` and `forward` cannot carry a name this way (`match/2` is also
-  the router's own pipeline function), so when the router compiles its source is
-  parsed and a concrete `match` or `forward` route, in any spelling, is refused:
-  declare it with a method macro instead. The one exception is the catch-all
-  `match _ do`, which answers requests that matched no route. Its name,
+  the router's own pipeline function). So when the router compiles, every route
+  Plug compiled (one `do_match/4` clause per route, however it was declared) is
+  checked: a clause that does not carry an operation name is refused, so
+  declare the route with a method macro instead. The one exception is the
+  unconstrained catch-all `match _ do` (any method, any path, any host, no
+  guard), which answers requests that matched no route. Its name,
   `http.not_found`, is reserved: no declared route may use it.
 
   `http/1` reads the name from the connection; a request that matched no route
@@ -96,7 +98,7 @@ defmodule Tightbeam.Wire.OperationRegistry do
 
   @doc false
   defmacro __before_compile__(env) do
-    case unnamed_routes(env.file) do
+    case unnamed_routes(env.module) do
       [] ->
         :ok
 
@@ -104,9 +106,9 @@ defmodule Tightbeam.Wire.OperationRegistry do
         raise CompileError,
           file: env.file,
           description:
-            "#{inspect(env.module)} declares #{Enum.join(unnamed, ", ")}: a match or " <>
-              "forward route cannot carry an operation name; declare it with a method " <>
-              ~s[macro and operation: "http.<area>.<action>". Only the catch-all match _ is allowed.]
+            "#{inspect(env.module)} has routes without an operation name, " <>
+              "declared at #{Enum.join(unnamed, ", ")}: declare each with a method macro and " <>
+              ~s[operation: "http.<area>.<action>". Only the unconstrained catch-all match _ is allowed.]
     end
 
     operations = env.module |> Module.get_attribute(:http_operations) |> Enum.reverse()
@@ -154,26 +156,36 @@ defmodule Tightbeam.Wire.OperationRegistry do
   def http(%Plug.Conn{private: %{tightbeam_operation: operation}}), do: operation
   def http(%Plug.Conn{}), do: @unmatched
 
-  # Concrete match and forward routes in the router's source. Parsed, not
-  # pattern-matched as text, so every spelling (spacing, parentheses, options)
-  # reads the same.
-  defp unnamed_routes(file) do
-    {:ok, ast} = file |> File.read!() |> Code.string_to_quoted()
+  # The routes Plug compiled that carry no operation name, by declaring line.
+  # Plug.Router compiles each route, whatever macro declared it, into one
+  # do_match(conn, method, path, host) clause; a named route's clause merges
+  # its operation into conn.private.
+  defp unnamed_routes(module) do
+    {:v1, _kind, _meta, clauses} = Module.get_definition(module, {:do_match, 4})
 
-    {_ast, found} =
-      Macro.prewalk(ast, [], fn
-        {:match, _meta, [{:_, _, context} | _]} = node, found when is_atom(context) ->
-          {node, found}
+    for {meta, args, guards, body} <- clauses,
+        not named?(body),
+        not catch_all?(args, guards),
+        do: "line #{meta[:line]}"
+  end
 
-        {macro, meta, [path | _]} = node, found when macro in [:match, :forward] ->
-          {node, ["#{macro} #{Macro.to_string(path)} (line #{meta[:line]})" | found]}
-
-        node, found ->
-          {node, found}
+  defp named?(body) do
+    {_body, found} =
+      Macro.prewalk(body, false, fn
+        :tightbeam_operation = node, _found -> {node, true}
+        node, found -> {node, found}
       end)
 
-    Enum.reverse(found)
+    found
   end
+
+  defp catch_all?([_conn, method, path, host], guards),
+    do: variable?(method) and variable?(path) and variable?(host) and guards in [[], [true]]
+
+  defp catch_all?(_args, _guards), do: false
+
+  defp variable?({name, _meta, context}) when is_atom(name) and is_atom(context), do: true
+  defp variable?(_ast), do: false
 
   defp refuse(caller, description) do
     raise CompileError, file: caller.file, line: caller.line, description: description

@@ -52,20 +52,25 @@ defmodule Tightbeam.Wire.OperationRegistryTest do
     end
   end
 
-  test "a concrete match or forward route does not compile; the catch-all does" do
+  test "every compiled route must carry a name; only the unconstrained catch-all goes without" do
+    body = ~s|send_resp(conn, 204, "")|
+
     for route <- [
-          ~s|match "/probe", via: :get do\n    send_resp(conn, 204, "")\n  end|,
-          ~s|match("/probe") do\n    send_resp(conn, 204, "")\n  end|,
-          ~s|match("/probe", via: [:get, :post], do: send_resp(conn, 204, ""))|,
+          ~s|match "/probe", via: :get do\n    #{body}\n  end|,
+          ~s|match("/probe") do\n    #{body}\n  end|,
+          ~s|Plug.Router.match("/probe", via: :get, do: #{body})|,
+          ~s|Plug.Router.get("/probe", do: #{body})|,
           ~s|forward "/probe", to: Plug.Logger|,
-          ~s|forward("/probe", to: Plug.Logger)|
+          ~s|match "/wild/*glob" do\n    #{body}\n  end|,
+          ~s|match _, host: "probe." do\n    #{body}\n  end|,
+          ~s|match _, via: :get do\n    #{body}\n  end|
         ] do
-      assert_raise CompileError, ~r/cannot carry an operation name/, fn ->
+      assert_raise CompileError, ~r/routes without an operation name/, fn ->
         compile_router(route)
       end
     end
 
-    # Every probe router ends with the catch-all, and compiles.
+    # Every probe router ends with the unconstrained catch-all, and compiles.
     router =
       compile_router(
         ~s|get "/ok", operation: "http.probe.ok" do\n    send_resp(conn, 204, "")\n  end|
@@ -175,7 +180,6 @@ defmodule Tightbeam.Wire.OperationRegistryTest do
   defp compile_router(routes) do
     name = "Tightbeam.Wire.OperationRegistryTest.Probe#{System.unique_integer([:positive])}"
 
-    # A file, not a string: the router's own source is read when it compiles.
     dir = Path.join(System.tmp_dir!(), "operation-registry-#{System.unique_integer([:positive])}")
     File.mkdir_p!(dir)
     on_exit(fn -> File.rm_rf!(dir) end)
