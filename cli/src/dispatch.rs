@@ -4866,7 +4866,11 @@ fn current_session_key_from(cwd: &Path) -> Result<String, String> {
         let path = directory.join(".tightbeam-session");
         match fs::symlink_metadata(&path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => {
+            Err(error) => {
+                eprintln!(
+                    "Session marker inspection failed ({:?}): {error}",
+                    error.kind()
+                );
                 return Err(format!(
                     "session identity unavailable: cannot inspect marker '{}'",
                     path.display()
@@ -4876,9 +4880,17 @@ fn current_session_key_from(cwd: &Path) -> Result<String, String> {
         }
         // An existing but unreadable/broken nearest marker must never fall back
         // to another session's ancestor. Errors omit both bytes and parser excerpts.
-        let encoded = fs::read_to_string(&path)
-            .map_err(|_| format!("malformed session marker '{}': unreadable", path.display()))?;
-        let config: Value = serde_json::from_str(&encoded).map_err(|_| {
+        let encoded = fs::read_to_string(&path).map_err(|error| {
+            eprintln!("Session marker read failed ({:?}): {error}", error.kind());
+            format!("malformed session marker '{}': unreadable", path.display())
+        })?;
+        let config: Value = serde_json::from_str(&encoded).map_err(|error| {
+            eprintln!(
+                "Session marker JSON decode failed ({:?}): invalid JSON at line {}, column {}",
+                error.classify(),
+                error.line(),
+                error.column()
+            );
             format!(
                 "malformed session marker '{}': invalid JSON",
                 path.display()
