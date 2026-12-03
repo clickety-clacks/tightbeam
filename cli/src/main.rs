@@ -6,6 +6,10 @@ mod capacity_probe;
 mod catalog_probe;
 mod ceremonies;
 mod child_process;
+// The wire command description. Its tests prove described commands against the
+// parser and request builder; production code reads it once commands derive from it.
+#[cfg_attr(not(test), allow(dead_code))]
+mod command_contract;
 mod command_execution;
 mod contain;
 mod cursor_execution_identity;

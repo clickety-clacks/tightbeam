@@ -994,6 +994,12 @@ defmodule Tightbeam.ModelCatalog do
     end
   end
 
+  defp catalog_onboarding_status(Tightbeam.Harness.Antigravity, target, _state, _host) do
+    if Tightbeam.Harness.Antigravity.credential_ready?(target, nil),
+      do: :onboarded,
+      else: {:needs_onboarding, :native_antigravity_profile_unavailable}
+  end
+
   defp catalog_onboarding_status(module, _catalog_state, state, host) do
     credential_status(state, module.credential_provider(), host)
   end
@@ -1010,6 +1016,9 @@ defmodule Tightbeam.ModelCatalog do
         :api_key
     end
   end
+
+  defp catalog_credential_kind(Tightbeam.Harness.Antigravity, _target, _state, _host),
+    do: Tightbeam.Harness.Antigravity.native_account_kind()
 
   defp catalog_credential_kind(module, _catalog_state, state, host) do
     credential_kind(state, module.credential_provider(), host)

@@ -299,25 +299,57 @@ defmodule Tightbeam.WorkItemBracketsTest do
     assert Wakes.get(ctx.db, id).state == "canceled"
   end
 
-  test "pending legacy pointer adoption preserves the wake identity across recovery", ctx do
-    item = create(ctx, {:user, "flynn"}, %{title: "Adopt pending reminder"})
-    id = routing_wake_id(ctx.db, item.id)
-    wake = Wakes.get(ctx.db, id)
-    forget_reaction_pointer_ledger(ctx.db, item.id)
-    :ok = Tightbeam.RowReactions.recover(ctx.db)
-    assert routing_wake_id(ctx.db, item.id) == id
-    assert Wakes.get(ctx.db, id).due_at == wake.due_at
-    assert item_wake_count(ctx.db, item.id) == 1
-    :ok = Tightbeam.RowReactions.recover(ctx.db)
-    assert routing_wake_id(ctx.db, item.id) == id
-    assert item_wake_count(ctx.db, item.id) == 1
+  for field <- ["routingWakeId", "slateWakeId"] do
+    @legacy_pointer field
+    test "legacy #{field} keeps its pending wake across recovery and delivers once", ctx do
+      item = create(ctx, {:user, "flynn"}, %{title: "Adopt pending reminder"})
 
-    assert {:ok, [["pending"]]} =
-             DB.query(
-               ctx.db,
-               "SELECT status FROM row_reaction_actions WHERE json_extract(result,'$.wake_id')=?1",
-               [id]
-             )
+      if @legacy_pointer == "slateWakeId" do
+        {:ok, assignment} = disp_assign(ctx, {:user, "flynn"}, "holder", "Finish", item.id)
+        complete(ctx, "holder", assignment.id)
+      end
+
+      id = column(ctx.db, item.id, @legacy_pointer)
+      assert is_binary(id)
+      wake = Wakes.get(ctx.db, id)
+      forget_reaction_pointer_ledger(ctx.db, item.id)
+
+      for _ <- 1..2 do
+        assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+        assert column(ctx.db, item.id, @legacy_pointer) == id
+        assert Wakes.get(ctx.db, id).due_at == wake.due_at
+        assert Wakes.get(ctx.db, id).session_key == wake.session_key
+        assert Wakes.get(ctx.db, id).prompt == wake.prompt
+        assert item_wake_count(ctx.db, item.id) == 1
+      end
+
+      assert {:ok, [["pending"]]} =
+               DB.query(
+                 ctx.db,
+                 "SELECT status FROM row_reaction_actions WHERE json_extract(result,'$.wake_id')=?1",
+                 [id]
+               )
+
+      deliver_bracket_wake(ctx.db, Wakes.get(ctx.db, id))
+      assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+      recipient = wake.session_key
+
+      assert {:ok, [[^recipient]]} =
+               DB.query(
+                 ctx.db,
+                 """
+                 SELECT t.sessionKey FROM turns t
+                 WHERE t.wakeId=?1 OR t.wakeId IN (
+                   SELECT b.deliveryWakeId
+                   FROM notice_batch_members m JOIN notice_batches b ON b.batchId=m.batchId
+                   WHERE m.sourceWakeId=?1 AND b.state='delivered'
+                 )
+                 """,
+                 [id]
+               )
+
+      assert Wakes.get(ctx.db, id).state == "fired"
+    end
   end
 
   test "legacy reminders adopted before their rails load are held, then resume once", ctx do

@@ -141,10 +141,7 @@ defmodule Tightbeam.Spinup do
     packages =
       (Harness.all() ++ [module])
       |> Enum.uniq()
-      # Cursor is not an npm adapter: its pinned bundle is installed by Cursor's
-      # own installer under the dedicated execution account and verified by
-      # Cursor.verify_installed_cli/1 (`cursor-agent@<version>` is not published).
-      |> Enum.reject(&(&1 == Tightbeam.Harness.Cursor))
+      |> Enum.filter(&Harness.npm_adapter?/1)
       |> Enum.map_join(" ", &"#{&1.install_package()}@#{&1.adapter_version()}")
 
     # `--no-save`, because npm records a CARET RANGE for a version it installed
@@ -242,6 +239,13 @@ defmodule Tightbeam.Spinup do
   defp still_missing(target, module, path, output) do
     "host #{target.host_name} is not ready for #{module.wire_name()}: adapter still missing at #{path} after deployment: #{output}" <>
       " (reinstall the ACP adapters on #{target.host_name}, then verify the ACP adapter installation on #{target.host_name} produced an executable at #{path})"
+  end
+
+  defp ensure_host(target, Tightbeam.Harness.Antigravity, _provider, _names) do
+    case Tightbeam.Harness.Antigravity.native_ready(target) do
+      :ok -> {:ok, "verified local Antigravity executable and dedicated profile"}
+      {:error, denial} -> {{:error, denial}, "DENIED: #{denial.message}"}
+    end
   end
 
   defp ensure_host(target, module, credential_provider, credential_names) do

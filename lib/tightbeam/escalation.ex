@@ -2173,55 +2173,7 @@ defmodule Tightbeam.Escalation do
       DB.transaction_then(
         db,
         fn txn ->
-          rows =
-            Txn.q(
-              txn,
-              "SELECT id, ownerUserId, context FROM decision_requests WHERE COALESCE(currentRaiserSessionKey,raiserSessionKey) = ?1 AND kind != 'operator' AND status = 'open'",
-              [session_key]
-            )
-            |> Enum.reject(fn [_id, _owner_user_id, context] ->
-              match?(%{"verb" => "cannot-proceed"}, decode_json_safe(context))
-            end)
-
-          withdrawn_rows =
-            Enum.filter(rows, fn [id, _owner_user_id, _context] ->
-              Txn.exec(txn, "SAVEPOINT retired_request")
-
-              try do
-                request = request_in_txn(txn, id)
-
-                Txn.q(
-                  txn,
-                  "UPDATE decision_requests SET status = 'withdrawn', withdrawnBy = 'process:tightbeam', withdrawnReason = 'raiser-retired', withdrawnAt = ?2 WHERE id = ?1 AND status = 'open'",
-                  [id, at]
-                )
-
-                if Txn.changes(txn) == 1 do
-                  withdrawn = request_in_txn(txn, id)
-                  _withdrawn = publish_decision_transition_in_txn(txn, request, withdrawn)
-
-                  EventLog.lifecycle_in_txn(
-                    txn,
-                    "decision_request_withdrawn",
-                    id,
-                    "by=process:tightbeam reason=raiser-retired"
-                  )
-                end
-
-                Txn.exec(txn, "RELEASE retired_request")
-                true
-              rescue
-                error ->
-                  Txn.exec(txn, "ROLLBACK TO retired_request")
-                  Txn.exec(txn, "RELEASE retired_request")
-
-                  Logger.warning(
-                    "decision request #{id} withdrawal unresolved: #{Exception.message(error)}"
-                  )
-
-                  false
-              end
-            end)
+          withdraw_retiring_requests_in_txn(txn, session_key, at)
 
           waivers =
             Txn.q(
@@ -2242,24 +2194,82 @@ defmodule Tightbeam.Escalation do
             end
           end)
 
-          Enum.map(withdrawn_rows, fn [id, owner_user_id, _context] ->
-            decision_transition(
-              %{id: id, owner_user_id: owner_user_id},
-              "open",
-              "withdrawn",
-              "process:tightbeam",
-              "retire"
-            )
-          end)
-        end,
-        fn txn, transitions ->
-          Tightbeam.Wakes.row_commit_in_txn(txn, transitions)
           :ok
         end,
-        fallback: fn _transitions -> :ok end
+        fn txn, :ok -> Tightbeam.Wakes.row_commit_in_txn(txn, []) end,
+        fallback: fn :ok -> :ok end
       )
 
     :ok
+  end
+
+  @doc false
+  def withdraw_retiring_requests_in_txn(%Txn{} = txn, session_key, at) do
+    txn
+    |> withdraw_requests_in_txn(session_key, at)
+    |> Enum.each(&DB.record_row_commit(txn, &1))
+  end
+
+  defp withdraw_requests_in_txn(txn, session_key, at) do
+    rows =
+      Txn.q(
+        txn,
+        "SELECT id, ownerUserId, context FROM decision_requests WHERE COALESCE(currentRaiserSessionKey,raiserSessionKey) = ?1 AND kind != 'operator' AND status = 'open'",
+        [session_key]
+      )
+      |> Enum.reject(fn [_id, _owner_user_id, context] ->
+        match?(%{"verb" => "cannot-proceed"}, decode_json_safe(context))
+      end)
+
+    withdrawn_rows =
+      Enum.filter(rows, fn [id, _owner_user_id, _context] ->
+        Txn.exec(txn, "SAVEPOINT retired_request")
+
+        try do
+          request = request_in_txn(txn, id)
+
+          Txn.q(
+            txn,
+            "UPDATE decision_requests SET status = 'withdrawn', withdrawnBy = 'process:tightbeam', withdrawnReason = 'raiser-retired', withdrawnAt = ?2 WHERE id = ?1 AND status = 'open'",
+            [id, at]
+          )
+
+          if Txn.changes(txn) == 1 do
+            withdrawn = request_in_txn(txn, id)
+            _withdrawn = publish_decision_transition_in_txn(txn, request, withdrawn)
+
+            EventLog.lifecycle_in_txn(
+              txn,
+              "decision_request_withdrawn",
+              id,
+              "by=process:tightbeam reason=raiser-retired"
+            )
+          end
+
+          Txn.exec(txn, "RELEASE retired_request")
+          true
+        rescue
+          error ->
+            Txn.exec(txn, "ROLLBACK TO retired_request")
+            Txn.exec(txn, "RELEASE retired_request")
+
+            Logger.warning(
+              "decision request #{id} withdrawal unresolved: #{Exception.message(error)}"
+            )
+
+            false
+        end
+      end)
+
+    Enum.map(withdrawn_rows, fn [id, owner_user_id, _context] ->
+      decision_transition(
+        %{id: id, owner_user_id: owner_user_id},
+        "open",
+        "withdrawn",
+        "process:tightbeam",
+        "retire"
+      )
+    end)
   end
 
   @doc """
