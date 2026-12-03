@@ -9,6 +9,9 @@ defmodule OnboardWireRuntime do
     for app <- [:bandit, :inets], do: {:ok, _} = Application.ensure_all_started(app)
 
     Tightbeam.GuardGatewayFixture.run!(fn %{db: db, config: config, base: base} ->
+      :ok = Tightbeam.ProviderAccounts.ensure_schema(db)
+      :ok = Tightbeam.ProviderAccounts.ensure_home_schema(db)
+      :ok = Tightbeam.AccountWriter.ensure_schema(db)
       Devices.add_user(db, "synthetic-admin", true)
       Devices.add_user(db, "synthetic-member", false)
       handlers = Gateway.handlers(Map.put(config, :provider_accounts_enabled, true))
