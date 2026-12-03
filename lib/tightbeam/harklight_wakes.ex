@@ -1518,17 +1518,47 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  def handle_info({:failure_projected, handle, ref, result}, state) do
+  def handle_info({:failure_projected, handle, ref, result, cleared?}, state) do
     case Map.get(state.recovery_checks, handle) do
       {^ref, _gate, {:project, action}} ->
         state = %{state | recovery_checks: Map.delete(state.recovery_checks, handle)}
-        state = accept_failure_projection(state, handle, result)
+        state = note_failure_projection(state, handle, result, cleared?)
 
-        if Map.has_key?(state.pending_failures, handle) do
+        if action != :manual_failure and Map.has_key?(state.pending_failures, handle) do
           {:noreply, schedule_listener_retry(state, handle, @feed_read_retry_delay, action)}
         else
           {:noreply, resume_after_projection(state, handle, action)}
         end
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({:exit_custody_checked, handle, ref, result}, state) do
+    case Map.get(state.recovery_checks, handle) do
+      {^ref, _gate, {:read_exit, fallback, action}} ->
+        state = %{state | recovery_checks: Map.delete(state.recovery_checks, handle)}
+        {:noreply, recover_exit_with_custody(state, handle, fallback, action, result)}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({:retry_failure_reason, handle, ref, reason}, state) do
+    case Map.get(state.recovery_checks, handle) do
+      {^ref, _gate, :failure_reason} ->
+        state = %{state | recovery_checks: Map.delete(state.recovery_checks, handle)}
+
+        state =
+          complete_retry_waiter(
+            state,
+            handle,
+            {:failed, reason, retry_waiter_started_for(state, handle)}
+          )
+
+        {:noreply, recover_worker(state, handle)}
 
       _ ->
         {:noreply, state}
@@ -1709,6 +1739,15 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
+  def handle_info({:listener_start_failed, pid, handle, status}, state) do
+    if state.workers[handle] == pid and not MapSet.member?(state.stopping, handle) and
+         not MapSet.member?(state.restart, handle) do
+      {:noreply, apply_feed_result(state, handle, nil, {:unread_custody, status, true})}
+    else
+      {:noreply, state}
+    end
+  end
+
   def handle_info({:feed_result, pid, token, result}, state) do
     case Enum.find(state.workers, fn {_handle, worker} -> worker == pid end) do
       {handle, ^pid} when is_map_key(state.launch_owners, handle) ->
@@ -1847,27 +1886,8 @@ defmodule Tightbeam.HarklightWakes do
             {:noreply, schedule_listener_retry(state, handle, @feed_read_retry_delay, mode)}
 
           true ->
-            state =
-              state
-              |> count_owner_exit(handle, reason)
-              |> record_owner_exit(handle, launched?)
-
-            if MapSet.member?(state.manual_starts, handle) do
-              state = persist_feed_failure(state, handle)
-
-              state =
-                complete_retry_waiter(
-                  state,
-                  handle,
-                  {:failed, retry_failure_reason(state.db, handle),
-                   retry_waiter_started_for(state, handle)}
-                )
-
-              state = %{state | manual_starts: MapSet.delete(state.manual_starts, handle)}
-              {:noreply, recover_worker(state, handle)}
-            else
-              {:noreply, recover_worker(state, handle)}
-            end
+            state = count_owner_exit(state, handle, reason)
+            {:noreply, recover_after_worker_exit(state, handle, launched?)}
         end
     end
   end
@@ -1878,27 +1898,67 @@ defmodule Tightbeam.HarklightWakes do
     %{state | owner_crashes: Map.update(state.owner_crashes, handle, 1, &(&1 + 1))}
   end
 
-  defp record_owner_exit(state, handle, launched?) do
+  defp recover_after_worker_exit(state, handle, launched?) do
+    action =
+      if MapSet.member?(state.manual_starts, handle), do: :manual_failure, else: :recover
+
+    state = %{state | manual_starts: MapSet.delete(state.manual_starts, handle)}
+
     cond do
       owner_restart_exhausted?(state, handle) ->
-        remember_feed_failure(state, handle, "listener_owner_crash_limit", not launched?)
+        state
+        |> remember_feed_failure(handle, "listener_owner_crash_limit", not launched?)
+        |> project_pending_failure(handle, action)
+
+      match?({:unread_custody, _, _}, state.failures[handle]) ->
+        {:unread_custody, status, ended?} = state.failures[handle]
+        fallback = {status, state.wall_now.(), ended?}
+        project_pending_failure(state, handle, {:read_exit, fallback, action})
 
       Map.has_key?(state.failures, handle) ->
-        state
+        project_pending_failure(state, handle, action)
 
       true ->
-        case FeedCustody.pending(state.custody_dir, handle) do
-          {:ok, {status, _, _} = evidence} ->
-            %{
-              state
-              | failures: Map.put(state.failures, handle, status),
-                pending_failures: Map.put(state.pending_failures, handle, evidence)
-            }
-
-          _ ->
-            remember_feed_failure(state, handle, "listener_terminated", not launched?)
-        end
+        fallback = {"listener_terminated", state.wall_now.(), not launched?}
+        project_pending_failure(state, handle, {:read_exit, fallback, action})
     end
+  end
+
+  defp recover_exit_with_custody(state, handle, fallback, action, {:error, _}) do
+    schedule_listener_retry(
+      state,
+      handle,
+      @feed_read_retry_delay,
+      {:read_exit, fallback, action}
+    )
+  end
+
+  defp recover_exit_with_custody(state, handle, fallback, action, result) do
+    {status, at, ended?} = fallback
+
+    evidence =
+      case result do
+        :clear ->
+          fallback
+
+        {:ok, evidence} when status == "listener_terminated" ->
+          evidence
+
+        {:ok, previous} ->
+          failure_evidence(previous, status, ended?, fn -> at end)
+      end
+
+    if result != {:ok, evidence}, do: FeedCustody.remember(state.custody_dir, handle, evidence)
+
+    {status, _, _} = evidence
+
+    state = %{
+      state
+      | failures: Map.put(state.failures, handle, status),
+        pending_failures: Map.put(state.pending_failures, handle, evidence)
+    }
+
+    project_pending_failure(state, handle, action)
   end
 
   defp owner_restart_exhausted?(state, handle),
@@ -1906,6 +1966,9 @@ defmodule Tightbeam.HarklightWakes do
 
   # Restart only after the preceding worker has exited and its failure is durable.
   defp recover_worker(state, handle), do: project_pending_failure(state, handle, :recover)
+
+  defp project_pending_failure(state, handle, {:read_exit, _, _} = phase),
+    do: check_recovery(state, handle, phase, :read_exit_custody)
 
   defp project_pending_failure(state, handle, action) do
     case Map.fetch(state.pending_failures, handle) do
@@ -1922,8 +1985,11 @@ defmodule Tightbeam.HarklightWakes do
 
     if retryable_failure?(status),
       do: check_recovery(state, handle, :decide, {:check_retry, status}),
-      else: state
+      else: state |> cancel_outage_timer(handle) |> stop_recovery_owner(handle)
   end
+
+  defp resume_after_projection(state, handle, :manual_failure),
+    do: check_recovery(state, handle, :failure_reason, :failure_reason)
 
   defp resume_after_projection(state, handle, mode), do: start_worker(state, handle, mode)
 
@@ -1983,7 +2049,24 @@ defmodule Tightbeam.HarklightWakes do
         if :atomics.get(gate, 1) == 0 do
           FeedCustody.retry_write(settings.custody_dir, handle)
           result = project_feed_failure(settings.db, handle, evidence, nil, gate)
-          send(manager, {:failure_projected, handle, ref, result})
+          cleared? = clear_projected_custody(settings.custody_dir, handle, result)
+          send(manager, {:failure_projected, handle, ref, result, cleared?})
+        end
+
+        own_recovery(manager, settings, handle, recovery)
+
+      {:read_exit_custody, ref, gate} ->
+        if :atomics.get(gate, 1) == 0 do
+          result = FeedCustody.pending(settings.custody_dir, handle)
+          send(manager, {:exit_custody_checked, handle, ref, result})
+        end
+
+        own_recovery(manager, settings, handle, recovery)
+
+      {:failure_reason, ref, gate} ->
+        if :atomics.get(gate, 1) == 0 do
+          reason = retry_failure_reason(settings.db, handle)
+          send(manager, {:retry_failure_reason, handle, ref, reason})
         end
 
         own_recovery(manager, settings, handle, recovery)
@@ -2068,7 +2151,9 @@ defmodule Tightbeam.HarklightWakes do
           case phase do
             :decide -> :recover
             :held -> :fenced
+            :failure_reason -> :manual_failure
             {:project, existing_action} -> existing_action
+            {:read_exit, _, _} = read -> read
           end
 
         schedule_listener_retry(state, handle, @feed_read_retry_delay, action)
@@ -2136,7 +2221,7 @@ defmodule Tightbeam.HarklightWakes do
     do: schedule_listener_retry(state, handle, @feed_read_retry_delay, :recover)
 
   defp apply_recovery_decision(state, handle, :finished),
-    do: cancel_outage_timer(state, handle)
+    do: state |> cancel_outage_timer(handle) |> stop_recovery_owner(handle)
 
   defp observe_feed_failure(state, handle, status, ended? \\ false) do
     state
@@ -2243,18 +2328,25 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp accept_failure_projection(state, handle, result) do
-    case result do
-      {:ok, [_, _, _, _] = row} -> state |> clear_pending_failure(handle) |> arm_outage(row)
-      {:ok, nil} -> clear_pending_failure(state, handle)
-      {:ok, :ok} -> state |> clear_pending_failure(handle) |> cancel_outage_timer(handle)
-      {:error, _} -> state
-    end
+    cleared? = clear_projected_custody(state.custody_dir, handle, result)
+    note_failure_projection(state, handle, result, cleared?)
   end
 
-  defp clear_pending_failure(state, handle) do
-    case FeedCustody.forget(state.custody_dir, handle) do
-      :ok -> %{state | pending_failures: Map.delete(state.pending_failures, handle)}
-      {:error, _} -> state
+  defp clear_projected_custody(dir, handle, {:ok, _}),
+    do: FeedCustody.forget(dir, handle) == :ok
+
+  defp clear_projected_custody(_dir, _handle, _error), do: false
+
+  defp note_failure_projection(state, handle, result, cleared?) do
+    state =
+      if cleared?,
+        do: %{state | pending_failures: Map.delete(state.pending_failures, handle)},
+        else: state
+
+    case result do
+      {:ok, [_, _, _, _] = row} -> arm_outage(state, row)
+      {:ok, :ok} -> cancel_outage_timer(state, handle)
+      _ -> state
     end
   end
 
@@ -2931,7 +3023,7 @@ defmodule Tightbeam.HarklightWakes do
             {:skip, if(gone?, do: start_gone(state, handle), else: state)}
 
           :defer ->
-            state = observe_feed_failure(state, handle, "feed_preparation_unavailable")
+            state = remember_feed_failure(state, handle, "feed_preparation_unavailable", false)
             {:defer, %{state | restart: MapSet.put(state.restart, {handle, :deferred_read})}}
 
           {:custody, decision} ->
@@ -3078,11 +3170,11 @@ defmodule Tightbeam.HarklightWakes do
     )
   end
 
-  defp apply_feed_result(state, handle, _token, {:projected, status, projection}) do
+  defp apply_feed_result(state, handle, _token, {:projected, status, projection, cleared?}) do
     log_listener_failure(handle, status)
     state = observe_transport_failure(state, handle, status)
     state = %{state | failures: Map.put(state.failures, handle, status)}
-    accept_failure_projection(state, handle, projection)
+    note_failure_projection(state, handle, projection, cleared?)
   end
 
   defp apply_feed_result(state, handle, _token, {:deferred_projection, status, evidence}) do
@@ -3111,7 +3203,14 @@ defmodule Tightbeam.HarklightWakes do
 
   defp apply_feed_result(state, handle, _token, :uncertain) do
     # The next admission discovers the still-owned fence.
-    %{state | failures: Map.put(state.failures, handle, "listener_terminated")}
+    result = {:unread_custody, "listener_terminated", false}
+    %{state | failures: Map.put(state.failures, handle, result)}
+  end
+
+  defp apply_feed_result(state, handle, _token, {:unread_custody, status, ended?}) do
+    log_listener_failure(handle, status)
+    state = observe_transport_failure(state, handle, status)
+    %{state | failures: Map.put(state.failures, handle, {:unread_custody, status, ended?})}
   end
 
   defp apply_feed_result(state, handle, _token, {:failed, status, ended?}) do
@@ -3384,9 +3483,15 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp start_worker(state, handle, mode \\ :existing) do
-    if mode != :retry and owner_restart_exhausted?(state, handle),
+    if exit_custody_unresolved?(state, handle) or
+         (mode != :retry and owner_restart_exhausted?(state, handle)),
       do: state,
       else: start_allowed_worker(state, handle, mode)
+  end
+
+  defp exit_custody_unresolved?(state, handle) do
+    match?({_, _, {:read_exit, _, _}}, state.recovery_checks[handle]) or
+      match?({:read_exit, _, _}, state.retry_actions[handle])
   end
 
   defp start_allowed_worker(state, handle, mode) do
@@ -3566,7 +3671,8 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp retry_in_progress?(state, handle) do
-    Map.has_key?(state.retry_waiters, handle) or
+    exit_custody_unresolved?(state, handle) or
+      Map.has_key?(state.retry_waiters, handle) or
       (listener_start_in_flight?(state, handle) and
          not Map.has_key?(state.retry_timers, handle) and
          not Map.has_key?(state.recovery_checks, handle) and
@@ -4472,14 +4578,14 @@ defmodule Tightbeam.HarklightWakes do
         :recorded_clean
 
       _ ->
-        :clean
+        :uncertain
     end
   end
 
-  defp record_worker_result(feed, {:failed, status, ended?} = result) do
+  defp record_worker_result(feed, {:failed, status, ended?}) do
     case FeedCustody.pending(feed.custody_dir, feed.handle) do
       {:error, _} ->
-        result
+        {:unread_custody, status, ended?}
 
       pending ->
         previous =
@@ -4493,9 +4599,16 @@ defmodule Tightbeam.HarklightWakes do
         FeedCustody.retry_write(feed.custody_dir, feed.handle)
 
         case project_feed_failure(feed.db, feed.handle, evidence, feed.token) do
-          {:ok, _} = projection -> {:projected, status, projection}
-          {:error, %RuntimeError{message: "listener_fenced"}} -> :fenced
-          {:error, _} -> {:deferred_projection, status, evidence}
+          {:ok, _} = projection ->
+            if clear_projected_custody(feed.custody_dir, feed.handle, projection),
+              do: {:projected, status, projection, true},
+              else: {:deferred_projection, status, evidence}
+
+          {:error, %RuntimeError{message: "listener_fenced"}} ->
+            :fenced
+
+          {:error, _} ->
+            {:deferred_projection, status, evidence}
         end
     end
   end
@@ -4856,7 +4969,8 @@ defmodule Tightbeam.HarklightWakes do
     do: GenServer.call(manager, request, @feed_manager_call_timeout)
 
   defp finish(manager, handle, status) do
-    call_feed_manager(manager, {:finished, handle, status})
+    send(manager, {:listener_start_failed, self(), handle, status})
+    :ok
   end
 
   @doc false
