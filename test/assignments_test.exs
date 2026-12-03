@@ -1423,6 +1423,56 @@ defmodule Tightbeam.AssignmentsTest do
                Enum.filter(marker_contents(ctx.db, holder), &String.contains?(&1, id))
     end
 
+    test "completion retains report and file evidence without a completion policy", ctx do
+      holder = ctx.holder.session_key
+      principal = {:session, holder}
+      item = create_work_item(ctx, "record a report")
+      files = ["notes/source.txt"]
+
+      assignment =
+        assign_call(principal, "deliver evidence", nil, item.id)
+        |> put_in([:params, :effect_kind], "evidence")
+        |> put_in([:params, :files], files)
+        |> then(&dispatch!(ctx, &1))
+
+      report =
+        ctx.handlers["artifact-record"].(
+          call("artifact-record", principal, holder, %{
+            kind: "report",
+            title: "Recorded findings",
+            origin_path: "notes/result.txt",
+            work_item_id: item.id,
+            produced_by_assignment_id: assignment.id,
+            content_base64: Base.encode64("Recorded findings")
+          })
+        )
+
+      assert %{artifact_id: report_id, content_sha256: digest} = report
+      assert is_binary(digest)
+
+      assert %{assignment: %{state: "closed", outcome: "completed"}, attest: %{id: attest_id}} =
+               dispatch!(ctx, attest_call(principal, assignment.id, "completion"))
+
+      assert Assignments.declared_files(ctx.db, assignment.id) == files
+
+      assert {:ok, [[^report_id, "report", "notes/result.txt", ^digest]]} =
+               DB.query(
+                 ctx.db,
+                 """
+                 SELECT artifactId, kind, originPath, contentSha256 FROM artifacts
+                 WHERE producedByAssignmentId=?1 AND workItemId=?2
+                 """,
+                 [assignment.id, item.id]
+               )
+
+      assert {:ok, [[^attest_id, nil]]} =
+               DB.query(
+                 ctx.db,
+                 "SELECT closingAttestId, commitRefs FROM assignments a JOIN attests t ON t.id=a.closingAttestId WHERE a.id=?1",
+                 [assignment.id]
+               )
+    end
+
     test "terminal completion reaches its opener while sibling cannot-proceed stays open", ctx do
       {delegated, sibling, _delegation} = terminal_delegated_fixture(ctx)
 
