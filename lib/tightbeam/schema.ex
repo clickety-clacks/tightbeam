@@ -4,6 +4,7 @@ defmodule Tightbeam.Schema do
   alias Tightbeam.DB
   alias Tightbeam.DB.Txn
   require Logger
+  require Tightbeam.Schema.Restoration
 
   @work_item_body_objects [
     %{
@@ -6791,7 +6792,7 @@ defmodule Tightbeam.Schema do
     :ok = DB.execute(db, "PRAGMA foreign_keys = OFF")
     :ok = DB.execute(db, "PRAGMA legacy_alter_table = ON")
 
-    try do
+    Tightbeam.Schema.Restoration.with_diagnostics :upgrade_supervision_receipt_cancellation_v1 do
       case DB.transaction(db, &upgrade_supervision_receipt_cancellation_v1_in_txn/1) do
         {:ok, :ok} ->
           :ok
@@ -6952,7 +6953,7 @@ defmodule Tightbeam.Schema do
     :ok = DB.execute(db, "PRAGMA foreign_keys = OFF")
     :ok = DB.execute(db, "PRAGMA legacy_alter_table = ON")
 
-    try do
+    Tightbeam.Schema.Restoration.with_diagnostics :upgrade_assignment_source_replacement_v1 do
       case DB.transaction(db, &upgrade_assignment_source_replacement_v1_in_txn/1) do
         {:ok, :ok} ->
           :ok
@@ -7421,7 +7422,7 @@ defmodule Tightbeam.Schema do
   def upgrade_effort_request_exit_v1(db) do
     :ok = DB.execute(db, "PRAGMA foreign_keys = OFF")
 
-    try do
+    Tightbeam.Schema.Restoration.with_diagnostics :upgrade_effort_request_exit_v1 do
       case DB.transaction(db, &upgrade_effort_request_exit_v1_in_txn/1) do
         {:ok, :ok} ->
           :ok
@@ -8102,7 +8103,7 @@ defmodule Tightbeam.Schema do
         :ok = DB.execute(db, "PRAGMA legacy_alter_table=ON")
         :ok = DB.execute(db, "PRAGMA ignore_check_constraints=ON")
 
-        try do
+        Tightbeam.Schema.Restoration.with_diagnostics :upgrade_firehose_r1 do
           case DB.transaction(db, fn txn ->
                  previous_fk_violations =
                    Tightbeam.Schema.migration_foreign_keys_in_txn(txn, ~w(decision_requests))
@@ -8430,7 +8431,7 @@ defmodule Tightbeam.Schema do
       {:ok, [[predecessor]]} when predecessor in [@shape, @pre_liveness_shape] ->
         :ok = DB.execute(db, "PRAGMA foreign_keys = OFF")
 
-        try do
+        Tightbeam.Schema.Restoration.with_diagnostics :upgrade_o2 do
           case DB.transaction(db, fn txn ->
                  previous_fk_violations =
                    Tightbeam.Schema.migration_foreign_keys_in_txn(
@@ -8608,7 +8609,7 @@ defmodule Tightbeam.Schema do
 
     :ok = DB.execute(db, "PRAGMA foreign_keys = OFF")
 
-    try do
+    Tightbeam.Schema.Restoration.with_diagnostics :upgrade_liveness_progress_receipts_v1 do
       case DB.transaction(db, fn txn ->
              previous_fk_violations =
                Tightbeam.Schema.migration_foreign_keys_in_txn(
@@ -8814,7 +8815,7 @@ defmodule Tightbeam.Schema do
     # The exact predecessor stamp selects this rebuild; no stored-DDL inference.
     :ok = DB.execute(db, "PRAGMA foreign_keys = OFF")
 
-    try do
+    Tightbeam.Schema.Restoration.with_diagnostics :upgrade_row_driven_coverage_v1 do
       case DB.transaction(db, fn txn ->
              previous_fk_violations =
                Tightbeam.Schema.migration_foreign_keys_in_txn(txn, ~w(wakes))
@@ -9120,7 +9121,7 @@ defmodule Tightbeam.Schema do
     # before commit, and restore enforcement even when the transaction raises.
     :ok = DB.execute(db, "PRAGMA foreign_keys = OFF")
 
-    try do
+    Tightbeam.Schema.Restoration.with_diagnostics :migrate_model_identity_v1 do
       case DB.transaction(db, &migrate_model_identity_v1_in_txn/1) do
         {:ok, :ok} ->
           :ok
@@ -9273,7 +9274,7 @@ defmodule Tightbeam.Schema do
     # the exact table replacement, then prove every foreign key before commit.
     :ok = DB.execute(db, "PRAGMA foreign_keys = OFF")
 
-    try do
+    Tightbeam.Schema.Restoration.with_diagnostics :migrate_notice_batching_v1_019 do
       case DB.transaction(db, &migrate_notice_batching_v1_019_in_txn(&1, predecessor, liveness?)) do
         {:ok, :ok} ->
           :ok
@@ -9711,7 +9712,7 @@ defmodule Tightbeam.Schema do
         :ok = DB.execute(db, "PRAGMA foreign_keys = OFF")
         :ok = DB.execute(db, "PRAGMA legacy_alter_table = ON")
 
-        try do
+        Tightbeam.Schema.Restoration.with_diagnostics :upgrade_cannot_proceed do
           case DB.transaction(db, &migrate_cannot_proceed_in_txn/1) do
             {:ok, :ok} ->
               :ok
@@ -9819,7 +9820,7 @@ defmodule Tightbeam.Schema do
     # those references rather than validating the intermediate schema at rename.
     :ok = DB.execute(db, "PRAGMA legacy_alter_table = ON")
 
-    try do
+    Tightbeam.Schema.Restoration.with_diagnostics :migrate_sessions_provider_shape do
       case DB.transaction(db, &migrate_sessions_provider_shape_in_txn(&1, source_shape)) do
         {:ok, :ok} ->
           :ok
@@ -10733,7 +10734,7 @@ defmodule Tightbeam.Schema do
     # Preserve their source-owned references during the table swap.
     :ok = DB.execute(db, "PRAGMA legacy_alter_table = ON")
 
-    try do
+    Tightbeam.Schema.Restoration.with_diagnostics :migrate_cursor_provider_v1_020 do
       case DB.transaction(db, &migrate_cursor_provider_v1_020_in_txn/1) do
         {:ok, :ok} ->
           :ok
