@@ -7765,8 +7765,32 @@ defmodule Tightbeam.Gateway do
   defp apply_failure_text(%{"message" => message}) when is_binary(message), do: message
   defp apply_failure_text(reason), do: inspect(reason)
 
+  defp onboard_antigravity_result(config, params) do
+    machine = params[:machine] || Placement.local_host_name()
+
+    with true <-
+           params[:phase] == "begin" and params[:kind] == "subscription" and
+             is_nil(params[:source]),
+         {:ok, target} <- Placement.account_target(config, machine),
+         {:ok, result} <- Tightbeam.Harness.Antigravity.native_onboarding(target) do
+      Map.put(result, :machine, machine)
+    else
+      false ->
+        %{code: "invalid_message", message: "Antigravity uses its native terminal sign-in."}
+
+      {:error, :unknown_host} ->
+        %{code: "unknown_host", message: "unknown onboarding machine"}
+
+      {:error, denial} ->
+        denial
+    end
+  end
+
   defp onboard_result(config, %{params: %{provider: command} = params} = call) do
     case Harness.onboarding_provider(command) do
+      {_provider, "antigravity-native-login"} ->
+        onboard_antigravity_result(config, params)
+
       {provider, ceremony} ->
         case params[:phase] do
           phase when phase in ["begin", "finish", "cancel"] ->
