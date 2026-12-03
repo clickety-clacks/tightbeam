@@ -12,6 +12,7 @@ defmodule Tightbeam.HarklightWakes do
     ErrorDiagnostic,
     HarklightAgent,
     HarklightFailures,
+    HarklightFeedPosition,
     HarklightHoldReason,
     HarklightItemIds,
     HarklightLifecycle,
@@ -171,19 +172,7 @@ defmodule Tightbeam.HarklightWakes do
   );
   """
 
-  # A conversation with messages from before protocol 2 that has never been
-  # opened under it. Its first read is never a snapshot.
-  @earlier_unopened_sql """
-  (NOT EXISTS(SELECT 1 FROM harklight_feed_checkpoints c WHERE c.handle=h.handle)
-   AND (h.lastCursor>0
-     OR NOT EXISTS(SELECT 1 FROM harklight_wake_requests r WHERE r.handle=h.handle)
-     OR EXISTS(
-       SELECT 1 FROM harklight_wake_requests r
-       LEFT JOIN harklight_send_operations o
-         ON o.senderId=r.senderId AND o.messageId=r.messageId AND o.state='bound'
-       WHERE r.handle=h.handle AND COALESCE(
-         CASE WHEN json_valid(o.payload) THEN json_extract(o.payload,'$.request.protocol') END,0)<>2)))
-  """
+  @earlier_unopened_sql HarklightFeedPosition.earlier_unopened_sql()
 
   # A migration rule, not a stop: such a conversation opens only by explicit
   # retry. Once chosen, its open continues by itself. Set this to "0" to drop
@@ -1888,7 +1877,7 @@ defmodule Tightbeam.HarklightWakes do
 
                   true ->
                     if pending_open_enabled?() and cursor_expired?(status),
-                      do: want_pending_open_in_txn(txn, handle)
+                      do: HarklightFeedPosition.want_pending_open_in_txn(txn, handle)
 
                     Outage.start_in_txn(txn, handle, failure_details(status), at)
                 end
@@ -1985,19 +1974,6 @@ defmodule Tightbeam.HarklightWakes do
 
   defp cursor_expired?({:harklight_failure, "cursor_expired", _, _}), do: true
   defp cursor_expired?(_), do: false
-
-  # An expired position is recorded with the wish, so that a position which has
-  # moved since is followed instead.
-  defp want_pending_open_in_txn(txn, handle),
-    do:
-      Txn.q(
-        txn,
-        """
-        INSERT OR IGNORE INTO harklight_pending_opens(handle,expired)
-        VALUES(?1,(SELECT rev FROM harklight_feed_checkpoints WHERE handle=?1))
-        """,
-        [handle]
-      )
 
   # A failure the Agent or the capture path identified, as opposed to a lost
   # connection or an unexplained exit. These outrank a closing child's silence.
@@ -2598,7 +2574,7 @@ defmodule Tightbeam.HarklightWakes do
     result =
       if valid_worker?(state, handle, from) do
         with :ok <- ensure_feed_item_ids(state.db, handle) do
-          case feed_start(state.db, handle) do
+          case HarklightFeedPosition.start(state.db, handle, pending_open_enabled?()) do
             {:ok, start} -> {:ok, state.db, start}
             _ -> {:error, "capture_unavailable"}
           end
@@ -2612,7 +2588,9 @@ defmodule Tightbeam.HarklightWakes do
 
   def handle_call({:pending_open, handle, step}, from, state) do
     if pending_open_enabled?() and valid_worker?(state, handle, from) do
-      case DB.transaction(state.db, &pending_open_in_txn(&1, handle, step)) do
+      case DB.transaction(state.db, fn txn ->
+             HarklightFeedPosition.pending_open_in_txn(txn, handle, step, &pending_open_stopped/4)
+           end) do
         {:ok, :stopped} ->
           state = cancel_outage_timer(state, handle)
           {:reply, :stopped, %{state | stopping: MapSet.put(state.stopping, handle)}}
@@ -2773,118 +2751,7 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  defp feed_start(db, handle) do
-    if pending_open_enabled?() do
-      DB.transaction(db, &feed_start_in_txn(&1, handle))
-    else
-      case DB.query(db, "SELECT rev FROM harklight_feed_checkpoints WHERE handle=?1", [handle]) do
-        {:ok, [[rev]]} -> {:ok, {:after, rev, :agent_recovers}}
-        {:ok, []} -> {:ok, :snapshot}
-        error -> error
-      end
-    end
-  end
-
-  # How a feed starts is decided here only.
-  defp feed_start_in_txn(txn, handle) do
-    # An explicit retry of a stopped open prepares afresh.
-    Txn.q(
-      txn,
-      "UPDATE harklight_pending_opens SET rev=NULL,token=NULL,resumed=0,stopped=0 WHERE handle=?1 AND stopped=1",
-      [handle]
-    )
-
-    [[rev, earlier_unopened]] =
-      Txn.q(
-        txn,
-        """
-        SELECT c.rev,#{@earlier_unopened_sql} FROM harklight_wake_handles h
-        LEFT JOIN harklight_feed_checkpoints c ON c.handle=h.handle WHERE h.handle=?1
-        """,
-        [handle]
-      )
-
-    # The position that expired is no longer the position, as after a rollback to
-    # a version whose Agent recovered by itself.
-    Txn.q(
-      txn,
-      "DELETE FROM harklight_pending_opens WHERE handle=?1 AND token IS NULL AND expired IS NOT NULL AND expired IS NOT ?2",
-      [handle, rev]
-    )
-
-    if earlier_unopened == 1, do: want_pending_open_in_txn(txn, handle)
-
-    # What an Agent and Server without the pending read do instead, as long as
-    # nothing was prepared: an expired position keeps the Agent's own recovery, a
-    # new conversation starts from a snapshot, and an old one stays unopened.
-    older =
-      cond do
-        is_integer(rev) -> {:after, rev, :agent_recovers}
-        earlier_unopened == 1 -> nil
-        true -> :snapshot
-      end
-
-    case Txn.q(txn, "SELECT rev,token FROM harklight_pending_opens WHERE handle=?1", [handle]) do
-      [[open_rev, token]] when is_binary(token) -> {:pending, {open_rev, token}, nil}
-      [] when is_integer(rev) -> {:after, rev}
-      _ -> {:pending, {nil, nil}, older}
-    end
-  end
-
-  # The token is stored before anything is served under it, and once only.
-  defp pending_open_in_txn(txn, handle, {:prepared, rev, token}) do
-    Txn.q(
-      txn,
-      """
-      INSERT INTO harklight_pending_opens(handle,rev,token) VALUES(?1,?2,?3)
-      ON CONFLICT(handle) DO UPDATE SET rev=excluded.rev,token=excluded.token,resumed=0
-      WHERE token IS NULL
-      """,
-      [handle, rev, token]
-    )
-
-    [[rev, token]] =
-      Txn.q(txn, "SELECT rev,token FROM harklight_pending_opens WHERE handle=?1", [handle])
-
-    {:ok, rev, token}
-  end
-
-  defp pending_open_in_txn(txn, handle, {:resuming, token}) do
-    [[resumed]] =
-      Txn.q(txn, "SELECT resumed FROM harklight_pending_opens WHERE handle=?1 AND token=?2", [
-        handle,
-        token
-      ])
-
-    Txn.q(txn, "UPDATE harklight_pending_opens SET resumed=1 WHERE handle=?1", [handle])
-    {:ok, resumed == 1}
-  end
-
-  # A rejected token may be replaced only if it never served anything.
-  defp pending_open_in_txn(txn, handle, {:rejected, token, false}) do
-    Txn.q(
-      txn,
-      "UPDATE harklight_pending_opens SET rev=NULL,token=NULL,resumed=0 WHERE handle=?1 AND token=?2",
-      [handle, token]
-    )
-
-    :unserved
-  end
-
-  defp pending_open_in_txn(txn, handle, {:rejected, token, true}) do
-    now = System.system_time(:millisecond)
-
-    Txn.q(txn, "UPDATE harklight_pending_opens SET stopped=1 WHERE handle=?1 AND token=?2", [
-      handle,
-      token
-    ])
-
-    Txn.q(
-      txn,
-      "UPDATE harklight_wake_handles SET state='unavailable',lastError='pending_token_invalid',updatedAt=?2 WHERE handle=?1 AND state<>'complete'",
-      [handle, now]
-    )
-
+  defp pending_open_stopped(txn, handle, token, now) do
     Outage.finish_in_txn(txn, handle, false, now)
 
     [[session]] =
@@ -2900,8 +2767,6 @@ defmodule Tightbeam.HarklightWakes do
       token,
       now
     )
-
-    :stopped
   end
 
   defp apply_feed_result(state, handle, token, :clean) do
