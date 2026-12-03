@@ -1360,6 +1360,11 @@ defmodule Tightbeam.AssignmentsTest do
             WHERE a.id=NEW.assignmentId AND a.state='closed' AND a.outcome='completed'
               AND a.closingAttestId IS NOT NULL AND slate.state='pending'
           );
+          SELECT RAISE(ABORT, 'terminal notice must precede remedy and holder-prod cancellation')
+          WHERE (
+            SELECT count(*) FROM wakes
+            WHERE wakeId IN ('#{remedy_id}', '#{prod.wake_id}') AND state='pending'
+          ) != 2;
         END;
 
         CREATE TRIGGER fixture_check_completion_fact BEFORE INSERT ON condition_facts
@@ -1402,7 +1407,17 @@ defmodule Tightbeam.AssignmentsTest do
                Wakes.get(ctx.db, slate_id)
 
       assert slate_prompt =~ "Assignment #{id} was completed by session:#{holder}."
-      assert ConditionFacts.latest(ctx.db, "assignment-landed", id).id == fact.fact_id
+      fact_id = fact.fact_id
+
+      assert {:ok, [[^fact_id, "process:tightbeam", ^owner]]} =
+               DB.query(
+                 ctx.db,
+                 """
+                 SELECT id, origin, ownerUserId FROM condition_facts
+                 WHERE kind='assignment-landed' AND scope=?1
+                 """,
+                 [id]
+               )
 
       assert ["[assignment opened: #{id}]", filed_marker, closed_marker] ==
                Enum.filter(marker_contents(ctx.db, holder), &String.contains?(&1, id))
