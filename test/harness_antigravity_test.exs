@@ -10,6 +10,93 @@ defmodule Tightbeam.Harness.AntigravityTest do
     assert_raise ArgumentError, fn -> Harness.parse!("antigravity") end
   end
 
+  test "runtime pins distinguish Linux and Darwin execution architectures" do
+    assert Antigravity.runtime_platform({:unix, :darwin}, "aarch64-apple-darwin") ==
+             :darwin_arm64
+
+    assert Antigravity.runtime_platform({:unix, :linux}, "x86_64-pc-linux-gnu") == :linux_x86_64
+    assert Antigravity.runtime_platform({:unix, :linux}, "aarch64-unknown-linux-gnu") == :linux_arm64
+    assert Antigravity.runtime_platform({:unix, :darwin}, "x86_64-apple-darwin") == nil
+  end
+
+  @tag :tmp_dir
+  test "target identity projection checks the bound workspace and current digest", %{tmp_dir: root} do
+    alias Tightbeam.Harness.Antigravity.Target
+
+    home = Path.join(root, "native")
+    cwd = Path.join(root, "workspace")
+    config = Path.join([home, ".gemini", "antigravity-cli"])
+    File.mkdir_p!(config)
+    File.mkdir!(cwd)
+
+    for directory <- [home, Path.dirname(config), config], do: File.chmod!(directory, 0o700)
+
+    destination = "fixture@worker"
+
+    run = fn argv ->
+      [_destination, "exec" | command] = Enum.drop_while(argv, &(&1 != destination))
+      System.cmd("/bin/sh", ["-c", "exec " <> Enum.join(command, " ")])
+    end
+
+    guidance = "fixture identity"
+
+    request = %{
+      home: home,
+      cwd: cwd,
+      guidance: guidance,
+      digest: Antigravity.identity_digest(guidance),
+      hook: Antigravity.identity_hook_source()
+    }
+
+    assert {:ok, %{}} = Target.run(destination, "project", request, run)
+    assert {:ok, %{}} = Target.run(destination, "check", request, run)
+
+    stale = %{request | digest: Antigravity.identity_digest("stale identity")}
+    assert {:error, :unverified_antigravity_target} = Target.run(destination, "check", stale, run)
+
+    other = %{request | cwd: root}
+    assert {:error, :unverified_antigravity_target} = Target.run(destination, "check", other, run)
+  end
+
+  @tag :tmp_dir
+  test "streamed identity supports large guidance and rebinds a copied managed hook", %{
+    tmp_dir: root
+  } do
+    alias Tightbeam.Harness.Antigravity.Target
+
+    home = Path.join(root, "native")
+    source = Path.join(root, "source")
+    destination = Path.join(root, "destination")
+    config = Path.join([home, ".gemini", "antigravity-cli"])
+    File.mkdir_p!(config)
+
+    for directory <- [home, Path.dirname(config), config], do: File.chmod!(directory, 0o700)
+    File.mkdir_p!(Path.join(source, ".agents"))
+
+    hook_path = Path.join([source, ".agents", "hooks.json"])
+    unrelated = %{"unrelated" => %{"PreInvocation" => []}}
+    File.write!(hook_path, JSON.encode!(unrelated))
+    guidance = String.duplicate("fixture guidance ", 12_000)
+
+    request = %{
+      home: home,
+      cwd: source,
+      guidance: guidance,
+      digest: Antigravity.identity_digest(guidance),
+      hook: Antigravity.identity_hook_source()
+    }
+
+    assert {:ok, %{}} = Target.stream(nil, "project", request)
+    assert {:ok, %{}} = Target.stream(nil, "check", Map.delete(request, :guidance))
+    File.cp_r!(source, destination)
+
+    move = %{home: home, source: source, cwd: destination, hook: request.hook}
+    assert {:ok, %{}} = Target.stream(nil, "discard_moved_hook", move)
+    assert JSON.decode!(File.read!(Path.join([destination, ".agents", "hooks.json"]))) == unrelated
+    assert {:ok, %{}} = Target.stream(nil, "project", %{request | cwd: destination})
+    assert {:ok, %{}} = Target.stream(nil, "check", %{request | cwd: destination})
+  end
+
   @tag :tmp_dir
   test "cold Antigravity placement bypasses generic credential-owner metadata", %{tmp_dir: root} do
     db = start_supervised!({DB, path: ":memory:", name: nil})

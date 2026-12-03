@@ -252,6 +252,12 @@ defmodule Tightbeam.Firehose.Publisher do
   @spec committed(String.t(), map(), map()) :: :ok
   def committed(class, payload, refs \\ %{}), do: Hub.committed(class, payload, refs)
 
+  def assignment_opened_in_txn(txn, assignment) do
+    committed_in_txn(txn, "assignment.opened", StateResources.assignment(assignment), %{
+      "workItemId" => assignment.workItemId
+    })
+  end
+
   @doc "Queue one committed state notice on the transaction that produced it."
   @spec committed_in_txn(Txn.t(), String.t(), map(), map()) :: :ok
   @spec committed_in_txn(Txn.t(), String.t(), map(), map(), term()) :: :ok
@@ -306,6 +312,20 @@ defmodule Tightbeam.Firehose.Publisher do
       Hub.destination(hub),
       {:publish, source_invalidation_notice(class, source_version, occurred_at, refs)}
     )
+  end
+
+  @doc false
+  def decision_lifecycle_in_txn(%Txn{} = txn, hub, version, at, refs, kind, status, audience)
+      when is_integer(version) and version > 0 do
+    notice = %{
+      "class" => "decision_request.changed",
+      "op" => "observe",
+      "occurredAt" => at,
+      "refs" => refs,
+      "payload" => %{"kind" => kind, "status" => status, "sourceVersion" => version}
+    }
+
+    Txn.handoff(txn, Hub.destination(hub), {:publish_scoped, notice, audience})
   end
 
   @doc false

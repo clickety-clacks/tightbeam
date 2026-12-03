@@ -8,9 +8,13 @@ defmodule Tightbeam.SessionCustodyTransfer do
     defexception [:code]
   end
 
-  def handle(db, %{principal: {:user, owner}} = call), do: handle_owner(db, owner, call)
+  def handle(db, call, transfer_delivery_owner_in_txn) do
+    handle_call(db, Map.put(call, :transfer_delivery_owner_in_txn, transfer_delivery_owner_in_txn))
+  end
 
-  def handle(db, %{principal: {:session, caller}} = call) do
+  defp handle_call(db, %{principal: {:user, owner}} = call), do: handle_owner(db, owner, call)
+
+  defp handle_call(db, %{principal: {:session, caller}} = call) do
     case DB.transaction(db, fn txn ->
            case Txn.q(txn, "SELECT ownerUserId FROM sessions WHERE sessionKey=?1", [caller]) do
              [[owner]] -> handle_owner_in_txn(txn, owner, call)
@@ -23,7 +27,7 @@ defmodule Tightbeam.SessionCustodyTransfer do
     end
   end
 
-  def handle(_db, _call), do: refusal("user_principal_required")
+  defp handle_call(_db, _call), do: refusal("user_principal_required")
 
   defp handle_owner(db, owner, call) do
     case DB.transaction(db, &handle_owner_in_txn(&1, owner, call)) do
@@ -220,13 +224,6 @@ defmodule Tightbeam.SessionCustodyTransfer do
 
     update_ids!(
       txn,
-      selected.work_items,
-      "UPDATE work_items SET deliveryOwnerSessionKey=?2 WHERE id=?1 AND deliveryOwnerSessionKey=?3 AND state='open'",
-      [target, source]
-    )
-
-    update_ids!(
-      txn,
       selected.openers,
       "UPDATE assignments SET currentOpenerSessionKey=?2 WHERE id=?1 AND COALESCE(currentOpenerSessionKey,openedBySession)=?3 AND state='open'",
       [target, source]
@@ -307,7 +304,13 @@ defmodule Tightbeam.SessionCustodyTransfer do
     end
 
     Enum.each(selected.work_items, fn item_id ->
-      Wakes.readdress_accountability_notices_in_txn(txn, item_id)
+      call.transfer_delivery_owner_in_txn.(txn, item_id, source, target, %{
+        kind: "session_custody_transfer",
+        id: event,
+        at: at,
+        principal: call.principal
+      })
+
       WorkItemSummary.publish_change_in_txn(txn, item_id, call)
     end)
 

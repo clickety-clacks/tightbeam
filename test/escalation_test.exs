@@ -204,13 +204,65 @@ defmodule Tightbeam.EscalationTest do
              DB.query(ctx.db, "SELECT kind FROM condition_facts WHERE scope=?1", [id])
   end
 
+  test "a statute with an unavailable source publishes only its known refs", ctx do
+    alias Tightbeam.Firehose.Hub
+
+    previous = Application.fetch_env(:tightbeam, :wait_links_enabled)
+    Application.put_env(:tightbeam, :wait_links_enabled, true)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, :wait_links_enabled, value)
+        :error -> Application.delete_env(:tightbeam, :wait_links_enabled)
+      end
+    end)
+
+    assignment_id = "a-unavailable-source"
+    insert_assignment!(ctx.db, assignment_id, ctx.raiser.session_key, "open")
+    start_supervised!({Hub, name: Hub})
+
+    :ok =
+      Hub.register(Hub, self(), %{
+        mode: :filtered,
+        db: ctx.db,
+        user_id: "flynn",
+        principal_kind: :user,
+        principal_id: "flynn"
+      })
+
+    :ok = Hub.subscribe(Hub, self(), "scoped", %{"classes" => ["decision_request.changed"]})
+
+    call = call(ctx.raiser, %{assignment_id: assignment_id, kind: "completion"})
+    opts = Map.put(escalation_ctx(), :source_unavailable, true)
+    assert {:decision_pending, id} = Escalation.escalate(ctx.db, call, statute(), opts)
+    assert %{context: %{"sourceUnavailable" => true}} = Escalation.raw_by_id(ctx.db, id)
+
+    assert_receive {:firehose_notice,
+                    %{
+                      "class" => "decision_request.changed",
+                      "subscriptionId" => "scoped",
+                      "refs" => refs,
+                      "payload" => %{"kind" => "statute", "status" => "open"}
+                    }}
+
+    assert refs == %{"decisionRequestId" => id, "assignmentId" => assignment_id}
+    refute_receive {:firehose_notice, _}
+  end
+
   test "statute open, ruling, and consume publish their committed decision snapshots", ctx do
     alias Tightbeam.Firehose.Hub
 
     start_supervised!({Hub, name: Hub})
 
     :ok =
-      Hub.register(Hub, self(), %{mode: :filtered, db: ctx.db, user_id: "flynn", is_admin: true})
+      Hub.register(Hub, self(), %{
+        mode: :filtered,
+        db: ctx.db,
+        user_id: "flynn",
+        is_admin: true,
+        principal_kind: :user,
+        principal_id: "flynn"
+      })
 
     :ok = Hub.subscribe(Hub, self(), "g6-decision", %{"classes" => ["decision_request."]})
 
@@ -239,14 +291,27 @@ defmodule Tightbeam.EscalationTest do
     assert ruled["payload"]["status"] == "ruled"
     Hub.delivered(Hub, self())
 
+    :ok = Hub.subscribe(Hub, self(), "scoped", %{"classes" => ["decision_request.changed"]})
     assert Escalation.consume(ctx.db, id)
-    assert_receive {:firehose_notice, consumed}
+
+    assert_receive {:firehose_notice,
+                    %{
+                      "class" => "decision_request.changed",
+                      "subscriptionId" => "scoped",
+                      "refs" => %{"decisionRequestId" => ^id},
+                      "payload" => %{"status" => "consumed", "sourceVersion" => version}
+                    }}
+
+    assert_receive {:firehose_notice, %{"class" => "decision_request.consumed"} = consumed}
     assert consumed["class"] == "decision_request.consumed"
     assert consumed["schemaVersion"] == 2
     assert consumed["resource"] == "decision requests"
     assert consumed["refs"] == %{"decisionRequestId" => id}
     assert consumed["payload"]["status"] == "consumed"
+    assert version == consumed["payload"]["rowVersion"]
     assert consumed["payload"]["rowVersion"] > ruled["payload"]["rowVersion"]
+    refute Escalation.consume(ctx.db, id)
+    refute_receive {:firehose_notice, _}
     assert Escalation.raw_by_id(ctx.db, id).row_schema_revision == 2
     Hub.delivered(Hub, self())
     :ok = Hub.unsubscribe(Hub, self(), "g6-decision")

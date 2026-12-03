@@ -1,6 +1,7 @@
 defmodule Tightbeam.RowReactions.Notice do
   @moduledoc false
   alias Tightbeam.{HarnessRecoveryNotice, NoticeBatcher, Wakes}
+  alias Tightbeam.NoticeTransition
   alias Tightbeam.DB.Txn
   alias Tightbeam.RowReactions.{Reference, Store}
 
@@ -326,11 +327,12 @@ defmodule Tightbeam.RowReactions.Notice do
       # changes; a turn that already owns the bytes is immutable.
       :ok = NoticeBatcher.readdress_source_in_txn(txn, old.wake_id)
 
-      Txn.q(
-        txn,
-        "UPDATE wakes SET sessionKey=?2,prompt=?3,dueAt=?4,firedAt=NULL WHERE wakeId=?1 AND state='pending' AND deliveredTurnSeq IS NULL",
-        [old.wake_id, input.session_key, input.prompt, input.due_at]
-      )
+      NoticeTransition.apply_in_txn(txn, :reschedule_source, [
+        old.wake_id,
+        input.session_key,
+        input.prompt,
+        input.due_at
+      ])
 
       NoticeBatcher.record_policy_in_txn(txn, Wakes.get_in_txn(txn, old.wake_id))
       Wakes.schedule_changed_in_txn(txn, :wake_ready)
