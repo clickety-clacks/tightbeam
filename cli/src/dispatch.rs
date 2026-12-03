@@ -4902,7 +4902,14 @@ fn print_current_session_identity() -> Result<(), String> {
 }
 
 fn current_session_key_from(cwd: &Path) -> Result<String, String> {
+    let root = std::env::var_os("TIGHTBEAM_SESSION_DISCOVERY_ROOT").map(PathBuf::from);
     for directory in cwd.ancestors() {
+        if root
+            .as_deref()
+            .is_some_and(|root| !directory.starts_with(root))
+        {
+            break;
+        }
         let path = directory.join(".tightbeam-session");
         match fs::symlink_metadata(&path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -5317,17 +5324,21 @@ mod tests {
         {
             std::fs::remove_file(&marker).unwrap();
             std::os::unix::fs::symlink(nested.join("missing-target"), &marker).unwrap();
-            assert!(super::current_session_key_from(&cwd)
-                .unwrap_err()
-                .contains("unreadable"));
+            assert!(
+                super::current_session_key_from(&cwd)
+                    .unwrap_err()
+                    .contains("unreadable")
+            );
             std::fs::remove_file(&marker).unwrap();
         }
         #[cfg(not(unix))]
         std::fs::remove_file(&marker).unwrap();
         std::fs::remove_file(root.join(".tightbeam-session")).unwrap();
-        assert!(super::current_session_key_from(&cwd)
-            .unwrap_err()
-            .starts_with("session identity unavailable"));
+        assert!(
+            super::current_session_key_from(&cwd)
+                .unwrap_err()
+                .starts_with("session identity unavailable")
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -6123,9 +6134,11 @@ mod tests {
                 assert!(result.is_ok());
                 assert_eq!(*paths.borrow(), vec!["/version", "/agent/dispatch"]);
             } else {
-                assert!(result
-                    .unwrap_err()
-                    .contains("capability_missing: transcript-filters-v1"));
+                assert!(
+                    result
+                        .unwrap_err()
+                        .contains("capability_missing: transcript-filters-v1")
+                );
                 assert_eq!(*paths.borrow(), vec!["/version"]);
             }
         }
@@ -6175,9 +6188,11 @@ mod tests {
         assert_eq!(result["features"][0], "stale-turn-settlement-v1");
         let lines = server.join().unwrap();
         assert_eq!(lines[0], "GET /version HTTP/1.1\r\n");
-        assert!(lines
-            .iter()
-            .any(|line| line.to_ascii_lowercase() == "authorization: bearer fixture-token\r\n"));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.to_ascii_lowercase() == "authorization: bearer fixture-token\r\n")
+        );
     }
 
     #[test]
@@ -6266,23 +6281,25 @@ mod tests {
             "--replace-queued",
             "--fallback-after",
         ] {
-            assert!(crate::args::parse(
-                [
-                    "wake",
-                    "--session",
-                    "recipient",
-                    "--prompt",
-                    "check",
-                    "--cron",
-                    "0 * * * *",
-                    flag,
-                    "1"
-                ]
-                .iter()
-                .map(|s| s.to_string())
-                .collect()
-            )
-            .is_err());
+            assert!(
+                crate::args::parse(
+                    [
+                        "wake",
+                        "--session",
+                        "recipient",
+                        "--prompt",
+                        "check",
+                        "--cron",
+                        "0 * * * *",
+                        flag,
+                        "1"
+                    ]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect()
+                )
+                .is_err()
+            );
         }
     }
 
@@ -6411,10 +6428,12 @@ mod tests {
         );
         assert_eq!(
             args::parse(
-                ["wake", "--role", "owner", "--prompt", "go", "--class", "", "--as", "coder",]
-                    .iter()
-                    .map(|value| (*value).to_owned())
-                    .collect()
+                [
+                    "wake", "--role", "owner", "--prompt", "go", "--class", "", "--as", "coder",
+                ]
+                .iter()
+                .map(|value| (*value).to_owned())
+                .collect()
             )
             .unwrap_err(),
             "--class requires a class name"
@@ -8104,13 +8123,15 @@ mod tests {
         }
         let error = discover_with(|name| session_env.get(name).cloned(), &cwd, &root).unwrap_err();
         assert!(error.starts_with("malformed session file"));
-        assert!(error.contains(
-            &ancestor
-                .join("work")
-                .join(".tightbeam-session")
-                .display()
-                .to_string()
-        ));
+        assert!(
+            error.contains(
+                &ancestor
+                    .join("work")
+                    .join(".tightbeam-session")
+                    .display()
+                    .to_string()
+            )
+        );
 
         fs::remove_dir_all(root).unwrap();
     }
@@ -8552,11 +8573,13 @@ mod tests {
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             let mut lines = BufReader::new(stream).lines();
-            assert!(lines
-                .next()
-                .unwrap()
-                .unwrap()
-                .starts_with("POST /agent/dispatch "));
+            assert!(
+                lines
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .starts_with("POST /agent/dispatch ")
+            );
             let request_id = lines
                 .by_ref()
                 .map(Result::unwrap)
@@ -9273,8 +9296,11 @@ mod tests {
         assert!(human.contains("attempt requestId=req_abcdefghijklmnopqrstuv operation=cli.list"));
         assert!(human.contains("diagnostic code=gateway_unavailable operation=cli.list"));
         assert!(human.contains("cause=dns_failed elapsedMs=12 timeoutSource=none budgetMs=null"));
-        assert!(human
-            .contains("gatewayAccepted=false effectKind=read effectState=none action=retry_safe"));
+        assert!(
+            human.contains(
+                "gatewayAccepted=false effectKind=read effectState=none action=retry_safe"
+            )
+        );
         assert_eq!(
             machine["attempt"],
             serde_json::json!({

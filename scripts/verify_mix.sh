@@ -127,6 +127,7 @@ fi
 # active.  `--sname` is an argv option on this VM only; exporting ERL_FLAGS or
 # ELIXIR_ERL_OPTIONS would leak the name into child BEAMs spawned by tests.
 gate_marker=$(mktemp -d "${TMPDIR:-/tmp}/tightbeam-mix-gate.XXXXXXXX")
+gate_marker=$(CDPATH= cd -- "$gate_marker" && pwd -P)
 trap 'rm -rf "$gate_marker"' EXIT HUP INT TERM
 gate_node="tightbeam_mix_gate_${gate_marker##*.}"
 
@@ -136,8 +137,8 @@ export TIGHTBEAM_PORT=0
 export TIGHTBEAM_BASE_DIR="$gate_marker/base"
 mkdir -p "$TIGHTBEAM_BASE_DIR"
 export TIGHTBEAM_URL=http://127.0.0.1:0
-export TIGHTBEAM_TOKEN=source-test-only
-export TIGHTBEAM_SESSION_DISCOVERY_ROOT="$(CDPATH= cd -- "$script_dir/.." && pwd -P)"
+export TIGHTBEAM_SESSION_DISCOVERY_ROOT="$gate_marker"
+export TMPDIR="$gate_marker"
 
 printf 'Authoritative Mix gate: node=%s port=0\n' "$gate_node"
 if [ "$beam_runner" = mise ]; then
