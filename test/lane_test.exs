@@ -37,6 +37,16 @@ defmodule Tightbeam.LaneTest do
       do: {:reply, GenServer.call(state.db, request, :infinity), state}
   end
 
+  defmodule ManagerDiagnostics do
+    def log(%{msg: {:string, message}, meta: %{mfa: {LaneManager, _, _}}}, %{
+          config: %{test: test}
+        }) do
+      send(test, {:manager_diagnostic, IO.chardata_to_string(message)})
+    end
+
+    def log(_event, _config), do: :ok
+  end
+
   setup do
     db = :"db_#{System.unique_integer([:positive])}"
     start_supervised!({DB, path: ":memory:", name: db})
@@ -585,6 +595,84 @@ defmodule Tightbeam.LaneTest do
     send(manager, :tick)
     :sys.get_state(manager)
     assert Tightbeam.SchedulerMisses.count() == before + 1
+  end
+
+  test "admission, reservation and repair keep the supervisor's start refusal in diagnostics",
+       ctx do
+    capture_manager_diagnostics()
+
+    lane_sup =
+      start_supervised!(
+        Supervisor.child_spec({DynamicSupervisor, strategy: :one_for_one, max_children: 0},
+          id: :full_lane_supervisor
+        )
+      )
+
+    manager =
+      start_supervised!(
+        {LaneManager,
+         db: ctx.db,
+         lane_sup: lane_sup,
+         task_sup: ctx.task_sup,
+         name: :start_refusal_manager,
+         runner: fn _ -> flunk("a refused lane cannot run") end}
+      )
+
+    assert :ok = LaneManager.ensure_lane(manager, "k1")
+
+    assert_receive {:manager_diagnostic, "could not start session lane: error max_children"},
+                   5_000
+
+    assert :ok = LaneManager.ensure_lane_quiet(manager, "k1")
+
+    assert_receive {:manager_diagnostic, "could not start session lane: error max_children"},
+                   5_000
+
+    GenServer.cast(manager, {:ensure_lane, "k1"})
+
+    assert_receive {:manager_diagnostic, "could not start session lane: error max_children"},
+                   5_000
+
+    assert {:error, :reservation_lost} = LaneManager.ensure_settlement_lane(manager, "k1")
+
+    assert_receive {:manager_diagnostic, "could not start session lane: error max_children"},
+                   5_000
+
+    seq = enqueue!(ctx.db, "k1", "retain the queued turn")
+    assert :ok = LaneManager.reconcile(manager)
+
+    assert_receive {:manager_diagnostic, "could not start session lane: error max_children"},
+                   5_000
+
+    assert {:ok, [["queued"]]} = DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [seq])
+  end
+
+  test "a failed park recovery logs the database cause without taking down the manager", ctx do
+    capture_manager_diagnostics()
+    :ok = DB.execute(ctx.db, "DROP TABLE harness_processes")
+
+    manager =
+      start_supervised!(
+        {LaneManager,
+         db: ctx.db,
+         lane_sup: ctx.lane_sup,
+         task_sup: ctx.task_sup,
+         name: :park_recovery_failure_manager,
+         runner: fn _ -> flunk("no turn is queued") end}
+      )
+
+    assert_receive {:manager_diagnostic, "failed park recovery task exited: exit " <> detail},
+                   5_000
+
+    assert detail =~ "MatchError"
+    assert detail =~ "no such table: harness_processes"
+    assert %{park_recovery: nil} = :sys.get_state(manager, 5_000)
+  end
+
+  defp capture_manager_diagnostics do
+    id = :lane_manager_failure_diagnostics
+    :ok = :logger.add_handler(id, ManagerDiagnostics, %{level: :error, config: %{test: self()}})
+    on_exit(fn -> :logger.remove_handler(id) end)
   end
 
   test "a committed enqueue handoff starts a recipient lane without reconciliation", ctx do
