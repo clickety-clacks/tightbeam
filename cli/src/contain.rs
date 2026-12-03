@@ -109,9 +109,21 @@ fn run(args: RailExecArgs) -> i32 {
 // A report is advisory and never changes the wrapper's exit status.
 fn write_wrapper_diagnostic(report: &[u8]) {
     if let Some(path) = std::env::var_os(DIAGNOSTIC_PATH) {
-        if let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(path) {
-            let _ = file.write_all(report);
-        }
+        let file = OpenOptions::new().write(true).create_new(true).open(path);
+        write_wrapper_record(file, report, &mut io::stderr());
+    }
+}
+
+fn write_wrapper_record(file: io::Result<impl Write>, report: &[u8], diagnostics: &mut impl Write) {
+    let result = match file {
+        Ok(mut file) => file
+            .write_all(report)
+            .map_err(|cause| ("write wrapper diagnostic", cause)),
+        Err(cause) => Err(("create wrapper diagnostic", cause)),
+    };
+
+    if let Err((operation, cause)) = result {
+        report_rail_io(diagnostics, operation, &io::Error::from(cause.kind()));
     }
 }
 
@@ -1272,6 +1284,25 @@ mod tests {
             },
             b"{}\n".to_vec(),
         )
+    }
+
+    #[test]
+    fn wrapper_record_write_failure_reports_only_the_io_class() {
+        let mut diagnostics = Vec::new();
+        let mut full = [];
+
+        write_wrapper_record(
+            Ok(full.as_mut_slice()),
+            b"private-wrapper-record",
+            &mut diagnostics,
+        );
+
+        assert!(diagnostics.starts_with(b"rail-exec: write wrapper diagnostic failed (WriteZero)"));
+        assert!(
+            !String::from_utf8(diagnostics)
+                .unwrap()
+                .contains("private-wrapper-record")
+        );
     }
 
     #[test]

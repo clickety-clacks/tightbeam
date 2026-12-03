@@ -296,15 +296,28 @@ defmodule Tightbeam.RailScript do
   end
 
   defp log_wrapper_diagnostic(status, path) when status in [10, 20] do
-    require Logger
+    case File.open(path, [:read, :binary], &IO.binread(&1, 128)) do
+      {:ok, {:error, reason}} ->
+        Logger.warning("Rail wrapper diagnostic read failed (#{diagnostic_io_class(reason)})")
 
-    with {:ok, record} <- File.open(path, [:read, :binary], &IO.binread(&1, 128)),
-         {:ok, message} <- Map.fetch(@wrapper_diagnostics, {status, record}) do
-      Logger.warning("rail-exec wrapper diagnostic #{message}")
+      {:ok, record} ->
+        case Map.fetch(@wrapper_diagnostics, {status, record}) do
+          {:ok, message} -> Logger.warning("rail-exec wrapper diagnostic #{message}")
+          :error -> :ok
+        end
+
+      {:error, :enoent} ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning("Rail wrapper diagnostic open failed (#{diagnostic_io_class(reason)})")
     end
   end
 
   defp log_wrapper_diagnostic(_status, _path), do: :ok
+
+  defp diagnostic_io_class(reason) when is_atom(reason), do: Atom.to_string(reason)
+  defp diagnostic_io_class(_reason), do: "unknown I/O error"
 
   # The wrapper names WHY containment could not be applied — kernel below the Landlock
   # floor, no Landlock at all, a profile it cannot read — on its stderr. That stderr lives
