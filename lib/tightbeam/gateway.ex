@@ -3547,8 +3547,7 @@ defmodule Tightbeam.Gateway do
   """
   @spec org_options() :: map()
   def org_options do
-    base_dir =
-      Application.get_env(:tightbeam, :base_dir, Path.join(System.user_home!(), ".tightbeam"))
+    base_dir = Tightbeam.BaseDir.configured()
 
     {models, partial} = picker_catalog(base_dir, Tightbeam.DB)
 
