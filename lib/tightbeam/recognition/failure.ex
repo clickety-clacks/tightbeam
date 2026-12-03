@@ -185,6 +185,54 @@ defmodule Tightbeam.Recognition.Failure do
   defp known_reason(value) when value in @known_reasons, do: Atom.to_string(value)
   defp known_reason(_value), do: nil
 
+  # The vocabulary describe/1 writes classes and codes from.
+  @fixed_classes ~w(recognition throw exit error term)
+  @fixed_codes ~w(callback-throw callback-exit replay-throw replay-exit returned-error
+                  malformed-data unknown-outcome build-changed task-exit)
+  @type_tags ~w(true false nil atom binary list map integer float function pid reference tuple other)
+  @code_words @fixed_codes ++
+                @type_tags ++
+                Enum.map(@sqlite_codes, &elem(&1, 1)) ++
+                Enum.map(@message_codes, &elem(&1, 1)) ++
+                Enum.map(@known_reasons, &Atom.to_string/1)
+
+  @doc """
+  A class read back from storage: kept only if describe/1 could have written
+  it (a fixed class or a loaded exception module's name), otherwise `"unknown"`.
+  """
+  @spec recognized_class(term()) :: String.t()
+  def recognized_class(class) when class in @fixed_classes, do: class
+
+  def recognized_class(class) when is_binary(class),
+    do: if(exception_name?(class), do: class, else: "unknown")
+
+  def recognized_class(_class), do: "unknown"
+
+  @doc """
+  A code read back from storage: kept only if describe/1 could have written it
+  (a message digest, or words from its fixed codes, phrases, reasons, types
+  and loaded exception names), otherwise `nil`.
+  """
+  @spec recognized_code(term()) :: String.t() | nil
+  def recognized_code(code) when is_binary(code) do
+    if code =~ ~r/\Amsg:[0-9a-f]{16}\z/ or
+         Enum.all?(String.split(code, ":"), &(&1 in @code_words or exception_name?(&1))),
+       do: code
+  end
+
+  def recognized_code(_code), do: nil
+
+  # Never creates an atom: a name this build has no atom for is not one of its
+  # exceptions. An existing atom names code this build already ships.
+  defp exception_name?(name) do
+    module = String.to_existing_atom("Elixir." <> name)
+
+    Code.ensure_loaded?(module) and function_exported?(module, :exception, 1) and
+      module_name(module) == name
+  rescue
+    ArgumentError -> false
+  end
+
   @doc """
   The name of a module this build has loaded, or `nil`. A module atom read
   from stored bytes then names only code this build already runs.

@@ -389,19 +389,39 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
       assert failure(ctx, "v1-row") == []
     end
 
-    test "a cause that could not be built fails with checked fields only", ctx do
+    test "a stored cause reaches diagnostics only as words the failure description writes",
+         ctx do
       secret = @secret
+      digest = "msg:0123456789abcdef"
 
-      insert_row(ctx, "v2-row", 2, %{
-        "unbuildable" => %{"class" => "Not a class #{secret}", "code" => "#{secret} code"}
-      })
+      for {id, class, code} <- [
+            {"unknown-class", "Secret_#{String.replace(secret, "-", "_")}", digest},
+            {"unknown-code", "CaseClauseError", secret},
+            {"genuine", "CaseClauseError", digest}
+          ] do
+        insert_row(ctx, id, 2, %{"unbuildable" => %{"class" => class, "code" => code}})
+      end
 
       retry_now(ctx)
 
-      assert [[1, "row-commit-effects", _source, "recognition", "unbuildable:unknown"]] =
-               failure(ctx, "v2-row")
+      codes =
+        Map.new(~w(unknown-class unknown-code genuine), fn id ->
+          [[1, "row-commit-effects", _source, "recognition", code]] = failure(ctx, id)
+          {id, code}
+        end)
 
-      refute logged() =~ secret
+      assert codes == %{
+               "unknown-class" => "unbuildable:unknown:#{digest}",
+               "unknown-code" => "unbuildable:CaseClauseError",
+               "genuine" => "unbuildable:CaseClauseError:#{digest}"
+             }
+
+      {:ok, rows} = DB.query(ctx.db, "SELECT * FROM pending_recognition_failures")
+      refute inspect(rows) =~ String.replace(secret, "-", "_")
+      refute inspect(rows) =~ secret
+      log = logged()
+      refute log =~ secret
+      refute log =~ String.replace(secret, "-", "_")
     end
   end
 

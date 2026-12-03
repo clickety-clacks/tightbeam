@@ -64,24 +64,16 @@ defmodule Tightbeam.Recognition.RowCommitEffects do
   defp deferred_owner?(%{owner_user_id: %{deferred: _}}), do: true
   defp deferred_owner?(_transition), do: false
 
-  # Stored fields are checked before they reach a log or a failure record.
+  # Stored fields reach a log or a failure record only if they are words the
+  # failure description writes; anything else is reported as unknown.
   defp unbuildable_failure(cause) do
-    class = safe(cause, "class", ~r/\A[A-Za-z][A-Za-z0-9_.]{0,79}\z/) || "unknown"
-    code = safe(cause, "code", ~r/\A[a-z0-9][a-z0-9:._-]{0,79}\z/)
+    cause = if is_map(cause), do: cause, else: %{}
+    alias Tightbeam.Recognition.Failure
 
-    %Tightbeam.Recognition.Failure{
-      code: "unbuildable:" <> class,
-      cause: code,
+    %Failure{
+      code: "unbuildable:" <> Failure.recognized_class(cause["class"]),
+      cause: Failure.recognized_code(cause["code"]),
       message: "the follow-up could not be built when its change committed"
     }
   end
-
-  defp safe(%{} = cause, key, pattern) do
-    case Map.get(cause, key) do
-      value when is_binary(value) -> if value =~ pattern, do: value
-      _ -> nil
-    end
-  end
-
-  defp safe(_cause, _key, _pattern), do: nil
 end
