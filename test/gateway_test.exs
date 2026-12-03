@@ -10928,9 +10928,9 @@ defmodule Tightbeam.GatewayTest do
     ordinary =
       Org.create(ctx.db, %{
         session_key: "ready-discovery",
-        owner_user_id: "flynn",
+        owner_user_id: "discovery-test-user",
         display_name: "ready-discovery",
-        origin: "user:flynn",
+        origin: "user:discovery-test-user",
         archetype: "coder",
         host: local,
         harness: "claude",
@@ -10972,9 +10972,9 @@ defmodule Tightbeam.GatewayTest do
     retired =
       Org.create(ctx.db, %{
         session_key: "retired-discovery",
-        owner_user_id: "flynn",
+        owner_user_id: "discovery-test-user",
         display_name: "retired-discovery",
-        origin: "user:flynn",
+        origin: "user:discovery-test-user",
         archetype: "coder",
         host: local,
         harness: "claude",
@@ -10982,7 +10982,8 @@ defmodule Tightbeam.GatewayTest do
         model: Model.new("fable")
       })
 
-    assert %{state: "retired"} = Org.retire(ctx.db, retired.session_key, "user:flynn")
+    assert %{state: "retired"} =
+             Org.retire(ctx.db, retired.session_key, "user:discovery-test-user")
     start_lane!(ctx.db, retired.session_key)
 
     adapter =
@@ -11010,9 +11011,9 @@ defmodule Tightbeam.GatewayTest do
     session =
       Org.create(ctx.db, %{
         session_key: "retired-during-discovery",
-        owner_user_id: "flynn",
+        owner_user_id: "discovery-test-user",
         display_name: "retired-during-discovery",
-        origin: "user:flynn",
+        origin: "user:discovery-test-user",
         archetype: "coder",
         host: local,
         harness: "claude",
@@ -11027,7 +11028,9 @@ defmodule Tightbeam.GatewayTest do
         {TuneAdapterStub,
          {self(),
           resident: true,
-          on_new_session: fn -> Org.retire(ctx.db, session.session_key, "user:flynn") end}}
+          on_new_session: fn ->
+            Org.retire(ctx.db, session.session_key, "user:discovery-test-user")
+          end}}
       )
 
     start_supervised!({CoordinatorStub, {adapter, self()}})
@@ -11045,8 +11048,10 @@ defmodule Tightbeam.GatewayTest do
   end
 
   test "discovery leaves a pointerless ephemeral session lane alive", ctx do
-    create_session(ctx.db, "discovery-caller", "flynn")
-    session = create_session(ctx.db, "discovery-helper", "flynn", "discovery-caller")
+    create_session(ctx.db, "discovery-caller", "discovery-test-user")
+
+    session =
+      create_session(ctx.db, "discovery-helper", "discovery-test-user", "discovery-caller")
 
     assert {:ok, _} =
              DB.transaction(
@@ -19703,8 +19708,10 @@ defmodule Tightbeam.GatewayTest do
          end}
       )
 
-    caller = create_session(ctx.db, "discovery-parent", "flynn")
-    helper = create_session(ctx.db, "discovery-helper", "flynn", caller.session_key)
+    caller = create_session(ctx.db, "discovery-parent", "discovery-test-user")
+
+    helper =
+      create_session(ctx.db, "discovery-helper", "discovery-test-user", caller.session_key)
 
     assert {:ok, _} =
              DB.transaction(
@@ -19726,7 +19733,7 @@ defmodule Tightbeam.GatewayTest do
       Ledger.enqueue(ctx.db, %{
         session_key: helper.session_key,
         message_id: message.id,
-        origin: "user:flynn",
+        origin: "user:discovery-test-user",
         prompt: message.content
       })
 
