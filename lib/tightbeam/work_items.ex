@@ -13,6 +13,7 @@ defmodule Tightbeam.WorkItems do
   """
 
   alias Tightbeam.{
+    AggregateList,
     CausalEvents,
     DB,
     Dispatch,
@@ -1670,9 +1671,14 @@ defmodule Tightbeam.WorkItems do
           |> Enum.map(&public_summary/1)
         end)
 
-      %{
-        workItems: Enum.map(items, &Mementos.attach(db, "work_item", &1))
-      }
+      items
+      |> AggregateList.project(:work_item_id, fn item ->
+        case Mementos.attach_for_list(db, "work_item", item) do
+          {:ok, _} = projected -> projected
+          {:error, field} -> {:omit, [field]}
+        end
+      end)
+      |> AggregateList.response(:workItems)
     end
   end
 

@@ -7,6 +7,7 @@ defmodule Tightbeam.Assignments do
   alias Tightbeam.DB.Txn
 
   alias Tightbeam.{
+    AggregateList,
     AttestEvidence,
     ConditionFacts,
     Dispatch,
@@ -1057,8 +1058,14 @@ defmodule Tightbeam.Assignments do
     count
   end
 
-  @doc "List assignments using optional holder_key, holder_role, and state filters."
-  @spec list(DB.server(), map()) :: [map()]
+  @doc """
+  List assignments using optional holder_key, holder_role, and state filters.
+
+  Returns a partial response with omission metadata when a selected row cannot
+  be enriched.
+  """
+  @spec list(DB.server(), map()) ::
+          [map()] | %{assignments: [map()], partial: true, omissions: [map()]}
   def list(db, filters) do
     state = Map.get(filters, :state, "open")
     holder_key = Map.get(filters, :holder_key)
@@ -1096,21 +1103,35 @@ defmodule Tightbeam.Assignments do
       )
 
     files = Enum.group_by(file_rows, &hd/1, &List.last/1)
-    corrections = Tightbeam.AssignmentCommitRefCorrections.list_many(db, ids)
+    corrections = Tightbeam.AssignmentCommitRefCorrections.list_many_for_aggregate(db, ids)
     fyis = RecordFyis.list_many(db, "assignment", ids)
 
-    Enum.map(assignments, fn assignment ->
-      assignment
-      |> Map.put(:files, Map.get(files, assignment.id, []))
-      |> Map.put(:commitRefCorrections, Map.get(corrections, assignment.id, []))
-      |> then(&Mementos.attach(db, "assignment", &1))
-      |> then(fn assignment ->
-        case Map.get(fyis, assignment.id) do
-          nil -> assignment
-          fyi -> Map.put(assignment, :fyi, fyi)
-        end
-      end)
+    assignments
+    |> AggregateList.project(:assignment_id, fn assignment ->
+      mementos = Mementos.attach_for_list(db, "assignment", assignment)
+      refs = Map.get(corrections, assignment.id, [])
+      failures = for {:error, field} <- [mementos | refs], uniq: true, do: field
+
+      case {mementos, failures} do
+        {{:ok, assignment}, []} ->
+          assignment =
+            assignment
+            |> Map.put(:files, Map.get(files, assignment.id, []))
+            |> Map.put(:commitRefCorrections, Enum.map(refs, fn {:ok, ref} -> ref end))
+
+          case Map.get(fyis, assignment.id) do
+            nil -> {:ok, assignment}
+            fyi -> {:ok, Map.put(assignment, :fyi, fyi)}
+          end
+
+        {_, fields} ->
+          {:omit, fields}
+      end
     end)
+    |> case do
+      {items, []} -> items
+      partial -> AggregateList.response(partial, :assignments)
+    end
   end
 
   @doc "Return distinct verdict kinds filed against an assignment."
@@ -2266,9 +2287,10 @@ defmodule Tightbeam.Assignments do
           nil -> %{holder_key: call.session_key}
         end
 
-      %{
-        assignments: list(db, Map.put(holder_filter, :state, call.params[:state] || "open"))
-      }
+      case list(db, Map.put(holder_filter, :state, call.params[:state] || "open")) do
+        %{partial: true} = partial -> partial
+        items -> %{assignments: items}
+      end
     end
   end
 
