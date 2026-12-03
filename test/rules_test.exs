@@ -4964,13 +4964,7 @@ defmodule Tightbeam.RulesTest do
       assert notice_count(ctx.db, origin) == 0
       replay_stored_review_transition(ctx.db, transition)
 
-      expected_id =
-        "w_rule_" <>
-          (:crypto.hash(
-             :sha256,
-             Enum.intersperse([rule, opener.session_key, @replay_notice_key], <<0>>)
-           )
-           |> Base.encode16(case: :lower))
+      expected_id = historical_review_wake_id(rule, opener.session_key, @replay_notice_key)
 
       assert %{state: "pending", summon: true} = wake = Wakes.get(ctx.db, expected_id)
       assert wake.session_key == opener.session_key
@@ -4998,6 +4992,82 @@ defmodule Tightbeam.RulesTest do
       assert :ok = Wakes.fire_due(scheduler)
       assert_single_rule_notice_delivery(ctx.db, wake)
     end
+
+    test "version-1 #{kind} follow-up preserves a ledgerless historical wake", ctx do
+      owner = "review-replay-owner"
+      assert %{user_id: ^owner} = Devices.add_user(ctx.db, owner, false)
+      item = "wi_review_replay"
+      opener = engineering_session(ctx.db, Org.personal_session_key(owner), owner, kind: "main")
+      holder = engineering_session(ctx.db, "producer", owner, archetype: "coder")
+      reviewer = engineering_session(ctx.db, "reviewer", owner, archetype: "reviewer-code")
+      create_work_item(ctx, item, owner)
+      set_work_item_owner(ctx, item, opener.session_key)
+
+      transition =
+        review_notice_source(
+          Map.put(ctx, :retain_v1, true),
+          @replay_kind,
+          owner,
+          item,
+          opener,
+          holder,
+          reviewer
+        )
+
+      assert {:ok, [[row_id, 1, payload]]} =
+               DB.query(ctx.db, "SELECT id,version,payload FROM pending_recognition")
+
+      assert {Assignments, _, callback, _, _, false} = :erlang.binary_to_term(payload)
+      assert is_function(callback, 2)
+
+      rule = @replay_rule
+      origin = "remedy:#{rule}"
+      expected_id = historical_review_wake_id(rule, opener.session_key, @replay_notice_key)
+      assert notice_count(ctx.db, origin) == 0
+
+      Wakes.schedule(ctx.db, %{
+        wake_id: expected_id,
+        session_key: opener.session_key,
+        origin: origin,
+        prompt: "Previously scheduled review notice",
+        due_at: System.system_time(:millisecond) - 60_000,
+        assignment_id: transition["bindings"]["assignmentId"],
+        work_item_id: item,
+        summon: true
+      })
+
+      assert %{state: "pending"} = wake = Wakes.get(ctx.db, expected_id)
+      _rules = load_ac6a_rules(ctx)
+      retry_review_follow_up(ctx.db)
+      assert Wakes.get(ctx.db, expected_id) == wake
+
+      scheduler = start_rule_notice_scheduler(ctx.db)
+      assert :ok = Wakes.fire_due(scheduler)
+      _ = Tightbeam.NoticeBatcher.recover(ctx.db, System.system_time(:millisecond) + 60_000)
+      assert_single_rule_notice_delivery(ctx.db, wake)
+
+      assert {:ok, []} =
+               DB.query(
+                 ctx.db,
+                 "INSERT INTO pending_recognition(id,version,payload,nextAt) VALUES(?1,1,?2,0)",
+                 [row_id, {:blob, payload}]
+               )
+
+      retry_review_follow_up(ctx.db)
+      assert :ok = Wakes.fire_due(scheduler)
+      assert_single_rule_notice_delivery(ctx.db, wake)
+
+      assert {:ok, [[0]]} =
+               DB.query(
+                 ctx.db,
+                 "SELECT COUNT(*) FROM row_reaction_actions WHERE family=?1",
+                 ["row-commit:#{rule}"]
+               )
+
+      refute Enum.any?(EventLog.lifecycle_events(ctx.db), fn event ->
+               event.kind == "rule_notice_failed" and event.subject == rule
+             end)
+    end
   end
 
   defp review_notice_source(ctx, :fix, owner, item, _opener, holder, reviewer) do
@@ -5023,7 +5093,12 @@ defmodule Tightbeam.RulesTest do
     end
 
     current =
-      assignment(ctx, holder.session_key, {:user, owner}, work_item_id: item, effect_kind: "code")
+      commit_review_notice_source(ctx, fn ->
+        assignment(ctx, holder.session_key, {:user, owner},
+          work_item_id: item,
+          effect_kind: "code"
+        )
+      end)
 
     %{
       "verb" => "assign",
@@ -5037,8 +5112,10 @@ defmodule Tightbeam.RulesTest do
   end
 
   defp review_notice_source(ctx, kind, owner, item, opener, holder, reviewer) do
+    threshold = if kind == :rejection, do: 3, else: 4
+
     [[attest_id, review_id] | _] =
-      for round <- 1..if(kind == :rejection, do: 3, else: 4), reduce: [] do
+      for round <- 1..threshold, reduce: [] do
         ids ->
           producer =
             assignment(ctx, holder.session_key, {:session, opener.session_key},
@@ -5050,13 +5127,14 @@ defmodule Tightbeam.RulesTest do
               reviews: producer.id
             )
 
+          commit = fn ->
+            verdict(ctx, reviewer.session_key, review.id, "changes-requested", "Round #{round}")
+          end
+
           assert %{attest: %{id: id}} =
-                   verdict(
-                     ctx,
-                     reviewer.session_key,
-                     review.id,
-                     "changes-requested",
-                     "Round #{round}"
+                   if(round == threshold,
+                     do: commit_review_notice_source(ctx, commit),
+                     else: commit.()
                    )
 
           [[id, review.id] | ids]
@@ -5076,6 +5154,34 @@ defmodule Tightbeam.RulesTest do
     }
   end
 
+  defp commit_review_notice_source(%{retain_v1: true, db: db}, commit) do
+    retry = :sys.get_state(db).retry
+    :ok = :sys.suspend(retry)
+
+    try do
+      assert :ok =
+               DB.execute(db, """
+               CREATE TEMP TRIGGER refuse_review_follow_up
+               BEFORE DELETE ON pending_recognition
+               BEGIN SELECT RAISE(ABORT, 'test interrupted follow-up'); END
+               """)
+
+      result = commit.()
+      assert :ok = DB.execute(db, "UPDATE pending_recognition SET nextAt=9999999999999")
+      assert :ok = DB.execute(db, "DROP TRIGGER refuse_review_follow_up")
+      result
+    after
+      :ok = :sys.resume(retry)
+    end
+  end
+
+  defp commit_review_notice_source(_ctx, commit), do: commit.()
+
+  defp historical_review_wake_id(rule, session, key) do
+    digest = :crypto.hash(:sha256, Enum.intersperse([rule, session, key], <<0>>))
+    "w_rule_" <> Base.encode16(digest, case: :lower)
+  end
+
   defp replay_stored_review_transition(db, transition) do
     payload =
       JSON.encode!(%{
@@ -5092,6 +5198,11 @@ defmodule Tightbeam.RulesTest do
                [{:blob, payload}]
              )
 
+    retry_review_follow_up(db)
+  end
+
+  defp retry_review_follow_up(db) do
+    assert :ok = DB.execute(db, "UPDATE pending_recognition SET nextAt=0")
     retry = :sys.get_state(db).retry
     send(retry, :retry)
     :sys.get_state(retry)
