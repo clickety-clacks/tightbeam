@@ -3949,11 +3949,14 @@ defmodule Tightbeam.RulesTest do
     GenServer.stop(db)
   end
 
-  for enabled <- [false, true] do
+  for enabled <- [false, true], delivery <- [:inline, :retry] do
     @subtree_rules_enabled enabled
+    @notice_delivery delivery
 
-    test "AC6a queue findings retain their wake contracts with subtree rules #{enabled}", ctx do
-      set_notice_subtree_rules(@subtree_rules_enabled)
+    test "AC6a queue findings retain their wake contracts with subtree rules #{enabled} via #{delivery}",
+         ctx do
+      set_notice_test_flag(:subtree_rules, @subtree_rules_enabled)
+      set_notice_test_flag(:follow_up_data_rows, @notice_delivery == :retry)
       holder = engineering_session(ctx.db, "queue-holder", "carla", archetype: "coder")
       sender = engineering_session(ctx.db, "queue-sender", "carla", archetype: "coder")
       opened = assignment(ctx, holder.session_key, {:user, "carla"})
@@ -4005,13 +4008,23 @@ defmodule Tightbeam.RulesTest do
       # backlog falls back to the holder and the flood identifies a prior sender.
       before = System.system_time(:millisecond)
 
-      assert {:ok, trigger} =
-               enqueue.(%{
-                 message_id: "protected-trigger",
-                 wake_id: "protected-source",
-                 request_ref: "decision:protected",
-                 origin: "process:protected"
-               })
+      {result, pending} =
+        commit_operational_notice(ctx.db, @notice_delivery, fn ->
+          enqueue.(%{
+            message_id: "protected-trigger",
+            wake_id: "protected-source",
+            request_ref: "decision:protected",
+            origin: "process:protected"
+          })
+        end)
+
+      assert {:ok, trigger} = result
+
+      if pending do
+        assert notice_count(ctx.db, "remedy:#{backlog}") == 0
+        assert notice_count(ctx.db, "remedy:#{flood}") == 0
+        finish_operational_follow_up(ctx.db, pending, "queued_turn", trigger, nil, "queued")
+      end
 
       after_enqueue = System.system_time(:millisecond)
 
@@ -4068,7 +4081,7 @@ defmodule Tightbeam.RulesTest do
           item
         )
 
-      replay_operational_notice(ctx.db, transition)
+      replay_operational_notice(ctx.db, pending, transition)
       assert Wakes.get(ctx.db, backlog_id) == backlog_wake
       assert Wakes.get(ctx.db, flood_id) == flood_wake
 
@@ -4081,15 +4094,16 @@ defmodule Tightbeam.RulesTest do
       scheduler = start_rule_notice_scheduler(ctx.db)
       assert :ok = Wakes.fire_due(scheduler)
       _ = Tightbeam.NoticeBatcher.recover(ctx.db, System.system_time(:millisecond) + 60_000)
-      replay_operational_notice(ctx.db, transition)
+      replay_operational_notice(ctx.db, pending, transition)
       assert :ok = Wakes.fire_due(scheduler)
       assert_single_rule_notice_delivery(ctx.db, backlog_wake)
       assert_single_rule_notice_delivery(ctx.db, flood_wake)
     end
 
-    test "AC6a unassigned stretches retain their routing and decision with subtree rules #{enabled}",
+    test "AC6a unassigned stretches retain their routing and decision with subtree rules #{enabled} via #{delivery}",
          ctx do
-      set_notice_subtree_rules(@subtree_rules_enabled)
+      set_notice_test_flag(:subtree_rules, @subtree_rules_enabled)
+      set_notice_test_flag(:follow_up_data_rows, @notice_delivery == :retry)
       assert %{user_id: "carla"} = Devices.add_user(ctx.db, "carla", false)
       holder = engineering_session(ctx.db, "stretch-holder", "carla", archetype: "coder")
       unowned = engineering_session(ctx.db, "stretch-unowned", "carla", archetype: "coder")
@@ -4131,14 +4145,32 @@ defmodule Tightbeam.RulesTest do
                    prompt: "Work started by the agent"
                  })
 
-        assert {:ok, %{seq: ^seq}} =
-                 Ledger.claim_next(ctx.db, session.session_key, "claim-stretch")
+        {result, pending} =
+          commit_operational_notice(ctx.db, @notice_delivery, fn ->
+            Ledger.claim_next(ctx.db, session.session_key, "claim-stretch")
+          end)
 
-        {seq, before, System.system_time(:millisecond)}
+        assert {:ok, %{seq: ^seq}} = result
+        {seq, before, pending}
       end
 
-      {routed_seq, before, after_claim} = claim.(holder, opened.id)
       rule = "ac6a-unassigned-agent-turn"
+      {routed_seq, before, routed_pending} = claim.(holder, opened.id)
+
+      if routed_pending do
+        assert notice_count(ctx.db, "remedy:#{rule}") == 0
+
+        finish_operational_follow_up(
+          ctx.db,
+          routed_pending,
+          "running_turn",
+          routed_seq,
+          "queued",
+          "running"
+        )
+      end
+
+      after_claim = System.system_time(:millisecond)
       key = "unassigned:after-assignment:#{opened.id}:#{closed_at}"
       id = historical_review_wake_id(rule, opener.session_key, key)
       wake = Wakes.get(ctx.db, id)
@@ -4147,8 +4179,7 @@ defmodule Tightbeam.RulesTest do
       assert %{origin: "remedy:#{rule}", creator_session_key: nil} ==
                Map.take(wake, [:origin, :creator_session_key])
 
-      replay_operational_notice(
-        ctx.db,
+      routed_transition =
         operational_notice_transition(
           "running_turn",
           routed_seq,
@@ -4158,12 +4189,29 @@ defmodule Tightbeam.RulesTest do
           opened.id,
           item
         )
-      )
+
+      replay_operational_notice(ctx.db, routed_pending, routed_transition)
 
       assert Wakes.get(ctx.db, id) == wake
       assert notice_count(ctx.db, wake.origin) == 1
 
-      {unowned_seq, before, after_claim} = claim.(unowned, nil)
+      {unowned_seq, before, pending} = claim.(unowned, nil)
+
+      if pending do
+        assert {:ok, []} =
+                 DB.query(ctx.db, "SELECT id FROM decision_requests WHERE kind='operator'")
+
+        finish_operational_follow_up(
+          ctx.db,
+          pending,
+          "running_turn",
+          unowned_seq,
+          "queued",
+          "running"
+        )
+      end
+
+      after_claim = System.system_time(:millisecond)
       raiser = "session:#{unowned.session_key}"
 
       action_key =
@@ -4190,18 +4238,20 @@ defmodule Tightbeam.RulesTest do
       assert deadline - raised_at ==
                Application.get_env(:tightbeam, :escalation_decision_deadline_ms, 86_400_000)
 
+      deadline_query =
+        "SELECT wakeId, sessionKey, dueAt, targetGate FROM wakes WHERE prompt LIKE ?1"
+
+      deadline_args = ["%#{request_id}%"]
+
       assert {:ok, [[deadline_id, target, ^deadline, 0]]} =
-               DB.query(
-                 ctx.db,
-                 "SELECT wakeId, sessionKey, dueAt, targetGate FROM wakes WHERE prompt LIKE ?1",
-                 ["%#{request_id}%"]
-               )
+               DB.query(ctx.db, deadline_query, deadline_args)
 
       assert target == opener.session_key
       deadline_wake = Wakes.get(ctx.db, deadline_id)
 
       replay_operational_notice(
         ctx.db,
+        pending,
         operational_notice_transition(
           "running_turn",
           unowned_seq,
@@ -4215,20 +4265,81 @@ defmodule Tightbeam.RulesTest do
 
       assert DB.query(ctx.db, query) == decision
       assert Wakes.get(ctx.db, deadline_id) == deadline_wake
+
+      assert {:ok, [[^deadline_id, ^target, ^deadline, 0]]} =
+               DB.query(ctx.db, deadline_query, deadline_args)
+
       assert notice_count(ctx.db, wake.origin) == 1
+
+      scheduler = start_rule_notice_scheduler(ctx.db)
+      assert :ok = Wakes.fire_due(scheduler)
+      _ = Tightbeam.NoticeBatcher.recover(ctx.db, System.system_time(:millisecond) + 60_000)
+      replay_operational_notice(ctx.db, routed_pending, routed_transition)
+      assert :ok = Wakes.fire_due(scheduler)
+      assert_single_rule_notice_delivery(ctx.db, wake)
     end
   end
 
-  defp set_notice_subtree_rules(enabled) do
-    previous = Application.fetch_env(:tightbeam, :subtree_rules)
-    Application.put_env(:tightbeam, :subtree_rules, enabled)
+  defp set_notice_test_flag(flag, enabled) do
+    previous = Application.fetch_env(:tightbeam, flag)
+    Application.put_env(:tightbeam, flag, enabled)
 
     on_exit(fn ->
       case previous do
-        {:ok, value} -> Application.put_env(:tightbeam, :subtree_rules, value)
-        :error -> Application.delete_env(:tightbeam, :subtree_rules)
+        {:ok, value} -> Application.put_env(:tightbeam, flag, value)
+        :error -> Application.delete_env(:tightbeam, flag)
       end
     end)
+  end
+
+  defp commit_operational_notice(_db, :inline, commit), do: {commit.(), nil}
+
+  defp commit_operational_notice(db, :retry, commit) do
+    result = interrupt_notice_follow_up(db, commit)
+
+    assert {:ok, [[id, 2, payload]]} =
+             DB.query(db, "SELECT id,version,payload FROM pending_recognition")
+
+    {result, {id, payload}}
+  end
+
+  defp finish_operational_follow_up(db, {_id, payload}, domain, seq, old, new) do
+    assert %{
+             "kind" => "row-commit-effects",
+             "kindVersion" => 1,
+             "facts" => %{
+               "transitions" => transitions
+             }
+           } = JSON.decode!(payload)
+
+    assert Enum.any?(transitions, fn transition ->
+             match?(
+               %{
+                 "domain" => ^domain,
+                 "row_id" => ^seq,
+                 "field" => %{"name" => "status", "old" => ^old, "new" => ^new}
+               },
+               transition
+             )
+           end)
+
+    retry_review_follow_up(db)
+  end
+
+  defp replay_operational_notice(db, nil, transition) do
+    assert {:ok, :ok} = DB.transaction(db, &Wakes.row_commit_in_txn(&1, [transition]))
+  end
+
+  defp replay_operational_notice(db, {id, payload}, _transition) do
+    # A second recovery gets the same bytes and must preserve the first result.
+    assert {:ok, []} =
+             DB.query(
+               db,
+               "INSERT INTO pending_recognition(id,version,payload,nextAt) VALUES(?1,2,?2,0)",
+               [id, {:blob, payload}]
+             )
+
+    retry_review_follow_up(db)
   end
 
   defp assert_notice_wake_contract(wake, target, assignment, item, before, after_trigger) do
@@ -4251,6 +4362,11 @@ defmodule Tightbeam.RulesTest do
       row_id: seq,
       owner_user_id: "carla",
       principal: principal,
+      field:
+        if(domain == "queued_turn",
+          do: %{name: "status", old: nil, new: "queued"},
+          else: %{name: "status", old: "queued", new: "running"}
+        ),
       bindings: %{
         sessionKey: session,
         callerOrigin: caller,
@@ -4258,10 +4374,6 @@ defmodule Tightbeam.RulesTest do
         workItemId: item
       }
     }
-  end
-
-  defp replay_operational_notice(db, transition) do
-    assert {:ok, :ok} = DB.transaction(db, &Wakes.row_commit_in_txn(&1, [transition]))
   end
 
   test "AC6a backlog crosses at 20, preserves protected traffic, and replays without a notice loop",
@@ -5487,28 +5599,31 @@ defmodule Tightbeam.RulesTest do
     }
   end
 
-  defp commit_review_notice_source(%{retain_v1: true, db: db}, commit) do
+  defp commit_review_notice_source(%{retain_v1: true, db: db}, commit),
+    do: interrupt_notice_follow_up(db, commit)
+
+  defp commit_review_notice_source(_ctx, commit), do: commit.()
+
+  defp interrupt_notice_follow_up(db, commit) do
     retry = :sys.get_state(db).retry
     :ok = :sys.suspend(retry)
 
     try do
       assert :ok =
                DB.execute(db, """
-               CREATE TEMP TRIGGER refuse_review_follow_up
+               CREATE TEMP TRIGGER refuse_notice_follow_up
                BEFORE DELETE ON pending_recognition
                BEGIN SELECT RAISE(ABORT, 'test interrupted follow-up'); END
                """)
 
       result = commit.()
       assert :ok = DB.execute(db, "UPDATE pending_recognition SET nextAt=9999999999999")
-      assert :ok = DB.execute(db, "DROP TRIGGER refuse_review_follow_up")
+      assert :ok = DB.execute(db, "DROP TRIGGER refuse_notice_follow_up")
       result
     after
       :ok = :sys.resume(retry)
     end
   end
-
-  defp commit_review_notice_source(_ctx, commit), do: commit.()
 
   defp historical_review_wake_id(rule, session, key) do
     digest = :crypto.hash(:sha256, Enum.intersperse([rule, session, key], <<0>>))
