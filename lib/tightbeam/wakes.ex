@@ -3083,13 +3083,7 @@ defmodule Tightbeam.Wakes do
     end
   rescue
     error ->
-      cause =
-        case error do
-          %MatchError{term: {:error, %{__exception__: true} = cause}} -> cause
-          _ -> error
-        end
-
-      Logger.warning("rule notice execution failed: #{ErrorDiagnostic.safe_log_summary(cause)}")
+      Logger.warning("rule notice execution failed: #{lifecycle_error_summary(error)}")
       :ok
   end
 
@@ -7825,9 +7819,7 @@ defmodule Tightbeam.Wakes do
     EventLog.lifecycle(db, kind, subject, detail)
   rescue
     error ->
-      Logger.warning(
-        "recording wake delivery failure failed: #{ErrorDiagnostic.safe_log_summary(error)}"
-      )
+      Logger.warning("recording wake delivery failure failed: #{lifecycle_error_summary(error)}")
 
       :ok
   catch
@@ -7838,6 +7830,13 @@ defmodule Tightbeam.Wakes do
 
       :ok
   end
+
+  # EventLog.lifecycle/4 matches a successful transaction result. Its
+  # MatchError carries the underlying persistence failure when the write fails.
+  defp lifecycle_error_summary(%MatchError{term: {:error, %{__exception__: true} = cause}}),
+    do: ErrorDiagnostic.safe_log_summary(cause)
+
+  defp lifecycle_error_summary(error), do: ErrorDiagnostic.safe_log_summary(error)
 
   defp attempt_delivery(delivery) do
     try do

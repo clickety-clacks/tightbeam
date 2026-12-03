@@ -215,6 +215,32 @@ defmodule Tightbeam.NoticeErrorDiagnosticsTest do
     end
   end
 
+  test "a failed internal delivery and failed lifecycle write retain both causes", %{db: db} do
+    :ok =
+      DB.execute(db, """
+      CREATE TRIGGER refuse_delivery_failure BEFORE INSERT ON lifecycle_events
+      WHEN NEW.kind='wake_delivery_failed'
+      BEGIN
+        SELECT RAISE(ABORT, 'no such function: #{@private_input}');
+      END;
+      """)
+
+    scheduler =
+      start_scheduler(db,
+        internal_consumers: %{"failing" => fn _ -> raise MatchError, term: @private_input end}
+      )
+
+    wake = schedule_due(db, "internal-record-failure", %{consumer: "failing"})
+
+    {:ok, log} = with_log(fn -> Wakes.fire_due(scheduler, 30_000) end)
+    assert log =~ "failed for #{wake.wake_id}: MatchError: no match of right hand side value"
+    assert log =~ "recording wake delivery failure failed: Tightbeam.DB.Error: no such function"
+    refute log =~ @private_input
+    assert %{state: "pending"} = Wakes.get(db, wake.wake_id)
+    assert :sys.get_state(scheduler, 30_000).retries[wake.wake_id]
+    assert delivery_failures(db, "wake_delivery_failed") == []
+  end
+
   test "a prompt callback error retains the retry and a safe cause", %{db: db} do
     test_pid = self()
 
