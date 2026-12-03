@@ -11,6 +11,7 @@ defmodule Tightbeam.Firehose.Registry do
 
   @observational ~w(
     verb.accepted verb.denied rail.denied lifecycle.boot lifecycle.clean_shutdown
+    decision_request.changed
     session_record_event.created
     lifecycle.dirty_exit lifecycle.takeover prod.fired
     lifecycle.terminal_credential_opened
@@ -23,6 +24,15 @@ defmodule Tightbeam.Firehose.Registry do
   )
 
   @invalidation_rows [
+    %{
+      class: "capacity.changed",
+      op: "observe",
+      ref_sets: [["accountId"]],
+      source: {Tightbeam.Capacity.Collector, :record},
+      version_source: "capacity_observations.completedAt",
+      occurred_at_source: "capacity_observations.completedAt",
+      visibility: :capacity_visible?
+    },
     %{
       class: "topline.created",
       op: "observe",
@@ -80,7 +90,8 @@ defmodule Tightbeam.Firehose.Registry do
   def observational_classes, do: @observational
 
   @spec classes() :: [String.t()]
-  def classes, do: Enum.sort(Map.keys(@rows) ++ Map.keys(@invalidations) ++ @observational)
+  def classes,
+    do: Enum.sort(Map.keys(@rows) ++ Map.keys(@invalidations) ++ @observational)
 
   @spec fetch(String.t()) :: {:ok, map()} | :error
   def fetch(class), do: Map.fetch(@rows, class)

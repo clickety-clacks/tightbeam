@@ -702,7 +702,8 @@ defmodule Tightbeam.Harness.Claude do
       adapter_version: @adapter_version,
       source: source,
       patched: Tightbeam.Harness.ClaudeFoldedPrompt.patch(source),
-      remote_patch_detail: "; claude adapter patched",
+      local_patch_detail: "; claude adapter patch applied",
+      remote_patch_detail: "; claude adapter patch applied",
       session_meta: %{
         systemPrompt: %{
           type: "preset",

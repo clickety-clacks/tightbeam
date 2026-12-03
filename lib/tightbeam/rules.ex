@@ -55,6 +55,7 @@ defmodule Tightbeam.Rules do
     DB,
     DeliveryResponsibilities,
     Devices,
+    ErrorDiagnostic,
     Escalation,
     EventLog,
     FeatureFlags,
@@ -889,6 +890,61 @@ defmodule Tightbeam.Rules do
     List.wrap(transitions)
     |> Enum.flat_map(&evaluate_row_transition_in_txn(txn, &1))
   end
+
+  @doc """
+  A stable, source-qualified selector for a row-commit remedy statute, as plain
+  data. A saved rule is named by its role and name, without its revision; a
+  statute from installed law by its owner and name. A filing remedy owed
+  earlier stores this and resolves it with `row_commit_remedy/3` when it runs.
+  """
+  @spec remedy_selector(map()) :: map()
+  def remedy_selector(%{owner: owner, name: name} = rule) do
+    case saved_rule_identity(rule) do
+      {role, saved_name} -> %{"source" => "saved", "role" => role, "name" => saved_name}
+      nil -> %{"source" => "identity", "owner" => owner_label(owner), "name" => name}
+    end
+  end
+
+  @doc """
+  The installed row-commit remedy statute a selector names, if it covers the
+  verb, or nil. Only that exact source is searched: another statute that shares
+  the name, from another role or source, never answers for it. A withdrawn
+  saved rule, or saved rules while `subtree_rules` is off, resolve to nil.
+  """
+  @spec row_commit_remedy(DB.server(), map(), String.t()) :: map() | nil
+  def row_commit_remedy(db, %{"source" => source} = selector, verb) when is_binary(verb) do
+    candidates =
+      case source do
+        "saved" -> Tightbeam.SavedRules.compiled(db, "rule", verb)
+        "identity" -> :persistent_term.get(@persist_key, [])
+      end
+
+    Enum.find(candidates, &(remedy_for?(&1, verb) and remedy_selector(&1) == selector))
+  end
+
+  # `compile_saved!/6` places a saved rule at
+  # identity/saved-rules/<role>/<url-safe base64 of its name>.toml.
+  defp saved_rule_identity(%{source: source, base_dir: base_dir})
+       when is_binary(source) and is_binary(base_dir) do
+    saved_dir = Path.join([base_dir, "identity", "saved-rules"]) <> "/"
+
+    with true <- String.starts_with?(source, saved_dir),
+         relative = String.replace_prefix(source, saved_dir, ""),
+         role when role not in [".", ""] <- Path.dirname(relative),
+         {:ok, name} <- Base.url_decode64(Path.basename(relative, ".toml"), padding: false) do
+      {role, name}
+    else
+      _ -> nil
+    end
+  end
+
+  defp saved_rule_identity(_rule), do: nil
+
+  defp remedy_for?(rule, verb),
+    do: verb in rule.verbs and "row-commit" in rule.edges and rule.effect == "remedy"
+
+  defp owner_label(:substrate), do: "substrate"
+  defp owner_label({:kungfu, bundle}) when is_binary(bundle), do: "kungfu:" <> bundle
 
   @doc "Resolve a validated notice against the same transaction snapshot as its rule."
   @spec resolve_notice_in_txn(DB.Txn.t(), map(), map()) :: {:ok, map()} | {:error, term()}
@@ -1751,7 +1807,9 @@ defmodule Tightbeam.Rules do
 
     who? and where_matches?(rail, db, call)
   rescue
-    _ -> false
+    error ->
+      log_rule_failure("policy scope evaluation failed", error)
+      false
   end
 
   # Who: every participant must pass. Without a `roles` list this is exactly
@@ -1931,6 +1989,7 @@ defmodule Tightbeam.Rules do
   defp assignment_holder(db, id) do
     case DB.query(db, "SELECT holderKey FROM assignments WHERE id=?1", [id]) do
       {:ok, [[key]]} -> key
+      {:error, reason} -> log_rule_failure("assignment holder lookup failed", reason)
       _ -> nil
     end
   end
@@ -1941,18 +2000,36 @@ defmodule Tightbeam.Rules do
         Org.get_setting(db, "default-archetype") || "default"
 
     case Tightbeam.Archetypes.resolve(raw) do
-      {:ok, archetype} -> archetype.name
-      {:error, %{code: "qualified_archetype_required"}} -> nil
-      {:error, _} -> nil
+      {:ok, archetype} ->
+        archetype.name
+
+      {:error, %{code: "qualified_archetype_required"}} ->
+        nil
+
+      {:error, %{code: "unknown_archetype"}} ->
+        require Logger
+
+        message =
+          if is_binary(raw), do: "unknown archetype", else: "archetype name must be a string"
+
+        Logger.warning("spawn archetype lookup failed (unknown_archetype): #{message}")
+        nil
+
+      {:error, reason} ->
+        log_rule_failure("spawn archetype lookup failed", reason)
     end
   rescue
-    _ -> nil
+    error -> log_rule_failure("spawn archetype lookup failed", error)
   end
 
   defp effect_scope_matches?(rail, effect, db, call) do
     case effect_scope_result(rail, effect, db, call) do
-      {:ok, matches?} -> matches?
-      {:error, _reason} -> false
+      {:ok, matches?} ->
+        matches?
+
+      {:error, reason} ->
+        log_rule_failure("rule #{rail.name} scope evaluation failed", reason)
+        false
     end
   end
 
@@ -1982,8 +2059,23 @@ defmodule Tightbeam.Rules do
 
   defp effect_recipient_entries(rail, "notice", db, call) do
     case RailRemedy.resolve_notice(db, rail.notice, notice_bindings(db, call, rail)) do
-      {:ok, %{bound_session: key}} when is_binary(key) -> [{key, session_archetype(db, key)}]
-      _ -> []
+      {:ok, %{bound_session: key}} when is_binary(key) ->
+        [{key, session_archetype(db, key)}]
+
+      {:error, :unbound_role} ->
+        log_rule_warning("notice recipient resolution refused: unbound_role")
+        []
+
+      {:error, token} when is_binary(token) ->
+        log_rule_warning("notice recipient resolution refused: missing binding")
+        []
+
+      {:error, reason} ->
+        log_rule_failure("notice recipient resolution failed", reason)
+        []
+
+      _ ->
+        []
     end
   end
 
@@ -2021,8 +2113,17 @@ defmodule Tightbeam.Rules do
         role = interpolate_scope_value(target.target_role, bindings)
 
         case Roles.resolve(db, role) do
-          {:ok, key, _fallback?} -> key
-          _ -> nil
+          {:ok, key, _fallback?} ->
+            key
+
+          {:error, %{code: "unknown_role"}} ->
+            log_rule_warning("remedy role resolution refused: unknown_role")
+
+          {:error, reason} ->
+            log_rule_failure("remedy role resolution failed", reason)
+
+          _ ->
+            nil
         end
 
       action == "spawn" ->
@@ -2042,7 +2143,7 @@ defmodule Tightbeam.Rules do
       end
     end)
   rescue
-    _ -> nil
+    error -> log_rule_failure("rule scope binding interpolation failed", error)
   end
 
   defp interpolate_scope_value(value, _bindings), do: value
@@ -2111,8 +2212,15 @@ defmodule Tightbeam.Rules do
 
     if table do
       case DB.query(db, "SELECT #{Enum.join(fields, ",")} FROM #{table} WHERE #{key}=?1", [id]) do
-        {:ok, [row]} -> [row |> Enum.filter(&is_binary/1) |> Enum.uniq()]
-        _ -> []
+        {:ok, [row]} ->
+          [row |> Enum.filter(&is_binary/1) |> Enum.uniq()]
+
+        {:error, reason} ->
+          log_rule_failure("rule scope subject lookup failed", reason)
+          []
+
+        _ ->
+          []
       end
     else
       []
@@ -2136,7 +2244,9 @@ defmodule Tightbeam.Rules do
     }
     |> then(fn scope -> if roles == [], do: scope, else: Map.put(scope, :roles, roles) end)
   rescue
-    _ -> :all
+    error ->
+      log_rule_failure("refused rule scope archetype loading failed", error)
+      :all
   end
 
   defp unavailable_scope(_base_dir, _owner, _roles), do: :all
@@ -2147,7 +2257,9 @@ defmodule Tightbeam.Rules do
       try do
         SubtreeScope.parse!(Map.delete(entry, "scope"), &raise(ArgumentError, &1)).roles
       rescue
-        _ -> []
+        error ->
+          log_rule_failure("refused rule role scope parsing failed", error)
+          []
       end
     else
       []
@@ -2167,7 +2279,9 @@ defmodule Tightbeam.Rules do
 
     unavailable_scope(base_dir, owner)
   rescue
-    _ -> :all
+    error ->
+      log_rule_failure("refused rule scope provenance lookup failed", error)
+      :all
   end
 
   defp mark_unavailable(verbs, source, scope) do
@@ -2201,7 +2315,9 @@ defmodule Tightbeam.Rules do
     end
   rescue
     # A scope that cannot be resolved keeps the verb closed.
-    _ -> true
+    error ->
+      log_rule_failure("refused rule scope evaluation failed", error)
+      true
   end
 
   @doc false
@@ -3405,7 +3521,9 @@ defmodule Tightbeam.Rules do
           {:ok, false} ->
             decide_rules(rest, db, call, cache, to_close, to_consume)
 
-          {:error, _reason} ->
+          {:error, reason} ->
+            log_rule_failure("rule #{rule.name} scope evaluation failed", reason)
+
             error =
               denial_error(rule, call, "scope_unavailable", nil)
               |> Map.merge(%{
@@ -3718,8 +3836,21 @@ defmodule Tightbeam.Rules do
       {value, cache} = compute_fact(fact, db, call, cache)
       {:ok, value, Map.put(cache, fact, value)}
     catch
-      _kind, _reason -> :error
+      kind, reason ->
+        log_rule_failure("rule fact #{fact} evaluation failed", {kind, reason})
+        :error
     end
+  end
+
+  defp log_rule_failure(message, reason) do
+    log_rule_warning("#{message}: #{ErrorDiagnostic.safe_log_summary(reason)}")
+  end
+
+  defp log_rule_warning(message) do
+    require Logger
+
+    Logger.warning(ErrorDiagnostic.redact_text(message))
+    nil
   end
 
   defp compute_fact("caller.origin_class", _db, call, cache),
@@ -5241,10 +5372,23 @@ defmodule Tightbeam.Rules do
     identity_dir = Path.join(base_dir, "identity")
 
     case System.cmd("git", ["-C", identity_dir, "rev-parse", "HEAD"], stderr_to_stdout: true) do
-      {sha, 0} -> String.trim(sha)
-      _ -> nil
+      {sha, 0} ->
+        String.trim(sha)
+
+      {_output, status} ->
+        log_rule_warning("rule identity revision lookup failed: Git exit status #{status}")
     end
   rescue
-    _ -> nil
+    error in ErlangError ->
+      case error.original do
+        reason when reason in [:enoent, :eacces, :enoexec] ->
+          log_rule_warning("rule identity revision lookup failed: ErlangError #{reason}")
+
+        _ ->
+          log_rule_failure("rule identity revision lookup failed", error)
+      end
+
+    error ->
+      log_rule_failure("rule identity revision lookup failed", error)
   end
 end

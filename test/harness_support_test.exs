@@ -1,5 +1,5 @@
 defmodule Tightbeam.Harness.SupportTest do
-  use Tightbeam.TestCase, async: true
+  use ExUnit.Case, async: true
 
   alias Tightbeam.Harness.Support
 

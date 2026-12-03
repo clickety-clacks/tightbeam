@@ -17,7 +17,14 @@ defmodule Tightbeam.RecoveryFixtureContractTest do
     # The existing fixture package checker must accept these preplaced bytes.
     # No missing binary is passed to the npm provisioning branch.
     for module <- Tightbeam.Harness.all() do
-      assert {:ok, "adapters present"} =
+      detail =
+        case module.wire_name() do
+          "claude" -> "adapters present; claude adapter patch already present"
+          "codex" -> "adapters present; codex adapter patch already present"
+          _ -> "adapters present"
+        end
+
+      assert {:ok, ^detail} =
                module.ensure_adapter(%{
                  base_dir: arena,
                  host_name: "testhost",
