@@ -50,8 +50,6 @@ Tightbeam.CoordinatorHoldDecisions -> Tightbeam.HarnessHealth.RecoverySchedule
 Tightbeam.CoordinatorHoldDecisions -> Tightbeam.HarnessHealth.RecoveryScheduler
 Tightbeam.CoordinatorHoldDecisions -> Tightbeam.Placement
 Tightbeam.CriticalLeases -> Tightbeam.Firehose.Publisher
-Tightbeam.DB -> Tightbeam.LiveBaseAdmission
-Tightbeam.DB -> Tightbeam.RequestContext
 Tightbeam.DBObservation -> Tightbeam.Diagnostics
 Tightbeam.DBObservation -> Tightbeam.RequestContext
 Tightbeam.Devices -> Tightbeam.AdminProjection
