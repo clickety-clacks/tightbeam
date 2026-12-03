@@ -34,7 +34,8 @@ defmodule Tightbeam.RunningModel do
     do: cast(server, {:report, key, generation, sid, report, observed_at})
 
   @doc false
-  def observation_stamp, do: System.unique_integer([:monotonic, :positive])
+  # The residency cutoff is persisted and must remain comparable across gateway restarts.
+  def observation_stamp, do: System.system_time(:microsecond)
 
   @doc "The adapter for `key` is gone: every model it was reporting is unknown."
   def adapter_gone(server, key), do: cast(server, {:adapter_gone, key})

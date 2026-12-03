@@ -340,30 +340,46 @@ defmodule Tightbeam.ProviderAccounts do
 
   @doc false
   def ensure_pointer_schema(db) do
-    DB.execute(db, """
-    CREATE TABLE IF NOT EXISTS account_pointer_residency (
-      pointerId INTEGER PRIMARY KEY REFERENCES harness_pointers (id) ON DELETE CASCADE,
-      accountId TEXT NOT NULL REFERENCES provider_accounts (id),
-      reportAfter INTEGER
-    )
-    """)
+    {:ok, :ok} =
+      DB.transaction(db, fn txn ->
+        :ok =
+          Txn.exec(txn, """
+          CREATE TABLE IF NOT EXISTS account_pointer_residency (
+            pointerId INTEGER PRIMARY KEY REFERENCES harness_pointers (id) ON DELETE CASCADE,
+            accountId TEXT NOT NULL REFERENCES provider_accounts (id),
+            reportAfter INTEGER
+          )
+          """)
+
+        if Txn.q(txn, "SELECT 1 FROM pragma_table_info('account_pointer_residency') WHERE name='reportAfter'") == [] do
+          Txn.exec(txn, "ALTER TABLE account_pointer_residency ADD COLUMN reportAfter INTEGER")
+        else
+          :ok
+        end
+      end)
+
+    :ok
   end
 
   @doc false
   def pointer_model_scope_in_txn(_txn, nil), do: {"shared", nil}
 
   def pointer_model_scope_in_txn(txn, %{id: pointer_id}) do
-    case Txn.q(
-           txn,
-           """
-           SELECT accounts.slot, resident.reportAfter FROM account_pointer_residency AS resident
-           JOIN provider_accounts AS accounts ON accounts.id = resident.accountId
-           WHERE resident.pointerId = ?1
-           """,
-           [pointer_id]
-         ) do
-      [[slot, report_after]] -> {slot, report_after}
-      [] -> {"shared", nil}
+    if Txn.q(txn, "SELECT 1 FROM pragma_table_info('account_pointer_residency') WHERE name='reportAfter'") == [[1]] do
+      case Txn.q(
+             txn,
+             """
+             SELECT accounts.slot, resident.reportAfter FROM account_pointer_residency AS resident
+             JOIN provider_accounts AS accounts ON accounts.id = resident.accountId
+             WHERE resident.pointerId = ?1
+             """,
+             [pointer_id]
+           ) do
+        [[slot, report_after]] -> {slot, report_after}
+        [] -> {"shared", nil}
+      end
+    else
+      {"shared", nil}
     end
   end
 
