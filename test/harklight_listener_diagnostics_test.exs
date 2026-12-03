@@ -1,11 +1,17 @@
 defmodule Tightbeam.HarklightListenerDiagnosticsTest do
   use Tightbeam.TestCase, async: false
 
-  alias Tightbeam.HarklightFeedCustody
+  alias Tightbeam.{DB, HarklightChild, HarklightFeedCustody, HarklightWakes}
 
   defmodule LogSignal do
     def log(%{msg: {:string, message}, meta: %{pid: pid}}, %{config: %{test: pid}}) do
       send(pid, {:diagnostic, IO.chardata_to_string(message)})
+    end
+
+    def log(%{msg: {:string, message}}, %{config: %{test: test, listener: listener}}) do
+      message = IO.chardata_to_string(message)
+
+      if String.starts_with?(message, listener), do: send(test, {:diagnostic, message})
     end
 
     def log(_event, _config), do: :ok
@@ -27,6 +33,11 @@ defmodule Tightbeam.HarklightListenerDiagnosticsTest do
 
     assert {:error, :invalid_feed_custody} = HarklightFeedCustody.pending(directory, handle)
     assert_receive {:diagnostic, "Harklight feed custody decode failed (ArgumentError)"}
+
+    File.write!(intent_path(directory, handle), :erlang.term_to_binary({:invalid_intent, canary}))
+
+    assert {:error, :invalid_feed_custody} = HarklightFeedCustody.pending(directory, handle)
+    assert_receive {:diagnostic, "Harklight feed custody decode failed (invalid_record_type)"}
   end
 
   @tag :tmp_dir
@@ -48,6 +59,101 @@ defmodule Tightbeam.HarklightListenerDiagnosticsTest do
     assert_receive {:diagnostic, ^expected}
     assert {:ok, ^evidence} = HarklightFeedCustody.pending(directory, handle)
     refute File.exists?(intent)
+  end
+
+  test "invalid stored feed lines preserve the refusal and distinguish decoding from shape" do
+    handle = "private-feed-handle"
+    payload = "private-feed-payload"
+
+    assert {:error, "invalid_listener_line"} =
+             HarklightWakes.capture_line(nil, handle, "[" <> payload)
+
+    assert_receive {:diagnostic, "Harklight stored feed decode failed (json_invalid_byte)."}
+
+    assert {:error, "invalid_listener_line"} =
+             HarklightWakes.capture_line(nil, handle, "[" <> JSON.encode!(payload) <> "]")
+
+    assert_receive {:diagnostic, "Harklight stored feed decode failed (invalid_record_type)."}
+  end
+
+  test "a failed first-open read preserves the refusal and records the database cause" do
+    db = start_supervised!({DB, path: ":memory:", name: nil})
+
+    assert {:error, "harklight_send_unavailable"} =
+             HarklightWakes.first_open_pending(db, "private-conversation-handle")
+
+    assert_receive {:diagnostic,
+                    "Harklight listener first-open lookup failed (sqlite_missing_table)."}
+  end
+
+  @tag :tmp_dir
+  test "startup restore reports a failed read without admitting a listener", %{tmp_dir: directory} do
+    db = start_supervised!({DB, path: ":memory:", name: nil})
+
+    :ok =
+      :logger.update_handler_config(__MODULE__, :config, %{
+        test: self(),
+        listener: "Harklight listener restore read failed"
+      })
+
+    manager = start_supervised!({HarklightWakes, db: db, feed_custody_dir: directory})
+
+    assert_receive {:diagnostic,
+                    "Harklight listener restore read failed (sqlite_missing_table)."},
+                   2_000
+
+    assert :sys.get_state(manager).workers == %{}
+  end
+
+  test "feed capture keeps its fallback when the checkpoint transaction fails" do
+    db = start_supervised!({DB, path: ":memory:", name: nil})
+
+    assert {:error, "capture_unavailable"} =
+             HarklightWakes.capture_feed(db, "private-conversation-handle", 1, [], :baseline)
+
+    assert_receive {:diagnostic, "Harklight listener feed capture failed (sqlite_missing_table)."}
+  end
+
+  test "event capture records the transaction cause without its frame" do
+    db = start_supervised!({DB, path: ":memory:", name: nil})
+    handle = "private-conversation-handle"
+
+    event =
+      JSON.encode!(%{
+        kind: "event",
+        session_handle: handle,
+        event_id: "1",
+        feed_cursor: 1,
+        request: %{sender_id: "private-sender", message_id: "private-message"},
+        entry: %{kind: "discussion", author: "person", body: "private-frame"}
+      })
+
+    assert {:error, "capture_unavailable"} = HarklightWakes.capture_line(db, handle, event)
+
+    assert_receive {:diagnostic,
+                    "Harklight listener event capture failed (sqlite_missing_table)."}
+  end
+
+  @tag :tmp_dir
+  test "child helper launch and wait refusals record classes without the helper path", %{
+    tmp_dir: directory
+  } do
+    options = [base_dir: directory, cli_path: Path.join(directory, "private-helper-path")]
+    key = {"private-conversation-handle", :listener}
+
+    assert {:error, {:child_launch, message}} =
+             HarklightChild.open(key, "unused-agent", [], options)
+
+    assert is_binary(message)
+
+    assert_receive {:diagnostic, "Harklight child launch failed (ErlangError, enoent)."}
+
+    assert {:error, {:child_exit_unconfirmed, message}} =
+             HarklightChild.await_stopped(key, options)
+
+    assert is_binary(message)
+
+    assert_receive {:diagnostic, "Harklight child wait failed (ErlangError, enoent)."}
   end
 
   defp intent_path(directory, handle) do

@@ -784,9 +784,15 @@ defmodule Tightbeam.HarklightWakes do
                  {:error, "harklight_send_mismatch"}
              end
            end) do
-        {:ok, :ok} -> :ok
-        {:ok, {:error, reason}} -> {:error, reason}
-        {:error, _} -> {:error, "harklight_send_unavailable"}
+        {:ok, :ok} ->
+          :ok
+
+        {:ok, {:error, reason}} ->
+          {:error, reason}
+
+        {:error, reason} ->
+          HarklightFailures.log_db_failure("mark send attempt", reason)
+          {:error, "harklight_send_unavailable"}
       end
     else
       _ -> {:error, "harklight_origin_unavailable"}
@@ -1020,7 +1026,12 @@ defmodule Tightbeam.HarklightWakes do
       {:error, code, message} -> %{code: code, message: message}
     end
   rescue
-    _ ->
+    error ->
+      HarklightFailures.log_local_failure(
+        "listener retry command",
+        HarklightFailures.local_class(error)
+      )
+
       %{
         code: "harklight_retry_state_unavailable",
         message: "Tightbeam could not read retry state"
@@ -1121,7 +1132,12 @@ defmodule Tightbeam.HarklightWakes do
          "message #{message_id} has no recorded Harklight handle"}
     end
   rescue
-    _ ->
+    error ->
+      HarklightFailures.log_local_failure(
+        "listener retry message lookup",
+        HarklightFailures.local_class(error)
+      )
+
       {:error, "harklight_retry_state_unavailable", "could not resolve the selected message"}
   end
 
@@ -1396,7 +1412,9 @@ defmodule Tightbeam.HarklightWakes do
   defp retry_handle(handle, request) do
     GenServer.call(__MODULE__, {request, handle}, :infinity)
   catch
-    :exit, _ -> {:failed, "listener manager unavailable", %{eligibility_undecidable: true}}
+    :exit, reason ->
+      log_retry_manager_exit("listener retry call", reason)
+      {:failed, "listener manager unavailable", %{eligibility_undecidable: true}}
   end
 
   defp unlistened_handles([]), do: MapSet.new()
@@ -1404,7 +1422,22 @@ defmodule Tightbeam.HarklightWakes do
   defp unlistened_handles(handles) do
     GenServer.call(__MODULE__, {:unlistened_handles, handles}, :infinity)
   catch
-    :exit, _ -> MapSet.new()
+    :exit, reason ->
+      log_retry_manager_exit("unlistened handle lookup", reason)
+      MapSet.new()
+  end
+
+  defp log_retry_manager_exit(_step, {reason, _call})
+       when reason in [:noproc, :normal, :shutdown],
+       do: :ok
+
+  defp log_retry_manager_exit(_step, {{:shutdown, _}, _call}), do: :ok
+
+  defp log_retry_manager_exit(step, reason) do
+    HarklightFailures.log_local_failure(
+      step,
+      Tightbeam.ErrorDiagnostic.safe_log_summary({:exit, reason})
+    )
   end
 
   def origin_ready(session_key) do
@@ -1496,8 +1529,12 @@ defmodule Tightbeam.HarklightWakes do
     state = %{state | restore_task: nil}
 
     case result do
-      {:ok, rows, outages} -> restore_conversations(state, rows, outages)
-      {:error, _} -> retry_restore(state)
+      {:ok, rows, outages} ->
+        restore_conversations(state, rows, outages)
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("listener restore read", reason)
+        retry_restore(state)
     end
   end
 
@@ -1615,8 +1652,12 @@ defmodule Tightbeam.HarklightWakes do
     state = %{state | recovery_timer: nil}
 
     case DB.refusable(fn -> Outage.announce_recoveries(state.db, state.wall_now.()) end) do
-      {:ok, _} -> {:noreply, state}
-      {:error, _} -> {:noreply, arm_recoveries(state)}
+      {:ok, _} ->
+        {:noreply, state}
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("listener recovery announcement", reason)
+        {:noreply, arm_recoveries(state)}
     end
   end
 
@@ -1627,7 +1668,8 @@ defmodule Tightbeam.HarklightWakes do
         {:ok, _} ->
           {:noreply, confirm_feed_recovery(state, handle)}
 
-        {:error, _} ->
+        {:error, reason} ->
+          HarklightFailures.log_db_failure("listener steady outage completion", reason)
           arm_feed_steady(state, handle, pid)
           {:noreply, state}
       end
@@ -1636,13 +1678,31 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{restore_task: ref} = state),
-    do: retry_restore(state)
+  def handle_info({:DOWN, ref, :process, _pid, reason}, %{restore_task: ref} = state) do
+    HarklightFailures.log_local_failure(
+      "listener restore task",
+      Tightbeam.ErrorDiagnostic.safe_log_summary({:exit, reason})
+    )
 
-  def handle_info({:DOWN, ref, :process, _pid, _reason}, state)
+    retry_restore(state)
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, reason}, state)
       when is_map_key(state.listener_commands, ref) do
     {{request, from}, commands} = Map.pop(state.listener_commands, ref)
     state = %{state | listener_commands: commands}
+
+    case request do
+      {:outage_notice, _, _, _, _} ->
+        HarklightFailures.log_local_failure(
+          "listener outage notice task",
+          Tightbeam.ErrorDiagnostic.safe_log_summary({:exit, reason})
+        )
+
+      _ ->
+        :ok
+    end
+
     {:noreply, finish_listener_command(state, request, from, {:error, :reader_exited})}
   end
 
@@ -2323,15 +2383,20 @@ defmodule Tightbeam.HarklightWakes do
 
           {:ok, _} ->
             case finish_recovery(settings.db, handle, status, gate) do
-              {:ok, _} -> :finished
-              {:error, _} -> :defer
+              {:ok, _} ->
+                :finished
+
+              {:error, reason} ->
+                log_feed_write_failure("listener recovery completion", reason)
+                :defer
             end
 
           {:error, _} ->
             :defer
         end
 
-      {:error, _} ->
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("listener recovery row lookup", reason)
         :defer
 
       _ ->
@@ -2453,15 +2518,35 @@ defmodule Tightbeam.HarklightWakes do
         projected
       end)
     end)
+    |> case do
+      {:error, reason} = failure ->
+        log_feed_write_failure("listener failure projection", reason)
+        failure
+
+      result ->
+        result
+    end
   end
+
+  defp log_feed_write_failure(_step, %RuntimeError{message: "listener_fenced"}), do: :ok
+
+  defp log_feed_write_failure(step, reason), do: HarklightFailures.log_db_failure(step, reason)
 
   defp accept_failure_projection(state, handle, result) do
     cleared? = clear_projected_custody(state.custody_dir, handle, result)
     note_failure_projection(state, handle, result, cleared?)
   end
 
-  defp clear_projected_custody(dir, handle, {:ok, _}),
-    do: FeedCustody.forget(dir, handle) == :ok
+  defp clear_projected_custody(dir, handle, {:ok, _}) do
+    case FeedCustody.forget(dir, handle) do
+      :ok ->
+        true
+
+      {:error, reason} ->
+        HarklightFailures.log_local_failure("listener custody cleanup", Atom.to_string(reason))
+        false
+    end
+  end
 
   defp clear_projected_custody(_dir, _handle, _error), do: false
 
@@ -2599,9 +2684,15 @@ defmodule Tightbeam.HarklightWakes do
            "SELECT h.state,#{choice_sql()} FROM harklight_wake_handles h WHERE h.handle=?1",
            [handle]
          ) do
-      {:ok, [[state, code]]} when is_binary(code) -> {:error, code, choice_reason(code, state)}
-      {:ok, _} -> :ok
-      {:error, _} -> {:error, "harklight_send_unavailable"}
+      {:ok, [[state, code]]} when is_binary(code) ->
+        {:error, code, choice_reason(code, state)}
+
+      {:ok, _} ->
+        :ok
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("listener first-open lookup", reason)
+        {:error, "harklight_send_unavailable"}
     end
   end
 
@@ -2723,7 +2814,8 @@ defmodule Tightbeam.HarklightWakes do
       {:ok, rows} ->
         reconcile_rows(state, rows, MapSet.new())
 
-      {:error, _reason} ->
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("listener origin reconciliation read", reason)
         Process.send_after(self(), {:reconcile_origin, session_key}, @feed_read_retry_delay)
         state
     end
@@ -2736,8 +2828,12 @@ defmodule Tightbeam.HarklightWakes do
              "SELECT handle,sessionKey,host,state FROM harklight_wake_handles WHERE handle=?1",
              [handle]
            ) do
-        {:ok, rows} -> reconcile_rows(acc, rows, gone_handles)
-        {:error, _reason} -> defer_reconciliation(acc, handle, gone_handles)
+        {:ok, rows} ->
+          reconcile_rows(acc, rows, gone_handles)
+
+        {:error, reason} ->
+          HarklightFailures.log_db_failure("listener retirement reconciliation read", reason)
+          defer_reconciliation(acc, handle, gone_handles)
       end
     end)
   end
@@ -2788,6 +2884,10 @@ defmodule Tightbeam.HarklightWakes do
              session_key
            ]) do
       {:ok, rows != []}
+    else
+      {:error, reason} = failure ->
+        HarklightFailures.log_db_failure("listener origin eligibility read", reason)
+        failure
     end
   end
 
@@ -2811,6 +2911,10 @@ defmodule Tightbeam.HarklightWakes do
                [handle, host]
              ) do
         {:ok, rows != []}
+      else
+        {:error, reason} = failure ->
+          HarklightFailures.log_db_failure("listener receiver eligibility read", reason)
+          failure
       end
     else
       {:ok, false}
@@ -3003,8 +3107,15 @@ defmodule Tightbeam.HarklightWakes do
            """,
            [handle]
          ) do
-      {:ok, [[reason]]} when is_binary(reason) and reason != "" -> reason
-      _ -> "listener start failed without a recorded reason"
+      {:ok, [[reason]]} when is_binary(reason) and reason != "" ->
+        reason
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("listener retry failure lookup", reason)
+        "listener start failed without a recorded reason"
+
+      _ ->
+        "listener start failed without a recorded reason"
     end
   end
 
@@ -3116,7 +3227,7 @@ defmodule Tightbeam.HarklightWakes do
         with :ok <- ensure_feed_item_ids(state.db, handle) do
           case HarklightFeedPosition.start(state.db, handle, pending_open_enabled?()) do
             {:ok, start} -> {:ok, state.db, start}
-            _ -> {:error, "capture_unavailable"}
+            failure -> feed_start_unavailable(failure)
           end
         end
       else
@@ -3138,7 +3249,8 @@ defmodule Tightbeam.HarklightWakes do
         {:ok, result} ->
           {:reply, result, state}
 
-        {:error, _} ->
+        {:error, reason} ->
+          HarklightFailures.log_db_failure("listener pending-open projection", reason)
           {:reply, {:error, "capture_unavailable"}, state}
       end
     else
@@ -3229,8 +3341,12 @@ defmodule Tightbeam.HarklightWakes do
                  end
                end
              end) do
-          {:ok, _} -> :ok
-          {:error, _} -> {:error, "feed_state_unavailable"}
+          {:ok, _} ->
+            :ok
+
+          {:error, reason} ->
+            HarklightFailures.log_db_failure("listener feed-ready projection", reason)
+            {:error, "feed_state_unavailable"}
         end
       else
         if valid?, do: {:error, "feed_state_unavailable"}, else: {:error, "listener_fenced"}
@@ -3267,9 +3383,34 @@ defmodule Tightbeam.HarklightWakes do
 
       {:reply, :ok, state}
     else
+      if status not in [:complete, "listener_fenced"] and state.failures[handle] != status do
+        HarklightFailures.log_local_failure(
+          "fenced listener finish",
+          fenced_listener_failure_class(status)
+        )
+      end
+
       {:reply, :ok, state}
     end
   end
+
+  defp fenced_listener_failure_class({:harklight_failure, {_, code}, _, _} = status),
+    do: if(reported_failure?(status), do: code, else: "terminal_failure")
+
+  defp fenced_listener_failure_class({:harklight_failure, status, _, _}),
+    do: fenced_listener_failure_class(status)
+
+  defp fenced_listener_failure_class(status)
+       when status in [
+              "listener_stopped",
+              "listener_failed",
+              "cli_missing",
+              "capture_unavailable"
+            ],
+       do: status
+
+  defp fenced_listener_failure_class(status),
+    do: if(reported_failure?(status), do: status, else: "terminal_failure")
 
   defp reserve_feed_token(state, handle) do
     case Map.fetch(state.launch_owners, handle) do
@@ -3400,8 +3541,12 @@ defmodule Tightbeam.HarklightWakes do
 
   defp mark_finished(db, handle, status, now \\ System.system_time(:millisecond)) do
     case DB.transaction(db, fn txn -> mark_finished_in_txn(txn, handle, status, now) end) do
-      {:ok, result} -> result
-      {:error, _} -> {:error, "listener_state_unavailable"}
+      {:ok, result} ->
+        result
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("listener finish projection", reason)
+        {:error, "listener_state_unavailable"}
     end
   end
 
@@ -3703,7 +3848,8 @@ defmodule Tightbeam.HarklightWakes do
           {:ok, _owner} ->
             prepare_listener(feed.db, feed.handle, feed.manual?, feed.gate)
 
-          {:error, _} ->
+          {:error, reason} ->
+            HarklightFailures.log_db_failure("listener launch custody read", reason)
             {:custody, {:read_failed, mode}}
         end
 
@@ -3895,7 +4041,10 @@ defmodule Tightbeam.HarklightWakes do
           {:ok, _} ->
             state
 
-          {:error, _} ->
+          {:error, reason} ->
+            if reason != :reader_exited,
+              do: HarklightFailures.log_db_failure("listener outage notice", reason)
+
             arm_outage(state, [handle, episode, now - state.outage_notice_delay + 1_000, nil])
         end
 
@@ -4016,7 +4165,8 @@ defmodule Tightbeam.HarklightWakes do
       {:ok, []} ->
         {:error, "harklight_handle_unknown"}
 
-      {:error, _} ->
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("listener restore handle lookup", reason)
         {:error, "harklight_listener_unavailable"}
     end
   end
@@ -4061,7 +4211,8 @@ defmodule Tightbeam.HarklightWakes do
           end
         end
 
-      {:error, _reason} ->
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("listener preparation handle lookup", reason)
         :defer
 
       _ ->
@@ -4075,6 +4226,14 @@ defmodule Tightbeam.HarklightWakes do
       Txn.q(txn, "DELETE FROM harklight_feed_pauses WHERE handle=?1", [handle])
       Txn.q(txn, "DELETE FROM harklight_feed_stops WHERE handle=?1", [handle])
     end)
+    |> case do
+      {:error, reason} = failure ->
+        log_feed_write_failure("listener stop cleanup", reason)
+        failure
+
+      result ->
+        result
+    end
   end
 
   defp prepare_eligible_listener(db, handle, session_key, host, saved_vendor_id, gate) do
@@ -4092,11 +4251,16 @@ defmodule Tightbeam.HarklightWakes do
         end
       end)
 
-    with {:ok, vendor_id} <- vendor_identity,
-         :ok <- store_vendor_identity(db, handle, vendor_id, saved_vendor_id, gate) do
-      {:listen, vendor_id}
-    else
-      {:error, _reason} -> :defer
+    case vendor_identity do
+      {:ok, vendor_id} ->
+        case store_vendor_identity(db, handle, vendor_id, saved_vendor_id, gate) do
+          :ok -> {:listen, vendor_id}
+          {:error, _reason} -> :defer
+        end
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("listener vendor session read", reason)
+        :defer
     end
   end
 
@@ -4114,6 +4278,10 @@ defmodule Tightbeam.HarklightWakes do
              )
            end) do
       :ok
+    else
+      {:error, reason} = failure ->
+        log_feed_write_failure("listener vendor session write", reason)
+        failure
     end
   end
 
@@ -4125,8 +4293,12 @@ defmodule Tightbeam.HarklightWakes do
            :ok = verify_write_gate(gate)
            mark_finished_in_txn(txn, handle, reason, System.system_time(:millisecond))
          end) do
-      {:ok, :ok} -> {:skip, local}
-      {:error, _reason} -> :defer
+      {:ok, :ok} ->
+        {:skip, local}
+
+      {:error, reason} ->
+        log_feed_write_failure("listener finish projection", reason)
+        :defer
     end
   end
 
@@ -4154,7 +4326,9 @@ defmodule Tightbeam.HarklightWakes do
       {:error, reason} -> finish(manager, handle, reason)
     end
   rescue
-    _ -> finish(manager, handle, "listener_failed")
+    error ->
+      HarklightFailures.log_local_failure("listener run", HarklightFailures.local_class(error))
+      finish(manager, handle, "listener_failed")
   end
 
   defp arm_worker_launch(feed) do
@@ -4164,9 +4338,15 @@ defmodule Tightbeam.HarklightWakes do
            :ok = verify_write_gate(feed.gate)
            FeedCustody.arm_launch_in_txn(txn, feed.handle, token)
          end) do
-      {:ok, :ok} -> {:ok, token}
-      {:error, %RuntimeError{message: "listener_fenced"}} -> {:error, "listener_fenced"}
-      {:error, _} -> {:error, "capture_unavailable"}
+      {:ok, :ok} ->
+        {:ok, token}
+
+      {:error, %RuntimeError{message: "listener_fenced"}} ->
+        {:error, "listener_fenced"}
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("listener launch custody write", reason)
+        {:error, "capture_unavailable"}
     end
   end
 
@@ -4176,8 +4356,18 @@ defmodule Tightbeam.HarklightWakes do
          end) do
       {:ok, _} = result -> result
       {:error, %RuntimeError{message: "listener_fenced"}} -> {:error, "listener_fenced"}
-      _ -> {:error, "capture_unavailable"}
+      failure -> feed_start_unavailable(failure)
     end
+  end
+
+  defp feed_start_unavailable({:error, reason}) do
+    HarklightFailures.log_db_failure("listener feed start projection", reason)
+    {:error, "capture_unavailable"}
+  end
+
+  defp feed_start_unavailable(_result) do
+    HarklightFailures.log_local_failure("listener feed start projection", "unexpected_result")
+    {:error, "capture_unavailable"}
   end
 
   defp verify_feed_in_txn(txn, handle, %{gate: gate, token: token}) do
@@ -4199,9 +4389,10 @@ defmodule Tightbeam.HarklightWakes do
       {:error, "listener_fenced"} = fenced ->
         fenced
 
-      {:error, _} ->
-        Logger.warning(
-          "Harklight listener state write failed handle=#{feed.handle}; feed kept, retrying in #{delay}ms"
+      {:error, reason} ->
+        HarklightFailures.log_db_failure(
+          "listener feed-ready projection (retry in #{delay}ms)",
+          reason
         )
 
         receive do
@@ -4373,7 +4564,8 @@ defmodule Tightbeam.HarklightWakes do
       {:error, %RuntimeError{message: "listener_fenced"}} ->
         {:error, "listener_fenced"}
 
-      {:error, _} ->
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("listener pending-open projection", reason)
         {:error, "capture_unavailable"}
     end
   end
@@ -4639,7 +4831,8 @@ defmodule Tightbeam.HarklightWakes do
       {:error, %RuntimeError{message: "listener_fenced"}} ->
         {:error, "listener_fenced"}
 
-      {:error, _} ->
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("listener feed outage completion", reason)
         {:error, "capture_unavailable"}
     end
   end
@@ -4867,7 +5060,13 @@ defmodule Tightbeam.HarklightWakes do
       try do
         JSON.decode(line)
       rescue
-        _ -> {:error, :invalid_listener_line}
+        error ->
+          HarklightFailures.log_local_failure(
+            "listener decode",
+            HarklightFailures.local_class(error)
+          )
+
+          {:error, :invalid_listener_line}
       end
 
     case decoded do
@@ -4877,10 +5076,17 @@ defmodule Tightbeam.HarklightWakes do
           {:error, reason} -> {:error, reason, diagnostics}
         end
 
-      {:error, _} ->
+      {:error, reason} ->
         diagnostic_line = String.replace_invalid(line)
 
         if structured_output_line?(diagnostic_line) do
+          if reason != :invalid_listener_line do
+            HarklightFailures.log_local_failure(
+              "listener decode",
+              HarklightFailures.local_class(reason)
+            )
+          end
+
           {:error, "invalid_listener_line", diagnostics}
         else
           evidence = observe_feed_diagnostic(feed.diagnostic_evidence, diagnostic_line)
@@ -5058,7 +5264,13 @@ defmodule Tightbeam.HarklightWakes do
         end
     end
   rescue
-    _ -> {:error, "harklight_message_lookup_failed"}
+    error ->
+      HarklightFailures.log_local_failure(
+        "listener message lookup",
+        HarklightFailures.local_class(error)
+      )
+
+      {:error, "harklight_message_lookup_failed"}
   end
 
   defp listener_failure({:internal_error, _, _} = error, _exit_status, _diagnostics),
@@ -5331,9 +5543,15 @@ defmodule Tightbeam.HarklightWakes do
              false
            end
          end) do
-      {:ok, recovered} -> {:ok, recovered}
-      {:error, %RuntimeError{message: reason}} -> {:error, reason}
-      {:error, _} -> {:error, "capture_unavailable"}
+      {:ok, recovered} ->
+        {:ok, recovered}
+
+      {:error, %RuntimeError{message: reason}} ->
+        {:error, reason}
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("listener feed capture", reason)
+        {:error, "capture_unavailable"}
     end
   end
 
@@ -5558,7 +5776,17 @@ defmodule Tightbeam.HarklightWakes do
           {:error, "unexpected_feed_record"}
       end
     else
-      _ -> {:error, "invalid_listener_line"}
+      {:error, reason} ->
+        HarklightFailures.log_local_failure(
+          "stored feed decode",
+          HarklightFailures.local_class(reason)
+        )
+
+        {:error, "invalid_listener_line"}
+
+      false ->
+        HarklightFailures.log_local_failure("stored feed decode", "invalid_record_type")
+        {:error, "invalid_listener_line"}
     end
   end
 
@@ -5596,8 +5824,12 @@ defmodule Tightbeam.HarklightWakes do
                author
              )
            end) do
-        {:ok, result} -> result
-        {:error, _} -> {:error, "capture_unavailable"}
+        {:ok, result} ->
+          result
+
+        {:error, reason} ->
+          HarklightFailures.log_db_failure("listener event capture", reason)
+          {:error, "capture_unavailable"}
       end
     end
   end

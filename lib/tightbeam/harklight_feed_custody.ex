@@ -98,9 +98,15 @@ defmodule Tightbeam.HarklightFeedCustody do
 
   defp read(directory, handle) do
     case File.read(path(directory, handle)) do
-      {:ok, bytes} -> decode(bytes)
-      {:error, :enoent} -> :clear
-      error -> error
+      {:ok, bytes} ->
+        decode(bytes)
+
+      {:error, :enoent} ->
+        :clear
+
+      {:error, reason} = error ->
+        Logger.warning("Harklight feed custody read failed (#{reason})")
+        error
     end
   end
 
@@ -111,6 +117,7 @@ defmodule Tightbeam.HarklightFeedCustody do
         {:ok, {status, observed_at, ended?}}
 
       _ ->
+        Logger.warning("Harklight feed custody decode failed (invalid_record_type)")
         {:error, :invalid_feed_custody}
     end
   rescue
