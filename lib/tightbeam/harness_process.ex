@@ -274,7 +274,6 @@ defmodule Tightbeam.HarnessProcess do
     end
   end
 
-  @doc "Read and persist identity within an explicit finite deadline."
   @doc false
   def verify_satellite_launch(db, opts, harness, expected, destination) do
     with id when is_binary(id) and byte_size(id) > 0 <- opts[:harness_process_launch_id],
@@ -302,6 +301,7 @@ defmodule Tightbeam.HarnessProcess do
     end
   end
 
+  @doc "Read and persist identity within an explicit finite deadline."
   def capture_identity(db, launch_id, timeout_ms \\ 5_000, conn \\ nil)
       when is_integer(timeout_ms) and timeout_ms >= 0 do
     row = fetch!(db, launch_id)

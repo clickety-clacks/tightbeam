@@ -5845,7 +5845,7 @@ defmodule Tightbeam.Gateway do
     end
   end
 
-  def admit_turn_route(db, session, _turn) do
+  def admit_turn_route(db, %{harness: harness, host: host} = session, _turn) do
     case TerminalCredentialFailure.get_open(db, host, harness) do
       %{id: id} ->
         disabled_turn_route(session, "Credential failure #{id} is still open.")

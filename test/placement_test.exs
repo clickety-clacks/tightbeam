@@ -841,7 +841,7 @@ defmodule Tightbeam.PlacementTest do
            ]
   end
 
-  test "move_workdir copies equal path strings across different hosts", %{
+  test "verified moves copy equal path strings across different hosts", %{
     base_dir: base_dir,
     db: db
   } do
@@ -859,12 +859,17 @@ defmodule Tightbeam.PlacementTest do
       {"", 0}
     end
 
+    config = %{base_dir: base_dir, db: db, sh: sh}
+    assert :ok = Placement.move_workdir(config, "same-path-session", "source", "remote")
+    assert [] = collect_commands([])
+
     assert :ok =
              Placement.move_workdir(
-               %{base_dir: base_dir, db: db, sh: sh},
+               config,
                "same-path-session",
                "source",
-               "remote"
+               "remote",
+               fn ^path, ^path -> :ok end
              )
 
     assert [_mkdir, rsync] = collect_commands([])
