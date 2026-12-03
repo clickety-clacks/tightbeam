@@ -3455,8 +3455,7 @@ fn parse_flags(
                         .to_owned(),
                 );
             }
-            if progress.is_none()
-                && answer_ui.is_some()
+            if answer_ui.is_some()
                 && (flags.contains_key("choices-json") || flags.contains_key("reply"))
             {
                 let mut conflicts = Vec::new();
@@ -6446,6 +6445,24 @@ mod tests {
             parse(strings(&empty_choices_conflict)),
             Err("--answer-ui carries its own inputs: remove --choices-json, or drop --answer-ui and use --choices-json/--reply".to_owned())
         );
+
+        for (args, error) in [
+            (
+                &reply_conflict,
+                "--answer-ui carries its own inputs: remove --reply, or drop --answer-ui and use --choices-json/--reply",
+            ),
+            (
+                &empty_choices_conflict,
+                "--answer-ui carries its own inputs: remove --choices-json, or drop --answer-ui and use --choices-json/--reply",
+            ),
+        ] {
+            let with_progress = [
+                args.as_slice(),
+                &["--progress", "42", "--progress-stage", "Review"],
+            ]
+            .concat();
+            assert_eq!(parse(strings(&with_progress)).unwrap_err(), error);
+        }
 
         let empty_path = [base.as_slice(), &["--type", "request", "--answer-ui", ""]].concat();
         assert_eq!(

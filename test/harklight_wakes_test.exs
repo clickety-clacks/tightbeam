@@ -1167,17 +1167,8 @@ defmodule Tightbeam.HarklightWakesTest do
       {%{message_kind: "progress"}, ["--kind", "progress"], []},
       {%{message_type: "fyi", choices: ["Proceed"]}, ["--type", "fyi"], ["--choice", "Proceed"]},
       {%{answer_ui: "cover.json"}, ["--answer-ui", "cover.json"], []},
-      {
-        %{
-          message_type: "request",
-          message_kind: "progress",
-          choices: ["Proceed"],
-          answer_ui: "cover.json",
-          reply: true
-        },
-        ["--type", "request", "--answer-ui", "cover.json", "--kind", "progress"],
-        ["--choice", "Proceed"]
-      }
+      {%{message_type: "request", choices: ["Proceed"], reply: true}, ["--type", "request"],
+       ["--choice", "Proceed"]}
     ]
 
     reason = "Harklight refused the supplied combination"
@@ -1209,6 +1200,37 @@ defmodule Tightbeam.HarklightWakesTest do
       assert %{outcome: "refused", code: "invalid_field", reason: ^reason} =
                HarklightSend.send_request(db, %{call | params: Map.merge(base, fields)},
                  runner: runner
+               )
+    end
+  end
+
+  test "progress send retains answer UI conflicts with choices and reply", %{db: db, call: call} do
+    base = %{
+      harklight_session: "new",
+      sender_id: "sender",
+      title: "Question",
+      message_type: "request",
+      answer_ui: "cover.json"
+    }
+
+    for progress <- [%{}, %{progress: 42, progress_stage: "Review"}],
+        {controls, conflict} <- [
+          {%{choices: ["Proceed"]}, "--choices-json"},
+          {%{reply: true}, "--reply"},
+          {%{choices: ["Proceed"], reply: true}, "--choices-json and --reply"}
+        ] do
+      params = base |> Map.merge(progress) |> Map.merge(controls)
+
+      reason =
+        "--answer-ui carries its own inputs: remove #{conflict}, or drop --answer-ui and use --choices-json/--reply"
+
+      assert %{
+               outcome: "failed",
+               code: "harklight_answer_ui_has_answer_controls",
+               reason: ^reason
+             } =
+               HarklightSend.send_request(db, %{call | params: params},
+                 runner: fn _ -> flunk("conflicting answer controls reached the Agent") end
                )
     end
   end

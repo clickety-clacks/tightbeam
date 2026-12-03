@@ -5397,8 +5397,8 @@ mod tests {
     }
 
     #[test]
-    fn progress_send_keeps_type_kind_choices_and_answer_ui() {
-        let request: Value = serde_json::from_str(&body(&[
+    fn progress_send_keeps_type_kind_and_answer_controls() {
+        let base = [
             "harklight-send",
             "--session",
             "new",
@@ -5414,23 +5414,29 @@ mod tests {
             "request",
             "--kind",
             "progress",
-            "--choices-json",
-            r#"["Proceed"]"#,
-            "--answer-ui",
-            "cover.json",
-            "--reply",
-        ]))
-        .unwrap();
+        ];
+        let choices = [
+            base.as_slice(),
+            &["--choices-json", r#"["Proceed"]"#, "--reply"],
+        ]
+        .concat();
+        let answer_ui = [base.as_slice(), &["--answer-ui", "cover.json"]].concat();
 
-        assert_eq!(request["verb"], "harklight-send");
-        let params = &request["params"];
-        assert_eq!(params["messageType"], "request");
-        assert_eq!(params["messageKind"], "progress");
-        assert_eq!(params["choices"], serde_json::json!(["Proceed"]));
-        assert_eq!(params["answerUi"], "cover.json");
-        assert_eq!(params["reply"], true);
-        assert_eq!(params["progress"], 42);
-        assert_eq!(params["progressStage"], " Review ");
+        for args in [&choices, &answer_ui] {
+            let request: Value = serde_json::from_str(&body(args)).unwrap();
+            assert_eq!(request["verb"], "harklight-send");
+            let params = &request["params"];
+            assert_eq!(params["messageType"], "request");
+            assert_eq!(params["messageKind"], "progress");
+            assert_eq!(params["progress"], 42);
+            assert_eq!(params["progressStage"], " Review ");
+            if args == &choices {
+                assert_eq!(params["choices"], serde_json::json!(["Proceed"]));
+                assert_eq!(params["reply"], true);
+            } else {
+                assert_eq!(params["answerUi"], "cover.json");
+            }
+        }
     }
 
     #[test]

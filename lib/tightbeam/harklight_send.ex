@@ -70,6 +70,7 @@ defmodule Tightbeam.HarklightSend do
 
   defp send_with_association(db, call, %{decision_request_id: nil} = input, runner, opts) do
     send_with_operation(db, call, input, Id.uuid4(), runner, opts)
+    |> explain_linked_refusal(db, nil)
   end
 
   defp send_with_association(db, call, input, runner, opts) do
@@ -111,7 +112,10 @@ defmodule Tightbeam.HarklightSend do
     |> explain_linked_refusal(db, request_id)
   end
 
-  defp explain_linked_refusal(%{outcome: "refused", reason: reason} = result, db, request_id) do
+  defp explain_linked_refusal({:agent_refusal, result}, _db, _request_id), do: result
+
+  defp explain_linked_refusal(%{outcome: "refused", reason: reason} = result, db, request_id)
+       when is_binary(request_id) do
     case DB.query(db, "SELECT status FROM decision_requests WHERE id=?1", [request_id]) do
       {:ok, [["open"]]} ->
         %{
@@ -152,7 +156,7 @@ defmodule Tightbeam.HarklightSend do
         )
 
       {:error, code, reason, "refused"} when input.progress_passthrough ->
-        failure("send", code, reason, "refused", %{op_id: op_id})
+        {:agent_refusal, failure("send", code, reason, "refused", %{op_id: op_id})}
 
       {:error, code, reason, outcome} ->
         failure("send", code, "The message was not sent. " <> reason, outcome, %{op_id: op_id})
@@ -1288,15 +1292,15 @@ defmodule Tightbeam.HarklightSend do
         {:error, "harklight_answer_ui_requires_request",
          "--answer-ui requires --type request; add --type request or remove --answer-ui"}
 
-      not progress? and not is_nil(answer_ui) and choices != [] and reply == true ->
+      not is_nil(answer_ui) and choices != [] and reply == true ->
         {:error, "harklight_answer_ui_has_answer_controls",
          "--answer-ui carries its own inputs: remove --choices-json and --reply, or drop --answer-ui and use --choices-json/--reply"}
 
-      not progress? and not is_nil(answer_ui) and choices != [] ->
+      not is_nil(answer_ui) and choices != [] ->
         {:error, "harklight_answer_ui_has_answer_controls",
          "--answer-ui carries its own inputs: remove --choices-json, or drop --answer-ui and use --choices-json/--reply"}
 
-      not progress? and not is_nil(answer_ui) and reply == true ->
+      not is_nil(answer_ui) and reply == true ->
         {:error, "harklight_answer_ui_has_answer_controls",
          "--answer-ui carries its own inputs: remove --reply, or drop --answer-ui and use --choices-json/--reply"}
 
