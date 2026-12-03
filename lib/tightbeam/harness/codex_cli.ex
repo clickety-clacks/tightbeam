@@ -29,7 +29,7 @@ defmodule Tightbeam.Harness.CodexCli do
                timeout: Number(process.argv[2]), killSignal: "SIGKILL"});
             if (result.status !== 0 || !result.stdout.trim()) process.exit(1);
             process.stdout.write(result.stdout);
-          ' "$selected" "$tightbeam_codex_discovery_timeout"); then
+          ' "$selected" "$tightbeam_codex_discovery_timeout" 2>/dev/null); then
             export CODEX_PATH="$selected"
           fi
         fi
@@ -65,8 +65,11 @@ defmodule Tightbeam.Harness.CodexCli do
 
   def env_names, do: ["PATH", @override]
 
-  def launch_command(adapter, remote?) do
-    script = selection(~S("$1"), @version_timeout_ms) <> ~s(exec "$@")
+  def launch_command(adapter, remote?, empty_override? \\ false) do
+    # The port environment drops empty values. Restore the configured empty pin
+    # in the launch shell so it continues to bypass automatic discovery.
+    override = if empty_override?, do: "export CODEX_PATH=''\n", else: ""
+    script = override <> selection(~S("$1"), @version_timeout_ms) <> ~s(exec "$@")
     args = [script, "tightbeam-codex", adapter]
     ["/bin/sh", "-c" | if(remote?, do: Enum.map(args, &Support.shell_quote/1), else: args)]
   end
@@ -141,7 +144,7 @@ defmodule Tightbeam.Harness.CodexCli do
       end
 
     case result do
-      {:ok, {output, 0}} ->
+      {:ok, {output, 0}} when is_binary(output) ->
         case String.split(output, "\n", parts: 2) do
           [bin, version] when byte_size(version) > 0 ->
             {:ok, %{bin: bin, version: String.trim(version)}}
@@ -153,7 +156,7 @@ defmodule Tightbeam.Harness.CodexCli do
       {:ok, {"", 127}} ->
         {:error, :not_found}
 
-      {:ok, {output, status}} ->
+      {:ok, {output, status}} when is_binary(output) and is_integer(status) ->
         detail = output |> String.trim() |> Tightbeam.ErrorDiagnostic.redact_text()
         {:error, {:exec_failed, "exit=#{status} output=#{inspect(detail)}"}}
 
@@ -179,6 +182,6 @@ defmodule Tightbeam.Harness.CodexCli do
 
   defp run_probe(target, env, script, timeout) do
     argv = ["/usr/bin/env" | env ++ ["/bin/sh", "-c", script]]
-    Support.bounded_run(target.selector_run, argv, timeout)
+    Support.bounded_run(target.run, argv, timeout)
   end
 end

@@ -24,13 +24,14 @@ defmodule Tightbeam.CodexCliSelectionTest do
       assert File.read!(marker) == selected <> "\n--version"
 
       File.rm!(marker)
-      [command | args] = CodexCli.launch_command(adapter, false)
+      [command | args] = CodexCli.launch_command(adapter, false, override == "")
       assert System.cmd(command, args, env: env) == {"", 0}
       assert File.read!(marker) == selected <> "\napp-server"
 
       # SSH joins these words and lets the target shell parse them.
       File.rm!(marker)
       remote = Enum.join(CodexCli.launch_command(adapter, true), " ")
+      remote = if override == "", do: "CODEX_PATH='' " <> remote, else: remote
       assert System.cmd("/bin/sh", ["-c", remote], env: env) == {"", 0}
       assert File.read!(marker) == selected <> "\napp-server"
       File.rm!(marker)
@@ -167,6 +168,17 @@ defmodule Tightbeam.CodexCliSelectionTest do
     assert File.read!(request) =~ "client_version=0.200.0"
   end
 
+  test "readiness refuses an unrecognized command runner result" do
+    probe = %{
+      cwd: File.cwd!(),
+      timeout: 2_000,
+      run: fn _ -> {:error, :fixture_transport} end
+    }
+
+    assert {:error, {:exec_failed, "could not execute the selected Codex CLI"}} =
+             CodexCli.probe("/unused/adapter", probe, [])
+  end
+
   defp target(adapter, cwd, env, timeout \\ 5_000) do
     %{
       adapter_binary: adapter,
@@ -175,7 +187,7 @@ defmodule Tightbeam.CodexCliSelectionTest do
       local_probe_env: fn names ->
         Enum.filter(env, fn {key, value} -> key in names and value end)
       end,
-      selector_run: fn [command | args] -> System.cmd(command, args, env: env) end
+      run: fn [command | args] -> System.cmd(command, args, env: env) end
     }
   end
 

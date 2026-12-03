@@ -922,7 +922,12 @@ defmodule Tightbeam.PlacementTest do
 
     for module <- Tightbeam.Harness.all() do
       opts = Placement.adapter_opts!(config, {module.id(), "shared", "testhost"})
-      binary = hd(opts[:cmd])
+
+      binary =
+        case opts[:cmd] do
+          ["/bin/sh", "-c", _selector, "tightbeam-codex", adapter] -> adapter
+          [adapter | _] -> adapter
+        end
 
       if module.id() == :cursor do
         assert opts[:cmd] == [binary, "acp"]
@@ -1344,6 +1349,12 @@ defmodule Tightbeam.PlacementTest do
     assert {"CODEX_CONFIG", inventory_config()} in opts[:env]
     refute Enum.any?(opts[:env], fn {key, _value} -> key == "CODEX_PATH" end)
     refute_receive {:unexpected_sh, _}
+
+    assert {:ok, _} = Placement.set_env_overlay(db, "testhost", "codex", "CODEX_PATH", "", "test")
+    bundled = Placement.adapter_opts!(config, {:codex, "default", "testhost"})
+
+    assert ["/bin/sh", "-c", selector, "tightbeam-codex", ^expected_binary] = bundled[:cmd]
+    assert String.starts_with?(selector, "export CODEX_PATH=''\n")
   end
 
   test "adapter_opts passes configured synthetic model data to launch preparation", %{

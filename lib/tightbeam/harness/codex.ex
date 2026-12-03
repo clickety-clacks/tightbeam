@@ -149,10 +149,16 @@ defmodule Tightbeam.Harness.Codex do
     launch =
       if Support.local?(target) do
         config = [{"CODEX_CONFIG", config_json}]
+        common_env = Keyword.fetch!(opts, :common_env)
+
+        override =
+          List.keyfind(common_env, "CODEX_PATH", 0, {"CODEX_PATH", System.get_env("CODEX_PATH")})
+
+        empty_override? = override == {"CODEX_PATH", ""}
 
         [
-          cmd: launch_command(target, binary, false),
-          env: [{"CODEX_HOME", home} | Keyword.fetch!(opts, :common_env) ++ config]
+          cmd: launch_command(target, binary, false, empty_override?),
+          env: [{"CODEX_HOME", home} | common_env ++ config]
         ]
       else
         config = ["CODEX_CONFIG=#{Support.shell_quote(config_json)}"]
@@ -164,7 +170,7 @@ defmodule Tightbeam.Harness.Codex do
           cmd:
             ["ssh" | Support.ssh_opts()] ++
               [target.host_config.ssh, "exec", "env" | remote_env] ++
-              launch_command(target, binary, true),
+              launch_command(target, binary, true, false),
           env: [{"TIGHTBEAM_LINEAGE", Keyword.fetch!(opts, :lineage)}]
         ]
       end
@@ -172,8 +178,11 @@ defmodule Tightbeam.Harness.Codex do
     Keyword.merge(launch, probe)
   end
 
-  defp launch_command(%{adapter_binary: binary}, binary, _remote?), do: [binary]
-  defp launch_command(_target, binary, remote?), do: CodexCli.launch_command(binary, remote?)
+  defp launch_command(%{adapter_binary: binary}, binary, _remote?, _empty_override?),
+    do: [binary]
+
+  defp launch_command(_target, binary, remote?, empty_override?),
+    do: CodexCli.launch_command(binary, remote?, empty_override?)
 
   # Regenerate exact document selectors on the launch host. CODEX_HOME still
   # owns global instructions and served skills; HOME/.agents/skills is a
