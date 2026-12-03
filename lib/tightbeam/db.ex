@@ -1657,8 +1657,22 @@ defmodule Tightbeam.DB do
 
       collect(conn, stmt, [])
     after
-      unless cached?, do: Sqlite3.release(conn, stmt)
+      unless cached? do
+        case Sqlite3.release(conn, stmt) do
+          :ok -> :ok
+          failure -> log_statement_release_failure(failure)
+        end
+      end
     end
+  end
+
+  defp log_statement_release_failure({:error, reason} = failure) do
+    cause = DBObservation.sqlite_class(failure) || ErrorDiagnostic.log_summary(:error, reason)
+    Logger.warning("uncached statement release failed: #{cause}")
+  end
+
+  defp log_statement_release_failure(_failure) do
+    Logger.warning("uncached statement release failed: unexpected result")
   end
 
   defp prepare_statement(conn, sql) do
@@ -1707,13 +1721,40 @@ defmodule Tightbeam.DB do
     path = Application.app_dir(:tightbeam, "priv/topline_unicode#{extension}")
     :ok = Sqlite3.enable_load_extension(conn, true)
 
-    try do
-      [[nil]] =
-        run_query(conn, "SELECT load_extension(?1, 'sqlite3_topline_unicode_init')", [path])
+    load =
+      try do
+        [[nil]] =
+          run_query(conn, "SELECT load_extension(?1, 'sqlite3_topline_unicode_init')", [path])
 
-      :ok
-    after
+        :ok
+      catch
+        kind, reason -> {:failed, kind, reason, __STACKTRACE__}
+      end
+
+    try do
       :ok = Sqlite3.enable_load_extension(conn, false)
+    catch
+      kind, reason ->
+        case load do
+          {:failed, load_kind, load_reason, _stacktrace} ->
+            Logger.warning(
+              "SQLite extension load and disable both failed: load #{cleanup_class(load_kind, load_reason)}, " <>
+                "disable #{cleanup_class(kind, reason)}"
+            )
+
+          :ok ->
+            :ok
+        end
+
+        :erlang.raise(kind, reason, __STACKTRACE__)
+    end
+
+    case load do
+      :ok -> :ok
+      {:failed, kind, reason, stacktrace} -> :erlang.raise(kind, reason, stacktrace)
     end
   end
+
+  defp cleanup_class(_kind, %{__exception__: true, __struct__: type}), do: inspect(type)
+  defp cleanup_class(kind, _reason), do: Atom.to_string(kind)
 end

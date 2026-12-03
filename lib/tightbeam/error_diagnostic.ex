@@ -322,6 +322,8 @@ defmodule Tightbeam.ErrorDiagnostic do
   @log_reason_codes %{
     "badarg" => "invalid argument",
     "closed" => "connection closed",
+    "connection_closed" => "connection closed",
+    "invalid_connection" => "invalid connection",
     "function_clause" => "no matching clause",
     "killed" => "process killed",
     "noproc" => "process unavailable",
