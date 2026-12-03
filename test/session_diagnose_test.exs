@@ -1,5 +1,6 @@
 defmodule Tightbeam.SessionDiagnoseTest do
   use Tightbeam.TestCase, async: false
+  import ExUnit.CaptureLog
   import Plug.Test
   alias Tightbeam.{SessionDiagnose, SessionLane}
   alias Tightbeam.Wire.Router
@@ -66,6 +67,24 @@ defmodule Tightbeam.SessionDiagnoseTest do
     assert data["ledgerCounts"] == "unavailable_without_db_query"
     refute response.resp_body =~ @secret
     assert byte_size(response.resp_body) <= 4096
+  end
+
+  test "failed authentication lookup retains the diagnostic response and logs its class", %{
+    deps: deps
+  } do
+    log =
+      capture_log(fn ->
+        response = request(deps, body(), "private-invalid-token")
+        assert response.status == 503
+
+        assert JSON.decode!(response.resp_body) == %{
+                 "error" => %{"code" => "diagnostic_unavailable"}
+               }
+      end)
+
+    assert log =~ "Session diagnostic request failed (exit/noproc)"
+    refute log =~ "private-invalid-token"
+    refute log =~ @key
   end
 
   test "actual lane callback reports active and stale tasks without changing state", %{deps: deps} do
@@ -301,6 +320,22 @@ defmodule Tightbeam.SessionDiagnoseTest do
     Process.exit(caller, :kill)
     assert_receive {:DOWN, ^monitor, :process, ^helper, _}, 1000
     assert Process.alive?(self())
+  end
+
+  test "snapshot failure logs safe classes and keeps the unavailable result" do
+    log =
+      capture_log(fn ->
+        assert :unavailable == SessionDiagnose.bounded_snapshot(fn -> raise @secret end)
+        assert :unavailable == SessionDiagnose.bounded_snapshot(fn -> throw(@secret) end)
+
+        assert :unavailable ==
+                 SessionDiagnose.bounded_snapshot(fn -> Process.exit(self(), :kill) end)
+      end)
+
+    assert log =~ "Session diagnostic snapshot failed (RuntimeError)"
+    assert log =~ "Session diagnostic snapshot failed (throw)"
+    assert log =~ "Session diagnostic snapshot worker stopped (exit/killed)"
+    refute log =~ @secret
   end
 
   test "a result deliberately delayed past timeout cannot enter the caller mailbox" do
