@@ -1826,6 +1826,8 @@ defmodule Tightbeam.HarklightWakes do
               |> record_owner_exit(handle, launched?)
 
             if MapSet.member?(state.manual_starts, handle) do
+              state = persist_feed_failure(state, handle)
+
               state =
                 complete_retry_waiter(
                   state,
@@ -1852,7 +1854,7 @@ defmodule Tightbeam.HarklightWakes do
   defp record_owner_exit(state, handle, launched?) do
     cond do
       owner_restart_exhausted?(state, handle) ->
-        observe_feed_failure(state, handle, "listener_owner_crash_limit", not launched?)
+        remember_feed_failure(state, handle, "listener_owner_crash_limit", not launched?)
 
       Map.has_key?(state.failures, handle) ->
         state
@@ -1867,7 +1869,7 @@ defmodule Tightbeam.HarklightWakes do
             }
 
           _ ->
-            observe_feed_failure(state, handle, "listener_terminated", not launched?)
+            remember_feed_failure(state, handle, "listener_terminated", not launched?)
         end
     end
   end
@@ -2097,20 +2099,23 @@ defmodule Tightbeam.HarklightWakes do
     do: cancel_outage_timer(state, handle)
 
   defp observe_feed_failure(state, handle, status, ended? \\ false) do
+    state
+    |> remember_feed_failure(handle, status, ended?)
+    |> persist_feed_failure(handle)
+  end
+
+  defp remember_feed_failure(state, handle, status, ended?) do
     state = observe_transport_failure(state, handle, status)
     previous = Map.get(state.pending_failures, handle)
-
     evidence = failure_evidence(previous, status, ended?, state.wall_now)
 
     if evidence != previous, do: FeedCustody.remember(state.custody_dir, handle, evidence)
 
-    state = %{
+    %{
       state
       | failures: Map.put(state.failures, handle, status),
         pending_failures: Map.put(state.pending_failures, handle, evidence)
     }
-
-    persist_feed_failure(state, handle)
   end
 
   defp failure_evidence(previous, status, ended?, wall_now) do
@@ -3045,6 +3050,17 @@ defmodule Tightbeam.HarklightWakes do
     state = observe_transport_failure(state, handle, status)
     state = %{state | failures: Map.put(state.failures, handle, status)}
     accept_failure_projection(state, handle, projection)
+  end
+
+  defp apply_feed_result(state, handle, _token, {:deferred_projection, status, evidence}) do
+    log_listener_failure(handle, status)
+    state = observe_transport_failure(state, handle, status)
+
+    %{
+      state
+      | failures: Map.put(state.failures, handle, status),
+        pending_failures: Map.put(state.pending_failures, handle, evidence)
+    }
   end
 
   defp apply_feed_result(state, _handle, _token, :recorded_clean), do: state
@@ -4412,7 +4428,7 @@ defmodule Tightbeam.HarklightWakes do
         case project_feed_failure(feed.db, feed.handle, evidence, feed.token) do
           {:ok, _} = projection -> {:projected, status, projection}
           {:error, %RuntimeError{message: "listener_fenced"}} -> :fenced
-          {:error, _} -> result
+          {:error, _} -> {:deferred_projection, status, evidence}
         end
     end
   end
