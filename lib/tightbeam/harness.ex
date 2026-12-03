@@ -170,6 +170,8 @@ defmodule Tightbeam.Harness do
   @doc "Interpret the registered provider's terminal error, without changing durable state."
   @callback failure_evidence(term(), failure_context()) :: provider_failure_evidence()
   @callback reset_deadline(term(), integer()) :: integer() | nil
+  @callback recovery_probe(String.t(), GenServer.server(), map(), integer()) ::
+              {:succeeded | :failed | :inconclusive | :uncheckable, String.t() | nil}
   @callback classify_auth_event(map()) :: :terminal | :transient | :unknown
   @callback classify_subagent_event(map()) ::
               {:subagent_start | :subagent_stop, map()} | :skip
@@ -192,6 +194,7 @@ defmodule Tightbeam.Harness do
                       route_credential_names: 3,
                       failure_evidence: 2,
                       reset_deadline: 2,
+                      recovery_probe: 4,
                       conversation_directory: 0,
                       preflight_launch: 3,
                       check_launch: 3,
@@ -509,6 +512,16 @@ defmodule Tightbeam.Harness do
   def known_module(wire_name) when is_binary(wire_name) do
     Enum.find(known(), &(&1.wire_name() == wire_name))
   end
+
+  @doc false
+  def recovery_probe_adapter(wire_name) when is_binary(wire_name) do
+    case known_module(wire_name) do
+      nil -> nil
+      module -> if function_exported?(module, :recovery_probe, 4), do: module
+    end
+  end
+
+  def recovery_probe_adapter(_wire_name), do: nil
 
   @doc "Resolve an enabled wire name, ID, or module for a new route."
   @spec enabled_module(term()) :: module() | nil
