@@ -10,7 +10,7 @@ defmodule Tightbeam.PeopleMessages do
   @availability_refusals ~w(no_recipients decider_unreachable)
   @event_kinds ~w(chat answer seen reminder_not_seen reminder_not_acted joined left unreachable closed)
 
-  def enabled?, do: Application.get_env(:tightbeam, :people_messaging_enabled, false) == true
+  def enabled?, do: Tightbeam.FeatureFlags.read(:people_messaging_enabled) == true
 
   def ensure_schema(db) do
     {:ok, :ok} =

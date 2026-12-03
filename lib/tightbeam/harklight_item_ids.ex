@@ -15,9 +15,9 @@ defmodule Tightbeam.HarklightItemIds do
     AND i.itemId IS NULL
   """
 
-  def enabled?, do: Application.get_env(:tightbeam, :harklight_item_id_matching, false)
+  def enabled?, do: Tightbeam.FeatureFlags.read(:harklight_item_id_matching)
 
-  def capture_enabled?, do: Application.get_env(:tightbeam, :harklight_item_id_capture, false)
+  def capture_enabled?, do: Tightbeam.FeatureFlags.read(:harklight_item_id_capture)
 
   def ensure_schema(db) do
     if enabled?() or capture_enabled?() do

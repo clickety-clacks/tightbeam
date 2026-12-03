@@ -205,7 +205,7 @@ defmodule Tightbeam.HarklightWakes do
   """
 
   defp pending_open_enabled?,
-    do: Application.get_env(:tightbeam, :harklight_pending_open_enabled, false)
+    do: Tightbeam.FeatureFlags.read(:harklight_pending_open_enabled)
 
   defp first_open_held_sql do
     if pending_open_enabled?(), do: @pending_first_open_held_sql, else: @earlier_unopened_sql
