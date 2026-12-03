@@ -1444,6 +1444,7 @@ defmodule Tightbeam.HarklightWakes do
        failures: %{},
        pending_failures: %{},
        owner_crashes: %{},
+       owner_holds: %{},
        retry_waiters: %{},
        starts_in_flight: MapSet.new(),
        deferred_starts: %{},
@@ -1676,7 +1677,7 @@ defmodule Tightbeam.HarklightWakes do
       {nil, _} ->
         case Enum.find(state.recovery_owners, fn {_handle, {_pid, monitor}} -> monitor == ref end) do
           {handle, _} ->
-            {:noreply, recovery_owner_down(state, handle)}
+            {:noreply, recovery_owner_down(state, handle, reason)}
 
           nil ->
             {:noreply, state} = worker_down(state, ref, reason)
@@ -1695,6 +1696,9 @@ defmodule Tightbeam.HarklightWakes do
         {:noreply, state}
     end
   end
+
+  def handle_info({:persist_owner_hold, handle}, state),
+    do: {:noreply, persist_owner_hold(state, handle)}
 
   def handle_info({:reconcile_origin, session_key}, state),
     do: {:noreply, reconcile_origin(state, session_key)}
@@ -1843,6 +1847,10 @@ defmodule Tightbeam.HarklightWakes do
         }
 
         cond do
+          Map.has_key?(state.owner_holds, handle) ->
+            state = %{state | stopping: MapSet.delete(state.stopping, handle)}
+            {:noreply, persist_owner_hold(state, handle)}
+
           MapSet.member?(state.stopping, handle) ->
             state = %{
               state
@@ -1906,9 +1914,7 @@ defmodule Tightbeam.HarklightWakes do
 
     cond do
       owner_restart_exhausted?(state, handle) ->
-        state
-        |> remember_feed_failure(handle, "listener_owner_crash_limit", not launched?)
-        |> project_pending_failure(handle, action)
+        exhaust_worker_restarts(state, handle)
 
       match?({:unread_custody, _, _}, state.failures[handle]) ->
         {:unread_custody, status, ended?} = state.failures[handle]
@@ -2122,21 +2128,32 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  defp recovery_owner_down(state, handle) do
+  defp recovery_owner_down(state, handle, reason) do
     {check, checks} = Map.pop(state.recovery_checks, handle)
+    {outage, arms} = Map.pop(state.outage_arms, handle)
+    case check do
+      {_ref, gate, _phase} -> :atomics.put(gate, 1, 1)
+      nil -> :ok
+    end
 
     state = %{
       state
       | recovery_checks: checks,
-        recovery_owners: Map.delete(state.recovery_owners, handle)
+        recovery_owners: Map.delete(state.recovery_owners, handle),
+        outage_arms: arms
     }
 
-    state =
-      case Map.pop(state.outage_arms, handle) do
-        {nil, _} -> state
-        {{row, _token}, arms} -> arm_outage(%{state | outage_arms: arms}, row)
-      end
+    state = count_owner_exit(state, handle, reason)
 
+    if owner_restart_exhausted?(state, handle) do
+      exhaust_worker_restarts(state, handle)
+    else
+      state = if outage, do: arm_outage(state, elem(outage, 0)), else: state
+      resume_recovery_owner(state, handle, check)
+    end
+  end
+
+  defp resume_recovery_owner(state, handle, check) do
     case check do
       nil ->
         case Map.fetch(state.retry_actions, handle) do
@@ -2144,9 +2161,7 @@ defmodule Tightbeam.HarklightWakes do
           :error -> state
         end
 
-      {_ref, gate, phase} ->
-        :atomics.put(gate, 1, 1)
-
+      {_ref, _gate, phase} ->
         action =
           case phase do
             :decide -> :recover
@@ -2157,6 +2172,47 @@ defmodule Tightbeam.HarklightWakes do
           end
 
         schedule_listener_retry(state, handle, @feed_read_retry_delay, action)
+    end
+  end
+
+  defp exhaust_worker_restarts(state, handle) do
+    state =
+      state
+      |> cancel_outage_timer(handle)
+      |> stop_recovery_owner(handle)
+
+    state = %{
+      state
+      | owner_holds: Map.put_new_lazy(state.owner_holds, handle, state.wall_now),
+        manual_starts: MapSet.delete(state.manual_starts, handle),
+        admission_queue: List.keydelete(state.admission_queue, handle, 0),
+        restart: state.restart |> MapSet.delete(handle) |> MapSet.delete({handle, :new_request})
+    }
+
+    case Map.fetch(state.workers, handle) do
+      {:ok, worker} ->
+        request_worker_close(state, handle, worker)
+        %{state | stopping: MapSet.put(state.stopping, handle)}
+
+      :error ->
+        persist_owner_hold(state, handle)
+    end
+  end
+
+  defp persist_owner_hold(state, handle) do
+    case Map.fetch(state.owner_holds, handle) do
+      {:ok, observed_at} ->
+        db = state.db
+
+        {:noreply, state} =
+          read_listener_command(state, {:owner_hold, handle}, nil, fn ->
+            project_feed_failure(db, handle, {"listener_owner_crash_limit", observed_at, false})
+          end)
+
+        state
+
+      :error ->
+        state
     end
   end
 
@@ -3483,7 +3539,7 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp start_worker(state, handle, mode \\ :existing) do
-    if exit_custody_unresolved?(state, handle) or
+    if Map.has_key?(state.owner_holds, handle) or exit_custody_unresolved?(state, handle) or
          (mode != :retry and owner_restart_exhausted?(state, handle)),
       do: state,
       else: start_allowed_worker(state, handle, mode)
@@ -3671,12 +3727,32 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp retry_in_progress?(state, handle) do
-    exit_custody_unresolved?(state, handle) or
+    Map.has_key?(state.owner_holds, handle) or
+      exit_custody_unresolved?(state, handle) or
       Map.has_key?(state.retry_waiters, handle) or
       (listener_start_in_flight?(state, handle) and
          not Map.has_key?(state.retry_timers, handle) and
          not Map.has_key?(state.recovery_checks, handle) and
          not List.keymember?(state.admission_queue, handle, 0))
+  end
+
+  defp finish_listener_command(state, {:owner_hold, handle}, _from, {:ok, _}) do
+    state = %{
+      state
+      | owner_holds: Map.delete(state.owner_holds, handle),
+        failures: Map.put(state.failures, handle, "listener_owner_crash_limit")
+    }
+
+    complete_retry_waiter(
+      state,
+      handle,
+      {:failed, HarklightHoldReason.crash_limit_diagnostic(), retry_waiter_started_for(state, handle)}
+    )
+  end
+
+  defp finish_listener_command(state, {:owner_hold, handle}, _from, {:error, _}) do
+    Process.send_after(self(), {:persist_owner_hold, handle}, @feed_read_retry_delay)
+    state
   end
 
   defp finish_listener_command(state, {:retry, handle}, from, result) do
