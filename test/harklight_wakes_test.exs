@@ -12418,4 +12418,79 @@ defmodule Tightbeam.HarklightWakesTest do
     refute_received {:manual_resume, _, _}
   end
 
+  test "a killed listener resumes its committed feed without retrying or duplicating sends", %{
+    db: db,
+    call: call
+  } do
+    assert :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+
+    send_call = %{
+      call
+      | params: %{
+          harklight_session: @handle,
+          message_type: "fyi",
+          title: "Update",
+          sender_id: "sender"
+        }
+    }
+
+    assert %{outcome: "outcome_unknown", op_id: pending_op} =
+             HarklightSend.send_request(db, send_call,
+               runner: lifecycle_runner(db, unknown: true)
+             )
+
+    first = JSON.encode!(feed_chat(9, "request", "first"))
+    second = JSON.encode!(feed_chat(10, "request", "second"))
+
+    fake_harklight_agent!("""
+    case "$*" in
+      'listen --follow --session #{@handle} --after 8')
+        printf '%s\n' '#{first}'
+        exec sleep 300
+        ;;
+      'listen --follow --session #{@handle} --after 9')
+        printf '%s\n' '#{first}' '#{second}' '{"kind":"caught_up","rev":10}'
+        exec sleep 300
+        ;;
+      *) exit 2 ;;
+    esac
+    """)
+
+    manager = start_supervised!({HarklightWakes, db: db, retry_delays: [1], retry_jitter: false})
+    checkpoint = fn -> DB.query(db, "SELECT rev FROM harklight_feed_checkpoints") end
+    assert eventually(fn -> checkpoint.() == {:ok, [[9]]} end)
+
+    worker = :sys.get_state(manager, @manager_event_bound_ms).workers[@handle]
+    monitor = Process.monitor(worker)
+    Process.exit(worker, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^worker, :killed}, @manager_event_bound_ms
+    assert eventually(fn -> checkpoint.() == {:ok, [[10]]} end)
+
+    assert {:ok, [[2]]} =
+             DB.query(db, "SELECT count(*) FROM harklight_wake_entries WHERE handle=?1", [@handle])
+
+    read_sends = fn ->
+      DB.query(
+        db,
+        "SELECT opId,state FROM harklight_send_operations WHERE opId IN (?1,?2) ORDER BY state,opId",
+        [@send_op, pending_op]
+      )
+    end
+
+    assert read_sends.() == {:ok, [[@send_op, "bound"], [pending_op, "pending"]]}
+
+    parent = self()
+    committed = lifecycle_runner(db, message_id: "second-request")
+
+    runner = fn ["retry", "--op-id", ^pending_op, "--journal-id", "lifecycle-journal"] = args ->
+      send(parent, {:retried, pending_op})
+      committed.(args)
+    end
+
+    assert :ok = HarklightSend.recover_pending(db, runner: runner)
+    assert_received {:retried, ^pending_op}
+    assert {:ok, [[_, "bound"], [_, "bound"]]} = read_sends.()
+    assert :ok = HarklightSend.recover_pending(db, runner: runner)
+    refute_received {:retried, _}
+  end
 end
