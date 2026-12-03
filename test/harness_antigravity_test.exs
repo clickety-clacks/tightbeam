@@ -81,10 +81,12 @@ defmodule Tightbeam.Harness.AntigravityTest do
 
     paths = Antigravity.managed_paths(root)
     archive = Path.join(root, "fixture.tgz")
-    script = Path.join(root, "antigravity")
+    source = Path.join(root, "archive-input")
+    File.mkdir!(source)
+    script = Path.join(source, "antigravity")
     content = "#!/bin/sh\nexit 0\n"
     File.write!(script, content)
-    {_, 0} = System.cmd("tar", ["-czf", archive, "-C", root, "antigravity"])
+    {_, 0} = System.cmd("tar", ["-czf", archive, "-C", source, "antigravity"])
 
     hash = fn algorithm, bytes ->
       :crypto.hash(algorithm, bytes) |> Base.encode16(case: :lower)
