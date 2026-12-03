@@ -118,7 +118,17 @@ defmodule Tightbeam.StateResourceContract do
     defp admin({:ok, true}, %{classes: classes}, name) when classes == %{},
       do: {:error, "#{name}.admin: only a resource with classes has admin visibility"}
 
-    defp admin({:ok, true}, _change, _name), do: {:ok, true}
+    # A non-admin sees an admin class through its resource's visibility
+    # predicate, so every admin class names one.
+    defp admin({:ok, true}, %{classes: classes}, name) do
+      case for({class, %{rebuild: nil}} <- Enum.sort(classes), do: class) do
+        [] ->
+          {:ok, true}
+
+        missing ->
+          {:error, "#{name}.admin: #{Enum.join(missing, ", ")} has no rebuild visibility"}
+      end
+    end
 
     defp admin({:ok, _value}, _change, name),
       do: {:error, "#{name}.admin: expected true, or omit it"}
@@ -502,16 +512,23 @@ defmodule Tightbeam.StateResourceContract do
     end
   end
 
+  @doc """
+  `Tightbeam.StateVisibility`'s admin dispatch: each class of an `admin`
+  resource to the visibility predicate (of one argument, `is_admin`) its
+  rebuild names.
+  """
+  @spec admin_visibility(map()) :: %{String.t() => atom()}
+  def admin_visibility(resources \\ @resources) do
+    for %{admin: true, classes: classes} <- Map.values(resources),
+        {class, %{rebuild: %{visibility: visibility}}} <- classes,
+        into: %{},
+        do: {class, visibility}
+  end
+
   @doc "The change-stream classes of the `admin` resources, sorted."
   @spec admin_classes(map()) :: [String.t()]
-  def admin_classes(resources \\ @resources) do
-    classes =
-      for %{admin: true, classes: classes} <- Map.values(resources),
-          class <- Map.keys(classes),
-          do: class
-
-    Enum.sort(classes)
-  end
+  def admin_classes(resources \\ @resources),
+    do: resources |> admin_visibility() |> Map.keys() |> Enum.sort()
 
   @doc "The change-stream classes of one declared resource, sorted."
   @spec resource_classes(String.t(), map()) :: [String.t()]

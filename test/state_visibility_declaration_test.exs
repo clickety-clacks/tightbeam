@@ -21,12 +21,31 @@ defmodule Tightbeam.StateVisibilityDeclarationTest do
              Enum.sort(@replaced_decision_request_classes)
   end
 
-  test "an admin resource's classes reach a non-admin only through its predicate" do
-    # Every admin predicate today answers true for a non-admin; a class that is
-    # not an admin class and has no other grant is not delivered.
-    for class <- @replaced_admin_classes do
-      assert Tightbeam.StateVisibility.visible?(nil, %{"class" => class}, "user_probe", false)
+  test "every declared admin class is dispatched to its resource's predicate" do
+    # The guard and the dispatch clauses are generated from the same map, so a
+    # class added to an admin resource is admitted and dispatched together.
+    visibility = StateResourceContract.admin_visibility()
+    assert Enum.sort(Map.keys(visibility)) == StateResourceContract.admin_classes()
+
+    for {class, predicate} <- visibility do
+      expected = apply(Tightbeam.StateVisibility, predicate, [false])
+
+      assert Tightbeam.StateVisibility.visible?(nil, %{"class" => class}, "user_probe", false) ==
+               expected
     end
+  end
+
+  test "the admin dispatch is the replaced one, class by class" do
+    assert StateResourceContract.admin_visibility() == %{
+             "config.updated" => :config_visible?,
+             "host_env.updated" => :host_environment_visible?,
+             "host.registered" => :host_visible?,
+             "user.added" => :user_visible?,
+             "user.promoted" => :user_visible?,
+             "user.demoted" => :user_visible?,
+             "identity.updated" => :identity_visible?,
+             "kungfu.updated" => :kungfu_visible?
+           }
   end
 
   @valid %{
@@ -37,6 +56,11 @@ defmodule Tightbeam.StateVisibilityDeclarationTest do
         "admin" => true,
         "serializer" => "host",
         "primaryRefs" => ["host"],
+        "rebuild" => %{
+          "query" => "query_host",
+          "visibility" => "host_visible?",
+          "versionSource" => "admin_projection_versions"
+        },
         "classes" => %{
           "host.registered" => %{"op" => "upsert"},
           "host.renamed" => %{"op" => "upsert"}
@@ -54,6 +78,13 @@ defmodule Tightbeam.StateVisibilityDeclarationTest do
   test "a declaration derives the admin classes and each resource's classes" do
     assert {:ok, resources} = parse(@valid)
     assert StateResourceContract.admin_classes(resources) == ["host.registered", "host.renamed"]
+
+    # An additional admin class is dispatched to its resource's predicate.
+    assert StateResourceContract.admin_visibility(resources) == %{
+             "host.registered" => :host_visible?,
+             "host.renamed" => :host_visible?
+           }
+
     assert StateResourceContract.resource_classes("roles", resources) == ["role.created"]
   end
 
@@ -64,7 +95,9 @@ defmodule Tightbeam.StateVisibilityDeclarationTest do
           {&put_in(&1, ["resources", "hosts", "admin"], nil),
            "hosts.admin: expected true, or omit it"},
           {&put_in(&1, ["resources", "plain"], %{"itemName" => "plain", "admin" => true}),
-           "plain.admin: only a resource with classes has admin visibility"}
+           "plain.admin: only a resource with classes has admin visibility"},
+          {&update_in(&1, ["resources", "hosts"], fn spec -> Map.delete(spec, "rebuild") end),
+           "hosts.admin: host.registered, host.renamed has no rebuild visibility"}
         ] do
       assert {:error, message} = parse(change.(@valid))
       assert message =~ reason

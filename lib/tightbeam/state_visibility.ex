@@ -6,7 +6,8 @@ defmodule Tightbeam.StateVisibility do
 
   # The admin resources' classes and the decision request classes are derived
   # from the state resource declaration (priv/state_resources.json).
-  @admin_classes Tightbeam.StateResourceContract.admin_classes()
+  @admin_visibility Tightbeam.StateResourceContract.admin_visibility()
+  @admin_classes @admin_visibility |> Map.keys() |> Enum.sort()
   @topline_invalidation_classes ~w(topline.created topline_work_membership.linked topline_work_membership.unlinked)
   @decision_request_classes Tightbeam.StateResourceContract.resource_classes("decision requests")
 
@@ -434,17 +435,11 @@ defmodule Tightbeam.StateVisibility do
     end
   end
 
-  defp admin_resource_visible?("config.updated", is_admin), do: config_visible?(is_admin)
-
-  defp admin_resource_visible?("host_env.updated", is_admin),
-    do: host_environment_visible?(is_admin)
-
-  defp admin_resource_visible?("host.registered", is_admin), do: host_visible?(is_admin)
-  defp admin_resource_visible?("user.added", is_admin), do: user_visible?(is_admin)
-  defp admin_resource_visible?("user.promoted", is_admin), do: user_visible?(is_admin)
-  defp admin_resource_visible?("user.demoted", is_admin), do: user_visible?(is_admin)
-  defp admin_resource_visible?("identity.updated", is_admin), do: identity_visible?(is_admin)
-  defp admin_resource_visible?("kungfu.updated", is_admin), do: kungfu_visible?(is_admin)
+  # One clause per admin class, generated from the same declaration as the
+  # @admin_classes guard, each calling its resource's visibility predicate.
+  for {class, predicate} <- @admin_visibility do
+    defp admin_resource_visible?(unquote(class), is_admin), do: unquote(predicate)(is_admin)
+  end
 
   defp direct_owner?(refs, payload, user_id) do
     Enum.any?(
