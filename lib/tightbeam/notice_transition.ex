@@ -171,6 +171,8 @@ defmodule Tightbeam.NoticeTransition do
     UPDATE notice_batch_members
     SET state='canceled',canceledAt=?3,cancellationRef=?4
     WHERE batchId=?1 AND sourceWakeId=?2 AND state IN ('active','included')
+      AND EXISTS (SELECT 1 FROM notice_batches b WHERE b.batchId=?1
+        AND b.state IN ('canceled','delivery_failed'))
     """
   end
 
@@ -220,9 +222,14 @@ defmodule Tightbeam.NoticeTransition do
     """
   end
 
-  defp statement(:cancel_empty_batch),
-    do:
-      "UPDATE notice_batches SET state='canceled',terminalCause='no-active-members',terminalPrincipal='process:tightbeam:batcher' WHERE batchId=?1 AND state='open'"
+  defp statement(:cancel_empty_batch) do
+    """
+    UPDATE notice_batches
+    SET state='canceled',terminalCause='no-active-members',terminalPrincipal='process:tightbeam:batcher'
+    WHERE batchId=?1 AND state='open'
+      AND NOT EXISTS (SELECT 1 FROM notice_batch_members WHERE batchId=?1 AND state='active')
+    """
+  end
 
   defp statement(:deliver_batch) do
     """

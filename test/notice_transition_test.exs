@@ -231,6 +231,34 @@ defmodule Tightbeam.NoticeTransitionTest do
                           "SELECT state,deliveredAt FROM notice_batches WHERE batchId='fail'"
                         )
 
+               assert 0 ==
+                        changes(txn, :release_readdressed_member, [
+                          "deliver",
+                          "deliver",
+                          30,
+                          "late"
+                        ])
+
+               assert [["included", nil, nil]] =
+                        Txn.q(
+                          txn,
+                          "SELECT state,canceledAt,cancellationRef FROM notice_batch_members WHERE memberId='deliver-member'"
+                        )
+
+               assert 1 ==
+                        changes(txn, :release_readdressed_member, [
+                          "fail",
+                          "fail",
+                          30,
+                          "readdress"
+                        ])
+
+               assert [["canceled", 30, "readdress"]] =
+                        Txn.q(
+                          txn,
+                          "SELECT state,canceledAt,cancellationRef FROM notice_batch_members WHERE memberId='fail-member'"
+                        )
+
                assert {:released, "release-carrier"} =
                         NoticeTransition.apply_in_txn(txn, :release_unclaimed_batch, [
                           "release",
@@ -255,6 +283,33 @@ defmodule Tightbeam.NoticeTransitionTest do
                INSERT INTO notice_batches(batchId,recipientAddress,sessionKey,visibilityScope,policyRevision,state,dueAt,openedAt)
                VALUES ('open','historical','recipient','scope','test','open',1,1)
                """)
+
+               seed_wake(txn, "active-source", "pending", nil)
+
+               Txn.q(txn, """
+               INSERT INTO notice_batch_members(memberId,batchId,sourceWakeId,policyRef,
+                 recipientAddress,visibilityScope,publicationSeq,policyRevision,senderPrincipal,
+                 cause,class,payload,renderedBytes,state,addedAt)
+               VALUES ('active-member','open','active-source','test','historical','scope',1,
+                 'test','process:test','wake','fyi','notice',6,'active',1)
+               """)
+
+               assert 0 == changes(txn, :cancel_empty_batch, ["open"])
+
+               assert [["open", nil]] =
+                        Txn.q(
+                          txn,
+                          "SELECT state,terminalCause FROM notice_batches WHERE batchId='open'"
+                        )
+
+               assert [["active", nil]] =
+                        Txn.q(
+                          txn,
+                          "SELECT state,canceledAt FROM notice_batch_members WHERE memberId='active-member'"
+                        )
+
+               assert 1 ==
+                        changes(txn, :cancel_active_member, ["active-member", 30, "withdrawal"])
 
                assert 1 == changes(txn, :cancel_empty_batch, ["open"])
                assert 0 == changes(txn, :cancel_empty_batch, ["open"])

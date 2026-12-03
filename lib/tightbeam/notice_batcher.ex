@@ -1718,17 +1718,7 @@ defmodule Tightbeam.NoticeBatcher do
 
         lifecycle(txn, "member_canceled", batch_id, member_id, source_wake_id, cancellation_ref)
 
-        case Txn.q(
-               txn,
-               "SELECT COUNT(*) FROM notice_batch_members WHERE batchId=?1 AND state='active'",
-               [batch_id]
-             ) do
-          [[0]] ->
-            NoticeTransition.apply_in_txn(txn, :cancel_empty_batch, [batch_id])
-
-          _ ->
-            :ok
-        end
+        NoticeTransition.apply_in_txn(txn, :cancel_empty_batch, [batch_id])
 
         :ok
 
