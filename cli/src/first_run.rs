@@ -119,9 +119,9 @@ pub(crate) fn run() -> Result<(), String> {
     let session = session.as_str();
     let endpoint = dispatch::discover_from(&base)?;
     let chat = origin(
-        &std::env::var("TIGHTBEAM_CHAT_URL")
-            .or_else(|_| std::env::var("CHAT_PUBLIC_ORIGIN"))
-            .map_err(|_| "setup must supply the configured Chat public origin")?,
+        &configured_origin("TIGHTBEAM_CHAT_URL")
+            .or_else(|| configured_origin("CHAT_PUBLIC_ORIGIN"))
+            .ok_or("setup must supply the configured Chat public origin")?,
     )?;
     let config_url = chat
         .join("chat-config.json")
@@ -132,11 +132,22 @@ pub(crate) fn run() -> Result<(), String> {
         .build()
         .get(config_url.as_str())
         .call()
-        .map_err(|_| {
+        .map_err(|cause| {
+            match cause {
+                ureq::Error::Status(status, _) => {
+                    onboarding_diagnostic(format_args!("Chat configuration HTTP status {status}"));
+                }
+                ureq::Error::Transport(transport) => onboarding_diagnostic(format_args!(
+                    "Chat configuration transport failed ({:?})",
+                    transport.kind()
+                )),
+            }
             "could not read Chat's configuration. Start Chat and rerun setup.".to_owned()
         })?;
-    let config: Value = serde_json::from_reader(response.into_reader())
-        .map_err(|_| "Chat returned invalid configuration".to_owned())?;
+    let config: Value = serde_json::from_reader(response.into_reader()).map_err(|cause| {
+        report_json_failure("Chat configuration", &cause);
+        "Chat returned invalid configuration".to_owned()
+    })?;
     let get = |key| {
         config
             .get(key)
@@ -150,8 +161,10 @@ pub(crate) fn run() -> Result<(), String> {
         Some(path) => {
             let file = File::open(path)
                 .map_err(|error| format!("could not open Chat Gateway map: {error}"))?;
-            let map = serde_json::from_reader(file)
-                .map_err(|_| "Chat Gateway map contains invalid JSON")?;
+            let map = serde_json::from_reader(file).map_err(|cause| {
+                report_json_failure("Chat Gateway map", &cause);
+                "Chat Gateway map contains invalid JSON"
+            })?;
             gateway_maps_to_installation(&map, &gateway, &provisioned, &base)
         }
         None => gateway == provisioned,
@@ -226,6 +239,32 @@ pub(crate) fn run() -> Result<(), String> {
     Ok(())
 }
 
+fn configured_origin(name: &str) -> Option<String> {
+    match std::env::var(name) {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            onboarding_diagnostic(format_args!(
+                "could not read {name} (NotUnicode): value is not valid Unicode"
+            ));
+            None
+        }
+    }
+}
+
+fn report_json_failure(source: &str, cause: &serde_json::Error) {
+    onboarding_diagnostic(format_args!(
+        "could not decode {source} ({:?}) at line {}, column {}",
+        cause.classify(),
+        cause.line(),
+        cause.column()
+    ));
+}
+
+fn onboarding_diagnostic(message: std::fmt::Arguments<'_>) {
+    let _ = writeln!(io::stderr().lock(), "first-run onboarding: {message}");
+}
+
 fn welcome_prompt(chat: &Url, gateway: &Url, fact_kind: &str) -> String {
     PROMPT
         .trim_end()
@@ -261,10 +300,7 @@ fn gateway_maps_to_installation(
         else {
             continue;
         };
-        let Some(primary) = entry["origin"]
-            .as_str()
-            .and_then(|value| origin(value).ok())
-        else {
+        let Some(primary) = gateway_map_origin(&entry["origin"], "origin") else {
             continue;
         };
         let mut keys = HashSet::from([primary]);
@@ -273,10 +309,7 @@ fn gateway_maps_to_installation(
                 continue;
             };
             if !aliases.iter().all(|alias| {
-                alias
-                    .as_str()
-                    .and_then(|value| origin(value).ok())
-                    .is_some_and(|alias| keys.insert(alias))
+                gateway_map_origin(alias, "alias").is_some_and(|alias| keys.insert(alias))
             }) {
                 continue;
             }
@@ -293,6 +326,16 @@ fn gateway_maps_to_installation(
         mapped.extend(keys);
     }
     false
+}
+
+fn gateway_map_origin(entry: &Value, field: &str) -> Option<Url> {
+    match origin(entry.as_str()?) {
+        Ok(url) => Some(url),
+        Err(cause) => {
+            onboarding_diagnostic(format_args!("invalid Chat Gateway map {field}: {cause}"));
+            None
+        }
+    }
 }
 
 fn wait_for_project(

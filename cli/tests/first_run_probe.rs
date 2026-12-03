@@ -109,3 +109,128 @@ fn probe_reports_malformed_base_dir_and_uses_the_same_fallback() {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(output.stdout.is_empty() && output.stderr.is_empty());
 }
+
+#[cfg(unix)]
+#[test]
+fn onboarding_logs_safe_config_causes_and_keeps_the_existing_guidance() {
+    use std::ffi::OsString;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::os::unix::ffi::OsStringExt;
+    use std::time::Duration;
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!(
+        "tightbeam-onboarding-config-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir(&base).unwrap();
+    {
+        let db = rusqlite::Connection::open(base.join("state.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE org_settings (key TEXT, value TEXT);
+             CREATE TABLE sessions (sessionKey TEXT, ownerUserId TEXT, state TEXT);
+             INSERT INTO org_settings VALUES ('first-run-tour', 'fixture-tour');
+             INSERT INTO sessions VALUES ('fixture-tour', 'fixture-owner', 'active');",
+        )
+        .unwrap();
+    }
+    fs::write(base.join("gateway.json"), r#"{"port":19214}"#).unwrap();
+
+    let valid_chat = r#"{"gateway":"http://127.0.0.1:19214","principalKey":"fixture-owner"}"#;
+    let malformed_origins = serde_json::json!({"version": 1, "gateways": [
+        {"origin": "https://private-origin@invalid.example", "baseDir": &base},
+        {"origin": "http://127.0.0.1:19214", "baseDir": &base, "aliases": ["https://private-alias@invalid.example"]}
+    ]}).to_string();
+    let cases = [
+        (
+            "503 Unavailable",
+            "private-config-payload",
+            None,
+            vec!["Chat configuration HTTP status 503"],
+            "could not read Chat's configuration. Start Chat and rerun setup.",
+        ),
+        (
+            "200 OK",
+            "!private-config-payload",
+            None,
+            vec!["could not decode Chat configuration (Syntax)"],
+            "Chat returned invalid configuration",
+        ),
+        (
+            "200 OK",
+            valid_chat,
+            Some("!private-map-payload"),
+            vec!["could not decode Chat Gateway map (Syntax)"],
+            "Chat Gateway map contains invalid JSON",
+        ),
+        (
+            "200 OK",
+            valid_chat,
+            Some(malformed_origins.as_str()),
+            vec![
+                "invalid Chat Gateway map origin",
+                "invalid Chat Gateway map alias",
+            ],
+            "Chat's configured Gateway does not map to this installation",
+        ),
+    ];
+
+    for (status, body, map, diagnostics, refusal) in cases {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let chat = format!("http://{}", listener.local_addr().unwrap());
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            for line in BufReader::new(&stream).lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tightbeam"));
+        command
+            .args(["onboard", "--first-run"])
+            .env("TIGHTBEAM_BASE_DIR", &base)
+            .env(
+                "TIGHTBEAM_CHAT_URL",
+                OsString::from_vec(b"private-url-\xff".to_vec()),
+            )
+            .env("CHAT_PUBLIC_ORIGIN", &chat)
+            .env_remove("CHAT_GATEWAY_MAP_FILE");
+        if let Some(map) = map {
+            let path = base.join("chat-map.json");
+            fs::write(&path, map).unwrap();
+            command.env("CHAT_GATEWAY_MAP_FILE", path);
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("could not read TIGHTBEAM_CHAT_URL (NotUnicode)"));
+        for diagnostic in diagnostics {
+            assert!(stderr.contains(diagnostic), "{stderr}");
+        }
+        assert_eq!(
+            stderr.lines().last().unwrap(),
+            format!("First-run onboarding: {refusal}")
+        );
+        assert!(!stderr.contains("private-"), "{stderr}");
+        assert!(!stderr.contains(&chat), "{stderr}");
+        server.join().unwrap();
+    }
+
+    assert!(!base.join("first-run-onboarding.opened").exists());
+    fs::remove_dir_all(base).unwrap();
+}
