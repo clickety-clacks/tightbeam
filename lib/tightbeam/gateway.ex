@@ -2669,6 +2669,9 @@ defmodule Tightbeam.Gateway do
       {:ok, delivery} ->
         complete_delivery(db, delivery)
 
+      {:error, %{retryable: true} = error} ->
+        raise error
+
       {:error, %{message: message}} when is_binary(message) ->
         if String.contains?(message, "UNIQUE"),
           do: :duplicate,

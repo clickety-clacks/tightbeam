@@ -147,7 +147,11 @@ defmodule Tightbeam.Wire.RequestObservation do
   defp timeout(_), do: nil
 
   defp overloaded?(%Plug.Conn.WrapperError{reason: reason}), do: overloaded?(reason)
-  defp overloaded?(error), do: DB.overload_error?(error)
+
+  defp overloaded?(error) do
+    DB.overload_error?(error) or
+      (DB.transient_error?(error) and not RequestContext.db_effect_possible?())
+  end
 
   # The database owner refused a call this request needed. Nothing is wrong with
   # the request: say so, instead of letting the refusal surface as a bare 500.

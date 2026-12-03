@@ -138,6 +138,7 @@ defmodule Tightbeam.DBObservation do
     try do
       request = build_request.(envelope)
       {reply, timing} = send_request(server, request, envelope, budget)
+      note_effect(request, reply, envelope)
 
       with event_id when is_integer(event_id) <- Map.get(timing, :dispatch_audited),
            true <- reply == :ok or match?({:ok, _}, reply) do
@@ -157,6 +158,7 @@ defmodule Tightbeam.DBObservation do
     catch
       :exit, {:timeout, _call} ->
         elapsed = elapsed(started)
+        if envelope.effect_kind != "read", do: RequestContext.db_effect_possible()
 
         emit(envelope, %{
           event: "db_call_abandoned",
@@ -185,6 +187,28 @@ defmodule Tightbeam.DBObservation do
             effect_state: if(envelope.effect_kind == "read", do: "none", else: "unknown")
         end
     end
+  end
+
+  # A later rejected transaction cannot make an earlier commit retry-safe.
+  # Treat unknown query shapes conservatively; this changes only eligibility
+  # for the new retry response, never which SQL the database accepts.
+  defp note_effect(request, reply, envelope) do
+    read? =
+      case request do
+        {:db_call, _, {:query, sql, _}} -> String.match?(sql, ~r/\A\s*SELECT\b/i)
+        _ -> envelope.effect_kind == "read"
+      end
+
+    refused? =
+      case reply do
+        {:error, error} ->
+          Tightbeam.DB.overload_error?(error) or Tightbeam.DB.transient_error?(error)
+
+        _ ->
+          false
+      end
+
+    if not read? and not refused?, do: RequestContext.db_effect_possible()
   end
 
   defp send_request(server, {:db_call, envelope, {:query, sql, params}} = request, _, budget) do
@@ -509,10 +533,10 @@ defmodule Tightbeam.DBObservation do
   defp result_class(_, _, _), do: nil
 
   defp same_observed_error?(left, right) when is_map(left) and is_map(right) do
-    # The DB owner adds this safe caller diagnostic after the original exception
-    # has been observed. Ignore only that additive field when recovering the
-    # already-recorded result class; every original exception field still matches.
-    Map.delete(left, :diagnostic) == Map.delete(right, :diagnostic)
+    # The owner adds diagnostics and a confirmed-rollback marker after the
+    # original exception was observed. Ignore those additive fields when
+    # recovering the already-recorded result class.
+    Map.drop(left, [:diagnostic, :retryable]) == Map.drop(right, [:diagnostic, :retryable])
   end
 
   defp same_observed_error?(left, right), do: left == right
