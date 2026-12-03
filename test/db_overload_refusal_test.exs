@@ -86,7 +86,7 @@ defmodule Tightbeam.DBOverloadRefusalTest do
         ] do
       test "is refused retryably when its handler meets the overload as #{label}", %{db: db} do
         shape = unquote(shape)
-        call = %{verb: "wake", origin: "user:flynn", session_key: "s1", params: %{}}
+        call = %{verb: "wake", origin: "user:carla", session_key: "s1", params: %{}}
 
         handler = fn _call ->
           overload!(db)
@@ -124,7 +124,7 @@ defmodule Tightbeam.DBOverloadRefusalTest do
     end
 
     test "still reports an unrelated handler crash as a server error", %{db: db} do
-      call = %{verb: "wake", origin: "user:flynn", session_key: "s1", params: %{}}
+      call = %{verb: "wake", origin: "user:carla", session_key: "s1", params: %{}}
 
       capture_log(fn ->
         assert {:error, %{code: "server_error"}} =

@@ -453,8 +453,8 @@ defmodule Tightbeam.Credentials do
     do: GenServer.call(server, {:finish_native_claude_onboard, config, lease_id}, :infinity)
 
   @doc false
-  def begin_account_onboard(provider, account, server),
-    do: GenServer.call(server, {:begin_account_onboard, provider, account}, :infinity)
+  def begin_account_onboard(provider, account, server, mode \\ :staged_file),
+    do: GenServer.call(server, {:begin_account_onboard, provider, account, mode}, :infinity)
 
   @doc false
   def account_onboarding_stage(provider, account_id, lease_id, server),

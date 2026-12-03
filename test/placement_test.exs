@@ -382,12 +382,12 @@ defmodule Tightbeam.PlacementTest do
     db: db
   } do
     register_hosts(db, %{
-      "eurisko" => %{ssh: "eurisko", base_dir: "/srv/tightbeam", cli_bin: nil}
+      "worker1" => %{ssh: "worker1", base_dir: "/srv/tightbeam", cli_bin: nil}
     })
 
     session = %{
       session_key: "remote-session",
-      host: "eurisko",
+      host: "worker1",
       harness: "claude",
       cli_token: "secret"
     }
@@ -395,7 +395,7 @@ defmodule Tightbeam.PlacementTest do
     remote_workdir = Placement.workdir_path(%{base_dir: base_dir, db: db}, session)
     assert String.starts_with?(remote_workdir, "/srv/tightbeam/work/")
 
-    :ok = DB.execute(db, "DELETE FROM hosts WHERE name='eurisko'")
+    :ok = DB.execute(db, "DELETE FROM hosts WHERE name='worker1'")
 
     {error, stacktrace} =
       try do
@@ -406,10 +406,10 @@ defmodule Tightbeam.PlacementTest do
       end
 
     assert error.code == "unknown_host"
-    assert error.host == "eurisko"
+    assert error.host == "worker1"
     assert error.harness == "claude"
-    assert error.message =~ "host eurisko is not configured for claude"
-    assert error.message =~ "tightbeam assimilate <ssh-dest> --name eurisko"
+    assert error.message =~ "host worker1 is not configured for claude"
+    assert error.message =~ "tightbeam assimilate <ssh-dest> --name worker1"
     assert {Placement, :workdir_path, 2, _location} = Enum.at(stacktrace, 1)
     refute File.exists?(Path.join(base_dir, "work"))
   end
@@ -419,17 +419,17 @@ defmodule Tightbeam.PlacementTest do
     db: db
   } do
     register_hosts(db, %{
-      "eurisko" => %{ssh: "eurisko", base_dir: "/srv/tightbeam", cli_bin: nil}
+      "worker1" => %{ssh: "worker1", base_dir: "/srv/tightbeam", cli_bin: nil}
     })
 
     session = %{
       session_key: "remote-holder",
-      host: "eurisko",
+      host: "worker1",
       harness: "codex",
       cli_token: "secret"
     }
 
-    :ok = DB.execute(db, "DELETE FROM hosts WHERE name='eurisko'")
+    :ok = DB.execute(db, "DELETE FROM hosts WHERE name='worker1'")
 
     {error, stacktrace} =
       try do
@@ -440,10 +440,10 @@ defmodule Tightbeam.PlacementTest do
       end
 
     assert error.code == "unknown_host"
-    assert error.host == "eurisko"
+    assert error.host == "worker1"
     assert error.harness == "codex"
-    assert error.message =~ "host eurisko is not configured for codex"
-    assert error.message =~ "tightbeam assimilate <ssh-dest> --name eurisko"
+    assert error.message =~ "host worker1 is not configured for codex"
+    assert error.message =~ "tightbeam assimilate <ssh-dest> --name worker1"
     assert {Placement, :holder_workdir, 2, _location} = Enum.at(stacktrace, 1)
     refute File.exists?(Path.join(base_dir, "work"))
   end
@@ -574,14 +574,14 @@ defmodule Tightbeam.PlacementTest do
   } do
     session = %{
       session_key: "vanished-materialization",
-      host: "eurisko",
+      host: "worker1",
       harness: "codex",
       cli_token: "secret"
     }
 
     expected =
-      "host eurisko is not configured for codex; run tightbeam assimilate <ssh-dest> " <>
-        "--name eurisko"
+      "host worker1 is not configured for codex; run tightbeam assimilate <ssh-dest> " <>
+        "--name worker1"
 
     error =
       assert_raise Placement.Refusal, fn ->
@@ -764,7 +764,7 @@ defmodule Tightbeam.PlacementTest do
              Placement.provision_endpoint(
                base_dir,
                Placement.local_host_name(),
-               %{ssh: "clu@#{Placement.local_host_name()}", base_dir: "/remote/tb"},
+               %{ssh: "dev@#{Placement.local_host_name()}", base_dir: "/remote/tb"},
                sh: fn command -> flunk("unexpected command: #{inspect(command)}") end
              )
 
@@ -778,21 +778,21 @@ defmodule Tightbeam.PlacementTest do
              Placement.provision_endpoint(
                base_dir,
                "worker",
-               %{ssh: "clu@worker", base_dir: "~/.tightbeam"},
+               %{ssh: "dev@worker", base_dir: "~/.tightbeam"},
                sh: sh
              )
 
     assert_receive {:sh, mkdir}
-    assert mkdir == ["ssh"] ++ ssh_opts() ++ ["clu@worker", "mkdir", "-p", "~/.tightbeam"]
+    assert mkdir == ["ssh"] ++ ssh_opts() ++ ["dev@worker", "mkdir", "-p", "~/.tightbeam"]
     assert_receive {:sh, rsync}
-    assert List.last(rsync) == "clu@worker:~/.tightbeam/"
+    assert List.last(rsync) == "dev@worker:~/.tightbeam/"
     refute File.exists?(Path.join([base_dir, "staging", "gateway-files", "worker"]))
 
     assert_raise RuntimeError, ~r/command failed/, fn ->
       Placement.provision_endpoint(
         base_dir,
         "worker",
-        %{ssh: "clu@worker", base_dir: "/remote/tb"},
+        %{ssh: "dev@worker", base_dir: "/remote/tb"},
         sh: fn _ -> {"", 255} end
       )
     end
@@ -1585,11 +1585,11 @@ defmodule Tightbeam.PlacementTest do
     end
 
     Org.create(db, %{
-      session_key: Org.personal_session_key("flynn"),
+      session_key: Org.personal_session_key("carla"),
       display_name: "Main",
       kind: "main",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "operator-host",
       harness: "codex",

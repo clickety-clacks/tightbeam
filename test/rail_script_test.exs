@@ -97,8 +97,8 @@ defmodule Tightbeam.RailScriptTest do
       Org.create(db, %{
         session_key: "rail-holder",
         display_name: "Rail holder",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "claude",
@@ -313,7 +313,7 @@ defmodule Tightbeam.RailScriptTest do
       call()
       |> Map.put(
         :principal,
-        {:remedy, %{statute: "completion-needs-review", action: "assign", owner: "flynn"}}
+        {:remedy, %{statute: "completion-needs-review", action: "assign", owner: "carla"}}
       )
 
     assert {:ok, "pass", "returned"} =
@@ -612,8 +612,8 @@ defmodule Tightbeam.RailScriptTest do
       Org.create(ctx.db, %{
         session_key: "remote-rail-holder",
         display_name: "Remote rail holder",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "remote-testhost",
         harness: "claude",
@@ -792,8 +792,8 @@ defmodule Tightbeam.RailScriptTest do
              Escalation.rule(
                ctx.db,
                %{
-                 origin: "user:flynn",
-                 principal: {:user, "flynn"},
+                 origin: "user:carla",
+                 principal: {:user, "carla"},
                  params: %{request_id: id, decision: "allow"}
                },
                authorized: true
@@ -863,8 +863,8 @@ defmodule Tightbeam.RailScriptTest do
     assert denial.reason == "rule_denied"
     assert denial.script_exit_class == "returned"
     assert denial.ref == "w1"
-    assert denial.origin == "user:flynn"
-    assert denial.principal == "user:flynn"
+    assert denial.origin == "user:carla"
+    assert denial.principal == "user:carla"
   end
 
   test "every non-pass exit class denies dispatch with the named legibility payload", ctx do
@@ -901,7 +901,7 @@ defmodule Tightbeam.RailScriptTest do
     assert Enum.count(events, &(&1.kind == "decision_request_opened")) == 4
   end
 
-  # Flynn's ruling (§A3, 2026-07-29): "no sensor malfunction silently decides against
+  # the operator's ruling (§A3, 2026-07-29): "no sensor malfunction silently decides against
   # work." The two halves pull in opposite directions, so both are asserted: the denial
   # the caller receives is the one it received before the ruling, AND a decision request
   # now names the statute behind it.
@@ -1371,8 +1371,8 @@ defmodule Tightbeam.RailScriptTest do
              Escalation.rule(
                ctx.db,
                %{
-                 origin: "user:flynn",
-                 principal: {:user, "flynn"},
+                 origin: "user:carla",
+                 principal: {:user, "carla"},
                  params: %{request_id: id, decision: "allow"}
                },
                authorized: true
@@ -1558,8 +1558,8 @@ defmodule Tightbeam.RailScriptTest do
              Escalation.rule(
                ctx.db,
                %{
-                 origin: "user:flynn",
-                 principal: {:user, "flynn"},
+                 origin: "user:carla",
+                 principal: {:user, "carla"},
                  params: %{request_id: id, decision: "allow"}
                },
                authorized: true
@@ -1639,8 +1639,8 @@ defmodule Tightbeam.RailScriptTest do
       Escalation.rule(
         ctx.db,
         %{
-          origin: "user:flynn",
-          principal: {:user, "flynn"},
+          origin: "user:carla",
+          principal: {:user, "carla"},
           params: %{request_id: id, decision: "allow"}
         },
         authorized: true
@@ -1755,8 +1755,8 @@ defmodule Tightbeam.RailScriptTest do
              Escalation.rule(
                ctx.db,
                %{
-                 origin: "user:flynn",
-                 principal: {:user, "flynn"},
+                 origin: "user:carla",
+                 principal: {:user, "carla"},
                  params: %{request_id: id, decision: "allow"}
                },
                authorized: true
@@ -1929,8 +1929,8 @@ defmodule Tightbeam.RailScriptTest do
   defp call(params \\ %{}) do
     %{
       verb: "post",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: nil,
       params: params
     }

@@ -9,7 +9,8 @@ defmodule Tightbeam.HarklightGatewayFeedRecoveryTest do
         "neither-store",
         "clean",
         "drain-pause",
-        "drain-ambiguous"
+        "drain-ambiguous",
+        "crash-limit-partial-catch-up"
       ] do
     @scenario scenario
     @tag timeout: 120_000

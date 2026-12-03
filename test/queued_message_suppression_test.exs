@@ -32,7 +32,7 @@ defmodule Tightbeam.QueuedMessageSuppressionTest do
         (sessionKey, displayName, ownerUserId, origin, archetype, identityName,
          harness, provider, model, thinkingLevel, modelContext, createdAt, updatedAt)
       VALUES
-        ('k1', 'K1', 'flynn', 'user:flynn', 'default', 'default',
+        ('k1', 'K1', 'carla', 'user:carla', 'default', 'default',
          'claude', 'anthropic', 'claude-sonnet-5', 'medium', NULL, 1, 1)
       """)
 
@@ -164,7 +164,7 @@ defmodule Tightbeam.QueuedMessageSuppressionTest do
 
   @tag prod_id_replacement: true
   test "a prod replaces its predecessor after linked work closes", %{db: db} do
-    :ok = DB.execute(db, "INSERT INTO users (userId,createdAt) VALUES ('flynn',1)")
+    :ok = DB.execute(db, "INSERT INTO users (userId,createdAt) VALUES ('carla',1)")
     work_item!(db, "wi_prod_closed")
 
     for {assignment_id, work_item_id, prod_id} <- [
@@ -303,7 +303,7 @@ defmodule Tightbeam.QueuedMessageSuppressionTest do
       Ledger.enqueue(db, %{
         session_key: "k1",
         message_id: "replace-human",
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "human request",
         assignment_id: "asg_replace"
       })
@@ -709,7 +709,7 @@ defmodule Tightbeam.QueuedMessageSuppressionTest do
   test "later same-sender wake replaces a dispatch prompt without changing dispatch replay",
        %{db: db} do
     session!(db, "sender")
-    assert %{name: "sender"} = Roles.create!(db, "sender", "flynn", "sender")
+    assert %{name: "sender"} = Roles.create!(db, "sender", "carla", "sender")
 
     dispatch = %{
       verb: "dispatch",
@@ -893,13 +893,13 @@ defmodule Tightbeam.QueuedMessageSuppressionTest do
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
     session!(db, "sender")
     session!(db, "other")
-    assert %{name: "sender"} = Roles.create!(db, "sender", "flynn", "sender")
+    assert %{name: "sender"} = Roles.create!(db, "sender", "carla", "sender")
 
     {:appended, message} =
       Projection.append(db, %{
         session_key: "k1",
         role: "user",
-        sender: "user:flynn",
+        sender: "user:carla",
         content: "running bounded task"
       })
 
@@ -907,7 +907,7 @@ defmodule Tightbeam.QueuedMessageSuppressionTest do
       Ledger.enqueue(db, %{
         session_key: "k1",
         message_id: message.id,
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "running bounded task"
       })
 
@@ -1046,7 +1046,7 @@ defmodule Tightbeam.QueuedMessageSuppressionTest do
   end
 
   test "assignment disposition does not retract a queued notice", %{db: db} do
-    :ok = DB.execute(db, "INSERT INTO users (userId,createdAt) VALUES ('flynn',1)")
+    :ok = DB.execute(db, "INSERT INTO users (userId,createdAt) VALUES ('carla',1)")
     assignment!(db, "asg_closed")
     wake = liveness_wake!(db, "asg_closed", "old effort check")
     seq = deliver_wake!(db, wake)
@@ -1095,7 +1095,7 @@ defmodule Tightbeam.QueuedMessageSuppressionTest do
                  after_turn: true,
                  wait_reason: "Waiting on the fixture resolver",
                  registrant_session_key: "k1",
-                 owner_user_id: "flynn"
+                 owner_user_id: "carla"
                })
              end)
 
@@ -1107,7 +1107,7 @@ defmodule Tightbeam.QueuedMessageSuppressionTest do
     ordinary_wake =
       Wakes.schedule(db, %{
         session_key: "k1",
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "an ordinary notice beside the continuation",
         due_at: System.system_time(:millisecond)
       })
@@ -1179,7 +1179,7 @@ defmodule Tightbeam.QueuedMessageSuppressionTest do
         session_key: "k1",
         message_id: "human-request",
         wake_id: human_wake.wake_id,
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "keep this request",
         assignment_id: "asg_preserve"
       })
@@ -1234,7 +1234,7 @@ defmodule Tightbeam.QueuedMessageSuppressionTest do
       DB.execute(db, """
       INSERT INTO work_items
         (id,title,ownerUserId,state,createdByUser,createdAt)
-      VALUES ('#{id}','#{id}','flynn','open','flynn',1)
+      VALUES ('#{id}','#{id}','carla','open','carla',1)
       """)
   end
 
@@ -1243,7 +1243,7 @@ defmodule Tightbeam.QueuedMessageSuppressionTest do
       DB.execute(db, """
       INSERT INTO assignments
         (id,subject,holderKey,openedByUser,openedAt,state)
-      VALUES ('#{id}','#{id}','k1','flynn',1,'open')
+      VALUES ('#{id}','#{id}','k1','carla',1,'open')
       """)
 
     :ok =
@@ -1259,7 +1259,7 @@ defmodule Tightbeam.QueuedMessageSuppressionTest do
       INSERT INTO sessions
         (sessionKey,displayName,ownerUserId,origin,archetype,identityName,
          harness,provider,model,thinkingLevel,modelContext,createdAt,updatedAt)
-      VALUES ('#{id}','#{id}','flynn','user:flynn','default','default',
+      VALUES ('#{id}','#{id}','carla','user:carla','default','default',
               'claude','anthropic','claude-sonnet-5','medium',NULL,1,1)
       """)
   end

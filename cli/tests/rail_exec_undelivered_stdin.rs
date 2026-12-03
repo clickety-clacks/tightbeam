@@ -151,6 +151,23 @@ fn a_wrapper_timeout_writes_its_own_diagnostic() {
 }
 
 #[test]
+fn a_diagnostic_create_failure_preserves_the_wrapper_timeout() {
+    let (dir, path) = script("private-wrapper-path", "exec /bin/sleep 30");
+    let diagnostic = path.with_extension("diagnostic");
+    fs::write(&diagnostic, b"private-wrapper-record").unwrap();
+
+    let (code, stderr) = rail_exec(&path, b"{}\n".to_vec(), "500", Stdio::piped());
+
+    assert_eq!(code, 20);
+    assert!(stderr.contains("rail-exec: create wrapper diagnostic failed (AlreadyExists)"));
+    assert!(!stderr.contains("private-wrapper-path"));
+    assert!(!stderr.contains("private-wrapper-record"));
+    assert_eq!(fs::read(diagnostic).unwrap(), b"private-wrapper-record");
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn an_unreadable_wrapper_stdin_records_both_diagnostics() {
     let (dir, path) = script("unreadable-stdin", "exit 7");
     let stdin = fs::File::open(&dir).unwrap();

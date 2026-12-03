@@ -257,11 +257,13 @@ defmodule Tightbeam.RateLimitReset do
   end
 
   def claim_account_trial_in_txn(txn, account_id, turn_seq) do
-    Txn.q(
-      txn,
-      "UPDATE account_reset_trials SET firstTurnSeq=?2 WHERE accountId=?1 AND firstTurnSeq IS NULL",
-      [account_id, turn_seq]
-    )
+    if account_trials_available?(txn) do
+      Txn.q(
+        txn,
+        "UPDATE account_reset_trials SET firstTurnSeq=?2 WHERE accountId=?1 AND firstTurnSeq IS NULL",
+        [account_id, turn_seq]
+      )
+    end
 
     :ok
   end
@@ -272,7 +274,7 @@ defmodule Tightbeam.RateLimitReset do
   end
 
   def finish_ledger_account_trial_in_txn(txn, turn_seq, terminal, enabled?, at) do
-    if enabled? or (terminal == "failed_unknown" and account_trials_available?(txn)) do
+    if (enabled? or terminal == "failed_unknown") and account_trials_available?(txn) do
       finish_account_trial_in_txn(txn, turn_seq, terminal == "delivered", at)
     end
 

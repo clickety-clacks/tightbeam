@@ -66,6 +66,7 @@ defmodule Tightbeam.RailWrapperDiagnosticTest do
       end)
 
     refute log =~ "rail-exec wrapper diagnostic"
+    refute log =~ "Rail wrapper diagnostic"
     assert_failure_event(ctx, "script_timeout", "timeout")
   end
 
@@ -82,8 +83,28 @@ defmodule Tightbeam.RailWrapperDiagnosticTest do
       end)
 
     refute log =~ "rail-exec wrapper diagnostic"
+    refute log =~ "Rail wrapper diagnostic"
     refute log =~ "private-wrapper-fixture"
     assert_failure_event(ctx, "script_error", "unreported")
+  end
+
+  test "a diagnostic open failure logs only the I/O class and preserves the timeout", ctx do
+    install_wrapper(ctx, """
+    IFS= read -r _input
+    ln -s "$TIGHTBEAM_RAIL_EXEC_DIAGNOSTIC" "$TIGHTBEAM_RAIL_EXEC_DIAGNOSTIC"
+    printf '%s\n' 'private-wrapper-stderr' >&2
+    exit 20
+    """)
+
+    log =
+      capture_log(fn ->
+        assert {:error, "script_timeout", "timeout"} = run(ctx, "exit 0", 500)
+      end)
+
+    assert log =~ "Rail wrapper diagnostic open failed (eloop)"
+    refute log =~ ctx.base
+    refute log =~ "private-wrapper-stderr"
+    assert_failure_event(ctx, "script_timeout", "timeout")
   end
 
   @tag skip: @real_wrapper_missing

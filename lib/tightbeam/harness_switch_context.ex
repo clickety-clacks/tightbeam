@@ -23,6 +23,7 @@ defmodule Tightbeam.HarnessSwitchContext do
   }
 
   alias Tightbeam.DB.Txn
+  alias Tightbeam.KnownModels.Lookup
 
   @table "harness_switch_contexts"
   @candidate_message_limit 256
@@ -1422,9 +1423,11 @@ defmodule Tightbeam.HarnessSwitchContext do
             "#{@handoff_reserve_tokens} shared output/protocol reserve",
         component_sources: %{
           catalog_input_limit_tokens:
-            "#{session.host}/#{session.harness}/#{model.family} default-context catalog entry",
+            capacity.default_source ||
+              "#{session.host}/#{session.harness}/#{model.family} default-context catalog entry",
           selected_context_limit_tokens:
-            "#{session.host}/#{session.harness}/#{Model.to_ref(model)} catalog entry",
+            capacity.selected_source ||
+              "#{session.host}/#{session.harness}/#{Model.to_ref(model)} catalog entry",
           identity_tokens_upper: get(component_sources, :identity_tokens_upper),
           tool_definition_tokens_upper: get(component_sources, :tool_definition_tokens_upper),
           pending_input_tokens_upper:
@@ -1468,6 +1471,13 @@ defmodule Tightbeam.HarnessSwitchContext do
           {entry, _health} when is_map(entry) -> entry
           _ -> nil
         end
+    end || known_capacity_entry(harness, model)
+  end
+
+  defp known_capacity_entry(harness, model) do
+    case Lookup.lookup(harness, model) do
+      nil -> nil
+      metadata -> Map.put(metadata, :catalog_source, "known-models v1 #{harness}/#{Model.to_ref(model)}")
     end
   end
 
@@ -1482,7 +1492,9 @@ defmodule Tightbeam.HarnessSwitchContext do
            %{
              catalog_input_limit_tokens: limit,
              selected_context_limit_tokens: limit,
-             context_tokens: limit
+             context_tokens: limit,
+             default_source: get(selected_entry, :catalog_source),
+             selected_source: get(selected_entry, :catalog_source)
            }}
 
         _ ->
@@ -1499,7 +1511,9 @@ defmodule Tightbeam.HarnessSwitchContext do
            %{
              catalog_input_limit_tokens: limit,
              selected_context_limit_tokens: selected,
-             context_tokens: min(limit, selected)
+             context_tokens: min(limit, selected),
+             default_source: get(default_entry, :catalog_source),
+             selected_source: get(selected_entry, :catalog_source)
            }}
 
         {nil, _} ->
@@ -1568,7 +1582,7 @@ defmodule Tightbeam.HarnessSwitchContext do
     with :ok <- compactor_placement(config, db, host, harness),
          {:ok, account} <- compactor_account(config, db, host, harness),
          :ok <- compactor_model_available(db, host, harness, model, account),
-         {:ok, selection} <- ModelCatalog.route(host, harness.wire_name(), model, catalog),
+         {:ok, selection} <- compactor_selection(host, harness, model, catalog),
          :onboarded <-
            if(match?(%{account_slot: "acct_" <> _}, account),
              do: :onboarded,
@@ -1630,6 +1644,28 @@ defmodule Tightbeam.HarnessSwitchContext do
   end
 
   defp compactor_model_available(_db, _host, _harness, _model, nil), do: :ok
+
+  defp compactor_selection(host, harness, model, catalog) do
+    wire = harness.wire_name()
+
+    case ModelCatalog.route(host, wire, model, catalog) do
+      {:error, %Tightbeam.Unroutable{cause: cause, health: [{^wire, health}]}} = error
+      when cause in [:family_absent, :no_catalog] ->
+        with true <- Harness.compactor_metadata_fallback?(harness),
+             false <- match?({:unavailable, {:terminal_credential_failure, _}}, health),
+             false <- health == {:unavailable, :terminal_credential_persistence_failed},
+             %{"efforts" => efforts} = metadata when is_list(efforts) <-
+               Lookup.lookup(wire, model),
+             true <- ModelCatalog.offers_effort?(%{efforts: efforts}, model.effort) do
+          {:ok, %{entry: Map.put(metadata, :provider, harness.credential_provider())}}
+        else
+          _ -> error
+        end
+
+      result ->
+        result
+    end
+  end
 
   defp compactor_placement(config, db, host, harness) do
     hosts = Placement.hosts(config.base_dir, db)

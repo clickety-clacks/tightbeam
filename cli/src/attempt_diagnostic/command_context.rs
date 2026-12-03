@@ -56,6 +56,7 @@ impl CommandContext {
             }
             | Capacity { .. }
             | SessionConnect { .. }
+            | DecisionWatch { .. }
             | SessionDiagnose { .. } => {
                 return None;
             }
@@ -358,6 +359,7 @@ fn dispatch_effect(command: &Command) -> EffectContract {
         IdentityCurrent
         | GithubAuthCheck { .. }
         | SessionConnect { .. }
+        | DecisionWatch { .. }
         | Capacity { .. }
         | Accounts {
             action: AccountAction::List | AccountAction::Show(_),
@@ -1089,7 +1091,7 @@ mod tests {
                     identity: identity.clone(),
                     event: "sample/demo/ping".into(),
                     key: "PRIVATE_EVENT_KEY".into(),
-                    details: vec!["channel=!a:x".into(), "who=@mike:x".into()],
+                    details: vec!["channel=!a:x".into(), "who=@nora:x".into()],
                 },
                 "cli.sentinel_post",
                 "sentinel-post",

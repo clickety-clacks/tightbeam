@@ -7598,7 +7598,8 @@ defmodule Tightbeam.Wakes do
              fn txn, result ->
                row_commit_in_txn(txn, [])
                result
-             end
+             end,
+             data_kind: "row-commit-effects"
            ) do
         {:ok, {:delivery, delivery}} ->
           Gateway.complete_delivery(db, delivery)
@@ -8112,7 +8113,8 @@ defmodule Tightbeam.Wakes do
         fn txn, result ->
           row_commit_in_txn(txn, [])
           result
-        end
+        end,
+        data_kind: "row-commit-effects"
       )
 
     case result do

@@ -420,6 +420,9 @@ pub enum Command {
         session_key: String,
         display_name: String,
     },
+    DecisionWatch {
+        owner: String,
+    },
     SessionConnect {
         identity: Identity,
         session_key: String,
@@ -1266,6 +1269,8 @@ COMMANDS:
 
   session-rename --session <key> --display-name <label>
       Change a session's display name without changing its stable session key.
+
+  decision-watch --as-user <userId>
 
   capacity [show] [--account <accountId>] [--refresh] [--json]
       Show usage, reset times, reading freshness and subscription status.
@@ -4026,6 +4031,14 @@ fn parse_flags(
                     .ok_or("--display-name is required")?,
             })
         }
+        "decision-watch" => {
+            let usage = "usage: tightbeam decision-watch --as-user <userId>";
+            if parsed.positional.len() != 1 || flags.len() != 1 {
+                return Err(usage.to_owned());
+            }
+            let owner = nonempty(flags, "as-user").ok_or_else(|| usage.to_owned())?;
+            Ok(Command::DecisionWatch { owner })
+        }
         "capacity" => parse_capacity(&parsed),
         "session-connect" => {
             let usage = "usage: tightbeam session-connect --session <sessionKey> [--as-user <userId> | --as-process <name>]";
@@ -6406,13 +6419,13 @@ mod tests {
                 "--reason",
                 "replace the stale turn",
                 "--as-user",
-                "mike",
+                "nora",
             ])),
             Ok(Command::AssignmentStopTurn {
                 identity: Identity::User(user_id),
                 assignment_id,
                 reason,
-            }) if user_id == "mike"
+            }) if user_id == "nora"
                 && assignment_id == "asg_test"
                 && reason == "replace the stale turn"
         ));
@@ -7701,7 +7714,7 @@ mod tests {
                 "--detail",
                 "channel=!a:x",
                 "--detail",
-                "who=@mike:x",
+                "who=@nora:x",
                 "--detail",
                 "text=a=b",
             ])),
@@ -7711,7 +7724,7 @@ mod tests {
                 key: "event-id".to_owned(),
                 details: vec![
                     "channel=!a:x".to_owned(),
-                    "who=@mike:x".to_owned(),
+                    "who=@nora:x".to_owned(),
                     "text=a=b".to_owned(),
                 ],
             })
@@ -7727,7 +7740,7 @@ mod tests {
                 "--where",
                 "channel=!b:x",
                 "--where",
-                "who=@mike:x",
+                "who=@nora:x",
             ])),
             Ok(Command::SentinelSubscribe {
                 mode: "standing".to_owned(),
@@ -7737,7 +7750,7 @@ mod tests {
                 where_values: vec![
                     "channel=!a:x".to_owned(),
                     "channel=!b:x".to_owned(),
-                    "who=@mike:x".to_owned(),
+                    "who=@nora:x".to_owned(),
                 ],
             })
         );
@@ -8115,10 +8128,10 @@ mod tests {
                     "--effort",
                     "high",
                     "--as-user",
-                    "mike",
+                    "nora",
                 ]),
                 serde_json::json!({
-                    "asUser": "mike",
+                    "asUser": "nora",
                     "verb": "tune",
                     "sessionKey": "agent:coder:x s_1",
                     "params": {
@@ -8573,12 +8586,12 @@ mod tests {
             "--key",
             "one",
             "--as-user",
-            "mike",
+            "nora",
         ];
         assert_eq!(
             parse(strings(&argv)),
             Ok(Command::SettleTurn {
-                identity: Identity::User("mike".to_owned()),
+                identity: Identity::User("nora".to_owned()),
                 session_key: "k1".to_owned(),
                 turn_seq: "7".to_owned(),
                 outcome: "cancel".to_owned(),
@@ -8609,7 +8622,7 @@ mod tests {
 
     #[test]
     fn session_connect_accepts_a_quoted_full_session_key_with_the_internal_space() {
-        let session_key = "agent:main:clawline:mike:main s_c55fd592";
+        let session_key = "agent:main:clawline:nora:main s_c55fd592";
 
         assert_eq!(
             parse(strings(&[
@@ -8797,6 +8810,7 @@ mod tests {
                 "config",
                 "decision-request",
                 "decision-requests",
+                "decision-watch",
                 "dispatch",
                 "setup",
                 "doctor",
@@ -10686,10 +10700,10 @@ mod tests {
                 "--rationale",
                 "dependency first",
                 "--as-user",
-                "mike",
+                "nora",
             ])),
             Ok(Command::OperatorRule {
-                identity: Identity::User("mike".to_owned()),
+                identity: Identity::User("nora".to_owned()),
                 request_id: "dr_1".to_owned(),
                 decision: None,
                 response: Some("ship after 013".to_owned()),

@@ -2153,7 +2153,9 @@ defmodule Tightbeam.Assignments do
 
             result
           end,
-          fn txn, _result -> DB.take_row_commits(txn) end
+          fn txn, _result -> DB.take_row_commits(txn) end,
+          # Only the commit's recorded transitions, which the data kind runs.
+          data_kind: "row-commit-effects"
         )
 
       if not Map.has_key?(result, :code) and match?({:ok, _}, from) do
@@ -3385,61 +3387,69 @@ defmodule Tightbeam.Assignments do
     Tightbeam.WorkItems.observe_coverage_in_txn(txn, item_id, source)
   end
 
-  defp close_completed_assignment_in_txn(txn, call, assignment, attest) do
-    reaction_before = Tightbeam.RowReactions.Snapshot.assignment(txn, assignment.id)
+  defp close_assignment_in_txn(txn, assignment_id, work_item_id, close, after_row_close) do
+    reaction_before = Tightbeam.RowReactions.Snapshot.assignment(txn, assignment_id)
+    close = put_in(close.source[:before], reaction_before)
 
-    close_assignment_row_in_txn(txn, assignment.id, assignment.workItemId, %{
+    # Notice admission sees the closed row and coverage, before disposals run.
+    close_assignment_row_in_txn(txn, assignment_id, work_item_id, close)
+    result = after_row_close.(reaction_before)
+    liveness_trigger = disposition_liveness_trigger!(txn, work_item_id)
+
+    if close.blocker_disposition do
+      {actor, kind} = close.blocker_disposition
+
+      settle_cannot_proceed_by_disposition_in_txn(
+        txn,
+        assignment_id,
+        actor,
+        close.at,
+        %{kind: kind, id: close.source.id},
+        liveness_trigger
+      )
+    end
+
+    disposition =
+      assignment_disposition_command(assignment_id, close.requester, liveness_trigger)
+
+    RailRemedy.dispose_assignment_in_txn(txn, assignment_id, disposition)
+    Supervision.assignment_closed_in_txn(txn, assignment_id)
+
+    result
+  end
+
+  defp close_completed_assignment_in_txn(txn, call, assignment, attest) do
+    close = %{
       outcome: "completed",
       at: attest.ts,
       by_session: attest.bySession,
       by_user: attest.byUser,
       closing_attest: attest.id,
-      source: %{
-        kind: "attest",
-        id: attest.id,
-        at: attest.ts,
-        principal: call.principal,
-        before: reaction_before
-      }
-    })
+      requester: "tightbeam:assignments",
+      blocker_disposition: {principal_id(call.principal), "completion_attest"},
+      source: %{kind: "attest", id: attest.id, at: attest.ts, principal: call.principal}
+    }
 
-    closed_assignment = fetch_assignment!(txn, assignment.id)
+    closed_assignment =
+      close_assignment_in_txn(txn, assignment.id, assignment.workItemId, close, fn before ->
+        closed_assignment = fetch_assignment!(txn, assignment.id)
+        admit_completion_notice!(txn, assignment.id, before)
+        closed_assignment
+      end)
 
-    case Wakes.admit_terminal_notification_in_txn(txn, assignment.id, reaction_before) do
+    append_attest_marker(txn, attest)
+    append_assignment_marker(txn, closed_assignment, :closed)
+    %{assignment: closed_assignment, attest: attest}
+  end
+
+  defp admit_completion_notice!(txn, assignment_id, reaction_before) do
+    case Wakes.admit_terminal_notification_in_txn(txn, assignment_id, reaction_before) do
       {:ok, _wake} ->
-        # The elected terminal handoff owns this transition's notification.
-        # Explicit command and intervention output keep their separate paths.
         :ok
 
       {:error, refusal} ->
         raise TerminalNotificationRefused, code: refusal.code, message: refusal.message
     end
-
-    liveness_trigger = disposition_liveness_trigger!(txn, closed_assignment.workItemId)
-
-    settle_cannot_proceed_by_disposition_in_txn(
-      txn,
-      assignment.id,
-      principal_id(call.principal),
-      attest.ts,
-      %{kind: "completion_attest", id: attest.id},
-      liveness_trigger
-    )
-
-    disposition =
-      assignment_disposition_command(
-        assignment.id,
-        "tightbeam:assignments",
-        liveness_trigger
-      )
-
-    RailRemedy.dispose_assignment_in_txn(txn, assignment.id, disposition)
-
-    Supervision.assignment_closed_in_txn(txn, assignment.id)
-
-    append_attest_marker(txn, attest)
-    append_assignment_marker(txn, closed_assignment, :closed)
-    %{assignment: closed_assignment, attest: attest}
   end
 
   defp cannot_proceed_in_txn(txn, call, assignment, attest) do
@@ -4200,7 +4210,6 @@ defmodule Tightbeam.Assignments do
   end
 
   defp revoke_open_assignment_in_txn(txn, assignment_id, work_item_id, options) do
-    reaction_before = Tightbeam.RowReactions.Snapshot.assignment(txn, assignment_id)
     {by_user, by_session, by_process} = options.actor
     closed_at = now()
     revocation_id = id("rev_")
@@ -4226,67 +4235,45 @@ defmodule Tightbeam.Assignments do
       [revocation_id, assignment_id, reopening_id]
     )
 
-    # Notice admission must see the coverage recorded by the close operation.
-    close_assignment_row_in_txn(txn, assignment_id, work_item_id, %{
+    close = %{
       outcome: "revoked",
       at: closed_at,
       by_user: by_user,
       by_session: by_session,
       by_process: by_process,
-      source:
-        Map.merge(options.coverage, %{
-          kind: "revocation",
-          id: revocation_id,
-          at: closed_at,
-          before: reaction_before
-        })
-    })
+      requester: options.requester,
+      blocker_disposition: options.settle_blocker_as && {options.settle_blocker_as, "revocation"},
+      source: Map.merge(options.coverage, %{kind: "revocation", id: revocation_id, at: closed_at})
+    }
 
-    revoked_assignment =
-      case options.retirement do
-        {session_key, _marker} ->
-          Txn.q(
-            txn,
-            """
-            INSERT INTO assignment_interruptions (assignmentId, sessionKey, reason, ts)
-            VALUES (?1, ?2, 'interrupted-by-retire', ?3)
-            """,
-            [assignment_id, session_key, closed_at]
-          )
+    close_assignment_in_txn(txn, assignment_id, work_item_id, close, fn before ->
+      revoked_assignment =
+        case options.retirement do
+          {session_key, _marker} ->
+            Txn.q(
+              txn,
+              """
+              INSERT INTO assignment_interruptions (assignmentId, sessionKey, reason, ts)
+              VALUES (?1, ?2, 'interrupted-by-retire', ?3)
+              """,
+              [assignment_id, session_key, closed_at]
+            )
 
-          nil
+            nil
 
-        nil ->
-          fetch_assignment!(txn, assignment_id)
+          nil ->
+            fetch_assignment!(txn, assignment_id)
+        end
+
+      admit_revocation_notice!(txn, assignment_id, revocation_id, before)
+
+      if options.retirement do
+        {session_key, marker} = options.retirement
+        append_substrate(txn, session_key, marker)
       end
 
-    admit_revocation_notice!(txn, assignment_id, revocation_id, reaction_before)
-
-    if options.retirement do
-      {session_key, marker} = options.retirement
-      append_substrate(txn, session_key, marker)
-    end
-
-    liveness_trigger = disposition_liveness_trigger!(txn, work_item_id)
-
-    if options.settle_blocker_as do
-      settle_cannot_proceed_by_disposition_in_txn(
-        txn,
-        assignment_id,
-        options.settle_blocker_as,
-        closed_at,
-        %{kind: "revocation", id: revocation_id},
-        liveness_trigger
-      )
-    end
-
-    disposition =
-      assignment_disposition_command(assignment_id, options.requester, liveness_trigger)
-
-    RailRemedy.dispose_assignment_in_txn(txn, assignment_id, disposition)
-    Supervision.assignment_closed_in_txn(txn, assignment_id)
-
-    revoked_assignment
+      revoked_assignment
+    end)
   end
 
   @doc false
@@ -5888,11 +5875,16 @@ defmodule Tightbeam.Assignments do
     end
   end
 
-  defp transaction_with_row_commits(db, fun, transitions) do
-    case DB.transaction_then(db, fun, fn txn, result ->
-           Tightbeam.Wakes.row_commit_in_txn(txn, transitions.(txn, result))
-           result
-         end) do
+  defp transaction_with_row_commits(db, fun, transitions, opts \\ []) do
+    case DB.transaction_then(
+           db,
+           fun,
+           fn txn, result ->
+             Tightbeam.Wakes.row_commit_in_txn(txn, transitions.(txn, result))
+             result
+           end,
+           opts
+         ) do
       {:ok, result} -> result
       {:error, error} -> raise error
     end

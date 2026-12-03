@@ -692,7 +692,14 @@ defmodule Tightbeam.HarnessProcess do
   end
 
   def route_parked?(db, key) do
-    DB.transaction(db, &route_parked_in_txn?(&1, key)) == {:ok, true}
+    {harness, _slot, host} = key
+
+    DB.query(db, "SELECT 1 FROM sqlite_schema WHERE name='account_route_parks'") == {:ok, [[1]]} and
+      DB.query(
+        db,
+        "SELECT 1 FROM account_route_parks WHERE adapterKey=?1",
+        [key_name({harness, "shared", host})]
+      ) == {:ok, [[1]]}
   end
 
   def unresolved_route_keys(db, harness, host) do
@@ -736,7 +743,7 @@ defmodule Tightbeam.HarnessProcess do
         [key_name(key)]
       )
 
-    count > 0 or DB.transaction(db, &route_parked_in_txn?(&1, key)) == {:ok, true}
+    count > 0 or route_parked?(db, key)
   end
 
   @doc "Explicitly lift the fence for an authorized operator repair."

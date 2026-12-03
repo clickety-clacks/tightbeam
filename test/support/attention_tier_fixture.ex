@@ -1,6 +1,6 @@
 defmodule Tightbeam.AttentionTierFixture do
   @moduledoc """
-  Proofs for the assistant attention tier (Flynn, 2026-07-26).
+  Proofs for the assistant attention tier (the operator, 2026-07-26).
 
   TWO tiers, agent-elected: normal (0, what electing nothing gives) and high (1).
   The substrate derives nothing and decides no presentation — it stamps the
@@ -120,13 +120,13 @@ defmodule Tightbeam.AttentionTierFixture do
         start_supervised!({LaneDoorbell, self()})
 
         :ok =
-          DB.execute(db, "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('flynn',0,1)")
+          DB.execute(db, "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('carla',0,1)")
 
         Org.create(db, %{
           session_key: "k1",
           display_name: "Main",
-          owner_user_id: "flynn",
-          origin: "user:flynn",
+          owner_user_id: "carla",
+          origin: "user:carla",
           archetype: "default",
           host: "testhost",
           harness: "claude",
@@ -226,8 +226,8 @@ defmodule Tightbeam.AttentionTierFixture do
     Org.create(ctx.db, %{
       session_key: "k2",
       display_name: "Other",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "claude",
@@ -240,7 +240,7 @@ defmodule Tightbeam.AttentionTierFixture do
     # newest turn" instead of THIS turn would stamp k1's reply from k2's election.
     interfere = fn ->
       assert :appended =
-               Gateway.deliver_prompt("k2", "user:flynn", "other session work",
+               Gateway.deliver_prompt("k2", "user:carla", "other session work",
                  db: ctx.db,
                  client_message_id: "c_other_#{System.unique_integer([:positive])}"
                )
@@ -277,7 +277,7 @@ defmodule Tightbeam.AttentionTierFixture do
     # `post` is the only client path that creates a message from client input, and
     # it forwards a fixed set of params; the tier is not among them.
     assert :appended =
-             Gateway.deliver_prompt("k1", "user:flynn", "hello",
+             Gateway.deliver_prompt("k1", "user:carla", "hello",
                db: ctx.db,
                client_message_id: "c_forge",
                attention_tier: 1
@@ -307,7 +307,7 @@ defmodule Tightbeam.AttentionTierFixture do
     assert %{code: "no_running_turn"} =
              handlers["attend"].(%{
                verb: "attend",
-               origin: "user:flynn",
+               origin: "user:carla",
                principal: {:session, "k1"},
                session_key: nil,
                params: %{high: true}
@@ -316,7 +316,7 @@ defmodule Tightbeam.AttentionTierFixture do
     # A QUEUED turn is not yet yours to elect on: the predicate is `running`, not
     # "any turn of mine".
     assert :appended =
-             Gateway.deliver_prompt("k1", "user:flynn", "not started yet",
+             Gateway.deliver_prompt("k1", "user:carla", "not started yet",
                db: ctx.db,
                client_message_id: "c_queued"
              )
@@ -334,15 +334,15 @@ defmodule Tightbeam.AttentionTierFixture do
     assert %{code: "invalid"} =
              handlers["attend"].(%{
                verb: "attend",
-               origin: "user:flynn",
-               principal: {:user, "flynn"},
+               origin: "user:carla",
+               principal: {:user, "carla"},
                session_key: nil,
                params: %{high: true}
              })
 
     # A later human source joins the editable queue behind the first turn.
     assert :queued =
-             Gateway.deliver_prompt("k1", "user:flynn", "queued work",
+             Gateway.deliver_prompt("k1", "user:carla", "queued work",
                db: ctx.db,
                client_message_id: "c_running"
              )
@@ -350,7 +350,7 @@ defmodule Tightbeam.AttentionTierFixture do
     assert {:ok, [[source_id, "pending", "queued work"]]} =
              DB.query(
                ctx.db,
-               "SELECT wakeId,state,prompt FROM wakes WHERE sessionKey='k1' AND origin='user:flynn' AND prompt='queued work' AND consumer='prompt'"
+               "SELECT wakeId,state,prompt FROM wakes WHERE sessionKey='k1' AND origin='user:carla' AND prompt='queued work' AND consumer='prompt'"
              )
 
     assert Tightbeam.NoticeBatcher.source_refs(ctx.db, source_id) == []
@@ -443,7 +443,7 @@ defmodule Tightbeam.AttentionTierFixture do
     client_message_id = "c_#{System.unique_integer([:positive])}"
 
     assert :appended =
-             Gateway.deliver_prompt("k1", "user:flynn", prompt,
+             Gateway.deliver_prompt("k1", "user:carla", prompt,
                db: ctx.db,
                client_message_id: client_message_id
              )
