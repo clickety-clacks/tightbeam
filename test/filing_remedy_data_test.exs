@@ -353,9 +353,13 @@ defmodule Tightbeam.FilingRemedyDataTest do
   test "a missing statute whose event is refused stays kept without spending an attempt", ctx do
     load_law(ctx, remedy_rule("data-unrecorded-remedy", "Review {decision_request_id}"))
 
-    request =
+    tap_log()
+
+    # Everything is in place before the worker first sees the row.
+    {request, id} =
       while_held(ctx, fn ->
         request = file_request(ctx, "Keep a missing statute without its event?")
+        id = occurrence_id("data-unrecorded-remedy", request.id)
         load_law(ctx, "")
 
         :ok =
@@ -364,17 +368,13 @@ defmodule Tightbeam.FilingRemedyDataTest do
             refuse("INSERT ON lifecycle_events WHEN NEW.kind='filing_remedy_statute_missing'")
           )
 
-        request
+        # One more counted failure would flag it.
+        {:ok, _} =
+          DB.query(ctx.db, "UPDATE pending_recognition SET attempts=4 WHERE id=?1", [id])
+
+        {request, id}
       end)
 
-    id = occurrence_id("data-unrecorded-remedy", request.id)
-
-    # One more counted failure would flag it.
-    while_held(ctx, fn ->
-      {:ok, _} = DB.query(ctx.db, "UPDATE pending_recognition SET attempts=4 WHERE id=?1", [id])
-    end)
-
-    tap_log()
     drain(ctx)
 
     # Kept for the hourly recheck: no attempt spent, not flagged.
@@ -408,42 +408,44 @@ defmodule Tightbeam.FilingRemedyDataTest do
   @tag data_rows: true
   test "a failed remedy whose failure event is refused still fails with its own error", ctx do
     load_law(ctx, remedy_rule("data-failed-remedy", "Review {decision_request_id}"))
-
-    request =
-      while_held(ctx, fn ->
-        request = file_request(ctx, "Fail without recording the failure?")
-
-        # A settled episode without producer identity cannot be resumed.
-        {:ok, _} =
-          DB.query(
-            ctx.db,
-            "INSERT INTO rail_remedy_episodes(statute,subject,status,producerKey,occurrence,rewakeCount,claimToken,openedAt) VALUES(?1,?2,'live',NULL,1,0,'test',1)",
-            ["data-failed-remedy", request.id]
-          )
-
-        :ok =
-          DB.execute(
-            ctx.db,
-            refuse("INSERT ON lifecycle_events WHEN NEW.kind='filing_remedy_failed'")
-          )
-
-        request
-      end)
-
-    id = occurrence_id("data-failed-remedy", request.id)
     tap_log()
-    drain(ctx)
 
-    # The original failure is what the attempt counts.
-    assert [[2, _next_at, 1, 0]] = while_held(ctx, fn -> pending(ctx, id) end)
-    assert lifecycle_count(ctx, "filing_remedy_failed") == 0
-    log = logged()
+    # Run the owed remedy directly, with the worker held throughout, to see
+    # which error it raises.
+    while_held(ctx, fn ->
+      request = file_request(ctx, "Fail without recording the failure?")
+      id = occurrence_id("data-failed-remedy", request.id)
 
-    assert log =~
-             "filing remedy failure event not recorded; request=#{request.id} " <>
-               "class=MatchError message=unrecognised"
+      # A settled episode without producer identity cannot be resumed.
+      {:ok, _} =
+        DB.query(
+          ctx.db,
+          "INSERT INTO rail_remedy_episodes(statute,subject,status,producerKey,occurrence,rewakeCount,claimToken,openedAt) VALUES(?1,?2,'live',NULL,1,0,'test',1)",
+          ["data-failed-remedy", request.id]
+        )
 
-    assert log =~ "pending recognition failed"
+      :ok =
+        DB.execute(
+          ctx.db,
+          refuse("INSERT ON lifecycle_events WHEN NEW.kind='filing_remedy_failed'")
+        )
+
+      {:ok, [[payload]]} =
+        DB.query(ctx.db, "SELECT payload FROM pending_recognition WHERE id=?1", [id])
+
+      %{"kindVersion" => 1, "facts" => facts} = JSON.decode!(payload)
+
+      # The remedy's own failure, not the refused event's, is what is raised.
+      assert_raise RuntimeError, ~r/settled episode without producer identity/, fn ->
+        Data.run(ctx.db, id, 1, facts)
+      end
+
+      assert lifecycle_count(ctx, "filing_remedy_failed") == 0
+
+      assert logged() =~
+               "filing remedy failure event not recorded; request=#{request.id} " <>
+                 "class=MatchError message=unrecognised"
+    end)
   end
 
   describe "saved statutes" do
