@@ -682,6 +682,81 @@ defmodule Tightbeam.EscalationTest do
              )
   end
 
+  # A withdrawal's closure takes its transition from the commit's result.
+  # Stored as data, the same transitions are recorded in the commit and replay
+  # under a later build; the closure row from the same site does not.
+  test "a withdrawal stopped after commit replays its transitions under a later build", ctx do
+    import ExUnit.CaptureLog
+    alias Tightbeam.FollowUpReplay
+    alias Tightbeam.Recognition.{RowCommitEffects, TransitionCodec}
+
+    withdraw = fn server, id ->
+      Escalation.withdraw(server, %{
+        origin: "user:flynn",
+        principal: {:user, "flynn"},
+        params: %{request_id: id, reason: "no"}
+      })
+    end
+
+    {:decision_pending, data_id} =
+      open(ctx, call(ctx.raiser, %{assignment_id: "a-data", kind: "completion"}), statute())
+
+    {:decision_pending, closure_id} =
+      open(ctx, call(ctx.raiser, %{assignment_id: "a-closure", kind: "completion"}), statute())
+
+    {:ok, _} = DB.query(ctx.db, "DELETE FROM pending_recognition")
+
+    FollowUpReplay.data_rows!(true)
+    proxy = start_supervised!({FollowUpReplay.EffectRefusal, ctx.db}, id: :data_withdraw)
+
+    {%{status: "withdrawn"}, _log} = with_log(fn -> withdraw.(proxy, data_id) end)
+
+    assert [[2, payload, 0, 0]] = FollowUpReplay.pending(ctx.db)
+
+    assert %{"kind" => "row-commit-effects", "facts" => %{"transitions" => encoded}} =
+             JSON.decode!(payload)
+
+    refute payload =~ "Elixir."
+
+    FollowUpReplay.data_rows!(false)
+    closure_proxy = start_supervised!({FollowUpReplay.EffectRefusal, ctx.db}, id: :closure_withdraw)
+
+    {%{status: "withdrawn"}, _log} = with_log(fn -> withdraw.(closure_proxy, closure_id) end)
+
+    {:ok, [[closure_payload]]} =
+      DB.query(ctx.db, "SELECT payload FROM pending_recognition WHERE version=1")
+
+    md5 = Escalation.module_info(:md5)
+
+    assert {Escalation, ^md5, callback, {%{status: "withdrawn"}, transition}, recorded, false} =
+             :erlang.binary_to_term(closure_payload)
+
+    assert :erlang.fun_info(callback, :module) == {:module, Escalation}
+
+    # The data row holds the transitions the closure runs, in its order: the
+    # one from the result, then the commit's own. Only the request differs.
+    closure_transitions = List.wrap(transition) ++ recorded
+    data_transitions = TransitionCodec.decode!(encoded)
+    assert closure_transitions != []
+    shape = fn transitions -> Enum.map(transitions, &{&1.verb, &1.domain}) end
+    assert shape.(data_transitions) == shape.(closure_transitions)
+    assert Enum.any?(data_transitions, &(&1.row_id == data_id))
+    assert Enum.any?(closure_transitions, &(&1.row_id == closure_id))
+
+    FollowUpReplay.later_build!(Escalation, FollowUpReplay.source_path("lib/tightbeam/escalation.ex"))
+
+    FollowUpReplay.later_build!(
+      RowCommitEffects,
+      FollowUpReplay.source_path("lib/tightbeam/recognition/row_commit_effects.ex")
+    )
+
+    capture_log(fn -> FollowUpReplay.retry_now(ctx.db) end)
+
+    # The data row settled; the closure row is refused and still owed.
+    assert [[1, ^closure_payload, attempts, 0]] = FollowUpReplay.pending(ctx.db)
+    assert attempts >= 1
+  end
+
   test "any caller may withdraw a request and retirement sweeps requests and waivers", ctx do
     call = call(ctx.raiser, %{assignment_id: "a5", kind: "completion"})
     {:decision_pending, id} = open(ctx, call, statute())
