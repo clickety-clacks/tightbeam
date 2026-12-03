@@ -259,10 +259,10 @@ defmodule Tightbeam.PiProvider.LocalOpenAi do
          :ok <- File.write(path, "Authorization: Bearer #{key}\n", [:binary, :exclusive]),
          :ok <- File.chmod(path, 0o600) do
       script = Support.catalog_curl(models_url(endpoint), ["@#{path}"], "", paths.curl)
-      {:ok, script, fn -> File.rm_rf(dir) end}
+      {:ok, script, fn -> cleanup_local_header(dir) end}
     else
       {:error, reason} ->
-        File.rm_rf(dir)
+        cleanup_local_header(dir)
         {:error, {:auth_file_failed, reason}}
     end
   end
@@ -287,6 +287,13 @@ defmodule Tightbeam.PiProvider.LocalOpenAi do
 
   defp catalog_script(_state, %{endpoint: endpoint}, paths) do
     {:ok, Support.catalog_curl(models_url(endpoint), [], "", paths.curl), fn -> :ok end}
+  end
+
+  defp cleanup_local_header(dir) do
+    case File.rm_rf(dir) do
+      {:ok, _removed} -> :ok
+      {:error, reason, _path} -> Logger.warning("Local OpenAI header cleanup failed (#{reason})")
+    end
   end
 
   defp catalog_executables(state, nil, _record) do

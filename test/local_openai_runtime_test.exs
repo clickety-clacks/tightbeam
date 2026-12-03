@@ -209,6 +209,48 @@ defmodule Tightbeam.LocalOpenAiRuntimeTest do
     refute File.exists?(path)
   end
 
+  test "header cleanup failure is logged safely after a live local provider probe" do
+    owner = self()
+    secret = "TB_HEADER_CLEANUP_NEGATIVE_SENTINEL"
+
+    transport = fn _target, %{command: ["/bin/sh", "-c", script]} ->
+      assert [_, path] = Regex.run(~r/-H "@([^"]+)"/, script)
+      File.chmod!(Path.dirname(path), 0o500)
+      send(owner, {:sealed_header, path})
+      {:ok, %{status: 200, headers: %{}, body: @models_body}}
+    end
+
+    target = %{
+      host_config: %{ssh: nil},
+      find_executable: fn
+        "sh" -> "/bin/sh"
+        "curl" -> "/usr/bin/curl"
+      end
+    }
+
+    record = %{name: "keyed", endpoint: "https://keyed.example/v1", api_key: secret}
+
+    {status, log} =
+      ExUnit.CaptureLog.with_log(fn ->
+        LocalOpenAi.credential_live?(target, record, transport: transport)
+      end)
+
+    assert_receive {:sealed_header, path}
+    dir = Path.dirname(path)
+
+    on_exit(fn ->
+      File.chmod(dir, 0o700)
+      File.rm_rf(dir)
+    end)
+
+    assert status == :live
+    assert File.regular?(path)
+    assert {:error, reason, _path} = File.rm_rf(dir)
+    assert log =~ "Local OpenAI header cleanup failed (#{reason})"
+    refute log =~ dir
+    refute log =~ secret
+  end
+
   test "missing local and remote catalog tools return bounded unknown results" do
     local = %{
       host_config: %{ssh: nil},
