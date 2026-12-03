@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 38a276439eebb6e0487dd265b1b60167ce1b98d8
+          ref: 99c659221b359ba12e3d22be91ffb475451d7353
           persist-credentials: false
       - if: runner.os == 'macOS'
         run: echo "ImageOS=macos26" >> "$GITHUB_ENV"
