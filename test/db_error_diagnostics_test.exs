@@ -227,9 +227,13 @@ defmodule Tightbeam.DBErrorDiagnosticsTest do
     :ok = Sqlite3.close(conn)
 
     disable_error =
-      assert_raise MatchError, fn ->
+      try do
         :ok = Sqlite3.enable_load_extension(conn, false)
+      catch
+        :error, reason -> reason
       end
+
+    assert disable_error == {:badmatch, {:error, :connection_closed}}
 
     assert ErrorDiagnostic.log_summary(:error, disable_error) ==
              "error MatchError, caused by error connection_closed: connection closed"
