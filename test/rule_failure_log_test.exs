@@ -210,6 +210,60 @@ defmodule Tightbeam.RuleFailureLogTest do
              )
   end
 
+  test "a policy scope exception remains ineligible and omits the participants", ctx do
+    File.write!(Path.join(ctx.dir, "identity/rules/sample.toml"), """
+    [[policy]]
+    name = "sample-policy"
+    purpose = "attest-operational-evidence"
+    when = [{ fact = "assignment.effect_kind", op = "eq", value = "evidence" }]
+    """)
+
+    assert [] = Rules.load!(ctx.dir, ["attest"])
+    assert [%{name: "sample-policy"}] = Rules.effective_snapshot().policies
+
+    log =
+      capture_log(fn ->
+        assert :none =
+                 Rules.select_policy(
+                   ctx.db,
+                   "attest-operational-evidence",
+                   call("attest", @private_value)
+                 )
+      end)
+
+    assert log =~ "policy scope evaluation failed: BadMapError: expected a map"
+    refute log =~ @private_value
+    refute log =~ "sample-policy"
+  end
+
+  test "a Git exit keeps the unpublished revision and omits output and path", ctx do
+    log = capture_log(fn -> load_rule(ctx, "post", "caller.origin_class", "user") end)
+    assert Rules.active_identity_manifest_sha() == nil
+    assert log =~ "rule identity revision lookup failed: Git exit status 128"
+    refute log =~ ctx.dir
+    refute log =~ "not a git repository"
+  end
+
+  test "a Git launch failure logs the POSIX cause without the executable path", ctx do
+    path = System.fetch_env!("PATH")
+
+    log =
+      capture_log(fn ->
+        System.put_env("PATH", Path.join(ctx.dir, @private_value))
+
+        try do
+          load_rule(ctx, "post", "caller.origin_class", "user")
+          assert Rules.active_identity_manifest_sha() == nil
+        after
+          System.put_env("PATH", path)
+        end
+      end)
+
+    assert log =~ "rule identity revision lookup failed: ErlangError enoent"
+    refute log =~ ctx.dir
+    refute log =~ @private_value
+  end
+
   defp load_rule(ctx, verb, fact, value) do
     File.write!(Path.join(ctx.dir, "identity/rules/sample.toml"), """
     [[rule]]
