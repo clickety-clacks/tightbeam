@@ -3097,31 +3097,34 @@ defmodule Tightbeam.Wakes do
   defp deliver_rule_notice_in_txn(txn, rule, call, evidence) do
     case RuleRuntime.resolve_notice_in_txn(txn, rule, call) do
       {:ok, resolved} ->
-        wake_id = rule_notice_wake_id(rule, resolved, call)
+        input = %{
+          session_key: resolved.bound_session,
+          target_role: resolved.target[:target_role],
+          origin: "remedy:#{rule.name}",
+          prompt: resolved.params.prompt,
+          due_at: System.system_time(:millisecond),
+          creator_session_key: principal_session(call.principal),
+          assignment_id: resolved[:assignment_id] || Map.get(call.params, :assignment_id),
+          work_item_id: resolved[:work_item_id] || Map.get(call.params, :work_item_id),
+          summon: true
+        }
 
-        if is_binary(wake_id) and
-             Txn.q(
-               txn,
-               "SELECT 1 FROM wakes WHERE wakeId=?1 AND origin=?2",
-               [wake_id, "remedy:#{rule.name}"]
-             ) != [] do
-          :ok
-        else
-          input = %{
-            session_key: resolved.bound_session,
-            target_role: resolved.target[:target_role],
-            origin: "remedy:#{rule.name}",
-            prompt: resolved.params.prompt,
-            due_at: System.system_time(:millisecond),
-            creator_session_key: principal_session(call.principal),
-            assignment_id: resolved[:assignment_id] || Map.get(call.params, :assignment_id),
-            work_item_id: resolved[:work_item_id] || Map.get(call.params, :work_item_id),
-            summon: true
-          }
+        wake =
+          case filing_rule_notice_request_id(call) do
+            nil ->
+              schedule_legacy_rule_notice_in_txn(txn, rule_notice_wake_id(rule, resolved), input)
 
-          input = if is_binary(wake_id), do: Map.put(input, :wake_id, wake_id), else: input
-          wake = schedule_in_txn(txn, input)
+            request_id ->
+              Tightbeam.RowReactions.Notice.schedule_filing_rule_in_txn(
+                txn,
+                request_id,
+                rule.name,
+                call.transition,
+                input
+              )
+          end
 
+        if wake do
           EventLog.lifecycle_in_txn(
             txn,
             "rule_notice",
@@ -3197,24 +3200,28 @@ defmodule Tightbeam.Wakes do
   defp request_unowned_agent_stretch_decision_in_txn(_txn, _rule, _call, _evidence),
     do: :not_applicable
 
-  defp rule_notice_wake_id(rule, resolved, %{transition: transition, params: params})
-       when is_map(transition) do
-    if is_binary(params[:decision_request_id]) and transition[:domain] == "condition_fact" and
-         get_in(params, [:decision_request_id]) == transition[:bindings][:decisionRequestId] and
-         transition[:bindings][:conditionKind] == "decision-request-filed" do
-      digest =
-        :crypto.hash(:sha256, rule.name <> "\0" <> params.decision_request_id)
-        |> Base.encode16(case: :lower)
+  defp filing_rule_notice_request_id(%{
+         transition: %{
+           domain: "condition_fact",
+           bindings: %{conditionKind: "decision-request-filed", decisionRequestId: request_id}
+         },
+         params: %{decision_request_id: request_id}
+       })
+       when is_binary(request_id),
+       do: request_id
 
-      "w_rule_" <> digest
-    else
-      rule_notice_wake_id(rule, resolved, nil)
+  defp filing_rule_notice_request_id(_call), do: nil
+
+  defp schedule_legacy_rule_notice_in_txn(txn, nil, input), do: schedule_in_txn(txn, input)
+
+  defp schedule_legacy_rule_notice_in_txn(txn, wake_id, input) do
+    if Txn.q(txn, "SELECT 1 FROM wakes WHERE wakeId=?1 AND origin=?2", [wake_id, input.origin]) ==
+         [] do
+      schedule_in_txn(txn, Map.put(input, :wake_id, wake_id))
     end
   end
 
-  defp rule_notice_wake_id(_rule, %{idempotency_key: nil}, _call), do: nil
-
-  defp rule_notice_wake_id(rule, %{bound_session: session_key, idempotency_key: key}, _call)
+  defp rule_notice_wake_id(rule, %{bound_session: session_key, idempotency_key: key})
        when is_binary(session_key) and is_binary(key) do
     digest =
       :crypto.hash(:sha256, rule.name <> "\0" <> session_key <> "\0" <> key)
@@ -3223,7 +3230,7 @@ defmodule Tightbeam.Wakes do
     "w_rule_" <> digest
   end
 
-  defp rule_notice_wake_id(_rule, _resolved, _call), do: nil
+  defp rule_notice_wake_id(_rule, _resolved), do: nil
 
   defp principal_session({:session, session_key}), do: session_key
   defp principal_session(_principal), do: nil
