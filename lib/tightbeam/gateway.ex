@@ -124,17 +124,17 @@ defmodule Tightbeam.Gateway do
   @spec children_after_preflight(config()) :: [Supervisor.child_spec() | {module(), term()}]
   def children_after_preflight(config) do
     DB.startup_wait(fn ->
-      {children, bind_owner} = build_runtime(config, :standalone)
+      {children, bind_owner} = build_runtime(config, :standalone, fn _ -> [] end)
       :ok = bind_owner.()
       children
     end)
   end
 
   @doc false
-  @spec runtime_after_preflight(config()) ::
+  @spec runtime_after_preflight(config(), (map() -> list())) ::
           {[Supervisor.child_spec() | {module(), term()}], (-> :ok)}
-  def runtime_after_preflight(config),
-    do: DB.startup_wait(fn -> build_runtime(config, :prepared) end)
+  def runtime_after_preflight(config, extra_children \\ fn _ -> [] end),
+    do: DB.startup_wait(fn -> build_runtime(config, :prepared, extra_children) end)
 
   @doc false
   def prepare_store_and_law!(config, before_schema \\ fn -> :ok end) do
@@ -155,7 +155,7 @@ defmodule Tightbeam.Gateway do
     StartupPhase.run(:enable_row_wait_recognition, fn -> Wakes.activate_wait_recognition(db) end)
   end
 
-  defp build_runtime(config, preparation) do
+  defp build_runtime(config, preparation, extra_children) do
     db = Map.get(config, :db, Tightbeam.DB)
     owner = GenServer.whereis(db)
     # The handler and lane closures need the same DB that this composition
@@ -224,6 +224,8 @@ defmodule Tightbeam.Gateway do
       defaults: defaults
     }
 
+    capacity_enabled = Map.get(config, :provider_accounts_enabled, false)
+
     router_deps =
       Map.merge(socket_deps, %{
         base_dir: config.base_dir,
@@ -231,6 +233,7 @@ defmodule Tightbeam.Gateway do
         cli_token: cli_token,
         diagnostic_scope: config[:diagnostic_scope] || %{},
         session_status: fn session_key -> session_status(session_key, db, config) end,
+        provider_accounts_enabled: capacity_enabled,
         adapter_coordinator: Tightbeam.AdapterCoordinator,
         setup_readiness: fn ->
           readiness =
@@ -297,7 +300,10 @@ defmodule Tightbeam.Gateway do
          {Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry},
          if(Tightbeam.PeopleMessages.enabled?(), do: Tightbeam.PeopleReadiness),
          {Task, fn -> DB.owed_work(fn -> HarnessHealth.resume_other_routes(db) end) end},
-         {Tightbeam.Firehose.Hub, name: Tightbeam.Firehose.Hub, db: db},
+         {Tightbeam.Firehose.Hub, name: Tightbeam.Firehose.Hub, db: db}
+       ] ++
+       extra_children.(adapter_config) ++
+       [
          # Ahead of Supervision and Bandit deliberately: both can reach a check-tier
          # statute, and the episode writer must already own the ordering before the first
          # evaluation runs. Explicitly a child rather than lazily started — a lazy start
