@@ -2656,7 +2656,8 @@ defmodule Tightbeam.Gateway do
         fn txn, delivery ->
           Tightbeam.Wakes.row_commit_in_txn(txn, [])
           delivery
-        end
+        end,
+        data_kind: "row-commit-effects"
       )
 
     case result do
@@ -13247,7 +13248,10 @@ defmodule Tightbeam.Gateway do
                   fn txn, result ->
                     unless result[:code], do: Tightbeam.Wakes.row_commit_in_txn(txn, [])
                     result
-                  end
+                  end,
+                  # No refusal records a row transition, so the data kind,
+                  # which runs every recorded transition, does the same work.
+                  data_kind: "row-commit-effects"
                 )
 
               if result[:code] do
@@ -14050,7 +14054,8 @@ defmodule Tightbeam.Gateway do
            fn txn, result ->
              Tightbeam.Wakes.row_commit_in_txn(txn, [])
              result
-           end
+           end,
+           data_kind: "row-commit-effects"
          ) do
       {:ok, :ok} ->
         :ok
