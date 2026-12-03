@@ -18,6 +18,26 @@ defmodule Tightbeam.DeliveryResponsibilitiesTest do
   @judgment_words ~w(must required requires should please invalid error forbidden refus denied violat cannot) ++
                     ["not allowed", "blocked by"]
 
+  test "lookup logs a query error when the responsibility store is unavailable" do
+    spec = Supervisor.child_spec({DB, path: ":memory:", name: nil}, id: :empty_responsibility_db)
+    db = start_supervised!(spec)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert DeliveryResponsibilities.responsibility(
+                 db,
+                 "private-session-marker",
+                 "private-work-marker"
+               ) ==
+                 "none"
+      end)
+
+    assert log =~ "Delivery responsibility lookup failed"
+    assert log =~ "query did not complete"
+    refute log =~ "private-session-marker"
+    refute log =~ "private-work-marker"
+  end
+
   setup do
     db = start_supervised!({DB, path: ":memory:", name: nil})
     :ok = Schema.ensure_all(db)
