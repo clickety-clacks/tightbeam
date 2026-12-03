@@ -1421,7 +1421,9 @@ defmodule Tightbeam.WorkspaceCleanup do
             Logger.warning("Workspace cleanup runner failed (#{inspect(error.__struct__)})")
             {:runner_exception, Exception.message(error)}
         catch
-          kind, reason -> {:runner_exception, "#{kind}: #{inspect(reason)}"}
+          kind, reason ->
+            Logger.warning("Workspace cleanup runner failed (#{kind})")
+            {:runner_exception, "#{kind}: #{inspect(reason)}"}
         end
       end)
 
@@ -1436,7 +1438,23 @@ defmodule Tightbeam.WorkspaceCleanup do
         {:runner_exception, inspect(reason)}
 
       nil ->
-        _ = Task.shutdown(task, :brutal_kill)
+        case Task.shutdown(task, :brutal_kill) do
+          {:exit, {error, _stacktrace}} when is_exception(error) ->
+            Logger.warning(
+              "Workspace cleanup runner exited after deadline (#{inspect(error.__struct__)})"
+            )
+
+          {:exit, reason} when reason not in [:normal, :shutdown, :killed] ->
+            Logger.warning("Workspace cleanup runner exited after deadline")
+
+          {:ok, {:runner_result, {output, status}}}
+          when is_binary(output) and is_integer(status) and status != 0 ->
+            Logger.warning("Workspace cleanup command failed after deadline (exit #{status})")
+
+          _ ->
+            :ok
+        end
+
         {:runner_timeout, timeout_ms}
     end
   end

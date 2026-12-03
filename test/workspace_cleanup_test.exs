@@ -1147,6 +1147,7 @@ defmodule Tightbeam.WorkspaceCleanupTest do
 
     for {runner, reason} <- [
           {fn _, _, _ -> raise "archive runner exploded" end, "archive runner exploded"},
+          {fn _, _, _ -> throw(:fixture_runner_stopped) end, "throw: :fixture_runner_stopped"},
           {fn _, _, _ -> {:runner_timeout, 123} end, "timed out after 123ms"}
         ] do
       config = Map.put(ctx.config, :workspace_cleanup_runner, runner)
@@ -1161,6 +1162,7 @@ defmodule Tightbeam.WorkspaceCleanupTest do
 
       assert log =~ reason
       if reason == "archive runner exploded", do: assert(log =~ "runner failed (RuntimeError)")
+      if reason == "throw: :fixture_runner_stopped", do: assert(log =~ "runner failed (throw)")
       refute log =~ "String.trim"
     end
   end
