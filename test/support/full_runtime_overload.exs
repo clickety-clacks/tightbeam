@@ -3,7 +3,8 @@ alias Tightbeam.{Boot, DB, Harness}
 [payload, base | options] = System.argv()
 recovery_probe? = options == ["record-recovery"]
 store_refusal? = options == ["shared-store-refusal"]
-true = options == [] or recovery_probe? or store_refusal?
+owner_restart? = options == ["database-owner-restart"]
+true = options == [] or recovery_probe? or store_refusal? or owner_restart?
 true = Path.expand(payload) == Path.expand(Application.app_dir(:tightbeam))
 arena = Path.expand(base)
 ^arena = System.fetch_env!("TIGHTBEAM_BASE_DIR") |> Path.expand()
@@ -40,6 +41,29 @@ epochs_before =
 :ok = GenServer.stop(db)
 {:ok, candidate_law} = Tightbeam.Identity.learn!(base, "agentic-engineering", "test")
 {:ok, _revision} = Tightbeam.Identity.publish_live!(base, candidate_law)
+
+if owner_restart? do
+  rules = Path.join(base, "identity/rules")
+  File.mkdir_p!(rules)
+
+  File.write!(Path.join(rules, "restart-filing.toml"), """
+  [[rule]]
+  archetypes = ["*"]
+  name = "restart-filing"
+  verb = "condition"
+  edges = ["row-commit"]
+  effect = "remedy"
+  text = "notify the recipient when the request is filed"
+  deny_when = [{ fact = "condition_fact.kind", op = "eq", value = "decision-request-filed" }]
+
+  [rule.remedy]
+  action = "wake"
+  target_session = "agent:overload:recipient"
+  [rule.remedy.params]
+  prompt = "Review {decision_request_id}"
+  """)
+end
+
 File.write!(Path.join(base, ".soak-arena"), "tightbeam recovery acceptance arena v1\n")
 Tightbeam.RecoveryFixture.place_adapter!(base, seed_credential: false)
 
@@ -185,17 +209,19 @@ end
 before = children.()
 root = Process.whereis(Tightbeam.Supervisor)
 
-listener =
-  Enum.find_value(before, fn
+find_listener = fn children ->
+  Enum.find_value(children, fn
     {{Bandit, _}, pid} -> pid
     {Bandit, pid} -> pid
     _ -> nil
   end)
+end
 
+listener = find_listener.(before)
 assert is_pid(listener)
 {:ok, {_address, port}} = ThousandIsland.listener_info(listener)
 
-http_ok = fn ->
+http_ok_at = fn port ->
   {:ok, socket} = :gen_tcp.connect(~c"127.0.0.1", port, [:binary, active: false], 1_000)
 
   :ok =
@@ -206,7 +232,100 @@ http_ok = fn ->
   assert response =~ "HTTP/1.1 200"
 end
 
+http_ok = fn -> http_ok_at.(port) end
 http_ok.()
+
+if owner_restart? do
+  owner = Process.whereis(DB)
+  runtime_monitor = Process.monitor(runtime)
+  Process.exit(owner, :kill)
+
+  assert_receive {:DOWN, ^runtime_monitor, :process, ^runtime, _reason}, 30_000
+
+  restarted =
+    Enum.into(Supervisor.which_children(root), %{}, fn {id, pid, _, _} -> {id, pid} end)
+
+  assert is_pid(restarted[DB]) and restarted[DB] != owner
+  replacement = restarted[Tightbeam.RuntimeSupervisor]
+  assert is_pid(replacement) and replacement != runtime
+
+  replacement_children =
+    Map.new(Supervisor.which_children(replacement), fn {id, pid, _, _} -> {id, pid} end)
+
+  replacement_listener = find_listener.(replacement_children)
+  assert is_pid(replacement_listener) and replacement_listener != listener
+  {:ok, {_address, replacement_port}} = ThousandIsland.listener_info(replacement_listener)
+  http_ok_at.(replacement_port)
+
+  :ok = Tightbeam.TestSupport.OperatorAskFixture.ensure_work_item!(DB, "recovery-admin")
+  work_item_id = Tightbeam.TestSupport.OperatorAskFixture.work_item("recovery-admin")
+
+  assert {:ok, _} =
+           DB.query(DB, "UPDATE work_items SET deliveryOwnerSessionKey=?1 WHERE id=?2", [
+             key,
+             work_item_id
+           ])
+
+  %{id: assignment_id} =
+    Tightbeam.Assignments.__handle__(DB, "assign", %{
+      verb: "assign",
+      origin: "user:recovery-admin",
+      principal: {:user, "recovery-admin"},
+      session_key: key,
+      target_role: nil,
+      role_fallback: false,
+      params: %{subject: "Review restart recovery", work_item_id: work_item_id}
+    })
+
+  {:decision_pending, request_id} =
+    Tightbeam.Escalation.escalate(
+      DB,
+      %{
+        verb: "attest",
+        origin: key,
+        principal: {:session, key},
+        session_key: nil,
+        params: %{assignment_id: assignment_id}
+      },
+      %{name: "restart-review", text: "review required"},
+      %{question: "Approve the recovered gateway action?"}
+    )
+
+  deadline = System.monotonic_time(:millisecond) + 10_000
+
+  wait_for_filing = fn wait ->
+    assert {:ok, rows} =
+             DB.query(
+               DB,
+               """
+               SELECT e.status, e.occurrence, w.wakeId
+               FROM rail_remedy_episodes e JOIN wakes w ON w.wakeId=e.producerKey
+               WHERE e.statute='restart-filing' AND e.subject=?1 AND w.prompt=?2
+               """,
+               [request_id, "Review #{request_id}"]
+             )
+
+    case rows do
+      [["live", 1, producer]] ->
+        producer
+
+      [] ->
+        assert System.monotonic_time(:millisecond) < deadline, "filing remedy did not complete"
+        Process.sleep(20)
+        wait.(wait)
+    end
+  end
+
+  producer = wait_for_filing.(wait_for_filing)
+
+  assert {:ok, [[^producer]]} =
+           DB.query(DB, "SELECT wakeId FROM wakes WHERE origin='remedy:restart-filing'")
+
+  refute File.exists?(tripwire)
+  :ok = Application.stop(:tightbeam)
+  IO.puts("gateway recovery: replacement database owner completed one filing remedy")
+  System.halt(0)
+end
 
 if recovery_probe? do
   Tightbeam.GatewayRecoveryFixture.check!(recovery, key, http_ok)

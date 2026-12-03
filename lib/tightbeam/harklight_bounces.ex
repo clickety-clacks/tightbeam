@@ -28,6 +28,7 @@ defmodule Tightbeam.HarklightBounces do
   alias Tightbeam.{
     DB,
     HarklightAgent,
+    HarklightFailures,
     HarklightItemIds,
     HarklightSend,
     Id,
@@ -566,14 +567,7 @@ defmodule Tightbeam.HarklightBounces do
   journal and is retried with backoff. Closed rows owe nothing.
   """
   def ack_owed(db, opts \\ []) do
-    with {:ok, rows} <-
-           DB.query(
-             db,
-             """
-             SELECT advisoryId,itemId,ackOpId,ackJournalId FROM harklight_bounces
-             WHERE ackCompletedAt IS NULL ORDER BY capturedAt,advisoryId
-             """
-           ),
+    with {:ok, rows} <- pending_acknowledgments(db),
          true <- rows != [] || :none,
          {:ok, runner} <- HarklightSend.runner(opts) do
       outstanding =
@@ -587,6 +581,20 @@ defmodule Tightbeam.HarklightBounces do
     else
       :none -> {:ok, false}
       {:error, _} -> {:ok, true}
+    end
+  end
+
+  defp pending_acknowledgments(db) do
+    case DB.query(db, """
+         SELECT advisoryId,itemId,ackOpId,ackJournalId FROM harklight_bounces
+         WHERE ackCompletedAt IS NULL ORDER BY capturedAt,advisoryId
+         """) do
+      {:error, reason} = error ->
+        HarklightFailures.log_db_failure("bounce pending acknowledgment lookup", reason)
+        error
+
+      result ->
+        result
     end
   end
 
@@ -672,20 +680,34 @@ defmodule Tightbeam.HarklightBounces do
         :unreadable
     end
   rescue
-    _ -> :unreadable
+    error ->
+      HarklightFailures.log_local_failure(
+        "bounce message lookup",
+        HarklightFailures.local_class(error)
+      )
+
+      :unreadable
   end
 
   defp journal(_db, _runner, _op, journal) when is_binary(journal), do: {:ok, journal}
 
   defp journal(db, runner, op, nil) do
-    with {:ok, id} <- HarklightSend.journal_id(runner),
-         {:ok, [[^id]]} <-
-           DB.query(
+    with {:ok, id} <- HarklightSend.journal_id(runner) do
+      case DB.query(
              db,
              "UPDATE harklight_bounces SET ackJournalId=?2 WHERE ackOpId=?1 AND ackJournalId IS NULL RETURNING ackJournalId",
              [op, id]
            ) do
-      {:ok, id}
+        {:ok, [[^id]]} ->
+          {:ok, id}
+
+        {:error, reason} ->
+          HarklightFailures.log_db_failure("bounce acknowledgment journal persistence", reason)
+          :pending
+
+        _ ->
+          :pending
+      end
     else
       _ -> :pending
     end
@@ -720,8 +742,12 @@ defmodule Tightbeam.HarklightBounces do
            "UPDATE harklight_bounces SET ackCompletedAt=?2,ackOutcome=?3 WHERE advisoryId=?1 AND ackCompletedAt IS NULL",
            [advisory, System.system_time(:millisecond), outcome]
          ) do
-      {:ok, _} -> :ok
-      {:error, _} -> :pending
+      {:ok, _} ->
+        :ok
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("bounce acknowledgment completion", reason)
+        :pending
     end
   end
 
@@ -769,7 +795,11 @@ defmodule Tightbeam.HarklightBounces do
         task =
           Task.async(fn ->
             {:read,
-             guarded(fn -> read_pass(db, opts) end, {:error, "harklight_bounce_read_crashed"})}
+             guarded(
+               "read",
+               fn -> read_pass(db, opts) end,
+               {:error, "harklight_bounce_read_crashed"}
+             )}
           end)
 
         {:noreply, %{state | read: task}}
@@ -848,17 +878,25 @@ defmodule Tightbeam.HarklightBounces do
   defp start_ack(%{ack: nil} = state) do
     if state.ack_timer, do: Process.cancel_timer(state.ack_timer)
     %{db: db, opts: opts} = state
-    task = Task.async(fn -> {:ack, guarded(fn -> ack_owed(db, opts) end, {:ok, true})} end)
+
+    task =
+      Task.async(fn ->
+        {:ack, guarded("acknowledgment", fn -> ack_owed(db, opts) end, {:ok, true})}
+      end)
+
     %{state | ack: task, ack_timer: nil}
   end
 
   defp start_ack(state), do: %{state | ack_again: true}
 
-  defp guarded(fun, default) do
+  defp guarded(operation, fun, default) do
     fun.()
   rescue
     error ->
-      Logger.warning("Harklight bounce worker failed: #{Exception.message(error)}")
+      Logger.warning(
+        "Harklight bounce worker failed (#{operation}, #{HarklightFailures.local_class(error)})"
+      )
+
       default
   catch
     kind, reason ->
