@@ -8107,7 +8107,7 @@ defmodule Tightbeam.Gateway do
        ) do
     db = gateway_db(config)
 
-    {:ok, kind} = onboarding_kind(result[:credential_kind])
+    {:ok, kind} = Harness.onboarding_kind(nil, result[:credential_kind])
 
     if not managed_shared_login?(config, db, provider, machine, to_string(kind)) do
       recheck_legacy_rate_limit(db, provider, machine)
