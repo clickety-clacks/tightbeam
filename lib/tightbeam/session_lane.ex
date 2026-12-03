@@ -427,7 +427,8 @@ defmodule Tightbeam.SessionLane do
         fn txn, result ->
           Tightbeam.Wakes.row_commit_in_txn(txn, [])
           result
-        end
+        end,
+        data_kind: "row-commit-effects"
       )
 
     case result do
@@ -1039,7 +1040,8 @@ defmodule Tightbeam.SessionLane do
         fn txn, result ->
           Tightbeam.Wakes.row_commit_in_txn(txn, [])
           result
-        end
+        end,
+        data_kind: "row-commit-effects"
       )
 
     required_record? = refused? or not is_nil(prewrite_evidence)
@@ -1085,7 +1087,8 @@ defmodule Tightbeam.SessionLane do
             fn txn, result ->
               Tightbeam.Wakes.row_commit_in_txn(txn, [])
               result
-            end
+            end,
+            data_kind: "row-commit-effects"
           )
 
         case fallback do

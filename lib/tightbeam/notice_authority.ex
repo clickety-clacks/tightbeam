@@ -1,5 +1,6 @@
 defmodule Tightbeam.NoticeAuthority do
   @moduledoc false
+  require Logger
   alias Tightbeam.{DB, NoticeSubmission}
   alias Tightbeam.DB.Txn
 
@@ -102,7 +103,15 @@ defmodule Tightbeam.NoticeAuthority do
                    true <- NoticeSubmission.valid_evidence?(evidence) do
                 seq
               else
-                _ -> refuse!(:unproven_prewrite_delegation)
+                {:error, reason} ->
+                  Logger.warning(
+                    "persisted notice proof decode failed: #{proof_decode_kind(reason)}"
+                  )
+
+                  refuse!(:unproven_prewrite_delegation)
+
+                _ ->
+                  refuse!(:unproven_prewrite_delegation)
               end
 
             _ ->
@@ -238,6 +247,11 @@ defmodule Tightbeam.NoticeAuthority do
     {:ok, rows} = DB.query(db, sql, args)
     rows
   end
+
+  defp proof_decode_kind({:invalid_byte, _, _}), do: "invalid byte"
+  defp proof_decode_kind({:unexpected_end, _}), do: "unexpected end"
+  defp proof_decode_kind({:unexpected_sequence, _, _}), do: "unexpected sequence"
+  defp proof_decode_kind(_reason), do: "invalid JSON"
 
   defp refuse!(reason),
     do:

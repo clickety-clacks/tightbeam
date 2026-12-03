@@ -6,7 +6,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 
-const [cli, encodedRegistry, ...args] = process.argv.slice(1);
+const [cli, encodedRegistry, antigravityReleases, antigravityRuntime, ...args] = process.argv.slice(1);
 const registry = JSON.parse(encodedRegistry);
 const home = os.homedir();
 const base = process.env.TIGHTBEAM_BASE_DIR ?? process.env.TIGHTBEAM_HOME ?? path.join(home, '.tightbeam');
@@ -314,22 +314,37 @@ async function waitFor(read, message) {
   throw new Error(message);
 }
 
-function providerActions(host) {
-  return registry.filter((row) => row.setup_order != null && available(row.cli_binary))
+function providerActions(host, variables, receipt) {
+  return registry.filter((row) => row.setup_order != null)
     .sort((a, b) => a.setup_order - b.setup_order)
     .flatMap((row) => {
       const entry = row.providers?.find(({ setup }) =>
         setup && (!setup.endpoint_env || env[setup.endpoint_env]));
       if (!entry) return [];
       const harness = row.wire_name;
-      const { key_env: key, subscription, daemon_credential, endpoint_env, metadata: file = 'credential.json' } = entry.setup;
-      const metadata = jsonFile(path.join(base, 'homes', host, harness, '.tightbeam', file));
+      const { key_env: key, subscription, daemon_credential, endpoint_env, native, enable_env,
+        platforms, metadata: file = 'credential.json' } = entry.setup;
+      const enabled = enable_env ? variables[enable_env] === 'true' : row.enabled !== false;
+      if (native ? !enabled || !platforms.includes(`${process.platform}-${process.arch}`) :
+        !available(row.cli_binary)) return [];
+      const metadata = native ? undefined : jsonFile(path.join(base, 'homes', host, harness, '.tightbeam', file));
       return [{
-        harness, enabled: row.enabled !== false, provider: entry.command, key, subscription, daemon_credential,
+        harness, enabled, provider: entry.command, key, subscription, daemon_credential, native,
         endpoint: endpoint_env && env[endpoint_env], namespaceEnv: row.setup_namespace_env,
-        needed: !metadata?.onboarded || metadata.terminal === true,
+        needed: native ? receipt?.nativeOnboarded?.[harness] !== true :
+          !metadata?.onboarded || metadata.terminal === true,
       }];
     });
+}
+
+function provisionAntigravity() {
+  const root = path.join(path.resolve(base), 'antigravity');
+  const pins = Object.fromEntries(JSON.parse(antigravityReleases).map((pin) => [pin.sha256, pin]));
+  const releases = Object.fromEntries(Object.values(pins).filter(({ url }) => url)
+    .map((pin) => [pin.platform, pin]));
+  run('/usr/bin/python3', ['-I', '-c', antigravityRuntime, 'provision', JSON.stringify({
+    binary: path.join(root, 'agy'), home: path.join(root, 'home'), pins, releases,
+  })]);
 }
 
 function gatewayFrame(origin, request, type) {
@@ -444,6 +459,19 @@ async function setup() {
       'TIGHTBEAM_DEFAULT_CONTEXT', 'TIGHTBEAM_CREDENTIALS_DIRECTORY', 'CODEX_PATH']) {
       if (env[key]) variables[key] = env[key];
     }
+    const antigravity = Object.fromEntries([
+      'TIGHTBEAM_ANTIGRAVITY_INTERACTIVE', 'TIGHTBEAM_ANTIGRAVITY_CLI', 'TIGHTBEAM_ANTIGRAVITY_NATIVE_HOME',
+    ].flatMap((key) => {
+      const value = env[key] ?? receipt?.antigravity?.[key];
+      return value ? [[key, value]] : [];
+    }));
+    if (antigravity.TIGHTBEAM_ANTIGRAVITY_INTERACTIVE === 'true' &&
+      Boolean(antigravity.TIGHTBEAM_ANTIGRAVITY_CLI) !== Boolean(antigravity.TIGHTBEAM_ANTIGRAVITY_NATIVE_HOME)) {
+      throw new Error('Set both Antigravity legacy paths or let Tightbeam manage both.');
+    }
+    const antigravityChanged = JSON.stringify(receipt?.antigravity ?? {}) !== JSON.stringify(antigravity);
+    const antigravityOptIn = env.TIGHTBEAM_ANTIGRAVITY_INTERACTIVE === 'true';
+    Object.assign(variables, antigravity);
 
     const gatewayActive = gateway.active();
     const startGateway = !gatewayActive || !gateway.enabled();
@@ -459,14 +487,14 @@ async function setup() {
       }, chatCurrent);
     const writeChat = chatConfigChanged || !fs.existsSync(chat.file) || receipt?.chatOrigin !== chatOrigin || writeChatMap;
     const startChat = !chatActive || !chat.enabled();
-    const providers = providerActions(host);
+    const providers = providerActions(host, variables, antigravityChanged ? undefined : receipt);
     const enabledProviders = providers.filter(({ enabled }) => enabled);
     const withoutKeys = providers.filter(({ key, needed, subscription, daemon_credential, endpoint }) =>
       needed && !env[key] && !endpoint &&
       !(daemon_credential && env.TIGHTBEAM_CREDENTIALS_DIRECTORY) &&
       !(subscription && process.stdin.isTTY));
     const eligible = providers.filter((provider) => !withoutKeys.includes(provider));
-    const pending = eligible.filter(({ needed }) => needed);
+    const pending = eligible.filter(({ needed, native }) => needed && (!native || antigravityOptIn));
     const onboardingEnv = {
       ...env,
       TIGHTBEAM_CHAT_URL: chatUrl,
@@ -490,7 +518,7 @@ async function setup() {
     const readiness = !receipt?.ready || versionChanged;
     const codexDisabled = sandboxUnavailable && !namespaceFix;
     const writeGateway = !fs.existsSync(gateway.file) || upgrade || receipt?.advertised !== advertised ||
-      versionChanged || receipt?.codexDisabled !== codexDisabled || namespaceFix;
+      versionChanged || receipt?.codexDisabled !== codexDisabled || namespaceFix || antigravityChanged;
     const appArmor = namespaceFix && needsAppArmor;
     const sysctlKey = namespaceFix && usernsLimit;
     const lingering = !mac && command('loginctl', ['show-user', account.username, '--property=Linger', '--value']).stdout?.trim() === 'yes';
@@ -501,6 +529,7 @@ async function setup() {
     const notes = [];
     const add = (when, text) => { if (when) install.push(text); };
     const missing = ['git', 'npm', 'curl', 'tar'].filter((name) => !available(name));
+    if (enabledProviders.some(({ native }) => native) && !fs.existsSync('/usr/bin/python3')) missing.push('/usr/bin/python3');
     if (!enabledProviders.length) {
       const binaries = registry.filter(({ enabled, setup_order }) => enabled !== false && setup_order != null)
         .sort((a, b) => a.setup_order - b.setup_order)
@@ -517,6 +546,9 @@ async function setup() {
     add(stageQuick, 'Copy the verified Tightbeam package to a stable location in your home directory.');
     add(stage, 'Verify and stage the Tightbeam release under /opt/tightbeam and select it for the system service.');
     add(appArmor, 'Grant bubblewrap access to user namespaces through its AppArmor profile.');
+    const provisionNative = antigravityOptIn && !variables.TIGHTBEAM_ANTIGRAVITY_CLI &&
+      enabledProviders.some(({ native }) => native);
+    add(provisionNative, 'Download and verify the pinned Antigravity CLI from storage.googleapis.com.');
     add(namespaceFix && !appArmor && sysctlKey, `Enable Linux user namespaces through ${sysctlKey} for the Codex sandbox.`);
     if (sandboxUnavailable && !appArmor && !sysctlKey) {
       const installBubblewrap = !bwrap ? ' An administrator also needs to install bubblewrap.' : '';
@@ -543,7 +575,10 @@ async function setup() {
     add(linkCli, `Expose the Tightbeam command at ${commandLink}.`);
     add(needsPair, `Pair this computer and create the first Tightbeam administrator for ${account.username}.`);
     for (const { provider } of pending) add(true, `Set up your ${provider} credential for agent turns.`);
-    for (const { provider, key } of withoutKeys) notes.push(`Skip ${provider} credential setup until you provide ${key}.`);
+    for (const { provider, key, native } of withoutKeys) {
+      notes.push(native ? `Run tightbeam onboard ${provider} in a terminal to sign in.` :
+        `Skip ${provider} credential setup until you provide ${key}.`);
+    }
     add(needsMain, 'Create your main Tightbeam conversation.');
     add(installChatPackage, 'Download and verify the published Tightbeam Chat package.');
     add(enableLinger, 'Try to keep your Tightbeam user services running after sign-out with loginctl enable-linger.');
@@ -567,6 +602,17 @@ async function setup() {
     }
 
     fs.mkdirSync(base, { recursive: true, mode: 0o700 });
+    let nativeUnavailable = false;
+    if (provisionNative) {
+      try {
+        provisionAntigravity();
+      } catch {
+        const message = 'Could not download or verify the pinned Antigravity CLI from storage.googleapis.com.';
+        if (!eligible.some(({ enabled, native }) => enabled && !native)) throw new Error(message);
+        nativeUnavailable = true;
+        console.error(`${message} Continuing with the other available harnesses.`);
+      }
+    }
     const state = { ...receipt, mode: receipt?.mode ?? mode, host, port };
     const save = () => {
       const temporary = `${receiptPath}.${process.pid}`;
@@ -609,7 +655,8 @@ async function setup() {
         variables[namespaceProvider.namespaceEnv] = 'true';
         console.error('Codex is disabled on this machine because its sandbox is unavailable.');
       }
-      const usable = eligible.filter(({ namespaceEnv }) => !namespaceEnv || !sandboxUnavailable || (namespaceFix && !disableCodex));
+      const usable = eligible.filter(({ namespaceEnv, native }) => !(native && nativeUnavailable) &&
+        (!namespaceEnv || !sandboxUnavailable || (namespaceFix && !disableCodex)));
       const usableEnabled = usable.filter(({ enabled }) => enabled);
       const replaceCodexDefault = disableCodex &&
         (!variables.TIGHTBEAM_DEFAULT_HARNESS || variables.TIGHTBEAM_DEFAULT_HARNESS === namespaceProvider.harness);
@@ -644,7 +691,9 @@ async function setup() {
       Object.assign(state, {
         mode, version, advertised, tag, codexDisabled: disableCodex,
         defaultHarness: variables.TIGHTBEAM_DEFAULT_HARNESS,
+        antigravity,
       });
+      if (antigravityChanged) state.nativeOnboarded = {};
       save();
       removedQuick = false;
 
@@ -661,7 +710,7 @@ async function setup() {
         save();
         fs.writeFileSync(credentials, result.token, { flag: 'wx', mode: 0o600 });
       }
-      for (const { provider, key, endpoint, daemon_credential, subscription } of pending) {
+      for (const { harness, provider, key, endpoint, daemon_credential, subscription, native } of pending) {
         if (!usable.some((item) => item.provider === provider)) continue;
         const onboard = ['onboard', provider, '--as-user', state.admin];
         if (endpoint) {
@@ -674,6 +723,10 @@ async function setup() {
             run(cli, [...onboard, '--daemon-credential'], { cwd: home });
           } else {
             run(cli, onboard, { cwd: home });
+          }
+          if (native) {
+            (state.nativeOnboarded ??= {})[harness] = true;
+            save();
           }
         } catch (error) {
           if (!env[key] && subscription && usableEnabled.length === 1) {

@@ -169,5 +169,17 @@ defmodule Tightbeam.RuleRuntime do
     end
   end
 
+  @doc """
+  Owe a matched filing remedy as a follow-up row. With follow-up data rows
+  switched on it is written as data; otherwise as the closure row it has
+  always been.
+  """
+  @spec enqueue_remedy_in_txn(DB.Txn.t(), map(), map()) :: :ok
+  def enqueue_remedy_in_txn(%DB.Txn{} = txn, rule, call) do
+    if Tightbeam.FeatureFlags.follow_up_data_rows?(),
+      do: Tightbeam.FilingRemedy.Data.enqueue_in_txn(txn, rule, call),
+      else: Tightbeam.FilingRemedy.enqueue_in_txn(txn, rule, call)
+  end
+
   defp callbacks, do: :persistent_term.get(@persist_key, nil)
 end

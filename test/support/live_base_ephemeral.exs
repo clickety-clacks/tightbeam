@@ -32,8 +32,8 @@ defmodule EphemeralRuntime do
         Org.create(db, %{
           session_key: key,
           display_name: key,
-          owner_user_id: "flynn",
-          origin: "user:flynn",
+          owner_user_id: "carla",
+          origin: "user:carla",
           archetype: "default",
           host: "testhost",
           harness: "claude",
@@ -85,7 +85,7 @@ defmodule EphemeralRuntime do
           Ledger.enqueue(db, %{
             session_key: "helper",
             message_id: message.id,
-            origin: "user:flynn",
+            origin: "user:carla",
             prompt: "split assistant messages"
           })
 

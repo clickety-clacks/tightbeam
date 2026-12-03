@@ -38,14 +38,14 @@ defmodule Tightbeam.VerificationPapertrailTest do
     :ok = Tightbeam.Schema.ensure_all(db)
 
     {:ok, _} =
-      DB.query(db, "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('flynn', 1, 1)")
+      DB.query(db, "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('carla', 1, 1)")
 
     holder = session(db, "vp-coder", "agentic-engineering.coder", "claude", "anthropic")
 
     reviewer =
       session(db, "vp-reviewer", "agentic-engineering.reviewer-code", "codex", "openai")
 
-    Roles.create!(db, "reviewer-code", "flynn", reviewer.session_key)
+    Roles.create!(db, "reviewer-code", "carla", reviewer.session_key)
 
     start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
@@ -87,7 +87,7 @@ defmodule Tightbeam.VerificationPapertrailTest do
   # `rules/`.
   defp learn_engineering_rules!(ctx) do
     assert {:ok, _revision} =
-             Identity.learn!(ctx.base_dir, "agentic-engineering", "flynn")
+             Identity.learn!(ctx.base_dir, "agentic-engineering", "carla")
 
     for file <- ["engineering.toml", "verification.toml"] do
       path = delivered_rule_path!(ctx.base_dir, "rules/#{file}")
@@ -114,7 +114,7 @@ defmodule Tightbeam.VerificationPapertrailTest do
   defp reviewed_clean_assignment(ctx) do
     item =
       WorkItems.__handle__(ctx.db, "work-item-create", %{
-        principal: {:user, "flynn"},
+        principal: {:user, "carla"},
         params: %{title: "papertrail #{System.unique_integer([:positive])}", is_bug: false}
       })
 
@@ -283,7 +283,7 @@ defmodule Tightbeam.VerificationPapertrailTest do
 
     item =
       WorkItems.__handle__(ctx.db, "work-item-create", %{
-        principal: {:user, "flynn"},
+        principal: {:user, "carla"},
         params: %{title: "non-code report #{System.unique_integer([:positive])}", is_bug: false}
       })
 
@@ -394,7 +394,7 @@ defmodule Tightbeam.VerificationPapertrailTest do
 
     item =
       WorkItems.__handle__(ctx.db, "work-item-create", %{
-        principal: {:user, "flynn"},
+        principal: {:user, "carla"},
         params: %{title: "escalation gate", is_bug: false}
       })
 
@@ -407,7 +407,7 @@ defmodule Tightbeam.VerificationPapertrailTest do
                attest_call(ctx.holder.session_key, work.id, "completion")
              )
 
-    assert {:ok, [["open", "flynn"]]} =
+    assert {:ok, [["open", "carla"]]} =
              DB.query(
                ctx.db,
                "SELECT status, ownerUserId FROM decision_requests WHERE id = ?1",
@@ -430,7 +430,7 @@ defmodule Tightbeam.VerificationPapertrailTest do
 
     item =
       WorkItems.__handle__(ctx.db, "work-item-create", %{
-        principal: {:user, "flynn"},
+        principal: {:user, "carla"},
         params: %{title: "neutral work", is_bug: false}
       })
 
@@ -498,8 +498,8 @@ defmodule Tightbeam.VerificationPapertrailTest do
   defp assign(ctx, holder_key, work_item_id, subject, opts \\ []) do
     Assignments.__handle__(ctx.db, "assign", %{
       verb: "assign",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: holder_key,
       target_role: nil,
       role_fallback: false,
@@ -592,8 +592,8 @@ defmodule Tightbeam.VerificationPapertrailTest do
       session_key: key,
       display_name: key,
       kind: "custom",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: archetype,
       host: "lab1",
       harness: harness,

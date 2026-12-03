@@ -3,6 +3,35 @@ defmodule Tightbeam.Acp.ConnTest do
 
   alias Tightbeam.Acp.Conn
 
+  test "an unsuccessful launch-exit receipt lookup logs a safe diagnostic" do
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert Conn.launch_exit(self(), 100) == nil
+      end)
+
+    assert log =~
+             "ACP launch-exit receipt unavailable (calling_self): process attempted to call itself"
+
+    refute log =~ inspect(self())
+  end
+
+  test "a shutdown retains its class without the launch-exit reason payload" do
+    conn =
+      spawn(fn ->
+        receive do
+          {:"$gen_call", _from, :launch_exit} -> exit({:shutdown, "private-shutdown-marker"})
+        end
+      end)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert Conn.launch_exit(conn, 1_000) == nil
+      end)
+
+    assert log =~ "ACP launch-exit receipt unavailable (shutdown): process shut down"
+    refute log =~ "private-shutdown-marker"
+  end
+
   # Scripted fake adapter (node, same protocol as the TS fakes): responds to
   # initialize/echo/fail; "never" never answers; "slow" answers after a delay;
   # emits a notification on ping.me; issues a permission request on ask.back;

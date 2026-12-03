@@ -57,11 +57,51 @@ defmodule Tightbeam.LiveBaseAdmissionTest do
     admission = Tightbeam.LiveBaseAdmission.prepare!(ctx.base, ctx.options)
     File.write!(Path.join(ctx.payload, "priv/rule"), "changed-before-write")
 
-    assert_raise Tightbeam.LiveBaseAdmission.Refusal, ~r/payload_manifest_mismatch/, fn ->
-      Tightbeam.LiveBaseAdmission.revalidate!(admission)
-    end
+    log =
+      capture_log(fn ->
+        assert_raise Tightbeam.LiveBaseAdmission.Refusal, ~r/payload_manifest_mismatch/, fn ->
+          Tightbeam.LiveBaseAdmission.revalidate!(admission)
+        end
+      end)
 
+    assert_warning_once(log)
+    assert log =~ "payload_manifest_mismatch"
     refute File.exists?(ctx.base)
+  end
+
+  test "unreadable manifest retains its errno once for each admitted observation", ctx do
+    manifest = Path.join(ctx.payload, "build-manifest.json")
+    readable = Tightbeam.LiveBaseAdmission.prepare!(ctx.base, ctx.options)
+
+    File.chmod!(manifest, 0o000)
+
+    try do
+      assert File.read(manifest) == {:error, :eacces}
+
+      startup_log =
+        capture_log(fn ->
+          unreadable = Tightbeam.LiveBaseAdmission.prepare!(ctx.base, ctx.options)
+          assert unreadable.manifest_observation == {:unreadable, :eacces}
+          assert Tightbeam.LiveBaseAdmission.revalidate!(unreadable) == unreadable
+        end)
+
+      changed_log =
+        capture_log(fn ->
+          assert_raise Tightbeam.LiveBaseAdmission.Refusal, fn ->
+            Tightbeam.LiveBaseAdmission.revalidate!(readable)
+          end
+        end)
+
+      for log <- [startup_log, changed_log] do
+        assert_warning_once(log)
+        assert log =~ "manifest_file_unreadable: eacces"
+        refute log =~ ctx.payload
+      end
+
+      refute File.exists?(ctx.base)
+    after
+      File.chmod!(manifest, 0o600)
+    end
   end
 
   @tag :prewrite_revalidation
@@ -505,8 +545,31 @@ defmodule Tightbeam.LiveBaseAdmissionTest do
         end)
 
       assert_warning_once(log)
+      assert log =~ "payload_manifest_mismatch"
       refute File.exists?(ctx.base)
     end
+  end
+
+  test "invalid manifest JSON reports the safe decoder cause and preserves fresh admission",
+       ctx do
+    manifest_path = Path.join(ctx.payload, "build-manifest.json")
+    private_content = "synthetic-private-manifest-content"
+    File.write!(manifest_path, ~s({"private":"#{private_content}"))
+
+    log =
+      capture_log(fn ->
+        admission = LiveBaseAdmission.prepare!(ctx.base, ctx.options)
+        assert admission.stamp == :fresh
+        assert admission.manifest_status == :unverified
+        assert admission.manifest_problem == :mismatch
+        assert admission.identity == ctx.identity
+      end)
+
+    assert_warning_once(log)
+    assert log =~ "manifest_json_unexpected_end"
+    refute log =~ private_content
+    refute log =~ manifest_path
+    refute File.exists?(ctx.base)
   end
 
   test "unknown schema refuses read-only without changing database inventory", ctx do

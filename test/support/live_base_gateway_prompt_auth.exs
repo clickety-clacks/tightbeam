@@ -31,8 +31,8 @@ defmodule GuardPromptAuth do
       Org.create(db, %{
         session_key: "k1",
         display_name: "Main",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "claude",
@@ -93,7 +93,7 @@ defmodule GuardPromptAuth do
           {:ok, _ref, nil} =
             ConnRegistry.register(exact_registry, %{
               pid: self(),
-              user_id: "flynn",
+              user_id: "carla",
               device_id: device,
               is_admin: false,
               subscriptions: MapSet.new(["chat"])
@@ -127,7 +127,7 @@ defmodule GuardPromptAuth do
     assert {_entries, :fresh} = ModelCatalog.get("testhost", "claude", ModelCatalog)
 
     assert :appended =
-             Gateway.deliver_prompt("k1", "user:flynn", "fail this turn",
+             Gateway.deliver_prompt("k1", "user:carla", "fail this turn",
                db: db,
                conn_registry: exact_registry,
                lane_manager: lane,

@@ -27,7 +27,7 @@ defmodule GuardClientWire do
 
   defp run_case(0, ctx) do
     {:ok, %{token: token}} =
-      SimClient.pair("127.0.0.1", ctx.port, device_id: "sim-j0", claimed_name: "Flynn")
+      SimClient.pair("127.0.0.1", ctx.port, device_id: "sim-j0", claimed_name: "Carla")
 
     {:ok, client} = SimClient.connect("127.0.0.1", ctx.port, token, device_id: "sim-j0")
 
@@ -47,7 +47,7 @@ defmodule GuardClientWire do
 
   defp run_case(2, ctx) do
     {:ok, %{token: token}} =
-      SimClient.pair("127.0.0.1", ctx.port, device_id: "sim-bad-id", claimed_name: "Flynn")
+      SimClient.pair("127.0.0.1", ctx.port, device_id: "sim-bad-id", claimed_name: "Carla")
 
     {:ok, client} = SimClient.connect("127.0.0.1", ctx.port, token, device_id: "sim-bad-id")
     watermark = SimClient.mark(client)

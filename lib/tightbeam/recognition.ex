@@ -4,7 +4,7 @@ defmodule Tightbeam.Recognition do
   require Logger
   alias Tightbeam.DB
   alias Tightbeam.DB.Txn
-  alias Tightbeam.Recognition.Kinds
+  alias Tightbeam.Recognition.{Failure, Kinds}
 
   defmodule Pending do
     @moduledoc false
@@ -50,6 +50,21 @@ defmodule Tightbeam.Recognition do
   )
   """
   @wait_index "CREATE INDEX pending_recognition_waits_fact ON pending_recognition_waits(kind,scope)"
+  # The last failed attempt of a pending row: when it failed, which attempt it
+  # was, the row's kind and an opaque reference to its source, and the class and code of the
+  # failure (see `Tightbeam.Recognition.Failure`). It goes with its row.
+  @failure_ddl """
+  CREATE TABLE pending_recognition_failures (
+    recognitionId TEXT PRIMARY KEY,
+    attempt INTEGER NOT NULL,
+    kind TEXT,
+    sourceRef TEXT,
+    errorClass TEXT NOT NULL,
+    errorCode TEXT,
+    failedAt INTEGER NOT NULL,
+    FOREIGN KEY (recognitionId) REFERENCES pending_recognition(id) ON DELETE CASCADE
+  )
+  """
   # A row whose kind this build does not know waits this long between checks.
   @unknown_kind_recheck_ms 60 * 60_000
   @max_attempts 5
@@ -57,7 +72,8 @@ defmodule Tightbeam.Recognition do
   def ensure_sqlite_schema(conn) do
     :ok = Exqlite.Sqlite3.execute(conn, @format_2_ddl)
     :ok = Exqlite.Sqlite3.execute(conn, @wait_ddl)
-    Exqlite.Sqlite3.execute(conn, @wait_index)
+    :ok = Exqlite.Sqlite3.execute(conn, @wait_index)
+    Exqlite.Sqlite3.execute(conn, @failure_ddl)
   end
 
   @doc false
@@ -194,6 +210,74 @@ defmodule Tightbeam.Recognition do
       {:ok, :ok} -> :ok
       {:error, error} -> raise error
     end
+  end
+
+  # The failure record is a new companion table. Nothing else changes, so the
+  # step only creates it. The table and its marker commit together.
+  @doc false
+  def apply_failure_record_upgrade(db, in_memory?, %{target: marker}) do
+    case DB.migration_transaction(db, :pending_recognition_failures, [], [], fn txn ->
+           case failure_record_state!(txn, in_memory?, marker) do
+             :applied ->
+               :ok
+
+             :missing ->
+               Txn.exec(txn, @failure_ddl)
+               mark_upgrade(txn, marker)
+
+             # A private in-memory database created the table with its
+             # connection, so only the marker is owed.
+             :unmarked ->
+               mark_upgrade(txn, marker)
+           end
+         end) do
+      {:ok, :ok} -> :ok
+      {:error, error} -> raise error
+    end
+  end
+
+  @doc """
+  Whether the failure record is in place (`:applied`) or still owed: no table
+  and no marker (`:missing`), or, in a private in-memory database, the table its
+  connection created without the marker (`:unmarked`). Any other table without
+  its marker, a marker without its table, or a table of another shape is
+  refused. The upgrade plan and boot both read the state here.
+  """
+  def failure_record_state!(txn, in_memory?, marker) do
+    marked? =
+      Txn.q(txn, "SELECT 1 FROM supervision_liveness_migrations WHERE migrationId=?1", [marker]) ==
+        [[1]]
+
+    present =
+      Txn.q(txn, "SELECT sql FROM sqlite_master WHERE name='pending_recognition_failures'")
+
+    current = String.trim_trailing(@failure_ddl)
+
+    case {marked?, present} do
+      {true, [[^current]]} ->
+        :applied
+
+      {false, [[^current]]} when in_memory? ->
+        :unmarked
+
+      {false, []} ->
+        :missing
+
+      {marked?, rows} ->
+        raise Tightbeam.Schema.ShapeError,
+          message:
+            "incompatible pending_recognition_failures: marked=#{marked?} definition=#{inspect(rows)}"
+    end
+  end
+
+  defp mark_upgrade(txn, marker) do
+    Txn.q(
+      txn,
+      "INSERT INTO supervision_liveness_migrations(migrationId,appliedAt,affectedRows,cause,principal) VALUES(?1,?2,0,'release_upgrade','process:tightbeam')",
+      [marker, now()]
+    )
+
+    :ok
   end
 
   @doc false
@@ -338,6 +422,31 @@ defmodule Tightbeam.Recognition do
     {id, inserted?}
   end
 
+  @doc """
+  The follow-up a commit stores. A caller that names a data kind with
+  `data_kind:` also passes the closure it has always stored. The kind is stored
+  when follow-up data rows are enabled (`TIGHTBEAM_FOLLOW_UP_DATA_ROWS`);
+  otherwise the closure and the remaining options are stored exactly as before.
+  An unknown kind name is refused before anything commits.
+  """
+  @spec follow_up(function() | module(), keyword()) :: {function() | module(), keyword()}
+  def follow_up(after_commit, opts) do
+    case Keyword.pop(opts, :data_kind) do
+      {nil, opts} ->
+        {after_commit, opts}
+
+      {name, opts} when is_binary(name) ->
+        case Kinds.fetch(name) do
+          {:ok, kind} -> {if(data_rows?(), do: kind, else: after_commit), opts}
+          :error -> raise ArgumentError, "#{inspect(name)} is not a registered follow-up kind"
+        end
+    end
+  end
+
+  # Read where it is used, as the feature-flag register describes; the register
+  # owns the setting's name, default and parsing.
+  defp data_rows?, do: Application.get_env(:tightbeam, :follow_up_data_rows, false) == true
+
   @doc false
   def inline_result(db, {:ok, %Pending{} = pending}, callback, opts, deadline),
     do: inline(db, pending, callback, opts, deadline)
@@ -354,9 +463,14 @@ defmodule Tightbeam.Recognition do
       {:ok, :settled} ->
         {:ok, pending.result}
 
-      _ ->
+      other ->
         if pid = worker(db), do: GenServer.cast(pid, :reschedule)
-        Logger.error("post-commit recognition failed; returning committed result")
+
+        Logger.error(
+          "post-commit recognition failed; returning committed result; " <>
+            "id=#{Failure.reference(pending.id)} #{outcome_fields(other)}"
+        )
+
         {:ok, pending.result}
     end
   end
@@ -370,9 +484,14 @@ defmodule Tightbeam.Recognition do
         if is_function(callback, 1) or is_function(callback, 3), do: finish(db, pending.id)
         {:ok, result}
 
-      {:error, _} ->
+      {:error, error} ->
         if pid = worker(db), do: GenServer.cast(pid, :reschedule)
-        Logger.error("post-commit recognition failed; returning committed result")
+
+        Logger.error(
+          "post-commit recognition failed; returning committed result; " <>
+            "id=#{Failure.reference(pending.id)} #{failure_fields(error)}"
+        )
+
         # No failure bookkeeping is needed here: the primary commit already
         # contains the retry row, including a bounded first retry time.
         {:ok, Keyword.get(opts, :fallback, &Function.identity/1).(pending.result)}
@@ -414,12 +533,12 @@ defmodule Tightbeam.Recognition do
   defp call_callback!(callback, txn, result) do
     callback.(txn, result)
   catch
-    kind, _reason when kind in [:throw, :exit] ->
-      raise DB.Error, message: "recognition callback #{kind}"
+    kind, reason when kind in [:throw, :exit] ->
+      Failure.raise!("callback-#{kind}", "recognition callback #{kind}", reason)
   end
 
-  defp recognized_result!({:error, _} = error, original) when error != original,
-    do: raise(DB.Error, message: "recognition returned an error")
+  defp recognized_result!({:error, reason} = error, original) when error != original,
+    do: Failure.raise!("returned-error", "recognition returned an error", reason)
 
   defp recognized_result!(result, _original), do: result
 
@@ -435,27 +554,107 @@ defmodule Tightbeam.Recognition do
   # transaction, carry out the work and settle the row. The inline attempt and
   # every retry run this same path from the stored bytes.
   defp settle(db, id, payload, deadline \\ nil) do
+    case safely(fn -> resolve!(payload) end) do
+      {:ok, module, version, facts} ->
+        if Kinds.outside_transaction?(module),
+          do: run_outside(db, id, module, version, facts),
+          else: replay_in_transaction(db, id, module, version, facts, deadline)
+
+      {:unknown, _kind, _version, _source} = unknown ->
+        {:ok, unknown}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp replay_in_transaction(db, id, module, version, facts, deadline) do
     safely(fn ->
-      case resolve!(payload) do
-        {:ok, module, version, facts} ->
-          transaction = fn txn ->
-            [[1]] = Txn.q(txn, "SELECT 1 FROM pending_recognition WHERE id=?1", [id])
-            settle_in_txn(txn, id, replay!(module, txn, version, facts))
-          end
-
-          if deadline,
-            do: DB.transaction_until(db, transaction, deadline),
-            else: DB.transaction(db, transaction)
-
-        unknown ->
-          {:ok, unknown}
+      transaction = fn txn ->
+        [[1]] = Txn.q(txn, "SELECT 1 FROM pending_recognition WHERE id=?1", [id])
+        settle_in_txn(txn, id, replay!(module, txn, version, facts))
       end
+
+      if deadline,
+        do: DB.transaction_until(db, transaction, deadline),
+        else: DB.transaction(db, transaction)
     end)
   end
 
+  # A handler that commits its own effects runs outside any transaction, under
+  # the same time limit as a format-1 callback that does, and the row settles
+  # afterwards in its own commit. A crash in between runs it again.
+  defp run_outside(db, id, module, version, facts) do
+    task = Task.async(fn -> safely(fn -> {:ok, module.run(db, id, version, facts)} end) end)
+
+    outcome =
+      case Task.yield(task, DB.call_timeout()) || Task.shutdown(task, :brutal_kill) do
+        {:ok, result} ->
+          result
+
+        # The handler's process ended without replying, for example by exiting
+        # normally: report how, not a timeout.
+        {:exit, reason} ->
+          {:error,
+           %Failure{
+             code: "task-exit",
+             cause: Failure.tag(reason),
+             message: "recognition task exited"
+           }}
+
+        nil ->
+          {:error, %DB.DeadlineExceeded{}}
+      end
+
+    case outcome do
+      {:ok, :ok} ->
+        # The work is done; if its row cannot be deleted, report the failure
+        # so the worker backs off instead of selecting the row again at once.
+        case finish(db, id) do
+          {:error, _} = error -> error
+          _ -> {:ok, :settled}
+        end
+
+      {:ok, {:await_fact, kind, scope}} when is_binary(kind) and is_binary(scope) ->
+        park(db, &await_fact_in_txn(&1, id, kind, scope))
+
+      {:ok, {:defer_until, when_ms}} when is_integer(when_ms) ->
+        park(db, &defer_in_txn(&1, id, when_ms))
+
+      # Only the outcome's tag is kept; its value can carry the row's facts.
+      {:ok, other} ->
+        {:error,
+         %Failure{
+           code: "unknown-outcome",
+           cause: Failure.tag(other),
+           message: "recognition replay returned an unknown outcome"
+         }}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp park(db, park_in_txn) do
+    case safely(fn ->
+           DB.transaction(db, fn txn ->
+             park_in_txn.(txn)
+             nudge_in_txn(txn)
+           end)
+         end) do
+      {:ok, _} -> {:ok, :settled}
+      {:error, _} = error -> error
+    end
+  end
+
+  # SQLite accepts any storage type in the payload column; only bytes can be
+  # data.
+  defp resolve!(payload) when not is_binary(payload),
+    do: Failure.raise!("malformed-data", "malformed pending recognition data")
+
   defp resolve!(payload) do
-    case JSON.decode!(payload) do
-      %{"kind" => kind, "kindVersion" => version, "source" => source, "facts" => facts}
+    case JSON.decode(payload) do
+      {:ok, %{"kind" => kind, "kindVersion" => version, "source" => source, "facts" => facts}}
       when is_binary(kind) and is_integer(version) and version > 0 and is_binary(source) and
              is_map(facts) ->
         case Kinds.fetch(kind) do
@@ -469,15 +668,15 @@ defmodule Tightbeam.Recognition do
         end
 
       _ ->
-        raise DB.Error, message: "malformed pending recognition data"
+        Failure.raise!("malformed-data", "malformed pending recognition data")
     end
   end
 
   defp replay!(module, txn, version, facts) do
     module.replay(txn, version, facts)
   catch
-    kind, _reason when kind in [:throw, :exit] ->
-      raise DB.Error, message: "recognition replay #{kind}"
+    kind, reason when kind in [:throw, :exit] ->
+      Failure.raise!("replay-#{kind}", "recognition replay #{kind}", reason)
   end
 
   defp settle_in_txn(txn, id, :ok) do
@@ -501,8 +700,13 @@ defmodule Tightbeam.Recognition do
     :settled
   end
 
-  defp settle_in_txn(_txn, _id, _outcome),
-    do: raise(DB.Error, message: "recognition replay returned an unknown outcome")
+  defp settle_in_txn(_txn, _id, outcome),
+    do:
+      Failure.raise!(
+        "unknown-outcome",
+        "recognition replay returned an unknown outcome",
+        outcome
+      )
 
   defp await_fact_in_txn(txn, id, kind, scope) do
     Txn.q(
@@ -532,8 +736,21 @@ defmodule Tightbeam.Recognition do
     # Retry deletion once without publishing again. If both deletes fail, later
     # replay is at least once, just as after a crash following publication.
     case delete.() do
-      {:ok, _} -> :ok
-      {:error, _} -> delete.()
+      {:ok, _} ->
+        :ok
+
+      {:error, error} ->
+        Logger.warning(
+          "pending recognition delete failed; retrying once; id=#{Failure.reference(id)} #{failure_fields(error)}"
+        )
+
+        with {:error, error} = failed <- delete.() do
+          Logger.error(
+            "pending recognition delete failed twice; it may replay; id=#{Failure.reference(id)} #{failure_fields(error)}"
+          )
+
+          failed
+        end
     end
   end
 
@@ -567,24 +784,31 @@ defmodule Tightbeam.Recognition do
 
   def handle_info(:check_misses, state) do
     if state.ready do
-      safely(fn ->
-        DB.background_pass(fn ->
-          case DB.query(
-                 state.db,
-                 "SELECT id, nextAt FROM pending_recognition WHERE flagged=0 AND nextAt<?1",
-                 [now() - 60_000]
-               ) do
-            {:ok, rows} ->
-              for [id, next_at] <- rows,
-                  do: Tightbeam.SchedulerMisses.record(:recognition, id, max(0, now() - next_at))
+      with {:error, error} <-
+             safely(fn ->
+               DB.background_pass(fn ->
+                 case DB.query(
+                        state.db,
+                        "SELECT id, nextAt FROM pending_recognition WHERE flagged=0 AND nextAt<?1",
+                        [now() - 60_000]
+                      ) do
+                   {:ok, rows} ->
+                     for [id, next_at] <- rows,
+                         do:
+                           Tightbeam.SchedulerMisses.record(
+                             :recognition,
+                             Failure.reference(id),
+                             max(0, now() - next_at)
+                           )
 
-              retry_pass(state)
+                     retry_pass(state)
 
-            {:error, error} ->
-              raise error
-          end
-        end)
-      end)
+                   {:error, error} ->
+                     raise error
+                 end
+               end)
+             end),
+           do: Logger.error("pending recognition miss check failed; #{failure_fields(error)}")
     end
 
     Process.send_after(self(), :check_misses, 180_000)
@@ -598,8 +822,11 @@ defmodule Tightbeam.Recognition do
     result = safely(fn -> DB.background_pass(fn -> retry_pass(state) end, :deferred) end)
     delay = if result in [:ok, nil], do: 0, else: 1_000
 
-    if match?({:error, _}, result),
-      do: Logger.error("pending recognition scan failed; retry deferred")
+    with {:error, error} <- result,
+         do:
+           Logger.error(
+             "pending recognition scan failed; retry deferred; #{failure_fields(error)}"
+           )
 
     {:noreply, schedule_retry(state, delay)}
   end
@@ -619,7 +846,11 @@ defmodule Tightbeam.Recognition do
 
         %{state | timer: timer, due_at: due_at}
 
-      {:error, _} ->
+      {:error, error} ->
+        Logger.warning(
+          "pending recognition schedule read failed; retrying in 1s; #{failure_fields(error)}"
+        )
+
         Process.send_after(self(), :reschedule, 1_000)
         state
     end
@@ -667,20 +898,18 @@ defmodule Tightbeam.Recognition do
         # without spending attempts. Every deferral is logged and counted on the
         # recognition event path, which `tightbeam doctor` reports, so a row
         # whose kind is never installed stays visible.
+        kept = kept_fields(kind, version, source)
+
         Logger.error(
-          "pending recognition kept for another build: id=#{id} kind=#{kind} " <>
-            "kindVersion=#{version} source=#{source}"
+          "pending recognition kept for another build; id=#{Failure.reference(id)} #{kept}"
         )
 
-        Tightbeam.SchedulerMisses.record(
-          :recognition,
-          "#{id} kept: kind=#{kind} kindVersion=#{version} source=#{source}"
-        )
+        Tightbeam.SchedulerMisses.record(:recognition, "#{Failure.reference(id)} kept: #{kept}")
 
         DB.transaction(db, &defer_in_txn(&1, id, now() + @unknown_kind_recheck_ms))
 
       {:error, error} ->
-        retry_failed(db, id, attempts, error)
+        retry_failed(db, id, attempts, error, data_label(payload))
     end
   end
 
@@ -690,7 +919,8 @@ defmodule Tightbeam.Recognition do
         {module, md5, callback, result, transitions, deliveries?} =
           :erlang.binary_to_term(payload)
 
-        if module.module_info(:md5) != md5, do: raise("recognition callback build changed")
+        if module.module_info(:md5) != md5,
+          do: Failure.raise!("build-changed", "recognition callback build changed")
 
         case retry_invoke(
                db,
@@ -720,11 +950,68 @@ defmodule Tightbeam.Recognition do
         finish(db, id)
 
       {:error, error} ->
-        retry_failed(db, id, attempts, error)
+        retry_failed(db, id, attempts, error, closure_label(payload))
     end
   end
 
-  defp retry_failed(db, id, attempts, error) do
+  # What a failed row is, for the attempt record: a data row's registered kind
+  # and an opaque reference to its source, or the loaded module a closure row's
+  # callback belongs to. Never the facts, the source text or captured values.
+  defp data_label(payload) when not is_binary(payload), do: %{kind: nil, source_ref: nil}
+
+  defp data_label(payload) do
+    case JSON.decode(payload) do
+      {:ok, %{"kind" => kind, "source" => source}} when is_binary(kind) and is_binary(source) ->
+        %{
+          kind: if(match?({:ok, _}, Kinds.fetch(kind)), do: kind, else: "unregistered"),
+          source_ref: Failure.digest("src", source)
+        }
+
+      _ ->
+        %{kind: nil, source_ref: nil}
+    end
+  end
+
+  defp closure_label(payload) do
+    case safely(fn -> :erlang.binary_to_term(payload) end) do
+      {module, _md5, _callback, _result, _transitions, _deliveries?} when is_atom(module) ->
+        %{
+          kind: "closure:" <> (Failure.loaded_module_name(module) || "unloaded"),
+          source_ref: nil
+        }
+
+      _ ->
+        %{kind: nil, source_ref: nil}
+    end
+  end
+
+  # Why a data row is kept for another build: a kind this build registers at a
+  # later version, or a kind it does not register. A registered kind is named;
+  # an unregistered kind and the source are opaque references, since another
+  # build or a caller wrote them.
+  defp kept_fields(kind, version, source) do
+    {code, kind_label} =
+      case Kinds.fetch(kind) do
+        {:ok, _module} -> {"later-kind-version", kind}
+        :error -> {"unknown-kind", Failure.digest("kind", kind)}
+      end
+
+    "code=#{code} kind=#{kind_label} kindVersion=#{version} source=#{Failure.digest("src", source)}"
+  end
+
+  # The sanitised class and code of a failure, for a log line.
+  defp failure_fields(error) do
+    %{class: class, code: code} = Failure.describe(error)
+    "class=#{class} code=#{code || "none"}"
+  end
+
+  # Why an inline data-row settlement did not settle: a failure, or a row kept
+  # because this build does not know its kind.
+  defp outcome_fields({:error, error}), do: failure_fields(error)
+  defp outcome_fields({:ok, _kept}), do: "class=recognition code=kept-unknown-kind"
+  defp outcome_fields(other), do: "class=recognition code=unknown-outcome:#{Failure.tag(other)}"
+
+  defp retry_failed(db, id, attempts, error, label) do
     case error do
       %Tightbeam.Wakes.RuleEvaluationUnavailable{} ->
         # Gateway law loads after schema activation. Keep the committed filing
@@ -742,15 +1029,53 @@ defmodule Tightbeam.Recognition do
       _ ->
         attempts = attempts + 1
         flagged = if attempts >= @max_attempts, do: 1, else: 0
-        Logger.error("pending recognition failed; attempt=#{attempts} flagged=#{flagged}")
+        %{class: class, code: code} = Failure.describe(error)
 
-        DB.transaction(db, fn txn ->
-          Txn.q(
-            txn,
-            "UPDATE pending_recognition SET attempts=?2,nextAt=?3,flagged=?4 WHERE id=?1",
-            [id, attempts, now() + trunc(:math.pow(2, attempts - 1)) * 1_000, flagged]
-          )
-        end)
+        fields =
+          "id=#{Failure.reference(id)} kind=#{label.kind || "unknown"} " <>
+            "source=#{label.source_ref || "none"} attempt=#{attempts}"
+
+        cause = "class=#{class} code=#{code || "none"}"
+
+        # The attempt count, the flag and the failure record commit together;
+        # the log reports only what committed.
+        result =
+          DB.transaction(db, fn txn ->
+            Txn.q(
+              txn,
+              "UPDATE pending_recognition SET attempts=?2,nextAt=?3,flagged=?4 WHERE id=?1",
+              [id, attempts, now() + trunc(:math.pow(2, attempts - 1)) * 1_000, flagged]
+            )
+
+            # Kept with the row, so a flagged row says why without the logs.
+            Txn.q(
+              txn,
+              """
+              INSERT INTO pending_recognition_failures
+                (recognitionId,attempt,kind,sourceRef,errorClass,errorCode,failedAt)
+              SELECT ?1,?2,?3,?4,?5,?6,?7 WHERE EXISTS (SELECT 1 FROM pending_recognition WHERE id=?1)
+              ON CONFLICT(recognitionId) DO UPDATE SET
+                attempt=excluded.attempt,kind=excluded.kind,sourceRef=excluded.sourceRef,
+                errorClass=excluded.errorClass,errorCode=excluded.errorCode,failedAt=excluded.failedAt
+              """,
+              [id, attempts, label.kind, label.source_ref, class, code, now()]
+            )
+          end)
+
+        case result do
+          {:ok, _} ->
+            Logger.error("pending recognition failed; #{fields} flagged=#{flagged} #{cause}")
+
+          {:error, record_error} ->
+            %{class: record_class, code: record_code} = Failure.describe(record_error)
+
+            Logger.error(
+              "pending recognition failed and the attempt was not recorded; #{fields} " <>
+                "#{cause} recordClass=#{record_class} recordCode=#{record_code || "none"}"
+            )
+        end
+
+        result
     end
   end
 
@@ -761,8 +1086,22 @@ defmodule Tightbeam.Recognition do
     task = Task.async(fn -> invoke(db, pending, callback) end)
 
     case Task.yield(task, DB.call_timeout()) || Task.shutdown(task, :brutal_kill) do
-      {:ok, result} -> result
-      _ -> {:error, %DB.DeadlineExceeded{}}
+      {:ok, result} ->
+        result
+
+      # The callback's process ended without replying, for example by exiting
+      # normally: report how, not a timeout. An abnormal exit of the linked
+      # task still stops the worker before this point, as it did before.
+      {:exit, reason} ->
+        {:error,
+         %Failure{
+           code: "task-exit",
+           cause: Failure.tag(reason),
+           message: "recognition task exited"
+         }}
+
+      nil ->
+        {:error, %DB.DeadlineExceeded{}}
     end
   end
 

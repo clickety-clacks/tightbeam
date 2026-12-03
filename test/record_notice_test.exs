@@ -1,6 +1,6 @@
 defmodule Tightbeam.RecordNoticeTest do
   @moduledoc """
-  Proofs for `EventLog.notice/5` (Flynn rulings 2026-08-03).
+  Proofs for `EventLog.notice/5` (operator rulings 2026-08-03).
 
   The bias being corrected: `[adapter recovered]` reached the chat while
   `adapter_down` reached a table no client reads. A notice is ONE call that
@@ -24,21 +24,21 @@ defmodule Tightbeam.RecordNoticeTest do
 
     :ok = ensure_all_schemas(db)
 
-    :ok = DB.execute(db, "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('flynn',0,1)")
+    :ok = DB.execute(db, "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('carla',0,1)")
 
-    create_session(db, Org.personal_session_key("flynn"), "Main")
+    create_session(db, Org.personal_session_key("carla"), "Main")
     create_session(db, "work", "Work")
 
-    %{db: db, registry: registry, main: Org.personal_session_key("flynn")}
+    %{db: db, registry: registry, main: Org.personal_session_key("carla")}
   end
 
   defp create_session(db, session_key, display_name) do
     Org.create(db, %{
       session_key: session_key,
       display_name: display_name,
-      kind: if(session_key == Org.personal_session_key("flynn"), do: "main", else: "custom"),
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      kind: if(session_key == Org.personal_session_key("carla"), do: "main", else: "custom"),
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "claude",
@@ -51,7 +51,7 @@ defmodule Tightbeam.RecordNoticeTest do
     {:ok, ref, _replaced} =
       ConnRegistry.register(registry, %{
         pid: self(),
-        user_id: "flynn",
+        user_id: "carla",
         device_id: device_id,
         is_admin: false,
         subscriptions: MapSet.new(["chat"])
@@ -152,7 +152,7 @@ defmodule Tightbeam.RecordNoticeTest do
   end
 
   test "a retired transaction audience stores one marker without a live push plan", ctx do
-    Org.retire(ctx.db, "work", "user:flynn", 1_000)
+    Org.retire(ctx.db, "work", "user:carla", 1_000)
     connect(ctx.registry, "d1")
 
     assert {:ok, []} =
@@ -220,7 +220,7 @@ defmodule Tightbeam.RecordNoticeTest do
     assert frame["attentionTier"] == 0
   end
 
-  ## Flynn ruling 2: no session is a log line, never a mailbox
+  ## operator ruling 2: no session is a log line, never a mailbox
 
   test "an audience with no session is logged and nothing is conjured for it", ctx do
     log =
@@ -247,7 +247,7 @@ defmodule Tightbeam.RecordNoticeTest do
   end
 
   test "a retired session is not an audience", ctx do
-    Org.retire(ctx.db, "work", "user:flynn", 1_000)
+    Org.retire(ctx.db, "work", "user:carla", 1_000)
 
     capture_log(fn ->
       :ok =
@@ -267,15 +267,15 @@ defmodule Tightbeam.RecordNoticeTest do
 
   test "an ambient audience lands in the named owner's main session", ctx do
     :ok =
-      EventLog.notice(ctx.db, "endpoint_not_provisioned", "eurisko", "ssh refused",
-        audience: {:ambient, "flynn"},
+      EventLog.notice(ctx.db, "endpoint_not_provisioned", "worker1", "ssh refused",
+        audience: {:ambient, "carla"},
         attention: :low,
-        message: "[host unreachable]\n\neurisko did not answer.",
+        message: "[host unreachable]\n\nworker1 did not answer.",
         conn_registry: ctx.registry
       )
 
     assert [marker] = Projection.list_after(ctx.db, ctx.main, nil, 10)
-    assert marker.content =~ "eurisko did not answer"
+    assert marker.content =~ "worker1 did not answer"
     assert Projection.list_after(ctx.db, "work", nil, 10) == []
   end
 

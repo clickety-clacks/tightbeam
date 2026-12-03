@@ -232,7 +232,8 @@ defmodule Tightbeam.StaleTurnSettlement do
            fn txn, result ->
              Tightbeam.Wakes.row_commit_in_txn(txn, [])
              result
-           end
+           end,
+           data_kind: "row-commit-effects"
          ) do
       {:ok, {:ok, result}} ->
         {publication, result} = Map.pop(result, :route_publication)

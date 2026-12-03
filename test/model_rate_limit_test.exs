@@ -26,7 +26,7 @@ defmodule Tightbeam.HarnessHealth.ModelRateLimitTest do
     start_supervised!({DB, path: ":memory:", name: db})
     :ok = Tightbeam.Schema.ensure_all(db)
 
-    main = Org.personal_session_key("flynn")
+    main = Org.personal_session_key("carla")
     session(db, main, "codex", "gpt-5", "main")
 
     sessions =
@@ -349,8 +349,8 @@ defmodule Tightbeam.HarnessHealth.ModelRateLimitTest do
       session_key: key,
       display_name: key,
       kind: kind,
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: harness,

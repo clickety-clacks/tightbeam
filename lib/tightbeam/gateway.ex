@@ -124,17 +124,17 @@ defmodule Tightbeam.Gateway do
   @spec children_after_preflight(config()) :: [Supervisor.child_spec() | {module(), term()}]
   def children_after_preflight(config) do
     DB.startup_wait(fn ->
-      {children, bind_owner} = build_runtime(config, :standalone)
+      {children, bind_owner} = build_runtime(config, :standalone, fn _ -> [] end)
       :ok = bind_owner.()
       children
     end)
   end
 
   @doc false
-  @spec runtime_after_preflight(config()) ::
+  @spec runtime_after_preflight(config(), (map() -> list())) ::
           {[Supervisor.child_spec() | {module(), term()}], (-> :ok)}
-  def runtime_after_preflight(config),
-    do: DB.startup_wait(fn -> build_runtime(config, :prepared) end)
+  def runtime_after_preflight(config, extra_children \\ fn _ -> [] end),
+    do: DB.startup_wait(fn -> build_runtime(config, :prepared, extra_children) end)
 
   @doc false
   def prepare_store_and_law!(config, before_schema \\ fn -> :ok end) do
@@ -155,7 +155,7 @@ defmodule Tightbeam.Gateway do
     StartupPhase.run(:enable_row_wait_recognition, fn -> Wakes.activate_wait_recognition(db) end)
   end
 
-  defp build_runtime(config, preparation) do
+  defp build_runtime(config, preparation, extra_children) do
     db = Map.get(config, :db, Tightbeam.DB)
     owner = GenServer.whereis(db)
     # The handler and lane closures need the same DB that this composition
@@ -224,6 +224,8 @@ defmodule Tightbeam.Gateway do
       defaults: defaults
     }
 
+    capacity_enabled = Map.get(config, :provider_accounts_enabled, false)
+
     router_deps =
       Map.merge(socket_deps, %{
         base_dir: config.base_dir,
@@ -231,6 +233,7 @@ defmodule Tightbeam.Gateway do
         cli_token: cli_token,
         diagnostic_scope: config[:diagnostic_scope] || %{},
         session_status: fn session_key -> session_status(session_key, db, config) end,
+        provider_accounts_enabled: capacity_enabled,
         adapter_coordinator: Tightbeam.AdapterCoordinator,
         setup_readiness: fn ->
           readiness =
@@ -297,7 +300,10 @@ defmodule Tightbeam.Gateway do
          {Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry},
          if(Tightbeam.PeopleMessages.enabled?(), do: Tightbeam.PeopleReadiness),
          {Task, fn -> DB.owed_work(fn -> HarnessHealth.resume_other_routes(db) end) end},
-         {Tightbeam.Firehose.Hub, name: Tightbeam.Firehose.Hub, db: db},
+         {Tightbeam.Firehose.Hub, name: Tightbeam.Firehose.Hub, db: db}
+       ] ++
+       extra_children.(adapter_config) ++
+       [
          # Ahead of Supervision and Bandit deliberately: both can reach a check-tier
          # statute, and the episode writer must already own the ordering before the first
          # evaluation runs. Explicitly a child rather than lazily started — a lazy start
@@ -451,7 +457,7 @@ defmodule Tightbeam.Gateway do
   Returns WHICH harnesses are installed, not merely that one is: the defaults a
   fresh org runs on are derived from what the box actually has, and throwing
   that away is why a codex-only machine defaulted to claude and claude-sonnet-5
-  (Flynn, 2026-08-04).
+  (the operator, 2026-08-04).
   """
   @spec preflight(config()) :: {:ok, [atom()]} | {:error, {:no_harness_cli, String.t()}}
   def preflight(config) do
@@ -1987,7 +1993,9 @@ defmodule Tightbeam.Gateway do
     |> compile_handler_specs!()
   end
 
-  @direct_state_classes ~w(message.created transition.recorded tool_call.started tool_call.ended wake.fired turn.started turn.ended artifact.archived artifact.released decision_request.consumed decision_request.superseded decision_request.updated)
+  # Classes the runtime emits itself, outside any verb's declared effects,
+  # derived from the state resource declaration (priv/state_resources.json).
+  @direct_state_classes Tightbeam.StateResourceContract.direct_state_classes()
 
   @doc false
   @spec compile_handler_specs!(map()) ::
@@ -2650,7 +2658,8 @@ defmodule Tightbeam.Gateway do
         fn txn, delivery ->
           Tightbeam.Wakes.row_commit_in_txn(txn, [])
           delivery
-        end
+        end,
+        data_kind: "row-commit-effects"
       )
 
     case result do
@@ -3688,17 +3697,26 @@ defmodule Tightbeam.Gateway do
         current_efforts =
           case runtime_model &&
                  Enum.find(catalog, &ModelCatalog.names_same_model?(&1, runtime_model)) do
-            nil -> []
+            nil ->
+              case runtime_model &&
+                     Tightbeam.KnownModels.Lookup.lookup(session.harness, runtime_model) do
+                %{"efforts" => efforts} when is_list(efforts) -> efforts
+                _ -> nil
+              end
+
             entry -> entry.efforts
           end
 
         reasoning_capability =
           case current_efforts do
-            [] ->
+            efforts when efforts in [nil, []] ->
               reason =
-                if is_nil(runtime_model),
-                  do: "current model is unknown",
-                  else: "current model has no effort tiers"
+                cond do
+                  is_nil(runtime_model) -> "current model is unknown"
+                  is_nil(efforts) and Tightbeam.FeatureFlags.known_models?() ->
+                    "current model effort tiers are unknown"
+                  true -> "current model has no effort tiers"
+                end
 
               unsupported.(reason)
 
@@ -3778,7 +3796,7 @@ defmodule Tightbeam.Gateway do
             setVerbosity: unsupported.("not supported"),
             canCancelCurrentRun: true,
             canChangeModel: enabled,
-            canChangeReasoning: current_efforts != [],
+            canChangeReasoning: current_efforts not in [nil, []],
             canChangeFastMode: fast_projection.fast_status == "known",
             canChangeVerbosity: false,
             readOnlyStatus: false
@@ -5052,7 +5070,7 @@ defmodule Tightbeam.Gateway do
 
             # A FAILED TURN FAILS. It does not freeze the session behind a
             # ruling. Adjudication — episodes, holds, an escalation ladder, a
-            # `tightbeam adjudicate` verb — was deleted 2026-08-05 (Flynn: "why
+            # `tightbeam adjudicate` verb — was deleted 2026-08-05 (the operator: "why
             # is the substrate making a model selection?"), because model choice
             # is judgment and judgment belongs to inference, not to a substrate
             # mechanism. The pattern spec said exactly that in its first
@@ -5097,7 +5115,7 @@ defmodule Tightbeam.Gateway do
             failure_publish = fn _terminal ->
               # THE ERROR MUST REACH THE CHAT. Every failed turn gets the marker
               # now; the adjudication path used to skip it because the brief was
-              # its message, and a failure that lost its brief showed Flynn
+              # its message, and a failure that lost its brief showed the operator
               # "agent progress interrupted" with no reason attached.
               append_turn_failed_marker(db, turn.session_key, error_sentence(reason))
 
@@ -7757,8 +7775,32 @@ defmodule Tightbeam.Gateway do
   defp apply_failure_text(%{"message" => message}) when is_binary(message), do: message
   defp apply_failure_text(reason), do: inspect(reason)
 
+  defp onboard_antigravity_result(config, params) do
+    machine = params[:machine] || Placement.local_host_name()
+
+    with true <-
+           params[:phase] == "begin" and params[:kind] == "subscription" and
+             is_nil(params[:source]),
+         {:ok, target} <- Placement.account_target(config, machine),
+         {:ok, result} <- Tightbeam.Harness.Antigravity.native_onboarding(target) do
+      Map.put(result, :machine, machine)
+    else
+      false ->
+        %{code: "invalid_message", message: "Antigravity uses its native terminal sign-in."}
+
+      {:error, :unknown_host} ->
+        %{code: "unknown_host", message: "unknown onboarding machine"}
+
+      {:error, denial} ->
+        denial
+    end
+  end
+
   defp onboard_result(config, %{params: %{provider: command} = params} = call) do
     case Harness.onboarding_provider(command) do
+      {_provider, "antigravity-native-login"} ->
+        onboard_antigravity_result(config, params)
+
       {provider, ceremony} ->
         case params[:phase] do
           phase when phase in ["begin", "finish", "cancel"] ->
@@ -13241,7 +13283,10 @@ defmodule Tightbeam.Gateway do
                   fn txn, result ->
                     unless result[:code], do: Tightbeam.Wakes.row_commit_in_txn(txn, [])
                     result
-                  end
+                  end,
+                  # No refusal records a row transition, so the data kind,
+                  # which runs every recorded transition, does the same work.
+                  data_kind: "row-commit-effects"
                 )
 
               if result[:code] do
@@ -14044,7 +14089,8 @@ defmodule Tightbeam.Gateway do
            fn txn, result ->
              Tightbeam.Wakes.row_commit_in_txn(txn, [])
              result
-           end
+           end,
+           data_kind: "row-commit-effects"
          ) do
       {:ok, :ok} ->
         :ok
@@ -14220,7 +14266,7 @@ defmodule Tightbeam.Gateway do
     end
   end
 
-  # THE INDICATOR IS DERIVED, NEVER NARRATED (Flynn's rule, 2026-08-04: "once a
+  # THE INDICATOR IS DERIVED, NEVER NARRATED (the operator's rule, 2026-08-04: "once a
   # message of any type is delivered and there are no more pending messages, that
   # typing indicator should be cleared"). One deterministic fact decides it — does
   # this session have a turn in 'queued' or 'running'? — read from the ledger, the
