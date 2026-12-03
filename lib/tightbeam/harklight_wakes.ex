@@ -1441,6 +1441,7 @@ defmodule Tightbeam.HarklightWakes do
        deferred_starts: %{},
        manual_starts: MapSet.new(),
        retry_timers: %{},
+       retry_actions: %{},
        recovery_checks: %{},
        recovery_owners: %{},
        outage_arms: %{},
@@ -1630,8 +1631,7 @@ defmodule Tightbeam.HarklightWakes do
   def handle_info({:retry_listener, handle, token, action}, state) do
     case Map.get(state.retry_timers, handle) do
       {_, ^token} ->
-        state = %{state | retry_timers: Map.delete(state.retry_timers, handle)}
-
+        state = cancel_retry(state, handle)
         {:noreply, project_pending_failure(state, handle, action)}
 
       _ ->
@@ -1959,6 +1959,10 @@ defmodule Tightbeam.HarklightWakes do
       {:set_attempt, next} ->
         own_recovery(manager, settings, handle, %{recovery | attempt: next})
 
+      {:retry_due, token, action} ->
+        send(manager, {:retry_listener, handle, token, action})
+        own_recovery(manager, settings, handle, recovery)
+
       {:arm_outage, episode, started, token} ->
         delay = max(0, started + settings.outage_notice_delay - settings.wall_now.())
         timer = Process.send_after(self(), {:outage_due, episode, token}, delay)
@@ -2011,7 +2015,10 @@ defmodule Tightbeam.HarklightWakes do
 
     case check do
       nil ->
-        state
+        case Map.fetch(state.retry_actions, handle) do
+          {:ok, action} -> schedule_listener_retry(state, handle, @feed_read_retry_delay, action)
+          :error -> state
+        end
 
       {_ref, gate, phase} ->
         :atomics.put(gate, 1, 1)
@@ -2027,7 +2034,7 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp stop_recovery_owner(state, handle) do
-    state = cancel_recovery_check(state, handle)
+    state = cancel_retry(state, handle)
 
     case Map.pop(state.recovery_owners, handle) do
       {nil, _} ->
@@ -2240,9 +2247,15 @@ defmodule Tightbeam.HarklightWakes do
 
   defp schedule_listener_retry(state, handle, delay, action) do
     state = cancel_retry(state, handle)
+    {owner, state} = find_recovery_owner(state, handle)
     token = make_ref()
-    timer = Process.send_after(self(), {:retry_listener, handle, token, action}, delay)
-    %{state | retry_timers: Map.put(state.retry_timers, handle, {timer, token})}
+    timer = Process.send_after(owner, {:retry_due, token, action}, delay)
+
+    %{
+      state
+      | retry_timers: Map.put(state.retry_timers, handle, {timer, token}),
+        retry_actions: Map.put(state.retry_actions, handle, action)
+    }
   end
 
   defp start_gone(state, handle) do
@@ -3479,7 +3492,7 @@ defmodule Tightbeam.HarklightWakes do
 
       {{timer, _}, timers} ->
         Process.cancel_timer(timer)
-        %{state | retry_timers: timers}
+        %{state | retry_timers: timers, retry_actions: Map.delete(state.retry_actions, handle)}
     end
   end
 
