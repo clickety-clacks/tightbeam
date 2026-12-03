@@ -29,7 +29,14 @@ fn waiting_for_admission(executable: &str, args: &[&str]) -> Running {
         .to_string_lossy()
         .into_owned();
     let mut child = Command::new(env!("CARGO_BIN_EXE_tightbeam"))
-        .args(["harklight-child", "--lock", &lock, "--", executable])
+        .args([
+            "harklight-child",
+            "--lock",
+            &lock,
+            "--admit-before-start",
+            "--",
+            executable,
+        ])
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -39,7 +46,7 @@ fn waiting_for_admission(executable: &str, args: &[&str]) -> Running {
     let mut output = BufReader::new(child.stdout.take().unwrap());
     let mut line = String::new();
     output.read_line(&mut line).unwrap();
-    assert_eq!(line, "TIGHTBEAM_CHILD_READY\n");
+    assert_eq!(line, "TIGHTBEAM_CHILD_LOCKED\n");
     Running {
         child,
         output,
@@ -56,6 +63,9 @@ fn start(script: &str) -> Running {
         .unwrap()
         .write_all(b"continue\n")
         .unwrap();
+    let mut line = String::new();
+    running.output.read_line(&mut line).unwrap();
+    assert_eq!(line, "TIGHTBEAM_CHILD_READY\n");
     running
 }
 

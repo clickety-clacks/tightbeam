@@ -4511,8 +4511,6 @@ defmodule Tightbeam.HarklightWakes do
               ready: false
             })
 
-          # The wrapper buffers forwarding until the registered child can capture.
-          true = Port.command(port, "continue\n")
           receive_lines(manager, port, handle, initial, [], feed)
         after
           close_listener_port(port)
@@ -4525,9 +4523,17 @@ defmodule Tightbeam.HarklightWakes do
 
   defp open_worker_feed(manager, feed, args) do
     if :atomics.get(feed.gate, 1) == 0 do
-      case HarklightAgent.open_feed(feed.handle, feed.executable, args, feed.child_opts) do
+      opts =
+        Keyword.put(feed.child_opts, :register_port, fn port ->
+          call_feed_manager(manager, {:listener_port, feed.handle, feed.token, port})
+        end)
+
+      case HarklightAgent.open_feed(feed.handle, feed.executable, args, opts) do
         {:ok, port, initial} ->
-          register_worker_port(manager, feed, port, initial)
+          {:ok, port, initial, feed.token}
+
+        {:error, "listener_fenced"} ->
+          {:error, :listener_fenced}
 
         {:error, reason} ->
           send_feed_result(manager, feed, failed_launch(reason))
@@ -4535,23 +4541,6 @@ defmodule Tightbeam.HarklightWakes do
       end
     else
       {:error, :listener_fenced}
-    end
-  end
-
-  defp register_worker_port(manager, feed, port, initial) do
-    try do
-      case call_feed_manager(manager, {:listener_port, feed.handle, feed.token, port}) do
-        :ok ->
-          {:ok, port, initial, feed.token}
-
-        {:error, "listener_fenced"} ->
-          close_listener_port(port)
-          {:error, :listener_fenced}
-      end
-    catch
-      :exit, reason ->
-        close_listener_port(port)
-        exit(reason)
     end
   end
 

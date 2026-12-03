@@ -6631,6 +6631,66 @@ defmodule Tightbeam.HarklightWakesTest do
     assert prompt =~ "[REDACTED:structured output]"
   end
 
+  for kind <- [:exec_refused, :agent_exit] do
+    @child_start_outcome kind
+
+    test "listener distinguishes #{kind} after port registration", %{db: db} do
+      fake_harklight_agent!("exit 1")
+
+      if @child_start_outcome == :exec_refused do
+        agent = System.find_executable("harklight-agent")
+        File.write!(agent, "#!#{agent}.missing\n")
+      end
+
+      manager = start_supervised!({HarklightWakes, db: db, sustain_retries: false})
+
+      expected =
+        if @child_start_outcome == :exec_refused, do: "listener_failed", else: "listener_stopped"
+
+      await_manager_state(manager, fn state ->
+        match?({:harklight_failure, ^expected, "listen", _}, state.failures[@handle]) or
+          match?({:harklight_failure, {^expected, _}, "listen", _}, state.failures[@handle])
+      end)
+
+      assert {:ok, [[error]]} = DB.query(db, "SELECT lastError FROM harklight_wake_handles")
+      assert String.starts_with?(error, expected <> ":")
+    end
+
+    test "managed command distinguishes #{kind} after port registration", %{db: db} do
+      fake_harklight_agent!("exit 1")
+      agent = System.find_executable("harklight-agent")
+
+      if @child_start_outcome == :exec_refused do
+        File.write!(agent, "#!#{agent}.missing\n")
+      end
+
+      parent = self()
+
+      listener = fn manager, handle, _ ->
+        result =
+          try do
+            {:exited, Tightbeam.HarklightChild.command({manager, handle, agent}, [])}
+          rescue
+            error in RuntimeError -> {:refused, Exception.message(error)}
+          end
+
+        send(parent, result)
+        receive do: (:hold -> :ok)
+      end
+
+      start_supervised!({HarklightWakes, db: db, listener: listener})
+
+      case @child_start_outcome do
+        :exec_refused ->
+          assert_receive {:refused, "Harklight child launch refused: " <> _},
+                         @manager_event_bound_ms
+
+        :agent_exit ->
+          assert_receive {:exited, {"", 1}}, @manager_event_bound_ms
+      end
+    end
+  end
+
   test "retirement and host movement fence new captures without losing old wakes", %{
     db: db,
     call: call,

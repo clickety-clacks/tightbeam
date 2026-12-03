@@ -27,6 +27,11 @@ defmodule Tightbeam.HarklightAgent do
   def launch_feed(manager, handle, executable, args) do
     with {:ok, token, opts} <-
            GenServer.call(manager, {:launch_child, handle}, @feed_admission_timeout) do
+      opts =
+        Keyword.put(opts, :register_port, fn port ->
+          GenServer.call(manager, {:listener_port, handle, token, port}, @feed_admission_timeout)
+        end)
+
       result = open_feed(handle, executable, args, opts)
 
       try do
