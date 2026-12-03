@@ -1449,15 +1449,23 @@ defmodule Tightbeam.HarnessHealth do
   end
 
   @doc "Record a failed temporary compaction on its actual route before trying another."
-  def observe_compactor_failure(db, %{
-        context_id: context_id,
-        harness: harness,
-        host: host,
-        model: model,
-        reason: reason,
-        observed_at: observed_at
-      }) do
-    attempt = JSON.encode!([context_id, harness])
+  def observe_compactor_failure(
+        db,
+        %{
+          context_id: context_id,
+          harness: harness,
+          host: host,
+          model: model,
+          reason: reason,
+          observed_at: observed_at
+        } = input
+      ) do
+    account_id = Map.get(input, :account_id)
+
+    attempt =
+      JSON.encode!(
+        if account_id, do: [context_id, harness, account_id], else: [context_id, harness]
+      )
 
     assessment =
       Harness.assess_failure(harness, reason, %{
