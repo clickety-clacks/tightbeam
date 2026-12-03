@@ -1916,6 +1916,9 @@ defmodule Tightbeam.HarklightWakes do
       owner_restart_exhausted?(state, handle) ->
         exhaust_worker_restarts(state, handle)
 
+      state.failures[handle] == :uncertain ->
+        project_pending_failure(state, handle, {:read_exit, :uncertain, action})
+
       match?({:unread_custody, _, _}, state.failures[handle]) ->
         {:unread_custody, status, ended?} = state.failures[handle]
         fallback = {status, state.wall_now.(), ended?}
@@ -1938,6 +1941,14 @@ defmodule Tightbeam.HarklightWakes do
       {:read_exit, fallback, action}
     )
   end
+
+  defp recover_exit_with_custody(state, handle, :uncertain, action, :clear) do
+    state = %{state | failures: Map.put(state.failures, handle, "listener_terminated")}
+    project_pending_failure(state, handle, action)
+  end
+
+  defp recover_exit_with_custody(state, handle, :uncertain, action, {:ok, evidence} = result),
+    do: recover_exit_with_custody(state, handle, {"listener_terminated", elem(evidence, 1), false}, action, result)
 
   defp recover_exit_with_custody(state, handle, fallback, action, result) do
     {status, at, ended?} = fallback
@@ -2202,11 +2213,11 @@ defmodule Tightbeam.HarklightWakes do
   defp persist_owner_hold(state, handle) do
     case Map.fetch(state.owner_holds, handle) do
       {:ok, observed_at} ->
-        db = state.db
+        %{db: db, custody_dir: dir} = state
 
         {:noreply, state} =
           read_listener_command(state, {:owner_hold, handle}, nil, fn ->
-            project_feed_failure(db, handle, {"listener_owner_crash_limit", observed_at, false})
+            write_owner_hold(db, dir, handle, observed_at)
           end)
 
         state
@@ -2214,6 +2225,28 @@ defmodule Tightbeam.HarklightWakes do
       :error ->
         state
     end
+  end
+
+  defp write_owner_hold(db, dir, handle, observed_at) do
+    fallback = {"listener_owner_crash_limit", observed_at, false}
+
+    {evidence, owns_intent?} =
+      case FeedCustody.pending(dir, handle) do
+        :clear ->
+          FeedCustody.remember(dir, handle, fallback)
+          FeedCustody.retry_write(dir, handle)
+          {fallback, true}
+
+        {:ok, {"listener_owner_crash_limit", _, _} = evidence} ->
+          {evidence, true}
+
+        _ ->
+          {fallback, false}
+      end
+
+    result = project_feed_failure(db, handle, evidence)
+    if owns_intent?, do: clear_projected_custody(dir, handle, result)
+    result
   end
 
   defp stop_recovery_owner(state, handle) do
@@ -3259,8 +3292,7 @@ defmodule Tightbeam.HarklightWakes do
 
   defp apply_feed_result(state, handle, _token, :uncertain) do
     # The next admission discovers the still-owned fence.
-    result = {:unread_custody, "listener_terminated", false}
-    %{state | failures: Map.put(state.failures, handle, result)}
+    %{state | failures: Map.put(state.failures, handle, :uncertain)}
   end
 
   defp apply_feed_result(state, handle, _token, {:unread_custody, status, ended?}) do
