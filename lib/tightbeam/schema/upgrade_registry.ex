@@ -33,11 +33,30 @@ defmodule Tightbeam.Schema.UpgradeRegistry do
   ]
 
   @doc false
-  def assemble!(legacy_edges) do
+  def assemble!(legacy_edges, boot_phases, steps \\ @steps) do
     [current | _] = legacy_admission = admission(legacy_edges)
-    ordered = order!(@steps, Map.put(@component_roots, :global, current))
+    ordered = order!(steps, Map.put(@component_roots, :global, current))
 
-    new_global_targets = for %{domain: :global, target: target} <- ordered, do: target
+    Enum.each(ordered, fn step ->
+      unless step.phase in boot_phases do
+        raise ArgumentError, "upgrade phase #{inspect(step.phase)} has no boot dispatch"
+      end
+    end)
+
+    legacy_stamps =
+      for {_id, predecessor, target, _ranks} <- legacy_edges,
+          stamp <- [predecessor, target],
+          into: MapSet.new(),
+          do: stamp
+
+    new_global_targets =
+      for %{domain: :global, target: target} <- ordered do
+        if MapSet.member?(legacy_stamps, target) do
+          raise ArgumentError, "registered global target reuses legacy stamp #{inspect(target)}"
+        end
+
+        target
+      end
 
     %{
       admission: Enum.reverse(new_global_targets, legacy_admission),

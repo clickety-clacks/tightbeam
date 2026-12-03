@@ -112,6 +112,24 @@ defmodule Tightbeam.SchemaUpgradeRegistryTest do
     end
   end
 
+  test "assembly rejects a registered global target already used by a legacy edge" do
+    [current, previous | _] = @previous_admission
+    edge = step(:reuses_predecessor, current, previous)
+
+    assert_raise ArgumentError, ~r/registered global target reuses legacy stamp/, fn ->
+      UpgradeRegistry.assemble!(Schema.legacy_upgrade_edges(), [:upgrade], [edge])
+    end
+  end
+
+  test "assembly rejects phases absent from boot dispatch" do
+    [current | _] = @previous_admission
+    edge = %{step(:unhandled, current, "new-stamp") | phase: :misspelled}
+
+    assert_raise ArgumentError, "upgrade phase :misspelled has no boot dispatch", fn ->
+      UpgradeRegistry.assemble!(Schema.legacy_upgrade_edges(), [:upgrade], [edge])
+    end
+  end
+
   defp step(id, predecessor, target) do
     %{
       id: id,

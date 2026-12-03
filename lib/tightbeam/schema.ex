@@ -2758,7 +2758,10 @@ defmodule Tightbeam.Schema do
      @attest_lifecycle_actor_shape, {3, nil}},
     {:holder_role, @attest_lifecycle_actor_shape, @holder_role_shape, {2, 1}}
   ]
-  @upgrade_registry Tightbeam.Schema.UpgradeRegistry.assemble!(@legacy_upgrade_edges)
+  @recognition_upgrade_phase :recognition_data_format
+  @upgrade_registry Tightbeam.Schema.UpgradeRegistry.assemble!(@legacy_upgrade_edges, [
+                      @recognition_upgrade_phase
+                    ])
 
   @doc false
   def legacy_upgrade_edges, do: @legacy_upgrade_edges
@@ -2921,7 +2924,9 @@ defmodule Tightbeam.Schema do
   def guard_compatible_stamps, do: @upgrade_registry.admission
 
   @doc false
-  def registered_upgrade_steps(phase), do: Map.get(@upgrade_registry.phases, phase, [])
+  def recognition_data_format_upgrades do
+    Map.get(@upgrade_registry.phases, @recognition_upgrade_phase, [])
+  end
 
   @doc false
   def qualify_guard_stamp!(admission, rows) do
