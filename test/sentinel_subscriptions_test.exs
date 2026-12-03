@@ -578,8 +578,8 @@ defmodule Tightbeam.SentinelSubscriptionsTest do
     )
 
     env = [
-      {"TIGHTBEAM_URL", "http://127.0.0.1:#{port}"},
-      {"TIGHTBEAM_TOKEN", token},
+      {"TIGHTBEAM_URL", nil},
+      {"TIGHTBEAM_TOKEN", nil},
       {"TIGHTBEAM_BASE_DIR", ctx.base},
       {"TIGHTBEAM_AS_PROCESS", nil}
     ]
@@ -654,6 +654,7 @@ defmodule Tightbeam.SentinelSubscriptionsTest do
     producer_env =
       env ++
         [
+          {"TIGHTBEAM_URL", "http://127.0.0.1:#{port}"},
           {"TIGHTBEAM_TOKEN", "route-fixture-token"},
           {"TIGHTBEAM_AS_PROCESS", "route-fixture"},
           {"PATH", bin <> ":" <> System.get_env("PATH")},

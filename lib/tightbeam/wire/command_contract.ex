@@ -319,10 +319,11 @@ defmodule Tightbeam.Wire.CommandContract do
       do: {:error, "#{verb}.exactlyOne: expected a list of groups"}
   end
 
-  @commands (case Parser.parse(File.read!(@path)) do
-               {:ok, commands} ->
-                 commands
-
+  # Each effect must name a class the state resource declaration declares.
+  @commands (with {:ok, commands} <- Parser.parse(File.read!(@path)),
+                  :ok <- Tightbeam.StateResourceContract.check_effects(commands) do
+               commands
+             else
                {:error, reason} ->
                  raise CompileError,
                    description: "priv/wire_commands.json is invalid: #{reason}"

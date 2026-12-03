@@ -1580,12 +1580,28 @@ fn identity_matches(
 }
 
 fn parse_start_time(seconds: &str, microseconds: &str) -> Result<ProcessStartTime, String> {
+    parse_start_time_with_diagnostics(seconds, microseconds, &mut io::stderr())
+}
+
+fn parse_start_time_with_diagnostics(
+    seconds: &str,
+    microseconds: &str,
+    stderr: &mut impl Write,
+) -> Result<ProcessStartTime, String> {
+    let mut invalid_component = |component, cause: std::num::ParseIntError| {
+        let _ = writeln!(
+            stderr,
+            "harness identity: invalid leader start time {component} ({:?})",
+            cause.kind()
+        );
+        "harness identity carries an invalid leader start time".to_owned()
+    };
     let seconds = seconds
         .parse::<libc::time_t>()
-        .map_err(|_| "harness identity carries an invalid leader start time".to_string())?;
+        .map_err(|cause| invalid_component("seconds", cause))?;
     let microseconds = microseconds
         .parse::<i32>()
-        .map_err(|_| "harness identity carries an invalid leader start time".to_string())?;
+        .map_err(|cause| invalid_component("microseconds", cause))?;
     Ok(ProcessStartTime {
         seconds,
         microseconds,
@@ -1633,6 +1649,25 @@ fn read_identity_authority(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_leader_start_time_preserves_refusal_and_reports_parse_category() {
+        for (seconds, microseconds, component) in [
+            ("private-seconds", "0", "seconds"),
+            ("0", "private-microseconds", "microseconds"),
+        ] {
+            let mut warning = Vec::new();
+            let result = parse_start_time_with_diagnostics(seconds, microseconds, &mut warning);
+            assert_eq!(
+                result,
+                Err("harness identity carries an invalid leader start time".to_owned())
+            );
+            assert_eq!(
+                String::from_utf8(warning).unwrap(),
+                format!("harness identity: invalid leader start time {component} (InvalidDigit)\n")
+            );
+        }
+    }
     use std::os::unix::fs::symlink;
 
     fn test_path(name: &str) -> std::path::PathBuf {

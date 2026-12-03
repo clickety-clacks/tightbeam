@@ -2526,26 +2526,50 @@ fn discover_with<F>(get_env: F, cwd: &Path, home_dir: &Path) -> Result<Endpoint,
 where
     F: Fn(&str) -> Option<String>,
 {
-    if let Some(endpoint) = discover_session_from(cwd)? {
+    if let Some(endpoint) = explicit_endpoint_with(&get_env)? {
         return Ok(endpoint);
     }
 
-    let url = get_env("TIGHTBEAM_URL").filter(|value| !value.is_empty());
-    let token = get_env("TIGHTBEAM_TOKEN").filter(|value| !value.is_empty());
-    if let (Some(base), Some(token)) = (url, token) {
-        return Ok(Endpoint {
-            base,
-            token,
-            origin: Origin::Named,
-        });
+    let session_root = get_env("TIGHTBEAM_SESSION_DISCOVERY_ROOT").map(PathBuf::from);
+    if let Some(endpoint) = discover_session_with_root(cwd, session_root.as_deref())? {
+        return Ok(endpoint);
     }
 
     let path = gateway_config_path(&get_env, home_dir);
     endpoint_from_gateway_file(&path)
 }
 
+fn explicit_endpoint_with<F>(get_env: F) -> Result<Option<Endpoint>, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let url = get_env("TIGHTBEAM_URL").filter(|value| !value.is_empty());
+    let token = get_env("TIGHTBEAM_TOKEN").filter(|value| !value.is_empty());
+    match (url, token) {
+        (Some(base), Some(token)) => Ok(Some(Endpoint {
+            base,
+            token,
+            origin: Origin::Named,
+        })),
+        (None, None) => Ok(None),
+        _ => Err(
+            "explicit gateway settings require both TIGHTBEAM_URL and TIGHTBEAM_TOKEN".to_owned(),
+        ),
+    }
+}
+
 fn discover_session_from(cwd: &Path) -> Result<Option<Endpoint>, String> {
+    let root = std::env::var_os("TIGHTBEAM_SESSION_DISCOVERY_ROOT").map(PathBuf::from);
+    discover_session_with_root(cwd, root.as_deref())
+}
+
+fn discover_session_with_root(cwd: &Path, root: Option<&Path>) -> Result<Option<Endpoint>, String> {
     for directory in cwd.ancestors() {
+        // A test run may live under a real session. Never search outside its root,
+        // including when a child changes cwd to a temporary directory elsewhere.
+        if root.is_some_and(|root| !directory.starts_with(root)) {
+            break;
+        }
         let path = directory.join(".tightbeam-session");
         if !path.exists() {
             continue;
@@ -4326,7 +4350,11 @@ pub fn run(command: Command) -> Result<(), String> {
         move || {
             if session_identity {
                 let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-                discover_session_from(&cwd)?.ok_or_else(|| identity_required(&cwd))
+                if let Some(endpoint) = explicit_endpoint_with(|name| std::env::var(name).ok())? {
+                    Ok(endpoint)
+                } else {
+                    discover_session_from(&cwd)?.ok_or_else(|| identity_required(&cwd))
+                }
             } else {
                 discover()
             }
@@ -4882,7 +4910,14 @@ fn print_current_session_identity() -> Result<(), String> {
 }
 
 fn current_session_key_from(cwd: &Path) -> Result<String, String> {
+    let root = std::env::var_os("TIGHTBEAM_SESSION_DISCOVERY_ROOT").map(PathBuf::from);
     for directory in cwd.ancestors() {
+        if root
+            .as_deref()
+            .is_some_and(|root| !directory.starts_with(root))
+        {
+            break;
+        }
         let path = directory.join(".tightbeam-session");
         match fs::symlink_metadata(&path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -7839,11 +7874,10 @@ mod tests {
         ] {
             assert_eq!(
                 discover_with(|name| incomplete.get(name).cloned(), &root, &root),
-                Ok(Endpoint {
-                    base: "http://127.0.0.1:4321".to_owned(),
-                    token: "configured".to_owned(),
-                    origin: Origin::Provisioned,
-                })
+                Err(
+                    "explicit gateway settings require both TIGHTBEAM_URL and TIGHTBEAM_TOKEN"
+                        .to_owned()
+                )
             );
         }
 
@@ -8011,7 +8045,7 @@ mod tests {
     }
 
     #[test]
-    fn discovery_walks_up_to_the_nearest_session_file_before_env_or_gateway() {
+    fn explicit_endpoint_precedes_sessions_and_sessions_precede_gateway() {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -8047,8 +8081,21 @@ mod tests {
                 configured.display().to_string(),
             ),
         ]);
+        let expected = Endpoint {
+            base: "https://env-gateway".to_owned(),
+            token: "env-token".to_owned(),
+            origin: Origin::Named,
+        };
         assert_eq!(
             discover_with(|name| env.get(name).cloned(), &cwd, &root),
+            Ok(expected.clone())
+        );
+        let session_env = HashMap::from([(
+            "TIGHTBEAM_HOME".to_owned(),
+            configured.display().to_string(),
+        )]);
+        assert_eq!(
+            discover_with(|name| session_env.get(name).cloned(), &cwd, &root),
             Ok(Endpoint {
                 base: "https://nearest-session".to_owned(),
                 token: "nearest-token".to_owned(),
@@ -8056,8 +8103,49 @@ mod tests {
             })
         );
 
+        for marker in [
+            r#"{"url":"https://nearest-session","token":"nearest-token"}"#,
+            "{",
+        ] {
+            fs::write(ancestor.join("work").join(".tightbeam-session"), marker).unwrap();
+            for variable in ["TIGHTBEAM_URL", "TIGHTBEAM_TOKEN"] {
+                let partial = HashMap::from([(variable.to_owned(), "explicit".to_owned())]);
+                assert_eq!(
+                    discover_with(|name| partial.get(name).cloned(), &cwd, &root),
+                    Err(
+                        "explicit gateway settings require both TIGHTBEAM_URL and TIGHTBEAM_TOKEN"
+                            .to_owned()
+                    )
+                );
+            }
+        }
+
         fs::write(ancestor.join("work").join(".tightbeam-session"), "{").unwrap();
-        let error = discover_with(|name| env.get(name).cloned(), &cwd, &root).unwrap_err();
+        assert_eq!(
+            discover_with(|name| env.get(name).cloned(), &cwd, &root),
+            Ok(expected)
+        );
+        let bounded_env = HashMap::from([
+            (
+                "TIGHTBEAM_HOME".to_owned(),
+                configured.display().to_string(),
+            ),
+            (
+                "TIGHTBEAM_SESSION_DISCOVERY_ROOT".to_owned(),
+                cwd.display().to_string(),
+            ),
+        ]);
+        for directory in [&cwd, &configured] {
+            assert_eq!(
+                discover_with(|name| bounded_env.get(name).cloned(), directory, &root),
+                Ok(Endpoint {
+                    base: "http://127.0.0.1:4321".to_owned(),
+                    token: "configured".to_owned(),
+                    origin: Origin::Provisioned
+                })
+            );
+        }
+        let error = discover_with(|name| session_env.get(name).cloned(), &cwd, &root).unwrap_err();
         assert!(error.starts_with("malformed session file"));
         assert!(
             error.contains(

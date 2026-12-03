@@ -314,7 +314,10 @@ defmodule Tightbeam.CliIntegrationTest do
           {:args, args ++ flags},
           {:env,
            Enum.map(env, fn {key, value} ->
-             {String.to_charlist(key), String.to_charlist(value)}
+             # Automatic session identity uses the fixture marker; an explicit
+             # organization endpoint must win even when cwd has that marker.
+             {String.to_charlist(key),
+              if(flags == [], do: false, else: String.to_charlist(value))}
            end)}
         ])
 
