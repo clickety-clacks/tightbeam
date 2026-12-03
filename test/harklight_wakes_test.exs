@@ -1150,6 +1150,113 @@ defmodule Tightbeam.HarklightWakesTest do
     assert_progress_send(db, call, "progress", {capabilities, 0})
   end
 
+  test "progress send forwards message fields and returns the Agent prepare refusal", %{
+    db: db,
+    call: call
+  } do
+    base = %{
+      harklight_session: "new",
+      sender_id: "sender",
+      title: "Question",
+      importance: "high",
+      progress: 42,
+      progress_stage: " Review "
+    }
+
+    cases = [
+      {%{message_type: "request"}, ["--type", "request"], []},
+      {%{message_kind: "progress"}, ["--kind", "progress"], []},
+      {%{message_type: "fyi", choices: ["Proceed"]}, ["--type", "fyi"], ["--choice", "Proceed"]},
+      {%{answer_ui: "cover.json"}, ["--answer-ui", "cover.json"], []},
+      {%{message_type: "request", choices: ["Proceed"], reply: true}, ["--type", "request"],
+       ["--choice", "Proceed"]}
+    ]
+
+    reason = "Harklight refused the supplied combination"
+
+    for {fields, message_args, choices} <- cases do
+      reply = if fields[:reply], do: ["--reply"], else: []
+
+      runner = fn
+        ["journal-id"] ->
+          {JSON.encode!(%{"kind" => "journal", "journal_id" => "journal-1"}), 0}
+
+        ["send", "--prepare", "--op-id", key | args] ->
+          assert args ==
+                   ["--session", "new", "--sender-id", "sender", "--title", "Question"] ++
+                     message_args ++
+                     ["--importance", "high"] ++
+                     reply ++
+                     ["--progress", "42", "--progress-stage", " Review "] ++ choices
+
+          {JSON.encode!(%{
+             "kind" => "refused",
+             "operation" => "send",
+             "op_id" => key,
+             "error" => "invalid_field",
+             "reason" => reason
+           }), 2}
+      end
+
+      assert %{outcome: "refused", code: "invalid_field", reason: ^reason} =
+               HarklightSend.send_request(db, %{call | params: Map.merge(base, fields)},
+                 runner: runner
+               )
+    end
+  end
+
+  test "progress send retains answer UI conflicts with choices and reply", %{db: db, call: call} do
+    base = %{
+      harklight_session: "new",
+      sender_id: "sender",
+      title: "Question",
+      message_type: "request",
+      answer_ui: "cover.json"
+    }
+
+    for progress <- [%{}, %{progress: 42, progress_stage: "Review"}],
+        {controls, conflict} <- [
+          {%{choices: ["Proceed"]}, "--choices-json"},
+          {%{reply: true}, "--reply"},
+          {%{choices: ["Proceed"], reply: true}, "--choices-json and --reply"}
+        ] do
+      params = base |> Map.merge(progress) |> Map.merge(controls)
+
+      reason =
+        "--answer-ui carries its own inputs: remove #{conflict}, or drop --answer-ui and use --choices-json/--reply"
+
+      assert %{
+               outcome: "failed",
+               code: "harklight_answer_ui_has_answer_controls",
+               reason: ^reason
+             } =
+               HarklightSend.send_request(db, %{call | params: params},
+                 runner: fn _ -> flunk("conflicting answer controls reached the Agent") end
+               )
+    end
+  end
+
+  test "progress send still checks percent, stage and type presence before preparing", %{
+    db: db,
+    call: call
+  } do
+    params = %{harklight_session: "new", sender_id: "sender", title: "Update"}
+
+    for fields <- [
+          %{progress: 101, progress_stage: "Review"},
+          %{progress: 42},
+          %{progress: 42, progress_stage: " "},
+          %{progress_stage: "Review"},
+          %{progress_note: "Review"},
+          %{message_type: "progress"}
+        ] do
+      assert %{outcome: "failed", code: "invalid_harklight_progress"} =
+               HarklightSend.send_request(db, %{call | params: Map.merge(params, fields)},
+                 runner: fn _ -> flunk("invalid progress reached the Agent") end
+               )
+    end
+  end
+
   defp assert_progress_send(db, call, agent_type, capabilities) do
     new_handle = "a04e215a-59f6-45e9-801c-f28fff255dbd"
 

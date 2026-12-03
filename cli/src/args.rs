@@ -1151,7 +1151,7 @@ COMMANDS:
       --type is required unless --progress is supplied.
       Use --type progress with --progress, or supply --progress to infer the type.
       Add --reply to request Chat on the session route where Harklight supports it.
-      Progress excludes choices and answer-ui.
+      Harklight decides which types, kinds, choices, and answer UI it accepts with progress.
       FYI is acknowledged with Seen; request needs a choice, --reply, or --answer-ui. Importance is
       your view; Harklight's ranking decides the priority the recipient sees.
       Correct and resend only after a definite refusal;
@@ -3427,16 +3427,6 @@ fn parse_flags(
                 {
                     return Err("--progress-stage requires a nonblank label".to_owned());
                 }
-                if flags.get("type").is_some_and(|t| t != "progress" && t != "fyi")
-                    || ["choices-json", "answer-ui"]
-                        .iter()
-                        .any(|f| flags.contains_key(*f))
-                {
-                    return Err(
-                        "Progress requires --type progress and excludes choices and answer-ui"
-                            .to_owned(),
-                    );
-                }
             } else if progress_stage.is_some() || progress_note.is_some() {
                 return Err("--progress-stage and --progress-note require --progress".to_owned());
             }
@@ -3449,10 +3439,12 @@ fn parse_flags(
             }
             let message_type = match nonempty(flags, "type") {
                 Some(value) if value == "progress" && progress.is_none() => {
-                    return Err("--type progress requires --progress and --progress-stage".to_owned());
+                    return Err(
+                        "--type progress requires --progress and --progress-stage".to_owned()
+                    );
                 }
-                _ if progress.is_some() => "progress".to_owned(),
                 Some(value) => value,
+                None if progress.is_some() => "progress".to_owned(),
                 None if answer_ui.is_some() => {
                     return Err("--answer-ui requires --type request; add --type request or remove --answer-ui".to_owned());
                 }
@@ -3460,7 +3452,7 @@ fn parse_flags(
                     return Err("--type is required: use --type fyi for a Seen-only message or --type request for choices or a reply".to_owned());
                 }
             };
-            if answer_ui.is_some() && message_type != "request" {
+            if progress.is_none() && answer_ui.is_some() && message_type != "request" {
                 return Err(
                     "--answer-ui requires --type request; add --type request or remove --answer-ui"
                         .to_owned(),
@@ -5223,13 +5215,21 @@ fn parse_flags(
         "holder-prod-report" => {
             closed_command_flags("holder-prod-report", flags, &["since", "until"])?;
             if parsed.positional.len() != 1 {
-                return Err("usage: tightbeam holder-prod-report [--since <epochMs>] [--until <epochMs>]".to_owned());
+                return Err(
+                    "usage: tightbeam holder-prod-report [--since <epochMs>] [--until <epochMs>]"
+                        .to_owned(),
+                );
             }
             let time = |flag: &str| {
                 flags
                     .get(flag)
-                    .map(|value| value.parse::<i64>().ok().filter(|ms| *ms >= 0)
-                        .ok_or_else(|| format!("--{flag} needs a Unix millisecond timestamp")))
+                    .map(|value| {
+                        value
+                            .parse::<i64>()
+                            .ok()
+                            .filter(|ms| *ms >= 0)
+                            .ok_or_else(|| format!("--{flag} needs a Unix millisecond timestamp"))
+                    })
                     .transpose()
             };
             Ok(Command::HolderProdReport {
@@ -5968,28 +5968,6 @@ mod tests {
                 .is_err()
             );
         }
-        for extra in [
-            vec!["--type", "request"],
-            vec!["--type", "request", "--reply"],
-            vec!["--choices-json", "[]"],
-            vec!["--answer-ui", "x"],
-        ] {
-            let mut args = vec![
-                "harklight-send",
-                "--session",
-                "new",
-                "--sender-id",
-                "s",
-                "--title",
-                "t",
-                "--progress",
-                "0",
-                "--progress-stage",
-                "s",
-            ];
-            args.extend(extra);
-            assert!(parse(strings(&args)).is_err());
-        }
         assert!(
             parse(strings(&[
                 "harklight-progress",
@@ -6005,11 +5983,50 @@ mod tests {
     }
 
     #[test]
-    fn progress_with_reply_uses_the_progress_type() {
-        for extra in [
-            vec![],
-            vec!["--type", "progress"],
-            vec!["--type", "fyi"],
+    fn progress_send_keeps_independent_input_errors() {
+        let base = [
+            "harklight-send",
+            "--session",
+            "new",
+            "--sender-id",
+            "s",
+            "--title",
+            "title",
+        ];
+        for (extra, expected) in [
+            (
+                vec!["--progress", "101", "--progress-stage", "Review"],
+                "--progress must be an integer from 0 to 100",
+            ),
+            (
+                vec!["--progress", "42"],
+                "--progress-stage requires a nonblank label",
+            ),
+            (
+                vec!["--progress", "42", "--progress-stage", " "],
+                "--progress-stage requires a nonblank label",
+            ),
+            (
+                vec!["--progress-note", "review"],
+                "--progress-stage and --progress-note require --progress",
+            ),
+            (
+                vec!["--type", "progress"],
+                "--type progress requires --progress and --progress-stage",
+            ),
+        ] {
+            let mut args = base.to_vec();
+            args.extend(extra);
+            assert_eq!(parse(strings(&args)).unwrap_err(), expected);
+        }
+    }
+
+    #[test]
+    fn progress_with_reply_preserves_the_requested_type() {
+        for (extra, expected_type) in [
+            (vec![], "progress"),
+            (vec!["--type", "progress"], "progress"),
+            (vec!["--type", "fyi"], "fyi"),
         ] {
             let mut args = vec![
                 "harklight-send",
@@ -6033,7 +6050,7 @@ mod tests {
                     reply: true,
                     progress: Some(42),
                     ..
-                }) if message_type == "progress"
+                }) if message_type == expected_type
             ));
         }
     }
@@ -6448,6 +6465,24 @@ mod tests {
             parse(strings(&empty_choices_conflict)),
             Err("--answer-ui carries its own inputs: remove --choices-json, or drop --answer-ui and use --choices-json/--reply".to_owned())
         );
+
+        for (args, error) in [
+            (
+                &reply_conflict,
+                "--answer-ui carries its own inputs: remove --reply, or drop --answer-ui and use --choices-json/--reply",
+            ),
+            (
+                &empty_choices_conflict,
+                "--answer-ui carries its own inputs: remove --choices-json, or drop --answer-ui and use --choices-json/--reply",
+            ),
+        ] {
+            let with_progress = [
+                args.as_slice(),
+                &["--progress", "42", "--progress-stage", "Review"],
+            ]
+            .concat();
+            assert_eq!(parse(strings(&with_progress)).unwrap_err(), error);
+        }
 
         let empty_path = [base.as_slice(), &["--type", "request", "--answer-ui", ""]].concat();
         assert_eq!(

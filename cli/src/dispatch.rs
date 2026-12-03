@@ -5401,6 +5401,49 @@ mod tests {
     }
 
     #[test]
+    fn progress_send_keeps_type_kind_and_answer_controls() {
+        let base = [
+            "harklight-send",
+            "--session",
+            "new",
+            "--sender-id",
+            "sender",
+            "--title",
+            "Question",
+            "--progress",
+            "42",
+            "--progress-stage",
+            " Review ",
+            "--type",
+            "request",
+            "--kind",
+            "progress",
+        ];
+        let choices = [
+            base.as_slice(),
+            &["--choices-json", r#"["Proceed"]"#, "--reply"],
+        ]
+        .concat();
+        let answer_ui = [base.as_slice(), &["--answer-ui", "cover.json"]].concat();
+
+        for args in [&choices, &answer_ui] {
+            let request: Value = serde_json::from_str(&body(args)).unwrap();
+            assert_eq!(request["verb"], "harklight-send");
+            let params = &request["params"];
+            assert_eq!(params["messageType"], "request");
+            assert_eq!(params["messageKind"], "progress");
+            assert_eq!(params["progress"], 42);
+            assert_eq!(params["progressStage"], " Review ");
+            if args == &choices {
+                assert_eq!(params["choices"], serde_json::json!(["Proceed"]));
+                assert_eq!(params["reply"], true);
+            } else {
+                assert_eq!(params["answerUi"], "cover.json");
+            }
+        }
+    }
+
+    #[test]
     fn fyi_send_builds_seen_only_request_without_caller_origin() {
         let request: Value = serde_json::from_str(&body(&[
             "harklight-send",
