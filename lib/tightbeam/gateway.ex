@@ -123,6 +123,7 @@ defmodule Tightbeam.Gateway do
   alias Tightbeam.DB.Txn
   alias Tightbeam.FeatureFlags
   alias Tightbeam.Harness.Route
+  alias Tightbeam.NoticeTransition
   alias Tightbeam.Wire.Payloads
   require Logger
 
@@ -3208,10 +3209,7 @@ defmodule Tightbeam.Gateway do
           source_ids = if source_ids == [], do: [opts[:wake_id]], else: source_ids
 
           Enum.each(source_ids, fn source_id ->
-            DB.Txn.q(txn, "UPDATE wakes SET deliveredTurnSeq=?2 WHERE wakeId=?1", [
-              source_id,
-              seq
-            ])
+            NoticeTransition.apply_in_txn(txn, :record_delivery, [source_id, seq])
 
             Tightbeam.HarnessRecoveryNotice.sync_attempt_turn_in_txn(txn, source_id)
           end)
@@ -3350,11 +3348,10 @@ defmodule Tightbeam.Gateway do
 
   defp fire_wake_in_txn(txn, opts) do
     if opts[:fire_wake_in_txn] == true and is_binary(opts[:wake_id]) do
-      DB.Txn.q(
-        txn,
-        "UPDATE wakes SET state = 'fired', firedAt = ?2 WHERE wakeId = ?1 AND state = 'pending'",
-        [opts[:wake_id], System.system_time(:millisecond)]
-      )
+      NoticeTransition.apply_in_txn(txn, :mark_fired, [
+        opts[:wake_id],
+        System.system_time(:millisecond)
+      ])
 
       if DB.Txn.changes(txn) == 1,
         do: Wakes.publish_change_in_txn(txn, "wake.fired", opts[:wake_id])
