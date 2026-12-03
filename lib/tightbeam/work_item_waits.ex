@@ -3,7 +3,7 @@ defmodule Tightbeam.WorkItemWaits do
   alias Tightbeam.{DB, Wakes, RowReactions, Org, Gateway}
   alias Tightbeam.DB.Txn
 
-  def enabled?, do: Application.get_env(:tightbeam, :work_item_waits_enabled, false) == true
+  def enabled?, do: Tightbeam.FeatureFlags.read(:work_item_waits_enabled) == true
 
   def disabled_error do
     %{

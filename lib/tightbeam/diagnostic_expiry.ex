@@ -19,7 +19,7 @@ defmodule Tightbeam.DiagnosticExpiry do
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, Keyword.fetch!(opts, :db))
 
-  def enabled?, do: Application.get_env(:tightbeam, :diagnostic_expiry, false)
+  def enabled?, do: Tightbeam.FeatureFlags.read(:diagnostic_expiry)
 
   @impl true
   def init(db) do
