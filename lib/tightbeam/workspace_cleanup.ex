@@ -731,12 +731,17 @@ defmodule Tightbeam.WorkspaceCleanup do
   end
 
   defp stored_report(db, key) do
-    with {:ok, [[json]]} when is_binary(json) <-
-           DB.query(db, "SELECT report FROM retired_workspace_cleanup WHERE sessionKey=?1", [key]),
-         {:ok, %{} = report} <- JSON.decode(json) do
-      report
-    else
-      _ -> %{}
+    case DB.query(db, "SELECT report FROM retired_workspace_cleanup WHERE sessionKey=?1", [key]) do
+      {:ok, [[report]]} ->
+        decoded_report(report)
+
+      {:error, reason} ->
+        class = Exception.normalize(:error, reason).__struct__
+        Logger.warning("Workspace cleanup report lookup failed (#{inspect(class)})")
+        %{}
+
+      _ ->
+        %{}
     end
   end
 
@@ -1057,12 +1062,25 @@ defmodule Tightbeam.WorkspaceCleanup do
 
   defp decoded_report(raw) when is_binary(raw) do
     case JSON.decode(raw) do
-      {:ok, %{} = report} -> report
-      _ -> %{}
+      {:ok, %{} = report} ->
+        report
+
+      {:ok, _other} ->
+        Logger.warning("Workspace cleanup report is not a JSON object")
+        %{}
+
+      {:error, reason} ->
+        Logger.warning("Workspace cleanup report decoding failed (#{report_json_error(reason)})")
+        %{}
     end
   end
 
   defp decoded_report(_raw), do: %{}
+
+  defp report_json_error({:unexpected_end, _offset}), do: :unexpected_end
+  defp report_json_error({:invalid_byte, _offset, _byte}), do: :invalid_byte
+  defp report_json_error({:unexpected_sequence, _offset, _bytes}), do: :unexpected_sequence
+  defp report_json_error(_reason), do: :invalid_json
 
   defp recorded_archive?(_db, nil), do: false
 

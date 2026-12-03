@@ -92,6 +92,42 @@ defmodule Tightbeam.WorkspaceCleanupTest do
     refute log =~ "private-manifest-content"
   end
 
+  test "unreadable cleanup reports keep the empty fallback and retain safe causes", ctx do
+    retire(ctx)
+    private_report = "private-cleanup-report-marker"
+
+    assert {:ok, _} =
+             DB.query(
+               ctx.db,
+               "UPDATE retired_workspace_cleanup SET report=?1 WHERE sessionKey=?2",
+               [~s({"private":"#{private_report}"), ctx.session.session_key]
+             )
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert WorkspaceCleanup.held_losses(ctx.db, ctx.session.session_key) == []
+      end)
+
+    assert log =~ "Workspace cleanup report decoding failed (unexpected_end)"
+    refute log =~ private_report
+    refute log =~ ctx.session.session_key
+
+    unopened_schema =
+      start_supervised!(
+        {DB, path: ":memory:", name: :"empty_cleanup_#{System.unique_integer([:positive])}"},
+        id: :empty_cleanup
+      )
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert WorkspaceCleanup.held_losses(unopened_schema, ctx.session.session_key) == []
+      end)
+
+    assert log =~ "Workspace cleanup report lookup failed ("
+    refute log =~ "SELECT"
+    refute log =~ ctx.session.session_key
+  end
+
   test "retirement records pending cleanup without waiting for filesystem work", ctx do
     parent = self()
 
