@@ -1913,6 +1913,7 @@ defmodule Tightbeam.HarnessProcessFixture do
   end
 
   defp scenario(44, ctx) do
+    :ok = Tightbeam.AccountWriter.ensure_schema(ctx.db)
     key = {:claude, "shared", "writer-launch-fixture"}
     adapter_key = "claude:shared@writer-launch-fixture"
     lock = Tightbeam.Homes.account_writer_lock(ctx.test_dir)

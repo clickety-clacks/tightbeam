@@ -439,7 +439,7 @@ defmodule Tightbeam.HarnessSwitchContextTest do
 
     host = Tightbeam.Placement.local_host_name()
     db = start_supervised!({DB, path: ":memory:", name: nil})
-    :ok = Tightbeam.Schema.ensure_all(db)
+    :ok = Tightbeam.Schema.ensure_all(db, provider_accounts_enabled: true)
     model = "gpt-6-luna"
 
     [first, other] =

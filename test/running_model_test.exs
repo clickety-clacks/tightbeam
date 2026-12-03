@@ -139,6 +139,7 @@ defmodule Tightbeam.RunningModelTest do
   end
 
   test "account rebind clears the model and accepts only a report from the new residency", ctx do
+    :ok = Tightbeam.Schema.ensure_all(ctx.db, provider_accounts_enabled: true)
     {:ok, %{"id" => first}} =
       ProviderAccounts.onboarding_target(ctx.db, ctx.session.host, "anthropic", "claude", "new", "First")
 

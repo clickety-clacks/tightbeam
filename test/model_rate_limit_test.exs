@@ -116,6 +116,7 @@ defmodule Tightbeam.HarnessHealth.ModelRateLimitTest do
 
   test "the serving account scopes held intents and only a later success on that account releases its model",
        %{db: db, sessions: sessions} do
+    :ok = Tightbeam.Schema.ensure_all(db, provider_accounts_enabled: true)
     first = account(db, "First")
     second = account(db, "Second")
     assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first, 0)
@@ -149,6 +150,7 @@ defmodule Tightbeam.HarnessHealth.ModelRateLimitTest do
 
   test "compactor model evidence belongs to the captured account even when serving has changed",
        %{db: db} do
+    :ok = Tightbeam.Schema.ensure_all(db, provider_accounts_enabled: true)
     first = account(db, "First")
     second = account(db, "Second")
     assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, second, 0)
