@@ -350,12 +350,12 @@ defmodule Tightbeam.FilingRemedyDataTest do
   end
 
   @tag data_rows: true
-  test "a missing statute whose event cannot be recorded is retried, not kept unrecorded", ctx do
+  test "a missing statute whose event is refused stays kept without spending an attempt", ctx do
     load_law(ctx, remedy_rule("data-unrecorded-remedy", "Review {decision_request_id}"))
 
     request =
       while_held(ctx, fn ->
-        request = file_request(ctx, "Keep a missing statute on record?")
+        request = file_request(ctx, "Keep a missing statute without its event?")
         load_law(ctx, "")
 
         :ok =
@@ -368,23 +368,41 @@ defmodule Tightbeam.FilingRemedyDataTest do
       end)
 
     id = occurrence_id("data-unrecorded-remedy", request.id)
-    started = System.system_time(:millisecond)
-    capture_log(fn -> drain(ctx) end)
 
-    # A failed attempt with backoff, not an hour's keep with no record.
-    assert [[2, next_at, 1, 0]] = while_held(ctx, fn -> pending(ctx, id) end)
-    assert next_at < started + 59 * 60_000
+    # One more counted failure would flag it.
+    while_held(ctx, fn ->
+      {:ok, _} = DB.query(ctx.db, "UPDATE pending_recognition SET attempts=4 WHERE id=?1", [id])
+    end)
+
+    tap_log()
+    drain(ctx)
+
+    # Kept for the hourly recheck: no attempt spent, not flagged.
+    assert [[2, next_at, 4, 0]] = while_held(ctx, fn -> pending(ctx, id) end)
+    assert next_at >= System.system_time(:millisecond) + 59 * 60_000
     assert lifecycle_count(ctx, "filing_remedy_statute_missing") == 0
     assert remedy_wakes(ctx, "data-unrecorded-remedy") == []
 
-    # Once the event can be recorded, the check is kept on record for the hour.
-    while_held(ctx, fn -> :ok = DB.execute(ctx.db, "DROP TRIGGER refuse_write") end)
-    due_now(ctx, id)
-    capture_log(fn -> drain(ctx) end)
+    assert logged() =~
+             "filing remedy missing-statute event not recorded; row=#{id} " <>
+               "class=MatchError message=unrecognised"
 
-    assert lifecycle_count(ctx, "filing_remedy_statute_missing") == 1
-    assert [[2, next_at, 1, 0]] = pending(ctx, id)
-    assert next_at >= System.system_time(:millisecond) + 59 * 60_000
+    # The statute and the event writer both return before the recheck: the
+    # remedy fires once.
+    while_held(ctx, fn ->
+      :ok = DB.execute(ctx.db, "DROP TRIGGER refuse_write")
+      load_law(ctx, remedy_rule("data-unrecorded-remedy", "Review {decision_request_id}"))
+    end)
+
+    due_now(ctx, id)
+    drain(ctx)
+
+    assert [[ctx.recipient.session_key, "Review #{request.id}"]] ==
+             remedy_wakes(ctx, "data-unrecorded-remedy")
+
+    assert pending(ctx, id) == []
+    drain(ctx)
+    assert length(remedy_wakes(ctx, "data-unrecorded-remedy")) == 1
   end
 
   describe "saved statutes" do
@@ -726,6 +744,31 @@ defmodule Tightbeam.FilingRemedyDataTest do
     later = String.replace(source, ~r/\nend\s*\z/, "\n\n  def later_build?, do: true\nend\n")
     assert later != source
     capture_io(:stderr, fn -> Code.compile_string(later, "filing_remedy_data_later.ex") end)
+  end
+
+  defmodule LogTap do
+    @moduledoc false
+    # A logger handler runs in the process that logs, so a line the retry
+    # worker logs has reached the test before the worker's pass ends.
+    def log(%{msg: msg}, %{config: %{pid: pid}}), do: send(pid, {:logged, text(msg)})
+
+    defp text({:string, chardata}), do: IO.chardata_to_string(chardata)
+    defp text({:report, report}), do: inspect(report)
+    defp text({format, args}), do: :io_lib.format(format, args) |> IO.chardata_to_string()
+  end
+
+  defp tap_log do
+    handler = :"filing_remedy_data_tap_#{System.unique_integer([:positive])}"
+    :ok = :logger.add_handler(handler, LogTap, %{config: %{pid: self()}})
+    on_exit(fn -> :logger.remove_handler(handler) end)
+  end
+
+  defp logged(acc \\ []) do
+    receive do
+      {:logged, text} -> logged([text | acc])
+    after
+      0 -> acc |> Enum.reverse() |> Enum.join("\n")
+    end
   end
 
   defp refuse(event),

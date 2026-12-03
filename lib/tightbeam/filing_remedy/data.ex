@@ -22,9 +22,11 @@ defmodule Tightbeam.FilingRemedy.Data do
     from another role or source never stands in): the remedy is kept and
     checked again hourly, without spending attempts. Each check is logged,
     recorded as a `filing_remedy_statute_missing` lifecycle event and counted
-    on the recognition event path. The event is the durable record of the
-    check: if it cannot be recorded, the check fails like any failed attempt
-    and is retried with backoff, rather than kept an hour with no record.
+    on the recognition event path. A refused event write never spends an
+    attempt or flags the remedy: its error class is logged with the row id,
+    the remedy is still kept, and the event is written again on the next
+    hourly check. If the statute returns before then, that log line is the
+    only record of the missing period.
   * Statute changed since the remedy was owed, including a new revision of the
     same saved rule: a `filing_remedy_statute_changed` lifecycle event is
     recorded first, then the remedy fires under the installed statute. If the
@@ -125,7 +127,7 @@ defmodule Tightbeam.FilingRemedy.Data do
   end
 
   @impl true
-  def run(db, _id, 1, %{
+  def run(db, id, 1, %{
         "statute" => statute,
         "statuteDigest" => digest,
         "requestId" => request_id,
@@ -140,7 +142,7 @@ defmodule Tightbeam.FilingRemedy.Data do
 
     case Rules.row_commit_remedy(db, statute, call.verb) do
       nil ->
-        statute_missing(db, statute_label(statute), request_id, call.verb)
+        statute_missing(db, id, statute_label(statute), request_id, call.verb)
 
       rule ->
         # Recorded before the remedy fires; a refusal raises, so nothing fires
@@ -194,7 +196,7 @@ defmodule Tightbeam.FilingRemedy.Data do
 
   defp established_identity(_db, _selector, rule, _request_id), do: rule
 
-  defp statute_missing(db, statute, request_id, verb) do
+  defp statute_missing(db, id, statute, request_id, verb) do
     Logger.error(
       "filing remedy kept: statute #{statute} is not installed for verb #{verb}; " <>
         "request=#{request_id}"
@@ -205,17 +207,46 @@ defmodule Tightbeam.FilingRemedy.Data do
       "filing-remedy kept: statute=#{statute} verb=#{verb} request=#{request_id}"
     )
 
-    # The event is the only durable record of the check, so a refusal raises:
-    # the attempt fails and is retried with backoff instead of being kept an
-    # hour with nothing recorded.
-    EventLog.lifecycle(
-      db,
-      "filing_remedy_statute_missing",
-      statute,
-      JSON.encode!(%{request_id: request_id, verb: verb})
-    )
+    # A refused event never spends an attempt: the remedy stays kept and the
+    # next hourly check writes the event again. The refusal itself is logged.
+    try do
+      EventLog.lifecycle(
+        db,
+        "filing_remedy_statute_missing",
+        statute,
+        JSON.encode!(%{request_id: request_id, verb: verb})
+      )
+    rescue
+      error ->
+        Logger.error(
+          "filing remedy missing-statute event not recorded; row=#{id} #{safe_reason(error)}"
+        )
+    end
 
     {:defer_until, now() + @missing_statute_recheck_ms}
+  end
+
+  # The class of a failure and a message safe to log: SQLite's fixed phrase for
+  # the refusal when there is one, never the message itself.
+  @sqlite_phrases [
+    {"constraint failed", "constraint"},
+    {"database is locked", "database-locked"},
+    {"database is busy", "database-busy"},
+    {"disk I/O error", "disk-io"},
+    {"database or disk is full", "disk-full"},
+    {"no such table", "no-such-table"},
+    {"readonly database", "read-only"}
+  ]
+
+  defp safe_reason(%{__struct__: module} = error) do
+    message = if is_exception(error), do: Exception.message(error), else: ""
+
+    phrase =
+      Enum.find_value(@sqlite_phrases, "unrecognised", fn {text, code} ->
+        if String.contains?(message, text), do: code
+      end)
+
+    "class=#{inspect(module)} message=#{phrase}"
   end
 
   # A readable name for the selector, for logs and lifecycle events.
