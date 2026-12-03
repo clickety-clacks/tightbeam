@@ -4165,12 +4165,12 @@ defmodule Tightbeam.Wire.RouterTest do
   end
 
   test "Chat assignment breathing request accepts the exact camelCase dispatch target", ctx do
-    holder = create_session(ctx.db, "breathing-dialog-holder", "flynn")
+    holder = create_session(ctx.db, "breathing-dialog-holder", "carla")
 
     assert {:ok, _} =
              DB.query(
                ctx.db,
-               "INSERT INTO assignments(id,subject,holderKey,openedByUser,openedAt) VALUES ('asg_dialog','Dialog',?1,'flynn',1)",
+               "INSERT INTO assignments(id,subject,holderKey,openedByUser,openedAt) VALUES ('asg_dialog','Dialog',?1,'carla',1)",
                [holder.session_key]
              )
 
@@ -4178,7 +4178,7 @@ defmodule Tightbeam.Wire.RouterTest do
 
     body = %{
       verb: "breathing",
-      asUser: "flynn",
+      asUser: "carla",
       params: %{targetKind: "assignment", targetId: "asg_dialog"}
     }
 
@@ -4192,7 +4192,7 @@ defmodule Tightbeam.Wire.RouterTest do
              Tightbeam.Ledger.enqueue(ctx.db, %{
                session_key: holder.session_key,
                message_id: "dialog-linked-turn",
-               origin: "user:flynn",
+               origin: "user:carla",
                prompt: "Synthetic linked turn",
                assignment_id: "asg_dialog"
              })
@@ -4209,21 +4209,21 @@ defmodule Tightbeam.Wire.RouterTest do
   end
 
   test "Chat assignment detail distinguishes a committed closure from absence and failure", ctx do
-    holder = create_session(ctx.db, "card-detail-holder", "flynn")
+    holder = create_session(ctx.db, "card-detail-holder", "carla")
     Devices.add_user(ctx.db, "card-other-reader", false)
 
     assert {:ok, _} =
              DB.query(
                ctx.db,
                "INSERT INTO work_items(id,title,ownerUserId,createdByUser,createdAt) " <>
-                 "VALUES ('wi_card','Dialog','flynn','flynn',1)"
+                 "VALUES ('wi_card','Dialog','carla','carla',1)"
              )
 
     assert {:ok, _} =
              DB.query(
                ctx.db,
                "INSERT INTO assignments(id,subject,holderKey,openedByUser,openedAt,workItemId) " <>
-                 "VALUES ('asg_card','Dialog',?1,'flynn',1,'wi_card')",
+                 "VALUES ('asg_card','Dialog',?1,'carla',1,'wi_card')",
                [holder.session_key]
              )
 
@@ -4232,8 +4232,8 @@ defmodule Tightbeam.Wire.RouterTest do
                Assignments.interrupt_for_retire_in_txn(
                  txn,
                  holder.session_key,
-                 "flynn",
-                 "user:flynn"
+                 "carla",
+                 "user:carla"
                )
              end)
 
@@ -4243,7 +4243,7 @@ defmodule Tightbeam.Wire.RouterTest do
       |> Router.call(Router.init(opts))
     end
 
-    closed = read.("asg_card", "flynn", ctx.opts)
+    closed = read.("asg_card", "carla", ctx.opts)
     assert closed.status == 200
 
     assert %{
@@ -4258,7 +4258,7 @@ defmodule Tightbeam.Wire.RouterTest do
 
     assert closed_version > 1
     assert read.("asg_card", "card-other-reader", ctx.opts).status == 404
-    assert read.("asg_missing", "flynn", ctx.opts).status == 404
+    assert read.("asg_missing", "carla", ctx.opts).status == 404
 
     fault =
       Keyword.put(ctx.opts, :core_detail_probe, fn
@@ -4266,7 +4266,7 @@ defmodule Tightbeam.Wire.RouterTest do
         _resource, _stage -> :ok
       end)
 
-    failed = read.("asg_card", "flynn", fault)
+    failed = read.("asg_card", "carla", fault)
     assert failed.status == 500
     assert %{"error" => %{"code" => "projection_invalid"}} = JSON.decode!(failed.resp_body)
   end
