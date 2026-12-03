@@ -1801,7 +1801,13 @@ defmodule Tightbeam.HarklightWakes do
       rows
       |> Enum.sort_by(fn {_, hold, _} -> hold != nil end)
       |> Enum.reduce(state, fn {handle, hold, recorded}, acc ->
-        mode = if hold && recorded == 1, do: :fenced, else: :startup
+        # A first or stopped open requires an explicit choice. Checking its
+        # custody separately leaves the caller's explicit open available.
+        mode =
+          if hold in [:first_open_pending, :pending_open_stopped] or (hold && recorded == 1),
+            do: :fenced,
+            else: :startup
+
         start_worker(acc, handle, mode)
       end)
 
@@ -4759,13 +4765,16 @@ defmodule Tightbeam.HarklightWakes do
 
   defp record_worker_result(feed, {:failed, status, ended?}) do
     case FeedCustody.pending(feed.custody_dir, feed.handle) do
-      {:error, _} ->
+      {:error, reason} when reason != :enotdir ->
         {:unread_custody, status, ended?}
 
       pending ->
         previous =
           case pending do
             :clear -> nil
+            # A non-directory path cannot contain an earlier intent. Keep the
+            # fresh observation in runtime custody even if writing still fails.
+            {:error, :enotdir} -> nil
             {:ok, evidence} -> evidence
           end
 
