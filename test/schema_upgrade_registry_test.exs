@@ -99,13 +99,21 @@ defmodule Tightbeam.SchemaUpgradeRegistryTest do
     end
   end
 
-  test "a named domain requires a flag or optional component, and every step declares downgrade behaviour" do
+  test "a named domain requires a condition or compatibility with the previous release" do
     global = step(:update, "v1", "v2")
     local = Map.put(global, :domain, :optional)
 
-    assert_raise ArgumentError, ~r/named conditional domain/, fn ->
+    assert_raise ArgumentError, ~r/qualifying named domain/, fn ->
       UpgradeRegistry.order!([local], %{optional: "v1"})
     end
+
+    compatible =
+      Map.merge(local, %{
+        domain_reason: "Storage is independent of the global stamp.",
+        previous_release: {:starts, "The previous release recognizes the objects."}
+      })
+
+    assert UpgradeRegistry.order!([compatible], %{optional: "v1"}) == [compatible]
 
     assert_raise ArgumentError, ~r/invalid registered upgrade step/, fn ->
       UpgradeRegistry.order!([Map.delete(global, :previous_release)], %{global: "v1"})

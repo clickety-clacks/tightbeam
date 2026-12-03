@@ -4,6 +4,7 @@ defmodule Tightbeam.Schema do
   alias Tightbeam.{DB, NoticeTransition}
   alias Tightbeam.DB.Txn
   require Logger
+  require Tightbeam.Schema.Restoration
 
   @work_item_body_objects [
     %{
@@ -2759,8 +2760,12 @@ defmodule Tightbeam.Schema do
     {:holder_role, @attest_lifecycle_actor_shape, @holder_role_shape, {2, 1}}
   ]
   @recognition_upgrade_phase :recognition_data_format
+  @command_execution_upgrade_phase :command_execution_storage
+  @harness_process_upgrade_phase :harness_process_storage
   @upgrade_registry Tightbeam.Schema.UpgradeRegistry.assemble!(@legacy_upgrade_edges, [
-                      @recognition_upgrade_phase
+                      @recognition_upgrade_phase,
+                      @command_execution_upgrade_phase,
+                      @harness_process_upgrade_phase
                     ])
 
   @doc false
@@ -2926,6 +2931,48 @@ defmodule Tightbeam.Schema do
   @doc false
   def recognition_data_format_upgrades do
     Map.get(@upgrade_registry.phases, @recognition_upgrade_phase, [])
+  end
+
+  @doc false
+  def ensure_command_execution_storage(db) do
+    run_storage_steps(
+      db,
+      @command_execution_upgrade_phase,
+      Tightbeam.Schema.CommandExecutionStorage
+    )
+  end
+
+  defp ensure_harness_process_storage(db) do
+    run_storage_steps(db, @harness_process_upgrade_phase, __MODULE__)
+  end
+
+  @doc false
+  def install_harness_process_storage_v1(db) do
+    case DB.query(db, """
+         SELECT count(*) FROM sqlite_schema
+         WHERE (type='table' AND name IN ('harness_processes', 'harness_park_fences', 'harness_park_fence_owners'))
+            OR (type='index' AND name='harness_processes_adapter_launch_sequence')
+         """) do
+      {:ok, [[4]]} ->
+        :ok
+
+      {:ok, [[_missing_objects]]} ->
+        Tightbeam.HarnessProcess.ensure_schema(db)
+
+      {:error, error} ->
+        {:error, error}
+    end
+  end
+
+  defp run_storage_steps(db, phase, owner) do
+    @upgrade_registry.phases
+    |> Map.fetch!(phase)
+    |> Enum.reduce_while(:ok, fn step, :ok ->
+      case apply(owner, step.transformation, [db]) do
+        :ok -> {:cont, :ok}
+        {:error, _reason} = error -> {:halt, error}
+      end
+    end)
   end
 
   @doc false
@@ -3220,7 +3267,8 @@ defmodule Tightbeam.Schema do
     :ok = upgrade_compactor_model_rate_limit_source(db)
     :ok = Tightbeam.Escalation.ensure_coordinator_operator_schema(db)
     :ok = Tightbeam.CoordinatorHoldDecisions.ensure_schema(db)
-    :ok = Tightbeam.HarnessProcess.ensure_fence_owners_schema(db)
+    :ok = ensure_harness_process_storage(db)
+    :ok = ensure_command_execution_storage(db)
     :ok = Tightbeam.RateLimitReset.ensure_schema(db)
     :ok = Tightbeam.Wakes.ensure_terminal_retry_schema(db)
 
@@ -4280,7 +4328,7 @@ defmodule Tightbeam.Schema do
                          Txn.exec(txn, "RELEASE source_client")
 
                          Logger.warning(
-                           "notice source #{wake} client migration unresolved: #{Exception.message(error)}"
+                           "notice source #{wake} client migration unresolved: #{inspect(error.__struct__)}: #{notice_source_failure(:client, error)}"
                          )
                      end
                    end
@@ -4317,7 +4365,7 @@ defmodule Tightbeam.Schema do
                          Txn.exec(txn, "RELEASE source_attachment")
 
                          Logger.warning(
-                           "notice source #{wake} attachment migration unresolved: #{Exception.message(error)}"
+                           "notice source #{wake} attachment migration unresolved: #{inspect(error.__struct__)}: #{notice_source_failure(:attachment, error)}"
                          )
                      end
                    end
@@ -4444,6 +4492,21 @@ defmodule Tightbeam.Schema do
     :ok
   end
 
+  defp notice_source_failure(:client, %DB.Error{
+         message: "source_client_identity_already_bound_or_missing"
+       }),
+       do: "source_client_identity_already_bound_or_missing"
+
+  defp notice_source_failure(:attachment, %RuntimeError{message: "attachment source missing"}),
+    do: "attachment source missing"
+
+  defp notice_source_failure(:policy, %RuntimeError{message: "policy source missing"}),
+    do: "policy source missing"
+
+  defp notice_source_failure(:client, _error), do: "client identity copy failed"
+  defp notice_source_failure(:attachment, _error), do: "attachment copy failed"
+  defp notice_source_failure(:policy, _error), do: "policy copy failed"
+
   defp retire_notice_policy_storage_in_txn!(txn, present) do
     if "notice_delivery_policies" in present do
       rows =
@@ -4482,7 +4545,7 @@ defmodule Tightbeam.Schema do
             Txn.exec(txn, "RELEASE source_policy")
 
             Logger.warning(
-              "notice policy #{ref} source #{wake} migration unresolved: #{Exception.message(error)}"
+              "notice policy #{ref} source #{wake} migration unresolved: #{inspect(error.__struct__)}: #{notice_source_failure(:policy, error)}"
             )
         end
       end
@@ -4884,7 +4947,7 @@ defmodule Tightbeam.Schema do
              error ->
                Logger.warning(
                  "notice delivery index notice_batch_members_source was not built; " <>
-                   "continuing without it: #{Exception.message(error)}"
+                   "continuing without it: #{inspect(error.__struct__)}: index creation failed"
                )
 
                :skipped
@@ -5135,12 +5198,17 @@ defmodule Tightbeam.Schema do
 
       {:error, error} ->
         Logger.warning(
-          "hot query indexes were not built; continuing without them: #{Exception.message(error)}"
+          "hot query indexes were not built; continuing without them: " <>
+            "#{Tightbeam.Schema.Restoration.failure_class(:error, error)}: #{hot_query_index_failure(error)}"
         )
 
         :ok
     end
   end
+
+  defp hot_query_index_failure(%ShapeError{}), do: "invalid migration marker"
+  defp hot_query_index_failure(%MatchError{}), do: "index DDL failed"
+  defp hot_query_index_failure(_error), do: "index migration failed"
 
   @doc false
   @spec ensure_work_item_body_schema(DB.server()) :: :ok
@@ -6779,7 +6847,7 @@ defmodule Tightbeam.Schema do
     :ok = DB.execute(db, "PRAGMA foreign_keys = OFF")
     :ok = DB.execute(db, "PRAGMA legacy_alter_table = ON")
 
-    try do
+    Tightbeam.Schema.Restoration.with_diagnostics :upgrade_supervision_receipt_cancellation_v1 do
       case DB.transaction(db, &upgrade_supervision_receipt_cancellation_v1_in_txn/1) do
         {:ok, :ok} ->
           :ok
@@ -6940,7 +7008,7 @@ defmodule Tightbeam.Schema do
     :ok = DB.execute(db, "PRAGMA foreign_keys = OFF")
     :ok = DB.execute(db, "PRAGMA legacy_alter_table = ON")
 
-    try do
+    Tightbeam.Schema.Restoration.with_diagnostics :upgrade_assignment_source_replacement_v1 do
       case DB.transaction(db, &upgrade_assignment_source_replacement_v1_in_txn/1) do
         {:ok, :ok} ->
           :ok
@@ -7409,7 +7477,7 @@ defmodule Tightbeam.Schema do
   def upgrade_effort_request_exit_v1(db) do
     :ok = DB.execute(db, "PRAGMA foreign_keys = OFF")
 
-    try do
+    Tightbeam.Schema.Restoration.with_diagnostics :upgrade_effort_request_exit_v1 do
       case DB.transaction(db, &upgrade_effort_request_exit_v1_in_txn/1) do
         {:ok, :ok} ->
           :ok
@@ -8090,7 +8158,7 @@ defmodule Tightbeam.Schema do
         :ok = DB.execute(db, "PRAGMA legacy_alter_table=ON")
         :ok = DB.execute(db, "PRAGMA ignore_check_constraints=ON")
 
-        try do
+        Tightbeam.Schema.Restoration.with_diagnostics :upgrade_firehose_r1 do
           case DB.transaction(db, fn txn ->
                  previous_fk_violations =
                    Tightbeam.Schema.migration_foreign_keys_in_txn(txn, ~w(decision_requests))
@@ -8418,7 +8486,7 @@ defmodule Tightbeam.Schema do
       {:ok, [[predecessor]]} when predecessor in [@shape, @pre_liveness_shape] ->
         :ok = DB.execute(db, "PRAGMA foreign_keys = OFF")
 
-        try do
+        Tightbeam.Schema.Restoration.with_diagnostics :upgrade_o2 do
           case DB.transaction(db, fn txn ->
                  previous_fk_violations =
                    Tightbeam.Schema.migration_foreign_keys_in_txn(
@@ -8596,7 +8664,7 @@ defmodule Tightbeam.Schema do
 
     :ok = DB.execute(db, "PRAGMA foreign_keys = OFF")
 
-    try do
+    Tightbeam.Schema.Restoration.with_diagnostics :upgrade_liveness_progress_receipts_v1 do
       case DB.transaction(db, fn txn ->
              previous_fk_violations =
                Tightbeam.Schema.migration_foreign_keys_in_txn(
@@ -8802,7 +8870,7 @@ defmodule Tightbeam.Schema do
     # The exact predecessor stamp selects this rebuild; no stored-DDL inference.
     :ok = DB.execute(db, "PRAGMA foreign_keys = OFF")
 
-    try do
+    Tightbeam.Schema.Restoration.with_diagnostics :upgrade_row_driven_coverage_v1 do
       case DB.transaction(db, fn txn ->
              previous_fk_violations =
                Tightbeam.Schema.migration_foreign_keys_in_txn(txn, ~w(wakes))
@@ -9108,7 +9176,7 @@ defmodule Tightbeam.Schema do
     # before commit, and restore enforcement even when the transaction raises.
     :ok = DB.execute(db, "PRAGMA foreign_keys = OFF")
 
-    try do
+    Tightbeam.Schema.Restoration.with_diagnostics :migrate_model_identity_v1 do
       case DB.transaction(db, &migrate_model_identity_v1_in_txn/1) do
         {:ok, :ok} ->
           :ok
@@ -9261,7 +9329,7 @@ defmodule Tightbeam.Schema do
     # the exact table replacement, then prove every foreign key before commit.
     :ok = DB.execute(db, "PRAGMA foreign_keys = OFF")
 
-    try do
+    Tightbeam.Schema.Restoration.with_diagnostics :migrate_notice_batching_v1_019 do
       case DB.transaction(db, &migrate_notice_batching_v1_019_in_txn(&1, predecessor, liveness?)) do
         {:ok, :ok} ->
           :ok
@@ -9699,7 +9767,7 @@ defmodule Tightbeam.Schema do
         :ok = DB.execute(db, "PRAGMA foreign_keys = OFF")
         :ok = DB.execute(db, "PRAGMA legacy_alter_table = ON")
 
-        try do
+        Tightbeam.Schema.Restoration.with_diagnostics :upgrade_cannot_proceed do
           case DB.transaction(db, &migrate_cannot_proceed_in_txn/1) do
             {:ok, :ok} ->
               :ok
@@ -9807,7 +9875,7 @@ defmodule Tightbeam.Schema do
     # those references rather than validating the intermediate schema at rename.
     :ok = DB.execute(db, "PRAGMA legacy_alter_table = ON")
 
-    try do
+    Tightbeam.Schema.Restoration.with_diagnostics :migrate_sessions_provider_shape do
       case DB.transaction(db, &migrate_sessions_provider_shape_in_txn(&1, source_shape)) do
         {:ok, :ok} ->
           :ok
@@ -10721,7 +10789,7 @@ defmodule Tightbeam.Schema do
     # Preserve their source-owned references during the table swap.
     :ok = DB.execute(db, "PRAGMA legacy_alter_table = ON")
 
-    try do
+    Tightbeam.Schema.Restoration.with_diagnostics :migrate_cursor_provider_v1_020 do
       case DB.transaction(db, &migrate_cursor_provider_v1_020_in_txn/1) do
         {:ok, :ok} ->
           :ok

@@ -545,11 +545,11 @@ defmodule Tightbeam.Credentials do
 
   @doc "The exact harness-home credential path for one provider on one machine."
   def credential_path(base_dir, machine, provider) do
-    Path.join([
-      Homes.home_path(base_dir, machine, harness_id(provider)),
-      credential_filename(provider)
-    ])
+    credential_path(Homes.home_path(base_dir, machine, harness_id(provider)), provider)
   end
+
+  @doc false
+  def credential_path(home, provider), do: Path.join(home, credential_filename(provider))
 
   @doc false
   def legacy_credential_path(base_dir, provider) when provider in [:openai, :anthropic] do

@@ -1090,10 +1090,10 @@ defmodule Tightbeam.Harness.Pi do
 
     command = "node -e " <> Support.shell_quote(script)
 
-    case target.sh.(Support.catalog_probe_argv(target.host_config.ssh, command)) do
-      {_output, 0} -> {:ok, detail <> "; pi adapter patched"}
-      {output, _exit} -> {:error, %{code: "host_unready", message: String.trim(output)}}
-    end
+    target.host_config.ssh
+    |> Support.catalog_probe_argv(command)
+    |> then(target.sh)
+    |> Tightbeam.Harness.AdapterPatch.remote_result(detail, "pi")
   end
 
   defp local_real_home, do: System.get_env("HOME") || System.user_home!()

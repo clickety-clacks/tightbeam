@@ -90,9 +90,12 @@ pub(crate) fn verify_managed(home: &Path, expected: &str) -> Result<(), String> 
     let cursor_fd = open_dir_at(home_fd.as_raw_fd(), &cursor_name).map_err(|error| {
         format!("cursor execution identity refused: .cursor is not a no-follow directory: {error}")
     })?;
-    ensure_same_dir(home_fd.as_raw_fd(), cursor_fd.as_raw_fd(), &cursor_name).map_err(|_| {
-        "cursor execution identity refused: .cursor changed during launch verification".to_owned()
-    })?;
+    verify_same_dir(
+        home_fd.as_raw_fd(),
+        cursor_fd.as_raw_fd(),
+        &cursor_name,
+        &mut io::stderr(),
+    )?;
 
     let hooks_name = cstring(RAILS_FILE)?;
     let hooks = entry_at(cursor_fd.as_raw_fd(), &hooks_name)?
@@ -108,9 +111,12 @@ pub(crate) fn verify_managed(home: &Path, expected: &str) -> Result<(), String> 
         expected,
         "cursor execution identity refused",
     )?;
-    ensure_same_dir(home_fd.as_raw_fd(), cursor_fd.as_raw_fd(), &cursor_name).map_err(|_| {
-        "cursor execution identity refused: .cursor changed during launch verification".to_owned()
-    })?;
+    verify_same_dir(
+        home_fd.as_raw_fd(),
+        cursor_fd.as_raw_fd(),
+        &cursor_name,
+        &mut io::stderr(),
+    )?;
     Ok(())
 }
 
@@ -249,15 +255,22 @@ where
 
     if let Err(error) = result {
         let mut recovery_errors = Vec::new();
-        let staged = fstat(temporary.as_raw_fd()).ok();
+        let mut diagnostics = io::stderr();
+        let staged = rollback_lookup(fstat(temporary.as_raw_fd()), &mut diagnostics);
 
         if published {
             match observed {
                 Some(previous) => {
-                    let hooks_entry = entry_at(cursor_fd.as_raw_fd(), &hooks_name).ok().flatten();
-                    let recovery_entry = entry_at(cursor_fd.as_raw_fd(), &temporary_name)
-                        .ok()
-                        .flatten();
+                    let hooks_entry = rollback_lookup(
+                        entry_at(cursor_fd.as_raw_fd(), &hooks_name),
+                        &mut diagnostics,
+                    )
+                    .flatten();
+                    let recovery_entry = rollback_lookup(
+                        entry_at(cursor_fd.as_raw_fd(), &temporary_name),
+                        &mut diagnostics,
+                    )
+                    .flatten();
                     let recovery_path = managed_path(&temporary_name);
 
                     if hooks_entry == staged && recovery_entry == Some(previous) {
@@ -283,7 +296,13 @@ where
                     }
                 }
                 None => {
-                    if entry_at(cursor_fd.as_raw_fd(), &hooks_name).ok().flatten() == staged {
+                    if rollback_lookup(
+                        entry_at(cursor_fd.as_raw_fd(), &hooks_name),
+                        &mut diagnostics,
+                    )
+                    .flatten()
+                        == staged
+                    {
                         match unlink_at(cursor_fd.as_raw_fd(), &hooks_name) {
                             Ok(()) => {}
                             Err(rollback_error) => recovery_errors.push(format!(
@@ -302,9 +321,11 @@ where
         }
 
         if temporary_present && !recovery_present {
-            if entry_at(cursor_fd.as_raw_fd(), &temporary_name)
-                .ok()
-                .flatten()
+            if rollback_lookup(
+                entry_at(cursor_fd.as_raw_fd(), &temporary_name),
+                &mut diagnostics,
+            )
+            .flatten()
                 == staged
             {
                 if let Err(cleanup_error) = unlink_at(cursor_fd.as_raw_fd(), &temporary_name) {
@@ -408,12 +429,48 @@ fn open_new_at(directory: libc::c_int, name: &CStr) -> Result<File, String> {
 }
 
 fn ensure_same_dir(parent: libc::c_int, opened: libc::c_int, name: &CStr) -> Result<(), String> {
+    if same_dir(parent, opened, name)? {
+        Ok(())
+    } else {
+        Err(refusal(".cursor changed during publication"))
+    }
+}
+
+fn verify_same_dir(
+    parent: libc::c_int,
+    opened: libc::c_int,
+    name: &CStr,
+    diagnostics: &mut impl Write,
+) -> Result<(), String> {
+    match record_lookup(same_dir(parent, opened, name), "verification", diagnostics) {
+        Some(true) => Ok(()),
+        _ => Err(
+            "cursor execution identity refused: .cursor changed during launch verification"
+                .to_owned(),
+        ),
+    }
+}
+
+fn same_dir(parent: libc::c_int, opened: libc::c_int, name: &CStr) -> Result<bool, String> {
     let opened = fstat(opened)?;
     let current = entry_at(parent, name)?;
-    if !opened.is_dir() || current != Some(opened) {
-        return Err(refusal(".cursor changed during publication"));
+    Ok(opened.is_dir() && current == Some(opened))
+}
+
+fn rollback_lookup<T>(result: Result<T, String>, diagnostics: &mut impl Write) -> Option<T> {
+    record_lookup(result, "rollback", diagnostics)
+}
+
+// The inspection errors are constructed by fstat and entry_at from the OS
+// error alone. Neither function formats descriptor numbers or path names.
+fn record_lookup<T>(result: Result<T, String>, phase: &str, stderr: &mut impl Write) -> Option<T> {
+    match result {
+        Ok(entry) => Some(entry),
+        Err(cause) => {
+            let _ = writeln!(stderr, "Cursor rails {phase} inspection failed: {cause}");
+            None
+        }
     }
-    Ok(())
 }
 
 fn fstat(fd: libc::c_int) -> Result<Entry, String> {
@@ -576,12 +633,46 @@ fn refusal(detail: impl AsRef<str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use std::fs;
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT: AtomicU64 = AtomicU64::new(1);
+
+    #[test]
+    fn failed_verification_stat_keeps_the_refusal_and_reports_the_os_cause() {
+        let name = cstring("private-managed-entry").unwrap();
+        let mut warning = Vec::new();
+
+        assert_eq!(
+            verify_same_dir(-1, -1, &name, &mut warning),
+            Err(
+                "cursor execution identity refused: .cursor changed during launch verification"
+                    .to_owned()
+            )
+        );
+
+        assert_inspection_warning(warning, "verification");
+    }
+
+    #[test]
+    fn failed_rollback_lookup_keeps_the_fallback_and_reports_the_os_cause() {
+        let name = cstring("private-managed-entry").unwrap();
+        let mut warning = Vec::new();
+
+        assert_eq!(rollback_lookup(entry_at(-1, &name), &mut warning), None);
+
+        assert_inspection_warning(warning, "rollback");
+    }
+
+    fn assert_inspection_warning(warning: Vec<u8>, phase: &str) {
+        let warning = String::from_utf8(warning).unwrap();
+        assert!(warning.starts_with(&format!("Cursor rails {phase} inspection failed:")));
+        assert!(warning.contains(&io::Error::from_raw_os_error(libc::EBADF).to_string()));
+        assert!(!warning.contains("private-managed-entry"));
+    }
 
     fn fixture() -> PathBuf {
         let path = std::env::temp_dir().join(format!(

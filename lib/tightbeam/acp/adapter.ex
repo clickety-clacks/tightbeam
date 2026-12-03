@@ -488,6 +488,8 @@ defmodule Tightbeam.Acp.Adapter do
       boot(opts, stderr_path, offset)
     rescue
       error ->
+        Logger.warning("ACP adapter boot failed (#{inspect(error.__struct__)}): boot raised")
+
         {:stop,
          adapter_failure_reason(
            {:boot_failed, Exception.message(error)},
@@ -596,8 +598,9 @@ defmodule Tightbeam.Acp.Adapter do
       case Keyword.fetch(opts, :harness_process_launch_id) do
         {:ok, launch_id} ->
           db = Keyword.get(opts, :db, Tightbeam.DB)
+          runner = Keyword.get(opts, :harness_process_runner)
 
-          case Tightbeam.HarnessProcess.capture_identity(db, launch_id, 5_000, conn) do
+          case Tightbeam.HarnessProcess.capture_identity(db, launch_id, 5_000, conn, runner) do
             :ok ->
               :ok
 
@@ -607,7 +610,7 @@ defmodule Tightbeam.Acp.Adapter do
               {:ok, _task} =
                 Task.start_link(fn ->
                   Process.sleep(250)
-                  result = capture_launch_identity(db, launch_id, conn, 500)
+                  result = capture_launch_identity(db, launch_id, conn, runner, 500)
                   send(parent, {:launch_identity_result, launch_id, result})
                 end)
 
@@ -692,11 +695,11 @@ defmodule Tightbeam.Acp.Adapter do
     end
   end
 
-  defp capture_launch_identity(db, launch_id, conn, delay_ms) do
-    case Tightbeam.HarnessProcess.capture_identity(db, launch_id, 5_000, conn) do
+  defp capture_launch_identity(db, launch_id, conn, runner, delay_ms) do
+    case Tightbeam.HarnessProcess.capture_identity(db, launch_id, 5_000, conn, runner) do
       {:pending, _reason} ->
         Process.sleep(delay_ms)
-        capture_launch_identity(db, launch_id, conn, min(delay_ms * 2, 5_000))
+        capture_launch_identity(db, launch_id, conn, runner, min(delay_ms * 2, 5_000))
 
       answer ->
         answer

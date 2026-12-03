@@ -319,6 +319,74 @@ defmodule Tightbeam.ErrorDiagnostic do
   @spec encode_term(term()) :: term()
   def encode_term(term), do: encode(term, 0)
 
+  @log_reason_codes %{
+    "badarg" => "invalid argument",
+    "closed" => "connection closed",
+    "connection_closed" => "connection closed",
+    "invalid_connection" => "invalid connection",
+    "invalid_statement" => "invalid statement",
+    "function_clause" => "no matching clause",
+    "killed" => "process killed",
+    "noconnection" => "node connection lost",
+    "noproc" => "process unavailable",
+    "normal" => "process exited normally",
+    "referenced" => "references still exist",
+    "shutdown" => "process shut down",
+    "timeout" => "operation timed out"
+  }
+
+  @doc "Render a log summary from exception classes and recognized reason codes."
+  def log_summary(kind, %MatchError{term: {:error, %{__exception__: true} = cause}}) do
+    "#{kind} MatchError, caused by #{log_summary(:error, cause)}"
+  end
+
+  def log_summary(:error, {:badmatch, {:error, cause}}) when is_atom(cause) do
+    log_summary(:error, %MatchError{term: {:error, cause}})
+  end
+
+  def log_summary(kind, %MatchError{term: {:error, cause}}) when is_atom(cause) do
+    "#{kind} MatchError, caused by #{log_summary(:error, cause)}"
+  end
+
+  def log_summary(kind, %{__exception__: true, __struct__: type} = exception) do
+    "#{kind} #{inspect(type)}: #{log_exception_description(Map.get(exception, :message))}"
+  end
+
+  def log_summary(:error, :function_clause), do: "error FunctionClauseError: no matching clause"
+
+  def log_summary(kind, %{"$type" => "tuple", "items" => [tag | _]}),
+    do: log_summary(kind, tag)
+
+  def log_summary(kind, %{"$type" => "atom", "value" => tag}),
+    do: log_reason_code(kind, tag)
+
+  def log_summary(kind, {tag, _payload}) when is_atom(tag),
+    do: log_reason_code(kind, Atom.to_string(tag))
+
+  def log_summary(kind, tag) when is_atom(tag), do: log_reason_code(kind, Atom.to_string(tag))
+  def log_summary(kind, _reason), do: "#{kind}: unspecified reason"
+
+  defp log_reason_code(kind, tag) do
+    case Map.fetch(@log_reason_codes, tag) do
+      {:ok, description} -> "#{kind} #{tag}: #{description}"
+      :error -> "#{kind}: unrecognized reason code"
+    end
+  end
+
+  defp log_exception_description("database is locked"), do: "database is locked"
+  defp log_exception_description("database table is locked"), do: "database table is locked"
+  defp log_exception_description("interrupted"), do: "operation interrupted"
+  defp log_exception_description("UNIQUE constraint failed" <> _), do: "unique constraint failed"
+
+  defp log_exception_description("FOREIGN KEY constraint failed"),
+    do: "foreign key constraint failed"
+
+  defp log_exception_description("NOT NULL constraint failed" <> _),
+    do: "not-null constraint failed"
+
+  defp log_exception_description("CHECK constraint failed" <> _), do: "check constraint failed"
+  defp log_exception_description(_message), do: "exception raised"
+
   @doc "Replace secrets inside free text, keeping everything else in place."
   @spec redact_text(String.t()) :: String.t()
   def redact_text(text) when is_binary(text) do

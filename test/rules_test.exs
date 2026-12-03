@@ -233,7 +233,9 @@ defmodule Tightbeam.RulesTest do
     assert ExUnit.CaptureLog.capture_log(fn ->
              assert [%{name: "healthy-sibling"}] =
                       Rules.load!(ctx.base_dir, ["post", "wake", "status"])
-           end) =~ "broken"
+           end) =~ "rule entry validation unavailable"
+
+    assert %{unavailable_verbs: [%{name: "broken"}]} = Rules.status()
 
     assert {:deny, %{code: "rule_unavailable"}} = Rules.evaluate(ctx.db, call())
     assert {:deny, %{code: "rule_denied"}} = Rules.evaluate(ctx.db, %{call() | verb: "wake"})
@@ -265,8 +267,12 @@ defmodule Tightbeam.RulesTest do
     put_rule(ctx, rule("deny-post", "post", "caller.origin_class", "eq", "user"))
     error = assert_unavailable(ctx, fn -> Rules.load!(ctx.base_dir, ["post", "status"]) end)
 
-    assert error.message =~ "rule file #{path} unavailable"
-    assert error.message =~ "invalid TOML"
+    assert error.log =~ "rule file load unavailable: Toml.Error: invalid TOML"
+    refute error.log =~ "rule file scope readback decode failed"
+    refute error.log =~ path
+
+    assert %{unavailable_verbs: [_, _] = unavailable} = Rules.status()
+    assert Enum.all?(unavailable, &(&1.reason =~ "#{path}: invalid TOML"))
     assert {:deny, %{code: "rule_unavailable"}} = Rules.evaluate(ctx.db, call())
 
     assert {:deny, %{code: "rule_unavailable"}} =
@@ -282,9 +288,12 @@ defmodule Tightbeam.RulesTest do
     for {contents, reason} <- cases do
       path = put_raw(ctx, contents)
       error = assert_unavailable(ctx, fn -> Rules.load!(ctx.base_dir, ["post"]) end)
-      assert error.message =~ path
-      assert error.message =~ reason
-      refute error.message =~ "rule #"
+      assert error.log =~ "rule file load unavailable: ArgumentError: invalid argument"
+      refute error.log =~ path
+      assert %{unavailable_verbs: [%{name: "<file>", reason: stored_reason}]} = Rules.status()
+      assert stored_reason =~ path
+      assert stored_reason =~ reason
+      refute stored_reason =~ "rule #"
     end
   end
 
@@ -368,9 +377,9 @@ defmodule Tightbeam.RulesTest do
     path = put_raw(ctx, rule("same", "post", "caller.origin_class", "eq", "agent"), "b.toml")
 
     error = assert_unavailable(ctx, fn -> Rules.load!(ctx.base_dir, ["post"]) end)
-    assert error.message =~ "same"
-    assert error.message =~ "rule"
-    assert error.message =~ Path.dirname(path)
+    assert error.log =~ "same"
+    assert error.log =~ "rule"
+    assert error.log =~ Path.dirname(path)
 
     File.rm_rf!(Path.join(ctx.base_dir, "identity/rules"))
 
@@ -382,8 +391,8 @@ defmodule Tightbeam.RulesTest do
       )
 
     error = assert_unavailable(ctx, fn -> Rules.load!(ctx.base_dir, ["post"]) end)
-    assert error.message =~ same_file
-    assert error.message =~ "same-table"
+    assert error.log =~ same_file
+    assert error.log =~ "same-table"
   end
 
   test "scalar and ordered operators cover positive negative and boundaries", ctx do
@@ -1235,9 +1244,18 @@ defmodule Tightbeam.RulesTest do
 
     put_raw(ctx, String.replace(shipped, "external_producer = true", "external_producer = false"))
 
-    assert_unavailable(ctx, ~r/F1 unsatisfied verdict gate/, fn ->
-      Rules.load!(ctx.base_dir, Map.keys(ctx.handlers))
-    end)
+    %{log: log} =
+      assert_unavailable(ctx, ~r/F1 unsatisfied verdict gate/, fn ->
+        Rules.load!(ctx.base_dir, Map.keys(ctx.handlers))
+      end)
+
+    assert log =~ "rule graph validation unavailable: ArgumentError: invalid argument"
+
+    assert %{unavailable_verbs: [%{name: "completion-requires-review", reason: graph_reason}]} =
+             Rules.status()
+
+    assert graph_reason =~ "F1 unsatisfied verdict gate"
+    refute graph_reason =~ "ArgumentError"
 
     assigned =
       shipped
@@ -6751,8 +6769,9 @@ defmodule Tightbeam.RulesTest do
                Rules.evaluate(ctx.db, %{call() | verb: verb})
     end
 
-    if is_struct(expected, Regex), do: assert(log =~ expected)
-    if is_binary(expected), do: assert(log =~ expected)
-    %{message: log}
+    message = Enum.map_join(Rules.status().unavailable_verbs, "\n", & &1.reason)
+    if is_struct(expected, Regex), do: assert(message =~ expected)
+    if is_binary(expected), do: assert(message =~ expected)
+    %{message: message, log: log}
   end
 end

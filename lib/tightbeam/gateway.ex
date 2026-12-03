@@ -49,6 +49,7 @@ defmodule Tightbeam.Gateway do
     Rules,
     Roles,
     Schema,
+    StartupPhase,
     SentinelSupervisor,
     SentinelSubscriptions,
     Sentinels,
@@ -121,11 +122,42 @@ defmodule Tightbeam.Gateway do
 
   @doc false
   @spec children_after_preflight(config()) :: [Supervisor.child_spec() | {module(), term()}]
-  def children_after_preflight(config),
-    do: DB.startup_wait(fn -> build_children_after_preflight(config) end)
+  def children_after_preflight(config) do
+    DB.startup_wait(fn ->
+      {children, bind_owner} = build_runtime(config, :standalone, fn _ -> [] end)
+      :ok = bind_owner.()
+      children
+    end)
+  end
 
-  defp build_children_after_preflight(config) do
+  @doc false
+  @spec runtime_after_preflight(config(), (map() -> list())) ::
+          {[Supervisor.child_spec() | {module(), term()}], (-> :ok)}
+  def runtime_after_preflight(config, extra_children \\ fn _ -> [] end),
+    do: DB.startup_wait(fn -> build_runtime(config, :prepared, extra_children) end)
+
+  @doc false
+  def prepare_store_and_law!(config, before_schema \\ fn -> :ok end) do
+    StartupPhase.run(:prepare_store_and_law, fn ->
+      db = Map.get(config, :db, Tightbeam.DB)
+      :ok = DB.assert_base_admitted!(db, config.base_dir)
+      Tightbeam.FirstRunTour.init_identity!(config.base_dir, db)
+      before_schema.()
+      :ok = Schema.ensure_all(db)
+      _ = Tightbeam.Identity.RailScopeMigration.run!(config.base_dir, db)
+      load_law!(config)
+      :ok
+    end)
+  end
+
+  @doc false
+  def enable_row_wait_recognition(db) do
+    StartupPhase.run(:enable_row_wait_recognition, fn -> Wakes.activate_wait_recognition(db) end)
+  end
+
+  defp build_runtime(config, preparation, extra_children) do
     db = Map.get(config, :db, Tightbeam.DB)
+    owner = GenServer.whereis(db)
     # The handler and lane closures need the same DB that this composition
     # root admitted. `served_snapshot/4` uses it to read session-scoped state.
     blob_options =
@@ -138,66 +170,13 @@ defmodule Tightbeam.Gateway do
         artifact_blob_root: Keyword.fetch!(blob_options, :root)
       })
 
-    :ok = DB.assert_base_admitted!(db, config.base_dir)
-    Tightbeam.FirstRunTour.init_identity!(config.base_dir, db)
-    prod_limit = Map.get(config, :prod_limit, 3)
-
-    unless is_integer(prod_limit) and prod_limit >= 0 do
-      raise ArgumentError, "prod_limit must be an integer >= 0"
+    if preparation == :standalone do
+      :ok = prepare_store_and_law!(config, fn -> validate_provisioning!(config) end)
     end
 
-    File.mkdir_p!(config.base_dir)
+    {cli_token, cli_bin, defaults} =
+      StartupPhase.run(:provision_gateway, fn -> provision_gateway!(config, preparation) end)
 
-    :ok = Schema.ensure_all(db)
-    _ = Tightbeam.Identity.RailScopeMigration.run!(config.base_dir, db)
-    warn_missing_installed_kungfu(config.base_dir)
-    load_law!(config)
-    :ok = AdminProjection.bootstrap_served(db, config.base_dir)
-    :ok = TerminalCredentialFailure.reconcile_all(db)
-
-    :ok = Assignments.audit_review_item_conflicts(db)
-
-    gateway_path = Path.join(config.base_dir, "gateway.json")
-
-    cli_token =
-      with {:ok, encoded} <- File.read(gateway_path),
-           {:ok, %{"cliToken" => token}} <- JSON.decode(encoded),
-           true <- is_binary(token) and token != "" do
-        token
-      else
-        _ -> "tbc_" <> (:crypto.strong_rand_bytes(24) |> Base.url_encode64(padding: false))
-      end
-
-    # R5: round-trip the OWNED pid so the lifecycle `stop` verb can SIGTERM this
-    # exact process by identity — no Erlang node, no cookie, no handshake. The
-    # identity is the TRIPLE pid + command + START TIME, all captured now (the VM
-    # is up by the time this runs) and all re-checked before any signal. The pid
-    # alone is a reusable name, and pid + command is still not an identity: a
-    # LATER process can carry the same command line (a second gateway started the
-    # same way), and only the start time tells this process apart from such a
-    # successor.
-    # Keep the node field for descriptor readers, including developer nodes.
-    # `cliToken` is preserved (read above); `port`/`node`/`ownedPid`/
-    # `ownedCommand`/`ownedStart` are overwritten every boot.
-    owned_pid = System.pid()
-
-    File.write!(
-      gateway_path,
-      JSON.encode!(%{
-        port: config.port,
-        cliToken: cli_token,
-        node: System.get_env("RELEASE_NODE"),
-        ownedPid: owned_pid,
-        ownedCommand: ps_field(owned_pid, "command"),
-        ownedStart: ps_field(owned_pid, "lstart")
-      })
-    )
-
-    File.chmod!(gateway_path, 0o600)
-    provision_host_endpoints(db, config, cli_token)
-    cli_bin = install_cli_bin(config.base_dir)
-    defaults = defaults(config, db)
-    :ok = Tightbeam.FirstRunTour.ensure(db, defaults)
     # Bubble recognition stays outside the lane transaction; it can enqueue
     # turns and therefore must not run synchronously inside LaneManager.
     on_terminal = fn _session_key, seq ->
@@ -214,17 +193,16 @@ defmodule Tightbeam.Gateway do
 
     runner = turn_runner(Map.put(config, :db, db))
 
-    # Identity is loaded at composition time; a malformed manifest fails the
-    # boot (bad law stops the boot). Placement owns every host mechanic.
-    load_law!(config, Map.keys(handler_table))
+    if preparation == :standalone, do: :ok = enable_row_wait_recognition(db)
 
-    :ok = Wakes.activate_wait_recognition(db)
-    :ok = Supervision.close_retired_holder_assignments(db)
+    StartupPhase.run(:recover_legacy_work, fn ->
+      :ok = Supervision.close_retired_holder_assignments(db)
 
-    case Supervision.drain_legacy_inactivity_wakes(db) do
-      :ok -> :ok
-      {:error, error} -> raise error
-    end
+      case Supervision.drain_legacy_inactivity_wakes(db) do
+        :ok -> :ok
+        {:error, error} -> raise error
+      end
+    end)
 
     adapter_config = config |> Map.put(:cli_bin, cli_bin) |> Map.put(:db, db)
     adapter_context = fn key -> Placement.adapter_context(adapter_config, key) end
@@ -246,6 +224,8 @@ defmodule Tightbeam.Gateway do
       defaults: defaults
     }
 
+    capacity_enabled = Map.get(config, :provider_accounts_enabled, false)
+
     router_deps =
       Map.merge(socket_deps, %{
         base_dir: config.base_dir,
@@ -253,6 +233,7 @@ defmodule Tightbeam.Gateway do
         cli_token: cli_token,
         diagnostic_scope: config[:diagnostic_scope] || %{},
         session_status: fn session_key -> session_status(session_key, db, config) end,
+        provider_accounts_enabled: capacity_enabled,
         adapter_coordinator: Tightbeam.AdapterCoordinator,
         setup_readiness: fn ->
           readiness =
@@ -294,9 +275,17 @@ defmodule Tightbeam.Gateway do
       )
     end
 
-    # The schema pass is only the first part of boot. Keep durable recognition
-    # dormant through the remaining migrations and reconciliations above.
-    :ok = Tightbeam.Recognition.activate(db)
+    # A rest-for-one restart reuses these child specs without recomposing the
+    # gateway. Bind the replacement owner before the runtime starts serving.
+    bind_owner = fn ->
+      StartupPhase.run(:bind_database_owner, fn ->
+        if GenServer.whereis(db) != owner do
+          :ok = Tightbeam.FilingRemedy.install_handlers(db, handler_table)
+        end
+
+        :ok = Tightbeam.Recognition.activate(db)
+      end)
+    end
 
     (credential_children(config, db) ++
        [
@@ -311,7 +300,10 @@ defmodule Tightbeam.Gateway do
          {Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry},
          if(Tightbeam.PeopleMessages.enabled?(), do: Tightbeam.PeopleReadiness),
          {Task, fn -> DB.owed_work(fn -> HarnessHealth.resume_other_routes(db) end) end},
-         {Tightbeam.Firehose.Hub, name: Tightbeam.Firehose.Hub, db: db},
+         {Tightbeam.Firehose.Hub, name: Tightbeam.Firehose.Hub, db: db}
+       ] ++
+       extra_children.(adapter_config) ++
+       [
          # Ahead of Supervision and Bandit deliberately: both can reach a check-tier
          # statute, and the episode writer must already own the ordering before the first
          # evaluation runs. Explicitly a child rather than lazily started — a lazy start
@@ -386,6 +378,77 @@ defmodule Tightbeam.Gateway do
          )
        ])
     |> Enum.reject(&is_nil/1)
+    |> then(&{&1, bind_owner})
+  end
+
+  defp provision_gateway!(config, preparation) do
+    db = config.db
+
+    if preparation == :prepared do
+      # Recheck admission immediately before writing the descriptor and CLI.
+      :ok = DB.assert_base_admitted!(db, config.base_dir)
+      validate_provisioning!(config)
+    end
+
+    warn_missing_installed_kungfu(config.base_dir)
+    :ok = AdminProjection.bootstrap_served(db, config.base_dir)
+    :ok = TerminalCredentialFailure.reconcile_all(db)
+
+    :ok = Assignments.audit_review_item_conflicts(db)
+
+    gateway_path = Path.join(config.base_dir, "gateway.json")
+
+    cli_token =
+      with {:ok, encoded} <- File.read(gateway_path),
+           {:ok, %{"cliToken" => token}} <- JSON.decode(encoded),
+           true <- is_binary(token) and token != "" do
+        token
+      else
+        _ -> "tbc_" <> (:crypto.strong_rand_bytes(24) |> Base.url_encode64(padding: false))
+      end
+
+    # R5: round-trip the OWNED pid so the lifecycle `stop` verb can SIGTERM this
+    # exact process by identity — no Erlang node, no cookie, no handshake. The
+    # identity is the TRIPLE pid + command + START TIME, all captured now (the VM
+    # is up by the time this runs) and all re-checked before any signal. The pid
+    # alone is a reusable name, and pid + command is still not an identity: a
+    # LATER process can carry the same command line (a second gateway started the
+    # same way), and only the start time tells this process apart from such a
+    # successor.
+    # Keep the node field for descriptor readers, including developer nodes.
+    # `cliToken` is preserved (read above); `port`/`node`/`ownedPid`/
+    # `ownedCommand`/`ownedStart` are overwritten every boot.
+    owned_pid = System.pid()
+
+    File.write!(
+      gateway_path,
+      JSON.encode!(%{
+        port: config.port,
+        cliToken: cli_token,
+        node: System.get_env("RELEASE_NODE"),
+        ownedPid: owned_pid,
+        ownedCommand: ps_field(owned_pid, "command"),
+        ownedStart: ps_field(owned_pid, "lstart")
+      })
+    )
+
+    File.chmod!(gateway_path, 0o600)
+    provision_host_endpoints(db, config, cli_token)
+    cli_bin = install_cli_bin(config.base_dir)
+    defaults = defaults(config, db)
+    :ok = Tightbeam.FirstRunTour.ensure(db, defaults)
+
+    {cli_token, cli_bin, defaults}
+  end
+
+  defp validate_provisioning!(config) do
+    prod_limit = Map.get(config, :prod_limit, 3)
+
+    unless is_integer(prod_limit) and prod_limit >= 0 do
+      raise ArgumentError, "prod_limit must be an integer >= 0"
+    end
+
+    File.mkdir_p!(config.base_dir)
   end
 
   @doc """
@@ -1930,7 +1993,9 @@ defmodule Tightbeam.Gateway do
     |> compile_handler_specs!()
   end
 
-  @direct_state_classes ~w(message.created transition.recorded tool_call.started tool_call.ended wake.fired turn.started turn.ended artifact.archived artifact.released decision_request.consumed decision_request.superseded decision_request.updated)
+  # Classes the runtime emits itself, outside any verb's declared effects,
+  # derived from the state resource declaration (priv/state_resources.json).
+  @direct_state_classes Tightbeam.StateResourceContract.direct_state_classes()
 
   @doc false
   @spec compile_handler_specs!(map()) ::
@@ -7700,8 +7765,32 @@ defmodule Tightbeam.Gateway do
   defp apply_failure_text(%{"message" => message}) when is_binary(message), do: message
   defp apply_failure_text(reason), do: inspect(reason)
 
+  defp onboard_antigravity_result(config, params) do
+    machine = params[:machine] || Placement.local_host_name()
+
+    with true <-
+           params[:phase] == "begin" and params[:kind] == "subscription" and
+             is_nil(params[:source]),
+         {:ok, target} <- Placement.account_target(config, machine),
+         {:ok, result} <- Tightbeam.Harness.Antigravity.native_onboarding(target) do
+      Map.put(result, :machine, machine)
+    else
+      false ->
+        %{code: "invalid_message", message: "Antigravity uses its native terminal sign-in."}
+
+      {:error, :unknown_host} ->
+        %{code: "unknown_host", message: "unknown onboarding machine"}
+
+      {:error, denial} ->
+        denial
+    end
+  end
+
   defp onboard_result(config, %{params: %{provider: command} = params} = call) do
     case Harness.onboarding_provider(command) do
+      {_provider, "antigravity-native-login"} ->
+        onboard_antigravity_result(config, params)
+
       {provider, ceremony} ->
         case params[:phase] do
           phase when phase in ["begin", "finish", "cancel"] ->
@@ -13424,11 +13513,7 @@ defmodule Tightbeam.Gateway do
 
   defp retirement_plan_in_txn(txn, root_key, owner, keep_open_descendants?) do
     rows =
-      Txn.q(
-        txn,
-        "SELECT sessionKey, #{Org.current_parent_sql("sessions")}, state, displayName " <>
-          "FROM sessions ORDER BY createdAt, sessionKey"
-      )
+      Tightbeam.SessionStore.named_lineage_in_txn(txn)
 
     sessions_by_key =
       Map.new(rows, fn [key, parent_key, state, display_name] ->
@@ -13633,10 +13718,7 @@ defmodule Tightbeam.Gateway do
 
   defp retired_subtree_keys(db, root_key) do
     {:ok, rows} =
-      DB.query(
-        db,
-        "SELECT sessionKey, #{Org.current_parent_sql("sessions")}, state FROM sessions ORDER BY createdAt, sessionKey"
-      )
+      Tightbeam.SessionStore.query_lineage(db)
 
     children = Enum.group_by(rows, &Enum.at(&1, 1))
 

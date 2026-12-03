@@ -14,6 +14,7 @@ kernel Tightbeam.RecordEvents
 kernel Tightbeam.RecordEvents.ShapeError
 kernel Tightbeam.Schema
 kernel Tightbeam.Schema.RouteIdentifiers
+kernel Tightbeam.SessionStore
 core Tightbeam
 core Tightbeam.AttachmentDelivery
 core Tightbeam.BuildStamp
@@ -77,6 +78,7 @@ coordination Tightbeam.Assignments
 coordination Tightbeam.AttestEvidence
 coordination Tightbeam.AttestFileCheck
 coordination Tightbeam.CoordinatorHoldDecisions
+coordination Tightbeam.CronWake
 coordination Tightbeam.DeliveryResponsibilities
 coordination Tightbeam.Dispatch
 coordination Tightbeam.DispatchAudit
@@ -108,7 +110,6 @@ policy Tightbeam.Capacity.ReadPolicy
 policy Tightbeam.Capacity.Summary
 policy Tightbeam.Containment
 policy Tightbeam.CriticalLeases
-policy Tightbeam.CronWake
 policy Tightbeam.DeployReadiness
 policy Tightbeam.DiagnosticExpiry
 policy Tightbeam.Diagnostics
@@ -121,6 +122,7 @@ policy Tightbeam.FeatureSmokeHome
 policy Tightbeam.FeatureSmokePlan
 policy Tightbeam.FeatureSmokeTopology
 policy Tightbeam.FileEffectEvidence
+policy Tightbeam.FilingRemedy.Data
 policy Tightbeam.HarnessHealth
 policy Tightbeam.HarnessHealth.CompactionObservation
 policy Tightbeam.HarnessHealth.Hold
@@ -194,6 +196,8 @@ edges Tightbeam.Acp.ContextUsage
 edges Tightbeam.AdapterCoordinator
 edges Tightbeam.AdapterHealthSnapshot
 edges Tightbeam.Assets
+edges Tightbeam.Capacity.Collector
+edges Tightbeam.Capacity.Service
 edges Tightbeam.Credentials
 edges Tightbeam.Devices
 edges Tightbeam.Firehose

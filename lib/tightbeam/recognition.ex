@@ -435,22 +435,78 @@ defmodule Tightbeam.Recognition do
   # transaction, carry out the work and settle the row. The inline attempt and
   # every retry run this same path from the stored bytes.
   defp settle(db, id, payload, deadline \\ nil) do
+    case safely(fn -> resolve!(payload) end) do
+      {:ok, module, version, facts} ->
+        if Kinds.outside_transaction?(module),
+          do: run_outside(db, id, module, version, facts),
+          else: replay_in_transaction(db, id, module, version, facts, deadline)
+
+      {:unknown, _kind, _version, _source} = unknown ->
+        {:ok, unknown}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp replay_in_transaction(db, id, module, version, facts, deadline) do
     safely(fn ->
-      case resolve!(payload) do
-        {:ok, module, version, facts} ->
-          transaction = fn txn ->
-            [[1]] = Txn.q(txn, "SELECT 1 FROM pending_recognition WHERE id=?1", [id])
-            settle_in_txn(txn, id, replay!(module, txn, version, facts))
-          end
-
-          if deadline,
-            do: DB.transaction_until(db, transaction, deadline),
-            else: DB.transaction(db, transaction)
-
-        unknown ->
-          {:ok, unknown}
+      transaction = fn txn ->
+        [[1]] = Txn.q(txn, "SELECT 1 FROM pending_recognition WHERE id=?1", [id])
+        settle_in_txn(txn, id, replay!(module, txn, version, facts))
       end
+
+      if deadline,
+        do: DB.transaction_until(db, transaction, deadline),
+        else: DB.transaction(db, transaction)
     end)
+  end
+
+  # A handler that commits its own effects runs outside any transaction, under
+  # the same time limit as a format-1 callback that does, and the row settles
+  # afterwards in its own commit. A crash in between runs it again.
+  defp run_outside(db, id, module, version, facts) do
+    task = Task.async(fn -> safely(fn -> {:ok, module.run(db, id, version, facts)} end) end)
+
+    outcome =
+      case Task.yield(task, DB.call_timeout()) || Task.shutdown(task, :brutal_kill) do
+        {:ok, result} -> result
+        _ -> {:error, %DB.DeadlineExceeded{}}
+      end
+
+    case outcome do
+      {:ok, :ok} ->
+        # The work is done; if its row cannot be deleted, report the failure
+        # so the worker backs off instead of selecting the row again at once.
+        case finish(db, id) do
+          {:error, _} = error -> error
+          _ -> {:ok, :settled}
+        end
+
+      {:ok, {:await_fact, kind, scope}} when is_binary(kind) and is_binary(scope) ->
+        park(db, &await_fact_in_txn(&1, id, kind, scope))
+
+      {:ok, {:defer_until, when_ms}} when is_integer(when_ms) ->
+        park(db, &defer_in_txn(&1, id, when_ms))
+
+      {:ok, _other} ->
+        {:error, DB.Error.exception(message: "recognition replay returned an unknown outcome")}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp park(db, park_in_txn) do
+    case safely(fn ->
+           DB.transaction(db, fn txn ->
+             park_in_txn.(txn)
+             nudge_in_txn(txn)
+           end)
+         end) do
+      {:ok, _} -> {:ok, :settled}
+      {:error, _} = error -> error
+    end
   end
 
   defp resolve!(payload) do

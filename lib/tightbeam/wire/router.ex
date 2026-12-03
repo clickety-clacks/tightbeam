@@ -828,6 +828,30 @@ defmodule Tightbeam.Wire.Router do
     d1_collection(conn, Map.fetch!(@d1_resources, :artifacts))
   end
 
+  get "/api/capacity", operation: "http.api_capacity.usage" do
+    capacity_read(conn, :usage)
+  end
+
+  get "/api/capacity/forecast", operation: "http.api_capacity.forecast" do
+    capacity_read(conn, :forecast)
+  end
+
+  get "/api/capacity/health", operation: "http.api_capacity.health" do
+    capacity_read(conn, :health)
+  end
+
+  get "/api/capacity/:account_id/history", operation: "http.api_capacity.account_history" do
+    capacity_read(conn, :history, account_id)
+  end
+
+  get "/api/capacity/:account_id/forecast", operation: "http.api_capacity.account_forecast" do
+    capacity_read(conn, :forecast, account_id)
+  end
+
+  get "/api/capacity/:account_id", operation: "http.api_capacity.account_usage" do
+    capacity_read(conn, :usage, account_id)
+  end
+
   get "/api/harness-processes", operation: "http.api_harness_processes.list" do
     d1_collection(conn, Map.fetch!(@d1_resources, :harness_processes))
   end
@@ -1236,6 +1260,7 @@ defmodule Tightbeam.Wire.Router do
   rescue
     error in [ArgumentError, KeyError, MatchError] ->
       reraise_overload(error, __STACKTRACE__)
+      projection_failed(error, "core_detail", spec.resource)
       state_error(conn, spec.resource, 500, "projection_invalid", nil)
   end
 
@@ -1367,6 +1392,7 @@ defmodule Tightbeam.Wire.Router do
   rescue
     error in [ArgumentError, KeyError, MatchError] ->
       reraise_overload(error, __STACKTRACE__)
+      projection_failed(error, "read_marker_index", "read markers")
       state_error(conn, "read markers", 500, "projection_invalid", nil)
   end
 
@@ -1548,6 +1574,7 @@ defmodule Tightbeam.Wire.Router do
   rescue
     error in [ArgumentError, KeyError, MatchError] ->
       reraise_overload(error, __STACKTRACE__)
+      projection_failed(error, "session_index", "sessions")
       state_error(conn, "sessions", 500, "projection_invalid", nil)
   end
 
@@ -1976,6 +2003,7 @@ defmodule Tightbeam.Wire.Router do
   rescue
     error in [ArgumentError, KeyError, MatchError] ->
       reraise_overload(error, __STACKTRACE__)
+      projection_failed(error, "session_collection", resource)
       state_error(conn, resource, 500, "projection_invalid", nil)
   end
 
@@ -2221,6 +2249,7 @@ defmodule Tightbeam.Wire.Router do
   rescue
     error in [ArgumentError, KeyError, MatchError] ->
       reraise_overload(error, __STACKTRACE__)
+      projection_failed(error, "tool_calls_collection", "tool calls")
       state_error(conn, "tool calls", 500, "projection_invalid", nil)
   end
 
@@ -2286,7 +2315,8 @@ defmodule Tightbeam.Wire.Router do
       {:error, status, code, message} -> state_error(conn, resource, status, code, message)
     end
   rescue
-    _error in [ArgumentError, KeyError, MatchError] ->
+    error in [ArgumentError, KeyError, MatchError] ->
+      projection_failed(error, "turn_events_collection", "turn events")
       state_error(conn, "turn events", 500, "projection_invalid", nil)
   end
 
@@ -2883,6 +2913,7 @@ defmodule Tightbeam.Wire.Router do
   rescue
     error in [ArgumentError, KeyError, MatchError] ->
       reraise_overload(error, __STACKTRACE__)
+      projection_failed(error, "d1_collection", spec.resource)
       d1_error(conn, spec.resource, 500, "projection_invalid", nil)
   end
 
@@ -3152,6 +3183,7 @@ defmodule Tightbeam.Wire.Router do
   rescue
     error in [ArgumentError, KeyError, MatchError] ->
       reraise_overload(error, __STACKTRACE__)
+      projection_failed(error, "execution_map", "execution map")
       d1_error(conn, "execution map", 500, "projection_invalid", nil)
   end
 
@@ -3369,6 +3401,7 @@ defmodule Tightbeam.Wire.Router do
   rescue
     error in [ArgumentError, KeyError, MatchError] ->
       reraise_overload(error, __STACKTRACE__)
+      projection_failed(error, "attests_collection", "attests")
       d1_error(conn, "attests", 500, "projection_invalid", nil)
   end
 
@@ -3389,6 +3422,7 @@ defmodule Tightbeam.Wire.Router do
   rescue
     error in [ArgumentError, KeyError, MatchError] ->
       reraise_overload(error, __STACKTRACE__)
+      projection_failed(error, "d1_detail", spec.resource)
       d1_error(conn, spec.resource, 500, "projection_invalid", nil)
   end
 
@@ -3411,7 +3445,116 @@ defmodule Tightbeam.Wire.Router do
   rescue
     error in [ArgumentError, KeyError, MatchError] ->
       reraise_overload(error, __STACKTRACE__)
+      projection_failed(error, "work_item_trace", "work-item trace")
       d1_error(conn, "work-item trace", 500, "projection_invalid", nil)
+  end
+
+  defp capacity_read(conn, operation, id \\ nil) do
+    with {:ok, auth} <- d1_bearer_auth(conn),
+         {:ok, query} <- d1_query(conn.query_string),
+         {:ok, principal} <- d1_principal(auth, query, conn),
+         true <- principal.is_admin and not match?({:session, _}, auth),
+         :ok <- capacity_availability(conn),
+         {:ok, mode} <- capacity_mode(operation, Map.delete(query, "asUser")),
+         {:ok, body} <- capacity_body(conn, operation, id, mode) do
+      d1_send(conn, 200, JSON.encode!(StateResources.observation(body)))
+    else
+      false -> d1_error(conn, "capacity", 404, "not_found", nil)
+      {:error, status, code, message} -> d1_error(conn, "capacity", status, code, message)
+      {:error, error} -> capacity_error(conn, error)
+    end
+  end
+
+  defp capacity_availability(conn) do
+    if Map.get(deps(conn), :provider_accounts_enabled, false) do
+      :ok
+    else
+      {:error, 503, "CAPACITY_DISABLED", "Capacity is disabled on this gateway."}
+    end
+  end
+
+  defp capacity_mode(:usage, %{"refresh" => [value]} = query) when map_size(query) == 1 do
+    case value do
+      "background" -> {:ok, :background}
+      "wait" -> {:ok, :wait}
+      "cache" -> {:ok, :snapshot}
+      _ -> {:error, 400, "INVALID_REQUEST", "Unknown refresh mode."}
+    end
+  end
+
+  defp capacity_mode(_, query) when map_size(query) == 0, do: {:ok, :background}
+  defp capacity_mode(_, _), do: {:error, 400, "INVALID_REQUEST", "Unknown capacity query."}
+
+  defp capacity_body(conn, :usage, nil, mode),
+    do: Tightbeam.Capacity.Service.usage(db(conn), capacity_server(conn), mode)
+
+  defp capacity_body(conn, :forecast, nil, _mode),
+    do: {:ok, Tightbeam.Capacity.Service.forecast(db(conn))}
+
+  defp capacity_body(conn, :health, nil, _mode),
+    do: {:ok, Tightbeam.Capacity.Service.health(db(conn))}
+
+  defp capacity_body(conn, operation, id, mode) do
+    service = Tightbeam.Capacity.Service
+
+    case Tightbeam.ProviderAccounts.get(db(conn), id) do
+      %{"kind" => "subscription", "loginState" => state} = account when state != "removed" ->
+        case operation do
+          :usage ->
+            result = service.usage(db(conn), capacity_server(conn), account, mode)
+
+            if mode != :snapshot and result.status == "error",
+              do: {:error, result.error},
+              else: {:ok, result}
+
+          :history ->
+            {:ok, service.history(db(conn), account)}
+
+          :forecast ->
+            {:ok, service.forecast(db(conn), account)}
+        end
+
+      _ ->
+        {:error, 404, "ACCOUNT_NOT_FOUND", "Capacity account not found."}
+    end
+  end
+
+  defp capacity_server(conn),
+    do: Map.get(deps(conn), :capacity_server, Tightbeam.Capacity.Service)
+
+  defp capacity_error(conn, nil), do: capacity_error(conn, %{code: "UPSTREAM_UNAVAILABLE"})
+
+  defp capacity_error(conn, %{code: code} = detail) do
+    status =
+      case code do
+        "UPSTREAM_RATE_LIMITED" -> 429
+        "UPSTREAM_CONTRACT_CHANGED" -> 502
+        "HISTORY_PERSISTENCE_ERROR" -> 500
+        "NO_ACCOUNTS_ONBOARDED" -> 409
+        "TOKEN_SCOPE_INSUFFICIENT" -> 409
+        "REFRESH_REJECTED" -> 409
+        "CREDENTIAL_" <> _ -> 409
+        _ -> 503
+      end
+
+    error = Map.put(detail, :message, Tightbeam.Capacity.Service.error_message(code))
+
+    conn =
+      if delay = detail[:retry_after_seconds] do
+        Plug.Conn.put_resp_header(conn, "retry-after", Integer.to_string(delay))
+      else
+        conn
+      end
+
+    d1_send(
+      conn,
+      status,
+      JSON.encode!(%{
+        schemaVersion: 1,
+        resource: "capacity",
+        error: StateResources.observation(error)
+      })
+    )
   end
 
   defp d1_bearer_auth(conn) do
@@ -4848,6 +4991,16 @@ defmodule Tightbeam.Wire.Router do
 
   # A read that met the overloaded database owner is not an invalid projection.
   # Let the request boundary answer it as the retryable refusal it is.
+  # A projection that raised answers projection_invalid and nothing more; the
+  # server log keeps the exception class and the fixed phase that raised. The
+  # exception message is left out: it can quote row data.
+  defp projection_failed(error, phase, resource) do
+    Logger.warning(
+      "state projection failed phase=#{phase} resource=#{inspect(resource)} " <>
+        "error=#{inspect(error.__struct__)}"
+    )
+  end
+
   defp reraise_overload(error, stacktrace) do
     if DB.overload_error?(error), do: reraise(error, stacktrace), else: :ok
   end

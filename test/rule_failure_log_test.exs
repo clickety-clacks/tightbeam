@@ -389,11 +389,18 @@ defmodule Tightbeam.RuleFailureLogTest do
   end
 
   test "an exception evaluating refused-rule scope leaves the verb closed", ctx do
-    capture_log(fn ->
-      load_kungfu_rule(ctx, """
-      deny_when = [{ fact = "no.such.fact", op = "eq", value = "open" }]
-      """)
-    end)
+    load_log =
+      capture_log(fn ->
+        load_kungfu_rule(ctx, """
+        deny_when = [{ fact = "no.such.fact", op = "eq", value = "open" }]
+        """)
+      end)
+
+    assert load_log =~ "rule entry validation unavailable: ArgumentError: invalid argument"
+    assert %{unavailable_verbs: [%{verb: "work-item-reopen", reason: reason}]} = Rules.status()
+    assert reason =~ ~s(has unknown fact: "no.such.fact")
+    refute load_log =~ "no.such.fact"
+    refute reason =~ "ArgumentError"
 
     assert :ok = Rules.evaluate(ctx.db, call("work-item-reopen", %{}))
 
@@ -406,6 +413,192 @@ defmodule Tightbeam.RuleFailureLogTest do
     assert log =~ "refused rule scope evaluation failed: BadMapError: expected a map"
     refute log =~ @private_value
     refute log =~ ctx.dir
+  end
+
+  for {step, condition, detail} <- [
+        {"entry", ~s(fact = "target.archetype", op = "in", value = ["#{@private_value}"]),
+         "archetype comparison"},
+        {"graph", ~s(fact = "assignment.verdicts", op = "not_in", value = ["#{@private_value}"]),
+         "F1 unsatisfied verdict gate"}
+      ] do
+    test "a refused #{step} keeps private condition values in the record and out of the warning",
+         ctx do
+      seed_kungfu_session(ctx.db)
+
+      log =
+        capture_log(fn ->
+          assert [] = load_kungfu_rule(ctx, "deny_when = [{ #{unquote(condition)} }]")
+        end)
+
+      assert log =~
+               "rule #{unquote(step)} validation unavailable: ArgumentError: invalid argument"
+
+      refute log =~ @private_value
+      refute log =~ ctx.dir
+
+      assert %{unavailable_verbs: [%{verb: "work-item-reopen", reason: reason}]} = Rules.status()
+      assert reason =~ unquote(detail)
+      assert reason =~ @private_value
+      assert reason =~ ctx.dir
+
+      assert {:deny, %{code: "rule_unavailable"}} =
+               Rules.evaluate(ctx.db, %{
+                 call("work-item-reopen", %{})
+                 | principal: {:session, "analyst"}
+               })
+
+      assert :ok = Rules.evaluate(ctx.db, call("work-item-reopen", %{}))
+    end
+  end
+
+  test "a rule file read failure keeps the refusal and logs the cause once", ctx do
+    path = Path.join(ctx.dir, "identity/rules/#{@private_value}.toml")
+    File.mkdir!(path)
+
+    log =
+      capture_log(fn ->
+        assert [] = Rules.load!(ctx.dir, ["post"])
+      end)
+
+    assert log =~ "rule file load unavailable: File.Error: eisdir"
+    refute log =~ "rule file scope readback failed"
+    refute log =~ @private_value
+    refute log =~ ctx.dir
+
+    assert %{unavailable_verbs: [%{verb: "post", reason: reason}]} = Rules.status()
+    assert reason =~ path
+    assert {:deny, %{code: "rule_unavailable"}} = Rules.evaluate(ctx.db, call("post", %{}))
+  end
+
+  test "a failed caller candidate query keeps the original queued-turn caller", ctx do
+    transition = seed_queue_transition(ctx.db)
+
+    load_notice(
+      ctx,
+      "post",
+      "turn.caller_queued_count",
+      "gte",
+      1,
+      "{session_key}"
+    )
+
+    assert {:ok, [{:notice, _, %{origin: "user:fixture-flood-sender"}, _}]} =
+             DB.transaction(ctx.db, &Rules.row_commit_effects_in_txn(&1, transition))
+
+    assert_read_fallback(ctx.db, "SELECT origin FROM turns", "rule caller candidate", fn txn ->
+      assert [{:notice, _, %{origin: "user:owner"}, [{"turn.caller_queued_count", 1}]}] =
+               Rules.row_commit_effects_in_txn(txn, transition)
+    end)
+  end
+
+  test "a failed queue snapshot leaves the backlog fact unavailable", ctx do
+    transition = seed_queue_transition(ctx.db)
+    load_notice(ctx, "post", "turn.backlogged", "eq", true, "{session_key}")
+
+    assert {:ok, [{:notice, _, _, [{"turn.backlogged", true}]}]} =
+             DB.transaction(ctx.db, &Rules.row_commit_effects_in_txn(&1, transition))
+
+    assert_read_fallback(
+      ctx.db,
+      "SELECT COUNT(*),MIN(createdAt) FROM turns",
+      "rule queued turn snapshot",
+      fn txn -> assert [] = Rules.row_commit_effects_in_txn(txn, transition) end
+    )
+  end
+
+  test "failed owner and active session reads leave the notice recipient unresolved", ctx do
+    transition = seed_work_item_transition(ctx.db)
+    seed_kungfu_session(ctx.db, @private_value)
+
+    assert {:ok, []} =
+             DB.query(
+               ctx.db,
+               "UPDATE work_items SET deliveryOwnerSessionKey = ?1 WHERE id = ?1",
+               [@private_value]
+             )
+
+    load_notice(
+      ctx,
+      "work-item-reopen",
+      "work_item.state",
+      "eq",
+      "open",
+      "{assignment_opener_or_coordinator_session}"
+    )
+
+    assert {:ok, [{:notice, rule, call, _}]} =
+             DB.transaction(ctx.db, &Rules.row_commit_effects_in_txn(&1, transition))
+
+    assert {:ok, {:ok, %{bound_session: @private_value}}} =
+             DB.transaction(ctx.db, &Rules.resolve_notice_in_txn(&1, rule, call))
+
+    for {query, step} <- [
+          {"SELECT ownerUserId FROM work_items", "rule work item owner"},
+          {"SELECT 1 FROM sessions", "rule active notice session"}
+        ] do
+      assert_read_fallback(ctx.db, query, step, fn txn ->
+        assert {:error, "assignment_opener_or_coordinator_session"} =
+                 Rules.resolve_notice_in_txn(txn, rule, call)
+      end)
+    end
+  end
+
+  test "a failed triggering attest read leaves the review count unavailable", ctx do
+    seed_work_item_transition(ctx.db)
+    seed_kungfu_session(ctx.db)
+
+    assert :ok =
+             DB.execute(ctx.db, """
+             INSERT INTO assignments (id,subject,holderKey,openedByUser,openedAt)
+               VALUES ('producer','Producer','analyst','owner',1);
+             INSERT INTO assignments
+               (id,subject,holderKey,openedByUser,openedAt,reviewsAssignmentId)
+               VALUES ('review','Review','analyst','owner',1,'producer');
+             """)
+
+    assert {:ok, []} =
+             DB.query(ctx.db, "UPDATE assignments SET workItemId=?1 WHERE id='review'", [
+               @private_value
+             ])
+
+    assert {:ok, []} =
+             DB.query(
+               ctx.db,
+               """
+               INSERT INTO attests (id,assignmentId,kind,verdictKind,bySession,ts)
+                 VALUES (?1,'review','verdict','changes-requested','analyst',1)
+               """,
+               [@private_value]
+             )
+
+    transition = %{
+      verb: "attest",
+      domain: "attest",
+      row_id: @private_value,
+      owner_user_id: "owner",
+      principal: "user:owner",
+      bindings: %{assignmentId: "review", workItemId: @private_value}
+    }
+
+    load_notice(ctx, "attest", "work_item.changes_requested_count", "eq", 1, "analyst")
+
+    assert {:ok, [{:notice, _, _, [{"work_item.changes_requested_count", 1}]}]} =
+             DB.transaction(ctx.db, &Rules.row_commit_effects_in_txn(&1, transition))
+
+    assert_read_fallback(
+      ctx.db,
+      "SELECT assignmentId,kind,verdictKind FROM attests",
+      "rule attest",
+      fn txn -> assert [] = Rules.row_commit_effects_in_txn(txn, transition) end
+    )
+
+    log =
+      capture_log(fn ->
+        missing = %{transition | row_id: "absent-attest"}
+        assert {:ok, []} = DB.transaction(ctx.db, &Rules.row_commit_effects_in_txn(&1, missing))
+      end)
+
+    refute log =~ "rule attest lookup failed"
   end
 
   test "a Git exit keeps the unpublished revision and omits output and path", ctx do
@@ -462,6 +655,43 @@ defmodule Tightbeam.RuleFailureLogTest do
     """)
   end
 
+  defp load_notice(ctx, verb, fact, op, value, target) do
+    assert [%{name: "fixture-effect"}] =
+             load_effect_rule(ctx, verb, """
+             effect = "notice"
+             deny_when = [{ fact = "#{fact}", op = "#{op}", value = #{inspect(value)} }]
+
+             [rule.notice]
+             target_session = "#{target}"
+             prompt = "Fixture notice"
+             """)
+  end
+
+  defp assert_read_fallback(db, prefix, step, check) do
+    log =
+      capture_log(fn ->
+        assert {:ok, _} =
+                 DB.transaction(db, fn txn ->
+                   observed =
+                     DB.Txn.observe_queries(txn, fn
+                       {:sql_query, sql, [@private_value]} ->
+                         if String.starts_with?(sql, prefix) do
+                           raise DB.Error, message: "database is locked: #{@private_value}"
+                         end
+
+                       _ ->
+                         :ok
+                     end)
+
+                   check.(observed)
+                 end)
+      end)
+
+    assert log =~ "#{step} lookup failed: Tightbeam.DB.Error: database is locked"
+    refute log =~ @private_value
+    refute log =~ prefix
+  end
+
   defp load_effect_rule(ctx, verb, body) do
     File.write!(Path.join(ctx.dir, "identity/rules/effect.toml"), """
     [[rule]]
@@ -500,13 +730,44 @@ defmodule Tightbeam.RuleFailureLogTest do
     File.write!(path, "name = #{inspect(name)}\npaths = #{inspect(paths)}\n")
   end
 
-  defp seed_kungfu_session(db) do
+  defp seed_kungfu_session(db, key \\ "analyst") do
     assert {:ok, []} =
-             DB.query(db, """
-             INSERT INTO sessions
-               (sessionKey,displayName,ownerUserId,origin,archetype,harness,provider,model,createdAt,updatedAt)
-             VALUES ('analyst','Analyst','owner','user:owner','fixture.analyst','claude','anthropic','fixture-model',1,1)
-             """)
+             DB.query(
+               db,
+               """
+               INSERT INTO sessions
+                 (sessionKey,displayName,ownerUserId,origin,archetype,harness,provider,model,createdAt,updatedAt)
+               VALUES (?1,'Analyst','owner','user:owner','fixture.analyst','claude','anthropic','fixture-model',1,1)
+               """,
+               [key]
+             )
+  end
+
+  defp seed_queue_transition(db) do
+    seed_kungfu_session(db, @private_value)
+    oldest = System.system_time(:millisecond) - 7_200_000
+
+    assert {:ok, []} =
+             DB.query(
+               db,
+               """
+               INSERT INTO turns (sessionKey,messageId,origin,prompt,createdAt)
+                 VALUES (?1,'first','user:owner','Fixture',?2),
+                        (?1,'second','user:fixture-flood-sender','Fixture',?2),
+                        (?1,'third','user:fixture-flood-sender','Fixture',?2),
+                        (?1,'fourth','user:fixture-flood-sender','Fixture',?2)
+               """,
+               [@private_value, oldest]
+             )
+
+    %{
+      verb: "post",
+      domain: "queued_turn",
+      row_id: "first",
+      owner_user_id: "owner",
+      principal: "user:owner",
+      bindings: %{sessionKey: @private_value, callerOrigin: "user:owner"}
+    }
   end
 
   defp seed_work_item_transition(db) do

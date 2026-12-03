@@ -79,6 +79,15 @@ Application.put_env(:tightbeam, :drain_timeout_ms, 1_000)
 {:ok, _apps} = Application.ensure_all_started(:tightbeam)
 
 import ExUnit.Assertions
+
+assert Process.whereis(Tightbeam.Capacity.Service) == nil
+
+assert {:ok, []} =
+         DB.query(DB, """
+         SELECT name FROM sqlite_master
+         WHERE type = 'table' AND name IN ('provider_accounts', 'capacity_windows', 'capacity_observations')
+         """)
+
 fixture = Tightbeam.FirehoseAcceptanceFixture.attach!(base)
 
 try do

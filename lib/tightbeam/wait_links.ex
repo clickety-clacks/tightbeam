@@ -369,22 +369,13 @@ defmodule Tightbeam.WaitLinks do
   end
 
   defp with_wait_metadata_enabled(wake, txn) do
-    wake = with_schedule(wake, txn)
+    wake = Tightbeam.CronWake.with_schedule_in_txn(wake, txn)
 
     if Map.has_key?(wake, :wait_link_excluded) or wake_targets(wake) == [] or
          declared_wait?(txn, wake),
        do: wake,
        else: Map.put(wake, :wait_link_excluded, true)
   end
-
-  defp with_schedule(%{consumer: "cron"} = wake, txn) do
-    case Txn.q(txn, "SELECT schedule FROM cron_wake_schedules WHERE wakeId=?1", [wake.wake_id]) do
-      [[schedule]] -> Map.put(wake, :cron, schedule)
-      [] -> wake
-    end
-  end
-
-  defp with_schedule(wake, _txn), do: wake
 
   def request(query, kind, id) do
     if enabled?(),
