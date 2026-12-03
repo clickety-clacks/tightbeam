@@ -134,6 +134,30 @@ defmodule Tightbeam.PlacementTest do
     assert detail == ~s(exit=3 output="bad key [REDACTED:token]")
   end
 
+  test "standalone Antigravity probe has local context when enabled", %{base_dir: base_dir} do
+    settings = [:antigravity_interactive, :antigravity_cli, :antigravity_native_home]
+    prior = Map.new(settings, &{&1, Application.fetch_env(:tightbeam, &1)})
+
+    on_exit(fn ->
+      Enum.each(prior, fn
+        {name, {:ok, value}} -> Application.put_env(:tightbeam, name, value)
+        {name, :error} -> Application.delete_env(:tightbeam, name)
+      end)
+    end)
+
+    Application.put_env(:tightbeam, :antigravity_interactive, true)
+    Application.put_env(:tightbeam, :antigravity_cli, Path.join(base_dir, "missing-agy"))
+    Application.put_env(:tightbeam, :antigravity_native_home, Path.join(base_dir, "native"))
+
+    assert {:error, %{code: code}} =
+             Placement.harness_binary_probe(:antigravity, Path.join(base_dir, "bin"))
+
+    assert code in [
+             "unsupported_antigravity_interactive_runtime",
+             "unverified_antigravity_runtime"
+           ]
+  end
+
   test "a bounded run that outlives its budget is a tagged timeout" do
     assert {:error, {:timeout, 10}} =
              Tightbeam.Harness.Support.bounded_run(fn _ -> Process.sleep(100) end, [], 10)

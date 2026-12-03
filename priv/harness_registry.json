@@ -55,5 +55,15 @@
       {"id": "opencode_go", "command": "opencode-go", "ceremony": "opencode-go-key",
        "setup": {"key_env": "OPENCODE_API_KEY", "daemon_credential": true}}
     ]
+  },
+  {
+    "module": "Tightbeam.Harness.Antigravity",
+    "id": "antigravity",
+    "wire_name": "antigravity",
+    "install_package": "agy",
+    "cli_binary": "agy",
+    "process_markers": ["agy acp"],
+    "satellite": false,
+    "enabled": false
   }
 ]

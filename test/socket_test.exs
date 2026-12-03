@@ -106,6 +106,160 @@ defmodule Tightbeam.Wire.SocketTest do
     %{db: db, registry: registry, deps: deps}
   end
 
+  test "Antigravity turn provenance follows the current owner post, not session history", ctx do
+    previous = Application.fetch_env(:tightbeam, :antigravity_interactive)
+    Application.put_env(:tightbeam, :antigravity_interactive, false)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, :antigravity_interactive, value)
+        :error -> Application.delete_env(:tightbeam, :antigravity_interactive)
+      end
+    end)
+
+    lane = :antigravity_fixture_lane
+    start_supervised!({LaneDoorbell, {self(), lane}})
+
+    handlers =
+      Gateway.handlers(%{db: ctx.db, conn_registry: ctx.registry, lane_manager: lane})
+
+    Rules.load!(
+      Path.join(System.tmp_dir!(), "missing-antigravity-provenance-rules"),
+      Map.keys(handlers)
+    )
+
+    on_exit(fn -> Rules.load!(Path.join(System.tmp_dir!(), "missing-antigravity-reset"), []) end)
+
+    {:paired, device} =
+      Devices.pair(ctx.db, %{
+        device_id: "fixture-direct",
+        claimed_name: "Fixture",
+        platform: nil,
+        model: nil
+      })
+
+    {:ok, socket} = Socket.init(%{ctx.deps | handlers: handlers})
+    auth = %{"type" => "auth", "token" => device.token, "deviceId" => device.device_id}
+    {:push, _, replaying} = Socket.handle_in({JSON.encode!(auth), opcode: :text}, socket)
+    {:push, _, live} = Socket.handle_info(:finish_replay, replaying)
+    session = Org.personal_session_key(device.user_id)
+
+    post = %{"type" => "message", "id" => "c_direct", "sessionKey" => session, "content" => "hi"}
+
+    {:push, {:text, disabled_ack}, live} =
+      Socket.handle_in({JSON.encode!(%{post | "id" => "c_flag_off"}), opcode: :text}, live)
+
+    assert JSON.decode!(disabled_ack) == %{"type" => "ack", "id" => "c_flag_off"}
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM lifecycle_events WHERE kind='turn_direct_device_post'"
+             )
+
+    {:ok, disabled_turn} = Tightbeam.Ledger.claim_next(ctx.db, session, "fixture")
+    refute disabled_turn.direct_device_post
+
+    assert :ok =
+             Tightbeam.Ledger.finish(ctx.db, disabled_turn.seq, "delivered", nil,
+               owner_lease: disabled_turn.owner_lease
+             )
+
+    Application.put_env(:tightbeam, :antigravity_interactive, true)
+
+    assert {:push, {:text, ack}, live} =
+             Socket.handle_in({JSON.encode!(post), opcode: :text}, live)
+
+    assert JSON.decode!(ack) == %{"type" => "ack", "id" => "c_direct"}
+
+    assert {:ok, [[1]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM lifecycle_events WHERE kind='turn_direct_device_post'"
+             )
+
+    # This isolated fixture represents a future configured row. The production
+    # registry and database constraint continue to exclude Antigravity.
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               :ok = DB.Txn.exec(txn, "PRAGMA ignore_check_constraints=ON")
+
+               try do
+                 DB.Txn.q(txn, "UPDATE sessions SET harness='antigravity' WHERE sessionKey=?1", [
+                   session
+                 ])
+
+                 :ok
+               after
+                 :ok = DB.Txn.exec(txn, "PRAGMA ignore_check_constraints=OFF")
+               end
+             end)
+
+    alias Tightbeam.Harness.Antigravity
+    alias Tightbeam.Ledger
+
+    assert {:ok, direct} = Ledger.claim_next(ctx.db, session, "fixture")
+    assert :interactive = Antigravity.profile(direct)
+
+    assert :ok =
+             Ledger.finish(ctx.db, direct.seq, "delivered", nil, owner_lease: direct.owner_lease)
+
+    {:ok, operator} =
+      Socket.init(Map.merge(ctx.deps, %{handlers: handlers, cli_token: "operator-fixture"}))
+
+    operator_auth = %{
+      "type" => "auth",
+      "token" => "operator-fixture",
+      "deviceId" => device.device_id,
+      "asUser" => device.user_id,
+      "sessionKey" => session
+    }
+
+    assert {:push, _, operator} =
+             Socket.handle_in({JSON.encode!(operator_auth), opcode: :text}, operator)
+
+    operator_post = %{post | "id" => "c_operator"}
+
+    assert {:push, {:text, ack}, _} =
+             Socket.handle_in({JSON.encode!(operator_post), opcode: :text}, operator)
+
+    assert JSON.decode!(ack) == %{"type" => "ack", "id" => "c_operator"}
+
+    assert {:ok, operator_turn} = Ledger.claim_next(ctx.db, session, "fixture")
+    assert :background = Antigravity.profile(operator_turn)
+
+    assert :ok =
+             Ledger.finish(ctx.db, operator_turn.seq, "delivered", nil,
+               owner_lease: operator_turn.owner_lease
+             )
+
+    Org.append_pointer(ctx.db, session, "synthetic-existing-session", "created")
+
+    assert :appended =
+             Gateway.deliver_prompt(session, "agent:fixture", "delegated",
+               db: ctx.db,
+               conn_registry: ctx.registry,
+               lane_manager: lane
+             )
+
+    assert {:ok, delegated} = Ledger.claim_next(ctx.db, session, "fixture")
+    assert :background = Antigravity.profile(delegated)
+
+    assert :ok =
+             Ledger.finish(ctx.db, delegated.seq, "delivered", nil,
+               owner_lease: delegated.owner_lease
+             )
+
+    resumed = %{post | "id" => "c_direct_again"}
+
+    assert {:push, {:text, ack}, _} =
+             Socket.handle_in({JSON.encode!(resumed), opcode: :text}, live)
+
+    assert JSON.decode!(ack) == %{"type" => "ack", "id" => "c_direct_again"}
+    assert {:ok, resumed_direct} = Ledger.claim_next(ctx.db, session, "fixture")
+    assert :interactive = Antigravity.profile(resumed_direct)
+  end
+
   test "registry restart closes an authenticated socket", ctx do
     {:paired, device} =
       Devices.pair(ctx.db, %{

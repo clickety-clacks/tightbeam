@@ -74,6 +74,30 @@ defmodule Tightbeam.ApplicationDefaultsTest do
              Tightbeam.Application.apply_installed_defaults(config(base), installed)
   end
 
+  test "an installed native harness can be the fallback without generic credentials", %{
+    base: base
+  } do
+    defaults = Tightbeam.Application.apply_installed_defaults(config(base), [:antigravity])
+
+    assert defaults.default_harness == :antigravity
+    assert defaults.default_model == Harness.module!(:antigravity).default_model()
+  end
+
+  test "an installed native harness preserves an explicit managed default", %{base: base} do
+    defaults =
+      Tightbeam.Application.apply_installed_defaults(config(base), [:antigravity, :codex],
+        harness: :codex
+      )
+
+    assert defaults.default_harness == :codex
+    assert defaults.default_model == Harness.module!(:codex).default_model()
+  end
+
+  test "Doctor leaves native sign-in unverified without generic credentials", %{base: base} do
+    assert Mix.Tasks.Tightbeam.Doctor.local_credential_state(base, :antigravity) ==
+             :native_unverified
+  end
+
   test "Doctor and runtime share all fields of the configured default model", %{base: base} do
     settings = %{
       "TIGHTBEAM_DEFAULT_MODEL" => "fixture-model",

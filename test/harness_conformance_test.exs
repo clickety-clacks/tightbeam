@@ -7,7 +7,7 @@ defmodule Tightbeam.HarnessConformanceTest do
   @external_resource @manifest_path
   @manifest @manifest_path |> File.read!() |> JSON.decode!()
   @contract @manifest["vector_contract"]
-  @harnesses Enum.uniq(Harness.all() ++ [Harness.Fixture])
+  @harnesses Enum.uniq(Harness.all() ++ [Harness.Fixture, Harness.Antigravity])
 
   test "Harness moduledoc renders exactly the manifest obligation IDs" do
     manifest_ids = @manifest["obligations"] |> MapSet.new(& &1["id"])
@@ -62,6 +62,16 @@ defmodule Tightbeam.HarnessConformanceTest do
 
   for harness <- @harnesses do
     test "#{inspect(harness)} satisfies every manifest conformance vector" do
+      prior = Application.fetch_env(:tightbeam, :antigravity_interactive)
+      Application.put_env(:tightbeam, :antigravity_interactive, false)
+
+      on_exit(fn ->
+        case prior do
+          {:ok, value} -> Application.put_env(:tightbeam, :antigravity_interactive, value)
+          :error -> Application.delete_env(:tightbeam, :antigravity_interactive)
+        end
+      end)
+
       vectors = unquote(harness).conformance_vectors()
 
       assert MapSet.new(Map.keys(vectors)) == MapSet.new(Map.keys(@contract))

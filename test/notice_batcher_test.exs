@@ -209,4 +209,12 @@ defmodule Tightbeam.NoticeBatcherTest do
   } do
     Tightbeam.NoticeBatcherFixture.run!(tmp, 46)
   end
+
+  test "a sealed batch without a carrier recovers once after reopening", %{tmp_dir: tmp} do
+    Tightbeam.GuardRuntimeFixture.run!(
+      tmp,
+      "firehose_notice_restart.exs",
+      "guarded-notice-batch-reopen: ok"
+    )
+  end
 end

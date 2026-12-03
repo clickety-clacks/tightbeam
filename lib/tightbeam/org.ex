@@ -1217,10 +1217,34 @@ defmodule Tightbeam.Org do
   the pointer chain remain queryable. Returns the updated session.
   """
   @spec retire(db(), String.t(), String.t()) :: session()
-  def retire(db \\ Tightbeam.DB, session_key, principal) do
-    transaction!(db, fn txn ->
-      retire_in_txn(txn, session_key, principal)
-    end)
+  def retire(db \\ Tightbeam.DB, session_key, principal)
+
+  def retire(db, session_key, principal) when is_binary(principal) and principal != "" do
+    # The token is immutable. Read it before retiring so recognition never
+    # stores it and a failed read cannot mask a committed retirement.
+    token =
+      case DB.query(db, "SELECT cliToken FROM sessions WHERE sessionKey=?1", [session_key]) do
+        {:ok, [[token]]} -> token
+        {:ok, []} -> raise ArgumentError, "unknown session: #{session_key}"
+        {:error, error} -> raise error
+      end
+
+    case DB.transaction_then(
+           db,
+           fn txn -> txn |> retire_in_txn(session_key, principal) |> Map.delete(:cli_token) end,
+           fn txn, session ->
+             Tightbeam.Wakes.row_commit_in_txn(txn, [])
+             session
+           end,
+           fallback: fn session -> session end
+         ) do
+      {:ok, session} -> Map.put(session, :cli_token, token)
+      {:error, error} -> raise error
+    end
+  end
+
+  def retire(_db, _session_key, _principal) do
+    raise ArgumentError, "retirement requires a non-empty principal"
   end
 
   # Compatibility for callers on the immediately preceding source line. The
@@ -1239,12 +1263,18 @@ defmodule Tightbeam.Org do
   @spec retire_in_txn(Txn.t(), String.t(), String.t(), keyword()) :: session()
   def retire_in_txn(%Txn{} = txn, session_key, principal, opts)
       when is_binary(principal) and principal != "" and is_list(opts) do
-    case must_get(txn, session_key) do
-      %{state: "retired"} = session ->
+    session = must_get(txn, session_key)
+    mode = Keyword.get(opts, :mode, :ordinary)
+
+    case {session.state, mode} do
+      {"retired", :ordinary} ->
         session
 
-      %{state: "active"} ->
-        retire_active_in_txn(txn, session_key, principal, opts)
+      {"retired", :ephemeral} ->
+        apply_retirement_in_txn(txn, session_key, mode, opts)
+
+      {"active", mode} when mode in [:ordinary, :ephemeral] ->
+        apply_retirement_in_txn(txn, session_key, mode, opts)
     end
   end
 
@@ -1262,46 +1292,81 @@ defmodule Tightbeam.Org do
     raise ArgumentError, "retirement requires a non-empty principal"
   end
 
-  defp retire_active_in_txn(txn, session_key, _principal, opts) do
+  defp apply_retirement_in_txn(txn, session_key, mode, opts) do
     retirement_epoch = now()
     Tightbeam.Retirements.retiring_in_txn(txn, [session_key])
 
-    Txn.q(
-      txn,
-      """
-      UPDATE sessions
-      SET state = 'retired',
-          mechanicalStatus = CASE WHEN EXISTS (
-            SELECT 1 FROM turns
-            WHERE turns.sessionKey = sessions.sessionKey
-              AND turns.status IN ('queued','running')
-          ) THEN 'running' ELSE 'idle' END,
-          runningModelId = NULL, runningModelLabel = NULL, runningModelHarness = NULL
-      WHERE sessionKey = ?1 AND state = 'active'
-      """,
-      [session_key]
-    )
+    case mode do
+      :ordinary ->
+        Txn.q(
+          txn,
+          """
+          UPDATE sessions
+          SET state = 'retired',
+              mechanicalStatus = CASE WHEN EXISTS (
+                SELECT 1 FROM turns
+                WHERE turns.sessionKey = sessions.sessionKey
+                  AND turns.status IN ('queued','running')
+              ) THEN 'running' ELSE 'idle' END,
+              runningModelId = NULL, runningModelLabel = NULL, runningModelHarness = NULL
+          WHERE sessionKey = ?1 AND state = 'active'
+          """,
+          [session_key]
+        )
 
-    if Txn.changes(txn) != 1, do: raise("retirement state changed before commit")
+      :ephemeral ->
+        Txn.q(
+          txn,
+          """
+          UPDATE sessions SET state='retired', mechanicalStatus='idle', updatedAt=MAX(updatedAt+1,?2),
+            runningModelId=NULL, runningModelLabel=NULL, runningModelHarness=NULL
+          WHERE sessionKey=?1 AND state='active'
+          """,
+          [session_key, now()]
+        )
+    end
+
+    retired? = Txn.changes(txn) == 1
+    if mode == :ordinary and not retired?, do: raise("retirement state changed before commit")
     Tightbeam.Retirements.session_retired_in_txn(txn, session_key)
 
-    unless Keyword.get(opts, :defer_people_messages, false),
-      do: Tightbeam.PeopleMessages.retire_in_txn(txn, session_key)
+    if retired? do
+      unless Keyword.get(opts, :defer_people_messages, false),
+        do: Tightbeam.PeopleMessages.retire_in_txn(txn, session_key)
 
-    unless Keyword.get(opts, :defer_harklight, false) do
-      Txn.handoff(
-        txn,
-        Tightbeam.HarklightWakes,
-        Tightbeam.HarklightWakes.retirement_handoff_in_txn(txn, session_key)
-      )
+      unless Keyword.get(opts, :defer_harklight, false) do
+        Txn.handoff(
+          txn,
+          Tightbeam.HarklightWakes,
+          Tightbeam.HarklightWakes.retirement_handoff_in_txn(txn, session_key)
+        )
+      end
     end
 
     Tightbeam.SentinelSubscriptions.end_session_in_txn(txn, session_key)
 
-    readdress_retirement_notices_in_txn!(txn, session_key)
+    session =
+      case mode do
+        :ordinary ->
+          readdress_retirement_notices_in_txn!(txn, session_key)
+          session = stamp_session_change_in_txn(txn, session_key, retirement_epoch)
+          publish_session_in_txn(txn, "session.retired", session)
+          session
 
-    session = stamp_session_change_in_txn(txn, session_key, retirement_epoch)
-    publish_session_in_txn(txn, "session.retired", session)
+        :ephemeral ->
+          session = must_get(txn, session_key)
+
+          Publisher.committed_in_txn(txn, "session.retired", session, %{
+            "sessionKey" => session_key
+          })
+
+          session
+      end
+
+    if retired? do
+      Tightbeam.Escalation.withdraw_retiring_requests_in_txn(txn, session_key, retirement_epoch)
+    end
+
     session
   end
 

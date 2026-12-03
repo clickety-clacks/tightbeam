@@ -724,6 +724,80 @@ defmodule Tightbeam.EscalationTest do
              DB.query(ctx.db, "SELECT wakeId FROM wakes WHERE obligationRef=?1", [ruled_ref])
   end
 
+  for entry <- [:direct, :ephemeral, :gateway] do
+    @tag tmp_dir: true
+    test "#{entry} retirement withdraws the request and publishes the startup notice", ctx do
+      entry = unquote(entry)
+      key = ctx.raiser.session_key
+      owner = ctx.raiser.owner_user_id
+      %{session_key: observer} = session(ctx.db, "retirement-observer", owner)
+
+      rules_dir = Path.join(ctx.tmp_dir, "identity/rules")
+      File.mkdir_p!(rules_dir)
+
+      File.write!(Path.join(rules_dir, "retirement.toml"), """
+      [[rule]]
+      archetypes = ["*"]
+      name = "retirement-withdrawal-notice"
+      verb = "retire"
+      edges = ["row-commit"]
+      effect = "notice"
+      text = "record the retired raiser's withdrawal"
+      deny_when = [{ fact = "decision_request.status", op = "eq", value = "withdrawn" }]
+      [rule.notice]
+      target_session = "#{observer}"
+      prompt = "Decision withdrawn because its raiser retired"
+      """)
+
+      Tightbeam.Rules.load!(ctx.tmp_dir, ["retire"])
+      :ok = Wakes.activate_wait_recognition(ctx.db)
+
+      {:decision_pending, id} =
+        open(
+          ctx,
+          call(ctx.raiser, %{assignment_id: "retirement-request", kind: "completion"}),
+          statute()
+        )
+
+      assert %{status: "open"} = request(ctx, id)
+
+      case entry do
+        :direct ->
+          assert %{state: "retired"} = Org.retire(ctx.db, key, "user:" <> owner)
+
+        :ephemeral ->
+          assert {:ok, _} =
+                   DB.transaction(ctx.db, &Tightbeam.Ephemeral.stamp_in_txn(&1, key, observer))
+
+          turn = start_busy_turn(ctx.db, key)
+          finish_busy_turn(ctx.db, turn)
+          assert %{state: "retired"} = Org.get(ctx.db, key)
+          assert %{session_key: ^observer} = Wakes.get(ctx.db, "ephemeral-result:" <> key)
+
+        :gateway ->
+          assert %{retired_session_keys: [^key]} =
+                   Gateway.handlers(%{db: ctx.db})["retire"].(%{
+                     origin: "user:" <> owner,
+                     principal: {:user, owner},
+                     session_key: key,
+                     params: %{}
+                   })
+      end
+
+      assert %{status: "withdrawn", withdrawn_reason: "raiser-retired"} = request(ctx, id)
+
+      notices = fn ->
+        Enum.filter(Wakes.list_pending(ctx.db), fn wake ->
+          wake.prompt == "Decision withdrawn because its raiser retired"
+        end)
+      end
+
+      assert [%{session_key: ^observer} = wake] = notices.()
+      :ok = Escalation.recover_retired(ctx.db)
+      assert [^wake] = notices.()
+    end
+  end
+
   test "boot recovery catches a retired session and read surfaces enforce owner or raiser", ctx do
     call = call(ctx.raiser, %{assignment_id: "a6", kind: "completion"})
     {:decision_pending, id} = open(ctx, call, statute())
@@ -735,7 +809,13 @@ defmodule Tightbeam.EscalationTest do
     assert [%{id: ^id}] = Escalation.list(ctx.db, call, "open")
     assert %{id: ^id, context: %{"verb" => "attest"}} = Escalation.get(ctx.db, call, id)
 
-    Org.retire(ctx.db, ctx.raiser.session_key, "user:carla", 1_000)
+    # Stage a session retired by a build that did not withdraw its requests.
+    assert {:ok, []} =
+             DB.query(ctx.db, "UPDATE sessions SET state='retired' WHERE sessionKey=?1", [
+               ctx.raiser.session_key
+             ])
+
+    assert request(ctx, id).status == "open"
     :ok = Escalation.recover_retired(ctx.db)
     assert request(ctx, id).status == "withdrawn"
   end

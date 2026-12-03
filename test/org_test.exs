@@ -6,6 +6,31 @@ defmodule Tightbeam.OrgTest do
 
   alias Tightbeam.{DB, NoticeBatcher, Org, Roles, Wakes}
 
+  defmodule RetirementReader do
+    use GenServer
+
+    def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
+
+    @impl true
+    def init(opts), do: {:ok, opts}
+
+    @impl true
+    def handle_call(
+          {:query, "SELECT cliToken" <> _, _params},
+          _from,
+          %{fail_read?: true} = state
+        ),
+        do: {:reply, {:error, %DB.Error{message: "session reader unavailable"}}, state}
+
+    def handle_call({:transaction_then, _, _, _} = request, _from, state) do
+      result = GenServer.call(state.db, request, :infinity)
+      {:reply, result, %{state | fail_read?: true}}
+    end
+
+    def handle_call(request, _from, state),
+      do: {:reply, GenServer.call(state.db, request, :infinity), state}
+  end
+
   setup do
     name = :"db_#{System.unique_integer([:positive])}"
     start_supervised!({DB, path: ":memory:", name: name})
@@ -926,6 +951,29 @@ defmodule Tightbeam.OrgTest do
       assert updated_at == session.updated_at
       assert Wakes.get(db, wake.wake_id).state == "pending"
       assert cancellation(db, wake.wake_id) == nil
+    end
+  end
+
+  test "a retirement read failure precedes the write and the committed result needs no read", %{
+    db: db
+  } do
+    key = "retiring"
+    %{cli_token: token} = Org.create(db, base(%{session_key: key, display_name: "Retiring"}))
+    principal = "user:" <> Org.get(db, key).owner_user_id
+    refusing_reader = start_supervised!({RetirementReader, %{db: db, fail_read?: true}})
+
+    assert_raise DB.Error, "session reader unavailable", fn ->
+      Org.retire(refusing_reader, key, principal)
+    end
+
+    assert %{state: "active"} = Org.get(db, key)
+    stop_supervised!(RetirementReader)
+
+    reader = start_supervised!({RetirementReader, %{db: db, fail_read?: false}})
+    assert %{state: "retired", cli_token: ^token} = Org.retire(reader, key, principal)
+
+    assert_raise ArgumentError, "unknown session: missing", fn ->
+      Org.retire(db, "missing", principal)
     end
   end
 

@@ -10057,6 +10057,52 @@ defmodule Tightbeam.GatewayTest do
       assert Gateway.session_status("k-kind", ctx.db).display.credentialKind == "apiKey"
     end
 
+    test "Antigravity reports native account kind without consulting the credential owner", ctx do
+      settings = [:antigravity_interactive, :antigravity_cli, :antigravity_native_home]
+      prior = Map.new(settings, &{&1, Application.fetch_env(:tightbeam, &1)})
+
+      on_exit(fn ->
+        Enum.each(prior, fn
+          {name, {:ok, value}} -> Application.put_env(:tightbeam, name, value)
+          {name, :error} -> Application.delete_env(:tightbeam, name)
+        end)
+      end)
+
+      Application.put_env(:tightbeam, :antigravity_cli, Path.join(ctx.cred_base, "unavailable-agy"))
+
+      Application.put_env(
+        :tightbeam,
+        :antigravity_native_home,
+        Path.join(ctx.cred_base, "unavailable-native-home")
+      )
+
+      assert {:ok, []} =
+               DB.query(
+                 ctx.db,
+                 "UPDATE sessions SET harness='antigravity', provider='antigravity' WHERE sessionKey='k-kind'"
+               )
+
+      server = owner!(ctx.cred_base)
+      owner = Process.whereis(server)
+      assert is_pid(owner)
+
+      for enabled? <- [false, true] do
+        Application.put_env(:tightbeam, :antigravity_interactive, enabled?)
+        status = Gateway.session_status("k-kind", ctx.db)
+
+        assert %{
+                 harness: "antigravity",
+                 provider: "antigravity",
+                 credentialKind: "subscription",
+                 authMode: nil
+               } = status.display
+
+        assert status.runtimeStatus == "unknown"
+        assert Process.whereis(server) == owner
+        assert Process.alive?(owner)
+      end
+    end
+
     test "dormant Cursor reports its banked credential without offering live choices", ctx do
       refute Tightbeam.Harness.enabled_module("cursor")
 
@@ -11732,6 +11778,72 @@ defmodule Tightbeam.GatewayTest do
 
     assert Org.get(ctx.db, "k1").host == "worker"
     refute_received {:unexpected_command, _}
+  end
+
+  test "an Antigravity host move never contacts a satellite under either registry flag", ctx do
+    previous = Application.fetch_env(:tightbeam, :registry_routes)
+    base_dir = move_test_base(ctx.db, "antigravity-local-only")
+
+    on_exit(fn ->
+      File.rm_rf!(base_dir)
+
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, :registry_routes, value)
+        :error -> Application.delete_env(:tightbeam, :registry_routes)
+      end
+    end)
+
+    assert {:ok, []} =
+             DB.query(
+               ctx.db,
+               "UPDATE sessions SET harness='antigravity',provider='antigravity' WHERE sessionKey='k1'"
+             )
+
+    source = test_workdir(base_dir, "k1")
+    File.mkdir_p!(source)
+    File.write!(Path.join(source, "memory.md"), "keep")
+    sh = fn command -> flunk("remote Antigravity move invoked #{inspect(command)}") end
+    tune = Gateway.handlers(gateway_config(base_dir, ctx.db, 0) |> Map.put(:sh, sh))["tune"]
+
+    for routes? <- [false, true] do
+      Application.put_env(:tightbeam, :registry_routes, routes?)
+
+      assert %{code: "antigravity_local_only"} =
+               tune.(%{
+                 origin: "user:carla",
+                 session_key: "k1",
+                 params: %{setting: "set_host", host: "worker"}
+               })
+
+      assert Org.get(ctx.db, "k1").host == "testhost"
+      assert File.read!(Path.join(source, "memory.md")) == "keep"
+    end
+  end
+
+  test "parked Antigravity still notifies a sender while keeping the original prompt", ctx do
+    assert {:ok, []} =
+             DB.query(
+               ctx.db,
+               "UPDATE sessions SET harness='antigravity',provider='antigravity' WHERE sessionKey='k1'"
+             )
+
+    assert {:ok, :no_launch} =
+             HarnessProcess.begin_park(ctx.db, {:antigravity, "shared", "testhost"})
+
+    assert :appended =
+             Gateway.deliver_prompt("k1", "session:k1", "keep this prompt",
+               db: ctx.db,
+               conn_registry: ctx.registry
+             )
+
+    assert {:ok, [[prompt]]} =
+             DB.query(
+               ctx.db,
+               "SELECT prompt FROM wakes WHERE wakeId LIKE 'w_unresponsive_%' AND sessionKey='k1'"
+             )
+
+    assert prompt =~ "the recipient's harness is parked"
+    assert prompt =~ "The original message remains queued."
   end
 
   test "set_host readiness denial leaves Org unchanged", ctx do

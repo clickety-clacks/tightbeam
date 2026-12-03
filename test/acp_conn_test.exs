@@ -21,10 +21,39 @@ defmodule Tightbeam.Acp.ConnTest do
     else if (m.method === "never") { neverId = m.id; }
     else if (m.method === "slow") setTimeout(() => send({ id: m.id, result: { slow: true } }), 150);
     else if (m.method === "ping.me") send({ method: "session/update", params: { note: "hi" } });
+    else if (m.method === "session/prompt" && m.params.permissionFixtures) {
+      const requests = m.params.permissionFixtures;
+      const answers = [];
+      const next = (index) => {
+        if (index === requests.length) return send({id: m.id, result: {answers}});
+        send({id: 900 + index, method: "session/request_permission", params: requests[index]});
+        const onReply = (line) => {
+          const response = JSON.parse(line);
+          if (response.id !== 900 + index || !response.result?.outcome) return;
+          rl.off("line", onReply);
+          const outcome = response.result.outcome;
+          const answer = outcome.optionId ?? outcome.outcome;
+          answers.push(answer);
+          if (m.params.reportPermissionFixture) {
+            send({method: "fixture/permission", params: {answer}});
+          }
+          next(index + 1);
+        };
+        rl.on("line", onReply);
+      };
+      next(0);
+    }
     else if (m.method === "ask.back") {
       send({ id: 900, method: "session/request_permission", params: { options: [
         { optionId: "reject", kind: "reject_once" }, { optionId: "allow-once", kind: "allow_once" } ] } });
-      rl.once("line", (ans) => send({ id: m.id, result: { answered: JSON.parse(ans).result.outcome.optionId } }));
+      rl.once("line", (ans) => {
+        const outcome = JSON.parse(ans).result.outcome;
+        send({ id: m.id, result: { answered: outcome.optionId ?? outcome.outcome } });
+      });
+    }
+    else if (m.method === "ask.unknown") {
+      send({ id: 901, method: "fs/write_text_file", params: {} });
+      rl.once("line", (ans) => send({ id: m.id, result: { code: JSON.parse(ans).error?.code } }));
     }
     else if (m.method === "session/cancel" && neverId !== null) {
       send({ id: neverId, error: { code: -32800, message: "canceled" } });
@@ -33,12 +62,12 @@ defmodule Tightbeam.Acp.ConnTest do
   });
   """
 
-  defp start_conn(ctx_name) do
+  defp start_conn(ctx_name, opts \\ []) do
     script_path = Path.join(System.tmp_dir!(), "fake_adapter_#{ctx_name}.js")
     File.write!(script_path, @fake)
 
     start_supervised!(
-      {Conn, cmd: [System.find_executable("node"), script_path], subscriber: self()}
+      {Conn, [cmd: [System.find_executable("node"), script_path], subscriber: self()] ++ opts}
     )
   end
 
@@ -48,6 +77,325 @@ defmodule Tightbeam.Acp.ConnTest do
     assert {:ok, %{"a" => 1}} = Conn.request(conn, "echo", %{a: 1})
     assert {:error, %{"code" => -32000}} = Conn.request(conn, "fail", %{})
   end
+
+  test "Antigravity approves only a single exact grant on its matching prompt" do
+    conn = start_conn("antigravity_scoped_permissions", callback_policy: :antigravity)
+    command = "/usr/bin/touch /scratch/marker"
+    raw = %{"CommandLine" => command, "WaitMsBeforeAsync" => 5000, "toolSummary" => "scratch proof"}
+    grant = %{kind: "execute", command_line: command, cwd: "/scratch"}
+    tool = %{"toolCallId" => "scratch-tool", "kind" => "execute", "rawInput" => raw}
+
+    options = [
+      %{"optionId" => "always", "kind" => "allow_always"},
+      %{"optionId" => "one", "kind" => "allow_once"}
+    ]
+
+    request = %{"sessionId" => "resident", "toolCall" => tool, "options" => options}
+    write_raw = %{"Path" => "/scratch/write-marker", "Content" => "approved bytes"}
+    write_grant = %{kind: "edit", raw_input: write_raw, cwd: "/scratch"}
+
+    write_request =
+      %{request | "toolCall" => %{"toolCallId" => "write-tool", "kind" => "edit", "rawInput" => write_raw}}
+
+    fixtures = [
+      %{request | "sessionId" => "different"},
+      put_in(request, ["toolCall", "rawInput", "Cwd"], "/elsewhere"),
+      put_in(request, ["toolCall", "rawInput", "BypassSandbox"], true),
+      put_in(request, ["toolCall", "rawInput", "CommandLine"], command <> " different"),
+      %{request | "options" => [hd(options)]},
+      request,
+      request,
+      put_in(write_request, ["toolCall", "rawInput", "Content"], "unexpected bytes"),
+      write_request
+    ]
+
+    params = %{sessionId: "resident", prompt: [], permissionFixtures: fixtures}
+
+    expected = [
+      "cancelled", "cancelled", "cancelled", "cancelled", "cancelled",
+      "one", "cancelled", "cancelled", "one"
+    ]
+
+    assert {:ok, %{"answers" => ^expected}} =
+             Conn.request(conn, "session/prompt", params,
+               owner: self(),
+               prompt_deadline: :infinity,
+               permission_workspace: "/scratch",
+               permission_grants: [grant, write_grant]
+             )
+
+    assert {:ok, %{"answers" => ["cancelled"]}} =
+             Conn.request(conn, "session/prompt", %{params | permissionFixtures: [request]},
+               owner: self(),
+               prompt_deadline: :infinity,
+               permission_grants: [grant]
+             )
+
+    incomplete = [%{}, %{"Path" => "/scratch/write-marker"}, %{"Content" => "approved bytes"}]
+
+    for raw <- incomplete do
+      bad_write = put_in(write_request, ["toolCall", "rawInput"], raw)
+
+      assert {:ok, %{"answers" => ["cancelled"]}} =
+               Conn.request(conn, "session/prompt", %{params | permissionFixtures: [bad_write]},
+                 owner: self(),
+                 prompt_deadline: :infinity,
+                 permission_workspace: "/scratch",
+                 permission_grants: [%{write_grant | raw_input: raw}]
+               )
+    end
+  end
+
+  @tag :tmp_dir
+  test "managed Antigravity shares approval selection after the existing Rails gate",
+       %{tmp_dir: root} do
+    previous = :persistent_term.get(Tightbeam.Rails, [])
+    on_exit(fn -> :persistent_term.put(Tightbeam.Rails, previous) end)
+    rails = Path.join(root, "identity/rails")
+    File.mkdir_p!(rails)
+
+    File.write!(Path.join(rails, "fixture.toml"), """
+    [[statute]]
+    name = "blocked-fixture"
+    on = "tool-call"
+    mode = "gate"
+    text = "Fixture denied by Rails."
+    tool = "Bash"
+    archetypes = ["*"]
+    pattern = "blocked_marker"
+    """)
+
+    File.write!(Path.join(rails, "write.toml"), """
+    [[statute]]
+    name = "blocked-write"
+    on = "tool-call"
+    mode = "gate"
+    text = "Fixture write denied by Rails."
+    tool = "Write"
+    archetypes = ["*"]
+    pattern = "blocked_write"
+    """)
+
+    assert [_, _] = Tightbeam.Rails.load!(root)
+
+    conn =
+      start_conn("antigravity_managed_rails",
+        callback_policy: :antigravity_managed,
+        antigravity_rails: %{home: root, cli_bin: root}
+      )
+
+    options = [
+      %{"optionId" => "reject", "kind" => "reject_once"},
+      %{"optionId" => "allow-once", "kind" => "allow_once"}
+    ]
+
+    fixture = fn command ->
+      %{
+        "sessionId" => "resident",
+        "toolCall" => %{"kind" => "execute", "rawInput" => %{"CommandLine" => command}},
+        "options" => options
+      }
+    end
+
+    callback = fn call ->
+      %{"sessionId" => "resident", "toolCall" => call, "options" => options}
+    end
+
+    write = fn path ->
+      callback.(%{
+        "kind" => "edit",
+        "name" => "write_file",
+        "rawInput" => %{"Path" => path, "Content" => "fixture"}
+      })
+    end
+
+    fixtures = [
+      fixture.("/usr/bin/touch blocked_marker"),
+      fixture.("/usr/bin/touch allowed_marker"),
+      %{fixture.("/usr/bin/touch allowed_marker") | "sessionId" => "different"},
+      callback.(%{"kind" => "read", "name" => "read_file"}),
+      write.("blocked_write"),
+      write.("allowed_write"),
+      callback.(%{"kind" => "edit", "name" => "write_file"})
+    ]
+
+    assert {:ok, %{"answers" => answers}} =
+             Conn.request(
+               conn,
+               "session/prompt",
+               %{sessionId: "resident", prompt: [], permissionFixtures: fixtures},
+               owner: self(),
+               prompt_deadline: :infinity,
+               permission_workspace: root
+             )
+
+    assert answers == [
+             "cancelled",
+             "allow-once",
+             "cancelled",
+             "allow-once",
+             "cancelled",
+             "allow-once",
+             "cancelled"
+           ]
+
+    for {tool, predicate} <- [{"Read", "blocked_read"}, {"Grep", "blocked_search"}] do
+      File.write!(Path.join(rails, "#{tool}.toml"), """
+      [[statute]]
+      name = "blocked-#{String.downcase(tool)}"
+      on = "tool-call"
+      mode = "gate"
+      text = "Fixture read or search denied by Rails."
+      tool = "#{tool}"
+      archetypes = ["*"]
+      pattern = "#{predicate}"
+      """)
+    end
+
+    assert [_, _, _, _] = Tightbeam.Rails.load!(root)
+
+    read = fn path ->
+      callback.(%{
+        "kind" => "read",
+        "name" => "read_file",
+        "rawInput" => %{"Path" => path, "StartLine" => 1}
+      })
+    end
+
+    grep = fn query ->
+      callback.(%{
+        "kind" => "search",
+        "name" => "grep_search",
+        "rawInput" => %{"SearchPath" => ".", "Query" => query, "Includes" => ["*.txt"]}
+      })
+    end
+
+    fixtures = [
+      read.("allowed_read"),
+      read.("blocked_read"),
+      grep.("allowed_search"),
+      grep.("blocked_search"),
+      callback.(%{"kind" => "read", "name" => "read_file"}),
+      callback.(%{"kind" => "search", "name" => "grep_search", "rawInput" => %{"Query" => "."}})
+    ]
+
+    assert {:ok, %{"answers" => answers}} =
+             Conn.request(
+               conn,
+               "session/prompt",
+               %{sessionId: "resident", prompt: [], permissionFixtures: fixtures},
+               owner: self(),
+               prompt_deadline: :infinity,
+               permission_workspace: root
+             )
+
+    assert answers == ["allow-once", "cancelled", "allow-once", "cancelled", "cancelled", "cancelled"]
+  end
+
+  @tag :tmp_dir
+  test "managed Antigravity cancels permission when the prompt ends during a slow gate",
+       %{tmp_dir: root} do
+    previous = :persistent_term.get(Tightbeam.Rails, [])
+    on_exit(fn -> :persistent_term.put(Tightbeam.Rails, previous) end)
+    rails = Path.join(root, "identity/rails")
+    File.mkdir_p!(rails)
+
+    File.write!(Path.join(rails, "fixture.toml"), """
+    [[statute]]
+    name = "slow-fixture"
+    on = "tool-call"
+    mode = "gate"
+    text = "Slow fixture gate."
+    tool = "Bash"
+    archetypes = ["*"]
+    action = "git-stash"
+    """)
+
+    File.write!(Path.join(root, "tightbeam"), """
+    #!/bin/sh
+    touch gate-started
+    attempts=0
+    while [ ! -f gate-release ] && [ "$attempts" -lt 100 ]; do
+      sleep 0.02
+      attempts=$((attempts + 1))
+    done
+    exit 1
+    """)
+
+    File.chmod!(Path.join(root, "tightbeam"), 0o700)
+    assert [_] = Tightbeam.Rails.load!(root)
+
+    conn =
+      start_conn("antigravity_slow_gate",
+        callback_policy: :antigravity_managed,
+        antigravity_rails: %{home: root, cli_bin: root}
+      )
+
+    fixture = %{
+      "sessionId" => "resident",
+      "toolCall" => %{"kind" => "execute", "rawInput" => %{"CommandLine" => "true"}},
+      "options" => [%{"optionId" => "allow-once", "kind" => "allow_once"}]
+    }
+
+    for cause <- [:prompt_canceled, :prompt_timeout] do
+      File.rm(Path.join(root, "gate-started"))
+      File.rm(Path.join(root, "gate-release"))
+
+      owner =
+        spawn(fn ->
+          receive do
+            :stop -> :ok
+          end
+        end)
+
+      on_exit(fn -> send(owner, :stop) end)
+
+      deadline =
+        if cause == :prompt_timeout,
+          do: System.monotonic_time(:millisecond) + 1_200,
+          else: :infinity
+
+      prompt =
+        Task.async(fn ->
+          Conn.request(
+            conn,
+            "session/prompt",
+            %{
+              sessionId: "resident",
+              prompt: [],
+              permissionFixtures: [fixture],
+              reportPermissionFixture: true
+            },
+            owner: owner,
+            prompt_deadline: deadline,
+            cancel_grace: 5_000,
+            permission_workspace: root
+          )
+        end)
+
+      assert gate_started?(Path.join(root, "gate-started"), 75)
+      if cause == :prompt_canceled, do: send(owner, :stop)
+      assert_receive {:acp_prompt_cancelling, _, "resident", ^cause}, 1_500
+      File.touch!(Path.join(root, "gate-release"))
+
+      assert_receive {:acp_notification, "fixture/permission", %{"answer" => "cancelled"}},
+                     1_000
+
+      assert {:error, ^cause} = Task.await(prompt)
+      send(owner, :stop)
+    end
+  end
+
+  defp gate_started?(path, remaining) when remaining > 0 do
+    if File.exists?(path) do
+      true
+    else
+      Process.sleep(10)
+      gate_started?(path, remaining - 1)
+    end
+  end
+
+  defp gate_started?(_path, 0), do: false
 
   test "successful and rejected requests report dispatch only after the write" do
     conn = start_conn("dispatch")
@@ -137,6 +485,13 @@ defmodule Tightbeam.Acp.ConnTest do
   test "server->client permission requests are auto-allowed with the allow option" do
     conn = start_conn("perm")
     assert {:ok, %{"answered" => "allow-once"}} = Conn.request(conn, "ask.back", %{})
+  end
+
+  test "strict callback policy cancels permissions and refuses unknown methods" do
+    conn = start_conn("strict_perm", callback_policy: :refuse_unhandled)
+
+    assert {:ok, %{"answered" => "cancelled"}} = Conn.request(conn, "ask.back", %{})
+    assert {:ok, %{"code" => -32601}} = Conn.request(conn, "ask.unknown", %{})
   end
 
   test "timeout replies but KEEPS the pending entry until resolution" do

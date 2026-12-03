@@ -198,6 +198,9 @@ defmodule Tightbeam.Readiness do
   defp adapter_path(Tightbeam.Harness.Cursor, _config),
     do: Tightbeam.Harness.Cursor.adapter_path()
 
+  defp adapter_path(Tightbeam.Harness.Antigravity, _config),
+    do: Application.get_env(:tightbeam, :antigravity_cli, "")
+
   defp adapter_path(Tightbeam.Harness.Claude, config) do
     %{host_config: %{base_dir: config.base_dir}}
     |> Map.merge(Map.get(config, :harness_target_overrides, %{}))

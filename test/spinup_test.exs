@@ -45,6 +45,27 @@ defmodule Tightbeam.SpinupTest do
     assert detail =~ "credentials present"
   end
 
+  test "Antigravity readiness refuses an unusable native profile before touching the host", ctx do
+    prior = Application.fetch_env(:tightbeam, :antigravity_interactive)
+    Application.put_env(:tightbeam, :antigravity_interactive, false)
+
+    on_exit(fn ->
+      case prior do
+        {:ok, value} -> Application.put_env(:tightbeam, :antigravity_interactive, value)
+        :error -> Application.delete_env(:tightbeam, :antigravity_interactive)
+      end
+    end)
+
+    host = Tightbeam.Placement.local_host_name()
+    sh = fn _command -> flunk("native readiness must not launch a shell") end
+
+    assert {:error, %{code: "antigravity_interactive_disabled"}} =
+             Spinup.ensure_ready(%{base_dir: ctx.base_dir}, :antigravity, host, db: ctx.db, sh: sh)
+
+    refute File.exists?(Path.join(ctx.base_dir, "homes"))
+    refute File.exists?(Path.join(ctx.base_dir, "work"))
+  end
+
   test "Pi spinup accepts its selected named provider without OpenCode credentials", ctx do
     provider =
       Tightbeam.LocalOpenAi.Providers.provider_path(ctx.base_dir, "spark")

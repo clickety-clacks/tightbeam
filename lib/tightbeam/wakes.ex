@@ -619,14 +619,7 @@ defmodule Tightbeam.Wakes do
     "status-query" => %{immediacy: :digest, ceiling_ms: 30 * @minute},
     # "principal at next turn boundary" — ceiling is the avasarala floor.
     "input-needed" => %{immediacy: :digest, ceiling_ms: 30 * @minute},
-    # "principal immediately". NO CEILING (O7): `immediate`/`bypass` classes
-    # never pass through the ceiling arithmetic (`apply_delivery_policy`'s
-    # ceiling branch only runs for `policy.immediacy == :digest`), so `0` here
-    # was inert but FALSE — a datum nobody read today that a future Phase 6
-    # policy-extraction pass could still lift and publish as "blocker's
-    # ceiling is zero," which is not what §7 says (no ceiling governs an
-    # immediate/bypass delivery at all). `nil` is the honest value: there is
-    # no ceiling to report.
+    # Immediate and bypass policies have no ceiling.
     "blocker" => %{immediacy: :immediate, ceiling_ms: nil},
     # "bypasses every bone and every desk. Never batched, never digested."
     #
@@ -1630,7 +1623,7 @@ defmodule Tightbeam.Wakes do
     created_at = now()
     {class, class_election} = elected_class(input)
 
-    {delivery_rule, due_at} = apply_delivery_policy(txn, input, class, created_at, condition_kind)
+    {delivery_rule, due_at} = apply_delivery_policy(input, class)
     dated_assignment_id = Map.get(input, :dated_continuation_assignment_id)
     dated_continuation? = is_binary(dated_assignment_id) and due_at > created_at
 
@@ -3729,17 +3722,24 @@ defmodule Tightbeam.Wakes do
                  is_binary(elem(marker, 1)) and elem(marker, 1) == cycle_release_correlation) do
     if health_redelivery_assignment_open_in_txn?(txn, assignment_id) and
          Ledger.enqueueable_in_txn?(txn, session_key) do
-      case Ledger.enqueue_in_txn(txn, %{
-             session_key: session_key,
-             message_id: message_id,
-             origin: origin,
-             prompt: prompt,
-             role_ref: role_ref,
-             role_fallback: role_fallback == 1,
-             assignment_id: assignment_id,
-             job_ref: job_ref,
-             request_ref: request_ref
-           }) do
+      attrs = %{
+        session_key: session_key,
+        message_id: message_id,
+        origin: origin,
+        prompt: prompt,
+        role_ref: role_ref,
+        role_fallback: role_fallback == 1,
+        assignment_id: assignment_id,
+        job_ref: job_ref,
+        request_ref: request_ref
+      }
+
+      attrs =
+        if Tightbeam.FeatureFlags.antigravity_interactive?(),
+          do: Map.put(attrs, :trigger_source, "process"),
+          else: attrs
+
+      case Ledger.enqueue_in_txn(txn, attrs) do
         {:ok, redelivery_turn_seq} ->
           mark_health_redelivery_enqueued_in_txn(
             txn,
@@ -4153,73 +4153,25 @@ defmodule Tightbeam.Wakes do
     end
   end
 
-  defp apply_delivery_policy(txn, input, class, created_at, condition_kind) do
-    if is_binary(class) and not Map.get(input, :digest, false) and
-         not batcher_inhibited?(input, condition_kind) do
-      {@digest_rule, Map.fetch!(input, :due_at)}
-    else
-      apply_class_delivery_policy(txn, input, class, created_at, condition_kind)
-    end
-  end
-
-  defp apply_class_delivery_policy(_txn, input, nil, _created_at, _condition_kind),
-    do: {nil, Map.fetch!(input, :due_at)}
-
-  defp apply_class_delivery_policy(txn, input, class, created_at, condition_kind) do
-    policy = delivery_policy(class)
+  defp apply_delivery_policy(input, class) do
+    due_at = Map.fetch!(input, :due_at)
 
     cond do
-      # The carrier the batcher itself just built. Signed with the rule that
-      # produced it, delivered at the moment that rule chose, and never a
-      # member of anything: `digest = 1` is what keeps it out of its own group.
-      Map.get(input, :digest, false) ->
-        {Map.get(input, :delivery_rule, @digest_rule), Map.fetch!(input, :due_at)}
+      is_nil(class) ->
+        {nil, due_at}
 
-      # THE CLASS CHECK PRECEDES THE INHIBITION BRANCH (Sol xhigh review,
-      # finding 1). `immediate` and `bypass` classes were never the batcher's
-      # to hold in the first place — §7: algedonic "bypasses every bone...
-      # never batched, never digested, never triaged" — so there is nothing
-      # for `batcher-inhibited` to name here. A sender's own --after/--at on
-      # one of these classes is not the batcher inhibiting anything; it is
-      # the sender's own election, unchanged, and the row must say so: the
-      # rule stays `algedonic-bypass`/`immediate-delivery`, never
-      # `batcher-inhibited`. `due_at` is exactly what the caller supplied
-      # either way — scheduled or not, an alarm is never delayed BY POLICY.
-      policy.immediacy == :digest and batcher_inhibited?(input, condition_kind) ->
-        {@inhibited_rule, Map.fetch!(input, :due_at)}
+      is_binary(class) and Map.get(input, :digest, false) ->
+        {Map.get(input, :delivery_rule, @digest_rule), due_at}
 
-      policy.immediacy == :digest and not batch_eligible?(input, class, condition_kind) ->
-        {@legacy_digest_rule, created_at + policy.ceiling_ms}
+      is_binary(class) and Map.get(input, :consumer, "prompt") == "prompt" ->
+        {@digest_rule, due_at}
 
-      policy.immediacy == :digest and not NoticeBatcher.lane_enabled_in_txn(txn, input) ->
-        {@legacy_digest_rule, created_at + policy.ceiling_ms}
-
-      policy.immediacy != :digest ->
-        {policy.rule, Map.fetch!(input, :due_at)}
-
-      batcher_inhibited?(input, condition_kind) ->
-        {@inhibited_rule, Map.fetch!(input, :due_at)}
-
-      # THE CEILING IS THE EXIT (Invariant 3). The wake is due at its class
-      # ceiling from the moment it is filed; the batcher may materialize the
-      # digest EARLIER at a turn boundary, but nothing can make it later, and
-      # an idle session's digest materializes its own turn right here.
       true ->
-        {@digest_rule, created_at + policy.ceiling_ms}
+        case delivery_policy(class) do
+          %{immediacy: :digest} -> {@inhibited_rule, due_at}
+          %{rule: rule} -> {rule, due_at}
+        end
     end
-  end
-
-  # Trigger mechanics decide when a source becomes ready. They do not grant it
-  # a separate recipient turn: timed, condition, dependency, replacement,
-  # rumination, and typed terminal prompt sources join the same ordered batch.
-  # Internal consumers are not agent attention and remain outside this lane.
-  defp batcher_inhibited?(input, _condition_kind) do
-    Map.get(input, :consumer, "prompt") != "prompt"
-  end
-
-  defp batch_eligible?(input, class, _condition_kind) do
-    is_binary(class) and not Map.get(input, :digest, false) and
-      Map.get(input, :consumer, "prompt") == "prompt"
   end
 
   defp batch_source?(wake), do: v1_batch_source?(wake) or v2_batch_source?(wake)
