@@ -290,17 +290,6 @@ defmodule Tightbeam.ProviderAccounts do
   end
 
   @doc false
-  def ensure_home_schema(db) do
-    DB.execute(db, """
-    CREATE TABLE IF NOT EXISTS account_home_epochs (
-      accountId TEXT PRIMARY KEY NOT NULL REFERENCES provider_accounts (id) ON DELETE CASCADE,
-      epoch TEXT NOT NULL,
-      path TEXT NOT NULL
-    )
-    """)
-  end
-
-  @doc false
   def committed_claude_home(db, host, slot) do
     {:ok, rows} =
       DB.query(
