@@ -4,9 +4,9 @@ defmodule Tightbeam.HolderProdConfig do
   alias Tightbeam.DB.Txn
 
   @settings %{
-    "holder-prod-hourly-cap" => {:holder_prod_hourly_cap, 16},
-    "holder-prod-mode" => {:holder_prod_mode, "off"},
-    "holder-prod-quiet-minutes" => {:holder_prod_quiet_minutes, 30}
+    "holder-prod-hourly-cap" => :holder_prod_hourly_cap,
+    "holder-prod-mode" => :holder_prod_mode,
+    "holder-prod-quiet-minutes" => :holder_prod_quiet_minutes
   }
   @modes ~w(sending report-only off)
   @max_quiet_minutes 525_600
@@ -22,11 +22,11 @@ defmodule Tightbeam.HolderProdConfig do
       """)
       |> Map.new(fn [key, value] -> {key, value} end)
 
-    Map.new(@settings, fn {key, {env_key, default}} ->
+    Map.new(@settings, fn {key, env_key} ->
       {value, source} =
         case Map.fetch(stored, key) do
           {:ok, value} -> {decode(key, value), "persisted"}
-          :error -> boot_default(env_key, default)
+          :error -> boot_default(env_key)
         end
 
       {key, %{value: value, source: source}}
@@ -64,29 +64,30 @@ defmodule Tightbeam.HolderProdConfig do
   end
 
   defp decode("holder-prod-mode", value) when value in @modes, do: value
+
   defp decode("holder-prod-mode", value),
     do: raise(ArgumentError, "invalid stored HolderProd mode: #{inspect(value)}")
 
   defp decode(_key, value), do: String.to_integer(value)
 
-  defp boot_default(:holder_prod_mode, default) do
-    case Application.fetch_env(:tightbeam, :holder_prod_mode) do
+  defp boot_default(:holder_prod_mode) do
+    case Tightbeam.FeatureFlags.fetch(:holder_prod_mode) do
       {:ok, mode} -> {mode, "environment"}
-      :error -> legacy_mode(default)
+      :error -> legacy_mode()
     end
   end
 
-  defp boot_default(env_key, default) do
-    case Application.fetch_env(:tightbeam, env_key) do
+  defp boot_default(env_key) do
+    case Tightbeam.FeatureFlags.fetch(env_key) do
       {:ok, value} -> {value, "environment"}
-      :error -> {default, "default"}
+      :error -> {Tightbeam.FeatureFlags.default(env_key), "default"}
     end
   end
 
-  defp legacy_mode(default) do
-    case Application.fetch_env(:tightbeam, :holder_prod_report_only) do
+  defp legacy_mode() do
+    case Tightbeam.FeatureFlags.fetch(:holder_prod_report_only) do
       {:ok, true} -> {"report-only", "environment"}
-      _ -> {default, "default"}
+      _ -> {Tightbeam.FeatureFlags.default(:holder_prod_mode), "default"}
     end
   end
 end

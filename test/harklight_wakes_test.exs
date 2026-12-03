@@ -4665,7 +4665,8 @@ defmodule Tightbeam.HarklightWakesTest do
   for source <- [:live, :recorded] do
     test "a revoked identity stays stopped through restart (#{source})", %{
       db: db,
-      session: session
+      session: session,
+      call: call
     } do
       second = "7d737f62-bbd7-4c51-978d-f6ff5b4d8147"
       seed_completion_handle(db, session.session_key, second, "other")
@@ -4713,6 +4714,9 @@ defmodule Tightbeam.HarklightWakesTest do
       :sys.get_state(restarted)
       refute eventually(fn -> length(calls.()) > 2 end, 35)
       assert {:ok, [[2]]} = DB.query(db, "SELECT count(*) FROM harklight_feed_stops")
+
+      assert %{outcome: "refused", code: "harklight_feed_stopped"} =
+               HarklightWakes.restore_listener(db, call, @handle)
     end
   end
 

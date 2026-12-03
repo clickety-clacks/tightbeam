@@ -1,100 +1,19 @@
 import Config
 
 if config_env() != :test do
-  case System.get_env("TIGHTBEAM_HARKLIGHT_ITEM_ID_CAPTURE") do
-    nil -> :ok
-    "false" -> :ok
-    "true" -> config :tightbeam, :harklight_item_id_capture, true
-    _ -> raise ArgumentError, "TIGHTBEAM_HARKLIGHT_ITEM_ID_CAPTURE must be true or false"
+  for {key, value} <- Tightbeam.FeatureFlags.startup_overrides(:early) do
+    config :tightbeam, key, value
   end
 
-  case System.get_env("TIGHTBEAM_HARKLIGHT_ITEM_ID_MATCHING") do
-    nil -> :ok
-    "false" -> :ok
-    "true" -> config :tightbeam, :harklight_item_id_matching, true
-    _ -> raise ArgumentError, "TIGHTBEAM_HARKLIGHT_ITEM_ID_MATCHING must be true or false"
+  if binary = System.get_env("TIGHTBEAM_ANTIGRAVITY_CLI") do
+    config :tightbeam, :antigravity_cli, binary
   end
 
-  if System.get_env("TIGHTBEAM_PI_TYPED_TURN_FAILURES") == "1" do
-    config :tightbeam, :pi_typed_turn_failures_enabled, true
+  if home = System.get_env("TIGHTBEAM_ANTIGRAVITY_NATIVE_HOME") do
+    config :tightbeam, :antigravity_native_home, home
   end
 
-  case System.get_env("TIGHTBEAM_COORDINATOR_HOLD_DECISIONS") do
-    nil -> :ok
-    "true" -> config :tightbeam, :coordinator_hold_decisions_enabled, true
-    "false" -> config :tightbeam, :coordinator_hold_decisions_enabled, false
-    _ -> raise ArgumentError, "TIGHTBEAM_COORDINATOR_HOLD_DECISIONS must be true or false"
-  end
-
-  case System.get_env("TIGHTBEAM_DIAGNOSTIC_EXPIRY") do
-    nil -> :ok
-    "true" -> config :tightbeam, :diagnostic_expiry, true
-    "false" -> config :tightbeam, :diagnostic_expiry, false
-    _ -> raise ArgumentError, "TIGHTBEAM_DIAGNOSTIC_EXPIRY must be true or false"
-  end
-
-  case System.get_env("TIGHTBEAM_SUBTREE_RULES") do
-    nil -> :ok
-    "true" -> config :tightbeam, :subtree_rules, true
-    "false" -> config :tightbeam, :subtree_rules, false
-    _ -> raise ArgumentError, "TIGHTBEAM_SUBTREE_RULES must be true or false"
-  end
-
-  case System.get_env("TIGHTBEAM_REGISTRY_ROUTES") do
-    nil -> :ok
-    "true" -> config :tightbeam, :registry_routes, true
-    "false" -> config :tightbeam, :registry_routes, false
-    _ -> raise ArgumentError, "TIGHTBEAM_REGISTRY_ROUTES must be true or false"
-  end
-
-  case System.get_env("TIGHTBEAM_HARNESS_SWITCH_CONTEXT_ENABLED") do
-    nil -> :ok
-    "true" -> config :tightbeam, :harness_switch_context_enabled, true
-    "false" -> config :tightbeam, :harness_switch_context_enabled, false
-    _ -> raise ArgumentError, "TIGHTBEAM_HARNESS_SWITCH_CONTEXT_ENABLED must be true or false"
-  end
-
-  case System.get_env("TIGHTBEAM_PEOPLE_MESSAGING") do
-    nil -> :ok
-    "true" -> config :tightbeam, :people_messaging_enabled, true
-    "false" -> config :tightbeam, :people_messaging_enabled, false
-    _ -> raise ArgumentError, "TIGHTBEAM_PEOPLE_MESSAGING must be true or false"
-  end
-
-  if relay = System.get_env("TIGHTBEAM_PEOPLE_MESSAGE_RELAY_SESSION") do
-    config :tightbeam, :people_message_relay_session, relay
-  end
-
-  case System.get_env("TIGHTBEAM_HARKLIGHT_PENDING_OPEN_ENABLED") do
-    nil -> :ok
-    "true" -> config :tightbeam, :harklight_pending_open_enabled, true
-    "false" -> config :tightbeam, :harklight_pending_open_enabled, false
-    _ -> raise ArgumentError, "TIGHTBEAM_HARKLIGHT_PENDING_OPEN_ENABLED must be true or false"
-  end
-
-  case System.get_env("TIGHTBEAM_HARKLIGHT_GROUPED_OUTAGE_NOTICES_ENABLED") do
-    nil ->
-      :ok
-
-    "true" ->
-      config :tightbeam, :harklight_grouped_outage_notices_enabled, true
-
-    "false" ->
-      config :tightbeam, :harklight_grouped_outage_notices_enabled, false
-
-    _ ->
-      raise ArgumentError,
-            "TIGHTBEAM_HARKLIGHT_GROUPED_OUTAGE_NOTICES_ENABLED must be true or false"
-  end
-
-  case System.get_env("TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED") do
-    value when value in ["1", "true"] -> config :tightbeam, :provider_accounts_enabled, true
-    value when value in ["0", "false"] -> config :tightbeam, :provider_accounts_enabled, false
-    nil -> :ok
-    _ -> raise ArgumentError, "TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED must be 1, true, 0, or false"
-  end
-
-  if value = System.get_env("TIGHTBEAM_BASE_DIR") do
+  if value = Tightbeam.BaseDir.runtime_override() do
     config :tightbeam, :base_dir, value
   end
 
@@ -133,69 +52,16 @@ if config_env() != :test do
 
   # The default selection is FIELDS, not one packed string: a packed default is one
   # vendor collision away from reading a context variant as a reasoning level.
-  if value = System.get_env("TIGHTBEAM_DEFAULT_MODEL") do
-    config :tightbeam,
-           :default_model,
-           Tightbeam.Model.new(value,
-             effort: System.get_env("TIGHTBEAM_DEFAULT_EFFORT"),
-             context: System.get_env("TIGHTBEAM_DEFAULT_CONTEXT")
-           )
+  if model = Tightbeam.Model.default_from_env() do
+    config :tightbeam, :default_model, model
   end
 
   if value = System.get_env("TIGHTBEAM_WAKE_TICK_MS") do
     config :tightbeam, :wake_tick_ms, String.to_integer(value)
   end
 
-  case System.get_env("TIGHTBEAM_WORK_ITEM_INDICATORS_ENABLED") do
-    nil -> :ok
-    "true" -> config :tightbeam, :work_item_indicators_enabled, true
-    "false" -> config :tightbeam, :work_item_indicators_enabled, false
-    _ -> raise ArgumentError, "TIGHTBEAM_WORK_ITEM_INDICATORS_ENABLED must be true or false"
-  end
-
-  case System.get_env("TIGHTBEAM_WAIT_LINKS_ENABLED") do
-    nil -> :ok
-    "false" -> :ok
-    "true" -> config :tightbeam, :wait_links_enabled, true
-    _ -> raise ArgumentError, "TIGHTBEAM_WAIT_LINKS_ENABLED must be true or false"
-  end
-
-  case System.get_env("TIGHTBEAM_WORK_ITEM_WAITS_ENABLED") do
-    nil -> :ok
-    "false" -> :ok
-    "true" -> config :tightbeam, :work_item_waits_enabled, true
-    _ -> raise ArgumentError, "TIGHTBEAM_WORK_ITEM_WAITS_ENABLED must be true or false"
-  end
-
-  if value = System.get_env("TIGHTBEAM_HOLDER_PROD_HOURLY_CAP") do
-    case Integer.parse(value) do
-      {cap, ""} when cap > 0 -> config :tightbeam, :holder_prod_hourly_cap, cap
-      _ -> raise ArgumentError, "TIGHTBEAM_HOLDER_PROD_HOURLY_CAP must be a positive integer"
-    end
-  end
-
-  case System.get_env("TIGHTBEAM_HOLDER_PROD_REPORT_ONLY") do
-    nil -> :ok
-    "false" -> :ok
-    "true" -> config :tightbeam, :holder_prod_report_only, true
-    _ -> raise ArgumentError, "TIGHTBEAM_HOLDER_PROD_REPORT_ONLY must be true or false"
-  end
-
-  case System.get_env("TIGHTBEAM_HOLDER_PROD_MODE") do
-    nil -> :ok
-    mode when mode in ~w(sending report-only off) -> config :tightbeam, :holder_prod_mode, mode
-    _ -> raise ArgumentError, "TIGHTBEAM_HOLDER_PROD_MODE must be sending, report-only, or off"
-  end
-
-  if value = System.get_env("TIGHTBEAM_HOLDER_PROD_QUIET_MINUTES") do
-    case Integer.parse(value) do
-      {minutes, ""} when minutes in 1..525_600 ->
-        config :tightbeam, :holder_prod_quiet_minutes, minutes
-
-      _ ->
-        raise ArgumentError,
-              "TIGHTBEAM_HOLDER_PROD_QUIET_MINUTES must be an integer from 1 through 525600"
-    end
+  for {key, value} <- Tightbeam.FeatureFlags.startup_overrides(:late) do
+    config :tightbeam, key, value
   end
 
   if value = System.get_env("TIGHTBEAM_PROD_LIMIT") do

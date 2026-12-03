@@ -2102,6 +2102,20 @@ defmodule Tightbeam.AssignmentsTest do
                  call("retire", {:user, ctx.holder.owner_user_id}, "holder", %{})
                )
 
+      # The ordinary decision withdrawal at retirement must leave the
+      # standing blocker and its disposer request open even before repair.
+      assert {:ok, [["open", "standing", "open"]]} =
+               DB.query(
+                 ctx.db,
+                 """
+                 SELECT a.state, cp.state, dr.status FROM assignments a
+                 JOIN assignment_cannot_proceed cp ON cp.assignmentId=a.id
+                 JOIN decision_requests dr ON dr.id=cp.decisionRequestId
+                 WHERE a.id=?1 AND cp.id=?2
+                 """,
+                 [assignment.id, condition.id]
+               )
+
       assert :ok = Supervision.close_retired_holder_assignments(ctx.db)
 
       assert {:ok, [["retired", "open", nil, "standing", "session:notice-parent", "open"]]} =

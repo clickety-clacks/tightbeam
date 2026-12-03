@@ -17,15 +17,17 @@ defmodule Tightbeam.Schema.RouteIdentifiers do
   def checked_tables, do: @checked_tables
 
   def upgrade(db) do
-    changes =
-      Enum.any?(@tables, fn {table, columns} ->
-        {:ok, [[ddl]]} =
-          DB.query(db, "SELECT sql FROM sqlite_master WHERE type='table' AND name=?1", [table])
+    if rebuild_required?(db), do: rebuild(db), else: :ok
+  end
 
-        open_constraints(ddl, columns) != ddl
-      end)
+  @doc false
+  def rebuild_required?(db) do
+    Enum.any?(@tables, fn {table, columns} ->
+      {:ok, [[ddl]]} =
+        DB.query(db, "SELECT sql FROM sqlite_master WHERE type='table' AND name=?1", [table])
 
-    if changes, do: rebuild(db), else: :ok
+      open_constraints(ddl, columns) != ddl
+    end)
   end
 
   defp rebuild(db) do
@@ -75,6 +77,7 @@ defmodule Tightbeam.Schema.RouteIdentifiers do
 
   defp swap_table(txn, table, ddl) do
     replacement = table <> "_route_identifiers_v1"
+
     prefix =
       Regex.compile!(
         ~s/\\ACREATE TABLE(?: IF NOT EXISTS)?\\s+(?:"#{table}"|#{table})\\s*\\(/,
@@ -140,8 +143,9 @@ defmodule Tightbeam.Schema.RouteIdentifiers do
     do: "INSERT INTO #{replacement} SELECT * FROM subagent_markers"
 
   defp verify_rows!(txn, source, target) do
-    if Txn.q(txn, "SELECT rowid, * FROM #{source} EXCEPT SELECT rowid, * FROM #{target} LIMIT 1") != [],
-      do: incompatible!("row data changed when rebuilding #{source}")
+    if Txn.q(txn, "SELECT rowid, * FROM #{source} EXCEPT SELECT rowid, * FROM #{target} LIMIT 1") !=
+         [],
+       do: incompatible!("row data changed when rebuilding #{source}")
   end
 
   defp open_constraints(ddl, columns) do

@@ -7,7 +7,7 @@ defmodule Tightbeam.ProviderAccounts do
   alias Tightbeam.{DB, Id, Schema}
   alias Tightbeam.DB.Txn
 
-  def enabled?, do: Application.get_env(:tightbeam, :provider_accounts_enabled, false) == true
+  def enabled?, do: Tightbeam.FeatureFlags.read(:provider_accounts_enabled) == true
 
   @shape "provider-accounts-v1"
   @account_fields ~w(id host provider harness label kind slot loginState loginReason identityKey identityReason enabled signedInAt updatedAt rowVersion)
@@ -114,17 +114,15 @@ defmodule Tightbeam.ProviderAccounts do
              )
              """)
 
-           case Txn.q(txn, "SELECT shape FROM provider_account_schema_stamp") do
-             [] ->
+           case schema_stamp_status!(
+                  Txn.q(txn, "SELECT shape FROM provider_account_schema_stamp")
+                ) do
+             :missing ->
                :ok = Txn.exec(txn, @schema)
                Txn.q(txn, "INSERT INTO provider_account_schema_stamp VALUES (0, ?1)", [@shape])
 
-             [[@shape]] ->
+             :current ->
                :ok
-
-             rows ->
-               raise Schema.ShapeError,
-                 message: "incompatible provider account schema stamp: #{inspect(rows)}"
            end
 
            schema_checkpoint()
@@ -139,6 +137,15 @@ defmodule Tightbeam.ProviderAccounts do
       {:error, error} ->
         raise Schema.ShapeError, message: "provider account migration failed: #{inspect(error)}"
     end
+  end
+
+  @doc false
+  def schema_stamp_status!([]), do: :missing
+  def schema_stamp_status!([[@shape]]), do: :current
+
+  def schema_stamp_status!(rows) do
+    raise Schema.ShapeError,
+      message: "incompatible provider account schema stamp: #{inspect(rows)}"
   end
 
   @doc "List provider accounts, including removed accounts kept for attribution."

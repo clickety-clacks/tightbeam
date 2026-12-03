@@ -158,6 +158,26 @@ defmodule Tightbeam.ToolCalls do
   end
 
   defp ensure_full_output_in_txn(txn) do
+    case full_output_migration_status!(txn) do
+      :applied ->
+        :ok
+
+      :missing ->
+        :ok = Txn.exec(txn, @full_output_ddl)
+        :ok = Txn.exec(txn, @full_output_stamp_ddl)
+
+        Txn.q(
+          txn,
+          "INSERT INTO tool_call_full_output_migration VALUES (0,'tool-call-full-output-v1',?1)",
+          [System.system_time(:millisecond)]
+        )
+
+        :ok
+    end
+  end
+
+  @doc false
+  def full_output_migration_status!(%Txn{} = txn) do
     case Txn.q(
            txn,
            "SELECT sql FROM sqlite_master WHERE type='table' AND name='tool_call_full_output_migration'"
@@ -185,32 +205,37 @@ defmodule Tightbeam.ToolCalls do
                    message: "incompatible_tool_call_full_output_stamp"
                  )
 
-      [] ->
-        :ok = Txn.exec(txn, @full_output_ddl)
-        :ok = Txn.exec(txn, @full_output_stamp_ddl)
+        :applied
 
-        Txn.q(
-          txn,
-          "INSERT INTO tool_call_full_output_migration VALUES (0,'tool-call-full-output-v1',?1)",
-          [System.system_time(:millisecond)]
-        )
+      [] ->
+        :missing
 
       rows ->
         raise Tightbeam.Schema.ShapeError,
           message: "incompatible_tool_call_full_output_stamp_table: #{inspect(rows)}"
     end
-
-    :ok
   end
 
   defp migrate_in_txn(%Txn{} = txn) do
+    case transition_migration_status!(txn) do
+      :applied ->
+        validate_applied_shape!(txn)
+        :already_applied
+
+      :missing ->
+        :ok = Txn.exec(txn, @migration_stamp_ddl)
+        migrate_unstamped_in_txn(txn)
+    end
+  end
+
+  @doc false
+  def transition_migration_status!(%Txn{} = txn) do
     case Txn.q(
            txn,
            "SELECT sql FROM sqlite_master WHERE type='table' AND name='tool_call_transition_migration'"
          ) do
       [] ->
-        :ok = Txn.exec(txn, @migration_stamp_ddl)
-        migrate_unstamped_in_txn(txn)
+        :missing
 
       [[sql]] ->
         unless normalize_schema_sql(sql) == normalize_schema_sql(@migration_stamp_ddl) do
@@ -220,8 +245,7 @@ defmodule Tightbeam.ToolCalls do
 
         case Txn.q(txn, "SELECT id, shape, appliedAt FROM tool_call_transition_migration") do
           [[0, @shape, applied_at]] when is_integer(applied_at) and applied_at >= 0 ->
-            validate_applied_shape!(txn)
-            :already_applied
+            :applied
 
           rows ->
             raise Tightbeam.Schema.ShapeError,
@@ -316,15 +340,16 @@ defmodule Tightbeam.ToolCalls do
 
   defp first_statement(sql), do: sql |> String.split(";", parts: 2) |> hd()
 
-  defp migrate_unstamped_in_txn(txn) do
-    case Txn.q(txn, "SELECT shape FROM schema_stamp") do
-      [[@schema_predecessor]] ->
-        :ok
+  @doc false
+  def assert_transition_predecessor!([[@schema_predecessor]]), do: :ok
 
-      rows ->
-        raise Tightbeam.Schema.ShapeError,
-          message: "incompatible_tool_call_transition_predecessor: #{inspect(rows)}"
-    end
+  def assert_transition_predecessor!(rows) do
+    raise Tightbeam.Schema.ShapeError,
+      message: "incompatible_tool_call_transition_predecessor: #{inspect(rows)}"
+  end
+
+  defp migrate_unstamped_in_txn(txn) do
+    assert_transition_predecessor!(Txn.q(txn, "SELECT shape FROM schema_stamp"))
 
     prior_fk_violations = Tightbeam.Schema.migration_foreign_keys_in_txn(txn, ["artifacts"])
     rebuild_messages_in_txn(txn)
