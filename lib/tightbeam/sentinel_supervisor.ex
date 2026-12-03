@@ -312,9 +312,14 @@ defmodule Tightbeam.SentinelSupervisor do
         state
 
       {child, children} ->
-        if child.os_pid,
-          do:
-            System.cmd("kill", ["-TERM", Integer.to_string(child.os_pid)], stderr_to_stdout: true)
+        if child.os_pid do
+          case System.cmd("kill", ["-TERM", Integer.to_string(child.os_pid)],
+                 stderr_to_stdout: true
+               ) do
+            {_output, 0} -> :ok
+            {_output, status} -> Logger.warning("sentinel stop signal failed (exit #{status})")
+          end
+        end
 
         if Port.info(child.port), do: Port.close(child.port)
 

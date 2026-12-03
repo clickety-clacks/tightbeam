@@ -621,6 +621,50 @@ defmodule Tightbeam.SentinelsTest do
       assert reason == Exception.message(write_error)
     end
 
+    test "a failed stop command records its exit status and still closes the child", ctx do
+      learn_both!(ctx)
+      qualified = "alpha-bundle/watch"
+      set_settings!(ctx, qualified, %{"WATCH_TARGET" => "test", "WATCH_EXTRA" => "test"})
+      enable!(ctx, qualified)
+      supervisor = start_supervisor!(ctx)
+      assert %{port: port, os_pid: os_pid} = :sys.get_state(supervisor).children[qualified]
+      assert is_integer(os_pid)
+
+      command_dir = Path.join(ctx.root, "stop-command")
+      File.mkdir_p!(command_dir)
+      command = Path.join(command_dir, "kill")
+
+      File.write!(command, """
+      #!/bin/sh
+      command -p kill "$@" || exit $?
+      printf '%s\\n' synthetic-stop-output
+      exit 23
+      """)
+
+      File.chmod!(command, 0o755)
+      {:ok, sentinel} = Sentinels.resolve(ctx.base, qualified)
+      assert {:ok, %{state: "disabled"}} = Sentinels.disable(ctx.db, ctx.host, sentinel)
+
+      path = System.fetch_env!("PATH")
+      System.put_env("PATH", command_dir <> ":" <> path)
+
+      log =
+        try do
+          ExUnit.CaptureLog.capture_log(fn ->
+            assert :ok = SentinelSupervisor.reconcile(supervisor)
+          end)
+        after
+          System.put_env("PATH", path)
+        end
+
+      assert log =~ "sentinel stop signal failed (exit 23)"
+      refute log =~ "synthetic-stop-output"
+      refute log =~ command_dir
+      refute Map.has_key?(:sys.get_state(supervisor).children, qualified)
+      assert Port.info(port) == nil
+      assert %{state: "disabled"} = Sentinels.states(ctx.db, ctx.host)[qualified]
+    end
+
     test "a child runs the published bytes with only its own settings and attribution", ctx do
       learn_both!(ctx)
 
