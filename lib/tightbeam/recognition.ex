@@ -528,6 +528,11 @@ defmodule Tightbeam.Recognition do
     end)
   end
 
+  # SQLite accepts any storage type in the payload column; only bytes can be
+  # data.
+  defp resolve!(payload) when not is_binary(payload),
+    do: Failure.raise!("malformed-data", "malformed pending recognition data")
+
   defp resolve!(payload) do
     case JSON.decode(payload) do
       {:ok, %{"kind" => kind, "kindVersion" => version, "source" => source, "facts" => facts}}
@@ -808,6 +813,8 @@ defmodule Tightbeam.Recognition do
   # What a failed row is, for the attempt record: a data row's registered kind
   # and an opaque reference to its source, or the loaded module a closure row's
   # callback belongs to. Never the facts, the source text or captured values.
+  defp data_label(payload) when not is_binary(payload), do: %{kind: nil, source_ref: nil}
+
   defp data_label(payload) do
     case JSON.decode(payload) do
       {:ok, %{"kind" => kind, "source" => source}} when is_binary(kind) and is_binary(source) ->

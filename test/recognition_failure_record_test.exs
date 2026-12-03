@@ -93,6 +93,15 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
       {fn _txn, _result -> {:error, :not_found} end, "recognition", "returned-error:not_found"},
       {fn txn, _result -> Txn.q(txn, "INSERT INTO missing_table VALUES(1)") end, "MatchError",
        "no-such-table"},
+      # Refusals without a fixed SQLite phrase stay distinct, by digest.
+      {fn _txn, _result -> raise Tightbeam.DB.Error, message: "refusal one" end,
+       "Tightbeam.DB.Error", Failure.digest("msg", "refusal one")},
+      {fn _txn, _result -> raise Tightbeam.DB.Error, message: "refusal two" end,
+       "Tightbeam.DB.Error", Failure.digest("msg", "refusal two")},
+      {fn _txn, _result -> {:ok, _} = Enum.random([{:error, "match one"}]) end, "MatchError",
+       Failure.digest("msg", Exception.message(%MatchError{term: {:error, "match one"}}))},
+      {fn _txn, _result -> {:ok, _} = Enum.random([{:error, "match two"}]) end, "MatchError",
+       Failure.digest("msg", Exception.message(%MatchError{term: {:error, "match two"}}))},
       # The fixed causes a filing remedy raises are named, without the
       # request they name.
       {fn _txn, _result ->
@@ -108,6 +117,38 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
       assert [[1, _kind, nil, ^class, ^code]] = failure(ctx, id)
       {:ok, _} = DB.query(ctx.db, "DELETE FROM pending_recognition WHERE id=?1", [id])
     end
+
+    codes = Enum.map(cases, &elem(&1, 2))
+    assert length(Enum.uniq(codes)) == length(codes)
+  end
+
+  test "a payload that is not bytes is malformed data and does not stop the pass", ctx do
+    # SQLite stores an integer in the payload column as an integer.
+    {:ok, _} =
+      DB.query(
+        ctx.db,
+        "INSERT INTO pending_recognition(id,version,payload,nextAt) VALUES('not-bytes',2,42,0)"
+      )
+
+    other = owe_data(ctx, "after-not-bytes")
+    started = System.system_time(:millisecond)
+    retry_now(ctx)
+
+    assert [[1, nil, nil, "recognition", "malformed-data"]] = failure(ctx, "not-bytes")
+
+    assert {:ok, [[1, 0, next_at]]} =
+             DB.query(
+               ctx.db,
+               "SELECT attempts,flagged,nextAt FROM pending_recognition WHERE id='not-bytes'"
+             )
+
+    assert next_at >= started + 1_000
+
+    # The other due row was still carried out in the same pass.
+    assert row(ctx, other) == []
+
+    assert {:ok, [["after-not-bytes"]]} =
+             DB.query(ctx.db, "SELECT mark FROM recognized_marks")
   end
 
   # Only a normal exit reaches this report: an abnormal exit of the linked task
@@ -173,9 +214,10 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
              "pending recognition failed and the attempt was not recorded; id=#{id} " <>
                "kind=test-script source=#{Failure.digest("src", ~s(test:"unrecorded"))} attempt=5 " <>
                "class=RuntimeError code=#{Failure.digest("msg", "scripted replay failure")} " <>
-               "recordClass=Tightbeam.DB.Error recordCode=none"
+               "recordClass=Tightbeam.DB.Error recordCode=msg:"
 
     refute log =~ "flagged=1"
+    refute log =~ "refused"
   end
 
   test "a failure that carries the row's data keeps none of it", ctx do
@@ -201,6 +243,17 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
         )
       )
 
+    # A caller-supplied id shaped like a generated one, with the secret as its
+    # prefix.
+    {:ok, %Recognition.Pending{id: shaped_id}} =
+      DB.transaction(
+        ctx.db,
+        &Recognition.record(&1, fn _txn, _r -> raise "x" end, :owed, [],
+          id: "#{secret}:0123456789abcdef0123456789abcdef",
+          next_at: 0
+        )
+      )
+
     # Data rows whose source and facts both carry the secret.
     data_ids =
       for outcome <- ["raise-facts", "exit-facts"] do
@@ -215,7 +268,8 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
         id
       end
 
-    for id <- ids ++ [odd_id | data_ids], do: assert([[_attempt | _]] = failure(ctx, id))
+    for id <- ids ++ [odd_id, shaped_id | data_ids],
+        do: assert([[_attempt | _]] = failure(ctx, id))
 
     # Every stored diagnostic column; the row's own id is the key, not a copy.
     assert {:ok, rows} =
@@ -224,10 +278,12 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
                "SELECT attempt,kind,sourceRef,errorClass,errorCode,failedAt FROM pending_recognition_failures"
              )
 
-    assert length(rows) == 8
+    assert length(rows) == 9
     refute inspect(rows) =~ secret
     log = logged()
     assert log =~ "id=#{Failure.reference(odd_id)} "
+    assert "ref:" <> _ = Failure.reference(shaped_id)
+    assert log =~ "id=#{Failure.reference(shaped_id)} "
     refute log =~ secret
   end
 

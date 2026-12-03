@@ -52,17 +52,23 @@ defmodule Tightbeam.Recognition.Failure do
 
   def describe(other), do: %{class: "term", code: tag(other)}
 
+  # Row ids of the shapes this build generates: a random UUID, or a filing
+  # remedy's occurrence digest. Both are hex only, so no caller text fits.
+  @generated_ids [
+    ~r/\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/,
+    ~r/\Afiling-remedy:[0-9a-f]{64}\z/
+  ]
+
   @doc """
-  A row id as this build generates it (a UUID, or a fixed prefix and a hex
-  digest), or else an opaque reference to it.
+  A row id for a log line: the id itself when it has a shape this build
+  generates (hex only), otherwise an opaque reference to it.
   """
-  @spec reference(String.t()) :: String.t()
+  @spec reference(term()) :: String.t()
   def reference(id) when is_binary(id) do
-    if id =~ ~r/\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/ or
-         id =~ ~r/\A[a-z][a-z0-9-]{0,40}:[0-9a-f]{16,64}\z/,
-       do: id,
-       else: digest("ref", id)
+    if Enum.any?(@generated_ids, &(id =~ &1)), do: id, else: digest("ref", id)
   end
+
+  def reference(_id), do: "ref:other"
 
   @doc "An opaque reference to a free-form value such as a follow-up's source."
   @spec digest(String.t(), String.t()) :: String.t()
@@ -99,14 +105,18 @@ defmodule Tightbeam.Recognition.Failure do
     {~r/\Arow rule recognition is not loaded\z/, "rules-not-loaded"}
   ]
 
+  # A database refusal is named by SQLite's fixed phrase when there is one,
+  # otherwise by a digest of its message, like any other exception.
   defp exception_code(%{__struct__: module} = error)
        when module in [Tightbeam.DB.Error, Exqlite.Error],
-       do: sqlite_code(Map.get(error, :message))
+       do: sqlite_code(Map.get(error, :message)) || message_code(error)
 
   # A query inside a transaction that SQLite refuses fails its match on
   # `{:ok, _}` with the refusal as the unmatched term.
-  defp exception_code(%MatchError{term: {:error, message}}), do: sqlite_code(message)
-  defp exception_code(%MatchError{}), do: nil
+  defp exception_code(%MatchError{term: {:error, message}} = error),
+    do: sqlite_code(message) || message_code(error)
+
+  defp exception_code(%MatchError{} = error), do: message_code(error)
 
   defp exception_code(error), do: field_code(error) || message_code(error)
 
