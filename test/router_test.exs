@@ -66,6 +66,30 @@ defmodule Tightbeam.Wire.RouterTest do
     def handle_call({:fire_matching, _fact_id}, _from, state), do: {:reply, :ok, state}
   end
 
+  test "the CLI dispatch route returns the HolderProd report for an admin", ctx do
+    handlers = Gateway.handlers(%{db: ctx.db, base_dir: ctx.base_dir})
+    ctx = %{ctx | opts: Keyword.put(ctx.opts, :handlers, handlers)}
+
+    response =
+      dispatch_cli(ctx, "tbc_test", %{
+        verb: "holder-prod-report",
+        asUser: ctx.device.user_id,
+        params: %{since: 90_000, until: 100_000}
+      })
+
+    assert response.status == 200
+
+    assert %{
+             "result" => %{
+               "since" => 90_000,
+               "until" => 100_000,
+               "prods" => [],
+               "noise" => %{"delivered" => 0},
+               "cost" => %{"turnFinish" => %{"count" => 0}}
+             }
+           } = JSON.decode!(response.resp_body)
+  end
+
   @tag prod_id_replacement: true
   test "wake prod id crosses the wire parameter boundary", ctx do
     assert %{prod_id: "page", prompt: "revised"} =
