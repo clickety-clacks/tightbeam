@@ -101,6 +101,8 @@ defmodule Tightbeam.HarnessSeamTest do
         "cli/src",
         "docs/SMOKE.md",
         "priv/provider_literal_sites.txt",
+        "test/support/client_e2e.ex",
+        "test/support/client_e2e",
         "test/harness_conformance_test.exs"
       ],
       fn path ->
