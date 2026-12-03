@@ -81,13 +81,13 @@ class ExactHeadCI(unittest.TestCase):
         self.assertRegex(self.text, r'workflow_dispatch:\n    inputs:\n      candidate_sha:')
         self.assertIn('        required: true\n        type: string', self.text)
         self.assertIn(
-            "CI_SOURCE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name != 'workflow_dispatch' && github.sha || inputs.candidate_sha }}",
+            "CI_SOURCE_SHA: ${{ github.event_name != 'workflow_dispatch' && github.sha || inputs.candidate_sha }}",
             self.text)
         self.assertNotIn('branches: [main]', self.text)
 
-    def test_pull_request_checks_its_head_and_other_events_keep_their_source(self):
+    def test_pull_request_checks_its_merge_and_other_events_keep_their_source(self):
         source = re.search(r'CI_SOURCE_SHA: \$\{\{ (.*?) \}\}', self.text).group(1)
-        for event, expected in [('pull_request', 'a' * 40), ('push', 'b' * 40),
+        for event, expected in [('pull_request', 'b' * 40), ('push', 'b' * 40),
                                 ('merge_group', 'b' * 40), ('workflow_dispatch', 'c' * 40)]:
             context = {'github.event_name': event, 'github.sha': 'b' * 40,
                        'github.event.pull_request.head.sha': 'a' * 40,
@@ -308,17 +308,45 @@ class ExactHeadCI(unittest.TestCase):
                         'github.event_name': event, 'needs.pr-mac-scope.result': result,
                         'needs.pr-mac-scope.outputs.scope': scope}), expected)
         self.assertIn('ref: ${{ env.CI_SOURCE_SHA }}', smoke)
-        self.assertIn('test "$(git rev-parse HEAD)" = "$CI_SOURCE_SHA"', smoke)
+        self.assertIn('"$tested_sha" != "$CI_SOURCE_SHA"', smoke)
+        self.assertIn('"$tested_head" != "$PR_HEAD_SHA"', smoke)
+        self.assertNotIn('github.event.pull_request.base.sha', smoke)
+        self.assertIn('PR head SHA: %s', smoke)
+        self.assertIn('Tested merge SHA: %s', smoke)
+        self.assertIn('Tested base SHA: %s', smoke)
+        self.assertIn('- *verify-pr-merge', self.jobs['test'])
+        self.assertIn('- *report-pr-checkout-failure', self.jobs['test'])
         self.assertIn('Darwin arm64', smoke)
         self.assertIn('scripts/verify_mix.sh test/application_test.exs test/containment_test.exs', smoke)
         self.assertIn('--test doctor_exit --test harness_group_authority', smoke)
 
+    def test_merge_guard_reports_actual_base_when_event_base_is_stale(self):
+        smoke = self.jobs['pr-mac-smoke']
+        step = smoke.split('name: Verify and record PR merge commit', 1)[1]
+        script = step.split('run: |\n', 1)[1].split('\n\n      -', 1)[0]
+        merge, base, head = ('a' * 40, 'b' * 40, 'c' * 40)
+        fake_git = 'git() { case "$1" in rev-parse) echo "$CI_SOURCE_SHA";; show) echo "$PARENTS";; esac; }\n'
+        for parents, expected in ((f'{base} {head}', 0), (base, 1),
+                                  (f'{base} {"e" * 40}', 1), (f'{base} {head} {head}', 1)):
+            with self.subTest(parents=parents), tempfile.TemporaryDirectory() as directory:
+                summary = Path(directory) / 'summary'
+                result = subprocess.run(
+                    ['bash', '-c', fake_git + script], capture_output=True, text=True,
+                    env={**os.environ, 'GITHUB_REF': 'refs/pull/1/merge',
+                         'GITHUB_STEP_SUMMARY': str(summary), 'CI_SOURCE_SHA': merge,
+                         'PR_HEAD_SHA': head, 'PR_BASE_SHA': 'd' * 40, 'PARENTS': parents})
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                if expected == 0:
+                    self.assertIn(f'Tested base SHA: {base}', result.stdout)
+                    self.assertEqual(summary.read_text(), result.stdout)
+
     def test_scope_uses_base_classifier_and_requires_matching_bytes(self):
         scope_job = self.jobs['pr-mac-scope']
         self.assertIn("if: steps.scope-checkout.outcome == 'success'", scope_job)
-        trusted = 'git show "$PR_BASE_SHA:scripts/ci_pr_mac_scope.py" > "$classifier"'
+        self.assertIn('tested_base=$(git rev-parse --verify HEAD^1)', scope_job)
+        trusted = 'git show "$tested_base:scripts/ci_pr_mac_scope.py" > "$classifier"'
         compare = 'cmp -s "$classifier" scripts/ci_pr_mac_scope.py'
-        execute = 'python3 -I "$classifier" "$PR_BASE_SHA" "$CI_SOURCE_SHA"'
+        execute = 'python3 -I "$classifier" "$tested_base" "$CI_SOURCE_SHA"'
         self.assertLess(scope_job.index(trusted), scope_job.index(compare))
         self.assertLess(scope_job.index(compare), scope_job.index(execute))
         self.assertNotIn('python3 scripts/ci_pr_mac_scope.py', scope_job)

@@ -1,5 +1,6 @@
 use std::ffi::CStr;
 use std::fs;
+use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -516,12 +517,7 @@ fn verify_identity(
     let operator_uid = operator_uid
         .parse::<u32>()
         .map_err(|_| "operator uid is invalid".to_owned())?;
-    let sudo_uid = std::env::var("SUDO_UID")
-        .ok()
-        .and_then(|value| value.parse::<u32>().ok())
-        .ok_or_else(|| {
-            "cursor execution identity refused: sudo did not attest the operator uid".to_owned()
-        })?;
+    let sudo_uid = parse_sudo_uid(std::env::var("SUDO_UID"), &mut io::stderr())?;
     if sudo_uid != operator_uid {
         return Err(
             "cursor execution identity refused: requested operator uid differs from sudo's actual caller"
@@ -599,6 +595,32 @@ fn verify_identity(
         }
     }
     Ok(())
+}
+
+fn parse_sudo_uid(
+    value: Result<String, std::env::VarError>,
+    stderr: &mut impl Write,
+) -> Result<u32, String> {
+    match value {
+        Ok(value) => match value.parse::<u32>() {
+            Ok(uid) => return Ok(uid),
+            Err(cause) => {
+                let _ = writeln!(
+                    stderr,
+                    "cursor execution identity: invalid sudo UID attestation ({:?})",
+                    cause.kind()
+                );
+            }
+        },
+        Err(std::env::VarError::NotUnicode(_)) => {
+            let _ = writeln!(
+                stderr,
+                "cursor execution identity: invalid sudo UID attestation (non-Unicode)"
+            );
+        }
+        Err(std::env::VarError::NotPresent) => {}
+    }
+    Err("cursor execution identity refused: sudo did not attest the operator uid".to_owned())
 }
 
 fn reject_admin_groups() -> Result<(), String> {
@@ -734,6 +756,34 @@ fn usage() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sudo_attestation_diagnostics_omit_the_attested_value() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let mut warning = Vec::new();
+        let missing = parse_sudo_uid(Err(std::env::VarError::NotPresent), &mut warning);
+        assert!(warning.is_empty());
+        assert_eq!(parse_sudo_uid(Ok("42".to_owned()), &mut warning), Ok(42));
+        assert_eq!(
+            parse_sudo_uid(Ok("private-uid".to_owned()), &mut warning),
+            missing
+        );
+        assert_eq!(
+            parse_sudo_uid(
+                Err(std::env::VarError::NotUnicode(OsString::from_vec(
+                    b"private-uid\xff".to_vec()
+                ))),
+                &mut warning,
+            ),
+            missing
+        );
+        assert_eq!(
+            String::from_utf8(warning).unwrap(),
+            "cursor execution identity: invalid sudo UID attestation (InvalidDigit)\ncursor execution identity: invalid sudo UID attestation (non-Unicode)\n"
+        );
+    }
     use std::os::unix::fs::PermissionsExt;
     use std::time::{SystemTime, UNIX_EPOCH};
 

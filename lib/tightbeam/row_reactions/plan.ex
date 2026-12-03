@@ -1,7 +1,8 @@
 defmodule Tightbeam.RowReactions.Plan do
   @moduledoc false
-  alias Tightbeam.{FeatureFlags, SubtreeScope}
+  alias Tightbeam.{ErrorDiagnostic, FeatureFlags, SubtreeScope}
   alias Tightbeam.RowReactions.Expression
+  require Logger
 
   @subtree_facts "scope_subtree"
 
@@ -184,7 +185,11 @@ defmodule Tightbeam.RowReactions.Plan do
     plans =
       Enum.map(plans, fn plan ->
         if plan.selected do
-          value = Expression.evaluate(plan.value, plan.context)
+          value =
+            plan.value
+            |> Expression.evaluate(plan.context)
+            |> coverage_notice(plan, event, facts)
+
           scoped? = scope_matches?(plan.rail, event, facts, value)
 
           plan
@@ -198,6 +203,7 @@ defmodule Tightbeam.RowReactions.Plan do
         end
       end)
 
+    plans = Enum.map(plans, &item_wait_plan(&1, event, facts))
     plans = select_terminal_handoff(plans, event)
     unique!(Enum.map(plans, & &1.identity))
 
@@ -299,7 +305,13 @@ defmodule Tightbeam.RowReactions.Plan do
   defp scope_matches?(rail, event, facts, value) do
     who_matches?(rail, event, facts, value) and where_matches?(rail, facts)
   rescue
-    _ -> false
+    error ->
+      Logger.warning(
+        "reaction #{ErrorDiagnostic.redact_text(rail.name)} scope evaluation failed: " <>
+          ErrorDiagnostic.safe_log_summary(error)
+      )
+
+      false
   end
 
   defp who_matches?(%{policy_context: "organization"}, _event, _facts, _value), do: true
@@ -396,11 +408,56 @@ defmodule Tightbeam.RowReactions.Plan do
 
   defp scope_records_belong?(_rail, _facts), do: false
 
-  defp context(rail, event, facts),
-    do:
-      Enum.reduce(rail.bindings, base_context(rail, event, facts), fn binding, context ->
-        Map.put(context, binding["name"], Expression.evaluate(binding["value"], context))
-      end)
+  # A wait is elected by the work-item command, independently of the installed
+  # rail revision. The durable source remains wait_ended; only these two notice
+  # families reuse their existing initial-bracket expressions for resumption.
+  defp context(rail, event, facts) do
+    evaluated_event =
+      rail |> coverage_notice_event(event) |> then(&item_wait_resume_event(rail, &1, facts))
+
+    Enum.reduce(rail.bindings, base_context(rail, evaluated_event, facts), fn binding, context ->
+      Map.put(context, binding["name"], Expression.evaluate(binding["value"], context))
+    end)
+  end
+
+  defp item_wait_resume_event(
+         rail,
+         %{"kind" => "work_item_observation", "operation" => "wait_ended"} = event,
+         facts
+       ) do
+    case {rail.family, facts["has_assignments"], facts["open_assignment_count"]} do
+      {"r04-work-item", false, 0} -> Map.put(event, "operation", "created")
+      {"r05-work-item", true, 0} -> Map.put(event, "operation", "assignment_closed")
+      _ -> event
+    end
+  end
+
+  defp item_wait_resume_event(_rail, event, _facts), do: event
+
+  defp item_wait_plan(
+         %{kind: "notice", family: family} = plan,
+         %{"kind" => "work_item_observation"} = event,
+         facts
+       )
+       when family in ["r04-work-item", "r05-work-item"] do
+    cond do
+      facts["work_item_wait_active"] == true ->
+        Map.put(plan, :selected, false)
+
+      plan.selected and family == "r05-work-item" and event["operation"] == "wait_ended" ->
+        # The resolution wake already asks the owner to act. Resume the ordinary
+        # reminder at its triage horizon, retaining a later custom initial due.
+        interval =
+          plan.context["interval"] || facts["configured_triage_deadline_ms"] || 86_400_000
+
+        put_in(plan, [:value, "due_at"], max(plan.value["due_at"], event["at"] + interval))
+
+      true ->
+        plan
+    end
+  end
+
+  defp item_wait_plan(plan, _event, _facts), do: plan
 
   # Bind the live anchor separately for each rule, preserving other names.
   defp base_context(%{scope_role: role}, event, facts) do
@@ -415,6 +472,77 @@ defmodule Tightbeam.RowReactions.Plan do
   end
 
   defp base_context(_rail, event, facts), do: %{"event" => event, "facts" => facts}
+
+  # Installed r05 rules already understand the initial last-close bracket. Use
+  # that bracket for owner changes too, while retaining the real durable event.
+  defp coverage_notice_event(
+         %{family: "r05-work-item"},
+         %{"kind" => "work_item_observation", "operation" => "coverage_changed"} = event
+       ),
+       do: Map.put(event, "operation", "assignment_closed")
+
+  defp coverage_notice_event(_rail, event), do: event
+
+  # Adoption supplies a synthetic last-close event for an already written wake.
+  # Keep its wording while allowing normal recipient reconciliation.
+  defp coverage_notice(
+         value,
+         %{kind: "notice", family: "r05-work-item"},
+         _event,
+         %{"legacy_slate_prompt" => prompt, "coverage_recipient" => recipient}
+       )
+       when is_binary(prompt),
+       do: Map.merge(value, %{"prompt" => prompt, "session_key" => recipient})
+
+  defp coverage_notice(
+         value,
+         %{kind: "notice", family: "r05-work-item"},
+         %{"kind" => "work_item_observation"} = event,
+         %{"work_item" => item, "coverage_recipient" => recipient}
+       ) do
+    value = Map.put(value, "session_key", recipient)
+
+    if event["operation"] in ["assignment_closed", "coverage_changed"] do
+      details = coverage_notice_details(event)
+
+      Map.put(
+        value,
+        "prompt",
+        "Work item #{item["id"]} (#{item["title"]}) is open with no open assignment. " <>
+          details <>
+          "Open a card, record a wait, close, icebox, or fail the item."
+      )
+    else
+      value
+    end
+  end
+
+  defp coverage_notice(value, _plan, _event, _facts), do: value
+
+  defp coverage_notice_details(
+         %{"sourceAfter" => %{"id" => id, "outcome" => outcome} = card} = event
+       ) do
+    actor =
+      Enum.find_value(~w(Session User Process), fn kind ->
+        if id = card["closedBy" <> kind], do: "#{String.downcase(kind)}:#{id}"
+      end)
+
+    by =
+      case event["principal"] do
+        %{"kind" => kind, "id" => principal} -> "#{kind}:#{principal}"
+        _ -> "an unrecorded principal"
+      end
+
+    "Assignment #{id} was #{outcome} by #{actor || by}. "
+  end
+
+  defp coverage_notice_details(%{"principal" => %{"kind" => kind, "id" => id}}),
+    do: "Delivery ownership changed through #{kind}:#{id}. "
+
+  defp coverage_notice_details(%{"coverage" => %{"actor" => actor}}),
+    do: "The delivery owner was retired by #{actor}. "
+
+  defp coverage_notice_details(_event), do: "Delivery ownership changed. "
 
   defp text!(value) when is_binary(value) and value != "", do: value
   defp text!(_), do: raise(ArgumentError, "reaction name must be nonempty text")

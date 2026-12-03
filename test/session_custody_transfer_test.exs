@@ -1,6 +1,19 @@
 defmodule Tightbeam.SessionCustodyTransferTest do
   use Tightbeam.TestCase, async: false
 
+  setup do
+    previous = Application.get_env(:tightbeam, :wait_links_enabled)
+    Application.put_env(:tightbeam, :wait_links_enabled, true)
+
+    on_exit(fn ->
+      if is_nil(previous),
+        do: Application.delete_env(:tightbeam, :wait_links_enabled),
+        else: Application.put_env(:tightbeam, :wait_links_enabled, previous)
+    end)
+
+    :ok
+  end
+
   alias Tightbeam.{
     DB,
     Gateway,
@@ -9,9 +22,10 @@ defmodule Tightbeam.SessionCustodyTransferTest do
     NoticeBatcher,
     Org,
     Schema,
-    SessionCustodyTransfer,
     Wakes
   }
+
+  defp transfer(db, call), do: Gateway.handlers(%{db: db})["session-custody-transfer"].(call)
 
   setup ctx do
     db = start_supervised!({DB, path: ":memory:", name: nil})
@@ -140,7 +154,7 @@ defmodule Tightbeam.SessionCustodyTransferTest do
 
       call = %{principal: @caller, params: params}
 
-      result = Gateway.handlers(%{db: ctx.db})["session-custody-transfer"].(call)
+      result = transfer(ctx.db, call)
       assert is_binary(result["eventId"])
       assert result["before"] != result["after"]
       assert result["principal"] == "#{elem(@caller, 0)}:#{elem(@caller, 1)}"
@@ -190,7 +204,7 @@ defmodule Tightbeam.SessionCustodyTransferTest do
       assert rows(ctx.db, "SELECT openerRef,disposerRef FROM assignment_cannot_proceed") ==
                [["session:old", "session:successor"]]
 
-      assert SessionCustodyTransfer.handle(ctx.db, call) == result
+      assert transfer(ctx.db, call) == result
 
       assert rows(
                ctx.db,
@@ -199,7 +213,7 @@ defmodule Tightbeam.SessionCustodyTransferTest do
                [[1]]
 
       assert %{code: "idempotency_conflict"} =
-               SessionCustodyTransfer.handle(ctx.db, %{
+               transfer(ctx.db, %{
                  call
                  | params: %{params | to_session_key: "holder"}
                })
@@ -218,7 +232,7 @@ defmodule Tightbeam.SessionCustodyTransferTest do
         }
       }
 
-      result = SessionCustodyTransfer.handle(ctx.db, call)
+      result = transfer(ctx.db, call)
       assert is_binary(result["eventId"])
       assert result["before"]["currentParent"] == nil
       assert result["after"]["currentParent"] == "holder"
@@ -232,17 +246,44 @@ defmodule Tightbeam.SessionCustodyTransferTest do
       assert rows(ctx.db, "SELECT holderKey FROM assignments WHERE id='asg_held'") ==
                [["successor"]]
 
-      assert SessionCustodyTransfer.handle(ctx.db, call) == result
+      assert transfer(ctx.db, call) == result
       assert rows(ctx.db, "SELECT COUNT(*) FROM session_reparent_events") == [[1]]
 
       assert %{code: "idempotency_conflict"} =
-               SessionCustodyTransfer.handle(ctx.db, %{
+               transfer(ctx.db, %{
                  call
                  | params: %{call.params | parent_session_key: "successor"}
                })
 
       assert rows(ctx.db, "SELECT COUNT(*) FROM session_reparent_events") == [[1]]
     end
+  end
+
+  test "custody transfer updates the item version and decision wait target", ctx do
+    before_item =
+      Tightbeam.StateResources.query_work_item(ctx.db, "wi_transfer", %{
+        principal: {:user, "owner"}
+      })
+
+    transfer(ctx.db, %{
+      principal: {:user, "owner"},
+      params: %{
+        from_session_key: "old",
+        to_session_key: "successor",
+        idempotency_key: "wait-link-transfer"
+      }
+    })
+
+    after_item =
+      Tightbeam.StateResources.query_work_item(ctx.db, "wi_transfer", %{
+        principal: {:user, "owner"}
+      })
+
+    assert after_item.row_version > before_item.row_version
+    principal = %{kind: "user", id: "owner", is_admin: false}
+    {:ok, request} = Tightbeam.WaitLinks.request(%{}, "decision", "dr_asked")
+    {:ok, page} = Tightbeam.WaitLinks.page(ctx.db, "decision", "dr_asked", principal, request)
+    assert hd(page.items).to["id"] == "successor"
   end
 
   test "item ownership follows explicit open links, not transferred assignment membership", ctx do
@@ -270,7 +311,7 @@ defmodule Tightbeam.SessionCustodyTransferTest do
       params: %{from_session_key: "old", to_session_key: "successor", idempotency_key: "items"}
     }
 
-    result = SessionCustodyTransfer.handle(ctx.db, call)
+    result = transfer(ctx.db, call)
 
     assert [%{"id" => "wi_bare", "deliveryOwnerSessionKey" => "old", "rowVersion" => 1}] =
              result["before"]["workItems"]
@@ -286,13 +327,17 @@ defmodule Tightbeam.SessionCustodyTransferTest do
 
     assert version > 1
     assert rows(ctx.db, "SELECT * FROM work_items WHERE id<>'wi_bare' ORDER BY id") == before
-    assert rows(ctx.db, "SELECT workItemId FROM work_item_versions") == [["wi_bare"]]
+    # The other item keeps its owner; its transferred question still changes the wait summary.
+    assert rows(ctx.db, "SELECT workItemId FROM work_item_versions ORDER BY workItemId") == [
+             ["wi_bare"],
+             ["wi_transfer"]
+           ]
 
     assert rows(ctx.db, "SELECT holderKey FROM assignments WHERE id='asg_held'") == [
              ["successor"]
            ]
 
-    assert SessionCustodyTransfer.handle(ctx.db, call) == result
+    assert transfer(ctx.db, call) == result
 
     assert rows(ctx.db, "SELECT rowVersion FROM work_item_versions WHERE workItemId='wi_bare'") ==
              [[version]]
@@ -336,7 +381,7 @@ defmodule Tightbeam.SessionCustodyTransferTest do
       )
 
     assert %{"eventId" => _} =
-             SessionCustodyTransfer.handle(ctx.db, %{
+             transfer(ctx.db, %{
                principal: {:user, "owner"},
                params: %{
                  from_session_key: "old",
@@ -397,7 +442,7 @@ defmodule Tightbeam.SessionCustodyTransferTest do
 
   test "parent cycle refuses the entire transfer", ctx do
     assert %{code: "cycle_detected"} =
-             SessionCustodyTransfer.handle(ctx.db, %{
+             transfer(ctx.db, %{
                principal: {:user, "owner"},
                params: %{
                  from_session_key: "old",
@@ -415,13 +460,13 @@ defmodule Tightbeam.SessionCustodyTransferTest do
     params = %{from_session_key: "old", to_session_key: "successor", idempotency_key: "refuse"}
 
     assert %{code: "not_authorized"} =
-             SessionCustodyTransfer.handle(ctx.db, %{
+             transfer(ctx.db, %{
                principal: {:session, "missing"},
                params: params
              })
 
     assert %{code: "not_authorized"} =
-             SessionCustodyTransfer.handle(ctx.db, %{principal: {:user, "other"}, params: params})
+             transfer(ctx.db, %{principal: {:user, "other"}, params: params})
 
     assert rows(ctx.db, "SELECT holderKey FROM assignments WHERE id='asg_held'") == [["old"]]
   end
@@ -461,7 +506,7 @@ defmodule Tightbeam.SessionCustodyTransferTest do
       if @empty_start, do: assert(actions == []), else: assert(length(actions) == 1)
 
       assert %{"eventId" => _} =
-               SessionCustodyTransfer.handle(ctx.db, %{
+               transfer(ctx.db, %{
                  principal: @start_caller,
                  params: %{
                    from_session_key: "old",
@@ -560,7 +605,7 @@ defmodule Tightbeam.SessionCustodyTransferTest do
       )
 
     assert %{"eventId" => _} =
-             SessionCustodyTransfer.handle(ctx.db, %{
+             transfer(ctx.db, %{
                principal: {:user, "owner"},
                params: %{
                  from_session_key: "old",
@@ -606,7 +651,7 @@ defmodule Tightbeam.SessionCustodyTransferTest do
     )
 
     assert %{"eventId" => _} =
-             SessionCustodyTransfer.handle(ctx.db, %{
+             transfer(ctx.db, %{
                principal: {:user, "owner"},
                params: %{
                  from_session_key: "old",

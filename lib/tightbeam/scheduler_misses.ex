@@ -49,8 +49,9 @@ defmodule Tightbeam.SchedulerMisses do
   end
 
   defp loop_name(loop) when loop in [:lane, :lane_terminal], do: :lanes
+  defp loop_name(:harklight_send_recovery), do: :wake
   defp loop_name(loop), do: loop
-  defp loop_index(:wake), do: 3
+  defp loop_index(loop) when loop in [:wake, :harklight_send_recovery], do: 3
   defp loop_index(:recognition), do: 4
   defp loop_index(:bubble), do: 5
   defp loop_index(loop) when loop in [:lane, :lane_terminal], do: 6

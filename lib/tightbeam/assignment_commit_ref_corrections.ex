@@ -91,6 +91,28 @@ defmodule Tightbeam.AssignmentCommitRefCorrections do
 
   @doc false
   def list_many(db, assignment_ids) do
+    db
+    |> correction_rows(assignment_ids)
+    |> Enum.map(&correction/1)
+    |> Enum.group_by(& &1.assignmentId)
+  end
+
+  @doc false
+  def list_many_for_aggregate(db, assignment_ids) do
+    db
+    |> correction_rows(assignment_ids)
+    |> Enum.group_by(
+      fn [_, assignment_id | _] -> assignment_id end,
+      fn [_, _, commit_refs | _] = row ->
+        case JSON.decode(commit_refs) do
+          {:ok, refs} -> {:ok, correction(row, refs)}
+          {:error, _} -> {:error, "commitRefCorrections.commitRefs"}
+        end
+      end
+    )
+  end
+
+  defp correction_rows(db, assignment_ids) do
     {:ok, rows} =
       DB.query(
         db,
@@ -104,7 +126,7 @@ defmodule Tightbeam.AssignmentCommitRefCorrections do
         [JSON.encode!(assignment_ids)]
       )
 
-    rows |> Enum.map(&correction/1) |> Enum.group_by(& &1.assignmentId)
+    rows
   end
 
   defp correct(db, call) do
@@ -221,30 +243,30 @@ defmodule Tightbeam.AssignmentCommitRefCorrections do
     do: "commitRefs were recorded unverified; canonical Git check failed: #{failed_check}"
 
   defp ensure_nullable_verified_at(txn) do
+    case upgrade_shape(txn) do
+      :current -> :ok
+      :required_verification -> rebuild_nullable_verified_at(txn)
+    end
+  end
+
+  @doc false
+  def upgrade_shape(%Txn{} = txn) do
     columns =
       Txn.q(txn, "PRAGMA table_info(assignment_commit_ref_corrections)")
       |> Enum.map(fn [_cid, name, type, not_null, _default, primary_key] ->
         {name, type, not_null, primary_key}
       end)
 
-    shape = Enum.map(columns, &elem(&1, 0))
-    expected = Enum.map(@column_shape, &elem(&1, 0))
+    legacy_columns =
+      List.update_at(@column_shape, 10, fn {name, type, _not_null, primary_key} ->
+        {name, type, 1, primary_key}
+      end)
 
     cond do
-      shape != expected ->
-        raise ArgumentError, "assignment_commit_ref_corrections_incompatible_shape"
-
-      columns == @column_shape ->
-        :ok
-
-      columns ==
-          List.update_at(@column_shape, 10, fn {name, type, _not_null, primary_key} ->
-            {name, type, 1, primary_key}
-          end) ->
-        rebuild_nullable_verified_at(txn)
-
-      true ->
-        raise ArgumentError, "assignment_commit_ref_corrections_incompatible_shape"
+      columns == [] -> :absent
+      columns == @column_shape -> :current
+      columns == legacy_columns -> :required_verification
+      true -> raise ArgumentError, "assignment_commit_ref_corrections_incompatible_shape"
     end
   end
 
@@ -519,23 +541,28 @@ defmodule Tightbeam.AssignmentCommitRefCorrections do
     correction(row)
   end
 
-  defp correction([
-         id,
-         assignment_id,
-         commit_refs,
-         reason,
-         evidence_artifact_id,
-         actor_kind,
-         actor_ref,
-         cause,
-         idempotency_key,
-         verified_at,
-         created_at
-       ]) do
+  defp correction([_, _, commit_refs | _] = row), do: correction(row, JSON.decode!(commit_refs))
+
+  defp correction(
+         [
+           id,
+           assignment_id,
+           _commit_refs,
+           reason,
+           evidence_artifact_id,
+           actor_kind,
+           actor_ref,
+           cause,
+           idempotency_key,
+           verified_at,
+           created_at
+         ],
+         decoded_refs
+       ) do
     %{
       id: id,
       assignmentId: assignment_id,
-      commitRefs: JSON.decode!(commit_refs),
+      commitRefs: decoded_refs,
       reason: reason,
       evidenceArtifactId: evidence_artifact_id,
       actorKind: actor_kind,
@@ -725,7 +752,7 @@ defmodule Tightbeam.AssignmentCommitRefCorrections do
 
   defp run_git(db, host, path, args) do
     base_dir =
-      Application.get_env(:tightbeam, :base_dir, Path.join(System.user_home!(), ".tightbeam"))
+      Tightbeam.BaseDir.configured()
 
     case Placement.hosts(base_dir, db)[host] do
       %{ssh: nil} ->

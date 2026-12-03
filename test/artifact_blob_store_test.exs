@@ -77,4 +77,112 @@ defmodule Tightbeam.ArtifactBlobStoreTest do
     assert observed != expected
     assert {:ok, %{used_bytes: 0, staged_bytes: 0}} = Store.capacity(ctx.store)
   end
+
+  test "abort logs the filesystem reason when a staging file cannot be removed", ctx do
+    {:ok, upload} = Store.begin_upload(ctx.store)
+    assert :ok = Store.append(ctx.store, upload, "four")
+    assert [staged] = Path.wildcard(Path.join(ctx.root, "staging/*"))
+    File.rm!(staged)
+
+    log = ExUnit.CaptureLog.capture_log(fn -> assert :ok = Store.abort(ctx.store, upload) end)
+
+    assert log =~
+             "Could not remove artifact staging file (enoent): #{:file.format_error(:enoent)}"
+
+    refute log =~ staged
+  end
+
+  test "the default capacity probe logs the exit status without command output", ctx do
+    bin = Path.join(ctx.root, "bin")
+    File.mkdir_p!(bin)
+    df = Path.join(bin, "df")
+    File.write!(df, "#!/bin/sh\nprintf 'df-private-path-marker: %s\\n' \"$2\" >&2\nexit 23\n")
+    File.chmod!(df, 0o700)
+
+    path = System.fetch_env!("PATH")
+    System.put_env("PATH", bin <> ":" <> path)
+    on_exit(fn -> System.put_env("PATH", path) end)
+
+    store = start_supervised!({Store, name: nil, root: ctx.root}, id: :default_capacity_store)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:error, :artifact_filesystem_capacity_unavailable} = Store.capacity(store)
+      end)
+
+    assert log =~ "df_exit"
+    assert log =~ "exit status 23"
+    refute log =~ "df-private-path-marker"
+
+    File.write!(
+      df,
+      "#!/bin/sh\nprintf 'df-private-path-marker: 900 1 899 1%% \\n' >&2\n" <>
+        "printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\n'\n" <>
+        "printf 'fixture 100 25 75 25%% /\\n'\n"
+    )
+
+    assert {:ok, %{free_bytes: 76_800}} = Store.capacity(store)
+  end
+
+  test "the default capacity probe preserves the missing df launch error", ctx do
+    bin = Path.join(ctx.root, "bin")
+    File.mkdir_p!(bin)
+    File.ln_s!("/bin/sh", Path.join(bin, "sh"))
+
+    path = System.fetch_env!("PATH")
+    System.put_env("PATH", bin)
+    on_exit(fn -> System.put_env("PATH", path) end)
+
+    assert System.find_executable("sh")
+    refute System.find_executable("df")
+    {:ok, store} = GenServer.start(Store, root: ctx.root)
+
+    assert {{:enoent, _stacktrace}, {GenServer, :call, _}} =
+             catch_exit(Store.capacity(store))
+  end
+
+  test "capacity reports unexpected stat failures while using the same ancestor", ctx do
+    parent = ctx.root
+    root = Path.join(parent, "private-stat-fixture")
+    File.mkdir_p!(parent)
+    owner = self()
+
+    store =
+      start_supervised!(
+        {Store,
+         root: root,
+         disk_space: fn directory ->
+           send(owner, {:capacity_probe, directory})
+           {:ok, 2_000, 1_000}
+         end},
+        id: :stat_capacity_store
+      )
+
+    missing_log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:ok, %{free_bytes: 1_000}} = Store.capacity(store)
+      end)
+
+    assert_received {:capacity_probe, ^parent}
+    refute missing_log =~ "stat artifact storage directory"
+
+    File.ln_s!(Path.basename(root), root)
+
+    failed_log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:ok, %{free_bytes: 1_000}} = Store.capacity(store)
+      end)
+
+    assert_received {:capacity_probe, ^parent}
+    assert failed_log =~ "Could not stat artifact storage directory (eloop)"
+    refute failed_log =~ "private-stat-fixture"
+
+    File.rm!(root)
+    target = Path.join(parent, "target")
+    File.mkdir_p!(target)
+    File.ln_s!(target, root)
+
+    assert {:ok, %{free_bytes: 1_000}} = Store.capacity(store)
+    assert_received {:capacity_probe, ^root}
+  end
 end

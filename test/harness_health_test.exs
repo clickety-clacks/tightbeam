@@ -3168,6 +3168,41 @@ defmodule Tightbeam.HarnessHealthTest do
              )
   end
 
+  for {enabled, trigger_source} <- [{false, "human"}, {true, "process"}] do
+    test "health redelivery provenance with Antigravity interactive #{enabled}", ctx do
+      previous = Application.fetch_env(:tightbeam, :antigravity_interactive)
+      Application.put_env(:tightbeam, :antigravity_interactive, unquote(enabled))
+
+      on_exit(fn ->
+        case previous do
+          {:ok, value} -> Application.put_env(:tightbeam, :antigravity_interactive, value)
+          :error -> Application.delete_env(:tightbeam, :antigravity_interactive)
+        end
+      end)
+
+      [failed, _, healthy | _] = ctx.sessions
+      origin = "user:" <> Org.get(ctx.db, failed.session).owner_user_id
+
+      fail_health_turn!(
+        ctx.db,
+        failed.session,
+        "interactive-provenance-source",
+        "synthetic health redelivery",
+        %{"status" => 401, "error" => "unauthorized"},
+        origin: origin
+      )
+
+      restore_health_turn!(ctx.db, healthy.session, "interactive-provenance-restoration")
+
+      assert {:ok, [[^origin, unquote(trigger_source)]]} =
+               DB.query(
+                 ctx.db,
+                 "SELECT origin,triggerSource FROM turns WHERE sessionKey=?1 AND status='queued'",
+                 [failed.session]
+               )
+    end
+  end
+
   test "single-session typed failure redelivers on next successful same-harness turn", ctx do
     [failed, _, healthy | _] = ctx.sessions
 
@@ -4621,7 +4656,16 @@ defmodule Tightbeam.HarnessHealthTest do
     task_sup = start_supervised!(Task.Supervisor)
     assert :ok = RecoveryCheck.start_cycle(ctx.db, base_dir, task_sup, incident_id, cycle_id)
 
-    assert eventually(fn -> HarnessHealth.get(ctx.db, incident_id).state == "resolved" end, 1500)
+    # The check records its outcome before its task exits. Await the task, not a
+    # fixed polling deadline: its process starts can be slow under load, and
+    # RecoveryProbe bounds the check by the policy timeout anyway. A check that
+    # already finished is no longer listed.
+    for check <- Task.Supervisor.children(task_sup) do
+      ref = Process.monitor(check)
+      assert_receive {:DOWN, ^ref, :process, ^check, _reason}, 50_000
+    end
+
+    assert HarnessHealth.get(ctx.db, incident_id).state == "resolved"
 
     assert {:ok, [["succeeded"]]} =
              DB.query(
@@ -5458,7 +5502,7 @@ defmodule Tightbeam.HarnessHealthTest do
         session_key: session_key,
         message_id: message_id,
         wake_id: Keyword.get(opts, :wake_id),
-        origin: "agent:health-redelivery",
+        origin: Keyword.get(opts, :origin, "agent:health-redelivery"),
         prompt: prompt,
         assignment_id: Keyword.get(opts, :assignment_id)
       })

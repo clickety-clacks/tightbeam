@@ -52,6 +52,8 @@ if phase == "conflict" do
   end
 
   {:ok, db} = DB.start_link(path: Path.join(base, "state.db"), name: DB, guard_inputs: [])
+  # Exercise restart and relearn on the existing neutral identity this fixture customizes.
+  :initialized = Identity.init_after_admission!(base, db)
   :ignore = Tightbeam.Boot.start_link(%{base_dir: base})
   Devices.add_user(db, "recovery-admin", true)
   Devices.add_user(db, "recovery-reader", false)

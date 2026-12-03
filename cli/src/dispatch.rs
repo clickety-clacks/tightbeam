@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -14,6 +15,31 @@ use crate::attempt_diagnostic::{
     EffectState, FailureDiagnostic, FailurePresentation, GatewayAccepted, ReceiptAvailability,
     TimeoutBudget,
 };
+
+pub(crate) const DEFAULT_GATEWAY_TIMEOUT: Duration = Duration::from_secs(300);
+pub(crate) const GATEWAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy)]
+pub(crate) enum GatewayBudget {
+    Explicit(Option<Duration>),
+    Default(Duration),
+}
+
+impl GatewayBudget {
+    pub(crate) fn request(self) -> Option<Duration> {
+        match self {
+            Self::Explicit(timeout) => timeout,
+            Self::Default(timeout) => Some(timeout),
+        }
+    }
+
+    pub(crate) fn connect(self) -> Duration {
+        match self {
+            Self::Explicit(timeout) => timeout.unwrap_or(GATEWAY_CONNECT_TIMEOUT),
+            Self::Default(timeout) => timeout.min(GATEWAY_CONNECT_TIMEOUT),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestSpec {
@@ -194,7 +220,8 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
         | Command::GithubAuthCheck { .. }
         | Command::UpdateClients { .. }
         | Command::Assimilate(_)
-        | Command::SessionConnect { .. } => {
+        | Command::SessionConnect { .. }
+        | Command::Capacity { .. } => {
             Err("command does not dispatch through /agent/dispatch".to_owned())
         }
         Command::Wake {
@@ -828,6 +855,19 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             };
             Ok(request(identity, "harklight-retry", vec![], params))
         }
+        Command::Described {
+            identity,
+            verb,
+            params,
+        } => Ok(request(
+            identity,
+            verb,
+            vec![],
+            params
+                .iter()
+                .map(|(wire, value)| format!("{}:{value}", quoted(wire)))
+                .collect(),
+        )),
         // Not a verb and not on /agent/dispatch: it changes no domain state, it
         // tells the gateway to look at this session's running turn NOW, while the
         // command it observed has not run yet.
@@ -1239,6 +1279,44 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             }
             Ok(request(identity, "operator-ask", vec![], params))
         }
+        Command::SavedRuleSet {
+            identity,
+            role,
+            file,
+        } => {
+            let toml =
+                fs::read_to_string(file).map_err(|error| format!("cannot read {file}: {error}"))?;
+            Ok(request(
+                identity,
+                "rule-set",
+                vec![],
+                vec![string_field("role", role), string_field("toml", &toml)],
+            ))
+        }
+        Command::SavedRuleWithdraw {
+            identity,
+            role,
+            name,
+        } => Ok(request(
+            identity,
+            "rule-withdraw",
+            vec![],
+            vec![string_field("role", role), string_field("name", name)],
+        )),
+        Command::SavedRuleShow {
+            identity,
+            role,
+            session,
+        } => {
+            let mut params = Vec::new();
+            if let Some(role) = role {
+                params.push(string_field("role", role));
+            }
+            if let Some(session) = session {
+                params.push(string_field("sessionKey", session));
+            }
+            Ok(request(identity, "rule-show", vec![], params))
+        }
         Command::OperatorRule {
             identity,
             request_id,
@@ -1451,6 +1529,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             work_item_id,
             title,
             delivery_owner,
+            assignment_id,
             brief,
         } => {
             let mut params = Vec::new();
@@ -1464,6 +1543,9 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
                 params.push(string_field("title", value));
             }
             params.push(string_field("deliveryOwnerSessionKey", delivery_owner));
+            if let Some(value) = assignment_id {
+                params.push(string_field("assignmentId", value));
+            }
             params.push(string_field("brief", brief));
             Ok(request(identity, "work-item-handoff", vec![], params))
         }
@@ -1512,6 +1594,44 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             }
             Ok(request(identity, "work-item-update", vec![], params))
         }
+        Command::WorkItemWait {
+            identity,
+            work_item_id,
+            assignment,
+            decision,
+            condition_kind,
+            condition_scope,
+            after_ms,
+            wait_reason,
+        } => {
+            let mut params = vec![
+                string_field("workItemId", work_item_id),
+                string_field("waitReason", wait_reason),
+            ];
+            if let Some(value) = after_ms {
+                params.push(format!("\"afterMs\":{value}"));
+            }
+            for (key, value) in [
+                ("assignmentId", assignment),
+                ("decisionRequestId", decision),
+                ("conditionKind", condition_kind),
+                ("conditionScope", condition_scope),
+            ] {
+                if let Some(value) = value {
+                    params.push(string_field(key, value));
+                }
+            }
+            Ok(request(identity, "work-item-wait", vec![], params))
+        }
+        Command::WorkItemWaitWithdraw {
+            identity,
+            work_item_id,
+        } => Ok(request(
+            identity,
+            "work-item-wait-withdraw",
+            vec![],
+            vec![string_field("workItemId", work_item_id)],
+        )),
         Command::WorkItemGet {
             identity,
             work_item_id,
@@ -2651,6 +2771,15 @@ pub(crate) fn send_to_with_deadline(
     request: &RequestSpec,
     deadline: Option<Instant>,
 ) -> Result<Option<Value>, String> {
+    send_to_with_default_deadline(endpoint, request, deadline, Instant::now())
+}
+
+fn send_to_with_default_deadline(
+    endpoint: &Endpoint,
+    request: &RequestSpec,
+    deadline: Option<Instant>,
+    started: Instant,
+) -> Result<Option<Value>, String> {
     if request.path == "/agent/session-diagnose" {
         let limit = (Instant::now() + Duration::from_secs(2))
             .min(deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(2)));
@@ -2669,7 +2798,68 @@ pub(crate) fn send_to_with_deadline(
         .map_err(|()| ceremony_expired())?;
     }
 
-    send_to_with_timeout(endpoint, request, None)
+    send_with_gateway_timeout(endpoint, request, started, DEFAULT_GATEWAY_TIMEOUT)
+}
+
+fn send_with_gateway_timeout(
+    endpoint: &Endpoint,
+    request: &RequestSpec,
+    started: Instant,
+    timeout: Duration,
+) -> Result<Option<Value>, String> {
+    let deadline = started + timeout;
+    let endpoint = endpoint.clone();
+    let worker_request = request.clone();
+    let state = Arc::new(Mutex::new(DeadlineAttempt::default()));
+    let worker_state = Arc::clone(&state);
+    crate::lease::until(deadline, move |remaining| {
+        send_to_with_attempt_state(
+            &endpoint,
+            &worker_request,
+            GatewayBudget::Default(remaining),
+            &worker_state,
+        )
+    })
+    .map_err(|()| expire_gateway_attempt(request, timeout, &state))?
+}
+
+fn expire_gateway_attempt(
+    request: &RequestSpec,
+    timeout: Duration,
+    state: &Mutex<DeadlineAttempt>,
+) -> String {
+    let mut state = state.lock().expect("gateway attempt lock");
+    state.expired = true;
+    if let Some(attempt) = state.attempt.take() {
+        state.completed_failure = Some(attempt.fail_deadline(&receipt_base(request)));
+    }
+    let attempt = state.completed_failure.as_ref().map(|item| item.render());
+    let message = format!("gateway request timed out after {} ms", timeout.as_millis());
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        "error".to_owned(),
+        serde_json::json!({"code": "request_timeout", "message": message}),
+    );
+    insert_attempt(&mut fields, attempt);
+    if is_tune(request) {
+        machine_line(flattened(fields))
+    } else {
+        two_readings(human_with_attempt(message, attempt), fields)
+    }
+}
+
+#[derive(Default)]
+struct DeadlineAttempt {
+    attempt: Option<Arc<crate::attempt_diagnostic::observation::Attempt>>,
+    completed_failure: Option<crate::attempt_diagnostic::observation::CompletedAttempt>,
+    expired: bool,
+}
+
+fn receipt_base(request: &RequestSpec) -> PathBuf {
+    request
+        .receipt_base_override
+        .clone()
+        .unwrap_or_else(crate::base_dir::resolve)
 }
 
 // Bounds the caller's whole exchange, including synchronous DNS/proxy lookup.
@@ -2764,6 +2954,20 @@ fn send_to_with_timeout(
     request: &RequestSpec,
     timeout: Option<Duration>,
 ) -> Result<Option<Value>, String> {
+    send_to_with_attempt_state(
+        endpoint,
+        request,
+        GatewayBudget::Explicit(timeout),
+        &Mutex::default(),
+    )
+}
+
+fn send_to_with_attempt_state(
+    endpoint: &Endpoint,
+    request: &RequestSpec,
+    budget: GatewayBudget,
+    state: &Mutex<DeadlineAttempt>,
+) -> Result<Option<Value>, String> {
     let artifact_upload = artifact_upload_file(request)?;
     let tune = is_tune(request);
     let presentation = if tune {
@@ -2774,24 +2978,27 @@ fn send_to_with_timeout(
     // Consume an explicit Doctor destination before measuring the actual
     // transport attempt. Ordinary calls use the same resolved CLI base dir as
     // the rest of the local projection cache.
-    let receipt_base = request
-        .receipt_base_override
-        .clone()
-        .unwrap_or_else(crate::base_dir::resolve);
+    let receipt_base = receipt_base(request);
     let method = if request.path == "/version" {
         "GET"
     } else {
         "POST"
     };
-    let gateway = gateway_request(method, endpoint, request.path, timeout);
-    let mut attempt = crate::attempt_diagnostic::observation::begin_gateway_attempt(
-        request.attempt_context,
-        method,
-        request.path,
-        timeout,
-    );
-    let gateway =
-        crate::attempt_diagnostic::observation::attach_request_id(gateway, attempt.as_ref());
+    let gateway = gateway_request_with_budget(method, endpoint, request.path, budget);
+    let gateway = {
+        let mut state = state.lock().expect("gateway attempt lock");
+        if state.expired {
+            return Err("gateway request timed out before transmission".to_owned());
+        }
+        state.attempt = crate::attempt_diagnostic::observation::begin_gateway_attempt(
+            request.attempt_context,
+            method,
+            request.path,
+            budget,
+        )
+        .map(Arc::new);
+        crate::attempt_diagnostic::observation::attach_request_id(gateway, state.attempt.as_deref())
+    };
     let call = if method == "GET" {
         gateway.call()
     } else if let Some(file) = artifact_upload {
@@ -2810,37 +3017,44 @@ fn send_to_with_timeout(
         Ok(response) => (response.status(), response),
         Err(ureq::Error::Status(status, response)) => (status, response),
         Err(ureq::Error::Transport(error)) => {
-            return Err(match attempt.take() {
-                Some(attempt) => {
-                    let completed = attempt.fail_transport(&error, &receipt_base);
-                    transport_failure_with_attempt(&error, Some(completed.render()), presentation)
-                }
-                None => transport_failure_with_attempt(&error, None, presentation),
-            });
+            let mut state = state.lock().expect("gateway attempt lock");
+            if let Some(attempt) = state.attempt.take() {
+                state.completed_failure = Some(attempt.fail_transport(&error, &receipt_base));
+            }
+            let attempt = state.completed_failure.as_ref().map(|item| item.render());
+            return Err(transport_failure_with_attempt(
+                &error,
+                attempt,
+                presentation,
+            ));
         }
     };
-    if let Some(attempt) = attempt.as_mut() {
-        attempt.observe_response(&response);
+    if let Some(attempt) = state.lock().expect("gateway attempt lock").attempt.as_mut() {
+        Arc::get_mut(attempt)
+            .expect("attempt has not reached response decoding")
+            .observe_response(&response);
     }
     let encoded = match read_dispatch_body(response) {
         Ok(encoded) => encoded,
         Err(error) => {
-            return Err(match attempt.take() {
-                Some(attempt) => {
-                    let completed = attempt.fail_body(&error, &receipt_base);
-                    unreadable_response_with_attempt(
-                        status,
-                        &error,
-                        Some(completed.render()),
-                        presentation,
-                    )
-                }
-                None => unreadable_response_with_attempt(status, &error, None, presentation),
-            });
+            let mut state = state.lock().expect("gateway attempt lock");
+            if let Some(attempt) = state.attempt.take() {
+                state.completed_failure = Some(attempt.fail_body(&error, &receipt_base));
+            }
+            let attempt = state.completed_failure.as_ref().map(|item| item.render());
+            return Err(unreadable_response_with_attempt(
+                status,
+                &error,
+                attempt,
+                presentation,
+            ));
         }
     };
+    // Keep the attempt in shared state until the caller accepts the result.
+    // Response decoding reads it without taking responsibility for a receipt.
+    let attempt = state.lock().expect("gateway attempt lock").attempt.clone();
     let completed = attempt
-        .take()
+        .as_ref()
         .map(|attempt| attempt.complete_response(status, &encoded));
     let attempt_render = completed.as_ref().map(|completed| completed.render());
     if !(200..300).contains(&status) && tune {
@@ -2926,12 +3140,38 @@ pub(crate) fn gateway_request(
     path: &str,
     timeout: Option<Duration>,
 ) -> ureq::Request {
+    gateway_request_with_budget(method, endpoint, path, GatewayBudget::Explicit(timeout))
+}
+
+pub(crate) fn gateway_request_with_budget(
+    method: &str,
+    endpoint: &Endpoint,
+    path: &str,
+    budget: GatewayBudget,
+) -> ureq::Request {
     // Gateway exchanges are single attempts. Redirects can change the target
     // after identity-bearing headers have been attached, so leave them to the
     // caller as an ordinary HTTP response.
     let mut builder = ureq::AgentBuilder::new().redirects(0);
-    if let Some(timeout) = timeout {
-        builder = builder.timeout(timeout).timeout_connect(timeout);
+    if let Some(timeout) = budget.request() {
+        let connect_timeout = budget.connect();
+        let lookup_deadline = Instant::now() + connect_timeout;
+        builder = builder
+            .timeout(timeout)
+            .timeout_connect(connect_timeout)
+            .resolver(move |netloc: &str| {
+                use std::net::ToSocketAddrs as _;
+                let netloc = netloc.to_owned();
+                crate::lease::until(lookup_deadline, move |_| {
+                    netloc.to_socket_addrs().map(Iterator::collect)
+                })
+                .unwrap_or_else(|()| {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "DNS lookup timed out",
+                    ))
+                })
+            });
     }
     let request = builder
         .build()
@@ -4064,6 +4304,18 @@ pub fn run(command: Command) -> Result<(), String> {
     // Keep the current target's local first-user bootstrap exception and its
     // session-only ToolCallObserved behavior when entering the shared dispatcher.
     let session_identity = requires_session_discovery(&command);
+    let command_started = Instant::now();
+    // A ceremony has its own lease. The resumable identity sweep bounds each
+    // step so a large fleet can finish the sweep across multiple requests.
+    let budget_each_exchange = matches!(
+        command,
+        Command::Onboard { .. }
+            | Command::IdentityApply {
+                session_key: None,
+                all: true,
+                ..
+            }
+    );
     run_with(
         command,
         move || {
@@ -4074,7 +4326,14 @@ pub fn run(command: Command) -> Result<(), String> {
                 discover()
             }
         },
-        send_to_with_deadline,
+        move |endpoint, request, deadline| {
+            let started = if budget_each_exchange {
+                Instant::now()
+            } else {
+                command_started
+            };
+            send_to_with_default_deadline(endpoint, request, deadline, started)
+        },
         crate::harnesses::load_optional_from,
     )
 }
@@ -4095,6 +4354,11 @@ where
         Command::Help | Command::CommandHelp(_) => {
             unreachable!("help is handled before dispatch")
         }
+        Command::Capacity {
+            identity,
+            action,
+            json,
+        } => crate::capacity_cli::run_capacity(&discover_endpoint()?, &identity, &action, json),
         Command::IdentityCurrent => print_current_session_identity(),
         Command::Doctor {
             identity,
@@ -4332,6 +4596,9 @@ fn add_user_target_is_local(endpoint: &Endpoint) -> bool {
 }
 
 fn requires_session_discovery(command: &Command) -> bool {
+    if matches!(command, Command::Capacity { .. }) {
+        return false;
+    }
     if matches!(command, Command::ToolCallObserved) {
         return true;
     }
@@ -4465,6 +4732,7 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::HarklightResult { identity, .. }
         | Command::HarklightFollow { identity, .. }
         | Command::HarklightRetry { identity, .. }
+        | Command::Described { identity, .. }
         | Command::Spawn { identity, .. }
         | Command::List { identity }
         | Command::RoleBind { identity, .. }
@@ -4475,6 +4743,7 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::SessionCustodyTransfer { identity, .. }
         | Command::SessionPoSet { identity, .. }
         | Command::SessionRename { identity, .. }
+        | Command::Capacity { identity, .. }
         | Command::SessionConnect { identity, .. }
         | Command::Assign { identity, .. }
         | Command::Dispatch { identity, .. }
@@ -4482,6 +4751,9 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::Answer { identity, .. }
         | Command::Return { identity, .. }
         | Command::OperatorAsk { identity, .. }
+        | Command::SavedRuleSet { identity, .. }
+        | Command::SavedRuleWithdraw { identity, .. }
+        | Command::SavedRuleShow { identity, .. }
         | Command::OperatorRule { identity, .. }
         | Command::OperatorWithdraw { identity, .. }
         | Command::DecisionRequests { identity, .. }
@@ -4497,6 +4769,8 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::WorkItemHandoff { identity, .. }
         | Command::WorkItemUpdate { identity, .. }
         | Command::WorkItemGet { identity, .. }
+        | Command::WorkItemWait { identity, .. }
+        | Command::WorkItemWaitWithdraw { identity, .. }
         | Command::WorkItemTrace { identity, .. }
         | Command::Attend { identity, .. }
         | Command::Breathing { identity, .. }
@@ -4606,7 +4880,11 @@ fn current_session_key_from(cwd: &Path) -> Result<String, String> {
         let path = directory.join(".tightbeam-session");
         match fs::symlink_metadata(&path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => {
+            Err(error) => {
+                eprintln!(
+                    "Session marker inspection failed ({:?}): {error}",
+                    error.kind()
+                );
                 return Err(format!(
                     "session identity unavailable: cannot inspect marker '{}'",
                     path.display()
@@ -4616,9 +4894,17 @@ fn current_session_key_from(cwd: &Path) -> Result<String, String> {
         }
         // An existing but unreadable/broken nearest marker must never fall back
         // to another session's ancestor. Errors omit both bytes and parser excerpts.
-        let encoded = fs::read_to_string(&path)
-            .map_err(|_| format!("malformed session marker '{}': unreadable", path.display()))?;
-        let config: Value = serde_json::from_str(&encoded).map_err(|_| {
+        let encoded = fs::read_to_string(&path).map_err(|error| {
+            eprintln!("Session marker read failed ({:?}): {error}", error.kind());
+            format!("malformed session marker '{}': unreadable", path.display())
+        })?;
+        let config: Value = serde_json::from_str(&encoded).map_err(|error| {
+            eprintln!(
+                "Session marker JSON decode failed ({:?}): invalid JSON at line {}, column {}",
+                error.classify(),
+                error.line(),
+                error.column()
+            );
             format!(
                 "malformed session marker '{}': invalid JSON",
                 path.display()
@@ -4641,6 +4927,44 @@ fn current_session_key_from(cwd: &Path) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn item_wait_commands_preserve_target_reason_and_fallback() {
+        assert_eq!(
+            body(&[
+                "work-item-wait",
+                "wi_1",
+                "--decision",
+                "dr_2",
+                "--wait-reason",
+                "Waiting for decision",
+                "--as-user",
+                "flynn"
+            ]),
+            r#"{"asUser":"flynn","verb":"work-item-wait","params":{"workItemId":"wi_1","waitReason":"Waiting for decision","decisionRequestId":"dr_2"}}"#
+        );
+        assert_eq!(
+            body(&[
+                "work-item-wait",
+                "wi_1",
+                "--when-fact",
+                "dependency-ready",
+                "--when-scope",
+                "release-1",
+                "--fallback-after",
+                "3h",
+                "--wait-reason",
+                "Waiting for review",
+                "--as-user",
+                "flynn"
+            ]),
+            r#"{"asUser":"flynn","verb":"work-item-wait","params":{"workItemId":"wi_1","waitReason":"Waiting for review","afterMs":10800000,"conditionKind":"dependency-ready","conditionScope":"release-1"}}"#
+        );
+        assert_eq!(
+            body(&["work-item-wait-withdraw", "wi_1", "--as-user", "flynn"]),
+            r#"{"asUser":"flynn","verb":"work-item-wait-withdraw","params":{"workItemId":"wi_1"}}"#
+        );
+    }
+
     #[test]
     fn parent_assignment_is_forwarded_for_both_opening_routes() {
         for args in [
@@ -5015,6 +5339,58 @@ mod tests {
     }
 
     #[test]
+    fn cli_dispatch_contract_parses_and_emits_each_wire_verb() {
+        let cases: std::collections::BTreeMap<String, Option<Vec<String>>> = serde_json::from_str(
+            include_str!("../../test/fixtures/cli_dispatch_contract.json"),
+        )
+        .unwrap();
+        let catalog = crate::harnesses::catalog().unwrap();
+        let mut failures = Vec::new();
+
+        for (expected, argv) in cases {
+            let result = match argv {
+                Some(argv) => {
+                    args::parse_with_catalog(argv, &catalog).and_then(|command| match command {
+                        Command::Assimilate(_) => Ok(build_register_host_request(
+                            &Identity::Session,
+                            "fixture",
+                            "fixture",
+                            "/fixture",
+                            "/fixture/cli",
+                            "/fixture/adapters",
+                        )),
+                        Command::UpdateClients { identity } => {
+                            Ok(build_update_clients_request(&identity))
+                        }
+                        _ => build_request(&command),
+                    })
+                }
+                // First-run polls the gateway through this internal helper.
+                None if expected == "facts-read" => {
+                    Ok(facts_read_request(&Identity::Session, "fixture"))
+                }
+                None => Err("missing CLI arguments".to_owned()),
+            };
+
+            match result {
+                Ok(request) => match serde_json::from_str::<Value>(&request.body_json) {
+                    Ok(body) if request.path == "/agent/dispatch" && body["verb"] == expected => {}
+                    Ok(body) => failures.push(format!(
+                        "{expected}: emitted {} with verb {}",
+                        request.path, body["verb"]
+                    )),
+                    Err(error) => {
+                        failures.push(format!("{expected}: invalid request JSON: {error}"))
+                    }
+                },
+                Err(error) => failures.push(format!("{expected}: {error}")),
+            }
+        }
+
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
     fn send_command_builds_one_request_without_caller_origin() {
         let request: Value = serde_json::from_str(&body(&[
             "harklight-send",
@@ -5044,6 +5420,49 @@ mod tests {
         assert_eq!(request["params"]["choices"], serde_json::json!(["Yes"]));
         assert!(request.get("sessionKey").is_none());
         assert!(request["params"].get("sessionKey").is_none());
+    }
+
+    #[test]
+    fn progress_send_keeps_type_kind_and_answer_controls() {
+        let base = [
+            "harklight-send",
+            "--session",
+            "new",
+            "--sender-id",
+            "sender",
+            "--title",
+            "Question",
+            "--progress",
+            "42",
+            "--progress-stage",
+            " Review ",
+            "--type",
+            "request",
+            "--kind",
+            "progress",
+        ];
+        let choices = [
+            base.as_slice(),
+            &["--choices-json", r#"["Proceed"]"#, "--reply"],
+        ]
+        .concat();
+        let answer_ui = [base.as_slice(), &["--answer-ui", "cover.json"]].concat();
+
+        for args in [&choices, &answer_ui] {
+            let request: Value = serde_json::from_str(&body(args)).unwrap();
+            assert_eq!(request["verb"], "harklight-send");
+            let params = &request["params"];
+            assert_eq!(params["messageType"], "request");
+            assert_eq!(params["messageKind"], "progress");
+            assert_eq!(params["progress"], 42);
+            assert_eq!(params["progressStage"], " Review ");
+            if args == &choices {
+                assert_eq!(params["choices"], serde_json::json!(["Proceed"]));
+                assert_eq!(params["reply"], true);
+            } else {
+                assert_eq!(params["answerUi"], "cover.json");
+            }
+        }
     }
 
     #[test]
@@ -7885,6 +8304,8 @@ mod tests {
                     .push((endpoint.base.clone(), deadline));
                 Ok(Some(crate::harnesses::HarnessCatalog {
                     harnesses: vec![crate::harnesses::HarnessProjection {
+                        satellite: true,
+                        providers: None,
                         wire_name: "codex".to_owned(),
                         install_package: "codex-acp".to_owned(),
                         cli_binary: "true".to_owned(),
@@ -7984,6 +8405,8 @@ mod tests {
             |_, _| {
                 Ok(Some(crate::harnesses::HarnessCatalog {
                     harnesses: vec![crate::harnesses::HarnessProjection {
+                        satellite: true,
+                        providers: None,
                         wire_name: "codex".to_owned(),
                         install_package: "codex-acp".to_owned(),
                         cli_binary: "true".to_owned(),
@@ -8059,6 +8482,156 @@ mod tests {
         .unwrap_err();
 
         assert!(error.contains("onboarding lease expired"), "{error}");
+    }
+
+    #[test]
+    fn ordinary_dispatch_times_out_when_the_gateway_accepts_but_never_replies() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = Endpoint {
+            base: format!("http://{}", listener.local_addr().unwrap()),
+            token: "test-token".to_owned(),
+            origin: Origin::Provisioned,
+        };
+        let (release, held) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut lines = BufReader::new(stream).lines();
+            assert!(
+                lines
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .starts_with("POST /agent/dispatch ")
+            );
+            let request_id = lines
+                .by_ref()
+                .map(Result::unwrap)
+                .take_while(|line| !line.is_empty())
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("x-tightbeam-request-id")
+                        .then(|| value.trim().to_owned())
+                })
+                .expect("the mutation carries a request ID");
+            held.recv_timeout(Duration::from_secs(5)).unwrap();
+            request_id
+        });
+
+        let base = std::env::temp_dir().join(format!(
+            "tightbeam-dispatch-deadline-{}",
+            std::process::id()
+        ));
+        let mut request = build_request(&parse(&[
+            "wake",
+            "--session",
+            "agent:fixture",
+            "--prompt",
+            "fixture",
+        ]))
+        .unwrap();
+        request.receipt_base_override = Some(base.clone());
+        let error = send_with_gateway_timeout(
+            &endpoint,
+            &request,
+            Instant::now(),
+            Duration::from_millis(200),
+        )
+        .unwrap_err();
+        release.send(()).unwrap();
+        let request_id = server.join().unwrap();
+        let (human, machine) = readings(&error);
+        let receipt = fs::read_to_string(base.join("diagnostics/cli-transport-v1.log")).unwrap();
+        fs::remove_dir_all(base).unwrap();
+        let receipt: Value = serde_json::from_str(&receipt).unwrap();
+
+        assert!(human.contains("timed out"), "{human}");
+        assert_eq!(machine["attempt"]["requestId"], request_id);
+        assert_eq!(machine["attempt"]["diagnostic"]["cause"], "request_timeout");
+        assert_eq!(machine["attempt"]["diagnostic"]["effectState"], "unknown");
+        assert_eq!(machine["attempt"]["receipt"], "recorded");
+        assert_eq!(receipt["request_id"], request_id);
+    }
+
+    #[test]
+    fn deadline_after_gateway_io_keeps_the_id_and_writes_one_receipt() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        for reply in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let endpoint = Endpoint {
+                base: format!("http://{}", listener.local_addr().unwrap()),
+                token: "test-token".to_owned(),
+                origin: Origin::Provisioned,
+            };
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut request_id = None;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("x-tightbeam-request-id") {
+                            request_id = Some(value.trim().to_owned());
+                        }
+                    }
+                }
+                if reply {
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n{\"result\":{}}")
+                        .unwrap();
+                }
+                request_id.unwrap()
+            });
+            let base = std::env::temp_dir().join(format!(
+                "tightbeam-dispatch-handoff-{}-{reply}",
+                std::process::id()
+            ));
+            let mut request = build_request(&parse(&[
+                "wake",
+                "--session",
+                "agent:fixture",
+                "--prompt",
+                "fixture",
+            ]))
+            .unwrap();
+            request.receipt_base_override = Some(base.clone());
+            let state = Mutex::default();
+            let budget = Duration::from_secs(3);
+            let result = send_to_with_attempt_state(
+                &endpoint,
+                &request,
+                GatewayBudget::Default(budget),
+                &state,
+            );
+            assert_eq!(result.is_ok(), reply, "{result:?}");
+
+            // Force the caller's deadline branch after I/O finishes, before
+            // it accepts the worker result. No scheduler timing is needed.
+            let (_, machine) = readings(&expire_gateway_attempt(&request, budget, &state));
+            let request_id = server.join().unwrap();
+            assert_eq!(machine["attempt"]["requestId"], request_id);
+            assert_eq!(machine["attempt"]["receipt"], "recorded");
+            let receipt =
+                fs::read_to_string(base.join("diagnostics/cli-transport-v1.log")).unwrap();
+            fs::remove_dir_all(base).unwrap();
+            let receipt: Value = serde_json::from_str(&receipt).unwrap();
+            assert_eq!(receipt["request_id"], request_id);
+        }
     }
 
     /// The human sentence and the JSON line of one rendered gateway failure.

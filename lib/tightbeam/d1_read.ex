@@ -4,41 +4,16 @@ defmodule Tightbeam.D1Read do
   alias Tightbeam.{DB, Identity, Keyset, StateResources}
   alias Tightbeam.DB.Txn
 
-  @resources %{
-    config: %{resource: "config", route: "config.collection", filters: ~w(key), order: ~w(key)},
-    host_environment: %{
-      resource: "host environment",
-      route: "host_environment.collection",
-      filters: ~w(host harness name),
-      order: ~w(host harness name)
-    },
-    hosts: %{resource: "hosts", route: "hosts.collection", filters: ~w(host), order: ~w(host)},
-    users: %{
-      resource: "users",
-      route: "users.collection",
-      filters: ~w(userId),
-      order: ~w(userId)
-    },
-    identity: %{
-      resource: "identity",
-      route: "identity.collection",
-      filters: ~w(name state),
-      order: ~w(name)
-    },
-    kungfu: %{
-      resource: "kungfu",
-      route: "kungfu.collection",
-      filters: ~w(status rootArchetype),
-      order: ~w(name)
-    }
-  }
+  # Derived from the state resource declaration (priv/state_resources.json).
+  @resources Tightbeam.StateResourceContract.d1_resources()
+  @resource_keys @resources |> Map.keys() |> Enum.sort()
 
   @doc "The sole maintenance-line D1 resource catalog."
   def spec(resource), do: Map.fetch!(@resources, resource)
 
   @doc "Maintenance-line D1 resources are visible to every authenticated principal."
   def visible?(resource, _is_admin)
-      when resource in [:config, :host_environment, :hosts, :users, :identity, :kungfu],
+      when resource in @resource_keys,
       do: true
 
   def visible?(_resource, is_admin), do: is_admin
@@ -254,7 +229,7 @@ defmodule Tightbeam.D1Read do
     {filter_where, params} = in_filters(filters)
     where = join_where(base_where, filter_where)
 
-    case DB.transaction(db, fn txn ->
+    case DB.read_transaction(db, fn txn ->
            query = fn sql, query_params -> Txn.q(txn, sql, query_params) end
 
            page =
@@ -273,7 +248,7 @@ defmodule Tightbeam.D1Read do
            %{items: Enum.map(page.rows, mapper), flags: page}
          end) do
       {:ok, page} -> page
-      {:error, error} -> raise error
+      {:error, error} -> DB.raise_read_error!(error)
     end
   end
 

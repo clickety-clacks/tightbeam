@@ -6,6 +6,31 @@ defmodule Tightbeam.OrgTest do
 
   alias Tightbeam.{DB, NoticeBatcher, Org, Roles, Wakes}
 
+  defmodule RetirementReader do
+    use GenServer
+
+    def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
+
+    @impl true
+    def init(opts), do: {:ok, opts}
+
+    @impl true
+    def handle_call(
+          {:query, "SELECT cliToken" <> _, _params},
+          _from,
+          %{fail_read?: true} = state
+        ),
+        do: {:reply, {:error, %DB.Error{message: "session reader unavailable"}}, state}
+
+    def handle_call({:transaction_then, _, _, _} = request, _from, state) do
+      result = GenServer.call(state.db, request, :infinity)
+      {:reply, result, %{state | fail_read?: true}}
+    end
+
+    def handle_call(request, _from, state),
+      do: {:reply, GenServer.call(state.db, request, :infinity), state}
+  end
+
   setup do
     name = :"db_#{System.unique_integer([:positive])}"
     start_supervised!({DB, path: ":memory:", name: name})
@@ -929,6 +954,29 @@ defmodule Tightbeam.OrgTest do
     end
   end
 
+  test "a retirement read failure precedes the write and the committed result needs no read", %{
+    db: db
+  } do
+    key = "retiring"
+    %{cli_token: token} = Org.create(db, base(%{session_key: key, display_name: "Retiring"}))
+    principal = "user:" <> Org.get(db, key).owner_user_id
+    refusing_reader = start_supervised!({RetirementReader, %{db: db, fail_read?: true}})
+
+    assert_raise DB.Error, "session reader unavailable", fn ->
+      Org.retire(refusing_reader, key, principal)
+    end
+
+    assert %{state: "active"} = Org.get(db, key)
+    stop_supervised!(RetirementReader)
+
+    reader = start_supervised!({RetirementReader, %{db: db, fail_read?: false}})
+    assert %{state: "retired", cli_token: ^token} = Org.retire(reader, key, principal)
+
+    assert_raise ArgumentError, "unknown session: missing", fn ->
+      Org.retire(db, "missing", principal)
+    end
+  end
+
   test "concurrent retirement commits one state transition and one cancellation carrier", %{
     db: db
   } do
@@ -1036,6 +1084,45 @@ defmodule Tightbeam.OrgTest do
       """)
 
     assert rows == [["Renamed", "claude-fable-5", "high", "1m", "anthropic"]]
+  end
+
+  test "a provider-only change commits even when the harness and model match", %{db: db} do
+    Application.put_env(:tightbeam, :registry_routes, true)
+
+    original =
+      Org.create(
+        db,
+        base(%{
+          session_key: "named-pi-route",
+          harness: "pi",
+          provider: "opencode_go",
+          model: Model.new("spark/model")
+        })
+      )
+
+    assert %{harness: "pi", model: model, provider: "local_openai"} =
+             Org.set_model(db, original.session_key, original.model, "local_openai")
+
+    assert model == original.model
+    assert %{provider: "local_openai"} = Org.get(db, original.session_key)
+  end
+
+  test "without registry routes a provider-only change is a duplicate", %{db: db} do
+    original =
+      Org.create(
+        db,
+        base(%{
+          session_key: "legacy-pi-route",
+          harness: "pi",
+          provider: "opencode_go",
+          model: Model.new("spark/model")
+        })
+      )
+
+    assert %{provider: "opencode_go"} =
+             Org.set_model(db, original.session_key, original.model, "local_openai")
+
+    assert %{provider: "opencode_go"} = Org.get(db, original.session_key)
   end
 
   test "display names are unique across retained sessions and rename preserves identity", %{
@@ -1181,7 +1268,7 @@ defmodule Tightbeam.OrgTest do
 
   test "schema constraints reject invalid enums and duplicate handles", %{db: db} do
     assert_raise Tightbeam.DB.Error, ~r/CHECK constraint/, fn ->
-      Org.create(db, base(%{session_key: "bad", harness: "other"}))
+      Org.create(db, base(%{session_key: "bad", harness: " "}))
     end
 
     Org.create(db, base(%{session_key: "one", display_name: "First handle", handle: "agent"}))

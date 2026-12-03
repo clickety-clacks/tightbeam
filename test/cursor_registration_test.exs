@@ -18,10 +18,18 @@ defmodule Tightbeam.CursorRegistrationTest do
 
     Application.delete_env(:tightbeam, :enabled_dormant_harnesses)
     refute Cursor in Harness.all()
+    assert Harness.module!(:cursor) == Cursor
+    assert Harness.enabled_module(:cursor) == nil
+    assert Harness.enabled_module("cursor") == nil
+    assert Harness.enabled_module(Cursor) == nil
     refute "opencode" in Enum.map(Harness.all(), & &1.wire_name())
 
     Application.put_env(:tightbeam, :enabled_dormant_harnesses, [:cursor])
     assert Cursor in Harness.all()
+    assert Harness.enabled_module(:cursor) == Cursor
+    assert Harness.enabled_module("cursor") == Cursor
+    assert Harness.enabled_module(Cursor) == Cursor
+    assert Harness.enabled_module("Cursor") == nil
 
     refute function_exported?(Cursor, :adapter_provisioning, 0)
     refute function_exported?(Harness, :npm_provisioned, 0)

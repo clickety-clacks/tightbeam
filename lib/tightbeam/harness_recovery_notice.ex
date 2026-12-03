@@ -351,6 +351,13 @@ defmodule Tightbeam.HarnessRecoveryNotice do
           at,
           terminal_state
         )
+
+        # Scoped lane recovery runs after the manager's startup retry scan.
+        # Schedule the fresh notice attempt with the terminal record so it
+        # cannot be lost to another restart between the two writes.
+        if terminal_state == "failed_unknown" and Keyword.get(opts, :retry_interrupted, false) do
+          attempt_in_txn(txn, hold_id, owner_user_id, at)
+        end
       end
     end)
 

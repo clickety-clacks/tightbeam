@@ -577,7 +577,7 @@ defmodule Tightbeam.DBObservationTest do
         assert_raise DB.Timeout, fn ->
           DB.transaction(db, fn txn ->
             assert [[1]] = DB.Txn.q(txn, "SELECT 1")
-            send(parent, {:inside_callback, self()})
+            send(parent, {:inside_callback, self(), System.monotonic_time()})
 
             receive do
               :release_callback -> :ok
@@ -586,14 +586,19 @@ defmodule Tightbeam.DBObservationTest do
         end
       end)
 
-    assert_receive {:inside_callback, ^db}, 1_000
+    assert_receive {:inside_callback, ^db, stall_started}, 1_000
     failure = Task.await(task, 2_000)
+
+    # The caller's timeout includes time before the callback starts.
+    stall_ms =
+      System.convert_time_unit(System.monotonic_time() - stall_started, :native, :millisecond)
+
     send(db, :release_callback)
     id = failure.db_call_id
     assert_receive {:diagnostic, %{event: "db_server_completed", db_call_id: ^id} = record}, 1_000
     assert record.queue_ms < 100
-    assert record.callback_ms >= 100
-    assert record.callback_outside_sql_ms >= 90
+    assert record.callback_ms >= stall_ms
+    assert record.callback_outside_sql_ms >= stall_ms
     assert record.execute_ms >= record.callback_sql_ms
     assert abs(record.callback_ms - record.callback_sql_ms - record.callback_outside_sql_ms) <= 1
     assert Diagnostics.classify_db_timeout(Diagnostics.records(), id) == "db_execute_overrun"

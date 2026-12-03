@@ -270,7 +270,7 @@ defmodule Tightbeam.StateResources do
     "account limits" =>
       ~w(id accountId identityKey scope observedAt lastObservedAt resetAt resetSource standingId evidenceKind evidenceTurnSeq clearedAt clearCause),
     "work items" =>
-      ~w(id title specRefName specRefSha256 isBug ownerUserId state failReason routingWakeId slateWakeId createdByUser createdBySession createdInTurnSeq createdContextKnown createdAt priority holders started attestCounts verdictCounts effectiveCommitRefs landings rowVersion),
+      ~w(id title specRefName specRefSha256 isBug ownerUserId state failReason routingWakeId slateWakeId createdByUser createdBySession createdInTurnSeq createdContextKnown createdAt priority holders started attestCounts verdictCounts effectiveCommitRefs landings waiting running rowVersion),
     "assignments" =>
       ~w(id subject holderKey holderRole holderFallback openedByUser openedBySession openedAt state outcome closedAt closedByUser closedBySession closedByProcess closingAttestId revocationReason workItemId reviewsAssignmentId parentAssignmentId holderHarness holderProvider files effectKind derivedStatus fyi rowVersion),
     "attests" =>
@@ -307,15 +307,13 @@ defmodule Tightbeam.StateResources do
       ~w(name purpose phrases rootArchetype installedRevision status documents rowVersion)
   }
 
-  @item_resource_aliases %{
-    "work-items" => "work items",
-    "decision-requests" => "decision requests",
-    "read-markers" => "read markers",
-    "messages" => "transcript messages",
-    "turn-events" => "turn events",
-    "condition-facts" => "condition facts",
-    "critical-state" => "critical state"
-  }
+  # Derived from the state resource declaration (priv/state_resources.json).
+  @item_resource_aliases Tightbeam.StateResourceContract.item_resource_aliases()
+
+  case Tightbeam.StateResourceContract.check_item_names(Map.keys(@item_field_order)) do
+    :ok -> :ok
+    {:error, reason} -> raise CompileError, description: "priv/state_resources.json: #{reason}"
+  end
 
   # The normative R7/R7a value schema. Field order remains owned by
   # @item_field_order; these categories own JSON type and nullability.
@@ -343,7 +341,7 @@ defmodule Tightbeam.StateResources do
       strings:
         ~w(id title specRefName specRefSha256 ownerUserId state failReason routingWakeId slateWakeId createdByUser createdBySession),
       integers: ~w(createdInTurnSeq createdAt priority rowVersion),
-      booleans: ~w(isBug createdContextKnown started),
+      booleans: ~w(isBug createdContextKnown started running),
       nullable:
         ~w(specRefName specRefSha256 ownerUserId failReason routingWakeId slateWakeId createdByUser createdBySession createdInTurnSeq)
     },
@@ -501,6 +499,8 @@ defmodule Tightbeam.StateResources do
   }
 
   @item_complex_types %{
+    {"wakes", "waitOn"} => :json,
+    {"work items", "waiting"} => :json,
     {"work items", "activeTurnSeqs"} => {:array, :positive_integer, :preserve},
     {"work items", "holders"} => {:array, :string, :sort},
     {"work items", "attestCounts"} => :json,
@@ -591,6 +591,7 @@ defmodule Tightbeam.StateResources do
 
   def query_work_item(db, selection, call) do
     {id, filters} = if is_map(selection), do: {nil, selection}, else: {selection, %{}}
+    id_filter = if is_binary(id), do: "wi.id = ?1", else: "(?1 IS NULL OR wi.id = ?1)"
     {principal_kind, principal_id, is_admin} = detail_principal(call)
     principal = Map.get(call, :rest_principal)
     trace_core_detail(principal, {:au4_visibility, "work items"})
@@ -842,6 +843,65 @@ defmodule Tightbeam.StateResources do
     end
   end
 
+  @doc "Basic state of the named work items a REST principal can read; no counts."
+  def query_work_item_states(txn, ids, principal) do
+    {kind, id, is_admin} = detail_principal(%{rest_principal: principal})
+
+    observed_query(
+      txn,
+      principal,
+      """
+      SELECT wi.id, wi.title, wi.state, COALESCE(v.rowVersion, wi.createdAt),
+        EXISTS(SELECT 1 FROM assignments a WHERE a.workItemId = wi.id),
+        (SELECT json_group_array(holderKey) FROM (
+          SELECT DISTINCT a.holderKey FROM assignments a
+          WHERE a.workItemId = wi.id AND a.state = 'open' ORDER BY a.holderKey
+        ))
+      FROM json_each(?1) AS named
+      CROSS JOIN work_items AS wi ON wi.id = named.value
+      LEFT JOIN work_item_versions AS v ON v.workItemId = wi.id
+      WHERE ?2 = 1 OR (?3 = 'user' AND wi.ownerUserId = ?4) OR ?3 = 'session'
+      """,
+      [JSON.encode!(ids), bool_int(is_admin), kind, id]
+    )
+    |> Map.new(fn [id, title, state, version, started, holders] ->
+      holders = JSON.decode!(holders)
+
+      {id,
+       %{
+         id: id,
+         title: title,
+         state: state,
+         rowVersion: version,
+         started: started == 1,
+         held: holders != [],
+         holders: holders
+       }}
+    end)
+  end
+
+  @doc "The named assignments a REST principal can read, with the item each belongs to."
+  def query_assignment_items(_txn, [], _principal), do: %{}
+
+  def query_assignment_items(txn, ids, principal) do
+    {kind, id, is_admin} = detail_principal(%{rest_principal: principal})
+
+    {visibility, params} =
+      assignment_collection_scope(%{kind: kind, id: id, is_admin: is_admin})
+
+    observed_query(
+      txn,
+      principal,
+      "SELECT a.id, a.workItemId, a.state FROM json_each(?) AS named " <>
+        "CROSS JOIN assignments a ON a.id = named.value " <>
+        "LEFT JOIN work_items wi ON wi.id = a.workItemId WHERE " <> visibility,
+      [JSON.encode!(ids) | params]
+    )
+    |> Map.new(fn [id, work_item_id, state] ->
+      {id, %{id: id, workItemId: work_item_id, state: state}}
+    end)
+  end
+
   @doc "Return one bounded page of assignments visible to a REST principal."
   def query_assignments_page(db, principal, boundary, limit) do
     trace_core_detail(principal, {:au4_visibility, "assignments"})
@@ -867,6 +927,9 @@ defmodule Tightbeam.StateResources do
 
   def query_wake(db, %{key: id, principal: principal}) do
     detail_selection(db, "wakes", principal, &wake_projection_in_txn(&1, id))
+    |> then(fn row ->
+      with_read_transaction(db, &Tightbeam.WaitLinks.project_wake(&1, row, principal))
+    end)
   end
 
   def query_wake(db, id) do
@@ -901,7 +964,11 @@ defmodule Tightbeam.StateResources do
         page
         | rows:
             Enum.map(page.rows, fn [_created_at, wake_id] ->
-              Wakes.delivery_projection_in_txn(txn, wake_id)
+              Tightbeam.WaitLinks.project_wake(
+                txn,
+                Wakes.delivery_projection_in_txn(txn, wake_id),
+                principal
+              )
             end)
       }
     end)
@@ -2245,7 +2312,15 @@ defmodule Tightbeam.StateResources do
         do: Map.put_new(row, :delivery_status, nil),
         else: row
 
-    row |> public() |> closed_projection("wakes")
+    row
+    |> public()
+    |> then(fn item ->
+      if Tightbeam.WaitLinks.enabled?(),
+        do:
+          Map.put(item, "waitOn", Map.get(row, "waitOn") || Tightbeam.WaitLinks.wake_targets(row)),
+        else: item
+    end)
+    |> closed_projection("wakes")
   end
 
   def production(row), do: row |> public() |> correlate("eventId", "seq")
@@ -2349,13 +2424,12 @@ defmodule Tightbeam.StateResources do
       raise ArgumentError, "sessions.harness must be a non-empty string"
     end
 
-    unless harness in registry do
-      raise ArgumentError, "sessions.harness is not registered"
-    end
-
     cond do
       state != "active" ->
         %{"supported" => false, "reason" => "session is not active"}
+
+      harness not in registry ->
+        %{"supported" => false, "reason" => "resident harness is not enabled"}
 
       true ->
         options =
@@ -2712,7 +2786,7 @@ defmodule Tightbeam.StateResources do
       when is_binary(resource) and is_map(item) and is_map(catalog) do
     resource = Map.get(@item_resource_aliases, resource, resource)
     item = normalize_item_projection(resource, item)
-    fields = Map.fetch!(@item_field_order, resource)
+    fields = item_fields(resource)
     fields = conditional_fields!(resource, fields, item)
     exact_item_keys!(resource, item, fields)
     validate_item_values!(resource, item, fields)
@@ -2756,8 +2830,8 @@ defmodule Tightbeam.StateResources do
     resource = Map.get(@item_resource_aliases, resource, resource)
 
     case Map.fetch(@item_field_order, resource) do
-      {:ok, fields} ->
-        fields = conditional_fields!(resource, fields, item)
+      {:ok, _fields} ->
+        fields = conditional_fields!(resource, item_fields(resource), item)
         Enum.sort(Map.keys(item)) == Enum.sort(fields)
 
       :error ->
@@ -2776,6 +2850,14 @@ defmodule Tightbeam.StateResources do
     do: Enum.any?(items, &item_has_secret_fields?/1)
 
   def item_has_secret_fields?(_value), do: false
+
+  defp item_fields(resource) do
+    fields = Map.fetch!(@item_field_order, resource)
+
+    if resource == "work items" and not Tightbeam.WaitLinks.enabled?(),
+      do: fields -- ["waiting", "running"],
+      else: fields
+  end
 
   defp conditional_fields!("decision requests", fields, %{"kind" => "agent"}) do
     List.insert_at(fields, Enum.find_index(fields, &(&1 == "rowVersion")), "returnedBy")
@@ -2841,7 +2923,10 @@ defmodule Tightbeam.StateResources do
   end
 
   defp conditional_fields!("wakes", fields, %{"waitReason" => reason}) when is_binary(reason),
-    do: fields ++ ["waitReason"]
+    do: fields ++ ["waitReason"] ++ if(Tightbeam.WaitLinks.enabled?(), do: ["waitOn"], else: [])
+
+  defp conditional_fields!("wakes", fields, _item),
+    do: fields ++ if(Tightbeam.WaitLinks.enabled?(), do: ["waitOn"], else: [])
 
   defp conditional_fields!("work items", fields, %{"activeTurnSeqs" => _}),
     do: fields ++ ["activeTurnSeqs"]
@@ -3710,7 +3795,7 @@ defmodule Tightbeam.StateResources do
   end
 
   defp closed_projection(row, resource) do
-    fields = conditional_fields!(resource, Map.fetch!(@item_field_order, resource), row)
+    fields = conditional_fields!(resource, item_fields(resource), row)
     item = Map.take(row, fields)
     exact_item_keys!(resource, item, fields)
     item
@@ -3928,7 +4013,7 @@ defmodule Tightbeam.StateResources do
   defp normalize_session_wire_value(value), do: value
 
   defp exact!(resource, item) do
-    expected = Map.fetch!(@item_field_order, resource)
+    expected = item_fields(resource)
     expected = conditional_fields!(resource, expected, item)
 
     if Enum.sort(Map.keys(item)) == Enum.sort(expected) do
@@ -3942,7 +4027,7 @@ defmodule Tightbeam.StateResources do
     keys = Map.keys(row)
 
     if keys != [] and Enum.all?(keys, &is_binary/1) do
-      expected = Map.fetch!(@item_field_order, resource)
+      expected = item_fields(resource)
 
       expected =
         if resource == "wakes", do: conditional_fields!(resource, expected, row), else: expected
@@ -4009,7 +4094,12 @@ defmodule Tightbeam.StateResources do
             nil
 
           harness when is_binary(harness) ->
-            Harness.parse!(harness).credential_provider() |> to_string()
+            with module when not is_nil(module) <- Harness.known_module(harness),
+                 family = nullable_string!(value(row, :model), "model"),
+                 provider when not is_nil(provider) <-
+                   Harness.historical_credential_provider(module, family) do
+              Atom.to_string(provider)
+            end
 
           _other ->
             raise ArgumentError, "harness must be a string or null"
