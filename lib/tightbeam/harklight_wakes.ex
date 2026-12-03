@@ -1437,6 +1437,7 @@ defmodule Tightbeam.HarklightWakes do
        owner_crashes: %{},
        retry_waiters: %{},
        starts_in_flight: MapSet.new(),
+       deferred_starts: %{},
        manual_starts: MapSet.new(),
        retry_timers: %{},
        recovery_checks: %{},
@@ -1731,6 +1732,7 @@ defmodule Tightbeam.HarklightWakes do
       {handle, refs} ->
         close_write_gate(state, handle)
         deferred_read = MapSet.member?(state.restart, {handle, :deferred_read})
+        {deferred_start, deferred_starts} = Map.pop(state.deferred_starts, handle)
         launched? = Map.has_key?(state.launch_owners, handle)
 
         state = %{
@@ -1738,6 +1740,7 @@ defmodule Tightbeam.HarklightWakes do
           | refs: refs,
             workers: Map.delete(state.workers, handle),
             starts_in_flight: MapSet.delete(state.starts_in_flight, handle),
+            deferred_starts: deferred_starts,
             ports: Map.delete(state.ports, handle),
             launch_owners: Map.delete(state.launch_owners, handle),
             write_gates: Map.delete(state.write_gates, handle),
@@ -1782,6 +1785,9 @@ defmodule Tightbeam.HarklightWakes do
             }
 
             {:noreply, start_worker(state, handle, mode)}
+
+          deferred_start ->
+            {:noreply, resume_deferred_start(state, handle, deferred_start)}
 
           deferred_read ->
             mode = if MapSet.member?(state.manual_starts, handle), do: :retry, else: :existing
@@ -2903,6 +2909,10 @@ defmodule Tightbeam.HarklightWakes do
             state = observe_feed_failure(state, handle, "feed_preparation_unavailable")
             {:defer, %{state | restart: MapSet.put(state.restart, {handle, :deferred_read})}}
 
+          {:custody, decision} ->
+            deferred_starts = Map.put(state.deferred_starts, handle, decision)
+            {:defer, %{state | deferred_starts: deferred_starts}}
+
           {:listen, _} ->
             {reply, %{state | failures: Map.delete(state.failures, handle)}}
         end
@@ -3360,48 +3370,51 @@ defmodule Tightbeam.HarklightWakes do
         state
 
       true ->
-        restore_feed_custody(state, handle, mode)
+        enqueue_feed(state, handle, mode)
     end
   end
 
-  defp restore_feed_custody(state, handle, mode) do
-    case FeedCustody.pending(state.custody_dir, handle) do
-      :clear when mode == :fenced ->
-        state
-
+  defp prepare_feed_attempt(feed, mode) do
+    case FeedCustody.pending(feed.custody_dir, feed.handle) do
       :clear ->
-        check_launch_custody(state, handle, mode)
+        # An earlier child may have left a launch row. The new attempt takes
+        # it over, and the child lifetime lock prevents overlapping children.
+        case FeedCustody.launch_owner(feed.db, feed.handle) do
+          {:ok, _owner} ->
+            prepare_listener(feed.db, feed.handle, feed.manual?, feed.gate)
 
-      {:ok, {status, _at, _ended?} = evidence} ->
-        state = %{
-          state
-          | failures: Map.put(state.failures, handle, status),
-            pending_failures: Map.put(state.pending_failures, handle, evidence)
-        }
+          {:error, _} ->
+            {:custody, {:read_failed, mode}}
+        end
 
-        if mode in [:retry, :fenced],
-          do: schedule_listener_retry(state, handle, 0, mode),
-          else: recover_worker(state, handle)
+      {:ok, evidence} ->
+        {:custody, {:pending, mode, evidence}}
 
       {:error, _} ->
-        schedule_listener_retry(state, handle, @feed_read_retry_delay, mode)
+        {:custody, {:read_failed, mode}}
     end
   end
 
-  defp check_launch_custody(state, handle, mode) do
-    case FeedCustody.launch_owner(state.db, handle) do
-      {:ok, nil} ->
-        enqueue_feed(state, handle, mode)
+  defp resume_deferred_start(state, handle, {:pending, mode, {status, _, _} = evidence}) do
+    state = %{
+      state
+      | failures: Map.put(state.failures, handle, status),
+        pending_failures: Map.put(state.pending_failures, handle, evidence)
+    }
 
-      # An earlier feed's outcome was never recorded. Resuming cannot lose or
-      # repeat anything: its captures committed with the checkpoint or not at
-      # all, events keep their identity when read again, and the child's
-      # lifetime lock keeps a new child from running beside an old one.
-      {:ok, _previous_owner} ->
-        enqueue_feed(state, handle, mode)
+    if mode in [:retry, :fenced],
+      do: schedule_listener_retry(state, handle, 0, mode),
+      else: recover_worker(state, handle)
+  end
 
-      {:error, _} ->
-        schedule_listener_retry(state, handle, @feed_read_retry_delay, mode)
+  defp resume_deferred_start(state, handle, {:read_failed, mode}),
+    do: schedule_listener_retry(state, handle, @feed_read_retry_delay, mode)
+
+  defp enqueue_feed(state, handle, :fenced) do
+    case FeedCustody.pending(state.custody_dir, handle) do
+      :clear -> state
+      {:ok, evidence} -> resume_deferred_start(state, handle, {:pending, :fenced, evidence})
+      {:error, _} -> resume_deferred_start(state, handle, {:read_failed, :fenced})
     end
   end
 
@@ -3426,17 +3439,17 @@ defmodule Tightbeam.HarklightWakes do
         %{state | admission_timer: {timer, token}}
 
       true ->
-        [{handle, _mode} | queue] = state.admission_queue
+        [{handle, mode} | queue] = state.admission_queue
         state = %{state | admission_queue: queue, admission_next: now + state.admission_spacing}
-        state |> spawn_feed_worker(handle) |> admit_feed()
+        state |> spawn_feed_worker(handle, mode) |> admit_feed()
     end
   end
 
-  defp spawn_feed_worker(state, handle) do
+  defp spawn_feed_worker(state, handle, mode) do
     manager = self()
     gate = :atomics.new(1, [])
     manual? = MapSet.member?(state.manual_starts, handle)
-    %{db: db, listener: listener} = state
+    listener = state.listener
 
     feed =
       state
@@ -3445,7 +3458,7 @@ defmodule Tightbeam.HarklightWakes do
 
     {:ok, pid} =
       Task.start_link(fn ->
-        reply = prepare_listener(db, handle, manual?, gate)
+        reply = prepare_feed_attempt(feed, mode)
 
         case call_feed_manager(manager, {:feed_prepared, handle, reply}) do
           {:listen, vendor_id} when is_function(listener) ->
