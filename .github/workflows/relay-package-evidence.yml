@@ -5,6 +5,8 @@ on:
     paths:
       - ".github/workflows/relay-package-evidence.yml"
       - "packaging/assemble.sh"
+      # setup.mjs installs and reloads the Chat service the boundary smoke exercises.
+      - "cli/src/setup.mjs"
       - "packaging/relay-*/**"
       - "packaging/relay-payload.py"
       - "packaging/stage-optional-relay.sh"
