@@ -429,7 +429,8 @@ defmodule Tightbeam.Homes do
               {:error, :enoent} ->
                 {:cont, {:ok, stages}}
 
-              {:error, _reason} ->
+              {:error, reason} ->
+                log_migration_failure("stat displaced entry during discovery", reason)
                 {:halt, {:error, :destination_unreadable}}
             end
           else
@@ -440,7 +441,8 @@ defmodule Tightbeam.Homes do
       {:error, :enoent} ->
         {:ok, []}
 
-      {:error, _reason} ->
+      {:error, reason} ->
+        log_migration_failure("list recovery stages", reason)
         {:error, :destination_unreadable}
     end
   end
@@ -468,14 +470,21 @@ defmodule Tightbeam.Homes do
           {:error, :ambiguous_migration_recovery}
       end
     else
-      false -> {:error, :ambiguous_migration_recovery}
-      {:error, :enoent} -> {:error, :destination_changed}
-      {:error, _reason} -> {:error, :destination_unreadable}
+      false ->
+        {:error, :ambiguous_migration_recovery}
+
+      {:error, :enoent} ->
+        {:error, :destination_changed}
+
+      {:error, reason} ->
+        log_migration_failure("stat displaced entry during recovery", reason)
+        {:error, :destination_unreadable}
     end
   end
 
   defp recover_displaced_local_link(target, home, path, source, stage_dir, displaced) do
-    with {:ok, link_text} <- File.read_link(displaced),
+    with {:ok, link_text} <-
+           observe_migration_file(File.read_link(displaced), "read displaced link"),
          true <- valid_interrupted_local_link?(target, home, path, source, link_text) do
       staged = Path.join(stage_dir, Path.basename(source))
 
@@ -523,9 +532,15 @@ defmodule Tightbeam.Homes do
     case File.lstat(path) do
       {:error, :enoent} ->
         case File.ln_s(link_text, path) do
-          :ok -> :recovered
-          {:error, :eexist} -> restore_interrupted_local_link(displaced, path, link_text)
-          {:error, _reason} -> {:error, :destination_changed}
+          :ok ->
+            :recovered
+
+          {:error, :eexist} ->
+            restore_interrupted_local_link(displaced, path, link_text)
+
+          {:error, reason} ->
+            log_migration_failure("restore interrupted link", reason)
+            {:error, :destination_changed}
         end
 
       {:ok, %{type: :regular}} ->
@@ -587,9 +602,26 @@ defmodule Tightbeam.Homes do
   end
 
   defp remove_local_migration_stage(stage_dir, source) do
-    File.rm(Path.join(stage_dir, Path.basename(source)))
-    File.rm(Path.join(stage_dir, @legacy_auth_migration_previous))
-    File.rmdir(stage_dir)
+    observe_migration_file(
+      File.rm(Path.join(stage_dir, Path.basename(source))),
+      "remove staged file",
+      [
+        :enoent
+      ]
+    )
+
+    observe_migration_file(
+      File.rm(Path.join(stage_dir, @legacy_auth_migration_previous)),
+      "remove previous entry",
+      [:enoent]
+    )
+
+    observe_migration_file(File.rmdir(stage_dir), "remove recovery stage", [
+      :enoent,
+      :enotempty,
+      :eexist
+    ])
+
     :ok
   end
 
@@ -598,7 +630,8 @@ defmodule Tightbeam.Homes do
          {:ok, source_stat} <- local_regular_source(source),
          :ok <- validate_local_legacy_link(target, home, path, source, link_text),
          {:ok, bytes} <- read_local_source(source),
-         {:ok, stat_after_read} <- File.lstat(source),
+         {:ok, stat_after_read} <-
+           observe_migration_file(File.lstat(source), "stat source after read"),
          true <- same_credential_stat?(source_stat, stat_after_read) do
       materialize_local_copy(target, home, path, source, link_text, source_stat, bytes)
     else
@@ -616,25 +649,43 @@ defmodule Tightbeam.Homes do
 
   defp local_link_text(path) do
     case File.read_link(path) do
-      {:ok, link_text} -> {:ok, link_text}
-      {:error, _reason} -> {:error, :unsafe_or_unreadable_link}
+      {:ok, link_text} ->
+        {:ok, link_text}
+
+      {:error, reason} ->
+        log_migration_failure("read home link", reason)
+        {:error, :unsafe_or_unreadable_link}
     end
   end
 
   defp local_regular_source(source) do
     case File.lstat(source) do
-      {:ok, %{type: :regular} = stat} -> {:ok, stat}
-      {:ok, _stat} -> {:error, :source_not_regular}
-      {:error, :enoent} -> {:error, :source_missing}
-      {:error, _reason} -> {:error, :source_unreadable}
+      {:ok, %{type: :regular} = stat} ->
+        {:ok, stat}
+
+      {:ok, _stat} ->
+        {:error, :source_not_regular}
+
+      {:error, :enoent} ->
+        {:error, :source_missing}
+
+      {:error, reason} ->
+        log_migration_failure("stat credential source", reason)
+        {:error, :source_unreadable}
     end
   end
 
   defp read_local_source(source) do
     case File.read(source) do
-      {:ok, bytes} -> {:ok, bytes}
-      {:error, :enoent} -> {:error, :source_missing}
-      {:error, _reason} -> {:error, :source_unreadable}
+      {:ok, bytes} ->
+        {:ok, bytes}
+
+      {:error, :enoent} ->
+        {:error, :source_missing}
+
+      {:error, reason} ->
+        log_migration_failure("read credential source", reason)
+        {:error, :source_unreadable}
     end
   end
 
@@ -674,9 +725,10 @@ defmodule Tightbeam.Homes do
     with {:ok, parent} <- canonical_existing(Path.dirname(expanded), remaining - 1) do
       candidate = Path.join(parent, Path.basename(expanded))
 
-      case File.lstat(candidate) do
+      case observe_migration_file(File.lstat(candidate), "stat path during link validation") do
         {:ok, %{type: :symlink}} ->
-          with {:ok, link_text} <- File.read_link(candidate) do
+          with {:ok, link_text} <-
+                 observe_migration_file(File.read_link(candidate), "read link during validation") do
             canonical_existing(Path.expand(link_text, parent), remaining - 1)
           end
 
@@ -721,7 +773,8 @@ defmodule Tightbeam.Homes do
           cleanup_local_migration_stage(stage_dir, staged, displaced, path)
         end
 
-      {:error, _reason} ->
+      {:error, reason} ->
+        log_migration_failure("create migration stage", reason)
         {:error, :staging_failed}
     end
   end
@@ -738,10 +791,10 @@ defmodule Tightbeam.Homes do
          staged,
          displaced
        ) do
-    with :ok <- File.chmod(stage_dir, 0o700),
+    with :ok <- observe_migration_file(File.chmod(stage_dir, 0o700), "set stage directory mode"),
          :ok <- copy_to_stage(source, staged),
          :ok <- preserve_metadata(staged, source_stat),
-         {:ok, ^bytes} <- File.read(staged),
+         {:ok, ^bytes} <- observe_migration_file(File.read(staged), "read staged credential"),
          :ok <- unchanged_source?(source, source_stat, bytes) do
       promote_local_copy(target, home, path, source, link_text, staged, displaced)
     else
@@ -763,7 +816,8 @@ defmodule Tightbeam.Homes do
           :ok ->
             promote_displaced_local_entry(staged, path, displaced, link_text)
 
-          {:error, _reason} ->
+          {:error, reason} ->
+            log_migration_failure("displace previous home entry", reason)
             {:error, :destination_changed}
         end
 
@@ -779,7 +833,7 @@ defmodule Tightbeam.Homes do
           {:ok, ^expected_link} ->
             case promote_staged_legacy_credential(staged, path) do
               :ok ->
-                File.rm(displaced)
+                observe_migration_file(File.rm(displaced), "remove previous entry", [:enoent])
                 :ok
 
               {:error, reason} ->
@@ -807,7 +861,7 @@ defmodule Tightbeam.Homes do
     case File.lstat(path) do
       {:error, :enoent} ->
         with {:ok, link_text} <- displaced_link_text(displaced, expected_link) do
-          File.ln_s(link_text, path)
+          observe_migration_file(File.ln_s(link_text, path), "restore displaced link")
         end
 
       _ ->
@@ -815,28 +869,30 @@ defmodule Tightbeam.Homes do
     end
   end
 
-  defp displaced_link_text(displaced, nil), do: File.read_link(displaced)
+  defp displaced_link_text(displaced, nil) do
+    observe_migration_file(File.read_link(displaced), "read displaced link before restore")
+  end
 
   defp displaced_link_text(displaced, expected_link) do
-    case File.read_link(displaced) do
+    case displaced_link_text(displaced, nil) do
       {:ok, ^expected_link} -> {:ok, expected_link}
       _ -> {:error, :destination_changed}
     end
   end
 
   defp cleanup_local_migration_stage(stage_dir, staged, displaced, path) do
-    File.rm(staged)
+    observe_migration_file(File.rm(staged), "remove staged file", [:enoent])
 
     case File.lstat(displaced) do
       {:ok, %{type: :symlink}} ->
         case restore_symlink_if_missing(displaced, path, nil) do
-          :ok -> File.rm(displaced)
+          :ok -> observe_migration_file(File.rm(displaced), "remove previous entry", [:enoent])
           _ -> :preserve
         end
 
       {:ok, %{type: :regular}} ->
         case promote_staged_legacy_credential(displaced, path) do
-          :ok -> File.rm(displaced)
+          :ok -> observe_migration_file(File.rm(displaced), "remove previous entry", [:enoent])
           {:error, _reason} -> :preserve
         end
 
@@ -844,13 +900,21 @@ defmodule Tightbeam.Homes do
         :preserve
     end
 
-    File.rmdir(stage_dir)
+    observe_migration_file(File.rmdir(stage_dir), "remove migration stage", [
+      :enoent,
+      :enotempty,
+      :eexist
+    ])
   end
 
   defp copy_to_stage(source, staged) do
     case File.cp(source, staged) do
-      :ok -> :ok
-      {:error, _reason} -> {:error, :staging_failed}
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        log_migration_failure("copy credential to stage", reason)
+        {:error, :staging_failed}
     end
   end
 
@@ -860,12 +924,23 @@ defmodule Tightbeam.Homes do
     if band(safe_mode, 0o400) == 0 do
       {:error, :unsafe_access_mode}
     else
-      with {:ok, staged_stat} <- File.stat(staged),
-           :ok <- maybe_chown(staged, staged_stat.uid, source_stat.uid),
-           {:ok, staged_stat} <- File.stat(staged),
-           :ok <- maybe_chgrp(staged, staged_stat.gid, source_stat.gid),
-           :ok <- File.chmod(staged, safe_mode),
-           {:ok, final_stat} <- File.stat(staged),
+      with {:ok, staged_stat} <-
+             observe_migration_file(File.stat(staged), "stat staged file before ownership"),
+           :ok <-
+             observe_migration_file(
+               maybe_chown(staged, staged_stat.uid, source_stat.uid),
+               "set staged file owner"
+             ),
+           {:ok, staged_stat} <-
+             observe_migration_file(File.stat(staged), "stat staged file before group"),
+           :ok <-
+             observe_migration_file(
+               maybe_chgrp(staged, staged_stat.gid, source_stat.gid),
+               "set staged file group"
+             ),
+           :ok <- observe_migration_file(File.chmod(staged, safe_mode), "set staged file mode"),
+           {:ok, final_stat} <-
+             observe_migration_file(File.stat(staged), "stat final staged file"),
            true <- same_owner_and_access?(source_stat, final_stat, safe_mode) do
         :ok
       else
@@ -891,8 +966,9 @@ defmodule Tightbeam.Homes do
   end
 
   defp unchanged_source?(source, source_stat, bytes) do
-    with {:ok, current_stat} <- File.lstat(source),
-         {:ok, current_bytes} <- File.read(source),
+    with {:ok, current_stat} <-
+           observe_migration_file(File.lstat(source), "recheck source metadata"),
+         {:ok, current_bytes} <- observe_migration_file(File.read(source), "recheck source file"),
          true <- same_credential_stat?(source_stat, current_stat),
          true <- current_bytes == bytes do
       :ok
@@ -902,12 +978,13 @@ defmodule Tightbeam.Homes do
   end
 
   defp unchanged_destination?(target, home, path, source, link_text) do
-    case File.lstat(path) do
+    case observe_migration_file(File.lstat(path), "recheck destination metadata", [:enoent]) do
       {:ok, %{type: :regular}} ->
         :already_materialized
 
       {:ok, %{type: :symlink}} ->
-        with {:ok, ^link_text} <- File.read_link(path),
+        with {:ok, ^link_text} <-
+               observe_migration_file(File.read_link(path), "recheck home link"),
              :ok <- validate_local_legacy_link(target, home, path, source, link_text) do
           :ok
         else

@@ -225,6 +225,34 @@ defmodule Tightbeam.LegacyCredentialMigrationTest do
     refute File.exists?(destination)
   end
 
+  test "a failed recovery cleanup logs the remove cause and keeps the recovered credential",
+       %{base_dir: base_dir} do
+    fixture = hd(@fixtures)
+    paths = create_linked_fixture!(base_dir, @host, fixture)
+    private_bytes = "synthetic-recovered-token"
+    stage_dir = simulate_interrupted_regular_displacement!(paths, private_bytes)
+    staged = Path.join(stage_dir, Path.basename(paths.source))
+    File.rm!(staged)
+    File.mkdir!(staged)
+    File.write!(Path.join(staged, "private-staged-entry"), "synthetic-staged-token")
+    target = %{host_config: %{base_dir: base_dir, ssh: nil}}
+
+    log =
+      capture_log(fn ->
+        assert :ok = Homes.materialize_legacy_auth_link(target, paths.home, paths.source)
+      end)
+
+    assert log =~ ~r/remove staged file failed \((?:eisdir|eperm)\)/
+    refute log =~ stage_dir
+    refute log =~ Path.basename(paths.source)
+    refute log =~ "private-staged-entry"
+    refute log =~ private_bytes
+    refute log =~ "synthetic-staged-token"
+    assert File.dir?(staged)
+    assert File.read!(paths.entry) == private_bytes
+    assert File.read!(paths.source) == fixture.bytes
+  end
+
   test "local and remote readiness restore a regular credential displaced before interruption",
        ctx do
     fixture = hd(@fixtures)
