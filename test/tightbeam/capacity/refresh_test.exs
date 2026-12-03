@@ -95,6 +95,68 @@ defmodule Tightbeam.Capacity.RefreshTest do
     refute_receive {:scheduled, _}
   end
 
+  test "a sign-in schedules the exact account and coalesces events during its read" do
+    test = self()
+    supervisor = start_supervised!(Task.Supervisor)
+    entry = %{Observation.empty() | attempted_at: @now}
+
+    refresh =
+      start_supervised!(
+        {Refresh,
+         task_supervisor: supervisor,
+         now: fn -> @now end,
+         entry: fn _ -> entry end,
+         collect: fn id, _ ->
+           send(test, {:collecting, id, self()})
+
+           receive do
+             :finish -> {:ok, entry}
+           end
+         end}
+      )
+
+    Refresh.track(refresh, ["acct_other"])
+    Refresh.account_changed(refresh, @account, :signed_in)
+    assert_receive {:collecting, @account, first}
+
+    Refresh.account_changed(refresh, @account, :resigned_same_identity)
+    Refresh.account_changed(refresh, @account, :limit_observed)
+    :sys.get_state(refresh)
+    refute_receive {:collecting, _, _}
+
+    send(first, :finish)
+    assert_receive {:collecting, @account, second}
+    assert second != first
+    send(second, :finish)
+    refute_receive {:collecting, _, _}
+  end
+
+  test "a lifecycle event respects a hold and removal clears its scheduled retry" do
+    test = self()
+    supervisor = start_supervised!(Task.Supervisor)
+    retry_at = @now + 60_000
+    entry = %{Observation.empty() | attempted_at: @now, retry_at: retry_at}
+
+    refresh =
+      start_supervised!(
+        {Refresh,
+         task_supervisor: supervisor,
+         now: fn -> @now end,
+         entry: fn id ->
+           send(test, {:checked_hold, id})
+           entry
+         end,
+         collect: fn _, _ -> flunk("provider hold must suppress lifecycle reads") end}
+      )
+
+    Refresh.account_changed(refresh, @account, :limit_observed)
+    assert_receive {:checked_hold, @account}
+    assert %{due_by_account: %{@account => ^retry_at}} = :sys.get_state(refresh)
+
+    Refresh.account_changed(refresh, @account, :removed)
+    assert %{due_by_account: %{}, timer: nil} = :sys.get_state(refresh)
+  end
+
   test "forced read under a rate-limit hold retains the previous observation" do
     supervisor = start_supervised!(Task.Supervisor)
     sample = %{observed_at: @now - 60_000}
