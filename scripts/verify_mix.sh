@@ -137,6 +137,7 @@ export TIGHTBEAM_PORT=0
 export TIGHTBEAM_BASE_DIR="$gate_marker/base"
 mkdir -p "$TIGHTBEAM_BASE_DIR"
 export TIGHTBEAM_URL=http://127.0.0.1:0
+export TIGHTBEAM_TOKEN=source-test-only
 export TIGHTBEAM_SESSION_DISCOVERY_ROOT="$gate_marker"
 export TMPDIR="$gate_marker"
 

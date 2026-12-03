@@ -98,7 +98,7 @@ defmodule Tightbeam.ExecutionSafetyIsolationTest do
       assert capture =~ "RUNS_OVERLAPPED=2\n"
       assert capture =~ "ANCESTOR_SESSION_IGNORED=1\n"
       assert capture =~ "TIGHTBEAM_URL=http://127.0.0.1:0\n"
-      refute capture =~ "TIGHTBEAM_TOKEN="
+      assert capture =~ "TIGHTBEAM_TOKEN=source-test-only\n"
       assert capture =~ "TIGHTBEAM_SESSION_DISCOVERY_ROOT=/"
       assert capture =~ "TIGHTBEAM_BASE_DIR=/"
       assert capture =~ "/base\n"

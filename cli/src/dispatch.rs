@@ -2525,7 +2525,7 @@ fn discover_with<F>(get_env: F, cwd: &Path, home_dir: &Path) -> Result<Endpoint,
 where
     F: Fn(&str) -> Option<String>,
 {
-    if let Some(endpoint) = explicit_endpoint_with(&get_env) {
+    if let Some(endpoint) = explicit_endpoint_with(&get_env)? {
         return Ok(endpoint);
     }
 
@@ -2538,21 +2538,23 @@ where
     endpoint_from_gateway_file(&path)
 }
 
-fn explicit_endpoint_with<F>(get_env: F) -> Option<Endpoint>
+fn explicit_endpoint_with<F>(get_env: F) -> Result<Option<Endpoint>, String>
 where
     F: Fn(&str) -> Option<String>,
 {
     let url = get_env("TIGHTBEAM_URL").filter(|value| !value.is_empty());
     let token = get_env("TIGHTBEAM_TOKEN").filter(|value| !value.is_empty());
-    if let (Some(base), Some(token)) = (url, token) {
-        return Some(Endpoint {
+    match (url, token) {
+        (Some(base), Some(token)) => Ok(Some(Endpoint {
             base,
             token,
             origin: Origin::Named,
-        });
+        })),
+        (None, None) => Ok(None),
+        _ => Err(
+            "explicit gateway settings require both TIGHTBEAM_URL and TIGHTBEAM_TOKEN".to_owned(),
+        ),
     }
-
-    None
 }
 
 fn discover_session_from(cwd: &Path) -> Result<Option<Endpoint>, String> {
@@ -4343,7 +4345,7 @@ pub fn run(command: Command) -> Result<(), String> {
         move || {
             if session_identity {
                 let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-                if let Some(endpoint) = explicit_endpoint_with(|name| std::env::var(name).ok()) {
+                if let Some(endpoint) = explicit_endpoint_with(|name| std::env::var(name).ok())? {
                     Ok(endpoint)
                 } else {
                     discover_session_from(&cwd)?.ok_or_else(|| identity_required(&cwd))
@@ -7866,11 +7868,10 @@ mod tests {
         ] {
             assert_eq!(
                 discover_with(|name| incomplete.get(name).cloned(), &root, &root),
-                Ok(Endpoint {
-                    base: "http://127.0.0.1:4321".to_owned(),
-                    token: "configured".to_owned(),
-                    origin: Origin::Provisioned,
-                })
+                Err(
+                    "explicit gateway settings require both TIGHTBEAM_URL and TIGHTBEAM_TOKEN"
+                        .to_owned()
+                )
             );
         }
 
@@ -8095,6 +8096,23 @@ mod tests {
                 origin: Origin::Session(ancestor.join("work").join(".tightbeam-session")),
             })
         );
+
+        for marker in [
+            r#"{"url":"https://nearest-session","token":"nearest-token"}"#,
+            "{",
+        ] {
+            fs::write(ancestor.join("work").join(".tightbeam-session"), marker).unwrap();
+            for variable in ["TIGHTBEAM_URL", "TIGHTBEAM_TOKEN"] {
+                let partial = HashMap::from([(variable.to_owned(), "explicit".to_owned())]);
+                assert_eq!(
+                    discover_with(|name| partial.get(name).cloned(), &cwd, &root),
+                    Err(
+                        "explicit gateway settings require both TIGHTBEAM_URL and TIGHTBEAM_TOKEN"
+                            .to_owned()
+                    )
+                );
+            }
+        }
 
         fs::write(ancestor.join("work").join(".tightbeam-session"), "{").unwrap();
         assert_eq!(
