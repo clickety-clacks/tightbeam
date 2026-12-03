@@ -166,7 +166,7 @@ defmodule Tightbeam.HarklightAgent do
       input.title
     ]
 
-    args = args ++ ["--type", agent_type]
+    args = if is_nil(agent_type), do: args, else: args ++ ["--type", agent_type]
     args = if input.answer_ui, do: args ++ ["--answer-ui", input.answer_ui], else: args
     args = if input.message_kind, do: args ++ ["--kind", input.message_kind], else: args
     args = if input.importance, do: args ++ ["--importance", input.importance], else: args

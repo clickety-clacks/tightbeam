@@ -75,6 +75,76 @@ defmodule Tightbeam.AssignmentCommitRefCorrectionsTest do
     assert entry.verifiedAt == correction.verifiedAt
   end
 
+  test "assignment listing omits a selected assignment with malformed mementos", %{db: db} do
+    complete = list_assignments(db)
+    assert %{assignments: [%{id: "asg_open"} = healthy, %{id: "asg_closed"}]} = complete
+    refute Map.has_key?(complete, :partial)
+    refute Map.has_key?(complete, :omissions)
+
+    corrupt_memento(db, "assignment", "asg_hidden")
+    assert list_assignments(db) == complete
+
+    corrupt_memento(db, "assignment", "asg_closed")
+
+    assert list_assignments(db) == %{
+             assignments: [healthy],
+             partial: true,
+             omissions: [%{assignment_id: "asg_closed", fields: ["mementos"]}]
+           }
+  end
+
+  test "work item listing omits a selected work item with malformed mementos", %{db: db} do
+    assert %{workItems: [%{id: "wi_other"} = healthy, %{id: "wi_history"}]} =
+             complete =
+             list_work_items(db)
+
+    refute Map.has_key?(complete, :partial)
+    refute Map.has_key?(complete, :omissions)
+    corrupt_memento(db, "work_item", "wi_history")
+
+    assert list_work_items(db) == %{
+             workItems: [healthy],
+             partial: true,
+             omissions: [%{work_item_id: "wi_history", fields: ["mementos"]}]
+           }
+  end
+
+  test "assignment listing omits a selected assignment with malformed correction commitRefs",
+       %{db: db} = ctx do
+    assert %{correction: %{id: id}} = correct(ctx, {:session, "po-owner"})
+    assert %{assignments: [healthy, %{id: "asg_closed"}]} = list_assignments(db)
+
+    :ok = DB.execute(db, "PRAGMA ignore_check_constraints=ON")
+
+    assert {:ok, _} =
+             DB.query(
+               db,
+               "UPDATE assignment_commit_ref_corrections SET commitRefs = '{' WHERE id = ?1",
+               [id]
+             )
+
+    :ok = DB.execute(db, "PRAGMA ignore_check_constraints=OFF")
+
+    assert list_assignments(db) == %{
+             assignments: [healthy],
+             partial: true,
+             omissions: [
+               %{assignment_id: "asg_closed", fields: ["commitRefCorrections.commitRefs"]}
+             ]
+           }
+  end
+
+  test "assignment and work item lists fail whole on a shared memento query error", %{db: db} do
+    assert :ok = DB.execute(db, "DROP TABLE memento_current")
+    assert_raise MatchError, fn -> list_assignments(db) end
+    assert_raise MatchError, fn -> list_work_items(db) end
+  end
+
+  test "assignment listing fails whole on a shared correction query error", %{db: db} do
+    assert :ok = DB.execute(db, "DROP TABLE assignment_commit_ref_corrections")
+    assert_raise MatchError, fn -> list_assignments(db) end
+  end
+
   test "the declared remote may be origin while the configured URL still proves it", ctx do
     origin_ref = Map.put(ref(ctx), "remote", "origin")
     call = with_param(ctx, :commit_refs, [origin_ref])
@@ -795,6 +865,41 @@ defmodule Tightbeam.AssignmentCommitRefCorrectionsTest do
       principal: {:user, "owner"},
       params: %{assignment_id: id}
     })
+  end
+
+  defp list_assignments(db) do
+    Assignments.__handle__(db, "assignments", %{
+      principal: {:user, "owner"},
+      session_key: "holder-owner",
+      params: %{state: "all"}
+    })
+  end
+
+  defp list_work_items(db) do
+    WorkItems.__handle__(db, "work-item-list", %{principal: {:user, "owner"}, params: %{}})
+  end
+
+  defp corrupt_memento(db, kind, id) do
+    assert {:ok, [[history_id]]} =
+             DB.query(
+               db,
+               """
+               INSERT INTO memento_history
+                 (recordKind, recordId, name, valueJson, byKind, byRef, identityRevision, ts)
+               VALUES (?1, ?2, 'fixture', '[]', 'user', 'owner', 'fixture', 1) RETURNING id
+               """,
+               [kind, id]
+             )
+
+    assert {:ok, _} =
+             DB.query(
+               db,
+               """
+               INSERT INTO memento_current (recordKind, recordId, name, valueJson, historyId)
+               VALUES (?1, ?2, 'fixture', '{', ?3)
+               """,
+               [kind, id, history_id]
+             )
   end
 
   defp seed_database!(db) do

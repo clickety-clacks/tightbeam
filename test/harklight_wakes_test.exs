@@ -1,6 +1,8 @@
 defmodule Tightbeam.HarklightWakesTest do
   use Tightbeam.TestCase, async: false
 
+  import ExUnit.CaptureLog
+
   alias Tightbeam.{
     DB,
     Ephemeral,
@@ -19,7 +21,6 @@ defmodule Tightbeam.HarklightWakesTest do
     Org,
     Placement,
     SchedulerMisses,
-    SessionCustodyTransfer,
     TurnLifecycle,
     Wakes
   }
@@ -1194,7 +1195,10 @@ defmodule Tightbeam.HarklightWakesTest do
     refute_received {:receipt, _}
   end
 
-  test "legacy Agent Progress settles as Progress and routes replies across updates", %{db: db, call: call} do
+  test "legacy Agent Progress settles as Progress and routes replies across updates", %{
+    db: db,
+    call: call
+  } do
     assert_progress_send(db, call, "fyi", {"unknown option --local", 2})
   end
 
@@ -1202,12 +1206,120 @@ defmodule Tightbeam.HarklightWakesTest do
     db: db,
     call: call
   } do
-    capabilities = JSON.encode!(%{
-      "cli_features" => %{"progress_kind" => true},
-      "progress_wire" => "legacy"
-    })
+    capabilities =
+      JSON.encode!(%{
+        "cli_features" => %{"progress_kind" => true},
+        "progress_wire" => "legacy"
+      })
 
     assert_progress_send(db, call, "progress", {capabilities, 0})
+  end
+
+  test "progress send forwards message fields and returns the Agent prepare refusal", %{
+    db: db,
+    call: call
+  } do
+    base = %{
+      harklight_session: "new",
+      sender_id: "sender",
+      title: "Question",
+      importance: "high",
+      progress: 42,
+      progress_stage: " Review "
+    }
+
+    cases = [
+      {%{message_type: "request"}, ["--type", "request"], []},
+      {%{message_kind: "progress"}, ["--kind", "progress"], []},
+      {%{message_type: "fyi", choices: ["Proceed"]}, ["--type", "fyi"], ["--choice", "Proceed"]},
+      {%{answer_ui: "cover.json"}, ["--answer-ui", "cover.json"], []},
+      {%{message_type: "request", choices: ["Proceed"], reply: true}, ["--type", "request"],
+       ["--choice", "Proceed"]}
+    ]
+
+    reason = "Harklight refused the supplied combination"
+
+    for {fields, message_args, choices} <- cases do
+      reply = if fields[:reply], do: ["--reply"], else: []
+
+      runner = fn
+        ["journal-id"] ->
+          {JSON.encode!(%{"kind" => "journal", "journal_id" => "journal-1"}), 0}
+
+        ["send", "--prepare", "--op-id", key | args] ->
+          assert args ==
+                   ["--session", "new", "--sender-id", "sender", "--title", "Question"] ++
+                     message_args ++
+                     ["--importance", "high"] ++
+                     reply ++
+                     ["--progress", "42", "--progress-stage", " Review "] ++ choices
+
+          {JSON.encode!(%{
+             "kind" => "refused",
+             "operation" => "send",
+             "op_id" => key,
+             "error" => "invalid_field",
+             "reason" => reason
+           }), 2}
+      end
+
+      assert %{outcome: "refused", code: "invalid_field", reason: ^reason} =
+               HarklightSend.send_request(db, %{call | params: Map.merge(base, fields)},
+                 runner: runner
+               )
+    end
+  end
+
+  test "progress send retains answer UI conflicts with choices and reply", %{db: db, call: call} do
+    base = %{
+      harklight_session: "new",
+      sender_id: "sender",
+      title: "Question",
+      message_type: "request",
+      answer_ui: "cover.json"
+    }
+
+    for progress <- [%{}, %{progress: 42, progress_stage: "Review"}],
+        {controls, conflict} <- [
+          {%{choices: ["Proceed"]}, "--choices-json"},
+          {%{reply: true}, "--reply"},
+          {%{choices: ["Proceed"], reply: true}, "--choices-json and --reply"}
+        ] do
+      params = base |> Map.merge(progress) |> Map.merge(controls)
+
+      reason =
+        "--answer-ui carries its own inputs: remove #{conflict}, or drop --answer-ui and use --choices-json/--reply"
+
+      assert %{
+               outcome: "failed",
+               code: "harklight_answer_ui_has_answer_controls",
+               reason: ^reason
+             } =
+               HarklightSend.send_request(db, %{call | params: params},
+                 runner: fn _ -> flunk("conflicting answer controls reached the Agent") end
+               )
+    end
+  end
+
+  test "progress send still checks percent, stage and type presence before preparing", %{
+    db: db,
+    call: call
+  } do
+    params = %{harklight_session: "new", sender_id: "sender", title: "Update"}
+
+    for fields <- [
+          %{progress: 101, progress_stage: "Review"},
+          %{progress: 42},
+          %{progress: 42, progress_stage: " "},
+          %{progress_stage: "Review"},
+          %{progress_note: "Review"},
+          %{message_type: "progress"}
+        ] do
+      assert %{outcome: "failed", code: "invalid_harklight_progress"} =
+               HarklightSend.send_request(db, %{call | params: Map.merge(params, fields)},
+                 runner: fn _ -> flunk("invalid progress reached the Agent") end
+               )
+    end
   end
 
   defp assert_progress_send(db, call, agent_type, capabilities) do
@@ -1655,7 +1767,7 @@ defmodule Tightbeam.HarklightWakesTest do
     successor_key = successor.session_key
 
     assert %{"eventId" => _} =
-             SessionCustodyTransfer.handle(db, %{
+             Tightbeam.Gateway.handlers(%{db: db})["session-custody-transfer"].(%{
                principal: {:user, "owner"},
                params: %{
                  from_session_key: origin_key,
@@ -1698,7 +1810,7 @@ defmodule Tightbeam.HarklightWakesTest do
     successor = follower_session(db, main, "agent:feed:successor")
 
     assert %{"eventId" => _} =
-             SessionCustodyTransfer.handle(db, %{
+             Tightbeam.Gateway.handlers(%{db: db})["session-custody-transfer"].(%{
                principal: {:user, "owner"},
                params: %{
                  from_session_key: session.session_key,
@@ -2849,7 +2961,8 @@ defmodule Tightbeam.HarklightWakesTest do
     assert_receive {:retried, ^op_id}, @manager_event_bound_ms
     assert_receive {:refused_sql, ^pause_query}, @manager_event_bound_ms
 
-    assert_receive {:send_recovery, %{retry_ms: next_delay}, %{trigger: :retry, outcome: :failed}},
+    assert_receive {:send_recovery, %{retry_ms: next_delay},
+                    %{trigger: :retry, outcome: :failed}},
                    @manager_event_bound_ms
 
     assert next_delay > delay
@@ -8257,15 +8370,20 @@ defmodule Tightbeam.HarklightWakesTest do
 
     test "a bulk retry settles when startup #{description}", %{db: db} do
       parent = self()
+
       listener = fn _, _, _ ->
         send(parent, :listener_launched)
         receive do: (:hold -> :ok)
       end
 
       assert {:ok, _} =
-               DB.query(db, "UPDATE harklight_wake_handles SET state='complete' WHERE handle=?1", [
-                 @handle
-               ])
+               DB.query(
+                 db,
+                 "UPDATE harklight_wake_handles SET state='complete' WHERE handle=?1",
+                 [
+                   @handle
+                 ]
+               )
 
       proxy = start_supervised!({BlockedRetryMessagesDB, {db, self()}})
       manager = start_supervised!({HarklightWakes, db: proxy, listener: listener})
@@ -9743,6 +9861,132 @@ defmodule Tightbeam.HarklightWakesTest do
                    correlated_change_frame(command, op, "chat-entry")
                  end
                )
+    end
+  end
+
+  test "settlement logs the database failure class without the supplied operation ID", %{
+    db: db,
+    call: call
+  } do
+    proxy = start_supervised!({RefusingHarklightDB, {db, self()}})
+    marker = "private-operation-id"
+    query = "json_extract(payload,'$.operation_kind')='action'"
+    error = %MatchError{term: {:error, "no such table: " <> marker}}
+    assert :ok = GenServer.call(proxy, {:refuse, query, error})
+
+    log =
+      capture_log(fn ->
+        assert %{
+                 outcome: "failed",
+                 code: "harklight_operation_lookup_unavailable",
+                 reason: "Tightbeam could not check the saved operation ID. No operation was run."
+               } =
+                 HarklightSend.settle(proxy, %{call | params: %{op_id: marker}},
+                   runner: fn _ -> flunk("settlement ran after the database failure") end
+                 )
+      end)
+
+    assert_received {:refused_sql, ^query}
+    assert log =~ "native action settlement lookup failed (sqlite_missing_table)"
+    refute log =~ marker
+  end
+
+  test "settlement logs a SQLite step failure without the invalid stored payload", %{
+    db: db,
+    call: call
+  } do
+    marker = "private-malformed-journal-payload"
+
+    assert {:ok, []} =
+             DB.query(db, "UPDATE harklight_send_operations SET payload=?1 WHERE opId=?2", [
+               marker,
+               @send_op
+             ])
+
+    log =
+      capture_log(fn ->
+        assert %{
+                 outcome: "failed",
+                 code: "harklight_operation_lookup_unavailable",
+                 reason: "Tightbeam could not check the saved operation ID. No operation was run."
+               } =
+                 HarklightSend.settle(db, %{call | params: %{op_id: @send_op}},
+                   runner: fn _ -> flunk("settlement ran after the SQLite step failure") end
+                 )
+      end)
+
+    assert log =~ "native action settlement lookup failed (sqlite_malformed_json)"
+    refute log =~ marker
+    refute log =~ @send_op
+  end
+
+  test "automatic recovery logs a redacted pause lookup failure and keeps the send pending", %{
+    db: db,
+    call: call
+  } do
+    send_call = %{
+      call
+      | params: %{
+          harklight_session: @handle,
+          message_type: "fyi",
+          title: "Update",
+          sender_id: "sender"
+        }
+    }
+
+    assert %{outcome: "outcome_unknown", op_id: op_id} =
+             HarklightSend.send_request(db, send_call,
+               runner: lifecycle_runner(db, unknown: true)
+             )
+
+    proxy = start_supervised!({RefusingHarklightDB, {db, self()}})
+    query = "SELECT diagnostic FROM harklight_operation_pauses"
+    marker = "private-pause-table"
+    error = %MatchError{term: {:error, "no such table: " <> marker}}
+    assert :ok = GenServer.call(proxy, {:refuse, query, error})
+
+    log =
+      capture_log(fn ->
+        assert {:error, {"harklight_recovery_state_unavailable", ^op_id}} =
+                 HarklightSend.recover_pending(proxy,
+                   runner: fn _ -> flunk("recovery retried after the pause lookup failure") end
+                 )
+      end)
+
+    assert_received {:refused_sql, ^query}
+    assert %{state: "pending"} = HarklightLifecycle.lookup(db, op_id)
+    assert log =~ "recovery pause lookup failed (sqlite_missing_table)"
+    refute log =~ marker
+  end
+
+  test "message lookup logs the safe refusal or exception class and retains its failure", %{
+    db: db,
+    call: call
+  } do
+    params = %{message_id: "raw-message", handle: @handle}
+    marker = "private-message-content"
+
+    for {lookup, diagnostic} <- [
+          {
+            fn -> frame(%{kind: "refused", operation: "unexpected", error: marker}, 2) end,
+            "missing or mismatched refusal frame, exit status 2"
+          },
+          {fn -> raise marker end, "message lookup runner failed (RuntimeError)"}
+        ] do
+      log =
+        capture_log(fn ->
+          assert %{
+                   outcome: "failed",
+                   code: "harklight_message_lookup_failed",
+                   reason: "The command did not run: harklight_message_lookup_failed."
+                 } =
+                   HarklightSend.change_request(db, %{call | params: params}, "retract",
+                     runner: fn ["message-get", "--item-id", "raw-message"] -> lookup.() end
+                   )
+        end)
+
+      assert log =~ diagnostic
+      refute log =~ marker
     end
   end
 
