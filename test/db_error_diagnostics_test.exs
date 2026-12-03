@@ -1,7 +1,7 @@
 defmodule Tightbeam.DBErrorDiagnosticsTest do
   use Tightbeam.TestCase, async: false
 
-  alias Tightbeam.{DB, Ledger, Model, Org}
+  alias Tightbeam.{DB, Dispatch, DispatchAudit, Ledger, Model, Org}
 
   @secret "tbs_synthetic_test_secret"
   @private_text "unlabelled private message"
@@ -11,7 +11,9 @@ defmodule Tightbeam.DBErrorDiagnosticsTest do
       text = IO.chardata_to_string(message)
 
       if String.starts_with?(text, [
-           "dispatch audit could not be recorded:",
+           "dispatch audit could not be recorded",
+           "dispatch audit callback failed:",
+           "1 dispatch audits could not be recorded:",
            "post-commit handoff transport failed:",
            "turn "
          ]) do
@@ -82,6 +84,79 @@ defmodule Tightbeam.DBErrorDiagnosticsTest do
     refute summary =~ @private_text
     refute summary =~ "private_handoff"
     refute summary =~ "invalid_destination"
+  end
+
+  test "a failed primary transaction audit keeps the write and logs a safe cause", %{db: db} do
+    :ok = DB.execute(db, "CREATE TABLE audit_target (id INTEGER)")
+    fail_event_writes!(db)
+
+    dispatch!(db, "post", fn _ ->
+      assert {:ok, :kept} =
+               DB.transaction(db, fn txn ->
+                 DB.Txn.q(txn, "INSERT INTO audit_target (id) VALUES (1)")
+                 :kept
+               end)
+
+      %{kept: true}
+    end)
+
+    assert_receive {:diagnostic_log, ^db,
+                    "dispatch audit could not be recorded in primary transaction: " <> summary},
+                   5_000
+
+    assert_safe_sqlite_cause(summary)
+    assert {:ok, [[1]]} = DB.query(db, "SELECT id FROM audit_target")
+  end
+
+  test "a failed dispatch audit callback logs no call arguments", %{db: db} do
+    fail_event_writes!(db)
+    dispatch!(db, "attests", fn _ -> %{kept: true} end)
+
+    assert_receive {:diagnostic_log, ^db, "dispatch audit callback failed: " <> summary}, 5_000
+    assert_safe_sqlite_cause(summary)
+  end
+
+  test "a failed batch audit keeps the tagged reason without its contents", %{db: db} do
+    audit = start_supervised!({DispatchAudit, db})
+    :sys.get_state(audit)
+
+    assert :ok =
+             DispatchAudit.record(db, "attests", fn _txn ->
+               exit({:shutdown, {@private_text, @secret}})
+             end)
+
+    assert_receive {:diagnostic_log, ^audit,
+                    "1 dispatch audits could not be recorded: " <> summary},
+                   5_000
+
+    assert summary =~ "exit shutdown: process shut down"
+    refute summary =~ @private_text
+    refute summary =~ @secret
+  end
+
+  defp fail_event_writes!(db) do
+    :ok =
+      DB.execute(db, """
+      CREATE TRIGGER fail_audit BEFORE INSERT ON events
+      BEGIN SELECT RAISE(ABORT, 'UNIQUE constraint failed: #{@private_text} token=#{@secret}'); END
+      """)
+  end
+
+  defp dispatch!(db, verb, handler) do
+    assert {:ok, %{kept: true}} =
+             Dispatch.dispatch(db, %{verb => handler}, %{
+               verb: verb,
+               origin: "process:audit-diagnostic",
+               principal: {:process, "audit-diagnostic"},
+               session_key: nil,
+               params: %{text: @private_text, token: @secret}
+             })
+  end
+
+  defp assert_safe_sqlite_cause(summary) do
+    assert summary =~ "Tightbeam.DB.Error: unique constraint failed"
+    refute summary =~ @private_text
+    refute summary =~ @secret
   end
 
   test "an abandoned turn recovery records its exception without the secret", %{db: db} do

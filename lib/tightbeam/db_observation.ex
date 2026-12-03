@@ -285,7 +285,11 @@ defmodule Tightbeam.DBObservation do
         :ok
     end
   rescue
-    _ -> Logger.warning("dispatch audit could not be recorded in primary transaction")
+    error ->
+      Logger.warning(
+        "dispatch audit could not be recorded in primary transaction: " <>
+          ErrorDiagnostic.log_summary(:error, error)
+      )
   end
 
   def server(envelope, sqlite_budget, fun) do

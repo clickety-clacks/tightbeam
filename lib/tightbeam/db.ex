@@ -1378,11 +1378,12 @@ defmodule Tightbeam.DB do
     {:noreply, state}
   end
 
-  defp audit_failure_summary(%CallbackFailure{kind: kind, diagnostic: diagnostic}) do
+  @doc false
+  def audit_failure_summary(%CallbackFailure{kind: kind, diagnostic: diagnostic}) do
     ErrorDiagnostic.log_summary(kind, get_in(diagnostic, ["cause", "reason"]))
   end
 
-  defp audit_failure_summary(error), do: ErrorDiagnostic.log_summary(:error, error)
+  def audit_failure_summary(error), do: ErrorDiagnostic.log_summary(:error, error)
 
   @impl true
   def handle_info({:DOWN, monitor, :process, owner, _reason}, %{reference_fences: fences} = state) do
