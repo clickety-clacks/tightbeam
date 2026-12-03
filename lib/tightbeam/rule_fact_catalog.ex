@@ -305,6 +305,11 @@ defmodule Tightbeam.RuleFactCatalog do
   def tagged(tag, facts \\ @facts),
     do: for(%{family: :rule, tags: tags} = fact <- facts, tag in tags, do: fact.path)
 
+  @doc "The rule facts whose value comes from `source`, in declaration order."
+  @spec sourced(String.t(), [map()]) :: [String.t()]
+  def sourced(source, facts \\ @facts),
+    do: for(%{family: :rule, source: ^source} = fact <- facts, do: fact.path)
+
   @doc "`Tightbeam.RuleRuntime`'s row-commit domains: each row_commit fact to its domains."
   @spec row_commit_domains([map()]) :: %{String.t() => [String.t()]}
   def row_commit_domains(facts \\ @facts) do

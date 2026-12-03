@@ -159,6 +159,8 @@ defmodule Tightbeam.Rules do
   # The public rule facts and their types, derived from the rule-fact catalog
   # (priv/rule_facts.json); each fact's value is computed by compute_fact.
   @facts Tightbeam.RuleFactCatalog.rule_fact_types()
+  # The facts read from the wait context rather than computed here.
+  @wait_context_facts Tightbeam.RuleFactCatalog.sourced("wait_context")
   @operators ~w(eq ne gt gte lt lte in not_in)
   # Admitted only while role-scoped rules are switched on.
   @subtree_operators ~w(contains)
@@ -4337,10 +4339,7 @@ defmodule Tightbeam.Rules do
   end
 
   defp compute_fact(fact, _db, call, cache)
-       when fact in ~w(wait.obligation_matches wait.admitted wait.after_turn_eligible
-                      wait.coverage_valid wait.continuation_state wait.recognized
-                      wait.declaration_complete wait.verification_accountable
-                      wait.verification_state resolver.open resolver.owed_by_other) do
+       when fact in @wait_context_facts do
     # Only the bound, checked wake snapshot supplies these facts. Missing context
     # remains nil (including for ne), never an invented negative observation.
     {get_in(call, [:policy_context, :wait_facts, fact]), cache}
