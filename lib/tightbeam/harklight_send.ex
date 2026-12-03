@@ -3,6 +3,7 @@ defmodule Tightbeam.HarklightSend do
 
   alias Tightbeam.{
     DB,
+    HarklightAgent,
     HarklightFailures,
     HarklightItemIds,
     HarklightLifecycle,
@@ -132,7 +133,14 @@ defmodule Tightbeam.HarklightSend do
          {:ok, journal_id} <- journal_id(runner),
          agent_type = agent_message_type(input.message_type, runner),
          {:ok, prepared} <-
-           invoke(runner, prepare_args(input, targets, op_id, agent_type), "prepared", op_id) do
+           invoke(
+             runner,
+             HarklightAgent.send_args(
+               {:prepare, input, server_supersedes(targets), op_id, agent_type}
+             ),
+             "prepared",
+             op_id
+           ) do
       prepare_and_execute(db, call, input, targets, prepared, op_id, journal_id, runner, opts)
     else
       {:internal_error, operation, request_id} ->
@@ -190,7 +198,7 @@ defmodule Tightbeam.HarklightSend do
   defp send_prepared(_runner, _op_id, %{"kind" => "committed"} = result), do: {:ok, result}
 
   defp send_prepared(runner, op_id, _prepared) do
-    invoke(runner, ["send", "--execute", "--op-id", op_id], "committed", op_id, change: true)
+    invoke(runner, HarklightAgent.send_args({:execute, op_id}), "committed", op_id, change: true)
   end
 
   defp send_payload(request, files, decision_request_id, unresolved) do
@@ -434,7 +442,7 @@ defmodule Tightbeam.HarklightSend do
   defp settle_unrecorded(_call, message, op_id, opts) do
     with {:uuid, true} <- {:uuid, is_binary(op_id) and Regex.match?(@uuid4, op_id)},
          {:ok, runner} <- runner(opts) do
-      case invoke(runner, ["retry", "--op-id", op_id], "committed", op_id,
+      case invoke(runner, HarklightAgent.retry_args(op_id), "committed", op_id,
              change: true,
              operations: ["send", "revise", "retract", "progress"]
            ) do
@@ -513,7 +521,7 @@ defmodule Tightbeam.HarklightSend do
                  HarklightFailures.guarded_attempt(db, op_id, mode, fn ->
                    invoke(
                      runner,
-                     ["retry", "--op-id", op_id, "--journal-id", journal_id],
+                     HarklightAgent.retry_args(op_id, journal_id),
                      "committed",
                      op_id,
                      operations: ["send"],
@@ -686,7 +694,7 @@ defmodule Tightbeam.HarklightSend do
          {:ok, args} <- change_args(command, call.params, Map.put(record, :item_id, item_id)),
          {:ok, journal_id} <- journal_id(runner) do
       op_id = Id.uuid4()
-      request = args ++ ["--op-id", op_id]
+      request = HarklightAgent.operation_args(args, op_id)
       stored_command = if command == "progress", do: "revise", else: command
       in_reply_to = call.params[:in_reply_to]
 
@@ -885,19 +893,8 @@ defmodule Tightbeam.HarklightSend do
   defp change_args("progress", p, record) do
     if Enum.all?(Map.keys(p), &(&1 in ~w(message_id percent stage note)a)) and
          valid_progress?(p[:percent], p[:stage], p[:note]) do
-      args = [
-        "progress",
-        "--session",
-        record.handle,
-        "--request",
-        record.item_id,
-        "--percent",
-        to_string(p.percent),
-        "--stage",
-        p.stage
-      ]
-
-      {:ok, if(is_nil(p[:note]), do: args, else: args ++ ["--note", p.note])}
+      {:ok,
+       HarklightAgent.progress_args(record.handle, record.item_id, p.percent, p.stage, p[:note])}
     else
       {:error, "invalid_harklight_progress"}
     end
@@ -906,8 +903,7 @@ defmodule Tightbeam.HarklightSend do
   defp change_args("retract", params, record) do
     if Enum.all?(Map.keys(params), &(&1 in [:message_id, :handle, :in_reply_to])) and
          valid_reply_target?(params[:in_reply_to]),
-       do:
-         {:ok, reply_target_args(["retract", "--item-id", record.item_id], params[:in_reply_to])},
+       do: {:ok, HarklightAgent.retract_args(record.item_id, params[:in_reply_to])},
        else: {:error, "invalid_harklight_retract"}
   end
 
@@ -925,20 +921,7 @@ defmodule Tightbeam.HarklightSend do
          p[:clear_choices] in [nil, false, true] and
          not (p[:clear_choices] == true and choices != []) and
          valid_reply_target?(p[:in_reply_to]) do
-      args = [
-        "revise",
-        "--item-id",
-        record.item_id,
-        "--base-revision",
-        to_string(p.base_revision),
-        "--title",
-        p.title
-      ]
-
-      args = if p[:body], do: args ++ ["--body", p.body], else: args
-      args = if p[:clear_choices], do: args ++ ["--clear-choices"], else: args
-      args = reply_target_args(args, p[:in_reply_to])
-      {:ok, Enum.reduce(choices, args, fn choice, acc -> acc ++ ["--choice", choice] end)}
+      {:ok, HarklightAgent.revise_args(record.item_id, p, choices)}
     else
       {:error, "invalid_harklight_revise"}
     end
@@ -947,15 +930,12 @@ defmodule Tightbeam.HarklightSend do
   defp valid_reply_target?(nil), do: true
   defp valid_reply_target?(entry), do: is_binary(entry) and String.trim(entry) != ""
 
-  defp reply_target_args(args, nil), do: args
-  defp reply_target_args(args, entry), do: args ++ ["--in-reply-to", entry]
-
   defp change_item_id(_db, _runner, %{request: %{"protocol" => 2}, message_id: id}), do: {:ok, id}
 
   defp change_item_id(db, runner, %{request: %{"message" => %{"message_id" => _}}} = record) do
     if HarklightItemIds.enabled?() do
       with {:ok, item_id} <- HarklightItemIds.resolve(db, record),
-           {:ok, message} <- read_change_item(runner, ["message-get", "--item-id", item_id]) do
+           {:ok, message} <- read_change_item(runner, HarklightAgent.message_get_args(item_id)) do
         if message["item_id"] == item_id and message["sender"] == record.sender_id and
              message["session"] in [nil, record.handle],
            do: {:ok, item_id},
@@ -968,7 +948,7 @@ defmodule Tightbeam.HarklightSend do
 
   defp change_item_id(_db, runner, %{unrecorded: true} = record) do
     with {:ok, message} <-
-           read_change_item(runner, ["message-get", "--item-id", record.message_id]) do
+           read_change_item(runner, HarklightAgent.message_get_args(record.message_id)) do
       if message["item_id"] == record.message_id and message["session"] == record.handle,
         do: {:ok, message["item_id"]},
         else: {:error, {:refused, "harklight_session_mismatch"}}
@@ -982,13 +962,7 @@ defmodule Tightbeam.HarklightSend do
          %{request: %{"message" => %{"message_id" => legacy_id}}} = record
        ) do
     with {:ok, message} <-
-           read_change_item(runner, [
-             "message-get",
-             "--sender-id",
-             record.sender_id,
-             "--message-id",
-             legacy_id
-           ]) do
+           read_change_item(runner, HarklightAgent.message_get_args(record.sender_id, legacy_id)) do
       if message["session"] == record.handle and message["sender"] == record.sender_id,
         do: {:ok, message["item_id"]},
         else: {:error, "harklight_result_mismatch"}
@@ -1033,7 +1007,7 @@ defmodule Tightbeam.HarklightSend do
 
   @doc false
   def journal_id(runner) do
-    with {output, 0} <- runner.(["journal-id"]),
+    with {output, 0} <- runner.(HarklightAgent.journal_id_args()),
          {:ok, %{"kind" => "journal", "journal_id" => id}} <- JSON.decode(output),
          true <- is_binary(id) and id != "" do
       {:ok, id}
@@ -1054,7 +1028,7 @@ defmodule Tightbeam.HarklightSend do
        when is_binary(id) and is_binary(item) do
     invoke_change(
       runner,
-      ["retry", "--op-id", key, "--journal-id", id],
+      HarklightAgent.retry_args(key, id),
       key,
       item,
       command,
@@ -1071,7 +1045,7 @@ defmodule Tightbeam.HarklightSend do
     case invoke(runner, args, "committed", op_id,
            operations: [command],
            change: true,
-           journal_id: retry_journal_id(args)
+           journal_id: HarklightAgent.retry_journal_id(args)
          ) do
       {:ok,
        %{"response" => %{"message" => %{"item_id" => ^item_id, "revision" => revision}}} =
@@ -1234,11 +1208,13 @@ defmodule Tightbeam.HarklightSend do
     progress = params[:progress]
     stage = params[:progress_stage]
     note = params[:progress_note]
+
     message_type =
       case params[:message_type] do
         type when type in [nil, "fyi"] and not is_nil(progress) -> "progress"
         type -> type
       end
+
     message_kind = params[:message_kind]
     importance = params[:importance]
     stake = params[:stake]
@@ -1258,13 +1234,11 @@ defmodule Tightbeam.HarklightSend do
 
       not (session == "new" or (is_binary(session) and Regex.match?(@uuid4, session))) ->
         {:error, "invalid_harklight_send"}
-
       not (is_binary(sender) and sender != "" and is_binary(title) and title != "") ->
         {:error, "invalid_harklight_send"}
 
       not (is_nil(body) or is_binary(body)) or not (is_nil(vendor) or is_binary(vendor)) ->
         {:error, "invalid_harklight_send"}
-
       not (is_list(choices) and Enum.all?(choices, &(is_binary(&1) and &1 != ""))) ->
         {:error, "invalid_harklight_send"}
 
@@ -1388,50 +1362,10 @@ defmodule Tightbeam.HarklightSend do
   defp type_label("fyi"), do: "FYI"
   defp type_label("request"), do: "Request"
 
-  defp prepare_args(input, targets, op_id, agent_type) do
-    args = [
-      "send",
-      "--prepare",
-      "--op-id",
-      op_id,
-      "--session",
-      input.session,
-      "--sender-id",
-      input.sender,
-      "--title",
-      input.title
-    ]
-
-    args = args ++ ["--type", agent_type]
-    args = if input.answer_ui, do: args ++ ["--answer-ui", input.answer_ui], else: args
-    args = if input.message_kind, do: args ++ ["--kind", input.message_kind], else: args
-    args = if input.importance, do: args ++ ["--importance", input.importance], else: args
-    args = if input.stake, do: args ++ ["--stake", input.stake], else: args
-    args = if input.by_when, do: args ++ ["--by-when", input.by_when], else: args
-    args = if input.reply, do: args ++ ["--reply"], else: args
-    args = if input.body, do: args ++ ["--body", input.body], else: args
-
-    args =
-      if is_nil(input.progress),
-        do: args,
-        else:
-          args ++
-            ["--progress", to_string(input.progress), "--progress-stage", input.progress_stage]
-
-    args =
-      if is_nil(input.progress_note),
-        do: args,
-        else: args ++ ["--progress-note", input.progress_note]
-
-    args = Enum.reduce(input.choices, args, fn choice, acc -> acc ++ ["--choice", choice] end)
-    args = Enum.reduce(input.files, args, fn file, acc -> acc ++ ["--file", file] end)
-    Enum.reduce(server_supersedes(targets), args, fn id, acc -> acc ++ ["--supersedes", id] end)
-  end
-
   # Choose the syntax before preparing the operation. An older Agent can
   # still deliver Progress using the established carrier.
   defp agent_message_type("progress", runner) do
-    with {output, 0} <- runner.(["capabilities", "--local"]),
+    with {output, 0} <- runner.(HarklightAgent.capabilities_args()),
          {:ok, %{"cli_features" => %{"progress_kind" => true}}} <- JSON.decode(output) do
       "progress"
     else
@@ -1616,23 +1550,12 @@ defmodule Tightbeam.HarklightSend do
   end
 
   @doc false
-  def runner(opts) do
-    case Keyword.get(opts, :runner) do
-      fun when is_function(fun, 1) ->
-        {:ok, fun}
-
-      nil ->
-        case System.find_executable("harklight-agent") do
-          nil -> {:error, "harklight_cli_missing"}
-          executable -> {:ok, fn args -> System.cmd(executable, args, stderr_to_stdout: true) end}
-        end
-    end
-  end
+  def runner(opts), do: HarklightAgent.runner(opts, "harklight_cli_missing")
 
   @doc false
   def recover_action(runner, [command | _] = args, op_id, journal, target) do
     opts = [operations: [command], journal_id: journal, change: true, exact_refusal: true]
-    retry = ["retry", "--op-id", op_id, "--journal-id", journal]
+    retry = HarklightAgent.retry_args(op_id, journal)
 
     response =
       case invoke(runner, retry, "committed", op_id, opts) do
@@ -1725,9 +1648,6 @@ defmodule Tightbeam.HarklightSend do
 
       {:error, "harklight_cli_failed", reason, if(change?, do: "outcome_unknown", else: "failed")}
   end
-
-  defp retry_journal_id(["retry", "--op-id", _key, "--journal-id", id]), do: id
-  defp retry_journal_id(_args), do: nil
 
   defp result_frames(output) do
     output

@@ -3,10 +3,10 @@ defmodule Tightbeam.Harness.ClaudeFoldedPrompt do
 
   alias Tightbeam.Harness.{AdapterPatch, Support}
 
-  @version "0.81.0"
+  @version "0.102.0"
   @package "claude-agent-acp"
   @bundle "acp-agent.js"
-  @result_anchor "const isAutonomousResult = message.origin != null && AUTONOMOUS_RESULT_ORIGINS.has(message.origin.kind);"
+  @result_anchor "const isAutonomousResult = startedByClaudeCode && !answersPendingPrompt(message);"
   @idle_anchor "// Turn-over is when a title may have landed or become"
   @helper_anchor "const findUnsettledTurn = (uuid) => (session.turnQueue ?? []).find((t) => t.promptUuid === uuid && !t.settled);"
 

@@ -8,9 +8,9 @@ defmodule Tightbeam.Harness.Claude do
   alias Tightbeam.Harness.{ClaudeCli, Support}
   alias Tightbeam.Model
 
-  # ACP 0.81.0 pins Claude Agent SDK 0.3.280, the first pinned CLI version that
-  # meets Anthropic's 2.1.280 minimum for Opus 5.5.
-  @adapter_version "0.81.0"
+  # ACP 0.102.0 pins Claude Agent SDK 0.3.321, which bundles Claude Code
+  # 2.1.321 with Fable 5.2 support.
+  @adapter_version "0.102.0"
   @adapter_package "claude-agent-acp"
   @adapter_bundle "acp-agent.js"
   @warm_timeout_ms 30_000

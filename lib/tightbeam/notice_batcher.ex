@@ -11,7 +11,7 @@ defmodule Tightbeam.NoticeBatcher do
   wake is never rewritten merely because it became a batch member.
   """
 
-  alias Tightbeam.{DB, EventLog, Gateway, Harness, Org, SubmissionSize, Wakes}
+  alias Tightbeam.{DB, EventLog, Gateway, Harness, Org, RetiredEffortWakes, SubmissionSize, Wakes}
   alias Tightbeam.DB.Txn
   alias Tightbeam.NoticeProgress
 
@@ -837,8 +837,7 @@ defmodule Tightbeam.NoticeBatcher do
       WHERE w.state='pending' AND w.consumer='prompt' AND w.digest=0
         #{candidates}
         AND COALESCE(w.deliveryRule,'')<>'turn-boundary-digest r1'
-        AND COALESCE(w.obligationRef,'') NOT LIKE 'effort-holder-prod:%'
-        AND COALESCE(w.prompt,'') NOT LIKE 'Effort check-in % expired after 24 hours%'
+        AND #{RetiredEffortWakes.retired_prompt_sql(:exclude, "w")}
         AND (w.conditionKind IS NULL OR w.firedAt IS NOT NULL)
         AND (w.waitMode IS NULL OR w.recognitionAt IS NOT NULL)
         AND (w.dueAt<=?1 OR w.firedAt IS NOT NULL OR w.recognitionAt IS NOT NULL)

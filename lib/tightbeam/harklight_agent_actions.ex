@@ -3,6 +3,7 @@ defmodule Tightbeam.HarklightAgentActions do
 
   alias Tightbeam.{
     DB,
+    HarklightAgent,
     HarklightFailures,
     HarklightLifecycle,
     HarklightMessageView,
@@ -88,8 +89,7 @@ defmodule Tightbeam.HarklightAgentActions do
          body
        )
        when is_binary(item) and is_binary(entry) do
-    {:ok, {:reply, item, entry, body},
-     ["reply", "--item-id", item, "--in-reply-to", entry, "--body", body]}
+    {:ok, {:reply, item, entry, body}, HarklightAgent.reply_args(item, entry, body)}
   end
 
   defp action(
@@ -100,7 +100,7 @@ defmodule Tightbeam.HarklightAgentActions do
        when is_binary(item) do
     case terminal do
       %{"state" => "answered", "at_ms" => at} when is_integer(at) ->
-        {:ok, {:result, item, at, status}, ["result", "--item-id", item, "--status", status]}
+        {:ok, {:result, item, at, status}, HarklightAgent.result_args(item, status)}
 
       _ ->
         {:error, "harklight_action_unsupported"}
@@ -183,7 +183,7 @@ defmodule Tightbeam.HarklightAgentActions do
   end
 
   defp run_operation(db, call, runner, command, target, argv, handle, event, op_id) do
-    args = argv ++ ["--op-id", op_id]
+    args = HarklightAgent.operation_args(argv, op_id)
 
     input = %{
       "operation_kind" => "action",

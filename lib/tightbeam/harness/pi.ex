@@ -536,7 +536,7 @@ defmodule Tightbeam.Harness.Pi do
 
   @doc false
   def typed_turn_failures_enabled?,
-    do: Application.get_env(:tightbeam, :pi_typed_turn_failures_enabled, false)
+    do: Tightbeam.FeatureFlags.read(:pi_typed_turn_failures_enabled)
 
   @impl true
   def ensure_adapter(target) do
