@@ -5,6 +5,8 @@ defmodule Tightbeam.Capacity.Service do
   alias Tightbeam.Capacity.{Collector, ReadPolicy, Refresh, Store, View}
   alias Tightbeam.Harness.{CapacityProbe, Support}
 
+  @claude_harness Tightbeam.Harness.Claude.wire_name()
+
   def start_link(config) do
     db = config.db
 
@@ -136,7 +138,10 @@ defmodule Tightbeam.Capacity.Service do
   end
 
   # A shared Claude login can live in an epoch directory after native sign-in.
-  defp read_only(config, %{"slot" => "shared", "harness" => "claude", "provider" => provider} = account) do
+  defp read_only(
+         config,
+         %{"slot" => "shared", "harness" => @claude_harness, "provider" => provider} = account
+       ) do
     case Credentials.account_target(config, account) do
       {:ok, %{target: target, home: home}} ->
         target = Map.put(target, :sh, config[:sh_out] || (&Support.system_cmd_out/1))
