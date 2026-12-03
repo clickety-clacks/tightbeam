@@ -49,6 +49,7 @@ defmodule Tightbeam.HarklightWakes do
     feed_custody_uncertain)
   @reported_record_errors ~w(cli_missing event_identity_invalid event_identity_mismatch
     event_order_invalid invalid_listener_line unexpected_feed_record cursor_expired)
+  @transport_failure_codes ~w(transport_error timeout)
 
   @ddl """
   CREATE TABLE IF NOT EXISTS harklight_send_operations (
@@ -2467,7 +2468,7 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp observe_transport_failure(state, handle, {:harklight_failure, {_error, code}, "listen", _})
-       when code in ["transport_error", "timeout"] do
+       when code in @transport_failure_codes do
     now = System.monotonic_time(:millisecond)
 
     failures =
@@ -3418,9 +3419,10 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp fenced_listener_failure_class({:harklight_failure, {status, code}, _, _}) do
-    if code in @reported_agent_errors or code in ["transport_error", "no_pending_route"],
-      do: code,
-      else: fenced_listener_failure_class(status)
+    if code in @reported_agent_errors or code in @transport_failure_codes or
+         code == "no_pending_route",
+       do: code,
+       else: fenced_listener_failure_class(status)
   end
 
   defp fenced_listener_failure_class({:harklight_failure, status, _, _}),

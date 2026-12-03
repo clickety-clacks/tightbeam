@@ -228,21 +228,27 @@ defmodule Tightbeam.HarklightListenerDiagnosticsTest do
     manager = start_supervised!({HarklightWakes, db: db, feed_custody_dir: directory})
     handle = "private-fenced-handle"
 
-    status =
-      {:harklight_failure, {"listener_stopped", "transport_error"}, "listen", "private-output"}
-
     send(manager, {:listener_start_failed, self(), handle, "cli_missing", false})
     assert_receive {:diagnostic, "Harklight fenced listener finish failed (cli_missing)."}
 
-    assert :ok = GenServer.call(manager, {:finished, handle, status})
-    assert_receive {:diagnostic, "Harklight fenced listener finish failed (transport_error)."}
+    for code <- ["transport_error", "timeout"] do
+      status = {:harklight_failure, {"listener_stopped", code}, "listen", "private-output"}
+      warning = "Harklight fenced listener finish failed (#{code})."
+
+      assert :ok = GenServer.call(manager, {:finished, handle, status})
+      assert_receive {:diagnostic, ^warning}
+    end
 
     send(manager, {:listener_start_failed, self(), handle, "capture_unavailable", true})
     assert :ok = GenServer.call(manager, {:finished, handle, :complete})
     assert :ok = GenServer.call(manager, {:finished, handle, "listener_fenced"})
-    assert %{failures: failures, pending_failures: pending} = :sys.get_state(manager)
+
+    assert %{failures: failures, pending_failures: pending, transport_failures: transport} =
+             :sys.get_state(manager)
+
     assert failures == %{}
     assert pending == %{}
+    assert transport == %{}
     refute_received {:diagnostic, _}
   end
 
