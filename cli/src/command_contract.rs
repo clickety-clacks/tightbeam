@@ -255,7 +255,7 @@ fn strings(value: &Value, path: &str) -> Result<Vec<String>, String> {
 
 fn callers(value: &Value, verb: &str) -> Result<Vec<Caller>, String> {
     let path = format!("{verb}.callers");
-    let values = strings(value, &path).map_err(|_| format!("{path}: expected a non-empty list"))?;
+    let values = strings(value, &path)?;
     if values.is_empty() {
         return Err(format!("{path}: expected a non-empty list"));
     }
@@ -578,6 +578,25 @@ mod tests {
 
     fn parse_value(document: &Value) -> Result<BTreeMap<String, CommandSpec>, String> {
         parse(&document.to_string())
+    }
+
+    #[test]
+    fn invalid_caller_lists_keep_the_specific_validation_error() {
+        for (callers, expected) in [
+            (serde_json::json!(["session", "session"]), "repeated value"),
+            (
+                serde_json::json!(["session", false]),
+                "expected a list of strings",
+            ),
+            (serde_json::json!([]), "expected a non-empty list"),
+        ] {
+            let mut document = valid();
+            document["commands"]["example-verb"]["callers"] = callers;
+            assert_eq!(
+                parse_value(&document).unwrap_err(),
+                format!("example-verb.callers: {expected}")
+            );
+        }
     }
 
     #[test]

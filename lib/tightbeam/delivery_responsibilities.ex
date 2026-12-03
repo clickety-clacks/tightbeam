@@ -6,7 +6,7 @@ defmodule Tightbeam.DeliveryResponsibilities do
   not read to decide current ownership or staffing.
   """
 
-  alias Tightbeam.DB
+  alias Tightbeam.{DB, ErrorDiagnostic}
   alias Tightbeam.DB.Txn
 
   @doc false
@@ -217,9 +217,23 @@ defmodule Tightbeam.DeliveryResponsibilities do
 
   def responsibility(db, session_key, work_item_id)
       when is_binary(session_key) and is_binary(work_item_id) do
+    require Logger
+
     case DB.transaction(db, &responsibility_in_txn(&1, session_key, work_item_id)) do
-      {:ok, value} -> value
-      {:error, _error} -> "none"
+      {:ok, value} ->
+        value
+
+      {:error, error} when is_exception(error) ->
+        Logger.warning(
+          "Delivery responsibility lookup failed (#{ErrorDiagnostic.safe_log_summary(error)})"
+        )
+
+        "none"
+
+      {:error, reason} ->
+        kind = if is_atom(reason), do: Atom.to_string(reason), else: "query_error"
+        Logger.warning("Delivery responsibility lookup failed (#{kind}): query did not complete")
+        "none"
     end
   end
 

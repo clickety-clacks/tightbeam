@@ -8,6 +8,7 @@ Application.put_env(:tightbeam, :base_dir, base)
 Application.put_env(:tightbeam, :cwd, base)
 Application.put_env(:tightbeam, :local_host_name, "fixture")
 Application.put_env(:tightbeam, :port, 0)
+Application.put_env(:tightbeam, :loopback_only, true)
 Application.put_env(:tightbeam, :fixture_harness, true)
 Application.put_env(:tightbeam, :default_harness, :fixture)
 Application.put_env(:tightbeam, :default_model, Tightbeam.Model.new("fixture-model"))
@@ -30,12 +31,6 @@ if expected_stamp != "" and not File.exists?(Path.join(base, "build-owner.json")
   Application.put_env(:tightbeam, :live_base_guard, transition: transition)
 end
 
-Application.put_env(
-  :tightbeam,
-  :provider_accounts_enabled,
-  System.get_env("TB_UPGRADE_ACCOUNTS") == "1"
-)
-
 if System.get_env("TB_UPGRADE_INTERRUPT") == "1" do
   Application.put_env(:tightbeam, :provider_schema_checkpoint, fn ->
     IO.puts("UPGRADE_TRANSACTION_OPEN #{System.pid()}")
@@ -48,8 +43,20 @@ end
 
 production = Config.Reader.read!("config/config.exs", env: :prod)[:tightbeam]
 runtime = Config.Reader.read!("config/runtime.exs", env: :prod)[:tightbeam] || []
+config = Keyword.merge(production, runtime)
 
-case Keyword.fetch(Keyword.merge(production, runtime), :subtree_rules) do
+case System.get_env("TB_UPGRADE_ACCOUNTS") do
+  nil ->
+    case Keyword.fetch(config, :provider_accounts_enabled) do
+      {:ok, enabled?} -> Application.put_env(:tightbeam, :provider_accounts_enabled, enabled?)
+      :error -> Application.delete_env(:tightbeam, :provider_accounts_enabled)
+    end
+
+  override ->
+    Application.put_env(:tightbeam, :provider_accounts_enabled, override == "1")
+end
+
+case Keyword.fetch(config, :subtree_rules) do
   {:ok, enabled?} -> Application.put_env(:tightbeam, :subtree_rules, enabled?)
   :error -> Application.delete_env(:tightbeam, :subtree_rules)
 end
@@ -103,6 +110,10 @@ end
 unless Tightbeam.FeatureFlags.subtree_rules?() do
   %{code: "feature_disabled"} =
     Tightbeam.SavedRules.command(Tightbeam.DB, "rule-show", %{params: %{role: role}})
+end
+
+if check = System.get_env("TB_UPGRADE_CHECK") do
+  Code.require_file(check)
 end
 
 IO.puts("UPGRADE_READY")

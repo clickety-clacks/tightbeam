@@ -14,8 +14,10 @@ defmodule Tightbeam.GatewayCrashPathsTest do
 
     modules =
       Enum.map(children, fn spec ->
-        %{start: {module, _, _}} = Supervisor.child_spec(spec, [])
-        inspect(module)
+        case Supervisor.child_spec(spec, []) do
+          %{id: DB, start: {Tightbeam.Application, :start_database, _}} -> inspect(DB)
+          %{start: {module, _, _}} -> inspect(module)
+        end
       end)
 
     runtime = Tightbeam.Application.runtime_child([])
@@ -33,9 +35,15 @@ defmodule Tightbeam.GatewayCrashPathsTest do
 
   @tag :tmp_dir
   @tag timeout: 180_000
-  test "a replacement database owner completes a filing remedy once", %{tmp_dir: tmp} do
+  test "database and lane manager restarts preserve boot scope and complete a filing remedy once",
+       %{tmp_dir: tmp} do
     output = runtime_output!(tmp, "database-owner-restart")
     assert output =~ "gateway recovery: replacement database owner completed one filing remedy"
+    assert output =~ "startup recover_prior_run: skipped (root already started)"
+    # Preparation runs for the fixture's seed connection, cold boot, and the
+    # replacement owner. Restarting only the manager leaves the store prepared.
+    assert length(Regex.scan(~r/startup prepare_store_and_law: succeeded/, output)) == 3
+    assert length(Regex.scan(~r/startup open_database: succeeded/, output)) == 2
   end
 
   test "one deferred turn preserves the successful results of the same boot scan" do
@@ -61,6 +69,48 @@ defmodule Tightbeam.GatewayCrashPathsTest do
 
     assert output =~
              "gateway recovery: supervisor reported shared epoch refusal before runtime admission"
+
+    assert output =~
+             ~r/startup recover_prior_run: failed \([^\n]*fixture shared epoch write unavailable/
+  end
+
+  @tag :tmp_dir
+  @tag timeout: 180_000
+  test "database admission reports its cause before boot and retains the child refusal", %{
+    tmp_dir: tmp
+  } do
+    output = runtime_output!(tmp, "database-admission-refusal")
+    assert output =~ "gateway recovery: supervisor reported database admission refusal"
+
+    assert output =~
+             "startup open_database: failed (ArgumentError: guard inputs accept only an exact transition)"
+
+    refute output =~ "startup prepare_store_and_law: failed"
+  end
+
+  @tag :tmp_dir
+  @tag timeout: 180_000
+  test "boot recovery retains SQLite's native prepare failure", %{tmp_dir: tmp} do
+    output = runtime_output!(tmp, "sqlite-prepare-refusal")
+
+    assert output =~
+             "gateway recovery: supervisor reported shared epoch refusal before runtime admission"
+
+    assert output =~
+             ~r/startup recover_prior_run: failed \((?:MatchError: )+no such table: (?:main\.)?fixture_missing_epoch_table\)/
+  end
+
+  @tag :tmp_dir
+  @tag timeout: 180_000
+  test "catalog publication failures keep the operation and path", %{tmp_dir: tmp} do
+    output = runtime_output!(tmp, "catalog-publication-refusal")
+    assert output =~ "gateway recovery: supervisor reported catalog rename refusal"
+
+    assert output =~
+             ~r/startup publish_harness_catalog: failed \(File.Error: could not write[^\n]*\/missing-catalog-directory\/harnesses.json/
+
+    assert output =~
+             ~r/startup publish_harness_catalog: failed \(File.RenameError: could not rename[^\n]*\/harnesses.json/
   end
 
   defp runtime_output!(tmp, mode) do

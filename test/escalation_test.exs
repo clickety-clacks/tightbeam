@@ -2298,7 +2298,7 @@ defmodule Tightbeam.EscalationTest do
         Escalation.operator_rule(
           ctx.db,
           owner_operator_rule(request.id, %{decision: "accept"}),
-          transaction_step_hook: {:raise, step, "fixture #{step}"}
+          transaction_step_hook: Tightbeam.TerminalStepFixture.raise_at(step, "fixture #{step}")
         )
       end
 
@@ -2528,8 +2528,12 @@ defmodule Tightbeam.EscalationTest do
       winning_task =
         Task.async(fn ->
           hook =
-            {:block, :before_terminal_cas, parent, {:terminal_barrier, winner},
-             {:release_terminal, winner}}
+            Tightbeam.TerminalStepFixture.block_at(
+              :before_terminal_cas,
+              parent,
+              {:terminal_barrier, winner},
+              {:release_terminal, winner}
+            )
 
           terminal_mutation(ctx, request.id, winner, transaction_step_hook: hook)
         end)

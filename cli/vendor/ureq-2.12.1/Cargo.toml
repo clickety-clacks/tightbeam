@@ -156,7 +156,8 @@ version = "1"
 [dependencies.rustls]
 version = "0.23.19"
 features = [
-    "ring",
+    "aws_lc_rs",
+    "prefer-post-quantum",
     "logging",
     "std",
     "tls12",
@@ -200,7 +201,8 @@ default-features = false
 version = "0.23.5"
 features = [
     "std",
-    "ring",
+    "aws_lc_rs",
+    "prefer-post-quantum",
 ]
 default-features = false
 

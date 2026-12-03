@@ -6,7 +6,7 @@ defmodule Tightbeam.LaneManager do
 
   use GenServer
   require Logger
-  alias Tightbeam.{DB, HarnessHealth, HarnessProcess, Ledger, SessionLane}
+  alias Tightbeam.{DB, HarnessHealth, HarnessProcess, Ledger, SessionLane, StartupPhase}
 
   defstruct [
     :db,
@@ -76,7 +76,9 @@ defmodule Tightbeam.LaneManager do
     do: GenServer.call(server, {:ensure_settlement_lane, session_key}, :infinity)
 
   @impl true
-  def init(opts) do
+  def init(opts), do: StartupPhase.run(:reconcile_lanes, fn -> start_lanes(opts) end)
+
+  defp start_lanes(opts) do
     starting_key = {__MODULE__, :starting, self()}
 
     if Process.whereis(Tightbeam.LaneRegistry) do
