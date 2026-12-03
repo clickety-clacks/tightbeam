@@ -28,6 +28,7 @@ defmodule Tightbeam.Homes do
   alias Tightbeam.Harness
   alias Tightbeam.Harness.Support
   import Bitwise, only: [band: 2]
+  require Logger
 
   @type harness :: atom()
   @type spec :: %{
@@ -332,12 +333,13 @@ defmodule Tightbeam.Homes do
         :ok
 
       {:error, :eexist} ->
-        case File.lstat(path) do
+        case observe_migration_file(File.lstat(path), "stat after exclusive promotion", [:enoent]) do
           {:ok, %{type: :regular}} -> :ok
           _ -> {:error, :destination_changed}
         end
 
-      {:error, _reason} ->
+      {:error, reason} ->
+        log_migration_failure("link staged credential", reason)
         {:error, :promotion_failed}
     end
   end
@@ -369,7 +371,8 @@ defmodule Tightbeam.Homes do
         {:ok, _stat} ->
           {:error, :unsupported_destination}
 
-        {:error, _reason} ->
+        {:error, reason} ->
+          log_migration_failure("stat home entry", reason)
           {:error, :destination_unreadable}
       end
     end
@@ -914,6 +917,19 @@ defmodule Tightbeam.Homes do
       _ ->
         {:error, :destination_changed}
     end
+  end
+
+  defp observe_migration_file(result, operation, expected \\ [])
+
+  defp observe_migration_file({:error, reason} = result, operation, expected) do
+    unless reason in expected, do: log_migration_failure(operation, reason)
+    result
+  end
+
+  defp observe_migration_file(result, _operation, _expected), do: result
+
+  defp log_migration_failure(operation, reason) when is_atom(reason) do
+    Logger.warning("Legacy credential migration #{operation} failed (#{reason})")
   end
 
   defp materialize_remote_auth_link(target, base_dir, home, path, source) do

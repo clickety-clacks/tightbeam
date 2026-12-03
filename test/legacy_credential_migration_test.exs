@@ -1,5 +1,6 @@
 defmodule Tightbeam.LegacyCredentialMigrationTest do
   use Tightbeam.TestCase, async: false
+  import ExUnit.CaptureLog
 
   alias Tightbeam.{DB, EventLog, Homes, Placement, Spinup}
 
@@ -191,6 +192,37 @@ defmodule Tightbeam.LegacyCredentialMigrationTest do
     assert :ok = Homes.promote_staged_legacy_credential(staged, paths.entry)
     assert File.read!(paths.entry) == "fixture-newer-interleaved-record"
     assert File.read!(paths.source) == fixture.bytes
+  end
+
+  test "promotion link and destination stat failures retain their refusals and log only the causes",
+       %{base_dir: base_dir} do
+    private_path = "private-migration-path"
+    private_bytes = "synthetic-token-value"
+    private_dir = Path.join(base_dir, private_path)
+    File.mkdir!(private_dir)
+    staged = Path.join(private_dir, "staged")
+    File.write!(staged, private_bytes)
+    destination = Path.join([private_dir, "missing", "credential"])
+
+    loop = Path.join(private_dir, "loop")
+    File.ln_s!("loop", loop)
+    target = %{host_config: %{base_dir: base_dir, ssh: nil}}
+
+    log =
+      capture_log(fn ->
+        assert {:error, :promotion_failed} =
+                 Homes.promote_staged_legacy_credential(staged, destination)
+
+        assert {:error, %{reason: :destination_unreadable}} =
+                 Homes.materialize_legacy_auth_link(target, loop, staged)
+      end)
+
+    assert log =~ "link staged credential failed (enoent)"
+    assert log =~ "stat home entry failed (eloop)"
+    refute log =~ private_path
+    refute log =~ private_bytes
+    assert File.read!(staged) == private_bytes
+    refute File.exists?(destination)
   end
 
   test "local and remote readiness restore a regular credential displaced before interruption",
