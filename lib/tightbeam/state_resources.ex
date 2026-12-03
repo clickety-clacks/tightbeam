@@ -300,6 +300,10 @@ defmodule Tightbeam.StateResources do
   # resource declaration (priv/state_resources.json).
   @item_field_order Tightbeam.StateResourceContract.item_field_order()
 
+  # Every item name this module's serializers and field helpers use must have a
+  # declared field order; checked when this module compiles.
+  use Tightbeam.StateResourceContract.ItemNameCheck
+
   # Derived from the state resource declaration (priv/state_resources.json).
   @item_resource_aliases Tightbeam.StateResourceContract.item_resource_aliases()
 
@@ -311,6 +315,7 @@ defmodule Tightbeam.StateResources do
   # The normative R7/R7a value schema. Field order remains owned by
   # @item_field_order; these categories own JSON type and nullability.
   @item_wire_categories Tightbeam.StateResourceContract.item_wire_categories()
+  @condition_fact_fields Map.fetch!(@item_field_order, "condition facts")
 
   @item_complex_types %{
     {"wakes", "waitOn"} => :json,
@@ -2403,7 +2408,7 @@ defmodule Tightbeam.StateResources do
   end
 
   def condition_fact(row) do
-    fields = ~w(id ts kind scope origin rowVersion)
+    fields = @condition_fact_fields
 
     if Enum.all?(Map.keys(row), &is_binary/1) do
       exact_item_keys!("condition-facts notice", row, fields)

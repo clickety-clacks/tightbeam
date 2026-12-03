@@ -196,6 +196,30 @@ defmodule Tightbeam.RuleFactCatalogTest do
     assert RuleFactCatalog.transition_contracts() == @replaced_predicate_transition_contracts
   end
 
+  # The fixed names MementoFacts.type/1 matched clause by clause.
+  @replaced_memento_types %{
+    "call.comparison_value" => :string,
+    "call.has_comparison_value" => :bool,
+    "call.memento_names" => {:list, :string}
+  }
+
+  test "the fixed memento facts equal the clauses they replaced and resolve in production" do
+    assert RuleFactCatalog.memento_types() == @replaced_memento_types
+
+    for {fact, type} <- @replaced_memento_types do
+      assert Tightbeam.MementoFacts.type(fact) == type
+      assert Rules.fact_type(fact) == type
+    end
+  end
+
+  test "every fixed fact the catalog declares is the one rule validation finds" do
+    declared = Map.merge(RuleFactCatalog.rule_fact_types(), RuleFactCatalog.memento_types())
+
+    for {fact, type} <- declared do
+      assert {fact, Rules.fact_type(fact)} == {fact, type}
+    end
+  end
+
   test "the derived row-reaction roots equal the list they replaced, in order" do
     assert RuleFactCatalog.row_reaction_roots() == @replaced_fact_roots
   end

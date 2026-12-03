@@ -1138,6 +1138,23 @@
       "tags": [
         "people"
       ]
+    },
+    {
+      "path": "call.comparison_value",
+      "family": "memento",
+      "type": "string"
+    },
+    {
+      "path": "call.has_comparison_value",
+      "family": "memento",
+      "type": "bool"
+    },
+    {
+      "path": "call.memento_names",
+      "family": "memento",
+      "type": {
+        "list": "string"
+      }
     }
   ]
 }
