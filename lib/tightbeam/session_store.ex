@@ -222,4 +222,100 @@ defmodule Tightbeam.SessionStore do
   def migrate_archetype_in_txn(txn, session_key, archetype) do
     Txn.q(txn, "UPDATE sessions SET archetype=?2 WHERE sessionKey=?1", [session_key, archetype])
   end
+
+  # SQL consumers (including recursive authority queries) use the same resolver.
+  # The alias is source-owned SQL, never caller input.
+  # Keep eventSeq order within each history; writers use createdAt strictly after
+  # both histories so their latest entries can be compared across the two tables.
+  def current_parent_sql(session_alias) do
+    key = "#{session_alias}.sessionKey"
+
+    "COALESCE((CASE WHEN EXISTS (" <>
+      "SELECT 1 FROM session_retirement_parent_moves rm " <>
+      "WHERE rm.childSessionKey=#{key}) THEN CASE WHEN " <>
+      "COALESCE((SELECT rp.createdAt FROM session_reparent_events rp " <>
+      "WHERE rp.childSessionKey=#{key} ORDER BY rp.eventSeq DESC LIMIT 1), -1) > " <>
+      "(SELECT rm.createdAt FROM session_retirement_parent_moves rm " <>
+      "WHERE rm.childSessionKey=#{key} ORDER BY rm.eventSeq DESC LIMIT 1) THEN " <>
+      "(SELECT rp.newCurrentParentSessionKey FROM session_reparent_events rp " <>
+      "WHERE rp.childSessionKey=#{key} ORDER BY rp.eventSeq DESC LIMIT 1) ELSE " <>
+      "(SELECT rm.newCurrentParentSessionKey FROM session_retirement_parent_moves rm " <>
+      "WHERE rm.childSessionKey=#{key} ORDER BY rm.eventSeq DESC LIMIT 1) END ELSE " <>
+      "(SELECT rp.newCurrentParentSessionKey FROM session_reparent_events rp " <>
+      "WHERE rp.childSessionKey=#{key} ORDER BY rp.eventSeq DESC LIMIT 1) END), " <>
+      "#{session_alias}.spawnedBy)"
+  end
+
+  # Source-owned alias only, as with current_parent_sql/1. No duplicate stored edge.
+  def topology_parent_sql(session_alias) do
+    main = "('agent:main:clawline:' || #{session_alias}.ownerUserId || ':main')"
+
+    "CASE WHEN #{session_alias}.sessionKey = #{main} THEN NULL " <>
+      "ELSE COALESCE(#{current_parent_sql(session_alias)}, #{main}) END"
+  end
+
+  def query_current_parent(db, key), do: DB.query(db, current_parent_query(), [key])
+
+  def current_parent_rows_in_txn(txn, key), do: Txn.q(txn, current_parent_query(), [key])
+
+  defp current_parent_query do
+    "SELECT #{current_parent_sql("sessions")} FROM sessions WHERE sessionKey=?1"
+  end
+
+  def query_topology_parent(db, key), do: DB.query(db, topology_parent_query(), [key])
+
+  def topology_parent_rows(%Txn{} = txn, key), do: Txn.q(txn, topology_parent_query(), [key])
+
+  def topology_parent_rows(db, key) do
+    {:ok, rows} = query_topology_parent(db, key)
+    rows
+  end
+
+  defp topology_parent_query do
+    "SELECT #{topology_parent_sql("s")} FROM sessions s WHERE s.sessionKey=?1"
+  end
+
+  def owner_and_current_parent(db, key) do
+    query_rows!(
+      db,
+      "SELECT ownerUserId, #{current_parent_sql("sessions")} FROM sessions WHERE sessionKey=?1",
+      [key]
+    )
+  end
+
+  def state_and_current_parent(db, key) do
+    query_rows!(
+      db,
+      "SELECT state, #{current_parent_sql("sessions")} FROM sessions WHERE sessionKey=?1",
+      [key]
+    )
+  end
+
+  def topology_rows_in_txn(txn) do
+    Txn.q(txn, "SELECT s.sessionKey, s.state, #{topology_parent_sql("s")} FROM sessions s")
+  end
+
+  def query_lineage(db) do
+    DB.query(
+      db,
+      "SELECT sessionKey, #{current_parent_sql("sessions")}, state FROM sessions ORDER BY createdAt, sessionKey"
+    )
+  end
+
+  def named_lineage_in_txn(txn) do
+    Txn.q(
+      txn,
+      "SELECT sessionKey, #{current_parent_sql("sessions")}, state, displayName " <>
+        "FROM sessions ORDER BY createdAt, sessionKey"
+    )
+  end
+
+  defp query_rows!(%Txn{} = txn, sql, params), do: Txn.q(txn, sql, params)
+
+  defp query_rows!(db, sql, params) do
+    case DB.query(db, sql, params) do
+      {:ok, rows} -> rows
+      {:error, error} -> raise error
+    end
+  end
 end

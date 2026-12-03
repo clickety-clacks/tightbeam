@@ -3390,11 +3390,7 @@ defmodule Tightbeam.Escalation do
     else
       next_acc = [session_key | acc]
 
-      case Txn.q(
-             txn,
-             "SELECT ownerUserId, #{Org.current_parent_sql("sessions")} FROM sessions WHERE sessionKey = ?1",
-             [session_key]
-           ) do
+      case Tightbeam.SessionStore.owner_and_current_parent(txn, session_key) do
         [[owner_user_id, operational_parent]] ->
           next = operational_parent || Org.personal_session_key(owner_user_id)
 
