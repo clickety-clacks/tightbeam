@@ -136,13 +136,13 @@ defmodule Tightbeam.Capacity.Service do
   end
 
   # A shared Claude login can live in an epoch directory after native sign-in.
-  defp read_only(config, %{"slot" => "shared", "provider" => "anthropic"} = account) do
+  defp read_only(config, %{"slot" => "shared", "harness" => "claude", "provider" => provider} = account) do
     case Credentials.account_target(config, account) do
       {:ok, %{target: target, home: home}} ->
         target = Map.put(target, :sh, config[:sh_out] || (&Support.system_cmd_out/1))
         executable = Path.join(target.host_config[:cli_bin] || target.cli_bin, "tightbeam")
-        path = Credentials.credential_path(home, :anthropic)
-        CapacityProbe.read(target, executable, "anthropic", path)
+        path = Credentials.credential_path(home, CapacityProbe.provider_atom(provider))
+        CapacityProbe.read(target, executable, provider, path)
 
       {:error, :unknown_host} ->
         {:error, %{code: "HOST_UNREACHABLE"}}

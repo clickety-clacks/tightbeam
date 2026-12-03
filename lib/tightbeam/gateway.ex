@@ -171,11 +171,13 @@ defmodule Tightbeam.Gateway do
   end
 
   @doc false
-  @spec children_after_preflight(config()) :: [Supervisor.child_spec() | {module(), term()}]
-  def children_after_preflight(config),
-    do: DB.startup_wait(fn -> build_children_after_preflight(config) end)
+  @spec children_after_preflight(config(), (map() -> list())) :: [
+          Supervisor.child_spec() | {module(), term()}
+        ]
+  def children_after_preflight(config, extra_children \\ fn _ -> [] end),
+    do: DB.startup_wait(fn -> build_children_after_preflight(config, extra_children) end)
 
-  defp build_children_after_preflight(config) do
+  defp build_children_after_preflight(config, extra_children) do
     db = Map.get(config, :db, Tightbeam.DB)
     # The handler and lane closures need the same DB that this composition
     # root admitted. `served_snapshot/4` uses it to read session-scoped state.
@@ -299,14 +301,6 @@ defmodule Tightbeam.Gateway do
 
     capacity_enabled = Map.get(config, :provider_accounts_enabled, false)
 
-    capacity_children =
-      if capacity_enabled do
-        :ok = Tightbeam.Capacity.Store.ensure_schema(db)
-        [{Tightbeam.Capacity.Service, adapter_config}]
-      else
-        []
-      end
-
     router_deps =
       Map.merge(socket_deps, %{
         base_dir: config.base_dir,
@@ -375,7 +369,7 @@ defmodule Tightbeam.Gateway do
          {Task, fn -> DB.owed_work(fn -> HarnessHealth.resume_other_routes(db) end) end},
          {Tightbeam.Firehose.Hub, name: Tightbeam.Firehose.Hub, db: db}
        ] ++
-       capacity_children ++
+       extra_children.(adapter_config) ++
        [
          # Ahead of Supervision and Bandit deliberately: both can reach a check-tier
          # statute, and the episode writer must already own the ordering before the first

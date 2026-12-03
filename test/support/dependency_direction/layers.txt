@@ -194,6 +194,8 @@ edges Tightbeam.AdapterHealthSnapshot
 edges Tightbeam.Assets
 edges Tightbeam.ClientE2E
 edges Tightbeam.ClientE2E.Journeys
+edges Tightbeam.Capacity.Collector
+edges Tightbeam.Capacity.Service
 edges Tightbeam.ClientE2E.LegGateway
 edges Tightbeam.ClientE2E.Provenance
 edges Tightbeam.ClientE2E.RunPackage

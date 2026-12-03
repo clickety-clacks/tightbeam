@@ -69,7 +69,7 @@ defmodule Tightbeam.Application do
       {:ok, _pid} =
         Supervisor.start_child(
           supervisor,
-          runtime_child(Tightbeam.Gateway.children_after_preflight(config))
+          runtime_child(Tightbeam.Gateway.children_after_preflight(config, &capacity_children/1))
         )
 
       # LAST, deliberately: Bandit's "Running ... (http)" has already been
@@ -82,6 +82,13 @@ defmodule Tightbeam.Application do
       {:ok, supervisor}
     end
   end
+
+  defp capacity_children(%{provider_accounts_enabled: true, db: db} = config) do
+    :ok = Tightbeam.Capacity.Store.ensure_schema(db)
+    [{Tightbeam.Capacity.Service, config}]
+  end
+
+  defp capacity_children(_config), do: []
 
   # AN EXPECTED REFUSAL IS NOT A CRASH.
   #
