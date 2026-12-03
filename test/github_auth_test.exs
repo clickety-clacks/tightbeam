@@ -1,5 +1,5 @@
 defmodule Tightbeam.GithubAuthTest do
-  use ExUnit.Case, async: true
+  use Tightbeam.TestCase, async: false
 
   alias Tightbeam.GithubAuth
 
@@ -9,6 +9,49 @@ defmodule Tightbeam.GithubAuthTest do
 
   test "env pins GH_CONFIG_DIR unconditionally" do
     assert GithubAuth.env("/base") == [{"GH_CONFIG_DIR", "/base/auth/github/gh"}]
+  end
+
+  @tag :tmp_dir
+  test "protocol lookup keeps the optional result and reports an unexpected command exit", ctx do
+    previous_path = System.get_env("PATH")
+    System.put_env("PATH", ctx.tmp_dir)
+
+    on_exit(fn ->
+      if previous_path, do: System.put_env("PATH", previous_path), else: System.delete_env("PATH")
+    end)
+
+    git = Path.join(ctx.tmp_dir, "git")
+    File.write!(git, "#!/bin/sh\nexit 0\n")
+    File.chmod!(git, 0o700)
+
+    for {status, protocol, expected_log} <- [
+          {0, "https", ""},
+          {1, nil, ""},
+          {23, nil, "GitHub protocol lookup failed (exit 23)"}
+        ] do
+      gh = Path.join(ctx.tmp_dir, "gh")
+
+      File.write!(gh, """
+      #!/bin/sh
+      case "$1" in
+        auth) exit 0 ;;
+        api) printf 'fixture-account'; exit 0 ;;
+        config) printf '#{protocol || "ghp_private_fixture"}'; exit #{status} ;;
+      esac
+      """)
+
+      File.chmod!(gh, 0o700)
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert {:ok, %{git_protocol: ^protocol}} =
+                   GithubAuth.probe(ctx.tmp_dir, "github.com", "https://github.com/example/repo")
+        end)
+
+      if expected_log == "", do: assert(log == ""), else: assert(log =~ expected_log)
+      refute log =~ "ghp_private_fixture"
+      refute log =~ ctx.tmp_dir
+    end
   end
 
   test "hostname recognizes github.com remotes in every git URL form" do

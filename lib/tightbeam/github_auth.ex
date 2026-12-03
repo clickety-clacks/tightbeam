@@ -14,6 +14,8 @@ defmodule Tightbeam.GithubAuth do
   same probe sequence; neither consults the other at runtime.
   """
 
+  require Logger
+
   @doc """
   The banked GitHub CLI config dir for a base dir. One shared dir, not
   per-hostname: GH_CONFIG_DIR is single-valued while gh's hosts.yml natively
@@ -153,11 +155,29 @@ defmodule Tightbeam.GithubAuth do
     task = Task.async(fn -> System.cmd(cmd, args, opts) end)
 
     case Task.yield(task, @probe_timeout_ms) || Task.shutdown(task, :brutal_kill) do
-      {:ok, result} -> {:ok, result}
-      {:exit, _reason} -> :error
-      nil -> :timeout
+      {:ok, result} ->
+        {:ok, result}
+
+      {:exit, reason} ->
+        Logger.warning("GitHub probe command exited (#{probe_exit_class(reason)})")
+        :error
+
+      nil ->
+        :timeout
     end
   end
+
+  defp probe_exit_class({%ErlangError{original: reason}, _stacktrace})
+       when reason in [:enoent, :eacces, :eperm, :enoexec],
+       do: reason
+
+  defp probe_exit_class({%{__exception__: true, __struct__: exception}, _stacktrace}),
+    do: inspect(exception)
+
+  defp probe_exit_class(reason) when reason in [:normal, :shutdown, :killed, :timeout],
+    do: reason
+
+  defp probe_exit_class(_reason), do: "exit"
 
   defp known_host(nil), do: nil
 
@@ -175,7 +195,18 @@ defmodule Tightbeam.GithubAuth do
         protocol = String.trim(protocol)
         if protocol == "", do: nil, else: protocol
 
-      _ ->
+      {:ok, {_output, 1}} ->
+        nil
+
+      {:ok, {_output, status}} ->
+        Logger.warning("GitHub protocol lookup failed (exit #{status})")
+        nil
+
+      :timeout ->
+        Logger.warning("GitHub protocol lookup timed out")
+        nil
+
+      :error ->
         nil
     end
   end
