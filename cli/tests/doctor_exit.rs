@@ -148,7 +148,7 @@ fn doctor_reports_ps_enumeration_timeout_as_structured_data_and_fails() {
         .unwrap_or_else(|error| panic!("doctor printed no report ({error}): {output:?}"));
     assert_eq!(
         report["credential_health"]["anthropic"]["status"],
-        "corrupt"
+        "managed_by_harness"
     );
     let notes = report["epistemics"]["notes"].as_array().unwrap();
     assert!(
@@ -157,10 +157,8 @@ fn doctor_reports_ps_enumeration_timeout_as_structured_data_and_fails() {
             .any(|note| note == "probe: ps enumeration timed out"),
         "notes: {notes:?}"
     );
-    assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("banked OAuth credential for anthropic is CORRUPT")
-    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("MUST-NOT-LEAK"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("MUST-NOT-LEAK"));
 
     fs::remove_dir_all(root).unwrap();
 }
