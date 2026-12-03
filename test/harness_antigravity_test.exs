@@ -1,5 +1,5 @@
 defmodule Tightbeam.Harness.AntigravityTest do
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: false
 
   alias Tightbeam.{DB, Harness, HarnessProcess}
   alias Tightbeam.Harness.Antigravity
@@ -8,6 +8,57 @@ defmodule Tightbeam.Harness.AntigravityTest do
     assert Antigravity in Harness.known()
     refute Antigravity in Harness.all()
     assert_raise ArgumentError, fn -> Harness.parse!("antigravity") end
+
+    target = %{
+      host_config: %{base_dir: "/unused", ssh: nil},
+      antigravity_provision: fn _, _ -> flunk("disabled Antigravity must not provision") end
+    }
+
+    assert {:error, %{code: "antigravity_interactive_disabled"}} =
+             Antigravity.native_onboarding(target)
+  end
+
+  @tag :tmp_dir
+  test "onboarding, runtime and probe use the owning host paths", %{tmp_dir: local} do
+    old = Application.get_env(:tightbeam, :antigravity_interactive)
+    Application.put_env(:tightbeam, :antigravity_interactive, true)
+
+    on_exit(fn ->
+      if is_nil(old),
+        do: Application.delete_env(:tightbeam, :antigravity_interactive),
+        else: Application.put_env(:tightbeam, :antigravity_interactive, old)
+    end)
+
+    paths = Antigravity.managed_paths("/fixture-target")
+    destination = "fixture@target"
+
+    target = %{
+      host_config: %{base_dir: "/fixture-target", ssh: destination},
+      base_dir: local,
+      antigravity_provision: fn ^destination, request ->
+        assert request.binary == paths.binary
+        assert request.home == paths.home
+        assert map_size(request.releases) == 3
+        {:ok, %{}}
+      end,
+      sh: fn argv ->
+        assert destination in argv
+        request = Enum.join(argv, " ")
+        assert request =~ paths.home
+        assert request =~ paths.binary
+        {~s({"version":"1.5.22"}), 0}
+      end
+    }
+
+    binary = paths.binary
+    home = paths.home
+
+    assert {:ok, %{status: "native_login", binary: ^binary, home: ^home}} =
+             Antigravity.native_onboarding(target)
+
+    assert {:ok, %{bin: ^binary, version: "1.5.22"}} = Antigravity.probe_cli(target)
+    assert {:ok, launch} = Antigravity.prepare_launch(target, local, [])
+    assert %{binary: ^binary, home: ^home} = launch[:antigravity_cli]
   end
 
   test "runtime pins distinguish Linux and Darwin execution architectures" do
@@ -15,12 +66,53 @@ defmodule Tightbeam.Harness.AntigravityTest do
              :darwin_arm64
 
     assert Antigravity.runtime_platform({:unix, :linux}, "x86_64-pc-linux-gnu") == :linux_x86_64
-    assert Antigravity.runtime_platform({:unix, :linux}, "aarch64-unknown-linux-gnu") == :linux_arm64
+
+    assert Antigravity.runtime_platform({:unix, :linux}, "aarch64-unknown-linux-gnu") ==
+             :linux_arm64
+
     assert Antigravity.runtime_platform({:unix, :darwin}, "x86_64-apple-darwin") == nil
   end
 
   @tag :tmp_dir
-  test "target identity projection checks the bound workspace and current digest", %{tmp_dir: root} do
+  test "managed provisioning accepts a pinned archive and rejects a mismatched one", %{
+    tmp_dir: root
+  } do
+    alias Tightbeam.Harness.Antigravity.Target
+
+    paths = Antigravity.managed_paths(root)
+    archive = Path.join(root, "fixture.tgz")
+    script = Path.join(root, "antigravity")
+    content = "#!/bin/sh\nexit 0\n"
+    File.write!(script, content)
+    {_, 0} = System.cmd("tar", ["-czf", archive, "-C", root, "antigravity"])
+
+    hash = fn algorithm, bytes ->
+      :crypto.hash(algorithm, bytes) |> Base.encode16(case: :lower)
+    end
+
+    {os, 0} = System.cmd("uname", ["-s"])
+    {cpu, 0} = System.cmd("uname", ["-m"])
+    cpu = String.trim(cpu)
+    cpu = if cpu == "aarch64", do: "arm64", else: cpu
+    platform = String.downcase(String.trim(os)) <> "_" <> cpu
+    binary_hash = hash.(:sha256, content)
+    pin = %{platform: platform, version: "1.5.22", args: ["acp"]}
+    release = Map.merge(pin, %{url: "file://" <> archive, sha256: binary_hash})
+    release = Map.put(release, :sha512, hash.(:sha512, File.read!(archive)))
+    request = Map.merge(paths, %{pins: %{binary_hash => pin}, releases: %{platform => release}})
+    wrong = put_in(request, [:releases, platform, :sha512], String.duplicate("0", 128))
+
+    assert {:error, :unverified_antigravity_target} = Target.provision(nil, wrong)
+    refute File.exists?(paths.binary)
+    assert {:ok, %{}} = Target.provision(nil, request)
+    assert File.read!(paths.binary) == content
+    assert {:ok, %{}} = Target.provision(nil, wrong)
+  end
+
+  @tag :tmp_dir
+  test "target identity projection checks the bound workspace and current digest", %{
+    tmp_dir: root
+  } do
     alias Tightbeam.Harness.Antigravity.Target
 
     home = Path.join(root, "native")
@@ -92,7 +184,10 @@ defmodule Tightbeam.Harness.AntigravityTest do
 
     move = %{home: home, source: source, cwd: destination, hook: request.hook}
     assert {:ok, %{}} = Target.stream(nil, "discard_moved_hook", move)
-    assert JSON.decode!(File.read!(Path.join([destination, ".agents", "hooks.json"]))) == unrelated
+
+    assert JSON.decode!(File.read!(Path.join([destination, ".agents", "hooks.json"]))) ==
+             unrelated
+
     assert {:ok, %{}} = Target.stream(nil, "project", %{request | cwd: destination})
     assert {:ok, %{}} = Target.stream(nil, "check", %{request | cwd: destination})
   end
@@ -227,6 +322,7 @@ defmodule Tightbeam.Harness.AntigravityTest do
 
     assert :ok = Antigravity.project_identity(home, cwd, "second identity", opts)
     assert :ok = Antigravity.check_identity_wiring(cwd, wiring, second)
+
     assert {:error, :antigravity_identity_hook_unverified} =
              Antigravity.check_identity_wiring(cwd, wiring, first)
 
@@ -243,6 +339,7 @@ defmodule Tightbeam.Harness.AntigravityTest do
 
     File.rm!(hooks_path)
     assert :ok = File.ln_s(wiring.identity, hooks_path)
+
     assert {:error, :antigravity_identity_hook_unverified} =
              Antigravity.project_identity(home, cwd, "third identity", opts)
 
