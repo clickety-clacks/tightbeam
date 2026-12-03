@@ -106,6 +106,22 @@ defmodule Tightbeam.Harness.AntigravityTest do
 
     assert {:error, :unverified_antigravity_target} = Target.provision(nil, wrong)
     refute File.exists?(paths.binary)
+
+    linked_archive = Path.join(root, "linked-fixture.tgz")
+    File.rm!(script)
+    File.ln_s!("other-member", script)
+    {_, 0} = System.cmd("tar", ["-czf", linked_archive, "-C", source, "antigravity"])
+
+    linked_release = %{
+      release
+      | url: "file://" <> linked_archive,
+        sha512: hash.(:sha512, File.read!(linked_archive))
+    }
+
+    assert {:error, :unverified_antigravity_target} =
+             Target.provision(nil, put_in(request, [:releases, platform], linked_release))
+
+    refute File.exists?(paths.binary)
     assert {:ok, %{}} = Target.provision(nil, request)
     assert File.read!(paths.binary) == content
     assert {:ok, %{}} = Target.provision(nil, wrong)
