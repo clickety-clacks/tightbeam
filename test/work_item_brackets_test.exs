@@ -217,7 +217,7 @@ defmodule Tightbeam.WorkItemBracketsTest do
         do: assert(get(ctx, id).workItem.deliveryOwnerSessionKey == "successor")
   end
 
-  test "item-only custody transfer preserves routing and readdresses and rearms saved slate",
+  test "item-only custody transfer preserves routing and raises one new slate per bare item",
        ctx do
     owner = ctx.holder.owner_user_id
     source = Org.personal_session_key(owner)
@@ -248,14 +248,17 @@ defmodule Tightbeam.WorkItemBracketsTest do
     assert result["after"]["assignments"] == []
     assert routing_wake_id(ctx.db, bare.id) == routing
     assert Wakes.get(ctx.db, routing).session_key == source
-    assert slate_wake_id(ctx.db, drained.id) == slate
-    assert Wakes.get(ctx.db, slate).session_key == "successor"
-    assert item_wake_count(ctx.db, bare.id) == 1
-    assert item_wake_count(ctx.db, drained.id) == 1
+    current_slate = slate_wake_id(ctx.db, drained.id)
+    refute current_slate == slate
+    assert Wakes.get(ctx.db, slate).state == "canceled"
+    assert Wakes.get(ctx.db, current_slate).session_key == "successor"
+    assert Wakes.get(ctx.db, slate_wake_id(ctx.db, bare.id)).session_key == "successor"
     assert ctx.handlers["session-custody-transfer"].(call) == result
-    deliver_bracket_wake(ctx.db, Wakes.get(ctx.db, slate))
+    assert slate_wake_id(ctx.db, drained.id) == current_slate
+
+    deliver_bracket_wake(ctx.db, Wakes.get(ctx.db, current_slate))
     rearmed = Wakes.get(ctx.db, slate_wake_id(ctx.db, drained.id))
-    assert rearmed.wake_id != slate
+    assert rearmed.wake_id != current_slate
     assert rearmed.session_key == "successor"
   end
 
@@ -1079,7 +1082,8 @@ defmodule Tightbeam.WorkItemBracketsTest do
     # Durable row (survives a crash between commit and any delivery — no callback).
     assert wake.state == "pending"
     assert wake.session_key == Org.personal_session_key("flynn")
-    assert wake.prompt =~ "slate clear"
+    assert wake.prompt =~ "Assignment #{a.id} was completed by session:holder."
+    assert wake.prompt =~ "Open a card, record a wait, close, icebox, or fail the item."
 
     {:ok, a2} = disp_assign(ctx, {:user, "flynn"}, "holder", "w2", item.id)
     assert a2.workItemId == item.id
@@ -1259,7 +1263,7 @@ defmodule Tightbeam.WorkItemBracketsTest do
 
     assert Enum.any?(
              Projection.list_after(ctx.db, Org.personal_session_key("flynn"), nil, 10),
-             &(&1.content =~ "slate clear")
+             &(&1.content =~ "Open a card, record a wait, close, icebox, or fail the item.")
            )
 
     # work-item-fail disposes and cancels bracket 2.
@@ -1570,19 +1574,37 @@ defmodule Tightbeam.WorkItemBracketsTest do
     assert rearmed.session_key == owner_session
   end
 
-  for retirement_time <- [:before_arm, :before_rearm] do
+  for retirement_time <- [:before_arm, :before_rearm], mode <- [:ordinary, :ephemeral] do
     @retirement_time retirement_time
-    test "slate notices fall back after delivery owner retirement #{@retirement_time}", ctx do
+    @retirement_mode mode
+    test "slate notices fall back after #{@retirement_mode} delivery owner retirement #{@retirement_time}",
+         ctx do
       delivery_owner = ctx.dsession.session_key
       owner_session = Org.personal_session_key(ctx.holder.owner_user_id)
       item = create(ctx, {:user, ctx.holder.owner_user_id}, %{title: "Retired delivery owner"})
       update(ctx, item.id, %{delivery_owner_session_key: delivery_owner})
 
+      retire = fn ->
+        assert {:ok, %{state: "retired"}} =
+                 DB.transaction_then(
+                   ctx.db,
+                   fn txn ->
+                     Org.retire_in_txn(txn, delivery_owner, "test:retirement",
+                       mode: @retirement_mode
+                     )
+                   end,
+                   fn txn, session ->
+                     Wakes.row_commit_in_txn(txn, [])
+                     session
+                   end
+                 )
+      end
+
       {:ok, assignment} =
         disp_assign(ctx, {:user, ctx.holder.owner_user_id}, "holder", "w", item.id)
 
       if @retirement_time == :before_arm do
-        assert %{state: "retired"} = Org.retire(ctx.db, delivery_owner, "test:retirement")
+        retire.()
       end
 
       complete(ctx, "holder", assignment.id)
@@ -1592,14 +1614,16 @@ defmodule Tightbeam.WorkItemBracketsTest do
         assert slate.session_key == owner_session
       else
         assert slate.session_key == delivery_owner
-        assert %{state: "retired"} = Org.retire(ctx.db, delivery_owner, "test:retirement")
+        retire.()
       end
 
       assert get(ctx, item.id).workItem.deliveryOwnerSessionKey == delivery_owner
-      deliver_bracket_wake(ctx.db, Wakes.get(ctx.db, slate.wake_id))
+      current_slate = Wakes.get(ctx.db, slate_wake_id(ctx.db, item.id))
+      assert current_slate.session_key == owner_session
+      deliver_bracket_wake(ctx.db, current_slate)
 
       rearmed = Wakes.get(ctx.db, slate_wake_id(ctx.db, item.id))
-      refute rearmed.wake_id == slate.wake_id
+      refute rearmed.wake_id == current_slate.wake_id
       assert rearmed.session_key == owner_session
     end
   end
@@ -1756,6 +1780,183 @@ defmodule Tightbeam.WorkItemBracketsTest do
     end
   end
 
+  for resolution <- [:release, :withdraw, :fallback] do
+    @resolution resolution
+    test "handoff card inherits only its own item wait until #{@resolution}", ctx do
+      item = create(ctx, {:user, "flynn"}, %{title: "Handoff during a wait"})
+      session(ctx.db, "new-owner", "flynn")
+      upstream = create(ctx, {:user, "flynn"}, %{title: "Dependency"})
+      {:ok, resolver} = disp_assign(ctx, {:user, "flynn"}, "holder", "Dependency", upstream.id)
+
+      target =
+        if @resolution == :fallback,
+          do: %{condition_kind: "dependency-ready", condition_scope: item.id},
+          else: %{assignment_id: resolver.id}
+
+      %{wait: wait} = record_item_wait(ctx, item.id, target)
+
+      assert %{workItem: %{deliveryOwnerSessionKey: "new-owner"}} =
+               ctx.handlers["work-item-handoff"].(
+                 work_item_call("work-item-handoff", {:user, "flynn"}, %{
+                   work_item_id: item.id,
+                   delivery_owner_session_key: "new-owner",
+                   brief: "Coordinate after the dependency clears."
+                 })
+               )
+
+      assert {:ok, [[card]]} =
+               DB.query(
+                 ctx.db,
+                 "SELECT id FROM assignments WHERE workItemId=?1 AND holderKey='new-owner'",
+                 [
+                   item.id
+                 ]
+               )
+
+      # Hold only the brief out of the eligibility window so it cannot mask the
+      # inherited wait. The wait itself still goes through the real commands.
+      assert {:ok, _} =
+               DB.query(ctx.db, "UPDATE wakes SET dueAt=?2 WHERE assignmentId=?1", [
+                 card,
+                 Wakes.no_deadline()
+               ])
+
+      {:ok, separate} = disp_assign(ctx, {:user, "flynn"}, "holder", "Separate work", item.id)
+      assert Wakes.get(ctx.db, wait.wakeId).session_key == "new-owner"
+      assert get(ctx, item.id).wait.active
+      refute Tightbeam.HolderProd.evidence(ctx.db, card, "new-owner")
+      assert Tightbeam.HolderProd.evidence(ctx.db, separate.id, "holder")
+      assert slate_wake_id(ctx.db, item.id) == nil
+
+      case @resolution do
+        :release ->
+          complete(ctx, "holder", resolver.id)
+
+        :withdraw ->
+          ctx.handlers["work-item-wait-withdraw"].(
+            work_item_call("work-item-wait-withdraw", {:user, "flynn"}, %{work_item_id: item.id})
+          )
+
+        :fallback ->
+          assert {:ok, _} =
+                   DB.query(ctx.db, "UPDATE wakes SET dueAt=0 WHERE wakeId=?1", [wait.wakeId])
+
+          assert :ok = Wakes.fire_due(item_wait_scheduler(ctx))
+      end
+
+      refute get(ctx, item.id).wait.active
+      assert Tightbeam.HolderProd.evidence(ctx.db, card, "new-owner")
+      assert slate_wake_id(ctx.db, item.id) == nil
+    end
+  end
+
+  for move <- [:takeover_revoke, :custody_completion, :retirement_sweep, :replacement_revoke],
+      waiting? <- [false, true] do
+    @move move
+    @waiting waiting?
+    test "#{@move} raises one coverage alert unless its item waits (wait=#{@waiting})", ctx do
+      session(ctx.db, "former-holder", "flynn")
+      session(ctx.db, "new-owner", "flynn")
+      item = create(ctx, {:user, "flynn"}, %{title: "Item moved during reorganization"})
+      upstream = create(ctx, {:user, "flynn"}, %{title: "Upstream dependency"})
+      {:ok, resolver} = disp_assign(ctx, {:user, "flynn"}, "holder", "Dependency", upstream.id)
+
+      wait =
+        if @waiting do
+          %{wait: wait} = record_item_wait(ctx, item.id, %{assignment_id: resolver.id})
+          wait
+        end
+
+      {:ok, card} =
+        disp_assign(ctx, {:user, "flynn"}, "former-holder", "Work in progress", item.id)
+
+      update(ctx, item.id, %{delivery_owner_session_key: "new-owner"})
+      assert slate_wake_id(ctx.db, item.id) == nil
+
+      outcome =
+        case @move do
+          :takeover_revoke ->
+            assert %{state: "closed"} =
+                     ctx.handlers["revoke-assignment"].(%{
+                       verb: "revoke-assignment",
+                       principal: {:session, "new-owner"},
+                       origin: "agent:new-owner",
+                       session_key: "new-owner",
+                       params: %{assignment_id: card.id, reason: "Taking over"}
+                     })
+
+            "revoked"
+
+          :custody_completion ->
+            assert %{assignment: %{state: "closed"}} =
+                     complete(ctx, "former-holder", card.id)
+
+            "completed"
+
+          :retirement_sweep ->
+            assert %{retired_session_keys: ["former-holder"]} =
+                     ctx.handlers["retire"].(%{
+                       verb: "retire",
+                       principal: {:user, "flynn"},
+                       origin: "user:flynn",
+                       session_key: "former-holder",
+                       params: %{}
+                     })
+
+            "revoked"
+
+          :replacement_revoke ->
+            assert %{state: "closed"} = revoke(ctx, card.id)
+            "revoked"
+        end
+
+      if @waiting do
+        assert get(ctx, item.id).wait.active
+        assert slate_wake_id(ctx.db, item.id) == nil
+        complete(ctx, "holder", resolver.id)
+
+        assert %{session_key: "new-owner", recognition_path: "success"} =
+                 Wakes.get(ctx.db, wait.wakeId)
+
+        reminder = Wakes.get(ctx.db, slate_wake_id(ctx.db, item.id))
+        assert reminder.session_key == "new-owner"
+        assert reminder.due_at > Wakes.get(ctx.db, wait.wakeId).recognition_at
+      else
+        assert %{session_key: "new-owner", state: "pending", prompt: prompt} =
+                 Wakes.get(ctx.db, slate_wake_id(ctx.db, item.id))
+
+        assert prompt =~ "Assignment #{card.id} was #{outcome} by "
+        assert item_wake_count(ctx.db, item.id) == 1
+      end
+    end
+  end
+
+  test "an agent closing its final card before retirement raises once to its active parent",
+       ctx do
+    user = "flynn"
+    item = create(ctx, {:user, user}, %{title: "Unfinished work before retirement"})
+    session(ctx.db, "active-parent", user)
+    session(ctx.db, "retiring-holder", user)
+
+    assert {:ok, _} =
+             DB.query(
+               ctx.db,
+               "UPDATE sessions SET spawnedBy='active-parent' WHERE sessionKey='retiring-holder'"
+             )
+
+    {:ok, assignment} = disp_assign(ctx, {:user, user}, "retiring-holder", "Last card", item.id)
+
+    assert %{assignment: %{outcome: "completed"}} =
+             complete(ctx, "retiring-holder", assignment.id)
+
+    alert = slate_wake_id(ctx.db, item.id)
+    assert %{session_key: "active-parent", prompt: prompt} = Wakes.get(ctx.db, alert)
+    assert prompt =~ "Assignment #{assignment.id} was completed by session:retiring-holder."
+
+    assert %{state: "retired"} = Org.retire(ctx.db, "retiring-holder", "test:retirement")
+    assert slate_wake_id(ctx.db, item.id) == alert
+  end
+
   test "item owner and delivery owner can record waits; open assignments retain their own waits",
        ctx do
     item = create(ctx, {:user, "flynn"}, %{title: "Wait authority"})
@@ -1888,12 +2089,19 @@ defmodule Tightbeam.WorkItemBracketsTest do
     reminder = routing_wake_id(ctx.db, item.id)
     rule_path = Path.join(ctx.law_base, "identity/rules/row-reaction-work-items.toml")
     rules = File.read!(rule_path)
-    # This additive link table is the only new schema object. Preserve existing
-    # work, wake and reaction rows while bootstrapping its predecessor shape.
+    # Boot the release predecessor without either additive wait table. Keep
+    # the installed rule bytes and the preexisting work, wake and reaction rows.
+    assert {:ok, _} = DB.query(ctx.db, "DROP TABLE work_item_wait_handoff_cards")
     assert {:ok, _} = DB.query(ctx.db, "DROP TABLE work_item_waits")
     assert :ok = Tightbeam.Schema.ensure_all(ctx.db)
     assert File.read!(rule_path) == rules
     assert routing_wake_id(ctx.db, item.id) == reminder
+
+    session(ctx.db, "upgraded-owner", "flynn")
+    update(ctx, item.id, %{delivery_owner_session_key: "upgraded-owner"})
+
+    assert %{session_key: "upgraded-owner"} =
+             Wakes.get(ctx.db, slate_wake_id(ctx.db, item.id))
 
     assert %{wait: %{active: true}} =
              record_item_wait(ctx, item.id, %{

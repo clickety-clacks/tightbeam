@@ -1,7 +1,7 @@
 defmodule Tightbeam.Schema do
   @moduledoc "The single production-owned schema bootstrap for a Tightbeam database."
 
-  alias Tightbeam.DB
+  alias Tightbeam.{DB, NoticeTransition}
   alias Tightbeam.DB.Txn
   require Logger
 
@@ -2685,72 +2685,96 @@ defmodule Tightbeam.Schema do
     |> Map.fetch!(:sql)
   end
 
-  # This inventory describes the existing selector. Boot still selects and
-  # executes its own migrations.
+  # Legacy boot still executes its own migrations. Each admission rank is
+  # declared on one of the edges that owns that endpoint. A nil rank means
+  # the same endpoint's rank is already declared on another edge.
+  @legacy_upgrade_edges [
+    {:model_identity, @model_identity_shape, @terminal_decision_liveness_shape, {47, nil}},
+    {:operator_decision, @operator_decision_shape, @terminal_decision_liveness_shape, {46, nil}},
+    {:notice_batching, @terminal_decision_shape, @effort_request_exit_previous_shape, {44, nil}},
+    {:notice_batching, @terminal_decision_liveness_shape, @effort_request_exit_previous_shape,
+     {45, nil}},
+    {:effort_request_exit, @effort_request_exit_previous_shape, @effort_request_exit_shape,
+     {42, nil}},
+    {:identity_render_stamp, @identity_render_stamp_previous_shape,
+     @liveness_progress_receipts_previous_shape, {41, nil}},
+    {:identity_render_stamp, @notice_batching_pre_liveness_shape, @pre_liveness_identity_shape,
+     {43, nil}},
+    {:liveness_progress_receipts, @liveness_progress_receipts_previous_shape,
+     @row_driven_waits_previous_shape, {40, nil}},
+    {:liveness_progress_receipts, @pre_liveness_identity_shape, @pre_liveness_rules_shape,
+     {37, nil}},
+    {:row_driven_rules, @row_driven_rules_previous_shape, @row_driven_waits_previous_shape,
+     {39, nil}},
+    {:row_driven_waits, @row_driven_waits_previous_shape, @row_driven_coverage_previous_shape,
+     {38, nil}},
+    {:row_driven_waits, @pre_liveness_rules_shape, @coverage_pre_liveness_previous_shape,
+     {36, nil}},
+    {:row_driven_coverage, @row_driven_coverage_previous_shape, @shape, {33, nil}},
+    {:row_driven_coverage, @coverage_pre_liveness_previous_shape, @pre_liveness_shape, {34, nil}},
+    {:wait_admission, @admission_previous_shape, @shape, {31, nil}},
+    {:wait_admission, @admission_pre_liveness_previous_shape, @pre_liveness_shape, {32, nil}},
+    {:o2, @shape, @o2_shape, {30, nil}},
+    {:o2, @pre_liveness_shape, @o2_pre_liveness_shape, {35, nil}},
+    {:supervision_liveness, @o2_pre_liveness_shape, @o2_shape, {29, nil}},
+    {:r1, @o2_shape, @r1_shape, {28, nil}},
+    {:firehose_r1, @r1_shape, @firehose_shape, {27, nil}},
+    {:session_reparent, @firehose_shape, @reparent_shape, {26, nil}},
+    {:artifact_durability, @reparent_shape, @durability_shape, {25, nil}},
+    {:pi_providers, @durability_shape, @pi_shape, {24, nil}},
+    {:addressed_po_consultation, @pi_shape, @addressed_po_shape, {23, nil}},
+    {:addressed_po_consultation, @legacy_cursor_provider_shape, @cursor_provider_shape,
+     {21, nil}},
+    {:cursor_provider, @addressed_po_shape, @cursor_provider_shape, {22, nil}},
+    {:cannot_proceed, @cursor_provider_shape, @cannot_proceed_shape, {20, nil}},
+    {:stale_turn_settlement, @cannot_proceed_shape, @settlement_shape, {19, nil}},
+    {:terminal_credential_failure, @settlement_shape, @terminal_credential_shape, {18, nil}},
+    {:agent_reparent, @terminal_credential_shape, @agent_reparent_shape, {17, nil}},
+    {:artifact_origins, @agent_reparent_shape, @artifact_origin_shape, {16, nil}},
+    {:identity_publication_denial_diagnostic,
+     @identity_publication_denial_diagnostic_previous_shape,
+     @identity_publication_denial_diagnostic_shape, {15, nil}},
+    {:work_item_delivery_owner_link, @identity_publication_denial_diagnostic_shape,
+     @work_item_owner_link_shape, {14, nil}},
+    {:assignment_source_replacement, @work_item_owner_link_shape,
+     @assignment_source_replacement_shape, {13, nil}},
+    {:notice_source_payload, @assignment_source_replacement_shape, @notice_source_payload_shape,
+     {12, nil}},
+    {:decision_request_row_schema, @notice_source_payload_shape,
+     @decision_request_row_schema_shape, {11, nil}},
+    {:launch_preparation_boot, @decision_request_row_schema_shape, @launch_preparation_boot_shape,
+     {10, nil}},
+    {:evidence_release, @launch_preparation_boot_shape, @evidence_release_shape, {9, nil}},
+    {:session_identity, @evidence_release_shape, @session_identity_shape, {8, nil}},
+    {:closed_assignment_reconciliation, @session_identity_shape,
+     @closed_assignment_reconciliation_shape, {7, nil}},
+    {:artifact_process_attribution, @closed_assignment_reconciliation_shape,
+     @artifact_process_attribution_shape, {6, nil}},
+    {:artifact_process_attribution, @session_custody_shape,
+     @session_custody_artifact_process_shape, {4, nil}},
+    {:session_custody, @artifact_process_attribution_shape,
+     @session_custody_artifact_process_shape, {5, nil}},
+    {:attest_lifecycle_actor, @session_custody_artifact_process_shape,
+     @attest_lifecycle_actor_shape, {3, nil}},
+    {:holder_role, @attest_lifecycle_actor_shape, @holder_role_shape, {2, 1}}
+  ]
+  @recognition_upgrade_phase :recognition_data_format
+  @command_execution_upgrade_phase :command_execution_storage
+  @harness_process_upgrade_phase :harness_process_storage
+  @upgrade_registry Tightbeam.Schema.UpgradeRegistry.assemble!(@legacy_upgrade_edges, [
+                      @recognition_upgrade_phase,
+                      @command_execution_upgrade_phase,
+                      @harness_process_upgrade_phase
+                    ])
+
+  @doc false
+  def legacy_upgrade_edges, do: @legacy_upgrade_edges
+
   @doc false
   def stamped_upgrade_steps do
-    [
-      {:model_identity, @model_identity_shape, @terminal_decision_liveness_shape},
-      {:operator_decision, @operator_decision_shape, @terminal_decision_liveness_shape},
-      {:notice_batching, @terminal_decision_shape, @effort_request_exit_previous_shape},
-      {:notice_batching, @terminal_decision_liveness_shape, @effort_request_exit_previous_shape},
-      {:effort_request_exit, @effort_request_exit_previous_shape, @effort_request_exit_shape},
-      {:identity_render_stamp, @identity_render_stamp_previous_shape,
-       @liveness_progress_receipts_previous_shape},
-      {:identity_render_stamp, @notice_batching_pre_liveness_shape, @pre_liveness_identity_shape},
-      {:liveness_progress_receipts, @liveness_progress_receipts_previous_shape,
-       @row_driven_waits_previous_shape},
-      {:liveness_progress_receipts, @pre_liveness_identity_shape, @pre_liveness_rules_shape},
-      {:row_driven_rules, @row_driven_rules_previous_shape, @row_driven_waits_previous_shape},
-      {:row_driven_waits, @row_driven_waits_previous_shape, @row_driven_coverage_previous_shape},
-      {:row_driven_waits, @pre_liveness_rules_shape, @coverage_pre_liveness_previous_shape},
-      {:row_driven_coverage, @row_driven_coverage_previous_shape, @shape},
-      {:row_driven_coverage, @coverage_pre_liveness_previous_shape, @pre_liveness_shape},
-      {:wait_admission, @admission_previous_shape, @shape},
-      {:wait_admission, @admission_pre_liveness_previous_shape, @pre_liveness_shape},
-      {:o2, @shape, @o2_shape},
-      {:o2, @pre_liveness_shape, @o2_pre_liveness_shape},
-      {:supervision_liveness, @o2_pre_liveness_shape, @o2_shape},
-      {:r1, @o2_shape, @r1_shape},
-      {:firehose_r1, @r1_shape, @firehose_shape},
-      {:session_reparent, @firehose_shape, @reparent_shape},
-      {:artifact_durability, @reparent_shape, @durability_shape},
-      {:pi_providers, @durability_shape, @pi_shape},
-      {:addressed_po_consultation, @pi_shape, @addressed_po_shape},
-      {:addressed_po_consultation, @legacy_cursor_provider_shape, @cursor_provider_shape},
-      {:cursor_provider, @addressed_po_shape, @cursor_provider_shape},
-      {:cannot_proceed, @cursor_provider_shape, @cannot_proceed_shape},
-      {:stale_turn_settlement, @cannot_proceed_shape, @settlement_shape},
-      {:terminal_credential_failure, @settlement_shape, @terminal_credential_shape},
-      {:agent_reparent, @terminal_credential_shape, @agent_reparent_shape},
-      {:artifact_origins, @agent_reparent_shape, @artifact_origin_shape},
-      {:identity_publication_denial_diagnostic,
-       @identity_publication_denial_diagnostic_previous_shape,
-       @identity_publication_denial_diagnostic_shape},
-      {:work_item_delivery_owner_link, @identity_publication_denial_diagnostic_shape,
-       @work_item_owner_link_shape},
-      {:assignment_source_replacement, @work_item_owner_link_shape,
-       @assignment_source_replacement_shape},
-      {:notice_source_payload, @assignment_source_replacement_shape,
-       @notice_source_payload_shape},
-      {:decision_request_row_schema, @notice_source_payload_shape,
-       @decision_request_row_schema_shape},
-      {:launch_preparation_boot, @decision_request_row_schema_shape,
-       @launch_preparation_boot_shape},
-      {:evidence_release, @launch_preparation_boot_shape, @evidence_release_shape},
-      {:session_identity, @evidence_release_shape, @session_identity_shape},
-      {:closed_assignment_reconciliation, @session_identity_shape,
-       @closed_assignment_reconciliation_shape},
-      {:artifact_process_attribution, @closed_assignment_reconciliation_shape,
-       @artifact_process_attribution_shape},
-      {:artifact_process_attribution, @session_custody_shape,
-       @session_custody_artifact_process_shape},
-      {:session_custody, @artifact_process_attribution_shape,
-       @session_custody_artifact_process_shape},
-      {:attest_lifecycle_actor, @session_custody_artifact_process_shape,
-       @attest_lifecycle_actor_shape},
-      {:holder_role, @attest_lifecycle_actor_shape, @holder_role_shape}
-    ]
+    Enum.map(@legacy_upgrade_edges, fn {id, predecessor, target, _admission} ->
+      {id, predecessor, target}
+    end)
   end
 
   @doc false
@@ -2901,58 +2925,53 @@ defmodule Tightbeam.Schema do
   end
 
   @doc false
-  def guard_compatible_stamps do
-    # The first entry is the target stamp a successful boot must reach.
-    [
-      @holder_role_shape,
-      @attest_lifecycle_actor_shape,
-      @session_custody_artifact_process_shape,
-      @session_custody_shape,
-      @artifact_process_attribution_shape,
-      @closed_assignment_reconciliation_shape,
-      @session_identity_shape,
-      @evidence_release_shape,
-      @launch_preparation_boot_shape,
-      @decision_request_row_schema_shape,
-      @notice_source_payload_shape,
-      @assignment_source_replacement_shape,
-      @work_item_owner_link_shape,
-      @identity_publication_denial_diagnostic_shape,
-      @artifact_origin_shape,
-      @agent_reparent_shape,
-      @terminal_credential_shape,
-      @settlement_shape,
-      @cannot_proceed_shape,
-      @cursor_provider_shape,
-      @legacy_cursor_provider_shape,
-      @addressed_po_shape,
-      @pi_shape,
-      @durability_shape,
-      @reparent_shape,
-      @firehose_shape,
-      @r1_shape,
-      @o2_shape,
-      @o2_pre_liveness_shape,
-      @shape,
-      @admission_previous_shape,
-      @admission_pre_liveness_previous_shape,
-      @row_driven_coverage_previous_shape,
-      @coverage_pre_liveness_previous_shape,
-      @pre_liveness_shape,
-      @pre_liveness_rules_shape,
-      @pre_liveness_identity_shape,
-      @row_driven_waits_previous_shape,
-      @row_driven_rules_previous_shape,
-      @liveness_progress_receipts_previous_shape,
-      @identity_render_stamp_previous_shape,
-      @effort_request_exit_previous_shape,
-      @notice_batching_pre_liveness_shape,
-      @terminal_decision_shape,
-      @terminal_decision_liveness_shape,
-      @operator_decision_shape,
-      @model_identity_shape
-    ]
-    |> Enum.uniq()
+  def guard_compatible_stamps, do: @upgrade_registry.admission
+
+  @doc false
+  def recognition_data_format_upgrades do
+    Map.get(@upgrade_registry.phases, @recognition_upgrade_phase, [])
+  end
+
+  @doc false
+  def ensure_command_execution_storage(db) do
+    run_storage_steps(
+      db,
+      @command_execution_upgrade_phase,
+      Tightbeam.Schema.CommandExecutionStorage
+    )
+  end
+
+  defp ensure_harness_process_storage(db) do
+    run_storage_steps(db, @harness_process_upgrade_phase, __MODULE__)
+  end
+
+  @doc false
+  def install_harness_process_storage_v1(db) do
+    case DB.query(db, """
+         SELECT count(*) FROM sqlite_schema
+         WHERE (type='table' AND name IN ('harness_processes', 'harness_park_fences', 'harness_park_fence_owners'))
+            OR (type='index' AND name='harness_processes_adapter_launch_sequence')
+         """) do
+      {:ok, [[4]]} ->
+        :ok
+
+      {:ok, [[_missing_objects]]} ->
+        Tightbeam.HarnessProcess.ensure_schema(db)
+
+      {:error, error} ->
+        {:error, error}
+    end
+  end
+
+  defp run_storage_steps(db, phase, owner) do
+    @upgrade_registry.phases
+    |> Map.fetch!(phase)
+    |> Enum.reduce_while(:ok, fn step, :ok ->
+      case apply(owner, step.transformation, [db]) do
+        :ok -> {:cont, :ok}
+        {:error, _reason} = error -> {:halt, error}
+      end
+    end)
   end
 
   @doc false
@@ -3247,7 +3266,8 @@ defmodule Tightbeam.Schema do
     :ok = upgrade_compactor_model_rate_limit_source(db)
     :ok = Tightbeam.Escalation.ensure_coordinator_operator_schema(db)
     :ok = Tightbeam.CoordinatorHoldDecisions.ensure_schema(db)
-    :ok = Tightbeam.HarnessProcess.ensure_fence_owners_schema(db)
+    :ok = ensure_harness_process_storage(db)
+    :ok = ensure_command_execution_storage(db)
     :ok = Tightbeam.RateLimitReset.ensure_schema(db)
     :ok = Tightbeam.Wakes.ensure_terminal_retry_schema(db)
 
@@ -4093,19 +4113,7 @@ defmodule Tightbeam.Schema do
 
   defp stamp_wake_delivery_rows_in_txn(txn, rows) do
     Enum.each(rows, fn [rowid] ->
-      Txn.q(
-        txn,
-        """
-        UPDATE wakes SET deliveredTurnSeq=COALESCE(
-          (SELECT t.seq FROM turns t WHERE t.wakeId=wakes.wakeId ORDER BY t.seq LIMIT 1),
-          (SELECT t.seq FROM notice_batch_members m
-            JOIN notice_batches b ON b.batchId=m.batchId
-            JOIN turns t ON t.wakeId=b.deliveryWakeId
-            WHERE m.sourceWakeId=wakes.wakeId AND m.state='included' ORDER BY t.seq LIMIT 1))
-        WHERE rowid=?1 AND deliveredTurnSeq IS NULL
-        """,
-        [rowid]
-      )
+      NoticeTransition.apply_in_txn(txn, :backfill_delivery, [rowid])
     end)
   end
 

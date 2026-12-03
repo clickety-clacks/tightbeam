@@ -11,6 +11,8 @@ defmodule Tightbeam.DB do
   alias Exqlite.Sqlite3
   alias Tightbeam.{DBObservation, ErrorDiagnostic}
 
+  @default_owner_adapters Application.compile_env!(:tightbeam, :db_owner_adapters)
+
   defmodule Migration do
     @moduledoc false
     @enforce_keys [:server]
@@ -624,8 +626,8 @@ defmodule Tightbeam.DB do
   commit. This is the row-commit recognition seam: the callback cannot recursively enter the
   DB owner.
 
-  `after_commit` may instead name a follow-up kind, a module implementing
-  `Tightbeam.Recognition.Kind`. The commit then stores the kind's facts as data rather
+  `after_commit` may instead name a follow-up kind registered by the
+  transaction-followup adapter. The commit then stores the kind's facts as data rather
   than a callback, so any later build that knows the kind can replay it, and the caller
   receives the prepared result.
   """
@@ -642,21 +644,24 @@ defmodule Tightbeam.DB do
     startup? = match?(%Migration{}, server) or Process.get(@startup_wait_key)
     deadline = if startup?, do: nil, else: System.monotonic_time(:millisecond) + call_timeout()
 
-    case observed_call(
-           server,
-           if(opts == [],
-             do: {:transaction_then, prepare, after_commit},
-             else: {:transaction_then, prepare, after_commit, opts}
-           ),
-           "db.transaction",
-           call_timeout()
-         ) do
-      {:ok, %Tightbeam.Recognition.Pending{} = pending} ->
-        Tightbeam.Recognition.inline(server, pending, after_commit, opts, deadline)
+    result =
+      observed_call(
+        server,
+        if(opts == [],
+          do: {:transaction_then, prepare, after_commit},
+          else: {:transaction_then, prepare, after_commit, opts}
+        ),
+        "db.transaction",
+        call_timeout()
+      )
 
-      other ->
-        other
-    end
+    owner_adapter!(:transaction_followups).inline_result(
+      server,
+      result,
+      after_commit,
+      opts,
+      deadline
+    )
   end
 
   @doc false
@@ -940,6 +945,12 @@ defmodule Tightbeam.DB do
     end
   end
 
+  defp owner_adapter!(name) do
+    :tightbeam
+    |> Application.get_env(:db_owner_adapters, @default_owner_adapters)
+    |> Keyword.fetch!(name)
+  end
+
   @impl true
   def init(opts) do
     # Before the connection: a bad call timeout stops this owner starting, which
@@ -968,8 +979,11 @@ defmodule Tightbeam.DB do
       end
 
       :ok = load_topline_unicode(conn)
-      if path == ":memory:", do: :ok = Tightbeam.Recognition.ensure_sqlite_schema(conn)
-      {:ok, retry} = Tightbeam.Recognition.start_link(self(), path == ":memory:")
+
+      if path == ":memory:",
+        do: :ok = owner_adapter!(:transaction_followups).ensure_sqlite_schema(conn)
+
+      {:ok, retry} = owner_adapter!(:transaction_followups).start_link(self(), path == ":memory:")
       audits = start_audits(path)
       readers = open_readers(path)
       :persistent_term.put({__MODULE__, self()}, readers)
@@ -993,7 +1007,7 @@ defmodule Tightbeam.DB do
   defp start_audits(":memory:"), do: nil
 
   defp start_audits(_path) do
-    {:ok, audits} = Tightbeam.DispatchAudit.start_link(self())
+    {:ok, audits} = owner_adapter!(:audit_worker).start_link(self())
     audits
   end
 
@@ -1037,9 +1051,7 @@ defmodule Tightbeam.DB do
       Process.exit(child, :shutdown)
     end
 
-    :persistent_term.erase({Tightbeam.DispatchAudit, self()})
-    :persistent_term.erase({Tightbeam.Recognition, self()})
-    :persistent_term.erase({Tightbeam.FilingRemedy, self()})
+    Enum.each(owner_adapter!(:owner_registrations), &:persistent_term.erase({&1, self()}))
     :persistent_term.erase({__MODULE__, self()})
     Enum.each(readers, &GenServer.stop/1)
     :ok = clear_statement_cache(conn)
@@ -1288,7 +1300,14 @@ defmodule Tightbeam.DB do
             fn txn ->
               result = callback.(txn)
               transitions = take_row_commits(txn)
-              Tightbeam.Recognition.record(txn, after_commit, result, transitions, opts)
+
+              owner_adapter!(:transaction_followups).record(
+                txn,
+                after_commit,
+                result,
+                transitions,
+                opts
+              )
             end,
             fenced_archetypes(state),
             nil,

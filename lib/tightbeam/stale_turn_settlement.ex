@@ -13,8 +13,7 @@ defmodule Tightbeam.StaleTurnSettlement do
     HarnessHealth,
     Idempotency,
     Ledger,
-    Org,
-    Placement
+    Org
   }
 
   alias Tightbeam.Acp.{Adapter, Conn}
@@ -103,14 +102,7 @@ defmodule Tightbeam.StaleTurnSettlement do
   def settle(db, request, fence_valid? \\ fn -> true end) do
     case preliminary(db, request) do
       {:ok, %{adapter_gen: adapter_gen, harness: harness, host: host}} ->
-        harness_id = Harness.parse!(harness).id()
-
-        key =
-          if harness_id == :pi do
-            Placement.pi_session_adapter_key(request.session_key, host)
-          else
-            {harness_id, "shared", host}
-          end
+        key = Harness.session_adapter_key(Harness.parse!(harness), request.session_key, host)
 
         callback = fn adapter, connection_generation, coordinator_fence_valid? ->
           valid? = fn -> fence_valid?.() and coordinator_fence_valid?.() end

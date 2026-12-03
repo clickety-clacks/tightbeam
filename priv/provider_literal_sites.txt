@@ -7,6 +7,5 @@ cli/src/dispatch.rs
 cli/src/onboard_emit.rs
 cli/src/probe.rs
 lib/tightbeam/credentials.ex
-lib/tightbeam/gateway.ex
 lib/tightbeam/placement.ex
 lib/tightbeam/terminal_credential_failure.ex

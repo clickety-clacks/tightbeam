@@ -4,5 +4,6 @@ skills = ["enzo-github-change", "enzo-github-observe", "enzo-github-integrate", 
 [guidance]
 text = """
 #include "operating-manual.md"
+#include "uncle-enzo.md"
 #include "enzo-github-context.md"
 """

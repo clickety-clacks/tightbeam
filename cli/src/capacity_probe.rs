@@ -110,11 +110,6 @@ fn claude_usage_at(
     )?;
     let mut sample = normalize_claude(&payload, now_ms())?;
     let profile = request(agent.get(profile_url).set("Authorization", &auth));
-    if let Err(error) = &profile {
-        if error["code"] == "UPSTREAM_RATE_LIMITED" {
-            sample["profileHold"] = error.clone();
-        }
-    }
     let (status, status_reason) = match profile {
         Ok(profile) => match field(&profile, "subscription_status") {
             Ok(Some(Value::String(status)))
@@ -125,7 +120,29 @@ fn claude_usage_at(
             Ok(None) => ("unknown".into(), Some("not_exposed_by_provider")),
             _ => ("unknown".into(), Some("unrecognized_value")),
         },
-        Err(_) => ("unknown".into(), Some("read_failed")),
+        Err(error) if error["code"] == "UPSTREAM_RATE_LIMITED" => {
+            sample["profileHold"] = error;
+            ("unknown".into(), Some("read_failed"))
+        }
+        Err(error) => {
+            let (code, message) = match error["code"].as_str() {
+                Some("CREDENTIAL_REJECTED") => (
+                    "CREDENTIAL_REJECTED",
+                    "Profile request credentials were rejected",
+                ),
+                Some("UPSTREAM_CONTRACT_CHANGED") => (
+                    "UPSTREAM_CONTRACT_CHANGED",
+                    "Profile response could not be decoded",
+                ),
+                Some("UPSTREAM_TIMEOUT") => ("UPSTREAM_TIMEOUT", "Profile request timed out"),
+                _ => ("UPSTREAM_UNAVAILABLE", "Profile request failed"),
+            };
+            sample["diagnostics"]
+                .as_array_mut()
+                .expect("normalized usage has a diagnostics array")
+                .push(json!({"code": code, "message": message}));
+            ("unknown".into(), Some("read_failed"))
+        }
     };
     let (plan, plan_reason) = match &oauth["subscriptionType"] {
         Value::String(plan) if !plan.trim().is_empty() => (Some(plan), None),
@@ -746,7 +763,23 @@ mod tests {
     }
 
     #[test]
-    fn claude_file_read_only_calls_usage_and_profile_and_keeps_retry_after() {
+    fn claude_profile_failures_keep_usage_and_safe_diagnostics() {
+        check_claude_profile_failure(
+            "429 Too Many Requests\r\nRetry-After: 3600\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            json!({"code":"UPSTREAM_RATE_LIMITED","retryAfterSeconds":3600}),
+            json!([]),
+        );
+        check_claude_profile_failure(
+            "200 OK\r\nConnection: close\r\nContent-Length: 15\r\n\r\nprivate-profile",
+            Value::Null,
+            json!([{
+                "code": "UPSTREAM_CONTRACT_CHANGED",
+                "message": "Profile response could not be decoded"
+            }]),
+        );
+    }
+
+    fn check_claude_profile_failure(response: &'static str, hold: Value, diagnostics: Value) {
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
 
@@ -758,10 +791,7 @@ mod tests {
                     "/usage",
                     "200 OK\r\nConnection: close\r\nContent-Length: 32\r\n\r\n{\"five_hour\":{\"utilization\":42}}",
                 ),
-                (
-                    "/profile",
-                    "429 Too Many Requests\r\nRetry-After: 3600\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-                ),
+                ("/profile", response),
             ] {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(&mut stream);
@@ -813,11 +843,10 @@ mod tests {
         assert!(!sample.to_string().contains("synthetic-capacity-"));
         assert_eq!(sample["windows"][0]["usedPercent"], 42.0);
         assert_eq!(sample["subscription"]["statusReason"], "read_failed");
-        assert_eq!(
-            sample["profileHold"],
-            json!({"code":"UPSTREAM_RATE_LIMITED","retryAfterSeconds":3600})
-        );
-
+        assert_eq!(sample["profileHold"], hold);
+        assert_eq!(sample["diagnostics"], diagnostics);
+        assert!(!sample.to_string().contains("private-profile"));
+        assert!(!sample.to_string().contains("synthetic-access"));
         credentials["claudeAiOauth"]["expiresAt"] = json!(1);
         let bytes = serde_json::to_vec(&credentials).unwrap();
         std::fs::write(&path, &bytes).unwrap();
