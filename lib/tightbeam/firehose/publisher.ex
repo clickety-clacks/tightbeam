@@ -7,36 +7,11 @@ defmodule Tightbeam.Firehose.Publisher do
   alias Tightbeam.Firehose.{Hub, Registry}
   alias Tightbeam.StateResources
 
-  @state_verbs %{
-    "work-item-create" => {"work_item.created", &StateResources.work_item/1},
-    "work-item-update" => {"work_item.updated", &StateResources.work_item/1},
-    "work-item-icebox" => {"work_item.iceboxed", &StateResources.work_item/1},
-    "work-item-reopen" => {"work_item.reopened", &StateResources.work_item/1},
-    "work-item-close" => {"work_item.closed", &StateResources.work_item/1},
-    "work-item-fail" => {"work_item.failed", &StateResources.work_item/1},
-    "assign" => {"assignment.opened", &StateResources.assignment/1},
-    "dispatch" => {"assignment.opened", &StateResources.assignment/1},
-    "revoke-assignment" => {"assignment.closed", &StateResources.assignment/1},
-    "reopen-assignment" => {"assignment.reopened", &StateResources.assignment/1},
-    "attest" => {"attest.filed", &StateResources.attest/1},
-    "wake" => {"wake.scheduled", &StateResources.wake/1},
-    "condition" => {"condition_fact.filed", &StateResources.condition_fact/1},
-    "artifact-record" => {"artifact.recorded", &StateResources.artifact/1},
-    "operator-ask" => {"decision_request.opened", &StateResources.decision_request/1},
-    "operator-rule" => {"decision_request.ruled", &StateResources.decision_request/1},
-    "operator-withdraw" => {"decision_request.withdrawn", &StateResources.decision_request/1},
-    "approve-device" => {"device.approved", &StateResources.device/1},
-    "deny-device" => {"device.denied", &StateResources.device/1},
-    "revoke-device" => {"device.revoked", &StateResources.device/1},
-    "role-create" => {"role.created", &StateResources.role/1},
-    "role-bind" => {"role.bound", &StateResources.role/1},
-    "role-rm" => {"role.removed", &StateResources.role/1},
-    "spawn" => {"session.spawned", &StateResources.session/1},
-    "add-user" => {"user.added", &StateResources.user/1},
-    "read-marker-set" => {"read_marker.updated", &StateResources.read_marker/1},
-    "read-marker-clear" => {"read_marker.updated", &StateResources.read_marker/1},
-    "critical" => {"critical_lease.updated", &StateResources.critical_state/1}
-  }
+  # Each publishing verb's class and serializer, derived from the state
+  # resource declaration (priv/state_resources.json).
+  @state_verbs Map.new(Tightbeam.StateResourceContract.state_verbs(), fn {verb, {class, name}} ->
+                 {verb, {class, Function.capture(StateResources, name, 1)}}
+               end)
 
   @transactional_verbs MapSet.new(
                          ~w(ask answer return work-item-create work-item-handoff work-item-update work-item-icebox work-item-reopen work-item-close work-item-fail assign dispatch attest revoke-assignment reopen-assignment wake condition artifact-record read-marker-set read-marker-clear critical role-create role-bind role-rm spawn retire operator-ask operator-rule operator-withdraw rule withdraw approve-device deny-device revoke-device add-user promote-user config host-env-set host-env-unset register-host identity-edit identity-relearn learn unlearn kungfu-scaffold)
