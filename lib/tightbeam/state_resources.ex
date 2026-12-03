@@ -228,8 +228,6 @@ defmodule Tightbeam.StateResources do
                )
                ORDER BY event_id
              )
-             ORDER BY event_id
-             )
            ), '[]') AS recordEventIds
     FROM messages AS m
     LEFT JOIN turns AS t
