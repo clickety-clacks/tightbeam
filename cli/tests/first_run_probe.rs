@@ -69,3 +69,43 @@ fn probe_reports_corrupt_database_without_exposing_the_installation_path() {
     assert!(warning.contains("could not read bootstrap receipt (NotADatabase)"));
     assert!(!warning.contains("private-"));
 }
+
+#[cfg(unix)]
+#[test]
+fn probe_reports_malformed_base_dir_and_uses_the_same_fallback() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let fallback = std::env::temp_dir().join(format!(
+        "tightbeam-first-run-fallback-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir(&fallback).unwrap();
+    fs::write(fallback.join("first-run-onboarding.done"), b"").unwrap();
+    let private_value = OsString::from_vec(b"private-value-\xff".to_vec());
+    let output = Command::new(env!("CARGO_BIN_EXE_tightbeam"))
+        .args(["onboard", "--first-run", "--check"])
+        .env("TIGHTBEAM_BASE_DIR", &private_value)
+        .env("TIGHTBEAM_HOME", &fallback)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty());
+    let warning = String::from_utf8(output.stderr).unwrap();
+    assert!(warning.contains("could not read TIGHTBEAM_BASE_DIR (NotUnicode)"));
+    assert!(!warning.contains("private-value"));
+
+    let output = Command::new(env!("CARGO_BIN_EXE_tightbeam"))
+        .args(["onboard", "--first-run", "--check"])
+        .env("TIGHTBEAM_BASE_DIR", &fallback)
+        .env("TIGHTBEAM_HOME", &private_value)
+        .output()
+        .unwrap();
+    fs::remove_dir_all(fallback).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty() && output.stderr.is_empty());
+}

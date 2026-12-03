@@ -22,7 +22,12 @@ const PROJECT_WAIT: Duration = Duration::from_secs(30 * 60);
 const DONE_MARKER: &str = "first-run-onboarding.done";
 
 pub(crate) fn pending() -> bool {
-    let base = crate::base_dir::resolve();
+    let base = crate::base_dir::resolve_reporting_invalid_env(|name| {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "first-run probe: could not read {name} (NotUnicode): value is not valid Unicode"
+        );
+    });
     let mut stderr = io::stderr();
     match base.join(DONE_MARKER).try_exists() {
         Ok(true) => return false,
