@@ -1015,6 +1015,90 @@ defmodule Tightbeam.WorkspaceCleanupTest do
     refute log =~ "retired_workspace_cleanup"
   end
 
+  test "cleanup reads log the database class and keep their existing replies", ctx do
+    key = "private-cleanup-lookup-key"
+
+    absent_log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert WorkspaceCleanup.status(ctx.db, key) == nil
+      end)
+
+    refute absent_log =~ "workspace cleanup status lookup failed"
+
+    db =
+      start_supervised!(
+        {DB, path: ":memory:", name: nil, guard_inputs: []},
+        id: :empty_workspace_reads
+      )
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert WorkspaceCleanup.status(db, key) == nil
+        assert {:error, list_detail} = WorkspaceCleanup.statuses(db)
+        assert %{unavailable: health_detail} = WorkspaceCleanup.health(db)
+
+        assert %{code: "cleanup_retry_failed", message: retry_detail} =
+                 WorkspaceCleanup.retry(db, key)
+
+        for detail <- [list_detail, health_detail, retry_detail] do
+          assert detail =~ "retired_workspace_cleanup"
+        end
+      end)
+
+    assert log =~ "workspace cleanup status lookup failed (sqlite_error)"
+    assert log =~ "workspace cleanup status list failed (sqlite_error)"
+    assert log =~ "workspace cleanup health lookup failed (sqlite_error)"
+    assert log =~ "workspace cleanup retry failed (sqlite_error)"
+    refute log =~ key
+    refute log =~ "retired_workspace_cleanup"
+  end
+
+  test "cleanup preview logs command exit and timeout details without child output", ctx do
+    key = ctx.session.session_key
+
+    for {runner, timeout, reason, diagnostic} <- [
+          {fn _, _, _ -> {"private-preview-output", 23} end, 5_000, "cleanup_command_failed",
+           "workspace cleanup preview command failed (exit 23)"},
+          {fn _, _, _ -> Process.sleep(:infinity) end, 50, "cleanup_runner_timeout",
+           "workspace cleanup preview timed out after 50ms"}
+        ] do
+      config =
+        Map.merge(ctx.config, %{
+          workspace_cleanup_runner: runner,
+          workspace_cleanup_scan_timeout_ms: timeout
+        })
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert [%{scan: "unavailable", detail: detail, losses: []}] =
+                   WorkspaceCleanup.preview(config, ctx.db, [key])
+
+          assert detail =~ reason
+        end)
+
+      assert log =~ diagnostic
+      refute log =~ key
+      refute log =~ "private-preview-output"
+    end
+  end
+
+  test "cleanup preview logs the exception class without dumping configuration", ctx do
+    key = ctx.session.session_key
+    config = %{private: "private-preview-configuration"}
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert [%{scan: "unavailable", detail: detail, losses: []}] =
+                 WorkspaceCleanup.preview(config, ctx.db, [key])
+
+        assert detail =~ "key :base_dir not found"
+      end)
+
+    assert log =~ "workspace cleanup preview failed (KeyError)"
+    refute log =~ key
+    refute log =~ config.private
+  end
+
   test "an unreadable relocation root retains the filesystem reason and backoff", ctx do
     File.write!(Path.join(ctx.base, "archive"), "fixture")
     Application.put_env(:tightbeam, :archive_dir, Path.join(ctx.base, "destination"))

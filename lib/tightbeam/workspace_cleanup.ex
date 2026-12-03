@@ -540,7 +540,9 @@ defmodule Tightbeam.WorkspaceCleanup do
         end)
     }
   rescue
-    error -> %{unavailable: Exception.message(error)}
+    error ->
+      Logger.warning("workspace cleanup health lookup failed (#{cleanup_error_class(error)})")
+      %{unavailable: Exception.message(error)}
   catch
     kind, error -> %{unavailable: "#{kind}: #{inspect(error)}"}
   end
@@ -812,18 +814,33 @@ defmodule Tightbeam.WorkspaceCleanup do
                  true
                ) do
           if execution.result_confirmed and
-               Enum.all?(execution.blockers, &(&1.reason == "artifact_missing")),
-             do:
-               {:ok, execution.losses, execution.unrecorded, session.host,
-                archive_destination(host, key)},
-             else: {:unavailable, inspect(Enum.map(execution.blockers, & &1.reason))}
+               Enum.all?(execution.blockers, &(&1.reason == "artifact_missing")) do
+            {:ok, execution.losses, execution.unrecorded, session.host,
+             archive_destination(host, key)}
+          else
+            Enum.each(execution.blockers, fn
+              %{reason: "cleanup_command_failed", exit: status} ->
+                Logger.warning("workspace cleanup preview command failed (exit #{status})")
+
+              %{reason: "cleanup_runner_timeout", detail: timeout_ms}
+              when is_integer(timeout_ms) ->
+                Logger.warning("workspace cleanup preview timed out after #{timeout_ms}ms")
+
+              _blocker ->
+                :ok
+            end)
+
+            {:unavailable, inspect(Enum.map(execution.blockers, & &1.reason))}
+          end
         else
           {:ok, {:error, blocker}} -> {:unavailable, inspect(blocker)}
           {:error, blocker} -> {:unavailable, inspect(blocker)}
           other -> {:unavailable, inspect(other)}
         end
       rescue
-        error -> {:unavailable, Exception.message(error)}
+        error ->
+          Logger.warning("workspace cleanup preview failed (#{cleanup_error_class(error)})")
+          {:unavailable, Exception.message(error)}
       catch
         kind, reason -> {:unavailable, "#{kind}: #{inspect(reason)}"}
       end
@@ -929,6 +946,10 @@ defmodule Tightbeam.WorkspaceCleanup do
           next_attempt_at: if(stuck?, do: nil, else: next_at)
         }
 
+      {:error, reason} ->
+        Logger.warning("workspace cleanup status lookup failed (#{cleanup_error_class(reason)})")
+        nil
+
       _ ->
         nil
     end
@@ -959,7 +980,9 @@ defmodule Tightbeam.WorkspaceCleanup do
       |> Map.merge(%{session_key: key, display_name: name, workdir_host: host})
     end)
   rescue
-    error -> {:error, Exception.message(error)}
+    error ->
+      Logger.warning("workspace cleanup status list failed (#{cleanup_error_class(error)})")
+      {:error, Exception.message(error)}
   end
 
   @doc "Requeues an unfinished cleanup. All cleanup safeguards run again."
@@ -1010,6 +1033,7 @@ defmodule Tightbeam.WorkspaceCleanup do
         %{code: "cleanup_not_found", message: "no retired workspace cleanup row for session"}
 
       {:error, error} ->
+        Logger.warning("workspace cleanup retry failed (#{cleanup_error_class(error)})")
         %{code: "cleanup_retry_failed", message: Exception.message(error)}
     end
   end
@@ -1224,7 +1248,9 @@ defmodule Tightbeam.WorkspaceCleanup do
   defp cleanup_error_class(%File.Error{reason: reason}) when is_atom(reason),
     do: Atom.to_string(reason)
 
-  defp cleanup_error_class(error), do: inspect(error.__struct__)
+  defp cleanup_error_class(error) when is_exception(error), do: inspect(error.__struct__)
+
+  defp cleanup_error_class(reason), do: cleanup_error_class(Exception.normalize(:error, reason))
 
   defp cleanup_exit_class({reason, {GenServer, :call, _}}), do: cleanup_exit_class(reason)
 
