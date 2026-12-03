@@ -223,7 +223,9 @@ defmodule Tightbeam.Schema.UpgradePlan do
             fn name ->
               List.wrap(stored_shape_step(snapshot, name, :current))
             end
-          ) ++ provider_accounts_step(snapshot.provider_accounts)
+          ) ++
+          provider_accounts_step(snapshot.provider_accounts) ++
+          List.wrap(stored_shape_step(snapshot, :work_item_close_reason, :current))
 
       {:ok, selected ++ last}
     else
