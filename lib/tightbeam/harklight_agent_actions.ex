@@ -22,7 +22,9 @@ defmodule Tightbeam.HarklightAgentActions do
          {:ok, rows} <- delivered_entries(db, call, handle, nil) do
       output =
         rows
-        |> Enum.map(fn [_wake, _turn, _request, line] -> HarklightMessageView.delivered_line(line) end)
+        |> Enum.map(fn [_wake, _turn, _request, line] ->
+          HarklightMessageView.delivered_line(line)
+        end)
         |> Enum.uniq()
         |> Enum.join("\n")
 
@@ -132,9 +134,15 @@ defmodule Tightbeam.HarklightAgentActions do
              """,
              [handle, host, session]
            ) do
-        {:ok, [[1]]} -> {:ok, handle}
-        {:ok, []} -> {:error, "harklight_origin_mismatch"}
-        {:error, _} -> {:error, "harklight_origin_unavailable"}
+        {:ok, [[1]]} ->
+          {:ok, handle}
+
+        {:ok, []} ->
+          {:error, "harklight_origin_mismatch"}
+
+        {:error, reason} ->
+          HarklightFailures.log_db_failure("action origin lookup", reason)
+          {:error, "harklight_origin_unavailable"}
       end
     else
       {:error, code} -> {:error, code}
@@ -169,8 +177,12 @@ defmodule Tightbeam.HarklightAgentActions do
            """,
            [handle, call.session_key, event]
          ) do
-      {:ok, rows} -> {:ok, rows}
-      {:error, _} -> {:error, "harklight_event_unavailable"}
+      {:ok, rows} ->
+        {:ok, rows}
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("action delivered entry lookup", reason)
+        {:error, "harklight_event_unavailable"}
     end
   end
 
@@ -226,7 +238,8 @@ defmodule Tightbeam.HarklightAgentActions do
       {:ok, _} ->
         {:error, "harklight_send_mismatch"}
 
-      {:error, _} ->
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("action saved journal lookup", reason)
         {:error, "harklight_action_unavailable"}
     end
   end
@@ -247,7 +260,8 @@ defmodule Tightbeam.HarklightAgentActions do
       {:ok, []} ->
         {:ok, nil}
 
-      {:error, _} ->
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("action cached result lookup", reason)
         {:error, "harklight_action_unavailable"}
     end
   end
@@ -287,7 +301,9 @@ defmodule Tightbeam.HarklightAgentActions do
       {:ok, _} ->
         result
 
-      {:error, _} ->
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("action result persistence", reason)
+
         failure(
           result.command,
           "harklight_action_unavailable",

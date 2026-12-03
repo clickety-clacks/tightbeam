@@ -28,6 +28,7 @@ defmodule Tightbeam.HarklightBounces do
   alias Tightbeam.{
     DB,
     HarklightAgent,
+    HarklightFailures,
     HarklightItemIds,
     HarklightSend,
     Id,
@@ -566,14 +567,7 @@ defmodule Tightbeam.HarklightBounces do
   journal and is retried with backoff. Closed rows owe nothing.
   """
   def ack_owed(db, opts \\ []) do
-    with {:ok, rows} <-
-           DB.query(
-             db,
-             """
-             SELECT advisoryId,itemId,ackOpId,ackJournalId FROM harklight_bounces
-             WHERE ackCompletedAt IS NULL ORDER BY capturedAt,advisoryId
-             """
-           ),
+    with {:ok, rows} <- pending_acknowledgments(db),
          true <- rows != [] || :none,
          {:ok, runner} <- HarklightSend.runner(opts) do
       outstanding =
@@ -587,6 +581,20 @@ defmodule Tightbeam.HarklightBounces do
     else
       :none -> {:ok, false}
       {:error, _} -> {:ok, true}
+    end
+  end
+
+  defp pending_acknowledgments(db) do
+    case DB.query(db, """
+         SELECT advisoryId,itemId,ackOpId,ackJournalId FROM harklight_bounces
+         WHERE ackCompletedAt IS NULL ORDER BY capturedAt,advisoryId
+         """) do
+      {:error, reason} = error ->
+        HarklightFailures.log_db_failure("bounce pending acknowledgment lookup", reason)
+        error
+
+      result ->
+        result
     end
   end
 
@@ -672,7 +680,13 @@ defmodule Tightbeam.HarklightBounces do
         :unreadable
     end
   rescue
-    _ -> :unreadable
+    error ->
+      HarklightFailures.log_local_failure(
+        "bounce message lookup",
+        HarklightFailures.local_class(error)
+      )
+
+      :unreadable
   end
 
   defp journal(_db, _runner, _op, journal) when is_binary(journal), do: {:ok, journal}
@@ -720,8 +734,12 @@ defmodule Tightbeam.HarklightBounces do
            "UPDATE harklight_bounces SET ackCompletedAt=?2,ackOutcome=?3 WHERE advisoryId=?1 AND ackCompletedAt IS NULL",
            [advisory, System.system_time(:millisecond), outcome]
          ) do
-      {:ok, _} -> :ok
-      {:error, _} -> :pending
+      {:ok, _} ->
+        :ok
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("bounce acknowledgment completion", reason)
+        :pending
     end
   end
 

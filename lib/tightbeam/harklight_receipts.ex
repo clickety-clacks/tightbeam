@@ -89,8 +89,12 @@ defmodule Tightbeam.HarklightReceipts do
   # startup also covers a crash before the in-memory dispatch notification.
   def drain(db, turns, opts \\ []) do
     case discover(db, turns) do
-      :ok -> {:ok, process_pending(db, opts)}
-      {:error, _reason} -> {:deferred, true}
+      :ok ->
+        {:ok, process_pending(db, opts)}
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("receipt discovery", reason)
+        {:deferred, true}
     end
   end
 
@@ -213,7 +217,8 @@ defmodule Tightbeam.HarklightReceipts do
           pending or result not in [:ok, :paused, :guarded]
         end)
 
-      {:error, _reason} ->
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("receipt pending lookup", reason)
         true
     end
   end
@@ -248,7 +253,8 @@ defmodule Tightbeam.HarklightReceipts do
         {:ok, []} ->
           :unknown
 
-        {:error, _reason} ->
+        {:error, reason} ->
+          HarklightFailures.log_db_failure("receipt saved operation lookup", reason)
           {:error, "Tightbeam could not read the saved Harklight operation."}
       end
     end)
@@ -440,8 +446,20 @@ defmodule Tightbeam.HarklightReceipts do
 
     {frames, status}
   rescue
-    _ -> {:error, :pending}
+    error ->
+      HarklightFailures.log_local_failure(
+        "receipt Agent invocation",
+        HarklightFailures.local_class(error)
+      )
+
+      {:error, :pending}
   catch
-    _, _ -> {:error, :pending}
+    kind, reason ->
+      HarklightFailures.log_local_failure(
+        "receipt Agent invocation",
+        "#{kind}, #{HarklightFailures.local_class(reason)}"
+      )
+
+      {:error, :pending}
   end
 end
