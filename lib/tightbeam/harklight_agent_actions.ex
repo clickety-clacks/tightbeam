@@ -232,7 +232,24 @@ defmodule Tightbeam.HarklightAgentActions do
              {journal, ^input} when is_binary(journal) <- Map.pop(saved, "journal_id") do
           {:ok, journal}
         else
-          _ -> {:error, "harklight_send_mismatch"}
+          {:error, error} ->
+            HarklightFailures.log_local_failure(
+              "action saved journal decoding",
+              HarklightFailures.local_class(error)
+            )
+
+            {:error, "harklight_send_mismatch"}
+
+          {:ok, _} ->
+            HarklightFailures.log_local_failure(
+              "action saved journal decoding",
+              "unexpected payload shape"
+            )
+
+            {:error, "harklight_send_mismatch"}
+
+          _ ->
+            {:error, "harklight_send_mismatch"}
         end
 
       {:ok, _} ->

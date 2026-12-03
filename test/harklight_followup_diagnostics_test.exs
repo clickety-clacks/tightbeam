@@ -242,6 +242,27 @@ defmodule Tightbeam.HarklightFollowupDiagnosticsTest do
       end)
     end
 
+    for payload <- [marker, JSON.encode!(marker)] do
+      proxy =
+        start_proxy(db, [
+          {"SELECT sessionKey,host,payload FROM harklight_send_operations",
+           {:ok, [[session.session_key, session.host, payload]]}},
+          origin,
+          delivered
+        ])
+
+      log =
+        capture_log(fn ->
+          assert %{outcome: "refused", code: "harklight_send_mismatch"} =
+                   HarklightAgentActions.reply(proxy, call,
+                     runner: fn _ -> flunk("invalid journal reached the Agent") end
+                   )
+        end)
+
+      assert log =~ "action saved journal decoding failed"
+      refute log =~ marker
+    end
+
     proxy = start_proxy(db, [origin, delivered])
 
     runner = fn
