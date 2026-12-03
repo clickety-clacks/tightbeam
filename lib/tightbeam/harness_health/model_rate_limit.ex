@@ -47,6 +47,15 @@ defmodule Tightbeam.HarnessHealth.ModelRateLimit do
   @spec ensure_schema(DB.server()) :: :ok | {:error, term()}
   def ensure_schema(db \\ DB), do: DB.execute(db, @ddl)
 
+  def ensure_account_schema(db) do
+    DB.execute(db, """
+    CREATE TABLE IF NOT EXISTS harness_model_rate_limit_accounts (
+      limitId TEXT PRIMARY KEY REFERENCES harness_model_rate_limits(id) ON DELETE CASCADE,
+      accountId TEXT NOT NULL REFERENCES provider_accounts(id)
+    );
+    """)
+  end
+
   @doc "Record one model-scoped limit."
   @spec record_in_txn(Txn.t(), map()) :: :ok | :recorded | :duplicate
   def record_in_txn(%Txn{} = txn, input) do

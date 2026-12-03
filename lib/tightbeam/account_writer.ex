@@ -18,6 +18,9 @@ defmodule Tightbeam.AccountWriter do
       leaseId TEXT PRIMARY KEY REFERENCES account_writer_leases(leaseId) ON DELETE CASCADE,
       launched INTEGER NOT NULL DEFAULT 0 CHECK(launched IN (0,1))
     );
+    CREATE TABLE IF NOT EXISTS account_writer_launches (
+      launchId TEXT PRIMARY KEY REFERENCES harness_processes(launchId) ON DELETE CASCADE
+    );
     """)
   end
 

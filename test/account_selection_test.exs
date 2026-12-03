@@ -17,6 +17,16 @@ defmodule Tightbeam.AccountSelectionTest do
 
   setup do
     db = start_supervised!({DB, path: ":memory:", name: :account_selection_fixture})
+    previous = Application.fetch_env(:tightbeam, :provider_accounts_enabled)
+    Application.put_env(:tightbeam, :provider_accounts_enabled, true)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, :provider_accounts_enabled, value)
+        :error -> Application.delete_env(:tightbeam, :provider_accounts_enabled)
+      end
+    end)
+
     :ok = Schema.ensure_all(db)
     %{db: db, now: 2_000_000}
   end
