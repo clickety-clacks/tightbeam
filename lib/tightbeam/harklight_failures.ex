@@ -45,10 +45,26 @@ defmodule Tightbeam.HarklightFailures do
     Logger.warning("Harklight #{step} failed (#{class}).")
   end
 
-  def local_class(%module{}), do: inspect(module)
-  def local_class(reason) when is_atom(reason), do: "atom error"
-  def local_class(reason) when is_tuple(reason), do: "tuple error"
-  def local_class(_reason), do: "unclassified error"
+  def local_class(%ErlangError{original: reason}) do
+    if cause = runner_cause(reason), do: "ErlangError, #{cause}", else: "ErlangError"
+  end
+
+  def local_class(reason) do
+    runner_cause(reason) || term_class(reason)
+  end
+
+  defp runner_cause({reason, _context}) when is_atom(reason), do: runner_cause(reason)
+
+  defp runner_cause(reason)
+       when reason in [:enoent, :eacces, :eperm, :enotdir, :timeout, :noproc],
+       do: Atom.to_string(reason)
+
+  defp runner_cause(_reason), do: nil
+
+  defp term_class(%module{}), do: inspect(module)
+  defp term_class(reason) when is_atom(reason), do: "atom error"
+  defp term_class(reason) when is_tuple(reason), do: "tuple error"
+  defp term_class(_reason), do: "unclassified error"
 
   def operation_pause(db, op_id) do
     DB.refusable(fn ->

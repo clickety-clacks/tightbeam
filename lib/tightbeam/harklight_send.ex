@@ -1430,7 +1430,14 @@ defmodule Tightbeam.HarklightSend do
           {:ok, %{"cli_features" => %{"progress_kind" => true}}} ->
             "progress"
 
-          {:ok, %{}} ->
+          {:ok, %{"cli_features" => %{"progress_kind" => false}}} ->
+            "fyi"
+
+          {:ok, %{"cli_features" => %{} = features}}
+          when not is_map_key(features, "progress_kind") ->
+            "fyi"
+
+          {:ok, %{} = capabilities} when not is_map_key(capabilities, "cli_features") ->
             "fyi"
 
           {:ok, _} ->
