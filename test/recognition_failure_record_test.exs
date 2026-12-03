@@ -397,7 +397,11 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
       for {id, class, code} <- [
             {"unknown-class", "Secret_#{String.replace(secret, "-", "_")}", digest},
             {"unknown-code", "CaseClauseError", secret},
-            {"genuine", "CaseClauseError", digest}
+            {"genuine", "CaseClauseError", digest},
+            # Known words in a sequence no writer produces.
+            {"invalid-sequence", "CaseClauseError", "constraint-unique:timeout:binary"},
+            # A fixed code with the tag of its cause, as the worker writes it.
+            {"compound", "CaseClauseError", "callback-exit:timeout"}
           ] do
         insert_row(ctx, id, 2, %{"unbuildable" => %{"class" => class, "code" => code}})
       end
@@ -405,7 +409,7 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
       retry_now(ctx)
 
       codes =
-        Map.new(~w(unknown-class unknown-code genuine), fn id ->
+        Map.new(~w(unknown-class unknown-code genuine invalid-sequence compound), fn id ->
           [[1, "row-commit-effects", _source, "recognition", code]] = failure(ctx, id)
           {id, code}
         end)
@@ -413,13 +417,22 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
       assert codes == %{
                "unknown-class" => "unbuildable:unknown:#{digest}",
                "unknown-code" => "unbuildable:CaseClauseError",
-               "genuine" => "unbuildable:CaseClauseError:#{digest}"
+               "genuine" => "unbuildable:CaseClauseError:#{digest}",
+               "invalid-sequence" => "unbuildable:CaseClauseError",
+               "compound" => "unbuildable:CaseClauseError:callback-exit:timeout"
              }
 
       {:ok, rows} = DB.query(ctx.db, "SELECT * FROM pending_recognition_failures")
       refute inspect(rows) =~ String.replace(secret, "-", "_")
       refute inspect(rows) =~ secret
       log = logged()
+      assert log =~ "code=unbuildable:CaseClauseError:callback-exit:timeout"
+
+      assert log =~ "code=unbuildable:CaseClauseError\n" or
+               log =~ "code=unbuildable:CaseClauseError "
+
+      refute log =~ "constraint-unique:timeout:binary"
+      refute inspect(rows) =~ "constraint-unique:timeout:binary"
       refute log =~ secret
       refute log =~ String.replace(secret, "-", "_")
     end

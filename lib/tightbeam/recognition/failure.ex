@@ -190,11 +190,11 @@ defmodule Tightbeam.Recognition.Failure do
   @fixed_codes ~w(callback-throw callback-exit replay-throw replay-exit returned-error
                   malformed-data unknown-outcome build-changed task-exit)
   @type_tags ~w(true false nil atom binary list map integer float function pid reference tuple other)
-  @code_words @fixed_codes ++
-                @type_tags ++
-                Enum.map(@sqlite_codes, &elem(&1, 1)) ++
-                Enum.map(@message_codes, &elem(&1, 1)) ++
-                Enum.map(@known_reasons, &Atom.to_string/1)
+  @tag_words @type_tags ++ Enum.map(@known_reasons, &Atom.to_string/1)
+  @single_codes @fixed_codes ++
+                  @tag_words ++
+                  Enum.map(@sqlite_codes, &elem(&1, 1)) ++
+                  Enum.map(@message_codes, &elem(&1, 1))
 
   @doc """
   A class read back from storage: kept only if describe/1 could have written
@@ -209,18 +209,25 @@ defmodule Tightbeam.Recognition.Failure do
   def recognized_class(_class), do: "unknown"
 
   @doc """
-  A code read back from storage: kept only if describe/1 could have written it
-  (a message digest, or words from its fixed codes, phrases, reasons, types
-  and loaded exception names), otherwise `nil`.
+  A code read back from storage: kept only in a form describe/1 writes,
+  otherwise `nil`. Those forms are a message digest (`msg:` and 16 hex
+  digits); one word (a fixed code, an SQLite phrase code, a message code, a
+  reason or type tag, or the name of an exception this build ships); or a
+  fixed code with the tag of its cause (`callback-exit:timeout`).
   """
   @spec recognized_code(term()) :: String.t() | nil
   def recognized_code(code) when is_binary(code) do
-    if code =~ ~r/\Amsg:[0-9a-f]{16}\z/ or
-         Enum.all?(String.split(code, ":"), &(&1 in @code_words or exception_name?(&1))),
-       do: code
+    case String.split(code, ":") do
+      ["msg", digest] -> if digest =~ ~r/\A[0-9a-f]{16}\z/, do: code
+      [word] -> if word in @single_codes or exception_name?(word), do: code
+      [fixed, tag] -> if fixed in @fixed_codes and tag_word?(tag), do: code
+      _ -> nil
+    end
   end
 
   def recognized_code(_code), do: nil
+
+  defp tag_word?(tag), do: tag in @tag_words or exception_name?(tag)
 
   # Never creates an atom: a name this build has no atom for is not one of its
   # exceptions. An existing atom names code this build already ships.
