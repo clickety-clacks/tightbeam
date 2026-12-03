@@ -160,14 +160,21 @@ defmodule Tightbeam.HotQueryPlansTest do
   test "a failed hot query index migration does not stop schema boot" do
     db = :"hot_query_indexes_failure_db_#{System.unique_integer([:positive])}"
     start_supervised!(Supervisor.child_spec({DB, path: ":memory:", name: db}, id: db))
-    :ok = DB.execute(db, "CREATE TABLE assignments_reviews_assignment (id INTEGER)")
+
+    :ok =
+      DB.execute(db, """
+      CREATE TABLE assignments_reviews_assignment (secret TEXT);
+      INSERT INTO assignments_reviews_assignment VALUES ('fixture-secret-2af671');
+      """)
 
     log =
       ExUnit.CaptureLog.capture_log(fn ->
         assert :ok = Tightbeam.Schema.ensure_all(db)
       end)
 
-    assert log =~ "hot query indexes were not built; continuing without them"
+    assert log =~ "hot query indexes were not built; continuing without them: MatchError"
+    assert log =~ "there is already a table named assignments_reviews_assignment"
+    refute log =~ "fixture-secret-2af671"
     assert {:ok, [[1]]} = DB.query(db, "SELECT 1")
   end
 end

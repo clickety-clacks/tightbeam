@@ -5148,7 +5148,8 @@ defmodule Tightbeam.Schema do
 
       {:error, error} ->
         Logger.warning(
-          "hot query indexes were not built; continuing without them: #{Exception.message(error)}"
+          "hot query indexes were not built; continuing without them: " <>
+            "#{Tightbeam.Schema.Restoration.failure_class(:error, error)}: #{Exception.message(error)}"
         )
 
         :ok
