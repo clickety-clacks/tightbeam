@@ -2284,12 +2284,16 @@ defmodule Tightbeam.ModelCatalogTest do
       sh = fn [command | args] = argv ->
         send(parent, {:probe, argv})
 
-        System.cmd(command, args,
-          env: [
-            {"PATH", fake_bin <> ":" <> (System.get_env("PATH") || "")},
-            {"CATALOG_BODY", body_path}
-          ]
-        )
+        if command == "sh" and codex_probe?(argv) do
+          System.cmd(command, args,
+            env: [
+              {"PATH", fake_bin <> ":" <> (System.get_env("PATH") || "")},
+              {"CATALOG_BODY", body_path}
+            ]
+          )
+        else
+          {"", 1}
+        end
       end
 
       catalog = start_catalog(ctx, sh: sh)
@@ -2329,10 +2333,14 @@ defmodule Tightbeam.ModelCatalogTest do
       File.write!(non_executable, "#!/bin/sh\nexit 0\n")
       File.chmod!(non_executable, 0o644)
 
-      sh = fn [command | args] ->
-        System.cmd(command, args,
-          env: [{"PATH", fake_bin <> ":" <> (System.get_env("PATH") || "")}]
-        )
+      sh = fn [command | args] = argv ->
+        if command == "sh" and codex_probe?(argv) do
+          System.cmd(command, args,
+            env: [{"PATH", fake_bin <> ":" <> (System.get_env("PATH") || "")}]
+          )
+        else
+          {"", 1}
+        end
       end
 
       for binding <- ["codex", non_executable] do
@@ -2453,7 +2461,7 @@ defmodule Tightbeam.ModelCatalogTest do
       parent = self()
 
       sh = fn command ->
-        if hd(command) == "sh" do
+        if hd(command) == "sh" and codex_probe?(command) do
           result = Support.system_cmd_out(command)
           send(parent, {:probe_returned, elem(result, 1)})
           result
