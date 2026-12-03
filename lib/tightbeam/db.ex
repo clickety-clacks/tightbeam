@@ -1368,12 +1368,21 @@ defmodule Tightbeam.DB do
   @impl true
   def handle_cast({:dispatch_audit, record, deadline}, %{conn: conn} = state) do
     case commit_phase(conn, record, fenced_archetypes(state), deadline) do
-      {:ok, _} -> :ok
-      {:error, _} -> Logger.warning("dispatch audit could not be recorded")
+      {:ok, _} ->
+        :ok
+
+      {:error, error} ->
+        Logger.warning("dispatch audit could not be recorded: #{audit_failure_summary(error)}")
     end
 
     {:noreply, state}
   end
+
+  defp audit_failure_summary(%CallbackFailure{kind: kind, diagnostic: diagnostic}) do
+    ErrorDiagnostic.log_summary(kind, get_in(diagnostic, ["cause", "reason"]))
+  end
+
+  defp audit_failure_summary(error), do: ErrorDiagnostic.log_summary(:error, error)
 
   @impl true
   def handle_info({:DOWN, monitor, :process, owner, _reason}, %{reference_fences: fences} = state) do
@@ -1561,10 +1570,12 @@ defmodule Tightbeam.DB do
   defp deliver_handoff({server, message}) do
     GenServer.cast(server, message)
   catch
-    _, _ ->
+    kind, reason ->
       # A transport failure is not a database rollback or a consumer receipt.
-      # Do not log arbitrary message, destination or exception contents.
-      Logger.error("post-commit handoff transport failed")
+      Logger.error(
+        "post-commit handoff transport failed: #{ErrorDiagnostic.log_summary(kind, reason)}"
+      )
+
       :ok
   end
 
