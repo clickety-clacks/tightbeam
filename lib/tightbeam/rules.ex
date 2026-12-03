@@ -1207,24 +1207,33 @@ defmodule Tightbeam.Rules do
     with true <- flood_rule?,
          "queued_turn" <- row_commit_domain(call),
          {true, _cache} <- compute_fact("turn.backlogged", txn, call, %{}),
-         session_key when is_binary(session_key) <- Map.get(call.params, :session_key),
-         {:ok, rows} <-
-           DB.query(
+         session_key when is_binary(session_key) <- Map.get(call.params, :session_key) do
+      case DB.query(
              txn,
              "SELECT origin FROM turns WHERE sessionKey=?1 AND status='queued' " <>
                "AND (origin LIKE 'agent:%' OR origin LIKE 'session:%' OR origin LIKE 'user:%') " <>
                "GROUP BY origin HAVING COUNT(*)>=3 ORDER BY MIN(seq)",
              [session_key]
            ) do
-      Enum.map(rows, fn [origin] ->
-        %{
-          call
-          | origin: origin,
-            principal:
-              row_commit_caller_principal(txn, origin, Map.get(call, :predicate_owner_user_id)),
-            params: Map.put(call.params, :caller_origin, origin)
-        }
-      end)
+        {:ok, rows} ->
+          Enum.map(rows, fn [origin] ->
+            %{
+              call
+              | origin: origin,
+                principal:
+                  row_commit_caller_principal(
+                    txn,
+                    origin,
+                    Map.get(call, :predicate_owner_user_id)
+                  ),
+                params: Map.put(call.params, :caller_origin, origin)
+            }
+          end)
+
+        {:error, reason} ->
+          log_rule_failure("rule caller candidate lookup failed", reason)
+          [call]
+      end
     else
       _ -> [call]
     end
@@ -1382,17 +1391,22 @@ defmodule Tightbeam.Rules do
   end
 
   defp work_item_coordinator_session(db, work_item_id) do
-    with {:ok, [[owner_user_id]]} <-
-           DB.query(db, "SELECT ownerUserId FROM work_items WHERE id=?1", [work_item_id]),
-         session_key when is_binary(session_key) <-
-           DeliveryResponsibilities.current_accountable_recipient_in_txn(
-             db,
-             work_item_id,
-             owner_user_id
-           ) do
-      active_notice_session(db, session_key)
-    else
-      _ -> nil
+    case DB.query(db, "SELECT ownerUserId FROM work_items WHERE id=?1", [work_item_id]) do
+      {:ok, [[owner_user_id]]} ->
+        session_key =
+          DeliveryResponsibilities.current_accountable_recipient_in_txn(
+            db,
+            work_item_id,
+            owner_user_id
+          )
+
+        active_notice_session(db, session_key)
+
+      {:error, reason} ->
+        log_rule_failure("rule work item owner lookup failed", reason)
+
+      _ ->
+        nil
     end
   end
 
@@ -1403,6 +1417,7 @@ defmodule Tightbeam.Rules do
            [session_key]
          ) do
       {:ok, [[1]]} -> session_key
+      {:error, reason} -> log_rule_failure("rule active notice session lookup failed", reason)
       _ -> nil
     end
   end
@@ -4547,17 +4562,19 @@ defmodule Tightbeam.Rules do
     transition = Map.get(call, :transition, %{})
     attest_id = field(transition, :row_id)
 
-    with "attest" <- row_commit_domain(call),
-         attest_id when is_binary(attest_id) <- attest_id,
-         {:ok, [[assignment_id, kind, verdict_kind]]} <-
-           DB.query(
-             db,
-             "SELECT assignmentId,kind,verdictKind FROM attests WHERE id=?1",
-             [attest_id]
-           ) do
-      %{assignment_id: assignment_id, kind: kind, verdict_kind: verdict_kind}
-    else
-      _ -> nil
+    if row_commit_domain(call) == "attest" and is_binary(attest_id) do
+      case DB.query(db, "SELECT assignmentId,kind,verdictKind FROM attests WHERE id=?1", [
+             attest_id
+           ]) do
+        {:ok, [[assignment_id, kind, verdict_kind]]} ->
+          %{assignment_id: assignment_id, kind: kind, verdict_kind: verdict_kind}
+
+        {:error, reason} ->
+          log_rule_failure("rule attest lookup failed", reason)
+
+        _ ->
+          nil
+      end
     end
   end
 
@@ -4862,23 +4879,30 @@ defmodule Tightbeam.Rules do
   defp queued_turn_snapshot(db, call) do
     with "queued_turn" <- row_commit_domain(call),
          session_key when is_binary(session_key) and session_key != "" <-
-           Map.get(call.params, :session_key),
-         {:ok, [[count, created_at]]} <-
-           DB.query(
+           Map.get(call.params, :session_key) do
+      case DB.query(
              db,
              "SELECT COUNT(*),MIN(createdAt) FROM turns " <>
                "WHERE sessionKey=?1 AND status='queued' AND origin NOT LIKE 'remedy:ac6a-%'",
              [session_key]
            ) do
-      now = System.system_time(:millisecond)
+        {:ok, [[count, created_at]]} ->
+          now = System.system_time(:millisecond)
 
-      age_ms =
-        case created_at do
-          value when is_integer(value) -> max(now - value, 0)
-          _ -> nil
-        end
+          age_ms =
+            case created_at do
+              value when is_integer(value) -> max(now - value, 0)
+              _ -> nil
+            end
 
-      %{count: count, age_ms: age_ms, session_key: session_key, now: now}
+          %{count: count, age_ms: age_ms, session_key: session_key, now: now}
+
+        {:error, reason} ->
+          log_rule_failure("rule queued turn snapshot lookup failed", reason)
+
+        _ ->
+          nil
+      end
     else
       _ -> nil
     end
