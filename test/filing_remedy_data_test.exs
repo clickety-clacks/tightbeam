@@ -349,6 +349,44 @@ defmodule Tightbeam.FilingRemedyDataTest do
     assert pending(ctx, id) == []
   end
 
+  @tag data_rows: true
+  test "a missing statute whose event cannot be recorded is retried, not kept unrecorded", ctx do
+    load_law(ctx, remedy_rule("data-unrecorded-remedy", "Review {decision_request_id}"))
+
+    request =
+      while_held(ctx, fn ->
+        request = file_request(ctx, "Keep a missing statute on record?")
+        load_law(ctx, "")
+
+        :ok =
+          DB.execute(
+            ctx.db,
+            refuse("INSERT ON lifecycle_events WHEN NEW.kind='filing_remedy_statute_missing'")
+          )
+
+        request
+      end)
+
+    id = occurrence_id("data-unrecorded-remedy", request.id)
+    started = System.system_time(:millisecond)
+    capture_log(fn -> drain(ctx) end)
+
+    # A failed attempt with backoff, not an hour's keep with no record.
+    assert [[2, next_at, 1, 0]] = while_held(ctx, fn -> pending(ctx, id) end)
+    assert next_at < started + 59 * 60_000
+    assert lifecycle_count(ctx, "filing_remedy_statute_missing") == 0
+    assert remedy_wakes(ctx, "data-unrecorded-remedy") == []
+
+    # Once the event can be recorded, the check is kept on record for the hour.
+    while_held(ctx, fn -> :ok = DB.execute(ctx.db, "DROP TRIGGER refuse_write") end)
+    due_now(ctx, id)
+    capture_log(fn -> drain(ctx) end)
+
+    assert lifecycle_count(ctx, "filing_remedy_statute_missing") == 1
+    assert [[2, next_at, 1, 0]] = pending(ctx, id)
+    assert next_at >= System.system_time(:millisecond) + 59 * 60_000
+  end
+
   describe "saved statutes" do
     setup ctx do
       enable(:subtree_rules)

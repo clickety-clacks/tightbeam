@@ -22,7 +22,9 @@ defmodule Tightbeam.FilingRemedy.Data do
     from another role or source never stands in): the remedy is kept and
     checked again hourly, without spending attempts. Each check is logged,
     recorded as a `filing_remedy_statute_missing` lifecycle event and counted
-    on the recognition event path.
+    on the recognition event path. The event is the durable record of the
+    check: if it cannot be recorded, the check fails like any failed attempt
+    and is retried with backoff, rather than kept an hour with no record.
   * Statute changed since the remedy was owed, including a new revision of the
     same saved rule: a `filing_remedy_statute_changed` lifecycle event is
     recorded first, then the remedy fires under the installed statute. If the
@@ -203,18 +205,15 @@ defmodule Tightbeam.FilingRemedy.Data do
       "filing-remedy kept: statute=#{statute} verb=#{verb} request=#{request_id}"
     )
 
-    # The log line and the count above already report the kept row, so a
-    # refused event write does not change the outcome.
-    try do
-      EventLog.lifecycle(
-        db,
-        "filing_remedy_statute_missing",
-        statute,
-        JSON.encode!(%{request_id: request_id, verb: verb})
-      )
-    rescue
-      _ -> :ok
-    end
+    # The event is the only durable record of the check, so a refusal raises:
+    # the attempt fails and is retried with backoff instead of being kept an
+    # hour with nothing recorded.
+    EventLog.lifecycle(
+      db,
+      "filing_remedy_statute_missing",
+      statute,
+      JSON.encode!(%{request_id: request_id, verb: verb})
+    )
 
     {:defer_until, now() + @missing_statute_recheck_ms}
   end
