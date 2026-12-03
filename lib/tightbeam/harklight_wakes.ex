@@ -10,6 +10,7 @@ defmodule Tightbeam.HarklightWakes do
   alias Tightbeam.{
     DB,
     ErrorDiagnostic,
+    HarklightAgent,
     HarklightFailures,
     HarklightHoldReason,
     HarklightItemIds,
@@ -2294,7 +2295,7 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp send_origin_gone(handle) do
-    case System.find_executable("harklight-agent") do
+    case HarklightAgent.find_executable() do
       nil ->
         Logger.warning(
           "Harklight origin #{handle} could not be marked gone: harklight-agent is unavailable"
@@ -2302,11 +2303,7 @@ defmodule Tightbeam.HarklightWakes do
 
       executable ->
         try do
-          case System.cmd(
-                 executable,
-                 ["session", "end", "--session", handle],
-                 stderr_to_stdout: true
-               ) do
+          case HarklightAgent.run(executable, HarklightAgent.session_args(:end, handle)) do
             {_output, 0} ->
               :ok
 
@@ -2475,7 +2472,7 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp open_feed_child(state, handle, pid, token, executable, args) do
-    case Tightbeam.HarklightChild.open({:handle, handle}, executable, args, state.child_opts) do
+    case HarklightAgent.open_feed(handle, executable, args, state.child_opts) do
       {:ok, port, initial} ->
         true = Port.connect(port, pid)
         next = System.monotonic_time(:millisecond) + state.admission_spacing
@@ -3419,7 +3416,7 @@ defmodule Tightbeam.HarklightWakes do
   defp run_listener(manager, handle, state_delays) do
     Process.flag(:trap_exit, true)
 
-    with executable when is_binary(executable) <- System.find_executable("harklight-agent"),
+    with executable when is_binary(executable) <- HarklightAgent.find_executable(),
          {:ok, db, start} <- GenServer.call(manager, {:feed_start, handle}, :infinity) do
       case start do
         {:pending, open, older} ->
@@ -3491,7 +3488,7 @@ defmodule Tightbeam.HarklightWakes do
   # be served.
   defp open_pending(manager, db, executable, handle, {_, nil}, older, state_delays) do
     with {:ok, output, status} <-
-           run_agent(manager, handle, executable, pending_args(handle, ["--prepare"])) do
+           run_agent(manager, handle, executable, HarklightAgent.read_args(handle, :prepare)) do
       # Only an attempt that says it serves every answer is used; without that
       # mark nothing is stored, and the Server counts as having no route.
       case {status, pending_records(output)} do
@@ -3522,7 +3519,7 @@ defmodule Tightbeam.HarklightWakes do
 
   defp open_pending(manager, db, executable, handle, {rev, token}, _older, state_delays) do
     with {:ok, resumed?} <- pending_step(manager, handle, {:resuming, token}),
-         args = pending_args(handle, ["--resume", token]),
+         args = HarklightAgent.read_args(handle, {:resume, token}),
          {:ok, output, status} <- run_agent(manager, handle, executable, args) do
       records = pending_records(output)
 
@@ -3558,14 +3555,11 @@ defmodule Tightbeam.HarklightWakes do
   defp pending_step(manager, handle, step),
     do: GenServer.call(manager, {:pending_open, handle, step}, :infinity)
 
-  # Both steps name exactly one conversation.
-  defp pending_args(handle, step), do: ["read", "--session", handle, "--pending" | step]
-
   # Runs to its end as that feed's only child.
   defp run_agent(manager, handle, executable, args) do
-    case GenServer.call(manager, {:launch_child, handle, executable, args}, :infinity) do
+    case HarklightAgent.launch_feed(manager, handle, executable, args) do
       {:ok, port, initial, _token} ->
-        {output, status} = Tightbeam.HarklightChild.collect(port, initial)
+        {output, status} = HarklightAgent.collect_feed(port, initial)
         {:ok, output, status}
 
       {:error, reason} when reason in [:feed_launch_unavailable, :feed_open_accounted] ->
@@ -3650,7 +3644,7 @@ defmodule Tightbeam.HarklightWakes do
         {:ok, answer}
 
       _ ->
-        case run_agent(manager, handle, executable, ["--version"]) do
+        case run_agent(manager, handle, executable, HarklightAgent.version_args()) do
           {:ok, output, 0} ->
             answer =
               case Regex.run(~r/(\d+\.\d+\.\d+)/, output) do
@@ -3670,13 +3664,6 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  defp feed_args({:after, rev}, true),
-    do: ["--after", to_string(rev), "--on-expired", "exit"]
-
-  defp feed_args({:after, rev}, false), do: ["--after", to_string(rev)]
-  defp feed_args({:after, rev, :agent_recovers}, _), do: ["--after", to_string(rev)]
-  defp feed_args(:snapshot, _), do: ["--snapshot"]
-
   defp follow(manager, db, executable, handle, {:after, _} = start, state_delays) do
     case pending_agent?(manager, handle, executable) do
       {:ok, stops?} -> follow(manager, db, executable, handle, start, stops?, state_delays)
@@ -3688,9 +3675,9 @@ defmodule Tightbeam.HarklightWakes do
     do: follow(manager, db, executable, handle, start, false, state_delays)
 
   defp follow(manager, db, executable, handle, start, stops_on_expiry?, state_delays) do
-    args = ["listen", "--follow", "--session", handle | feed_args(start, stops_on_expiry?)]
+    args = HarklightAgent.listen_args(handle, start, stops_on_expiry?)
 
-    case GenServer.call(manager, {:launch_child, handle, executable, args}, :infinity) do
+    case HarklightAgent.launch_feed(manager, handle, executable, args) do
       {:ok, port, initial, token} ->
         try do
           feed = %{
@@ -4112,7 +4099,7 @@ defmodule Tightbeam.HarklightWakes do
 
       :error ->
         with {output, 0} <-
-               System.cmd(executable, ["message-get", "--item-id", id], stderr_to_stdout: true),
+               HarklightAgent.run(executable, HarklightAgent.message_get_args(id)),
              {:ok, %{"message" => %{"item_id" => ^id} = item}} <- JSON.decode(output) do
           {:ok, item}
         else
