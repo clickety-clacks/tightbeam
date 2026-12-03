@@ -2525,26 +2525,48 @@ fn discover_with<F>(get_env: F, cwd: &Path, home_dir: &Path) -> Result<Endpoint,
 where
     F: Fn(&str) -> Option<String>,
 {
-    if let Some(endpoint) = discover_session_from(cwd)? {
+    if let Some(endpoint) = explicit_endpoint_with(&get_env) {
         return Ok(endpoint);
     }
 
-    let url = get_env("TIGHTBEAM_URL").filter(|value| !value.is_empty());
-    let token = get_env("TIGHTBEAM_TOKEN").filter(|value| !value.is_empty());
-    if let (Some(base), Some(token)) = (url, token) {
-        return Ok(Endpoint {
-            base,
-            token,
-            origin: Origin::Named,
-        });
+    let session_root = get_env("TIGHTBEAM_SESSION_DISCOVERY_ROOT").map(PathBuf::from);
+    if let Some(endpoint) = discover_session_with_root(cwd, session_root.as_deref())? {
+        return Ok(endpoint);
     }
 
     let path = gateway_config_path(&get_env, home_dir);
     endpoint_from_gateway_file(&path)
 }
 
+fn explicit_endpoint_with<F>(get_env: F) -> Option<Endpoint>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let url = get_env("TIGHTBEAM_URL").filter(|value| !value.is_empty());
+    let token = get_env("TIGHTBEAM_TOKEN").filter(|value| !value.is_empty());
+    if let (Some(base), Some(token)) = (url, token) {
+        return Some(Endpoint {
+            base,
+            token,
+            origin: Origin::Named,
+        });
+    }
+
+    None
+}
+
 fn discover_session_from(cwd: &Path) -> Result<Option<Endpoint>, String> {
+    let root = std::env::var_os("TIGHTBEAM_SESSION_DISCOVERY_ROOT").map(PathBuf::from);
+    discover_session_with_root(cwd, root.as_deref())
+}
+
+fn discover_session_with_root(cwd: &Path, root: Option<&Path>) -> Result<Option<Endpoint>, String> {
     for directory in cwd.ancestors() {
+        // A test run may live under a real session. Never search outside its root,
+        // including when a child changes cwd to a temporary directory elsewhere.
+        if root.is_some_and(|root| !directory.starts_with(root)) {
+            break;
+        }
         let path = directory.join(".tightbeam-session");
         if !path.exists() {
             continue;
@@ -4321,7 +4343,11 @@ pub fn run(command: Command) -> Result<(), String> {
         move || {
             if session_identity {
                 let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-                discover_session_from(&cwd)?.ok_or_else(|| identity_required(&cwd))
+                if let Some(endpoint) = explicit_endpoint_with(|name| std::env::var(name).ok()) {
+                    Ok(endpoint)
+                } else {
+                    discover_session_from(&cwd)?.ok_or_else(|| identity_required(&cwd))
+                }
             } else {
                 discover()
             }
@@ -5291,21 +5317,17 @@ mod tests {
         {
             std::fs::remove_file(&marker).unwrap();
             std::os::unix::fs::symlink(nested.join("missing-target"), &marker).unwrap();
-            assert!(
-                super::current_session_key_from(&cwd)
-                    .unwrap_err()
-                    .contains("unreadable")
-            );
+            assert!(super::current_session_key_from(&cwd)
+                .unwrap_err()
+                .contains("unreadable"));
             std::fs::remove_file(&marker).unwrap();
         }
         #[cfg(not(unix))]
         std::fs::remove_file(&marker).unwrap();
         std::fs::remove_file(root.join(".tightbeam-session")).unwrap();
-        assert!(
-            super::current_session_key_from(&cwd)
-                .unwrap_err()
-                .starts_with("session identity unavailable")
-        );
+        assert!(super::current_session_key_from(&cwd)
+            .unwrap_err()
+            .starts_with("session identity unavailable"));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -6101,11 +6123,9 @@ mod tests {
                 assert!(result.is_ok());
                 assert_eq!(*paths.borrow(), vec!["/version", "/agent/dispatch"]);
             } else {
-                assert!(
-                    result
-                        .unwrap_err()
-                        .contains("capability_missing: transcript-filters-v1")
-                );
+                assert!(result
+                    .unwrap_err()
+                    .contains("capability_missing: transcript-filters-v1"));
                 assert_eq!(*paths.borrow(), vec!["/version"]);
             }
         }
@@ -6155,11 +6175,9 @@ mod tests {
         assert_eq!(result["features"][0], "stale-turn-settlement-v1");
         let lines = server.join().unwrap();
         assert_eq!(lines[0], "GET /version HTTP/1.1\r\n");
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.to_ascii_lowercase() == "authorization: bearer fixture-token\r\n")
-        );
+        assert!(lines
+            .iter()
+            .any(|line| line.to_ascii_lowercase() == "authorization: bearer fixture-token\r\n"));
     }
 
     #[test]
@@ -6248,25 +6266,23 @@ mod tests {
             "--replace-queued",
             "--fallback-after",
         ] {
-            assert!(
-                crate::args::parse(
-                    [
-                        "wake",
-                        "--session",
-                        "recipient",
-                        "--prompt",
-                        "check",
-                        "--cron",
-                        "0 * * * *",
-                        flag,
-                        "1"
-                    ]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect()
-                )
-                .is_err()
-            );
+            assert!(crate::args::parse(
+                [
+                    "wake",
+                    "--session",
+                    "recipient",
+                    "--prompt",
+                    "check",
+                    "--cron",
+                    "0 * * * *",
+                    flag,
+                    "1"
+                ]
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+            )
+            .is_err());
         }
     }
 
@@ -6395,12 +6411,10 @@ mod tests {
         );
         assert_eq!(
             args::parse(
-                [
-                    "wake", "--role", "owner", "--prompt", "go", "--class", "", "--as", "coder",
-                ]
-                .iter()
-                .map(|value| (*value).to_owned())
-                .collect()
+                ["wake", "--role", "owner", "--prompt", "go", "--class", "", "--as", "coder",]
+                    .iter()
+                    .map(|value| (*value).to_owned())
+                    .collect()
             )
             .unwrap_err(),
             "--class requires a class name"
@@ -8005,7 +8019,7 @@ mod tests {
     }
 
     #[test]
-    fn discovery_walks_up_to_the_nearest_session_file_before_env_or_gateway() {
+    fn explicit_endpoint_precedes_sessions_and_sessions_precede_gateway() {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -8041,8 +8055,21 @@ mod tests {
                 configured.display().to_string(),
             ),
         ]);
+        let expected = Endpoint {
+            base: "https://env-gateway".to_owned(),
+            token: "env-token".to_owned(),
+            origin: Origin::Named,
+        };
         assert_eq!(
             discover_with(|name| env.get(name).cloned(), &cwd, &root),
+            Ok(expected.clone())
+        );
+        let session_env = HashMap::from([(
+            "TIGHTBEAM_HOME".to_owned(),
+            configured.display().to_string(),
+        )]);
+        assert_eq!(
+            discover_with(|name| session_env.get(name).cloned(), &cwd, &root),
             Ok(Endpoint {
                 base: "https://nearest-session".to_owned(),
                 token: "nearest-token".to_owned(),
@@ -8051,17 +8078,39 @@ mod tests {
         );
 
         fs::write(ancestor.join("work").join(".tightbeam-session"), "{").unwrap();
-        let error = discover_with(|name| env.get(name).cloned(), &cwd, &root).unwrap_err();
-        assert!(error.starts_with("malformed session file"));
-        assert!(
-            error.contains(
-                &ancestor
-                    .join("work")
-                    .join(".tightbeam-session")
-                    .display()
-                    .to_string()
-            )
+        assert_eq!(
+            discover_with(|name| env.get(name).cloned(), &cwd, &root),
+            Ok(expected)
         );
+        let bounded_env = HashMap::from([
+            (
+                "TIGHTBEAM_HOME".to_owned(),
+                configured.display().to_string(),
+            ),
+            (
+                "TIGHTBEAM_SESSION_DISCOVERY_ROOT".to_owned(),
+                cwd.display().to_string(),
+            ),
+        ]);
+        for directory in [&cwd, &configured] {
+            assert_eq!(
+                discover_with(|name| bounded_env.get(name).cloned(), directory, &root),
+                Ok(Endpoint {
+                    base: "http://127.0.0.1:4321".to_owned(),
+                    token: "configured".to_owned(),
+                    origin: Origin::Provisioned
+                })
+            );
+        }
+        let error = discover_with(|name| session_env.get(name).cloned(), &cwd, &root).unwrap_err();
+        assert!(error.starts_with("malformed session file"));
+        assert!(error.contains(
+            &ancestor
+                .join("work")
+                .join(".tightbeam-session")
+                .display()
+                .to_string()
+        ));
 
         fs::remove_dir_all(root).unwrap();
     }
@@ -8503,13 +8552,11 @@ mod tests {
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             let mut lines = BufReader::new(stream).lines();
-            assert!(
-                lines
-                    .next()
-                    .unwrap()
-                    .unwrap()
-                    .starts_with("POST /agent/dispatch ")
-            );
+            assert!(lines
+                .next()
+                .unwrap()
+                .unwrap()
+                .starts_with("POST /agent/dispatch "));
             let request_id = lines
                 .by_ref()
                 .map(Result::unwrap)
@@ -9226,11 +9273,8 @@ mod tests {
         assert!(human.contains("attempt requestId=req_abcdefghijklmnopqrstuv operation=cli.list"));
         assert!(human.contains("diagnostic code=gateway_unavailable operation=cli.list"));
         assert!(human.contains("cause=dns_failed elapsedMs=12 timeoutSource=none budgetMs=null"));
-        assert!(
-            human.contains(
-                "gatewayAccepted=false effectKind=read effectState=none action=retry_safe"
-            )
-        );
+        assert!(human
+            .contains("gatewayAccepted=false effectKind=read effectState=none action=retry_safe"));
         assert_eq!(
             machine["attempt"],
             serde_json::json!({
