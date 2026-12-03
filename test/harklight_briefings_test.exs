@@ -159,6 +159,37 @@ defmodule Tightbeam.HarklightBriefingsTest do
     end
   end
 
+  test "an open linked progress send returns the exact Agent prepare refusal", ctx do
+    load_briefing_rule(ctx, ctx.consumer.session_key)
+    request = open_request(ctx, "Choose one route?")
+    call = briefing_send_call(session_call(ctx.consumer.session_key), request.id)
+    call = %{call | params: Map.merge(call.params, %{progress: 42, progress_stage: "Review"})}
+    reason = "Progress cannot be combined with --type request; use --type progress"
+
+    runner = fn
+      ["journal-id"] ->
+        {JSON.encode!(%{kind: "journal", journal_id: "briefing-journal"}), 0}
+
+      ["send", "--prepare", "--op-id", key | args] ->
+        assert ["--type", "request"] in Enum.chunk_every(args, 2, 1, :discard)
+        assert ["--progress", "42"] in Enum.chunk_every(args, 2, 1, :discard)
+
+        {JSON.encode!(%{
+           kind: "refused",
+           operation: "send",
+           op_id: key,
+           error: "invalid_field",
+           reason: reason
+         }), 2}
+    end
+
+    assert %{outcome: "refused", code: "invalid_field", reason: ^reason} =
+             HarklightSend.send_request(ctx.db, call, runner: runner)
+
+    assert {:ok, [["open"]]} =
+             DB.query(ctx.db, "SELECT status FROM decision_requests WHERE id=?1", [request.id])
+  end
+
   test "a filed request wake is reused and its compiler reserves one durable send identity",
        ctx do
     load_briefing_rule(ctx, ctx.consumer.session_key)
