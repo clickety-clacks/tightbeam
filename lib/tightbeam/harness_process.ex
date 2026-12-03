@@ -178,10 +178,7 @@ defmodule Tightbeam.HarnessProcess do
       if dedicated_cursor?, do: File.chmod!(Path.dirname(identity_path), 0o2770)
     end
 
-    if target = Keyword.get(opts, :account_writer_target) do
-      slot_home = Keyword.get_lazy(opts, :account_writer_home, fn -> Keyword.fetch!(opts, :home) end)
-      Tightbeam.AccountWriter.reconcile(db, key_name(key), target, slot_home)
-    end
+    if is_nil(writer_deadline), do: reconcile_writer(db, key, opts)
 
     admit = fn txn ->
       if Tightbeam.AccountWriter.replacing?(txn, key_name(key)) or
@@ -197,15 +194,13 @@ defmodule Tightbeam.HarnessProcess do
                   AND resolvedAt IS NULL
                UNION ALL
                SELECT 1 FROM harness_park_fences
-               WHERE adapterKey=?1 OR (adapterKey=?2 AND (?3=1 OR EXISTS (
-                 SELECT 1 FROM account_route_parks WHERE adapterKey=?2
-               )))
+               WHERE adapterKey=?1 OR (adapterKey=?2 AND ?3=1)
                LIMIT 1
                """,
                [
                  key_name(key),
                  key_name({harness, "shared", host}),
-                 if(writer_lock, do: 1, else: 0)
+                 if(writer_lock || route_parked_in_txn?(txn, key), do: 1, else: 0)
                ]
              ) do
           [] ->
@@ -239,7 +234,7 @@ defmodule Tightbeam.HarnessProcess do
             )
 
             if writer_lock do
-              DB.Txn.q(txn, "INSERT INTO account_writer_launches VALUES (?1)", [launch_id])
+              Tightbeam.AccountWriter.track_launch(txn, launch_id)
             end
 
             :ok
@@ -298,6 +293,52 @@ defmodule Tightbeam.HarnessProcess do
       {:ok, command}
     else
       _ -> {:error, :unverified_direct_launch}
+    end
+  end
+
+  defp admit_launch(db, key, opts, admit, deadline) do
+    case DB.transaction(db, admit) do
+      {:ok, :writer_active} when is_integer(deadline) ->
+        wait_for_writer(db, key, opts, admit, deadline)
+
+      result ->
+        result
+    end
+  end
+
+  defp wait_for_writer(db, key, opts, admit, deadline) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+
+    if remaining > 0 do
+      Tightbeam.Harness.Support.bounded_run(
+        fn _ -> reconcile_writer(db, key, opts) end,
+        [],
+        min(remaining, 1_500)
+      )
+
+      delay = deadline - System.monotonic_time(:millisecond)
+
+      if delay > 0, do: Process.sleep(min(delay, 100))
+
+      case DB.transaction_until(db, admit, deadline) do
+        {:ok, :writer_active} ->
+          wait_for_writer(db, key, opts, admit, deadline)
+
+        {:error, %DB.DeadlineExceeded{}} ->
+          {:ok, :writer_active}
+
+        result ->
+          result
+      end
+    else
+      {:ok, :writer_active}
+    end
+  end
+
+  defp reconcile_writer(db, key, opts) do
+    if target = Keyword.get(opts, :account_writer_target) do
+      slot_home = Keyword.get_lazy(opts, :account_writer_home, fn -> Keyword.fetch!(opts, :home) end)
+      Tightbeam.AccountWriter.reconcile(db, key_name(key), target, slot_home)
     end
   end
 
@@ -583,6 +624,13 @@ defmodule Tightbeam.HarnessProcess do
     count > 0
   end
 
+  def route_parked_in_txn?(txn, {harness, _slot, host}) do
+    DB.Txn.q(txn, "SELECT 1 FROM sqlite_schema WHERE name='account_route_parks'") == [[1]] and
+      DB.Txn.q(txn, "SELECT 1 FROM account_route_parks WHERE adapterKey=?1", [
+        key_name({harness, "shared", host})
+      ]) != []
+  end
+
   def route_unresolved_in_txn?(%DB.Txn{} = txn, harness, host) do
     DB.Txn.q(
       txn,
@@ -598,7 +646,7 @@ defmodule Tightbeam.HarnessProcess do
 
   @doc "True while any unresolved durable launch or park request fences the key."
   @spec fenced?(DB.server(), tuple()) :: boolean()
-  def fenced?(db, {harness, _slot, host} = key) do
+  def fenced?(db, key) do
     {:ok, [[count]]} =
       DB.query(
         db,
@@ -608,13 +656,12 @@ defmodule Tightbeam.HarnessProcess do
             WHERE adapterKey = ?1
               AND state IN ('launching','running','park_requested','kill_failed')
               AND resolvedAt IS NULL) +
-          (SELECT COUNT(*) FROM harness_park_fences WHERE adapterKey = ?1) +
-          (SELECT COUNT(*) FROM account_route_parks WHERE adapterKey = ?2)
+          (SELECT COUNT(*) FROM harness_park_fences WHERE adapterKey = ?1)
         """,
-        [key_name(key), key_name({harness, "shared", host})]
+        [key_name(key)]
       )
 
-    count > 0
+    count > 0 or DB.transaction(db, &route_parked_in_txn?(&1, key)) == {:ok, true}
   end
 
   @doc "Explicitly lift the fence for an authorized operator repair."
@@ -636,9 +683,12 @@ defmodule Tightbeam.HarnessProcess do
   end
 
   def complete_proven_park_in_txn(txn, {harness, "shared", host} = key) do
-    if not route_parked_in_txn?(txn, key) or
-         not route_unresolved_in_txn?(txn, to_string(harness), host) do
-      DB.Txn.q(txn, "DELETE FROM account_route_parks WHERE adapterKey=?1", [key_name(key)])
+    if route_parked_in_txn?(txn, key) do
+      unless route_unresolved_in_txn?(txn, to_string(harness), host) do
+        DB.Txn.q(txn, "DELETE FROM account_route_parks WHERE adapterKey=?1", [key_name(key)])
+        complete_park_in_txn(txn, key)
+      end
+    else
       complete_park_in_txn(txn, key)
     end
 
@@ -1286,9 +1336,7 @@ defmodule Tightbeam.HarnessProcess do
   defp kill(db, row, terminal_state \\ "killed", cleanup_scope \\ :process_tree) do
     attempted_at = now()
 
-    writer_launch? =
-      DB.query(db, "SELECT 1 FROM account_writer_launches WHERE launchId=?1", [row.launch_id]) ==
-        {:ok, [[1]]}
+    writer_launch? = Tightbeam.AccountWriter.managed_launch?(db, row.launch_id)
 
     cleanup_scope = if writer_launch?, do: :account_writer, else: cleanup_scope
 

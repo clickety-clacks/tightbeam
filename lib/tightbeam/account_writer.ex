@@ -297,6 +297,19 @@ defmodule Tightbeam.AccountWriter do
     end
   end
 
+  @replacement_sql """
+  SELECT 1 FROM account_writer_leases lease
+  JOIN account_writer_replacements replacement ON replacement.leaseId=lease.leaseId
+  WHERE lease.adapterKey=?1
+  """
+
+  def replacing?(%Txn{} = txn, key) do
+    Txn.q(txn, "SELECT 1 FROM sqlite_master WHERE name='account_writer_replacements'") == [[1]] and
+      Txn.q(txn, @replacement_sql, [key]) != []
+  end
+
+  def replacing?(db, key), do: DB.query(db, @replacement_sql, [key]) == {:ok, [[1]]}
+
   def reserved?(txn, adapter_key) do
     Txn.q(txn, "SELECT 1 FROM account_writer_leases WHERE adapterKey = ?1", [adapter_key]) != []
   end
