@@ -445,6 +445,19 @@ defmodule Tightbeam.FilingRemedyDataTest do
       assert logged() =~
                "filing remedy failure event not recorded; request=#{request.id} " <>
                  "class=MatchError message=unrecognised"
+
+      id
+    end)
+    |> then(fn id ->
+      # The worker then runs the still-pending row: the remedy's failure is
+      # counted once, the row is not flagged, and both failures are logged.
+      drain(ctx)
+
+      assert [[2, _next_at, 1, 0]] = while_held(ctx, fn -> pending(ctx, id) end)
+      assert lifecycle_count(ctx, "filing_remedy_failed") == 0
+      log = logged()
+      assert log =~ "filing remedy failure event not recorded; "
+      assert log =~ "pending recognition failed"
     end)
   end
 
