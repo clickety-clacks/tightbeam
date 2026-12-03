@@ -21,15 +21,18 @@ defmodule Tightbeam.Harness.AdapterPatch do
         File.write!(temporary, patched)
         File.chmod!(temporary, mode)
         File.rename!(temporary, bundle)
+        :applied
+      else
+        :already_present
       end
     else
       Logger.warning(
         "skipping #{label} adapter patch for unsupported installed version #{installed_version}; " <>
           "expected #{version}"
       )
-    end
 
-    :ok
+      :unsupported_version
+    end
   end
 
   @doc false
@@ -48,21 +51,49 @@ defmodule Tightbeam.Harness.AdapterPatch do
           expected = JSON.encode!(version)
 
           "const v=JSON.parse(fs.readFileSync(#{JSON.encode!(package)},'utf8')).version;" <>
-            "if(v!==#{expected}){console.warn('skipping unsupported #{label} adapter version '+v+'; expected '+#{expected});process.exit(0);}"
+            "if(v!==#{expected}){console.warn('skipping unsupported #{label} adapter version '+v+'; expected '+#{expected});report('unsupported version');process.exit(0);}"
 
         :error ->
           ""
       end
 
     """
-    const fs=require('fs');#{version_check}const p=#{JSON.encode!(bundle)};
+    const fs=require('fs');const report=result=>fs.writeSync(1,'tightbeam adapter patch: '+result+'\\n');
+    #{version_check}const p=#{JSON.encode!(bundle)};
     const rs=JSON.parse(Buffer.from(#{JSON.encode!(encoded)},'base64').toString());
-    let s=fs.readFileSync(p,'utf8');
+    const original=fs.readFileSync(p,'utf8');let s=original;
     for(const row of rs){const a=row[0],b=row[1],opts=row[2]||{},optional=opts.optional,global=opts.global;if(global&&s.includes(a)){s=s.split(a).join(b);continue;}if(s.includes(b))continue;if(!s.includes(a)){if(optional)continue;throw new Error('unsupported #{label} adapter bundle');}s=s.replace(a,b);}
     fs.writeFileSync(p,s);
+    report(s===original?'already present':'applied');
     """
     |> String.replace("\n", "")
   end
+
+  @doc false
+  def remote_result({output, 0}, detail, label) do
+    result =
+      output
+      |> String.split("\n")
+      |> Enum.find_value(fn line ->
+        case String.trim(line) do
+          "tightbeam adapter patch: applied" -> :applied
+          "tightbeam adapter patch: already present" -> :already_present
+          "tightbeam adapter patch: unsupported version" -> :unsupported_version
+          _ -> nil
+        end
+      end)
+
+    case result do
+      nil ->
+        {:ok, detail <> "; #{label} adapter patch outcome unavailable"}
+
+      outcome ->
+        {:ok, Tightbeam.Harness.Support.adapter_patch_detail(detail, label, outcome)}
+    end
+  end
+
+  def remote_result({output, _exit}, _detail, _label),
+    do: {:error, %{code: "host_unready", message: String.trim(output)}}
 
   @doc false
   def patch(source, replacements, label, version) do

@@ -2496,6 +2496,7 @@ defmodule Tightbeam.Escalation do
   @spec publish_decision_transition_in_txn(Txn.t(), map() | nil, map(), term()) :: map()
   def publish_decision_transition_in_txn(%Txn{} = txn, before, after_row, hub \\ Hub) do
     after_row = request_in_txn(txn, after_row.id)
+    publish_lifecycle_transition_in_txn(txn, before, after_row, hub)
 
     if before && before.status == "open" && after_row.status != "open" do
       Wakes.clear_decision_request_notice_in_txn(txn, after_row.id)
@@ -2538,6 +2539,96 @@ defmodule Tightbeam.Escalation do
     else
       after_row
     end
+  end
+
+  defp publish_lifecycle_transition_in_txn(txn, before, request, hub \\ Hub) do
+    if is_nil(before) or before.status != request.status or
+         (request.kind == "effort" and before.row_version != request.row_version) do
+      work_item_id = lifecycle_assignment_work_item(txn, request)
+
+      context_work_item_id =
+        case request.context do
+          %{"workItemId" => id} -> id
+          _ -> nil
+        end
+
+      refs =
+        %{
+          "decisionRequestId" => request.id,
+          "assignmentId" => request.assignment_id,
+          "workItemId" => work_item_id || context_work_item_id
+        }
+        |> Map.reject(fn {_key, value} -> not (is_binary(value) and value != "") end)
+
+      Publisher.decision_lifecycle_in_txn(
+        txn,
+        hub,
+        request.row_version,
+        now(),
+        refs,
+        request.kind,
+        request.status,
+        lifecycle_audience(request)
+      )
+    end
+
+    :ok
+  end
+
+  defp lifecycle_assignment_work_item(
+         _txn,
+         %{kind: "statute", context: %{"sourceUnavailable" => true}}
+       ),
+       do: nil
+
+  defp lifecycle_assignment_work_item(_txn, %{assignment_id: nil}), do: nil
+
+  defp lifecycle_assignment_work_item(txn, %{assignment_id: id, kind: kind}) do
+    case Txn.q(txn, "SELECT workItemId FROM assignments WHERE id = ?1", [id]) do
+      [[work_item_id]] -> work_item_id
+      [] -> nil
+    end
+  rescue
+    error in [DB.Error, MatchError] ->
+      # A statute can file precisely because assignment lookup failed. Optional
+      # event enrichment must not abort the decision that reports that failure.
+      unavailable? =
+        case error do
+          %DB.Error{message: "no such table: assignments"} -> true
+          %MatchError{term: {:error, "no such table: assignments"}} -> true
+          _ -> false
+        end
+
+      if kind == "statute" and unavailable? do
+        Logger.warning("Decision lifecycle event could not resolve its assignment work item")
+        nil
+      else
+        reraise error, __STACKTRACE__
+      end
+  end
+
+  defp lifecycle_audience(request) do
+    owner = {:owner, request.owner_user_id}
+
+    raiser =
+      case request.raiser_id do
+        "user:" <> user -> [{:user, user}]
+        "session:" <> session -> [{:session, session}]
+        _ -> []
+      end
+
+    expecters = [
+      {:user, request.expecter_user_id},
+      {:session, request.current_expecter_session_key}
+    ]
+
+    case request.kind do
+      "operator" -> [owner]
+      "statute" -> [owner | raiser]
+      "effort" -> expecters
+      "agent" -> [owner | raiser ++ expecters]
+    end
+    |> Enum.filter(fn {_kind, id} -> is_binary(id) and id != "" end)
   end
 
   @doc false
@@ -2887,6 +2978,7 @@ defmodule Tightbeam.Escalation do
     deadline_at = if ask.deadline_ms, do: raised_at + ask.deadline_ms
 
     if ask.supersedes do
+      previous = request_in_txn(txn, ask.supersedes)
       terminal_test_step(opts, :before_terminal_cas)
 
       Txn.q(
@@ -2899,6 +2991,7 @@ defmodule Tightbeam.Escalation do
         do: raise(DB.Error, message: "operator supersede lost its open-row CAS")
 
       Wakes.clear_decision_request_notice_in_txn(txn, ask.supersedes)
+      publish_lifecycle_transition_in_txn(txn, previous, request_in_txn(txn, ask.supersedes))
     end
 
     Txn.q(
@@ -2926,6 +3019,7 @@ defmodule Tightbeam.Escalation do
 
     request = request_in_txn(txn, request_id)
 
+    publish_lifecycle_transition_in_txn(txn, nil, request)
     publish_wait_source_in_txn(txn, request)
     if ask.supersedes, do: publish_wait_source_in_txn(txn, request_in_txn(txn, ask.supersedes))
     cause = if coordinator_request?(request), do: "coordinator-hold", else: "operator-ask"
@@ -3196,6 +3290,7 @@ defmodule Tightbeam.Escalation do
           case validate_terminal_request_in_txn(txn, ruled) do
             %{failures: []} ->
               terminal_test_step(opts, :after_validate)
+              publish_lifecycle_transition_in_txn(txn, request, ruled)
               Wakes.clear_decision_request_notice_in_txn(txn, request.id)
               publish_wait_source_in_txn(txn, ruled)
 
@@ -3295,11 +3390,7 @@ defmodule Tightbeam.Escalation do
     else
       next_acc = [session_key | acc]
 
-      case Txn.q(
-             txn,
-             "SELECT ownerUserId, #{Org.current_parent_sql("sessions")} FROM sessions WHERE sessionKey = ?1",
-             [session_key]
-           ) do
+      case Tightbeam.SessionStore.owner_and_current_parent(txn, session_key) do
         [[owner_user_id, operational_parent]] ->
           next = operational_parent || Org.personal_session_key(owner_user_id)
 
@@ -3407,6 +3498,7 @@ defmodule Tightbeam.Escalation do
 
               Wakes.clear_decision_request_notice_in_txn(txn, request.id)
               withdrawn = request_in_txn(txn, request.id)
+              publish_lifecycle_transition_in_txn(txn, request, withdrawn)
               publish_wait_source_in_txn(txn, withdrawn)
               Publisher.maybe_accepted_in_txn(txn, call, withdrawn)
               withdrawn
@@ -4188,6 +4280,11 @@ defmodule Tightbeam.Escalation do
           |> operator_projection(surface)
           |> with_project_attribution(request, assignment_work_items)
           |> with_coordinator_details(txn, request)
+
+        projection =
+          if surface == :detail,
+            do: Map.put(projection, :row_version, request.row_version),
+            else: projection
 
         case Map.get(fyis, request.id) do
           nil -> projection
