@@ -407,13 +407,20 @@ defmodule Tightbeam.DB do
   def clear_statement_cache(conn) do
     case Process.delete({@statement_cache_key, conn}) do
       cache when is_map(cache) ->
-        Enum.each(Map.values(cache), &Sqlite3.release(conn, &1))
+        release_cached_statements(conn, cache, "statement cache clear")
 
       _ ->
         :ok
     end
 
     :ok
+  end
+
+  @doc false
+  def close_connection(conn, operation) do
+    result = Sqlite3.close(conn)
+    log_sqlite_cleanup_failure(operation, result)
+    result
   end
 
   @doc false
@@ -1065,7 +1072,7 @@ defmodule Tightbeam.DB do
     :ok = clear_statement_cache(conn)
     # close_v2 may defer destruction until remaining statements finalize.
     # Abnormal process death uses the same Exqlite resource destructor.
-    Sqlite3.close(conn)
+    close_connection(conn, "database owner close")
     :ok
   end
 
@@ -1698,26 +1705,28 @@ defmodule Tightbeam.DB do
       collect(conn, stmt, [])
     after
       unless cached? do
-        case Sqlite3.release(conn, stmt) do
-          :ok -> :ok
-          failure -> log_statement_release_failure(failure)
-        end
+        log_sqlite_cleanup_failure("uncached statement release", Sqlite3.release(conn, stmt))
       end
     end
   end
 
-  defp log_statement_release_failure({:error, _reason} = failure) do
-    Logger.warning("uncached statement release failed: #{sqlite_failure_class(failure)}")
-  end
+  defp log_sqlite_cleanup_failure(_operation, :ok), do: :ok
 
-  defp log_statement_release_failure(_failure) do
-    Logger.warning("uncached statement release failed: unexpected result")
+  defp log_sqlite_cleanup_failure(operation, failure) do
+    cause = sqlite_failure_class(failure) || "unexpected result"
+    Logger.warning("#{operation} failed: #{cause}")
   end
 
   defp sqlite_failure_class({:error, reason} = failure),
     do: DBObservation.sqlite_class(failure) || ErrorDiagnostic.log_summary(:error, reason)
 
   defp sqlite_failure_class(failure), do: DBObservation.sqlite_class(failure)
+
+  defp release_cached_statements(conn, cache, operation) do
+    Enum.each(Map.values(cache), fn stmt ->
+      log_sqlite_cleanup_failure(operation, Sqlite3.release(conn, stmt))
+    end)
+  end
 
   defp prepare_statement(conn, sql) do
     key = {@statement_cache_key, conn}
@@ -1735,7 +1744,7 @@ defmodule Tightbeam.DB do
 
           :error ->
             Process.put(key, %{})
-            Enum.each(Map.values(cache), &Sqlite3.release(conn, &1))
+            release_cached_statements(conn, cache, "statement cache eviction")
             {:ok, stmt} = Sqlite3.prepare(conn, sql)
             Process.put(key, %{sql => stmt})
             {stmt, true}

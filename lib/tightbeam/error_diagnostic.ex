@@ -324,6 +324,7 @@ defmodule Tightbeam.ErrorDiagnostic do
     "closed" => "connection closed",
     "connection_closed" => "connection closed",
     "invalid_connection" => "invalid connection",
+    "invalid_statement" => "invalid statement",
     "function_clause" => "no matching clause",
     "killed" => "process killed",
     "noconnection" => "node connection lost",

@@ -1,6 +1,7 @@
 defmodule Tightbeam.DBErrorDiagnosticsTest do
   use Tightbeam.TestCase, async: false
 
+  alias Exqlite.Sqlite3
   alias Tightbeam.{DB, Dispatch, DispatchAudit, Ledger, Model, Org}
 
   @secret "tbs_synthetic_test_secret"
@@ -15,6 +16,12 @@ defmodule Tightbeam.DBErrorDiagnosticsTest do
            "dispatch audit callback failed:",
            "1 dispatch audits could not be recorded:",
            "post-commit handoff transport failed:",
+           "database query rerouted to owner:",
+           "database reader query failed before deadline reply:",
+           "database owner close failed:",
+           "database reader close failed:",
+           "statement cache clear failed:",
+           "statement cache eviction failed:",
            "migration PRAGMA restoration failed after transaction failure:",
            "reference fence check rollback failed:",
            "schema preparation rollback failed:",
@@ -136,6 +143,109 @@ defmodule Tightbeam.DBErrorDiagnosticsTest do
     assert summary =~ "exit shutdown: process shut down"
     refute summary =~ @private_text
     refute summary =~ @secret
+  end
+
+  @tag :tmp_dir
+  test "the read-only reader reroute records its cause and returns the owner result", %{
+    db: db,
+    tmp_dir: tmp
+  } do
+    path = Path.join(tmp, "reader.db")
+    ddl = "CREATE TABLE reroute_rows (id INTEGER)"
+    {:ok, conn} = Sqlite3.open(path)
+    :ok = Sqlite3.execute(conn, ddl)
+    :ok = Sqlite3.close(conn)
+    :ok = DB.execute(db, ddl)
+    reader = start_supervised!({DB.Reader, path})
+    caller = self()
+
+    :persistent_term.put({DB, db}, [reader])
+
+    try do
+      assert {:ok, [[7]]} =
+               DB.query(
+                 db,
+                 "WITH input(id) AS (VALUES (?1)) INSERT INTO reroute_rows SELECT id FROM input RETURNING id",
+                 [7]
+               )
+
+      assert_receive {:diagnostic_log, ^caller,
+                      "database query rerouted to owner: sqlite_readonly"}
+
+      assert {:ok, [[7]]} = DB.transaction(db, &DB.Txn.q(&1, "SELECT id FROM reroute_rows"))
+    after
+      :persistent_term.put({DB, db}, [])
+    end
+  end
+
+  test "a late reader error is recorded while the reply remains deadline exceeded" do
+    {:ok, conn} = Sqlite3.open(":memory:")
+    on_exit(fn -> Sqlite3.close(conn) end)
+
+    envelope = %{
+      deadline: System.monotonic_time(:millisecond) + 1_000,
+      enqueued_monotonic: System.monotonic_time(),
+      operation: "db.query"
+    }
+
+    sql = """
+    WITH RECURSIVE rows(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM rows WHERE n < 100000000)
+    SELECT sum(n) FROM rows
+    """
+
+    assert {:reply, {{:error, %DB.DeadlineExceeded{}}, %{result_class: "deadline_exceeded"}},
+            ^conn} =
+             DB.Reader.handle_call({:query, sql, [], envelope}, {self(), make_ref()}, conn)
+
+    caller = self()
+
+    assert_receive {:diagnostic_log, ^caller,
+                    "database reader query failed before deadline reply: error Tightbeam.DB.Error: exception raised"}
+  end
+
+  for {operation, size} <- [{:clear, 2}, {:eviction, 64}] do
+    test "statement cache #{operation} reports release failure and still releases valid statements" do
+      operation = unquote(operation)
+      size = unquote(size)
+      {:ok, conn} = Sqlite3.open(":memory:")
+      on_exit(fn -> Sqlite3.close(conn) end)
+      {:ok, stmt} = Sqlite3.prepare(conn, "SELECT 1")
+      key = {{DB, :statement_cache}, conn}
+      cache = Map.new(1..(size - 1), &{"SELECT #{@secret} #{&1}", stmt})
+      Process.put(key, Map.put(cache, @private_text, :invalid_statement_handle))
+
+      case operation do
+        :clear ->
+          assert :ok = DB.clear_statement_cache(conn)
+          assert DB.statement_cache_size(conn) == 0
+
+        :eviction ->
+          assert [[2]] = DB.run_query(conn, "SELECT 2", [])
+          assert DB.statement_cache_size(conn) == 1
+          assert :ok = DB.clear_statement_cache(conn)
+      end
+
+      assert {:error, :invalid_statement} = Sqlite3.step(conn, stmt)
+      caller = self()
+
+      expected = "statement cache #{operation} failed: error invalid_statement: invalid statement"
+      assert_receive {:diagnostic_log, ^caller, ^expected}
+    end
+  end
+
+  test "owner and reader close failures keep their established return values" do
+    conn = {:invalid_connection, @secret}
+    state = %{conn: conn, readers: [], retry: nil, audits: nil}
+    caller = self()
+
+    assert :ok = DB.terminate(:normal, state)
+    assert {:error, :invalid_connection} = DB.Reader.terminate(:normal, conn)
+
+    assert_receive {:diagnostic_log, ^caller,
+                    "database owner close failed: error invalid_connection: invalid connection"}
+
+    assert_receive {:diagnostic_log, ^caller,
+                    "database reader close failed: error invalid_connection: invalid connection"}
   end
 
   test "a schema preparation rollback failure retains both failure classes" do

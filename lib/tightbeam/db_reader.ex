@@ -54,9 +54,12 @@ defmodule Tightbeam.DB.Reader do
             else: {:error, %DB.DeadlineExceeded{}}
 
         result =
-          if System.monotonic_time(:millisecond) >= envelope.deadline,
-            do: {:error, %DB.DeadlineExceeded{}},
-            else: result
+          if System.monotonic_time(:millisecond) >= envelope.deadline do
+            log_late_query_error(result)
+            {:error, %DB.DeadlineExceeded{}}
+          else
+            result
+          end
 
         {:reply, result, nil}
       end)
@@ -103,6 +106,15 @@ defmodule Tightbeam.DB.Reader do
     end)
   end
 
+  defp log_late_query_error({:error, %DB.DeadlineExceeded{}}), do: :ok
+
+  defp log_late_query_error({:error, error}) do
+    cause = ErrorDiagnostic.log_summary(:error, error)
+    Logger.warning("database reader query failed before deadline reply: #{cause}")
+  end
+
+  defp log_late_query_error({:ok, _}), do: :ok
+
   defp finish_interrupt_timer({timer, ref}, operation) do
     send(timer, :done)
 
@@ -148,6 +160,6 @@ defmodule Tightbeam.DB.Reader do
   @impl true
   def terminate(_, conn) do
     :ok = DB.clear_statement_cache(conn)
-    Sqlite3.close(conn)
+    DB.close_connection(conn, "database reader close")
   end
 end
