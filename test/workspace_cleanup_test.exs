@@ -63,6 +63,42 @@ defmodule Tightbeam.WorkspaceCleanupTest do
     refute log =~ ctx.base
   end
 
+  test "a cleanup exception keeps its report detail and logs only the cause class", ctx do
+    retire(ctx)
+    key = ctx.session.session_key
+    private_value = "private-cleanup-configuration"
+    config = ctx.config |> Map.delete(:base_dir) |> Map.put(:private, private_value)
+    error = assert_raise KeyError, fn -> config.base_dir end
+    detail = Exception.message(error)
+    assert detail =~ private_value
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert %{
+                 status: "incomplete",
+                 blockers: [%{reason: "cleanup_failed", detail: ^detail}],
+                 result_confirmed: false
+               } = WorkspaceCleanup.process_session(config, ctx.db, key)
+      end)
+
+    assert log =~ "workspace cleanup incomplete (KeyError)"
+    refute log =~ private_value
+    refute log =~ key
+    assert File.dir?(ctx.workspace)
+
+    assert {:ok, [[stored]]} =
+             DB.query(
+               ctx.db,
+               "SELECT report FROM retired_workspace_cleanup WHERE sessionKey=?1",
+               [
+                 key
+               ]
+             )
+
+    assert %{"blocker_details" => [%{"reason" => "cleanup_failed", "detail" => ^detail}]} =
+             JSON.decode!(stored)
+  end
+
   test "failed runner manifest removal retains the command result", ctx do
     original = System.get_env("TMPDIR")
     System.put_env("TMPDIR", ctx.base)

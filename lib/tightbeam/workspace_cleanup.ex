@@ -380,7 +380,7 @@ defmodule Tightbeam.WorkspaceCleanup do
   def process_session(config, db, key) do
     previous = stored_report(db, key)
 
-    report =
+    {report, cause_logged?} =
       try do
         session = Tightbeam.Org.get(db, key)
         hosts = Tightbeam.Placement.hosts(config.base_dir, db)
@@ -402,24 +402,32 @@ defmodule Tightbeam.WorkspaceCleanup do
             [key, destination]
           )
 
-        reap(db,
-          session_key: key,
-          host_name: session.host,
-          host: host,
-          hosts: hosts,
-          workspace: workspace,
-          archive_path: destination,
-          acknowledged_losses: acknowledged,
-          archive_limits: archive_limits(config),
-          runner: Map.get(config, :workspace_cleanup_runner),
-          runner_timeout_ms:
-            Map.get(config, :workspace_cleanup_timeout_ms, @default_runner_timeout_ms)
-        )
+        report =
+          reap(db,
+            session_key: key,
+            host_name: session.host,
+            host: host,
+            hosts: hosts,
+            workspace: workspace,
+            archive_path: destination,
+            acknowledged_losses: acknowledged,
+            archive_limits: archive_limits(config),
+            runner: Map.get(config, :workspace_cleanup_runner),
+            runner_timeout_ms:
+              Map.get(config, :workspace_cleanup_timeout_ms, @default_runner_timeout_ms)
+          )
+
+        {report, false}
       rescue
-        error -> failed_report([session_key: key], "cleanup_failed", Exception.message(error))
+        error ->
+          Logger.warning("workspace cleanup incomplete (#{cleanup_error_class(error)})")
+          {failed_report([session_key: key], "cleanup_failed", Exception.message(error)), true}
       catch
         kind, error ->
-          failed_report([session_key: key], "cleanup_failed", "#{kind}: #{inspect(error)}")
+          Logger.warning("workspace cleanup incomplete (#{kind})")
+
+          {failed_report([session_key: key], "cleanup_failed", "#{kind}: #{inspect(error)}"),
+           true}
       end
 
     {:ok, retry_outcome} =
@@ -434,7 +442,7 @@ defmodule Tightbeam.WorkspaceCleanup do
       )
     end
 
-    if report.status != "completed",
+    if report.status != "completed" and not cause_logged?,
       do: Logger.warning("workspace cleanup incomplete #{key}: #{inspect(report.blockers)}")
 
     report
