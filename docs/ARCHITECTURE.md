@@ -4,17 +4,50 @@ The tenets in the spec decide all arguments; this file only maps the code.
 
 The [Gateway crash paths](gateway-crash-paths.md) inventory links each recovery boundary to its tests and remaining coverage gaps.
 
-## Supervision tree (rest_for_one — DB first, dependents restart with it)
+## Supervision tree
 
-    Tightbeam.Supervisor (3 restarts / 30s)
-    ├── Tightbeam.DB              single-writer SQLite owner; THE txn seam
-    ├── Tightbeam.Boot            one-shot: schemas, boot epoch, recovery
-    ├── Tightbeam.LaneRegistry    unique lane names (Elixir Registry)
-    ├── Tightbeam.TurnTaskSupervisor  Task.Supervisor for turn work
-    ├── Tightbeam.LaneSupervisor  DynamicSupervisor (50/10s) of SessionLanes
-    └── (wire: Bandit + ConnRegistry + WakeScheduler + AdapterCoordinator
-         join here as E2 completes; LaneManager is started by the composition
-         root once a runner exists)
+Children appear in startup order for an isolated single-host gateway. A
+deployment can have one credential worker per configured host, and enabled
+features can add runtime children.
+
+<!-- supervision:start -->
+- `Tightbeam.Supervisor` — `:rest_for_one`, 3 restarts / 30 seconds
+  - `Tightbeam.Diagnostics`
+  - `Tightbeam.DB`
+  - `Tightbeam.Boot`
+  - `Tightbeam.LaneRegistry`
+  - `Tightbeam.TurnTaskSupervisor`
+  - `Tightbeam.LaneSupervisor`
+  - `Tightbeam.RuntimeSupervisor` — `:one_for_one`, 50 restarts / 30 seconds
+    - `Tightbeam.Credentials (per configured host)`
+    - `Tightbeam.ModelCatalog`
+    - `Tightbeam.Retention`
+    - `Tightbeam.WorkspaceCleanup`
+    - `Tightbeam.ArtifactBlobStore`
+    - `Tightbeam.ConnRegistry`
+    - `Task`
+    - `Tightbeam.Firehose.Hub`
+    - `Tightbeam.RailEpisodes`
+    - `Tightbeam.TurnObservations`
+    - `Tightbeam.ListenerLifecycle`
+    - `Tightbeam.WakeScheduler`
+    - `Tightbeam.HarklightReceipts`
+    - `Tightbeam.HarklightBounces`
+    - `Tightbeam.HarklightWakes`
+    - `Tightbeam.HarklightSendRecovery`
+    - `Tightbeam.CoordinatorHoldDecisions`
+    - `Tightbeam.Spinup.Flight`
+    - `Tightbeam.AdapterSupervisor`
+    - `Tightbeam.RunningModel`
+    - `Tightbeam.AdapterCoordinator`
+    - `Tightbeam.Productions.BubbleSweeper`
+    - `Tightbeam.PathNotes`
+    - `Tightbeam.LaneManager`
+    - `Tightbeam.HolderProd.Scheduler`
+    - `Tightbeam.HarnessHealth.RecoveryScheduler`
+    - `Tightbeam.SentinelSupervisor`
+    - `Bandit (HTTP and WebSocket listener)`
+<!-- supervision:end -->
 
 ## Modules
 
