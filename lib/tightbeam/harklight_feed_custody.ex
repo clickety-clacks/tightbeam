@@ -39,6 +39,13 @@ defmodule Tightbeam.HarklightFeedCustody do
     Txn.q(txn, "DELETE FROM harklight_feed_launches WHERE handle=?1", [handle])
   end
 
+  def verify_launch_in_txn(txn, handle, token) do
+    case Txn.q(txn, "SELECT owner FROM harklight_feed_launches WHERE handle=?1", [handle]) do
+      [[^token]] -> :ok
+      _ -> raise "listener_fenced"
+    end
+  end
+
   # Keep an observed failure outside the feed manager until its SQLite
   # projection commits. If the filesystem also refuses the record, the
   # runtime copy still fences a replacement manager in this gateway.

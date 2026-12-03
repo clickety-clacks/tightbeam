@@ -33,9 +33,12 @@ defmodule Tightbeam.HarklightFeedPosition do
         [handle]
       )
 
-  def start(db, handle, pending_open?) do
+  def start(db, handle, pending_open?, check \\ fn _txn -> :ok end) do
     if pending_open? do
-      DB.transaction(db, &feed_start_in_txn(&1, handle))
+      DB.transaction(db, fn txn ->
+        :ok = check.(txn)
+        feed_start_in_txn(txn, handle)
+      end)
     else
       case DB.query(db, "SELECT rev FROM harklight_feed_checkpoints WHERE handle=?1", [handle]) do
         {:ok, [[rev]]} -> {:ok, {:after, rev, :agent_recovers}}
