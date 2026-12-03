@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Focused tests for packaged gateway scratch cleanup."""
+from contextlib import redirect_stderr
 import errno
+import io
 import importlib.util
 from pathlib import Path
 import subprocess
@@ -66,6 +68,31 @@ class GatewayCleanupTest(unittest.TestCase):
                 self.assertIn(f"child/scratch PIDs: {process + 1}, {process + 2})", diagnostic)
                 self.assertNotIn(scratch.name, diagnostic)
                 self.assertNotIn("private", diagnostic)
+            finally:
+                scratch.cleanup()
+
+    def test_body_failure_survives_persistent_cleanup_error(self):
+        stderr = io.StringIO()
+        with smoke.tempfile.TemporaryDirectory() as parent:
+            scratch = smoke.tempfile.TemporaryDirectory(dir=parent)
+            error = OSError(errno.ENOTEMPTY, "Directory not empty")
+            body_error = smoke.SmokeError("check failed")
+            ps = subprocess.CompletedProcess(["ps"], 0, "")
+            try:
+                with (
+                    patch.object(smoke.tempfile, "TemporaryDirectory", return_value=scratch),
+                    patch.object(scratch, "cleanup", side_effect=error),
+                    patch.object(smoke.time, "monotonic", side_effect=[0, 5]),
+                    patch.object(smoke, "observe", return_value=ps),
+                    redirect_stderr(stderr),
+                    self.assertRaises(smoke.SmokeError) as failure,
+                ):
+                    with smoke.smoke_directory() as root:
+                        (root / "leftover").touch()
+                        raise body_error
+                self.assertIs(failure.exception, body_error)
+                self.assertIn("cleanup also failed: remove smoke scratch", stderr.getvalue())
+                self.assertIn("leftover entries: 'leftover'", stderr.getvalue())
             finally:
                 scratch.cleanup()
 

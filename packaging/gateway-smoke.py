@@ -497,7 +497,14 @@ def smoke_directory():
     directory = tempfile.TemporaryDirectory(prefix="tightbeam-packaged-smoke-")
     try:
         yield Path(directory.name).resolve()
-    finally:
+    except BaseException:
+        try:
+            remove_smoke_directory(directory)
+        except Exception as error:
+            detail = str(error) if isinstance(error, SmokeError) else failure_message(error)
+            print(f"package smoke: cleanup also failed: {detail}", file=sys.stderr)
+        raise
+    else:
         remove_smoke_directory(directory)
 
 
