@@ -9594,6 +9594,35 @@ defmodule Tightbeam.HarklightWakesTest do
     refute log =~ marker
   end
 
+  test "settlement logs a SQLite step failure without the invalid stored payload", %{
+    db: db,
+    call: call
+  } do
+    marker = "private-malformed-journal-payload"
+
+    assert {:ok, []} =
+             DB.query(db, "UPDATE harklight_send_operations SET payload=?1 WHERE opId=?2", [
+               marker,
+               @send_op
+             ])
+
+    log =
+      capture_log(fn ->
+        assert %{
+                 outcome: "failed",
+                 code: "harklight_operation_lookup_unavailable",
+                 reason: "Tightbeam could not check the saved operation ID. No operation was run."
+               } =
+                 HarklightSend.settle(db, %{call | params: %{op_id: @send_op}},
+                   runner: fn _ -> flunk("settlement ran after the SQLite step failure") end
+                 )
+      end)
+
+    assert log =~ "native action settlement lookup failed (sqlite_malformed_json)"
+    refute log =~ marker
+    refute log =~ @send_op
+  end
+
   test "automatic recovery logs a redacted pause lookup failure and keeps the send pending", %{
     db: db,
     call: call

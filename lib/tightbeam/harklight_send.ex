@@ -1062,16 +1062,18 @@ defmodule Tightbeam.HarklightSend do
     end
   end
 
-  defp db_diagnostic_class(%MatchError{term: {:error, "no such table: " <> _}}),
-    do: "sqlite_missing_table"
-
-  defp db_diagnostic_class(%MatchError{term: {:error, "no such column: " <> _}}),
-    do: "sqlite_missing_column"
+  defp db_diagnostic_class(%DB.Error{message: message}),
+    do: sqlite_diagnostic_class({:error, message})
 
   defp db_diagnostic_class(%MatchError{term: term} = error),
-    do: DBObservation.sqlite_class(term) || diagnostic_class(error)
+    do: sqlite_diagnostic_class(term) || diagnostic_class(error)
 
   defp db_diagnostic_class(error), do: diagnostic_class(error)
+
+  defp sqlite_diagnostic_class({:error, "no such table: " <> _}), do: "sqlite_missing_table"
+  defp sqlite_diagnostic_class({:error, "no such column: " <> _}), do: "sqlite_missing_column"
+  defp sqlite_diagnostic_class({:error, "malformed JSON"}), do: "sqlite_malformed_json"
+  defp sqlite_diagnostic_class(result), do: DBObservation.sqlite_class(result)
 
   defp log_lookup_failure(step, class) do
     Logger.warning("Harklight #{step} failed (#{class}).")
