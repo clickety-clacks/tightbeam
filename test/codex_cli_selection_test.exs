@@ -7,7 +7,7 @@ defmodule Tightbeam.CodexCliSelectionTest do
   @tag :tmp_dir
   test "launch and readiness execute the same explicit, PATH or bundled engine", %{tmp_dir: dir} do
     {adapter, bundle, native, pinned, blank_bin, broken_bin} = fixture!(dir)
-    node = Path.dirname(System.find_executable("node"))
+    node = node_bin!(dir)
 
     for {bin, override, selected, version} <- [
           {dir, nil, native, "0.201.0"},
@@ -23,14 +23,17 @@ defmodule Tightbeam.CodexCliSelectionTest do
       assert {:ok, %{bin: ^selected, version: "codex-cli " <> ^version}} = Codex.probe_cli(target)
       assert File.read!(marker) == selected <> "\n--version"
 
+      File.rm!(marker)
       [command | args] = CodexCli.launch_command(adapter, false)
       assert System.cmd(command, args, env: env) == {"", 0}
       assert File.read!(marker) == selected <> "\napp-server"
 
       # SSH joins these words and lets the target shell parse them.
+      File.rm!(marker)
       remote = Enum.join(CodexCli.launch_command(adapter, true), " ")
       assert System.cmd("/bin/sh", ["-c", remote], env: env) == {"", 0}
       assert File.read!(marker) == selected <> "\napp-server"
+      File.rm!(marker)
     end
 
     File.rm!(bundle)
@@ -47,6 +50,42 @@ defmodule Tightbeam.CodexCliSelectionTest do
     [command | args] = CodexCli.launch_command(adapter, false)
     assert {"", 127} = System.cmd(command, args, env: env)
     assert {:error, {:exec_failed, _}} = Codex.probe_cli(target(adapter, dir, env))
+  end
+
+  @tag :tmp_dir
+  test "readiness reuses a slow PATH version and bounds bundled fallback", %{tmp_dir: dir} do
+    {adapter, bundle, native, _, _, _} = fixture!(dir)
+    node = node_bin!(dir)
+    marker = Path.join(dir, "engine-invocation")
+    version_calls = Path.join(dir, "version-calls")
+
+    env = [
+      {"PATH", dir <> ":" <> node},
+      {"CODEX_PATH", nil},
+      {"CODEX_MARKER", marker},
+      {"CODEX_VERSION_CALLS", version_calls}
+    ]
+
+    slow_path = env ++ [{"CODEX_NATIVE_VERSION_DELAY", "1050"}]
+
+    assert {:ok, %{bin: ^native, version: "codex-cli 0.201.0"}} =
+             Codex.probe_cli(target(adapter, dir, slow_path, 2_000))
+
+    assert File.read!(version_calls) == native <> "\n"
+
+    stalled_path = env ++ [{"CODEX_NATIVE_VERSION_DELAY", "3000"}]
+
+    assert {:ok, %{bin: ^bundle, version: "codex-cli 0.200.0"}} =
+             Codex.probe_cli(target(adapter, dir, stalled_path, 2_000))
+
+    assert File.read!(marker) == bundle <> "\n--version"
+
+    stalled_bundle = stalled_path ++ [{"CODEX_BUNDLE_VERSION_DELAY", "3000"}]
+
+    assert {:error, {:exec_failed, detail}} =
+             Codex.probe_cli(target(adapter, dir, stalled_bundle, 2_000))
+
+    assert detail =~ "bundled Codex executable failed to report its version"
   end
 
   @tag :tmp_dir
@@ -82,7 +121,7 @@ defmodule Tightbeam.CodexCliSelectionTest do
     request = Path.join(dir, "subscription-request")
 
     fixture_env = [
-      {"PATH", cli_bin <> ":" <> Path.dirname(System.find_executable("node"))},
+      {"PATH", cli_bin <> ":" <> node_bin!(dir)},
       {"CODEX_PATH", nil},
       {"CODEX_RPC", "1"},
       {"CODEX_MARKER", marker},
@@ -118,16 +157,23 @@ defmodule Tightbeam.CodexCliSelectionTest do
     assert File.read!(request) =~ "client_version=0.200.0"
   end
 
-  defp target(adapter, cwd, env) do
+  defp target(adapter, cwd, env, timeout \\ 5_000) do
     %{
       adapter_binary: adapter,
       cwd: cwd,
-      timeout: 5_000,
+      timeout: timeout,
       local_probe_env: fn names ->
         Enum.filter(env, fn {key, value} -> key in names and value end)
       end,
       selector_run: fn [command | args] -> System.cmd(command, args, env: env) end
     }
+  end
+
+  defp node_bin!(dir) do
+    bin = Path.join(dir, "node-only")
+    File.mkdir!(bin)
+    File.ln_s!(System.find_executable("node"), Path.join(bin, "node"))
+    bin
   end
 
   defp fixture!(dir) do
@@ -167,8 +213,14 @@ defmodule Tightbeam.CodexCliSelectionTest do
     const fs = require("node:fs");
     const arg = process.argv[2];
     fs.writeFileSync(process.env.CODEX_MARKER, fs.realpathSync(process.argv[1]) + "\n" + arg);
-    if (arg === "--version") console.log("codex-cli " + process.env.ENGINE_LABEL);
-    else if (arg !== "app-server") process.exit(2);
+    if (arg === "--version") {
+      if (process.env.CODEX_VERSION_CALLS)
+        fs.appendFileSync(process.env.CODEX_VERSION_CALLS, fs.realpathSync(process.argv[1]) + "\n");
+      const delay = process.env.ENGINE_LABEL === "0.200.0"
+        ? process.env.CODEX_BUNDLE_VERSION_DELAY : process.env.CODEX_NATIVE_VERSION_DELAY;
+      if (delay) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(delay));
+      console.log("codex-cli " + process.env.ENGINE_LABEL);
+    } else if (arg !== "app-server") process.exit(2);
     else if (process.env.CODEX_RPC === "1") {
       require("node:readline").createInterface({input: process.stdin}).on("line", line => {
         const request = JSON.parse(line);

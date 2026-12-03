@@ -4,10 +4,14 @@ defmodule Tightbeam.Harness.CodexCli do
   alias Tightbeam.Harness.Support
 
   @override "CODEX_PATH"
+  @version_timeout_ms 1_200
+  @probe_overhead_ms 200
 
   # Stock codex-acp uses CODEX_PATH or its package-local dependency. Choose the
   # native executable in the target's launch environment before starting ACP.
   @selection ~S"""
+  tightbeam_codex_discovery_attempted=
+  tightbeam_codex_discovery_version=
   if [ "${CODEX_PATH+x}" != x ]; then
     selected=$(command -v codex 2>/dev/null || :)
     if [ -n "$selected" ]; then
@@ -15,13 +19,22 @@ defmodule Tightbeam.Harness.CodexCli do
         /*) ;;
         *) selected="$PWD/$selected" ;;
       esac
-      if [ -f "$selected" ] && [ -x "$selected" ] &&
-         { [ ! -x "$tightbeam_codex_adapter" ] ||
-           node -e 'const {spawnSync} = require("node:child_process");
-             const result = spawnSync(process.argv[1], ["--version"],
-               {encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 1200, killSignal: "SIGKILL"});
-             process.exit(result.status === 0 && result.stdout.trim() ? 0 : 1)' "$selected"; }; then
-        export CODEX_PATH="$selected"
+      if [ -f "$selected" ] && [ -x "$selected" ]; then
+        if [ ! -x "$tightbeam_codex_adapter" ]; then
+          export CODEX_PATH="$selected"
+        else
+          tightbeam_codex_discovery_attempted=1
+          if tightbeam_codex_discovery_version=$(node -e '
+            const {spawnSync} = require("node:child_process");
+            const result = spawnSync(process.argv[1], ["--version"],
+              {encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+               timeout: Number(process.argv[2]), killSignal: "SIGKILL"});
+            if (result.status !== 0 || !result.stdout.trim()) process.exit(1);
+            process.stdout.write(result.stdout);
+          ' "$selected" "$tightbeam_codex_discovery_timeout"); then
+            export CODEX_PATH="$selected"
+          fi
+        fi
       fi
     fi
   fi
@@ -42,7 +55,8 @@ defmodule Tightbeam.Harness.CodexCli do
   catch { console.error("bundled Codex executable could not be resolved"); process.exit(69); }
   const [binary, ...args] = command;
   const result = require("node:child_process").spawnSync(binary, [...args, "--version"],
-    {encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 1200, killSignal: "SIGKILL"});
+    {encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+     timeout: Number(process.argv[3]), killSignal: "SIGKILL"});
   if (result.status !== 0 || !result.stdout.trim()) {
     process.stderr.write(result.stderr || "bundled Codex executable failed to report its version");
     process.exit(result.status || 69);
@@ -54,24 +68,33 @@ defmodule Tightbeam.Harness.CodexCli do
   def env_names, do: ["PATH", @override]
 
   def launch_command(adapter, remote?) do
-    script = ~S(tightbeam_codex_adapter=$1) <> "\n" <> @selection <> ~s(exec "$@")
+    script = selection(~S("$1"), @version_timeout_ms) <> ~s(exec "$@")
     args = [script, "tightbeam-codex", adapter]
     ["/bin/sh", "-c" | if(remote?, do: Enum.map(args, &Support.shell_quote/1), else: args)]
   end
 
   def selection_script(adapter),
-    do: "tightbeam_codex_adapter=#{Support.shell_quote(adapter)}\n" <> @selection
+    do: selection(Support.shell_quote(adapter), @version_timeout_ms)
+
+  defp selection(adapter, discovery_timeout) do
+    "tightbeam_codex_adapter=#{adapter}\n" <>
+      "tightbeam_codex_discovery_timeout=#{discovery_timeout}\n" <> @selection
+  end
 
   def native_command_program, do: @native_command
 
-  def version_script(adapter, report_path? \\ false) do
+  def version_script(adapter), do: version_script(adapter, false, @version_timeout_ms)
+
+  defp version_script(adapter, report_path?, bundle_timeout) do
     report = if report_path?, do: "report-path", else: "version"
     bundle = Support.shell_quote(@native_command <> @bundle_version)
 
     native =
       if report_path? do
         ~S"""
-        if version=$("$CODEX_PATH" --version 2>&1); then
+        if [ -n "$tightbeam_codex_discovery_version" ]; then
+          printf '%s\n%s\n' "$CODEX_PATH" "$tightbeam_codex_discovery_version"
+        elif version=$("$CODEX_PATH" --version 2>&1); then
           printf '%s\n%s\n' "$CODEX_PATH" "$version"
         else
           status=$?
@@ -87,7 +110,7 @@ defmodule Tightbeam.Harness.CodexCli do
     if [ -n "${CODEX_PATH:-}" ]; then
       #{native}
     elif [ -x #{Support.shell_quote(adapter)} ]; then
-      node -e #{bundle} #{Support.shell_quote(adapter)} #{report}
+      node -e #{bundle} #{Support.shell_quote(adapter)} #{report} #{bundle_timeout}
     else
       exit 127
     fi
@@ -97,9 +120,24 @@ defmodule Tightbeam.Harness.CodexCli do
   def probe(adapter, target, env) do
     cwd = Support.shell_quote(target.cwd)
 
+    # The outer timer also pays for shell and Node startup. Reserve part of
+    # the remaining budget for the bundle if discovery already ran.
+    available = max(target.timeout - @probe_overhead_ms, 1)
+    discovery_timeout = min(@version_timeout_ms, max(div(available * 2, 3), 1))
+    fallback_timeout = min(@version_timeout_ms, max(available - discovery_timeout, 1))
+    bundle_timeout = min(@version_timeout_ms, available)
+
     script =
       "if [ -d #{cwd} ]; then cd #{cwd} || exit 69; fi\n" <>
-        selection_script(adapter) <> "exec 2>&1\n" <> version_script(adapter, true)
+        selection(Support.shell_quote(adapter), discovery_timeout) <>
+        ~s"""
+        exec 2>&1
+        if [ -n "$tightbeam_codex_discovery_attempted" ]; then
+          tightbeam_codex_bundle_timeout=#{fallback_timeout}
+        else
+          tightbeam_codex_bundle_timeout=#{bundle_timeout}
+        fi
+        """ <> version_script(adapter, true, ~S("$tightbeam_codex_bundle_timeout"))
 
     env = Enum.map(env, fn {key, value} -> key <> "=" <> value end)
     argv = ["/usr/bin/env" | env ++ ["/bin/sh", "-c", script]]
