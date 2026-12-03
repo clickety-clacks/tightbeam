@@ -10,8 +10,8 @@ defmodule GuardCredentialRuntime do
       Org.create(db, %{
         session_key: "k1",
         display_name: "Main",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "claude",

@@ -1863,7 +1863,7 @@ defmodule Tightbeam.Placement do
 
       :terminal, _event ->
         Task.Supervisor.start_child(Tightbeam.TurnTaskSupervisor, fn ->
-          Tightbeam.ProviderAccounts.mark_login_unusable(db, account_id, signed_in_at)
+          Tightbeam.ProviderAccountRows.mark_login_unusable(db, account_id, signed_in_at)
         end)
 
         :ok

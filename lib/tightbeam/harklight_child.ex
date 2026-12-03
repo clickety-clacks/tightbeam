@@ -6,16 +6,17 @@ defmodule Tightbeam.HarklightChild do
 
   def verified_exit?(status), do: status in 0..(@unverified_exit - 1) and status != 101
 
-  # open runs inside the manager's admission callback. Readiness means the
-  # wrapper already owns its lifetime lock; no unregistered launch can pass a
-  # moving marker or a subsequent restart barrier.
+  # The caller owns the port while it waits for the helper's lifetime lock.
+  # Forwarding starts only after the caller accepts the ready child.
   def open(key, executable, args, opts) do
     {helper, lock} = paths(key, opts)
+    register = Keyword.get(opts, :register_port)
+    admission = if is_function(register, 1), do: ["--admit-before-start"], else: []
 
     options = [
       :binary,
       :exit_status,
-      args: ["harklight-child", "--lock", lock, "--", executable | args]
+      args: ["harklight-child", "--lock", lock] ++ admission ++ ["--", executable | args]
     ]
 
     options =
@@ -25,7 +26,7 @@ defmodule Tightbeam.HarklightChild do
 
     port = Port.open({:spawn_executable, helper}, options)
 
-    case ready(port, "") do
+    case admit(port, register) do
       {:ok, initial} ->
         {:ok, port, initial}
 
@@ -39,20 +40,62 @@ defmodule Tightbeam.HarklightChild do
   end
 
   def command({manager, handle, executable}, args) do
-    case GenServer.call(manager, {:launch_child, handle, executable, args}, :infinity) do
-      {:ok, port, initial, _token} -> collect(port, initial)
+    case Tightbeam.HarklightAgent.launch_feed(manager, handle, executable, args) do
+      {:ok, port, initial, _token} -> collect(port, initial, :admitted)
       {:error, reason} -> raise "Harklight child launch refused: #{inspect(reason)}"
     end
   end
 
-  def collect(port, initial) do
+  def collect(port, initial, admission \\ :waiting) do
     try do
-      true = Port.command(port, "continue\n")
+      if admission == :waiting, do: true = Port.command(port, "continue\n")
       collect_output(port, [initial])
     after
       request_stop(port)
       if Port.info(port), do: Port.close(port)
     end
+  end
+
+  defp admit(port, register) do
+    case read_signal(port, "") do
+      {:locked, initial} when is_function(register, 1) ->
+        with :ok <- register.(port),
+             :ok <- continue(port),
+             {:ready, output} <- read_signal(port, initial) do
+          {:ok, output}
+        else
+          {:locked, _} -> {:error, :child_readiness_invalid}
+          error -> error
+        end
+
+      {:ready, initial} when is_function(register, 1) ->
+        # Test helpers implementing the earlier ready handshake still register
+        # before releasing the wrapper.
+        with :ok <- register.(port),
+             :ok <- continue(port) do
+          {:ok, initial}
+        end
+
+      {:ready, initial} ->
+        {:ok, initial}
+
+      {:locked, _} ->
+        {:error, :child_readiness_invalid}
+
+      error ->
+        error
+    end
+  catch
+    :exit, reason ->
+      request_stop(port)
+      if Port.info(port), do: Port.close(port)
+      exit(reason)
+  end
+
+  defp continue(port) do
+    if Port.command(port, "continue\n"),
+      do: :ok,
+      else: {:error, :child_readiness_unknown}
   end
 
   def request_stop(port) do
@@ -81,13 +124,14 @@ defmodule Tightbeam.HarklightChild do
     {helper, Path.join([base, "harklight-children", id <> ".lock"])}
   end
 
-  defp ready(port, pending) do
+  defp read_signal(port, pending) do
     receive do
       {^port, {:data, bytes}} ->
         case :binary.split(pending <> bytes, "
 ") do
-          ["TIGHTBEAM_CHILD_READY", rest] -> {:ok, rest}
-          [_] -> ready(port, pending <> bytes)
+          ["TIGHTBEAM_CHILD_LOCKED", rest] -> {:locked, rest}
+          ["TIGHTBEAM_CHILD_READY", rest] -> {:ready, rest}
+          [_] -> read_signal(port, pending <> bytes)
           _ -> {:error, :child_readiness_invalid}
         end
 

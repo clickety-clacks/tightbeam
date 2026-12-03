@@ -41,13 +41,13 @@ defmodule Tightbeam.CustodyTerminalIntegrityTest do
 
     :ok = ensure_all_schemas(db)
 
-    raiser = session(db, "raiser", "flynn")
-    insert_work_item!(db, @fixture_work_item, "flynn")
+    raiser = session(db, "raiser", "carla")
+    insert_work_item!(db, @fixture_work_item, "carla")
 
     _admin_device =
       Devices.pair(db, %{
         device_id: "admin-device",
-        claimed_name: "flynn",
+        claimed_name: "carla",
         platform: nil,
         model: nil
       })
@@ -68,7 +68,7 @@ defmodule Tightbeam.CustodyTerminalIntegrityTest do
     test "custody preserves terminal proof with #{@expected_notice} notice via #{caller}", ctx do
       db = ctx.db
       source = ctx.raiser.session_key
-      dest = session(db, "new-custodian", "flynn").session_key
+      dest = session(db, "new-custodian", "carla").session_key
 
       request =
         Escalation.operator_ask(
@@ -109,7 +109,7 @@ defmodule Tightbeam.CustodyTerminalIntegrityTest do
 
       expected = @expected_notice
       assert {:ok, [[^expected, ^source, 0, "condition"]]} = DB.query(db, query, [id])
-      principal = if @caller_kind == :user, do: {:user, "flynn"}, else: {:session, source}
+      principal = if @caller_kind == :user, do: {:user, "carla"}, else: {:session, source}
 
       call = %{
         principal: principal,
@@ -155,8 +155,8 @@ defmodule Tightbeam.CustodyTerminalIntegrityTest do
       _ = NoticeBatcher.recover(db)
       recipient = if expected == "pending", do: dest, else: source
       assert {:ok, [["fired", ^recipient, 0, "condition"]]} = DB.query(db, query, [id])
-      final = session(db, "final-custodian", "flynn").session_key
-      next_principal = if @caller_kind == :user, do: {:user, "flynn"}, else: {:session, dest}
+      final = session(db, "final-custodian", "carla").session_key
+      next_principal = if @caller_kind == :user, do: {:user, "carla"}, else: {:session, dest}
 
       Process.sleep(2)
 
@@ -237,7 +237,7 @@ defmodule Tightbeam.CustodyTerminalIntegrityTest do
 
       assert %{status: "ruled"} = operator_request(ctx, id)
 
-      unrelated = session(db, "unrelated", "flynn").session_key
+      unrelated = session(db, "unrelated", "carla").session_key
 
       # Current custody without its recorded transition is not historical proof.
       assert {:ok, _} =
@@ -329,8 +329,8 @@ defmodule Tightbeam.CustodyTerminalIntegrityTest do
   defp owner_operator_rule(id, params) do
     %{
       verb: "operator-rule",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       transport_session_key: nil,
       params: Map.put(params, :request, id)
     }

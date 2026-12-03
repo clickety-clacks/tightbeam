@@ -94,7 +94,7 @@ defmodule Tightbeam.Harness do
   A CONSTANT in the boot path used to name claude-sonnet-5 whatever harness was
   in play, so a codex-only box defaulted to a model its harness cannot run and
   failed on the first turn naming a vendor the operator never installed
-  (Flynn, 2026-08-04). Each harness names its own.
+  (the operator, 2026-08-04). Each harness names its own.
   """
   @callback default_model() :: Tightbeam.Model.t()
   @callback install_package() :: binary()
@@ -521,6 +521,9 @@ defmodule Tightbeam.Harness do
   end
 
   def enabled_module(_value), do: nil
+
+  @doc "Whether packaged metadata can fill a missing model entry for compaction."
+  def compactor_metadata_fallback?(module), do: module == Tightbeam.Harness.Claude
 
   @doc "Whether the registered harness accepts inline image attachments in turn prompts."
   @spec inline_attachments?(atom() | binary()) :: boolean()

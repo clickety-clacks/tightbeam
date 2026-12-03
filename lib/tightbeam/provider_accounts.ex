@@ -611,19 +611,7 @@ defmodule Tightbeam.ProviderAccounts do
   end
 
   @doc false
-  def mark_login_unusable(db, id, signed_in_at) do
-    now = System.system_time(:millisecond)
-
-    DB.query(
-      db,
-      """
-      UPDATE provider_accounts SET loginState = 'needs_sign_in', loginReason = 'rejected_by_provider',
-        updatedAt = ?2, rowVersion = MAX(rowVersion + 1, ?2)
-      WHERE id = ?1 AND loginState = 'signed_in' AND signedInAt IS ?3
-      """,
-      [id, now, signed_in_at]
-    )
-  end
+  defdelegate mark_login_unusable(db, id, signed_in_at), to: Tightbeam.ProviderAccountRows
 
   @doc false
   def mark_signed_in(db, account_id, identity) do

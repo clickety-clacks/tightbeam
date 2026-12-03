@@ -229,7 +229,8 @@ defmodule Tightbeam.Mementos do
           fn txn, value ->
             Tightbeam.Wakes.row_commit_in_txn(txn, [])
             value
-          end
+          end,
+          data_kind: "row-commit-effects"
         )
 
       case result do
