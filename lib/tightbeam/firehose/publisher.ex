@@ -309,6 +309,20 @@ defmodule Tightbeam.Firehose.Publisher do
   end
 
   @doc false
+  def decision_lifecycle_in_txn(%Txn{} = txn, hub, version, at, refs, kind, status, audience)
+      when is_integer(version) and version > 0 do
+    notice = %{
+      "class" => "decision_request.changed",
+      "op" => "observe",
+      "occurredAt" => at,
+      "refs" => refs,
+      "payload" => %{"kind" => kind, "status" => status, "sourceVersion" => version}
+    }
+
+    Txn.handoff(txn, Hub.destination(hub), {:publish_scoped, notice, audience})
+  end
+
+  @doc false
   @spec source_invalidation_notice(String.t(), pos_integer(), integer(), map()) :: map()
   def source_invalidation_notice(class, source_version, occurred_at, refs)
       when is_binary(class) and is_integer(source_version) and source_version > 0 and

@@ -1600,6 +1600,9 @@ defmodule Tightbeam.AdapterCoordinator do
             state = put_adapter(state, key, entry)
             {:noreply, start_adapter_unfenced(key, entry, state, opts)}
 
+          {:error, %{code: "credential_writer_busy"} = refusal} ->
+            {:noreply, finish_readiness(state, key, {:error, {:launch_refused, refusal}})}
+
           {:error, refusal} ->
             state =
               retry_open_circuit_after_failure(
@@ -1692,6 +1695,10 @@ defmodule Tightbeam.AdapterCoordinator do
     adapter_context = state.adapter_context
     db = state.db
 
+    writer_deadline =
+      System.monotonic_time(:millisecond) +
+        min(8_000, max_readiness_writer_wait(state.readiness_timeout_ms))
+
     {task, monitor} =
       spawn_monitor(fn ->
         result =
@@ -1704,7 +1711,7 @@ defmodule Tightbeam.AdapterCoordinator do
 
                 opts =
                   if Keyword.has_key?(opts, :process_identity_dir),
-                    do: Tightbeam.HarnessProcess.prepare_launch(opts, db, key),
+                    do: Tightbeam.HarnessProcess.prepare_launch(opts, db, key, writer_deadline),
                     else: opts
 
                 {:ok, opts, normalize_context(resolved_context)}
@@ -1717,7 +1724,7 @@ defmodule Tightbeam.AdapterCoordinator do
 
                 opts =
                   if Keyword.has_key?(opts, :process_identity_dir),
-                    do: Tightbeam.HarnessProcess.prepare_launch(opts, db, key),
+                    do: Tightbeam.HarnessProcess.prepare_launch(opts, db, key, writer_deadline),
                     else: opts
 
                 {:ok, opts, normalize_context(resolved_context)}
@@ -1725,6 +1732,13 @@ defmodule Tightbeam.AdapterCoordinator do
           rescue
             error ->
               {:error, %{code: "adapter_readiness_failed", message: Exception.message(error)}}
+          catch
+            :credential_writer_busy ->
+              {:error,
+               %{
+                 code: "credential_writer_busy",
+                 message: "The account credential writer is busy. Retry checkout."
+               }}
           end
 
         send(owner, {:adapter_readiness_result, key, generation, token, self(), result})
@@ -1745,6 +1759,9 @@ defmodule Tightbeam.AdapterCoordinator do
     state = put_adapter(state, key, entry)
     if from, do: add_waiter(key, from, state), else: state
   end
+
+  defp max_readiness_writer_wait(:infinity), do: 8_000
+  defp max_readiness_writer_wait(timeout_ms), do: max(timeout_ms - 100, 0)
 
   defp replace_pending_readiness(key, entry, state, context, from) do
     waiters = live_waiters(entry.waiters)

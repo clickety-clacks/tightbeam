@@ -91,6 +91,58 @@ defmodule Tightbeam.AdapterCoordinatorTest do
     assert length(Regex.scan(~r/GenServer\.call\([^\n]+:infinity\)/, source)) >= 3
   end
 
+  test "credential writer contention defers readiness without changing adapter health", ctx do
+    alias Tightbeam.AccountWriter
+    :ok = AccountWriter.ensure_schema(ctx.db)
+    key = {:claude, "shared", "writer-fixture"}
+    key_name = "claude:shared@writer-fixture"
+    assert {:ok, {:ok, lease}} = AccountWriter.reserve(ctx.db, key_name)
+
+    path = Path.join(ctx.test_dir, "fake-acp.js")
+    lock = Tightbeam.Homes.account_writer_lock(ctx.test_dir)
+    File.write!(path, @fake)
+    File.mkdir_p!(Path.dirname(lock))
+    owner = self()
+
+    coordinator =
+      start_supervised!(
+        {AdapterCoordinator,
+         name: :writer_wait_coordinator,
+         adapter_sup: ctx.sup,
+         db: ctx.db,
+         readiness_timeout_ms: 2_000,
+         adapter_context: fn _ -> [] end,
+         adapter_opts: fn _, _ ->
+           send(owner, :preparing_writer_slot)
+
+           [
+             harness: :claude,
+             cmd: [System.find_executable("node"), path],
+             home: ctx.test_dir,
+             cwd: ctx.test_dir,
+             process_identity_dir: ctx.test_dir,
+             process_helper: @process_helper,
+             account_writer_lock: lock
+           ]
+         end}
+      )
+
+    checkout = Task.async(fn -> AdapterCoordinator.adapter_for(coordinator, key) end)
+    assert_receive :preparing_writer_slot
+    assert Task.yield(checkout, 150) == nil
+    assert HarnessProcess.list(ctx.db) == []
+
+    assert {:error, {:launch_refused, %{code: "credential_writer_busy"}}} = Task.await(checkout)
+    assert %{failures: 0, circuit: :closed, pid: nil} = :sys.get_state(coordinator).adapters[key]
+
+    checkout = Task.async(fn -> AdapterCoordinator.adapter_for(coordinator, key) end)
+    assert_receive :preparing_writer_slot
+    assert Task.yield(checkout, 150) == nil
+    assert {:ok, true} = AccountWriter.settle(ctx.db, key_name, lease)
+    assert {:ok, _pid, _generation} = Task.await(checkout)
+    assert [_single_launch] = HarnessProcess.list(ctx.db)
+  end
+
   test "gateway turn checkout reuses an ordinary live adapter while initialize is pending", ctx do
     path = Path.join(ctx.test_dir, "slow-untracked.js")
     marker = Path.join(ctx.test_dir, "slow-untracked.initializing")
