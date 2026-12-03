@@ -201,6 +201,9 @@ defmodule Tightbeam.LedgerTest do
   } do
     alias Tightbeam.ProviderAccounts
 
+    :ok = ProviderAccounts.ensure_schema(db)
+    :ok = ProviderAccounts.ensure_pointer_schema(db)
+
     assert {:ok, []} =
              DB.query(db, "UPDATE sessions SET host = 'fixture-host' WHERE sessionKey = 'k1'")
 

@@ -46,6 +46,8 @@ defmodule Tightbeam.PlacementTest do
   } do
     host = Placement.local_host_name()
     alias Tightbeam.ProviderAccounts
+    :ok = ProviderAccounts.ensure_schema(db)
+    :ok = ProviderAccounts.ensure_home_schema(db)
 
     {:ok, account} =
       ProviderAccounts.onboarding_target(db, host, "openai", "codex", "new", "Second")
@@ -1333,6 +1335,7 @@ defmodule Tightbeam.PlacementTest do
     base_dir: base_dir,
     db: db
   } do
+    :ok = Tightbeam.ProviderAccounts.ensure_schema(db)
     host = Placement.local_host_name()
     config = %{
       base_dir: base_dir,

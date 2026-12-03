@@ -1705,7 +1705,11 @@ defmodule Tightbeam.StateResources do
       [[row_key, value, updated_at, row_version]] ->
         %{
           key: row_key,
-          value: if(row_key == "default-archetype", do: value, else: nil),
+          value:
+            if(row_key in ~w(default-archetype account-switching:claude account-switching:codex),
+              do: value,
+              else: nil
+            ),
           updated_at: updated_at,
           row_version: row_version
         }
