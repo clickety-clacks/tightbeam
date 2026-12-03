@@ -12,7 +12,6 @@ defmodule Tightbeam.CompletionHandoffLightRailTest do
     NoticeBatcher,
     Org,
     Rules,
-    SessionCustodyTransfer,
     Wakes,
     WorkItems
   }
@@ -76,7 +75,7 @@ defmodule Tightbeam.CompletionHandoffLightRailTest do
     assert %{id: _} = direct
 
     assert %{"eventId" => _} =
-             SessionCustodyTransfer.handle(ctx.db, %{
+             Tightbeam.Gateway.handlers(%{db: ctx.db})["session-custody-transfer"].(%{
                principal: {:user, "carla"},
                params: %{
                  from_session_key: "notice-parent",
