@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "commands": {
+    "harklight-retry": {
+      "surface": "cli",
+      "callers": ["session", "organization"],
+      "target": "none",
+      "effects": [],
+      "params": {
+        "all": {"type": "boolean", "flag": "all"},
+        "messageId": {"type": "string", "flag": "message"},
+        "handle": {"type": "string", "flag": "session"}
+      },
+      "exactlyOne": [["all", "messageId", "handle"]]
+    }
+  }
+}

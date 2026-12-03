@@ -254,8 +254,9 @@ pub fn local_registry() -> Result<HarnessCatalog, String> {
 
 pub(crate) enum DoctorCatalog {
     Live(HarnessCatalog),
-    Offline {
+    Fallback {
         catalog: HarnessCatalog,
+        source: &'static str,
         reason: String,
     },
     GatewayError(String),
@@ -271,10 +272,10 @@ pub(crate) fn load_for_doctor(base_dir: &Path) -> DoctorCatalog {
     };
 
     match load_endpoint_for_doctor(&endpoint, base_dir) {
-        Ok(live) => DoctorCatalog::Live(cached.unwrap_or(live)),
+        Ok(live) => DoctorCatalog::Live(live),
         Err(DoctorLoadError::Offline(reason)) => offline_doctor_catalog(cached, reason),
-        Err(DoctorLoadError::Gateway(_reason)) if cached.is_some() => {
-            DoctorCatalog::Live(cached.expect("checked above"))
+        Err(DoctorLoadError::Gateway(reason)) if cached.is_some() => {
+            offline_doctor_catalog(cached, reason)
         }
         Err(DoctorLoadError::Gateway(reason)) => DoctorCatalog::GatewayError(reason),
     }
@@ -287,8 +288,20 @@ fn cached_catalog(base_dir: &Path) -> Option<HarnessCatalog> {
 }
 
 fn offline_doctor_catalog(cached: Option<HarnessCatalog>, reason: String) -> DoctorCatalog {
-    match cached.map(Ok).unwrap_or_else(local_registry) {
-        Ok(catalog) => DoctorCatalog::Offline { catalog, reason },
+    if let Some(catalog) = cached {
+        return DoctorCatalog::Fallback {
+            catalog,
+            source: "cached catalog",
+            reason,
+        };
+    }
+
+    match local_registry() {
+        Ok(catalog) => DoctorCatalog::Fallback {
+            catalog,
+            source: "embedded registry",
+            reason,
+        },
         Err(local_reason) => DoctorCatalog::GatewayError(format!(
             "{reason}; local harness registry is invalid: {local_reason}"
         )),
@@ -416,12 +429,32 @@ fn request_catalog(
     receipt_base: &Path,
     timeout: Option<Duration>,
 ) -> Result<HarnessCatalog, CatalogRequestFailure> {
-    let request = dispatch::gateway_request("GET", endpoint, "/harnesses", timeout);
+    request_catalog_with_default(
+        endpoint,
+        context,
+        receipt_base,
+        timeout,
+        dispatch::DEFAULT_GATEWAY_TIMEOUT,
+    )
+}
+
+fn request_catalog_with_default(
+    endpoint: &dispatch::Endpoint,
+    context: Option<CommandContext>,
+    receipt_base: &Path,
+    timeout: Option<Duration>,
+    default: Duration,
+) -> Result<HarnessCatalog, CatalogRequestFailure> {
+    let budget = match timeout {
+        Some(timeout) => dispatch::GatewayBudget::Explicit(Some(timeout)),
+        None => dispatch::GatewayBudget::Default(default),
+    };
+    let request = dispatch::gateway_request_with_budget("GET", endpoint, "/harnesses", budget);
     let mut attempt = crate::attempt_diagnostic::observation::begin_gateway_attempt(
         context,
         "GET",
         "/harnesses",
-        timeout,
+        budget,
     );
     let request =
         crate::attempt_diagnostic::observation::attach_request_id(request, attempt.as_ref());
@@ -713,7 +746,7 @@ mod tests {
         ));
 
         match load_for_doctor(&root) {
-            DoctorCatalog::Offline { catalog, .. } => {
+            DoctorCatalog::Fallback { catalog, .. } => {
                 assert_eq!(catalog.names(), vec!["claude", "codex", "pi"]);
             }
             _ => panic!("an absent gateway must use the shipped local registry"),
@@ -842,6 +875,53 @@ mod tests {
                 .unwrap_err();
 
         assert!(error.contains("onboarding lease expired"), "{error}");
+    }
+
+    #[test]
+    fn a_silent_catalog_lookup_returns_the_observed_timeout() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = dispatch::Endpoint {
+            base: format!("http://{}", listener.local_addr().unwrap()),
+            token: "test-token".to_owned(),
+            origin: dispatch::Origin::Provisioned,
+        };
+        let (release, held) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request_line = String::new();
+            let mut stream = BufReader::new(stream);
+            stream.read_line(&mut request_line).unwrap();
+            assert!(request_line.starts_with("GET /harnesses "));
+            held.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+
+        let base =
+            std::env::temp_dir().join(format!("tightbeam-catalog-deadline-{}", std::process::id()));
+        let result = request_catalog_with_default(
+            &endpoint,
+            Some(CommandContext::catalog(CatalogOrigin::Doctor)),
+            &base,
+            None,
+            Duration::from_millis(200),
+        );
+        release.send(()).unwrap();
+        server.join().unwrap();
+        let Err(CatalogRequestFailure::Transport(error)) = result else {
+            panic!("expected catalog transport timeout");
+        };
+        std::fs::remove_dir_all(base).unwrap();
+        let (human, machine) = error.split_once('\n').unwrap();
+        assert!(human.contains("timed out"), "{human}");
+        let machine: Value = serde_json::from_str(machine).unwrap();
+        assert_eq!(machine["attempt"]["diagnostic"]["cause"], "request_timeout");
+        assert_eq!(machine["attempt"]["receipt"], "recorded");
     }
 
     #[test]

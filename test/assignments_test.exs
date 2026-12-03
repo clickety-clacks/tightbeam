@@ -1987,6 +1987,152 @@ defmodule Tightbeam.AssignmentsTest do
       :ok
     end
 
+    test "explicit revoke and retirement close successive generations of the same assignment",
+         ctx do
+      {assignment, _, _} = revocation_notice_fixture(ctx)
+      %{id: id, openedBySession: opener_key} = assignment
+      %{owner_user_id: owner} = ctx.holder
+      opener = {:session, opener_key}
+      revoke = revoke_call(opener, id)
+      first_remedy = seed_revocation_remedy(ctx.db, assignment, "first-remedy")
+
+      assert %{state: "closed", outcome: "revoked", closingAttestId: nil, closedAt: first_at} =
+               ctx.handlers["revoke-assignment"].(revoke)
+
+      assert [first_notice] = terminal_notices(ctx.db)
+      first_token = assert_revocation_notice(ctx, assignment, first_notice)
+      assert first_notice.session_key == opener_key
+      assert first_notice.prompt =~ ~s(source_kind="assignment_revocation")
+      assert first_notice.prompt =~ ~s(source_token="#{first_token}")
+      assert_revocation_remedy_disposed(ctx.db, first_remedy, id, "tightbeam:assignments")
+
+      assert %{state: "open"} =
+               ctx.handlers["reopen-assignment"].(reopen_call(opener, id, "try the work again"))
+
+      assert [%{id: reopening_id}] = Assignments.list_reopenings(ctx.db, id)
+
+      second_remedy = seed_revocation_remedy(ctx.db, assignment, "second-remedy")
+
+      assert %{retired_session_keys: ["holder"]} =
+               ctx.handlers["retire"].(
+                 call("retire", {:user, ctx.holder.owner_user_id}, "holder", %{})
+               )
+
+      assert %{state: "closed", outcome: "revoked", closingAttestId: nil, closedAt: second_at} =
+               ctx.handlers["assignment-get"].(assignment_get_call(opener, id))
+
+      assert [second_notice] = terminal_notices(ctx.db) -- [first_notice]
+      second_token = assert_revocation_notice(ctx, assignment, second_notice)
+      assert second_notice.session_key == opener_key
+      assert second_notice.prompt =~ ~s(source_kind="assignment_revocation")
+      assert second_notice.prompt =~ ~s(source_token="#{second_token}")
+      assert_revocation_remedy_disposed(ctx.db, second_remedy, id, "tightbeam:retirement")
+
+      assert {:ok,
+              [
+                [
+                  ^first_token,
+                  nil,
+                  ^first_at,
+                  nil,
+                  ^opener_key,
+                  nil,
+                  "test authorized disposition"
+                ],
+                [
+                  ^second_token,
+                  ^reopening_id,
+                  ^second_at,
+                  ^owner,
+                  nil,
+                  nil,
+                  "holder session retired"
+                ]
+              ]} =
+               DB.query(
+                 ctx.db,
+                 """
+                 SELECT r.id, g.reopeningId, r.revokedAt, r.revokedByUser, r.revokedBySession,
+                        r.revokedByProcess, r.reason
+                 FROM assignment_revocations r
+                 JOIN assignment_revocation_generations g
+                   ON g.revocationId=r.id AND g.assignmentId=r.assignmentId
+                 WHERE r.assignmentId=?1
+                 ORDER BY g.reopeningId
+                 """,
+                 [id]
+               )
+
+      assert {:ok, [["holder", "interrupted-by-retire", ^second_at]]} =
+               DB.query(
+                 ctx.db,
+                 "SELECT sessionKey,reason,ts FROM assignment_interruptions WHERE assignmentId=?1",
+                 [id]
+               )
+
+      assert [
+               "[assignment opened: #{id}]",
+               "[assignment revoked: #{id}]",
+               "[assignment reopened: #{id} by session:#{opener_key} — try the work again]",
+               "[assignment interrupted by retire: #{id}]"
+             ] ==
+               Enum.filter(marker_contents(ctx.db, "holder"), &String.contains?(&1, id))
+    end
+
+    test "retiring a holder leaves its standing cannot-proceed with the opener", ctx do
+      {assignment, _, _} = revocation_notice_fixture(ctx)
+
+      assert %{cannotProceed: condition, decisionWake: decision_wake} =
+               attest_call({:session, "holder"}, assignment.id, "cannot-proceed")
+               |> put_in([:params, :note], "waiting for the opener")
+               |> then(&ctx.handlers["attest"].(&1))
+
+      assert %{retired_session_keys: ["holder"]} =
+               ctx.handlers["retire"].(
+                 call("retire", {:user, ctx.holder.owner_user_id}, "holder", %{})
+               )
+
+      # The ordinary decision withdrawal at retirement must leave the
+      # standing blocker and its disposer request open even before repair.
+      assert {:ok, [["open", "standing", "open"]]} =
+               DB.query(
+                 ctx.db,
+                 """
+                 SELECT a.state, cp.state, dr.status FROM assignments a
+                 JOIN assignment_cannot_proceed cp ON cp.assignmentId=a.id
+                 JOIN decision_requests dr ON dr.id=cp.decisionRequestId
+                 WHERE a.id=?1 AND cp.id=?2
+                 """,
+                 [assignment.id, condition.id]
+               )
+
+      assert :ok = Supervision.close_retired_holder_assignments(ctx.db)
+
+      assert {:ok, [["retired", "open", nil, "standing", "session:notice-parent", "open"]]} =
+               DB.query(
+                 ctx.db,
+                 """
+                 SELECT s.state, a.state, a.outcome, cp.state, cp.disposerRef, dr.status
+                 FROM assignments a
+                 JOIN sessions s ON s.sessionKey=a.holderKey
+                 JOIN assignment_cannot_proceed cp ON cp.assignmentId=a.id
+                 JOIN decision_requests dr ON dr.id=cp.decisionRequestId
+                 WHERE a.id=?1 AND a.holderKey='holder' AND cp.id=?2
+                 """,
+                 [assignment.id, condition.id]
+               )
+
+      assert %{state: "pending", session_key: "notice-parent"} =
+               Wakes.get(ctx.db, decision_wake.wake_id)
+
+      assert [] == terminal_notices(ctx.db)
+
+      assert {:ok, []} =
+               DB.query(ctx.db, "SELECT id FROM assignment_revocations WHERE assignmentId=?1", [
+                 assignment.id
+               ])
+    end
+
     for principal <- [{:session, "notice-parent"}, {:user, "flynn"}, {:user, "admin"}] do
       @notice_revoker principal
       test "ordinary revocation by #{inspect(principal)} binds exact immutable evidence", ctx do
@@ -2348,6 +2494,59 @@ defmodule Tightbeam.AssignmentsTest do
 
       assert accountable_disposition_snapshot(ctx.db) == before
     end
+  end
+
+  defp seed_revocation_remedy(db, assignment, statute) do
+    now = System.system_time(:millisecond)
+
+    assert {:ok, []} =
+             DB.query(
+               db,
+               """
+               INSERT INTO rail_remedy_episodes
+                 (statute,subject,status,occurrence,rewakeCount,claimToken,openedAt)
+               VALUES (?1,?2,'live',1,0,'fixture-claim',?3)
+               """,
+               [statute, assignment.id, now]
+             )
+
+    wake =
+      Wakes.schedule(db, %{
+        session_key: assignment.holderKey,
+        assignment_id: assignment.id,
+        origin: "remedy:" <> statute,
+        prompt: "pending remedy for this assignment",
+        due_at: now + 60_000
+      })
+
+    {statute, wake.wake_id}
+  end
+
+  defp assert_revocation_remedy_disposed(db, {statute, wake_id}, assignment_id, requester) do
+    assert %{state: "canceled", assignment_id: ^assignment_id} = Wakes.get(db, wake_id)
+    assert %{status: "closed"} = Tightbeam.RailRemedy.episode(db, statute, assignment_id)
+
+    assert {:ok,
+            [
+              [
+                ^requester,
+                "obligation_disposed",
+                "assignment_transition",
+                ^assignment_id,
+                "disposition",
+                "assignment_transition",
+                ^assignment_id
+              ]
+            ]} =
+             DB.query(
+               db,
+               """
+               SELECT requesterId,reasonKind,causalSourceKind,causalSourceId,
+                      outcomeKind,dispositionKind,dispositionId
+               FROM wake_cancellations WHERE wakeId=?1
+               """,
+               [wake_id]
+             )
   end
 
   defp revocation_notice_fixture(ctx) do

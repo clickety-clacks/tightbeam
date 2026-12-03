@@ -30,7 +30,7 @@ defmodule Tightbeam.HarklightListenerOutage do
   end
 
   def grouped_notices_enabled?,
-    do: Application.get_env(:tightbeam, :harklight_grouped_outage_notices_enabled, false)
+    do: Tightbeam.FeatureFlags.read(:harklight_grouped_outage_notices_enabled)
 
   defp ensure_recovery_schema(:ok, db) do
     if grouped_notices_enabled?() do

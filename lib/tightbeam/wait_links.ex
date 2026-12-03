@@ -3,7 +3,7 @@ defmodule Tightbeam.WaitLinks do
   alias Tightbeam.{DB, Escalation, StateResources, StateVisibility, Wakes}
   alias Tightbeam.DB.Txn
 
-  def enabled?, do: Application.get_env(:tightbeam, :wait_links_enabled, false) == true
+  def enabled?, do: Tightbeam.FeatureFlags.read(:wait_links_enabled) == true
 
   @doc "The same recorded target references used by wake reads and events."
   def wake_targets(%{wait_link_excluded: true}), do: []

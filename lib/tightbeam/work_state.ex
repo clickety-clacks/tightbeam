@@ -98,7 +98,7 @@ defmodule Tightbeam.WorkState do
 
     {where, params} = assignment_page_filters(filters)
 
-    case DB.transaction(db, fn txn ->
+    case DB.read_transaction(db, fn txn ->
            query = fn sql, query_params -> Txn.q(txn, sql, query_params) end
 
            page =
@@ -126,7 +126,7 @@ defmodule Tightbeam.WorkState do
         }
 
       {:error, error} ->
-        raise error
+        DB.raise_read_error!(error)
     end
   end
 

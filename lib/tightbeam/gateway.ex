@@ -395,8 +395,9 @@ defmodule Tightbeam.Gateway do
          {Tightbeam.HarklightBounces, db: db, runner: Map.get(config, :harklight_bounce_runner)},
          {Tightbeam.HarklightWakes,
           db: db,
-          send_runner: Map.get(config, :harklight_send_runner),
           child_opts: [base_dir: config.base_dir, cli_path: Path.join(cli_bin, "tightbeam")]},
+         {Tightbeam.HarklightSendRecovery,
+          db: db, runner: Map.get(config, :harklight_send_runner)},
          if(Application.get_env(:tightbeam, :coordinator_hold_decisions_enabled, true),
            do: {Tightbeam.CoordinatorHoldDecisions, db: db}
          ),
@@ -921,6 +922,8 @@ defmodule Tightbeam.Gateway do
                   attachments: attachments,
                   submitter: submitter,
                   human_post: true,
+                  direct_device_post:
+                    call[:post_principal] == :paired_device and call[:direct_device_post] == true,
                   creator_session_key: call.session_key,
                   queue_when_busy: true,
                   conn_registry: config[:conn_registry] || Tightbeam.ConnRegistry,
@@ -3181,6 +3184,8 @@ defmodule Tightbeam.Gateway do
         turn_attrs
       end
 
+    turn_attrs = Map.put(turn_attrs, :direct_device_post, opts[:direct_device_post] == true)
+
     enqueued = Ledger.enqueue_in_txn(txn, turn_attrs)
 
     case enqueued do
@@ -3241,8 +3246,14 @@ defmodule Tightbeam.Gateway do
   defp unresponsive_reason_in_txn(txn, target) do
     case DB.Txn.q(txn, "SELECT harness,host FROM sessions WHERE sessionKey=?1", [target]) do
       [[harness, host]] ->
-        parked? =
-          HarnessProcess.parked_in_txn?(txn, {Harness.parse!(harness).id(), "shared", host})
+        # A retained Antigravity session may still have a park fence while the
+        # adapter is disabled. Sender feedback reads that durable state.
+        module =
+          if harness == "antigravity",
+            do: Tightbeam.Harness.Antigravity,
+            else: Harness.parse!(harness)
+
+        parked? = HarnessProcess.parked_in_txn?(txn, {module.id(), "shared", host})
 
         # Incident membership is a snapshot of affected sessions, not a hold.
         # A rate-limit incident establishes the adapter park fence that stops turns.
@@ -4062,6 +4073,10 @@ defmodule Tightbeam.Gateway do
   # simply vanish could not tell either from a decoder change.
   defp credential_kind(session),
     do: credential_kind(session.host, session_credential_provider(session))
+
+  # This is the native profile's account kind. Authentication state is separate.
+  defp credential_kind(_host, :antigravity),
+    do: wire_credential_kind(Tightbeam.Harness.Antigravity.native_account_kind())
 
   defp credential_kind(host, provider) do
     server = Tightbeam.Credentials.server(host)
@@ -4891,7 +4906,7 @@ defmodule Tightbeam.Gateway do
       end
 
       outcome =
-        with :ok <- stage(:checkout, admit_turn_route(db, session)),
+        with :ok <- stage(:checkout, admit_turn_route(db, session, turn)),
              {:ok, adapter, generation} <-
                stage(:checkout, checkout_adapter(session, config)),
              {:ok,
@@ -4984,7 +4999,13 @@ defmodule Tightbeam.Gateway do
                    progress:
                      progress_fun(db, turn.session_key, session.owner_user_id, correlation),
                    session_key: turn.session_key,
-                   turn_seq: turn.seq
+                   turn_seq: turn.seq,
+                   served_identity_digest: fn ->
+                     case Org.get(db, turn.session_key) do
+                       %{harness: "antigravity", identity_guidance_digest: digest} -> digest
+                       _ -> nil
+                     end
+                   end
                  ),
                  active_session
                ) do
@@ -5813,7 +5834,22 @@ defmodule Tightbeam.Gateway do
 
   # Check when the lane claims the turn. An accepted or already queued turn
   # can outlive the credentials that made its placement usable.
-  defp admit_turn_route(db, session) do
+  defp admit_turn_route(_db, %{harness: "antigravity"} = session, turn) do
+    with :ok <- Tightbeam.Harness.Antigravity.admit_live(turn),
+         true <-
+           session.host == Placement.local_host_name() and
+             Tightbeam.Harness.Antigravity.configured?() do
+      :ok
+    else
+      {:error, {:antigravity_unavailable, profile}} ->
+        disabled_turn_route(session, "Antigravity #{profile} turns are unavailable.")
+
+      false ->
+        disabled_turn_route(session, "Antigravity requires a supported gateway-local runtime.")
+    end
+  end
+
+  defp admit_turn_route(db, session, _turn) do
     %{harness: harness, host: host} = session
 
     case TerminalCredentialFailure.get_open(db, host, harness) do
@@ -6058,6 +6094,9 @@ defmodule Tightbeam.Gateway do
                         loaded
 
                       {:error, {:codex_identity_projection_failed, _reason}} ->
+                        loaded
+
+                      {:error, _reason} when harness == :antigravity ->
                         loaded
 
                       {:error, lost} ->
@@ -10627,7 +10666,12 @@ defmodule Tightbeam.Gateway do
                 Map.put(denial, :ok, false)
 
               {:ok, host} ->
-                case host_move_ready(config, db, session, host) do
+                result =
+                  if session.harness == "antigravity" and host != Placement.local_host_name(),
+                    do: Tightbeam.Harness.Antigravity.local_only_refusal(),
+                    else: host_move_ready(config, db, session, host)
+
+                case result do
                   {:error, denial} ->
                     denial
 
@@ -12572,6 +12616,15 @@ defmodule Tightbeam.Gateway do
 
   defp validate_credential(config, harness, machine, model),
     do: check_credential(config, selected_credential_provider(harness, machine, model), machine)
+
+  defp check_credential(config, :antigravity, machine) do
+    with {:ok, target} <- Placement.account_target(config, machine) do
+      Tightbeam.Harness.Antigravity.native_ready(target)
+    else
+      {:error, :unknown_host} ->
+        {:error, Placement.unknown_host_denial(machine, "antigravity")}
+    end
+  end
 
   defp check_credential(config, provider, machine) do
     status = credential_status(config, provider, machine)

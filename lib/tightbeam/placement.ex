@@ -1793,7 +1793,8 @@ defmodule Tightbeam.Placement do
   end
 
   def harness_binary_probe(harness, cli_bin, opts) do
-    Harness.probe_cli(Harness.module!(harness), binary_probe_target(cli_bin, opts))
+    target = Map.put(binary_probe_target(cli_bin, opts), :host_config, %{ssh: nil})
+    Harness.probe_cli(Harness.module!(harness), target)
   end
 
   defp binary_probe_target(cli_bin, opts) do
@@ -2118,6 +2119,9 @@ defmodule Tightbeam.Placement do
   end
 
   defp cursor_locality_before_kind(_module, _target, _projected_home), do: {:ok, []}
+
+  defp credential_kind(_config, [:antigravity], _host, "antigravity"),
+    do: Tightbeam.Harness.Antigravity.native_account_kind()
 
   defp credential_kind(config, providers, host, harness) when is_list(providers) do
     result =
