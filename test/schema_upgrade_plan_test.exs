@@ -473,6 +473,97 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
   end
 
   @tag :tmp_dir
+  test "the first Toplines activation is observed at bootstrap", %{tmp_dir: tmp} do
+    db = restore_fixture(tmp, Path.join(__DIR__, "fixtures/releases/0.1.17+5741.sql"))
+
+    assert {:ok, :ok} =
+             DB.migration_transaction(
+               db,
+               :toplines_fixture,
+               ["PRAGMA foreign_keys=OFF"],
+               ["PRAGMA foreign_keys=ON"],
+               fn txn ->
+                 Tightbeam.Toplines.Schema.manifest()
+                 |> Enum.reverse()
+                 |> Enum.each(fn %{type: type, name: name} ->
+                   :ok = DB.Txn.exec(txn, "DROP #{type} IF EXISTS #{name}")
+                 end)
+               end
+             )
+
+    assert {:ok, planned} = db |> UpgradePlan.snapshot() |> UpgradePlan.plan()
+    assert {:ok, actual} = observed_upgrade(db)
+    assert Enum.map(planned, &Map.delete(&1, :name)) == actual
+
+    assert [
+             %{
+               selected_by: {:stored_shape, :toplines_bootstrap},
+               predecessor: :uninstalled,
+               target: "standalone-toplines-v6"
+             }
+             | _
+           ] = actual
+
+    assert {:ok, []} = db |> UpgradePlan.snapshot() |> UpgradePlan.plan()
+    assert {:ok, []} = observed_upgrade(db)
+  end
+
+  for {update, refusal} <- [
+        {"UPDATE subscription_schema SET version=2", "unknown subscription schema [[2]]"},
+        {"DELETE FROM subscription_schema", "unknown subscription predecessor schema"}
+      ] do
+    @tag :tmp_dir
+    test "subscription snapshot and boot refuse #{refusal}", %{tmp_dir: tmp} do
+      db = restore_fixture(tmp, Path.join(__DIR__, "fixtures/releases/0.1.17+5741.sql"))
+      assert :ok = DB.execute(db, unquote(update))
+
+      assert_raise DB.Error, unquote(refusal), fn -> UpgradePlan.snapshot(db) end
+      error = assert_raise MatchError, fn -> Schema.ensure_all(db) end
+      assert {:error, %DB.Error{message: unquote(refusal)}} = error.term
+    end
+  end
+
+  @tag :tmp_dir
+  test "snapshot and boot refuse an unknown Toplines stamp", %{tmp_dir: tmp} do
+    db = restore_fixture(tmp, Path.join(__DIR__, "fixtures/releases/0.1.17+5741.sql"))
+    assert :ok = DB.execute(db, "UPDATE topline_schema_stamp SET shape='unrecognized-shape'")
+
+    for run <- [&UpgradePlan.snapshot/1, &Schema.ensure_all/1] do
+      error = assert_raise MatchError, fn -> run.(db) end
+      assert {:error, %{code: "unknown_toplines_schema_stamp"}} = error.term
+    end
+  end
+
+  @tag :tmp_dir
+  test "snapshot and boot refuse an unknown enabled provider account stamp", %{tmp_dir: tmp} do
+    previous = Application.fetch_env(:tightbeam, :provider_accounts_enabled)
+    Application.put_env(:tightbeam, :provider_accounts_enabled, true)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, :provider_accounts_enabled, value)
+        :error -> Application.delete_env(:tightbeam, :provider_accounts_enabled)
+      end
+    end)
+
+    db = restore_fixture(tmp, Path.join(__DIR__, "fixtures/releases/0.1.17+5741.sql"))
+
+    assert :ok =
+             DB.execute(db, """
+             CREATE TABLE provider_account_schema_stamp (
+               id INTEGER PRIMARY KEY CHECK (id = 0), shape TEXT NOT NULL
+             );
+             INSERT INTO provider_account_schema_stamp VALUES (0, 'unrecognized-shape');
+             """)
+
+    for run <- [&UpgradePlan.snapshot/1, &Schema.ensure_all/1] do
+      assert_raise Schema.ShapeError, ~r/incompatible provider account schema stamp/, fn ->
+        run.(db)
+      end
+    end
+  end
+
+  @tag :tmp_dir
   test "a rolled-back route identifier rebuild is still pending", %{tmp_dir: tmp} do
     fixture = Path.join(__DIR__, "fixtures/releases/0.1.17+5741.sql")
     db = restore_fixture(tmp, fixture)
@@ -773,6 +864,10 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
 
   defp observe_query("INSERT INTO work_item_body_activation" <> _, _, stamp, steps),
     do: {stamp, [observed_step({:stored_shape, :work_item_body}, :missing, :present) | steps]}
+
+  defp observe_query("INSERT INTO topline_schema_stamp" <> _, [shape | _], stamp, steps),
+    do:
+      {stamp, [observed_step({:stored_shape, :toplines_bootstrap}, :uninstalled, shape) | steps]}
 
   defp observe_query("UPDATE topline_schema_stamp SET shape=?1" <> _, [shape | _], stamp, steps),
     do:

@@ -1,7 +1,15 @@
 defmodule Tightbeam.Schema.UpgradePlan do
   @moduledoc false
 
-  alias Tightbeam.{DB, ProviderAccounts, Recognition, ToolCalls, TurnEvents}
+  alias Tightbeam.{
+    DB,
+    ProviderAccounts,
+    Recognition,
+    SentinelSubscriptions,
+    ToolCalls,
+    TurnEvents
+  }
+
   alias Tightbeam.DB.Txn
   alias Tightbeam.Schema
   alias Tightbeam.Schema.RouteIdentifiers
@@ -56,8 +64,7 @@ defmodule Tightbeam.Schema.UpgradePlan do
                 TurnEvents.migration_status!(txn) == :applied
 
               :sentinel_subscriptions ->
-                table_exists?(txn, table) and
-                  Txn.q(txn, "SELECT version FROM subscription_schema") == [[1]]
+                SentinelSubscriptions.upgrade_shape(txn) == :current
 
               _ ->
                 table_exists?(txn, table) and Txn.q(txn, "SELECT id FROM #{table}") != []
@@ -84,6 +91,8 @@ defmodule Tightbeam.Schema.UpgradePlan do
              ) == [[1]]}
         end)
 
+      {:ok, toplines} = Tightbeam.Toplines.Schema.upgrade_shape(txn)
+
       %{
         stamp: stamp,
         markers: Map.merge(markers, liveness_markers),
@@ -91,7 +100,7 @@ defmodule Tightbeam.Schema.UpgradePlan do
           Map.put(
             Schema.stored_upgrade_shapes(txn),
             :toplines_titles,
-            toplines_shape(txn)
+            toplines
           ),
         route_identifiers_rebuild?: RouteIdentifiers.rebuild_required?(txn),
         provider_accounts: provider_accounts_shape(txn),
@@ -109,6 +118,7 @@ defmodule Tightbeam.Schema.UpgradePlan do
       schedule =
         Schema.stamped_upgrade_steps()
         |> insert_before(:supervision_liveness, [
+          {:stored_shape, :toplines_bootstrap, "standalone-toplines-v6"},
           {:marker, :terminal_decision_parity},
           {:stored_shape, :supervision_liveness_activation, :current}
         ])
@@ -250,6 +260,12 @@ defmodule Tightbeam.Schema.UpgradePlan do
     step(name, {:stored_shape, name}, {:missing_columns, ["compactionAttemptKey"]}, target)
   end
 
+  defp stored_shape_step(snapshot, :toplines_bootstrap, target) do
+    if snapshot.stored_shapes.toplines_titles == :uninstalled do
+      step(:toplines_bootstrap, {:stored_shape, :toplines_bootstrap}, :uninstalled, target)
+    end
+  end
+
   defp stored_shape_step(snapshot, name, target) do
     predecessor = Map.fetch!(snapshot.stored_shapes, name)
 
@@ -330,10 +346,9 @@ defmodule Tightbeam.Schema.UpgradePlan do
   defp provider_accounts_shape(txn) do
     if ProviderAccounts.enabled?() do
       if table_exists?(txn, "provider_account_schema_stamp") do
-        case Txn.q(txn, "SELECT shape FROM provider_account_schema_stamp") do
-          [[shape]] -> shape
-          [] -> :missing
-        end
+        ProviderAccounts.schema_stamp_status!(
+          Txn.q(txn, "SELECT shape FROM provider_account_schema_stamp")
+        )
       else
         :missing
       end
@@ -354,15 +369,6 @@ defmodule Tightbeam.Schema.UpgradePlan do
   end
 
   defp provider_accounts_step(_shape), do: []
-
-  defp toplines_shape(txn) do
-    if table_exists?(txn, "topline_schema_stamp") do
-      [[shape]] = Txn.q(txn, "SELECT shape FROM topline_schema_stamp WHERE singleton=1")
-      shape
-    else
-      :absent
-    end
-  end
 
   defp table_exists?(txn, table) do
     Txn.q(txn, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1", [table]) == [[1]]

@@ -44,13 +44,9 @@ defmodule Tightbeam.SentinelSubscriptions do
             "CREATE TABLE IF NOT EXISTS subscription_schema (version INTEGER PRIMARY KEY)"
           )
 
-        case Txn.q(txn, "SELECT version FROM subscription_schema") do
-          [] ->
-            columns =
-              Txn.q(txn, "PRAGMA table_info(sentinel_subscriptions)") |> Enum.map(&Enum.at(&1, 1))
-
-            unless columns == ~w(subscriptionId sessionKey event filter createdAt endedAt),
-              do: raise(DB.Error, message: "unknown subscription predecessor schema")
+        case subscription_version!(Txn.q(txn, "SELECT version FROM subscription_schema")) do
+          :pending ->
+            validate_predecessor_columns!(subscription_columns(txn))
 
             for ddl <- [
                   "ALTER TABLE sentinel_subscriptions ADD COLUMN mode TEXT NOT NULL DEFAULT 'standing'",
@@ -69,15 +65,50 @@ defmodule Tightbeam.SentinelSubscriptions do
             Txn.q(txn, "INSERT INTO subscription_schema(version) VALUES (1)")
             :ok
 
-          [[1]] ->
+          :current ->
             :ok
-
-          other ->
-            raise DB.Error, message: "unknown subscription schema #{inspect(other)}"
         end
       end)
 
     :ok
+  end
+
+  @doc false
+  def upgrade_shape(%Txn{} = txn) do
+    marker_rows =
+      case Txn.q(
+             txn,
+             "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='subscription_schema'"
+           ) do
+        [] -> []
+        [[1]] -> Txn.q(txn, "SELECT version FROM subscription_schema")
+      end
+
+    case subscription_version!(marker_rows) do
+      :current ->
+        :current
+
+      :pending ->
+        # Bootstrap creates the six predecessor columns if the table is absent.
+        columns = subscription_columns(txn)
+        if columns != [], do: validate_predecessor_columns!(columns)
+        :pending
+    end
+  end
+
+  defp subscription_version!([]), do: :pending
+  defp subscription_version!([[1]]), do: :current
+
+  defp subscription_version!(other),
+    do: raise(DB.Error, message: "unknown subscription schema #{inspect(other)}")
+
+  defp subscription_columns(txn) do
+    Txn.q(txn, "PRAGMA table_info(sentinel_subscriptions)") |> Enum.map(&Enum.at(&1, 1))
+  end
+
+  defp validate_predecessor_columns!(columns) do
+    unless columns == ~w(subscriptionId sessionKey event filter createdAt endedAt),
+      do: raise(DB.Error, message: "unknown subscription predecessor schema")
   end
 
   # The legacy surface keeps its wake row, prompt and targeting policy. Both
