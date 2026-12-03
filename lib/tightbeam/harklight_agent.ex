@@ -65,7 +65,8 @@ defmodule Tightbeam.HarklightAgent do
   def open_feed(handle, executable, args, opts),
     do: HarklightChild.open({:handle, handle}, executable, args, opts)
 
-  def collect_feed(port, initial), do: HarklightChild.collect(port, initial)
+  def collect_feed(port, initial, admission \\ :waiting),
+    do: HarklightChild.collect(port, initial, admission)
 
   def version_args, do: ["--version"]
   def capabilities_args, do: ["capabilities", "--local"]

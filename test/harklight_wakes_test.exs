@@ -6691,6 +6691,27 @@ defmodule Tightbeam.HarklightWakesTest do
     end
   end
 
+  test "direct child open and collect preserve output and status and release the lock" do
+    opts = Application.get_env(:tightbeam, :harklight_child_opts, [])
+    shell = System.find_executable("sh")
+
+    child =
+      Task.async(fn ->
+        {:ok, port, initial} =
+          Tightbeam.HarklightAgent.open_feed(
+            @handle,
+            shell,
+            ["-c", "printf 'child output'; exit 23"],
+            opts
+          )
+
+        assert {"child output", 23} = Tightbeam.HarklightAgent.collect_feed(port, initial)
+        Tightbeam.HarklightChild.await_stopped({:handle, @handle}, opts)
+      end)
+
+    assert :ok = Task.await(child, @manager_event_bound_ms)
+  end
+
   test "retirement and host movement fence new captures without losing old wakes", %{
     db: db,
     call: call,

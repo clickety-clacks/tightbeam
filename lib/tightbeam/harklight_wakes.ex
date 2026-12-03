@@ -4382,7 +4382,7 @@ defmodule Tightbeam.HarklightWakes do
   defp run_agent(manager, feed, args) do
     case open_worker_feed(manager, feed, args) do
       {:ok, port, initial, _token} ->
-        {output, status} = HarklightAgent.collect_feed(port, initial)
+        {output, status} = HarklightAgent.collect_feed(port, initial, :admitted)
         {:ok, output, status}
 
       {:error, reason} when reason in [:feed_launch_unavailable, :feed_open_accounted] ->

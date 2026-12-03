@@ -41,13 +41,14 @@ defmodule Tightbeam.HarklightChild do
 
   def command({manager, handle, executable}, args) do
     case Tightbeam.HarklightAgent.launch_feed(manager, handle, executable, args) do
-      {:ok, port, initial, _token} -> collect(port, initial)
+      {:ok, port, initial, _token} -> collect(port, initial, :admitted)
       {:error, reason} -> raise "Harklight child launch refused: #{inspect(reason)}"
     end
   end
 
-  def collect(port, initial) do
+  def collect(port, initial, admission \\ :waiting) do
     try do
+      if admission == :waiting, do: true = Port.command(port, "continue\n")
       collect_output(port, [initial])
     after
       request_stop(port)
