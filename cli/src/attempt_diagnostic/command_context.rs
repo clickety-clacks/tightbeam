@@ -50,6 +50,7 @@ impl CommandContext {
             // dedicated transport callers are explicitly integrated.
             IdentityCurrent
             | GithubAuthCheck { .. }
+            | Capacity { .. }
             | SessionConnect { .. }
             | SessionDiagnose { .. } => {
                 return None;
@@ -349,7 +350,9 @@ fn dispatch_effect(command: &Command) -> EffectContract {
         };
     }
     match command {
-        IdentityCurrent | GithubAuthCheck { .. } | SessionConnect { .. } => Unknown,
+        IdentityCurrent | GithubAuthCheck { .. } | SessionConnect { .. } | Capacity { .. } => {
+            Unknown
+        }
         // A described command's description does not yet say whether retrying it
         // is safe, so it gets no retry advice.
         Described { .. } => Unknown,
