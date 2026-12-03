@@ -27,49 +27,12 @@ defmodule Tightbeam.RuleRuntime do
 
   # Admission and recognition share this complete ad hoc wait vocabulary. The
   # broader loaded-rule fact registry does not confer a wait transition contract.
-  @predicate_transition_contracts %{
-    "work_item.state" => %{kind: :row, domains: ["work_item"], binding: "workItemId"},
-    "assignment.state" => %{kind: :row, domains: ["assignment"], binding: "assignmentId"},
-    "assignment.outcome" => %{kind: :row, domains: ["assignment"], binding: "assignmentId"},
-    "decision_request.status" => %{
-      kind: :row,
-      domains: ["decision_request"],
-      binding: "decisionRequestId"
-    },
-    "artifact.present" => %{kind: :artifact, domains: ["artifact"], binding: "artifact"},
-    "artifact.content_sha256" => %{
-      kind: :artifact,
-      domains: ["artifact"],
-      binding: "artifact"
-    },
-    "review.qualifying_verdict_kinds" => %{
-      kind: :artifact,
-      domains: ["artifact", "attest"],
-      binding: "artifact"
-    },
-    "condition_fact.matches" => %{kind: :condition_fact, domains: ["condition_fact"]}
-  }
+  @predicate_transition_contracts Tightbeam.RuleFactCatalog.transition_contracts()
 
   # These facts are available only while inspecting the corresponding durable
   # row-commit transition. They are intentionally not ad-hoc wait predicates:
   # the event carries the session and caller binding needed to compute them.
-  @row_commit_fact_domains %{
-    "condition_fact.kind" => ["condition_fact"],
-    "decision_request.addressed_principal" => ["condition_fact"],
-    "turn.queued_count" => ["queued_turn"],
-    "turn.oldest_age_ms" => ["queued_turn"],
-    "turn.caller_queued_count" => ["queued_turn"],
-    "turn.backlogged" => ["queued_turn"],
-    "turn.backlog_episode_id" => ["queued_turn"],
-    "turn.caller_threshold_seq" => ["queued_turn"],
-    "session.working_without_open_assignment" => ["running_turn"],
-    "session.unassigned_stretch_id" => ["running_turn"],
-    "work_item.fourth_round_kind" => ["assignment", "attest"],
-    "work_item.changes_requested_count" => ["attest"],
-    "work_item.review_verdict_count" => ["attest"],
-    "assignment.review_verdict_count" => ["assignment", "attest"],
-    "assignment.prior_completed_fix_count" => ["assignment"]
-  }
+  @row_commit_fact_domains Tightbeam.RuleFactCatalog.row_commit_domains()
 
   @type callbacks :: %{
           row_commit_effects: (DB.Txn.t(), [map()] | map() -> [tuple()]),
