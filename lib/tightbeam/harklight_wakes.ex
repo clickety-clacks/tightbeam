@@ -1001,7 +1001,12 @@ defmodule Tightbeam.HarklightWakes do
          {:ok, targets} <- retry_target_messages(db, targets, selector) do
       results =
         Enum.map(targets, fn target ->
-          outcome = retry_handle(target.handle)
+          request =
+            if selector == :all and target.state == "active",
+              do: :retry_unlistened,
+              else: :retry_handle
+
+          outcome = retry_handle(target.handle, request)
           retry_result(target, outcome)
         end)
 
@@ -1388,8 +1393,8 @@ defmodule Tightbeam.HarklightWakes do
     }
   end
 
-  defp retry_handle(handle) do
-    GenServer.call(__MODULE__, {:retry_handle, handle}, :infinity)
+  defp retry_handle(handle, request) do
+    GenServer.call(__MODULE__, {request, handle}, :infinity)
   catch
     :exit, _ -> {:failed, "listener manager unavailable", %{eligibility_undecidable: true}}
   end
@@ -1917,7 +1922,9 @@ defmodule Tightbeam.HarklightWakes do
 
   defp recover_after_worker_exit(state, handle, launched?) do
     action =
-      if MapSet.member?(state.manual_starts, handle), do: :manual_failure, else: :recover
+      if MapSet.member?(state.manual_starts, handle) or Map.has_key?(state.retry_waiters, handle),
+        do: :manual_failure,
+        else: :recover
 
     state = %{state | manual_starts: MapSet.delete(state.manual_starts, handle)}
 
@@ -3068,18 +3075,29 @@ defmodule Tightbeam.HarklightWakes do
      |> MapSet.new(), state}
   end
 
-  def handle_call({:retry_handle, handle}, from, state) do
-    request = {:retry, handle}
-    checking? = Enum.any?(state.listener_commands, fn {_, {current, _}} -> current == request end)
-
-    if checking? or retry_in_progress?(state, handle) do
-      {:reply, :in_progress, state}
-    else
-      db = state.db
-
-      read_listener_command(state, request, from, fn ->
-        DB.query(db, "SELECT state FROM harklight_wake_handles WHERE handle=?1", [handle])
+  def handle_call({kind, handle}, from, state) when kind in [:retry_handle, :retry_unlistened] do
+    checking? =
+      Enum.any?(state.listener_commands, fn
+        {_, {{:retry, ^handle, _}, _}} -> true
+        _ -> false
       end)
+
+    cond do
+      checking? ->
+        {:reply, :in_progress, state}
+
+      join_listener_start?(state, handle, kind) ->
+        {:noreply, join_listener_start(state, handle, from)}
+
+      retry_in_progress?(state, handle) ->
+        {:reply, :in_progress, state}
+
+      true ->
+        db = state.db
+
+        read_listener_command(state, {:retry, handle, kind}, from, fn ->
+          DB.query(db, "SELECT state FROM harklight_wake_handles WHERE handle=?1", [handle])
+        end)
     end
   end
 
@@ -3819,6 +3837,29 @@ defmodule Tightbeam.HarklightWakes do
          not List.keymember?(state.admission_queue, handle, 0))
   end
 
+  # A bulk retry selected this active row while it had no listener. If startup
+  # has since admitted it, report that attempt instead of starting another.
+  defp join_listener_start?(state, handle, :retry_unlistened) do
+    Map.has_key?(state.workers, handle) and
+      not Map.has_key?(state.retry_waiters, handle) and
+      not Map.has_key?(state.failures, handle) and
+      not Map.has_key?(state.owner_holds, handle) and
+      not MapSet.member?(state.stopping, handle) and
+      not MapSet.member?(state.restart, handle)
+  end
+
+  defp join_listener_start?(_state, _handle, :retry_handle), do: false
+
+  defp join_listener_start(state, handle, from) do
+    if MapSet.member?(state.starts_in_flight, handle) do
+      waiter = %{from: from, started_for: %{}}
+      %{state | retry_waiters: Map.put(state.retry_waiters, handle, waiter)}
+    else
+      GenServer.reply(from, {:listening, %{}})
+      state
+    end
+  end
+
   defp finish_listener_command(state, {:outage_notice, handle, episode, token, now}, _from, reply) do
     case Map.get(state.outage_arms, handle) do
       {_, ^token} ->
@@ -3860,8 +3901,11 @@ defmodule Tightbeam.HarklightWakes do
     state
   end
 
-  defp finish_listener_command(state, {:retry, handle}, from, result) do
+  defp finish_listener_command(state, {:retry, handle, kind}, from, result) do
     cond do
+      result == {:ok, [["active"]]} and join_listener_start?(state, handle, kind) ->
+        join_listener_start(state, handle, from)
+
       retry_in_progress?(state, handle) ->
         GenServer.reply(from, :in_progress)
         state

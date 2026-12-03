@@ -102,6 +102,31 @@ defmodule Tightbeam.HarklightWakesTest do
       do: {:reply, GenServer.call(state.db, request, 5_000), state}
   end
 
+  defmodule BlockedRetryMessagesDB do
+    use GenServer
+
+    def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
+    def init({db, test}), do: {:ok, {db, test}}
+
+    def handle_call(
+          {:query, "SELECT senderId,messageId FROM harklight_wake_requests" <> _, _} = request,
+          from,
+          {db, test}
+        )
+        when is_pid(test) do
+      send(test, :retry_messages_blocked)
+      {:noreply, {db, from, request}}
+    end
+
+    def handle_call(:release, _from, {db, caller, request}) do
+      GenServer.reply(caller, GenServer.call(db, request, 30_000))
+      {:reply, :ok, {db, nil}}
+    end
+
+    def handle_call(request, _from, {db, _} = state),
+      do: {:reply, GenServer.call(db, request, 30_000), state}
+  end
+
   @handle "7d737f62-bbd7-4c51-978d-f6ff5b4d8146"
   @send_op "0bdb87a0-3a09-4f61-bff4-9a4a704324c8"
   @payload ~s({"request":{"protocol":2,"session_handle":"7d737f62-bbd7-4c51-978d-f6ff5b4d8146","message":{"sender_id":"sender","message_id":"request"}},"files":[]})
@@ -8168,6 +8193,50 @@ defmodule Tightbeam.HarklightWakesTest do
              HarklightWakes.retry_command(db, %{params: %{handle: @handle}})
 
     refute_receive {:listening, _}, 50
+  end
+
+  test "a bulk retry reports the listener that starts after target selection", %{db: db} do
+    parent = self()
+
+    listener = fn manager, handle, _vendor ->
+      send(parent, {:starting, self()})
+
+      receive do
+        :catch_up -> :ok = GenServer.call(manager, {:feed_ready, handle}, @manager_event_bound_ms)
+      end
+
+      receive do: (:hold -> :ok)
+    end
+
+    assert {:ok, _} =
+             DB.query(db, "UPDATE harklight_wake_handles SET state='complete' WHERE handle=?1", [
+               @handle
+             ])
+
+    manager = start_supervised!({HarklightWakes, db: db, listener: listener})
+    await_manager_state(manager, &is_nil(&1.restore_task))
+
+    assert {:ok, _} =
+             DB.query(db, "UPDATE harklight_wake_handles SET state='active' WHERE handle=?1", [
+               @handle
+             ])
+
+    proxy = start_supervised!({BlockedRetryMessagesDB, {db, self()}})
+    retry = Task.async(fn -> HarklightWakes.retry_command(proxy, %{params: %{all: true}}) end)
+    assert_receive :retry_messages_blocked, @manager_event_bound_ms
+
+    HarklightWakes.activate(@handle, false)
+    assert_receive {:starting, listener_pid}, @manager_event_bound_ms
+    :ok = GenServer.call(proxy, :release, @manager_event_bound_ms)
+
+    await_manager_state(manager, &Map.has_key?(&1.retry_waiters, @handle))
+    send(listener_pid, :catch_up)
+
+    assert %{counts: %{listening: 1}, results: [%{outcome: "listening"}]} =
+             Task.await(retry, @manager_event_bound_ms)
+
+    assert :sys.get_state(manager, @manager_event_bound_ms).workers == %{@handle => listener_pid}
+    refute_received {:starting, _}
   end
 
   test "repeated same-ID loads and lane starts keep one filtered feed", %{
