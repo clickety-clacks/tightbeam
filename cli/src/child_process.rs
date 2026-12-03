@@ -42,14 +42,8 @@ pub(crate) fn reset_sigchld_before_spawn() {
 /// which POSIX.1-2008 TC1 requires to be cleared when `WNOHANG` finds nothing and which
 /// is a plain field on both linux and darwin.
 pub(crate) fn exited_without_reaping(child: &std::process::Child) -> io::Result<bool> {
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-
-    // Retried on EINTR because POSIX explicitly permits `waitid` to be interrupted, and
-    // this process installs handlers for exactly the signals that would do it. An
-    // interrupted probe is not an answer about the child; callers that treat it as one
-    // decide something false about a live process. Bounded because a probe that cannot
-    // answer must eventually say so rather than spin.
-    for _ in 0..16 {
+    retry_waitid(|| {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         let result = unsafe {
             libc::waitid(
                 libc::P_PID,
@@ -60,17 +54,37 @@ pub(crate) fn exited_without_reaping(child: &std::process::Child) -> io::Result<
         };
 
         if result == 0 {
-            return Ok(info.si_signo != 0);
+            Ok(info.si_signo != 0)
+        } else {
+            Err(io::Error::last_os_error())
         }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
+    })
+}
+
+#[derive(Debug)]
+struct WaitIdRetryExhausted;
+
+impl std::fmt::Display for WaitIdRetryExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("waitid was interrupted repeatedly and never reported the child's state")
+    }
+}
+
+impl std::error::Error for WaitIdRetryExhausted {}
+
+fn retry_waitid(mut probe: impl FnMut() -> io::Result<bool>) -> io::Result<bool> {
+    // An interrupted probe gives no answer about the child. Bound the retries
+    // so a stream of signals cannot leave cleanup spinning.
+    for _ in 0..16 {
+        match probe() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
         }
     }
 
     Err(io::Error::new(
         io::ErrorKind::Interrupted,
-        "waitid was interrupted repeatedly and never reported the child's state",
+        WaitIdRetryExhausted,
     ))
 }
 
@@ -107,11 +121,15 @@ pub(crate) fn terminate_process_group(
         // state: a live descendant with the same credentials remains signalable, so an
         // EPERM while the leader is still live is still a real cleanup failure.
         #[cfg(target_os = "macos")]
-        Err(error)
-            if error.raw_os_error() == Some(libc::EPERM)
-                && exited_without_reaping(child).unwrap_or(false) =>
-        {
-            return Ok(());
+        Err(error) if error.raw_os_error() == Some(libc::EPERM) => {
+            match exited_without_reaping(child) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(cause) => {
+                    report_process_cleanup_failure("check child after refused termination", &cause)
+                }
+            }
+            return Err(error);
         }
         Err(error) => return Err(error),
     }
@@ -828,16 +846,23 @@ impl Drop for Supervised {
 }
 
 fn report_process_cleanup_failure(operation: &str, error: &io::Error) {
-    use std::io::Write;
+    write_process_cleanup_failure(&mut io::stderr().lock(), operation, error);
+}
+
+fn write_process_cleanup_failure(stderr: &mut impl io::Write, operation: &str, error: &io::Error) {
     let kind = error.kind();
-    let safe = match error.raw_os_error() {
-        Some(errno) => io::Error::from_raw_os_error(errno),
-        None => io::Error::from(kind),
-    };
-    drop(writeln!(
-        io::stderr().lock(),
-        "Could not {operation} ({kind:?}): {safe}"
-    ));
+    if let Some(cause) = error
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<WaitIdRetryExhausted>())
+    {
+        let _ = writeln!(stderr, "Could not {operation} ({kind:?}): {cause}");
+    } else {
+        let safe = match error.raw_os_error() {
+            Some(errno) => io::Error::from_raw_os_error(errno),
+            None => io::Error::from(kind),
+        };
+        let _ = writeln!(stderr, "Could not {operation} ({kind:?}): {safe}");
+    }
 }
 
 #[cfg(test)]
@@ -845,6 +870,32 @@ mod tests {
     use super::*;
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
+
+    #[test]
+    fn cleanup_retains_waitid_retry_exhaustion_without_arbitrary_error_text() {
+        let mut attempts = 0;
+        let error = retry_waitid(|| {
+            attempts += 1;
+            Err(io::Error::from_raw_os_error(libc::EINTR))
+        })
+        .unwrap_err();
+        assert_eq!(attempts, 16);
+
+        let mut warning = Vec::new();
+        write_process_cleanup_failure(&mut warning, "check child", &error);
+        write_process_cleanup_failure(
+            &mut warning,
+            "reap child",
+            &io::Error::new(io::ErrorKind::Interrupted, "private-child-detail"),
+        );
+        let warning = String::from_utf8(warning).unwrap();
+        assert!(
+            warning
+                .contains("Could not check child (Interrupted): waitid was interrupted repeatedly")
+        );
+        assert!(warning.contains("Could not reap child (Interrupted)"));
+        assert!(!warning.contains("private-child-detail"));
+    }
 
     #[test]
     fn cleanup_reports_a_child_that_is_no_longer_waitable() {

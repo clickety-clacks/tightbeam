@@ -70,6 +70,48 @@ fn probe_reports_corrupt_database_without_exposing_the_installation_path() {
     assert!(!warning.contains("private-"));
 }
 
+#[test]
+fn probe_reports_receipt_column_type_without_printing_the_receipt() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!(
+        "private-first-run-receipt-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir(&base).unwrap();
+    {
+        let db = rusqlite::Connection::open(base.join("state.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE org_settings (key TEXT PRIMARY KEY, value TEXT);
+             CREATE TABLE sessions (sessionKey TEXT, ownerUserId, state TEXT);
+             INSERT INTO org_settings VALUES ('first-run-tour', 'fixture-tour');",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO sessions VALUES ('fixture-tour', ?1, 'active')",
+            [b"private-owner-marker".as_slice()],
+        )
+        .unwrap();
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_tightbeam"))
+        .args(["onboard", "--first-run", "--check"])
+        .env("TIGHTBEAM_BASE_DIR", &base)
+        .output()
+        .unwrap();
+    fs::remove_dir_all(base).unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let warning = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        warning
+            .contains("could not decode bootstrap receipt: InvalidColumnType at column 1 (Blob)")
+    );
+    assert!(!warning.contains("private-"));
+}
+
 #[cfg(unix)]
 #[test]
 fn probe_reports_malformed_base_dir_and_uses_the_same_fallback() {
@@ -142,9 +184,18 @@ fn onboarding_logs_safe_config_causes_and_keeps_the_existing_guidance() {
 
     let valid_chat = r#"{"gateway":"http://127.0.0.1:19214","principalKey":"fixture-owner"}"#;
     let malformed_origins = serde_json::json!({"version": 1, "gateways": [
-        {"origin": "https://private-origin@invalid.example", "baseDir": &base},
+        {"origin": "private/relative-origin", "baseDir": &base},
         {"origin": "http://127.0.0.1:19214", "baseDir": &base, "aliases": ["https://private-alias@invalid.example"]}
     ]}).to_string();
+    enum MapFixture<'a> {
+        File(&'a str),
+        Directory,
+    }
+
+    let directory_error = format!(
+        "could not decode Chat Gateway map (Io/{:?})",
+        std::io::Error::from_raw_os_error(libc::EISDIR).kind()
+    );
     let cases = [
         (
             "503 Unavailable",
@@ -163,19 +214,26 @@ fn onboarding_logs_safe_config_causes_and_keeps_the_existing_guidance() {
         (
             "200 OK",
             valid_chat,
-            Some("!private-map-payload"),
+            Some(MapFixture::File("!private-map-payload")),
             vec!["could not decode Chat Gateway map (Syntax)"],
             "Chat Gateway map contains invalid JSON",
         ),
         (
             "200 OK",
             valid_chat,
-            Some(malformed_origins.as_str()),
+            Some(MapFixture::File(malformed_origins.as_str())),
             vec![
-                "invalid Chat Gateway map origin",
-                "invalid Chat Gateway map alias",
+                "invalid Chat Gateway map origin (Parse/RelativeUrlWithoutBase)",
+                "invalid Chat Gateway map alias (RejectedByPolicy)",
             ],
             "Chat's configured Gateway does not map to this installation",
+        ),
+        (
+            "200 OK",
+            valid_chat,
+            Some(MapFixture::Directory),
+            vec![directory_error.as_str()],
+            "Chat Gateway map contains invalid JSON",
         ),
     ];
 
@@ -209,10 +267,18 @@ fn onboarding_logs_safe_config_causes_and_keeps_the_existing_guidance() {
             )
             .env("CHAT_PUBLIC_ORIGIN", &chat)
             .env_remove("CHAT_GATEWAY_MAP_FILE");
-        if let Some(map) = map {
-            let path = base.join("chat-map.json");
-            fs::write(&path, map).unwrap();
-            command.env("CHAT_GATEWAY_MAP_FILE", path);
+        match map {
+            Some(MapFixture::File(contents)) => {
+                let path = base.join("chat-map.json");
+                fs::write(&path, contents).unwrap();
+                command.env("CHAT_GATEWAY_MAP_FILE", path);
+            }
+            Some(MapFixture::Directory) => {
+                let path = base.join("private-map-directory");
+                fs::create_dir(&path).unwrap();
+                command.env("CHAT_GATEWAY_MAP_FILE", path);
+            }
+            None => {}
         }
         let output = command.output().unwrap();
         assert_eq!(output.status.code(), Some(1), "{output:?}");
@@ -230,6 +296,28 @@ fn onboarding_logs_safe_config_causes_and_keeps_the_existing_guidance() {
         assert!(!stderr.contains(&chat), "{stderr}");
         server.join().unwrap();
     }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let chat = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let output = Command::new(env!("CARGO_BIN_EXE_tightbeam"))
+        .args(["onboard", "--first-run"])
+        .env("TIGHTBEAM_BASE_DIR", &base)
+        .env("TIGHTBEAM_CHAT_URL", &chat)
+        .env_remove("CHAT_GATEWAY_MAP_FILE")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("Chat configuration transport failed (ConnectionFailed/ConnectionRefused)")
+    );
+    assert_eq!(
+        stderr.lines().last().unwrap(),
+        "First-run onboarding: could not read Chat's configuration. Start Chat and rerun setup."
+    );
+    assert!(!stderr.contains(&chat));
 
     assert!(!base.join("first-run-onboarding.opened").exists());
     fs::remove_dir_all(base).unwrap();

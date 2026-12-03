@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::bank::{BankLayout, Gh};
+use super::bank::{BankLayout, Gh, ProbeError};
 use super::redact::Scrubbed;
 use super::{GithubState, GithubStatus, gh_config_dir};
 
@@ -147,7 +147,8 @@ pub(super) fn probe_with(hostname: &str, gh: &impl Gh) -> GithubStatus {
         };
     }
 
-    let status = gh.output(&["auth", "status", "--active", "--hostname", hostname]);
+    let status_args = ["auth", "status", "--active", "--hostname", hostname];
+    let status = gh.output(&status_args);
     if let Ok(output) = status {
         if !output.status.success() {
             return GithubStatus {
@@ -170,11 +171,12 @@ pub(super) fn probe_with(hostname: &str, gh: &impl Gh) -> GithubStatus {
             git_protocol: None,
             git_remote: None,
             git_ready: None,
-            detail: Scrubbed::new(error),
+            detail: Scrubbed::new(error.command_message(&format!("gh {}", status_args.join(" ")))),
         };
     }
 
-    let account = gh.output(&["api", "--hostname", hostname, "user", "--jq", ".login"]);
+    let account_args = ["api", "--hostname", hostname, "user", "--jq", ".login"];
+    let account = gh.output(&account_args);
     match account {
         Ok(output) if output.status.success() => {
             let account = String::from_utf8_lossy(&output.stdout).trim().to_owned();
@@ -210,7 +212,7 @@ pub(super) fn probe_with(hostname: &str, gh: &impl Gh) -> GithubStatus {
             git_protocol: git_protocol(gh),
             git_remote: None,
             git_ready: None,
-            detail: Scrubbed::new(error),
+            detail: Scrubbed::new(error.command_message(&format!("gh {}", account_args.join(" ")))),
         },
     }
 }
@@ -381,26 +383,17 @@ fn git_protocol(gh: &impl Gh) -> Option<String> {
 }
 
 fn git_protocol_from_output(
-    output: Result<Output, String>,
+    output: Result<Output, ProbeError>,
     stderr: &mut impl Write,
 ) -> Option<String> {
     let output = match output {
         Ok(output) => output,
         Err(cause) => {
-            // Gh reports subprocess failures as strings. Keep only its bounded
-            // operation category since another implementation may include paths.
-            let reason = if cause.starts_with("failed to run gh config get git_protocol:") {
-                "could not launch command"
-            } else if cause.starts_with("failed reading gh config get git_protocol output:") {
-                "could not read command output"
-            } else if cause.starts_with("failed waiting for gh config get git_protocol:") {
-                "could not wait for command"
-            } else if cause.starts_with("gh config get git_protocol timed out after ") {
-                "command timed out"
-            } else {
-                "command failed"
-            };
-            let _ = writeln!(stderr, "GitHub protocol probe failed: {reason}");
+            let _ = writeln!(
+                stderr,
+                "GitHub protocol probe failed: {}",
+                cause.safe_summary()
+            );
             return None;
         }
     };
@@ -587,13 +580,14 @@ mod tests {
         );
         assert!(warning.is_empty());
 
-        assert_eq!(
-            git_protocol_from_output(
-                Err("failed to run gh config get git_protocol: private-config-path".to_owned()),
-                &mut warning,
-            ),
-            None
-        );
+        for cause in [
+            ProbeError::Spawn(io::ErrorKind::NotFound.into()),
+            ProbeError::Spawn(io::ErrorKind::PermissionDenied.into()),
+            ProbeError::Read(io::Error::new(io::ErrorKind::BrokenPipe, "private-output")),
+            ProbeError::Wait(io::Error::new(io::ErrorKind::Interrupted, "private-path")),
+        ] {
+            assert_eq!(git_protocol_from_output(Err(cause), &mut warning), None);
+        }
         assert_eq!(
             git_protocol_from_output(
                 Ok(out(2, "private-protocol", "private-command-output")),
@@ -603,7 +597,13 @@ mod tests {
         );
         assert_eq!(
             String::from_utf8(warning).unwrap(),
-            "GitHub protocol probe failed: could not launch command\nGitHub protocol probe failed: exit status: 2\n"
+            concat!(
+                "GitHub protocol probe failed: could not launch command (NotFound)\n",
+                "GitHub protocol probe failed: could not launch command (PermissionDenied)\n",
+                "GitHub protocol probe failed: could not read command output (BrokenPipe)\n",
+                "GitHub protocol probe failed: could not wait for command (Interrupted)\n",
+                "GitHub protocol probe failed: exit status: 2\n",
+            )
         );
     }
 
