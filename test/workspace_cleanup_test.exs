@@ -49,6 +49,182 @@ defmodule Tightbeam.WorkspaceCleanupTest do
     %{db: db, base: base, config: config, session: session, workspace: workspace}
   end
 
+  test "archive projection logs its failure class and preserves the unavailable result", ctx do
+    private_value = "private-workspace-projection"
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert WorkspaceCleanup.projected_archive(%{private: private_value}, ctx.db, ctx.session) ==
+                 nil
+      end)
+
+    assert log =~ "Workspace archive projection failed (KeyError)"
+    refute log =~ private_value
+    refute log =~ ctx.base
+  end
+
+  test "a cleanup exception keeps its report detail and logs only the cause class", ctx do
+    retire(ctx)
+    key = ctx.session.session_key
+    private_value = "private-cleanup-configuration"
+    config = ctx.config |> Map.delete(:base_dir) |> Map.put(:private, private_value)
+    error = assert_raise KeyError, fn -> config.base_dir end
+    detail = Exception.message(error)
+    assert detail =~ private_value
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert %{
+                 status: "incomplete",
+                 blockers: [%{reason: "cleanup_failed", detail: ^detail}],
+                 result_confirmed: false
+               } = WorkspaceCleanup.process_session(config, ctx.db, key)
+      end)
+
+    assert log =~ "workspace cleanup incomplete (KeyError)"
+    refute log =~ private_value
+    refute log =~ key
+    assert File.dir?(ctx.workspace)
+
+    assert {:ok, [[stored]]} =
+             DB.query(
+               ctx.db,
+               "SELECT report FROM retired_workspace_cleanup WHERE sessionKey=?1",
+               [
+                 key
+               ]
+             )
+
+    assert %{"blocker_details" => [%{"reason" => "cleanup_failed", "detail" => ^detail}]} =
+             JSON.decode!(stored)
+  end
+
+  test "a cleanup plan query failure keeps its detail out of the warning", ctx do
+    retire(ctx)
+    key = ctx.session.session_key
+
+    assert :ok =
+             DB.execute(
+               ctx.db,
+               "ALTER TABLE artifacts RENAME COLUMN originWorkspace TO origin_fixture"
+             )
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert %{
+                 status: "incomplete",
+                 blockers: [%{reason: "cleanup_plan_failed", detail: detail}],
+                 result_confirmed: false
+               } = WorkspaceCleanup.process_session(ctx.config, ctx.db, key)
+
+        assert detail =~ "originWorkspace"
+      end)
+
+    assert log =~ "workspace cleanup planning failed (sqlite_error)"
+    refute log =~ "originWorkspace"
+    refute log =~ key
+    assert File.dir?(ctx.workspace)
+  end
+
+  test "failed runner manifest removal retains the command result", ctx do
+    original = System.get_env("TMPDIR")
+    System.put_env("TMPDIR", ctx.base)
+
+    script = """
+    for entry in "$1"/tightbeam-cleanup-*; do
+      rm "$entry" && mkdir "$entry" || exit 1
+    done
+    printf 'complete'
+    """
+
+    log =
+      try do
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert WorkspaceCleanup.system_runner(
+                   ["sh", "-c", script, "fixture", ctx.base],
+                   "",
+                   "private-manifest-content"
+                 ) == {"complete", 0}
+        end)
+      after
+        if original, do: System.put_env("TMPDIR", original), else: System.delete_env("TMPDIR")
+      end
+
+    assert log =~ ~r/Workspace cleanup manifest removal failed \((eisdir|eperm)\)/
+    refute log =~ ctx.base
+    refute log =~ "private-manifest-content"
+  end
+
+  test "unreadable cleanup reports keep the empty fallback and retain safe causes", ctx do
+    retire(ctx)
+    private_report = "private-cleanup-report-marker"
+
+    assert {:ok, _} =
+             DB.query(
+               ctx.db,
+               "UPDATE retired_workspace_cleanup SET report=?1 WHERE sessionKey=?2",
+               [~s({"private":"#{private_report}"), ctx.session.session_key]
+             )
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert WorkspaceCleanup.held_losses(ctx.db, ctx.session.session_key) == []
+      end)
+
+    assert log =~ "Workspace cleanup report decoding failed (unexpected_end)"
+    refute log =~ private_report
+    refute log =~ ctx.session.session_key
+
+    unopened_schema =
+      start_supervised!(
+        {DB, path: ":memory:", name: :"empty_cleanup_#{System.unique_integer([:positive])}"},
+        id: :empty_cleanup
+      )
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert WorkspaceCleanup.held_losses(unopened_schema, ctx.session.session_key) == []
+      end)
+
+    assert log =~ "Workspace cleanup report lookup failed ("
+    assert log =~ "no such table"
+    refute log =~ "no such table:"
+    refute log =~ "SELECT"
+    refute log =~ ctx.session.session_key
+  end
+
+  test "a runner failure keeps the retry report and only logs a safe blocker", ctx do
+    retire(ctx)
+    key = ctx.session.session_key
+    detail = "private-runner-exception under #{ctx.workspace}"
+    config = Map.put(ctx.config, :workspace_cleanup_runner, fn _, _, _ -> raise detail end)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert %{
+                 status: "incomplete",
+                 blockers: [%{reason: "cleanup_runner_failed", detail: ^detail}],
+                 result_confirmed: false
+               } = WorkspaceCleanup.process_session(config, ctx.db, key)
+      end)
+
+    assert log =~ "Workspace cleanup runner failed (RuntimeError)"
+    assert log =~ "workspace cleanup incomplete (cleanup_runner_failed)"
+    refute log =~ "private-runner-exception"
+    refute log =~ ctx.workspace
+    refute log =~ key
+
+    assert {:ok, [[1, stored]]} =
+             DB.query(
+               ctx.db,
+               "SELECT attempts,report FROM retired_workspace_cleanup WHERE sessionKey=?1",
+               [key]
+             )
+
+    assert %{"blocker_details" => [%{"reason" => "cleanup_runner_failed", "detail" => ^detail}]} =
+             JSON.decode!(stored)
+  end
+
   test "retirement records pending cleanup without waiting for filesystem work", ctx do
     parent = self()
 
@@ -349,8 +525,19 @@ defmodule Tightbeam.WorkspaceCleanupTest do
         "CREATE TRIGGER refuse_archive BEFORE UPDATE OF state ON artifacts WHEN NEW.state='archived' BEGIN SELECT RAISE(ABORT,'archive update unavailable'); END"
       )
 
-    assert %{status: "incomplete"} =
-             WorkspaceCleanup.process_session(ctx.config, ctx.db, ctx.session.session_key)
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert %{
+                 status: "incomplete",
+                 blockers: [%{reason: "cleanup_failed", detail: detail}]
+               } = WorkspaceCleanup.process_session(ctx.config, ctx.db, ctx.session.session_key)
+
+        assert detail =~ "archive update unavailable"
+      end)
+
+    assert log =~ "workspace cleanup execution failed (Tightbeam.DB.Error)"
+    refute log =~ "archive update unavailable"
+    refute log =~ archive
 
     assert WorkspaceCleanup.health(ctx.db).count == 1
     refute File.exists?(ctx.workspace)
@@ -644,8 +831,16 @@ defmodule Tightbeam.WorkspaceCleanupTest do
       )
 
     worker = start_supervised!({WorkspaceCleanup, config: ctx.config})
-    send(worker, :drain)
-    :sys.get_state(worker)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        send(worker, :drain)
+        :sys.get_state(worker)
+      end)
+
+    assert log =~ "archive relocation deferred (Tightbeam.DB.Error)"
+    refute log =~ "archive repoint unavailable"
+    refute log =~ old_home
     # The moved entry remains discoverable through its old database prefix.
     assert Artifacts.get(ctx.db, artifact.artifact_id).home == old_home
     :ok = DB.execute(ctx.db, "DROP TRIGGER refuse_archive_repoint")
@@ -818,14 +1013,142 @@ defmodule Tightbeam.WorkspaceCleanupTest do
     :ok =
       DB.execute(
         ctx.db,
-        "CREATE TRIGGER refuse_cleanup_audit BEFORE INSERT ON lifecycle_events WHEN NEW.kind='retired_workspace_cleanup_completed' BEGIN SELECT RAISE(ABORT,'audit unavailable'); END"
+        "CREATE TRIGGER refuse_cleanup_audit BEFORE INSERT ON lifecycle_events WHEN NEW.kind='retired_workspace_cleanup_completed' BEGIN SELECT RAISE(ABORT,'private-audit-error'); END"
       )
 
-    assert %{status: "completed"} =
-             WorkspaceCleanup.process_session(ctx.config, ctx.db, ctx.session.session_key)
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert %{status: "completed"} =
+                 WorkspaceCleanup.process_session(ctx.config, ctx.db, ctx.session.session_key)
+      end)
 
+    assert log =~ "workspace cleanup audit failed (Tightbeam.DB.Error)"
+    refute log =~ "private-audit-error"
+    refute log =~ ctx.session.session_key
     refute File.exists?(ctx.workspace)
     assert WorkspaceCleanup.health(ctx.db).count == 0
+  end
+
+  test "an unavailable drain queue retains the database error class and retry delay", ctx do
+    unopened_schema =
+      start_supervised!(
+        {DB, path: ":memory:", name: nil, guard_inputs: []},
+        id: :empty_drain_queue
+      )
+
+    {:ok, state} = WorkspaceCleanup.init(config: Map.put(ctx.config, :db, unopened_schema))
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:noreply, updated} = WorkspaceCleanup.handle_info(:drain, state)
+        assert Process.read_timer(updated.timer) in 58_000..60_000
+        Process.cancel_timer(updated.timer)
+      end)
+
+    assert log =~ "workspace cleanup drain deferred (sqlite_error)"
+    refute log =~ "retired_workspace_cleanup"
+  end
+
+  test "cleanup reads log the database class and keep their existing replies", ctx do
+    key = "private-cleanup-lookup-key"
+
+    absent_log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert WorkspaceCleanup.status(ctx.db, key) == nil
+      end)
+
+    refute absent_log =~ "workspace cleanup status lookup failed"
+
+    db =
+      start_supervised!(
+        {DB, path: ":memory:", name: nil, guard_inputs: []},
+        id: :empty_workspace_reads
+      )
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert WorkspaceCleanup.status(db, key) == nil
+        assert {:error, list_detail} = WorkspaceCleanup.statuses(db)
+        assert %{unavailable: health_detail} = WorkspaceCleanup.health(db)
+
+        assert %{code: "cleanup_retry_failed", message: retry_detail} =
+                 WorkspaceCleanup.retry(db, key)
+
+        for detail <- [list_detail, health_detail, retry_detail] do
+          assert detail =~ "retired_workspace_cleanup"
+        end
+      end)
+
+    assert log =~ "workspace cleanup status lookup failed (sqlite_error)"
+    assert log =~ "workspace cleanup status list failed (sqlite_error)"
+    assert log =~ "workspace cleanup health lookup failed (sqlite_error)"
+    assert log =~ "workspace cleanup retry failed (sqlite_error)"
+    refute log =~ key
+    refute log =~ "retired_workspace_cleanup"
+  end
+
+  test "cleanup preview logs command exit and timeout details without child output", ctx do
+    key = ctx.session.session_key
+
+    for {runner, timeout, reason, diagnostic} <- [
+          {fn _, _, _ -> {"private-preview-output", 23} end, 5_000, "cleanup_command_failed",
+           "workspace cleanup preview command failed (exit 23)"},
+          {fn _, _, _ -> Process.sleep(:infinity) end, 50, "cleanup_runner_timeout",
+           "workspace cleanup preview timed out after 50ms"}
+        ] do
+      config =
+        Map.merge(ctx.config, %{
+          workspace_cleanup_runner: runner,
+          workspace_cleanup_scan_timeout_ms: timeout
+        })
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert [%{scan: "unavailable", detail: detail, losses: []}] =
+                   WorkspaceCleanup.preview(config, ctx.db, [key])
+
+          assert detail =~ reason
+        end)
+
+      assert log =~ diagnostic
+      refute log =~ key
+      refute log =~ "private-preview-output"
+    end
+  end
+
+  test "cleanup preview logs the exception class without dumping configuration", ctx do
+    key = ctx.session.session_key
+    config = %{private: "private-preview-configuration"}
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert [%{scan: "unavailable", detail: detail, losses: []}] =
+                 WorkspaceCleanup.preview(config, ctx.db, [key])
+
+        assert detail =~ "key :base_dir not found"
+      end)
+
+    assert log =~ "workspace cleanup preview failed (KeyError)"
+    refute log =~ key
+    refute log =~ config.private
+  end
+
+  test "an unreadable relocation root retains the filesystem reason and backoff", ctx do
+    File.write!(Path.join(ctx.base, "archive"), "fixture")
+    Application.put_env(:tightbeam, :archive_dir, Path.join(ctx.base, "destination"))
+    on_exit(fn -> Application.delete_env(:tightbeam, :archive_dir) end)
+    {:ok, state} = WorkspaceCleanup.init(config: ctx.config)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:noreply, updated} = WorkspaceCleanup.handle_info(:drain, state)
+        assert updated.relocation_backoff == state.relocation_backoff
+        assert Process.read_timer(updated.timer) in 298_000..300_000
+        Process.cancel_timer(updated.timer)
+      end)
+
+    assert log =~ "archive relocation deferred (enotdir)"
+    refute log =~ ctx.base
   end
 
   test "an interrupted archive copy preserves originals and retries the copy", ctx do
@@ -971,8 +1294,9 @@ defmodule Tightbeam.WorkspaceCleanupTest do
 
     assert moved.home == old.home
 
-    assert log =~ Path.dirname(old.home)
-    assert log =~ "are missing"
+    assert log =~ "source and target are missing (exit 3)"
+    refute log =~ Path.dirname(old.home)
+    refute log =~ destination
     refute File.exists?(moved.home)
 
     assert {:ok, [[archive_path]]} =
@@ -1066,9 +1390,14 @@ defmodule Tightbeam.WorkspaceCleanupTest do
     Application.put_env(:tightbeam, :archive_dir, Path.join(ctx.base, "destination"))
     on_exit(fn -> Application.delete_env(:tightbeam, :archive_dir) end)
 
-    for {runner, reason} <- [
-          {fn _, _, _ -> raise "archive runner exploded" end, "archive runner exploded"},
-          {fn _, _, _ -> {:runner_timeout, 123} end, "timed out after 123ms"}
+    for {runner, cause, detail} <- [
+          {fn _, _, _ -> raise "archive runner exploded" end, "runner failed (RuntimeError)",
+           "archive runner exploded"},
+          {fn _, _, _ -> throw(:fixture_runner_stopped) end, "runner failed (throw)",
+           "fixture_runner_stopped"},
+          {fn _, _, _ -> {"private-archive-command-output", 23} end, "exited with status 23",
+           "private-archive-command-output"},
+          {fn _, _, _ -> {:runner_timeout, 123} end, "timed out after 123ms", nil}
         ] do
       config = Map.put(ctx.config, :workspace_cleanup_runner, runner)
       {:ok, state} = WorkspaceCleanup.init(config: config)
@@ -1080,7 +1409,9 @@ defmodule Tightbeam.WorkspaceCleanupTest do
           Process.cancel_timer(updated.timer)
         end)
 
-      assert log =~ reason
+      assert log =~ cause
+      if detail, do: refute(log =~ detail)
+      refute log =~ ctx.base
       refute log =~ "String.trim"
     end
   end

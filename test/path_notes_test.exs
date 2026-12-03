@@ -226,6 +226,80 @@ defmodule Tightbeam.PathNotesTest do
     end
   end
 
+  test "queued and claimed checks retain the safe database cause on a failed read" do
+    db = start_supervised!({DB, path: ":memory:", name: :path_notes_failed_lookup_db})
+    state = %{db: db, tracked: %{}}
+
+    lookup_log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert PathNotes.handle_cast({:enqueued, 1}, state) == {:noreply, state}
+      end)
+
+    assert lookup_log =~ "could not read enqueued turn (MatchError: no such table)"
+    refute lookup_log =~ "SELECT sessionKey"
+
+    :ok =
+      DB.execute(db, """
+      CREATE TABLE turns(seq INTEGER, sessionKey TEXT, messageId TEXT, prompt TEXT, wakeId TEXT, status TEXT);
+      INSERT INTO turns VALUES (1, 'fixture', 'fixture', 'read /private-fixture', NULL, 'queued');
+      """)
+
+    plan_log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert PathNotes.handle_cast({:enqueued, 1}, state) == {:noreply, state}
+
+        assert PathNotes.claimed(db, %{
+                 seq: 1,
+                 session_key: "fixture",
+                 message_id: "fixture",
+                 prompt: "read /private-fixture",
+                 wake_id: nil
+               }) == nil
+      end)
+
+    assert plan_log =~ "could not be started for enqueued turn (MatchError: no such table)"
+    assert plan_log =~ "could not be planned for claimed turn (MatchError: no such table)"
+    refute plan_log =~ "private-fixture"
+    refute plan_log =~ "no such table:"
+  end
+
+  @tag :tmp_dir
+  test "cleanup keeps safe command failures when a forgotten check reports late", %{tmp_dir: dir} do
+    executable = Path.join(dir, "kill")
+    File.write!(executable, "#!/bin/sh\nprintf '%s\\n' 'private-command-output'\nexit 27\n")
+    File.chmod!(executable, 0o700)
+
+    state = %{tracked: %{}}
+    started = {:started, {1, "fixture", "/private-fixture"}, 1_234}
+    old_path = System.get_env("PATH")
+
+    try do
+      System.put_env("PATH", dir)
+      assert System.find_executable("kill") == executable
+
+      status_log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert PathNotes.handle_info(started, state) == {:noreply, state}
+        end)
+
+      assert status_log =~ "process cleanup failed (exit status 27)"
+      refute status_log =~ "private-command-output"
+
+      File.rm!(executable)
+      assert System.find_executable("kill") == nil
+
+      launch_log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert PathNotes.handle_info(started, state) == {:noreply, state}
+        end)
+
+      assert launch_log =~ "process cleanup could not run (enoent)"
+      refute launch_log =~ "private-fixture"
+    after
+      if old_path, do: System.put_env("PATH", old_path), else: System.delete_env("PATH")
+    end
+  end
+
   describe "check lifecycle" do
     setup do
       db = start_supervised!({DB, path: ":memory:", name: :path_notes_lifecycle_db})
