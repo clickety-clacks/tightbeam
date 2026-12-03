@@ -3682,9 +3682,9 @@ defmodule Tightbeam.HarnessHealth do
         case Txn.q(
                txn,
                """
-               SELECT child.spawnedBy,parent.ownerUserId,parent.state,parent.harness,parent.host
+               SELECT parent.sessionKey,parent.ownerUserId,parent.state,parent.harness,parent.host
                FROM sessions child
-               LEFT JOIN sessions parent ON parent.sessionKey=child.spawnedBy
+               LEFT JOIN sessions parent ON parent.sessionKey=#{Org.current_parent_sql("child")}
                WHERE child.sessionKey=?1
                """,
                [session]

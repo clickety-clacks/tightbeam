@@ -8,6 +8,7 @@ defmodule Tightbeam.AdapterCoordinatorTest do
     CommandEdge,
     DB,
     EventLog,
+    Harness,
     HarnessProcess,
     HarnessProcessCensus
   }
@@ -2782,8 +2783,8 @@ defmodule Tightbeam.AdapterCoordinatorTest do
 
   test "a slow adapter close leaves other keys available for checkout", ctx do
     coordinator = start_fake_coordinator(ctx, :independent_close_coordinator, :pi)
-    key_a = Tightbeam.Placement.pi_session_adapter_key("first", "testhost")
-    key_b = Tightbeam.Placement.pi_session_adapter_key("second", "testhost")
+    key_a = Harness.session_adapter_key(Harness.Pi, "first", "testhost")
+    key_b = Harness.session_adapter_key(Harness.Pi, "second", "testhost")
 
     assert {:ok, adapter_a, 1} = AdapterCoordinator.adapter_for(coordinator, key_a)
     await_ready!(coordinator, key_a)
@@ -2838,9 +2839,9 @@ defmodule Tightbeam.AdapterCoordinatorTest do
   test "shared Pi close starts each worker close and holds new worker checkout", ctx do
     coordinator = start_fake_coordinator(ctx, :shared_pi_close_coordinator, :pi)
     parent = {:pi, "shared", "testhost"}
-    first = Tightbeam.Placement.pi_session_adapter_key("first", "testhost")
-    second = Tightbeam.Placement.pi_session_adapter_key("second", "testhost")
-    fresh = Tightbeam.Placement.pi_session_adapter_key("fresh", "testhost")
+    first = Harness.session_adapter_key(Harness.Pi, "first", "testhost")
+    second = Harness.session_adapter_key(Harness.Pi, "second", "testhost")
+    fresh = Harness.session_adapter_key(Harness.Pi, "fresh", "testhost")
 
     assert {:ok, adapter, 1} = AdapterCoordinator.adapter_for(coordinator, first)
     assert {:ok, other, 1} = AdapterCoordinator.adapter_for(coordinator, second)
@@ -2868,8 +2869,8 @@ defmodule Tightbeam.AdapterCoordinatorTest do
   test "a deferred shared Pi close waits for a newly admitted child's close", ctx do
     coordinator = start_fake_coordinator(ctx, :deferred_pi_close_coordinator, :pi)
     parent = {:pi, "shared", "testhost"}
-    first = Tightbeam.Placement.pi_session_adapter_key("first", "testhost")
-    fresh = Tightbeam.Placement.pi_session_adapter_key("fresh", "testhost")
+    first = Harness.session_adapter_key(Harness.Pi, "first", "testhost")
+    fresh = Harness.session_adapter_key(Harness.Pi, "fresh", "testhost")
     fresh_name = AdapterCoordinator.key_name(fresh)
 
     assert {:ok, adapter, 1} = AdapterCoordinator.adapter_for(coordinator, first)
@@ -3007,7 +3008,7 @@ defmodule Tightbeam.AdapterCoordinatorTest do
          adapter_sup: ctx.sup,
          adapter_context: fn _ -> [] end,
          adapter_opts: fn key, _ ->
-           {:ok, session_key} = Tightbeam.Placement.pi_session_key(key)
+           {:session, session_key} = Harness.adapter_key_scope(key)
            child_pid_file = Path.join(ctx.test_dir, session_key <> ".child-pid")
 
            [
@@ -3025,8 +3026,8 @@ defmodule Tightbeam.AdapterCoordinatorTest do
          name: :pi_session_process_group_coordinator}
       )
 
-    key_a = Tightbeam.Placement.pi_session_adapter_key("session-a", "testhost")
-    key_b = Tightbeam.Placement.pi_session_adapter_key("session-b", "testhost")
+    key_a = Harness.session_adapter_key(Harness.Pi, "session-a", "testhost")
+    key_b = Harness.session_adapter_key(Harness.Pi, "session-b", "testhost")
 
     assert {:ok, adapter_a, 1} = AdapterCoordinator.adapter_for(coordinator, key_a)
     assert {:ok, adapter_b, 1} = AdapterCoordinator.adapter_for(coordinator, key_b)
@@ -3509,7 +3510,7 @@ defmodule Tightbeam.AdapterCoordinatorTest do
       start_fake_coordinator(ctx, :pi_readiness_only_coordinator, :pi)
 
     placement_key = {:pi, "shared", "testhost"}
-    worker_key = Tightbeam.Placement.pi_session_adapter_key(session_row_key, "testhost")
+    worker_key = Harness.session_adapter_key(Harness.Pi, session_row_key, "testhost")
 
     assert {:ok, readiness_adapter, 1} =
              AdapterCoordinator.adapter_for(coordinator, placement_key)
@@ -3531,8 +3532,8 @@ defmodule Tightbeam.AdapterCoordinatorTest do
     File.write!(path, @fake)
 
     placement_key = {:pi, "shared", "testhost"}
-    worker_key = Tightbeam.Placement.pi_session_adapter_key("session-a", "testhost")
-    blocked_worker_key = Tightbeam.Placement.pi_session_adapter_key("session-b", "testhost")
+    worker_key = Harness.session_adapter_key(Harness.Pi, "session-a", "testhost")
+    blocked_worker_key = Harness.session_adapter_key(Harness.Pi, "session-b", "testhost")
 
     coordinator =
       start_supervised!(

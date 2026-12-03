@@ -3,6 +3,8 @@
 # R41 executable reality-smoke. The coordinator supplies the disposable
 # template and host; absence is a named blocker rather than a false pass.
 
+Code.require_file("../test/support/load_client_e2e.exs", __DIR__)
+
 defmodule WorkItemBodySmoke do
   alias Tightbeam.ClientE2E.LegGateway
   alias Tightbeam.{DB, Schema}

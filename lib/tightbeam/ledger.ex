@@ -18,9 +18,10 @@ defmodule Tightbeam.Ledger do
   """
 
   alias Tightbeam.{DB, FeatureFlags, HarnessHealth, Org, QueuedMessageSuppression}
-  alias Tightbeam.TurnLifecycle
+  alias Tightbeam.{NoticeTransition, TurnLifecycle}
   alias Tightbeam.DB.Txn
   alias Tightbeam.Firehose.Publisher
+
   @default_callbacks Application.compile_env!(:tightbeam, :ledger_callbacks)
 
   require Logger
@@ -235,7 +236,7 @@ defmodule Tightbeam.Ledger do
           Txn.q(txn, "UPDATE ephemeral_sessions SET turnUsed=1 WHERE sessionKey=?1", [session_key])
 
       if wake_id = Map.get(attrs, :wake_id) do
-        Txn.q(txn, "UPDATE wakes SET deliveredTurnSeq=?2 WHERE wakeId=?1", [wake_id, seq])
+        NoticeTransition.apply_in_txn(txn, :record_delivery, [wake_id, seq])
         Tightbeam.HarnessRecoveryNotice.sync_attempt_turn_in_txn(txn, wake_id)
       end
 
@@ -1368,6 +1369,12 @@ defmodule Tightbeam.Ledger do
   defp unclaimable_error(:session_retired),
     do: "unclaimable: the session retired before this turn was claimed"
 
+  defp ledger_callback!(name) do
+    :tightbeam
+    |> Application.get_env(:ledger_callbacks, @default_callbacks)
+    |> Keyword.fetch!(name)
+  end
+
   @doc """
   Exactly-one durable terminal transition (CAS). Returns :ok if this caller
   won the transition, :already_terminal otherwise.
@@ -1378,19 +1385,22 @@ defmodule Tightbeam.Ledger do
     {measurer, measure} = ledger_callback!(:measure_finish)
 
     won =
-      apply(measurer, measure, [db, fn ->
-        {:ok, won} =
-          DB.transaction_then(
-            db,
-            fn txn -> finish_in_txn(txn, seq, terminal, error, opts) end,
-            fn txn, won ->
-              Tightbeam.Wakes.row_commit_in_txn(txn, [])
-              won
-            end
-          )
+      apply(measurer, measure, [
+        db,
+        fn ->
+          {:ok, won} =
+            DB.transaction_then(
+              db,
+              fn txn -> finish_in_txn(txn, seq, terminal, error, opts) end,
+              fn txn, won ->
+                Tightbeam.Wakes.row_commit_in_txn(txn, [])
+                won
+              end
+            )
 
-        won
-      end])
+          won
+        end
+      ])
 
     if won, do: :ok, else: :already_terminal
   end
@@ -1597,7 +1607,10 @@ defmodule Tightbeam.Ledger do
         recover_running_turn(db, "seq = ?1", [seq], retry_interrupted_notices?)
       rescue
         error ->
-          Logger.warning("turn #{seq} recovery unresolved: #{Exception.message(error)}")
+          Logger.warning(
+            "turn #{seq} recovery unresolved: #{Tightbeam.ErrorDiagnostic.log_summary(:error, error)}"
+          )
+
           []
       end
     end)
@@ -2119,12 +2132,6 @@ defmodule Tightbeam.Ledger do
 
     Tightbeam.Ephemeral.retire_turn_in_txn(txn, seq)
     Tightbeam.PathNotes.terminal_in_txn(txn, seq)
-  end
-
-  defp ledger_callback!(name) do
-    :tightbeam
-    |> Application.get_env(:ledger_callbacks, @default_callbacks)
-    |> Keyword.fetch!(name)
   end
 
   defp ledger_callback(name, args) do

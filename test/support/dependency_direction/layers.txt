@@ -8,10 +8,13 @@ kernel Tightbeam.EventLog
 kernel Tightbeam.Id
 kernel Tightbeam.Idempotency
 kernel Tightbeam.Keyset
+kernel Tightbeam.NoticeProgress
+kernel Tightbeam.NoticeTransition
 kernel Tightbeam.RecordEvents
 kernel Tightbeam.RecordEvents.ShapeError
 kernel Tightbeam.Schema
 kernel Tightbeam.Schema.RouteIdentifiers
+kernel Tightbeam.SessionStore
 core Tightbeam
 core Tightbeam.AttachmentDelivery
 core Tightbeam.BuildStamp
@@ -34,7 +37,6 @@ core Tightbeam.LaneManager
 core Tightbeam.Ledger
 core Tightbeam.Model
 core Tightbeam.NoticeBatcher
-core Tightbeam.NoticeProgress
 core Tightbeam.NoticeSubmission
 core Tightbeam.Origin
 core Tightbeam.PathNotes
@@ -77,6 +79,7 @@ coordination Tightbeam.Assignments
 coordination Tightbeam.AttestEvidence
 coordination Tightbeam.AttestFileCheck
 coordination Tightbeam.CoordinatorHoldDecisions
+coordination Tightbeam.CronWake
 coordination Tightbeam.DeliveryResponsibilities
 coordination Tightbeam.Dispatch
 coordination Tightbeam.DispatchAudit
@@ -93,6 +96,7 @@ coordination Tightbeam.Roles
 coordination Tightbeam.SessionPoAssociations
 coordination Tightbeam.WaitLinks
 coordination Tightbeam.WaitReason
+coordination Tightbeam.WorkItemCoverage
 coordination Tightbeam.WorkItemIndicators
 coordination Tightbeam.WorkItemSummary
 coordination Tightbeam.WorkItemWaits
@@ -108,7 +112,6 @@ policy Tightbeam.Capacity.ReadPolicy
 policy Tightbeam.Capacity.Summary
 policy Tightbeam.Containment
 policy Tightbeam.CriticalLeases
-policy Tightbeam.CronWake
 policy Tightbeam.DeployReadiness
 policy Tightbeam.DiagnosticExpiry
 policy Tightbeam.Diagnostics
@@ -194,15 +197,8 @@ edges Tightbeam.Acp.ContextUsage
 edges Tightbeam.AdapterCoordinator
 edges Tightbeam.AdapterHealthSnapshot
 edges Tightbeam.Assets
-edges Tightbeam.ClientE2E
-edges Tightbeam.ClientE2E.Journeys
-edges Tightbeam.ClientE2E.LegGateway
-edges Tightbeam.ClientE2E.Provenance
-edges Tightbeam.ClientE2E.RunPackage
-edges Tightbeam.ClientE2E.Scorecard
-edges Tightbeam.ClientE2E.SimClient
-edges Tightbeam.ClientE2E.Substrate
-edges Tightbeam.ClientE2E.WS
+edges Tightbeam.Capacity.Collector
+edges Tightbeam.Capacity.Service
 edges Tightbeam.Credentials
 edges Tightbeam.Devices
 edges Tightbeam.Firehose

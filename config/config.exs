@@ -16,6 +16,7 @@ config :tightbeam, :account_fence_probe_callbacks,
   complete_park: {Tightbeam.HarnessProcess, :complete_proven_park_in_txn},
   resume_queued: {Tightbeam.HarnessProcess, :resume_queued_in_txn}
 
+
 # Compaction uses the host's existing gateway ACP access. The selected model
 # must be offered in the exact host/harness catalog and cheaper than the source.
 config :tightbeam, :harness_switch_context_enabled, true
@@ -76,6 +77,13 @@ config :tightbeam, :harness_switch_context, %{
     }
   ]
 }
+
+config :tightbeam, :db_owner_adapters,
+  transaction_followups: Tightbeam.Recognition,
+  audit_worker: Tightbeam.DispatchAudit,
+  owner_registrations: [Tightbeam.DispatchAudit, Tightbeam.Recognition, Tightbeam.FilingRemedy]
+
+config :tightbeam, :db_admission_adapter, Tightbeam.LiveBaseAdmission
 
 if config_env() == :test do
   import_config "test.exs"

@@ -67,6 +67,7 @@ defmodule Tightbeam.Acp.Adapter do
     :launch_identity_status,
     :identity_hooks,
     :managed_antigravity_identity,
+    :antigravity_destination,
     identity_sessions: %{},
     permission_origins: %{},
     reopen_method: {:ok, "session/load"},
@@ -526,6 +527,15 @@ defmodule Tightbeam.Acp.Adapter do
 
   defp launch_command!(:antigravity, opts) do
     case Keyword.fetch(opts, :antigravity_cli) do
+      {:ok, %{destination: destination} = config} when is_binary(destination) ->
+        db = Keyword.get(opts, :db, DB)
+        expected = Antigravity.satellite_command(config)
+
+        case HarnessProcess.verify_satellite_launch(db, opts, "antigravity", expected, destination) do
+          {:ok, command} -> {command, []}
+          {:error, reason} -> raise ArgumentError, "Antigravity CLI launch refused: #{reason}"
+        end
+
       {:ok, %{binary: binary, home: home, cli_bin: cli_bin}} ->
         with {:ok, launch} <- Antigravity.interactive_cli_launch(binary, home, cli_bin),
              {:ok, command} <- checked_managed_command(opts, launch[:cmd]) do
@@ -631,6 +641,7 @@ defmodule Tightbeam.Acp.Adapter do
       preserve_native_policy: preserve_native_policy,
       identity_hooks: opts[:identity_hooks],
       managed_antigravity_identity: get_in(opts, [:antigravity_cli, :home]),
+      antigravity_destination: get_in(opts, [:antigravity_cli, :destination]),
       harness: harness,
       cwd: Keyword.fetch!(opts, :cwd),
       stderr_path: stderr_path,
@@ -1196,6 +1207,18 @@ defmodule Tightbeam.Acp.Adapter do
     end
   end
 
+  defp session_identity(
+         %{harness: :antigravity, managed_antigravity_identity: home, antigravity_destination: dest},
+         cwd,
+         guidance
+       )
+       when is_binary(home) and is_binary(dest) and is_binary(guidance) do
+    digest = Antigravity.identity_digest(guidance)
+
+    with :ok <- Antigravity.Target.identity(dest, home, "project", cwd, digest, guidance),
+         do: {:ok, cwd}
+  end
+
   defp session_identity(%{harness: :antigravity, managed_antigravity_identity: home}, cwd, guidance)
        when is_binary(home) and is_binary(guidance) do
     with :ok <- Antigravity.project_identity(home, cwd, guidance), do: {:ok, cwd}
@@ -1221,7 +1244,13 @@ defmodule Tightbeam.Acp.Adapter do
     with cwd when is_binary(cwd) <- state.identity_sessions[sid],
          current when is_function(current, 0) <- opts[:served_identity_digest],
          digest when is_binary(digest) <- read_identity_digest(current) do
-      Antigravity.check_identity_wiring(cwd, antigravity_identity_wiring(state, cwd), digest)
+      case state.antigravity_destination do
+        dest when is_binary(dest) ->
+          Antigravity.Target.identity(dest, state.managed_antigravity_identity, "check", cwd, digest)
+
+        nil ->
+          Antigravity.check_identity_wiring(cwd, antigravity_identity_wiring(state, cwd), digest)
+      end
     else
       _ -> {:error, :antigravity_identity_hook_unverified}
     end

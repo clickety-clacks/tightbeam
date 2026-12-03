@@ -422,8 +422,8 @@ defmodule Mix.Tasks.Tightbeam.Doctor do
 
       unverifiable_credential?(reason) ->
         "Not a credential verdict — do not re-onboard on the strength of this row. " <>
-          "Verify for real with Tightbeam.ClientE2E.preflight/2 for #{harness} " <>
-          "against this base_dir, or read the running gateway's catalog."
+          "Read the running gateway's catalog for #{harness}, or run the checkout " <>
+          "smoke preflight described in docs/SMOKE.md against this base_dir."
 
       match?({:unavailable, {:terminal_credential_failure, _}}, reason) ->
         "Follow the terminal credential capacity statement below."
