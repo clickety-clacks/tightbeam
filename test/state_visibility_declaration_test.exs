@@ -35,6 +35,41 @@ defmodule Tightbeam.StateVisibilityDeclarationTest do
     end
   end
 
+  test "an additional admin class is admitted and dispatched by the production module" do
+    # Compile the production StateVisibility source under another name, with
+    # its declaration read replaced by one that adds an admin class. Restoring
+    # hand-written per-class dispatch makes the new class raise here.
+    source = File.read!(Path.expand("../lib/tightbeam/state_visibility.ex", __DIR__))
+    probe = :"Elixir.Tightbeam.StateVisibilityProbe#{System.unique_integer([:positive])}"
+
+    declaration =
+      StateResourceContract.admin_visibility()
+      |> Map.put("host.renamed", :host_visible?)
+      |> inspect()
+
+    probe_source =
+      source
+      |> String.replace(
+        "defmodule Tightbeam.StateVisibility do",
+        "defmodule #{inspect(probe)} do"
+      )
+      |> String.replace("Tightbeam.StateResourceContract.admin_visibility()", declaration)
+
+    refute probe_source == source
+    [{^probe, _bytecode}] = Code.compile_string(probe_source, "state_visibility_probe.ex")
+
+    on_exit(fn ->
+      :code.purge(probe)
+      :code.delete(probe)
+    end)
+
+    assert probe.visible?(nil, %{"class" => "host.renamed"}, "user_probe", false) ==
+             Tightbeam.StateVisibility.host_visible?(false)
+
+    assert probe.visible?(nil, %{"class" => "host.registered"}, "user_probe", false) ==
+             Tightbeam.StateVisibility.host_visible?(false)
+  end
+
   test "the admin dispatch is the replaced one, class by class" do
     assert StateResourceContract.admin_visibility() == %{
              "config.updated" => :config_visible?,
