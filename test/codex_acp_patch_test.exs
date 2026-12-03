@@ -366,7 +366,12 @@ defmodule Tightbeam.HarnessAdapterPatchTest do
     source = ClaudeFoldedPrompt.fixture()
     File.mkdir_p!(Path.dirname(binary))
     File.mkdir_p!(Path.dirname(bundle))
-    File.write!(Path.join(package, "package.json"), JSON.encode!(%{"version" => "0.81.0"}))
+
+    File.write!(
+      Path.join(package, "package.json"),
+      JSON.encode!(%{"version" => Claude.adapter_version()})
+    )
+
     File.write!(bundle, source)
     File.chmod!(bundle, 0o751)
     File.ln_s!(bundle, binary)
