@@ -8449,6 +8449,7 @@ mod tests {
                 "config",
                 "decision-request",
                 "decision-requests",
+                "decision-watch",
                 "dispatch",
                 "setup",
                 "doctor",
