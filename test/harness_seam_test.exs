@@ -90,9 +90,11 @@ defmodule Tightbeam.HarnessSeamTest do
     refute File.exists?(Path.join(base_dir, "auth"))
   end
 
-  test "literal scan passes, fails on reintroduction, and cache and route share the projection" do
-    scan_root = Path.join(System.tmp_dir!(), "harness-seam-scan")
-
+  @tag :tmp_dir
+  test "literal scan passes, fails on reintroduction, and cache and route share the projection",
+       %{
+         tmp_dir: scan_root
+       } do
     Enum.each(
       [
         "lib",
@@ -100,7 +102,9 @@ defmodule Tightbeam.HarnessSeamTest do
         "scripts",
         "cli/src",
         "docs/SMOKE.md",
+        "priv/harness_registry.json",
         "priv/provider_literal_sites.txt",
+        "test/fixtures/harness_seam_legacy_literals.tsv",
         "test/support/client_e2e.ex",
         "test/support/client_e2e",
         "test/harness_conformance_test.exs"
@@ -114,14 +118,36 @@ defmodule Tightbeam.HarnessSeamTest do
 
     scan = Path.join(scan_root, "scripts/check_harness_seam.sh")
 
-    assert {"", 0} =
-             System.cmd(scan, [], cd: scan_root, stderr_to_stdout: true)
+    assert {"", 0} = run_harness_scan(scan, scan_root)
 
-    probe = Path.join(scan_root, "lib/tightbeam/harness_literal_probe.ex")
+    probe_path = "lib/tightbeam/harness_literal_probe.ex"
+    probe = Path.join(scan_root, probe_path)
+    registry_path = Path.join(scan_root, "priv/harness_registry.json")
+    registry = JSON.decode!(File.read!(registry_path))
+
+    # Exercise occurrence counts even if the repository inventory shrinks to zero.
+    baseline_path = Path.join(scan_root, "test/fixtures/harness_seam_legacy_literals.tsv")
+    baseline = File.read!(baseline_path)
+    name = hd(registry)["wire_name"]
+    line = ~s(@value "#{name}")
+    baseline_row = Enum.join([probe_path, name, line], "\t")
+    File.write!(baseline_path, baseline <> baseline_row <> "\n")
+
+    assert {output, 1} = run_harness_scan(scan, scan_root)
+    assert output == "stale harness identity baseline entry: #{baseline_row}\n"
+
+    File.write!(probe, "#{line}\n")
+    assert {"", 0} = run_harness_scan(scan, scan_root)
+
+    File.write!(probe, "#{line}\n#{line}\n")
+    assert {output, 1} = run_harness_scan(scan, scan_root)
+    assert output == "new harness identity literal: #{baseline_row}\n"
+
+    File.write!(baseline_path, baseline)
+
     File.write!(probe, ~s(defmodule Tightbeam.HarnessLiteralProbe, do: @value "CODEX_HOME"\n))
 
-    assert {_output, 1} =
-             System.cmd(scan, [], cd: scan_root, stderr_to_stdout: true)
+    assert {_output, 1} = run_harness_scan(scan, scan_root)
 
     File.rm!(probe)
 
@@ -136,8 +162,30 @@ defmodule Tightbeam.HarnessSeamTest do
       """
     )
 
-    assert {_output, 1} =
-             System.cmd(scan, [], cd: scan_root, stderr_to_stdout: true)
+    assert {_output, 1} = run_harness_scan(scan, scan_root)
+
+    File.rm!(probe)
+
+    # A future registration can have different wire and atom names.
+    registry = registry ++ [%{"id" => "added_id", "wire_name" => "added-wire-name"}]
+    File.write!(registry_path, JSON.encode!(registry))
+
+    injected =
+      registry
+      |> Enum.flat_map(fn %{"id" => id, "wire_name" => name} ->
+        [{name, ~s(@wire_name "#{name}")}, {id, "@adapter_id :#{id}"}]
+      end)
+      |> Enum.uniq()
+      |> Enum.map(fn {name, line} -> {line, Enum.join([probe_path, name, line], "\t")} end)
+
+    File.write!(probe, Enum.map_join(injected, "\n", &elem(&1, 0)))
+
+    assert {output, 1} = run_harness_scan(scan, scan_root)
+
+    expected_additions =
+      Enum.map(injected, fn {_source, hit} -> "new harness identity literal: #{hit}" end)
+
+    assert Enum.sort(String.split(output, "\n", trim: true)) == Enum.sort(expected_additions)
 
     File.rm!(probe)
 
@@ -175,6 +223,9 @@ defmodule Tightbeam.HarnessSeamTest do
                cd: scan_root
              )
   end
+
+  defp run_harness_scan(scan, scan_root),
+    do: System.cmd(scan, [], cd: scan_root, stderr_to_stdout: true)
 
   test "claude has no compiled model allowlist or manual catalog filter" do
     source = File.read!(Path.join(File.cwd!(), "lib/tightbeam/harness/claude.ex"))

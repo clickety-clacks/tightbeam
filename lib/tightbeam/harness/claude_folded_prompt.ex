@@ -88,9 +88,9 @@ defmodule Tightbeam.Harness.ClaudeFoldedPrompt do
 
     command = "node -e " <> Support.shell_quote(script)
 
-    case target.sh.(Support.catalog_probe_argv(target.host_config.ssh, command)) do
-      {_output, 0} -> {:ok, detail <> "; claude adapter patched"}
-      {output, _} -> {:error, %{code: "host_unready", message: String.trim(output)}}
-    end
+    target.host_config.ssh
+    |> Support.catalog_probe_argv(command)
+    |> then(target.sh)
+    |> AdapterPatch.remote_result(detail, "claude")
   end
 end

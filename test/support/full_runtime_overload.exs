@@ -2,9 +2,27 @@ alias Tightbeam.{Boot, DB, Harness}
 
 [payload, base | options] = System.argv()
 recovery_probe? = options == ["record-recovery"]
-store_refusal? = options == ["shared-store-refusal"]
 owner_restart? = options == ["database-owner-restart"]
-true = options == [] or recovery_probe? or store_refusal? or owner_restart?
+database_refusal? = options == ["database-admission-refusal"]
+catalog_refusal? = options == ["catalog-publication-refusal"]
+
+epoch_refusal =
+  case options do
+    ["shared-store-refusal"] ->
+      {"SELECT RAISE(ABORT, 'fixture shared epoch write unavailable')",
+       "fixture shared epoch write unavailable"}
+
+    ["sqlite-prepare-refusal"] ->
+      {"INSERT INTO fixture_missing_epoch_table VALUES (1)", "fixture_missing_epoch_table"}
+
+    _ ->
+      nil
+  end
+
+true =
+  options == [] or recovery_probe? or owner_restart? or database_refusal? or catalog_refusal? or
+    epoch_refusal != nil
+
 true = Path.expand(payload) == Path.expand(Application.app_dir(:tightbeam))
 arena = Path.expand(base)
 ^arena = System.fetch_env!("TIGHTBEAM_BASE_DIR") |> Path.expand()
@@ -25,13 +43,15 @@ false = File.exists?(base)
 recovery = if recovery_probe?, do: Tightbeam.GatewayRecoveryFixture.seed!(db)
 
 epochs_before =
-  if store_refusal? do
+  if epoch_refusal do
     # Every boot must commit a shared epoch before it can run business recovery.
     # This disposable trigger refuses only that shared write.
+    {trigger_statement, _cause} = epoch_refusal
+
     :ok =
       DB.execute(db, """
       CREATE TRIGGER fixture_unavailable_epoch BEFORE INSERT ON boot_epochs
-      BEGIN SELECT RAISE(ABORT, 'fixture shared epoch write unavailable'); END
+      BEGIN #{trigger_statement}; END
       """)
 
     {:ok, epochs} = DB.query(db, "SELECT epoch, cleanShutdownAt FROM boot_epochs ORDER BY epoch")
@@ -112,13 +132,59 @@ arena_tmp = Path.join(arena, "tmp")
 File.mkdir_p!(arena_tmp)
 System.put_env("TMPDIR", arena_tmp)
 
-if store_refusal? do
+if database_refusal? do
+  Application.put_env(:tightbeam, :live_base_guard, unexpected: true)
+  Process.flag(:trap_exit, true)
+
+  {:error, {:shutdown, {:failed_to_start_child, DB, {%ArgumentError{message: cause}, _stack}}}} =
+    Tightbeam.Application.start(:normal, [])
+
+  "guard inputs accept only an exact transition" = cause
+  nil = Process.whereis(Tightbeam.RuntimeSupervisor)
+  false = File.exists?(Path.join(base, "gateway.json"))
+  IO.puts("gateway recovery: supervisor reported database admission refusal")
+  System.halt(0)
+end
+
+if catalog_refusal? do
+  absent = Path.join(base, "missing-catalog-directory")
+
+  try do
+    Tightbeam.StartupPhase.run(:publish_harness_catalog, fn ->
+      Boot.write_harnesses!(absent, "[]")
+    end)
+
+    raise "expected catalog write refusal"
+  rescue
+    error in File.Error ->
+      true = error.action =~ "write"
+      true = String.starts_with?(error.path, Path.join(absent, "harnesses.json"))
+  end
+
+  catalog = Path.join(base, "harnesses.json")
+  File.rm!(catalog)
+  File.mkdir!(catalog)
+  Process.flag(:trap_exit, true)
+
+  {:error,
+   {:shutdown, {:failed_to_start_child, Boot, {:EXIT, {%File.RenameError{} = refusal, _stack}}}}} =
+    Tightbeam.Application.start(:normal, [])
+
+  ^catalog = refusal.destination
+  nil = Process.whereis(Tightbeam.RuntimeSupervisor)
+  false = File.exists?(Path.join(base, "gateway.json"))
+  IO.puts("gateway recovery: supervisor reported catalog rename refusal")
+  System.halt(0)
+end
+
+if epoch_refusal do
   Process.flag(:trap_exit, true)
 
   {:error, {:shutdown, {:failed_to_start_child, Boot, failure}}} =
     Tightbeam.Application.start(:normal, [])
 
-  true = inspect(failure) =~ "fixture shared epoch write unavailable"
+  {_statement, cause} = epoch_refusal
+  true = inspect(failure) =~ cause
 
   for name <- [Tightbeam.RuntimeSupervisor, Tightbeam.LaneManager, DB],
       do: nil = Process.whereis(name)
@@ -236,6 +302,41 @@ http_ok = fn -> http_ok_at.(port) end
 http_ok.()
 
 if owner_restart? do
+  alias Tightbeam.{LaneManager, Ledger}
+
+  state = fn seq ->
+    {:ok, [[status]]} = DB.query(DB, "SELECT status FROM turns WHERE seq=?1", [seq])
+    status
+  end
+
+  wait_for_status = fn wait, seq, status, deadline ->
+    observed = state.(seq)
+
+    if observed != status do
+      assert System.monotonic_time(:millisecond) < deadline,
+             "turn remained #{observed} instead of reaching #{status}"
+
+      Process.sleep(20)
+      wait.(wait, seq, status, deadline)
+    end
+  end
+
+  enqueue = fn message ->
+    {:ok, seq} =
+      Ledger.enqueue(DB, %{
+        session_key: key,
+        message_id: message,
+        origin: "user:recovery-admin",
+        prompt: message
+      })
+
+    seq
+  end
+
+  abandoned = enqueue.("Abandoned by the database restart")
+  assert {:ok, %{seq: ^abandoned}} = Ledger.claim_next(DB, key, "prior-lane-owner")
+  epoch_query = "SELECT epoch, cleanShutdownAt FROM boot_epochs ORDER BY epoch"
+  assert {:ok, epochs} = DB.query(DB, epoch_query)
   owner = Process.whereis(DB)
   runtime_monitor = Process.monitor(runtime)
   Process.exit(owner, :kill)
@@ -256,6 +357,77 @@ if owner_restart? do
   assert is_pid(replacement_listener) and replacement_listener != listener
   {:ok, {_address, replacement_port}} = ThousandIsland.listener_info(replacement_listener)
   http_ok_at.(replacement_port)
+
+  assert {:ok, ^epochs} = DB.query(DB, epoch_query)
+
+  wait_for_status.(
+    wait_for_status,
+    abandoned,
+    "failed_unknown",
+    System.monotonic_time(:millisecond) + 15_000
+  )
+
+  coordinator = replacement_children[Tightbeam.AdapterCoordinator]
+  :ok = :sys.suspend(coordinator, 5_000)
+
+  live =
+    try do
+      seq = enqueue.("Keep this turn running through the lane manager restart")
+      :ok = LaneManager.ensure_lane(key)
+
+      wait_for_status.(
+        wait_for_status,
+        seq,
+        "running",
+        System.monotonic_time(:millisecond) + 15_000
+      )
+
+      assert [{lane, _}] = Registry.lookup(Tightbeam.LaneRegistry, key)
+      assert %{current_seq: ^seq, task_pid: task} = :sys.get_state(lane, 5_000)
+      assert is_pid(task) and Process.alive?(task)
+
+      manager = replacement_children[LaneManager]
+      monitor = Process.monitor(manager)
+      Process.exit(manager, :kill)
+      assert_receive {:DOWN, ^monitor, :process, ^manager, :killed}, 5_000
+
+      deadline = System.monotonic_time(:millisecond) + 5_000
+
+      wait_for_manager = fn wait ->
+        case Process.whereis(LaneManager) do
+          pid when is_pid(pid) and pid != manager ->
+            pid
+
+          _ ->
+            assert System.monotonic_time(:millisecond) < deadline, "lane manager did not restart"
+            Process.sleep(20)
+            wait.(wait)
+        end
+      end
+
+      next_manager = wait_for_manager.(wait_for_manager)
+
+      assert {LaneManager, ^next_manager, :worker, _} =
+               List.keyfind(Supervisor.which_children(replacement), LaneManager, 0)
+
+      assert [{^lane, _}] = Registry.lookup(Tightbeam.LaneRegistry, key)
+      assert %{current_seq: ^seq, task_pid: ^task} = :sys.get_state(lane, 5_000)
+      assert Process.alive?(task)
+      assert state.(seq) == "running"
+      assert Process.whereis(DB) == restarted[DB]
+      assert {:ok, ^epochs} = DB.query(DB, epoch_query)
+      http_ok_at.(replacement_port)
+      seq
+    after
+      :ok = :sys.resume(coordinator, 5_000)
+    end
+
+  wait_for_status.(
+    wait_for_status,
+    live,
+    "delivered",
+    System.monotonic_time(:millisecond) + 15_000
+  )
 
   :ok = Tightbeam.TestSupport.OperatorAskFixture.ensure_work_item!(DB, "recovery-admin")
   work_item_id = Tightbeam.TestSupport.OperatorAskFixture.work_item("recovery-admin")

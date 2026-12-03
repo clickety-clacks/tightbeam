@@ -27,37 +27,14 @@ defmodule Tightbeam.Org do
 
   @doc "Current lineage parent, with immutable spawning provenance as the fallback."
   def current_parent(db, session_key) do
-    case DB.query(db, "SELECT #{current_parent_sql("s")} FROM sessions s WHERE s.sessionKey=?1", [
-           session_key
-         ]) do
+    case SessionStore.query_current_parent(db, session_key) do
       {:ok, [[parent]]} -> parent
       {:ok, []} -> nil
     end
   end
 
   @doc false
-  # SQL consumers (including recursive authority queries) use the same resolver.
-  # The alias is source-owned SQL, never caller input.
-  # Keep eventSeq order within each history; writers use createdAt strictly after
-  # both histories so their latest entries can be compared across the two tables.
-  def current_parent_sql(session_alias) do
-    key = "#{session_alias}.sessionKey"
-
-    "COALESCE((CASE WHEN EXISTS (" <>
-      "SELECT 1 FROM session_retirement_parent_moves rm " <>
-      "WHERE rm.childSessionKey=#{key}) THEN CASE WHEN " <>
-      "COALESCE((SELECT rp.createdAt FROM session_reparent_events rp " <>
-      "WHERE rp.childSessionKey=#{key} ORDER BY rp.eventSeq DESC LIMIT 1), -1) > " <>
-      "(SELECT rm.createdAt FROM session_retirement_parent_moves rm " <>
-      "WHERE rm.childSessionKey=#{key} ORDER BY rm.eventSeq DESC LIMIT 1) THEN " <>
-      "(SELECT rp.newCurrentParentSessionKey FROM session_reparent_events rp " <>
-      "WHERE rp.childSessionKey=#{key} ORDER BY rp.eventSeq DESC LIMIT 1) ELSE " <>
-      "(SELECT rm.newCurrentParentSessionKey FROM session_retirement_parent_moves rm " <>
-      "WHERE rm.childSessionKey=#{key} ORDER BY rm.eventSeq DESC LIMIT 1) END ELSE " <>
-      "(SELECT rp.newCurrentParentSessionKey FROM session_reparent_events rp " <>
-      "WHERE rp.childSessionKey=#{key} ORDER BY rp.eventSeq DESC LIMIT 1) END), " <>
-      "#{session_alias}.spawnedBy)"
-  end
+  defdelegate current_parent_sql(session_alias), to: SessionStore
 
   @doc false
   # Historical schema migrations keep the predecessor trigger byte shape; the
@@ -160,26 +137,14 @@ defmodule Tightbeam.Org do
   This projection never changes `spawned_by`, `owner_user_id`, or `current_parent`.
   """
   def topology_parent(db, session_key) do
-    case DB.query(
-           db,
-           "SELECT #{topology_parent_sql("s")} FROM sessions s WHERE s.sessionKey=?1",
-           [
-             session_key
-           ]
-         ) do
+    case SessionStore.query_topology_parent(db, session_key) do
       {:ok, [[parent]]} -> parent
       {:ok, []} -> nil
     end
   end
 
   @doc false
-  # Source-owned alias only, as with current_parent_sql/1. No duplicate stored edge.
-  def topology_parent_sql(session_alias) do
-    main = "('agent:main:clawline:' || #{session_alias}.ownerUserId || ':main')"
-
-    "CASE WHEN #{session_alias}.sessionKey = #{main} THEN NULL " <>
-      "ELSE COALESCE(#{current_parent_sql(session_alias)}, #{main}) END"
-  end
+  defdelegate topology_parent_sql(session_alias), to: SessionStore
 
   @type db :: GenServer.server()
 
@@ -1738,8 +1703,15 @@ defmodule Tightbeam.Org do
       {:ok, token, :clear} ->
         try do
           {:released, release.(prepare.())}
-        after
-          :ok = DB.end_reference_fence(db, token)
+        catch
+          kind, reason ->
+            stacktrace = __STACKTRACE__
+            end_release_fence(db, token, release_failure_class(kind, reason, stacktrace))
+            :erlang.raise(kind, reason, stacktrace)
+        else
+          {:released, result} = released ->
+            end_release_fence(db, token, release_result_class(result))
+            released
         end
 
       {:error, {:referenced, references}} ->
@@ -1749,6 +1721,41 @@ defmodule Tightbeam.Org do
         raise error
     end
   end
+
+  defp release_result_class({:marker_failed, _error}), do: :marker_failed
+  defp release_result_class({:denied, _marker, _error}), do: :denied
+  defp release_result_class(_), do: nil
+
+  defp end_release_fence(db, token, nil), do: :ok = DB.end_reference_fence(db, token)
+
+  defp end_release_fence(db, token, release_class) do
+    :ok = DB.end_reference_fence(db, token)
+  catch
+    kind, reason ->
+      stacktrace = __STACKTRACE__
+      require Logger
+
+      Logger.warning(
+        "release_archetypes: end_reference_fence failed " <>
+          "(cleanup=#{release_failure_class(kind, reason, stacktrace)}, release=#{release_class})"
+      )
+
+      :erlang.raise(kind, reason, stacktrace)
+  end
+
+  defp release_failure_class(:error, reason, stacktrace) do
+    case Exception.normalize(:error, reason, stacktrace) do
+      %{__exception__: true, __struct__: type} when is_atom(type) and type != ErlangError ->
+        if function_exported?(type, :exception, 1) and function_exported?(type, :message, 1),
+          do: type,
+          else: :error
+
+      _ ->
+        :error
+    end
+  end
+
+  defp release_failure_class(kind, _reason, _stacktrace), do: kind
 
   defp archetype_references_in_txn(txn, archetypes) do
     placeholders = Enum.map_join(archetypes, ",", fn _ -> "?" end)

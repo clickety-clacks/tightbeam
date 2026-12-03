@@ -280,9 +280,7 @@ defmodule Tightbeam.AdapterCoordinator do
     Tightbeam.DB.owed_work()
 
     db = Keyword.get(opts, :db, Tightbeam.DB)
-    :ok = Tightbeam.HarnessProcess.ensure_schema(db)
     :ok = Tightbeam.HarnessProcess.reconcile(db)
-    :ok = Tightbeam.CommandExecutions.ensure_schema(db)
     :ok = Tightbeam.CommandExecutions.reconcile(db)
     {:ok, close_supervisor} = Task.Supervisor.start_link()
 
@@ -294,6 +292,7 @@ defmodule Tightbeam.AdapterCoordinator do
       snapshot_publication: true,
       running_model: Keyword.get(opts, :running_model, Tightbeam.RunningModel),
       db: db,
+      harness_process_runner: Keyword.get(opts, :harness_process_runner),
       park_grace_ms: Keyword.get(opts, :park_grace_ms, 10_000),
       backoff_base_ms: Keyword.get(opts, :backoff_base_ms, 1_000),
       load_soft_cap: Application.get_env(:tightbeam, :adapter_load_soft_cap, 3),
@@ -360,7 +359,7 @@ defmodule Tightbeam.AdapterCoordinator do
       {:ok, pending} ->
         results =
           pending
-          |> start_shutdown_tasks(state.db)
+          |> start_shutdown_tasks(state.db, state.harness_process_runner)
           |> Enum.map(fn {key, process_row, task} ->
             result =
               case Task.yield(task, :infinity) do
@@ -421,7 +420,7 @@ defmodule Tightbeam.AdapterCoordinator do
             budget_exhausted_results(pending)
           else
             pending
-            |> start_shutdown_tasks(state.db)
+            |> start_shutdown_tasks(state.db, state.harness_process_runner)
             |> collect_shutdown_results(
               park_deadline,
               settle_start,
@@ -999,22 +998,22 @@ defmodule Tightbeam.AdapterCoordinator do
   # supervisor's 30-second shutdown allowance proportional to the number of
   # adapters, so later keys could never even reach begin_close/2 in a busy
   # gateway shutdown.
-  defp start_shutdown_tasks(pending, db) do
+  defp start_shutdown_tasks(pending, db, runner) do
     Enum.map(pending, fn {key, process_row} ->
       task =
         Task.async(fn ->
-          shutdown_process(db, process_row)
+          shutdown_process(db, process_row, runner)
         end)
 
       {key, process_row, task}
     end)
   end
 
-  defp shutdown_process(_db, :no_launch), do: :ok
+  defp shutdown_process(_db, :no_launch, _runner), do: :ok
 
-  defp shutdown_process(db, row) do
+  defp shutdown_process(db, row, runner) do
     try do
-      Tightbeam.HarnessProcess.park(db, row)
+      Tightbeam.HarnessProcess.park(db, Map.put(row, :command_runner, runner))
     rescue
       error -> {:error, {:exception, error, __STACKTRACE__}}
     catch
@@ -1695,6 +1694,7 @@ defmodule Tightbeam.AdapterCoordinator do
       end
 
     adapter_opts = state.adapter_opts
+    runner = state.harness_process_runner
     adapter_context = state.adapter_context
     db = state.db
 
@@ -1710,7 +1710,8 @@ defmodule Tightbeam.AdapterCoordinator do
 
             case adapter_opts.(key, resolved_context) do
               {:ok, opts} when is_list(opts) ->
-                opts = Keyword.put(opts, :db, db)
+                opts =
+                  opts |> Keyword.put(:db, db) |> Keyword.put_new(:harness_process_runner, runner)
 
                 opts =
                   if Keyword.has_key?(opts, :process_identity_dir),
@@ -1723,7 +1724,8 @@ defmodule Tightbeam.AdapterCoordinator do
                 {:error, refusal}
 
               opts when is_list(opts) ->
-                opts = Keyword.put(opts, :db, db)
+                opts =
+                  opts |> Keyword.put(:db, db) |> Keyword.put_new(:harness_process_runner, runner)
 
                 opts =
                   if Keyword.has_key?(opts, :process_identity_dir),

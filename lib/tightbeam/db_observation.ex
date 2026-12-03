@@ -107,6 +107,9 @@ defmodule Tightbeam.DBObservation do
     end
   end
 
+  @doc false
+  def request_id, do: RequestContext.capture().request_id
+
   defp observed_request(server, operation, budget, mode, build_request) do
     Process.delete(@refused_key)
     context = RequestContext.capture()

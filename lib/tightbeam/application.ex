@@ -9,6 +9,7 @@ defmodule Tightbeam.Application do
   use Application
 
   require Logger
+  alias Tightbeam.StartupPhase
 
   @impl true
   def start(_type, _args) do
@@ -35,7 +36,7 @@ defmodule Tightbeam.Application do
       #         gateway.ex:356: Tightbeam.Gateway.preflight/1
       #         application.ex:28: Tightbeam.Application.start/2
       #   * `Schema.ShapeError` is raised by `Schema.ensure_all/1` inside
-      #     `Boot.start_link/1`, a SUPERVISED CHILD. A child's raise never reaches the
+      #     `Boot.start_link/2`, a SUPERVISED CHILD. A child's raise never reaches the
       #     caller as an exception; `Supervisor.start_link/2` RETURNS
       #     {:error, {:shutdown, {:failed_to_start_child, Tightbeam.Boot, ...}}}.
       #
@@ -44,7 +45,7 @@ defmodule Tightbeam.Application do
       # with nothing requiring it, so the dead arms are deleted instead: neither state
       # arises on the fresh install this refusal is for. If a quiet refusal is ever
       # wanted for them, it needs its own authority and its own test.
-      case Tightbeam.Gateway.preflight(config) do
+      case StartupPhase.run(:preflight, fn -> Tightbeam.Gateway.preflight(config) end) do
         {:ok, installed} -> config |> apply_installed_defaults(installed) |> start_tree()
         {:error, {:no_harness_cli, message}} -> refuse(message)
       end
@@ -56,7 +57,8 @@ defmodule Tightbeam.Application do
 
   defp start_tree(config) do
     with {:ok, supervisor} <- Supervisor.start_link(children(config), root_opts()) do
-      {runtime_children, bind_owner} = Tightbeam.Gateway.runtime_after_preflight(config)
+      {runtime_children, bind_owner} =
+        Tightbeam.Gateway.runtime_after_preflight(config, &capacity_children/1)
 
       {:ok, _pid} =
         Supervisor.start_child(
@@ -74,6 +76,13 @@ defmodule Tightbeam.Application do
       {:ok, supervisor}
     end
   end
+
+  defp capacity_children(%{provider_accounts_enabled: true, db: db} = config) do
+    :ok = Tightbeam.Capacity.Store.ensure_schema(db)
+    [{Tightbeam.Capacity.Service, config}]
+  end
+
+  defp capacity_children(_config), do: []
 
   # AN EXPECTED REFUSAL IS NOT A CRASH.
   #
@@ -167,11 +176,7 @@ defmodule Tightbeam.Application do
       {Tightbeam.Diagnostics,
        path: Path.join(base_dir, "diagnostics/db-gateway-v1.log"), name: Tightbeam.Diagnostics},
       # The database remains the first domain-state owner.
-      {Tightbeam.DB,
-       path: db_path,
-       name: Tightbeam.DB,
-       guard_inputs: Map.get(config, :guard_inputs, []),
-       payload_root: Application.app_dir(:tightbeam)},
+      database_child(db_path, config),
       # Schema + boot epoch as a transient one-shot after the DB is up.
       {Tightbeam.Boot, config},
       # Lane naming registry and the task supervisor for turn work.
@@ -185,26 +190,50 @@ defmodule Tightbeam.Application do
     ]
   end
 
+  defp database_child(path, config) do
+    opts = [
+      path: path,
+      name: Tightbeam.DB,
+      guard_inputs: Map.get(config, :guard_inputs, []),
+      payload_root: Application.app_dir(:tightbeam)
+    ]
+
+    Supervisor.child_spec({Tightbeam.DB, opts}, start: {__MODULE__, :start_database, [opts]})
+  end
+
   @doc false
-  def runtime_child(children, bind_owner \\ fn -> :ok end) do
+  def start_database(opts),
+    do: StartupPhase.run(:open_database, fn -> Tightbeam.DB.start_link(opts) end)
+
+  @doc false
+  def runtime_child(children) do
     %{
       id: Tightbeam.RuntimeSupervisor,
-      start: {__MODULE__, :start_runtime, [children, bind_owner]},
+      start: {Supervisor, :start_link, [children, runtime_opts()]},
       type: :supervisor
     }
   end
 
   @doc false
+  def runtime_child(children, bind_owner),
+    do: %{runtime_child(children) | start: {__MODULE__, :start_runtime, [children, bind_owner]}}
+
+  @doc false
   def start_runtime(children, bind_owner) do
     :ok = bind_owner.()
 
-    Supervisor.start_link(children,
+    StartupPhase.run(:start_runtime_services, fn ->
+      Supervisor.start_link(children, runtime_opts())
+    end)
+  end
+
+  defp runtime_opts,
+    do: [
       strategy: :one_for_one,
       name: Tightbeam.RuntimeSupervisor,
       max_restarts: 50,
       max_seconds: 30
-    )
-  end
+    ]
 
   @doc "Root supervisor options — rest_for_one with a tight restart budget."
   @spec root_opts() :: keyword()
