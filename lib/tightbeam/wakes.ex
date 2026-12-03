@@ -878,6 +878,7 @@ defmodule Tightbeam.Wakes do
         :ok
 
       {:error, error} ->
+        Logger.warning("delivered source turn lookup failed: #{ErrorDiagnostic.safe_log_summary(error)}")
         {:error, error}
     end
   end
@@ -7675,7 +7676,7 @@ defmodule Tightbeam.Wakes do
   end
 
   @doc false
-  def publish_undeliverable_notice({wake_id, recipient, owner, marker}) do
+  def publish_undeliverable_notice({_wake_id, recipient, owner, marker}) do
     try do
       Tightbeam.ConnRegistry.publish_message(
         Tightbeam.ConnRegistry,
@@ -7688,14 +7689,14 @@ defmodule Tightbeam.Wakes do
     rescue
       error ->
         Logger.warning(
-          "could not publish undeliverable notice for #{wake_id}: #{Exception.message(error)}"
+          "undeliverable marker push failed: #{ErrorDiagnostic.safe_log_summary(error)}"
         )
 
         :ok
     catch
       kind, reason ->
         Logger.warning(
-          "could not publish undeliverable notice for #{wake_id}: #{inspect({kind, reason})}"
+          "undeliverable marker push failed: #{ErrorDiagnostic.safe_log_summary({kind, reason})}"
         )
 
         :ok
@@ -8450,7 +8451,7 @@ defmodule Tightbeam.Wakes do
           rescue
             error ->
               Logger.error(
-                "wake scheduler miss candidate #{hd(row)} refused: #{Exception.message(error)}"
+                "wake scheduler miss candidate scan failed: #{ErrorDiagnostic.safe_log_summary(error)}"
               )
 
               []
@@ -8479,23 +8480,27 @@ defmodule Tightbeam.Wakes do
           deliver_eligible_waits(state.db, state.delivery_opts, recipient)
           NoticeBatcher.recover(state.db, at, state.delivery_opts, recipient)
 
-          if match?(
-               {:ok, [[seq]]} when is_integer(seq),
-               DB.query(state.db, "SELECT deliveredTurnSeq FROM wakes WHERE wakeId=?1", [
+          case DB.query(state.db, "SELECT deliveredTurnSeq FROM wakes WHERE wakeId=?1", [
                  wake.wake_id
-               ])
-             ) do
-            Logger.warning(
-              "wake scheduler miss wake=#{wake.wake_id} kind=#{wake.condition_kind || wake.wait_mode || wake.consumer} late_ms=#{at - eligible_at}"
-            )
+               ]) do
+            {:ok, [[seq]]} when is_integer(seq) ->
+              Logger.warning(
+                "wake scheduler miss wake=#{wake.wake_id} kind=#{wake.condition_kind || wake.wait_mode || wake.consumer} late_ms=#{at - eligible_at}"
+              )
 
-            Tightbeam.SchedulerMisses.record(:wake, wake.wake_id, max(0, at - eligible_at))
+              Tightbeam.SchedulerMisses.record(:wake, wake.wake_id, max(0, at - eligible_at))
+
+            {:error, error} ->
+              Logger.warning("wake scheduler miss confirmation failed: #{ErrorDiagnostic.safe_log_summary(error)}")
+
+            _ ->
+              :ok
           end
         end
       rescue
         error ->
           Logger.error(
-            "wake scheduler miss recovery #{wake.wake_id} failed: #{Exception.message(error)}"
+            "wake scheduler miss recovery failed: #{ErrorDiagnostic.safe_log_summary(error)}"
           )
       end
     end
