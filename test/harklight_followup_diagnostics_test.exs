@@ -242,7 +242,35 @@ defmodule Tightbeam.HarklightFollowupDiagnosticsTest do
       end)
     end
 
-    for payload <- [marker, JSON.encode!(marker)] do
+    op = "e8149cb5-da37-48f9-bacf-e2a8c9a1db30"
+    journal_call = put_in(call.params[:op_id], op)
+
+    saved = %{
+      "operation_kind" => "action",
+      "handle" => handle,
+      "event_id" => event,
+      "args" => [
+        "reply",
+        "--item-id",
+        item,
+        "--in-reply-to",
+        event,
+        "--body",
+        marker,
+        "--op-id",
+        op
+      ]
+    }
+
+    shape = "action saved journal decoding failed (unexpected payload shape)"
+
+    for {payload, diagnostic} <- [
+          {marker, "action saved journal decoding failed (json_invalid_byte)"},
+          {JSON.encode!(marker), shape},
+          {JSON.encode!(saved), shape},
+          {JSON.encode!(Map.put(saved, "journal_id", [marker])), shape},
+          {JSON.encode!(Map.merge(saved, %{"journal_id" => "valid", "handle" => "other"})), nil}
+        ] do
       proxy =
         start_proxy(db, [
           {"SELECT sessionKey,host,payload FROM harklight_send_operations",
@@ -254,12 +282,15 @@ defmodule Tightbeam.HarklightFollowupDiagnosticsTest do
       log =
         capture_log(fn ->
           assert %{outcome: "refused", code: "harklight_send_mismatch"} =
-                   HarklightAgentActions.reply(proxy, call,
+                   HarklightAgentActions.reply(proxy, journal_call,
                      runner: fn _ -> flunk("invalid journal reached the Agent") end
                    )
         end)
 
-      assert log =~ "action saved journal decoding failed"
+      if diagnostic,
+        do: assert(log =~ diagnostic),
+        else: refute(log =~ "action saved journal decoding")
+
       refute log =~ marker
     end
 

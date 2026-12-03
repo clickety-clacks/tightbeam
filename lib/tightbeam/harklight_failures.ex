@@ -49,6 +49,9 @@ defmodule Tightbeam.HarklightFailures do
     if cause = runner_cause(reason), do: "ErlangError, #{cause}", else: "ErlangError"
   end
 
+  def local_class({:invalid_byte, _offset, _byte}), do: "json_invalid_byte"
+  def local_class({:unexpected_end, _offset}), do: "json_unexpected_end"
+
   def local_class(reason) do
     runner_cause(reason) || term_class(reason)
   end

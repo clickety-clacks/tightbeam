@@ -228,8 +228,9 @@ defmodule Tightbeam.HarklightAgentActions do
 
       {:ok, [[session, host, payload]]} when session == call.session_key ->
         with true <- host == Placement.local_host_name(),
-             {:ok, saved} when is_map(saved) <- JSON.decode(payload),
-             {journal, ^input} when is_binary(journal) <- Map.pop(saved, "journal_id") do
+             {:ok, %{"journal_id" => journal} = saved} when is_binary(journal) <-
+               JSON.decode(payload),
+             ^input <- Map.delete(saved, "journal_id") do
           {:ok, journal}
         else
           {:error, error} ->
