@@ -663,7 +663,8 @@ defmodule Tightbeam.Schema do
     WHERE clientMessageId IS NOT NULL AND deviceId IS NOT NULL;
   """
 
-  @supervision_liveness_objects [
+  # These schema objects are shared by the stamped liveness shapes below.
+  @shared_liveness_before_cancellations [
     %{
       type: "table",
       name: "supervision_entitlements",
@@ -792,134 +793,9 @@ defmodule Tightbeam.Schema do
         CHECK (controllerOrigin IS NOT NULL OR transferEvidenceId IS NOT NULL)
       )
       """
-    },
-    %{
-      type: "table",
-      name: "wake_cancellations",
-      sql: """
-      CREATE TABLE IF NOT EXISTS wake_cancellations (
-        wakeId TEXT PRIMARY KEY,
-        wakeState TEXT NOT NULL DEFAULT 'canceled' CHECK (wakeState = 'canceled'),
-        canceledAt INTEGER NOT NULL CHECK (canceledAt >= 0),
-        requesterKind TEXT NOT NULL CHECK (requesterKind IN ('user','session','process')),
-        requesterId TEXT NOT NULL,
-        reasonKind TEXT NOT NULL CHECK (reasonKind IN (
-          'requester_withdrew','superseded','obligation_disposed',
-          'routing_bracket_satisfied','target_retired','production_unmatched',
-          'consumer_unavailable','target_unresolvable'
-        )),
-        causalSourceKind TEXT NOT NULL CHECK (causalSourceKind IN (
-          'verb_call','wake','progress_attest','condition_fact','assignment_transition',
-          'work_item_transition','decision_request','monitor_generation','routing_bracket',
-          'session_transition','scheduler_delivery'
-        )),
-        causalSourceId TEXT NOT NULL,
-        outcomeKind TEXT NOT NULL CHECK (
-          outcomeKind IN ('replacement','disposition','no_replacement')
-        ),
-        replacementWakeId TEXT REFERENCES wakes(wakeId) DEFERRABLE INITIALLY DEFERRED,
-        dispositionKind TEXT CHECK (dispositionKind IN (
-          'assignment_transition','work_item_transition',
-          'decision_request_transition','monitor_generation_transition'
-        )),
-        dispositionId TEXT,
-        primaryWorkKind TEXT CHECK (primaryWorkKind IN ('assignment','work_item')),
-        primaryWorkId TEXT,
-        workImpactKind TEXT NOT NULL CHECK (
-          workImpactKind IN ('no_linked_work','linked_work_not_open','linked_work_open')
-        ),
-        livenessTriggerKind TEXT CHECK (livenessTriggerKind IN (
-          'supervision_entitlement','supervision_transfer','pending_wake','routing_bracket'
-        )),
-        livenessTriggerId TEXT,
-        actionNeeded INTEGER NOT NULL CHECK (actionNeeded IN (0,1)),
-        FOREIGN KEY (wakeId, wakeState, canceledAt)
-          REFERENCES wakes(wakeId, state, canceledAt) DEFERRABLE INITIALLY DEFERRED,
-        CHECK (
-          (workImpactKind = 'no_linked_work' AND primaryWorkKind IS NULL AND
-           primaryWorkId IS NULL)
-          OR
-          (workImpactKind IN ('linked_work_not_open','linked_work_open') AND
-           primaryWorkKind IS NOT NULL AND primaryWorkId IS NOT NULL)
-        ),
-        CHECK (
-          (outcomeKind = 'replacement' AND replacementWakeId IS NOT NULL AND
-           replacementWakeId != wakeId AND dispositionKind IS NULL AND dispositionId IS NULL AND
-           livenessTriggerKind IS NULL AND livenessTriggerId IS NULL AND actionNeeded = 0 AND
-           workImpactKind != 'linked_work_not_open')
-          OR
-          (outcomeKind = 'disposition' AND replacementWakeId IS NULL AND
-           dispositionKind IS NOT NULL AND dispositionId IS NOT NULL AND
-           ((workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NOT NULL AND
-             livenessTriggerId IS NOT NULL AND actionNeeded = 1)
-            OR
-            (workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NULL AND
-             livenessTriggerId IS NULL AND actionNeeded = 0 AND
-             requesterKind = 'process' AND requesterId = 'tightbeam:effort-checkin' AND
-             reasonKind = 'obligation_disposed' AND causalSourceKind = 'decision_request' AND
-             dispositionKind = 'decision_request_transition' AND
-             causalSourceId = dispositionId)
-            OR
-            (workImpactKind != 'linked_work_open' AND livenessTriggerKind IS NULL AND
-             livenessTriggerId IS NULL AND actionNeeded = 0)))
-          OR
-          (outcomeKind = 'no_replacement' AND replacementWakeId IS NULL AND
-           dispositionKind IS NULL AND dispositionId IS NULL AND
-           ((workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NOT NULL AND
-             livenessTriggerId IS NOT NULL AND actionNeeded = 1)
-            OR
-            (workImpactKind != 'linked_work_open' AND livenessTriggerKind IS NULL AND
-             livenessTriggerId IS NULL AND actionNeeded = 0)))
-        ),
-        CHECK (
-          (reasonKind = 'requester_withdrew' AND causalSourceKind = 'verb_call' AND
-           outcomeKind = 'no_replacement')
-          OR
-          (requesterKind = 'process' AND (
-            (requesterId = 'tightbeam:wake-scheduler' AND
-             ((reasonKind = 'production_unmatched' AND causalSourceKind = 'condition_fact' AND
-               outcomeKind = 'no_replacement')
-              OR
-              (reasonKind IN ('consumer_unavailable','target_unresolvable') AND
-               causalSourceKind = 'scheduler_delivery' AND outcomeKind = 'no_replacement')))
-            OR
-            (requesterId = 'tightbeam:work-items' AND
-             reasonKind = 'routing_bracket_satisfied' AND
-             causalSourceKind IN ('assignment_transition','work_item_transition','routing_bracket') AND
-             outcomeKind IN ('replacement','disposition'))
-            OR
-            (requesterId = 'tightbeam:assignments' AND
-             reasonKind = 'obligation_disposed' AND causalSourceKind = 'assignment_transition' AND
-             outcomeKind = 'disposition')
-            OR
-            (requesterId = 'tightbeam:effort-checkin' AND
-             ((reasonKind = 'superseded' AND
-               causalSourceKind IN ('wake','monitor_generation','decision_request') AND
-               outcomeKind = 'replacement')
-              OR
-              (reasonKind = 'obligation_disposed' AND
-               causalSourceKind IN ('work_item_transition','decision_request','monitor_generation') AND
-               outcomeKind = 'disposition')))
-          OR
-          (requesterId = 'tightbeam:supervision' AND reasonKind = 'superseded' AND
-           causalSourceKind = 'progress_attest' AND outcomeKind = 'no_replacement')
-          OR
-          -- The batcher consumes exactly one member by naming the digest wake
-          -- that replaces it. No other cancellation shape is admitted.
-          (requesterId = 'tightbeam:batcher' AND reasonKind = 'superseded' AND
-           causalSourceKind = 'wake' AND outcomeKind = 'replacement')
-          OR
-          (requesterId = 'tightbeam:retirement' AND
-             ((reasonKind = 'target_retired' AND causalSourceKind = 'session_transition' AND
-               outcomeKind IN ('replacement','no_replacement'))
-              OR
-              (reasonKind = 'obligation_disposed' AND
-               causalSourceKind = 'assignment_transition' AND outcomeKind = 'disposition')))
-          ))
-        )
-      )
-      """
-    },
+    }
+  ]
+  @shared_liveness_after_cancellations [
     %{
       type: "table",
       name: "supervision_liveness_epoch",
@@ -1019,10 +895,140 @@ defmodule Tightbeam.Schema do
     }
   ]
 
-  # Added after the v1 activation shipped, so this cannot join the all-or-none
-  # activation list above: existing v1 databases legitimately have every base
-  # object and not this trigger. It is still owned and shape-validated, and is
-  # installed in the same schema transaction on the next boot.
+  @wake_cancellations_supervision %{
+    type: "table",
+    name: "wake_cancellations",
+    sql: """
+    CREATE TABLE IF NOT EXISTS wake_cancellations (
+      wakeId TEXT PRIMARY KEY,
+      wakeState TEXT NOT NULL DEFAULT 'canceled' CHECK (wakeState = 'canceled'),
+      canceledAt INTEGER NOT NULL CHECK (canceledAt >= 0),
+      requesterKind TEXT NOT NULL CHECK (requesterKind IN ('user','session','process')),
+      requesterId TEXT NOT NULL,
+      reasonKind TEXT NOT NULL CHECK (reasonKind IN (
+        'requester_withdrew','superseded','obligation_disposed',
+        'routing_bracket_satisfied','target_retired','production_unmatched',
+        'consumer_unavailable','target_unresolvable'
+      )),
+      causalSourceKind TEXT NOT NULL CHECK (causalSourceKind IN (
+        'verb_call','wake','progress_attest','condition_fact','assignment_transition',
+        'work_item_transition','decision_request','monitor_generation','routing_bracket',
+        'session_transition','scheduler_delivery'
+      )),
+      causalSourceId TEXT NOT NULL,
+      outcomeKind TEXT NOT NULL CHECK (
+        outcomeKind IN ('replacement','disposition','no_replacement')
+      ),
+      replacementWakeId TEXT REFERENCES wakes(wakeId) DEFERRABLE INITIALLY DEFERRED,
+      dispositionKind TEXT CHECK (dispositionKind IN (
+        'assignment_transition','work_item_transition',
+        'decision_request_transition','monitor_generation_transition'
+      )),
+      dispositionId TEXT,
+      primaryWorkKind TEXT CHECK (primaryWorkKind IN ('assignment','work_item')),
+      primaryWorkId TEXT,
+      workImpactKind TEXT NOT NULL CHECK (
+        workImpactKind IN ('no_linked_work','linked_work_not_open','linked_work_open')
+      ),
+      livenessTriggerKind TEXT CHECK (livenessTriggerKind IN (
+        'supervision_entitlement','supervision_transfer','pending_wake','routing_bracket'
+      )),
+      livenessTriggerId TEXT,
+      actionNeeded INTEGER NOT NULL CHECK (actionNeeded IN (0,1)),
+      FOREIGN KEY (wakeId, wakeState, canceledAt)
+        REFERENCES wakes(wakeId, state, canceledAt) DEFERRABLE INITIALLY DEFERRED,
+      CHECK (
+        (workImpactKind = 'no_linked_work' AND primaryWorkKind IS NULL AND
+         primaryWorkId IS NULL)
+        OR
+        (workImpactKind IN ('linked_work_not_open','linked_work_open') AND
+         primaryWorkKind IS NOT NULL AND primaryWorkId IS NOT NULL)
+      ),
+      CHECK (
+        (outcomeKind = 'replacement' AND replacementWakeId IS NOT NULL AND
+         replacementWakeId != wakeId AND dispositionKind IS NULL AND dispositionId IS NULL AND
+         livenessTriggerKind IS NULL AND livenessTriggerId IS NULL AND actionNeeded = 0 AND
+         workImpactKind != 'linked_work_not_open')
+        OR
+        (outcomeKind = 'disposition' AND replacementWakeId IS NULL AND
+         dispositionKind IS NOT NULL AND dispositionId IS NOT NULL AND
+         ((workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NOT NULL AND
+           livenessTriggerId IS NOT NULL AND actionNeeded = 1)
+          OR
+          (workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NULL AND
+           livenessTriggerId IS NULL AND actionNeeded = 0 AND
+           requesterKind = 'process' AND requesterId = 'tightbeam:effort-checkin' AND
+           reasonKind = 'obligation_disposed' AND causalSourceKind = 'decision_request' AND
+           dispositionKind = 'decision_request_transition' AND
+           causalSourceId = dispositionId)
+          OR
+          (workImpactKind != 'linked_work_open' AND livenessTriggerKind IS NULL AND
+           livenessTriggerId IS NULL AND actionNeeded = 0)))
+        OR
+        (outcomeKind = 'no_replacement' AND replacementWakeId IS NULL AND
+         dispositionKind IS NULL AND dispositionId IS NULL AND
+         ((workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NOT NULL AND
+           livenessTriggerId IS NOT NULL AND actionNeeded = 1)
+          OR
+          (workImpactKind != 'linked_work_open' AND livenessTriggerKind IS NULL AND
+           livenessTriggerId IS NULL AND actionNeeded = 0)))
+      ),
+      CHECK (
+        (reasonKind = 'requester_withdrew' AND causalSourceKind = 'verb_call' AND
+         outcomeKind = 'no_replacement')
+        OR
+        (requesterKind = 'process' AND (
+          (requesterId = 'tightbeam:wake-scheduler' AND
+           ((reasonKind = 'production_unmatched' AND causalSourceKind = 'condition_fact' AND
+             outcomeKind = 'no_replacement')
+            OR
+            (reasonKind IN ('consumer_unavailable','target_unresolvable') AND
+             causalSourceKind = 'scheduler_delivery' AND outcomeKind = 'no_replacement')))
+          OR
+          (requesterId = 'tightbeam:work-items' AND
+           reasonKind = 'routing_bracket_satisfied' AND
+           causalSourceKind IN ('assignment_transition','work_item_transition','routing_bracket') AND
+           outcomeKind IN ('replacement','disposition'))
+          OR
+          (requesterId = 'tightbeam:assignments' AND
+           reasonKind = 'obligation_disposed' AND causalSourceKind = 'assignment_transition' AND
+           outcomeKind = 'disposition')
+          OR
+          (requesterId = 'tightbeam:effort-checkin' AND
+           ((reasonKind = 'superseded' AND
+             causalSourceKind IN ('wake','monitor_generation','decision_request') AND
+             outcomeKind = 'replacement')
+            OR
+            (reasonKind = 'obligation_disposed' AND
+             causalSourceKind IN ('work_item_transition','decision_request','monitor_generation') AND
+             outcomeKind = 'disposition')))
+        OR
+        (requesterId = 'tightbeam:supervision' AND reasonKind = 'superseded' AND
+         causalSourceKind = 'progress_attest' AND outcomeKind = 'no_replacement')
+        OR
+        -- The batcher consumes exactly one member by naming the digest wake
+        -- that replaces it. No other cancellation shape is admitted.
+        (requesterId = 'tightbeam:batcher' AND reasonKind = 'superseded' AND
+         causalSourceKind = 'wake' AND outcomeKind = 'replacement')
+        OR
+        (requesterId = 'tightbeam:retirement' AND
+           ((reasonKind = 'target_retired' AND causalSourceKind = 'session_transition' AND
+             outcomeKind IN ('replacement','no_replacement'))
+            OR
+            (reasonKind = 'obligation_disposed' AND
+             causalSourceKind = 'assignment_transition' AND outcomeKind = 'disposition')))
+        ))
+      )
+    )
+    """
+  }
+
+  @supervision_liveness_objects @shared_liveness_before_cancellations ++
+                                  [
+                                    @wake_cancellations_supervision
+                                    | @shared_liveness_after_cancellations
+                                  ]
+
   @supervision_liveness_enforcement_objects [
     %{
       type: "table",
@@ -1415,389 +1421,1252 @@ defmodule Tightbeam.Schema do
   # Historical O2 databases may contain typed cancellation rows from the
   # retired review-notice reconciler. Preserve those rows during migration;
   # active code no longer creates or validates new review-remedy cancellations.
-  @o2_liveness_objects Enum.map(@supervision_liveness_objects, fn
-                         %{name: "wake_cancellations", sql: sql} = object ->
-                           outcome = """
-                                 (workImpactKind = 'linked_work_open' AND
-                                  livenessTriggerKind IS NULL AND livenessTriggerId IS NULL AND actionNeeded = 0 AND
-                                  requesterKind = 'process' AND requesterId = 'tightbeam:rail-remedy' AND
-                                  reasonKind = 'superseded' AND causalSourceKind = 'wake')
-                           """
+  @wake_cancellations_o2 %{
+    type: "table",
+    name: "wake_cancellations",
+    sql: """
+    CREATE TABLE IF NOT EXISTS wake_cancellations (
+      wakeId TEXT PRIMARY KEY,
+      wakeState TEXT NOT NULL DEFAULT 'canceled' CHECK (wakeState = 'canceled'),
+      canceledAt INTEGER NOT NULL CHECK (canceledAt >= 0),
+      requesterKind TEXT NOT NULL CHECK (requesterKind IN ('user','session','process')),
+      requesterId TEXT NOT NULL,
+      reasonKind TEXT NOT NULL CHECK (reasonKind IN (
+        'requester_withdrew','superseded','obligation_disposed',
+        'routing_bracket_satisfied','target_retired','production_unmatched',
+        'consumer_unavailable','target_unresolvable'
+      )),
+      causalSourceKind TEXT NOT NULL CHECK (causalSourceKind IN (
+        'verb_call','wake','progress_attest','condition_fact','assignment_transition',
+        'work_item_transition','decision_request','monitor_generation','routing_bracket',
+        'session_transition','scheduler_delivery'
+      )),
+      causalSourceId TEXT NOT NULL,
+      outcomeKind TEXT NOT NULL CHECK (
+        outcomeKind IN ('replacement','disposition','no_replacement')
+      ),
+      replacementWakeId TEXT REFERENCES wakes(wakeId) DEFERRABLE INITIALLY DEFERRED,
+      dispositionKind TEXT CHECK (dispositionKind IN (
+        'assignment_transition','work_item_transition',
+        'decision_request_transition','monitor_generation_transition'
+      )),
+      dispositionId TEXT,
+      primaryWorkKind TEXT CHECK (primaryWorkKind IN ('assignment','work_item')),
+      primaryWorkId TEXT,
+      workImpactKind TEXT NOT NULL CHECK (
+        workImpactKind IN ('no_linked_work','linked_work_not_open','linked_work_open')
+      ),
+      livenessTriggerKind TEXT CHECK (livenessTriggerKind IN (
+        'supervision_entitlement','supervision_transfer','pending_wake','routing_bracket'
+      )),
+      livenessTriggerId TEXT,
+      actionNeeded INTEGER NOT NULL CHECK (actionNeeded IN (0,1)),
+      FOREIGN KEY (wakeId, wakeState, canceledAt)
+        REFERENCES wakes(wakeId, state, canceledAt) DEFERRABLE INITIALLY DEFERRED,
+      CHECK (
+        (workImpactKind = 'no_linked_work' AND primaryWorkKind IS NULL AND
+         primaryWorkId IS NULL)
+        OR
+        (workImpactKind IN ('linked_work_not_open','linked_work_open') AND
+         primaryWorkKind IS NOT NULL AND primaryWorkId IS NOT NULL)
+      ),
+      CHECK (
+        (outcomeKind = 'replacement' AND replacementWakeId IS NOT NULL AND
+         replacementWakeId != wakeId AND dispositionKind IS NULL AND dispositionId IS NULL AND
+         livenessTriggerKind IS NULL AND livenessTriggerId IS NULL AND actionNeeded = 0 AND
+         workImpactKind != 'linked_work_not_open')
+        OR
+        (outcomeKind = 'disposition' AND replacementWakeId IS NULL AND
+         dispositionKind IS NOT NULL AND dispositionId IS NOT NULL AND
+         ((workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NOT NULL AND
+           livenessTriggerId IS NOT NULL AND actionNeeded = 1)
+          OR
+          (workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NULL AND
+           livenessTriggerId IS NULL AND actionNeeded = 0 AND
+           requesterKind = 'process' AND requesterId = 'tightbeam:effort-checkin' AND
+           reasonKind = 'obligation_disposed' AND causalSourceKind = 'decision_request' AND
+           dispositionKind = 'decision_request_transition' AND
+           causalSourceId = dispositionId)
+          OR
+          (workImpactKind != 'linked_work_open' AND livenessTriggerKind IS NULL AND
+           livenessTriggerId IS NULL AND actionNeeded = 0)))
+        OR
+        (outcomeKind = 'no_replacement' AND replacementWakeId IS NULL AND
+         dispositionKind IS NULL AND dispositionId IS NULL AND
+         ((workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NOT NULL AND
+           livenessTriggerId IS NOT NULL AND actionNeeded = 1)
+          OR
+          (workImpactKind = 'linked_work_open' AND
+           livenessTriggerKind IS NULL AND livenessTriggerId IS NULL AND actionNeeded = 0 AND
+           requesterKind = 'process' AND requesterId = 'tightbeam:rail-remedy' AND
+           reasonKind = 'superseded' AND causalSourceKind = 'wake')
+     OR
+          (workImpactKind != 'linked_work_open' AND livenessTriggerKind IS NULL AND
+           livenessTriggerId IS NULL AND actionNeeded = 0)))
+      ),
+      CHECK (
+        (reasonKind = 'requester_withdrew' AND causalSourceKind = 'verb_call' AND
+         outcomeKind = 'no_replacement')
+        OR
+        (requesterKind = 'process' AND (
+                (requesterId = 'tightbeam:rail-remedy' AND
+           ((reasonKind = 'target_unresolvable' AND
+             causalSourceKind = 'scheduler_delivery' AND outcomeKind = 'replacement')
+            OR
+            (reasonKind = 'superseded' AND
+             causalSourceKind = 'wake' AND outcomeKind = 'no_replacement')))
+          OR
+    (requesterId = 'tightbeam:wake-scheduler' AND
+           ((reasonKind = 'production_unmatched' AND causalSourceKind = 'condition_fact' AND
+             outcomeKind = 'no_replacement')
+            OR
+            (reasonKind IN ('consumer_unavailable','target_unresolvable') AND
+             causalSourceKind = 'scheduler_delivery' AND outcomeKind = 'no_replacement')))
+          OR
+          (requesterId = 'tightbeam:work-items' AND
+           reasonKind = 'routing_bracket_satisfied' AND
+           causalSourceKind IN ('assignment_transition','work_item_transition','routing_bracket') AND
+           outcomeKind IN ('replacement','disposition'))
+          OR
+          (requesterId = 'tightbeam:assignments' AND
+           reasonKind = 'obligation_disposed' AND causalSourceKind = 'assignment_transition' AND
+           outcomeKind = 'disposition')
+          OR
+          (requesterId = 'tightbeam:effort-checkin' AND
+           ((reasonKind = 'superseded' AND
+             causalSourceKind IN ('wake','monitor_generation','decision_request') AND
+             outcomeKind = 'replacement')
+            OR
+            (reasonKind = 'obligation_disposed' AND
+             causalSourceKind IN ('work_item_transition','decision_request','monitor_generation') AND
+             outcomeKind = 'disposition')))
+        OR
+        (requesterId = 'tightbeam:supervision' AND reasonKind = 'superseded' AND
+         causalSourceKind = 'progress_attest' AND outcomeKind = 'no_replacement')
+        OR
+        -- The batcher consumes exactly one member by naming the digest wake
+        -- that replaces it. No other cancellation shape is admitted.
+        (requesterId = 'tightbeam:batcher' AND reasonKind = 'superseded' AND
+         causalSourceKind = 'wake' AND outcomeKind = 'replacement')
+        OR
+        (requesterId = 'tightbeam:retirement' AND
+           ((reasonKind = 'target_retired' AND causalSourceKind = 'session_transition' AND
+             outcomeKind IN ('replacement','no_replacement'))
+            OR
+            (reasonKind = 'obligation_disposed' AND
+             causalSourceKind = 'assignment_transition' AND outcomeKind = 'disposition')))
+        ))
+      )
+    )
+    """
+  }
 
-                           requester = """
-                                 (requesterId = 'tightbeam:rail-remedy' AND
-                                  ((reasonKind = 'target_unresolvable' AND
-                                    causalSourceKind = 'scheduler_delivery' AND outcomeKind = 'replacement')
-                                   OR
-                                   (reasonKind = 'superseded' AND
-                                    causalSourceKind = 'wake' AND outcomeKind = 'no_replacement')))
-                                 OR
-                           """
-
-                           old_arm = """
-                               (outcomeKind = 'no_replacement' AND replacementWakeId IS NULL AND
-                                dispositionKind IS NULL AND dispositionId IS NULL AND
-                                ((workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NOT NULL AND
-                                  livenessTriggerId IS NOT NULL AND actionNeeded = 1)
-                                 OR
-                           """
-
-                           # Match source-owned DDL, never stored database DDL.
-                           true = String.contains?(sql, old_arm)
-
-                           sql =
-                             String.replace(sql, old_arm, old_arm <> outcome <> " OR\n",
-                               global: false
-                             )
-
-                           sql =
-                             String.replace(
-                               sql,
-                               "(requesterId = 'tightbeam:wake-scheduler' AND",
-                               requester <> "(requesterId = 'tightbeam:wake-scheduler' AND",
-                               global: false
-                             )
-
-                           %{object | sql: sql}
-
-                         object ->
-                           object
-                       end)
+  @o2_liveness_objects @shared_liveness_before_cancellations ++
+                         [@wake_cancellations_o2 | @shared_liveness_after_cancellations]
 
   # The current successor widens only the typed cancellation carrier. Keep the
   # O2 list byte-exact for every historical predecessor and select this list
   # only after the cannot-proceed stamp has landed.
-  @cannot_proceed_liveness_objects Enum.map(@o2_liveness_objects, fn
-                                     %{name: "wake_cancellations", sql: sql} = object ->
-                                       old_reason =
-                                         "'requester_withdrew','superseded','obligation_disposed',"
+  @wake_cancellations_cannot_proceed %{
+    type: "table",
+    name: "wake_cancellations",
+    sql: """
+    CREATE TABLE IF NOT EXISTS wake_cancellations (
+      wakeId TEXT PRIMARY KEY,
+      wakeState TEXT NOT NULL DEFAULT 'canceled' CHECK (wakeState = 'canceled'),
+      canceledAt INTEGER NOT NULL CHECK (canceledAt >= 0),
+      requesterKind TEXT NOT NULL CHECK (requesterKind IN ('user','session','process')),
+      requesterId TEXT NOT NULL,
+      reasonKind TEXT NOT NULL CHECK (reasonKind IN (
+        'requester_withdrew','superseded','obligation_disposed','cannot_proceed_released',
+        'routing_bracket_satisfied','target_retired','production_unmatched',
+        'consumer_unavailable','target_unresolvable'
+      )),
+      causalSourceKind TEXT NOT NULL CHECK (causalSourceKind IN (
+        'verb_call','wake','progress_attest','condition_fact','assignment_transition',
+        'work_item_transition','decision_request','monitor_generation','routing_bracket',
+        'session_transition','scheduler_delivery'
+      )),
+      causalSourceId TEXT NOT NULL,
+      outcomeKind TEXT NOT NULL CHECK (
+        outcomeKind IN ('replacement','disposition','no_replacement')
+      ),
+      replacementWakeId TEXT REFERENCES wakes(wakeId) DEFERRABLE INITIALLY DEFERRED,
+      dispositionKind TEXT CHECK (dispositionKind IN (
+        'assignment_transition','work_item_transition',
+        'decision_request_transition','monitor_generation_transition'
+      )),
+      dispositionId TEXT,
+      primaryWorkKind TEXT CHECK (primaryWorkKind IN ('assignment','work_item')),
+      primaryWorkId TEXT,
+      workImpactKind TEXT NOT NULL CHECK (
+        workImpactKind IN ('no_linked_work','linked_work_not_open','linked_work_open')
+      ),
+      livenessTriggerKind TEXT CHECK (livenessTriggerKind IN (
+        'supervision_entitlement','supervision_transfer','pending_wake','routing_bracket'
+      )),
+      livenessTriggerId TEXT,
+      actionNeeded INTEGER NOT NULL CHECK (actionNeeded IN (0,1)),
+      FOREIGN KEY (wakeId, wakeState, canceledAt)
+        REFERENCES wakes(wakeId, state, canceledAt) DEFERRABLE INITIALLY DEFERRED,
+      CHECK (
+        (workImpactKind = 'no_linked_work' AND primaryWorkKind IS NULL AND
+         primaryWorkId IS NULL)
+        OR
+        (workImpactKind IN ('linked_work_not_open','linked_work_open') AND
+         primaryWorkKind IS NOT NULL AND primaryWorkId IS NOT NULL)
+      ),
+      CHECK (
+        (outcomeKind = 'replacement' AND replacementWakeId IS NOT NULL AND
+         replacementWakeId != wakeId AND dispositionKind IS NULL AND dispositionId IS NULL AND
+         livenessTriggerKind IS NULL AND livenessTriggerId IS NULL AND actionNeeded = 0 AND
+         workImpactKind != 'linked_work_not_open')
+        OR
+        (outcomeKind = 'disposition' AND replacementWakeId IS NULL AND
+         dispositionKind IS NOT NULL AND dispositionId IS NOT NULL AND
+         ((workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NOT NULL AND
+           livenessTriggerId IS NOT NULL AND actionNeeded = 1)
+          OR
+          (workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NULL AND
+           livenessTriggerId IS NULL AND actionNeeded = 0 AND
+           requesterKind = 'process' AND requesterId = 'tightbeam:effort-checkin' AND
+           reasonKind = 'obligation_disposed' AND causalSourceKind = 'decision_request' AND
+           dispositionKind = 'decision_request_transition' AND
+           causalSourceId = dispositionId)
+          OR
+          (workImpactKind != 'linked_work_open' AND livenessTriggerKind IS NULL AND
+           livenessTriggerId IS NULL AND actionNeeded = 0)))
+        OR
+        (outcomeKind = 'no_replacement' AND replacementWakeId IS NULL AND
+         dispositionKind IS NULL AND dispositionId IS NULL AND
+         ((workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NOT NULL AND
+           livenessTriggerId IS NOT NULL AND actionNeeded = 1)
+          OR
+          (workImpactKind = 'linked_work_open' AND
+           livenessTriggerKind IS NULL AND livenessTriggerId IS NULL AND actionNeeded = 0 AND
+           requesterKind = 'process' AND requesterId = 'tightbeam:rail-remedy' AND
+           reasonKind = 'superseded' AND causalSourceKind = 'wake')
+     OR
+          (workImpactKind != 'linked_work_open' AND livenessTriggerKind IS NULL AND
+           livenessTriggerId IS NULL AND actionNeeded = 0)))
+      ),
+      CHECK (
+        (reasonKind = 'requester_withdrew' AND causalSourceKind = 'verb_call' AND
+         outcomeKind = 'no_replacement')
+        OR
+        (requesterKind = 'process' AND (
+                (requesterId = 'tightbeam:rail-remedy' AND
+           ((reasonKind = 'target_unresolvable' AND
+             causalSourceKind = 'scheduler_delivery' AND outcomeKind = 'replacement')
+            OR
+            (reasonKind = 'superseded' AND
+             causalSourceKind = 'wake' AND outcomeKind = 'no_replacement')))
+          OR
+    (requesterId = 'tightbeam:wake-scheduler' AND
+           ((reasonKind = 'production_unmatched' AND causalSourceKind = 'condition_fact' AND
+             outcomeKind = 'no_replacement')
+            OR
+            (reasonKind IN ('consumer_unavailable','target_unresolvable') AND
+             causalSourceKind = 'scheduler_delivery' AND outcomeKind = 'no_replacement')))
+          OR
+          (requesterId = 'tightbeam:work-items' AND
+           reasonKind = 'routing_bracket_satisfied' AND
+           causalSourceKind IN ('assignment_transition','work_item_transition','routing_bracket') AND
+           outcomeKind IN ('replacement','disposition'))
+          OR
+              (requesterId = 'tightbeam:assignments' AND
+         ((reasonKind = 'obligation_disposed' AND
+           causalSourceKind = 'assignment_transition' AND outcomeKind = 'disposition')
+          OR
+          (reasonKind = 'cannot_proceed_released' AND
+           causalSourceKind = 'condition_fact' AND outcomeKind = 'no_replacement')))
 
-                                       new_reason =
-                                         "'requester_withdrew','superseded','obligation_disposed','cannot_proceed_released',"
+          OR
+          (requesterId = 'tightbeam:effort-checkin' AND
+           ((reasonKind = 'superseded' AND
+             causalSourceKind IN ('wake','monitor_generation','decision_request') AND
+             outcomeKind = 'replacement')
+            OR
+            (reasonKind = 'obligation_disposed' AND
+             causalSourceKind IN ('work_item_transition','decision_request','monitor_generation') AND
+             outcomeKind = 'disposition')))
+        OR
+        (requesterId = 'tightbeam:supervision' AND reasonKind = 'superseded' AND
+         causalSourceKind = 'progress_attest' AND outcomeKind = 'no_replacement')
+        OR
+        -- The batcher consumes exactly one member by naming the digest wake
+        -- that replaces it. No other cancellation shape is admitted.
+        (requesterId = 'tightbeam:batcher' AND reasonKind = 'superseded' AND
+         causalSourceKind = 'wake' AND outcomeKind = 'replacement')
+        OR
+        (requesterId = 'tightbeam:retirement' AND
+           ((reasonKind = 'target_retired' AND causalSourceKind = 'session_transition' AND
+             outcomeKind IN ('replacement','no_replacement'))
+            OR
+            (reasonKind = 'obligation_disposed' AND
+             causalSourceKind = 'assignment_transition' AND outcomeKind = 'disposition')))
+        ))
+      )
+    )
+    """
+  }
 
-                                       old_requester =
-                                         ~r/\(requesterId = 'tightbeam:assignments' AND\s+reasonKind = 'obligation_disposed' AND causalSourceKind = 'assignment_transition' AND\s+outcomeKind = 'disposition'\)/
-
-                                       new_requester = """
-                                           (requesterId = 'tightbeam:assignments' AND
-                                            ((reasonKind = 'obligation_disposed' AND
-                                              causalSourceKind = 'assignment_transition' AND outcomeKind = 'disposition')
-                                             OR
-                                             (reasonKind = 'cannot_proceed_released' AND
-                                              causalSourceKind = 'condition_fact' AND outcomeKind = 'no_replacement')))
-                                       """
-
-                                       true = String.contains?(sql, old_reason)
-                                       true = Regex.match?(old_requester, sql)
-
-                                       sql =
-                                         sql
-                                         |> String.replace(old_reason, new_reason, global: false)
-                                         |> then(
-                                           &Regex.replace(old_requester, &1, new_requester,
-                                             global: false
-                                           )
-                                         )
-
-                                       %{object | sql: sql}
-
-                                     object ->
-                                       object
-                                   end)
+  @cannot_proceed_liveness_objects @shared_liveness_before_cancellations ++
+                                     [
+                                       @wake_cancellations_cannot_proceed
+                                       | @shared_liveness_after_cancellations
+                                     ]
 
   # Receipt-driven controller cancellation names the durable ledger row that
   # superseded the scheduled wake. Preserve the prior liveness DDL for its
   # stamped shape and migrate only from the current 0.1.9 schema.
-  @supervision_receipt_cancellation_liveness_objects [
-    %{
-      type: "table",
-      name: "supervision_receipt_cancellation_epoch",
-      sql: """
-      CREATE TABLE IF NOT EXISTS supervision_receipt_cancellation_epoch (
-        id INTEGER PRIMARY KEY CHECK(id = 0),
-        shape TEXT NOT NULL CHECK(shape = 'supervision-receipt-cancellation-v1-019'),
-        activatedAt INTEGER NOT NULL CHECK(activatedAt >= 0),
-        principal TEXT NOT NULL CHECK(principal = 'process:tightbeam')
+  @cancellation_epoch_supervision_receipt %{
+    type: "table",
+    name: "supervision_receipt_cancellation_epoch",
+    sql: """
+    CREATE TABLE IF NOT EXISTS supervision_receipt_cancellation_epoch (
+      id INTEGER PRIMARY KEY CHECK(id = 0),
+      shape TEXT NOT NULL CHECK(shape = 'supervision-receipt-cancellation-v1-019'),
+      activatedAt INTEGER NOT NULL CHECK(activatedAt >= 0),
+      principal TEXT NOT NULL CHECK(principal = 'process:tightbeam')
+    )
+    """
+  }
+
+  @wake_cancellations_supervision_receipt %{
+    type: "table",
+    name: "wake_cancellations",
+    sql: """
+    CREATE TABLE IF NOT EXISTS wake_cancellations (
+      wakeId TEXT PRIMARY KEY,
+      wakeState TEXT NOT NULL DEFAULT 'canceled' CHECK (wakeState = 'canceled'),
+      canceledAt INTEGER NOT NULL CHECK (canceledAt >= 0),
+      requesterKind TEXT NOT NULL CHECK (requesterKind IN ('user','session','process')),
+      requesterId TEXT NOT NULL,
+      reasonKind TEXT NOT NULL CHECK (reasonKind IN (
+        'requester_withdrew','superseded','obligation_disposed','cannot_proceed_released',
+        'routing_bracket_satisfied','target_retired','production_unmatched',
+        'consumer_unavailable','target_unresolvable'
+      )),
+      causalSourceKind TEXT NOT NULL CHECK (causalSourceKind IN (
+        'verb_call','wake','progress_attest','condition_fact','assignment_transition',
+        'work_item_transition','decision_request','monitor_generation','routing_bracket',
+        'session_transition','scheduler_delivery','supervision_receipt'
+      )),
+      causalSourceId TEXT NOT NULL,
+      outcomeKind TEXT NOT NULL CHECK (
+        outcomeKind IN ('replacement','disposition','no_replacement')
+      ),
+      replacementWakeId TEXT REFERENCES wakes(wakeId) DEFERRABLE INITIALLY DEFERRED,
+      dispositionKind TEXT CHECK (dispositionKind IN (
+        'assignment_transition','work_item_transition',
+        'decision_request_transition','monitor_generation_transition'
+      )),
+      dispositionId TEXT,
+      primaryWorkKind TEXT CHECK (primaryWorkKind IN ('assignment','work_item')),
+      primaryWorkId TEXT,
+      workImpactKind TEXT NOT NULL CHECK (
+        workImpactKind IN ('no_linked_work','linked_work_not_open','linked_work_open')
+      ),
+      livenessTriggerKind TEXT CHECK (livenessTriggerKind IN (
+        'supervision_entitlement','supervision_transfer','pending_wake','routing_bracket'
+      )),
+      livenessTriggerId TEXT,
+      actionNeeded INTEGER NOT NULL CHECK (actionNeeded IN (0,1)),
+      FOREIGN KEY (wakeId, wakeState, canceledAt)
+        REFERENCES wakes(wakeId, state, canceledAt) DEFERRABLE INITIALLY DEFERRED,
+      CHECK (
+        (workImpactKind = 'no_linked_work' AND primaryWorkKind IS NULL AND
+         primaryWorkId IS NULL)
+        OR
+        (workImpactKind IN ('linked_work_not_open','linked_work_open') AND
+         primaryWorkKind IS NOT NULL AND primaryWorkId IS NOT NULL)
+      ),
+      CHECK (
+        (outcomeKind = 'replacement' AND replacementWakeId IS NOT NULL AND
+         replacementWakeId != wakeId AND dispositionKind IS NULL AND dispositionId IS NULL AND
+         livenessTriggerKind IS NULL AND livenessTriggerId IS NULL AND actionNeeded = 0 AND
+         workImpactKind != 'linked_work_not_open')
+        OR
+        (outcomeKind = 'disposition' AND replacementWakeId IS NULL AND
+         dispositionKind IS NOT NULL AND dispositionId IS NOT NULL AND
+         ((workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NOT NULL AND
+           livenessTriggerId IS NOT NULL AND actionNeeded = 1)
+          OR
+          (workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NULL AND
+           livenessTriggerId IS NULL AND actionNeeded = 0 AND
+           requesterKind = 'process' AND requesterId = 'tightbeam:effort-checkin' AND
+           reasonKind = 'obligation_disposed' AND causalSourceKind = 'decision_request' AND
+           dispositionKind = 'decision_request_transition' AND
+           causalSourceId = dispositionId)
+          OR
+          (workImpactKind != 'linked_work_open' AND livenessTriggerKind IS NULL AND
+           livenessTriggerId IS NULL AND actionNeeded = 0)))
+        OR
+        (outcomeKind = 'no_replacement' AND replacementWakeId IS NULL AND
+         dispositionKind IS NULL AND dispositionId IS NULL AND
+         ((workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NOT NULL AND
+           livenessTriggerId IS NOT NULL AND actionNeeded = 1)
+          OR
+          (workImpactKind = 'linked_work_open' AND
+           livenessTriggerKind IS NULL AND livenessTriggerId IS NULL AND actionNeeded = 0 AND
+           requesterKind = 'process' AND requesterId = 'tightbeam:rail-remedy' AND
+           reasonKind = 'superseded' AND causalSourceKind = 'wake')
+     OR
+          (workImpactKind != 'linked_work_open' AND livenessTriggerKind IS NULL AND
+           livenessTriggerId IS NULL AND actionNeeded = 0)))
+      ),
+      CHECK (
+        (reasonKind = 'requester_withdrew' AND causalSourceKind = 'verb_call' AND
+         outcomeKind = 'no_replacement')
+        OR
+        (requesterKind = 'process' AND (
+                (requesterId = 'tightbeam:rail-remedy' AND
+           ((reasonKind = 'target_unresolvable' AND
+             causalSourceKind = 'scheduler_delivery' AND outcomeKind = 'replacement')
+            OR
+            (reasonKind = 'superseded' AND
+             causalSourceKind = 'wake' AND outcomeKind = 'no_replacement')))
+          OR
+    (requesterId = 'tightbeam:wake-scheduler' AND
+           ((reasonKind = 'production_unmatched' AND causalSourceKind = 'condition_fact' AND
+             outcomeKind = 'no_replacement')
+            OR
+            (reasonKind IN ('consumer_unavailable','target_unresolvable') AND
+             causalSourceKind = 'scheduler_delivery' AND outcomeKind = 'no_replacement')))
+          OR
+          (requesterId = 'tightbeam:work-items' AND
+           reasonKind = 'routing_bracket_satisfied' AND
+           causalSourceKind IN ('assignment_transition','work_item_transition','routing_bracket') AND
+           outcomeKind IN ('replacement','disposition'))
+          OR
+              (requesterId = 'tightbeam:assignments' AND
+         ((reasonKind = 'obligation_disposed' AND
+           causalSourceKind = 'assignment_transition' AND outcomeKind = 'disposition')
+          OR
+          (reasonKind = 'cannot_proceed_released' AND
+           causalSourceKind = 'condition_fact' AND outcomeKind = 'no_replacement')))
+
+          OR
+          (requesterId = 'tightbeam:effort-checkin' AND
+           ((reasonKind = 'superseded' AND
+             causalSourceKind IN ('wake','monitor_generation','decision_request') AND
+             outcomeKind = 'replacement')
+            OR
+            (reasonKind = 'obligation_disposed' AND
+             causalSourceKind IN ('work_item_transition','decision_request','monitor_generation') AND
+             outcomeKind = 'disposition')))
+        OR
+        (requesterId = 'tightbeam:supervision' AND reasonKind = 'superseded' AND
+         causalSourceKind IN ('progress_attest','supervision_receipt') AND outcomeKind = 'no_replacement')
+        OR
+        -- The batcher consumes exactly one member by naming the digest wake
+        -- that replaces it. No other cancellation shape is admitted.
+        (requesterId = 'tightbeam:batcher' AND reasonKind = 'superseded' AND
+         causalSourceKind = 'wake' AND outcomeKind = 'replacement')
+        OR
+        (requesterId = 'tightbeam:retirement' AND
+           ((reasonKind = 'target_retired' AND causalSourceKind = 'session_transition' AND
+             outcomeKind IN ('replacement','no_replacement'))
+            OR
+            (reasonKind = 'obligation_disposed' AND
+             causalSourceKind = 'assignment_transition' AND outcomeKind = 'disposition')))
+        ))
       )
-      """
-    }
-    | Enum.map(@cannot_proceed_liveness_objects, fn
-        %{name: "wake_cancellations", sql: sql} = object ->
-          old_source_tail = "'session_transition','scheduler_delivery'"
-          new_source_tail = "'session_transition','scheduler_delivery','supervision_receipt'"
+    )
+    """
+  }
 
-          new_supervision_route =
-            "causalSourceKind IN ('progress_attest','supervision_receipt') AND outcomeKind = 'no_replacement')"
-
-          true = String.contains?(sql, old_source_tail)
-          true = String.contains?(sql, "causalSourceKind = 'progress_attest'")
-
-          sql =
-            sql
-            |> String.replace(old_source_tail, new_source_tail, global: false)
-            |> String.replace(
-              "causalSourceKind = 'progress_attest' AND outcomeKind = 'no_replacement')",
-              new_supervision_route,
-              global: false
-            )
-
-          %{object | sql: sql}
-
-        object ->
-          object
-      end)
-  ]
+  @supervision_receipt_cancellation_liveness_objects [@cancellation_epoch_supervision_receipt] ++
+                                                       @shared_liveness_before_cancellations ++
+                                                       [
+                                                         @wake_cancellations_supervision_receipt
+                                                         | @shared_liveness_after_cancellations
+                                                       ]
 
   # Explicit sender replacement of an unsealed assignment notice is a distinct
   # typed cancellation route. Its caller proves the durable replacement request
   # and exact assignment before this shape admits the cancellation row.
-  @assignment_source_replacement_liveness_objects Enum.map(
-                                                    @supervision_receipt_cancellation_liveness_objects,
-                                                    fn
-                                                      %{name: "wake_cancellations", sql: sql} =
-                                                          object ->
-                                                        anchor =
-                                                          "(requesterId = 'tightbeam:effort-checkin' AND"
+  @wake_cancellations_assignment_source_replacement %{
+    type: "table",
+    name: "wake_cancellations",
+    sql: """
+    CREATE TABLE IF NOT EXISTS wake_cancellations (
+      wakeId TEXT PRIMARY KEY,
+      wakeState TEXT NOT NULL DEFAULT 'canceled' CHECK (wakeState = 'canceled'),
+      canceledAt INTEGER NOT NULL CHECK (canceledAt >= 0),
+      requesterKind TEXT NOT NULL CHECK (requesterKind IN ('user','session','process')),
+      requesterId TEXT NOT NULL,
+      reasonKind TEXT NOT NULL CHECK (reasonKind IN (
+        'requester_withdrew','superseded','obligation_disposed','cannot_proceed_released',
+        'routing_bracket_satisfied','target_retired','production_unmatched',
+        'consumer_unavailable','target_unresolvable'
+      )),
+      causalSourceKind TEXT NOT NULL CHECK (causalSourceKind IN (
+        'verb_call','wake','progress_attest','condition_fact','assignment_transition',
+        'work_item_transition','decision_request','monitor_generation','routing_bracket',
+        'session_transition','scheduler_delivery','supervision_receipt'
+      )),
+      causalSourceId TEXT NOT NULL,
+      outcomeKind TEXT NOT NULL CHECK (
+        outcomeKind IN ('replacement','disposition','no_replacement')
+      ),
+      replacementWakeId TEXT REFERENCES wakes(wakeId) DEFERRABLE INITIALLY DEFERRED,
+      dispositionKind TEXT CHECK (dispositionKind IN (
+        'assignment_transition','work_item_transition',
+        'decision_request_transition','monitor_generation_transition'
+      )),
+      dispositionId TEXT,
+      primaryWorkKind TEXT CHECK (primaryWorkKind IN ('assignment','work_item')),
+      primaryWorkId TEXT,
+      workImpactKind TEXT NOT NULL CHECK (
+        workImpactKind IN ('no_linked_work','linked_work_not_open','linked_work_open')
+      ),
+      livenessTriggerKind TEXT CHECK (livenessTriggerKind IN (
+        'supervision_entitlement','supervision_transfer','pending_wake','routing_bracket'
+      )),
+      livenessTriggerId TEXT,
+      actionNeeded INTEGER NOT NULL CHECK (actionNeeded IN (0,1)),
+      FOREIGN KEY (wakeId, wakeState, canceledAt)
+        REFERENCES wakes(wakeId, state, canceledAt) DEFERRABLE INITIALLY DEFERRED,
+      CHECK (
+        (workImpactKind = 'no_linked_work' AND primaryWorkKind IS NULL AND
+         primaryWorkId IS NULL)
+        OR
+        (workImpactKind IN ('linked_work_not_open','linked_work_open') AND
+         primaryWorkKind IS NOT NULL AND primaryWorkId IS NOT NULL)
+      ),
+      CHECK (
+        (outcomeKind = 'replacement' AND replacementWakeId IS NOT NULL AND
+         replacementWakeId != wakeId AND dispositionKind IS NULL AND dispositionId IS NULL AND
+         livenessTriggerKind IS NULL AND livenessTriggerId IS NULL AND actionNeeded = 0 AND
+         workImpactKind != 'linked_work_not_open')
+        OR
+        (outcomeKind = 'disposition' AND replacementWakeId IS NULL AND
+         dispositionKind IS NOT NULL AND dispositionId IS NOT NULL AND
+         ((workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NOT NULL AND
+           livenessTriggerId IS NOT NULL AND actionNeeded = 1)
+          OR
+          (workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NULL AND
+           livenessTriggerId IS NULL AND actionNeeded = 0 AND
+           requesterKind = 'process' AND requesterId = 'tightbeam:effort-checkin' AND
+           reasonKind = 'obligation_disposed' AND causalSourceKind = 'decision_request' AND
+           dispositionKind = 'decision_request_transition' AND
+           causalSourceId = dispositionId)
+          OR
+          (workImpactKind != 'linked_work_open' AND livenessTriggerKind IS NULL AND
+           livenessTriggerId IS NULL AND actionNeeded = 0)))
+        OR
+        (outcomeKind = 'no_replacement' AND replacementWakeId IS NULL AND
+         dispositionKind IS NULL AND dispositionId IS NULL AND
+         ((workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NOT NULL AND
+           livenessTriggerId IS NOT NULL AND actionNeeded = 1)
+          OR
+          (workImpactKind = 'linked_work_open' AND
+           livenessTriggerKind IS NULL AND livenessTriggerId IS NULL AND actionNeeded = 0 AND
+           requesterKind = 'process' AND requesterId = 'tightbeam:rail-remedy' AND
+           reasonKind = 'superseded' AND causalSourceKind = 'wake')
+     OR
+          (workImpactKind != 'linked_work_open' AND livenessTriggerKind IS NULL AND
+           livenessTriggerId IS NULL AND actionNeeded = 0)))
+      ),
+      CHECK (
+        (reasonKind = 'requester_withdrew' AND causalSourceKind = 'verb_call' AND
+         outcomeKind = 'no_replacement')
+        OR
+        (requesterKind = 'process' AND (
+                (requesterId = 'tightbeam:rail-remedy' AND
+           ((reasonKind = 'target_unresolvable' AND
+             causalSourceKind = 'scheduler_delivery' AND outcomeKind = 'replacement')
+            OR
+            (reasonKind = 'superseded' AND
+             causalSourceKind = 'wake' AND outcomeKind = 'no_replacement')))
+          OR
+    (requesterId = 'tightbeam:wake-scheduler' AND
+           ((reasonKind = 'production_unmatched' AND causalSourceKind = 'condition_fact' AND
+             outcomeKind = 'no_replacement')
+            OR
+            (reasonKind IN ('consumer_unavailable','target_unresolvable') AND
+             causalSourceKind = 'scheduler_delivery' AND outcomeKind = 'no_replacement')))
+          OR
+          (requesterId = 'tightbeam:work-items' AND
+           reasonKind = 'routing_bracket_satisfied' AND
+           causalSourceKind IN ('assignment_transition','work_item_transition','routing_bracket') AND
+           outcomeKind IN ('replacement','disposition'))
+          OR
+              (requesterId = 'tightbeam:assignments' AND
+         ((reasonKind = 'obligation_disposed' AND
+           causalSourceKind = 'assignment_transition' AND outcomeKind = 'disposition')
+          OR
+          (reasonKind = 'cannot_proceed_released' AND
+           causalSourceKind = 'condition_fact' AND outcomeKind = 'no_replacement')))
 
-                                                        assignment_replacement = """
-                                                        (requesterId = 'tightbeam:assignments' AND reasonKind = 'superseded' AND
-                                                         causalSourceKind = 'wake' AND outcomeKind = 'replacement')
-                                                        OR
-                                                        """
+          OR
+          (requesterId = 'tightbeam:assignments' AND reasonKind = 'superseded' AND
+     causalSourceKind = 'wake' AND outcomeKind = 'replacement')
+    OR
+    (requesterId = 'tightbeam:effort-checkin' AND
+           ((reasonKind = 'superseded' AND
+             causalSourceKind IN ('wake','monitor_generation','decision_request') AND
+             outcomeKind = 'replacement')
+            OR
+            (reasonKind = 'obligation_disposed' AND
+             causalSourceKind IN ('work_item_transition','decision_request','monitor_generation') AND
+             outcomeKind = 'disposition')))
+        OR
+        (requesterId = 'tightbeam:supervision' AND reasonKind = 'superseded' AND
+         causalSourceKind IN ('progress_attest','supervision_receipt') AND outcomeKind = 'no_replacement')
+        OR
+        -- The batcher consumes exactly one member by naming the digest wake
+        -- that replaces it. No other cancellation shape is admitted.
+        (requesterId = 'tightbeam:batcher' AND reasonKind = 'superseded' AND
+         causalSourceKind = 'wake' AND outcomeKind = 'replacement')
+        OR
+        (requesterId = 'tightbeam:retirement' AND
+           ((reasonKind = 'target_retired' AND causalSourceKind = 'session_transition' AND
+             outcomeKind IN ('replacement','no_replacement'))
+            OR
+            (reasonKind = 'obligation_disposed' AND
+             causalSourceKind = 'assignment_transition' AND outcomeKind = 'disposition')))
+        ))
+      )
+    )
+    """
+  }
 
-                                                        true = String.contains?(sql, anchor)
-
-                                                        %{
-                                                          object
-                                                          | sql:
-                                                              String.replace(
-                                                                sql,
-                                                                anchor,
-                                                                assignment_replacement <> anchor,
-                                                                global: false
-                                                              )
-                                                        }
-
-                                                      object ->
-                                                        object
-                                                    end
-                                                  )
+  @assignment_source_replacement_liveness_objects [@cancellation_epoch_supervision_receipt] ++
+                                                    @shared_liveness_before_cancellations ++
+                                                    [
+                                                      @wake_cancellations_assignment_source_replacement
+                                                      | @shared_liveness_after_cancellations
+                                                    ]
 
   # A current holder's progress attest clears its pending effort prod directly;
   # no later liveness action is owed for that exact source event. Keep the
   # earlier stamped cancellation DDL byte-exact and migrate this narrow route
   # behind its own activation marker.
-  @effort_holder_activity_cancellation_objects [
-    %{
-      type: "table",
-      name: "effort_holder_activity_cancellation_epoch",
-      sql: """
-      CREATE TABLE IF NOT EXISTS effort_holder_activity_cancellation_epoch (
-        id INTEGER PRIMARY KEY CHECK(id = 0),
-        shape TEXT NOT NULL CHECK(shape = 'effort-holder-activity-cancellation-v1-019'),
-        activatedAt INTEGER NOT NULL CHECK(activatedAt >= 0),
-        principal TEXT NOT NULL CHECK(principal = 'process:tightbeam')
+  @cancellation_epoch_effort_holder_activity %{
+    type: "table",
+    name: "effort_holder_activity_cancellation_epoch",
+    sql: """
+    CREATE TABLE IF NOT EXISTS effort_holder_activity_cancellation_epoch (
+      id INTEGER PRIMARY KEY CHECK(id = 0),
+      shape TEXT NOT NULL CHECK(shape = 'effort-holder-activity-cancellation-v1-019'),
+      activatedAt INTEGER NOT NULL CHECK(activatedAt >= 0),
+      principal TEXT NOT NULL CHECK(principal = 'process:tightbeam')
+    )
+    """
+  }
+
+  @wake_cancellations_effort_holder_activity %{
+    type: "table",
+    name: "wake_cancellations",
+    sql: """
+    CREATE TABLE IF NOT EXISTS wake_cancellations (
+      wakeId TEXT PRIMARY KEY,
+      wakeState TEXT NOT NULL DEFAULT 'canceled' CHECK (wakeState = 'canceled'),
+      canceledAt INTEGER NOT NULL CHECK (canceledAt >= 0),
+      requesterKind TEXT NOT NULL CHECK (requesterKind IN ('user','session','process')),
+      requesterId TEXT NOT NULL,
+      reasonKind TEXT NOT NULL CHECK (reasonKind IN (
+        'requester_withdrew','superseded','obligation_disposed','cannot_proceed_released',
+        'routing_bracket_satisfied','target_retired','production_unmatched',
+        'consumer_unavailable','target_unresolvable','condition_cleared'
+      )),
+      causalSourceKind TEXT NOT NULL CHECK (causalSourceKind IN (
+        'verb_call','wake','progress_attest','condition_fact','assignment_transition',
+        'work_item_transition','decision_request','monitor_generation','routing_bracket',
+        'session_transition','scheduler_delivery','sentinel_transition','harness_health_transition','supervision_receipt'
+      )),
+      causalSourceId TEXT NOT NULL,
+      outcomeKind TEXT NOT NULL CHECK (
+        outcomeKind IN ('replacement','disposition','no_replacement')
+      ),
+      replacementWakeId TEXT REFERENCES wakes(wakeId) DEFERRABLE INITIALLY DEFERRED,
+      dispositionKind TEXT CHECK (dispositionKind IN (
+        'assignment_transition','work_item_transition',
+        'decision_request_transition','monitor_generation_transition'
+      )),
+      dispositionId TEXT,
+      primaryWorkKind TEXT CHECK (primaryWorkKind IN ('assignment','work_item')),
+      primaryWorkId TEXT,
+      workImpactKind TEXT NOT NULL CHECK (
+        workImpactKind IN ('no_linked_work','linked_work_not_open','linked_work_open')
+      ),
+      livenessTriggerKind TEXT CHECK (livenessTriggerKind IN (
+        'supervision_entitlement','supervision_transfer','pending_wake','routing_bracket'
+      )),
+      livenessTriggerId TEXT,
+      actionNeeded INTEGER NOT NULL CHECK (actionNeeded IN (0,1)),
+      FOREIGN KEY (wakeId, wakeState, canceledAt)
+        REFERENCES wakes(wakeId, state, canceledAt) DEFERRABLE INITIALLY DEFERRED,
+      CHECK (
+        (workImpactKind = 'no_linked_work' AND primaryWorkKind IS NULL AND
+         primaryWorkId IS NULL)
+        OR
+        (workImpactKind IN ('linked_work_not_open','linked_work_open') AND
+         primaryWorkKind IS NOT NULL AND primaryWorkId IS NOT NULL)
+      ),
+      CHECK (
+        (outcomeKind = 'replacement' AND replacementWakeId IS NOT NULL AND
+         replacementWakeId != wakeId AND dispositionKind IS NULL AND dispositionId IS NULL AND
+         livenessTriggerKind IS NULL AND livenessTriggerId IS NULL AND actionNeeded = 0 AND
+         workImpactKind != 'linked_work_not_open')
+        OR
+        (outcomeKind = 'disposition' AND replacementWakeId IS NULL AND
+         dispositionKind IS NOT NULL AND dispositionId IS NOT NULL AND
+         ((workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NOT NULL AND
+           livenessTriggerId IS NOT NULL AND actionNeeded = 1)
+          OR
+          (workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NULL AND
+           livenessTriggerId IS NULL AND actionNeeded = 0 AND
+           requesterKind = 'process' AND requesterId = 'tightbeam:effort-checkin' AND
+           reasonKind = 'obligation_disposed' AND causalSourceKind = 'decision_request' AND
+           dispositionKind = 'decision_request_transition' AND
+           causalSourceId = dispositionId)
+          OR
+            (workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NULL AND
+       livenessTriggerId IS NULL AND actionNeeded = 0 AND requesterKind = 'process' AND
+       requesterId = 'tightbeam:assignments' AND reasonKind = 'obligation_disposed' AND
+       causalSourceKind = 'assignment_transition' AND dispositionKind = 'assignment_transition' AND
+       causalSourceId = dispositionId)
+      OR
+      (workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NULL AND
+       livenessTriggerId IS NULL AND actionNeeded = 0 AND requesterKind = 'process' AND
+       requesterId = 'tightbeam:escalation' AND reasonKind = 'obligation_disposed' AND
+       causalSourceKind = 'decision_request' AND dispositionKind = 'decision_request_transition' AND
+       causalSourceId = dispositionId)
+      OR
+      (workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NULL AND
+       livenessTriggerId IS NULL AND actionNeeded = 0 AND requesterKind = 'process' AND
+       requesterId = 'tightbeam:retirement' AND reasonKind = 'obligation_disposed' AND
+       causalSourceKind = 'assignment_transition' AND dispositionKind = 'assignment_transition' AND
+       causalSourceId = dispositionId)
+      OR
+    (workImpactKind != 'linked_work_open' AND livenessTriggerKind IS NULL AND
+           livenessTriggerId IS NULL AND actionNeeded = 0)))
+        OR
+        (outcomeKind = 'no_replacement' AND replacementWakeId IS NULL AND
+         dispositionKind IS NULL AND dispositionId IS NULL AND
+         ((workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NOT NULL AND
+           livenessTriggerId IS NOT NULL AND actionNeeded = 1)
+          OR
+          (workImpactKind = 'linked_work_open' AND
+           livenessTriggerKind IS NULL AND livenessTriggerId IS NULL AND actionNeeded = 0 AND
+           requesterKind = 'process' AND requesterId = 'tightbeam:rail-remedy' AND
+           reasonKind = 'superseded' AND causalSourceKind = 'wake')
+     OR
+          (workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NULL AND livenessTriggerId IS NULL AND actionNeeded = 0 AND requesterKind = 'process' AND requesterId = 'tightbeam:effort-checkin' AND reasonKind = 'superseded' AND causalSourceKind = 'progress_attest') OR
+                  (workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NULL AND
+       livenessTriggerId IS NULL AND actionNeeded = 0 AND requesterKind = 'process' AND
+       requesterId = 'tightbeam:retirement' AND reasonKind = 'target_retired' AND
+       causalSourceKind = 'session_transition')
+      OR
+      (workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NULL AND
+       livenessTriggerId IS NULL AND actionNeeded = 0 AND requesterKind = 'process' AND
+       requesterId = 'tightbeam:assignments' AND reasonKind = 'cannot_proceed_released' AND
+       causalSourceKind = 'condition_fact')
+      OR
+      (workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NULL AND
+       livenessTriggerId IS NULL AND actionNeeded = 0 AND requesterKind = 'process' AND
+       requesterId = 'tightbeam:sentinel-supervisor' AND reasonKind = 'condition_cleared' AND
+       causalSourceKind = 'sentinel_transition')
+      OR
+    (workImpactKind != 'linked_work_open' AND livenessTriggerKind IS NULL AND
+           livenessTriggerId IS NULL AND actionNeeded = 0)))
+      ),
+      CHECK (
+        (reasonKind = 'requester_withdrew' AND causalSourceKind = 'verb_call' AND
+         outcomeKind = 'no_replacement')
+        OR
+        (requesterKind = 'process' AND (
+                (requesterId = 'tightbeam:rail-remedy' AND
+           ((reasonKind = 'target_unresolvable' AND
+             causalSourceKind = 'scheduler_delivery' AND outcomeKind = 'replacement')
+            OR
+            (reasonKind = 'superseded' AND
+             causalSourceKind = 'wake' AND outcomeKind = 'no_replacement')))
+          OR
+    (requesterId = 'tightbeam:wake-scheduler' AND
+           ((reasonKind = 'production_unmatched' AND causalSourceKind = 'condition_fact' AND
+             outcomeKind = 'no_replacement')
+            OR
+            (reasonKind IN ('consumer_unavailable','target_unresolvable') AND
+             causalSourceKind = 'scheduler_delivery' AND outcomeKind = 'no_replacement')))
+          OR
+          (requesterId = 'tightbeam:work-items' AND
+           reasonKind = 'routing_bracket_satisfied' AND
+           causalSourceKind IN ('assignment_transition','work_item_transition','routing_bracket') AND
+           outcomeKind IN ('replacement','disposition'))
+          OR
+              (requesterId = 'tightbeam:assignments' AND
+         ((reasonKind = 'obligation_disposed' AND
+           causalSourceKind = 'assignment_transition' AND outcomeKind = 'disposition')
+          OR
+          (reasonKind = 'cannot_proceed_released' AND
+           causalSourceKind = 'condition_fact' AND outcomeKind = 'no_replacement')))
+
+          OR
+          (requesterId = 'tightbeam:assignments' AND reasonKind = 'superseded' AND
+     causalSourceKind = 'wake' AND outcomeKind = 'replacement')
+    OR
+    (requesterId = 'tightbeam:effort-checkin' AND
+           ((reasonKind = 'superseded' AND
+             causalSourceKind IN ('wake','monitor_generation','decision_request') AND
+             outcomeKind = 'replacement')
+            OR
+            (reasonKind = 'obligation_disposed' AND
+             causalSourceKind IN ('work_item_transition','decision_request','monitor_generation') AND
+             outcomeKind = 'disposition')))
+        OR
+        (requesterId = 'tightbeam:effort-checkin' AND reasonKind = 'superseded' AND
+         causalSourceKind = 'progress_attest' AND outcomeKind = 'no_replacement')
+        OR
+        (requesterId = 'tightbeam:escalation' AND reasonKind = 'obligation_disposed' AND causalSourceKind = 'decision_request' AND outcomeKind = 'disposition')
+        OR
+        (requesterId = 'tightbeam:sentinel-supervisor' AND reasonKind = 'condition_cleared' AND causalSourceKind = 'sentinel_transition' AND outcomeKind = 'no_replacement')
+        OR
+        (requesterId = 'tightbeam:harness-health' AND reasonKind = 'condition_cleared' AND causalSourceKind = 'harness_health_transition' AND outcomeKind = 'no_replacement')
+        OR
+        (requesterId = 'tightbeam:supervision' AND reasonKind = 'superseded' AND
+         causalSourceKind IN ('progress_attest','supervision_receipt') AND outcomeKind = 'no_replacement')
+        OR
+        -- The batcher consumes exactly one member by naming the digest wake
+        -- that replaces it. No other cancellation shape is admitted.
+        (requesterId = 'tightbeam:batcher' AND reasonKind = 'superseded' AND
+         causalSourceKind = 'wake' AND outcomeKind = 'replacement')
+        OR
+        (requesterId = 'tightbeam:retirement' AND
+           ((reasonKind = 'target_retired' AND causalSourceKind = 'session_transition' AND
+             outcomeKind IN ('replacement','no_replacement'))
+            OR
+            (reasonKind = 'obligation_disposed' AND
+             causalSourceKind = 'assignment_transition' AND outcomeKind = 'disposition')))
+        ))
       )
-      """
-    }
-    | Enum.map(@assignment_source_replacement_liveness_objects, fn
-        %{name: "wake_cancellations", sql: sql} = object ->
-          disposition_anchor = "(outcomeKind = 'disposition' AND replacementWakeId IS NULL AND"
+    )
+    """
+  }
 
-          no_replacement_anchor =
-            "(outcomeKind = 'no_replacement' AND replacementWakeId IS NULL AND"
-
-          fallback_clause =
-            "(workImpactKind != 'linked_work_open' AND livenessTriggerKind IS NULL AND\n" <>
-              "       livenessTriggerId IS NULL AND actionNeeded = 0)))"
-
-          # Each match admits exactly one occurrence: the disposition arm, then
-          # the no-replacement arm, each closed by its no-linked-work fallback.
-          [head, disposition_and_rest] = String.split(sql, disposition_anchor)
-
-          [disposition_arm, no_replacement_and_rest] =
-            String.split(disposition_and_rest, no_replacement_anchor)
-
-          [disposition_head, disposition_tail] = String.split(disposition_arm, fallback_clause)
-
-          [no_replacement_head, no_replacement_tail] =
-            String.split(no_replacement_and_rest, fallback_clause)
-
-          # The O2 predecessor adds a historical rail-remedy alternative before
-          # the ordinary no-linked-work fallback. Insert the new source routes
-          # at that boundary, preserving both predecessor alternatives verbatim.
-          true =
-            String.contains?(no_replacement_head, "requesterId = 'tightbeam:rail-remedy' AND")
-
-          holder_activity_arm =
-            "(workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NULL AND " <>
-              "livenessTriggerId IS NULL AND actionNeeded = 0 AND requesterKind = 'process' AND " <>
-              "requesterId = 'tightbeam:effort-checkin' AND reasonKind = 'superseded' AND " <>
-              "causalSourceKind = 'progress_attest')"
-
-          # The source owns these clears. They happen in the same transaction
-          # as an assignment completion or terminal decision transition, so
-          # open linked work must not require an inactivity deadline to permit
-          # the source's own notice to be retracted.
-          source_disposition_arms = """
-            (workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NULL AND
-             livenessTriggerId IS NULL AND actionNeeded = 0 AND requesterKind = 'process' AND
-             requesterId = 'tightbeam:assignments' AND reasonKind = 'obligation_disposed' AND
-             causalSourceKind = 'assignment_transition' AND dispositionKind = 'assignment_transition' AND
-             causalSourceId = dispositionId)
-            OR
-            (workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NULL AND
-             livenessTriggerId IS NULL AND actionNeeded = 0 AND requesterKind = 'process' AND
-             requesterId = 'tightbeam:escalation' AND reasonKind = 'obligation_disposed' AND
-             causalSourceKind = 'decision_request' AND dispositionKind = 'decision_request_transition' AND
-             causalSourceId = dispositionId)
-            OR
-            (workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NULL AND
-             livenessTriggerId IS NULL AND actionNeeded = 0 AND requesterKind = 'process' AND
-             requesterId = 'tightbeam:retirement' AND reasonKind = 'obligation_disposed' AND
-             causalSourceKind = 'assignment_transition' AND dispositionKind = 'assignment_transition' AND
-             causalSourceId = dispositionId)
-            OR
-          """
-
-          no_replacement_source_arms = """
-            (workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NULL AND
-             livenessTriggerId IS NULL AND actionNeeded = 0 AND requesterKind = 'process' AND
-             requesterId = 'tightbeam:retirement' AND reasonKind = 'target_retired' AND
-             causalSourceKind = 'session_transition')
-            OR
-            (workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NULL AND
-             livenessTriggerId IS NULL AND actionNeeded = 0 AND requesterKind = 'process' AND
-             requesterId = 'tightbeam:assignments' AND reasonKind = 'cannot_proceed_released' AND
-             causalSourceKind = 'condition_fact')
-            OR
-            (workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NULL AND
-             livenessTriggerId IS NULL AND actionNeeded = 0 AND requesterKind = 'process' AND
-             requesterId = 'tightbeam:sentinel-supervisor' AND reasonKind = 'condition_cleared' AND
-             causalSourceKind = 'sentinel_transition')
-            OR
-          """
-
-          sql =
-            head <>
-              disposition_anchor <>
-              disposition_head <>
-              source_disposition_arms <>
-              fallback_clause <>
-              disposition_tail <>
-              no_replacement_anchor <>
-              no_replacement_head <>
-              holder_activity_arm <>
-              " OR\n            " <>
-              no_replacement_source_arms <>
-              fallback_clause <>
-              no_replacement_tail
-
-          # Older stamped cancellation DDL predates the sentinel's and harness
-          # health's source-owned condition clears. Extend only the reason-kind
-          # whitelist; the scheduler's terminal-outcome rule uses the same
-          # values but is intentionally unchanged.
-          old_reason_tail = "'consumer_unavailable','target_unresolvable'\n  )),"
-
-          new_reason_tail =
-            "'consumer_unavailable','target_unresolvable','condition_cleared'\n  )),"
-
-          old_source_tail = "'session_transition','scheduler_delivery'"
-
-          new_source_tail =
-            "'session_transition','scheduler_delivery','sentinel_transition','harness_health_transition'"
-
-          requester_anchor =
-            "(requesterId = 'tightbeam:supervision' AND reasonKind = 'superseded' AND"
-
-          source_requester_routes =
-            "(requesterId = 'tightbeam:effort-checkin' AND reasonKind = 'superseded' AND\n" <>
-              "     causalSourceKind = 'progress_attest' AND outcomeKind = 'no_replacement')\n" <>
-              "    OR\n    " <>
-              "(requesterId = 'tightbeam:escalation' AND reasonKind = 'obligation_disposed' AND " <>
-              "causalSourceKind = 'decision_request' AND outcomeKind = 'disposition')\n    OR\n    " <>
-              "(requesterId = 'tightbeam:sentinel-supervisor' AND reasonKind = 'condition_cleared' AND " <>
-              "causalSourceKind = 'sentinel_transition' AND outcomeKind = 'no_replacement')\n    OR\n    " <>
-              "(requesterId = 'tightbeam:harness-health' AND reasonKind = 'condition_cleared' AND " <>
-              "causalSourceKind = 'harness_health_transition' AND outcomeKind = 'no_replacement')\n    OR\n    "
-
-          [_, _] = String.split(sql, old_reason_tail)
-          [_, _] = String.split(sql, old_source_tail)
-          [_, _] = String.split(sql, requester_anchor)
-
-          sql =
-            sql
-            |> String.replace(old_reason_tail, new_reason_tail, global: false)
-            |> String.replace(old_source_tail, new_source_tail, global: false)
-            |> String.replace(requester_anchor, source_requester_routes <> requester_anchor,
-              global: false
-            )
-
-          %{object | sql: sql}
-
-        object ->
-          object
-      end)
-  ]
+  @effort_holder_activity_cancellation_objects [
+                                                 @cancellation_epoch_effort_holder_activity,
+                                                 @cancellation_epoch_supervision_receipt
+                                               ] ++
+                                                 @shared_liveness_before_cancellations ++
+                                                 [
+                                                   @wake_cancellations_effort_holder_activity
+                                                   | @shared_liveness_after_cancellations
+                                                 ]
 
   # Pending elected notices may be withdrawn when their rail no longer matches.
   # Only the requester carrier changes; linked-work liveness checks stay intact.
   @row_reaction_cancellation_migration "row-reaction-cancellation/v1"
-  @row_reaction_cancellation_objects Enum.map(@effort_holder_activity_cancellation_objects, fn
-                                       %{name: "wake_cancellations", sql: sql} = object ->
-                                         anchor =
-                                           "(requesterId = 'tightbeam:supervision' AND reasonKind = 'superseded' AND"
 
-                                         route =
-                                           "(requesterId = 'tightbeam:row-reactions' AND reasonKind = 'superseded' AND " <>
-                                             "causalSourceKind = 'wake' AND outcomeKind = 'no_replacement')\n OR\n "
+  @wake_cancellations_row_reaction %{
+    type: "table",
+    name: "wake_cancellations",
+    sql: """
+    CREATE TABLE IF NOT EXISTS wake_cancellations (
+      wakeId TEXT PRIMARY KEY,
+      wakeState TEXT NOT NULL DEFAULT 'canceled' CHECK (wakeState = 'canceled'),
+      canceledAt INTEGER NOT NULL CHECK (canceledAt >= 0),
+      requesterKind TEXT NOT NULL CHECK (requesterKind IN ('user','session','process')),
+      requesterId TEXT NOT NULL,
+      reasonKind TEXT NOT NULL CHECK (reasonKind IN (
+        'requester_withdrew','superseded','obligation_disposed','cannot_proceed_released',
+        'routing_bracket_satisfied','target_retired','production_unmatched',
+        'consumer_unavailable','target_unresolvable','condition_cleared'
+      )),
+      causalSourceKind TEXT NOT NULL CHECK (causalSourceKind IN (
+        'verb_call','wake','progress_attest','condition_fact','assignment_transition',
+        'work_item_transition','decision_request','monitor_generation','routing_bracket',
+        'session_transition','scheduler_delivery','sentinel_transition','harness_health_transition','supervision_receipt'
+      )),
+      causalSourceId TEXT NOT NULL,
+      outcomeKind TEXT NOT NULL CHECK (
+        outcomeKind IN ('replacement','disposition','no_replacement')
+      ),
+      replacementWakeId TEXT REFERENCES wakes(wakeId) DEFERRABLE INITIALLY DEFERRED,
+      dispositionKind TEXT CHECK (dispositionKind IN (
+        'assignment_transition','work_item_transition',
+        'decision_request_transition','monitor_generation_transition'
+      )),
+      dispositionId TEXT,
+      primaryWorkKind TEXT CHECK (primaryWorkKind IN ('assignment','work_item')),
+      primaryWorkId TEXT,
+      workImpactKind TEXT NOT NULL CHECK (
+        workImpactKind IN ('no_linked_work','linked_work_not_open','linked_work_open')
+      ),
+      livenessTriggerKind TEXT CHECK (livenessTriggerKind IN (
+        'supervision_entitlement','supervision_transfer','pending_wake','routing_bracket'
+      )),
+      livenessTriggerId TEXT,
+      actionNeeded INTEGER NOT NULL CHECK (actionNeeded IN (0,1)),
+      FOREIGN KEY (wakeId, wakeState, canceledAt)
+        REFERENCES wakes(wakeId, state, canceledAt) DEFERRABLE INITIALLY DEFERRED,
+      CHECK (
+        (workImpactKind = 'no_linked_work' AND primaryWorkKind IS NULL AND
+         primaryWorkId IS NULL)
+        OR
+        (workImpactKind IN ('linked_work_not_open','linked_work_open') AND
+         primaryWorkKind IS NOT NULL AND primaryWorkId IS NOT NULL)
+      ),
+      CHECK (
+        (outcomeKind = 'replacement' AND replacementWakeId IS NOT NULL AND
+         replacementWakeId != wakeId AND dispositionKind IS NULL AND dispositionId IS NULL AND
+         livenessTriggerKind IS NULL AND livenessTriggerId IS NULL AND actionNeeded = 0 AND
+         workImpactKind != 'linked_work_not_open')
+        OR
+        (outcomeKind = 'disposition' AND replacementWakeId IS NULL AND
+         dispositionKind IS NOT NULL AND dispositionId IS NOT NULL AND
+         ((workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NOT NULL AND
+           livenessTriggerId IS NOT NULL AND actionNeeded = 1)
+          OR
+          (workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NULL AND
+           livenessTriggerId IS NULL AND actionNeeded = 0 AND
+           requesterKind = 'process' AND requesterId = 'tightbeam:effort-checkin' AND
+           reasonKind = 'obligation_disposed' AND causalSourceKind = 'decision_request' AND
+           dispositionKind = 'decision_request_transition' AND
+           causalSourceId = dispositionId)
+          OR
+            (workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NULL AND
+       livenessTriggerId IS NULL AND actionNeeded = 0 AND requesterKind = 'process' AND
+       requesterId = 'tightbeam:assignments' AND reasonKind = 'obligation_disposed' AND
+       causalSourceKind = 'assignment_transition' AND dispositionKind = 'assignment_transition' AND
+       causalSourceId = dispositionId)
+      OR
+      (workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NULL AND
+       livenessTriggerId IS NULL AND actionNeeded = 0 AND requesterKind = 'process' AND
+       requesterId = 'tightbeam:escalation' AND reasonKind = 'obligation_disposed' AND
+       causalSourceKind = 'decision_request' AND dispositionKind = 'decision_request_transition' AND
+       causalSourceId = dispositionId)
+      OR
+      (workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NULL AND
+       livenessTriggerId IS NULL AND actionNeeded = 0 AND requesterKind = 'process' AND
+       requesterId = 'tightbeam:retirement' AND reasonKind = 'obligation_disposed' AND
+       causalSourceKind = 'assignment_transition' AND dispositionKind = 'assignment_transition' AND
+       causalSourceId = dispositionId)
+      OR
+    (workImpactKind != 'linked_work_open' AND livenessTriggerKind IS NULL AND
+           livenessTriggerId IS NULL AND actionNeeded = 0)))
+        OR
+        (outcomeKind = 'no_replacement' AND replacementWakeId IS NULL AND
+         dispositionKind IS NULL AND dispositionId IS NULL AND
+         ((workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NOT NULL AND
+           livenessTriggerId IS NOT NULL AND actionNeeded = 1)
+          OR
+          (workImpactKind = 'linked_work_open' AND
+           livenessTriggerKind IS NULL AND livenessTriggerId IS NULL AND actionNeeded = 0 AND
+           requesterKind = 'process' AND requesterId = 'tightbeam:rail-remedy' AND
+           reasonKind = 'superseded' AND causalSourceKind = 'wake')
+     OR
+          (workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NULL AND livenessTriggerId IS NULL AND actionNeeded = 0 AND requesterKind = 'process' AND requesterId = 'tightbeam:effort-checkin' AND reasonKind = 'superseded' AND causalSourceKind = 'progress_attest') OR
+                  (workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NULL AND
+       livenessTriggerId IS NULL AND actionNeeded = 0 AND requesterKind = 'process' AND
+       requesterId = 'tightbeam:retirement' AND reasonKind = 'target_retired' AND
+       causalSourceKind = 'session_transition')
+      OR
+      (workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NULL AND
+       livenessTriggerId IS NULL AND actionNeeded = 0 AND requesterKind = 'process' AND
+       requesterId = 'tightbeam:assignments' AND reasonKind = 'cannot_proceed_released' AND
+       causalSourceKind = 'condition_fact')
+      OR
+      (workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NULL AND
+       livenessTriggerId IS NULL AND actionNeeded = 0 AND requesterKind = 'process' AND
+       requesterId = 'tightbeam:sentinel-supervisor' AND reasonKind = 'condition_cleared' AND
+       causalSourceKind = 'sentinel_transition')
+      OR
+    (workImpactKind != 'linked_work_open' AND livenessTriggerKind IS NULL AND
+           livenessTriggerId IS NULL AND actionNeeded = 0)))
+      ),
+      CHECK (
+        (reasonKind = 'requester_withdrew' AND causalSourceKind = 'verb_call' AND
+         outcomeKind = 'no_replacement')
+        OR
+        (requesterKind = 'process' AND (
+                (requesterId = 'tightbeam:rail-remedy' AND
+           ((reasonKind = 'target_unresolvable' AND
+             causalSourceKind = 'scheduler_delivery' AND outcomeKind = 'replacement')
+            OR
+            (reasonKind = 'superseded' AND
+             causalSourceKind = 'wake' AND outcomeKind = 'no_replacement')))
+          OR
+    (requesterId = 'tightbeam:wake-scheduler' AND
+           ((reasonKind = 'production_unmatched' AND causalSourceKind = 'condition_fact' AND
+             outcomeKind = 'no_replacement')
+            OR
+            (reasonKind IN ('consumer_unavailable','target_unresolvable') AND
+             causalSourceKind = 'scheduler_delivery' AND outcomeKind = 'no_replacement')))
+          OR
+          (requesterId = 'tightbeam:work-items' AND
+           reasonKind = 'routing_bracket_satisfied' AND
+           causalSourceKind IN ('assignment_transition','work_item_transition','routing_bracket') AND
+           outcomeKind IN ('replacement','disposition'))
+          OR
+              (requesterId = 'tightbeam:assignments' AND
+         ((reasonKind = 'obligation_disposed' AND
+           causalSourceKind = 'assignment_transition' AND outcomeKind = 'disposition')
+          OR
+          (reasonKind = 'cannot_proceed_released' AND
+           causalSourceKind = 'condition_fact' AND outcomeKind = 'no_replacement')))
 
-                                         [_, _] = String.split(sql, anchor)
+          OR
+          (requesterId = 'tightbeam:assignments' AND reasonKind = 'superseded' AND
+     causalSourceKind = 'wake' AND outcomeKind = 'replacement')
+    OR
+    (requesterId = 'tightbeam:effort-checkin' AND
+           ((reasonKind = 'superseded' AND
+             causalSourceKind IN ('wake','monitor_generation','decision_request') AND
+             outcomeKind = 'replacement')
+            OR
+            (reasonKind = 'obligation_disposed' AND
+             causalSourceKind IN ('work_item_transition','decision_request','monitor_generation') AND
+             outcomeKind = 'disposition')))
+        OR
+        (requesterId = 'tightbeam:effort-checkin' AND reasonKind = 'superseded' AND
+         causalSourceKind = 'progress_attest' AND outcomeKind = 'no_replacement')
+        OR
+        (requesterId = 'tightbeam:escalation' AND reasonKind = 'obligation_disposed' AND causalSourceKind = 'decision_request' AND outcomeKind = 'disposition')
+        OR
+        (requesterId = 'tightbeam:sentinel-supervisor' AND reasonKind = 'condition_cleared' AND causalSourceKind = 'sentinel_transition' AND outcomeKind = 'no_replacement')
+        OR
+        (requesterId = 'tightbeam:harness-health' AND reasonKind = 'condition_cleared' AND causalSourceKind = 'harness_health_transition' AND outcomeKind = 'no_replacement')
+        OR
+        (requesterId = 'tightbeam:row-reactions' AND reasonKind = 'superseded' AND causalSourceKind = 'wake' AND outcomeKind = 'no_replacement')
+     OR
+     (requesterId = 'tightbeam:supervision' AND reasonKind = 'superseded' AND
+         causalSourceKind IN ('progress_attest','supervision_receipt') AND outcomeKind = 'no_replacement')
+        OR
+        -- The batcher consumes exactly one member by naming the digest wake
+        -- that replaces it. No other cancellation shape is admitted.
+        (requesterId = 'tightbeam:batcher' AND reasonKind = 'superseded' AND
+         causalSourceKind = 'wake' AND outcomeKind = 'replacement')
+        OR
+        (requesterId = 'tightbeam:retirement' AND
+           ((reasonKind = 'target_retired' AND causalSourceKind = 'session_transition' AND
+             outcomeKind IN ('replacement','no_replacement'))
+            OR
+            (reasonKind = 'obligation_disposed' AND
+             causalSourceKind = 'assignment_transition' AND outcomeKind = 'disposition')))
+        ))
+      )
+    )
+    """
+  }
 
-                                         %{
-                                           object
-                                           | sql:
-                                               String.replace(sql, anchor, route <> anchor,
-                                                 global: false
-                                               )
-                                         }
-
-                                       object ->
-                                         object
-                                     end)
+  @row_reaction_cancellation_objects [
+                                       @cancellation_epoch_effort_holder_activity,
+                                       @cancellation_epoch_supervision_receipt
+                                     ] ++
+                                       @shared_liveness_before_cancellations ++
+                                       [
+                                         @wake_cancellations_row_reaction
+                                         | @shared_liveness_after_cancellations
+                                       ]
 
   @retirement_cancellation_migration "retirement-continuation-cancellation/v1"
-  @retirement_cancellation_objects Enum.map(@row_reaction_cancellation_objects, fn
-                                     %{name: "wake_cancellations", sql: sql} = object ->
-                                       anchor = "(requesterId = 'tightbeam:retirement' AND"
 
-                                       route =
-                                         "(requesterId = 'tightbeam:retirement' AND reasonKind = 'obligation_disposed' AND " <>
-                                           "causalSourceKind = 'retirement_transition' AND outcomeKind = 'disposition' AND " <>
-                                           "dispositionKind = 'retirement_transition' AND causalSourceId = dispositionId) OR "
+  @wake_cancellations_retirement %{
+    type: "table",
+    name: "wake_cancellations",
+    sql: """
+    CREATE TABLE IF NOT EXISTS wake_cancellations (
+      wakeId TEXT PRIMARY KEY,
+      wakeState TEXT NOT NULL DEFAULT 'canceled' CHECK (wakeState = 'canceled'),
+      canceledAt INTEGER NOT NULL CHECK (canceledAt >= 0),
+      requesterKind TEXT NOT NULL CHECK (requesterKind IN ('user','session','process')),
+      requesterId TEXT NOT NULL,
+      reasonKind TEXT NOT NULL CHECK (reasonKind IN (
+        'requester_withdrew','superseded','obligation_disposed','cannot_proceed_released',
+        'routing_bracket_satisfied','target_retired','production_unmatched',
+        'consumer_unavailable','target_unresolvable','condition_cleared'
+      )),
+      causalSourceKind TEXT NOT NULL CHECK (causalSourceKind IN (
+        'verb_call','wake','progress_attest','condition_fact','assignment_transition',
+        'work_item_transition','decision_request','monitor_generation','routing_bracket',
+        'session_transition','scheduler_delivery','retirement_transition','sentinel_transition','harness_health_transition','supervision_receipt'
+      )),
+      causalSourceId TEXT NOT NULL,
+      outcomeKind TEXT NOT NULL CHECK (
+        outcomeKind IN ('replacement','disposition','no_replacement')
+      ),
+      replacementWakeId TEXT REFERENCES wakes(wakeId) DEFERRABLE INITIALLY DEFERRED,
+      dispositionKind TEXT CHECK (dispositionKind IN (
+        'assignment_transition','work_item_transition',
+        'decision_request_transition','monitor_generation_transition','retirement_transition'
+      )),
+      dispositionId TEXT,
+      primaryWorkKind TEXT CHECK (primaryWorkKind IN ('assignment','work_item')),
+      primaryWorkId TEXT,
+      workImpactKind TEXT NOT NULL CHECK (
+        workImpactKind IN ('no_linked_work','linked_work_not_open','linked_work_open')
+      ),
+      livenessTriggerKind TEXT CHECK (livenessTriggerKind IN (
+        'supervision_entitlement','supervision_transfer','pending_wake','routing_bracket'
+      )),
+      livenessTriggerId TEXT,
+      actionNeeded INTEGER NOT NULL CHECK (actionNeeded IN (0,1)),
+      FOREIGN KEY (wakeId, wakeState, canceledAt)
+        REFERENCES wakes(wakeId, state, canceledAt) DEFERRABLE INITIALLY DEFERRED,
+      CHECK (
+        (workImpactKind = 'no_linked_work' AND primaryWorkKind IS NULL AND
+         primaryWorkId IS NULL)
+        OR
+        (workImpactKind IN ('linked_work_not_open','linked_work_open') AND
+         primaryWorkKind IS NOT NULL AND primaryWorkId IS NOT NULL)
+      ),
+      CHECK (
+        (outcomeKind = 'replacement' AND replacementWakeId IS NOT NULL AND
+         replacementWakeId != wakeId AND dispositionKind IS NULL AND dispositionId IS NULL AND
+         livenessTriggerKind IS NULL AND livenessTriggerId IS NULL AND actionNeeded = 0 AND
+         workImpactKind != 'linked_work_not_open')
+        OR
+        (outcomeKind = 'disposition' AND replacementWakeId IS NULL AND
+         dispositionKind IS NOT NULL AND dispositionId IS NOT NULL AND
+         ((workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NOT NULL AND
+           livenessTriggerId IS NOT NULL AND actionNeeded = 1)
+          OR
+          (workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NULL AND
+           livenessTriggerId IS NULL AND actionNeeded = 0 AND
+           requesterKind = 'process' AND requesterId = 'tightbeam:effort-checkin' AND
+           reasonKind = 'obligation_disposed' AND causalSourceKind = 'decision_request' AND
+           dispositionKind = 'decision_request_transition' AND
+           causalSourceId = dispositionId)
+          OR
+            (workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NULL AND
+       livenessTriggerId IS NULL AND actionNeeded = 0 AND requesterKind = 'process' AND
+       requesterId = 'tightbeam:assignments' AND reasonKind = 'obligation_disposed' AND
+       causalSourceKind = 'assignment_transition' AND dispositionKind = 'assignment_transition' AND
+       causalSourceId = dispositionId)
+      OR
+      (workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NULL AND
+       livenessTriggerId IS NULL AND actionNeeded = 0 AND requesterKind = 'process' AND
+       requesterId = 'tightbeam:escalation' AND reasonKind = 'obligation_disposed' AND
+       causalSourceKind = 'decision_request' AND dispositionKind = 'decision_request_transition' AND
+       causalSourceId = dispositionId)
+      OR
+      (workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NULL AND
+       livenessTriggerId IS NULL AND actionNeeded = 0 AND requesterKind = 'process' AND
+       requesterId = 'tightbeam:retirement' AND reasonKind = 'obligation_disposed' AND
+       causalSourceKind = 'assignment_transition' AND dispositionKind = 'assignment_transition' AND
+       causalSourceId = dispositionId)
+      OR
+    (workImpactKind != 'linked_work_open' AND livenessTriggerKind IS NULL AND
+           livenessTriggerId IS NULL AND actionNeeded = 0)))
+        OR
+        (outcomeKind = 'no_replacement' AND replacementWakeId IS NULL AND
+         dispositionKind IS NULL AND dispositionId IS NULL AND
+         ((workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NOT NULL AND
+           livenessTriggerId IS NOT NULL AND actionNeeded = 1)
+          OR
+          (workImpactKind = 'linked_work_open' AND
+           livenessTriggerKind IS NULL AND livenessTriggerId IS NULL AND actionNeeded = 0 AND
+           requesterKind = 'process' AND requesterId = 'tightbeam:rail-remedy' AND
+           reasonKind = 'superseded' AND causalSourceKind = 'wake')
+     OR
+          (workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NULL AND livenessTriggerId IS NULL AND actionNeeded = 0 AND requesterKind = 'process' AND requesterId = 'tightbeam:effort-checkin' AND reasonKind = 'superseded' AND causalSourceKind = 'progress_attest') OR
+                  (workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NULL AND
+       livenessTriggerId IS NULL AND actionNeeded = 0 AND requesterKind = 'process' AND
+       requesterId = 'tightbeam:retirement' AND reasonKind = 'target_retired' AND
+       causalSourceKind = 'session_transition')
+      OR
+      (workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NULL AND
+       livenessTriggerId IS NULL AND actionNeeded = 0 AND requesterKind = 'process' AND
+       requesterId = 'tightbeam:assignments' AND reasonKind = 'cannot_proceed_released' AND
+       causalSourceKind = 'condition_fact')
+      OR
+      (workImpactKind = 'linked_work_open' AND livenessTriggerKind IS NULL AND
+       livenessTriggerId IS NULL AND actionNeeded = 0 AND requesterKind = 'process' AND
+       requesterId = 'tightbeam:sentinel-supervisor' AND reasonKind = 'condition_cleared' AND
+       causalSourceKind = 'sentinel_transition')
+      OR
+    (workImpactKind != 'linked_work_open' AND livenessTriggerKind IS NULL AND
+           livenessTriggerId IS NULL AND actionNeeded = 0)))
+      ),
+      CHECK (
+        (reasonKind = 'requester_withdrew' AND causalSourceKind = 'verb_call' AND
+         outcomeKind = 'no_replacement')
+        OR
+        (requesterKind = 'process' AND (
+                (requesterId = 'tightbeam:rail-remedy' AND
+           ((reasonKind = 'target_unresolvable' AND
+             causalSourceKind = 'scheduler_delivery' AND outcomeKind = 'replacement')
+            OR
+            (reasonKind = 'superseded' AND
+             causalSourceKind = 'wake' AND outcomeKind = 'no_replacement')))
+          OR
+    (requesterId = 'tightbeam:wake-scheduler' AND
+           ((reasonKind = 'production_unmatched' AND causalSourceKind = 'condition_fact' AND
+             outcomeKind = 'no_replacement')
+            OR
+            (reasonKind IN ('consumer_unavailable','target_unresolvable') AND
+             causalSourceKind = 'scheduler_delivery' AND outcomeKind = 'no_replacement')))
+          OR
+          (requesterId = 'tightbeam:work-items' AND
+           reasonKind = 'routing_bracket_satisfied' AND
+           causalSourceKind IN ('assignment_transition','work_item_transition','routing_bracket') AND
+           outcomeKind IN ('replacement','disposition'))
+          OR
+              (requesterId = 'tightbeam:assignments' AND
+         ((reasonKind = 'obligation_disposed' AND
+           causalSourceKind = 'assignment_transition' AND outcomeKind = 'disposition')
+          OR
+          (reasonKind = 'cannot_proceed_released' AND
+           causalSourceKind = 'condition_fact' AND outcomeKind = 'no_replacement')))
 
-                                       [_, _] = String.split(sql, anchor)
+          OR
+          (requesterId = 'tightbeam:assignments' AND reasonKind = 'superseded' AND
+     causalSourceKind = 'wake' AND outcomeKind = 'replacement')
+    OR
+    (requesterId = 'tightbeam:effort-checkin' AND
+           ((reasonKind = 'superseded' AND
+             causalSourceKind IN ('wake','monitor_generation','decision_request') AND
+             outcomeKind = 'replacement')
+            OR
+            (reasonKind = 'obligation_disposed' AND
+             causalSourceKind IN ('work_item_transition','decision_request','monitor_generation') AND
+             outcomeKind = 'disposition')))
+        OR
+        (requesterId = 'tightbeam:effort-checkin' AND reasonKind = 'superseded' AND
+         causalSourceKind = 'progress_attest' AND outcomeKind = 'no_replacement')
+        OR
+        (requesterId = 'tightbeam:escalation' AND reasonKind = 'obligation_disposed' AND causalSourceKind = 'decision_request' AND outcomeKind = 'disposition')
+        OR
+        (requesterId = 'tightbeam:sentinel-supervisor' AND reasonKind = 'condition_cleared' AND causalSourceKind = 'sentinel_transition' AND outcomeKind = 'no_replacement')
+        OR
+        (requesterId = 'tightbeam:harness-health' AND reasonKind = 'condition_cleared' AND causalSourceKind = 'harness_health_transition' AND outcomeKind = 'no_replacement')
+        OR
+        (requesterId = 'tightbeam:row-reactions' AND reasonKind = 'superseded' AND causalSourceKind = 'wake' AND outcomeKind = 'no_replacement')
+     OR
+     (requesterId = 'tightbeam:supervision' AND reasonKind = 'superseded' AND
+         causalSourceKind IN ('progress_attest','supervision_receipt') AND outcomeKind = 'no_replacement')
+        OR
+        -- The batcher consumes exactly one member by naming the digest wake
+        -- that replaces it. No other cancellation shape is admitted.
+        (requesterId = 'tightbeam:batcher' AND reasonKind = 'superseded' AND
+         causalSourceKind = 'wake' AND outcomeKind = 'replacement')
+        OR
+        (requesterId = 'tightbeam:retirement' AND reasonKind = 'obligation_disposed' AND causalSourceKind = 'retirement_transition' AND outcomeKind = 'disposition' AND dispositionKind = 'retirement_transition' AND causalSourceId = dispositionId) OR (requesterId = 'tightbeam:retirement' AND
+           ((reasonKind = 'target_retired' AND causalSourceKind = 'session_transition' AND
+             outcomeKind IN ('replacement','no_replacement'))
+            OR
+            (reasonKind = 'obligation_disposed' AND
+             causalSourceKind = 'assignment_transition' AND outcomeKind = 'disposition')))
+        ))
+      )
+    )
+    """
+  }
 
-                                       %{
-                                         object
-                                         | sql:
-                                             sql
-                                             |> String.replace(
-                                               "'session_transition','scheduler_delivery'",
-                                               "'session_transition','scheduler_delivery','retirement_transition'"
-                                             )
-                                             |> String.replace(
-                                               "'decision_request_transition','monitor_generation_transition'",
-                                               "'decision_request_transition','monitor_generation_transition','retirement_transition'"
-                                             )
-                                             |> String.replace(anchor, route <> anchor,
-                                               global: false
-                                             )
-                                       }
-
-                                     object ->
-                                       object
-                                   end)
+  @retirement_cancellation_objects [
+                                     @cancellation_epoch_effort_holder_activity,
+                                     @cancellation_epoch_supervision_receipt
+                                   ] ++
+                                     @shared_liveness_before_cancellations ++
+                                     [
+                                       @wake_cancellations_retirement
+                                       | @shared_liveness_after_cancellations
+                                     ]
 
   @doc false
   def live_base_upgrade_predecessor, do: @operator_decision_shape
@@ -3549,15 +4418,19 @@ defmodule Tightbeam.Schema do
     UNIQUE (rootWakeId, attempt)
   );
   """
-  @wake_retry_source_scoped_ddl @wake_retry_previous_ddl
-                                |> String.replace(
-                                  "sourceTurnSeq INTEGER UNIQUE",
-                                  "sourceTurnSeq INTEGER"
-                                )
-                                |> String.replace(
-                                  "UNIQUE (rootWakeId, attempt)",
-                                  "UNIQUE (rootWakeId, attempt), UNIQUE (rootWakeId, sourceTurnSeq)"
-                                )
+  @wake_retry_source_scoped_ddl """
+  CREATE TABLE wake_retry_attempts (
+    wakeId TEXT PRIMARY KEY REFERENCES wakes(wakeId),
+    rootWakeId TEXT NOT NULL REFERENCES wakes(wakeId),
+    predecessorWakeId TEXT UNIQUE REFERENCES wakes(wakeId),
+    attempt INTEGER NOT NULL CHECK (attempt >= 0),
+    sourceTurnSeq INTEGER REFERENCES turns(seq),
+    outcome TEXT NOT NULL CHECK (outcome IN ('pending','failed','acted','canceled')),
+    retryWakeId TEXT UNIQUE REFERENCES wakes(wakeId),
+    observedAt INTEGER NOT NULL,
+    UNIQUE (rootWakeId, attempt), UNIQUE (rootWakeId, sourceTurnSeq)
+  );
+  """
   @wake_retry_root_index_ddl "CREATE INDEX wake_retry_root ON wake_retry_attempts (rootWakeId, attempt)"
 
   # A failed carrier is one invocation of several independent semantic sources.

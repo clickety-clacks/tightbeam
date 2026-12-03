@@ -65,6 +65,11 @@ defmodule Tightbeam.DB do
     defexception [:message]
   end
 
+  defmodule CallbackFailure do
+    @moduledoc "An exit or throw caught while executing a transaction callback."
+    defexception [:kind, :diagnostic, message: "database transaction callback failed"]
+  end
+
   defmodule Timeout do
     @moduledoc "A sanitized caller timeout; never contains SQL, params or the DB message."
     defexception [
@@ -514,8 +519,9 @@ defmodule Tightbeam.DB do
   @doc """
   Run `fun` inside BEGIN IMMEDIATE … COMMIT, in the owner process — THE way to
   make a multi-statement change atomic. `fun` receives a `Txn` handle
-  (`q/3`, `exec/2`, `changes/1`); any raise rolls back and is returned as
-  `{:error, exception}`. Returns `{:ok, fun_result}` on commit.
+  (`q/3`, `exec/2`, `changes/1`). A raise, exit or throw rolls back and
+  returns `{:error, exception}`; exits and throws are wrapped in
+  `CallbackFailure`. Returns `{:ok, fun_result}` on commit.
   """
   @spec transaction(server(), (Tightbeam.DB.Txn.t() -> result)) ::
           {:ok, result} | {:error, Exception.t()}
@@ -617,17 +623,22 @@ defmodule Tightbeam.DB do
   handle followed by the prepared result; it runs in a second transaction after the first
   commit. This is the row-commit recognition seam: the callback cannot recursively enter the
   DB owner.
+
+  `after_commit` may instead name a follow-up kind, a module implementing
+  `Tightbeam.Recognition.Kind`. The commit then stores the kind's facts as data rather
+  than a callback, so any later build that knows the kind can replay it, and the caller
+  receives the prepared result.
   """
   def transaction_then(server \\ __MODULE__, prepare, after_commit)
 
   def transaction_then(server, prepare, after_commit)
-      when is_function(prepare, 1) and is_function(after_commit) do
+      when is_function(prepare, 1) and (is_function(after_commit) or is_atom(after_commit)) do
     transaction_then(server, prepare, after_commit, [])
   end
 
   @doc false
   def transaction_then(server, prepare, after_commit, opts)
-      when is_function(prepare, 1) and is_function(after_commit) do
+      when is_function(prepare, 1) and (is_function(after_commit) or is_atom(after_commit)) do
     startup? = match?(%Migration{}, server) or Process.get(@startup_wait_key)
     deadline = if startup?, do: nil, else: System.monotonic_time(:millisecond) + call_timeout()
 
@@ -1266,7 +1277,7 @@ defmodule Tightbeam.DB do
         _from,
         %{conn: conn} = state
       )
-      when is_function(after_commit) do
+      when is_function(after_commit) or is_atom(after_commit) do
     observed_transaction(prepare, state, fn callback ->
       Process.put(row_commit_key(conn), [])
 
@@ -1417,7 +1428,7 @@ defmodule Tightbeam.DB do
           changes_before =
             if DBObservation.audit_active?(), do: Txn.q(txn, "SELECT total_changes()")
 
-          result = DBObservation.callback(fn -> fun.(txn) end)
+          result = DBObservation.callback(fn -> invoke_callback(fun, txn) end)
 
           if changes_before do
             changes_after = Txn.q(txn, "SELECT total_changes()")
@@ -1490,6 +1501,17 @@ defmodule Tightbeam.DB do
     end
   end
 
+  defp invoke_callback(fun, txn) do
+    fun.(txn)
+  catch
+    kind, reason when kind in [:exit, :throw] ->
+      Logger.error("database transaction callback failed (#{kind})")
+
+      raise CallbackFailure,
+        kind: kind,
+        diagnostic: ErrorDiagnostic.caught(kind, reason, __STACKTRACE__, [])
+  end
+
   defp caller_error(error, phase, stacktrace, cleanup \\ nil) do
     existing_diagnostic = Map.get(error, :diagnostic) || Map.get(error, "diagnostic")
     facts = [operation: "db.transaction", origin: "db_owner"]
@@ -1550,7 +1572,7 @@ defmodule Tightbeam.DB do
     try do
       result =
         DBObservation.callback(fn ->
-          check.(%Txn{
+          invoke_callback(check, %Txn{
             conn: conn,
             fenced_archetypes: fenced_archetypes,
             deadline: Process.get(@deadline_key, :infinity)

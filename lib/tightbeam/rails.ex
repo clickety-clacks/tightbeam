@@ -237,6 +237,14 @@ defmodule Tightbeam.Rails do
     }
   end
 
+  @doc false
+  def antigravity_gate_entries do
+    @persist_key
+    |> :persistent_term.get([])
+    |> Enum.filter(&enabled_for_harness?(&1, :antigravity))
+    |> Enum.map(&pre_tool_use_entry/1)
+  end
+
   @doc "The non-secret session scope sidecar filename."
   @spec session_scope_filename() :: String.t()
   def session_scope_filename, do: @session_scope_filename
