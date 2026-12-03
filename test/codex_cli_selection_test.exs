@@ -54,8 +54,8 @@ defmodule Tightbeam.CodexCliSelectionTest do
   end
 
   @tag :tmp_dir
-  test "readiness reuses a slow PATH version and bounds bundled fallback", %{tmp_dir: dir} do
-    {adapter, bundle, native, _, _, broken_bin} = fixture!(dir)
+  test "readiness reuses the discovered PATH version", %{tmp_dir: dir} do
+    {adapter, _, native, _, _, _} = fixture!(dir)
     node = node_bin!(dir)
     marker = Path.join(dir, "engine-invocation")
     version_calls = Path.join(dir, "version-calls")
@@ -67,36 +67,80 @@ defmodule Tightbeam.CodexCliSelectionTest do
       {"CODEX_VERSION_CALLS", version_calls}
     ]
 
-    slow_path = env ++ [{"CODEX_NATIVE_VERSION_DELAY", "1050"}]
-
     assert {:ok, %{bin: ^native, version: "codex-cli 0.201.0"}} =
-             Codex.probe_cli(target(adapter, dir, slow_path, 2_000))
+             Codex.probe_cli(target(adapter, dir, env))
 
     assert File.read!(version_calls) == native <> "\n"
+    assert File.read!(marker) == native <> "\n--version"
+  end
 
-    fast_failure =
-      env
-      |> List.keystore("PATH", 0, {"PATH", broken_bin <> ":" <> node})
-      |> Kernel.++([{"CODEX_BUNDLE_VERSION_DELAY", "850"}])
+  @tag :tmp_dir
+  test "immediate PATH failure leaves time for bundled readiness at the production budget", %{
+    tmp_dir: dir
+  } do
+    {adapter, bundle, _, _, _, broken_bin} = fixture!(dir)
+    node = node_bin!(dir)
+    marker = Path.join(dir, "engine-invocation")
+    env = [{"PATH", broken_bin <> ":" <> node}, {"CODEX_PATH", nil}, {"CODEX_MARKER", marker}]
+    target = target(adapter, dir, env, 2_000)
+    test_pid = self()
 
+    probe = %{
+      target
+      | run: fn argv ->
+          [script | _] = Enum.reverse(argv)
+          send(test_pid, {:probe_script, script})
+          target.run.(argv)
+        end
+    }
+
+    assert {:ok, %{bin: ^bundle, version: "codex-cli 0.200.0"}} = Codex.probe_cli(probe)
+    assert File.read!(marker) == bundle <> "\n--version"
+    assert_received {:probe_script, discovery}
+    assert discovery =~ "tightbeam_codex_discovery_timeout=1200"
+    assert_received {:probe_script, fallback}
+    assert [_, timeout] = Regex.run(~r/ report-path (\d+)$/m, fallback)
+    assert String.to_integer(timeout) in 850..1_200
+  end
+
+  @tag :tmp_dir
+  test "readiness falls back after discovery times out and bounds a stalled bundle", %{
+    tmp_dir: dir
+  } do
+    {adapter, bundle, _, _, _, _} = fixture!(dir)
+    node = node_bin!(dir)
+    marker = Path.join(dir, "engine-invocation")
+
+    stalled_path = [
+      {"PATH", dir <> ":" <> node},
+      {"CODEX_PATH", nil},
+      {"CODEX_MARKER", marker},
+      {"CODEX_NATIVE_VERSION_DELAY", "3000"}
+    ]
+
+    # Leave room for process startup in these fixtures. Each subprocess still
+    # receives the production version limit.
     assert {:ok, %{bin: ^bundle, version: "codex-cli 0.200.0"}} =
-             Codex.probe_cli(target(adapter, dir, fast_failure, 2_000))
+             Codex.probe_cli(target(adapter, dir, stalled_path))
 
     assert File.read!(marker) == bundle <> "\n--version"
 
-    stalled_path = env ++ [{"CODEX_NATIVE_VERSION_DELAY", "3000"}]
-
-    assert {:ok, %{bin: ^bundle, version: "codex-cli 0.200.0"}} =
-             Codex.probe_cli(target(adapter, dir, stalled_path, 2_000))
-
-    assert File.read!(marker) == bundle <> "\n--version"
-
-    stalled_bundle = stalled_path ++ [{"CODEX_BUNDLE_VERSION_DELAY", "3000"}]
+    stalled_bundle =
+      stalled_path
+      |> List.keyreplace("CODEX_PATH", 0, {"CODEX_PATH", ""})
+      |> Kernel.++([{"CODEX_BUNDLE_VERSION_DELAY", "3000"}])
 
     assert {:error, {:exec_failed, detail}} =
-             Codex.probe_cli(target(adapter, dir, stalled_bundle, 2_000))
+             Codex.probe_cli(target(adapter, dir, stalled_bundle))
 
     assert detail =~ "bundled Codex executable failed to report its version"
+  end
+
+  test "readiness stops waiting when the command runner exceeds the probe budget" do
+    probe = %{cwd: File.cwd!(), timeout: 20, run: fn _ -> Process.sleep(:infinity) end}
+
+    assert {:error, {:exec_failed, "timed out after 20ms"}} =
+             CodexCli.probe("/unused/adapter", probe, [])
   end
 
   @tag :tmp_dir
