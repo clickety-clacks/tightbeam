@@ -1167,7 +1167,7 @@ defmodule Tightbeam.CredentialKindsTest do
       call = %{
         origin: "user:owner-admin",
         principal: {:user, "owner-admin"},
-        params: %{provider: "anthropic"}
+        params: %{provider: "openai"}
       }
 
       assert %{status: "ready", owner_user_id: "owner-admin"} =

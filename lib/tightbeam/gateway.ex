@@ -563,7 +563,11 @@ defmodule Tightbeam.Gateway do
                  })
 
                if source == :native_claude do
-                 TerminalCredentialFailure.resolve_native_claude_in_txn(txn, machine, fact.fact_id)
+                 TerminalCredentialFailure.resolve_native_claude_in_txn(
+                   txn,
+                   machine,
+                   fact.fact_id
+                 )
                end
 
                fact
