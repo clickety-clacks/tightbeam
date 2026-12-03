@@ -640,8 +640,23 @@ defmodule Tightbeam.DeliveryResponsibilitiesTest do
                [item_id]
              )
 
-    assert {:ok, [[0]]} =
-             DB.query(db, "SELECT COUNT(*) FROM assignments WHERE workItemId=?1", [item_id])
+    assert {:ok, [[card_id, "pdo-a", "owner", "coordination"]]} =
+             DB.query(
+               db,
+               """
+               SELECT a.id,a.holderKey,a.openedByUser,e.effectKind
+               FROM assignments a JOIN assignment_effects e ON e.assignmentId=a.id
+               WHERE a.workItemId=?1 AND a.state='open'
+               """,
+               [item_id]
+             )
+
+    assert {:ok, [[2]]} =
+             DB.query(
+               db,
+               "SELECT COUNT(*) FROM wakes WHERE assignmentId=?1 AND prompt LIKE 'Delivery-owner handoff for work item %'",
+               [card_id]
+             )
   end
 
   test "production and linked reviews refuse office archetypes while coder work and coordination remain available",
@@ -939,11 +954,10 @@ defmodule Tightbeam.DeliveryResponsibilitiesTest do
 
     assert count(db, "assignments") == before + 2
     assert count(db, "wakes") >= wakes_before
-    before = count(db, "assignments")
-    wakes_before = count(db, "wakes")
-
     set_owner(db, {:user, "owner"}, "wi_a2", "pdo-b")
     {:ok, _} = DB.query(db, "UPDATE sessions SET state='retired' WHERE sessionKey='pdo-b'")
+    before = count(db, "assignments")
+    wakes_before = count(db, "wakes")
 
     # The substrate states an ownerless item as an FYI; the loaded engineering
     # rules still refuse production staffing on it.
