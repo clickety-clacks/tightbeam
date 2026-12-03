@@ -9,7 +9,8 @@ defmodule Tightbeam.HarklightFollowupDiagnosticsTest do
     HarklightBounces,
     HarklightFailures,
     HarklightItemIds,
-    HarklightReceipts
+    HarklightReceipts,
+    HarklightSend
   }
 
   test "Harklight database diagnostics preserve conservative fallbacks and omit binds" do
@@ -49,17 +50,8 @@ defmodule Tightbeam.HarklightFollowupDiagnosticsTest do
   end
 
   test "native read retains its origin refusal and keeps the handle out of the diagnostic" do
-    db = start_supervised!({DB, path: ":memory:", name: nil})
-    :ok = ensure_all_schemas(db)
+    {db, session} = local_origin()
     marker = "private-native-action-handle"
-
-    assert {:ok, []} =
-             DB.query(
-               db,
-               "INSERT INTO users(userId,isAdmin,creationKind,createdAt) VALUES('owner',0,'admin_add',1)"
-             )
-
-    session = ensure_main_session(db, "owner")
     assert :ok = DB.execute(db, "DROP TABLE harklight_wake_handles")
 
     call = %{
@@ -117,5 +109,69 @@ defmodule Tightbeam.HarklightFollowupDiagnosticsTest do
       assert log =~ "Harklight receipt Agent invocation failed (#{class})"
       refute log =~ marker
     end
+  end
+
+  test "Progress keeps the FYI fallback and logs only actual capability probe failures" do
+    {db, session} = local_origin()
+    marker = "private-probe-content"
+
+    call = %{
+      session_key: session.session_key,
+      principal: {:session, session.session_key},
+      transport_session_key: session.session_key,
+      params: %{
+        harklight_session: "new",
+        title: "Progress update",
+        sender_id: "sender",
+        progress: 42,
+        progress_stage: "Review"
+      }
+    }
+
+    for {probe, expected} <- [
+          {fn -> {"unknown option --local", 2} end, nil},
+          {fn -> {JSON.encode!(%{cli_features: %{progress_kind: false}}), 0} end, nil},
+          {fn -> {marker, 9} end, "Agent capabilities probe failed (exit status 9)"},
+          {fn -> {marker, 0} end, "Agent capabilities decoding failed"},
+          {fn -> raise marker end, "Agent capabilities probe failed (RuntimeError)"}
+        ] do
+      runner = fn
+        ["journal-id"] ->
+          {JSON.encode!(%{kind: "journal", journal_id: "probe-journal"}), 0}
+
+        ["capabilities", "--local"] ->
+          probe.()
+
+        ["send", "--prepare", "--op-id", _key | args] ->
+          assert ["--type", "fyi"] in Enum.chunk_every(args, 2, 1, :discard)
+          {"Agent refused the prepared send", 2}
+      end
+
+      log =
+        capture_log(fn ->
+          assert %{
+                   outcome: "refused",
+                   code: "harklight_refused",
+                   reason: "The message was not sent. Agent refused the prepared send"
+                 } =
+                   HarklightSend.send_request(db, call, runner: runner)
+        end)
+
+      if expected, do: assert(log =~ expected), else: refute(log =~ "Agent capabilities")
+      refute log =~ marker
+    end
+  end
+
+  defp local_origin do
+    db = start_supervised!({DB, path: ":memory:", name: nil})
+    :ok = ensure_all_schemas(db)
+
+    assert {:ok, []} =
+             DB.query(
+               db,
+               "INSERT INTO users(userId,isAdmin,creationKind,createdAt) VALUES('owner',0,'admin_add',1)"
+             )
+
+    {db, ensure_main_session(db, "owner")}
   end
 end

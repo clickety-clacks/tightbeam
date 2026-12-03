@@ -1424,17 +1424,67 @@ defmodule Tightbeam.HarklightSend do
   # Choose the syntax before preparing the operation. An older Agent can
   # still deliver Progress using the established carrier.
   defp agent_message_type("progress", runner) do
-    with {output, 0} <- runner.(HarklightAgent.capabilities_args()),
-         {:ok, %{"cli_features" => %{"progress_kind" => true}}} <- JSON.decode(output) do
-      "progress"
-    else
-      _ -> "fyi"
+    case runner.(HarklightAgent.capabilities_args()) do
+      {output, 0} ->
+        case JSON.decode(output) do
+          {:ok, %{"cli_features" => %{"progress_kind" => true}}} ->
+            "progress"
+
+          {:ok, %{}} ->
+            "fyi"
+
+          {:ok, _} ->
+            HarklightFailures.log_local_failure(
+              "Agent capabilities probe",
+              "unexpected response shape"
+            )
+
+            "fyi"
+
+          {:error, error} ->
+            HarklightFailures.log_local_failure(
+              "Agent capabilities decoding",
+              HarklightFailures.local_class(error)
+            )
+
+            "fyi"
+        end
+
+      {output, status} when is_binary(output) and is_integer(status) ->
+        unless status == 2 and unsupported_local_capabilities?(output) do
+          HarklightFailures.log_local_failure("Agent capabilities probe", "exit status #{status}")
+        end
+
+        "fyi"
+
+      _ ->
+        HarklightFailures.log_local_failure(
+          "Agent capabilities probe",
+          "unexpected command result"
+        )
+
+        "fyi"
     end
   rescue
-    _ -> "fyi"
+    error ->
+      HarklightFailures.log_local_failure(
+        "Agent capabilities probe",
+        HarklightFailures.local_class(error)
+      )
+
+      "fyi"
   end
 
   defp agent_message_type(type, _runner), do: type
+
+  defp unsupported_local_capabilities?(output) do
+    case output |> String.trim_leading() |> String.split("\n", parts: 2) |> hd() do
+      "unknown option --local" -> true
+      "error: unexpected argument '--local' found" -> true
+      "error: unrecognized subcommand 'capabilities'" -> true
+      _ -> false
+    end
+  end
 
   defp resolve_supersedes(db, runner, input) do
     input.supersedes
