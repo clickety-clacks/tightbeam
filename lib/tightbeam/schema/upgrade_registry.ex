@@ -4,6 +4,8 @@ defmodule Tightbeam.Schema.UpgradeRegistry do
 
   New steps advance the global stamp by default. A step conditional on a flag
   or an optional component declares a named domain and explains the condition.
+  A step may also take a named domain unconditionally when it declares that
+  the previous release still starts on its target, and explains the domain.
   Registered transitions in each domain form one chain from a declared root.
 
   Each step declares how the previous release behaves on its target. That is
@@ -21,7 +23,6 @@ defmodule Tightbeam.Schema.UpgradeRegistry do
       domain: :pending_recognition,
       # Existing marker selected the on-disk rewrite independently of the
       # initial global stamp. Preserve that domain when registering it.
-      conditional_on: :existing_recognition_bootstrap,
       domain_reason: "The private in-memory owner can already have format 2 from bootstrap.",
       predecessor: :format_1,
       target: "pending-recognition-data-format/v1",
@@ -33,10 +34,9 @@ defmodule Tightbeam.Schema.UpgradeRegistry do
     %{
       id: :pending_recognition_failures,
       domain: :pending_recognition,
-      # A companion table beside the recognition rows. It is unconditional and
-      # leaves the previous release able to start, so it extends the
-      # recognition domain rather than the global stamp.
-      conditional_on: :existing_recognition_bootstrap,
+      # A companion table beside the recognition rows. It leaves the previous
+      # release able to start, so it extends the recognition domain rather
+      # than the global stamp.
       domain_reason:
         "The failure record is a companion table of the recognition rows and is created whenever they exist.",
       predecessor: "pending-recognition-data-format/v1",
@@ -151,15 +151,6 @@ defmodule Tightbeam.Schema.UpgradeRegistry do
        do: :ok
 
   defp validate_domain!(%{
-         id: id,
-         domain: :pending_recognition,
-         conditional_on: :existing_recognition_bootstrap,
-         domain_reason: reason
-       })
-       when id in [:pending_recognition_data_format, :pending_recognition_failures],
-       do: require_description!(reason)
-
-  defp validate_domain!(%{
          domain: domain,
          conditional_on: {kind, condition},
          domain_reason: reason
@@ -168,8 +159,17 @@ defmodule Tightbeam.Schema.UpgradeRegistry do
               not is_nil(condition),
        do: require_description!(reason)
 
+  # Unconditional in a named domain: only when the previous release starts.
+  defp validate_domain!(
+         %{domain: domain, previous_release: {:starts, _}, domain_reason: reason} = step
+       )
+       when domain != :global and not is_map_key(step, :conditional_on),
+       do: require_description!(reason)
+
   defp validate_domain!(%{id: id}) do
-    raise ArgumentError, "upgrade step #{id} requires global stamps or a named conditional domain"
+    raise ArgumentError,
+          "upgrade step #{id} requires global stamps, a named conditional domain, " <>
+            "or a named domain whose previous release starts"
   end
 
   defp validate_previous_release!(_domain, :refuses_to_start), do: :ok

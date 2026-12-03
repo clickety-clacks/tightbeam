@@ -112,6 +112,33 @@ defmodule Tightbeam.SchemaUpgradeRegistryTest do
     end
   end
 
+  test "a named domain may be unconditional only when the previous release starts" do
+    starts = {:starts, "The previous release ignores the new table."}
+
+    unconditional =
+      step(:companion, "v1", "v2")
+      |> Map.merge(%{
+        domain: :optional,
+        domain_reason: "A companion table.",
+        previous_release: starts
+      })
+
+    assert [%{id: :companion}] = UpgradeRegistry.order!([unconditional], %{optional: "v1"})
+
+    for {message, refused} <- [
+          {~r/named domain whose previous release starts/,
+           %{unconditional | previous_release: :refuses_to_start}},
+          {~r/requires a description/,
+           Map.delete(unconditional, :domain_reason) |> Map.put(:domain_reason, " ")},
+          {~r/named domain whose previous release starts/,
+           Map.delete(unconditional, :domain_reason)}
+        ] do
+      assert_raise ArgumentError, message, fn ->
+        UpgradeRegistry.order!([refused], %{optional: "v1"})
+      end
+    end
+  end
+
   test "assembly rejects a registered global target already used by a legacy edge" do
     [current, previous | _] = @previous_admission
     edge = step(:reuses_predecessor, current, previous)

@@ -51,14 +51,14 @@ defmodule Tightbeam.Recognition do
   """
   @wait_index "CREATE INDEX pending_recognition_waits_fact ON pending_recognition_waits(kind,scope)"
   # The last failed attempt of a pending row: when it failed, which attempt it
-  # was, the row's kind and source, and the sanitised class and code of the
+  # was, the row's kind and an opaque reference to its source, and the class and code of the
   # failure (see `Tightbeam.Recognition.Failure`). It goes with its row.
   @failure_ddl """
   CREATE TABLE pending_recognition_failures (
     recognitionId TEXT PRIMARY KEY,
     attempt INTEGER NOT NULL,
     kind TEXT,
-    source TEXT,
+    sourceRef TEXT,
     errorClass TEXT NOT NULL,
     errorCode TEXT,
     failedAt INTEGER NOT NULL,
@@ -214,47 +214,56 @@ defmodule Tightbeam.Recognition do
   end
 
   # The failure record is a new companion table. Nothing else changes, so the
-  # step only creates it. A table already present without the marker is an
-  # unknown shape and is refused. The table and its marker commit together.
+  # step only creates it. The table and its marker commit together.
   @doc false
   def apply_failure_record_upgrade(db, in_memory?, %{target: marker}) do
     case DB.migration_transaction(db, :pending_recognition_failures, [], [], fn txn ->
-           marked? =
-             Txn.q(
-               txn,
-               "SELECT 1 FROM supervision_liveness_migrations WHERE migrationId=?1",
-               [marker]
-             ) == [[1]]
-
-           present =
-             Txn.q(
-               txn,
-               "SELECT sql FROM sqlite_master WHERE name='pending_recognition_failures'"
-             )
-
-           current = String.trim_trailing(@failure_ddl)
-
-           case {marked?, present} do
-             {true, [[^current]]} ->
+           case failure_record_state!(txn, in_memory?, marker) do
+             :applied ->
                :ok
 
-             # A private in-memory database created the table with its
-             # connection, so only the marker is owed.
-             {false, [[^current]]} when in_memory? ->
+             :missing ->
+               # A private in-memory database created the table with its
+               # connection, so only the marker is owed.
+               unless in_memory?, do: Txn.exec(txn, @failure_ddl)
                mark_upgrade(txn, marker)
-
-             {false, []} ->
-               Txn.exec(txn, @failure_ddl)
-               mark_upgrade(txn, marker)
-
-             {marked?, rows} ->
-               raise Tightbeam.Schema.ShapeError,
-                 message:
-                   "incompatible pending_recognition_failures: marked=#{marked?} definition=#{inspect(rows)}"
            end
          end) do
       {:ok, :ok} -> :ok
       {:error, error} -> raise error
+    end
+  end
+
+  @doc """
+  Whether the failure record is in place (`:applied`) or still owed
+  (`:missing`). A table present without its marker, a marker without its table,
+  or a table of another shape is refused. The upgrade plan and boot both read
+  the state here.
+  """
+  def failure_record_state!(txn, in_memory?, marker) do
+    marked? =
+      Txn.q(txn, "SELECT 1 FROM supervision_liveness_migrations WHERE migrationId=?1", [marker]) ==
+        [[1]]
+
+    present =
+      Txn.q(txn, "SELECT sql FROM sqlite_master WHERE name='pending_recognition_failures'")
+
+    current = String.trim_trailing(@failure_ddl)
+
+    case {marked?, present} do
+      {true, [[^current]]} ->
+        :applied
+
+      {false, [[^current]]} when in_memory? ->
+        :missing
+
+      {false, []} when not in_memory? ->
+        :missing
+
+      {marked?, rows} ->
+        raise Tightbeam.Schema.ShapeError,
+          message:
+            "incompatible pending_recognition_failures: marked=#{marked?} definition=#{inspect(rows)}"
     end
   end
 
@@ -520,8 +529,8 @@ defmodule Tightbeam.Recognition do
   end
 
   defp resolve!(payload) do
-    case JSON.decode!(payload) do
-      %{"kind" => kind, "kindVersion" => version, "source" => source, "facts" => facts}
+    case JSON.decode(payload) do
+      {:ok, %{"kind" => kind, "kindVersion" => version, "source" => source, "facts" => facts}}
       when is_binary(kind) and is_integer(version) and version > 0 and is_binary(source) and
              is_map(facts) ->
         case Kinds.fetch(kind) do
@@ -796,16 +805,19 @@ defmodule Tightbeam.Recognition do
     end
   end
 
-  # What a failed row is, for the attempt record: a data row's kind and source,
-  # or the module a closure row's callback belongs to. Never its facts or
-  # captured values.
+  # What a failed row is, for the attempt record: a data row's registered kind
+  # and an opaque reference to its source, or the loaded module a closure row's
+  # callback belongs to. Never the facts, the source text or captured values.
   defp data_label(payload) do
-    case safely(fn -> JSON.decode!(payload) end) do
-      %{"kind" => kind, "source" => source} when is_binary(kind) and is_binary(source) ->
-        %{kind: kind, source: source}
+    case JSON.decode(payload) do
+      {:ok, %{"kind" => kind, "source" => source}} when is_binary(kind) and is_binary(source) ->
+        %{
+          kind: if(match?({:ok, _}, Kinds.fetch(kind)), do: kind, else: "unregistered"),
+          source_ref: Failure.digest("src", source)
+        }
 
       _ ->
-        %{kind: nil, source: nil}
+        %{kind: nil, source_ref: nil}
     end
   end
 
@@ -813,12 +825,12 @@ defmodule Tightbeam.Recognition do
     case safely(fn -> :erlang.binary_to_term(payload) end) do
       {module, _md5, _callback, _result, _transitions, _deliveries?} when is_atom(module) ->
         %{
-          kind: "closure:" <> String.replace_prefix(Failure.tag(module), "Elixir.", ""),
-          source: nil
+          kind: "closure:" <> (Failure.loaded_module_name(module) || "unloaded"),
+          source_ref: nil
         }
 
       _ ->
-        %{kind: nil, source: nil}
+        %{kind: nil, source_ref: nil}
     end
   end
 
@@ -842,33 +854,51 @@ defmodule Tightbeam.Recognition do
         flagged = if attempts >= @max_attempts, do: 1, else: 0
         %{class: class, code: code} = Failure.describe(error)
 
-        Logger.error(
-          "pending recognition failed; id=#{id} kind=#{label.kind || "unknown"} " <>
-            "source=#{label.source || "none"} attempt=#{attempts} flagged=#{flagged} " <>
-            "class=#{class} code=#{code || "none"}"
-        )
+        fields =
+          "id=#{Failure.reference(id)} kind=#{label.kind || "unknown"} " <>
+            "source=#{label.source_ref || "none"} attempt=#{attempts}"
 
-        DB.transaction(db, fn txn ->
-          Txn.q(
-            txn,
-            "UPDATE pending_recognition SET attempts=?2,nextAt=?3,flagged=?4 WHERE id=?1",
-            [id, attempts, now() + trunc(:math.pow(2, attempts - 1)) * 1_000, flagged]
-          )
+        cause = "class=#{class} code=#{code || "none"}"
 
-          # Kept with the row, so a flagged row says why without the logs.
-          Txn.q(
-            txn,
-            """
-            INSERT INTO pending_recognition_failures
-              (recognitionId,attempt,kind,source,errorClass,errorCode,failedAt)
-            SELECT ?1,?2,?3,?4,?5,?6,?7 WHERE EXISTS (SELECT 1 FROM pending_recognition WHERE id=?1)
-            ON CONFLICT(recognitionId) DO UPDATE SET
-              attempt=excluded.attempt,kind=excluded.kind,source=excluded.source,
-              errorClass=excluded.errorClass,errorCode=excluded.errorCode,failedAt=excluded.failedAt
-            """,
-            [id, attempts, label.kind, label.source, class, code, now()]
-          )
-        end)
+        # The attempt count, the flag and the failure record commit together;
+        # the log reports only what committed.
+        result =
+          DB.transaction(db, fn txn ->
+            Txn.q(
+              txn,
+              "UPDATE pending_recognition SET attempts=?2,nextAt=?3,flagged=?4 WHERE id=?1",
+              [id, attempts, now() + trunc(:math.pow(2, attempts - 1)) * 1_000, flagged]
+            )
+
+            # Kept with the row, so a flagged row says why without the logs.
+            Txn.q(
+              txn,
+              """
+              INSERT INTO pending_recognition_failures
+                (recognitionId,attempt,kind,sourceRef,errorClass,errorCode,failedAt)
+              SELECT ?1,?2,?3,?4,?5,?6,?7 WHERE EXISTS (SELECT 1 FROM pending_recognition WHERE id=?1)
+              ON CONFLICT(recognitionId) DO UPDATE SET
+                attempt=excluded.attempt,kind=excluded.kind,sourceRef=excluded.sourceRef,
+                errorClass=excluded.errorClass,errorCode=excluded.errorCode,failedAt=excluded.failedAt
+              """,
+              [id, attempts, label.kind, label.source_ref, class, code, now()]
+            )
+          end)
+
+        case result do
+          {:ok, _} ->
+            Logger.error("pending recognition failed; #{fields} flagged=#{flagged} #{cause}")
+
+          {:error, record_error} ->
+            %{class: record_class, code: record_code} = Failure.describe(record_error)
+
+            Logger.error(
+              "pending recognition failed and the attempt was not recorded; #{fields} " <>
+                "#{cause} recordClass=#{record_class} recordCode=#{record_code || "none"}"
+            )
+        end
+
+        result
     end
   end
 
@@ -882,7 +912,9 @@ defmodule Tightbeam.Recognition do
       {:ok, result} ->
         result
 
-      # The callback's process ended without replying: report how, not a timeout.
+      # The callback's process ended without replying, for example by exiting
+      # normally: report how, not a timeout. An abnormal exit of the linked
+      # task still stops the worker before this point, as it did before.
       {:exit, reason} ->
         {:error,
          %Failure{

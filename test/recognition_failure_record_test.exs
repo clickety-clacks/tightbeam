@@ -1,14 +1,17 @@
 defmodule Tightbeam.RecognitionFailureRecordTest do
-  # A follow-up attempt that fails keeps its cause: each failed attempt is
-  # logged with the row's id, kind, source and attempt number and the failure's
-  # sanitised class and code, and the row's last failure is stored beside it,
-  # so a flagged row says why without the logs. Nothing free-form is kept.
-  use ExUnit.Case, async: false
+  # A follow-up attempt that fails keeps its cause: each committed attempt is
+  # logged with the row's id, kind, an opaque reference to its source and the
+  # attempt number, plus the failure's class and code, and the row's last
+  # failure is stored beside it, so a flagged row says why without the logs.
+  # Nothing free-form is kept.
+  use Tightbeam.TestCase, async: false
 
   alias Tightbeam.DB
   alias Tightbeam.DB.Txn
   alias Tightbeam.Recognition
+  alias Tightbeam.Recognition.Failure
   alias Tightbeam.RecognitionScriptKind, as: Script
+  alias Tightbeam.Schema.UpgradePlan
 
   @secret "secret-token-7f3a9c"
 
@@ -36,20 +39,19 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
        ctx do
     {:ok, _} = DB.query(ctx.db, "UPDATE recognition_script SET outcome='raise'")
     id = owe_data(ctx, "flagged-data")
+    source = Failure.digest("src", ~s(test:"flagged-data"))
+    code = Failure.digest("msg", "scripted replay failure")
 
     for attempt <- 1..5 do
       retry_now(ctx)
       flagged = if attempt == 5, do: 1, else: 0
 
       assert [[^attempt, ^flagged]] = row(ctx, id)
-
-      assert [[^attempt, "test-script", ~s(test:"flagged-data"), "RuntimeError", nil]] =
-               failure(ctx, id)
+      assert [[^attempt, "test-script", ^source, "RuntimeError", ^code]] = failure(ctx, id)
 
       assert_logged(
-        "pending recognition failed; id=#{id} kind=test-script " <>
-          ~s(source=test:"flagged-data" attempt=#{attempt} flagged=#{flagged} ) <>
-          "class=RuntimeError code=none"
+        "pending recognition failed; id=#{id} kind=test-script source=#{source} " <>
+          "attempt=#{attempt} flagged=#{flagged} class=RuntimeError code=#{code}"
       )
     end
   end
@@ -83,11 +85,21 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
 
   test "each cause is told apart", ctx do
     cases = [
-      {fn _txn, _result -> raise ArgumentError, "bad" end, "ArgumentError", nil},
+      {fn _txn, _result -> raise ArgumentError, "bad" end, "ArgumentError",
+       Failure.digest("msg", "bad")},
+      {fn _txn, _result -> raise ArgumentError, "worse" end, "ArgumentError",
+       Failure.digest("msg", "worse")},
       {fn _txn, _result -> throw(:stop) end, "recognition", "callback-throw:stop"},
       {fn _txn, _result -> {:error, :not_found} end, "recognition", "returned-error:not_found"},
       {fn txn, _result -> Txn.q(txn, "INSERT INTO missing_table VALUES(1)") end, "MatchError",
-       "no-such-table"}
+       "no-such-table"},
+      # The fixed causes a filing remedy raises are named, without the
+      # request they name.
+      {fn _txn, _result ->
+         raise "filing remedy review has a settled episode without producer identity"
+       end, "RuntimeError", "remedy-settled-without-producer"},
+      {fn _txn, _result -> raise "filing remedy review for dr_1 failed: refused" end,
+       "RuntimeError", "remedy-dispatch-failed"}
     ]
 
     for {callback, class, code} <- cases do
@@ -98,7 +110,10 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
     end
   end
 
-  test "a closure whose process ends without replying is not reported as a timeout", ctx do
+  # Only a normal exit reaches this report: an abnormal exit of the linked task
+  # stops the worker first, as it did before this record existed.
+  test "a closure whose process ends normally without replying is not reported as a timeout",
+       ctx do
     id = owe_closure(ctx, fn _db, _id, _result -> Process.exit(self(), :normal) end)
     retry_now(ctx)
     assert [[1, _kind, nil, "recognition", "task-exit:normal"]] = failure(ctx, id)
@@ -124,15 +139,43 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
     assert [[1, _kind, nil, "recognition", "build-changed"]] = failure(ctx, id)
   end
 
-  test "undecodable data is recorded as such", ctx do
+  test "undecodable data is recorded as such, whether its shape or its syntax is wrong", ctx do
     {:ok, _} =
       DB.query(
         ctx.db,
-        "INSERT INTO pending_recognition(id,version,payload,nextAt) VALUES('bad',2,'{\"kind\":1}',0)"
+        "INSERT INTO pending_recognition(id,version,payload,nextAt) VALUES('bad-shape',2,'{\"kind\":1}',0), ('bad-syntax',2,'{not json',0)"
       )
 
     retry_now(ctx)
-    assert [[1, nil, nil, "recognition", "malformed-data"]] = failure(ctx, "bad")
+    assert [[1, nil, nil, "recognition", "malformed-data"]] = failure(ctx, "bad-shape")
+    assert [[1, nil, nil, "recognition", "malformed-data"]] = failure(ctx, "bad-syntax")
+  end
+
+  test "a refused failure record leaves the attempt uncounted and claims no flag", ctx do
+    {:ok, _} = DB.query(ctx.db, "UPDATE recognition_script SET outcome='raise'")
+    id = owe_data(ctx, "unrecorded")
+    {:ok, _} = DB.query(ctx.db, "UPDATE pending_recognition SET attempts=4 WHERE id=?1", [id])
+
+    :ok =
+      DB.execute(
+        ctx.db,
+        "CREATE TEMP TRIGGER refuse_record BEFORE INSERT ON pending_recognition_failures " <>
+          "BEGIN SELECT RAISE(ABORT, 'refused'); END"
+      )
+
+    retry_now(ctx)
+
+    assert [[4, 0]] = row(ctx, id)
+    assert failure(ctx, id) == []
+    log = logged()
+
+    assert log =~
+             "pending recognition failed and the attempt was not recorded; id=#{id} " <>
+               "kind=test-script source=#{Failure.digest("src", ~s(test:"unrecorded"))} attempt=5 " <>
+               "class=RuntimeError code=#{Failure.digest("msg", "scripted replay failure")} " <>
+               "recordClass=Tightbeam.DB.Error recordCode=none"
+
+    refute log =~ "flagged=1"
   end
 
   test "a failure that carries the row's data keeps none of it", ctx do
@@ -142,39 +185,50 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
       fn _txn, _result -> raise "refused #{secret}" end,
       fn _txn, _result -> throw({:refused, secret}) end,
       fn _txn, _result -> exit({:shutdown, secret}) end,
+      fn _txn, _result -> exit(String.to_atom(secret)) end,
       fn _txn, _result -> {:error, secret} end
     ]
 
     ids = Enum.map(closures, &owe_closure(ctx, &1))
 
-    for outcome <- ["raise-facts", "exit-facts"] do
-      {:ok, _} = DB.query(ctx.db, "UPDATE recognition_script SET outcome=?1", [outcome])
-      id = owe_data(ctx, "x")
-
-      # Only the data row's facts carry the secret here, never its source.
-      {:ok, _} =
-        DB.query(
-          ctx.db,
-          "UPDATE pending_recognition SET payload=CAST(replace(CAST(payload AS TEXT),'\"mark\":\"x\"',?2) AS BLOB) WHERE id=?1",
-          [id, ~s("mark":"#{secret}")]
+    # A row id that is not of a shape this build generates.
+    {:ok, %Recognition.Pending{id: odd_id}} =
+      DB.transaction(
+        ctx.db,
+        &Recognition.record(&1, fn _txn, _r -> raise "x" end, :owed, [],
+          id: "row-#{secret}",
+          next_at: 0
         )
+      )
 
-      {:ok, [[payload]]} =
-        DB.query(ctx.db, "SELECT payload FROM pending_recognition WHERE id=?1", [id])
+    # Data rows whose source and facts both carry the secret.
+    data_ids =
+      for outcome <- ["raise-facts", "exit-facts"] do
+        {:ok, _} = DB.query(ctx.db, "UPDATE recognition_script SET outcome=?1", [outcome])
+        id = owe_data(ctx, secret)
 
-      assert payload =~ secret
+        {:ok, [[payload]]} =
+          DB.query(ctx.db, "SELECT payload FROM pending_recognition WHERE id=?1", [id])
 
-      retry_now(ctx)
-      assert [[1 | _]] = failure(ctx, id)
-    end
+        assert payload =~ ~s("source":"test:\\"#{secret}\\"")
+        retry_now(ctx)
+        id
+      end
 
-    # The closure rows are retried again on each pass above.
-    for id <- ids, do: assert([[_attempt | _]] = failure(ctx, id))
+    for id <- ids ++ [odd_id | data_ids], do: assert([[_attempt | _]] = failure(ctx, id))
 
-    assert {:ok, rows} = DB.query(ctx.db, "SELECT * FROM pending_recognition_failures")
-    assert length(rows) == 6
+    # Every stored diagnostic column; the row's own id is the key, not a copy.
+    assert {:ok, rows} =
+             DB.query(
+               ctx.db,
+               "SELECT attempt,kind,sourceRef,errorClass,errorCode,failedAt FROM pending_recognition_failures"
+             )
+
+    assert length(rows) == 8
     refute inspect(rows) =~ secret
-    refute logged() =~ secret
+    log = logged()
+    assert log =~ "id=#{Failure.reference(odd_id)} "
+    refute log =~ secret
   end
 
   test "the failure record goes with its row", ctx do
@@ -287,6 +341,11 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
       {:ok, second} = boot.()
       on_exit(fn -> if Process.alive?(second), do: GenServer.stop(second) end)
 
+      # The read-only plan refuses the same shape boot refuses.
+      assert_raise Tightbeam.Schema.ShapeError,
+                   ~r/incompatible pending_recognition_failures/,
+                   fn -> UpgradePlan.snapshot(second) end
+
       assert_raise Tightbeam.Schema.ShapeError,
                    ~r/incompatible pending_recognition_failures/,
                    fn -> Tightbeam.Schema.ensure_all(second) end
@@ -305,6 +364,10 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
 
       {:ok, second} = boot.()
       on_exit(fn -> if Process.alive?(second), do: GenServer.stop(second) end)
+
+      assert_raise Tightbeam.Schema.ShapeError,
+                   ~r/incompatible pending_recognition_failures/,
+                   fn -> UpgradePlan.snapshot(second) end
 
       assert_raise Tightbeam.Schema.ShapeError,
                    ~r/incompatible pending_recognition_failures/,
@@ -389,7 +452,7 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
     {:ok, rows} =
       DB.query(
         ctx.db,
-        "SELECT attempt,kind,source,errorClass,errorCode FROM pending_recognition_failures WHERE recognitionId=?1",
+        "SELECT attempt,kind,sourceRef,errorClass,errorCode FROM pending_recognition_failures WHERE recognitionId=?1",
         [id]
       )
 

@@ -92,6 +92,22 @@ defmodule Tightbeam.Schema.UpgradePlan do
              ) == [[1]]}
         end)
 
+      # The failure record is planned from the same state boot reads, so a
+      # shape boot refuses is refused here too.
+      liveness_markers =
+        if table_exists?(txn, "supervision_liveness_migrations"),
+          do:
+            Map.put(
+              liveness_markers,
+              :pending_recognition_failures,
+              Recognition.failure_record_state!(
+                txn,
+                Recognition.in_memory_owner?(db),
+                @liveness_markers[:pending_recognition_failures]
+              ) == :applied
+            ),
+          else: liveness_markers
+
       {:ok, toplines} = Tightbeam.Toplines.Schema.upgrade_shape(txn)
 
       %{
