@@ -5,6 +5,14 @@ if config_env() != :test do
     config :tightbeam, key, value
   end
 
+  if binary = System.get_env("TIGHTBEAM_ANTIGRAVITY_CLI") do
+    config :tightbeam, :antigravity_cli, binary
+  end
+
+  if home = System.get_env("TIGHTBEAM_ANTIGRAVITY_NATIVE_HOME") do
+    config :tightbeam, :antigravity_native_home, home
+  end
+
   if value = Tightbeam.BaseDir.runtime_override() do
     config :tightbeam, :base_dir, value
   end

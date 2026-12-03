@@ -11,6 +11,8 @@ defmodule Tightbeam.FeatureFlags do
   # {documented name, application key, environment key, default, storage effect, parser}
   # Keep startup order so invalid input is refused in the same order as before.
   @early_startup [
+    {"TIGHTBEAM_ANTIGRAVITY_INTERACTIVE", :antigravity_interactive,
+     "TIGHTBEAM_ANTIGRAVITY_INTERACTIVE", false, :data, :enable_only},
     {"TIGHTBEAM_HARKLIGHT_ITEM_ID_CAPTURE", :harklight_item_id_capture,
      "TIGHTBEAM_HARKLIGHT_ITEM_ID_CAPTURE", false, :schema, :enable_only},
     {"TIGHTBEAM_HARKLIGHT_ITEM_ID_MATCHING", :harklight_item_id_matching,
@@ -163,4 +165,8 @@ defmodule Tightbeam.FeatureFlags do
   """
   @spec registry_routes?() :: boolean()
   def registry_routes?, do: read(:registry_routes) == true
+
+  @doc "Whether launching the interactive Antigravity CLI is opted in."
+  @spec antigravity_interactive?() :: boolean()
+  def antigravity_interactive?, do: read(:antigravity_interactive) == true
 end

@@ -27,6 +27,12 @@ Configure model, effort, and context window as separate fields. The model and an
 
 Use a separate base directory and port for each gateway on the same machine. See [Satellite hosts](SATELLITE.md) to add a machine to an existing gateway and [Feature flags](feature-flags.md) for controls on shipped features.
 
+## Antigravity terminal commands
+
+The experimental interactive Antigravity launch uses native review prompts with the vendor terminal sandbox disabled. For a permission request from the active session and workspace, Tightbeam runs the applicable Rails gates before using its shared ACP approval handler. This does not provide operating-system filesystem or network isolation.
+
+The Tightbeam CLI discovers its session identity from the working directory and can discover its gateway through `gateway.json` under `TIGHTBEAM_BASE_DIR`. That directory normally lives outside the agent's workspace. CLI use from an agent shell also requires the executable on the session's path and access to the configured gateway.
+
 ## Working from outside Tightbeam
 
 Tightbeam ships two skills for external agents. [tightbeam-cli](../priv/skills/tightbeam-cli/SKILL.md) is for an agent holding an assignment and a Tightbeam session credential in its worktree. [tightbeam-operator](../priv/skills/tightbeam-operator/SKILL.md) is for an agent acting on behalf of a user.
