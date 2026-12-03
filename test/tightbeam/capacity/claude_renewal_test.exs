@@ -1,7 +1,16 @@
 defmodule Tightbeam.Capacity.ClaudeRenewalTest do
   use Tightbeam.TestCase, async: false
 
-  alias Tightbeam.{AccountWriter, DB, HarnessProcess, Homes, Placement, ProviderAccounts, Schema}
+  alias Tightbeam.{
+    AccountWriter,
+    Credentials,
+    DB,
+    HarnessProcess,
+    Homes,
+    Placement,
+    ProviderAccounts,
+    Schema
+  }
   alias Tightbeam.Capacity.{Collector, Refresh, Service, Store}
 
   @moduletag :tmp_dir
@@ -99,7 +108,49 @@ defmodule Tightbeam.Capacity.ClaudeRenewalTest do
     refute_receive {:renewal, _, _, _}
   end
 
-  defp start_service(ctx) do
+  test "expiry from a superseded login cannot trigger renewal", ctx do
+    server = start_service(ctx, fn -> replace_home(ctx) end)
+
+    assert %{status: "stale", sample: %{plan: "pro"}, error: %{code: "CREDENTIAL_CHANGED"}} =
+             Refresh.read(server, ctx.id, :wait)
+
+    assert_receive {:read_only, _}
+    refute_receive {:renewal, _, _, _}
+    assert %{error: nil} = Store.entry(ctx.db, ctx.id)
+  end
+
+  test "the writer rejects a stale sign-in generation and settles its reservation", ctx do
+    obsolete = ProviderAccounts.get(ctx.db, ctx.id)
+    replace_home(ctx)
+    config = %{db: ctx.db, base_dir: ctx.base_dir, provider_accounts_enabled: true}
+
+    assert {:error, :account_writer_target_changed} =
+             Credentials.with_idle_account_writer(
+               config,
+               obsolete,
+               fn _ -> flunk("a stale account snapshot must not build argv") end,
+               run_command: fn _ -> flunk("a rejected writer must not launch") end
+             )
+
+    key = "claude:shared@#{ctx.host}"
+    assert {:ok, {:ok, lease}} = AccountWriter.reserve(ctx.db, key)
+    assert {:ok, true} = AccountWriter.settle(ctx.db, key, lease)
+  end
+
+  defp replace_home(ctx) do
+    home = Homes.claude_epoch_home(ctx.slot_home, "replacement-epoch")
+
+    assert {:ok, :ok} =
+             ProviderAccounts.publish_claude_home(
+               ctx.db,
+               ctx.host,
+               "shared",
+               %{epoch: "replacement-epoch", path: home},
+               nil
+             )
+  end
+
+  defp start_service(ctx, before_read \ fn -> :ok end) do
     test = self()
 
     start_supervised!(
@@ -110,6 +161,7 @@ defmodule Tightbeam.Capacity.ClaudeRenewalTest do
          provider_accounts_enabled: true,
          sh_out: fn ["sh", "-c", command] ->
            send(test, {:read_only, command})
+           before_read.()
            {~s({"error":{"code":"CREDENTIAL_EXPIRED"}}), 0}
          end,
          sh: fn
