@@ -1108,9 +1108,16 @@ defmodule Tightbeam.RailRemedy do
     try do
       EventLog.lifecycle(db, "rail_remedy", rule.name, detail)
     rescue
-      _reason -> :ok
+      error ->
+        Logger.warning("Rail remedy outcome recording failed (#{inspect(error.__struct__)})")
+        :ok
     catch
-      _kind, _reason -> :ok
+      kind, reason ->
+        Logger.warning(
+          "Rail remedy outcome recording failed (#{ErrorDiagnostic.log_summary(kind, reason)})"
+        )
+
+        :ok
     end
   end
 
