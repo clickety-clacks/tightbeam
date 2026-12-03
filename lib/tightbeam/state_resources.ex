@@ -243,6 +243,19 @@ defmodule Tightbeam.StateResources do
   FROM read_markers
   """
 
+  @turn_account_columns """
+  t.accountId,
+           (SELECT account.label FROM provider_accounts AS account WHERE account.id = t.accountId)
+  """
+  @turn_account_columns String.trim_trailing(@turn_account_columns)
+
+  @legacy_session_select @session_select
+                         |> String.replace("latest_claim.accountId, latest_account.label", "NULL, NULL")
+                         |> String.split("LEFT JOIN turns AS latest_claim", parts: 2)
+                         |> hd()
+  @legacy_turn_select String.replace(@turn_select, @turn_account_columns, "NULL, NULL")
+  @legacy_message_select String.replace(@message_select, @turn_account_columns, "NULL, NULL")
+
   alias Tightbeam.{
     AdminProjection,
     Artifacts,
@@ -998,7 +1011,7 @@ defmodule Tightbeam.StateResources do
     case observed_query(
            db,
            principal,
-           @session_select <>
+           session_select(db) <>
              """
               WHERE sessions.sessionKey = ?1 AND (
                 ?2 = 1 OR
@@ -1024,7 +1037,7 @@ defmodule Tightbeam.StateResources do
     observed_query(
       db,
       principal,
-      @session_select <>
+      session_select(db) <>
         """
          WHERE (
            ?1 = 1 OR
@@ -1084,7 +1097,7 @@ defmodule Tightbeam.StateResources do
 
            Keyset.page(
              query,
-             @session_select,
+             session_select(txn),
              "sessions",
              where,
              params,
@@ -1117,7 +1130,7 @@ defmodule Tightbeam.StateResources do
   defp sessions_page_filter(where, params, _archetypes), do: {where, params}
 
   def query_session(db, id) when is_binary(id) do
-    case query(db, @session_select <> " WHERE sessions.sessionKey = ?1", [id]) do
+    case query(db, session_select(db) <> " WHERE sessions.sessionKey = ?1", [id]) do
       [row] -> session_query_row(row)
       [] -> nil
     end
@@ -1127,7 +1140,7 @@ defmodule Tightbeam.StateResources do
   def query_messages_for_session(source, session_key) do
     with_read_transaction(source, fn txn ->
       txn
-      |> query(@message_select <> " WHERE m.sessionKey = ?1 ORDER BY m.seq ASC", [session_key])
+      |> query(message_select(txn) <> " WHERE m.sessionKey = ?1 ORDER BY m.seq ASC", [session_key])
       |> Enum.map(&message_row/1)
       |> with_replaced_wake_record_events(txn)
     end)
@@ -1140,7 +1153,7 @@ defmodule Tightbeam.StateResources do
 
       Keyset.page(
         query,
-        @message_select,
+        message_select(txn),
         "messages AS m",
         "m.sessionKey = ?",
         [session_key],
@@ -1296,7 +1309,7 @@ defmodule Tightbeam.StateResources do
   @doc "Return the complete turn projection for one session."
   def query_turns_for_session(source, session_key) do
     source
-    |> query(@turn_select <> " WHERE t.sessionKey = ?1 ORDER BY t.seq ASC", [session_key])
+    |> query(turn_select(source) <> " WHERE t.sessionKey = ?1 ORDER BY t.seq ASC", [session_key])
     |> Enum.map(&turn_row/1)
   end
 
@@ -1304,7 +1317,7 @@ defmodule Tightbeam.StateResources do
   def query_active_turns_for_session(source, session_key) do
     source
     |> query(
-      @turn_select <>
+      turn_select(source) <>
         " WHERE t.sessionKey = ?1 AND t.status IN ('queued','running') ORDER BY t.seq ASC",
       [session_key]
     )
@@ -1318,7 +1331,7 @@ defmodule Tightbeam.StateResources do
 
       Keyset.page(
         query,
-        @turn_select,
+        turn_select(txn),
         "turns AS t",
         "t.sessionKey = ?",
         [session_key],
@@ -1357,7 +1370,7 @@ defmodule Tightbeam.StateResources do
       page =
         Keyset.page(
           query,
-          @turn_select,
+          turn_select(txn),
           "turns AS t",
           where,
           params,
@@ -1662,7 +1675,7 @@ defmodule Tightbeam.StateResources do
 
   def query_message(source, id) do
     with_read_transaction(source, fn txn ->
-      case query(txn, @message_select <> " WHERE m.id = ?1", [id]) do
+      case query(txn, message_select(txn) <> " WHERE m.id = ?1", [id]) do
         [row] -> [message_row(row)] |> with_replaced_wake_record_events(txn) |> hd()
         [] -> nil
         _rows -> raise ArgumentError, "transcript message resolves to more than one turn"
@@ -1672,7 +1685,7 @@ defmodule Tightbeam.StateResources do
 
   @doc false
   def message_query_plan(source, id) do
-    query(source, "EXPLAIN QUERY PLAN " <> @message_select <> " WHERE m.id = ?1", [id])
+    query(source, "EXPLAIN QUERY PLAN " <> message_select(source) <> " WHERE m.id = ?1", [id])
   end
 
   def query_device(db, %{key: id, principal: principal}) do
@@ -1997,7 +2010,7 @@ defmodule Tightbeam.StateResources do
     {:ok, rows} =
       Tightbeam.DB.query(
         db,
-        @turn_select <>
+        turn_select(db) <>
           """
           LEFT JOIN messages AS m ON m.id = t.messageId
           WHERE t.sessionKey = ?1 AND (t.messageId = ?2 OR m.clientMessageId = ?2)
@@ -2013,7 +2026,7 @@ defmodule Tightbeam.StateResources do
   end
 
   def query_turn_in_txn(txn, seq) do
-    case Tightbeam.DB.Txn.q(txn, @turn_select <> " WHERE t.seq = ?1", [seq]) do
+    case Tightbeam.DB.Txn.q(txn, turn_select(txn) <> " WHERE t.seq = ?1", [seq]) do
       [row] -> turn_row(row)
       [] -> nil
     end
@@ -4266,6 +4279,20 @@ defmodule Tightbeam.StateResources do
       [head | tail] -> head <> Enum.map_join(tail, &String.capitalize/1)
       [] -> ""
     end
+  end
+
+  defp session_select(source),
+    do: if(account_projection_storage?(source), do: @session_select, else: @legacy_session_select)
+
+  defp turn_select(source),
+    do: if(account_projection_storage?(source), do: @turn_select, else: @legacy_turn_select)
+
+  defp message_select(source),
+    do: if(account_projection_storage?(source), do: @message_select, else: @legacy_message_select)
+
+  defp account_projection_storage?(source) do
+    query(source, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='provider_accounts'", []) ==
+      [[1]]
   end
 
   defp query(%Txn{} = txn, sql, params), do: Txn.q(txn, sql, params)
