@@ -1407,18 +1407,19 @@ defmodule Tightbeam.HarnessHealth do
   end
 
   defp account_auth_incident?(txn, harness, host) do
-    Txn.q(
-      txn,
-      """
-      SELECT 1 FROM harness_health_incidents incident
-      JOIN harness_health_observations observation ON observation.incidentId=incident.id
-      JOIN account_login_failures fact ON fact.failureId=observation.correlationId
-      WHERE incident.harness=?1 AND incident.host=?2
-        AND incident.state='open' AND incident.failureClass='auth-dead'
-      LIMIT 1
-      """,
-      [harness, host]
-    ) != []
+    Tightbeam.AccountSelectionReads.recovery_storage?(txn) and
+      Txn.q(
+        txn,
+        """
+        SELECT 1 FROM harness_health_incidents incident
+        JOIN harness_health_observations observation ON observation.incidentId=incident.id
+        JOIN account_login_failures fact ON fact.failureId=observation.correlationId
+        WHERE incident.harness=?1 AND incident.host=?2
+          AND incident.state='open' AND incident.failureClass='auth-dead'
+        LIMIT 1
+        """,
+        [harness, host]
+      ) != []
   end
 
   @doc "Record failure evidence and open or attach to its incident atomically."
