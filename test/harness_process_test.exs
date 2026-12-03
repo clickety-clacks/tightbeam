@@ -69,6 +69,50 @@ defmodule Tightbeam.HarnessProcessTest do
     assert Enum.count(args, &(&1 == "harness-group")) == 1
   end
 
+  test "process-table warnings leave the credential cleanup fallback and refusal intact" do
+    warning = "process identity: invalid stat parent PID (InvalidDigit)"
+
+    refusal =
+      "harness session leader 4242 disappeared while process group still has members; group left unsignalled"
+
+    for scope <- [:credential_replacement, :process_tree] do
+      db = start_process_db()
+      row = remote_park_row(db)
+
+      runner = fn "ssh", args, _timeout ->
+        case Enum.drop_while(args, &(&1 != "harness-group")) do
+          ["harness-group", "4242" | _] ->
+            send(self(), {:process_tree_command, scope})
+            {"#{warning}\n#{refusal}\n", 1}
+
+          ["harness-group", "--tracked-group-only", "4242" | _] ->
+            send(self(), {:tracked_group_command, scope})
+            {"", 4}
+        end
+      end
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert {:error, {:kill_failed, {:signal_refused, ^refusal}}} =
+                   HarnessProcess.park(db, Map.put(row, :command_runner, runner), scope)
+        end)
+
+      assert_received {:process_tree_command, ^scope}
+      assert length(:binary.matches(log, warning)) == 1
+
+      if scope == :credential_replacement do
+        assert_received {:tracked_group_command, ^scope}
+      else
+        refute_received {:tracked_group_command, ^scope}
+      end
+
+      assert [%{state: "kill_failed", resolved_at: nil, kill_sent_at: nil}] =
+               HarnessProcess.list(db)
+
+      assert HarnessProcess.fenced?(db, {:claude, "shared", "satellite-fixture"})
+    end
+  end
+
   test "satellite command usage failures report the host and keep the park fenced", %{
     tmp_dir: tmp
   } do
