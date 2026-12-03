@@ -3,7 +3,7 @@ defmodule Tightbeam.HarklightReceipts do
 
   use GenServer
 
-  alias Tightbeam.{DB, HarklightFailures, Id}
+  alias Tightbeam.{DB, HarklightAgent, HarklightFailures, Id}
   alias Tightbeam.DB.Txn
 
   @retry_delay 5_000
@@ -155,8 +155,7 @@ defmodule Tightbeam.HarklightReceipts do
 
            Enum.each(rows, fn [wake, turn, line, owner, receiver, name] ->
              with {:ok, args} <- receipt_target(line) do
-               args = args ++ ["--agent", name]
-               args = if owner == receiver, do: args, else: args ++ ["--rerouted"]
+               args = HarklightAgent.receipt_args(args, name, owner != receiver)
 
                Txn.q(
                  txn,
@@ -181,7 +180,7 @@ defmodule Tightbeam.HarklightReceipts do
     case JSON.decode(line) do
       {:ok, %{"kind" => "entry", "item_id" => item, "data" => %{"entry_id" => entry}}}
       when is_binary(item) and is_binary(entry) ->
-        {:ok, ["receipt", "--item-id", item, "--entry-id", entry]}
+        {:ok, HarklightAgent.receipt_args(item, entry)}
 
       {:ok,
        %{
@@ -190,7 +189,7 @@ defmodule Tightbeam.HarklightReceipts do
          "data" => %{"terminal" => %{"state" => "answered"}}
        }}
       when is_binary(item) ->
-        {:ok, ["receipt", "--item-id", item]}
+        {:ok, HarklightAgent.receipt_args(item, nil)}
 
       _ ->
         :error
@@ -330,9 +329,9 @@ defmodule Tightbeam.HarklightReceipts do
   @doc false
   def recover_operation(runner, argv, op, journal, operations)
       when is_binary(journal) and journal != "" do
-    case run_operation(runner, ["retry", "--op-id", op, "--journal-id", journal], op, operations) do
+    case run_operation(runner, HarklightAgent.retry_args(op, journal), op, operations) do
       {[%{"kind" => "operation_absent", "op_id" => ^op, "journal_id" => ^journal}], 1} ->
-        run_operation(runner, argv ++ ["--op-id", op], op, operations)
+        run_operation(runner, HarklightAgent.operation_args(argv, op), op, operations)
 
       result ->
         result
@@ -344,7 +343,7 @@ defmodule Tightbeam.HarklightReceipts do
   defp bind_journal(_db, _runner, _op, id) when is_binary(id), do: {:ok, id}
 
   defp bind_journal(db, runner, op, nil) do
-    case run(runner, ["journal-id"]) do
+    case run(runner, HarklightAgent.journal_id_args()) do
       {[%{"kind" => "journal", "journal_id" => id}], 0} when is_binary(id) and id != "" ->
         case DB.query(
                db,
@@ -419,18 +418,7 @@ defmodule Tightbeam.HarklightReceipts do
     with {:ok, _} <- DB.query(db, sql, params), do: :ok
   end
 
-  defp runner(opts) do
-    case Keyword.get(opts, :runner) do
-      runner when is_function(runner, 1) ->
-        {:ok, runner}
-
-      nil ->
-        case System.find_executable("harklight-agent") do
-          nil -> {:error, :pending}
-          exe -> {:ok, fn argv -> System.cmd(exe, argv, stderr_to_stdout: true) end}
-        end
-    end
-  end
+  defp runner(opts), do: HarklightAgent.runner(opts, :pending)
 
   defp run_operation(runner, argv, op, operations) do
     case run(runner, argv) do
