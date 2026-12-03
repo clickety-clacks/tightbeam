@@ -47,6 +47,36 @@ defmodule Tightbeam.LaneTest do
     def log(_event, _config), do: :ok
   end
 
+  defmodule FailedStatusReadDB do
+    use GenServer
+
+    def start_link(db), do: GenServer.start_link(__MODULE__, db)
+    def init(db), do: {:ok, db}
+
+    def handle_call({:query, "SELECT status FROM turns WHERE seq=?1", [_seq]}, _from, db) do
+      {:reply, {:error, %DB.Error{message: "database disk image is malformed"}}, db}
+    end
+
+    def handle_call(request, _from, db),
+      do: {:reply, GenServer.call(db, request, :infinity), db}
+  end
+
+  defmodule FailingRepairLane do
+    use GenServer, restart: :temporary
+
+    def start_link(test), do: GenServer.start_link(__MODULE__, test)
+
+    def init(test) do
+      {:ok, _} = Registry.register(Tightbeam.LaneRegistry, "k1", nil)
+      {:ok, test}
+    end
+
+    def handle_call({:repair, true, _opts}, _from, test) do
+      send(test, :scheduled_lane_repair)
+      GenServer.call(:missing_repair_dependency, {:repair, "private-repair-argument"}, :infinity)
+    end
+  end
+
   setup do
     db = :"db_#{System.unique_integer([:positive])}"
     start_supervised!({DB, path: ":memory:", name: db})
@@ -667,6 +697,37 @@ defmodule Tightbeam.LaneTest do
     assert detail =~ "MatchError"
     assert detail =~ "no such table: harness_processes"
     assert %{park_recovery: nil} = :sys.get_state(manager, 5_000)
+  end
+
+  test "a failed status read still attempts repair and its exit omits call arguments", ctx do
+    capture_manager_diagnostics()
+    db = start_supervised!({FailedStatusReadDB, ctx.db})
+
+    manager =
+      start_supervised!(
+        {LaneManager,
+         db: db,
+         lane_sup: ctx.lane_sup,
+         task_sup: ctx.task_sup,
+         name: :status_read_failure_manager,
+         runner: fn _ -> flunk("no queued turn should run") end}
+      )
+
+    lane = start_supervised!({FailingRepairLane, self()})
+    seq = enqueue!(ctx.db, "k1", "running turn")
+    assert {:ok, %{seq: ^seq}} = Ledger.claim_next(ctx.db, "k1", "turn-owner")
+    GenServer.cast(manager, {:lane_state, lane, "k1", seq})
+    send(manager, :tick)
+
+    assert_receive {:manager_diagnostic,
+                    "could not read the running turn status: error Tightbeam.DB.Error: database disk image is malformed"},
+                   5_000
+
+    assert_receive :scheduled_lane_repair, 5_000
+    assert_receive {:manager_diagnostic, "lane repair task exited: exit " <> detail}, 5_000
+    assert detail =~ "noproc"
+    refute detail =~ "private-repair-argument"
+    assert Process.alive?(manager)
   end
 
   defp capture_manager_diagnostics do

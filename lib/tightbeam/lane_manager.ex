@@ -414,7 +414,12 @@ defmodule Tightbeam.LaneManager do
 
   # SQLite's fixed errors and identifier-only diagnostics carry no row data.
   defp failure_detail(reason)
-       when reason in ["database is locked", "database table is locked", "disk I/O error"],
+       when reason in [
+              "database is locked",
+              "database table is locked",
+              "database disk image is malformed",
+              "disk I/O error"
+            ],
        do: reason
 
   defp failure_detail(reason) when is_binary(reason) and byte_size(reason) <= 256 do
