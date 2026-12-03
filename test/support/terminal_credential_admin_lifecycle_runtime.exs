@@ -15,14 +15,14 @@ alias Tightbeam.{DB, Devices, Model, Org, Schema, TerminalCredentialFailure}
 try do
   :ok = Schema.ensure_all(db)
   :ok = TerminalCredentialFailure.ensure_schema(db)
-  Devices.add_user(db, "mike", true)
+  Devices.add_user(db, "nora", true)
 
   Org.create(db, %{
-    session_key: Org.personal_session_key("mike"),
+    session_key: Org.personal_session_key("nora"),
     display_name: "Main",
     kind: "main",
-    owner_user_id: "mike",
-    origin: "user:mike",
+    owner_user_id: "nora",
+    origin: "user:nora",
     archetype: "default",
     host: "node-b",
     harness: "codex",
@@ -43,21 +43,21 @@ try do
   assert {:ok, [["delivered", message_id]]} =
            DB.query(
              db,
-             "SELECT state,messageId FROM terminal_credential_deliveries WHERE incidentId=?1 AND adminUserId='mike'",
+             "SELECT state,messageId FROM terminal_credential_deliveries WHERE incidentId=?1 AND adminUserId='nora'",
              [incident.id]
            )
 
   assert {:ok, [[initial]]} =
            DB.query(db, "SELECT content FROM messages WHERE id=?1", [message_id])
 
-  refute Devices.set_user_admin(db, "mike", false).is_admin
+  refute Devices.set_user_admin(db, "nora", false).is_admin
 
   assert {:ok, :recorded} =
            DB.transaction(db, fn txn ->
              TerminalCredentialFailure.record_redirect_in_txn(
                txn,
                incident.id,
-               "spawn:mike:while-demoted",
+               "spawn:nora:while-demoted",
                "alternate"
              )
            end)
@@ -65,13 +65,13 @@ try do
   assert {:ok, [[^initial]]} =
            DB.query(db, "SELECT content FROM messages WHERE id=?1", [message_id])
 
-  assert Devices.set_user_admin(db, "mike", true).is_admin
+  assert Devices.set_user_admin(db, "nora", true).is_admin
   current = TerminalCredentialFailure.statement(db, incident.id)
 
   assert {:ok, [["delivered", ^message_id]]} =
            DB.query(
              db,
-             "SELECT state,messageId FROM terminal_credential_deliveries WHERE incidentId=?1 AND adminUserId='mike'",
+             "SELECT state,messageId FROM terminal_credential_deliveries WHERE incidentId=?1 AND adminUserId='nora'",
              [incident.id]
            )
 
@@ -80,7 +80,7 @@ try do
 
   assert {:ok, [[1]]} =
            DB.query(db, "SELECT COUNT(*) FROM messages WHERE clientMessageId=?1", [
-             incident.statement_id <> ":mike"
+             incident.statement_id <> ":nora"
            ])
 after
   if Process.alive?(db), do: GenServer.stop(db)

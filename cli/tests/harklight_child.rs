@@ -19,7 +19,7 @@ impl Drop for Running {
     }
 }
 
-fn start(script: &str) -> Running {
+fn waiting_for_admission(executable: &str, args: &[&str]) -> Running {
     let lock = std::env::temp_dir()
         .join(format!(
             "harklight-child-{}-{}.lock",
@@ -33,11 +33,11 @@ fn start(script: &str) -> Running {
             "harklight-child",
             "--lock",
             &lock,
+            "--admit-before-start",
             "--",
-            "/bin/sh",
-            "-c",
-            script,
+            executable,
         ])
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -46,18 +46,27 @@ fn start(script: &str) -> Running {
     let mut output = BufReader::new(child.stdout.take().unwrap());
     let mut line = String::new();
     output.read_line(&mut line).unwrap();
-    assert_eq!(line, "TIGHTBEAM_CHILD_READY\n");
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(b"continue\n")
-        .unwrap();
+    assert_eq!(line, "TIGHTBEAM_CHILD_LOCKED\n");
     Running {
         child,
         output,
         lock,
     }
+}
+
+fn start(script: &str) -> Running {
+    let mut running = waiting_for_admission("/bin/sh", &["-c", script]);
+    running
+        .child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"continue\n")
+        .unwrap();
+    let mut line = String::new();
+    running.output.read_line(&mut line).unwrap();
+    assert_eq!(line, "TIGHTBEAM_CHILD_READY\n");
+    running
 }
 
 fn barrier(lock: &str) -> Child {
@@ -72,6 +81,13 @@ fn child_pid(running: &mut Running) -> i32 {
     let mut line = String::new();
     running.output.read_line(&mut line).unwrap();
     line.trim().parse().unwrap()
+}
+
+#[test]
+fn input_eof_before_admission_does_not_spawn_the_command() {
+    let mut running = waiting_for_admission("/", &[]);
+    running.child.stdin.take();
+    assert!(running.child.wait().unwrap().success());
 }
 
 #[test]

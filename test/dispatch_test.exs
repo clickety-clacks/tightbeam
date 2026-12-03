@@ -24,7 +24,7 @@ defmodule Tightbeam.DispatchTest do
   end
 
   test "successful reads return before publication and audit failure preserves success", %{db: db} do
-    call = %{verb: "transcript", origin: "user:flynn", session_key: "s1", params: %{}}
+    call = %{verb: "transcript", origin: "user:carla", session_key: "s1", params: %{}}
     parent = self()
 
     handlers = %{
@@ -80,7 +80,7 @@ defmodule Tightbeam.DispatchTest do
 
     call = %{
       verb: "transcript",
-      origin: "user:flynn",
+      origin: "user:carla",
       session_key: nil,
       params: %{},
       firehose_hub: hub
@@ -116,7 +116,7 @@ defmodule Tightbeam.DispatchTest do
       end
 
       verb = if outcome == :denial, do: "post", else: "transcript"
-      call = %{verb: verb, origin: "user:flynn", session_key: nil, params: %{}}
+      call = %{verb: verb, origin: "user:carla", session_key: nil, params: %{}}
       assert {:error, _} = Dispatch.dispatch(db, %{verb => handler}, call)
     end
 
@@ -146,7 +146,7 @@ defmodule Tightbeam.DispatchTest do
       %{saved: true}
     end
 
-    call = %{verb: "rule", origin: "user:flynn", session_key: nil, params: %{}}
+    call = %{verb: "rule", origin: "user:carla", session_key: nil, params: %{}}
     task = Task.async(fn -> Dispatch.dispatch(db, %{"rule" => handler}, call) end)
 
     try do
@@ -175,7 +175,7 @@ defmodule Tightbeam.DispatchTest do
       %{saved: true}
     end
 
-    call = %{verb: "rule", origin: "user:flynn", session_key: nil, params: %{}}
+    call = %{verb: "rule", origin: "user:carla", session_key: nil, params: %{}}
 
     log =
       ExUnit.CaptureLog.capture_log(fn ->
@@ -209,7 +209,7 @@ defmodule Tightbeam.DispatchTest do
       end
     }
 
-    call = %{verb: "post", origin: "user:flynn", session_key: nil, params: %{}}
+    call = %{verb: "post", origin: "user:carla", session_key: nil, params: %{}}
     assert {:ok, %{saved: true}} = Dispatch.dispatch(db, handlers, call)
     assert {:ok, [[1]]} = DB.query(db, "SELECT count(*) FROM primary_result")
     assert {:ok, [[1]]} = DB.query(db, "SELECT count(*) FROM events WHERE verb='post'")
@@ -217,11 +217,11 @@ defmodule Tightbeam.DispatchTest do
 
   test "success returns result and appends one verb event", %{db: db} do
     handlers = %{"post" => fn call -> %{echoed: call.params} end}
-    call = %{verb: "post", origin: "user:flynn", session_key: "s1", params: %{content: "hi"}}
+    call = %{verb: "post", origin: "user:carla", session_key: "s1", params: %{content: "hi"}}
 
     assert {:ok, %{echoed: %{content: "hi"}}} = Dispatch.dispatch(db, handlers, call)
 
-    assert [%{kind: "verb", verb: "post", origin: "user:flynn", session_key: "s1"}] =
+    assert [%{kind: "verb", verb: "post", origin: "user:carla", session_key: "s1"}] =
              EventLog.events_after(db, 0, 10)
   end
 
@@ -230,8 +230,8 @@ defmodule Tightbeam.DispatchTest do
   } do
     call = %{
       verb: "cancel-wake",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: "s1",
       params: %{wake_id: "wake-1"}
     }
@@ -245,10 +245,10 @@ defmodule Tightbeam.DispatchTest do
                 txn,
                 "verb",
                 "cancel-wake",
-                "user:flynn",
+                "user:carla",
                 "s1",
                 %{canceled: true},
-                {:user, "flynn"},
+                {:user, "carla"},
                 1
               )
 
@@ -270,7 +270,7 @@ defmodule Tightbeam.DispatchTest do
   test "only the exact transactional accepted result bypasses the ordinary append", %{db: db} do
     call = %{
       verb: "cancel-wake",
-      origin: "user:flynn",
+      origin: "user:carla",
       session_key: "s1",
       params: %{wake_id: "wake-1"}
     }
@@ -285,7 +285,7 @@ defmodule Tightbeam.DispatchTest do
 
   test "onboarding lease identities are returned but not written to the event log", %{db: db} do
     result = %{status: "ready", staging_path: "/tmp/onboard", lease_id: "lease-secret"}
-    call = %{verb: "onboard", origin: "user:flynn", session_key: nil, params: %{}}
+    call = %{verb: "onboard", origin: "user:carla", session_key: nil, params: %{}}
 
     assert {:ok, ^result} = Dispatch.dispatch(db, %{"onboard" => fn _call -> result end}, call)
 
@@ -348,7 +348,7 @@ defmodule Tightbeam.DispatchTest do
         ] do
       call = %{
         verb: verb,
-        origin: "user:flynn",
+        origin: "user:carla",
         session_key: nil,
         params: params,
         firehose_hub: hub
@@ -378,7 +378,7 @@ defmodule Tightbeam.DispatchTest do
   test "metadata update crashes preserve their existing denial message", %{db: db} do
     call = %{
       verb: "work-item-update",
-      origin: "user:flynn",
+      origin: "user:carla",
       session_key: nil,
       params: %{work_item_id: "wi_1", title: "metadata"}
     }
@@ -399,7 +399,7 @@ defmodule Tightbeam.DispatchTest do
 
     call = %{
       verb: "work-item-update",
-      origin: "user:flynn",
+      origin: "user:carla",
       session_key: nil,
       params: %{body: sentinel}
     }
@@ -420,7 +420,7 @@ defmodule Tightbeam.DispatchTest do
     detail = %{
       id: "wi_1",
       body: sentinel,
-      bodyUpdatedByUser: "flynn",
+      bodyUpdatedByUser: "carla",
       bodyUpdatedBySession: nil,
       bodyUpdatedAt: 123
     }
@@ -429,7 +429,7 @@ defmodule Tightbeam.DispatchTest do
 
     call = %{
       verb: "work-item-get",
-      origin: "user:flynn",
+      origin: "user:carla",
       session_key: nil,
       params: %{work_item_id: "wi_1"}
     }
@@ -442,7 +442,7 @@ defmodule Tightbeam.DispatchTest do
     refute payload =~ "bodyUpdatedBySession"
     refute payload =~ "bodyUpdatedAt"
     assert payload == "null"
-    assert [%{verb: "work-item-get", origin: "user:flynn"}] = EventLog.events_after(db, 0, 10)
+    assert [%{verb: "work-item-get", origin: "user:carla"}] = EventLog.events_after(db, 0, 10)
   end
 
   test "a raised message keeps its text but not its secrets in the reply and audit row",
@@ -501,8 +501,8 @@ defmodule Tightbeam.DispatchTest do
   test "ruling CAS loss emits a queryable E1 denial", %{db: db} do
     call = %{
       verb: "post",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: nil,
       params: %{assignment_id: "a-cas"}
     }
@@ -531,7 +531,7 @@ defmodule Tightbeam.DispatchTest do
         INSERT INTO decision_requests
           (id, raiserId, ownerUserId, raisedAt, deadlineAt, statuteName, actionKey,
            question, context, status, decision)
-        VALUES ('dr_cas', 'user:flynn', 'flynn', 1, 2, 'cas-rule', ?1,
+        VALUES ('dr_cas', 'user:carla', 'carla', 1, 2, 'cas-rule', ?1,
                 'owner approval required', '{}', 'ruled', 'allow')
         """,
         [action_key]
@@ -567,7 +567,7 @@ defmodule Tightbeam.DispatchTest do
   defp start_hub(db) do
     alias Tightbeam.Firehose.Hub
     hub = start_supervised!({Hub, name: :dispatch_test_hub})
-    :ok = Hub.register(hub, self(), %{mode: :all, db: db, user_id: "flynn", is_admin: true})
+    :ok = Hub.register(hub, self(), %{mode: :all, db: db, user_id: "carla", is_admin: true})
     hub
   end
 

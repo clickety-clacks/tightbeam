@@ -7,7 +7,7 @@ defmodule Tightbeam.RetireOwnershipTest do
   the guidance tightbeam SHIPS tells agents to do exactly that
   (`priv/guidance/operating-manual.md`, orchestrator guidance).
 
-  Admin is deliberately NOT granted cross-owner retire: Flynn's ruling is that
+  Admin is deliberately NOT granted cross-owner retire: the operator's ruling is that
   admin's role is approving newly registered devices, so widening it here would
   put authority in a role that does not mean that — even though
   `session_mutation_allowed/3` happens to grant admins for other mutations.
@@ -34,12 +34,12 @@ defmodule Tightbeam.RetireOwnershipTest do
     :ok =
       DB.execute(
         db,
-        "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('flynn',0,1),('kay',0,1),('root',1,1)"
+        "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('carla',0,1),('kay',0,1),('root',1,1)"
       )
 
-    # An ordinary spawned agent: a session holding a role, owned by flynn.
-    session!(db, "agent:worker:app", "flynn")
-    Roles.create!(db, "worker", "flynn", "agent:worker:app")
+    # An ordinary spawned agent: a session holding a role, owned by carla.
+    session!(db, "agent:worker:app", "carla")
+    Roles.create!(db, "worker", "carla", "agent:worker:app")
 
     %{
       db: db,
@@ -48,7 +48,7 @@ defmodule Tightbeam.RetireOwnershipTest do
   end
 
   test "a role-origin agent retires a session its own owner owns", ctx do
-    session!(ctx.db, "target", "flynn")
+    session!(ctx.db, "target", "carla")
 
     # THE BUG: this returned %{code: "not_found"} for every agent origin.
     assert %{deleted_session_key: "target", retired_session_keys: ["target"]} =
@@ -69,14 +69,14 @@ defmodule Tightbeam.RetireOwnershipTest do
   test "admin is NOT granted cross-owner retire", ctx do
     session!(ctx.db, "kays-other", "kay")
 
-    # Flynn's ruling: admin approves devices; it is not a cross-owner mutation
+    # the operator's ruling: admin approves devices; it is not a cross-owner mutation
     # grant. This asserts the authority was NOT widened while fixing the bug.
     assert %{code: "not_found"} = retire(ctx, "user:root", {:user, "root"}, "kays-other")
     assert Org.get(ctx.db, "kays-other").state == "active"
   end
 
   test "a process principal can retire a session", ctx do
-    session!(ctx.db, "process-target", "flynn")
+    session!(ctx.db, "process-target", "carla")
 
     assert %{deleted_session_key: "process-target"} =
              retire(ctx, "process:cron", {:process, "cron"}, "process-target")
@@ -85,14 +85,14 @@ defmodule Tightbeam.RetireOwnershipTest do
   end
 
   test "an unknown origin still gets not_found", ctx do
-    session!(ctx.db, "unknown-target", "flynn")
+    session!(ctx.db, "unknown-target", "carla")
 
     assert %{code: "not_found"} = retire(ctx, "agent:no-such-role", nil, "unknown-target")
     assert Org.get(ctx.db, "unknown-target").state == "active"
   end
 
   test "the idempotency key is scoped to the resolved user, not the origin string", ctx do
-    session!(ctx.db, "idem-target", "flynn")
+    session!(ctx.db, "idem-target", "carla")
 
     assert %{deleted_session_key: "idem-target"} =
              retire(ctx, "agent:worker", {:session, "agent:worker:app"}, "idem-target", "key-1")
@@ -102,22 +102,22 @@ defmodule Tightbeam.RetireOwnershipTest do
     {:ok, rows} =
       DB.query(ctx.db, "SELECT ownerUserId FROM wire_idempotency WHERE idempotencyKey = 'key-1'")
 
-    assert rows == [["flynn"]]
+    assert rows == [["carla"]]
     refute rows == [["agent:worker"]]
 
     # And the replay returns the original answer rather than retiring again.
     assert %{deleted_session_key: "idem-target"} =
-             retire(ctx, "user:flynn", {:user, "flynn"}, "idem-target", "key-1")
+             retire(ctx, "user:carla", {:user, "carla"}, "idem-target", "key-1")
   end
 
   test "a forged origin cannot change the authenticated retirement actor", ctx do
-    session!(ctx.db, "forged-origin-holder", "flynn", spawned_by: "agent:worker:app")
+    session!(ctx.db, "forged-origin-holder", "carla", spawned_by: "agent:worker:app")
 
     assignment =
       Assignments.__handle__(ctx.db, "assign", %{
         verb: "assign",
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         session_key: "forged-origin-holder",
         target_role: nil,
         role_fallback: false,
@@ -139,7 +139,7 @@ defmodule Tightbeam.RetireOwnershipTest do
   end
 
   test "retire honors resolved owners for assigned holders", ctx do
-    session!(ctx.db, "holder", "flynn", spawned_by: "agent:worker:app")
+    session!(ctx.db, "holder", "carla", spawned_by: "agent:worker:app")
 
     assignment =
       Assignments.__handle__(ctx.db, "dispatch", %{
@@ -180,7 +180,7 @@ defmodule Tightbeam.RetireOwnershipTest do
       })
 
     assert is_binary(kays_assignment.id)
-    assert %{code: "not_found"} = retire(ctx, "user:flynn", {:user, "flynn"}, "kays-holder")
+    assert %{code: "not_found"} = retire(ctx, "user:carla", {:user, "carla"}, "kays-holder")
   end
 
   ## Helpers

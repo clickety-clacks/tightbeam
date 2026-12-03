@@ -430,14 +430,14 @@ defmodule Tightbeam.WakesTest do
       DB.execute(
         db,
         """
-        INSERT INTO users (userId, isAdmin, createdAt) VALUES ('flynn', 1, 1);
+        INSERT INTO users (userId, isAdmin, createdAt) VALUES ('carla', 1, 1);
         INSERT INTO sessions
           (sessionKey, displayName, ownerUserId, origin, archetype, harness,
            provider, model, host, state, createdAt, updatedAt)
         VALUES
-          ('retiring', 'retiring', 'flynn', 'user:flynn', 'default', 'claude',
+          ('retiring', 'retiring', 'carla', 'user:carla', 'default', 'claude',
            'anthropic', 'fable', 'lab1', 'active', 1, 1),
-          ('replacement', 'replacement', 'flynn', 'user:flynn', 'default',
+          ('replacement', 'replacement', 'carla', 'user:carla', 'default',
            'claude', 'anthropic', 'fable', 'lab1', 'active', 1, 1);
         """
       )
@@ -701,8 +701,8 @@ defmodule Tightbeam.WakesTest do
     task =
       Task.async(fn ->
         handler.(%{
-          origin: "user:flynn",
-          principal: {:user, "flynn"},
+          origin: "user:carla",
+          principal: {:user, "carla"},
           session_key: "k1",
           params: %{prompt: "committed before the nudge", after_ms: 0}
         })
@@ -719,7 +719,7 @@ defmodule Tightbeam.WakesTest do
     values =
       keys
       |> Enum.map(fn key ->
-        "('#{key}', '#{key}', 'flynn', 'user:flynn', 'default', 'claude', 'anthropic', 'fable', 'lab1', 'active', 1, 1)"
+        "('#{key}', '#{key}', 'carla', 'user:carla', 'default', 'claude', 'anthropic', 'fable', 'lab1', 'active', 1, 1)"
       end)
       |> Enum.join(",\n")
 
@@ -727,7 +727,7 @@ defmodule Tightbeam.WakesTest do
       DB.execute(
         db,
         """
-        INSERT OR IGNORE INTO users (userId, isAdmin, createdAt) VALUES ('flynn', 1, 1);
+        INSERT OR IGNORE INTO users (userId, isAdmin, createdAt) VALUES ('carla', 1, 1);
         INSERT INTO sessions
           (sessionKey, displayName, ownerUserId, origin, archetype, harness,
            provider, model, host, state, createdAt, updatedAt)
@@ -1019,7 +1019,7 @@ defmodule Tightbeam.WakesTest do
       Hub.register(hub, self(), %{
         mode: :subscribed,
         db: db,
-        user_id: "flynn",
+        user_id: "carla",
         is_admin: false
       })
 
@@ -1073,7 +1073,7 @@ defmodule Tightbeam.WakesTest do
 
     assert notice["payload"]["messageType"] == "substrate"
     assert notice["refs"]["messageId"] == notice["payload"]["id"]
-    assert notice["refs"]["ownerUserId"] == "flynn"
+    assert notice["refs"]["ownerUserId"] == "carla"
 
     assert notice["payload"] ==
              db
@@ -1092,7 +1092,7 @@ defmodule Tightbeam.WakesTest do
       Hub.register(hub, self(), %{
         mode: :subscribed,
         db: db,
-        user_id: "flynn",
+        user_id: "carla",
         is_admin: false
       })
 
@@ -1154,7 +1154,7 @@ defmodule Tightbeam.WakesTest do
       Hub.register(hub, self(), %{
         mode: :subscribed,
         db: db,
-        user_id: "flynn",
+        user_id: "carla",
         is_admin: false
       })
 

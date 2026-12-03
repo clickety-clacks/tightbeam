@@ -276,7 +276,16 @@ defmodule Tightbeam.RecognitionDataFormatTest do
                DB.query(second, "SELECT version FROM pending_recognition ORDER BY version")
 
       :ok = Tightbeam.Recognition.activate(second)
-      retry_now(second, :sys.get_state(second).retry)
+      # Both rows are already due. A retry pass stops starting rows once its
+      # time budget is spent, but always carries out at least one; under load
+      # one pass may reach only the first of these two rows. Two passes reach
+      # both, without moving any row's due time.
+      retry = :sys.get_state(second).retry
+
+      for _pass <- 1..2 do
+        send(retry, :retry)
+        :sys.get_state(retry, 30_000)
+      end
       assert {:ok, [["boot"]]} = DB.query(second, "SELECT mark FROM recognized_marks")
       assert {:ok, []} = DB.query(second, "SELECT id FROM pending_recognition")
     end
@@ -549,15 +558,23 @@ defmodule Tightbeam.RecognitionDataFormatTest do
 
       capture_log(fn -> retry_now(db, retry) end)
 
-      # Each deferral is counted where operators read event-path health, and
-      # names the row, its kind, kind version and source.
+      # Each deferral is counted where operators read event-path health. It
+      # names why the row is kept, a registered kind and the kind version, and
+      # refers to the row, an unregistered kind and the source only opaquely.
       health = Tightbeam.SchedulerMisses.health()
       assert health.by_loop.recognition - before.by_loop.recognition == 2
-      kept = health.recent |> Enum.take(2) |> Enum.map(& &1.record_id) |> Enum.sort()
+
+      kept =
+        health.recent
+        |> Enum.take(2)
+        |> Enum.map(& &1.record_id)
+        |> Enum.sort_by(&(&1 =~ "unknown-kind"))
 
       assert kept == [
-               "later-version kept: kind=test-script kindVersion=2 source=source-b",
-               "unknown-kind kept: kind=later-kind kindVersion=1 source=source-a"
+               "#{digest("ref", "later-version")} kept: code=later-kind-version kind=test-script " <>
+                 "kindVersion=2 source=#{digest("src", "source-b")}",
+               "#{digest("ref", "unknown-kind")} kept: code=unknown-kind " <>
+                 "kind=#{digest("kind", "later-kind")} kindVersion=1 source=#{digest("src", "source-a")}"
              ]
 
       assert {:ok, rows} =
@@ -751,6 +768,13 @@ defmodule Tightbeam.RecognitionDataFormatTest do
       [id, version]
     )
   end
+
+  # An opaque reference as diagnostics write it, computed here rather than by
+  # the module under test.
+  defp digest(prefix, value),
+    do:
+      "#{prefix}:" <>
+        binary_part(Base.encode16(:crypto.hash(:sha256, value), case: :lower), 0, 16)
 
   defp insert_data_row(db, id, payload) do
     {:ok, _} =

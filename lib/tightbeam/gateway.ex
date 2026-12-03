@@ -457,7 +457,7 @@ defmodule Tightbeam.Gateway do
   Returns WHICH harnesses are installed, not merely that one is: the defaults a
   fresh org runs on are derived from what the box actually has, and throwing
   that away is why a codex-only machine defaulted to claude and claude-sonnet-5
-  (Flynn, 2026-08-04).
+  (the operator, 2026-08-04).
   """
   @spec preflight(config()) :: {:ok, [atom()]} | {:error, {:no_harness_cli, String.t()}}
   def preflight(config) do
@@ -2658,7 +2658,8 @@ defmodule Tightbeam.Gateway do
         fn txn, delivery ->
           Tightbeam.Wakes.row_commit_in_txn(txn, [])
           delivery
-        end
+        end,
+        data_kind: "row-commit-effects"
       )
 
     case result do
@@ -3696,17 +3697,26 @@ defmodule Tightbeam.Gateway do
         current_efforts =
           case runtime_model &&
                  Enum.find(catalog, &ModelCatalog.names_same_model?(&1, runtime_model)) do
-            nil -> []
+            nil ->
+              case runtime_model &&
+                     Tightbeam.KnownModels.Lookup.lookup(session.harness, runtime_model) do
+                %{"efforts" => efforts} when is_list(efforts) -> efforts
+                _ -> nil
+              end
+
             entry -> entry.efforts
           end
 
         reasoning_capability =
           case current_efforts do
-            [] ->
+            efforts when efforts in [nil, []] ->
               reason =
-                if is_nil(runtime_model),
-                  do: "current model is unknown",
-                  else: "current model has no effort tiers"
+                cond do
+                  is_nil(runtime_model) -> "current model is unknown"
+                  is_nil(efforts) and Tightbeam.FeatureFlags.known_models?() ->
+                    "current model effort tiers are unknown"
+                  true -> "current model has no effort tiers"
+                end
 
               unsupported.(reason)
 
@@ -3786,7 +3796,7 @@ defmodule Tightbeam.Gateway do
             setVerbosity: unsupported.("not supported"),
             canCancelCurrentRun: true,
             canChangeModel: enabled,
-            canChangeReasoning: current_efforts != [],
+            canChangeReasoning: current_efforts not in [nil, []],
             canChangeFastMode: fast_projection.fast_status == "known",
             canChangeVerbosity: false,
             readOnlyStatus: false
@@ -5060,7 +5070,7 @@ defmodule Tightbeam.Gateway do
 
             # A FAILED TURN FAILS. It does not freeze the session behind a
             # ruling. Adjudication — episodes, holds, an escalation ladder, a
-            # `tightbeam adjudicate` verb — was deleted 2026-08-05 (Flynn: "why
+            # `tightbeam adjudicate` verb — was deleted 2026-08-05 (the operator: "why
             # is the substrate making a model selection?"), because model choice
             # is judgment and judgment belongs to inference, not to a substrate
             # mechanism. The pattern spec said exactly that in its first
@@ -5105,7 +5115,7 @@ defmodule Tightbeam.Gateway do
             failure_publish = fn _terminal ->
               # THE ERROR MUST REACH THE CHAT. Every failed turn gets the marker
               # now; the adjudication path used to skip it because the brief was
-              # its message, and a failure that lost its brief showed Flynn
+              # its message, and a failure that lost its brief showed the operator
               # "agent progress interrupted" with no reason attached.
               append_turn_failed_marker(db, turn.session_key, error_sentence(reason))
 
@@ -13280,7 +13290,10 @@ defmodule Tightbeam.Gateway do
                   fn txn, result ->
                     unless result[:code], do: Tightbeam.Wakes.row_commit_in_txn(txn, [])
                     result
-                  end
+                  end,
+                  # No refusal records a row transition, so the data kind,
+                  # which runs every recorded transition, does the same work.
+                  data_kind: "row-commit-effects"
                 )
 
               if result[:code] do
@@ -14083,7 +14096,8 @@ defmodule Tightbeam.Gateway do
            fn txn, result ->
              Tightbeam.Wakes.row_commit_in_txn(txn, [])
              result
-           end
+           end,
+           data_kind: "row-commit-effects"
          ) do
       {:ok, :ok} ->
         :ok
@@ -14259,7 +14273,7 @@ defmodule Tightbeam.Gateway do
     end
   end
 
-  # THE INDICATOR IS DERIVED, NEVER NARRATED (Flynn's rule, 2026-08-04: "once a
+  # THE INDICATOR IS DERIVED, NEVER NARRATED (the operator's rule, 2026-08-04: "once a
   # message of any type is delivered and there are no more pending messages, that
   # typing indicator should be cleared"). One deterministic fact decides it — does
   # this session have a turn in 'queued' or 'running'? — read from the ledger, the

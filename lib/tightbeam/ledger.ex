@@ -476,7 +476,8 @@ defmodule Tightbeam.Ledger do
            fn txn, result ->
              Tightbeam.Wakes.row_commit_in_txn(txn, [])
              result
-           end
+           end,
+           data_kind: "row-commit-effects"
          ) do
       {:ok, {:error, reason}} -> {:error, reason}
       {:ok, result} -> {:ok, result}
@@ -867,6 +868,7 @@ defmodule Tightbeam.Ledger do
           Tightbeam.Wakes.row_commit_in_txn(txn, [])
           result
         end,
+        data_kind: "row-commit-effects",
         rollback_receipt: true
       )
 
@@ -1303,7 +1305,8 @@ defmodule Tightbeam.Ledger do
         fn txn, result ->
           Tightbeam.Wakes.row_commit_in_txn(txn, [])
           result
-        end
+        end,
+        data_kind: "row-commit-effects"
       )
 
     {seqs, route_publications} = result
@@ -1347,7 +1350,8 @@ defmodule Tightbeam.Ledger do
               fn txn, won ->
                 Tightbeam.Wakes.row_commit_in_txn(txn, [])
                 won
-              end
+              end,
+              data_kind: "row-commit-effects"
             )
 
           won
@@ -1618,7 +1622,8 @@ defmodule Tightbeam.Ledger do
         fn txn, result ->
           Tightbeam.Wakes.row_commit_in_txn(txn, [])
           result
-        end
+        end,
+        data_kind: "row-commit-effects"
       )
 
     Enum.each(publications, fn publication ->
@@ -1689,7 +1694,8 @@ defmodule Tightbeam.Ledger do
         fn txn, result ->
           Tightbeam.Wakes.row_commit_in_txn(txn, [])
           result
-        end
+        end,
+        data_kind: "row-commit-effects"
       )
 
     case result do

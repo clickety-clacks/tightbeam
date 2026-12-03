@@ -105,8 +105,15 @@ defmodule Tightbeam.Firehose.Publisher do
     )
   end
 
+  defp with_source_work_item_ref(db, %{verb: "wake"} = call, result) do
+    case source_work_item_ref(db, result) do
+      %{"workItemId" => id} -> Map.put(call, :firehose_assignment_item, id)
+      _ -> call
+    end
+  end
+
   defp with_source_work_item_ref(db, %{verb: verb} = call, result)
-       when verb in ~w(wake operator-ask operator-rule operator-withdraw) and is_map(result) do
+       when verb in ~w(operator-ask operator-rule operator-withdraw) and is_map(result) do
     case source_work_item_ref(db, result) do
       %{"workItemId" => id} ->
         Map.update(call, :params, %{work_item_id: id}, &Map.put(&1, :work_item_id, id))
@@ -427,6 +434,23 @@ defmodule Tightbeam.Firehose.Publisher do
   end
 
   @doc "Invalidate card membership after the retirement closure commits."
+  def canonical_reopen(txn, assignment_id) do
+    case StateResources.query_assignment(txn, assignment_id, %{principal: {:process, "tightbeam"}}) do
+      nil -> nil
+      assignment -> {assignment, StateResources.assignment(assignment)}
+    end
+  end
+
+  def assignment_reopened_in_txn(txn, {canonical, _snapshot}, holder_key, call) do
+    committed_in_txn(
+      txn,
+      "assignment.reopened",
+      canonical,
+      %{"sessionKey" => holder_key},
+      Map.get(call, :firehose_hub, Hub)
+    )
+  end
+
   def assignment_changed_in_txn(txn, assignment_id, work_item_id, session_key),
     do:
       assignment_observation_in_txn(

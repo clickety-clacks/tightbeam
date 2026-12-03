@@ -7,9 +7,9 @@ defmodule Tightbeam.RecurrenceSuppressionTest do
     db = :"recurrence_suppression_#{System.unique_integer([:positive])}"
     start_supervised!({DB, path: ":memory:", name: db})
     :ok = Tightbeam.Schema.ensure_all(db)
-    {:ok, _} = DB.query(db, "INSERT INTO users (userId,isAdmin,createdAt) VALUES ('mike',1,1)")
+    {:ok, _} = DB.query(db, "INSERT INTO users (userId,isAdmin,createdAt) VALUES ('nora',1,1)")
 
-    main = session(db, "agent:main:clawline:mike:main", nil, "main")
+    main = session(db, "agent:main:clawline:nora:main", nil, "main")
     parent = session(db, "parent", main.session_key, "custom")
     target = session(db, "target", parent.session_key, "custom")
 
@@ -574,7 +574,7 @@ defmodule Tightbeam.RecurrenceSuppressionTest do
       assert reason =~ message
 
       assert {:deny, %{code: "rule_unavailable"}} =
-               Rules.evaluate(ctx.db, %{verb: "post", origin: "user:mike", params: %{}})
+               Rules.evaluate(ctx.db, %{verb: "post", origin: "user:nora", params: %{}})
     end
   end
 
@@ -629,8 +629,8 @@ defmodule Tightbeam.RecurrenceSuppressionTest do
       session_key: key,
       display_name: key,
       kind: kind,
-      owner_user_id: "mike",
-      origin: "user:mike",
+      owner_user_id: "nora",
+      origin: "user:nora",
       spawned_by: spawned_by,
       archetype: "coder",
       host: Tightbeam.Placement.local_host_name(),
