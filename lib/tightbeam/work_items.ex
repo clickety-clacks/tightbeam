@@ -1860,14 +1860,9 @@ defmodule Tightbeam.WorkItems do
   defp principal_label({:remedy, %{statute: statute}}), do: "remedy:#{statute}"
   defp principal_label({:process, process}), do: "process:#{process}"
 
-  # Only the commit's recorded transitions, which the data kind runs.
-  defp transaction_with_row_commits(db, fun),
-    do:
-      transaction_with_row_commits(db, fun, fn _txn, _result -> [] end,
-        data_kind: "row-commit-effects"
-      )
-
-  defp transaction_with_row_commits(db, fun, transitions, opts \\ []) do
+  # Stored as data, the transitions are built inside the commit, from the
+  # same result, instead of after it.
+  defp transaction_with_row_commits(db, fun, transitions \\ fn _txn, _result -> [] end) do
     case DB.transaction_then(
            db,
            fun,
@@ -1875,7 +1870,8 @@ defmodule Tightbeam.WorkItems do
              Tightbeam.Wakes.row_commit_in_txn(txn, transitions.(txn, result))
              result
            end,
-           opts
+           data_kind: "row-commit-effects",
+           data_transitions: fn txn, result -> {result, transitions.(txn, result)} end
          ) do
       {:ok, result} -> result
       {:error, error} -> raise error
