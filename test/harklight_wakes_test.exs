@@ -12344,4 +12344,78 @@ defmodule Tightbeam.HarklightWakesTest do
     assert {:ok, [[^second, 1]]} = DB.query(db, "SELECT handle,rev FROM harklight_feed_checkpoints")
   end
 
+  test "repeated owner crashes hold only that conversation until manual retry", %{
+    db: db,
+    call: call,
+    session: session
+  } do
+    second = "7d737f62-bbd7-4c51-978d-f6ff5b4d8147"
+    seed_completion_handle(db, session.session_key, second, "other")
+    assert :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+    assert :ok = HarklightWakes.capture_feed(db, second, 0, [], :live)
+    parent = self()
+    manual = :atomics.new(1, [])
+    timeout = @manager_event_bound_ms
+
+    listener = fn
+      manager, @handle, _vendor ->
+        if :atomics.get(manual, 1) == 0 do
+          send(parent, {:owner_crashed, self()})
+          exit(:fixture_owner_failure)
+        end
+
+        {:ok, ^db, start} = GenServer.call(manager, {:feed_start, @handle}, timeout)
+        send(parent, {:manual_resume, self(), start})
+        :ok = GenServer.call(manager, {:feed_ready, @handle}, timeout)
+        receive do: (:hold -> :ok)
+
+      manager, ^second, _vendor ->
+        :ok = GenServer.call(manager, {:feed_ready, second}, timeout)
+        send(parent, {:second_ready, self()})
+        receive do: (:hold -> :ok)
+    end
+
+    opts = [
+      db: db,
+      listener: listener,
+      retry_delays: [1],
+      retry_jitter: false,
+      feed_start_spacing_ms: 1
+    ]
+
+    manager = start_supervised!({HarklightWakes, opts})
+
+    for _ <- 1..4 do
+      assert_receive {:owner_crashed, _}, timeout
+    end
+
+    assert_receive {:second_ready, second_pid}, timeout
+
+    assert eventually(fn ->
+             DB.query(db, "SELECT handle FROM harklight_feed_stops") == {:ok, [[@handle]]}
+           end)
+
+    assert %{outcome: "refused", code: "listener_owner_crash_limit"} =
+             HarklightWakes.restore_listener(db, call, @handle)
+
+    assert Process.alive?(manager)
+    assert Process.alive?(second_pid)
+    assert {:ok, [[8]]} = DB.query(db, "SELECT rev FROM harklight_feed_checkpoints WHERE handle=?1", [@handle])
+    refute_received {:owner_crashed, _}
+
+    :ok = stop_supervised(HarklightWakes)
+    :atomics.put(manual, 1, 1)
+    start_supervised!({HarklightWakes, opts})
+
+    assert %{outcome: "refused", code: "listener_owner_crash_limit"} =
+             HarklightWakes.restore_listener(db, call, @handle)
+
+    assert %{counts: %{listening: 1}} =
+             HarklightWakes.retry_command(db, %{params: %{handle: @handle}})
+
+    assert_received {:manual_resume, _pid, {:after, 8}}
+    assert {:ok, []} = DB.query(db, "SELECT handle FROM harklight_feed_stops")
+    refute_received {:manual_resume, _, _}
+  end
+
 end

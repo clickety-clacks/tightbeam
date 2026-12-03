@@ -29,6 +29,7 @@ defmodule Tightbeam.HarklightWakes do
   @feed_state_retry_delays [250, 500, 1_000, 2_000, 5_000, 10_000, 30_000]
   @feed_read_retry_delay 250
   @feed_manager_call_timeout 30_000
+  @owner_restart_limit 3
   @retry_delays [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000, 300_000]
 
   # Recoveries of reported outages are gathered this long and told together.
@@ -1435,6 +1436,7 @@ defmodule Tightbeam.HarklightWakes do
        failures: %{},
        pending_failures: %{},
        attempts: %{},
+       owner_crashes: %{},
        retry_waiters: %{},
        starts_in_flight: MapSet.new(),
        manual_starts: MapSet.new(),
@@ -1539,7 +1541,7 @@ defmodule Tightbeam.HarklightWakes do
   def handle_info({:DOWN, ref, :process, _pid, _reason}, %{restore_task: ref} = state),
     do: retry_restore(state)
 
-  def handle_info({:DOWN, ref, :process, _pid, _reason}, state) do
+  def handle_info({:DOWN, ref, :process, _pid, reason}, state) do
     case Map.pop(state.gone_tasks, ref) do
       {handle, tasks} when is_binary(handle) ->
         state = %{state | gone_tasks: tasks}
@@ -1566,7 +1568,7 @@ defmodule Tightbeam.HarklightWakes do
         end
 
       {nil, _} ->
-        {:noreply, state} = worker_down(state, ref)
+        {:noreply, state} = worker_down(state, ref, reason)
         {:noreply, admit_feed(state)}
     end
   end
@@ -1677,7 +1679,7 @@ defmodule Tightbeam.HarklightWakes do
     {:noreply, %{state | restore_task: nil}}
   end
 
-  defp worker_down(state, ref) do
+  defp worker_down(state, ref, reason) do
     case Map.pop(state.refs, ref) do
       {nil, _} ->
         {:noreply, state}
@@ -1742,9 +1744,9 @@ defmodule Tightbeam.HarklightWakes do
 
           true ->
             state =
-              if Map.has_key?(state.failures, handle),
-                do: state,
-                else: observe_feed_failure(state, handle, "listener_terminated", not launched?)
+              state
+              |> count_owner_exit(handle, reason)
+              |> record_owner_exit(handle, launched?)
 
             if MapSet.member?(state.manual_starts, handle) do
               state =
@@ -1763,6 +1765,28 @@ defmodule Tightbeam.HarklightWakes do
         end
     end
   end
+
+  defp count_owner_exit(state, _handle, :normal), do: state
+
+  defp count_owner_exit(state, handle, _reason) do
+    %{state | owner_crashes: Map.update(state.owner_crashes, handle, 1, &(&1 + 1))}
+  end
+
+  defp record_owner_exit(state, handle, launched?) do
+    cond do
+      owner_restart_exhausted?(state, handle) ->
+        observe_feed_failure(state, handle, "listener_owner_crash_limit", not launched?)
+
+      Map.has_key?(state.failures, handle) ->
+        state
+
+      true ->
+        observe_feed_failure(state, handle, "listener_terminated", not launched?)
+    end
+  end
+
+  defp owner_restart_exhausted?(state, handle),
+    do: Map.get(state.owner_crashes, handle, 0) > @owner_restart_limit
 
   # Restart only after the preceding worker has exited.
   defp recover_worker(state, handle) do
@@ -1984,7 +2008,7 @@ defmodule Tightbeam.HarklightWakes do
 
   defp retryable_failure?(status),
     do:
-      status not in ["origin_unavailable", "origin_host_mismatch"] and
+      status not in ["origin_unavailable", "origin_host_mismatch", "listener_owner_crash_limit"] and
         not identity_revoked?(status)
 
   # These need an operator and are no proof the conversation is gone: keep the
@@ -2833,6 +2857,7 @@ defmodule Tightbeam.HarklightWakes do
     admit_feed(%{
       state
       | attempts: Map.delete(state.attempts, handle),
+        owner_crashes: Map.delete(state.owner_crashes, handle),
         transport_failures: Map.delete(state.transport_failures, handle),
         admission_timer: nil,
         cooldown_until: nil,
@@ -2858,7 +2883,12 @@ defmodule Tightbeam.HarklightWakes do
         {error, operation, diagnostic} =
           if completed, do: {nil, nil, nil}, else: failure_details(status)
 
-        last_error = if diagnostic, do: error <> ": " <> diagnostic, else: error
+        last_error =
+          cond do
+            error == "listener_owner_crash_limit" -> HarklightHoldReason.crash_limit_diagnostic()
+            diagnostic -> error <> ": " <> diagnostic
+            true -> error
+          end
 
         Txn.q(
           txn,
@@ -2870,7 +2900,7 @@ defmodule Tightbeam.HarklightWakes do
 
         Outage.finish_in_txn(txn, handle, false, now)
 
-        if identity_revoked?(status) do
+        if identity_revoked?(status) or status == "listener_owner_crash_limit" do
           Txn.q(txn, "INSERT OR IGNORE INTO harklight_feed_stops(handle) VALUES(?1)", [handle])
         end
 
@@ -2982,11 +3012,16 @@ defmodule Tightbeam.HarklightWakes do
          now
        ) do
     wake_id =
-      if error == "pending_token_invalid" do
-        digest = :crypto.hash(:sha256, diagnostic) |> Base.url_encode64(padding: false)
-        "w_harklight_notice_pending_" <> handle <> "_" <> digest
-      else
-        "w_harklight_notice_recovery_" <> handle
+      case error do
+        "pending_token_invalid" ->
+          digest = :crypto.hash(:sha256, diagnostic) |> Base.url_encode64(padding: false)
+          "w_harklight_notice_pending_" <> handle <> "_" <> digest
+
+        "listener_owner_crash_limit" ->
+          "w_harklight_notice_owner_crash_limit_" <> handle
+
+        _ ->
+          "w_harklight_notice_recovery_" <> handle
       end
 
     if Txn.q(txn, "SELECT 1 FROM wakes WHERE wakeId=?1", [wake_id]) == [] do
@@ -3008,6 +3043,9 @@ defmodule Tightbeam.HarklightWakes do
           case {error, operation, diagnostic} do
             {"pending_token_invalid", _, _} ->
               " " <> pending_stopped_reason()
+
+            {"listener_owner_crash_limit", _, _} ->
+              " The listener worker repeatedly exited. Use harklight-retry --session to resume from the saved position."
 
             {_, operation, diagnostic}
             when operation == "listen" and is_binary(diagnostic) ->
@@ -3041,12 +3079,24 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp start_worker(state, handle, mode \\ :existing) do
+    if mode != :retry and owner_restart_exhausted?(state, handle),
+      do: state,
+      else: start_allowed_worker(state, handle, mode)
+  end
+
+  defp start_allowed_worker(state, handle, mode) do
     state = cancel_retry(state, handle)
 
     state =
-      if mode == :retry,
-        do: %{state | manual_starts: MapSet.put(state.manual_starts, handle)},
-        else: state
+      if mode == :retry do
+        %{
+          state
+          | manual_starts: MapSet.put(state.manual_starts, handle),
+            owner_crashes: Map.delete(state.owner_crashes, handle)
+        }
+      else
+        state
+      end
 
     cond do
       Map.has_key?(state.pending_failures, handle) ->
