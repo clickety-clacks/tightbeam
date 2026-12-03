@@ -92,8 +92,7 @@ defmodule Tightbeam.HarklightReceipts do
       :ok ->
         {:ok, process_pending(db, opts)}
 
-      {:error, reason} ->
-        HarklightFailures.log_db_failure("receipt discovery", reason)
+      {:error, _reason} ->
         {:deferred, true}
     end
   end
@@ -174,8 +173,15 @@ defmodule Tightbeam.HarklightReceipts do
 
            :ok
          end) do
-      {:ok, :ok} -> :ok
-      error -> error
+      {:ok, :ok} ->
+        :ok
+
+      {:error, reason} = error ->
+        HarklightFailures.log_db_failure("receipt discovery", reason)
+        error
+
+      result ->
+        result
     end
   end
 
@@ -278,11 +284,18 @@ defmodule Tightbeam.HarklightReceipts do
   end
 
   defp receipt_for_ack(db, wake) do
-    DB.query(
-      db,
-      "SELECT argv,opId,journalId,completedAt FROM harklight_handoff_receipts WHERE wakeId=?1",
-      [wake]
-    )
+    case DB.query(
+           db,
+           "SELECT argv,opId,journalId,completedAt FROM harklight_handoff_receipts WHERE wakeId=?1",
+           [wake]
+         ) do
+      {:error, reason} = error ->
+        HarklightFailures.log_db_failure("receipt acknowledgment lookup", reason)
+        error
+
+      result ->
+        result
+    end
   end
 
   defp acknowledge_receipt(_db, _opts, {:ok, [[_argv, _op, _journal, completed]]})

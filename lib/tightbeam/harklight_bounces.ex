@@ -692,14 +692,22 @@ defmodule Tightbeam.HarklightBounces do
   defp journal(_db, _runner, _op, journal) when is_binary(journal), do: {:ok, journal}
 
   defp journal(db, runner, op, nil) do
-    with {:ok, id} <- HarklightSend.journal_id(runner),
-         {:ok, [[^id]]} <-
-           DB.query(
+    with {:ok, id} <- HarklightSend.journal_id(runner) do
+      case DB.query(
              db,
              "UPDATE harklight_bounces SET ackJournalId=?2 WHERE ackOpId=?1 AND ackJournalId IS NULL RETURNING ackJournalId",
              [op, id]
            ) do
-      {:ok, id}
+        {:ok, [[^id]]} ->
+          {:ok, id}
+
+        {:error, reason} ->
+          HarklightFailures.log_db_failure("bounce acknowledgment journal persistence", reason)
+          :pending
+
+        _ ->
+          :pending
+      end
     else
       _ -> :pending
     end

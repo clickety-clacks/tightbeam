@@ -398,6 +398,45 @@ defmodule Tightbeam.HarklightFollowupDiagnosticsTest do
     end)
   end
 
+  test "bounce journal persistence failure keeps the acknowledgment pending" do
+    db = start_supervised!({DB, path: ":memory:", name: nil})
+    marker = "private-bounce-journal"
+
+    proxy =
+      start_proxy(db, [
+        {"SELECT advisoryId,itemId,ackOpId,ackJournalId",
+         {:ok, [["advisory", "item", "op", nil]]}},
+        {"UPDATE harklight_bounces SET ackJournalId", missing_table(marker)}
+      ])
+
+    assert_safe_log("bounce acknowledgment journal persistence", marker, fn ->
+      assert {:ok, true} =
+               HarklightBounces.ack_owed(proxy,
+                 runner: fn ["journal-id"] -> frame(%{kind: "journal", journal_id: marker}) end
+               )
+    end)
+  end
+
+  test "explicit receipt acknowledgment retains unavailable on lookup or discovery failure" do
+    db = start_supervised!({DB, path: ":memory:", name: nil})
+    marker = "private-receipt-wake"
+    query = "SELECT argv,opId,journalId,completedAt FROM harklight_handoff_receipts"
+    error = missing_table(marker)
+
+    for {responses, step} <- [
+          {[{query, error}], "receipt acknowledgment lookup"},
+          {[{query, {:ok, []}}, {:transaction, error}], "receipt discovery"}
+        ] do
+      proxy = start_proxy(db, responses)
+
+      assert_safe_log(step, marker, fn ->
+        assert {:error,
+                "The dispatch receipt is not available yet. Retry acknowledgment for the same event."} =
+                 HarklightReceipts.acknowledge(proxy, marker, 1, [])
+      end)
+    end
+  end
+
   defp start_proxy(db, responses),
     do: start_supervised!({FailingDB, {db, responses}}, id: make_ref())
 
