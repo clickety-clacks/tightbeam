@@ -7084,6 +7084,54 @@ defmodule Tightbeam.GatewayTest do
     assert Org.get_setting(ctx.db, "default-priority") == "6"
   end
 
+  test "enabling automatic account switching returns a non-blocking warning for each harness",
+       ctx do
+    base_dir = role_test_base("account-switching-warning")
+    base_config = gateway_config(base_dir, ctx.db, 0)
+    config = Gateway.handlers(Map.put(base_config, :provider_accounts_enabled, true))["config"]
+
+    call = fn action, params ->
+      config.(%{
+        origin: "user:flynn",
+        params: Map.merge(%{action: action, setting: "account-switching"}, params)
+      })
+    end
+
+    disabled_config =
+      Gateway.handlers(Map.put(base_config, :provider_accounts_enabled, false))["config"]
+
+    assert %{code: "provider_accounts_disabled"} =
+             disabled_config.(%{
+               origin: "user:flynn",
+               params: %{action: "set", setting: "account-switching", value: "on"}
+             })
+
+    assert Org.get_setting(ctx.db, "account-switching:claude") == nil
+    assert Org.get_setting(ctx.db, "account-switching:codex") == nil
+
+    assert %{value: %{"claude" => "off", "codex" => "off"}} = call.("get", %{})
+
+    assert %{
+             value: %{"claude" => "on", "codex" => "on"},
+             warnings: [
+               %{code: "provider_agreement", message: claude},
+               %{code: "provider_agreement", message: codex}
+             ]
+           } = call.("set", %{value: "on"})
+
+    assert claude =~ "agreement with the Claude provider"
+    assert codex =~ "agreement with the Codex provider"
+    assert claude =~ "switching between accounts"
+    assert codex =~ "switching between accounts"
+    refute Map.has_key?(call.("set", %{value: "on"}), :warnings)
+
+    assert %{value: %{"claude" => "off"}} = disabled =
+             call.("set", %{value: "off", harness: "claude"})
+
+    refute Map.has_key?(disabled, :warnings)
+    assert %{value: %{"claude" => "off", "codex" => "on"}} = call.("get", %{})
+  end
+
   test "spawn readiness denial creates no session, role, or idempotency row", ctx do
     base_dir = role_test_base("spawn-unready", false)
     Archetypes.load!(base_dir)

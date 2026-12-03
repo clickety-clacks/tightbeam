@@ -148,6 +148,9 @@ defmodule Tightbeam.ProviderAccounts do
       message: "incompatible provider account schema stamp: #{inspect(rows)}"
   end
 
+  @doc false
+  def switching_setting_key(harness), do: "account-switching:#{harness}"
+
   @doc "List provider accounts, including removed accounts kept for attribution."
   def list(db \\ DB) do
     {:ok, rows} =

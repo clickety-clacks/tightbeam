@@ -1680,7 +1680,7 @@ defmodule Tightbeam.Gateway do
         subtree_guidance_result(db, call, :show)
       end,
       {"config", ["config.updated"]} =>
-        admin_call_handler(db, fn call -> config_result(db, call) end),
+        admin_call_handler(db, fn call -> config_result(config, db, call) end),
       {"holder-prod-report", []} =>
         admin_handler(db, fn params ->
           Tightbeam.HolderProd.Report.read(
@@ -8573,6 +8573,81 @@ defmodule Tightbeam.Gateway do
   end
 
   require Tightbeam.HolderProdConfig
+
+  defp config_result(config, db, %{params: %{setting: "account-switching", action: action} = params})
+       when action in ["get", "set"] do
+    supported =
+      Enum.map([:openai, :anthropic], &Tightbeam.Credentials.account_harness/1)
+
+    selected = if params[:harness], do: [params.harness], else: supported
+
+    cond do
+      not Map.get(config, :provider_accounts_enabled, false) ->
+        %{code: "provider_accounts_disabled", message: "provider account operations are disabled"}
+
+      Enum.any?(selected, &(&1 not in supported)) ->
+        %{code: "invalid_harness", message: "account switching is supported on Claude and Codex"}
+
+      action == "set" and params[:value] not in ["on", "off"] ->
+        %{code: "invalid_value", message: "account switching takes on or off"}
+
+      true ->
+        account_switching_setting(db, selected, action, params[:value])
+    end
+  end
+
+  defp config_result(_config, db, call), do: config_result(db, call)
+
+  defp account_switching_setting(db, harnesses, "get", _) do
+    value =
+      Map.new(harnesses, fn harness ->
+        key = Tightbeam.ProviderAccounts.switching_setting_key(harness)
+        {harness, Org.get_setting(db, key) || "off"}
+      end)
+
+    %{setting: "account-switching", value: value}
+  end
+
+  defp account_switching_setting(db, harnesses, "set", value) do
+    {:ok, changes} =
+      DB.transaction(db, fn txn ->
+        Enum.map(harnesses, fn harness ->
+          key = Tightbeam.ProviderAccounts.switching_setting_key(harness)
+
+          previous =
+            if DB.Txn.q(txn, "SELECT value FROM org_settings WHERE key = ?1", [key]) == [["on"]],
+              do: "on",
+              else: "off"
+
+          changed? = previous != value
+
+          if changed? do
+            :ok = Org.put_setting_in_txn(txn, key, value)
+            projection = StateResources.query_config(txn, key)
+
+            Tightbeam.Firehose.Publisher.committed_in_txn(txn, "config.updated", projection, %{
+              "key" => key
+            })
+          end
+
+          {harness, changed?}
+        end)
+      end)
+
+    result = %{setting: "account-switching", value: Map.new(harnesses, &{&1, value})}
+
+    warnings =
+      for {harness, true} <- changes, value == "on" do
+        %{
+          code: "provider_agreement",
+          message:
+            "Check your agreement with the #{String.capitalize(harness)} provider " <>
+              "to see whether it allows switching between accounts."
+        }
+      end
+
+    if warnings == [], do: result, else: Map.put(result, :warnings, warnings)
+  end
 
   defp config_result(db, %{params: %{action: "get", setting: "default-archetype"}}) do
     item = StateResources.query_config(db, "default-archetype")
