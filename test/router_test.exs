@@ -55,7 +55,7 @@ defmodule Tightbeam.Wire.RouterTest do
     ownerUserId parkWakeId question raiserId raiserSessionKey raisedAt rationale
     ruledAt ruledBy ruledViaSessionKey rulingFactId statuteName status withdrawnAt
     withdrawnBy withdrawnReason project projectAttribution projectUnresolvedReason
-    workItemId associationStatus
+    workItemId associationStatus rowVersion
   )
 
   defmodule NudgeSink do
@@ -2037,6 +2037,7 @@ defmodule Tightbeam.Wire.RouterTest do
     assert open_detail.status == 200
     open_row = JSON.decode!(open_detail.resp_body)["result"]["decisionRequest"]
     assert Enum.sort(Map.keys(open_row)) == Enum.sort(@nonterminal_operator_detail_keys)
+    assert is_integer(open_row["rowVersion"]) and open_row["rowVersion"] > 0
     assert open_row["currentRaiserSessionKey"] == raiser.session_key
     assert open_row["currentExpecterSessionKey"] == open_row["expecterSessionKey"]
     refute Map.has_key?(open_row, "ruledViaPrincipal")
@@ -2092,6 +2093,7 @@ defmodule Tightbeam.Wire.RouterTest do
       ruledViaSessionKey ruledAt rulingFactId consumedAt rulingAttribution
     )
 
+    assert exact_row["rowVersion"] > open_row["rowVersion"]
     assert Map.take(listed_row, parity_fields) == Map.take(exact_row, parity_fields)
 
     assert Map.keys(Map.take(listed_row, parity_fields)) |> Enum.sort() ==
