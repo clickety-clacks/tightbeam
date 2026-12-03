@@ -7139,15 +7139,18 @@ defmodule Tightbeam.GatewayTest do
     base_config = gateway_config(base_dir, ctx.db, 0)
     config = Gateway.handlers(Map.put(base_config, :provider_accounts_enabled, true))["config"]
 
+    actor = "account-switching-fixture-admin"
+    Devices.add_user(ctx.db, actor, true)
+
     hub = Tightbeam.Firehose.Hub
     start_supervised!({hub, name: hub})
 
     :ok =
-      hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "flynn", is_admin: true})
+      hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: actor, is_admin: true})
 
     call = fn action, params ->
       config.(%{
-        origin: "user:flynn",
+        origin: "user:#{actor}",
         params: Map.merge(%{action: action, setting: "account-switching"}, params)
       })
     end
@@ -7157,7 +7160,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{code: "provider_accounts_disabled"} =
              disabled_config.(%{
-               origin: "user:flynn",
+               origin: "user:#{actor}",
                params: %{action: "set", setting: "account-switching", value: "on"}
              })
 
