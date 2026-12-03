@@ -42,6 +42,7 @@ core Tightbeam.QueuedMessageSuppression
 core Tightbeam.ReadMarkers
 core Tightbeam.Readiness
 core Tightbeam.RecordFyis
+core Tightbeam.RetiredEffortWakes
 core Tightbeam.Retirements
 core Tightbeam.RunningModel
 core Tightbeam.RuntimeChanges
@@ -208,6 +209,7 @@ edges Tightbeam.Firehose.Publisher
 edges Tightbeam.Firehose.Rebuild
 edges Tightbeam.Firehose.Registry
 edges Tightbeam.GithubAuth
+edges Tightbeam.HarklightAgent
 edges Tightbeam.HarklightAgentActions
 edges Tightbeam.HarklightBounces
 edges Tightbeam.HarklightBriefings
