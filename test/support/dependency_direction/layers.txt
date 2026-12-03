@@ -195,6 +195,8 @@ edges Tightbeam.Acp.ContextUsage
 edges Tightbeam.AdapterCoordinator
 edges Tightbeam.AdapterHealthSnapshot
 edges Tightbeam.Assets
+edges Tightbeam.Capacity.Collector
+edges Tightbeam.Capacity.Service
 edges Tightbeam.Credentials
 edges Tightbeam.Devices
 edges Tightbeam.Firehose
