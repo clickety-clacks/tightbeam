@@ -142,7 +142,10 @@ defmodule Tightbeam.HarnessProcess do
 
   @doc "Insert the durable launch event and wrap the target command to record its identity."
   @spec prepare_launch(keyword(), DB.server(), tuple()) :: keyword()
-  def prepare_launch(opts, db, {harness, preset, host} = key) do
+  def prepare_launch(opts, db, key), do: prepare_launch(opts, db, key, nil)
+
+  @doc false
+  def prepare_launch(opts, db, {harness, preset, host} = key, writer_deadline) do
     launch_id = Id.ulid()
     ssh = Keyword.get(opts, :process_ssh)
     helper_path = Keyword.fetch!(opts, :process_helper)
@@ -173,68 +176,77 @@ defmodule Tightbeam.HarnessProcess do
       if dedicated_cursor?, do: File.chmod!(Path.dirname(identity_path), 0o2770)
     end
 
-    if target = Keyword.get(opts, :account_writer_target) do
-      slot_home = Keyword.get_lazy(opts, :account_writer_home, fn -> Keyword.fetch!(opts, :home) end)
-      Tightbeam.AccountWriter.reconcile(db, key_name(key), target, slot_home)
+    if is_nil(writer_deadline) do
+      reconcile_writer(db, key, opts)
     end
 
-    case DB.transaction(db, fn txn ->
-           if writer_lock && Tightbeam.AccountWriter.reserved?(txn, key_name(key)) do
-             :writer_active
-           else
-             case DB.Txn.q(
-                    txn,
-                    """
-                    SELECT 1 FROM harness_processes
-                     WHERE adapterKey = ?1
-                       AND state IN ('launching','running','park_requested','kill_failed')
-                       AND resolvedAt IS NULL
-                    UNION ALL
-                    SELECT 1 FROM harness_park_fences WHERE adapterKey = ?1
-                    LIMIT 1
-                    """,
-                    [key_name(key)]
-                  ) do
-               [] ->
-                 [[launch_sequence]] =
-                   DB.Txn.q(
-                     txn,
-                     "SELECT COALESCE(MAX(launchSequence), 0) + 1 FROM harness_processes"
-                   )
+    admit = fn txn ->
+      if writer_lock && Tightbeam.AccountWriter.reserved?(txn, key_name(key)) do
+        :writer_active
+      else
+        case DB.Txn.q(
+               txn,
+               """
+               SELECT 1 FROM harness_processes
+                WHERE adapterKey = ?1
+                  AND state IN ('launching','running','park_requested','kill_failed')
+                  AND resolvedAt IS NULL
+               UNION ALL
+               SELECT 1 FROM harness_park_fences WHERE adapterKey = ?1
+               LIMIT 1
+               """,
+               [key_name(key)]
+             ) do
+          [] ->
+            [[launch_sequence]] =
+              DB.Txn.q(
+                txn,
+                "SELECT COALESCE(MAX(launchSequence), 0) + 1 FROM harness_processes"
+              )
 
-                 DB.Txn.q(
-                   txn,
-                   """
-                   INSERT INTO harness_processes
-                     (launchId, adapterKey, harness, preset, host, ssh, helperPath,
-                      identityPath, launchSequence, state, createdAt, preparationBootIdentity)
-                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'launching', ?10, ?11)
-                   """,
-                   [
-                     launch_id,
-                     key_name(key),
-                     to_string(harness),
-                     preset,
-                     host,
-                     ssh,
-                     helper_path,
-                     identity_path,
-                     launch_sequence,
-                     now(),
-                     preparation_boot
-                   ]
-                 )
+            DB.Txn.q(
+              txn,
+              """
+              INSERT INTO harness_processes
+                (launchId, adapterKey, harness, preset, host, ssh, helperPath,
+                 identityPath, launchSequence, state, createdAt, preparationBootIdentity)
+              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'launching', ?10, ?11)
+              """,
+              [
+                launch_id,
+                key_name(key),
+                to_string(harness),
+                preset,
+                host,
+                ssh,
+                helper_path,
+                identity_path,
+                launch_sequence,
+                now(),
+                preparation_boot
+              ]
+            )
 
-                 :ok
+            :ok
 
-               [[1]] ->
-                 :fenced
-             end
-           end
-         end) do
-      {:ok, :ok} -> :ok
-      {:ok, :fenced} -> raise "adapter park in progress for #{key_name(key)}"
-      {:ok, :writer_active} -> raise "credential writer active for #{key_name(key)}"
+          [[1]] ->
+            :fenced
+        end
+      end
+    end
+
+    case admit_launch(db, key, opts, admit, writer_deadline) do
+      {:ok, :ok} ->
+        :ok
+
+      {:ok, :fenced} ->
+        raise "adapter park in progress for #{key_name(key)}"
+
+      {:ok, :writer_active} when is_nil(writer_deadline) ->
+        raise "credential writer active for #{key_name(key)}"
+
+      {:ok, :writer_active} ->
+        throw(:credential_writer_busy)
     end
 
     opts
@@ -271,6 +283,79 @@ defmodule Tightbeam.HarnessProcess do
       {:ok, command}
     else
       _ -> {:error, :unverified_direct_launch}
+    end
+  end
+
+  @doc false
+  def verify_satellite_launch(db, opts, harness, expected, destination) do
+    with id when is_binary(id) and byte_size(id) > 0 <- opts[:harness_process_launch_id],
+         false <- opts[:harness_process_direct_launcher],
+         ^destination <- opts[:process_ssh],
+         {:ok, {:ok, row}} <- DB.transaction(db, &fetch_in_txn(&1, id)),
+         %{harness: ^harness, ssh: ^destination, state: "launching", resolved_at: nil} <- row,
+         true <- row.helper_path == opts[:process_helper],
+         command =
+           wrap_command(
+             :satellite,
+             expected,
+             destination,
+             row.helper_path,
+             row.identity_path,
+             id,
+             nil,
+             nil,
+             opts[:account_writer_lock]
+           ),
+         true <- command == opts[:cmd] do
+      {:ok, command}
+    else
+      _ -> {:error, :unverified_satellite_launch}
+    end
+  end
+
+  defp admit_launch(db, key, opts, admit, deadline) do
+    case DB.transaction(db, admit) do
+      {:ok, :writer_active} when is_integer(deadline) ->
+        wait_for_writer(db, key, opts, admit, deadline)
+
+      result ->
+        result
+    end
+  end
+
+  defp wait_for_writer(db, key, opts, admit, deadline) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+
+    if remaining > 0 do
+      Tightbeam.Harness.Support.bounded_run(
+        fn _ -> reconcile_writer(db, key, opts) end,
+        [],
+        min(remaining, 1_500)
+      )
+
+      delay = deadline - System.monotonic_time(:millisecond)
+
+      if delay > 0, do: Process.sleep(min(delay, 100))
+
+      case DB.transaction_until(db, admit, deadline) do
+        {:ok, :writer_active} ->
+          wait_for_writer(db, key, opts, admit, deadline)
+
+        {:error, %DB.DeadlineExceeded{}} ->
+          {:ok, :writer_active}
+
+        result ->
+          result
+      end
+    else
+      {:ok, :writer_active}
+    end
+  end
+
+  defp reconcile_writer(db, key, opts) do
+    if target = Keyword.get(opts, :account_writer_target) do
+      slot_home = Keyword.get_lazy(opts, :account_writer_home, fn -> Keyword.fetch!(opts, :home) end)
+      Tightbeam.AccountWriter.reconcile(db, key_name(key), target, slot_home)
     end
   end
 

@@ -319,29 +319,8 @@ defmodule Tightbeam.NoticeSubmission do
     successor_id
   end
 
-  # Preserve authored/raw values and recognition, not the rendered envelope.
-  # Client dedupe authority remains on the original row. Historical members,
-  # controller charge and carrier history are never reset or moved.
-  @source_columns ~w(sessionKey targetRole origin prompt consumer createdAt firedAt
-    reresolve reresolveSeed reresolveRung conditionKind conditionScope conditionAfterId firedBy
-    creatorSessionKey rumination work_item_id assignmentId targetGate class classElection
-    deliveryRule digest summon ownerUserId obligationRef waitMode predicate resolverKind resolverId
-    resolverHolder resolverAddressee necessity verificationAssignmentId verificationHolderKey
-    selectedPolicyName verificationState verificationAttestId verificationNoticeWakeId
-    originatingTurnSeq recognitionAt recognitionPath recognitionReason recognitionEvidence
-    recognitionDisposition recognitionTransition sourceAttachments sourceVisibilityScope sourceAddress)
-
   @doc false
   def copy_source_in_txn(txn, source, successor, due_at) do
-    columns = Enum.join(@source_columns, ",")
-
-    Txn.q(
-      txn,
-      """
-      INSERT INTO wakes(wakeId,state,dueAt,#{columns})
-      SELECT ?2,'pending',?3,#{columns} FROM wakes WHERE wakeId=?1
-      """,
-      [source, successor, due_at]
-    )
+    Tightbeam.NoticeTransition.apply_in_txn(txn, :restore_source, [source, successor, due_at])
   end
 end
