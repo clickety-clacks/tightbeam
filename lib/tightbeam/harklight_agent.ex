@@ -31,6 +31,7 @@ defmodule Tightbeam.HarklightAgent do
   def collect_feed(port, initial), do: HarklightChild.collect(port, initial)
 
   def version_args, do: ["--version"]
+  def capabilities_args, do: ["capabilities", "--local"]
   def journal_id_args, do: ["journal-id"]
 
   def retry_args(op_id), do: operation_args(["retry"], op_id)
@@ -119,7 +120,7 @@ defmodule Tightbeam.HarklightAgent do
 
   def send_args({:execute, op_id}), do: ["send", "--execute", "--op-id", op_id]
 
-  def send_args({:prepare, input, supersedes, op_id}) do
+  def send_args({:prepare, input, supersedes, op_id, agent_type}) do
     args = [
       "send",
       "--prepare",
@@ -133,7 +134,7 @@ defmodule Tightbeam.HarklightAgent do
       input.title
     ]
 
-    args = if input.message_type, do: args ++ ["--type", input.message_type], else: args
+    args = if is_nil(agent_type), do: args, else: args ++ ["--type", agent_type]
     args = if input.answer_ui, do: args ++ ["--answer-ui", input.answer_ui], else: args
     args = if input.message_kind, do: args ++ ["--kind", input.message_kind], else: args
     args = if input.importance, do: args ++ ["--importance", input.importance], else: args
@@ -143,13 +144,16 @@ defmodule Tightbeam.HarklightAgent do
     args = if input.body, do: args ++ ["--body", input.body], else: args
 
     args =
-      if is_nil(input.progress), do: args, else: args ++ ["--progress", to_string(input.progress)]
+      if is_nil(input.progress),
+        do: args,
+        else:
+          args ++
+            ["--progress", to_string(input.progress), "--progress-stage", input.progress_stage]
 
     args =
-      if input.progress_stage, do: args ++ ["--progress-stage", input.progress_stage], else: args
-
-    args =
-      if input.progress_note, do: args ++ ["--progress-note", input.progress_note], else: args
+      if is_nil(input.progress_note),
+        do: args,
+        else: args ++ ["--progress-note", input.progress_note]
 
     args = Enum.reduce(input.choices, args, fn choice, acc -> acc ++ ["--choice", choice] end)
     args = Enum.reduce(input.files, args, fn file, acc -> acc ++ ["--file", file] end)

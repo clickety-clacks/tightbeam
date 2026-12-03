@@ -121,25 +121,24 @@ wakes for that item. A new send with `--supersedes "$HARKLIGHT_ITEM"` replaces
 it only as confirmed by the returned effect for each target. An entry captured
 before the change can still be delivered.
 
-Add progress to a send with `--progress`, `--progress-stage` and optional
-`--progress-note`. Tightbeam passes the message fields and progress values to
-Harklight, which decides whether it supports the requested combination.
+Use a Progress message to report ongoing work. Add `--reply` when you want
+Chat and Harklight supports the session's reply route. Omit it when you
+only need to report Progress.
 
 ```sh
 tightbeam harklight-send --session new --sender-id "$HARKLIGHT_SENDER" \
-  --type fyi --title "Product build" --progress 10 --progress-stage "Build"
+  --type progress --title "Product build" --progress 10 --progress-stage "Build"
 ```
 
-Use the returned item ID to update progress on the same item and preserve
-its thread:
+Use the returned item ID to update the same Progress message:
 
 ```sh
 tightbeam harklight-progress --message "$HARKLIGHT_ITEM" \
   --percent 50 --stage "Verification"
 ```
 
-The update retains ordinary uploaded attachments on the matched revision.
-Use the current revision's manifest when you need a file.
+The Progress update retains ordinary uploaded attachments on the matched
+revision. Use the current revision's manifest when you need a file.
 
 If an operation is definitively unavailable, use a supported substitute only
 if its actual effects meet the task and you already have authority for those

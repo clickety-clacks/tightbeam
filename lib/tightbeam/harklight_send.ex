@@ -25,12 +25,8 @@ defmodule Tightbeam.HarklightSend do
            :ok <- HarklightWakes.first_open_pending(db, input.session),
            {:ok, input, unresolved} <- split_unresolved(db, input),
            {:ok, runner} <- runner(opts) do
-        result =
-          send_with_association(db, call, Map.put(input, :unresolved, unresolved), runner, opts)
-
-        if Map.has_key?(result, :message_type),
-          do: result,
-          else: put_message_type(result, input.message_type || "progress")
+        send_with_association(db, call, Map.put(input, :unresolved, unresolved), runner, opts)
+        |> put_message_type(input.message_type)
       else
         {:unresolved, id} ->
           unresolved_result("send", id)
@@ -135,10 +131,13 @@ defmodule Tightbeam.HarklightSend do
   defp send_with_operation(db, call, input, op_id, runner, opts) do
     with {:ok, targets} <- resolve_supersedes(db, runner, input),
          {:ok, journal_id} <- journal_id(runner),
+         agent_type = agent_message_type(input, runner),
          {:ok, prepared} <-
            invoke(
              runner,
-             HarklightAgent.send_args({:prepare, input, server_supersedes(targets), op_id}),
+             HarklightAgent.send_args(
+               {:prepare, input, server_supersedes(targets), op_id, agent_type}
+             ),
              "prepared",
              op_id
            ) do
@@ -151,6 +150,9 @@ defmodule Tightbeam.HarklightSend do
           HarklightFailures.log_error(operation, request_id),
           "failed"
         )
+
+      {:error, code, reason, "refused"} when input.progress_passthrough ->
+        failure("send", code, reason, "refused", %{op_id: op_id})
 
       {:error, code, reason, outcome} ->
         failure("send", code, "The message was not sent. " <> reason, outcome, %{op_id: op_id})
@@ -1210,7 +1212,6 @@ defmodule Tightbeam.HarklightSend do
     stage = params[:progress_stage]
     note = params[:progress_note]
 
-    message_type = params[:message_type]
     message_kind = params[:message_kind]
     importance = params[:importance]
     stake = params[:stake]
@@ -1223,6 +1224,19 @@ defmodule Tightbeam.HarklightSend do
     vendor = params[:vendor_session_id]
     supersedes = params[:supersedes] || []
     decision_request_id = params[:decision_request_id]
+
+    supplied_type = params[:message_type]
+    progress? = not is_nil(progress)
+
+    # Ordinary Progress retains its legacy carrier and Chat route. New
+    # combinations reach prepare with the caller's message fields.
+    progress_passthrough =
+      progress? and
+        (choices != [] or not is_nil(answer_ui) or supplied_type not in [nil, "fyi", "progress"] or
+           message_kind not in [nil, "blocker", "success"])
+
+    message_type =
+      if progress? and supplied_type in [nil, "fyi"], do: "progress", else: supplied_type
 
     cond do
       not Enum.all?(Map.keys(params), &(&1 in allowed)) ->
@@ -1255,34 +1269,39 @@ defmodule Tightbeam.HarklightSend do
                   Regex.match?(@decision_request_id, decision_request_id))) ->
         {:error, "invalid_harklight_send"}
 
-      not (is_nil(progress) or is_integer(progress)) or
-        not (is_nil(stage) or is_binary(stage)) or not (is_nil(note) or is_binary(note)) ->
+      progress? and not valid_progress?(progress, stage, note) ->
         {:error, "invalid_harklight_progress"}
 
-      is_nil(message_type) and is_nil(progress) ->
+      is_nil(progress) and
+          (message_type == "progress" or not is_nil(stage) or not is_nil(note)) ->
+        {:error, "invalid_harklight_progress"}
+
+      is_nil(message_type) ->
         {:error, "harklight_type_required"}
 
-      not is_nil(message_type) and message_type not in ["fyi", "request", "progress"] ->
+      not (is_binary(message_type) and
+               (progress? or message_type in ["fyi", "request", "progress"])) ->
         {:error, "harklight_type_invalid",
          "--type must be fyi, request, or progress; got #{inspect(message_type)}"}
 
-      not is_nil(answer_ui) and message_type != "request" ->
+      not progress? and not is_nil(answer_ui) and message_type != "request" ->
         {:error, "harklight_answer_ui_requires_request",
          "--answer-ui requires --type request; add --type request or remove --answer-ui"}
 
-      not is_nil(answer_ui) and choices != [] and reply == true ->
+      not progress? and not is_nil(answer_ui) and choices != [] and reply == true ->
         {:error, "harklight_answer_ui_has_answer_controls",
          "--answer-ui carries its own inputs: remove --choices-json and --reply, or drop --answer-ui and use --choices-json/--reply"}
 
-      not is_nil(answer_ui) and choices != [] ->
+      not progress? and not is_nil(answer_ui) and choices != [] ->
         {:error, "harklight_answer_ui_has_answer_controls",
          "--answer-ui carries its own inputs: remove --choices-json, or drop --answer-ui and use --choices-json/--reply"}
 
-      not is_nil(answer_ui) and reply == true ->
+      not progress? and not is_nil(answer_ui) and reply == true ->
         {:error, "harklight_answer_ui_has_answer_controls",
          "--answer-ui carries its own inputs: remove --reply, or drop --answer-ui and use --choices-json/--reply"}
 
-      not (is_nil(message_kind) or message_kind in ["blocker", "success"]) ->
+      not (is_nil(message_kind) or
+               (is_binary(message_kind) and (progress? or message_kind in ["blocker", "success"]))) ->
         {:error, "harklight_kind_invalid",
          "--kind must be blocker or success, or left out; got #{inspect(message_kind)}"}
 
@@ -1304,7 +1323,8 @@ defmodule Tightbeam.HarklightSend do
       message_type == "fyi" and (choices != [] or reply == true) ->
         {:error, "harklight_fyi_has_answer_controls"}
 
-      message_type == "request" and is_nil(answer_ui) and choices == [] and reply != true ->
+      not progress? and message_type == "request" and is_nil(answer_ui) and choices == [] and
+          reply != true ->
         {:error, "harklight_request_needs_answer_controls"}
 
       true ->
@@ -1318,7 +1338,10 @@ defmodule Tightbeam.HarklightSend do
            importance: importance,
            stake: stake,
            by_when: by_when,
-           reply: reply == true,
+           supplied_type: supplied_type,
+           progress_passthrough: progress_passthrough,
+           reply: (not progress? or progress_passthrough) and reply == true,
+           progress_chat_requested: progress? and not progress_passthrough and reply == true,
            body: body,
            choices: choices,
            files: files,
@@ -1345,14 +1368,32 @@ defmodule Tightbeam.HarklightSend do
     Map.merge(result, %{message_type: type, message_type_label: type_label(type)})
   end
 
-  defp request_type(%{"message" => %{"message_type" => type, "progress" => %{}}}), do: type
   defp request_type(%{"message" => %{"message_type" => "progress"}}), do: "progress"
+  defp request_type(%{"message" => %{"message_type" => "fyi", "progress" => %{}}}), do: "progress"
+
   defp request_type(_), do: nil
 
   defp type_label("progress"), do: "Progress"
   defp type_label("fyi"), do: "FYI"
   defp type_label("request"), do: "Request"
   defp type_label(type), do: type
+
+  # Choose the syntax before preparing the operation. An older Agent can
+  # still deliver Progress using the established carrier.
+  defp agent_message_type(%{progress_passthrough: true, supplied_type: type}, _runner), do: type
+
+  defp agent_message_type(%{message_type: "progress"}, runner) do
+    with {output, 0} <- runner.(HarklightAgent.capabilities_args()),
+         {:ok, %{"cli_features" => %{"progress_kind" => true}}} <- JSON.decode(output) do
+      "progress"
+    else
+      _ -> "fyi"
+    end
+  rescue
+    _ -> "fyi"
+  end
+
+  defp agent_message_type(%{message_type: type}, _runner), do: type
 
   defp resolve_supersedes(db, runner, input) do
     input.supersedes
@@ -1397,7 +1438,7 @@ defmodule Tightbeam.HarklightSend do
          (prepared["supersedes_local"] || []) == [] and
          Enum.map(files, & &1["name"]) == Enum.map(input.files, &Path.basename/1) and
          message["title"] == input.title and message["body"] == input.body and
-         prepared_type?(message, input.message_type) and
+         HarklightMessageView.message(message)["message_type"] == input.message_type and
          prepared_progress?(message, input) do
       request = %{
         "protocol" => 2,
@@ -1415,6 +1456,13 @@ defmodule Tightbeam.HarklightSend do
           })
       }
 
+      request =
+        put_unless_nil(
+          request,
+          "progress_chat_requested",
+          if(input.progress_chat_requested, do: true)
+        )
+
       {:ok, request, files}
     else
       {:error, "harklight_prepared_mismatch"}
@@ -1422,15 +1470,6 @@ defmodule Tightbeam.HarklightSend do
   end
 
   defp prepared_request(_, _, _, _, _), do: {:error, "harklight_prepared_mismatch"}
-
-  # The Agent uses the FYI wire type for its legacy Progress spelling.
-  defp prepared_type?(_message, nil), do: true
-  defp prepared_type?(%{"message_type" => type}, type), do: true
-
-  defp prepared_type?(message, "progress"),
-    do: HarklightMessageView.message(message)["message_type"] == "progress"
-
-  defp prepared_type?(_message, _type), do: false
 
   defp prepared_progress?(message, %{progress: nil}), do: is_nil(message["progress"])
 

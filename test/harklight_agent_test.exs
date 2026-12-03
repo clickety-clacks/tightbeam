@@ -5,6 +5,7 @@ defmodule Tightbeam.HarklightAgentTest do
 
   for {name, function, input, argv} <- [
         {"version", :version_args, [], ["--version"]},
+        {"capabilities", :capabilities_args, [], ~w(capabilities --local)},
         {"journal identity", :journal_id_args, [], ["journal-id"]},
         {"retry without journal", :retry_args, ["op"], ~w(retry --op-id op)},
         {"retry with journal", :retry_args, ["op", "journal"],
@@ -84,12 +85,11 @@ defmodule Tightbeam.HarklightAgentTest do
     end
   end
 
-  test "send preparation keeps the message type, optional and repeated flags in order" do
+  test "send preparation keeps the carrier, optional and repeated flags in order" do
     input = %{
       session: "handle",
       sender: "sender",
       title: "A title",
-      message_type: "request",
       answer_ui: "chat",
       message_kind: "status",
       importance: "high",
@@ -104,7 +104,7 @@ defmodule Tightbeam.HarklightAgentTest do
       files: ["first file", "second file"]
     }
 
-    assert HarklightAgent.send_args({:prepare, input, ["old", "older"], "op"}) == [
+    assert HarklightAgent.send_args({:prepare, input, ["old", "older"], "op", "fyi"}) == [
              "send",
              "--prepare",
              "--op-id",
@@ -116,7 +116,7 @@ defmodule Tightbeam.HarklightAgentTest do
              "--title",
              "A title",
              "--type",
-             "request",
+             "fyi",
              "--answer-ui",
              "chat",
              "--kind",
@@ -160,13 +160,12 @@ defmodule Tightbeam.HarklightAgentTest do
         reply: false,
         body: nil,
         progress: nil,
-        progress_stage: nil,
         progress_note: nil,
         choices: [],
         files: []
     }
 
-    assert HarklightAgent.send_args({:prepare, minimal, [], "op"}) ==
+    assert HarklightAgent.send_args({:prepare, minimal, [], "op", "request"}) ==
              ~w(send --prepare --op-id op --session handle --sender-id sender --title) ++
                ["A title", "--type", "request"]
   end
