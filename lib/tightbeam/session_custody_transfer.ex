@@ -300,7 +300,7 @@ defmodule Tightbeam.SessionCustodyTransfer do
     end
 
     Enum.each(selected.work_items, fn item_id ->
-      Tightbeam.WorkItems.transfer_delivery_owner_in_txn(txn, item_id, source, target, %{
+      call.transfer_delivery_owner_in_txn.(txn, item_id, source, target, %{
         kind: "session_custody_transfer",
         id: event,
         at: at,

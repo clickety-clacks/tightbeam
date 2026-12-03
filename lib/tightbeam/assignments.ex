@@ -2541,12 +2541,7 @@ defmodule Tightbeam.Assignments do
             Tightbeam.WorkItemWaits.inherit_for_handoff_in_txn(txn, item.id, id)
             accept_assignment_in_txn({:created, assignment, nil, []}, txn, call)
 
-            Tightbeam.Firehose.Publisher.committed_in_txn(
-              txn,
-              "assignment.opened",
-              Tightbeam.StateResources.assignment(assignment),
-              %{"workItemId" => item.id}
-            )
+            Tightbeam.Firehose.Publisher.assignment_opened_in_txn(txn, assignment)
 
             {:created, id}
 

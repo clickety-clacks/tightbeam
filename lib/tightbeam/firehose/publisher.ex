@@ -252,6 +252,12 @@ defmodule Tightbeam.Firehose.Publisher do
   @spec committed(String.t(), map(), map()) :: :ok
   def committed(class, payload, refs \\ %{}), do: Hub.committed(class, payload, refs)
 
+  def assignment_opened_in_txn(txn, assignment) do
+    committed_in_txn(txn, "assignment.opened", StateResources.assignment(assignment), %{
+      "workItemId" => assignment.workItemId
+    })
+  end
+
   @doc "Queue one committed state notice on the transaction that produced it."
   @spec committed_in_txn(Txn.t(), String.t(), map(), map()) :: :ok
   @spec committed_in_txn(Txn.t(), String.t(), map(), map(), term()) :: :ok

@@ -91,6 +91,7 @@ coordination Tightbeam.Roles
 coordination Tightbeam.SessionPoAssociations
 coordination Tightbeam.WaitLinks
 coordination Tightbeam.WaitReason
+coordination Tightbeam.WorkItemCoverage
 coordination Tightbeam.WorkItemIndicators
 coordination Tightbeam.WorkItemSummary
 coordination Tightbeam.WorkItemWaits

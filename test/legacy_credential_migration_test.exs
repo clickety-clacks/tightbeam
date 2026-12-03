@@ -492,7 +492,12 @@ defmodule Tightbeam.LegacyCredentialMigrationTest do
 
       bundle = Path.join([package, "dist", "acp-agent.js"])
       File.mkdir_p!(Path.dirname(bundle))
-      File.write!(Path.join(package, "package.json"), JSON.encode!(%{"version" => "0.81.0"}))
+
+      File.write!(
+        Path.join(package, "package.json"),
+        JSON.encode!(%{"version" => Tightbeam.Harness.Claude.adapter_version()})
+      )
+
       File.write!(bundle, Tightbeam.Harness.ClaudeFoldedPrompt.fixture())
     end
 
