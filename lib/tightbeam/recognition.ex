@@ -332,6 +332,34 @@ defmodule Tightbeam.Recognition do
   end
 
   @doc false
+  # A domain reconciliation may make a previously flagged work pointer
+  # eligible again. Keep its attempts and failure record; only a caller that
+  # owns the exact registered kind may make that one pointer due again.
+  def rearm_flagged_in_txn(txn, id, kind) when is_binary(id) and is_binary(kind) do
+    case Txn.q(txn, "SELECT version,payload,flagged FROM pending_recognition WHERE id=?1", [id]) do
+      [[2, payload, 1]] ->
+        case JSON.decode(payload) do
+          {:ok, %{"kind" => ^kind}} ->
+            Txn.q(
+              txn,
+              "UPDATE pending_recognition SET flagged=0,nextAt=?2 WHERE id=?1 AND flagged=1",
+              [id, now()]
+            )
+
+            if Txn.changes(txn) == 1, do: nudge_in_txn(txn)
+
+          _ ->
+            :ok
+        end
+
+      _ ->
+        :ok
+    end
+
+    :ok
+  end
+
+  @doc false
   def fulfill_fact_in_txn(txn, kind, scope) when is_binary(kind) and is_binary(scope) do
     Txn.q(
       txn,

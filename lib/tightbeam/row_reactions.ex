@@ -640,6 +640,7 @@ defmodule Tightbeam.RowReactions do
           ) do
       {event, _facts} = Store.event(txn, org, event_id)
       reconcile(txn, event)
+      Assign.rearm_selected_in_txn(txn, event)
     end
 
     :ok

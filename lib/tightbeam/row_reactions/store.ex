@@ -167,11 +167,18 @@ defmodule Tightbeam.RowReactions.Store do
     for action <- actions(txn, event["org"], event["id"]), action["status"] == "pending" do
       case Map.get(plans, action["id"]) do
         %{selected: true} = plan ->
-          Txn.q(
-            txn,
-            "UPDATE row_reaction_actions SET plan=?2,payloadDigest=?3,updatedAt=?4 WHERE id=?1 AND status='pending'",
-            [action["id"], JSON.encode!(plan), digest(plan.value), at]
-          )
+          if action["plan"]["kind"] == "assign" do
+            # A command action keeps the invocation and revision accepted at
+            # its source commit. Current law can withdraw it, but cannot
+            # silently change what that accepted action will dispatch.
+            if plan.kind != "assign", do: cancel_unplanned(txn, action, plan, at)
+          else
+            Txn.q(
+              txn,
+              "UPDATE row_reaction_actions SET plan=?2,payloadDigest=?3,updatedAt=?4 WHERE id=?1 AND status='pending'",
+              [action["id"], JSON.encode!(plan), digest(plan.value), at]
+            )
+          end
 
         nil ->
           if hold_for_unloaded_rail?(action) do

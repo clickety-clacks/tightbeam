@@ -658,6 +658,9 @@ defmodule Tightbeam.WorkItemBracketsTest do
   end
 
   test "an elected reopen reaction records an assignment action before its command runs", ctx do
+    refute Tightbeam.FeatureFlags.subtree_rules?()
+    refute Tightbeam.FeatureFlags.follow_up_data_rows?()
+
     item = create(ctx, {:user, "carla"}, %{title: "Reopen assignment action"})
 
     assert %{deliveryOwnerSessionKey: "holder"} =
@@ -674,7 +677,9 @@ defmodule Tightbeam.WorkItemBracketsTest do
 
     Roles.create!(ctx.db, "reopen-handler", "carla", "holder")
 
-    File.write!(Path.join(ctx.law_base, "identity/rules/reopen-assign.toml"), """
+    rule_path = Path.join(ctx.law_base, "identity/rules/reopen-assign.toml")
+
+    rule_source = """
     [[reaction]]
     name = "reopen-assign"
     family = "reopen-assignment"
@@ -687,7 +692,9 @@ defmodule Tightbeam.WorkItemBracketsTest do
     kind = "assign"
     when = true
     value = { target_role = "reopen-handler", session_key = "holder", work_item_id = { ref = "event.workItemId" }, subject = "Resume this item" }
-    """)
+    """
+
+    File.write!(rule_path, rule_source)
 
     Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
     :ok = Tightbeam.FilingRemedy.install_handlers(ctx.db, ctx.handlers)
@@ -722,12 +729,21 @@ defmodule Tightbeam.WorkItemBracketsTest do
       "eventId" => JSON.decode!(plan)["source_event_id"]
     }
 
+    File.write!(rule_path, String.replace(rule_source, "Resume this item", "Changed subject"))
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
     assert :ok = Tightbeam.RowReactions.Assign.run(ctx.db, action_id, 1, facts)
 
-    assert {:ok, [[assignment_id, "holder"]]} =
-             DB.query(ctx.db, "SELECT id,holderKey FROM assignments WHERE workItemId=?1", [
-               item.id
-             ])
+    File.write!(rule_path, rule_source)
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+
+    assert {:ok, [[assignment_id, "holder", "Resume this item"]]} =
+             DB.query(
+               ctx.db,
+               "SELECT id,holderKey,subject FROM assignments WHERE workItemId=?1",
+               [
+                 item.id
+               ]
+             )
 
     assert {:ok, [["accepted", result]]} =
              DB.query(ctx.db, "SELECT status,result FROM row_reaction_actions WHERE id=?1", [
@@ -770,6 +786,9 @@ defmodule Tightbeam.WorkItemBracketsTest do
       )
 
     assert {:ok, %{id: original_id}} = Dispatch.dispatch(ctx.db, ctx.handlers, call)
+    :ok = Roles.bind(ctx.db, "reopen-handler", "dsession")
+    File.rm!(rule_path)
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
 
     assert :ok =
              Tightbeam.RowReactions.Assign.run(ctx.db, retry_action_id, 1, %{
@@ -777,6 +796,10 @@ defmodule Tightbeam.WorkItemBracketsTest do
                "org" => "carla",
                "eventId" => JSON.decode!(retry_plan)["source_event_id"]
              })
+
+    File.write!(rule_path, rule_source)
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    :ok = Roles.bind(ctx.db, "reopen-handler", "holder")
 
     assert {:ok, [["accepted", retry_result]]} =
              DB.query(ctx.db, "SELECT status,result FROM row_reaction_actions WHERE id=?1", [
@@ -841,12 +864,24 @@ defmodule Tightbeam.WorkItemBracketsTest do
              )
 
     assert error =~ "target_unavailable"
-    File.rm!(Path.join(ctx.law_base, "identity/rules/reopen-assign.toml"))
-    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
-    :ok = Tightbeam.RowReactions.recover(ctx.db)
+    assert WorkItems.state_for(ctx.db, canceled_item.id) == "open"
 
-    assert {:ok, [["canceled"]]} =
-             DB.query(ctx.db, "SELECT status FROM row_reaction_actions WHERE id=?1", [
+    assert {:ok, _} =
+             DB.query(
+               ctx.db,
+               "UPDATE pending_recognition SET attempts=5,flagged=1 WHERE id=?1",
+               [canceled_action_id]
+             )
+
+    :ok = Roles.bind(ctx.db, "reopen-handler", "holder")
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               Tightbeam.RowReactions.reconcile_work_item_in_txn(txn, canceled_item.id)
+             end)
+
+    assert {:ok, [[5, 0]]} =
+             DB.query(ctx.db, "SELECT attempts,flagged FROM pending_recognition WHERE id=?1", [
                canceled_action_id
              ])
 
@@ -857,9 +892,47 @@ defmodule Tightbeam.WorkItemBracketsTest do
                "eventId" => JSON.decode!(canceled_plan)["source_event_id"]
              })
 
+    assert {:ok, [["accepted", ^error]]} =
+             DB.query(ctx.db, "SELECT status,lastError FROM row_reaction_actions WHERE id=?1", [
+               canceled_action_id
+             ])
+
+    withdrawn_item = create(ctx, {:user, "carla"}, %{title: "Withdrawn pending action"})
+    update(ctx, withdrawn_item.id, %{delivery_owner_session_key: "holder"})
+
+    assert %{ok: true} =
+             dispose(ctx, "work-item-icebox", {:user, "carla"}, withdrawn_item.id, %{
+               reason: "waiting"
+             })
+
+    assert %{ok: true} = dispose(ctx, "work-item-reopen", {:user, "carla"}, withdrawn_item.id)
+
+    assert {:ok, [[withdrawn_action_id, withdrawn_plan]]} =
+             DB.query(
+               ctx.db,
+               "SELECT id,plan FROM row_reaction_actions WHERE family='reopen-assignment' AND json_extract(plan,'$.value.work_item_id')=?1",
+               [withdrawn_item.id]
+             )
+
+    File.rm!(rule_path)
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    :ok = Tightbeam.RowReactions.recover(ctx.db)
+
+    assert {:ok, [["canceled"]]} =
+             DB.query(ctx.db, "SELECT status FROM row_reaction_actions WHERE id=?1", [
+               withdrawn_action_id
+             ])
+
+    assert :ok =
+             Tightbeam.RowReactions.Assign.run(ctx.db, withdrawn_action_id, 1, %{
+               "actionId" => withdrawn_action_id,
+               "org" => "carla",
+               "eventId" => JSON.decode!(withdrawn_plan)["source_event_id"]
+             })
+
     assert {:ok, [[0]]} =
              DB.query(ctx.db, "SELECT COUNT(*) FROM assignments WHERE workItemId=?1", [
-               canceled_item.id
+               withdrawn_item.id
              ])
   end
 

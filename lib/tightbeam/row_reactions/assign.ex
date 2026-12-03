@@ -15,7 +15,17 @@ defmodule Tightbeam.RowReactions.Assign do
 
   @behaviour Tightbeam.Recognition.Kind
 
-  alias Tightbeam.{DB, Dispatch, ErrorDiagnostic, RailRemedy, Recognition, RowReactions}
+  alias Tightbeam.{
+    DB,
+    Dispatch,
+    ErrorDiagnostic,
+    Idempotency,
+    RailRemedy,
+    Recognition,
+    RowReactions
+  }
+
+  alias Tightbeam.DB.Txn
   alias Tightbeam.RowReactions.Store
 
   @impl true
@@ -38,11 +48,24 @@ defmodule Tightbeam.RowReactions.Assign do
 
   def enqueue_in_txn(_txn, _action), do: :ok
 
+  @doc false
+  def rearm_selected_in_txn(txn, event) do
+    for %{"id" => id, "status" => "pending", "plan" => %{"kind" => "assign"}} <-
+          Store.actions(txn, event["org"], event["id"]) do
+      Recognition.rearm_flagged_in_txn(txn, id, kind())
+    end
+
+    :ok
+  end
+
   @impl true
   def run(db, id, 1, %{"actionId" => id, "org" => org, "eventId" => event_id}) do
     case current_action(db, id, org, event_id) do
       nil ->
         :ok
+
+      {:accepted, assignment_id} ->
+        accept(db, id, assignment_id)
 
       action ->
         case assign_call(db, action, org) do
@@ -76,13 +99,19 @@ defmodule Tightbeam.RowReactions.Assign do
   defp current_action(db, id, org, event_id) do
     case DB.transaction(db, fn txn ->
            case Store.action(txn, id) do
-             %{"org" => ^org, "event_id" => ^event_id, "status" => "pending"} ->
-               {event, _} = Store.event(txn, org, event_id)
-               RowReactions.reconcile(txn, event)
+             %{"org" => ^org, "event_id" => ^event_id, "status" => "pending"} = action ->
+               case accepted_assignment_in_txn(txn, org, id, action) do
+                 nil ->
+                   {event, _} = Store.event(txn, org, event_id)
+                   RowReactions.reconcile(txn, event)
 
-               case Store.action(txn, id) do
-                 %{"status" => "pending"} = action -> action
-                 _ -> nil
+                   case Store.action(txn, id) do
+                     %{"status" => "pending"} = current -> current
+                     _ -> nil
+                   end
+
+                 assignment_id ->
+                   {:accepted, assignment_id}
                end
 
              _ ->
@@ -91,6 +120,24 @@ defmodule Tightbeam.RowReactions.Assign do
          end) do
       {:ok, action} -> action
       {:error, error} -> raise error
+    end
+  end
+
+  defp accepted_assignment_in_txn(txn, org, id, action) do
+    case Idempotency.get_in_txn(txn, "user:" <> org, "assign", id) do
+      %{session_key: assignment_id} ->
+        work_item_id = get_in(action, ["plan", "value", "work_item_id"])
+
+        case Txn.q(txn, "SELECT id FROM assignments WHERE id=?1 AND workItemId=?2", [
+               assignment_id,
+               work_item_id
+             ]) do
+          [[^assignment_id]] -> assignment_id
+          _ -> raise "accepted reaction assignment is missing from its work item"
+        end
+
+      nil ->
+        nil
     end
   end
 
