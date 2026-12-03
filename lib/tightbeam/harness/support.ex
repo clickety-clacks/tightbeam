@@ -720,16 +720,16 @@ defmodule Tightbeam.Harness.Support do
   end
 
   defp expected_adapter_npm(module, profile, locality, presence) do
-    detail =
-      case {locality, presence} do
-        {:local, :present} -> "adapters present"
-        {:local, :absent} -> "deployed adapters"
-        {:remote, :present} -> "adapters present" <> profile.remote_patch_detail
-        {:remote, :absent} -> "deployed adapters" <> profile.remote_patch_detail
+    detail = if presence == :present, do: "adapters present", else: "deployed adapters"
+
+    patch_detail =
+      case locality do
+        :local -> Map.get(profile, :local_patch_detail, "")
+        :remote -> profile.remote_patch_detail
       end
 
     %{
-      result: {:ok, detail},
+      result: {:ok, detail <> patch_detail},
       install_contribution: expected_install_contribution(module, locality, presence),
       bundle: profile.patched,
       mode: 0o751

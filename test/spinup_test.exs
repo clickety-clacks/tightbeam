@@ -31,7 +31,7 @@ defmodule Tightbeam.SpinupTest do
              Spinup.ensure_ready(%{base_dir: ctx.base_dir}, :claude, "testhost",
                db: ctx.db,
                sh: sh,
-               patch_adapter: no_patch()
+               patch_adapter: fn :claude, _ -> :already_present end
              )
 
     refute_received {:unexpected_shell, _}
@@ -41,7 +41,7 @@ defmodule Tightbeam.SpinupTest do
     assert [%{kind: "spinup", subject: "claude@testhost", detail: detail}] =
              EventLog.lifecycle_events(ctx.db)
 
-    assert detail =~ "adapters present"
+    assert detail =~ "adapters present; claude adapter patch already present"
     assert detail =~ "credentials present"
   end
 
@@ -60,7 +60,10 @@ defmodule Tightbeam.SpinupTest do
     sh = fn _command -> flunk("native readiness must not launch a shell") end
 
     assert {:error, %{code: "antigravity_interactive_disabled"}} =
-             Spinup.ensure_ready(%{base_dir: ctx.base_dir}, :antigravity, host, db: ctx.db, sh: sh)
+             Spinup.ensure_ready(%{base_dir: ctx.base_dir}, :antigravity, host,
+               db: ctx.db,
+               sh: sh
+             )
 
     refute File.exists?(Path.join(ctx.base_dir, "homes"))
     refute File.exists?(Path.join(ctx.base_dir, "work"))
