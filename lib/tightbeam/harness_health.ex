@@ -1028,7 +1028,7 @@ defmodule Tightbeam.HarnessHealth do
   @doc false
   def record_turn_failure_in_txn(txn, session, turn, failed_stage, assessment, opts \\ []) do
     if Keyword.get(opts, :provider_accounts_enabled, false) and
-         Keyword.get(opts, :confirmed_account_auth, false) do
+         Keyword.get(opts, :confirmed_account_auth, false) and failed_stage in [:checkout, :session] do
       observe_confirmed_account_auth_in_txn(txn, session, turn)
     else
       record_unconfirmed_turn_failure_in_txn(txn, session, turn, failed_stage, assessment, opts)
@@ -1136,18 +1136,19 @@ defmodule Tightbeam.HarnessHealth do
          session,
          %{account_id: account_id} = turn,
          %{failure_class: "rate-limit-dead"} = observation,
-         %{authoritative?: true} = assessment,
+         assessment,
          opts
        )
        when is_binary(account_id) do
-    if Keyword.get(opts, :provider_accounts_enabled, false) do
+    if Keyword.get(opts, :provider_accounts_enabled, false) and
+         (assessment.authoritative? or Map.get(assessment, :account_quota?, false)) do
       Tightbeam.AccountSelection.exhausted_in_txn(
         txn,
         observation.harness,
         session.host,
         account_id,
         observation.observed_at,
-        observation.evidence_kind,
+        "authoritative-provider",
         turn.seq,
         assessment.reset_at
       )
