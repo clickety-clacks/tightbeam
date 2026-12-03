@@ -317,18 +317,23 @@ defmodule Tightbeam.StateResourceFieldOrderTest do
     end
 
     # The account serializers name their item only through closed_projection/2.
-    {:ok, packaged} =
-      Path.expand("../priv/state_resources.json", __DIR__)
-      |> File.read!()
-      |> JSON.decode!()
-      |> put_in(["resources", "account limits", "itemName"], "account ceilings")
-      |> JSON.encode!()
-      |> StateResourceContract.parse()
+    for {key, item} <- [
+          {"provider accounts", "provider accounts"},
+          {"account limits", "account limits"}
+        ] do
+      {:ok, packaged} =
+        Path.expand("../priv/state_resources.json", __DIR__)
+        |> File.read!()
+        |> JSON.decode!()
+        |> put_in(["resources", key, "itemName"], "renamed item")
+        |> JSON.encode!()
+        |> StateResourceContract.parse()
 
-    renamed = Map.keys(StateResourceContract.item_field_order(packaged))
+      renamed = Map.keys(StateResourceContract.item_field_order(packaged))
 
-    assert ItemNameCheck.check(Tightbeam.StateResources.__item_names__(), renamed) ==
-             {:error, ~s("account limits" has no field order)}
+      assert ItemNameCheck.check(Tightbeam.StateResources.__item_names__(), renamed) ==
+               {:error, ~s(#{inspect(item)} has no field order)}
+    end
   end
 
   test "the condition-fact serializer emits exactly the declared fields" do
