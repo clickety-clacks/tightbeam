@@ -405,6 +405,7 @@ jobs:
           CANDIDATE_REF: ${{ needs.metadata.outputs.candidate_ref }}
           CANDIDATE_SHA: ${{ needs.metadata.outputs.candidate_sha }}
           CANDIDATE_PROTECTED_BASE_SHA: ${{ needs.metadata.outputs.protected_base_sha }}
+          MANUAL_BRANCH_CANDIDATE: ${{ needs.metadata.outputs.manual_branch }}
         run: |
           sh packaging/assemble.sh
           package=$(find _build/npm -maxdepth 1 -type f -name 'tightbeam-*.tgz')

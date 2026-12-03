@@ -34,7 +34,8 @@ if [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ] &&
   build=$(git rev-list --count "$commit")
   tag="v$version+$build"
   sh scripts/validate_release_tag.sh "$tag" "$commit" --selected-candidate
-elif [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ] &&
+elif [ "${MANUAL_BRANCH_CANDIDATE:-}" = "true" ] &&
+     [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ] &&
      [ "${GITHUB_REF_TYPE:-}" = "branch" ] &&
      [ "$repository" = "clickety-clacks/tightbeam" ] &&
      printf '%s\n' "${CANDIDATE_BRANCH:-}" | grep -Eq '^release-candidate/[A-Za-z0-9._/-]+$'; then

@@ -6,6 +6,7 @@ defmodule Tightbeam.ReleaseCandidateWorkflowTest do
   @script Path.join(@root, "scripts/release_candidate.sh")
   @verifier Path.join(@root, "scripts/verify_release_candidate_manifest.py")
   @stage_verifier Path.join(@root, "scripts/verify_release_candidate_stage.py")
+  @tag_validator Path.join(@root, "scripts/validate_release_tag.sh")
   @renderer Path.join(@root, "packaging/release-install/render_release.py")
   @workflow Path.join(@root, ".github/workflows/release-candidate.yml")
   @ci_workflow Path.join(@root, ".github/workflows/ci.yml")
@@ -339,6 +340,31 @@ defmodule Tightbeam.ReleaseCandidateWorkflowTest do
     {output, status} = verify_manifest(%{fixture | expected_ref: "refs/heads/main"})
     assert status != 0
     assert output =~ "candidate_ref mismatch"
+  end
+
+  test "branch tag validation requires the exact remote ref and a successful query" do
+    fixture = git_fixture!()
+    branch_ref = "refs/heads/release-candidate/actual"
+    File.mkdir_p!(Path.join(fixture.repo, "cli"))
+    File.write!(Path.join(fixture.repo, "cli/Cargo.toml"), "version = \"1.0.0\"\n")
+    build = git!(fixture.repo, ["rev-list", "--count", fixture.f2])
+    tag = "v1.0.0+#{build}"
+    args = [@tag_validator, tag, fixture.f2, "--selected-candidate-branch", branch_ref]
+
+    git!(fixture.repo, ["push", "origin", "#{fixture.f2}:refs/heads/other/#{branch_ref}"])
+    assert {_, missing_ref} = command("sh", args, cd: fixture.repo)
+    assert missing_ref != 0
+
+    git!(fixture.repo, ["push", "origin", "#{fixture.f1}:#{branch_ref}"])
+    assert {wrong_head, 1} = command("sh", args, cd: fixture.repo)
+    assert wrong_head =~ "not the exact remote branch head"
+
+    git!(fixture.repo, ["push", "origin", "#{fixture.f2}:#{branch_ref}"])
+    assert {"", 0} = command("sh", args, cd: fixture.repo)
+
+    git!(fixture.repo, ["remote", "set-url", "origin", Path.join(fixture.root, "missing.git")])
+    assert {_, failed_query} = command("sh", args, cd: fixture.repo)
+    assert failed_query != 0
   end
 
   test "workflow publishes final proof only behind all test and package jobs" do
