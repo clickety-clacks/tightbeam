@@ -97,6 +97,26 @@ defmodule Tightbeam.ProviderAccountRoutesTest do
     refute Map.has_key?(row, "identityKey")
     refute Map.has_key?(row, "email")
     refute Map.has_key?(row, "providerAccountUuid")
+
+    completed_at = now + 2
+
+    assert {:ok, {:ok, _, _}} =
+             DB.transaction(db, fn txn ->
+               Store.record_in_txn(
+                 txn,
+                 id,
+                 {:error, %{code: "UPSTREAM_TIMEOUT"}},
+                 now + 1,
+                 completed_at
+               )
+             end)
+
+    assert {200,
+            %{
+              "lastCheckedAt" => ^completed_at,
+              "lastError" => %{"code" => "UPSTREAM_TIMEOUT"},
+              "working" => false
+            }} = get("/api/accounts/#{id}", options)
   end
 
   defp get(path, options, token \\ "synthetic-capacity-auth") do
