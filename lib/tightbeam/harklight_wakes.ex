@@ -920,11 +920,19 @@ defmodule Tightbeam.HarklightWakes do
 
           if (state == "complete" and new_request) or
                (state != "complete" and previous_vendor != vendor_id) do
-            Txn.q(
-              txn,
-              "UPDATE harklight_wake_handles SET state='active',vendorSessionId=?2,lastError=NULL,updatedAt=?3 WHERE handle=?1",
-              [handle, vendor_id, now]
-            )
+            if crash_limit_held_in_txn?(txn, handle) do
+              Txn.q(
+                txn,
+                "UPDATE harklight_wake_handles SET vendorSessionId=?2,updatedAt=?3 WHERE handle=?1",
+                [handle, vendor_id, now]
+              )
+            else
+              Txn.q(
+                txn,
+                "UPDATE harklight_wake_handles SET state='active',vendorSessionId=?2,lastError=NULL,updatedAt=?3 WHERE handle=?1",
+                [handle, vendor_id, now]
+              )
+            end
           end
         end
 
@@ -2898,24 +2906,14 @@ defmodule Tightbeam.HarklightWakes do
   def handle_call({:feed_capture, handle, rev, frames, mode}, from, state) do
     if valid_worker?(state, handle, from) and
          (mode in [:baseline, :live] or pending_open_enabled?()) do
-      result = capture_feed_result(state.db, handle, rev, frames, mode)
+      manual? = MapSet.member?(state.manual_starts, handle)
+      result = capture_feed_result(state.db, handle, rev, frames, mode, manual?)
       if match?({:ok, _}, result), do: Tightbeam.HarklightBounces.captured(frames)
 
       case result do
         {:ok, true} -> {:reply, :ok, confirm_feed_recovery(state, handle)}
         {:ok, false} -> {:reply, :ok, state}
         error -> {:reply, error, state}
-      end
-    else
-      {:reply, {:error, "listener_fenced"}, state}
-    end
-  end
-
-  def handle_call({:feed_live, handle}, from, state) do
-    if valid_worker?(state, handle, from) do
-      case Outage.finish(state.db, handle, true, state.wall_now.()) do
-        {:ok, :ok} -> {:reply, :ok, confirm_feed_recovery(state, handle)}
-        {:error, _} -> {:reply, {:error, "capture_unavailable"}, state}
       end
     else
       {:reply, {:error, "listener_fenced"}, state}
@@ -3158,6 +3156,21 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
+  defp crash_limit_held_in_txn?(txn, handle) do
+    case Txn.q(
+           txn,
+           """
+           SELECT h.lastError FROM harklight_wake_handles h
+           JOIN harklight_feed_stops s ON s.handle=h.handle
+           WHERE h.handle=?1
+           """,
+           [handle]
+         ) do
+      [[error]] -> HarklightHoldReason.from_record(nil, 1, error) == :owner_crash_limit
+      [] -> false
+    end
+  end
+
   defp mark_finished_in_txn(txn, handle, status, now) do
     case Txn.q(txn, "SELECT sessionKey,state FROM harklight_wake_handles WHERE handle=?1", [
            handle
@@ -3176,11 +3189,13 @@ defmodule Tightbeam.HarklightWakes do
             true -> error
           end
 
-        Txn.q(
-          txn,
-          "UPDATE harklight_wake_handles SET state=?2,lastError=?3,updatedAt=?4 WHERE handle=?1",
-          [handle, next_state, last_error, now]
-        )
+        if completed or not crash_limit_held_in_txn?(txn, handle) do
+          Txn.q(
+            txn,
+            "UPDATE harklight_wake_handles SET state=?2,lastError=?3,updatedAt=?4 WHERE handle=?1",
+            [handle, next_state, last_error, now]
+          )
+        end
 
         if completed, do: HarklightLifecycle.complete_in_txn(txn, handle)
 
@@ -3218,11 +3233,13 @@ defmodule Tightbeam.HarklightWakes do
   defp unopened_in_txn(txn, handle, status, now) do
     {error, _operation, diagnostic} = failure_details(status)
 
-    Txn.q(
-      txn,
-      "UPDATE harklight_wake_handles SET state='unavailable',lastError=?2,updatedAt=?3 WHERE handle=?1 AND state<>'complete'",
-      [handle, if(diagnostic, do: error <> ": " <> diagnostic, else: error), now]
-    )
+    unless crash_limit_held_in_txn?(txn, handle) do
+      Txn.q(
+        txn,
+        "UPDATE harklight_wake_handles SET state='unavailable',lastError=?2,updatedAt=?3 WHERE handle=?1 AND state<>'complete'",
+        [handle, if(diagnostic, do: error <> ": " <> diagnostic, else: error), now]
+      )
+    end
 
     nil
   end
@@ -4246,18 +4263,37 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp confirm_worker_feed_recovery(manager, feed) do
+    if finish_worker_feed_outage(manager, feed) == {:error, "capture_unavailable"},
+      do: arm_worker_feed_steady(feed)
+  end
+
+  defp finish_worker_feed_outage(manager, feed) do
     result =
       DB.refusable(fn ->
         DB.transaction(feed.db, fn txn ->
           :ok = verify_feed_in_txn(txn, feed.handle, feed)
-          Outage.finish_in_txn(txn, feed.handle, true, feed.wall_now.())
+
+          if crash_limit_held_in_txn?(txn, feed.handle) do
+            :held
+          else
+            Outage.finish_in_txn(txn, feed.handle, true, feed.wall_now.())
+          end
         end)
       end)
 
     case result do
-      {:ok, _} -> send(manager, {:feed_recovered, self(), feed.handle, feed.token})
-      {:error, %RuntimeError{message: "listener_fenced"}} -> :ok
-      {:error, _} -> arm_worker_feed_steady(feed)
+      {:ok, :held} ->
+        :ok
+
+      {:ok, _} ->
+        send(manager, {:feed_recovered, self(), feed.handle, feed.token})
+        :ok
+
+      {:error, %RuntimeError{message: "listener_fenced"}} ->
+        {:error, "listener_fenced"}
+
+      {:error, _} ->
+        {:error, "capture_unavailable"}
     end
   end
 
@@ -4500,12 +4536,12 @@ defmodule Tightbeam.HarklightWakes do
 
   defp apply_listener_frame(
          manager,
-         handle,
+         _handle,
          %{"kind" => "focus", "data" => %{"focus" => focus}},
          %{baseline: nil} = feed
        )
        when is_map(focus) do
-    with :ok <- call_feed_manager(manager, {:feed_live, handle}), do: {:ok, feed}
+    with :ok <- finish_worker_feed_outage(manager, feed), do: {:ok, feed}
   end
 
   defp apply_listener_frame(_manager, _handle, %{"kind" => "focus"}, feed), do: {:ok, feed}
@@ -4586,7 +4622,7 @@ defmodule Tightbeam.HarklightWakes do
   defp submit_feed(manager, handle, rev, frames, mode, feed) do
     with {:ok, frames} <- feed_entry_items(feed, handle, frames),
          {:ok, recovered?} <-
-           capture_feed_result(feed.db, handle, rev, frames, mode, fn txn ->
+           capture_feed_result(feed.db, handle, rev, frames, mode, feed.manual?, fn txn ->
              verify_feed_in_txn(txn, handle, feed)
            end) do
       Tightbeam.HarklightBounces.captured(frames)
@@ -4831,7 +4867,15 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  defp capture_feed_result(db, handle, rev, frames, mode, check \\ fn _txn -> :ok end)
+  defp capture_feed_result(
+         db,
+         handle,
+         rev,
+         frames,
+         mode,
+         manual? \\ false,
+         check \\ fn _txn -> :ok end
+       )
        when is_integer(rev) and rev >= 0 and
               (mode in [:baseline, :live] or (is_tuple(mode) and elem(mode, 0) == :pending)) do
     case DB.transaction(db, fn txn ->
@@ -4849,7 +4893,12 @@ defmodule Tightbeam.HarklightWakes do
              raise "harklight_origin_unavailable"
            end
 
-           if handle_state == "unavailable" do
+           crash_limit_held? =
+             handle_state == "unavailable" and crash_limit_held_in_txn?(txn, handle)
+
+           if crash_limit_held? and not manual?, do: raise("listener_fenced")
+
+           if handle_state == "unavailable" and not crash_limit_held? do
              Txn.q(
                txn,
                "UPDATE harklight_wake_handles SET state='active',lastError=NULL WHERE handle=?1",
@@ -4882,7 +4931,7 @@ defmodule Tightbeam.HarklightWakes do
              :ok = Tightbeam.HarklightBounces.capture_frames_in_txn(txn, handle, ordered)
 
              Enum.each(ordered, fn frame ->
-               case capture_change_in_txn(txn, handle, frame) do
+               case capture_change_in_txn(txn, handle, frame, crash_limit_held?) do
                  :ok -> :ok
                  {:error, reason} -> raise reason
                end
@@ -4907,7 +4956,7 @@ defmodule Tightbeam.HarklightWakes do
                raise "pending_open_changed"
              end
 
-             if mode == :live and frames != [] do
+             if mode == :live and frames != [] and not crash_limit_held? do
                case Txn.q(txn, "SELECT lastCursor FROM harklight_wake_handles WHERE handle=?1", [
                       handle
                     ]) do
@@ -4943,7 +4992,8 @@ defmodule Tightbeam.HarklightWakes do
                "item_id" => item_id,
                "request_revision" => request_revision
              } = entry
-         } = frame
+         } = frame,
+         held_catch_up?
        )
        when is_binary(item_id) and is_binary(entry_id) and is_integer(request_revision) and
               request_revision > 0 do
@@ -4955,7 +5005,8 @@ defmodule Tightbeam.HarklightWakes do
       frame,
       ["entry", entry_id],
       request_revision,
-      Map.put(entry, "kind", "discussion")
+      Map.put(entry, "kind", "discussion"),
+      held_catch_up?
     )
   end
 
@@ -4971,7 +5022,8 @@ defmodule Tightbeam.HarklightWakes do
                "revision" => revision,
                "terminal" => %{"state" => state, "at_ms" => timestamp} = terminal
              } = item
-         } = frame
+         } = frame,
+         held_catch_up?
        )
        when is_binary(item_id) and is_integer(revision) and revision > 0 and is_integer(timestamp) and
               state in ["answered", "cleared", "expired", "superseded"] do
@@ -4992,22 +5044,36 @@ defmodule Tightbeam.HarklightWakes do
       frame,
       ["terminal", item_id, state, timestamp],
       revision,
-      entry
+      entry,
+      held_catch_up?
     )
   end
 
-  defp capture_change_in_txn(_txn, _handle, %{
-         "kind" => "entry",
-         "data" => %{"kind" => "reply", "author" => "person"}
-       }),
+  defp capture_change_in_txn(
+         _txn,
+         _handle,
+         %{"kind" => "entry", "data" => %{"kind" => "reply", "author" => "person"}},
+         _held_catch_up?
+       ),
        do: {:error, "event_identity_invalid"}
 
-  defp capture_change_in_txn(_txn, _handle, %{"kind" => kind, "data" => data})
+  defp capture_change_in_txn(_txn, _handle, %{"kind" => kind, "data" => data}, _held_catch_up?)
        when kind in ["entry", "message", "advisory"] and is_map(data), do: :ok
 
-  defp capture_change_in_txn(_txn, _handle, _frame), do: {:error, "unexpected_feed_record"}
+  defp capture_change_in_txn(_txn, _handle, _frame, _held_catch_up?),
+    do: {:error, "unexpected_feed_record"}
 
-  defp capture_consumer_event(txn, handle, item_id, item, frame, identity, revision, entry) do
+  defp capture_consumer_event(
+         txn,
+         handle,
+         item_id,
+         item,
+         frame,
+         identity,
+         revision,
+         entry,
+         held_catch_up?
+       ) do
     case registered_item(txn, handle, item_id, item) do
       {:ok, sender, local_id} ->
         event_id =
@@ -5052,7 +5118,8 @@ defmodule Tightbeam.HarklightWakes do
               local_id,
               revision,
               entry["kind"],
-              entry["author"]
+              entry["author"],
+              held_catch_up?
             )
 
           _ ->
@@ -5194,7 +5261,8 @@ defmodule Tightbeam.HarklightWakes do
          message_id,
          revision,
          kind,
-         author
+         author,
+         held_catch_up? \\ false
        ) do
     handle_state =
       Txn.q(
@@ -5204,7 +5272,8 @@ defmodule Tightbeam.HarklightWakes do
       )
 
     case handle_state do
-      [[session_key, host, prior_cursor, "active"]] ->
+      [[session_key, host, prior_cursor, state]]
+      when state == "active" or (state == "unavailable" and held_catch_up?) ->
         if listener_eligible_in_txn?(txn, handle, session_key, host) do
           capture_for_active_origin(
             txn,
