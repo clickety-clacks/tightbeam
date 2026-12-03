@@ -295,10 +295,16 @@ defmodule Tightbeam.FilingRemedy.Data do
           message: String.slice(Exception.message(error), 0, 256)
         })
 
+      # The original failure is re-raised as it was; a failure to record it is
+      # logged on its own rather than dropped.
       try do
         EventLog.lifecycle(db, "filing_remedy_failed", rule.name, detail)
       rescue
-        _ -> :ok
+        lifecycle_error ->
+          Logger.error(
+            "filing remedy failure event not recorded; request=#{request_id} " <>
+              safe_reason(lifecycle_error)
+          )
       end
 
       reraise error, __STACKTRACE__

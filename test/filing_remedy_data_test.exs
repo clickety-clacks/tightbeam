@@ -405,6 +405,47 @@ defmodule Tightbeam.FilingRemedyDataTest do
     assert length(remedy_wakes(ctx, "data-unrecorded-remedy")) == 1
   end
 
+  @tag data_rows: true
+  test "a failed remedy whose failure event is refused still fails with its own error", ctx do
+    load_law(ctx, remedy_rule("data-failed-remedy", "Review {decision_request_id}"))
+
+    request =
+      while_held(ctx, fn ->
+        request = file_request(ctx, "Fail without recording the failure?")
+
+        # A settled episode without producer identity cannot be resumed.
+        {:ok, _} =
+          DB.query(
+            ctx.db,
+            "INSERT INTO rail_remedy_episodes(statute,subject,status,producerKey,occurrence,rewakeCount,claimToken,openedAt) VALUES(?1,?2,'live',NULL,1,0,'test',1)",
+            ["data-failed-remedy", request.id]
+          )
+
+        :ok =
+          DB.execute(
+            ctx.db,
+            refuse("INSERT ON lifecycle_events WHEN NEW.kind='filing_remedy_failed'")
+          )
+
+        request
+      end)
+
+    id = occurrence_id("data-failed-remedy", request.id)
+    tap_log()
+    drain(ctx)
+
+    # The original failure is what the attempt counts.
+    assert [[2, _next_at, 1, 0]] = while_held(ctx, fn -> pending(ctx, id) end)
+    assert lifecycle_count(ctx, "filing_remedy_failed") == 0
+    log = logged()
+
+    assert log =~
+             "filing remedy failure event not recorded; request=#{request.id} " <>
+               "class=MatchError message=unrecognised"
+
+    assert log =~ "pending recognition failed"
+  end
+
   describe "saved statutes" do
     setup ctx do
       enable(:subtree_rules)
