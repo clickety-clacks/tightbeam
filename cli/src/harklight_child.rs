@@ -82,6 +82,17 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     if stopped.load(Ordering::SeqCst) || input.revents & libc::POLLHUP != 0 {
         return Ok(0);
     }
+
+    // The caller registers the port after the lock is acquired. The Agent
+    // must not run until that caller accepts responsibility for the child.
+    std::io::stdout()
+        .write_all(b"TIGHTBEAM_CHILD_READY\n")
+        .and_then(|_| std::io::stdout().flush())
+        .map_err(|error| error.to_string())?;
+    if !released.recv().unwrap_or(false) || stopped.load(Ordering::SeqCst) {
+        return Ok(0);
+    }
+
     let fd = lock.as_raw_fd();
     let mut command = Command::new(&args[3]);
     command
@@ -100,12 +111,6 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     let mut child = command.spawn().map_err(|e| e.to_string())?;
     *child_pid.lock().unwrap() = Some(child.id());
     if stopped.load(Ordering::SeqCst) {
-        let _ = child.kill();
-    }
-    let ready = std::io::stdout()
-        .write_all(b"TIGHTBEAM_CHILD_READY\n")
-        .and_then(|_| std::io::stdout().flush());
-    if ready.is_err() || !released.recv().unwrap_or(false) {
         let _ = child.kill();
     }
     let mut errors = child.stderr.take().unwrap();
