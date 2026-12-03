@@ -1108,14 +1108,16 @@ export PATH
         " ${raw##* }"
       )
 
+    # Parse the selector at script scope while keeping its PATH in the capture process.
     """
     exec 2>&1
     set -eu
     token=$(node -e '#{node_program}')
-    raw=$(
+    selected_codex_version() {
     #{catalog_selection(state, executable)}
     #{CodexCli.version_script(catalog_adapter(state))}
-    )
+    }
+    raw=$(selected_codex_version)
     exec #{curl}
     """
   end

@@ -2286,6 +2286,8 @@ defmodule Tightbeam.ModelCatalogTest do
       assert {[%{family: "gpt-5.6-sol"}], :fresh} = ModelCatalog.get(@host, "codex", catalog)
       assert ["sh", "-c", script] = probe_command!(:codex, :local)
       assert script =~ "codex_path=#{Support.shell_quote(codex_path)}"
+      assert script =~ "selected_codex_version() {"
+      assert script =~ "raw=$(selected_codex_version)"
       assert script =~ ~s("$CODEX_PATH" --version)
       refute script =~ "raw=$(codex --version)"
     end

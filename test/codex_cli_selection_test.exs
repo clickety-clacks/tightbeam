@@ -224,7 +224,11 @@ defmodule Tightbeam.CodexCliSelectionTest do
 
     state = %{base_dir: dir, host_name: host, options: %{db: db, sh: sh}}
 
-    for {override, selected} <- [{nil, native}, {pinned, pinned}, {"", bundle}] do
+    for {override, selected, version} <- [
+          {nil, native, "0.201.0"},
+          {pinned, pinned, "0.202.0"},
+          {"", bundle, "0.200.0"}
+        ] do
       if override != nil do
         assert {:ok, _} =
                  Placement.set_env_overlay(db, host, "codex", "CODEX_PATH", override, "test")
@@ -234,7 +238,22 @@ defmodule Tightbeam.CodexCliSelectionTest do
                Codex.fetch_catalog(Map.put(state, :credential_kind, :api_key))
 
       assert JSON.decode!(File.read!(marker)) == [selected, "app-server"]
+
+      File.rm!(marker)
+
+      assert {:ok, [%{family: "gpt-6-astra"}]} =
+               Codex.fetch_catalog(Map.put(state, :credential_kind, :subscription))
+
+      assert JSON.decode!(File.read!(marker)) == [selected, "--version"]
+      assert File.read!(request) =~ "client_version=#{version}"
+      File.rm!(request)
     end
+
+    # Auto-discovery can fall back only after the PATH engine fails.
+    assert %{removed: true} = Placement.unset_env_overlay(db, host, "codex", "CODEX_PATH")
+    File.rm!(Path.join(cli_bin, "codex"))
+    executable!(Path.join(cli_bin, "codex"), "#!/bin/sh\nexit 127\n")
+    File.rm!(marker)
 
     assert {:ok, [%{family: "gpt-6-astra"}]} =
              Codex.fetch_catalog(Map.put(state, :credential_kind, :subscription))
