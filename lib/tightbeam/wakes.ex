@@ -7662,6 +7662,10 @@ defmodule Tightbeam.Wakes do
         :duplicate ->
           {wake.wake_id, recipient, owner, marker}
 
+        :conflict ->
+          Logger.warning("undeliverable sender notice projection failed: conflict")
+          nil
+
         _ ->
           nil
       end
