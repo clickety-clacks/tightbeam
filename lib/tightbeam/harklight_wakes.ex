@@ -3722,13 +3722,33 @@ defmodule Tightbeam.HarklightWakes do
         pending_failures: Map.put(state.pending_failures, handle, evidence)
     }
 
-    if mode in [:retry, :fenced],
-      do: schedule_listener_retry(state, handle, 0, mode),
-      else: recover_worker(state, handle)
+    cond do
+      mode in [:retry, :fenced] ->
+        schedule_listener_retry(state, handle, 0, mode)
+
+      Map.has_key?(state.retry_waiters, handle) ->
+        project_pending_failure(state, handle, :manual_failure)
+
+      true ->
+        recover_worker(state, handle)
+    end
   end
 
-  defp resume_deferred_start(state, handle, {:read_failed, mode}),
-    do: schedule_listener_retry(state, handle, @feed_read_retry_delay, mode)
+  defp resume_deferred_start(state, handle, {:read_failed, mode}) do
+    state =
+      if mode in [:retry, :fenced] do
+        state
+      else
+        complete_retry_waiter(
+          state,
+          handle,
+          {:failed, "listener start failed without a recorded reason",
+           retry_waiter_started_for(state, handle)}
+        )
+      end
+
+    schedule_listener_retry(state, handle, @feed_read_retry_delay, mode)
+  end
 
   defp enqueue_feed(state, handle, :fenced),
     do: check_recovery(state, handle, :held, :check_held)

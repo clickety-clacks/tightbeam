@@ -8239,6 +8239,56 @@ defmodule Tightbeam.HarklightWakesTest do
     refute_received {:starting, _}
   end
 
+  test "a bulk retry settles when startup finds a saved terminal intent", %{db: db} do
+    parent = self()
+    listener = fn _, _, _ -> send(parent, :listener_launched) end
+
+    assert {:ok, _} =
+             DB.query(db, "UPDATE harklight_wake_handles SET state='complete' WHERE handle=?1", [
+               @handle
+             ])
+
+    manager = start_supervised!({HarklightWakes, db: db, listener: listener})
+    state = await_manager_state(manager, &is_nil(&1.restore_task))
+
+    assert {:ok, _} =
+             DB.query(db, "UPDATE harklight_wake_handles SET state='active' WHERE handle=?1", [
+               @handle
+             ])
+
+    proxy = start_supervised!({BlockedRetryMessagesDB, {db, self()}})
+    retry = Task.async(fn -> HarklightWakes.retry_command(proxy, %{params: %{all: true}}) end)
+    assert_receive :retry_messages_blocked, @manager_event_bound_ms
+
+    terminal = {:harklight_failure, {"listener_stopped", "identity_revoked"}, "listen", "revoked"}
+    HarklightFeedCustody.remember(state.custody_dir, @handle, {terminal, 123, true})
+    :ok = HarklightFeedCustody.retry_write(state.custody_dir, @handle)
+
+    # Queue admission and the bulk retry ahead of the worker's preparation reply.
+    retry_pid = retry.pid
+    1 = :erlang.trace(retry_pid, true, [:send])
+    :ok = :sys.suspend(manager, @manager_event_bound_ms)
+
+    try do
+      HarklightWakes.activate(@handle, false)
+      :ok = GenServer.call(proxy, :release, @manager_event_bound_ms)
+
+      assert_receive {:trace, ^retry_pid, :send, {:"$gen_call", _, {:retry_unlistened, @handle}},
+                      _},
+                     @manager_event_bound_ms
+    after
+      :ok = :sys.resume(manager, @manager_event_bound_ms)
+    end
+
+    assert %{counts: %{failed: 1}, results: [%{reason: reason}]} =
+             Task.await(retry, @manager_event_bound_ms)
+
+    assert reason =~ "identity_revoked"
+    assert {:ok, [[@handle]]} = DB.query(db, "SELECT handle FROM harklight_feed_stops")
+    refute Map.has_key?(:sys.get_state(manager, @manager_event_bound_ms).retry_waiters, @handle)
+    refute_received :listener_launched
+  end
+
   test "repeated same-ID loads and lane starts keep one filtered feed", %{
     db: db,
     session: session
