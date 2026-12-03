@@ -1487,9 +1487,26 @@ defmodule Tightbeam.HarklightWakes do
 
   def handle_info({:recovery_checked, handle, ref, decision}, state) do
     case Map.get(state.recovery_checks, handle) do
-      {^ref, _gate} ->
+      {^ref, _gate, :decide} ->
         state = %{state | recovery_checks: Map.delete(state.recovery_checks, handle)}
         {:noreply, apply_recovery_decision(state, handle, decision)}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({:failure_projected, handle, ref, result}, state) do
+    case Map.get(state.recovery_checks, handle) do
+      {^ref, _gate, {:project, action}} ->
+        state = %{state | recovery_checks: Map.delete(state.recovery_checks, handle)}
+        state = accept_failure_projection(state, handle, result)
+
+        if Map.has_key?(state.pending_failures, handle) do
+          {:noreply, schedule_listener_retry(state, handle, @feed_read_retry_delay, action)}
+        else
+          {:noreply, resume_after_projection(state, handle, action)}
+        end
 
       _ ->
         {:noreply, state}
@@ -1595,18 +1612,7 @@ defmodule Tightbeam.HarklightWakes do
       {_, ^token} ->
         state = %{state | retry_timers: Map.delete(state.retry_timers, handle)}
 
-        case action do
-          :recover ->
-            {:noreply, recover_worker(state, handle)}
-
-          mode ->
-            state = persist_feed_failure(state, handle)
-
-            if Map.has_key?(state.pending_failures, handle),
-              do:
-                {:noreply, schedule_listener_retry(state, handle, @feed_read_retry_delay, mode)},
-              else: {:noreply, start_worker(state, handle, mode)}
-        end
+        {:noreply, project_pending_failure(state, handle, action)}
 
       _ ->
         {:noreply, state}
@@ -1849,25 +1855,30 @@ defmodule Tightbeam.HarklightWakes do
   defp owner_restart_exhausted?(state, handle),
     do: Map.get(state.owner_crashes, handle, 0) > @owner_restart_limit
 
-  # Restart only after the preceding worker has exited.
-  defp recover_worker(state, handle) do
-    status = Map.get(state.failures, handle, "listener_terminated")
+  # Restart only after the preceding worker has exited and its failure is durable.
+  defp recover_worker(state, handle), do: project_pending_failure(state, handle, :recover)
 
-    state = persist_feed_failure(state, handle)
+  defp project_pending_failure(state, handle, action) do
+    case Map.fetch(state.pending_failures, handle) do
+      {:ok, evidence} ->
+        check_recovery(state, handle, {:project, action}, {:project_failure, evidence})
 
-    cond do
-      Map.has_key?(state.pending_failures, handle) ->
-        schedule_listener_retry(state, handle, @feed_read_retry_delay, :recover)
-
-      retryable_failure?(status) ->
-        recover_worker(state, handle, status)
-
-      true ->
-        state
+      :error ->
+        resume_after_projection(state, handle, action)
     end
   end
 
-  defp recover_worker(state, handle, status) do
+  defp resume_after_projection(state, handle, :recover) do
+    status = Map.get(state.failures, handle, "listener_terminated")
+
+    if retryable_failure?(status),
+      do: check_recovery(state, handle, :decide, {:check_retry, status}),
+      else: state
+  end
+
+  defp resume_after_projection(state, handle, mode), do: start_worker(state, handle, mode)
+
+  defp check_recovery(state, handle, phase, request) do
     if Map.has_key?(state.recovery_checks, handle) do
       state
     else
@@ -1875,8 +1886,8 @@ defmodule Tightbeam.HarklightWakes do
       gate = :atomics.new(1, [])
       check = make_ref()
 
-      send(pid, {:check_retry, check, status, gate})
-      %{state | recovery_checks: Map.put(state.recovery_checks, handle, {check, gate})}
+      send(pid, {request, check, gate})
+      %{state | recovery_checks: Map.put(state.recovery_checks, handle, {check, gate, phase})}
     end
   end
 
@@ -1890,6 +1901,7 @@ defmodule Tightbeam.HarklightWakes do
         settings =
           Map.take(state, [
             :db,
+            :custody_dir,
             :sustain_retries,
             :retry_delays,
             :retry_jitter,
@@ -1907,10 +1919,19 @@ defmodule Tightbeam.HarklightWakes do
 
   defp own_recovery(manager, settings, handle, recovery) do
     receive do
-      {:check_retry, ref, status, gate} ->
+      {{:check_retry, status}, ref, gate} ->
         if :atomics.get(gate, 1) == 0 do
           decision = recovery_decision(settings, handle, status, recovery.attempt, gate)
           send(manager, {:recovery_checked, handle, ref, decision})
+        end
+
+        own_recovery(manager, settings, handle, recovery)
+
+      {{:project_failure, evidence}, ref, gate} ->
+        if :atomics.get(gate, 1) == 0 do
+          FeedCustody.retry_write(settings.custody_dir, handle)
+          result = project_feed_failure(settings.db, handle, evidence, nil, gate)
+          send(manager, {:failure_projected, handle, ref, result})
         end
 
         own_recovery(manager, settings, handle, recovery)
@@ -1972,9 +1993,16 @@ defmodule Tightbeam.HarklightWakes do
       nil ->
         state
 
-      {_ref, gate} ->
+      {_ref, gate, phase} ->
         :atomics.put(gate, 1, 1)
-        apply_recovery_decision(state, handle, :defer)
+
+        action =
+          case phase do
+            :decide -> :recover
+            {:project, existing_action} -> existing_action
+          end
+
+        schedule_listener_retry(state, handle, @feed_read_retry_delay, action)
     end
   end
 
@@ -2115,9 +2143,10 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  defp project_feed_failure(db, handle, {status, at, ended?}, token \\ nil) do
+  defp project_feed_failure(db, handle, {status, at, ended?}, token \\ nil, gate \\ nil) do
     DB.refusable(fn ->
       DB.transaction(db, fn txn ->
+        if gate, do: verify_write_gate(gate)
         if token, do: FeedCustody.verify_launch_in_txn(txn, handle, token)
 
         projected =
@@ -2290,7 +2319,7 @@ defmodule Tightbeam.HarklightWakes do
   def terminate(reason, state) do
     if state.admission_timer, do: Process.cancel_timer(elem(state.admission_timer, 0))
     Enum.each(state.retry_timers, fn {_, {timer, _}} -> Process.cancel_timer(timer) end)
-    Enum.each(state.recovery_checks, fn {_, {_, gate}} -> :atomics.put(gate, 1, 1) end)
+    Enum.each(state.recovery_checks, fn {_, {_, gate, _}} -> :atomics.put(gate, 1, 1) end)
     Enum.each(state.recovery_owners, fn {_, {pid, _}} -> Process.exit(pid, :shutdown) end)
 
     Enum.each(state.pending_failures, fn {handle, _} ->
@@ -3476,7 +3505,7 @@ defmodule Tightbeam.HarklightWakes do
       {nil, _} ->
         state
 
-      {{_ref, gate}, checks} ->
+      {{_ref, gate, _phase}, checks} ->
         :atomics.put(gate, 1, 1)
         %{state | recovery_checks: checks}
     end
