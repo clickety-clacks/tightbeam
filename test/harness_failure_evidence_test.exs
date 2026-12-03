@@ -2,6 +2,7 @@ defmodule Tightbeam.HarnessFailureEvidenceTest do
   use Tightbeam.TestCase, async: false
 
   alias Tightbeam.Harness
+  alias Tightbeam.Harness.FailureEvidence
 
   @at DateTime.to_unix(~U[2025-08-14 23:00:00Z], :millisecond)
   @reset DateTime.to_unix(~U[2025-08-15 00:00:00Z], :millisecond)
@@ -13,6 +14,29 @@ defmodule Tightbeam.HarnessFailureEvidenceTest do
          |> File.read!()
          |> JSON.decode!()
          |> Map.fetch!("reason")
+
+  test "evidence retains its inspection fallback and logs unexpected encoding failures safely" do
+    malformed = %{[:private_evidence_key] => "private-evidence-value"}
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert FailureEvidence.evidence_text(malformed) ==
+                 inspect(malformed, limit: 50, printable_limit: 4_000)
+      end)
+
+    assert log =~ "Harness failure evidence JSON encoding failed: error ArgumentError"
+    refute log =~ "private_evidence_key"
+    refute log =~ "private-evidence-value"
+
+    native = {:task_crash, "fixture reason"}
+
+    quiet_log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert FailureEvidence.evidence_text(native) == inspect(native)
+      end)
+
+    refute quiet_log =~ "Harness failure evidence JSON encoding failed"
+  end
 
   test "captured Codex quota is authoritative only on its registered adapter" do
     for origin <- [:turn, :compactor] do

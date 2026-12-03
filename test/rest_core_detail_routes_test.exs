@@ -3831,8 +3831,13 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
       end
 
       faulted = %{ctx | opts: Keyword.put(ctx.opts, :core_detail_probe, probe)}
-      response = get(faulted, path)
+      {response, log} = ExUnit.CaptureLog.with_log(fn -> get(faulted, path) end)
       assert_error(response, 500, resource, "projection_invalid")
+
+      # The server log keeps the exception class and phase, not its message.
+      assert log =~ "state projection failed phase="
+      assert log =~ ~s(resource=#{inspect(resource)} error=ArgumentError)
+      refute log =~ "forced core-detail"
       assert_application_headers(response)
       refute response.resp_body =~ ~s("item":)
     end
@@ -5087,6 +5092,11 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     refused = get(ctx, path)
     assert refused.status == 500
     assert JSON.decode!(refused.resp_body)["error"]["code"] == "projection_invalid"
+
+    {refused_list, log} = ExUnit.CaptureLog.with_log(fn -> get(ctx, list_path) end)
+    assert refused_list.status == 500
+    assert JSON.decode!(refused_list.resp_body)["error"]["code"] == "projection_invalid"
+    assert log =~ ~s(state projection failed phase=attests_collection resource="attests")
   end
 
   test "B2 missing priority sidecar preserves configured and fallback defaults across reads and notices",
