@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File};
+use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -22,15 +23,50 @@ const DONE_MARKER: &str = "first-run-onboarding.done";
 
 pub(crate) fn pending() -> bool {
     let base = crate::base_dir::resolve();
-    let database = base.join("state.db");
-    base.join(DONE_MARKER)
-        .try_exists()
-        .is_ok_and(|exists| !exists)
-        && match database.try_exists() {
-            Ok(false) => true, // Setup may run the probe before the Gateway starts.
-            Ok(true) => tour_target(&database).ok().flatten().is_some(),
-            Err(_) => false,
+    let mut stderr = io::stderr();
+    match base.join(DONE_MARKER).try_exists() {
+        Ok(true) => return false,
+        Ok(false) => {}
+        Err(cause) => {
+            let _ = writeln!(
+                stderr,
+                "first-run probe: could not check completion marker ({:?}): {cause}",
+                cause.kind()
+            );
+            return false;
         }
+    }
+
+    let database = base.join("state.db");
+    match database.try_exists() {
+        Ok(false) => true, // Setup may run the probe before the Gateway starts.
+        Ok(true) => match tour_target(&database) {
+            Ok(target) => target.is_some(),
+            Err(cause) => {
+                if let Some(sqlite) = cause.sqlite_error() {
+                    let _ = writeln!(
+                        stderr,
+                        "first-run probe: could not read bootstrap receipt ({:?}): {sqlite}",
+                        sqlite.code
+                    );
+                } else {
+                    let _ = writeln!(
+                        stderr,
+                        "first-run probe: could not decode bootstrap receipt"
+                    );
+                }
+                false
+            }
+        },
+        Err(cause) => {
+            let _ = writeln!(
+                stderr,
+                "first-run probe: could not check database ({:?}): {cause}",
+                cause.kind()
+            );
+            false
+        }
+    }
 }
 
 // Read the bootstrap receipt from this installation's own DB. A role can be
