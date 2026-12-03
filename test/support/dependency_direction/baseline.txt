@@ -36,7 +36,6 @@ Tightbeam.AttestEvidence -> Tightbeam.FileEffectEvidence
 Tightbeam.AttestEvidence -> Tightbeam.OperationalEvidence
 Tightbeam.AttestEvidence -> Tightbeam.Rules
 Tightbeam.AttestFileCheck -> Tightbeam.Placement
-Tightbeam.ClientE2E.SimClient -> Tightbeam.CliCompatibility
 Tightbeam.CommandEdge.CredentialPark -> Tightbeam.Placement
 Tightbeam.ConditionFacts -> Tightbeam.Assignments
 Tightbeam.ConditionFacts -> Tightbeam.Firehose.Publisher

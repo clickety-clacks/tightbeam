@@ -12,7 +12,7 @@ mechanics='CODEX_HOME|CLAUDE_CONFIG_DIR|codex-acp|claude-agent-acp|auth\.json|\.
 identity='==[[:space:]]*:(claude|codex)|case[[:space:]]+([[:alnum:]_]+\.)?harness[[:space:]]+do|\[:claude,[[:space:]]*:codex\]|\[:codex,[[:space:]]*:claude\]|\["claude",[[:space:]]*"codex"\]|\["codex",[[:space:]]*"claude"\]|"(claude|codex)"|(^|[^[:alnum:]_:]):(claude|codex)([^[:alnum:]_]|$)'
 
 # Portable: grep -E / perl only — the test harness's System.cmd PATH carries no rg.
-if grep -RnE "$mechanics" lib \
+if grep -RnE "$mechanics" lib test/support/client_e2e.ex test/support/client_e2e \
   --exclude-dir=harness \
   --exclude-dir=pi_provider \
   --exclude=credentials.ex \
@@ -35,7 +35,7 @@ fi
 # credentials.ex owns the provider<->harness naming (same carve-out the
 # mechanics scan gives it: it IS the credential store, and the store's paths
 # are named per harness by definition).
-if grep -RnE "$identity" lib config \
+if grep -RnE "$identity" lib config test/support/client_e2e.ex test/support/client_e2e \
   --exclude-dir=harness \
   --exclude=credentials.ex \
   --exclude=rails.ex
