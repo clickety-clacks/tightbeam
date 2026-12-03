@@ -28,8 +28,13 @@ defmodule Tightbeam.RuleFactCatalog do
       `compatibilityNames`.
     * `row_reaction`: a top-level root of the row-reaction snapshot that a
       reaction expression may name.
-    * `memento`: a fixed memento fact and its `type`; parameterized memento
-      names resolve from their memento declarations (`Tightbeam.MementoFacts`).
+    * `memento`: a fixed memento fact (one that needs no configured memento
+      name), its `type` and the `provider` that computes it.
+
+  `providers` documents each provider by a description and the name patterns
+  it resolves. The memento provider also resolves names built from a
+  configured memento declaration; those are resolved from the declaration and
+  are not enumerated here.
     * `reminder`: a fact a reminder may name, with the `events` (assignment,
       work_item) whose snapshot carries it and optional `tags` (`list`,
       `people`).
@@ -66,9 +71,11 @@ defmodule Tightbeam.RuleFactCatalog do
     end
 
     defp document(%{"version" => @version, "facts" => facts} = document) when is_list(facts) do
-      with :ok <- only_fields(document, ~w(version facts), "document"),
+      with :ok <- only_fields(document, ~w(version providers facts), "document"),
+           {:ok, providers} <- providers(Map.get(document, "providers", %{})),
            {:ok, parsed} <- each_fact(facts),
-           :ok <- unique_paths(parsed) do
+           :ok <- unique_paths(parsed),
+           :ok <- known_providers(parsed, providers) do
         {:ok, parsed}
       end
     end
@@ -147,11 +154,12 @@ defmodule Tightbeam.RuleFactCatalog do
     end
 
     defp fact(%{"family" => "memento"} = spec, path) do
-      with :ok <- only_fields(spec, ~w(path family type), path),
-           :ok <- required_fields(spec, ~w(path family type), path),
+      with :ok <- only_fields(spec, ~w(path family type provider), path),
+           :ok <- required_fields(spec, ~w(path family type provider), path),
            :ok <- fact_path(spec["path"], path),
-           {:ok, type} <- type(spec["type"], "#{path} #{spec["path"]}.type") do
-        {:ok, %{path: spec["path"], family: :memento, type: type}}
+           {:ok, type} <- type(spec["type"], "#{path} #{spec["path"]}.type"),
+           :ok <- word(spec["provider"], "#{path} #{spec["path"]}.provider") do
+        {:ok, %{path: spec["path"], family: :memento, type: type, provider: spec["provider"]}}
       end
     end
 
@@ -160,6 +168,48 @@ defmodule Tightbeam.RuleFactCatalog do
 
     defp fact(spec, path) when is_map(spec), do: {:error, "#{path}: missing field(s) family"}
     defp fact(_spec, path), do: {:error, "#{path}: expected an object"}
+
+    # A provider resolves names the catalog does not enumerate; it is documented
+    # by a description and the name patterns it resolves.
+    defp providers(providers) when is_map(providers) do
+      providers
+      |> Enum.sort()
+      |> Enum.reduce_while({:ok, MapSet.new()}, fn {name, spec}, {:ok, acc} ->
+        case provider(name, spec, "providers.#{name}") do
+          :ok -> {:cont, {:ok, MapSet.put(acc, name)}}
+          error -> {:halt, error}
+        end
+      end)
+    end
+
+    defp providers(_providers), do: {:error, "providers: expected an object"}
+
+    defp provider(name, spec, path) when is_map(spec) do
+      with :ok <- word(name, path),
+           :ok <- only_fields(spec, ~w(description patterns), path),
+           :ok <- required_fields(spec, ~w(description patterns), path),
+           :ok <-
+             if(is_binary(spec["description"]) and String.trim(spec["description"]) != "",
+               do: :ok,
+               else: {:error, "#{path}.description: expected prose"}
+             ),
+           {:ok, patterns} <- strings(spec["patterns"], "#{path}.patterns") do
+        if patterns == [], do: {:error, "#{path}.patterns: name at least one"}, else: :ok
+      end
+    end
+
+    defp provider(_name, _spec, path), do: {:error, "#{path}: expected an object"}
+
+    defp known_providers(parsed, providers) do
+      case for(
+             %{provider: name} = fact <- parsed,
+             not MapSet.member?(providers, name),
+             do: fact.path
+           ) do
+        [] -> :ok
+        unknown -> {:error, "#{Enum.join(unknown, ", ")}: provider is not declared"}
+      end
+    end
 
     defp unique_paths(parsed) do
       repeated =
