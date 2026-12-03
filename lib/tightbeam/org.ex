@@ -1738,8 +1738,15 @@ defmodule Tightbeam.Org do
       {:ok, token, :clear} ->
         try do
           {:released, release.(prepare.())}
-        after
-          :ok = DB.end_reference_fence(db, token)
+        catch
+          kind, reason ->
+            stacktrace = __STACKTRACE__
+            end_release_fence(db, token, release_failure_class(kind, reason, stacktrace))
+            :erlang.raise(kind, reason, stacktrace)
+        else
+          {:released, result} = released ->
+            end_release_fence(db, token, release_result_class(result))
+            released
         end
 
       {:error, {:referenced, references}} ->
@@ -1749,6 +1756,41 @@ defmodule Tightbeam.Org do
         raise error
     end
   end
+
+  defp release_result_class({:marker_failed, _error}), do: :marker_failed
+  defp release_result_class({:denied, _marker, _error}), do: :denied
+  defp release_result_class(_), do: nil
+
+  defp end_release_fence(db, token, nil), do: :ok = DB.end_reference_fence(db, token)
+
+  defp end_release_fence(db, token, release_class) do
+    :ok = DB.end_reference_fence(db, token)
+  catch
+    kind, reason ->
+      stacktrace = __STACKTRACE__
+      require Logger
+
+      Logger.warning(
+        "release_archetypes: end_reference_fence failed " <>
+          "(cleanup=#{release_failure_class(kind, reason, stacktrace)}, release=#{release_class})"
+      )
+
+      :erlang.raise(kind, reason, stacktrace)
+  end
+
+  defp release_failure_class(:error, reason, stacktrace) do
+    case Exception.normalize(:error, reason, stacktrace) do
+      %{__exception__: true, __struct__: type} when is_atom(type) and type != ErlangError ->
+        if function_exported?(type, :exception, 1) and function_exported?(type, :message, 1),
+          do: type,
+          else: :error
+
+      _ ->
+        :error
+    end
+  end
+
+  defp release_failure_class(kind, _reason, _stacktrace), do: kind
 
   defp archetype_references_in_txn(txn, archetypes) do
     placeholders = Enum.map_join(archetypes, ",", fn _ -> "?" end)
