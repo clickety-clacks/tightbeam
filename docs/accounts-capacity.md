@@ -67,9 +67,7 @@ account returns HTTP 404.
 For live capacity, authenticate to [Firehose](firehose.md), subscribe, and
 wait for `subscription_ready` before reading a `refresh=cache` REST snapshot.
 Queue invalidations received during the snapshot and reconcile them with more
-cache-only reads. The relevant Firehose classes are `capacity.changed`,
-`provider_account.changed`, `provider_account.removed`,
-`account_serving.changed`, and `account_limit.changed`. A successful capacity
+cache-only reads. Subscribe to `capacity.changed`. A successful capacity
 read can advance the observation timestamp while usage percentages stay the
 same.
 

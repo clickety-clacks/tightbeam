@@ -77,10 +77,7 @@ fn serve_subscription(listener: &TcpListener, account: Option<&str>) -> WebSocke
         json!({"type":"auth_result", "success":true, "isAdmin":true}),
     );
     let mut subscribe = json!({"type":"subscribe", "protocolVersion":2, "subscriptionId":"capacity-watch",
-    "filters":{"classes":[
-        "capacity.changed","provider_account.changed","provider_account.removed",
-        "account_serving.changed","account_limit.changed"
-    ]}});
+    "filters":{"classes":["capacity.changed"]}});
     if let Some(account) = account {
         subscribe["filters"]["accountId"] = json!(account);
     }

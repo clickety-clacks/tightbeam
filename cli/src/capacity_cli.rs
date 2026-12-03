@@ -127,13 +127,7 @@ fn emit(text: &str) -> Result<(), String> {
 
 const SUBSCRIPTION_ID: &str = "capacity-watch";
 const PROTOCOL: u64 = 2;
-const WATCH_CLASSES: &[&str] = &[
-    "capacity.changed",
-    "provider_account.changed",
-    "provider_account.removed",
-    "account_serving.changed",
-    "account_limit.changed",
-];
+const CAPACITY_CHANGED: &str = "capacity.changed";
 
 type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 
@@ -196,7 +190,7 @@ fn open_watch(
         ));
     }
 
-    let mut filters = json!({"classes": WATCH_CLASSES});
+    let mut filters = json!({"classes": [CAPACITY_CHANGED]});
     if let Some(account) = account {
         filters["accountId"] = json!(account);
     }
@@ -283,10 +277,7 @@ fn watch(
                                 ));
                             }
                             seq += 1;
-                            if frame["class"]
-                                .as_str()
-                                .is_some_and(|class| WATCH_CLASSES.contains(&class))
-                            {
+                            if frame["class"] == CAPACITY_CHANGED {
                                 break;
                             }
                         }
