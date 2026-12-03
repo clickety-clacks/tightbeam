@@ -23,7 +23,7 @@ defmodule Tightbeam.RunningModel do
   use GenServer
   require Logger
 
-  alias Tightbeam.{AdapterCoordinator, DB, Org, ProviderAccounts}
+  alias Tightbeam.{AccountPointerResidency, AdapterCoordinator, DB, Org}
 
   @retry_cap_ms 5_000
 
@@ -270,7 +270,7 @@ defmodule Tightbeam.RunningModel do
   defp model_route(txn, session, pointer) do
     {harness, _, host} = key = Tightbeam.Gateway.adapter_key(session)
 
-    case ProviderAccounts.pointer_model_scope_in_txn(txn, pointer) do
+    case AccountPointerResidency.pointer_model_scope_in_txn(txn, pointer) do
       {"shared", report_after} -> {key, report_after}
       {account_slot, report_after} -> {{harness, account_slot, host}, report_after}
     end

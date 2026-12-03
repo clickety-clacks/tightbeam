@@ -1925,7 +1925,7 @@ defmodule Tightbeam.Org do
 
     if account_residency do
       :ok =
-        Tightbeam.ProviderAccounts.bind_pointer_in_txn(txn, current_pointer.id, account_residency)
+        Tightbeam.AccountPointerResidency.bind_pointer_in_txn(txn, current_pointer.id, account_residency)
     end
 
     # Loading the same conversation on a different account is a different
@@ -1934,8 +1934,8 @@ defmodule Tightbeam.Org do
     if previous_pointer &&
          (previous_pointer.harness_session_id != harness_session_id ||
             (not is_nil(session.running_model) &&
-               Tightbeam.ProviderAccounts.pointer_model_scope_in_txn(txn, previous_pointer) !=
-                 Tightbeam.ProviderAccounts.pointer_model_scope_in_txn(txn, current_pointer))) do
+               Tightbeam.AccountPointerResidency.pointer_model_scope_in_txn(txn, previous_pointer) !=
+                 Tightbeam.AccountPointerResidency.pointer_model_scope_in_txn(txn, current_pointer))) do
       mutate_session_in_txn(txn, session_key, fn ->
         Txn.q(
           txn,
