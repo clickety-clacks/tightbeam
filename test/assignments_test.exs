@@ -1451,6 +1451,8 @@ defmodule Tightbeam.AssignmentsTest do
       assert %{artifact_id: report_id, content_sha256: digest} =
                record.("report", "notes/result.txt", "Recorded findings")
 
+      assert is_binary(digest)
+
       assert %{artifact_id: file_id, content_sha256: file_digest} =
                record.("data", "notes/source.txt", "Source evidence")
 
