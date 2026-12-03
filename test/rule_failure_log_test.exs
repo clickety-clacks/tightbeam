@@ -389,11 +389,18 @@ defmodule Tightbeam.RuleFailureLogTest do
   end
 
   test "an exception evaluating refused-rule scope leaves the verb closed", ctx do
-    capture_log(fn ->
-      load_kungfu_rule(ctx, """
-      deny_when = [{ fact = "no.such.fact", op = "eq", value = "open" }]
-      """)
-    end)
+    load_log =
+      capture_log(fn ->
+        load_kungfu_rule(ctx, """
+        deny_when = [{ fact = "no.such.fact", op = "eq", value = "open" }]
+        """)
+      end)
+
+    assert load_log =~ "entry 1 unavailable: ArgumentError:"
+    assert %{unavailable_verbs: [%{verb: "work-item-reopen", reason: reason}]} = Rules.status()
+    assert reason =~ ~s(has unknown fact: "no.such.fact")
+    assert load_log =~ reason
+    refute reason =~ "ArgumentError"
 
     assert :ok = Rules.evaluate(ctx.db, call("work-item-reopen", %{}))
 

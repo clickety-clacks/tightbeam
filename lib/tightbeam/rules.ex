@@ -2394,7 +2394,7 @@ defmodule Tightbeam.Rules do
                 require Logger
 
                 Logger.warning(
-                  "rule #{path} entry #{ordinal} unavailable: #{Exception.message(error)}"
+                  "rule #{path} entry #{ordinal} unavailable: #{inspect(error.__struct__)}: #{Exception.message(error)}"
                 )
 
                 verb = if is_map(rule), do: Map.get(rule, "verb"), else: nil
