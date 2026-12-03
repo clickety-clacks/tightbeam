@@ -8,6 +8,13 @@ config :tightbeam, :ledger_callbacks,
   claim_account_trial: {Tightbeam.RateLimitReset, :claim_account_trial_in_txn},
   finish_account_trial: {Tightbeam.RateLimitReset, :finish_ledger_account_trial_in_txn}
 
+config :tightbeam, :account_fence_probe_callbacks,
+  probe: {Tightbeam.Harness.RecoveryProbe, :run_route},
+  release_circuit: {Tightbeam.AdapterCoordinator, :release_account_recovery_circuit},
+  route_parked?: {Tightbeam.HarnessProcess, :route_parked_in_txn?},
+  complete_park: {Tightbeam.HarnessProcess, :complete_proven_park_in_txn},
+  resume_queued: {Tightbeam.HarnessProcess, :resume_queued_in_txn}
+
 # Compaction uses the host's existing gateway ACP access. The selected model
 # must be offered in the exact host/harness catalog and cheaper than the source.
 config :tightbeam, :harness_switch_context_enabled, true

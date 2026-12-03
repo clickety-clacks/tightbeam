@@ -1,10 +1,11 @@
 defmodule Tightbeam.HarnessHealth.FenceProbe do
   @moduledoc false
 
-  alias Tightbeam.{AccountSelection, DB, EventLog, Harness, HarnessProcess, Id, Wakes}
+  alias Tightbeam.{AccountSelection, DB, EventLog, Id, Wakes}
   alias Tightbeam.DB.Txn
-  alias Tightbeam.Harness.RecoveryProbe
   alias Tightbeam.HarnessHealth.{RecoverySchedule, RecoveryScheduler}
+
+  @callbacks Application.compile_env!(:tightbeam, :account_fence_probe_callbacks)
 
   @candidates """
   SELECT account.id,account.slot,account.rowVersion,account.harness,account.host,
@@ -71,12 +72,7 @@ defmodule Tightbeam.HarnessHealth.FenceProbe do
              DB.owed_work()
 
              {outcome, _excerpt} =
-               RecoveryProbe.run_route(
-                 base_dir,
-                 db,
-                 check.route,
-                 RecoverySchedule.probe_timeout_ms()
-               )
+               callback(:probe, [base_dir, db, check.route, RecoverySchedule.probe_timeout_ms()])
 
              finish(db, check, outcome)
            end) do
@@ -135,10 +131,7 @@ defmodule Tightbeam.HarnessHealth.FenceProbe do
     if result == :released or match?({:released, _}, result) do
       route = check.route
 
-      Tightbeam.AdapterCoordinator.release_recovered_circuit(
-        Tightbeam.AdapterCoordinator,
-        {Harness.parse!(route["harness"]).id(), route["sharedAccount"], route["host"]}
-      )
+      callback(:release_circuit, [route])
 
       case result do
         {:released, correlation} ->
@@ -154,7 +147,7 @@ defmodule Tightbeam.HarnessHealth.FenceProbe do
 
   def finish_in_txn(txn, check, outcome, now) do
     %{"accountId" => account_id, "harness" => harness, "host" => host} = check.route
-    key = {Harness.parse!(harness).id(), "shared", host}
+    key = {harness, "shared", host}
 
     Txn.q(txn, "DELETE FROM account_fence_probe_runs WHERE accountId=?1 AND token=?2", [
       account_id,
@@ -188,8 +181,8 @@ defmodule Tightbeam.HarnessHealth.FenceProbe do
             now
           )
 
-        :ok = HarnessProcess.complete_proven_park_in_txn(txn, key)
-        :ok = HarnessProcess.resume_queued_in_txn(txn, harness, host)
+        :ok = callback(:complete_park, [txn, key])
+        :ok = callback(:resume_queued, [txn, harness, host])
         if correlation, do: {:released, correlation}, else: :released
       else
         :held
@@ -199,10 +192,15 @@ defmodule Tightbeam.HarnessHealth.FenceProbe do
     end
   end
 
+  defp callback(key, args) do
+    {module, function} = Keyword.fetch!(@callbacks, key)
+    apply(module, function, args)
+  end
+
   defp valid_proof?(txn, check, key) do
     route = check.route
 
-    HarnessProcess.route_parked_in_txn?(txn, key) and
+    callback(:route_parked?, [txn, key]) and
       Tightbeam.HarnessRouteCustody.route_settled_in_txn?(txn, route["harness"], route["host"]) and
       Txn.q(
         txn,

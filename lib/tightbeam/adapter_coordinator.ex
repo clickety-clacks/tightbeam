@@ -260,6 +260,15 @@ defmodule Tightbeam.AdapterCoordinator do
     :ok
   end
 
+  @doc false
+  def release_account_recovery_circuit(%{
+        "harness" => harness,
+        "sharedAccount" => slot,
+        "host" => host
+      }) do
+    release_recovered_circuit(__MODULE__, {Tightbeam.Harness.parse!(harness).id(), slot, host})
+  end
+
   @doc "Clear an open adapter circuit after a real recovery probe succeeds."
   def release_recovered_circuit(server \\ __MODULE__, key) do
     GenServer.call(server, {:release_recovered_circuit, key})
