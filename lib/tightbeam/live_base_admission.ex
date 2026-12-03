@@ -78,7 +78,8 @@ defmodule Tightbeam.LiveBaseAdmission do
 
     files = payload_files!(previous.payload_root)
 
-    manifest = observed_manifest!(previous.payload_root, files)
+    {manifest, diagnostic} = observed_manifest!(previous.payload_root, files)
+    if diagnostic, do: warn_manifest(diagnostic)
 
     unless files == previous.files and manifest.identity == previous.identity and
              manifest.status == previous.manifest_status and
@@ -112,18 +113,24 @@ defmodule Tightbeam.LiveBaseAdmission do
     base = canonical!(Path.expand(base))
     payload = canonical!(Keyword.fetch!(options, :payload_root))
     files = payload_files!(payload)
-    manifest = observed_manifest!(payload, files)
+    {manifest, diagnostic} = observed_manifest!(payload, files)
 
     # Reread the payload after the first observation: a set that changed under
     # us is dirt to report, not a race to serialize away.
     observed = payload_files!(payload)
-    current_manifest = observed_manifest!(payload, observed)
+    {current_manifest, current_diagnostic} = observed_manifest!(payload, observed)
 
-    unless observed == files and current_manifest == manifest,
-      do: refuse!("payload changed during admission")
+    unless observed == files and current_manifest == manifest do
+      if diagnostic, do: warn_manifest(diagnostic)
 
-    if warn_unverified? and manifest.status == :unverified do
-      Logger.warning("build identity could not be verified from build-manifest.json")
+      if current_diagnostic && current_diagnostic != diagnostic,
+        do: warn_manifest(current_diagnostic)
+
+      refuse!("payload changed during admission")
+    end
+
+    if diagnostic || (warn_unverified? and manifest.status == :unverified) do
+      warn_manifest(diagnostic)
     end
 
     identity = manifest.identity
@@ -252,14 +259,20 @@ defmodule Tightbeam.LiveBaseAdmission do
           {:ok, manifest} ->
             case LiveBaseGuard.verify_manifest(manifest, files) do
               {:ok, identity} ->
-                %{status: :verified, identity: identity, observation: observation, problem: nil}
+                {%{status: :verified, identity: identity, observation: observation, problem: nil},
+                 nil}
 
-              {:error, _reason} ->
-                unverified_manifest(actual, observation, :mismatch)
+              {:error, reason} ->
+                unverified_manifest(
+                  actual,
+                  observation,
+                  :mismatch,
+                  verification_diagnostic(reason)
+                )
             end
 
-          {:error, _reason} ->
-            unverified_manifest(actual, observation, :mismatch)
+          {:error, reason} ->
+            unverified_manifest(actual, observation, :mismatch, decode_diagnostic(reason))
         end
 
       {:error, reason} ->
@@ -267,8 +280,33 @@ defmodule Tightbeam.LiveBaseAdmission do
     end
   end
 
-  defp unverified_manifest(identity, observation, problem) do
-    %{status: :unverified, identity: identity, observation: observation, problem: problem}
+  defp verification_diagnostic(%{code: "payload_manifest_mismatch"}),
+    do: "payload_manifest_mismatch"
+
+  defp verification_diagnostic(%{code: "invalid_payload_files"}), do: "invalid_payload_files"
+  defp verification_diagnostic(_reason), do: "manifest_verification_failed"
+
+  defp decode_diagnostic({:unexpected_end, _offset}), do: "manifest_json_unexpected_end"
+  defp decode_diagnostic({:invalid_byte, _offset, _byte}), do: "manifest_json_invalid_byte"
+
+  defp decode_diagnostic({:unexpected_sequence, _offset, _bytes}),
+    do: "manifest_json_unexpected_sequence"
+
+  defp decode_diagnostic(_reason), do: "invalid_manifest_json"
+
+  defp unverified_manifest(identity, observation, problem, diagnostic \\ nil) do
+    {%{status: :unverified, identity: identity, observation: observation, problem: problem},
+     diagnostic}
+  end
+
+  defp warn_manifest(nil) do
+    Logger.warning("build identity could not be verified from build-manifest.json")
+  end
+
+  defp warn_manifest(diagnostic) do
+    Logger.warning(
+      "build identity could not be verified from build-manifest.json (#{diagnostic})"
+    )
   end
 
   defp digest(bytes), do: :crypto.hash(:sha256, bytes) |> Base.encode16(case: :lower)

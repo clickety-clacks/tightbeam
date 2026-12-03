@@ -505,8 +505,31 @@ defmodule Tightbeam.LiveBaseAdmissionTest do
         end)
 
       assert_warning_once(log)
+      assert log =~ "payload_manifest_mismatch"
       refute File.exists?(ctx.base)
     end
+  end
+
+  test "invalid manifest JSON reports the safe decoder cause and preserves fresh admission",
+       ctx do
+    manifest_path = Path.join(ctx.payload, "build-manifest.json")
+    private_content = "synthetic-private-manifest-content"
+    File.write!(manifest_path, ~s({"private":"#{private_content}"))
+
+    log =
+      capture_log(fn ->
+        admission = LiveBaseAdmission.prepare!(ctx.base, ctx.options)
+        assert admission.stamp == :fresh
+        assert admission.manifest_status == :unverified
+        assert admission.manifest_problem == :mismatch
+        assert admission.identity == ctx.identity
+      end)
+
+    assert_warning_once(log)
+    assert log =~ "manifest_json_unexpected_end"
+    refute log =~ private_content
+    refute log =~ manifest_path
+    refute File.exists?(ctx.base)
   end
 
   test "unknown schema refuses read-only without changing database inventory", ctx do
