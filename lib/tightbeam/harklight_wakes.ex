@@ -1423,6 +1423,7 @@ defmodule Tightbeam.HarklightWakes do
        db: Keyword.get(opts, :db, DB),
        child_opts: child_opts,
        custody_dir: custody_dir,
+       restore_task: nil,
        launch_owners: %{},
        listener:
          Keyword.get(opts, :listener, fn manager, handle, _vendor_id ->
@@ -1467,50 +1468,18 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   @impl true
-  def handle_info(:restore, state) do
-    with {:ok, rows} <-
-           DB.query(
-             state.db,
-             """
-             SELECT h.handle,#{choice_sql()},
-               s.handle IS NOT NULL OR p.handle IS NOT NULL,h.lastError
-             FROM harklight_wake_handles h
-             LEFT JOIN harklight_feed_stops s ON s.handle=h.handle
-             LEFT JOIN harklight_feed_pauses p ON p.handle=h.handle
-             WHERE h.state IN ('active','unavailable')
-             ORDER BY h.createdAt,h.handle
-             """
-           ),
-         {:ok, outages} <- Outage.pending(state.db) do
-      # A recovery gathered before a restart is still told.
-      state = arm_recoveries(state)
+  def handle_info(:restore, %{db: db, restore_task: nil} = state) do
+    task = Task.async(fn -> read_restore(db) end)
+    {:noreply, %{state | restore_task: task.ref}}
+  end
 
-      # Nothing recovers a held conversation, so its outage is not announced.
-      rows =
-        Enum.map(rows, fn [handle, choice, recorded, last_error] ->
-          {handle, HarklightHoldReason.from_record(choice, recorded, last_error), recorded}
-        end)
+  def handle_info({ref, result}, %{restore_task: ref} = state) when is_reference(ref) do
+    Process.demonitor(ref, [:flush])
+    state = %{state | restore_task: nil}
 
-      held = for {handle, hold, _} <- rows, hold != nil, into: MapSet.new(), do: handle
-
-      state =
-        outages
-        |> Enum.reject(&MapSet.member?(held, hd(&1)))
-        |> Enum.reduce(state, &arm_outage(&2, &1))
-
-      state =
-        rows
-        |> Enum.sort_by(fn {_, hold, _} -> hold != nil end)
-        |> Enum.reduce(state, fn {handle, hold, recorded}, acc ->
-          mode = if hold && recorded == 1, do: :fenced, else: :startup
-          start_worker(acc, handle, mode)
-        end)
-
-      {:noreply, state}
-    else
-      {:error, _} ->
-        Process.send_after(self(), :restore, @feed_read_retry_delay)
-        {:noreply, state}
+    case result do
+      {:ok, rows, outages} -> restore_conversations(state, rows, outages)
+      {:error, _} -> retry_restore(state)
     end
   end
 
@@ -1566,6 +1535,9 @@ defmodule Tightbeam.HarklightWakes do
       {:noreply, state}
     end
   end
+
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{restore_task: ref} = state),
+    do: retry_restore(state)
 
   def handle_info({:DOWN, ref, :process, _pid, _reason}, state) do
     case Map.pop(state.gone_tasks, ref) do
@@ -1652,6 +1624,58 @@ defmodule Tightbeam.HarklightWakes do
   # DOWN owns worker bookkeeping. Linked exits also shut down the worker
   # when its manager crashes.
   def handle_info({:EXIT, _pid, _reason}, state), do: {:noreply, state}
+
+  defp read_restore(db) do
+    with {:ok, rows} <-
+           DB.query(
+             db,
+             """
+             SELECT h.handle,#{choice_sql()},
+               s.handle IS NOT NULL OR p.handle IS NOT NULL,h.lastError
+             FROM harklight_wake_handles h
+             LEFT JOIN harklight_feed_stops s ON s.handle=h.handle
+             LEFT JOIN harklight_feed_pauses p ON p.handle=h.handle
+             WHERE h.state IN ('active','unavailable')
+             ORDER BY h.createdAt,h.handle
+             """
+           ),
+         {:ok, outages} <- Outage.pending(db) do
+      {:ok, rows, outages}
+    end
+  end
+
+  defp restore_conversations(state, rows, outages) do
+    # A recovery gathered before a restart is still told.
+    state = arm_recoveries(state)
+
+    # Nothing recovers a held conversation, so its outage is not announced.
+    rows =
+      Enum.map(rows, fn [handle, choice, recorded, last_error] ->
+        {handle, HarklightHoldReason.from_record(choice, recorded, last_error), recorded}
+      end)
+
+    held = for {handle, hold, _} <- rows, hold != nil, into: MapSet.new(), do: handle
+
+    state =
+      outages
+      |> Enum.reject(&MapSet.member?(held, hd(&1)))
+      |> Enum.reduce(state, &arm_outage(&2, &1))
+
+    state =
+      rows
+      |> Enum.sort_by(fn {_, hold, _} -> hold != nil end)
+      |> Enum.reduce(state, fn {handle, hold, recorded}, acc ->
+        mode = if hold && recorded == 1, do: :fenced, else: :startup
+        start_worker(acc, handle, mode)
+      end)
+
+    {:noreply, state}
+  end
+
+  defp retry_restore(state) do
+    Process.send_after(self(), :restore, @feed_read_retry_delay)
+    {:noreply, %{state | restore_task: nil}}
+  end
 
   defp worker_down(state, ref) do
     case Map.pop(state.refs, ref) do
