@@ -2,6 +2,12 @@ import Config
 
 config :tightbeam, :escalation_decision_deadline_ms, 86_400_000
 
+config :tightbeam, :ledger_callbacks,
+  decorate_prompt: {Tightbeam.HarklightLifecycle, :decorate_turn_in_txn},
+  measure_finish: {Tightbeam.HolderProd.TurnFinishMetrics, :measure},
+  claim_account_trial: {Tightbeam.RateLimitReset, :claim_account_trial_in_txn},
+  finish_account_trial: {Tightbeam.RateLimitReset, :finish_ledger_account_trial_in_txn}
+
 # Compaction uses the host's existing gateway ACP access. The selected model
 # must be offered in the exact host/harness catalog and cheaper than the source.
 config :tightbeam, :harness_switch_context_enabled, true

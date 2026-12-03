@@ -271,6 +271,14 @@ defmodule Tightbeam.RateLimitReset do
       []
   end
 
+  def finish_ledger_account_trial_in_txn(txn, turn_seq, terminal, enabled?, at) do
+    if enabled? or (terminal == "failed_unknown" and account_trials_available?(txn)) do
+      finish_account_trial_in_txn(txn, turn_seq, terminal == "delivered", at)
+    end
+
+    :ok
+  end
+
   def finish_account_trial_in_txn(txn, turn_seq, succeeded?, at) do
     case Txn.q(
            txn,

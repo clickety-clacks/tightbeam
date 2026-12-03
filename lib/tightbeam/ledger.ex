@@ -21,7 +21,7 @@ defmodule Tightbeam.Ledger do
   alias Tightbeam.TurnLifecycle
   alias Tightbeam.DB.Txn
   alias Tightbeam.Firehose.Publisher
-  alias Tightbeam.HolderProd.TurnFinishMetrics
+  @default_callbacks Application.compile_env!(:tightbeam, :ledger_callbacks)
 
   require Logger
 
@@ -784,11 +784,11 @@ defmodule Tightbeam.Ledger do
                     if is_tuple(route) do
                       {account_id, _slot, _signed_in_at} = route
                       Txn.q(txn, "UPDATE turns SET accountId = ?2 WHERE seq = ?1", [seq, account_id])
-                      Tightbeam.RateLimitReset.claim_account_trial_in_txn(txn, account_id, seq)
+                      ledger_callback(:claim_account_trial, [txn, account_id, seq])
                     end
 
                     decorated_prompt =
-                      Tightbeam.HarklightLifecycle.decorate_turn_in_txn(txn, wake_id, prompt)
+                      ledger_callback(:decorate_prompt, [txn, wake_id, prompt])
 
                     if decorated_prompt != prompt do
                       Txn.q(txn, "UPDATE turns SET prompt=?2 WHERE seq=?1", [
@@ -1375,8 +1375,10 @@ defmodule Tightbeam.Ledger do
   @spec finish(db(), integer(), terminal(), String.t() | nil) :: :ok | :already_terminal
   def finish(db \\ Tightbeam.DB, seq, terminal, error \\ nil, opts \\ [])
       when terminal in ~w(delivered canceled failed failed_unknown) do
+    {measurer, measure} = ledger_callback!(:measure_finish)
+
     won =
-      TurnFinishMetrics.measure(db, fn ->
+      apply(measurer, measure, [db, fn ->
         {:ok, won} =
           DB.transaction_then(
             db,
@@ -1388,7 +1390,7 @@ defmodule Tightbeam.Ledger do
           )
 
         won
-      end)
+      end])
 
     if won, do: :ok, else: :already_terminal
   end
@@ -2119,18 +2121,29 @@ defmodule Tightbeam.Ledger do
     Tightbeam.PathNotes.terminal_in_txn(txn, seq)
   end
 
+  defp ledger_callback!(name) do
+    :tightbeam
+    |> Application.get_env(:ledger_callbacks, @default_callbacks)
+    |> Keyword.fetch!(name)
+  end
+
+  defp ledger_callback(name, args) do
+    {module, function} = ledger_callback!(name)
+    apply(module, function, args)
+  end
+
   defp append_terminal_in_txn(txn, seq, terminal, opts) do
     opts = Map.new(opts)
     detail = %{v: 1, status: terminal}
 
-    if opts[:provider_accounts_enabled] == true or
-         (terminal == "failed_unknown" and Tightbeam.RateLimitReset.account_trials_available?(txn)) do
-      Tightbeam.RateLimitReset.finish_account_trial_in_txn(
+    if opts[:provider_accounts_enabled] == true or terminal == "failed_unknown" do
+      ledger_callback(:finish_account_trial, [
         txn,
         seq,
-        terminal == "delivered",
+        terminal,
+        opts[:provider_accounts_enabled] == true,
         System.system_time(:millisecond)
-      )
+      ])
     end
 
     detail =
