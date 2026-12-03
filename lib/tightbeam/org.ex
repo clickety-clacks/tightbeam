@@ -25,37 +25,14 @@ defmodule Tightbeam.Org do
 
   @doc "Current lineage parent, with immutable spawning provenance as the fallback."
   def current_parent(db, session_key) do
-    case DB.query(db, "SELECT #{current_parent_sql("s")} FROM sessions s WHERE s.sessionKey=?1", [
-           session_key
-         ]) do
+    case SessionStore.query_current_parent(db, session_key) do
       {:ok, [[parent]]} -> parent
       {:ok, []} -> nil
     end
   end
 
   @doc false
-  # SQL consumers (including recursive authority queries) use the same resolver.
-  # The alias is source-owned SQL, never caller input.
-  # Keep eventSeq order within each history; writers use createdAt strictly after
-  # both histories so their latest entries can be compared across the two tables.
-  def current_parent_sql(session_alias) do
-    key = "#{session_alias}.sessionKey"
-
-    "COALESCE((CASE WHEN EXISTS (" <>
-      "SELECT 1 FROM session_retirement_parent_moves rm " <>
-      "WHERE rm.childSessionKey=#{key}) THEN CASE WHEN " <>
-      "COALESCE((SELECT rp.createdAt FROM session_reparent_events rp " <>
-      "WHERE rp.childSessionKey=#{key} ORDER BY rp.eventSeq DESC LIMIT 1), -1) > " <>
-      "(SELECT rm.createdAt FROM session_retirement_parent_moves rm " <>
-      "WHERE rm.childSessionKey=#{key} ORDER BY rm.eventSeq DESC LIMIT 1) THEN " <>
-      "(SELECT rp.newCurrentParentSessionKey FROM session_reparent_events rp " <>
-      "WHERE rp.childSessionKey=#{key} ORDER BY rp.eventSeq DESC LIMIT 1) ELSE " <>
-      "(SELECT rm.newCurrentParentSessionKey FROM session_retirement_parent_moves rm " <>
-      "WHERE rm.childSessionKey=#{key} ORDER BY rm.eventSeq DESC LIMIT 1) END ELSE " <>
-      "(SELECT rp.newCurrentParentSessionKey FROM session_reparent_events rp " <>
-      "WHERE rp.childSessionKey=#{key} ORDER BY rp.eventSeq DESC LIMIT 1) END), " <>
-      "#{session_alias}.spawnedBy)"
-  end
+  defdelegate current_parent_sql(session_alias), to: SessionStore
 
   @doc false
   # Historical schema migrations keep the predecessor trigger byte shape; the
@@ -158,26 +135,14 @@ defmodule Tightbeam.Org do
   This projection never changes `spawned_by`, `owner_user_id`, or `current_parent`.
   """
   def topology_parent(db, session_key) do
-    case DB.query(
-           db,
-           "SELECT #{topology_parent_sql("s")} FROM sessions s WHERE s.sessionKey=?1",
-           [
-             session_key
-           ]
-         ) do
+    case SessionStore.query_topology_parent(db, session_key) do
       {:ok, [[parent]]} -> parent
       {:ok, []} -> nil
     end
   end
 
   @doc false
-  # Source-owned alias only, as with current_parent_sql/1. No duplicate stored edge.
-  def topology_parent_sql(session_alias) do
-    main = "('agent:main:clawline:' || #{session_alias}.ownerUserId || ':main')"
-
-    "CASE WHEN #{session_alias}.sessionKey = #{main} THEN NULL " <>
-      "ELSE COALESCE(#{current_parent_sql(session_alias)}, #{main}) END"
-  end
+  defdelegate topology_parent_sql(session_alias), to: SessionStore
 
   @type db :: GenServer.server()
 
