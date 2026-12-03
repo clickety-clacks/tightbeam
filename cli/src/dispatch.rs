@@ -636,7 +636,6 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
                 string_field("harklightSession", session),
                 string_field("senderId", sender_id),
                 string_field("title", title),
-                string_field("messageType", message_type),
                 format!("\"reply\":{}", reply),
                 format!(
                     "\"choices\":{}",
@@ -647,6 +646,9 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
                     serde_json::to_string(files).expect("files are JSON serializable")
                 ),
             ];
+            if let Some(value) = message_type {
+                params.push(string_field("messageType", value));
+            }
             if let Some(value) = body {
                 params.push(string_field("body", value));
             }
@@ -5380,13 +5382,29 @@ mod tests {
             "dr_12345678-1234-4234-8234-123456789abc",
             "--choices-json",
             r#"["Yes"]"#,
+            "--reply",
+            "--kind",
+            "blocker",
+            "--importance",
+            "high",
+            "--progress",
+            "42",
+            "--progress-stage",
+            "Verification",
+            "--progress-note",
+            "Focused tests",
         ]))
         .unwrap();
         assert_eq!(request["verb"], "harklight-send");
         assert_eq!(request["params"]["harklightSession"], "new");
         assert_eq!(request["params"]["senderId"], "sender");
         assert_eq!(request["params"]["messageType"], "request");
-        assert_eq!(request["params"]["reply"], false);
+        assert_eq!(request["params"]["reply"], true);
+        assert_eq!(request["params"]["messageKind"], "blocker");
+        assert_eq!(request["params"]["importance"], "high");
+        assert_eq!(request["params"]["progress"], 42);
+        assert_eq!(request["params"]["progressStage"], "Verification");
+        assert_eq!(request["params"]["progressNote"], "Focused tests");
         assert_eq!(
             request["params"]["decisionRequestId"],
             "dr_12345678-1234-4234-8234-123456789abc"
