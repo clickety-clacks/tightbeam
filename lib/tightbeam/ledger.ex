@@ -1557,7 +1557,10 @@ defmodule Tightbeam.Ledger do
         recover_running_turn(db, "seq = ?1", [seq], retry_interrupted_notices?)
       rescue
         error ->
-          Logger.warning("turn #{seq} recovery unresolved: #{Exception.message(error)}")
+          Logger.warning(
+            "turn #{seq} recovery unresolved: #{Tightbeam.ErrorDiagnostic.log_summary(:error, error)}"
+          )
+
           []
       end
     end)
