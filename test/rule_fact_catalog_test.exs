@@ -181,6 +181,16 @@ defmodule Tightbeam.RuleFactCatalogTest do
     assert MapSet.new(RuleFactCatalog.tagged("archetype")) == @replaced_archetype_facts
   end
 
+  # The compute_fact guard that read these from the wait context.
+  @replaced_wait_context_guard ~w(wait.obligation_matches wait.admitted wait.after_turn_eligible
+                      wait.coverage_valid wait.continuation_state wait.recognized
+                      wait.declaration_complete wait.verification_accountable
+                      wait.verification_state resolver.open resolver.owed_by_other)
+
+  test "the derived wait-context facts equal the guard they replaced, in order" do
+    assert RuleFactCatalog.sourced("wait_context") == @replaced_wait_context_guard
+  end
+
   test "the derived row-commit domains and transition contracts equal the ones they replaced" do
     assert RuleFactCatalog.row_commit_domains() == @replaced_row_commit_fact_domains
     assert RuleFactCatalog.transition_contracts() == @replaced_predicate_transition_contracts
