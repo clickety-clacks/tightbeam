@@ -7,7 +7,7 @@ defmodule Tightbeam.ProviderAccounts do
   alias Tightbeam.{DB, Id, Schema}
   alias Tightbeam.DB.Txn
 
-  def enabled?, do: Application.get_env(:tightbeam, :provider_accounts_enabled, false) == true
+  def enabled?, do: Tightbeam.FeatureFlags.read(:provider_accounts_enabled) == true
 
   @shape "provider-accounts-v1"
   @account_fields ~w(id host provider harness label kind slot loginState loginReason identityKey identityReason enabled signedInAt updatedAt rowVersion)

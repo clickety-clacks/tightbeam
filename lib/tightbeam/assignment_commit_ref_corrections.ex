@@ -725,7 +725,7 @@ defmodule Tightbeam.AssignmentCommitRefCorrections do
 
   defp run_git(db, host, path, args) do
     base_dir =
-      Application.get_env(:tightbeam, :base_dir, Path.join(System.user_home!(), ".tightbeam"))
+      Tightbeam.BaseDir.configured()
 
     case Placement.hosts(base_dir, db)[host] do
       %{ssh: nil} ->

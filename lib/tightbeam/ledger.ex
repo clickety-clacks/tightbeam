@@ -17,7 +17,7 @@ defmodule Tightbeam.Ledger do
   - No automatic retries: `failed_unknown` is terminal; nothing here re-sends.
   """
 
-  alias Tightbeam.{DB, HarnessHealth, Org, QueuedMessageSuppression}
+  alias Tightbeam.{DB, FeatureFlags, HarnessHealth, Org, QueuedMessageSuppression}
   alias Tightbeam.TurnLifecycle
   alias Tightbeam.DB.Txn
   alias Tightbeam.Firehose.Publisher
@@ -219,6 +219,16 @@ defmodule Tightbeam.Ledger do
       )
 
       [[seq]] = Txn.q(txn, "SELECT last_insert_rowid()")
+
+      if FeatureFlags.antigravity_interactive?() and attrs[:direct_device_post] == true and
+           is_nil(attrs[:wake_id]) and trigger_source == "human" do
+        Tightbeam.EventLog.lifecycle_in_txn(
+          txn,
+          "turn_direct_device_post",
+          Integer.to_string(seq),
+          nil
+        )
+      end
 
       if Tightbeam.Ephemeral.available?(txn),
         do:
@@ -737,11 +747,24 @@ defmodule Tightbeam.Ledger do
                   )
 
                   if Txn.changes(txn) == 1 do
-                    [[seq, message_id, origin, prompt, wake_id]] =
+                    [
+                      [
+                        seq,
+                        message_id,
+                        origin,
+                        prompt,
+                        wake_id,
+                        trigger_source,
+                        assignment_id,
+                        job_ref,
+                        request_ref
+                      ]
+                    ] =
                       Txn.q(
                         txn,
                         """
-                          SELECT seq, messageId, origin, prompt, wakeId FROM turns
+                          SELECT seq, messageId, origin, prompt, wakeId, triggerSource, assignmentId,
+                                 jobRef, requestRef FROM turns
                           WHERE sessionKey = ?1 AND status = 'running'
                             AND status IN ('queued','running')
                         """,
@@ -818,6 +841,18 @@ defmodule Tightbeam.Ledger do
                        origin: origin,
                        prompt: prompt,
                        wake_id: wake_id,
+                       direct_device_post:
+                         FeatureFlags.antigravity_interactive?() and is_nil(retry_target) and
+                           elem(selected_mind, 3) == "antigravity" and
+                           Txn.q(
+                             txn,
+                             "SELECT 1 FROM lifecycle_events WHERE kind='turn_direct_device_post' AND subject=?1 LIMIT 1",
+                             [Integer.to_string(seq)]
+                           ) == [[1]],
+                       trigger_source: trigger_source,
+                       assignment_id: assignment_id,
+                       job_ref: job_ref,
+                       request_ref: request_ref,
                        owner_lease: owner_lease
                      }}
                   else
@@ -1119,21 +1154,14 @@ defmodule Tightbeam.Ledger do
     won = Txn.changes(txn) == 1
 
     if won do
-      append_terminal_in_txn(txn, seq, "canceled", cause: "queued-message-suppressed")
-      if transition, do: DB.record_row_commit(txn, transition)
-      Publisher.turn_in_txn(txn, "turn.ended", seq)
-
-      Tightbeam.HarnessRecoveryNotice.settle_turn_in_txn(
+      end_turns_in_txn(
         txn,
-        seq,
+        [seq],
         "canceled",
-        System.system_time(:millisecond)
+        :queued_suppression,
+        transitions: [transition],
+        cause: "queued-message-suppressed"
       )
-
-      case Txn.q(txn, "SELECT sessionKey FROM turns WHERE seq=?1", [seq]) do
-        [[session_key]] -> Org.sync_mechanical_status_in_txn(txn, session_key)
-        [] -> :ok
-      end
     end
 
     won
@@ -1246,23 +1274,15 @@ defmodule Tightbeam.Ledger do
             |> Enum.map(&hd/1)
             |> Enum.sort()
 
-          Enum.each(seqs, fn seq ->
-            Tightbeam.HarnessRecoveryNotice.settle_turn_in_txn(
-              txn,
-              seq,
-              "failed",
-              System.system_time(:millisecond)
-            )
-          end)
-
-          Enum.each(
+          end_turns_in_txn(
+            txn,
             seqs,
-            &append_terminal_in_txn(txn, &1, "failed", cause: "unclaimable:#{reason}")
+            "failed",
+            :unclaimable,
+            transitions: transitions,
+            session_keys: [session_key],
+            cause: "unclaimable:#{reason}"
           )
-
-          Enum.each(transitions, &DB.record_row_commit(txn, &1))
-          Enum.each(seqs, &Publisher.turn_in_txn(txn, "turn.ended", &1))
-          if seqs != [], do: Org.sync_mechanical_status_in_txn(txn, session_key)
 
           route_publications =
             seqs
@@ -1362,16 +1382,14 @@ defmodule Tightbeam.Ledger do
     )
 
     won = Txn.changes(txn) == 1
-    if won and transition, do: DB.record_row_commit(txn, transition)
 
     if won do
-      append_terminal_in_txn(txn, seq, terminal, opts)
-      Publisher.turn_in_txn(txn, "turn.ended", seq)
-      [[session_key]] = Txn.q(txn, "SELECT sessionKey FROM turns WHERE seq = ?1", [seq])
-      Org.sync_mechanical_status_in_txn(txn, session_key)
-
-      Tightbeam.HarnessRecoveryNotice.settle_turn_in_txn(txn, seq, terminal, now,
-        prompt_received: opts[:work_outcome] == :did_not_perform
+      end_turns_in_txn(
+        txn,
+        [seq],
+        terminal,
+        :normal_finish,
+        [transitions: [transition], settled_at: now] ++ opts
       )
     end
 
@@ -1479,21 +1497,18 @@ defmodule Tightbeam.Ledger do
       [session_key, System.system_time(:millisecond), reason]
     )
 
-    Enum.each(transitions, &DB.record_row_commit(txn, &1))
-
     seqs = Enum.map(rows, &hd/1)
 
-    Enum.each(seqs, fn seq ->
-      Tightbeam.HarnessRecoveryNotice.settle_turn_in_txn(
-        txn,
-        seq,
-        "canceled",
-        System.system_time(:millisecond)
-      )
-    end)
+    end_turns_in_txn(
+      txn,
+      seqs,
+      "canceled",
+      :retirement_drain,
+      transitions: transitions,
+      session_keys: [session_key],
+      cause: "session-retired"
+    )
 
-    Enum.each(seqs, &append_terminal_in_txn(txn, &1, "canceled", cause: "session-retired"))
-    Enum.each(seqs, &Publisher.turn_in_txn(txn, "turn.ended", &1))
     seqs
   end
 
@@ -1563,49 +1578,19 @@ defmodule Tightbeam.Ledger do
             [now | predicate_params]
           )
 
-          Enum.each(
-            seqs,
-            &append_terminal_in_txn(txn, &1, "failed_unknown", cause: "boot-recovery")
-          )
-
-          Enum.each(seqs, fn seq ->
-            Tightbeam.HarnessRecoveryNotice.settle_turn_in_txn(
-              txn,
-              seq,
-              "failed_unknown",
-              now
-            )
-          end)
-
           publications =
-            Enum.map(seqs, fn seq ->
-              HarnessHealth.observe_terminal_in_txn(
-                txn,
-                seq,
-                "interrupted-outcome-unknown",
-                "boot recovery interrupted the running turn; outcome unknown",
-                "process:tightbeam"
-              )
-            end)
+            end_turns_in_txn(
+              txn,
+              seqs,
+              "failed_unknown",
+              :interrupted_recovery,
+              transitions: transitions,
+              session_keys: rows |> Enum.map(fn [_seq, key] -> key end) |> Enum.uniq(),
+              settled_at: now,
+              cause: "boot-recovery"
+            )
 
-          route_publications =
-            seqs
-            |> Enum.map(fn seq ->
-              HarnessHealth.settle_other_route_in_txn(txn, seq, "failed_unknown", now)
-            end)
-            |> Enum.reject(&is_nil/1)
-
-          Enum.each(seqs, &Publisher.turn_in_txn(txn, "turn.ended", &1))
-
-          rows
-          |> Enum.map(fn [_seq, session_key] -> session_key end)
-          |> Enum.uniq()
-          |> Enum.each(&Org.sync_mechanical_status_in_txn(txn, &1))
-
-          {seqs, publications ++ route_publications}
-          |> tap(fn _ ->
-            Enum.each(Enum.reject(transitions, &is_nil/1), &DB.record_row_commit(txn, &1))
-          end)
+          {seqs, publications}
         end,
         fn txn, result ->
           Tightbeam.Wakes.row_commit_in_txn(txn, [])
@@ -1744,21 +1729,16 @@ defmodule Tightbeam.Ledger do
             )
 
             if Txn.changes(txn) == 1 do
-              Tightbeam.HarnessRecoveryNotice.settle_turn_in_txn(
+              end_turns_in_txn(
                 txn,
-                seq,
+                [seq],
                 "failed_unknown",
-                System.system_time(:millisecond)
-              )
-
-              append_terminal_in_txn(txn, seq, "failed_unknown",
+                :clear_stranded,
+                transitions: [transition],
+                session_keys: [session_key],
                 cause: "operator:clear-stranded",
                 principal: principal
               )
-
-              if transition, do: DB.record_row_commit(txn, transition)
-              Publisher.turn_in_txn(txn, "turn.ended", seq)
-              Org.sync_mechanical_status_in_txn(txn, session_key)
 
               health_publication =
                 HarnessHealth.observe_terminal_in_txn(
@@ -1952,6 +1932,134 @@ defmodule Tightbeam.Ledger do
       ])
 
     :ok
+  end
+
+  @doc false
+  # Run the follow-ups only for turns whose terminal update won. The order
+  # preserves each transition's row reactions and publication order. For a
+  # batch, each step runs for every turn before the next step starts.
+  def end_turns_in_txn(_txn, [], _terminal, _kind, _opts), do: []
+
+  def end_turns_in_txn(%Txn{} = txn, seqs, terminal, kind, opts) do
+    Enum.flat_map(terminal_effects(kind), fn
+      :history ->
+        Enum.each(seqs, &append_terminal_in_txn(txn, &1, terminal, opts))
+        []
+
+      :stale_settlement_history ->
+        event = Keyword.fetch!(opts, :stale_settlement_event)
+        Enum.each(seqs, &append_stale_settlement_terminal_in_txn(txn, &1, terminal, event))
+        []
+
+      :row_commit ->
+        opts
+        |> Keyword.fetch!(:transitions)
+        |> Enum.each(fn transition ->
+          if transition, do: DB.record_row_commit(txn, transition)
+        end)
+
+        []
+
+      :publish ->
+        Enum.each(seqs, &Publisher.turn_in_txn(txn, "turn.ended", &1))
+        []
+
+      :session_status ->
+        session_keys =
+          Keyword.get_lazy(opts, :session_keys, fn ->
+            for seq <- seqs,
+                [session_key] <- Txn.q(txn, "SELECT sessionKey FROM turns WHERE seq=?1", [seq]),
+                do: session_key
+          end)
+
+        Enum.each(session_keys, &Org.sync_mechanical_status_in_txn(txn, &1))
+        []
+
+      :retired_session_status ->
+        # A drain can be called before an active session is retired. Only
+        # correct the public status once the retirement state has been set.
+        for session_key <- Keyword.fetch!(opts, :session_keys),
+            %{state: "retired"} <- [Org.get_in_txn(txn, session_key)] do
+          Org.sync_mechanical_status_in_txn(txn, session_key)
+        end
+
+        []
+
+      :recovery_notice ->
+        Enum.each(seqs, fn seq ->
+          at = Keyword.get_lazy(opts, :settled_at, fn -> System.system_time(:millisecond) end)
+
+          Tightbeam.HarnessRecoveryNotice.settle_turn_in_txn(txn, seq, terminal, at,
+            prompt_received: opts[:work_outcome] == :did_not_perform
+          )
+        end)
+
+        []
+
+      :interrupted_health ->
+        interrupted_health_in_txn(txn, seqs, terminal, Keyword.fetch!(opts, :settled_at))
+    end)
+  end
+
+  # These sequences preserve the established ordering of row reactions and
+  # publications for each terminal transition.
+  defp terminal_effects(:queued_suppression),
+    do: [:history, :row_commit, :publish, :recovery_notice, :session_status]
+
+  defp terminal_effects(:unclaimable),
+    do: [:recovery_notice, :history, :row_commit, :publish, :session_status]
+
+  defp terminal_effects(:normal_finish),
+    do: [:row_commit, :history, :publish, :session_status, :recovery_notice]
+
+  defp terminal_effects(:retirement_drain),
+    do: [:row_commit, :recovery_notice, :history, :publish, :retired_session_status]
+
+  defp terminal_effects(:interrupted_recovery),
+    do: [:history, :recovery_notice, :interrupted_health, :publish, :session_status, :row_commit]
+
+  defp terminal_effects(:clear_stranded),
+    do: [:recovery_notice, :history, :row_commit, :publish, :session_status]
+
+  defp terminal_effects(:stale_settlement),
+    do: [:row_commit, :recovery_notice, :stale_settlement_history, :publish, :session_status]
+
+  defp interrupted_health_in_txn(txn, seqs, terminal, at) do
+    publications =
+      Enum.map(seqs, fn seq ->
+        HarnessHealth.observe_terminal_in_txn(
+          txn,
+          seq,
+          "interrupted-outcome-unknown",
+          "boot recovery interrupted the running turn; outcome unknown",
+          "process:tightbeam"
+        )
+      end)
+
+    route_publications =
+      seqs
+      |> Enum.map(&HarnessHealth.settle_other_route_in_txn(txn, &1, terminal, at))
+      |> Enum.reject(&is_nil/1)
+
+    publications ++ route_publications
+  end
+
+  defp append_stale_settlement_terminal_in_txn(txn, seq, terminal, event) do
+    # Operator settlement records its own event before cleanup and does not
+    # request another delivery of the Harklight discussion.
+    TurnLifecycle.append_in_txn(txn, seq, %{
+      event_key: "terminal:committed",
+      producer_event_id: event.producer_event_id,
+      kind: "terminal_committed",
+      outcome: terminal,
+      cause: "operator:stale-running-turn",
+      principal: event.principal,
+      detail: %{v: 1, status: terminal},
+      at: event.at
+    })
+
+    Tightbeam.Ephemeral.retire_turn_in_txn(txn, seq)
+    Tightbeam.PathNotes.terminal_in_txn(txn, seq)
   end
 
   defp append_terminal_in_txn(txn, seq, terminal, opts) do

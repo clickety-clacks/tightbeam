@@ -90,4 +90,56 @@ defmodule Tightbeam.DBHandoffTest do
 
     refute_receive :must_not_publish
   end
+
+  for kind <- [:raise, :exit, :throw] do
+    test "a callback #{kind} rolls back and keeps the owner available" do
+      kind = unquote(kind)
+      db = :callback_failure_db
+      sink = :callback_failure_sink
+      db_pid = start_supervised!({DB, path: ":memory:", name: db})
+      start_supervised!({Sink, name: sink, parent: self()})
+      :ok = DB.execute(db, "CREATE TABLE callback_effects (id INTEGER PRIMARY KEY)")
+
+      assert {:error, failure} =
+               DB.transaction(db, fn txn ->
+                 Txn.q(txn, "INSERT INTO callback_effects (id) VALUES (1)")
+                 Txn.handoff(txn, sink, :must_not_publish)
+
+                 case kind do
+                   :raise -> raise "callback failure"
+                   :exit -> exit(:callback_failure)
+                   :throw -> throw(:callback_failure)
+                 end
+               end)
+
+      case kind do
+        :raise ->
+          assert %RuntimeError{message: "callback failure"} = failure
+
+        kind ->
+          assert %DB.CallbackFailure{kind: ^kind, diagnostic: diagnostic} = failure
+          assert diagnostic["phase"] == "callback"
+          assert diagnostic["cause"]["kind"] == Atom.to_string(kind)
+
+          assert diagnostic["cause"]["reason"] == %{
+                   "$type" => "atom",
+                   "value" => "callback_failure"
+                 }
+      end
+
+      assert Process.whereis(db) == db_pid
+      assert {:ok, []} = DB.query(db, "SELECT id FROM callback_effects")
+
+      assert {:ok, {:error, :domain_result}} =
+               DB.transaction(db, fn txn ->
+                 Txn.q(txn, "INSERT INTO callback_effects (id) VALUES (1)")
+                 Txn.handoff(txn, sink, :committed)
+                 {:error, :domain_result}
+               end)
+
+      assert {:ok, [[1]]} = DB.query(db, "SELECT id FROM callback_effects")
+      assert_receive :committed
+      refute_received :must_not_publish
+    end
+  end
 end

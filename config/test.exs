@@ -26,6 +26,10 @@ config :tightbeam, :fixture_harness, true
 config :tightbeam, :test_suite_tmp, suite_tmp
 config :tightbeam, :port, 0
 
+config :tightbeam, :test_recognition_kinds, %{
+  "test-script" => Tightbeam.RecognitionScriptKind
+}
+
 # Shipped bundles plus the agentic-engineering bundle that 0.1.16 and earlier
 # shipped. It is no longer packaged, but organizations that learned it keep it,
 # so tests still learn it from this fixture root.
