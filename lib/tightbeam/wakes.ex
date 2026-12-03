@@ -28,6 +28,7 @@ defmodule Tightbeam.Wakes do
   alias Tightbeam.{
     ConditionFacts,
     DB,
+    EffortCheckin,
     Escalation,
     EventLog,
     Gateway,
@@ -6267,8 +6268,7 @@ defmodule Tightbeam.Wakes do
         FROM wakes
         WHERE state = 'pending' AND consumer = 'prompt' AND digest = 0
           AND deliveryRule = ?1
-          AND COALESCE(obligationRef,'') NOT LIKE 'effort-holder-prod:%'
-          AND COALESCE(prompt,'') NOT LIKE 'Effort check-in % expired after 24 hours%'
+          AND #{EffortCheckin.retired_prompt_sql(:exclude)}
         """,
         [@legacy_digest_rule]
       )
@@ -6344,8 +6344,7 @@ defmodule Tightbeam.Wakes do
       FROM wakes
       WHERE state = 'pending' AND consumer = 'prompt' AND digest = 0
         AND deliveryRule = ?1 AND targetRole = ?2 AND class = ?3
-        AND COALESCE(obligationRef,'') NOT LIKE 'effort-holder-prod:%'
-        AND COALESCE(prompt,'') NOT LIKE 'Effort check-in % expired after 24 hours%'
+        AND #{EffortCheckin.retired_prompt_sql(:exclude)}
       ORDER BY createdAt ASC, rowid ASC
       """,
       [@legacy_digest_rule, role, class]
@@ -6361,8 +6360,7 @@ defmodule Tightbeam.Wakes do
       FROM wakes
       WHERE state = 'pending' AND consumer = 'prompt' AND digest = 0
         AND deliveryRule = ?1 AND targetRole IS NULL AND sessionKey = ?2 AND class = ?3
-        AND COALESCE(obligationRef,'') NOT LIKE 'effort-holder-prod:%'
-        AND COALESCE(prompt,'') NOT LIKE 'Effort check-in % expired after 24 hours%'
+        AND #{EffortCheckin.retired_prompt_sql(:exclude)}
       ORDER BY createdAt ASC, rowid ASC
       """,
       [@legacy_digest_rule, session_key, class]
@@ -7155,8 +7153,7 @@ defmodule Tightbeam.Wakes do
   defp prompt_eligibility_sql do
     """
     digest=0 AND COALESCE(deliveryRule,'')<>'turn-boundary-digest r1'
-    AND COALESCE(obligationRef,'') NOT LIKE 'effort-holder-prod:%'
-    AND COALESCE(prompt,'') NOT LIKE 'Effort check-in % expired after 24 hours%'
+    AND #{EffortCheckin.retired_prompt_sql(:exclude)}
     AND (conditionKind IS NULL OR firedAt IS NOT NULL)
     AND (waitMode IS NULL OR recognitionAt IS NOT NULL)
     AND (originatingTurnSeq IS NULL OR EXISTS (
@@ -7362,10 +7359,7 @@ defmodule Tightbeam.Wakes do
           SELECT wakeId FROM wakes
           WHERE state='pending' AND (
             consumer IN ('effort_probe','effort_deadline') OR
-            (consumer='prompt' AND (
-              COALESCE(obligationRef,'') LIKE 'effort-holder-prod:%' OR
-              COALESCE(prompt,'') LIKE 'Effort check-in % expired after 24 hours%'
-            ))
+            (consumer='prompt' AND #{EffortCheckin.retired_prompt_sql(:match)})
           )
           ORDER BY rowid
           """,

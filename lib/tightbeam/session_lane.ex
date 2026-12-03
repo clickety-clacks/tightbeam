@@ -79,7 +79,7 @@ defmodule Tightbeam.SessionLane do
     end
   end
 
-  @doc "Release only the task for a turn already terminalized by manager recovery."
+  @doc "Release only the task for a turn already terminalized by recovery."
   @spec release_recovered(String.t(), integer()) :: :ok | :no_lane
   def release_recovered(session_key, seq) do
     case Registry.lookup(Tightbeam.LaneRegistry, session_key) do
@@ -98,9 +98,9 @@ defmodule Tightbeam.SessionLane do
   end
 
   @doc false
-  def repair(session_key, detect) do
+  def repair(session_key, detect, opts \\ []) do
     case Registry.lookup(Tightbeam.LaneRegistry, session_key) do
-      [{pid, _}] -> GenServer.call(pid, {:repair, detect}, :infinity)
+      [{pid, _}] -> GenServer.call(pid, {:repair, detect, opts}, :infinity)
       [] -> :no_lane
     end
   end
@@ -450,8 +450,8 @@ defmodule Tightbeam.SessionLane do
     end
   end
 
-  def handle_call({:repair, detect}, from, state) do
-    {:reply, outcome, repaired} = handle_call(:reap_abandoned, from, state)
+  def handle_call({:repair, detect, opts}, _from, state) do
+    {outcome, repaired} = reap_abandoned(state, opts)
 
     recovered? = match?({:ok, [_ | _]}, outcome)
     claimed? = is_nil(state.task_ref) and not is_nil(repaired.task_ref)
@@ -462,32 +462,9 @@ defmodule Tightbeam.SessionLane do
     {:reply, outcome, repaired}
   end
 
-  def handle_call(:reap_abandoned, _from, %{reservation_token: token} = state)
-      when not is_nil(token),
-      do: {:reply, :active, state}
-
-  def handle_call(:reap_abandoned, _from, %{task_ref: ref} = state) when not is_nil(ref) do
-    # The manager can itself die after committing recovery but before sending
-    # the release. Reconcile the durable terminal against this exact task too.
-    case DB.query(state.db, "SELECT status FROM turns WHERE seq=?1", [state.current_seq]) do
-      {:ok, [["failed_unknown"]]} ->
-        seq = state.current_seq
-        {:reply, {:ok, [seq]}, release_recovered_task(state)}
-
-      {:ok, [[_status]]} ->
-        {:reply, :active, state}
-    end
-  end
-
   def handle_call(:reap_abandoned, _from, state) do
-    seqs =
-      Ledger.recover_running_for_session(
-        state.db,
-        state.session_key,
-        state.lane_owner <> ":recovery"
-      )
-
-    {:reply, {:ok, seqs}, maybe_start(state)}
+    {outcome, repaired} = reap_abandoned(state, [])
+    {:reply, outcome, repaired}
   end
 
   def handle_call(
@@ -708,6 +685,35 @@ defmodule Tightbeam.SessionLane do
   def handle_info(_msg, state), do: {:noreply, state}
 
   ## Internals
+
+  defp reap_abandoned(%{reservation_token: token} = state, _opts)
+       when not is_nil(token),
+       do: {:active, state}
+
+  defp reap_abandoned(%{task_ref: ref} = state, _opts) when not is_nil(ref) do
+    # A recovery may have committed before the lane heard about it.
+    # Reconcile the durable terminal against this exact task.
+    case DB.query(state.db, "SELECT status FROM turns WHERE seq=?1", [state.current_seq]) do
+      {:ok, [["failed_unknown"]]} ->
+        seq = state.current_seq
+        {{:ok, [seq]}, release_recovered_task(state)}
+
+      {:ok, [[_status]]} ->
+        {:active, state}
+    end
+  end
+
+  defp reap_abandoned(state, opts) do
+    seqs =
+      Ledger.recover_running_for_session(
+        state.db,
+        state.session_key,
+        state.lane_owner <> ":recovery",
+        opts
+      )
+
+    {{:ok, seqs}, maybe_start(state)}
+  end
 
   defp release_recovered_task(state) do
     # Recovery already won the terminal CAS. Kill the exact owned task and
