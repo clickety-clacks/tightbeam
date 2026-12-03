@@ -18,6 +18,7 @@ defmodule Tightbeam.DBErrorDiagnosticsTest do
            "post-commit handoff transport failed:",
            "database query rerouted to owner:",
            "database reader query failed before deadline reply:",
+           "database owner exited (",
            "database owner close failed:",
            "database reader close failed:",
            "statement cache clear failed:",
@@ -42,6 +43,47 @@ defmodule Tightbeam.DBErrorDiagnosticsTest do
     :ok = :logger.add_handler(handler, LogSignal, %{level: :warning, config: %{test: self()}})
     on_exit(fn -> :logger.remove_handler(handler) end)
     %{db: db}
+  end
+
+  for {label, signal, reason, summary} <- [
+        {"kill", :kill, :killed, "exit killed: process killed"},
+        {"tagged exit", {:timeout, @secret}, {:timeout, @secret},
+         "exit timeout: operation timed out"}
+      ] do
+    test "a database owner #{label} is recorded once by a surviving observer" do
+      owner = start_observed_owner()
+      worker = :sys.get_state(owner).retry
+      worker_monitor = Process.monitor(worker)
+      Process.exit(owner, unquote(signal))
+
+      assert_receive {:DOWN, ^worker_monitor, :process, ^worker, unquote(reason)}, 5_000
+
+      assert_receive {:diagnostic_log, observer, message = "database owner exited (" <> _},
+                     5_000
+
+      assert message == "database owner exited (#{unquote(summary)})"
+      assert observer != owner
+      assert observer != worker
+      refute_receive {:diagnostic_log, _, "database owner exited (" <> _}
+    end
+  end
+
+  test "stopping the database owner normally or under shutdown stays quiet" do
+    for reason <- [:normal, :shutdown, {:shutdown, @secret}] do
+      owner = start_observed_owner()
+      monitor = Process.monitor(owner)
+      :ok = GenServer.stop(owner, reason)
+      assert_receive {:DOWN, ^monitor, :process, ^owner, ^reason}, 5_000
+      refute_receive {:diagnostic_log, _, "database owner exited (" <> _}
+    end
+  end
+
+  defp start_observed_owner do
+    start_supervised!(%{
+      id: make_ref(),
+      start: {Tightbeam.Application, :start_database, [[path: ":memory:", name: nil]]},
+      restart: :temporary
+    })
   end
 
   test "a failed audit records its exception without the secret", %{db: db} do
