@@ -3021,13 +3021,14 @@ defmodule Tightbeam.Schema do
     end)
   end
 
-  @spec ensure_all(DB.server()) :: :ok
-  def ensure_all(db) do
+  @spec ensure_all(DB.server(), keyword()) :: :ok
+  def ensure_all(db, opts \\ []) do
     # All delegates receive this boot-only context, including queries, module
     # DDL, later migrations and final marker publication. Runtime handles and
     # SQLite busy_timeout are unaffected.
     db = DB.migration_context(db)
-    provider_accounts_enabled = Tightbeam.ProviderAccounts.enabled?()
+    provider_accounts_enabled =
+      Keyword.get_lazy(opts, :provider_accounts_enabled, &Tightbeam.ProviderAccounts.enabled?/0)
 
     unless provider_accounts_enabled do
       :ok = Tightbeam.AccountWriter.assert_opt_out_safe!(db)
