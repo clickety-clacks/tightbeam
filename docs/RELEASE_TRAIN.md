@@ -139,3 +139,22 @@ of its notes naming the failure and safe replacement, and mark it prerelease
 so it cannot be latest. Delete a release only for a leaked secret or a legal
 problem. For a source rollback, use a reviewed revert on `main` and cut a new
 release from a fresh candidate. Never move an earlier tag backward.
+
+## One-off Linux-only candidate
+
+For an urgent Linux-only build, push the reviewed commit to a dedicated
+`release-candidate/linux-only/<name>` branch. Pushes to that namespace do not
+start the workflow. Then manually dispatch `.github/workflows/release-candidate.yml`
+from that same branch with `candidate_branch` set to the branch, `candidate_sha`
+set to its exact head, and `linux_only` checked. The workflow refuses
+`linux_only` for any other repository, event, ref or SHA, and refuses the
+namespace without `linux_only`. `linux_only` cannot be combined with a
+`darwin_test_runner` other than `hosted`.
+
+The run tests and packages Linux only, smoke-tests the exact Linux package on a
+fresh Ubuntu 24.04 runner, and checks that the bundled `crypto.so` requires no
+OpenSSL symbol version newer than 3.0.x, recording the linked `libcrypto`. It
+uploads `linux-only-candidate-proof-<sha>` with `releasable: false`. It never
+creates `release-candidate-proof-<sha>` or `release-candidate-stage-<sha>`, so
+`publish-release` cannot select it.
+

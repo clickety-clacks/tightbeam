@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - "release-candidate/**"
+      # One-off Linux-only candidates run only from an explicit manual dispatch.
+      - "!release-candidate/linux-only/**"
   workflow_dispatch:
     inputs:
       candidate_branch:
@@ -22,6 +24,11 @@ on:
         options:
           - hosted
           - self-hosted-tb-macos
+      linux_only:
+        description: "Linux-only one-off candidate: test and package Linux only and emit a non-releasable Linux-only proof. Accepted only for a release-candidate/linux-only/* branch dispatched from that exact branch head of this repository."
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -34,10 +41,13 @@ jobs:
       candidate_ref: ${{ steps.candidate.outputs.ref }}
       candidate_sha: ${{ steps.candidate.outputs.sha }}
       darwin_test_runner: ${{ steps.candidate.outputs.darwin_test_runner }}
+      linux_only: ${{ steps.candidate.outputs.linux_only }}
+      platforms: ${{ steps.candidate.outputs.platforms }}
     env:
       CANDIDATE_BRANCH: ${{ github.event_name == 'workflow_dispatch' && inputs.candidate_branch || github.ref_name }}
       CANDIDATE_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.candidate_sha || github.sha }}
       DARWIN_TEST_RUNNER: ${{ github.event_name == 'workflow_dispatch' && inputs.darwin_test_runner || 'hosted' }}
+      LINUX_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.linux_only && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -53,6 +63,51 @@ jobs:
           }
           git check-ref-format "refs/heads/$CANDIDATE_BRANCH"
           [ "$(git rev-parse HEAD)" = "$CANDIDATE_SHA" ]
+
+          # The two selectors cannot be combined: a Linux-only run has no Darwin test.
+          if [ "$LINUX_ONLY" = true ] && [ "$DARWIN_TEST_RUNNER" != hosted ]; then
+            echo "release candidate: linux_only cannot be combined with darwin_test_runner=$DARWIN_TEST_RUNNER" >&2
+            exit 1
+          fi
+
+          # A Linux-only candidate is a one-off, non-releasable build. It is accepted
+          # only for a manual dispatch of this repository's workflow from the exact
+          # head of a dedicated release-candidate/linux-only/* branch, and that
+          # namespace is accepted only in Linux-only mode.
+          case "$CANDIDATE_BRANCH" in
+            release-candidate/linux-only/*) linux_namespace=true ;;
+            *) linux_namespace=false ;;
+          esac
+          case "$LINUX_ONLY" in
+            true)
+              if [ "$GITHUB_REPOSITORY" = clickety-clacks/tightbeam ] &&
+                 [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] &&
+                 [ "$GITHUB_REF_TYPE" = branch ] &&
+                 [ "$linux_namespace" = true ] &&
+                 printf '%s\n' "$CANDIDATE_BRANCH" | grep -Eq '^release-candidate/linux-only/[A-Za-z0-9._-]+$' &&
+                 [ "$GITHUB_REF" = "refs/heads/$CANDIDATE_BRANCH" ] &&
+                 [ "$GITHUB_REF_NAME" = "$CANDIDATE_BRANCH" ] &&
+                 [ "$GITHUB_WORKFLOW_REF" = "clickety-clacks/tightbeam/.github/workflows/release-candidate.yml@refs/heads/$CANDIDATE_BRANCH" ] &&
+                 [ "$CANDIDATE_SHA" = "$GITHUB_SHA" ] &&
+                 [ "$CANDIDATE_SHA" = "$GITHUB_WORKFLOW_SHA" ]; then
+                platforms='[{"os":"ubuntu-latest","platform":"linux-x86_64"}]'
+              else
+                echo "release candidate: linux_only is accepted only for a manual dispatch of this repository's workflow from the exact head of a release-candidate/linux-only/<name> branch" >&2
+                exit 1
+              fi
+              ;;
+            false)
+              if [ "$linux_namespace" = true ]; then
+                echo "release candidate: release-candidate/linux-only/* branches require linux_only=true" >&2
+                exit 1
+              fi
+              platforms='[{"os":"ubuntu-latest","platform":"linux-x86_64"},{"os":"macos-latest","platform":"darwin-aarch64"}]'
+              ;;
+            *)
+              echo "release candidate: invalid linux_only value" >&2
+              exit 1
+              ;;
+          esac
 
           # The full Darwin test stays on the hosted runner unless a manual run of
           # this repository's main workflow, for its exact main head, asks for the
@@ -120,6 +175,8 @@ jobs:
           printf 'ref=refs/heads/%s\n' "$CANDIDATE_BRANCH" >> "$GITHUB_OUTPUT"
           printf 'sha=%s\n' "$CANDIDATE_SHA" >> "$GITHUB_OUTPUT"
           printf 'darwin_test_runner=%s\n' "$DARWIN_TEST_RUNNER" >> "$GITHUB_OUTPUT"
+          printf 'linux_only=%s\n' "$LINUX_ONLY" >> "$GITHUB_OUTPUT"
+          printf 'platforms=%s\n' "$platforms" >> "$GITHUB_OUTPUT"
 
       # This one-day artifact only carries the checked input between jobs. It is not proof.
       - uses: actions/upload-artifact@v4
@@ -135,11 +192,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            platform: linux-x86_64
-          - os: macos-latest
-            platform: darwin-aarch64
+        # Both platforms by default; Linux only for a validated Linux-only candidate.
+        include: ${{ fromJSON(needs.metadata.outputs.platforms) }}
     name: test ${{ matrix.platform }}
     # Linux candidate tests run on the self-hosted pool, which carries only
     # release work. By default the macOS candidate tests run on a hosted arm64
@@ -342,11 +396,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            platform: linux-x86_64
-          - os: macos-latest
-            platform: darwin-aarch64
+        # Both platforms by default; Linux only for a validated Linux-only candidate.
+        include: ${{ fromJSON(needs.metadata.outputs.platforms) }}
     name: package ${{ matrix.platform }}
     runs-on: ${{ matrix.platform == 'linux-x86_64' && fromJSON('["self-hosted", "tb-linux"]') || fromJSON('["self-hosted", "tb-macos"]') }}
     steps:
@@ -419,7 +470,7 @@ jobs:
 
   proof:
     needs: [metadata, package]
-    if: ${{ success() }}
+    if: ${{ success() && needs.metadata.outputs.linux_only != 'true' }}
     runs-on: [self-hosted, tb-linux]
     steps:
       - uses: actions/checkout@v4
@@ -564,3 +615,150 @@ jobs:
         run: |
           source packaging/smoke/verify-setup-entrypoints.sh
           verify_staged_setup_entrypoints "$PWD/candidate-stage"
+
+  # One-off Linux-only candidate: an isolated Ubuntu 24.04 smoke of the exact
+  # staged Linux package, then a distinct proof that publish-release cannot use.
+  linux-only-smoke:
+    needs: [metadata, package]
+    if: ${{ success() && needs.metadata.outputs.linux_only == 'true' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.metadata.outputs.candidate_sha }}
+          persist-credentials: false
+
+      - name: Verify exact checkout
+        env:
+          CANDIDATE_SHA: ${{ needs.metadata.outputs.candidate_sha }}
+        run: test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate-staging-${{ needs.metadata.outputs.candidate_sha }}-linux-x86_64
+          path: staged
+
+      - name: Smoke the packaged Gateway and check bundled crypto OpenSSL versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          . /etc/os-release
+          [ "$ID" = ubuntu ] && [ "$VERSION_ID" = 24.04 ]
+          mapfile -t packages < <(find staged/packages/linux-x86_64 -maxdepth 1 -type f -name 'tightbeam-*.tgz')
+          [ "${#packages[@]}" -eq 1 ]
+          package=${packages[0]}
+          digest=$(sha256sum "$package" | awk '{print $1}')
+          mkdir -p linux-smoke
+          python3 packaging/gateway-smoke.py "$package" | tee linux-smoke/gateway-smoke.txt
+          grep -F "package smoke: OK sha256=$digest " linux-smoke/gateway-smoke.txt > /dev/null
+
+          root=$(mktemp -d "$RUNNER_TEMP/linux-only-payload.XXXXXXXX")
+          python3 packaging/extract-payload.py "$package" "$root"
+          mapfile -t libs < <(find "$root" -type f -path '*/lib/crypto-*/priv/lib/crypto.so')
+          [ "${#libs[@]}" -eq 1 ]
+          crypto=${libs[0]}
+          readelf -V "$crypto" > linux-smoke/crypto-readelf-V.txt
+          readelf -d "$crypto" | grep -F NEEDED > linux-smoke/crypto-needed.txt
+          ldd "$crypto" > linux-smoke/crypto-ldd.txt
+          linked=$(awk '$1 ~ /^libcrypto\.so/ {print $3}' linux-smoke/crypto-ldd.txt)
+          [ -n "$linked" ] && [ -f "$linked" ]
+          linked_real=$(readlink -f "$linked")
+          python3 - linux-smoke/crypto-readelf-V.txt "$digest" "$linked" "$linked_real" "${crypto#"$root"/}" > linux-smoke/crypto-openssl.json <<'PY'
+          import json, re, sys
+          text = open(sys.argv[1]).read()
+          versions = sorted(set(re.findall(r"Name: (OPENSSL_[0-9][0-9.]*)", text)),
+                            key=lambda v: tuple(int(x) for x in v.split("_", 1)[1].split(".")))
+          if not versions:
+              sys.exit("bundled crypto.so has no OPENSSL symbol version requirements")
+          too_new = [v for v in versions
+                     if tuple(int(x) for x in v.split("_", 1)[1].split("."))[:2] > (3, 0)]
+          result = {"package_sha256": sys.argv[2], "crypto_so": sys.argv[5],
+                    "openssl_versions": versions, "highest": versions[-1],
+                    "linked_libcrypto": sys.argv[3], "linked_libcrypto_real": sys.argv[4],
+                    "requirement": "OPENSSL_* <= 3.0.x", "ok": not too_new}
+          print(json.dumps(result, sort_keys=True))
+          if too_new:
+              sys.exit("bundled crypto.so requires OpenSSL newer than 3.0.x: " + ", ".join(too_new))
+          PY
+          cat linux-smoke/crypto-openssl.json
+          openssl version > linux-smoke/runner-openssl.txt
+          printf '%s  %s\n' "$digest" "$(basename "$package")" > linux-smoke/package.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-only-smoke-${{ needs.metadata.outputs.candidate_sha }}
+          path: linux-smoke/
+          retention-days: 1
+          if-no-files-found: error
+
+  linux-only-proof:
+    needs: [metadata, package, linux-only-smoke]
+    if: ${{ success() && needs.metadata.outputs.linux_only == 'true' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate-input-${{ needs.metadata.outputs.candidate_sha }}
+          path: evidence
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate-staging-${{ needs.metadata.outputs.candidate_sha }}-linux-x86_64
+          path: evidence
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-only-smoke-${{ needs.metadata.outputs.candidate_sha }}
+          path: evidence/linux-smoke
+
+      - name: Create the non-releasable Linux-only proof
+        env:
+          CANDIDATE_BRANCH: ${{ needs.metadata.outputs.candidate_branch }}
+          CANDIDATE_REF: ${{ needs.metadata.outputs.candidate_ref }}
+          CANDIDATE_SHA: ${{ needs.metadata.outputs.candidate_sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd evidence
+          [ -z "$(find packages -mindepth 1 -maxdepth 1 ! -name linux-x86_64)" ]
+          mapfile -t packages < <(find packages/linux-x86_64 -maxdepth 1 -type f -name 'tightbeam-*.tgz')
+          [ "${#packages[@]}" -eq 1 ]
+          digest=$(sha256sum "${packages[0]}" | awk '{print $1}')
+          [ "$(awk '{print $1}' linux-smoke/package.sha256)" = "$digest" ]
+          jq -n \
+            --arg repository "$GITHUB_REPOSITORY" --arg ref "$CANDIDATE_REF" \
+            --arg branch "$CANDIDATE_BRANCH" --arg source "$CANDIDATE_SHA" \
+            --arg workflow_sha "$WORKFLOW_SHA" --arg run "$GITHUB_RUN_ID" \
+            --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            --arg package "${packages[0]}" --arg package_sha256 "$digest" \
+            --arg input_sha256 "$(sha256sum candidate-input.json | awk '{print $1}')" \
+            --slurpfile crypto linux-smoke/crypto-openssl.json '
+              {schema: "tightbeam-linux-only-candidate-proof/v1",
+               releasable: false,
+               note: "One-off Linux-only candidate. Not a release candidate proof; publish-release does not accept it.",
+               repository: $repository, ref: $ref, branch: $branch, source_sha: $source,
+               workflow_sha: $workflow_sha, run_id: $run, run_attempt: $attempt,
+               platforms: ["linux-x86_64"],
+               package: {path: $package, sha256: $package_sha256},
+               candidate_input_sha256: $input_sha256,
+               gateway_smoke: "OK",
+               crypto: $crypto[0]}' > linux-only-candidate-proof.json
+          find packages toolchains linux-smoke candidate-input.json linux-only-candidate-proof.json \
+            -type f -print | sort | xargs sha256sum > SHA256SUMS
+          cat linux-only-candidate-proof.json
+
+      # Distinct name: publish-release downloads only release-candidate-proof-* and
+      # release-candidate-stage-* artifacts, which a Linux-only run never creates.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-only-candidate-proof-${{ needs.metadata.outputs.candidate_sha }}
+          path: |
+            evidence/linux-only-candidate-proof.json
+            evidence/SHA256SUMS
+            evidence/candidate-input.json
+            evidence/packages/
+            evidence/toolchains/
+            evidence/linux-smoke/
+          retention-days: 90
+          if-no-files-found: error
