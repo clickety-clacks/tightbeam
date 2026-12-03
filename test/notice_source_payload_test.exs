@@ -605,21 +605,21 @@ defmodule Tightbeam.NoticeSourcePayloadTest do
     assert :ok =
              DB.execute(db, """
              CREATE TRIGGER fixture_refuse_source_client BEFORE UPDATE OF sourceClientIdentity ON wakes
-             BEGIN SELECT RAISE(ABORT, 'fixture client copy refused'); END;
+             BEGIN SELECT RAISE(ABORT, 'fixture client copy refused: #{secret}'); END;
              CREATE TRIGGER fixture_refuse_source_attachment BEFORE UPDATE OF sourceAttachments ON wakes
-             BEGIN SELECT RAISE(ABORT, 'fixture attachment copy refused'); END;
+             BEGIN SELECT RAISE(ABORT, 'fixture attachment copy refused: #{secret}'); END;
              CREATE TRIGGER fixture_refuse_source_policy BEFORE UPDATE OF sourceVisibilityScope ON wakes
-             BEGIN SELECT RAISE(ABORT, 'fixture policy copy refused'); END;
+             BEGIN SELECT RAISE(ABORT, 'fixture policy copy refused: #{secret}'); END;
              """)
 
     log = ExUnit.CaptureLog.capture_log(fn -> assert :ok = Schema.ensure_all(db) end)
 
-    assert log =~ "client migration unresolved: Tightbeam.DB.Error: fixture client copy refused"
+    assert log =~ "client migration unresolved: Tightbeam.DB.Error: client identity copy failed"
 
     assert log =~
-             "attachment migration unresolved: Tightbeam.DB.Error: fixture attachment copy refused"
+             "attachment migration unresolved: Tightbeam.DB.Error: attachment copy failed"
 
-    assert log =~ "migration unresolved: Tightbeam.DB.Error: fixture policy copy refused"
+    assert log =~ "migration unresolved: Tightbeam.DB.Error: policy copy failed"
     refute log =~ secret
   end
 
@@ -637,7 +637,7 @@ defmodule Tightbeam.NoticeSourcePayloadTest do
     assert log =~
              "notice delivery index notice_batch_members_source was not built; continuing without it: MatchError"
 
-    assert log =~ "there is already a table named notice_batch_members_source"
+    assert log =~ "MatchError: index creation failed"
     refute log =~ "fixture-secret-f46f9f"
   end
 

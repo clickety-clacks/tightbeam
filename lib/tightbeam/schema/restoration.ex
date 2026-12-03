@@ -51,6 +51,7 @@ defmodule Tightbeam.Schema.Restoration do
 
   @doc false
   def failure_class(:error, %{__exception__: true, __struct__: class}), do: inspect(class)
+  def failure_class(:error, {:badmatch, _value}), do: "MatchError"
   def failure_class(:error, _reason), do: "error"
   def failure_class(kind, _reason), do: Atom.to_string(kind)
 end

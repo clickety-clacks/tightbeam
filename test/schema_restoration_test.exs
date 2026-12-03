@@ -41,4 +41,26 @@ defmodule Tightbeam.Schema.RestorationTest do
       refute log =~ "fixture-secret"
     end
   end
+
+  test "a failed restoration result match still wins without logging its value" do
+    primary = %DB.Error{message: "fixture-secret-primary"}
+    cleanup_result = {:error, "fixture-secret-pragma"}
+
+    log =
+      capture_log(fn ->
+        error =
+          assert_raise MatchError, fn ->
+            Restoration.run(:fixture_migration, fn -> raise primary end, fn ->
+              :ok = cleanup_result
+            end)
+          end
+
+        assert error.term == cleanup_result
+      end)
+
+    assert log =~
+             "fixture_migration PRAGMA restoration failed: MatchError (replaced Tightbeam.DB.Error)"
+
+    refute log =~ "fixture-secret"
+  end
 end

@@ -4293,7 +4293,7 @@ defmodule Tightbeam.Schema do
                          Txn.exec(txn, "RELEASE source_client")
 
                          Logger.warning(
-                           "notice source #{wake} client migration unresolved: #{inspect(error.__struct__)}: #{Exception.message(error)}"
+                           "notice source #{wake} client migration unresolved: #{inspect(error.__struct__)}: client identity copy failed"
                          )
                      end
                    end
@@ -4330,7 +4330,7 @@ defmodule Tightbeam.Schema do
                          Txn.exec(txn, "RELEASE source_attachment")
 
                          Logger.warning(
-                           "notice source #{wake} attachment migration unresolved: #{inspect(error.__struct__)}: #{Exception.message(error)}"
+                           "notice source #{wake} attachment migration unresolved: #{inspect(error.__struct__)}: attachment copy failed"
                          )
                      end
                    end
@@ -4495,7 +4495,7 @@ defmodule Tightbeam.Schema do
             Txn.exec(txn, "RELEASE source_policy")
 
             Logger.warning(
-              "notice policy #{ref} source #{wake} migration unresolved: #{inspect(error.__struct__)}: #{Exception.message(error)}"
+              "notice policy #{ref} source #{wake} migration unresolved: #{inspect(error.__struct__)}: policy copy failed"
             )
         end
       end
@@ -4897,7 +4897,7 @@ defmodule Tightbeam.Schema do
              error ->
                Logger.warning(
                  "notice delivery index notice_batch_members_source was not built; " <>
-                   "continuing without it: #{inspect(error.__struct__)}: #{Exception.message(error)}"
+                   "continuing without it: #{inspect(error.__struct__)}: index creation failed"
                )
 
                :skipped
@@ -5149,12 +5149,16 @@ defmodule Tightbeam.Schema do
       {:error, error} ->
         Logger.warning(
           "hot query indexes were not built; continuing without them: " <>
-            "#{Tightbeam.Schema.Restoration.failure_class(:error, error)}: #{Exception.message(error)}"
+            "#{Tightbeam.Schema.Restoration.failure_class(:error, error)}: #{hot_query_index_failure(error)}"
         )
 
         :ok
     end
   end
+
+  defp hot_query_index_failure(%ShapeError{}), do: "invalid migration marker"
+  defp hot_query_index_failure(%MatchError{}), do: "index DDL failed"
+  defp hot_query_index_failure(_error), do: "index migration failed"
 
   @doc false
   @spec ensure_work_item_body_schema(DB.server()) :: :ok
