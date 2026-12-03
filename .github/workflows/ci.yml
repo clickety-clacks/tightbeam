@@ -49,7 +49,6 @@ env:
   # On pull_request, github.sha pins the synthetic merge for this run.
   CI_SOURCE_SHA: ${{ github.event_name != 'workflow_dispatch' && github.sha || inputs.candidate_sha }}
   PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-  PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
 
 jobs:
   pr-mac-scope:
@@ -78,12 +77,11 @@ jobs:
           classifier=$(mktemp "$RUNNER_TEMP/tightbeam-mac-scope.XXXXXX")
           trap 'rm -f "$classifier"' EXIT
           # A PR cannot make its own classifier decide that it is inert.
-          if [[ "$PR_BASE_SHA" =~ ^[0-9a-f]{40}$ ]] &&
-             [[ "$CI_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] &&
-             [[ "$(git rev-parse HEAD^1)" == "$PR_BASE_SHA" ]] &&
-             git show "$PR_BASE_SHA:scripts/ci_pr_mac_scope.py" > "$classifier" &&
+          if [[ "$CI_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] &&
+             tested_base=$(git rev-parse --verify HEAD^1) &&
+             git show "$tested_base:scripts/ci_pr_mac_scope.py" > "$classifier" &&
              cmp -s "$classifier" scripts/ci_pr_mac_scope.py &&
-             [[ "$(python3 -I "$classifier" "$PR_BASE_SHA" "$CI_SOURCE_SHA")" == inert ]]; then
+             [[ "$(python3 -I "$classifier" "$tested_base" "$CI_SOURCE_SHA")" == inert ]]; then
             scope=inert
           fi
           echo "scope=$scope" >> "$GITHUB_OUTPUT"
@@ -117,13 +115,19 @@ jobs:
         run: |
           set -euo pipefail
           tested_sha=$(git rev-parse HEAD)
+          # The event base can lag behind the base GitHub actually merged.
+          read -r tested_base tested_head extra <<< "$(git show -s --format=%P HEAD)"
           if [[ ! "$GITHUB_REF" =~ ^refs/pull/[0-9]+/merge$ ||
                 "$tested_sha" != "$CI_SOURCE_SHA" ||
-                "$(git show -s --format=%P HEAD)" != "$PR_BASE_SHA $PR_HEAD_SHA" ]]; then
-            echo "::error::Expected a GitHub PR merge commit with the event base and head as parents. Resolve any merge conflicts and check the PR again."
+                ! "$tested_base" =~ ^[0-9a-f]{40}$ ||
+                ! "$tested_head" =~ ^[0-9a-f]{40}$ ||
+                "$tested_head" != "$PR_HEAD_SHA" ||
+                -n "$extra" ]]; then
+            echo "::error::Expected a two-parent GitHub PR merge commit with the reviewed PR head as its second parent."
             exit 1
           fi
-          printf -- '- PR head SHA: %s\n- Tested merge SHA: %s\n' "$PR_HEAD_SHA" "$tested_sha" |
+          printf -- '- PR head SHA: %s\n- Tested merge SHA: %s\n- Tested base SHA: %s\n' \
+            "$PR_HEAD_SHA" "$tested_sha" "$tested_base" |
             tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Verify native architecture
