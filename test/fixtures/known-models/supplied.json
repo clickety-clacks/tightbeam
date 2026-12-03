@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "harnesses": {
+    "codex": {
+      "gpt-5.6-sol": {"max_input_tokens": 12345, "efforts": ["low"]}
+    }
+  }
+}
