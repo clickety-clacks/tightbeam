@@ -2979,7 +2979,7 @@ defmodule Tightbeam.Escalation do
 
     if ask.supersedes do
       previous = request_in_txn(txn, ask.supersedes)
-      terminal_test_step(opts, :before_terminal_cas)
+      observe_terminal_step(opts, :before_terminal_cas)
 
       Txn.q(
         txn,
@@ -3213,8 +3213,8 @@ defmodule Tightbeam.Escalation do
 
       true ->
         with {:ok, notification_session, late?} <- ruling_recipient_in_txn(txn, request) do
-          terminal_test_step(opts, :after_load)
-          terminal_test_step(opts, :before_terminal_cas)
+          observe_terminal_step(opts, :after_load)
+          observe_terminal_step(opts, :before_terminal_cas)
           ruled_at = now()
 
           if notification_session do
@@ -3230,7 +3230,7 @@ defmodule Tightbeam.Escalation do
             })
           end
 
-          terminal_test_step(opts, :after_schedule)
+          observe_terminal_step(opts, :after_schedule)
 
           %{fact_id: fact_id} =
             ConditionFacts.file_in_txn(txn, %{
@@ -3249,7 +3249,7 @@ defmodule Tightbeam.Escalation do
             })
           end
 
-          terminal_test_step(opts, :after_fact)
+          observe_terminal_step(opts, :after_fact)
 
           Txn.q(
             txn,
@@ -3270,7 +3270,7 @@ defmodule Tightbeam.Escalation do
           if Txn.changes(txn) != 1,
             do: raise(DB.Error, message: "operator ruling lost its open-row CAS")
 
-          terminal_test_step(opts, :after_cas)
+          observe_terminal_step(opts, :after_cas)
 
           EventLog.lifecycle_in_txn(
             txn,
@@ -3279,7 +3279,7 @@ defmodule Tightbeam.Escalation do
             "by=#{ruled_by} decision=#{decision} factId=#{fact_id} mode=#{answer.mode} via=#{via || "direct"}"
           )
 
-          terminal_test_step(opts, :after_event)
+          observe_terminal_step(opts, :after_event)
 
           if coordinator_request?(request) do
             Tightbeam.CoordinatorHoldDecisions.ruling_in_txn(txn, request, decision, ruled_at)
@@ -3289,7 +3289,7 @@ defmodule Tightbeam.Escalation do
 
           case validate_terminal_request_in_txn(txn, ruled) do
             %{failures: []} ->
-              terminal_test_step(opts, :after_validate)
+              observe_terminal_step(opts, :after_validate)
               publish_lifecycle_transition_in_txn(txn, request, ruled)
               Wakes.clear_decision_request_notice_in_txn(txn, request.id)
               publish_wait_source_in_txn(txn, ruled)
@@ -3478,7 +3478,7 @@ defmodule Tightbeam.Escalation do
               error("not_open", "decision request is not open")
 
             true ->
-              terminal_test_step(opts, :before_terminal_cas)
+              observe_terminal_step(opts, :before_terminal_cas)
 
               Txn.q(
                 txn,
@@ -5079,21 +5079,8 @@ defmodule Tightbeam.Escalation do
   defp non_blank?(value), do: is_binary(value) and String.trim(value) != ""
   defp normalized_text?(value), do: non_blank?(value) and String.trim(value) == value
 
-  defp terminal_test_step(opts, step) do
-    case Keyword.get(opts, :transaction_step_hook) do
-      {:raise, ^step, message} when is_binary(message) ->
-        raise message
-
-      {:block, ^step, observer, ready_tag, release_message} when is_pid(observer) ->
-        send(observer, {ready_tag, self()})
-
-        receive do
-          ^release_message -> :ok
-        end
-
-      _other ->
-        :ok
-    end
+  defp observe_terminal_step(opts, step) do
+    if observer = Keyword.get(opts, :transaction_step_hook), do: observer.(step)
   end
 
   defp canonical_principal?("user:" <> suffix), do: non_blank?(suffix)
