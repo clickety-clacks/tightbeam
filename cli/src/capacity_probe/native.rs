@@ -139,39 +139,6 @@ fn codex_until(
     }
 }
 
-pub(super) fn claude(binary: &Path, home: &Path) -> Result<(), RunError> {
-    let mut command = native_command(binary, home);
-    command
-        .args(["auth", "status"])
-        .env("CLAUDE_CONFIG_DIR", home)
-        .env("DISABLE_AUTOUPDATER", "1")
-        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
-        .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
-        .env_remove("ANTHROPIC_API_KEY")
-        .env_remove("ANTHROPIC_AUTH_TOKEN")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null());
-
-    let (_, status) = supervise(
-        command,
-        "Claude credential status",
-        Instant::now() + DEADLINE,
-        |child| {
-            while !child.exited()? {
-                check_deadline(child)?;
-                child.wait(None);
-            }
-            Ok(())
-        },
-    )?;
-
-    if status.success() {
-        Ok(())
-    } else {
-        Err(failed())
-    }
-}
-
 fn native_command(binary: &Path, home: &Path) -> Command {
     let mut command = Command::new(binary);
     command
@@ -318,7 +285,10 @@ touch finished-codex
         let sample = collect("openai", &binary, &dir).unwrap();
         assert_eq!(sample["windows"][0]["usedPercent"], 42.0);
         assert_eq!(sample["subscription"]["statusReason"], "unrecognized_value");
-        claude(&binary, &dir).unwrap();
+        assert_eq!(
+            super::super::claude_renewal::renew(&dir, &binary).unwrap(),
+            0
+        );
         assert!(dir.join("finished-claude").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
