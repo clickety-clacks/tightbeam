@@ -12545,7 +12545,9 @@ defmodule Tightbeam.HarklightWakesTest do
         send(parent, {:first_listener, self()})
 
         receive do
-          :fail -> :ok
+          :fail ->
+            :ok
+
           :recover ->
             :ok = GenServer.call(manager, {:feed_ready, @handle}, timeout)
             receive do: (:finish -> :ok)
@@ -12564,9 +12566,7 @@ defmodule Tightbeam.HarklightWakesTest do
     end
 
     manager =
-      start_supervised!(
-        {HarklightWakes, db: proxy, listener: listener, feed_start_spacing_ms: 1}
-      )
+      start_supervised!({HarklightWakes, db: proxy, listener: listener, feed_start_spacing_ms: 1})
 
     assert_receive {:first_listener, original}, timeout
     send(original, :fail)
@@ -12576,6 +12576,7 @@ defmodule Tightbeam.HarklightWakesTest do
     HarklightWakes.activate(second)
     assert_receive {:independent_capture, other}, timeout
     assert Process.alive?(blocked)
+
     assert {:ok, [[1]]} =
              DB.query(db, "SELECT rev FROM harklight_feed_checkpoints WHERE handle=?1", [second])
 
@@ -12624,7 +12625,12 @@ defmodule Tightbeam.HarklightWakesTest do
     retained = intent <> ".retained"
     terminal = {:harklight_failure, {"listener_stopped", "identity_revoked"}, "listen", "revoked"}
 
-    HarklightFeedCustody.remember(dir, @handle, {terminal, System.system_time(:millisecond), true})
+    HarklightFeedCustody.remember(
+      dir,
+      @handle,
+      {terminal, System.system_time(:millisecond), true}
+    )
+
     :ok = HarklightFeedCustody.retry_write(dir, @handle)
     File.rename!(intent, retained)
     File.mkdir!(intent)
@@ -12653,5 +12659,4 @@ defmodule Tightbeam.HarklightWakesTest do
     refute File.exists?(intent)
     refute_received {:listener_started, _}
   end
-
 end

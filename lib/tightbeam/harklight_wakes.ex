@@ -1859,11 +1859,11 @@ defmodule Tightbeam.HarklightWakes do
                  retry_waiter_started_for(state, handle)}
               )
 
-            if Map.has_key?(state.pending_failures, handle),
-              do:
-                {:noreply,
-                 schedule_listener_retry(state, handle, @feed_read_retry_delay, :recover)},
-              else: {:noreply, state}
+            if Map.has_key?(state.pending_failures, handle) do
+              {:noreply, schedule_listener_retry(state, handle, @feed_read_retry_delay, :recover)}
+            else
+              {:noreply, state |> cancel_outage_timer(handle) |> stop_recovery_owner(handle)}
+            end
 
           MapSet.member?(state.restart, handle) ->
             mode =
@@ -1940,8 +1940,9 @@ defmodule Tightbeam.HarklightWakes do
     project_pending_failure(state, handle, action)
   end
 
-  defp recover_exit_with_custody(state, handle, :uncertain, action, {:ok, evidence} = result),
-    do: recover_exit_with_custody(state, handle, {"listener_terminated", elem(evidence, 1), false}, action, result)
+  defp recover_exit_with_custody(state, handle, :uncertain, action, {:ok, {_, at, _}} = result) do
+    recover_exit_with_custody(state, handle, {"listener_terminated", at, false}, action, result)
+  end
 
   defp recover_exit_with_custody(state, handle, fallback, action, result) do
     {status, at, ended?} = fallback
@@ -2135,6 +2136,7 @@ defmodule Tightbeam.HarklightWakes do
   defp recovery_owner_down(state, handle, reason) do
     {check, checks} = Map.pop(state.recovery_checks, handle)
     {outage, arms} = Map.pop(state.outage_arms, handle)
+
     case check do
       {_ref, gate, _phase} -> :atomics.put(gate, 1, 1)
       nil -> :ok
@@ -3565,9 +3567,11 @@ defmodule Tightbeam.HarklightWakes do
 
   defp start_worker(state, handle, mode \\ :existing) do
     if Map.has_key?(state.owner_holds, handle) or exit_custody_unresolved?(state, handle) or
-         (mode != :retry and owner_restart_exhausted?(state, handle)),
-      do: state,
-      else: start_allowed_worker(state, handle, mode)
+         (mode != :retry and owner_restart_exhausted?(state, handle)) do
+      state
+    else
+      start_allowed_worker(state, handle, mode)
+    end
   end
 
   defp exit_custody_unresolved?(state, handle) do
@@ -3767,9 +3771,14 @@ defmodule Tightbeam.HarklightWakes do
         state = cancel_outage_timer(state, handle)
 
         case reply do
-          {:ok, {:early, row}} -> arm_outage(state, row)
-          {:ok, _} -> state
-          {:error, _} -> arm_outage(state, [handle, episode, now - state.outage_notice_delay + 1_000, nil])
+          {:ok, {:early, row}} ->
+            arm_outage(state, row)
+
+          {:ok, _} ->
+            state
+
+          {:error, _} ->
+            arm_outage(state, [handle, episode, now - state.outage_notice_delay + 1_000, nil])
         end
 
       _ ->
@@ -3787,7 +3796,8 @@ defmodule Tightbeam.HarklightWakes do
     complete_retry_waiter(
       state,
       handle,
-      {:failed, HarklightHoldReason.crash_limit_diagnostic(), retry_waiter_started_for(state, handle)}
+      {:failed, HarklightHoldReason.crash_limit_diagnostic(),
+       retry_waiter_started_for(state, handle)}
     )
   end
 

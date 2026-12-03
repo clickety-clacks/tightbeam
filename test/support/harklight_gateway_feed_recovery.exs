@@ -76,18 +76,19 @@ if phase == "prepare" do
 
   agent = Path.join(bin, "harklight-agent")
 
-  partial = JSON.encode!(%{
-    kind: "entry",
-    rev: 9,
-    data: %{
-      kind: "reply",
-      entry_id: "partial-catch-up",
-      item_id: "request",
-      request_revision: 1,
-      author: "person",
-      text: "Reply before catch-up"
-    }
-  })
+  partial =
+    JSON.encode!(%{
+      kind: "entry",
+      rev: 9,
+      data: %{
+        kind: "reply",
+        entry_id: "partial-catch-up",
+        item_id: "request",
+        request_revision: 1,
+        author: "person",
+        text: "Reply before catch-up"
+      }
+    })
 
   File.write!(agent, """
   #!/bin/sh
@@ -207,7 +208,11 @@ if phase == "prepare" do
     await.(fn -> rows.(checkpoint) == [[9]] end)
     assert calls.() == [expected]
     assert held_rows.() == [[handle]]
-    assert rows.("SELECT state,lastError FROM harklight_wake_handles") == [["unavailable", marker]]
+
+    assert rows.("SELECT state,lastError FROM harklight_wake_handles") == [
+             ["unavailable", marker]
+           ]
+
     File.touch!(Path.join(root, "prepare-ready"))
     Process.sleep(:infinity)
   end
