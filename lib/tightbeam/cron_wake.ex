@@ -1,6 +1,7 @@
 defmodule Tightbeam.CronWake do
   @moduledoc "Five-field cron schedules in the gateway's local time zone."
   alias Tightbeam.{DB, Wakes}
+  alias Tightbeam.NoticeTransition
   alias Tightbeam.DB.Txn
   require Logger
 
@@ -191,7 +192,7 @@ defmodule Tightbeam.CronWake do
                 |> Map.merge(%{consumer: "prompt", due_at: at})
                 |> then(&Wakes.schedule_in_txn(txn, &1))
 
-                Txn.q(txn, "UPDATE wakes SET dueAt=?2, firedAt=?3 WHERE wakeId=?1", [id, next, at])
+                NoticeTransition.apply_in_txn(txn, :advance_cron, [id, next, at])
 
                 Wakes.schedule_changed_in_txn(txn, {:schedule_changed, next})
 

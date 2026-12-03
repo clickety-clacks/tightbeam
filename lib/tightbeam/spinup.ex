@@ -243,7 +243,7 @@ defmodule Tightbeam.Spinup do
 
   defp ensure_host(target, Tightbeam.Harness.Antigravity, _provider, _names) do
     case Tightbeam.Harness.Antigravity.native_ready(target) do
-      :ok -> {:ok, "verified local Antigravity executable and dedicated profile"}
+      :ok -> {:ok, "verified Antigravity executable and dedicated profile on the execution host"}
       {:error, denial} -> {{:error, denial}, "DENIED: #{denial.message}"}
     end
   end

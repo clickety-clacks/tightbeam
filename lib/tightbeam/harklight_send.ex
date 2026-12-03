@@ -70,6 +70,7 @@ defmodule Tightbeam.HarklightSend do
 
   defp send_with_association(db, call, %{decision_request_id: nil} = input, runner, opts) do
     send_with_operation(db, call, input, Id.uuid4(), runner, opts)
+    |> explain_linked_refusal(db, nil)
   end
 
   defp send_with_association(db, call, input, runner, opts) do
@@ -111,7 +112,10 @@ defmodule Tightbeam.HarklightSend do
     |> explain_linked_refusal(db, request_id)
   end
 
-  defp explain_linked_refusal(%{outcome: "refused", reason: reason} = result, db, request_id) do
+  defp explain_linked_refusal({:agent_refusal, result}, _db, _request_id), do: result
+
+  defp explain_linked_refusal(%{outcome: "refused", reason: reason} = result, db, request_id)
+       when is_binary(request_id) do
     case DB.query(db, "SELECT status FROM decision_requests WHERE id=?1", [request_id]) do
       {:ok, [["open"]]} ->
         %{
@@ -131,7 +135,7 @@ defmodule Tightbeam.HarklightSend do
   defp send_with_operation(db, call, input, op_id, runner, opts) do
     with {:ok, targets} <- resolve_supersedes(db, runner, input),
          {:ok, journal_id} <- journal_id(runner),
-         agent_type = agent_message_type(input.message_type, runner),
+         agent_type = agent_message_type(input, runner),
          {:ok, prepared} <-
            invoke(
              runner,
@@ -150,6 +154,9 @@ defmodule Tightbeam.HarklightSend do
           HarklightFailures.log_error(operation, request_id),
           "failed"
         )
+
+      {:error, code, reason, "refused"} when input.progress_passthrough ->
+        {:agent_refusal, failure("send", code, reason, "refused", %{op_id: op_id})}
 
       {:error, code, reason, outcome} ->
         failure("send", code, "The message was not sent. " <> reason, outcome, %{op_id: op_id})
@@ -392,9 +399,15 @@ defmodule Tightbeam.HarklightSend do
            """,
            [String.downcase(op_id)]
          ) do
-      {:ok, []} -> :ok
-      {:ok, [[1]]} -> {:error, "harklight_native_action"}
-      {:error, _} -> {:error, "harklight_operation_lookup_unavailable"}
+      {:ok, []} ->
+        :ok
+
+      {:ok, [[1]]} ->
+        {:error, "harklight_native_action"}
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("native action settlement lookup", reason)
+        {:error, "harklight_operation_lookup_unavailable"}
     end
   end
 
@@ -579,9 +592,15 @@ defmodule Tightbeam.HarklightSend do
 
   defp allow_send_recovery(db, op_id, :automatic) do
     case HarklightFailures.operation_pause(db, op_id) do
-      {:ok, nil} -> :ok
-      {:ok, diagnostic} -> {:held, diagnostic}
-      {:error, _reason} -> {:error, "harklight_recovery_state_unavailable"}
+      {:ok, nil} ->
+        :ok
+
+      {:ok, diagnostic} ->
+        {:held, diagnostic}
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("recovery pause lookup", reason)
+        {:error, "harklight_recovery_state_unavailable"}
     end
   end
 
@@ -994,6 +1013,11 @@ defmodule Tightbeam.HarklightSend do
             {:error, {:refused, token}}
 
           _ ->
+            HarklightFailures.log_local_failure(
+              "message lookup refusal decoding",
+              "missing or mismatched refusal frame, exit status #{status}"
+            )
+
             {:error, "harklight_message_lookup_failed"}
         end
 
@@ -1002,20 +1026,60 @@ defmodule Tightbeam.HarklightSend do
           {:error, "harklight_message_lookup_failed"}
     end
   rescue
-    _ -> {:error, "harklight_message_lookup_failed"}
+    error ->
+      HarklightFailures.log_local_failure(
+        "message lookup runner",
+        HarklightFailures.local_class(error)
+      )
+
+      {:error, "harklight_message_lookup_failed"}
   end
 
   @doc false
   def journal_id(runner) do
-    with {output, 0} <- runner.(HarklightAgent.journal_id_args()),
-         {:ok, %{"kind" => "journal", "journal_id" => id}} <- JSON.decode(output),
-         true <- is_binary(id) and id != "" do
-      {:ok, id}
-    else
-      _ -> {:error, "harklight_journal_unavailable"}
+    case runner.(HarklightAgent.journal_id_args()) do
+      {output, 0} ->
+        decode_journal_id(output)
+
+      {_output, status} when is_integer(status) ->
+        HarklightFailures.log_local_failure("journal ID command", "exit status #{status}")
+        {:error, "harklight_journal_unavailable"}
+
+      _ ->
+        HarklightFailures.log_local_failure("journal ID command", "unexpected command result")
+        {:error, "harklight_journal_unavailable"}
     end
   rescue
-    _ -> {:error, "harklight_journal_unavailable"}
+    error ->
+      HarklightFailures.log_local_failure(
+        "journal ID runner",
+        HarklightFailures.local_class(error)
+      )
+
+      {:error, "harklight_journal_unavailable"}
+  end
+
+  defp decode_journal_id(output) do
+    case JSON.decode(output) do
+      {:ok, %{"kind" => "journal", "journal_id" => id}} when is_binary(id) and id != "" ->
+        {:ok, id}
+
+      {:error, reason} ->
+        HarklightFailures.log_local_failure(
+          "journal ID decoding",
+          HarklightFailures.local_class(reason)
+        )
+
+        {:error, "harklight_journal_unavailable"}
+
+      _ ->
+        HarklightFailures.log_local_failure(
+          "journal ID validation",
+          "unexpected journal response"
+        )
+
+        {:error, "harklight_journal_unavailable"}
+    end
   end
 
   defp retry_change(runner, %{
@@ -1209,12 +1273,6 @@ defmodule Tightbeam.HarklightSend do
     stage = params[:progress_stage]
     note = params[:progress_note]
 
-    message_type =
-      case params[:message_type] do
-        type when type in [nil, "fyi"] and not is_nil(progress) -> "progress"
-        type -> type
-      end
-
     message_kind = params[:message_kind]
     importance = params[:importance]
     stake = params[:stake]
@@ -1228,17 +1286,32 @@ defmodule Tightbeam.HarklightSend do
     supersedes = params[:supersedes] || []
     decision_request_id = params[:decision_request_id]
 
+    supplied_type = params[:message_type]
+    progress? = not is_nil(progress)
+
+    # Ordinary Progress retains its legacy carrier and Chat route. New
+    # combinations reach prepare with the caller's message fields.
+    progress_passthrough =
+      progress? and
+        (choices != [] or not is_nil(answer_ui) or supplied_type not in [nil, "fyi", "progress"] or
+           message_kind not in [nil, "blocker", "success"])
+
+    message_type =
+      if progress? and supplied_type in [nil, "fyi"], do: "progress", else: supplied_type
+
     cond do
       not Enum.all?(Map.keys(params), &(&1 in allowed)) ->
         {:error, "invalid_harklight_send"}
 
       not (session == "new" or (is_binary(session) and Regex.match?(@uuid4, session))) ->
         {:error, "invalid_harklight_send"}
+
       not (is_binary(sender) and sender != "" and is_binary(title) and title != "") ->
         {:error, "invalid_harklight_send"}
 
       not (is_nil(body) or is_binary(body)) or not (is_nil(vendor) or is_binary(vendor)) ->
         {:error, "invalid_harklight_send"}
+
       not (is_list(choices) and Enum.all?(choices, &(is_binary(&1) and &1 != ""))) ->
         {:error, "invalid_harklight_send"}
 
@@ -1257,9 +1330,7 @@ defmodule Tightbeam.HarklightSend do
                   Regex.match?(@decision_request_id, decision_request_id))) ->
         {:error, "invalid_harklight_send"}
 
-      not is_nil(progress) and
-          (not valid_progress?(progress, stage, note) or message_type != "progress" or
-             choices != [] or not is_nil(answer_ui)) ->
+      progress? and not valid_progress?(progress, stage, note) ->
         {:error, "invalid_harklight_progress"}
 
       is_nil(progress) and
@@ -1269,11 +1340,12 @@ defmodule Tightbeam.HarklightSend do
       is_nil(message_type) ->
         {:error, "harklight_type_required"}
 
-      message_type not in ["fyi", "request", "progress"] ->
+      not (is_binary(message_type) and
+               (progress? or message_type in ["fyi", "request", "progress"])) ->
         {:error, "harklight_type_invalid",
          "--type must be fyi, request, or progress; got #{inspect(message_type)}"}
 
-      not is_nil(answer_ui) and message_type != "request" ->
+      not progress? and not is_nil(answer_ui) and message_type != "request" ->
         {:error, "harklight_answer_ui_requires_request",
          "--answer-ui requires --type request; add --type request or remove --answer-ui"}
 
@@ -1289,7 +1361,8 @@ defmodule Tightbeam.HarklightSend do
         {:error, "harklight_answer_ui_has_answer_controls",
          "--answer-ui carries its own inputs: remove --reply, or drop --answer-ui and use --choices-json/--reply"}
 
-      not (is_nil(message_kind) or message_kind in ["blocker", "success"]) ->
+      not (is_nil(message_kind) or
+               (is_binary(message_kind) and (progress? or message_kind in ["blocker", "success"]))) ->
         {:error, "harklight_kind_invalid",
          "--kind must be blocker or success, or left out; got #{inspect(message_kind)}"}
 
@@ -1311,7 +1384,8 @@ defmodule Tightbeam.HarklightSend do
       message_type == "fyi" and (choices != [] or reply == true) ->
         {:error, "harklight_fyi_has_answer_controls"}
 
-      message_type == "request" and is_nil(answer_ui) and choices == [] and reply != true ->
+      not progress? and message_type == "request" and is_nil(answer_ui) and choices == [] and
+          reply != true ->
         {:error, "harklight_request_needs_answer_controls"}
 
       true ->
@@ -1325,8 +1399,10 @@ defmodule Tightbeam.HarklightSend do
            importance: importance,
            stake: stake,
            by_when: by_when,
-           reply: is_nil(progress) and reply == true,
-           progress_chat_requested: not is_nil(progress) and reply == true,
+           supplied_type: supplied_type,
+           progress_passthrough: progress_passthrough,
+           reply: (not progress? or progress_passthrough) and reply == true,
+           progress_chat_requested: progress? and not progress_passthrough and reply == true,
            body: body,
            choices: choices,
            files: files,
@@ -1361,21 +1437,81 @@ defmodule Tightbeam.HarklightSend do
   defp type_label("progress"), do: "Progress"
   defp type_label("fyi"), do: "FYI"
   defp type_label("request"), do: "Request"
+  defp type_label(type), do: type
 
   # Choose the syntax before preparing the operation. An older Agent can
   # still deliver Progress using the established carrier.
-  defp agent_message_type("progress", runner) do
-    with {output, 0} <- runner.(HarklightAgent.capabilities_args()),
-         {:ok, %{"cli_features" => %{"progress_kind" => true}}} <- JSON.decode(output) do
-      "progress"
-    else
-      _ -> "fyi"
+  defp agent_message_type(%{progress_passthrough: true, supplied_type: type}, _runner), do: type
+
+  defp agent_message_type(%{message_type: "progress"}, runner) do
+    case runner.(HarklightAgent.capabilities_args()) do
+      {output, 0} ->
+        case JSON.decode(output) do
+          {:ok, %{"cli_features" => %{"progress_kind" => true}}} ->
+            "progress"
+
+          {:ok, %{"cli_features" => %{"progress_kind" => false}}} ->
+            "fyi"
+
+          {:ok, %{"cli_features" => %{} = features}}
+          when not is_map_key(features, "progress_kind") ->
+            "fyi"
+
+          {:ok, %{} = capabilities} when not is_map_key(capabilities, "cli_features") ->
+            "fyi"
+
+          {:ok, _} ->
+            HarklightFailures.log_local_failure(
+              "Agent capabilities probe",
+              "unexpected response shape"
+            )
+
+            "fyi"
+
+          {:error, error} ->
+            HarklightFailures.log_local_failure(
+              "Agent capabilities decoding",
+              HarklightFailures.local_class(error)
+            )
+
+            "fyi"
+        end
+
+      {output, status} when is_binary(output) and is_integer(status) ->
+        unless status == 2 and unsupported_local_capabilities?(output) do
+          HarklightFailures.log_local_failure("Agent capabilities probe", "exit status #{status}")
+        end
+
+        "fyi"
+
+      _ ->
+        HarklightFailures.log_local_failure(
+          "Agent capabilities probe",
+          "unexpected command result"
+        )
+
+        "fyi"
     end
   rescue
-    _ -> "fyi"
+    error ->
+      HarklightFailures.log_local_failure(
+        "Agent capabilities probe",
+        HarklightFailures.local_class(error)
+      )
+
+      "fyi"
   end
 
-  defp agent_message_type(type, _runner), do: type
+  defp agent_message_type(%{message_type: type}, _runner), do: type
+
+  defp unsupported_local_capabilities?(output) do
+    case output |> String.trim_leading() |> String.split("\n", parts: 2) |> hd() do
+      "unknown option --local" -> true
+      "error: unexpected argument '--local' found" -> true
+      "error: unrecognized subcommand 'capabilities'" -> true
+      _ -> false
+    end
+  end
 
   defp resolve_supersedes(db, runner, input) do
     input.supersedes
@@ -1439,7 +1575,11 @@ defmodule Tightbeam.HarklightSend do
       }
 
       request =
-        put_unless_nil(request, "progress_chat_requested", if(input.progress_chat_requested, do: true))
+        put_unless_nil(
+          request,
+          "progress_chat_requested",
+          if(input.progress_chat_requested, do: true)
+        )
 
       {:ok, request, files}
     else

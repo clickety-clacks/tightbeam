@@ -1,10 +1,11 @@
 defmodule Tightbeam.Harness.Antigravity do
   @moduledoc """
-  Antigravity ACP discovery and the opt-in local interactive profile.
+  Antigravity ACP discovery and the opt-in interactive profile.
   """
 
   @behaviour Tightbeam.Harness
   alias Tightbeam.Harness.Support
+  alias Tightbeam.Harness.Antigravity.Target
 
   @external_resource Path.expand("../../../priv/antigravity/pre_invocation.py", __DIR__)
   @identity_hook File.read!(@external_resource)
@@ -46,7 +47,7 @@ defmodule Tightbeam.Harness.Antigravity do
   end
 
   def configured? do
-    Tightbeam.FeatureFlags.antigravity_interactive?() and supported_platform?() and
+    Tightbeam.FeatureFlags.antigravity_interactive?() and
       Enum.all?([:antigravity_cli, :antigravity_native_home], fn setting ->
         case Application.get_env(:tightbeam, setting) do
           path when is_binary(path) -> Path.type(path) == :absolute
@@ -55,12 +56,19 @@ defmodule Tightbeam.Harness.Antigravity do
       end)
   end
 
-  defp supported_platform? do
-    :os.type() == {:unix, :darwin} and
-      String.starts_with?(to_string(:erlang.system_info(:system_architecture)), [
-        "aarch64-",
-        "arm64-"
-      ])
+  defp execution_platform do
+    architecture = :erlang.system_info(:system_architecture) |> to_string()
+    runtime_platform(:os.type(), architecture)
+  end
+
+  @doc false
+  def runtime_platform(os, architecture) do
+    case {os, String.split(architecture, "-", parts: 2) |> hd()} do
+      {{:unix, :darwin}, cpu} when cpu in ["aarch64", "arm64"] -> :darwin_arm64
+      {{:unix, :linux}, cpu} when cpu in ["aarch64", "arm64"] -> :linux_arm64
+      {{:unix, :linux}, cpu} when cpu in ["x86_64", "amd64"] -> :linux_x86_64
+      _ -> nil
+    end
   end
 
   @impl true
@@ -70,18 +78,23 @@ defmodule Tightbeam.Harness.Antigravity do
 
   @impl true
   def probe_cli(target) do
+    platform = execution_platform()
+
     cond do
       not Tightbeam.FeatureFlags.antigravity_interactive?() ->
         launch_refusal(:antigravity_interactive_disabled)
 
-      not Support.local?(target) ->
-        launch_refusal(:antigravity_local_only)
+      not configured?() ->
+        launch_refusal(:unverified_antigravity_runtime)
 
-      configured?() ->
+      not Support.local?(target) ->
+        probe_satellite(target)
+
+      not is_nil(platform) ->
         binary = Application.get_env(:tightbeam, :antigravity_cli)
 
         case runtime(:cli, binary) do
-          {:ok, %{platform: :darwin_arm64, version: version}} ->
+          {:ok, %{platform: ^platform, version: version}} ->
             {:ok, %{bin: binary, version: version}}
 
           _ ->
@@ -93,13 +106,31 @@ defmodule Tightbeam.Harness.Antigravity do
     end
   end
 
+  defp probe_satellite(target) do
+    config = target_configuration(target)
+
+    with :ok <- configured_native_home(config.home),
+         true <- is_binary(config.binary) and Path.type(config.binary) == :absolute,
+         {:ok, %{"version" => version}} when is_binary(version) <-
+           Target.run(
+             config.destination,
+             "probe",
+             target_request(config),
+             Map.get(target, :sh, &Support.system_cmd_out/1)
+           ) do
+      {:ok, %{bin: config.binary, version: version}}
+    else
+      _ -> launch_refusal(:unverified_antigravity_target)
+    end
+  end
+
   @doc false
   def native_ready(target) do
     home = Application.get_env(:tightbeam, :antigravity_native_home)
 
     with {:ok, _} <- probe_cli(target),
          :ok <- configured_native_home(home),
-         :ok <- private_native_home(home) do
+         :ok <- if(Support.local?(target), do: inspect_cli_home(home), else: :ok) do
       :ok
     else
       {:error, %{code: _}} = refusal -> refusal
@@ -399,6 +430,18 @@ defmodule Tightbeam.Harness.Antigravity do
     cli: [
       %{
         platform: :linux_x86_64,
+        version: "1.5.22",
+        sha256: "315ce537334df8812d7936b417e2e1adb6327fd4671b1826227b954b8163fb7f",
+        args: ["acp"]
+      },
+      %{
+        platform: :linux_arm64,
+        version: "1.5.22",
+        sha256: "7168f58a1793e4aa793206aef3b5b250b4d0db22f145a631235f71953d4723bf",
+        args: ["acp"]
+      },
+      %{
+        platform: :linux_x86_64,
         version: "1.5.18",
         sha256: "7c96ad8c944c1a8d195ca34d2041a3d74d5166c96662b52183b748a3c455d52f",
         args: ["acp"]
@@ -447,23 +490,15 @@ defmodule Tightbeam.Harness.Antigravity do
   def interactive_cli_launch(binary, home, cli_bin \\ nil)
 
   def interactive_cli_launch(binary, home, cli_bin) when is_binary(binary) do
+    platform = execution_platform()
+
     with true <- Tightbeam.FeatureFlags.antigravity_interactive?(),
          :ok <- configured_native_home(home),
-         {:ok, %{platform: :darwin_arm64, argv: argv}} <- runtime(:cli, binary),
+         {:ok, %{platform: ^platform, argv: argv}} <- runtime(:cli, binary),
          :ok <- prepare_cli_home(home) do
-      path = Enum.join(Enum.filter([cli_bin, "/usr/bin:/bin:/usr/sbin:/sbin"], &is_binary/1), ":")
-
-      environment = [
-        "PATH=#{path}",
-        "HOME=#{home}",
-        "XDG_CONFIG_HOME=#{Path.join(home, "config")}",
-        "XDG_CACHE_HOME=#{Path.join(home, "cache")}",
-        "XDG_STATE_HOME=#{Path.join(home, "state")}",
-        "XDG_DATA_HOME=#{Path.join(home, "data")}",
-        "AGY_CLI_DISABLE_AUTO_UPDATE=true",
-        "LANG=en_US.UTF-8",
-        "TERM=xterm-256color"
-      ]
+      environment =
+        launch_environment(home, cli_bin)
+        |> Enum.map(fn {key, value} -> "#{key}=#{value}" end)
 
       {:ok, cmd: ["/usr/bin/env", "-i"] ++ environment ++ argv ++ ["--disable-telemetry"]}
     else
@@ -474,6 +509,48 @@ defmodule Tightbeam.Harness.Antigravity do
   end
 
   def interactive_cli_launch(_binary, _home, _cli_bin), do: {:error, :unverified_antigravity_runtime}
+
+  defp launch_environment(home, cli_bin) do
+    path = Enum.join(Enum.filter([cli_bin, "/usr/bin:/bin:/usr/sbin:/sbin"], &is_binary/1), ":")
+
+    [
+      {"PATH", path},
+      {"HOME", home},
+      {"XDG_CONFIG_HOME", Path.join(home, "config")},
+      {"XDG_CACHE_HOME", Path.join(home, "cache")},
+      {"XDG_STATE_HOME", Path.join(home, "state")},
+      {"XDG_DATA_HOME", Path.join(home, "data")},
+      {"AGY_CLI_DISABLE_AUTO_UPDATE", "true"},
+      {"LANG", "en_US.UTF-8"},
+      {"TERM", "xterm-256color"}
+    ]
+  end
+
+  defp target_configuration(target) do
+    %{
+      binary: Application.get_env(:tightbeam, :antigravity_cli),
+      home: Application.get_env(:tightbeam, :antigravity_native_home),
+      destination: target.host_config.ssh,
+      cli_bin: target.host_config[:cli_bin] || target[:cli_bin]
+    }
+  end
+
+  defp target_request(config) do
+    pins = Map.new(@runtimes.cli, &{&1.sha256, Map.take(&1, [:platform, :version, :args])})
+    %{binary: config.binary, home: config.home, pins: pins, settings: @cli_settings}
+  end
+
+  @doc false
+  def satellite_command(%{destination: destination} = config) when is_binary(destination) do
+    request =
+      Map.put(
+        target_request(config),
+        :environment,
+        Map.new(launch_environment(config.home, config.cli_bin))
+      )
+
+    Target.launch(destination, request)
+  end
 
   defp configured_native_home(home) when is_binary(home) do
     if home == Application.get_env(:tightbeam, :antigravity_native_home) and
@@ -502,9 +579,13 @@ defmodule Tightbeam.Harness.Antigravity do
         launch_refusal(:antigravity_interactive_disabled)
 
       not Support.local?(target) ->
-        launch_refusal(:antigravity_local_only)
+        config = target_configuration(target)
 
-      supported_platform?() ->
+        with :ok <- native_ready(target) do
+          {:ok, cmd: satellite_command(config), antigravity_cli: config}
+        end
+
+      not is_nil(execution_platform()) ->
         case interactive_cli_launch(runtime_path, native_home, cli_bin) do
           {:ok, launch} ->
             {:ok,
@@ -523,13 +604,10 @@ defmodule Tightbeam.Harness.Antigravity do
     end
   end
 
-  @doc false
-  def local_only_refusal, do: launch_refusal(:antigravity_local_only)
-
   defp launch_refusal(reason) do
     message =
       case reason do
-        :antigravity_local_only -> "Antigravity runs only on the gateway host."
+        :unverified_antigravity_target -> "Antigravity requires a verified runtime and private profile on the execution host."
         :unverified_antigravity_native_home -> "Antigravity requires a dedicated private native profile."
         _ -> "Antigravity cannot launch on this placement."
       end
@@ -556,6 +634,35 @@ defmodule Tightbeam.Harness.Antigravity do
   end
 
   def prepare_cli_home(_home), do: {:error, :antigravity_cli_settings_unverified}
+
+  defp inspect_cli_home(home) do
+    settings = Path.join([home, ".gemini", "antigravity-cli", "settings.json"])
+
+    with :ok <- private_native_home(home) do
+      case File.lstat(settings) do
+        {:error, :enoent} -> :ok
+        {:ok, _} -> check_cli_settings(settings)
+        _ -> :error
+      end
+    end
+  end
+
+  @doc false
+  def discard_moved_identity_hook(target, source, cwd) do
+    request = %{
+      home: Application.get_env(:tightbeam, :antigravity_native_home),
+      source: source,
+      cwd: cwd,
+      hook: @identity_hook
+    }
+
+    stream = Map.get(target, :stream, &Target.stream/3)
+
+    case stream.(target.host_config.ssh, "discard_moved_hook", request) do
+      {:ok, _} -> :ok
+      _ -> {:error, "Antigravity could not rebind the moved workspace identity."}
+    end
+  end
 
   defp private_native_home(home) do
     gemini = Path.join(home, ".gemini")
