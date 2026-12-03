@@ -526,6 +526,17 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
   defp active_sessions(txn, owner, manual_at \\ nil) do
     catalog = Archetypes.all()
 
+    {serving_join, scope_join, scope_filter} =
+      if Tightbeam.HarnessHealth.ModelRateLimit.account_schema?(txn) do
+        {
+          "LEFT JOIN account_serving serving ON serving.harness=s.harness AND serving.host=s.host",
+          "LEFT JOIN harness_model_rate_limit_accounts scope ON scope.limitId=held.id",
+          "AND (scope.accountId IS NULL OR scope.accountId=serving.accountId)"
+        }
+      else
+        {"", "", ""}
+      end
+
     Txn.q(
       txn,
       """
@@ -539,13 +550,13 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
         FROM sessions s
         LEFT JOIN hosts h ON h.name=s.host
         LEFT JOIN harness_park_fences p ON p.adapterKey=s.harness || ':shared@' || s.host
-        LEFT JOIN account_serving serving ON serving.harness=s.harness AND serving.host=s.host
+        #{serving_join}
         LEFT JOIN harness_model_rate_limits m ON m.id=(
           SELECT held.id FROM harness_model_rate_limits held
-          LEFT JOIN harness_model_rate_limit_accounts scope ON scope.limitId=held.id
+          #{scope_join}
           WHERE held.harness=s.harness AND held.host=s.host AND held.model=s.model
             AND held.releasedAt IS NULL
-            AND (scope.accountId IS NULL OR scope.accountId=serving.accountId)
+            #{scope_filter}
           ORDER BY held.observedAt DESC,held.id DESC LIMIT 1
         )
         WHERE s.ownerUserId=?1 AND s.state='active'
