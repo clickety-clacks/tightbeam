@@ -134,7 +134,16 @@ defmodule Tightbeam.RowReactions.Assign do
     case DB.transaction(db, fn txn ->
            case Store.action(txn, id) do
              %{"status" => "pending"} = action ->
-               Store.record(txn, action, status, result || action["result"], now(), error)
+               retained_error = if status == "accepted", do: action["error"], else: error
+
+               Store.record(
+                 txn,
+                 action,
+                 status,
+                 result || action["result"],
+                 now(),
+                 retained_error
+               )
 
              _ ->
                :ok
