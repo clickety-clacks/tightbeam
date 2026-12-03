@@ -4,7 +4,8 @@ defmodule Tightbeam.StateResourceContract.ItemNameCheck do
 
   A reader names a public item by a literal string: `StateResources`' own
   serializers and field helpers (`exact!("hosts", ...)`,
-  `conditional_fields!("turns", ...)`) and callers of
+  `conditional_fields!("turns", ...)`, `closed_projection(row, "roles")`) and
+  callers of
   `StateResources.encode_item("work items", ...)`. `use` this module in a
   reader: when the reader compiles, every such literal in its compiled
   functions must name an item the declaration gives a field order, so renaming
@@ -13,10 +14,10 @@ defmodule Tightbeam.StateResourceContract.ItemNameCheck do
   found.
   """
 
-  # Local item helpers whose first argument is an item name, and the one whose
-  # second argument is.
+  # Local item helpers whose first argument is an item name, and those whose
+  # second argument is (closed_projection/2 is usually piped into).
   @first_argument [:exact!, :item_fields, :conditional_fields!, :encode_item_field, :encode_item]
-  @second_argument [:detail_selection]
+  @second_argument [:detail_selection, :closed_projection]
   # The module whose encode_item/3 other readers call; built from its name so
   # this check does not depend on it.
   @state_resources Module.concat(["Tightbeam", "StateResources"])
