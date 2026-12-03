@@ -4145,7 +4145,7 @@ defmodule Tightbeam.Wakes do
     if batchable_delivery?(wake) do
       target_gate = if wake.target_gate == 0, do: nil, else: wake
 
-      case Gateway.delivery_target(txn, wake.session_key, target_gate) do
+      case Tightbeam.Delivery.delivery_target(txn, wake.session_key, target_gate) do
         {target, _role_ref, _role_fallback} -> Ledger.enqueueable_in_txn?(txn, target)
         nil -> false
       end
@@ -6341,7 +6341,7 @@ defmodule Tightbeam.Wakes do
   # THE TARGET WHOSE BOUNDARY GOVERNS THIS GROUP (O2). A session-addressed
   # group's target is fixed. A role-addressed group's target is whoever the
   # role resolves to RIGHT NOW, re-read every materialization pass through
-  # the SAME txn-safe resolution `Gateway.delivery_target/3` already uses for
+  # the SAME txn-safe resolution `Tightbeam.Delivery.delivery_target/3` already uses for
   # an ordinary role-addressed wake at fire time — so a rebind between ticks
   # changes whose turns release the digest early, exactly as it changes who
   # receives it. An unresolvable role reports no boundary; the ceiling still
@@ -6350,7 +6350,7 @@ defmodule Tightbeam.Wakes do
   defp group_boundary(txn, {:session, session_key, _class}), do: latest_turn_end(txn, session_key)
 
   defp group_boundary(txn, {:role, role, _class}) do
-    case Gateway.delivery_target(txn, nil, %{target_role: role}) do
+    case Tightbeam.Delivery.delivery_target(txn, nil, %{target_role: role}) do
       {session_key, _role, _fallback} -> latest_turn_end(txn, session_key)
       nil -> nil
     end
@@ -6485,7 +6485,7 @@ defmodule Tightbeam.Wakes do
 
   defp carrier_shape(txn, {:role, role, class}) do
     session_key =
-      case Gateway.delivery_target(txn, nil, %{target_role: role}) do
+      case Tightbeam.Delivery.delivery_target(txn, nil, %{target_role: role}) do
         {resolved, _role, _fallback} -> resolved
         nil -> "role:#{role}"
       end
@@ -7112,7 +7112,7 @@ defmodule Tightbeam.Wakes do
             true -> %{reresolve: resolve, reresolve_seed: seed, reresolve_rung: rung}
           end
 
-        case Gateway.delivery_target(txn, key, target_gate) do
+        case Tightbeam.Delivery.delivery_target(txn, key, target_gate) do
           {recipient, _, _} ->
             if Txn.q(
                  txn,
@@ -7471,7 +7471,10 @@ defmodule Tightbeam.Wakes do
 
             if delivery == :staged do
               target_gate = if wake.target_gate == 0, do: nil, else: wake
-              {recipient, _, _} = Gateway.delivery_target(txn, wake.session_key, target_gate)
+
+              {recipient, _, _} =
+                Tightbeam.Delivery.delivery_target(txn, wake.session_key, target_gate)
+
               {:staged, recipient}
             else
               {:delivery, delivery}
@@ -8452,7 +8455,7 @@ defmodule Tightbeam.Wakes do
         true -> Map.take(wake, [:reresolve, :reresolve_seed, :reresolve_rung])
       end
 
-    Gateway.delivery_target(txn, wake.session_key, gate)
+    Tightbeam.Delivery.delivery_target(txn, wake.session_key, gate)
   end
 
   defp transaction!(db, fun) do
