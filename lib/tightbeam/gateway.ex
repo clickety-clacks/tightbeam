@@ -5471,6 +5471,9 @@ defmodule Tightbeam.Gateway do
   defp turn_failure_context({failed_stage, reason}, fallback),
     do: {failed_stage, reason, fallback}
 
+  defp placement_adapter_key(session),
+    do: {Harness.parse!(session.harness).id(), "shared", session.host}
+
   @doc false
   def adapter_key(%{harness: harness} = session) do
     Harness.session_adapter_key(Harness.parse!(harness), session)

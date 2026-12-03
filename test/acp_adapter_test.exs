@@ -147,6 +147,33 @@ defmodule Tightbeam.Acp.AdapterTest do
     assert {:error, :model_capability_unavailable} = Adapter.switchable_models(adapter, sid)
   end
 
+  test "a complete opaque model notification clears withdrawn canonical choices" do
+    {adapter, _capture_path} =
+      start_adapter(harness: :codex, fail_mode: "codex-switchable-variants")
+
+    assert {:ok, sid} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+    assert {:ok, ["gpt-5.6-sol", "gpt-5.6-terra"]} =
+             Adapter.advertised_model_ids(adapter, sid)
+    assert {:ok, [_ | _]} = Adapter.switchable_models(adapter, sid)
+
+    send(
+      adapter,
+      {:acp_notification, "session/update",
+       %{
+         "sessionId" => sid,
+         "update" => %{
+           "sessionUpdate" => "config_option_update",
+           "configOptions" => [
+             %{"id" => "model", "options" => [%{"value" => "o3"}]}
+           ]
+         }
+       }}
+    )
+
+    assert {:ok, ["o3"]} = Adapter.advertised_model_ids(adapter, sid)
+    assert {:error, :model_capability_unavailable} = Adapter.switchable_models(adapter, sid)
+  end
+
   test "discovery does not infer a Claude model ID from descriptive prose" do
     {adapter, _capture_path} = start_adapter(harness: :claude, fail_mode: "review-label")
 
