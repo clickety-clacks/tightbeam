@@ -949,11 +949,13 @@ defmodule Tightbeam.RestReadPlaneD2ConformanceTest do
     assert router =~ "StateResources.artifact(row)"
     assert router =~ "StateResources.attest(row)"
     assert router =~ "d1_collection_envelope(spec, items, page)"
-    # Their public field order is declared in the state resource declaration
-    # that StateResources' serializers read.
+    # Their public field order is declared in the state resource declaration,
+    # and StateResources' own serializers project them through it.
     order = Tightbeam.StateResourceContract.item_field_order()
     assert Map.has_key?(order, "artifacts")
     assert Map.has_key?(order, "attests")
+    assert "artifacts" in Tightbeam.StateResources.__item_names__()
+    assert "attests" in Tightbeam.StateResources.__item_names__()
     refute router =~ "defp artifact_item"
     refute router =~ "defp attest_item"
     refute router =~ "defp d2_cursor"

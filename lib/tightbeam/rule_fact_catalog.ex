@@ -28,6 +28,8 @@ defmodule Tightbeam.RuleFactCatalog do
       `compatibilityNames`.
     * `row_reaction`: a top-level root of the row-reaction snapshot that a
       reaction expression may name.
+    * `memento`: a fixed memento fact and its `type`; parameterized memento
+      names resolve from their memento declarations (`Tightbeam.MementoFacts`).
     * `reminder`: a fact a reminder may name, with the `events` (assignment,
       work_item) whose snapshot carries it and optional `tags` (`list`,
       `people`).
@@ -43,7 +45,7 @@ defmodule Tightbeam.RuleFactCatalog do
       only: [only_fields: 3, required_fields: 3, strings: 2, short_name?: 1]
 
     @version 1
-    @families ~w(rule row_reaction reminder)
+    @families ~w(rule row_reaction reminder memento)
     @rule_fields ~w(path family eventKind type presence source audience provenance domains transition tags compatibilityNames)
     @rule_required ~w(path family eventKind type presence source audience provenance)
     @types %{"string" => :string, "bool" => :bool, "int" => :int}
@@ -141,6 +143,15 @@ defmodule Tightbeam.RuleFactCatalog do
            :ok <- each(events, &one_of(&1, @reminder_events, "#{path}.events")),
            {:ok, tags} <- tags(Map.get(spec, "tags", []), @reminder_tags, "#{path}.tags") do
         {:ok, %{path: spec["path"], family: :reminder, events: events, tags: tags}}
+      end
+    end
+
+    defp fact(%{"family" => "memento"} = spec, path) do
+      with :ok <- only_fields(spec, ~w(path family type), path),
+           :ok <- required_fields(spec, ~w(path family type), path),
+           :ok <- fact_path(spec["path"], path),
+           {:ok, type} <- type(spec["type"], "#{path} #{spec["path"]}.type") do
+        {:ok, %{path: spec["path"], family: :memento, type: type}}
       end
     end
 
@@ -325,6 +336,11 @@ defmodule Tightbeam.RuleFactCatalog do
         into: %{},
         do: {fact.path, transition}
   end
+
+  @doc "`Tightbeam.MementoFacts`' fixed facts: each memento path to its type."
+  @spec memento_types([map()]) :: %{String.t() => atom() | {:list, :string}}
+  def memento_types(facts \\ @facts),
+    do: for(%{family: :memento} = fact <- facts, into: %{}, do: {fact.path, fact.type})
 
   @doc "The row-reaction snapshot roots, in declaration order."
   @spec row_reaction_roots([map()]) :: [String.t()]
