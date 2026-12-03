@@ -227,11 +227,11 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
                [incident_id]
              ) do
           [[cycle_id, status]] when status in ["pending", "due"] ->
-            if AccountSelection.recovery_storage?(txn) and
+            if Tightbeam.AccountSelectionReads.recovery_storage?(txn) and
                  (caller == :account_outage or
                     (caller == :operator and
-                       AccountSelection.switching_enabled_in_txn?(txn, hold["harness"]) and
-                       AccountSelection.scoped_recovery_in_txn?(txn, hold))) do
+                       Tightbeam.AccountSelectionReads.switching_enabled_in_txn?(txn, hold["harness"]) and
+                       Tightbeam.AccountSelectionReads.scoped_recovery_in_txn?(txn, hold))) do
               AccountSelection.request_fenced_route_probes_in_txn(
                 txn,
                 hold["harness"],
@@ -337,7 +337,7 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
 
   def next_due_at(db) do
     sql =
-      if AccountSelection.recovery_storage?(db) do
+      if Tightbeam.AccountSelectionReads.recovery_storage?(db) do
            """
            SELECT MIN(schedule.dueAt)
            FROM harness_health_recovery_schedules schedule
@@ -372,7 +372,7 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
   end
 
   def unchecked_requested_accounts_in_txn?(txn, hold_id, cycle_id) do
-    AccountSelection.recovery_storage?(txn) and
+    Tightbeam.AccountSelectionReads.recovery_storage?(txn) and
       Txn.q(
         txn,
         """
@@ -460,7 +460,7 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
   end
 
   defp advance_account_probe_in_txn(txn, %{"routesComplete" => true} = hold, now) do
-    if AccountSelection.recovery_storage?(txn) do
+    if Tightbeam.AccountSelectionReads.recovery_storage?(txn) do
       Txn.q(
         txn,
         """

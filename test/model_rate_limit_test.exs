@@ -120,7 +120,7 @@ defmodule Tightbeam.HarnessHealth.ModelRateLimitTest do
     first = account(db, "First")
     second = account(db, "Second")
     assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first, 0)
-    :ok = Org.put_setting(db, AccountSelection.setting_key("claude"), "on")
+    :ok = Org.put_setting(db, Tightbeam.AccountSelectionReads.setting_key("claude"), "on")
 
     {_seq, late} = claim!(db, sessions.fable_2, true)
     assert late.account_id == first

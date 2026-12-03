@@ -60,6 +60,7 @@ core Tightbeam.TurnLifecycle
 core Tightbeam.TurnObservations
 core Tightbeam.Unroutable
 core Tightbeam.Wakes
+coordination Tightbeam.AccountServing
 coordination Tightbeam.Archetypes
 coordination Tightbeam.ArtifactArchive
 coordination Tightbeam.ArtifactBlobStore

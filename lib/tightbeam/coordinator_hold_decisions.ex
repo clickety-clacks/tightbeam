@@ -3,7 +3,6 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
   use GenServer
 
   alias Tightbeam.{
-    AccountSelection,
     Archetypes,
     DB,
     ErrorDiagnostic,
@@ -130,8 +129,8 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
   end
 
   defp reconcile_owner(txn, owner, at, accounts_enabled) do
-    if AccountSelection.recovery_storage?(txn) do
-      outages = if accounts_enabled, do: AccountSelection.outages_in_txn(txn, owner, at), else: %{}
+    if Tightbeam.AccountSelectionReads.recovery_storage?(txn) do
+      outages = if accounts_enabled, do: Tightbeam.AccountSelectionReads.outages_in_txn(txn, owner, Placement.local_host_name(), at), else: %{}
       refresh_account_episodes(txn, owner, outages, at)
 
       coordinator_due =
@@ -316,7 +315,7 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
   end
 
   def account_context_in_txn(txn, %{action_key: "account-outage:" <> _, id: id}) do
-    if AccountSelection.recovery_storage?(txn) do
+    if Tightbeam.AccountSelectionReads.recovery_storage?(txn) do
       Txn.q(
         txn,
         "SELECT harness,detailJson FROM account_outage_episodes WHERE requestId=?1 ORDER BY harness",
@@ -334,7 +333,7 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
   def account_context_in_txn(_txn, _request), do: []
 
   defp active_account_context(txn, owner) do
-    if AccountSelection.recovery_storage?(txn) do
+    if Tightbeam.AccountSelectionReads.recovery_storage?(txn) do
       Txn.q(
         txn,
         """
@@ -504,7 +503,7 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
   @doc false
   def retry_results_in_txn(txn, id) do
     {account_columns, account_join} =
-      if AccountSelection.recovery_storage?(txn) do
+      if Tightbeam.AccountSelectionReads.recovery_storage?(txn) do
         {
           "json_extract(c.routeJson,'$.accountId'),account.label",
           "LEFT JOIN provider_accounts account ON account.id=json_extract(c.routeJson,'$.accountId')"
@@ -623,7 +622,7 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
         model_reset: Tightbeam.Harness.legacy_reset_deadline(harness, cause, observed_at),
         manual_account:
           if(manual_at && parked_at,
-            do: AccountSelection.manual_alternative_in_txn(txn, harness, host, manual_at)
+            do: Tightbeam.AccountSelectionReads.manual_alternative_in_txn(txn, harness, host, manual_at)
           ),
         coordinator: coordinator_label(owner, key, Map.get(catalog, archetype))
       }
@@ -680,7 +679,7 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
         manual =
           sessions
           |> Enum.find_value(& &1.manual_account)
-          |> AccountSelection.manual_use_guidance()
+          |> Tightbeam.AccountSelectionReads.manual_use_guidance()
 
         "#{label} has #{length(sessions)} held. #{reset}#{coverage}#{manual}"
       end)

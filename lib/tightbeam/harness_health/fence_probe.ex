@@ -44,7 +44,7 @@ defmodule Tightbeam.HarnessHealth.FenceProbe do
   """
 
   def next_due_at(db) do
-    if AccountSelection.recovery_storage?(db) do
+    if Tightbeam.AccountSelectionReads.recovery_storage?(db) do
       {:ok, [[at]]} =
         DB.query(db, """
         SELECT MIN(requestedAt) FROM (#{@candidates}) WHERE model IS NOT NULL
@@ -55,7 +55,7 @@ defmodule Tightbeam.HarnessHealth.FenceProbe do
   end
 
   def recover_running(db) do
-    if AccountSelection.recovery_storage?(db) do
+    if Tightbeam.AccountSelectionReads.recovery_storage?(db) do
       DB.execute(db, "DELETE FROM account_fence_probe_runs")
     else
       :ok
@@ -87,7 +87,7 @@ defmodule Tightbeam.HarnessHealth.FenceProbe do
   end
 
   def claim_due_in_txn(txn, now) do
-    if AccountSelection.recovery_storage?(txn) do
+    if Tightbeam.AccountSelectionReads.recovery_storage?(txn) do
       Txn.q(
         txn,
         """

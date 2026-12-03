@@ -2,7 +2,6 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
   @moduledoc false
 
   alias Tightbeam.{
-    AccountSelection,
     DB,
     ErrorDiagnostic,
     EventLog,
@@ -359,7 +358,7 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
   defp notify_operator_retry_in_txn(txn, hold_id, cycle_id, owner, result, at)
        when is_binary(owner) and owner != "system" do
     {account_label, account_join} =
-      if AccountSelection.recovery_storage?(txn) do
+      if Tightbeam.AccountSelectionReads.recovery_storage?(txn) do
         {
           "account.label",
           "LEFT JOIN provider_accounts account ON account.id=json_extract(check_row.routeJson,'$.accountId')"
@@ -466,8 +465,8 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
         %{"routesComplete" => true, "routes" => [primary | _]} = hold,
         cycle_id
       ) do
-    if AccountSelection.scoped_recovery_in_txn?(txn, hold) do
-      switching? = AccountSelection.switching_enabled_in_txn?(txn, hold["harness"])
+    if Tightbeam.AccountSelectionReads.scoped_recovery_in_txn?(txn, hold) do
+      switching? = Tightbeam.AccountSelectionReads.switching_enabled_in_txn?(txn, hold["harness"])
 
       retry_all? =
         switching? and RecoverySchedule.operator_requested_in_txn?(txn, hold["id"], cycle_id)
@@ -528,7 +527,7 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
         %{"state" => "open", "routesComplete" => true} = hold,
         cycle_id
       ) do
-    if AccountSelection.scoped_recovery_in_txn?(txn, hold) do
+    if Tightbeam.AccountSelectionReads.scoped_recovery_in_txn?(txn, hold) do
       account_witness_in_txn(txn, hold, cycle_id)
     else
       if all_current_routes_succeeded?(txn, hold["id"], hold, cycle_id), do: :legacy

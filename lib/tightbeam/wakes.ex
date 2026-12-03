@@ -3594,7 +3594,7 @@ defmodule Tightbeam.Wakes do
       [row] ->
         {account_id, source} = List.pop_at(row, -1)
 
-        if Tightbeam.AccountSelection.untried_in_pass?(txn, failed_turn_seq, account_id) do
+        if Tightbeam.AccountSelectionReads.untried_in_pass?(txn, failed_turn_seq, account_id) do
           redeliver_health_source_in_txn(txn, source, {:account_switch, failed_turn_seq})
         else
           0

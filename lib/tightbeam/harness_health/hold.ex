@@ -14,7 +14,7 @@ defmodule Tightbeam.HarnessHealth.Hold do
   reports the fence, with a null incident.
   """
 
-  alias Tightbeam.{AccountSelection, DB, Harness}
+  alias Tightbeam.{DB, Harness}
 
   @retry_command "tightbeam harness-health-retry"
 
@@ -113,9 +113,9 @@ defmodule Tightbeam.HarnessHealth.Hold do
     now = System.system_time(:millisecond)
 
     {:ok, id} =
-      DB.transaction(db, &AccountSelection.manual_alternative_in_txn(&1, harness, host, now))
+      DB.transaction(db, &Tightbeam.AccountSelectionReads.manual_alternative_in_txn(&1, harness, host, now))
 
-    AccountSelection.manual_use_guidance(id)
+    Tightbeam.AccountSelectionReads.manual_use_guidance(id)
   end
 
   @doc "What releases the hold, in words. Pure: the turn read and the refusal share it."

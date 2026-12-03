@@ -205,7 +205,7 @@ defmodule Tightbeam.AccountSelectionTest do
 
     assert {:ok, :legacy} = decision.(first, now)
     assert ProviderAccounts.limits(db, first) == []
-    assert :ok = Tightbeam.Org.put_setting(db, AccountSelection.setting_key("codex"), "on")
+    assert :ok = Tightbeam.Org.put_setting(db, Tightbeam.AccountSelectionReads.setting_key("codex"), "on")
     assert {:ok, :switched} = decision.(first, now + 1)
 
     assert %{"accountId" => next, "previousAccountId" => ^first} =
@@ -223,7 +223,7 @@ defmodule Tightbeam.AccountSelectionTest do
     second = account(db, "Second")
     third = account(db, "Third")
     assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first, 0)
-    :ok = Org.put_setting(db, AccountSelection.setting_key("codex"), "on")
+    :ok = Org.put_setting(db, Tightbeam.AccountSelectionReads.setting_key("codex"), "on")
     now = System.system_time(:millisecond)
     window(db, second, "primary", "account", 60, now + 60_000, now)
     {original, message_id} = enqueue_turn(db, "fixture")
@@ -270,7 +270,7 @@ defmodule Tightbeam.AccountSelectionTest do
     first = account(db, "First")
     second = account(db, "Second")
     assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first, 0)
-    :ok = Org.put_setting(db, AccountSelection.setting_key("codex"), "on")
+    :ok = Org.put_setting(db, Tightbeam.AccountSelectionReads.setting_key("codex"), "on")
 
     missed =
       for {session_key, wake?} <- [{"initial", false}, {"late", false}, {"late-wake", true}] do
@@ -322,7 +322,7 @@ defmodule Tightbeam.AccountSelectionTest do
     first = account(db, "First", "claude")
     second = account(db, "Second", "claude")
     assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first, 0)
-    :ok = Org.put_setting(db, AccountSelection.setting_key("claude"), "on")
+    :ok = Org.put_setting(db, Tightbeam.AccountSelectionReads.setting_key("claude"), "on")
 
     {original, failed_message} = enqueue_turn(db, "claude-failed", false, "claude")
     {queued_seq, queued_message} = enqueue_turn(db, "claude-queued", false, "claude")
@@ -369,7 +369,7 @@ defmodule Tightbeam.AccountSelectionTest do
     first = account(db, "First", "claude")
     second = account(db, "Second", "claude")
     assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first, 0)
-    :ok = Org.put_setting(db, AccountSelection.setting_key("claude"), "on")
+    :ok = Org.put_setting(db, Tightbeam.AccountSelectionReads.setting_key("claude"), "on")
 
     %{"signedInAt" => epoch} = ProviderAccounts.get(db, first)
     assert :switched = HarnessHealth.confirm_account_login_unusable(db, first, epoch)
@@ -400,7 +400,7 @@ defmodule Tightbeam.AccountSelectionTest do
     first = ProviderAccounts.shared_id(db, "codex", "fixture-host")
     alternate = account(db, "Alternate")
     enqueue_turn(db, "api-recovery")
-    :ok = Org.put_setting(db, AccountSelection.setting_key("codex"), "on")
+    :ok = Org.put_setting(db, Tightbeam.AccountSelectionReads.setting_key("codex"), "on")
     at = System.system_time(:millisecond)
 
     assert {:ok, :ok} =
@@ -463,7 +463,7 @@ defmodule Tightbeam.AccountSelectionTest do
   test "a success clears only its own account's limit and only if claimed after proof", %{db: db} do
     first = account(db, "First")
     second = account(db, "Second")
-    :ok = Org.put_setting(db, AccountSelection.setting_key("codex"), "on")
+    :ok = Org.put_setting(db, Tightbeam.AccountSelectionReads.setting_key("codex"), "on")
     assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, second, 0)
     {_seq, _message} = enqueue_turn(db, "other-account")
     {:ok, other} = Ledger.claim_next(db, "other-account", "fixture-lane", true)
@@ -480,7 +480,7 @@ defmodule Tightbeam.AccountSelectionTest do
 
     # Turning off future automatic switches must not make existing account
     # evidence releasable by an unrelated login.
-    :ok = Org.put_setting(db, AccountSelection.setting_key("codex"), "off")
+    :ok = Org.put_setting(db, Tightbeam.AccountSelectionReads.setting_key("codex"), "off")
 
     for {session_key, turn, started_at} <- [
           {"other-account", other, observed_at + 1},
@@ -514,7 +514,7 @@ defmodule Tightbeam.AccountSelectionTest do
     first = account(db, "First")
     other = account(db, "Other")
     assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first, 0)
-    :ok = Org.put_setting(db, AccountSelection.setting_key("codex"), "on")
+    :ok = Org.put_setting(db, Tightbeam.AccountSelectionReads.setting_key("codex"), "on")
 
     assert {:ok, :ok} =
              DB.transaction(db, fn txn ->
@@ -827,7 +827,7 @@ defmodule Tightbeam.AccountSelectionTest do
       ProviderAccounts.for_slot(db, "fixture-host", "codex", "shared")
 
     second = account(db, "Second")
-    :ok = Org.put_setting(db, AccountSelection.setting_key("codex"), "on")
+    :ok = Org.put_setting(db, Tightbeam.AccountSelectionReads.setting_key("codex"), "on")
     assert :switched = HarnessHealth.confirm_account_login_unusable(db, first, epoch)
 
     assert %{"loginState" => "needs_sign_in", "loginReason" => "rejected_by_provider"} =
@@ -905,7 +905,7 @@ defmodule Tightbeam.AccountSelectionTest do
     first = account(db, "First")
     other = account(db, "Other")
     assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first, 0)
-    :ok = Org.put_setting(db, AccountSelection.setting_key("codex"), "on")
+    :ok = Org.put_setting(db, Tightbeam.AccountSelectionReads.setting_key("codex"), "on")
 
     for {key, stage, confirmed?} <- [
           {"unconfirmed", :session, false},
@@ -953,7 +953,7 @@ defmodule Tightbeam.AccountSelectionTest do
     first = account(db, "First")
     other = account(db, "Other")
     assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first, 0)
-    :ok = Org.put_setting(db, AccountSelection.setting_key("codex"), "on")
+    :ok = Org.put_setting(db, Tightbeam.AccountSelectionReads.setting_key("codex"), "on")
     {_seq, message} = enqueue_turn(db, "callback")
     {:ok, turn} = Ledger.claim_next(db, "callback", "fixture-lane", true)
 
@@ -973,7 +973,7 @@ defmodule Tightbeam.AccountSelectionTest do
     first = account(db, "First")
     _other = account(db, "Other")
     assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first, 0)
-    :ok = Org.put_setting(db, AccountSelection.setting_key("codex"), "on")
+    :ok = Org.put_setting(db, Tightbeam.AccountSelectionReads.setting_key("codex"), "on")
     {_seq, _message} = enqueue_turn(db, "new-sign-in")
     {:ok, turn} = Ledger.claim_next(db, "new-sign-in", "fixture-lane", true)
 
@@ -992,7 +992,7 @@ defmodule Tightbeam.AccountSelectionTest do
     ensure_main_session(db, "fixture")
     first = account(db, "First")
     assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first, 0)
-    :ok = Org.put_setting(db, AccountSelection.setting_key("codex"), "on")
+    :ok = Org.put_setting(db, Tightbeam.AccountSelectionReads.setting_key("codex"), "on")
     {_seq, message} = enqueue_turn(db, "fenced-auth")
     {:ok, turn} = Ledger.claim_next(db, "fenced-auth", "fixture-lane", true)
     fail_auth_turn(db, "fenced-auth", turn, :session, true)
@@ -1175,7 +1175,7 @@ defmodule Tightbeam.AccountSelectionTest do
 
   defp choose(db, current, now) do
     {:ok, id} =
-      DB.transaction(db, &AccountSelection.next_in_txn(&1, "codex", "fixture-host", current, now))
+      DB.transaction(db, &Tightbeam.AccountSelectionReads.next_in_txn(&1, "codex", "fixture-host", current, now))
 
     id
   end
