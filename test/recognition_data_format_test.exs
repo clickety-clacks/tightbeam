@@ -276,6 +276,10 @@ defmodule Tightbeam.RecognitionDataFormatTest do
                DB.query(second, "SELECT version FROM pending_recognition ORDER BY version")
 
       :ok = Tightbeam.Recognition.activate(second)
+      # A retry pass stops starting rows once its time budget is spent, but
+      # always carries out at least one; under load one pass may reach only
+      # the first of these two rows. Two passes reach both.
+      retry_now(second, :sys.get_state(second).retry)
       retry_now(second, :sys.get_state(second).retry)
       assert {:ok, [["boot"]]} = DB.query(second, "SELECT mark FROM recognized_marks")
       assert {:ok, []} = DB.query(second, "SELECT id FROM pending_recognition")
