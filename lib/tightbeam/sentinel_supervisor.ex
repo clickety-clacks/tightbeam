@@ -141,13 +141,22 @@ defmodule Tightbeam.SentinelSupervisor do
           rescue
             error ->
               reason = Exception.message(error)
-              Logger.error("sentinel #{qualified} startup failed: #{reason}")
+
+              Logger.error(
+                "sentinel #{qualified} startup failed (#{startup_failure_class(error)})"
+              )
+
               Sentinels.mark_stopped(acc.db, acc.host, qualified, reason)
               acc
           end
       end
     end)
   end
+
+  defp startup_failure_class(%File.Error{reason: reason}) when is_atom(reason),
+    do: "File.Error, #{reason}"
+
+  defp startup_failure_class(error), do: inspect(error.__struct__)
 
   defp start_child(state, qualified, %{revision: revision, sentinels: sentinels}) do
     case Enum.find(sentinels, &(&1.qualified == qualified)) do
@@ -163,7 +172,12 @@ defmodule Tightbeam.SentinelSupervisor do
         run_dir = Path.join([state.base_dir, "sentinels", sentinel.bundle, sentinel.name])
         File.mkdir_p!(run_dir)
         program = Path.join(run_dir, Path.basename(sentinel.command_path))
-        File.rm(program)
+
+        case File.rm(program) do
+          result when result in [:ok, {:error, :enoent}] -> :ok
+          {:error, reason} -> Logger.warning("sentinel executable removal failed (#{reason})")
+        end
+
         File.write!(program, bytes)
         File.chmod!(program, 0o755)
         log = File.open!(Path.join(run_dir, "sentinel.log"), [:append, :binary])

@@ -589,8 +589,36 @@ defmodule Tightbeam.SentinelsTest do
           assert Process.alive?(pid)
         end)
 
-      assert log =~ "alpha-bundle/watch"
+      assert log =~ "sentinel alpha-bundle/watch startup failed (File.Error, "
+      refute log =~ ctx.base
       assert Sentinels.states(ctx.db, ctx.host)["alpha-bundle/watch"].state == "stopped"
+    end
+
+    test "failed executable removal retains its cause and the original startup failure", ctx do
+      learn_both!(ctx)
+      qualified = "alpha-bundle/watch"
+      set_settings!(ctx, qualified, %{"WATCH_TARGET" => "test", "WATCH_EXTRA" => "test"})
+      enable!(ctx, qualified)
+
+      program = Path.join(ctx.base, "sentinels/alpha-bundle/watch/watch")
+      File.mkdir_p!(program)
+      assert {:error, unlink_reason} = File.rm(program)
+      write_error = assert_raise File.Error, fn -> File.write!(program, "fixture") end
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          supervisor = start_supervisor!(ctx)
+          refute Map.has_key?(:sys.get_state(supervisor).children, qualified)
+        end)
+
+      assert log =~ "sentinel executable removal failed (#{unlink_reason})"
+      assert log =~ "sentinel #{qualified} startup failed (File.Error, #{write_error.reason})"
+      refute log =~ ctx.base
+      refute log =~ "synthetic-token"
+      assert File.dir?(program)
+
+      assert %{state: "stopped", reason: reason} = Sentinels.states(ctx.db, ctx.host)[qualified]
+      assert reason == Exception.message(write_error)
     end
 
     test "a child runs the published bytes with only its own settings and attribution", ctx do
