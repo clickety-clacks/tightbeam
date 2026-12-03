@@ -35,11 +35,42 @@ defmodule Tightbeam.Firehose.Publisher do
       rescue
         error -> state_notice_unavailable(call, inspect(error.__struct__))
       catch
-        :exit, _reason -> state_notice_unavailable(call, "exit")
+        :exit, reason -> state_notice_unavailable(call, "exit:" <> exit_cause(reason))
       end
 
     Hub.publish_all(hub(call), notices)
   end
+
+  # The OTP cause of an exit, without the call it interrupted: a GenServer
+  # call's exit wraps its cause with the call tuple, which carries arguments.
+  defp exit_cause({reason, {module, function, args}})
+       when is_atom(module) and is_atom(function) and is_list(args),
+       do: exit_cause(reason)
+
+  defp exit_cause({:shutdown, _detail}), do: "shutdown"
+
+  # A callback that raised exits with its exception and stacktrace.
+  defp exit_cause({%{__exception__: true} = exception, stacktrace}) when is_list(stacktrace),
+    do: exception_name(exception)
+
+  defp exit_cause(%{__exception__: true} = exception), do: exception_name(exception)
+
+  # Only the standard OTP causes are named; an application's own atom is not.
+  defp exit_cause(reason)
+       when reason in [:noproc, :timeout, :normal, :shutdown, :killed, :nodedown],
+       do: Atom.to_string(reason)
+
+  defp exit_cause(_reason), do: "other"
+
+  # Named only when the struct is a loaded exception module; a map can claim
+  # any __struct__.
+  defp exception_name(%{__struct__: module}) when is_atom(module) do
+    if Code.ensure_loaded?(module) and function_exported?(module, :exception, 1),
+      do: inspect(module),
+      else: "other"
+  end
+
+  defp exception_name(_term), do: "other"
 
   defp state_notice_unavailable(call, failure) do
     Logger.warning(
@@ -227,6 +258,12 @@ defmodule Tightbeam.Firehose.Publisher do
   @spec committed(String.t(), map(), map()) :: :ok
   def committed(class, payload, refs \\ %{}), do: Hub.committed(class, payload, refs)
 
+  def assignment_opened_in_txn(txn, assignment) do
+    committed_in_txn(txn, "assignment.opened", StateResources.assignment(assignment), %{
+      "workItemId" => assignment.workItemId
+    })
+  end
+
   @doc "Queue one committed state notice on the transaction that produced it."
   @spec committed_in_txn(Txn.t(), String.t(), map(), map()) :: :ok
   @spec committed_in_txn(Txn.t(), String.t(), map(), map(), term()) :: :ok
@@ -281,6 +318,20 @@ defmodule Tightbeam.Firehose.Publisher do
       Hub.destination(hub),
       {:publish, source_invalidation_notice(class, source_version, occurred_at, refs)}
     )
+  end
+
+  @doc false
+  def decision_lifecycle_in_txn(%Txn{} = txn, hub, version, at, refs, kind, status, audience)
+      when is_integer(version) and version > 0 do
+    notice = %{
+      "class" => "decision_request.changed",
+      "op" => "observe",
+      "occurredAt" => at,
+      "refs" => refs,
+      "payload" => %{"kind" => kind, "status" => status, "sourceVersion" => version}
+    }
+
+    Txn.handoff(txn, Hub.destination(hub), {:publish_scoped, notice, audience})
   end
 
   @doc false

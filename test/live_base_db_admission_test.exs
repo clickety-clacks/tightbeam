@@ -85,9 +85,14 @@ defmodule Tightbeam.LiveBaseDBAdmissionTest do
     config = %{base_dir: base, guard_inputs: []}
     children = Tightbeam.Application.children(config)
 
-    assert [{Tightbeam.Diagnostics, diagnostics}, {DB, options}, {Tightbeam.Boot, ^config} | _] =
+    assert [
+             {Tightbeam.Diagnostics, diagnostics},
+             %{id: DB} = database,
+             {Tightbeam.Boot, ^config} | _
+           ] =
              children
 
+    assert %{start: {Tightbeam.Application, :start_database, [options]}} = database
     assert diagnostics[:path] == Path.join(base, "diagnostics/db-gateway-v1.log")
     assert options[:guard_inputs] == config.guard_inputs
     refute File.exists?(base)

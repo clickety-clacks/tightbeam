@@ -1,4 +1,6 @@
 defmodule Tightbeam.Toplines.Schema do
+  require Tightbeam.Schema.Restoration
+
   @moduledoc "The closed Toplines schema manifest and transactional V5-to-V6 activation rail."
 
   alias Tightbeam.DB
@@ -591,7 +593,7 @@ defmodule Tightbeam.Toplines.Schema do
         # Preserve invalid historical title bytes without authorizing a new invalid title.
         :ok = Txn.exec(txn, "PRAGMA ignore_check_constraints=ON")
 
-        try do
+        Tightbeam.Schema.Restoration.with_diagnostics :toplines_v5_titles do
           :ok =
             Txn.exec(
               txn,

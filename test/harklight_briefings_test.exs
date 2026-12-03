@@ -159,6 +159,37 @@ defmodule Tightbeam.HarklightBriefingsTest do
     end
   end
 
+  test "an open linked progress send returns the exact Agent prepare refusal", ctx do
+    load_briefing_rule(ctx, ctx.consumer.session_key)
+    request = open_request(ctx, "Choose one route?")
+    call = briefing_send_call(session_call(ctx.consumer.session_key), request.id)
+    call = %{call | params: Map.merge(call.params, %{progress: 42, progress_stage: "Review"})}
+    reason = "Progress cannot be combined with --type request; use --type progress"
+
+    runner = fn
+      ["journal-id"] ->
+        {JSON.encode!(%{kind: "journal", journal_id: "briefing-journal"}), 0}
+
+      ["send", "--prepare", "--op-id", key | args] ->
+        assert ["--type", "request"] in Enum.chunk_every(args, 2, 1, :discard)
+        assert ["--progress", "42"] in Enum.chunk_every(args, 2, 1, :discard)
+
+        {JSON.encode!(%{
+           kind: "refused",
+           operation: "send",
+           op_id: key,
+           error: "invalid_field",
+           reason: reason
+         }), 2}
+    end
+
+    assert %{outcome: "refused", code: "invalid_field", reason: ^reason} =
+             HarklightSend.send_request(ctx.db, call, runner: runner)
+
+    assert {:ok, [["open"]]} =
+             DB.query(ctx.db, "SELECT status FROM decision_requests WHERE id=?1", [request.id])
+  end
+
   test "a filed request wake is reused and its compiler reserves one durable send identity",
        ctx do
     load_briefing_rule(ctx, ctx.consumer.session_key)
@@ -347,6 +378,68 @@ defmodule Tightbeam.HarklightBriefingsTest do
              DB.query(ctx.db, "SELECT prompt FROM wakes WHERE wakeId=?1", [prior_follower_wake])
   end
 
+  test "briefing recovery logs safe association and lookup causes without changing disposition",
+       ctx do
+    load_briefing_rule(ctx, ctx.consumer.session_key)
+    request = open_request(ctx, "Choose one route?")
+    call = briefing_send_call(session_call(ctx.consumer.session_key), request.id)
+
+    assert {:ok, %{action: :start, op_id: op_id}} =
+             HarklightBriefings.reserve_send(ctx.db, call, request.id)
+
+    marker = "private-briefing-binding"
+    payload = JSON.encode!(%{decision_request_id: request.id})
+
+    assert {:ok, []} =
+             DB.query(
+               ctx.db,
+               """
+               INSERT INTO harklight_send_operations
+                 (opId,sessionKey,host,payload,state,createdAt,updatedAt,handle,senderId,messageId,result)
+               VALUES (?1,?2,?3,?4,'bound',1,1,?5,'sender','item','{}')
+               """,
+               [op_id, ctx.consumer.session_key, ctx.consumer.host, payload, marker]
+             )
+
+    for {state, stored_handle, cause} <- [
+          {"excluded", nil, "harklight_briefing_association_missing"},
+          {"reserved", marker, "harklight_briefing_association_mismatch"}
+        ] do
+      assert {:ok, []} =
+               DB.query(
+                 ctx.db,
+                 """
+                 UPDATE harklight_decision_briefings SET state=?2,handle=?3 WHERE requestId=?1
+                 """,
+                 [request.id, state, stored_handle]
+               )
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert {:error, "harklight_briefing_association_unresolved",
+                  "bound send does not match its durable request association"} =
+                   HarklightBriefings.reserve_send(ctx.db, call, request.id)
+        end)
+
+      assert log =~ "briefing bound send association failed (#{cause})"
+      refute log =~ marker
+    end
+
+    assert :ok = DB.execute(ctx.db, "DROP TABLE harklight_wake_handles")
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert %{ok: true, requests: [%{state: "unresolved", disposition: disposition}]} =
+                 catchup(ctx, 10)
+
+        assert disposition ==
+                 "existing Harklight operation has no recoverable handle, message subscription, or originating session"
+      end)
+
+    assert log =~ "briefing thread handle lookup failed (sqlite_missing_table)"
+    refute log =~ marker
+  end
+
   test "catchup excludes resolved requests and reports all remaining requests", ctx do
     open = open_request(ctx, "Still open?")
     resolved = open_request(ctx, "Already settled?")
@@ -390,7 +483,9 @@ defmodule Tightbeam.HarklightBriefingsTest do
                  origin: "user:#{@owner}",
                  principal: {:user, @owner},
                  params: %{request_id: rejected_id, decision: "accept"}
-               }, authorized: true)
+               },
+               authorized: true
+             )
 
     assert {:ok, _} =
              DB.query(

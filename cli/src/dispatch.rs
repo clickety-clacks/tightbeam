@@ -220,7 +220,8 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
         | Command::GithubAuthCheck { .. }
         | Command::UpdateClients { .. }
         | Command::Assimilate(_)
-        | Command::SessionConnect { .. } => {
+        | Command::SessionConnect { .. }
+        | Command::Capacity { .. } => {
             Err("command does not dispatch through /agent/dispatch".to_owned())
         }
         Command::Wake {
@@ -1528,6 +1529,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             work_item_id,
             title,
             delivery_owner,
+            assignment_id,
             brief,
         } => {
             let mut params = Vec::new();
@@ -1541,6 +1543,9 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
                 params.push(string_field("title", value));
             }
             params.push(string_field("deliveryOwnerSessionKey", delivery_owner));
+            if let Some(value) = assignment_id {
+                params.push(string_field("assignmentId", value));
+            }
             params.push(string_field("brief", brief));
             Ok(request(identity, "work-item-handoff", vec![], params))
         }
@@ -4349,6 +4354,11 @@ where
         Command::Help | Command::CommandHelp(_) => {
             unreachable!("help is handled before dispatch")
         }
+        Command::Capacity {
+            identity,
+            action,
+            json,
+        } => crate::capacity_cli::run_capacity(&discover_endpoint()?, &identity, &action, json),
         Command::IdentityCurrent => print_current_session_identity(),
         Command::Doctor {
             identity,
@@ -4586,6 +4596,9 @@ fn add_user_target_is_local(endpoint: &Endpoint) -> bool {
 }
 
 fn requires_session_discovery(command: &Command) -> bool {
+    if matches!(command, Command::Capacity { .. }) {
+        return false;
+    }
     if matches!(command, Command::ToolCallObserved) {
         return true;
     }
@@ -4730,6 +4743,7 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::SessionCustodyTransfer { identity, .. }
         | Command::SessionPoSet { identity, .. }
         | Command::SessionRename { identity, .. }
+        | Command::Capacity { identity, .. }
         | Command::SessionConnect { identity, .. }
         | Command::Assign { identity, .. }
         | Command::Dispatch { identity, .. }
@@ -4866,7 +4880,11 @@ fn current_session_key_from(cwd: &Path) -> Result<String, String> {
         let path = directory.join(".tightbeam-session");
         match fs::symlink_metadata(&path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => {
+            Err(error) => {
+                eprintln!(
+                    "Session marker inspection failed ({:?}): {error}",
+                    error.kind()
+                );
                 return Err(format!(
                     "session identity unavailable: cannot inspect marker '{}'",
                     path.display()
@@ -4876,9 +4894,17 @@ fn current_session_key_from(cwd: &Path) -> Result<String, String> {
         }
         // An existing but unreadable/broken nearest marker must never fall back
         // to another session's ancestor. Errors omit both bytes and parser excerpts.
-        let encoded = fs::read_to_string(&path)
-            .map_err(|_| format!("malformed session marker '{}': unreadable", path.display()))?;
-        let config: Value = serde_json::from_str(&encoded).map_err(|_| {
+        let encoded = fs::read_to_string(&path).map_err(|error| {
+            eprintln!("Session marker read failed ({:?}): {error}", error.kind());
+            format!("malformed session marker '{}': unreadable", path.display())
+        })?;
+        let config: Value = serde_json::from_str(&encoded).map_err(|error| {
+            eprintln!(
+                "Session marker JSON decode failed ({:?}): invalid JSON at line {}, column {}",
+                error.classify(),
+                error.line(),
+                error.column()
+            );
             format!(
                 "malformed session marker '{}': invalid JSON",
                 path.display()
@@ -5394,6 +5420,49 @@ mod tests {
         assert_eq!(request["params"]["choices"], serde_json::json!(["Yes"]));
         assert!(request.get("sessionKey").is_none());
         assert!(request["params"].get("sessionKey").is_none());
+    }
+
+    #[test]
+    fn progress_send_keeps_type_kind_and_answer_controls() {
+        let base = [
+            "harklight-send",
+            "--session",
+            "new",
+            "--sender-id",
+            "sender",
+            "--title",
+            "Question",
+            "--progress",
+            "42",
+            "--progress-stage",
+            " Review ",
+            "--type",
+            "request",
+            "--kind",
+            "progress",
+        ];
+        let choices = [
+            base.as_slice(),
+            &["--choices-json", r#"["Proceed"]"#, "--reply"],
+        ]
+        .concat();
+        let answer_ui = [base.as_slice(), &["--answer-ui", "cover.json"]].concat();
+
+        for args in [&choices, &answer_ui] {
+            let request: Value = serde_json::from_str(&body(args)).unwrap();
+            assert_eq!(request["verb"], "harklight-send");
+            let params = &request["params"];
+            assert_eq!(params["messageType"], "request");
+            assert_eq!(params["messageKind"], "progress");
+            assert_eq!(params["progress"], 42);
+            assert_eq!(params["progressStage"], " Review ");
+            if args == &choices {
+                assert_eq!(params["choices"], serde_json::json!(["Proceed"]));
+                assert_eq!(params["reply"], true);
+            } else {
+                assert_eq!(params["answerUi"], "cover.json");
+            }
+        }
     }
 
     #[test]

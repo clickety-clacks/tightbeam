@@ -1,8 +1,12 @@
 defmodule Tightbeam.ReleaseFixtureUpgradeTest do
   use Tightbeam.TestCase, async: false
 
+  alias Tightbeam.ReleaseUpgradeFixture
+
+  import ReleaseUpgradeFixture,
+    only: [await_exit: 1, boot_log: 1, fixture_runtime: 0, intact?: 1, restore: 1, sqlite: 2]
+
   @fixtures Path.join(__DIR__, "fixtures/releases")
-  @boot "release_upgrade_boot.exs"
   @predecessor "0.1.17+5505.sql"
   # Add a filename here when direct skip-release upgrades are supported.
   @direct_upgrades []
@@ -344,55 +348,10 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
     %{runtime | env: runtime.env ++ [{"TB_UPGRADE_SUBTREE_PROBE", operation}]}
   end
 
-  defp fixture_runtime do
-    tmp = Path.join(System.tmp_dir!(), "release-upgrade-#{Tightbeam.Id.uuid4()}")
-    on_exit(fn -> File.rm_rf!(tmp) end)
-    runtime = Tightbeam.GuardRuntimeFixture.prepare!(tmp, @boot)
-    File.mkdir_p!(runtime.base)
-
-    File.write!(
-      Path.join(runtime.base, ".soak-arena"),
-      "tightbeam recovery acceptance arena v1\n"
-    )
-
-    Tightbeam.RecoveryFixture.place_adapter!(runtime.base, seed_credential: false)
-    runtime
-  end
-
-  defp restore(filename) do
-    runtime = fixture_runtime()
-    db = Path.join(runtime.base, "state.db")
-    dump = Path.join(@fixtures, filename)
-    assert {"", 0} = System.cmd("sqlite3", ["-batch", "-bail", db, ".read \"#{dump}\""])
-    assert intact?(db)
-    {runtime, db}
-  end
-
   defp boot(runtime, db, interrupt?, accounts? \\ true) do
-    stamp =
-      if File.exists?(db),
-        do: db |> sqlite("SELECT shape FROM schema_stamp") |> String.trim(),
-        else: ""
-
-    env =
-      runtime.env ++
-        [
-          {"npm_config_offline", "true"},
-          {"TB_UPGRADE_INTERRUPT", if(interrupt?, do: "1", else: "0")},
-          {"TB_UPGRADE_ACCOUNTS", if(accounts?, do: "1", else: "0")}
-        ]
-
-    Port.open({:spawn_executable, runtime.executable}, [
-      :binary,
-      :exit_status,
-      :stderr_to_stdout,
-      {:line, 8192},
-      {:args, runtime.args ++ [stamp]},
-      {:env,
-       Enum.map(env, fn
-         {key, nil} -> {String.to_charlist(key), false}
-         {key, value} -> {String.to_charlist(key), String.to_charlist(value)}
-       end)}
+    ReleaseUpgradeFixture.boot(runtime, db, [
+      {"TB_UPGRADE_INTERRUPT", if(interrupt?, do: "1", else: "0")},
+      {"TB_UPGRADE_ACCOUNTS", if(accounts?, do: "1", else: "0")}
     ])
   end
 
@@ -413,18 +372,6 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
     end
   end
 
-  defp await_exit(port, ready? \\ false, output \\ []) do
-    receive do
-      {^port, {:data, {:eol, "UPGRADE_READY"}}} -> await_exit(port, true, output)
-      {^port, {:data, {_, line}}} -> await_exit(port, ready?, [line | output])
-      {^port, {:exit_status, status}} -> {status, ready?, boot_log(output)}
-    after
-      30_000 -> flunk("upgrade subprocess did not exit:\n#{boot_log(output)}")
-    end
-  end
-
-  defp boot_log(output), do: output |> Enum.reverse() |> Enum.join("\n")
-
   defp assert_upgrade(runtime, db, original) do
     {status, ready?, output} = await_exit(boot(runtime, db, false))
     assert {status, ready?} == {0, true}, "restart did not complete:\n#{output}"
@@ -440,8 +387,6 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
     assert preserved_rows(db) == original
   end
 
-  defp intact?(db), do: sqlite(db, "PRAGMA integrity_check; PRAGMA foreign_key_check;") == "ok\n"
-
   defp provider_schema?(db) do
     sqlite(db, "SELECT name FROM sqlite_schema WHERE name = 'provider_account_schema_stamp'") !=
       ""
@@ -452,8 +397,4 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
     Map.new(@preserved_tables, fn table -> {table, sqlite(db, "SELECT * FROM #{table}")} end)
   end
 
-  defp sqlite(db, statement) do
-    assert {result, 0} = System.cmd("sqlite3", ["-batch", "-bail", db, statement])
-    result
-  end
 end
