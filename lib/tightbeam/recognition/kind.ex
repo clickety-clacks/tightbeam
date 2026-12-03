@@ -25,7 +25,11 @@ defmodule Tightbeam.Recognition.Kind do
   A handler keeps a clause for every facts version it still reads.
   """
 
-  @type outcome :: :ok | {:await_fact, String.t(), String.t()} | {:defer_until, integer()}
+  @type outcome ::
+          :ok
+          | {:await_fact, String.t(), String.t()}
+          | {:defer_until, integer()}
+          | {:deliver, [term()]}
 
   @doc "The stored operation kind."
   @callback kind() :: String.t()
@@ -54,5 +58,13 @@ defmodule Tightbeam.Recognition.Kind do
               facts :: map()
             ) :: outcome()
 
-  @optional_callbacks replay: 3, run: 4
+  @doc """
+  Make the deliveries a `replay/3` returned as `{:deliver, deliveries}`. Runs
+  after the replay commits and outside any transaction; the row settles only
+  afterwards, so delivery is at least once. Required for a kind that returns
+  `{:deliver, _}`.
+  """
+  @callback deliver(Tightbeam.DB.server(), deliveries :: [term()]) :: term()
+
+  @optional_callbacks replay: 3, run: 4, deliver: 2
 end

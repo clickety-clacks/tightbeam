@@ -1,0 +1,51 @@
+defmodule Tightbeam.Recognition.ConditionFactRecognition do
+  @moduledoc """
+  Follow-up kind `condition-fact-recognition`: run the row-commit reactions for
+  the transitions a commit recorded, recognize the condition facts it filed,
+  and deliver what that recognition owes outside the transaction.
+
+  Facts, version 1: `%{"transitions" => [encoded transition], "factIds" =>
+  [integer]}`. The fact ids are the ones the committing site recognizes; they
+  cannot be derived from the transitions, because a site may recognize a fact
+  it did not file in this commit, or file one it does not recognize. The
+  source is the transitions' `domain:row_id` pairs and each recognized fact.
+
+  Delivery runs after the replay commits and before the row settles, so a
+  crash in between replays the row: at least once. Recognition is idempotent,
+  so a repeated replay recognizes nothing twice.
+  """
+
+  @behaviour Tightbeam.Recognition.Kind
+
+  alias Tightbeam.Recognition.{Owed, TransitionCodec}
+
+  @impl true
+  def kind, do: "condition-fact-recognition"
+
+  @impl true
+  def version, do: 1
+
+  @impl true
+  def describe(%Owed{fact_ids: fact_ids}, transitions) when is_list(fact_ids) do
+    if transitions == [] and fact_ids == [] do
+      :none
+    else
+      source =
+        Enum.map(transitions, &"#{&1[:domain]}:#{&1[:row_id]}") ++
+          Enum.map(fact_ids, &"condition_fact:#{&1}")
+
+      {:owe, Enum.join(source, ","),
+       %{"transitions" => TransitionCodec.encode!(transitions), "factIds" => fact_ids}}
+    end
+  end
+
+  @impl true
+  def replay(txn, 1, %{"transitions" => transitions, "factIds" => fact_ids})
+      when is_list(transitions) and is_list(fact_ids) do
+    Tightbeam.Wakes.row_commit_in_txn(txn, TransitionCodec.decode!(transitions))
+    {:deliver, Enum.flat_map(fact_ids, &Tightbeam.ConditionFacts.recognize_in_txn(txn, &1))}
+  end
+
+  @impl true
+  def deliver(db, deliveries), do: Tightbeam.ConditionFacts.complete_deliveries(db, deliveries)
+end
