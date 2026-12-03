@@ -289,7 +289,15 @@ defmodule Tightbeam.StateResourceFieldOrderTest do
       assert ItemNameCheck.check(names, declared) == :ok
     end
 
-    assert "condition facts" in Tightbeam.StateResources.__item_names__()
+    for name <- [
+          "condition facts",
+          "roles",
+          "provider accounts",
+          "account serving",
+          "account limits"
+        ] do
+      assert name in Tightbeam.StateResources.__item_names__()
+    end
 
     # Renaming the work-items item in the declaration alone leaves the readers'
     # "work items" without a field order; the compile-time check refuses it.
@@ -307,6 +315,20 @@ defmodule Tightbeam.StateResourceFieldOrderTest do
       assert ItemNameCheck.check(reader.__item_names__(), renamed) ==
                {:error, ~s("work items" has no field order)}
     end
+
+    # The account serializers name their item only through closed_projection/2.
+    {:ok, packaged} =
+      Path.expand("../priv/state_resources.json", __DIR__)
+      |> File.read!()
+      |> JSON.decode!()
+      |> put_in(["resources", "account limits", "itemName"], "account ceilings")
+      |> JSON.encode!()
+      |> StateResourceContract.parse()
+
+    renamed = Map.keys(StateResourceContract.item_field_order(packaged))
+
+    assert ItemNameCheck.check(Tightbeam.StateResources.__item_names__(), renamed) ==
+             {:error, ~s("account limits" has no field order)}
   end
 
   test "the condition-fact serializer emits exactly the declared fields" do
