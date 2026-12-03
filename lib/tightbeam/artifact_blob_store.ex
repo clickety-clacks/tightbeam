@@ -66,21 +66,23 @@ defmodule Tightbeam.ArtifactBlobStore do
       |> Enum.flat_map(&Path.wildcard(Path.join(root, &1)))
       |> Enum.sum_by(fn path -> File.stat!(path).size end)
 
-    {:ok,
-     %{
-       root: root,
-       staging: staging,
-       used: used,
-       staged: 0,
-       budget: Keyword.get(opts, :budget_bytes, @default_budget),
-       floor_bytes: Keyword.get(opts, :floor_bytes, @default_floor_bytes),
-       floor_percent: Keyword.get(opts, :floor_percent, @default_floor_percent),
-       disk_space: Keyword.get(opts, :disk_space, &disk_space/1),
-       uploads: %{},
-       db: Keyword.get(opts, :db),
-       clock: Keyword.get(opts, :clock, fn -> System.system_time(:millisecond) end),
-       full_notice: nil
-     }}
+    state =
+      %{
+        root: root,
+        staging: staging,
+        used: used,
+        staged: 0,
+        budget: Keyword.get(opts, :budget_bytes, @default_budget),
+        floor_bytes: Keyword.get(opts, :floor_bytes, @default_floor_bytes),
+        floor_percent: Keyword.get(opts, :floor_percent, @default_floor_percent),
+        disk_space: Keyword.get(opts, :disk_space, &disk_space/1),
+        uploads: %{},
+        db: Keyword.get(opts, :db),
+        clock: Keyword.get(opts, :clock, fn -> System.system_time(:millisecond) end),
+        full_notice: nil
+      }
+
+    {:ok, %{state | full_notice: load_full_notice(state)}}
   end
 
   @impl true
@@ -303,7 +305,7 @@ defmodule Tightbeam.ArtifactBlobStore do
   defp observe_recovery(%{full_notice: %{size: size}} = state, {:ok, capacity}) do
     if capacity.used_bytes + capacity.staged_bytes + size <= capacity.effective_limit_bytes and
          capacity.free_bytes > capacity.free_floor_bytes,
-       do: %{state | full_notice: nil},
+       do: clear_full_notice(state),
        else: state
   end
 
@@ -327,8 +329,8 @@ defmodule Tightbeam.ArtifactBlobStore do
           "TIGHTBEAM_ARTIFACT_BLOB_FREE_FLOOR_PERCENT. Raising the budget allows more blobs; " <>
           "lowering the free floor permits using more of the volume."
 
-      {:ok, sent?} =
-        Tightbeam.DB.transaction(state.db, fn txn ->
+      result =
+        notice_transaction(state, fn txn ->
           # Same user-contact Main selection as the instance-wide auth blocker notice.
           case Tightbeam.DB.Txn.q(txn, """
                SELECT sessionKey,ownerUserId FROM sessions
@@ -345,7 +347,18 @@ defmodule Tightbeam.ArtifactBlobStore do
                 class: "blocker"
               })
 
-              true
+              notice = %{at: at, size: entry.size}
+
+              Tightbeam.DB.Txn.q(
+                txn,
+                """
+                INSERT INTO org_settings(key,value,updatedAt) VALUES(?1,?2,?3)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value,updatedAt=excluded.updatedAt
+                """,
+                [notice_key(state), JSON.encode!(notice), at]
+              )
+
+              notice
 
             [] ->
               Logger.warning(prompt <> " No active Main session available.")
@@ -353,13 +366,71 @@ defmodule Tightbeam.ArtifactBlobStore do
           end
         end)
 
-      if sent?, do: %{state | full_notice: %{at: at, size: entry.size}}, else: state
+      case result do
+        {:ok, %{at: _} = notice} -> %{state | full_notice: notice}
+        _ -> state
+      end
     else
       state
     end
   end
 
   defp notify_full(state, _entry, _digest, _capacity), do: state
+
+  defp notice_key(state), do: "artifact_blob_full_notice:" <> state.root
+
+  defp load_full_notice(%{db: nil}), do: nil
+
+  defp load_full_notice(state) do
+    case notice_transaction(state, fn txn ->
+           case Tightbeam.DB.Txn.q(txn, "SELECT value FROM org_settings WHERE key=?1", [
+                  notice_key(state)
+                ]) do
+             [[value]] ->
+               %{"at" => at, "size" => size} = JSON.decode!(value)
+               %{at: at, size: size}
+
+             [] ->
+               nil
+           end
+         end) do
+      {:ok, notice} -> notice
+      _ -> nil
+    end
+  end
+
+  defp clear_full_notice(%{db: nil} = state), do: %{state | full_notice: nil}
+
+  defp clear_full_notice(state) do
+    case notice_transaction(state, fn txn ->
+           Tightbeam.DB.Txn.q(txn, "DELETE FROM org_settings WHERE key=?1", [notice_key(state)])
+         end) do
+      {:ok, _} -> %{state | full_notice: nil}
+      _ -> state
+    end
+  end
+
+  # Notification failure must never replace the capture refusal or kill other uploads.
+  defp notice_transaction(state, fun) do
+    try do
+      case Tightbeam.DB.transaction(state.db, fun) do
+        {:ok, _} = result ->
+          result
+
+        {:error, _} = error ->
+          Logger.warning("Artifact store full notice persistence failed; will retry on refusal")
+          error
+      end
+    rescue
+      _ ->
+        Logger.warning("Artifact store full notice persistence raised; will retry on refusal")
+        {:error, :notice_failed}
+    catch
+      kind, _ ->
+        Logger.warning("Artifact store full notice persistence #{kind}; will retry on refusal")
+        {:error, :notice_failed}
+    end
+  end
 
   defp pin(entry, digest), do: %{custody: "pinned", sha256: digest, size: entry.size}
 
