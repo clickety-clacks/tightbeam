@@ -2882,6 +2882,7 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp stop_worker(state, handle) do
+    exit_read = pending_exit_custody_read(state, handle)
     state = cancel_retry(state, handle)
 
     state =
@@ -2907,9 +2908,20 @@ defmodule Tightbeam.HarklightWakes do
     }
 
     state =
-      if Map.has_key?(state.pending_failures, handle),
-        do: schedule_listener_retry(state, handle, @feed_read_retry_delay, :recover),
-        else: state
+      case exit_read do
+        {:read_exit, observed, _} ->
+          schedule_listener_retry(
+            state,
+            handle,
+            @feed_read_retry_delay,
+            {:read_exit, observed, :recover}
+          )
+
+        _ ->
+          if Map.has_key?(state.pending_failures, handle),
+            do: schedule_listener_retry(state, handle, @feed_read_retry_delay, :recover),
+            else: state
+      end
 
     case Map.fetch(state.workers, handle) do
       {:ok, worker} ->
@@ -3605,9 +3617,14 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  defp exit_custody_unresolved?(state, handle) do
-    match?({_, _, {:read_exit, _, _}}, state.recovery_checks[handle]) or
-      match?({:read_exit, _, _}, state.retry_actions[handle])
+  defp exit_custody_unresolved?(state, handle),
+    do: match?({:read_exit, _, _}, pending_exit_custody_read(state, handle))
+
+  defp pending_exit_custody_read(state, handle) do
+    case state.recovery_checks[handle] do
+      {_, _, {:read_exit, _, _} = read} -> read
+      _ -> state.retry_actions[handle]
+    end
   end
 
   defp start_allowed_worker(state, handle, mode) do

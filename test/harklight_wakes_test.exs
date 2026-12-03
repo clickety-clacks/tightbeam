@@ -12667,6 +12667,7 @@ defmodule Tightbeam.HarklightWakesTest do
     assert :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
 
     fake_harklight_agent!("""
+    if [ "$1 $2" = "session end" ]; then exit 0; fi
     printf '%s\n' "$*" >> "$0.calls"
     printf '%s\n' '{"kind":"caught_up","rev":8}'
     while [ ! -e "$0.revoke" ]; do sleep 0.02; done
@@ -12698,6 +12699,12 @@ defmodule Tightbeam.HarklightWakesTest do
       match?({:read_exit, _, {:replace, :new_request}}, state.retry_actions[@handle])
     end)
 
+    Org.set_host(db, call.session_key, "other-host")
+
+    await_manager_state(manager, fn state ->
+      match?({:read_exit, _, :recover}, state.retry_actions[@handle])
+    end)
+
     expected = "listen --follow --session #{@handle} --after 8\n"
     assert File.read!(agent <> ".calls") == expected
     File.rmdir!(intent)
@@ -12709,11 +12716,20 @@ defmodule Tightbeam.HarklightWakesTest do
       ) and not Map.has_key?(state.recovery_owners, @handle)
     end)
 
+    assert {:ok, [[@handle]]} = DB.query(db, "SELECT handle FROM harklight_feed_stops")
+    assert {:ok, [[8]]} = DB.query(db, "SELECT rev FROM harklight_feed_checkpoints")
+
+    Org.set_host(db, call.session_key, Placement.local_host_name())
+    HarklightWakes.origin_ready(call.session_key)
+
     assert %{outcome: "refused", code: "harklight_feed_stopped"} =
              HarklightWakes.restore_listener(db, call, @handle)
 
-    assert {:ok, [[@handle]]} = DB.query(db, "SELECT handle FROM harklight_feed_stops")
-    assert {:ok, [[8]]} = DB.query(db, "SELECT rev FROM harklight_feed_checkpoints")
+    await_manager_state(manager, fn state ->
+      not Map.has_key?(state.workers, @handle) and
+        not List.keymember?(state.admission_queue, @handle, 0)
+    end)
+
     assert File.read!(agent <> ".calls") == expected
   end
 end
