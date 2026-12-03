@@ -403,6 +403,9 @@ pub enum Command {
         session_key: String,
         display_name: String,
     },
+    DecisionWatch {
+        owner: String,
+    },
     SessionConnect {
         identity: Identity,
         session_key: String,
@@ -655,6 +658,7 @@ pub enum Command {
     WorkItemClose {
         identity: Identity,
         work_item_id: String,
+        reason: Option<String>,
     },
     WorkItemFail {
         identity: Identity,
@@ -1246,6 +1250,8 @@ COMMANDS:
   session-rename --session <key> --display-name <label>
       Change a session's display name without changing its stable session key.
 
+  decision-watch --as-user <userId>
+
   capacity [show] [--account <accountId>] [--refresh] [--json]
       Show usage, reset times, reading freshness and subscription status.
       Capacity reads require an administrator credential.
@@ -1394,7 +1400,7 @@ COMMANDS:
       Shelve an unstaffed item (open → iceboxed). Requires zero open
       assignments; records the reason; work-item-reopen resumes it.
   work-item-reopen <workItemId>
-  work-item-close <workItemId>
+  work-item-close <workItemId> [--reason completed|canceled|superseded]
       Conclude an item (→ closed). Requires zero open assignments.
   work-item-fail <workItemId> [--reason <text>]
       Rule an item failed (→ failed). Requires zero open assignments.
@@ -3992,6 +3998,14 @@ fn parse_flags(
                     .ok_or("--display-name is required")?,
             })
         }
+        "decision-watch" => {
+            let usage = "usage: tightbeam decision-watch --as-user <userId>";
+            if parsed.positional.len() != 1 || flags.len() != 1 {
+                return Err(usage.to_owned());
+            }
+            let owner = nonempty(flags, "as-user").ok_or_else(|| usage.to_owned())?;
+            Ok(Command::DecisionWatch { owner })
+        }
         "capacity" => parse_capacity(&parsed),
         "session-connect" => {
             let usage = "usage: tightbeam session-connect --session <sessionKey> [--as-user <userId> | --as-process <name>]";
@@ -4937,12 +4951,20 @@ fn parse_flags(
             })
         }
         "work-item-close" => {
-            if parsed.positional.len() != 2 {
-                return Err("usage: tightbeam work-item-close <workItemId>".to_owned());
+            let reason = flags.get("reason");
+            if parsed.positional.len() != 2
+                || parsed.missing_values.contains("reason")
+                || parsed.duplicates.contains("reason")
+                || reason.is_some_and(|value| {
+                    !matches!(value.as_str(), "completed" | "canceled" | "superseded")
+                })
+            {
+                return Err("usage: tightbeam work-item-close <workItemId> [--reason completed|canceled|superseded]".to_owned());
             }
             Ok(Command::WorkItemClose {
                 identity: identity(flags)?,
                 work_item_id: parsed.positional[1].clone(),
+                reason: reason.cloned(),
             })
         }
         "work-item-fail" => {
@@ -8467,6 +8489,24 @@ mod tests {
     }
 
     #[test]
+    fn work_item_close_rejects_invalid_or_missing_reason() {
+        for argv in [
+            vec!["work-item-close", "wi_1", "--reason"],
+            vec!["work-item-close", "wi_1", "--reason", "failed"],
+            vec![
+                "work-item-close",
+                "wi_1",
+                "--reason",
+                "completed",
+                "--reason",
+                "canceled",
+            ],
+        ] {
+            assert!(parse(strings(&argv)).is_err());
+        }
+    }
+
+    #[test]
     fn capacity_grammar_rejects_invalid_options() {
         assert_eq!(
             parse(strings(&[
@@ -8575,6 +8615,7 @@ mod tests {
                 "config",
                 "decision-request",
                 "decision-requests",
+                "decision-watch",
                 "dispatch",
                 "setup",
                 "doctor",

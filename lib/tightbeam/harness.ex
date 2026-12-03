@@ -522,6 +522,9 @@ defmodule Tightbeam.Harness do
 
   def enabled_module(_value), do: nil
 
+  @doc "Whether packaged metadata can fill a missing model entry for compaction."
+  def compactor_metadata_fallback?(module), do: module == Tightbeam.Harness.Claude
+
   @doc "Whether the registered harness accepts inline image attachments in turn prompts."
   @spec inline_attachments?(atom() | binary()) :: boolean()
   def inline_attachments?(harness) do

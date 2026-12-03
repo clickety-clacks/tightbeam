@@ -221,6 +221,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
         | Command::UpdateClients { .. }
         | Command::Assimilate(_)
         | Command::SessionConnect { .. }
+        | Command::DecisionWatch { .. }
         | Command::Capacity { .. } => {
             Err("command does not dispatch through /agent/dispatch".to_owned())
         }
@@ -1823,12 +1824,14 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
         Command::WorkItemClose {
             identity,
             work_item_id,
-        } => Ok(request(
-            identity,
-            "work-item-close",
-            vec![],
-            vec![string_field("workItemId", work_item_id)],
-        )),
+            reason,
+        } => {
+            let mut params = vec![string_field("workItemId", work_item_id)];
+            if let Some(value) = reason {
+                params.push(string_field("reason", value));
+            }
+            Ok(request(identity, "work-item-close", vec![], params))
+        }
         Command::WorkItemFail {
             identity,
             work_item_id,
@@ -4317,6 +4320,10 @@ fn redact_tokens(text: &str) -> String {
 }
 
 pub fn run(command: Command) -> Result<(), String> {
+    if let Command::DecisionWatch { owner } = command {
+        return crate::session_connect::run_decision_watch(owner);
+    }
+
     if let Command::SessionConnect {
         identity,
         session_key,
@@ -4448,7 +4455,7 @@ where
         }
         Command::UpdateClients { identity } => crate::ceremonies::update_clients(&identity),
         Command::Assimilate(args) => crate::ceremonies::assimilate(args),
-        Command::SessionConnect { .. } => {
+        Command::SessionConnect { .. } | Command::DecisionWatch { .. } => {
             unreachable!("session-connect is routed before the shared dispatcher")
         }
         Command::GithubAuthCheck { text_template } => {
@@ -4864,6 +4871,7 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::Doctor { .. }
         | Command::ToolCallObserved
         | Command::GithubAuthCheck { .. }
+        | Command::DecisionWatch { .. }
         | Command::UpdateClients { .. }
         | Command::Assimilate(_) => None,
     }
@@ -7236,6 +7244,10 @@ mod tests {
         assert_eq!(
             body(&["work-item-close", "wi_1", "--as-user", "carla"]),
             r#"{"asUser":"carla","verb":"work-item-close","params":{"workItemId":"wi_1"}}"#
+        );
+        assert_eq!(
+            body(&["work-item-close", "wi_1", "--reason", "superseded"]),
+            r#"{"verb":"work-item-close","params":{"workItemId":"wi_1","reason":"superseded"}}"#
         );
         assert_eq!(
             body(&[

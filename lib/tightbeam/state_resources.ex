@@ -429,7 +429,7 @@ defmodule Tightbeam.StateResources do
                  CASE WHEN p.workItemId IS NULL THEN
                    CAST(COALESCE((SELECT value FROM org_settings WHERE key='default-priority'),'4') AS INTEGER)
                  ELSE p.priority END,
-                 COALESCE(v.rowVersion, wi.createdAt)
+                 COALESCE(v.rowVersion, wi.createdAt), wi.closeReason
           FROM work_items AS wi
           LEFT JOIN work_item_versions AS v ON v.workItemId = wi.id
           LEFT JOIN work_item_priorities AS p ON p.workItemId = wi.id
@@ -518,7 +518,7 @@ defmodule Tightbeam.StateResources do
            CASE WHEN p.workItemId IS NULL THEN
              CAST(COALESCE((SELECT value FROM org_settings WHERE key='default-priority'),'4') AS INTEGER)
            ELSE p.priority END,
-           COALESCE(v.rowVersion, wi.createdAt)
+           COALESCE(v.rowVersion, wi.createdAt), wi.closeReason
     FROM #{source}
     LEFT JOIN work_item_versions AS v ON v.workItemId = wi.id
     LEFT JOIN work_item_priorities AS p ON p.workItemId = wi.id
@@ -1977,7 +1977,8 @@ defmodule Tightbeam.StateResources do
          created_context_known,
          created_at,
          priority,
-         row_version
+         row_version,
+         close_reason
        ]) do
     %{
       id: id,
@@ -1988,6 +1989,7 @@ defmodule Tightbeam.StateResources do
       owner_user_id: owner_user_id,
       state: state,
       fail_reason: fail_reason,
+      close_reason: close_reason,
       routing_wake_id: routing_wake_id,
       slate_wake_id: slate_wake_id,
       created_by_user: created_by_user,
