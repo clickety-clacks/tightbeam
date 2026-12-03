@@ -6,9 +6,8 @@ defmodule Tightbeam.HarklightChild do
 
   def verified_exit?(status), do: status in 0..(@unverified_exit - 1) and status != 101
 
-  # open runs inside the manager's admission callback. Readiness means the
-  # wrapper already owns its lifetime lock; no unregistered launch can pass a
-  # moving marker or a subsequent restart barrier.
+  # The caller owns the port while it waits for the helper's lifetime lock.
+  # Forwarding starts only after the caller accepts the ready child.
   def open(key, executable, args, opts) do
     {helper, lock} = paths(key, opts)
 
@@ -39,7 +38,7 @@ defmodule Tightbeam.HarklightChild do
   end
 
   def command({manager, handle, executable}, args) do
-    case GenServer.call(manager, {:launch_child, handle, executable, args}, :infinity) do
+    case Tightbeam.HarklightAgent.launch_feed(manager, handle, executable, args) do
       {:ok, port, initial, _token} -> collect(port, initial)
       {:error, reason} -> raise "Harklight child launch refused: #{inspect(reason)}"
     end

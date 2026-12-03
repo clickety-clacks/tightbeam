@@ -2430,14 +2430,22 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   @impl true
-  def handle_call({:launch_child, handle, executable, args}, {pid, _} = from, state) do
+  def handle_call({:launch_child, handle}, from, state) do
     if valid_worker?(state, handle, from) do
       token = Tightbeam.Id.uuid4()
 
       case FeedCustody.arm_launch(state.db, handle, token) do
         :ok ->
-          state = %{state | launch_owners: Map.put(state.launch_owners, handle, token)}
-          open_feed_child(state, handle, pid, token, executable, args)
+          next = System.monotonic_time(:millisecond) + state.admission_spacing
+
+          state = %{
+            state
+            | launch_owners: Map.put(state.launch_owners, handle, token),
+              launching: MapSet.delete(state.launching, handle),
+              admission_next: next
+          }
+
+          {:reply, {:ok, token, state.child_opts}, admit_feed(state)}
 
         {:error, :feed_launch_unavailable} = error ->
           {:reply, error, %{state | restart: MapSet.put(state.restart, {handle, :deferred_read})}}
@@ -2447,35 +2455,30 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  defp open_feed_child(state, handle, pid, token, executable, args) do
-    case HarklightAgent.open_feed(handle, executable, args, state.child_opts) do
-      {:ok, port, initial} ->
-        true = Port.connect(port, pid)
-        next = System.monotonic_time(:millisecond) + state.admission_spacing
+  def handle_call({:launch_result, handle, token, result}, from, state) do
+    if valid_worker?(state, handle, from) and state.launch_owners[handle] == token do
+      case result do
+        {:ok, port, initial} ->
+          {:reply, {:ok, port, initial, token},
+           %{state | ports: Map.put(state.ports, handle, port)}}
 
-        state = %{
-          state
-          | launching: MapSet.delete(state.launching, handle),
-            admission_next: next,
-            ports: Map.put(state.ports, handle, port)
-        }
+        {:error, reason} ->
+          status = failure_status("listener_failed", "listen", inspect(reason))
 
-        {:reply, {:ok, port, initial, token}, admit_feed(state)}
+          ended? =
+            case reason do
+              {:child_start_failed, exit_status} ->
+                Tightbeam.HarklightChild.verified_exit?(exit_status)
 
-      {:error, reason} ->
-        status = failure_status("listener_failed", "listen", inspect(reason))
+              other ->
+                other not in [:child_readiness_unknown, :child_readiness_invalid]
+            end
 
-        ended? =
-          case reason do
-            {:child_start_failed, exit_status} ->
-              Tightbeam.HarklightChild.verified_exit?(exit_status)
-
-            other ->
-              other not in [:child_readiness_unknown, :child_readiness_invalid]
-          end
-
-        state = apply_feed_result(state, handle, token, {:failed, status, ended?})
-        {:reply, {:error, :feed_open_accounted}, state}
+          state = apply_feed_result(state, handle, token, {:failed, status, ended?})
+          {:reply, {:error, :feed_open_accounted}, state}
+      end
+    else
+      {:reply, {:error, :listener_fenced}, state}
     end
   end
 

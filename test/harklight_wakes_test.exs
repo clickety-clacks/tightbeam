@@ -12290,4 +12290,58 @@ defmodule Tightbeam.HarklightWakesTest do
         eventually_until(fun, deadline)
     end
   end
+  @tag :tmp_dir
+  test "a child waiting for readiness leaves another conversation free to capture", %{
+    db: db,
+    session: session,
+    tmp_dir: tmp
+  } do
+    second = "7d737f62-bbd7-4c51-978d-f6ff5b4d8147"
+    seed_completion_handle(db, session.session_key, second, "other")
+    assert :ok = HarklightWakes.capture_feed(db, second, 0, [], :live)
+    helper = Path.join(tmp, "child")
+    parent = self()
+
+    File.write!(helper, """
+    #!/bin/sh
+    case "$*" in
+      *#{@handle}*) ;;
+      *) printf '%s\n' 'TIGHTBEAM_CHILD_READY' ;;
+    esac
+    IFS= read -r control
+    """)
+
+    File.chmod!(helper, 0o700)
+
+    listener = fn manager, handle, _vendor ->
+      args = Tightbeam.HarklightAgent.listen_args(handle, :snapshot, false)
+
+      {:ok, _port, _initial, _token} =
+        Tightbeam.HarklightAgent.launch_feed(manager, handle, helper, args)
+
+      :ok =
+        GenServer.call(
+          manager,
+          {:feed_capture, handle, 1, [feed_chat(1, "other", "other-chat")], :baseline},
+          @manager_event_bound_ms
+        )
+
+      send(parent, {:captured_while_waiting, handle})
+      receive do: (:hold -> :ok)
+    end
+
+    manager =
+      start_supervised!(
+        {HarklightWakes,
+         db: db, listener: listener, child_opts: [cli_path: helper, base_dir: tmp]}
+      )
+
+    assert_receive {:captured_while_waiting, ^second}, @manager_event_bound_ms
+    assert %{launch_owners: owners, ports: ports} =
+             :sys.get_state(manager, @manager_event_bound_ms)
+    assert Map.has_key?(owners, @handle)
+    refute Map.has_key?(ports, @handle)
+    assert {:ok, [[^second, 1]]} = DB.query(db, "SELECT handle,rev FROM harklight_feed_checkpoints")
+  end
+
 end
