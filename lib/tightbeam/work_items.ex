@@ -194,13 +194,7 @@ defmodule Tightbeam.WorkItems do
         # metadata doorbell (constitution §2: the owner is nagged about their
         # unassigned item). A keyed replay created nothing, so it stays silent.
         {:created, item, routing_wake, effects} ->
-          if effects != [],
-            do:
-              Dispatch.close_rule_effects(
-                db,
-                call[:rule_effect_handlers] || Tightbeam.Gateway.handlers(%{db: db}),
-                effects
-              )
+          Dispatch.close_rule_effects(db, effects)
 
           best_effort(fn -> on_change(call).(item.id, "metadata") end)
 

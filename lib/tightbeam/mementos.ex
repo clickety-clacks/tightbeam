@@ -234,10 +234,7 @@ defmodule Tightbeam.Mementos do
 
       case result do
         {:ok, {value, effects}} ->
-          handlers =
-            Map.get(original, :rule_effect_handlers) || Tightbeam.Gateway.handlers(%{db: db})
-
-          Tightbeam.Dispatch.close_rule_effects(db, handlers, effects)
+          Tightbeam.Dispatch.close_rule_effects(db, effects)
           value
 
         {:error, error} ->
