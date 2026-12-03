@@ -1425,6 +1425,7 @@ defmodule Tightbeam.HarklightWakes do
        child_opts: child_opts,
        custody_dir: custody_dir,
        restore_task: nil,
+       listener_commands: %{},
        launch_owners: %{},
        write_gates: %{},
        listener: Keyword.get(opts, :listener),
@@ -1482,6 +1483,18 @@ defmodule Tightbeam.HarklightWakes do
     case result do
       {:ok, rows, outages} -> restore_conversations(state, rows, outages)
       {:error, _} -> retry_restore(state)
+    end
+  end
+
+  def handle_info({ref, {:listener_command, result}}, state) when is_reference(ref) do
+    case Map.pop(state.listener_commands, ref) do
+      {nil, _} ->
+        {:noreply, state}
+
+      {{request, from}, commands} ->
+        Process.demonitor(ref, [:flush])
+        state = %{state | listener_commands: commands}
+        {:noreply, finish_listener_command(state, request, from, result)}
     end
   end
 
@@ -1568,6 +1581,13 @@ defmodule Tightbeam.HarklightWakes do
 
   def handle_info({:DOWN, ref, :process, _pid, _reason}, %{restore_task: ref} = state),
     do: retry_restore(state)
+
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, state)
+      when is_map_key(state.listener_commands, ref) do
+    {{request, from}, commands} = Map.pop(state.listener_commands, ref)
+    state = %{state | listener_commands: commands}
+    {:noreply, finish_listener_command(state, request, from, {:error, :reader_exited})}
+  end
 
   def handle_info({:DOWN, ref, :process, _pid, reason}, state) do
     case Map.pop(state.gone_tasks, ref) do
@@ -2766,87 +2786,26 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   def handle_call({:retry_handle, handle}, from, state) do
-    cond do
-      Map.has_key?(state.retry_waiters, handle) or
-          (listener_start_in_flight?(state, handle) and
-             not Map.has_key?(state.retry_timers, handle) and
-             not Map.has_key?(state.recovery_checks, handle) and
-             not List.keymember?(state.admission_queue, handle, 0)) ->
-        {:reply, :in_progress, state}
+    request = {:retry, handle}
+    checking? = Enum.any?(state.listener_commands, fn {_, {current, _}} -> current == request end)
 
-      true ->
-        case DB.query(
-               state.db,
-               "SELECT state FROM harklight_wake_handles WHERE handle=?1",
-               [handle]
-             ) do
-          {:ok, [[state_value]]} when state_value in ["active", "complete"] ->
-            # A listener that ended before its state was recorded leaves an
-            # active row with nothing listening; start it like a failed one.
-            if state_value == "active" and not listener_present?(state, handle) do
-              state = %{
-                state
-                | retry_waiters:
-                    Map.put(state.retry_waiters, handle, %{from: from, started_for: %{}})
-              }
+    if checking? or retry_in_progress?(state, handle) do
+      {:reply, :in_progress, state}
+    else
+      db = state.db
 
-              {:noreply, start_worker(state, handle, :retry)}
-            else
-              {:reply, {:not_failed, state_value}, state}
-            end
-
-          {:ok, [["unavailable"]]} ->
-            state = %{
-              state
-              | retry_waiters:
-                  Map.put(state.retry_waiters, handle, %{from: from, started_for: %{}})
-            }
-
-            {:noreply, start_worker(state, handle, :retry)}
-
-          {:ok, []} ->
-            {:reply, {:failed, "handle no longer exists", %{eligibility_undecidable: true}},
-             state}
-
-          _ ->
-            {:reply, {:failed, "handle state unavailable", %{eligibility_undecidable: true}},
-             state}
-        end
+      read_listener_command(state, request, from, fn ->
+        DB.query(db, "SELECT state FROM harklight_wake_handles WHERE handle=?1", [handle])
+      end)
     end
   end
 
-  @impl true
-  def handle_call({:restore_listener, session_key, handle}, _from, state) do
-    # The conversation belongs to its current receiver: a custody transfer or
-    # retirement handoff moves it off the session that first opened it.
-    case DB.query(
-           state.db,
-           """
-           SELECT COALESCE(h.currentReceiverSessionKey,h.sessionKey),h.host,h.state,
-             #{choice_sql()},s.handle IS NOT NULL OR p.handle IS NOT NULL,h.lastError
-           FROM harklight_wake_handles h
-           LEFT JOIN harklight_feed_pauses p ON p.handle=h.handle
-           LEFT JOIN harklight_feed_stops s ON s.handle=h.handle
-           WHERE h.handle=?1
-           """,
-           [handle]
-         ) do
-      {:ok, [[^session_key, host, handle_state, choice, recorded, last_error]]}
-      when handle_state in ["active", "unavailable"] ->
-        case HarklightHoldReason.from_record(choice, recorded, last_error) do
-          nil -> restore_eligible_listener(state, handle, host)
-          hold -> {:reply, {:error, HarklightHoldReason.code(hold)}, state}
-        end
+  def handle_call({:restore_listener, session_key, handle}, from, state) do
+    db = state.db
 
-      {:ok, [[_, _, _, _, _, _]]} ->
-        {:reply, {:error, "harklight_origin_mismatch"}, state}
-
-      {:ok, []} ->
-        {:reply, {:error, "harklight_handle_unknown"}, state}
-
-      {:error, _reason} ->
-        {:reply, {:error, "harklight_listener_unavailable"}, state}
-    end
+    read_listener_command(state, {:restore, handle}, from, fn ->
+      restore_listener_eligibility(db, handle, session_key)
+    end)
   end
 
   @impl true
@@ -3524,26 +3483,111 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  defp restore_eligible_listener(state, handle, host) do
-    case listener_eligibility(state.db, handle, host) do
-      {:ok, true} ->
-        already_running? =
-          Map.has_key?(state.workers, handle) and not Map.has_key?(state.failures, handle)
+  defp read_listener_command(state, request, from, read) do
+    task = Task.async(fn -> {:listener_command, read.()} end)
+    commands = Map.put(state.listener_commands, task.ref, {request, from})
+    {:noreply, %{state | listener_commands: commands}}
+  end
 
-        state =
-          cond do
-            already_running? -> state
-            Map.has_key?(state.workers, handle) -> force_worker(state, handle, :existing)
-            true -> start_worker(state, handle, :existing)
+  defp retry_in_progress?(state, handle) do
+    Map.has_key?(state.retry_waiters, handle) or
+      (listener_start_in_flight?(state, handle) and
+         not Map.has_key?(state.retry_timers, handle) and
+         not Map.has_key?(state.recovery_checks, handle) and
+         not List.keymember?(state.admission_queue, handle, 0))
+  end
+
+  defp finish_listener_command(state, {:retry, handle}, from, result) do
+    cond do
+      retry_in_progress?(state, handle) ->
+        GenServer.reply(from, :in_progress)
+        state
+
+      result == {:ok, [["unavailable"]]} or
+          (result == {:ok, [["active"]]} and not listener_present?(state, handle)) ->
+        waiter = %{from: from, started_for: %{}}
+        state = %{state | retry_waiters: Map.put(state.retry_waiters, handle, waiter)}
+        start_worker(state, handle, :retry)
+
+      true ->
+        reply =
+          case result do
+            {:ok, [[status]]} when status in ["active", "complete"] ->
+              {:not_failed, status}
+
+            {:ok, []} ->
+              {:failed, "handle no longer exists", %{eligibility_undecidable: true}}
+
+            _ ->
+              {:failed, "handle state unavailable", %{eligibility_undecidable: true}}
           end
 
-        {:reply, {:ok, if(already_running?, do: "active", else: "restoring")}, state}
+        GenServer.reply(from, reply)
+        state
+    end
+  end
 
-      {:ok, false} ->
-        {:reply, {:error, "harklight_origin_unavailable"}, state}
+  defp finish_listener_command(state, {:restore, handle}, from, :eligible) do
+    already_running? =
+      Map.has_key?(state.workers, handle) and not Map.has_key?(state.failures, handle)
 
-      {:error, _reason} ->
-        {:reply, {:error, "harklight_listener_unavailable"}, state}
+    state =
+      cond do
+        already_running? -> state
+        Map.has_key?(state.workers, handle) -> force_worker(state, handle, :existing)
+        true -> start_worker(state, handle, :existing)
+      end
+
+    GenServer.reply(from, {:ok, if(already_running?, do: "active", else: "restoring")})
+    state
+  end
+
+  defp finish_listener_command(state, {:restore, _handle}, from, {:error, :reader_exited}) do
+    GenServer.reply(from, {:error, "harklight_listener_unavailable"})
+    state
+  end
+
+  defp finish_listener_command(state, {:restore, _handle}, from, error) do
+    GenServer.reply(from, error)
+    state
+  end
+
+  defp restore_listener_eligibility(db, handle, session_key) do
+    # The current receiver owns the conversation after a custody transfer.
+    case DB.query(
+           db,
+           """
+           SELECT COALESCE(h.currentReceiverSessionKey,h.sessionKey),h.host,h.state,
+             #{choice_sql()},s.handle IS NOT NULL OR p.handle IS NOT NULL,h.lastError
+           FROM harklight_wake_handles h
+           LEFT JOIN harklight_feed_pauses p ON p.handle=h.handle
+           LEFT JOIN harklight_feed_stops s ON s.handle=h.handle
+           WHERE h.handle=?1
+           """,
+           [handle]
+         ) do
+      {:ok, [[^session_key, host, handle_state, choice, recorded, last_error]]}
+      when handle_state in ["active", "unavailable"] ->
+        case HarklightHoldReason.from_record(choice, recorded, last_error) do
+          nil ->
+            case listener_eligibility(db, handle, host) do
+              {:ok, true} -> :eligible
+              {:ok, false} -> {:error, "harklight_origin_unavailable"}
+              {:error, _} -> {:error, "harklight_listener_unavailable"}
+            end
+
+          hold ->
+            {:error, HarklightHoldReason.code(hold)}
+        end
+
+      {:ok, [[_, _, _, _, _, _]]} ->
+        {:error, "harklight_origin_mismatch"}
+
+      {:ok, []} ->
+        {:error, "harklight_handle_unknown"}
+
+      {:error, _} ->
+        {:error, "harklight_listener_unavailable"}
     end
   end
 
