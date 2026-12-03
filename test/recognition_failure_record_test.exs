@@ -1,0 +1,352 @@
+defmodule Tightbeam.RecognitionFailureRecordTest do
+  # A follow-up attempt that fails keeps its cause: each failed attempt is
+  # logged with the row's id, kind, source and attempt number and the failure's
+  # sanitised class and code, and the row's last failure is stored beside it,
+  # so a flagged row says why without the logs. Nothing free-form is kept.
+  use ExUnit.Case, async: false
+
+  alias Tightbeam.DB
+  alias Tightbeam.DB.Txn
+  alias Tightbeam.Recognition
+  alias Tightbeam.RecognitionScriptKind, as: Script
+
+  @secret "secret-token-7f3a9c"
+
+  defmodule LogTap do
+    @moduledoc false
+    # An Erlang logger handler runs in the process that logs, so a line the
+    # retry worker logs has reached the test before the worker's pass ends.
+    def log(%{msg: msg}, %{config: %{pid: pid}}), do: send(pid, {:logged, text(msg)})
+
+    defp text({:string, chardata}), do: IO.chardata_to_string(chardata)
+    defp text({:report, report}), do: inspect(report)
+    defp text({format, args}), do: :io_lib.format(format, args) |> IO.chardata_to_string()
+  end
+
+  setup do
+    db = start_supervised!({DB, path: ":memory:", name: nil})
+    :ok = DB.execute(db, Script.schema())
+    handler = :"recognition_failure_tap_#{System.unique_integer([:positive])}"
+    :ok = :logger.add_handler(handler, LogTap, %{config: %{pid: self()}})
+    on_exit(fn -> :logger.remove_handler(handler) end)
+    %{db: db, retry: :sys.get_state(db).retry}
+  end
+
+  test "a data row failing five times keeps the cause of each attempt and the flagging one",
+       ctx do
+    {:ok, _} = DB.query(ctx.db, "UPDATE recognition_script SET outcome='raise'")
+    id = owe_data(ctx, "flagged-data")
+
+    for attempt <- 1..5 do
+      retry_now(ctx)
+      flagged = if attempt == 5, do: 1, else: 0
+
+      assert [[^attempt, ^flagged]] = row(ctx, id)
+
+      assert [[^attempt, "test-script", ~s(test:"flagged-data"), "RuntimeError", nil]] =
+               failure(ctx, id)
+
+      assert_logged(
+        "pending recognition failed; id=#{id} kind=test-script " <>
+          ~s(source=test:"flagged-data" attempt=#{attempt} flagged=#{flagged} ) <>
+          "class=RuntimeError code=none"
+      )
+    end
+  end
+
+  test "a closure row failing five times keeps the cause of each attempt and the flagging one",
+       ctx do
+    id = owe_closure(ctx, fn _txn, _result -> exit(:timeout) end)
+
+    for attempt <- 1..5 do
+      retry_now(ctx)
+      flagged = if attempt == 5, do: 1, else: 0
+
+      assert [[^attempt, ^flagged]] = row(ctx, id)
+
+      assert [
+               [
+                 ^attempt,
+                 "closure:Tightbeam.RecognitionFailureRecordTest",
+                 nil,
+                 "recognition",
+                 "callback-exit:timeout"
+               ]
+             ] = failure(ctx, id)
+
+      assert_logged(
+        "pending recognition failed; id=#{id} kind=closure:Tightbeam.RecognitionFailureRecordTest " <>
+          "source=none attempt=#{attempt} flagged=#{flagged} class=recognition code=callback-exit:timeout"
+      )
+    end
+  end
+
+  test "each cause is told apart", ctx do
+    cases = [
+      {fn _txn, _result -> raise ArgumentError, "bad" end, "ArgumentError", nil},
+      {fn _txn, _result -> throw(:stop) end, "recognition", "callback-throw:stop"},
+      {fn _txn, _result -> {:error, :not_found} end, "recognition", "returned-error:not_found"},
+      {fn txn, _result -> Txn.q(txn, "INSERT INTO missing_table VALUES(1)") end, "MatchError",
+       "no-such-table"}
+    ]
+
+    for {callback, class, code} <- cases do
+      id = owe_closure(ctx, callback)
+      retry_now(ctx)
+      assert [[1, _kind, nil, ^class, ^code]] = failure(ctx, id)
+      {:ok, _} = DB.query(ctx.db, "DELETE FROM pending_recognition WHERE id=?1", [id])
+    end
+  end
+
+  test "a closure whose process ends without replying is not reported as a timeout", ctx do
+    id = owe_closure(ctx, fn _db, _id, _result -> Process.exit(self(), :normal) end)
+    retry_now(ctx)
+    assert [[1, _kind, nil, "recognition", "task-exit:normal"]] = failure(ctx, id)
+  end
+
+  test "a closure from a changed build says so", ctx do
+    id = owe_closure(ctx, fn _txn, result -> result end)
+
+    # The stored checksum no longer matches the installed module.
+    {:ok, [[payload]]} =
+      DB.query(ctx.db, "SELECT payload FROM pending_recognition WHERE id=?1", [id])
+
+    {module, _md5, callback, result, transitions, deliveries?} = :erlang.binary_to_term(payload)
+    stale = :erlang.term_to_binary({module, "stale", callback, result, transitions, deliveries?})
+
+    {:ok, _} =
+      DB.query(ctx.db, "UPDATE pending_recognition SET payload=?2 WHERE id=?1", [
+        id,
+        {:blob, stale}
+      ])
+
+    retry_now(ctx)
+    assert [[1, _kind, nil, "recognition", "build-changed"]] = failure(ctx, id)
+  end
+
+  test "undecodable data is recorded as such", ctx do
+    {:ok, _} =
+      DB.query(
+        ctx.db,
+        "INSERT INTO pending_recognition(id,version,payload,nextAt) VALUES('bad',2,'{\"kind\":1}',0)"
+      )
+
+    retry_now(ctx)
+    assert [[1, nil, nil, "recognition", "malformed-data"]] = failure(ctx, "bad")
+  end
+
+  test "a failure that carries the row's data keeps none of it", ctx do
+    secret = @secret
+
+    closures = [
+      fn _txn, _result -> raise "refused #{secret}" end,
+      fn _txn, _result -> throw({:refused, secret}) end,
+      fn _txn, _result -> exit({:shutdown, secret}) end,
+      fn _txn, _result -> {:error, secret} end
+    ]
+
+    ids = Enum.map(closures, &owe_closure(ctx, &1))
+
+    for outcome <- ["raise-facts", "exit-facts"] do
+      {:ok, _} = DB.query(ctx.db, "UPDATE recognition_script SET outcome=?1", [outcome])
+      id = owe_data(ctx, "x")
+
+      # Only the data row's facts carry the secret here, never its source.
+      {:ok, _} =
+        DB.query(
+          ctx.db,
+          "UPDATE pending_recognition SET payload=CAST(replace(CAST(payload AS TEXT),'\"mark\":\"x\"',?2) AS BLOB) WHERE id=?1",
+          [id, ~s("mark":"#{secret}")]
+        )
+
+      {:ok, [[payload]]} =
+        DB.query(ctx.db, "SELECT payload FROM pending_recognition WHERE id=?1", [id])
+
+      assert payload =~ secret
+
+      retry_now(ctx)
+      assert [[1 | _]] = failure(ctx, id)
+    end
+
+    # The closure rows are retried again on each pass above.
+    for id <- ids, do: assert([[_attempt | _]] = failure(ctx, id))
+
+    assert {:ok, rows} = DB.query(ctx.db, "SELECT * FROM pending_recognition_failures")
+    assert length(rows) == 6
+    refute inspect(rows) =~ secret
+    refute logged() =~ secret
+  end
+
+  test "the failure record goes with its row", ctx do
+    {:ok, _} = DB.query(ctx.db, "UPDATE recognition_script SET outcome='raise'")
+    id = owe_data(ctx, "deleted")
+    retry_now(ctx)
+    assert [[1 | _]] = failure(ctx, id)
+
+    # Any build that deletes the row, including one that predates the record.
+    {:ok, _} = DB.query(ctx.db, "DELETE FROM pending_recognition WHERE id=?1", [id])
+    assert failure(ctx, id) == []
+  end
+
+  describe "schema" do
+    @marker "pending-recognition-failures/v1"
+
+    test "a database from before the record gains it once, and a second boot keeps it" do
+      {root, boot} = file_database("upgrade")
+      on_exit(fn -> File.rm_rf!(root) end)
+
+      # The previous release's shape: everything except the failure record.
+      {:ok, first} = boot.()
+      :ok = Tightbeam.Schema.ensure_all(first)
+      :ok = DB.execute(first, "DROP TABLE pending_recognition_failures")
+
+      {:ok, _} =
+        DB.query(first, "DELETE FROM supervision_liveness_migrations WHERE migrationId=?1", [
+          @marker
+        ])
+
+      {:ok, [[stamp]]} = DB.query(first, "SELECT group_concat(shape) FROM schema_stamp")
+      :ok = GenServer.stop(first)
+
+      {:ok, second} = boot.()
+      :ok = Tightbeam.Schema.ensure_all(second)
+      assert marker_count(second) == 1
+      assert failure_definition(second) =~ "FOREIGN KEY (recognitionId)"
+      # No global admission stamp changes.
+      assert {:ok, [[^stamp]]} = DB.query(second, "SELECT group_concat(shape) FROM schema_stamp")
+      definition = failure_definition(second)
+      :ok = GenServer.stop(second)
+
+      {:ok, third} = boot.()
+      on_exit(fn -> if Process.alive?(third), do: GenServer.stop(third) end)
+      :ok = Tightbeam.Schema.ensure_all(third)
+      assert marker_count(third) == 1
+      assert failure_definition(third) == definition
+    end
+
+    test "a record table without its marker is refused" do
+      {root, boot} = file_database("unmarked")
+      on_exit(fn -> File.rm_rf!(root) end)
+
+      {:ok, first} = boot.()
+      :ok = Tightbeam.Schema.ensure_all(first)
+
+      {:ok, _} =
+        DB.query(first, "DELETE FROM supervision_liveness_migrations WHERE migrationId=?1", [
+          @marker
+        ])
+
+      :ok = GenServer.stop(first)
+
+      {:ok, second} = boot.()
+      on_exit(fn -> if Process.alive?(second), do: GenServer.stop(second) end)
+
+      assert_raise Tightbeam.Schema.ShapeError,
+                   ~r/incompatible pending_recognition_failures/,
+                   fn -> Tightbeam.Schema.ensure_all(second) end
+
+      assert marker_count(second) == 0
+    end
+
+    test "a marker without its record table is refused" do
+      {root, boot} = file_database("missing")
+      on_exit(fn -> File.rm_rf!(root) end)
+
+      {:ok, first} = boot.()
+      :ok = Tightbeam.Schema.ensure_all(first)
+      :ok = DB.execute(first, "DROP TABLE pending_recognition_failures")
+      :ok = GenServer.stop(first)
+
+      {:ok, second} = boot.()
+      on_exit(fn -> if Process.alive?(second), do: GenServer.stop(second) end)
+
+      assert_raise Tightbeam.Schema.ShapeError,
+                   ~r/incompatible pending_recognition_failures/,
+                   fn -> Tightbeam.Schema.ensure_all(second) end
+    end
+  end
+
+  defp file_database(name) do
+    root = Path.join(System.tmp_dir!(), "recognition-failures-#{name}-#{Tightbeam.Id.uuid4()}")
+    prepared = Tightbeam.GuardRuntimeFixture.prepare!(root, "schema_shape_runtime.exs")
+    path = Path.join(prepared.base, "state.db")
+
+    {root,
+     fn ->
+       DB.start_link(path: path, name: nil, guard_inputs: [], payload_root: prepared.payload)
+     end}
+  end
+
+  defp owe_data(ctx, mark) do
+    {:ok, %Recognition.Pending{id: id}} =
+      DB.transaction(ctx.db, fn txn ->
+        Recognition.record(txn, Script, %{mark: mark}, [], next_at: 0)
+      end)
+
+    id
+  end
+
+  defp owe_closure(ctx, callback) do
+    {:ok, %Recognition.Pending{id: id}} =
+      DB.transaction(ctx.db, &Recognition.record(&1, callback, :owed, [], next_at: 0))
+
+    id
+  end
+
+  # Run every due row once, in the worker, and wait for the pass to end.
+  defp retry_now(ctx) do
+    :ok = DB.execute(ctx.db, "UPDATE pending_recognition SET nextAt=0 WHERE flagged=0")
+    send(ctx.retry, :retry)
+    :sys.get_state(ctx.retry, 30_000)
+    :ok
+  end
+
+  defp row(ctx, id) do
+    {:ok, rows} =
+      DB.query(ctx.db, "SELECT attempts,flagged FROM pending_recognition WHERE id=?1", [id])
+
+    rows
+  end
+
+  defp failure(ctx, id) do
+    {:ok, rows} =
+      DB.query(
+        ctx.db,
+        "SELECT attempt,kind,source,errorClass,errorCode FROM pending_recognition_failures WHERE recognitionId=?1",
+        [id]
+      )
+
+    rows
+  end
+
+  defp assert_logged(line) do
+    assert logged() =~ line
+  end
+
+  defp logged(acc \\ []) do
+    receive do
+      {:logged, text} -> logged([text | acc])
+    after
+      0 -> acc |> Enum.reverse() |> Enum.join("\n")
+    end
+  end
+
+  defp marker_count(db) do
+    {:ok, [[count]]} =
+      DB.query(db, "SELECT COUNT(*) FROM supervision_liveness_migrations WHERE migrationId=?1", [
+        @marker
+      ])
+
+    count
+  end
+
+  defp failure_definition(db) do
+    {:ok, [[sql]]} =
+      DB.query(
+        db,
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='pending_recognition_failures'"
+      )
+
+    sql
+  end
+end
