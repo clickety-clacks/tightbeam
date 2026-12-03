@@ -4399,8 +4399,8 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     item =
       WorkItems.__handle__(ctx.db, "work-item-create", %{
         verb: "work-item-create",
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         session_key: nil,
         params: %{title: "Closed item readback"}
       })
@@ -4412,7 +4412,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
       request =
         JSON.encode!(%{
           "verb" => "work-item-close",
-          "asUser" => "flynn",
+          "asUser" => "carla",
           "params" => %{"workItemId" => item.id, "reason" => reason}
         })
 
