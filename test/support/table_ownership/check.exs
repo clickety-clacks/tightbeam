@@ -7,8 +7,8 @@ defmodule Tightbeam.TableOwnershipCheck do
   def migration_writers_path, do: @migration_writers
   def read_writers(text), do: text |> String.split() |> MapSet.new()
 
-  def outside_writers do
-    ["lib/tightbeam.ex" | Path.wildcard("lib/tightbeam/**/*.ex")]
+  def outside_writers(lib \\ "lib") do
+    Path.wildcard(Path.join(lib, "**/*.ex"))
     |> Enum.filter(&outside_writer?(File.read!(&1)))
     |> MapSet.new()
   end
@@ -18,7 +18,10 @@ defmodule Tightbeam.TableOwnershipCheck do
 
     Enum.any?(@owners, fn {table, owner} ->
       patterns = write_patterns(table)
-      {_ast, outside?} = Macro.prewalk(ast, false, &check_node(&1, &2, patterns, owner))
+
+      {_ast, {[], outside?}} =
+        Macro.traverse(ast, {[], false}, &check_node(&1, &2, patterns, owner), &leave_module/2)
+
       outside?
     end)
   end
@@ -27,19 +30,46 @@ defmodule Tightbeam.TableOwnershipCheck do
     %{new: MapSet.difference(actual, baseline), stale: MapSet.difference(baseline, actual)}
   end
 
-  # Track the containing module independently of the filename. Skip its body
-  # only for the declared owner, and continue looking in other modules.
-  defp check_node({:defmodule, _, [{:__aliases__, _, parts}, _]} = node, found, patterns, owner) do
-    if Module.concat(parts) == owner,
-      do: {:owned_module, found},
-      else: check_sql(node, found, patterns)
+  defp check_node({:defmodule, _, [name, _]} = node, {modules, found}, _, _) do
+    {node, {[module_parts(name, List.first(modules)) | modules], found}}
   end
 
-  defp check_node(node, found, patterns, _owner), do: check_sql(node, found, patterns)
+  defp check_node({:@, _, [{kind, _, _}]}, acc, _, _)
+       when kind in [:moduledoc, :doc, :typedoc],
+       do: {nil, acc}
 
-  defp check_sql(node, found, patterns) do
-    sql = sql_text(node)
-    {node, found or Enum.any?(patterns, &Regex.match?(&1, sql))}
+  defp check_node(node, {modules, found}, patterns, owner) do
+    outside? = List.first(modules) != Module.split(owner)
+    {node, {modules, found or (outside? and writes_table?(sql_text(node), patterns))}}
+  end
+
+  defp leave_module({:defmodule, _, [_, _]} = node, {[_module | modules], found}),
+    do: {node, {modules, found}}
+
+  defp leave_module(node, acc), do: {node, acc}
+
+  defp module_parts({:__aliases__, _, [Elixir | parts]}, _parent),
+    do: Enum.map(parts, &Atom.to_string/1)
+
+  defp module_parts({:__aliases__, _, parts}, parent),
+    do: (parent || []) ++ Enum.map(parts, &Atom.to_string/1)
+
+  defp module_parts(name, _parent) when is_atom(name), do: Module.split(name)
+  defp module_parts(_name, _parent), do: nil
+
+  defp writes_table?("?", _patterns), do: false
+
+  defp writes_table?(sql, patterns) do
+    # Discard quoted values while keeping SQLite's quoted identifiers.
+    tokens = ~r/"(?:""|[^"])*"|`[^`]*`|\[[^\]]*\]|'(?:''|[^'])*'/
+
+    sql =
+      Regex.replace(tokens, sql, fn
+        "'" <> _ -> "''"
+        identifier -> identifier
+      end)
+
+    Enum.any?(patterns, &Regex.match?(&1, sql))
   end
 
   defp sql_text(text) when is_binary(text), do: text

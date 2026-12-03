@@ -86,5 +86,40 @@ defmodule Tightbeam.TableOwnershipTest do
     assert Check.outside_writer?(owner <> outside)
   end
 
+  @tag :tmp_dir
+  test "a task under lib/mix/tasks is included in the source check", %{tmp_dir: root} do
+    lib = Path.join(root, "lib")
+    task = Path.join(lib, "mix/tasks/example.ex")
+    File.mkdir_p!(Path.dirname(task))
+
+    File.write!(task, ~S"""
+    defmodule Mix.Tasks.Example do
+      def run(db), do: DB.query(db, "DELETE FROM sessions")
+    end
+    """)
+
+    assert Check.outside_writers(lib) == MapSet.new([task])
+  end
+
+  test "a nested module cannot write through its parent's ownership exemption" do
+    assert Check.outside_writer?(~S"""
+           defmodule Tightbeam.SessionStore do
+             defmodule Helper do
+               def change(txn), do: Txn.q(txn, "DELETE FROM sessions")
+             end
+           end
+           """)
+  end
+
+  test "documentation and quoted SQL read values are not writes" do
+    refute Check.outside_writer?(~S"""
+           defmodule Tightbeam.Example do
+             @moduledoc "Update sessions through SessionStore."
+             @doc "DELETE FROM sessions belongs to the owner."
+             def read(db), do: DB.query(db, "SELECT 'delete from sessions', 'quoted ''update sessions'' value'")
+           end
+           """)
+  end
+
   defp format_paths(paths), do: paths |> Enum.sort() |> Enum.map_join("\n", &"  #{&1}")
 end
