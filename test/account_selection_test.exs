@@ -104,6 +104,44 @@ defmodule Tightbeam.AccountSelectionTest do
     assert choose(db, current, now) == unknown
   end
 
+  test "an assumed clear followed by a re-hit keeps the standing identity", %{db: db, now: now} do
+    id = account(db, "Re-hit")
+    assert {:ok, {:ok, _}} = ProviderAccounts.use_account(db, id, 0)
+
+    assert {:ok, :ok} =
+             DB.transaction(db, fn txn ->
+               AccountSelection.record_exhaustion_in_txn(txn, id, now, "usage_limit", nil, nil)
+             end)
+
+    [first] = ProviderAccounts.limits(db, id)
+    assert {:ok, :ok} =
+             DB.transaction(db, fn txn ->
+               AccountSelection.clear_limit_in_txn(txn, first["id"], now + 1, "assumed_expiry")
+             end)
+
+    {seq, _} = enqueue_turn(db, "assumed-rehit")
+    assert {:ok, %{seq: ^seq, account_id: ^id}} = Ledger.claim_next(db, "assumed-rehit", "lane", true)
+    observed = System.system_time(:millisecond)
+
+    assert {:ok, :ok} =
+             DB.transaction(db, fn txn ->
+               AccountSelection.record_exhaustion_in_txn(txn, id, observed, "usage_limit", seq, nil)
+             end)
+
+    rehit = Enum.find(ProviderAccounts.limits(db, id), &is_nil(&1["clearedAt"]))
+    assert rehit["id"] != first["id"]
+    assert rehit["standingId"] == first["standingId"]
+
+    assert {:ok, :ok} =
+             DB.transaction(db, fn txn ->
+               AccountSelection.clear_limit_in_txn(txn, rehit["id"], observed + 1, "probe_succeeded")
+               AccountSelection.record_exhaustion_in_txn(txn, id, observed + 2, "usage_limit", nil, nil)
+             end)
+
+    new_limit = Enum.find(ProviderAccounts.limits(db, id), &is_nil(&1["clearedAt"]))
+    assert new_limit["standingId"] != rehit["standingId"]
+  end
+
   test "a reading started before the latest proof cannot clear it", %{db: db, now: now} do
     id = account(db, "One")
 
