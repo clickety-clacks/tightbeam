@@ -8695,7 +8695,7 @@ defmodule Tightbeam.Gateway do
           key = Tightbeam.ProviderAccounts.switching_setting_key(harness)
 
           changed? =
-            Tightbeam.AccountSelection.set_switching_in_txn(txn, harness, value, true) == :changed
+            Tightbeam.ProviderAccounts.set_switching_in_txn(txn, harness, value, true) == :changed
 
           if changed? do
             projection = StateResources.query_config(txn, key)

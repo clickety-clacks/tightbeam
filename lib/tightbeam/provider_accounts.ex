@@ -7,6 +7,9 @@ defmodule Tightbeam.ProviderAccounts do
   alias Tightbeam.{DB, Id, Schema}
   alias Tightbeam.DB.Txn
 
+  defdelegate set_switching_in_txn(txn, harness, value, recover_fences?),
+    to: Tightbeam.AccountSelection
+
   def enabled?, do: Tightbeam.FeatureFlags.read(:provider_accounts_enabled) == true
 
   @shape "provider-accounts-v1"

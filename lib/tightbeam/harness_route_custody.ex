@@ -3,6 +3,15 @@ defmodule Tightbeam.HarnessRouteCustody do
 
   alias Tightbeam.DB
 
+  def parked_in_txn?(%DB.Txn{} = txn, {harness, slot, host}) do
+    [[count]] =
+      DB.Txn.q(txn, "SELECT COUNT(*) FROM harness_park_fences WHERE adapterKey = ?1", [
+        "#{harness}:#{slot}@#{host}"
+      ])
+
+    count > 0
+  end
+
   def route_unresolved_in_txn?(%DB.Txn{} = txn, harness, host) do
     DB.Txn.q(
       txn,

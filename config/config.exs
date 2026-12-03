@@ -12,6 +12,7 @@ config :tightbeam, :account_fence_probe_callbacks,
   probe: {Tightbeam.Harness.RecoveryProbe, :run_route},
   release_circuit: {Tightbeam.AdapterCoordinator, :release_account_recovery_circuit},
   route_parked?: {Tightbeam.HarnessProcess, :route_parked_in_txn?},
+  begin_park: {Tightbeam.HarnessProcess, :begin_account_route_park_in_txn},
   complete_park: {Tightbeam.HarnessProcess, :complete_proven_park_in_txn},
   resume_queued: {Tightbeam.HarnessProcess, :resume_queued_in_txn}
 

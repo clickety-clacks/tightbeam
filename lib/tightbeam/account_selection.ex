@@ -1,9 +1,16 @@
 defmodule Tightbeam.AccountSelection do
   @moduledoc false
 
-  alias Tightbeam.{AccountSelectionReads, AccountServing, CoordinatorHoldDecisions, Harness, HarnessProcess, Org}
+  alias Tightbeam.{AccountSelectionReads, AccountServing, CoordinatorHoldDecisions, HarnessRouteCustody, Org}
   alias Tightbeam.DB.Txn
   alias Tightbeam.HarnessHealth.{RecoverySchedule, RecoveryScheduler}
+
+  @fence_callbacks Application.compile_env!(:tightbeam, :account_fence_probe_callbacks)
+
+  defp fence_callback(key, args) do
+    {module, function} = Keyword.fetch!(@fence_callbacks, key)
+    apply(module, function, args)
+  end
 
   def set_switching_in_txn(txn, harness, value, recover_fences?) do
     previous = if AccountSelectionReads.switching_enabled_in_txn?(txn, harness), do: "on", else: "off"
@@ -93,9 +100,9 @@ defmodule Tightbeam.AccountSelection do
   end
 
   def usable_successor_serving_in_txn?(txn, harness, host, failed_id, now) do
-    key = {Harness.parse!(harness).id(), "shared", host}
+    key = {harness, "shared", host}
 
-    if AccountSelectionReads.switching_enabled_in_txn?(txn, harness) and not HarnessProcess.parked_in_txn?(txn, key) do
+    if AccountSelectionReads.switching_enabled_in_txn?(txn, harness) and not HarnessRouteCustody.parked_in_txn?(txn, key) do
       case Txn.q(txn, "SELECT accountId FROM account_serving WHERE harness=?1 AND host=?2", [
              harness,
              host
@@ -132,10 +139,10 @@ defmodule Tightbeam.AccountSelection do
               "login_unusable"
             )
 
-          if HarnessProcess.parked_in_txn?(txn, {Harness.parse!(harness).id(), "shared", host}) do
+          if HarnessRouteCustody.parked_in_txn?(txn, {harness, "shared", host}) do
             request_probe_if_parked_in_txn(txn, successor, now)
           else
-            HarnessProcess.resume_queued_in_txn(txn, harness, host)
+            fence_callback(:resume_queued, [txn, harness, host])
           end
 
           :switched
@@ -349,10 +356,7 @@ defmodule Tightbeam.AccountSelection do
          ) do
       [[harness, host]] ->
         :ok =
-          HarnessProcess.begin_route_park_in_txn(
-            txn,
-            {Harness.parse!(harness).id(), "shared", host}
-          )
+          fence_callback(:begin_park, [txn, harness, host])
 
         request_probe_in_txn(txn, id, now)
 

@@ -624,13 +624,11 @@ defmodule Tightbeam.HarnessProcess do
 
   @doc "Read the explicit durable park fence inside a caller-owned transaction."
   @spec parked_in_txn?(DB.Txn.t(), tuple()) :: boolean()
-  def parked_in_txn?(%DB.Txn{} = txn, key) do
-    [[count]] =
-      DB.Txn.q(txn, "SELECT COUNT(*) FROM harness_park_fences WHERE adapterKey = ?1", [
-        key_name(key)
-      ])
+  defdelegate parked_in_txn?(txn, key), to: Tightbeam.HarnessRouteCustody
 
-    count > 0
+  @doc false
+  def begin_account_route_park_in_txn(txn, harness, host) do
+    begin_route_park_in_txn(txn, {Tightbeam.Harness.parse!(harness).id(), "shared", host})
   end
 
   def begin_route_park_in_txn(%DB.Txn{} = txn, {harness, "shared", host} = key) do
