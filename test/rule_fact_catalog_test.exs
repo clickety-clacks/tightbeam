@@ -196,11 +196,19 @@ defmodule Tightbeam.RuleFactCatalogTest do
     assert RuleFactCatalog.transition_contracts() == @replaced_predicate_transition_contracts
   end
 
-  # The fixed names MementoFacts.type/1 matched clause by clause.
+  # The fixed names MementoFacts.type/1 matched clause by clause, and the fixed
+  # selector properties its selector_type/2 clauses typed.
   @replaced_memento_types %{
     "call.comparison_value" => :string,
     "call.has_comparison_value" => :bool,
-    "call.memento_names" => {:list, :string}
+    "call.memento_names" => {:list, :string},
+    "assignment.latest_linked_review.present" => :bool,
+    "assignment.latest_linked_review.has_judgment_kind" => :bool,
+    "assignment.latest_linked_review.judgment_kind" => :string,
+    "assignment.latest_linked_review.independent" => :bool,
+    "assignment.latest_holder_verdict.present" => :bool,
+    "assignment.latest_holder_verdict.has_judgment_kind" => :bool,
+    "assignment.latest_holder_verdict.judgment_kind" => :string
   }
 
   test "the fixed memento facts equal the clauses they replaced and resolve in production" do
@@ -210,6 +218,31 @@ defmodule Tightbeam.RuleFactCatalogTest do
       assert Tightbeam.MementoFacts.type(fact) == type
       assert Rules.fact_type(fact) == type
     end
+
+    # A selector property that is not fixed and names no declaration has no type.
+    assert Tightbeam.MementoFacts.type("assignment.latest_holder_verdict.independent") == nil
+    assert Rules.fact_type("assignment.latest_holder_verdict.independent") == nil
+  end
+
+  test "the memento provider is documented, and every memento fact names it" do
+    assert %{"memento" => %{"patterns" => [_ | _]}} =
+             Path.expand("../priv/rule_facts.json", __DIR__)
+             |> File.read!()
+             |> JSON.decode!()
+             |> Map.fetch!("providers")
+
+    for %{family: :memento} = fact <- RuleFactCatalog.facts(),
+        do: assert(fact.provider == "memento")
+
+    memento = %{
+      "path" => "call.x_y",
+      "family" => "memento",
+      "type" => "bool",
+      "provider" => "elsewhere"
+    }
+
+    assert {:error, message} = parse(catalog([memento]))
+    assert message =~ "call.x_y: provider is not declared"
   end
 
   test "every fixed fact the catalog declares is the one rule validation finds" do

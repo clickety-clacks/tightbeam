@@ -30,10 +30,8 @@ defmodule Tightbeam.MementoFacts do
 
   def type(_), do: nil
 
-  defp selector_type(_, property) when property in ~w(present has_judgment_kind), do: :bool
-  defp selector_type(_, "judgment_kind"), do: :string
-  defp selector_type("latest_linked_review", "independent"), do: :bool
-
+  # The fixed selector properties are typed by the catalog (@fixed above); a
+  # dotted property names a configured attest memento.
   defp selector_type(_, property) do
     case String.split(property, ".", parts: 2) do
       [operator, name] -> declared_type("attest", operator, name)

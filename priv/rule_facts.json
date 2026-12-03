@@ -1,5 +1,16 @@
 {
   "version": 1,
+  "providers": {
+    "memento": {
+      "description": "Memento facts. The fixed names are listed in this catalog with family memento. Names built from a configured memento declaration are resolved from that declaration when a rule is validated and are not listed here.",
+      "patterns": [
+        "work_item.<operator>.<memento>",
+        "assignment.<operator>.<memento>",
+        "call.<operator>.<memento>",
+        "assignment.<selector>.<operator>.<judgment>"
+      ]
+    }
+  },
   "facts": [
     {
       "path": "caller.origin_class",
@@ -1142,19 +1153,64 @@
     {
       "path": "call.comparison_value",
       "family": "memento",
-      "type": "string"
+      "type": "string",
+      "provider": "memento"
     },
     {
       "path": "call.has_comparison_value",
       "family": "memento",
-      "type": "bool"
+      "type": "bool",
+      "provider": "memento"
     },
     {
       "path": "call.memento_names",
       "family": "memento",
       "type": {
         "list": "string"
-      }
+      },
+      "provider": "memento"
+    },
+    {
+      "path": "assignment.latest_linked_review.present",
+      "family": "memento",
+      "type": "bool",
+      "provider": "memento"
+    },
+    {
+      "path": "assignment.latest_linked_review.has_judgment_kind",
+      "family": "memento",
+      "type": "bool",
+      "provider": "memento"
+    },
+    {
+      "path": "assignment.latest_linked_review.judgment_kind",
+      "family": "memento",
+      "type": "string",
+      "provider": "memento"
+    },
+    {
+      "path": "assignment.latest_linked_review.independent",
+      "family": "memento",
+      "type": "bool",
+      "provider": "memento"
+    },
+    {
+      "path": "assignment.latest_holder_verdict.present",
+      "family": "memento",
+      "type": "bool",
+      "provider": "memento"
+    },
+    {
+      "path": "assignment.latest_holder_verdict.has_judgment_kind",
+      "family": "memento",
+      "type": "bool",
+      "provider": "memento"
+    },
+    {
+      "path": "assignment.latest_holder_verdict.judgment_kind",
+      "family": "memento",
+      "type": "string",
+      "provider": "memento"
     }
   ]
 }
