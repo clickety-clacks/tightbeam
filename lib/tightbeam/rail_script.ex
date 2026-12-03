@@ -2,6 +2,7 @@ defmodule Tightbeam.RailScript do
   @moduledoc "Contained, synchronous executor for dispatch-tier rail checks."
 
   alias Tightbeam.{Containment, EventLog, Org, Placement}
+  require Logger
 
   # The exit class for a deny reached WITHOUT the observation that names it.
   #
@@ -40,33 +41,76 @@ defmodule Tightbeam.RailScript do
     scratch = Path.join([base_dir, "rails", "scratch", Tightbeam.Id.uuid4()])
     started = System.monotonic_time(:millisecond)
 
-    try do
-      {result, context, diagnostic} =
-        try do
-          File.mkdir_p!(scratch)
-          File.chmod!(scratch, 0o700)
-          execute(db, base_dir, scratch, rule, call, assignment)
-        rescue
-          _ -> {{:error, "script_error", @unreported}, empty_context(), nil}
-        catch
-          _, _ -> {{:error, "script_error", @unreported}, empty_context(), nil}
-        end
+    outcome =
+      try do
+        {result, context, diagnostic} =
+          try do
+            File.mkdir_p!(scratch)
+            File.chmod!(scratch, 0o700)
+            execute(db, base_dir, scratch, rule, call, assignment)
+          rescue
+            error ->
+              Logger.warning("Rail script execution failed (#{failure_class(:error, error)})")
+              {{:error, "script_error", @unreported}, empty_context(), nil}
+          catch
+            kind, reason ->
+              Logger.warning("Rail script execution failed (#{failure_class(kind, reason)})")
+              {{:error, "script_error", @unreported}, empty_context(), nil}
+          end
 
-      record(
-        db,
-        rule,
-        call,
-        context,
-        result,
-        System.monotonic_time(:millisecond) - started,
-        diagnostic
-      )
+        record(
+          db,
+          rule,
+          call,
+          context,
+          result,
+          System.monotonic_time(:millisecond) - started,
+          diagnostic
+        )
 
-      result
-    after
-      File.rm_rf!(scratch)
+        {:returned, result}
+      catch
+        kind, reason -> {:raised, kind, reason, __STACKTRACE__}
+      end
+
+    remove_scratch!(scratch, outcome)
+
+    case outcome do
+      {:returned, result} -> result
+      {:raised, kind, reason, stacktrace} -> :erlang.raise(kind, reason, stacktrace)
     end
   end
+
+  defp remove_scratch!(scratch, outcome) do
+    File.rm_rf!(scratch)
+  catch
+    kind, reason ->
+      Logger.warning(
+        "Rail scratch cleanup failed (#{failure_class(kind, reason)}); replaced #{outcome_class(outcome)}"
+      )
+
+      :erlang.raise(kind, reason, __STACKTRACE__)
+  end
+
+  defp outcome_class({:returned, {:ok, _token, _exit_class}}), do: "a successful verdict"
+  defp outcome_class({:returned, {:error, reason, _exit_class}}), do: "a refusal (#{reason})"
+
+  defp outcome_class({:raised, kind, reason, _stacktrace}),
+    do: "a failure (#{failure_class(kind, reason)})"
+
+  defp failure_class(:error, %File.Error{reason: reason}) when is_atom(reason),
+    do: "File.Error/#{reason}"
+
+  defp failure_class(:error, %{__exception__: true, __struct__: module}) when is_atom(module),
+    do: inspect(module)
+
+  defp failure_class(:error, reason),
+    do: inspect(Exception.normalize(:error, reason).__struct__)
+
+  defp failure_class(:exit, {reason, {GenServer, :call, _}}) when reason in [:noproc, :timeout],
+    do: "exit/#{reason}"
+
+  defp failure_class(kind, _reason), do: kind
 
   defp execute(db, base_dir, scratch, rule, call, assignment) do
     case invocation_context(db, base_dir, assignment) do
@@ -156,9 +200,13 @@ defmodule Tightbeam.RailScript do
       workdir = Placement.holder_workdir(config, holder)
       {:ok, %{context | holder_workdir: workdir}, workdir}
     rescue
-      _ -> {:error, context}
+      error ->
+        Logger.warning("Rail holder workdir preparation failed (#{failure_class(:error, error)})")
+        {:error, context}
     catch
-      _, _ -> {:error, context}
+      kind, reason ->
+        Logger.warning("Rail holder workdir preparation failed (#{failure_class(kind, reason)})")
+        {:error, context}
     end
   end
 
@@ -233,8 +281,12 @@ defmodule Tightbeam.RailScript do
 
     stderr =
       case File.read(stderr_path) do
-        {:ok, bytes} -> bytes
-        _ -> ""
+        {:ok, bytes} ->
+          bytes
+
+        {:error, reason} ->
+          Logger.warning("Rail wrapper diagnostic read failed (#{reason})")
+          ""
       end
 
     result = classify(status, stdout, stderr, rule.check.returns)
@@ -333,9 +385,13 @@ defmodule Tightbeam.RailScript do
     try do
       EventLog.lifecycle(db, "rail_script", rule.name, JSON.encode!(detail))
     rescue
-      _ -> :ok
+      error ->
+        Logger.warning("Rail outcome recording failed (#{failure_class(:error, error)})")
+        :ok
     catch
-      _, _ -> :ok
+      kind, reason ->
+        Logger.warning("Rail outcome recording failed (#{failure_class(kind, reason)})")
+        :ok
     end
   end
 

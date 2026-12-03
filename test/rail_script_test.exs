@@ -1,5 +1,6 @@
 defmodule Tightbeam.RailScriptTest do
   use Tightbeam.TestCase, async: false
+  import ExUnit.CaptureLog
 
   setup do
     previous = Application.get_env(:tightbeam, :wait_links_enabled)
@@ -162,6 +163,95 @@ defmodule Tightbeam.RailScriptTest do
 
     assert [%{kind: "rail_script", detail: detail}] = EventLog.lifecycle_events(ctx.db)
     assert %{"reason" => "script_error", "exit_class" => ^exit_class} = JSON.decode!(detail)
+  end
+
+  for {params, prior} <- [
+        {%{}, "a refusal (script_error)"},
+        {42, "a failure (FunctionClauseError)"}
+      ] do
+    test "cleanup failure still raises and reports that it replaced #{prior}", ctx do
+      wrapper = Path.join([ctx.base_dir, "bin", "tightbeam"])
+
+      File.write!(wrapper, """
+      #!/bin/sh
+      IFS= read -r input
+      printf '%s\n' 'private-child-output' >&2
+      invocation_scratch=${HOME%/*}
+      scratch_root=${invocation_scratch%/*}
+      mv "$scratch_root" "$scratch_root-moved" || exit 1
+      ln -s "${scratch_root##*/}" "$scratch_root" || exit 1
+      exit 10
+      """)
+
+      log =
+        capture_log(fn ->
+          error =
+            assert_raise File.Error, fn ->
+              RailScript.run(
+                ctx.db,
+                ctx.base_dir,
+                rule("rail-pass"),
+                call(unquote(Macro.escape(params))),
+                nil
+              )
+            end
+
+          assert error.reason == :eloop
+        end)
+
+      assert log =~ "Rail wrapper diagnostic read failed (eloop)"
+      assert log =~ "Rail scratch cleanup failed (File.Error/eloop); replaced #{unquote(prior)}"
+      refute log =~ ctx.base_dir
+      refute log =~ "private-child-output"
+    end
+  end
+
+  test "audit failures are logged without changing the script verdict or episode degradation",
+       ctx do
+    assert :ok =
+             DB.execute(ctx.db, """
+             CREATE TRIGGER refuse_rail_event
+             BEFORE INSERT ON lifecycle_events
+             WHEN NEW.kind IN ('rail_script', 'rail_episode_writer_unavailable')
+             BEGIN SELECT RAISE(FAIL, 'private-event-reason'); END
+             """)
+
+    log =
+      capture_log(fn ->
+        assert {:ok, "pass", "returned"} =
+                 RailScript.run(ctx.db, ctx.base_dir, rule("rail-pass"), call(), nil)
+
+        assert is_nil(RailEpisodes.evaluating(ctx.db, "private-statute", :missing_rail_writer))
+      end)
+
+    assert log =~ "Rail outcome recording failed (MatchError)"
+    assert log =~ "Rail episode writer call failed (exit/noproc)"
+    assert log =~ "Rail episode unavailability recording failed (MatchError)"
+    refute log =~ "private-statute"
+    refute log =~ "private-event-reason"
+  end
+
+  test "an episode audit retains a known shutdown reason without exposing its data" do
+    private = "private-episode-audit-failure"
+
+    db =
+      spawn(fn ->
+        receive do
+          {:"$gen_call", _from, _request} -> exit({:shutdown, private})
+        end
+      end)
+
+    on_exit(fn -> Process.exit(db, :kill) end)
+
+    log =
+      capture_log(fn ->
+        assert is_nil(RailEpisodes.evaluating(db, private, :missing_rail_writer))
+      end)
+
+    assert log =~
+             "Rail episode unavailability recording failed (exit shutdown: process shut down)"
+
+    refute log =~ private
   end
 
   test "serializes a reserved remedy principal into script input", ctx do
