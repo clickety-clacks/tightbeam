@@ -12,6 +12,7 @@ defmodule Tightbeam.Wire.RouterTest do
     DB,
     Devices,
     Dispatch,
+    EventLog,
     Gateway,
     HarnessHealth,
     Org,
@@ -22,7 +23,8 @@ defmodule Tightbeam.Wire.RouterTest do
     WorkState
   }
 
-  alias Tightbeam.Wire.Router
+  alias Tightbeam.Firehose.Hub
+  alias Tightbeam.Wire.{CommandContract, Router, UnknownParams}
   alias Tightbeam.TestSupport.DBFailureReportingFixture
 
   # Reads reach the real database; every write transaction is refused the way
@@ -53,7 +55,7 @@ defmodule Tightbeam.Wire.RouterTest do
     ownerUserId parkWakeId question raiserId raiserSessionKey raisedAt rationale
     ruledAt ruledBy ruledViaSessionKey rulingFactId statuteName status withdrawnAt
     withdrawnBy withdrawnReason project projectAttribution projectUnresolvedReason
-    workItemId associationStatus
+    workItemId associationStatus rowVersion
   )
 
   defmodule NudgeSink do
@@ -62,6 +64,30 @@ defmodule Tightbeam.Wire.RouterTest do
     def start_link(name), do: GenServer.start_link(__MODULE__, :ok, name: name)
     def init(:ok), do: {:ok, :ok}
     def handle_call({:fire_matching, _fact_id}, _from, state), do: {:reply, :ok, state}
+  end
+
+  test "the CLI dispatch route returns the HolderProd report for an admin", ctx do
+    handlers = Gateway.handlers(%{db: ctx.db, base_dir: ctx.base_dir})
+    ctx = %{ctx | opts: Keyword.put(ctx.opts, :handlers, handlers)}
+
+    response =
+      dispatch_cli(ctx, "tbc_test", %{
+        verb: "holder-prod-report",
+        asUser: ctx.device.user_id,
+        params: %{since: 90_000, until: 100_000}
+      })
+
+    assert response.status == 200
+
+    assert %{
+             "result" => %{
+               "since" => 90_000,
+               "until" => 100_000,
+               "prods" => [],
+               "noise" => %{"delivered" => 0},
+               "cost" => %{"turnFinish" => %{"count" => 0}}
+             }
+           } = JSON.decode!(response.resp_body)
   end
 
   @tag prod_id_replacement: true
@@ -220,7 +246,8 @@ defmodule Tightbeam.Wire.RouterTest do
   end
 
   setup tags do
-    if tags[:people_messaging], do: Application.put_env(:tightbeam, :people_messaging_enabled, true)
+    if tags[:people_messaging],
+      do: Application.put_env(:tightbeam, :people_messaging_enabled, true)
 
     db = :"router_db_#{System.unique_integer([:positive])}"
     start_supervised!({DB, path: ":memory:", name: db})
@@ -993,24 +1020,424 @@ defmodule Tightbeam.Wire.RouterTest do
     end
   end
 
-  test "agent verb allowlist is covered by the real Gateway handler table", ctx do
-    agent_verbs =
-      Router.__info__(:attributes)
-      |> Keyword.fetch!(:agent_verbs)
-      |> List.flatten()
+  test "server and CLI agree on agent dispatch verbs", ctx do
+    attributes = Router.__info__(:attributes)
+    agent_verbs = attributes |> Keyword.fetch!(:agent_verbs) |> List.flatten()
+    read_marker_verbs = attributes |> Keyword.fetch!(:read_marker_verbs) |> List.flatten()
 
-    handler_keys = Gateway.handlers(%{db: ctx.db, base_dir: ctx.base_dir}) |> Map.keys()
+    # The router handles Chat's post separately from the allowlist.
+    server_verbs = MapSet.new(agent_verbs ++ read_marker_verbs ++ ["post"])
 
-    assert agent_verbs -- handler_keys == []
+    handler_verbs =
+      Gateway.handlers(%{db: ctx.db, base_dir: ctx.base_dir})
+      |> Map.keys()
+      |> MapSet.new()
+
+    # Chat and attachment clients use the first four verbs. The rest are
+    # gateway operations outside the CLI surface, which the CLI parser tests pin.
+    http_only_verbs =
+      MapSet.new(~w(
+        post read-marker-set read-marker-clear assess_attachments
+        approve-device artifact-get critical deny-device kungfu-scaffold promote-user
+        revoke-device revoke-waiver role-create role-list role-rm rule waive withdraw work-item-list
+      ))
+
+    cli_verbs =
+      Path.expand("fixtures/cli_dispatch_contract.json", __DIR__)
+      |> File.read!()
+      |> JSON.decode!()
+      |> Map.keys()
+      |> MapSet.new()
+
+    assert_same_verbs(cli_verbs, cli_dispatch_verbs(), "CLI fixtures", "CLI source")
+
+    assert_same_verbs(
+      server_verbs,
+      MapSet.union(cli_verbs, http_only_verbs),
+      "HTTP router",
+      "CLI plus HTTP-only verbs"
+    )
+
+    assert MapSet.disjoint?(cli_verbs, http_only_verbs)
+
+    assert_same_verbs(
+      server_verbs,
+      MapSet.delete(handler_verbs, "clear-stranded"),
+      "HTTP router",
+      "Gateway handlers (excluding terminal-only clear-stranded)"
+    )
   end
 
-  test "people messaging defaults off before storage and refuses both agent and relay verbs", ctx do
+  test "holder prod report reaches the real handler through agent dispatch", ctx do
+    handlers = Gateway.handlers(%{db: ctx.db, base_dir: ctx.base_dir})
+    ctx = %{ctx | opts: Keyword.put(ctx.opts, :handlers, handlers)}
+
+    response =
+      dispatch_cli(ctx, "tbc_test", %{
+        verb: "holder-prod-report",
+        asProcess: "report-test",
+        params: %{since: 1000, until: 2000}
+      })
+
+    assert response.status == 200
+
+    assert %{"result" => %{"since" => 1000, "until" => 2000, "prods" => []}} =
+             JSON.decode!(response.resp_body)
+  end
+
+  # Declared once: a verb added to the allow-list after the wire command description
+  # existed must be described there, and strict. The earlier verbs are frozen by
+  # hash, so the list cannot grow; a verb removed from the router simply drops out.
+  @verbs_before_description_sha256 "c47204fe2ea5a5ba0d87c7997da6a22de912f3f52bbe41eff127a58ca27fba79"
+
+  test "every verb added after the description existed is described and strict" do
+    attributes = Router.__info__(:attributes)
+
+    allowed =
+      (persisted_list(attributes, :agent_verbs) ++ persisted_list(attributes, :read_marker_verbs))
+      |> Enum.uniq()
+
+    frozen = File.read!(Path.expand("fixtures/wire_verbs_before_description.json", __DIR__))
+
+    assert Base.encode16(:crypto.hash(:sha256, frozen), case: :lower) ==
+             @verbs_before_description_sha256,
+           "the verbs that predate the description are frozen; describe a new verb instead"
+
+    assert new_verb_violations(allowed, JSON.decode!(frozen), CommandContract.commands()) == []
+  end
+
+  test "the new-verb check allows retiring an earlier verb and refuses an undescribed one" do
+    {:ok, commands} =
+      CommandContract.parse(
+        JSON.encode!(%{
+          "version" => 1,
+          "commands" => %{
+            "new-strict" => described_fixture_command(true),
+            "new-lenient" => described_fixture_command(false)
+          }
+        })
+      )
+
+    frozen = ["old-a", "old-b"]
+
+    # Retiring an earlier verb needs no change to the frozen list.
+    assert new_verb_violations(["old-a"], frozen, commands) == []
+    assert new_verb_violations(["old-a", "new-strict"], frozen, commands) == []
+
+    assert new_verb_violations(["old-a", "new-lenient", "new-undescribed"], frozen, commands) ==
+             [
+               {"new-lenient", ~s(new verbs are strict from birth: set "strict": true)},
+               {"new-undescribed", "describe it in priv/wire_commands.json"}
+             ]
+  end
+
+  defp new_verb_violations(allowed, frozen, commands) do
+    (allowed -- frozen)
+    |> Enum.sort()
+    |> Enum.flat_map(fn verb ->
+      case Map.fetch(commands, verb) do
+        :error ->
+          [{verb, "describe it in priv/wire_commands.json"}]
+
+        {:ok, %{strict: false}} ->
+          [{verb, ~s(new verbs are strict from birth: set "strict": true)}]
+
+        {:ok, %{strict: true}} ->
+          []
+      end
+    end)
+  end
+
+  defp described_fixture_command(strict) do
+    %{
+      "surface" => "server-only",
+      "callers" => ["session", "organization"],
+      "target" => "none",
+      "effects" => [],
+      "strict" => strict,
+      "params" => %{}
+    }
+  end
+
+  test "each described wire command matches the router, handler table and CLI fixture", ctx do
+    attributes = Router.__info__(:attributes)
+    agent_verbs = persisted_list(attributes, :agent_verbs)
+    read_marker_verbs = persisted_list(attributes, :read_marker_verbs)
+
+    untargeted =
+      persisted_list(attributes, :non_target_verbs) ++ persisted_list(attributes, :people_verbs)
+
+    param_keys = persisted_map(attributes, :param_keys)
+    aliases = persisted_map(attributes, :param_aliases)
+    substrate_only = persisted_map(attributes, :substrate_only_params)
+    effects = Gateway.handler_effects(%{db: ctx.db, base_dir: ctx.base_dir})
+    fixture_verbs = cli_dispatch_fixture() |> Map.keys()
+
+    commands = CommandContract.commands()
+    assert map_size(commands) > 0
+
+    for {verb, command} <- commands do
+      assert :session in command.callers == verb in agent_verbs,
+             "#{verb}: session callers disagree with the router allow-list"
+
+      assert :organization in command.callers == verb in (agent_verbs ++ read_marker_verbs),
+             "#{verb}: organization callers disagree with the router allow-list"
+
+      assert :device in command.callers == verb in read_marker_verbs,
+             "#{verb}: device callers disagree with the router allow-list"
+
+      assert command.target == :none == verb in untargeted,
+             "#{verb}: target disagrees with the router's untargeted verbs"
+
+      described_keys =
+        command.params |> Map.values() |> MapSet.new(&CommandContract.router_key(&1.wire))
+
+      assert MapSet.new(Map.keys(Map.fetch!(param_keys, verb))) == described_keys,
+             "#{verb}: parameters disagree with the router's parameter keys"
+
+      for param <- Map.values(command.params) do
+        router_atom =
+          Map.fetch!(param_keys, verb) |> Map.fetch!(CommandContract.router_key(param.wire))
+
+        handler = aliases |> Map.get(verb, %{}) |> Map.get(router_atom, router_atom)
+
+        assert handler == param.handler, "#{verb}.#{param.wire}: handler key disagrees"
+
+        assert router_atom in Map.get(substrate_only, verb, []) == param.substrate_only,
+               "#{verb}.#{param.wire}: substrate-only disagrees"
+      end
+
+      assert Map.fetch!(effects, verb) == command.effects,
+             "#{verb}: effects disagree with the gateway handler table"
+
+      assert command.surface == :cli == verb in fixture_verbs,
+             "#{verb}: surface disagrees with the CLI dispatch fixture"
+    end
+  end
+
+  test "each described wire command round-trips through agent dispatch as described", ctx do
+    parent = self()
+    session = create_session(ctx.db, "described-command-caller", ctx.device.user_id)
+
+    for {verb, command} <- CommandContract.commands() do
+      # Targeted commands bring their own round trip when the first one is described.
+      assert command.target == :none, "#{verb}: extend this round trip for typed targets"
+
+      handlers =
+        Map.put(ctx.opts[:handlers], verb, fn call ->
+          send(parent, {:described_call, call.verb, call.params})
+          %{}
+        end)
+
+      ctx = %{ctx | opts: Keyword.put(ctx.opts, :handlers, handlers)}
+
+      for {params, expected} <- described_param_choices(command) do
+        response = dispatch_cli(ctx, session.cli_token, %{verb: verb, params: params})
+        assert response.status == 200, "#{verb} #{inspect(params)}: #{response.resp_body}"
+        assert_receive {:described_call, ^verb, ^expected}
+
+        if :organization in command.callers do
+          response =
+            dispatch_cli(ctx, "tbc_test", %{verb: verb, asProcess: "contract", params: params})
+
+          assert response.status == 200, "#{verb} as process: #{response.resp_body}"
+          assert_receive {:described_call, ^verb, ^expected}
+        end
+
+        response =
+          dispatch_cli(ctx, session.cli_token, %{
+            verb: verb,
+            sessionKey: session.session_key,
+            params: params
+          })
+
+        assert response.status == 400
+        assert JSON.decode!(response.resp_body)["error"]["message"] =~ "takes no typed target"
+
+        unless :device in command.callers do
+          response = dispatch_cli(ctx, ctx.device.token, %{verb: verb, params: params})
+          assert response.status == 401
+        end
+
+        refute_receive {:described_call, _, _}
+      end
+
+      # A parameter the verb does not know: a lenient verb keeps it and counts it,
+      # logging its name but never its value; a strict verb refuses it.
+      {params, expected} = hd(described_param_choices(command))
+      sent = Map.put(params, "notADescribedParam", "unlogged-value")
+      before = Map.get(UnknownParams.counts(), verb, 0)
+
+      {response, log} =
+        ExUnit.CaptureLog.with_log(fn ->
+          dispatch_cli(ctx, session.cli_token, %{verb: verb, params: sent})
+        end)
+
+      if command.strict do
+        assert response.status == 400
+        assert JSON.decode!(response.resp_body)["error"]["code"] == "unknown_params"
+        refute_receive {:described_call, _, _}
+      else
+        assert response.status == 200, response.resp_body
+        expected = Map.put(expected, "notADescribedParam", "unlogged-value")
+        assert_receive {:described_call, ^verb, ^expected}
+        assert UnknownParams.counts()[verb] == before + 1
+      end
+
+      refute log =~ "unlogged-value"
+    end
+  end
+
+  test "the two dedicated Chat paths keep an unexpected parameter and report it", ctx do
+    # Both paths read keys by exact spelling, so an underscored spelling of a known
+    # key is ignored, and reported, like any other unexpected key.
+    parent = self()
+    session = create_session(ctx.db, "chat-report-target", ctx.device.user_id)
+
+    handlers =
+      ctx.opts[:handlers]
+      |> Map.put("post", fn call ->
+        send(parent, {:chat_call, call.verb, call.params})
+        %{}
+      end)
+      |> Map.put("assess_attachments", fn call ->
+        send(parent, {:chat_call, call.verb, call.params})
+        %{"attachments" => []}
+      end)
+
+    ctx = %{ctx | opts: Keyword.put(ctx.opts, :handlers, handlers)}
+
+    for {verb, params} <- [
+          {"post",
+           %{"deviceId" => ctx.device.device_id, "content" => "hello", "attachments" => []}},
+          {"assess_attachments", %{"assetIds" => ["asset-1"]}}
+        ] do
+      send_chat = fn client_message_id, extra ->
+        dispatch_cli(ctx, "tbc_test", %{
+          verb: verb,
+          asUser: ctx.device.user_id,
+          sessionKey: session.session_key,
+          params: params |> Map.put("clientMessageId", client_message_id) |> Map.merge(extra)
+        })
+      end
+
+      plain = send_chat.("c_plain_#{verb}", %{})
+      assert_receive {:chat_call, ^verb, plain_params}
+      before = Map.get(UnknownParams.counts(), verb, 0)
+
+      {reported, log} =
+        ExUnit.CaptureLog.with_log(fn ->
+          send_chat.("c_extra_#{verb}", %{
+            "notAChatParam" => "unlogged-value",
+            "client_message_id" => "c_unlogged_shadow"
+          })
+        end)
+
+      assert_receive {:chat_call, ^verb, reported_params}
+
+      assert {reported.status, JSON.decode!(reported.resp_body)} ==
+               {plain.status, JSON.decode!(plain.resp_body)}
+
+      assert Map.delete(reported_params, :client_message_id) ==
+               Map.delete(plain_params, :client_message_id)
+
+      assert UnknownParams.counts()[verb] == before + 1
+      assert reported_params.client_message_id == "c_extra_#{verb}"
+      assert log =~ ~s(verb=#{verb} keys="client_message_id","notAChatParam")
+      refute log =~ "unlogged-value"
+      refute log =~ "c_unlogged_shadow"
+    end
+  end
+
+  # One parameter map per exactlyOne choice, each with every required parameter,
+  # paired with the handler map the router should deliver.
+  defp described_param_choices(command) do
+    callable = command.params |> Map.values() |> Enum.reject(& &1.substrate_only)
+    required = Enum.filter(callable, & &1.required)
+
+    choices =
+      Enum.reduce(command.exactly_one, [[]], fn group, acc ->
+        for chosen <- acc, wire <- group, do: [Map.fetch!(command.params, wire) | chosen]
+      end)
+
+    for chosen <- choices do
+      sent = Map.new(required ++ chosen, &{&1.wire, described_sample(&1.type)})
+      {sent, Map.new(required ++ chosen, &{&1.handler, described_sample(&1.type)})}
+    end
+  end
+
+  defp described_sample(:string), do: "fixture"
+  defp described_sample(:boolean), do: true
+  defp described_sample(:integer), do: 1
+  defp described_sample(:object), do: %{"fixture" => true}
+  defp described_sample(:array), do: ["fixture"]
+
+  defp persisted_list(attributes, name), do: attributes |> Keyword.fetch!(name) |> List.flatten()
+
+  defp persisted_map(attributes, name) do
+    case Keyword.fetch!(attributes, name) do
+      [map] when is_map(map) -> map
+      map when is_map(map) -> map
+    end
+  end
+
+  defp cli_dispatch_fixture do
+    Path.expand("fixtures/cli_dispatch_contract.json", __DIR__)
+    |> File.read!()
+    |> JSON.decode!()
+  end
+
+  defp cli_dispatch_verbs do
+    dispatch = cli_source("dispatch.rs")
+    args = cli_source("args.rs")
+
+    # request/4 is the CLI's wire request builder. PeopleMessage and
+    # ToplineMutation forward verbs selected by the parser instead.
+    literal_requests =
+      Regex.scan(~r/(?<![.\w])request\(\s*[^,]+,\s*"([\w-]+)"/, dispatch, capture: :all_but_first)
+      |> List.flatten()
+
+    forwarded_groups =
+      Regex.scan(~r/\bverb @ \(([^)]+)\)\s*=>/, args, capture: :all_but_first)
+      |> Enum.flat_map(fn [group] ->
+        Regex.scan(~r/"([\w-]+)"/, group, capture: :all_but_first) |> List.flatten()
+      end)
+
+    forwarded_literals =
+      Regex.scan(~r/\bverb:\s*"([\w-]+)"\.to_owned\(\)/, args, capture: :all_but_first)
+      |> List.flatten()
+
+    # The CLI parses and sends described commands straight from the description.
+    described = for {verb, %{surface: :cli}} <- CommandContract.commands(), do: verb
+
+    MapSet.new(literal_requests ++ forwarded_groups ++ forwarded_literals ++ described)
+  end
+
+  defp cli_source(file) do
+    Path.expand("../cli/src/#{file}", __DIR__)
+    |> File.read!()
+    |> String.split("#[cfg(test)]\nmod ", parts: 2)
+    |> hd()
+  end
+
+  defp assert_same_verbs(left, right, left_name, right_name) do
+    only_left = left |> MapSet.difference(right) |> Enum.sort()
+    only_right = right |> MapSet.difference(left) |> Enum.sort()
+
+    assert left == right,
+           "Only in #{left_name}: #{inspect(only_left)}\n" <>
+             "Only in #{right_name}: #{inspect(only_right)}"
+  end
+
+  test "people messaging defaults off before storage and refuses both agent and relay verbs",
+       ctx do
     session = create_session(ctx.db, "people-disabled", ctx.device.user_id)
     Application.put_env(:tightbeam, :people_message_relay_session, session.session_key)
     handlers = Gateway.handlers(%{db: ctx.db, base_dir: ctx.base_dir})
     ctx = %{ctx | opts: Keyword.put(ctx.opts, :handlers, handlers)}
 
-    assert {:ok, []} = DB.query(ctx.db, "SELECT name FROM sqlite_master WHERE name GLOB 'people_*'")
+    assert {:ok, []} =
+             DB.query(ctx.db, "SELECT name FROM sqlite_master WHERE name GLOB 'people_*'")
 
     verbs =
       ~w(people-send people-update people-reply people-withdraw people-status people-collect people-report people-event people-lookup people-wait)
@@ -1023,7 +1450,8 @@ defmodule Tightbeam.Wire.RouterTest do
                JSON.decode!(response.resp_body)
     end
 
-    assert {:ok, []} = DB.query(ctx.db, "SELECT name FROM sqlite_master WHERE name GLOB 'people_*'")
+    assert {:ok, []} =
+             DB.query(ctx.db, "SELECT name FROM sqlite_master WHERE name GLOB 'people_*'")
   end
 
   @tag people_messaging: true
@@ -1360,6 +1788,185 @@ defmodule Tightbeam.Wire.RouterTest do
              DB.query(ctx.db, "SELECT state,outcome FROM assignments WHERE id=?1", [assignment.id])
   end
 
+  test "an inline memento escalation rolls back completion and requests a ruling", ctx do
+    owner = ctx.device.user_id
+    {ctx, holder} = memento_ruling_fixture(ctx)
+
+    assigned =
+      dispatch_cli(ctx, "tbc_test", %{
+        verb: "assign",
+        asUser: owner,
+        sessionKey: holder.session_key,
+        params: %{subject: "Record evidence"}
+      })
+
+    assert assigned.status == 200, assigned.resp_body
+    id = JSON.decode!(assigned.resp_body)["result"]["id"]
+
+    completion = %{
+      verb: "attest",
+      params: %{
+        assignmentId: id,
+        kind: "completion",
+        note: "Evidence recorded",
+        mementos: [
+          %{name: "example/receipt", value: "first"},
+          %{name: "example/guarded", value: "second"}
+        ]
+      }
+    }
+
+    pending = dispatch_cli(ctx, holder.cli_token, completion)
+    assert pending.status == 202, pending.resp_body
+
+    assert %{"decisionPending" => %{"code" => "decision_pending", "decisionRequestId" => request}} =
+             JSON.decode!(pending.resp_body)
+
+    assert {:ok, [["open", ^id]]} =
+             DB.query(
+               ctx.db,
+               "SELECT status,assignmentId FROM decision_requests WHERE id=?1 AND statuteName=?2",
+               [request, "guarded-memento-needs-a-ruling"]
+             )
+
+    assert {:ok, [["open"]]} = DB.query(ctx.db, "SELECT state FROM assignments WHERE id=?1", [id])
+    assert {:ok, []} = DB.query(ctx.db, "SELECT id FROM attests WHERE assignmentId=?1", [id])
+    assert {:ok, []} = DB.query(ctx.db, "SELECT id FROM memento_history")
+
+    retry = dispatch_cli(ctx, holder.cli_token, completion)
+    assert retry.status == 202
+    assert JSON.decode!(retry.resp_body) == JSON.decode!(pending.resp_body)
+
+    ruling =
+      dispatch_cli(ctx, "tbc_test", %{
+        verb: "rule",
+        asUser: owner,
+        params: %{request: request, decision: "allow"}
+      })
+
+    assert ruling.status == 200, ruling.resp_body
+
+    start_supervised!({Hub, name: Hub})
+
+    :ok =
+      Hub.register(Hub, self(), %{mode: :filtered, db: ctx.db, user_id: owner, is_admin: true})
+
+    :ok =
+      Hub.subscribe(Hub, self(), "memento-consumption", %{
+        "classes" => ["decision_request.consumed"]
+      })
+
+    :ok =
+      DB.execute(ctx.db, """
+      CREATE TRIGGER refuse_fixture_memento BEFORE INSERT ON memento_history
+      WHEN NEW.name = 'example/guarded'
+      BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END
+      """)
+
+    failed = dispatch_cli(ctx, holder.cli_token, completion)
+    assert failed.status == 500, failed.resp_body
+
+    assert {:ok, [["ruled"]]} =
+             DB.query(ctx.db, "SELECT status FROM decision_requests WHERE id=?1", [request])
+
+    assert {:ok, [["open"]]} = DB.query(ctx.db, "SELECT state FROM assignments WHERE id=?1", [id])
+    assert {:ok, []} = DB.query(ctx.db, "SELECT id FROM attests WHERE assignmentId=?1", [id])
+    assert {:ok, []} = DB.query(ctx.db, "SELECT id FROM memento_history")
+    refute_receive {:firehose_notice, _}
+    refute Enum.any?(Wakes.list_pending(ctx.db), &(&1.prompt == "Memento approval consumed"))
+
+    :ok = DB.execute(ctx.db, "DROP TRIGGER refuse_fixture_memento")
+
+    completed = dispatch_cli(ctx, holder.cli_token, completion)
+    assert completed.status == 200, completed.resp_body
+    attest = JSON.decode!(completed.resp_body)["result"]["attest"]["id"]
+
+    assert {:ok, [["closed"]]} =
+             DB.query(ctx.db, "SELECT state FROM assignments WHERE id=?1", [id])
+
+    assert Tightbeam.Mementos.current(ctx.db, "attest", attest) == %{
+             "example/receipt" => ["first"],
+             "example/guarded" => ["second"]
+           }
+
+    assert_receive {:firehose_notice, consumed}
+    assert consumed["class"] == "decision_request.consumed"
+    assert consumed["refs"] == %{"decisionRequestId" => request}
+    assert consumed["payload"]["status"] == "consumed"
+    Hub.delivered(Hub, self())
+    refute_receive {:firehose_notice, _}
+
+    assert [notice] =
+             Enum.filter(Wakes.list_pending(ctx.db), &(&1.prompt == "Memento approval consumed"))
+
+    assert [event] =
+             Enum.filter(EventLog.lifecycle_events(ctx.db), fn event ->
+               event.kind == "rule_notice" and event.subject == notice.wake_id
+             end)
+
+    assert %{
+             "edge" => "row-commit",
+             "cause" => %{
+               "domain" => "decision_request",
+               "row_id" => ^request,
+               "field" => %{"name" => "status", "old" => "ruled", "new" => "consumed"}
+             }
+           } = JSON.decode!(event.detail)
+  end
+
+  test "standalone memento-set uses one ruling and stores the approved value", ctx do
+    owner = ctx.device.user_id
+    {ctx, holder} = memento_ruling_fixture(ctx)
+
+    created =
+      dispatch_cli(ctx, "tbc_test", %{
+        verb: "work-item-create",
+        asUser: owner,
+        params: %{title: "Record metadata"}
+      })
+
+    assert created.status == 200, created.resp_body
+    record = "work_item:" <> JSON.decode!(created.resp_body)["result"]["id"]
+
+    write = %{
+      verb: "memento-set",
+      params: %{record: record, name: "example/guarded", values: ["approved"]}
+    }
+
+    pending = dispatch_cli(ctx, holder.cli_token, write)
+    assert pending.status == 202, pending.resp_body
+
+    assert %{"decisionPending" => %{"decisionRequestId" => request}} =
+             JSON.decode!(pending.resp_body)
+
+    retry = dispatch_cli(ctx, holder.cli_token, write)
+    assert retry.status == 202
+    assert JSON.decode!(retry.resp_body) == JSON.decode!(pending.resp_body)
+    assert {:ok, []} = DB.query(ctx.db, "SELECT id FROM memento_history")
+
+    ruling =
+      dispatch_cli(ctx, "tbc_test", %{
+        verb: "rule",
+        asUser: owner,
+        params: %{request: request, decision: "allow"}
+      })
+
+    assert ruling.status == 200, ruling.resp_body
+
+    completed = dispatch_cli(ctx, holder.cli_token, write)
+    assert completed.status == 200, completed.resp_body
+    read = dispatch_cli(ctx, holder.cli_token, %{verb: "mementos", params: %{record: record}})
+    assert read.status == 200, read.resp_body
+    assert JSON.decode!(completed.resp_body) == JSON.decode!(read.resp_body)
+
+    assert JSON.decode!(read.resp_body) == %{
+             "result" => %{"record" => record, "mementos" => %{"example/guarded" => ["approved"]}}
+           }
+
+    assert {:ok, [[^request, "consumed"]]} =
+             DB.query(ctx.db, "SELECT id,status FROM decision_requests WHERE kind='statute'")
+  end
+
   # The seam gh#11 named: operator-ask/-rule/-withdraw had a working Escalation
   # implementation, a CLI that sent them, and unit tests that called Escalation
   # DIRECTLY — but the wire router omitted them from @agent_verbs (rejected as
@@ -1454,6 +2061,7 @@ defmodule Tightbeam.Wire.RouterTest do
     assert open_detail.status == 200
     open_row = JSON.decode!(open_detail.resp_body)["result"]["decisionRequest"]
     assert Enum.sort(Map.keys(open_row)) == Enum.sort(@nonterminal_operator_detail_keys)
+    assert is_integer(open_row["rowVersion"]) and open_row["rowVersion"] > 0
     assert open_row["currentRaiserSessionKey"] == raiser.session_key
     assert open_row["currentExpecterSessionKey"] == open_row["expecterSessionKey"]
     refute Map.has_key?(open_row, "ruledViaPrincipal")
@@ -1509,6 +2117,7 @@ defmodule Tightbeam.Wire.RouterTest do
       ruledViaSessionKey ruledAt rulingFactId consumedAt rulingAttribution
     )
 
+    assert exact_row["rowVersion"] > open_row["rowVersion"]
     assert Map.take(listed_row, parity_fields) == Map.take(exact_row, parity_fields)
 
     assert Map.keys(Map.take(listed_row, parity_fields)) |> Enum.sort() ==
@@ -1539,21 +2148,37 @@ defmodule Tightbeam.Wire.RouterTest do
                [System.system_time(:millisecond), dr_id]
              )
 
-    for corrupt_read <- [
-          %{verb: "decision-request", asUser: owner, params: %{request: dr_id}},
-          %{verb: "decision-requests", asUser: owner, params: %{status: "ruled"}}
-        ] do
-      refused = dispatch_cli(ctx, "tbc_test", corrupt_read)
-      assert refused.status == 500
+    refused =
+      dispatch_cli(ctx, "tbc_test", %{
+        verb: "decision-request",
+        asUser: owner,
+        params: %{request: dr_id}
+      })
 
-      assert JSON.decode!(refused.resp_body) == %{
-               "error" => %{
-                 "code" => "decision_request_integrity_invalid",
-                 "message" => "decision request integrity check failed",
-                 "requestId" => dr_id
-               }
+    assert refused.status == 500
+
+    assert JSON.decode!(refused.resp_body) == %{
+             "error" => %{
+               "code" => "decision_request_integrity_invalid",
+               "message" => "decision request integrity check failed",
+               "requestId" => dr_id
              }
-    end
+           }
+
+    partial =
+      dispatch_cli(ctx, "tbc_test", %{
+        verb: "decision-requests",
+        asUser: owner,
+        params: %{status: "ruled"}
+      })
+
+    assert partial.status == 200
+
+    assert JSON.decode!(partial.resp_body)["result"] == %{
+             "decisionRequests" => [],
+             "partial" => true,
+             "omissions" => [%{"requestId" => dr_id, "fields" => ["rulingLifecycleEvent"]}]
+           }
 
     # withdraw — needs an open request, so open a second and withdraw it, closing
     # the fourth verb through the same seam
@@ -2012,10 +2637,22 @@ defmodule Tightbeam.Wire.RouterTest do
       )
 
     response = Router.call(request, Router.init(ctx.opts))
-    expected = "[" <> Enum.map_join(Tightbeam.Harness.all(), ",", & &1.wire_projection()) <> "]"
-
     assert response.status == 200
-    assert response.resp_body == expected
+    assert response.resp_body == Tightbeam.Harness.cli_registry()
+
+    rows = JSON.decode!(response.resp_body)
+
+    assert Enum.map(rows, &Map.delete(&1, "providers")) ==
+             Enum.map(Tightbeam.Harness.all(), &JSON.decode!(&1.wire_projection()))
+
+    assert %{"providers" => providers} = Enum.find(rows, &(&1["wire_name"] == "pi"))
+
+    assert Enum.map(providers, &{&1["id"], &1["command"], &1["ceremony"]}) == [
+             {"local_openai", "local-openai", "named-openai-endpoint"},
+             {"opencode_go", "opencode-go", "opencode-go-key"}
+           ]
+
+    refute Enum.any?(providers, &Map.has_key?(&1, "setup"))
   end
 
   test "/version states which bytes the gateway is: version + build stamp", ctx do
@@ -4067,6 +4704,7 @@ defmodule Tightbeam.Wire.RouterTest do
        ctx do
     writer = create_session(ctx.db, "fetch-writer", "flynn")
     stranger = create_session(ctx.db, "fetch-stranger", "mike")
+    workspace_owner = create_session(ctx.db, "fetch-workspace-owner", writer.owner_user_id)
     Roles.create!(ctx.db, "fetch-writer-role", "flynn", writer.session_key)
     Roles.create!(ctx.db, "fetch-stranger-role", "mike", stranger.session_key)
 
@@ -4076,7 +4714,17 @@ defmodule Tightbeam.Wire.RouterTest do
         "INSERT INTO work_items(id,title,ownerUserId,createdByUser,createdAt) VALUES('wi_fetch','Fetch','flynn','flynn',1)"
       )
 
-    workspace = Path.join(ctx.base_dir, "fetch-workspace")
+    start_supervised!({Task.Supervisor, name: Tightbeam.TurnTaskSupervisor})
+
+    config = %{
+      db: ctx.db,
+      base_dir: ctx.base_dir,
+      workspace_archive_reserve_bytes: 0,
+      workspace_archive_reserve_percent: 0,
+      workspace_cleanup_runner: &Tightbeam.WorkspaceCleanup.system_runner/3
+    }
+
+    workspace = Tightbeam.Placement.workdir_path(config, workspace_owner)
     File.mkdir_p!(workspace)
     bytes = <<0, 255, 128, 10>>
     File.write!(Path.join(workspace, "bytes.dat"), bytes)
@@ -4088,19 +4736,25 @@ defmodule Tightbeam.Wire.RouterTest do
         params: %{
           kind: "data",
           title: "Bytes",
-          origin_path: "bytes.dat",
+          origin_path: Path.join(workspace, "bytes.dat"),
+          content_base64: Base.encode64(bytes),
           work_item_id: "wi_fetch"
         }
       })
 
-    assert :ok =
-             Tightbeam.Artifacts.archive_session(
+    assert {:ok, _} =
+             DB.query(ctx.db, "UPDATE sessions SET state='retired' WHERE sessionKey=?1", [
+               workspace_owner.session_key
+             ])
+
+    assert %{status: "completed"} =
+             Tightbeam.WorkspaceCleanup.process_session(
+               config,
                ctx.db,
-               writer.session_key,
-               workspace,
-               Path.join(ctx.base_dir, "fetch-archive")
+               workspace_owner.session_key
              )
 
+    refute File.exists?(workspace)
     archived = Tightbeam.Artifacts.get(ctx.db, artifact.artifact_id)
     body = %{verb: "artifact-content-fetch", params: %{artifactId: artifact.artifact_id}}
     changed = "changed after it was recorded"
@@ -5058,6 +5712,58 @@ defmodule Tightbeam.Wire.RouterTest do
          handler.(call)
        end}
     end)
+  end
+
+  defp memento_ruling_fixture(ctx) do
+    holder = create_session(ctx.db, "memento-rule-holder", ctx.device.user_id)
+
+    handlers =
+      Gateway.handlers(%{db: ctx.db, base_dir: ctx.base_dir, wake_scheduler: ctx.scheduler})
+
+    manifest = Path.join([ctx.base_dir, "identity", "kungfu", "example", "manifest.toml"])
+    rules = Path.join([ctx.base_dir, "identity", "rules", "memento.toml"])
+    File.mkdir_p!(Path.dirname(manifest))
+    File.mkdir_p!(Path.dirname(rules))
+
+    File.write!(manifest, """
+    [[mementos]]
+    name = "receipt"
+    records = ["attest"]
+
+    [[mementos]]
+    name = "guarded"
+    records = ["attest", "work_item"]
+    """)
+
+    File.write!(rules, """
+    [[rule]]
+    name = "guarded-memento-needs-a-ruling"
+    verb = "memento-set"
+    archetypes = ["*"]
+    effect = "escalate"
+    text = "Should the holder record the guarded value?"
+    deny_when = [
+      { fact = "call.has_memento.example/guarded", op = "eq", value = true },
+      { fact = "call.has_memento.example/receipt", op = "eq", value = false },
+    ]
+
+    [[rule]]
+    name = "observe-memento-consumption"
+    verb = "attest"
+    archetypes = ["*"]
+    edges = ["row-commit"]
+    effect = "notice"
+    text = "Record the consumed authorization"
+    deny_when = [{ fact = "decision_request.status", op = "eq", value = "consumed" }]
+
+    [rule.notice]
+    target_session = "#{holder.session_key}"
+    prompt = "Memento approval consumed"
+    """)
+
+    Tightbeam.Rules.load!(ctx.base_dir, Map.keys(handlers), revision: "test-identity-revision")
+    :ok = Wakes.activate_wait_recognition(ctx.db)
+    {%{ctx | opts: Keyword.put(ctx.opts, :handlers, handlers)}, holder}
   end
 
   defp dispatch_cli(ctx, bearer, body) do

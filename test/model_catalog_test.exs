@@ -364,6 +364,7 @@ defmodule Tightbeam.ModelCatalogTest do
       )
 
     :ok = Tightbeam.Schema.ensure_all(db)
+    :ok = Tightbeam.AccountWriter.ensure_schema(db)
     register_hosts(db, %{"remote" => %{ssh: "fixture-host", base_dir: ctx.base_dir}})
     assert {:ok, {:ok, _}} = Tightbeam.AccountWriter.reserve(db, "claude:shared@remote")
 

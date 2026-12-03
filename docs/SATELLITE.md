@@ -99,9 +99,11 @@ harness = "codex"
 ```
 
 Then `tightbeam spawn --display "Coder" --archetype coder ...` places the
-session on work-1; `tune set_host` moves sessions among the archetype's
-allowed hosts (fresh model context; chat history is substrate-side and
-unaffected). Spawning outside `where` is denied, citing the check.
+session on work-1. Use `tightbeam tune --session <key> --host <host>` to move
+its workdir to another allowed host and keep its Tightbeam session and
+transcript. Use `--harness <harness>` in a separate tune command to change
+harnesses. By default, the first turn in the new harness receives a bounded
+handoff from the prior conversation. Spawning outside `where` is denied.
 
 The shared home is `<base_dir>/homes/<machine>/<harness>`. Elected skills
 are copied only to the exact session cwd under `.codex/skills/tightbeam__*`

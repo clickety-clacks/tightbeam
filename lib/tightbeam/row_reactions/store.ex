@@ -3,6 +3,17 @@ defmodule Tightbeam.RowReactions.Store do
   alias Tightbeam.{DB, Rules}
   alias Tightbeam.DB.Txn
 
+  defmodule SourceIdentityConflict do
+    @moduledoc false
+    defexception [
+      :org,
+      :event_id,
+      :source_kind,
+      :source_id,
+      message: "reaction source identity conflict"
+    ]
+  end
+
   @ddl """
   CREATE TABLE row_reaction_events (
     org TEXT NOT NULL, eventId TEXT NOT NULL, version INTEGER NOT NULL CHECK(version=1),
@@ -86,14 +97,27 @@ defmodule Tightbeam.RowReactions.Store do
   def admit(txn, event, facts) do
     case event(txn, event["org"], event["id"]) do
       nil ->
-        put_event(txn, event, facts)
+        put_event(txn, event, Map.delete(facts, Tightbeam.RowReactions.Plan.subtree_facts_key()))
 
-        for plan <- Rules.reaction_plans(event, Map.put(facts, "original", facts)),
+        for plan <- Rules.reaction_plans(txn, event, Map.put(facts, "original", facts)),
             plan.selected,
             do: insert(txn, plan, "pending", nil, event["at"])
 
       {stored, _facts} ->
-        unless stored == event, do: raise(ArgumentError, "reaction source identity conflict")
+        unless stored == event do
+          source = event["source"] || %{}
+
+          if event["kind"] == "assignment_start" and source["kind"] == "turn" and
+               is_integer(source["id"]) do
+            raise SourceIdentityConflict,
+              org: event["org"],
+              event_id: event["id"],
+              source_kind: source["kind"],
+              source_id: source["id"]
+          else
+            raise ArgumentError, "reaction source identity conflict"
+          end
+        end
     end
 
     actions(txn, event["org"], event["id"])
@@ -104,11 +128,40 @@ defmodule Tightbeam.RowReactions.Store do
     insert(txn, plan, status, result, at)
   end
 
+  def record_scheduled_notice(txn, event, rule_name, input, wake) do
+    org = event["org"]
+    event_id = event["id"]
+    family = "row-commit:" <> rule_name
+    slot = "schedule"
+
+    plan = %{
+      identity: [org, family, event_id, slot],
+      family: family,
+      slot: slot,
+      source_event_id: event_id,
+      rule: rule_name,
+      kind: "schedule_notice",
+      value: input
+    }
+
+    # This action completes at scheduling. The wake retains the legacy
+    # delivery contract, which never re-elects the notice at delivery time.
+    if is_nil(event(txn, org, event_id)), do: put_event(txn, event, %{})
+
+    insert(
+      txn,
+      plan,
+      "accepted",
+      %{"scheduled_wake_id" => wake.wake_id, "due_at" => wake.due_at},
+      event["at"]
+    )
+  end
+
   def remember(txn, event, facts), do: put_event(txn, event, facts)
 
   def reconcile(txn, event, original, current, at) do
     plans =
-      Rules.reaction_plans(event, Map.put(current, "original", original))
+      Rules.reaction_plans(txn, event, Map.put(current, "original", original))
       |> Map.new(&{id(&1.identity), &1})
 
     for action <- actions(txn, event["org"], event["id"]), action["status"] == "pending" do

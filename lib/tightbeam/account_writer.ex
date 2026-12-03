@@ -17,6 +17,23 @@ defmodule Tightbeam.AccountWriter do
     """)
   end
 
+  def assert_opt_out_safe!(db) do
+    {:ok, writer_schema} =
+      DB.query(db, "SELECT 1 FROM sqlite_schema WHERE name='account_writer_leases'")
+
+    if writer_schema != [] do
+      {:ok, outstanding} = DB.query(db, "SELECT 1 FROM account_writer_leases LIMIT 1")
+
+      if outstanding != [] do
+        raise Tightbeam.Schema.ShapeError,
+          message:
+            "cannot disable provider accounts while a credential writer lease remains unsettled"
+      end
+    end
+
+    :ok
+  end
+
   def run(db, adapter_key, target, home, argv, opts \\ []) when is_list(argv) and argv != [] do
     reconcile(db, adapter_key, target, home)
 
@@ -121,27 +138,33 @@ defmodule Tightbeam.AccountWriter do
     lease = Tightbeam.Id.uuid4()
 
     DB.transaction(db, fn txn ->
-      cond do
-        reserved?(txn, adapter_key) ->
-          {:error, :credential_writer_active}
+      with :ok <- idle_in_txn(txn, adapter_key) do
+        Txn.q(txn, "INSERT INTO account_writer_leases VALUES (?1, ?2, ?3)", [
+          adapter_key,
+          lease,
+          System.system_time(:millisecond)
+        ])
 
-        Txn.q(
-          txn,
-          "SELECT 1 FROM harness_processes WHERE adapterKey = ?1 AND resolvedAt IS NULL LIMIT 1",
-          [adapter_key]
-        ) != [] ->
-          {:error, :adapter_unresolved}
-
-        true ->
-          Txn.q(txn, "INSERT INTO account_writer_leases VALUES (?1, ?2, ?3)", [
-            adapter_key,
-            lease,
-            System.system_time(:millisecond)
-          ])
-
-          {:ok, lease}
+        {:ok, lease}
       end
     end)
+  end
+
+  def idle_in_txn(txn, adapter_key) do
+    cond do
+      reserved?(txn, adapter_key) ->
+        {:error, :credential_writer_active}
+
+      Txn.q(
+        txn,
+        "SELECT 1 FROM harness_processes WHERE adapterKey = ?1 AND resolvedAt IS NULL LIMIT 1",
+        [adapter_key]
+      ) != [] ->
+        {:error, :adapter_unresolved}
+
+      true ->
+        :ok
+    end
   end
 
   def reserved?(txn, adapter_key) do

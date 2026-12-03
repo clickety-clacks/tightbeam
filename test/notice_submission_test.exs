@@ -1,6 +1,8 @@
 defmodule Tightbeam.NoticeSubmissionTest do
   use Tightbeam.TestCase, async: false
   @moduletag tmp_dir: true
+  # Each case runs in a self-bounded subprocess; see NoticeBatcherFixture.
+  @moduletag timeout: Tightbeam.NoticeBatcherFixture.test_timeout_ms()
 
   test "Claude readiness submits every eligible ordered source in one durable carrier without a guessed text cap",
        %{tmp_dir: tmp} do

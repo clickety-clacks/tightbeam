@@ -212,18 +212,25 @@ defmodule Tightbeam.Mementos do
       snapshot = Tightbeam.Rules.effective_snapshot()
 
       result =
-        DB.transaction(db, fn txn ->
-          Tightbeam.Rules.with_snapshot(snapshot, fn ->
-            call = prepare_call!(Map.put(original, :verb, "memento-set"))
-            {kind, id} = call.memento_target
-            assert_record!(txn, kind, id)
-            call = admit_in_txn!(txn, call)
-            append_inline!(txn, kind, id, call)
+        DB.transaction_then(
+          db,
+          fn txn ->
+            Tightbeam.Rules.with_snapshot(snapshot, fn ->
+              call = prepare_call!(Map.put(original, :verb, "memento-set"))
+              {kind, id} = call.memento_target
+              assert_record!(txn, kind, id)
+              call = admit_in_txn!(txn, call)
+              append_inline!(txn, kind, id, call)
 
-            {%{record: "#{kind}:#{id}", mementos: current(txn, kind, id)},
-             call.memento_close_effects}
-          end)
-        end)
+              {%{record: "#{kind}:#{id}", mementos: current(txn, kind, id)},
+               call.memento_close_effects}
+            end)
+          end,
+          fn txn, value ->
+            Tightbeam.Wakes.row_commit_in_txn(txn, [])
+            value
+          end
+        )
 
       case result do
         {:ok, {value, effects}} ->
@@ -488,6 +495,26 @@ defmodule Tightbeam.Mementos do
   end
 
   def current(db, kind, id) do
+    Map.new(current_rows(db, kind, id), fn [name, values] -> {name, JSON.decode!(values)} end)
+  end
+
+  @doc false
+  def attach_for_list(db, kind, %{id: id} = record) do
+    db
+    |> current_rows(kind, id)
+    |> Enum.reduce_while(%{}, fn [name, values], mementos ->
+      case JSON.decode(values) do
+        {:ok, decoded} -> {:cont, Map.put(mementos, name, decoded)}
+        {:error, _} -> {:halt, :invalid_json}
+      end
+    end)
+    |> case do
+      :invalid_json -> {:error, "mementos"}
+      mementos -> {:ok, Map.put(record, :mementos, mementos)}
+    end
+  end
+
+  defp current_rows(db, kind, id) do
     {:ok, rows} =
       query(
         db,
@@ -495,7 +522,7 @@ defmodule Tightbeam.Mementos do
         [kind, id]
       )
 
-    Map.new(rows, fn [name, values] -> {name, JSON.decode!(values)} end)
+    rows
   end
 
   @doc "Read one current list without consulting history."

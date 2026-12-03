@@ -5,7 +5,7 @@ defmodule Tightbeam.AdapterCoordinator do
 
   One `Tightbeam.Acp.Adapter` per adapter key `{harness, identity, host}`
   (§Placement — a host is part of WHERE an adapter is, so it is part of WHICH
-  adapter it is). Most harnesses use placement-scoped `shared` keys; Pi has a
+  adapter it is). Most harnesses use placement-scoped `shared` keys; adapters can have a
   placement readiness key and one worker key per Tightbeam session. Adapters start
   lazily under a DynamicSupervisor with restart: :temporary — the coordinator
   owns ALL restarts, so `normal` exits and crashes take the same path (no
@@ -47,6 +47,7 @@ defmodule Tightbeam.AdapterCoordinator do
   require Logger
   alias Tightbeam.AdapterHealthSnapshot
   alias Tightbeam.ErrorDiagnostic
+  alias Tightbeam.Harness
 
   @adapter_readiness_timeout :infinity
   @shutdown_budget_ms :infinity
@@ -236,6 +237,13 @@ defmodule Tightbeam.AdapterCoordinator do
     :exit, reason -> {:error, {:coordinator_unavailable, reason}}
   end
 
+  @doc false
+  def commit_credential_home(server, key, commit) when is_function(commit, 0) do
+    GenServer.call(server, {:commit_credential_home, key, commit}, :infinity)
+  catch
+    :exit, reason -> {:error, {:coordinator_unavailable, reason}}
+  end
+
   @doc """
   Request planned teardown without synchronously entering the coordinator.
 
@@ -272,10 +280,9 @@ defmodule Tightbeam.AdapterCoordinator do
     Tightbeam.DB.owed_work()
 
     db = Keyword.get(opts, :db, Tightbeam.DB)
-    :ok = Tightbeam.HarnessProcess.ensure_schema(db)
     :ok = Tightbeam.HarnessProcess.reconcile(db)
-    :ok = Tightbeam.CommandExecutions.ensure_schema(db)
     :ok = Tightbeam.CommandExecutions.reconcile(db)
+    {:ok, close_supervisor} = Task.Supervisor.start_link()
 
     state = %{
       adapter_sup: Keyword.fetch!(opts, :adapter_sup),
@@ -285,12 +292,17 @@ defmodule Tightbeam.AdapterCoordinator do
       snapshot_publication: true,
       running_model: Keyword.get(opts, :running_model, Tightbeam.RunningModel),
       db: db,
+      harness_process_runner: Keyword.get(opts, :harness_process_runner),
       park_grace_ms: Keyword.get(opts, :park_grace_ms, 10_000),
       backoff_base_ms: Keyword.get(opts, :backoff_base_ms, 1_000),
       load_soft_cap: Application.get_env(:tightbeam, :adapter_load_soft_cap, 3),
       failure_circuit: Application.get_env(:tightbeam, :adapter_failure_circuit, 5),
       readiness_timeout_ms: Keyword.get(opts, :readiness_timeout_ms, @adapter_readiness_timeout),
       adapters: %{},
+      close_supervisor: close_supervisor,
+      closing: %{},
+      close_batches: %{},
+      deferred_close_operations: [],
       monitors: %{},
       # Monitor refs of adapter INSTANCES that completed boot. Readiness on the
       # entry describes whichever adapter the entry currently points at, which
@@ -327,6 +339,11 @@ defmodule Tightbeam.AdapterCoordinator do
     # published health while parking runs, including finite-budget fault paths.
     state = %{state | snapshot_publication: false}
 
+    # Shutdown takes over every close fence before parking the remaining entries.
+    for {_key, %{task: %Task{} = task}} <- state.closing do
+      Process.exit(task.pid, :kill)
+    end
+
     if state.shutdown_budget_ms == :infinity do
       terminate_after_park(state)
     else
@@ -338,11 +355,11 @@ defmodule Tightbeam.AdapterCoordinator do
     keys = Map.keys(state.adapters)
     state = Enum.reduce(keys, state, &cancel_pending_starts(&1, &2))
 
-    case Tightbeam.HarnessProcess.begin_park_many(state.db, keys) do
+    case Tightbeam.HarnessProcess.begin_close_many(state.db, keys) do
       {:ok, pending} ->
         results =
           pending
-          |> start_shutdown_tasks(state.db)
+          |> start_shutdown_tasks(state.db, state.harness_process_runner)
           |> Enum.map(fn {key, process_row, task} ->
             result =
               case Task.yield(task, :infinity) do
@@ -403,7 +420,7 @@ defmodule Tightbeam.AdapterCoordinator do
             budget_exhausted_results(pending)
           else
             pending
-            |> start_shutdown_tasks(state.db)
+            |> start_shutdown_tasks(state.db, state.harness_process_runner)
             |> collect_shutdown_results(
               park_deadline,
               settle_start,
@@ -432,32 +449,21 @@ defmodule Tightbeam.AdapterCoordinator do
 
   @impl true
   def handle_call({:adapter_for, key}, from, state) do
-    park_error = explicit_pi_park_error(key, state.db)
-    entry = Map.get(state.adapters, key, fresh_entry())
+    checkout = fn state, _keys -> reply_to(from, checkout_current(key, from, state)) end
 
-    cond do
-      park_error ->
-        {:reply, park_error, state}
-
-      reusable_entry?(entry) ->
-        {:reply, checkout(entry), state}
-
-      entry.circuit == :open ->
-        {:reply, {:error, degraded(entry)}, state}
-
-      readiness_pending?(entry) ->
-        {:noreply, add_waiter(key, from, state)}
-
-      Tightbeam.HarnessProcess.fenced?(state.db, key) ->
-        {:reply, {:error, {:park_fenced, key_name(key)}}, state}
-
-      true ->
-        {:noreply, begin_readiness(key, entry, state, :capture, from)}
-    end
+    {:noreply,
+     order_close_operation(state, fn _state -> [key] end, checkout, checkout_dependencies(key))}
   end
 
   def handle_call({:adapter_for, key, context}, from, state) do
-    adapter_for_reply(key, context, from, state, true)
+    # Authoritative checkout can replace a live adapter, including a shared
+    # readiness adapter with workers of its own.
+    checkout = fn state, keys ->
+      reply_to(from, adapter_for_reply(key, context, from, state, true, keys))
+    end
+
+    {:noreply,
+     order_close_operation(state, &close_keys(&1, key), checkout, checkout_dependencies(key))}
   end
 
   def handle_call({:ready?, key}, _from, state) do
@@ -521,34 +527,94 @@ defmodule Tightbeam.AdapterCoordinator do
 
   def handle_call(
         {:tightbeam_command, %Tightbeam.CommandEdge.CredentialPark{} = command},
-        _from,
+        from,
         state
       ) do
     command = Tightbeam.CommandEdge.validate_command!(command)
-
-    {result, state} =
-      Enum.reduce_while(command.adapter_keys, {:ok, state}, fn key, {:ok, state} ->
-        case do_close_adapter(key, state) do
-          {:ok, state} -> {:cont, {:ok, state}}
-          {{:error, _reason} = error, state} -> {:halt, {error, state}}
-        end
-      end)
-
-    {:reply, result, state}
+    {:noreply, close_credential_keys(state, command.adapter_keys, from)}
   end
 
-  def handle_call({:close_adapter, key}, _from, state) do
-    {result, state} = do_close_adapter(key, state)
-    {:reply, result, state}
+  def handle_call({:commit_credential_home, key, commit}, from, state) do
+    {:noreply,
+     request_close(state, key, :credential_replacement, fn result, state ->
+       # Hold coordinator custody until the credential owner publishes the path.
+       GenServer.reply(from, if(result == :ok, do: commit.(), else: result))
+       state
+     end)}
   end
 
-  def handle_call({:close_adapter, key, cleanup_scope}, _from, state) do
-    {result, state} = do_close_adapter(key, state, cleanup_scope)
-    {:reply, result, state}
+  def handle_call({:close_adapter, key}, from, state) do
+    handle_call({:close_adapter, key, :process_tree}, from, state)
   end
 
-  defp adapter_for_reply(key, context, from, state, authoritative?) do
-    park_error = explicit_pi_park_error(key, state.db)
+  def handle_call({:close_adapter, key, cleanup_scope}, from, state) do
+    {:noreply, request_close(state, key, cleanup_scope, &reply_to(from, {:reply, &1, &2}))}
+  end
+
+  def handle_call({:release_recovered_circuit, key}, _from, state) do
+    state =
+      case state.adapters[key] do
+        %{circuit: :open} = entry ->
+          if entry.timer, do: Process.cancel_timer(entry.timer)
+
+          put_adapter(state, key, %{
+            entry
+            | circuit: :closed,
+              failures: 0,
+              timer: nil,
+              last_failure: nil
+          })
+
+        _ ->
+          state
+      end
+
+    {:reply, :ok, state}
+  end
+
+  defp close_credential_keys(state, [], from), do: reply_to(from, {:reply, :ok, state})
+
+  defp close_credential_keys(state, [key | rest], from) do
+    request_close(state, key, :process_tree, fn
+      :ok, state -> close_credential_keys(state, rest, from)
+      error, state -> reply_to(from, {:reply, error, state})
+    end)
+  end
+
+  defp reply_to(from, {:reply, result, state}) do
+    GenServer.reply(from, result)
+    state
+  end
+
+  defp reply_to(_from, {:noreply, state}), do: state
+
+  defp checkout_current(key, from, state) do
+    park_error = parent_park_error(key, state.db)
+    entry = Map.get(state.adapters, key, fresh_entry())
+
+    cond do
+      park_error ->
+        {:reply, park_error, state}
+
+      reusable_entry?(entry) ->
+        {:reply, checkout(entry), state}
+
+      entry.circuit == :open ->
+        {:reply, {:error, degraded(entry)}, state}
+
+      readiness_pending?(entry) ->
+        {:noreply, add_waiter(key, from, state)}
+
+      Tightbeam.HarnessProcess.fenced?(state.db, key) ->
+        {:reply, {:error, {:park_fenced, key_name(key)}}, state}
+
+      true ->
+        {:noreply, begin_readiness(key, entry, state, :capture, from)}
+    end
+  end
+
+  defp adapter_for_reply(key, context, from, state, authoritative?, keys) do
+    park_error = parent_park_error(key, state.db)
     entry = Map.get(state.adapters, key, fresh_entry())
 
     cond do
@@ -560,13 +626,11 @@ defmodule Tightbeam.AdapterCoordinator do
         {:noreply, replace_pending_readiness(key, entry, state, context, from)}
 
       live_entry?(entry) and authoritative? and entry.context != normalize_context(context) ->
-        case do_close_adapter(key, state) do
-          {:ok, state} ->
-            {:noreply, begin_readiness(key, state.adapters[key], state, context, from)}
-
-          {{:error, _reason} = error, state} ->
-            {:reply, error, state}
-        end
+        {:noreply,
+         start_close_batch(state, keys, :process_tree, fn
+           :ok, state -> begin_readiness(key, state.adapters[key], state, context, from)
+           error, state -> reply_to(from, {:reply, error, state})
+         end)}
 
       reusable_entry?(entry) ->
         {:reply, checkout(entry), state}
@@ -602,29 +666,8 @@ defmodule Tightbeam.AdapterCoordinator do
     end
   end
 
-  def handle_call({:release_recovered_circuit, key}, _from, state) do
-    state =
-      case state.adapters[key] do
-        %{circuit: :open} = entry ->
-          if entry.timer, do: Process.cancel_timer(entry.timer)
-
-          put_adapter(state, key, %{
-            entry
-            | circuit: :closed,
-              failures: 0,
-              timer: nil,
-              last_failure: nil
-          })
-
-        _ ->
-          state
-      end
-
-    {:reply, :ok, state}
-  end
-
-  defp explicit_pi_park_error(key, db) do
-    if Tightbeam.Placement.pi_session_adapter?(key) do
+  defp parent_park_error(key, db) do
+    if match?({:session, _}, Harness.adapter_key_scope(key)) do
       parent = Tightbeam.Placement.placement_adapter_key(key)
 
       if Tightbeam.HarnessProcess.parked?(db, parent) do
@@ -635,8 +678,7 @@ defmodule Tightbeam.AdapterCoordinator do
 
   @impl true
   def handle_cast({:close_adapter, key}, state) do
-    {_result, state} = do_close_adapter(key, state)
-    {:noreply, state}
+    {:noreply, request_close(state, key, :process_tree, fn _result, state -> state end)}
   end
 
   def handle_cast({:release_load_slot, machine, slot}, state) do
@@ -668,95 +710,249 @@ defmodule Tightbeam.AdapterCoordinator do
     {:noreply, state}
   end
 
-  defp do_close_adapter(key, state), do: do_close_adapter(key, state, :process_tree)
-
-  defp do_close_adapter(key, state, cleanup_scope) do
-    keys =
-      case key do
-        {:pi, "shared", host} ->
-          state.adapters
-          |> Map.keys()
-          |> Enum.filter(fn
-            {:pi, _identity, ^host} = child -> Tightbeam.Placement.pi_session_adapter?(child)
-            _ -> false
-          end)
-          |> Enum.sort()
-          |> Kernel.++([key])
+  # Closing a readiness adapter also occupies its current workers' keys.
+  # New worker checkouts depend on the parent for the duration of that close.
+  defp close_keys(state, {harness, _identity, host} = key) do
+    if Harness.adapter_key_scope(key) == :readiness do
+      state.adapters
+      |> Map.keys()
+      |> Enum.filter(fn
+        {^harness, _identity, ^host} = child ->
+          match?({:session, _}, Harness.adapter_key_scope(child))
 
         _ ->
-          [key]
-      end
+          false
+      end)
+      |> Enum.sort()
+      |> Kernel.++([key])
+    else
+      [key]
+    end
+  end
 
-    Enum.reduce(keys, {:ok, state}, fn key, {result, state} ->
-      case do_close_adapter_one(key, state, cleanup_scope) do
-        {:ok, state} -> {result, state}
-        {{:error, _reason} = error, state} -> {if(result == :ok, do: error, else: result), state}
-      end
+  defp close_keys(_state, key), do: [key]
+
+  defp checkout_dependencies(key) do
+    if match?({:session, _}, Harness.adapter_key_scope(key)),
+      do: [Tightbeam.Placement.placement_adapter_key(key)],
+      else: []
+  end
+
+  defp request_close(state, key, cleanup_scope, on_complete) do
+    order_close_operation(state, &close_keys(&1, key), fn state, keys ->
+      start_close_batch(state, keys, cleanup_scope, on_complete)
     end)
   end
 
-  defp do_close_adapter_one(key, state, cleanup_scope) do
-    {:ok, process_row} = Tightbeam.HarnessProcess.begin_park(state.db, key)
-    state = cancel_pending_starts(key, state)
+  # A checkout can depend on a close of its parent, without reserving the
+  # parent itself. That lets a sibling checkout bypass a stalled worker.
+  # Resolve shared membership at admission, including when replaying a queued
+  # close. Use that same key set to start the tasks.
+  defp order_close_operation(state, resolve_keys, operation, dependencies \\ []) do
+    keys = resolve_keys.(state)
+    blockers = keys ++ dependencies
 
-    exited? =
-      case state.adapters[key] do
-        %{pid: pid, monitor: monitor} when is_pid(pid) and is_reference(monitor) ->
-          Tightbeam.Acp.Adapter.request_close(pid)
+    if close_conflict?(state, blockers) or
+         Enum.any?(state.deferred_close_operations, fn {waiting, _, _} ->
+           keys_overlap?(blockers, waiting.(state))
+         end) do
+      update_in(state.deferred_close_operations, &[{resolve_keys, operation, dependencies} | &1])
+    else
+      operation.(state, keys)
+    end
+  end
 
-          case await_adapter_exit(monitor, pid, state.park_grace_ms) do
-            # The park asked for :normal and got a FAULT: this adapter was
-            # killed or crashed inside the park window. The selective receive
-            # below is the only place that death is ever observed —
-            # handle_info/2 never sees the :DOWN, and retire_adapter flushes
-            # whatever arrives later — so dropping the reason here is the
-            # difference between a recorded death and no record at all.
-            # Recording is unconditional for a genuine death (#14); it is the
-            # ACTION that stays behind park's state.
-            {:exited, reason} when reason != :normal ->
-              :ok =
-                record_adapter_down(
-                  state,
-                  key,
-                  MapSet.member?(state.ready_refs, monitor),
-                  reason,
-                  "absorbed=false parked=true"
-                )
+  defp close_conflict?(state, keys) do
+    Enum.any?(state.close_batches, fn {_batch, close} -> keys_overlap?(keys, close.keys) end)
+  end
 
-              true
+  defp keys_overlap?(keys, other), do: Enum.any?(keys, &(&1 in other))
 
-            {:exited, :normal} ->
-              true
+  defp resume_close_operations(state) do
+    waiting = Enum.reverse(state.deferred_close_operations)
+    state = %{state | deferred_close_operations: []}
 
-            :grace_expired ->
-              false
+    Enum.reduce(waiting, state, fn {resolve_keys, operation, dependencies}, state ->
+      order_close_operation(state, resolve_keys, operation, dependencies)
+    end)
+  end
+
+  defp start_close_batch(state, keys, cleanup_scope, on_complete) do
+    {:ok, pending} = Tightbeam.HarnessProcess.begin_close_many(state.db, keys)
+    batch = make_ref()
+    close = %{keys: keys, pending: length(keys), results: %{}, on_complete: on_complete}
+    state = put_in(state.close_batches[batch], close)
+
+    Enum.reduce(pending, state, fn {key, row}, state ->
+      start_adapter_close(state, key, batch, row, cleanup_scope)
+    end)
+  end
+
+  defp start_adapter_close(state, key, batch, row, cleanup_scope) do
+    previous = Map.get(state.adapters, key, fresh_entry())
+    state = cancel_pending_starts(key, state, :infinity, :close)
+    entry = Map.get(state.adapters, key, fresh_entry())
+    state = if entry.pid, do: put_adapter(state, key, %{entry | ready: false}), else: state
+    db = state.db
+    grace = state.park_grace_ms
+    %{pid: pid, monitor: monitor, generation: fence_generation} = entry
+    generation = previous.generation
+    reconcile_preflight? = readiness_pending?(previous) and is_nil(pid)
+
+    task_result =
+      try do
+        {:ok,
+         Task.Supervisor.async(state.close_supervisor, fn ->
+           Tightbeam.DB.owed_work()
+           exited? = request_adapter_exit(pid, grace)
+
+           result =
+             case row do
+               :no_launch ->
+                 :ok
+
+               _ when exited? or reconcile_preflight? ->
+                 Tightbeam.HarnessProcess.reconcile_key(db, key, cleanup_scope)
+
+               _ ->
+                 Tightbeam.HarnessProcess.park(db, row, cleanup_scope)
+             end
+
+           {key, generation, if(result == :already_resolved, do: :ok, else: result)}
+         end)}
+      rescue
+        error -> {:error, error}
+      catch
+        :exit, reason -> {:error, reason}
+      end
+
+    close = %{
+      batch: batch,
+      task: nil,
+      generation: generation,
+      fence_generation: fence_generation,
+      pid: pid,
+      monitor: monitor,
+      row: row,
+      result: nil,
+      forced?: false
+    }
+
+    case task_result do
+      {:ok, task} ->
+        put_in(state.closing[key], %{close | task: task})
+
+      {:error, reason} ->
+        state
+        |> put_in([:closing, key], close)
+        |> fail_adapter_close(key, reason)
+    end
+  end
+
+  defp request_adapter_exit(pid, grace) when is_pid(pid) do
+    monitor = Process.monitor(pid)
+    Tightbeam.Acp.Adapter.request_close(pid)
+
+    receive do
+      {:DOWN, ^monitor, :process, ^pid, _reason} -> true
+    after
+      grace ->
+        Process.demonitor(monitor, [:flush])
+        false
+    end
+  end
+
+  defp request_adapter_exit(_pid, _grace), do: false
+
+  defp fail_adapter_close(state, key, reason) do
+    result = {:error, {:adapter_close_worker_exit, reason}}
+    row = state.closing[key].row
+    if is_map(row), do: Tightbeam.HarnessProcess.record_park_failure(state.db, row, result)
+    finish_adapter_close_work(state, key, result)
+  end
+
+  defp finish_adapter_close_work(state, key, result) do
+    close = state.closing[key]
+    close = %{close | task: nil, result: result}
+    state = put_in(state.closing[key], close)
+
+    if is_reference(close.monitor) do
+      # Wait for the coordinator's original monitor before admitting a
+      # successor, including when the worker had to fall back to a forced kill.
+      forced? = Process.alive?(close.pid)
+      if forced?, do: Process.exit(close.pid, :kill)
+      put_in(state.closing[key].forced?, forced?)
+    else
+      finish_adapter_close(state, key)
+    end
+  end
+
+  defp finish_adapter_close(state, key) do
+    {close, closing} = Map.pop!(state.closing, key)
+    state = retire_adapter(key, %{state | closing: closing})
+    :ok = Tightbeam.HarnessProcess.finish_close(state.db, key, close.row, close.result)
+    batch = state.close_batches[close.batch]
+
+    batch = %{
+      batch
+      | pending: batch.pending - 1,
+        results: Map.put(batch.results, key, close.result)
+    }
+
+    if batch.pending == 0 do
+      result =
+        Enum.find_value(batch.keys, :ok, fn key ->
+          case batch.results[key] do
+            :ok -> nil
+            error -> error
           end
+        end)
 
-        %{pid: pid} when is_pid(pid) ->
-          Tightbeam.Acp.Adapter.request_close(pid)
-          false
+      state = update_in(state.close_batches, &Map.delete(&1, close.batch))
+      result |> batch.on_complete.(state) |> resume_close_operations()
+    else
+      put_in(state.close_batches[close.batch], batch)
+    end
+  end
 
-        _ ->
-          false
-      end
+  defp current_close(state, key) do
+    generation = Map.get(state.adapters, key, fresh_entry()).generation
 
-    reconcile_result =
-      case process_row do
-        :no_launch ->
-          :ok
+    case state.closing[key] do
+      %{fence_generation: ^generation} = close -> close
+      _ -> nil
+    end
+  end
 
-        _row when exited? ->
-          Tightbeam.HarnessProcess.reconcile_key(state.db, key, cleanup_scope)
+  defp closing_key_for_task(state, ref) do
+    Enum.find_value(state.closing, fn
+      {key, %{task: %Task{ref: ^ref}}} -> if current_close(state, key), do: key
+      _ -> nil
+    end)
+  end
 
-        row ->
-          Tightbeam.HarnessProcess.park(state.db, row, cleanup_scope)
-      end
+  defp closing_key_for_adapter(state, ref) do
+    key = state.monitors[ref]
+    if key && match?(%{monitor: ^ref}, current_close(state, key)), do: key
+  end
 
-    result = if reconcile_result == :already_resolved, do: :ok, else: reconcile_result
-    state = retire_adapter(key, state)
-    if result == :ok, do: Tightbeam.HarnessProcess.complete_park(state.db, key)
+  defp observe_closing_adapter_exit(state, key, ref, reason) do
+    close = state.closing[key]
 
-    {result, state}
+    if reason != :normal and not (close.forced? and reason == :killed) do
+      :ok =
+        record_adapter_down(
+          state,
+          key,
+          MapSet.member?(state.ready_refs, ref),
+          reason,
+          "absorbed=false parked=true"
+        )
+    end
+
+    state = put_in(state.closing[key].monitor, nil)
+
+    if close.result, do: finish_adapter_close(state, key), else: state
   end
 
   # OTP ignores the return value from a child's terminate/2 callback, and the
@@ -772,7 +968,7 @@ defmodule Tightbeam.AdapterCoordinator do
         cancel_pending_starts(key, state, deadline)
       end)
 
-    case Tightbeam.HarnessProcess.begin_park_many_until(state.db, keys, deadline) do
+    case Tightbeam.HarnessProcess.begin_close_many_until(state.db, keys, deadline) do
       {:ok, pending} ->
         {pending, state, :ok}
 
@@ -800,24 +996,24 @@ defmodule Tightbeam.AdapterCoordinator do
 
   # Park every recorded process group at once. A serial reduce made the
   # supervisor's 30-second shutdown allowance proportional to the number of
-  # adapters, so later keys could never even reach begin_park/2 in a busy
+  # adapters, so later keys could never even reach begin_close/2 in a busy
   # gateway shutdown.
-  defp start_shutdown_tasks(pending, db) do
+  defp start_shutdown_tasks(pending, db, runner) do
     Enum.map(pending, fn {key, process_row} ->
       task =
         Task.async(fn ->
-          shutdown_process(db, process_row)
+          shutdown_process(db, process_row, runner)
         end)
 
       {key, process_row, task}
     end)
   end
 
-  defp shutdown_process(_db, :no_launch), do: :ok
+  defp shutdown_process(_db, :no_launch, _runner), do: :ok
 
-  defp shutdown_process(db, row) do
+  defp shutdown_process(db, row, runner) do
     try do
-      Tightbeam.HarnessProcess.park(db, row)
+      Tightbeam.HarnessProcess.park(db, Map.put(row, :command_runner, runner))
     rescue
       error -> {:error, {:exception, error, __STACKTRACE__}}
     catch
@@ -1056,26 +1252,23 @@ defmodule Tightbeam.AdapterCoordinator do
     end)
   end
 
-  # The REASON comes back, not just the fact of an exit. "Closed as asked" and
-  # "was killed while we asked" are different deaths wearing the same boolean,
-  # and only the reason tells them apart.
-  defp await_adapter_exit(monitor, pid, grace_ms) do
-    receive do
-      {:DOWN, ^monitor, :process, ^pid, reason} -> {:exited, reason}
-    after
-      grace_ms -> :grace_expired
-    end
-  end
-
-  defp cancel_pending_starts(key, state, deadline \\ :infinity) do
+  defp cancel_pending_starts(key, state, deadline \\ :infinity, mode \\ :shutdown) do
     case state.adapters[key] do
       %{timer: timer} = entry ->
         if is_reference(timer), do: Process.cancel_timer(timer)
 
         state =
-          if readiness_pending?(entry),
-            do: terminate_readiness_generation(key, entry, state, true, deadline),
-            else: state
+          cond do
+            not readiness_pending?(entry) ->
+              state
+
+            mode == :close ->
+              cancel_readiness_task(key, entry)
+              state
+
+            true ->
+              terminate_readiness_generation(key, entry, state, true, deadline)
+          end
 
         Enum.each(entry.waiters, fn {monitor, from} ->
           Process.demonitor(monitor, [:flush])
@@ -1088,8 +1281,8 @@ defmodule Tightbeam.AdapterCoordinator do
               entry
               | timer: nil,
                 generation: entry.generation + 1,
-                pid: nil,
-                monitor: nil,
+                pid: if(mode == :close, do: entry.pid),
+                monitor: if(mode == :close, do: entry.monitor),
                 readiness_task: nil,
                 readiness_monitor: nil,
                 readiness_timer: nil,
@@ -1164,38 +1357,34 @@ defmodule Tightbeam.AdapterCoordinator do
   # still gets its row; the turn that asked for it gets its own spawn error.
   defp told_sessions(_db, _key, false = _was_ready?), do: []
 
-  # The placement-scoped Pi adapter is only the readiness/cache owner. Pi turns
-  # run on session-keyed workers, so losing this entry does not stop any active
-  # session worker and must not send them an adapter-down notice.
-  defp told_sessions(_db, {:pi, "shared", _host}, true), do: []
+  defp told_sessions(db, {harness, _identity, host} = key, true) do
+    case Harness.adapter_key_scope(key) do
+      :shared ->
+        {:ok, rows} =
+          Tightbeam.DB.query(
+            db,
+            "SELECT sessionKey FROM sessions WHERE state = 'active' AND harness = ?1 AND host = ?2",
+            [Atom.to_string(harness), host]
+          )
 
-  defp told_sessions(db, {harness, "shared", host}, true) do
-    {:ok, rows} =
-      Tightbeam.DB.query(
-        db,
-        "SELECT sessionKey FROM sessions WHERE state = 'active' AND harness = ?1 AND host = ?2",
-        [Atom.to_string(harness), host]
-      )
+        Enum.map(rows, fn [session_key] -> session_key end)
 
-    Enum.map(rows, fn [session_key] -> session_key end)
-  end
+      {:session, session_key} ->
+        case Tightbeam.DB.query(
+               db,
+               "SELECT sessionKey FROM sessions WHERE state = 'active' AND harness = ?1 AND host = ?2 AND sessionKey = ?3",
+               [Atom.to_string(harness), host, session_key]
+             ) do
+          {:ok, [[^session_key]]} -> [session_key]
+          _ -> []
+        end
 
-  defp told_sessions(db, {:pi, _identity, host} = key, true) do
-    with {:ok, session_key} <- Tightbeam.Placement.pi_session_key(key),
-         {:ok, [[^session_key]]} <-
-           Tightbeam.DB.query(
-             db,
-             "SELECT sessionKey FROM sessions WHERE state = 'active' AND harness = 'pi' AND host = ?1 AND sessionKey = ?2",
-             [host, session_key]
-           ) do
-      [session_key]
-    else
-      _ -> []
+      # Losing the readiness adapter does not stop any active session worker.
+      _ ->
+        []
     end
   end
 
-  # Sessions reach a key the way the gateway builds one — harness and host,
-  # shared archetype — so a key of any other shape is resident to nobody.
   defp told_sessions(_db, _key, _was_ready?), do: []
 
   defp retire_shutdown_adapter(key, state) do
@@ -1236,10 +1425,27 @@ defmodule Tightbeam.AdapterCoordinator do
   end
 
   @impl true
+  def handle_info({ref, {key, generation, result}}, state) when is_reference(ref) do
+    case current_close(state, key) do
+      %{task: %Task{ref: ^ref}, generation: ^generation} ->
+        Process.demonitor(ref, [:flush])
+        {:noreply, finish_adapter_close_work(state, key, result)}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
   def handle_info({:DOWN, ref, :process, _pid, reason}, state) do
     readiness_key = readiness_key_for_monitor(state.adapters, ref)
 
     cond do
+      key = closing_key_for_task(state, ref) ->
+        {:noreply, fail_adapter_close(state, key, reason)}
+
+      key = closing_key_for_adapter(state, ref) ->
+        {:noreply, observe_closing_adapter_exit(state, key, ref, reason)}
+
       readiness_key != nil ->
         refusal =
           ErrorDiagnostic.put(
@@ -1356,6 +1562,10 @@ defmodule Tightbeam.AdapterCoordinator do
   def handle_info({:generation_fence_result, _id, _result}, state), do: {:noreply, state}
   def handle_info({:generation_fence_owner_lost, _fence, _owner}, state), do: {:noreply, state}
 
+  def handle_info({:EXIT, supervisor, reason}, %{close_supervisor: supervisor} = state) do
+    {:stop, {:close_supervisor_down, reason}, state}
+  end
+
   def handle_info({:EXIT, _pid, _reason}, state), do: {:noreply, state}
 
   def handle_info({:adapter_ready, key, pid, generation, token}, state) do
@@ -1391,6 +1601,9 @@ defmodule Tightbeam.AdapterCoordinator do
             entry = %{entry | context: context}
             state = put_adapter(state, key, entry)
             {:noreply, start_adapter_unfenced(key, entry, state, opts)}
+
+          {:error, %{code: "credential_writer_busy"} = refusal} ->
+            {:noreply, finish_readiness(state, key, {:error, {:launch_refused, refusal}})}
 
           {:error, refusal} ->
             state =
@@ -1481,8 +1694,13 @@ defmodule Tightbeam.AdapterCoordinator do
       end
 
     adapter_opts = state.adapter_opts
+    runner = state.harness_process_runner
     adapter_context = state.adapter_context
     db = state.db
+
+    writer_deadline =
+      System.monotonic_time(:millisecond) +
+        min(8_000, max_readiness_writer_wait(state.readiness_timeout_ms))
 
     {task, monitor} =
       spawn_monitor(fn ->
@@ -1492,11 +1710,12 @@ defmodule Tightbeam.AdapterCoordinator do
 
             case adapter_opts.(key, resolved_context) do
               {:ok, opts} when is_list(opts) ->
-                opts = Keyword.put(opts, :db, db)
+                opts =
+                  opts |> Keyword.put(:db, db) |> Keyword.put_new(:harness_process_runner, runner)
 
                 opts =
                   if Keyword.has_key?(opts, :process_identity_dir),
-                    do: Tightbeam.HarnessProcess.prepare_launch(opts, db, key),
+                    do: Tightbeam.HarnessProcess.prepare_launch(opts, db, key, writer_deadline),
                     else: opts
 
                 {:ok, opts, normalize_context(resolved_context)}
@@ -1505,11 +1724,12 @@ defmodule Tightbeam.AdapterCoordinator do
                 {:error, refusal}
 
               opts when is_list(opts) ->
-                opts = Keyword.put(opts, :db, db)
+                opts =
+                  opts |> Keyword.put(:db, db) |> Keyword.put_new(:harness_process_runner, runner)
 
                 opts =
                   if Keyword.has_key?(opts, :process_identity_dir),
-                    do: Tightbeam.HarnessProcess.prepare_launch(opts, db, key),
+                    do: Tightbeam.HarnessProcess.prepare_launch(opts, db, key, writer_deadline),
                     else: opts
 
                 {:ok, opts, normalize_context(resolved_context)}
@@ -1517,6 +1737,13 @@ defmodule Tightbeam.AdapterCoordinator do
           rescue
             error ->
               {:error, %{code: "adapter_readiness_failed", message: Exception.message(error)}}
+          catch
+            :credential_writer_busy ->
+              {:error,
+               %{
+                 code: "credential_writer_busy",
+                 message: "The account credential writer is busy. Retry checkout."
+               }}
           end
 
         send(owner, {:adapter_readiness_result, key, generation, token, self(), result})
@@ -1538,6 +1765,9 @@ defmodule Tightbeam.AdapterCoordinator do
     if from, do: add_waiter(key, from, state), else: state
   end
 
+  defp max_readiness_writer_wait(:infinity), do: 8_000
+  defp max_readiness_writer_wait(timeout_ms), do: max(timeout_ms - 100, 0)
+
   defp replace_pending_readiness(key, entry, state, context, from) do
     waiters = live_waiters(entry.waiters)
     state = terminate_readiness_generation(key, entry, state, true)
@@ -1555,16 +1785,7 @@ defmodule Tightbeam.AdapterCoordinator do
   end
 
   defp terminate_readiness_generation(key, entry, state, settle?, deadline \\ :infinity) do
-    cancel_timer_flush(
-      entry.readiness_timer,
-      {:adapter_readiness_timeout, key, entry.generation, entry.readiness_token}
-    )
-
-    if is_pid(entry.readiness_task) and Process.alive?(entry.readiness_task),
-      do: Process.exit(entry.readiness_task, :kill)
-
-    if is_reference(entry.readiness_monitor),
-      do: Process.demonitor(entry.readiness_monitor, [:flush])
+    cancel_readiness_task(key, entry)
 
     state =
       if is_pid(entry.pid) do
@@ -1585,6 +1806,19 @@ defmodule Tightbeam.AdapterCoordinator do
 
     if settle?, do: reconcile_launch_generation(state.db, key, deadline)
     state
+  end
+
+  defp cancel_readiness_task(key, entry) do
+    cancel_timer_flush(
+      entry.readiness_timer,
+      {:adapter_readiness_timeout, key, entry.generation, entry.readiness_token}
+    )
+
+    if is_pid(entry.readiness_task) and Process.alive?(entry.readiness_task),
+      do: Process.exit(entry.readiness_task, :kill)
+
+    if is_reference(entry.readiness_monitor),
+      do: Process.demonitor(entry.readiness_monitor, [:flush])
   end
 
   defp live_waiters(waiters) do
@@ -1700,19 +1934,21 @@ defmodule Tightbeam.AdapterCoordinator do
   end
 
   defp run_generation_fence(entry, lane_pid, gateway_pid, callback) do
-    {:ok, fence} =
-      __MODULE__.GenerationFence.start([lane_pid, gateway_pid, entry.pid], self())
-
     owner = self()
+    owners = [lane_pid, gateway_pid, entry.pid]
+    {:ok, fence} = __MODULE__.GenerationFence.start(owners, owner)
+
+    # The DB writer must be able to check the fence even before its monitor
+    # has handled an owner's DOWN message.
+    watched = [fence, owner | owners]
+    valid? = fn -> __MODULE__.GenerationFence.valid?(watched) end
     work_id = make_ref()
 
     {worker, monitor} =
       spawn_monitor(fn ->
         result =
           try do
-            callback.(entry.pid, entry.generation, fn ->
-              __MODULE__.GenerationFence.valid?(fence)
-            end)
+            callback.(entry.pid, entry.generation, valid?)
           rescue
             error -> {:error, {:callback_exception, error, __STACKTRACE__}}
           catch
@@ -1725,7 +1961,7 @@ defmodule Tightbeam.AdapterCoordinator do
     try do
       receive do
         {:generation_fence_result, ^work_id, callback_result} ->
-          if __MODULE__.GenerationFence.valid?(fence),
+          if valid?.(),
             do: {:ok, callback_result},
             else: {:error, :owner_lost}
 
@@ -1751,7 +1987,7 @@ defmodule Tightbeam.AdapterCoordinator do
     use GenServer
 
     def start(owners, observer), do: GenServer.start(__MODULE__, {owners, observer})
-    def valid?(fence), do: GenServer.call(fence, :valid)
+    def valid?(watched), do: Enum.all?(watched, &Process.alive?/1)
     def stop(fence), do: GenServer.stop(fence, :normal)
 
     @impl true
@@ -1765,15 +2001,6 @@ defmodule Tightbeam.AdapterCoordinator do
          observer: observer,
          observer_monitor: Process.monitor(observer)
        }}
-    end
-
-    @impl true
-    def handle_call(:valid, _from, state) do
-      valid =
-        state.valid and Process.alive?(state.observer) and
-          Enum.all?(Map.values(state.monitors), &Process.alive?/1)
-
-      {:reply, valid, %{state | valid: valid}}
     end
 
     @impl true

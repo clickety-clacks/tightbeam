@@ -4,14 +4,22 @@ defmodule Tightbeam.Recognition do
   require Logger
   alias Tightbeam.DB
   alias Tightbeam.DB.Txn
+  alias Tightbeam.Recognition.Kinds
 
   defmodule Pending do
     @moduledoc false
-    defstruct [:id, :result, :transitions]
+    defstruct [:id, :result, :transitions, :payload, stored_data?: false]
   end
 
-  # Callback terms are Erlang external terms, valid for the exact module build
-  # that wrote them. An incompatible upgrade is flagged, never guessed at.
+  # Row format 1 stores a callback as an Erlang external term, valid for the
+  # exact module build that wrote it. An incompatible upgrade is flagged, never
+  # guessed at. Row format 2 stores data: a follow-up kind, the version of its
+  # facts, a stable source id and the facts as JSON. Installed code looks up the
+  # kind's handler (see `Tightbeam.Recognition.Kind`), so any later build that
+  # knows the kind can replay it.
+  #
+  # This is the format-1 definition, kept as it was first created. The data
+  # format migration below relaxes only its version check.
   @ddl """
   CREATE TABLE pending_recognition (
     id TEXT PRIMARY KEY,
@@ -30,16 +38,30 @@ defmodule Tightbeam.Recognition do
     FOREIGN KEY (recognitionId) REFERENCES pending_recognition(id) ON DELETE CASCADE
   )
   """
+  # Frozen target of the pending-recognition data-format migration.
+  @format_2_ddl """
+  CREATE TABLE pending_recognition (
+    id TEXT PRIMARY KEY,
+    version INTEGER NOT NULL CHECK(version IN (1,2)),
+    payload BLOB NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    nextAt INTEGER NOT NULL,
+    flagged INTEGER NOT NULL DEFAULT 0 CHECK(flagged IN (0,1))
+  )
+  """
   @wait_index "CREATE INDEX pending_recognition_waits_fact ON pending_recognition_waits(kind,scope)"
+  # A row whose kind this build does not know waits this long between checks.
+  @unknown_kind_recheck_ms 60 * 60_000
   @max_attempts 5
 
   def ensure_sqlite_schema(conn) do
-    :ok = Exqlite.Sqlite3.execute(conn, @ddl)
+    :ok = Exqlite.Sqlite3.execute(conn, @format_2_ddl)
     :ok = Exqlite.Sqlite3.execute(conn, @wait_ddl)
     Exqlite.Sqlite3.execute(conn, @wait_index)
   end
 
-  def ensure_schema(db) do
+  @doc false
+  def in_memory_owner?(db) do
     owner =
       case db do
         %DB.Migration{server: server} -> server
@@ -48,7 +70,11 @@ defmodule Tightbeam.Recognition do
 
     # The owner stamps its reader list at initialization. An empty list means
     # its private in-memory table was already created with the connection.
-    in_memory? = :persistent_term.get({DB, GenServer.whereis(owner)}) == []
+    :persistent_term.get({DB, GenServer.whereis(owner)}) == []
+  end
+
+  def ensure_schema(db) do
+    in_memory? = in_memory_owner?(db)
 
     case DB.transaction(db, fn txn ->
            id = "0.1.9/pending-recognition-v1"
@@ -94,8 +120,111 @@ defmodule Tightbeam.Recognition do
 
            :ok
          end) do
+      {:ok, :ok} ->
+        Enum.each(Tightbeam.Schema.recognition_data_format_upgrades(), fn step ->
+          :ok = apply(__MODULE__, step.transformation, [db, in_memory?, step])
+        end)
+
+      {:error, error} ->
+        raise error
+    end
+  end
+
+  # Row format 2 needs the version check relaxed. Relaxing a CHECK leaves every
+  # stored row valid, so the stored definition is rewritten in place rather than
+  # the table rebuilt; the waits table and its cascade are untouched. The only
+  # accepted predecessor on disk is the exact format-1 text above. An in-memory
+  # owner, which creates the current definition with its connection, may also
+  # be unmarked with the current definition, or have neither table after a
+  # fixture replaced its bootstrap tables; then both are created. The rewrite and its
+  # marker commit together or not at all.
+  @doc false
+  def apply_data_format_upgrade(db, in_memory?, %{predecessor: predecessor, target: marker}) do
+    current = String.trim_trailing(@format_2_ddl)
+
+    case DB.migration_transaction(
+           db,
+           :pending_recognition_data_format,
+           [],
+           ["PRAGMA writable_schema = OFF"],
+           fn txn ->
+             case Txn.q(
+                    txn,
+                    "SELECT 1 FROM supervision_liveness_migrations WHERE migrationId=?1",
+                    [marker]
+                  ) do
+               [[1]] ->
+                 :ok
+
+               [] ->
+                 case data_format_predecessor!(txn, in_memory?) do
+                   :format_2 ->
+                     :ok
+
+                   :uninstalled ->
+                     Txn.exec(txn, @format_2_ddl)
+                     Txn.exec(txn, @wait_ddl)
+                     Txn.exec(txn, @wait_index)
+
+                   ^predecessor ->
+                     [[version]] = Txn.q(txn, "PRAGMA schema_version")
+                     :ok = Txn.exec(txn, "PRAGMA writable_schema = ON")
+
+                     Txn.q(
+                       txn,
+                       "UPDATE sqlite_master SET sql=?1 WHERE type='table' AND name='pending_recognition'",
+                       [current]
+                     )
+
+                     1 = Txn.changes(txn)
+                     :ok = Txn.exec(txn, "PRAGMA schema_version = #{version + 1}")
+                     :ok = Txn.exec(txn, "PRAGMA writable_schema = RESET")
+                 end
+
+                 Txn.q(
+                   txn,
+                   "INSERT INTO supervision_liveness_migrations(migrationId,appliedAt,affectedRows,cause,principal) VALUES(?1,?2,0,'release_upgrade','process:tightbeam')",
+                   [marker, now()]
+                 )
+
+                 :ok
+             end
+           end
+         ) do
       {:ok, :ok} -> :ok
       {:error, error} -> raise error
+    end
+  end
+
+  @doc false
+  def data_format_predecessor!(txn, in_memory?) do
+    format_1 = String.trim_trailing(@ddl)
+    current = String.trim_trailing(@format_2_ddl)
+
+    case Txn.q(
+           txn,
+           "SELECT sql FROM sqlite_master WHERE type='table' AND name='pending_recognition'"
+         ) do
+      [[^format_1]] ->
+        :format_1
+
+      [[^current]] when in_memory? ->
+        :format_2
+
+      [] when in_memory? ->
+        case Txn.q(txn, "SELECT name FROM sqlite_master WHERE name='pending_recognition_waits'") do
+          [] ->
+            :uninstalled
+
+          rows ->
+            raise Tightbeam.Schema.ShapeError,
+              message:
+                "incompatible pending_recognition predecessor: waits without table #{inspect(rows)}"
+        end
+
+      rows ->
+        raise Tightbeam.Schema.ShapeError,
+          message: "incompatible pending_recognition predecessor: #{inspect(rows)}"
     end
   end
 
@@ -132,8 +261,38 @@ defmodule Tightbeam.Recognition do
     :ok
   end
 
+  def record(txn, kind, result, transitions, opts) when is_atom(kind) do
+    module = Kinds.writable!(kind)
+
+    case module.describe(result, transitions) do
+      :none ->
+        result
+
+      {:owe, source, facts} when is_binary(source) and is_map(facts) ->
+        payload =
+          JSON.encode!(%{
+            "kind" => module.kind(),
+            "kindVersion" => module.version(),
+            "source" => source,
+            "facts" => facts
+          })
+
+        # Store only what replay will read back identically.
+        unless JSON.decode!(payload)["facts"] == facts,
+          do: raise(ArgumentError, "#{module.kind()} facts are not plain JSON data")
+
+        {id, inserted?} = insert_in_txn(txn, 2, payload, opts)
+
+        # An explicit id that is already pending keeps its stored row, whatever
+        # its format or parking state; the worker owns it. Only a row this
+        # commit inserted is replayed inline.
+        if inserted?,
+          do: %Pending{id: id, result: result, transitions: [], payload: payload},
+          else: %Pending{id: id, result: result, transitions: []}
+    end
+  end
+
   def record(txn, callback, result, transitions, opts) do
-    id = Keyword.get_lazy(opts, :id, &Tightbeam.Id.uuid4/0)
     module = callback |> :erlang.fun_info(:module) |> elem(1)
 
     payload =
@@ -142,11 +301,27 @@ defmodule Tightbeam.Recognition do
          Keyword.get(opts, :retry_deliveries, false)}
       )
 
+    {id, inserted?} = insert_in_txn(txn, 1, payload, opts)
+
+    # A closure never runs over a data row already pending under the same id:
+    # that row and any wait stay with the worker. A pending closure row under
+    # the same id keeps its existing behaviour.
+    stored_data? =
+      not inserted? and
+        Txn.q(txn, "SELECT version FROM pending_recognition WHERE id=?1", [id]) == [[2]]
+
+    %Pending{id: id, result: result, transitions: transitions, stored_data?: stored_data?}
+  end
+
+  defp insert_in_txn(txn, version, payload, opts) do
+    id = Keyword.get_lazy(opts, :id, &Tightbeam.Id.uuid4/0)
+
     Txn.q(
       txn,
-      "INSERT INTO pending_recognition(id,version,payload,nextAt) VALUES(?1,1,?2,?3) ON CONFLICT(id) DO NOTHING",
+      "INSERT INTO pending_recognition(id,version,payload,nextAt) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO NOTHING",
       [
         id,
+        version,
         {:blob, payload},
         Keyword.get_lazy(opts, :next_at, fn ->
           now() +
@@ -158,10 +333,36 @@ defmodule Tightbeam.Recognition do
       ]
     )
 
+    inserted? = Txn.changes(txn) == 1
     if Keyword.has_key?(opts, :id), do: nudge_in_txn(txn)
-
-    %Pending{id: id, result: result, transitions: transitions}
+    {id, inserted?}
   end
+
+  @doc false
+  def inline_result(db, {:ok, %Pending{} = pending}, callback, opts, deadline),
+    do: inline(db, pending, callback, opts, deadline)
+
+  def inline_result(_db, result, _callback, _opts, _deadline), do: result
+
+  # A duplicate explicit id: the stored row is authoritative and untouched.
+  def inline(_db, %Pending{payload: nil} = pending, kind, _opts, _deadline) when is_atom(kind),
+    do: {:ok, pending.result}
+
+  def inline(db, %Pending{payload: payload} = pending, kind, _opts, deadline)
+      when is_atom(kind) and is_binary(payload) do
+    case settle(db, pending.id, payload, deadline) do
+      {:ok, :settled} ->
+        {:ok, pending.result}
+
+      _ ->
+        if pid = worker(db), do: GenServer.cast(pid, :reschedule)
+        Logger.error("post-commit recognition failed; returning committed result")
+        {:ok, pending.result}
+    end
+  end
+
+  def inline(_db, %Pending{stored_data?: true} = pending, _callback, opts, _deadline),
+    do: {:ok, Keyword.get(opts, :fallback, &Function.identity/1).(pending.result)}
 
   def inline(db, pending, callback, opts, deadline) do
     case invoke(db, pending, callback, true, deadline) do
@@ -229,6 +430,148 @@ defmodule Tightbeam.Recognition do
   catch
     kind, reason -> {:error, {kind, reason}}
   end
+
+  # Replay one data row: look up the installed handler for its kind and, in one
+  # transaction, carry out the work and settle the row. The inline attempt and
+  # every retry run this same path from the stored bytes.
+  defp settle(db, id, payload, deadline \\ nil) do
+    case safely(fn -> resolve!(payload) end) do
+      {:ok, module, version, facts} ->
+        if Kinds.outside_transaction?(module),
+          do: run_outside(db, id, module, version, facts),
+          else: replay_in_transaction(db, id, module, version, facts, deadline)
+
+      {:unknown, _kind, _version, _source} = unknown ->
+        {:ok, unknown}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp replay_in_transaction(db, id, module, version, facts, deadline) do
+    safely(fn ->
+      transaction = fn txn ->
+        [[1]] = Txn.q(txn, "SELECT 1 FROM pending_recognition WHERE id=?1", [id])
+        settle_in_txn(txn, id, replay!(module, txn, version, facts))
+      end
+
+      if deadline,
+        do: DB.transaction_until(db, transaction, deadline),
+        else: DB.transaction(db, transaction)
+    end)
+  end
+
+  # A handler that commits its own effects runs outside any transaction, under
+  # the same time limit as a format-1 callback that does, and the row settles
+  # afterwards in its own commit. A crash in between runs it again.
+  defp run_outside(db, id, module, version, facts) do
+    task = Task.async(fn -> safely(fn -> {:ok, module.run(db, id, version, facts)} end) end)
+
+    outcome =
+      case Task.yield(task, DB.call_timeout()) || Task.shutdown(task, :brutal_kill) do
+        {:ok, result} -> result
+        _ -> {:error, %DB.DeadlineExceeded{}}
+      end
+
+    case outcome do
+      {:ok, :ok} ->
+        # The work is done; if its row cannot be deleted, report the failure
+        # so the worker backs off instead of selecting the row again at once.
+        case finish(db, id) do
+          {:error, _} = error -> error
+          _ -> {:ok, :settled}
+        end
+
+      {:ok, {:await_fact, kind, scope}} when is_binary(kind) and is_binary(scope) ->
+        park(db, &await_fact_in_txn(&1, id, kind, scope))
+
+      {:ok, {:defer_until, when_ms}} when is_integer(when_ms) ->
+        park(db, &defer_in_txn(&1, id, when_ms))
+
+      {:ok, _other} ->
+        {:error, DB.Error.exception(message: "recognition replay returned an unknown outcome")}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp park(db, park_in_txn) do
+    case safely(fn ->
+           DB.transaction(db, fn txn ->
+             park_in_txn.(txn)
+             nudge_in_txn(txn)
+           end)
+         end) do
+      {:ok, _} -> {:ok, :settled}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp resolve!(payload) do
+    case JSON.decode!(payload) do
+      %{"kind" => kind, "kindVersion" => version, "source" => source, "facts" => facts}
+      when is_binary(kind) and is_integer(version) and version > 0 and is_binary(source) and
+             is_map(facts) ->
+        case Kinds.fetch(kind) do
+          {:ok, module} ->
+            if version <= module.version(),
+              do: {:ok, module, version, facts},
+              else: {:unknown, kind, version, source}
+
+          :error ->
+            {:unknown, kind, version, source}
+        end
+
+      _ ->
+        raise DB.Error, message: "malformed pending recognition data"
+    end
+  end
+
+  defp replay!(module, txn, version, facts) do
+    module.replay(txn, version, facts)
+  catch
+    kind, _reason when kind in [:throw, :exit] ->
+      raise DB.Error, message: "recognition replay #{kind}"
+  end
+
+  defp settle_in_txn(txn, id, :ok) do
+    Txn.q(txn, "DELETE FROM pending_recognition_waits WHERE recognitionId=?1", [id])
+    Txn.q(txn, "DELETE FROM pending_recognition WHERE id=?1", [id])
+    :settled
+  end
+
+  # A parked row stays pending: tell the worker after commit so it arms its
+  # timer for the new due time instead of waiting for the slow sweep.
+  defp settle_in_txn(txn, id, {:await_fact, kind, scope})
+       when is_binary(kind) and is_binary(scope) do
+    await_fact_in_txn(txn, id, kind, scope)
+    nudge_in_txn(txn)
+    :settled
+  end
+
+  defp settle_in_txn(txn, id, {:defer_until, when_ms}) when is_integer(when_ms) do
+    defer_in_txn(txn, id, when_ms)
+    nudge_in_txn(txn)
+    :settled
+  end
+
+  defp settle_in_txn(_txn, _id, _outcome),
+    do: raise(DB.Error, message: "recognition replay returned an unknown outcome")
+
+  defp await_fact_in_txn(txn, id, kind, scope) do
+    Txn.q(
+      txn,
+      "INSERT INTO pending_recognition_waits(recognitionId,kind,scope) VALUES(?1,?2,?3) ON CONFLICT(recognitionId) DO UPDATE SET kind=excluded.kind,scope=excluded.scope",
+      [id, kind, scope]
+    )
+
+    defer_in_txn(txn, id, now() + 3 * 60 * 60_000)
+  end
+
+  defp defer_in_txn(txn, id, when_ms),
+    do: Txn.q(txn, "UPDATE pending_recognition SET nextAt=?2 WHERE id=?1", [id, when_ms])
 
   defp finish(db, id) do
     # Arity-two deletes in its own commit. Arity-one is at-least-once across a
@@ -353,11 +696,11 @@ defmodule Tightbeam.Recognition do
   defp retry_due_one(db, deadline) do
     case DB.query(
            db,
-           "SELECT id,payload,attempts FROM pending_recognition WHERE flagged=0 AND nextAt<=?1 ORDER BY nextAt LIMIT 1",
+           "SELECT id,version,payload,attempts FROM pending_recognition WHERE flagged=0 AND nextAt<=?1 ORDER BY nextAt LIMIT 1",
            [now()]
          ) do
-      {:ok, [[id, payload, attempts]]} ->
-        case retry_one(db, id, payload, attempts) do
+      {:ok, [[id, version, payload, attempts]]} ->
+        case retry_one(db, id, version, payload, attempts) do
           {:error, error} -> raise error
           _ -> retry_due(db, deadline)
         end
@@ -370,7 +713,34 @@ defmodule Tightbeam.Recognition do
     end
   end
 
-  defp retry_one(db, id, payload, attempts) do
+  defp retry_one(db, id, 2, payload, attempts) do
+    case settle(db, id, payload) do
+      {:ok, :settled} ->
+        :ok
+
+      {:ok, {:unknown, kind, version, source}} ->
+        # Written by another build: keep it for a build that knows the kind,
+        # without spending attempts. Every deferral is logged and counted on the
+        # recognition event path, which `tightbeam doctor` reports, so a row
+        # whose kind is never installed stays visible.
+        Logger.error(
+          "pending recognition kept for another build: id=#{id} kind=#{kind} " <>
+            "kindVersion=#{version} source=#{source}"
+        )
+
+        Tightbeam.SchedulerMisses.record(
+          :recognition,
+          "#{id} kept: kind=#{kind} kindVersion=#{version} source=#{source}"
+        )
+
+        DB.transaction(db, &defer_in_txn(&1, id, now() + @unknown_kind_recheck_ms))
+
+      {:error, error} ->
+        retry_failed(db, id, attempts, error)
+    end
+  end
+
+  defp retry_one(db, id, 1, payload, attempts) do
     outcome =
       safely(fn ->
         {module, md5, callback, result, transitions, deliveries?} =
@@ -397,28 +767,22 @@ defmodule Tightbeam.Recognition do
 
     case outcome do
       {:ok, {:await_fact, kind, scope}} ->
-        DB.transaction(db, fn txn ->
-          Txn.q(
-            txn,
-            "INSERT INTO pending_recognition_waits(recognitionId,kind,scope) VALUES(?1,?2,?3) ON CONFLICT(recognitionId) DO UPDATE SET kind=excluded.kind,scope=excluded.scope",
-            [id, kind, scope]
-          )
-
-          Txn.q(txn, "UPDATE pending_recognition SET nextAt=?2 WHERE id=?1", [
-            id,
-            now() + 3 * 60 * 60_000
-          ])
-        end)
+        DB.transaction(db, &await_fact_in_txn(&1, id, kind, scope))
 
       {:ok, {:defer_until, when_ms}} when is_integer(when_ms) ->
-        DB.transaction(db, fn txn ->
-          Txn.q(txn, "UPDATE pending_recognition SET nextAt=?2 WHERE id=?1", [id, when_ms])
-        end)
+        DB.transaction(db, &defer_in_txn(&1, id, when_ms))
 
       {:ok, _result} ->
         finish(db, id)
 
-      {:error, %Tightbeam.Wakes.RuleEvaluationUnavailable{}} ->
+      {:error, error} ->
+        retry_failed(db, id, attempts, error)
+    end
+  end
+
+  defp retry_failed(db, id, attempts, error) do
+    case error do
+      %Tightbeam.Wakes.RuleEvaluationUnavailable{} ->
         # Gateway law loads after schema activation. Keep the committed filing
         # intent pending until Rules can evaluate it after a restart.
         DB.transaction(db, fn txn ->
@@ -428,10 +792,10 @@ defmodule Tightbeam.Recognition do
           ])
         end)
 
-      {:error, %DB.Overloaded{} = error} ->
+      %DB.Overloaded{} = error ->
         raise error
 
-      {:error, _} ->
+      _ ->
         attempts = attempts + 1
         flagged = if attempts >= @max_attempts, do: 1, else: 0
         Logger.error("pending recognition failed; attempt=#{attempts} flagged=#{flagged}")

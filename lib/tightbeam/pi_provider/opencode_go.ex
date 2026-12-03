@@ -116,11 +116,24 @@ defmodule Tightbeam.PiProvider.OpenCodeGo do
          true <- entries != [] do
       {:ok, entries}
     else
-      _ -> {:error, :malformed_catalog}
+      {:ok, _wrong_shape} -> malformed_catalog(:non_object)
+      {:error, :malformed_catalog} = error -> error
+      {:error, reason} -> malformed_catalog(json_error_code(reason))
+      false -> malformed_catalog(:empty_catalog)
     end
   end
 
   defp decode_catalog(_body), do: {:error, :malformed_catalog}
+
+  defp malformed_catalog(cause) do
+    Logger.warning("OpenCode Go model catalog is malformed (#{cause})")
+    {:error, :malformed_catalog}
+  end
+
+  defp json_error_code({:unexpected_end, _offset}), do: :unexpected_end
+  defp json_error_code({:invalid_byte, _offset, _byte}), do: :invalid_byte
+  defp json_error_code({:unexpected_sequence, _offset, _bytes}), do: :unexpected_sequence
+  defp json_error_code(_reason), do: :invalid_json
 
   defp derive_entries(models) do
     {entries, skipped} =

@@ -31,6 +31,16 @@ defmodule Tightbeam.LiveBaseDBAdmissionTest do
     run_cold_runtime(tmp, "live_base_boot_runtime.exs", "boot-admission-ordering: ok")
   end
 
+  @tag :boot_ordering
+  test "admitted Tour Guide seed survives ordinary boot and product relearn", %{tmp_dir: tmp} do
+    Tightbeam.GuardRuntimeFixture.run!(
+      tmp,
+      "live_base_boot_runtime.exs",
+      "tour-guide-seed-relearn: ok",
+      args: ["tour-guide"]
+    )
+  end
+
   @tag :boot_business_recovery
   test "guarded Boot loads row recognition before retired-decision recovery", %{tmp_dir: tmp} do
     run_cold_runtime(tmp, "live_base_recovery_runtime.exs", "guarded-business-recovery: ok")
@@ -75,9 +85,14 @@ defmodule Tightbeam.LiveBaseDBAdmissionTest do
     config = %{base_dir: base, guard_inputs: []}
     children = Tightbeam.Application.children(config)
 
-    assert [{Tightbeam.Diagnostics, diagnostics}, {DB, options}, {Tightbeam.Boot, ^config} | _] =
+    assert [
+             {Tightbeam.Diagnostics, diagnostics},
+             %{id: DB} = database,
+             {Tightbeam.Boot, ^config} | _
+           ] =
              children
 
+    assert %{start: {Tightbeam.Application, :start_database, [options]}} = database
     assert diagnostics[:path] == Path.join(base, "diagnostics/db-gateway-v1.log")
     assert options[:guard_inputs] == config.guard_inputs
     refute File.exists?(base)

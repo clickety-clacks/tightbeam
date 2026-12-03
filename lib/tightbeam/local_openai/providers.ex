@@ -79,6 +79,20 @@ defmodule Tightbeam.LocalOpenAi.Providers do
   end
 
   @doc false
+  def configured?(%{host_config: %{ssh: nil, base_dir: base_dir}}, name),
+    do: match?({:ok, _}, read(base_dir, name))
+
+  def configured?(%{host_config: %{ssh: destination, base_dir: base_dir}} = target, name)
+      when is_binary(destination) do
+    with {:ok, ^name} <- validate_name(name),
+         {:ok, ssh} <- absolute_executable(target, "ssh") do
+      match?({:ok, _}, remote_read_redacted(target, ssh, name, provider_path(base_dir, name)))
+    else
+      _ -> false
+    end
+  end
+
+  @doc false
   def read_all(base_dir) when is_binary(base_dir) do
     records =
       base_dir
@@ -265,11 +279,29 @@ defmodule Tightbeam.LocalOpenAi.Providers do
 
     Enum.find_value(candidates, fn node ->
       case remote_run(target, ssh, "/bin/test -x #{Support.shell_quote(node)}") do
-        {:ok, _output} -> {:ok, node}
-        {:error, _reason} -> nil
+        {:ok, _output} ->
+          {:ok, node}
+
+        {:error, {:exit, 1, _output}} ->
+          nil
+
+        {:error, reason} ->
+          Logger.warning("Remote Node executable probe failed (#{node_probe_summary(reason)})")
+          nil
       end
     end) || {:error, :remote_node_unavailable}
   end
+
+  defp node_probe_summary({:exit, status, _output}), do: "exit status #{status}"
+  defp node_probe_summary({:timeout, _ms}), do: "operation timed out"
+
+  defp node_probe_summary({:transport, reason}),
+    do: ErrorDiagnostic.log_summary(:transport, reason)
+
+  defp node_probe_summary({:diagnosed, {:remote_command_failed, {:unexpected_result, _}}, _}),
+    do: "unexpected runner result"
+
+  defp node_probe_summary(reason), do: ErrorDiagnostic.log_summary(:error, reason)
 
   defp remote_redactor_script(node, path) do
     javascript = """

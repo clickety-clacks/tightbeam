@@ -10,7 +10,7 @@ defmodule Tightbeam.PeopleMessages do
   @availability_refusals ~w(no_recipients decider_unreachable)
   @event_kinds ~w(chat answer seen reminder_not_seen reminder_not_acted joined left unreachable closed)
 
-  def enabled?, do: Application.get_env(:tightbeam, :people_messaging_enabled, false) == true
+  def enabled?, do: Tightbeam.FeatureFlags.read(:people_messaging_enabled) == true
 
   def ensure_schema(db) do
     {:ok, :ok} =
@@ -76,16 +76,16 @@ defmodule Tightbeam.PeopleMessages do
   end
 
   defp dispatch_enabled(
-        db,
-        %{
-          verb: "people-" <> command,
-          principal: {:session, session},
-          transport_session_key: session,
-          params: params
-        },
-        relay
-      )
-      when is_map(params) do
+         db,
+         %{
+           verb: "people-" <> command,
+           principal: {:session, session},
+           transport_session_key: session,
+           params: params
+         },
+         relay
+       )
+       when is_map(params) do
     cond do
       command in @relay_commands and session != relay ->
         error("forbidden", "people-message relay permission required")
@@ -131,7 +131,8 @@ defmodule Tightbeam.PeopleMessages do
     end
   end
 
-  defp dispatch_enabled(_db, _call, _relay), do: error("forbidden", "authenticated session required")
+  defp dispatch_enabled(_db, _call, _relay),
+    do: error("forbidden", "authenticated session required")
 
   defp mutate(txn, kind, session, params, relay) do
     key = params["key"]
@@ -908,11 +909,7 @@ defmodule Tightbeam.PeopleMessages do
 
       (List.flatten(role ++ handovers) ++
          Enum.map(
-           Txn.q(
-             txn,
-             "SELECT #{Org.current_parent_sql("sessions")} FROM sessions WHERE sessionKey=?1",
-             [session]
-           ),
+           Tightbeam.SessionStore.current_parent_rows_in_txn(txn, session),
            &hd/1
          ))
       |> Enum.reject(&is_nil/1)

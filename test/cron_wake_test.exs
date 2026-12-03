@@ -1,5 +1,19 @@
 defmodule Tightbeam.CronWakeTest do
   use Tightbeam.TestCase, async: false
+
+  setup do
+    previous = Application.get_env(:tightbeam, :wait_links_enabled)
+    Application.put_env(:tightbeam, :wait_links_enabled, true)
+
+    on_exit(fn ->
+      if is_nil(previous),
+        do: Application.delete_env(:tightbeam, :wait_links_enabled),
+        else: Application.put_env(:tightbeam, :wait_links_enabled, previous)
+    end)
+
+    :ok
+  end
+
   alias Tightbeam.{CronWake, DB, Gateway, Schema, Wakes}
 
   defmodule OverloadedDB do
@@ -61,6 +75,25 @@ defmodule Tightbeam.CronWakeTest do
   defp local_ms(date, time) do
     [utc | _] = :calendar.local_time_to_universal_time_dst({date, time})
     (:calendar.datetime_to_gregorian_seconds(utc) - 62_167_219_200) * 1000
+  end
+
+  test "cron roots and each occurrence retain the supplied why", %{db: db} do
+    reason = "Waiting for the scheduled check"
+    wake = schedule(db, %{wait_reason: reason})
+
+    assert Enum.find(CronWake.list_active(db), &(&1.wake_id == wake.wake_id)).wait_reason ==
+             reason
+
+    CronWake.fire_due(db, wake.due_at)
+
+    assert {:ok, [[id]]} =
+             DB.query(
+               db,
+               "SELECT wakeId FROM wakes WHERE consumer='prompt' AND prompt='check progress'"
+             )
+
+    assert Wakes.get(db, id).wait_reason == reason
+    assert Wakes.get(db, wake.wake_id).wait_reason == reason
   end
 
   test "R1.1 five-field cron supports half-hour, hourly, lists, ranges and steps" do
@@ -250,6 +283,117 @@ defmodule Tightbeam.CronWakeTest do
       CronWake.fire_due(db, System.system_time(:millisecond) + 86_400_000)
       assert {:ok, ^before} = DB.query(db, "SELECT * FROM wakes")
     end
+  end
+
+  test "cron claim and cursor advance roll back together and retry only once", %{db: db} do
+    wake = schedule(db)
+    due_at = wake.due_at
+
+    # The occurrence and its side effects have already been written when this
+    # statement aborts the cursor update inside the claim transaction.
+    :ok =
+      DB.execute(db, """
+      CREATE TRIGGER fail_cron_advance BEFORE UPDATE OF firedAt ON wakes
+      WHEN OLD.consumer='cron'
+      BEGIN
+        SELECT RAISE(ABORT, 'cron cursor update refused');
+      END;
+      """)
+
+    CronWake.fire_due(db, due_at)
+    assert %{state: "pending", due_at: ^due_at, fired_at: nil} = Wakes.get(db, wake.wake_id)
+    assert {:ok, [[0]]} = DB.query(db, "SELECT COUNT(*) FROM wakes WHERE consumer='prompt'")
+
+    :ok = DB.execute(db, "DROP TRIGGER fail_cron_advance")
+    CronWake.fire_due(db, due_at)
+    CronWake.fire_due(db, due_at)
+
+    assert %{state: "pending", fired_at: ^due_at, due_at: next_at} = Wakes.get(db, wake.wake_id)
+    assert next_at == CronWake.next_at("*/30 * * * *", due_at)
+    assert {:ok, [[1]]} = DB.query(db, "SELECT COUNT(*) FROM wakes WHERE consumer='prompt'")
+  end
+
+  test "recurring projection keeps order, authorization fields, and wait reason shape", %{db: db} do
+    first =
+      schedule(db, %{
+        cron: "* * * * *",
+        origin: "session:recipient",
+        creator_session_key: "recipient",
+        wait_reason: "Scheduled work"
+      })
+
+    second = schedule(db, %{cron: "0 0 * * *"})
+
+    assert {:ok, _} = DB.query(db, "UPDATE wakes SET dueAt=1 WHERE wakeId=?1", [first.wake_id])
+    assert {:ok, _} = DB.query(db, "UPDATE wakes SET dueAt=2 WHERE wakeId=?1", [second.wake_id])
+
+    assert [first_row, second_row] = CronWake.list_active(db)
+
+    assert first_row == %{
+             wake_id: first.wake_id,
+             session_key: "recipient",
+             target_role: nil,
+             prompt: "check progress",
+             due_at: 1,
+             schedule: "* * * * *",
+             origin: "session:recipient",
+             creator_session_key: "recipient",
+             wait_reason: "Scheduled work"
+           }
+
+    assert second_row.wake_id == second.wake_id
+    assert second_row.wait_reason == nil
+
+    Application.put_env(:tightbeam, :wait_links_enabled, false)
+    assert [without_reason, _] = CronWake.list_active(db)
+    assert without_reason == Map.delete(first_row, :wait_reason)
+  end
+
+  test "a fired cron occurrence publishes the ordinary wake payload", %{
+    db: db,
+    delivery_opts: opts
+  } do
+    hub = start_supervised!({Tightbeam.Firehose.Hub, name: Tightbeam.Firehose.Hub})
+
+    :ok =
+      Tightbeam.Firehose.Hub.register(hub, self(), %{
+        mode: :subscribed,
+        db: db,
+        user_id: "owner",
+        is_admin: true
+      })
+
+    :ok =
+      Tightbeam.Firehose.Hub.subscribe(hub, self(), "cron-occurrence", %{
+        "classes" => ["wake.fired"]
+      })
+
+    root = schedule(db)
+
+    CronWake.fire_due(db, root.due_at)
+    assert [_carrier] = Tightbeam.NoticeBatcher.recover(db, root.due_at, opts)
+
+    assert {:ok, [[occurrence_id]]} =
+             DB.query(db, "SELECT wakeId FROM wakes WHERE consumer='prompt' AND digest=0")
+
+    assert_receive {:firehose_notice,
+                    %{
+                      "class" => "wake.fired",
+                      "refs" => %{"wakeId" => ^occurrence_id},
+                      "payload" => payload
+                    }},
+                   5_000
+
+    assert %{
+             "wakeId" => ^occurrence_id,
+             "consumer" => "prompt",
+             "state" => "fired",
+             "class" => "status-query",
+             "prompt" => "check progress"
+           } = payload
+
+    refute occurrence_id == root.wake_id
+    assert Wakes.get(db, root.wake_id).state == "pending"
   end
 
   test "R1.1 additive migration runs once on current schema and preserves schedules", %{db: db} do

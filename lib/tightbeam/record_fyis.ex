@@ -53,19 +53,30 @@ defmodule Tightbeam.RecordFyis do
         String.replace(@table_sql, "CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", global: false)
       )
 
-    [[stored]] =
-      Txn.q(txn, "SELECT sql FROM sqlite_master WHERE type='table' AND name='record_fyis'")
+    case upgrade_shape(txn) do
+      :current -> :ok
+      :attest_only -> rebuild_in_txn(txn)
+    end
+  end
 
-    cond do
-      sql_tokens(stored) == sql_tokens(@table_sql) ->
-        :ok
+  @doc false
+  def upgrade_shape(%Txn{} = txn) do
+    case Txn.q(txn, "SELECT sql FROM sqlite_master WHERE type='table' AND name='record_fyis'") do
+      [] ->
+        :absent
 
-      sql_tokens(stored) == sql_tokens(@attest_only_table_sql) ->
-        rebuild_in_txn(txn)
+      [[stored]] ->
+        cond do
+          sql_tokens(stored) == sql_tokens(@table_sql) ->
+            :current
 
-      true ->
-        raise Tightbeam.Schema.ShapeError,
-          message: "record_fyis_incompatible_shape: #{inspect(stored)}"
+          sql_tokens(stored) == sql_tokens(@attest_only_table_sql) ->
+            :attest_only
+
+          true ->
+            raise Tightbeam.Schema.ShapeError,
+              message: "record_fyis_incompatible_shape: #{inspect(stored)}"
+        end
     end
   end
 

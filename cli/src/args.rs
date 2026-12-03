@@ -4,11 +4,13 @@
 //! omission lets the gateway derive the principal from the discovered session
 //! credential.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::harnesses::HarnessCatalog;
+use crate::command_contract::{CommandSpec, ParamSpec, ParamType, Surface};
+use crate::harnesses::{HarnessCatalog, Onboarding};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Identity {
@@ -45,8 +47,31 @@ pub enum TuneControl {
     Host(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CapacityAction {
+    Show {
+        account: Option<String>,
+        refresh: bool,
+    },
+    History {
+        account: String,
+    },
+    Forecast {
+        account: Option<String>,
+    },
+    Health,
+    Watch {
+        account: Option<String>,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
+    Capacity {
+        identity: Identity,
+        action: CapacityAction,
+        json: bool,
+    },
     Help,
     /// Help for one named command: `tightbeam assimilate --help`, `tightbeam help
     /// assimilate`. Printing the whole manual in answer to a question about one
@@ -296,6 +321,13 @@ pub enum Command {
         message: Option<String>,
         handle: Option<String>,
     },
+    /// A command parsed from its wire description (`priv/wire_commands.json`)
+    /// because no hand-written parser handles it. Parameters are in wire names.
+    Described {
+        identity: Identity,
+        verb: String,
+        params: Vec<(String, serde_json::Value)>,
+    },
     /// Substrate-reserved: the PreToolUse hook reporting that this session is
     /// about to run `artifact-record`. Carries no identity flag because the
     /// observation is the session's by definition — the gateway resolves the
@@ -435,6 +467,21 @@ pub enum Command {
         deadline_ms: Option<String>,
         supersedes: Option<String>,
     },
+    SavedRuleSet {
+        identity: Identity,
+        role: String,
+        file: String,
+    },
+    SavedRuleWithdraw {
+        identity: Identity,
+        role: String,
+        name: String,
+    },
+    SavedRuleShow {
+        identity: Identity,
+        role: Option<String>,
+        session: Option<String>,
+    },
     OperatorRule {
         identity: Identity,
         request_id: String,
@@ -514,6 +561,7 @@ pub enum Command {
         work_item_id: Option<String>,
         title: Option<String>,
         delivery_owner: String,
+        assignment_id: Option<String>,
         brief: String,
     },
     WorkItemUpdate {
@@ -528,6 +576,20 @@ pub enum Command {
         priority: Option<String>,
         body: Option<String>,
         clear_body: bool,
+    },
+    WorkItemWait {
+        identity: Identity,
+        work_item_id: String,
+        assignment: Option<String>,
+        decision: Option<String>,
+        condition_kind: Option<String>,
+        condition_scope: Option<String>,
+        after_ms: Option<String>,
+        wait_reason: String,
+    },
+    WorkItemWaitWithdraw {
+        identity: Identity,
+        work_item_id: String,
     },
     WorkItemGet {
         identity: Identity,
@@ -562,8 +624,6 @@ pub enum Command {
         identity: Identity,
         filters: ToplineFilters,
         tree: bool,
-        limit: Option<u32>,
-        after: Option<String>,
     },
     Topline {
         identity: Identity,
@@ -653,6 +713,11 @@ pub enum Command {
     CancelWake {
         identity: Identity,
         wake_id: String,
+    },
+    ResumeClaim {
+        identity: Identity,
+        session_key: String,
+        turn_seq: i64,
     },
     SettleTurn {
         identity: Identity,
@@ -784,6 +849,11 @@ pub enum Command {
         setting: String,
         value: String,
     },
+    HolderProdReport {
+        identity: Identity,
+        since: Option<i64>,
+        until: Option<i64>,
+    },
     HostEnvSet {
         identity: Identity,
         host: String,
@@ -886,17 +956,20 @@ pub struct AssimilateArgs {
 
 const HELP_TEMPLATE: &str = r#"tightbeam — coordinate with other agent sessions in this org.
 
-Every command is one of the substrate's verbs; you invoke them exactly as the
-human operator does. Output is JSON on stdout; a nonzero exit means failure
-(the message is on stderr).
+Gateway commands normally print JSON on stdout. Help, version, local
+ceremonies and explicitly selected text formats can print human-readable
+output. session-connect uses NDJSON. A nonzero exit reports failure or
+refusal, usually with details on stderr.
+Use tightbeam help <command> or tightbeam <command> --help for command help.
 
-IDENTITY (optional inside a session workdir; otherwise required):
+IDENTITY (for gateway commands):
   --as <role>          attribute the call to a bound role.
   --as-user <userId>   select the user on an organization credential. A session
                        credential always retains its authenticated agent actor.
   --as-process <name>  attribute the call to automation (cron, CI, a webhook).
-                       Available with or without a session credential, for all
-                       commands. The name "tightbeam" is reserved.
+                       Available with or without a session credential.
+                       The name "tightbeam" is reserved. Individual commands
+                       still apply their own identity and authority checks.
   A process without a session supplies --owner <userId> when creating owned
   work items, Toplines, or sessions. Ownership does not change its actor.
   No identity flag is needed with a session credential: calls and rows identify
@@ -916,19 +989,22 @@ COMMANDS:
   wake (--session <key> | --role <name> | --user <id>) --prompt "<text>"
        [--after 30s|5m|2h] [--at <epochMs>] [--cron "<schedule>"] [--assignment <id>] [--replace-queued]
        [--class fyi|status-query|input-needed|blocker|algedonic]
-       [--prod-id <id>]
+       [--prod-id <id>] [--wait-reason <reason>]
       Condition wake:
         tightbeam wake (--session <key> | --role <name> | --user <id>)
           --when-fact <kind> [--when-scope <scope>]
           (--fallback-after 30s|5m|2h | --at <epochMs>)
-          --prompt "<text>" [--key <idempotencyKey>]
+          --wait-reason "<reason>" --prompt "<text>" [--key <idempotencyKey>]
       Dependency wait:
         tightbeam wake --session <holderSession> --assignment <assignmentId>
           --predicate '<JSON object>'
-          (--fallback-after 30s|5m|2h | --at <epochMs>) --prompt "<continuation>"
+          (--fallback-after 30s|5m|2h | --at <epochMs>)
+          --wait-reason "<reason>" --prompt "<continuation>" [--key <idempotencyKey>]
       Ready-now continuation:
         tightbeam wake --session <holderSession> --assignment <assignmentId>
-          --after-turn --wait-reason "<reason>" --prompt "<continuation>"
+          --after-turn --wait-reason "<reason>" --prompt "<continuation>" [--key <idempotencyKey>]
+      --wait-reason explains why the wake was scheduled; --prompt says what to do.
+      Other wake forms may also supply the same short, single-line reason.
       --cron uses five numeric fields in gateway local time, such as "*/30 * * * *".
       It repeats until cancel-wake. Lists, ranges and steps are supported.
       --assignment links a recurring wake to that assignment.
@@ -953,9 +1029,9 @@ COMMANDS:
       No necessity or verifier assignment is required. --after-turn captures the caller's running turn.
       --prompt is the caller's explicit instruction override.
       Tightbeam carries it without rewriting it.
-      --class elects the receiver's delivery policy. Without --class the wake
-      follows the existing one-notice path. An explicit --after or --at keeps
-      the sender's chosen delivery time.
+      Ready prompt wakes can share a recipient turn, including when --class is
+      omitted. The class orders and marks messages in the batch. A scheduled
+      time controls when the wake becomes eligible for delivery.
       Immediate:
         tightbeam wake --role owner --prompt "check the next step" --as coder
       Immediate with an assignment reference:
@@ -976,8 +1052,11 @@ COMMANDS:
           --fallback-after 2h --wait-reason "Waiting for the resolver" --prompt "read the resolver result"
 
   condition --kind <kind> [--scope <scope>] [--key <idempotencyKey>]
+            [--payload '<JSON object>']
       File an observable fact. Matching condition wakes receive the fact as a new
       notification turn; they never resume or replay prior work.
+      --payload is for gateway-defined structured facts with kind-specific
+      validation. Omit it when filing an ordinary custom fact.
 
   fact-demand [--kind-prefix <prefix>]...
       List distinct fact kinds and scopes demanded by pending condition waits.
@@ -1000,10 +1079,12 @@ COMMANDS:
       --valid-until must be in the future at server acceptance.
       UNKNOWN requires --evidence-mode exact_error.
       Admit a redacted, bounded evidence observation for a not-yet-named failure.
-  harness-health-resolve-other --harness <harness> --host <host>
+  harness-health-resolve-other --harness <harness> --host <host> --incident <id>
       --observed-state <text> --exact-probe <text> --output-digest <sha256>
-      --recovery-condition <text> --cause <text>
-      Record a PROVEN recovery observation for an open other incident.
+      --recovery-condition-digest <sha256> --cause <text> --key <idempotencyKey>
+      [--observed-at <epochMs>] [--accepted-at <epochMs>] [--session <key>]
+      Record a PROVEN recovery observation for the named open other incident.
+      The recovery-condition digest must match the condition recorded on it.
   harness-health-review-other <incidentId>
       --outcome confirmed_other|reclassified|promotion_required [--named-class <class>]
       --cause <text> --key <idempotencyKey>
@@ -1017,7 +1098,11 @@ COMMANDS:
   harness-health-retry <incidentId>
       Run the existing recovery probe now for an open usage-limit incident.
 
-  artifact-record --kind <kind> --title <title> --path <originPath>
+  rule set --role <name> --file <toml>
+  rule withdraw --role <name> --name <rule>
+  rule show [--role <name>] [--session <key>]
+
+  artifact-record --kind spec|report|doc|data|other --title <title> --path <originPath>
                   [--description <text>] [--work-item <workItemId>] [--sha256 <hex>]
                   [--produced-by-assignment <assignmentId>] [--content-base64 <bytes>] [--allow-unpinned]
       Pin a file's bytes. At capacity, --allow-unpinned explicitly records a pointer instead.
@@ -1025,12 +1110,14 @@ COMMANDS:
       List artifact rows matching every supplied exact filter.
   harklight-revise --message <id> --base-revision <n> --title <text>
       [--body <text>] [--choices-json <array>] [--clear-choices] [--session <handle>] [--in-reply-to <entry-id>]
+      For a message with no Tightbeam send record, --session <handle> names
+      its Harklight session. Harklight decides whether the revision is allowed.
   harklight-retract --message <id> [--session <handle>] [--in-reply-to <entry-id>]
       For a message Tightbeam has no send record for, --session <handle> names its
       Harklight session and the change is passed to Harklight with no wake or
       subscription effect. Harklight decides whether the change is allowed.
   harklight-progress --message <id> --percent <0..100> --stage <label> [--note <text>]
-      Update the same Progress message through the existing revise journal.
+      Update a Progress message in place, preserving its reply thread.
   harklight-settle (--message <id> [--op-id <key>] | --op-id <key>)
       Settle one unresolved Harklight operation using its saved request and original operation ID.
       For an unresolved send without a server item ID, use its returned opId.
@@ -1079,13 +1166,16 @@ COMMANDS:
   people-lookup --json '<object>'
       Read the neutral conversation and its delivered revision mappings as the relay.
   harklight-send --session new|<handle> --sender-id <id> --title <text>
-      --type fyi|request [--kind blocker|success]
+      [--type fyi|request|progress] [--kind blocker|success]
       [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>]
       [--reply] [--supersedes <id>]...
       [--body <text>] [--choices-json <array>] [--files-json <array>] [--answer-ui <path>]
       [--vendor-session-id <id>] [--decision-request-id <dr_id>]
       [--progress <0..100> --progress-stage <label> [--progress-note <text>]]
-      Progress defaults to FYI and excludes choices, reply and answer-ui.
+      --type is required unless --progress is supplied.
+      Use --type progress with --progress, or supply --progress to infer the type.
+      Add --reply to request Chat on the session route where Harklight supports it.
+      Harklight decides which types, kinds, choices, and answer UI it accepts with progress.
       FYI is acknowledged with Seen; request needs a choice, --reply, or --answer-ui. Importance is
       your view; Harklight's ranking decides the priority the recipient sees.
       Correct and resend only after a definite refusal;
@@ -1114,7 +1204,7 @@ COMMANDS:
       [--limit <count>] [--cursor <cursor>]
       Read current declared values or their ordered history.
 
-  spawn --display "<name>" [--name <role>] [--archetype <a>]
+  spawn --display "<name>" [--name <role>] [--archetype <a>] [--owner <userId>]
         [--harness {{HARNESSES_PIPE}}] [--model <model>] [--effort <level>]
         [--context <variant>] [--host <host>] [--work-item <workItemId>]
         [--key <idempotencyKey>]
@@ -1157,6 +1247,17 @@ COMMANDS:
   session-rename --session <key> --display-name <label>
       Change a session's display name without changing its stable session key.
 
+  capacity [show] [--account <accountId>] [--refresh] [--json]
+      Show usage, reset times, reading freshness and subscription status.
+      Capacity reads require an administrator credential.
+      --refresh waits for a fresh reading subject to provider availability.
+      capacity history --account <accountId> [--json]
+      capacity forecast [--account <accountId>] [--json]
+      capacity health [--json]
+      capacity watch [--account <accountId>] [--json]
+      Watch prints an initial snapshot and live updates, then rebuilds after reconnect.
+      With --json, watch prints one JSON value per line.
+
   session-connect --session <sessionKey> [--as-user <userId> | --as-process <name>]
       Run the persistent NDJSON stdin/stdout connection for one selected session.
       Its initial snapshot includes existing wake prompts and delivery status.
@@ -1166,7 +1267,6 @@ COMMANDS:
       credentials need no identity flag and record sends as their own agent.
 
   retire --session <key> [--keep-open-descendants] [--acknowledge-loss] [--dry-run] [--key <idempotencyKey>]
-  retire-withdraw --session <key> --reason <text>
       End a session deliberately. Open work or role bindings below it refuse by default;
       --keep-open-descendants preserves those sessions under an active parent.
       A retire removes the named session and every active descendant under it that holds no
@@ -1185,28 +1285,39 @@ COMMANDS:
       location. Run `retire --session <key>` again to read the held state. Preserve it with
       artifact-record or a copy to shared storage, or pass --acknowledge-loss to accept
       removal of the listed contents. Changed work holds again.
+  retire-withdraw --session <key> --reason <text>
+      Withdraw a pending retirement for the selected session.
 
-  tune --session <key> (--harness <harness> [--model <model>] |
-       --model <model> | --effort <level> | --fast on|off | --host <host>)
-       [--effort <level>] [--context <variant>]
+  tune --session <key>
+       (--harness <harness> [--model <model>] [--effort <level>] [--context <variant>] |
+        --model <model> [--effort <level>] [--context <variant>] |
+        --effort <level> | --fast on|off | --host <host>)
       Change one runtime control on an existing session. Model identity remains
       separate fields. Same-harness model, effort, and Fast changes preserve the
-      engine conversation; a harness change starts a fresh engine context while
-      keeping the Tightbeam session, role, work, and graph position. Fast is
+      engine conversation. A harness change keeps the Tightbeam session, role,
+      assignments and graph position. By default it leaves the transcript visible
+      and sends a bounded handoff from the prior conversation on the first turn
+      in the new harness. The applied result's legacy engineContext value "reset"
+      refers to replacing the harness-native session. conversationHandoff reports
+      "first_turn" or, under the legacy configuration, "session_guidance".
+      A busy session can queue a harness change until the turn ends. Fast is
       ephemeral and uses only the resident adapter's live advertised option;
       unsupported sessions refuse it. Naming the resident harness again is a
       refusal: omit --harness for a same-harness model change. --host moves the
       session workdir to an allowed host and keeps the Tightbeam session.
 
   work-item-create --title "<title>" [--spec-ref <name> --spec-sha256 <hex>]
-                   [--priority <0..8>] [--key <idempotencyKey>]
+                   [--priority <0..8>] [--key <idempotencyKey>] [--owner <userId>]
+                   [--memento <name=value>]...
       File a work item. Unrouted, it becomes YOUR problem on a deadline: file
       it, then route it (assign/dispatch) or icebox it. --key makes create
       idempotent (same key returns the same item).
   work-item-handoff (--work-item <workItemId> | --title "<title>")
-                    --delivery-owner <sessionKey> --brief "<text>"
-      Create or bind a work item, set its delivery owner, and send them the
-      brief in one operation.
+                    --delivery-owner <sessionKey> --brief "<text>" [--assignment <assignmentId>]
+      Set the delivery owner and send the brief atomically with an open
+      coordination card for that owner. Reuse an open card on the item, or
+      select it explicitly with --assignment <assignmentId>. Closed and
+      iceboxed items do not receive a card.
   work-item-update <workItemId> [--title "<title>"] [--spec-ref <name>]
                    [--spec-sha256 <hex>] [--clear-spec-ref] [--delivery-owner <sessionKey> | --clear-delivery-owner] [--priority <0..8>]
       Patch an item's title, governing spec, delivery owner, or priority. Omitted fields
@@ -1214,6 +1325,12 @@ COMMANDS:
       inherit priority changes.
       Body-only forms: --body <text>, --body=<text>, or --clear-body. A body
       update replaces the whole text; --clear-body removes it.
+  work-item-wait <workItemId> (--assignment <id>|--decision <id>|--when-fact <kind> --when-scope <scope>)
+      [--fallback-after <duration>] --wait-reason "<short reason>"
+      Fallback is required for events and refused for assignment or decision targets.
+      Quiet only bare-item reminders until this recorded dependency ends.
+      Inspect the wait with work-item-get; recording another target replaces it.
+  work-item-wait-withdraw <workItemId>
   work-item-get <workItemId>
   work-item-trace <workItemId>
   attend [--high]
@@ -1242,7 +1359,7 @@ COMMANDS:
       fail clearly. Text alone also works with older gateways.
   execution-map [--origin user|session|all] [--owner <userId>] [--state <state>]
            [--quiet-over <duration>] [--spec <name> [--spec-sha <sha>]]
-           [--session <key>] [--tree | --limit <1..500> [--after <cursor>]]
+           [--session <key>] [--tree]
       The work telemetry the substrate already knows: every work item you can
       see, with its assignment/job/attest/turn counts, who holds it, whether
       anything is running, and how long it has been quiet. --tree renders the
@@ -1250,8 +1367,6 @@ COMMANDS:
       turn that was RUNNING when each item was created, so they record
       concurrency, not proven causality — every node states its own
       epistemic status (linked, from_turn, no_turn_observed, unrecorded).
-      --limit pages the flat roster in its existing order. Pass page.nextCursor
-      from the response to --after to get the next page.
       No percentages and no completion estimates: the rows do not support them.
         tightbeam execution-map --origin user --state open --as-user sample-user
         tightbeam execution-map --quiet-over 2h --as-user sample-user
@@ -1265,7 +1380,7 @@ COMMANDS:
       List your visible durable Toplines.
   topline <toplineId> [--history]
       Read one visible durable Topline; --history includes its event history.
-  topline-create --title <text> --key <idempotencyKey>
+  topline-create --title <text> --key <idempotencyKey> [--owner <userId>]
   topline-update <toplineId> --title <text> --reason <text> --key <idempotencyKey>
   topline-close <toplineId> --reason <text> --key <idempotencyKey>
   topline-reopen <toplineId> --reason <text> --key <idempotencyKey>
@@ -1283,23 +1398,29 @@ COMMANDS:
   work-item-close <workItemId> [--reason completed|canceled|superseded]
       Conclude an item (→ closed). Requires zero open assignments.
   work-item-fail <workItemId> [--reason <text>]
-      Rule an item failed (→ failed); --reason is recorded on the item.
-  --parent-assignment explicitly links an open assignment held by the opener.
-      It takes precedence over the current turn or delivered batch evidence.
-      An invalid explicit parent leaves the new assignment unlinked, without refusal.
+      Rule an item failed (→ failed). Requires zero open assignments.
+      --reason is recorded on the item.
 
   assign --subject "<work>" (--session <key> | --role <name>) [--owner <user>]
          [--key <key>] [--work-item <workItemId>]
          [--reviews <assignmentId>] [--effect-kind <kind>]
-         [--files '["lib/a.ex","test/a_test.exs"]'] [--succeeds <assignmentId>] [--parent-assignment <assignmentId>]
+         [--files '["lib/a.ex","test/a_test.exs"]'] [--succeeds <assignmentId>]
+         [--parent-assignment <assignmentId>] [--memento <name=value>]...
       Open an obligation held by a session; a work item is the durable thread
       across assignments. --files is an advisory suggestion that others can see;
       it reserves no path and does not limit the assignment's work.
+      --parent-assignment explicitly links an open assignment held by the opener.
+      It takes precedence over the current turn or delivered batch evidence.
+      An invalid explicit parent leaves the new assignment unlinked, without refusal.
   dispatch (--to <sessionKey> | --holder <sessionKey>) --subject "<work>"
-           --brief "<one sentence>" [--work-item <workItemId>]
+           --brief "<text>" [--work-item <workItemId>]
            [--effect-kind <kind>] [--workdir-root <relativePath>] [--key <key>]
            [--succeeds <assignmentId>] [--parent-assignment <assignmentId>] [--owner <user>]
-      Atomically open an assignment and wake its holder with the card id.
+           [--memento <name=value>]...
+      Atomically open an assignment and wake its holder with the brief.
+      --parent-assignment explicitly links an open assignment held by the opener.
+      It takes precedence over the current turn or delivered batch evidence.
+      An invalid explicit parent leaves the new assignment unlinked, without refusal.
       For assign/dispatch without a work item, an external process supplies
       --owner <user> for notices. Session callers retain their own attribution.
   ask (--session <key> | --role <name> | --user <id>) --question <text> [--about <assignment>]
@@ -1334,6 +1455,8 @@ COMMANDS:
       Reopen an authorized closed assignment and record the reason.
       A non-owner caller receives a warning naming the work owner; reopening proceeds.
   repair-assignment <assignmentId> --action tune|restart|rerun|resume|relaunch --key <key>
+      [--model <model> [--effort <tier>] [--context <window>]]
+      [--outcome not-completed] [--turn <seq>]
       Repair a failed or never-launched holder without revoking its work.
       tune also requires --model; rerun requires --outcome not-completed.
   assignment-commitref-correct <assignmentId>
@@ -1345,14 +1468,16 @@ COMMANDS:
       or rewrite lifecycle history.
   attest <assignmentId> --kind progress|completion|cannot-proceed|verdict
       [--commit-refs '[{"repo":"host:/abs/path","commit":"<commit>"}]']
-      [--artifact <artifactId> --sha256 <hash>]
-         [--verdict <kind>] [--wait <wakeId>] [--note "..."]
+      [--note "..."]
+      Verdict: --verdict <kind> [--artifact <artifactId> --sha256 <hash>] [--wait <wakeId>]
          [--release-fact-kind <kind> --release-fact-scope <scope>
           --release-fact-principal-ref <principal>]
+      The verdict options apply only to --kind verdict.
       File against an assignment. Verdicts on review cards require the review
       holder; producer-card verdicts may be filed by any session or user.
       cannot-proceed requires a one-line --note of up to 140 characters, keeps the assignment open,
       and accepts the three release-fact flags only as one complete tuple.
+      The release-fact flags apply only to --kind cannot-proceed.
   attests <assignmentId>
       List every attest filed against an assignment.
   check-attest <attestId>
@@ -1366,9 +1491,11 @@ COMMANDS:
       List assignments (open by default).
 
   cancel-wake <wakeId>
-      Cancel a pending (scheduled) wake by its id (from the wake command's
-      output).
+      Request withdrawal of a pending wake by id. Read canceled to learn
+      whether withdrawal took effect. Use the root wake id for a cron schedule.
 
+  resume-claim --session <key> --seq <positiveTurnSeq>
+      Retry the exact readable claim hold for a turn with no assignment.
   settle-turn --session <key> --seq <turnSeq> --outcome cancel|fail
               --reason <text> --key <idempotencyKey>
       Settle one proven-stale running turn. This command never
@@ -1390,6 +1517,7 @@ COMMANDS:
   sentinel post --event <event> --key <key> --detail <name=value>...
       Record one declared event. Repeat --detail once for each declared detail.
   sentinel subscribe --event <event> [--where <name=value>...]
+                    [--mode once|standing] [--fallback-after <duration>]
       Subscribe this session to an event. Repeated values for one detail are
       alternatives; different details must all match. With no --where, every
       event of that name matches.
@@ -1455,10 +1583,10 @@ COMMANDS:
       reported and passed over. Run it again to continue or to pick those up;
       sessions that are already current are passed quickly.
   onboard --first-run [--check]
-      Open Chat to Main and start the welcome conversation once per installation.
-      When TIGHTBEAM_FIRST_RUN_ONBOARDING=true, wait up to 30 minutes to open the
-      new project's Chat tab. Ctrl-C leaves the welcome marked complete.
-      --check exits 0 when enabled and pending, without changing anything.
+      Open Chat to the Tour Guide and start the welcome on a fresh installation.
+      Wait up to 30 minutes to open the project's Chat tab. Ctrl-C leaves the
+      welcome marked complete. --check exits 0 when onboarding is pending,
+      without changing anything.
   onboard openai|anthropic [--api-key] [--owner <user>]
       Run this machine's model-provider credential onboarding flow. Without
       --api-key this is the interactive subscription ceremony. With it the flow is
@@ -1469,6 +1597,7 @@ COMMANDS:
       never leaves this machine.
       A process without a session uses --owner <user> for sign-in and recovery
       notifications. Session callers retain their session owner.
+{{REGISTERED_PROVIDERS}}
   onboard cursor --api-key
       Cursor is API-key only; --api-key is required (no subscription login).
       The KEY is read from stdin -- never as an argument:
@@ -1501,6 +1630,30 @@ COMMANDS:
   config get default-archetype|default-priority  read an organization default
   config set default-archetype <name>            set the default spawn archetype
   config set default-priority <0..8>              set the default card priority
+  config get holder-prod-hourly-cap|holder-prod-mode|holder-prod-quiet-minutes
+      Read the effective value and its source (persisted, environment, or default).
+  config set holder-prod-hourly-cap <positive integer>
+  config set holder-prod-mode sending|report-only|off
+  config set holder-prod-quiet-minutes <1..525600>
+      Apply a holder prod setting immediately and persist it across restarts.
+      Report-only records what would be sent. Off stops holder prods.
+      Stored values override boot defaults from TIGHTBEAM_HOLDER_PROD_HOURLY_CAP,
+      TIGHTBEAM_HOLDER_PROD_MODE, and TIGHTBEAM_HOLDER_PROD_QUIET_MINUTES.
+      With MODE unset, legacy TIGHTBEAM_HOLDER_PROD_REPORT_ONLY=true selects
+      report-only. The built-in defaults are 16 per hour, off, and 30 minutes.
+      To enable sending without a restart, set holder-prod-mode to sending.
+  holder-prod-report [--since <epochMs>] [--until <epochMs>]
+      Admin read. Report delivered prods, the next recorded holder action,
+      repeats, holder activity at delivery, and per-scan reader/writer timings.
+      The window defaults to the last 24 hours, with a maximum of 7 days.
+      The start is inclusive and the end is exclusive (Unix milliseconds).
+      Progress is a progress attest or produced artifact. Recent holder progress
+      means a progress attest within 30 minutes before delivery. A response must
+      precede the next prod for that assignment and holder and the window end.
+      Writer timing covers admission inside the transaction, before recording
+      the sample and committing. Turn-finish latency measures committed
+      Ledger.finish calls, including writer queueing, commit, and recognition.
+      Turn samples reset when the holder prod scheduler restarts.
   host-env-set --host <host> --harness <harness> NAME=VALUE
       Set one host- and harness-scoped environment overlay. The result states
       when the adapter will observe the new value.
@@ -1517,8 +1670,9 @@ COMMANDS:
       Replace the host's ordered toolchain directories. An empty array restores
       the inherited PATH. The result previews the PATH shape adapters will use.
   harness-process list
-  harness-process settle <launch-id> --adapter-key <key>
       List the durable harness launch ledger, newest launch first.
+  harness-process settle <launch-id> --adapter-key <key>
+      Settle a launch identified by its launch ID and adapter key.
 
   session-diagnose --session EXACT [--as <role> | --as-user USER | --as-process <name>] [--json]
       Read a session's process metadata without querying or changing the database.
@@ -1531,6 +1685,10 @@ COMMANDS:
       learned sentinel's state and what remains to set it up. Sentinel status
       comes from the gateway under the given identity (this session's by
       default); setting values are never shown.
+
+  update-clients
+      As an admin, check registered satellite CLI versions and copy this CLI
+      to compatible satellites whose versions differ.
 
   assimilate <ssh-dest> [--name n] [--base-dir p] [--harness {{HARNESSES_CSV}}]
              [--dry-run]
@@ -1583,31 +1741,69 @@ pub fn render_help(catalog: Option<&HarnessCatalog>) -> String {
     } else {
         names.join(",")
     };
-    HELP_TEMPLATE
+    let providers = catalog
+        .into_iter()
+        .flat_map(|catalog| &catalog.harnesses)
+        .filter_map(|harness| harness.providers.as_ref())
+        .flatten()
+        .map(|provider| provider.id.as_str())
+        .collect::<Vec<_>>();
+    let provider_note = if providers.is_empty() {
+        String::new()
+    } else {
+        format!("      Registry provider IDs: {}.\n", providers.join(", "))
+    };
+    let help = HELP_TEMPLATE
         .replace("{{HARNESSES_PIPE}}", &pipe)
         .replace("{{HARNESSES_CSV}}", &csv)
+        .replace("{{REGISTERED_PROVIDERS}}\n", &provider_note)
         .replace(
             "{{EXAMPLE_HARNESS}}",
             names.first().map(String::as_str).unwrap_or(pointer),
-        )
+        );
+    with_described_commands(help, crate::command_contract::commands().values())
 }
 
-/// One command's own entry, lifted out of the single help text rather than written
-/// twice. An entry is its syntax line (two-space indent) plus every line indented
-/// under it, which is exactly how COMMANDS is laid out.
+/// Described CLI commands the manual does not cover yet get an entry generated
+/// from their description.
+fn with_described_commands<'a>(
+    mut help: String,
+    commands: impl Iterator<Item = &'a CommandSpec>,
+) -> String {
+    let missing: Vec<String> = commands
+        .filter(|command| command.surface == Surface::Cli)
+        .filter(|command| !help.lines().any(|line| opens_entry(line, &command.verb)))
+        .map(|command| {
+            let usage = described_usage(command);
+            let syntax = usage.strip_prefix("usage: tightbeam ").unwrap_or(&usage);
+            format!("  {syntax}\n      Described in the wire command description.")
+        })
+        .collect();
+    if !missing.is_empty() {
+        help.push_str("\nDescribed commands:\n");
+        help.push_str(&missing.join("\n"));
+        help.push('\n');
+    }
+    help
+}
+
+/// Each matching syntax line and its indented explanation come from the manual.
 pub fn render_command_help(catalog: Option<&HarnessCatalog>, command: &str) -> Option<String> {
     let help = render_help(catalog);
-    let mut lines = help.lines().skip_while(|line| !opens_entry(line, command));
-    let first = lines.next()?.to_owned();
-    let rest = lines
-        .take_while(|line| line.starts_with("   "))
-        .collect::<Vec<_>>();
-    Some(
-        std::iter::once(first.as_str())
-            .chain(rest)
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
+    let mut lines = help.lines().peekable();
+    let mut entries = Vec::new();
+
+    while let Some(line) = lines.next() {
+        if opens_entry(line, command) {
+            let mut entry = vec![line];
+            while lines.peek().is_some_and(|line| line.starts_with("   ")) {
+                entry.extend(lines.next());
+            }
+            entries.push(entry.join("\n"));
+        }
+    }
+
+    (!entries.is_empty()).then(|| entries.join("\n\n"))
 }
 
 fn opens_entry(line: &str, command: &str) -> bool {
@@ -1647,12 +1843,64 @@ const BOOLEAN_FLAGS: &[&str] = &[
     "tree",
 ];
 
+/// Parsed flag values that remember which names the parser read. After a command
+/// is built, a flag it never read was ignored, and the CLI says so on stderr.
+#[derive(Debug, Default)]
+struct ReadTracked<V> {
+    values: HashMap<String, V>,
+    read: RefCell<HashSet<String>>,
+}
+
+type FlagValues = ReadTracked<String>;
+
+impl<V> ReadTracked<V> {
+    fn note(&self, name: &str) {
+        self.read.borrow_mut().insert(name.to_owned());
+    }
+
+    fn get(&self, name: &str) -> Option<&V> {
+        self.note(name);
+        self.values.get(name)
+    }
+
+    fn contains_key(&self, name: &str) -> bool {
+        self.note(name);
+        self.values.contains_key(name)
+    }
+
+    /// Names only: checking which flags were given is not reading them.
+    fn keys(&self) -> std::collections::hash_map::Keys<'_, String, V> {
+        self.values.keys()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    fn was_read(&self, name: &str) -> bool {
+        self.read.borrow().contains(name)
+    }
+}
+
+impl<V> From<HashMap<String, V>> for ReadTracked<V> {
+    fn from(values: HashMap<String, V>) -> Self {
+        Self {
+            values,
+            read: RefCell::default(),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Flags {
     positional: Vec<String>,
-    flags: HashMap<String, String>,
+    flags: FlagValues,
     duplicates: HashSet<String>,
-    repeated: HashMap<String, Vec<String>>,
+    repeated: ReadTracked<Vec<String>>,
     missing_values: HashSet<String>,
     body_operations: Vec<BodyUpdateOperation>,
 }
@@ -1665,6 +1913,27 @@ enum BodyUpdateOperation {
 }
 
 fn split_args(args: Vec<String>) -> Flags {
+    split_args_with(args, &described_flag_is_presence)
+}
+
+/// For a described command, its description decides whether a flag it describes
+/// is a presence flag (a boolean, which takes no value) or takes a value, ahead of
+/// the shared list. `None` leaves an undescribed flag to the shared list.
+fn described_flag_is_presence(verb: &str, flag: &str) -> Option<bool> {
+    described_cli_command(verb).and_then(|command| flag_is_presence_in(command, flag))
+}
+
+fn flag_is_presence_in(command: &CommandSpec, flag: &str) -> Option<bool> {
+    command
+        .params
+        .values()
+        .find(|param| !param.substrate_only && param.flag.as_deref() == Some(flag))
+        .map(|param| param.param_type == ParamType::Boolean)
+}
+
+/// `presence(verb, flag)` decides, once the command word is known, whether a
+/// flag takes no value; `None` defers to the shared list.
+fn split_args_with(args: Vec<String>, presence: &dyn Fn(&str, &str) -> Option<bool>) -> Flags {
     if work_item_update_after_identity_prefix(&args) {
         return split_work_item_update_args(args);
     }
@@ -1678,7 +1947,14 @@ fn split_args(args: Vec<String>) -> Flags {
     while index < args.len() {
         let arg = &args[index];
         if let Some(name) = arg.strip_prefix("--") {
-            if BOOLEAN_FLAGS.contains(&name) {
+            let described = positional
+                .first()
+                .and_then(|verb: &String| presence(verb, name));
+            if described.unwrap_or_else(|| {
+                BOOLEAN_FLAGS.contains(&name)
+                    || (name == "refresh"
+                        && positional.first().is_some_and(|verb| verb == "capacity"))
+            }) {
                 if flags.insert(name.to_owned(), String::new()).is_some() {
                     duplicates.insert(name.to_owned());
                 }
@@ -1719,9 +1995,9 @@ fn split_args(args: Vec<String>) -> Flags {
     }
     Flags {
         positional,
-        flags,
+        flags: flags.into(),
         duplicates,
-        repeated,
+        repeated: repeated.into(),
         missing_values,
         body_operations: Vec::new(),
     }
@@ -1818,9 +2094,9 @@ fn split_work_item_update_args(args: Vec<String>) -> Flags {
 
     Flags {
         positional,
-        flags,
+        flags: flags.into(),
         duplicates,
-        repeated: HashMap::new(),
+        repeated: ReadTracked::default(),
         missing_values,
         body_operations,
     }
@@ -1844,7 +2120,7 @@ fn inline_mementos(parsed: &Flags) -> Result<Vec<(String, String)>, String> {
         .collect()
 }
 
-fn nonempty(flags: &HashMap<String, String>, name: &str) -> Option<String> {
+fn nonempty(flags: &FlagValues, name: &str) -> Option<String> {
     flags.get(name).filter(|value| !value.is_empty()).cloned()
 }
 
@@ -1872,7 +2148,7 @@ fn complete_decision_request_id(value: &str) -> bool {
 /// "passed empty"; a model selection needs those apart, because an empty
 /// `--context` is the default window and an absent one is a question the
 /// caller did not answer.
-fn named(flags: &HashMap<String, String>, name: &str) -> Option<Option<String>> {
+fn named(flags: &FlagValues, name: &str) -> Option<Option<String>> {
     flags.get(name).map(|value| {
         if value.is_empty() {
             None
@@ -1882,17 +2158,14 @@ fn named(flags: &HashMap<String, String>, name: &str) -> Option<Option<String>> 
     })
 }
 
-fn identity(flags: &HashMap<String, String>) -> Result<Identity, String> {
+fn identity(flags: &FlagValues) -> Result<Identity, String> {
     identity_from(flags, std::env::var("TIGHTBEAM_AS_PROCESS").ok())
 }
 
 /// A call with no identity flag is attributed to the process named by
 /// `TIGHTBEAM_AS_PROCESS` when the environment sets it (a supervised sentinel's
 /// calls), and to this session otherwise. An explicit flag always wins.
-fn identity_from(
-    flags: &HashMap<String, String>,
-    as_process: Option<String>,
-) -> Result<Identity, String> {
+fn identity_from(flags: &FlagValues, as_process: Option<String>) -> Result<Identity, String> {
     let identities = [
         nonempty(flags, "as").map(Identity::Role),
         nonempty(flags, "as-user").map(Identity::User),
@@ -1914,12 +2187,164 @@ fn identity_from(
     }
 }
 
+fn described_cli_command(verb: &str) -> Option<&'static CommandSpec> {
+    crate::command_contract::commands()
+        .get(verb)
+        .filter(|command| command.surface == Surface::Cli)
+}
+
+/// The usage line for a described command, built from its description.
+fn described_usage(command: &CommandSpec) -> String {
+    let callable = || {
+        command
+            .params
+            .values()
+            .filter(|param| !param.substrate_only)
+    };
+    let mut positional: Vec<&ParamSpec> = callable()
+        .filter(|param| param.positional.is_some())
+        .collect();
+    positional.sort_by_key(|param| param.positional);
+    let in_group = |wire: &str| {
+        command
+            .exactly_one
+            .iter()
+            .any(|group| group.iter().any(|w| w == wire))
+    };
+    let spelling = |param: &ParamSpec| match (&param.flag, param.param_type) {
+        (Some(flag), ParamType::Boolean) => format!("--{flag}"),
+        (Some(flag), _) => format!("--{flag} <{}>", param.wire),
+        (None, _) => format!("<{}>", param.wire),
+    };
+    let mut words = vec![format!("usage: tightbeam {}", command.verb)];
+    words.extend(positional.iter().map(|param| {
+        if param.required {
+            spelling(param)
+        } else {
+            format!("[{}]", spelling(param))
+        }
+    }));
+    for group in &command.exactly_one {
+        let choices: Vec<String> = group
+            .iter()
+            .map(|wire| spelling(&command.params[wire]))
+            .collect();
+        words.push(format!("({})", choices.join(" | ")));
+    }
+    for param in callable().filter(|param| param.flag.is_some() && !in_group(&param.wire)) {
+        words.push(if param.required {
+            spelling(param)
+        } else {
+            format!("[{}]", spelling(param))
+        });
+    }
+    words.join(" ")
+}
+
+/// Parse a command from its wire description: every caller parameter by its
+/// described flag or position and type. A strict description also refuses
+/// flags it does not describe; otherwise an undescribed flag is ignored and the
+/// CLI warns about it.
+fn parse_described(command: &CommandSpec, parsed: &Flags) -> Result<Command, String> {
+    let flags = &parsed.flags;
+    let usage = described_usage(command);
+    let callable: Vec<&ParamSpec> = command
+        .params
+        .values()
+        .filter(|param| !param.substrate_only)
+        .collect();
+    if command.strict {
+        let described: Vec<&str> = callable
+            .iter()
+            .filter_map(|param| param.flag.as_deref())
+            .collect();
+        closed_command_flags(&command.verb, flags, &described)?;
+    }
+    // Positions are contiguous and required ones come first (the reader enforces
+    // both), so trailing optional positions may be left out.
+    let positions = callable.iter().filter(|param| param.positional.is_some());
+    let required_positions = positions.clone().filter(|param| param.required).count();
+    let given_positions = parsed.positional.len() - 1;
+    if given_positions < required_positions
+        || given_positions > positions.count()
+        || callable
+            .iter()
+            .filter_map(|param| param.flag.as_deref())
+            .any(|flag| parsed.duplicates.contains(flag))
+    {
+        return Err(usage);
+    }
+
+    let mut params = Vec::new();
+    for param in &callable {
+        let (name, raw) = match (&param.flag, param.positional) {
+            (_, Some(index)) => (
+                format!("<{}>", param.wire),
+                parsed.positional.get(index).cloned(),
+            ),
+            (Some(flag), None) if param.param_type == ParamType::Boolean => (
+                format!("--{flag}"),
+                flags.contains_key(flag).then(String::new),
+            ),
+            (Some(flag), None) => (format!("--{flag}"), flags.get(flag).cloned()),
+            (None, None) => unreachable!("a CLI command's caller parameters have a spelling"),
+        };
+        let Some(raw) = raw else {
+            if param.required {
+                return Err(format!("{name} is required\n{usage}"));
+            }
+            continue;
+        };
+        let value = match param.param_type {
+            ParamType::Boolean => serde_json::Value::Bool(true),
+            ParamType::String if !raw.is_empty() => serde_json::Value::String(raw),
+            ParamType::String => return Err(format!("{name} requires a value")),
+            ParamType::Integer => raw
+                .parse::<i64>()
+                .map(serde_json::Value::from)
+                .map_err(|_| format!("{name} requires an integer, got {raw:?}"))?,
+            ParamType::Object | ParamType::Array => {
+                let value: serde_json::Value = serde_json::from_str(&raw)
+                    .map_err(|error| format!("{name} requires JSON: {error}"))?;
+                let expected = if param.param_type == ParamType::Object {
+                    value.is_object()
+                } else {
+                    value.is_array()
+                };
+                if !expected {
+                    return Err(format!(
+                        "{name} requires a JSON {}",
+                        if param.param_type == ParamType::Object {
+                            "object"
+                        } else {
+                            "array"
+                        }
+                    ));
+                }
+                value
+            }
+        };
+        params.push((param.wire.clone(), value));
+    }
+    for group in &command.exactly_one {
+        let given = params
+            .iter()
+            .filter(|(wire, _)| group.contains(wire))
+            .count();
+        if given != 1 {
+            return Err(usage);
+        }
+    }
+
+    Ok(Command::Described {
+        identity: identity(flags)?,
+        verb: command.verb.clone(),
+        params,
+    })
+}
+
 /// Reject options outside a command's supported surface before dispatch.
-fn closed_command_flags(
-    verb: &str,
-    flags: &HashMap<String, String>,
-    allowed: &[&str],
-) -> Result<(), String> {
+fn closed_command_flags(verb: &str, flags: &FlagValues, allowed: &[&str]) -> Result<(), String> {
     let mut rejected = flags
         .keys()
         .filter(|flag| {
@@ -1941,7 +2366,13 @@ fn closed_command_flags(
 }
 
 pub fn parse_after(text: &str) -> Result<String, String> {
-    parse_duration("after", text)
+    let after = parse_duration("after", text)?;
+    // Too many digits overflow to infinity, which would be sent as null ("now").
+    // Other duration flags keep sending what they always have.
+    if after == "null" {
+        return Err(bad_duration("after", text));
+    }
+    Ok(after)
 }
 
 fn parse_duration(flag: &str, text: &str) -> Result<String, String> {
@@ -1961,11 +2392,12 @@ fn parse_duration(flag: &str, text: &str) -> Result<String, String> {
     }
     let value = digits
         .parse::<f64>()
-        .expect("an ASCII digit sequence parses as a JavaScript number");
-    Ok(js_number_json(value * multiplier))
+        .expect("an ASCII digit sequence parses as a JavaScript number")
+        * multiplier;
+    Ok(js_number_json(value))
 }
 
-const TOPLINES_USAGE: &str = "usage: tightbeam execution-map [--origin user|session|all] [--owner <userId>] [--state <state>] [--quiet-over <duration>] [--spec <name> [--spec-sha <sha>]] [--session <key>] [--tree | --limit <1..500> [--after <cursor>]]";
+const TOPLINES_USAGE: &str = "usage: tightbeam execution-map [--origin user|session|all] [--owner <userId>] [--state <state>] [--quiet-over <duration>] [--spec <name> [--spec-sha <sha>]] [--session <key>] [--tree]";
 
 const TOPLINE_USAGE: &str = "usage: tightbeam execution-map-select (--under <workItemId> | --assignments <id,...>) [the same roster filters]";
 const DURABLE_TOPLINES_USAGE: &str = "usage: tightbeam toplines [--state open|closed|all]";
@@ -1983,7 +2415,7 @@ const ROSTER_FILTER_FLAGS: &[&str] = &[
     "session",
 ];
 
-fn topline_filters(flags: &HashMap<String, String>) -> Result<ToplineFilters, String> {
+fn topline_filters(flags: &FlagValues) -> Result<ToplineFilters, String> {
     // The origin enum is closed HERE: the reader treats anything but user or
     // session as "all", so an unrecognised value must never reach it silently.
     let origin = nonempty(flags, "origin");
@@ -2022,7 +2454,7 @@ fn topline_filters(flags: &HashMap<String, String>) -> Result<ToplineFilters, St
 fn topline_mutation(
     verb: &str,
     positional: &[String],
-    flags: &HashMap<String, String>,
+    flags: &FlagValues,
 ) -> Result<Command, String> {
     let allowed = match verb {
         "topline-create" => &["title", "key", "owner"][..],
@@ -2136,6 +2568,20 @@ fn topline_mutation(
     })
 }
 
+/// `--at` keeps JavaScript number coercion for every value that yields a finite
+/// number. A value that does not (`abc`, `Infinity`, `0x`) used to be sent as
+/// null, which the server reads as "now", so it is refused here instead.
+fn parse_at(text: &str) -> Result<String, String> {
+    let value = number_coercion(text);
+    if value.is_finite() {
+        Ok(js_number_json(value))
+    } else {
+        Err(format!(
+            "bad --at value: {text} (use epoch milliseconds, e.g. 1767225600000)"
+        ))
+    }
+}
+
 fn bad_duration(flag: &str, text: &str) -> String {
     format!("bad --{flag} value: {text} (use e.g. 30s, 5m, 2h)")
 }
@@ -2243,6 +2689,7 @@ fn generated_key() -> String {
     format!("cli_{millis}_{}", String::from_utf8_lossy(&suffix))
 }
 
+#[cfg(test)]
 pub fn parse(args: Vec<String>) -> Result<Command, String> {
     parse_with_optional_catalog(args, None)
 }
@@ -2252,11 +2699,59 @@ pub fn parse_with_catalog(args: Vec<String>, catalog: &HarnessCatalog) -> Result
     parse_with_optional_catalog(args, Some(catalog))
 }
 
+#[cfg(test)]
 fn parse_with_optional_catalog(
     args: Vec<String>,
     supplied_catalog: Option<&HarnessCatalog>,
 ) -> Result<Command, String> {
+    parse_reporting_ignored(args, supplied_catalog).0
+}
+
+/// Parse a command line and also name the flags the chosen command never read.
+/// Those flags change nothing; the caller may warn about them. Help and refused
+/// command lines report none.
+pub fn parse_with_ignored_flags(args: Vec<String>) -> (Result<Command, String>, Vec<String>) {
+    parse_reporting_ignored(args, None)
+}
+
+fn parse_reporting_ignored(
+    args: Vec<String>,
+    supplied_catalog: Option<&HarnessCatalog>,
+) -> (Result<Command, String>, Vec<String>) {
     let parsed = split_args(args);
+    let result = parse_flags(&parsed, supplied_catalog);
+    let ignored = match &result {
+        Ok(Command::Help | Command::CommandHelp(_)) | Err(_) => Vec::new(),
+        Ok(_) => parsed.ignored_flags(),
+    };
+    (result, ignored)
+}
+
+impl Flags {
+    /// The body edits `work-item-update` was given. Reading them reads the flags
+    /// that spelled them.
+    fn body_operations(&self) -> &[BodyUpdateOperation] {
+        self.flags.note("body");
+        self.flags.note("clear-body");
+        &self.body_operations
+    }
+
+    fn ignored_flags(&self) -> Vec<String> {
+        let mut ignored: Vec<String> = self
+            .flags
+            .keys()
+            .filter(|name| !self.flags.was_read(name) && !self.repeated.was_read(name))
+            .cloned()
+            .collect();
+        ignored.sort();
+        ignored
+    }
+}
+
+fn parse_flags(
+    parsed: &Flags,
+    supplied_catalog: Option<&HarnessCatalog>,
+) -> Result<Command, String> {
     let command = parsed.positional.first().map(String::as_str);
     // `-h` never becomes a flag: split_args only recognizes `--`-prefixed names, so it
     // arrives as a positional and the old `flags["h"]` test could never fire.
@@ -2348,6 +2843,8 @@ fn parse_with_optional_catalog(
             let prompt = nonempty(flags, "prompt")
                 .ok_or_else(|| "--prompt is required (a wake must carry a prompt)".to_owned())?;
             for (name, error) in [
+                ("at", "--at requires a time in epoch milliseconds"),
+                ("after", "--after requires a duration such as 30m"),
                 ("when-fact", "--when-fact requires a non-empty kind"),
                 ("when-scope", "--when-scope requires a non-empty scope"),
                 (
@@ -2385,7 +2882,9 @@ fn parse_with_optional_catalog(
             {
                 return Err("--cron cannot be combined with another trigger".to_owned());
             }
-            let at = nonempty(flags, "at").map(|value| js_number_json(number_coercion(&value)));
+            let at = nonempty(flags, "at")
+                .map(|value| parse_at(&value))
+                .transpose()?;
             let condition_kind = nonempty(flags, "when-fact");
             let condition_scope = nonempty(flags, "when-scope");
             let predicate = nonempty(flags, "predicate")
@@ -2491,7 +2990,7 @@ fn parse_with_optional_catalog(
         "condition" => {
             if parsed.positional.len() != 1 {
                 return Err(
-                    "usage: tightbeam condition --kind <kind> [--scope <scope>] [--key <idempotencyKey>]"
+                    "usage: tightbeam condition --kind <kind> [--scope <scope>] [--key <idempotencyKey>] [--payload '<JSON object>']"
                         .to_owned(),
                 );
             }
@@ -2826,7 +3325,7 @@ fn parse_with_optional_catalog(
         }
         "artifact-record" => {
             if parsed.positional.len() != 1 {
-                return Err("usage: tightbeam artifact-record --kind <kind> --title <title> --path <originPath> [--description <text>] [--work-item <workItemId>] [--sha256 <hex>] [--content-base64 <bytes>] [--produced-by-assignment <assignmentId>] [--allow-unpinned]".to_owned());
+                return Err("usage: tightbeam artifact-record --kind spec|report|doc|data|other --title <title> --path <originPath> [--description <text>] [--work-item <workItemId>] [--sha256 <hex>] [--content-base64 <bytes>] [--produced-by-assignment <assignmentId>] [--allow-unpinned]".to_owned());
             }
             Ok(Command::ArtifactRecord {
                 identity: identity(flags)?,
@@ -2946,7 +3445,7 @@ fn parse_with_optional_catalog(
                     )
                 })
             {
-                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> --type fyi|request [--kind blocker|success] [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>] [--reply] [--body <text>] [--choices-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>]".to_owned());
+                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--type fyi|request|progress] [--kind blocker|success] [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>] [--reply] [--body <text>] [--choices-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]]".to_owned());
             }
             let progress = flags
                 .get("progress")
@@ -2967,15 +3466,6 @@ fn parse_with_optional_catalog(
                 {
                     return Err("--progress-stage requires a nonblank label".to_owned());
                 }
-                if flags.get("type").is_some_and(|t| t != "fyi")
-                    || ["choices-json", "reply", "answer-ui"]
-                        .iter()
-                        .any(|f| flags.contains_key(*f))
-                {
-                    return Err(
-                        "Progress requires FYI without choices, reply or answer-ui".to_owned()
-                    );
-                }
             } else if progress_stage.is_some() || progress_note.is_some() {
                 return Err("--progress-stage and --progress-note require --progress".to_owned());
             }
@@ -2987,8 +3477,13 @@ fn parse_with_optional_catalog(
                 );
             }
             let message_type = match nonempty(flags, "type") {
+                Some(value) if value == "progress" && progress.is_none() => {
+                    return Err(
+                        "--type progress requires --progress and --progress-stage".to_owned()
+                    );
+                }
                 Some(value) => value,
-                None if progress.is_some() => "fyi".to_owned(),
+                None if progress.is_some() => "progress".to_owned(),
                 None if answer_ui.is_some() => {
                     return Err("--answer-ui requires --type request; add --type request or remove --answer-ui".to_owned());
                 }
@@ -2996,7 +3491,7 @@ fn parse_with_optional_catalog(
                     return Err("--type is required: use --type fyi for a Seen-only message or --type request for choices or a reply".to_owned());
                 }
             };
-            if answer_ui.is_some() && message_type != "request" {
+            if progress.is_none() && answer_ui.is_some() && message_type != "request" {
                 return Err(
                     "--answer-ui requires --type request; add --type request or remove --answer-ui"
                         .to_owned(),
@@ -3497,6 +3992,7 @@ fn parse_with_optional_catalog(
                     .ok_or("--display-name is required")?,
             })
         }
+        "capacity" => parse_capacity(&parsed),
         "session-connect" => {
             let usage = "usage: tightbeam session-connect --session <sessionKey> [--as-user <userId> | --as-process <name>]";
             if parsed.positional.len() != 1
@@ -3668,6 +4164,30 @@ fn parse_with_optional_catalog(
                     reason: nonempty(flags, "reason")
                         .ok_or_else(|| "--reason is required".to_owned())?,
                 })
+            }
+        }
+        "rule" => {
+            let role = nonempty(flags, "role");
+            let usage = "usage: tightbeam rule set --role <name> --file <toml> | rule withdraw --role <name> --name <rule> | rule show [--role <name>] [--session <key>]";
+            let required_role = || role.clone().ok_or_else(|| "--role is required".to_owned());
+
+            match parsed.positional.as_slice() {
+                [_, operation] if operation == "set" => Ok(Command::SavedRuleSet {
+                    identity: identity(flags)?,
+                    role: required_role()?,
+                    file: nonempty(flags, "file").ok_or_else(|| "--file is required".to_owned())?,
+                }),
+                [_, operation] if operation == "withdraw" => Ok(Command::SavedRuleWithdraw {
+                    identity: identity(flags)?,
+                    role: required_role()?,
+                    name: nonempty(flags, "name").ok_or_else(|| "--name is required".to_owned())?,
+                }),
+                [_, operation] if operation == "show" => Ok(Command::SavedRuleShow {
+                    identity: identity(flags)?,
+                    role,
+                    session: nonempty(flags, "session"),
+                }),
+                _ => Err(usage.to_owned()),
             }
         }
         "operator-ask" => {
@@ -3938,13 +4458,14 @@ fn parse_with_optional_catalog(
             })
         }
         "work-item-handoff" => {
-            let usage = "usage: tightbeam work-item-handoff (--work-item <workItemId> | --title \"<title>\") --delivery-owner <sessionKey> --brief \"<text>\"";
+            let usage = "usage: tightbeam work-item-handoff (--work-item <workItemId> | --title \"<title>\") --delivery-owner <sessionKey> --brief \"<text>\" [--assignment <assignmentId>]";
             const ALLOWED: &[&str] = &[
                 "work-item",
                 "title",
                 "delivery-owner",
                 "owner",
                 "brief",
+                "assignment",
                 "as",
                 "as-user",
                 "as-process",
@@ -3952,9 +4473,15 @@ fn parse_with_optional_catalog(
 
             if parsed.positional.len() != 1
                 || flags.keys().any(|flag| !ALLOWED.contains(&flag.as_str()))
-                || ["work-item", "title", "delivery-owner", "brief"]
-                    .iter()
-                    .any(|flag| parsed.missing_values.contains(*flag))
+                || [
+                    "work-item",
+                    "title",
+                    "delivery-owner",
+                    "brief",
+                    "assignment",
+                ]
+                .iter()
+                .any(|flag| parsed.missing_values.contains(*flag))
             {
                 return Err(usage.to_owned());
             }
@@ -3972,12 +4499,22 @@ fn parse_with_optional_catalog(
                 .filter(|value| !value.trim().is_empty())
                 .ok_or_else(|| "--brief must be non-blank text".to_owned())?;
 
+            let assignment_id = nonempty(flags, "assignment");
+            if flags.contains_key("assignment")
+                && (work_item_id.is_none() || assignment_id.is_none())
+            {
+                return Err(
+                    "--assignment requires an existing work item and assignment ID".to_owned(),
+                );
+            }
+
             Ok(Command::WorkItemHandoff {
                 identity: identity(flags)?,
                 owner_user_id: nonempty(flags, "owner"),
                 work_item_id,
                 title,
                 delivery_owner,
+                assignment_id,
                 brief,
             })
         }
@@ -3985,12 +4522,12 @@ fn parse_with_optional_catalog(
             let metadata_usage = "usage: tightbeam work-item-update <workItemId> [--title \"...\"] [--spec-ref <name>] [--spec-sha256 <hex>] [--clear-spec-ref] [--delivery-owner <sessionKey> | --clear-delivery-owner] [--priority <0..8>]";
             let body_usage = "usage: tightbeam work-item-update <workItemId> (--body <text> | --body=<text> | --clear-body)";
 
-            if !parsed.body_operations.is_empty() {
+            if !parsed.body_operations().is_empty() {
                 const BODY_ALLOWED: &[&str] =
                     &["body", "clear-body", "as", "as-user", "as-process"];
 
                 if parsed.positional.len() != 2
-                    || parsed.body_operations.len() != 1
+                    || parsed.body_operations().len() != 1
                     || flags
                         .keys()
                         .any(|flag| !BODY_ALLOWED.contains(&flag.as_str()))
@@ -3998,7 +4535,7 @@ fn parse_with_optional_catalog(
                     return Err(body_usage.to_owned());
                 }
 
-                let (body, clear_body) = match &parsed.body_operations[0] {
+                let (body, clear_body) = match &parsed.body_operations()[0] {
                     BodyUpdateOperation::Replace(body) => (Some(body.clone()), false),
                     BodyUpdateOperation::Clear => (None, true),
                     BodyUpdateOperation::MissingReplacement => {
@@ -4086,6 +4623,60 @@ fn parse_with_optional_catalog(
                 priority: priority_flag(flags)?,
                 body: None,
                 clear_body: false,
+            })
+        }
+        "work-item-wait" => {
+            if parsed.positional.len() != 2 {
+                return Err("usage: tightbeam work-item-wait <workItemId> (--assignment <id>|--decision <id>|--when-fact <kind> --when-scope <scope>) [--fallback-after <duration>] --wait-reason <reason>".to_owned());
+            }
+            let assignment = nonempty(flags, "assignment");
+            let decision = nonempty(flags, "decision");
+            let condition_kind = nonempty(flags, "when-fact");
+            let condition_scope = nonempty(flags, "when-scope");
+            if [
+                assignment.is_some(),
+                decision.is_some(),
+                condition_kind.is_some(),
+            ]
+            .into_iter()
+            .filter(|v| *v)
+            .count()
+                != 1
+                || condition_kind.is_some() != condition_scope.is_some()
+            {
+                return Err(
+                    "name exactly one --assignment, --decision, or --when-fact with --when-scope"
+                        .to_owned(),
+                );
+            }
+            let wait_reason = nonempty(flags, "wait-reason").ok_or("--wait-reason is required")?;
+            if condition_kind.is_none() && flags.contains_key("fallback-after") {
+                return Err("--fallback-after is only supported for event waits".to_owned());
+            }
+            let fallback = nonempty(flags, "fallback-after")
+                .map(|value| parse_duration("fallback-after", &value))
+                .transpose()?;
+            if condition_kind.is_some() && fallback.is_none() {
+                return Err("event waits require --fallback-after".to_owned());
+            }
+            Ok(Command::WorkItemWait {
+                identity: identity(flags)?,
+                work_item_id: parsed.positional[1].clone(),
+                assignment,
+                decision,
+                condition_kind,
+                condition_scope,
+                after_ms: fallback,
+                wait_reason,
+            })
+        }
+        "work-item-wait-withdraw" => {
+            if parsed.positional.len() != 2 {
+                return Err("usage: tightbeam work-item-wait-withdraw <workItemId>".to_owned());
+            }
+            Ok(Command::WorkItemWaitWithdraw {
+                identity: identity(flags)?,
+                work_item_id: parsed.positional[1].clone(),
             })
         }
         "work-item-get" => {
@@ -4197,31 +4788,10 @@ fn parse_with_optional_catalog(
             if parsed.positional.len() != 1 {
                 return Err(TOPLINES_USAGE.to_owned());
             }
-            let limit = nonempty(flags, "limit")
-                .map(|value| {
-                    value
-                        .parse::<u32>()
-                        .ok()
-                        .filter(|limit| (1..=500).contains(limit))
-                        .ok_or("--limit must be an integer from 1 to 500")
-                })
-                .transpose()?;
-
-            let after = nonempty(flags, "after");
-            let tree = flags.contains_key("tree");
-            if after.is_some() && limit.is_none() {
-                return Err("--after requires --limit".to_owned());
-            }
-            if tree && limit.is_some() {
-                return Err("--limit is supported only for the flat execution map".to_owned());
-            }
-
             Ok(Command::Toplines {
                 identity: identity(flags)?,
                 filters: topline_filters(flags)?,
-                tree,
-                limit,
-                after,
+                tree: flags.contains_key("tree"),
             })
         }
         "execution-map-select" => {
@@ -4596,6 +5166,21 @@ fn parse_with_optional_catalog(
                 wake_id,
             })
         }
+        "resume-claim" => {
+            let usage = "usage: tightbeam resume-claim --session EXACT --seq <positive turnSeq>";
+            if parsed.positional.len() != 1 {
+                return Err(usage.to_owned());
+            }
+            let turn_seq = nonempty(flags, "seq")
+                .and_then(|value| value.parse::<i64>().ok())
+                .filter(|value| *value > 0)
+                .ok_or_else(|| usage.to_owned())?;
+            Ok(Command::ResumeClaim {
+                identity: identity(flags)?,
+                session_key: nonempty(flags, "session").ok_or_else(|| usage.to_owned())?,
+                turn_seq,
+            })
+        }
         "settle-turn" => {
             let usage = "usage: tightbeam settle-turn --session <key> --seq <turnSeq> --outcome cancel|fail --reason <text> --key <idempotencyKey>";
             if parsed.positional.len() != 1 {
@@ -4675,6 +5260,32 @@ fn parse_with_optional_catalog(
             })
         }
         "config" => parse_config(&parsed, flags),
+        "holder-prod-report" => {
+            closed_command_flags("holder-prod-report", flags, &["since", "until"])?;
+            if parsed.positional.len() != 1 {
+                return Err(
+                    "usage: tightbeam holder-prod-report [--since <epochMs>] [--until <epochMs>]"
+                        .to_owned(),
+                );
+            }
+            let time = |flag: &str| {
+                flags
+                    .get(flag)
+                    .map(|value| {
+                        value
+                            .parse::<i64>()
+                            .ok()
+                            .filter(|ms| *ms >= 0)
+                            .ok_or_else(|| format!("--{flag} needs a Unix millisecond timestamp"))
+                    })
+                    .transpose()
+            };
+            Ok(Command::HolderProdReport {
+                identity: identity(flags)?,
+                since: time("since")?,
+                until: time("until")?,
+            })
+        }
         "host-env-set" => parse_host_env_set(&parsed, flags),
         "host-env-list" => parse_host_env_list(&parsed, flags),
         "host-env-unset" => parse_host_env_unset(&parsed, flags),
@@ -4696,17 +5307,17 @@ fn parse_with_optional_catalog(
             let selected_identity = identity(flags)?;
             let catalog = match supplied_catalog {
                 Some(catalog) => catalog.clone(),
-                None => crate::harnesses::catalog_for(Some(
-                    crate::attempt_diagnostic::command_context::CommandContext::assimilate_catalog(
-                    ),
-                ))?,
+                None => crate::harnesses::catalog_for(
+                    Some(crate::attempt_diagnostic::command_context::CommandContext::assimilate_catalog()),
+                    flags.contains_key("dry-run"),
+                )?,
             };
             let harnesses = match nonempty(flags, "harness") {
                 Some(value) => value.split(',').map(str::to_owned).collect::<Vec<_>>(),
-                None => catalog.names(),
+                None => catalog.satellite_names(),
             };
-            if let Some(name) = harnesses.iter().find(|name| !catalog.contains(name)) {
-                return Err(format!("unsupported harness: {name}"));
+            for name in &harnesses {
+                catalog.validate_satellite(name)?;
             }
             Ok(Command::Assimilate(AssimilateArgs {
                 ssh_dest,
@@ -4718,13 +5329,65 @@ fn parse_with_optional_catalog(
                 dry_run: flags.contains_key("dry-run"),
             }))
         }
+        described if described_cli_command(described).is_some() => parse_described(
+            described_cli_command(described).expect("checked by the guard"),
+            parsed,
+        ),
         unknown => Err(format!(
-            "unknown command: {unknown} — run 'tightbeam help' for usage. Commands: ask, answer, return, wake, condition, fact-demand, fact-producer-claim, fact-producers, cancel-wake, attest, attests, check-attest, breathing, assign, assignment-get, assignments, dispatch, operator-ask, operator-rule, operator-withdraw, decision-requests, decision-request, revoke-assignment, reopen-assignment, repair-assignment, assignment-commitref-correct, work-item-create, work-item-handoff, work-item-update, work-item-get, attend, transcript, execution-map, execution-map-select, toplines, topline, topline-create, topline-update, topline-close, topline-reopen, topline-link-work, topline-unlink-work, topline-concern-create, topline-concern-link-work, topline-concern-unlink-work, topline-work-leave-unlinked, topline-placement-list, work-item-trace, work-item-icebox, work-item-reopen, work-item-close, work-item-fail, spawn, retire, retire-withdraw, session-rename, list, identity, kungfu, learn, unlearn, onboard, add-user, artifact-record, artifact-content-fetch, artifacts, workspace-cleanup, memento-set, mementos, people-send, people-update, people-reply, people-withdraw, people-status, people-collect, people-report, people-event, people-lookup, people-wait, harklight-send, harklight-read, harklight-ack, harklight-reply, harklight-result, harklight-briefings-catchup, harklight-follow, harklight-listener-restore, harklight-retry, config, host-env-set, host-env-list, host-env-unset, sentinel, doctor, assimilate, harness-process"
+            "unknown command: {unknown} — run 'tightbeam help' for usage."
         )),
     }
 }
 
-fn parse_host_env_set(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Command, String> {
+fn capacity_identity(parsed: &Flags, allowed: &[&str]) -> Result<Identity, String> {
+    closed_command_flags("capacity", &parsed.flags, allowed)?;
+    if parsed.flags.contains_key("as") {
+        return Err("capacity reads accept --as-user or --as-process".into());
+    }
+    if !parsed.duplicates.is_empty() {
+        return Err("capacity does not accept repeated options".into());
+    }
+    for flag in ["account", "as-user", "as-process"] {
+        if let Some(value) = parsed.flags.get(flag) {
+            if value.trim().is_empty() || value.starts_with("--") {
+                return Err(format!("--{flag} requires a value"));
+            }
+        }
+    }
+    identity(&parsed.flags)
+}
+
+fn parse_capacity(parsed: &Flags) -> Result<Command, String> {
+    let flags = &parsed.flags;
+    let account = nonempty(flags, "account");
+    let args: Vec<_> = parsed.positional[1..].iter().map(String::as_str).collect();
+    let (action, allowed): (_, &[_]) = match args.as_slice() {
+        [] | ["show"] => (
+            CapacityAction::Show {
+                account,
+                refresh: flags.contains_key("refresh"),
+            },
+            &["account", "refresh", "json"],
+        ),
+        ["history"] => (
+            CapacityAction::History {
+                account: account.ok_or("capacity history requires --account")?,
+            },
+            &["account", "json"],
+        ),
+        ["forecast"] => (CapacityAction::Forecast { account }, &["account", "json"]),
+        ["health"] => (CapacityAction::Health, &["json"]),
+        ["watch"] => (CapacityAction::Watch { account }, &["account", "json"]),
+        _ => return Err("usage: tightbeam help capacity".into()),
+    };
+    Ok(Command::Capacity {
+        identity: capacity_identity(parsed, allowed)?,
+        action,
+        json: flags.contains_key("json"),
+    })
+}
+
+fn parse_host_env_set(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
     let usage = if flags.contains_key("sentinel") {
         "usage: tightbeam host-env-set [--host <host>] --sentinel <sentinel> NAME=VALUE"
     } else {
@@ -4756,7 +5419,7 @@ fn parse_host_env_set(parsed: &Flags, flags: &HashMap<String, String>) -> Result
     })
 }
 
-fn parse_host_env_list(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Command, String> {
+fn parse_host_env_list(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
     if parsed.positional.len() != 1 {
         return Err(
             "usage: tightbeam host-env-list [--host <host>] [--harness <harness> | --sentinel <sentinel>]"
@@ -4779,10 +5442,7 @@ fn parse_host_env_list(parsed: &Flags, flags: &HashMap<String, String>) -> Resul
     })
 }
 
-fn parse_host_env_unset(
-    parsed: &Flags,
-    flags: &HashMap<String, String>,
-) -> Result<Command, String> {
+fn parse_host_env_unset(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
     let usage = if flags.contains_key("sentinel") {
         "usage: tightbeam host-env-unset [--host <host>] --sentinel <sentinel> NAME"
     } else {
@@ -4813,7 +5473,7 @@ fn parse_host_env_unset(
 
 /// `--sentinel` selects a sentinel's settings scope instead of a harness's; the
 /// two scopes never mix in one command.
-fn sentinel_scope(flags: &HashMap<String, String>) -> Result<Option<String>, String> {
+fn sentinel_scope(flags: &FlagValues) -> Result<Option<String>, String> {
     match (nonempty(flags, "sentinel"), nonempty(flags, "harness")) {
         (Some(_), Some(_)) => Err(
             "--sentinel and --harness name different settings scopes; pass one of them".to_owned(),
@@ -4822,7 +5482,7 @@ fn sentinel_scope(flags: &HashMap<String, String>) -> Result<Option<String>, Str
     }
 }
 
-fn parse_sentinel(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Command, String> {
+fn parse_sentinel(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
     let usage = "usage: tightbeam sentinel enable <sentinel> | disable <sentinel> | list | events | post --event <event> --key <key> --detail <name=value>... | subscribe --event <event> [--where <name=value>...] [--mode once|standing] [--fallback-after <duration>] | demand [--kind-prefix <prefix>] | subscriptions | unsubscribe <id>";
     match parsed.positional.as_slice() {
         [_, list] if list == "list" => Ok(Command::SentinelList {
@@ -4907,10 +5567,7 @@ fn parse_sentinel(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Com
     }
 }
 
-fn parse_host_toolchain_set(
-    parsed: &Flags,
-    flags: &HashMap<String, String>,
-) -> Result<Command, String> {
+fn parse_host_toolchain_set(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
     let usage = "usage: tightbeam host-toolchain-set --host <host> --dirs '<json-array>'";
     if parsed.positional.len() != 1 {
         return Err(usage.to_owned());
@@ -4927,7 +5584,7 @@ fn parse_host_toolchain_set(
     })
 }
 
-fn parse_tune(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Command, String> {
+fn parse_tune(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
     const USAGE: &str = "usage: tightbeam tune --session <key> (--harness <harness> [--model <model>] [--effort <level>] [--context <variant>] | --model <model> [--effort <level>] [--context <variant>] | --effort <level> | --fast on|off | --host <host>)";
     const ALLOWED: &[&str] = &[
         "session",
@@ -5014,10 +5671,7 @@ fn has_packed_effort(model: &str) -> bool {
         .is_some_and(|suffix| matches!(suffix, "low" | "medium" | "high" | "xhigh" | "max"))
 }
 
-fn parse_harness_process(
-    parsed: &Flags,
-    flags: &HashMap<String, String>,
-) -> Result<Command, String> {
+fn parse_harness_process(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
     match (
         parsed.positional.get(1).map(String::as_str),
         parsed.positional.get(2),
@@ -5039,7 +5693,7 @@ fn parse_harness_process(
     }
 }
 
-fn priority_flag(flags: &HashMap<String, String>) -> Result<Option<String>, String> {
+fn priority_flag(flags: &FlagValues) -> Result<Option<String>, String> {
     nonempty(flags, "priority")
         .map(|value| {
             if value != "-0" && serde_json::from_str::<serde_json::Number>(&value).is_ok() {
@@ -5051,20 +5705,20 @@ fn priority_flag(flags: &HashMap<String, String>) -> Result<Option<String>, Stri
         .transpose()
 }
 
-fn parse_config(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Command, String> {
+fn parse_config(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
     match (
         parsed.positional.get(1).map(String::as_str),
         parsed.positional.get(2).map(String::as_str),
         parsed.positional.get(3),
         parsed.positional.get(4),
     ) {
-        (Some("get"), Some(setting @ ("default-archetype" | "default-priority")), None, None) => Ok(Command::ConfigGet {
+        (Some("get"), Some(setting @ ("default-archetype" | "default-priority" | "holder-prod-hourly-cap" | "holder-prod-mode" | "holder-prod-quiet-minutes")), None, None) => Ok(Command::ConfigGet {
             identity: identity(flags)?,
             setting: setting.to_owned(),
         }),
-        (Some("set"), Some("default-archetype"), Some(value), None) => Ok(Command::ConfigSet {
+        (Some("set"), Some(setting @ ("default-archetype" | "holder-prod-mode")), Some(value), None) => Ok(Command::ConfigSet {
             identity: identity(flags)?,
-            setting: "default-archetype".to_owned(),
+            setting: setting.to_owned(),
             value: value.clone(),
         }),
         (Some("set"), Some("default-priority"), Some(value), None) => {
@@ -5077,17 +5731,32 @@ fn parse_config(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Comma
                 value: value.clone(),
             })
         }
+        (Some("set"), Some(setting @ ("holder-prod-hourly-cap" | "holder-prod-quiet-minutes")), Some(value), None) => {
+            let number = value
+                .parse::<u64>()
+                .ok()
+                .filter(|number| *number > 0 && (setting != "holder-prod-quiet-minutes" || *number <= 525_600))
+                .ok_or_else(|| {
+                    if setting == "holder-prod-quiet-minutes" {
+                        "holder-prod-quiet-minutes must be an integer from 1 through 525600".to_owned()
+                    } else {
+                        "holder-prod-hourly-cap must be a positive integer".to_owned()
+                    }
+                })?;
+            Ok(Command::ConfigSet {
+                identity: identity(flags)?,
+                setting: setting.to_owned(),
+                value: number.to_string(),
+            })
+        }
         _ => Err(
-            "usage: tightbeam config get default-archetype|default-priority | config set default-archetype <name> | config set default-priority <0..8>"
+            "usage: tightbeam config get <setting> | config set <setting> <value>. See tightbeam --help for setting names and values."
                 .to_owned(),
         ),
     }
 }
 
-fn parse_identity_command(
-    parsed: &Flags,
-    flags: &HashMap<String, String>,
-) -> Result<Command, String> {
+fn parse_identity_command(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
     match parsed.positional.get(1).map(String::as_str) {
         Some("current") if parsed.positional.len() == 2 && flags.is_empty() => {
             Ok(Command::IdentityCurrent)
@@ -5179,10 +5848,7 @@ fn parse_identity_command(
     }
 }
 
-fn parse_subtree_guidance_command(
-    parsed: &Flags,
-    flags: &HashMap<String, String>,
-) -> Result<Command, String> {
+fn parse_subtree_guidance_command(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
     match parsed.positional.get(1).map(String::as_str) {
         Some("set") if parsed.positional.len() == 3 => {
             let name = parsed.positional[2].clone();
@@ -5231,7 +5897,7 @@ fn parse_subtree_guidance_command(
     }
 }
 
-fn parse_onboard(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Command, String> {
+fn parse_onboard(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
     if parsed.positional.len() != 2 {
         return Err(
             "usage: tightbeam onboard <provider> [--endpoint URL] [--api-key | --daemon-credential] [--hostname HOST]"
@@ -5239,17 +5905,13 @@ fn parse_onboard(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Comm
         );
     }
     let provider = parsed.positional[1].clone();
-    let fixture_provider = cfg!(test) && provider == "fixture-provider";
-    if !matches!(
-        provider.as_str(),
-        "openai" | "anthropic" | "cursor" | "opencode-go" | "local-openai" | "github"
-    ) && !fixture_provider
-    {
-        return Err(
-            "provider must be openai, anthropic, cursor, opencode-go, local-openai, or github"
-                .to_owned(),
-        );
+    let github = provider == "github";
+    let ceremony = crate::ceremonies::onboarding(&provider);
+    if !github && ceremony.is_none() {
+        return Err(format!("no supported onboarding ceremony for {provider}"));
     }
+    let named_endpoint = ceremony == Some(Onboarding::NamedOpenAiEndpoint);
+    let opencode_key = ceremony == Some(Onboarding::OpenCodeGoKey);
     let allowed = [
         "api-key",
         "owner",
@@ -5276,24 +5938,24 @@ fn parse_onboard(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Comm
     if daemon_credential && flags.contains_key("api-key") {
         return Err("--daemon-credential and --api-key are mutually exclusive".to_owned());
     }
-    if daemon_credential && provider != "opencode-go" {
+    if daemon_credential && !opencode_key {
         return Err(
             "--daemon-credential is only valid for tightbeam onboard opencode-go".to_owned(),
         );
     }
-    if provider == "github" && flags.contains_key("api-key") {
+    if github && flags.contains_key("api-key") {
         return Err(
             "tightbeam onboard github does not accept --api-key; use GitHub CLI browser/device auth"
                 .to_owned(),
         );
     }
-    if provider == "opencode-go" && !flags.contains_key("api-key") && !daemon_credential {
+    if opencode_key && !flags.contains_key("api-key") && !daemon_credential {
         return Err(
             "tightbeam onboard opencode-go requires --api-key or --daemon-credential; OpenCode Go has no subscription onboarding path"
                 .to_owned(),
         );
     }
-    if provider == "local-openai" {
+    if named_endpoint {
         if endpoint.is_none() {
             return Err("tightbeam onboard local-openai requires --endpoint URL".to_owned());
         }
@@ -5308,10 +5970,10 @@ fn parse_onboard(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Comm
     } else if endpoint.is_some() {
         return Err("--endpoint is only valid for tightbeam onboard local-openai".to_owned());
     }
-    if provider != "local-openai" && provider_name.is_some() {
+    if !named_endpoint && provider_name.is_some() {
         return Err("--name is only valid for tightbeam onboard local-openai".to_owned());
     }
-    if provider == "github"
+    if github
         && ["as", "as-user", "as-process"]
             .iter()
             .any(|flag| flags.contains_key(*flag))
@@ -5320,10 +5982,10 @@ fn parse_onboard(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Comm
             "tightbeam onboard github is host-local and does not accept identity flags".to_owned(),
         );
     }
-    if provider != "github" && hostname.is_some() {
+    if !github && hostname.is_some() {
         return Err("--hostname is only valid for tightbeam onboard github".to_owned());
     }
-    if provider != "github" && remote.is_some() {
+    if !github && remote.is_some() {
         return Err("--remote is only valid for tightbeam onboard github".to_owned());
     }
     // Cursor authenticates ONLY with an API key -- its `login` writes the OS
@@ -5332,7 +5994,7 @@ fn parse_onboard(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Comm
     // loudly at parse time rather than routing an empty request into the
     // subscription path, which has no cursor branch and would die deeper with a
     // worse message.
-    if provider == "cursor" && !flags.contains_key("api-key") {
+    if ceremony == Some(Onboarding::CursorApiKey) && !flags.contains_key("api-key") {
         return Err(
             "tightbeam onboard cursor requires --api-key; Cursor has no subscription login"
                 .to_owned(),
@@ -5354,6 +6016,26 @@ fn parse_onboard(parsed: &Flags, flags: &HashMap<String, String>) -> Result<Comm
 #[cfg(test)]
 mod tests {
     #[test]
+    fn item_wait_rejects_record_fallbacks() {
+        for target in ["--assignment", "--decision"] {
+            assert_eq!(
+                parse(strings(&[
+                    "work-item-wait",
+                    "wi_1",
+                    target,
+                    "target_1",
+                    "--fallback-after",
+                    "3h",
+                    "--wait-reason",
+                    "Waiting for target"
+                ]))
+                .unwrap_err(),
+                "--fallback-after is only supported for event waits"
+            );
+        }
+    }
+
+    #[test]
     fn progress_inputs_preserve_values_and_refuse_conflicts() {
         for percent in ["0", "100"] {
             assert!(
@@ -5365,7 +6047,7 @@ mod tests {
             assert!(
                 matches!(parse(strings(&["harklight-send", "--session", "new", "--sender-id", "s",
                 "--title", "t", "--progress", percent, "--progress-stage", "custom"])),
-                Ok(Command::HarklightSend { message_type, .. }) if message_type == "fyi")
+                Ok(Command::HarklightSend { message_type, .. }) if message_type == "progress")
             );
         }
         for percent in ["101", "-1", "1.5", ""] {
@@ -5382,28 +6064,6 @@ mod tests {
                 .is_err()
             );
         }
-        for extra in [
-            vec!["--type", "request"],
-            vec!["--reply"],
-            vec!["--choices-json", "[]"],
-            vec!["--answer-ui", "x"],
-        ] {
-            let mut args = vec![
-                "harklight-send",
-                "--session",
-                "new",
-                "--sender-id",
-                "s",
-                "--title",
-                "t",
-                "--progress",
-                "0",
-                "--progress-stage",
-                "s",
-            ];
-            args.extend(extra);
-            assert!(parse(strings(&args)).is_err());
-        }
         assert!(
             parse(strings(&[
                 "harklight-progress",
@@ -5416,6 +6076,79 @@ mod tests {
             ]))
             .is_err()
         );
+    }
+
+    #[test]
+    fn progress_send_keeps_independent_input_errors() {
+        let base = [
+            "harklight-send",
+            "--session",
+            "new",
+            "--sender-id",
+            "s",
+            "--title",
+            "title",
+        ];
+        for (extra, expected) in [
+            (
+                vec!["--progress", "101", "--progress-stage", "Review"],
+                "--progress must be an integer from 0 to 100",
+            ),
+            (
+                vec!["--progress", "42"],
+                "--progress-stage requires a nonblank label",
+            ),
+            (
+                vec!["--progress", "42", "--progress-stage", " "],
+                "--progress-stage requires a nonblank label",
+            ),
+            (
+                vec!["--progress-note", "review"],
+                "--progress-stage and --progress-note require --progress",
+            ),
+            (
+                vec!["--type", "progress"],
+                "--type progress requires --progress and --progress-stage",
+            ),
+        ] {
+            let mut args = base.to_vec();
+            args.extend(extra);
+            assert_eq!(parse(strings(&args)).unwrap_err(), expected);
+        }
+    }
+
+    #[test]
+    fn progress_with_reply_preserves_the_requested_type() {
+        for (extra, expected_type) in [
+            (vec![], "progress"),
+            (vec!["--type", "progress"], "progress"),
+            (vec!["--type", "fyi"], "fyi"),
+        ] {
+            let mut args = vec![
+                "harklight-send",
+                "--session",
+                "new",
+                "--sender-id",
+                "s",
+                "--title",
+                "t",
+                "--progress",
+                "42",
+                "--progress-stage",
+                "Review",
+                "--reply",
+            ];
+            args.extend(extra);
+            assert!(matches!(
+                parse(strings(&args)),
+                Ok(Command::HarklightSend {
+                    message_type,
+                    reply: true,
+                    progress: Some(42),
+                    ..
+                }) if message_type == expected_type
+            ));
+        }
     }
 
     #[test]
@@ -5828,6 +6561,24 @@ mod tests {
             parse(strings(&empty_choices_conflict)),
             Err("--answer-ui carries its own inputs: remove --choices-json, or drop --answer-ui and use --choices-json/--reply".to_owned())
         );
+
+        for (args, error) in [
+            (
+                &reply_conflict,
+                "--answer-ui carries its own inputs: remove --reply, or drop --answer-ui and use --choices-json/--reply",
+            ),
+            (
+                &empty_choices_conflict,
+                "--answer-ui carries its own inputs: remove --choices-json, or drop --answer-ui and use --choices-json/--reply",
+            ),
+        ] {
+            let with_progress = [
+                args.as_slice(),
+                &["--progress", "42", "--progress-stage", "Review"],
+            ]
+            .concat();
+            assert_eq!(parse(strings(&with_progress)).unwrap_err(), error);
+        }
 
         let empty_path = [base.as_slice(), &["--type", "request", "--answer-ui", ""]].concat();
         assert_eq!(
@@ -6844,7 +7595,7 @@ mod tests {
 
     #[test]
     fn an_unflagged_call_takes_the_supervised_process_identity() {
-        let none = HashMap::new();
+        let none = FlagValues::default();
         assert_eq!(
             identity_from(&none, Some("sentinel:example-bundle/watch".to_owned())),
             Ok(Identity::Process(
@@ -6856,12 +7607,18 @@ mod tests {
             identity_from(&none, Some(String::new())),
             Ok(Identity::Session)
         );
-        let flagged = HashMap::from([("as-process".to_owned(), "watch".to_owned())]);
+        let flagged = FlagValues::from(HashMap::from([(
+            "as-process".to_owned(),
+            "watch".to_owned(),
+        )]));
         assert_eq!(
             identity_from(&flagged, Some("sentinel:example-bundle/watch".to_owned())),
             Ok(Identity::Process("watch".to_owned()))
         );
-        let as_user = HashMap::from([("as-user".to_owned(), "sample-user".to_owned())]);
+        let as_user = FlagValues::from(HashMap::from([(
+            "as-user".to_owned(),
+            "sample-user".to_owned(),
+        )]));
         assert_eq!(
             identity_from(&as_user, Some("sentinel:example-bundle/watch".to_owned())),
             Ok(Identity::User("sample-user".to_owned()))
@@ -6977,6 +7734,16 @@ mod tests {
     }
 
     #[test]
+    fn config_help_lists_legacy_and_holder_prod_forms() {
+        let entry = render_command_help(None, "config").unwrap();
+        assert!(entry.contains("config set default-priority"));
+        assert!(entry.contains("config get holder-prod-hourly-cap"));
+        assert!(entry.contains("config set holder-prod-mode"));
+        assert!(entry.contains("config set holder-prod-quiet-minutes"));
+        assert!(!entry.contains("holder-prod-report"));
+    }
+
+    #[test]
     fn command_help_is_that_command_and_its_indented_lines_only() {
         let entry =
             render_command_help(Some(&crate::harnesses::catalog().unwrap()), "assimilate").unwrap();
@@ -6995,11 +7762,25 @@ mod tests {
     }
 
     #[test]
+    fn grouped_command_help_includes_each_form() {
+        let identity = render_command_help(None, "identity").unwrap();
+        assert!(identity.contains("identity current"));
+        assert!(identity.contains("identity apply"));
+        assert!(!identity.contains("subtree-guidance"));
+
+        let host_env = render_command_help(None, "host-env-set").unwrap();
+        assert!(host_env.contains("--harness"));
+        assert!(host_env.contains("--sentinel"));
+    }
+
+    #[test]
     fn harklight_send_help_explains_type_importance_and_safe_correction() {
         let entry = render_command_help(None, "harklight-send").unwrap();
 
         for required in [
-            "--type fyi|request",
+            "[--type fyi|request|progress]",
+            "Use --type progress with --progress",
+            "Add --reply to request Chat",
             "FYI is acknowledged with Seen",
             "request needs a choice, --reply, or --answer-ui",
             "Importance is",
@@ -7058,11 +7839,8 @@ mod tests {
         }
 
         let manual = render_help(None);
-        let normalized = manual.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(
-            normalized.contains("Available with or without a session credential, for all"),
-            "{manual}"
-        );
+        assert!(manual.contains("Available with or without a session credential."));
+        assert!(entry.contains("Ready prompt wakes can share a recipient turn"));
         for command in ["fact-demand", "fact-producer-claim", "fact-producers"] {
             assert!(
                 render_command_help(None, command).is_some(),
@@ -7262,7 +8040,12 @@ mod tests {
             prose.contains("preserve the engine conversation"),
             "{entry}"
         );
-        assert!(prose.contains("fresh engine context"), "{entry}");
+        assert!(prose.contains("keeps the Tightbeam session"), "{entry}");
+        assert!(
+            prose.contains("bounded handoff from the prior conversation"),
+            "{entry}"
+        );
+        assert!(prose.contains("conversationHandoff"), "{entry}");
         assert!(prose.contains("live advertised option"), "{entry}");
         assert!(prose.contains("ephemeral"), "{entry}");
         assert!(prose.contains("omit --harness"), "{entry}");
@@ -7541,6 +8324,27 @@ mod tests {
     }
 
     #[test]
+    fn resume_claim_requires_exact_session_and_positive_sequence() {
+        assert!(matches!(
+            parse(strings(&["resume-claim", "--session", "held-session", "--seq", "42"])),
+            Ok(Command::ResumeClaim { session_key, turn_seq: 42, .. }) if session_key == "held-session"
+        ));
+        for seq in ["0", "-1", "garbage"] {
+            assert!(
+                parse(strings(&[
+                    "resume-claim",
+                    "--session",
+                    "held-session",
+                    "--seq",
+                    seq
+                ]))
+                .is_err()
+            );
+        }
+        assert!(parse(strings(&["resume-claim", "--seq", "42"])).is_err());
+    }
+
+    #[test]
     fn settlement_sends_sequence_validity_to_gateway_and_keeps_malformed_values_local() {
         let argv = [
             "settle-turn",
@@ -7689,6 +8493,55 @@ mod tests {
     }
 
     #[test]
+    fn capacity_grammar_rejects_invalid_options() {
+        assert_eq!(
+            parse(strings(&[
+                "capacity",
+                "--refresh",
+                "--account",
+                "acct_example",
+                "--json",
+                "--as-user",
+                "operator"
+            ])),
+            Ok(Command::Capacity {
+                identity: Identity::User("operator".into()),
+                action: CapacityAction::Show {
+                    account: Some("acct_example".into()),
+                    refresh: true
+                },
+                json: true,
+            })
+        );
+        for args in [
+            &["capacity", "history"][..],
+            &["capacity", "watch", "--refresh"],
+            &["capacity", "health", "--account", "acct_example"],
+            &["capacity", "show", "--account", "--json"],
+            &["capacity", "show", "--json", "--json"],
+            &["capacity", "show", "--as", "operator"],
+        ] {
+            assert!(parse(strings(args)).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn capacity_help_lists_supported_operations() {
+        let capacity = render_command_help(None, "capacity").unwrap();
+        for action in [
+            "show",
+            "history",
+            "forecast",
+            "health",
+            "watch",
+            "--refresh",
+            "--json",
+        ] {
+            assert!(capacity.contains(action), "{capacity}");
+        }
+    }
+
+    #[test]
     fn help_enumerates_exactly_cli_surface_v1() {
         let help = render_help(Some(&crate::harnesses::catalog().unwrap()));
         assert!(
@@ -7721,6 +8574,7 @@ mod tests {
         assert_eq!(
             headings,
             [
+                "capacity",
                 "ask",
                 "answer",
                 "return",
@@ -7752,6 +8606,7 @@ mod tests {
                 "doctor",
                 "session-diagnose",
                 "harness-process",
+                "holder-prod-report",
                 "harklight-briefings-catchup",
                 "people-send",
                 "people-update",
@@ -7798,6 +8653,7 @@ mod tests {
                 "retire",
                 "retire-withdraw",
                 "role-bind",
+                "rule",
                 "sentinel",
                 "session-connect",
                 "session-reparent",
@@ -7807,6 +8663,7 @@ mod tests {
                 "session-po-set",
                 "settle-turn",
                 "repair-assignment",
+                "resume-claim",
                 "assignment-commitref-correct",
                 "assignment-stop-turn",
                 "cancel-turn",
@@ -7819,12 +8676,15 @@ mod tests {
                 "work-item-create",
                 "work-item-fail",
                 "work-item-get",
+                "work-item-wait",
+                "work-item-wait-withdraw",
                 "work-item-handoff",
                 "work-item-update",
                 "attend",
                 "transcript",
                 "tune",
                 "unlearn",
+                "update-clients",
                 "execution-map",
                 "execution-map-select",
                 "toplines",
@@ -7863,6 +8723,7 @@ mod tests {
             "config get default-archetype|default-priority",
             "config set default-archetype <name>",
             "config set default-priority <0..8>",
+            "holder-prod-report [--since <epochMs>] [--until <epochMs>]",
             "host-env-set --host <host> --harness <harness> NAME=VALUE",
             "host-env-list [--host <host>] [--harness <harness>]",
             "host-env-unset --host <host> --harness <harness> NAME",
@@ -7897,6 +8758,8 @@ mod tests {
     fn help_uses_only_supplied_projection_names() {
         let catalog = HarnessCatalog {
             harnesses: vec![crate::harnesses::HarnessProjection {
+                satellite: true,
+                providers: None,
                 wire_name: "third".to_owned(),
                 install_package: "third-package".to_owned(),
                 cli_binary: "third-cli".to_owned(),
@@ -8047,6 +8910,8 @@ mod tests {
     fn fixture_projection_drives_spawn_validation_and_assimilation_defaults() {
         let catalog = HarnessCatalog {
             harnesses: vec![crate::harnesses::HarnessProjection {
+                satellite: true,
+                providers: None,
                 wire_name: "fixture".to_owned(),
                 install_package: "fixture-package".to_owned(),
                 cli_binary: "fixture".to_owned(),
@@ -8105,6 +8970,54 @@ mod tests {
     }
 
     #[test]
+    fn assimilation_omits_local_only_harnesses_in_a_live_projection() {
+        let catalog = HarnessCatalog {
+            harnesses: vec![
+                crate::harnesses::HarnessProjection {
+                    wire_name: "fixture".to_owned(),
+                    install_package: "fixture-package".to_owned(),
+                    cli_binary: "fixture".to_owned(),
+                    process_markers: vec![],
+                    satellite: true,
+                    providers: None,
+                },
+                crate::harnesses::HarnessProjection {
+                    wire_name: "local-only-fixture".to_owned(),
+                    install_package: "local-only-package".to_owned(),
+                    cli_binary: "local-only-cli".to_owned(),
+                    process_markers: vec![],
+                    satellite: false,
+                    providers: None,
+                },
+            ],
+        };
+
+        assert!(matches!(
+            parse_with_catalog(
+                strings(&["assimilate", "worker.local", "--as-user", "sample-user"]),
+                &catalog
+            ),
+            Ok(Command::Assimilate(AssimilateArgs { harnesses, .. }))
+                if harnesses == vec!["fixture".to_owned()]
+        ));
+
+        assert!(matches!(
+            parse_with_catalog(
+                strings(&[
+                    "assimilate",
+                    "worker.local",
+                    "--harness",
+                    "local-only-fixture",
+                    "--as-user",
+                    "sample-user",
+                ]),
+                &catalog
+            ),
+            Err(reason) if reason == "harness is local-only and cannot be assimilated: local-only-fixture"
+        ));
+    }
+
+    #[test]
     fn role_bind_selects_one_office_and_session() {
         assert_eq!(
             parse(strings(&[
@@ -8135,31 +9048,6 @@ mod tests {
                 "--key",
                 "unused",
             ],
-        ] {
-            assert!(parse(strings(&args)).is_err());
-        }
-    }
-
-    #[test]
-    fn execution_map_paging_is_opt_in() {
-        let command = parse(strings(&[
-            "execution-map",
-            "--as-user",
-            "sample-user",
-            "--limit",
-            "25",
-            "--after",
-            "123:wi_example",
-        ]))
-        .unwrap();
-        let body = crate::dispatch::build_request(&command).unwrap().body_json;
-        assert!(body.contains(r#""limit":25"#));
-        assert!(body.contains(r#""after":"123:wi_example""#));
-
-        for args in [
-            vec!["execution-map", "--limit", "0"],
-            vec!["execution-map", "--after", "123:wi_example"],
-            vec!["execution-map", "--tree", "--limit", "25"],
         ] {
             assert!(parse(strings(&args)).is_err());
         }
@@ -8457,6 +9345,492 @@ mod tests {
                 kinds: vec!["a.done".to_owned(), "a.failed".to_owned()],
                 live_for_ms: "120000".to_owned(),
             })
+        );
+    }
+
+    fn described_fixture(strict: bool) -> CommandSpec {
+        let document = serde_json::json!({
+            "version": 1,
+            "commands": {
+                "example-new": {
+                    "surface": "cli",
+                    "callers": ["session", "organization"],
+                    "target": "none",
+                    "effects": [],
+                    "strict": strict,
+                    "params": {
+                        "subject": {"type": "string", "positional": 1, "required": true},
+                        "count": {"type": "integer"},
+                        "tags": {"type": "array"},
+                        "meta": {"type": "object"},
+                        "all": {"type": "boolean"},
+                        "messageId": {"type": "string", "flag": "message"},
+                        "turnSeq": {"type": "integer", "substrateOnly": true}
+                    },
+                    "exactlyOne": [["all", "messageId"]]
+                }
+            }
+        });
+        crate::command_contract::parse(&document.to_string()).unwrap()["example-new"].clone()
+    }
+
+    fn parse_described_args(strict: bool, args: &[&str]) -> Result<Command, String> {
+        parse_described(&described_fixture(strict), &split_args(strings(args)))
+    }
+
+    #[test]
+    fn a_described_command_parses_each_parameter_by_its_description() {
+        let command = parse_described_args(
+            true,
+            &[
+                "example-new",
+                "the subject",
+                "--count",
+                "-3",
+                "--tags",
+                r#"["a"]"#,
+                "--meta",
+                r#"{"k":1}"#,
+                "--message",
+                "m_1",
+                "--as-process",
+                "contract",
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            command,
+            Command::Described {
+                identity: Identity::Process("contract".to_owned()),
+                verb: "example-new".to_owned(),
+                params: vec![
+                    ("count".to_owned(), serde_json::json!(-3)),
+                    ("messageId".to_owned(), serde_json::json!("m_1")),
+                    ("meta".to_owned(), serde_json::json!({"k": 1})),
+                    ("subject".to_owned(), serde_json::json!("the subject")),
+                    ("tags".to_owned(), serde_json::json!(["a"])),
+                ],
+            }
+        );
+        let request = crate::dispatch::build_request(&command).unwrap();
+        assert_eq!(request.path, "/agent/dispatch");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&request.body_json).unwrap(),
+            serde_json::json!({
+                "asProcess": "contract",
+                "verb": "example-new",
+                "params": {
+                    "count": -3,
+                    "messageId": "m_1",
+                    "meta": {"k": 1},
+                    "subject": "the subject",
+                    "tags": ["a"]
+                }
+            })
+        );
+        assert_eq!(
+            parse_described_args(true, &["example-new", "s", "--all"]),
+            Ok(Command::Described {
+                identity: Identity::Session,
+                verb: "example-new".to_owned(),
+                params: vec![
+                    ("all".to_owned(), serde_json::json!(true)),
+                    ("subject".to_owned(), serde_json::json!("s")),
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn a_described_command_refuses_what_its_description_does_not_allow() {
+        let usage = described_usage(&described_fixture(true));
+        assert_eq!(
+            usage,
+            "usage: tightbeam example-new <subject> (--all | --message <messageId>) \
+             [--count <count>] [--meta <meta>] [--tags <tags>]"
+        );
+        for (args, error) in [
+            (vec!["example-new", "--all"], usage.clone()),
+            (vec!["example-new", "s", "extra", "--all"], usage.clone()),
+            (vec!["example-new", "s"], usage.clone()),
+            (
+                vec!["example-new", "s", "--all", "--message", "m"],
+                usage.clone(),
+            ),
+            (
+                vec!["example-new", "s", "--message", "m", "--message", "n"],
+                usage.clone(),
+            ),
+            (
+                vec!["example-new", "s", "--all", "--count", "1.5"],
+                r#"--count requires an integer, got "1.5""#.to_owned(),
+            ),
+            (
+                vec!["example-new", "s", "--all", "--meta", "[1]"],
+                "--meta requires a JSON object".to_owned(),
+            ),
+            (
+                vec!["example-new", "s", "--all", "--tags", "{}"],
+                "--tags requires a JSON array".to_owned(),
+            ),
+            (
+                vec!["example-new", "s", "--message", ""],
+                "--message requires a value".to_owned(),
+            ),
+            (
+                vec!["example-new", "s", "--all", "--turn-seq", "1"],
+                "usage: tightbeam example-new does not accept --turn-seq".to_owned(),
+            ),
+        ] {
+            assert_eq!(parse_described_args(true, &args), Err(error), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_lenient_described_command_ignores_an_undescribed_flag_and_reports_it() {
+        let parsed = split_args(strings(&["example-new", "s", "--all", "--bogus", "1"]));
+        assert!(parse_described(&described_fixture(false), &parsed).is_ok());
+        assert_eq!(parsed.ignored_flags(), vec!["bogus".to_owned()]);
+    }
+
+    #[test]
+    fn help_gains_an_entry_for_a_described_command_the_manual_lacks() {
+        let fixture = described_fixture(true);
+        let packaged = &crate::command_contract::commands()["harklight-retry"];
+        let help = with_described_commands(
+            "Commands:\n  harklight-retry --all\n".to_owned(),
+            [&fixture, packaged].into_iter(),
+        );
+        assert_eq!(
+            help,
+            "Commands:\n  harklight-retry --all\n\nDescribed commands:\n  example-new <subject> \
+             (--all | --message <messageId>) [--count <count>] [--meta <meta>] [--tags <tags>]\n      \
+             Described in the wire command description.\n"
+        );
+    }
+
+    fn ignored(args: &[&str]) -> (bool, Vec<String>) {
+        let (result, ignored) = parse_with_ignored_flags(strings(args));
+        (result.is_ok(), ignored)
+    }
+
+    #[test]
+    fn a_flag_the_command_never_reads_is_reported_as_ignored() {
+        assert_eq!(
+            ignored(&[
+                "wake",
+                "--session",
+                "agent:x",
+                "--prompt",
+                "go",
+                "--wrok-item",
+                "wi_x"
+            ]),
+            (true, vec!["wrok-item".to_owned()])
+        );
+        assert_eq!(
+            ignored(&[
+                "spawn",
+                "--display",
+                "x",
+                "--bogus",
+                "1",
+                "--unused-switch",
+                "2"
+            ]),
+            (true, vec!["bogus".to_owned(), "unused-switch".to_owned()])
+        );
+    }
+
+    #[test]
+    fn flags_the_command_reads_are_not_reported() {
+        // Read through the flag map, through identity, and as presence flags.
+        assert_eq!(
+            ignored(&[
+                "wake",
+                "--session",
+                "agent:x",
+                "--prompt",
+                "go",
+                "--assignment",
+                "asg_x",
+                "--after-turn",
+                "--as",
+                "role",
+            ]),
+            (true, Vec::new())
+        );
+        // Read only through the repeated-flag list.
+        assert_eq!(
+            ignored(&[
+                "fact-producer-claim",
+                "--producer",
+                "p",
+                "--kind",
+                "a.b",
+                "--kind",
+                "c.d",
+                "--live-for",
+                "1m",
+            ]),
+            (true, Vec::new())
+        );
+    }
+
+    #[test]
+    fn refused_and_help_command_lines_report_no_ignored_flags() {
+        assert_eq!(
+            ignored(&["harklight-retry", "--all", "--bogus", "1"]),
+            (false, Vec::new())
+        );
+        assert_eq!(
+            ignored(&["wake", "--help", "--bogus", "1"]),
+            (true, Vec::new())
+        );
+        assert_eq!(ignored(&["help", "--bogus", "1"]), (true, Vec::new()));
+    }
+
+    fn wake_times(trigger: &[&str]) -> Result<(Option<String>, Option<String>), String> {
+        let mut args = vec!["wake", "--session", "agent:holder", "--prompt", "continue"];
+        args.extend_from_slice(trigger);
+        match parse(strings(&args))? {
+            Command::Wake { after_ms, at, .. } => Ok((after_ms, at)),
+            other => panic!("{trigger:?} parsed as {other:?}"),
+        }
+    }
+
+    #[test]
+    fn wake_at_keeps_every_finite_number_form() {
+        for (input, expected) in [
+            ("1767225600000", "1767225600000"),
+            ("+1767225600000", "1767225600000"),
+            ("0x10", "16"),
+            ("0X10", "16"),
+            ("0b10", "2"),
+            ("0B10", "2"),
+            ("0o10", "8"),
+            ("0O10", "8"),
+            ("1767225600000.0", "1767225600000"),
+            ("1.5", "1.5"),
+            ("1.7672256e12", "1767225600000"),
+            ("1e21", "1e+21"),
+            ("-5", "-5"),
+            ("-0", "0"),
+            (" 123 ", "123"),
+            ("\u{feff}123\u{feff}", "123"),
+            (" ", "0"),
+        ] {
+            assert_eq!(
+                wake_times(&["--at", input]),
+                Ok((None, Some(expected.to_owned()))),
+                "--at {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wake_at_refuses_a_value_that_is_not_a_finite_number() {
+        for input in [
+            "abc",
+            "Infinity",
+            "+Infinity",
+            "-Infinity",
+            "0x",
+            "0xZ",
+            "1x",
+            "NaN",
+        ] {
+            assert_eq!(
+                wake_times(&["--at", input]),
+                Err(format!(
+                    "bad --at value: {input} (use epoch milliseconds, e.g. 1767225600000)"
+                )),
+                "--at {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wake_after_keeps_every_duration_form_and_refuses_others() {
+        for (input, expected) in [
+            ("500ms", "500"),
+            ("30s", "30000"),
+            ("30m", "1800000"),
+            ("3h", "10800000"),
+            ("0s", "0"),
+        ] {
+            assert_eq!(
+                wake_times(&["--after", input]),
+                Ok((Some(expected.to_owned()), None)),
+                "--after {input:?}"
+            );
+        }
+        for input in ["abc", "30", "1.5h", "-1m", "3d", "m"] {
+            assert_eq!(
+                wake_times(&["--after", input]),
+                Err(format!("bad --after value: {input} (use e.g. 30s, 5m, 2h)")),
+                "--after {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wake_refuses_an_empty_or_missing_time_and_an_overflowing_duration() {
+        for (trigger, error) in [
+            (&["--at"][..], "--at requires a time in epoch milliseconds"),
+            (
+                &["--at", ""][..],
+                "--at requires a time in epoch milliseconds",
+            ),
+            (&["--after"][..], "--after requires a duration such as 30m"),
+            (
+                &["--after", ""][..],
+                "--after requires a duration such as 30m",
+            ),
+        ] {
+            // The time flag comes last, so a missing value is not the next flag.
+            let mut args = vec!["wake", "--session", "agent:holder", "--prompt", "continue"];
+            args.extend_from_slice(trigger);
+            assert_eq!(
+                parse(strings(&args)).map(|_| ()),
+                Err(error.to_owned()),
+                "{trigger:?}"
+            );
+        }
+        let huge = format!("{}m", "9".repeat(400));
+        assert_eq!(
+            wake_times(&["--after", &huge]),
+            Err(format!("bad --after value: {huge} (use e.g. 30s, 5m, 2h)"))
+        );
+        // Other duration flags send what they always have: here, a null deadline.
+        let command = parse(strings(&[
+            "operator-ask",
+            "--question",
+            "q",
+            "--work-item",
+            "wi_1",
+            "--deadline",
+            &huge,
+        ]))
+        .unwrap();
+        let request = crate::dispatch::build_request(&command).unwrap();
+        let sent: serde_json::Value = serde_json::from_str(&request.body_json).unwrap();
+        assert_eq!(sent["params"]["deadline"], serde_json::Value::Null);
+        assert!(sent["params"].as_object().unwrap().contains_key("deadline"));
+        let huge_fallback = format!("{}h", "9".repeat(400));
+        assert_eq!(
+            parse(strings(&[
+                "wake",
+                "--session",
+                "agent:holder",
+                "--assignment",
+                "asg_a",
+                "--when-fact",
+                "build-finished",
+                "--fallback-after",
+                &huge_fallback,
+                "--prompt",
+                "continue",
+            ]))
+            .map(|_| ()),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn work_item_update_body_spellings_are_read_and_not_reported_as_ignored() {
+        for (args, body) in [
+            (
+                &["work-item-update", "wi_1", "--clear-body"][..],
+                serde_json::Value::Null,
+            ),
+            (
+                &["work-item-update", "wi_1", "--body", "text"][..],
+                serde_json::json!("text"),
+            ),
+            (
+                &["work-item-update", "wi_1", "--body=text"][..],
+                serde_json::json!("text"),
+            ),
+        ] {
+            let (result, ignored) = parse_with_ignored_flags(strings(args));
+            assert_eq!(ignored, Vec::<String>::new(), "{args:?}");
+            let request = crate::dispatch::build_request(&result.unwrap()).unwrap();
+            let sent: serde_json::Value = serde_json::from_str(&request.body_json).unwrap();
+            assert_eq!(sent["params"]["body"], body, "{args:?}");
+            assert_eq!(sent["params"]["workItemId"], "wi_1", "{args:?}");
+        }
+    }
+
+    fn presence_fixture() -> CommandSpec {
+        let document = serde_json::json!({
+            "version": 1,
+            "commands": {
+                "example-new": {
+                    "surface": "cli",
+                    "callers": ["session", "organization"],
+                    "target": "none",
+                    "effects": [],
+                    "params": {
+                        "subject": {"type": "string", "positional": 1, "required": true},
+                        "detail": {"type": "string", "positional": 2},
+                        "preview": {"type": "boolean"},
+                        "json": {"type": "array"}
+                    }
+                }
+            }
+        });
+        crate::command_contract::parse(&document.to_string()).unwrap()["example-new"].clone()
+    }
+
+    fn sent_params(args: &[&str]) -> Result<serde_json::Value, String> {
+        let fixture = presence_fixture();
+        let parsed = split_args_with(strings(args), &|verb, flag| {
+            (verb == "example-new")
+                .then(|| flag_is_presence_in(&fixture, flag))
+                .flatten()
+        });
+        let command = parse_described(&fixture, &parsed)?;
+        let request = crate::dispatch::build_request(&command)?;
+        let sent: serde_json::Value = serde_json::from_str(&request.body_json).unwrap();
+        Ok(sent["params"].clone())
+    }
+
+    #[test]
+    fn a_described_flag_type_decides_whether_it_takes_a_value_and_trailing_positions_may_be_left_out()
+     {
+        // "preview" is not one of the shared presence flags; the description makes it one.
+        assert!(!BOOLEAN_FLAGS.contains(&"preview"));
+        assert_eq!(
+            sent_params(&["example-new", "--preview", "s", "more"]),
+            Ok(serde_json::json!({"preview": true, "subject": "s", "detail": "more"}))
+        );
+        assert_eq!(
+            sent_params(&["example-new", "--preview", "s"]),
+            Ok(serde_json::json!({"preview": true, "subject": "s"}))
+        );
+        assert_eq!(
+            sent_params(&["example-new", "s"]),
+            Ok(serde_json::json!({"subject": "s"}))
+        );
+        // "json" is a shared presence flag, but this description gives it a value.
+        assert!(BOOLEAN_FLAGS.contains(&"json"));
+        assert_eq!(
+            sent_params(&["example-new", "--json", "[1]", "s"]),
+            Ok(serde_json::json!({"json": [1], "subject": "s"}))
+        );
+        let usage = described_usage(&presence_fixture());
+        assert_eq!(
+            usage,
+            "usage: tightbeam example-new <subject> [<detail>] [--json <json>] [--preview]"
+        );
+        assert_eq!(
+            sent_params(&["example-new", "--preview"]),
+            Err(usage.clone())
+        );
+        assert_eq!(
+            sent_params(&["example-new", "s", "more", "extra"]),
+            Err(usage)
         );
     }
 
@@ -9027,8 +10401,10 @@ mod tests {
             "delivery-scope-owner-set",
         ] {
             let error = parse(strings(&[verb, "wi_1"])).unwrap_err();
-            assert!(error.starts_with(&format!("unknown command: {verb} —")));
-            assert!(!error.split("Commands: ").nth(1).unwrap().contains(verb));
+            let diagnostic = error
+                .strip_prefix(&format!("unknown command: {verb} —"))
+                .expect("unknown-command diagnostic identifies the rejected verb");
+            assert!(!diagnostic.contains(verb));
             assert!(!render_help(None).contains(verb));
             assert!(render_command_help(None, verb).is_none());
         }
@@ -9066,7 +10442,7 @@ mod tests {
     fn unknown_command_matches_reference_text() {
         assert_eq!(
             parse(strings(&["frobnicate", "--as-user", "sample-user"])),
-            Err("unknown command: frobnicate — run 'tightbeam help' for usage. Commands: ask, answer, return, wake, condition, fact-demand, fact-producer-claim, fact-producers, cancel-wake, attest, attests, check-attest, breathing, assign, assignment-get, assignments, dispatch, operator-ask, operator-rule, operator-withdraw, decision-requests, decision-request, revoke-assignment, reopen-assignment, repair-assignment, assignment-commitref-correct, work-item-create, work-item-handoff, work-item-update, work-item-get, attend, transcript, execution-map, execution-map-select, toplines, topline, topline-create, topline-update, topline-close, topline-reopen, topline-link-work, topline-unlink-work, topline-concern-create, topline-concern-link-work, topline-concern-unlink-work, topline-work-leave-unlinked, topline-placement-list, work-item-trace, work-item-icebox, work-item-reopen, work-item-close, work-item-fail, spawn, retire, retire-withdraw, session-rename, list, identity, kungfu, learn, unlearn, onboard, add-user, artifact-record, artifact-content-fetch, artifacts, workspace-cleanup, memento-set, mementos, people-send, people-update, people-reply, people-withdraw, people-status, people-collect, people-report, people-event, people-lookup, people-wait, harklight-send, harklight-read, harklight-ack, harklight-reply, harklight-result, harklight-briefings-catchup, harklight-follow, harklight-listener-restore, harklight-retry, config, host-env-set, host-env-list, host-env-unset, sentinel, doctor, assimilate, harness-process".to_owned()),
+            Err("unknown command: frobnicate — run 'tightbeam help' for usage.".to_owned()),
         );
     }
 
@@ -9213,7 +10589,6 @@ mod tests {
             "probe",
             "facts-read",
             "artifact-get",
-            "rule",
             "waive",
             "revoke-waiver",
             "withdraw",

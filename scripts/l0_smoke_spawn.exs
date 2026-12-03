@@ -36,7 +36,7 @@ end)
 config = %{
   base_dir: scratch, cwd: "/tmp", port: 0,
   default_harness: :claude, default_model: Tightbeam.Model.new("claude-sonnet-5", effort: "medium"),
-  max_live_sessions_per_user: 50, wake_tick_ms: 1_000, db: db
+  max_live_sessions_per_user: 50, db: db
 }
 spawn_fn = Gateway.handlers(config)["spawn"]
 

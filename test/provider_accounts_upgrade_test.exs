@@ -3,6 +3,18 @@ defmodule Tightbeam.ProviderAccountsUpgradeTest do
 
   alias Tightbeam.{Credentials, DB, Placement, ProviderAccounts, Schema, StateResources}
 
+  setup do
+    previous = Application.fetch_env(:tightbeam, :provider_accounts_enabled)
+    Application.put_env(:tightbeam, :provider_accounts_enabled, true)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, enabled} -> Application.put_env(:tightbeam, :provider_accounts_enabled, enabled)
+        :error -> Application.delete_env(:tightbeam, :provider_accounts_enabled)
+      end
+    end)
+  end
+
   @host "test-host"
   # The second fixture is the same synthetic 0.1.16 DB opened by Schema.ensure_all/1
   # at 3123c3cb (pre-account 0.1.17 source), then dumped from SQLite.
@@ -248,6 +260,56 @@ defmodule Tightbeam.ProviderAccountsUpgradeTest do
 
     assert [%{"harness" => "claude", "loginReason" => "rejected_by_provider"}] =
              ProviderAccounts.list(db)
+  end
+
+  test "native home publication shares the account writer admission boundary" do
+    alias Tightbeam.AccountWriter
+
+    db = start_supervised!({DB, path: ":memory:", name: :native_home_publish_db})
+    :ok = Schema.ensure_all(db)
+    :ok = ProviderAccounts.ensure_schema(db)
+    :ok = ProviderAccounts.ensure_home_schema(db)
+    :ok = AccountWriter.ensure_schema(db)
+
+    assert {:ok, :ok} =
+             ProviderAccounts.record_existing_shared(
+               db,
+               @host,
+               :anthropic,
+               :claude,
+               :subscription,
+               "signed_in",
+               "ok",
+               1
+             )
+
+    account_id = ProviderAccounts.shared_id(db, :claude, @host)
+    previous = ProviderAccounts.get(db, account_id)
+    home = %{epoch: "fixture", path: "/fixture/claude/epoch"}
+    adapter_key = "claude:shared@#{@host}"
+    assert {:ok, {:ok, writer}} = AccountWriter.reserve(db, adapter_key)
+
+    assert {:ok, {:error, :credential_writer_active}} =
+             ProviderAccounts.publish_claude_home(db, @host, "shared", home, nil)
+
+    assert ProviderAccounts.committed_claude_home(db, @host, "shared") == nil
+    assert ProviderAccounts.get(db, account_id) == previous
+
+    assert {:ok, true} = AccountWriter.settle(db, adapter_key, writer)
+
+    assert {:ok, :ok} = ProviderAccounts.publish_claude_home(db, @host, "shared", home, nil)
+    assert ProviderAccounts.committed_claude_home(db, @host, "shared") == home
+    assert ProviderAccounts.get(db, account_id)["signedInAt"] > previous["signedInAt"]
+
+    assert {:ok, {:ok, next_writer}} = AccountWriter.reserve(db, adapter_key)
+
+    assert {:ok, {:error, :credential_writer_active}} =
+             ProviderAccounts.retire_shared_claude_home(db, @host)
+
+    assert ProviderAccounts.committed_claude_home(db, @host, "shared") == home
+    assert {:ok, true} = AccountWriter.settle(db, adapter_key, next_writer)
+    assert {:ok, :ok} = ProviderAccounts.retire_shared_claude_home(db, @host)
+    assert ProviderAccounts.committed_claude_home(db, @host, "shared") == nil
   end
 
   defp load_predecessor(db, filename) do

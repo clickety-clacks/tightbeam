@@ -2,10 +2,15 @@ mod anthropic_oauth;
 mod args;
 mod attempt_diagnostic;
 mod base_dir;
+mod capacity_cli;
 mod capacity_probe;
 mod catalog_probe;
 mod ceremonies;
 mod child_process;
+// The wire command description. Its tests prove described commands against the
+// parser and request builder; production code reads it once commands derive from it.
+#[cfg_attr(not(test), allow(dead_code))]
+mod command_contract;
 mod command_execution;
 mod contain;
 mod cursor_execution_identity;
@@ -251,7 +256,9 @@ fn main() {
         std::process::exit(0);
     }
 
-    if args.first().is_some_and(|arg| arg == "setup") {
+    if args.first().is_some_and(|arg| arg == "setup")
+        && !args.iter().any(|arg| arg == "--help" || arg == "-h")
+    {
         match setup::run(&args[1..]) {
             Ok(status) => std::process::exit(status),
             Err(error) => {
@@ -261,7 +268,13 @@ fn main() {
         }
     }
 
-    match args::parse(args) {
+    let (parsed, ignored_flags) = args::parse_with_ignored_flags(args);
+    // A flag the command never read changes nothing. Say so on stderr only, so
+    // stdout and the exit status stay exactly as they were.
+    for flag in ignored_flags {
+        eprintln!("tightbeam: warning: --{flag} was ignored; this command does not read it");
+    }
+    match parsed {
         Ok(args::Command::Help) => {
             println!(
                 "{}",
