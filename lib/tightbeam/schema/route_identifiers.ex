@@ -1,6 +1,8 @@
 defmodule Tightbeam.Schema.RouteIdentifiers do
   @moduledoc false
 
+  require Logger
+
   alias Tightbeam.DB
   alias Tightbeam.DB.Txn
   alias Tightbeam.Schema
@@ -38,15 +40,48 @@ defmodule Tightbeam.Schema.RouteIdentifiers do
 
     try do
       case DB.transaction(db, &rebuild_in_txn/1) do
-        {:ok, :ok} -> :ok
-        {:error, %ShapeError{} = error} -> raise error
-        {:error, _reason} -> incompatible!("table rebuild rolled back")
+        {:ok, :ok} ->
+          :ok
+
+        {:error, %ShapeError{} = error} ->
+          raise error
+
+        {:error, reason} ->
+          Logger.warning(
+            "route identifier table rebuild rolled back: #{failure_class(:error, reason)}"
+          )
+
+          incompatible!("table rebuild rolled back")
       end
-    after
-      :ok = DB.execute(db, "PRAGMA legacy_alter_table = #{legacy_alter}")
-      :ok = DB.execute(db, "PRAGMA foreign_keys = #{foreign_keys}")
+    catch
+      kind, reason ->
+        stacktrace = __STACKTRACE__
+        restore_pragmas!(db, legacy_alter, foreign_keys, failure_class(kind, reason))
+        :erlang.raise(kind, reason, stacktrace)
+    else
+      :ok -> restore_pragmas!(db, legacy_alter, foreign_keys, nil)
     end
   end
+
+  # A restoration failure still takes precedence, as it did in the after block.
+  defp restore_pragmas!(db, legacy_alter, foreign_keys, prior_failure) do
+    :ok = DB.execute(db, "PRAGMA legacy_alter_table = #{legacy_alter}")
+    :ok = DB.execute(db, "PRAGMA foreign_keys = #{foreign_keys}")
+  catch
+    kind, reason ->
+      stacktrace = __STACKTRACE__
+      prior = if prior_failure, do: " (replaced #{prior_failure})", else: ""
+
+      Logger.warning(
+        "route identifier PRAGMA restoration failed: #{failure_class(kind, reason)}#{prior}"
+      )
+
+      :erlang.raise(kind, reason, stacktrace)
+  end
+
+  defp failure_class(:error, %{__exception__: true, __struct__: class}), do: inspect(class)
+  defp failure_class(:error, reason), do: inspect(Exception.normalize(:error, reason).__struct__)
+  defp failure_class(kind, _reason), do: Atom.to_string(kind)
 
   defp rebuild_in_txn(txn) do
     violations = foreign_key_violations(txn)
@@ -124,7 +159,12 @@ defmodule Tightbeam.Schema.RouteIdentifiers do
   defp create_replacement!(txn, table, ddl) do
     :ok = Txn.exec(txn, ddl)
   rescue
-    _error in [DB.Error, MatchError] -> incompatible!("could not create the #{table} replacement")
+    error in [DB.Error, MatchError] ->
+      Logger.warning(
+        "route identifier replacement creation failed for #{table}: #{failure_class(:error, error)}"
+      )
+
+      incompatible!("could not create the #{table} replacement")
   end
 
   defp copy_statement(txn, "sessions", replacement) do
