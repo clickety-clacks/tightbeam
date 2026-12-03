@@ -6,6 +6,7 @@ defmodule Tightbeam.RateLimitReset do
   alias Tightbeam.Harness.Claude
 
   @consumer "rate_limit_reset"
+  @account_prefix "account-rate-limit-reset:"
 
   # The effective wake survives deletion of the shared admission fence. A
   # later independent close must not reinstate a quota hold already lifted.
@@ -111,6 +112,36 @@ defmodule Tightbeam.RateLimitReset do
             :ok
         end
       end
+    end
+
+    :ok
+  end
+
+  def schedule_account_in_txn(%Txn{} = txn, session, account_id, turn_seq) do
+    case Txn.q(
+           txn,
+           """
+           SELECT id,resetAt FROM account_limits
+           WHERE accountId=?1 AND scope='account' AND clearedAt IS NULL AND evidenceTurnSeq=?2
+           """,
+           [account_id, turn_seq]
+         ) do
+      [[limit_id, reset_at]] when is_integer(reset_at) ->
+        wake_id = account_wake_id(limit_id, reset_at, turn_seq)
+
+        if Txn.q(txn, "SELECT 1 FROM wakes WHERE wakeId=?1", [wake_id]) == [] do
+          Wakes.schedule_in_txn(txn, %{
+            wake_id: wake_id,
+            session_key: session.session_key,
+            origin: "process:tightbeam",
+            consumer: @consumer,
+            prompt: limit_id,
+            due_at: reset_at
+          })
+        end
+
+      _ ->
+        :ok
     end
 
     :ok

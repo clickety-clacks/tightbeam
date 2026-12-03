@@ -2,12 +2,14 @@ defmodule Tightbeam.RateLimitReleaseTest do
   use Tightbeam.TestCase, async: false
 
   alias Tightbeam.{
+    AccountSelection,
     DB,
     HarnessHealth,
     HarnessProcess,
     LaneManager,
     Ledger,
     Org,
+    ProviderAccounts,
     RateLimitReset,
     Wakes
   }

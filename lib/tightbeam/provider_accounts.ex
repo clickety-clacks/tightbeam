@@ -300,13 +300,76 @@ defmodule Tightbeam.ProviderAccounts do
   end
 
   @doc false
+  def ensure_home_schema(db) do
+    DB.execute(db, """
+    CREATE TABLE IF NOT EXISTS account_home_epochs (
+      accountId TEXT PRIMARY KEY NOT NULL REFERENCES provider_accounts (id) ON DELETE CASCADE,
+      epoch TEXT NOT NULL,
+      path TEXT NOT NULL
+    )
+    """)
+  end
+
+  @doc false
+  def committed_claude_home(db, host, slot) do
+    {:ok, rows} =
+      DB.query(
+        db,
+        """
+        SELECT home.epoch, home.path FROM account_home_epochs AS home
+        JOIN provider_accounts AS account ON account.id = home.accountId
+        WHERE account.host = ?1 AND account.harness = 'claude' AND account.slot = ?2
+          AND account.loginState != 'removed'
+        """,
+        [host, slot]
+      )
+
+    one(rows, fn [epoch, path] -> %{epoch: epoch, path: path} end)
+  end
+
+  @doc false
   def ensure_pointer_schema(db) do
     DB.execute(db, """
     CREATE TABLE IF NOT EXISTS account_pointer_residency (
       pointerId INTEGER PRIMARY KEY REFERENCES harness_pointers (id) ON DELETE CASCADE,
-      accountId TEXT NOT NULL REFERENCES provider_accounts (id)
+      accountId TEXT NOT NULL REFERENCES provider_accounts (id),
+      reportAfter INTEGER
     )
     """)
+  end
+
+  @doc false
+  def pointer_model_scope_in_txn(_txn, nil), do: {"shared", nil}
+
+  def pointer_model_scope_in_txn(txn, %{id: pointer_id}) do
+    case Txn.q(
+           txn,
+           """
+           SELECT accounts.slot, resident.reportAfter FROM account_pointer_residency AS resident
+           JOIN provider_accounts AS accounts ON accounts.id = resident.accountId
+           WHERE resident.pointerId = ?1
+           """,
+           [pointer_id]
+         ) do
+      [[slot, report_after]] -> {slot, report_after}
+      [] -> {"shared", nil}
+    end
+  end
+
+  @doc false
+  def bind_pointer_in_txn(txn, pointer_id, {account_id, report_after}) do
+    Txn.q(
+      txn,
+      """
+      INSERT INTO account_pointer_residency (pointerId, accountId, reportAfter)
+      VALUES (?1, ?2, ?3)
+      ON CONFLICT(pointerId) DO UPDATE SET accountId=excluded.accountId
+      WHERE account_pointer_residency.accountId=excluded.accountId
+      """,
+      [pointer_id, account_id, report_after]
+    )
+
+    if Txn.changes(txn) == 1, do: :ok, else: {:error, :account_pointer_changed}
   end
 
   @doc false
@@ -332,16 +395,7 @@ defmodule Tightbeam.ProviderAccounts do
     case DB.transaction(db, fn txn ->
            case Tightbeam.Org.current_pointer_snapshot_in_txn(txn, session_key) do
              %{id: pointer_id, harness_session_id: ^harness_session_id} ->
-               Txn.q(
-                 txn,
-                 """
-                 INSERT INTO account_pointer_residency (pointerId, accountId) VALUES (?1, ?2)
-                 ON CONFLICT(pointerId) DO UPDATE SET accountId=excluded.accountId
-                 """,
-                 [pointer_id, account_id]
-               )
-
-               :ok
+               bind_pointer_in_txn(txn, pointer_id, {account_id, nil})
 
              _ ->
                {:error, :account_pointer_changed}
@@ -364,7 +418,17 @@ defmodule Tightbeam.ProviderAccounts do
              [account_id]
            ) do
         [[harness, host]] ->
-          choose_serving_in_txn(txn, harness, host, account_id, revision, "operator")
+          with {:ok, _} = selected <-
+                 choose_serving_in_txn(txn, harness, host, account_id, revision, "operator") do
+            :ok =
+              Tightbeam.AccountSelection.request_probe_if_parked_in_txn(
+                txn,
+                account_id,
+                System.system_time(:millisecond)
+              )
+
+            selected
+          end
 
         [] ->
           {:error, :account_not_eligible}
@@ -396,6 +460,7 @@ defmodule Tightbeam.ProviderAccounts do
           [harness, host, account_id, reason, now, revision]
         )
 
+        Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
         {:ok, revision + 1}
 
       [] when revision == 0 ->
@@ -408,6 +473,7 @@ defmodule Tightbeam.ProviderAccounts do
           [harness, host, account_id, reason, now]
         )
 
+        Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
         {:ok, 1}
 
       _ ->
@@ -457,7 +523,12 @@ defmodule Tightbeam.ProviderAccounts do
       [id, value, now]
     )
 
-    if Txn.changes(txn) == 1, do: :ok, else: {:error, :unknown_account}
+    if Txn.changes(txn) == 1 do
+      Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
+      :ok
+    else
+      {:error, :unknown_account}
+    end
   end
 
   @doc "Remove an idle account from selection while retaining its credential files."
@@ -517,6 +588,8 @@ defmodule Tightbeam.ProviderAccounts do
       """,
       [id, now]
     )
+
+    Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
 
     case Txn.q(
            txn,
@@ -626,22 +699,44 @@ defmodule Tightbeam.ProviderAccounts do
   end
 
   @doc false
-  def mark_login_unusable(db, id, signed_in_at) do
-    now = System.system_time(:millisecond)
-
-    DB.query(
-      db,
+  def mark_login_unusable_in_txn(txn, id, signed_in_at, now) do
+    Txn.q(
+      txn,
       """
       UPDATE provider_accounts SET loginState = 'needs_sign_in', loginReason = 'rejected_by_provider',
         updatedAt = ?2, rowVersion = MAX(rowVersion + 1, ?2)
-      WHERE id = ?1 AND loginState = 'signed_in' AND signedInAt IS ?3
+      WHERE id = ?1 AND loginState = 'signed_in' AND kind='subscription' AND signedInAt IS ?3
+      RETURNING harness,host,slot
       """,
       [id, now, signed_in_at]
     )
+    |> case do
+      [[harness, host, slot]] ->
+        fact = "account-login:#{id}:#{signed_in_at || "initial"}"
+
+        Txn.q(
+          txn,
+          "INSERT INTO account_login_failures (failureId,accountId,signedInAt,observedAt) VALUES (?1,?2,?3,?4)",
+          [fact, id, signed_in_at, now]
+        )
+
+        Tightbeam.EventLog.lifecycle_in_txn(
+          txn,
+          "account_login_unusable",
+          id,
+          JSON.encode!(%{signedInAt: signed_in_at, reason: "rejected_by_provider"})
+        )
+
+        Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
+        {:confirmed, %{id: id, harness: harness, host: host, slot: slot, evidence: fact}}
+
+      [] ->
+        :unchanged
+    end
   end
 
   @doc false
-  def mark_signed_in(db, account_id, identity) do
+  def mark_replacement_pending(db, account_id) do
     now = System.system_time(:millisecond)
 
     DB.transaction(db, fn txn ->
@@ -649,17 +744,89 @@ defmodule Tightbeam.ProviderAccounts do
         txn,
         """
         UPDATE provider_accounts
-        SET loginState = 'signed_in', loginReason = 'ok',
-            identityKey = ?2, identityReason = ?3,
-            enabled = CASE WHEN loginReason = 'never_verified' THEN 1 ELSE enabled END,
-            signedInAt = ?4, updatedAt = ?4, rowVersion = MAX(rowVersion + 1, ?4)
-        WHERE id = ?1 AND loginState != 'removed'
+        SET loginState=CASE
+              WHEN loginState='needs_sign_in' AND loginReason='never_verified' AND signedInAt IS NULL
+              THEN loginState ELSE 'unknown' END,
+            loginReason='never_verified',updatedAt=?2,rowVersion=MAX(rowVersion+1,?2)
+        WHERE id=?1 AND loginState!='removed'
         """,
-        [account_id, identity["identityKey"], identity["identityReason"], now]
+        [account_id, now]
       )
 
       if Txn.changes(txn) == 1, do: :ok, else: {:error, :account_not_available_for_sign_in}
     end)
+  end
+
+  @doc false
+  def mark_signed_in(db, account_id, identity, kind \\ nil, home \\ nil)
+      when kind in [nil, :subscription, :api_key] do
+    now = System.system_time(:millisecond)
+
+    DB.transaction(db, fn txn ->
+      Txn.q(
+        txn,
+        """
+        UPDATE provider_accounts
+        SET loginState = 'signed_in', loginReason = 'ok', kind = COALESCE(?5, kind),
+            identityKey = ?2, identityReason = ?3,
+            enabled = CASE WHEN loginState='needs_sign_in' AND loginReason='never_verified'
+                           THEN 1 ELSE enabled END,
+            signedInAt = MAX(COALESCE(signedInAt,0)+1, ?4),
+            updatedAt = ?4, rowVersion = MAX(rowVersion + 1, ?4)
+        WHERE id = ?1 AND loginState != 'removed'
+        """,
+        [
+          account_id,
+          identity["identityKey"],
+          identity["identityReason"],
+          now,
+          kind && to_string(kind)
+        ]
+      )
+
+      if Txn.changes(txn) == 1 do
+        publish_claude_home_in_txn(txn, account_id, home)
+        Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
+        Tightbeam.AccountSelection.request_probe_if_parked_in_txn(txn, account_id, now)
+      else
+        {:error, :account_not_available_for_sign_in}
+      end
+    end)
+  end
+
+  defp publish_claude_home_in_txn(_txn, _id, nil), do: :ok
+
+  defp publish_claude_home_in_txn(txn, id, :canonical) do
+    Txn.q(txn, "DELETE FROM account_home_epochs WHERE accountId = ?1", [id])
+  end
+
+  defp publish_claude_home_in_txn(txn, id, %{epoch: epoch, path: path}) do
+    Txn.q(
+      txn,
+      """
+      INSERT INTO account_home_epochs (accountId, epoch, path)
+      SELECT id, ?2, ?3 FROM provider_accounts
+      WHERE id = ?1 AND harness = 'claude' AND kind = 'subscription'
+      ON CONFLICT(accountId) DO UPDATE SET epoch = excluded.epoch, path = excluded.path
+      """,
+      [id, epoch, path]
+    )
+  end
+
+  def confirmed_login_failure_in_txn(txn, id, signed_in_at) do
+    case Txn.q(
+           txn,
+           """
+           SELECT failure.failureId FROM account_login_failures failure
+           JOIN provider_accounts account ON account.id=failure.accountId
+           WHERE account.id=?1 AND account.signedInAt IS ?2 AND failure.signedInAt IS ?2
+             AND account.loginState='needs_sign_in' AND account.loginReason='rejected_by_provider'
+           """,
+           [id, signed_in_at]
+         ) do
+      [[failure_id]] -> failure_id
+      [] -> nil
+    end
   end
 
   defp reserve_onboarding_account(db, host, provider, harness, label) do

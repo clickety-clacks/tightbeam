@@ -670,15 +670,55 @@ defmodule Tightbeam.AdapterCoordinator do
     if Tightbeam.Placement.pi_session_adapter?(key) do
       parent = Tightbeam.Placement.placement_adapter_key(key)
 
-      if Tightbeam.HarnessProcess.parked?(db, parent) do
-        {:error, {:park_fenced, key_name(parent)}}
-      end
+      Tightbeam.AccountWriter.replacing?(db, key_name(key)) ->
+        {:error, {:parked, key_name(key)}}
+
+      Tightbeam.Placement.pi_session_adapter?(key) ->
+        parent = Tightbeam.Placement.placement_adapter_key(key)
+
+        if Tightbeam.HarnessProcess.parked?(db, parent),
+          do: {:error, {:park_fenced, key_name(parent)}}
+
+      true ->
+        nil
     end
   end
 
   @impl true
   def handle_cast({:close_adapter, key}, state) do
     {:noreply, request_close(state, key, :process_tree, fn _result, state -> state end)}
+  end
+
+  def handle_cast({:park_account_route, harness, host}, state) do
+    if Tightbeam.HarnessProcess.route_parked?(state.db, {harness, "shared", host}) do
+      live_keys =
+        Enum.filter(Map.keys(state.adapters), fn {kind, _slot, machine} ->
+          kind == harness and machine == host
+        end)
+
+      keys = Tightbeam.HarnessProcess.unresolved_route_keys(state.db, harness, host)
+
+      state =
+        Enum.reduce(Enum.uniq(live_keys ++ keys), state, fn key, acc ->
+          {_result, next} = do_close_adapter_one(key, acc, :process_tree)
+          next
+        end)
+
+      {:noreply, state}
+    else
+      {:noreply, state}
+    end
+  end
+
+  def handle_cast({:park_dead_account, key, account_id, signed_in_at}, state) do
+    case Tightbeam.ProviderAccounts.get(state.db, account_id) do
+      %{"loginState" => "needs_sign_in", "signedInAt" => ^signed_in_at} ->
+        {_result, state} = do_close_adapter_one(key, state, :process_tree)
+        {:noreply, state}
+
+      _ ->
+        {:noreply, state}
+    end
   end
 
   def handle_cast({:release_load_slot, machine, slot}, state) do
@@ -698,10 +738,10 @@ defmodule Tightbeam.AdapterCoordinator do
   # adapter instance this entry currently holds is believed; a report from a
   # replaced or dead generation is dropped here, in the same mailbox that
   # handles its death, so reports and clears reach the writer in order.
-  def handle_cast({:running_model, key, generation, pid, sid, report}, state) do
+  def handle_cast({:running_model, key, generation, pid, sid, report, observed_at}, state) do
     case state.adapters[key] do
       %{pid: ^pid, generation: ^generation} ->
-        Tightbeam.RunningModel.report(state.running_model, key, generation, sid, report)
+        Tightbeam.RunningModel.report(state.running_model, key, generation, sid, report, observed_at)
 
       _ ->
         :ok
@@ -1600,6 +1640,9 @@ defmodule Tightbeam.AdapterCoordinator do
             state = put_adapter(state, key, entry)
             {:noreply, start_adapter_unfenced(key, entry, state, opts)}
 
+          {:error, %{code: "credential_writer_busy"} = refusal} ->
+            {:noreply, finish_readiness(state, key, {:error, {:launch_refused, refusal}})}
+
           {:error, refusal} ->
             state =
               retry_open_circuit_after_failure(
@@ -1692,6 +1735,10 @@ defmodule Tightbeam.AdapterCoordinator do
     adapter_context = state.adapter_context
     db = state.db
 
+    writer_deadline =
+      System.monotonic_time(:millisecond) +
+        min(8_000, max_readiness_writer_wait(state.readiness_timeout_ms))
+
     {task, monitor} =
       spawn_monitor(fn ->
         result =
@@ -1704,7 +1751,7 @@ defmodule Tightbeam.AdapterCoordinator do
 
                 opts =
                   if Keyword.has_key?(opts, :process_identity_dir),
-                    do: Tightbeam.HarnessProcess.prepare_launch(opts, db, key),
+                    do: Tightbeam.HarnessProcess.prepare_launch(opts, db, key, writer_deadline),
                     else: opts
 
                 {:ok, opts, normalize_context(resolved_context)}
@@ -1717,7 +1764,7 @@ defmodule Tightbeam.AdapterCoordinator do
 
                 opts =
                   if Keyword.has_key?(opts, :process_identity_dir),
-                    do: Tightbeam.HarnessProcess.prepare_launch(opts, db, key),
+                    do: Tightbeam.HarnessProcess.prepare_launch(opts, db, key, writer_deadline),
                     else: opts
 
                 {:ok, opts, normalize_context(resolved_context)}
@@ -1725,6 +1772,13 @@ defmodule Tightbeam.AdapterCoordinator do
           rescue
             error ->
               {:error, %{code: "adapter_readiness_failed", message: Exception.message(error)}}
+          catch
+            :credential_writer_busy ->
+              {:error,
+               %{
+                 code: "credential_writer_busy",
+                 message: "The account credential writer is busy. Retry checkout."
+               }}
           end
 
         send(owner, {:adapter_readiness_result, key, generation, token, self(), result})
@@ -1745,6 +1799,9 @@ defmodule Tightbeam.AdapterCoordinator do
     state = put_adapter(state, key, entry)
     if from, do: add_waiter(key, from, state), else: state
   end
+
+  defp max_readiness_writer_wait(:infinity), do: 8_000
+  defp max_readiness_writer_wait(timeout_ms), do: max(timeout_ms - 100, 0)
 
   defp replace_pending_readiness(key, entry, state, context, from) do
     waiters = live_waiters(entry.waiters)
@@ -1850,7 +1907,8 @@ defmodule Tightbeam.AdapterCoordinator do
       opts
       |> Keyword.put(:connection_generation, generation)
       |> Keyword.put(:on_running_model, fn sid, report ->
-        GenServer.cast(coordinator, {:running_model, key, generation, self(), sid, report})
+        observed_at = Tightbeam.RunningModel.observation_stamp()
+        GenServer.cast(coordinator, {:running_model, key, generation, self(), sid, report, observed_at})
       end)
       |> Keyword.put(:on_ready, fn ->
         send(coordinator, {:adapter_ready, key, self(), generation, token})

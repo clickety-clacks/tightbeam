@@ -1165,6 +1165,9 @@ defmodule Tightbeam.Ledger do
            FROM sessions INNER JOIN account_serving AS serving
              ON sessions.harness = serving.harness AND sessions.host = serving.host
            LEFT JOIN provider_accounts AS account ON account.id = serving.accountId
+           LEFT JOIN account_reset_trials AS trial ON trial.accountId = account.id
+           LEFT JOIN harness_park_fences AS fence
+             ON fence.adapterKey = serving.harness || ':shared@' || serving.host
            WHERE sessions.sessionKey = ?1
            """,
            [session_key]
@@ -1175,8 +1178,8 @@ defmodule Tightbeam.Ledger do
     end
   end
 
-  defp put_claim_account(turn, {id, slot}),
-    do: Map.merge(turn, %{account_id: id, account_slot: slot})
+  defp put_claim_account(turn, {id, slot, signed_in_at}),
+    do: Map.merge(turn, %{account_id: id, account_slot: slot, account_signed_in_at: signed_in_at})
 
   defp put_claim_account(turn, _route), do: turn
 
@@ -2114,6 +2117,16 @@ defmodule Tightbeam.Ledger do
   defp append_terminal_in_txn(txn, seq, terminal, opts) do
     opts = Map.new(opts)
     detail = %{v: 1, status: terminal}
+
+    if opts[:provider_accounts_enabled] == true or
+         (terminal == "failed_unknown" and Tightbeam.RateLimitReset.account_trials_available?(txn)) do
+      Tightbeam.RateLimitReset.finish_account_trial_in_txn(
+        txn,
+        seq,
+        terminal == "delivered",
+        System.system_time(:millisecond)
+      )
+    end
 
     detail =
       case Map.get(opts, :prewrite_evidence) do
