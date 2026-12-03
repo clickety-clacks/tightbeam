@@ -484,7 +484,12 @@ defmodule Tightbeam.RecognitionRetryTest do
 
     assert_receive :miss_recognized
     assert Tightbeam.SchedulerMisses.count() >= before + 1
-    assert log =~ "loop=recognition record=#{pending.id}"
+    # The overdue row is named by an opaque reference to its id.
+    reference =
+      "ref:" <>
+        binary_part(Base.encode16(:crypto.hash(:sha256, pending.id), case: :lower), 0, 16)
+
+    assert log =~ "loop=recognition record=#{reference}"
     assert {:ok, []} = DB.query(db, "SELECT id FROM pending_recognition")
   end
 
