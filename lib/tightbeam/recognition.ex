@@ -554,8 +554,21 @@ defmodule Tightbeam.Recognition do
 
     outcome =
       case Task.yield(task, DB.call_timeout()) || Task.shutdown(task, :brutal_kill) do
-        {:ok, result} -> result
-        _ -> {:error, %DB.DeadlineExceeded{}}
+        {:ok, result} ->
+          result
+
+        # The handler's process ended without replying, for example by exiting
+        # normally: report how, not a timeout.
+        {:exit, reason} ->
+          {:error,
+           %Failure{
+             code: "task-exit",
+             cause: Failure.tag(reason),
+             message: "recognition task exited"
+           }}
+
+        nil ->
+          {:error, %DB.DeadlineExceeded{}}
       end
 
     case outcome do
@@ -573,8 +586,14 @@ defmodule Tightbeam.Recognition do
       {:ok, {:defer_until, when_ms}} when is_integer(when_ms) ->
         park(db, &defer_in_txn(&1, id, when_ms))
 
-      {:ok, _other} ->
-        {:error, DB.Error.exception(message: "recognition replay returned an unknown outcome")}
+      # Only the outcome's tag is kept; its value can carry the row's facts.
+      {:ok, other} ->
+        {:error,
+         %Failure{
+           code: "unknown-outcome",
+           cause: Failure.tag(other),
+           message: "recognition replay returned an unknown outcome"
+         }}
 
       {:error, _} = error ->
         error

@@ -160,6 +160,63 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
     assert [[1, _kind, nil, "recognition", "task-exit:normal"]] = failure(ctx, id)
   end
 
+  describe "a handler run outside a transaction" do
+    test "ending normally without replying is not reported as a timeout", ctx do
+      {:ok, _} = DB.query(ctx.db, "UPDATE recognition_script SET outcome='exit-normal'")
+      id = owe_run(ctx, "run-exit")
+      source = Failure.digest("src", ~s(test-run:"run-exit"))
+      retry_now(ctx)
+
+      assert [[1, "test-script-run", ^source, "recognition", "task-exit:normal"]] =
+               failure(ctx, id)
+
+      assert_logged(
+        "pending recognition failed; id=#{ref(id)} kind=test-script-run source=#{source} " <>
+          "attempt=1 flagged=0 class=recognition code=task-exit:normal"
+      )
+    end
+
+    test "returning an unexpected outcome keeps its tag and none of its value", ctx do
+      secret = @secret
+      {:ok, _} = DB.query(ctx.db, "UPDATE recognition_script SET outcome='unknown-facts'")
+      id = owe_run(ctx, secret)
+      source = Failure.digest("src", ~s(test-run:"#{secret}"))
+      retry_now(ctx)
+
+      assert [[1, "test-script-run", ^source, "recognition", "unknown-outcome:error"]] =
+               failure(ctx, id)
+
+      log = logged()
+
+      assert log =~
+               "pending recognition failed; id=#{ref(id)} kind=test-script-run source=#{source} " <>
+                 "attempt=1 flagged=0 class=recognition code=unknown-outcome:error"
+
+      refute log =~ secret
+      {:ok, rows} = DB.query(ctx.db, "SELECT * FROM pending_recognition_failures")
+      refute inspect(rows) =~ secret
+    end
+
+    test "outlasting the deadline is still reported as a deadline", ctx do
+      previous = Application.fetch_env(:tightbeam, :db_call_timeout_ms)
+      Application.put_env(:tightbeam, :db_call_timeout_ms, 1_000)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, value} -> Application.put_env(:tightbeam, :db_call_timeout_ms, value)
+          :error -> Application.delete_env(:tightbeam, :db_call_timeout_ms)
+        end
+      end)
+
+      {:ok, _} = DB.query(ctx.db, "UPDATE recognition_script SET outcome='hang'")
+      id = owe_run(ctx, "run-hang")
+      retry_now(ctx)
+
+      assert [[1, "test-script-run", _source, "Tightbeam.DB.DeadlineExceeded", _code]] =
+               failure(ctx, id)
+    end
+  end
+
   test "a closure from a changed build says so", ctx do
     id = owe_closure(ctx, fn _txn, result -> result end)
 
@@ -511,6 +568,15 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
     {:ok, %Recognition.Pending{id: id}} =
       DB.transaction(ctx.db, fn txn ->
         Recognition.record(txn, Script, %{mark: mark}, [], next_at: 0)
+      end)
+
+    id
+  end
+
+  defp owe_run(ctx, mark) do
+    {:ok, %Recognition.Pending{id: id}} =
+      DB.transaction(ctx.db, fn txn ->
+        Recognition.record(txn, Tightbeam.RecognitionScriptRunKind, %{mark: mark}, [], next_at: 0)
       end)
 
     id
