@@ -1744,7 +1744,7 @@ fn opens_entry(line: &str, command: &str) -> bool {
     })
 }
 
-const BOOLEAN_FLAGS: &[&str] = &[
+pub(crate) const BOOLEAN_FLAGS: &[&str] = &[
     "no-notices",
     "abort",
     "admin",

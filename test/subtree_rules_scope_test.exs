@@ -791,6 +791,48 @@ defmodule Tightbeam.SubtreeRulesScopeTest do
       :ok
     end
 
+    test "a saved row-commit notice follows its role scope and the subtree flag", ctx do
+      toml = """
+      [[rule]]
+      name = "saved-close-notice"
+      verb = "work-item-close"
+      edges = ["row-commit"]
+      effect = "notice"
+      text = "notify the role holder when work closes"
+      archetypes = ["*"]
+      deny_when = [{ fact = "work_item.state", op = "eq", value = "closed" }]
+
+      [rule.notice]
+      target_session = "{anchor_session}"
+      prompt = "Closed {work_item_id}."
+      idempotency_key = "close:{work_item_id}"
+      """
+
+      assert %{rules: [%{name: "saved-close-notice", revision: revision}]} =
+               saved_call(ctx, "rule-set", "lead", %{role: "team:alpha", toml: toml})
+
+      verb = "work-item-close"
+
+      for {id, delivery_owner, enabled} <- [
+            {"wi-close-member", "member", true},
+            {"wi-close-outsider", "outsider", true},
+            {"wi-close-disabled", "member", false}
+          ] do
+        Application.put_env(:tightbeam, :subtree_rules, enabled)
+        seed_work_item!(ctx.db, id, delivery_owner, nil)
+
+        assert %{ok: true, workItem: %{state: "closed"}} =
+                 Tightbeam.WorkItems.__handle__(ctx.db, verb, user_call(verb, id))
+      end
+
+      assert {:ok, [["lead", "Closed wi-close-member.", "pending", 1]]} =
+               DB.query(
+                 ctx.db,
+                 "SELECT sessionKey,prompt,state,summon FROM wakes WHERE origin=?1",
+                 ["remedy:saved:team:alpha/saved-close-notice@#{revision}"]
+               )
+    end
+
     test "saves atomically, applies immediately, and keeps revision history", ctx do
       seed_work_item!(ctx.db, "wi-member", "member", nil)
       seed_work_item!(ctx.db, "wi-outsider", "outsider", nil)
@@ -987,11 +1029,12 @@ defmodule Tightbeam.SubtreeRulesScopeTest do
 
         assert {:ok,
                 [
-                  ["lead", "Review the new work, lead.", ^revision],
-                  ["lead", "Review the new work, lead.", ^second_revision]
+                  ["lead", "Review the new work, lead.", 3_601_000, "pending", ^revision],
+                  ["lead", "Review the new work, lead.", 3_601_000, "pending", ^second_revision]
                 ]} =
                  DB.query(ctx.db, """
-                 SELECT w.sessionKey,w.prompt,json_extract(a.plan,'$.provenance.saved_rule_revision')
+                 SELECT w.sessionKey,w.prompt,w.dueAt,w.state,
+                        json_extract(a.plan,'$.provenance.saved_rule_revision')
                  FROM row_reaction_actions a
                  JOIN wakes w ON w.wakeId=json_extract(a.result,'$.wake_id')
                  ORDER BY json_extract(a.plan,'$.provenance.saved_rule_revision')
@@ -1021,12 +1064,13 @@ defmodule Tightbeam.SubtreeRulesScopeTest do
         )
       end)
 
-      assert {:ok, [[wake_id, ^revision, ^hash]]} =
+      assert {:ok, [[wake_id, "lead", "scoped notice", 3_601_000, "pending", ^revision, ^hash]]} =
                DB.query(ctx.db, """
-               SELECT json_extract(result,'$.wake_id'),
-                      json_extract(plan,'$.provenance.saved_rule_revision'),
-                      json_extract(plan,'$.provenance.content_sha256')
-               FROM row_reaction_actions
+               SELECT w.wakeId,w.sessionKey,w.prompt,w.dueAt,w.state,
+                      json_extract(a.plan,'$.provenance.saved_rule_revision'),
+                      json_extract(a.plan,'$.provenance.content_sha256')
+               FROM row_reaction_actions a
+               JOIN wakes w ON w.wakeId=json_extract(a.result,'$.wake_id')
                """)
 
       assert %{withdrawn_revision: ^revision} =

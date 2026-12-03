@@ -66,6 +66,41 @@ defmodule Tightbeam.ApplicationDefaultsTest do
     refute updated.default_model == Harness.module!(:claude).default_model()
   end
 
+  test "Doctor reports the startup model for the sole onboarded harness", %{base: base} do
+    onboard!(base, :openai)
+    installed = [:claude, :codex]
+
+    assert Mix.Tasks.Tightbeam.Doctor.boot_defaults(base, installed) ==
+             Tightbeam.Application.apply_installed_defaults(config(base), installed)
+  end
+
+  test "Doctor and runtime share all fields of the configured default model", %{base: base} do
+    settings = %{
+      "TIGHTBEAM_DEFAULT_MODEL" => "fixture-model",
+      "TIGHTBEAM_DEFAULT_EFFORT" => "high",
+      "TIGHTBEAM_DEFAULT_CONTEXT" => "1m"
+    }
+
+    for {name, value} <- settings do
+      original = System.get_env(name)
+      System.put_env(name, value)
+
+      on_exit(fn ->
+        if original, do: System.put_env(name, original), else: System.delete_env(name)
+      end)
+    end
+
+    runtime = Config.Reader.read!("config/runtime.exs", env: :prod, target: :host)
+    model = get_in(runtime, [:tightbeam, :default_model])
+    Application.put_env(:tightbeam, :default_model, model)
+    installed = [:codex]
+
+    assert model == Model.new("fixture-model", effort: "high", context: "1m")
+
+    assert Mix.Tasks.Tightbeam.Doctor.boot_defaults(base, installed) ==
+             Tightbeam.Application.apply_installed_defaults(config(base), installed)
+  end
+
   test "the sole-onboarded derivation is logged conspicuously and names the available harness", %{
     base: base
   } do

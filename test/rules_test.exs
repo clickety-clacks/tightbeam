@@ -519,7 +519,7 @@ defmodule Tightbeam.RulesTest do
       Devices.pair(ctx.db, %{device_id: "d1", claimed_name: "Carla", platform: nil, model: nil})
 
     {:pending, _} =
-      Devices.pair(ctx.db, %{device_id: "d2", claimed_name: "Carla", platform: nil, model: nil})
+      Devices.pair(ctx.db, %{device_id: "d2", claimed_name: "Nora", platform: nil, model: nil})
 
     active = session(ctx.db, "active", "carla")
     retired = session(ctx.db, "retired", "nora")
@@ -2301,6 +2301,8 @@ defmodule Tightbeam.RulesTest do
 
     Rules.load!(ctx.base_dir, Map.keys(ctx.handlers))
 
+    earliest_due = System.system_time(:millisecond)
+
     request =
       Escalation.operator_ask(
         ctx.db,
@@ -2318,6 +2320,14 @@ defmodule Tightbeam.RulesTest do
     assert wake.session_key == recipient.session_key
     assert wake.prompt == "Investigate decision #{request.id}"
     assert wake.origin == "remedy:filing-notice"
+    assert wake.summon
+    assert wake.due_at in earliest_due..System.system_time(:millisecond)
+
+    digest =
+      :crypto.hash(:sha256, "filing-notice\0" <> request.id)
+      |> Base.encode16(case: :lower)
+
+    assert wake.wake_id == "w_rule_" <> digest
 
     assert {:ok, [[fact_id]]} =
              DB.query(ctx.db, "SELECT id FROM condition_facts WHERE scope=?1", [request.id])
@@ -2389,6 +2399,172 @@ defmodule Tightbeam.RulesTest do
              )
 
     assert same_wake.wake_id == wake.wake_id
+
+    scheduler = start_rule_notice_scheduler(ctx.db)
+    assert :ok = Wakes.fire_due(scheduler)
+    _ = Tightbeam.NoticeBatcher.recover(ctx.db, System.system_time(:millisecond) + 60_000)
+    assert {:ok, :ok} = DB.transaction(ctx.db, &Wakes.row_commit_in_txn(&1, [transition]))
+    assert :ok = Wakes.fire_due(scheduler)
+    assert_single_rule_notice_delivery(ctx.db, wake)
+  end
+
+  test "an older pending filing notice delivers once under its original identity", ctx do
+    owner = "example-owner"
+
+    assert {:ok, []} =
+             DB.query(ctx.db, "INSERT INTO users (userId,isAdmin,createdAt) VALUES (?1,0,1)", [
+               owner
+             ])
+
+    raiser = session(ctx.db, "filing-source", owner)
+    recipient = session(ctx.db, "filing-target", owner)
+
+    request =
+      Escalation.operator_ask(
+        ctx.db,
+        operator_ask_call(ctx.db, raiser.session_key, %{question: "Original request?"})
+      )
+
+    assert {:ok, [[fact_id]]} =
+             DB.query(ctx.db, "SELECT id FROM condition_facts WHERE scope=?1", [request.id])
+
+    digest =
+      :crypto.hash(:sha256, "filing-brief\0" <> request.id)
+      |> Base.encode16(case: :lower)
+
+    wake_id = "w_rule_" <> digest
+    target = recipient.session_key
+    prompt = "Brief #{request.id}"
+
+    Wakes.schedule(ctx.db, %{
+      wake_id: wake_id,
+      session_key: target,
+      origin: "remedy:filing-brief",
+      due_at: System.system_time(:millisecond) - 60_000,
+      prompt: prompt,
+      summon: true
+    })
+
+    assert %{state: "pending", due_at: original_due} = wake = Wakes.get(ctx.db, wake_id)
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               ctx.db,
+               """
+               SELECT COUNT(*) FROM row_reaction_actions
+               WHERE json_extract(result,'$.wake_id')=?1
+                  OR json_extract(result,'$.scheduled_wake_id')=?1
+               """,
+               [wake_id]
+             )
+
+    put_raw(ctx, """
+    [[rule]]
+    name = "filing-brief"
+    verb = "condition"
+    edges = ["row-commit"]
+    effect = "notice"
+    text = "brief a decision request"
+    deny_when = [{ fact = "condition_fact.kind", op = "eq", value = "decision-request-filed" }]
+
+    [rule.notice]
+    target_session = "#{target}"
+    prompt = "Brief {decision_request_id}"
+    """)
+
+    Rules.load!(ctx.base_dir, Map.keys(ctx.handlers))
+
+    transition = %{
+      verb: "condition",
+      domain: "condition_fact",
+      row_id: fact_id,
+      owner_user_id: owner,
+      principal: "session:#{raiser.session_key}",
+      bindings: %{
+        conditionKind: "decision-request-filed",
+        conditionScope: request.id,
+        conditionFactId: fact_id,
+        decisionRequestId: request.id
+      },
+      field: %{name: "id", old: nil, new: fact_id}
+    }
+
+    assert {:ok, :ok} = DB.transaction(ctx.db, &Wakes.row_commit_in_txn(&1, [transition]))
+
+    assert %{
+             wake_id: ^wake_id,
+             state: "pending",
+             session_key: ^target,
+             prompt: ^prompt,
+             due_at: ^original_due
+           } = Wakes.get(ctx.db, wake_id)
+
+    scheduler = start_rule_notice_scheduler(ctx.db)
+    assert :ok = Wakes.fire_due(scheduler)
+    _ = Tightbeam.NoticeBatcher.recover(ctx.db, System.system_time(:millisecond) + 60_000)
+    assert_single_rule_notice_delivery(ctx.db, wake)
+
+    assert {:ok, :ok} = DB.transaction(ctx.db, &Wakes.row_commit_in_txn(&1, [transition]))
+    assert :ok = Wakes.fire_due(scheduler)
+    assert_single_rule_notice_delivery(ctx.db, wake)
+  end
+
+  defp start_rule_notice_scheduler(db) do
+    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
+    start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
+
+    start_supervised!(
+      {Wakes,
+       db: db,
+       name: :filing_rule_notice_scheduler,
+       tick_ms: 60_000,
+       deliver: fn wake ->
+         {:ok, result} =
+           DB.transaction(db, fn txn ->
+             Gateway.deliver_prompt_in_txn(txn, wake.session_key, wake.origin, wake.prompt,
+               wake_id: wake.wake_id,
+               sender: wake.origin,
+               target_gate: wake,
+               fire_wake_in_txn: true
+             )
+           end)
+
+         case result do
+           {:staged, _} -> result
+           other -> Gateway.complete_delivery(db, other)
+         end
+       end}
+    )
+  end
+
+  defp assert_single_rule_notice_delivery(db, wake) do
+    %{wake_id: id, session_key: target, prompt: prompt, due_at: due_at} = wake
+
+    assert {:ok, [[^id, ^target, ^prompt, ^due_at, "fired", seq]]} =
+             DB.query(
+               db,
+               """
+               SELECT wakeId, sessionKey, prompt, dueAt, state, deliveredTurnSeq
+               FROM wakes WHERE origin=?1
+               """,
+               [wake.origin]
+             )
+
+    assert is_integer(seq)
+
+    assert {:ok, [[^seq, ^target]]} =
+             DB.query(
+               db,
+               """
+               SELECT seq, sessionKey FROM turns
+               WHERE wakeId=?1 OR wakeId IN (
+                 SELECT b.deliveryWakeId FROM notice_batch_members m
+                 JOIN notice_batches b ON b.batchId=m.batchId
+                 WHERE m.sourceWakeId=?1 AND b.state='delivered'
+               )
+               """,
+               [id]
+             )
   end
 
   test "refused operator ask does not publish a fabricated supersession", ctx do

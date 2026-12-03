@@ -24,7 +24,7 @@ defmodule Tightbeam.Wire.RouterTest do
   }
 
   alias Tightbeam.Firehose.Hub
-  alias Tightbeam.Wire.Router
+  alias Tightbeam.Wire.{CommandContract, Router}
   alias Tightbeam.TestSupport.DBFailureReportingFixture
 
   # Reads reach the real database; every write transaction is refused the way
@@ -1059,6 +1059,149 @@ defmodule Tightbeam.Wire.RouterTest do
 
     assert %{"result" => %{"since" => 1000, "until" => 2000, "prods" => []}} =
              JSON.decode!(response.resp_body)
+  end
+
+  test "each described wire command matches the router, handler table and CLI fixture", ctx do
+    attributes = Router.__info__(:attributes)
+    agent_verbs = persisted_list(attributes, :agent_verbs)
+    read_marker_verbs = persisted_list(attributes, :read_marker_verbs)
+
+    untargeted =
+      persisted_list(attributes, :non_target_verbs) ++ persisted_list(attributes, :people_verbs)
+
+    param_keys = persisted_map(attributes, :param_keys)
+    aliases = persisted_map(attributes, :param_aliases)
+    substrate_only = persisted_map(attributes, :substrate_only_params)
+    effects = Gateway.handler_effects(%{db: ctx.db, base_dir: ctx.base_dir})
+    fixture_verbs = cli_dispatch_fixture() |> Map.keys()
+
+    commands = CommandContract.commands()
+    assert map_size(commands) > 0
+
+    for {verb, command} <- commands do
+      assert :session in command.callers == verb in agent_verbs,
+             "#{verb}: session callers disagree with the router allow-list"
+
+      assert :organization in command.callers == verb in (agent_verbs ++ read_marker_verbs),
+             "#{verb}: organization callers disagree with the router allow-list"
+
+      assert :device in command.callers == verb in read_marker_verbs,
+             "#{verb}: device callers disagree with the router allow-list"
+
+      assert command.target == :none == verb in untargeted,
+             "#{verb}: target disagrees with the router's untargeted verbs"
+
+      described_keys =
+        command.params |> Map.values() |> MapSet.new(&CommandContract.router_key(&1.wire))
+
+      assert MapSet.new(Map.keys(Map.fetch!(param_keys, verb))) == described_keys,
+             "#{verb}: parameters disagree with the router's parameter keys"
+
+      for param <- Map.values(command.params) do
+        router_atom =
+          Map.fetch!(param_keys, verb) |> Map.fetch!(CommandContract.router_key(param.wire))
+
+        handler = aliases |> Map.get(verb, %{}) |> Map.get(router_atom, router_atom)
+
+        assert handler == param.handler, "#{verb}.#{param.wire}: handler key disagrees"
+
+        assert router_atom in Map.get(substrate_only, verb, []) == param.substrate_only,
+               "#{verb}.#{param.wire}: substrate-only disagrees"
+      end
+
+      assert Map.fetch!(effects, verb) == command.effects,
+             "#{verb}: effects disagree with the gateway handler table"
+
+      assert command.surface == :cli == verb in fixture_verbs,
+             "#{verb}: surface disagrees with the CLI dispatch fixture"
+    end
+  end
+
+  test "each described wire command round-trips through agent dispatch as described", ctx do
+    parent = self()
+    session = create_session(ctx.db, "described-command-caller", ctx.device.user_id)
+
+    for {verb, command} <- CommandContract.commands() do
+      # Targeted commands bring their own round trip when the first one is described.
+      assert command.target == :none, "#{verb}: extend this round trip for typed targets"
+
+      handlers =
+        Map.put(ctx.opts[:handlers], verb, fn call ->
+          send(parent, {:described_call, call.verb, call.params})
+          %{}
+        end)
+
+      ctx = %{ctx | opts: Keyword.put(ctx.opts, :handlers, handlers)}
+
+      for {params, expected} <- described_param_choices(command) do
+        response = dispatch_cli(ctx, session.cli_token, %{verb: verb, params: params})
+        assert response.status == 200, "#{verb} #{inspect(params)}: #{response.resp_body}"
+        assert_receive {:described_call, ^verb, ^expected}
+
+        if :organization in command.callers do
+          response =
+            dispatch_cli(ctx, "tbc_test", %{verb: verb, asProcess: "contract", params: params})
+
+          assert response.status == 200, "#{verb} as process: #{response.resp_body}"
+          assert_receive {:described_call, ^verb, ^expected}
+        end
+
+        response =
+          dispatch_cli(ctx, session.cli_token, %{
+            verb: verb,
+            sessionKey: session.session_key,
+            params: params
+          })
+
+        assert response.status == 400
+        assert JSON.decode!(response.resp_body)["error"]["message"] =~ "takes no typed target"
+
+        unless :device in command.callers do
+          response = dispatch_cli(ctx, ctx.device.token, %{verb: verb, params: params})
+          assert response.status == 401
+        end
+
+        refute_receive {:described_call, _, _}
+      end
+    end
+  end
+
+  # One parameter map per exactlyOne choice, each with every required parameter,
+  # paired with the handler map the router should deliver.
+  defp described_param_choices(command) do
+    callable = command.params |> Map.values() |> Enum.reject(& &1.substrate_only)
+    required = Enum.filter(callable, & &1.required)
+
+    choices =
+      Enum.reduce(command.exactly_one, [[]], fn group, acc ->
+        for chosen <- acc, wire <- group, do: [Map.fetch!(command.params, wire) | chosen]
+      end)
+
+    for chosen <- choices do
+      sent = Map.new(required ++ chosen, &{&1.wire, described_sample(&1.type)})
+      {sent, Map.new(required ++ chosen, &{&1.handler, described_sample(&1.type)})}
+    end
+  end
+
+  defp described_sample(:string), do: "fixture"
+  defp described_sample(:boolean), do: true
+  defp described_sample(:integer), do: 1
+  defp described_sample(:object), do: %{"fixture" => true}
+  defp described_sample(:array), do: ["fixture"]
+
+  defp persisted_list(attributes, name), do: attributes |> Keyword.fetch!(name) |> List.flatten()
+
+  defp persisted_map(attributes, name) do
+    case Keyword.fetch!(attributes, name) do
+      [map] when is_map(map) -> map
+      map when is_map(map) -> map
+    end
+  end
+
+  defp cli_dispatch_fixture do
+    Path.expand("fixtures/cli_dispatch_contract.json", __DIR__)
+    |> File.read!()
+    |> JSON.decode!()
   end
 
   defp cli_dispatch_verbs do
@@ -3626,7 +3769,7 @@ defmodule Tightbeam.Wire.RouterTest do
     {:pending, _device} =
       Devices.pair(ctx.db, %{
         device_id: "nora-device",
-        claimed_name: "Carla",
+        claimed_name: "Nora",
         platform: nil,
         model: nil
       })
@@ -4183,7 +4326,7 @@ defmodule Tightbeam.Wire.RouterTest do
     {:pending, _device} =
       Devices.pair(ctx.db, %{
         device_id: device_id,
-        claimed_name: "Carla",
+        claimed_name: "Nora",
         platform: nil,
         model: nil
       })

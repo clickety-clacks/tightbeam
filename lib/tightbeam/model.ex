@@ -26,6 +26,17 @@ defmodule Tightbeam.Model do
   variants differently renders at its own seam instead.
   """
 
+  @doc "Read an explicit startup model selection from its environment fields."
+  @spec default_from_env() :: t() | nil
+  def default_from_env do
+    if family = System.get_env("TIGHTBEAM_DEFAULT_MODEL") do
+      new(family,
+        effort: System.get_env("TIGHTBEAM_DEFAULT_EFFORT"),
+        context: System.get_env("TIGHTBEAM_DEFAULT_CONTEXT")
+      )
+    end
+  end
+
   @enforce_keys [:family]
   defstruct [:family, :effort, :context]
 

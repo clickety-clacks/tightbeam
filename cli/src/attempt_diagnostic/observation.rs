@@ -20,6 +20,7 @@ pub(crate) enum FailureFact {
     RefusedBeforeExchange,
     ConnectDeadlineBeforeExchange,
     RequestDeadlineAfterConnect,
+    RequestDeadlineAtUnknownPhase,
     ResetAfterConnect,
     OtherAfterConnect,
 }
@@ -58,7 +59,13 @@ impl FailureFact {
         use ureq::{ErrorKind, TransportPhase as Phase, TransportRoute as Route};
 
         match evidence.phase {
-            Phase::Resolve if error_kind == ErrorKind::Dns => Self::DnsBeforeExchange,
+            Phase::Resolve if error_kind == ErrorKind::Dns => {
+                if io_kind == Some(Io::TimedOut) {
+                    Self::ConnectDeadlineBeforeExchange
+                } else {
+                    Self::DnsBeforeExchange
+                }
+            }
             Phase::Connect => match io_kind {
                 Some(Io::ConnectionRefused) => Self::RefusedBeforeExchange,
                 Some(Io::TimedOut) => Self::ConnectDeadlineBeforeExchange,
@@ -109,23 +116,15 @@ pub(crate) enum EffectContract {
 
 pub(crate) struct IdUnavailable;
 
-/// The caller passes the SAME override given to the fresh gateway Agent. The
-/// pinned ureq2.12.1 Agent default is 30s connect and no whole-request timeout.
-/// Recording those resolved budgets does not change the transport settings.
+/// Use the same resolved budgets as the gateway Agent.
 pub(crate) fn begin_gateway_attempt(
     context: Option<super::command_context::CommandContext>,
     method: &str,
     path: &str,
-    timeout: Option<Duration>,
+    budget: crate::dispatch::GatewayBudget,
 ) -> Option<Attempt> {
     let (operation, effect) = context?.metadata_for_request(method, path)?;
-    Attempt::begin(
-        operation,
-        effect,
-        Some(timeout.unwrap_or(Duration::from_secs(30))),
-        timeout,
-    )
-    .ok()
+    Attempt::begin(operation, effect, Some(budget.connect()), budget.request()).ok()
 }
 
 /// Metadata allocation failure leaves the original request/error path intact.
@@ -141,7 +140,8 @@ pub(crate) fn attach_request_id(
     }
 }
 
-/// Neither Clone nor Copy: only the actual worker owns completion.
+/// Neither Clone nor Copy. Dispatch shares read access during response decoding
+/// and claims completion once through its attempt slot.
 pub(crate) struct Attempt {
     request_id: RequestId,
     operation: TransportOperation,
@@ -229,11 +229,11 @@ impl Attempt {
 
     /// A fully read exchange (including a refusal or malformed JSON body) is
     /// not a CLI transport failure. Use complete_response for a read HTTP body.
-    pub(crate) fn complete(self) -> CompletedAttempt {
+    pub(crate) fn complete(&self) -> CompletedAttempt {
         CompletedAttempt {
-            request_id: self.request_id,
+            request_id: self.request_id.clone(),
             operation: self.operation,
-            listener_generation: self.listener_generation,
+            listener_generation: self.listener_generation.clone(),
             diagnostic: None,
             receipt: ReceiptAvailability::NotApplicable,
         }
@@ -242,7 +242,7 @@ impl Attempt {
     /// Inspect only the known A timeout envelope, without changing or retaining
     /// it. The renderer still receives the original body. Unknown/mismatched
     /// shapes stay generic; completed HTTP refusals never append a receipt.
-    pub(crate) fn complete_response(self, status: u16, encoded: &str) -> CompletedAttempt {
+    pub(crate) fn complete_response(&self, status: u16, encoded: &str) -> CompletedAttempt {
         let diagnostic = self.correlated_db_timeout(status, encoded);
         let mut completed = self.complete();
         completed.diagnostic = diagnostic;
@@ -343,11 +343,15 @@ impl Attempt {
         })
     }
 
-    pub(crate) fn fail_transport(self, error: &ureq::Transport, base: &Path) -> CompletedAttempt {
+    pub(crate) fn fail_transport(&self, error: &ureq::Transport, base: &Path) -> CompletedAttempt {
         self.fail(FailureFact::from_transport(error), base)
     }
 
-    pub(crate) fn fail_body(self, error: &std::io::Error, base: &Path) -> CompletedAttempt {
+    pub(crate) fn fail_deadline(&self, base: &Path) -> CompletedAttempt {
+        self.fail(FailureFact::RequestDeadlineAtUnknownPhase, base)
+    }
+
+    pub(crate) fn fail_body(&self, error: &std::io::Error, base: &Path) -> CompletedAttempt {
         let fact = if self.headers_observed {
             FailureFact::after_connect(Some(error.kind()))
         } else {
@@ -358,7 +362,7 @@ impl Attempt {
 
     /// Consume once and attempt one append. This never owns or transforms the
     /// request's Result/error: the caller retains it for the fidelity renderer.
-    fn fail(self, fact: FailureFact, base: &Path) -> CompletedAttempt {
+    fn fail(&self, fact: FailureFact, base: &Path) -> CompletedAttempt {
         let elapsed_ms = millis(self.started.elapsed());
         let effect = match self.effect {
             EffectContract::Unknown => None,
@@ -423,7 +427,8 @@ impl Attempt {
                     )
                 })
             }
-            FailureFact::RequestDeadlineAfterConnect => {
+            FailureFact::RequestDeadlineAfterConnect
+            | FailureFact::RequestDeadlineAtUnknownPhase => {
                 self.request_budget.and_then(millis).and_then(|budget_ms| {
                     uncertain(
                         AttemptCause::RequestTimeout,
@@ -460,7 +465,7 @@ impl Attempt {
         let listener_generation = if before_exchange {
             None
         } else {
-            self.listener_generation
+            self.listener_generation.clone()
         };
         let record = receipt_record(
             &self.request_id,
@@ -476,7 +481,7 @@ impl Attempt {
             ReceiptAvailability::Unavailable
         };
         CompletedAttempt {
-            request_id: self.request_id,
+            request_id: self.request_id.clone(),
             operation: self.operation,
             listener_generation,
             diagnostic,
