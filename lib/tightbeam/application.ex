@@ -66,10 +66,12 @@ defmodule Tightbeam.Application do
 
   defp start_tree(config) do
     with {:ok, supervisor} <- Supervisor.start_link(children(config), root_opts()) do
+      {runtime_children, bind_owner} = Tightbeam.Gateway.runtime_after_preflight(config)
+
       {:ok, _pid} =
         Supervisor.start_child(
           supervisor,
-          runtime_child(Tightbeam.Gateway.children_after_preflight(config))
+          runtime_child(runtime_children, bind_owner)
         )
 
       # LAST, deliberately: Bandit's "Running ... (http)" has already been
@@ -194,22 +196,24 @@ defmodule Tightbeam.Application do
   end
 
   @doc false
-  def runtime_child(children) do
+  def runtime_child(children, bind_owner \\ fn -> :ok end) do
     %{
       id: Tightbeam.RuntimeSupervisor,
-      start:
-        {Supervisor, :start_link,
-         [
-           children,
-           [
-             strategy: :one_for_one,
-             name: Tightbeam.RuntimeSupervisor,
-             max_restarts: 50,
-             max_seconds: 30
-           ]
-         ]},
+      start: {__MODULE__, :start_runtime, [children, bind_owner]},
       type: :supervisor
     }
+  end
+
+  @doc false
+  def start_runtime(children, bind_owner) do
+    :ok = bind_owner.()
+
+    Supervisor.start_link(children,
+      strategy: :one_for_one,
+      name: Tightbeam.RuntimeSupervisor,
+      max_restarts: 50,
+      max_seconds: 30
+    )
   end
 
   @doc "Root supervisor options — rest_for_one with a tight restart budget."

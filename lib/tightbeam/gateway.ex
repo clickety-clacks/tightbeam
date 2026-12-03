@@ -173,11 +173,20 @@ defmodule Tightbeam.Gateway do
 
   @doc false
   @spec children_after_preflight(config()) :: [Supervisor.child_spec() | {module(), term()}]
-  def children_after_preflight(config),
+  def children_after_preflight(config) do
+    {children, _bind_owner} = runtime_after_preflight(config)
+    children
+  end
+
+  @doc false
+  @spec runtime_after_preflight(config()) ::
+          {[Supervisor.child_spec() | {module(), term()}], (-> :ok)}
+  def runtime_after_preflight(config),
     do: DB.startup_wait(fn -> build_children_after_preflight(config) end)
 
   defp build_children_after_preflight(config) do
     db = Map.get(config, :db, Tightbeam.DB)
+    owner = GenServer.whereis(db)
     # The handler and lane closures need the same DB that this composition
     # root admitted. `served_snapshot/4` uses it to read session-scoped state.
     blob_options =
@@ -350,6 +359,17 @@ defmodule Tightbeam.Gateway do
     # dormant through the remaining migrations and reconciliations above.
     :ok = Tightbeam.Recognition.activate(db)
 
+    # A rest-for-one restart reuses these child specs without recomposing the
+    # gateway. Establish the bindings for the replacement DB before it serves.
+    bind_owner = fn ->
+      if GenServer.whereis(db) != owner do
+        :ok = Tightbeam.FilingRemedy.install_handlers(db, handler_table)
+        :ok = Tightbeam.Recognition.activate(db)
+      end
+
+      :ok
+    end
+
     (credential_children(config, db) ++
        [
          {ModelCatalog,
@@ -438,6 +458,7 @@ defmodule Tightbeam.Gateway do
          )
        ])
     |> Enum.reject(&is_nil/1)
+    |> then(&{&1, bind_owner})
   end
 
   @doc """

@@ -30,6 +30,13 @@ defmodule Tightbeam.GatewayCrashPathsTest do
     assert output =~ "gateway recovery: guarded boot, peer service and reconciled original turn"
   end
 
+  @tag :tmp_dir
+  @tag timeout: 180_000
+  test "a replacement database owner completes a filing remedy once", %{tmp_dir: tmp} do
+    output = runtime_output!(tmp, "database-owner-restart")
+    assert output =~ "gateway recovery: replacement database owner completed one filing remedy"
+  end
+
   test "one deferred turn preserves the successful results of the same boot scan" do
     db = start_supervised!({DB, path: ":memory:", name: nil})
     :ok = ensure_all_schemas(db)
