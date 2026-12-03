@@ -3,10 +3,51 @@ defmodule Tightbeam.NoticeErrorDiagnosticsTest do
 
   import ExUnit.CaptureLog
 
-  alias Tightbeam.{DB, Model, NoticeAuthority, NoticeBatcher, Org, Projection, Schema, Wakes}
+  alias Tightbeam.{
+    DB,
+    EventLog,
+    Model,
+    NoticeAuthority,
+    NoticeBatcher,
+    Org,
+    Projection,
+    RuleRuntime,
+    SchedulerMisses,
+    Schema,
+    Wakes
+  }
+
   alias Tightbeam.DB.Txn
 
   @private_input "synthetic-secret-should-never-be-logged"
+
+  defmodule RefuseMissConfirmation do
+    use GenServer
+
+    def start_link({db, detail}), do: GenServer.start_link(__MODULE__, {db, detail})
+    def init(state), do: {:ok, state}
+
+    def handle_call(
+          {:db_call, _, {:query, "SELECT deliveredTurnSeq FROM wakes WHERE wakeId=?1", _}} =
+            request,
+          from,
+          state
+        ) do
+      handle_call(elem(request, 2), from, state)
+    end
+
+    def handle_call(
+          {:query, "SELECT deliveredTurnSeq FROM wakes WHERE wakeId=?1", _},
+          _from,
+          {_db, detail} = state
+        ) do
+      {:reply, {:error, %DB.Error{message: detail}}, state}
+    end
+
+    def handle_call(request, _from, {db, _detail} = state) do
+      {:reply, GenServer.call(db, request, 30_000), state}
+    end
+  end
 
   setup do
     db = start_supervised!({DB, path: ":memory:", name: nil})
@@ -147,6 +188,167 @@ defmodule Tightbeam.NoticeErrorDiagnosticsTest do
     assert %{state: "pending"} = Wakes.get(db, wake.wake_id)
   end
 
+  for {kind, message} <- [
+        {:returned, "ErlangError: message may contain input"},
+        {:exited, "exit: message may contain input"}
+      ] do
+    test "an internal consumer failure (#{kind}) leaves only the safe cause in both sinks", %{
+      db: db
+    } do
+      deliver = fn _wake ->
+        case unquote(kind) do
+          :returned -> {:error, {@private_input, :failed}}
+          :exited -> exit({@private_input, :failed})
+        end
+      end
+
+      scheduler = start_scheduler(db, internal_consumers: %{"failing" => deliver})
+      wake = schedule_due(db, "internal-failure", %{consumer: "failing"})
+
+      {:ok, log} = with_log(fn -> Wakes.fire_due(scheduler, 30_000) end)
+      assert log =~ unquote(message)
+      refute log =~ @private_input
+      assert %{state: "pending"} = Wakes.get(db, wake.wake_id)
+
+      assert [%{subject: "internal-failure", detail: unquote(message)}] =
+               delivery_failures(db, "wake_delivery_failed")
+    end
+  end
+
+  test "a prompt callback error retains the retry and a safe cause", %{db: db} do
+    test_pid = self()
+
+    scheduler =
+      start_scheduler(db,
+        deliver: fn wake ->
+          send(test_pid, {:prompt_attempt, wake.wake_id})
+          raise MatchError, term: @private_input
+        end
+      )
+
+    wake = schedule_due(db, "prompt-failure", %{digest: true})
+    {:ok, log} = with_log(fn -> Wakes.fire_due(scheduler, 30_000) end)
+
+    assert_received {:prompt_attempt, "prompt-failure"}
+    assert log =~ "wake delivery retry: MatchError: no match of right hand side value"
+    refute log =~ @private_input
+    assert %{state: "pending"} = Wakes.get(db, wake.wake_id)
+    assert :sys.get_state(scheduler, 30_000).retries[wake.wake_id]
+  end
+
+  test "rule denial keeps a safe cause in its scheduler warning and lifecycle event", %{db: db} do
+    refuse_rule_notice()
+    rule = %{name: "test-rule"}
+
+    {:ok, log} = with_log(fn -> Wakes.deliver_rule_notice(db, rule, %{}, []) end)
+    assert log =~ "rule notice delivery failed: Tightbeam.DB.Error: no such column"
+    refute log =~ @private_input
+
+    assert [%{subject: "test-rule", detail: "Tightbeam.DB.Error: no such column"}] =
+             delivery_failures(db, "rule_notice_failed")
+  end
+
+  test "failure recording a rule refusal retains both safe causes", %{db: db} do
+    refuse_rule_notice()
+
+    :ok =
+      DB.execute(db, """
+      CREATE TRIGGER reject_rule_failure BEFORE INSERT ON lifecycle_events
+      WHEN NEW.kind='rule_notice_failed'
+      BEGIN
+        SELECT RAISE(ABORT, 'no such function: #{@private_input}');
+      END;
+      """)
+
+    {:ok, log} =
+      with_log(fn -> Wakes.deliver_rule_notice(db, %{name: "test-rule"}, %{}, []) end)
+
+    assert log =~ "rule notice delivery failed: Tightbeam.DB.Error: no such column"
+    assert log =~ "rule notice execution failed: Tightbeam.DB.Error: no such function"
+    refute log =~ @private_input
+    assert delivery_failures(db, "rule_notice_failed") == []
+  end
+
+  test "legacy digest failure keeps its original durable detail", %{db: db} do
+    wake = schedule_due(db, "legacy-source", %{class: "status-query"})
+
+    assert {:ok, _} =
+             DB.query(
+               db,
+               "UPDATE wakes SET deliveryRule='turn-boundary-digest r1' WHERE wakeId=?1",
+               [
+                 wake.wake_id
+               ]
+             )
+
+    :ok =
+      DB.execute(db, """
+      CREATE TRIGGER reject_digest BEFORE INSERT ON wakes WHEN NEW.digest=1
+      BEGIN
+        SELECT RAISE(ABORT, '#{@private_input}');
+      END;
+      """)
+
+    {[], log} = with_log(fn -> Wakes.materialize_digests(db, 1) end)
+    assert log =~ "wake digest materialization failed: Tightbeam.DB.Error:"
+    refute log =~ @private_input
+
+    assert [%{subject: "recipient/status-query", detail: detail}] =
+             delivery_failures(db, "wake_digest_materialization_failed")
+
+    assert detail =~ @private_input
+    assert %{state: "pending"} = Wakes.get(db, wake.wake_id)
+  end
+
+  test "backfill reports an unavailable table and leaves its scheduler running", %{db: db} do
+    scheduler = start_scheduler(db)
+    :ok = DB.execute(db, "DROP TABLE wake_delivery_backfill")
+
+    log =
+      capture_log(fn ->
+        send(scheduler, :backfill_wake_delivery)
+        :sys.get_state(scheduler, 30_000)
+      end)
+
+    assert log =~ "wake delivery backfill retry:"
+    assert log =~ "no such table"
+    assert Process.alive?(scheduler)
+  end
+
+  test "a failed miss confirmation retains its cause without counting the miss", %{db: db} do
+    :ok =
+      DB.execute(db, """
+      INSERT INTO users(userId,isAdmin,createdAt) VALUES('owner',1,1);
+      INSERT INTO sessions(sessionKey,displayName,ownerUserId,origin,archetype,harness,
+        provider,model,host,state,createdAt,updatedAt)
+      VALUES('recipient','Recipient','owner','user:owner','default','claude',
+        'anthropic','fable','testhost','active',1,1);
+      """)
+
+    registry = start_supervised!({Tightbeam.ConnRegistry, name: nil})
+    lane = __MODULE__.Lane
+    start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, lane})
+    proxy = start_supervised!({RefuseMissConfirmation, {db, "no such column: #{@private_input}"}})
+
+    scheduler =
+      start_scheduler(proxy, delivery_opts: [conn_registry: registry, lane_manager: lane])
+
+    wake = schedule_due(db, "miss-confirmation", %{})
+    before = SchedulerMisses.count()
+
+    log =
+      capture_log(fn ->
+        send(scheduler, :detect_misses)
+        :sys.get_state(scheduler, 30_000)
+      end)
+
+    assert log =~ "wake scheduler miss confirmation failed: Tightbeam.DB.Error: no such column"
+    refute log =~ @private_input
+    assert %{state: "fired", delivered_turn_seq: seq} = Wakes.get(db, wake.wake_id)
+    assert is_integer(seq)
+    assert SchedulerMisses.count() == before
+  end
+
   test "sender notice conflict leaves the original marker and cancellation intact", %{db: db} do
     :ok =
       DB.execute(db, "INSERT OR IGNORE INTO users(userId,isAdmin,createdAt) VALUES ('owner',0,1)")
@@ -206,6 +408,61 @@ defmodule Tightbeam.NoticeErrorDiagnosticsTest do
 
     assert {:ok, [[@private_input]]} =
              DB.query(db, "SELECT content FROM messages WHERE sessionKey='sender'")
+  end
+
+  defp start_scheduler(db, options \\ []) do
+    pid =
+      start_supervised!(
+        {Wakes,
+         Keyword.merge([db: db, name: __MODULE__.Scheduler, deliver: fn _ -> :ok end], options)}
+      )
+
+    :sys.get_state(pid, 30_000)
+    pid
+  end
+
+  defp schedule_due(db, wake_id, extra) do
+    wake =
+      Wakes.schedule(
+        db,
+        Map.merge(
+          %{
+            wake_id: wake_id,
+            session_key: "recipient",
+            origin: "process:test",
+            prompt: "Notice",
+            due_at: System.system_time(:millisecond) + 600_000
+          },
+          extra
+        )
+      )
+
+    # Supply a due row without an event so the test can drive the scheduler.
+    assert {:ok, _} = DB.query(db, "UPDATE wakes SET dueAt=0 WHERE wakeId=?1", [wake_id])
+    wake
+  end
+
+  defp refuse_rule_notice do
+    previous = :persistent_term.get(RuleRuntime, nil)
+
+    on_exit(fn ->
+      if previous,
+        do: RuleRuntime.install(previous),
+        else: :persistent_term.erase(RuleRuntime)
+    end)
+
+    RuleRuntime.install(%{
+      row_commit_effects: fn _, _ -> [] end,
+      resolve_notice: fn _, _, _ ->
+        raise DB.Error, message: "no such column: #{@private_input}"
+      end,
+      evaluate_predicate: fn _, _ -> {:ok, %{}} end,
+      select_policy: fn _, _, _ -> :none end
+    })
+  end
+
+  defp delivery_failures(db, kind) do
+    Enum.filter(EventLog.lifecycle_events(db), &(&1.kind == kind))
   end
 
   defp source(db, wake_id) do

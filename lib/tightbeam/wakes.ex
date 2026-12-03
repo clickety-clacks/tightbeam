@@ -2439,11 +2439,13 @@ defmodule Tightbeam.Wakes do
     end
   end
 
-  defp log_wake_deferral(operation, error) do
-    Logger.warning("wake #{operation} deferred: #{ErrorDiagnostic.safe_log_summary(error)}")
+  defp log_wake_deferral(wake_id, operation, error) do
+    Logger.warning(
+      "wake #{operation} deferred for #{wake_id}: #{ErrorDiagnostic.safe_log_summary(error)}"
+    )
   end
 
-  defp recognize_wake_in_savepoint(txn, recognize) do
+  defp recognize_wake_in_savepoint(txn, wake_id, recognize) do
     :ok = Txn.exec(txn, "SAVEPOINT wake_recognition")
 
     try do
@@ -2454,7 +2456,7 @@ defmodule Tightbeam.Wakes do
       error ->
         :ok = Txn.exec(txn, "ROLLBACK TO wake_recognition")
         :ok = Txn.exec(txn, "RELEASE wake_recognition")
-        log_wake_deferral("recognition", error)
+        log_wake_deferral(wake_id, "recognition", error)
         []
     end
   end
@@ -2503,7 +2505,7 @@ defmodule Tightbeam.Wakes do
                         verifier,
                         verification_state
                       ] ->
-        recognize_wake_in_savepoint(txn, fn ->
+        recognize_wake_in_savepoint(txn, wake_id, fn ->
           wake = %{
             wake_id: wake_id,
             owner_user_id: owner_user_id,
@@ -3074,13 +3076,20 @@ defmodule Tightbeam.Wakes do
         :ok
 
       {:error, error} ->
-        Logger.warning("rule notice delivery failed: #{ErrorDiagnostic.safe_log_summary(error)}")
-        _ = EventLog.lifecycle(db, "rule_notice_failed", rule.name, Exception.message(error))
+        detail = ErrorDiagnostic.safe_log_summary(error)
+        Logger.warning("rule notice delivery failed: #{detail}")
+        _ = EventLog.lifecycle(db, "rule_notice_failed", rule.name, detail)
         :ok
     end
   rescue
     error ->
-      Logger.warning("rule notice execution failed: #{ErrorDiagnostic.safe_log_summary(error)}")
+      cause =
+        case error do
+          %MatchError{term: {:error, %{__exception__: true} = cause}} -> cause
+          _ -> error
+        end
+
+      Logger.warning("rule notice execution failed: #{ErrorDiagnostic.safe_log_summary(cause)}")
       :ok
   end
 
@@ -6914,7 +6923,7 @@ defmodule Tightbeam.Wakes do
       [fact_id]
     )
     |> Enum.flat_map(fn [wake_id] ->
-      recognize_wake_in_savepoint(txn, fn ->
+      recognize_wake_in_savepoint(txn, wake_id, fn ->
         case Txn.q(txn, select_wake_sql() <> " WHERE wakeId=?1", [wake_id]) do
           [row] ->
             case fire_in_txn(txn, to_wake(row), fact_id) do
@@ -7291,7 +7300,7 @@ defmodule Tightbeam.Wakes do
           [{to_wake(wake_row), Enum.reject(carriers, &is_nil/1)}]
         rescue
           error ->
-            log_wake_deferral("due delivery", error)
+            log_wake_deferral(hd(row), "due delivery", error)
             []
         end
       end)
@@ -7407,7 +7416,7 @@ defmodule Tightbeam.Wakes do
           raise error
 
         {:error, error} ->
-          log_wake_deferral("dependency recognition", error)
+          log_wake_deferral(wake_id, "dependency recognition", error)
       end
     end)
 
@@ -7492,7 +7501,7 @@ defmodule Tightbeam.Wakes do
           raise error
 
         {:error, error} ->
-          log_wake_deferral("wait delivery", error)
+          log_wake_deferral(wake_id, "wait delivery", error)
           []
       end
     end)
@@ -7779,7 +7788,7 @@ defmodule Tightbeam.Wakes do
   defp attempt_internal_delivery(db, wake, internal_consumer) do
     case internal_consumer.(wake) do
       {:error, reason} ->
-        internal_delivery_failed(db, wake, inspect(reason))
+        internal_delivery_failed(db, wake, ErrorDiagnostic.safe_log_summary({:error, reason}))
 
       {:ok, {:deferred, _reason}} ->
         :deferred
@@ -7799,7 +7808,8 @@ defmodule Tightbeam.Wakes do
   rescue
     error -> internal_delivery_failed(db, wake, ErrorDiagnostic.safe_log_summary(error))
   catch
-    kind, reason -> internal_delivery_failed(db, wake, inspect({kind, reason}))
+    kind, reason ->
+      internal_delivery_failed(db, wake, ErrorDiagnostic.safe_log_summary({kind, reason}))
   end
 
   defp internal_delivery_failed(db, wake, detail) do
@@ -8001,7 +8011,7 @@ defmodule Tightbeam.Wakes do
         raise error
 
       {:error, error} ->
-        log_wake_deferral("condition delivery", error)
+        log_wake_deferral(wake_id, "condition delivery", error)
     end
   end
 
