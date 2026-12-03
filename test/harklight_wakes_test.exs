@@ -12290,6 +12290,7 @@ defmodule Tightbeam.HarklightWakesTest do
         eventually_until(fun, deadline)
     end
   end
+
   @tag :tmp_dir
   test "a child waiting for readiness leaves another conversation free to capture", %{
     db: db,
@@ -12337,11 +12338,15 @@ defmodule Tightbeam.HarklightWakesTest do
       )
 
     assert_receive {:captured_while_waiting, ^second}, @manager_event_bound_ms
+
     assert %{launch_owners: owners, ports: ports} =
              :sys.get_state(manager, @manager_event_bound_ms)
+
     assert Map.has_key?(owners, @handle)
     refute Map.has_key?(ports, @handle)
-    assert {:ok, [[^second, 1]]} = DB.query(db, "SELECT handle,rev FROM harklight_feed_checkpoints")
+
+    assert {:ok, [[^second, 1]]} =
+             DB.query(db, "SELECT handle,rev FROM harklight_feed_checkpoints")
   end
 
   test "repeated owner crashes hold only that conversation until manual retry", %{
@@ -12400,7 +12405,10 @@ defmodule Tightbeam.HarklightWakesTest do
 
     assert Process.alive?(manager)
     assert Process.alive?(second_pid)
-    assert {:ok, [[8]]} = DB.query(db, "SELECT rev FROM harklight_feed_checkpoints WHERE handle=?1", [@handle])
+
+    assert {:ok, [[8]]} =
+             DB.query(db, "SELECT rev FROM harklight_feed_checkpoints WHERE handle=?1", [@handle])
+
     refute_received {:owner_crashed, _}
 
     :ok = stop_supervised(HarklightWakes)

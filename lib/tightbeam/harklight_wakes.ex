@@ -1527,6 +1527,25 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
+  def handle_info({:held_custody_checked, handle, ref, result}, state) do
+    case Map.get(state.recovery_checks, handle) do
+      {^ref, _gate, :held} ->
+        state = %{state | recovery_checks: Map.delete(state.recovery_checks, handle)}
+
+        state =
+          case result do
+            :clear -> stop_recovery_owner(state, handle)
+            {:ok, evidence} -> resume_deferred_start(state, handle, {:pending, :fenced, evidence})
+            {:error, _} -> resume_deferred_start(state, handle, {:read_failed, :fenced})
+          end
+
+        {:noreply, state}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
   def handle_info({:outage_notice, handle, episode, token}, state) do
     case Map.get(state.outage_arms, handle) do
       {_, ^token} ->
@@ -1920,6 +1939,7 @@ defmodule Tightbeam.HarklightWakes do
 
       :error ->
         manager = self()
+
         settings =
           Map.take(state, [
             :db,
@@ -1931,9 +1951,11 @@ defmodule Tightbeam.HarklightWakes do
             :wall_now
           ])
 
-        {:ok, pid} = Task.start_link(fn ->
-          own_recovery(manager, settings, handle, %{attempt: 0, outage: nil})
-        end)
+        {:ok, pid} =
+          Task.start_link(fn ->
+            own_recovery(manager, settings, handle, %{attempt: 0, outage: nil})
+          end)
+
         owners = Map.put(state.recovery_owners, handle, {pid, Process.monitor(pid)})
         {pid, %{state | recovery_owners: owners}}
     end
@@ -1954,6 +1976,14 @@ defmodule Tightbeam.HarklightWakes do
           FeedCustody.retry_write(settings.custody_dir, handle)
           result = project_feed_failure(settings.db, handle, evidence, nil, gate)
           send(manager, {:failure_projected, handle, ref, result})
+        end
+
+        own_recovery(manager, settings, handle, recovery)
+
+      {:check_held, ref, gate} ->
+        if :atomics.get(gate, 1) == 0 do
+          result = FeedCustody.pending(settings.custody_dir, handle)
+          send(manager, {:held_custody_checked, handle, ref, result})
         end
 
         own_recovery(manager, settings, handle, recovery)
@@ -2003,6 +2033,7 @@ defmodule Tightbeam.HarklightWakes do
 
   defp recovery_owner_down(state, handle) do
     {check, checks} = Map.pop(state.recovery_checks, handle)
+
     state = %{
       state
       | recovery_checks: checks,
@@ -2028,6 +2059,7 @@ defmodule Tightbeam.HarklightWakes do
         action =
           case phase do
             :decide -> :recover
+            :held -> :fenced
             {:project, existing_action} -> existing_action
           end
 
@@ -3022,8 +3054,11 @@ defmodule Tightbeam.HarklightWakes do
     }
 
     case Map.get(state.retry_waiters, handle) do
-      nil -> state
-      %{started_for: started_for} -> complete_retry_waiter(state, handle, {:listening, started_for})
+      nil ->
+        state
+
+      %{started_for: started_for} ->
+        complete_retry_waiter(state, handle, {:listening, started_for})
     end
   end
 
@@ -3416,13 +3451,8 @@ defmodule Tightbeam.HarklightWakes do
   defp resume_deferred_start(state, handle, {:read_failed, mode}),
     do: schedule_listener_retry(state, handle, @feed_read_retry_delay, mode)
 
-  defp enqueue_feed(state, handle, :fenced) do
-    case FeedCustody.pending(state.custody_dir, handle) do
-      :clear -> state
-      {:ok, evidence} -> resume_deferred_start(state, handle, {:pending, :fenced, evidence})
-      {:error, _} -> resume_deferred_start(state, handle, {:read_failed, :fenced})
-    end
-  end
+  defp enqueue_feed(state, handle, :fenced),
+    do: check_recovery(state, handle, :held, :check_held)
 
   defp enqueue_feed(state, handle, mode) do
     queue = List.keydelete(state.admission_queue, handle, 0)
@@ -3705,6 +3735,7 @@ defmodule Tightbeam.HarklightWakes do
     with {:ok, _} <-
            DB.transaction(db, fn txn ->
              :ok = verify_write_gate(gate)
+
              Txn.q(
                txn,
                "UPDATE harklight_wake_handles SET vendorSessionId=?2,updatedAt=?3 WHERE handle=?1",
