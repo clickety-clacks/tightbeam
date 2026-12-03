@@ -85,7 +85,9 @@ defmodule Tightbeam.ArtifactBlobStore do
 
   @impl true
   def handle_call({:begin_upload, opts}, {caller, _}, state) do
-    state = if state.full_notice, do: observe_recovery(state, measure_capacity(state)), else: state
+    state =
+      if state.full_notice, do: observe_recovery(state, measure_capacity(state)), else: state
+
     upload = Process.monitor(caller)
 
     entry = %{
@@ -301,8 +303,8 @@ defmodule Tightbeam.ArtifactBlobStore do
   defp observe_recovery(%{full_notice: %{size: size}} = state, {:ok, capacity}) do
     if capacity.used_bytes + capacity.staged_bytes + size <= capacity.effective_limit_bytes and
          capacity.free_bytes > capacity.free_floor_bytes,
-      do: %{state | full_notice: nil},
-      else: state
+       do: %{state | full_notice: nil},
+       else: state
   end
 
   defp observe_recovery(state, _capacity), do: state

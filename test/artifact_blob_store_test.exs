@@ -42,14 +42,16 @@ defmodule Tightbeam.ArtifactBlobStoreTest do
       )
 
     refuse = fn ->
-      {:ok, upload} = Store.begin_upload(store, artifact: "Capacity specimen")
-      assert :ok = Store.append(store, upload, "larger")
-      assert {:error, {:capacity, _}} = Store.finish(store, upload)
+      call = %{params: %{title: "Capacity specimen", content_base64: Base.encode64("larger")}}
+
+      assert %{code: "artifact_store_full"} =
+               Tightbeam.ArtifactCapture.record(db, call, %{artifact_blob_store: store})
     end
 
     notices = fn ->
       {:ok, rows} =
         Tightbeam.DB.query(db, "SELECT sessionKey,prompt,class FROM wakes ORDER BY createdAt")
+
       rows
     end
 
