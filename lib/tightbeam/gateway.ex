@@ -1,63 +1,11 @@
 defmodule Tightbeam.Gateway do
   @moduledoc """
-  The composition root (TS reference: src/gateway.ts — every verb handler and
-  the turn pipeline port from there, behavior-for-behavior). Everything below
-  this module is independently tested and knows nothing about the whole; this
-  module wires stores, pipeline, wire, and adapters together and NOTHING
-  else — no logic of its own beyond assembly and the verb handlers.
+  Assembles the gateway's runtime children, builds the command handlers, and
+  implements prompt delivery and turn execution. Startup admits the base,
+  prepares persisted state, and wires the lane runner and HTTP endpoint.
 
-  Composition strategy (the Elixir-shape decision — binding): there is no
-  object graph. Cross-component references are REGISTERED NAMES
-  (Tightbeam.DB, Tightbeam.ConnRegistry, Tightbeam.WakeScheduler,
-  Tightbeam.AdapterCoordinator, Tightbeam.LaneManager), so there is no
-  startup-order circularity: the verb handler table and the turn runner are
-  plain funs built here that call names, and every named process is up before
-  Bandit accepts a first connection (children order in `children/1`).
-
-  Children appended to Tightbeam.Application's tree, in order:
-  ConnRegistry → WakeScheduler → AdapterSupervisor (DynamicSupervisor) →
-  AdapterCoordinator → LaneManager (with the runner built here) → Bandit
-  (Wire.Router; port + WS upgrade). Runtime children use one_for_one under
-  Tightbeam.RuntimeSupervisor, so a service failure preserves its siblings.
-  The rest_for_one application root still restarts runtime services after
-  a DB restart, discarding any state derived from the old database owner.
-
-  The turn pipeline (runner passed to lanes; gateway.ts `runTurn` +
-  fifo wiring, adapted to the Ledger):
-  1. Lane claims a turn (Ledger). Turn start already broadcast
-     accepted/queued by the post/wake handler; the lane's TurnTask broadcasts
-     running + typing(on) + activity(on).
-  2. Resolve the session (Org); checkout adapter (AdapterCoordinator) — if
-     the session's pointer generation is stale, session/load under the load
-     semaphore, appending pointer reason "loaded".
-  3. No pointer yet → Adapter.new_session, append pointer "created".
-  4. Adapter.prompt; append each distinct ACP assistant message to Projection
-     (sender "tightbeam", reply_to the echo) in one transaction, then publish
-     each committed row to Firehose and ConnRegistry in seq order.
-  5. Terminal: Ledger.finish CAS in the lane; broadcast terminal
-     prompt_turn_state + typing(off) + activity(off). Golden frame order for
-     the canonical turn: echo → accepted → running → typing(on) →
-     activity(on) → ack → assistant → terminal state → typing(off) →
-     activity(off).
-
-  Delivery parity (gateway.ts `deliverPrompt`): a user post and a wake are
-  the SAME mechanism — append echo to Projection + enqueue exactly one turn
-  (Ledger, in ONE transaction: message+turn commit together), broadcast the
-  echo, nudge the lane. Wake delivery passes wake_id so the Ledger's UNIQUE
-  dedupes at-least-once firing.
-
-  Verb handlers (all built by `handlers/1`, dispatched via Tightbeam.Dispatch;
-  port each from gateway.ts's dispatcher.register blocks, including):
-  - post (echo+enqueue; dedupe contract), wake (schedule/cancel/immediate
-    fire; a wake MUST carry a prompt), condition (file a literal wake fact),
-    spawn (idempotency, headcount cap,
-    role-name uniqueness, owner inherited from spawn tree), retire (idempotent,
-    owner-only), tune (rename | set_model; live-session apply), cancel,
-    inspect (owned sessions + owned pending wakes + admin: pending devices),
-    approve-device/deny-device/revoke-device/promote-user (admin-gated via
-    the origin's owning USER — user-scoped admin).
-  - Caller resolution (gateway.ts `resolveCaller`): "user:x" → x;
-    "agent:role" → the active role holder's owner; anything else → unknown_caller.
+  See `Tightbeam.Application` for root supervision and
+  `docs/ARCHITECTURE.md` for the generated child order.
   """
 
   @identity_staleness_interval_ms :timer.minutes(5)
@@ -160,7 +108,7 @@ defmodule Tightbeam.Gateway do
 
   @doc """
   The wire/adapter children to append after Tightbeam.Application's base
-  children (see moduledoc order). Also: ensure the complete production schema,
+  children. Also ensure the complete production schema,
   mint + persist the cliToken and gateway.json (mode 0600) in base_dir, and
   install the CLI bin.
   """
@@ -173,11 +121,20 @@ defmodule Tightbeam.Gateway do
 
   @doc false
   @spec children_after_preflight(config()) :: [Supervisor.child_spec() | {module(), term()}]
-  def children_after_preflight(config),
+  def children_after_preflight(config) do
+    {children, _bind_owner} = runtime_after_preflight(config)
+    children
+  end
+
+  @doc false
+  @spec runtime_after_preflight(config()) ::
+          {[Supervisor.child_spec() | {module(), term()}], (-> :ok)}
+  def runtime_after_preflight(config),
     do: DB.startup_wait(fn -> build_children_after_preflight(config) end)
 
   defp build_children_after_preflight(config) do
     db = Map.get(config, :db, Tightbeam.DB)
+    owner = GenServer.whereis(db)
     # The handler and lane closures need the same DB that this composition
     # root admitted. `served_snapshot/4` uses it to read session-scoped state.
     blob_options =
@@ -350,6 +307,17 @@ defmodule Tightbeam.Gateway do
     # dormant through the remaining migrations and reconciliations above.
     :ok = Tightbeam.Recognition.activate(db)
 
+    # A rest-for-one restart reuses these child specs without recomposing the
+    # gateway. Establish the bindings for the replacement DB before it serves.
+    bind_owner = fn ->
+      if GenServer.whereis(db) != owner do
+        :ok = Tightbeam.FilingRemedy.install_handlers(db, handler_table)
+        :ok = Tightbeam.Recognition.activate(db)
+      end
+
+      :ok
+    end
+
     (credential_children(config, db) ++
        [
          {ModelCatalog,
@@ -438,6 +406,7 @@ defmodule Tightbeam.Gateway do
          )
        ])
     |> Enum.reject(&is_nil/1)
+    |> then(&{&1, bind_owner})
   end
 
   @doc """
@@ -3471,30 +3440,44 @@ defmodule Tightbeam.Gateway do
   def complete_delivery(_db, {:duplicate, _message}), do: :duplicate
   def complete_delivery(_db, {:conflict, _message}), do: :conflict
 
-  # The message is already committed and published. A busy, restarting or
-  # absent lane manager only delays the turn: the manager's first reconcile
-  # after it is up again starts the lane.
+  # The turn is already committed. A starting manager handles the cast after
+  # initialization, and a missing one picks up queued turns on reconciliation.
   defp nudge_lane(lane_manager, session_key) do
-    LaneManager.ensure_lane(lane_manager, session_key)
+    with false <- LaneManager.nudge_if_starting(lane_manager, session_key) do
+      LaneManager.ensure_lane(lane_manager, session_key)
 
-    if Process.whereis(Tightbeam.LaneRegistry) do
-      case Registry.lookup(Tightbeam.LaneRegistry, session_key) do
-        [{pid, _}] -> if Process.alive?(pid), do: :ok, else: :lane_down
-        [] -> :lane_down
+      if Process.whereis(Tightbeam.LaneRegistry) do
+        case Registry.lookup(Tightbeam.LaneRegistry, session_key) do
+          [{pid, _}] -> if Process.alive?(pid), do: :ok, else: :lane_down
+          [] -> :lane_down
+        end
+      else
+        # A caller-supplied manager can accept the nudge without a registry.
+        :ok
       end
     else
-      # The manager accepted the nudge; without a registry there is no lane
-      # state to inspect (for example, a manager supplied by a caller).
-      :ok
+      true -> :manager_unavailable
     end
   catch
-    :exit, reason ->
-      Logger.warning(
-        "lane nudge after a committed delivery to #{session_key} did not complete; " <>
-          "the lane manager's next reconcile starts it: #{inspect(reason)}"
-      )
+    :exit, {:noproc, {GenServer, :call, [^lane_manager, {:ensure_lane, ^session_key}, _]}}
+    when lane_manager == LaneManager ->
+      :manager_unavailable
 
-      :lane_down
+    :exit, reason ->
+      if match?(
+           {:timeout, {GenServer, :call, [^lane_manager, {:ensure_lane, ^session_key}, _]}},
+           reason
+         ) and
+           LaneManager.nudge_if_starting(lane_manager, session_key) do
+        :manager_unavailable
+      else
+        Logger.warning(
+          "lane nudge after a committed delivery to #{session_key} did not complete; " <>
+            "the lane manager's next reconcile starts it: #{inspect(reason)}"
+        )
+
+        :lane_down
+      end
   end
 
   @doc false

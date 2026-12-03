@@ -220,10 +220,8 @@ Tightbeam.LaneManager -> Tightbeam.HarnessRecoveryNotice
 Tightbeam.LaneManager -> Tightbeam.SchedulerMisses
 Tightbeam.Ledger -> Tightbeam.FeatureFlags
 Tightbeam.Ledger -> Tightbeam.Firehose.Publisher
-Tightbeam.Ledger -> Tightbeam.HarklightLifecycle
 Tightbeam.Ledger -> Tightbeam.HarnessHealth
 Tightbeam.Ledger -> Tightbeam.HarnessRecoveryNotice
-Tightbeam.Ledger -> Tightbeam.HolderProd.TurnFinishMetrics
 Tightbeam.Ledger -> Tightbeam.Org
 Tightbeam.Ledger -> Tightbeam.Recognition.RowCommitEffects
 Tightbeam.Ledger -> Tightbeam.ReminderDelivery

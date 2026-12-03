@@ -562,7 +562,11 @@ pub fn run(session_key: String, identity: Identity) -> Result<(), String> {
 
     stopped.store(true, Ordering::SeqCst);
     socket_worker.thread().unpark();
-    let _ = socket_worker.join();
+    if socket_worker.join().is_err() {
+        diagnostic(format_args!(
+            "Session websocket worker failed (panic): worker thread panicked"
+        ));
+    }
     let signal_status = signal_exit_status(session_signal());
     drop(signal_guard);
     match signal_status {
@@ -596,7 +600,11 @@ fn spawn_stdin_reader(tx: Sender<Input>) {
                     }
                     Input::Eof => break,
                 },
-                Err(_) => {
+                Err(error) => {
+                    diagnostic(format_args!(
+                        "Session stdin read failed ({:?}): {error}",
+                        error.kind()
+                    ));
                     let _ = tx.send(Input::Eof);
                     break;
                 }
@@ -709,7 +717,12 @@ fn connect_and_read_with_selection(
     let (mut socket, firehose_protocol) =
         connect_firehose_with_selection(endpoint, read_selection, stopped)?;
 
-    let _ = set_read_timeout(socket.get_mut(), Some(Duration::from_millis(50)));
+    if let Err(error) = set_read_timeout(socket.get_mut(), Some(Duration::from_millis(50))) {
+        diagnostic(format_args!(
+            "Session websocket timeout setup failed ({:?}): {error}",
+            error.kind()
+        ));
+    }
     if stopped.load(Ordering::SeqCst) {
         close_socket_normally(&mut socket);
         return Ok(());
@@ -719,7 +732,8 @@ fn connect_and_read_with_selection(
         .send(Message::Text(
             read_selection.auth_frame(&endpoint.token).to_string(),
         ))
-        .map_err(|_| {
+        .map_err(|error| {
+            log_websocket_error("send authentication", &error);
             ConnectionFailure::recoverable(
                 "connection_lost",
                 "websocket authentication request failed",
@@ -749,7 +763,8 @@ fn connect_and_read_with_selection(
             })
             .to_string(),
         ))
-        .map_err(|_| {
+        .map_err(|error| {
+            log_websocket_error("send subscription", &error);
             ConnectionFailure::recoverable(
                 "connection_lost",
                 "websocket subscription request failed",
@@ -790,7 +805,8 @@ fn connect_and_read_with_selection(
             {
                 continue;
             }
-            Err(_) => {
+            Err(error) => {
+                log_websocket_error("read frame", &error);
                 return Err(ConnectionFailure::recoverable(
                     "connection_lost",
                     "websocket connection lost",
@@ -799,7 +815,8 @@ fn connect_and_read_with_selection(
         };
         match message {
             Message::Text(text) => {
-                let frame: Value = serde_json::from_str(&text).map_err(|_| {
+                let frame: Value = serde_json::from_str(&text).map_err(|error| {
+                    log_json_error("decode websocket frame", &error);
                     ConnectionFailure::recoverable("connection_lost", "firehose frame was invalid")
                 })?;
                 if frame.get("type").and_then(Value::as_str) == Some("change")
@@ -845,7 +862,8 @@ fn connect_and_read_with_selection(
                 }
             }
             Message::Ping(payload) => {
-                socket.send(Message::Pong(payload)).map_err(|_| {
+                socket.send(Message::Pong(payload)).map_err(|error| {
+                    log_websocket_error("send pong", &error);
                     ConnectionFailure::recoverable("connection_lost", "websocket connection lost")
                 })?;
             }
@@ -904,7 +922,8 @@ fn connect_firehose_with_selection(
                 rebuild_session_collection(endpoint, read_selection)
                     .map_err(|error| ConnectionFailure::fatal(&error.code, &error.message))?;
             }
-            Err(_) => {
+            Err(error) => {
+                log_websocket_error("connect", &error);
                 return Err(ConnectionFailure::recoverable(
                     "connection_lost",
                     "websocket connection failed",
@@ -933,7 +952,8 @@ fn read_handshake_frame(
 
         match socket.read() {
             Ok(Message::Text(text)) => {
-                return serde_json::from_str(&text).map_err(|_| {
+                return serde_json::from_str(&text).map_err(|error| {
+                    log_json_error("decode websocket frame", &error);
                     ConnectionFailure::recoverable(
                         "connection_lost",
                         "Firehose handshake frame was invalid",
@@ -941,7 +961,8 @@ fn read_handshake_frame(
                 });
             }
             Ok(Message::Ping(payload)) => {
-                socket.send(Message::Pong(payload)).map_err(|_| {
+                socket.send(Message::Pong(payload)).map_err(|error| {
+                    log_websocket_error("send pong", &error);
                     ConnectionFailure::recoverable("connection_lost", "websocket connection lost")
                 })?;
             }
@@ -958,7 +979,8 @@ fn read_handshake_frame(
                     error.kind(),
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 ) => {}
-            Err(_) => {
+            Err(error) => {
+                log_websocket_error("read handshake", &error);
                 return Err(ConnectionFailure::recoverable(
                     "connection_lost",
                     "websocket connection lost",
@@ -966,6 +988,65 @@ fn read_handshake_frame(
             }
         }
     }
+}
+
+fn write_diagnostic(sink: &mut impl Write, message: std::fmt::Arguments<'_>) {
+    // There is no secondary output channel when diagnostic stderr fails.
+    drop(writeln!(sink, "{message}"));
+}
+
+fn diagnostic(message: std::fmt::Arguments<'_>) {
+    write_diagnostic(&mut io::stderr().lock(), message);
+}
+
+fn log_websocket_error(operation: &str, error: &WebSocketError) {
+    if let Some(detail) = websocket_error_detail(error) {
+        diagnostic(format_args!(
+            "Session websocket {operation} failed {detail}"
+        ));
+    }
+}
+
+fn websocket_error_detail(error: &WebSocketError) -> Option<String> {
+    let detail = match error {
+        WebSocketError::ConnectionClosed => return None,
+        WebSocketError::Io(reason) => {
+            // TLS/transport errors may wrap private endpoint or certificate text.
+            let kind = reason.kind();
+            let safe = match reason.raw_os_error() {
+                Some(errno) => io::Error::from_raw_os_error(errno),
+                None => io::Error::from(kind),
+            };
+            format!("({kind:?}): {safe}")
+        }
+        WebSocketError::Http(response) => format!("(HTTP): status {}", response.status()),
+        WebSocketError::AlreadyClosed => "(AlreadyClosed): connection was already closed".into(),
+        WebSocketError::Tls(_) => "(TLS): TLS operation failed".into(),
+        WebSocketError::Capacity(_) => "(Capacity): WebSocket limit exceeded".into(),
+        WebSocketError::Protocol(_) => "(Protocol): WebSocket protocol error".into(),
+        WebSocketError::WriteBufferFull(_) => {
+            "(WriteBufferFull): WebSocket write buffer full".into()
+        }
+        WebSocketError::Utf8 => "(Utf8): invalid WebSocket UTF-8".into(),
+        WebSocketError::AttackAttempt => {
+            "(AttackAttempt): WebSocket refused a suspected attack".into()
+        }
+        WebSocketError::Url(tungstenite::error::UrlError::UnableToConnect(_)) => {
+            "(UnableToConnect): WebSocket endpoint could not be reached".into()
+        }
+        WebSocketError::Url(_) => "(Url): WebSocket URL could not be used".into(),
+        WebSocketError::HttpFormat(_) => "(HttpFormat): invalid WebSocket HTTP format".into(),
+    };
+    Some(detail)
+}
+
+fn log_json_error(operation: &str, error: &serde_json::Error) {
+    diagnostic(format_args!(
+        "Session {operation} failed ({:?}): invalid JSON at line {}, column {}",
+        error.classify(),
+        error.line(),
+        error.column()
+    ));
 }
 
 fn set_read_timeout(
@@ -980,7 +1061,9 @@ fn set_read_timeout(
 }
 
 fn close_socket_normally(socket: &mut tungstenite::WebSocket<MaybeTlsStream<TcpStream>>) {
-    let _ = socket.close(Some(normal_close_frame()));
+    if let Err(error) = socket.close(Some(normal_close_frame())) {
+        log_websocket_error("close", &error);
+    }
 }
 
 fn normal_close_frame() -> tungstenite::protocol::CloseFrame<'static> {
@@ -1001,10 +1084,12 @@ fn websocket_url(base: &str, protocol_version: u64) -> String {
 fn close_socket_with_protocol_error(
     socket: &mut tungstenite::WebSocket<MaybeTlsStream<TcpStream>>,
 ) {
-    let _ = socket.close(Some(tungstenite::protocol::CloseFrame {
+    if let Err(error) = socket.close(Some(tungstenite::protocol::CloseFrame {
         code: tungstenite::protocol::frame::coding::CloseCode::Protocol,
         reason: "schema mismatch".into(),
-    }));
+    })) {
+        log_websocket_error("close after protocol error", &error);
+    }
 }
 
 fn spawn_send(
@@ -1777,13 +1862,25 @@ fn get_json(
     let (status, response) = match call {
         Ok(response) => (response.status(), response),
         Err(ureq::Error::Status(status, response)) => (status, response),
-        Err(ureq::Error::Transport(_)) => return Err(snapshot_failure("connection_lost", true)),
+        Err(ureq::Error::Transport(error)) => {
+            diagnostic(format_args!(
+                "Session snapshot request failed ({:?}): HTTP transport failed",
+                error.kind()
+            ));
+            return Err(snapshot_failure("connection_lost", true));
+        }
     };
-    let body = response
-        .into_string()
-        .map_err(|_| snapshot_failure("projection_invalid", false))?;
-    let value: Value =
-        serde_json::from_str(&body).map_err(|_| snapshot_failure("projection_invalid", false))?;
+    let body = response.into_string().map_err(|error| {
+        diagnostic(format_args!(
+            "Session snapshot response read failed ({:?}): response body read failed",
+            error.kind()
+        ));
+        snapshot_failure("projection_invalid", false)
+    })?;
+    let value: Value = serde_json::from_str(&body).map_err(|error| {
+        log_json_error("decode snapshot response", &error);
+        snapshot_failure("projection_invalid", false)
+    })?;
     if !(200..300).contains(&status) {
         let code = value
             .pointer("/error/code")
@@ -2213,12 +2310,35 @@ pub fn exit_status(error: &str) -> Option<i32> {
 }
 
 fn emit(value: &Value) -> Result<(), String> {
-    let mut stdout = io::stdout().lock();
-    serde_json::to_writer(&mut stdout, value).map_err(|_| "stdout_failed".to_owned())?;
-    stdout
-        .write_all(b"\n")
-        .map_err(|_| "stdout_failed".to_owned())?;
-    stdout.flush().map_err(|_| "stdout_failed".to_owned())
+    emit_to(value, &mut io::stdout().lock(), &mut io::stderr())
+}
+
+fn emit_to(value: &Value, stdout: &mut impl Write, stderr: &mut impl Write) -> Result<(), String> {
+    serde_json::to_writer(&mut *stdout, value).map_err(|error| {
+        let detail = match error.io_error_kind() {
+            Some(kind) => format!("({kind:?}): {}", io::Error::from(kind)),
+            None => format!("({:?}): could not encode JSON", error.classify()),
+        };
+        write_diagnostic(stderr, format_args!("Session output failed {detail}"));
+        "stdout_failed".to_owned()
+    })?;
+    stdout.write_all(b"\n").map_err(|error| {
+        write_diagnostic(
+            stderr,
+            format_args!(
+                "Session output delimiter write failed ({:?}): {error}",
+                error.kind()
+            ),
+        );
+        "stdout_failed".to_owned()
+    })?;
+    stdout.flush().map_err(|error| {
+        write_diagnostic(
+            stderr,
+            format_args!("Session output flush failed ({:?}): {error}", error.kind()),
+        );
+        "stdout_failed".to_owned()
+    })
 }
 
 #[cfg(test)]
@@ -2686,6 +2806,69 @@ mod tests {
                 error.message
             );
         }
+    }
+
+    #[test]
+    fn websocket_diagnostics_keep_io_kind_and_hide_wrapped_details() {
+        let error = WebSocketError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "certificate mismatch: private-certificate-name",
+        ));
+        let detail = websocket_error_detail(&error).unwrap();
+        assert!(detail.contains("InvalidData"));
+        assert!(!detail.contains("private-certificate-name"));
+
+        let unreachable = WebSocketError::Url(tungstenite::error::UrlError::UnableToConnect(
+            "wss://private-endpoint.invalid/".into(),
+        ));
+        let detail = websocket_error_detail(&unreachable).unwrap();
+        assert!(detail.contains("endpoint could not be reached"));
+        assert!(!detail.contains("private-endpoint"));
+    }
+
+    #[test]
+    fn json_output_failure_preserves_io_kind_without_writer_text() {
+        struct BrokenOutput;
+
+        impl Write for BrokenOutput {
+            fn write(&mut self, _bytes: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "private-output-marker",
+                ))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut diagnostics = Vec::new();
+        let result = emit_to(
+            &json!({"text": "private-frame"}),
+            &mut BrokenOutput,
+            &mut diagnostics,
+        );
+        assert_eq!(result, Err("stdout_failed".to_owned()));
+        let diagnostics = String::from_utf8(diagnostics).unwrap();
+        assert!(diagnostics.contains("BrokenPipe"));
+        assert!(!diagnostics.contains("private-output-marker"));
+        assert!(!diagnostics.contains("private-frame"));
+    }
+
+    #[test]
+    fn handshake_failure_stays_recoverable_when_stderr_is_unwritable() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "session_connect::tests::websocket_handshake_failure_is_reported_without_ureq_phase_claims",
+                "--nocapture",
+            ])
+            .stderr(std::fs::File::open("/dev/null").unwrap())
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
     }
 
     #[test]

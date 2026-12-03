@@ -1,19 +1,9 @@
 defmodule Tightbeam.Application do
   @moduledoc """
-  The supervision tree — the reliability posture in structure (port spec §
-  Process architecture). Ordering is `rest_for_one`: diagnostics precede the DB,
-  then everything that depends on it, so a DB restart deliberately restarts its
-  dependents rather than leaving them holding a dead connection.
-
-  Restart intensities are explicit and deliberate: the root tolerates few
-  restarts before escalating; the lane DynamicSupervisor tolerates many
-  (individual session lanes are cheap and independent). Adapter processes are
-  coordinator-managed (a later child), so their restart/backoff policy lives
-  in the coordinator, not here.
-
-  Skeleton note: this IS the production tree, not a prototype. The wire
-  (Bandit) and AdapterCoordinator are added as their modules land; the shape
-  and ownership do not change.
+  Starts the gateway's root supervisor and attaches its runtime subtree after
+  preflight. The root uses `:rest_for_one`: diagnostics start before the
+  database, and a database restart restarts the children that depend on it.
+  Runtime services use a separate `:one_for_one` supervisor.
   """
 
   use Application
@@ -66,10 +56,12 @@ defmodule Tightbeam.Application do
 
   defp start_tree(config) do
     with {:ok, supervisor} <- Supervisor.start_link(children(config), root_opts()) do
+      {runtime_children, bind_owner} = Tightbeam.Gateway.runtime_after_preflight(config)
+
       {:ok, _pid} =
         Supervisor.start_child(
           supervisor,
-          runtime_child(Tightbeam.Gateway.children_after_preflight(config))
+          runtime_child(runtime_children, bind_owner)
         )
 
       # LAST, deliberately: Bandit's "Running ... (http)" has already been
@@ -194,22 +186,24 @@ defmodule Tightbeam.Application do
   end
 
   @doc false
-  def runtime_child(children) do
+  def runtime_child(children, bind_owner \\ fn -> :ok end) do
     %{
       id: Tightbeam.RuntimeSupervisor,
-      start:
-        {Supervisor, :start_link,
-         [
-           children,
-           [
-             strategy: :one_for_one,
-             name: Tightbeam.RuntimeSupervisor,
-             max_restarts: 50,
-             max_seconds: 30
-           ]
-         ]},
+      start: {__MODULE__, :start_runtime, [children, bind_owner]},
       type: :supervisor
     }
+  end
+
+  @doc false
+  def start_runtime(children, bind_owner) do
+    :ok = bind_owner.()
+
+    Supervisor.start_link(children,
+      strategy: :one_for_one,
+      name: Tightbeam.RuntimeSupervisor,
+      max_restarts: 50,
+      max_seconds: 30
+    )
   end
 
   @doc "Root supervisor options — rest_for_one with a tight restart budget."
