@@ -534,7 +534,8 @@ defmodule Tightbeam.RailScriptTest do
         end)
 
       assert log =~ "unavailable"
-      assert log =~ message
+      assert %{unavailable_verbs: [%{reason: reason}]} = Rules.status()
+      assert reason =~ message
       assert {:deny, %{code: "rule_unavailable"}} = Rules.evaluate(ctx.db, call())
     end
   end

@@ -1903,6 +1903,6 @@ defmodule Tightbeam.RailRemedyTest do
                Rules.evaluate(ctx.db, %{verb: verb, origin: "user:#{@user_id}", params: %{}})
     end
 
-    %{message: log}
+    %{message: Enum.map_join(Rules.status().unavailable_verbs, "\n", & &1.reason)}
   end
 end

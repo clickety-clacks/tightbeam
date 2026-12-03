@@ -140,4 +140,49 @@ defmodule Tightbeam.ArtifactBlobStoreTest do
     assert {{:enoent, _stacktrace}, {GenServer, :call, _}} =
              catch_exit(Store.capacity(store))
   end
+
+  test "capacity reports unexpected stat failures while using the same ancestor", ctx do
+    parent = ctx.root
+    root = Path.join(parent, "private-stat-fixture")
+    File.mkdir_p!(parent)
+    owner = self()
+
+    store =
+      start_supervised!(
+        {Store,
+         root: root,
+         disk_space: fn directory ->
+           send(owner, {:capacity_probe, directory})
+           {:ok, 2_000, 1_000}
+         end},
+        id: :stat_capacity_store
+      )
+
+    missing_log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:ok, %{free_bytes: 1_000}} = Store.capacity(store)
+      end)
+
+    assert_received {:capacity_probe, ^parent}
+    refute missing_log =~ "stat artifact storage directory"
+
+    File.ln_s!(Path.basename(root), root)
+
+    failed_log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:ok, %{free_bytes: 1_000}} = Store.capacity(store)
+      end)
+
+    assert_received {:capacity_probe, ^parent}
+    assert failed_log =~ "Could not stat artifact storage directory (eloop)"
+    refute failed_log =~ "private-stat-fixture"
+
+    File.rm!(root)
+    target = Path.join(parent, "target")
+    File.mkdir_p!(target)
+    File.ln_s!(target, root)
+
+    assert {:ok, %{free_bytes: 1_000}} = Store.capacity(store)
+    assert_received {:capacity_probe, ^root}
+  end
 end

@@ -1337,7 +1337,7 @@ defmodule Tightbeam.HarnessProcess do
   end
 
   defp send_sigkill(row, cleanup_scope) do
-    case run_group_command(row, command_timeout_ms()) do
+    case signal_output(run_group_command(row, command_timeout_ms())) do
       {_output, 0} ->
         :ok
 
@@ -1350,7 +1350,7 @@ defmodule Tightbeam.HarnessProcess do
         if cleanup_scope == :credential_replacement and
              reason ==
                "harness session leader #{row.process_group_id} disappeared while process group still has members; group left unsignalled" do
-          case run_tracked_group_command(row, command_timeout_ms()) do
+          case signal_output(run_tracked_group_command(row, command_timeout_ms())) do
             {_output, 0} -> :ok
             # The helper's status 4 means the recorded group no longer has live members.
             {_output, 4} -> {:refused, reason}
@@ -1361,6 +1361,26 @@ defmodule Tightbeam.HarnessProcess do
         end
     end
   end
+
+  # The helper writes these controlled warnings to stderr before its terminal
+  # result. Local and SSH runners combine the streams, so log the warnings
+  # separately and leave the existing result classification intact.
+  defp signal_output({output, status}) when is_binary(output) do
+    {warnings, result} =
+      output
+      |> String.split("\n")
+      |> Enum.split_with(
+        &Regex.match?(
+          ~r/\Aprocess identity: invalid stat (parent PID|process group|start time) \((Empty|InvalidDigit|PosOverflow|NegOverflow)\)\z/,
+          &1
+        )
+      )
+
+    Enum.each(warnings, fn warning -> Logger.warning(warning) end)
+    {Enum.join(result, "\n"), status}
+  end
+
+  defp signal_output(result), do: result
 
   defp classify_signal_result({:error, :timeout}, _row),
     do: {:error, :sigkill_delivery_unconfirmed}

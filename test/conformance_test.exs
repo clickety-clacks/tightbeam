@@ -995,8 +995,9 @@ defmodule Tightbeam.ConformanceSupport do
         "load-unavailable" ->
           assert map_size(unavailable) > 0
           assert log =~ "unavailable"
-          assert log =~ loadset["error_match"]
-          Enum.each(loadset["must_name"], &assert(log =~ &1))
+          reasons = Enum.map_join(Rules.status().unavailable_verbs, "\n", & &1.reason)
+          assert reasons =~ loadset["error_match"]
+          Enum.each(loadset["must_name"], &assert(reasons =~ &1))
 
           for {verb, _source} <- unavailable do
             assert {:deny, %{code: "rule_unavailable"}} =

@@ -60,15 +60,57 @@ defmodule Tightbeam.LiveBasePayload do
 
     temporary = path <> ".tmp-" <> Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
 
-    try do
-      File.write!(temporary, JSON.encode!(manifest), [:exclusive])
-      File.rename!(temporary, path)
-    after
-      if File.regular?(temporary), do: File.rm!(temporary)
-    end
+    write_result =
+      try do
+        File.write!(temporary, JSON.encode!(manifest), [:exclusive])
+        File.rename!(temporary, path)
+      catch
+        kind, reason -> {kind, reason, __STACKTRACE__}
+      end
 
-    verify!(root)
+    remove_manifest_temporary!(temporary, write_result)
+
+    case write_result do
+      :ok -> verify!(root)
+      {kind, reason, stacktrace} -> :erlang.raise(kind, reason, stacktrace)
+    end
   end
+
+  defp remove_manifest_temporary!(temporary, write_result) do
+    if File.regular?(temporary), do: File.rm!(temporary)
+  rescue
+    cleanup in File.Error ->
+      stacktrace = __STACKTRACE__
+
+      case write_result do
+        {kind, reason, _} ->
+          log_cleanup_failure(cleanup, kind, reason)
+
+        :ok ->
+          :ok
+      end
+
+      reraise cleanup, stacktrace
+  end
+
+  defp log_cleanup_failure(cleanup, kind, reason) do
+    IO.puts(
+      :stderr,
+      "Manifest temporary cleanup failed (#{failure_class(:error, cleanup)}); " <>
+        "previous manifest write failed (#{failure_class(kind, reason)})"
+    )
+  catch
+    _, _ -> :ok
+  end
+
+  defp failure_class(:error, %File.Error{reason: reason}) when is_atom(reason),
+    do: "File.Error/#{reason}"
+
+  defp failure_class(:error, %File.RenameError{reason: reason}) when is_atom(reason),
+    do: "File.RenameError/#{reason}"
+
+  defp failure_class(:error, reason), do: inspect(Exception.normalize(:error, reason).__struct__)
+  defp failure_class(kind, _reason), do: Atom.to_string(kind)
 
   def verify!(root) do
     app = application!(root)
