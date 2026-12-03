@@ -8686,15 +8686,10 @@ defmodule Tightbeam.Gateway do
         Enum.map(harnesses, fn harness ->
           key = Tightbeam.ProviderAccounts.switching_setting_key(harness)
 
-          previous =
-            if DB.Txn.q(txn, "SELECT value FROM org_settings WHERE key = ?1", [key]) == [["on"]],
-              do: "on",
-              else: "off"
-
-          changed? = previous != value
+          changed? =
+            Tightbeam.AccountSelection.set_switching_in_txn(txn, harness, value, true) == :changed
 
           if changed? do
-            :ok = Org.put_setting_in_txn(txn, key, value)
             projection = StateResources.query_config(txn, key)
 
             Tightbeam.Firehose.Publisher.committed_in_txn(txn, "config.updated", projection, %{

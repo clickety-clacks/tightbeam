@@ -933,10 +933,6 @@ defmodule Tightbeam.HarnessHealth do
 
   def typed_account_auth_rejection?(_reason), do: false
 
-  @doc "Record classified turn-failure evidence inside the turn's terminal transaction."
-  @spec observe_turn_failure_in_txn(Txn.t(), map(), map(), term(), term()) ::
-          nil | (-> :ok)
-
   defp observe_confirmed_account_auth_in_txn(
          txn,
          session,
@@ -1030,14 +1026,16 @@ defmodule Tightbeam.HarnessHealth do
   end
 
   @doc false
-  def record_turn_failure_in_txn(txn, session, turn, failed_stage, assessment, opts \\ [])
-
-  def record_turn_failure_in_txn(txn, session, turn, _failed_stage, _assessment,
-        confirmed_account_auth: true, provider_accounts_enabled: true) do
-    observe_confirmed_account_auth_in_txn(txn, session, turn)
+  def record_turn_failure_in_txn(txn, session, turn, failed_stage, assessment, opts \\ []) do
+    if Keyword.get(opts, :provider_accounts_enabled, false) and
+         Keyword.get(opts, :confirmed_account_auth, false) do
+      observe_confirmed_account_auth_in_txn(txn, session, turn)
+    else
+      record_unconfirmed_turn_failure_in_txn(txn, session, turn, failed_stage, assessment, opts)
+    end
   end
 
-  def record_turn_failure_in_txn(txn, session, turn, failed_stage, assessment, opts) do
+  defp record_unconfirmed_turn_failure_in_txn(txn, session, turn, failed_stage, assessment, opts) do
     replay_class = assessment.replay_class
 
     case assessment.class do
