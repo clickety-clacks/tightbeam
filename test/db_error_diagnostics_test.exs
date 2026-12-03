@@ -68,6 +68,38 @@ defmodule Tightbeam.DBErrorDiagnosticsTest do
     end
   end
 
+  test "an owner exit with a raised exception and stack logs only its safe cause" do
+    owner = start_observed_owner()
+    monitor = Process.monitor(owner)
+
+    crash =
+      try do
+        raise DB.Error, message: "UNIQUE constraint failed: #{@private_text} #{@secret}"
+      rescue
+        error -> {error, __STACKTRACE__}
+      end
+
+    Process.exit(owner, crash)
+    assert_receive {:DOWN, ^monitor, :process, ^owner, ^crash}, 5_000
+
+    assert_receive {:diagnostic_log, observer,
+                    "database owner exited (exit Tightbeam.DB.Error: UNIQUE constraint failed)"},
+                   5_000
+
+    assert observer != owner
+    refute_receive {:diagnostic_log, _, "database owner exited (" <> _}
+  end
+
+  test "a signal carrying a fake exception does not expose its fields" do
+    owner = start_observed_owner()
+    reason = %{__exception__: true, __struct__: :private_signal_tag, message: @secret}
+    Process.exit(owner, reason)
+
+    assert_receive {:diagnostic_log, _observer,
+                    "database owner exited (exit: unspecified reason)"},
+                   5_000
+  end
+
   test "stopping the database owner normally or under shutdown stays quiet" do
     for reason <- [:normal, :shutdown, {:shutdown, @secret}] do
       owner = start_observed_owner()
@@ -363,7 +395,7 @@ defmodule Tightbeam.DBErrorDiagnosticsTest do
   end
 
   test "failed migration cleanup records the prior class and still stops the owner" do
-    db = start_temporary_database!()
+    db = start_observed_owner()
     monitor = Process.monitor(db)
 
     assert {:error, %DB.Error{} = failure} =
@@ -378,6 +410,13 @@ defmodule Tightbeam.DBErrorDiagnosticsTest do
                    5_000
 
     assert_receive {:DOWN, ^monitor, :process, ^db, ^failure}, 5_000
+
+    assert_receive {:diagnostic_log, observer,
+                    "database owner exited (exit Tightbeam.DB.Error: migration PRAGMA restoration failed)"},
+                   5_000
+
+    assert observer != db
+    refute_receive {:diagnostic_log, _, "database owner exited (" <> _}
   end
 
   test "a rollback on a closed connection retains the native category", %{db: db} do

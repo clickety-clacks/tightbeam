@@ -45,9 +45,33 @@ defmodule Tightbeam.DBObservation do
     end
   end
 
+  defp owner_exit_summary({exception, stacktrace})
+       when is_exception(exception) and is_list(stacktrace),
+       do: owner_exit_summary(exception)
+
+  defp owner_exit_summary(%Tightbeam.DB.Error{message: "migration " <> detail} = error) do
+    if String.contains?(detail, "; pragma restoration failed: ") do
+      "exit Tightbeam.DB.Error: migration PRAGMA restoration failed"
+    else
+      owner_exception_summary(error)
+    end
+  end
+
+  defp owner_exit_summary(exception) when is_exception(exception),
+    do: owner_exception_summary(exception)
+
   defp owner_exit_summary({tag, _detail}) when is_atom(tag), do: owner_exit_summary(tag)
   defp owner_exit_summary(tag) when is_atom(tag), do: ErrorDiagnostic.log_summary(:exit, tag)
   defp owner_exit_summary(_reason), do: "exit: unspecified reason"
+
+  defp owner_exception_summary(%{__struct__: type} = exception) do
+    # An external exit signal can carry a map that merely looks like an exception.
+    if function_exported?(type, :exception, 1) do
+      "exit #{ErrorDiagnostic.safe_log_summary(exception)}"
+    else
+      "exit: unspecified reason"
+    end
+  end
 
   def call(server, payload, operation, budget, mode \\ :ordinary)
 
