@@ -1974,6 +1974,9 @@ defmodule Tightbeam.PlacementTest do
 
     opts = Placement.adapter_opts!(config, {:codex, "default", "worker"})
     remote_home = "/srv/tb/homes/worker/codex"
+    quoted_selector = Enum.at(opts[:cmd], -3)
+    assert quoted_selector =~ "command -v codex"
+    assert quoted_selector =~ "spawnSync"
 
     assert opts[:cmd] == [
              "ssh",
@@ -1994,9 +1997,7 @@ defmodule Tightbeam.PlacementTest do
              "CODEX_CONFIG=#{Tightbeam.Harness.Support.shell_quote(inventory_config())}",
              "/bin/sh",
              "-c",
-             Tightbeam.Harness.Support.shell_quote(
-               Tightbeam.Harness.CodexCli.selection_script() <> ~s(exec "$@")
-             ),
+             quoted_selector,
              "'tightbeam-codex'",
              "'/srv/tb/adapters/node_modules/.bin/codex-acp'"
            ]

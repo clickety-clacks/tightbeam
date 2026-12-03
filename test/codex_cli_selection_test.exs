@@ -1,65 +1,193 @@
 defmodule Tightbeam.CodexCliSelectionTest do
   use ExUnit.Case, async: true
 
-  alias Tightbeam.Harness.{Codex, CodexCli, Support}
+  alias Tightbeam.{Credentials, DB, Placement, Schema}
+  alias Tightbeam.Harness.{Codex, CodexCli}
 
   @tag :tmp_dir
-  test "launch and version reporting agree for explicit, native and bundled Codex", %{
-    tmp_dir: dir
-  } do
-    native = executable!(dir, "codex", "native")
-    pinned = executable!(dir, "pinned codex", "explicit")
-    missing = Path.join(dir, "missing")
-    empty_path = Path.join(dir, "empty")
-    File.mkdir!(empty_path)
+  test "launch and readiness execute the same explicit, PATH or bundled engine", %{tmp_dir: dir} do
+    {adapter, bundle, native, pinned, blank_bin, broken_bin} = fixture!(dir)
+    node = Path.dirname(System.find_executable("node"))
 
-    adapter = Path.join(dir, "codex-acp")
-
-    File.write!(adapter, ~S"""
-    #!/bin/sh
-    if [ "${1:-}" = cli ]; then shift; fi
-    if [ -n "${CODEX_PATH:-}" ]; then exec "$CODEX_PATH" "$@"; fi
-    printf 'codex-cli bundle
-    '
-    """)
-
-    File.chmod!(adapter, 0o755)
-
-    for {path, override, selected, label} <- [
-          {dir, nil, native, "native"},
-          {dir, pinned, pinned, "explicit"},
-          {empty_path, nil, adapter <> " cli", "bundle"},
-          {dir, "", adapter <> " cli", "bundle"}
+    for {bin, override, selected, version} <- [
+          {dir, nil, native, "0.201.0"},
+          {dir, pinned, pinned, "0.202.0"},
+          {dir, "", bundle, "0.200.0"},
+          {blank_bin, nil, bundle, "0.200.0"},
+          {broken_bin, nil, bundle, "0.200.0"}
         ] do
-      env = [{"PATH", path}, {"CODEX_PATH", override}]
+      marker = Path.join(dir, "engine-invocation")
+      env = [{"PATH", bin <> ":" <> node}, {"CODEX_PATH", override}, {"CODEX_MARKER", marker}]
+      target = target(adapter, dir, env)
 
-      target = %{
-        adapter_binary: adapter,
-        cwd: dir,
-        timeout: 5_000,
-        local_probe_env: fn ["PATH", "CODEX_PATH"] -> Enum.reject(env, &is_nil(elem(&1, 1))) end,
-        selector_run: fn [command | args] -> System.cmd(command, args, env: env) end
-      }
-
-      assert {:ok, %{bin: ^selected, version: version}} = Codex.probe_cli(target)
-      assert version == "codex-cli " <> label
+      assert {:ok, %{bin: ^selected, version: "codex-cli " <> ^version}} = Codex.probe_cli(target)
+      assert File.read!(marker) == selected <> "\n--version"
 
       [command | args] = CodexCli.launch_command(adapter, false)
-      assert System.cmd(command, args, env: env) == {version <> "\n", 0}
+      assert System.cmd(command, args, env: env) == {"", 0}
+      assert File.read!(marker) == selected <> "\napp-server"
 
-      # SSH joins and parses the remote command's words on the target.
+      # SSH joins these words and lets the target shell parse them.
       remote = Enum.join(CodexCli.launch_command(adapter, true), " ")
-      assert System.cmd("/bin/sh", ["-c", remote], env: env) == {version <> "\n", 0}
+      assert System.cmd("/bin/sh", ["-c", remote], env: env) == {"", 0}
+      assert File.read!(marker) == selected <> "\napp-server"
     end
 
-    env = [{"PATH", dir}, {"CODEX_PATH", missing}]
+    File.rm!(bundle)
+    env = [{"PATH", blank_bin <> ":" <> node}, {"CODEX_PATH", ""}]
+    assert {:error, {:exec_failed, detail}} = Codex.probe_cli(target(adapter, dir, env))
+    assert detail =~ "bundled Codex executable could not be resolved"
+
+    File.write!(bundle, ~s|console.error("bundle is broken"); process.exit(3);|)
+    assert {:error, {:exec_failed, detail}} = Codex.probe_cli(target(adapter, dir, env))
+    assert detail =~ "bundle is broken"
+
+    missing = Path.join(dir, "missing")
+    env = [{"PATH", dir <> ":" <> node}, {"CODEX_PATH", missing}]
     [command | args] = CodexCli.launch_command(adapter, false)
     assert {"", 127} = System.cmd(command, args, env: env)
+    assert {:error, {:exec_failed, _}} = Codex.probe_cli(target(adapter, dir, env))
   end
 
-  defp executable!(dir, name, label) do
-    path = Path.join(dir, name)
-    File.write!(path, "#!/bin/sh\nprintf '%s\\n' #{Support.shell_quote("codex-cli " <> label)}\n")
+  @tag :tmp_dir
+  test "catalogs use the selected native app-server and bundled client version", %{tmp_dir: dir} do
+    {adapter, bundle, native, pinned, _, _} = fixture!(dir)
+    host = Placement.local_host_name()
+    db = start_supervised!({DB, path: ":memory:", name: nil})
+    :ok = Schema.ensure_all(db)
+
+    cli_bin = Path.join(dir, "bin")
+    managed_bin = Path.join(dir, "adapters/node_modules/.bin")
+    File.mkdir_p!(cli_bin)
+    File.mkdir_p!(managed_bin)
+    File.ln_s!(native, Path.join(cli_bin, "codex"))
+    File.ln_s!(adapter, Path.join(managed_bin, "codex-acp"))
+
+    auth = Credentials.credential_path(dir, host, :openai)
+    File.mkdir_p!(Path.dirname(auth))
+    File.write!(auth, ~s({"OPENAI_API_KEY":"synthetic","tokens":{"access_token":"synthetic"}}))
+
+    # The provider route is synthetic; the native model-list program runs as emitted.
+    executable!(Path.join(cli_bin, "curl"), ~S"""
+    #!/bin/sh
+    for arg do
+      case "$arg" in
+        https:*) printf '%s' "$arg" > "$CODEX_REQUEST" ;;
+      esac
+    done
+    printf '{"models":[{"slug":"gpt-6-astra","display_name":"Astra","supported_reasoning_levels":[]}]}\n200 0.200.0\n'
+    """)
+
+    marker = Path.join(dir, "engine-invocation")
+    request = Path.join(dir, "subscription-request")
+
+    fixture_env = [
+      {"PATH", cli_bin <> ":" <> Path.dirname(System.find_executable("node"))},
+      {"CODEX_PATH", nil},
+      {"CODEX_RPC", "1"},
+      {"CODEX_MARKER", marker},
+      {"CODEX_REQUEST", request}
+    ]
+
+    sh = fn [command | args] = argv ->
+      if Enum.any?(argv, &String.contains?(&1, "api.openai.com/v1/models")) do
+        {~s({"data":[{"id":"gpt-6-astra"}]}) <> "\n200", 0}
+      else
+        System.cmd(command, args, env: fixture_env)
+      end
+    end
+
+    state = %{base_dir: dir, host_name: host, options: %{db: db, sh: sh}}
+
+    for {override, selected} <- [{nil, native}, {pinned, pinned}, {"", bundle}] do
+      if override != nil do
+        assert {:ok, _} =
+                 Placement.set_env_overlay(db, host, "codex", "CODEX_PATH", override, "test")
+      end
+
+      assert {:ok, [%{family: "gpt-6-astra"}]} =
+               Codex.fetch_catalog(Map.put(state, :credential_kind, :api_key))
+
+      assert File.read!(marker) == selected <> "\napp-server"
+    end
+
+    assert {:ok, [%{family: "gpt-6-astra"}]} =
+             Codex.fetch_catalog(Map.put(state, :credential_kind, :subscription))
+
+    assert File.read!(marker) == bundle <> "\n--version"
+    assert File.read!(request) =~ "client_version=0.200.0"
+  end
+
+  defp target(adapter, cwd, env) do
+    %{
+      adapter_binary: adapter,
+      cwd: cwd,
+      timeout: 5_000,
+      local_probe_env: fn names ->
+        Enum.filter(env, fn {key, value} -> key in names and value end)
+      end,
+      selector_run: fn [command | args] -> System.cmd(command, args, env: env) end
+    }
+  end
+
+  defp fixture!(dir) do
+    pkg = Path.join(dir, "adapter package")
+    bundle = Path.join(pkg, "node_modules/@openai/codex/bin/codex.js")
+    File.mkdir_p!(Path.dirname(bundle))
+    File.write!(bundle, ~s(process.env.ENGINE_LABEL = "0.200.0";\n) <> engine())
+    adapter = Path.join(pkg, "index.js")
+
+    # The package reports its own version before normal ACP startup.
+    executable!(adapter, """
+    #!/usr/bin/env node
+    if (process.argv.includes("--version")) { console.log("codex-acp 1.12.0"); process.exit(0); }
+    const {spawnSync} = require("node:child_process");
+    const path = process.env.CODEX_PATH;
+    const bundled = require.resolve("@openai/codex/bin/codex.js");
+    const child = spawnSync(path || process.execPath, path ? ["app-server"] : [bundled, "app-server"],
+      {stdio: "inherit"});
+    process.exit(child.status ?? 127);
+    """)
+
+    native = executable!(Path.join(dir, "codex"), native_engine("0.201.0"))
+    pinned = executable!(Path.join(dir, "pinned codex"), native_engine("0.202.0"))
+    blank_bin = Path.join(dir, "blank")
+    broken_bin = Path.join(dir, "broken")
+    File.mkdir!(blank_bin)
+    File.mkdir!(broken_bin)
+    executable!(Path.join(broken_bin, "codex"), "#!/bin/sh\nexit 127\n")
+    {adapter, bundle, native, pinned, blank_bin, broken_bin}
+  end
+
+  defp native_engine(version),
+    do: "#!/usr/bin/env node\nprocess.env.ENGINE_LABEL = #{inspect(version)};\n" <> engine()
+
+  defp engine do
+    ~S"""
+    const fs = require("node:fs");
+    const arg = process.argv[2];
+    fs.writeFileSync(process.env.CODEX_MARKER, fs.realpathSync(process.argv[1]) + "\n" + arg);
+    if (arg === "--version") console.log("codex-cli " + process.env.ENGINE_LABEL);
+    else if (arg !== "app-server") process.exit(2);
+    else if (process.env.CODEX_RPC === "1") {
+      require("node:readline").createInterface({input: process.stdin}).on("line", line => {
+        const request = JSON.parse(line);
+        if (request.method === "initialize") {
+          console.log(JSON.stringify({id: request.id, result: {
+            userAgent: "codex/" + process.env.ENGINE_LABEL
+          }}));
+        } else if (request.method === "model/list") {
+          console.log(JSON.stringify({id: request.id, result: {
+            data: [{id: "gpt-6-astra", hidden: false, supportedReasoningEfforts: []}]
+          }}));
+        }
+      });
+    }
+    """
+  end
+
+  defp executable!(path, body) do
+    File.write!(path, body)
     File.chmod!(path, 0o755)
     path
   end

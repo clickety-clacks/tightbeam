@@ -873,7 +873,10 @@ defmodule Tightbeam.Harness.Codex do
     selection =
       case executable do
         :bare_path ->
-          CodexCli.selection_script()
+          CodexCli.selection_script(catalog_adapter(state))
+
+        {:bound, ""} ->
+          ~s(export CODEX_PATH='')
 
         {:bound, path} ->
           """
@@ -899,10 +902,17 @@ export PATH
   # any model absent from that result. The provider's /v1/models IDs establish
   # entitlement separately; they cannot establish this client capability.
   @engine_model_list_js ~S"""
+  (() => {
   const {spawn} = require("node:child_process");
-  const binary = process.argv[1];
   const home = process.argv[2];
-  const child = spawn(binary, ["app-server"], {
+  let command;
+  try { command = nativeCommand(process.argv[1]); }
+  catch {
+    process.stdout.write(JSON.stringify({error: "bundled_executable_unavailable"}), () => process.exit(0));
+    return;
+  }
+  const [binary, ...args] = command;
+  const child = spawn(binary, [...args, "app-server"], {
     env: {...process.env, CODEX_HOME: home},
     stdio: ["pipe", "pipe", "ignore"]
   });
@@ -958,6 +968,7 @@ export PATH
   send({id: 1, method: "initialize", params: {
     clientInfo: {name: "tightbeam-catalog", title: "Tightbeam Catalog", version: "1"}
   }});
+  })();
   """
 
   defp probe_engine_models(state) do
@@ -966,9 +977,11 @@ export PATH
     host = Map.get(state, :host_name, Placement.local_host_name())
     home = Tightbeam.Homes.home_path(state.base_dir, host, :codex)
 
+    program = CodexCli.native_command_program() <> @engine_model_list_js
+
     script =
       "#{catalog_selection(state, executable)}\n" <>
-        "exec node -e #{Support.shell_quote(@engine_model_list_js)} " <>
+        "exec node -e #{Support.shell_quote(program)} " <>
         "#{Support.shell_quote(catalog_adapter(state))} #{Support.shell_quote(home)}"
 
     argv = Support.catalog_probe_argv(Map.get(state, :host_config, %{ssh: nil}).ssh, script)

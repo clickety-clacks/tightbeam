@@ -15,28 +15,81 @@ defmodule Tightbeam.Harness.CodexCli do
         /*) ;;
         *) selected="$PWD/$selected" ;;
       esac
-      if [ -f "$selected" ] && [ -x "$selected" ]; then
+      if [ -f "$selected" ] && [ -x "$selected" ] &&
+         { [ ! -x "$tightbeam_codex_adapter" ] ||
+           node -e 'const {spawnSync} = require("node:child_process");
+             const result = spawnSync(process.argv[1], ["--version"],
+               {encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 1200, killSignal: "SIGKILL"});
+             process.exit(result.status === 0 && result.stdout.trim() ? 0 : 1)' "$selected"; }; then
         export CODEX_PATH="$selected"
       fi
     fi
   fi
   """
 
+  @native_command ~S"""
+  function nativeCommand(adapter) {
+    if (process.env.CODEX_PATH) return [process.env.CODEX_PATH];
+    const entry = require("node:fs").realpathSync(adapter);
+    const bundled = require("node:module").createRequire(entry).resolve("@openai/codex/bin/codex.js");
+    return [process.execPath, bundled];
+  }
+  """
+
+  @bundle_version ~S"""
+  let command;
+  try { command = nativeCommand(process.argv[1]); }
+  catch { console.error("bundled Codex executable could not be resolved"); process.exit(69); }
+  const [binary, ...args] = command;
+  const result = require("node:child_process").spawnSync(binary, [...args, "--version"],
+    {encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 1200, killSignal: "SIGKILL"});
+  if (result.status !== 0 || !result.stdout.trim()) {
+    process.stderr.write(result.stderr || "bundled Codex executable failed to report its version");
+    process.exit(result.status || 69);
+  }
+  if (process.argv[2] === "report-path") process.stdout.write(args[0] + "\n");
+  process.stdout.write(result.stdout);
+  """
+
   def env_names, do: ["PATH", @override]
 
   def launch_command(adapter, remote?) do
-    args = [@selection <> ~s(exec "$@"), "tightbeam-codex", adapter]
+    script = ~S(tightbeam_codex_adapter=$1) <> "\n" <> @selection <> ~s(exec "$@")
+    args = [script, "tightbeam-codex", adapter]
     ["/bin/sh", "-c" | if(remote?, do: Enum.map(args, &Support.shell_quote/1), else: args)]
   end
 
-  def selection_script, do: @selection
+  def selection_script(adapter),
+    do: "tightbeam_codex_adapter=#{Support.shell_quote(adapter)}\n" <> @selection
 
-  def version_script(adapter) do
+  def native_command_program, do: @native_command
+
+  def version_script(adapter, report_path? \\ false) do
+    report = if report_path?, do: "report-path", else: "version"
+    bundle = Support.shell_quote(@native_command <> @bundle_version)
+
+    native =
+      if report_path? do
+        ~S"""
+        if version=$("$CODEX_PATH" --version 2>&1); then
+          printf '%s\n%s\n' "$CODEX_PATH" "$version"
+        else
+          status=$?
+          printf '%s\n' "$version"
+          exit "$status"
+        fi
+        """
+      else
+        ~S("$CODEX_PATH" --version)
+      end
+
     ~s"""
     if [ -n "${CODEX_PATH:-}" ]; then
-      "$CODEX_PATH" --version
+      #{native}
+    elif [ -x #{Support.shell_quote(adapter)} ]; then
+      node -e #{bundle} #{Support.shell_quote(adapter)} #{report}
     else
-      #{Support.shell_quote(adapter)} cli --version
+      exit 127
     fi
     """
   end
@@ -46,23 +99,7 @@ defmodule Tightbeam.Harness.CodexCli do
 
     script =
       "if [ -d #{cwd} ]; then cd #{cwd} || exit 69; fi\n" <>
-        @selection <>
-        ~s"""
-        if [ -n "${CODEX_PATH:-}" ]; then
-          bin="$CODEX_PATH"
-        elif [ -x #{Support.shell_quote(adapter)} ]; then
-          bin=#{Support.shell_quote(adapter <> " cli")}
-        else
-          exit 127
-        fi
-        if version=$(exec 2>&1; #{version_script(adapter)}); then
-          printf '%s\n%s\n' "$bin" "$version"
-        else
-          status=$?
-          printf '%s\n' "$version"
-          exit "$status"
-        fi
-        """
+        selection_script(adapter) <> "exec 2>&1\n" <> version_script(adapter, true)
 
     env = Enum.map(env, fn {key, value} -> key <> "=" <> value end)
     argv = ["/usr/bin/env" | env ++ ["/bin/sh", "-c", script]]

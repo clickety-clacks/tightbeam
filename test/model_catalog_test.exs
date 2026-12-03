@@ -2231,7 +2231,7 @@ defmodule Tightbeam.ModelCatalogTest do
       assert line =~
                Path.join([ctx.satellite_base, "adapters", "node_modules", ".bin", "codex-acp"])
 
-      assert line =~ "cli --version"
+      assert line =~ "@openai/codex/bin/codex.js"
       assert line =~ "client_version=${raw##* }"
       refute line =~ ~r/client_version=\d/
 
