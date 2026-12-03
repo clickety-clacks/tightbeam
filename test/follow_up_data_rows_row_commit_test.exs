@@ -24,6 +24,7 @@ defmodule Tightbeam.FollowUpDataRowsRowCommitTest do
   @rule_name "claim-followup-probe"
   @data_holder "claim-followup-data"
   @closure_holder "claim-followup-closure"
+  @same_build_holder "claim-followup-same-build"
 
   setup do
     previous = Application.fetch_env(:tightbeam, :follow_up_data_rows)
@@ -40,7 +41,10 @@ defmodule Tightbeam.FollowUpDataRowsRowCommitTest do
     :ok = Tightbeam.Schema.ensure_all(db)
 
     base_dir =
-      Path.join(System.tmp_dir!(), "tightbeam-claim-followup-#{System.unique_integer([:positive])}")
+      Path.join(
+        System.tmp_dir!(),
+        "tightbeam-claim-followup-#{System.unique_integer([:positive])}"
+      )
 
     rules = Path.join(base_dir, "identity/rules")
     File.mkdir_p!(rules)
@@ -56,7 +60,7 @@ defmodule Tightbeam.FollowUpDataRowsRowCommitTest do
     # No rules yet, so the turns queued below file nothing.
     Rules.load!(base_dir, Map.keys(handlers))
 
-    for holder <- [@data_holder, @closure_holder] do
+    for holder <- [@same_build_holder, @data_holder, @closure_holder] do
       Org.create(db, %{
         session_key: holder,
         display_name: holder,
@@ -104,13 +108,35 @@ defmodule Tightbeam.FollowUpDataRowsRowCommitTest do
   end
 
   test "a claim stopped after commit finishes exactly once under a later build", ctx do
+    # With the setting off, the site writes today's closure row, the same way
+    # and with the same behaviour: replayed by the build that wrote it, it
+    # files the notice once. The row names the writing build's checksum, so
+    # any edit to Ledger, this conversion included, changes what a later build
+    # accepts; that is the defect the data row removes.
+    Application.put_env(:tightbeam, :follow_up_data_rows, false)
+
+    same_build_proxy =
+      start_supervised!(Supervisor.child_spec({EffectRefusal, ctx.db}, id: :same_build_claim))
+
+    {{:ok, %{seq: same_build_seq}}, _log} =
+      with_log(fn ->
+        Ledger.claim_next(same_build_proxy, @same_build_holder, "claim-followup")
+      end)
+
+    assert [[1, same_build_payload, 0, 0]] = pending(ctx.db)
+    assert_closure_row(same_build_payload, same_build_seq)
+    capture_log(fn -> retry_now(ctx.db, ctx.retry) end)
+    assert pending(ctx.db) == []
+    assert notice_count(ctx.db) == ctx.notices + 1
+    assert latest_notice(ctx.db) == [@same_build_holder, "claimed for process:tightbeam"]
+
     Application.put_env(:tightbeam, :follow_up_data_rows, true)
     proxy = start_supervised!({EffectRefusal, ctx.db})
 
     {{:ok, %{seq: data_seq}}, _log} =
       with_log(fn -> Ledger.claim_next(proxy, @data_holder, "claim-followup") end)
 
-    assert notice_count(ctx.db) == ctx.notices
+    assert notice_count(ctx.db) == ctx.notices + 1
 
     # The owed work is data: a kind and facts, no module, checksum or function.
     assert [[2, payload, 0, 0]] = pending(ctx.db)
@@ -121,7 +147,7 @@ defmodule Tightbeam.FollowUpDataRowsRowCommitTest do
     assert source == "running_turn:#{data_seq}"
     refute payload =~ "Elixir."
 
-    # With the setting off, the same site stores today's closure row.
+    # A second closure row, owed when the build changes.
     Application.put_env(:tightbeam, :follow_up_data_rows, false)
 
     closure_proxy =
@@ -133,14 +159,8 @@ defmodule Tightbeam.FollowUpDataRowsRowCommitTest do
     {:ok, [[closure_payload]]} =
       DB.query(ctx.db, "SELECT payload FROM pending_recognition WHERE version=1")
 
+    assert_closure_row(closure_payload, closure_seq)
     ledger_md5 = Ledger.module_info(:md5)
-
-    assert {Ledger, ^ledger_md5, callback, _result, transitions, false} =
-             :erlang.binary_to_term(closure_payload)
-
-    assert is_function(callback, 2)
-    assert :erlang.fun_info(callback, :module) == {:module, Ledger}
-    assert %{verb: "post", row_id: ^closure_seq} = Enum.find(transitions, &(&1.domain == "running_turn"))
 
     # Later build: the module that defined the claim's follow-up and the
     # installed handler are both rebuilt.
@@ -157,14 +177,8 @@ defmodule Tightbeam.FollowUpDataRowsRowCommitTest do
 
     # The data row replayed: exactly one more notice, for the claimed turn's
     # holder.
-    assert notice_count(ctx.db) == ctx.notices + 1
-
-    assert {:ok, [[@data_holder, "claimed for process:tightbeam"]]} =
-             DB.query(
-               ctx.db,
-               "SELECT sessionKey,prompt FROM wakes WHERE origin=?1 ORDER BY rowid DESC LIMIT 1",
-               ["remedy:" <> @rule_name]
-             )
+    assert notice_count(ctx.db) == ctx.notices + 2
+    assert latest_notice(ctx.db) == [@data_holder, "claimed for process:tightbeam"]
 
     # The closure row is refused by the later build and is still owed.
     assert [[1, ^closure_payload, attempts, 0]] = pending(ctx.db)
@@ -172,12 +186,43 @@ defmodule Tightbeam.FollowUpDataRowsRowCommitTest do
 
     # Retrying again adds nothing for the settled data row.
     capture_log(fn -> retry_now(ctx.db, ctx.retry) end)
-    assert notice_count(ctx.db) == ctx.notices + 1
+    assert notice_count(ctx.db) == ctx.notices + 2
+  end
+
+  # Today's closure row: the defining module, the writing build's checksum,
+  # the site's callback, the commit's result and its recorded transitions.
+  defp assert_closure_row(payload, seq) do
+    ledger_md5 = Ledger.module_info(:md5)
+
+    assert {Ledger, ^ledger_md5, callback, {:ok, %{seq: ^seq}}, transitions, false} =
+             :erlang.binary_to_term(payload)
+
+    assert is_function(callback, 2)
+    assert :erlang.fun_info(callback, :module) == {:module, Ledger}
+    assert {:name, name} = :erlang.fun_info(callback, :name)
+    assert Atom.to_string(name) =~ "claim_expected"
+
+    assert %{verb: "post", row_id: ^seq} =
+             Enum.find(transitions, &(&1.domain == "running_turn"))
+  end
+
+  defp latest_notice(db) do
+    {:ok, [row]} =
+      DB.query(
+        db,
+        "SELECT sessionKey,prompt FROM wakes WHERE origin=?1 ORDER BY rowid DESC LIMIT 1",
+        ["remedy:" <> @rule_name]
+      )
+
+    row
   end
 
   defp pending(db) do
     {:ok, rows} =
-      DB.query(db, "SELECT version,payload,attempts,flagged FROM pending_recognition ORDER BY version DESC")
+      DB.query(
+        db,
+        "SELECT version,payload,attempts,flagged FROM pending_recognition ORDER BY version DESC"
+      )
 
     rows
   end
