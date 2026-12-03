@@ -5021,16 +5021,20 @@ defmodule Tightbeam.RulesTest do
       create_work_item(ctx, item, owner)
       set_work_item_owner(ctx, item, opener.session_key)
 
+      # The historical row is the closure writer's, whatever the current
+      # writer setting; replay below runs under the current one.
       transition =
-        review_notice_source(
-          Map.put(ctx, :retain_v1, true),
-          @replay_kind,
-          owner,
-          item,
-          opener,
-          holder,
-          reviewer
-        )
+        with_follow_up_data_rows(false, fn ->
+          review_notice_source(
+            Map.put(ctx, :retain_v1, true),
+            @replay_kind,
+            owner,
+            item,
+            opener,
+            holder,
+            reviewer
+          )
+        end)
 
       assert {:ok, [[row_id, 1, payload]]} =
                DB.query(ctx.db, "SELECT id,version,payload FROM pending_recognition")
@@ -5085,6 +5089,20 @@ defmodule Tightbeam.RulesTest do
       refute Enum.any?(EventLog.lifecycle_events(ctx.db), fn event ->
                event.kind == "rule_notice_failed" and event.subject == rule
              end)
+    end
+  end
+
+  defp with_follow_up_data_rows(setting, fun) do
+    previous = Application.fetch_env(:tightbeam, :follow_up_data_rows)
+    Application.put_env(:tightbeam, :follow_up_data_rows, setting)
+
+    try do
+      fun.()
+    after
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, :follow_up_data_rows, value)
+        :error -> Application.delete_env(:tightbeam, :follow_up_data_rows)
+      end
     end
   end
 

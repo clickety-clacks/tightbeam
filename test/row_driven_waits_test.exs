@@ -452,6 +452,136 @@ defmodule Tightbeam.RowDrivenWaitsTest do
     assert turn_count(ctx.db, success.wake_id) == 1
   end
 
+  describe "follow-ups stopped after commit and replayed by a later build" do
+    import ExUnit.CaptureLog
+    alias Tightbeam.FollowUpReplay
+
+    # A withdrawal carries its transition in the commit's result. The waits on
+    # each request show which row replayed and with what transition.
+    test "a withdrawal recognizes its wait exactly once; the closure row is refused", ctx do
+      ask = fn ->
+        Escalation.ask(ctx.db, %{
+          verb: "ask",
+          origin: "agent:resolver",
+          principal: {:session, "resolver"},
+          session_key: "holder",
+          params: %{question: "Proceed?"}
+        })
+      end
+
+      withdraw = fn server, request ->
+        Escalation.withdraw(server, %{
+          origin: "agent:resolver",
+          principal: {:session, "resolver"},
+          params: %{request_id: request.id, reason: "no longer needed"}
+        })
+      end
+
+      data_request = ask.()
+      closure_request = ask.()
+
+      data_wait =
+        register_wait(ctx.db, due_after(), decision_predicate(data_request.id, "withdrawn"))
+
+      closure_wait =
+        register_wait(ctx.db, due_after(), decision_predicate(closure_request.id, "withdrawn"))
+
+      FollowUpReplay.data_rows!(true)
+      data_proxy = start_supervised!({FollowUpReplay.EffectRefusal, ctx.db}, id: :data_withdraw)
+      {%{status: "withdrawn"}, _} = with_log(fn -> withdraw.(data_proxy, data_request) end)
+
+      FollowUpReplay.data_rows!(false)
+
+      closure_proxy =
+        start_supervised!({FollowUpReplay.EffectRefusal, ctx.db}, id: :closure_withdraw)
+
+      {%{status: "withdrawn"}, _} = with_log(fn -> withdraw.(closure_proxy, closure_request) end)
+
+      # Both are owed, and neither wait has seen its withdrawal.
+      assert [[2, _, 0, 0], [1, closure_payload, 0, 0]] = FollowUpReplay.pending(ctx.db)
+      assert Wakes.get(ctx.db, data_wait.wake_id).recognition_path == nil
+      assert Wakes.get(ctx.db, closure_wait.wake_id).recognition_path == nil
+
+      later_builds!(Escalation, "lib/tightbeam/escalation.ex")
+      replay_passes(ctx.db)
+
+      recognized = Wakes.get(ctx.db, data_wait.wake_id)
+      assert recognized.recognition_disposition == "withdrawn"
+
+      assert %{
+               "verb" => "withdraw",
+               "domain" => "decision_request",
+               "row_id" => data_id,
+               "principal" => "agent:resolver",
+               "bindings" => %{"decision_request_id" => data_id},
+               "field" => %{"name" => "status", "old" => "open", "new" => "withdrawn"}
+             } = recognized.recognition_transition
+
+      assert data_id == data_request.id
+      assert_closure_refused(ctx.db, closure_payload)
+      assert Wakes.get(ctx.db, closure_wait.wake_id).recognition_path == nil
+
+      # Further passes recognize nothing twice.
+      replay_passes(ctx.db)
+      assert Wakes.get(ctx.db, data_wait.wake_id) == recognized
+    end
+
+    # An artifact record builds its transition after the commit as a closure,
+    # inside the commit as data.
+    test "an artifact record recognizes its wait exactly once; the closure row is refused",
+         ctx do
+      work_item(ctx.db, "wi-output")
+      assignment(ctx.db, "PD", "resolver", "wi-output")
+      assignment(ctx.db, "PC", "resolver", "wi-output")
+      digest = &Base.encode16(:crypto.hash(:sha256, &1), case: :lower)
+      {data_hash, closure_hash} = {digest.("data row content"), digest.("closure row content")}
+      data_wait = register_wait(ctx.db, due_after(), artifact_predicate("PD", data_hash, false))
+
+      closure_wait =
+        register_wait(ctx.db, due_after(), artifact_predicate("PC", closure_hash, false))
+
+      FollowUpReplay.data_rows!(true)
+      data_proxy = start_supervised!({FollowUpReplay.EffectRefusal, ctx.db}, id: :data_record)
+      {data_artifact, _} = with_log(fn -> record_artifact(data_proxy, "PD", data_hash) end)
+
+      FollowUpReplay.data_rows!(false)
+
+      closure_proxy =
+        start_supervised!({FollowUpReplay.EffectRefusal, ctx.db}, id: :closure_record)
+
+      {closure_artifact, _} =
+        with_log(fn -> record_artifact(closure_proxy, "PC", closure_hash) end)
+
+      # The caller got the artifact either way.
+      assert %{artifact_id: data_id, content_sha256: ^data_hash} = data_artifact
+      assert %{content_sha256: ^closure_hash} = closure_artifact
+      assert [[2, _, 0, 0], [1, closure_payload, 0, 0]] = FollowUpReplay.pending(ctx.db)
+      assert Wakes.get(ctx.db, data_wait.wake_id).recognition_path == nil
+
+      later_builds!(Artifacts, "lib/tightbeam/artifacts.ex")
+      replay_passes(ctx.db)
+
+      recognized = Wakes.get(ctx.db, data_wait.wake_id)
+      assert recognized.recognition_path == "success"
+
+      assert %{
+               "verb" => "artifact-record",
+               "domain" => "artifact",
+               "row_id" => ^data_id,
+               "principal" => "session:resolver",
+               "bindings" => %{
+                 "artifact" => %{"artifactId" => ^data_id, "contentSha256" => ^data_hash}
+               }
+             } = recognized.recognition_transition
+
+      assert_closure_refused(ctx.db, closure_payload)
+      assert Wakes.get(ctx.db, closure_wait.wake_id).recognition_path == nil
+
+      replay_passes(ctx.db)
+      assert Wakes.get(ctx.db, data_wait.wake_id) == recognized
+    end
+  end
+
   test "artifact and exact-revision review waits preserve producer and revision identity", ctx do
     work_item(ctx.db, "wi-output")
     assignment(ctx.db, "P", "resolver", "wi-output")
@@ -2004,4 +2134,35 @@ defmodule Tightbeam.RowDrivenWaitsTest do
   end
 
   defp due_after, do: System.system_time(:millisecond) + 60_000
+
+  # The defining module and the installed handler, rebuilt with new checksums.
+  defp later_builds!(module, path) do
+    Tightbeam.FollowUpReplay.later_build!(module, Tightbeam.FollowUpReplay.source_path(path))
+
+    Tightbeam.FollowUpReplay.later_build!(
+      Tightbeam.Recognition.RowCommitEffects,
+      Tightbeam.FollowUpReplay.source_path("lib/tightbeam/recognition/row_commit_effects.ex")
+    )
+  end
+
+  # Both rows due once, then one worker pass per row; a failed row keeps the
+  # backoff its failure set.
+  defp replay_passes(db) do
+    retry = :sys.get_state(GenServer.whereis(db)).retry
+    :ok = DB.execute(db, "UPDATE pending_recognition SET nextAt=0 WHERE flagged=0 AND attempts=0")
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      for _pass <- 1..2 do
+        send(retry, :retry)
+        :sys.get_state(retry, 30_000)
+      end
+    end)
+  end
+
+  defp assert_closure_refused(db, payload) do
+    assert [[1, ^payload, 1, 0]] = Tightbeam.FollowUpReplay.pending(db)
+
+    assert {:ok, [["recognition", "build-changed"]]} =
+             DB.query(db, "SELECT errorClass,errorCode FROM pending_recognition_failures")
+  end
 end
