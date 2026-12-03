@@ -197,9 +197,17 @@ defmodule Tightbeam.DBObservation do
 
         case response do
           {{:error, %{message: message}}, _} when is_binary(message) ->
-            if String.contains?(message, "readonly"),
-              do: owner_request(server, request, envelope, remaining(envelope)),
-              else: response
+            if String.contains?(message, "readonly") do
+              cause =
+                if message == "attempt to write a readonly database",
+                  do: "sqlite_readonly",
+                  else: sqlite_class({:error, message})
+
+              Logger.warning("database query rerouted to owner: #{cause}")
+              owner_request(server, request, envelope, remaining(envelope))
+            else
+              response
+            end
 
           _ ->
             response
@@ -288,7 +296,11 @@ defmodule Tightbeam.DBObservation do
         :ok
     end
   rescue
-    _ -> Logger.warning("dispatch audit could not be recorded in primary transaction")
+    error ->
+      Logger.warning(
+        "dispatch audit could not be recorded in primary transaction: " <>
+          ErrorDiagnostic.log_summary(:error, error)
+      )
   end
 
   def server(envelope, sqlite_budget, fun) do

@@ -52,8 +52,14 @@ defmodule Tightbeam.DispatchAudit do
     records = [record | waiting(@batch - 1)]
 
     case write(owner, records) do
-      {:ok, _} -> :ok
-      {:error, _} -> Logger.warning("#{length(records)} dispatch audits could not be recorded")
+      {:ok, _} ->
+        :ok
+
+      {:error, error} ->
+        Logger.warning(
+          "#{length(records)} dispatch audits could not be recorded: " <>
+            DB.audit_failure_summary(error)
+        )
     end
 
     {:noreply, owner}

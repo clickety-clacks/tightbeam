@@ -193,7 +193,7 @@ defmodule Tightbeam.CredentialsTest do
     alias Tightbeam.{DB, Placement, ProviderAccounts, Schema}
 
     db = start_supervised!({DB, path: ":memory:", name: :account_finish_fixture})
-    assert :ok = Schema.ensure_all(db)
+    assert :ok = Schema.ensure_all(db, provider_accounts_enabled: true)
     host = Placement.local_host_name()
 
     assert {:ok, account} =
