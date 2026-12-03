@@ -307,5 +307,7 @@ defmodule Tightbeam.Harness.Fixture do
       @adapter_replacements,
       wire_name()
     )
+
+    :ok
   end
 end
