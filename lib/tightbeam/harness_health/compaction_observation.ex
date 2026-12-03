@@ -3,6 +3,7 @@ defmodule Tightbeam.HarnessHealth.CompactionObservation do
 
   alias Tightbeam.DB
   alias Tightbeam.DB.Txn
+  alias Tightbeam.HarnessHealth.ModelRateLimit
 
   @ddl """
   CREATE TABLE IF NOT EXISTS harness_compaction_observations (
@@ -42,18 +43,31 @@ defmodule Tightbeam.HarnessHealth.CompactionObservation do
   end
 
   def recent(db, harness, host, earliest, account_id \\ nil) do
+    {joins, filter, args} =
+      if ModelRateLimit.account_schema?(db) do
+        {
+          """
+          LEFT JOIN harness_model_rate_limits held ON held.compactionAttemptKey=observation.attemptKey
+          LEFT JOIN harness_model_rate_limit_accounts scope ON scope.limitId=held.id
+          """,
+          "AND (scope.accountId IS NULL OR scope.accountId=?4)",
+          [harness, host, earliest, account_id]
+        }
+      else
+        {"", "", [harness, host, earliest]}
+      end
+
     case DB.query(
            db,
            """
            SELECT observation.attemptKey,observation.model,observation.failureClass,observation.observedAt
            FROM harness_compaction_observations observation
-           LEFT JOIN harness_model_rate_limits held ON held.compactionAttemptKey=observation.attemptKey
-           LEFT JOIN harness_model_rate_limit_accounts scope ON scope.limitId=held.id
+           #{joins}
            WHERE observation.harness=?1 AND observation.host=?2 AND observation.observedAt>=?3
-             AND (scope.accountId IS NULL OR scope.accountId=?4)
+           #{filter}
            ORDER BY observation.observedAt DESC,observation.attemptKey DESC LIMIT 1
            """,
-           [harness, host, earliest, account_id]
+           args
          ) do
       {:ok, [[attempt, model, failure, observed_at]]} ->
         %{

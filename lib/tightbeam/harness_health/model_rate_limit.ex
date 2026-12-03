@@ -56,11 +56,14 @@ defmodule Tightbeam.HarnessHealth.ModelRateLimit do
     """)
   end
 
-  def account_schema?(txn) do
-    Txn.q(
-      txn,
-      "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='harness_model_rate_limit_accounts'"
-    ) == [[1]]
+  def account_schema?(db) do
+    case DB.query(
+           db,
+           "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='harness_model_rate_limit_accounts'"
+         ) do
+      {:ok, [[1]]} -> true
+      {:ok, []} -> false
+    end
   end
 
   @doc "Record one model-scoped limit."

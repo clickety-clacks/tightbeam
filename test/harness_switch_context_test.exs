@@ -615,7 +615,8 @@ defmodule Tightbeam.HarnessSwitchContextTest do
   test "a model-named Claude weekly limit steers later switches and fails over without parking Claude" do
     host = Tightbeam.Placement.local_host_name()
     db = start_supervised!({Tightbeam.DB, path: ":memory:", name: nil})
-    :ok = Tightbeam.Schema.ensure_all(db)
+    :ok = Tightbeam.Schema.ensure_all(db, provider_accounts_enabled: false)
+    refute Tightbeam.HarnessHealth.ModelRateLimit.account_schema?(db)
 
     catalog = %{
       "codex" => {[catalog_entry("gpt-6-luna", :openai)], :fresh},
