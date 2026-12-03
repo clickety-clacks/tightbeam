@@ -635,7 +635,8 @@ defmodule Tightbeam.NoticeBatcher do
                fn txn, result ->
                  Wakes.row_commit_in_txn(txn, [])
                  result
-               end
+               end,
+               data_kind: "row-commit-effects"
              ) do
           {:ok, {:deliveries, chunks, undeliverable_notices}} ->
             Enum.each(undeliverable_notices, fn {wake_id, source_recipient, notice} ->
@@ -675,7 +676,8 @@ defmodule Tightbeam.NoticeBatcher do
            fn txn, target ->
              Wakes.row_commit_in_txn(txn, [])
              target
-           end
+           end,
+           data_kind: "row-commit-effects"
          ) do
       {:ok, nil} ->
         {targets, deferred}
