@@ -28,6 +28,7 @@ defmodule Tightbeam.HarklightWakes do
 
   @feed_state_retry_delays [250, 500, 1_000, 2_000, 5_000, 10_000, 30_000]
   @feed_read_retry_delay 250
+  @feed_manager_call_timeout 30_000
   @retry_delays [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000, 300_000]
 
   # Recoveries of reported outages are gathered this long and told together.
@@ -2371,7 +2372,7 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp valid_worker?(state, handle, {pid, _tag}) do
-    Map.get(state.workers, handle) == pid and
+    Map.get(state.workers, handle) == pid and Process.alive?(pid) and
       not MapSet.member?(state.stopping, handle) and
       not MapSet.member?(state.restart, handle)
   end
@@ -3128,7 +3129,7 @@ defmodule Tightbeam.HarklightWakes do
 
     {:ok, pid} =
       Task.start_link(fn ->
-        case GenServer.call(manager, {:start_feed, handle}, :infinity) do
+        case call_feed_manager(manager, {:start_feed, handle}) do
           {:listen, vendor_id} -> state.listener.(manager, handle, vendor_id)
           stop when stop in [:skip, :defer] -> :ok
         end
@@ -3285,7 +3286,7 @@ defmodule Tightbeam.HarklightWakes do
     Process.flag(:trap_exit, true)
 
     with executable when is_binary(executable) <- HarklightAgent.find_executable(),
-         {:ok, db, start} <- GenServer.call(manager, {:feed_start, handle}, :infinity) do
+         {:ok, db, start} <- call_feed_manager(manager, {:feed_start, handle}) do
       case start do
         {:pending, open, older} ->
           open_pending(manager, db, executable, handle, open, older, state_delays)
@@ -3306,7 +3307,7 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp record_feed_ready(manager, handle, delays) do
-    case GenServer.call(manager, {:feed_ready, handle}, :infinity) do
+    case call_feed_manager(manager, {:feed_ready, handle}) do
       {:error, "feed_state_unavailable"} ->
         [delay | rest] = delays
 
@@ -3421,7 +3422,7 @@ defmodule Tightbeam.HarklightWakes do
   defp finish_pending(result, _manager, _handle), do: result
 
   defp pending_step(manager, handle, step),
-    do: GenServer.call(manager, {:pending_open, handle, step}, :infinity)
+    do: call_feed_manager(manager, {:pending_open, handle, step})
 
   # Runs to its end as that feed's only child.
   defp run_agent(manager, handle, executable, args) do
@@ -3561,7 +3562,7 @@ defmodule Tightbeam.HarklightWakes do
 
           # The wrapper buffers forwarding until we say continue. If this
           # worker has already been fenced, forward only to the drain.
-          case GenServer.call(manager, {:listener_port, handle, port}, :infinity) do
+          case call_feed_manager(manager, {:listener_port, handle, port}) do
             :ok ->
               true = Port.command(port, "continue\n")
               receive_lines(manager, port, handle, initial, [], feed)
@@ -3828,7 +3829,7 @@ defmodule Tightbeam.HarklightWakes do
          %{baseline: nil} = feed
        )
        when is_map(focus) do
-    with :ok <- GenServer.call(manager, {:feed_live, handle}, :infinity), do: {:ok, feed}
+    with :ok <- call_feed_manager(manager, {:feed_live, handle}), do: {:ok, feed}
   end
 
   defp apply_listener_frame(_manager, _handle, %{"kind" => "focus"}, feed), do: {:ok, feed}
@@ -3908,7 +3909,7 @@ defmodule Tightbeam.HarklightWakes do
 
   defp submit_feed(manager, handle, rev, frames, mode, feed) do
     with {:ok, frames} <- feed_entry_items(feed, handle, frames) do
-      GenServer.call(manager, {:feed_capture, handle, rev, frames, mode}, :infinity)
+      call_feed_manager(manager, {:feed_capture, handle, rev, frames, mode})
     end
   end
 
@@ -4132,8 +4133,11 @@ defmodule Tightbeam.HarklightWakes do
   defp blank_to_nil(""), do: nil
   defp blank_to_nil(value), do: value
 
+  defp call_feed_manager(manager, request),
+    do: GenServer.call(manager, request, @feed_manager_call_timeout)
+
   defp finish(manager, handle, status) do
-    GenServer.call(manager, {:finished, handle, status}, :infinity)
+    call_feed_manager(manager, {:finished, handle, status})
   end
 
   @doc false
