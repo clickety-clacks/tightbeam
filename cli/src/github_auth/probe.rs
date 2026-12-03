@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -182,7 +183,7 @@ pub(super) fn probe_with(hostname: &str, gh: &impl Gh) -> GithubStatus {
                 state: GithubState::Live,
                 failed_phase: "gh api",
                 account: (!account.is_empty()).then_some(account),
-                git_protocol: git_protocol(gh, hostname),
+                git_protocol: git_protocol(gh),
                 git_remote: None,
                 git_ready: None,
                 detail: Scrubbed::new("gh api authenticated successfully"),
@@ -195,7 +196,7 @@ pub(super) fn probe_with(hostname: &str, gh: &impl Gh) -> GithubStatus {
                 state: classify_api_failure(&detail),
                 failed_phase: "gh api",
                 account: None,
-                git_protocol: git_protocol(gh, hostname),
+                git_protocol: git_protocol(gh),
                 git_remote: None,
                 git_ready: None,
                 detail: Scrubbed::new(detail),
@@ -206,7 +207,7 @@ pub(super) fn probe_with(hostname: &str, gh: &impl Gh) -> GithubStatus {
             state: GithubState::Unknown,
             failed_phase: "gh api",
             account: None,
-            git_protocol: git_protocol(gh, hostname),
+            git_protocol: git_protocol(gh),
             git_remote: None,
             git_ready: None,
             detail: Scrubbed::new(error),
@@ -374,14 +375,43 @@ fn classify_api_failure(detail: &str) -> GithubState {
     }
 }
 
-fn git_protocol(gh: &impl Gh, hostname: &str) -> Option<String> {
-    let _ = hostname;
-    let output = gh.output(&["config", "get", "git_protocol"]).ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        .filter(|value| !value.is_empty())
+fn git_protocol(gh: &impl Gh) -> Option<String> {
+    let output = gh.output(&["config", "get", "git_protocol"]);
+    git_protocol_from_output(output, &mut io::stderr().lock())
+}
+
+fn git_protocol_from_output(
+    output: Result<Output, String>,
+    stderr: &mut impl Write,
+) -> Option<String> {
+    let output = match output {
+        Ok(output) => output,
+        Err(cause) => {
+            // Gh reports subprocess failures as strings. Keep only its bounded
+            // operation category since another implementation may include paths.
+            let reason = if cause.starts_with("failed to run gh config get git_protocol:") {
+                "could not launch command"
+            } else if cause.starts_with("failed reading gh config get git_protocol output:") {
+                "could not read command output"
+            } else if cause.starts_with("failed waiting for gh config get git_protocol:") {
+                "could not wait for command"
+            } else if cause.starts_with("gh config get git_protocol timed out after ") {
+                "command timed out"
+            } else {
+                "command failed"
+            };
+            let _ = writeln!(stderr, "GitHub protocol probe failed: {reason}");
+            return None;
+        }
+    };
+    if output.status.success() {
+        let protocol = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        return (!protocol.is_empty()).then_some(protocol);
+    }
+    if output.status.code() != Some(1) || !output.stdout.is_empty() || !output.stderr.is_empty() {
+        let _ = writeln!(stderr, "GitHub protocol probe failed: {}", output.status);
+    }
+    None
 }
 
 fn stderr_or_stdout(output: &Output) -> String {
@@ -546,6 +576,35 @@ mod tests {
         assert_eq!(status.state, GithubState::Live);
         assert_eq!(status.account.as_deref(), Some("octo"));
         assert_eq!(status.git_protocol.as_deref(), Some("https"));
+    }
+
+    #[test]
+    fn optional_protocol_diagnoses_command_failures_without_command_output() {
+        let mut warning = Vec::new();
+        assert_eq!(
+            git_protocol_from_output(Ok(out(1, "", "")), &mut warning),
+            None
+        );
+        assert!(warning.is_empty());
+
+        assert_eq!(
+            git_protocol_from_output(
+                Err("failed to run gh config get git_protocol: private-config-path".to_owned()),
+                &mut warning,
+            ),
+            None
+        );
+        assert_eq!(
+            git_protocol_from_output(
+                Ok(out(2, "private-protocol", "private-command-output")),
+                &mut warning,
+            ),
+            None
+        );
+        assert_eq!(
+            String::from_utf8(warning).unwrap(),
+            "GitHub protocol probe failed: could not launch command\nGitHub protocol probe failed: exit status: 2\n"
+        );
     }
 
     #[test]
