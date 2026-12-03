@@ -28,6 +28,18 @@ defmodule Tightbeam.Harness.Support do
 
   def local?(target), do: target.host_config.ssh == nil
 
+  @doc false
+  def adapter_patch_detail(detail, label, :applied),
+    do: detail <> "; #{label} adapter patch applied"
+
+  def adapter_patch_detail(detail, label, :already_present),
+    do: detail <> "; #{label} adapter patch already present"
+
+  def adapter_patch_detail(detail, label, :unsupported_version),
+    do: detail <> "; #{label} adapter patch skipped (unsupported version)"
+
+  def adapter_patch_detail(detail, _label, _result), do: detail
+
   def system_cmd([command | args]), do: System.cmd(command, args, stderr_to_stdout: true)
 
   # For probes whose STDOUT is the answer: ssh chatters on stderr even when it

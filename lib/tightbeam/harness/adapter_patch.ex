@@ -70,17 +70,6 @@ defmodule Tightbeam.Harness.AdapterPatch do
   end
 
   @doc false
-  def setup_detail(detail, label, :applied), do: detail <> "; #{label} adapter patch applied"
-
-  def setup_detail(detail, label, :already_present),
-    do: detail <> "; #{label} adapter patch already present"
-
-  def setup_detail(detail, label, :unsupported_version),
-    do: detail <> "; #{label} adapter patch skipped (unsupported version)"
-
-  def setup_detail(detail, _label, _result), do: detail
-
-  @doc false
   def remote_result({output, 0}, detail, label) do
     result =
       output
@@ -99,7 +88,7 @@ defmodule Tightbeam.Harness.AdapterPatch do
         {:error, %{code: "host_unready", message: "#{label} adapter patch returned no outcome"}}
 
       outcome ->
-        {:ok, setup_detail(detail, label, outcome)}
+        {:ok, Tightbeam.Harness.Support.adapter_patch_detail(detail, label, outcome)}
     end
   end
 

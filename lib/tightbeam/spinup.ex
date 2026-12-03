@@ -227,7 +227,7 @@ defmodule Tightbeam.Spinup do
 
       patch ->
         result = patch.(path)
-        {:ok, Tightbeam.Harness.AdapterPatch.setup_detail(detail, module.wire_name(), result)}
+        {:ok, Support.adapter_patch_detail(detail, module.wire_name(), result)}
     end
   end
 
