@@ -150,7 +150,6 @@ defmodule Tightbeam.Gateway do
           default_harness: atom(),
           default_model: Model.t(),
           max_live_sessions_per_user: pos_integer() | nil,
-          wake_tick_ms: pos_integer(),
           prod_limit: non_neg_integer(),
           escalation_decision_deadline_ms: pos_integer(),
           critical_lease_hard_cap_ms: pos_integer(),
@@ -387,7 +386,6 @@ defmodule Tightbeam.Gateway do
             "effort_probe" => &EffortCheckin.ignore_retired_wake(db, &1),
             "effort_deadline" => &EffortCheckin.ignore_retired_wake(db, &1)
           },
-          tick_ms: config.wake_tick_ms,
           identity_staleness_check: fn -> emit_identity_staleness_alarm(db) end,
           identity_staleness_interval_ms: @identity_staleness_interval_ms,
           name: Tightbeam.WakeScheduler},
@@ -398,7 +396,7 @@ defmodule Tightbeam.Gateway do
           child_opts: [base_dir: config.base_dir, cli_path: Path.join(cli_bin, "tightbeam")]},
          {Tightbeam.HarklightSendRecovery,
           db: db, runner: Map.get(config, :harklight_send_runner)},
-         if(Application.get_env(:tightbeam, :coordinator_hold_decisions_enabled, true),
+         if(FeatureFlags.read(:coordinator_hold_decisions_enabled),
            do: {Tightbeam.CoordinatorHoldDecisions, db: db}
          ),
          {Tightbeam.Spinup.Flight, name: Tightbeam.Spinup.Flight},
@@ -868,7 +866,7 @@ defmodule Tightbeam.Gateway do
     item_change = fn work_item_id, kind -> emit_item_change(db, work_item_id, kind) end
 
     people_dispatch = fn call ->
-      relay = Application.get_env(:tightbeam, :people_message_relay_session)
+      relay = FeatureFlags.read(:people_message_relay_session)
       Tightbeam.PeopleMessages.dispatch(db, call, relay)
     end
 

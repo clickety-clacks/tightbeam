@@ -288,8 +288,6 @@ defmodule Tightbeam.Application do
   end
 
   defp production_config do
-    wake_tick_ms = Application.get_env(:tightbeam, :wake_tick_ms, 1_000)
-
     %{
       base_dir: Tightbeam.BaseDir.configured(),
       guard_inputs: Application.get_env(:tightbeam, :live_base_guard, []),
@@ -303,7 +301,6 @@ defmodule Tightbeam.Application do
       default_harness: Tightbeam.Harness.default().id(),
       default_model: Application.get_env(:tightbeam, :default_model),
       max_live_sessions_per_user: Application.get_env(:tightbeam, :max_live_sessions_per_user),
-      wake_tick_ms: wake_tick_ms,
       prod_limit: Application.get_env(:tightbeam, :prod_limit, 3),
       escalation_decision_deadline_ms:
         Application.get_env(:tightbeam, :escalation_decision_deadline_ms, 86_400_000),
