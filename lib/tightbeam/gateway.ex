@@ -3699,12 +3699,17 @@ defmodule Tightbeam.Gateway do
                  Enum.find(catalog, &ModelCatalog.names_same_model?(&1, runtime_model)) do
             nil ->
               case runtime_model &&
-                     Tightbeam.KnownModels.Lookup.lookup(session.harness, runtime_model) do
+                     Tightbeam.KnownModels.Lookup.lookup(
+                       session.harness,
+                       runtime_model,
+                       catalog_health
+                     ) do
                 %{"efforts" => efforts} when is_list(efforts) -> efforts
                 _ -> nil
               end
 
-            entry -> entry.efforts
+            entry ->
+              entry.efforts
           end
 
         reasoning_capability =
@@ -3712,10 +3717,17 @@ defmodule Tightbeam.Gateway do
             efforts when efforts in [nil, []] ->
               reason =
                 cond do
-                  is_nil(runtime_model) -> "current model is unknown"
-                  is_nil(efforts) and Tightbeam.FeatureFlags.known_models?() ->
+                  is_nil(runtime_model) ->
+                    "current model is unknown"
+
+                  is_nil(efforts) and
+                      (Tightbeam.FeatureFlags.known_models?() or
+                         (session.harness == "claude" and
+                            catalog_health == {:unavailable, :subscription_catalog_unavailable})) ->
                     "current model effort tiers are unknown"
-                  true -> "current model has no effort tiers"
+
+                  true ->
+                    "current model has no effort tiers"
                 end
 
               unsupported.(reason)

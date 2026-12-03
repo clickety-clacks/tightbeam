@@ -13,6 +13,7 @@ defmodule Tightbeam.KnownModels do
   @url ~c"https://tightbeam.ing/known-models/v1.json"
 
   defdelegate lookup(harness, model), to: Lookup
+  defdelegate lookup(harness, model, catalog_health), to: Lookup
   defdelegate refresh_enabled?(), to: Lookup
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)

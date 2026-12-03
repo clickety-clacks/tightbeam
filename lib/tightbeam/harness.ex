@@ -132,24 +132,6 @@ defmodule Tightbeam.Harness do
   @doc "Materialize a supported legacy auth link before regular-file readiness is checked."
   @callback materialize_legacy_credential_link(target(), String.t()) ::
               credential_migration_result()
-  @doc """
-  Give the harness one real run against a freshly banked credential.
-
-  Some harnesses learn what an account is entitled to only by ASKING the server, and cache
-  the answer in their own home. Claude Code does: its extra model options -- a 1M-context
-  Opus, Fable -- arrive in `additionalModelOptionsCache` on first use and are absent from a
-  cold home, so a catalog derived before anything has run reports a subset and reports it as
-  the truth.
-
-  That is a deadlock, not a delay: an incomplete catalog means no model can be placed, so no
-  session spawns, so the cache never fills, so the catalog stays incomplete. Nothing about it
-  self-heals. One run at onboarding, when the credential has just been proven anyway, is what
-  breaks it.
-
-  Optional: a harness that keeps no such state need not implement it.
-  """
-  @callback warm_home(target(), String.t()) :: :ok | {:error, term()}
-
   @callback install_cli_projection(String.t()) :: :ok
   @callback probe_cli(target()) ::
               {:ok, %{bin: String.t(), version: String.t()}}
@@ -195,7 +177,6 @@ defmodule Tightbeam.Harness do
                       conversation_directory: 0,
                       preflight_launch: 3,
                       check_launch: 3,
-                      warm_home: 2,
                       materialize_legacy_credential_link: 2,
                       records_tool_calls?: 0,
                       running_model_tuning_supported?: 0,

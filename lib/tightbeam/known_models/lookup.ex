@@ -21,6 +21,12 @@ defmodule Tightbeam.KnownModels.Lookup do
     end
   end
 
+  def lookup("claude", %Model{} = model, {:unavailable, :subscription_catalog_unavailable}) do
+    get_in(read(:shipped), ["claude", Model.to_ref(model)])
+  end
+
+  def lookup(harness, model, _catalog_health), do: lookup(harness, model)
+
   def put(source, catalog), do: :persistent_term.put({__MODULE__, source}, catalog)
 
   defp read(source), do: :persistent_term.get({__MODULE__, source}, %{})
