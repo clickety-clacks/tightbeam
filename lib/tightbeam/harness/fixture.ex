@@ -18,6 +18,10 @@ defmodule Tightbeam.Harness.Fixture do
   @impl true
   def credential_provider, do: :fixture_provider
 
+  @doc false
+  def onboarding_provider("fixture-provider"), do: {credential_provider(), nil}
+  def onboarding_provider(_command), do: nil
+
   @impl true
   def credential_env_vars, do: []
 
@@ -307,5 +311,7 @@ defmodule Tightbeam.Harness.Fixture do
       @adapter_replacements,
       wire_name()
     )
+
+    :ok
   end
 end

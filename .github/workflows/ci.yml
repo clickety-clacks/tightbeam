@@ -46,7 +46,10 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  CI_SOURCE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name != 'workflow_dispatch' && github.sha || inputs.candidate_sha }}
+  # On pull_request, github.sha pins the synthetic merge for this run.
+  CI_SOURCE_SHA: ${{ github.event_name != 'workflow_dispatch' && github.sha || inputs.candidate_sha }}
+  PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+  PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
 
 jobs:
   pr-mac-scope:
@@ -68,8 +71,6 @@ jobs:
       - name: Classify exact PR change set
         id: classify
         if: steps.scope-checkout.outcome == 'success'
-        env:
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         shell: bash
         run: |
           set -euo pipefail
@@ -79,14 +80,15 @@ jobs:
           # A PR cannot make its own classifier decide that it is inert.
           if [[ "$PR_BASE_SHA" =~ ^[0-9a-f]{40}$ ]] &&
              [[ "$CI_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] &&
-             git fetch --no-tags origin "$PR_BASE_SHA" &&
+             [[ "$(git rev-parse HEAD^1)" == "$PR_BASE_SHA" ]] &&
              git show "$PR_BASE_SHA:scripts/ci_pr_mac_scope.py" > "$classifier" &&
              cmp -s "$classifier" scripts/ci_pr_mac_scope.py &&
              [[ "$(python3 -I "$classifier" "$PR_BASE_SHA" "$CI_SOURCE_SHA")" == inert ]]; then
             scope=inert
           fi
           echo "scope=$scope" >> "$GITHUB_OUTPUT"
-          printf 'Mac PR scope for `%s`: **%s**.\n' "$CI_SOURCE_SHA" "$scope" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Mac PR scope for head `%s` at merge `%s`: **%s**.\n' \
+            "$PR_HEAD_SHA" "$CI_SOURCE_SHA" "$scope" >> "$GITHUB_STEP_SUMMARY"
 
   pr-mac-smoke:
     name: ${{ github.event_name == 'pull_request' && 'macos' || 'macOS PR smoke' }}
@@ -96,17 +98,37 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+        id: source-checkout
         with:
           ref: ${{ env.CI_SOURCE_SHA }}
+          fetch-depth: 2
           persist-credentials: false
 
-      - name: Verify exact native source
+      - &report-pr-checkout-failure
+        name: Report unavailable PR merge commit
+        if: failure() && github.event_name == 'pull_request' && steps.source-checkout.outcome == 'failure'
+        shell: bash
+        run: echo "::error::Could not check out PR merge commit $CI_SOURCE_SHA. Resolve any merge conflicts and check the PR again."
+
+      - &verify-pr-merge
+        name: Verify and record PR merge commit
+        if: github.event_name == 'pull_request'
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$CI_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
-          test "$(git rev-parse HEAD)" = "$CI_SOURCE_SHA"
-          test "$(uname -sm)" = 'Darwin arm64'
+          tested_sha=$(git rev-parse HEAD)
+          if [[ ! "$GITHUB_REF" =~ ^refs/pull/[0-9]+/merge$ ||
+                "$tested_sha" != "$CI_SOURCE_SHA" ||
+                "$(git show -s --format=%P HEAD)" != "$PR_BASE_SHA $PR_HEAD_SHA" ]]; then
+            echo "::error::Expected a GitHub PR merge commit with the event base and head as parents. Resolve any merge conflicts and check the PR again."
+            exit 1
+          fi
+          printf -- '- PR head SHA: %s\n- Tested merge SHA: %s\n' "$PR_HEAD_SHA" "$tested_sha" |
+            tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify native architecture
+        shell: bash
+        run: test "$(uname -sm)" = 'Darwin arm64'
 
       - uses: erlef/setup-beam@v1
         with:
@@ -155,11 +177,15 @@ jobs:
           [[ "$CI_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
 
       - uses: actions/checkout@v4
+        id: source-checkout
         with:
           ref: ${{ env.CI_SOURCE_SHA }}
           # The public-rule compatibility gate scans every rule-fact revision
           # since its ratified baseline and refuses incomplete history.
           fetch-depth: 0
+
+      - *report-pr-checkout-failure
+      - *verify-pr-merge
 
       - name: Verify exact checkout
         shell: bash
@@ -324,6 +350,8 @@ jobs:
         run: mix compile
 
       - name: mix test
+        env:
+          DEPENDENCY_DIRECTION_PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: scripts/verify_mix.sh
 
       - uses: actions/setup-node@v4

@@ -778,7 +778,62 @@ defmodule Tightbeam.LaneTest do
     assert Agent.get(agent, &Enum.reverse(&1)) == ["first", "second"]
   end
 
-  test "manager restart releases surviving tasks and fences late results and repeated recovery",
+  test "restarting only the runtime manager preserves live work and repairs an abandoned turn",
+       ctx do
+    parent = self()
+
+    runtime =
+      start_supervised!(
+        Tightbeam.Application.runtime_child([
+          {LaneManager,
+           db: ctx.db,
+           lane_sup: ctx.lane_sup,
+           task_sup: ctx.task_sup,
+           terminal_publisher: fn row -> send(parent, {:terminal, row.seq, row.status}) end,
+           runner: fn turn ->
+             send(parent, {:running, turn.seq, self()})
+
+             receive do
+               :complete ->
+                 {:ok,
+                  %{
+                    terminal_publish: fn status ->
+                      send(parent, {:terminal, turn.seq, status})
+                    end
+                  }}
+             end
+           end}
+        ])
+      )
+
+    live = enqueue!(ctx.db, "k1", "live work")
+    :ok = LaneManager.ensure_lane("k1")
+    assert_receive {:running, ^live, task}, 30_000
+    [{lane, _}] = Registry.lookup(Tightbeam.LaneRegistry, "k1")
+
+    abandoned = enqueue!(ctx.db, "k2", "abandoned work")
+    assert {:ok, %{seq: ^abandoned}} = Ledger.claim_next(ctx.db, "k2", "lost-lane")
+
+    manager = Process.whereis(LaneManager)
+    Process.exit(manager, :kill)
+
+    assert_receive {:terminal, ^abandoned, "failed_unknown"}, 30_000
+    replacement = Process.whereis(LaneManager)
+    assert is_pid(replacement) and replacement != manager
+    assert [{LaneManager, ^replacement, :worker, _}] = Supervisor.which_children(runtime)
+
+    assert {:ok, [["running"]]} =
+             DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [live])
+
+    assert Registry.lookup(Tightbeam.LaneRegistry, "k1") == [{lane, nil}]
+    assert Process.alive?(task)
+
+    send(task, :complete)
+
+    assert_receive {:terminal, ^live, "delivered"}, 30_000
+  end
+
+  test "manager restart reconciles recovered tasks and fences late results and repeated recovery",
        ctx do
     parent = self()
     first = enqueue!(ctx.db, "k1", "blocked")
@@ -813,6 +868,8 @@ defmodule Tightbeam.LaneTest do
     obsolete_monitor = Process.monitor(obsolete)
     GenServer.stop(manager)
 
+    # Stage a recovery that already committed before the lane was notified.
+    assert [^first] = Ledger.recover_running(ctx.db)
     {:ok, restarted} = LaneManager.start_link(opts)
     assert_receive {:DOWN, ^obsolete_monitor, :process, ^obsolete, :killed}
     assert_receive {:running, ^second, successor}
@@ -880,7 +937,7 @@ defmodule Tightbeam.LaneTest do
     assert_receive {:running, ^first, obsolete}
     monitor = Process.monitor(obsolete)
     assert [^first] = Ledger.recover_running(ctx.db)
-    # The recovering manager died here, before release_recovered could be sent.
+    # Simulate an interruption before the lane was notified.
     {:ok, manager} =
       LaneManager.start_link(
         db: ctx.db,

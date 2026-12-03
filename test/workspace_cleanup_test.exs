@@ -113,7 +113,9 @@ defmodule Tightbeam.WorkspaceCleanupTest do
     artifact = artifact(ctx, kept)
     artifact(ctx, "https://example.com/report")
     artifact(ctx, "/elsewhere/report")
-    legacy = artifact(ctx, "legacy-reference")
+    legacy_name = "legacy-reference"
+    File.write!(Path.join(ctx.workspace, legacy_name), "same-spelled workspace file")
+    legacy = artifact(ctx, legacy_name, base_dir: ctx.config.base_dir)
     :ok = DB.execute(ctx.db, "DROP TRIGGER artifacts_origin_immutable")
 
     {:ok, _} =
@@ -136,6 +138,196 @@ defmodule Tightbeam.WorkspaceCleanupTest do
 
     assert File.read!(Path.join(Path.dirname(Path.dirname(archived.home)), "scratch")) ==
              "discard"
+
+    assert File.read!(Path.join(Path.dirname(Path.dirname(archived.home)), legacy_name)) ==
+             "same-spelled workspace file"
+
+    assert %{state: "in-workspace", home: nil} = Artifacts.get(ctx.db, legacy.artifact_id)
+  end
+
+  test "archives the exact artifact home and release clears custody location", ctx do
+    relative = "reports/result.md"
+    original = Path.join(ctx.workspace, relative)
+    File.mkdir_p!(Path.dirname(original))
+    File.write!(original, "durable result")
+    row = artifact(ctx, relative, base_dir: ctx.config.base_dir)
+    key = ctx.session.session_key
+
+    assert %{retired_session_keys: [^key]} = retire_call(ctx, key, %{})
+    assert %{status: "completed"} = WorkspaceCleanup.process_session(ctx.config, ctx.db, key)
+
+    assert %{cleanup: "completed", archive_path: destination} =
+             WorkspaceCleanup.status(ctx.db, key)
+
+    archived = Artifacts.get(ctx.db, row.artifact_id)
+    assert archived.state == "archived"
+    assert archived.home == Path.join(destination, relative)
+    assert File.read!(archived.home) == "durable result"
+    refute File.exists?(ctx.workspace)
+
+    released = Artifacts.release(ctx.db, row.artifact_id)
+    assert released.state == "released"
+    assert released.home == nil
+    assert released.artifact_id == row.artifact_id
+  end
+
+  test "missing workspace preserves in-workspace truth without inventing custody", ctx do
+    path = "data.json"
+    row = artifact(ctx, Path.join(ctx.workspace, path))
+    key = ctx.session.session_key
+    File.rmdir!(ctx.workspace)
+
+    assert %{retired_session_keys: [^key]} = retire_call(ctx, key, %{})
+
+    assert %{status: "completed", blockers: [%{reason: "artifact_missing", path: ^path}]} =
+             WorkspaceCleanup.process_session(ctx.config, ctx.db, key)
+
+    assert %{cleanup: "completed", archive_path: nil} = WorkspaceCleanup.status(ctx.db, key)
+    assert %{state: "in-workspace", home: nil} = Artifacts.get(ctx.db, row.artifact_id)
+    refute File.exists?(Path.join(ctx.base, "archive"))
+  end
+
+  test "removes an artifact-free workspace while archiving its unrecorded file", ctx do
+    File.write!(Path.join(ctx.workspace, "scratch.txt"), "unrecorded bytes")
+    key = ctx.session.session_key
+
+    assert %{retired_session_keys: [^key]} = retire_call(ctx, key, %{})
+    assert %{status: "completed"} = WorkspaceCleanup.process_session(ctx.config, ctx.db, key)
+
+    assert %{cleanup: "completed", archive_path: destination} =
+             WorkspaceCleanup.status(ctx.db, key)
+
+    refute File.exists?(ctx.workspace)
+    assert File.read!(Path.join(destination, "scratch.txt")) == "unrecorded bytes"
+  end
+
+  test "cleanup archives valid rows beside missing and external origins", ctx do
+    report = Path.join(ctx.workspace, "valid.md")
+    outside = Path.join(ctx.base, "outside.md")
+    File.write!(report, "valid report")
+    File.write!(outside, "outside bytes")
+    valid = artifact(ctx, report)
+    missing = artifact(ctx, Path.join(ctx.workspace, "missing.md"))
+    external = artifact(ctx, outside)
+    remote = artifact(ctx, "remote.example:#{report}")
+    key = ctx.session.session_key
+
+    assert %{retired_session_keys: [^key]} = retire_call(ctx, key, %{})
+
+    assert %{status: "completed", blockers: [%{reason: "artifact_missing", path: "missing.md"}]} =
+             WorkspaceCleanup.process_session(ctx.config, ctx.db, key)
+
+    assert %{cleanup: "completed", archive_path: destination} =
+             WorkspaceCleanup.status(ctx.db, key)
+
+    home = Path.join(destination, "valid.md")
+    assert %{state: "archived", home: ^home} = Artifacts.get(ctx.db, valid.artifact_id)
+    assert File.read!(home) == "valid report"
+    assert File.read!(outside) == "outside bytes"
+    refute File.exists?(ctx.workspace)
+
+    for row <- [missing, external, remote] do
+      assert %{state: "in-workspace", home: nil, origin_path: origin} =
+               Artifacts.get(ctx.db, row.artifact_id)
+
+      assert origin == row.origin_path
+    end
+  end
+
+  test "cleanup leaves custody untouched when an artifact route crosses a symlink", ctx do
+    inner = Path.join(ctx.workspace, "inner")
+    outer = Path.join(ctx.base, "outer")
+    File.mkdir!(inner)
+    File.mkdir!(outer)
+    File.write!(Path.join(inner, "result.md"), "inside bytes")
+    File.write!(Path.join(outer, "result.md"), "outside bytes")
+    key = ctx.session.session_key
+
+    links =
+      for {name, target} <- [{"inside-link", "inner"}, {"outside-link", outer}] do
+        link = Path.join(ctx.workspace, name)
+        File.ln_s!(target, link)
+        {name, target, artifact(ctx, Path.join(link, "result.md"))}
+      end
+
+    assert %{retired_session_keys: [^key]} = retire_call(ctx, key, %{})
+
+    assert %{status: "incomplete", blockers: blockers} =
+             WorkspaceCleanup.process_session(ctx.config, ctx.db, key)
+
+    assert %{cleanup: "blocked", archive_path: destination} = WorkspaceCleanup.status(ctx.db, key)
+    refute File.exists?(destination)
+    assert File.read!(Path.join(inner, "result.md")) == "inside bytes"
+    assert File.read!(Path.join(outer, "result.md")) == "outside bytes"
+
+    for {name, target, row} <- links do
+      route = Path.join(name, "result.md")
+      assert Enum.any?(blockers, &match?(%{reason: "symlink_route", path: ^route}, &1))
+      assert File.read_link!(Path.join(ctx.workspace, name)) == target
+      assert %{state: "in-workspace", home: nil} = Artifacts.get(ctx.db, row.artifact_id)
+    end
+  end
+
+  test "pinned bytes survive retirement and removal of the archived file", ctx do
+    root = Path.join(ctx.base, "artifact-blobs")
+
+    store =
+      start_supervised!(
+        {Tightbeam.ArtifactBlobStore, root: root, floor_bytes: 0, floor_percent: 0}
+      )
+
+    config = Map.merge(ctx.config, %{artifact_blob_store: store, artifact_blob_root: root})
+    handlers = Gateway.handlers(config)
+    key = ctx.session.session_key
+    relative = "result.bin"
+    original = Path.join(ctx.workspace, relative)
+    bytes = <<0, 255, 128, 10>>
+    digest = Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)
+    File.write!(original, bytes)
+
+    assert %{artifact_id: id, custody: "pinned", content_sha256: ^digest} =
+             handlers["artifact-record"].(%{
+               principal: {:session, key},
+               session_key: key,
+               params: %{
+                 kind: "data",
+                 title: "Pinned retirement result",
+                 origin_path: relative,
+                 work_item_id: "cleanup-work"
+               }
+             })
+
+    assert %{retired_session_keys: [^key]} = retire_call(ctx, key, %{})
+    assert %{status: "completed"} = WorkspaceCleanup.process_session(config, ctx.db, key)
+
+    assert %{cleanup: "completed", archive_path: destination} =
+             WorkspaceCleanup.status(ctx.db, key)
+
+    home = Path.join(destination, relative)
+
+    assert %{state: "archived", custody: "pinned", home: ^home, content_sha256: ^digest} =
+             Artifacts.get(ctx.db, id)
+
+    assert File.read!(home) == bytes
+    File.rm!(home)
+    refute File.exists?(original)
+
+    assert %{
+             artifact_id: ^id,
+             custody: "pinned",
+             source: "pinned_copy",
+             verification_status: "match",
+             content_sha256: ^digest,
+             content_size: 4,
+             content_base64: encoded
+           } =
+             handlers["artifact-content-fetch"].(%{
+               principal: {:session, key},
+               rest_principal: %{kind: "session", id: key, is_admin: false},
+               params: %{artifact_id: id}
+             })
+
+    assert Base.decode64!(encoded) == bytes
   end
 
   test "configured archive crosses filesystems and resumes after the move before repointing",
@@ -1344,6 +1536,43 @@ defmodule Tightbeam.WorkspaceCleanupTest do
       assert [%{"path" => "second"}] = WorkspaceCleanup.held_losses(ctx.db, key)
     end
 
+    test "a fresh loss after acknowledgement delays artifact custody until acknowledged",
+         ctx do
+      report = Path.join(ctx.workspace, "report.txt")
+      File.write!(report, "recorded report")
+      row = artifact(ctx, report)
+      first = init_repo(ctx.workspace, "first")
+      commit(first, "a.txt", "first commit")
+      key = ctx.session.session_key
+
+      assert %{retired_session_keys: [^key]} = retire_call(ctx, key, %{})
+      assert %{status: "incomplete"} = WorkspaceCleanup.process_session(ctx.config, ctx.db, key)
+
+      assert {:ok, [%{"path" => "first"}]} =
+               WorkspaceCleanup.acknowledge(ctx.db, key, "user:owner")
+
+      second = init_repo(ctx.workspace, "second")
+      commit(second, "b.txt", "new commit")
+
+      assert %{status: "incomplete"} = WorkspaceCleanup.process_session(ctx.config, ctx.db, key)
+      assert [%{"path" => "second"}] = WorkspaceCleanup.held_losses(ctx.db, key)
+      assert %{cleanup: "held", archive_path: destination} = WorkspaceCleanup.status(ctx.db, key)
+      assert %{state: "in-workspace", home: nil} = Artifacts.get(ctx.db, row.artifact_id)
+      assert File.read!(report) == "recorded report"
+      assert File.read!(Path.join(second, "b.txt")) == "new commit"
+      refute File.exists?(destination)
+
+      assert {:ok, [%{"path" => "second"}]} =
+               WorkspaceCleanup.acknowledge(ctx.db, key, "user:owner")
+
+      assert %{status: "completed"} = WorkspaceCleanup.process_session(ctx.config, ctx.db, key)
+      assert %{cleanup: "completed"} = WorkspaceCleanup.status(ctx.db, key)
+      home = Path.join(destination, "report.txt")
+      assert %{state: "archived", home: ^home} = Artifacts.get(ctx.db, row.artifact_id)
+      assert File.read!(home) == "recorded report"
+      refute File.exists?(ctx.workspace)
+    end
+
     test "new work in an acknowledged repository is held again", ctx do
       repo = init_repo(ctx.workspace, "repo")
       commit(repo, "a.txt", "a")
@@ -1770,8 +1999,9 @@ defmodule Tightbeam.WorkspaceCleanupTest do
       ])
   end
 
-  defp artifact(ctx, path) do
+  defp artifact(ctx, path, opts \\ []) do
     Artifacts.record(ctx.db, %{
+      artifact_base_dir: opts[:base_dir],
       principal: {:session, ctx.session.session_key},
       session_key: ctx.session.session_key,
       params: %{

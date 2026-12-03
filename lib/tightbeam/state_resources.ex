@@ -307,15 +307,13 @@ defmodule Tightbeam.StateResources do
       ~w(name purpose phrases rootArchetype installedRevision status documents rowVersion)
   }
 
-  @item_resource_aliases %{
-    "work-items" => "work items",
-    "decision-requests" => "decision requests",
-    "read-markers" => "read markers",
-    "messages" => "transcript messages",
-    "turn-events" => "turn events",
-    "condition-facts" => "condition facts",
-    "critical-state" => "critical state"
-  }
+  # Derived from the state resource declaration (priv/state_resources.json).
+  @item_resource_aliases Tightbeam.StateResourceContract.item_resource_aliases()
+
+  case Tightbeam.StateResourceContract.check_item_names(Map.keys(@item_field_order)) do
+    :ok -> :ok
+    {:error, reason} -> raise CompileError, description: "priv/state_resources.json: #{reason}"
+  end
 
   # The normative R7/R7a value schema. Field order remains owned by
   # @item_field_order; these categories own JSON type and nullability.
@@ -843,6 +841,65 @@ defmodule Tightbeam.StateResources do
       [row] -> assignment_query_row(row)
       [] -> nil
     end
+  end
+
+  @doc "Basic state of the named work items a REST principal can read; no counts."
+  def query_work_item_states(txn, ids, principal) do
+    {kind, id, is_admin} = detail_principal(%{rest_principal: principal})
+
+    observed_query(
+      txn,
+      principal,
+      """
+      SELECT wi.id, wi.title, wi.state, COALESCE(v.rowVersion, wi.createdAt),
+        EXISTS(SELECT 1 FROM assignments a WHERE a.workItemId = wi.id),
+        (SELECT json_group_array(holderKey) FROM (
+          SELECT DISTINCT a.holderKey FROM assignments a
+          WHERE a.workItemId = wi.id AND a.state = 'open' ORDER BY a.holderKey
+        ))
+      FROM json_each(?1) AS named
+      CROSS JOIN work_items AS wi ON wi.id = named.value
+      LEFT JOIN work_item_versions AS v ON v.workItemId = wi.id
+      WHERE ?2 = 1 OR (?3 = 'user' AND wi.ownerUserId = ?4) OR ?3 = 'session'
+      """,
+      [JSON.encode!(ids), bool_int(is_admin), kind, id]
+    )
+    |> Map.new(fn [id, title, state, version, started, holders] ->
+      holders = JSON.decode!(holders)
+
+      {id,
+       %{
+         id: id,
+         title: title,
+         state: state,
+         rowVersion: version,
+         started: started == 1,
+         held: holders != [],
+         holders: holders
+       }}
+    end)
+  end
+
+  @doc "The named assignments a REST principal can read, with the item each belongs to."
+  def query_assignment_items(_txn, [], _principal), do: %{}
+
+  def query_assignment_items(txn, ids, principal) do
+    {kind, id, is_admin} = detail_principal(%{rest_principal: principal})
+
+    {visibility, params} =
+      assignment_collection_scope(%{kind: kind, id: id, is_admin: is_admin})
+
+    observed_query(
+      txn,
+      principal,
+      "SELECT a.id, a.workItemId, a.state FROM json_each(?) AS named " <>
+        "CROSS JOIN assignments a ON a.id = named.value " <>
+        "LEFT JOIN work_items wi ON wi.id = a.workItemId WHERE " <> visibility,
+      [JSON.encode!(ids) | params]
+    )
+    |> Map.new(fn [id, work_item_id, state] ->
+      {id, %{id: id, workItemId: work_item_id, state: state}}
+    end)
   end
 
   @doc "Return one bounded page of assignments visible to a REST principal."
@@ -2367,13 +2424,12 @@ defmodule Tightbeam.StateResources do
       raise ArgumentError, "sessions.harness must be a non-empty string"
     end
 
-    unless harness in registry do
-      raise ArgumentError, "sessions.harness is not registered"
-    end
-
     cond do
       state != "active" ->
         %{"supported" => false, "reason" => "session is not active"}
+
+      harness not in registry ->
+        %{"supported" => false, "reason" => "resident harness is not enabled"}
 
       true ->
         options =
@@ -4038,7 +4094,12 @@ defmodule Tightbeam.StateResources do
             nil
 
           harness when is_binary(harness) ->
-            Harness.parse!(harness).credential_provider() |> to_string()
+            with module when not is_nil(module) <- Harness.known_module(harness),
+                 family = nullable_string!(value(row, :model), "model"),
+                 provider when not is_nil(provider) <-
+                   Harness.historical_credential_provider(module, family) do
+              Atom.to_string(provider)
+            end
 
           _other ->
             raise ArgumentError, "harness must be a string or null"

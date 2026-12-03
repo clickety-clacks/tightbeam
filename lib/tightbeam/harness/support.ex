@@ -28,6 +28,18 @@ defmodule Tightbeam.Harness.Support do
 
   def local?(target), do: target.host_config.ssh == nil
 
+  @doc false
+  def adapter_patch_detail(detail, label, :applied),
+    do: detail <> "; #{label} adapter patch applied"
+
+  def adapter_patch_detail(detail, label, :already_present),
+    do: detail <> "; #{label} adapter patch already present"
+
+  def adapter_patch_detail(detail, label, :unsupported_version),
+    do: detail <> "; #{label} adapter patch skipped (unsupported version)"
+
+  def adapter_patch_detail(detail, _label, _result), do: detail
+
   def system_cmd([command | args]), do: System.cmd(command, args, stderr_to_stdout: true)
 
   # For probes whose STDOUT is the answer: ssh chatters on stderr even when it
@@ -478,6 +490,9 @@ defmodule Tightbeam.Harness.Support do
     })
   end
 
+  defp expected_launch(%{native_disabled: true}, _locality, _rails, _kind),
+    do: disabled_native_refusal()
+
   defp expected_launch(profile, locality, rails, kind) do
     if kind in Map.get(profile, :unsupported_launch_kinds, []) do
       {:error, %{code: "DIV-CURSOR-API-KEY-ONLY", message: "Cursor requires a banked API key"}}
@@ -703,21 +718,30 @@ defmodule Tightbeam.Harness.Support do
     end)
   end
 
+  defp expected_adapter(_module, %{native_disabled: true} = profile, _locality, _presence) do
+    %{
+      result: disabled_native_refusal(),
+      install_contribution: "",
+      bundle: profile.source,
+      mode: 0o751
+    }
+  end
+
   defp expected_adapter(module, profile, locality, presence) do
     expected_adapter_npm(module, profile, locality, presence)
   end
 
   defp expected_adapter_npm(module, profile, locality, presence) do
-    detail =
-      case {locality, presence} do
-        {:local, :present} -> "adapters present"
-        {:local, :absent} -> "deployed adapters"
-        {:remote, :present} -> "adapters present" <> profile.remote_patch_detail
-        {:remote, :absent} -> "deployed adapters" <> profile.remote_patch_detail
+    detail = if presence == :present, do: "adapters present", else: "deployed adapters"
+
+    patch_detail =
+      case locality do
+        :local -> Map.get(profile, :local_patch_detail, "")
+        :remote -> profile.remote_patch_detail
       end
 
     %{
-      result: {:ok, detail},
+      result: {:ok, detail <> patch_detail},
       install_contribution: expected_install_contribution(module, locality, presence),
       bundle: profile.patched,
       mode: 0o751
@@ -734,7 +758,7 @@ defmodule Tightbeam.Harness.Support do
     packages =
       (Tightbeam.Harness.all() ++ [module])
       |> Enum.uniq()
-      |> Enum.reject(&(&1 == Tightbeam.Harness.Cursor))
+      |> Enum.filter(&Tightbeam.Harness.npm_adapter?/1)
       |> Enum.map_join(" ", &"#{&1.install_package()}@#{&1.adapter_version()}")
 
     script = "npm install --prefix '<BASE>/adapters' --no-save " <> packages
@@ -857,14 +881,8 @@ defmodule Tightbeam.Harness.Support do
 
   defp credential_vectors(_module, profile) do
     for case_name <- ["present", "absent", "rotated"] do
-      expected =
-        case case_name do
-          "present" -> %{ready?: true}
-          "absent" -> %{ready?: false}
-          "rotated" -> %{ready?: true}
-        end
-
-      vector(case_name, expected, %{profile: profile, case: case_name})
+      ready? = case_name != "absent" and not Map.get(profile, :native_disabled, false)
+      vector(case_name, %{ready?: ready?}, %{profile: profile, case: case_name})
     end
   end
 
@@ -1104,6 +1122,10 @@ defmodule Tightbeam.Harness.Support do
   defp restore_env(name, nil), do: System.delete_env(name)
   defp restore_env(name, value), do: System.put_env(name, value)
 
+  defp probe_cli_vectors(_module, %{native_disabled: true} = profile) do
+    [vector("fake_cli", disabled_native_refusal(), %{profile: profile})]
+  end
+
   defp probe_cli_vectors(_module, profile) do
     expected_path =
       if pinned = Map.get(profile, :pinned_cli_path) do
@@ -1177,6 +1199,14 @@ defmodule Tightbeam.Harness.Support do
     [
       vector("round_trip", profile.wire_projection, %{})
     ]
+  end
+
+  defp disabled_native_refusal do
+    {:error,
+     %{
+       code: "antigravity_interactive_disabled",
+       message: "Antigravity cannot launch on this placement."
+     }}
   end
 
   defp vector(case_name, expected, input, support \\ :supported),

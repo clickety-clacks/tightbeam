@@ -21,6 +21,16 @@ defmodule Tightbeam.RailScript do
   # reason-reading consumers stay exactly as they were. Only the class splits.
   @unreported "unreported"
 
+  @wrapper_diagnostics %{
+    {10, "rail-exec/v1 wrapper_input_read io\n"} => "cause=wrapper_input_read class=io",
+    {10, "rail-exec/v1 child_input_stage io\n"} => "cause=child_input_stage class=io",
+    {10, "rail-exec/v1 child_input_undelivered delivery\n"} =>
+      "cause=child_input_undelivered class=delivery",
+    {10, "rail-exec/v1 child_exit_observation io\n"} => "cause=child_exit_observation class=io",
+    {10, "rail-exec/v1 child_wait io\n"} => "cause=child_wait class=io",
+    {20, "rail-exec/v1 child_deadline timeout\n"} => "cause=child_deadline class=timeout"
+  }
+
   @type result ::
           {:ok, token :: String.t(), exit_class :: String.t()}
           | {:error, reason :: String.t(), exit_class :: String.t()}
@@ -62,18 +72,23 @@ defmodule Tightbeam.RailScript do
     case invocation_context(db, base_dir, assignment) do
       {:ok, context, cwd} ->
         input = invocation_input(call, context)
-        profile = Containment.rail_profile([scratch])
-        script = check_script!(base_dir, scratch, rule.check)
+        child_scratch = Path.join(scratch, "child")
+        File.mkdir!(child_scratch)
+        File.chmod!(child_scratch, 0o700)
+        profile = Containment.rail_profile([child_scratch])
+        script = check_script!(base_dir, child_scratch, rule.check)
         wrapper = Path.join([base_dir, "bin", "tightbeam"])
+        # The wrapper writes beside the child's granted write root.
+        diagnostic_path = Path.join(scratch, "wrapper.diagnostic")
 
         {result, diagnostic} =
           run_wrapper(
             wrapper,
             profile,
-            rule.check.timeout_ms,
             script,
             cwd,
-            scratch,
+            child_scratch,
+            diagnostic_path,
             rule,
             input
           )
@@ -175,7 +190,8 @@ defmodule Tightbeam.RailScript do
 
   defp serialize_principal({kind, value}), do: "#{kind}:#{value}"
 
-  defp run_wrapper(wrapper, profile, timeout_ms, script, cwd, scratch, rule, input) do
+  defp run_wrapper(wrapper, profile, script, cwd, scratch, diagnostic_path, rule, input) do
+    timeout_ms = rule.check.timeout_ms
     stderr_path = Path.join(scratch, "rail-exec.stderr")
     cwd = cwd || scratch
     path = System.get_env("PATH") || "/usr/bin:/bin"
@@ -185,6 +201,7 @@ defmodule Tightbeam.RailScript do
       "PATH=#{path}",
       "HOME=#{scratch}",
       "TIGHTBEAM_RAIL=#{rule.name}",
+      "TIGHTBEAM_RAIL_EXEC_DIAGNOSTIC=#{diagnostic_path}",
       "/bin/sh",
       "-c",
       ~s(stderr_path=$1; shift; exec "$@" 2>"$stderr_path"),
@@ -212,6 +229,7 @@ defmodule Tightbeam.RailScript do
     true = Port.command(port, input <> "\n")
     deadline = System.monotonic_time(:millisecond) + timeout_ms + 2_000
     {stdout, status} = await(port, [], deadline)
+    log_wrapper_diagnostic(status, diagnostic_path)
 
     stderr =
       case File.read(stderr_path) do
@@ -222,6 +240,17 @@ defmodule Tightbeam.RailScript do
     result = classify(status, stdout, stderr, rule.check.returns)
     {result, refusal_diagnostic(result, stderr)}
   end
+
+  defp log_wrapper_diagnostic(status, path) when status in [10, 20] do
+    require Logger
+
+    with {:ok, record} <- File.open(path, [:read, :binary], &IO.binread(&1, 128)),
+         {:ok, message} <- Map.fetch(@wrapper_diagnostics, {status, record}) do
+      Logger.warning("rail-exec wrapper diagnostic #{message}")
+    end
+  end
+
+  defp log_wrapper_diagnostic(_status, _path), do: :ok
 
   # The wrapper names WHY containment could not be applied — kernel below the Landlock
   # floor, no Landlock at all, a profile it cannot read — on its stderr. That stderr lives

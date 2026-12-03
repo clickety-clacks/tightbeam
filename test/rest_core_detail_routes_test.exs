@@ -915,6 +915,148 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     refute hidden_product_owner.session_key in page_params
   end
 
+  test "REST and Firehose preserve unavailable historical session routes", ctx do
+    key = ctx.admin_session.session_key
+    detail_path = "/api/sessions/#{key}"
+
+    ctx = %{
+      ctx
+      | opts: Keyword.put(ctx.opts, :session_status, &Gateway.session_status(&1, ctx.db))
+    }
+
+    refute Tightbeam.Harness.enabled_module("cursor")
+
+    for {harness, provider} <- [
+          {"Archive.Adapter+7", "Archive.Provider/1"},
+          {"cursor", "Disabled.Provider/2"}
+        ] do
+      # Supply a retained row on the predecessor's restrictive schema. The
+      # independent storage change owns removal of these SQL checks.
+      assert :ok = DB.execute(ctx.db, "PRAGMA ignore_check_constraints=ON")
+
+      try do
+        query!(ctx.db, "UPDATE sessions SET harness=?, provider=? WHERE sessionKey=?", [
+          harness,
+          provider,
+          key
+        ])
+      after
+        assert :ok = DB.execute(ctx.db, "PRAGMA ignore_check_constraints=OFF")
+      end
+
+      detail = get(ctx, detail_path)
+      assert detail.status == 200, detail.resp_body
+      assert %{"item" => item} = JSON.decode!(detail.resp_body)
+      assert %{"harness" => ^harness, "provider" => ^provider} = item
+
+      capability = %{"supported" => false, "reason" => "resident harness is not enabled"}
+      assert item["capabilities"]["setHarness"] == capability
+
+      collection = get(ctx, "/api/sessions")
+      assert collection.status == 200, collection.resp_body
+      assert item in JSON.decode!(collection.resp_body)["items"]
+
+      wire =
+        Publisher.committed_notice(
+          "session.updated",
+          StateResources.query_session(ctx.db, key),
+          %{}
+        )
+        |> Publisher.encode_wire_notice(ctx.catalog)
+
+      assert JSON.decode!(wire)["payload"] == item
+      assert wire =~ StateResources.encode_item("sessions", item)
+
+      status = get(ctx, "/api/session-status?sessionKey=" <> URI.encode_www_form(key))
+      assert status.status == 200, status.resp_body
+      payload = JSON.decode!(status.resp_body)
+      assert %{"harness" => ^harness, "provider" => ^provider} = payload["display"]
+      assert %{"credentialKind" => nil} = payload["display"]
+      assert payload["runtimeStatus"] == "unknown"
+      assert payload["modelCatalog"] == %{"available" => false, "models" => []}
+      assert payload["capabilities"]["setHarness"] == capability
+      refute payload["capabilities"]["canChangeModel"]
+    end
+  end
+
+  test "REST and Firehose preserve historical assistant harnesses and infer only known providers",
+       ctx do
+    key = ctx.admin_session.session_key
+    path = "/api/sessions/#{key}/messages"
+
+    fixtures =
+      for {harness, model, expected_provider} <- [
+            {"claude", nil, "anthropic"},
+            {"cursor", nil, "cursor"},
+            {"pi", "opencode-go/gpt-fixture", "opencode_go"},
+            {"pi", "spark/model", nil},
+            {"pi", "unqualified-model", nil},
+            {"pi", nil, nil},
+            {"Archive.Adapter+7", nil, nil},
+            {nil, nil, nil}
+          ] do
+        {:appended, input} =
+          Projection.append(ctx.db, %{session_key: key, role: "user", content: "Fixture input"})
+
+        query!(
+          ctx.db,
+          """
+          INSERT INTO turns(sessionKey,messageId,origin,prompt,harness,model,status,createdAt)
+          VALUES (?, ?, 'process:fixture', 'Fixture input', ?, ?, 'delivered', 1000)
+          """,
+          [key, input.id, harness, model]
+        )
+
+        {:appended, reply} =
+          Projection.append(ctx.db, %{
+            session_key: key,
+            role: "assistant",
+            content: "Fixture reply",
+            reply_to_message_id: input.id
+          })
+
+        {reply.id, harness, model, expected_provider}
+      end
+
+    collection = get(ctx, path <> "?limit=50&tail=true")
+    assert collection.status == 200, collection.resp_body
+    items = JSON.decode!(collection.resp_body)["items"]
+
+    for {id, harness, model, provider} <- fixtures do
+      detail = get(ctx, path <> "/" <> id)
+      assert detail.status == 200, detail.resp_body
+      assert %{"item" => item} = JSON.decode!(detail.resp_body)
+      assert %{"harness" => ^harness, "model" => ^model, "provider" => ^provider} = item
+      assert item in items
+
+      row = StateResources.query_message(ctx.db, id)
+      notice = Publisher.committed_notice("message.created", row, %{})
+      wire = Publisher.encode_wire_notice(notice, ctx.catalog)
+      assert JSON.decode!(wire)["payload"] == item
+      assert wire =~ StateResources.encode_item("transcript messages", item)
+    end
+
+    for {harness, provider} <- [
+          {"pi", "local_openai"},
+          {"Archive.Adapter+7", "Archive.Provider/1"}
+        ] do
+      {id, _, _, nil} =
+        Enum.find(fixtures, fn {_, stored, _, inferred} ->
+          stored == harness and is_nil(inferred)
+        end)
+
+      row = Map.put(StateResources.query_message(ctx.db, id), :provider, provider)
+      item = StateResources.message(row)
+      assert item["provider"] == provider
+
+      wire =
+        Publisher.committed_notice("message.created", row, %{})
+        |> Publisher.encode_wire_notice(ctx.catalog)
+
+      assert wire =~ StateResources.encode_item("transcript messages", item)
+    end
+  end
+
   test "REST and Firehose fill sender for direct and historical human messages", ctx do
     device = outsider_device(ctx)
     session = ensure_main_session(ctx.db, "outsider")
@@ -2635,27 +2777,68 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
   end
 
   test "artifact archive and release notices equal the current ordered REST detail", ctx do
-    workspace =
-      Path.join(System.tmp_dir!(), "artifact-rest-#{System.unique_integer([:positive])}")
+    start_supervised!({Task.Supervisor, name: Tightbeam.TurnTaskSupervisor})
+    owner = ctx.admin_session.owner_user_id
 
-    archive = workspace <> "-archive"
-    File.mkdir_p!(Path.join(workspace, "reports"))
-    File.write!(Path.join(workspace, "reports/core-detail.md"), "retained artifact")
+    session =
+      Org.create(ctx.db, %{
+        session_key: "retired-artifact-writer",
+        display_name: "Retired artifact writer",
+        owner_user_id: owner,
+        origin: "user:#{owner}",
+        archetype: "default",
+        host: Tightbeam.Placement.local_host_name(),
+        harness: "claude",
+        provider: "anthropic",
+        model: Model.new("fable")
+      })
 
-    on_exit(fn ->
-      File.rm_rf(workspace)
-      File.rm_rf(archive)
-    end)
+    config = %{
+      db: ctx.db,
+      base_dir: ctx.opts[:base_dir],
+      workspace_archive_reserve_bytes: 0,
+      workspace_archive_reserve_percent: 0,
+      workspace_cleanup_runner: &Tightbeam.WorkspaceCleanup.system_runner/3
+    }
 
-    :ok = Hub.register(Hub, self(), %{mode: :all, db: ctx.db, user_id: "flynn", is_admin: true})
-    :ok = Artifacts.archive_session(ctx.db, ctx.admin_session.session_key, workspace, archive)
+    workspace = Tightbeam.Placement.workdir_path(config, session)
+    relative = "reports/core-detail.md"
+    original = Path.join(workspace, relative)
+    File.mkdir_p!(Path.dirname(original))
+    File.write!(original, "retained artifact")
+
+    artifact =
+      Artifacts.record(ctx.db, %{
+        principal: {:session, session.session_key},
+        session_key: session.session_key,
+        artifact_base_dir: config.base_dir,
+        params: %{
+          kind: "report",
+          title: "Core detail report",
+          origin_path: relative,
+          work_item_id: ctx.work_item.id
+        }
+      })
+
+    :ok = Hub.register(Hub, self(), %{mode: :all, db: ctx.db, user_id: owner, is_admin: true})
+
+    assert {:ok, _} =
+             DB.query(ctx.db, "UPDATE sessions SET state='retired' WHERE sessionKey=?1", [
+               session.session_key
+             ])
+
+    assert %{status: "completed"} =
+             Tightbeam.WorkspaceCleanup.process_session(config, ctx.db, session.session_key)
+
+    refute File.exists?(workspace)
+    assert File.read!(Artifacts.get(ctx.db, artifact.artifact_id).home) == "retained artifact"
     assert_receive {:firehose_notice, %{"class" => "artifact.archived", "payload" => archived}}
 
     for {class, expected} <- [{"artifact.archived", archived}, {"artifact.released", nil}] do
       payload =
         if class == "artifact.released" do
           :ok = Hub.delivered(Hub, self())
-          assert Artifacts.release(ctx.db, ctx.artifact.artifact_id).state == "released"
+          assert Artifacts.release(ctx.db, artifact.artifact_id).state == "released"
 
           assert_receive {:firehose_notice,
                           %{"class" => "artifact.released", "payload" => released}}
@@ -2665,7 +2848,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
           expected
         end
 
-      response = get(ctx, "/api/artifacts/#{ctx.artifact.artifact_id}")
+      response = get(ctx, "/api/artifacts/#{artifact.artifact_id}")
       assert response.status == 200
       bytes = StateResources.encode_item("artifacts", payload, ctx.catalog)
       assert response.resp_body == ~s({"schemaVersion":1,"resource":"artifacts","item":#{bytes}})

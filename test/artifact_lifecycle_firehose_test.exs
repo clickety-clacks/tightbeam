@@ -1,9 +1,10 @@
 defmodule Tightbeam.ArtifactLifecycleFirehoseTest do
   use Tightbeam.TestCase, async: false
-  alias Tightbeam.{Artifacts, DB, Model, Org, Schema, StateResources}
+  alias Tightbeam.{Artifacts, DB, Model, Org, Placement, Schema, StateResources, WorkspaceCleanup}
   alias Tightbeam.Firehose.Hub
 
   setup do
+    start_supervised!({Task.Supervisor, name: Tightbeam.TurnTaskSupervisor})
     db = :"artifact_al_db_#{System.unique_integer([:positive])}"
     start_supervised!({DB, path: ":memory:", name: db})
     :ok = Schema.ensure_all(db)
@@ -15,7 +16,7 @@ defmodule Tightbeam.ArtifactLifecycleFirehoseTest do
       owner_user_id: "flynn",
       origin: "user:flynn",
       archetype: "default",
-      host: "testhost",
+      host: Placement.local_host_name(),
       harness: "claude",
       provider: "anthropic",
       model: Model.new("fable")
@@ -33,14 +34,24 @@ defmodule Tightbeam.ArtifactLifecycleFirehoseTest do
     base =
       Path.join(System.tmp_dir!(), "artifact-al-review-#{System.unique_integer([:positive])}")
 
-    File.mkdir_p!(Path.join(base, "work"))
+    config = %{
+      db: db,
+      base_dir: base,
+      workspace_archive_reserve_bytes: 0,
+      workspace_archive_reserve_percent: 0,
+      workspace_cleanup_runner: &WorkspaceCleanup.system_runner/3
+    }
+
+    work = Placement.workdir_path(config, Org.get(db, "al_owner"))
+    File.mkdir_p!(work)
     on_exit(fn -> File.rm_rf(base) end)
-    %{db: db, work: Path.join(base, "work"), archive: Path.join(base, "archive")}
+    %{db: db, work: work, config: config}
   end
 
-  test "AL11 local archive contenders commit one custody change and one no-op", ctx do
-    File.write!(Path.join(ctx.work, "result.md"), "custody bytes")
-    row = record(ctx.db, "result.md")
+  test "AL11 concurrent cleanup kicks commit one custody change", ctx do
+    path = Path.join(ctx.work, "result.md")
+    File.write!(path, "custody bytes")
+    row = record(ctx.db, path)
     assert_receive {:firehose_notice, %{"class" => "artifact.recorded"}}
     :ok = Hub.delivered(Hub, self())
 
@@ -59,14 +70,12 @@ defmodule Tightbeam.ArtifactLifecycleFirehoseTest do
         do: DB.transaction(ctx.db, fn _ -> Process.delete(clock_key) end)
     end)
 
-    tasks =
-      for _ <- 1..2,
-          do:
-            Task.async(fn ->
-              Artifacts.archive_session(ctx.db, "al_owner", ctx.work, ctx.archive)
-            end)
-
-    assert Enum.map(tasks, &Task.await/1) == [:ok, :ok]
+    retire_artifact_owner(ctx.db)
+    worker = start_supervised!({WorkspaceCleanup, config: ctx.config})
+    kicks = for _ <- 1..2, do: Task.async(&WorkspaceCleanup.kick/0)
+    assert Enum.map(kicks, &Task.await/1) == [:ok, :ok]
+    :sys.get_state(worker)
+    assert %{cleanup: "completed", attempts: 1} = WorkspaceCleanup.status(ctx.db, "al_owner")
 
     canonical =
       StateResources.query_artifact(ctx.db, row.artifact_id) |> StateResources.artifact()
@@ -78,7 +87,10 @@ defmodule Tightbeam.ArtifactLifecycleFirehoseTest do
     assert_receive {:firehose_notice, %{"class" => "artifact.archived", "payload" => ^canonical}}
     :ok = Hub.delivered(Hub, self())
     refute_receive {:firehose_notice, _}
-    assert Artifacts.archive_session(ctx.db, "al_owner", ctx.work, ctx.archive) == :ok
+    assert :ok = WorkspaceCleanup.kick()
+    :sys.get_state(worker)
+    assert %{cleanup: "completed", attempts: 1} = WorkspaceCleanup.status(ctx.db, "al_owner")
+    refute File.exists?(ctx.work)
 
     assert StateResources.artifact(StateResources.query_artifact(ctx.db, row.artifact_id)) ==
              canonical
@@ -124,38 +136,96 @@ defmodule Tightbeam.ArtifactLifecycleFirehoseTest do
   end
 
   test "AL10 final batch failure rolls back prior row and floor writes and all handoffs", ctx do
-    File.write!(Path.join(ctx.work, "result.md"), "retained filesystem effect")
-    rows = [record(ctx.db, "result.md"), record(ctx.db, "lab1:/tmp/external")]
+    files = %{"result.md" => "retained filesystem effect", "second.md" => "second result"}
+
+    rows =
+      for {name, bytes} <- files do
+        path = Path.join(ctx.work, name)
+        File.write!(path, bytes)
+        record(ctx.db, path)
+      end
+
+    retire_artifact_owner(ctx.db)
 
     for _ <- rows do
       assert_receive {:firehose_notice, %{"class" => "artifact.recorded"}}
       :ok = Hub.delivered(Hub, self())
     end
 
-    final_id = rows |> Enum.map(& &1.artifact_id) |> Enum.max()
+    [first_id, second_id] = Enum.map(rows, & &1.artifact_id)
     before = Enum.map(rows, &StateResources.query_artifact(ctx.db, &1.artifact_id))
 
     :ok =
       DB.execute(
         ctx.db,
-        "CREATE TRIGGER fail_last_artifact BEFORE UPDATE OF state ON artifacts WHEN NEW.artifactId='#{final_id}' BEGIN SELECT RAISE(ABORT,'final artifact failure'); END"
+        """
+        CREATE TRIGGER fail_last_artifact BEFORE UPDATE OF state ON artifacts
+        WHEN NEW.artifactId IN ('#{first_id}', '#{second_id}')
+          AND NEW.state = 'archived'
+          AND EXISTS (
+            SELECT 1 FROM artifacts
+            WHERE artifactId IN ('#{first_id}', '#{second_id}')
+              AND artifactId != NEW.artifactId AND state = 'archived'
+          )
+        BEGIN
+          SELECT RAISE(ABORT, 'final artifact failure');
+        END
+        """
       )
 
-    assert_raise Tightbeam.DB.Error, ~r/final artifact failure/, fn ->
-      Artifacts.archive_session(ctx.db, "al_owner", ctx.work, ctx.archive)
-    end
+    assert %{status: "incomplete", blockers: [%{reason: "cleanup_failed", detail: detail}]} =
+             WorkspaceCleanup.process_session(ctx.config, ctx.db, "al_owner")
 
+    assert detail =~ "final artifact failure"
     assert Enum.map(rows, &StateResources.query_artifact(ctx.db, &1.artifact_id)) == before
     refute_receive {:firehose_notice, _}
-    # Database rollback does not promise to reverse the prior filesystem move.
+
+    assert %{cleanup: "blocked", archive_path: destination} =
+             WorkspaceCleanup.status(ctx.db, "al_owner")
+
+    refute File.exists?(ctx.work)
+
+    for {name, bytes} <- files do
+      assert File.read!(Path.join(destination, name)) == bytes
+    end
+
+    :ok = DB.execute(ctx.db, "DROP TRIGGER fail_last_artifact")
+
+    assert %{status: "completed"} =
+             WorkspaceCleanup.process_session(ctx.config, ctx.db, "al_owner")
+
+    for row <- rows do
+      name = Path.basename(row.origin_path)
+      home = Path.join(destination, name)
+
+      assert %{state: "archived", home: ^home, row_version: 2} =
+               StateResources.query_artifact(ctx.db, row.artifact_id)
+    end
+
+    archived_ids =
+      for _ <- rows do
+        assert_receive {:firehose_notice,
+                        %{"class" => "artifact.archived", "refs" => %{"artifactId" => id}}}
+
+        :ok = Hub.delivered(Hub, self())
+        id
+      end
+
+    assert Enum.sort(archived_ids) == Enum.sort([first_id, second_id])
+    refute_receive {:firehose_notice, _}
   end
 
   test "AL11 lost floor compare aborts the real release without changing custody", ctx do
-    File.write!(Path.join(ctx.work, "result.md"), "retained")
-    row = record(ctx.db, "result.md")
+    path = Path.join(ctx.work, "result.md")
+    File.write!(path, "retained")
+    row = record(ctx.db, path)
     assert_receive {:firehose_notice, _}
     :ok = Hub.delivered(Hub, self())
-    :ok = Artifacts.archive_session(ctx.db, "al_owner", ctx.work, ctx.archive)
+    retire_artifact_owner(ctx.db)
+
+    assert %{status: "completed"} =
+             WorkspaceCleanup.process_session(ctx.config, ctx.db, "al_owner")
+
     assert_receive {:firehose_notice, %{"class" => "artifact.archived"}}
     :ok = Hub.delivered(Hub, self())
     before = StateResources.query_artifact(ctx.db, row.artifact_id)
@@ -188,98 +258,75 @@ defmodule Tightbeam.ArtifactLifecycleFirehoseTest do
         "workItemId" => "wi_al"
       })
 
-    record(ctx.db, "lab1:/tmp/hidden")
+    path = Path.join(ctx.work, "hidden")
+    File.write!(path, "hidden")
+    row = record(ctx.db, path)
     assert Hub.sequence(Hub, self()) == 1
     assert_receive {:firehose_notice, %{"class" => "artifact.recorded"}}
 
     :ok = Hub.register(Hub, self(), %{user_id: "flynn"})
-    :ok = Artifacts.archive_session(ctx.db, "al_owner", ctx.work, ctx.archive)
+    :ok = Hub.delivered(Hub, self())
+    retire_artifact_owner(ctx.db)
+
+    assert %{status: "completed"} =
+             WorkspaceCleanup.process_session(ctx.config, ctx.db, "al_owner")
+
+    assert_receive {:firehose_notice, %{"class" => "artifact.archived"}}
+    :ok = Hub.delivered(Hub, self())
+    assert Artifacts.release(ctx.db, row.artifact_id).state == "released"
     assert_receive {:firehose_notice, %{"class" => "artifact.released"}}
   end
 
-  test "archive caller and contender wait beyond default DB budget for actual completion", ctx do
-    File.write!(Path.join(ctx.work, "slow.md"), "custody")
-    row = record(ctx.db, "slow.md")
-    assert_receive {:firehose_notice, _}
+  test "the worker archives outside the DB writer and publishes after custody is recorded", ctx do
+    path = Path.join(ctx.work, "slow.md")
+    File.write!(path, "custody")
+    row = record(ctx.db, path)
+    assert_receive {:firehose_notice, %{"class" => "artifact.recorded"}}
     :ok = Hub.delivered(Hub, self())
-    # Hold the existing DB owner deterministically. Both archival calls must
-    # wait beyond GenServer.call/2's five seconds, without premature retirement continuation.
+    retire_artifact_owner(ctx.db)
+
     parent = self()
 
-    blocker =
-      Task.async(fn ->
-        GenServer.call(
-          ctx.db,
-          {:transaction,
-           fn _ ->
-             send(parent, {:custody_blocked, self()})
+    runner = fn invocation, script, manifest ->
+      result = WorkspaceCleanup.system_runner(invocation, script, manifest)
+      send(parent, {:filesystem_complete, self()})
 
-             receive do
-               :finish_custody_block -> :ok
-             end
-           end},
-          :infinity
-        )
-      end)
-
-    assert_receive {:custody_blocked, owner}
-
-    tasks =
-      for _ <- 1..2 do
-        Task.async(fn ->
-          result = Artifacts.archive_session(ctx.db, "al_owner", ctx.work, ctx.archive)
-          send(parent, {:retirement_continued, result})
-          result
-        end)
+      receive do
+        :record_custody -> result
       end
+    end
 
-    refute_receive {:retirement_continued, _}, 5_200
-    assert File.read!(Path.join(ctx.work, "slow.md")) == "custody"
-    send(owner, :finish_custody_block)
-    assert Task.await(blocker) == {:ok, :ok}
-    assert Enum.map(tasks, &Task.await/1) == [:ok, :ok]
-    for _ <- tasks, do: assert_receive({:retirement_continued, :ok})
-    archived = StateResources.query_artifact(ctx.db, row.artifact_id)
-    assert archived.row_version == 2
-    assert File.read!(archived.home) == "custody"
+    config =
+      Map.merge(ctx.config, %{
+        workspace_cleanup_runner: runner,
+        workspace_cleanup_timeout_ms: 30_000
+      })
+
+    worker = Task.async(fn -> WorkspaceCleanup.process_session(config, ctx.db, "al_owner") end)
+    assert_receive {:filesystem_complete, runner_pid}, 5_000
+
+    assert %{state: "in-workspace", home: nil, row_version: 1} =
+             StateResources.query_artifact(ctx.db, row.artifact_id)
+
+    assert {:ok, :writer_available} = DB.transaction(ctx.db, fn _ -> :writer_available end)
+    refute File.exists?(ctx.work)
+
+    assert %{cleanup: "queued", archive_path: destination} =
+             WorkspaceCleanup.status(ctx.db, "al_owner")
+
+    assert File.read!(Path.join(destination, "slow.md")) == "custody"
+    refute_received {:firehose_notice, _}
+
+    send(runner_pid, :record_custody)
+    assert %{status: "completed"} = Task.await(worker, 10_000)
+    home = Path.join(destination, "slow.md")
+
+    assert %{state: "archived", home: ^home, row_version: 2} =
+             StateResources.query_artifact(ctx.db, row.artifact_id)
+
+    assert File.read!(home) == "custody"
     assert_receive {:firehose_notice, %{"class" => "artifact.archived"}}
     :ok = Hub.delivered(Hub, self())
-    refute_receive {:firehose_notice, _}
-  end
-
-  test "slow recursive custody completes before the retirement caller continues", ctx do
-    File.write!(Path.join(ctx.work, "unregistered-file"), "owned bytes")
-    parent = self()
-    key = {Artifacts, :test_custody_boundary}
-
-    assert {:ok, nil} =
-             DB.transaction(ctx.db, fn _ ->
-               Process.put(key, fn ->
-                 Process.delete(key)
-                 send(parent, {:inside_recursive_custody, self()})
-
-                 receive do
-                   :complete_recursive_custody -> :ok
-                 end
-               end)
-             end)
-
-    caller =
-      Task.async(fn ->
-        result = Artifacts.archive_session(ctx.db, "al_owner", ctx.work, ctx.archive)
-        send(parent, {:retirement_result, result})
-        result
-      end)
-
-    assert_receive {:inside_recursive_custody, owner}
-    refute_receive {:retirement_result, _}, 5_200
-    assert File.exists?(ctx.work)
-    send(owner, :complete_recursive_custody)
-    assert Task.await(caller) == :ok
-    assert_receive {:retirement_result, :ok}
-    refute File.exists?(ctx.work)
-    assert {:ok, nil} = DB.transaction(ctx.db, fn _ -> Process.get(key) end)
-    assert {:ok, [[0]]} = DB.query(ctx.db, "SELECT count(*) FROM artifact_version_floors")
     refute_receive {:firehose_notice, _}
   end
 
@@ -497,6 +544,11 @@ defmodule Tightbeam.ArtifactLifecycleFirehoseTest do
       "firehose_artifact_restart.exs",
       "guarded-artifact-lost-handoff: ok"
     )
+  end
+
+  defp retire_artifact_owner(db) do
+    assert {:ok, _} =
+             DB.query(db, "UPDATE sessions SET state='retired' WHERE sessionKey='al_owner'")
   end
 
   defp record(db, path) do

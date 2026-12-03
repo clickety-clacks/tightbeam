@@ -1,4 +1,4 @@
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -12,6 +12,7 @@ const PASS: i32 = 0;
 const SCRIPT_ERROR: i32 = 10;
 const SCRIPT_TIMEOUT: i32 = 20;
 const CONTAINED_REFUSED: i32 = 30;
+const DIAGNOSTIC_PATH: &str = "TIGHTBEAM_RAIL_EXEC_DIAGNOSTIC";
 
 // WHAT CONTAINMENT IS FOR: keeping agents ON THE RAILS. It is not a defence against a
 // malicious agent and it is not a security boundary. A circumvention that requires an
@@ -96,10 +97,21 @@ fn parse(args: &[String]) -> Result<RailExecArgs, String> {
 fn run(args: RailExecArgs) -> i32 {
     let mut input = Vec::new();
     if io::stdin().lock().read_until(b'\n', &mut input).is_err() {
+        write_wrapper_diagnostic(b"rail-exec/v1 wrapper_input_read io\n");
         return SCRIPT_ERROR;
     }
 
     run_with_input(args, input)
+}
+
+// The server puts this file beside, outside, the child's writable scratch root.
+// A report is advisory and never changes the wrapper's exit status.
+fn write_wrapper_diagnostic(report: &[u8]) {
+    if let Some(path) = std::env::var_os(DIAGNOSTIC_PATH) {
+        if let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(path) {
+            let _ = file.write_all(report);
+        }
+    }
 }
 
 /// Spawn the contained child, retrying only on `ETXTBSY`.
@@ -151,6 +163,7 @@ fn run_with_input(args: RailExecArgs, input: Vec<u8>) -> i32 {
         Ok(loaded) => loaded,
         Err(error) => {
             eprintln!("rail-exec: script input could not be staged: {error}");
+            write_wrapper_diagnostic(b"rail-exec/v1 child_input_stage io\n");
             return SCRIPT_ERROR;
         }
     };
@@ -158,6 +171,7 @@ fn run_with_input(args: RailExecArgs, input: Vec<u8>) -> i32 {
     let token = staged.token();
     let mut command = platform::command(&args.profile, &args.script);
     command
+        .env_remove(DIAGNOSTIC_PATH)
         .stdin(Stdio::from(child_stdin))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -247,6 +261,7 @@ fn run_with_input(args: RailExecArgs, input: Vec<u8>) -> i32 {
                     // first place; this is what the failure looks like if it is ever
                     // reachable again.
                     eprintln!("rail-exec wait failed: {error}; group left unsignalled");
+                    write_wrapper_diagnostic(b"rail-exec/v1 child_exit_observation io\n");
                     return SCRIPT_ERROR;
                 }
             }
@@ -284,6 +299,7 @@ fn run_with_input(args: RailExecArgs, input: Vec<u8>) -> i32 {
         drop(stdin_writer);
         drop(stdout_reader);
         drop(stderr_reader);
+        write_wrapper_diagnostic(b"rail-exec/v1 child_deadline timeout\n");
         return SCRIPT_TIMEOUT;
     }
 
@@ -294,6 +310,7 @@ fn run_with_input(args: RailExecArgs, input: Vec<u8>) -> i32 {
         Ok(status) => status,
         Err(error) => {
             eprintln!("rail-exec wait failed: {error}");
+            write_wrapper_diagnostic(b"rail-exec/v1 child_wait io\n");
             return SCRIPT_ERROR;
         }
     };
@@ -323,6 +340,7 @@ fn run_with_input(args: RailExecArgs, input: Vec<u8>) -> i32 {
         // the line the substrate parses is now only ever written when a child exit was
         // actually observed, and its absence classifies as unreported.
         eprintln!("rail-exec: script input undelivered; no child verdict");
+        write_wrapper_diagnostic(b"rail-exec/v1 child_input_undelivered delivery\n");
         return SCRIPT_ERROR;
     }
 

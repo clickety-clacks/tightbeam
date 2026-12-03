@@ -49,7 +49,7 @@ for directory <- neighbors do
   File.write!(Path.join([base, directory, "preboot-note"]), "synthetic preserved neighbor\n")
 end
 
-projection = "[" <> Enum.map_join(Harness.all(), ",", & &1.wire_projection()) <> "]"
+projection = Harness.cli_registry()
 File.write!(Path.join(base, "harnesses.json"), projection)
 File.write!(Path.join(base, "gateway.err.log"), "synthetic preboot stderr\n")
 File.write!(Path.join(base, "operator-note"), "synthetic operator note\n")

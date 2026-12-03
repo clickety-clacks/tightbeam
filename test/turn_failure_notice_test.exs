@@ -159,6 +159,56 @@ defmodule Tightbeam.TurnFailureNoticeTest do
              DB.query(ctx.db, "SELECT 1 FROM messages WHERE clientMessageId=?1", [receipt_id])
   end
 
+  test "flag-off health redelivery retains owner attribution and the legacy trigger", ctx do
+    prior = Application.fetch_env(:tightbeam, :antigravity_interactive)
+    Application.put_env(:tightbeam, :antigravity_interactive, false)
+
+    on_exit(fn ->
+      case prior do
+        {:ok, value} -> Application.put_env(:tightbeam, :antigravity_interactive, value)
+        :error -> Application.delete_env(:tightbeam, :antigravity_interactive)
+      end
+    end)
+
+    origin = "user:" <> ctx.reviewer.owner_user_id
+
+    post = Tightbeam.Gateway.handlers(%{db: ctx.db})["post"]
+
+    assert %{ack: "rest-owner-fixture"} =
+             post.(%{
+               origin: origin,
+               transport: :rest,
+               session_key: ctx.reviewer.session_key,
+               params: %{
+                 content: "owner-attributed REST post",
+                 device_id: "fixture-rest",
+                 client_message_id: "rest-owner-fixture"
+               }
+             })
+
+    assert {:ok, original} = Ledger.claim_next(ctx.db, ctx.reviewer.session_key, "notice-test")
+    refute original.direct_device_post
+
+    assert :ok =
+             Ledger.finish(ctx.db, original.seq, "failed", @limit_429,
+               owner_lease: original.owner_lease
+             )
+
+    first = original.seq
+
+    assert {:ok, 1} =
+             DB.transaction(ctx.db, fn txn ->
+               Wakes.record_health_redelivery_source_in_txn(txn, first, "rate-limit-dead")
+               Wakes.redeliver_pending_health_intents_in_txn(txn, ctx.reviewer, %{seq: first + 1})
+             end)
+
+    assert {:ok, retried} = Ledger.claim_next(ctx.db, ctx.reviewer.session_key, "notice-test")
+    assert retried.origin == origin
+    assert retried.trigger_source == "human"
+    refute retried.direct_device_post
+    assert :background = Tightbeam.Harness.Antigravity.profile(retried)
+  end
+
   test "health redelivery of a failed batch carrier retains its notice identity", ctx do
     {first, retried} = claim_health_redelivery!(ctx)
 

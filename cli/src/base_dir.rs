@@ -1,7 +1,8 @@
 //! The single resolver for `base_dir` in the CLI — where the org lives.
 //!
-//! This is the Rust half of `Tightbeam.BaseDir`, and it must stay behaviourally
-//! identical to it. The gateway WRITES `gateway.json` into the base dir it
+//! This matches the standalone-task resolver in `Tightbeam.BaseDir`. Gateway
+//! runtime reads `TIGHTBEAM_BASE_DIR` or app config and does not fall back to
+//! `TIGHTBEAM_HOME`. Neither mode uses `RELEASE_ROOT`. The gateway WRITES `gateway.json` into the base dir it
 //! resolved; the CLI READS it from the base dir it resolves. If the two disagree,
 //! the CLI talks to a gateway the operator did not install — or to none at all.
 //!
@@ -23,7 +24,7 @@
 //! listening there, so it failed loudly by luck; had that org been up, onboarding
 //! would have banked a credential into a stranger's org and reported success.
 //!
-//! Precedence, matching `Tightbeam.BaseDir` exactly:
+//! Precedence, matching `Tightbeam.BaseDir.resolve/0`:
 //!
 //!   1. `TIGHTBEAM_BASE_DIR`
 //!   2. `TIGHTBEAM_HOME`
@@ -130,6 +131,44 @@ mod tests {
             resolve_with(&env(&[("TIGHTBEAM_HOME", "")]), Path::new("/home/someone")),
             PathBuf::new()
         );
+    }
+
+    #[test]
+    fn release_root_does_not_change_directory_precedence() {
+        let user_home = Path::new("/fixture/user");
+        for base in [None, Some(""), Some("/fixture/base")] {
+            for home in [None, Some(""), Some("/fixture/home")] {
+                for release in [None, Some("/fixture/release")] {
+                    let read = |name: &str| {
+                        match name {
+                            "TIGHTBEAM_BASE_DIR" => base,
+                            "TIGHTBEAM_HOME" => home,
+                            "RELEASE_ROOT" => release,
+                            _ => None,
+                        }
+                        .map(str::to_owned)
+                    };
+                    let expected = base
+                        .or(home)
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| user_home.join(".tightbeam"));
+                    assert_eq!(resolve_with(&read, user_home), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn doctor_accepts_a_directory_flag_and_refuses_an_empty_flag() {
+        use crate::args::{Command, parse};
+
+        let doctor = |path: &str| parse(["doctor", "--base-dir", path].map(str::to_owned).to_vec());
+
+        assert!(matches!(
+            doctor("/fixture/explicit"),
+            Ok(Command::Doctor { base_dir: Some(path), .. }) if path == "/fixture/explicit"
+        ));
+        assert!(doctor("").is_err());
     }
 
     #[test]

@@ -55,6 +55,7 @@ defmodule Tightbeam.Rules do
     DB,
     DeliveryResponsibilities,
     Devices,
+    ErrorDiagnostic,
     Escalation,
     EventLog,
     FeatureFlags,
@@ -534,11 +535,7 @@ defmodule Tightbeam.Rules do
     rules =
       Enum.filter(rules, fn rule ->
         try do
-          validate_producer_existence!(rule)
-          validate_remedy_reachability!(rule, rules, verbs)
-
-          if rule.remedy && not escaping_static_producer?(rule),
-            do: validate_producer_cycles!(rule, rules)
+          validate_rule_graph!(rule, rules, verbs)
 
           true
         rescue
@@ -574,7 +571,8 @@ defmodule Tightbeam.Rules do
       reactions: reactions,
       declarations: declarations,
       revision: identity_manifest_sha,
-      active_admission_contract: %{"attest" => "legacy"}
+      active_admission_contract: %{"attest" => "legacy"},
+      saved_rule_loader: %{base_dir: base_dir, verbs: verbs}
     })
 
     RuleRuntime.install_admission(&evaluate/2)
@@ -616,6 +614,13 @@ defmodule Tightbeam.Rules do
       event,
       facts
     )
+  end
+
+  @doc false
+  def reaction_plans(db, event, facts) do
+    reactions = Map.get(effective_snapshot(), :reactions, [])
+    saved = Tightbeam.SavedRules.compiled(db, "reaction")
+    Tightbeam.RowReactions.Plan.evaluate(reactions ++ saved, event, facts)
   end
 
   @doc false
@@ -773,10 +778,10 @@ defmodule Tightbeam.Rules do
   @doc "Return the dry statute decision and the actor-owned close/consume work."
   @spec decide(GenServer.server(), map()) :: {term(), [term()], [String.t()]}
   def decide(db, call) do
-    rules = effective_snapshot().rules
     # Inline metadata also has a separate write admission. Its narrowed
     # values belong to memento-set rules, not the already-checked host verb.
     verb = Map.get(call, :memento_rule_verb) || Map.fetch!(call, :verb)
+    rules = effective_snapshot().rules ++ Tightbeam.SavedRules.compiled(db, "rule", verb)
     edge = edge(call)
 
     case unavailable_source(db, call, verb) do
@@ -1148,7 +1153,10 @@ defmodule Tightbeam.Rules do
 
     domain = field(transition, :domain)
 
-    :persistent_term.get(@persist_key, [])
+    identity_rules = :persistent_term.get(@persist_key, [])
+    saved_rules = Tightbeam.SavedRules.compiled(txn, "rule", verb)
+
+    (identity_rules ++ saved_rules)
     |> Enum.filter(fn rule ->
       verb in rule.verbs and "row-commit" in rule.edges and
         rule.effect in ["notice", "remedy"] and
@@ -1744,7 +1752,9 @@ defmodule Tightbeam.Rules do
 
     who? and where_matches?(rail, db, call)
   rescue
-    _ -> false
+    error ->
+      log_rule_failure("policy scope evaluation failed", error)
+      false
   end
 
   # Who: every participant must pass. Without a `roles` list this is exactly
@@ -1924,6 +1934,7 @@ defmodule Tightbeam.Rules do
   defp assignment_holder(db, id) do
     case DB.query(db, "SELECT holderKey FROM assignments WHERE id=?1", [id]) do
       {:ok, [[key]]} -> key
+      {:error, reason} -> log_rule_failure("assignment holder lookup failed", reason)
       _ -> nil
     end
   end
@@ -1934,18 +1945,36 @@ defmodule Tightbeam.Rules do
         Org.get_setting(db, "default-archetype") || "default"
 
     case Tightbeam.Archetypes.resolve(raw) do
-      {:ok, archetype} -> archetype.name
-      {:error, %{code: "qualified_archetype_required"}} -> nil
-      {:error, _} -> nil
+      {:ok, archetype} ->
+        archetype.name
+
+      {:error, %{code: "qualified_archetype_required"}} ->
+        nil
+
+      {:error, %{code: "unknown_archetype"}} ->
+        require Logger
+
+        message =
+          if is_binary(raw), do: "unknown archetype", else: "archetype name must be a string"
+
+        Logger.warning("spawn archetype lookup failed (unknown_archetype): #{message}")
+        nil
+
+      {:error, reason} ->
+        log_rule_failure("spawn archetype lookup failed", reason)
     end
   rescue
-    _ -> nil
+    error -> log_rule_failure("spawn archetype lookup failed", error)
   end
 
   defp effect_scope_matches?(rail, effect, db, call) do
     case effect_scope_result(rail, effect, db, call) do
-      {:ok, matches?} -> matches?
-      {:error, _reason} -> false
+      {:ok, matches?} ->
+        matches?
+
+      {:error, reason} ->
+        log_rule_failure("rule #{rail.name} scope evaluation failed", reason)
+        false
     end
   end
 
@@ -1975,8 +2004,23 @@ defmodule Tightbeam.Rules do
 
   defp effect_recipient_entries(rail, "notice", db, call) do
     case RailRemedy.resolve_notice(db, rail.notice, notice_bindings(db, call, rail)) do
-      {:ok, %{bound_session: key}} when is_binary(key) -> [{key, session_archetype(db, key)}]
-      _ -> []
+      {:ok, %{bound_session: key}} when is_binary(key) ->
+        [{key, session_archetype(db, key)}]
+
+      {:error, :unbound_role} ->
+        log_rule_warning("notice recipient resolution refused: unbound_role")
+        []
+
+      {:error, token} when is_binary(token) ->
+        log_rule_warning("notice recipient resolution refused: missing binding")
+        []
+
+      {:error, reason} ->
+        log_rule_failure("notice recipient resolution failed", reason)
+        []
+
+      _ ->
+        []
     end
   end
 
@@ -2014,8 +2058,17 @@ defmodule Tightbeam.Rules do
         role = interpolate_scope_value(target.target_role, bindings)
 
         case Roles.resolve(db, role) do
-          {:ok, key, _fallback?} -> key
-          _ -> nil
+          {:ok, key, _fallback?} ->
+            key
+
+          {:error, %{code: "unknown_role"}} ->
+            log_rule_warning("remedy role resolution refused: unknown_role")
+
+          {:error, reason} ->
+            log_rule_failure("remedy role resolution failed", reason)
+
+          _ ->
+            nil
         end
 
       action == "spawn" ->
@@ -2035,7 +2088,7 @@ defmodule Tightbeam.Rules do
       end
     end)
   rescue
-    _ -> nil
+    error -> log_rule_failure("rule scope binding interpolation failed", error)
   end
 
   defp interpolate_scope_value(value, _bindings), do: value
@@ -2104,8 +2157,15 @@ defmodule Tightbeam.Rules do
 
     if table do
       case DB.query(db, "SELECT #{Enum.join(fields, ",")} FROM #{table} WHERE #{key}=?1", [id]) do
-        {:ok, [row]} -> [row |> Enum.filter(&is_binary/1) |> Enum.uniq()]
-        _ -> []
+        {:ok, [row]} ->
+          [row |> Enum.filter(&is_binary/1) |> Enum.uniq()]
+
+        {:error, reason} ->
+          log_rule_failure("rule scope subject lookup failed", reason)
+          []
+
+        _ ->
+          []
       end
     else
       []
@@ -2129,7 +2189,9 @@ defmodule Tightbeam.Rules do
     }
     |> then(fn scope -> if roles == [], do: scope, else: Map.put(scope, :roles, roles) end)
   rescue
-    _ -> :all
+    error ->
+      log_rule_failure("refused rule scope archetype loading failed", error)
+      :all
   end
 
   defp unavailable_scope(_base_dir, _owner, _roles), do: :all
@@ -2140,7 +2202,9 @@ defmodule Tightbeam.Rules do
       try do
         SubtreeScope.parse!(Map.delete(entry, "scope"), &raise(ArgumentError, &1)).roles
       rescue
-        _ -> []
+        error ->
+          log_rule_failure("refused rule role scope parsing failed", error)
+          []
       end
     else
       []
@@ -2160,7 +2224,9 @@ defmodule Tightbeam.Rules do
 
     unavailable_scope(base_dir, owner)
   rescue
-    _ -> :all
+    error ->
+      log_rule_failure("refused rule scope provenance lookup failed", error)
+      :all
   end
 
   defp mark_unavailable(verbs, source, scope) do
@@ -2194,7 +2260,68 @@ defmodule Tightbeam.Rules do
     end
   rescue
     # A scope that cannot be resolved keeps the verb closed.
-    _ -> true
+    error ->
+      log_rule_failure("refused rule scope evaluation failed", error)
+      true
+  end
+
+  @doc false
+  def compile_saved!(role, kind, definition, hash, revision \\ nil, check_bytes \\ nil) do
+    snapshot = effective_snapshot()
+    %{base_dir: base_dir, verbs: verbs} = snapshot.saved_rule_loader
+    identifier = Base.url_encode64(definition["name"], padding: false)
+    short_name = definition["name"]
+    name = "saved:#{role}/#{short_name}"
+    path = Path.join([base_dir, "identity", "saved-rules", role, "#{identifier}.toml"])
+
+    case kind do
+      "rule" ->
+        definition =
+          if check_bytes do
+            update_in(definition, ["check"], &Map.put(&1, :published_bytes, check_bytes))
+          else
+            definition
+          end
+
+        rule =
+          validate_rule!(path, 1, definition, verbs, base_dir, snapshot.revision, :substrate, [])
+
+        %{rule | name: "#{name}@#{revision || hash}"}
+
+      kind when kind in ["reaction", "reminder"] ->
+        family = "#{name}@#{revision || hash}"
+
+        definition =
+          if kind == "reminder", do: Map.put(definition, "name", family), else: definition
+
+        case Tightbeam.RowReactions.Loader.compile!(
+               %{kind => [definition]},
+               path,
+               base_dir,
+               hash,
+               hash,
+               :substrate
+             ) do
+          [{:reaction, %{mode: :event} = rail}] ->
+            provenance =
+              Map.merge(rail.provenance, %{
+                "content_sha256" => hash,
+                "saved_rule_revision" => revision
+              })
+
+            %{rail | name: name, short_name: short_name, family: family, provenance: provenance}
+
+          _ ->
+            raise ArgumentError, "#{kind} is unavailable or is not an event reaction"
+        end
+    end
+  end
+
+  @doc false
+  def validate_saved_statutes!(definitions) do
+    snapshot = effective_snapshot()
+    rules = snapshot.rules ++ definitions
+    Enum.each(definitions, &validate_rule_graph!(&1, rules, snapshot.saved_rule_loader.verbs))
   end
 
   defp load_file!(path, valid_verbs, base_dir, identity_manifest_sha) do
@@ -2849,6 +2976,7 @@ defmodule Tightbeam.Rules do
   defp validate_check!(nil, _base_dir, _owner, _fail), do: nil
 
   defp validate_check!(check, base_dir, owner, fail) when is_map(check) do
+    {published_bytes, check} = Map.pop(check, :published_bytes)
     unknown = unknown_keys(check, @check_keys)
     if unknown != [], do: fail.("check has unknown keys: #{Enum.join(unknown, ", ")}")
 
@@ -2858,9 +2986,11 @@ defmodule Tightbeam.Rules do
     identity_path = check_identity_path(base_dir, owner, script, fail)
     path = Path.join([base_dir, "identity", identity_path])
 
-    case File.stat(path) do
-      {:ok, %File.Stat{type: :regular, mode: mode}} when (mode &&& 0o111) != 0 -> :ok
-      _ -> fail.("check script must be an existing executable regular file: #{path}")
+    if is_nil(published_bytes) do
+      case File.stat(path) do
+        {:ok, %File.Stat{type: :regular, mode: mode}} when (mode &&& 0o111) != 0 -> :ok
+        _ -> fail.("check script must be an existing executable regular file: #{path}")
+      end
     end
 
     returns = Map.get(check, "returns")
@@ -2891,6 +3021,9 @@ defmodule Tightbeam.Rules do
       timeout_ms: timeout_ms,
       effects: effects
     }
+    |> then(fn check ->
+      if published_bytes, do: Map.put(check, :published_bytes, published_bytes), else: check
+    end)
   end
 
   defp validate_check!(_check, _base_dir, _owner, fail), do: fail.("check must be a table")
@@ -3172,6 +3305,14 @@ defmodule Tightbeam.Rules do
     |> Enum.sort()
   end
 
+  defp validate_rule_graph!(rule, rules, verbs) do
+    validate_producer_existence!(rule)
+    validate_remedy_reachability!(rule, rules, verbs)
+
+    if rule.remedy && not escaping_static_producer?(rule),
+      do: validate_producer_cycles!(rule, rules)
+  end
+
   defp validate_producer_existence!(%{check: check}) when not is_nil(check), do: :ok
 
   defp validate_producer_existence!(rule) do
@@ -3325,7 +3466,9 @@ defmodule Tightbeam.Rules do
           {:ok, false} ->
             decide_rules(rest, db, call, cache, to_close, to_consume)
 
-          {:error, _reason} ->
+          {:error, reason} ->
+            log_rule_failure("rule #{rule.name} scope evaluation failed", reason)
+
             error =
               denial_error(rule, call, "scope_unavailable", nil)
               |> Map.merge(%{
@@ -3638,8 +3781,21 @@ defmodule Tightbeam.Rules do
       {value, cache} = compute_fact(fact, db, call, cache)
       {:ok, value, Map.put(cache, fact, value)}
     catch
-      _kind, _reason -> :error
+      kind, reason ->
+        log_rule_failure("rule fact #{fact} evaluation failed", {kind, reason})
+        :error
     end
+  end
+
+  defp log_rule_failure(message, reason) do
+    log_rule_warning("#{message}: #{ErrorDiagnostic.safe_log_summary(reason)}")
+  end
+
+  defp log_rule_warning(message) do
+    require Logger
+
+    Logger.warning(ErrorDiagnostic.redact_text(message))
+    nil
   end
 
   defp compute_fact("caller.origin_class", _db, call, cache),
@@ -5161,10 +5317,23 @@ defmodule Tightbeam.Rules do
     identity_dir = Path.join(base_dir, "identity")
 
     case System.cmd("git", ["-C", identity_dir, "rev-parse", "HEAD"], stderr_to_stdout: true) do
-      {sha, 0} -> String.trim(sha)
-      _ -> nil
+      {sha, 0} ->
+        String.trim(sha)
+
+      {_output, status} ->
+        log_rule_warning("rule identity revision lookup failed: Git exit status #{status}")
     end
   rescue
-    _ -> nil
+    error in ErlangError ->
+      case error.original do
+        reason when reason in [:enoent, :eacces, :enoexec] ->
+          log_rule_warning("rule identity revision lookup failed: ErlangError #{reason}")
+
+        _ ->
+          log_rule_failure("rule identity revision lookup failed", error)
+      end
+
+    error ->
+      log_rule_failure("rule identity revision lookup failed", error)
   end
 end

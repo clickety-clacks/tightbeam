@@ -87,6 +87,7 @@ impl CommandContext {
             HarklightFollow { .. } => ("cli.harklight_follow", DispatchPath),
             HarklightBriefingsCatchup { .. } => ("cli.harklight_briefings_catchup", DispatchPath),
             HarklightRetry { .. } => ("cli.harklight_retry", DispatchPath),
+            Described { .. } => ("cli.described", DispatchPath),
             ArtifactContentFetch { .. } => ("cli.artifact_content_fetch", DispatchPath),
             ArtifactContentPromote { .. } => ("cli.artifact_content_promote", DispatchPath),
             ArtifactContentCapacity { .. } => ("cli.artifact_content_capacity", DispatchPath),
@@ -110,6 +111,9 @@ impl CommandContext {
             // Current spelling changed; preserve the existing operation.
             Return { .. } => ("cli.return_request", DispatchPath),
             OperatorAsk { .. } => ("cli.operator_ask", DispatchPath),
+            SavedRuleSet { .. } => ("cli.rule_set", DispatchPath),
+            SavedRuleWithdraw { .. } => ("cli.rule_withdraw", DispatchPath),
+            SavedRuleShow { .. } => ("cli.rule_show", DispatchPath),
             OperatorRule { .. } => ("cli.operator_rule", DispatchPath),
             OperatorWithdraw { .. } => ("cli.operator_withdraw", DispatchPath),
             DecisionRequests { .. } => ("cli.decision_requests", DispatchPath),
@@ -346,6 +350,9 @@ fn dispatch_effect(command: &Command) -> EffectContract {
     }
     match command {
         IdentityCurrent | GithubAuthCheck { .. } | SessionConnect { .. } => Unknown,
+        // A described command's description does not yet say whether retrying it
+        // is safe, so it gets no retry advice.
+        Described { .. } => Unknown,
         PeopleMessage { verb, params } => match verb.as_str() {
             "people-status" | "people-collect" | "people-lookup" | "people-wait" => Read,
             "people-report" | "people-event" => WriteWithExistingIdempotency,
@@ -359,6 +366,7 @@ fn dispatch_effect(command: &Command) -> EffectContract {
         | ArtifactContentFetch { .. }
         | ArtifactContentCapacity { .. }
         | Artifacts { .. }
+        | SavedRuleShow { .. }
         | FactDemand { .. }
         | FactProducers { .. }
         | List { .. }
@@ -517,6 +525,8 @@ fn dispatch_effect(command: &Command) -> EffectContract {
         | Return { .. }
         | OperatorAsk { .. }
         | OperatorRule { .. }
+        | SavedRuleSet { .. }
+        | SavedRuleWithdraw { .. }
         | OperatorWithdraw { .. }
         | AssignmentStopTurn { .. }
         | CancelTurn { .. }
@@ -746,6 +756,7 @@ mod tests {
             title: None,
             delivery_owner: "PRIVATE_OWNER".into(),
             brief: "PRIVATE_BRIEF".into(),
+            assignment_id: Some("PRIVATE_ASSIGNMENT".into()),
         };
         let context = CommandContext::for_command(&command).unwrap();
         assert_eq!(
@@ -764,6 +775,7 @@ mod tests {
         assert!(!debug.contains("PRIVATE_ITEM"));
         assert!(!debug.contains("PRIVATE_OWNER"));
         assert!(!debug.contains("PRIVATE_BRIEF"));
+        assert!(!debug.contains("PRIVATE_ASSIGNMENT"));
     }
 
     #[test]

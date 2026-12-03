@@ -1,6 +1,8 @@
 defmodule Tightbeam.NoticeBatcherTest do
   use Tightbeam.TestCase, async: false
   @moduletag tmp_dir: true
+  # Each case runs in a self-bounded subprocess; see NoticeBatcherFixture.
+  @moduletag timeout: Tightbeam.NoticeBatcherFixture.test_timeout_ms()
 
   test "acceptance 1: routine envelope preserves two sources and commits one recipient turn", %{
     tmp_dir: tmp
@@ -206,5 +208,13 @@ defmodule Tightbeam.NoticeBatcherTest do
     tmp_dir: tmp
   } do
     Tightbeam.NoticeBatcherFixture.run!(tmp, 46)
+  end
+
+  test "a sealed batch without a carrier recovers once after reopening", %{tmp_dir: tmp} do
+    Tightbeam.GuardRuntimeFixture.run!(
+      tmp,
+      "firehose_notice_restart.exs",
+      "guarded-notice-batch-reopen: ok"
+    )
   end
 end

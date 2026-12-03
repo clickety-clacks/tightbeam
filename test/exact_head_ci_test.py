@@ -81,13 +81,13 @@ class ExactHeadCI(unittest.TestCase):
         self.assertRegex(self.text, r'workflow_dispatch:\n    inputs:\n      candidate_sha:')
         self.assertIn('        required: true\n        type: string', self.text)
         self.assertIn(
-            "CI_SOURCE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name != 'workflow_dispatch' && github.sha || inputs.candidate_sha }}",
+            "CI_SOURCE_SHA: ${{ github.event_name != 'workflow_dispatch' && github.sha || inputs.candidate_sha }}",
             self.text)
         self.assertNotIn('branches: [main]', self.text)
 
-    def test_pull_request_checks_its_head_and_other_events_keep_their_source(self):
+    def test_pull_request_checks_its_merge_and_other_events_keep_their_source(self):
         source = re.search(r'CI_SOURCE_SHA: \$\{\{ (.*?) \}\}', self.text).group(1)
-        for event, expected in [('pull_request', 'a' * 40), ('push', 'b' * 40),
+        for event, expected in [('pull_request', 'b' * 40), ('push', 'b' * 40),
                                 ('merge_group', 'b' * 40), ('workflow_dispatch', 'c' * 40)]:
             context = {'github.event_name': event, 'github.sha': 'b' * 40,
                        'github.event.pull_request.head.sha': 'a' * 40,
@@ -308,7 +308,12 @@ class ExactHeadCI(unittest.TestCase):
                         'github.event_name': event, 'needs.pr-mac-scope.result': result,
                         'needs.pr-mac-scope.outputs.scope': scope}), expected)
         self.assertIn('ref: ${{ env.CI_SOURCE_SHA }}', smoke)
-        self.assertIn('test "$(git rev-parse HEAD)" = "$CI_SOURCE_SHA"', smoke)
+        self.assertIn('"$tested_sha" != "$CI_SOURCE_SHA"', smoke)
+        self.assertIn('"$PR_BASE_SHA $PR_HEAD_SHA"', smoke)
+        self.assertIn('PR head SHA: %s', smoke)
+        self.assertIn('Tested merge SHA: %s', smoke)
+        self.assertIn('- *verify-pr-merge', self.jobs['test'])
+        self.assertIn('- *report-pr-checkout-failure', self.jobs['test'])
         self.assertIn('Darwin arm64', smoke)
         self.assertIn('scripts/verify_mix.sh test/application_test.exs test/containment_test.exs', smoke)
         self.assertIn('--test doctor_exit --test harness_group_authority', smoke)
@@ -316,6 +321,7 @@ class ExactHeadCI(unittest.TestCase):
     def test_scope_uses_base_classifier_and_requires_matching_bytes(self):
         scope_job = self.jobs['pr-mac-scope']
         self.assertIn("if: steps.scope-checkout.outcome == 'success'", scope_job)
+        self.assertIn('[[ "$(git rev-parse HEAD^1)" == "$PR_BASE_SHA" ]]', scope_job)
         trusted = 'git show "$PR_BASE_SHA:scripts/ci_pr_mac_scope.py" > "$classifier"'
         compare = 'cmp -s "$classifier" scripts/ci_pr_mac_scope.py'
         execute = 'python3 -I "$classifier" "$PR_BASE_SHA" "$CI_SOURCE_SHA"'

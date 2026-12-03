@@ -63,6 +63,7 @@ defmodule Tightbeam.Wire.Socket do
           device_id: String.t() | nil,
           is_admin: boolean(),
           selected_session_key: String.t() | nil,
+          auth_principal: :paired_device | :operator | nil,
           phase: :unauthed | :replaying | :live,
           subscriptions: MapSet.t(String.t()) | nil,
           buffer: [tuple()],
@@ -76,6 +77,7 @@ defmodule Tightbeam.Wire.Socket do
             device_id: nil,
             is_admin: false,
             selected_session_key: nil,
+            auth_principal: nil,
             phase: :unauthed,
             subscriptions: nil,
             buffer: [],
@@ -302,6 +304,7 @@ defmodule Tightbeam.Wire.Socket do
           device_id: device_id,
           is_admin: user.is_admin,
           selected_session_key: session.session_key,
+          auth_principal: :operator,
           subscriptions: subscriptions,
           phase: :live
       }
@@ -453,6 +456,7 @@ defmodule Tightbeam.Wire.Socket do
     state = %{
       state
       | conn_ref: conn_ref,
+        auth_principal: :paired_device,
         user_id: device.user_id,
         device_id: device.device_id,
         is_admin: device.is_admin,
@@ -507,6 +511,8 @@ defmodule Tightbeam.Wire.Socket do
       true ->
         call = %{
           verb: "post",
+          post_principal: state.auth_principal,
+          direct_device_post: session.owner_user_id == state.user_id,
           origin: "user:#{state.user_id}",
           session_key: session_key,
           params: %{
@@ -577,60 +583,66 @@ defmodule Tightbeam.Wire.Socket do
       :ok
     else
       defaults = Map.fetch!(state.deps, :defaults)
-      provider = Map.fetch!(defaults, :provider)
-      provider = if is_function(provider, 0), do: provider.(), else: provider
+      host = Tightbeam.Placement.local_host_name()
 
-      case DB.transaction(db(state), fn txn ->
-             case DB.Txn.q(txn, "SELECT 1 FROM sessions WHERE sessionKey = ?1", [key]) do
-               [[1]] ->
-                 :ok
-
-               [] ->
-                 archetype =
-                   case DB.Txn.q(
-                          txn,
-                          "SELECT value FROM org_settings WHERE key = 'default-archetype'"
-                        ) do
-                     [[configured]] -> configured
-                     [] -> "default"
-                   end
-
-                 Org.create_in_txn(txn, %{
-                   session_key: key,
-                   display_name: Org.initial_display_name_in_txn(txn, "Main"),
-                   kind: "main",
-                   is_built_in: true,
-                   order_index: 0,
-                   owner_user_id: user_id,
-                   origin: "user:#{user_id}",
-                   archetype: archetype,
-                   host: Tightbeam.Placement.local_host_name(),
-                   harness: defaults |> Map.fetch!(:harness) |> to_string(),
-                   provider: to_string(provider),
-                   model: Map.fetch!(defaults, :model)
-                 })
-             end
-           end) do
-        {:ok, _session} ->
-          :ok
-
-        {:error, %Tightbeam.Org.DisplayNameError{} = error} ->
-          {:error, error.code, error.message}
-
-        {:error, %Tightbeam.DB.Error{}} ->
-          if Org.get(db(state), key) do
-            :ok
-          else
-            main_seed_error()
-          end
-
-        {:error, _error} ->
-          if Org.get(db(state), key) do
-            :ok
-          else
-            main_seed_error()
-          end
+      case Tightbeam.Harness.Route.seed(defaults, host) do
+        {:ok, route} -> create_main_stream(user_id, key, state, defaults.model, host, route)
+        {:error, _denial} -> main_seed_error()
       end
+    end
+  end
+
+  defp create_main_stream(user_id, key, state, model, host, route) do
+    case DB.transaction(db(state), fn txn ->
+           case DB.Txn.q(txn, "SELECT 1 FROM sessions WHERE sessionKey = ?1", [key]) do
+             [[1]] ->
+               :ok
+
+             [] ->
+               archetype =
+                 case DB.Txn.q(
+                        txn,
+                        "SELECT value FROM org_settings WHERE key = 'default-archetype'"
+                      ) do
+                   [[configured]] -> configured
+                   [] -> "default"
+                 end
+
+               Org.create_in_txn(txn, %{
+                 session_key: key,
+                 display_name: Org.initial_display_name_in_txn(txn, "Main"),
+                 kind: "main",
+                 is_built_in: true,
+                 order_index: 0,
+                 owner_user_id: user_id,
+                 origin: "user:#{user_id}",
+                 archetype: archetype,
+                 host: host,
+                 harness: route.harness,
+                 provider: route.provider,
+                 model: model
+               })
+           end
+         end) do
+      {:ok, _session} ->
+        :ok
+
+      {:error, %Tightbeam.Org.DisplayNameError{} = error} ->
+        {:error, error.code, error.message}
+
+      {:error, %Tightbeam.DB.Error{}} ->
+        if Org.get(db(state), key) do
+          :ok
+        else
+          main_seed_error()
+        end
+
+      {:error, _error} ->
+        if Org.get(db(state), key) do
+          :ok
+        else
+          main_seed_error()
+        end
     end
   end
 

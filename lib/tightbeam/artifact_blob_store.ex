@@ -149,8 +149,8 @@ defmodule Tightbeam.ArtifactBlobStore do
           {:ok, %{state | staged: state.staged + length},
            %{entry | staged: entry.staged + length}}
 
-        {:error, :enospc} ->
-          stop_staging(state, entry)
+        {:error, :enospc} = error ->
+          stop_staging(state, entry, error)
 
         {:error, reason} ->
           {state, entry} = discard_stage(state, entry)
@@ -158,9 +158,14 @@ defmodule Tightbeam.ArtifactBlobStore do
       end
     else
       false -> stop_staging(state, entry)
-      {:error, :enospc} -> stop_staging(state, entry)
+      {:error, :enospc} = error -> stop_staging(state, entry, error)
       {:error, reason} -> {:error, reason, state, entry}
     end
+  end
+
+  defp stop_staging(state, entry, error) do
+    log_file_result(error, "stage artifact upload")
+    stop_staging(state, entry)
   end
 
   defp stop_staging(state, entry) do
@@ -181,8 +186,8 @@ defmodule Tightbeam.ArtifactBlobStore do
           {:ok, %{entry | file: file, path: path}}
 
         error ->
-          File.close(file)
-          File.rm(path)
+          log_file_result(File.close(file), "close artifact staging file")
+          log_file_result(File.rm(path), "remove artifact staging file")
           error
       end
     end
@@ -226,12 +231,12 @@ defmodule Tightbeam.ArtifactBlobStore do
         {{:ok, pin(entry, digest)}, %{state | used: state.used + entry.staged},
          %{entry | path: nil}}
       else
-        {:error, :enospc} -> no_capacity(state, entry, digest)
+        {:error, :enospc} = error -> no_capacity(state, entry, digest, error)
         {:error, reason} -> {{:error, reason}, state, entry}
       end
     else
       false -> no_capacity(state, entry, digest)
-      {:error, :enospc} -> no_capacity(state, entry, digest)
+      {:error, :enospc} = error -> no_capacity(state, entry, digest, error)
       {:error, reason} -> {{:error, reason}, state, entry}
     end
   end
@@ -254,10 +259,15 @@ defmodule Tightbeam.ArtifactBlobStore do
           :ok
 
         error ->
-          File.rm(quarantine)
+          log_file_result(File.rm(quarantine), "remove artifact quarantine file")
           error
       end
     end
+  end
+
+  defp no_capacity(state, entry, digest, error) do
+    log_file_result(error, "publish artifact upload")
+    no_capacity(state, entry, digest)
   end
 
   defp no_capacity(state, entry, digest) do
@@ -288,10 +298,16 @@ defmodule Tightbeam.ArtifactBlobStore do
   defp discard_stage(state, %{file: nil} = entry), do: {state, entry}
 
   defp discard_stage(state, entry) do
-    File.close(entry.file)
-    if entry.path, do: File.rm(entry.path)
+    log_file_result(File.close(entry.file), "close artifact staging file")
+    if entry.path, do: log_file_result(File.rm(entry.path), "remove artifact staging file")
 
     {%{state | staged: state.staged - entry.staged}, %{entry | file: nil, path: nil, staged: 0}}
+  end
+
+  defp log_file_result(:ok, _operation), do: :ok
+
+  defp log_file_result({:error, reason}, operation) do
+    Logger.warning("Could not #{operation} (#{reason}): #{:file.format_error(reason)}")
   end
 
   defp measure_capacity(state) do
@@ -315,11 +331,30 @@ defmodule Tightbeam.ArtifactBlobStore do
   end
 
   defp disk_space(root) do
-    with {output, 0} <- System.cmd("df", ["-Pk", root], env: [{"LC_ALL", "C"}]),
+    # Resolve the executable before the shell handles redirection so a missing
+    # df still raises an executable lookup error instead of returning status 127.
+    df = System.find_executable("df") || :erlang.error(:enoent)
+
+    with {output, 0} <-
+           System.cmd("/bin/sh", ["-c", "exec \"$@\" 2>/dev/null", "df", df, "-Pk", root],
+             env: [{"LC_ALL", "C"}]
+           ),
          [_, total, free] <- Regex.run(~r/\s+(\d+)\s+\d+\s+(\d+)\s+\d+%\s/, output) do
       {:ok, String.to_integer(total) * 1024, String.to_integer(free) * 1024}
     else
-      _ -> {:error, :artifact_filesystem_capacity_unavailable}
+      {_output, status} ->
+        Logger.warning(
+          "Artifact filesystem capacity unavailable (df_exit): exit status #{status}"
+        )
+
+        {:error, :artifact_filesystem_capacity_unavailable}
+
+      nil ->
+        Logger.warning(
+          "Artifact filesystem capacity unavailable (df_decode): unexpected df output"
+        )
+
+        {:error, :artifact_filesystem_capacity_unavailable}
     end
   end
 

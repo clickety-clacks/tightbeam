@@ -4,14 +4,21 @@ false = File.exists?(base)
 {:ok, _} = Application.ensure_all_started(:exqlite)
 {:ok, _} = Application.ensure_all_started(:crypto)
 import ExUnit.Assertions
-alias Tightbeam.{ArtifactContent, Artifacts, DB, Schema}
+alias Tightbeam.{ArtifactContent, Artifacts, DB, Org, Placement, Schema, WorkspaceCleanup}
 
 opts = [path: Path.join(base, "state.db"), name: nil, guard_inputs: []]
 {:ok, db} = DB.start_link(opts)
 :ok = Schema.ensure_all(db)
 :ok = DB.assert_base_admitted!(db, base)
-workspace = Path.join(base, "workspace")
-File.mkdir_p!(workspace)
+{:ok, _} = Task.Supervisor.start_link(name: Tightbeam.TurnTaskSupervisor)
+
+config = %{
+  db: db,
+  base_dir: base,
+  workspace_archive_reserve_bytes: 0,
+  workspace_archive_reserve_percent: 0,
+  workspace_cleanup_runner: &WorkspaceCleanup.system_runner/3
+}
 
 :ok =
   DB.execute(db, """
@@ -20,6 +27,17 @@ File.mkdir_p!(workspace)
   INSERT INTO work_items(id,title,ownerUserId,createdByUser,createdAt)
   VALUES('wi_content_fixture','Content fixture','fixture','fixture',1);
   """)
+
+key = "content-fixture"
+
+{:ok, _} =
+  DB.query(db, "UPDATE sessions SET host=?2 WHERE sessionKey=?1", [
+    key,
+    Placement.local_host_name()
+  ])
+
+workspace = Placement.workdir_path(config, Org.get(db, key))
+File.mkdir_p!(workspace)
 
 expected =
   try do
@@ -34,22 +52,20 @@ expected =
             params: %{
               kind: "data",
               title: "Stored bytes",
-              origin_path: filename,
+              origin_path: Path.join(workspace, filename),
+              content_base64: Base.encode64(bytes),
               work_item_id: "wi_content_fixture"
             }
           })
 
-        assert ArtifactContent.fetch(db, artifact.artifact_id) == nil
+        assert %{content: ^bytes} = ArtifactContent.fetch(db, artifact.artifact_id)
         {artifact, bytes}
       end
 
-    assert :ok =
-             Artifacts.archive_session(
-               db,
-               "content-fixture",
-               workspace,
-               Path.join(base, "archive")
-             )
+    assert {:ok, _} =
+             DB.query(db, "UPDATE sessions SET state='retired' WHERE sessionKey=?1", [key])
+
+    assert %{status: "completed"} = WorkspaceCleanup.process_session(config, db, key)
 
     refute File.exists?(workspace)
 

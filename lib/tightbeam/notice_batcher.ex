@@ -11,13 +11,14 @@ defmodule Tightbeam.NoticeBatcher do
   wake is never rewritten merely because it became a batch member.
   """
 
-  alias Tightbeam.{DB, EventLog, Gateway, Harness, Org, SubmissionSize, Wakes}
+  alias Tightbeam.{DB, EventLog, Gateway, Harness, Org, RetiredEffortWakes, SubmissionSize, Wakes}
   alias Tightbeam.DB.Txn
+  alias Tightbeam.{NoticeProgress, NoticeTransition}
 
   @doc false
   def recorded_deliveries_sql do
     "SELECT wakeId AS sourceWakeId,deliveredTurnSeq AS turnSeq,assignmentId " <>
-      "FROM wakes WHERE deliveredTurnSeq IS NOT NULL"
+      "FROM wakes WHERE #{NoticeProgress.sql("wakes", :has_receipt)}"
   end
 
   @doc false
@@ -353,10 +354,6 @@ defmodule Tightbeam.NoticeBatcher do
     }
   end
 
-  @doc false
-  @spec lane_enabled_in_txn(Txn.t(), map()) :: boolean()
-  def lane_enabled_in_txn(%Txn{}, _recipient), do: true
-
   @doc "Keep visibility on the authored source; a reference never selects delivery policy."
   @spec record_policy_in_txn(Txn.t(), map(), keyword()) :: String.t()
   def record_policy_in_txn(%Txn{} = txn, wake, opts \\ []) do
@@ -415,12 +412,6 @@ defmodule Tightbeam.NoticeBatcher do
     cancel_member_in_txn(txn, source_wake_id, cancellation_ref)
   end
 
-  # Historical open/sealed rows are recovered through the same session queue.
-  # Compatibility requests cannot form or arm a second per-address queue.
-  def enqueue_or_recover_in_txn(%Txn{}, {:seal_if_due, _batch_id, _at}), do: :noop
-  def enqueue_or_recover_in_txn(%Txn{}, {:arm, _batch_id}), do: :noop
-  def enqueue_or_recover_in_txn(%Txn{}, {:arm_if_due, _batch_id, _at}), do: :noop
-
   def enqueue_or_recover_in_txn(%Txn{} = txn, {:attempt, delivery_wake_id, at}) do
     update_attempt_in_txn(txn, delivery_wake_id, at)
   end
@@ -475,9 +466,13 @@ defmodule Tightbeam.NoticeBatcher do
       [[batch_id, state, carrier]] ->
         committed? =
           is_binary(carrier) and
-            Txn.q(txn, "SELECT 1 FROM wakes WHERE wakeId=?1 AND deliveredTurnSeq IS NOT NULL", [
-              carrier
-            ]) != []
+            Txn.q(
+              txn,
+              "SELECT 1 FROM wakes WHERE wakeId=?1 AND #{NoticeProgress.sql("wakes", :has_receipt)}",
+              [
+                carrier
+              ]
+            ) != []
 
         cond do
           committed? or state in ["delivered", "delivery_failed"] ->
@@ -569,15 +564,12 @@ defmodule Tightbeam.NoticeBatcher do
   def readdress_source_in_txn(%Txn{}, _source_wake_id), do: {:error, :invalid_source_wake}
 
   defp cancel_readdressed_membership_in_txn(txn, batch_id, source_wake_id) do
-    Txn.q(
-      txn,
-      """
-      UPDATE notice_batch_members
-      SET state='canceled',canceledAt=?3,cancellationRef=?4
-      WHERE batchId=?1 AND sourceWakeId=?2 AND state IN ('active','included')
-      """,
-      [batch_id, source_wake_id, now(), "transport:" <> batch_id <> ":source-readdressed"]
-    )
+    NoticeTransition.apply_in_txn(txn, :release_readdressed_member, [
+      batch_id,
+      source_wake_id,
+      now(),
+      "transport:" <> batch_id <> ":source-readdressed"
+    ])
 
     if Txn.changes(txn) in [0, 1], do: :ok, else: {:error, :membership_changed}
   end
@@ -722,44 +714,14 @@ defmodule Tightbeam.NoticeBatcher do
   # This invalidates transport membership, never the underlying source mail.
   # The no-turn predicate fences running, committed and unknown-effect history.
   defp invalidate_unclaimed_batch_in_txn(txn, batch_id, cause, at) do
-    case Txn.q(
-           txn,
-           """
-           SELECT b.deliveryWakeId FROM notice_batches b
-           WHERE b.batchId=?1 AND b.state IN ('open','sealed','delivery_pending')
-             AND (b.deliveryWakeId IS NULL OR EXISTS (
-               SELECT 1 FROM wakes w WHERE w.wakeId=b.deliveryWakeId AND w.state='pending' AND w.digest=1))
-             AND NOT EXISTS (SELECT 1 FROM wakes w WHERE w.wakeId=b.deliveryWakeId AND w.deliveredTurnSeq IS NOT NULL)
-           """,
-           [batch_id]
-         ) do
-      [[wake_id]] ->
-        Txn.q(
-          txn,
-          """
-          UPDATE notice_batch_members SET state='canceled',canceledAt=?2,cancellationRef=?3
-          WHERE batchId=?1 AND state IN ('active','included')
-          """,
-          [batch_id, at, "transport:" <> batch_id <> ":" <> cause]
-        )
-
-        if is_binary(wake_id) do
-          mark_delivery_failed_in_txn(txn, wake_id, cause, at)
-        else
-          Txn.q(
-            txn,
-            """
-            UPDATE notice_batches SET state='canceled',terminalCause=?2,
-              terminalPrincipal='process:tightbeam:batcher' WHERE batchId=?1
-            """,
-            [batch_id, cause]
-          )
-        end
+    case NoticeTransition.apply_in_txn(txn, :release_unclaimed_batch, [batch_id, cause, at]) do
+      {:released, wake_id} ->
+        if is_binary(wake_id), do: mark_delivery_failed_in_txn(txn, wake_id, cause, at)
 
         lifecycle(txn, "unclaimed_membership_released", batch_id, nil, nil, cause)
         :released
 
-      [] ->
+      :immutable ->
         :immutable
     end
   end
@@ -842,8 +804,7 @@ defmodule Tightbeam.NoticeBatcher do
       WHERE w.state='pending' AND w.consumer='prompt' AND w.digest=0
         #{candidates}
         AND COALESCE(w.deliveryRule,'')<>'turn-boundary-digest r1'
-        AND COALESCE(w.obligationRef,'') NOT LIKE 'effort-holder-prod:%'
-        AND COALESCE(w.prompt,'') NOT LIKE 'Effort check-in % expired after 24 hours%'
+        AND #{RetiredEffortWakes.retired_prompt_sql(:exclude, "w")}
         AND (w.conditionKind IS NULL OR w.firedAt IS NOT NULL)
         AND (w.waitMode IS NULL OR w.recognitionAt IS NOT NULL)
         AND (w.dueAt<=?1 OR w.firedAt IS NOT NULL OR w.recognitionAt IS NOT NULL)
@@ -1147,64 +1108,44 @@ defmodule Tightbeam.NoticeBatcher do
         assignment_id: assignment_id
       })
 
-    Txn.q(
-      txn,
-      """
-      INSERT INTO notice_batches(batchId,recipientAddress,sessionKey,targetRole,
-        visibilityScope,policyRevision,state,dueAt,openedAt,sealedAt,releaseCause,
-        deliveryToken,envelope,envelopeSha256,deliveryWakeId,memberCount,
-        chatMessageFormat,renderedBytes)
-      VALUES(?1,?2,?3,NULL,?4,?5,'delivery_pending',?6,?7,?8,?9,?10,?11,?12,?13,?14,
-        'member-rows-v1',?15)
-      """,
-      [
-        batch_id,
-        address,
-        target,
-        scope,
-        @policy_revision,
-        Enum.min(Enum.map(sources, & &1.due_at)),
-        first.created_at,
-        at,
-        cause,
-        token,
-        rendered,
-        sha256(rendered),
-        wake_id,
-        length(rows),
-        bytes
-      ]
-    )
+    NoticeTransition.apply_in_txn(txn, :seal_batch, [
+      batch_id,
+      address,
+      target,
+      scope,
+      @policy_revision,
+      Enum.min(Enum.map(sources, & &1.due_at)),
+      first.created_at,
+      at,
+      cause,
+      token,
+      rendered,
+      sha256(rendered),
+      wake_id,
+      length(rows),
+      bytes
+    ])
 
     for {wake, row} <- Enum.zip(sources, rows) do
       policy_ref = policy_ref(wake.wake_id)
       member_id = "nbm_" <> Tightbeam.Id.uuid4()
       [_, _, cause, _, publication_seq, _] = row
 
-      Txn.q(
-        txn,
-        """
-        INSERT INTO notice_batch_members(memberId,batchId,sourceWakeId,policyRef,
-          recipientAddress,visibilityScope,publicationSeq,policyRevision,senderPrincipal,
-          cause,class,payload,renderedBytes,state,addedAt)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'fyi',?11,?12,'included',?13)
-        """,
-        [
-          member_id,
-          batch_id,
-          wake.wake_id,
-          policy_ref,
-          address,
-          scope,
-          publication_seq,
-          @policy_revision,
-          wake.origin,
-          cause,
-          wake.prompt,
-          byte_size(render_member(row)),
-          wake.created_at
-        ]
-      )
+      NoticeTransition.apply_in_txn(txn, :include_source, [
+        member_id,
+        batch_id,
+        wake.wake_id,
+        policy_ref,
+        address,
+        scope,
+        publication_seq,
+        @policy_revision,
+        wake.origin,
+        cause,
+        wake.prompt,
+        byte_size(render_member(row)),
+        wake.created_at
+      ])
 
       lifecycle(
         txn,
@@ -1253,25 +1194,14 @@ defmodule Tightbeam.NoticeBatcher do
   end
 
   defp prepare_elected_source_in_txn(txn, wake_id, at) do
-    case Txn.q(
-           txn,
-           "SELECT t.sessionKey FROM wakes w JOIN turns t ON t.seq=w.deliveredTurnSeq WHERE w.wakeId=?1",
-           [wake_id]
-         ) do
-      [[delivered_to]] ->
-        # A pre-batching delivery may have committed its turn before the wake
-        # row was marked fired. On recovery, acknowledge that exact source
-        # instead of creating a second carrier for an already-visible message.
-        Txn.q(
-          txn,
-          "UPDATE wakes SET state='fired',firedAt=COALESCE(firedAt,?3) WHERE wakeId=?1 AND state='pending' AND sessionKey=?2",
-          [wake_id, delivered_to, now()]
-        )
-
-        if Txn.changes(txn) == 1, do: Wakes.publish_change_in_txn(txn, "wake.fired", wake_id)
+    # A pre-batching delivery may have committed its turn before the wake
+    # row was marked fired. Acknowledge that source without a second carrier.
+    case NoticeTransition.apply_in_txn(txn, :acknowledge_existing_turn, [wake_id]) do
+      {:existing_turn, updated?} ->
+        if updated?, do: Wakes.publish_change_in_txn(txn, "wake.fired", wake_id)
         false
 
-      [] ->
+      :no_turn ->
         case Wakes.get_in_txn(txn, wake_id) do
           %{state: "pending"} = wake ->
             if Tightbeam.HolderProd.prepare_in_txn(txn, wake, at) do
@@ -1662,21 +1592,7 @@ defmodule Tightbeam.NoticeBatcher do
 
   @spec pending?(Txn.t(), String.t()) :: boolean()
   def pending?(%Txn{} = txn, source_wake_id) do
-    case Txn.q(
-           txn,
-           """
-           SELECT 1
-           FROM notice_batch_members m
-           JOIN notice_batches b ON b.batchId=m.batchId
-           WHERE m.sourceWakeId=?1 AND m.state IN ('active','included')
-             AND b.state IN ('open','sealed','delivery_pending')
-           LIMIT 1
-           """,
-           [source_wake_id]
-         ) do
-      [[1]] -> true
-      [] -> false
-    end
+    Txn.q(txn, "SELECT #{NoticeProgress.sql("?1", :live_membership)}", [source_wake_id]) == [[1]]
   end
 
   defp source_delivery_target(txn, %{target_role: role}) when is_binary(role),
@@ -1793,33 +1709,15 @@ defmodule Tightbeam.NoticeBatcher do
       [[member_id, batch_id, "active", "open"]] ->
         at = now()
 
-        Txn.q(
-          txn,
-          """
-          UPDATE notice_batch_members
-          SET state='canceled', canceledAt=?2, cancellationRef=?3
-          WHERE memberId=?1 AND state='active'
-          """,
-          [member_id, at, cancellation_ref]
-        )
+        NoticeTransition.apply_in_txn(txn, :cancel_active_member, [
+          member_id,
+          at,
+          cancellation_ref
+        ])
 
         lifecycle(txn, "member_canceled", batch_id, member_id, source_wake_id, cancellation_ref)
 
-        case Txn.q(
-               txn,
-               "SELECT COUNT(*) FROM notice_batch_members WHERE batchId=?1 AND state='active'",
-               [batch_id]
-             ) do
-          [[0]] ->
-            Txn.q(
-              txn,
-              "UPDATE notice_batches SET state='canceled',terminalCause='no-active-members',terminalPrincipal='process:tightbeam:batcher' WHERE batchId=?1 AND state='open'",
-              [batch_id]
-            )
-
-          _ ->
-            :ok
-        end
+        NoticeTransition.apply_in_txn(txn, :cancel_empty_batch, [batch_id])
 
         :ok
 
@@ -1871,27 +1769,14 @@ defmodule Tightbeam.NoticeBatcher do
   end
 
   defp mark_delivered_in_txn(txn, wake_id, at) do
-    Txn.q(
-      txn,
-      """
-      UPDATE notice_batches
-      SET state='delivered', deliveredAt=?2, terminalCause='wake-committed',
-          terminalPrincipal='process:tightbeam:wake-scheduler'
-      WHERE deliveryWakeId=?1 AND state='delivery_pending'
-      """,
-      [wake_id, at]
-    )
+    NoticeTransition.apply_in_txn(txn, :deliver_batch, [wake_id, at])
 
     lifecycle_for_wake(txn, "delivery_delivered", wake_id, "wake-committed")
 
     source_ids = carrier_source_ids_in_txn(txn, wake_id)
 
     Enum.each(source_ids, fn source_id ->
-      Txn.q(
-        txn,
-        "UPDATE wakes SET state='fired',firedAt=COALESCE(firedAt,?2) WHERE wakeId=?1 AND state='pending'",
-        [source_id, at]
-      )
+      NoticeTransition.apply_in_txn(txn, :finalize_source, [source_id, at])
 
       source_updated? = Txn.changes(txn) == 1
       if source_updated?, do: Wakes.publish_change_in_txn(txn, "wake.fired", source_id)
@@ -1901,24 +1786,11 @@ defmodule Tightbeam.NoticeBatcher do
   end
 
   defp mark_delivery_failed_in_txn(txn, wake_id, reason, at) do
-    Txn.q(
-      txn,
-      "UPDATE wakes SET state='fired', firedAt=?2 WHERE wakeId=?1 AND state='pending'",
-      [wake_id, at]
-    )
+    NoticeTransition.apply_in_txn(txn, :fail_carrier, [wake_id, at])
 
     if Txn.changes(txn) == 1, do: Wakes.publish_change_in_txn(txn, "wake.fired", wake_id)
 
-    Txn.q(
-      txn,
-      """
-      UPDATE notice_batches
-      SET state='delivery_failed', deliveredAt=?2, terminalCause=?3,
-          terminalPrincipal='process:tightbeam:wake-scheduler'
-      WHERE deliveryWakeId=?1 AND state='delivery_pending'
-      """,
-      [wake_id, at, reason]
-    )
+    NoticeTransition.apply_in_txn(txn, :fail_batch, [wake_id, at, reason])
 
     lifecycle_for_wake(txn, "delivery_failed", wake_id, reason)
     :ok
@@ -1930,11 +1802,11 @@ defmodule Tightbeam.NoticeBatcher do
         db,
         """
         SELECT b.deliveryWakeId,
-               w.deliveredTurnSeq IS NOT NULL
+               #{NoticeProgress.sql("w", :has_receipt)}
         FROM notice_batches b
         LEFT JOIN wakes w ON w.wakeId=b.deliveryWakeId
         WHERE b.state='delivery_pending'
-          AND (w.state='fired' OR w.deliveredTurnSeq IS NOT NULL)
+          AND (w.state='fired' OR #{NoticeProgress.sql("w", :has_receipt)})
         """
       )
 

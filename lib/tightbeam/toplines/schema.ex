@@ -1,4 +1,6 @@
 defmodule Tightbeam.Toplines.Schema do
+  require Tightbeam.Schema.Restoration
+
   @moduledoc "The closed Toplines schema manifest and transactional V5-to-V6 activation rail."
 
   alias Tightbeam.DB
@@ -413,45 +415,64 @@ defmodule Tightbeam.Toplines.Schema do
   @doc false
   @spec activate_in_txn(Txn.t(), non_neg_integer(), keyword()) :: :ok | {:error, map()}
   def activate_in_txn(%Txn{} = txn, stamped_at, opts \\ []) do
+    case upgrade_shape(txn) do
+      {:ok, :uninstalled} ->
+        activate_without_stamp(txn, stamped_at, opts)
+
+      {:ok, @previous_shape} ->
+        # Bootstrap qualifies V5 without rewriting it. Final activation does
+        # the rebuild after the other boot migrations have succeeded.
+        if Keyword.get(opts, :defer_v5_migration, false),
+          do: :ok,
+          else: migrate_v5!(txn, stamped_at, opts)
+
+      {:ok, _current} ->
+        :ok
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  @doc false
+  def upgrade_shape(%Txn{} = txn) do
     stored = stored_objects(txn)
     stamp = Enum.find(@objects, &(&1.name == "topline_schema_stamp"))
 
     case Map.get(stored, stamp.name) do
       nil ->
-        activate_without_stamp(txn, stored, stamped_at, opts)
+        if map_size(stored) == 0,
+          do: {:ok, :uninstalled},
+          else: refusal("unregistered_toplines_core_shape")
 
       %{type: type, sql: sql} when type != stamp.type or sql != stamp.sql ->
         refusal("schema_shape_mismatch")
 
       _exact ->
-        activate_with_stamp(txn, stored, stamped_at, opts)
+        classify_stamp(txn, stored)
     end
   end
 
-  defp activate_without_stamp(txn, stored, stamped_at, opts) do
-    if Enum.any?(@objects, &(&1.name != "topline_schema_stamp" and Map.has_key?(stored, &1.name))) do
-      refusal("unregistered_toplines_core_shape")
-    else
-      @objects
-      |> Enum.with_index(1)
-      |> Enum.each(fn {object, ordinal} ->
-        :ok = Txn.exec(txn, object.sql)
-        maybe_interrupt!(opts, ordinal)
-      end)
+  defp activate_without_stamp(txn, stamped_at, opts) do
+    @objects
+    |> Enum.with_index(1)
+    |> Enum.each(fn {object, ordinal} ->
+      :ok = Txn.exec(txn, object.sql)
+      maybe_interrupt!(opts, ordinal)
+    end)
 
-      Txn.q(
-        txn,
-        "INSERT INTO topline_schema_stamp (singleton, shape, stampedAt) VALUES (1, ?1, ?2)",
-        [@shape, stamped_at]
-      )
+    Txn.q(
+      txn,
+      "INSERT INTO topline_schema_stamp (singleton, shape, stampedAt) VALUES (1, ?1, ?2)",
+      [@shape, stamped_at]
+    )
 
-      maybe_interrupt!(opts, :after_stamp)
-      verify_manifest!(txn)
-      :ok
-    end
+    maybe_interrupt!(opts, :after_stamp)
+    verify_manifest!(txn)
+    :ok
   end
 
-  defp activate_with_stamp(txn, stored, activated_at, opts) do
+  defp classify_stamp(txn, stored) do
     case Txn.q(
            txn,
            "SELECT singleton, typeof(singleton), shape, typeof(shape), stampedAt, typeof(stampedAt) FROM topline_schema_stamp"
@@ -468,23 +489,19 @@ defmodule Tightbeam.Toplines.Schema do
                 %{object | sql: Tightbeam.Schema.process_actor_table_sql(object.name, object.sql)}
               end)
 
-            if exact_manifest?(stored, objects), do: :ok, else: refusal("schema_shape_mismatch")
+            if exact_manifest?(stored, objects),
+              do: {:ok, shape},
+              else: refusal("schema_shape_mismatch")
 
           @shape ->
-            if exact_manifest?(stored, @objects), do: :ok, else: refusal("schema_shape_mismatch")
+            if exact_manifest?(stored, @objects),
+              do: {:ok, shape},
+              else: refusal("schema_shape_mismatch")
 
           @previous_shape ->
-            if exact_manifest?(stored, @v5_objects) and portable_rebuild_allowed?(txn) do
-              # Bootstrap must qualify the predecessor without rewriting it:
-              # a later unrelated migration can still refuse this database.
-              # Final activation repeats this qualification inside its rebuild
-              # transaction after the other boot migrations have succeeded.
-              if Keyword.get(opts, :defer_v5_migration, false),
-                do: :ok,
-                else: migrate_v5!(txn, activated_at, opts)
-            else
-              refusal("schema_shape_mismatch")
-            end
+            if exact_manifest?(stored, @v5_objects) and portable_rebuild_allowed?(txn),
+              do: {:ok, shape},
+              else: refusal("schema_shape_mismatch")
 
           _ ->
             refusal("unknown_toplines_schema_stamp")
@@ -576,7 +593,7 @@ defmodule Tightbeam.Toplines.Schema do
         # Preserve invalid historical title bytes without authorizing a new invalid title.
         :ok = Txn.exec(txn, "PRAGMA ignore_check_constraints=ON")
 
-        try do
+        Tightbeam.Schema.Restoration.with_diagnostics :toplines_v5_titles do
           :ok =
             Txn.exec(
               txn,

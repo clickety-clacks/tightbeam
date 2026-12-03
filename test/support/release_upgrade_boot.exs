@@ -46,6 +46,66 @@ if System.get_env("TB_UPGRADE_INTERRUPT") == "1" do
   end)
 end
 
+production = Config.Reader.read!("config/config.exs", env: :prod)[:tightbeam]
+runtime = Config.Reader.read!("config/runtime.exs", env: :prod)[:tightbeam] || []
+
+case Keyword.fetch(Keyword.merge(production, runtime), :subtree_rules) do
+  {:ok, enabled?} -> Application.put_env(:tightbeam, :subtree_rules, enabled?)
+  :error -> Application.delete_env(:tightbeam, :subtree_rules)
+end
+
 {:ok, _} = Application.ensure_all_started(:tightbeam)
+probe = System.get_env("TB_UPGRADE_SUBTREE_PROBE")
+owner = "subtree-upgrade-fixture"
+holder = "subtree-upgrade-holder"
+role = "subtree-upgrade"
+
+if probe == "set" do
+  {:ok, []} =
+    Tightbeam.DB.query(
+      Tightbeam.DB,
+      "INSERT INTO users(userId,isAdmin,createdAt) VALUES(?1,0,1)",
+      [owner]
+    )
+
+  {:ok, []} =
+    Tightbeam.DB.query(
+      Tightbeam.DB,
+      """
+      INSERT INTO sessions(sessionKey,displayName,ownerUserId,origin,archetype,harness,provider,model,createdAt,updatedAt)
+      VALUES(?1,?1,?2,?3,'default','claude','anthropic','fixture-model',1,1)
+      """,
+      [holder, owner, "user:#{owner}"]
+    )
+
+  %{name: ^role} = Tightbeam.Roles.create!(Tightbeam.DB, role, owner, holder)
+
+  toml = """
+  [[rule]]
+  name = "on-start"
+  verb = "work-item-close"
+  text = "Example refusal"
+  deny_when = [{ fact = "caller.origin_class", op = "eq", value = "agent" }]
+  """
+
+  %{rules: [%{name: "on-start"}]} =
+    Tightbeam.SavedRules.command(Tightbeam.DB, "rule-set", %{
+      principal: {:session, holder},
+      params: %{role: role, toml: toml}
+    })
+end
+
+if probe in ["set", "show"] do
+  %{rules: [%{name: "on-start"}]} =
+    Tightbeam.SavedRules.command(Tightbeam.DB, "rule-show", %{params: %{role: role}})
+end
+
+unless Tightbeam.FeatureFlags.subtree_rules?() do
+  %{code: "feature_disabled"} =
+    Tightbeam.SavedRules.command(Tightbeam.DB, "rule-show", %{params: %{role: role}})
+end
+
 IO.puts("UPGRADE_READY")
 :ok = Application.stop(:tightbeam)
+IO.puts("UPGRADE_SUBTREE_RULES #{Tightbeam.FeatureFlags.subtree_rules?()}")
+if probe in ["set", "show"], do: IO.puts("UPGRADE_SUBTREE_SAVED on-start")

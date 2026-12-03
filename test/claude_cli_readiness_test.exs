@@ -18,21 +18,31 @@ defmodule Tightbeam.Harness.ClaudeCliReadinessTest do
     write_package(manifest, Claude.adapter_version())
     bundled = Path.join(package, "fixtures/claude")
 
-    File.write!(Path.join(package, "dist/acp-agent.js"), """
+    resolver = """
     export async function claudeCliPath() {
       return #{JSON.encode!(bundled)};
     }
-    """)
+    """
+
+    File.write!(Path.join(package, "dist/claude-cli.js"), resolver)
 
     path_cli = Path.join(root, "bin/claude")
-    node_dir = Path.dirname(System.find_executable("node"))
-    path = Path.dirname(path_cli) <> ":" <> node_dir <> ":/usr/bin:/bin"
+    # Only node itself goes on the probe's PATH. Node's own directory can hold a
+    # real claude (a Homebrew or npm global install), which the probe would then
+    # find in place of the fixtures.
+    {node, 0} = System.cmd(System.find_executable("node"), ["-p", "process.execPath"])
+    node_dir = Path.join(root, "node-bin")
+    File.mkdir_p!(node_dir)
+    File.ln_s!(String.trim(node), Path.join(node_dir, "node"))
+    path = Path.dirname(path_cli) <> ":" <> node_dir
 
     %{
       root: root,
       adapter: adapter,
       manifest: manifest,
       bundled: bundled,
+      legacy_resolver: Path.join(package, "dist/acp-agent.js"),
+      resolver: resolver,
       path: path,
       path_cli: path_cli
     }
@@ -40,6 +50,7 @@ defmodule Tightbeam.Harness.ClaudeCliReadinessTest do
 
   test "a stale satellite reports the bundled CLI version and the required ACP pin", ctx do
     write_package(ctx.manifest, "0.59.0")
+    File.write!(ctx.legacy_resolver, ctx.resolver)
     write_cli(ctx.bundled, "2.1.207")
 
     opts = satellite_opts(ctx)
@@ -65,7 +76,7 @@ defmodule Tightbeam.Harness.ClaudeCliReadinessTest do
   end
 
   test "a supported bundle is used when PATH has no supported CLI", ctx do
-    write_cli(ctx.bundled, "2.1.280")
+    write_cli(ctx.bundled, "2.1.321")
     write_cli(ctx.path_cli, "2.1.280-dev")
     assert {:ok, opts} = ClaudeCli.prepare_launch(local_opts(ctx), "local", &run/1)
     assert launch_pin(opts) == ctx.bundled
@@ -101,13 +112,35 @@ defmodule Tightbeam.Harness.ClaudeCliReadinessTest do
   end
 
   test "an old explicit override is refused even when the bundle is supported", ctx do
-    write_cli(ctx.bundled, "2.1.280")
+    write_cli(ctx.bundled, "2.1.321")
     override = Path.join(ctx.root, "old")
     write_cli(override, "2.1.207")
 
     opts = local_opts(ctx, [{"CLAUDE_CODE_EXECUTABLE", override}])
     assert {:error, %{message: message}} = ClaudeCli.prepare_launch(opts, "local", &run/1)
     assert message =~ "CLAUDE_CODE_EXECUTABLE override reports 2.1.207"
+  end
+
+  test "the outgoing managed bundle can boot to reconciliation but cannot launch", ctx do
+    write_package(ctx.manifest, "0.81.0")
+    File.write!(ctx.legacy_resolver, ctx.resolver)
+    write_cli(ctx.bundled, "2.1.280")
+
+    opts = local_opts(ctx)
+    bundled = ctx.bundled
+
+    assert {:ok, %{bin: ^bundled, version: "2.1.280"}} =
+             ClaudeCli.probe([{:managed_upgrade, true} | opts], "local", &run/1)
+
+    assert {:error, %{message: message}} = ClaudeCli.prepare_launch(opts, "local", &run/1)
+    assert message =~ "must be reconciled to #{Claude.adapter_version()}"
+
+    opts = local_opts(ctx, [{"CLAUDE_CODE_EXECUTABLE", Path.join(ctx.root, "missing")}])
+
+    assert {:error, %{message: message}} =
+             ClaudeCli.probe([{:managed_upgrade, true} | opts], "local", &run/1)
+
+    assert message =~ "must be reconciled to #{Claude.adapter_version()}"
   end
 
   test "a JavaScript override is checked using Node like the SDK launches it", ctx do

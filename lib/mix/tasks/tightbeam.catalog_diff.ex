@@ -18,7 +18,7 @@ defmodule Mix.Tasks.Tightbeam.Catalog.Diff do
       Mix.raise("usage: mix tightbeam.catalog.diff [--base-dir DIR] [--json]")
     end
 
-    base_dir = options[:base_dir] || base_dir()
+    base_dir = Tightbeam.BaseDir.resolve(options[:base_dir])
 
     guidance_path = working_set_path(base_dir)
 

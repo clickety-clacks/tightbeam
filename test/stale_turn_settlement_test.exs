@@ -620,6 +620,48 @@ defmodule Tightbeam.StaleTurnSettlementTest do
       )
   end
 
+  test "losing the gateway owner at the final fence check rolls back settlement", ctx do
+    target = stale_turn!(ctx.db, "k1", "final fence", 50)
+    request = request!("k1", target, "cancel", "caller disappeared", "final-fence")
+    gateway = start_supervised!({Task, fn -> Process.sleep(:infinity) end})
+    request = %{request | gateway_pid: gateway}
+    db_pid = Process.whereis(ctx.db)
+    parent = self()
+    checks = :counters.new(1, [])
+
+    # The provider precheck runs in the worker. The two transaction checks
+    # run on the DB owner, with the second after writing settlement effects.
+    valid? = fn ->
+      if self() == db_pid do
+        :counters.add(checks, 1, 1)
+
+        if :counters.get(checks, 1) == 2 do
+          send(parent, {:final_fence_check, self()})
+
+          receive do
+            :check_fence -> :ok
+          after
+            20_000 -> raise "final fence check was not released"
+          end
+        end
+      end
+
+      true
+    end
+
+    settlement = Task.async(fn -> StaleTurnSettlement.settle(ctx.db, request, valid?) end)
+    assert_receive {:final_fence_check, ^db_pid}, 10_000
+
+    Process.exit(gateway, :kill)
+    refusal = Task.await(settlement, 10_000)
+    send(db_pid, :check_fence)
+
+    assert {:error, %{code: "turn_status_ambiguous"}} = refusal
+    assert terminal_truth(ctx.db, target) == {"running", nil, 0, 0}
+    assert Process.whereis(ctx.db) == db_pid
+    refute Tightbeam.Idempotency.settlement(ctx.db, request.principal, request.idempotency_key)
+  end
+
   defp stale_turn!(db, session_key, prompt, request_id) do
     seq = enqueue!(db, session_key, prompt)
     assert {:ok, %{owner_lease: lease}} = Ledger.claim_next(db, session_key, "stale-fixture")

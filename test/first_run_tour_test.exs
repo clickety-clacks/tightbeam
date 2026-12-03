@@ -1,15 +1,13 @@
 defmodule Tightbeam.FirstRunTourTest do
   use Tightbeam.TestCase, async: false
 
-  alias Tightbeam.{Archetypes, DB, Devices, FirstRunTour, Model, Org, Roles, Schema}
+  alias Tightbeam.{Archetypes, DB, Devices, FirstRunTour, Identity, Model, Org, Roles, Schema}
 
-  @flag "TIGHTBEAM_FIRST_RUN_ONBOARDING"
   @setting "first-run-tour"
   @owner "sample-owner"
   @defaults %{harness: :codex, provider: "openai", model: Model.new("fixture")}
 
   setup do
-    flag = System.get_env(@flag)
     archetypes = :persistent_term.get(Archetypes, nil)
     base = Path.join(System.tmp_dir!(), "first-run-tour-#{System.unique_integer([:positive])}")
     payload = Path.join(base, "fixture/release/lib/tightbeam-0.1.17")
@@ -30,8 +28,6 @@ defmodule Tightbeam.FirstRunTourTest do
     :persistent_term.put(Archetypes, {%{"default" => default, "tour-guide" => tour}, %{}})
 
     on_exit(fn ->
-      if flag, do: System.put_env(@flag, flag), else: System.delete_env(@flag)
-
       if archetypes,
         do: :persistent_term.put(Archetypes, archetypes),
         else: :persistent_term.erase(Archetypes)
@@ -46,7 +42,6 @@ defmodule Tightbeam.FirstRunTourTest do
     path: path,
     payload: payload
   } do
-    System.put_env(@flag, "true")
     db = open!(path, payload)
     assert :ok = Schema.prepare_tour_birth(db, Path.dirname(path))
     assert FirstRunTour.eligible?(db)
@@ -86,18 +81,15 @@ defmodule Tightbeam.FirstRunTourTest do
     assert [%{session_key: ^tour}] = Org.active_all_by_identity_name(db, "tour-guide")
   end
 
-  test "enabling after fresh bootstrap does not retrofit an installation", %{
+  test "an existing installation without a birth receipt does not get a Guide", %{
     path: path,
     payload: payload
   } do
-    System.delete_env(@flag)
     db = open!(path, payload)
-    assert :ok = Schema.prepare_tour_birth(db, Path.dirname(path))
     assert :ok = Schema.ensure_all(db)
     main = create_main!(db)
     GenServer.stop(db)
 
-    System.put_env(@flag, "true")
     db = open!(path, payload)
     assert :ok = Schema.prepare_tour_birth(db, Path.dirname(path))
     assert :ok = Schema.ensure_all(db)
@@ -111,7 +103,6 @@ defmodule Tightbeam.FirstRunTourTest do
     path: path,
     payload: payload
   } do
-    System.delete_env(@flag)
     base = Path.dirname(path)
     %{identity: identity} = Tightbeam.LiveBaseAdmission.prepare!(base, payload_root: payload)
     db = open!(path, payload)
@@ -135,7 +126,6 @@ defmodule Tightbeam.FirstRunTourTest do
       JSON.encode!(%{"format" => "tightbeam-build-owner/v1", "buildIdentity" => identity})
     )
 
-    System.put_env(@flag, "true")
     db = open!(path, payload)
     assert :ok = Schema.prepare_tour_birth(db, Path.dirname(path))
     assert :ok = Schema.ensure_all(db)
@@ -149,7 +139,6 @@ defmodule Tightbeam.FirstRunTourTest do
     path: path,
     payload: payload
   } do
-    System.put_env(@flag, "true")
     File.mkdir!(Path.join(Path.dirname(path), "identity"))
     db = open!(path, payload)
     assert :ok = Schema.prepare_tour_birth(db, Path.dirname(path))
@@ -161,7 +150,6 @@ defmodule Tightbeam.FirstRunTourTest do
     path: path,
     payload: payload
   } do
-    System.put_env(@flag, "true")
     db = open!(path, payload)
     assert :ok = Schema.prepare_tour_birth(db, Path.dirname(path))
     assert :ok = Schema.ensure_all(db)
@@ -184,7 +172,6 @@ defmodule Tightbeam.FirstRunTourTest do
     path: path,
     payload: payload
   } do
-    System.put_env(@flag, "true")
     base = Path.dirname(path)
     db = open!(path, payload)
     assert :ok = Schema.prepare_tour_birth(db, base)
@@ -200,7 +187,6 @@ defmodule Tightbeam.FirstRunTourTest do
     path: path,
     payload: payload
   } do
-    System.put_env(@flag, "true")
     base = Path.dirname(path)
     db = open!(path, payload)
     assert :ok = Schema.prepare_tour_birth(db, base)
@@ -216,21 +202,19 @@ defmodule Tightbeam.FirstRunTourTest do
     assert File.regular?(guide)
   end
 
-  test "default-off initialization retains neutral identity even after enabling", %{
+  test "an existing neutral identity stays unchanged", %{
     path: path,
     payload: payload
   } do
-    System.delete_env(@flag)
     base = Path.dirname(path)
     db = open!(path, payload)
-    assert :initialized = FirstRunTour.init_identity!(base, db)
+    assert :initialized = Identity.init_after_admission!(base, db, :neutral)
     assert :ok = Schema.ensure_all(db)
     neutral = Path.join(base, "identity/archetypes/default.toml")
     before = File.read!(neutral)
     refute File.exists?(Path.join(base, "identity/archetypes/tour-guide.toml"))
     GenServer.stop(db)
 
-    System.put_env(@flag, "true")
     db = open!(path, payload)
     assert :noop = FirstRunTour.init_identity!(base, db)
     assert File.read!(neutral) == before
@@ -239,7 +223,6 @@ defmodule Tightbeam.FirstRunTourTest do
   end
 
   test "upgrading a predecessor does not make it eligible" do
-    System.put_env(@flag, "true")
     db = open!(":memory:", nil)
     sql = File.read!(Path.join(__DIR__, "fixtures/artifact_durability_reparent_9082cb14.sql"))
     assert :ok = DB.execute(db, sql)
@@ -247,6 +230,47 @@ defmodule Tightbeam.FirstRunTourTest do
     assert :ok = FirstRunTour.ensure(db, @defaults)
     refute Org.get_setting(db, @setting)
     assert [] = Org.active_all_by_identity_name(db, "tour-guide")
+  end
+
+  describe "seeding a provider the default harness does not own" do
+    test "with registry routes the tour stays pending until a valid route seeds it", %{
+      path: path,
+      payload: payload
+    } do
+      Application.put_env(:tightbeam, :registry_routes, true)
+      db = seedable_install!(path, payload)
+
+      assert :ok = FirstRunTour.ensure(db, %{@defaults | provider: "anthropic"})
+      assert Org.get_setting(db, @setting) == "pending"
+      assert Roles.get(db, "tour-guide") == nil
+
+      assert :ok = FirstRunTour.ensure(db, @defaults)
+      tour = Org.get_setting(db, @setting)
+      assert %{archetype: "tour-guide", harness: "codex", provider: "openai"} = Org.get(db, tour)
+    end
+
+    test "without registry routes the tour seeds with the configured provider", %{
+      path: path,
+      payload: payload
+    } do
+      db = seedable_install!(path, payload)
+
+      assert :ok = FirstRunTour.ensure(db, %{@defaults | provider: "anthropic"})
+      tour = Org.get_setting(db, @setting)
+      assert tour != "pending"
+
+      assert %{archetype: "tour-guide", harness: "codex", provider: "anthropic"} =
+               Org.get(db, tour)
+    end
+  end
+
+  defp seedable_install!(path, payload) do
+    db = open!(path, payload)
+    assert :ok = Schema.prepare_tour_birth(db, Path.dirname(path))
+    assert :ok = Schema.ensure_all(db)
+    create_main!(db)
+    assert Org.get_setting(db, @setting) == "pending"
+    db
   end
 
   defp open!(path, payload) do

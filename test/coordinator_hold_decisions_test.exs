@@ -302,7 +302,12 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
     restarted_scheduler = start_supervised!({RecoveryScheduler, opts})
     refute first_scheduler == restarted_scheduler
 
-    assert eventually(fn -> HarnessHealth.get(ctx.db, incident).state == "resolved" end)
+    # The restarted scheduler handles its own :resume_due before this call, so
+    # the due cycle's check is already running under task_sup. Starting it is
+    # database work only; give it the same budget as the check itself.
+    :sys.get_state(restarted_scheduler, 50_000)
+    await_recovery_checks(task_sup)
+    assert HarnessHealth.get(ctx.db, incident).state == "resolved"
     refute HarnessProcess.parked?(ctx.db, @park)
     assert File.read!(probe_log) == @model <> "\n"
     assert reconcile(ctx, now + 1) == nil
@@ -734,15 +739,13 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
     Path.join(bin, "fixture-probe.log")
   end
 
-  defp eventually(fun, attempts \\ 500)
-  defp eventually(fun, 0), do: fun.()
-
-  defp eventually(fun, attempts) do
-    if fun.() do
-      true
-    else
-      Process.sleep(10)
-      eventually(fun, attempts - 1)
+  # Each check records its outcome before its task exits. Await the task instead of
+  # polling against a fixed deadline: its few local process starts can be slow
+  # under load, and RecoveryProbe bounds the check by the policy timeout anyway.
+  defp await_recovery_checks(task_sup) do
+    for pid <- Task.Supervisor.children(task_sup) do
+      ref = Process.monitor(pid)
+      assert_receive {:DOWN, ^ref, :process, ^pid, _reason}, 50_000
     end
   end
 
