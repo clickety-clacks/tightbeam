@@ -85,7 +85,7 @@ defmodule OnboardWireRuntime do
             machine: "testhost",
             gate: fn _provider -> :ok end,
             stop: fn :anthropic -> :ok end,
-            start: fn :anthropic, :subscription -> :ok end,
+            start: fn :anthropic, :api_key -> :ok end,
             resume: fn _provider -> :ok end,
             capture_sessions: fn _provider -> [] end,
             publish_sessions: fn _captured, _transition -> :ok end,
@@ -93,6 +93,11 @@ defmodule OnboardWireRuntime do
           )
 
         try do
+          for phase <- ["begin", "finish"] do
+            assert {400, %{"error" => %{"code" => "invalid_message"}}} =
+                     request(port, %{provider: "anthropic", phase: phase, kind: "subscription"})
+          end
+
           assert {200,
                   %{
                     "result" => %{
@@ -101,21 +106,21 @@ defmodule OnboardWireRuntime do
                       "leaseId" => lease_id
                     }
                   }} =
-                   request(port, %{provider: "anthropic", phase: "begin", kind: "subscription"})
+                   request(port, %{provider: "anthropic", phase: "begin", kind: "apiKey"})
 
-          File.write!(Path.join(staging, ".credentials.json"), "synthetic credential")
+          File.write!(Path.join(staging, ".credentials.json"), "sk-ant-api03-fixture")
 
           assert {200,
                   %{
                     "result" => %{
                       "status" => "onboarded",
-                      "credentialKind" => "subscription"
+                      "credentialKind" => "apiKey"
                     }
                   }} =
                    request(port, %{
                      provider: "anthropic",
                      phase: "finish",
-                     kind: "subscription",
+                     kind: "apiKey",
                      leaseId: lease_id
                    })
 
@@ -132,7 +137,7 @@ defmodule OnboardWireRuntime do
   end
 
   defp native_shared_login(config, db, base) do
-    alias Tightbeam.{Homes, Placement}
+    alias Tightbeam.{Homes, Placement, TerminalCredentialFailure}
 
     machine = Placement.local_host_name()
     bin = Path.join(base, "bin")
@@ -171,7 +176,8 @@ defmodule OnboardWireRuntime do
         stop: fn :anthropic -> :ok end,
         resume: fn :anthropic -> :ok end,
         sh: run,
-        sh_out: run
+        sh_out: run,
+        on_native_claude_present: Gateway.native_claude_present_hook(db, machine)
       )
 
     select_claude = fn argv ->
@@ -192,6 +198,16 @@ defmodule OnboardWireRuntime do
       {:ok, {_address, port}} = ThousandIsland.listener_info(listener)
       url = "http://127.0.0.1:#{port}"
 
+      assert {:opened, incident} =
+               TerminalCredentialFailure.open(db, %{
+                 host: machine,
+                 harness: "claude",
+                 provider: "anthropic",
+                 correlation_id: "native-replacement",
+                 source_kind: "catalog-final-401",
+                 principal: "process:tightbeam/model-catalog"
+               })
+
       {output, status} =
         System.cmd(
           Path.expand("cli/target/release/tightbeam"),
@@ -209,6 +225,14 @@ defmodule OnboardWireRuntime do
       assert status == 0, output
       assert output =~ ~s("status": "onboarded")
       assert Credentials.status(:anthropic, server) == :onboarded
+      refute TerminalCredentialFailure.open?(db, machine, "claude")
+
+      assert {:ok, [["native-claude-login-confirmed", nil]]} =
+               DB.query(
+                 db,
+                 "SELECT sourceKind, outcomeClass FROM terminal_credential_observations WHERE incidentId=?1 AND kind='resolution'",
+                 [incident.id]
+               )
 
       canonical = Homes.home_path(base, machine, :claude)
       metadata = Path.join([canonical, ".tightbeam", "credential.json"])

@@ -5003,7 +5003,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{message: message} =
              Gateway.handlers(config)["spawn"].(%{
-               origin: "user:flynn",
+               origin: "user:fixture-operator",
                session_key: nil,
                params: %{
                  display_name: "Claude credential check",

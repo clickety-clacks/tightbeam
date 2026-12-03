@@ -68,7 +68,7 @@ defmodule Tightbeam.OAuthRecoveryWakeTest do
     %{base: base, db: db, registry: registry, lane: lane}
   end
 
-  test "Anthropic subscription finish leaves idle sessions and Main asleep", ctx do
+  test "Anthropic API-key finish leaves idle sessions and Main asleep", ctx do
     assert %{user_id: "other-owner"} = Devices.add_user(ctx.db, "other-owner", false)
     create_session(ctx.db, "agent:product-a", @owner)
     create_session(ctx.db, "agent:product-b", @owner)
@@ -78,10 +78,10 @@ defmodule Tightbeam.OAuthRecoveryWakeTest do
     start_credentials!(ctx)
     scheduler = start_real_scheduler!(ctx)
     onboard = onboard_handler(ctx, scheduler)
-    lease_id = begin_and_stage!(onboard, "anthropic", "subscription")
+    lease_id = begin_and_stage!(onboard, "anthropic", "apiKey")
 
-    assert %{provider: :anthropic, credential_kind: "subscription", status: "onboarded"} =
-             finish(onboard, "anthropic", lease_id, "subscription")
+    assert %{provider: :anthropic, credential_kind: "apiKey", status: "onboarded"} =
+             finish(onboard, "anthropic", lease_id, "apiKey")
 
     assert_no_recovery_work!(ctx)
   end
@@ -176,10 +176,10 @@ defmodule Tightbeam.OAuthRecoveryWakeTest do
     start_credentials!(ctx)
     scheduler = start_noop_scheduler!()
     onboard = onboard_handler(ctx, scheduler)
-    lease_id = begin_and_stage!(onboard, "anthropic", "subscription")
+    lease_id = begin_and_stage!(onboard, "anthropic", "apiKey")
 
     assert %{code: "needs_onboarding", message: message} =
-             finish(onboard, "anthropic", "wrong-lease", "subscription")
+             finish(onboard, "anthropic", "wrong-lease", "apiKey")
 
     assert message =~ "onboarding_lease_superseded"
     assert_wake_count(ctx.db, 0)
@@ -192,7 +192,7 @@ defmodule Tightbeam.OAuthRecoveryWakeTest do
         params: %{
           provider: "anthropic",
           phase: "finish",
-          kind: "subscription",
+          kind: "apiKey",
           lease_id: lease_id
         }
       })
@@ -207,10 +207,10 @@ defmodule Tightbeam.OAuthRecoveryWakeTest do
     start_credentials!(ctx, start: fn _provider, _kind -> {:error, :forced_start_failure} end)
     scheduler = start_noop_scheduler!()
     onboard = onboard_handler(ctx, scheduler)
-    lease_id = begin_and_stage!(onboard, "anthropic", "subscription")
+    lease_id = begin_and_stage!(onboard, "anthropic", "apiKey")
 
     assert %{code: "needs_onboarding", message: message} =
-             finish(onboard, "anthropic", lease_id, "subscription")
+             finish(onboard, "anthropic", lease_id, "apiKey")
 
     assert message =~ "forced_start_failure"
     assert_wake_count(ctx.db, 0)
@@ -223,10 +223,10 @@ defmodule Tightbeam.OAuthRecoveryWakeTest do
 
     scheduler = start_noop_scheduler!()
     onboard = onboard_handler(ctx, scheduler)
-    lease_id = begin_and_stage!(onboard, "anthropic", "subscription")
+    lease_id = begin_and_stage!(onboard, "anthropic", "apiKey")
 
     assert %{code: "needs_onboarding", message: message} =
-             finish(onboard, "anthropic", lease_id, "subscription")
+             finish(onboard, "anthropic", lease_id, "apiKey")
 
     assert message =~ "forced_resume_failure"
     assert_wake_count(ctx.db, 0)
@@ -236,7 +236,7 @@ defmodule Tightbeam.OAuthRecoveryWakeTest do
     start_credentials!(ctx)
     scheduler = start_noop_scheduler!()
     onboard = onboard_handler(ctx, scheduler)
-    lease_id = begin_and_stage!(onboard, "anthropic", "subscription")
+    lease_id = begin_and_stage!(onboard, "anthropic", "apiKey")
 
     :ok =
       DB.execute(
@@ -251,7 +251,7 @@ defmodule Tightbeam.OAuthRecoveryWakeTest do
       )
 
     assert %{status: "onboarded", provider: :anthropic} =
-             finish(onboard, "anthropic", lease_id, "subscription")
+             finish(onboard, "anthropic", lease_id, "apiKey")
 
     assert Credentials.status(:anthropic, Credentials.server(@host)) == :onboarded
     assert_wake_count(ctx.db, 0)
@@ -262,9 +262,9 @@ defmodule Tightbeam.OAuthRecoveryWakeTest do
     start_credentials!(ctx)
     noop = start_noop_scheduler!()
     onboard = onboard_handler(ctx, noop)
-    lease_id = begin_and_stage!(onboard, "anthropic", "subscription")
+    lease_id = begin_and_stage!(onboard, "anthropic", "apiKey")
 
-    assert %{status: "onboarded"} = finish(onboard, "anthropic", lease_id, "subscription")
+    assert %{status: "onboarded"} = finish(onboard, "anthropic", lease_id, "apiKey")
     assert %{state: "retired"} = Org.retire(ctx.db, @main, "user:#{@owner}", 1_000)
     scheduler = start_real_scheduler!(ctx)
     assert :ok = Wakes.fire_due(scheduler)
@@ -292,7 +292,7 @@ defmodule Tightbeam.OAuthRecoveryWakeTest do
     )
 
     onboard = onboard_handler(ctx, start_noop_scheduler!())
-    lease = begin_and_stage!(onboard, "anthropic", "subscription")
+    lease = begin_and_stage!(onboard, "anthropic", "apiKey")
 
     assert %{
              code: "onboarding_cleanup_failed",
@@ -300,7 +300,7 @@ defmodule Tightbeam.OAuthRecoveryWakeTest do
              recovery: recovery,
              diagnostic: diagnostic
            } =
-             finish(onboard, "anthropic", lease, "subscription")
+             finish(onboard, "anthropic", lease, "apiKey")
 
     assert message =~ "credential validity is unverified"
     assert message =~ "retry onboarding"
@@ -320,8 +320,8 @@ defmodule Tightbeam.OAuthRecoveryWakeTest do
     stop_supervised!(Credentials)
     start_credentials!(ctx, sh: fn _ -> {"", 0} end)
     assert {:needs_onboarding, {:present_but_unverified, ^cause}} = Credentials.status(:anthropic)
-    retry = begin_and_stage!(onboard, "anthropic", "subscription")
-    assert %{status: "onboarded"} = finish(onboard, "anthropic", retry, "subscription")
+    retry = begin_and_stage!(onboard, "anthropic", "apiKey")
+    assert %{status: "onboarded"} = finish(onboard, "anthropic", retry, "apiKey")
     assert Credentials.status(:anthropic) == :onboarded
   end
 
@@ -401,9 +401,6 @@ defmodule Tightbeam.OAuthRecoveryWakeTest do
 
   defp staged_credential("openai", "subscription"),
     do: {"auth.json", ~s({"tokens":{"access_token":"fixture-oauth-token"}})}
-
-  defp staged_credential("anthropic", "subscription"),
-    do: {".credentials.json", ~s({"claudeAiOauth":{"accessToken":"fixture-oauth-token"}})}
 
   defp staged_credential("openai", "apiKey"),
     do: {"auth.json", ~s({"OPENAI_API_KEY":"sk-proj-fixture"})}

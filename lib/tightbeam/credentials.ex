@@ -727,6 +727,11 @@ defmodule Tightbeam.Credentials do
        start: Keyword.get(opts, :start, fn _provider, _kind -> :ok end),
        resume: Keyword.get(opts, :resume, fn _provider -> :ok end),
        on_credential_present: Keyword.get(opts, :on_credential_present, fn _provider -> :ok end),
+       on_native_claude_present:
+         Keyword.get_lazy(opts, :on_native_claude_present, fn ->
+           present = Keyword.get(opts, :on_credential_present, fn _provider -> :ok end)
+           fn -> present.(:anthropic) end
+         end),
        capture_sessions: Keyword.get(opts, :capture_sessions, fn _provider -> [] end),
        publish_sessions:
          Keyword.get(opts, :publish_sessions, fn _payload, _transition -> :ok end),
@@ -958,10 +963,12 @@ defmodule Tightbeam.Credentials do
         case commit_native_shared(config, state, lease) do
           :ok ->
             state = update_in(state.pending, &Map.delete(&1, :anthropic))
+
             result =
-              with :ok <- notify_credential_present(state, :anthropic),
+              with :ok <- state.on_native_claude_present.(),
                    captured <- capture_sessions(state, :anthropic),
                    :ok <- state.resume.(:anthropic) do
+                send(self(), {:backfill_shared_account, :anthropic})
                 publish_sessions(state, captured, :onboarded)
                 :ok
               end

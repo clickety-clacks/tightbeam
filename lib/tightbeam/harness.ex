@@ -385,6 +385,10 @@ defmodule Tightbeam.Harness do
   def onboarding_kind(_ceremony, _unknown), do: :error
 
   @doc false
+  def onboarding_source("anthropic-oauth", phase, :subscription, nil)
+      when phase in ["begin", "finish"],
+      do: {:error, {:credential_source, "Claude subscription onboarding requires nativeCli"}}
+
   def onboarding_source(_ceremony, _phase, _kind, nil), do: {:ok, :interactive}
 
   def onboarding_source("anthropic-oauth", phase, :subscription, "nativeCli")

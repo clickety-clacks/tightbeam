@@ -510,6 +510,7 @@ defmodule Tightbeam.Gateway do
           publish_credential_sessions(db, captured, transition)
         end,
         on_credential_present: credential_present_hook(db, machine),
+        on_native_claude_present: native_claude_present_hook(db, machine),
         onboarding_lease_ms: config.onboarding_lease_ms,
         log_event: fn kind, subject, detail ->
           Tightbeam.EventLog.lifecycle(db, kind, subject, detail)
@@ -539,44 +540,58 @@ defmodule Tightbeam.Gateway do
   """
   @spec credential_present_hook(DB.server(), String.t(), GenServer.server()) :: (atom() -> :ok)
   def credential_present_hook(db, machine, catalog \\ ModelCatalog) do
-    fn provider ->
-      scope = "#{machine}:#{provider}"
+    fn provider -> file_credential_present(db, machine, provider, catalog, :staged) end
+  end
 
-      contained(scope, fn ->
-        case DB.transaction_then(
-               db,
-               fn txn ->
+  @doc false
+  def native_claude_present_hook(db, machine) do
+    fn -> file_credential_present(db, machine, :anthropic, ModelCatalog, :native_claude) end
+  end
+
+  defp file_credential_present(db, machine, provider, catalog, source) do
+    scope = "#{machine}:#{provider}"
+
+    contained(scope, fn ->
+      case DB.transaction_then(
+             db,
+             fn txn ->
+               fact =
                  ConditionFacts.file_in_txn(txn, %{
                    kind: "credential-present",
                    scope: scope,
                    origin: "process:tightbeam"
                  })
-               end,
-               fn txn, fact ->
-                 Tightbeam.Wakes.row_commit_in_txn(txn, [])
-                 {fact, ConditionFacts.recognize_in_txn(txn, fact.fact_id)}
-               end,
-               fallback: fn fact -> {fact, []} end,
-               retry_deliveries: true
-             ) do
-          {:ok, {%{fact_id: fact_id}, deliveries}} ->
-            # A matching wait yields {:condition_batch_ready, _}; only
-            # complete_deliveries/2 leaves those to the scheduler, which the
-            # nudge then wakes.
-            contained(scope, fn ->
-              ConditionFacts.complete_deliveries(db, deliveries)
-              Tightbeam.Wakes.nudge_matching(Tightbeam.WakeScheduler, fact_id)
-            end)
 
-            Tightbeam.Productions.CatalogRederive.recognize(db, catalog, fact_id)
+               if source == :native_claude do
+                 TerminalCredentialFailure.resolve_native_claude_in_txn(txn, machine, fact.fact_id)
+               end
 
-          other ->
-            Logger.error("credential-present fact for #{scope} not filed: #{inspect(other)}")
-        end
-      end)
+               fact
+             end,
+             fn txn, fact ->
+               Tightbeam.Wakes.row_commit_in_txn(txn, [])
+               {fact, ConditionFacts.recognize_in_txn(txn, fact.fact_id)}
+             end,
+             fallback: fn fact -> {fact, []} end,
+             retry_deliveries: true
+           ) do
+        {:ok, {%{fact_id: fact_id}, deliveries}} ->
+          # A matching wait yields {:condition_batch_ready, _}; only
+          # complete_deliveries/2 leaves those to the scheduler, which the
+          # nudge then wakes.
+          contained(scope, fn ->
+            ConditionFacts.complete_deliveries(db, deliveries)
+            Tightbeam.Wakes.nudge_matching(Tightbeam.WakeScheduler, fact_id)
+          end)
 
-      :ok
-    end
+          Tightbeam.Productions.CatalogRederive.recognize(db, catalog, fact_id)
+
+        other ->
+          Logger.error("credential-present fact for #{scope} not filed: #{inspect(other)}")
+      end
+    end)
+
+    :ok
   end
 
   # The fact is best-effort and must never raise into the sign-in commit.

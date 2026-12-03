@@ -1215,8 +1215,7 @@ defmodule Tightbeam.CredentialKindsTest do
         |> put_in([:params, :lease_id], lease_id)
       )
 
-      assert %{provider: :anthropic, kind: "subscription", status: "ready"} =
-               onboard.(put_in(call.params[:kind], "subscription"))
+      assert %{code: "invalid_message"} = onboard.(put_in(call.params[:kind], "subscription"))
 
       # A lease banks nothing, and the wire translation did not leak into the
       # store, whose spelling is its own (invariant: one authority per
