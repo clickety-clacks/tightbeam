@@ -482,13 +482,7 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
                :toplines_fixture,
                ["PRAGMA foreign_keys=OFF"],
                ["PRAGMA foreign_keys=ON"],
-               fn txn ->
-                 Tightbeam.Toplines.Schema.manifest()
-                 |> Enum.reverse()
-                 |> Enum.each(fn %{type: type, name: name} ->
-                   :ok = DB.Txn.exec(txn, "DROP #{type} IF EXISTS #{name}")
-                 end)
-               end
+               &drop_toplines_objects/1
              )
 
     assert {:ok, planned} = db |> UpgradePlan.snapshot() |> UpgradePlan.plan()
@@ -506,6 +500,76 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
 
     assert {:ok, []} = db |> UpgradePlan.snapshot() |> UpgradePlan.plan()
     assert {:ok, []} = observed_upgrade(db)
+  end
+
+  test "cannot-proceed bootstrap installs HarnessHealth before Toplines" do
+    db = start_supervised!({DB, path: ":memory:", name: nil})
+
+    Tightbeam.HistoricalSchemaFixture.load!(
+      db,
+      "cannot_proceed_predecessor_2d70e49b",
+      "4fd9dd1992166594cd3da01c56a5cd50587463dce2dcb1b76106b1c2c6c21131"
+    )
+
+    assert {:ok, :ok} =
+             DB.migration_transaction(
+               db,
+               :uninstalled_bootstrap_fixture,
+               ["PRAGMA foreign_keys=OFF"],
+               ["PRAGMA foreign_keys=ON"],
+               fn txn ->
+                 :ok = drop_toplines_objects(txn)
+
+                 for [name] <-
+                       DB.Txn.q(
+                         txn,
+                         "SELECT name FROM sqlite_schema WHERE type='table' AND name GLOB 'harness_health_*'"
+                       ) do
+                   :ok = DB.Txn.exec(txn, "DROP TABLE #{name}")
+                 end
+
+                 :ok
+               end
+             )
+
+    snapshot = UpgradePlan.snapshot(db)
+    assert snapshot.stamp == "cannot-proceed-v1-019"
+    assert snapshot.harness_health == :absent
+    assert snapshot.stored_shapes.toplines_titles == :uninstalled
+    assert {:ok, planned} = UpgradePlan.plan(snapshot)
+    assert {:ok, actual} = observed_upgrade(db)
+
+    bootstrap_stamp? = fn
+      %{selected_by: {:marker, "harness_health_schema_stamp"}} -> true
+      %{selected_by: {:stored_shape, :toplines_bootstrap}} -> true
+      _ -> false
+    end
+
+    installs = Enum.filter(actual, bootstrap_stamp?)
+
+    assert [
+             %{
+               selected_by: {:marker, "harness_health_schema_stamp"},
+               target: "harness-health-other-v1-019"
+             },
+             %{
+               selected_by: {:stored_shape, :toplines_bootstrap},
+               target: "standalone-toplines-v6"
+             }
+           ] = installs
+
+    assert planned |> Enum.filter(bootstrap_stamp?) |> Enum.map(&Map.delete(&1, :name)) ==
+             installs
+
+    assert {:ok, []} = db |> UpgradePlan.snapshot() |> UpgradePlan.plan()
+  end
+
+  defp drop_toplines_objects(txn) do
+    Tightbeam.Toplines.Schema.manifest()
+    |> Enum.reverse()
+    |> Enum.each(fn %{type: type, name: name} ->
+      :ok = DB.Txn.exec(txn, "DROP #{type} IF EXISTS #{name}")
+    end)
   end
 
   for {update, refusal} <- [

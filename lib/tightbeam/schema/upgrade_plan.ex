@@ -118,12 +118,12 @@ defmodule Tightbeam.Schema.UpgradePlan do
       schedule =
         Schema.stamped_upgrade_steps()
         |> insert_before(:supervision_liveness, [
+          {:harness_health, :bootstrap},
           {:stored_shape, :toplines_bootstrap, "standalone-toplines-v6"},
           {:marker, :terminal_decision_parity},
           {:stored_shape, :supervision_liveness_activation, :current}
         ])
         |> insert_before(:cursor_provider, [
-          {:harness_health, :bootstrap},
           {:stored_shape, :health_redelivery, :cycle},
           {:marker, :health_redelivery_cycle},
           {:stored_shape, :harklight_outage_checkpoint, :current},
