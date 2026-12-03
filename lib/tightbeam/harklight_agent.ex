@@ -27,30 +27,26 @@ defmodule Tightbeam.HarklightAgent do
   def launch_feed(manager, handle, executable, args) do
     with {:ok, token, opts} <-
            GenServer.call(manager, {:launch_child, handle}, @feed_admission_timeout) do
-      launch_feed(manager, handle, executable, args, token, opts)
-    end
-  end
+      result = open_feed(handle, executable, args, opts)
 
-  def launch_feed(manager, handle, executable, args, token, opts) do
-    result = open_feed(handle, executable, args, opts)
+      try do
+        case GenServer.call(
+               manager,
+               {:launch_result, handle, token, result},
+               @feed_admission_timeout
+             ) do
+          {:ok, _, _, _} = success ->
+            success
 
-    try do
-      case GenServer.call(
-             manager,
-             {:launch_result, handle, token, result},
-             @feed_admission_timeout
-           ) do
-        {:ok, _, _, _} = success ->
-          success
-
-        error ->
+          error ->
+            close_unregistered_feed(result)
+            error
+        end
+      catch
+        :exit, reason ->
           close_unregistered_feed(result)
-          error
+          exit(reason)
       end
-    catch
-      :exit, reason ->
-        close_unregistered_feed(result)
-        exit(reason)
     end
   end
 

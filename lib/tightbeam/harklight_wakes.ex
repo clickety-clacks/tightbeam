@@ -2721,18 +2721,7 @@ defmodule Tightbeam.HarklightWakes do
            %{state | ports: Map.put(state.ports, handle, port)}}
 
         {:error, reason} ->
-          status = failure_status("listener_failed", "listen", inspect(reason))
-
-          ended? =
-            case reason do
-              {:child_start_failed, exit_status} ->
-                Tightbeam.HarklightChild.verified_exit?(exit_status)
-
-              other ->
-                other not in [:child_readiness_unknown, :child_readiness_invalid]
-            end
-
-          state = apply_feed_result(state, handle, token, {:failed, status, ended?})
+          state = apply_feed_result(state, handle, token, failed_launch(reason))
           {:reply, {:error, :feed_open_accounted}, state}
       end
     else
@@ -2923,8 +2912,8 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  def handle_call({:listener_port, handle, port}, from, state) do
-    if valid_worker?(state, handle, from) do
+  def handle_call({:listener_port, handle, token, port}, from, state) do
+    if valid_worker?(state, handle, from) and state.launch_owners[handle] == token do
       {:reply, :ok, %{state | ports: Map.put(state.ports, handle, port)}}
     else
       {:reply, {:error, "listener_fenced"}, state}
@@ -3824,7 +3813,7 @@ defmodule Tightbeam.HarklightWakes do
             else: {:error, failure}
       end
     end
-    |> finish_pending(manager, handle)
+    |> finish_pending(manager, feed)
   end
 
   defp open_pending(manager, feed, handle, {rev, token}, _older) do
@@ -3849,16 +3838,18 @@ defmodule Tightbeam.HarklightWakes do
           end
       end
     end
-    |> finish_pending(manager, handle)
+    |> finish_pending(manager, feed)
   end
 
-  defp finish_pending({:error, "listener_fenced"}, _manager, _handle), do: :ok
+  defp finish_pending({:error, "listener_fenced"}, _manager, _feed), do: :ok
 
-  defp finish_pending({:error, {:internal_error, _, _} = error}, manager, handle),
-    do: finish(manager, handle, internal_error_status(error))
+  defp finish_pending({:error, {:internal_error, _, _} = error}, manager, feed),
+    do: send_feed_result(manager, feed, {:failed, internal_error_status(error), true})
 
-  defp finish_pending({:error, status}, manager, handle), do: finish(manager, handle, status)
-  defp finish_pending(result, _manager, _handle), do: result
+  defp finish_pending({:error, status}, manager, feed),
+    do: send_feed_result(manager, feed, {:failed, status, true})
+
+  defp finish_pending(result, _manager, _feed), do: result
 
   defp pending_step(manager, feed, handle, step) do
     result =
@@ -3995,7 +3986,7 @@ defmodule Tightbeam.HarklightWakes do
   defp follow(manager, feed, handle, {:after, _} = start) do
     case pending_agent?(manager, feed) do
       {:ok, stops?} -> follow(manager, feed, handle, start, stops?)
-      other -> finish_pending(other, manager, handle)
+      other -> finish_pending(other, manager, feed)
     end
   end
 
@@ -4016,42 +4007,61 @@ defmodule Tightbeam.HarklightWakes do
               ready: false
             })
 
-          # The wrapper buffers forwarding until we say continue. If this
-          # worker has already been fenced, forward only to the drain.
-          case call_feed_manager(manager, {:listener_port, handle, port}) do
-            :ok ->
-              true = Port.command(port, "continue\n")
-              receive_lines(manager, port, handle, initial, [], feed)
-
-            {:error, "listener_fenced"} ->
-              true = Port.command(port, "continue\n")
-              stop_and_drain(manager, port, feed, initial, [], :closing, drain_deadline())
-          end
+          # The wrapper buffers forwarding until the registered child can capture.
+          true = Port.command(port, "continue\n")
+          receive_lines(manager, port, handle, initial, [], feed)
         after
           close_listener_port(port)
         end
 
-      {:error, reason} when reason in [:feed_launch_unavailable, :feed_open_accounted] ->
+      {:error, reason} when reason in [:listener_fenced, :feed_open_accounted] ->
         :ok
-
-      {:error, reason} ->
-        finish(manager, handle, failure_status("listener_failed", "listen", inspect(reason)))
     end
   end
 
   defp open_worker_feed(manager, feed, args) do
     if :atomics.get(feed.gate, 1) == 0 do
-      HarklightAgent.launch_feed(
-        manager,
-        feed.handle,
-        feed.executable,
-        args,
-        feed.token,
-        feed.child_opts
-      )
+      case HarklightAgent.open_feed(feed.handle, feed.executable, args, feed.child_opts) do
+        {:ok, port, initial} ->
+          register_worker_port(manager, feed, port, initial)
+
+        {:error, reason} ->
+          send_feed_result(manager, feed, failed_launch(reason))
+          {:error, :feed_open_accounted}
+      end
     else
       {:error, :listener_fenced}
     end
+  end
+
+  defp register_worker_port(manager, feed, port, initial) do
+    try do
+      case call_feed_manager(manager, {:listener_port, feed.handle, feed.token, port}) do
+        :ok ->
+          {:ok, port, initial, feed.token}
+
+        {:error, "listener_fenced"} ->
+          close_listener_port(port)
+          {:error, :listener_fenced}
+      end
+    catch
+      :exit, reason ->
+        close_listener_port(port)
+        exit(reason)
+    end
+  end
+
+  defp failed_launch(reason) do
+    ended? =
+      case reason do
+        {:child_start_failed, exit_status} ->
+          Tightbeam.HarklightChild.verified_exit?(exit_status)
+
+        other ->
+          other not in [:child_readiness_unknown, :child_readiness_invalid]
+      end
+
+    {:failed, failure_status("listener_failed", "listen", inspect(reason)), ended?}
   end
 
   # The wrapper observes input EOF, terminates and reaps its CLI child. Closing
