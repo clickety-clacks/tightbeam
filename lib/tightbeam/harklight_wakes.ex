@@ -1905,7 +1905,7 @@ defmodule Tightbeam.HarklightWakes do
 
           deferred_read ->
             mode = if MapSet.member?(state.manual_starts, handle), do: :retry, else: :existing
-            {:noreply, schedule_listener_retry(state, handle, @feed_read_retry_delay, mode)}
+            {:noreply, defer_listener_start(state, handle, mode)}
 
           true ->
             state = count_owner_exit(state, handle, reason)
@@ -3734,7 +3734,10 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  defp resume_deferred_start(state, handle, {:read_failed, mode}) do
+  defp resume_deferred_start(state, handle, {:read_failed, mode}),
+    do: defer_listener_start(state, handle, mode)
+
+  defp defer_listener_start(state, handle, mode) do
     state =
       if mode in [:retry, :fenced] do
         state
