@@ -1181,10 +1181,10 @@ defmodule Tightbeam.Org do
         session
 
       {"retired", :ephemeral} ->
-        apply_retirement_in_txn(txn, session_key, mode, opts)
+        apply_retirement_in_txn(txn, session_key, principal, mode, opts)
 
       {"active", mode} when mode in [:ordinary, :ephemeral] ->
-        apply_retirement_in_txn(txn, session_key, mode, opts)
+        apply_retirement_in_txn(txn, session_key, principal, mode, opts)
     end
   end
 
@@ -1209,7 +1209,8 @@ defmodule Tightbeam.Org do
 
     retire_in_txn(txn, session_key, principal,
       defer_harklight: true,
-      defer_people_messages: true
+      defer_people_messages: true,
+      interrupted_work_items: Enum.map(assignments, & &1.work_item_id)
     )
 
     Tightbeam.Ledger.drain_queued_for_retire_in_txn(txn, session_key, drain_reason)
@@ -1221,7 +1222,7 @@ defmodule Tightbeam.Org do
     Enum.each(session_keys, &retire_conversations_in_txn(txn, &1, []))
   end
 
-  defp apply_retirement_in_txn(txn, session_key, mode, opts) do
+  defp apply_retirement_in_txn(txn, session_key, principal, mode, opts) do
     retirement_epoch = now()
     Tightbeam.Retirements.retiring_in_txn(txn, [session_key])
 
@@ -1261,6 +1262,28 @@ defmodule Tightbeam.Org do
 
     if retired? do
       Tightbeam.Escalation.withdraw_retiring_requests_in_txn(txn, session_key, retirement_epoch)
+
+      closed_items = Keyword.get(opts, :interrupted_work_items, [])
+
+      Txn.q(
+        txn,
+        "SELECT id FROM work_items WHERE deliveryOwnerSessionKey=?1 AND state='open' ORDER BY id",
+        [session_key]
+      )
+      |> Enum.each(fn [item_id] ->
+        unless item_id in closed_items do
+          Tightbeam.WorkItems.observe_coverage_in_txn(txn, item_id, %{
+            kind: "delivery_owner_retired",
+            id: session_key <> ":" <> Integer.to_string(retirement_epoch),
+            at: retirement_epoch,
+            old_session: session_key,
+            retiring_session: session_key,
+            actor: principal
+          })
+
+          Wakes.readdress_accountability_notices_in_txn(txn, item_id)
+        end
+      end)
     end
 
     session

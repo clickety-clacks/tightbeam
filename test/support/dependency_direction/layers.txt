@@ -8,6 +8,8 @@ kernel Tightbeam.EventLog
 kernel Tightbeam.Id
 kernel Tightbeam.Idempotency
 kernel Tightbeam.Keyset
+kernel Tightbeam.NoticeProgress
+kernel Tightbeam.NoticeTransition
 kernel Tightbeam.RecordEvents
 kernel Tightbeam.RecordEvents.ShapeError
 kernel Tightbeam.Schema
@@ -35,7 +37,6 @@ core Tightbeam.LaneManager
 core Tightbeam.Ledger
 core Tightbeam.Model
 core Tightbeam.NoticeBatcher
-core Tightbeam.NoticeProgress
 core Tightbeam.NoticeSubmission
 core Tightbeam.Origin
 core Tightbeam.PathNotes
@@ -43,6 +44,7 @@ core Tightbeam.QueuedMessageSuppression
 core Tightbeam.ReadMarkers
 core Tightbeam.Readiness
 core Tightbeam.RecordFyis
+core Tightbeam.RetiredEffortWakes
 core Tightbeam.Retirements
 core Tightbeam.RunningModel
 core Tightbeam.RuntimeChanges
@@ -92,6 +94,7 @@ coordination Tightbeam.Roles
 coordination Tightbeam.SessionPoAssociations
 coordination Tightbeam.WaitLinks
 coordination Tightbeam.WaitReason
+coordination Tightbeam.WorkItemCoverage
 coordination Tightbeam.WorkItemIndicators
 coordination Tightbeam.WorkItemSummary
 coordination Tightbeam.WorkItemWaits
@@ -209,6 +212,7 @@ edges Tightbeam.Firehose.Publisher
 edges Tightbeam.Firehose.Rebuild
 edges Tightbeam.Firehose.Registry
 edges Tightbeam.GithubAuth
+edges Tightbeam.HarklightAgent
 edges Tightbeam.HarklightAgentActions
 edges Tightbeam.HarklightBounces
 edges Tightbeam.HarklightBriefings
