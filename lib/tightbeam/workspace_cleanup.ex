@@ -3,7 +3,7 @@ defmodule Tightbeam.WorkspaceCleanup do
   use GenServer
   require Logger
 
-  alias Tightbeam.{ArtifactOrigins, DB, EventLog}
+  alias Tightbeam.{ArtifactOrigins, DB, ErrorDiagnostic, EventLog}
   alias Tightbeam.DB.Txn
 
   @ssh_opts [
@@ -232,9 +232,7 @@ defmodule Tightbeam.WorkspaceCleanup do
         repoint_relocated_entry(db, old, target)
 
       {_, 3} ->
-        Logger.warning(
-          "archive relocation skipped: source #{old} and target #{target} are missing"
-        )
+        Logger.warning("archive relocation skipped: source and target are missing (exit 3)")
 
         :missing
 
@@ -443,8 +441,10 @@ defmodule Tightbeam.WorkspaceCleanup do
       )
     end
 
-    if report.status != "completed" and not cause_logged?,
-      do: Logger.warning("workspace cleanup incomplete #{key}: #{inspect(report.blockers)}")
+    if report.status != "completed" and not cause_logged? do
+      causes = report.blockers |> Enum.map(&cleanup_blocker_cause/1) |> Enum.uniq()
+      Logger.warning("workspace cleanup incomplete (#{Enum.join(causes, ", ")})")
+    end
 
     report
   end
@@ -757,8 +757,8 @@ defmodule Tightbeam.WorkspaceCleanup do
         decoded_report(report)
 
       {:error, reason} ->
-        class = Exception.normalize(:error, reason).__struct__
-        Logger.warning("Workspace cleanup report lookup failed (#{inspect(class)})")
+        cause = ErrorDiagnostic.safe_log_summary({:error, reason})
+        Logger.warning("Workspace cleanup report lookup failed (#{cause})")
         %{}
 
       _ ->
@@ -1238,6 +1238,29 @@ defmodule Tightbeam.WorkspaceCleanup do
       Logger.warning("workspace cleanup audit failed: #{kind}: #{inspect(reason)}")
       report
   end
+
+  defp cleanup_blocker_cause(%{reason: "cleanup_command_failed", exit: status})
+       when is_integer(status),
+       do: "cleanup_command_failed/exit #{status}"
+
+  defp cleanup_blocker_cause(%{reason: "cleanup_runner_timeout", detail: timeout_ms})
+       when is_integer(timeout_ms),
+       do: "cleanup_runner_timeout/#{timeout_ms}ms"
+
+  defp cleanup_blocker_cause(%{reason: reason})
+       when reason in ~w(
+         archive_move_failed artifact_missing artifact_parent_not_directory
+         artifact_path_spelling_mismatch artifact_path_unrepresentable cleanup_incomplete
+         cleanup_result_unconfirmed cleanup_runner_failed cleanup_runner_result_invalid
+         cleanup_runner_timeout_invalid directory_remove_failed directory_unavailable
+         entry_changed entry_remove_failed mount_boundary retirement_host_unavailable
+         retirement_route_changed route_changed symlink_route uncaptured_work
+         unrecorded_inventory_unavailable unsupported_newline_path workspace_path_invalid
+         workspace_path_unrepresentable workspace_remove_failed workspace_unavailable
+       ),
+       do: reason
+
+  defp cleanup_blocker_cause(_blocker), do: "unclassified blocker"
 
   defp cleanup_error_class(%MatchError{term: {:error, error}}) when is_exception(error),
     do: cleanup_error_class(error)

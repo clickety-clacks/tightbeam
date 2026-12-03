@@ -293,6 +293,8 @@ defmodule Tightbeam.ArtifactCapture do
   defp capture_error_class({:remote_artifact_read_failed, status}) when is_integer(status),
     do: "remote exit status #{status}"
 
+  defp capture_error_class(error) when is_exception(error), do: inspect(error.__struct__)
+
   defp capture_error_class(reason)
        when reason in [
               :artifact_filesystem_capacity_unavailable,
@@ -319,7 +321,8 @@ defmodule Tightbeam.ArtifactCapture do
               :enotdir,
               :eperm,
               :erofs,
-              :estale
+              :estale,
+              :timeout
             ],
        do: reason
 

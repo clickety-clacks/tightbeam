@@ -22,7 +22,7 @@ defmodule Tightbeam.PathNotes do
   use GenServer
   require Logger
 
-  alias Tightbeam.{AttestFileCheck, DB, DBObservation, Placement, Wakes}
+  alias Tightbeam.{AttestFileCheck, DB, DBObservation, ErrorDiagnostic, Placement, Wakes}
   alias Tightbeam.DB.Txn
 
   @table __MODULE__
@@ -579,6 +579,13 @@ defmodule Tightbeam.PathNotes do
   defp failure_class(%MatchError{term: {:error, error}}) when is_exception(error),
     do: failure_class(error)
 
+  defp failure_class(%MatchError{term: {:error, message}} = error) when is_binary(message) do
+    case DBObservation.sqlite_class({:error, message}) do
+      "sqlite_error" -> ErrorDiagnostic.safe_log_summary(error)
+      class -> class
+    end
+  end
+
   defp failure_class(%MatchError{term: result}),
     do: DBObservation.sqlite_class(result) || "MatchError"
 
@@ -586,5 +593,6 @@ defmodule Tightbeam.PathNotes do
        when reason in [:eacces, :eagain, :emfile, :enfile, :enoent, :enoexec, :enomem, :enotdir],
        do: reason
 
+  defp failure_class(%DB.Error{} = error), do: ErrorDiagnostic.safe_log_summary(error)
   defp failure_class(error), do: inspect(error.__struct__)
 end

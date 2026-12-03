@@ -69,6 +69,41 @@ defmodule Tightbeam.LiveBaseAdmissionTest do
     refute File.exists?(ctx.base)
   end
 
+  test "unreadable manifest retains its errno once for each admitted observation", ctx do
+    manifest = Path.join(ctx.payload, "build-manifest.json")
+    readable = Tightbeam.LiveBaseAdmission.prepare!(ctx.base, ctx.options)
+
+    File.chmod!(manifest, 0o000)
+
+    try do
+      assert File.read(manifest) == {:error, :eacces}
+
+      startup_log =
+        capture_log(fn ->
+          unreadable = Tightbeam.LiveBaseAdmission.prepare!(ctx.base, ctx.options)
+          assert unreadable.manifest_observation == {:unreadable, :eacces}
+          assert Tightbeam.LiveBaseAdmission.revalidate!(unreadable) == unreadable
+        end)
+
+      changed_log =
+        capture_log(fn ->
+          assert_raise Tightbeam.LiveBaseAdmission.Refusal, fn ->
+            Tightbeam.LiveBaseAdmission.revalidate!(readable)
+          end
+        end)
+
+      for log <- [startup_log, changed_log] do
+        assert_warning_once(log)
+        assert log =~ "manifest_file_unreadable: eacces"
+        refute log =~ ctx.payload
+      end
+
+      refute File.exists?(ctx.base)
+    after
+      File.chmod!(manifest, 0o600)
+    end
+  end
+
   @tag :prewrite_revalidation
   test "prewrite changed marker refuses before any SQLite access", ctx do
     admission = Tightbeam.LiveBaseAdmission.prepare!(ctx.base, ctx.options)

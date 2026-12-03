@@ -17,14 +17,29 @@ defmodule Tightbeam.Harness.Antigravity.Rails do
               do: [{true, entry}],
               else: []
 
-          {:error, {_description, offset}} ->
-            Logger.warning("Antigravity rail matcher is invalid at byte #{offset}")
+          {:error, {description, offset}} ->
+            Logger.warning(
+              "Antigravity rail matcher is invalid at byte #{offset} (#{matcher_error_class(description)})"
+            )
+
             [{false, entry}]
         end
       end)
 
     entries == [] or allowed_by_rails?(entries, call, cwd, home, cli_bin, destination)
   end
+
+  defp matcher_error_class(~c"missing closing parenthesis"), do: :unclosed_group
+
+  defp matcher_error_class(~c"missing terminating ] for character class"),
+    do: :unclosed_character_class
+
+  defp matcher_error_class(~c"unmatched closing parenthesis"), do: :unexpected_group_end
+
+  defp matcher_error_class(~c"quantifier does not follow a repeatable item"),
+    do: :unexpected_quantifier
+
+  defp matcher_error_class(_description), do: :invalid_pattern
 
   defp rail_tools(call) do
     [

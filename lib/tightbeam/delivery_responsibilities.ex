@@ -6,7 +6,7 @@ defmodule Tightbeam.DeliveryResponsibilities do
   not read to decide current ownership or staffing.
   """
 
-  alias Tightbeam.DB
+  alias Tightbeam.{DB, ErrorDiagnostic}
   alias Tightbeam.DB.Txn
 
   @doc false
@@ -223,9 +223,9 @@ defmodule Tightbeam.DeliveryResponsibilities do
       {:ok, value} ->
         value
 
-      {:error, %{__exception__: true, __struct__: type}} ->
+      {:error, error} when is_exception(error) ->
         Logger.warning(
-          "Delivery responsibility lookup failed (#{inspect(type)}): query did not complete"
+          "Delivery responsibility lookup failed (#{ErrorDiagnostic.safe_log_summary(error)})"
         )
 
         "none"

@@ -322,6 +322,36 @@ defmodule Tightbeam.SessionDiagnoseTest do
     assert Process.alive?(self())
   end
 
+  test "a killed lane retains its safe exit class and unavailable response", %{deps: deps} do
+    parent = self()
+
+    pid =
+      spawn(fn ->
+        {:ok, _} = Registry.register(SessionDiagnoseTest.Registry, @key, nil)
+        send(parent, {:fixture_lane_ready, self()})
+
+        receive do
+          {:"$gen_call", _from, :diagnostic_snapshot} -> Process.exit(self(), :kill)
+        end
+      end)
+
+    on_exit(fn -> Process.exit(pid, :kill) end)
+    assert_receive {:fixture_lane_ready, ^pid}
+
+    log =
+      capture_log(fn ->
+        response = request(deps, body())
+        assert response.status == 200
+
+        assert JSON.decode!(response.resp_body)["result"]["lane"]["recorded"]["status"] ==
+                 "unavailable_busy_or_exited"
+      end)
+
+    assert log =~ "Session diagnostic lane snapshot failed (exit/killed)"
+    refute log =~ @key
+    refute log =~ @secret
+  end
+
   test "snapshot failure logs safe classes and keeps the unavailable result" do
     log =
       capture_log(fn ->

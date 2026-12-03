@@ -187,8 +187,42 @@ defmodule Tightbeam.WorkspaceCleanupTest do
       end)
 
     assert log =~ "Workspace cleanup report lookup failed ("
+    assert log =~ "no such table"
+    refute log =~ "no such table:"
     refute log =~ "SELECT"
     refute log =~ ctx.session.session_key
+  end
+
+  test "a runner failure keeps the retry report and only logs a safe blocker", ctx do
+    retire(ctx)
+    key = ctx.session.session_key
+    detail = "private-runner-exception under #{ctx.workspace}"
+    config = Map.put(ctx.config, :workspace_cleanup_runner, fn _, _, _ -> raise detail end)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert %{
+                 status: "incomplete",
+                 blockers: [%{reason: "cleanup_runner_failed", detail: ^detail}],
+                 result_confirmed: false
+               } = WorkspaceCleanup.process_session(config, ctx.db, key)
+      end)
+
+    assert log =~ "Workspace cleanup runner failed (RuntimeError)"
+    assert log =~ "workspace cleanup incomplete (cleanup_runner_failed)"
+    refute log =~ "private-runner-exception"
+    refute log =~ ctx.workspace
+    refute log =~ key
+
+    assert {:ok, [[1, stored]]} =
+             DB.query(
+               ctx.db,
+               "SELECT attempts,report FROM retired_workspace_cleanup WHERE sessionKey=?1",
+               [key]
+             )
+
+    assert %{"blocker_details" => [%{"reason" => "cleanup_runner_failed", "detail" => ^detail}]} =
+             JSON.decode!(stored)
   end
 
   test "retirement records pending cleanup without waiting for filesystem work", ctx do
@@ -1260,8 +1294,9 @@ defmodule Tightbeam.WorkspaceCleanupTest do
 
     assert moved.home == old.home
 
-    assert log =~ Path.dirname(old.home)
-    assert log =~ "are missing"
+    assert log =~ "source and target are missing (exit 3)"
+    refute log =~ Path.dirname(old.home)
+    refute log =~ destination
     refute File.exists?(moved.home)
 
     assert {:ok, [[archive_path]]} =

@@ -106,6 +106,9 @@ defmodule Tightbeam.LiveBasePayload do
   defp failure_class(:error, %File.Error{reason: reason}) when is_atom(reason),
     do: "File.Error/#{reason}"
 
+  defp failure_class(:error, %File.RenameError{reason: reason}) when is_atom(reason),
+    do: "File.RenameError/#{reason}"
+
   defp failure_class(:error, reason), do: inspect(Exception.normalize(:error, reason).__struct__)
   defp failure_class(kind, _reason), do: Atom.to_string(kind)
 

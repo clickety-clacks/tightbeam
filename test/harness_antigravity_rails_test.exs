@@ -14,14 +14,18 @@ defmodule Tightbeam.Harness.Antigravity.RailsTest do
   test "an invalid matcher conservatively denies without logging matcher or request text", %{
     tmp_dir: root
   } do
-    matcher = "private-matcher-fixture("
-    load_rule!(root, matcher)
+    for {suffix, cause} <- [{"(", "unclosed_group"}, {"[", "unclosed_character_class"}] do
+      matcher = "private-matcher-fixture" <> suffix
+      load_rule!(root, matcher)
 
-    log = capture_log(fn -> refute Rails.allow?(@call, root, root, root) end)
+      log = capture_log(fn -> refute Rails.allow?(@call, root, root, root) end)
 
-    assert Regex.scan(~r/Antigravity rail matcher is invalid at byte \d+/, log) |> length() == 1
-    refute log =~ matcher
-    refute log =~ "private-command-fixture"
+      assert [_, offset] = Regex.run(~r/Antigravity rail matcher is invalid at byte (\d+)/, log)
+      assert offset == Integer.to_string(byte_size(matcher))
+      assert log =~ "(#{cause})"
+      refute log =~ "private-matcher-fixture"
+      refute log =~ "private-command-fixture"
+    end
   end
 
   @tag :tmp_dir

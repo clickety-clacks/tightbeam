@@ -231,7 +231,7 @@ defmodule Tightbeam.LiveBaseAdmission do
         unverified_manifest(actual, :missing, :missing)
 
       {:error, reason} ->
-        unverified_manifest(actual, {:unreadable, reason}, :unreadable)
+        unreadable_manifest(actual, reason)
 
       {:ok, %{type: :regular}} ->
         read_manifest!(path, files, actual)
@@ -242,7 +242,7 @@ defmodule Tightbeam.LiveBaseAdmission do
             read_manifest!(path, files, actual)
 
           {:error, reason} when reason in [:eacces, :eperm] ->
-            unverified_manifest(actual, {:unreadable, reason}, :unreadable)
+            unreadable_manifest(actual, reason)
 
           other ->
             refuse!("invalid build manifest file: #{inspect(other)}")
@@ -279,7 +279,7 @@ defmodule Tightbeam.LiveBaseAdmission do
         end
 
       {:error, reason} ->
-        unverified_manifest(actual, {:unreadable, reason}, :unreadable)
+        unreadable_manifest(actual, reason)
     end
   end
 
@@ -296,6 +296,15 @@ defmodule Tightbeam.LiveBaseAdmission do
     do: "manifest_json_unexpected_sequence"
 
   defp decode_diagnostic(_reason), do: "invalid_manifest_json"
+
+  defp unreadable_manifest(identity, reason) do
+    unverified_manifest(
+      identity,
+      {:unreadable, reason},
+      :unreadable,
+      "manifest_file_unreadable: #{reason}"
+    )
+  end
 
   defp unverified_manifest(identity, observation, problem, diagnostic \\ nil) do
     {%{status: :unverified, identity: identity, observation: observation, problem: problem},

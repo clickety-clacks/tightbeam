@@ -33,7 +33,8 @@ defmodule Tightbeam.DeliveryResponsibilitiesTest do
       end)
 
     assert log =~ "Delivery responsibility lookup failed"
-    assert log =~ "query did not complete"
+    assert log =~ "no such table"
+    refute log =~ "no such table:"
     refute log =~ "private-session-marker"
     refute log =~ "private-work-marker"
   end

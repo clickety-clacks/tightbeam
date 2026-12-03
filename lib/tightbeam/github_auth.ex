@@ -152,11 +152,24 @@ defmodule Tightbeam.GithubAuth do
   @probe_timeout_ms 15_000
 
   defp bounded_cmd(cmd, args, opts) do
-    task = Task.async(fn -> System.cmd(cmd, args, opts) end)
+    task =
+      Task.async(fn ->
+        try do
+          {:ok, System.cmd(cmd, args, opts)}
+        rescue
+          error -> {:error, probe_exit_class(error)}
+        catch
+          kind, reason -> {:error, "#{kind}/#{probe_exit_class(reason)}"}
+        end
+      end)
 
     case Task.yield(task, @probe_timeout_ms) || Task.shutdown(task, :brutal_kill) do
-      {:ok, result} ->
+      {:ok, {:ok, result}} ->
         {:ok, result}
+
+      {:ok, {:error, class}} ->
+        Logger.warning("GitHub probe command failed (#{class})")
+        :error
 
       {:exit, reason} ->
         Logger.warning("GitHub probe command exited (#{probe_exit_class(reason)})")
@@ -167,12 +180,14 @@ defmodule Tightbeam.GithubAuth do
     end
   end
 
-  defp probe_exit_class({%ErlangError{original: reason}, _stacktrace})
+  defp probe_exit_class({error, stacktrace}) when is_exception(error) and is_list(stacktrace),
+    do: probe_exit_class(error)
+
+  defp probe_exit_class(%ErlangError{original: reason})
        when reason in [:enoent, :eacces, :eperm, :enoexec],
        do: reason
 
-  defp probe_exit_class({%{__exception__: true, __struct__: exception}, _stacktrace}),
-    do: inspect(exception)
+  defp probe_exit_class(error) when is_exception(error), do: inspect(error.__struct__)
 
   defp probe_exit_class(reason) when reason in [:normal, :shutdown, :killed, :timeout],
     do: reason
@@ -190,7 +205,9 @@ defmodule Tightbeam.GithubAuth do
   end
 
   defp git_protocol(env) do
-    case bounded_cmd("gh", ["config", "get", "git_protocol"], env: env) do
+    args = ["-c", ~s(exec "$@" 2>/dev/null), "gh-config", "gh", "config", "get", "git_protocol"]
+
+    case bounded_cmd("/bin/sh", args, env: env) do
       {:ok, {protocol, 0}} ->
         protocol = String.trim(protocol)
         if protocol == "", do: nil, else: protocol

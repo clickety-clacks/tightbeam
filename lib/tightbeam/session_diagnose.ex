@@ -133,11 +133,12 @@ defmodule Tightbeam.SessionDiagnose do
     Logger.warning("Session diagnostic #{operation} stopped (#{caught_class(:exit, reason)})")
   end
 
-  defp caught_class(:exit, {reason, {GenServer, :call, _}})
-       when reason in [:noproc, :timeout, :normal, :shutdown],
+  defp caught_class(:exit, {reason, {GenServer, :call, _}}), do: caught_class(:exit, reason)
+
+  defp caught_class(:exit, reason)
+       when reason in [:killed, :noproc, :timeout, :normal, :shutdown],
        do: "exit/#{reason}"
 
-  defp caught_class(:exit, reason) when reason in [:killed, :shutdown], do: "exit/#{reason}"
   defp caught_class(:exit, {:shutdown, _}), do: "exit/shutdown"
   defp caught_class(kind, _reason), do: kind
 

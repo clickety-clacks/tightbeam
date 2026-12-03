@@ -235,7 +235,7 @@ defmodule Tightbeam.PathNotesTest do
         assert PathNotes.handle_cast({:enqueued, 1}, state) == {:noreply, state}
       end)
 
-    assert lookup_log =~ "could not read enqueued turn (sqlite_error)"
+    assert lookup_log =~ "could not read enqueued turn (MatchError: no such table)"
     refute lookup_log =~ "SELECT sessionKey"
 
     :ok =
@@ -257,10 +257,10 @@ defmodule Tightbeam.PathNotesTest do
                }) == nil
       end)
 
-    assert plan_log =~ "could not be started for enqueued turn (sqlite_error)"
-    assert plan_log =~ "could not be planned for claimed turn (sqlite_error)"
+    assert plan_log =~ "could not be started for enqueued turn (MatchError: no such table)"
+    assert plan_log =~ "could not be planned for claimed turn (MatchError: no such table)"
     refute plan_log =~ "private-fixture"
-    refute plan_log =~ "no such table"
+    refute plan_log =~ "no such table:"
   end
 
   @tag :tmp_dir
