@@ -304,9 +304,15 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
               txn,
               """
               DELETE FROM account_recovery_due WHERE accountId=?1 AND requestedAt<=?2
-                AND EXISTS (SELECT 1 FROM provider_accounts WHERE id=?1 AND rowVersion=?3)
+                AND EXISTS (
+                  SELECT 1 FROM provider_accounts account
+                  LEFT JOIN account_serving serving
+                    ON serving.harness=account.harness AND serving.host=account.host
+                  WHERE account.id=?1 AND account.rowVersion=?3
+                    AND COALESCE(serving.revision,0)=?4
+                )
               """,
-              [account_id, started_at, route["accountVersion"]]
+              [account_id, started_at, route["accountVersion"], route["servingRevision"]]
             )
           end
 

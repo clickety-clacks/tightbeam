@@ -341,6 +341,48 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
   end
 
   @tag provider_accounts: true
+  test "a serving revision change preserves a request through an older check", ctx do
+    load_recovery_policy(ctx)
+    session(ctx.db, @worker, "generic", "build-host")
+    [first, second] = accounts = signed_in_accounts(ctx, "build-host", ["First", "Second"])
+    :ok = configure_switching(ctx, "on")
+    limit_accounts(ctx, accounts)
+    incident = account_hold(ctx, @worker)
+    at = System.system_time(:millisecond)
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, &AccountSelection.request_probe_in_txn(&1, first, at))
+
+    assert [%{"cycle_id" => cycle}] = RecoverySchedule.fire_due(ctx.db, at)
+
+    assert {:ok, [before]} =
+             DB.transaction(ctx.db, fn txn ->
+               hold = Snapshot.harness_health_hold(txn, incident)
+               RecoveryCheck.cycle_routes_in_txn(txn, hold, cycle)
+             end)
+
+    key = start_fixture_account_check(ctx, incident, cycle, before, at)
+    assert {:ok, {:ok, revision}} = ProviderAccounts.use_account(ctx.db, second, before["servingRevision"])
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               RecoveryCheck.record_result_in_txn(txn, incident, cycle, key, "succeeded", nil, at + 1)
+             end)
+
+    assert HarnessProcess.parked?(ctx.db, @park)
+    assert RecoverySchedule.next_due_at(ctx.db) <= at
+
+    assert {:ok, routes} =
+             DB.transaction(ctx.db, fn txn ->
+               hold = Snapshot.harness_health_hold(txn, incident)
+               RecoveryCheck.cycle_routes_in_txn(txn, hold, cycle)
+             end)
+
+    assert %{"accountId" => ^first, "servingRevision" => ^revision} =
+             Enum.find(routes, &(&1["accountId"] == first))
+  end
+
+  @tag provider_accounts: true
   test "off-mode hold and decision name the available manual account", ctx do
     load_recovery_policy(ctx)
     session(ctx.db, @main, "generic", "build-host")

@@ -33,6 +33,10 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
                             WHERE check_row.holdId=schedule.holdId AND check_row.cycleId=schedule.cycleId
                               AND json_extract(check_row.routeJson,'$.accountId')=account.id
                               AND json_extract(check_row.routeJson,'$.accountVersion')=account.rowVersion
+                              AND json_extract(check_row.routeJson,'$.servingRevision')=COALESCE((
+                                SELECT serving.revision FROM account_serving serving
+                                WHERE serving.harness=account.harness AND serving.host=account.host
+                              ),0)
                           )
                         """
 
