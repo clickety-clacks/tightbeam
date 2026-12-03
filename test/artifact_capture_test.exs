@@ -49,4 +49,68 @@ defmodule Tightbeam.ArtifactCaptureTest do
     refute log =~ "private-content"
     refute log =~ "fixture-host"
   end
+
+  test "a failed abort still exits and reports the staging failure it masks" do
+    store = aborting_store()
+    captured = %{content_sha256: nil, content: "private-capture-content"}
+
+    log =
+      capture_log(fn ->
+        assert {:normal, {GenServer, :call, [^store, {:abort, _upload}, _timeout]}} =
+                 catch_exit(ArtifactCapture.promote(store, captured))
+      end)
+
+    assert log =~ "Artifact upload abort failed (normal) after capture failed (eio)"
+    refute log =~ "private-capture-content"
+  end
+
+  test "a failed abort still exits and reports a capture exception it masks" do
+    store = aborting_store()
+    captured = %{content_sha256: nil, private: "private-capture-context"}
+
+    log =
+      capture_log(fn ->
+        assert {:normal, {GenServer, :call, [^store, {:abort, _upload}, _timeout]}} =
+                 catch_exit(ArtifactCapture.promote(store, captured))
+      end)
+
+    assert log =~ "Artifact upload abort failed (normal) after capture failed (KeyError)"
+    refute log =~ "private-capture-context"
+  end
+
+  @tag :tmp_dir
+  test "a successful abort still propagates the capture exception", %{tmp_dir: root} do
+    store = start_supervised!({ArtifactBlobStore, root: root})
+
+    assert_raise KeyError, fn ->
+      ArtifactCapture.promote(store, %{content_sha256: nil})
+    end
+
+    assert :sys.get_state(store).uploads == %{}
+  end
+
+  defp aborting_store do
+    store =
+      spawn(fn ->
+        receive do
+          {:"$gen_call", from, {:begin_upload, _opts}} ->
+            GenServer.reply(from, {:ok, make_ref()})
+        end
+
+        receive do
+          {:"$gen_call", from, {:append, _upload, _bytes}} ->
+            GenServer.reply(from, {:error, :eio})
+
+            receive do
+              {:"$gen_call", _from, {:abort, _upload}} -> :ok
+            end
+
+          {:"$gen_call", _from, {:abort, _upload}} ->
+            :ok
+        end
+      end)
+
+    on_exit(fn -> Process.exit(store, :kill) end)
+    store
+  end
 end

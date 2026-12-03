@@ -68,23 +68,65 @@ defmodule Tightbeam.ArtifactCapture do
           allow_unpinned: params[:allow_unpinned] == true
         )
 
-      try do
-        {result, context} = transfer.(store, upload, context)
+      # Abort on either outcome and keep the primary cause available if cleanup exits.
+      {captured, context, result} =
+        try do
+          {result, context} = transfer.(store, upload, context)
 
-        result =
-          case result do
-            :ok -> ArtifactBlobStore.finish(store, upload)
-            error -> error
-          end
+          result =
+            case result do
+              :ok -> ArtifactBlobStore.finish(store, upload)
+              error -> error
+            end
 
-        {capture_result(result), context}
-      after
-        ArtifactBlobStore.abort(store, upload)
-      end
+          {capture_result(result), context, result}
+        catch
+          kind, reason ->
+            stacktrace = __STACKTRACE__
+            abort_upload(store, upload, {kind, reason})
+            :erlang.raise(kind, reason, stacktrace)
+        end
+
+      abort_upload(store, upload, {:returned, result})
+      {captured, context}
     else
       {capture_result({:error, :invalid_sha256}), context}
     end
   end
+
+  defp abort_upload(store, upload, prior) do
+    ArtifactBlobStore.abort(store, upload)
+  catch
+    kind, reason ->
+      stacktrace = __STACKTRACE__
+
+      Logger.warning(
+        "Artifact upload abort failed (#{caught_class(kind, reason)})#{prior_failure(prior)}"
+      )
+
+      :erlang.raise(kind, reason, stacktrace)
+  end
+
+  defp prior_failure({:returned, {:ok, _result}}), do: ""
+
+  defp prior_failure({:returned, {:error, reason}}),
+    do: " after capture failed (#{capture_error_class(reason)})"
+
+  defp prior_failure({kind, reason}), do: " after capture failed (#{caught_class(kind, reason)})"
+
+  defp caught_class(:error, reason), do: inspect(Exception.normalize(:error, reason).__struct__)
+  defp caught_class(:exit, {reason, {GenServer, :call, _args}}), do: caught_class(:exit, reason)
+
+  defp caught_class(:exit, {error, stacktrace}) when is_exception(error) and is_list(stacktrace),
+    do: inspect(error.__struct__)
+
+  defp caught_class(:exit, {:shutdown, _detail}), do: :shutdown
+
+  defp caught_class(:exit, reason)
+       when reason in [:normal, :noproc, :shutdown, :killed, :timeout],
+       do: reason
+
+  defp caught_class(kind, _reason), do: kind
 
   defp read_request(store, upload, conn) do
     case Plug.Conn.read_body(conn, length: 1024 * 1024, read_length: 64 * 1024) do
@@ -239,42 +281,49 @@ defmodule Tightbeam.ArtifactCapture do
   defp log_masked_staging_error(:ok, _status), do: :ok
 
   defp log_masked_staging_error({:error, reason}, status) do
-    class =
-      case reason do
-        reason
-        when reason in [
-               :artifact_filesystem_capacity_unavailable,
-               :eacces,
-               :ebadf,
-               :edquot,
-               :eexist,
-               :efbig,
-               :eintr,
-               :einval,
-               :eio,
-               :eisdir,
-               :eloop,
-               :emfile,
-               :enametoolong,
-               :enfile,
-               :enoent,
-               :enomem,
-               :enospc,
-               :enotdir,
-               :eperm,
-               :erofs,
-               :estale
-             ] ->
-          reason
-
-        _ ->
-          :unclassified
-      end
-
     Logger.warning(
-      "Remote artifact read exited with status #{status} after staging failed (#{class})"
+      "Remote artifact read exited with status #{status} after staging failed (#{capture_error_class(reason)})"
     )
   end
+
+  defp capture_error_class({:capacity, _capacity}), do: :capacity
+  defp capture_error_class({:sha_mismatch, _expected, _observed}), do: :sha_mismatch
+  defp capture_error_class({:timeout, _duration}), do: :timeout
+
+  defp capture_error_class({:remote_artifact_read_failed, status}) when is_integer(status),
+    do: "remote exit status #{status}"
+
+  defp capture_error_class(reason)
+       when reason in [
+              :artifact_filesystem_capacity_unavailable,
+              :directory_origin,
+              :invalid_content_base64,
+              :not_a_regular_file,
+              :unknown_artifact_host,
+              :eacces,
+              :ebadf,
+              :edquot,
+              :eexist,
+              :efbig,
+              :eintr,
+              :einval,
+              :eio,
+              :eisdir,
+              :eloop,
+              :emfile,
+              :enametoolong,
+              :enfile,
+              :enoent,
+              :enomem,
+              :enospc,
+              :enotdir,
+              :eperm,
+              :erofs,
+              :estale
+            ],
+       do: reason
+
+  defp capture_error_class(_reason), do: :unclassified
 
   defp remote_command([command | args], collect), do: System.cmd(command, args, into: collect)
 
