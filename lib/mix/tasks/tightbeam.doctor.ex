@@ -307,6 +307,14 @@ defmodule Mix.Tasks.Tightbeam.Doctor do
       "it offers #{Enum.join(entry.efforts, "|")}"
   end
 
+  defp harness_auth_check(_catalog, harness, :native_unverified, _base_dir, _host) do
+    unverifiable(
+      "harness_auth:#{harness}",
+      "Native Antigravity sign-in is unverified.",
+      "Check sign-in in the dedicated Antigravity profile."
+    )
+  end
+
   defp harness_auth_check(_catalog, harness, :missing, base_dir, host) do
     auth_check(harness, false, :missing, 0, base_dir, host)
   end
@@ -524,7 +532,10 @@ defmodule Mix.Tasks.Tightbeam.Doctor do
     ErlangError -> nil
   end
 
-  defp local_credential_state(base_dir, provider) do
+  @doc false
+  def local_credential_state(_base_dir, :antigravity), do: :native_unverified
+
+  def local_credential_state(base_dir, provider) do
     host = Placement.local_host_name()
     host_config = %{ssh: nil, base_dir: base_dir, cli_bin: nil}
     target = %{base_dir: base_dir, host_name: host, host_config: host_config}

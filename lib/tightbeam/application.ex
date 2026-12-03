@@ -276,6 +276,9 @@ defmodule Tightbeam.Application do
     %{config | default_harness: chosen.id(), default_model: model}
   end
 
+  # A native profile can be configured without evidence of a current sign-in.
+  defp onboarded_harness?(_base_dir, :antigravity), do: false
+
   # Onboarded == a credential is present on disk for this harness's provider on
   # THIS machine (synchronous read, boot-safe). `kind_at` returns `:none` when
   # no onboarded credential metadata exists for the provider.
