@@ -328,13 +328,25 @@ defmodule Tightbeam.Firehose.RegistryDeclarationTest do
     {:ok, {_module, [imports: imports]}} =
       :beam_lib.chunks(:code.which(Tightbeam.Firehose.Rebuild), [:imports])
 
+    visibility_calls =
+      Enum.filter(imports, &match?({StateVisibility, _name, _arity}, &1)) ++
+        local_calls(StateVisibility)
+
     not_called =
       for {class, row} <- Registry.rows(), row[:rebuild] do
-        # Per-resource admin visibility takes is_admin; the shared check takes
-        # the notice and principal.
-        assert function_exported?(StateVisibility, row.visibility, 1) or
-                 function_exported?(StateVisibility, row.visibility, 4),
-               "#{class}: StateVisibility.#{row.visibility} does not exist"
+        # Each arity a caller uses: the rebuild module calls the shared check,
+        # and StateVisibility calls its per-resource admin predicates itself.
+        arities =
+          for {StateVisibility, name, arity} <- visibility_calls,
+              name == row.visibility,
+              do: arity
+
+        assert arities != [], "#{class}: no caller uses StateVisibility.#{row.visibility}"
+
+        for arity <- arities do
+          assert function_exported?(StateVisibility, row.visibility, arity),
+                 "#{class}: StateVisibility.#{row.visibility}/#{arity} does not exist"
+        end
 
         case for({StateResources, name, arity} <- imports, name == row.query, do: arity) do
           [] ->
@@ -465,6 +477,8 @@ defmodule Tightbeam.Firehose.RegistryDeclarationTest do
           {&put_in(&1, spawned ++ ["op"], "replace"), "session.spawned.op: expected one of"},
           {&put_in(&1, spawned ++ ["snapshotOnly"], false),
            "snapshotOnly: expected true, or omit it"},
+          {&put_in(&1, spawned ++ ["snapshotOnly"], nil),
+           "snapshotOnly: expected true, or omit it"},
           {&put_in(&1, spawned ++ ["extra"], 1), "unknown field(s) extra"},
           {&put_in(&1, sessions ++ ["classes", "Session Spawned"], %{"op" => "upsert"}),
            "not a change-stream class name"},
@@ -484,6 +498,27 @@ defmodule Tightbeam.Firehose.RegistryDeclarationTest do
       assert message =~ reason
     end
   end
+
+  # The module's calls to its own functions, read from its compiled code.
+  defp local_calls(module) do
+    {:beam_file, ^module, _exports, _attributes, _info, functions} =
+      :beam_disasm.file(:code.which(module))
+
+    for {:function, _name, _arity, _entry, instructions} <- functions,
+        instruction <- instructions,
+        call <- calls(instruction, module),
+        uniq: true,
+        do: call
+  end
+
+  defp calls({module, name, arity} = call, module) when is_atom(name) and is_integer(arity),
+    do: [call]
+
+  defp calls(term, module) when is_tuple(term),
+    do: term |> Tuple.to_list() |> Enum.flat_map(&calls(&1, module))
+
+  defp calls(term, module) when is_list(term), do: Enum.flat_map(term, &calls(&1, module))
+  defp calls(_term, _module), do: []
 
   defp parse(document), do: document |> JSON.encode!() |> StateResourceContract.parse()
 end

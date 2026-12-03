@@ -195,7 +195,7 @@ defmodule Tightbeam.StateResourceContract do
                do: :ok,
                else: {:error, "#{path}.op: expected one of #{inspect(@ops)}"}
              ),
-           :ok <- snapshot_only(Map.get(spec, "snapshotOnly"), path),
+           :ok <- snapshot_only(Map.fetch(spec, "snapshotOnly"), path),
            {:ok, rebuild} <- rebuild(Map.get(spec, "rebuild"), "#{path}.rebuild"),
            :ok <- one_rebuild(resource_rebuild, rebuild, path) do
         {:ok,
@@ -211,10 +211,10 @@ defmodule Tightbeam.StateResourceContract do
       do: {:error, "#{path}: expected an object"}
 
     # Only true is written; a class that is not snapshot-only omits the field.
-    defp snapshot_only(nil, _path), do: :ok
-    defp snapshot_only(true, _path), do: :ok
+    defp snapshot_only(:error, _path), do: :ok
+    defp snapshot_only({:ok, true}, _path), do: :ok
 
-    defp snapshot_only(_value, path),
+    defp snapshot_only({:ok, _value}, path),
       do: {:error, "#{path}.snapshotOnly: expected true, or omit it"}
 
     defp one_rebuild(%{}, %{}, path),
