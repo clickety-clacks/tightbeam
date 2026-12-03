@@ -349,9 +349,9 @@ defmodule Tightbeam.HarnessProcess do
   end
 
   @doc "Read and persist identity within an explicit finite deadline."
-  def capture_identity(db, launch_id, timeout_ms \\ 5_000, conn \\ nil)
+  def capture_identity(db, launch_id, timeout_ms \\ 5_000, conn \\ nil, runner \\ nil)
       when is_integer(timeout_ms) and timeout_ms >= 0 do
-    row = fetch!(db, launch_id)
+    row = db |> fetch!(launch_id) |> Map.put(:command_runner, runner)
 
     case await_identity(row, deadline(timeout_ms), conn) do
       {:ok, pid, pgid, boot, token} ->
@@ -1011,9 +1011,9 @@ defmodule Tightbeam.HarnessProcess do
   def reconcile_key(db, key), do: reconcile_key(db, key, :process_tree)
 
   @doc false
-  @spec reconcile_key(DB.server(), tuple(), :process_tree | :credential_replacement) ::
+  @spec reconcile_key(DB.server(), tuple(), :process_tree | :credential_replacement, function() | nil) ::
           :ok | :already_resolved | {:error, term()}
-  def reconcile_key(db, key, cleanup_scope)
+  def reconcile_key(db, key, cleanup_scope, runner \\ nil)
       when cleanup_scope in [:process_tree, :credential_replacement] do
     case latest_unresolved(db, key) do
       nil ->
@@ -1024,18 +1024,22 @@ defmodule Tightbeam.HarnessProcess do
           terminal_state =
             if row.state == "park_requested", do: "closed_gracefully", else: "exited"
 
-          reconcile_row(db, row, terminal_state, cleanup_scope)
+          reconcile_row(db, Map.put(row, :command_runner, runner), terminal_state, cleanup_scope)
         end)
     end
   end
 
   @doc "Settle cleanup after the coordinator observes its current adapter instance die."
-  @spec settle_proven_dead(DB.server(), tuple()) :: :ok | :already_resolved | {:error, term()}
-  def settle_proven_dead(db, key) do
+  @spec settle_proven_dead(DB.server(), tuple(), function() | nil) :: :ok | :already_resolved | {:error, term()}
+  def settle_proven_dead(db, key, runner \\ nil) do
     row = latest_unresolved(db, key)
 
     with_cleanup_fence(db, key_name(key), row, fn ->
-      if row, do: reconcile_row(db, row, "exited"), else: :already_resolved
+      if row do
+        reconcile_row(db, Map.put(row, :command_runner, runner), "exited")
+      else
+        :already_resolved
+      end
     end)
   end
 
@@ -1277,8 +1281,9 @@ defmodule Tightbeam.HarnessProcess do
 
   @doc false
   @spec process_snapshot(row()) :: {:ok, map()} | {:error, term()}
-  def process_snapshot(%{ssh: nil}) do
-    case bounded_command(
+  def process_snapshot(%{ssh: nil} = row) do
+    case run_command(
+           row,
            "ps",
            ["-A", "-o", "pid=", "-o", "pgid=", "-o", "stat="],
            command_timeout_ms()
@@ -1289,8 +1294,9 @@ defmodule Tightbeam.HarnessProcess do
     end
   end
 
-  def process_snapshot(%{ssh: destination}) do
-    case bounded_command(
+  def process_snapshot(%{ssh: destination} = row) do
+    case run_command(
+           row,
            "ssh",
            @ssh_opts ++
              [destination, "ps", "-A", "-o", "pid=", "-o", "pgid=", "-o", "stat="],
@@ -1403,8 +1409,8 @@ defmodule Tightbeam.HarnessProcess do
   # format drift would read live processes as reboot orphans and resolve
   # their fences. A helper that is missing or predates the subcommand answers
   # {:error, _}, and the row keeps its fence — refusal stays the default.
-  def local_boot_identity(%{helper_path: helper}) when is_binary(helper) do
-    case bounded_command(helper, ["boot-identity"], command_timeout_ms()) do
+  def local_boot_identity(%{helper_path: helper} = row) when is_binary(helper) do
+    case run_command(row, helper, ["boot-identity"], command_timeout_ms()) do
       {output, 0} ->
         case String.trim(output) do
           "" -> {:error, :boot_identity_empty}
@@ -1677,8 +1683,9 @@ defmodule Tightbeam.HarnessProcess do
     end
   end
 
-  def read_identity_file(%{ssh: destination, identity_path: path}, timeout_ms) do
-    case bounded_command(
+  def read_identity_file(%{ssh: destination, identity_path: path} = row, timeout_ms) do
+    case run_command(
+           row,
            "ssh",
            @ssh_opts ++ [destination, "cat", "--", shell_quote(path)],
            timeout_ms
@@ -1696,7 +1703,8 @@ defmodule Tightbeam.HarnessProcess do
     do: run_local_group_command(row, timeout_ms)
 
   defp run_group_command(%{ssh: destination} = row, timeout_ms) do
-    bounded_command(
+    run_command(
+      row,
       "ssh",
       @ssh_opts ++
         [
@@ -1713,7 +1721,8 @@ defmodule Tightbeam.HarnessProcess do
     do: run_cursor_group_command(row, timeout_ms, :tracked_group_only)
 
   defp run_tracked_group_command(%{ssh: nil} = row, timeout_ms) do
-    bounded_command(
+    run_command(
+      row,
       row.helper_path,
       ["harness-group", "--tracked-group-only" | group_args(row)],
       timeout_ms
@@ -1721,7 +1730,8 @@ defmodule Tightbeam.HarnessProcess do
   end
 
   defp run_tracked_group_command(%{ssh: destination} = row, timeout_ms) do
-    bounded_command(
+    run_command(
+      row,
       "ssh",
       @ssh_opts ++
         [
@@ -1746,7 +1756,8 @@ defmodule Tightbeam.HarnessProcess do
         :tracked_group_only -> ["--tracked-group-only" | group_args(row)]
       end
 
-    bounded_command(
+    run_command(
+      row,
       "/usr/bin/sudo",
       cursor_sudo_args() ++
         [
@@ -1763,7 +1774,8 @@ defmodule Tightbeam.HarnessProcess do
   end
 
   defp run_local_group_command(row, timeout_ms) do
-    bounded_command(
+    run_command(
+      row,
       row.helper_path,
       ["harness-group" | group_args(row)],
       timeout_ms
@@ -1896,14 +1908,12 @@ defmodule Tightbeam.HarnessProcess do
     |> Path.dirname()
   end
 
-  defp bounded_command(executable, args, timeout_ms) do
-    case Application.get_env(:tightbeam, :harness_process_command_runner_for_test) do
-      runner when is_function(runner, 3) -> runner.(executable, args, timeout_ms)
-      nil -> bounded_command_real(executable, args, timeout_ms)
-    end
+  defp run_command(row, executable, args, timeout_ms) do
+    runner = Map.get(row, :command_runner) || (&bounded_command/3)
+    runner.(executable, args, timeout_ms)
   end
 
-  defp bounded_command_real(executable, args, timeout_ms) do
+  defp bounded_command(executable, args, timeout_ms) do
     # `:spawn_executable` NEVER searches PATH -- it wants a real path and raises
     # `:enoent` for a bare name. Callers pass "ssh", so every remote identity read and
     # every remote `harness-group` failed before it was attempted, and the rescue below
@@ -2167,7 +2177,8 @@ defmodule Tightbeam.HarnessProcess do
 
     result =
       if row.ssh do
-        bounded_command(
+        run_command(
+          row,
           "ssh",
           @ssh_opts ++
             [
@@ -2179,7 +2190,8 @@ defmodule Tightbeam.HarnessProcess do
         )
       else
         if row.harness == "cursor" do
-          bounded_command(
+          run_command(
+            row,
             "/usr/bin/sudo",
             cursor_sudo_args() ++
               [
@@ -2194,7 +2206,7 @@ defmodule Tightbeam.HarnessProcess do
             timeout_ms
           )
         else
-          bounded_command(row.helper_path, ["harness-check" | args], timeout_ms)
+          run_command(row, row.helper_path, ["harness-check" | args], timeout_ms)
         end
       end
 
@@ -2351,8 +2363,9 @@ defmodule Tightbeam.HarnessProcess do
     end)
   end
 
-  def remove_identity(%{ssh: destination, identity_path: path}) do
-    case bounded_command(
+  def remove_identity(%{ssh: destination, identity_path: path} = row) do
+    case run_command(
+           row,
            "ssh",
            @ssh_opts ++
              [

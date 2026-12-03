@@ -293,6 +293,7 @@ defmodule Tightbeam.AdapterCoordinator do
       snapshot_publication: true,
       running_model: Keyword.get(opts, :running_model, Tightbeam.RunningModel),
       db: db,
+      harness_process_runner: Keyword.get(opts, :harness_process_runner),
       park_grace_ms: Keyword.get(opts, :park_grace_ms, 10_000),
       backoff_base_ms: Keyword.get(opts, :backoff_base_ms, 1_000),
       load_soft_cap: Application.get_env(:tightbeam, :adapter_load_soft_cap, 3),
@@ -359,7 +360,7 @@ defmodule Tightbeam.AdapterCoordinator do
       {:ok, pending} ->
         results =
           pending
-          |> start_shutdown_tasks(state.db)
+          |> start_shutdown_tasks(state.db, state.harness_process_runner)
           |> Enum.map(fn {key, process_row, task} ->
             result =
               case Task.yield(task, :infinity) do
@@ -420,7 +421,7 @@ defmodule Tightbeam.AdapterCoordinator do
             budget_exhausted_results(pending)
           else
             pending
-            |> start_shutdown_tasks(state.db)
+            |> start_shutdown_tasks(state.db, state.harness_process_runner)
             |> collect_shutdown_results(
               park_deadline,
               settle_start,
@@ -829,6 +830,7 @@ defmodule Tightbeam.AdapterCoordinator do
     entry = Map.get(state.adapters, key, fresh_entry())
     state = if entry.pid, do: put_adapter(state, key, %{entry | ready: false}), else: state
     db = state.db
+    runner = state.harness_process_runner
     grace = state.park_grace_ms
     %{pid: pid, monitor: monitor, generation: fence_generation} = entry
     generation = previous.generation
@@ -847,10 +849,10 @@ defmodule Tightbeam.AdapterCoordinator do
                  :ok
 
                _ when exited? or reconcile_preflight? ->
-                 Tightbeam.HarnessProcess.reconcile_key(db, key, cleanup_scope)
+                 Tightbeam.HarnessProcess.reconcile_key(db, key, cleanup_scope, runner)
 
                _ ->
-                 Tightbeam.HarnessProcess.park(db, row, cleanup_scope)
+                 Tightbeam.HarnessProcess.park(db, Map.put(row, :command_runner, runner), cleanup_scope)
              end
 
            {key, generation, if(result == :already_resolved, do: :ok, else: result)}
@@ -1033,22 +1035,22 @@ defmodule Tightbeam.AdapterCoordinator do
   # supervisor's 30-second shutdown allowance proportional to the number of
   # adapters, so later keys could never even reach begin_close/2 in a busy
   # gateway shutdown.
-  defp start_shutdown_tasks(pending, db) do
+  defp start_shutdown_tasks(pending, db, runner) do
     Enum.map(pending, fn {key, process_row} ->
       task =
         Task.async(fn ->
-          shutdown_process(db, process_row)
+          shutdown_process(db, process_row, runner)
         end)
 
       {key, process_row, task}
     end)
   end
 
-  defp shutdown_process(_db, :no_launch), do: :ok
+  defp shutdown_process(_db, :no_launch, _runner), do: :ok
 
-  defp shutdown_process(db, row) do
+  defp shutdown_process(db, row, runner) do
     try do
-      Tightbeam.HarnessProcess.park(db, row)
+      Tightbeam.HarnessProcess.park(db, Map.put(row, :command_runner, runner))
     rescue
       error -> {:error, {:exception, error, __STACKTRACE__}}
     catch
@@ -1540,7 +1542,7 @@ defmodule Tightbeam.AdapterCoordinator do
         if absorbed? do
           {:noreply, state}
         else
-          case Tightbeam.HarnessProcess.settle_proven_dead(state.db, key) do
+          case Tightbeam.HarnessProcess.settle_proven_dead(state.db, key, state.harness_process_runner) do
             :ok ->
               :ok
 
@@ -1733,6 +1735,7 @@ defmodule Tightbeam.AdapterCoordinator do
       end
 
     adapter_opts = state.adapter_opts
+    runner = state.harness_process_runner
     adapter_context = state.adapter_context
     db = state.db
 
@@ -1748,7 +1751,8 @@ defmodule Tightbeam.AdapterCoordinator do
 
             case adapter_opts.(key, resolved_context) do
               {:ok, opts} when is_list(opts) ->
-                opts = Keyword.put(opts, :db, db)
+                opts =
+                  opts |> Keyword.put(:db, db) |> Keyword.put_new(:harness_process_runner, runner)
 
                 opts =
                   if Keyword.has_key?(opts, :process_identity_dir),
@@ -1761,7 +1765,8 @@ defmodule Tightbeam.AdapterCoordinator do
                 {:error, refusal}
 
               opts when is_list(opts) ->
-                opts = Keyword.put(opts, :db, db)
+                opts =
+                  opts |> Keyword.put(:db, db) |> Keyword.put_new(:harness_process_runner, runner)
 
                 opts =
                   if Keyword.has_key?(opts, :process_identity_dir),
@@ -1840,7 +1845,7 @@ defmodule Tightbeam.AdapterCoordinator do
         state
       end
 
-    if settle?, do: reconcile_launch_generation(state.db, key, deadline)
+    if settle?, do: reconcile_launch_generation(state.db, key, deadline, state.harness_process_runner)
     state
   end
 
@@ -1861,11 +1866,11 @@ defmodule Tightbeam.AdapterCoordinator do
     Enum.filter(waiters, fn {_monitor, {pid, _tag}} -> Process.alive?(pid) end)
   end
 
-  defp reconcile_launch_generation(db, key, :infinity),
-    do: reconcile_launch_generation(db, key)
+  defp reconcile_launch_generation(db, key, :infinity, runner),
+    do: reconcile_launch_generation(db, key, runner)
 
-  defp reconcile_launch_generation(db, key, deadline) do
-    task = Task.async(fn -> reconcile_launch_generation(db, key) end)
+  defp reconcile_launch_generation(db, key, deadline, runner) do
+    task = Task.async(fn -> reconcile_launch_generation(db, key, runner) end)
 
     case Task.yield(task, max(deadline - System.monotonic_time(:millisecond), 0)) ||
            Task.shutdown(task, :brutal_kill) do
@@ -1879,13 +1884,13 @@ defmodule Tightbeam.AdapterCoordinator do
     end
   end
 
-  defp reconcile_launch_generation(db, key) do
+  defp reconcile_launch_generation(db, key, runner) do
     # Terminating the BEAM adapter proves only that its owner died. The
     # harness-exec process group can outlive that owner, especially while the
     # child is still blocked in initialize. Reconcile the durable launch before
     # starting its authoritative replacement so the old process tree is killed
     # or remains fenced on a loud cleanup failure.
-    case Tightbeam.HarnessProcess.reconcile_key(db, key) do
+    case Tightbeam.HarnessProcess.reconcile_key(db, key, :process_tree, runner) do
       :ok ->
         :ok
 

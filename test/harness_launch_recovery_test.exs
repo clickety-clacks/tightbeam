@@ -112,15 +112,10 @@ defmodule Tightbeam.HarnessLaunchRecoveryTest do
         row.launch_id
       ])
 
-    Application.put_env(:tightbeam, :harness_process_command_runner_for_test, fn _exe,
-                                                                                 _args,
-                                                                                 _timeout ->
-      {:error, :timeout}
-    end)
-
-    on_exit(fn ->
-      Application.delete_env(:tightbeam, :harness_process_command_runner_for_test)
-    end)
+    fake_ssh = Path.join(ctx.tmp, "ssh")
+    File.write!(fake_ssh, "#!/bin/sh\nIFS= read -r _\n")
+    File.chmod!(fake_ssh, 0o755)
+    System.put_env("PATH", ctx.tmp <> ":" <> System.fetch_env!("PATH"))
 
     assert {:pending, :identity_read_timeout} =
              HarnessProcess.capture_identity(ctx.db, row.launch_id, 30)
