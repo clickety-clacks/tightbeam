@@ -9,6 +9,7 @@ defmodule Tightbeam.ArtifactBlobStore do
   @default_budget 64 * @gib
   @default_floor_bytes 100 * @gib
   @default_floor_percent 5
+  @full_notice_interval_ms 24 * 60 * 60 * 1000
 
   def options(base_dir, overrides \\ []) do
     archive = Tightbeam.WorkspaceCleanup.archive_root(%{ssh: nil, base_dir: base_dir})
@@ -75,16 +76,21 @@ defmodule Tightbeam.ArtifactBlobStore do
        floor_bytes: Keyword.get(opts, :floor_bytes, @default_floor_bytes),
        floor_percent: Keyword.get(opts, :floor_percent, @default_floor_percent),
        disk_space: Keyword.get(opts, :disk_space, &disk_space/1),
-       uploads: %{}
+       uploads: %{},
+       db: Keyword.get(opts, :db),
+       clock: Keyword.get(opts, :clock, fn -> System.system_time(:millisecond) end),
+       full_notice: nil
      }}
   end
 
   @impl true
   def handle_call({:begin_upload, opts}, {caller, _}, state) do
+    state = if state.full_notice, do: observe_recovery(state, measure_capacity(state)), else: state
     upload = Process.monitor(caller)
 
     entry = %{
       expected: Keyword.get(opts, :expected_sha),
+      artifact: Keyword.get(opts, :artifact),
       allow_unpinned: Keyword.get(opts, :allow_unpinned, false),
       hash: :crypto.hash_init(:sha256),
       size: 0,
@@ -129,7 +135,10 @@ defmodule Tightbeam.ArtifactBlobStore do
     {:reply, :ok, cleanup(state, upload)}
   end
 
-  def handle_call(:capacity, _from, state), do: {:reply, measure_capacity(state), state}
+  def handle_call(:capacity, _from, state) do
+    result = measure_capacity(state)
+    {:reply, result, observe_recovery(state, result)}
+  end
 
   @impl true
   def handle_info({:DOWN, upload, :process, _, _}, state), do: {:noreply, cleanup(state, upload)}
@@ -273,11 +282,14 @@ defmodule Tightbeam.ArtifactBlobStore do
   defp no_capacity(state, entry, digest) do
     {state, entry} = discard_stage(state, entry)
 
+    capacity = measure_capacity(state)
+    state = notify_full(state, entry, digest, capacity)
+
     result =
       if entry.allow_unpinned do
         {:ok, %{pin(entry, digest) | custody: "unpinned"}}
       else
-        case measure_capacity(state) do
+        case capacity do
           {:ok, capacity} -> {:error, {:capacity, capacity}}
           error -> error
         end
@@ -285,6 +297,67 @@ defmodule Tightbeam.ArtifactBlobStore do
 
     {result, state, entry}
   end
+
+  defp observe_recovery(%{full_notice: %{size: size}} = state, {:ok, capacity}) do
+    if capacity.used_bytes + capacity.staged_bytes + size <= capacity.effective_limit_bytes and
+         capacity.free_bytes > capacity.free_floor_bytes,
+      do: %{state | full_notice: nil},
+      else: state
+  end
+
+  defp observe_recovery(state, _capacity), do: state
+
+  defp notify_full(%{db: nil} = state, _entry, _digest, _capacity), do: state
+
+  defp notify_full(state, entry, digest, {:ok, capacity}) do
+    at = state.clock.()
+
+    if is_nil(state.full_notice) or at - state.full_notice.at >= @full_notice_interval_ms do
+      artifact = entry.artifact || "sha256:" <> digest
+
+      prompt =
+        "Artifact content capture refused: #{artifact} (#{entry.size} bytes). " <>
+          "Artifact store full: used #{capacity.used_bytes} bytes versus effective limit " <>
+          "#{capacity.effective_limit_bytes} bytes; volume free #{capacity.free_bytes} bytes " <>
+          "versus floor #{capacity.free_floor_bytes} bytes. " <>
+          "Free space, move data to a second drive, or, with the user's yes, adjust " <>
+          "TIGHTBEAM_ARTIFACT_BLOB_BUDGET_BYTES / TIGHTBEAM_ARTIFACT_BLOB_FREE_FLOOR_BYTES / " <>
+          "TIGHTBEAM_ARTIFACT_BLOB_FREE_FLOOR_PERCENT. Raising the budget allows more blobs; " <>
+          "lowering the free floor permits using more of the volume."
+
+      {:ok, sent?} =
+        Tightbeam.DB.transaction(state.db, fn txn ->
+          # Same user-contact Main selection as the instance-wide auth blocker notice.
+          case Tightbeam.DB.Txn.q(txn, """
+               SELECT sessionKey,ownerUserId FROM sessions
+               WHERE kind='main' AND state='active'
+               ORDER BY ownerUserId,sessionKey LIMIT 1
+               """) do
+            [[key, owner]] ->
+              Tightbeam.Wakes.schedule_in_txn(txn, %{
+                session_key: key,
+                owner_user_id: owner,
+                origin: "process:tightbeam",
+                prompt: prompt,
+                due_at: at,
+                class: "blocker"
+              })
+
+              true
+
+            [] ->
+              Logger.warning(prompt <> " No active Main session available.")
+              false
+          end
+        end)
+
+      if sent?, do: %{state | full_notice: %{at: at, size: entry.size}}, else: state
+    else
+      state
+    end
+  end
+
+  defp notify_full(state, _entry, _digest, _capacity), do: state
 
   defp pin(entry, digest), do: %{custody: "pinned", sha256: digest, size: entry.size}
 

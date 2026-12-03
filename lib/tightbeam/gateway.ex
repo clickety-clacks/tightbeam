@@ -162,6 +162,7 @@ defmodule Tightbeam.Gateway do
     # root admitted. `served_snapshot/4` uses it to read session-scoped state.
     blob_options =
       Tightbeam.ArtifactBlobStore.options(config.base_dir, config[:artifact_blob_options] || [])
+      |> Keyword.put(:db, db)
 
     config =
       Map.merge(config, %{

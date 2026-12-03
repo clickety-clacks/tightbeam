@@ -20,6 +20,67 @@ defmodule Tightbeam.ArtifactBlobStoreTest do
     %{store: store, root: root}
   end
 
+  test "full store wakes Main once, repeats after 24 hours, and rearms after recovery", ctx do
+    db = start_supervised!({Tightbeam.DB, path: ":memory:", name: :blob_notice_test})
+    :ok = ensure_all_schemas(db)
+    main = ensure_main_session(db, "owner-a")
+    {:ok, controls} = Agent.start_link(fn -> %{at: 1_000, free: 200} end)
+    on_exit(fn -> if Process.alive?(controls), do: Agent.stop(controls) end)
+
+    store =
+      start_supervised!(
+        {Store,
+         name: nil,
+         root: Path.join(ctx.root, "notices"),
+         db: db,
+         budget_bytes: 64,
+         floor_bytes: 100,
+         floor_percent: 10,
+         clock: fn -> Agent.get(controls, & &1.at) end,
+         disk_space: fn _ -> {:ok, 2_000, Agent.get(controls, & &1.free)} end},
+        id: :notice_store
+      )
+
+    refuse = fn ->
+      {:ok, upload} = Store.begin_upload(store, artifact: "Capacity specimen")
+      assert :ok = Store.append(store, upload, "larger")
+      assert {:error, {:capacity, _}} = Store.finish(store, upload)
+    end
+
+    notices = fn ->
+      {:ok, rows} =
+        Tightbeam.DB.query(db, "SELECT sessionKey,prompt,class FROM wakes ORDER BY createdAt")
+      rows
+    end
+
+    refuse.()
+    assert [[key, prompt, "blocker"]] = notices.()
+    assert key == main.session_key
+    assert prompt =~ "Capacity specimen (6 bytes)"
+    assert prompt =~ "used 0 bytes versus effective limit 0 bytes"
+    assert prompt =~ "volume free 200 bytes versus floor 200 bytes"
+    assert prompt =~ "second drive"
+    assert prompt =~ "with the user's yes"
+    assert prompt =~ "TIGHTBEAM_ARTIFACT_BLOB_BUDGET_BYTES"
+    assert prompt =~ "TIGHTBEAM_ARTIFACT_BLOB_FREE_FLOOR_BYTES"
+    assert prompt =~ "TIGHTBEAM_ARTIFACT_BLOB_FREE_FLOOR_PERCENT"
+
+    refuse.()
+    assert length(notices.()) == 1
+    Agent.update(controls, &%{&1 | at: &1.at + 24 * 60 * 60 * 1000 - 1})
+    refuse.()
+    assert length(notices.()) == 1
+    Agent.update(controls, &%{&1 | at: &1.at + 1})
+    refuse.()
+    assert length(notices.()) == 2
+
+    Agent.update(controls, &%{&1 | free: 1_000})
+    assert {:ok, %{effective_limit_bytes: 64}} = Store.capacity(store)
+    Agent.update(controls, &%{&1 | free: 200})
+    refuse.()
+    assert length(notices.()) == 3
+  end
+
   test "one digest occupies the store once and can be reused at capacity", ctx do
     {:ok, first} = Store.begin_upload(ctx.store)
     assert :ok = Store.append(ctx.store, first, "fo")

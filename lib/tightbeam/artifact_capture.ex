@@ -65,6 +65,7 @@ defmodule Tightbeam.ArtifactCapture do
       {:ok, upload} =
         ArtifactBlobStore.begin_upload(store,
           expected_sha: expected && String.downcase(expected),
+          artifact: params[:artifact_id] || params[:title],
           allow_unpinned: params[:allow_unpinned] == true
         )
 
