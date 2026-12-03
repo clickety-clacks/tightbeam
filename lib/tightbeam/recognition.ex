@@ -138,8 +138,7 @@ defmodule Tightbeam.Recognition do
          end) do
       {:ok, :ok} ->
         Enum.each(Tightbeam.Schema.recognition_data_format_upgrades(), fn step ->
-          {module, function} = step.transformation
-          :ok = apply(module, function, [db, in_memory?, step])
+          :ok = apply(__MODULE__, step.transformation, [db, in_memory?, step])
         end)
 
       {:error, error} ->

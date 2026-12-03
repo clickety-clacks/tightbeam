@@ -163,7 +163,7 @@ defmodule Tightbeam.SchemaUpgradeRegistryTest do
       predecessor: predecessor,
       target: target,
       phase: :upgrade,
-      transformation: {Schema, :qualify_guard_stamp!},
+      transformation: :qualify_guard_stamp!,
       previous_release: :refuses_to_start
     }
   end

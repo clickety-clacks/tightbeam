@@ -7,6 +7,7 @@ defmodule Tightbeam.Schema.UpgradeRegistry do
   A step may also take a named domain unconditionally when it declares that
   the previous release still starts on its target, and explains the domain.
   Registered transitions in each domain form one chain from a declared root.
+  A transformation names a callback supplied by the module that runs the phase.
 
   Each step declares how the previous release behaves on its target. That is
   documentation for rollback review and does not affect boot.
@@ -27,7 +28,7 @@ defmodule Tightbeam.Schema.UpgradeRegistry do
       predecessor: :format_1,
       target: "pending-recognition-data-format/v1",
       phase: :recognition_data_format,
-      transformation: {Tightbeam.Recognition, :apply_data_format_upgrade},
+      transformation: :apply_data_format_upgrade,
       previous_release:
         {:starts, "The previous release marks a pending new-format row failed after five reads."}
     },
@@ -131,14 +132,13 @@ defmodule Tightbeam.Schema.UpgradeRegistry do
            predecessor: predecessor,
            target: target,
            phase: phase,
-           transformation: {module, function},
+           transformation: transformation,
            previous_release: previous_release
          } = step
        )
        when is_atom(id) and not is_nil(id) and is_atom(domain) and not is_nil(domain) and
               not is_nil(predecessor) and not is_nil(target) and is_atom(phase) and
-              not is_nil(phase) and is_atom(module) and not is_nil(module) and is_atom(function) and
-              not is_nil(function) do
+              not is_nil(phase) and is_atom(transformation) and not is_nil(transformation) do
     validate_domain!(step)
     validate_previous_release!(domain, previous_release)
   end
