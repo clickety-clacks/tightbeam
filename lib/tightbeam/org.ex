@@ -917,7 +917,7 @@ defmodule Tightbeam.Org do
       rescue
         error in JSON.DecodeError ->
           Logger.warning(
-            "session unavailable: invalid overrides (#{JSON.DecodeError}): " <>
+            "session #{hd(row)} unavailable: invalid overrides (#{JSON.DecodeError}): " <>
               "#{overrides_decode_detail(error.message)} at byte offset #{error.offset}"
           )
 
