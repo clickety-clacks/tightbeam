@@ -8,7 +8,8 @@ defmodule Tightbeam.Recognition.Kinds do
 
   @kinds Map.merge(
            %{
-             "row-commit-effects" => Tightbeam.Recognition.RowCommitEffects
+             "row-commit-effects" => Tightbeam.Recognition.RowCommitEffects,
+             "filing-remedy" => Tightbeam.FilingRemedy
            },
            # Test builds add scripted kinds; release builds compile none.
            Application.compile_env(:tightbeam, :test_recognition_kinds, %{})
@@ -25,8 +26,23 @@ defmodule Tightbeam.Recognition.Kinds do
         do: module.kind()
 
     case is_binary(kind) and fetch(kind) do
-      {:ok, ^module} -> module
-      _ -> raise ArgumentError, "#{inspect(module)} is not a registered follow-up kind"
+      {:ok, ^module} ->
+        # Exactly one way to carry the work out, so replay never has to choose.
+        if function_exported?(module, :replay, 3) == outside_transaction?(module),
+          do:
+            raise(
+              ArgumentError,
+              "#{inspect(module)} must define exactly one of replay/3 or run/4"
+            )
+
+        module
+
+      _ ->
+        raise ArgumentError, "#{inspect(module)} is not a registered follow-up kind"
     end
   end
+
+  @doc "Whether a loaded handler carries its work out outside a transaction."
+  @spec outside_transaction?(module()) :: boolean()
+  def outside_transaction?(module) when is_atom(module), do: function_exported?(module, :run, 4)
 end

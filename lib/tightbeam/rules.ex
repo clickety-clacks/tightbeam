@@ -890,6 +890,49 @@ defmodule Tightbeam.Rules do
     |> Enum.flat_map(&evaluate_row_transition_in_txn(txn, &1))
   end
 
+  @doc """
+  A stable, source-qualified selector for a row-commit remedy statute, as plain
+  data. A saved rule is named by its role and name, without its revision; a
+  statute from installed law by its owner and name. A filing remedy owed
+  earlier stores this and resolves it with `row_commit_remedy/3` when it runs.
+  """
+  @spec remedy_selector(map()) :: map()
+  def remedy_selector(%{saved_rule: %{role: role, name: name}}),
+    do: %{"source" => "saved", "role" => role, "name" => name}
+
+  def remedy_selector(%{owner: owner, name: name}),
+    do: %{"source" => "identity", "owner" => owner_label(owner), "name" => name}
+
+  @doc """
+  The installed row-commit remedy statute a selector names, if it covers the
+  verb, or nil. Only that exact source is searched: another statute that shares
+  the name, from another role or source, never answers for it. A withdrawn
+  saved rule, or saved rules while `subtree_rules` is off, resolve to nil.
+  """
+  @spec row_commit_remedy(DB.server(), map(), String.t()) :: map() | nil
+  def row_commit_remedy(db, %{"source" => "saved", "role" => role, "name" => name}, verb)
+      when is_binary(role) and is_binary(name) and is_binary(verb) do
+    Tightbeam.SavedRules.compiled(db, "rule", verb)
+    |> Enum.find(fn rule ->
+      match?(%{saved_rule: %{role: ^role, name: ^name}}, rule) and remedy_for?(rule, verb)
+    end)
+  end
+
+  def row_commit_remedy(_db, %{"source" => "identity", "owner" => owner, "name" => name}, verb)
+      when is_binary(owner) and is_binary(name) and is_binary(verb) do
+    :persistent_term.get(@persist_key, [])
+    |> Enum.find(fn rule ->
+      not Map.has_key?(rule, :saved_rule) and owner_label(rule.owner) == owner and
+        rule.name == name and remedy_for?(rule, verb)
+    end)
+  end
+
+  defp remedy_for?(rule, verb),
+    do: verb in rule.verbs and "row-commit" in rule.edges and rule.effect == "remedy"
+
+  defp owner_label(:substrate), do: "substrate"
+  defp owner_label({:kungfu, bundle}) when is_binary(bundle), do: "kungfu:" <> bundle
+
   @doc "Resolve a validated notice against the same transaction snapshot as its rule."
   @spec resolve_notice_in_txn(DB.Txn.t(), map(), map()) :: {:ok, map()} | {:error, term()}
   def resolve_notice_in_txn(%DB.Txn{} = txn, rule, call) do
@@ -2225,7 +2268,11 @@ defmodule Tightbeam.Rules do
         rule =
           validate_rule!(path, 1, definition, verbs, base_dir, snapshot.revision, :substrate, [])
 
-        %{rule | name: "#{name}@#{revision || hash}"}
+        # The saved role and name identify the statute across revisions.
+        Map.merge(rule, %{
+          name: "#{name}@#{revision || hash}",
+          saved_rule: %{role: role, name: short_name}
+        })
 
       kind when kind in ["reaction", "reminder"] ->
         family = "#{name}@#{revision || hash}"
