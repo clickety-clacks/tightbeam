@@ -476,7 +476,7 @@ defmodule Tightbeam.AdapterCoordinator do
   end
 
   def handle_call({:ready_adapter, key}, _from, state) do
-    park_error = explicit_pi_park_error(key, state.db)
+    park_error = parent_park_error(key, state.db)
     entry = Map.get(state.adapters, key, fresh_entry())
 
     result =
