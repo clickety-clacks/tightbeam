@@ -21,19 +21,19 @@ defmodule Tightbeam.CodexCliSelectionTest do
       target = target(adapter, dir, env)
 
       assert {:ok, %{bin: ^selected, version: "codex-cli " <> ^version}} = Codex.probe_cli(target)
-      assert File.read!(marker) == selected <> "\n--version"
+      assert JSON.decode!(File.read!(marker)) == [selected, "--version"]
 
       File.rm!(marker)
       [command | args] = CodexCli.launch_command(adapter, false, override == "")
       assert System.cmd(command, args, env: env) == {"", 0}
-      assert File.read!(marker) == selected <> "\napp-server"
+      assert JSON.decode!(File.read!(marker)) == [selected, "app-server"]
 
       # SSH joins these words and lets the target shell parse them.
       File.rm!(marker)
       remote = Enum.join(CodexCli.launch_command(adapter, true), " ")
       remote = if override == "", do: "CODEX_PATH='' " <> remote, else: remote
       assert System.cmd("/bin/sh", ["-c", remote], env: env) == {"", 0}
-      assert File.read!(marker) == selected <> "\napp-server"
+      assert JSON.decode!(File.read!(marker)) == [selected, "app-server"]
       File.rm!(marker)
     end
 
@@ -71,7 +71,7 @@ defmodule Tightbeam.CodexCliSelectionTest do
              Codex.probe_cli(target(adapter, dir, env))
 
     assert File.read!(version_calls) == native <> "\n"
-    assert File.read!(marker) == native <> "\n--version"
+    assert JSON.decode!(File.read!(marker)) == [native, "--version"]
   end
 
   @tag :tmp_dir
@@ -89,18 +89,49 @@ defmodule Tightbeam.CodexCliSelectionTest do
       target
       | run: fn argv ->
           [script | _] = Enum.reverse(argv)
-          send(test_pid, {:probe_script, script})
+          send(test_pid, {:probe_script, script, System.monotonic_time(:millisecond)})
           target.run.(argv)
         end
     }
 
+    started_at = System.monotonic_time(:millisecond)
     assert {:ok, %{bin: ^bundle, version: "codex-cli 0.200.0"}} = Codex.probe_cli(probe)
-    assert File.read!(marker) == bundle <> "\n--version"
-    assert_received {:probe_script, discovery}
+    assert JSON.decode!(File.read!(marker)) == [bundle, "--version"]
+    assert_received {:probe_script, discovery, _}
     assert discovery =~ "tightbeam_codex_discovery_timeout=1200"
-    assert_received {:probe_script, fallback}
-    assert [_, timeout] = Regex.run(~r/ report-path (\d+)$/m, fallback)
-    assert String.to_integer(timeout) in 850..1_200
+    assert_received {:probe_script, fallback, entered_at}
+
+    # Time consumed before the fallback runner starts bounds how much could
+    # already have elapsed when its child timeout was computed.
+    minimum = min(1_200, max(2_000 - (entered_at - started_at) - 200, 1))
+    assert bundle_timeout!(fallback) in minimum..1_200
+  end
+
+  test "late discovery reduces the bundled version allowance within the same budget" do
+    test_pid = self()
+    discovery_delay = 900
+
+    probe = %{
+      cwd: File.cwd!(),
+      timeout: 2_000,
+      run: fn argv ->
+        [script | _] = Enum.reverse(argv)
+
+        if String.contains?(script, "tightbeam_codex_discovery_timeout=1200") do
+          Process.sleep(discovery_delay)
+          {"", 125}
+        else
+          send(test_pid, {:fallback_script, script})
+          {"/fixture/bundle\ncodex-cli 0.200.0\n", 0}
+        end
+      end
+    }
+
+    assert {:ok, %{bin: "/fixture/bundle", version: "codex-cli 0.200.0"}} =
+             CodexCli.probe("/fixture/adapter", probe, [])
+
+    assert_received {:fallback_script, fallback}
+    assert bundle_timeout!(fallback) in 1..(2_000 - discovery_delay - 200)
   end
 
   @tag :tmp_dir
@@ -123,7 +154,7 @@ defmodule Tightbeam.CodexCliSelectionTest do
     assert {:ok, %{bin: ^bundle, version: "codex-cli 0.200.0"}} =
              Codex.probe_cli(target(adapter, dir, stalled_path))
 
-    assert File.read!(marker) == bundle <> "\n--version"
+    assert JSON.decode!(File.read!(marker)) == [bundle, "--version"]
 
     stalled_bundle =
       stalled_path
@@ -202,13 +233,13 @@ defmodule Tightbeam.CodexCliSelectionTest do
       assert {:ok, [%{family: "gpt-6-astra"}]} =
                Codex.fetch_catalog(Map.put(state, :credential_kind, :api_key))
 
-      assert File.read!(marker) == selected <> "\napp-server"
+      assert JSON.decode!(File.read!(marker)) == [selected, "app-server"]
     end
 
     assert {:ok, [%{family: "gpt-6-astra"}]} =
              Codex.fetch_catalog(Map.put(state, :credential_kind, :subscription))
 
-    assert File.read!(marker) == bundle <> "\n--version"
+    assert JSON.decode!(File.read!(marker)) == [bundle, "--version"]
     assert File.read!(request) =~ "client_version=0.200.0"
   end
 
@@ -221,6 +252,11 @@ defmodule Tightbeam.CodexCliSelectionTest do
 
     assert {:error, {:exec_failed, "could not execute the selected Codex CLI"}} =
              CodexCli.probe("/unused/adapter", probe, [])
+  end
+
+  defp bundle_timeout!(script) do
+    assert [_, timeout] = Regex.run(~r/ report-path (\d+)$/m, script)
+    String.to_integer(timeout)
   end
 
   defp target(adapter, cwd, env, timeout \\ 5_000) do
@@ -278,7 +314,8 @@ defmodule Tightbeam.CodexCliSelectionTest do
     ~S"""
     const fs = require("node:fs");
     const arg = process.argv[2];
-    fs.writeFileSync(process.env.CODEX_MARKER, fs.realpathSync(process.argv[1]) + "\n" + arg);
+    fs.writeFileSync(process.env.CODEX_MARKER,
+      JSON.stringify([fs.realpathSync(process.argv[1]), ...process.argv.slice(2)]));
     if (arg === "--version") {
       if (process.env.CODEX_VERSION_CALLS)
         fs.appendFileSync(process.env.CODEX_VERSION_CALLS, fs.realpathSync(process.argv[1]) + "\n");
