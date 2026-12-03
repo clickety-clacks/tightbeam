@@ -109,7 +109,7 @@ if config_env() != :test do
     _ -> raise ArgumentError, "TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED must be 1, true, 0, or false"
   end
 
-  if value = System.get_env("TIGHTBEAM_BASE_DIR") do
+  if value = Tightbeam.BaseDir.runtime_override() do
     config :tightbeam, :base_dir, value
   end
 
@@ -148,13 +148,8 @@ if config_env() != :test do
 
   # The default selection is FIELDS, not one packed string: a packed default is one
   # vendor collision away from reading a context variant as a reasoning level.
-  if value = System.get_env("TIGHTBEAM_DEFAULT_MODEL") do
-    config :tightbeam,
-           :default_model,
-           Tightbeam.Model.new(value,
-             effort: System.get_env("TIGHTBEAM_DEFAULT_EFFORT"),
-             context: System.get_env("TIGHTBEAM_DEFAULT_CONTEXT")
-           )
+  if model = Tightbeam.Model.default_from_env() do
+    config :tightbeam, :default_model, model
   end
 
   if value = System.get_env("TIGHTBEAM_WAKE_TICK_MS") do

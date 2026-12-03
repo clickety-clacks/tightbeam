@@ -6,7 +6,7 @@ defmodule Tightbeam.RulePreflight do
 
   @doc false
   def run do
-    base_dir = System.fetch_env!("TIGHTBEAM_BASE_DIR")
+    base_dir = Tightbeam.BaseDir.required_override!()
 
     mode =
       case System.get_env("TIGHTBEAM_RULE_PREFLIGHT_DB") do

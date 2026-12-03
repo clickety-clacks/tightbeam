@@ -9,8 +9,6 @@ defmodule Mix.Tasks.Tightbeam.Doctor do
 
   @shortdoc "Check inference-free Tightbeam bootstrap readiness"
 
-  @default_model Tightbeam.Model.new("claude-sonnet-5", effort: "medium")
-
   @impl Mix.Task
   def run(args) do
     {options, positional, invalid} =
@@ -20,7 +18,7 @@ defmodule Mix.Tasks.Tightbeam.Doctor do
       Mix.raise("usage: mix tightbeam.doctor [--base-dir DIR] [--json]")
     end
 
-    base_dir = options[:base_dir] || Diff.base_dir()
+    base_dir = Tightbeam.BaseDir.resolve(options[:base_dir])
     terminal_incidents = TerminalCredentialFailure.readonly_views(base_dir)
 
     terminal_by_key =
@@ -30,14 +28,22 @@ defmodule Mix.Tasks.Tightbeam.Doctor do
 
     catalog = Diff.fetch_live(base_dir, terminal_incidents: terminal_by_key)
 
-    # Invariant: resolve bootstrap config from ENV first (mirroring runtime.exs)
-    # because a standalone mix task does not evaluate runtime.exs.
+    probe_config = %{base_dir: base_dir, cwd: Application.get_env(:tightbeam, :cwd, File.cwd!())}
+
+    installed =
+      for module <- Tightbeam.Harness.all(),
+          match?(
+            {:ok, _},
+            Placement.harness_binary_probe(module.id(), probe_config, boot?: true)
+          ),
+          do: module.id()
+
+    defaults = boot_defaults(base_dir, installed)
+
     inputs = [
       base_dir: base_dir,
-      default_model: default_model_setting(),
-      default_harness:
-        System.get_env("TIGHTBEAM_DEFAULT_HARNESS") ||
-          Tightbeam.Harness.default().wire_name(),
+      default_model: defaults.default_model,
+      default_harness: Tightbeam.Harness.module!(defaults.default_harness).wire_name(),
       advertised_url:
         System.get_env("TIGHTBEAM_ADVERTISED_URL") ||
           Application.get_env(:tightbeam, :advertised_url),
@@ -644,19 +650,22 @@ defmodule Mix.Tasks.Tightbeam.Doctor do
     check("hosts_registered", ok, detail, "Register a host.")
   end
 
-  # The default selection reaches this task as fields — three env vars, or the
-  # configured struct, or the built-in default. Nothing here parses a ref.
-  defp default_model_setting do
-    case System.get_env("TIGHTBEAM_DEFAULT_MODEL") do
-      family when is_binary(family) ->
-        Model.new(family,
-          effort: System.get_env("TIGHTBEAM_DEFAULT_EFFORT"),
-          context: System.get_env("TIGHTBEAM_DEFAULT_CONTEXT")
-        )
+  @doc false
+  def boot_defaults(base_dir, installed) do
+    # Standalone Mix tasks can run without runtime.exs having supplied these settings.
+    harness =
+      System.get_env("TIGHTBEAM_DEFAULT_HARNESS") ||
+        Application.get_env(:tightbeam, :default_harness)
 
-      nil ->
-        Application.get_env(:tightbeam, :default_model) || @default_model
-    end
+    model = Model.default_from_env() || Application.get_env(:tightbeam, :default_model)
+
+    Tightbeam.Application.apply_installed_defaults(
+      %{base_dir: base_dir, default_harness: nil, default_model: nil},
+      installed,
+      harness: harness,
+      model: model,
+      log?: false
+    )
   end
 
   # An unlistable identity directory is not a missing one; keep the reason.

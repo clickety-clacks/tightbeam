@@ -47,6 +47,52 @@ defmodule Tightbeam.BaseDirTest do
     assert BaseDir.default() == Path.join(System.user_home!(), ".tightbeam")
   end
 
+  test "server configuration and standalone tools preserve their own precedence" do
+    original_release = System.get_env("RELEASE_ROOT")
+    original_config = Application.fetch_env(:tightbeam, :base_dir)
+
+    on_exit(fn ->
+      set_env("RELEASE_ROOT", original_release)
+
+      case original_config do
+        {:ok, base} -> Application.put_env(:tightbeam, :base_dir, base)
+        :error -> Application.delete_env(:tightbeam, :base_dir)
+      end
+    end)
+
+    for base <- [nil, "", "/fixture/base"],
+        home <- [nil, "", "/fixture/home"],
+        release <- [nil, "/fixture/release"],
+        configured <- [nil, "/fixture/configured"] do
+      set_env("TIGHTBEAM_BASE_DIR", base)
+      set_env("TIGHTBEAM_HOME", home)
+      set_env("RELEASE_ROOT", release)
+
+      runtime = Config.Reader.read!("config/runtime.exs", env: :prod, target: :host)
+      override = get_in(runtime, [:tightbeam, :base_dir])
+      assert override == base
+
+      if selected = override || configured,
+        do: Application.put_env(:tightbeam, :base_dir, selected),
+        else: Application.delete_env(:tightbeam, :base_dir)
+
+      assert BaseDir.configured() == (base || configured || BaseDir.default())
+
+      for explicit <- [nil, "", "/fixture/explicit"] do
+        assert BaseDir.resolve(explicit) == (explicit || base || home || BaseDir.default())
+      end
+
+      if base do
+        assert BaseDir.required_override!() == base
+      else
+        assert_raise System.EnvError, fn -> BaseDir.required_override!() end
+      end
+    end
+  end
+
+  defp set_env(name, nil), do: System.delete_env(name)
+  defp set_env(name, value), do: System.put_env(name, value)
+
   test "exactly ONE resolver exists — the actual invariant" do
     # The defect was not one wrong lookup: it was four independent resolvers that
     # disagreed, so asserting any single one behaves correctly would not have caught
@@ -63,13 +109,15 @@ defmodule Tightbeam.BaseDirTest do
     # where it can see — `cli/src/base_dir.rs`, `exactly_one_resolver_exists_in_the_cli`
     # — and both halves must agree on precedence, empty strings included.
     readers =
-      Path.wildcard("lib/**/*.ex")
+      (Path.wildcard("lib/**/*.ex") ++ ["config/runtime.exs"])
       |> Enum.reject(&(Path.basename(&1) == "base_dir.ex"))
       |> Enum.filter(fn file ->
         source = File.read!(file)
 
-        String.contains?(source, ~s|get_env("TIGHTBEAM_BASE_DIR")|) or
-          String.contains?(source, ~s|get_env("TIGHTBEAM_HOME")|)
+        Enum.any?(["TIGHTBEAM_BASE_DIR", "TIGHTBEAM_HOME"], fn name ->
+          String.contains?(source, ~s|get_env("#{name}")|) or
+            String.contains?(source, ~s|fetch_env!("#{name}")|)
+        end)
       end)
 
     assert readers == [],

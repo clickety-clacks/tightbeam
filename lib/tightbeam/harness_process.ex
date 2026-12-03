@@ -875,7 +875,7 @@ defmodule Tightbeam.HarnessProcess do
       when is_map(filters) and is_integer(limit) and limit > 0 do
     {where, params} = rest_collection_filters(filters)
 
-    case DB.transaction(db, fn txn ->
+    case DB.read_transaction(db, fn txn ->
            query = fn sql, query_params -> DB.Txn.q(txn, sql, query_params) end
 
            page =
@@ -900,7 +900,7 @@ defmodule Tightbeam.HarnessProcess do
            }
          end) do
       {:ok, page} -> page
-      {:error, error} -> raise error
+      {:error, error} -> DB.raise_read_error!(error)
     end
   end
 

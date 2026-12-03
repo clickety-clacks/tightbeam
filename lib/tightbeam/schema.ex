@@ -4418,15 +4418,19 @@ defmodule Tightbeam.Schema do
     UNIQUE (rootWakeId, attempt)
   );
   """
-  @wake_retry_source_scoped_ddl @wake_retry_previous_ddl
-                                |> String.replace(
-                                  "sourceTurnSeq INTEGER UNIQUE",
-                                  "sourceTurnSeq INTEGER"
-                                )
-                                |> String.replace(
-                                  "UNIQUE (rootWakeId, attempt)",
-                                  "UNIQUE (rootWakeId, attempt), UNIQUE (rootWakeId, sourceTurnSeq)"
-                                )
+  @wake_retry_source_scoped_ddl """
+  CREATE TABLE wake_retry_attempts (
+    wakeId TEXT PRIMARY KEY REFERENCES wakes(wakeId),
+    rootWakeId TEXT NOT NULL REFERENCES wakes(wakeId),
+    predecessorWakeId TEXT UNIQUE REFERENCES wakes(wakeId),
+    attempt INTEGER NOT NULL CHECK (attempt >= 0),
+    sourceTurnSeq INTEGER REFERENCES turns(seq),
+    outcome TEXT NOT NULL CHECK (outcome IN ('pending','failed','acted','canceled')),
+    retryWakeId TEXT UNIQUE REFERENCES wakes(wakeId),
+    observedAt INTEGER NOT NULL,
+    UNIQUE (rootWakeId, attempt), UNIQUE (rootWakeId, sourceTurnSeq)
+  );
+  """
   @wake_retry_root_index_ddl "CREATE INDEX wake_retry_root ON wake_retry_attempts (rootWakeId, attempt)"
 
   # A failed carrier is one invocation of several independent semantic sources.
