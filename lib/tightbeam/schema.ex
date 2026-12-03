@@ -3709,6 +3709,12 @@ defmodule Tightbeam.Schema do
        CREATE INDEX IF NOT EXISTS lifecycle_events_subject_kind
        ON lifecycle_events(subject, kind)
        """},
+      {"lifecycle_events_custody_kind_id",
+       """
+       CREATE INDEX IF NOT EXISTS lifecycle_events_custody_kind_id
+       ON lifecycle_events(kind, id)
+       WHERE kind='session_custody_transferred'
+       """},
       {"lifecycle_events_idle_cleanup_kind_id",
        """
        CREATE INDEX IF NOT EXISTS lifecycle_events_idle_cleanup_kind_id
