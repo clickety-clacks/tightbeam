@@ -387,6 +387,84 @@ defmodule Tightbeam.ConditionFactsTest do
     assert {:ok, []} = DB.query(ctx.db, "PRAGMA foreign_key_check")
   end
 
+  # A filing's follow-up recognizes the fact it filed and delivers what that
+  # owes outside the transaction. Stored as data, it names the fact; stopped
+  # after commit, it replays under a later build and fires the waiting wake.
+  # The closure row from the same site is refused by that build.
+  test "a filing stopped after commit recognizes its fact under a later build", ctx do
+    import ExUnit.CaptureLog
+    alias Tightbeam.FollowUpReplay
+    alias Tightbeam.Recognition.{ConditionFactRecognition, TransitionCodec}
+
+    file = fn server, scope ->
+      ConditionFacts.file(server, ctx.scheduler, %{
+        kind: "deploy-succeeded",
+        scope: scope,
+        origin: "process:ci",
+        owner_user_id: ctx.session.owner_user_id
+      })
+    end
+
+    data_wake = condition_wake(ctx, "deploy-succeeded", "prod")
+    closure_wake = condition_wake(ctx, "deploy-succeeded", "canary")
+    {:ok, _} = DB.query(ctx.db, "DELETE FROM pending_recognition")
+
+    FollowUpReplay.data_rows!(true)
+    proxy = start_supervised!({FollowUpReplay.EffectRefusal, ctx.db}, id: :data_filing)
+    {%{fact_id: data_fact}, _log} = with_log(fn -> file.(proxy, "prod") end)
+
+    # The wake waits: the recognition is owed, as data naming the fact.
+    assert Wakes.get(ctx.db, data_wake.wake_id).state == "pending"
+    assert [[2, payload, 0, 0]] = FollowUpReplay.pending(ctx.db)
+    refute payload =~ "Elixir."
+
+    assert %{
+             "kind" => "condition-fact-recognition",
+             "source" => source,
+             "facts" => %{"factIds" => [^data_fact], "transitions" => encoded}
+           } = JSON.decode!(payload)
+
+    assert source =~ "condition_fact:#{data_fact}"
+
+    assert [%{domain: "condition_fact", row_id: ^data_fact}] =
+             TransitionCodec.decode!(encoded)
+
+    FollowUpReplay.data_rows!(false)
+    closure_proxy = start_supervised!({FollowUpReplay.EffectRefusal, ctx.db}, id: :closure_filing)
+    {%{fact_id: closure_fact}, _log} = with_log(fn -> file.(closure_proxy, "canary") end)
+
+    {:ok, [[closure_payload]]} =
+      DB.query(ctx.db, "SELECT payload FROM pending_recognition WHERE version=1")
+
+    md5 = ConditionFacts.module_info(:md5)
+
+    assert {ConditionFacts, ^md5, callback, %{fact_id: ^closure_fact}, [transition], true} =
+             :erlang.binary_to_term(closure_payload)
+
+    assert :erlang.fun_info(callback, :module) == {:module, ConditionFacts}
+    assert %{domain: "condition_fact", row_id: ^closure_fact} = transition
+
+    FollowUpReplay.later_build!(
+      ConditionFacts,
+      FollowUpReplay.source_path("lib/tightbeam/condition_facts.ex")
+    )
+
+    FollowUpReplay.later_build!(
+      ConditionFactRecognition,
+      FollowUpReplay.source_path("lib/tightbeam/recognition/condition_fact_recognition.ex")
+    )
+
+    capture_log(fn -> FollowUpReplay.retry_now(ctx.db) end)
+
+    # The data row recognized its fact, fired the wake and settled.
+    assert %{state: "fired", fired_by: "condition"} = Wakes.get(ctx.db, data_wake.wake_id)
+
+    # The closure row is refused by the later build; its wake still waits.
+    assert [[1, ^closure_payload, attempts, 0]] = FollowUpReplay.pending(ctx.db)
+    assert attempts >= 1
+    assert Wakes.get(ctx.db, closure_wake.wake_id).state == "pending"
+  end
+
   test "condition wake uses an id cursor, fires once on a literal fact, and stays count-visible",
        ctx do
     preexisting =

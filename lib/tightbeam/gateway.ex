@@ -557,7 +557,9 @@ defmodule Tightbeam.Gateway do
                  {fact, ConditionFacts.recognize_in_txn(txn, fact.fact_id)}
                end,
                fallback: fn fact -> {fact, []} end,
-               retry_deliveries: true
+               retry_deliveries: true,
+               data_kind: "condition-fact-recognition",
+               data_transitions: fn _txn, fact -> {{fact, []}, [], [fact.fact_id]} end
              ) do
           {:ok, {%{fact_id: fact_id}, deliveries}} ->
             # A matching wait yields {:condition_batch_ready, _}; only
