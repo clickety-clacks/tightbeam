@@ -5,28 +5,15 @@ defmodule Tightbeam.KnownModels do
   """
   use GenServer
 
-  alias Tightbeam.{FeatureFlags, Model}
+  alias Tightbeam.KnownModels.Lookup
 
   @asset "priv/known-models-v1.json"
   @max_bytes 1_048_576
   @refresh_interval :timer.hours(24)
   @url ~c"https://tightbeam.ing/known-models/v1.json"
 
-  @doc "Read advisory fields without calling the refresh worker or provider."
-  def lookup(harness, %Model{} = model), do: lookup(harness, Model.to_ref(model))
-
-  def lookup(harness, model_id) when is_binary(harness) and is_binary(model_id) do
-    if FeatureFlags.known_models?() do
-      refreshed = if refresh_enabled?(), do: :persistent_term.get(__MODULE__, %{}), else: %{}
-      shipped = :persistent_term.get({__MODULE__, :shipped}, %{})
-      get_in(refreshed, [harness, model_id]) || get_in(shipped, [harness, model_id])
-    end
-  end
-
-  def refresh_enabled? do
-    FeatureFlags.known_models?() and
-      Application.get_env(:tightbeam, :known_models_refresh, false) == true
-  end
+  defdelegate lookup(harness, model), to: Lookup
+  defdelegate refresh_enabled?(), to: Lookup
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
@@ -34,14 +21,14 @@ defmodule Tightbeam.KnownModels do
   def init(opts) do
     path = Path.join(Keyword.fetch!(opts, :base_dir), "known-models-v1.cache.json")
     fetch = Keyword.get(opts, :fetch, &fetch/0)
-    :persistent_term.put({__MODULE__, :shipped}, load_catalog(asset_path()))
+    Lookup.put(:shipped, load_catalog(asset_path()))
     {:ok, {path, fetch}, {:continue, :load_cache}}
   end
 
   @impl true
   def handle_continue(:load_cache, {path, _fetch} = state) do
     catalog = if refresh_enabled?(), do: load_catalog(path), else: %{}
-    :persistent_term.put(__MODULE__, catalog)
+    Lookup.put(:refreshed, catalog)
     if refresh_enabled?(), do: send(self(), :refresh)
     {:noreply, state}
   end
@@ -78,7 +65,7 @@ defmodule Tightbeam.KnownModels do
         _ -> %{}
       end
 
-    :persistent_term.put(__MODULE__, catalog)
+    Lookup.put(:refreshed, catalog)
     Process.send_after(self(), :refresh, @refresh_interval)
     {:noreply, state}
   end

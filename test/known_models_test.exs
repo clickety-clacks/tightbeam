@@ -19,8 +19,8 @@ defmodule Tightbeam.KnownModelsTest do
     end
 
     on_exit(fn ->
-      :persistent_term.erase(KnownModels)
-      :persistent_term.erase({KnownModels, :shipped})
+      :persistent_term.erase({KnownModels.Lookup, :refreshed})
+      :persistent_term.erase({KnownModels.Lookup, :shipped})
     end)
     %{base: base}
   end

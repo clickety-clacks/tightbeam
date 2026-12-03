@@ -17,13 +17,13 @@ defmodule Tightbeam.HarnessSwitchContext do
     DB,
     Harness,
     HarnessHealth,
-    KnownModels,
     Model,
     ModelCatalog,
     Placement
   }
 
   alias Tightbeam.DB.Txn
+  alias Tightbeam.KnownModels.Lookup
 
   @table "harness_switch_contexts"
   @candidate_message_limit 256
@@ -1475,7 +1475,7 @@ defmodule Tightbeam.HarnessSwitchContext do
   end
 
   defp known_capacity_entry(harness, model) do
-    case KnownModels.lookup(harness, model) do
+    case Lookup.lookup(harness, model) do
       nil -> nil
       metadata -> Map.put(metadata, :catalog_source, "known-models v1 #{harness}/#{Model.to_ref(model)}")
     end
@@ -1605,11 +1605,12 @@ defmodule Tightbeam.HarnessSwitchContext do
 
     case ModelCatalog.route(host, wire, model, catalog) do
       {:error, %Tightbeam.Unroutable{cause: cause, health: [{^wire, health}]}} = error
-      when harness == Tightbeam.Harness.Claude and cause in [:family_absent, :no_catalog] ->
-        with false <- match?({:unavailable, {:terminal_credential_failure, _}}, health),
+      when cause in [:family_absent, :no_catalog] ->
+        with true <- Harness.compactor_metadata_fallback?(harness),
+             false <- match?({:unavailable, {:terminal_credential_failure, _}}, health),
              false <- health == {:unavailable, :terminal_credential_persistence_failed},
              %{"efforts" => efforts} = metadata when is_list(efforts) <-
-               KnownModels.lookup(wire, model),
+               Lookup.lookup(wire, model),
              true <- ModelCatalog.offers_effort?(%{efforts: efforts}, model.effort) do
           {:ok, %{entry: Map.put(metadata, :provider, harness.credential_provider())}}
         else

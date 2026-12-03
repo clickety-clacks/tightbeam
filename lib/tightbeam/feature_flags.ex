@@ -186,7 +186,7 @@ defmodule Tightbeam.FeatureFlags do
   def follow_up_data_rows?, do: read(:follow_up_data_rows) == true
 
   @doc "Whether consumers may use the shipped advisory model metadata."
-  def known_models?, do: read(:known_models) == true
+  def known_models?, do: Tightbeam.KnownModels.Lookup.enabled?()
 
   @doc "Whether launching the interactive Antigravity CLI is opted in."
   @spec antigravity_interactive?() :: boolean()

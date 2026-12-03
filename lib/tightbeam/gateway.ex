@@ -3695,7 +3695,8 @@ defmodule Tightbeam.Gateway do
           case runtime_model &&
                  Enum.find(catalog, &ModelCatalog.names_same_model?(&1, runtime_model)) do
             nil ->
-              case runtime_model && Tightbeam.KnownModels.lookup(session.harness, runtime_model) do
+              case runtime_model &&
+                     Tightbeam.KnownModels.Lookup.lookup(session.harness, runtime_model) do
                 %{"efforts" => efforts} when is_list(efforts) -> efforts
                 _ -> nil
               end

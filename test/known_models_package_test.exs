@@ -1,5 +1,5 @@
 defmodule Tightbeam.KnownModelsPackageTest do
-  use ExUnit.Case, async: false
+  use Tightbeam.TestCase, async: false
 
   @root Path.expand("..", __DIR__)
   @asset "priv/known-models-v1.json"
