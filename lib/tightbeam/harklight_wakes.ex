@@ -1441,7 +1441,7 @@ defmodule Tightbeam.HarklightWakes do
        retry_timers: %{},
        recovery_checks: %{},
        recovery_owners: %{},
-       outage_timers: %{},
+       outage_arms: %{},
        outage_notice_delay: Keyword.get(opts, :outage_notice_delay_ms, 600_000),
        wall_now: Keyword.get(opts, :wall_now, fn -> System.system_time(:millisecond) end),
        gone_tasks: %{},
@@ -1496,7 +1496,7 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   def handle_info({:outage_notice, handle, episode, token}, state) do
-    case Map.get(state.outage_timers, handle) do
+    case Map.get(state.outage_arms, handle) do
       {_, ^token} ->
         state = cancel_outage_timer(state, handle)
         now = state.wall_now.()
@@ -1881,25 +1881,67 @@ defmodule Tightbeam.HarklightWakes do
 
       :error ->
         manager = self()
-        settings = Map.take(state, [:db, :sustain_retries, :retry_delays, :retry_jitter])
-        {:ok, pid} = Task.start_link(fn -> own_recovery(manager, settings, handle, 0) end)
+        settings =
+          Map.take(state, [
+            :db,
+            :sustain_retries,
+            :retry_delays,
+            :retry_jitter,
+            :outage_notice_delay,
+            :wall_now
+          ])
+
+        {:ok, pid} = Task.start_link(fn ->
+          own_recovery(manager, settings, handle, %{attempt: 0, outage: nil})
+        end)
         owners = Map.put(state.recovery_owners, handle, {pid, Process.monitor(pid)})
         {pid, %{state | recovery_owners: owners}}
     end
   end
 
-  defp own_recovery(manager, settings, handle, attempt) do
+  defp own_recovery(manager, settings, handle, recovery) do
     receive do
       {:check_retry, ref, status, gate} ->
         if :atomics.get(gate, 1) == 0 do
-          decision = recovery_decision(settings, handle, status, attempt, gate)
+          decision = recovery_decision(settings, handle, status, recovery.attempt, gate)
           send(manager, {:recovery_checked, handle, ref, decision})
         end
 
-        own_recovery(manager, settings, handle, attempt)
+        own_recovery(manager, settings, handle, recovery)
 
       {:set_attempt, next} ->
-        own_recovery(manager, settings, handle, next)
+        own_recovery(manager, settings, handle, %{recovery | attempt: next})
+
+      {:arm_outage, episode, started, token} ->
+        delay = max(0, started + settings.outage_notice_delay - settings.wall_now.())
+        timer = Process.send_after(self(), {:outage_due, episode, token}, delay)
+        own_recovery(manager, settings, handle, %{recovery | outage: {timer, token}})
+
+      {:cancel_outage, token} ->
+        outage =
+          case recovery.outage do
+            {timer, ^token} ->
+              Process.cancel_timer(timer)
+              nil
+
+            other ->
+              other
+          end
+
+        own_recovery(manager, settings, handle, %{recovery | outage: outage})
+
+      {:outage_due, episode, token} ->
+        recovery =
+          case recovery.outage do
+            {_, ^token} ->
+              send(manager, {:outage_notice, handle, episode, token})
+              %{recovery | outage: nil}
+
+            _ ->
+              recovery
+          end
+
+        own_recovery(manager, settings, handle, recovery)
 
       :stop ->
         :ok
@@ -1913,6 +1955,12 @@ defmodule Tightbeam.HarklightWakes do
       | recovery_checks: checks,
         recovery_owners: Map.delete(state.recovery_owners, handle)
     }
+
+    state =
+      case Map.pop(state.outage_arms, handle) do
+        {nil, _} -> state
+        {{row, _token}, arms} -> arm_outage(%{state | outage_arms: arms}, row)
+      end
 
     case check do
       nil ->
@@ -2108,25 +2156,26 @@ defmodule Tightbeam.HarklightWakes do
 
   defp arm_outage(state, [_handle, _episode, _started, notice]) when is_binary(notice), do: state
 
-  defp arm_outage(state, [handle, episode, started, nil]) do
-    if Map.has_key?(state.outage_timers, handle) do
+  defp arm_outage(state, [handle, episode, started, nil] = row) do
+    if Map.has_key?(state.outage_arms, handle) do
       state
     else
-      delay = max(0, started + state.outage_notice_delay - state.wall_now.())
+      {owner, state} = find_recovery_owner(state, handle)
       token = make_ref()
-      timer = Process.send_after(self(), {:outage_notice, handle, episode, token}, delay)
-      %{state | outage_timers: Map.put(state.outage_timers, handle, {timer, token})}
+      send(owner, {:arm_outage, episode, started, token})
+      %{state | outage_arms: Map.put(state.outage_arms, handle, {row, token})}
     end
   end
 
   defp cancel_outage_timer(state, handle) do
-    case Map.pop(state.outage_timers, handle) do
+    case Map.pop(state.outage_arms, handle) do
       {nil, _} ->
         state
 
-      {{timer, _}, timers} ->
-        Process.cancel_timer(timer)
-        %{state | outage_timers: timers}
+      {{_row, token}, arms} ->
+        {owner, _} = Map.fetch!(state.recovery_owners, handle)
+        send(owner, {:cancel_outage, token})
+        %{state | outage_arms: arms}
     end
   end
 
@@ -2235,8 +2284,8 @@ defmodule Tightbeam.HarklightWakes do
   def terminate(reason, state) do
     if state.admission_timer, do: Process.cancel_timer(elem(state.admission_timer, 0))
     Enum.each(state.retry_timers, fn {_, {timer, _}} -> Process.cancel_timer(timer) end)
-    Enum.each(state.outage_timers, fn {_, {timer, _}} -> Process.cancel_timer(timer) end)
     Enum.each(state.recovery_checks, fn {_, {_, gate}} -> :atomics.put(gate, 1, 1) end)
+    Enum.each(state.recovery_owners, fn {_, {pid, _}} -> Process.exit(pid, :shutdown) end)
 
     Enum.each(state.pending_failures, fn {handle, _} ->
       FeedCustody.retry_write(state.custody_dir, handle)
