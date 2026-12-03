@@ -423,23 +423,52 @@ defmodule Tightbeam.Recognition do
   end
 
   @doc """
-  The follow-up a commit stores. A caller that names a data kind with
-  `data_kind:` also passes the closure it has always stored. The kind is stored
-  when follow-up data rows are enabled (`TIGHTBEAM_FOLLOW_UP_DATA_ROWS`);
-  otherwise the closure and the remaining options are stored exactly as before.
-  An unknown kind name is refused before anything commits.
-  """
-  @spec follow_up(function() | module(), keyword()) :: {function() | module(), keyword()}
-  def follow_up(after_commit, opts) do
-    case Keyword.pop(opts, :data_kind) do
-      {nil, opts} ->
-        {after_commit, opts}
+  The prepare step and follow-up a commit runs. A caller that names a data kind
+  with `data_kind:` also passes the closure it has always stored. The kind is
+  stored when follow-up data rows are enabled (`TIGHTBEAM_FOLLOW_UP_DATA_ROWS`);
+  otherwise the prepare step, the closure and the remaining options are used
+  exactly as before. An unknown kind name is refused before anything commits.
 
-      {name, opts} when is_binary(name) ->
-        case Kinds.fetch(name) do
-          {:ok, kind} -> {if(data_rows?(), do: kind, else: after_commit), opts}
-          :error -> raise ArgumentError, "#{inspect(name)} is not a registered follow-up kind"
+  A closure that carries transitions in its result, or builds them after the
+  commit, also passes `data_transitions: fn txn, result -> {value, transitions}
+  end`. When the kind is stored, that function runs inside the commit, right
+  after the prepare step: its transitions are recorded ahead of the ones the
+  commit recorded, the order the closure gives them, and the caller receives
+  `value`, as the closure returned it.
+  """
+  @spec follow_up(function(), function() | module(), keyword()) ::
+          {function(), function() | module(), keyword()}
+  def follow_up(prepare, after_commit, opts) do
+    {name, opts} = Keyword.pop(opts, :data_kind)
+    {data_transitions, opts} = Keyword.pop(opts, :data_transitions)
+
+    cond do
+      is_nil(name) and is_nil(data_transitions) ->
+        {prepare, after_commit, opts}
+
+      not is_binary(name) ->
+        raise ArgumentError, "data_transitions: needs a data_kind:"
+
+      Kinds.fetch(name) == :error ->
+        raise ArgumentError, "#{inspect(name)} is not a registered follow-up kind"
+
+      not data_rows?() ->
+        {prepare, after_commit, opts}
+
+      is_nil(data_transitions) ->
+        {:ok, kind} = Kinds.fetch(name)
+        {prepare, kind, opts}
+
+      is_function(data_transitions, 2) ->
+        {:ok, kind} = Kinds.fetch(name)
+
+        recording = fn txn ->
+          {value, transitions} = data_transitions.(txn, prepare.(txn))
+          DB.record_row_commits_ahead(txn, transitions)
+          value
         end
+
+        {recording, kind, opts}
     end
   end
 
