@@ -2686,7 +2686,7 @@ defmodule Tightbeam.GatewayTest do
   end
 
   @tag cold_gateway: true, gateway_cadence: true, tmp_dir: true
-  test "wake polling cadence follows only its own setting", %{tmp_dir: tmp} do
+  test "wake scheduler keeps identity checks and omits the poll interval", %{tmp_dir: tmp} do
     Tightbeam.GuardRuntimeFixture.run!(
       tmp,
       "live_base_gateway_cadence.exs",

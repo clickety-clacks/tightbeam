@@ -1,7 +1,7 @@
 defmodule Tightbeam.HarklightItemIds do
   @moduledoc false
 
-  alias Tightbeam.DB
+  alias Tightbeam.{DB, HarklightAgent}
   alias Tightbeam.DB.Txn
 
   @legacy_requests """
@@ -122,7 +122,7 @@ defmodule Tightbeam.HarklightItemIds do
   end
 
   defp read_pages(runner, token, seen, acc, collect) do
-    args = if token, do: ["messages", "--page", token], else: ["messages"]
+    args = HarklightAgent.messages_args(token)
 
     with {output, 0} <- runner.(args),
          {:ok, %{"messages" => messages} = page} when is_list(messages) <- decode_page(output) do
