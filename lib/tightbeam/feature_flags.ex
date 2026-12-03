@@ -174,8 +174,10 @@ defmodule Tightbeam.FeatureFlags do
 
   Configured as `config :tightbeam, :follow_up_data_rows, true`, or with
   `TIGHTBEAM_FOLLOW_UP_DATA_ROWS=true` for a packaged gateway. Disabled by
-  default. Only writes depend on it: every build that has the data reader
-  carries out pending rows of both formats whatever the setting.
+  default. Only writes depend on it: this build carries out pending rows of
+  both formats whatever the setting. A build with the data reader but without
+  a converted kind's handler keeps that kind's rows parked and does not run
+  them, so enable this only where the rollback release has both.
   """
   @spec follow_up_data_rows?() :: boolean()
   def follow_up_data_rows?, do: read(:follow_up_data_rows) == true

@@ -9,7 +9,7 @@ defmodule Tightbeam.Recognition.Kinds do
   @kinds Map.merge(
            %{
              "row-commit-effects" => Tightbeam.Recognition.RowCommitEffects,
-             "filing-remedy" => Tightbeam.FilingRemedy
+             "filing-remedy" => Tightbeam.FilingRemedy.Data
            },
            # Test builds add scripted kinds; release builds compile none.
            Application.compile_env(:tightbeam, :test_recognition_kinds, %{})

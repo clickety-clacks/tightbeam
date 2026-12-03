@@ -464,8 +464,12 @@ defmodule Tightbeam.Recognition do
 
     case outcome do
       {:ok, :ok} ->
-        finish(db, id)
-        {:ok, :settled}
+        # The work is done; if its row cannot be deleted, report the failure
+        # so the worker backs off instead of selecting the row again at once.
+        case finish(db, id) do
+          {:error, _} = error -> error
+          _ -> {:ok, :settled}
+        end
 
       {:ok, {:await_fact, kind, scope}} when is_binary(kind) and is_binary(scope) ->
         park(db, &await_fact_in_txn(&1, id, kind, scope))

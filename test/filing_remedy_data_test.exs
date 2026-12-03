@@ -13,6 +13,7 @@ defmodule Tightbeam.FilingRemedyDataTest do
     DB,
     Escalation,
     FilingRemedy,
+    FilingRemedy.Data,
     Gateway,
     Model,
     Org,
@@ -114,12 +115,14 @@ defmodule Tightbeam.FilingRemedyDataTest do
 
       assert remedy_wakes(ctx, "data-held-remedy") == []
 
-      # Later build: a data row does not depend on the handler's checksum.
-      if ctx.data_rows do
-        before = FilingRemedy.module_info(:md5)
-        rebuild_filing_remedy!()
-        assert FilingRemedy.module_info(:md5) != before
-      end
+      # Later build: the data handler is recompiled with a new checksum. A data
+      # row does not depend on it; a closure row belongs to the unchanged
+      # closure module, which keeps its checksum.
+      closure_md5 = FilingRemedy.module_info(:md5)
+      before = Data.module_info(:md5)
+      rebuild_data_handler!()
+      assert Data.module_info(:md5) != before
+      assert FilingRemedy.module_info(:md5) == closure_md5
 
       rule_allow(ctx, held_id)
       drain(ctx)
@@ -238,6 +241,111 @@ defmodule Tightbeam.FilingRemedyDataTest do
 
     assert lifecycle_count(ctx, "filing_remedy_statute_changed") == 1
     assert episode(ctx, "data-statute-remedy", request.id) |> Enum.take(2) == ["live", 1]
+    assert pending(ctx, id) == []
+  end
+
+  test "rows of both formats pending across flag switches each fire once", ctx do
+    load_law(
+      ctx,
+      remedy_rule("data-switch-remedy", "Switch {decision_request_id}") <> needs_ruling()
+    )
+
+    # Owed with the flag off, then on, then parked while it is off again.
+    closure_request = file_request(ctx, "Owed as a closure?")
+    drain(ctx)
+    enable(:follow_up_data_rows)
+    data_request = file_request(ctx, "Owed as data?")
+    drain(ctx)
+    Application.put_env(:tightbeam, :follow_up_data_rows, false)
+
+    closure_id = occurrence_id("data-switch-remedy", closure_request.id)
+    data_id = occurrence_id("data-switch-remedy", data_request.id)
+    assert [[1, _, 0, 0]] = pending(ctx, closure_id)
+    assert [[2, _, 0, 0]] = pending(ctx, data_id)
+
+    for id <- [closure_id, data_id] do
+      {:ok, [[held_id]]} =
+        DB.query(
+          ctx.db,
+          "SELECT scope FROM pending_recognition_waits WHERE recognitionId=?1",
+          [id]
+        )
+
+      rule_allow(ctx, held_id)
+    end
+
+    drain(ctx)
+
+    assert remedy_wakes(ctx, "data-switch-remedy") |> Enum.map(&List.last/1) |> Enum.sort() ==
+             Enum.sort(["Switch #{closure_request.id}", "Switch #{data_request.id}"])
+
+    assert pending(ctx, closure_id) == []
+    assert pending(ctx, data_id) == []
+  end
+
+  @tag data_rows: true
+  test "a fired remedy whose row cannot be deleted backs off and does not fire again", ctx do
+    load_law(ctx, remedy_rule("data-settle-remedy", "Settle {decision_request_id}"))
+
+    :ok =
+      DB.execute(
+        ctx.db,
+        refuse("DELETE ON pending_recognition WHEN OLD.id LIKE 'filing-remedy:%'")
+      )
+
+    request = while_held(ctx, fn -> file_request(ctx, "Fire with a stuck row?") end)
+    id = occurrence_id("data-settle-remedy", request.id)
+    started = System.system_time(:millisecond)
+
+    capture_log(fn -> drain(ctx) end)
+
+    # Fired once; the refused delete spends an attempt and waits its backoff.
+    [[2, next_at, 1, 0]] = while_held(ctx, fn -> pending(ctx, id) end)
+    assert next_at >= started + 1_000
+    assert length(remedy_wakes(ctx, "data-settle-remedy")) == 1
+
+    while_held(ctx, fn -> :ok = DB.execute(ctx.db, "DROP TRIGGER refuse_write") end)
+    due_now(ctx, id)
+    drain(ctx)
+
+    assert pending(ctx, id) == []
+    assert length(remedy_wakes(ctx, "data-settle-remedy")) == 1
+  end
+
+  @tag data_rows: true
+  test "a changed statute whose event cannot be recorded does not fire until it is", ctx do
+    load_law(ctx, remedy_rule("data-audit-remedy", "Review {decision_request_id}"))
+
+    request =
+      while_held(ctx, fn ->
+        request = file_request(ctx, "Fire after recording the change?")
+        load_law(ctx, remedy_rule("data-audit-remedy", "Changed {decision_request_id}"))
+
+        :ok =
+          DB.execute(
+            ctx.db,
+            refuse("INSERT ON lifecycle_events WHEN NEW.kind='filing_remedy_statute_changed'")
+          )
+
+        request
+      end)
+
+    id = occurrence_id("data-audit-remedy", request.id)
+    capture_log(fn -> drain(ctx) end)
+
+    assert [[2, _next_at, 1, 0]] = while_held(ctx, fn -> pending(ctx, id) end)
+    assert remedy_wakes(ctx, "data-audit-remedy") == []
+    assert lifecycle_count(ctx, "filing_remedy_statute_changed") == 0
+
+    while_held(ctx, fn -> :ok = DB.execute(ctx.db, "DROP TRIGGER refuse_write") end)
+    due_now(ctx, id)
+    drain(ctx)
+
+    assert lifecycle_count(ctx, "filing_remedy_statute_changed") == 1
+
+    assert [[ctx.recipient.session_key, "Changed #{request.id}"]] ==
+             remedy_wakes(ctx, "data-audit-remedy")
+
     assert pending(ctx, id) == []
   end
 
@@ -567,8 +675,8 @@ defmodule Tightbeam.FilingRemedyDataTest do
       )
   end
 
-  defp rebuild_filing_remedy! do
-    module = FilingRemedy
+  defp rebuild_data_handler! do
+    module = Data
     {^module, beam, file} = :code.get_object_code(module)
 
     on_exit(fn ->
@@ -576,11 +684,15 @@ defmodule Tightbeam.FilingRemedyDataTest do
       {:module, ^module} = :code.load_binary(module, file, beam)
     end)
 
-    source = File.read!(Path.expand("../lib/tightbeam/filing_remedy.ex", __DIR__))
+    source = File.read!(Path.expand("../lib/tightbeam/filing_remedy/data.ex", __DIR__))
     later = String.replace(source, ~r/\nend\s*\z/, "\n\n  def later_build?, do: true\nend\n")
     assert later != source
-    capture_io(:stderr, fn -> Code.compile_string(later, "filing_remedy_later.ex") end)
+    capture_io(:stderr, fn -> Code.compile_string(later, "filing_remedy_data_later.ex") end)
   end
+
+  defp refuse(event),
+    do:
+      "CREATE TEMP TRIGGER refuse_write BEFORE #{event} BEGIN SELECT RAISE(ABORT, 'refused'); END"
 
   # Run `fun` while the retry worker is held, so nothing owed runs before the
   # test has changed what it needs to.
