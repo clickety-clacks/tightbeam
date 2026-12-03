@@ -74,7 +74,11 @@ defmodule Tightbeam.Firehose.Publisher do
 
   defp exit_cause({:shutdown, _detail}), do: "shutdown"
   defp exit_cause(%{__exception__: true, __struct__: module}), do: inspect(module)
-  defp exit_cause(reason) when is_atom(reason), do: Atom.to_string(reason)
+
+  # Only the standard OTP causes are named; an application's own atom is not.
+  defp exit_cause(reason) when reason in [:noproc, :timeout, :normal, :shutdown, :killed, :nodedown],
+    do: Atom.to_string(reason)
+
   defp exit_cause(_reason), do: "other"
 
   defp state_notice_unavailable(call, failure) do

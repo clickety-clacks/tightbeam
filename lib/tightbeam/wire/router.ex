@@ -2890,7 +2890,6 @@ defmodule Tightbeam.Wire.Router do
     error in [ArgumentError, KeyError, MatchError] ->
       reraise_overload(error, __STACKTRACE__)
       projection_failed(error, "d1_collection", spec.resource)
-      projection_failed(error, "d1_detail", spec.resource)
       d1_error(conn, spec.resource, 500, "projection_invalid", nil)
   end
 
@@ -3399,6 +3398,7 @@ defmodule Tightbeam.Wire.Router do
   rescue
     error in [ArgumentError, KeyError, MatchError] ->
       reraise_overload(error, __STACKTRACE__)
+      projection_failed(error, "d1_detail", spec.resource)
       d1_error(conn, spec.resource, 500, "projection_invalid", nil)
   end
 

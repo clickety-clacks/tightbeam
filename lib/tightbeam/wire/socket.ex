@@ -666,12 +666,14 @@ defmodule Tightbeam.Wire.Socket do
     main_seed_error()
   end
 
+  # Route refusals carry a code from a fixed set; the one bare reason the
+  # route resolver returns is named, any other is not.
   defp denial_code(%{code: code}) when is_binary(code), do: code
-  defp denial_code(reason) when is_atom(reason), do: Atom.to_string(reason)
+  defp denial_code(:unknown_host), do: "unknown_host"
   defp denial_code(_denial), do: "other"
 
+  # An exception is named by its module; a transaction's own atom reason is not.
   defp failure_class(%{__exception__: true, __struct__: module}), do: inspect(module)
-  defp failure_class(reason) when is_atom(reason), do: Atom.to_string(reason)
   defp failure_class(_reason), do: "other"
 
   defp main_seed_error do

@@ -802,6 +802,58 @@ defmodule Tightbeam.D1ReadRouteTest do
     )
   end
 
+  test "a malformed installed kungfu bundle fails D1 list and detail with one warning each",
+       ctx do
+    # The manifest lacks its required purpose; the KeyError's message quotes
+    # the manifest, so the marker would reach a log that kept the message.
+    plant_kungfu_manifest(ctx.base_dir, "probe", ~s(secret = "secret-marker"\n))
+
+    for {path, phase} <- [{"/api/kungfu", "d1_collection"}, {"/api/kungfu/probe", "d1_detail"}] do
+      {response, log} =
+        ExUnit.CaptureLog.with_log(fn -> get(ctx.opts, path, ctx.admin.token) end)
+
+      assert response.status == 500
+
+      assert response.resp_body ==
+               ~s({"schemaVersion":1,"resource":"kungfu","error":{"code":"projection_invalid"}})
+
+      assert Regex.scan(~r/state projection failed[^\n]*/, log) == [
+               [~s(state projection failed phase=#{phase} resource="kungfu" error=KeyError)]
+             ]
+
+      refute log =~ "secret-marker"
+      refute response.resp_body =~ "secret-marker"
+    end
+  end
+
+  # Commit a bundle manifest to the identity repository's live branch.
+  defp plant_kungfu_manifest(base_dir, name, content) do
+    dir = Path.join(base_dir, "identity")
+    file = Path.join(base_dir, "planted-manifest.toml")
+    File.write!(file, content)
+    index = Path.join(base_dir, "planted-index")
+
+    env = [
+      {"GIT_INDEX_FILE", index},
+      {"GIT_AUTHOR_NAME", "test"},
+      {"GIT_AUTHOR_EMAIL", "test@example.invalid"},
+      {"GIT_COMMITTER_NAME", "test"},
+      {"GIT_COMMITTER_EMAIL", "test@example.invalid"}
+    ]
+
+    git = fn args ->
+      {out, 0} = System.cmd("git", args, cd: dir, env: env)
+      String.trim(out)
+    end
+
+    blob = git.(["hash-object", "-w", file])
+    git.(["read-tree", "tightbeam/live"])
+    git.(["update-index", "--add", "--cacheinfo", "100644,#{blob},kungfu/#{name}/manifest.toml"])
+    tree = git.(["write-tree"])
+    commit = git.(["commit-tree", tree, "-p", "tightbeam/live", "-m", "plant"])
+    git.(["update-ref", "refs/heads/tightbeam/live", commit])
+  end
+
   defp get(opts, path, bearer) do
     conn(:get, path)
     |> put_req_header("authorization", "Bearer #{bearer}")

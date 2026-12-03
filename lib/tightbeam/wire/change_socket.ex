@@ -59,11 +59,10 @@ defmodule Tightbeam.Wire.ChangeSocket do
       push(notice, state)
     rescue
       error in ArgumentError ->
-        # The frame and its payload stay out of the log; the notice's class is
-        # from the fixed change-stream vocabulary.
+        # Nothing from the frame reaches the log: a fixed phase and the
+        # exception class only.
         Logger.warning(
-          "change feed notice not delivered class=#{notice["class"]} " <>
-            "error=#{inspect(error.__struct__)}"
+          "change feed notice not delivered phase=encode error=#{inspect(error.__struct__)}"
         )
 
         {:stop, :normal, 1008, state}

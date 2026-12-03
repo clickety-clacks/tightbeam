@@ -300,8 +300,25 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
       end)
 
     assert {:stop, :normal, 1008, _state} = closed
-    assert closed_log =~ "change feed notice not delivered class=turn.queued error=ArgumentError"
+    assert closed_log =~ "change feed notice not delivered phase=encode error=ArgumentError"
     refute closed_log =~ "payload-marker"
+    refute closed_log =~ "turn.queued"
+
+    # Malformed class values never reach that log: such a notice is delivered
+    # exactly as before this change, and nothing from it is logged.
+    for class <- ["secret-class-marker", %{"secret-class-marker" => 1}, 42] do
+      malformed = Map.put(notice, "class", class)
+
+      {delivered, delivered_log} =
+        ExUnit.CaptureLog.with_log(fn ->
+          ChangeSocket.handle_info({:firehose_notice, malformed}, state)
+        end)
+
+      assert {:push, {:text, _frame}, _state} = delivered
+      refute delivered_log =~ "change feed notice not delivered"
+      refute delivered_log =~ "secret-class-marker"
+    end
+
     ChangeSocket.terminate(:normal, state)
   end
 

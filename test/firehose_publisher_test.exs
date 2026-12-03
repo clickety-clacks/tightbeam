@@ -30,6 +30,16 @@ defmodule Tightbeam.Firehose.PublisherTest do
   alias Tightbeam.NoticeBatcher
   alias Tightbeam.Firehose.{Hub, Publisher}
 
+  # A database stand-in whose every call exits with the reason it was given.
+  defmodule ExitingDB do
+    use GenServer
+    def start_link({name, reason}), do: GenServer.start_link(__MODULE__, reason, name: name)
+    @impl true
+    def init(reason), do: {:ok, reason}
+    @impl true
+    def handle_call(_request, _from, reason), do: {:stop, reason, reason}
+  end
+
   defmodule LaneStub do
     use GenServer
 
@@ -1796,6 +1806,34 @@ defmodule Tightbeam.Firehose.PublisherTest do
     assert %{"class" => "verb.accepted", "refs" => %{"origin" => "user:flynn"}} = receive_notice()
     refute_receive {:firehose_notice, _notice}
     assert Process.alive?(GenServer.whereis(Hub))
+  end
+
+  test "a canonical read exit names only a standard OTP cause" do
+    call = %{
+      verb: "role-create",
+      origin: "user:flynn",
+      principal: {:user, "flynn"},
+      params: %{name: "worker"}
+    }
+
+    for {reason, cause} <- [{:secret_marker_reason, "other"}, {:killed, "killed"}] do
+      name = :"firehose_exiting_db_#{System.unique_integer([:positive])}"
+      start_supervised!({ExitingDB, {name, reason}}, id: name, restart: :temporary)
+
+      {result, log} =
+        ExUnit.CaptureLog.with_log(fn -> Publisher.accepted(name, call, %{name: "worker"}) end)
+
+      assert result == :ok
+      # Only this module's warning is checked; OTP's own crash report for the
+      # stand-in process names its stop reason.
+      [warning] = Regex.run(~r/firehose state notice not built[^\n]*/, log)
+
+      assert warning ==
+               ~s(firehose state notice not built verb="role-create" failure=exit:#{cause})
+
+      assert %{"class" => "verb.accepted"} = receive_notice()
+      refute_receive {:firehose_notice, _notice}
+    end
   end
 
   test "a rail denial emits both observational classes" do
