@@ -123,6 +123,7 @@ defmodule Tightbeam.Gateway do
   alias Tightbeam.DB.Txn
   alias Tightbeam.FeatureFlags
   alias Tightbeam.Harness.Route
+  alias Tightbeam.NoticeTransition
   alias Tightbeam.Wire.Payloads
   require Logger
 
@@ -3209,10 +3210,7 @@ defmodule Tightbeam.Gateway do
           source_ids = if source_ids == [], do: [opts[:wake_id]], else: source_ids
 
           Enum.each(source_ids, fn source_id ->
-            DB.Txn.q(txn, "UPDATE wakes SET deliveredTurnSeq=?2 WHERE wakeId=?1", [
-              source_id,
-              seq
-            ])
+            NoticeTransition.apply_in_txn(txn, :record_delivery, [source_id, seq])
 
             Tightbeam.HarnessRecoveryNotice.sync_attempt_turn_in_txn(txn, source_id)
           end)

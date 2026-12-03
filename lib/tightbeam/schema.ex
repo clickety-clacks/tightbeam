@@ -1,7 +1,7 @@
 defmodule Tightbeam.Schema do
   @moduledoc "The single production-owned schema bootstrap for a Tightbeam database."
 
-  alias Tightbeam.DB
+  alias Tightbeam.{DB, NoticeTransition}
   alias Tightbeam.DB.Txn
   require Logger
 
@@ -3869,19 +3869,7 @@ defmodule Tightbeam.Schema do
 
   defp stamp_wake_delivery_rows_in_txn(txn, rows) do
     Enum.each(rows, fn [rowid] ->
-      Txn.q(
-        txn,
-        """
-        UPDATE wakes SET deliveredTurnSeq=COALESCE(
-          (SELECT t.seq FROM turns t WHERE t.wakeId=wakes.wakeId ORDER BY t.seq LIMIT 1),
-          (SELECT t.seq FROM notice_batch_members m
-            JOIN notice_batches b ON b.batchId=m.batchId
-            JOIN turns t ON t.wakeId=b.deliveryWakeId
-            WHERE m.sourceWakeId=wakes.wakeId AND m.state='included' ORDER BY t.seq LIMIT 1))
-        WHERE rowid=?1 AND deliveredTurnSeq IS NULL
-        """,
-        [rowid]
-      )
+      NoticeTransition.apply_in_txn(txn, :backfill_delivery, [rowid])
     end)
   end
 

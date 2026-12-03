@@ -18,7 +18,7 @@ defmodule Tightbeam.Ledger do
   """
 
   alias Tightbeam.{DB, FeatureFlags, HarnessHealth, Org, QueuedMessageSuppression}
-  alias Tightbeam.TurnLifecycle
+  alias Tightbeam.{NoticeTransition, TurnLifecycle}
   alias Tightbeam.DB.Txn
   alias Tightbeam.Firehose.Publisher
   alias Tightbeam.HolderProd.TurnFinishMetrics
@@ -235,7 +235,7 @@ defmodule Tightbeam.Ledger do
           Txn.q(txn, "UPDATE ephemeral_sessions SET turnUsed=1 WHERE sessionKey=?1", [session_key])
 
       if wake_id = Map.get(attrs, :wake_id) do
-        Txn.q(txn, "UPDATE wakes SET deliveredTurnSeq=?2 WHERE wakeId=?1", [wake_id, seq])
+        NoticeTransition.apply_in_txn(txn, :record_delivery, [wake_id, seq])
         Tightbeam.HarnessRecoveryNotice.sync_attempt_turn_in_txn(txn, wake_id)
       end
 
