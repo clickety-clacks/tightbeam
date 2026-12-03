@@ -1,11 +1,8 @@
 defmodule Tightbeam.HarklightSend do
   @moduledoc false
 
-  require Logger
-
   alias Tightbeam.{
     DB,
-    DBObservation,
     HarklightAgent,
     HarklightFailures,
     HarklightItemIds,
@@ -409,7 +406,7 @@ defmodule Tightbeam.HarklightSend do
         {:error, "harklight_native_action"}
 
       {:error, reason} ->
-        log_lookup_failure("native action settlement lookup", db_diagnostic_class(reason))
+        HarklightFailures.log_db_failure("native action settlement lookup", reason)
         {:error, "harklight_operation_lookup_unavailable"}
     end
   end
@@ -602,7 +599,7 @@ defmodule Tightbeam.HarklightSend do
         {:held, diagnostic}
 
       {:error, reason} ->
-        log_lookup_failure("recovery pause lookup", db_diagnostic_class(reason))
+        HarklightFailures.log_db_failure("recovery pause lookup", reason)
         {:error, "harklight_recovery_state_unavailable"}
     end
   end
@@ -1016,7 +1013,7 @@ defmodule Tightbeam.HarklightSend do
             {:error, {:refused, token}}
 
           _ ->
-            log_lookup_failure(
+            HarklightFailures.log_local_failure(
               "message lookup refusal decoding",
               "missing or mismatched refusal frame, exit status #{status}"
             )
@@ -1030,7 +1027,11 @@ defmodule Tightbeam.HarklightSend do
     end
   rescue
     error ->
-      log_lookup_failure("message lookup runner", diagnostic_class(error))
+      HarklightFailures.log_local_failure(
+        "message lookup runner",
+        HarklightFailures.local_class(error)
+      )
+
       {:error, "harklight_message_lookup_failed"}
   end
 
@@ -1041,16 +1042,20 @@ defmodule Tightbeam.HarklightSend do
         decode_journal_id(output)
 
       {_output, status} when is_integer(status) ->
-        log_lookup_failure("journal ID command", "exit status #{status}")
+        HarklightFailures.log_local_failure("journal ID command", "exit status #{status}")
         {:error, "harklight_journal_unavailable"}
 
       _ ->
-        log_lookup_failure("journal ID command", "unexpected command result")
+        HarklightFailures.log_local_failure("journal ID command", "unexpected command result")
         {:error, "harklight_journal_unavailable"}
     end
   rescue
     error ->
-      log_lookup_failure("journal ID runner", diagnostic_class(error))
+      HarklightFailures.log_local_failure(
+        "journal ID runner",
+        HarklightFailures.local_class(error)
+      )
+
       {:error, "harklight_journal_unavailable"}
   end
 
@@ -1060,36 +1065,22 @@ defmodule Tightbeam.HarklightSend do
         {:ok, id}
 
       {:error, reason} ->
-        log_lookup_failure("journal ID decoding", diagnostic_class(reason))
+        HarklightFailures.log_local_failure(
+          "journal ID decoding",
+          HarklightFailures.local_class(reason)
+        )
+
         {:error, "harklight_journal_unavailable"}
 
       _ ->
-        log_lookup_failure("journal ID validation", "unexpected journal response")
+        HarklightFailures.log_local_failure(
+          "journal ID validation",
+          "unexpected journal response"
+        )
+
         {:error, "harklight_journal_unavailable"}
     end
   end
-
-  defp db_diagnostic_class(%DB.Error{message: message}),
-    do: sqlite_diagnostic_class({:error, message})
-
-  defp db_diagnostic_class(%MatchError{term: term} = error),
-    do: sqlite_diagnostic_class(term) || diagnostic_class(error)
-
-  defp db_diagnostic_class(error), do: diagnostic_class(error)
-
-  defp sqlite_diagnostic_class({:error, "no such table: " <> _}), do: "sqlite_missing_table"
-  defp sqlite_diagnostic_class({:error, "no such column: " <> _}), do: "sqlite_missing_column"
-  defp sqlite_diagnostic_class({:error, "malformed JSON"}), do: "sqlite_malformed_json"
-  defp sqlite_diagnostic_class(result), do: DBObservation.sqlite_class(result)
-
-  defp log_lookup_failure(step, class) do
-    Logger.warning("Harklight #{step} failed (#{class}).")
-  end
-
-  defp diagnostic_class(%module{}), do: inspect(module)
-  defp diagnostic_class(reason) when is_atom(reason), do: "atom error"
-  defp diagnostic_class(reason) when is_tuple(reason), do: "tuple error"
-  defp diagnostic_class(_reason), do: "unclassified error"
 
   defp retry_change(runner, %{
          journal_id: id,
@@ -1453,17 +1444,74 @@ defmodule Tightbeam.HarklightSend do
   defp agent_message_type(%{progress_passthrough: true, supplied_type: type}, _runner), do: type
 
   defp agent_message_type(%{message_type: "progress"}, runner) do
-    with {output, 0} <- runner.(HarklightAgent.capabilities_args()),
-         {:ok, %{"cli_features" => %{"progress_kind" => true}}} <- JSON.decode(output) do
-      "progress"
-    else
-      _ -> "fyi"
+    case runner.(HarklightAgent.capabilities_args()) do
+      {output, 0} ->
+        case JSON.decode(output) do
+          {:ok, %{"cli_features" => %{"progress_kind" => true}}} ->
+            "progress"
+
+          {:ok, %{"cli_features" => %{"progress_kind" => false}}} ->
+            "fyi"
+
+          {:ok, %{"cli_features" => %{} = features}}
+          when not is_map_key(features, "progress_kind") ->
+            "fyi"
+
+          {:ok, %{} = capabilities} when not is_map_key(capabilities, "cli_features") ->
+            "fyi"
+
+          {:ok, _} ->
+            HarklightFailures.log_local_failure(
+              "Agent capabilities probe",
+              "unexpected response shape"
+            )
+
+            "fyi"
+
+          {:error, error} ->
+            HarklightFailures.log_local_failure(
+              "Agent capabilities decoding",
+              HarklightFailures.local_class(error)
+            )
+
+            "fyi"
+        end
+
+      {output, status} when is_binary(output) and is_integer(status) ->
+        unless status == 2 and unsupported_local_capabilities?(output) do
+          HarklightFailures.log_local_failure("Agent capabilities probe", "exit status #{status}")
+        end
+
+        "fyi"
+
+      _ ->
+        HarklightFailures.log_local_failure(
+          "Agent capabilities probe",
+          "unexpected command result"
+        )
+
+        "fyi"
     end
   rescue
-    _ -> "fyi"
+    error ->
+      HarklightFailures.log_local_failure(
+        "Agent capabilities probe",
+        HarklightFailures.local_class(error)
+      )
+
+      "fyi"
   end
 
   defp agent_message_type(%{message_type: type}, _runner), do: type
+
+  defp unsupported_local_capabilities?(output) do
+    case output |> String.trim_leading() |> String.split("\n", parts: 2) |> hd() do
+      "unknown option --local" -> true
+      "error: unexpected argument '--local' found" -> true
+      "error: unrecognized subcommand 'capabilities'" -> true
+      _ -> false
+    end
+  end
 
   defp resolve_supersedes(db, runner, input) do
     input.supersedes

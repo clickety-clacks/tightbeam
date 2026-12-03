@@ -12,6 +12,7 @@ defmodule Tightbeam.DB do
   alias Tightbeam.{DBObservation, ErrorDiagnostic}
 
   @default_owner_adapters Application.compile_env!(:tightbeam, :db_owner_adapters)
+  @default_admission_adapter Application.compile_env!(:tightbeam, :db_admission_adapter)
 
   defmodule Migration do
     @moduledoc false
@@ -606,7 +607,7 @@ defmodule Tightbeam.DB do
   @spec raise_read_error!(Exception.t() | term()) :: no_return()
   def raise_read_error!(%DeadlineExceeded{}) do
     raise Timeout,
-      request_id: Tightbeam.RequestContext.capture().request_id,
+      request_id: DBObservation.request_id(),
       operation: "db.read_transaction",
       effect_kind: "read",
       budget_ms: call_timeout(),
@@ -951,6 +952,10 @@ defmodule Tightbeam.DB do
     |> Keyword.fetch!(name)
   end
 
+  defp admission_adapter do
+    Application.get_env(:tightbeam, :db_admission_adapter, @default_admission_adapter)
+  end
+
   @impl true
   def init(opts) do
     # Before the connection: a bad call timeout stops this owner starting, which
@@ -962,7 +967,7 @@ defmodule Tightbeam.DB do
     {path, admission} = prepare_persistent_admission!(path, opts)
 
     if admission do
-      _ = Tightbeam.LiveBaseAdmission.revalidate!(admission)
+      _ = admission_adapter().revalidate!(admission)
       File.mkdir_p!(admission.base)
     end
 
@@ -1023,24 +1028,23 @@ defmodule Tightbeam.DB do
   defp prepare_persistent_admission!(":memory:", _opts), do: {":memory:", nil}
 
   defp prepare_persistent_admission!(path, opts) when is_binary(path) do
-    alias Tightbeam.LiveBaseAdmission
-
     if String.starts_with?(path, "file:") or Path.basename(path) != "state.db",
       do: raise(ArgumentError, "persistent DB requires a canonical base/state.db path")
 
-    base = LiveBaseAdmission.canonical!(Path.dirname(Path.expand(path)))
+    guard = admission_adapter()
+    base = guard.canonical!(Path.dirname(Path.expand(path)))
 
     payload =
       opts
       |> Keyword.get(:payload_root, Application.app_dir(:tightbeam))
-      |> LiveBaseAdmission.canonical!()
+      |> guard.canonical!()
 
     inputs = Keyword.fetch!(opts, :guard_inputs)
 
     unless Keyword.keyword?(inputs) and Enum.all?(Keyword.keys(inputs), &(&1 == :transition)),
       do: raise(ArgumentError, "guard inputs accept only an exact transition")
 
-    admission = LiveBaseAdmission.prepare!(base, Keyword.put(inputs, :payload_root, payload))
+    admission = guard.prepare!(base, Keyword.put(inputs, :payload_root, payload))
     {Path.join(base, "state.db"), admission}
   end
 
@@ -1103,10 +1107,10 @@ defmodule Tightbeam.DB do
   end
 
   def handle_call({:assert_base_admitted, base}, _from, state) do
-    unless state.admission && Tightbeam.LiveBaseAdmission.canonical!(base) == state.admission.base,
+    unless state.admission && admission_adapter().canonical!(base) == state.admission.base,
       do: raise(ArgumentError, "startup requires this base's persistent DB admission")
 
-    :ok = Tightbeam.LiveBaseAdmission.validate_owned_files!(state.admission)
+    :ok = admission_adapter().validate_owned_files!(state.admission)
     {:reply, :ok, state}
   rescue
     error -> {:reply, {:error, error}, state}
@@ -1119,7 +1123,7 @@ defmodule Tightbeam.DB do
 
   def handle_call(:finish_schema, _from, %{conn: conn, admission: admission} = state) do
     rows = run_query(conn, "SELECT shape FROM schema_stamp", [])
-    current = Tightbeam.LiveBaseAdmission.publish_marker!(admission, rows)
+    current = admission_adapter().publish_marker!(admission, rows)
     :ok = enable_statement_cache(conn)
     {:reply, :ok, %{state | admission: current}}
   rescue
@@ -1368,12 +1372,21 @@ defmodule Tightbeam.DB do
   @impl true
   def handle_cast({:dispatch_audit, record, deadline}, %{conn: conn} = state) do
     case commit_phase(conn, record, fenced_archetypes(state), deadline) do
-      {:ok, _} -> :ok
-      {:error, _} -> Logger.warning("dispatch audit could not be recorded")
+      {:ok, _} ->
+        :ok
+
+      {:error, error} ->
+        Logger.warning("dispatch audit could not be recorded: #{audit_failure_summary(error)}")
     end
 
     {:noreply, state}
   end
+
+  defp audit_failure_summary(%CallbackFailure{kind: kind, diagnostic: diagnostic}) do
+    ErrorDiagnostic.log_summary(kind, get_in(diagnostic, ["cause", "reason"]))
+  end
+
+  defp audit_failure_summary(error), do: ErrorDiagnostic.log_summary(:error, error)
 
   @impl true
   def handle_info({:DOWN, monitor, :process, owner, _reason}, %{reference_fences: fences} = state) do
@@ -1561,10 +1574,12 @@ defmodule Tightbeam.DB do
   defp deliver_handoff({server, message}) do
     GenServer.cast(server, message)
   catch
-    _, _ ->
+    kind, reason ->
       # A transport failure is not a database rollback or a consumer receipt.
-      # Do not log arbitrary message, destination or exception contents.
-      Logger.error("post-commit handoff transport failed")
+      Logger.error(
+        "post-commit handoff transport failed: #{ErrorDiagnostic.log_summary(kind, reason)}"
+      )
+
       :ok
   end
 

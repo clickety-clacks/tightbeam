@@ -1595,21 +1595,7 @@ defmodule Tightbeam.Wakes do
   """
   @spec schedule_in_txn(Txn.t(), map()) :: wake()
   def schedule_in_txn(%Txn{} = txn, input) do
-    input =
-      case Map.get(input, :cron) do
-        nil ->
-          input
-
-        schedule ->
-          if Enum.any?([:condition_kind, :wait_mode], &Map.get(input, &1)),
-            do: raise(ArgumentError, "cron cannot be combined with another trigger")
-
-          Map.merge(input, %{
-            consumer: "cron",
-            classify: true,
-            due_at: Tightbeam.CronWake.next_at(schedule, now())
-          })
-      end
+    input = Tightbeam.CronWake.elect_root(input, &now/0)
 
     condition_kind = Map.get(input, :condition_kind)
 
@@ -1764,12 +1750,7 @@ defmodule Tightbeam.Wakes do
       ])
     end
 
-    if schedule = Map.get(input, :cron) do
-      Txn.q(txn, "INSERT INTO cron_wake_schedules(wakeId,schedule) VALUES(?1,?2)", [
-        wake.wake_id,
-        schedule
-      ])
-    end
+    Tightbeam.CronWake.store_schedule_in_txn(txn, wake.wake_id, Map.get(input, :cron))
 
     if is_binary(Map.get(input, :replacement_assignment_id)) do
       Tightbeam.QueuedMessageSuppression.record_replacement_request_in_txn(
