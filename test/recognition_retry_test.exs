@@ -532,44 +532,85 @@ defmodule Tightbeam.RecognitionRetryTest do
     :erlang.trace(db, false, [:receive])
   end
 
-  test "the consistency check repairs and counts a suppressed retry signal", %{
+  test "a row whose commit-time signal was lost is replayed after the database restarts" do
+    parent = self()
+    root = Path.join(System.tmp_dir!(), "recognition-lost-signal-#{Tightbeam.Id.uuid4()}")
+    prepared = Tightbeam.GuardRuntimeFixture.prepare!(root, "schema_shape_runtime.exs")
+    path = Path.join(prepared.base, "state.db")
+    on_exit(fn -> File.rm_rf!(root) end)
+
+    {:ok, initial} =
+      DB.start_link(path: path, name: nil, guard_inputs: [], payload_root: prepared.payload)
+
+    :ok = Tightbeam.Schema.ensure_all(initial)
+    :ok = DB.execute(initial, "CREATE TABLE recognized_rows(id INTEGER PRIMARY KEY)")
+
+    # The worker never processes the commit's handoff: it is suspended, then
+    # killed with the writer, as if the writer exited before sending it.
+    initial_retry = :sys.get_state(initial).retry
+    :ok = :sys.suspend(initial_retry)
+    due_at = System.system_time(:millisecond) + 300
+
+    {:ok, _} =
+      DB.transaction(initial, fn txn ->
+        Tightbeam.Recognition.record(
+          txn,
+          fn txn, _ ->
+            Txn.q(txn, "INSERT INTO recognized_rows VALUES(1)")
+            send(parent, :lost_signal_recognized)
+          end,
+          :committed,
+          [],
+          next_at: due_at
+        )
+      end)
+
+    Process.unlink(initial)
+    Process.exit(initial_retry, :kill)
+    Process.exit(initial, :kill)
+
+    {:ok, db} =
+      DB.start_link(path: path, name: nil, guard_inputs: [], payload_root: prepared.payload)
+
+    on_exit(fn -> if Process.alive?(db), do: GenServer.stop(db) end)
+    :ok = Tightbeam.Schema.ensure_all(db)
+    assert {:ok, [[^due_at]]} = DB.query(db, "SELECT nextAt FROM pending_recognition")
+
+    # Activation reads the earliest due time; nothing else signals the worker.
+    :ok = Tightbeam.Recognition.activate(db)
+    assert_receive :lost_signal_recognized, 5_000
+    :sys.get_state(:sys.get_state(db).retry)
+    assert {:ok, [[1]]} = DB.query(db, "SELECT id FROM recognized_rows")
+    assert {:ok, []} = DB.query(db, "SELECT id FROM pending_recognition")
+  end
+
+  test "a restarted worker replays a pending row at its due time without a nudge", %{
     db: db,
     retry: retry
   } do
     parent = self()
-    assert :sys.get_state(retry).timer == nil
+    due_at = System.system_time(:millisecond) + 300
 
-    {:ok, pending} =
+    {:ok, _} =
       DB.transaction(db, fn txn ->
-        pending =
-          Tightbeam.Recognition.record(
-            txn,
-            fn _ -> send(parent, :miss_recognized) end,
-            :value,
-            [],
-            []
-          )
-
-        Txn.q(txn, "UPDATE pending_recognition SET nextAt=0 WHERE id=?1", [pending.id])
-        pending
+        Tightbeam.Recognition.record(
+          txn,
+          fn _ -> send(parent, :restart_recognized) end,
+          :value,
+          [],
+          next_at: due_at
+        )
       end)
 
-    before = Tightbeam.SchedulerMisses.count()
+    # The worker that received the commit's due time goes away; its
+    # replacement learns of the row only from its own start-up read.
+    :ok = GenServer.stop(retry)
+    {:ok, replacement} = Tightbeam.Recognition.start_link(db)
+    on_exit(fn -> if Process.alive?(replacement), do: GenServer.stop(replacement) end)
+    assert %{due_at: ^due_at} = :sys.get_state(replacement)
 
-    log =
-      capture_log(fn ->
-        send(retry, :check_misses)
-        :sys.get_state(retry)
-      end)
-
-    assert_receive :miss_recognized
-    assert Tightbeam.SchedulerMisses.count() >= before + 1
-    # The overdue row is named by an opaque reference to its id.
-    reference =
-      "ref:" <>
-        binary_part(Base.encode16(:crypto.hash(:sha256, pending.id), case: :lower), 0, 16)
-
-    assert log =~ "loop=recognition record=#{reference}"
+    assert_receive :restart_recognized, 5_000
+    :sys.get_state(replacement)
     assert {:ok, []} = DB.query(db, "SELECT id FROM pending_recognition")
   end
 
