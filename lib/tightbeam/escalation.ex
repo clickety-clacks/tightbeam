@@ -5011,12 +5011,15 @@ defmodule Tightbeam.Escalation do
          %{raiser_id: @coordinator_raiser} = request,
          _custody_history?
        ) do
+    # The schema permits exactly these states. Naming all of them preserves the
+    # count while allowing a seek on wakes_condition's leading state column.
     [[count]] =
       Txn.q(
         txn,
         """
         SELECT COUNT(*) FROM wakes
         WHERE origin='process:tightbeam' AND conditionKind=?1 AND conditionScope=?2
+          AND state IN ('pending','fired','canceled')
           AND prompt IN (?3, '[woke: fact ' || ?1 || '/' || ?2 || ']' || char(10) || char(10) || ?3)
         """,
         [@terminal_condition_kind, request.id, terminal_notification(request.id)]
