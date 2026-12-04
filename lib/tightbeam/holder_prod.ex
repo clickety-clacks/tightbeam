@@ -12,14 +12,9 @@ defmodule Tightbeam.HolderProd do
   @pending_prod "state='pending' AND deliveredTurnSeq IS NULL AND #{@prod_wake}"
 
   @wake_time "MAX(createdAt, COALESCE(firedAt,0), COALESCE(canceledAt,0))"
-  @work_item_only_wait """
-  (waitMode IS 'dependency' AND assignmentId IS NULL
-    AND work_item_id IS NOT NULL AND obligationRef IS work_item_id)
-  """
   @pending_prompt "state='pending' AND consumer='prompt' AND digest=0"
   @quiet_wake """
   state IN ('fired','canceled') AND consumer='prompt' AND digest=0
-    AND NOT #{@work_item_only_wait}
     AND NOT (origin='process:tightbeam'
       AND COALESCE(substr(obligationRef,1,#{byte_size(@marker)})='#{@marker}',0))
     AND (creatorSessionKey=sessionKey OR (assignmentId IS NOT NULL AND (
@@ -243,7 +238,6 @@ defmodule Tightbeam.HolderProd do
     SELECT w.sessionKey, w.assignmentId, COUNT(*) AS count, MIN(w.wakeId) AS wakeId
     FROM holders h CROSS JOIN wakes w INDEXED BY holder_prod_pending_wake
     WHERE w.sessionKey=h.holderKey AND #{@pending_prompt} /* pending_assignment_filter */
-      AND NOT #{@work_item_only_wait}
       AND (w.creatorSessionKey=h.holderKey OR
            (w.assignmentId IS NOT NULL AND
              (w.firedAt IS NOT NULL OR w.recognitionAt IS NOT NULL OR
