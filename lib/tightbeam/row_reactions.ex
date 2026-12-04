@@ -797,7 +797,7 @@ defmodule Tightbeam.RowReactions do
   defp execute_action(txn, event, action, at) do
     case action["plan"]["kind"] do
       "assign" ->
-        Assign.enqueue_in_txn(txn, action)
+        Assign.record_pointer_in_txn(txn, action)
 
       _ ->
         if recovery_notice_action?(event, action) do

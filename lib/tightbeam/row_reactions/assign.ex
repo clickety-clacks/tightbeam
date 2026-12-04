@@ -48,12 +48,15 @@ defmodule Tightbeam.RowReactions.Assign do
   end
 
   @doc false
-  def enqueue_in_txn(txn, %{"status" => "pending", "plan" => %{"kind" => "assign"}} = action) do
+  def record_pointer_in_txn(
+        txn,
+        %{"status" => "pending", "plan" => %{"kind" => "assign"}} = action
+      ) do
     Recognition.record(txn, __MODULE__, action, [], id: action["id"], next_at: now())
     :ok
   end
 
-  def enqueue_in_txn(_txn, _action), do: :ok
+  def record_pointer_in_txn(_txn, _action), do: :ok
 
   @doc false
   def rearm_selected_in_txn(txn, event) do
