@@ -311,7 +311,8 @@ defmodule Tightbeam.RowReactions.Store do
           txn,
           event,
           Map.put(current, "original", original),
-          audience_overrides
+          audience_overrides,
+          existing
         )
       else
         {Rules.reaction_plans(
@@ -328,15 +329,46 @@ defmodule Tightbeam.RowReactions.Store do
         {:ok, message} ->
           # An elected action retains its frozen plan across a failed live
           # recheck. Only the admission placeholder has no invocation yet.
-          record(txn, action, "pending", action["result"], at, message)
+          record(
+            txn,
+            action,
+            "pending",
+            action["result"],
+            at,
+            preserve_assignment_rearm_reason(action, message)
+          )
 
         :error ->
           reconcile_selected_plan(txn, action, Map.get(plans, action["id"]), at)
       end
     end
 
-    actions(txn, event["org"], event["id"])
+    # A failed live check records its attempt but cannot execute this slot in
+    # the same pass. A later withdrawal still returns the canceled action so
+    # its previously recorded wake can be cleaned up.
+    Enum.reject(actions(txn, event["org"], event["id"]), fn action ->
+      action["status"] == "pending" and Map.has_key?(evaluation_errors, action["id"])
+    end)
   end
+
+  defp preserve_assignment_rearm_reason(
+         %{"plan" => %{"kind" => "assign"}, "error" => prior},
+         message
+       )
+       when is_binary(prior) do
+    cond do
+      String.contains?(prior, "target_unavailable") ->
+        message <> " (prior assignment refusal: target_unavailable)"
+
+      String.contains?(prior, "reaction_action_stale") ->
+        message <> " (prior assignment refusal: reaction_action_stale)"
+
+      true ->
+        message
+    end
+  end
+
+  defp preserve_assignment_rearm_reason(_action, message), do: message
 
   defp reconcile_selected_plan(txn, action, plan, at) do
     case plan do
@@ -394,28 +426,43 @@ defmodule Tightbeam.RowReactions.Store do
     end
   end
 
-  defp captured_plan_results(txn, event, facts, audience_overrides) do
-    for rail <- Rules.reaction_rails(txn),
-        rail.mode == :event,
-        event["kind"] in rail.events,
-        effect <- rail.effects,
+  defp captured_plan_results(txn, event, facts, audience_overrides, existing) do
+    rails = Rules.reaction_rails(txn)
+
+    for %{"status" => "pending", "id" => action_id, "plan" => stored} <- existing,
         reduce: {%{}, %{}} do
       {plans, errors} ->
-        identity = [event["org"], rail.family, event["id"], effect["slot"]]
-        action_id = id(identity)
+        candidates =
+          for rail <- rails,
+              rail.mode == :event,
+              rail.name == stored["rule"],
+              rail.family == stored["family"],
+              event["kind"] in rail.events,
+              effect <- rail.effects,
+              effect["slot"] == stored["slot"],
+              do: %{rail | effects: [effect]}
 
-        try do
-          [plan] =
-            Tightbeam.RowReactions.Plan.evaluate(
-              [%{rail | effects: [effect]}],
-              event,
-              facts,
-              audience_overrides
-            )
+        case candidates do
+          [candidate] ->
+            try do
+              [plan] =
+                Tightbeam.RowReactions.Plan.evaluate(
+                  [candidate],
+                  event,
+                  facts,
+                  audience_overrides
+                )
 
-          {Map.put(plans, action_id, plan), errors}
-        rescue
-          error -> {plans, Map.put(errors, action_id, Exception.message(error))}
+              {Map.put(plans, action_id, plan), errors}
+            rescue
+              error -> {plans, Map.put(errors, action_id, Exception.message(error))}
+            end
+
+          [] ->
+            {plans, errors}
+
+          _ ->
+            {plans, Map.put(errors, action_id, "reaction action owner is ambiguous")}
         end
     end
   end

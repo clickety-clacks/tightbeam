@@ -59,10 +59,11 @@ defmodule Tightbeam.RowReactions.Assign do
   def record_pointer_in_txn(_txn, _action), do: :ok
 
   @doc false
-  def rearm_selected_in_txn(txn, event) do
+  def rearm_selected_in_txn(txn, eligible) do
     for %{"id" => id, "status" => "pending", "plan" => %{"kind" => "assign"}} = action <-
-          Store.actions(txn, event["org"], event["id"]) do
-      owed = Map.merge(action, %{"org" => event["org"], "event_id" => event["id"]})
+          eligible do
+      [org, _family, event_id, _slot] = action["plan"]["identity"]
+      owed = Map.merge(action, %{"org" => org, "event_id" => event_id})
 
       if rearmable_failure?(action["error"]) and
            RowReactions.claim_assignment_in_txn(txn, owed) == :ok,

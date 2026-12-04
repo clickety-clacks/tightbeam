@@ -727,10 +727,10 @@ defmodule Tightbeam.RowReactions do
 
     facts = current_facts(txn, event, original, transition)
 
-    Store.reconcile(txn, event, original, facts, at)
-    |> Enum.each(&execute_action(txn, event, &1, at))
+    eligible = Store.reconcile(txn, event, original, facts, at)
+    Enum.each(eligible, &execute_action(txn, event, &1, at))
 
-    Assign.rearm_selected_in_txn(txn, event)
+    Assign.rearm_selected_in_txn(txn, eligible)
 
     :ok
   end
