@@ -857,10 +857,10 @@ defmodule Tightbeam.Dispatch do
     exception in DB.Timeout ->
       reraise exception, __STACKTRACE__
 
-    exception in [DB.Overloaded, MatchError, CaseClauseError] ->
-      # An overloaded database is a refusal for the caller to retry, decided in
-      # dispatch/3, not a handler crash to record.
-      if DB.overload_error?(exception),
+    exception in [DB.Overloaded, DB.DeadlineExceeded, DB.Error, MatchError, CaseClauseError] ->
+      # Preserve owner-confirmed transient failures for the request boundary.
+      # They are not handler crashes to audit as permanent failures.
+      if DB.overload_error?(exception) or DB.transient_error?(exception),
         do: reraise(exception, __STACKTRACE__),
         else: {:raised, exception, __STACKTRACE__}
 

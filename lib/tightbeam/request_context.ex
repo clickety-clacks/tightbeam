@@ -105,6 +105,17 @@ defmodule Tightbeam.RequestContext do
     :ok
   end
 
+  @doc false
+  def db_effect_possible do
+    if context = Process.get(@key),
+      do: Process.put(@key, Map.put(context, :db_effect_possible, true))
+
+    :ok
+  end
+
+  @doc false
+  def db_effect_possible?, do: Map.get(capture(), :db_effect_possible, false)
+
   def idempotent? do
     case Process.get(@key) do
       %{idempotent: true} -> true

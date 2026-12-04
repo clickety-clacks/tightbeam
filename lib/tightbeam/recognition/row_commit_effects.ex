@@ -48,7 +48,7 @@ defmodule Tightbeam.Recognition.RowCommitEffects do
   end
 
   def replay(_txn, 2, %{"unbuildable" => cause}),
-    do: raise(unbuildable_failure(cause))
+    do: raise(Tightbeam.Recognition.Failure.unbuildable(cause))
 
   # The owner is looked up at replay exactly as the closure looked it up after
   # the commit: while the holder is missing it fails, and the row retries.
@@ -63,17 +63,4 @@ defmodule Tightbeam.Recognition.RowCommitEffects do
 
   defp deferred_owner?(%{owner_user_id: %{deferred: _}}), do: true
   defp deferred_owner?(_transition), do: false
-
-  # Stored fields reach a log or a failure record only if they are words the
-  # failure description writes; anything else is reported as unknown.
-  defp unbuildable_failure(cause) do
-    cause = if is_map(cause), do: cause, else: %{}
-    alias Tightbeam.Recognition.Failure
-
-    %Failure{
-      code: "unbuildable:" <> Failure.recognized_class(cause["class"]),
-      cause: Failure.recognized_code(cause["code"]),
-      message: "the follow-up could not be built when its change committed"
-    }
-  end
 end
