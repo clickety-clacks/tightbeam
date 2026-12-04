@@ -915,6 +915,8 @@ defmodule Tightbeam.HarnessRecoveryMainWakeTest do
     assert %{state: "pending", due_at: 1, session_key: ^healthy_recipient} =
              Wakes.get(ctx.db, "w_ordinary_recovery_sibling")
 
+    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
+
     _ = NoticeBatcher.recover(ctx.db, System.system_time(:millisecond) + 1000)
     assert [%{delivery_wake_id: carrier}] =
              NoticeBatcher.source_refs(ctx.db, "w_ordinary_recovery_sibling")
