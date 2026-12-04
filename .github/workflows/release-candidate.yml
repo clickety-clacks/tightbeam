@@ -15,7 +15,7 @@ on:
         required: true
         type: string
       darwin_test_runner:
-        description: "Runner for the full Darwin test. self-hosted-tb-macos is accepted only for a manual run of main on this repository's main workflow."
+        description: "Runner for the full Darwin test. self-hosted-tb-macos requires a manual run from the exact candidate branch head."
         required: false
         type: choice
         default: hosted
@@ -34,6 +34,8 @@ jobs:
       candidate_ref: ${{ steps.candidate.outputs.ref }}
       candidate_sha: ${{ steps.candidate.outputs.sha }}
       darwin_test_runner: ${{ steps.candidate.outputs.darwin_test_runner }}
+      manual_branch: ${{ steps.candidate.outputs.manual_branch }}
+      protected_base_sha: ${{ steps.candidate.outputs.protected_base_sha }}
     env:
       CANDIDATE_BRANCH: ${{ github.event_name == 'workflow_dispatch' && inputs.candidate_branch || github.ref_name }}
       CANDIDATE_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.candidate_sha || github.sha }}
@@ -54,9 +56,19 @@ jobs:
           git check-ref-format "refs/heads/$CANDIDATE_BRANCH"
           [ "$(git rev-parse HEAD)" = "$CANDIDATE_SHA" ]
 
-          # The full Darwin test stays on the hosted runner unless a manual run of
-          # this repository's main workflow, for its exact main head, asks for the
-          # self-hosted tb-macos runner. Any other request fails here.
+          manual_branch=false
+          if [ "$GITHUB_REPOSITORY" = clickety-clacks/tightbeam ] &&
+             [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] &&
+             [ "$GITHUB_REF_TYPE" = branch ] &&
+             printf '%s\n' "$CANDIDATE_BRANCH" | grep -Eq '^release-candidate/[A-Za-z0-9._/-]+$' &&
+             [ "$GITHUB_REF" = "refs/heads/$CANDIDATE_BRANCH" ] &&
+             [ "$GITHUB_REF_NAME" = "$CANDIDATE_BRANCH" ] &&
+             [ "$GITHUB_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/release-candidate.yml@$GITHUB_REF" ] &&
+             [ "$CANDIDATE_SHA" = "$GITHUB_SHA" ] &&
+             [ "$CANDIDATE_SHA" = "$GITHUB_WORKFLOW_SHA" ]; then
+            manual_branch=true
+          fi
+
           case "$DARWIN_TEST_RUNNER" in
             hosted) ;;
             self-hosted-tb-macos)
@@ -70,8 +82,10 @@ jobs:
                  [ "$CANDIDATE_SHA" = "$GITHUB_SHA" ] &&
                  [ "$CANDIDATE_SHA" = "$GITHUB_WORKFLOW_SHA" ]; then
                 :
+              elif [ "$manual_branch" = true ]; then
+                :
               else
-                echo "release candidate: darwin_test_runner=self-hosted-tb-macos is only accepted for a manual run of main, dispatched from main of this repository, with candidate_sha equal to that main head" >&2
+                echo "release candidate: self-hosted Darwin requires a manual run from the exact candidate branch head in this repository" >&2
                 exit 1
               fi
               ;;
@@ -120,6 +134,8 @@ jobs:
           printf 'ref=refs/heads/%s\n' "$CANDIDATE_BRANCH" >> "$GITHUB_OUTPUT"
           printf 'sha=%s\n' "$CANDIDATE_SHA" >> "$GITHUB_OUTPUT"
           printf 'darwin_test_runner=%s\n' "$DARWIN_TEST_RUNNER" >> "$GITHUB_OUTPUT"
+          printf 'manual_branch=%s\n' "$manual_branch" >> "$GITHUB_OUTPUT"
+          printf 'protected_base_sha=%s\n' "$base" >> "$GITHUB_OUTPUT"
 
       # This one-day artifact only carries the checked input between jobs. It is not proof.
       - uses: actions/upload-artifact@v4
@@ -388,6 +404,8 @@ jobs:
           CANDIDATE_BRANCH: ${{ needs.metadata.outputs.candidate_branch }}
           CANDIDATE_REF: ${{ needs.metadata.outputs.candidate_ref }}
           CANDIDATE_SHA: ${{ needs.metadata.outputs.candidate_sha }}
+          CANDIDATE_PROTECTED_BASE_SHA: ${{ needs.metadata.outputs.protected_base_sha }}
+          MANUAL_BRANCH_CANDIDATE: ${{ needs.metadata.outputs.manual_branch }}
         run: |
           sh packaging/assemble.sh
           package=$(find _build/npm -maxdepth 1 -type f -name 'tightbeam-*.tgz')
@@ -464,16 +482,24 @@ jobs:
             sha256sum release-candidate-manifest.json
           ) > evidence/SHA256SUMS
 
-      - name: Create the selector-ready staging payload for a main candidate
-        if: needs.metadata.outputs.candidate_branch == 'main'
+      - name: Create the selector-ready staging payload
+        if: needs.metadata.outputs.candidate_branch == 'main' || needs.metadata.outputs.manual_branch == 'true'
         env:
           CANDIDATE_SHA: ${{ needs.metadata.outputs.candidate_sha }}
+          CANDIDATE_REF: ${{ needs.metadata.outputs.candidate_ref }}
+          MANUAL_BRANCH: ${{ needs.metadata.outputs.manual_branch }}
           WORKFLOW_SHA: ${{ github.workflow_sha }}
         run: |
           version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' cli/Cargo.toml)
           build=$(git rev-list --count "$CANDIDATE_SHA")
           release_tag="v$version+$build"
-          sh scripts/validate_release_tag.sh "$release_tag" "$CANDIDATE_SHA" --selected-candidate
+          set --
+          if [ "$MANUAL_BRANCH" = true ]; then
+            sh scripts/validate_release_tag.sh "$release_tag" "$CANDIDATE_SHA" --selected-candidate-branch "$CANDIDATE_REF"
+            set -- --expected-ref "$CANDIDATE_REF"
+          else
+            sh scripts/validate_release_tag.sh "$release_tag" "$CANDIDATE_SHA" --selected-candidate
+          fi
           python3 scripts/verify_release_candidate_stage.py create \
             --proof-manifest evidence/release-candidate-manifest.json \
             --evidence-root evidence \
@@ -486,19 +512,19 @@ jobs:
             --workflow-sha "$WORKFLOW_SHA" \
             --release-tag "$release_tag" \
             --version "$version" \
-            --require-embedded-provenance
+            --require-embedded-provenance "$@"
           (
             cd candidate-stage
             sha256sum --check SHA256SUMS
           )
 
       - uses: actions/setup-node@v4
-        if: needs.metadata.outputs.candidate_branch == 'main'
+        if: needs.metadata.outputs.candidate_branch == 'main' || needs.metadata.outputs.manual_branch == 'true'
         with:
           node-version: "24"
 
       - name: Dry-run the install channel payloads
-        if: needs.metadata.outputs.candidate_branch == 'main'
+        if: needs.metadata.outputs.candidate_branch == 'main' || needs.metadata.outputs.manual_branch == 'true'
         run: |
           release_tag=$(jq -er .tag candidate-stage/release-provenance.json)
           node packaging/prepare-install-channels.mjs "$release_tag" candidate-stage/SHA256SUMS "$RUNNER_TEMP/install-channels"
@@ -520,7 +546,7 @@ jobs:
           if-no-files-found: error
 
       - uses: actions/upload-artifact@v4
-        if: needs.metadata.outputs.candidate_branch == 'main'
+        if: needs.metadata.outputs.candidate_branch == 'main' || needs.metadata.outputs.manual_branch == 'true'
         with:
           name: release-candidate-stage-${{ needs.metadata.outputs.candidate_sha }}
           path: candidate-stage/
@@ -529,7 +555,7 @@ jobs:
 
   installer-setup:
     needs: [metadata, proof]
-    if: needs.metadata.outputs.candidate_branch == 'main'
+    if: needs.metadata.outputs.candidate_branch == 'main' || needs.metadata.outputs.manual_branch == 'true'
     runs-on: ubuntu-24.04
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
