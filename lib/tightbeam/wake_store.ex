@@ -132,6 +132,25 @@ defmodule Tightbeam.WakeStore do
     }
   end
 
+  def retry_lineage_in_txn(%Txn{} = txn, wake_id) do
+    case Txn.q(
+           txn,
+           """
+           SELECT rootWakeId,attempt,sourceTurnSeq,retryWakeId FROM wake_retry_attempts
+           WHERE wakeId=?1
+           """,
+           [wake_id]
+         ) do
+      [] -> {wake_id, 0, nil, nil}
+      [[root, attempt, previous_seq, successor]] -> {root, attempt, previous_seq, successor}
+    end
+  end
+
+  def retry_wake_id(root_wake_id, attempt) do
+    digest = :crypto.hash(:sha256, "#{root_wake_id}:#{attempt}")
+    "wr_" <> Base.encode16(digest, case: :lower)
+  end
+
   defp decode_optional(nil), do: nil
   defp decode_optional(value), do: JSON.decode!(value)
 end

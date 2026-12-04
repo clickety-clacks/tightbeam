@@ -3846,9 +3846,9 @@ defmodule Tightbeam.Wakes do
   end
 
   defp schedule_retry_in_txn(txn, wake, turn, cause \\ "rate-limit-dead") do
-    {root_wake_id, attempt} = retry_identity_in_txn(txn, wake.wake_id)
+    {root_wake_id, attempt, _, _} = WakeStore.retry_lineage_in_txn(txn, wake.wake_id)
     next_attempt = attempt + 1
-    retry_wake_id = retry_wake_id(root_wake_id, next_attempt)
+    retry_wake_id = WakeStore.retry_wake_id(root_wake_id, next_attempt)
     observed_at = turn.ended_at || now()
 
     Txn.q(
@@ -3962,8 +3962,8 @@ defmodule Tightbeam.Wakes do
     unless undelivered_notice_in_txn?(txn, previous_id),
       do: raise(ArgumentError, "notice has no undelivered attempt to resume")
 
-    {root, attempt} = retry_identity_in_txn(txn, previous_id)
-    id = retry_wake_id(root, attempt + 1)
+    {root, attempt, _, _} = WakeStore.retry_lineage_in_txn(txn, previous_id)
+    id = WakeStore.retry_wake_id(root, attempt + 1)
 
     Txn.q(
       txn,
@@ -4000,22 +4000,6 @@ defmodule Tightbeam.Wakes do
       wake ->
         wake
     end
-  end
-
-  defp retry_identity_in_txn(txn, wake_id) do
-    case Txn.q(
-           txn,
-           "SELECT rootWakeId, attempt FROM wake_retry_attempts WHERE wakeId=?1",
-           [wake_id]
-         ) do
-      [[root_wake_id, attempt]] -> {root_wake_id, attempt}
-      [] -> {wake_id, 0}
-    end
-  end
-
-  defp retry_wake_id(root_wake_id, attempt) do
-    digest = :crypto.hash(:sha256, "#{root_wake_id}:#{attempt}")
-    "wr_" <> Base.encode16(digest, case: :lower)
   end
 
   defp retry_delay_ms(attempt) do
