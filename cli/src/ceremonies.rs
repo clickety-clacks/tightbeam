@@ -608,29 +608,42 @@ const FINISH_UNCONFIRMED: &str = "the gateway accepted the finish request but di
      credential can be assumed either way -- run `tightbeam doctor` to see what is \
      actually installed, and re-run the ceremony if it is not there.";
 
-// The dispatch error ends with a structured machine reading. Retain only
-// known classes or the numeric HTTP status, never a message or error fields.
+// Retain the local deadline refusal or controlled classes from the machine
+// reading. Never print free-form messages or request fields.
 fn cancellation_diagnostic(error: &str) -> String {
+    if error == "gateway request refused because the onboarding lease expired" {
+        return "(lease_expired): onboarding lease expired before cancellation was confirmed"
+            .to_owned();
+    }
+
     let diagnostic = error
         .lines()
         .last()
         .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok());
     if let Some(diagnostic) = diagnostic {
-        if diagnostic
+        match diagnostic
             .pointer("/error/code")
             .and_then(serde_json::Value::as_str)
-            == Some("transport_failed")
         {
-            let kind = match diagnostic
-                .pointer("/error/kind")
-                .and_then(serde_json::Value::as_str)
-            {
-                Some("ConnectionFailed") => "ConnectionFailed",
-                Some("Dns") => "Dns",
-                Some("Io") => "Io",
-                _ => "transport_failed",
-            };
-            return format!("({kind}): gateway transport failed");
+            Some("transport_failed") => {
+                let kind = match diagnostic
+                    .pointer("/error/kind")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    Some("ConnectionFailed") => "ConnectionFailed",
+                    Some("Dns") => "Dns",
+                    Some("Io") => "Io",
+                    _ => "transport_failed",
+                };
+                return format!("({kind}): gateway transport failed");
+            }
+            Some("response_unreadable") => {
+                return "(response_unreadable): could not read the gateway response".to_owned();
+            }
+            Some("response_undecodable") => {
+                return "(response_undecodable): could not decode the gateway response".to_owned();
+            }
+            _ => {}
         }
         if let Some(status) = diagnostic["httpStatus"]
             .as_u64()
@@ -4350,6 +4363,7 @@ mod tests {
                 token: "signal-fixture-token".to_owned(),
                 origin: crate::dispatch::Origin::Provisioned,
             };
+            let cancellations = std::cell::Cell::new(0);
             let result = onboard(
                 &Identity::User("signal-fixture".to_owned()),
                 "openai",
@@ -4358,9 +4372,8 @@ mod tests {
                 None,
                 None,
                 &endpoint,
-                |_, request, _| {
-                    let request: serde_json::Value =
-                        serde_json::from_str(&request.body_json).unwrap();
+                |endpoint, spec, deadline| {
+                    let request: serde_json::Value = serde_json::from_str(&spec.body_json).unwrap();
                     match request
                         .pointer("/params/phase")
                         .and_then(serde_json::Value::as_str)
@@ -4375,16 +4388,37 @@ mod tests {
                                 .pointer("/params/leaseId")
                                 .and_then(serde_json::Value::as_str)
                                 .expect("cancel must identify the lease from begin");
+                            assert!(
+                                deadline.is_some(),
+                                "cancellation uses the ceremony deadline"
+                            );
+                            cancellations.set(cancellations.get() + 1);
                             fs::write(&cancel, lease).unwrap();
-                            let diagnostic = if scenario == "transport" {
-                                serde_json::json!({"ok": false, "error": {
+                            if scenario == "expired" {
+                                return dispatch::send_to_with_deadline(
+                                    endpoint,
+                                    spec,
+                                    Some(Instant::now() - Duration::from_secs(1)),
+                                );
+                            }
+                            let diagnostic = match scenario.as_str() {
+                                "transport" => serde_json::json!({"ok": false, "error": {
                                     "code": "transport_failed", "kind": "ConnectionFailed",
                                     "message": "private-cancellation-marker"
-                                }})
-                            } else {
-                                serde_json::json!({"ok": false, "httpStatus": 409, "error": {
-                                    "code": "lease_conflict", "message": "private-cancellation-marker"
-                                }})
+                                }}),
+                                "gateway" => serde_json::json!({"ok": false, "httpStatus": 409,
+                                    "error": {"code": "lease_conflict",
+                                              "message": "private-cancellation-marker"}
+                                }),
+                                "unreadable" => serde_json::json!({"ok": false, "httpStatus": 200,
+                                    "error": {"code": "response_unreadable",
+                                              "message": "private-cancellation-marker"}
+                                }),
+                                "undecodable" => serde_json::json!({"ok": false, "httpStatus": 200,
+                                    "error": {"code": "response_undecodable",
+                                              "body": "private-cancellation-marker"}
+                                }),
+                                _ => panic!("unexpected cancellation scenario"),
                             };
                             Err(format!("private-cancellation-marker\n{diagnostic}"))
                         }
@@ -4398,6 +4432,7 @@ mod tests {
                 error,
                 "codex device-code login was interrupted by signal 15"
             );
+            assert_eq!(cancellations.get(), 1);
             assert!(!std::path::Path::new(&staging).exists());
             assert!(std::path::Path::new(&marker).exists());
             return;
@@ -4406,6 +4441,18 @@ mod tests {
         for (scenario, expected) in [
             ("transport", "(ConnectionFailed): gateway transport failed"),
             ("gateway", "(HTTP): gateway returned status 409"),
+            (
+                "expired",
+                "(lease_expired): onboarding lease expired before cancellation was confirmed",
+            ),
+            (
+                "unreadable",
+                "(response_unreadable): could not read the gateway response",
+            ),
+            (
+                "undecodable",
+                "(response_undecodable): could not decode the gateway response",
+            ),
         ] {
             let root = std::env::temp_dir().join(format!(
                 "tightbeam-codex-signal-{}-{:?}",
