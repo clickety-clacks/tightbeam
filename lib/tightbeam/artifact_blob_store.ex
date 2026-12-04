@@ -9,6 +9,7 @@ defmodule Tightbeam.ArtifactBlobStore do
   @default_budget 64 * @gib
   @default_floor_bytes 100 * @gib
   @default_floor_percent 5
+  @full_notice_interval_ms 24 * 60 * 60 * 1000
 
   def options(base_dir, overrides \\ []) do
     archive = Tightbeam.WorkspaceCleanup.archive_root(%{ssh: nil, base_dir: base_dir})
@@ -65,26 +66,35 @@ defmodule Tightbeam.ArtifactBlobStore do
       |> Enum.flat_map(&Path.wildcard(Path.join(root, &1)))
       |> Enum.sum_by(fn path -> File.stat!(path).size end)
 
-    {:ok,
-     %{
-       root: root,
-       staging: staging,
-       used: used,
-       staged: 0,
-       budget: Keyword.get(opts, :budget_bytes, @default_budget),
-       floor_bytes: Keyword.get(opts, :floor_bytes, @default_floor_bytes),
-       floor_percent: Keyword.get(opts, :floor_percent, @default_floor_percent),
-       disk_space: Keyword.get(opts, :disk_space, &disk_space/1),
-       uploads: %{}
-     }}
+    state =
+      %{
+        root: root,
+        staging: staging,
+        used: used,
+        staged: 0,
+        budget: Keyword.get(opts, :budget_bytes, @default_budget),
+        floor_bytes: Keyword.get(opts, :floor_bytes, @default_floor_bytes),
+        floor_percent: Keyword.get(opts, :floor_percent, @default_floor_percent),
+        disk_space: Keyword.get(opts, :disk_space, &disk_space/1),
+        uploads: %{},
+        db: Keyword.get(opts, :db),
+        clock: Keyword.get(opts, :clock, fn -> System.system_time(:millisecond) end),
+        full_notice: nil
+      }
+
+    {:ok, %{state | full_notice: load_full_notice(state)}}
   end
 
   @impl true
   def handle_call({:begin_upload, opts}, {caller, _}, state) do
+    state =
+      if state.full_notice, do: observe_recovery(state, measure_capacity(state)), else: state
+
     upload = Process.monitor(caller)
 
     entry = %{
       expected: Keyword.get(opts, :expected_sha),
+      artifact: Keyword.get(opts, :artifact),
       allow_unpinned: Keyword.get(opts, :allow_unpinned, false),
       hash: :crypto.hash_init(:sha256),
       size: 0,
@@ -129,7 +139,10 @@ defmodule Tightbeam.ArtifactBlobStore do
     {:reply, :ok, cleanup(state, upload)}
   end
 
-  def handle_call(:capacity, _from, state), do: {:reply, measure_capacity(state), state}
+  def handle_call(:capacity, _from, state) do
+    result = measure_capacity(state)
+    {:reply, result, observe_recovery(state, result)}
+  end
 
   @impl true
   def handle_info({:DOWN, upload, :process, _, _}, state), do: {:noreply, cleanup(state, upload)}
@@ -273,17 +286,150 @@ defmodule Tightbeam.ArtifactBlobStore do
   defp no_capacity(state, entry, digest) do
     {state, entry} = discard_stage(state, entry)
 
+    capacity = measure_capacity(state)
+    state = notify_full(state, entry, digest, capacity)
+
     result =
       if entry.allow_unpinned do
         {:ok, %{pin(entry, digest) | custody: "unpinned"}}
       else
-        case measure_capacity(state) do
+        case capacity do
           {:ok, capacity} -> {:error, {:capacity, capacity}}
           error -> error
         end
       end
 
     {result, state, entry}
+  end
+
+  defp observe_recovery(%{full_notice: %{size: size}} = state, {:ok, capacity}) do
+    if capacity.used_bytes + capacity.staged_bytes + size <= capacity.effective_limit_bytes and
+         capacity.free_bytes > capacity.free_floor_bytes,
+       do: clear_full_notice(state),
+       else: state
+  end
+
+  defp observe_recovery(state, _capacity), do: state
+
+  defp notify_full(%{db: nil} = state, _entry, _digest, _capacity), do: state
+
+  defp notify_full(state, entry, digest, {:ok, capacity}) do
+    at = state.clock.()
+
+    if is_nil(state.full_notice) or at - state.full_notice.at >= @full_notice_interval_ms do
+      artifact = entry.artifact || "sha256:" <> digest
+
+      prompt =
+        "Artifact content capture refused: #{artifact} (#{entry.size} bytes). " <>
+          "Artifact store full: used #{capacity.used_bytes} bytes versus effective limit " <>
+          "#{capacity.effective_limit_bytes} bytes; volume free #{capacity.free_bytes} bytes " <>
+          "versus floor #{capacity.free_floor_bytes} bytes. " <>
+          "Free space, move data to a second drive, or, with the user's yes, adjust " <>
+          "TIGHTBEAM_ARTIFACT_BLOB_BUDGET_BYTES / TIGHTBEAM_ARTIFACT_BLOB_FREE_FLOOR_BYTES / " <>
+          "TIGHTBEAM_ARTIFACT_BLOB_FREE_FLOOR_PERCENT. Raising the budget allows more blobs; " <>
+          "lowering the free floor permits using more of the volume."
+
+      result =
+        notice_transaction(state, fn txn ->
+          # Same user-contact Main selection as the instance-wide auth blocker notice.
+          case Tightbeam.DB.Txn.q(txn, """
+               SELECT sessionKey,ownerUserId FROM sessions
+               WHERE kind='main' AND state='active'
+               ORDER BY ownerUserId,sessionKey LIMIT 1
+               """) do
+            [[key, owner]] ->
+              Tightbeam.Wakes.schedule_in_txn(txn, %{
+                session_key: key,
+                owner_user_id: owner,
+                origin: "process:tightbeam",
+                prompt: prompt,
+                due_at: at,
+                class: "blocker"
+              })
+
+              notice = %{at: at, size: entry.size}
+
+              Tightbeam.DB.Txn.q(
+                txn,
+                """
+                INSERT INTO org_settings(key,value,updatedAt) VALUES(?1,?2,?3)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value,updatedAt=excluded.updatedAt
+                """,
+                [notice_key(state), JSON.encode!(notice), at]
+              )
+
+              notice
+
+            [] ->
+              Logger.warning(prompt <> " No active Main session available.")
+              false
+          end
+        end)
+
+      case result do
+        {:ok, %{at: _} = notice} -> %{state | full_notice: notice}
+        _ -> state
+      end
+    else
+      state
+    end
+  end
+
+  defp notify_full(state, _entry, _digest, _capacity), do: state
+
+  defp notice_key(state), do: "artifact_blob_full_notice:" <> state.root
+
+  defp load_full_notice(%{db: nil}), do: nil
+
+  defp load_full_notice(state) do
+    case notice_transaction(state, fn txn ->
+           case Tightbeam.DB.Txn.q(txn, "SELECT value FROM org_settings WHERE key=?1", [
+                  notice_key(state)
+                ]) do
+             [[value]] ->
+               %{"at" => at, "size" => size} = JSON.decode!(value)
+               %{at: at, size: size}
+
+             [] ->
+               nil
+           end
+         end) do
+      {:ok, notice} -> notice
+      _ -> nil
+    end
+  end
+
+  defp clear_full_notice(%{db: nil} = state), do: %{state | full_notice: nil}
+
+  defp clear_full_notice(state) do
+    case notice_transaction(state, fn txn ->
+           Tightbeam.DB.Txn.q(txn, "DELETE FROM org_settings WHERE key=?1", [notice_key(state)])
+         end) do
+      {:ok, _} -> %{state | full_notice: nil}
+      _ -> state
+    end
+  end
+
+  # Notification failure must never replace the capture refusal or kill other uploads.
+  defp notice_transaction(state, fun) do
+    try do
+      case Tightbeam.DB.transaction(state.db, fun) do
+        {:ok, _} = result ->
+          result
+
+        {:error, _} = error ->
+          Logger.warning("Artifact store full notice persistence failed; will retry on refusal")
+          error
+      end
+    rescue
+      _ ->
+        Logger.warning("Artifact store full notice persistence raised; will retry on refusal")
+        {:error, :notice_failed}
+    catch
+      kind, _ ->
+        Logger.warning("Artifact store full notice persistence #{kind}; will retry on refusal")
+        {:error, :notice_failed}
+    end
   end
 
   defp pin(entry, digest), do: %{custody: "pinned", sha256: digest, size: entry.size}

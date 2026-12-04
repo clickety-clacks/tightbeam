@@ -229,6 +229,22 @@ defmodule Tightbeam.Recognition.Failure do
 
   defp tag_word?(tag), do: tag in @tag_words or exception_name?(tag)
 
+  @doc """
+  The failure a follow-up raises at replay when its transitions could not be
+  built when its change committed: the stored class and code, as far as they
+  are words this module writes.
+  """
+  @spec unbuildable(term()) :: t()
+  def unbuildable(cause) do
+    cause = if is_map(cause), do: cause, else: %{}
+
+    %__MODULE__{
+      code: "unbuildable:" <> recognized_class(cause["class"]),
+      cause: recognized_code(cause["code"]),
+      message: "the follow-up could not be built when its change committed"
+    }
+  end
+
   # Never creates an atom: a name this build has no atom for is not one of its
   # exceptions. An existing atom names code this build already ships.
   defp exception_name?(name) do

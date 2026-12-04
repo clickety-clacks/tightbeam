@@ -78,6 +78,12 @@ def expected_values(args: argparse.Namespace) -> dict[str, str]:
     for name, value in (("source SHA", args.source_sha), ("workflow SHA", args.workflow_sha)):
         if SHA_RE.fullmatch(value) is None:
             refuse(f"{name} must be exact lower-case 40-hex")
+    if args.expected_ref != "refs/heads/main" and not (
+        args.expected_ref.startswith("refs/heads/release-candidate/")
+        and args.expected_ref != "refs/heads/release-candidate/"
+        and git(args.repository_root, "check-ref-format", args.expected_ref) == ""
+    ):
+        refuse("selector staging requires main or a release-candidate branch ref")
     if args.source_sha != args.workflow_sha:
         refuse("main candidate workflow SHA must equal the candidate source SHA")
     if not args.run_id.isdigit():
@@ -97,6 +103,7 @@ def expected_values(args: argparse.Namespace) -> dict[str, str]:
         refuse("workflow server URL must use HTTPS")
     return {
         "repository": args.repository,
+        "candidate_ref": args.expected_ref,
         "run_id": args.run_id,
         "source_sha": args.source_sha,
         "workflow_sha": args.workflow_sha,
@@ -113,6 +120,9 @@ def verify_embedded_provenance(path: Path, expected: dict[str, str]) -> None:
         "tag": expected["release_tag"],
         "commit": expected["source_sha"],
     }
+    if expected["candidate_ref"] != "refs/heads/main":
+        record["candidate_ref"] = expected["candidate_ref"]
+        record["protected_base_sha"] = expected["protected_base_sha"]
     with tarfile.open(path, "r:gz") as archive:
         members = [member for member in archive if member.name == "tightbeam/release-provenance.json"]
         if len(members) != 1 or not members[0].isfile():
@@ -135,8 +145,8 @@ def proof_packages(proof: dict[str, Any], evidence_root: Path, expected: dict[st
         refuse("candidate proof has the wrong schema")
     if proof["repository"] != expected["repository"]:
         refuse("candidate proof repository mismatch")
-    if proof["candidate_ref"] != "refs/heads/main":
-        refuse("selector staging is available only for main candidates")
+    if proof["candidate_ref"] != expected["candidate_ref"]:
+        refuse("candidate proof ref does not match the selected candidate ref")
     for field in ("source_sha", "workflow_sha", "run_id"):
         if str(proof[field]) != expected[field]:
             refuse(f"candidate proof {field} mismatch")
@@ -257,6 +267,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--repository", required=True)
     parser.add_argument("--server-url", required=True)
     parser.add_argument("--run-id", required=True)
+    parser.add_argument("--expected-ref", default="refs/heads/main")
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--workflow-sha", required=True)
     parser.add_argument("--release-tag", required=True)
@@ -274,6 +285,12 @@ def main() -> int:
         if proof_path.read_bytes() != canonical_bytes(proof):
             refuse("candidate proof is not canonical JSON")
         packages = proof_packages(proof, args.evidence_root, expected)
+        if expected["candidate_ref"] != "refs/heads/main":
+            base = proof["protected_base_sha"]
+            if not isinstance(base, str) or SHA_RE.fullmatch(base) is None:
+                refuse("candidate proof has an invalid protected base SHA")
+            git(args.repository_root, "merge-base", "--is-ancestor", base, args.source_sha)
+            expected["protected_base_sha"] = base
         if args.require_embedded_provenance:
             for package in packages.values():
                 verify_embedded_provenance(package, expected)

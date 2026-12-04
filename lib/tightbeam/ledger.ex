@@ -1162,15 +1162,28 @@ defmodule Tightbeam.Ledger do
   defp claim_account_route(_txn, _session_key, false), do: :legacy
 
   defp claim_account_route(txn, session_key, true) do
+    {trial_seq, trial_join} =
+      case Txn.q(
+             txn,
+             "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='account_reset_trials'"
+           ) do
+        [[1]] ->
+          {"trial.firstTurnSeq",
+           "LEFT JOIN account_reset_trials AS trial ON trial.accountId = account.id"}
+
+        [] ->
+          {"NULL", ""}
+      end
+
     case Txn.q(
            txn,
            """
            SELECT serving.accountId, account.slot, account.signedInAt, account.loginState,
-                  account.enabled, trial.firstTurnSeq, fence.adapterKey
+                  account.enabled, #{trial_seq}, fence.adapterKey
            FROM sessions INNER JOIN account_serving AS serving
              ON sessions.harness = serving.harness AND sessions.host = serving.host
            LEFT JOIN provider_accounts AS account ON account.id = serving.accountId
-           LEFT JOIN account_reset_trials AS trial ON trial.accountId = account.id
+           #{trial_join}
            LEFT JOIN harness_park_fences AS fence
              ON fence.adapterKey = serving.harness || ':shared@' || serving.host
            WHERE sessions.sessionKey = ?1
@@ -2023,6 +2036,13 @@ defmodule Tightbeam.Ledger do
         Enum.each(seqs, &append_terminal_in_txn(txn, &1, terminal, opts))
         []
 
+      :work_item_followthrough ->
+        Enum.each(seqs, fn seq ->
+          Tightbeam.RowReactions.work_item_terminal_in_txn(txn, seq, terminal, opts[:work_outcome])
+        end)
+
+        []
+
       :stale_settlement_history ->
         event = Keyword.fetch!(opts, :stale_settlement_event)
         Enum.each(seqs, &append_stale_settlement_terminal_in_txn(txn, &1, terminal, event))
@@ -2088,7 +2108,7 @@ defmodule Tightbeam.Ledger do
     do: [:recovery_notice, :history, :row_commit, :publish, :session_status]
 
   defp terminal_effects(:normal_finish),
-    do: [:row_commit, :history, :publish, :session_status, :recovery_notice]
+    do: [:row_commit, :history, :work_item_followthrough, :publish, :session_status, :recovery_notice]
 
   defp terminal_effects(:retirement_drain),
     do: [:row_commit, :recovery_notice, :history, :publish, :retired_session_status]

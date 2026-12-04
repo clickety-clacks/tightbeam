@@ -1108,7 +1108,11 @@ defmodule Tightbeam.Escalation do
                {result, deliveries}
              end,
              fallback: fn {result, _fact_id, _transitions} -> {result, []} end,
-             retry_deliveries: true
+             retry_deliveries: true,
+             data_kind: "condition-fact-recognition",
+             data_transitions: fn _txn, {result, fact_id, transitions} ->
+               {{result, []}, transitions, if(is_integer(fact_id), do: [fact_id], else: [])}
+             end
            ) do
         {:ok, {result, deliveries}} ->
           ConditionFacts.complete_deliveries(
@@ -3904,7 +3908,11 @@ defmodule Tightbeam.Escalation do
           {result, deliveries}
         end,
         fallback: fn {result, _fact_id, _transition} -> {result, []} end,
-        retry_deliveries: true
+        retry_deliveries: true,
+        data_kind: "condition-fact-recognition",
+        data_transitions: fn _txn, {result, fact_id, transition} ->
+          {{result, []}, List.wrap(transition), if(is_integer(fact_id), do: [fact_id], else: [])}
+        end
       )
 
     ConditionFacts.complete_deliveries(
@@ -4003,7 +4011,12 @@ defmodule Tightbeam.Escalation do
           {waiver, deliveries, Enum.map(recognized, &elem(&1, 0))}
         end,
         fallback: fn {waiver, recognized} -> {waiver, [], Enum.map(recognized, &elem(&1, 0))} end,
-        retry_deliveries: true
+        retry_deliveries: true,
+        data_kind: "condition-fact-recognition",
+        data_transitions: fn _txn, {waiver, recognized} ->
+          fact_ids = Enum.map(recognized, &elem(&1, 0))
+          {{waiver, [], fact_ids}, Enum.map(recognized, &elem(&1, 1)), fact_ids}
+        end
       )
 
     ConditionFacts.complete_deliveries(

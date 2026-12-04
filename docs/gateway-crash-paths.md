@@ -13,6 +13,7 @@ A turn runs in its own task. Admission, database commit, recovery and terminal p
 | `Tightbeam.Boot` | One-shot startup child. A shared admission refusal prevents the later runtime from serving. |
 | `Registry` | Session-lane naming. Replacing it invalidates later lane infrastructure. |
 | `Task.Supervisor` | Owns turn tasks. An individual task failure is delivered to its lane monitor. |
+| `Tightbeam.KnownModels` | When enabled, owns the known-model cache. |
 | `DynamicSupervisor` | Owns session lanes. Its loss also restarts the later runtime subtree. |
 | `Tightbeam.RuntimeSupervisor` | Added after preflight. Owns the lane manager, adapter coordinator, schedulers and listener. |
 

@@ -129,10 +129,33 @@ defmodule Tightbeam.RowReactions.Store do
   end
 
   def record_scheduled_notice(txn, event, rule_name, input, wake) do
+    # This action completes at scheduling. The wake retains the legacy
+    # delivery contract, which never re-elects the notice at delivery time.
+    if is_nil(event(txn, event["org"], event["id"])), do: put_event(txn, event, %{})
+
+    record_rule_output(txn, event, rule_name, "schedule", "schedule_notice", input, %{
+      "scheduled_wake_id" => wake.wake_id,
+      "due_at" => wake.due_at
+    })
+  end
+
+  def record_rule_decision(txn, event, rule_name, request, input) do
+    # Escalation returns the same request on replay, including if an older
+    # build filed it. Preserve its identity and its original deadline.
+    if is_nil(event(txn, event["org"], event["id"])) do
+      put_event(txn, event, %{})
+
+      record_rule_output(txn, event, rule_name, "request", "request_operator_decision", input, %{
+        "decision_request_id" => request.id,
+        "deadline_at" => request.deadline_at
+      })
+    end
+  end
+
+  defp record_rule_output(txn, event, rule_name, slot, kind, input, result) do
     org = event["org"]
     event_id = event["id"]
     family = "row-commit:" <> rule_name
-    slot = "schedule"
 
     plan = %{
       identity: [org, family, event_id, slot],
@@ -140,21 +163,11 @@ defmodule Tightbeam.RowReactions.Store do
       slot: slot,
       source_event_id: event_id,
       rule: rule_name,
-      kind: "schedule_notice",
+      kind: kind,
       value: input
     }
 
-    # This action completes at scheduling. The wake retains the legacy
-    # delivery contract, which never re-elects the notice at delivery time.
-    if is_nil(event(txn, org, event_id)), do: put_event(txn, event, %{})
-
-    insert(
-      txn,
-      plan,
-      "accepted",
-      %{"scheduled_wake_id" => wake.wake_id, "due_at" => wake.due_at},
-      event["at"]
-    )
+    insert(txn, plan, "accepted", result, event["at"])
   end
 
   def remember(txn, event, facts), do: put_event(txn, event, facts)

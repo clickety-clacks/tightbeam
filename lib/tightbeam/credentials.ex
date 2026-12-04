@@ -2289,7 +2289,7 @@ defmodule Tightbeam.Credentials do
   end
 
   defp commit_managed_claude_home(config, state, slot, commit) do
-    alias Tightbeam.{AccountWriter, AdapterCoordinator, HarnessProcess}
+    alias Tightbeam.{AccountWriter, AdapterCoordinator}
 
     db = state.provider_accounts_db
     adapter_key = {:claude, slot, state.machine}
@@ -2299,18 +2299,14 @@ defmodule Tightbeam.Credentials do
 
     with {:ok, target} <- Tightbeam.Placement.account_target(config, state.machine),
          {:ok, lease} <- AccountWriter.reserve_replacement(db, key, target, slot_home) do
-      case close_replacement_slot(coordinator, db, adapter_key) do
-        :ok ->
-          result = commit.()
-          {:ok, true} =
-            AccountWriter.settle(db, key, lease, fn txn ->
-              HarnessProcess.complete_park_in_txn(txn, adapter_key)
-            end)
-          result
+      result =
+        with :ok <- close_replacement_slot(coordinator, db, adapter_key) do
+          commit.()
+        end
 
-        {:error, _} = error ->
-          {:ok, true} = AccountWriter.settle(db, key, lease)
-          error
+      case AccountWriter.settle(db, key, lease) do
+        {:ok, true} -> result
+        _ -> {:error, :unconfirmed_writer_settlement}
       end
     end
   end

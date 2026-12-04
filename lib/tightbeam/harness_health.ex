@@ -915,6 +915,10 @@ defmodule Tightbeam.HarnessHealth do
       model: turn_model_in_txn(txn, turn.seq),
       observed_at: System.system_time(:millisecond)
     })
+    |> Map.put(
+      :typed_account_auth?,
+      typed_account_auth_rejection?(ErrorDiagnostic.classified(reason))
+    )
   end
 
   def typed_account_auth_rejection?({:http_status, 401}), do: true
@@ -1036,7 +1040,11 @@ defmodule Tightbeam.HarnessHealth do
   end
 
   defp record_unconfirmed_turn_failure_in_txn(txn, session, turn, failed_stage, assessment, opts) do
-    replay_class = assessment.replay_class
+    replay_class =
+      unless Keyword.get(opts, :provider_accounts_enabled, false) and
+               is_binary(Map.get(turn, :account_id)) and Map.get(assessment, :typed_account_auth?, false) do
+        assessment.replay_class
+      end
 
     case assessment.class do
       nil ->
@@ -4142,7 +4150,7 @@ defmodule Tightbeam.HarnessHealth do
       [[owner]] = Txn.q(txn, "SELECT ownerUserId FROM sessions WHERE sessionKey=?1", [target_ref])
 
       delivery =
-        Gateway.deliver_prompt_in_txn(
+        Tightbeam.Delivery.deliver_prompt_in_txn(
           txn,
           target_ref,
           "process:tightbeam",
