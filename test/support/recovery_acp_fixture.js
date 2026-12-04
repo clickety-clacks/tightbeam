@@ -42,8 +42,11 @@ const sessions = new Map();
 let nextSession = 0;
 // Optional fixture selection exercises OUR registered Codex text guard only.
 const selectedModel = process.env.RECOVERY_FIXTURE_MODEL || "fixture-model";
-const effortId = process.env.RECOVERY_FIXTURE_MODEL ? "reasoning_effort" : "effort";
-const modeId = process.env.RECOVERY_FIXTURE_MODEL ? "agent-full-access" : "full";
+const accountHarness = process.env.RECOVERY_FIXTURE_ACCOUNT_HARNESS;
+const effortId = process.env.RECOVERY_FIXTURE_MODEL && accountHarness !== "claude"
+  ? "reasoning_effort" : "effort";
+const modeId = accountHarness === "claude" ? "bypassPermissions" :
+  process.env.RECOVERY_FIXTURE_MODEL ? "agent-full-access" : "full";
 const options = () => ({ configOptions: [
   { id: "model", name: "Model", type: "select", currentValue: selectedModel,
     options: [{ value: selectedModel, name: "Fixture Model" }] },
@@ -91,6 +94,14 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         return reject(frame.id, "fixture requires a known session and text prompt");
       }
       const text = p.prompt.map((part) => part.text).join("\n");
+      if (process.env.RECOVERY_FIXTURE_EXHAUSTED === "1" && text.includes("ACCOUNT_QUOTA")) {
+        const data = accountHarness === "claude"
+          ? { errorKind: "rate_limit" }
+          : { codexErrorInfo: "usageLimitExceeded" };
+        return send({ id: frame.id, error: {
+          code: -32000, message: "You've hit your weekly limit.", data
+        } });
+      }
       // The controller uses this explicit arena barrier to observe A running.
       // Its first attempt remains pending so restart marks that turn failed_unknown.
       // AC4 then redelivers the same source after the queued successor succeeds;

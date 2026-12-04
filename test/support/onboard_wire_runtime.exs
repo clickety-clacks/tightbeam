@@ -338,93 +338,234 @@ defmodule OnboardWireRuntime do
     try do
       {:ok, {_address, port}} = ThousandIsland.listener_info(listener)
 
-      for {provider, harness, source} <- [
-            {"anthropic", "claude", "nativeCli"},
-            {"openai", "codex", nil}
-          ] do
-        ids =
-          for label <- ["First", "Second"] do
-            params = %{provider: provider, kind: "subscription"}
-            params = if source, do: Map.put(params, :source, source), else: params
+      accounts =
+        for {provider, harness, source} <- [
+              {"anthropic", "claude", "nativeCli"},
+              {"openai", "codex", nil}
+            ] do
+          ids =
+            for label <- ["First", "Second"] do
+              params = %{provider: provider, kind: "subscription"}
+              params = if source, do: Map.put(params, :source, source), else: params
 
-            assert {200,
-                    %{
-                      "result" => %{"accountId" => id, "leaseId" => lease, "stagingPath" => home}
-                    }} =
-                     request(port, Map.merge(params, %{phase: "begin", account: "new", label: label}))
+              assert {200,
+                      %{
+                        "result" => %{"accountId" => id, "leaseId" => lease, "stagingPath" => home}
+                      }} =
+                       request(port, Map.merge(params, %{phase: "begin", account: "new", label: label}))
 
-            if harness == "claude" do
-              assert {_, 0} =
-                       System.cmd(fake_claude, ["auth", "login", "--claudeai"],
-                         env: [{"CLAUDE_CONFIG_DIR", home}]
+              if harness == "claude" do
+                assert {_, 0} =
+                         System.cmd(fake_claude, ["auth", "login", "--claudeai"],
+                           env: [{"CLAUDE_CONFIG_DIR", home}]
+                         )
+              else
+                File.write!(
+                  Path.join(home, "auth.json"),
+                  JSON.encode!(%{
+                    tokens: %{
+                      account_id: "synthetic-#{label}",
+                      access_token: "synthetic-access",
+                      refresh_token: "synthetic-refresh"
+                    }
+                  })
+                )
+              end
+
+              assert {200, %{"result" => %{"status" => "onboarded", "accountId" => ^id}}} =
+                       request(
+                         port,
+                         Map.merge(params, %{phase: "finish", account: id, leaseId: lease})
                        )
-            else
-              File.write!(
-                Path.join(home, "auth.json"),
-                JSON.encode!(%{
-                  tokens: %{
-                    account_id: "synthetic-#{label}",
-                    access_token: "synthetic-access",
-                    refresh_token: "synthetic-refresh"
-                  }
-                })
-              )
+
+              assert %{"loginState" => "signed_in", "enabled" => true, "slot" => ^id} =
+                       ProviderAccounts.get(db, id)
+
+              if harness == "claude" do
+                canonical = Homes.home_path(base, machine, :claude, id)
+                assert %{epoch: epoch, path: ^home} =
+                         ProviderAccounts.committed_claude_home(db, machine, id)
+
+                assert home == Homes.claude_epoch_home(canonical, epoch)
+                assert File.read!(Path.join(home, "native-fixture-marker")) == home <> "\n"
+              end
+
+              id
             end
 
-            assert {200, %{"result" => %{"status" => "onboarded", "accountId" => ^id}}} =
-                     request(
-                       port,
-                       Map.merge(params, %{phase: "finish", account: id, leaseId: lease})
-                     )
+          assert [first, second] = ids
+          refute first == second
 
-            assert %{"loginState" => "signed_in", "enabled" => true, "slot" => ^id} =
-                     ProviderAccounts.get(db, id)
+          assert {200, %{"result" => %{"account" => %{"id" => ^first}}}} =
+                   request(port, %{action: "use", accountId: first}, "synthetic-admin", "accounts")
 
-            if harness == "claude" do
-              canonical = Homes.home_path(base, machine, :claude, id)
-              assert %{epoch: epoch, path: ^home} =
-                       ProviderAccounts.committed_claude_home(db, machine, id)
+          assert %{"accountId" => ^first} = ProviderAccounts.serving(db, harness, machine)
+          assert %{"loginState" => "signed_in"} = ProviderAccounts.get(db, second)
 
-              assert home == Homes.claude_epoch_home(canonical, epoch)
-              assert File.read!(Path.join(home, "native-fixture-marker")) == home <> "\n"
-            end
+          setting = %{setting: "account-switching", harness: harness}
 
-            id
-          end
+          assert {200, %{"result" => %{"value" => %{^harness => "off"}}}} =
+                   request(port, Map.put(setting, :action, "get"), "synthetic-admin", "config")
 
-        assert [first, second] = ids
-        refute first == second
+          assert {200,
+                  %{
+                    "result" => %{
+                      "value" => %{^harness => "on"},
+                      "warnings" => [%{"code" => "provider_agreement"}]
+                    }
+                  }} =
+                   request(
+                     port,
+                     Map.merge(setting, %{action: "set", value: "on"}),
+                     "synthetic-admin",
+                     "config"
+                   )
 
-        assert {200, %{"result" => %{"account" => %{"id" => ^first}}}} =
-                 request(port, %{action: "use", accountId: first}, "synthetic-admin", "accounts")
-
-        assert %{"accountId" => ^first} = ProviderAccounts.serving(db, harness, machine)
-        assert %{"loginState" => "signed_in"} = ProviderAccounts.get(db, second)
-
-        setting = %{setting: "account-switching", harness: harness}
-
-        assert {200, %{"result" => %{"value" => %{^harness => "off"}}}} =
-                 request(port, Map.put(setting, :action, "get"), "synthetic-admin", "config")
-
-        assert {200,
-                %{
-                  "result" => %{
-                    "value" => %{^harness => "on"},
-                    "warnings" => [%{"code" => "provider_agreement"}]
-                  }
-                }} =
-                 request(
-                   port,
-                   Map.merge(setting, %{action: "set", value: "on"}),
-                   "synthetic-admin",
-                   "config"
-                 )
-      end
+          {provider, harness, first, second}
+        end
 
       assert {:ok, [[0]]} = DB.query(db, "SELECT count(*) FROM account_writer_leases")
+      quota_turns(config, machine, accounts)
     after
       Supervisor.stop(listener)
       GenServer.stop(server)
+    end
+  end
+
+  defp quota_turns(config, machine, accounts) do
+    alias Tightbeam.{Acp.Adapter, LaneManager, Ledger, Org, Projection, ProviderAccounts}
+    alias Tightbeam.GatewayTurnFixture.CoordinatorStub
+
+    db = config.db
+    base = config.base_dir
+
+    {:ok, registry} = Registry.start_link(keys: :unique, name: Tightbeam.LaneRegistry)
+
+    {:ok, lane_sup} =
+      DynamicSupervisor.start_link(strategy: :one_for_one, name: Tightbeam.LaneSupervisor)
+
+    {:ok, tasks} = Task.Supervisor.start_link(name: Tightbeam.TurnTaskSupervisor)
+    {:ok, episodes} = Tightbeam.RailEpisodes.start_link(name: Tightbeam.RailEpisodes)
+    {:ok, observations} = Tightbeam.TurnObservations.start_link(name: Tightbeam.TurnObservations)
+    {:ok, hub} = Tightbeam.Firehose.Hub.start_link(name: Tightbeam.Firehose.Hub)
+
+    {LaneManager, opts} =
+      config
+      |> Gateway.children()
+      |> Enum.find(&match?({LaneManager, _}, &1))
+
+    arena = Path.join(base, "account-turn-arena")
+    File.mkdir_p!(arena)
+    File.write!(Path.join(arena, ".soak-arena"), "tightbeam recovery acceptance arena v1\n")
+
+    adapters =
+      for {_provider, harness, first, second} <- accounts, id <- [first, second], into: %{} do
+        model = fixture_model(harness)
+        home = Path.join(arena, id)
+        File.mkdir_p!(home)
+        File.write!(Path.join(home, "fixture.json"), "fixture-provider-credential")
+
+        {:ok, adapter} =
+          Adapter.start_link(
+            harness: Tightbeam.Harness.parse!(harness).id(),
+            cmd: [System.find_executable("node"), Path.expand("test/support/recovery_acp_fixture.js")],
+            home: home,
+            cwd: base,
+            env: [
+              {"RECOVERY_FIXTURE_ARENA", arena},
+              {"FIXTURE_HOME", home},
+              {"RECOVERY_FIXTURE_ACCOUNT_HARNESS", harness},
+              {"RECOVERY_FIXTURE_MODEL", model.family},
+              {"RECOVERY_FIXTURE_EXHAUSTED", if(id == first, do: "1", else: "0")}
+            ]
+          )
+
+        {{Tightbeam.Harness.parse!(harness).id(), id, machine}, adapter}
+      end
+
+    {:ok, coordinator} =
+      CoordinatorStub.start_link(fn key -> {:ok, Map.fetch!(adapters, key), 1} end)
+
+    {:ok, manager} =
+      LaneManager.start_link(Keyword.put(opts, :on_terminal, fn _key, _seq -> :ok end))
+
+    try do
+      for {provider, harness, first, second} <- accounts do
+        key = "account-quota-#{harness}"
+
+        Org.create(db, %{
+          session_key: key,
+          display_name: key,
+          owner_user_id: "synthetic-admin",
+          origin: "user:synthetic-admin",
+          archetype: "default",
+          host: machine,
+          harness: harness,
+          provider: provider,
+          model: fixture_model(harness)
+        })
+
+        messages =
+          for text <- ["ACCOUNT_QUOTA", "queued after quota"] do
+            {:appended, message} =
+              Projection.append(db, %{
+                session_key: key, role: "user", content: text, sender: "user:synthetic-admin"
+              })
+
+            {:ok, _seq} =
+              Ledger.enqueue(db, %{
+                session_key: key, message_id: message.id, origin: "user:synthetic-admin", prompt: text
+              })
+
+            message.id
+          end
+
+        [failed, queued] = messages
+        :ok = LaneManager.ensure_lane(manager, key)
+
+        await_deliveries!(db, key, 600)
+
+        assert %{"accountId" => ^second} = ProviderAccounts.serving(db, harness, machine)
+        assert {:ok,
+                [
+                  [^failed, ^first, "failed"],
+                  [^queued, ^second, "delivered"],
+                  [^failed, ^second, "delivered"]
+                ]} =
+                 DB.query(
+                   db,
+                   "SELECT messageId,accountId,status FROM turns WHERE sessionKey=?1 ORDER BY seq",
+                   [key]
+                 )
+      end
+    after
+      GenServer.stop(manager)
+      Supervisor.stop(lane_sup)
+      Supervisor.stop(tasks)
+      GenServer.stop(registry)
+      GenServer.stop(coordinator)
+      Enum.each(Map.values(adapters), &GenServer.stop/1)
+      GenServer.stop(hub)
+      GenServer.stop(observations)
+      GenServer.stop(episodes)
+    end
+  end
+
+  defp fixture_model("claude"), do: Tightbeam.Model.new("claude-sonnet-5", effort: "medium")
+  defp fixture_model("codex"), do: Tightbeam.Model.new("gpt-fixture", effort: "medium")
+
+  defp await_deliveries!(db, key, attempts) do
+    case DB.query(db, "SELECT count(*) FROM turns WHERE sessionKey=?1 AND status='delivered'", [key]) do
+      {:ok, [[2]]} ->
+        :ok
+
+      _ when attempts > 0 ->
+        Process.sleep(25)
+        await_deliveries!(db, key, attempts - 1)
+
+      _ ->
+        rows = DB.query(db, "SELECT status,error FROM turns WHERE sessionKey=?1 ORDER BY seq", [key])
+        flunk("two deliveries did not settle: #{inspect(rows)}")
     end
   end
 
