@@ -530,11 +530,20 @@ defmodule Tightbeam.HolderProd do
             due_at: at,
             class: "fyi",
             obligation_ref: candidate.episode,
-            prompt:
-              "Your assignment #{candidate.id} has been quiet for at least #{settings.quiet_minutes} minutes. " <>
-                "Continue the work. " <>
-                "If you are waiting, record a fact, predicate, or timed fallback wait with a short reason. " <>
-                "If the work is impossible, attest cannot-proceed. If it is done, attest completion."
+            prompt: """
+            Your assignment #{candidate.id} has been quiet for at least #{settings.quiet_minutes} minutes. Continue the work.
+            If you are waiting on something, record a wait now. Choose the matching command and replace the placeholders:
+            Fact:
+            tightbeam wake --session '#{candidate.holder}' --assignment #{candidate.id} --when-fact <kind> --when-scope <scope> --fallback-after 3h --wait-reason "Waiting for <event>" --prompt "Read the event and continue the assignment"
+            Record (example: another assignment closing):
+            tightbeam wake --session '#{candidate.holder}' --assignment #{candidate.id} --predicate '{"conditions":[{"fact":"assignment.state","op":"eq","value":"closed"}],"bindings":{"assignmentId":"<resolver-assignment-id>"},"resolverRef":{"kind":"assignment","id":"<resolver-assignment-id>"}}' --fallback-after 3h --wait-reason "Waiting for <resolver>" --prompt "Read the resolver result and continue the assignment"
+            External event with no record to notify you:
+            tightbeam wake --session '#{candidate.holder}' --assignment #{candidate.id} --after 3h --wait-reason "Waiting for <external event>" --prompt "Check the external event and continue the assignment"
+            Saying you are waiting without recording a wait does not count; you will be prodded again.
+            If you are stuck, raise it with your opener or run:
+            tightbeam attest #{candidate.id} --kind cannot-proceed --note "<what is blocking you>"
+            If you have a next step, take it. If it is done, attest completion.
+            """
           })
 
         wake.wake_id

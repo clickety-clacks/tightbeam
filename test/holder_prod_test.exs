@@ -255,7 +255,24 @@ defmodule Tightbeam.HolderProdTest do
 
     assert since == ctx.opened
     assert is_binary(episode)
-    assert Wakes.get(ctx.db, wake_id).prompt =~ "fact, predicate, or timed fallback"
+    prompt = Wakes.get(ctx.db, wake_id).prompt
+    assert prompt =~ "Your assignment #{@assignment} has been quiet for at least"
+    assert prompt =~ "record a wait now"
+    assert prompt =~ "Saying you are waiting without recording a wait does not count"
+    assert prompt =~ "you will be prodded again"
+
+    for command <- String.split(prompt, "\n"), String.starts_with?(command, "tightbeam wake ") do
+      assert command =~ "--session 'holder' --assignment #{@assignment}"
+      assert command =~ "--wait-reason"
+      assert command =~ "--prompt"
+    end
+
+    assert prompt =~ "--when-fact <kind> --when-scope <scope> --fallback-after 3h"
+    assert prompt =~ ~s("resolverRef":{"kind":"assignment","id":"<resolver-assignment-id>"})
+    assert prompt =~ "--after 3h"
+    assert prompt =~ "tightbeam attest #{@assignment} --kind cannot-proceed"
+    assert prompt =~ "If you have a next step, take it."
+    assert prompt =~ "If it is done, attest completion."
 
     start_supervised!({ConnRegistry, name: :holder_prod_test_registry})
     start_supervised!({LaneStub, :holder_prod_test_lane})
