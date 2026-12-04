@@ -1,7 +1,9 @@
 defmodule Tightbeam.Capacity.Collector do
   @moduledoc false
 
-  alias Tightbeam.{DB, ProviderAccounts}
+  require Logger
+
+  alias Tightbeam.{DB, ErrorDiagnostic, ProviderAccounts}
   alias Tightbeam.Capacity.{Selection, Store}
   alias Tightbeam.Firehose.Publisher
 
@@ -36,8 +38,15 @@ defmodule Tightbeam.Capacity.Collector do
              :superseded
            end
          end) do
-      {:ok, result} -> result
-      {:error, _} -> {:error, %{code: "HISTORY_PERSISTENCE_ERROR"}}
+      {:ok, result} ->
+        result
+
+      {:error, reason} ->
+        Logger.warning(
+          "Capacity history transaction failed (#{ErrorDiagnostic.safe_log_summary(reason)})"
+        )
+
+        {:error, %{code: "HISTORY_PERSISTENCE_ERROR"}}
     end
   end
 

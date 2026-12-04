@@ -59,6 +59,24 @@ defmodule Tightbeam.Capacity.SelectionTest do
     assert {:ok, _, first} = Collector.record(db, account, {:ok, sample}, @now - 10, @now)
     assert Store.entry(db, account_id) == first
 
+    assert {:ok, []} =
+             DB.query(db, """
+             CREATE TRIGGER fail_capacity_projection BEFORE INSERT ON capacity_windows
+             BEGIN SELECT RAISE(ABORT, 'private-capacity-trigger'); END
+             """)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert Collector.record(db, account, {:ok, sample}, @now + 1, @now + 1) ==
+                 {:error, %{code: "HISTORY_PERSISTENCE_ERROR"}}
+      end)
+
+    assert log =~ "Capacity history transaction failed (Tightbeam.DB.Error:"
+    refute log =~ "private-capacity-trigger"
+    refute log =~ account_id
+    assert Store.entry(db, account_id) == first
+    assert {:ok, []} = DB.query(db, "DROP TRIGGER fail_capacity_projection")
+
     query = """
     SELECT windowId, model, usedPercent, observedAt, readAttemptAt, freshness
     FROM capacity_windows ORDER BY windowId
