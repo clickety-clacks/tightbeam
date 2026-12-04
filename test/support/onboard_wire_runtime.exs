@@ -581,7 +581,13 @@ defmodule OnboardWireRuntime do
         assert_receive {:fixture_route_park, ^harness_id, ^machine}, 2_000
         assert Tightbeam.HarnessProcess.route_parked?(db, {harness_id, "shared", machine})
 
-        clock = fn -> System.system_time(:millisecond) end
+        at = System.system_time(:millisecond)
+        due = Tightbeam.CoordinatorHoldDecisions.reconcile(db, fn -> at end, true)
+
+        # The earlier harness can have filed an outage within the shared floor.
+        # Advance only the decision clock to the scheduler's actual due time.
+        decision_at = max(at, due || at)
+        clock = fn -> decision_at end
         Tightbeam.CoordinatorHoldDecisions.reconcile(db, clock, true)
         Tightbeam.CoordinatorHoldDecisions.reconcile(db, clock, true)
 
@@ -604,7 +610,7 @@ defmodule OnboardWireRuntime do
                    &Tightbeam.AccountSelection.clear_limit_in_txn(
                      &1,
                      limit["id"],
-                     clock.(),
+                     System.system_time(:millisecond),
                      "probe_succeeded"
                    )
                  )
