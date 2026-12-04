@@ -196,6 +196,159 @@ defmodule Tightbeam.LedgerTest do
     end
   end
 
+  test "projections work before provider account storage is installed", %{db: db} do
+    alias Tightbeam.StateResources
+
+    assert {:ok, []} =
+             DB.query(db, "SELECT 1 FROM sqlite_schema WHERE name='provider_accounts'")
+
+    {:appended, message} =
+      Tightbeam.Projection.append(db, %{
+        session_key: "k1",
+        role: "user",
+        content: "legacy transcript",
+        sender: "user:fixture"
+      })
+
+    seq = enqueue!(db, "k1", "legacy turn", message_id: message.id)
+    assert {:ok, %{seq: ^seq}} = Ledger.claim_next(db, "k1", "lane")
+
+    refute Map.has_key?(StateResources.session(StateResources.query_session(db, "k1")), "accountId")
+    refute Map.has_key?(StateResources.turn(StateResources.query_turn_by_seq(db, seq)), "accountId")
+    refute Map.has_key?(StateResources.message(StateResources.query_message(db, message.id)), "accountId")
+  end
+
+  test "claim pins the selected account and a null selection keeps the next turn queued", %{
+    db: db
+  } do
+    alias Tightbeam.ProviderAccounts
+
+    :ok = ProviderAccounts.ensure_schema(db)
+    :ok = ProviderAccounts.ensure_pointer_schema(db)
+
+    assert {:ok, []} =
+             DB.query(db, "UPDATE sessions SET host = 'fixture-host' WHERE sessionKey = 'k1'")
+
+    {:ok, first} =
+      ProviderAccounts.onboarding_target(
+        db,
+        "fixture-host",
+        "anthropic",
+        "claude",
+        "new",
+        "First"
+      )
+
+    {:ok, second} =
+      ProviderAccounts.onboarding_target(
+        db,
+        "fixture-host",
+        "anthropic",
+        "claude",
+        "new",
+        "Second"
+      )
+
+    first_id = first["id"]
+    second_id = second["id"]
+    identity = %{"identityReason" => "not_exposed_by_provider"}
+    assert {:ok, :ok} = ProviderAccounts.mark_signed_in(db, first_id, identity)
+    assert {:ok, :ok} = ProviderAccounts.mark_signed_in(db, second_id, identity)
+    assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first_id, 0)
+
+    {:appended, message} =
+      Tightbeam.Projection.append(db, %{
+        session_key: "k1",
+        role: "user",
+        content: "pin the account",
+        sender: "user:fixture"
+      })
+
+    seq = enqueue!(db, "k1", "pin the account", message_id: message.id)
+
+    assert {:ok, %{seq: ^seq, account_id: ^first_id, account_slot: ^first_id} = turn} =
+             Ledger.claim_next(db, "k1", "lane", true)
+
+    assert {:ok, {:ok, 2}} = ProviderAccounts.use_account(db, second_id, 1)
+
+    assert {:ok, [[^first_id]]} =
+             DB.query(db, "SELECT accountId FROM turns WHERE seq = ?1", [seq])
+
+    row = Tightbeam.StateResources.query_turn_by_seq(db, seq)
+    projected = Tightbeam.StateResources.turn(row)
+    assert %{"accountId" => ^first_id, "accountLabel" => "First"} = projected
+    assert Tightbeam.StateResources.item_shape_complete?("turns", projected)
+
+    assert {:ok, event} =
+             Tightbeam.TurnEvents.append_assistant_segment(
+               db,
+               "k1",
+               seq,
+               "fixture-reply",
+               %{"type" => "text", "text" => "reply"}
+             )
+
+    projected_event =
+      db
+      |> Tightbeam.StateResources.query_turn_event(event.id)
+      |> Tightbeam.StateResources.turn_event()
+
+    assert %{"accountId" => ^first_id, "accountLabel" => "First"} = projected_event
+    assert Tightbeam.StateResources.item_shape_complete?("turn events", projected_event)
+
+    session =
+      db |> Tightbeam.StateResources.query_session("k1") |> Tightbeam.StateResources.session()
+
+    assert %{"accountId" => ^first_id, "accountLabel" => "First"} = session
+    assert Tightbeam.StateResources.item_shape_complete?("sessions", session)
+
+    transcript =
+      db
+      |> Tightbeam.StateResources.query_message(message.id)
+      |> Tightbeam.StateResources.message()
+
+    assert %{"accountId" => ^first_id, "accountLabel" => "First"} = transcript
+    assert Tightbeam.StateResources.item_shape_complete?("transcript messages", transcript)
+    Tightbeam.Org.append_pointer(db, "k1", "fixture-conversation", "created")
+
+    assert :ok =
+             ProviderAccounts.record_pointer_account(db, "k1", "fixture-conversation", first_id)
+
+    assert ProviderAccounts.pointer_account(db, "k1") == first_id
+
+    assert {:error, :account_pointer_changed} =
+             ProviderAccounts.record_pointer_account(db, "k1", "wrong-conversation", second_id)
+
+    assert :ok = Ledger.finish(db, seq, "delivered", nil, owner_lease: turn.owner_lease)
+
+    assert {:ok, :ok} = ProviderAccounts.set_enabled(db, second_id, false)
+    queued = enqueue!(db, "k1", "hold this")
+    assert :held = Ledger.claim_next(db, "k1", "lane", true)
+
+    assert {:ok, [[^first_id]]} =
+             DB.query(db, "SELECT accountId FROM turns WHERE seq = ?1", [seq])
+
+    assert {:ok, {:ok, 3}} =
+             DB.transaction(db, fn txn ->
+               ProviderAccounts.choose_serving_in_txn(
+                 txn,
+                 "claude",
+                 "fixture-host",
+                 nil,
+                 2,
+                 "none_signed_in"
+               )
+             end)
+
+    assert :held = Ledger.claim_next(db, "k1", "lane", true)
+
+    assert {:ok, [["queued", nil]]} =
+             DB.query(db, "SELECT status, accountId FROM turns WHERE seq = ?1", [queued])
+
+    assert {:ok, %{seq: ^queued} = legacy} = Ledger.claim_next(db, "k1", "lane")
+    refute Map.has_key?(legacy, :account_id)
+  end
+
   # wi_0b608f33: a lane asks for the next turn every time a turn ends, in the
   # database writer. Finding it, or finding there is none, must go through the
   # pending-turns index, not walk every turn the session ever had: on a large

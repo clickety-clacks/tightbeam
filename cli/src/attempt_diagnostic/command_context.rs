@@ -4,7 +4,7 @@
 
 use super::TransportOperation;
 use super::observation::EffectContract;
-use crate::args::Command;
+use crate::args::{AccountAction, Command};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Requests {
@@ -50,12 +50,17 @@ impl CommandContext {
             // dedicated transport callers are explicitly integrated.
             IdentityCurrent
             | GithubAuthCheck { .. }
+            | Accounts {
+                action: AccountAction::List | AccountAction::Show(_),
+                ..
+            }
             | Capacity { .. }
             | SessionConnect { .. }
             | DecisionWatch { .. }
             | SessionDiagnose { .. } => {
                 return None;
             }
+            Accounts { .. } => ("cli.accounts", DispatchPath),
             Help => ("cli.help", Catalog),
             CommandHelp(_) => ("cli.command_help", Catalog),
             Doctor { .. } => ("cli.doctor", CatalogAndDispatch),
@@ -356,7 +361,12 @@ fn dispatch_effect(command: &Command) -> EffectContract {
         | GithubAuthCheck { .. }
         | SessionConnect { .. }
         | DecisionWatch { .. }
-        | Capacity { .. } => Unknown,
+        | Capacity { .. }
+        | Accounts {
+            action: AccountAction::List | AccountAction::Show(_),
+            ..
+        } => Unknown,
+        Accounts { .. } => WriteWithoutIdempotency,
         // A described command's description does not yet say whether retrying it
         // is safe, so it gets no retry advice.
         Described { .. } => Unknown,

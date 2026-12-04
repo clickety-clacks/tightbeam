@@ -10,11 +10,9 @@ defmodule Tightbeam.ProviderAccounts do
   def enabled?, do: Tightbeam.FeatureFlags.read(:provider_accounts_enabled) == true
 
   @shape "provider-accounts-v1"
-  @account_fields ~w(id host provider harness label kind slot loginState loginReason identityKey identityReason enabled signedInAt updatedAt rowVersion)
   @serving_fields ~w(harness host accountId revision reason sinceAt previousAccountId)
   @limit_fields ~w(id accountId identityKey scope observedAt lastObservedAt resetAt resetSource standingId evidenceKind evidenceTurnSeq clearedAt clearCause)
 
-  @account_select Enum.join(@account_fields, ",")
   @serving_select Enum.join(@serving_fields, ",")
   @limit_select Enum.join(@limit_fields, ",")
 
@@ -148,24 +146,14 @@ defmodule Tightbeam.ProviderAccounts do
       message: "incompatible provider account schema stamp: #{inspect(rows)}"
   end
 
-  @doc "List provider accounts, including removed accounts kept for attribution."
-  def list(db \\ DB) do
-    {:ok, rows} =
-      DB.query(
-        db,
-        "SELECT #{@account_select} FROM provider_accounts ORDER BY host, harness, label, id"
-      )
+  @doc false
+  def switching_setting_key(harness), do: "account-switching:#{harness}"
 
-    Enum.map(rows, &account_row/1)
-  end
+  @doc "List provider accounts, including removed accounts kept for attribution."
+  defdelegate list(db \\ DB), to: Tightbeam.ProviderAccountRows
 
   @doc "Read one account by its stable ID."
-  def get(db \\ DB, id) do
-    {:ok, rows} =
-      DB.query(db, "SELECT #{@account_select} FROM provider_accounts WHERE id = ?1", [id])
-
-    one(rows, &account_row/1)
-  end
+  defdelegate get(db \\ DB, id), to: Tightbeam.ProviderAccountRows
 
   @doc false
   def ensure_home_schema(db) do
@@ -296,6 +284,247 @@ defmodule Tightbeam.ProviderAccounts do
     one(rows, &Map.new(Enum.zip(@serving_fields, &1)))
   end
 
+  @doc false
+  def ensure_pointer_schema(db) do
+    DB.execute(db, """
+    CREATE TABLE IF NOT EXISTS account_pointer_residency (
+      pointerId INTEGER PRIMARY KEY REFERENCES harness_pointers (id) ON DELETE CASCADE,
+      accountId TEXT NOT NULL REFERENCES provider_accounts (id)
+    )
+    """)
+  end
+
+  @doc false
+  def pointer_account(db, session_key) do
+    {:ok, rows} =
+      DB.query(
+        db,
+        """
+        SELECT resident.accountId FROM harness_pointers AS pointer
+        LEFT JOIN account_pointer_residency AS resident ON resident.pointerId = pointer.id
+        WHERE pointer.sessionKey = ?1 ORDER BY pointer.id DESC LIMIT 1
+        """,
+        [session_key]
+      )
+
+    one(rows, &hd/1)
+  end
+
+  @doc false
+  def record_pointer_account(_db, _session_key, _harness_session_id, nil), do: :ok
+
+  def record_pointer_account(db, session_key, harness_session_id, account_id) do
+    case DB.transaction(db, fn txn ->
+           case Tightbeam.Org.current_pointer_snapshot_in_txn(txn, session_key) do
+             %{id: pointer_id, harness_session_id: ^harness_session_id} ->
+               Txn.q(
+                 txn,
+                 """
+                 INSERT INTO account_pointer_residency (pointerId, accountId) VALUES (?1, ?2)
+                 ON CONFLICT(pointerId) DO UPDATE SET accountId=excluded.accountId
+                 """,
+                 [pointer_id, account_id]
+               )
+
+               :ok
+
+             _ ->
+               {:error, :account_pointer_changed}
+           end
+         end) do
+      {:ok, result} -> result
+      {:error, _} = error -> error
+    end
+  end
+
+  @doc "Select an eligible account at an expected serving revision; zero means no selection row."
+  def use_account(db, account_id, revision) when is_integer(revision) and revision >= 0 do
+    DB.transaction(db, fn txn ->
+      case Txn.q(
+             txn,
+             """
+             SELECT harness, host FROM provider_accounts
+             WHERE id = ?1 AND loginState = 'signed_in' AND enabled = 1
+             """,
+             [account_id]
+           ) do
+        [[harness, host]] ->
+          choose_serving_in_txn(txn, harness, host, account_id, revision, "operator")
+
+        [] ->
+          {:error, :account_not_eligible}
+      end
+    end)
+  end
+
+  @doc false
+  def choose_serving_in_txn(txn, harness, host, account_id, revision, reason) do
+    now = System.system_time(:millisecond)
+
+    case Txn.q(
+           txn,
+           "SELECT accountId, revision FROM account_serving WHERE harness = ?1 AND host = ?2",
+           [harness, host]
+         ) do
+      [[^account_id, ^revision]] ->
+        {:ok, revision}
+
+      [[_previous, ^revision]] ->
+        Txn.q(
+          txn,
+          """
+          UPDATE account_serving
+          SET previousAccountId = accountId, accountId = ?3, revision = revision + 1,
+              reason = ?4, sinceAt = ?5
+          WHERE harness = ?1 AND host = ?2 AND revision = ?6
+          """,
+          [harness, host, account_id, reason, now, revision]
+        )
+
+        {:ok, revision + 1}
+
+      [] when revision == 0 ->
+        Txn.q(
+          txn,
+          """
+          INSERT INTO account_serving (harness, host, accountId, revision, reason, sinceAt)
+          VALUES (?1, ?2, ?3, 1, ?4, ?5)
+          """,
+          [harness, host, account_id, reason, now]
+        )
+
+        {:ok, 1}
+
+      _ ->
+        {:error, :serving_revision_changed}
+    end
+  end
+
+  @doc "Rename an account without changing its slot or existing login."
+  def rename(db, id, label) when is_binary(label) do
+    if String.trim(label) != "" and String.length(label) <= 80 do
+      DB.transaction(db, fn txn ->
+        case Txn.q(
+               txn,
+               """
+               SELECT 1 FROM provider_accounts AS own JOIN provider_accounts AS other
+                 ON own.host = other.host AND own.harness = other.harness
+               WHERE own.id = ?1 AND other.id != own.id AND other.label = ?2
+                 AND other.loginState != 'removed'
+               """,
+               [id, label]
+             ) do
+          [] -> update_active_account(txn, id, "label", label)
+          _ -> {:error, :account_label_taken}
+        end
+      end)
+    else
+      {:error, :invalid_account_label}
+    end
+  end
+
+  @doc "Include or exclude an account from account selection."
+  def set_enabled(db, id, enabled) when is_boolean(enabled) do
+    DB.transaction(db, &update_active_account(&1, id, "enabled", if(enabled, do: 1, else: 0)))
+  end
+
+  # The field comes from the closed call sites above, never the wire.
+  defp update_active_account(txn, id, field, value) do
+    now = System.system_time(:millisecond)
+
+    Txn.q(
+      txn,
+      """
+      UPDATE provider_accounts SET #{field} = ?2, updatedAt = ?3,
+        rowVersion = MAX(rowVersion + 1, ?3)
+      WHERE id = ?1 AND loginState != 'removed'
+      """,
+      [id, value, now]
+    )
+
+    if Txn.changes(txn) == 1, do: :ok, else: {:error, :unknown_account}
+  end
+
+  @doc "Remove an idle account from selection while retaining its credential files."
+  def remove(db, id) do
+    DB.transaction(db, fn txn ->
+      case Txn.q(
+             txn,
+             "SELECT harness, host, slot FROM provider_accounts WHERE id = ?1 AND loginState != 'removed'",
+             [id]
+           ) do
+        [[harness, host, slot]] ->
+          if account_busy_in_txn?(txn, id, "#{harness}:#{slot}@#{host}") do
+            {:error, :account_in_use}
+          else
+            remove_idle_account_in_txn(txn, id, harness, host)
+          end
+
+        [] ->
+          {:error, :unknown_account}
+      end
+    end)
+  end
+
+  defp account_busy_in_txn?(txn, id, adapter_key) do
+    Txn.q(
+      txn,
+      """
+      SELECT 1 FROM turns WHERE accountId = ?1 AND status = 'running'
+      UNION ALL
+      SELECT 1 FROM harness_processes WHERE adapterKey = ?2 AND resolvedAt IS NULL
+      UNION ALL
+      SELECT 1 FROM account_writer_leases WHERE adapterKey = ?2
+      LIMIT 1
+      """,
+      [id, adapter_key]
+    ) != []
+  end
+
+  defp remove_idle_account_in_txn(txn, id, harness, host) do
+    now = System.system_time(:millisecond)
+
+    Txn.q(
+      txn,
+      """
+      UPDATE provider_accounts SET loginState = 'removed', loginReason = 'removed_by_operator',
+        enabled = 0, updatedAt = ?2, rowVersion = MAX(rowVersion + 1, ?2)
+      WHERE id = ?1
+      """,
+      [id, now]
+    )
+
+    Txn.q(
+      txn,
+      """
+      UPDATE account_limits SET clearedAt = ?2, clearCause = 'account_removed'
+      WHERE accountId = ?1 AND clearedAt IS NULL
+      """,
+      [id, now]
+    )
+
+    case Txn.q(
+           txn,
+           "SELECT revision FROM account_serving WHERE harness = ?1 AND host = ?2 AND accountId = ?3",
+           [harness, host, id]
+         ) do
+      [[revision]] ->
+        [[remaining]] =
+          Txn.q(
+            txn,
+            "SELECT COUNT(*) FROM provider_accounts WHERE harness = ?1 AND host = ?2 AND loginState != 'removed'",
+            [harness, host]
+          )
+
+        reason = if remaining == 0, do: "all_removed", else: "removed"
+        {:ok, _} = choose_serving_in_txn(txn, harness, host, nil, revision, reason)
+        :ok
+
+      [] ->
+        :ok
+    end
+  end
+
   @doc "List the observed limits for an account, newest first."
   def limits(db \\ DB, account_id) do
     {:ok, rows} =
@@ -306,6 +535,130 @@ defmodule Tightbeam.ProviderAccounts do
       )
 
     Enum.map(rows, &Map.new(Enum.zip(@limit_fields, &1)))
+  end
+
+  @doc "Reserve a new account row or resolve an existing account for sign-in."
+  def onboarding_target(db, host, provider, harness, selector, label) do
+    case {selector, label} do
+      {"new", label} when is_binary(label) ->
+        if String.trim(label) != "" and String.length(label) <= 80 do
+          reserve_onboarding_account(db, host, provider, harness, label)
+        else
+          {:error, :invalid_account_label}
+        end
+
+      {id, nil} when is_binary(id) and id != "new" ->
+        case get(db, id) do
+          %{
+            "host" => ^host,
+            "provider" => ^provider,
+            "harness" => ^harness,
+            "kind" => "subscription",
+            "loginState" => state
+          } = row
+          when state != "removed" ->
+            {:ok, row}
+
+          _ ->
+            {:error, :account_not_available_for_sign_in}
+        end
+
+      _ ->
+        {:error, :invalid_account_selector}
+    end
+  end
+
+  @doc false
+  def check_sign_in_identity(db, account, identity) do
+    current = account["identityKey"]
+    staged = identity["identityKey"]
+
+    cond do
+      is_binary(current) and is_binary(staged) and current != staged ->
+        {:error, :account_identity_changed}
+
+      is_binary(staged) ->
+        {:ok, rows} =
+          DB.query(
+            db,
+            """
+            SELECT id FROM provider_accounts
+            WHERE host = ?1 AND provider = ?2 AND identityKey = ?3 AND id != ?4
+              AND loginState != 'removed'
+            ORDER BY signedInAt, id LIMIT 1
+            """,
+            [account["host"], account["provider"], staged, account["id"]]
+          )
+
+        case rows do
+          [] when is_nil(current) ->
+            {:ok,
+             Map.put(identity, "identityUnverified", account["loginReason"] != "never_verified")}
+
+          [] ->
+            {:ok, identity}
+
+          [[id]] ->
+            {:error, {:duplicate_account, id}}
+        end
+
+      is_binary(current) ->
+        {:ok, %{"identityKey" => current, "identityReason" => nil, "identityUnverified" => true}}
+
+      true ->
+        {:ok, Map.put(identity, "identityUnverified", true)}
+    end
+  end
+
+  @doc false
+  defdelegate mark_login_unusable(db, id, signed_in_at), to: Tightbeam.ProviderAccountRows
+
+  @doc false
+  def mark_signed_in(db, account_id, identity) do
+    now = System.system_time(:millisecond)
+
+    DB.transaction(db, fn txn ->
+      Txn.q(
+        txn,
+        """
+        UPDATE provider_accounts
+        SET loginState = 'signed_in', loginReason = 'ok',
+            identityKey = ?2, identityReason = ?3,
+            enabled = CASE WHEN loginReason = 'never_verified' THEN 1 ELSE enabled END,
+            signedInAt = ?4, updatedAt = ?4, rowVersion = MAX(rowVersion + 1, ?4)
+        WHERE id = ?1 AND loginState != 'removed'
+        """,
+        [account_id, identity["identityKey"], identity["identityReason"], now]
+      )
+
+      if Txn.changes(txn) == 1, do: :ok, else: {:error, :account_not_available_for_sign_in}
+    end)
+  end
+
+  defp reserve_onboarding_account(db, host, provider, harness, label) do
+    id = "acct_" <> Id.uuid4()
+    now = System.system_time(:millisecond)
+
+    case DB.transaction(db, fn txn ->
+           Txn.q(
+             txn,
+             """
+             INSERT INTO provider_accounts
+               (id, host, provider, harness, label, kind, slot, loginState, loginReason,
+                identityReason, enabled, updatedAt, rowVersion)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'subscription', ?1, 'needs_sign_in',
+                     'never_verified', 'not_checked', 0, ?6, ?6)
+             ON CONFLICT (host, harness, label) WHERE loginState != 'removed' DO NOTHING
+             """,
+             [id, host, provider, harness, label, now]
+           )
+
+           if Txn.changes(txn) == 1, do: :reserved, else: :label_taken
+         end) do
+      {:ok, :reserved} -> {:ok, get(db, id)}
+      {:ok, :label_taken} -> {:error, :account_label_taken}
+      {:error, reason} -> {:error, reason}
+    end
   end
 
   @doc false
@@ -391,13 +744,6 @@ defmodule Tightbeam.ProviderAccounts do
     end
   else
     defp schema_checkpoint, do: :ok
-  end
-
-  defp account_row(values) do
-    @account_fields
-    |> Enum.zip(values)
-    |> Map.new()
-    |> Map.update!("enabled", &(&1 == 1))
   end
 
   defp one([], _decode), do: nil

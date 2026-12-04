@@ -46,7 +46,7 @@ defmodule Tightbeam.GatewayTest do
 
     expected = expected ++ ~w(assess_attachments)
 
-    expected = expected ++ ~w(breathing)
+    expected = expected ++ ~w(accounts breathing)
 
     expected =
       expected ++
@@ -212,6 +212,7 @@ defmodule Tightbeam.GatewayTest do
     {:main_session_seed, "lib/tightbeam/wire/socket.ex", "Org.create_in_txn"},
     {:tour_guide_seed, "lib/tightbeam/first_run_tour.ex", "Org.create_in_txn"},
     {:typed_spawn, "lib/tightbeam/gateway.ex", "Org.create_in_txn"},
+    {:account_switching_setting, "lib/tightbeam/gateway.ex", "Org.put_setting_in_txn"},
     {:default_setting, "lib/tightbeam/gateway.ex", "Org.put_setting_in_txn"},
     {:identity_repoint, "lib/tightbeam/gateway.ex", "Org.repoint_archetype_in_txn"}
   ]
@@ -7194,6 +7195,79 @@ defmodule Tightbeam.GatewayTest do
              })
 
     assert Org.get_setting(ctx.db, "default-priority") == "6"
+  end
+
+  test "enabling automatic account switching returns a non-blocking warning for each harness",
+       ctx do
+    base_dir = role_test_base("account-switching-warning")
+    base_config = gateway_config(base_dir, ctx.db, 0)
+    config = Gateway.handlers(Map.put(base_config, :provider_accounts_enabled, true))["config"]
+
+    actor = "account-switching-fixture-admin"
+    Devices.add_user(ctx.db, actor, true)
+
+    hub = Tightbeam.Firehose.Hub
+    start_supervised!({hub, name: hub})
+
+    :ok =
+      hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: actor, is_admin: true})
+
+    call = fn action, params ->
+      config.(%{
+        origin: "user:#{actor}",
+        params: Map.merge(%{action: action, setting: "account-switching"}, params)
+      })
+    end
+
+    disabled_config =
+      Gateway.handlers(Map.put(base_config, :provider_accounts_enabled, false))["config"]
+
+    assert %{code: "provider_accounts_disabled"} =
+             disabled_config.(%{
+               origin: "user:#{actor}",
+               params: %{action: "set", setting: "account-switching", value: "on"}
+             })
+
+    assert Org.get_setting(ctx.db, "account-switching:claude") == nil
+    assert Org.get_setting(ctx.db, "account-switching:codex") == nil
+
+    assert %{value: %{"claude" => "off", "codex" => "off"}} = call.("get", %{})
+
+    assert %{
+             value: %{"claude" => "on", "codex" => "on"},
+             warnings: [
+               %{code: "provider_agreement", message: claude},
+               %{code: "provider_agreement", message: codex}
+             ]
+           } = call.("set", %{value: "on"})
+
+    assert_receive {:firehose_notice,
+                    %{
+                      "class" => "config.updated",
+                      "payload" => %{"key" => "account-switching:claude", "value" => "on"}
+                    }}
+
+    :ok = hub.delivered(hub, self())
+
+    assert_receive {:firehose_notice,
+                    %{
+                      "class" => "config.updated",
+                      "payload" => %{"key" => "account-switching:codex", "value" => "on"}
+                    }}
+
+    :ok = hub.delivered(hub, self())
+
+    assert claude =~ "agreement with the Claude provider"
+    assert codex =~ "agreement with the Codex provider"
+    assert claude =~ "switching between accounts"
+    assert codex =~ "switching between accounts"
+    refute Map.has_key?(call.("set", %{value: "on"}), :warnings)
+
+    assert %{value: %{"claude" => "off"}} = disabled =
+             call.("set", %{value: "off", harness: "claude"})
+
+    refute Map.has_key?(disabled, :warnings)
+    assert %{value: %{"claude" => "off", "codex" => "on"}} = call.("get", %{})
   end
 
   test "spawn readiness denial creates no session, role, or idempotency row", ctx do

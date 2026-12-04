@@ -116,6 +116,30 @@ defmodule Tightbeam.StaleTurnSettlementTest do
     %{db: db, base: base, handlers: handlers, adapter: adapter}
   end
 
+  test "account-backed stale turns refuse settlement even with matching route generations", ctx do
+    :ok = Tightbeam.ProviderAccounts.ensure_schema(ctx.db)
+
+    {:ok, account} =
+      Tightbeam.ProviderAccounts.onboarding_target(
+        ctx.db, "testhost", "anthropic", "claude", "new", "Private"
+      )
+
+    id = account["id"]
+    assert {:ok, _private_adapter, 1} =
+             AdapterCoordinator.adapter_for(Tightbeam.AdapterCoordinator, {:claude, id, "testhost"})
+
+    target = stale_turn!(ctx.db, "k1", "private route", 42)
+    assert {:ok, _} = DB.query(ctx.db, "UPDATE turns SET accountId=?2 WHERE seq=?1", [target, id])
+    before = mutation_snapshot(ctx.db, target)
+    call = settle_call("k1", target, "cancel", "request absent", "private-account-refusal")
+
+    assert {:error, %{code: "turn_status_ambiguous", message: message}} =
+             Dispatch.dispatch(ctx.db, ctx.handlers, call)
+
+    assert message =~ "account-backed"
+    assert mutation_snapshot(ctx.db, target) == before
+  end
+
   test "authorized cancel is atomic, replay-safe, private, and releases queued work", ctx do
     target = stale_turn!(ctx.db, "k1", "phantom", 42)
     successor = enqueue!(ctx.db, "k1", "successor")

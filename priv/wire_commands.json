@@ -1,6 +1,20 @@
 {
   "version": 1,
   "commands": {
+    "accounts": {
+      "surface": "cli",
+      "callers": ["session", "organization"],
+      "target": "none",
+      "effects": [],
+      "strict": true,
+      "params": {
+        "action": {"type": "string", "positional": 1, "required": true},
+        "accountId": {"type": "string", "positional": 2, "required": true},
+        "label": {"type": "string", "positional": 3},
+        "revision": {"type": "integer"},
+        "deleteCredential": {"type": "boolean"}
+      }
+    },
     "artifact-content-tombstone": {
       "surface": "cli",
       "callers": ["session", "organization"],
