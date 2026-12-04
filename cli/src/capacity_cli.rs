@@ -21,15 +21,30 @@ fn read_json(
     endpoint: &Endpoint,
     selection: &ReadSelection,
     path: &str,
+    warnings: &mut impl Write,
 ) -> Result<Value, ReadError> {
     let path = selection.request_path(path);
     let request = dispatch::gateway_request("GET", endpoint, &path, Some(Duration::from_secs(15)));
     let response = match request.call() {
         Ok(response) | Err(ureq::Error::Status(_, response)) => response,
-        Err(ureq::Error::Transport(_)) => return Err(ReadError::Transport),
+        Err(ureq::Error::Transport(error)) => {
+            drop(writeln!(
+                warnings,
+                "Capacity request transport failed ({:?})",
+                error.kind()
+            ));
+            return Err(ReadError::Transport);
+        }
     };
     let status = response.status();
-    let body = response.into_string().map_err(|_| ReadError::Transport)?;
+    let body = response.into_string().map_err(|error| {
+        drop(writeln!(
+            warnings,
+            "Capacity response read failed ({:?})",
+            error.kind()
+        ));
+        ReadError::Transport
+    })?;
     let parsed = serde_json::from_str::<Value>(&body);
     if !(200..300).contains(&status) {
         return Err(ReadError::Http {
@@ -37,7 +52,14 @@ fn read_json(
             body: parsed.unwrap_or(Value::Null),
         });
     }
-    parsed.map_err(|_| ReadError::InvalidJson)
+    parsed.map_err(|error| {
+        drop(writeln!(
+            warnings,
+            "Capacity response decode failed ({:?})",
+            error.classify()
+        ));
+        ReadError::InvalidJson
+    })
 }
 
 impl std::fmt::Display for ReadError {
@@ -113,7 +135,8 @@ pub(crate) fn run_capacity(
             emit(&format_capacity(action, body, json))
         });
     }
-    let body = read_json(endpoint, &selection, &path).map_err(|error| error.to_string())?;
+    let body = read_json(endpoint, &selection, &path, &mut io::stderr())
+        .map_err(|error| error.to_string())?;
     emit(&format_capacity(action, &body, json))
 }
 
@@ -243,18 +266,21 @@ fn watch(
             loop {
                 // The socket is already subscribed. Arrivals during the read stay
                 // queued on that connection and are handled after its snapshot.
-                let body = read_json(endpoint, selection, path).map_err(|error| match error {
-                    ReadError::Transport => WatchError::Reconnect,
-                    ReadError::Http {
-                        status: 500..=599,
-                        ref body,
-                    } if body.pointer("/error/code").and_then(Value::as_str)
-                        != Some("CAPACITY_DISABLED") =>
-                    {
-                        WatchError::Reconnect
-                    }
-                    error => WatchError::Stop(error.to_string()),
-                })?;
+                let body =
+                    read_json(endpoint, selection, path, &mut io::stderr()).map_err(|error| {
+                        match error {
+                            ReadError::Transport => WatchError::Reconnect,
+                            ReadError::Http {
+                                status: 500..=599,
+                                ref body,
+                            } if body.pointer("/error/code").and_then(Value::as_str)
+                                != Some("CAPACITY_DISABLED") =>
+                            {
+                                WatchError::Reconnect
+                            }
+                            error => WatchError::Stop(error.to_string()),
+                        }
+                    })?;
                 output(&body).map_err(WatchError::Stop)?;
                 backoff = Duration::from_millis(250);
 
@@ -652,12 +678,15 @@ mod tests {
             origin: Origin::Named,
         };
         let server = std::thread::spawn(move || {
-            for (status, payload) in [
-                ("200 OK", CAPACITY),
+            for (status, payload, missing_bytes) in [
+                ("200 OK", CAPACITY, 0),
                 (
                     "403 Forbidden",
                     r#"{"error":{"code":"forbidden","message":"not visible"}}"#,
+                    0,
                 ),
+                ("200 OK", "[private-response-marker]", 0),
+                ("200 OK", "private-response-marker", 6),
             ] {
                 let (mut socket, _) = listener.accept().unwrap();
                 let request: Vec<_> = BufReader::new(&socket)
@@ -681,24 +710,56 @@ mod tests {
                 write!(
                     socket,
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-                    payload.len(),
+                    payload.len() + missing_bytes,
                 ).unwrap();
             }
         });
         let selection =
             ReadSelection::for_invocation(&endpoint, &Identity::User("read selector".into()));
         let fixture: Value = serde_json::from_str(CAPACITY).unwrap();
+        let mut warnings = Vec::new();
         assert_eq!(
-            read_json(&endpoint, &selection, "/fixture?mode=test"),
+            read_json(&endpoint, &selection, "/fixture?mode=test", &mut warnings),
             Ok(fixture),
         );
         assert_eq!(
-            read_json(&endpoint, &selection, "/fixture?mode=test"),
+            read_json(&endpoint, &selection, "/fixture?mode=test", &mut warnings),
             Err(ReadError::Http {
                 status: 403,
                 body: serde_json::json!({"error":{"code":"forbidden","message":"not visible"}}),
             }),
         );
+        assert!(warnings.is_empty());
+        assert_eq!(
+            read_json(&endpoint, &selection, "/fixture?mode=test", &mut warnings),
+            Err(ReadError::InvalidJson),
+        );
+        assert_eq!(
+            read_json(&endpoint, &selection, "/fixture?mode=test", &mut warnings),
+            Err(ReadError::Transport),
+        );
         server.join().unwrap();
+
+        let invalid_endpoint = Endpoint {
+            base: "http://[private-endpoint-marker".into(),
+            ..endpoint
+        };
+        assert_eq!(
+            read_json(
+                &invalid_endpoint,
+                &selection,
+                "/fixture?mode=test",
+                &mut warnings
+            ),
+            Err(ReadError::Transport),
+        );
+        assert_eq!(
+            String::from_utf8(warnings).unwrap(),
+            concat!(
+                "Capacity response decode failed (Syntax)\n",
+                "Capacity response read failed (UnexpectedEof)\n",
+                "Capacity request transport failed (InvalidUrl)\n",
+            )
+        );
     }
 }
