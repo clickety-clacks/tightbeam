@@ -2759,11 +2759,13 @@ defmodule Tightbeam.Schema do
      @attest_lifecycle_actor_shape, {3, nil}},
     {:holder_role, @attest_lifecycle_actor_shape, @holder_role_shape, {2, 1}}
   ]
+  @holder_prod_upgrade_phase :holder_prod_bundle_storage
   @recognition_upgrade_phase :recognition_data_format
   @command_execution_upgrade_phase :command_execution_storage
   @harness_process_upgrade_phase :harness_process_storage
   @upgrade_registry Tightbeam.Schema.UpgradeRegistry.assemble!(@legacy_upgrade_edges, [
                       @recognition_upgrade_phase,
+                      @holder_prod_upgrade_phase,
                       @command_execution_upgrade_phase,
                       @harness_process_upgrade_phase
                     ])
@@ -3263,6 +3265,7 @@ defmodule Tightbeam.Schema do
     :ok = Tightbeam.Schema.RouteIdentifiers.upgrade(db)
     :ok = Tightbeam.RecordEvents.ensure_schema(db)
     :ok = Tightbeam.HolderProd.ensure_schema(db)
+    :ok = run_storage_steps(db, @holder_prod_upgrade_phase, Tightbeam.HolderProd)
     # This table rebuild follows all predecessor migrations so a refusal above
     # leaves the older database and its indexes untouched.
     :ok = upgrade_compactor_model_rate_limit_source(db)

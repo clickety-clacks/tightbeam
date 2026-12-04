@@ -262,7 +262,8 @@ defmodule Tightbeam.HolderProdTest do
     assert prompt =~ "you will be prodded again"
 
     for command <- String.split(prompt, "\n"), String.starts_with?(command, "tightbeam wake ") do
-      assert command =~ "--session 'holder' --assignment #{@assignment}"
+      assert command =~ "--session 'holder'"
+      if command =~ "--assignment", do: assert(command =~ "--assignment #{@assignment}")
       assert command =~ "--wait-reason"
       assert command =~ "--prompt"
     end
@@ -406,6 +407,7 @@ defmodule Tightbeam.HolderProdTest do
     end
 
     assert prompt =~ "A wait that already fired must be re-armed"
+    assert prompt =~ "one holder-level wait can cover them all"
     assert [[1]] = sql!(ctx.db, "SELECT COUNT(*) FROM assignment_holder_prod_attempts")
     assert [[2]] = sql!(ctx.db, "SELECT COUNT(*) FROM holder_prod_attempt_history")
 

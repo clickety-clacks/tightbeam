@@ -67,25 +67,6 @@ defmodule Tightbeam.HolderProd do
           admittedAt INTEGER NOT NULL,
           wakeId TEXT UNIQUE
         );
-        CREATE TABLE IF NOT EXISTS holder_prod_bundle_members (
-          id INTEGER PRIMARY KEY,
-          attemptId INTEGER NOT NULL REFERENCES assignment_holder_prod_attempts(id),
-          episodeId TEXT NOT NULL,
-          assignmentId TEXT NOT NULL,
-          repeatNumber INTEGER NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS holder_prod_bundle_attempt
-          ON holder_prod_bundle_members(attemptId);
-        CREATE INDEX IF NOT EXISTS holder_prod_bundle_episode
-          ON holder_prod_bundle_members(episodeId, id DESC);
-        -- Negative member ids keep the two histories distinct without rewriting old admissions.
-        CREATE VIEW IF NOT EXISTS holder_prod_attempt_history AS
-          SELECT id,episodeId,assignmentId,holderKey,repeatNumber,admittedAt,wakeId
-          FROM assignment_holder_prod_attempts
-          UNION ALL
-          SELECT -m.id,m.episodeId,m.assignmentId,a.holderKey,m.repeatNumber,a.admittedAt,a.wakeId
-          FROM holder_prod_bundle_members m
-          JOIN assignment_holder_prod_attempts a ON a.id=m.attemptId;
         CREATE INDEX IF NOT EXISTS holder_prod_attempt_episode
           ON assignment_holder_prod_attempts(episodeId, id DESC);
         CREATE INDEX IF NOT EXISTS holder_prod_attempt_report_recency
@@ -116,6 +97,58 @@ defmodule Tightbeam.HolderProd do
       end)
 
     :ok
+  end
+
+  @bundle_migration "holder-prod-bundle/v1"
+  @bundle_statements [
+    """
+    CREATE TABLE holder_prod_bundle_members (
+      id INTEGER PRIMARY KEY,
+      attemptId INTEGER NOT NULL REFERENCES assignment_holder_prod_attempts(id),
+      episodeId TEXT NOT NULL,
+      assignmentId TEXT NOT NULL,
+      repeatNumber INTEGER NOT NULL
+    )
+    """,
+    "CREATE INDEX holder_prod_bundle_attempt ON holder_prod_bundle_members(attemptId)",
+    "CREATE INDEX holder_prod_bundle_episode ON holder_prod_bundle_members(episodeId, id DESC)",
+    """
+    CREATE VIEW holder_prod_attempt_history AS
+      SELECT id,episodeId,assignmentId,holderKey,repeatNumber,admittedAt,wakeId
+      FROM assignment_holder_prod_attempts
+      UNION ALL
+      SELECT -m.id,m.episodeId,m.assignmentId,a.holderKey,m.repeatNumber,a.admittedAt,a.wakeId
+      FROM holder_prod_bundle_members m
+      JOIN assignment_holder_prod_attempts a ON a.id=m.attemptId
+    """
+  ]
+
+  @doc false
+  def bundle_storage_statements, do: @bundle_statements
+
+  @doc false
+  def install_bundle_storage_v1(db) do
+    case DB.transaction(db, fn txn ->
+           if Txn.q(txn, "SELECT 1 FROM supervision_liveness_migrations WHERE migrationId=?1", [
+                @bundle_migration
+              ]) == [] do
+             Enum.each(@bundle_statements, &Txn.exec(txn, &1))
+
+             Txn.q(
+               txn,
+               """
+               INSERT INTO supervision_liveness_migrations(migrationId,appliedAt,affectedRows,cause,principal)
+               VALUES(?1,?2,0,'release_upgrade','process:tightbeam')
+               """,
+               [@bundle_migration, System.system_time(:millisecond)]
+             )
+           end
+
+           :ok
+         end) do
+      {:ok, :ok} -> :ok
+      {:error, error} -> {:error, error}
+    end
   end
 
   def custody_changed_in_txn(txn, assignment_ids, at) do
@@ -624,7 +657,13 @@ defmodule Tightbeam.HolderProd do
     Choose the matching command for each assignment and replace the placeholders:
     """
 
-    header <> Enum.map_join(group, "\n", &assignment_prompt/1)
+    header <>
+      Enum.map_join(group, "\n", &assignment_prompt/1) <>
+      """
+      If all your assignments are waiting on the same thing, one holder-level wait can cover them all.
+      Use a fact or timed command above without its --assignment option, for example:
+      tightbeam wake --session '#{hd(group).holder}' --when-fact <kind> --when-scope <scope> --fallback-after 3h --wait-reason "All assignments waiting for <event>" --prompt "Read the event and continue the assignments"
+      """
   end
 
   defp assignment_prompt(candidate) do
