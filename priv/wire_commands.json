@@ -26,6 +26,17 @@
         "reason": {"type": "string", "flag": "reason", "required": true}
       }
     },
+    "decision-requests-catchup": {
+      "surface": "server-only",
+      "callers": ["session", "organization"],
+      "target": "none",
+      "effects": [],
+      "strict": true,
+      "params": {
+        "cursor": {"type": "object", "handler": "page_cursor"},
+        "limit": {"type": "integer"}
+      }
+    },
     "harklight-retry": {
       "surface": "cli",
       "callers": ["session", "organization"],

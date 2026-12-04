@@ -2451,6 +2451,84 @@ defmodule Tightbeam.Escalation do
     end
   end
 
+  @doc "Read one owner-scoped page of open coordinator holds for reconnect reconciliation."
+  def coordinator_catchup(db, %{principal: {kind, id}} = call)
+      when kind in [:user, :session] and is_binary(id) do
+    params = call.params
+    limit = Map.get(params, :limit, 50)
+
+    with true <- Map.keys(params) -- [:limit, :page_cursor] == [],
+         true <- is_integer(limit) and limit in 1..100,
+         {:ok, boundary_sql, boundary_params} <- coordinator_catchup_boundary(params[:page_cursor]) do
+      case DB.transaction(db, fn txn ->
+             owner =
+               case kind do
+                 :user ->
+                   id
+
+                 :session ->
+                   case Txn.q(txn, "SELECT ownerUserId FROM sessions WHERE sessionKey=?1", [id]) do
+                     [[owner]] -> owner
+                     [] -> nil
+                   end
+               end
+
+             rows =
+               Txn.q(
+                 txn,
+                 """
+                 SELECT #{@request_columns}
+                 FROM decision_requests
+                 WHERE kind='operator' AND raiserId=? AND ownerUserId=? AND status='open'
+                 """ <> boundary_sql <> " ORDER BY raisedAt, id LIMIT ?",
+                 [@coordinator_raiser, owner] ++ boundary_params ++ [limit + 1]
+               )
+
+             {page, overflow} = Enum.split(rows, limit)
+             parsed = Enum.map(page, &request_from_row/1)
+
+             result =
+               terminal_project_requests_in_txn(
+                 txn,
+                 parsed,
+                 :coordinator_catchup,
+                 observer_principal(call)
+               )
+
+             result = if is_list(result), do: %{decision_requests: result}, else: result
+
+             cursor =
+               if overflow != [] do
+                 last = List.last(parsed)
+                 %{raised_at: last.raised_at, request_id: last.id}
+               end
+
+             Map.put(result, :next_cursor, cursor)
+           end) do
+        {:ok, result} -> result
+        {:error, error} -> raise error
+      end
+    else
+      _ ->
+        error(
+          "invalid",
+          "catch-up requires limit 1..100 and an optional raisedAt/requestId cursor"
+        )
+    end
+  end
+
+  def coordinator_catchup(_db, _call),
+    do: error("forbidden", "catch-up requires an authenticated user or session")
+
+  defp coordinator_catchup_boundary(nil), do: {:ok, "", []}
+
+  defp coordinator_catchup_boundary(%{"raisedAt" => raised_at, "requestId" => id} = cursor)
+       when map_size(cursor) == 2 and is_integer(raised_at) and is_binary(id) and id != "" do
+    {:ok, " AND (raisedAt, id) > (?, ?)", [raised_at, id]}
+  end
+
+  defp coordinator_catchup_boundary(_cursor), do: :error
+
   @doc """
   Fetch one visible decision request including its halted-call context.
   """
@@ -4254,7 +4332,10 @@ defmodule Tightbeam.Escalation do
 
   defp terminal_project_rows_in_txn(txn, rows, surface, observer_principal) do
     parsed = Enum.map(rows, &request_from_row/1)
+    terminal_project_requests_in_txn(txn, parsed, surface, observer_principal)
+  end
 
+  defp terminal_project_requests_in_txn(txn, parsed, surface, observer_principal) do
     invalid =
       parsed
       |> Enum.filter(&(&1.kind == "operator" and &1.status in ["ruled", "consumed"]))
@@ -4265,11 +4346,21 @@ defmodule Tightbeam.Escalation do
       record_integrity_evidence_in_txn(txn, request.id, validation, surface, observer_principal)
     end)
 
+    invalid =
+      if surface == :coordinator_catchup do
+        for request <- parsed,
+            fields = coordinator_catchup_fields(request),
+            fields != [],
+            do: {request, %{failures: fields}}
+      else
+        invalid
+      end
+
     case {surface, invalid} do
       {_, []} ->
         project_readable_decision_rows_in_txn(txn, parsed, surface)
 
-      {:list, invalid} ->
+      {listing, invalid} when listing in [:list, :coordinator_catchup] ->
         omissions =
           Enum.map(invalid, fn {request, validation} ->
             %{request_id: request.id, fields: validation.failures}
@@ -4290,6 +4381,20 @@ defmodule Tightbeam.Escalation do
     end
   end
 
+  defp coordinator_catchup_fields(request) do
+    options = terminal_operator_options_shape(request.options)
+
+    for {field, valid?} <- [
+          {"question", non_blank?(request.question)},
+          {"options",
+           options["nonempty"] and options["labelsNonblankStrings"] and options["labelsDistinct"]},
+          {"context", is_map(request.context)},
+          {"rowVersion", is_integer(request.row_version) and request.row_version > 0}
+        ],
+        not valid?,
+        do: field
+  end
+
   defp project_readable_decision_rows_in_txn(txn, parsed, surface) do
     assignment_work_items = assignment_work_items_in_txn(txn, parsed)
 
@@ -4303,10 +4408,17 @@ defmodule Tightbeam.Escalation do
     Enum.map(parsed, fn
       %{kind: "operator"} = request ->
         projection =
-          request
-          |> operator_projection(surface)
-          |> with_project_attribution(request, assignment_work_items)
-          |> with_coordinator_details(txn, request)
+          if surface == :coordinator_catchup do
+            request
+            |> operator_projection(:list)
+            |> Map.put(:source_version, request.row_version)
+            |> with_project_attribution(request, assignment_work_items)
+          else
+            request
+            |> operator_projection(surface)
+            |> with_project_attribution(request, assignment_work_items)
+            |> with_coordinator_details(txn, request)
+          end
 
         projection =
           if surface == :detail,

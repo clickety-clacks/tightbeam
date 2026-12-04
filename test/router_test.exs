@@ -1037,7 +1037,7 @@ defmodule Tightbeam.Wire.RouterTest do
     # gateway operations outside the CLI surface, which the CLI parser tests pin.
     http_only_verbs =
       MapSet.new(~w(
-        post read-marker-set read-marker-clear assess_attachments
+        post read-marker-set read-marker-clear assess_attachments decision-requests-catchup
         approve-device artifact-get critical deny-device kungfu-scaffold promote-user
         revoke-device revoke-waiver role-create role-list role-rm rule waive withdraw work-item-list
       ))
@@ -4221,6 +4221,85 @@ defmodule Tightbeam.Wire.RouterTest do
 
       refute_receive {:call, %{verb: "breathing"}}
     end
+  end
+
+  test "coordinator catch-up pages over unreadable holds and keeps owner scope", ctx do
+    owner = "primary-hold-owner"
+    other = "other-hold-owner"
+    Devices.add_user(ctx.db, owner, false)
+    Devices.add_user(ctx.db, other, false)
+
+    file = fn owner, key, at ->
+      assert {:ok, request} =
+               DB.transaction(ctx.db, fn txn ->
+                 Tightbeam.Escalation.file_coordinator_hold_in_txn(
+                   txn,
+                   owner,
+                   key,
+                   "Retain this hold?",
+                   ["Keep", "Release"],
+                   at
+                 )
+               end)
+
+      request
+    end
+
+    first = file.(owner, "first", 100)
+    broken = file.(owner, "broken", 200)
+    last = file.(owner, "last", 300)
+    _unrelated = file.(other, "hidden", 150)
+
+    assert {:ok, _} =
+             DB.query(ctx.db, "UPDATE decision_requests SET options='[]' WHERE id=?1", [broken.id])
+
+    ctx = %{ctx | opts: Keyword.put(ctx.opts, :handlers, observed_real_handlers(ctx))}
+
+    run = fn owner, params ->
+      dispatch_cli(ctx, "tbc_test", %{
+        verb: "decision-requests-catchup",
+        asUser: owner,
+        params: params
+      })
+    end
+
+    first_page = run.(owner, %{limit: 2})
+    assert first_page.status == 200
+
+    assert %{
+             "result" => %{
+               "decisionRequests" => [%{"id" => first_id, "sourceVersion" => first_version}],
+               "partial" => true,
+               "omissions" => [%{"requestId" => broken_id, "fields" => ["options"]}],
+               "nextCursor" => %{"raisedAt" => 200, "requestId" => broken_id} = cursor
+             }
+           } = JSON.decode!(first_page.resp_body)
+
+    assert first_id == first.id
+    assert first_version == first.row_version
+    assert broken_id == broken.id
+
+    second_page = run.(owner, %{limit: 2, cursor: cursor})
+    assert second_page.status == 200
+
+    assert %{"result" => %{"decisionRequests" => [%{"id" => last_id}], "nextCursor" => nil}} =
+             JSON.decode!(second_page.resp_body)
+
+    assert last_id == last.id
+
+    omitted_only = run.(owner, %{limit: 1, cursor: %{raisedAt: 100, requestId: first.id}})
+    assert omitted_only.status == 200
+
+    assert %{
+             "result" => %{
+               "decisionRequests" => [],
+               "partial" => true,
+               "nextCursor" => ^cursor
+             }
+           } = JSON.decode!(omitted_only.resp_body)
+
+    assert run.(owner, %{limit: 101}).status == 400
+    assert run.(owner, %{cursor: %{raisedAt: 50}}).status == 400
   end
 
   test "Chat assignment breathing request accepts the exact camelCase dispatch target", ctx do

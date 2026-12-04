@@ -1337,6 +1337,9 @@ defmodule Tightbeam.Gateway do
       {"operator-withdraw", ["decision_request.withdrawn"]} => fn call ->
         Escalation.operator_withdraw(db, call)
       end,
+      {"decision-requests-catchup", []} => fn call ->
+        Escalation.coordinator_catchup(db, call)
+      end,
       {"decision-requests", []} => fn call ->
         case Escalation.list_status(call.params[:status]) do
           {:ok, status} ->
