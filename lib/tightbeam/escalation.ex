@@ -1019,7 +1019,9 @@ defmodule Tightbeam.Escalation do
                 Tightbeam.Wakes.row_commit_in_txn(txn, transitions)
                 result
               end,
-              fallback: fn {result, _transitions} -> result end
+              fallback: fn {result, _transitions} -> result end,
+              data_kind: "row-commit-effects",
+              data_transitions: fn _txn, {result, transitions} -> {result, transitions} end
             )
 
           result
@@ -1299,7 +1301,9 @@ defmodule Tightbeam.Escalation do
             Tightbeam.Wakes.row_commit_in_txn(txn, transitions)
             result
           end,
-          fallback: fn {result, _transitions} -> result end
+          fallback: fn {result, _transitions} -> result end,
+          data_kind: "row-commit-effects",
+          data_transitions: fn _txn, {result, transitions} -> {result, transitions} end
         )
 
       result
@@ -2362,7 +2366,9 @@ defmodule Tightbeam.Escalation do
           Tightbeam.Wakes.row_commit_in_txn(txn, transitions)
           :ok
         end,
-        fallback: fn _transitions -> :ok end
+        fallback: fn _transitions -> :ok end,
+        data_kind: "row-commit-effects",
+        data_transitions: fn _txn, transitions -> {:ok, transitions} end
       )
 
     :ok
@@ -4014,7 +4020,9 @@ defmodule Tightbeam.Escalation do
           Tightbeam.Wakes.row_commit_in_txn(txn, List.wrap(transition))
           result
         end,
-        fallback: fn {result, _transition} -> result end
+        fallback: fn {result, _transition} -> result end,
+        data_kind: "row-commit-effects",
+        data_transitions: fn _txn, {result, transition} -> {result, List.wrap(transition)} end
       )
 
     result
