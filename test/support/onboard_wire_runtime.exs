@@ -88,7 +88,7 @@ defmodule OnboardWireRuntime do
             machine: "testhost",
             gate: fn _provider -> :ok end,
             stop: fn :anthropic -> :ok end,
-            start: fn :anthropic, :subscription -> :ok end,
+            start: fn :anthropic, :api_key -> :ok end,
             resume: fn _provider -> :ok end,
             capture_sessions: fn _provider -> [] end,
             publish_sessions: fn _captured, _transition -> :ok end,
@@ -96,6 +96,11 @@ defmodule OnboardWireRuntime do
           )
 
         try do
+          for phase <- ["begin", "finish"] do
+            assert {400, %{"error" => %{"code" => "invalid_message"}}} =
+                     request(port, %{provider: "anthropic", phase: phase, kind: "subscription"})
+          end
+
           assert {200,
                   %{
                     "result" => %{
@@ -104,21 +109,21 @@ defmodule OnboardWireRuntime do
                       "leaseId" => lease_id
                     }
                   }} =
-                   request(port, %{provider: "anthropic", phase: "begin", kind: "subscription"})
+                   request(port, %{provider: "anthropic", phase: "begin", kind: "apiKey"})
 
-          File.write!(Path.join(staging, ".credentials.json"), "synthetic credential")
+          File.write!(Path.join(staging, ".credentials.json"), "sk-ant-api03-fixture")
 
           assert {200,
                   %{
                     "result" => %{
                       "status" => "onboarded",
-                      "credentialKind" => "subscription"
+                      "credentialKind" => "apiKey"
                     }
                   }} =
                    request(port, %{
                      provider: "anthropic",
                      phase: "finish",
-                     kind: "subscription",
+                     kind: "apiKey",
                      leaseId: lease_id
                    })
 
@@ -167,7 +172,123 @@ defmodule OnboardWireRuntime do
       after
         Supervisor.stop(listener)
       end
+
+      native_shared_login(config, db, base)
     end)
+  end
+
+  defp native_shared_login(config, db, base) do
+    alias Tightbeam.{Homes, Placement, TerminalCredentialFailure}
+
+    machine = Placement.local_host_name()
+    bin = Path.join(base, "bin")
+    File.mkdir_p!(bin)
+    fake_claude = Path.join(bin, "claude")
+
+    File.write!(fake_claude, ~S"""
+    #!/bin/sh
+    set -eu
+    case "$*" in
+      "auth login --claudeai")
+        printf '%s\n' "$CLAUDE_CONFIG_DIR" > "$CLAUDE_CONFIG_DIR/native-fixture-marker"
+        ;;
+      "auth status --json")
+        test -f "$CLAUDE_CONFIG_DIR/native-fixture-marker"
+        printf '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","configDirectory":"%s"}\n' "$CLAUDE_CONFIG_DIR"
+        ;;
+      *)
+        echo "unexpected Claude fixture arguments" >&2
+        exit 64
+        ;;
+    esac
+    """)
+
+    File.chmod!(fake_claude, 0o700)
+    path = bin <> ":" <> System.fetch_env!("PATH")
+    operator_path = Path.join(base, "fixture-bin") <> ":" <> path
+    run = fn [command | args] -> System.cmd(command, args, env: [{"PATH", path}]) end
+
+    {:ok, server} =
+      Credentials.start_link(
+        name: Credentials,
+        base_dir: base,
+        machine: machine,
+        gate: fn :anthropic -> :ok end,
+        stop: fn :anthropic -> :ok end,
+        resume: fn :anthropic -> :ok end,
+        sh: run,
+        sh_out: run,
+        on_native_claude_present: Gateway.native_claude_present_hook(db, machine)
+      )
+
+    select_claude = fn argv ->
+      assert Enum.any?(argv, &String.contains?(&1, "claude-agent-acp"))
+      {JSON.encode!(%{"pinned" => true, "supported" => true, "command" => [fake_claude]}), 0}
+    end
+
+    config = Map.merge(config, %{provider_accounts_enabled: false, sh_out: select_claude})
+    handlers = Gateway.handlers(config)
+
+    router =
+      Router.init(db: db, base_dir: base, handlers: handlers, cli_token: "synthetic-wire-token")
+
+    {:ok, listener} =
+      Bandit.start_link(plug: {Router, router}, port: 0, ip: {127, 0, 0, 1}, startup_log: false)
+
+    try do
+      {:ok, {_address, port}} = ThousandIsland.listener_info(listener)
+      url = "http://127.0.0.1:#{port}"
+
+      assert {:opened, incident} =
+               TerminalCredentialFailure.open(db, %{
+                 host: machine,
+                 harness: "claude",
+                 provider: "anthropic",
+                 correlation_id: "native-replacement",
+                 source_kind: "catalog-final-401",
+                 principal: "process:tightbeam/model-catalog"
+               })
+
+      {output, status} =
+        System.cmd(
+          Path.expand("cli/target/release/tightbeam"),
+          ["onboard", "anthropic", "--as-user", "synthetic-admin"],
+          env: [
+            {"PATH", operator_path},
+            {"TIGHTBEAM_BASE_DIR", base},
+            {"TIGHTBEAM_MACHINE", machine},
+            {"TIGHTBEAM_URL", url},
+            {"TIGHTBEAM_TOKEN", "synthetic-wire-token"}
+          ],
+          stderr_to_stdout: true
+        )
+
+      assert status == 0, output
+      assert output =~ ~s("status": "onboarded")
+      assert Credentials.status(:anthropic, server) == :onboarded
+      refute TerminalCredentialFailure.open?(db, machine, "claude")
+
+      assert {:ok, [["native-claude-login-confirmed", nil]]} =
+               DB.query(
+                 db,
+                 "SELECT sourceKind, outcomeClass FROM terminal_credential_observations WHERE incidentId=?1 AND kind='resolution'",
+                 [incident.id]
+               )
+
+      canonical = Homes.home_path(base, machine, :claude)
+      metadata = Path.join([canonical, ".tightbeam", "credential.json"])
+
+      assert %{"nativeHome" => %{"epoch" => epoch, "path" => home}} =
+               metadata |> File.read!() |> JSON.decode!()
+
+      assert home == Homes.claude_epoch_home(canonical, epoch)
+      assert File.read!(Path.join(home, "native-fixture-marker")) == home <> "\n"
+      refute File.exists?(Path.join(home, ".credentials.json"))
+      assert {:ok, [[0]]} = DB.query(db, "SELECT count(*) FROM turns")
+    after
+      Supervisor.stop(listener)
+      GenServer.stop(server)
+    end
   end
 
   defp request(port, provider_or_params, actor \\ "synthetic-admin", verb \\ "onboard") do

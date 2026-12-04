@@ -17,6 +17,7 @@ defmodule Tightbeam.HarnessHealth do
   alias Tightbeam.{
     ConditionFacts,
     DB,
+    ErrorDiagnostic,
     EventLog,
     Gateway,
     Harness,

@@ -589,6 +589,61 @@ defmodule Tightbeam.HarnessSwitchContextTest do
     assert {:error, :credential_unavailable} = denied.resolve.(claude)
   end
 
+  test "retired Claude subscription metadata supports compactor routes and destination sizing" do
+    start_supervised!({Tightbeam.KnownModels, base_dir: System.tmp_dir!()})
+    previous = Application.fetch_env(:tightbeam, :known_models)
+    Application.put_env(:tightbeam, :known_models, false)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, :known_models, value)
+        :error -> Application.delete_env(:tightbeam, :known_models)
+      end
+    end)
+
+    db = start_supervised!({Tightbeam.DB, path: ":memory:", name: nil})
+    :ok = Tightbeam.Schema.ensure_all(db)
+    [_, claude] = Application.fetch_env!(:tightbeam, :harness_switch_context).compactors
+    settings = %{compactors: [claude]}
+    call = fn _, _, _ -> flunk("resolving a compactor must not invoke it") end
+
+    for reason <- [:empty_inventory, :subscription_catalog_unavailable] do
+      inventories = %{"claude" => {[], {:unavailable, reason}}}
+      plan = runtime_plan(db, inventories, settings, fn _, :anthropic -> :onboarded end, call)
+
+      if reason == :subscription_catalog_unavailable do
+        assert {:ok, %{context_tokens: 1_000_000}} = plan.resolve.(claude)
+
+        assert {:error, :catalog_route_unavailable} =
+                 plan.resolve.(%{claude | model: "arbitrary-unlisted-model"})
+      else
+        assert {:error, :catalog_route_unavailable} = plan.resolve.(claude)
+      end
+
+      :ok = stop_supervised(CatalogFixture)
+    end
+
+    retired = %{"claude" => {[], {:unavailable, :subscription_catalog_unavailable}}}
+    catalog = start_supervised!({CatalogFixture, {self(), retired}})
+    config = %{model_catalog: catalog}
+
+    session = %{
+      host: "test-host",
+      harness: "claude",
+      model: Tightbeam.Model.new("claude-haiku-5-5")
+    }
+
+    payload = %{identity_tokens_upper: 0, tool_definition_tokens_upper: 0, component_sources: %{}}
+
+    assert %{context_tokens: 1_000_000} =
+             HarnessSwitchContext.destination_budget(config, session, "next", [], payload)
+
+    unknown = %{session | model: Tightbeam.Model.new("claude-fable-5", context: "1m")}
+
+    assert %{status: "unverified"} =
+             HarnessSwitchContext.destination_budget(config, unknown, "next", [], payload)
+  end
+
   test "a real health fence steers candidates, and account quota is committed before failover" do
     host = Tightbeam.Placement.local_host_name()
     now = System.system_time(:millisecond)

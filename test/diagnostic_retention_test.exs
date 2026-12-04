@@ -12,6 +12,8 @@ defmodule Tightbeam.DiagnosticRetentionTest do
       event: "db_server_completed",
       operation: "db.transaction",
       callback_ms: 1_000,
+      sql_count: 7,
+      top_sql: [%{statement_id: "sql_0123456789abcdef", duration_ms: 990, in_callback: true}],
       queue_ms: 12,
       total_ms: 1_012,
       request_id: "int_slow",
@@ -76,6 +78,16 @@ defmodule Tightbeam.DiagnosticRetentionTest do
     assert persisted["db_call_id"] == "dbc_slow"
     assert persisted["observed_at_ms"] == 1
     assert persisted["caller"] == "internal:test"
+    assert persisted["sql_count"] == 7
+
+    assert persisted["top_sql"] == [
+             %{
+               "statement_id" => "sql_0123456789abcdef",
+               "duration_ms" => 990,
+               "in_callback" => true
+             }
+           ]
+
     assert File.read!(path <> ".pressure") =~ "dbc_refused"
     refute File.read!(path) =~ "dbc_slow"
 

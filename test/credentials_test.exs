@@ -13,38 +13,14 @@ defmodule Tightbeam.CredentialsTest do
   end
 
   defp credential_runner(opts) do
-    home =
-      Tightbeam.Homes.home_path(
-        Keyword.fetch!(opts, :base_dir),
-        Keyword.fetch!(opts, :machine),
-        :claude
-      )
-
-    warm = ["env", "CLAUDE_CONFIG_DIR=#{home}", "claude", "-p", "ok", "--model", "sonnet"]
-
-    remote_warm =
-      ["ssh" | Tightbeam.Harness.Support.ssh_opts()] ++
-        [
-          Keyword.get(opts, :ssh),
-          Enum.map_join(warm, " ", &Tightbeam.Harness.Support.shell_quote/1)
-        ]
-
-    owner = self()
     delegate = Keyword.get(opts, :sh)
 
     fn argv ->
-      cond do
-        argv == warm or (Keyword.get(opts, :ssh) != nil and argv == remote_warm) ->
-          send(owner, {:synthetic_credential_warm, home})
-          {"", 0}
+      refute Enum.any?(argv, &String.contains?(&1, "CLAUDE_CONFIG_DIR")),
+             "credential onboarding must not run a Claude warm prompt"
 
-        true ->
-          refute Enum.any?(argv, &String.contains?(&1, "CLAUDE_CONFIG_DIR")),
-                 "unexpected vendor warm command must not reach the fixture shell"
-
-          assert is_function(delegate, 1), "unexpected command without a synthetic runner"
-          delegate.(argv)
-      end
+      assert is_function(delegate, 1), "unexpected command without a synthetic runner"
+      delegate.(argv)
     end
   end
 
@@ -667,82 +643,9 @@ defmodule Tightbeam.CredentialsTest do
     end
   end
 
-  test "Claude warms only the selected home under its writer lock", %{base: base} do
-    alias Tightbeam.{DB, Homes, Placement, Schema}
-
-    db = start_supervised!({DB, path: ":memory:", name: :account_warm_fixture})
-    assert :ok = Schema.ensure_all(db, provider_accounts_enabled: true)
-    host = Placement.local_host_name()
-    account = %{"host" => host, "harness" => "claude", "slot" => "acct_warm_fixture"}
-    home = Homes.home_path(base, host, :claude, account["slot"])
-    lock_path = Homes.account_writer_lock(home)
-    config_dir = "CLAUDE_CONFIG_DIR=#{home}"
-
-    sh = fn
-      [
-        _native,
-        "harness-exec",
-        _identity,
-        lease,
-        "--writer-lock",
-        ^lock_path,
-        "--writer-receipt",
-        receipt,
-        "--",
-        "env",
-        ^config_dir,
-        _claude,
-        "-p",
-        "ok",
-        "--model",
-        "sonnet"
-      ] ->
-        File.mkdir_p!(Path.dirname(receipt))
-        File.write!(receipt, "tightbeam-account-writer-v1\t#{lease}\t0\n")
-        {"", 0}
-
-      ["cat", receipt] ->
-        {File.read!(receipt), 0}
-    end
-
-    config = %{base_dir: base, db: db, sh: sh}
-    assert {:ok, %{target: target}} = Credentials.account_target(config, account)
-    assert {:ok, {"", 0}} = Tightbeam.Harness.Claude.warm_account_home(config, account, target)
-  end
-
   test "Cursor onboarding commands require the API-key ceremony" do
     assert Credentials.onboard_command(:cursor) ==
              "tightbeam onboard cursor --api-key"
-  end
-
-  test "credential fixture isolates exact local and remote warm commands", ctx do
-    owner = self()
-
-    delegate = fn argv ->
-      send(owner, {:delegated, argv})
-      {"fixture", 0}
-    end
-
-    for ssh <- [nil, "worker"] do
-      runner = credential_runner(base_dir: ctx.base, machine: "worker", ssh: ssh, sh: delegate)
-      home = Tightbeam.Homes.home_path(ctx.base, "worker", :claude)
-      target = %{host_config: %{ssh: ssh}, sh: runner}
-      assert :ok = Tightbeam.Harness.Claude.warm_home(target, home)
-      assert_receive {:synthetic_credential_warm, ^home}
-      refute_receive {:delegated, _}
-      assert {"fixture", 0} = runner.(["fixture-filesystem-operation"])
-      assert_receive {:delegated, ["fixture-filesystem-operation"]}
-
-      assert_raise ExUnit.AssertionError, fn ->
-        runner.(["env", "CLAUDE_CONFIG_DIR=#{home}", "claude", "-p", "unexpected"])
-      end
-
-      assert_raise ExUnit.AssertionError, fn ->
-        runner.(["ssh", "worker", "env CLAUDE_CONFIG_DIR=#{home} claude -p unexpected"])
-      end
-
-      refute_receive {:delegated, _}
-    end
   end
 
   test "onboard_command names a CLI-valid recovery for every provider" do
@@ -1694,7 +1597,7 @@ defmodule Tightbeam.CredentialsTest do
     assert Credentials.status(:openai, server) == :onboarded
   end
 
-  test "an established Claude subscription terminalizes a provider-confirmed auth failure", ctx do
+  test "an ambiguous Claude subscription status leaves the established login alone", ctx do
     owner = self()
 
     park_receiver =
@@ -1711,7 +1614,7 @@ defmodule Tightbeam.CredentialsTest do
         name: nil,
         base_dir: ctx.base,
         machine: "lab1",
-        sh: fn _ -> {JSON.encode!(%{status: 401}), 0} end,
+        sh: fn _ -> flunk("subscription status must not fetch liveness") end,
         park_edge: Tightbeam.CommandEdge.request_to(park_receiver)
       )
 
@@ -1735,15 +1638,15 @@ defmodule Tightbeam.CredentialsTest do
       ~s({"claudeAiOauth":{"accessToken":"established-access","refreshToken":"fixture"}})
     )
 
-    assert :ok =
+    assert {:error, {:auth_status_unconfirmed, :subscription_auth_confirmed_by_turn}} =
              Credentials.mark_terminal(
                :anthropic,
                %{"authStatus" => %{"kind" => "none"}},
                server
              )
 
-    assert_receive :claude_credential_parked
-    assert Credentials.status(:anthropic, server) == {:needs_onboarding, :revoked}
+    refute_received :claude_credential_parked
+    assert Credentials.status(:anthropic, server) == :onboarded
   end
 
   test "Claude no-subscription is a stable unsupported status", ctx do
@@ -2924,7 +2827,6 @@ defmodule Tightbeam.CredentialsTest do
     assert File.read!(entry) == @healthy_vendor_record
     assert File.lstat!(entry).type == :regular
     refute File.exists?(Path.join(base, "auth"))
-    refute_receive {:synthetic_credential_warm, _}
   end
 
   defp start_supervised_credentials(opts) do
@@ -2941,8 +2843,6 @@ defmodule Tightbeam.CredentialsTest do
     assert {:ok, staging, lease_id} = Credentials.begin_onboard(:anthropic, server)
     File.write!(Path.join(staging, ".credentials.json"), bytes)
     assert :ok = Credentials.finish_onboard(:anthropic, kind, lease_id, server)
-    home = Tightbeam.Homes.home_path(base, "lab1", :claude)
-    assert_receive {:synthetic_credential_warm, ^home}
     entry = Credentials.credential_path(base, "lab1", :anthropic)
     assert File.read!(entry) == String.trim(bytes) <> "\n"
     assert File.lstat!(entry).type == :regular

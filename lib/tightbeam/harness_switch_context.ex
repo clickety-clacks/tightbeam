@@ -1464,20 +1464,29 @@ defmodule Tightbeam.HarnessSwitchContext do
   defp catalog_entry(host, harness, model, model_catalog, config) do
     case get(config, :harness_switch_catalog_entry) do
       fun when is_function(fun, 3) ->
-        fun.(host, harness, model)
+        fun.(host, harness, model) || known_capacity_entry(harness, model, nil)
 
       _ ->
         case ModelCatalog.entry(host, harness, model, model_catalog) do
           {entry, _health} when is_map(entry) -> entry
-          _ -> nil
+          {nil, health} -> known_capacity_entry(harness, model, health)
         end
-    end || known_capacity_entry(harness, model)
+    end
   end
 
-  defp known_capacity_entry(harness, model) do
-    case Lookup.lookup(harness, model) do
-      nil -> nil
-      metadata -> Map.put(metadata, :catalog_source, "known-models v1 #{harness}/#{Model.to_ref(model)}")
+  defp lookup_metadata(harness, model, health) do
+    if Harness.retired_subscription_catalog?(harness, health),
+      do: Lookup.bundled(harness, model),
+      else: Lookup.lookup(harness, model)
+  end
+
+  defp known_capacity_entry(harness, model, health) do
+    case lookup_metadata(harness, model, health) do
+      nil ->
+        nil
+
+      metadata ->
+        Map.put(metadata, :catalog_source, "known-models v1 #{harness}/#{Model.to_ref(model)}")
     end
   end
 
@@ -1655,7 +1664,7 @@ defmodule Tightbeam.HarnessSwitchContext do
              false <- match?({:unavailable, {:terminal_credential_failure, _}}, health),
              false <- health == {:unavailable, :terminal_credential_persistence_failed},
              %{"efforts" => efforts} = metadata when is_list(efforts) <-
-               Lookup.lookup(wire, model),
+               lookup_metadata(wire, model, health),
              true <- ModelCatalog.offers_effort?(%{efforts: efforts}, model.effort) do
           {:ok, %{entry: Map.put(metadata, :provider, harness.credential_provider())}}
         else

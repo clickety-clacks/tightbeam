@@ -438,17 +438,6 @@ defmodule Tightbeam.Credentials do
   end
 
   @doc false
-  def native_claude_catalog_home?(machine) do
-    owner = server(machine)
-
-    if GenServer.whereis(owner) do
-      GenServer.call(owner, :native_claude_catalog_home, @status_budget_ms)
-    else
-      false
-    end
-  end
-
-  @doc false
   def finish_native_claude_onboard(config, lease_id, server),
     do: GenServer.call(server, {:finish_native_claude_onboard, config, lease_id}, :infinity)
 
@@ -612,10 +601,7 @@ defmodule Tightbeam.Credentials do
   #
   # NOT CLAIMED, deliberately: an UNWRAPPED record (a top-level `accessToken` with no
   # `claudeAiOauth` around it). That is not a shape the vendor writes, and refusing it would
-  # assert a credential format nobody has observed -- the mistake `anthropic_oauth.rs` warns
-  # about where it declines to invent structure a file never had. If it is ever seen in the
-  # wild it earns a check with evidence behind it. Until then this is a named narrow scope,
-  # not an oversight.
+  # assert a credential format nobody has observed.
   defp deep_hollow(:anthropic, bytes) do
     case JSON.decode(bytes) do
       {:ok, %{"claudeAiOauth" => oauth}} when is_map(oauth) ->
@@ -906,6 +892,11 @@ defmodule Tightbeam.Credentials do
        start: Keyword.get(opts, :start, fn _provider, _kind -> :ok end),
        resume: Keyword.get(opts, :resume, fn _provider -> :ok end),
        on_credential_present: Keyword.get(opts, :on_credential_present, fn _provider -> :ok end),
+       on_native_claude_present:
+         Keyword.get_lazy(opts, :on_native_claude_present, fn ->
+           present = Keyword.get(opts, :on_credential_present, fn _provider -> :ok end)
+           fn -> present.(:anthropic) end
+         end),
        capture_sessions: Keyword.get(opts, :capture_sessions, fn _provider -> [] end),
        publish_sessions:
          Keyword.get(opts, :publish_sessions, fn _payload, _transition -> :ok end),
@@ -978,19 +969,6 @@ defmodule Tightbeam.Credentials do
           end
       end
     end
-  end
-
-  def handle_call(:native_claude_catalog_home, _from, state) do
-    native? =
-      case read_effective_metadata(state, :anthropic) do
-        {:ok, metadata} ->
-          native_claude_login?(state.base_dir, state.machine, :anthropic, metadata)
-
-        _ ->
-          false
-      end
-
-    {:reply, native?, state}
   end
 
   def handle_call({:kind, provider}, _from, state) do
@@ -1275,10 +1253,12 @@ defmodule Tightbeam.Credentials do
         case commit_native_shared(config, state, lease) do
           :ok ->
             state = update_in(state.pending, &Map.delete(&1, :anthropic))
+
             result =
-              with :ok <- notify_credential_present(state, :anthropic),
+              with :ok <- state.on_native_claude_present.(),
                    captured <- capture_sessions(state, :anthropic),
                    :ok <- state.resume.(:anthropic) do
+                send(self(), {:backfill_shared_account, :anthropic})
                 publish_sessions(state, captured, :onboarded)
                 :ok
               end
@@ -1352,11 +1332,10 @@ defmodule Tightbeam.Credentials do
     end
   end
 
-  # Claude ACP can report `none` for a logged-in account whose optional
-  # subscriptionType is absent. Only the existing authenticated provider probe
-  # can turn that ambiguous report into revocation; transport failure is unknown.
-  # Run under the credential owner so onboarding cannot replace the credential
-  # between confirmation and committing the terminal marker.
+  # Claude ACP can report `none` when subscriptionType is absent. A subscription
+  # becomes terminal on authenticated turn evidence. Running auth status here
+  # could refresh the same login while its adapter is still running.
+  # The API-key probe stays under the credential owner until confirmation.
   defp confirm_terminal_auth(state, :anthropic, %{"authStatus" => %{"kind" => "none"}}) do
     home =
       resolved_home(state.account_writer_config || %{}, credential_target(state), :claude, "shared")
@@ -2126,38 +2105,7 @@ defmodule Tightbeam.Credentials do
         home,
         desired
       )
-
-      warm_home(module, target, home)
     end)
-  end
-
-  # Give the harness one run before anyone asks it what it can do.
-  #
-  # Some harnesses learn an account's entitlements only by asking the server and cache the
-  # answer in their home; a catalog derived from a cold home reports a subset as the truth.
-  # It does not recover on its own -- an incomplete catalog means nothing can be placed, so
-  # no session spawns, so the cache never fills. Warming here, where the credential has just
-  # been proven, is what breaks that circle.
-  #
-  # Best effort by construction: a harness need not implement it, and a warm that fails must
-  # not fail an onboarding whose credential already validated.
-  #
-  # Triggered by a credential WRITE, not by the home's existence -- which holds only because
-  # `Tightbeam.Homes` never removes a home. Its moduledoc carries the warning for anyone
-  # who changes that.
-  defp warm_home(module, target, home) do
-    if function_exported?(module, :warm_home, 2) do
-      case module.warm_home(target, home) do
-        :ok ->
-          :ok
-
-        {:error, reason} ->
-          Logger.info(
-            "#{module.id()} home was not warmed on #{inspect(target.host_name)}: " <>
-              "#{inspect(reason)} — its catalog will fill in on first use"
-          )
-      end
-    end
   end
 
   defp credential_target(state),
@@ -2467,14 +2415,7 @@ defmodule Tightbeam.Credentials do
         case AccountWriter.settle(db, key, lease) do
           {:ok, true} ->
             if match?({:ok, _}, result) do
-              warm =
-                if provider == :anthropic and account["kind"] == "subscription" do
-                  Tightbeam.Harness.Claude.warm_account_home(config, account, target)
-                else
-                  {:ok, :no_warm_required}
-                end
-
-              if match?({:ok, _}, warm), do: notify_account_capacity(config, account["id"], event)
+              notify_account_capacity(config, account["id"], event)
             end
 
             result

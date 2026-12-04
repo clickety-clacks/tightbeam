@@ -1,5 +1,6 @@
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 pub(crate) fn inspect(args: &[String]) -> Result<(), String> {
@@ -30,7 +31,7 @@ pub(crate) fn promote(args: &[String]) -> Result<(), String> {
     }
     staged_identity(provider, &raw, api_key)?;
     let record = std::str::from_utf8(&raw).map_err(|_| "staged credential is not UTF-8")?;
-    crate::catalog_probe::write_credential(destination, record)
+    write_credential(destination, record)
 }
 
 fn split_kind(args: &[String]) -> (&[String], bool) {
@@ -110,6 +111,73 @@ fn identity(provider: &str, raw: &[u8]) -> Result<Value, String> {
 
 fn nonblank(value: &Value) -> Option<&str> {
     value.as_str().filter(|value| !value.trim().is_empty())
+}
+
+/// Replace the credential without ever leaving a partial or shared one behind.
+///
+/// Write-then-rename because the alternative is truncating the only copy of a credential and
+/// then failing to fill it: Claude Code reads this same file, and a half-written record is
+/// not a degraded login but a destroyed one.
+///
+/// The staging path is UNIQUE PER WRITER and created `O_EXCL`. A fixed name was a race with
+/// two teeth: two probes renewing at once could hold the same inode, one renaming it into
+/// place while the other wrote through its descriptor — modifying the live credential
+/// non-atomically — and `.mode(0o600)` is ignored for a file that already exists, so a
+/// pre-existing permissive staging file would have received the secret.
+fn write_credential(credential_path: &str, json: &str) -> Result<(), String> {
+    let path = std::path::Path::new(credential_path);
+    let directory = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "credentials".to_owned());
+    let temporary = directory.join(format!(
+        ".{name}.renewing.{}.{}",
+        std::process::id(),
+        now_ms()
+    ));
+
+    let staged = (|| -> Result<(), String> {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)
+            .map_err(|error| format!("could not stage the renewed credential: {error}"))?;
+        file.write_all(json.as_bytes())
+            .map_err(|error| format!("could not write the renewed credential: {error}"))?;
+        file.sync_all()
+            .map_err(|error| format!("could not flush the renewed credential: {error}"))
+    })();
+
+    // Every failure path removes the staging file, including the ones that fail BEFORE the
+    // rename. A leftover holding a live token is a secret lying around under a predictable
+    // name, and the next writer would collide with it.
+    if let Err(reason) = staged {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(reason);
+    }
+
+    if let Err(error) = std::fs::rename(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(format!("could not install the renewed credential: {error}"));
+    }
+
+    // Durability of the REPLACEMENT, not just of the bytes: without this the rename can be
+    // lost across a crash and the file reverts to the spent token it just replaced.
+    if let Ok(handle) = std::fs::File::open(directory) {
+        let _ = handle.sync_all();
+    }
+
+    Ok(())
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]

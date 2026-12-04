@@ -52,7 +52,7 @@ defmodule Tightbeam.GatewayTest do
       expected ++
         ~w(ask answer return read-marker-set read-marker-clear artifact-content-fetch workspace-cleanup)
 
-    expected = expected ++ ~w(artifact-content-capacity artifact-content-promote)
+    expected = expected ++ ~w(artifact-content-capacity artifact-content-promote artifact-content-tombstone)
 
     expected =
       expected ++
@@ -4896,6 +4896,40 @@ defmodule Tightbeam.GatewayTest do
              Gateway.session_status("k1", ctx.db).capabilities.setReasoning
   end
 
+  test "retired Claude subscription effort tiers are shown with Known Models off", ctx do
+    start_supervised!({Tightbeam.KnownModels, base_dir: System.tmp_dir!()})
+    previous = Application.fetch_env(:tightbeam, :known_models)
+    Application.delete_env(:tightbeam, :known_models)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, :known_models, value)
+        :error -> Application.delete_env(:tightbeam, :known_models)
+      end
+    end)
+
+    Archetypes.load!(role_test_base("retired-claude-effort"))
+    model = Model.new("claude-haiku-5-5")
+    Org.append_pointer(ctx.db, "k1", "retired-effort-runtime", "created")
+    adapter = start_supervised!({TuneAdapterStub, {self(), current_model: model}})
+    start_supervised!({CoordinatorStub, {adapter, self()}})
+
+    degrade_host_catalog("testhost", "claude", :refresh_failed)
+    assert %{supported: false} = Gateway.session_status("k1", ctx.db).capabilities.setReasoning
+
+    degrade_host_catalog("testhost", "claude", :subscription_catalog_unavailable)
+
+    assert %{supported: true, options: options} =
+             Gateway.session_status("k1", ctx.db).capabilities.setReasoning
+
+    assert Enum.map(options, & &1.value) == ["low", "medium", "high", "xhigh", "max"]
+
+    put_host_catalog("testhost", "claude", [{"claude-haiku-5-5", ["low"]}])
+
+    assert %{options: [%{value: "low"}]} =
+             Gateway.session_status("k1", ctx.db).capabilities.setReasoning
+  end
+
   test "an exact Claude id reaches the local client despite remote effort restrictions", ctx do
     base_dir = role_test_base("claude-exact-model-remote-effort")
     Archetypes.load!(base_dir)
@@ -4953,6 +4987,36 @@ defmodule Tightbeam.GatewayTest do
     # ...and never regresses to the bare inspected health term, which named
     # neither the provider, the host, nor the fix (sat-e2e mac-0726a S2).
     refute message =~ "for codex on host testhost: {:unavailable,"
+  end
+
+  test "Claude spawn checks the harness credential when the subscription catalog is absent", ctx do
+    base_dir = role_test_base("claude-no-subscription-catalog")
+    Archetypes.load!(base_dir)
+    owner = self()
+    empty_catalog(:subscription_catalog_unavailable)
+
+    config =
+      gateway_config(base_dir, ctx.db, 0)
+      |> Map.put(:credential_status, fn provider, host ->
+        send(owner, {:checked_credential, provider, host})
+        {:needs_onboarding, :missing}
+      end)
+
+    assert %{message: message} =
+             Gateway.handlers(config)["spawn"].(%{
+               origin: "user:fixture-operator",
+               session_key: nil,
+               params: %{
+                 display_name: "Claude credential check",
+                 idempotency_key: "claude-missing-credential-model",
+                 harness: "claude",
+                 model: "future-claude-model"
+               }
+             })
+
+    assert_receive {:checked_credential, :anthropic, "testhost"}
+    assert message =~ "no credential"
+    refute message =~ "model catalog"
   end
 
   @tag cold_gateway: true, gateway_refusal: true, tmp_dir: true
@@ -15231,9 +15295,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert Archetypes.get("agentic-engineering.coder") == nil
     refute Rails.statutes?()
-    # Only the substrate's inert briefing template rule remains after unlearn.
-    assert [%{name: "harklight-decision-request-briefing", owner: :substrate}] =
-             :persistent_term.get(Rules, [])
+    assert :persistent_term.get(Rules, []) == []
   end
 
   test "kungfu list reports shipped bundles and their offer metadata",
@@ -15256,24 +15318,16 @@ defmodule Tightbeam.GatewayTest do
              root_archetype: "default"
            } = Enum.find(bundles, &(&1.name == "sentinels"))
 
-    assert %{
-             purpose: briefing_purpose,
-             phrases: [],
-             root_archetype: "harklight-decision-briefings.orchestrator"
-           } = Enum.find(bundles, &(&1.name == "harklight-decision-briefings"))
-
     assert %{root_archetype: "uncle-enzo.exec"} = Enum.find(bundles, &(&1.name == "uncle-enzo"))
 
     assert Enum.sort(Enum.map(bundles, & &1.name)) == [
              "agentic-engineering",
-             "harklight-decision-briefings",
              "sentinels",
              "uncle-enzo"
            ]
 
     assert purpose =~ "turn product ideas and bug reports into shipped software"
     assert "I want my code reviewed before it merges." in phrases
-    assert briefing_purpose =~ "configurable investigator"
 
     # The point of phrases is DISCRIMINATION: a phrase another domain's bundle could
     # honestly claim buys nothing. This one could only be a software-engineering bundle.

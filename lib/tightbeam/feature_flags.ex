@@ -35,6 +35,8 @@ defmodule Tightbeam.FeatureFlags do
      :schema, :boolean},
     {"TIGHTBEAM_PEOPLE_MESSAGE_RELAY_SESSION", :people_message_relay_session,
      "TIGHTBEAM_PEOPLE_MESSAGE_RELAY_SESSION", nil, :data, :raw},
+    {"harklight_multi_binding", :harklight_multi_binding, "TIGHTBEAM_HARKLIGHT_MULTI_BINDING",
+     false, :data, :boolean},
     {"harklight_pending_open_enabled", :harklight_pending_open_enabled,
      "TIGHTBEAM_HARKLIGHT_PENDING_OPEN_ENABLED", false, :schema, :boolean},
     {"harklight_grouped_outage_notices_enabled", :harklight_grouped_outage_notices_enabled,
@@ -147,6 +149,9 @@ defmodule Tightbeam.FeatureFlags do
 
   defp parse(_value, type, env) when type in [:boolean, :enable_only],
     do: raise(ArgumentError, "#{env} must be true or false")
+
+  @doc false
+  def harklight_multi_binding?, do: read(:harklight_multi_binding) == true
 
   @doc """
   Whether subtree rules are enabled: role-anchored rule scope, the `roles`

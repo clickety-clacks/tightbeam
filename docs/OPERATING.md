@@ -39,3 +39,66 @@ you can preserve your data.
 
 - [Smoke runbook](SMOKE.md) for checking core user journeys.
 - [Firehose](firehose.md) for live change delivery, recovery limits, and snapshot costs.
+
+## Tombstoning stored artifact content
+
+Use `tightbeam artifact-content-tombstone <sha256> --reason "no longer needed"`
+for a known content blob. It replaces that blob atomically with a tombstone,
+leaving artifact records and source files unchanged. Every artifact sharing the
+SHA-256 sees the same tombstone. Repeated calls preserve the original audit.
+Unknown hashes are refused.
+
+The file starts with `TIGHTBEAM-ARTIFACT-BLOB-TOMBSTONE-V1` and a newline, then a
+JSON object containing `who` (authenticated principal), `when` (Unix milliseconds),
+`why`, `sha256` and `size` (the original byte count). Content fetch and verification
+report `tombstoned: <reason>` with the actor and time instead of returning marker
+bytes or reporting a hash mismatch. Store usage includes the small tombstone file
+in place of the original blob, including after a restart.
+
+A new capture of identical content restores the real blob at its existing hash.
+This lets an explicit capture take custody of those bytes again; it does not
+quarantine the tombstone as corruption. Existing artifact records become readable
+again. Tombstoning and upload publication run through the same store owner, so
+an upload already in flight may restore the content when it finishes.
+
+Any authenticated session or organization credential may tombstone a known blob;
+device credentials cannot use this command. No additional ownership or admin
+policy applies. The audit records the session principal or selected organization
+identity (including its role when `--as` is used).
+
+The store validates the content hash before recognizing a marker. Ordinary
+captured bytes that begin with the magic line remain content when their digest
+matches the blob address; only a mismatch plus exact tombstone metadata for that
+address is treated as a tombstone. If a write response is lost, the CLI reports
+an uncertain mutation and advises against retrying automatically: a capture may
+have restored content since the first call.
+
+## Blobs on a secondary drive
+
+`TIGHTBEAM_ARTIFACT_BLOB_SECONDARY_ROOTS` is a colon-separated list of secondary
+directories. Its default is empty, which continues to refuse blob symlinks.
+Configure the directories when starting the gateway. A blob path may then link
+to a regular file whose realpath is inside one of those directories; targets
+outside them, including nested links that escape, are refused. Dangling links
+are reported as `artifact_blob_symlink_dangling`. Fetch and evidence verification
+read and hash the relocated bytes. Archive-home symlink rules are unchanged.
+
+Relocated blobs still count their full target size toward the store's logical
+budget; moving a blob frees space on the primary volume without increasing that
+budget. Startup counts each blob reference by its target size. A dangling link
+counts only the link's own size and does not prevent startup.
+
+Tombstoning atomically replaces the primary symlink with a regular tombstone
+file, then removes the secondary target only after rechecking that it is a
+regular file inside a configured root and its hash matches. It never writes
+through the link. If secondary cleanup fails, the marker remains and the error
+reports the secondary path and cause; repeated tombstone calls preserve that
+marker without retrying cleanup. After replacement, only the marker counts
+toward the store's budget. This setting provides read
+support and does not move files automatically or impose a size threshold.
+
+Re-capturing identical relocated content deduplicates against the verified target:
+the symlink and secondary file remain unchanged, even if that file is read-only.
+If relocated bytes no longer match, the existing repair path can replace the
+primary link with the good staged bytes. It does not overwrite the secondary
+file.
