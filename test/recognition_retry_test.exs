@@ -452,6 +452,73 @@ defmodule Tightbeam.RecognitionRetryTest do
              DB.query(db, "SELECT id FROM pending_recognition WHERE id=?1", [pending.id])
   end
 
+  test "a caller that exits during its commit still gets its follow-up at the row's due time",
+       %{db: db, retry: retry} do
+    parent = self()
+    previous = Application.fetch_env(:tightbeam, :db_call_timeout_ms)
+    Application.put_env(:tightbeam, :db_call_timeout_ms, 1_000)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, :db_call_timeout_ms, value)
+        :error -> Application.delete_env(:tightbeam, :db_call_timeout_ms)
+      end
+    end)
+
+    :sys.get_state(retry)
+    :erlang.trace(retry, true, [:receive])
+
+    caller =
+      spawn(fn ->
+        DB.transaction_then(
+          db,
+          fn _txn ->
+            send(parent, {:committing, self()})
+            receive do: (:commit -> :value)
+          end,
+          fn _ -> send(parent, :recognized) end
+        )
+
+        send(parent, :caller_returned)
+      end)
+
+    assert_receive {:committing, writer}
+    ref = Process.monitor(caller)
+    Process.exit(caller, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^caller, :killed}
+    send(writer, :commit)
+
+    # The writer hands the new row's due time to the worker at commit.
+    assert_receive {:trace, ^retry, :receive, {:"$gen_cast", {:due, due_at}}}, 5_000
+    :erlang.trace(retry, false, [:receive])
+    assert {:ok, [[id, ^due_at]]} = DB.query(db, "SELECT id, nextAt FROM pending_recognition")
+
+    # No inline attempt and no consistency check: the worker's timer replays it.
+    assert_receive :recognized, 5_000
+    refute_received :caller_returned
+    :sys.get_state(retry)
+    assert {:ok, []} = DB.query(db, "SELECT id FROM pending_recognition WHERE id=?1", [id])
+  end
+
+  test "a committed due time arms the worker only when it is earlier, without a read", %{
+    db: db,
+    retry: retry
+  } do
+    later = System.system_time(:millisecond) + 60_000
+    earlier = later - 30_000
+    :erlang.trace(db, true, [:receive])
+
+    GenServer.cast(retry, {:due, later})
+    assert %{due_at: ^later, timer: timer} = :sys.get_state(retry)
+    GenServer.cast(retry, {:due, later + 1})
+    assert %{due_at: ^later, timer: ^timer} = :sys.get_state(retry)
+    GenServer.cast(retry, {:due, earlier})
+    assert %{due_at: ^earlier} = :sys.get_state(retry)
+
+    refute_received {:trace, ^db, :receive, {:"$gen_call", _, _}}
+    :erlang.trace(db, false, [:receive])
+  end
+
   test "the consistency check repairs and counts a suppressed retry signal", %{
     db: db,
     retry: retry
