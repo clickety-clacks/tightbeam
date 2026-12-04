@@ -74,6 +74,25 @@ defmodule Tightbeam.WakeTriggerStorageTest do
     assert {:ok, ^before} = storage_objects(db)
   end
 
+  test "a differing CHECK literal refuses the install and rolls back its indexes", %{db: db} do
+    assert {:ok, [["table", "wake_triggers", canonical] | _]} = storage_objects(db)
+    incompatible = String.replace(canonical, "'dependency'", "'DEPENDENCY'")
+    refute incompatible == canonical
+
+    assert :ok = DB.execute(db, "DROP TABLE wake_triggers")
+    assert :ok = DB.execute(db, incompatible)
+    assert {:error, %Schema.ShapeError{message: message}} = Schema.install_wake_triggers_v1(db)
+    assert message == "incompatible_wake_storage: unexpected definition of wake_triggers"
+    assert {:ok, [["table", "wake_triggers", ^incompatible]]} = storage_objects(db)
+
+    assert :ok = DB.execute(db, "DROP TABLE wake_triggers")
+    assert :ok = Schema.install_wake_triggers_v1(db)
+    assert {:ok, [["table", "wake_triggers", ^canonical] | indexes]} = storage_objects(db)
+    assert length(indexes) == 2
+    assert :ok = Schema.install_wake_triggers_v1(db)
+    assert {:ok, [["table", "wake_triggers", ^canonical] | ^indexes]} = storage_objects(db)
+  end
+
   defp storage_objects(db) do
     DB.query(db, """
     SELECT type, name, sql FROM sqlite_schema

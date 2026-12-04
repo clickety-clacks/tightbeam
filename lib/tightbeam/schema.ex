@@ -3083,7 +3083,7 @@ defmodule Tightbeam.Schema do
                     name
                   ]) do
                [[actual]] when is_binary(actual) ->
-                 unless same_schema_sql?(actual, expected),
+                 unless normalize_wake_storage_sql(actual) == normalize_wake_storage_sql(expected),
                    do: incompatible_wake_storage_object!(name)
 
                _ ->
@@ -3094,6 +3094,18 @@ defmodule Tightbeam.Schema do
       {:ok, :ok} -> :ok
       {:error, error} -> {:error, error}
     end
+  end
+
+  defp normalize_wake_storage_sql(sql) do
+    # SQLite preserves quoted contents in sqlite_schema. Only normalize the
+    # unquoted segments, leaving literal spelling and whitespace intact.
+    ~r/'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]/
+    |> Regex.split(sql, include_captures: true)
+    |> Enum.with_index()
+    |> Enum.map_join(fn
+      {unquoted, index} when rem(index, 2) == 0 -> normalize_schema_sql(unquoted)
+      {quoted, _index} -> quoted
+    end)
   end
 
   defp incompatible_wake_storage_object!(name) do
