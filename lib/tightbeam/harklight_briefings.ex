@@ -418,12 +418,22 @@ defmodule Tightbeam.HarklightBriefings do
 
       case candidates do
         [{key, wake}] ->
-          if legacy && legacy.wake_id == wake && legacy.session_key == call.session_key &&
-               is_nil(progress_in_txn(txn, request_id, key)) do
-            {:ok, "legacy", wake, true}
-          else
-            {:ok, key, wake, true}
-          end
+          binding_key =
+            cond do
+              progress_in_txn(txn, request_id, key) ->
+                key
+
+              legacy && legacy.wake_id == wake && legacy.session_key == call.session_key ->
+                "legacy"
+
+              is_nil(legacy) and not multi_binding_admission?(txn) ->
+                "legacy"
+
+              true ->
+                key
+            end
+
+          {:ok, binding_key, wake, true}
 
         [] when is_nil(selector) ->
           {:ok, "legacy", wake_id(request_id), false}
@@ -1555,7 +1565,7 @@ defmodule Tightbeam.HarklightBriefings do
         message,
         now,
         key,
-        key != "legacy" and multi_binding_admission?(txn)
+        if(key != "legacy" and multi_binding_admission?(txn), do: 1, else: 0)
       ]
     )
 
