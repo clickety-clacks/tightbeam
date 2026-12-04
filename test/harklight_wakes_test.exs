@@ -6103,10 +6103,16 @@ defmodule Tightbeam.HarklightWakesTest do
 
     log =
       ExUnit.CaptureLog.capture_log(fn ->
-        start_supervised!({HarklightWakes, db: db, outage_notice_delay_ms: 0})
+        manager = start_supervised!({HarklightWakes, db: db, outage_notice_delay_ms: 0})
 
         assert eventually(fn ->
                  handle_failed_with?(db, "listener_stopped")
+               end)
+
+        # The worker persists the failure before sending it to the manager.
+        # Keep capture open until the manager has logged and applied that result.
+        assert eventually(fn ->
+                 Map.has_key?(:sys.get_state(manager).failures, @handle)
                end)
       end)
 
