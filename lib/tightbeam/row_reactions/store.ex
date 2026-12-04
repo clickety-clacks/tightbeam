@@ -101,6 +101,7 @@ defmodule Tightbeam.RowReactions.Store do
 
         for plan <- Rules.reaction_plans(txn, event, Map.put(facts, "original", facts)),
             plan.selected,
+            plan.kind != "assign" or Tightbeam.FeatureFlags.row_reaction_assign_writer?(),
             do: insert(txn, plan, "pending", nil, event["at"])
 
       {stored, _facts} ->
@@ -167,18 +168,25 @@ defmodule Tightbeam.RowReactions.Store do
     for action <- actions(txn, event["org"], event["id"]), action["status"] == "pending" do
       case Map.get(plans, action["id"]) do
         %{selected: true} = plan ->
-          if action["plan"]["kind"] == "assign" do
-            # A command action keeps the invocation and revision accepted at
-            # its source commit. Current law can withdraw it, but cannot
-            # silently change what that accepted action will dispatch.
-            if plan.kind != "assign" or plan.provenance != action["plan"]["provenance"],
-              do: cancel_unplanned(txn, action, plan, at)
-          else
-            Txn.q(
-              txn,
-              "UPDATE row_reaction_actions SET plan=?2,payloadDigest=?3,updatedAt=?4 WHERE id=?1 AND status='pending'",
-              [action["id"], JSON.encode!(plan), digest(plan.value), at]
-            )
+          cond do
+            plan.kind != action["plan"]["kind"] ->
+              # A slot cannot change its historical effect kind. In particular,
+              # a notice elected at the source cannot become a command later.
+              cancel_unplanned(txn, action, plan, at)
+
+            action["plan"]["kind"] == "assign" ->
+              # A command action keeps the invocation and revision accepted at
+              # its source commit. Current law can withdraw it, but cannot
+              # silently change what that accepted action will dispatch.
+              if plan.provenance != action["plan"]["provenance"],
+                do: cancel_unplanned(txn, action, plan, at)
+
+            true ->
+              Txn.q(
+                txn,
+                "UPDATE row_reaction_actions SET plan=?2,payloadDigest=?3,updatedAt=?4 WHERE id=?1 AND status='pending'",
+                [action["id"], JSON.encode!(plan), digest(plan.value), at]
+              )
           end
 
         nil ->

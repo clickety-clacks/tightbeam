@@ -640,7 +640,6 @@ defmodule Tightbeam.RowReactions do
           ) do
       {event, _facts} = Store.event(txn, org, event_id)
       reconcile(txn, event)
-      Assign.rearm_selected_in_txn(txn, event)
     end
 
     :ok
@@ -675,6 +674,12 @@ defmodule Tightbeam.RowReactions do
 
   def reconcile(txn, event, transition \\ nil) do
     at = System.system_time(:millisecond)
+
+    Enum.each(
+      Store.actions(txn, event["org"], event["id"]),
+      &Assign.settle_accepted_in_txn(txn, &1)
+    )
+
     Enum.each(Store.actions(txn, event["org"], event["id"]), &Notice.synchronize(txn, &1, at))
     {_event, original} = Store.event(txn, event["org"], event["id"])
 
@@ -682,6 +687,8 @@ defmodule Tightbeam.RowReactions do
 
     Store.reconcile(txn, event, original, facts, at)
     |> Enum.each(&execute_action(txn, event, &1, at))
+
+    Assign.rearm_selected_in_txn(txn, event)
 
     :ok
   end
@@ -695,16 +702,23 @@ defmodule Tightbeam.RowReactions do
          true <- plan == owed["plan"],
          {event, original} <- Store.event(txn, org, event_id),
          facts <- current_facts(txn, event, original, nil),
-         %{selected: true, kind: "assign", provenance: provenance} <-
+         %{selected: true, kind: "assign", provenance: provenance} = current_plan <-
            Enum.find(
              Rules.reaction_plans(txn, event, Map.put(facts, "original", original)),
              &(Store.id(&1.identity) == id)
            ),
          true <- provenance == plan["provenance"] do
       case plan["value"] do
-        %{"target_role" => role, "session_key" => session} ->
-          case Txn.q(txn, "SELECT boundSessionKey FROM roles WHERE name=?1", [role]) do
-            [[^session]] -> :ok
+        %{"target_role" => role, "session_key" => session, "work_item_id" => target} ->
+          with [[^org]] <- Txn.q(txn, "SELECT ownerUserId FROM work_items WHERE id=?1", [target]),
+               true <-
+                 Tightbeam.SubtreeScope.covers?(txn, current_plan.scope_role, %{
+                   work_item_id: target
+                 }),
+               [[^session]] <-
+                 Txn.q(txn, "SELECT boundSessionKey FROM roles WHERE name=?1", [role]) do
+            :ok
+          else
             _ -> {:error, :reaction_assignment_target_unavailable}
           end
 

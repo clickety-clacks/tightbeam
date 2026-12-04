@@ -9,8 +9,14 @@ defmodule Tightbeam.RowReactions.Assign do
   `actionId`, `org`, and `eventId`. The pointer is keyed by the existing
   reaction action ID. A reader without this registered kind retains an
   unknown version-2 pointer; the older version-1 closure reader flags an
-  unsupported row. New pointers are written only when an
-  explicitly installed reaction elects an `assign` effect.
+  unsupported row. New pointers are written only when the assignment writer
+  is enabled and an explicitly installed reaction elects an `assign` effect.
+
+  Reader-first rollout requires a build that loads the assign rule, preserves
+  its pending action during recovery, and registers this pointer handler. That
+  build may run with the writer off and still finish earlier elected actions.
+  Once assign definitions or actions exist, a pre-assign build is outside the
+  supported rollback window.
   """
 
   @behaviour Tightbeam.Recognition.Kind
@@ -51,9 +57,13 @@ defmodule Tightbeam.RowReactions.Assign do
 
   @doc false
   def rearm_selected_in_txn(txn, event) do
-    for %{"id" => id, "status" => "pending", "plan" => %{"kind" => "assign"}} <-
+    for %{"id" => id, "status" => "pending", "plan" => %{"kind" => "assign"}} = action <-
           Store.actions(txn, event["org"], event["id"]) do
-      Recognition.rearm_flagged_in_txn(txn, id, kind())
+      owed = Map.merge(action, %{"org" => event["org"], "event_id" => event["id"]})
+
+      if rearmable_failure?(action["error"]) and
+           RowReactions.claim_assignment_in_txn(txn, owed) == :ok,
+         do: Recognition.rearm_flagged_in_txn(txn, id, kind())
     end
 
     :ok
@@ -114,10 +124,10 @@ defmodule Tightbeam.RowReactions.Assign do
   defp current_action(db, id, org, event_id) do
     case DB.transaction(db, fn txn ->
            case Store.action(txn, id) do
-             %{"org" => ^org, "event_id" => ^event_id, "status" => "pending"} = action ->
+             %{"org" => ^org, "event_id" => ^event_id} = action ->
                case accepted_assignment_in_txn(txn, org, id, action) do
                  nil ->
-                   action
+                   if action["status"] == "pending", do: action
 
                  assignment_id ->
                    {:accepted, assignment_id}
@@ -149,6 +159,37 @@ defmodule Tightbeam.RowReactions.Assign do
         nil
     end
   end
+
+  @doc false
+  def settle_accepted_in_txn(
+        txn,
+        %{"id" => id, "status" => status, "plan" => %{"kind" => "assign"}} = action
+      )
+      when status in ["pending", "canceled", "held"] do
+    org = action["org"] || hd(action["plan"]["identity"])
+
+    if assignment_id = accepted_assignment_in_txn(txn, org, id, action) do
+      Store.record(
+        txn,
+        action,
+        "accepted",
+        %{"assignment_id" => assignment_id},
+        now(),
+        action["error"]
+      )
+    end
+
+    :ok
+  end
+
+  def settle_accepted_in_txn(_txn, _action), do: :ok
+
+  defp rearmable_failure?(error) when is_binary(error),
+    do:
+      String.contains?(error, "target_unavailable") or
+        String.contains?(error, "reaction_action_stale")
+
+  defp rearmable_failure?(_), do: false
 
   defp assign_call(db, %{"id" => id, "plan" => plan}, owner) do
     value = plan["value"]
@@ -200,6 +241,11 @@ defmodule Tightbeam.RowReactions.Assign do
                  now(),
                  retained_error
                )
+
+             %{"status" => state} = action when state in ["canceled", "held"] ->
+               if result && Map.has_key?(result, "assignment_id"),
+                 do: settle_accepted_in_txn(txn, action),
+                 else: :ok
 
              _ ->
                :ok

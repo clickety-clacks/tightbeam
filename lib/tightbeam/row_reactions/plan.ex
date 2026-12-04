@@ -208,6 +208,11 @@ defmodule Tightbeam.RowReactions.Plan do
     unique!(Enum.map(plans, & &1.identity))
 
     Enum.map(plans, fn plan ->
+      plan =
+        if plan.kind == "assign",
+          do: Map.put(plan, :scope_role, Map.get(plan.rail, :scope_role)),
+          else: plan
+
       plan |> Map.delete(:context) |> Map.delete(:rail)
     end)
   end
