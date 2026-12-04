@@ -41,9 +41,14 @@ defmodule Tightbeam.ArtifactCapture do
 
   def promote(store, captured) do
     {result, _} =
-      capture(store, %{content_sha256: captured.content_sha256}, nil, fn store, upload, context ->
-        {ArtifactBlobStore.append(store, upload, captured.content), context}
-      end)
+      capture(
+        store,
+        %{content_sha256: captured.content_sha256, artifact_id: captured[:artifact_id]},
+        nil,
+        fn store, upload, context ->
+          {ArtifactBlobStore.append(store, upload, captured.content), context}
+        end
+      )
 
     result
   end
@@ -65,6 +70,7 @@ defmodule Tightbeam.ArtifactCapture do
       {:ok, upload} =
         ArtifactBlobStore.begin_upload(store,
           expected_sha: expected && String.downcase(expected),
+          artifact: params[:artifact_id] || params[:title],
           allow_unpinned: params[:allow_unpinned] == true
         )
 

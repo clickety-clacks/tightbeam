@@ -4376,6 +4376,106 @@ defmodule Tightbeam.RulesTest do
     }
   end
 
+  for enabled <- [false, true] do
+    @operational_reaction_subtree_rules enabled
+
+    test "AC6a operational findings use the elected producer with subtree rules #{enabled}",
+         ctx do
+      set_notice_test_flag(:subtree_rules, @operational_reaction_subtree_rules)
+      assert %{user_id: "carla"} = Devices.add_user(ctx.db, "carla", false)
+      {holder, opened} = ac6a_backlog_fixture(ctx, "reaction-producer")
+      sender = engineering_session(ctx.db, "reaction-sender", "carla", archetype: "coder")
+      routed = engineering_session(ctx.db, "reaction-routed", "carla", archetype: "coder")
+      unowned = engineering_session(ctx.db, "reaction-unowned", "carla", archetype: "coder")
+      opener_key = Org.personal_session_key("carla")
+      closed = assignment(ctx, routed.session_key, {:session, opener_key})
+
+      assert %{outcome: "revoked"} =
+               Assignments.__handle__(
+                 ctx.db,
+                 "revoke-assignment",
+                 p3_call("revoke-assignment", {:user, "carla"}, %{
+                   assignment_id: closed.id,
+                   reason: "Start an unassigned stretch"
+                 })
+               )
+
+      db_pid = Process.whereis(ctx.db)
+      legacy_scheduler = {Wakes, :schedule_legacy_rule_notice_in_txn, 3}
+      assert 1 == :erlang.trace_pattern(legacy_scheduler, true, [:local])
+      assert 1 == :erlang.trace(db_pid, true, [:call, {:tracer, self()}])
+
+      try do
+        for index <- 1..3 do
+          assert {:ok, _} =
+                   Ledger.enqueue(ctx.db, %{
+                     session_key: holder.session_key,
+                     origin: "session:#{sender.session_key}",
+                     message_id: "reaction-sender-#{index}",
+                     assignment_id: opened.id,
+                     prompt: "Queued work"
+                   })
+        end
+
+        for index <- 1..17, do: ac6a_enqueue(ctx, holder, opened, "reaction-seed-#{index}")
+
+        for {session, assignment_id} <- [{routed, closed.id}, {unowned, nil}] do
+          assert {:ok, seq} =
+                   Ledger.enqueue(ctx.db, %{
+                     session_key: session.session_key,
+                     origin: "session:#{session.session_key}",
+                     message_id: "reaction-start-#{session.session_key}",
+                     assignment_id: assignment_id,
+                     prompt: "Start a turn without an assignment"
+                   })
+
+          assert {:ok, %{seq: ^seq}} = Ledger.claim_next(ctx.db, session.session_key, "reaction")
+        end
+
+        ref = :erlang.trace_delivered(db_pid)
+        assert_receive {:trace_delivered, ^db_pid, ^ref}
+        refute_received {:trace, ^db_pid, :call, {Wakes, :schedule_legacy_rule_notice_in_txn, _}}
+      after
+        :erlang.trace(db_pid, false, [:call])
+        :erlang.trace_pattern(legacy_scheduler, false, [:local])
+      end
+
+      assert {:ok, [[^opener_key, 1], [sender_key, 1], [^opener_key, 1]]} =
+               DB.query(
+                 ctx.db,
+                 """
+                 SELECT w.sessionKey, COUNT(*)
+                 FROM row_reaction_actions a
+                 JOIN row_reaction_events e ON e.org=a.org AND e.eventId=a.eventId
+                 JOIN wakes w ON w.wakeId=json_extract(a.result,'$.scheduled_wake_id')
+                 WHERE json_extract(e.event,'$.kind') = 'operational_rule_notice' AND a.status='accepted'
+                   AND a.family='row-commit:' || substr(w.origin, 8)
+                 GROUP BY a.family,w.sessionKey ORDER BY a.family
+                 """
+               )
+
+      assert sender_key == sender.session_key
+
+      assert {:ok, [[unowned_key, decision_id, deadline, recorded_deadline]]} =
+               DB.query(
+                 ctx.db,
+                 """
+                 SELECT d.raiserSessionKey, d.id, d.deadlineAt,
+                        json_extract(a.result,'$.deadline_at')
+                 FROM row_reaction_actions a
+                 JOIN decision_requests d ON d.id=json_extract(a.result,'$.decision_request_id')
+                 WHERE a.family='row-commit:ac6a-unassigned-agent-turn'
+                   AND a.status='accepted' AND json_extract(a.plan,'$.kind')='request_operator_decision'
+                 """
+               )
+
+      assert unowned_key == unowned.session_key
+      assert is_binary(decision_id)
+      assert is_integer(deadline)
+      assert recorded_deadline == deadline
+    end
+  end
+
   test "AC6a backlog crosses at 20, preserves protected traffic, and replays without a notice loop",
        ctx do
     holder = engineering_session(ctx.db, "ac6a-backlog-self-holder", "carla", archetype: "coder")

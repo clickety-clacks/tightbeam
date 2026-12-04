@@ -255,7 +255,7 @@ defmodule Tightbeam.Transcript do
   # `assistant` entry on `turns.messageId = entry.replyToMessageId` (no turn when
   # that link is null). `turns.messageId` has no UNIQUE constraint; the 0-or-1
   # relationship rests on the production write invariant that
-  # `Gateway.deliver_prompt_in_txn/5` is the sole turn-bearing enqueue path, which
+  # `Delivery.deliver_prompt_in_txn/5` is the sole turn-bearing enqueue path, which
   # a source-structure test pins.
   defp rows(db, range_sql, params) do
     {:ok, rows} =
