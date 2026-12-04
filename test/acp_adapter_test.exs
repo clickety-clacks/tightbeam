@@ -199,8 +199,12 @@ defmodule Tightbeam.Acp.AdapterTest do
 
     assert {:ok, sid} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
     assert {:ok, ["gpt-new", "withdrawn"]} = Adapter.advertised_model_ids(adapter, sid)
+    assert {:ok, canonical_before} = Adapter.switchable_models(adapter, sid)
+    assert Enum.map(canonical_before, &Model.to_ref/1) == ["gpt-new"]
+
     assert :ok = Adapter.apply_model(adapter, sid, Model.new("gpt-new"))
     assert {:ok, []} = Adapter.advertised_model_ids(adapter, sid)
+    assert {:ok, []} = Adapter.switchable_models(adapter, sid)
 
     assert Enum.any?(captured_requests(capture_path), fn request ->
              request["method"] == "session/set_config_option" and
@@ -215,8 +219,12 @@ defmodule Tightbeam.Acp.AdapterTest do
 
     assert {:ok, sid} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
     assert {:ok, ["gpt-new", "withdrawn"]} = Adapter.advertised_model_ids(adapter, sid)
+    assert {:ok, canonical_before} = Adapter.switchable_models(adapter, sid)
+    assert Enum.map(canonical_before, &Model.to_ref/1) == ["gpt-new"]
+
     assert :ok = Adapter.apply_model(adapter, sid, Model.new("gpt-new"))
     assert {:ok, ["gpt-new", "withdrawn"]} = Adapter.advertised_model_ids(adapter, sid)
+    assert {:ok, ^canonical_before} = Adapter.switchable_models(adapter, sid)
   end
 
   test "switchable models distinguish a missing advertisement from an explicit empty list" do
@@ -6136,6 +6144,7 @@ defmodule Tightbeam.Acp.AdapterTest do
              )
 
       assert {:ok, []} = Adapter.advertised_model_ids(adapter, sid)
+      assert {:ok, []} = Adapter.switchable_models(adapter, sid)
     end
 
     test "review ordinary switchable model projection preserves the predecessor's group handling" do

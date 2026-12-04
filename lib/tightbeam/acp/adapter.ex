@@ -862,14 +862,14 @@ defmodule Tightbeam.Acp.Adapter do
           []
 
         {:apply_fast, _} ->
-          [:config_options, :advertised_model_ids]
+          [:config_options, :switchable_models, :advertised_model_ids]
 
         {kind, {:error, _}}
         when kind in [:apply_model, :apply_model_strict, :switch_model_session] ->
           residency
 
         {kind, _} when kind in [:apply_model, :apply_model_strict] ->
-          [:models, :known, :advertised_model_ids]
+          [:models, :known, :switchable_models, :advertised_model_ids]
 
         _ ->
           residency ++ [:chunks]
@@ -2995,7 +2995,9 @@ defmodule Tightbeam.Acp.Adapter do
     prior = %{"configOptions" => Map.get(state.config_options, sid, [])}
     state = remember_config_options(state, sid, merge_reported_config(prior, reported))
 
-    remember_reported_model_ids(state, sid, reported)
+    state
+    |> remember_canonical_switchable_models(sid, reported)
+    |> remember_reported_model_ids(sid, reported)
   end
 
   defp remember_reported_config(state, _sid, _reported), do: state
