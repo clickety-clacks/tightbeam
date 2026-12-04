@@ -50,6 +50,83 @@ defmodule Tightbeam.HarklightBriefingsTest do
     }
   end
 
+  test "operation-only recovery updates one binding on a later multi-binding ledger", ctx do
+    request = open_request(ctx, "Choose one route?")
+    request_id = request.id
+
+    assert {:ok, [[table_ddl]]} =
+             DB.query(
+               ctx.db,
+               "SELECT sql FROM sqlite_schema WHERE name='harklight_decision_briefings'"
+             )
+
+    multi_binding_ddl =
+      table_ddl
+      |> String.replace("requestId TEXT PRIMARY KEY", "requestId TEXT NOT NULL")
+      |> String.replace(
+        "bindingKey TEXT NOT NULL DEFAULT 'legacy'",
+        "bindingKey TEXT NOT NULL DEFAULT 'legacy', PRIMARY KEY(requestId,bindingKey)"
+      )
+
+    assert :ok = DB.execute(ctx.db, "DROP TABLE harklight_decision_briefings")
+    assert :ok = DB.execute(ctx.db, multi_binding_ddl)
+    assert :ok = HarklightBriefings.ensure_schema(ctx.db)
+
+    for {binding, operation, session} <- [
+          {"action-a", "operation-a", ctx.consumer.session_key},
+          {"action-b", "operation-b", ctx.compiler.session_key}
+        ] do
+      assert {:ok, _} =
+               DB.query(
+                 ctx.db,
+                 """
+                 INSERT INTO harklight_decision_briefings
+                   (requestId,bindingKey,ownerUserId,state,disposition,sessionKey,sendOpId,
+                    createdAt,updatedAt)
+                 VALUES (?1,?2,?3,'reserved','existing operation',?4,?5,1,1)
+                 """,
+                 [request_id, binding, @owner, session, operation]
+               )
+    end
+
+    payload = Tightbeam.JSON.encode!(%{"decision_request_id" => request_id})
+    session_key = ctx.compiler.session_key
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               assert :ok =
+                        HarklightBriefings.validate_send_binding_in_txn(
+                          txn,
+                          "operation-b",
+                          session_key,
+                          payload,
+                          "handle-b",
+                          "sender",
+                          "item-b"
+                        )
+
+               HarklightBriefings.bind_send_in_txn(
+                 txn,
+                 "operation-b",
+                 session_key,
+                 payload,
+                 "handle-b",
+                 "sender",
+                 "item-b"
+               )
+             end)
+
+    assert {:ok, [["action-a", "reserved", nil], ["action-b", "bound", "item-b"]]} =
+             DB.query(
+               ctx.db,
+               """
+               SELECT bindingKey,state,messageId FROM harklight_decision_briefings
+               WHERE requestId=?1 ORDER BY bindingKey
+               """,
+               [request_id]
+             )
+  end
+
   test "catchup stages every open request and admits only the requested number once", ctx do
     requests = Enum.map(1..3, fn n -> open_request(ctx, "Question #{n}?") end)
     load_briefing_rule(ctx, ctx.consumer.session_key)

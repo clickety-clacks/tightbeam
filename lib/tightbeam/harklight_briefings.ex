@@ -172,8 +172,8 @@ defmodule Tightbeam.HarklightBriefings do
       request_id ->
         case Txn.q(
                txn,
-               "SELECT state,sessionKey,sendOpId,handle,senderId,messageId FROM harklight_decision_briefings WHERE requestId=?1",
-               [request_id]
+               "SELECT state,sessionKey,sendOpId,handle,senderId,messageId FROM harklight_decision_briefings WHERE requestId=?1 AND sendOpId=?2",
+               [request_id, op_id]
              ) do
           [[state, ^session_key, ^op_id, old_handle, old_sender, old_message]]
           when state in ["reserved", "pending", "bound", "reused"] ->
@@ -205,8 +205,8 @@ defmodule Tightbeam.HarklightBriefings do
 
         case Txn.q(
                txn,
-               "SELECT ownerUserId,state,sessionKey,sendOpId,handle,senderId,messageId FROM harklight_decision_briefings WHERE requestId=?1",
-               [request_id]
+               "SELECT ownerUserId,state,sessionKey,sendOpId,handle,senderId,messageId FROM harklight_decision_briefings WHERE requestId=?1 AND sendOpId=?2",
+               [request_id, op_id]
              ) do
           [[_owner, state, ^session_key, ^op_id, old_handle, old_sender, old_message]]
           when state in ["reserved", "pending", "bound", "reused"] ->
@@ -220,8 +220,8 @@ defmodule Tightbeam.HarklightBriefings do
                ) do
               Txn.q(
                 txn,
-                "UPDATE harklight_decision_briefings SET state='bound',disposition='Harklight message and originating conversation are bound',handle=?2,senderId=?3,messageId=?4,updatedAt=?5 WHERE requestId=?1",
-                [request_id, handle, sender_id, message_id, now]
+                "UPDATE harklight_decision_briefings SET state='bound',disposition='Harklight message and originating conversation are bound',handle=?2,senderId=?3,messageId=?4,updatedAt=?5 WHERE requestId=?1 AND sendOpId=?6",
+                [request_id, handle, sender_id, message_id, now, op_id]
               )
 
               :ok
