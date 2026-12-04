@@ -237,7 +237,10 @@ defmodule Tightbeam.DBTransientRestTest do
             DB.Txn.q(txn, "INSERT INTO recognition_rows VALUES(2)")
             send(parent, :recognition_started)
             receive do: (:release_recognition -> result)
-          end, id: "recognition-timeout", next_at: System.system_time(:millisecond) + 60_000)
+          end,
+          id: "recognition-timeout",
+          next_at: System.system_time(:millisecond) + 60_000
+        )
 
       send(
         parent,
