@@ -50,7 +50,13 @@ defmodule Tightbeam.HarklightBriefingsTest do
     }
   end
 
-  test "exact selectors and operation recovery keep later-schema bindings independent", ctx do
+  for topology <- [:same_compiler, :distinct_compilers] do
+    test "exact selectors preserve later-schema bindings for #{topology}", ctx do
+      assert_exact_bindings(ctx, unquote(topology))
+    end
+  end
+
+  defp assert_exact_bindings(ctx, topology) do
     request = open_request(ctx, "Choose one route?")
     request_id = request.id
 
@@ -72,9 +78,13 @@ defmodule Tightbeam.HarklightBriefingsTest do
     assert :ok = DB.execute(ctx.db, multi_binding_ddl)
     assert :ok = HarklightBriefings.ensure_schema(ctx.db)
 
-    session_key = ctx.compiler.session_key
+    receiver_b = ctx.compiler.session_key
+    receiver_a = if topology == :same_compiler, do: receiver_b, else: ctx.consumer.session_key
 
-    for {rule, operation} <- [{"rule-a", "operation-a"}, {"rule-b", "operation-b"}] do
+    for {rule, operation, session_key} <- [
+          {"rule-a", "operation-a", receiver_a},
+          {"rule-b", "operation-b", receiver_b}
+        ] do
       load_briefing_rule(ctx, session_key, rule)
 
       assert {:ok, {binding, wake_id}} =
@@ -130,18 +140,29 @@ defmodule Tightbeam.HarklightBriefingsTest do
                  [request_id, binding, @owner, session_key, wake_id, operation]
                )
 
-      call = %{ctx.call | params: %{filing_wake_id: wake_id}}
+      call = %{session_call(session_key) | params: %{filing_wake_id: wake_id}}
       assert {:ok, %{action: :start, op_id: ^operation}} =
                HarklightBriefings.reserve_send(ctx.db, call, request_id)
 
       catchup_call = %{ctx.call | params: %{rule: rule, limit: 1}}
 
-      assert %{ok: true, requests: [%{binding_key: ^binding, filing_wake_id: ^wake_id, send_op_id: ^operation}]} =
-               HarklightBriefings.catchup(ctx.db, catchup_call, authorized: true)
+      for _attempt <- 1..2 do
+        assert %{
+                 ok: true,
+                 requests: [
+                   %{binding_key: ^binding, filing_wake_id: ^wake_id, send_op_id: ^operation}
+                 ]
+               } = HarklightBriefings.catchup(ctx.db, catchup_call, authorized: true)
+      end
     end
 
-    assert {:error, "harklight_briefing_association_unresolved", _} =
-             HarklightBriefings.reserve_send(ctx.db, ctx.call, request_id)
+    if topology == :same_compiler do
+      assert {:error, "harklight_briefing_association_unresolved", _} =
+               HarklightBriefings.reserve_send(ctx.db, ctx.call, request_id)
+    else
+      assert {:ok, %{action: :start, op_id: "operation-b"}} =
+               HarklightBriefings.reserve_send(ctx.db, ctx.call, request_id)
+    end
 
     payload = JSON.encode!(%{"decision_request_id" => request_id})
     assert {:ok, :ok} =
@@ -150,7 +171,7 @@ defmodule Tightbeam.HarklightBriefingsTest do
                         HarklightBriefings.validate_send_binding_in_txn(
                           txn,
                           "operation-b",
-                          session_key,
+                          receiver_b,
                           payload,
                           "handle-b",
                           "sender",
@@ -160,7 +181,7 @@ defmodule Tightbeam.HarklightBriefingsTest do
                HarklightBriefings.bind_send_in_txn(
                  txn,
                  "operation-b",
-                 session_key,
+                 receiver_b,
                  payload,
                  "handle-b",
                  "sender",
