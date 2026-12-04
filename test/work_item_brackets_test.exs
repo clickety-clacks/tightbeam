@@ -2518,7 +2518,7 @@ defmodule Tightbeam.WorkItemBracketsTest do
 
   for resolution <- [:release, :withdraw, :fallback] do
     @resolution resolution
-    test "handoff moves the wait recipient while agent prod suppression follows its creator until #{@resolution}",
+    test "a user-filed item wait follows handoff without silencing either agent until #{@resolution}",
          ctx do
       item = create(ctx, {:user, "carla"}, %{title: "Handoff during a wait"})
       session(ctx.db, "new-owner", "carla")
@@ -2563,7 +2563,7 @@ defmodule Tightbeam.WorkItemBracketsTest do
       assert Wakes.get(ctx.db, wait.wakeId).session_key == "new-owner"
       assert get(ctx, item.id).wait.active
       assert Tightbeam.HolderProd.evidence(ctx.db, card, "new-owner")
-      refute Tightbeam.HolderProd.evidence(ctx.db, separate.id, "holder")
+      assert Tightbeam.HolderProd.evidence(ctx.db, separate.id, "holder")
       assert slate_wake_id(ctx.db, item.id) == nil
 
       case @resolution do
