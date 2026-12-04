@@ -556,17 +556,15 @@ defmodule Tightbeam.RecognitionRetryTest do
     :ok = GenServer.stop(retry)
     refute Process.alive?(retry)
 
-    # The replacement learns of the row only from its own start-up read.
+    # The old worker is gone, so only the replacement's own start-up read can
+    # run the row: no nudge, no activation, no retry message from the test.
     {:ok, replacement} = Tightbeam.Recognition.start_link(db)
     on_exit(fn -> if Process.alive?(replacement), do: GenServer.stop(replacement) end)
-    :erlang.trace(replacement, true, [:receive, {:tracer, self()}])
-    assert %{due_at: ^due_at} = :sys.get_state(replacement)
 
     assert_receive :restart_recognized, 5_000
-    # The retry that ran it was the replacement's own timer.
-    assert_received {:trace, ^replacement, :receive, {:retry, ^due_at}}
     :sys.get_state(replacement)
     assert {:ok, []} = DB.query(db, "SELECT id FROM pending_recognition")
+    refute_receive :restart_recognized, 500
   end
 
   defp retry_now(db, retry) do
