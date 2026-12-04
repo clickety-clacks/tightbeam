@@ -1217,7 +1217,7 @@ defmodule Tightbeam.WorkItemBracketsTest do
              DB.query(ctx.db, "SELECT COUNT(*) FROM assignments WHERE workItemId=?1", [item.id])
   end
 
-  test "a delivery-owner handoff cannot admit the frozen assignment recipient through a new audience",
+  test "a delivery-owner handoff evaluates the frozen recipient's audience in both directions",
        ctx do
     previous_scope = Application.get_env(:tightbeam, :subtree_rules)
     Application.put_env(:tightbeam, :subtree_rules, true)
@@ -1276,7 +1276,7 @@ defmodule Tightbeam.WorkItemBracketsTest do
     update(ctx, item.id, %{delivery_owner_session_key: "new-delivery-owner"})
     assert :ok = Tightbeam.RowReactions.recover(ctx.db)
 
-    assert {:ok, [["pending"]]} =
+    assert {:ok, [["canceled"]]} =
              DB.query(ctx.db, "SELECT status FROM row_reaction_actions WHERE id=?1", [action_id])
 
     facts = %{
@@ -1285,26 +1285,107 @@ defmodule Tightbeam.WorkItemBracketsTest do
       "eventId" => JSON.decode!(plan)["source_event_id"]
     }
 
-    assert_raise RuntimeError, ~r/reaction assignment action failed/, fn ->
-      Tightbeam.RowReactions.Assign.run(ctx.db, action_id, 1, facts)
-    end
+    assert :ok = Tightbeam.RowReactions.Assign.run(ctx.db, action_id, 1, facts)
 
     assert {:ok, [[0]]} =
              DB.query(ctx.db, "SELECT COUNT(*) FROM assignments WHERE workItemId=?1", [item.id])
 
-    assert {:ok, [["pending", error]]} =
-             DB.query(ctx.db, "SELECT status,lastError FROM row_reaction_actions WHERE id=?1", [
-               action_id
+    :ok = Roles.bind(ctx.db, "audience:assign", "holder")
+
+    # The inverse handoff changes the live expression to an ineligible new
+    # owner. Recovery must keep the originally elected holder's action.
+    inverse = create(ctx, {:user, "carla"}, %{title: "Eligible frozen recipient"})
+    update(ctx, inverse.id, %{delivery_owner_session_key: "holder"})
+
+    assert %{ok: true} =
+             dispose(ctx, "work-item-icebox", {:user, "carla"}, inverse.id, %{reason: "wait"})
+
+    assert %{ok: true} = dispose(ctx, "work-item-reopen", {:user, "carla"}, inverse.id)
+
+    assert {:ok, [[inverse_action_id, inverse_plan]]} =
+             DB.query(
+               ctx.db,
+               "SELECT id,plan FROM row_reaction_actions WHERE family='reopen-audience-assign' AND json_extract(plan,'$.value.work_item_id')=?1",
+               [inverse.id]
+             )
+
+    update(ctx, inverse.id, %{delivery_owner_session_key: "new-delivery-owner"})
+    assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+
+    assert {:ok, [["pending"]]} =
+             DB.query(ctx.db, "SELECT status FROM row_reaction_actions WHERE id=?1", [
+               inverse_action_id
              ])
 
-    assert error =~ "reaction_action_stale"
+    assert :ok =
+             Tightbeam.RowReactions.Assign.run(ctx.db, inverse_action_id, 1, %{
+               "actionId" => inverse_action_id,
+               "org" => "carla",
+               "eventId" => JSON.decode!(inverse_plan)["source_event_id"]
+             })
 
-    :ok = Roles.bind(ctx.db, "audience:assign", "holder")
-    update(ctx, item.id, %{delivery_owner_session_key: "holder"})
-    assert :ok = Tightbeam.RowReactions.Assign.run(ctx.db, action_id, 1, facts)
+    assert {:ok, [["holder"]]} =
+             DB.query(ctx.db, "SELECT holderKey FROM assignments WHERE workItemId=?1", [
+               inverse.id
+             ])
 
-    assert {:ok, [[1]]} =
-             DB.query(ctx.db, "SELECT COUNT(*) FROM assignments WHERE workItemId=?1", [item.id])
+    # This revision elects a map initially, then a scalar after handoff.
+    # The scalar must not erase the audience check for the frozen holder.
+    File.write!(rule_path, """
+    [[reaction]]
+    name = "reopen-audience-assign"
+    family = "reopen-audience-assign"
+    archetypes = ["other-agent"]
+    roles = ["audience:*"]
+    events = ["work_item_observation"]
+    when = { op = "and", args = [{ op = "eq", args = [{ ref = "event.operation" }, "reopened"] }, { op = "eq", args = [{ ref = "event.before.sourceRow.state" }, "iceboxed"] }] }
+
+    [[reaction.effects]]
+    slot = "assignment"
+    kind = "assign"
+    when = true
+    value = { op = "if", args = [{ op = "eq", args = [{ ref = "facts.people.delivery_owner.session_key" }, "holder"] }, { target_role = "reopen-handler", session_key = "holder", work_item_id = { ref = "event.workItemId" }, subject = "Conditional audience" }, "scalar"] }
+    """)
+
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    scalar_item = create(ctx, {:user, "carla"}, %{title: "Conditional frozen recipient"})
+    update(ctx, scalar_item.id, %{delivery_owner_session_key: "holder"})
+
+    assert %{ok: true} =
+             dispose(ctx, "work-item-icebox", {:user, "carla"}, scalar_item.id, %{
+               reason: "wait"
+             })
+
+    assert %{ok: true} = dispose(ctx, "work-item-reopen", {:user, "carla"}, scalar_item.id)
+
+    assert {:ok, [[scalar_action_id, scalar_plan]]} =
+             DB.query(
+               ctx.db,
+               "SELECT id,plan FROM row_reaction_actions WHERE family='reopen-audience-assign' AND json_extract(plan,'$.value.work_item_id')=?1",
+               [scalar_item.id]
+             )
+
+    assert JSON.decode!(scalar_plan)["value"]["session_key"] == "holder"
+    assert :ok = Roles.bind(ctx.db, "audience:assign", "new-delivery-owner")
+    update(ctx, scalar_item.id, %{delivery_owner_session_key: "new-delivery-owner"})
+    assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+
+    assert {:ok, [["canceled"]]} =
+             DB.query(ctx.db, "SELECT status FROM row_reaction_actions WHERE id=?1", [
+               scalar_action_id
+             ])
+
+    assert :ok =
+             Tightbeam.RowReactions.Assign.run(ctx.db, scalar_action_id, 1, %{
+               "actionId" => scalar_action_id,
+               "org" => "carla",
+               "eventId" => JSON.decode!(scalar_plan)["source_event_id"]
+             })
+
+    assert {:ok, [[0]]} =
+             DB.query(ctx.db, "SELECT COUNT(*) FROM assignments WHERE workItemId=?1", [
+               scalar_item.id
+             ])
   end
 
   test "notice-to-cancellation edits keep their selected target with the assignment writer off",

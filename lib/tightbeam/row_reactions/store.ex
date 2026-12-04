@@ -161,11 +161,30 @@ defmodule Tightbeam.RowReactions.Store do
   def remember(txn, event, facts), do: put_event(txn, event, facts)
 
   def reconcile(txn, event, original, current, at) do
+    existing = actions(txn, event["org"], event["id"])
+
+    audience_overrides =
+      for %{
+            "status" => "pending",
+            "plan" => %{
+              "kind" => "assign",
+              "identity" => identity,
+              "value" => %{"session_key" => recipient}
+            }
+          } <- existing,
+          into: %{},
+          do: {identity, recipient}
+
     plans =
-      Rules.reaction_plans(txn, event, Map.put(current, "original", original))
+      Rules.reaction_plans(
+        txn,
+        event,
+        Map.put(current, "original", original),
+        audience_overrides
+      )
       |> Map.new(&{id(&1.identity), &1})
 
-    for action <- actions(txn, event["org"], event["id"]), action["status"] == "pending" do
+    for action <- existing, action["status"] == "pending" do
       case Map.get(plans, action["id"]) do
         %{selected: true} = plan ->
           cond do

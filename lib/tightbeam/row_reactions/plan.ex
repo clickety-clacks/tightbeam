@@ -192,7 +192,9 @@ defmodule Tightbeam.RowReactions.Plan do
 
           audience_value =
             case Map.fetch(audience_overrides, plan.identity) do
-              {:ok, recipient} when is_map(value) -> Map.put(value, "session_key", recipient)
+              # Audience selection reads only the effect's recipient. Keep the
+              # frozen one even if a conditional expression now yields a scalar.
+              {:ok, recipient} -> %{"session_key" => recipient}
               _ -> value
             end
 
