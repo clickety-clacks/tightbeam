@@ -69,6 +69,8 @@ defmodule Tightbeam.Rules do
     SubtreeScope
   }
 
+  alias Tightbeam.RowReactions.Notice
+
   import Bitwise
 
   @persist_key __MODULE__
@@ -1241,7 +1243,7 @@ defmodule Tightbeam.Rules do
                 if effect_scope_matches?(rule, rule.effect, txn, candidate_call) do
                   {:halt,
                    [
-                     {String.to_atom(rule.effect), rule, candidate_call,
+                     {row_commit_effect(rule, domain), rule, candidate_call,
                       evidence_facts(rule.conditions, cache)}
                    ]}
                 else
@@ -1264,6 +1266,12 @@ defmodule Tightbeam.Rules do
   end
 
   defp evaluate_row_transition_in_txn(_txn, _transition), do: []
+
+  defp row_commit_effect(%{effect: "notice", name: name}, domain) do
+    if Notice.operational_rule?(name, domain), do: :reaction_notice, else: :notice
+  end
+
+  defp row_commit_effect(%{effect: "remedy"}, _domain), do: :remedy
 
   defp row_commit_candidate_calls_in_txn(txn, rule, call) do
     flood_rule? = Enum.any?(rule.conditions, &(&1.fact == "turn.caller_queued_count"))
@@ -1339,7 +1347,7 @@ defmodule Tightbeam.Rules do
       end
 
     queue_backlog_recipient_session =
-      if rule.name in ["ac6a-queue-backlog", "agentic-engineering.ac6a-queue-backlog"] do
+      if Notice.queue_backlog_rule?(rule.name) do
         eligible_notice_session(db, rule, active_assignment_opener_session) ||
           eligible_notice_session(db, rule, work_item_coordinator_session) ||
           queue_owner_or_holder_session(db, Map.get(call.params, :session_key), rule)

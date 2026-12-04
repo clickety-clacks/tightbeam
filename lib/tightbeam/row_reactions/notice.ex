@@ -11,6 +11,14 @@ defmodule Tightbeam.RowReactions.Notice do
                    agentic-engineering.ac6a-third-review-rejection
                    agentic-engineering.ac6a-fourth-review-or-fix-round)
 
+  @queue_backlog_rules ~w(ac6a-queue-backlog agentic-engineering.ac6a-queue-backlog)
+  @queue_rules @queue_backlog_rules ++ ~w(ac6a-sender-flood agentic-engineering.ac6a-sender-flood)
+
+  def queue_backlog_rule?(name), do: name in @queue_backlog_rules
+
+  def operational_rule?(name, "queued_turn"), do: name in @queue_rules
+  def operational_rule?(_name, _domain), do: false
+
   def schedule_filing_rule_in_txn(txn, request_id, rule_name, transition, input) do
     wake_id = rule_wake_id([rule_name, request_id])
 
@@ -28,26 +36,45 @@ defmodule Tightbeam.RowReactions.Notice do
 
   def schedule_review_rule_in_txn(txn, name, %{edge: :row_commit} = call, resolved, input)
       when name in @review_rules do
+    {:handled, schedule_elected_rule_in_txn(txn, "review_rule_notice", name, call, resolved, input)}
+  end
+
+  def schedule_review_rule_in_txn(_txn, _name, _call, _resolved, _input), do: :not_applicable
+
+  def schedule_operational_rule_in_txn(txn, name, call, resolved, input) do
+    schedule_elected_rule_in_txn(txn, "operational_rule_notice", name, call, resolved, input)
+  end
+
+  defp schedule_elected_rule_in_txn(txn, kind, name, call, resolved, input) do
     wake_id = rule_wake_id(name, resolved) || "w_" <> Tightbeam.Id.uuid4()
+
+    # Several source rows can elect the same notice. The existing wake ID
+    # includes the recipient and identifies the single scheduling action.
+    event =
+      rule_event(
+        call,
+        kind,
+        String.replace(kind, "_", "-") <> ":" <> wake_id,
+        input.due_at
+      )
+
+    schedule_rule_in_txn(txn, event, name, input, wake_id)
+  end
+
+  defp rule_event(call, kind, id, at) do
     transition = call.transition
 
-    # Several transitions can elect the same round. The existing rule wake ID
-    # includes the recipient and defines which elections represent one notice.
-    event = %{
-      "id" => "review-rule-notice:" <> wake_id,
+    %{
+      "id" => id,
       "org" => call.predicate_owner_user_id,
-      "kind" => "review_rule_notice",
-      "at" => input.due_at,
+      "kind" => kind,
+      "at" => at,
       "source" => %{
         "kind" => transition[:domain] || transition["domain"],
         "id" => transition[:row_id] || transition["row_id"]
       }
     }
-
-    {:handled, schedule_rule_in_txn(txn, event, name, input, wake_id)}
   end
-
-  def schedule_review_rule_in_txn(_txn, _name, _call, _resolved, _input), do: :not_applicable
 
   def rule_wake_id(name, %{bound_session: session_key, idempotency_key: key})
       when is_binary(session_key) and is_binary(key),
