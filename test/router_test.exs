@@ -136,6 +136,23 @@ defmodule Tightbeam.Wire.RouterTest do
     refute Map.has_key?(ordinary, "replacedWakeIds")
   end
 
+  defmodule ColdDiscoveryCoordinatorStub do
+    use GenServer
+
+    def start_link(parent), do: GenServer.start_link(__MODULE__, parent)
+    def init(parent), do: {:ok, parent}
+
+    def handle_call({:ready_adapter, key}, _from, parent) do
+      send(parent, {:discovery_ready_lookup, key})
+      {:reply, {:error, :adapter_not_ready}, parent}
+    end
+
+    def handle_call({:adapter_for, key}, _from, parent) do
+      send(parent, {:discovery_cold_checkout, key})
+      {:reply, {:error, :unexpected_cold_checkout}, parent}
+    end
+  end
+
   test "unknown keys cannot create atoms or borrow another verb's parameters" do
     key = "unrecognized_wire_key_#{System.unique_integer([:positive])}"
     assert_raise ArgumentError, fn -> String.to_existing_atom(key) end
@@ -4679,6 +4696,105 @@ defmodule Tightbeam.Wire.RouterTest do
     # literal instead of leaning on this transform.
     assert conn.resp_body =~ ~s("credentialKind":"api_key")
     refute conn.resp_body =~ "apiKey"
+  end
+
+  test "session-status returns switchable IDs only inside its existing owner/admin scope", ctx do
+    session_key = "switchable-model-owner"
+    create_session(ctx.db, session_key, ctx.device.user_id)
+    parent = self()
+
+    opts =
+      ctx.opts
+      |> Keyword.put(:session_status, fn key ->
+        send(parent, {:session_status_read, key})
+        %{sessionKey: key}
+      end)
+      |> Keyword.put(:switchable_model_status, fn key ->
+        send(parent, {:switchable_model_status_read, key})
+        %{status: "available", ids: ["claude-opus-5-5[1m]"]}
+      end)
+
+    owner_response =
+      conn(:get, "/api/session-status?sessionKey=#{session_key}&switchableModelsOnly=true")
+      |> put_req_header("authorization", "Bearer " <> ctx.device.token)
+      |> Router.call(Router.init(opts))
+
+    assert owner_response.status == 200
+
+    assert JSON.decode!(owner_response.resp_body) == %{
+             "status" => "available",
+             "ids" => ["claude-opus-5-5[1m]"]
+           }
+
+    assert_receive {:switchable_model_status_read, ^session_key}
+    refute_receive {:session_status_read, ^session_key}
+
+    {:pending, _device} =
+      Devices.pair(ctx.db, %{
+        device_id: "switchable-model-foreign-device",
+        claimed_name: "Switchable model foreign reader",
+        platform: nil,
+        model: nil
+      })
+
+    foreign =
+      Devices.approve(
+        ctx.db,
+        "switchable-model-foreign-device",
+        "switchable-model-foreign-user"
+      )
+
+    foreign_response =
+      conn(:get, "/api/session-status?sessionKey=#{session_key}&switchableModelsOnly=true")
+      |> put_req_header("authorization", "Bearer " <> foreign.token)
+      |> Router.call(Router.init(opts))
+
+    assert foreign_response.status == 404
+    refute_receive {:switchable_model_status_read, ^session_key}
+    refute_receive {:session_status_read, ^session_key}
+
+    _ = Devices.set_user_admin(ctx.db, "switchable-model-foreign-user", true)
+
+    admin_response =
+      conn(:get, "/api/session-status?sessionKey=#{session_key}&switchableModelsOnly=true")
+      |> put_req_header("authorization", "Bearer " <> foreign.token)
+      |> Router.call(Router.init(opts))
+
+    assert admin_response.status == 200
+    assert_receive {:switchable_model_status_read, ^session_key}
+  end
+
+  test "production discovery reader skips a cold Codex process through the owner route", ctx do
+    session_key = "cold-codex-discovery"
+
+    Org.create(ctx.db, %{
+      session_key: session_key,
+      display_name: session_key,
+      owner_user_id: ctx.device.user_id,
+      origin: "user:#{ctx.device.user_id}",
+      archetype: "default",
+      host: "testhost",
+      harness: "codex",
+      provider: "openai",
+      model: Model.new("gpt-5.6-sol")
+    })
+
+    coordinator = start_supervised!({ColdDiscoveryCoordinatorStub, self()})
+    readers = Gateway.session_status_readers(ctx.db, %{adapter_coordinator: coordinator})
+    opts = Keyword.put(ctx.opts, :switchable_model_status, readers.switchable_model_status)
+
+    response =
+      conn(:get, "/api/session-status?sessionKey=#{session_key}&switchableModelsOnly=true")
+      |> put_req_header("authorization", "Bearer " <> ctx.device.token)
+      |> Router.call(Router.init(opts))
+
+    assert response.status == 200
+    assert JSON.decode!(response.resp_body) == %{"status" => "unavailable", "ids" => []}
+    assert_receive {:discovery_ready_lookup, {:codex, "shared", "testhost"}}
+
+    # The production callback asks only for a ready instance. No adapter
+    # checkout means no ACP child, session/new, or Codex readiness prompt.
+    refute_receive {:discovery_cold_checkout, _key}
   end
 
   test "facts-read routes as a read verb and list sessions use createdAt on the wire", ctx do
