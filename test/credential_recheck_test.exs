@@ -39,7 +39,18 @@ defmodule Tightbeam.CredentialRecheckTest do
         assert target.host_name == host
         assert List.last(request.command) == path
         send(parent, :provider_checked)
-        Agent.get(response, & &1)
+
+        case Agent.get(response, & &1) do
+          :blocked ->
+            send(parent, {:probe_blocked, self()})
+
+            receive do
+              {:release_probe, result} -> result
+            end
+
+          result ->
+            result
+        end
       end
     }
 
@@ -130,6 +141,158 @@ defmodule Tightbeam.CredentialRecheckTest do
 
       GenServer.stop(restarted)
     end
+  end
+
+  for provider <- [:anthropic, :openai] do
+    @tag provider: provider
+    test "#{provider} expired or missing subscription expiry remains unknown", ctx do
+      preload = Path.join(ctx.config.base_dir, "provider-response.cjs")
+      called = Path.join(ctx.config.base_dir, "provider-called")
+
+      File.write!(
+        preload,
+        "global.fetch = async () => { require('node:fs').writeFileSync(" <>
+          JSON.encode!(called) <>
+          ", 'called'); return { status: 401, headers: { get: () => null }, text: async () => '{}' }; };"
+      )
+
+      config =
+        ctx.config
+        |> Map.delete(:account_credential_transport)
+        |> Map.put(
+          :sh,
+          fn [node | args] ->
+            System.cmd(System.find_executable(node), ["--require", preload | args],
+              stderr_to_stdout: true
+            )
+          end
+        )
+
+      {:ok, server} =
+        Credentials.start_link(
+          name: nil,
+          base_dir: config.base_dir,
+          machine: Placement.local_host_name(),
+          start: fn provider, kind ->
+            Credentials.verify_banked_credential(
+              config,
+              provider,
+              Placement.local_host_name(),
+              kind
+            )
+          end
+        )
+
+      on_exit(fn -> if Process.alive?(server), do: GenServer.stop(server) end)
+
+      for {expiry, reason} <- [{1, :credential_expired}, {nil, :credential_expiry_unknown}] do
+        File.write!(ctx.path, JSON.encode!(subscription_fixture(ctx.provider, expiry)))
+        bytes = File.read!(ctx.path)
+
+        assert {:error, {:credential_verification_unavailable, ^reason}} =
+                 Credentials.recheck(ctx.provider, server)
+
+        assert {:needs_onboarding, {:present_but_unverified, cause}} =
+                 Credentials.status(ctx.provider, server)
+
+        refute cause["recheck"] =~ "credential_rejected"
+        assert File.read!(ctx.path) == bytes
+        refute File.exists?(called)
+      end
+
+      File.write!(
+        ctx.path,
+        JSON.encode!(
+          subscription_fixture(ctx.provider, System.system_time(:millisecond) + 60_000)
+        )
+      )
+
+      assert {:error, {:credential_rejected, {:http_status, 401}}} =
+               Credentials.recheck(ctx.provider, server)
+
+      assert File.read!(called) == "called"
+    end
+
+    @tag provider: provider
+    test "#{provider} a slow recheck leaves both providers' status responsive", ctx do
+      other = if ctx.provider == :openai, do: :anthropic, else: :openai
+
+      other_path =
+        Credentials.credential_path(ctx.config.base_dir, Placement.local_host_name(), other)
+
+      File.mkdir_p!(Path.dirname(other_path))
+      File.write!(other_path, "other-banked-fixture")
+
+      metadata_path =
+        Credentials.metadata_path(
+          ctx.config.base_dir,
+          Placement.local_host_name(),
+          other,
+          "shared"
+        )
+
+      File.mkdir_p!(Path.dirname(metadata_path))
+      File.write!(metadata_path, JSON.encode!(%{"kind" => "subscription", "onboarded" => true}))
+      Agent.update(ctx.response, fn _ -> :blocked end)
+      recheck = Task.async(fn -> Credentials.recheck(ctx.provider, ctx.server) end)
+      assert_receive :provider_checked
+      assert_receive {:probe_blocked, probe}
+      on_exit(fn -> send(probe, {:release_probe, {:error, :test_finished}}) end)
+      joined = :gen_server.send_request(ctx.server, {:recheck, ctx.provider})
+      # Same-sender barrier: the second recheck has joined before the probe finishes.
+      assert Credentials.kind(ctx.provider, ctx.server) == :subscription
+      own_status = Task.async(fn -> Credentials.status(ctx.provider, ctx.server) end)
+      other_status = Task.async(fn -> Credentials.status(other, ctx.server) end)
+      assert {:needs_onboarding, {:present_but_unverified, _}} = Task.await(own_status, 1_000)
+      assert :onboarded = Task.await(other_status, 1_000)
+      send(probe, {:release_probe, {:ok, %{status: 200}}})
+      assert Task.await(recheck, 1_000) == :ok
+      assert :gen_server.receive_response(joined, 1_000) == {:reply, :ok}
+      refute_receive :provider_checked
+      assert Credentials.status(ctx.provider, ctx.server) == :onboarded
+    end
+  end
+
+  for provider <- [:anthropic, :openai] do
+    @tag provider: provider
+    test "#{provider} onboarding cancels an in-flight check of the previous login", ctx do
+      Agent.update(ctx.response, fn _ -> :blocked end)
+      recheck = Task.async(fn -> Credentials.recheck(ctx.provider, ctx.server) end)
+      assert_receive {:probe_blocked, probe}
+      on_exit(fn -> send(probe, {:release_probe, {:error, :test_finished}}) end)
+      before = File.read!(ctx.metadata_path)
+      assert {:ok, _path, lease} = Credentials.begin_onboard(ctx.provider, ctx.server)
+      assert Task.await(recheck, 1_000) == {:error, :lifecycle_changed}
+      send(probe, {:release_probe, {:ok, %{status: 200}}})
+      assert File.read!(ctx.metadata_path) == before
+      assert :ok = Credentials.cancel_onboard(ctx.provider, lease, ctx.server)
+
+      assert {:needs_onboarding, {:present_but_unverified, _}} =
+               Credentials.status(ctx.provider, ctx.server)
+    end
+  end
+
+  defp subscription_fixture(:anthropic, expiry) do
+    %{
+      "claudeAiOauth" => %{
+        "accessToken" => "fixture-access",
+        "refreshToken" => "fixture-refresh",
+        "expiresAt" => expiry
+      }
+    }
+  end
+
+  defp subscription_fixture(:openai, expiry) do
+    claims = if expiry, do: %{"exp" => div(expiry, 1000)}, else: %{}
+    payload = Base.url_encode64(JSON.encode!(claims), padding: false)
+
+    %{
+      "tokens" => %{
+        "access_token" => "e30." <> payload <> ".fixture",
+        "refresh_token" => "fixture-refresh",
+        "account_id" => "fixture-account"
+      }
+    }
   end
 
   test "a managed home retains its failed recheck only for the checked epoch", ctx do

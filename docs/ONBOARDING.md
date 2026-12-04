@@ -267,7 +267,10 @@ A successful check returns `{"ok":true,"provider":"anthropic","status":"verified
 marker. A rejected credential stays unverified with its failure visible. An unavailable provider also leaves it
 unverified so a later attempt can retry. Admission automatically rechecks this
 marker on the next credential check for a spawn or turn; ordinary status reads
-remain read-only. A missing credential still requires onboarding.
+remain read-only. An expired subscription access token, or missing expiry
+evidence, leaves verification unavailable rather than declaring the login
+rejected; the harness remains responsible for renewal. A missing credential
+still requires onboarding.
 
 ## Prerequisites and how they fail
 

@@ -302,6 +302,13 @@ defmodule Tightbeam.Harness.Claude do
     let credential;
     try { credential = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); }
     catch { process.exit(1); }
+    const expiry = credential.claudeAiOauth && credential.claudeAiOauth.expiresAt;
+    const verification = !Number.isFinite(expiry) ? "expiry_unknown"
+      : expiry <= Date.now() ? "expired" : null;
+    if (verification) {
+      process.stdout.write(JSON.stringify({verification}));
+      process.exit(0);
+    }
     const token = credential.claudeAiOauth && credential.claudeAiOauth.accessToken;
     if (!token) process.exit(1);
     fetch("https://api.anthropic.com/api/oauth/profile", {
@@ -313,7 +320,10 @@ defmodule Tightbeam.Harness.Claude do
 
     Support.credential_live_result(
       target,
-      %{command: ["node", "--no-warnings", "-e", script, Path.join(home, @credential_file)]},
+      %{
+        command: ["node", "--no-warnings", "-e", script, Path.join(home, @credential_file)],
+        response: :credential_recheck
+      },
       opts
     )
   end

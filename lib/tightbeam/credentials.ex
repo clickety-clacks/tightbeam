@@ -431,7 +431,7 @@ defmodule Tightbeam.Credentials do
             Tightbeam.Harness.Codex.credential_live?(
               target,
               home,
-              Keyword.put(opts, :credential_kind, kind)
+              opts |> Keyword.put(:credential_kind, kind) |> Keyword.put(:check_expiry, true)
             )
         end
 
@@ -968,6 +968,7 @@ defmodule Tightbeam.Credentials do
        pending: %{},
        account_pending: %{},
        status_reads: %{},
+       rechecks: %{},
        last_status: %{},
        provider_accounts_db: Keyword.get(opts, :provider_accounts_db),
        account_writer_config: Keyword.get(opts, :account_writer_config),
@@ -982,58 +983,25 @@ defmodule Tightbeam.Credentials do
   end
 
   @impl true
-  def handle_call({:recheck, provider}, _from, state) when provider in [:anthropic, :openai] do
-    case read_effective_metadata(state, provider) do
-      {:ok, metadata} ->
-        cond do
-          Map.has_key?(state.pending, provider) ->
-            {:reply, {:error, :in_progress}, state}
+  def handle_call({:recheck, provider}, from, state) when provider in [:anthropic, :openai] do
+    cond do
+      Map.has_key?(state.pending, provider) ->
+        {:reply, {:error, :in_progress}, state}
 
-          not credential_record_present?(state, provider, metadata) ->
-            {:reply, {:error, :missing}, state}
+      recheck = state.rechecks[provider] ->
+        {:noreply, put_in(state.rechecks[provider].waiters, [from | recheck.waiters])}
 
-          true ->
-            kind = decode_kind(metadata["kind"])
+      true ->
+        owner = self()
+        ref = make_ref()
 
-            case start_for_finish(state, provider, kind) do
-              :ok ->
-                verified =
-                  metadata
-                  |> Map.delete("present_but_unverified")
-                  |> Map.merge(%{
-                    "onboarded" => true,
-                    "terminal" => false,
-                    "last_health" => "onboarded"
-                  })
+        {pid, monitor} =
+          spawn_monitor(fn ->
+            send(owner, {:recheck_result, provider, ref, perform_recheck(state, provider)})
+          end)
 
-                case write_metadata_result(state, provider, verified) do
-                  :ok ->
-                    state = cancel_status_reads(state, provider)
-                    {result, state} = finish_activation_notifications(state, provider)
-                    {:reply, result, state}
-
-                  error ->
-                    {:reply, error, state}
-                end
-
-              failure ->
-                cause = %{"recheck" => ErrorDiagnostic.redact_text(inspect(failure))}
-
-                failed =
-                  Map.merge(metadata, %{
-                    "onboarded" => false,
-                    "last_health" => "present_but_unverified",
-                    "present_but_unverified" => cause
-                  })
-
-                marker = write_metadata_result(state, provider, failed)
-                state = put_in(state.present_but_unverified[provider], cause)
-                {:reply, if(marker == :ok, do: failure, else: marker), state}
-            end
-        end
-
-      error ->
-        {:reply, error, state}
+        recheck = %{ref: ref, pid: pid, monitor: monitor, waiters: [from]}
+        {:noreply, put_in(state.rechecks[provider], recheck)}
     end
   end
 
@@ -1494,6 +1462,20 @@ defmodule Tightbeam.Credentials do
   def handle_info({:shared_backfill_finished, provider}, state),
     do: {:noreply, update_in(state.shared_backfills, &Map.delete(&1, provider))}
 
+  def handle_info({:recheck_result, provider, ref, result}, state) do
+    case state.rechecks[provider] do
+      %{ref: ^ref} = recheck ->
+        Process.demonitor(recheck.monitor, [:flush])
+        state = update_in(state.rechecks, &Map.delete(&1, provider))
+        {reply, state} = finish_recheck(state, provider, result)
+        Enum.each(recheck.waiters, &GenServer.reply(&1, reply))
+        {:noreply, state}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
   def handle_info({:status_result, ref, result}, state) do
     case Map.pop(state.status_reads, ref) do
       {nil, _reads} ->
@@ -1537,7 +1519,7 @@ defmodule Tightbeam.Credentials do
   def handle_info({:DOWN, monitor, :process, _pid, reason} = message, state) do
     case Enum.find(state.status_reads, fn {_ref, read} -> read.monitor == monitor end) do
       nil ->
-        handle_park_info(message, state)
+        handle_recheck_down(monitor, reason, message, state)
 
       {ref, read} ->
         Process.cancel_timer(read.timer)
@@ -1555,6 +1537,69 @@ defmodule Tightbeam.Credentials do
   def handle_info(message, state) when map_size(state.park_pending) > 0 do
     handle_park_info(message, state)
   end
+
+  defp handle_recheck_down(monitor, reason, message, state) do
+    case Enum.find(state.rechecks, fn {_provider, recheck} -> recheck.monitor == monitor end) do
+      nil ->
+        handle_park_info(message, state)
+
+      {provider, recheck} ->
+        error =
+          {:error,
+           {:credential_verification_unavailable,
+            {:worker_failed, ErrorDiagnostic.redact_text(inspect(reason))}}}
+
+        Enum.each(recheck.waiters, &GenServer.reply(&1, error))
+        {:noreply, update_in(state.rechecks, &Map.delete(&1, provider))}
+    end
+  end
+
+  defp perform_recheck(state, provider) do
+    case read_effective_metadata(state, provider) do
+      {:ok, metadata} ->
+        if credential_record_present?(state, provider, metadata) do
+          {metadata, start_for_finish(state, provider, decode_kind(metadata["kind"]))}
+        else
+          {:error, :missing}
+        end
+
+      error ->
+        error
+    end
+  end
+
+  defp finish_recheck(state, provider, {metadata, :ok}) when is_map(metadata) do
+    verified =
+      metadata
+      |> Map.delete("present_but_unverified")
+      |> Map.merge(%{"onboarded" => true, "terminal" => false, "last_health" => "onboarded"})
+
+    case write_metadata_result(state, provider, verified) do
+      :ok ->
+        state = cancel_status_reads(state, provider)
+        finish_activation_notifications(state, provider)
+
+      error ->
+        {error, state}
+    end
+  end
+
+  defp finish_recheck(state, provider, {metadata, failure}) when is_map(metadata) do
+    cause = %{"recheck" => ErrorDiagnostic.redact_text(inspect(failure))}
+
+    failed =
+      Map.merge(metadata, %{
+        "onboarded" => false,
+        "last_health" => "present_but_unverified",
+        "present_but_unverified" => cause
+      })
+
+    marker = write_metadata_result(state, provider, failed)
+    state = put_in(state.present_but_unverified[provider], cause)
+    {if(marker == :ok, do: failure, else: marker), state}
+  end
+
+  defp finish_recheck(state, _provider, error), do: {error, state}
 
   defp handle_park_info(message, state) when map_size(state.park_pending) > 0 do
     case CommandEdge.check_response(message, state.park_requests) do
@@ -1878,6 +1923,8 @@ defmodule Tightbeam.Credentials do
   end
 
   defp cancel_status_reads(state, provider) do
+    state = cancel_recheck(state, provider)
+
     reads =
       Enum.reduce(state.status_reads, %{}, fn {ref, read}, remaining ->
         if read.provider == provider do
@@ -1897,6 +1944,19 @@ defmodule Tightbeam.Credentials do
       end)
 
     %{state | status_reads: reads, last_status: Map.delete(state.last_status, provider)}
+  end
+
+  defp cancel_recheck(state, provider) do
+    case Map.pop(state.rechecks, provider) do
+      {nil, _} ->
+        state
+
+      {recheck, remaining} ->
+        Process.demonitor(recheck.monitor, [:flush])
+        Process.exit(recheck.pid, :kill)
+        Enum.each(recheck.waiters, &GenServer.reply(&1, {:error, :lifecycle_changed}))
+        %{state | rechecks: remaining}
+    end
   end
 
   defp cancel_status_worker(pid) do
