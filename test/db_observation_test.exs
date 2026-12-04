@@ -18,6 +18,76 @@ defmodule Tightbeam.DBObservationTest do
     %{db: db}
   end
 
+  test "SQL spans expose stable identities without SQL text or parameters", %{db: db} do
+    sql = "SELECT ? AS private_statement_sentinel"
+
+    assert {:ok, [["private_parameter_sentinel"]]} =
+             DB.query(db, sql, ["private_parameter_sentinel"])
+
+    assert_receive {:diagnostic, %{event: "db_sql_completed"} = span}
+    assert span.statement_id == DBObservation.statement_id(sql)
+    assert span.statement_id =~ ~r/\Asql_[0-9a-f]{16}\z/
+
+    assert span.statement_id ==
+             DBObservation.statement_id("  SELECT   ? AS private_statement_sentinel\n")
+
+    refute span.statement_id == DBObservation.statement_id("SELECT ?")
+    assert is_integer(span.duration_ms)
+    refute span.in_callback
+
+    assert_receive {:diagnostic, %{event: "db_server_completed", db_call_id: id}}
+    assert span.db_call_id == id
+    records = inspect(Diagnostics.records())
+    refute records =~ "private_statement_sentinel"
+    refute records =~ "private_parameter_sentinel"
+  end
+
+  test "slow transactions retain only the five longest spans with callback attribution", %{db: db} do
+    assert {:ok, :done} =
+             DB.transaction(db, fn txn ->
+               assert [[7]] = DB.Txn.q(txn, "SELECT ?", [7])
+
+               for delay <- [10, 20, 30, 40, 50, 1_010] do
+                 DBObservation.sqlite("SELECT sleep_#{delay}", fn -> Process.sleep(delay) end)
+               end
+
+               :done
+             end)
+
+    assert_receive {:diagnostic, %{event: "db_server_completed"} = record}, 2_000
+    assert record.sql_count == 9
+    assert length(record.top_sql) == 5
+
+    assert Enum.map(record.top_sql, & &1.statement_id) ==
+             Enum.map([1_010, 50, 40, 30, 20], &DBObservation.statement_id("SELECT sleep_#{&1}"))
+
+    assert Enum.all?(record.top_sql, & &1.in_callback)
+
+    assert Enum.map(record.top_sql, & &1.duration_ms) ==
+             Enum.sort(Enum.map(record.top_sql, & &1.duration_ms), :desc)
+
+    assert {:ok, [[1]]} = DB.query(db, "SELECT 1")
+    assert_receive {:diagnostic, %{event: "db_server_completed"} = next}
+    refute Map.has_key?(next, :top_sql)
+  end
+
+  test "failed SQL spans preserve rollback and carry the same statement identity", %{db: db} do
+    sql = "SELECT * FROM missing_private_table"
+    assert {:error, %MatchError{}} = DB.transaction(db, &DB.Txn.q(&1, sql))
+    records = Diagnostics.records()
+    span = Enum.find(records, &(&1.event == "db_sql_completed" and &1.in_callback))
+    assert span.statement_id == DBObservation.statement_id(sql)
+
+    assert Enum.any?(
+             records,
+             &(&1.event == "db_sql_completed" and
+                 &1.statement_id == DBObservation.statement_id("ROLLBACK"))
+           )
+
+    refute inspect(records) =~ "missing_private_table"
+    assert {:ok, [[1]]} = DB.query(db, "SELECT 1")
+  end
+
   test "ordinary calls retain actual 30000/5000 budgets", %{db: db} do
     Application.delete_env(:tightbeam, :db_call_timeout_ms)
     assert {:ok, [[5000]]} = DB.query(db, "PRAGMA busy_timeout")
@@ -132,7 +202,10 @@ defmodule Tightbeam.DBObservationTest do
 
     events =
       for _ <- 1..6 do
-        assert_receive {:diagnostic, %{operation: "db.transaction"} = event}, 1_000
+        assert_receive {:diagnostic, %{operation: "db.transaction", event: kind} = event}
+                       when kind in ["db_server_completed", "db_caller_completed"],
+                       1_000
+
         event
       end
 
