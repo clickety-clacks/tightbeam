@@ -348,9 +348,14 @@ impl CliRoot {
         } else {
             &[]
         };
+        let mut args = vec![command];
+        args.extend_from_slice(identity);
+        self.spawn_args(&args, addr)
+    }
+
+    fn spawn_args(&self, args: &[&str], addr: SocketAddr) -> std::process::Child {
         std::process::Command::new(env!("CARGO_BIN_EXE_tightbeam"))
-            .arg(command)
-            .args(identity)
+            .args(args)
             .env_clear()
             .env("TIGHTBEAM_URL", format!("http://{addr}"))
             .env("TIGHTBEAM_TOKEN", "synthetic-loopback-token")
@@ -724,6 +729,43 @@ fn actual_cli_fresh_gateway_post_does_not_replay_after_peer_eof() {
     let record = one_receipt(&root);
     assert_eq!(record["request_id"], id);
     assert!(record["listener_generation"].is_null());
+    assert_eq!(
+        gateway.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn tombstone_response_loss_reports_an_uncertain_write_without_retry_advice() {
+    let root = CliRoot::new();
+    let gateway = TcpListener::bind("127.0.0.1:0").unwrap();
+    gateway.set_nonblocking(true).unwrap();
+    let child = root.spawn_args(
+        &[
+            "artifact-content-tombstone",
+            &"a".repeat(64),
+            "--reason",
+            "obsolete",
+            "--as-process",
+            "fixture",
+        ],
+        gateway.local_addr().unwrap(),
+    );
+    let mut stream = accept_bounded(&gateway);
+    let request = read_request(&mut stream);
+    assert!(request.contains("artifact-content-tombstone"));
+    // A complete request reached the peer, but the response is lost.
+    drop(stream);
+    let output = finish_cli(child);
+    let machine = machine_failure(&output);
+    assert_eq!(
+        machine["attempt"]["operation"],
+        "cli.artifact_content_tombstone"
+    );
+    let record = one_receipt(&root);
+    assert_eq!(record["effect_kind"], "write");
+    assert_eq!(record["effect_state"], "unknown");
+    assert_eq!(record["action"], "do_not_retry_report");
     assert_eq!(
         gateway.accept().unwrap_err().kind(),
         io::ErrorKind::WouldBlock

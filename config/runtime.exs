@@ -105,6 +105,10 @@ if config_env() != :test do
     config :tightbeam, :artifact_blob_root, root
   end
 
+  if roots = System.get_env("TIGHTBEAM_ARTIFACT_BLOB_SECONDARY_ROOTS") do
+    config :tightbeam, :artifact_blob_secondary_roots, String.split(roots, ":", trim: true)
+  end
+
   for {var, key} <- [
         {"TIGHTBEAM_ARTIFACT_BLOB_BUDGET_BYTES", :artifact_blob_budget_bytes},
         {"TIGHTBEAM_ARTIFACT_BLOB_FREE_FLOOR_BYTES", :artifact_blob_free_floor_bytes},

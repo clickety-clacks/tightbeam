@@ -61,6 +61,36 @@ defmodule Tightbeam.RuleRuntime do
     :ok
   end
 
+  @doc "Identify an installed or saved rule by its source and name."
+  @spec source_selector(map()) :: map()
+  def source_selector(%{owner: owner, name: name} = rule) do
+    case saved_rule_identity(rule) do
+      {role, saved_name} -> %{"source" => "saved", "role" => role, "name" => saved_name}
+      nil -> %{"source" => "identity", "owner" => owner_label(owner), "name" => name}
+    end
+  end
+
+  # `compile_saved!/6` places a saved rule at
+  # identity/saved-rules/<role>/<url-safe base64 of its name>.toml.
+  defp saved_rule_identity(%{source: source, base_dir: base_dir})
+       when is_binary(source) and is_binary(base_dir) do
+    saved_dir = Path.join([base_dir, "identity", "saved-rules"]) <> "/"
+
+    with true <- String.starts_with?(source, saved_dir),
+         relative = String.replace_prefix(source, saved_dir, ""),
+         role when role not in [".", ""] <- Path.dirname(relative),
+         {:ok, name} <- Base.url_decode64(Path.basename(relative, ".toml"), padding: false) do
+      {role, name}
+    else
+      _ -> nil
+    end
+  end
+
+  defp saved_rule_identity(_rule), do: nil
+
+  defp owner_label(:substrate), do: "substrate"
+  defp owner_label({:kungfu, bundle}) when is_binary(bundle), do: "kungfu:" <> bundle
+
   @doc false
   @spec loaded?() :: boolean()
   def loaded?, do: not is_nil(callbacks())

@@ -194,9 +194,7 @@ where
     P: Fn(&str) -> Result<(), String>,
 {
     let machine = onboard_machine(
-        std::env::var("TIGHTBEAM_MACHINE")
-            .ok()
-            .filter(|name| !name.is_empty()),
+        optional_setting("TIGHTBEAM_MACHINE").filter(|name| !name.is_empty()),
         provisioned,
     )?;
     if onboarding(provider) == Some(Onboarding::CursorApiKey) {
@@ -396,21 +394,30 @@ where
 
     if let Err(failure) = staged {
         if native_source.is_none() {
-            let _ = fs::remove_dir_all(staging);
+            report_cleanup(
+                fs::remove_dir_all(staging),
+                "remove onboarding staging",
+                true,
+            );
         }
         if failure.interrupted {
             let reason = failure.reason;
-            let _ = cancel_after_begin(
+            let cancel = dispatch::build_onboard_phase_request(
                 identity,
                 provider,
+                "cancel",
                 kind,
                 machine,
                 Some(lease_id),
                 None,
-                &reason,
-                &ceremony,
-                &send_request,
+                native_source,
             );
+            if let Err(cause) = send_request(ceremony.endpoint, &cancel, Some(ceremony.deadline)) {
+                ceremony_warning(format_args!(
+                    "Onboarding cancellation failed {}",
+                    cancellation_diagnostic(&cause)
+                ));
+            }
             return Err(reason);
         }
         let reason = failure.reason;
@@ -455,7 +462,11 @@ where
         }
         Err(reason) => {
             if native_source.is_none() {
-                let _ = fs::remove_dir_all(staging);
+                report_cleanup(
+                    fs::remove_dir_all(staging),
+                    "remove onboarding staging",
+                    true,
+                );
             }
             return Err(cancel_after_begin(
                 identity,
@@ -596,6 +607,53 @@ const FINISH_UNCONFIRMED: &str = "the gateway accepted the finish request but di
      installed: its reply did not say `status: \"onboarded\"`. Nothing about this host's \
      credential can be assumed either way -- run `tightbeam doctor` to see what is \
      actually installed, and re-run the ceremony if it is not there.";
+
+// Retain the local deadline refusal or controlled classes from the machine
+// reading. Never print free-form messages or request fields.
+fn cancellation_diagnostic(error: &str) -> String {
+    if error == "gateway request refused because the onboarding lease expired" {
+        return "(lease_expired): onboarding lease expired before cancellation was confirmed"
+            .to_owned();
+    }
+
+    let diagnostic = error
+        .lines()
+        .last()
+        .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok());
+    if let Some(diagnostic) = diagnostic {
+        match diagnostic
+            .pointer("/error/code")
+            .and_then(serde_json::Value::as_str)
+        {
+            Some("transport_failed") => {
+                let kind = match diagnostic
+                    .pointer("/error/kind")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    Some("ConnectionFailed") => "ConnectionFailed",
+                    Some("Dns") => "Dns",
+                    Some("Io") => "Io",
+                    _ => "transport_failed",
+                };
+                return format!("({kind}): gateway transport failed");
+            }
+            Some("response_unreadable") => {
+                return "(response_unreadable): could not read the gateway response".to_owned();
+            }
+            Some("response_undecodable") => {
+                return "(response_undecodable): could not decode the gateway response".to_owned();
+            }
+            _ => {}
+        }
+        if let Some(status) = diagnostic["httpStatus"]
+            .as_u64()
+            .filter(|status| (100..=599).contains(status))
+        {
+            return format!("(HTTP): gateway returned status {status}");
+        }
+    }
+    "(request): cancellation was not confirmed".to_owned()
+}
 
 fn cancel_after_begin<S>(
     identity: &Identity,
@@ -1083,7 +1141,7 @@ fn run_api_key_onboarding(
     let key = read_api_key(provider)?;
     let implementation = onboarding(provider);
     let configured_model = if implementation == Some(Onboarding::OpenCodeGoKey) {
-        std::env::var("TIGHTBEAM_DEFAULT_MODEL").ok()
+        optional_setting("TIGHTBEAM_DEFAULT_MODEL")
     } else {
         None
     };
@@ -1512,19 +1570,69 @@ fn require_on_path(binary: &str, search_path: &str, absent: &str) -> Result<(), 
     }
 }
 
+fn ceremony_warning(message: std::fmt::Arguments<'_>) {
+    drop(writeln!(io::stderr().lock(), "{message}"));
+}
+
+fn io_diagnostic(error: &io::Error) -> String {
+    let kind = error.kind();
+    let safe = match error.raw_os_error() {
+        Some(errno) => io::Error::from_raw_os_error(errno),
+        None => io::Error::from(kind),
+    };
+    format!("{kind:?}: {safe}")
+}
+
+fn report_cleanup<T>(result: io::Result<T>, operation: &str, absent_is_ok: bool) {
+    if let Err(error) = result
+        && !(absent_is_ok && error.kind() == io::ErrorKind::NotFound)
+    {
+        ceremony_warning(format_args!(
+            "Could not {operation} ({})",
+            io_diagnostic(&error)
+        ));
+    }
+}
+
+fn optional_setting(name: &str) -> Option<String> {
+    match std::env::var(name) {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            ceremony_warning(format_args!(
+                "Could not read {name} (NotUnicode): value is not valid Unicode"
+            ));
+            None
+        }
+    }
+}
+
 fn search_path() -> String {
-    std::env::var("PATH").unwrap_or_default()
+    optional_setting("PATH").unwrap_or_default()
 }
 
 /// This machine, for a message an operator reads. Not the registered host name -- the
 /// refusal is about a PATH on the box in front of them, so its own idea of its name is
 /// the useful one.
 fn this_host() -> String {
-    ProcessCommand::new("uname")
-        .arg("-n")
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
+    let output = match ProcessCommand::new("uname").arg("-n").output() {
+        Ok(output) if output.status.success() => Some(output),
+        Ok(output) => {
+            ceremony_warning(format_args!(
+                "Host name lookup failed (exit): {}",
+                output.status
+            ));
+            None
+        }
+        Err(error) => {
+            ceremony_warning(format_args!(
+                "Host name lookup failed ({})",
+                io_diagnostic(&error)
+            ));
+            None
+        }
+    };
+    output
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "this machine".to_owned())
@@ -1773,8 +1881,12 @@ fn attend_teed(
     // that also has to notice the lease expiring. A child whose stdout cannot be made
     // non-blocking is left to the loop (it just gets no passthrough), not failed.
     let mut piped = supervised.child().stdout.take();
-    if let Some(out) = piped.as_ref() {
-        let _ = nonblocking(out.as_raw_fd());
+    if let Some(out) = piped.as_ref()
+        && let Err(reason) = nonblocking(out.as_raw_fd())
+    {
+        ceremony_warning(format_args!(
+            "Could not configure onboarding output pipe (fcntl): {reason}"
+        ));
     }
 
     loop {
@@ -1820,8 +1932,12 @@ fn tee_pump(
         match out.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
-                let _ = stdout.write_all(&chunk[..n]);
-                let _ = stdout.flush();
+                report_cleanup(
+                    stdout.write_all(&chunk[..n]),
+                    "forward onboarding output",
+                    false,
+                );
+                report_cleanup(stdout.flush(), "flush onboarding output", false);
                 buffer.extend_from_slice(&chunk[..n]);
                 // The code sits in the first few hundred bytes; a generous cap bounds memory
                 // without ever dropping it.
@@ -1847,7 +1963,13 @@ fn tee_pump(
             }
             Err(ref error) if error.kind() == io::ErrorKind::WouldBlock => break,
             Err(ref error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(error) => {
+                ceremony_warning(format_args!(
+                    "Onboarding output read failed ({})",
+                    io_diagnostic(&error)
+                ));
+                break;
+            }
         }
     }
 }
@@ -2211,7 +2333,11 @@ impl TemporaryFile {
                 }
             };
             if let Err(error) = file.write_all(bytes) {
-                let _ = fs::remove_file(&path);
+                report_cleanup(
+                    fs::remove_file(&path),
+                    "remove temporary release file",
+                    true,
+                );
                 return Err(format!("cannot write temporary release file: {error}"));
             }
             return Ok(Self { path });
@@ -2222,7 +2348,11 @@ impl TemporaryFile {
 
 impl Drop for TemporaryFile {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        report_cleanup(
+            fs::remove_file(&self.path),
+            "remove temporary release file",
+            true,
+        );
     }
 }
 
@@ -2534,10 +2664,14 @@ impl CeremonyIo for SystemIo {
                     thread::sleep(Duration::from_millis(10));
                 }
                 Ok(_) => {
-                    unsafe {
-                        libc::killpg(pgid, libc::SIGKILL);
+                    if unsafe { libc::killpg(pgid, libc::SIGKILL) } != 0 {
+                        report_cleanup(
+                            Err::<(), _>(io::Error::last_os_error()),
+                            "stop timed-out command",
+                            false,
+                        );
                     }
-                    let _ = child.wait();
+                    report_cleanup(child.wait(), "reap timed-out command", false);
                     let stdout = joined_pipe(stdout_reader, "stdout");
                     let stderr = joined_pipe(stderr_reader, "stderr");
                     return Err(ExecFailure {
@@ -3501,6 +3635,35 @@ fn target_from_probe(output: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn temporary_release_cleanup_preserves_the_os_diagnostic() {
+        const INNER: &str = "TIGHTBEAM_CLEANUP_DIAGNOSTIC_INNER";
+        if std::env::var_os(INNER).is_some() {
+            let staged = TemporaryFile::create("private-cleanup-path", "", b"fixture").unwrap();
+            let path = staged.path.clone();
+            fs::remove_file(&path).unwrap();
+            fs::create_dir(&path).unwrap();
+            drop(staged);
+            assert!(path.is_dir());
+            fs::remove_dir_all(path).unwrap();
+            return;
+        }
+
+        let result = ProcessCommand::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "ceremonies::tests::temporary_release_cleanup_preserves_the_os_diagnostic",
+                "--nocapture",
+            ])
+            .env(INNER, "1")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert!(stderr.contains("Could not remove temporary release file (IsADirectory:"));
+        assert!(!stderr.contains("private-cleanup-path"));
+    }
+
     // Synthetic sentinel only; it never names a real credential.
     const SENTINEL_KEY: &str = "sk-fixture-SENTINEL-0123456789abcdef";
 
@@ -4191,7 +4354,7 @@ mod tests {
         const STAGING: &str = "TIGHTBEAM_CODEX_SIGNAL_STAGING";
         const CANCEL: &str = "TIGHTBEAM_CODEX_SIGNAL_CANCEL";
 
-        if std::env::var_os(INNER).is_some() {
+        if let Ok(scenario) = std::env::var(INNER) {
             let marker = std::env::var(MARKER).expect("outer supplied marker");
             let staging = std::env::var(STAGING).expect("outer supplied staging path");
             let cancel = std::env::var(CANCEL).expect("outer supplied cancel marker");
@@ -4200,6 +4363,7 @@ mod tests {
                 token: "signal-fixture-token".to_owned(),
                 origin: crate::dispatch::Origin::Provisioned,
             };
+            let cancellations = std::cell::Cell::new(0);
             let result = onboard(
                 &Identity::User("signal-fixture".to_owned()),
                 "openai",
@@ -4208,9 +4372,8 @@ mod tests {
                 None,
                 None,
                 &endpoint,
-                |_, request, _| {
-                    let request: serde_json::Value =
-                        serde_json::from_str(&request.body_json).unwrap();
+                |endpoint, spec, deadline| {
+                    let request: serde_json::Value = serde_json::from_str(&spec.body_json).unwrap();
                     match request
                         .pointer("/params/phase")
                         .and_then(serde_json::Value::as_str)
@@ -4225,8 +4388,39 @@ mod tests {
                                 .pointer("/params/leaseId")
                                 .and_then(serde_json::Value::as_str)
                                 .expect("cancel must identify the lease from begin");
+                            assert!(
+                                deadline.is_some(),
+                                "cancellation uses the ceremony deadline"
+                            );
+                            cancellations.set(cancellations.get() + 1);
                             fs::write(&cancel, lease).unwrap();
-                            Err("cancel transport failed".to_owned())
+                            if scenario == "expired" {
+                                return dispatch::send_to_with_deadline(
+                                    endpoint,
+                                    spec,
+                                    Some(Instant::now() - Duration::from_secs(1)),
+                                );
+                            }
+                            let diagnostic = match scenario.as_str() {
+                                "transport" => serde_json::json!({"ok": false, "error": {
+                                    "code": "transport_failed", "kind": "ConnectionFailed",
+                                    "message": "private-cancellation-marker"
+                                }}),
+                                "gateway" => serde_json::json!({"ok": false, "httpStatus": 409,
+                                    "error": {"code": "lease_conflict",
+                                              "message": "private-cancellation-marker"}
+                                }),
+                                "unreadable" => serde_json::json!({"ok": false, "httpStatus": 200,
+                                    "error": {"code": "response_unreadable",
+                                              "message": "private-cancellation-marker"}
+                                }),
+                                "undecodable" => serde_json::json!({"ok": false, "httpStatus": 200,
+                                    "error": {"code": "response_undecodable",
+                                              "body": "private-cancellation-marker"}
+                                }),
+                                _ => panic!("unexpected cancellation scenario"),
+                            };
+                            Err(format!("private-cancellation-marker\n{diagnostic}"))
                         }
                         phase => panic!("unexpected onboarding phase: {phase:?}"),
                     }
@@ -4238,44 +4432,61 @@ mod tests {
                 error,
                 "codex device-code login was interrupted by signal 15"
             );
+            assert_eq!(cancellations.get(), 1);
             assert!(!std::path::Path::new(&staging).exists());
             assert!(std::path::Path::new(&marker).exists());
             return;
         }
 
-        let root = std::env::temp_dir().join(format!(
-            "tightbeam-codex-signal-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let marker = root.join("descendant.pid");
-        let staging = root.join("staging");
-        let cancel = root.join("cancel-entered");
-        let bin = root.join("bin");
-        fs::create_dir_all(&staging).unwrap();
-        fs::create_dir_all(&bin).unwrap();
-        let codex = bin.join("codex");
-        // Keep the owned group signalable through the graceful cleanup window.
-        // Otherwise the forwarded TERM can empty it before settle's TERM/KILL pass,
-        // which Darwin may report as EPERM.
-        fs::write(
-            &codex,
-            format!(
-                "#!/bin/sh\ntrap '' TERM\nsleep 300 & printf '%s' \"$!\" > '{}'\nwait\n",
-                marker.display()
+        for (scenario, expected) in [
+            ("transport", "(ConnectionFailed): gateway transport failed"),
+            ("gateway", "(HTTP): gateway returned status 409"),
+            (
+                "expired",
+                "(lease_expired): onboarding lease expired before cancellation was confirmed",
             ),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
-        let mut inner = ProcessCommand::new(std::env::current_exe().unwrap());
-        inner
+            (
+                "unreadable",
+                "(response_unreadable): could not read the gateway response",
+            ),
+            (
+                "undecodable",
+                "(response_undecodable): could not decode the gateway response",
+            ),
+        ] {
+            let root = std::env::temp_dir().join(format!(
+                "tightbeam-codex-signal-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let marker = root.join("descendant.pid");
+            let staging = root.join("staging");
+            let cancel = root.join("cancel-entered");
+            let bin = root.join("bin");
+            fs::create_dir_all(&staging).unwrap();
+            fs::create_dir_all(&bin).unwrap();
+            let codex = bin.join("codex");
+            // Keep the owned group signalable through the graceful cleanup window.
+            // Otherwise the forwarded TERM can empty it before settle's TERM/KILL pass,
+            // which Darwin may report as EPERM.
+            fs::write(
+                &codex,
+                format!(
+                    "#!/bin/sh\ntrap '' TERM\nsleep 300 & printf '%s' \"$!\" > '{}'\nwait\n",
+                    marker.display()
+                ),
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+            let mut inner = ProcessCommand::new(std::env::current_exe().unwrap());
+            inner
             .args([
                 "--exact",
                 "ceremonies::tests::term_during_codex_onboarding_cancels_its_exact_lease_and_keeps_the_interrupt",
                 "--nocapture",
             ])
-            .env(INNER, "1")
+            .env(INNER, scenario)
             .env(MARKER, &marker)
             .env(STAGING, &staging)
             .env(CANCEL, &cancel)
@@ -4284,87 +4495,92 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        let mut inner = inner.spawn().unwrap();
+            let mut inner = inner.spawn().unwrap();
 
-        let ready_by = Instant::now() + Duration::from_secs(5);
-        let grandchild_pid = loop {
-            assert!(
-                Instant::now() < ready_by,
-                "codex fixture did not publish a valid descendant PID before readiness deadline"
-            );
-            if let Ok(contents) = fs::read_to_string(&marker) {
-                if let Ok(pid) = contents.trim().parse::<libc::pid_t>() {
-                    if pid > 0 {
-                        assert!(
-                            Instant::now() < ready_by,
-                            "codex fixture did not publish a valid descendant PID before readiness deadline"
-                        );
-                        break pid;
+            let ready_by = Instant::now() + Duration::from_secs(5);
+            let grandchild_pid = loop {
+                assert!(
+                    Instant::now() < ready_by,
+                    "codex fixture did not publish a valid descendant PID before readiness deadline"
+                );
+                if let Ok(contents) = fs::read_to_string(&marker) {
+                    if let Ok(pid) = contents.trim().parse::<libc::pid_t>() {
+                        if pid > 0 {
+                            assert!(
+                                Instant::now() < ready_by,
+                                "codex fixture did not publish a valid descendant PID before readiness deadline"
+                            );
+                            break pid;
+                        }
                     }
                 }
-            }
-            thread::sleep(
-                Duration::from_millis(10).min(ready_by.saturating_duration_since(Instant::now())),
-            );
-        };
-        assert_eq!(
-            unsafe { libc::kill(inner.id() as libc::pid_t, libc::SIGTERM) },
-            0
-        );
-
-        let mut stderr = inner.stderr.take().unwrap();
-        let drain = thread::spawn(move || {
-            let mut discarded = Vec::new();
-            let _ = stderr.read_to_end(&mut discarded);
-            discarded
-        });
-        let exit_by = Instant::now() + Duration::from_secs(5);
-        let mut status = None;
-        while status.is_none() && Instant::now() < exit_by {
-            status = inner.try_wait().unwrap();
-            thread::sleep(Duration::from_millis(10));
-        }
-        let required_kill = status.is_none();
-        if required_kill {
+                thread::sleep(
+                    Duration::from_millis(10)
+                        .min(ready_by.saturating_duration_since(Instant::now())),
+                );
+            };
             assert_eq!(
-                unsafe { libc::kill(inner.id() as libc::pid_t, libc::SIGKILL) },
+                unsafe { libc::kill(inner.id() as libc::pid_t, libc::SIGTERM) },
                 0
             );
-            let _ = inner.wait();
-        }
-        let stderr = String::from_utf8_lossy(&drain.join().unwrap()).into_owned();
 
-        let mut alive = unsafe { libc::kill(grandchild_pid, 0) } == 0
-            || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
-        // Keep descendant cleanup inside the same five-second deadline used for the
-        // inner process; SIGKILL can complete just after its group leader is reaped.
-        while alive && Instant::now() < exit_by {
-            thread::sleep(Duration::from_millis(10));
-            alive = unsafe { libc::kill(grandchild_pid, 0) } == 0
+            let mut stderr = inner.stderr.take().unwrap();
+            let drain = thread::spawn(move || {
+                let mut discarded = Vec::new();
+                let _ = stderr.read_to_end(&mut discarded);
+                discarded
+            });
+            let exit_by = Instant::now() + Duration::from_secs(5);
+            let mut status = None;
+            while status.is_none() && Instant::now() < exit_by {
+                status = inner.try_wait().unwrap();
+                thread::sleep(Duration::from_millis(10));
+            }
+            let required_kill = status.is_none();
+            if required_kill {
+                assert_eq!(
+                    unsafe { libc::kill(inner.id() as libc::pid_t, libc::SIGKILL) },
+                    0
+                );
+                let _ = inner.wait();
+            }
+            let stderr = String::from_utf8_lossy(&drain.join().unwrap()).into_owned();
+
+            let mut alive = unsafe { libc::kill(grandchild_pid, 0) } == 0
                 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
-        }
-        let canceled_lease = fs::read_to_string(&cancel).ok();
-        let staging_survived = staging.exists();
-        let _ = fs::remove_dir_all(&root);
+            // Keep descendant cleanup inside the same five-second deadline used for the
+            // inner process; SIGKILL can complete just after its group leader is reaped.
+            while alive && Instant::now() < exit_by {
+                thread::sleep(Duration::from_millis(10));
+                alive = unsafe { libc::kill(grandchild_pid, 0) } == 0
+                    || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
+            }
+            let canceled_lease = fs::read_to_string(&cancel).ok();
+            let staging_survived = staging.exists();
+            let _ = fs::remove_dir_all(&root);
 
-        assert!(
-            !required_kill,
-            "TERM did not promptly exit codex onboarding; canceled_lease={canceled_lease:?}, \
+            assert!(
+                !required_kill,
+                "TERM did not promptly exit codex onboarding; canceled_lease={canceled_lease:?}, \
              staging={staging_survived}, descendant_alive={alive}"
-        );
-        assert!(
-            status
-                .expect("promptly exited inner test must have a status")
-                .success(),
-            "the inner interrupted-reason assertion failed; stderr={stderr:?}"
-        );
-        assert_eq!(
-            canceled_lease.as_deref(),
-            Some("signal-fixture-lease"),
-            "TERM did not cancel the lease returned by begin"
-        );
-        assert!(!alive, "codex descendant {grandchild_pid} survived TERM");
-        assert!(!staging_survived, "TERM left codex staging behind");
+            );
+            assert!(
+                status
+                    .expect("promptly exited inner test must have a status")
+                    .success(),
+                "the inner interrupted-reason assertion failed; stderr={stderr:?}"
+            );
+            assert_eq!(
+                canceled_lease.as_deref(),
+                Some("signal-fixture-lease"),
+                "TERM did not cancel the lease returned by begin"
+            );
+            assert!(!alive, "codex descendant {grandchild_pid} survived TERM");
+            assert!(!staging_survived, "TERM left codex staging behind");
+            assert!(stderr.contains(expected), "{stderr}");
+            assert!(!stderr.contains("private-cancellation-marker"));
+            assert!(!stderr.contains("signal-fixture-lease"));
+        }
     }
 
     /// A child that never reads the key it was handed used to own the lease.

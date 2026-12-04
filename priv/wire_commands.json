@@ -1,6 +1,17 @@
 {
   "version": 1,
   "commands": {
+    "artifact-content-tombstone": {
+      "surface": "cli",
+      "callers": ["session", "organization"],
+      "target": "none",
+      "effects": [],
+      "strict": true,
+      "params": {
+        "sha256": {"type": "string", "positional": 1, "required": true},
+        "reason": {"type": "string", "flag": "reason", "required": true}
+      }
+    },
     "decision-requests-catchup": {
       "surface": "server-only",
       "callers": ["session", "organization"],

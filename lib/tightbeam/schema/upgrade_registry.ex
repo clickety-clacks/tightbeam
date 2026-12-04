@@ -19,6 +19,7 @@ defmodule Tightbeam.Schema.UpgradeRegistry do
 
   @component_roots %{
     pending_recognition: :format_1,
+    harklight_briefing_storage: :request_key,
     command_execution_storage: :missing_objects,
     harness_process_storage: :missing_objects
   }
@@ -49,6 +50,18 @@ defmodule Tightbeam.Schema.UpgradeRegistry do
       previous_release:
         {:starts,
          "The previous release ignores the table. Its deletes of recognition rows cascade to their failure records; rows it fails keep the last record this build wrote."}
+    },
+    %{
+      id: :harklight_briefing_binding_key,
+      domain: :harklight_briefing_storage,
+      domain_reason: "The additive binding key retains the existing request primary key.",
+      predecessor: :request_key,
+      target: "harklight-briefing-binding-key/v1",
+      phase: :harklight_briefing_storage,
+      transformation: :apply_binding_key_upgrade,
+      previous_release:
+        {:starts,
+         "The previous release reads by requestId and can still upsert it. Its inserts receive the legacy binding key by default."}
     },
     %{
       id: :command_execution_storage_v1,

@@ -43,31 +43,65 @@ defmodule Tightbeam.DBObservationTest do
   end
 
   test "slow transactions retain only the five longest spans with callback attribution", %{db: db} do
+    alias Tightbeam.{ClockedDBObservation, DBObservationTestClock}
+
+    envelope = %{
+      operation: "db.transaction",
+      request_id: "int_scripted_span_clock",
+      enqueued_monotonic: 0
+    }
+
     assert {:ok, :done} =
              DB.transaction(db, fn txn ->
+               DBObservationTestClock.reset()
                assert [[7]] = DB.Txn.q(txn, "SELECT ?", [7])
 
-               for delay <- [10, 20, 30, 40, 50, 1_010] do
-                 DBObservation.sqlite("SELECT sleep_#{delay}", fn -> Process.sleep(delay) end)
-               end
+               assert {:reply, {:ok, _timing}, nil} =
+                        ClockedDBObservation.server(envelope, 5_000, fn ->
+                          ClockedDBObservation.sqlite("BEGIN", fn -> :ok end)
+
+                          ClockedDBObservation.callback(fn ->
+                            ClockedDBObservation.sqlite("SELECT ?", fn ->
+                              assert [[7]] = DB.Txn.q(txn, "SELECT ?", [7])
+                            end)
+
+                            # Deliberately unsorted: exercise insertion, sorting and eviction.
+                            for duration <- [30, 10, 50, 1_010, 20, 40] do
+                              ClockedDBObservation.sqlite("SELECT span_#{duration}", fn ->
+                                DBObservationTestClock.advance(duration)
+                              end)
+                            end
+                          end)
+
+                          ClockedDBObservation.sqlite("COMMIT", fn -> :ok end)
+                          {:reply, :ok, nil}
+                        end)
+
+               assert {:reply, {{:ok, [[1]]}, _timing}, nil} =
+                        ClockedDBObservation.server(envelope, 5_000, fn ->
+                          {:reply, {:ok, DB.Txn.q(txn, "SELECT 1")}, nil}
+                        end)
 
                :done
              end)
 
-    assert_receive {:diagnostic, %{event: "db_server_completed"} = record}, 2_000
+    assert_receive {:diagnostic,
+                    %{event: "db_server_completed", request_id: "int_scripted_span_clock"} =
+                      record}
+
     assert record.sql_count == 9
     assert length(record.top_sql) == 5
 
     assert Enum.map(record.top_sql, & &1.statement_id) ==
-             Enum.map([1_010, 50, 40, 30, 20], &DBObservation.statement_id("SELECT sleep_#{&1}"))
+             Enum.map([1_010, 50, 40, 30, 20], &DBObservation.statement_id("SELECT span_#{&1}"))
 
     assert Enum.all?(record.top_sql, & &1.in_callback)
 
-    assert Enum.map(record.top_sql, & &1.duration_ms) ==
-             Enum.sort(Enum.map(record.top_sql, & &1.duration_ms), :desc)
+    assert Enum.map(record.top_sql, & &1.duration_ms) == [1_010, 50, 40, 30, 20]
 
-    assert {:ok, [[1]]} = DB.query(db, "SELECT 1")
-    assert_receive {:diagnostic, %{event: "db_server_completed"} = next}
+    assert_receive {:diagnostic,
+                    %{event: "db_server_completed", request_id: "int_scripted_span_clock"} = next}
+
     refute Map.has_key?(next, :top_sql)
   end
 
