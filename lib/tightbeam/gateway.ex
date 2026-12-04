@@ -546,8 +546,8 @@ defmodule Tightbeam.Gateway do
   @doc false
   def native_claude_present_hook(db, machine) do
     fn ->
-      provider = Tightbeam.Harness.Claude.credential_provider()
-      file_credential_present(db, machine, provider, ModelCatalog, :native_claude)
+      {provider, wire} = Harness.native_claude_onboarding_identity()
+      file_credential_present(db, machine, provider, ModelCatalog, {:native_claude, wire})
     end
   end
 
@@ -565,12 +565,17 @@ defmodule Tightbeam.Gateway do
                    origin: "process:tightbeam"
                  })
 
-               if source == :native_claude do
-                 TerminalCredentialFailure.resolve_native_claude_in_txn(
-                   txn,
-                   machine,
-                   fact.fact_id
-                 )
+               case source do
+                 {:native_claude, wire} ->
+                   TerminalCredentialFailure.resolve_native_claude_in_txn(
+                     txn,
+                     machine,
+                     wire,
+                     fact.fact_id
+                   )
+
+                 :staged ->
+                   :ok
                end
 
                fact
@@ -3716,16 +3721,26 @@ defmodule Tightbeam.Gateway do
         unsupported = fn reason -> %{supported: false, reason: reason} end
         runtime_model = runtime_projection.model
 
+        retired_subscription? =
+          Harness.retired_subscription_catalog?(session.harness, catalog_health)
+
         current_efforts =
           case runtime_model &&
                  Enum.find(catalog, &ModelCatalog.names_same_model?(&1, runtime_model)) do
             nil ->
-              case runtime_model &&
-                     Tightbeam.KnownModels.Lookup.lookup(
-                       session.harness,
-                       runtime_model,
-                       catalog_health
-                     ) do
+              metadata =
+                cond do
+                  is_nil(runtime_model) ->
+                    nil
+
+                  retired_subscription? ->
+                    Tightbeam.KnownModels.Lookup.bundled(session.harness, runtime_model)
+
+                  true ->
+                    Tightbeam.KnownModels.Lookup.lookup(session.harness, runtime_model)
+                end
+
+              case metadata do
                 %{"efforts" => efforts} when is_list(efforts) -> efforts
                 _ -> nil
               end
@@ -3743,11 +3758,7 @@ defmodule Tightbeam.Gateway do
                     "current model is unknown"
 
                   is_nil(efforts) and
-                      (Tightbeam.FeatureFlags.known_models?() or
-                         Tightbeam.KnownModels.Lookup.retired_subscription?(
-                           session.harness,
-                           catalog_health
-                         )) ->
+                      (Tightbeam.FeatureFlags.known_models?() or retired_subscription?) ->
                     "current model effort tiers are unknown"
 
                   true ->

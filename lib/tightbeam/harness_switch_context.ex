@@ -1474,8 +1474,14 @@ defmodule Tightbeam.HarnessSwitchContext do
     end
   end
 
+  defp lookup_metadata(harness, model, health) do
+    if Harness.retired_subscription_catalog?(harness, health),
+      do: Lookup.bundled(harness, model),
+      else: Lookup.lookup(harness, model)
+  end
+
   defp known_capacity_entry(harness, model, health) do
-    case Lookup.lookup(harness, model, health) do
+    case lookup_metadata(harness, model, health) do
       nil ->
         nil
 
@@ -1613,7 +1619,7 @@ defmodule Tightbeam.HarnessSwitchContext do
              false <- match?({:unavailable, {:terminal_credential_failure, _}}, health),
              false <- health == {:unavailable, :terminal_credential_persistence_failed},
              %{"efforts" => efforts} = metadata when is_list(efforts) <-
-               Lookup.lookup(wire, model, health),
+               lookup_metadata(wire, model, health),
              true <- ModelCatalog.offers_effort?(%{efforts: efforts}, model.effort) do
           {:ok, %{entry: Map.put(metadata, :provider, harness.credential_provider())}}
         else

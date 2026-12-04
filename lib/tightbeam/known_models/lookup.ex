@@ -3,6 +3,8 @@ defmodule Tightbeam.KnownModels.Lookup do
 
   alias Tightbeam.Model
 
+  @max_bytes 1_048_576
+
   # These settings are read from the application config populated by the
   # startup flag registry. An unset or false value leaves metadata disabled.
   def enabled?, do: Application.get_env(:tightbeam, :known_models) == true
@@ -21,29 +23,54 @@ defmodule Tightbeam.KnownModels.Lookup do
     end
   end
 
-  def lookup(harness, %Model{} = model, health) do
-    if retired_subscription?(harness, health) do
-      shipped = :persistent_term.get({__MODULE__, :shipped}, :not_loaded)
+  def bundled(harness, %Model{} = model) do
+    catalog =
+      case :persistent_term.get({__MODULE__, :shipped}, :not_loaded) do
+        :not_loaded ->
+          with {:ok, bytes} <- File.read(asset_path()),
+               {:ok, rows} <- decode(bytes) do
+            put(:shipped, rows)
+            rows
+          else
+            _ -> %{}
+          end
 
-      catalog =
-        if shipped == :not_loaded do
-          catalog = Tightbeam.KnownModels.shipped_catalog()
-          put(:shipped, catalog)
-          catalog
-        else
+        shipped ->
           shipped
-        end
+      end
 
-      get_in(catalog, [harness, Model.to_ref(model)])
+    get_in(catalog, [harness, Model.to_ref(model)])
+  end
+
+  def asset_path, do: Application.app_dir(:tightbeam, "priv/known-models-v1.json")
+
+  @doc false
+  def decode(bytes) when is_binary(bytes) and byte_size(bytes) <= @max_bytes do
+    with {:ok, %{"version" => 1, "harnesses" => rows}} when is_map(rows) <- JSON.decode(bytes),
+         true <- Enum.all?(rows, &valid_harness?/1) do
+      {:ok, rows}
     else
-      lookup(harness, model)
+      _ -> {:error, :invalid_catalog}
     end
   end
 
-  def retired_subscription?(harness, health) do
-    harness == Tightbeam.Harness.Claude.wire_name() and
-      health == {:unavailable, :subscription_catalog_unavailable}
+  def decode(_bytes), do: {:error, :invalid_catalog}
+
+  defp valid_harness?({harness, entries}) when is_map(entries) do
+    is_binary(harness) and harness != "" and
+      Enum.all?(entries, fn {id, entry} -> id != "" and valid_entry?(entry) end)
   end
+
+  defp valid_harness?(_row), do: false
+
+  defp valid_entry?(%{"max_input_tokens" => limit, "efforts" => efforts}) do
+    (is_nil(limit) or (is_integer(limit) and limit > 0)) and
+      (is_nil(efforts) or
+         (is_list(efforts) and Enum.all?(efforts, &(is_binary(&1) and &1 != "")) and
+            Enum.uniq(efforts) == efforts))
+  end
+
+  defp valid_entry?(_entry), do: false
 
   def put(source, catalog), do: :persistent_term.put({__MODULE__, source}, catalog)
 
