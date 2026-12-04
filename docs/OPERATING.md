@@ -89,7 +89,15 @@ budget. Startup counts each blob reference by its target size. A dangling link
 counts only the link's own size and does not prevent startup.
 
 Tombstoning atomically replaces the primary symlink with a regular tombstone
-file. It never writes through the link or removes the secondary target. After
-replacement, only the marker counts toward the store's budget; the secondary
-file is no longer referenced by that primary path. This setting provides read
+file, then removes the secondary target only after rechecking that it is a
+regular file inside a configured root and its hash matches. It never writes
+through the link. If secondary cleanup fails, the marker remains and the error
+reports the secondary path and cause; repeated tombstone calls preserve that
+marker without retrying cleanup. After replacement, only the marker counts
+toward the store's budget. This setting provides read
 support and does not move files automatically or impose a size threshold.
+
+Re-capturing identical relocated content deduplicates against the verified target:
+the symlink and secondary file remain unchanged, even if that file is read-only.
+If a relocated target has changed or contains a tombstone, re-capture reports
+`relocated_blob_content_changed` and preserves both the link and the target.

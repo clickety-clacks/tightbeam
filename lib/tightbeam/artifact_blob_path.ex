@@ -3,14 +3,14 @@ defmodule Tightbeam.ArtifactBlobPath do
 
   def resolve(path, roots) do
     case File.lstat(path) do
-      {:ok, %{type: :symlink}} when roots != [] -> resolve_link(path, roots)
+      {:ok, %{type: :symlink}} when roots != [] -> secondary_target(path, roots)
       {:ok, %{type: :symlink}} -> {:error, :archive_home_not_a_regular_file}
       {:ok, _} -> {:ok, path}
       error -> error
     end
   end
 
-  defp resolve_link(path, roots) do
+  def secondary_target(path, roots) do
     with {:ok, target} <- realpath(path),
          {:ok, %{type: :regular}} <- File.stat(target),
          true <- Enum.any?(roots, &inside?(target, &1)) do

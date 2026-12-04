@@ -178,7 +178,7 @@ defmodule Tightbeam.ArtifactBlobStore do
         {:error, {:tombstoned, metadata}} ->
           {:reply, {:ok, metadata}, state}
 
-        {:ok, %{sha256: ^digest, size: size}} ->
+        {:ok, %{sha256: ^digest, size: size, home: home}} ->
           metadata = %{
             "who" => who,
             "when" => state.clock.(),
@@ -190,7 +190,15 @@ defmodule Tightbeam.ArtifactBlobStore do
           case ArtifactBlobTombstone.write(path, metadata) do
             :ok ->
               marker_size = File.stat!(path).size
-              {:reply, {:ok, metadata}, %{state | used: state.used - size + marker_size}}
+              state = %{state | used: state.used - size + marker_size}
+
+              case remove_secondary(path, home, digest, state.secondary_roots) do
+                :ok ->
+                  {:reply, {:ok, metadata}, state}
+
+                {:error, reason} ->
+                  {:reply, {:error, {:tombstoned_secondary_cleanup_failed, home, reason}}, state}
+              end
 
             error ->
               {:reply, error, state}
@@ -210,6 +218,19 @@ defmodule Tightbeam.ArtifactBlobStore do
   def handle_call(:capacity, _from, state) do
     result = measure_capacity(state)
     {:reply, result, observe_recovery(state, result)}
+  end
+
+  defp remove_secondary(path, path, _digest, _roots), do: :ok
+
+  defp remove_secondary(_path, home, digest, roots) do
+    with {:ok, target} <- Tightbeam.ArtifactBlobPath.secondary_target(home, roots),
+         {:ok, %{sha256: ^digest}} <- ArtifactArchive.read_local(target, 0),
+         :ok <- File.rm(target) do
+      :ok
+    else
+      {:ok, _mismatched} -> {:error, :blob_hash_mismatch}
+      error -> error
+    end
   end
 
   @impl true
@@ -285,20 +306,15 @@ defmodule Tightbeam.ArtifactBlobStore do
             {{:ok, pin(entry, digest)}, state, entry}
 
           {:ok, _different} ->
-            if entry.out_of_space,
-              do: no_capacity(state, entry, digest),
-              else: publish(state, entry, digest, :replace)
+            finish_replacement(state, entry, digest, :replace)
 
           {:error, {:tombstoned, _metadata}} ->
-            if entry.out_of_space,
-              do: no_capacity(state, entry, digest),
-              else:
-                publish(
-                  state,
-                  entry,
-                  digest,
-                  {:restore, File.stat!(blob_path(state.root, digest)).size}
-                )
+            finish_replacement(
+              state,
+              entry,
+              digest,
+              {:restore, File.stat!(blob_path(state.root, digest)).size}
+            )
 
           {:error, :enoent} ->
             if entry.out_of_space,
@@ -308,6 +324,19 @@ defmodule Tightbeam.ArtifactBlobStore do
           {:error, reason} ->
             {{:error, reason}, state, entry}
         end
+    end
+  end
+
+  defp finish_replacement(state, entry, digest, mode) do
+    case File.lstat(blob_path(state.root, digest)) do
+      {:ok, %{type: :symlink}} ->
+        # Re-capture must neither overwrite the secondary file nor break its link.
+        {{:error, :relocated_blob_content_changed}, state, entry}
+
+      _ ->
+        if entry.out_of_space,
+          do: no_capacity(state, entry, digest),
+          else: publish(state, entry, digest, mode)
     end
   end
 

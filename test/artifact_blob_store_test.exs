@@ -347,7 +347,7 @@ defmodule Tightbeam.ArtifactBlobStoreTest do
   end
 
   @tag budget_bytes: 4096
-  test "relocated blob reads, hashes, restart accounting and tombstoning keep secondary bytes intact",
+  test "relocated capture preserves read-only targets and tombstoning frees secondary bytes",
        ctx do
     {:ok, upload} = Store.begin_upload(ctx.store)
     :ok = Store.append(ctx.store, upload, "four")
@@ -391,15 +391,33 @@ defmodule Tightbeam.ArtifactBlobStoreTest do
       )
 
     assert {:ok, %{used_bytes: 4}} = Store.capacity(store)
-    # Capture can deduplicate against the relocated copy.
+    File.chmod!(target, 0o400)
+    link = File.read_link!(path)
+    # Capture can deduplicate without writing through or replacing the link.
     {:ok, duplicate} = Store.begin_upload(store)
     :ok = Store.append(store, duplicate, "four")
     assert {:ok, %{sha256: ^sha}} = Store.finish(store, duplicate)
     assert {:ok, %{type: :symlink}} = File.lstat(path)
+    assert File.read_link!(path) == link
+    assert File.read!(target) == "four"
+    assert {:ok, %{used_bytes: 4, staged_bytes: 0}} = Store.capacity(store)
+    File.chmod!(target, 0o600)
+    File.write!(target, "bad!")
+    {:ok, changed} = Store.begin_upload(store)
+    :ok = Store.append(store, changed, "four")
+    assert {:error, :relocated_blob_content_changed} = Store.finish(store, changed)
+    assert File.read_link!(path) == link
+    assert File.read!(target) == "bad!"
+    # Tombstoning must not remove a secondary target whose hash changed.
+    assert {:error, :blob_hash_mismatch} = Store.tombstone(store, sha, "fixture", "retired")
+    assert File.read_link!(path) == link
+    assert File.read!(target) == "bad!"
+    File.write!(target, "four")
     {:ok, marker} = Store.tombstone(store, sha, "fixture", "retired")
     assert {:ok, %{type: :regular, size: size}} = File.lstat(path)
     assert {:error, {:tombstoned, ^marker}} = Store.inspect_blob(ctx.root, sha, 4, roots)
-    assert File.read!(target) == "four"
+    refute File.exists?(target)
+    assert {:ok, ^marker} = Store.tombstone(store, sha, "fixture", "retired")
     assert {:ok, %{used_bytes: ^size}} = Store.capacity(store)
   end
 
