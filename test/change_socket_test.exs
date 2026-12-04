@@ -761,6 +761,21 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
         model: Model.new("fable")
       })
 
+    assert {:ok, _} =
+             DB.query(
+               ctx.db,
+               "INSERT INTO work_items(id,title,ownerUserId,createdByUser,createdAt) " <>
+                 "VALUES ('wi_dialog','Dialog','carla','carla',1)"
+             )
+
+    assert {:ok, _} =
+             DB.query(
+               ctx.db,
+               "INSERT INTO assignments(id,subject,holderKey,openedByUser,openedAt,workItemId) " <>
+                 "VALUES ('asg_dialog','Dialog',?1,'carla',1,'wi_dialog')",
+               [target.session_key]
+             )
+
     assert {:ok, queued_seq} =
              Ledger.enqueue(ctx.db, %{
                session_key: target.session_key,
@@ -773,8 +788,8 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
              DB.query(
                ctx.db,
                "INSERT INTO turns " <>
-                 "(sessionKey, messageId, origin, prompt, status, createdAt, startedAt) " <>
-                 "VALUES (?1, ?2, ?3, ?4, 'running', ?5, ?6)",
+                 "(sessionKey, messageId, origin, prompt, status, createdAt, startedAt, assignmentId) " <>
+                 "VALUES (?1, ?2, ?3, ?4, 'running', ?5, ?6, 'asg_dialog')",
                [target.session_key, "target-message", "user:carla", "active prompt", 1, 1]
              )
 
@@ -813,6 +828,9 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
     assert_receive {:firehose_notice, notice}
     assert notice["class"] == "turn.started"
     assert notice["refs"]["sessionKey"] == target.session_key
+    assert notice["refs"]["assignmentId"] == "asg_dialog"
+    assert notice["refs"]["workItemId"] == "wi_dialog"
+    assert notice["payload"]["jobRef"] == nil
 
     assert {:push, {:text, turn_event}, state} =
              ChangeSocket.handle_info({:firehose_notice, notice}, state)

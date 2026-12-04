@@ -982,11 +982,7 @@ defmodule Tightbeam.Harness.Support do
         "/vector/home",
         transport: transport,
         timeout_ms: timeout_ms,
-        # The five liveness cases are about the RESULT MAPPING (live/dead/
-        # unknown/bounded/cleaned-up), which is kind-independent, so they run on
-        # one kind. The api-key routes are exercised where their oracle is a
-        # recorded vendor response, in credential_kinds_test.exs.
-        credential_kind: :subscription
+        credential_kind: Map.get(profile, :credential_live_kind, :subscription)
       )
 
     elapsed = System.monotonic_time(:millisecond) - started

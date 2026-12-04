@@ -145,7 +145,12 @@ defmodule Tightbeam.ArtifactContent do
   defp fetch_visible(_db, %{custody: "pinned"} = row, config) do
     limit = ArtifactArchive.inline_limit(config)
 
-    case ArtifactBlobStore.inspect_blob(config.artifact_blob_root, row.content_sha256, limit) do
+    case ArtifactBlobStore.inspect_blob(
+           config.artifact_blob_root,
+           row.content_sha256,
+           limit,
+           Map.get(config, :artifact_blob_secondary_roots, ArtifactBlobStore.secondary_roots())
+         ) do
       {:ok, blob} ->
         result = content_result(row, blob.sha256, blob.size, blob.bytes, "pinned_copy")
 
@@ -157,6 +162,9 @@ defmodule Tightbeam.ArtifactContent do
         else
           result
         end
+
+      {:error, {:tombstoned, metadata}} ->
+        Tightbeam.ArtifactBlobTombstone.notice(metadata)
 
       {:error, reason} ->
         %{

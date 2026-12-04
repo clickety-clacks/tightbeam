@@ -34,10 +34,10 @@ defmodule Tightbeam.ModelCatalogRotationE2ETest do
     %{base_dir: base_dir}
   end
 
-  test "E2E: a public catalog route reads the authoritative home without importing a stale legacy credential",
+  test "E2E: a public API-key catalog route reads the authoritative home without importing a stale legacy credential",
        ctx do
-    stale = ~s({"claudeAiOauth":{"accessToken":"fixture-token-STALE"}})
-    rotated = ~s({"claudeAiOauth":{"accessToken":"fixture-token-ROTATED"}})
+    stale = "fixture-key-STALE"
+    rotated = "fixture-key-ROTATED"
 
     store = Path.join([ctx.base_dir, "auth", "claude", ".credentials.json"])
 
@@ -54,7 +54,7 @@ defmodule Tightbeam.ModelCatalogRotationE2ETest do
       metadata,
       JSON.encode!(%{
         provider: "anthropic",
-        kind: "subscription",
+        kind: "api_key",
         onboarded: true,
         terminal: false,
         expires_at: System.system_time(:second) + 3_600
@@ -72,17 +72,18 @@ defmodule Tightbeam.ModelCatalogRotationE2ETest do
 
     fetch = fn
       "/v1/models?limit=100", headers ->
-        token = bearer(headers)
-        send(owner, {:catalog_token, token})
+        {~c"x-api-key", raw} = List.keyfind(headers, ~c"x-api-key", 0)
+        key = to_string(raw)
+        send(owner, {:catalog_key, key})
 
-        case token do
-          "fixture-token-ROTATED" ->
+        case key do
+          "fixture-key-ROTATED" ->
             {:ok, model_list}
 
-          "fixture-token-STALE" ->
+          "fixture-key-STALE" ->
             {:error,
              {:http_status, 401,
-              ~s({"type":"error","error":{"type":"authentication_error","message":"OAuth access token has been revoked."}})}}
+              ~s({"type":"error","error":{"type":"authentication_error","message":"Invalid API key."}})}}
         end
 
       "/v1/models/claude-haiku-4-5-20251001", _headers ->
@@ -104,9 +105,9 @@ defmodule Tightbeam.ModelCatalogRotationE2ETest do
       )
     end)
 
-    refute_receive {:catalog_token, "fixture-token-STALE"}
-    assert_receive {:catalog_token, "fixture-token-ROTATED"}
-    refute_receive {:catalog_token, _}
+    refute_receive {:catalog_key, "fixture-key-STALE"}
+    assert_receive {:catalog_key, "fixture-key-ROTATED"}
+    refute_receive {:catalog_key, _}
 
     assert File.read!(store) == stale
     assert File.read!(home) == rotated
@@ -118,11 +119,6 @@ defmodule Tightbeam.ModelCatalogRotationE2ETest do
                "claude",
                Model.new("claude-sonnet-5", effort: "medium")
              )
-  end
-
-  defp bearer(headers) do
-    {~c"authorization", raw} = List.keyfind(headers, ~c"authorization", 0)
-    raw |> to_string() |> String.replace_prefix("Bearer ", "")
   end
 
   defp fixture_body(name) do
