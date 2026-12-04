@@ -1225,7 +1225,10 @@ defmodule Tightbeam.Ledger do
 
   defp put_claim_account(turn, _route), do: turn
 
-  @doc "Cancel one queued turn through the normal terminal publication seam."
+  @doc """
+  Cancel one queued turn. A winning cancel hands the turn to the lane
+  manager's terminal publication at commit.
+  """
   @spec cancel_queued_in_txn(Txn.t(), integer(), String.t()) :: boolean()
   def cancel_queued_in_txn(%Txn{} = txn, seq, reason)
       when is_integer(seq) and is_binary(reason) do
@@ -1240,6 +1243,8 @@ defmodule Tightbeam.Ledger do
     won = Txn.changes(txn) == 1
 
     if won do
+      Tightbeam.LaneManager.publish_terminals_in_txn(txn, [seq])
+
       end_turns_in_txn(
         txn,
         [seq],
