@@ -368,7 +368,7 @@ defmodule Tightbeam.Productions.Bubble do
 
     try do
       delivery =
-        Gateway.deliver_prompt_in_txn(
+        Tightbeam.Delivery.deliver_prompt_in_txn(
           txn,
           recipient,
           "process:tightbeam",
