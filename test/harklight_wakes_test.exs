@@ -8731,16 +8731,16 @@ defmodule Tightbeam.HarklightWakesTest do
              ])
 
     listener = fn manager, handle, _vendor ->
-      send(parent, :retry_listener_attempted)
-      GenServer.call(manager, {:finished, handle, "scripted_feed_failure"})
+      :ok = GenServer.call(manager, {:finished, handle, "scripted_feed_failure"})
+      send(parent, :retry_listener_failed)
     end
 
     manager =
       start_supervised!({HarklightWakes, db: db, listener: listener, retry_delays: []})
 
-    assert eventually(fn ->
-             Process.info(manager, :message_queue_len) == {:message_queue_len, 0}
-           end)
+    # An empty mailbox does not mean the asynchronous restore read has finished.
+    # Keep the row complete until restore settles, so only manual retry starts it.
+    await_manager_state(manager, &is_nil(&1.restore_task))
 
     assert {:ok, _} =
              DB.query(
@@ -8750,17 +8750,17 @@ defmodule Tightbeam.HarklightWakesTest do
              )
 
     result = HarklightWakes.retry_command(db, %{params: %{handle: @handle}})
-    assert_receive :retry_listener_attempted
+    assert_receive :retry_listener_failed, @manager_event_bound_ms
     assert %{selector: "session", counts: %{failed: 1}, results: [handle_result]} = result
     assert handle_result.outcome == "failed"
     assert handle_result.reason == "scripted_feed_failure"
 
-    assert eventually(fn ->
-             state = :sys.get_state(manager)
-             state.workers == %{} and state.retry_timers == %{} and state.gone_tasks == %{}
-           end)
+    await_manager_state(manager, fn state ->
+      state.workers == %{} and state.retry_timers == %{} and state.gone_tasks == %{}
+    end)
 
     assert :sys.get_state(manager).manual_starts == MapSet.new()
+    refute_received :retry_listener_failed
 
     assert {:ok, [["unavailable", "scripted_feed_failure"]]} =
              DB.query(db, "SELECT state,lastError FROM harklight_wake_handles WHERE handle=?1", [
