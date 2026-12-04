@@ -49,7 +49,7 @@ defmodule Tightbeam.RowReactions do
         "operation" => operation,
         "at" => source[:at] || after_row["createdAt"],
         "generation" => source[:generation] || source.id,
-        "source" => stringify(Map.take(source, [:kind, :id])),
+        "source" => stringify(Map.take(source, [:kind, :id, :requestId])),
         "principal" => observation_principal(source[:principal]),
         "before" =>
           Map.merge(before || %{}, %{
@@ -573,7 +573,11 @@ defmodule Tightbeam.RowReactions do
         Snapshot.subtree_facts(txn, event, Snapshot.current(txn, event, %{}))
       )
 
-    actions = Store.admit(txn, event, facts)
+    actions =
+      if event["kind"] == "work_item_state_change",
+        do: Store.admit_captured(txn, event, facts),
+        else: Store.admit(txn, event, facts)
+
     Enum.each(actions, &execute_action(txn, event, &1, event["at"]))
     Store.actions(txn, event["org"], event["id"])
   end
@@ -832,6 +836,9 @@ defmodule Tightbeam.RowReactions do
     end
   end
 
+  defp execute_action(_txn, _event, %{"plan" => %{"evaluation_failed" => true}}, _at),
+    do: :ok
+
   defp execute_action(txn, event, action, at) do
     case action["plan"]["kind"] do
       "assign" ->
@@ -932,7 +939,8 @@ defmodule Tightbeam.RowReactions do
     try do
       for action <- Store.actions(txn, event["org"], event["id"]),
           action["status"] == "pending",
-          action["plan"]["family"] == "harness-recovery",
+          event["kind"] == "work_item_state_change" or
+            action["plan"]["family"] == "harness-recovery",
           do: record_recovery_failure(txn, action, at, message)
     rescue
       error ->

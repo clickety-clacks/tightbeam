@@ -342,6 +342,9 @@ defmodule Tightbeam.DBObservation do
   def audit_active?, do: is_map(get_in(Process.get(@key, %{}), [:dispatch_audit]))
 
   @doc false
+  def envelope, do: get_in(Process.get(@key, %{}), [:envelope])
+
+  @doc false
   # Remembers the id of the audit row a handler wrote in its own transaction,
   # so the dispatcher completes that row instead of writing a second one.
   def audit_recorded(verb, event_id) do

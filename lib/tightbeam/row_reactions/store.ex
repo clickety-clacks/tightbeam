@@ -124,6 +124,80 @@ defmodule Tightbeam.RowReactions.Store do
     actions(txn, event["org"], event["id"])
   end
 
+  # Captured source writes must commit even when one installed rule evaluates
+  # badly. Keep the event and evaluate each existing effect under its own
+  # savepoint, retaining a pending action with failure evidence for recovery.
+  def admit_captured(txn, event, facts) do
+    if is_nil(event(txn, event["org"], event["id"])) do
+      put_event(txn, event, Map.delete(facts, Tightbeam.RowReactions.Plan.subtree_facts_key()))
+
+      for rail <- Rules.reaction_rails(txn),
+          rail.mode == :event,
+          event["kind"] in rail.events,
+          effect <- rail.effects do
+        admit_captured_candidate(txn, event, facts, rail, effect)
+      end
+
+      actions(txn, event["org"], event["id"])
+    else
+      admit(txn, event, facts)
+    end
+  end
+
+  defp admit_captured_candidate(txn, event, facts, rail, effect) do
+    checkpoint = Txn.handoff_checkpoint(txn)
+    :ok = Txn.exec(txn, "SAVEPOINT capture_candidate")
+
+    try do
+      for plan <-
+            Tightbeam.RowReactions.Plan.evaluate(
+              [%{rail | effects: [effect]}],
+              event,
+              Map.put(facts, "original", facts)
+            ),
+          plan.selected,
+          plan.kind != "assign" or Tightbeam.FeatureFlags.row_reaction_assign_writer?(),
+          do: insert(txn, plan, "pending", nil, event["at"])
+
+      :ok = Txn.exec(txn, "RELEASE capture_candidate")
+    rescue
+      error ->
+        :ok = Txn.exec(txn, "ROLLBACK TO capture_candidate")
+        :ok = Txn.exec(txn, "RELEASE capture_candidate")
+        :ok = Txn.restore_handoffs(txn, checkpoint)
+
+        if effect["kind"] != "assign" or Tightbeam.FeatureFlags.row_reaction_assign_writer?() do
+          identity = [event["org"], rail.family, event["id"], effect["slot"]]
+
+          plan = %{
+            identity: identity,
+            family: rail.family,
+            source_event_id: event["id"],
+            slot: effect["slot"],
+            rule: rail.name,
+            provenance: rail.provenance,
+            kind: effect["kind"],
+            scope_role: Map.get(rail, :scope_role),
+            selected: true,
+            evaluation_failed: true,
+            value: nil,
+            withdraw: nil
+          }
+
+          insert(txn, plan, "pending", nil, event["at"])
+
+          record(
+            txn,
+            %{"id" => id(identity), "result" => nil},
+            "pending",
+            nil,
+            event["at"],
+            Exception.message(error)
+          )
+        end
+    end
+  end
+
   def adopt(txn, event, facts, plan, status, result, at) do
     if is_nil(event(txn, event["org"], event["id"])), do: put_event(txn, event, facts)
     insert(txn, plan, status, result, at)
@@ -188,53 +262,118 @@ defmodule Tightbeam.RowReactions.Store do
           into: %{},
           do: {identity, recipient}
 
-    plans =
-      Rules.reaction_plans(
-        txn,
-        event,
-        Map.put(current, "original", original),
-        audience_overrides
-      )
-      |> Map.new(&{id(&1.identity), &1})
+    {plans, evaluation_errors} =
+      if event["kind"] == "work_item_state_change" do
+        captured_plan_results(
+          txn,
+          event,
+          Map.put(current, "original", original),
+          audience_overrides
+        )
+      else
+        {Rules.reaction_plans(
+           txn,
+           event,
+           Map.put(current, "original", original),
+           audience_overrides
+         )
+         |> Map.new(&{id(&1.identity), &1}), %{}}
+      end
 
     for action <- existing, action["status"] == "pending" do
-      case Map.get(plans, action["id"]) do
-        %{selected: true} = plan ->
-          cond do
-            plan.kind != action["plan"]["kind"] and
-                (plan.kind == "assign" or action["plan"]["kind"] == "assign") ->
-              # A slot cannot retroactively gain or lose a command effect.
-              # Existing notice-to-cancellation edits retain their behavior.
-              cancel_unplanned(txn, action, plan, at)
+      case Map.fetch(evaluation_errors, action["id"]) do
+        {:ok, message} ->
+          failed_plan = Map.put(action["plan"], "evaluation_failed", true)
 
-            action["plan"]["kind"] == "assign" ->
-              # A command action keeps the invocation and revision accepted at
-              # its source commit. Current law can withdraw it, but cannot
-              # silently change what that accepted action will dispatch.
-              if plan.provenance != action["plan"]["provenance"],
-                do: cancel_unplanned(txn, action, plan, at)
+          Txn.q(txn, "UPDATE row_reaction_actions SET plan=?2 WHERE id=?1", [
+            action["id"],
+            JSON.encode!(failed_plan)
+          ])
 
-            true ->
-              Txn.q(
-                txn,
-                "UPDATE row_reaction_actions SET plan=?2,payloadDigest=?3,updatedAt=?4 WHERE id=?1 AND status='pending'",
-                [action["id"], JSON.encode!(plan), digest(plan.value), at]
-              )
-          end
+          record(txn, action, "pending", action["result"], at, message)
 
-        nil ->
-          if hold_for_unloaded_rail?(action) do
-            hold_unloaded_rail(txn, action, at)
-          else
-            cancel_unplanned(txn, action, nil, at)
-          end
-
-        plan ->
-          cancel_unplanned(txn, action, plan, at)
+        :error ->
+          reconcile_selected_plan(txn, action, Map.get(plans, action["id"]), at)
       end
     end
 
     actions(txn, event["org"], event["id"])
+  end
+
+  defp reconcile_selected_plan(txn, action, plan, at) do
+    case plan do
+      %{selected: true} = plan ->
+        cond do
+          plan.kind != action["plan"]["kind"] and
+              (plan.kind == "assign" or action["plan"]["kind"] == "assign") ->
+            # A slot cannot retroactively gain or lose a command effect.
+            # Existing notice-to-cancellation edits retain their behavior.
+            cancel_unplanned(txn, action, plan, at)
+
+          action["plan"]["kind"] == "assign" ->
+            # A command action keeps the invocation and revision accepted at
+            # its source commit. Current law can withdraw it, but cannot
+            # silently change what that accepted action will dispatch.
+            cond do
+              plan.provenance != action["plan"]["provenance"] ->
+                cancel_unplanned(txn, action, plan, at)
+
+              action["plan"]["evaluation_failed"] == true ->
+                # The failed candidate never acquired an invocation to freeze.
+                Txn.q(
+                  txn,
+                  "UPDATE row_reaction_actions SET plan=?2,payloadDigest=?3,updatedAt=?4 WHERE id=?1 AND status='pending'",
+                  [action["id"], JSON.encode!(plan), digest(plan.value), at]
+                )
+
+              true ->
+                :ok
+            end
+
+          true ->
+            Txn.q(
+              txn,
+              "UPDATE row_reaction_actions SET plan=?2,payloadDigest=?3,updatedAt=?4 WHERE id=?1 AND status='pending'",
+              [action["id"], JSON.encode!(plan), digest(plan.value), at]
+            )
+        end
+
+      nil ->
+        if hold_for_unloaded_rail?(action) do
+          hold_unloaded_rail(txn, action, at)
+        else
+          cancel_unplanned(txn, action, nil, at)
+        end
+
+      plan ->
+        cancel_unplanned(txn, action, plan, at)
+    end
+  end
+
+  defp captured_plan_results(txn, event, facts, audience_overrides) do
+    for rail <- Rules.reaction_rails(txn),
+        rail.mode == :event,
+        event["kind"] in rail.events,
+        effect <- rail.effects,
+        reduce: {%{}, %{}} do
+      {plans, errors} ->
+        identity = [event["org"], rail.family, event["id"], effect["slot"]]
+        action_id = id(identity)
+
+        try do
+          [plan] =
+            Tightbeam.RowReactions.Plan.evaluate(
+              [%{rail | effects: [effect]}],
+              event,
+              facts,
+              audience_overrides
+            )
+
+          {Map.put(plans, action_id, plan), errors}
+        rescue
+          error -> {plans, Map.put(errors, action_id, Exception.message(error))}
+        end
+    end
   end
 
   # Adopted legacy work-item pointers predate the rails that now own them. While

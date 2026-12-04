@@ -5,6 +5,7 @@ defmodule Tightbeam.RowReactions.Capture do
   alias Tightbeam.DB.Txn
 
   @stage "capture_work_item_state"
+  @gate "capture_work_item_state_gate"
 
   # TEMP schema objects live only on the one SQLite writer connection. They
   # participate in its statements and savepoints; no second durable log exists.
@@ -25,10 +26,17 @@ defmodule Tightbeam.RowReactions.Capture do
              :ok =
                Txn.exec(
                  txn,
+                 "CREATE TEMP TABLE IF NOT EXISTS #{@gate} (active INTEGER PRIMARY KEY CHECK(active=1))"
+               )
+
+             :ok =
+               Txn.exec(
+                 txn,
                  """
                    CREATE TEMP TRIGGER IF NOT EXISTS capture_work_item_state_update
                    AFTER UPDATE OF #{descriptor.after} ON main.#{descriptor.table}
                    WHEN OLD.#{descriptor.before} IS NOT NEW.#{descriptor.after}
+                     AND EXISTS(SELECT 1 FROM #{@gate})
                    BEGIN
                      INSERT INTO #{@stage}(workItemId,beforeState,afterState)
                      VALUES(NEW.#{hd(descriptor.key_parts)},OLD.#{descriptor.before},NEW.#{descriptor.after});
@@ -44,6 +52,14 @@ defmodule Tightbeam.RowReactions.Capture do
     else
       :ok
     end
+  end
+
+  # The marker is inserted only after a managed BEGIN and removed before its
+  # COMMIT. Autocommit DB.query/execute and reference-fence commits cannot leave
+  # a TEMP row for a later transaction to misattribute or combine.
+  def begin_in_txn(txn) do
+    if stage_ready?(txn), do: :ok = Txn.exec(txn, "INSERT INTO temp.#{@gate}(active) VALUES(1)")
+    :ok
   end
 
   # An explicit WorkItems observation and the trigger describe one occurrence.
@@ -78,7 +94,7 @@ defmodule Tightbeam.RowReactions.Capture do
 
   # Called by the DB owner's composed adapter before COMMIT. An exception here
   # rolls back the source update and discards its post-commit handoffs.
-  def drain_in_txn(txn) do
+  def drain_in_txn(txn, envelope) do
     if stage_ready?(txn) do
       rows =
         Txn.q(
@@ -104,8 +120,9 @@ defmodule Tightbeam.RowReactions.Capture do
             %{
               kind: "row_capture",
               id: occurrence,
+              requestId: envelope && envelope[:request_id],
               at: System.system_time(:millisecond),
-              principal: {:process, "tightbeam"},
+              principal: source_principal(envelope),
               before: %{"state" => before_state},
               after: %{"state" => after_state}
             },
@@ -115,6 +132,7 @@ defmodule Tightbeam.RowReactions.Capture do
       end)
 
       if rows != [], do: :ok = Txn.exec(txn, "DELETE FROM temp.#{@stage}")
+      :ok = Txn.exec(txn, "DELETE FROM temp.#{@gate}")
     end
 
     :ok
@@ -125,4 +143,14 @@ defmodule Tightbeam.RowReactions.Capture do
       [1]
     ]
   end
+
+  defp source_principal(%{principal_kind: kind, principal_ref: ref})
+       when kind in ["user", "session", "process"] and is_binary(ref) do
+    case String.split(ref, ":", parts: 2) do
+      [^kind, id] when id != "" -> {String.to_existing_atom(kind), id}
+      _ -> {:process, "tightbeam"}
+    end
+  end
+
+  defp source_principal(_), do: {:process, "tightbeam"}
 end
