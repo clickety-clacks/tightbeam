@@ -4582,9 +4582,15 @@ defmodule Tightbeam.Escalation do
       end
 
     notification_count =
-      if epoch == :post_activation,
-        do: terminal_notification_count_in_txn(txn, request, custody_history?),
-        else: 0
+      if epoch == :post_activation do
+        # The predecessor census runs before the message tables are installed.
+        prompt_sql =
+          if is_nil(event_counts), do: Tightbeam.WakeMessages.prompt_sql(), else: "wakes.prompt"
+
+        terminal_notification_count_in_txn(txn, request, custody_history?, prompt_sql)
+      else
+        0
+      end
 
     process_request? = coordinator_request?(request)
 
@@ -4848,7 +4854,8 @@ defmodule Tightbeam.Escalation do
   defp terminal_notification_count_in_txn(
          txn,
          %{raiser_id: @coordinator_raiser} = request,
-         _custody_history?
+         _custody_history?,
+         prompt_sql
        ) do
     [[count]] =
       Txn.q(
@@ -4856,7 +4863,7 @@ defmodule Tightbeam.Escalation do
         """
         SELECT COUNT(*) FROM wakes
         WHERE origin='process:tightbeam' AND conditionKind=?1 AND conditionScope=?2
-          AND #{Tightbeam.WakeMessages.prompt_sql()} IN (?3, '[woke: fact ' || ?1 || '/' || ?2 || ']' || char(10) || char(10) || ?3)
+          AND #{prompt_sql} IN (?3, '[woke: fact ' || ?1 || '/' || ?2 || ']' || char(10) || char(10) || ?3)
         """,
         [@terminal_condition_kind, request.id, terminal_notification(request.id)]
       )
@@ -4864,7 +4871,7 @@ defmodule Tightbeam.Escalation do
     count
   end
 
-  defp terminal_notification_count_in_txn(txn, request, custody_history?) do
+  defp terminal_notification_count_in_txn(txn, request, custody_history?, prompt_sql) do
     {settlement_due_at, deadline_relative_due_at} = terminal_notification_due_at_contract(request)
 
     [[count]] =
@@ -4873,7 +4880,7 @@ defmodule Tightbeam.Escalation do
         """
         SELECT COUNT(*) FROM wakes
         WHERE targetRole IS NULL AND origin = 'process:tightbeam'
-          AND #{Tightbeam.WakeMessages.prompt_sql()} IN (
+          AND #{prompt_sql} IN (
                 ?2,
                 '[woke: fact ' || ?3 || '/' || ?4 || ']' || char(10) || char(10) || ?2
               )
