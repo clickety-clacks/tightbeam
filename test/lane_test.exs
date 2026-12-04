@@ -41,17 +41,21 @@ defmodule Tightbeam.LaneTest do
     use GenServer
 
     def start_link(db), do: GenServer.start_link(__MODULE__, db)
-    def init(db), do: {:ok, %{db: db, refuse: nil}}
+    def init(db), do: {:ok, %{db: db, refuse: nil, notify: nil}}
 
-    # Refuse the publication reread of one turn only.
-    def handle_call({:refuse, seq}, _from, state), do: {:reply, :ok, %{state | refuse: seq}}
+    # Refuse the publication reread of one turn only, and tell the caller each
+    # time it is refused.
+    def handle_call({:refuse, seq}, {caller, _tag}, state),
+      do: {:reply, :ok, %{state | refuse: seq, notify: caller}}
 
     def handle_call(
           {:query, "SELECT publishedAt FROM turns WHERE seq=?1", [seq]},
           _from,
           %{refuse: seq} = state
-        ),
-        do: {:reply, {:error, %DB.Overloaded{}}, state}
+        ) do
+      send(state.notify, {:publication_reread_refused, seq})
+      {:reply, {:error, %DB.Overloaded{}}, state}
+    end
 
     def handle_call(request, _from, state),
       do: {:reply, GenServer.call(state.db, request, :infinity), state}
@@ -312,6 +316,36 @@ defmodule Tightbeam.LaneTest do
                "SELECT count(*) FROM turn_lifecycle_events WHERE turnSeq=?1 AND kind='claimed'",
                [seq]
              )
+  end
+
+  test "a committed uncertain claim hands its recovered terminal to the lane manager", ctx do
+    seq = enqueue!(ctx.db, "k1", "uncertain commit handoff")
+    manager = :"lane_manager_#{System.unique_integer([:positive])}"
+    Process.register(self(), manager)
+
+    proxy =
+      start_supervised!(
+        {Tightbeam.ClaimRefusalDB, db: ctx.db, session_key: "k1", mode: :uncertain_committed}
+      )
+
+    lane =
+      start_supervised!(
+        {SessionLane,
+         session_key: "k1",
+         db: proxy,
+         task_sup: ctx.task_sup,
+         lane_manager: manager,
+         runner: fn _ -> flunk("an uncertain claim must not dispatch") end}
+      )
+
+    _ = GenServer.call(lane, :diagnostic_snapshot)
+
+    assert {:ok, [["failed_unknown"]]} =
+             DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [seq])
+
+    # The manager's {:publish_terminals, _} path is the one the drain and
+    # unclaimable tests drive to all four effects.
+    assert_receive {:"$gen_cast", {:publish_terminals, [^seq]}}
   end
 
   test "a transient claim refusal leaves no hold and the next nudge proceeds", ctx do
@@ -704,7 +738,8 @@ defmodule Tightbeam.LaneTest do
     assert Tightbeam.SchedulerMisses.count() == before
   end
 
-  test "publication detector gives normal terminal publication time to finish", ctx do
+  test "the scheduled pass leaves an unpublished terminal to startup and explicit reconcile",
+       ctx do
     parent = self()
 
     manager =
@@ -721,25 +756,25 @@ defmodule Tightbeam.LaneTest do
     :sys.get_state(manager)
     seq = enqueue!(ctx.db, "k1", "terminal")
     {:ok, turn} = Ledger.claim_next(ctx.db, "k1", "testhost")
+    # A terminal committed outside any lane or handoff, long ago.
     :ok = Ledger.finish(ctx.db, seq, "delivered", nil, owner_lease: turn.owner_lease)
-    before = Tightbeam.SchedulerMisses.count()
-    send(manager, :tick)
-    :sys.get_state(manager)
-    refute_receive {:published_terminal, ^seq}, 50
-    assert Tightbeam.SchedulerMisses.count() == before
 
     DB.query(ctx.db, "UPDATE turns SET endedAt=?1 WHERE seq=?2", [
       System.system_time(:millisecond) - 11_000,
       seq
     ])
 
+    before = Tightbeam.SchedulerMisses.count()
     send(manager, :tick)
     :sys.get_state(manager)
+    refute_receive {:published_terminal, ^seq}, 200
+    assert published_at(ctx.db, seq) == nil
+    assert Tightbeam.SchedulerMisses.count() == before
+
+    :ok = LaneManager.reconcile(manager)
     assert_receive {:published_terminal, ^seq}
-    assert Tightbeam.SchedulerMisses.count() == before + 1
-    send(manager, :tick)
-    :sys.get_state(manager)
-    assert Tightbeam.SchedulerMisses.count() == before + 1
+    assert eventually(fn -> is_integer(published_at(ctx.db, seq)) end)
+    assert Tightbeam.SchedulerMisses.count() == before
   end
 
   test "admission, reservation and repair keep the supervisor's start refusal in diagnostics",
@@ -1963,6 +1998,8 @@ defmodule Tightbeam.LaneTest do
 
   test "reconcile republishes recovered terminals through the same on_terminal closure", ctx do
     parent = self()
+    scheduler = :"wake_scheduler_#{System.unique_integer([:positive])}"
+    Process.register(self(), scheduler)
     seq = enqueue!(ctx.db, "k1", "interrupted")
     assert {:ok, %{seq: ^seq}} = Ledger.claim_next(ctx.db, "k1", "dead-owner")
 
@@ -1971,16 +2008,22 @@ defmodule Tightbeam.LaneTest do
         db: ctx.db,
         lane_sup: ctx.lane_sup,
         task_sup: ctx.task_sup,
+        wake_scheduler: scheduler,
         runner: fn _ -> {:ok, %{}} end,
         interval: 60_000,
-        terminal_publisher: fn _ -> :ok end,
+        terminal_publisher: fn row -> send(parent, {:recovered_frame, row.seq, row.status}) end,
         on_terminal: fn session_key, terminal_seq ->
           send(parent, {:recovered_terminal, session_key, terminal_seq})
         end,
         name: :"mgr_#{System.unique_integer([:positive])}"
       )
 
+    # The lane repair recovers the abandoned turn; the manager's repair result
+    # publishes it, with no scheduled pass involved.
+    assert_receive {:recovered_frame, ^seq, "failed_unknown"}
+    assert_receive {:"$gen_cast", {:recipient_ready, "k1"}}
     assert_receive {:recovered_terminal, "k1", ^seq}
+    assert eventually(fn -> is_integer(published_at(ctx.db, seq)) end)
     {:ok, [[status]]} = DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [seq])
     assert status == "failed_unknown"
   end
@@ -2611,6 +2654,57 @@ defmodule Tightbeam.LaneTest do
     assert Process.alive?(runner)
   end
 
+  test "a refused publication pass after a lane's abnormal exit is retried without a reconcile",
+       ctx do
+    parent = self()
+    scheduler = :"wake_scheduler_#{System.unique_integer([:positive])}"
+    Process.register(self(), scheduler)
+    calls = :atomics.new(1, [])
+    proxy = start_supervised!({PublicationReadRefusalDB, ctx.db})
+    seq = enqueue!(ctx.db, "k1", "crash before mark")
+
+    start_supervised!(
+      {LaneManager,
+       db: proxy,
+       lane_sup: ctx.lane_sup,
+       task_sup: ctx.task_sup,
+       wake_scheduler: scheduler,
+       runner: fn _ -> {:ok, %{text: "done"}} end,
+       interval: 60_000,
+       terminal_publisher: fn row -> send(parent, {:frame, Map.get(row, :seq), row.status}) end,
+       on_terminal: fn session_key, terminal_seq ->
+         if :atomics.add_get(calls, 1, 1) == 1 do
+           send(parent, {:lane_notified, self(), session_key, terminal_seq})
+
+           receive do
+             :crash -> exit(:crash_before_mark)
+           end
+         else
+           send(parent, {:republished_terminal, session_key, terminal_seq})
+         end
+       end,
+       name: :"mgr_#{System.unique_integer([:positive])}"}
+    )
+
+    assert_receive {:lane_notified, lane, "k1", ^seq}, 5_000
+    ref = Process.monitor(lane)
+    :ok = GenServer.call(proxy, {:refuse, seq})
+    send(lane, :crash)
+    assert_receive {:DOWN, ^ref, :process, ^lane, :crash_before_mark}
+
+    # The exit's pass reaches the reread and is refused, and no scheduled pass
+    # sweeps behind it.
+    assert_receive {:publication_reread_refused, ^seq}, 5_000
+    refute_received {:republished_terminal, "k1", ^seq}
+    assert published_at(ctx.db, seq) == nil
+
+    # Once the database answers, the retried pass publishes it.
+    :ok = GenServer.call(proxy, {:refuse, nil})
+    assert_receive {:frame, ^seq, "delivered"}, 5_000
+    assert_receive {:republished_terminal, "k1", ^seq}
+    assert eventually(fn -> is_integer(published_at(ctx.db, seq)) end)
+  end
+
   test "a refused publication reread defers the pass and leaves the terminal owed", ctx do
     parent = self()
     proxy = start_supervised!({PublicationReadRefusalDB, ctx.db})
@@ -2946,12 +3040,15 @@ defmodule Tightbeam.LaneTest do
 
     seq = enqueue!(ctx.db, "k1", "gateway clear")
     assert {:ok, %{seq: ^seq}} = Ledger.claim_next(ctx.db, "k1", "dead-owner")
+    scheduler = :"wake_scheduler_#{System.unique_integer([:positive])}"
+    Process.register(self(), scheduler)
 
     {:ok, lane_pid} =
       SessionLane.start_link(
         session_key: "k1",
         db: ctx.db,
         task_sup: ctx.task_sup,
+        wake_scheduler: scheduler,
         runner: fn _ -> flunk("cleared turns must not invoke the provider runner") end,
         terminal_publisher: Gateway.terminal_publisher_for_test(ctx.db),
         on_terminal: fn session_key, terminal_seq ->
@@ -2988,6 +3085,7 @@ defmodule Tightbeam.LaneTest do
                       "state" => "failed"
                     }}
 
+    assert_receive {:"$gen_cast", {:recipient_ready, "k1"}}
     assert_receive {:clear_terminal, "k1", ^seq}
 
     assert {:ok, [[published_at]]} =

@@ -11425,8 +11425,11 @@ defmodule Tightbeam.GatewayTest do
     assert_receive {:adapter_key, {:claude, "shared", "testhost"}}
     assert Process.alive?(lane)
 
-    assert {:ok, [["canceled"]]} =
-             DB.query(ctx.db, "SELECT status FROM turns ORDER BY seq DESC LIMIT 1")
+    # The handler publishes the canceled turn itself; no later sweep is needed.
+    assert {:ok, [["canceled", published_at]]} =
+             DB.query(ctx.db, "SELECT status,publishedAt FROM turns ORDER BY seq DESC LIMIT 1")
+
+    assert is_integer(published_at)
   end
 
   test "assignment opener stop uses the cancel handler and drains the holder queue", ctx do
@@ -11512,8 +11515,11 @@ defmodule Tightbeam.GatewayTest do
 
     assert eventually(fn -> Ledger.pending_sessions(ctx.db) == [] end)
 
-    assert {:ok, [["canceled"]]} =
-             DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [current_seq])
+    assert {:ok, [["canceled", stopped_published_at]]} =
+             DB.query(ctx.db, "SELECT status,publishedAt FROM turns WHERE seq=?1", [current_seq])
+
+    # The stop handler publishes the canceled turn itself; no later sweep is needed.
+    assert is_integer(stopped_published_at)
 
     assert [
              %{
