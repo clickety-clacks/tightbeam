@@ -4627,6 +4627,20 @@ defmodule Tightbeam.WorkItemBracketsTest do
     kind = "notice"
     when = true
     value = { wake_id = "w_capture_withdrawal", session_key = "holder", owner_user_id = "carla", origin = "process:tightbeam", prompt = "withdraw me", due_at = 4102444800000, on_unavailable = "schedule" }
+
+    [[reaction]]
+    name = "capture-withdrawal-sibling"
+    family = "capture-withdrawal-sibling"
+    policy_context = "organization"
+    archetypes = ["*"]
+    events = ["work_item_state_change"]
+    when = true
+
+    [[reaction.effects]]
+    slot = "notice"
+    kind = "notice"
+    when = true
+    value = { wake_id = "w_capture_withdrawal_sibling", session_key = "holder", owner_user_id = "carla", origin = "process:tightbeam", prompt = "healthy sibling", due_at = 4102444800000, on_unavailable = "schedule" }
     """)
 
     Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
@@ -4658,6 +4672,41 @@ defmodule Tightbeam.WorkItemBracketsTest do
              )
 
     refute JSON.decode!(failed_plan)["evaluation_failed"]
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               Txn.q(txn, "UPDATE wakes SET dueAt=1 WHERE wakeId IN (?1,?2)", [
+                 "w_capture_withdrawal",
+                 "w_capture_withdrawal_sibling"
+               ])
+
+               :ok
+             end)
+
+    _ = NoticeBatcher.recover(ctx.db, System.system_time(:millisecond) + 1000)
+    assert NoticeBatcher.source_refs(ctx.db, "w_capture_withdrawal") == []
+    assert Wakes.get(ctx.db, "w_capture_withdrawal").state == "pending"
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM turns WHERE wakeId=?1",
+               ["w_capture_withdrawal"]
+             )
+
+    assert [%{delivery_wake_id: sibling_carrier}] =
+             NoticeBatcher.source_refs(ctx.db, "w_capture_withdrawal_sibling")
+
+    assert {:ok, [[1]]} =
+             DB.query(ctx.db, "SELECT COUNT(*) FROM turns WHERE wakeId=?1", [sibling_carrier])
+
+    assert {:ok, [["pending", failed_reason, attempts]]} =
+             DB.query(
+               ctx.db,
+               "SELECT status,lastError,attempts FROM row_reaction_actions WHERE family='capture-withdrawal'"
+             )
+
+    assert is_binary(failed_reason) and failed_reason != ""
+    assert attempts >= 2
     File.rm!(rule_path)
     Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
     assert :ok = Tightbeam.RowReactions.recover(ctx.db)

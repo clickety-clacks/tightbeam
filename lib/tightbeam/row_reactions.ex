@@ -701,20 +701,26 @@ defmodule Tightbeam.RowReactions do
         :ready
 
       {event, _facts} ->
-        reconcile_safely(txn, event)
+        check = reconcile_safely(txn, event)
 
         case Txn.q(
                txn,
-               "SELECT status FROM row_reaction_actions WHERE json_extract(result,'$.wake_id')=?1",
+               "SELECT id,status FROM row_reaction_actions WHERE json_extract(result,'$.wake_id')=?1",
                [wake_id]
              ) do
-          [[state]] when state in ["held", "canceled"] -> :held
+          [[_, state]] when state in ["held", "canceled"] -> :held
+          [[id, _]] -> if(recheck_failed?(check, id), do: :held, else: :ready)
           _ -> :ready
         end
     end
   end
 
   def reconcile(txn, event, transition \\ nil) do
+    reconcile_with_failures(txn, event, transition)
+    :ok
+  end
+
+  defp reconcile_with_failures(txn, event, transition) do
     at = System.system_time(:millisecond)
 
     Enum.each(
@@ -727,12 +733,12 @@ defmodule Tightbeam.RowReactions do
 
     facts = current_facts(txn, event, original, transition)
 
-    eligible = Store.reconcile(txn, event, original, facts, at)
+    {eligible, failed_actions} = Store.reconcile(txn, event, original, facts, at)
     Enum.each(eligible, &execute_action(txn, event, &1, at))
 
     Assign.rearm_selected_in_txn(txn, eligible)
 
-    :ok
+    failed_actions
   end
 
   @doc false
@@ -821,14 +827,15 @@ defmodule Tightbeam.RowReactions do
     :ok = Txn.exec(txn, "SAVEPOINT terminal_reaction_reconcile")
 
     try do
-      reconcile(txn, event)
+      failed_actions = reconcile_with_failures(txn, event, nil)
       :ok = Txn.exec(txn, "RELEASE terminal_reaction_reconcile")
+      {:ok, failed_actions}
     rescue
       error in DB.Error ->
         if retryable_recovery_event?(event) do
           rollback_reconciliation!(txn, checkpoint)
           record_recovery_failures(txn, event, Exception.message(error))
-          :ok
+          :failed_all
         else
           # Unknown database shapes and failed writes are defects, not uncertain
           # historical recipients. Do not hide them as a route hold.
@@ -853,8 +860,15 @@ defmodule Tightbeam.RowReactions do
                   Exception.message(error)
                 )
         end
+
+        :failed_all
     end
   end
+
+  defp recheck_failed?({:ok, failed_actions}, action_id),
+    do: MapSet.member?(failed_actions, action_id)
+
+  defp recheck_failed?(:failed_all, _action_id), do: true
 
   defp execute_action(
          _txn,

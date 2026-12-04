@@ -346,9 +346,12 @@ defmodule Tightbeam.RowReactions.Store do
     # A failed live check records its attempt but cannot execute this slot in
     # the same pass. A later withdrawal still returns the canceled action so
     # its previously recorded wake can be cleaned up.
-    Enum.reject(actions(txn, event["org"], event["id"]), fn action ->
-      action["status"] == "pending" and Map.has_key?(evaluation_errors, action["id"])
-    end)
+    eligible =
+      Enum.reject(actions(txn, event["org"], event["id"]), fn action ->
+        action["status"] == "pending" and Map.has_key?(evaluation_errors, action["id"])
+      end)
+
+    {eligible, MapSet.new(Map.keys(evaluation_errors))}
   end
 
   defp preserve_assignment_rearm_reason(
