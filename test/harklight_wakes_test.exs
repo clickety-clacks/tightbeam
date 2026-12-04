@@ -3758,6 +3758,7 @@ defmodule Tightbeam.HarklightWakesTest do
         {HarklightWakes, db: db, listener: listener, send_runner: lifecycle_runner(db)}
       )
 
+    await_manager_state(manager, &is_nil(&1.restore_task))
     assert :sys.get_state(manager).workers == %{}
 
     assert {:ok, _} =
@@ -3833,6 +3834,7 @@ defmodule Tightbeam.HarklightWakesTest do
         {HarklightWakes, db: db, listener: listener, send_runner: lifecycle_runner(db)}
       )
 
+    await_manager_state(manager, &is_nil(&1.restore_task))
     assert :sys.get_state(manager).workers == %{}
 
     # Custody moved the conversation from its origin session to Main.
@@ -8151,9 +8153,7 @@ defmodule Tightbeam.HarklightWakesTest do
     manager =
       start_supervised!({HarklightWakes, db: db, listener: listener, retry_delays: [1]})
 
-    assert eventually(fn ->
-             Process.info(manager, :message_queue_len) == {:message_queue_len, 0}
-           end)
+    await_manager_state(manager, &is_nil(&1.restore_task))
 
     assert {:ok, _} =
              DB.query(
@@ -8346,10 +8346,7 @@ defmodule Tightbeam.HarklightWakesTest do
 
     start_supervised!({HarklightWakes, db: db, send_runner: runner})
 
-    assert eventually(fn ->
-             Process.info(Process.whereis(HarklightWakes), :message_queue_len) ==
-               {:message_queue_len, 0}
-           end)
+    await_manager_state(HarklightWakes, &is_nil(&1.restore_task))
 
     assert %{
              results: [],
@@ -8374,9 +8371,7 @@ defmodule Tightbeam.HarklightWakesTest do
     manager = start_supervised!({HarklightWakes, db: db, listener: listener})
     assert_receive {:listening, listener_pid}
 
-    assert eventually(fn ->
-             Process.info(manager, :message_queue_len) == {:message_queue_len, 0}
-           end)
+    await_manager_state(manager, &is_nil(&1.restore_task))
 
     assert %{counts: %{not_failed: 1}, results: [%{outcome: "not_failed", state: "active"}]} =
              HarklightWakes.retry_command(db, %{params: %{handle: @handle}})
@@ -8413,9 +8408,7 @@ defmodule Tightbeam.HarklightWakesTest do
     manager =
       start_supervised!({HarklightWakes, db: db, listener: listener, retry_delays: []})
 
-    assert eventually(fn ->
-             Process.info(manager, :message_queue_len) == {:message_queue_len, 0}
-           end)
+    await_manager_state(manager, &is_nil(&1.restore_task))
 
     # The row looks healthy, but its listener ended before recording a failure.
     assert {:ok, _} =
@@ -8706,6 +8699,7 @@ defmodule Tightbeam.HarklightWakesTest do
              ])
 
     manager = start_supervised!({HarklightWakes, db: db, retry_delays: []})
+    await_manager_state(manager, &is_nil(&1.restore_task))
     assert :sys.get_state(manager).workers == %{}
 
     assert {:ok, _} =
