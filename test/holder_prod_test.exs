@@ -213,6 +213,16 @@ defmodule Tightbeam.HolderProdTest do
     assert prompt =~ "Record a wait, take the next step, or raise a block"
     assert prompt =~ "Saying you are waiting without recording a wait does not count"
     assert prompt =~ "you will be prodded again"
+    assert prompt =~ "If you're standing by for incoming work, record one holder-level wait"
+
+    standby_command =
+      prompt
+      |> String.split("\n")
+      |> Enum.find(&String.contains?(&1, ~s(--wait-reason "Standing by for incoming work")))
+
+    assert standby_command =~ "--session 'holder' --after 3h"
+    assert standby_command =~ "if still standing by, re-arm this holder-level wait"
+    refute standby_command =~ "--assignment"
 
     for command <- String.split(prompt, "\n"), String.starts_with?(command, "tightbeam wake ") do
       assert command =~ "--session 'holder'"

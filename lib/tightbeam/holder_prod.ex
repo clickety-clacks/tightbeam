@@ -517,6 +517,8 @@ defmodule Tightbeam.HolderProd do
     Record a wait, take the next step, or raise a block with your opener.
     Any pending wake you create covers the agent; one holder-level wait is enough.
     A wait that already fired must be re-armed if you are still waiting. Saying you are waiting without recording a wait does not count; you will be prodded again.
+    If you're standing by for incoming work, record one holder-level wait (no --assignment) with a reason, and re-arm it when it fires:
+    tightbeam wake --session '#{holder}' --after 3h --wait-reason "Standing by for incoming work" --prompt "Read incoming work; if still standing by, re-arm this holder-level wait"
     Replace the placeholders in the matching command:
     Fact (holder-level):
     tightbeam wake --session '#{holder}' --when-fact <kind> --when-scope <scope> --fallback-after 3h --wait-reason "Waiting for <event>" --prompt "Read the event and continue the work"
