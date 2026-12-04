@@ -4813,8 +4813,11 @@ defmodule Tightbeam.RulesTest do
                )
 
       db_pid = Process.whereis(ctx.db)
-      legacy_scheduler = {Wakes, :schedule_legacy_rule_notice_in_txn, 3}
-      assert 1 == :erlang.trace_pattern(legacy_scheduler, true, [:local])
+
+      compatibility_producer =
+        {Tightbeam.RowReactions.Notice, :schedule_compatibility_rule_in_txn, 6}
+
+      assert 1 == :erlang.trace_pattern(compatibility_producer, true, [:local])
       assert 1 == :erlang.trace(db_pid, true, [:call, {:tracer, self()}])
 
       try do
@@ -4846,10 +4849,12 @@ defmodule Tightbeam.RulesTest do
 
         ref = :erlang.trace_delivered(db_pid)
         assert_receive {:trace_delivered, ^db_pid, ^ref}
-        refute_received {:trace, ^db_pid, :call, {Wakes, :schedule_legacy_rule_notice_in_txn, _}}
+
+        refute_received {:trace, ^db_pid, :call,
+                         {Tightbeam.RowReactions.Notice, :schedule_compatibility_rule_in_txn, _}}
       after
         :erlang.trace(db_pid, false, [:call])
-        :erlang.trace_pattern(legacy_scheduler, false, [:local])
+        :erlang.trace_pattern(compatibility_producer, false, [:local])
       end
 
       assert {:ok, [[^opener_key, 1], [sender_key, 1], [^opener_key, 1]]} =
