@@ -1648,7 +1648,7 @@ defmodule Tightbeam.Firehose.PublisherTest do
     assert %{
              "class" => "session.updated",
              "payload" => %{"mechanicalStatus" => "running", "sessionKey" => "turn-target"}
-           } = receive_notice()
+           } = receive_dialog_transition_notice()
 
     assert {:ok, %{seq: ^seq, owner_lease: seq_lease}} =
              Ledger.claim_next(db, "turn-target", "lane:test")
@@ -1661,11 +1661,9 @@ defmodule Tightbeam.Firehose.PublisherTest do
                "workItemId" => "wi_dialog"
              },
              "payload" => %{"status" => "running", "seq" => ^seq, "jobRef" => nil}
-           } = receive_notice()
+           } = receive_dialog_transition_notice()
 
     assert :ok = Ledger.finish(db, seq, "delivered", nil, owner_lease: seq_lease)
-    assert %{"class" => "work_item.updated", "refs" => %{"workItemId" => "wi_dialog"}} =
-             receive_notice()
 
     assert %{
              "class" => "turn.ended",
@@ -1675,7 +1673,7 @@ defmodule Tightbeam.Firehose.PublisherTest do
                "workItemId" => "wi_dialog"
              },
              "payload" => %{"status" => "delivered", "seq" => ^seq, "jobRef" => nil}
-           } = ended = receive_notice()
+           } = ended = receive_dialog_transition_notice()
 
     assert Hub.matches?(ended, %{"workItemId" => "wi_dialog", "sessionKey" => "turn-target"})
     refute Hub.matches?(ended, %{"workItemId" => "wi_other"})
@@ -1686,7 +1684,7 @@ defmodule Tightbeam.Firehose.PublisherTest do
     assert %{
              "class" => "session.updated",
              "payload" => %{"mechanicalStatus" => "idle", "sessionKey" => "turn-target"}
-           } = receive_notice()
+           } = receive_dialog_transition_notice()
 
     call = %{
       verb: "wake",
@@ -1697,7 +1695,7 @@ defmodule Tightbeam.Firehose.PublisherTest do
     }
 
     assert {:ok, wake} = Dispatch.dispatch(db, Gateway.handlers(%{db: db}), call)
-    assert %{"class" => "verb.accepted"} = receive_notice()
+    assert %{"class" => "verb.accepted"} = receive_dialog_transition_notice()
 
     assert %{
              "class" => "wake.scheduled",
@@ -1707,7 +1705,7 @@ defmodule Tightbeam.Firehose.PublisherTest do
                "workItemId" => "wi_dialog"
              },
              "payload" => %{"workItemId" => nil}
-           } = receive_notice()
+           } = receive_dialog_transition_notice()
 
     assert wake.wake_id == wake_id
     assert Wakes.get(db, wake_id).work_item_id == nil
@@ -1726,7 +1724,7 @@ defmodule Tightbeam.Firehose.PublisherTest do
                "workItemId" => "wi_dialog"
              },
              "payload" => %{"workItemId" => nil}
-           } = receive_notice()
+           } = receive_dialog_transition_notice()
 
     cancel_wake =
       Wakes.schedule(db, %{
@@ -1749,9 +1747,9 @@ defmodule Tightbeam.Firehose.PublisherTest do
                "workItemId" => "wi_dialog"
              },
              "payload" => %{"workItemId" => nil}
-           } = receive_notice()
+           } = receive_dialog_transition_notice()
 
-    assert %{"class" => "verb.accepted"} = receive_notice()
+    assert %{"class" => "verb.accepted"} = receive_dialog_transition_notice()
   end
 
   test "breathing invalidations follow committed assignment activity on scoped subscriptions" do
@@ -2644,6 +2642,17 @@ defmodule Tightbeam.Firehose.PublisherTest do
                "SELECT requesterKind,requesterId,reasonKind,causalSourceKind,causalSourceId,outcomeKind,dispositionKind,dispositionId FROM wake_cancellations WHERE wakeId=?1",
                [wake_id]
              )
+  end
+
+  defp receive_dialog_transition_notice do
+    # Main's row reactions may publish item snapshots between these transitions.
+    case receive_notice() do
+      %{"class" => "work_item.updated", "refs" => %{"workItemId" => "wi_dialog"}} ->
+        receive_dialog_transition_notice()
+
+      notice ->
+        notice
+    end
   end
 
   defp receive_notice do
