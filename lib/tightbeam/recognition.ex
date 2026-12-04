@@ -643,7 +643,11 @@ defmodule Tightbeam.Recognition do
       transaction = fn txn ->
         [[1]] = Txn.q(txn, "SELECT 1 FROM pending_recognition WHERE id=?1", [pending.id])
         Enum.each(pending.transitions, &DB.record_row_commit(txn, &1))
-        result = recognized_result!(call_callback!(callback, txn, pending.result), pending.result)
+        effect_txn = notice_transaction(txn, pending.id, not clear)
+
+        result =
+          recognized_result!(call_callback!(callback, effect_txn, pending.result), pending.result)
+
         # Clear the durable intent atomically with recognition's changes.
         if clear do
           Txn.q(txn, "DELETE FROM pending_recognition_waits WHERE recognitionId=?1", [pending.id])
@@ -718,13 +722,24 @@ defmodule Tightbeam.Recognition do
     safely(fn ->
       transaction = fn txn ->
         [[1]] = Txn.q(txn, "SELECT 1 FROM pending_recognition WHERE id=?1", [id])
-        settle_in_txn(txn, id, replay!(module, txn, version, facts), mode)
+
+        effect_txn =
+          notice_transaction(txn, id, module == Tightbeam.Recognition.ConditionFactRecognition)
+
+        settle_in_txn(txn, id, replay!(module, effect_txn, version, facts), mode)
       end
 
       if deadline,
         do: DB.transaction_until(db, transaction, deadline),
         else: DB.transaction(db, transaction)
     end)
+  end
+
+  # A condition-delivery retry can commit notices and leave the work pointer
+  # owed. The next committed evaluation is a fresh unkeyed occurrence.
+  defp notice_transaction(txn, id, per_attempt?) do
+    attempt = if per_attempt?, do: Tightbeam.Id.uuid4()
+    %{txn | notice_occurrence: {id, attempt, :counters.new(1, [])}}
   end
 
   # A handler that commits its own effects runs outside any transaction, under

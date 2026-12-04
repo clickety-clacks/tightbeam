@@ -140,6 +140,46 @@ defmodule Tightbeam.RowReactions.Store do
     })
   end
 
+  def record_compatibility_notice(txn, event, name, provenance, emission, input, wake) do
+    org = event["org"]
+    event_id = event["id"]
+    selector = provenance["source"]
+
+    family =
+      "rule-notice:" <>
+        JSON.encode!([
+          selector["source"],
+          selector["owner"] || selector["role"],
+          selector["name"]
+        ])
+
+    slot = Integer.to_string(emission)
+
+    plan = %{
+      identity: [org, family, event_id, slot],
+      family: family,
+      slot: slot,
+      source_event_id: event_id,
+      rule: name,
+      kind: "schedule_notice",
+      value: input,
+      provenance: provenance
+    }
+
+    if is_nil(event(txn, org, event_id)), do: put_event(txn, event, %{})
+
+    insert(
+      txn,
+      plan,
+      "accepted",
+      %{
+        "scheduled_wake_id" => wake.wake_id,
+        "due_at" => wake.due_at
+      },
+      event["at"]
+    )
+  end
+
   def record_rule_decision(txn, event, rule_name, request, input) do
     # Escalation returns the same request on replay, including if an older
     # build filed it. Preserve its identity and its original deadline.
