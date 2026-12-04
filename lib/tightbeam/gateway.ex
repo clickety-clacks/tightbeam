@@ -143,6 +143,7 @@ defmodule Tightbeam.Gateway do
       Tightbeam.FirstRunTour.init_identity!(config.base_dir, db)
       before_schema.()
       :ok = Schema.ensure_all(db)
+      :ok = Tightbeam.Identity.remove_obsolete_briefing_placeholder!(config.base_dir)
       _ = Tightbeam.Identity.RailScopeMigration.run!(config.base_dir, db)
       load_law!(config)
       :ok
