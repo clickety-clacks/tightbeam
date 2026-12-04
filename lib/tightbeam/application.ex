@@ -206,8 +206,13 @@ defmodule Tightbeam.Application do
   end
 
   @doc false
-  def start_database(opts),
-    do: StartupPhase.run(:open_database, fn -> Tightbeam.DB.start_link(opts) end)
+  def start_database(opts) do
+    with {:ok, owner} = started <-
+           StartupPhase.run(:open_database, fn -> Tightbeam.DB.start_link(opts) end) do
+      Tightbeam.DBObservation.watch_owner(owner)
+      started
+    end
+  end
 
   @doc false
   def runtime_child(children) do

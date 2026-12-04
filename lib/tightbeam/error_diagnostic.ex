@@ -638,8 +638,8 @@ defmodule Tightbeam.ErrorDiagnostic do
   defp safe_log_message(%Tightbeam.DB.Error{message: message}) when is_binary(message),
     do: sqlite_log_message(message) || "SQLite message may contain input"
 
-  # SQLite prepare returns a native error tuple before DB's binding/step
-  # wrapper can raise its own exception.
+  # SQLite prepare and execute can return native error tuples wrapped by a
+  # failed match rather than the binding/step wrapper's exception.
   defp safe_log_message(%MatchError{term: {:error, message}}) when is_binary(message),
     do: sqlite_log_message(message) || "no match of right hand side value"
 
@@ -659,7 +659,7 @@ defmodule Tightbeam.ErrorDiagnostic do
 
   defp sqlite_log_message(message) do
     case Regex.run(
-           ~r/\A(no such (?:table|column|function)|database is (?:locked|busy|malformed)|(?:CHECK|UNIQUE|NOT NULL|FOREIGN KEY) constraint failed)\b/i,
+           ~r/\A(no such (?:table|column|function|savepoint)|database is (?:locked|busy|malformed)|(?:CHECK|UNIQUE|NOT NULL|FOREIGN KEY) constraint failed)\b/i,
            message
          ) do
       [_, cause] -> cause

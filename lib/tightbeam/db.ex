@@ -647,7 +647,8 @@ defmodule Tightbeam.DB do
   than a callback, so any later build that knows the kind can replay it, and the caller
   receives the prepared result.
 
-  A caller converting a closure passes the closure with `data_kind: <kind name>`. The
+  A caller converting a closure passes the closure with `data_kind: <kind name>`, and
+  `data_transitions:` when the closure's transitions come from its result. The
   transaction-followup adapter decides which of the two the commit stores.
   """
   def transaction_then(server \\ __MODULE__, prepare, after_commit)
@@ -660,7 +661,8 @@ defmodule Tightbeam.DB do
   @doc false
   def transaction_then(server, prepare, after_commit, opts)
       when is_function(prepare, 1) and (is_function(after_commit) or is_atom(after_commit)) do
-    {after_commit, opts} = owner_adapter!(:transaction_followups).follow_up(after_commit, opts)
+    {prepare, after_commit, opts} =
+      owner_adapter!(:transaction_followups).follow_up(prepare, after_commit, opts)
     startup? = match?(%Migration{}, server) or Process.get(@startup_wait_key)
     deadline = if startup?, do: nil, else: System.monotonic_time(:millisecond) + call_timeout()
 
@@ -851,6 +853,14 @@ defmodule Tightbeam.DB do
     key = row_commit_key(conn)
     Process.put(key, [transition | Process.get(key, [])])
     :ok
+  end
+
+  @doc false
+  # Record transitions ahead of the ones this commit has recorded so far: the
+  # order Tightbeam.Wakes.row_commit_in_txn/2 gives an explicit list.
+  def record_row_commits_ahead(%Txn{} = txn, transitions) do
+    recorded = take_row_commits(txn)
+    Enum.each(List.wrap(transitions) ++ recorded, &record_row_commit(txn, &1))
   end
 
   @doc false

@@ -719,7 +719,10 @@ defmodule Tightbeam.NoticeBatcher do
         reason =
           if match?(%DB.Error{}, error), do: :persistence_refused, else: :recognition_failed
 
-        Logger.warning("notice source #{wake_id} preparation deferred: #{reason}")
+        Logger.warning(
+          "notice source #{wake_id} preparation deferred (#{reason}): #{ErrorDiagnostic.safe_log_summary(error)}"
+        )
+
         {targets, MapSet.put(deferred, wake_id)}
     end
   end
@@ -793,6 +796,10 @@ defmodule Tightbeam.NoticeBatcher do
          ) do
       {:canceled, {wake_id, notice}} ->
         {:undeliverable, wake_id, source.session_key, notice}
+
+      :unresolved ->
+        Logger.warning("notice source #{source.wake_id} cancellation failed: unresolved")
+        nil
 
       _ ->
         nil
@@ -953,8 +960,17 @@ defmodule Tightbeam.NoticeBatcher do
       source
     rescue
       error ->
-        :ok = Txn.exec(txn, "ROLLBACK TO notice_source_prepare")
-        :ok = Txn.exec(txn, "RELEASE notice_source_prepare")
+        try do
+          :ok = Txn.exec(txn, "ROLLBACK TO notice_source_prepare")
+          :ok = Txn.exec(txn, "RELEASE notice_source_prepare")
+        rescue
+          cleanup_error ->
+            Logger.warning(
+              "notice source preparation cleanup failed: #{ErrorDiagnostic.safe_log_summary(cleanup_error)}. Source preparation failed: #{ErrorDiagnostic.safe_log_summary(error)}"
+            )
+
+            reraise cleanup_error, __STACKTRACE__
+        end
 
         reason =
           if match?(%DB.Error{}, error), do: :persistence_refused, else: :recognition_failed

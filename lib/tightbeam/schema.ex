@@ -2848,7 +2848,8 @@ defmodule Tightbeam.Schema do
           if Tightbeam.Escalation.coordinator_operator_schema_current?(ddl),
             do: :current,
             else: :predecessor
-        end)
+        end),
+      work_item_close_reason: column_shape(table_columns.("work_items"), ["closeReason"])
     }
   end
 
@@ -3311,6 +3312,9 @@ defmodule Tightbeam.Schema do
       :ok = Tightbeam.CoordinatorHoldDecisions.ensure_account_schema(db)
       :ok = Tightbeam.HarnessProcess.ensure_route_park_schema(db)
     end
+
+    # Keep the historical work-item shape until predecessor migrations succeed.
+    :ok = Tightbeam.WorkItems.ensure_close_reason_schema(db)
 
     case DB.finish_schema(db) do
       :ok -> :ok
