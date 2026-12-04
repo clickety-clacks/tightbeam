@@ -774,7 +774,10 @@ defmodule Tightbeam.Firehose.PublisherTest do
 
     assert {:ok, %{outcome: "revoked"}} = Dispatch.dispatch(db, handlers, blocked_revoke)
 
-    blocked_close_effects = observed_state_classes()
+    blocked_notices = observed_state_notices()
+    blocked_close_effects = Map.keys(blocked_notices)
+    assert [closed] = blocked_notices["assignment.closed"]
+    refute Map.has_key?(closed["refs"], "workItemId")
 
     assert Enum.sort(blocked_close_effects) ==
              Enum.sort([
@@ -801,6 +804,8 @@ defmodule Tightbeam.Firehose.PublisherTest do
     assert reopened_id == assignment.id
     {holder_notices, reopen_effects} = Map.pop(observed_state_notices(), "message.created", [])
     assert [%{"payload" => reopen_message}] = holder_notices
+    assert [reopened] = reopen_effects["assignment.reopened"]
+    refute Map.has_key?(reopened["refs"], "workItemId")
     assert reopen_message["sessionKey"] == assignment.holderKey
 
     assert reopen_message["content"] ==
@@ -1252,12 +1257,39 @@ defmodule Tightbeam.Firehose.PublisherTest do
 
       assert %{"assignment.closed" => [notice]} = observed_state_notices()
       assert notice["payload"]["id"] == assignment.id
+      assert notice["refs"]["workItemId"] == item.id
       assert notice["payload"]["fyi"] == expected
       assert JSON.decode!(Publisher.encode_wire_notice(notice))["payload"]["fyi"] == expected
 
       assert StateResources.query_assignment(db, assignment.id, %{principal: {:user, "carla"}}).fyi ==
                expected
     end
+
+    reopen = %{
+      verb: "reopen-assignment",
+      origin: "agent:" <> holder,
+      principal: {:session, holder},
+      session_key: nil,
+      params: %{assignment_id: plain.id, reason: "more linked work"}
+    }
+
+    assert {:ok, %{state: "open"}} = Dispatch.dispatch(db, handlers, reopen)
+    assert %{"assignment.reopened" => [reopened]} = observed_state_notices()
+    assert reopened["refs"]["assignmentId"] == plain.id
+    assert reopened["refs"]["workItemId"] == item.id
+
+    revoke = %{
+      reopen
+      | verb: "revoke-assignment",
+        origin: "user:carla",
+        principal: {:user, "carla"},
+        params: %{assignment_id: plain.id, reason: "linked work no longer needed"}
+    }
+
+    assert {:ok, %{outcome: "revoked"}} = Dispatch.dispatch(db, handlers, revoke)
+    assert %{"assignment.closed" => [revoked]} = observed_state_notices()
+    assert revoked["refs"]["assignmentId"] == plain.id
+    assert revoked["refs"]["workItemId"] == item.id
 
     _ = drain_notices()
 
@@ -1590,40 +1622,338 @@ defmodule Tightbeam.Firehose.PublisherTest do
 
     assert observed_state_classes() == ["session.spawned"]
 
+    assert {:ok, _} =
+             DB.query(
+               db,
+               "INSERT INTO work_items(id,title,ownerUserId,createdByUser,createdAt) " <>
+                 "VALUES ('wi_dialog','Dialog','carla','carla',1)"
+             )
+
+    assert {:ok, _} =
+             DB.query(
+               db,
+               "INSERT INTO assignments(id,subject,holderKey,openedByUser,openedAt,workItemId) " <>
+                 "VALUES ('asg_dialog','Dialog','turn-target','carla',1,'wi_dialog')"
+             )
+
     assert {:ok, seq} =
              Ledger.enqueue(db, %{
                session_key: "turn-target",
                message_id: "turn-message",
                origin: "user:carla",
-               prompt: "run"
+               prompt: "run",
+               assignment_id: "asg_dialog"
              })
 
     assert %{
              "class" => "session.updated",
              "payload" => %{"mechanicalStatus" => "running", "sessionKey" => "turn-target"}
-           } = receive_notice()
+           } = receive_dialog_transition_notice()
 
     assert {:ok, %{seq: ^seq, owner_lease: seq_lease}} =
              Ledger.claim_next(db, "turn-target", "lane:test")
 
     assert %{
              "class" => "turn.started",
-             "refs" => %{"turnSeq" => ^seq},
-             "payload" => %{"status" => "running", "seq" => ^seq}
-           } = receive_notice()
+             "refs" => %{
+               "turnSeq" => ^seq,
+               "assignmentId" => "asg_dialog",
+               "workItemId" => "wi_dialog"
+             },
+             "payload" => %{"status" => "running", "seq" => ^seq, "jobRef" => nil}
+           } = receive_dialog_transition_notice()
 
     assert :ok = Ledger.finish(db, seq, "delivered", nil, owner_lease: seq_lease)
 
     assert %{
              "class" => "turn.ended",
-             "refs" => %{"turnSeq" => ^seq},
-             "payload" => %{"status" => "delivered", "seq" => ^seq}
-           } = receive_notice()
+             "refs" => %{
+               "turnSeq" => ^seq,
+               "assignmentId" => "asg_dialog",
+               "workItemId" => "wi_dialog"
+             },
+             "payload" => %{"status" => "delivered", "seq" => ^seq, "jobRef" => nil}
+           } = ended = receive_dialog_transition_notice()
+
+    assert Hub.matches?(ended, %{"workItemId" => "wi_dialog", "sessionKey" => "turn-target"})
+    refute Hub.matches?(ended, %{"workItemId" => "wi_other"})
+    refute Hub.matches?(ended, %{"sessionKey" => "other-target"})
+
+    assert Tightbeam.Breathing.query(db, "assignment", "asg_dialog").reason == "no_current_path"
 
     assert %{
              "class" => "session.updated",
              "payload" => %{"mechanicalStatus" => "idle", "sessionKey" => "turn-target"}
-           } = receive_notice()
+           } = receive_dialog_transition_notice()
+
+    call = %{
+      verb: "wake",
+      origin: "user:carla",
+      principal: {:user, "carla"},
+      session_key: "turn-target",
+      params: %{assignment_id: "asg_dialog", prompt: "Follow the dialog", after_ms: 60_000}
+    }
+
+    assert {:ok, wake} = Dispatch.dispatch(db, Gateway.handlers(%{db: db}), call)
+    assert %{"class" => "verb.accepted"} = receive_dialog_transition_notice()
+
+    assert %{
+             "class" => "wake.scheduled",
+             "refs" => %{
+               "wakeId" => wake_id,
+               "assignmentId" => "asg_dialog",
+               "workItemId" => "wi_dialog"
+             },
+             "payload" => %{"workItemId" => nil}
+           } = receive_dialog_transition_notice()
+
+    assert wake.wake_id == wake_id
+    assert Wakes.get(db, wake_id).work_item_id == nil
+
+    assert {:ok, :ok} =
+             DB.transaction(db, fn txn ->
+               DB.Txn.q(txn, "UPDATE wakes SET consumer='fixture' WHERE wakeId=?1", [wake_id])
+               Wakes.consume_internal_in_txn(txn, wake_id)
+             end)
+
+    assert %{
+             "class" => "wake.fired",
+             "refs" => %{
+               "wakeId" => ^wake_id,
+               "assignmentId" => "asg_dialog",
+               "workItemId" => "wi_dialog"
+             },
+             "payload" => %{"workItemId" => nil}
+           } = receive_dialog_transition_notice()
+
+    cancel_wake =
+      Wakes.schedule(db, %{
+        session_key: "turn-target",
+        origin: "user:carla",
+        prompt: "Cancel the dialog follow-up",
+        due_at: System.system_time(:millisecond) + 60_000,
+        assignment_id: "asg_dialog"
+      })
+
+    cancel = %{call | session_key: nil, params: %{cancel_wake_id: cancel_wake.wake_id}}
+    assert {:ok, %{canceled: true}} = Dispatch.dispatch(db, Gateway.handlers(%{db: db}), cancel)
+    canceled_id = cancel_wake.wake_id
+
+    assert %{
+             "class" => "wake.canceled",
+             "refs" => %{
+               "wakeId" => ^canceled_id,
+               "assignmentId" => "asg_dialog",
+               "workItemId" => "wi_dialog"
+             },
+             "payload" => %{"workItemId" => nil}
+           } = receive_dialog_transition_notice()
+
+    assert %{"class" => "verb.accepted"} = receive_dialog_transition_notice()
+  end
+
+  test "breathing invalidations follow committed assignment activity on scoped subscriptions" do
+    db = :firehose_breathing_db
+    start_supervised!({DB, path: ":memory:", name: db})
+    :ok = Tightbeam.Schema.ensure_all(db)
+    {:ok, _} = DB.query(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('carla',1,1)")
+    register_testhost(db)
+    holder = Org.personal_session_key("carla")
+    handlers = Gateway.handlers(%{db: db})
+
+    create = %{
+      verb: "work-item-create",
+      origin: "user:carla",
+      principal: {:user, "carla"},
+      session_key: nil,
+      target_role: nil,
+      role_fallback: false,
+      params: %{title: "Breathing dialog"}
+    }
+
+    assert {:ok, item} = Dispatch.dispatch(db, handlers, create)
+    other = put_in(create.params.title, "Unrelated item")
+    assert {:ok, other_item} = Dispatch.dispatch(db, handlers, other)
+
+    :ok = Hub.register(Hub, self(), %{mode: :filtered, principal_kind: :user, user_id: "carla"})
+    _ = drain_notices()
+
+    for {id, filters} <- [
+          {"dialog", %{"classes" => ["breathing."], "workItemId" => item.id}},
+          {"other", %{"classes" => ["breathing."], "workItemId" => other_item.id}},
+          {"different-session", %{"classes" => ["breathing."], "sessionKey" => "other-holder"}},
+          {"unscoped", %{"classes" => ["breathing."]}},
+          {"old-dialog", %{"workItemId" => item.id, "classes" => ["assignment."]}},
+          {"other-cards", %{"workItemId" => other_item.id, "classes" => ["assignment."]}}
+        ] do
+      :ok = Hub.subscribe(Hub, self(), id, filters)
+    end
+
+    assert {:ok, assignment} =
+             Dispatch.dispatch(db, handlers, %{
+               create
+               | verb: "assign",
+                 session_key: holder,
+                 params: %{subject: "Join dialog", effect_kind: "evidence", work_item_id: item.id}
+             })
+
+    refs = %{"assignmentId" => assignment.id, "workItemId" => item.id, "sessionKey" => holder}
+
+    assert_receive {:firehose_notice,
+                    %{"subscriptionId" => "old-dialog", "class" => "assignment.opened"}}
+
+    assert_breathing_notice(refs)
+
+    attrs = %{
+      session_key: holder,
+      message_id: "breathing-queued",
+      origin: "user:carla",
+      prompt: "Queue without a wake",
+      assignment_id: assignment.id,
+      job_ref: other_item.id
+    }
+
+    assert {:error, %RuntimeError{message: "roll back queue"}} =
+             DB.transaction(db, fn txn ->
+               assert {:ok, _} = Ledger.enqueue_in_txn(txn, attrs)
+               raise "roll back queue"
+             end)
+
+    refute_receive {:firehose_notice, %{"class" => "breathing.changed"}}
+
+    assert {:ok, seq} = Ledger.enqueue(db, attrs)
+    assert_breathing_notice(refs)
+    assert Tightbeam.Breathing.query(db, "assignment", assignment.id).reason == "queued_turn"
+
+    assert {:ok, %{seq: ^seq, owner_lease: lease}} = Ledger.claim_next(db, holder, "lane:test")
+    assert_breathing_notice(refs)
+    assert Tightbeam.Breathing.query(db, "assignment", assignment.id).reason == "running_turn"
+
+    assert :ok = Ledger.finish(db, seq, "delivered", nil, owner_lease: lease)
+    assert_breathing_notice(refs)
+    assert Tightbeam.Breathing.query(db, "assignment", assignment.id).reason == "no_current_path"
+
+    wake =
+      Wakes.schedule(db, %{
+        session_key: holder,
+        origin: "user:carla",
+        prompt: "Pending linked wait",
+        due_at: System.system_time(:millisecond) + 60_000,
+        assignment_id: assignment.id
+      })
+
+    assert_breathing_notice(refs)
+    assert Tightbeam.Breathing.query(db, "assignment", assignment.id).reason == "pending_wake"
+
+    cancel = %{create | verb: "wake", params: %{cancel_wake_id: wake.wake_id}}
+    assert {:ok, %{canceled: true}} = Dispatch.dispatch(db, handlers, cancel)
+    assert_breathing_notice(refs)
+    assert Tightbeam.Breathing.query(db, "assignment", assignment.id).reason == "no_current_path"
+
+    internal_wake =
+      Wakes.schedule(db, %{
+        session_key: holder,
+        origin: "process:tightbeam",
+        prompt: "Consume a linked wait",
+        consumer: "fixture",
+        due_at: System.system_time(:millisecond) + 60_000,
+        assignment_id: assignment.id,
+        work_item_id: other_item.id
+      })
+
+    assert_breathing_notice(refs)
+    assert Tightbeam.Breathing.query(db, "assignment", assignment.id).reason == "pending_wake"
+
+    assert {:ok, :ok} =
+             DB.transaction(db, &Wakes.consume_internal_in_txn(&1, internal_wake.wake_id))
+
+    assert_breathing_notice(refs)
+    assert Tightbeam.Breathing.query(db, "assignment", assignment.id).reason == "no_current_path"
+
+    assert {:ok, {:ok, %{state: "pending"}}} =
+             DB.transaction(db, fn txn ->
+               DB.Txn.q(txn, "UPDATE wakes SET consumer='prompt' WHERE wakeId=?1", [
+                 internal_wake.wake_id
+               ])
+
+               Wakes.prepare_prompt_source_for_batch_in_txn(
+                 txn,
+                 internal_wake.wake_id,
+                 holder,
+                 internal_wake.prompt
+               )
+             end)
+
+    assert_breathing_notice(refs)
+    assert Tightbeam.Breathing.query(db, "assignment", assignment.id).reason == "pending_wake"
+
+    assert {:ok, :ok} =
+             DB.transaction(db, fn txn ->
+               DB.Txn.q(txn, "UPDATE wakes SET consumer='fixture' WHERE wakeId=?1", [
+                 internal_wake.wake_id
+               ])
+
+               Wakes.consume_internal_in_txn(txn, internal_wake.wake_id)
+             end)
+
+    assert_breathing_notice(refs)
+
+    interrupt = fn txn ->
+      Tightbeam.Assignments.interrupt_for_retire_in_txn(txn, holder, "carla", "user:carla")
+    end
+
+    assert {:error, %RuntimeError{message: "roll back closure"}} =
+             DB.transaction(db, fn txn ->
+               assert [_] = interrupt.(txn)
+               raise "roll back closure"
+             end)
+
+    refute_receive {:firehose_notice, %{"class" => "assignment.changed"}}
+
+    assert {:ok, [%{assignment_id: closed_id}]} = DB.transaction(db, interrupt)
+    assert closed_id == assignment.id
+
+    assert_receive {:firehose_notice,
+                    %{
+                      "class" => "assignment.changed",
+                      "subscriptionId" => "old-dialog",
+                      "op" => "observe",
+                      "refs" => ^refs,
+                      "payload" => invalidation
+                    } = notice}
+
+    assert invalidation == %{}
+    refute Map.has_key?(notice, "resource")
+    refute_receive {:firehose_notice, %{"class" => "assignment.changed"}}
+    refute_receive {:firehose_notice, %{"class" => "assignment.closed"}}
+    assert_breathing_notice(refs)
+
+    assert Tightbeam.Breathing.query(db, "assignment", assignment.id).reason ==
+             "assignment_closed"
+
+    reopen = %{
+      create
+      | verb: "reopen-assignment",
+        params: %{assignment_id: assignment.id, reason: "Resume dialog activity"}
+    }
+
+    assert {:ok, %{state: "open"}} = Dispatch.dispatch(db, handlers, reopen)
+    assert_breathing_notice(refs)
+    assert Tightbeam.Breathing.query(db, "assignment", assignment.id).reason == "no_current_path"
+    refute_receive {:firehose_notice, %{"class" => "breathing.changed"}}
+  end
+
+  defp assert_breathing_notice(refs) do
+    assert_receive {:firehose_notice,
+                    %{
+                      "class" => "breathing.changed",
+                      "subscriptionId" => "dialog",
+                      "op" => "observe",
+                      "payload" => payload,
+                      "refs" => ^refs
+                    }}
+
+    assert payload == %{}
   end
 
   test "concurrent transaction handoffs reach the firehose in database commit order" do
@@ -2312,6 +2642,17 @@ defmodule Tightbeam.Firehose.PublisherTest do
                "SELECT requesterKind,requesterId,reasonKind,causalSourceKind,causalSourceId,outcomeKind,dispositionKind,dispositionId FROM wake_cancellations WHERE wakeId=?1",
                [wake_id]
              )
+  end
+
+  defp receive_dialog_transition_notice do
+    # Main's row reactions may publish item snapshots between these transitions.
+    case receive_notice() do
+      %{"class" => "work_item.updated", "refs" => %{"workItemId" => "wi_dialog"}} ->
+        receive_dialog_transition_notice()
+
+      notice ->
+        notice
+    end
   end
 
   defp receive_notice do
