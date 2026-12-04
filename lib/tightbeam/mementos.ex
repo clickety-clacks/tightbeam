@@ -4,8 +4,11 @@ defmodule Tightbeam.Mementos do
   the current table and never reconstruct a value from previous writes.
   """
 
+  require Logger
+
   alias Tightbeam.DB
   alias Tightbeam.DB.Txn
+  alias Tightbeam.ErrorDiagnostic
 
   @record_kinds ~w(work_item assignment attest)
   @name ~r/^[A-Za-z0-9][A-Za-z0-9_-]*$/
@@ -235,10 +238,7 @@ defmodule Tightbeam.Mementos do
 
       case result do
         {:ok, {value, effects}} ->
-          handlers =
-            Map.get(original, :rule_effect_handlers) || Tightbeam.Gateway.handlers(%{db: db})
-
-          Tightbeam.Dispatch.close_rule_effects(db, handlers, effects)
+          Tightbeam.Dispatch.close_rule_effects(db, effects)
           value
 
         {:error, error} ->
@@ -505,8 +505,17 @@ defmodule Tightbeam.Mementos do
     |> current_rows(kind, id)
     |> Enum.reduce_while(%{}, fn [name, values], mementos ->
       case JSON.decode(values) do
-        {:ok, decoded} -> {:cont, Map.put(mementos, name, decoded)}
-        {:error, _} -> {:halt, :invalid_json}
+        {:ok, decoded} ->
+          {:cont, Map.put(mementos, name, decoded)}
+
+        {:error, reason} ->
+          diagnostic = ErrorDiagnostic.json_decode(reason)
+
+          Logger.warning(
+            "Memento list decoding failed (#{Map.get(diagnostic, "error", "invalid_json")})"
+          )
+
+          {:halt, :invalid_json}
       end
     end)
     |> case do

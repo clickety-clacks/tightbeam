@@ -1785,7 +1785,7 @@ defmodule Tightbeam.Assignments do
                   prompt = "[assignment: #{assignment.id}]\n\n" <> call.params.brief
 
                   delivery =
-                    Tightbeam.Gateway.deliver_prompt_in_txn(
+                    Tightbeam.Delivery.deliver_prompt_in_txn(
                       txn,
                       assignment.holderKey,
                       call.origin,
@@ -1887,13 +1887,13 @@ defmodule Tightbeam.Assignments do
 
       case result do
         {:accepted_in_txn, event_id, {:created, assignment, delivery, effects}} ->
-          close_memento_effects(db, call, effects)
+          Dispatch.close_rule_effects(db, effects)
           assignment = finalize_created_assignment(call, assignment, delivery)
 
           {:accepted_in_txn, event_id, %{assignment: assignment}}
 
         {:created, assignment, delivery, effects} ->
-          close_memento_effects(db, call, effects)
+          Dispatch.close_rule_effects(db, effects)
           finalize_created_assignment(call, assignment, delivery)
 
         {:replayed, assignment} ->
@@ -2052,7 +2052,7 @@ defmodule Tightbeam.Assignments do
           &attest_commits(&1, &2, call, &3)
         )
 
-      close_memento_effects(db, call, Map.get(result, :memento_close_effects, []))
+      Dispatch.close_rule_effects(db, Map.get(result, :memento_close_effects, []))
       result = Map.delete(result, :memento_close_effects)
 
       result =
@@ -2079,16 +2079,6 @@ defmodule Tightbeam.Assignments do
 
     error in Mementos.Refusal ->
       memento_refusal(error)
-  end
-
-  defp close_memento_effects(_db, _call, []), do: :ok
-
-  defp close_memento_effects(db, call, effects) do
-    Dispatch.close_rule_effects(
-      db,
-      call[:rule_effect_handlers] || Tightbeam.Gateway.handlers(%{db: db}),
-      effects
-    )
   end
 
   defp memento_refusal(error),

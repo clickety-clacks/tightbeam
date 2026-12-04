@@ -52,6 +52,8 @@ defmodule Tightbeam.Wire.Router do
 
   use Plug.Router
   use Tightbeam.Wire.OperationRegistry
+  # Every item name passed to StateResources.encode_item must be declared.
+  use Tightbeam.StateResourceContract.ItemNameCheck
 
   @websocket_read_timeout :infinity
 
@@ -5043,7 +5045,9 @@ defmodule Tightbeam.Wire.Router do
   end
 
   defp reraise_overload(error, stacktrace) do
-    if DB.overload_error?(error), do: reraise(error, stacktrace), else: :ok
+    if DB.overload_error?(error) or DB.transient_error?(error),
+      do: reraise(error, stacktrace),
+      else: :ok
   end
 
   defp error_status("forbidden"), do: 403

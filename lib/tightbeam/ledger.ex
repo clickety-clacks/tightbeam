@@ -2015,6 +2015,13 @@ defmodule Tightbeam.Ledger do
         Enum.each(seqs, &append_terminal_in_txn(txn, &1, terminal, opts))
         []
 
+      :work_item_followthrough ->
+        Enum.each(seqs, fn seq ->
+          Tightbeam.RowReactions.work_item_terminal_in_txn(txn, seq, terminal, opts[:work_outcome])
+        end)
+
+        []
+
       :stale_settlement_history ->
         event = Keyword.fetch!(opts, :stale_settlement_event)
         Enum.each(seqs, &append_stale_settlement_terminal_in_txn(txn, &1, terminal, event))
@@ -2080,7 +2087,7 @@ defmodule Tightbeam.Ledger do
     do: [:recovery_notice, :history, :row_commit, :publish, :session_status]
 
   defp terminal_effects(:normal_finish),
-    do: [:row_commit, :history, :publish, :session_status, :recovery_notice]
+    do: [:row_commit, :history, :work_item_followthrough, :publish, :session_status, :recovery_notice]
 
   defp terminal_effects(:retirement_drain),
     do: [:row_commit, :recovery_notice, :history, :publish, :retired_session_status]

@@ -62,6 +62,7 @@ core Tightbeam.TurnEvents
 core Tightbeam.TurnLifecycle
 core Tightbeam.TurnObservations
 core Tightbeam.Unroutable
+core Tightbeam.WakeStore
 core Tightbeam.Wakes
 coordination Tightbeam.Archetypes
 coordination Tightbeam.ArtifactArchive
@@ -276,3 +277,4 @@ wire Tightbeam.Wire.Router
 wire Tightbeam.Wire.Socket
 composition Tightbeam.Application
 composition Tightbeam.Boot
+composition Tightbeam.Delivery.AdmissionEffects

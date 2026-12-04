@@ -43,6 +43,8 @@ defmodule Tightbeam.FeatureFlags do
      "TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", false, :schema, :numeric_boolean}
   ]
   @late_startup [
+    {"TIGHTBEAM_WORK_ITEM_FOLLOWTHROUGH_ENABLED", :work_item_followthrough_enabled,
+     "TIGHTBEAM_WORK_ITEM_FOLLOWTHROUGH_ENABLED", false, :data, :enable_only},
     {"TIGHTBEAM_WORK_ITEM_INDICATORS_ENABLED", :work_item_indicators_enabled,
      "TIGHTBEAM_WORK_ITEM_INDICATORS_ENABLED", false, :none, :boolean},
     {"TIGHTBEAM_WAIT_LINKS_ENABLED", :wait_links_enabled, "TIGHTBEAM_WAIT_LINKS_ENABLED", false,
