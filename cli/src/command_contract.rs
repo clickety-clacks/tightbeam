@@ -833,6 +833,9 @@ mod tests {
         // Flags first, so a presence flag is followed by a positional when there is
         // one: the tokenizer must not take that word as the flag's value.
         let mut argv = vec![command.verb.clone()];
+        if command.verb == "decision-requests-catchup" {
+            argv.extend(["--as-user".to_owned(), "contract".to_owned()]);
+        }
         for param in chosen {
             if let Some(flag) = &param.flag {
                 argv.push(format!("--{flag}"));
@@ -915,15 +918,24 @@ mod tests {
                     );
                 }
 
-                for (flag, field) in [
-                    ("--as-process", "asProcess"),
-                    ("--as-user", "asUser"),
-                    ("--as", "as"),
-                ] {
-                    let mut with_identity = argv.clone();
-                    with_identity.extend([flag.to_owned(), "contract".to_owned()]);
-                    let body = emitted(with_identity).unwrap();
-                    assert_eq!(body[field], Value::from("contract"), "{verb} {flag}");
+                if verb == "decision-requests-catchup" {
+                    assert_eq!(body["asUser"], "contract");
+                    for flag in ["--as-process", "--as"] {
+                        let mut with_identity = argv.clone();
+                        with_identity.extend([flag.to_owned(), "contract".to_owned()]);
+                        assert!(emitted(with_identity).is_err(), "{verb} accepted {flag}");
+                    }
+                } else {
+                    for (flag, field) in [
+                        ("--as-process", "asProcess"),
+                        ("--as-user", "asUser"),
+                        ("--as", "as"),
+                    ] {
+                        let mut with_identity = argv.clone();
+                        with_identity.extend([flag.to_owned(), "contract".to_owned()]);
+                        let body = emitted(with_identity).unwrap();
+                        assert_eq!(body[field], Value::from("contract"), "{verb} {flag}");
+                    }
                 }
 
                 let mut mistyped = argv.clone();
