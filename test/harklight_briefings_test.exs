@@ -89,7 +89,7 @@ defmodule Tightbeam.HarklightBriefingsTest do
                )
     end
 
-    payload = Tightbeam.JSON.encode!(%{"decision_request_id" => request_id})
+    payload = JSON.encode!(%{"decision_request_id" => request_id})
     session_key = ctx.compiler.session_key
 
     assert {:ok, :ok} =
