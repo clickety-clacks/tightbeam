@@ -2049,6 +2049,80 @@ defmodule Tightbeam.LaneTest do
              DB.query(ctx.db, "SELECT publishedAt FROM turns WHERE seq=?1", [other])
   end
 
+  describe "terminals no lane publishes" do
+    setup ctx do
+      parent = self()
+      scheduler = :"wake_scheduler_#{System.unique_integer([:positive])}"
+      Process.register(self(), scheduler)
+
+      opts = [
+        db: ctx.db,
+        lane_sup: ctx.lane_sup,
+        task_sup: ctx.task_sup,
+        wake_scheduler: scheduler,
+        runner: fn _ -> flunk("drained or unclaimable turns must not run") end,
+        interval: 60_000,
+        terminal_publisher: fn row -> send(parent, {:frame, row.seq, row.status}) end,
+        on_terminal: fn session_key, seq -> send(parent, {:notified, session_key, seq}) end,
+        name: LaneManager
+      ]
+
+      %{manager_opts: opts}
+    end
+
+    test "a retirement drain is published at its commit, with the recipient doorbell", ctx do
+      start_supervised!({LaneManager, ctx.manager_opts})
+      :ok = LaneManager.reconcile(LaneManager)
+      first = enqueue!(ctx.db, "k1", "queued one")
+      second = enqueue!(ctx.db, "k1", "queued two")
+
+      assert {:ok, [^first, ^second]} =
+               DB.transaction(
+                 ctx.db,
+                 &Ledger.drain_queued_for_retire_in_txn(&1, "k1", "session retired")
+               )
+
+      for seq <- [first, second] do
+        assert_receive {:frame, ^seq, "canceled"}
+        assert_receive {:"$gen_cast", {:recipient_ready, "k1"}}
+        assert_receive {:notified, "k1", ^seq}
+      end
+
+      assert eventually(fn -> is_integer(published_at(ctx.db, second)) end)
+      assert is_integer(published_at(ctx.db, first))
+    end
+
+    test "unclaimable turns are published at the commit that fails them", ctx do
+      start_supervised!({LaneManager, ctx.manager_opts})
+      :ok = LaneManager.reconcile(LaneManager)
+      seq = enqueue!(ctx.db, "k1", "orphaned")
+      {:ok, _} = DB.query(ctx.db, "UPDATE sessions SET state='retired' WHERE sessionKey='k1'")
+
+      assert [^seq] = Ledger.fail_unclaimable(ctx.db, "k1", :session_retired)
+      assert_receive {:frame, ^seq, "failed"}
+      assert_receive {:"$gen_cast", {:recipient_ready, "k1"}}
+      assert_receive {:notified, "k1", ^seq}
+      assert eventually(fn -> is_integer(published_at(ctx.db, seq)) end)
+    end
+
+    test "a drain committed while the manager is down is published by its startup pass", ctx do
+      seq = enqueue!(ctx.db, "k1", "drained while down")
+
+      assert {:ok, [^seq]} =
+               DB.transaction(
+                 ctx.db,
+                 &Ledger.drain_queued_for_retire_in_txn(&1, "k1", "session retired")
+               )
+
+      assert published_at(ctx.db, seq) == nil
+      start_supervised!({LaneManager, ctx.manager_opts})
+      assert_receive {:frame, ^seq, "canceled"}
+      assert_receive {:"$gen_cast", {:recipient_ready, "k1"}}
+      assert_receive {:notified, "k1", ^seq}
+      assert eventually(fn -> is_integer(published_at(ctx.db, seq)) end)
+    end
+  end
+
   test "a terminal that completes normally is notified once and is not republished", ctx do
     parent = self()
     scheduler = :"wake_scheduler_#{System.unique_integer([:positive])}"

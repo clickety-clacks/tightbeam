@@ -903,7 +903,12 @@ defmodule Tightbeam.SessionLane do
             state.lane_owner <> ":claim-reconciliation"
           )
 
-        Enum.each(recovered, &notify_terminal(state, &1))
+        # No lane publishes these. The lane manager sends the whole terminal
+        # notification and marks them; a lane that dies first is republished
+        # on exit. A lane without a manager only notifies, as before.
+        if state.lane_manager != nil and recovered != [],
+          do: GenServer.cast(state.lane_manager, {:publish_terminals, recovered}),
+          else: Enum.each(recovered, &notify_terminal(state, &1))
 
         %{
           state

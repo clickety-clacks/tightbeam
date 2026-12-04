@@ -1300,9 +1300,9 @@ defmodule Tightbeam.Ledger do
 
   @doc """
   Age a session's queued turns into `failed` under a named cause — the backstop
-  for work no claim can ever reach. Returns the seqs transitioned; they carry
-  `endedAt` with no `publishedAt`, so the reconciler's existing
-  `unpublished_terminals/1` feed publishes them like any other terminal.
+  for work no claim can ever reach. Returns the seqs transitioned. They carry
+  `endedAt` with no `publishedAt`, and the commit hands them to the lane
+  manager, which publishes them like any other terminal.
 
   The CAUSE is a predicate of the UPDATE, not a fact sampled beforehand. The
   diagnosis in `claim_next/3` and the failure here are separate transactions, so
@@ -1359,6 +1359,8 @@ defmodule Tightbeam.Ledger do
             )
             |> Enum.map(&hd/1)
             |> Enum.sort()
+
+          Tightbeam.LaneManager.publish_terminals_in_txn(txn, seqs)
 
           end_turns_in_txn(
             txn,
@@ -1571,7 +1573,8 @@ defmodule Tightbeam.Ledger do
 
   Invariant (newly minted): a retired session can never execute, so its queued
   turns are canceled, not failed; this is the single drain point for every retire.
-  Setting endedAt routes each row through the existing terminal publication sweep.
+  The commit hands the drained seqs to the lane manager, which publishes them;
+  rows left unpublished by a crash are published by its startup pass.
   """
   @spec drain_queued_for_retire_in_txn(Txn.t(), String.t(), String.t()) :: [integer()]
   def drain_queued_for_retire_in_txn(%Txn{} = txn, session_key, reason) do
@@ -1597,6 +1600,7 @@ defmodule Tightbeam.Ledger do
     )
 
     seqs = Enum.map(rows, &hd/1)
+    Tightbeam.LaneManager.publish_terminals_in_txn(txn, seqs)
 
     end_turns_in_txn(
       txn,
