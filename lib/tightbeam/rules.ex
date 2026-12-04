@@ -873,7 +873,17 @@ defmodule Tightbeam.Rules do
   @doc "Resolve a validated notice against the same transaction snapshot as its rule."
   @spec resolve_notice_in_txn(DB.Txn.t(), map(), map()) :: {:ok, map()} | {:error, term()}
   def resolve_notice_in_txn(%DB.Txn{} = txn, rule, call) do
-    RailRemedy.resolve_notice(txn, rule.notice, notice_bindings(txn, call, rule))
+    case RailRemedy.resolve_notice(txn, rule.notice, notice_bindings(txn, call, rule)) do
+      {:ok, resolved} ->
+        {:ok,
+         Map.put(resolved, :rule_provenance, %{
+           "source" => remedy_selector(rule),
+           "revision" => rule[:notice_revision] || rule.identity_manifest_sha
+         })}
+
+      error ->
+        error
+    end
   end
 
   defp normalize_predicate_conditions(conditions) when is_list(conditions) do
@@ -2286,7 +2296,7 @@ defmodule Tightbeam.Rules do
         rule =
           validate_rule!(path, 1, definition, verbs, base_dir, snapshot.revision, :substrate, [])
 
-        %{rule | name: "#{name}@#{revision || hash}"}
+        Map.merge(rule, %{name: "#{name}@#{revision || hash}", notice_revision: revision || hash})
 
       kind when kind in ["reaction", "reminder"] ->
         family = "#{name}@#{revision || hash}"

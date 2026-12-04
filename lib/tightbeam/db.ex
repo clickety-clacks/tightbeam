@@ -685,6 +685,7 @@ defmodule Tightbeam.DB do
       when is_function(prepare, 1) and (is_function(after_commit) or is_atom(after_commit)) do
     {prepare, after_commit, opts} =
       owner_adapter!(:transaction_followups).follow_up(prepare, after_commit, opts)
+
     startup? = match?(%Migration{}, server) or Process.get(@startup_wait_key)
     deadline = if startup?, do: nil, else: System.monotonic_time(:millisecond) + call_timeout()
 
@@ -761,6 +762,7 @@ defmodule Tightbeam.DB do
             outbox: reference() | nil,
             outbox_owner: pid() | nil,
             query_trace: term(),
+            notice_occurrence: {String.t(), String.t() | nil, reference()} | nil,
             fenced_archetypes: MapSet.t(),
             deadline: integer() | :infinity
           }
@@ -769,6 +771,7 @@ defmodule Tightbeam.DB do
       :outbox,
       :outbox_owner,
       :query_trace,
+      :notice_occurrence,
       fenced_archetypes: MapSet.new(),
       deadline: :infinity
     ]

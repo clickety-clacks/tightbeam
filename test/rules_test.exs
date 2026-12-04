@@ -2606,6 +2606,73 @@ defmodule Tightbeam.RulesTest do
            end)
   end
 
+  test "generic row-commit wake and accepted action commit together after interruption", ctx do
+    set_notice_test_flag(:follow_up_data_rows, true)
+    holder = engineering_session(ctx.db, "atomic-notice-holder", "carla", archetype: "coder")
+    name = "observe-atomic-queue"
+
+    put_raw(ctx, """
+    [[rule]]
+    name = "#{name}"
+    verb = "post"
+    edges = ["row-commit"]
+    effect = "notice"
+    text = "Observe the queued turn"
+    deny_when = [{ fact = "turn.queued_count", op = "eq", value = 1 }]
+
+    [rule.notice]
+    target_session = "#{holder.session_key}"
+    prompt = "Queued turn observed."
+    idempotency_key = "current"
+    """)
+
+    Rules.load!(ctx.base_dir, Map.keys(ctx.handlers))
+    :ok = Wakes.activate_wait_recognition(ctx.db)
+
+    {{:ok, seq}, {pending_id, _payload} = pending} =
+      commit_operational_notice(ctx.db, :retry, fn ->
+        Ledger.enqueue(ctx.db, %{
+          session_key: holder.session_key,
+          origin: "process:seed",
+          message_id: "atomic-notice-source",
+          prompt: "Queued work"
+        })
+      end)
+
+    assert notice_count(ctx.db, "remedy:#{name}") == 0
+    assert {:ok, [[0]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM row_reaction_actions")
+
+    finish_operational_follow_up(ctx.db, pending, "queued_turn", seq, nil, "queued")
+    wake_id = historical_review_wake_id(name, holder.session_key, "current")
+
+    assert %{wake_id: ^wake_id, due_at: due_at} = Wakes.get(ctx.db, wake_id)
+
+    query = """
+    SELECT a.status,a.plan,a.result,e.event
+    FROM row_reaction_actions a JOIN row_reaction_events e ON e.org=a.org AND e.eventId=a.eventId
+    """
+
+    assert {:ok, [["accepted", plan, result, event]]} = recorded = DB.query(ctx.db, query)
+
+    assert %{
+             "rule" => ^name,
+             "kind" => "schedule_notice",
+             "provenance" => %{"source" => %{"source" => "identity", "name" => ^name}}
+           } = JSON.decode!(plan)
+
+    assert %{"scheduled_wake_id" => ^wake_id, "due_at" => ^due_at} = JSON.decode!(result)
+
+    assert %{
+             "kind" => "generic_rule_notice",
+             "occurrence" => ["recognition", ^pending_id, nil, 1, 0],
+             "source" => %{"kind" => "queued_turn", "id" => ^seq}
+           } = JSON.decode!(event)
+
+    replay_operational_notice(ctx.db, pending, nil)
+    assert DB.query(ctx.db, query) == recorded
+    assert notice_count(ctx.db, "remedy:#{name}") == 1
+  end
+
   test "a filing fact selects its addressed principal and routes an exact request notice", ctx do
     assert {:ok, _} =
              DB.query(ctx.db, "INSERT INTO users (userId,isAdmin,createdAt) VALUES ('carla',0,1)")
