@@ -1,7 +1,99 @@
 defmodule Tightbeam.Harness.CapacityProbeTest do
   use ExUnit.Case, async: true
 
-  alias Tightbeam.Harness.CapacityProbe
+  import ExUnit.CaptureLog
+
+  alias Tightbeam.Harness.{CapacityProbe, Support}
+
+  @cli Path.expand("../../../cli/target/release/tightbeam", __DIR__)
+  @credential_warning "capacity probe: invalid credential JSON (Syntax)"
+
+  @tag :tmp_dir
+  test "the local launcher reports a credential parse category and preserves the typed refusal",
+       %{tmp_dir: dir} do
+    credential = malformed_credential(dir)
+    target = %{host_config: %{ssh: nil}, sh: &Support.system_cmd_out/1}
+
+    log =
+      capture_log(fn ->
+        assert CapacityProbe.read(target, @cli, :openai, credential) ==
+                 {:error, %{code: "CREDENTIAL_REJECTED"}}
+      end)
+
+    assert log =~ @credential_warning
+    refute log =~ credential
+    refute log =~ "private-account-marker"
+  end
+
+  @tag :tmp_dir
+  test "the SSH launcher passes only exact probe warnings and keeps the probe result",
+       %{tmp_dir: dir} do
+    credential = malformed_credential(dir)
+    ssh = Path.join(dir, "ssh")
+
+    File.write!(ssh, ~S"""
+    #!/bin/sh
+    printf '%s\n' 'private-ssh-marker' >&2
+    shift 5
+    exec sh -c "$*"
+    """)
+
+    probe = Path.join(dir, "probe")
+
+    File.write!(probe, """
+    #!/bin/sh
+    printf '%s\n' 'capacity probe: invalid credential JSON (Syntax) private-shell-marker' >&2
+    printf '%s\n' 'capacity probe: invalid provider timestamp (private-class-marker)' >&2
+    exec #{Support.shell_quote(@cli)} "$@"
+    """)
+
+    File.chmod!(ssh, 0o700)
+    File.chmod!(probe, 0o700)
+
+    run = fn [command | args] ->
+      {output, status} =
+        System.cmd(command, args,
+          env: [{"PATH", dir <> ":" <> System.fetch_env!("PATH")}],
+          stderr_to_stdout: true
+        )
+
+      assert output ==
+               ~s({"error":{"code":"CREDENTIAL_REJECTED"}}) <> "\n" <> @credential_warning <> "\n"
+
+      {output, status}
+    end
+
+    target = %{host_config: %{ssh: "fixture-target"}, sh: run}
+
+    log =
+      capture_log(fn ->
+        assert CapacityProbe.read(target, probe, :openai, credential) ==
+                 {:error, %{code: "CREDENTIAL_REJECTED"}}
+      end)
+
+    assert log =~ @credential_warning
+    assert length(:binary.matches(log, @credential_warning)) == 1
+    refute log =~ credential
+    refute log =~ "private-account-marker"
+    refute log =~ "private-ssh-marker"
+    refute log =~ "private-shell-marker"
+    refute log =~ "private-class-marker"
+  end
+
+  @tag :tmp_dir
+  test "the diagnostic filter preserves a command-not-found status", %{tmp_dir: dir} do
+    target = %{host_config: %{ssh: nil}, sh: &Support.system_cmd_out/1}
+    absent = Path.join(dir, "absent-command")
+
+    assert CapacityProbe.read(target, absent, :openai, "unused") ==
+             {:error, %{code: "CLI_MISSING"}}
+  end
+
+  defp malformed_credential(dir) do
+    path = Path.join(dir, "private-credential-path")
+    File.write!(path, "[private-account-marker]")
+    path
+  end
 
   test "only the normalized projection crosses the harness boundary" do
     response = %{

@@ -49,7 +49,11 @@ fn credential(path: &std::path::Path) -> ProbeResult {
         }
     })?;
     serde_json::from_slice(&raw).map_err(|cause| {
-        warn_parse("credential JSON", cause.classify());
+        warn_parse(
+            &mut io::stderr().lock(),
+            "credential JSON",
+            cause.classify(),
+        );
         error("CREDENTIAL_REJECTED")
     })
 }
@@ -183,14 +187,22 @@ fn request(request: ureq::Request) -> ProbeResult {
     match request.call() {
         Ok(response) if response.status() / 100 == 2 => {
             serde_json::from_reader(response.into_reader()).map_err(|cause| {
-                warn_parse("upstream response JSON", cause.classify());
+                warn_parse(
+                    &mut io::stderr().lock(),
+                    "upstream response JSON",
+                    cause.classify(),
+                );
                 error("UPSTREAM_CONTRACT_CHANGED")
             })
         }
         Err(ureq::Error::Status(401 | 403, _)) => Err(error("CREDENTIAL_REJECTED")),
         Err(ureq::Error::Status(429, response)) => Err(json!({
             "code": "UPSTREAM_RATE_LIMITED",
-            "retryAfterSeconds": retry_after(response.header("Retry-After"), now_ms())
+            "retryAfterSeconds": retry_after(
+                response.header("Retry-After"),
+                now_ms(),
+                &mut io::stderr().lock()
+            )
         })),
         Err(ureq::Error::Transport(transport)) if transport.kind() == ureq::ErrorKind::Io => {
             if std::error::Error::source(&transport)
@@ -206,7 +218,7 @@ fn request(request: ureq::Request) -> ProbeResult {
     }
 }
 
-fn retry_after(header: Option<&str>, now: i64) -> i64 {
+fn retry_after(header: Option<&str>, now: i64, warnings: &mut impl Write) -> i64 {
     let Some(header) = header.map(str::trim) else {
         return 60;
     };
@@ -214,7 +226,7 @@ fn retry_after(header: Option<&str>, now: i64) -> i64 {
         return match header.parse::<i64>() {
             Ok(seconds) => seconds.clamp(1, i64::MAX / 1000),
             Err(cause) => {
-                warn_parse("Retry-After duration", cause.kind());
+                warn_parse(warnings, "Retry-After duration", cause.kind());
                 60
             }
         };
@@ -230,17 +242,14 @@ fn retry_after(header: Option<&str>, now: i64) -> i64 {
             }
         }
         Err(cause) => {
-            warn_parse("Retry-After date", cause.kind());
+            warn_parse(warnings, "Retry-After date", cause.kind());
             60
         }
     }
 }
 
-fn warn_parse(field: &str, category: impl std::fmt::Debug) {
-    let _ = writeln!(
-        io::stderr().lock(),
-        "capacity probe: invalid {field} ({category:?})"
-    );
+fn warn_parse(warnings: &mut impl Write, field: &str, category: impl std::fmt::Debug) {
+    let _ = writeln!(warnings, "capacity probe: invalid {field} ({category:?})");
 }
 
 fn error(code: &str) -> Value {
@@ -295,12 +304,12 @@ fn field(document: &Value, name: &str) -> Result<Option<Value>, ()> {
     Ok(found.cloned())
 }
 
-fn provider_time(value: &Value) -> Option<i64> {
+fn provider_time(value: &Value, warnings: &mut impl Write) -> Option<i64> {
     if let Some(string) = value.as_str() {
         return match DateTime::parse_from_rfc3339(string) {
             Ok(date) => Some(date.timestamp_millis()),
             Err(cause) => {
-                warn_parse("provider timestamp", cause.kind());
+                warn_parse(warnings, "provider timestamp", cause.kind());
                 None
             }
         };
@@ -316,6 +325,14 @@ fn provider_time(value: &Value) -> Option<i64> {
 }
 
 fn codex_subscription(identity: Option<&str>, observed: i64) -> Value {
+    codex_subscription_with_warnings(identity, observed, &mut io::stderr().lock())
+}
+
+fn codex_subscription_with_warnings(
+    identity: Option<&str>,
+    observed: i64,
+    warnings: &mut impl Write,
+) -> Value {
     let claims = identity.and_then(jwt_claims);
     let statement_at = claims
         .as_ref()
@@ -323,9 +340,11 @@ fn codex_subscription(identity: Option<&str>, observed: i64) -> Value {
             ["chatgpt_subscription_last_checked", "iat"]
                 .into_iter()
                 .find_map(|name| match field(claims, name) {
-                    Ok(value) => value.as_ref().and_then(provider_time),
+                    Ok(value) => value
+                        .as_ref()
+                        .and_then(|value| provider_time(value, warnings)),
                     Err(()) => {
-                        warn_parse("provider statement time", "duplicate field");
+                        warn_parse(warnings, "provider statement time", "duplicate field");
                         None
                     }
                 })
@@ -333,7 +352,7 @@ fn codex_subscription(identity: Option<&str>, observed: i64) -> Value {
         .unwrap_or(observed);
     let period_end = match &claims {
         Some(claims) => match field(claims, "chatgpt_subscription_active_until") {
-            Ok(Some(value)) => provider_time(&value).ok_or("unrecognized_value"),
+            Ok(Some(value)) => provider_time(&value, warnings).ok_or("unrecognized_value"),
             Ok(None) => Err("not_exposed_by_provider"),
             Err(()) => Err("unrecognized_value"),
         },
@@ -892,31 +911,60 @@ mod tests {
 
     #[test]
     fn retry_after_is_honored_for_duration_and_http_date() {
-        assert_eq!(retry_after(None, 0), 60);
-        assert_eq!(retry_after(Some("0"), 0), 1);
-        assert_eq!(retry_after(Some("97"), 0), 97);
+        let mut warnings = Vec::new();
+        assert_eq!(retry_after(None, 0, &mut warnings), 60);
+        assert_eq!(retry_after(Some("0"), 0, &mut warnings), 1);
+        assert_eq!(retry_after(Some("97"), 0, &mut warnings), 97);
         assert_eq!(
-            retry_after(Some("Thu, 01 Jan 1970 00:02:00 GMT"), 60_001),
+            retry_after(Some("Thu, 01 Jan 1970 00:02:00 GMT"), 60_001, &mut warnings),
             60
         );
-        assert_eq!(retry_after(Some("private-invalid-retry-after"), 0), 60);
-        assert_eq!(retry_after(Some("9999999999999999999999"), 0), 60);
+        assert!(warnings.is_empty());
+
+        assert_eq!(
+            retry_after(Some("private-invalid-retry-after"), 0, &mut warnings),
+            60
+        );
+        assert_eq!(
+            retry_after(Some("9999999999999999999999"), 0, &mut warnings),
+            60
+        );
+        assert_eq!(
+            String::from_utf8(warnings).unwrap(),
+            concat!(
+                "capacity probe: invalid Retry-After date (Invalid)\n",
+                "capacity probe: invalid Retry-After duration (PosOverflow)\n",
+            )
+        );
     }
 
     #[test]
     fn invalid_and_conflicting_statement_times_keep_the_existing_fallback() {
-        let invalid = json!("private-invalid-statement-time");
-        assert_eq!(provider_time(&invalid), None);
-        assert_eq!(provider_time(&json!("1970-01-01T00:00:05Z")), Some(5_000));
+        let mut warnings = Vec::new();
+        assert_eq!(
+            provider_time(&json!("1970-01-01T00:00:05Z"), &mut warnings),
+            Some(5_000)
+        );
+        assert!(warnings.is_empty());
 
         let payload = json!({
+            "chatgpt_subscription_active_until": "private-invalid-statement-time",
             "chatgpt_subscription_last_checked": 10,
             "private_account": { "chatgpt_subscription_last_checked": 20 },
             "iat": 5
         });
         let claims = URL_SAFE_NO_PAD.encode(payload.to_string());
         let identity = format!("ignored.{claims}.ignored");
-        assert_eq!(codex_subscription(Some(&identity), 99)["observedAt"], 5_000);
+        let subscription = codex_subscription_with_warnings(Some(&identity), 99, &mut warnings);
+        assert_eq!(subscription["observedAt"], 5_000);
+        assert_eq!(subscription["periodEndUnknownReason"], "unrecognized_value");
+        assert_eq!(
+            String::from_utf8(warnings).unwrap(),
+            concat!(
+                "capacity probe: invalid provider statement time (\"duplicate field\")\n",
+                "capacity probe: invalid provider timestamp (Invalid)\n",
+            )
+        );
     }
 
     fn check_pinned_lachesis_usage_fixtures() {
