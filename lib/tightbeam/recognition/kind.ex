@@ -59,10 +59,23 @@ defmodule Tightbeam.Recognition.Kind do
             ) :: outcome()
 
   @doc """
-  Make the deliveries a `replay/3` returned as `{:deliver, deliveries}`. Runs
-  after the replay commits and outside any transaction; the row settles only
-  afterwards, so delivery is at least once. Required for a kind that returns
-  `{:deliver, _}`.
+  Complete the deliveries a `replay/3` returned as `{:deliver, deliveries}`.
+
+  The replay's transaction commits the durable work: the fired wake, the turn
+  it queued and its receipt. The deliveries are what follows the commit, such
+  as publishing the message and nudging the session's lane. They are not
+  stored.
+
+  - **Inline,** the row settles with the replay, and the caller completes the
+    deliveries itself, at tuple position 1 of the value it receives, as it
+    does for a closure.
+  - **On retry,** the worker calls `deliver/2` after the replay commits, then
+    settles the row.
+
+  The guarantee: the durable work commits together, once. The deliveries after
+  it are best effort. If the process stops between the commit and `deliver/2`,
+  they run zero times: the durable work stands, and a later replay recognizes
+  nothing, so it does not run them. Today's retried closures behave the same.
   """
   @callback deliver(Tightbeam.DB.server(), deliveries :: [term()]) :: term()
 

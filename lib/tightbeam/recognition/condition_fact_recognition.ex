@@ -10,9 +10,11 @@ defmodule Tightbeam.Recognition.ConditionFactRecognition do
   it did not file in this commit, or file one it does not recognize. The
   source is the transitions' `domain:row_id` pairs and each recognized fact.
 
-  Delivery runs after the replay commits and before the row settles, so a
-  crash in between replays the row: at least once. Recognition is idempotent,
-  so a repeated replay recognizes nothing twice.
+  The fired wakes, their turns and receipts commit with the replay, once.
+  Delivery (publishing the message, nudging the lane) follows that commit and
+  is best effort: inline the caller makes it, on retry `deliver/2` does. If
+  the process stops in between it runs zero times, and a replay recognizes
+  nothing again, because recognition is idempotent.
   """
 
   @behaviour Tightbeam.Recognition.Kind

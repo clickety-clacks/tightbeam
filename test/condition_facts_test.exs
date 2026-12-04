@@ -387,17 +387,23 @@ defmodule Tightbeam.ConditionFactsTest do
     assert {:ok, []} = DB.query(ctx.db, "PRAGMA foreign_key_check")
   end
 
-  # A filing's follow-up recognizes the fact it filed and delivers what that
-  # owes outside the transaction. Stored as data, it names the fact; stopped
-  # after commit, it replays under a later build and fires the waiting wake.
-  # The closure row from the same site is refused by that build.
-  test "a filing stopped after commit recognizes its fact under a later build", ctx do
+  # A filing's follow-up recognizes the fact it filed; the durable turn
+  # commits with that, and the delivery (publication and lane nudge) follows.
+  # Stored as data and stopped after commit, it replays under a later build:
+  # the waiting wake fires and its delivery is made. The closure row from the
+  # same site is refused by that build.
+  test "a filing stopped after commit recognizes its fact and delivers under a later build",
+       ctx do
     import ExUnit.CaptureLog
     alias Tightbeam.FollowUpReplay
     alias Tightbeam.Recognition.{ConditionFactRecognition, TransitionCodec}
 
+    # The caller's scheduler nudge is observed, not acted on, so only the
+    # follow-up fires the wake.
+    nudges = start_supervised!({FactNudgeSpy, self()}, id: :nudges)
+
     file = fn server, scope ->
-      ConditionFacts.file(server, ctx.scheduler, %{
+      ConditionFacts.file(server, nudges, %{
         kind: "deploy-succeeded",
         scope: scope,
         origin: "process:ci",
@@ -405,17 +411,22 @@ defmodule Tightbeam.ConditionFactsTest do
       })
     end
 
-    data_wake = condition_wake(ctx, "deploy-succeeded", "prod")
-    closure_wake = condition_wake(ctx, "deploy-succeeded", "canary")
+    data_wake = direct_condition_wake(ctx, "deploy-succeeded", "prod")
+    closure_wake = direct_condition_wake(ctx, "deploy-succeeded", "canary")
     {:ok, _} = DB.query(ctx.db, "DELETE FROM pending_recognition")
 
     FollowUpReplay.data_rows!(true)
     proxy = start_supervised!({FollowUpReplay.EffectRefusal, ctx.db}, id: :data_filing)
     {%{fact_id: data_fact}, _log} = with_log(fn -> file.(proxy, "prod") end)
 
-    # The wake waits: the recognition is owed, as data naming the fact.
-    assert Wakes.get(ctx.db, data_wake.wake_id).state == "pending"
-    assert [[2, payload, 0, 0]] = FollowUpReplay.pending(ctx.db)
+    FollowUpReplay.data_rows!(false)
+    closure_proxy = start_supervised!({FollowUpReplay.EffectRefusal, ctx.db}, id: :closure_filing)
+    {%{fact_id: closure_fact}, _log} = with_log(fn -> file.(closure_proxy, "canary") end)
+
+    # Both are owed; neither wake has fired or been delivered.
+    assert [[2, payload, 0, 0], [1, closure_payload, 0, 0]] =
+             owed = FollowUpReplay.pending(ctx.db)
+
     refute payload =~ "Elixir."
 
     assert %{
@@ -429,13 +440,6 @@ defmodule Tightbeam.ConditionFactsTest do
     assert [%{domain: "condition_fact", row_id: ^data_fact}] =
              TransitionCodec.decode!(encoded)
 
-    FollowUpReplay.data_rows!(false)
-    closure_proxy = start_supervised!({FollowUpReplay.EffectRefusal, ctx.db}, id: :closure_filing)
-    {%{fact_id: closure_fact}, _log} = with_log(fn -> file.(closure_proxy, "canary") end)
-
-    {:ok, [[closure_payload]]} =
-      DB.query(ctx.db, "SELECT payload FROM pending_recognition WHERE version=1")
-
     md5 = ConditionFacts.module_info(:md5)
 
     assert {ConditionFacts, ^md5, callback, %{fact_id: ^closure_fact}, [transition], true} =
@@ -443,6 +447,7 @@ defmodule Tightbeam.ConditionFactsTest do
 
     assert :erlang.fun_info(callback, :module) == {:module, ConditionFacts}
     assert %{domain: "condition_fact", row_id: ^closure_fact} = transition
+    drain_lane_nudges()
 
     FollowUpReplay.later_build!(
       ConditionFacts,
@@ -454,15 +459,169 @@ defmodule Tightbeam.ConditionFactsTest do
       FollowUpReplay.source_path("lib/tightbeam/recognition/condition_fact_recognition.ex")
     )
 
-    capture_log(fn -> FollowUpReplay.retry_now(ctx.db) end)
+    # Untouched through the rebuild.
+    assert FollowUpReplay.pending(ctx.db) == owed
+    assert Wakes.get(ctx.db, data_wake.wake_id).state == "pending"
+    assert Wakes.get(ctx.db, closure_wake.wake_id).state == "pending"
 
-    # The data row recognized its fact, fired the wake and settled.
+    # Both due once, then one worker pass per row.
+    :ok = DB.execute(ctx.db, "UPDATE pending_recognition SET nextAt=0")
+    retry = :sys.get_state(GenServer.whereis(ctx.db)).retry
+
+    capture_log(fn ->
+      for _row <- 1..2 do
+        send(retry, :retry)
+        :sys.get_state(retry, 30_000)
+      end
+    end)
+
+    # The data row fired its wake and made its delivery, once.
     assert %{state: "fired", fired_by: "condition"} = Wakes.get(ctx.db, data_wake.wake_id)
+    session_key = ctx.session.session_key
+    assert_received {:lane_nudged, ^session_key}
+    refute_received {:lane_nudged, _}
+    assert turn_count(ctx.db, data_wake.wake_id) == 1
 
     # The closure row is refused by the later build; its wake still waits.
-    assert [[1, ^closure_payload, attempts, 0]] = FollowUpReplay.pending(ctx.db)
-    assert attempts >= 1
+    assert [[1, ^closure_payload, 1, 0]] = FollowUpReplay.pending(ctx.db)
+
+    assert {:ok, [["recognition", "build-changed"]]} =
+             DB.query(ctx.db, "SELECT errorClass,errorCode FROM pending_recognition_failures")
+
     assert Wakes.get(ctx.db, closure_wake.wake_id).state == "pending"
+  end
+
+  # A filing whose inline delivery fails exits to its caller before the
+  # scheduler is nudged, under either setting: the caller makes the delivery,
+  # as it always has.
+  test "an inline delivery that fails reaches the caller before its nudge, under either setting",
+       ctx do
+    alias Tightbeam.FollowUpReplay
+
+    refuse_publication!()
+
+    for setting <- [false, true] do
+      scope = "inline-#{setting}"
+      wake = direct_condition_wake(ctx, "deploy-succeeded", scope)
+      FollowUpReplay.data_rows!(setting)
+      spy = start_supervised!({FactNudgeSpy, self()}, id: {:spy, setting})
+
+      assert {_reason, _} =
+               catch_exit(
+                 ConditionFacts.file(ctx.db, spy, %{
+                   kind: "deploy-succeeded",
+                   scope: scope,
+                   origin: "process:ci",
+                   owner_user_id: ctx.session.owner_user_id
+                 })
+               )
+
+      # The durable turn is committed and the row settled; the nudge never ran.
+      assert %{state: "fired"} = Wakes.get(ctx.db, wake.wake_id)
+      assert turn_count(ctx.db, wake.wake_id) == 1
+      assert {:ok, []} = DB.query(ctx.db, "SELECT id FROM pending_recognition")
+      refute_received {:fire_matching, _}
+    end
+  end
+
+  # The guarantee: the direct turn, its receipt and the wake's firedAt commit
+  # together, once. Publishing and nudging the lane follow that commit and are
+  # best effort. Interrupted between the two, a replay finds the wake fired,
+  # recognizes nothing and settles the row: one turn, no duplicate.
+  test "a delivery interrupted after its turn commits leaves one turn and no duplicate, under either setting",
+       ctx do
+    alias Tightbeam.FollowUpReplay
+    nudges = start_supervised!({FactNudgeSpy, self()}, id: :interrupt_nudges)
+
+    for setting <- [false, true] do
+      scope = "interrupted-#{setting}"
+      wake = direct_condition_wake(ctx, "deploy-succeeded", scope)
+      {:ok, _} = DB.query(ctx.db, "DELETE FROM pending_recognition")
+      FollowUpReplay.data_rows!(setting)
+      proxy = start_supervised!({FollowUpReplay.EffectRefusal, ctx.db}, id: {:interrupt, setting})
+
+      {_filed, _log} =
+        ExUnit.CaptureLog.with_log(fn ->
+          ConditionFacts.file(proxy, nudges, %{
+            kind: "deploy-succeeded",
+            scope: scope,
+            origin: "process:ci",
+            owner_user_id: ctx.session.owner_user_id
+          })
+        end)
+
+      assert [[_version, _payload, 0, 0]] = FollowUpReplay.pending(ctx.db)
+      assert Wakes.get(ctx.db, wake.wake_id).state == "pending"
+
+      # The replay commits the turn; its delivery is then interrupted.
+      registry = refuse_publication!()
+      replay_pass(ctx.db)
+      assert %{state: "fired"} = Wakes.get(ctx.db, wake.wake_id)
+      assert turn_count(ctx.db, wake.wake_id) == 1
+      assert [[_, _, 1, 0]] = FollowUpReplay.pending(ctx.db)
+
+      # Recovered: nothing is recognized again and the row settles.
+      restore_publication!(registry)
+      drain_lane_nudges()
+      replay_pass(ctx.db)
+      assert FollowUpReplay.pending(ctx.db) == []
+      assert turn_count(ctx.db, wake.wake_id) == 1
+      refute_received {:lane_nudged, _}
+    end
+  end
+
+  defp replay_pass(db) do
+    retry = :sys.get_state(GenServer.whereis(db)).retry
+    :ok = DB.execute(db, "UPDATE pending_recognition SET nextAt=0 WHERE flagged=0")
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      send(retry, :retry)
+      :sys.get_state(retry, 30_000)
+    end)
+  end
+
+  defp restore_publication!(registry) do
+    :ok = stop_supervised(registry)
+    start_supervised!({ConnRegistry, name: Tightbeam.ConnRegistry})
+  end
+
+  # Publication through the connection registry fails for every call.
+  defmodule RefusingRegistry do
+    use GenServer
+    def start_link(name), do: GenServer.start_link(__MODULE__, :ok, name: name)
+    def init(:ok), do: {:ok, :ok}
+    def handle_call(_request, _from, state), do: {:stop, :publication_refused, state}
+    def handle_cast(_request, state), do: {:noreply, state}
+  end
+
+  defp refuse_publication! do
+    :ok = stop_supervised(ConnRegistry)
+    start_supervised!({RefusingRegistry, Tightbeam.ConnRegistry})
+    RefusingRegistry
+  end
+
+  defp drain_lane_nudges do
+    receive do
+      {:lane_nudged, _} -> drain_lane_nudges()
+    after
+      0 -> :ok
+    end
+  end
+
+  # A condition wake delivered straight to its session rather than through
+  # the notice batch: completing it publishes the message and nudges the lane.
+  defp direct_condition_wake(ctx, kind, scope) do
+    Wakes.schedule(ctx.db, %{
+      session_key: ctx.session.session_key,
+      origin: "agent:owner",
+      prompt: "re-adjudicate",
+      due_at: System.system_time(:millisecond) + 60_000,
+      condition_kind: kind,
+      condition_scope: scope,
+      creator_session_key: "agent:owner:app",
+      digest: true,
+      class: "fyi"
+    })
   end
 
   test "condition wake uses an id cursor, fires once on a literal fact, and stays count-visible",
