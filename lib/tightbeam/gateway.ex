@@ -3466,7 +3466,7 @@ defmodule Tightbeam.Gateway do
         nil ->
           {:ok, legacy_route}
 
-        %{"accountId" => account_id} when is_binary(account_id) ->
+        %{"accountId" => account_id} = serving when is_binary(account_id) ->
           case Tightbeam.ProviderAccounts.get(db, account_id) do
             %{
               "id" => ^account_id,
