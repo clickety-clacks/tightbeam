@@ -2453,9 +2453,9 @@ defmodule Tightbeam.Escalation do
     params = call.params
     limit = Map.get(params, :limit, 50)
 
-    with true <- Map.keys(params) -- [:limit, :cursor] == [],
+    with true <- Map.keys(params) -- [:limit, :page_cursor] == [],
          true <- is_integer(limit) and limit in 1..100,
-         {:ok, boundary_sql, boundary_params} <- coordinator_catchup_boundary(params[:cursor]) do
+         {:ok, boundary_sql, boundary_params} <- coordinator_catchup_boundary(params[:page_cursor]) do
       case DB.transaction(db, fn txn ->
              owner =
                case kind do
