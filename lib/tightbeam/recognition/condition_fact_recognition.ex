@@ -39,7 +39,12 @@ defmodule Tightbeam.Recognition.ConditionFactRecognition do
     end
   end
 
+  # A follow-up whose transitions could not be built when its change committed
+  # fails at every replay with its stored cause.
   @impl true
+  def replay(_txn, 1, %{"unbuildable" => cause}),
+    do: raise(Tightbeam.Recognition.Failure.unbuildable(cause))
+
   def replay(txn, 1, %{"transitions" => transitions, "factIds" => fact_ids})
       when is_list(transitions) and is_list(fact_ids) do
     Tightbeam.Wakes.row_commit_in_txn(txn, TransitionCodec.decode!(transitions))

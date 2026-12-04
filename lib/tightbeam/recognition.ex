@@ -404,7 +404,8 @@ defmodule Tightbeam.Recognition do
   defp describe(module, %Tightbeam.Recognition.Owed{} = owed, transitions) do
     module.describe(owed, transitions)
   rescue
-    error -> describe(module, %Tightbeam.Recognition.Owed{unbuildable: Failure.describe(error)}, [])
+    error ->
+      describe(module, %Tightbeam.Recognition.Owed{unbuildable: Failure.describe(error)}, [])
   end
 
   defp describe(module, result, transitions), do: module.describe(result, transitions)
@@ -432,7 +433,6 @@ defmodule Tightbeam.Recognition do
       do: %Pending{id: id, result: result, transitions: [], payload: payload},
       else: %Pending{id: id, result: result, transitions: []}
   end
-
 
   defp insert_in_txn(txn, version, payload, opts) do
     id = Keyword.get_lazy(opts, :id, &Tightbeam.Id.uuid4/0)
@@ -534,7 +534,10 @@ defmodule Tightbeam.Recognition do
   # owed work failed at replay. Keep both: the caller gets what the closure's
   # fallback gives, and the row owes a follow-up that fails with this cause.
   defp unbuildable(result, fallback, failure),
-    do: %Tightbeam.Recognition.Owed{value: fallback.(result), unbuildable: Failure.describe(failure)}
+    do: %Tightbeam.Recognition.Owed{
+      value: fallback.(result),
+      unbuildable: Failure.describe(failure)
+    }
 
   # Read where it is used, as the feature-flag register describes; the register
   # owns the setting's name, default and parsing.
