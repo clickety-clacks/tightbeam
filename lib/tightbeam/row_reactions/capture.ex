@@ -9,6 +9,7 @@ defmodule Tightbeam.RowReactions.Capture do
 
   # TEMP schema objects live only on the one SQLite writer connection. They
   # participate in its statements and savepoints; no second durable log exists.
+  # A NULL beforeState is the absent INSERT image. UPDATEs always stage a state.
   def install(db) do
     if FeatureFlags.read(:row_reaction_work_item_state_capture) do
       case DB.transaction(db, fn txn ->
@@ -20,7 +21,7 @@ defmodule Tightbeam.RowReactions.Capture do
              :ok =
                Txn.exec(
                  txn,
-                 "CREATE TEMP TABLE IF NOT EXISTS #{@stage} (seq INTEGER PRIMARY KEY, workItemId TEXT NOT NULL, beforeState TEXT NOT NULL, afterState TEXT NOT NULL, sourceEventId TEXT)"
+                 "CREATE TEMP TABLE IF NOT EXISTS #{@stage} (seq INTEGER PRIMARY KEY, workItemId TEXT NOT NULL, beforeState TEXT, afterState TEXT NOT NULL, sourceEventId TEXT)"
                )
 
              :ok =
@@ -40,6 +41,20 @@ defmodule Tightbeam.RowReactions.Capture do
                    BEGIN
                      INSERT INTO #{@stage}(workItemId,beforeState,afterState)
                      VALUES(NEW.#{hd(descriptor.key_parts)},OLD.#{descriptor.before},NEW.#{descriptor.after});
+                   END
+                 """
+               )
+
+             :ok =
+               Txn.exec(
+                 txn,
+                 """
+                   CREATE TEMP TRIGGER IF NOT EXISTS capture_work_item_state_insert
+                   AFTER INSERT ON main.#{descriptor.table}
+                   WHEN EXISTS(SELECT 1 FROM #{@gate})
+                   BEGIN
+                     INSERT INTO #{@stage}(workItemId,afterState)
+                     VALUES(NEW.#{hd(descriptor.key_parts)},NEW.#{descriptor.after});
                    END
                  """
                )
@@ -70,7 +85,7 @@ defmodule Tightbeam.RowReactions.Capture do
          source[:kind] == "work_item_transition" and stage_ready?(txn) do
       case Txn.q(
              txn,
-             "SELECT seq,beforeState,afterState FROM temp.#{@stage} WHERE workItemId=?1 AND sourceEventId IS NULL ORDER BY seq DESC LIMIT 1",
+             "SELECT seq,beforeState,afterState FROM temp.#{@stage} WHERE workItemId=?1 AND beforeState IS NOT NULL AND sourceEventId IS NULL ORDER BY seq DESC LIMIT 1",
              [id]
            ) do
         [[seq, before_state, after_state]] ->
@@ -93,7 +108,7 @@ defmodule Tightbeam.RowReactions.Capture do
   end
 
   # Called by the DB owner's composed adapter before COMMIT. An exception here
-  # rolls back the source update and discards its post-commit handoffs.
+  # rolls back the source write and discards its post-commit handoffs.
   def drain_in_txn(txn, envelope) do
     if stage_ready?(txn) do
       rows =
@@ -104,9 +119,12 @@ defmodule Tightbeam.RowReactions.Capture do
 
       rows
       |> Enum.filter(fn [_seq, _id, _before, _after, source_id] -> is_nil(source_id) end)
-      |> Enum.group_by(fn [_seq, id | _] -> id end)
+      |> Enum.group_by(fn
+        [seq, id, nil | _] -> {id, seq}
+        [_seq, id | _] -> {id, :updates}
+      end)
       |> Enum.sort_by(fn {_id, changes} -> hd(hd(changes)) end)
-      |> Enum.each(fn {id, changes} ->
+      |> Enum.each(fn {{id, _group}, changes} ->
         [_seq, _id, before_state | _] = hd(changes)
         [_seq, _id, _before, after_state | _] = List.last(changes)
 
@@ -116,14 +134,14 @@ defmodule Tightbeam.RowReactions.Capture do
           RowReactions.observe_work_item_in_txn(
             txn,
             id,
-            "state_captured",
+            if(is_nil(before_state), do: "state_created", else: "state_captured"),
             %{
               kind: "row_capture",
               id: occurrence,
               requestId: envelope && envelope[:request_id],
               at: System.system_time(:millisecond),
               principal: source_principal(envelope),
-              before: %{"state" => before_state},
+              before: if(before_state, do: %{"state" => before_state}),
               after: %{"state" => after_state}
             },
             %{}
