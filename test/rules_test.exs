@@ -2499,20 +2499,111 @@ defmodule Tightbeam.RulesTest do
 
     assert notice_count(ctx.db, "remedy:queue-candidate-notice") == 0
     finish_operational_follow_up(ctx.db, stored, "queued_turn", trigger, nil, "queued")
-    assert notice_count(ctx.db, "remedy:queue-candidate-notice") == 2
+    origin = "remedy:queue-candidate-notice"
+    assert notice_count(ctx.db, origin) == 2
+
+    first_wakes =
+      Map.new(senders, fn sender ->
+        key = sender.session_key
+        prompt = "Queued by session:#{key}."
+
+        assert [wake] =
+                 Enum.filter(
+                   Wakes.list_pending(ctx.db),
+                   &(&1.origin == origin and &1.session_key == key)
+                 )
+
+        assert wake.prompt == prompt
+        assert wake.creator_session_key == key
+        {key, wake}
+      end)
 
     enqueue.("process:seed", "candidate-same-episode")
+    assert notice_count(ctx.db, origin) == 4
 
-    wakes =
-      Enum.filter(Wakes.list_pending(ctx.db), &(&1.origin == "remedy:queue-candidate-notice"))
+    for {key, first} <- first_wakes do
+      assert Wakes.get(ctx.db, first.wake_id) == first
 
-    assert length(wakes) == 4
-    assert length(Enum.uniq_by(wakes, & &1.wake_id)) == 4
+      assert [second] =
+               Enum.filter(Wakes.list_pending(ctx.db), fn wake ->
+                 wake.origin == origin and wake.session_key == key and
+                   wake.wake_id != first.wake_id
+               end)
 
-    for sender <- senders do
-      assert [_, _] = targets = Enum.filter(wakes, &(&1.session_key == sender.session_key))
-      assert Enum.all?(targets, &(&1.prompt == "Queued by session:#{sender.session_key}."))
+      assert second.prompt == first.prompt
+      assert second.creator_session_key == key
+      assert second.due_at >= first.due_at
     end
+  end
+
+  test "stored generic keyed follow-up preserves a predecessor wake before and after delivery",
+       ctx do
+    set_notice_test_flag(:follow_up_data_rows, true)
+    holder = engineering_session(ctx.db, "predecessor-queue", "carla", archetype: "coder")
+    recipient = engineering_session(ctx.db, "predecessor-recipient", "carla")
+    name = "predecessor-queue-observation"
+    origin = "remedy:#{name}"
+
+    put_raw(ctx, """
+    [[rule]]
+    name = "#{name}"
+    verb = "post"
+    edges = ["row-commit"]
+    effect = "notice"
+    text = "Observe the first queued turn"
+    deny_when = [{ fact = "turn.queued_count", op = "eq", value = 1 }]
+
+    [rule.notice]
+    target_session = "#{recipient.session_key}"
+    prompt = "Current wording."
+    idempotency_key = "first:{session_key}"
+    """)
+
+    Rules.load!(ctx.base_dir, Map.keys(ctx.handlers))
+    :ok = Wakes.activate_wait_recognition(ctx.db)
+
+    {{:ok, seq}, stored} =
+      commit_operational_notice(ctx.db, :retry, fn ->
+        Ledger.enqueue(ctx.db, %{
+          session_key: holder.session_key,
+          origin: "process:seed",
+          message_id: "predecessor-source",
+          prompt: "First queued turn"
+        })
+      end)
+
+    assert notice_count(ctx.db, origin) == 0
+
+    id = historical_review_wake_id(name, recipient.session_key, "first:#{holder.session_key}")
+    due = System.system_time(:millisecond) - 60_000
+
+    Wakes.schedule(ctx.db, %{
+      wake_id: id,
+      session_key: recipient.session_key,
+      origin: origin,
+      prompt: "Predecessor wording.",
+      due_at: due,
+      summon: true
+    })
+
+    assert {:ok, [[0]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM row_reaction_actions")
+    assert %{wake_id: ^id, due_at: ^due, state: "pending"} = prior = Wakes.get(ctx.db, id)
+
+    finish_operational_follow_up(ctx.db, stored, "queued_turn", seq, nil, "queued")
+    assert Wakes.get(ctx.db, id) == prior
+
+    scheduler = start_rule_notice_scheduler(ctx.db)
+    assert :ok = Wakes.fire_due(scheduler)
+    _ = Tightbeam.NoticeBatcher.recover(ctx.db, System.system_time(:millisecond) + 60_000)
+    assert_single_rule_notice_delivery(ctx.db, prior)
+
+    replay_operational_notice(ctx.db, stored, nil)
+    assert :ok = Wakes.fire_due(scheduler)
+    assert_single_rule_notice_delivery(ctx.db, prior)
+
+    refute Enum.any?(EventLog.lifecycle_events(ctx.db), fn event ->
+             event.kind == "rule_notice_failed" and event.subject == name
+           end)
   end
 
   test "a filing fact selects its addressed principal and routes an exact request notice", ctx do
