@@ -30,18 +30,18 @@ defmodule Tightbeam.SpecDispatchRequiresSpiritTest do
     })
 
     {:ok, _} =
-      DB.query(db, "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('flynn', 1, 1)")
+      DB.query(db, "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('carla', 1, 1)")
 
     holder = session(db, "impl-holder", "agentic-engineering.coder")
     owner = session(db, "po-holder", "agentic-engineering.product-owner")
     pdo = session(db, "delivery-owner", "agentic-engineering.pdo")
     reviewer = session(db, "review-holder", "agentic-engineering.reviewer-spec")
 
-    Roles.create!(db, "product-owner:spirit", "flynn", owner.session_key)
+    Roles.create!(db, "product-owner:spirit", "carla", owner.session_key)
 
     assert %{"changed" => true} =
              SessionPoAssociations.handle(db, %{
-               principal: {:user, "flynn"},
+               principal: {:user, "carla"},
                params: %{
                  session_key: pdo.session_key,
                  po_role: "product-owner:spirit",
@@ -56,7 +56,7 @@ defmodule Tightbeam.SpecDispatchRequiresSpiritTest do
       )
 
     assert :initialized = Archetypes.init_identity!(base_dir)
-    assert {:ok, _revision} = Identity.learn!(base_dir, "agentic-engineering", "flynn")
+    assert {:ok, _revision} = Identity.learn!(base_dir, "agentic-engineering", "carla")
     _archetypes = Archetypes.load!(base_dir)
 
     handlers = Gateway.handlers(%{db: db, wake_tick_ms: 1_000})
@@ -243,7 +243,7 @@ defmodule Tightbeam.SpecDispatchRequiresSpiritTest do
   defp work_item(ctx) do
     item =
       WorkItems.__handle__(ctx.db, "work-item-create", %{
-        principal: {:user, "flynn"},
+        principal: {:user, "carla"},
         params: %{
           title: "Spirit opportunity #{System.unique_integer([:positive])}",
           spec_ref_name: "some-spec-v1.md",
@@ -261,8 +261,8 @@ defmodule Tightbeam.SpecDispatchRequiresSpiritTest do
     assert %{deliveryOwnerSessionKey: ^owner_session_key} =
              WorkItems.__handle__(ctx.db, "work-item-update", %{
                verb: "work-item-update",
-               origin: "user:flynn",
-               principal: {:user, "flynn"},
+               origin: "user:carla",
+               principal: {:user, "carla"},
                session_key: nil,
                params: %{
                  work_item_id: item.id,
@@ -324,8 +324,8 @@ defmodule Tightbeam.SpecDispatchRequiresSpiritTest do
   defp user_assign_call(holder_key, item_id, subject, options) do
     %{
       verb: "assign",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: holder_key,
       target_role: nil,
       role_fallback: false,
@@ -384,8 +384,8 @@ defmodule Tightbeam.SpecDispatchRequiresSpiritTest do
     Tightbeam.Org.create(db, %{
       session_key: key,
       display_name: key,
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: archetype,
       harness: "codex",
       provider: "openai",

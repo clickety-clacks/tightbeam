@@ -9,13 +9,18 @@
       ],
       "classes": {
         "artifact.recorded": {
-          "op": "upsert"
+          "op": "upsert",
+          "verbs": [
+            "artifact-record"
+          ]
         },
         "artifact.archived": {
-          "op": "upsert"
+          "op": "upsert",
+          "direct": true
         },
         "artifact.released": {
-          "op": "upsert"
+          "op": "upsert",
+          "direct": true
         },
         "artifact.custody_pinned": {
           "op": "upsert"
@@ -30,13 +35,23 @@
       ],
       "classes": {
         "assignment.opened": {
-          "op": "upsert"
+          "op": "upsert",
+          "verbs": [
+            "assign",
+            "dispatch"
+          ]
         },
         "assignment.closed": {
-          "op": "upsert"
+          "op": "upsert",
+          "verbs": [
+            "revoke-assignment"
+          ]
         },
         "assignment.reopened": {
-          "op": "upsert"
+          "op": "upsert",
+          "verbs": [
+            "reopen-assignment"
+          ]
         }
       }
     },
@@ -53,7 +68,10 @@
       },
       "classes": {
         "attest.filed": {
-          "op": "upsert"
+          "op": "upsert",
+          "verbs": [
+            "attest"
+          ]
         }
       }
     },
@@ -73,12 +91,16 @@
       },
       "classes": {
         "condition_fact.filed": {
-          "op": "upsert"
+          "op": "upsert",
+          "verbs": [
+            "condition"
+          ]
         }
       }
     },
     "config": {
       "itemName": "config",
+      "admin": true,
       "serializer": "config",
       "primaryRefs": [
         "key"
@@ -120,7 +142,10 @@
       },
       "classes": {
         "critical_lease.updated": {
-          "op": "upsert"
+          "op": "upsert",
+          "verbs": [
+            "critical"
+          ]
         }
       }
     },
@@ -135,10 +160,14 @@
       ],
       "classes": {
         "decision_request.opened": {
-          "op": "upsert"
+          "op": "upsert",
+          "verbs": [
+            "operator-ask"
+          ]
         },
         "decision_request.updated": {
-          "op": "upsert"
+          "op": "upsert",
+          "direct": true
         },
         "decision_request.answered": {
           "op": "upsert"
@@ -147,16 +176,24 @@
           "op": "upsert"
         },
         "decision_request.ruled": {
-          "op": "upsert"
+          "op": "upsert",
+          "verbs": [
+            "operator-rule"
+          ]
         },
         "decision_request.consumed": {
-          "op": "upsert"
+          "op": "upsert",
+          "direct": true
         },
         "decision_request.withdrawn": {
-          "op": "upsert"
+          "op": "upsert",
+          "verbs": [
+            "operator-withdraw"
+          ]
         },
         "decision_request.superseded": {
-          "op": "upsert"
+          "op": "upsert",
+          "direct": true
         }
       }
     },
@@ -173,18 +210,28 @@
       },
       "classes": {
         "device.approved": {
-          "op": "upsert"
+          "op": "upsert",
+          "verbs": [
+            "approve-device"
+          ]
         },
         "device.denied": {
-          "op": "upsert"
+          "op": "upsert",
+          "verbs": [
+            "deny-device"
+          ]
         },
         "device.revoked": {
-          "op": "upsert"
+          "op": "upsert",
+          "verbs": [
+            "revoke-device"
+          ]
         }
       }
     },
     "host environment": {
       "itemName": "host environment",
+      "admin": true,
       "serializer": "host_environment",
       "primaryRefs": [
         "host",
@@ -218,6 +265,7 @@
     },
     "hosts": {
       "itemName": "hosts",
+      "admin": true,
       "serializer": "host",
       "primaryRefs": [
         "host"
@@ -245,6 +293,7 @@
     },
     "identity": {
       "itemName": "identity",
+      "admin": true,
       "serializer": "identity",
       "primaryRefs": [
         "name"
@@ -273,6 +322,7 @@
     },
     "kungfu": {
       "itemName": "kungfu",
+      "admin": true,
       "serializer": "kungfu",
       "primaryRefs": [
         "name"
@@ -316,10 +366,12 @@
       },
       "classes": {
         "message.created": {
-          "op": "upsert"
+          "op": "upsert",
+          "direct": true
         },
         "transition.recorded": {
-          "op": "upsert"
+          "op": "upsert",
+          "direct": true
         }
       }
     },
@@ -341,7 +393,11 @@
       },
       "classes": {
         "read_marker.updated": {
-          "op": "upsert"
+          "op": "upsert",
+          "verbs": [
+            "read-marker-set",
+            "read-marker-clear"
+          ]
         }
       }
     },
@@ -353,13 +409,22 @@
       ],
       "classes": {
         "role.created": {
-          "op": "upsert"
+          "op": "upsert",
+          "verbs": [
+            "role-create"
+          ]
         },
         "role.bound": {
-          "op": "upsert"
+          "op": "upsert",
+          "verbs": [
+            "role-bind"
+          ]
         },
         "role.removed": {
-          "op": "delete"
+          "op": "delete",
+          "verbs": [
+            "role-rm"
+          ]
         }
       }
     },
@@ -371,7 +436,10 @@
       ],
       "classes": {
         "session.spawned": {
-          "op": "upsert"
+          "op": "upsert",
+          "verbs": [
+            "spawn"
+          ]
         },
         "session.updated": {
           "op": "upsert",
@@ -408,10 +476,12 @@
       },
       "classes": {
         "tool_call.started": {
-          "op": "upsert"
+          "op": "upsert",
+          "direct": true
         },
         "tool_call.ended": {
-          "op": "upsert"
+          "op": "upsert",
+          "direct": true
         }
       }
     },
@@ -451,15 +521,18 @@
           "snapshotOnly": true
         },
         "turn.started": {
-          "op": "upsert"
+          "op": "upsert",
+          "direct": true
         },
         "turn.ended": {
-          "op": "upsert"
+          "op": "upsert",
+          "direct": true
         }
       }
     },
     "users": {
       "itemName": "users",
+      "admin": true,
       "serializer": "user",
       "primaryRefs": [
         "userId"
@@ -471,7 +544,10 @@
       },
       "classes": {
         "user.added": {
-          "op": "upsert"
+          "op": "upsert",
+          "verbs": [
+            "add-user"
+          ]
         },
         "user.promoted": {
           "op": "upsert"
@@ -499,10 +575,14 @@
       ],
       "classes": {
         "wake.scheduled": {
-          "op": "upsert"
+          "op": "upsert",
+          "verbs": [
+            "wake"
+          ]
         },
         "wake.fired": {
-          "op": "upsert"
+          "op": "upsert",
+          "direct": true
         },
         "wake.canceled": {
           "op": "upsert"
@@ -520,22 +600,40 @@
       ],
       "classes": {
         "work_item.created": {
-          "op": "upsert"
+          "op": "upsert",
+          "verbs": [
+            "work-item-create"
+          ]
         },
         "work_item.updated": {
-          "op": "upsert"
+          "op": "upsert",
+          "verbs": [
+            "work-item-update"
+          ]
         },
         "work_item.iceboxed": {
-          "op": "upsert"
+          "op": "upsert",
+          "verbs": [
+            "work-item-icebox"
+          ]
         },
         "work_item.reopened": {
-          "op": "upsert"
+          "op": "upsert",
+          "verbs": [
+            "work-item-reopen"
+          ]
         },
         "work_item.closed": {
-          "op": "upsert"
+          "op": "upsert",
+          "verbs": [
+            "work-item-close"
+          ]
         },
         "work_item.failed": {
-          "op": "upsert"
+          "op": "upsert",
+          "verbs": [
+            "work-item-fail"
+          ]
         }
       }
     }

@@ -1,6 +1,8 @@
 defmodule Tightbeam.CronWakeTest do
   use Tightbeam.TestCase, async: false
 
+  import ExUnit.CaptureLog
+
   setup do
     previous = Application.get_env(:tightbeam, :wait_links_enabled)
     Application.put_env(:tightbeam, :wait_links_enabled, true)
@@ -288,6 +290,7 @@ defmodule Tightbeam.CronWakeTest do
   test "cron claim and cursor advance roll back together and retry only once", %{db: db} do
     wake = schedule(db)
     due_at = wake.due_at
+    private_input = "synthetic-private-cron-input"
 
     # The occurrence and its side effects have already been written when this
     # statement aborts the cursor update inside the claim transaction.
@@ -296,11 +299,13 @@ defmodule Tightbeam.CronWakeTest do
       CREATE TRIGGER fail_cron_advance BEFORE UPDATE OF firedAt ON wakes
       WHEN OLD.consumer='cron'
       BEGIN
-        SELECT RAISE(ABORT, 'cron cursor update refused');
+        SELECT RAISE(ABORT, 'no such function: #{private_input}');
       END;
       """)
 
-    CronWake.fire_due(db, due_at)
+    log = capture_log(fn -> CronWake.fire_due(db, due_at) end)
+    assert log =~ "cron wake #{wake.wake_id} deferred: Tightbeam.DB.Error: no such function"
+    refute log =~ private_input
     assert %{state: "pending", due_at: ^due_at, fired_at: nil} = Wakes.get(db, wake.wake_id)
     assert {:ok, [[0]]} = DB.query(db, "SELECT COUNT(*) FROM wakes WHERE consumer='prompt'")
 

@@ -12,8 +12,8 @@ defmodule Tightbeam.EscalationGuardFixture do
     try do
       :ok = Schema.ensure_all(db)
       :ok = DB.assert_base_admitted!(db, base)
-      Devices.add_user(db, "flynn", true)
-      Tightbeam.TestSupport.OperatorAskFixture.ensure_work_item!(db, "flynn")
+      Devices.add_user(db, "carla", true)
+      Tightbeam.TestSupport.OperatorAskFixture.ensure_work_item!(db, "carla")
       marker = File.read!(Path.join(base, "build-owner.json"))
 
       case mode do
@@ -28,7 +28,7 @@ defmodule Tightbeam.EscalationGuardFixture do
   end
 
   defp visibility(db, path) do
-    raiser = session(db, "transaction-raiser", "flynn")
+    raiser = session(db, "transaction-raiser", "carla")
     {:ok, reader} = Sqlite3.open(path, mode: :readonly)
 
     try do
@@ -111,7 +111,7 @@ defmodule Tightbeam.EscalationGuardFixture do
 
   defp integrity(first, path) do
     first_pid = first
-    raiser = session(first, "evidence-restart", "flynn")
+    raiser = session(first, "evidence-restart", "carla")
 
     request =
       Escalation.operator_ask(first, operator_call(raiser, %{question: "evidence restart?"}))
@@ -128,7 +128,7 @@ defmodule Tightbeam.EscalationGuardFixture do
                [request.id]
              )
 
-    owner_call = %{origin: "user:flynn", principal: {:user, "flynn"}, params: %{}}
+    owner_call = %{origin: "user:carla", principal: {:user, "carla"}, params: %{}}
 
     assert %{partial: true, decision_requests: [], omissions: [_]} =
              Escalation.list(first, owner_call, "ruled")
@@ -212,7 +212,7 @@ defmodule Tightbeam.EscalationGuardFixture do
         Map.merge(
           %{
             project: Tightbeam.TestSupport.OperatorAskFixture.project(),
-            work_item_id: Tightbeam.TestSupport.OperatorAskFixture.work_item("flynn")
+            work_item_id: Tightbeam.TestSupport.OperatorAskFixture.work_item("carla")
           },
           params
         )
@@ -222,8 +222,8 @@ defmodule Tightbeam.EscalationGuardFixture do
   defp owner_operator_rule(id, params, submitting_session_key) do
     %{
       verb: "operator-rule",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       transport_session_key: submitting_session_key,
       params: Map.put(params, :request, id)
     }

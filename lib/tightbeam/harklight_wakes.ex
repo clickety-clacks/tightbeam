@@ -12,6 +12,7 @@ defmodule Tightbeam.HarklightWakes do
     ErrorDiagnostic,
     HarklightAgent,
     HarklightFailures,
+    HarklightFeedPosition,
     HarklightHoldReason,
     HarklightItemIds,
     HarklightLifecycle,
@@ -27,6 +28,8 @@ defmodule Tightbeam.HarklightWakes do
 
   @feed_state_retry_delays [250, 500, 1_000, 2_000, 5_000, 10_000, 30_000]
   @feed_read_retry_delay 250
+  @feed_manager_call_timeout 30_000
+  @owner_restart_limit 3
   @retry_delays [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000, 300_000]
 
   # Recoveries of reported outages are gathered this long and told together.
@@ -39,6 +42,14 @@ defmodule Tightbeam.HarklightWakes do
   @max_diagnostic_lines 3
   @max_diagnostic_line_chars 240
   @max_diagnostic_chars 768
+
+  @reported_agent_errors ~w(identity_revoked missing_journal configuration_error
+    not_found forbidden operation_conflict invalid_field unsupported_version
+    feed_gap feed_conflict invalid_notice invalid_response feed_refused internal_error
+    feed_custody_uncertain)
+  @reported_record_errors ~w(cli_missing event_identity_invalid event_identity_mismatch
+    event_order_invalid invalid_listener_line unexpected_feed_record cursor_expired)
+  @transport_failure_codes ~w(transport_error timeout)
 
   @ddl """
   CREATE TABLE IF NOT EXISTS harklight_send_operations (
@@ -171,19 +182,7 @@ defmodule Tightbeam.HarklightWakes do
   );
   """
 
-  # A conversation with messages from before protocol 2 that has never been
-  # opened under it. Its first read is never a snapshot.
-  @earlier_unopened_sql """
-  (NOT EXISTS(SELECT 1 FROM harklight_feed_checkpoints c WHERE c.handle=h.handle)
-   AND (h.lastCursor>0
-     OR NOT EXISTS(SELECT 1 FROM harklight_wake_requests r WHERE r.handle=h.handle)
-     OR EXISTS(
-       SELECT 1 FROM harklight_wake_requests r
-       LEFT JOIN harklight_send_operations o
-         ON o.senderId=r.senderId AND o.messageId=r.messageId AND o.state='bound'
-       WHERE r.handle=h.handle AND COALESCE(
-         CASE WHEN json_valid(o.payload) THEN json_extract(o.payload,'$.request.protocol') END,0)<>2)))
-  """
+  @earlier_unopened_sql HarklightFeedPosition.earlier_unopened_sql()
 
   # A migration rule, not a stop: such a conversation opens only by explicit
   # retry. Once chosen, its open continues by itself. Set this to "0" to drop
@@ -793,9 +792,15 @@ defmodule Tightbeam.HarklightWakes do
                  {:error, "harklight_send_mismatch"}
              end
            end) do
-        {:ok, :ok} -> :ok
-        {:ok, {:error, reason}} -> {:error, reason}
-        {:error, _} -> {:error, "harklight_send_unavailable"}
+        {:ok, :ok} ->
+          :ok
+
+        {:ok, {:error, reason}} ->
+          {:error, reason}
+
+        {:error, reason} ->
+          HarklightFailures.log_db_failure("mark send attempt", reason)
+          {:error, "harklight_send_unavailable"}
       end
     else
       _ -> {:error, "harklight_origin_unavailable"}
@@ -929,11 +934,19 @@ defmodule Tightbeam.HarklightWakes do
 
           if (state == "complete" and new_request) or
                (state != "complete" and previous_vendor != vendor_id) do
-            Txn.q(
-              txn,
-              "UPDATE harklight_wake_handles SET state='active',vendorSessionId=?2,lastError=NULL,updatedAt=?3 WHERE handle=?1",
-              [handle, vendor_id, now]
-            )
+            if crash_limit_held_in_txn?(txn, handle) do
+              Txn.q(
+                txn,
+                "UPDATE harklight_wake_handles SET vendorSessionId=?2,updatedAt=?3 WHERE handle=?1",
+                [handle, vendor_id, now]
+              )
+            else
+              Txn.q(
+                txn,
+                "UPDATE harklight_wake_handles SET state='active',vendorSessionId=?2,lastError=NULL,updatedAt=?3 WHERE handle=?1",
+                [handle, vendor_id, now]
+              )
+            end
           end
         end
 
@@ -1002,7 +1015,12 @@ defmodule Tightbeam.HarklightWakes do
          {:ok, targets} <- retry_target_messages(db, targets, selector) do
       results =
         Enum.map(targets, fn target ->
-          outcome = retry_handle(target.handle)
+          request =
+            if selector == :all and target.state == "active",
+              do: :retry_unlistened,
+              else: :retry_handle
+
+          outcome = retry_handle(target.handle, request)
           retry_result(target, outcome)
         end)
 
@@ -1016,7 +1034,12 @@ defmodule Tightbeam.HarklightWakes do
       {:error, code, message} -> %{code: code, message: message}
     end
   rescue
-    _ ->
+    error ->
+      HarklightFailures.log_local_failure(
+        "listener retry command",
+        HarklightFailures.local_class(error)
+      )
+
       %{
         code: "harklight_retry_state_unavailable",
         message: "Tightbeam could not read retry state"
@@ -1117,7 +1140,9 @@ defmodule Tightbeam.HarklightWakes do
          "message #{message_id} has no recorded Harklight handle"}
     end
   rescue
-    _ ->
+    error ->
+      HarklightFailures.log_db_failure("listener retry message lookup", error)
+
       {:error, "harklight_retry_state_unavailable", "could not resolve the selected message"}
   end
 
@@ -1389,10 +1414,12 @@ defmodule Tightbeam.HarklightWakes do
     }
   end
 
-  defp retry_handle(handle) do
-    GenServer.call(__MODULE__, {:retry_handle, handle}, :infinity)
+  defp retry_handle(handle, request) do
+    GenServer.call(__MODULE__, {request, handle}, :infinity)
   catch
-    :exit, _ -> {:failed, "listener manager unavailable", %{eligibility_undecidable: true}}
+    :exit, reason ->
+      log_retry_manager_exit("listener retry call", reason)
+      {:failed, "listener manager unavailable", %{eligibility_undecidable: true}}
   end
 
   defp unlistened_handles([]), do: MapSet.new()
@@ -1400,8 +1427,40 @@ defmodule Tightbeam.HarklightWakes do
   defp unlistened_handles(handles) do
     GenServer.call(__MODULE__, {:unlistened_handles, handles}, :infinity)
   catch
-    :exit, _ -> MapSet.new()
+    :exit, reason ->
+      log_retry_manager_exit("unlistened handle lookup", reason)
+      MapSet.new()
   end
+
+  defp log_retry_manager_exit(_step, {reason, _call})
+       when reason in [:noproc, :normal, :shutdown],
+       do: :ok
+
+  defp log_retry_manager_exit(_step, {{:shutdown, _}, _call}), do: :ok
+
+  defp log_retry_manager_exit(step, reason), do: log_listener_exit(step, reason)
+
+  defp log_listener_exit(step, {reason, {module, :call, args}})
+       when module in [GenServer, :gen_server] and is_list(args),
+       do: log_listener_exit(step, reason)
+
+  defp log_listener_exit(step, {error, stacktrace})
+       when is_exception(error) and is_list(stacktrace) do
+    HarklightFailures.log_local_failure(
+      step,
+      "exit, #{HarklightFailures.local_class(error)}"
+    )
+  end
+
+  defp log_listener_exit(step, {:shutdown, _}), do: log_listener_exit(step, :shutdown)
+
+  defp log_listener_exit(step, reason)
+       when reason in [:killed, :kill, :noconnection, :noproc, :timeout, :normal, :shutdown],
+       do: HarklightFailures.log_local_failure(step, "exit, #{reason}")
+
+  defp log_listener_exit(step, reason),
+    do:
+      HarklightFailures.log_local_failure(step, ErrorDiagnostic.safe_log_summary({:exit, reason}))
 
   def origin_ready(session_key) do
     if pid = Process.whereis(__MODULE__), do: GenServer.cast(pid, {:origin_ready, session_key})
@@ -1433,22 +1492,28 @@ defmodule Tightbeam.HarklightWakes do
        db: Keyword.get(opts, :db, DB),
        child_opts: child_opts,
        custody_dir: custody_dir,
+       restore_task: nil,
+       listener_commands: %{},
        launch_owners: %{},
-       listener:
-         Keyword.get(opts, :listener, fn manager, handle, _vendor_id ->
-           run_listener(manager, handle, state_delays)
-         end),
+       write_gates: %{},
+       listener: Keyword.get(opts, :listener),
+       state_delays: state_delays,
        workers: %{},
        ports: %{},
        refs: %{},
        failures: %{},
        pending_failures: %{},
-       attempts: %{},
+       owner_crashes: %{},
+       owner_holds: %{},
        retry_waiters: %{},
        starts_in_flight: MapSet.new(),
+       deferred_starts: %{},
        manual_starts: MapSet.new(),
        retry_timers: %{},
-       outage_timers: %{},
+       retry_actions: %{},
+       recovery_checks: %{},
+       recovery_owners: %{},
+       outage_arms: %{},
        outage_notice_delay: Keyword.get(opts, :outage_notice_delay_ms, 600_000),
        wall_now: Keyword.get(opts, :wall_now, fn -> System.system_time(:millisecond) end),
        gone_tasks: %{},
@@ -1460,7 +1525,6 @@ defmodule Tightbeam.HarklightWakes do
        admission_timer: nil,
        admission_next: nil,
        admission_spacing: Keyword.get(opts, :feed_start_spacing_ms, 250),
-       launching: MapSet.new(),
        recovery_timer: nil,
        recovery_gather_delay: Keyword.get(opts, :recovery_gather_ms, @recovery_gather_delay),
        feed_steady_delay: Keyword.get(opts, :feed_steady_delay_ms, @feed_steady_delay),
@@ -1477,70 +1541,124 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   @impl true
-  def handle_info(:restore, state) do
-    with {:ok, rows} <-
-           DB.query(
-             state.db,
-             """
-             SELECT h.handle,#{choice_sql()},
-               s.handle IS NOT NULL OR p.handle IS NOT NULL,h.lastError
-             FROM harklight_wake_handles h
-             LEFT JOIN harklight_feed_stops s ON s.handle=h.handle
-             LEFT JOIN harklight_feed_pauses p ON p.handle=h.handle
-             WHERE h.state IN ('active','unavailable')
-             ORDER BY h.createdAt,h.handle
-             """
-           ),
-         {:ok, outages} <- Outage.pending(state.db) do
-      # A recovery gathered before a restart is still told.
-      state = arm_recoveries(state)
+  def handle_info(:restore, %{db: db, restore_task: nil} = state) do
+    task = Task.async(fn -> read_restore(db) end)
+    {:noreply, %{state | restore_task: task.ref}}
+  end
 
-      # Nothing recovers a held conversation, so its outage is not announced.
-      rows =
-        Enum.map(rows, fn [handle, choice, recorded, last_error] ->
-          {handle, HarklightHoldReason.from_record(choice, recorded, last_error), recorded}
-        end)
+  def handle_info({ref, result}, %{restore_task: ref} = state) when is_reference(ref) do
+    Process.demonitor(ref, [:flush])
+    state = %{state | restore_task: nil}
 
-      held = for {handle, hold, _} <- rows, hold != nil, into: MapSet.new(), do: handle
+    case result do
+      {:ok, rows, outages} ->
+        restore_conversations(state, rows, outages)
 
-      state =
-        outages
-        |> Enum.reject(&MapSet.member?(held, hd(&1)))
-        |> Enum.reduce(state, &arm_outage(&2, &1))
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("listener restore read", reason)
+        retry_restore(state)
+    end
+  end
 
-      state =
-        rows
-        |> Enum.sort_by(fn {_, hold, _} -> hold != nil end)
-        |> Enum.reduce(state, fn {handle, hold, recorded}, acc ->
-          mode = if hold && recorded == 1, do: :fenced, else: :startup
-          start_worker(acc, handle, mode)
-        end)
+  def handle_info({ref, {:listener_command, result}}, state) when is_reference(ref) do
+    case Map.pop(state.listener_commands, ref) do
+      {nil, _} ->
+        {:noreply, state}
 
-      {:noreply, state}
-    else
-      {:error, _} ->
-        Process.send_after(self(), :restore, @feed_read_retry_delay)
+      {{request, from}, commands} ->
+        Process.demonitor(ref, [:flush])
+        state = %{state | listener_commands: commands}
+        {:noreply, finish_listener_command(state, request, from, result)}
+    end
+  end
+
+  def handle_info({:recovery_checked, handle, ref, decision}, state) do
+    case Map.get(state.recovery_checks, handle) do
+      {^ref, _gate, :decide} ->
+        state = %{state | recovery_checks: Map.delete(state.recovery_checks, handle)}
+        {:noreply, apply_recovery_decision(state, handle, decision)}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({:failure_projected, handle, ref, result, cleared?}, state) do
+    case Map.get(state.recovery_checks, handle) do
+      {^ref, _gate, {:project, action}} ->
+        state = %{state | recovery_checks: Map.delete(state.recovery_checks, handle)}
+        state = note_failure_projection(state, handle, result, cleared?)
+
+        if action != :manual_failure and Map.has_key?(state.pending_failures, handle) do
+          {:noreply, schedule_listener_retry(state, handle, @feed_read_retry_delay, action)}
+        else
+          {:noreply, resume_after_projection(state, handle, action)}
+        end
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({:exit_custody_checked, handle, ref, result}, state) do
+    case Map.get(state.recovery_checks, handle) do
+      {^ref, _gate, {:read_exit, fallback, action}} ->
+        state = %{state | recovery_checks: Map.delete(state.recovery_checks, handle)}
+        {:noreply, recover_exit_with_custody(state, handle, fallback, action, result)}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({:retry_failure_reason, handle, ref, reason}, state) do
+    case Map.get(state.recovery_checks, handle) do
+      {^ref, _gate, :failure_reason} ->
+        state = %{state | recovery_checks: Map.delete(state.recovery_checks, handle)}
+
+        state =
+          complete_retry_waiter(
+            state,
+            handle,
+            {:failed, reason, retry_waiter_started_for(state, handle)}
+          )
+
+        {:noreply, recover_worker(state, handle)}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({:held_custody_checked, handle, ref, result}, state) do
+    case Map.get(state.recovery_checks, handle) do
+      {^ref, _gate, :held} ->
+        state = %{state | recovery_checks: Map.delete(state.recovery_checks, handle)}
+
+        state =
+          case result do
+            :clear -> stop_recovery_owner(state, handle)
+            {:ok, evidence} -> resume_deferred_start(state, handle, {:pending, :fenced, evidence})
+            {:error, _} -> resume_deferred_start(state, handle, {:read_failed, :fenced})
+          end
+
+        {:noreply, state}
+
+      _ ->
         {:noreply, state}
     end
   end
 
   def handle_info({:outage_notice, handle, episode, token}, state) do
-    case Map.get(state.outage_timers, handle) do
+    case Map.get(state.outage_arms, handle) do
       {_, ^token} ->
-        state = cancel_outage_timer(state, handle)
+        db = state.db
         now = state.wall_now.()
         delay = state.outage_notice_delay
 
-        case Outage.notify(state.db, handle, episode, now, delay) do
-          {:ok, {:early, row}} ->
-            {:noreply, arm_outage(state, row)}
-
-          {:ok, _} ->
-            {:noreply, state}
-
-          {:error, _} ->
-            {:noreply, arm_outage(state, [handle, episode, now - delay + 1_000, nil])}
-        end
+        read_listener_command(state, {:outage_notice, handle, episode, token, now}, nil, fn ->
+          Outage.notify(db, handle, episode, now, delay)
+        end)
 
       _ ->
         {:noreply, state}
@@ -1556,8 +1674,12 @@ defmodule Tightbeam.HarklightWakes do
     state = %{state | recovery_timer: nil}
 
     case DB.refusable(fn -> Outage.announce_recoveries(state.db, state.wall_now.()) end) do
-      {:ok, _} -> {:noreply, state}
-      {:error, _} -> {:noreply, arm_recoveries(state)}
+      {:ok, _} ->
+        {:noreply, state}
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("listener recovery announcement", reason)
+        {:noreply, arm_recoveries(state)}
     end
   end
 
@@ -1568,7 +1690,8 @@ defmodule Tightbeam.HarklightWakes do
         {:ok, _} ->
           {:noreply, confirm_feed_recovery(state, handle)}
 
-        {:error, _} ->
+        {:error, reason} ->
+          HarklightFailures.log_db_failure("listener steady outage completion", reason)
           arm_feed_steady(state, handle, pid)
           {:noreply, state}
       end
@@ -1577,7 +1700,28 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  def handle_info({:DOWN, ref, :process, _pid, _reason}, state) do
+  def handle_info({:DOWN, ref, :process, _pid, reason}, %{restore_task: ref} = state) do
+    log_listener_exit("listener restore task", reason)
+    retry_restore(state)
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, reason}, state)
+      when is_map_key(state.listener_commands, ref) do
+    {{request, from}, commands} = Map.pop(state.listener_commands, ref)
+    state = %{state | listener_commands: commands}
+
+    case request do
+      {:outage_notice, _, _, _, _} ->
+        log_listener_exit("listener outage notice task", reason)
+
+      _ ->
+        :ok
+    end
+
+    {:noreply, finish_listener_command(state, request, from, {:error, :reader_exited})}
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, reason}, state) do
     case Map.pop(state.gone_tasks, ref) do
       {handle, tasks} when is_binary(handle) ->
         state = %{state | gone_tasks: tasks}
@@ -1604,33 +1748,30 @@ defmodule Tightbeam.HarklightWakes do
         end
 
       {nil, _} ->
-        {:noreply, state} = worker_down(state, ref)
-        {:noreply, admit_feed(state)}
+        case Enum.find(state.recovery_owners, fn {_handle, {_pid, monitor}} -> monitor == ref end) do
+          {handle, _} ->
+            {:noreply, recovery_owner_down(state, handle, reason)}
+
+          nil ->
+            {:noreply, state} = worker_down(state, ref, reason)
+            {:noreply, admit_feed(state)}
+        end
     end
   end
 
   def handle_info({:retry_listener, handle, token, action}, state) do
     case Map.get(state.retry_timers, handle) do
       {_, ^token} ->
-        state = %{state | retry_timers: Map.delete(state.retry_timers, handle)}
-
-        case action do
-          :recover ->
-            {:noreply, recover_worker(state, handle)}
-
-          mode ->
-            state = persist_feed_failure(state, handle)
-
-            if Map.has_key?(state.pending_failures, handle),
-              do:
-                {:noreply, schedule_listener_retry(state, handle, @feed_read_retry_delay, mode)},
-              else: {:noreply, start_worker(state, handle, mode)}
-        end
+        state = cancel_retry(state, handle)
+        {:noreply, project_pending_failure(state, handle, action)}
 
       _ ->
         {:noreply, state}
     end
   end
+
+  def handle_info({:persist_owner_hold, handle}, state),
+    do: {:noreply, persist_owner_hold(state, handle)}
 
   def handle_info({:reconcile_origin, session_key}, state),
     do: {:noreply, reconcile_origin(state, session_key)}
@@ -1645,6 +1786,44 @@ defmodule Tightbeam.HarklightWakes do
     end
 
     {:noreply, state}
+  end
+
+  def handle_info({:feed_stopped, pid, handle, token}, state) do
+    if state.workers[handle] == pid and state.launch_owners[handle] == token do
+      close_write_gate(state, handle)
+      state = cancel_outage_timer(state, handle)
+      {:noreply, %{state | stopping: MapSet.put(state.stopping, handle)}}
+    else
+      {:noreply, state}
+    end
+  end
+
+  def handle_info({:feed_ready_recorded, pid, handle, token}, state) do
+    if state.workers[handle] == pid and state.launch_owners[handle] == token and
+         not MapSet.member?(state.stopping, handle) and not MapSet.member?(state.restart, handle) do
+      {:noreply, state |> note_feed_ready(handle) |> admit_feed()}
+    else
+      {:noreply, state}
+    end
+  end
+
+  def handle_info({:feed_recovered, pid, handle, token}, state) do
+    if state.workers[handle] == pid and state.launch_owners[handle] == token and
+         not MapSet.member?(state.stopping, handle) and not MapSet.member?(state.restart, handle) do
+      {:noreply, confirm_feed_recovery(state, handle)}
+    else
+      {:noreply, state}
+    end
+  end
+
+  def handle_info({:listener_start_failed, pid, handle, status, diagnosed?}, state) do
+    if state.workers[handle] == pid and not MapSet.member?(state.stopping, handle) and
+         not MapSet.member?(state.restart, handle) do
+      {:noreply, apply_feed_result(state, handle, nil, {:unread_custody, status, true})}
+    else
+      unless diagnosed?, do: log_fenced_listener_failure(state, handle, status)
+      {:noreply, state}
+    end
   end
 
   def handle_info({:feed_result, pid, token, result}, state) do
@@ -1663,23 +1842,84 @@ defmodule Tightbeam.HarklightWakes do
   # when its manager crashes.
   def handle_info({:EXIT, _pid, _reason}, state), do: {:noreply, state}
 
-  defp worker_down(state, ref) do
+  defp read_restore(db) do
+    with {:ok, rows} <-
+           DB.query(
+             db,
+             """
+             SELECT h.handle,#{choice_sql()},
+               s.handle IS NOT NULL OR p.handle IS NOT NULL,h.lastError
+             FROM harklight_wake_handles h
+             LEFT JOIN harklight_feed_stops s ON s.handle=h.handle
+             LEFT JOIN harklight_feed_pauses p ON p.handle=h.handle
+             WHERE h.state IN ('active','unavailable')
+             ORDER BY h.createdAt,h.handle
+             """
+           ),
+         {:ok, outages} <- Outage.pending(db) do
+      {:ok, rows, outages}
+    end
+  end
+
+  defp restore_conversations(state, rows, outages) do
+    # A recovery gathered before a restart is still told.
+    state = arm_recoveries(state)
+
+    # Nothing recovers a held conversation, so its outage is not announced.
+    rows =
+      Enum.map(rows, fn [handle, choice, recorded, last_error] ->
+        {handle, HarklightHoldReason.from_record(choice, recorded, last_error), recorded}
+      end)
+
+    held = for {handle, hold, _} <- rows, hold != nil, into: MapSet.new(), do: handle
+
+    state =
+      outages
+      |> Enum.reject(&MapSet.member?(held, hd(&1)))
+      |> Enum.reduce(state, &arm_outage(&2, &1))
+
+    state =
+      rows
+      |> Enum.sort_by(fn {_, hold, _} -> hold != nil end)
+      |> Enum.reduce(state, fn {handle, hold, recorded}, acc ->
+        # A first or stopped open requires an explicit choice. Checking its
+        # custody separately leaves the caller's explicit open available.
+        mode =
+          if hold in [:first_open_pending, :pending_open_stopped] or (hold && recorded == 1),
+            do: :fenced,
+            else: :startup
+
+        start_worker(acc, handle, mode)
+      end)
+
+    {:noreply, state}
+  end
+
+  defp retry_restore(state) do
+    Process.send_after(self(), :restore, @feed_read_retry_delay)
+    {:noreply, %{state | restore_task: nil}}
+  end
+
+  defp worker_down(state, ref, reason) do
     case Map.pop(state.refs, ref) do
       {nil, _} ->
         {:noreply, state}
 
       {handle, refs} ->
+        close_write_gate(state, handle)
         deferred_read = MapSet.member?(state.restart, {handle, :deferred_read})
+        {deferred_start, deferred_starts} = Map.pop(state.deferred_starts, handle)
         launched? = Map.has_key?(state.launch_owners, handle)
 
         state = %{
           state
           | refs: refs,
             workers: Map.delete(state.workers, handle),
-            launching: MapSet.delete(state.launching, handle),
             starts_in_flight: MapSet.delete(state.starts_in_flight, handle),
+            deferred_starts: deferred_starts,
             ports: Map.delete(state.ports, handle),
             launch_owners: Map.delete(state.launch_owners, handle),
+            write_gates: Map.delete(state.write_gates, handle),
             restart:
               state.restart
               |> MapSet.delete({handle, :deciding})
@@ -1687,6 +1927,10 @@ defmodule Tightbeam.HarklightWakes do
         }
 
         cond do
+          Map.has_key?(state.owner_holds, handle) ->
+            state = %{state | stopping: MapSet.delete(state.stopping, handle)}
+            {:noreply, persist_owner_hold(state, handle)}
+
           MapSet.member?(state.stopping, handle) ->
             state = %{
               state
@@ -1702,11 +1946,17 @@ defmodule Tightbeam.HarklightWakes do
                  retry_waiter_started_for(state, handle)}
               )
 
-            if Map.has_key?(state.pending_failures, handle),
-              do:
+            cond do
+              unread_exit_custody?(state, handle) ->
+                {:noreply, read_exit_custody(state, handle, :recover)}
+
+              Map.has_key?(state.pending_failures, handle) ->
                 {:noreply,
-                 schedule_listener_retry(state, handle, @feed_read_retry_delay, :recover)},
-              else: {:noreply, state}
+                 schedule_listener_retry(state, handle, @feed_read_retry_delay, :recover)}
+
+              true ->
+                {:noreply, state |> cancel_outage_timer(handle) |> stop_recovery_owner(handle)}
+            end
 
           MapSet.member?(state.restart, handle) ->
             mode =
@@ -1720,116 +1970,104 @@ defmodule Tightbeam.HarklightWakes do
                   state.restart |> MapSet.delete(handle) |> MapSet.delete({handle, :new_request})
             }
 
-            {:noreply, start_worker(state, handle, mode)}
+            if unread_exit_custody?(state, handle) do
+              {:noreply, read_exit_custody(state, handle, {:replace, mode})}
+            else
+              {:noreply, start_worker(state, handle, mode)}
+            end
+
+          deferred_start ->
+            {:noreply, resume_deferred_start(state, handle, deferred_start)}
 
           deferred_read ->
             mode = if MapSet.member?(state.manual_starts, handle), do: :retry, else: :existing
-            {:noreply, schedule_listener_retry(state, handle, @feed_read_retry_delay, mode)}
+            {:noreply, defer_listener_start(state, handle, mode)}
 
           true ->
-            state =
-              if Map.has_key?(state.failures, handle),
-                do: state,
-                else: observe_feed_failure(state, handle, "listener_terminated", not launched?)
-
-            if MapSet.member?(state.manual_starts, handle) do
-              state =
-                complete_retry_waiter(
-                  state,
-                  handle,
-                  {:failed, retry_failure_reason(state.db, handle),
-                   retry_waiter_started_for(state, handle)}
-                )
-
-              state = %{state | manual_starts: MapSet.delete(state.manual_starts, handle)}
-              {:noreply, recover_worker(state, handle)}
-            else
-              {:noreply, recover_worker(state, handle)}
-            end
+            state = count_owner_exit(state, handle, reason)
+            {:noreply, recover_after_worker_exit(state, handle, launched?)}
         end
     end
   end
 
-  # Restart only after the preceding worker has exited.
-  defp recover_worker(state, handle) do
-    status = Map.get(state.failures, handle, "listener_terminated")
+  defp count_owner_exit(state, _handle, :normal), do: state
 
-    state = persist_feed_failure(state, handle)
+  defp count_owner_exit(state, handle, _reason) do
+    %{state | owner_crashes: Map.update(state.owner_crashes, handle, 1, &(&1 + 1))}
+  end
+
+  defp recover_after_worker_exit(state, handle, launched?) do
+    action =
+      if MapSet.member?(state.manual_starts, handle) or Map.has_key?(state.retry_waiters, handle),
+        do: :manual_failure,
+        else: :recover
+
+    state = %{state | manual_starts: MapSet.delete(state.manual_starts, handle)}
 
     cond do
-      Map.has_key?(state.pending_failures, handle) ->
-        schedule_listener_retry(state, handle, @feed_read_retry_delay, :recover)
+      owner_restart_exhausted?(state, handle) ->
+        exhaust_worker_restarts(state, handle)
 
-      retryable_failure?(status) ->
-        recover_worker(state, handle, status)
+      state.failures[handle] == :uncertain ->
+        project_pending_failure(state, handle, {:read_exit, :uncertain, action})
+
+      unread_exit_custody?(state, handle) ->
+        read_exit_custody(state, handle, action)
+
+      Map.has_key?(state.failures, handle) ->
+        project_pending_failure(state, handle, action)
 
       true ->
-        state
+        fallback = {"listener_terminated", state.wall_now.(), not launched?}
+        project_pending_failure(state, handle, {:read_exit, fallback, action})
     end
   end
 
-  defp recover_worker(state, handle, status) do
-    case DB.query(
-           state.db,
-           "SELECT sessionKey,host,state FROM harklight_wake_handles WHERE handle=?1",
-           [handle]
-         ) do
-      {:ok, [[_session_key, host, handle_state]]} when handle_state != "complete" ->
-        attempt = Map.get(state.attempts, handle, 0)
-        fallback = if state.sustain_retries, do: List.last(state.retry_delays)
+  defp unread_exit_custody?(state, handle),
+    do: match?({:unread_custody, _, _}, state.failures[handle])
 
-        delay =
-          if refused_identity?(status) or no_pending_route?(status),
-            do: List.last(state.retry_delays),
-            else: Enum.at(state.retry_delays, attempt, fallback)
-
-        case listener_eligibility(state.db, handle, host) do
-          {:ok, eligible} ->
-            if eligible and is_integer(delay) and retryable_failure?(status) do
-              next_attempt = min(attempt + 1, length(state.retry_delays))
-              state = %{state | attempts: Map.put(state.attempts, handle, next_attempt)}
-              schedule_listener_retry(state, handle, jitter(delay, state.retry_jitter), :existing)
-            else
-              case finish_recovery(state.db, handle, status) do
-                {:ok, _} ->
-                  cancel_outage_timer(state, handle)
-
-                {:error, _} ->
-                  schedule_listener_retry(state, handle, @feed_read_retry_delay, :recover)
-              end
-            end
-
-          {:error, _reason} ->
-            schedule_listener_retry(state, handle, @feed_read_retry_delay, :recover)
-        end
-
-      {:error, _reason} ->
-        schedule_listener_retry(state, handle, @feed_read_retry_delay, :recover)
-
-      _ ->
-        state
-    end
+  defp read_exit_custody(state, handle, action) do
+    {:unread_custody, status, ended?} = state.failures[handle]
+    observed = {status, state.wall_now.(), ended?}
+    project_pending_failure(state, handle, {:read_exit, observed, action})
   end
 
-  defp observe_feed_failure(state, handle, status, ended? \\ false) do
-    state = observe_transport_failure(state, handle, status)
-    previous = Map.get(state.pending_failures, handle)
+  defp recover_exit_with_custody(state, handle, fallback, action, {:error, _}) do
+    schedule_listener_retry(
+      state,
+      handle,
+      @feed_read_retry_delay,
+      {:read_exit, fallback, action}
+    )
+  end
+
+  defp recover_exit_with_custody(state, handle, :uncertain, action, :clear) do
+    state = %{state | failures: Map.put(state.failures, handle, "listener_terminated")}
+    project_pending_failure(state, handle, action)
+  end
+
+  defp recover_exit_with_custody(state, handle, :uncertain, action, {:ok, {_, at, _}} = result) do
+    recover_exit_with_custody(state, handle, {"listener_terminated", at, false}, action, result)
+  end
+
+  defp recover_exit_with_custody(state, handle, fallback, action, result) do
+    {status, at, ended?} = fallback
 
     evidence =
-      case previous do
-        {^status, at, ended_before?} ->
-          {status, at, ended_before? or ended?}
+      case result do
+        :clear ->
+          fallback
 
-        {earlier, at, ended_before?} ->
-          if retryable_failure?(status) and not reported_failure?(status),
-            do: {earlier, at, ended_before? or ended?},
-            else: {status, state.wall_now.(), ended?}
+        {:ok, evidence} when status == "listener_terminated" ->
+          evidence
 
-        nil ->
-          {status, state.wall_now.(), ended?}
+        {:ok, previous} ->
+          failure_evidence(previous, status, ended?, fn -> at end)
       end
 
-    if evidence != previous, do: FeedCustody.remember(state.custody_dir, handle, evidence)
+    if result != {:ok, evidence}, do: FeedCustody.remember(state.custody_dir, handle, evidence)
+
+    {status, _, _} = evidence
 
     state = %{
       state
@@ -1837,11 +2075,400 @@ defmodule Tightbeam.HarklightWakes do
         pending_failures: Map.put(state.pending_failures, handle, evidence)
     }
 
-    persist_feed_failure(state, handle)
+    project_pending_failure(state, handle, action)
+  end
+
+  defp owner_restart_exhausted?(state, handle),
+    do: Map.get(state.owner_crashes, handle, 0) > @owner_restart_limit
+
+  # Restart only after the preceding worker has exited and its failure is durable.
+  defp recover_worker(state, handle), do: project_pending_failure(state, handle, :recover)
+
+  defp project_pending_failure(state, handle, {:read_exit, _, _} = phase),
+    do: check_recovery(state, handle, phase, :read_exit_custody)
+
+  defp project_pending_failure(state, handle, action) do
+    case Map.fetch(state.pending_failures, handle) do
+      {:ok, evidence} ->
+        check_recovery(state, handle, {:project, action}, {:project_failure, evidence})
+
+      :error ->
+        resume_after_projection(state, handle, action)
+    end
+  end
+
+  defp resume_after_projection(state, handle, :recover) do
+    status = Map.get(state.failures, handle, "listener_terminated")
+
+    if retryable_failure?(status),
+      do: check_recovery(state, handle, :decide, {:check_retry, status}),
+      else: state |> cancel_outage_timer(handle) |> stop_recovery_owner(handle)
+  end
+
+  defp resume_after_projection(state, handle, :manual_failure),
+    do: check_recovery(state, handle, :failure_reason, :failure_reason)
+
+  defp resume_after_projection(state, handle, {:replace, mode}) do
+    cond do
+      retryable_failure?(Map.fetch!(state.failures, handle)) ->
+        start_worker(state, handle, mode)
+
+      MapSet.member?(state.manual_starts, handle) ->
+        state = %{state | manual_starts: MapSet.delete(state.manual_starts, handle)}
+        resume_after_projection(state, handle, :manual_failure)
+
+      true ->
+        resume_after_projection(state, handle, :recover)
+    end
+  end
+
+  defp resume_after_projection(state, handle, mode), do: start_worker(state, handle, mode)
+
+  defp check_recovery(state, handle, phase, request) do
+    if Map.has_key?(state.recovery_checks, handle) do
+      state
+    else
+      {pid, state} = find_recovery_owner(state, handle)
+      gate = :atomics.new(1, [])
+      check = make_ref()
+
+      send(pid, {request, check, gate})
+      %{state | recovery_checks: Map.put(state.recovery_checks, handle, {check, gate, phase})}
+    end
+  end
+
+  defp find_recovery_owner(state, handle) do
+    case Map.fetch(state.recovery_owners, handle) do
+      {:ok, {pid, _}} ->
+        {pid, state}
+
+      :error ->
+        manager = self()
+
+        settings =
+          Map.take(state, [
+            :db,
+            :custody_dir,
+            :sustain_retries,
+            :retry_delays,
+            :retry_jitter,
+            :outage_notice_delay,
+            :wall_now
+          ])
+
+        {:ok, pid} =
+          Task.start_link(fn ->
+            own_recovery(manager, settings, handle, %{attempt: 0, outage: nil})
+          end)
+
+        owners = Map.put(state.recovery_owners, handle, {pid, Process.monitor(pid)})
+        {pid, %{state | recovery_owners: owners}}
+    end
+  end
+
+  defp own_recovery(manager, settings, handle, recovery) do
+    receive do
+      {{:check_retry, status}, ref, gate} ->
+        if :atomics.get(gate, 1) == 0 do
+          decision = recovery_decision(settings, handle, status, recovery.attempt, gate)
+          send(manager, {:recovery_checked, handle, ref, decision})
+        end
+
+        own_recovery(manager, settings, handle, recovery)
+
+      {{:project_failure, evidence}, ref, gate} ->
+        if :atomics.get(gate, 1) == 0 do
+          FeedCustody.retry_write(settings.custody_dir, handle)
+          result = project_feed_failure(settings.db, handle, evidence, nil, gate)
+          cleared? = clear_projected_custody(settings.custody_dir, handle, result)
+          send(manager, {:failure_projected, handle, ref, result, cleared?})
+        end
+
+        own_recovery(manager, settings, handle, recovery)
+
+      {:read_exit_custody, ref, gate} ->
+        if :atomics.get(gate, 1) == 0 do
+          result = FeedCustody.pending(settings.custody_dir, handle)
+          send(manager, {:exit_custody_checked, handle, ref, result})
+        end
+
+        own_recovery(manager, settings, handle, recovery)
+
+      {:failure_reason, ref, gate} ->
+        if :atomics.get(gate, 1) == 0 do
+          reason = retry_failure_reason(settings.db, handle)
+          send(manager, {:retry_failure_reason, handle, ref, reason})
+        end
+
+        own_recovery(manager, settings, handle, recovery)
+
+      {:check_held, ref, gate} ->
+        if :atomics.get(gate, 1) == 0 do
+          result = FeedCustody.pending(settings.custody_dir, handle)
+          send(manager, {:held_custody_checked, handle, ref, result})
+        end
+
+        own_recovery(manager, settings, handle, recovery)
+
+      {:set_attempt, next} ->
+        own_recovery(manager, settings, handle, %{recovery | attempt: next})
+
+      {:retry_due, token, action} ->
+        send(manager, {:retry_listener, handle, token, action})
+        own_recovery(manager, settings, handle, recovery)
+
+      {:arm_outage, episode, started, token} ->
+        delay = max(0, started + settings.outage_notice_delay - settings.wall_now.())
+        timer = Process.send_after(self(), {:outage_due, episode, token}, delay)
+        own_recovery(manager, settings, handle, %{recovery | outage: {timer, token}})
+
+      {:cancel_outage, token} ->
+        outage =
+          case recovery.outage do
+            {timer, ^token} ->
+              Process.cancel_timer(timer)
+              nil
+
+            other ->
+              other
+          end
+
+        own_recovery(manager, settings, handle, %{recovery | outage: outage})
+
+      {:outage_due, episode, token} ->
+        recovery =
+          case recovery.outage do
+            {_, ^token} ->
+              send(manager, {:outage_notice, handle, episode, token})
+              %{recovery | outage: nil}
+
+            _ ->
+              recovery
+          end
+
+        own_recovery(manager, settings, handle, recovery)
+
+      :stop ->
+        :ok
+    end
+  end
+
+  defp recovery_owner_down(state, handle, reason) do
+    {check, checks} = Map.pop(state.recovery_checks, handle)
+    {outage, arms} = Map.pop(state.outage_arms, handle)
+
+    case check do
+      {_ref, gate, _phase} -> :atomics.put(gate, 1, 1)
+      nil -> :ok
+    end
+
+    state = %{
+      state
+      | recovery_checks: checks,
+        recovery_owners: Map.delete(state.recovery_owners, handle),
+        outage_arms: arms
+    }
+
+    state = count_owner_exit(state, handle, reason)
+
+    if owner_restart_exhausted?(state, handle) do
+      exhaust_worker_restarts(state, handle)
+    else
+      state = if outage, do: arm_outage(state, elem(outage, 0)), else: state
+      resume_recovery_owner(state, handle, check)
+    end
+  end
+
+  defp resume_recovery_owner(state, handle, check) do
+    case check do
+      nil ->
+        case Map.fetch(state.retry_actions, handle) do
+          {:ok, action} -> schedule_listener_retry(state, handle, @feed_read_retry_delay, action)
+          :error -> state
+        end
+
+      {_ref, _gate, phase} ->
+        action =
+          case phase do
+            :decide -> :recover
+            :held -> :fenced
+            :failure_reason -> :manual_failure
+            {:project, existing_action} -> existing_action
+            {:read_exit, _, _} = read -> read
+          end
+
+        schedule_listener_retry(state, handle, @feed_read_retry_delay, action)
+    end
+  end
+
+  defp exhaust_worker_restarts(state, handle) do
+    state =
+      state
+      |> cancel_outage_timer(handle)
+      |> stop_recovery_owner(handle)
+
+    state = %{
+      state
+      | owner_holds: Map.put_new_lazy(state.owner_holds, handle, state.wall_now),
+        manual_starts: MapSet.delete(state.manual_starts, handle),
+        admission_queue: List.keydelete(state.admission_queue, handle, 0),
+        restart: state.restart |> MapSet.delete(handle) |> MapSet.delete({handle, :new_request})
+    }
+
+    case Map.fetch(state.workers, handle) do
+      {:ok, worker} ->
+        request_worker_close(state, handle, worker)
+        %{state | stopping: MapSet.put(state.stopping, handle)}
+
+      :error ->
+        persist_owner_hold(state, handle)
+    end
+  end
+
+  defp persist_owner_hold(state, handle) do
+    case Map.fetch(state.owner_holds, handle) do
+      {:ok, observed_at} ->
+        %{db: db, custody_dir: dir} = state
+
+        {:noreply, state} =
+          read_listener_command(state, {:owner_hold, handle}, nil, fn ->
+            write_owner_hold(db, dir, handle, observed_at)
+          end)
+
+        state
+
+      :error ->
+        state
+    end
+  end
+
+  defp write_owner_hold(db, dir, handle, observed_at) do
+    fallback = {"listener_owner_crash_limit", observed_at, false}
+
+    {evidence, owns_intent?} =
+      case FeedCustody.pending(dir, handle) do
+        :clear ->
+          FeedCustody.remember(dir, handle, fallback)
+          FeedCustody.retry_write(dir, handle)
+          {fallback, true}
+
+        {:ok, {"listener_owner_crash_limit", _, _} = evidence} ->
+          {evidence, true}
+
+        _ ->
+          {fallback, false}
+      end
+
+    result = project_feed_failure(db, handle, evidence)
+    if owns_intent?, do: clear_projected_custody(dir, handle, result)
+    result
+  end
+
+  defp stop_recovery_owner(state, handle) do
+    state = cancel_retry(state, handle)
+
+    case Map.pop(state.recovery_owners, handle) do
+      {nil, _} ->
+        state
+
+      {{pid, monitor}, owners} ->
+        Process.demonitor(monitor, [:flush])
+        send(pid, :stop)
+        %{state | recovery_owners: owners}
+    end
+  end
+
+  defp recovery_decision(settings, handle, status, attempt, gate) do
+    case DB.query(
+           settings.db,
+           "SELECT sessionKey,host,state FROM harklight_wake_handles WHERE handle=?1",
+           [handle]
+         ) do
+      {:ok, [[_session_key, host, handle_state]]} when handle_state != "complete" ->
+        fallback = if settings.sustain_retries, do: List.last(settings.retry_delays)
+
+        delay =
+          if refused_identity?(status) or no_pending_route?(status),
+            do: List.last(settings.retry_delays),
+            else: Enum.at(settings.retry_delays, attempt, fallback)
+
+        case listener_eligibility(settings.db, handle, host) do
+          {:ok, true} when is_integer(delay) ->
+            next = min(attempt + 1, length(settings.retry_delays))
+            {:retry, jitter(delay, settings.retry_jitter), next}
+
+          {:ok, _} ->
+            case finish_recovery(settings.db, handle, status, gate) do
+              {:ok, _} ->
+                :finished
+
+              {:error, reason} ->
+                log_feed_write_failure("listener recovery completion", reason)
+                :defer
+            end
+
+          {:error, _} ->
+            :defer
+        end
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("listener recovery row lookup", reason)
+        :defer
+
+      _ ->
+        :finished
+    end
+  end
+
+  defp apply_recovery_decision(state, handle, {:retry, delay, attempt}) do
+    {owner, _} = Map.fetch!(state.recovery_owners, handle)
+    send(owner, {:set_attempt, attempt})
+    schedule_listener_retry(state, handle, delay, :existing)
+  end
+
+  defp apply_recovery_decision(state, handle, :defer),
+    do: schedule_listener_retry(state, handle, @feed_read_retry_delay, :recover)
+
+  defp apply_recovery_decision(state, handle, :finished),
+    do: state |> cancel_outage_timer(handle) |> stop_recovery_owner(handle)
+
+  defp observe_feed_failure(state, handle, status, ended? \\ false) do
+    state
+    |> remember_feed_failure(handle, status, ended?)
+    |> persist_feed_failure(handle)
+  end
+
+  defp remember_feed_failure(state, handle, status, ended?) do
+    state = observe_transport_failure(state, handle, status)
+    previous = Map.get(state.pending_failures, handle)
+    evidence = failure_evidence(previous, status, ended?, state.wall_now)
+
+    if evidence != previous, do: FeedCustody.remember(state.custody_dir, handle, evidence)
+
+    %{
+      state
+      | failures: Map.put(state.failures, handle, status),
+        pending_failures: Map.put(state.pending_failures, handle, evidence)
+    }
+  end
+
+  defp failure_evidence(previous, status, ended?, wall_now) do
+    case previous do
+      {^status, at, ended_before?} ->
+        {status, at, ended_before? or ended?}
+
+      {earlier, at, ended_before?} ->
+        if retryable_failure?(status) and not reported_failure?(status),
+          do: {earlier, at, ended_before? or ended?},
+          else: {status, wall_now.(), ended?}
+
+      nil ->
+        {status, wall_now.(), ended?}
+    end
   end
 
   defp observe_transport_failure(state, handle, {:harklight_failure, {_error, code}, "listen", _})
-       when code in ["transport_error", "timeout"] do
+       when code in @transport_failure_codes do
     now = System.monotonic_time(:millisecond)
 
     failures =
@@ -1870,50 +2497,85 @@ defmodule Tightbeam.HarklightWakes do
 
   defp persist_feed_failure(state, handle) do
     case Map.fetch(state.pending_failures, handle) do
-      {:ok, {status, at, ended?}} ->
+      {:ok, evidence} ->
         FeedCustody.retry_write(state.custody_dir, handle)
 
-        # Keep the journal and pending evidence when SQLite refuses admission.
-        # Waiting here would block the worker and manager retry paths.
-        result =
-          DB.refusable(fn ->
-            DB.transaction(state.db, fn txn ->
-              projected =
-                cond do
-                  not retryable_failure?(status) ->
-                    mark_finished_in_txn(txn, handle, status, at)
-
-                  first_open_held_in_txn?(txn, handle) ->
-                    unopened_in_txn(txn, handle, status, at)
-
-                  true ->
-                    if pending_open_enabled?() and cursor_expired?(status),
-                      do: want_pending_open_in_txn(txn, handle)
-
-                    Outage.start_in_txn(txn, handle, failure_details(status), at)
-                end
-
-              if ended?, do: FeedCustody.release_launch_in_txn(txn, handle)
-              projected
-            end)
-          end)
-
-        case result do
-          {:ok, [_, _, _, _] = row} -> state |> clear_pending_failure(handle) |> arm_outage(row)
-          {:ok, nil} -> clear_pending_failure(state, handle)
-          {:ok, :ok} -> state |> clear_pending_failure(handle) |> cancel_outage_timer(handle)
-          {:error, _} -> state
-        end
+        # Keep pending evidence when SQLite refuses admission.
+        result = project_feed_failure(state.db, handle, evidence)
+        accept_failure_projection(state, handle, result)
 
       :error ->
         state
     end
   end
 
-  defp clear_pending_failure(state, handle) do
-    case FeedCustody.forget(state.custody_dir, handle) do
-      :ok -> %{state | pending_failures: Map.delete(state.pending_failures, handle)}
-      {:error, _} -> state
+  defp project_feed_failure(db, handle, {status, at, ended?}, token \\ nil, gate \\ nil) do
+    DB.refusable(fn ->
+      DB.transaction(db, fn txn ->
+        if gate, do: verify_write_gate(gate)
+        if token, do: FeedCustody.verify_launch_in_txn(txn, handle, token)
+
+        projected =
+          cond do
+            not retryable_failure?(status) ->
+              mark_finished_in_txn(txn, handle, status, at)
+
+            first_open_held_in_txn?(txn, handle) ->
+              unopened_in_txn(txn, handle, status, at)
+
+            true ->
+              if pending_open_enabled?() and cursor_expired?(status),
+                do: HarklightFeedPosition.want_pending_open_in_txn(txn, handle)
+
+              Outage.start_in_txn(txn, handle, failure_details(status), at)
+          end
+
+        if ended?, do: FeedCustody.release_launch_in_txn(txn, handle)
+        projected
+      end)
+    end)
+    |> case do
+      {:error, reason} = failure ->
+        log_feed_write_failure("listener failure projection", reason)
+        failure
+
+      result ->
+        result
+    end
+  end
+
+  defp log_feed_write_failure(_step, %RuntimeError{message: "listener_fenced"}), do: :ok
+
+  defp log_feed_write_failure(step, reason), do: HarklightFailures.log_db_failure(step, reason)
+
+  defp accept_failure_projection(state, handle, result) do
+    cleared? = clear_projected_custody(state.custody_dir, handle, result)
+    note_failure_projection(state, handle, result, cleared?)
+  end
+
+  defp clear_projected_custody(dir, handle, {:ok, _}) do
+    case FeedCustody.forget(dir, handle) do
+      :ok ->
+        true
+
+      {:error, reason} ->
+        HarklightFailures.log_local_failure("listener custody cleanup", Atom.to_string(reason))
+        false
+    end
+  end
+
+  defp clear_projected_custody(_dir, _handle, _error), do: false
+
+  defp note_failure_projection(state, handle, result, cleared?) do
+    state =
+      if cleared?,
+        do: %{state | pending_failures: Map.delete(state.pending_failures, handle)},
+        else: state
+
+    case result do
+      {:ok, [_, _, _, _] = row} -> arm_outage(state, row)
+      {:ok, :ok} -> cancel_outage_timer(state, handle)
+      _ -> state
     end
   end
 
@@ -1922,25 +2584,26 @@ defmodule Tightbeam.HarklightWakes do
 
   defp arm_outage(state, [_handle, _episode, _started, notice]) when is_binary(notice), do: state
 
-  defp arm_outage(state, [handle, episode, started, nil]) do
-    if Map.has_key?(state.outage_timers, handle) do
+  defp arm_outage(state, [handle, episode, started, nil] = row) do
+    if Map.has_key?(state.outage_arms, handle) do
       state
     else
-      delay = max(0, started + state.outage_notice_delay - state.wall_now.())
+      {owner, state} = find_recovery_owner(state, handle)
       token = make_ref()
-      timer = Process.send_after(self(), {:outage_notice, handle, episode, token}, delay)
-      %{state | outage_timers: Map.put(state.outage_timers, handle, {timer, token})}
+      send(owner, {:arm_outage, episode, started, token})
+      %{state | outage_arms: Map.put(state.outage_arms, handle, {row, token})}
     end
   end
 
   defp cancel_outage_timer(state, handle) do
-    case Map.pop(state.outage_timers, handle) do
+    case Map.pop(state.outage_arms, handle) do
       {nil, _} ->
         state
 
-      {{timer, _}, timers} ->
-        Process.cancel_timer(timer)
-        %{state | outage_timers: timers}
+      {{_row, token}, arms} ->
+        {owner, _} = Map.fetch!(state.recovery_owners, handle)
+        send(owner, {:cancel_outage, token})
+        %{state | outage_arms: arms}
     end
   end
 
@@ -1950,9 +2613,15 @@ defmodule Tightbeam.HarklightWakes do
 
   defp schedule_listener_retry(state, handle, delay, action) do
     state = cancel_retry(state, handle)
+    {owner, state} = find_recovery_owner(state, handle)
     token = make_ref()
-    timer = Process.send_after(self(), {:retry_listener, handle, token, action}, delay)
-    %{state | retry_timers: Map.put(state.retry_timers, handle, {timer, token})}
+    timer = Process.send_after(owner, {:retry_due, token, action}, delay)
+
+    %{
+      state
+      | retry_timers: Map.put(state.retry_timers, handle, {timer, token}),
+        retry_actions: Map.put(state.retry_actions, handle, action)
+    }
   end
 
   defp start_gone(state, handle) do
@@ -1970,7 +2639,7 @@ defmodule Tightbeam.HarklightWakes do
 
   defp retryable_failure?(status),
     do:
-      status not in ["origin_unavailable", "origin_host_mismatch"] and
+      status not in ["origin_unavailable", "origin_host_mismatch", "listener_owner_crash_limit"] and
         not identity_revoked?(status)
 
   # These need an operator and are no proof the conversation is gone: keep the
@@ -1986,33 +2655,14 @@ defmodule Tightbeam.HarklightWakes do
   defp cursor_expired?({:harklight_failure, "cursor_expired", _, _}), do: true
   defp cursor_expired?(_), do: false
 
-  # An expired position is recorded with the wish, so that a position which has
-  # moved since is followed instead.
-  defp want_pending_open_in_txn(txn, handle),
-    do:
-      Txn.q(
-        txn,
-        """
-        INSERT OR IGNORE INTO harklight_pending_opens(handle,expired)
-        VALUES(?1,(SELECT rev FROM harklight_feed_checkpoints WHERE handle=?1))
-        """,
-        [handle]
-      )
-
   # A failure the Agent or the capture path identified, as opposed to a lost
   # connection or an unexplained exit. These outrank a closing child's silence.
-  defp reported_failure?({:harklight_failure, {_error, code}, _, _}) do
-    code in ~w(identity_revoked missing_journal configuration_error
-      not_found forbidden operation_conflict invalid_field unsupported_version
-      feed_gap feed_conflict invalid_notice invalid_response feed_refused internal_error
-      feed_custody_uncertain)
-  end
+  defp reported_failure?({:harklight_failure, {_error, code}, _, _}),
+    do: code in @reported_agent_errors
 
   defp reported_failure?({:harklight_failure, error, _, _}), do: reported_failure?(error)
 
-  defp reported_failure?(error),
-    do: error in ~w(cli_missing event_identity_invalid event_identity_mismatch
-      event_order_invalid invalid_listener_line unexpected_feed_record cursor_expired)
+  defp reported_failure?(error), do: error in @reported_record_errors
 
   defp identity_revoked?({:harklight_failure, {_, "identity_revoked"}, _, _}), do: true
   defp identity_revoked?(_), do: false
@@ -2044,9 +2694,15 @@ defmodule Tightbeam.HarklightWakes do
            "SELECT h.state,#{choice_sql()} FROM harklight_wake_handles h WHERE h.handle=?1",
            [handle]
          ) do
-      {:ok, [[state, code]]} when is_binary(code) -> {:error, code, choice_reason(code, state)}
-      {:ok, _} -> :ok
-      {:error, _} -> {:error, "harklight_send_unavailable"}
+      {:ok, [[state, code]]} when is_binary(code) ->
+        {:error, code, choice_reason(code, state)}
+
+      {:ok, _} ->
+        :ok
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("listener first-open lookup", reason)
+        {:error, "harklight_send_unavailable"}
     end
   end
 
@@ -2062,7 +2718,8 @@ defmodule Tightbeam.HarklightWakes do
   def terminate(reason, state) do
     if state.admission_timer, do: Process.cancel_timer(elem(state.admission_timer, 0))
     Enum.each(state.retry_timers, fn {_, {timer, _}} -> Process.cancel_timer(timer) end)
-    Enum.each(state.outage_timers, fn {_, {timer, _}} -> Process.cancel_timer(timer) end)
+    Enum.each(state.recovery_checks, fn {_, {_, gate, _}} -> :atomics.put(gate, 1, 1) end)
+    Enum.each(state.recovery_owners, fn {_, {pid, _}} -> Process.exit(pid, :shutdown) end)
 
     Enum.each(state.pending_failures, fn {handle, _} ->
       FeedCustody.retry_write(state.custody_dir, handle)
@@ -2076,6 +2733,7 @@ defmodule Tightbeam.HarklightWakes do
             pid = state.workers[handle],
             token = state.launch_owners[handle],
             into: %{} do
+          close_write_gate(state, handle)
           send(pid, {:close_feed, self(), token, deadline})
           {pid, {handle, token}}
         end
@@ -2166,7 +2824,8 @@ defmodule Tightbeam.HarklightWakes do
       {:ok, rows} ->
         reconcile_rows(state, rows, MapSet.new())
 
-      {:error, _reason} ->
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("listener origin reconciliation read", reason)
         Process.send_after(self(), {:reconcile_origin, session_key}, @feed_read_retry_delay)
         state
     end
@@ -2179,8 +2838,12 @@ defmodule Tightbeam.HarklightWakes do
              "SELECT handle,sessionKey,host,state FROM harklight_wake_handles WHERE handle=?1",
              [handle]
            ) do
-        {:ok, rows} -> reconcile_rows(acc, rows, gone_handles)
-        {:error, _reason} -> defer_reconciliation(acc, handle, gone_handles)
+        {:ok, rows} ->
+          reconcile_rows(acc, rows, gone_handles)
+
+        {:error, reason} ->
+          HarklightFailures.log_db_failure("listener retirement reconciliation read", reason)
+          defer_reconciliation(acc, handle, gone_handles)
       end
     end)
   end
@@ -2231,6 +2894,10 @@ defmodule Tightbeam.HarklightWakes do
              session_key
            ]) do
       {:ok, rows != []}
+    else
+      {:error, reason} = failure ->
+        HarklightFailures.log_db_failure("listener origin eligibility read", reason)
+        failure
     end
   end
 
@@ -2254,6 +2921,10 @@ defmodule Tightbeam.HarklightWakes do
                [handle, host]
              ) do
         {:ok, rows != []}
+      else
+        {:error, reason} = failure ->
+          HarklightFailures.log_db_failure("listener receiver eligibility read", reason)
+          failure
       end
     else
       {:ok, false}
@@ -2338,6 +3009,7 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp stop_worker(state, handle) do
+    exit_read = pending_exit_custody_read(state, handle)
     state = cancel_retry(state, handle)
 
     state =
@@ -2363,9 +3035,20 @@ defmodule Tightbeam.HarklightWakes do
     }
 
     state =
-      if Map.has_key?(state.pending_failures, handle),
-        do: schedule_listener_retry(state, handle, @feed_read_retry_delay, :recover),
-        else: state
+      case exit_read do
+        {:read_exit, observed, _} ->
+          schedule_listener_retry(
+            state,
+            handle,
+            @feed_read_retry_delay,
+            {:read_exit, observed, :recover}
+          )
+
+        _ ->
+          if Map.has_key?(state.pending_failures, handle),
+            do: schedule_listener_retry(state, handle, @feed_read_retry_delay, :recover),
+            else: state
+      end
 
     case Map.fetch(state.workers, handle) do
       {:ok, worker} ->
@@ -2384,6 +3067,8 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp request_worker_close(state, handle, worker) do
+    close_write_gate(state, handle)
+
     case Map.fetch(state.launch_owners, handle) do
       {:ok, token} ->
         send(worker, {:close_feed, self(), token, drain_deadline()})
@@ -2394,8 +3079,12 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
+  defp close_write_gate(state, handle) do
+    if gate = state.write_gates[handle], do: :atomics.put(gate, 1, 1)
+  end
+
   defp valid_worker?(state, handle, {pid, _tag}) do
-    Map.get(state.workers, handle) == pid and
+    Map.get(state.workers, handle) == pid and Process.alive?(pid) and
       not MapSet.member?(state.stopping, handle) and
       not MapSet.member?(state.restart, handle)
   end
@@ -2428,8 +3117,15 @@ defmodule Tightbeam.HarklightWakes do
            """,
            [handle]
          ) do
-      {:ok, [[reason]]} when is_binary(reason) and reason != "" -> reason
-      _ -> "listener start failed without a recorded reason"
+      {:ok, [[reason]]} when is_binary(reason) and reason != "" ->
+        reason
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("listener retry failure lookup", reason)
+        "listener start failed without a recorded reason"
+
+      _ ->
+        "listener start failed without a recorded reason"
     end
   end
 
@@ -2437,6 +3133,7 @@ defmodule Tightbeam.HarklightWakes do
     List.keymember?(state.admission_queue, handle, 0) or
       MapSet.member?(state.starts_in_flight, handle) or
       Map.has_key?(state.retry_timers, handle) or
+      Map.has_key?(state.recovery_checks, handle) or
       Map.has_key?(state.retry_waiters, handle) or
       MapSet.member?(state.restart, handle)
   end
@@ -2454,14 +3151,11 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   @impl true
-  def handle_call({:launch_child, handle, executable, args}, {pid, _} = from, state) do
+  def handle_call({:launch_child, handle}, from, state) do
     if valid_worker?(state, handle, from) do
-      token = Tightbeam.Id.uuid4()
-
-      case FeedCustody.arm_launch(state.db, handle, token) do
-        :ok ->
-          state = %{state | launch_owners: Map.put(state.launch_owners, handle, token)}
-          open_feed_child(state, handle, pid, token, executable, args)
+      case reserve_feed_token(state, handle) do
+        {:ok, token, state} ->
+          {:reply, {:ok, token, state.child_opts}, state}
 
         {:error, :feed_launch_unavailable} = error ->
           {:reply, error, %{state | restart: MapSet.put(state.restart, {handle, :deferred_read})}}
@@ -2471,35 +3165,27 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  defp open_feed_child(state, handle, pid, token, executable, args) do
-    case HarklightAgent.open_feed(handle, executable, args, state.child_opts) do
-      {:ok, port, initial} ->
-        true = Port.connect(port, pid)
-        next = System.monotonic_time(:millisecond) + state.admission_spacing
+  def handle_call({:feed_registered, handle, token}, from, state) do
+    if valid_worker?(state, handle, from) do
+      {:reply, :ok, %{state | launch_owners: Map.put(state.launch_owners, handle, token)}}
+    else
+      {:reply, {:error, "listener_fenced"}, state}
+    end
+  end
 
-        state = %{
-          state
-          | launching: MapSet.delete(state.launching, handle),
-            admission_next: next,
-            ports: Map.put(state.ports, handle, port)
-        }
+  def handle_call({:launch_result, handle, token, result}, from, state) do
+    if valid_worker?(state, handle, from) and state.launch_owners[handle] == token do
+      case result do
+        {:ok, port, initial} ->
+          {:reply, {:ok, port, initial, token},
+           %{state | ports: Map.put(state.ports, handle, port)}}
 
-        {:reply, {:ok, port, initial, token}, admit_feed(state)}
-
-      {:error, reason} ->
-        status = failure_status("listener_failed", "listen", inspect(reason))
-
-        ended? =
-          case reason do
-            {:child_start_failed, exit_status} ->
-              Tightbeam.HarklightChild.verified_exit?(exit_status)
-
-            other ->
-              other not in [:child_readiness_unknown, :child_readiness_invalid]
-          end
-
-        state = apply_feed_result(state, handle, token, {:failed, status, ended?})
-        {:reply, {:error, :feed_open_accounted}, state}
+        {:error, reason} ->
+          state = apply_feed_result(state, handle, token, failed_launch(reason))
+          {:reply, {:error, :feed_open_accounted}, state}
+      end
+    else
+      {:reply, {:error, :listener_fenced}, state}
     end
   end
 
@@ -2510,87 +3196,38 @@ defmodule Tightbeam.HarklightWakes do
      |> MapSet.new(), state}
   end
 
-  def handle_call({:retry_handle, handle}, from, state) do
+  def handle_call({kind, handle}, from, state) when kind in [:retry_handle, :retry_unlistened] do
+    checking? =
+      Enum.any?(state.listener_commands, fn
+        {_, {{:retry, ^handle, _}, _}} -> true
+        _ -> false
+      end)
+
     cond do
-      Map.has_key?(state.retry_waiters, handle) or
-          (listener_start_in_flight?(state, handle) and
-             not Map.has_key?(state.retry_timers, handle) and
-             not List.keymember?(state.admission_queue, handle, 0)) ->
+      checking? ->
+        {:reply, :in_progress, state}
+
+      join_listener_start?(state, handle, kind) ->
+        {:noreply, join_listener_start(state, handle, from)}
+
+      retry_in_progress?(state, handle) ->
         {:reply, :in_progress, state}
 
       true ->
-        case DB.query(
-               state.db,
-               "SELECT state FROM harklight_wake_handles WHERE handle=?1",
-               [handle]
-             ) do
-          {:ok, [[state_value]]} when state_value in ["active", "complete"] ->
-            # A listener that ended before its state was recorded leaves an
-            # active row with nothing listening; start it like a failed one.
-            if state_value == "active" and not listener_present?(state, handle) do
-              state = %{
-                state
-                | retry_waiters:
-                    Map.put(state.retry_waiters, handle, %{from: from, started_for: %{}})
-              }
+        db = state.db
 
-              {:noreply, start_worker(state, handle, :retry)}
-            else
-              {:reply, {:not_failed, state_value}, state}
-            end
-
-          {:ok, [["unavailable"]]} ->
-            state = %{
-              state
-              | retry_waiters:
-                  Map.put(state.retry_waiters, handle, %{from: from, started_for: %{}})
-            }
-
-            {:noreply, start_worker(state, handle, :retry)}
-
-          {:ok, []} ->
-            {:reply, {:failed, "handle no longer exists", %{eligibility_undecidable: true}},
-             state}
-
-          _ ->
-            {:reply, {:failed, "handle state unavailable", %{eligibility_undecidable: true}},
-             state}
-        end
+        read_listener_command(state, {:retry, handle, kind}, from, fn ->
+          DB.query(db, "SELECT state FROM harklight_wake_handles WHERE handle=?1", [handle])
+        end)
     end
   end
 
-  @impl true
-  def handle_call({:restore_listener, session_key, handle}, _from, state) do
-    # The conversation belongs to its current receiver: a custody transfer or
-    # retirement handoff moves it off the session that first opened it.
-    case DB.query(
-           state.db,
-           """
-           SELECT COALESCE(h.currentReceiverSessionKey,h.sessionKey),h.host,h.state,
-             #{choice_sql()},s.handle IS NOT NULL OR p.handle IS NOT NULL,h.lastError
-           FROM harklight_wake_handles h
-           LEFT JOIN harklight_feed_pauses p ON p.handle=h.handle
-           LEFT JOIN harklight_feed_stops s ON s.handle=h.handle
-           WHERE h.handle=?1
-           """,
-           [handle]
-         ) do
-      {:ok, [[^session_key, host, handle_state, choice, recorded, last_error]]}
-      when handle_state in ["active", "unavailable"] ->
-        case HarklightHoldReason.from_record(choice, recorded, last_error) do
-          nil -> restore_eligible_listener(state, handle, host)
-          hold -> {:reply, {:error, HarklightHoldReason.code(hold)}, state}
-        end
+  def handle_call({:restore_listener, session_key, handle}, from, state) do
+    db = state.db
 
-      {:ok, [[_, _, _, _, _, _]]} ->
-        {:reply, {:error, "harklight_origin_mismatch"}, state}
-
-      {:ok, []} ->
-        {:reply, {:error, "harklight_handle_unknown"}, state}
-
-      {:error, _reason} ->
-        {:reply, {:error, "harklight_listener_unavailable"}, state}
-    end
+    read_listener_command(state, {:restore, handle}, from, fn ->
+      restore_listener_eligibility(db, handle, session_key)
+    end)
   end
 
   @impl true
@@ -2598,9 +3235,9 @@ defmodule Tightbeam.HarklightWakes do
     result =
       if valid_worker?(state, handle, from) do
         with :ok <- ensure_feed_item_ids(state.db, handle) do
-          case feed_start(state.db, handle) do
+          case HarklightFeedPosition.start(state.db, handle, pending_open_enabled?()) do
             {:ok, start} -> {:ok, state.db, start}
-            _ -> {:error, "capture_unavailable"}
+            failure -> feed_start_unavailable(failure)
           end
         end
       else
@@ -2612,7 +3249,9 @@ defmodule Tightbeam.HarklightWakes do
 
   def handle_call({:pending_open, handle, step}, from, state) do
     if pending_open_enabled?() and valid_worker?(state, handle, from) do
-      case DB.transaction(state.db, &pending_open_in_txn(&1, handle, step)) do
+      case DB.transaction(state.db, fn txn ->
+             HarklightFeedPosition.pending_open_in_txn(txn, handle, step, &pending_open_stopped/4)
+           end) do
         {:ok, :stopped} ->
           state = cancel_outage_timer(state, handle)
           {:reply, :stopped, %{state | stopping: MapSet.put(state.stopping, handle)}}
@@ -2620,7 +3259,8 @@ defmodule Tightbeam.HarklightWakes do
         {:ok, result} ->
           {:reply, result, state}
 
-        {:error, _} ->
+        {:error, reason} ->
+          HarklightFailures.log_db_failure("listener pending-open projection", reason)
           {:reply, {:error, "capture_unavailable"}, state}
       end
     else
@@ -2631,7 +3271,8 @@ defmodule Tightbeam.HarklightWakes do
   def handle_call({:feed_capture, handle, rev, frames, mode}, from, state) do
     if valid_worker?(state, handle, from) and
          (mode in [:baseline, :live] or pending_open_enabled?()) do
-      result = capture_feed_result(state.db, handle, rev, frames, mode)
+      manual? = MapSet.member?(state.manual_starts, handle)
+      result = capture_feed_result(state.db, handle, rev, frames, mode, manual?)
       if match?({:ok, _}, result), do: Tightbeam.HarklightBounces.captured(frames)
 
       case result do
@@ -2644,34 +3285,26 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  def handle_call({:feed_live, handle}, from, state) do
+  def handle_call({:feed_prepared, handle, reply}, from, state) do
     if valid_worker?(state, handle, from) do
-      case Outage.finish(state.db, handle, true, state.wall_now.()) do
-        {:ok, :ok} -> {:reply, :ok, confirm_feed_recovery(state, handle)}
-        {:error, _} -> {:reply, {:error, "capture_unavailable"}, state}
-      end
-    else
-      {:reply, {:error, "listener_fenced"}, state}
-    end
-  end
-
-  def handle_call({:start_feed, handle}, from, state) do
-    if valid_worker?(state, handle, from) do
-      {reply, state} = prepare_listener(state, handle)
-
       state = %{state | restart: MapSet.delete(state.restart, {handle, :deciding})}
 
-      state =
+      {reply, state} =
         case reply do
-          :skip ->
-            %{state | stopping: MapSet.put(state.stopping, handle)}
+          {:skip, gone?} ->
+            state = %{state | stopping: MapSet.put(state.stopping, handle)}
+            {:skip, if(gone?, do: start_gone(state, handle), else: state)}
 
           :defer ->
-            state = observe_feed_failure(state, handle, "feed_preparation_unavailable")
-            %{state | restart: MapSet.put(state.restart, {handle, :deferred_read})}
+            state = remember_feed_failure(state, handle, "feed_preparation_unavailable", false)
+            {:defer, %{state | restart: MapSet.put(state.restart, {handle, :deferred_read})}}
+
+          {:custody, decision} ->
+            deferred_starts = Map.put(state.deferred_starts, handle, decision)
+            {:defer, %{state | deferred_starts: deferred_starts}}
 
           {:listen, _} ->
-            state
+            {reply, %{state | failures: Map.delete(state.failures, handle)}}
         end
 
       {:reply, reply, state}
@@ -2680,8 +3313,8 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  def handle_call({:listener_port, handle, port}, from, state) do
-    if valid_worker?(state, handle, from) do
+  def handle_call({:listener_port, handle, token, port}, from, state) do
+    if valid_worker?(state, handle, from) and state.launch_owners[handle] == token do
       {:reply, :ok, %{state | ports: Map.put(state.ports, handle, port)}}
     else
       {:reply, {:error, "listener_fenced"}, state}
@@ -2694,7 +3327,7 @@ defmodule Tightbeam.HarklightWakes do
 
     result =
       if valid? and not Map.has_key?(state.pending_failures, handle) do
-        # The worker retries this local write without blocking the manager.
+        # Injected listeners may report catch-up through the manager.
         case DB.refusable(fn ->
                with {:ok, _} <-
                       DB.query(
@@ -2718,37 +3351,28 @@ defmodule Tightbeam.HarklightWakes do
                  end
                end
              end) do
-          {:ok, _} -> :ok
-          {:error, _} -> {:error, "feed_state_unavailable"}
+          {:ok, _} ->
+            :ok
+
+          {:error, reason} ->
+            HarklightFailures.log_db_failure("listener feed-ready projection", reason)
+            {:error, "feed_state_unavailable"}
         end
       else
         if valid?, do: {:error, "feed_state_unavailable"}, else: {:error, "listener_fenced"}
       end
 
-    # Catch-up releases the manual wait but does not prove live recovery.
     state =
-      if result == :ok do
-        state = %{
+      case result do
+        :ok ->
+          arm_feed_steady(state, handle, elem(from, 0))
+          note_feed_ready(state, handle)
+
+        {:error, "feed_state_unavailable"} ->
+          observe_feed_failure(state, handle, "feed_state_unavailable")
+
+        _ ->
           state
-          | manual_starts: MapSet.delete(state.manual_starts, handle),
-            failures: Map.delete(state.failures, handle),
-            launching: MapSet.delete(state.launching, handle),
-            starts_in_flight: MapSet.delete(state.starts_in_flight, handle)
-        }
-
-        arm_feed_steady(state, handle, elem(from, 0))
-
-        case Map.get(state.retry_waiters, handle) do
-          nil ->
-            state
-
-          %{started_for: started_for} ->
-            complete_retry_waiter(state, handle, {:listening, started_for})
-        end
-      else
-        if result == {:error, "feed_state_unavailable"},
-          do: observe_feed_failure(state, handle, "feed_state_unavailable"),
-          else: state
       end
 
     {:reply, result, admit_feed(state)}
@@ -2769,122 +3393,82 @@ defmodule Tightbeam.HarklightWakes do
 
       {:reply, :ok, state}
     else
+      log_fenced_listener_failure(state, handle, status)
       {:reply, :ok, state}
     end
   end
 
-  defp feed_start(db, handle) do
-    if pending_open_enabled?() do
-      DB.transaction(db, &feed_start_in_txn(&1, handle))
-    else
-      case DB.query(db, "SELECT rev FROM harklight_feed_checkpoints WHERE handle=?1", [handle]) do
-        {:ok, [[rev]]} -> {:ok, {:after, rev, :agent_recovers}}
-        {:ok, []} -> {:ok, :snapshot}
-        error -> error
-      end
+  defp log_fenced_listener_failure(_state, _handle, status)
+       when status in [:complete, :fenced, "listener_fenced"],
+       do: :ok
+
+  defp log_fenced_listener_failure(state, handle, status) do
+    case state.failures[handle] do
+      ^status ->
+        :ok
+
+      {:unread_custody, ^status, _} ->
+        :ok
+
+      _ ->
+        HarklightFailures.log_local_failure(
+          "fenced listener finish",
+          fenced_listener_failure_class(status)
+        )
     end
   end
 
-  # How a feed starts is decided here only.
-  defp feed_start_in_txn(txn, handle) do
-    # An explicit retry of a stopped open prepares afresh.
-    Txn.q(
-      txn,
-      "UPDATE harklight_pending_opens SET rev=NULL,token=NULL,resumed=0,stopped=0 WHERE handle=?1 AND stopped=1",
-      [handle]
-    )
+  defp fenced_listener_failure_class({:harklight_failure, {status, code}, _, _}) do
+    if code in @reported_agent_errors or code in @transport_failure_codes or
+         code == "no_pending_route",
+       do: code,
+       else: fenced_listener_failure_class(status)
+  end
 
-    [[rev, earlier_unopened]] =
-      Txn.q(
-        txn,
-        """
-        SELECT c.rev,#{@earlier_unopened_sql} FROM harklight_wake_handles h
-        LEFT JOIN harklight_feed_checkpoints c ON c.handle=h.handle WHERE h.handle=?1
-        """,
-        [handle]
-      )
+  defp fenced_listener_failure_class({:harklight_failure, status, _, _}),
+    do: fenced_listener_failure_class(status)
 
-    # The position that expired is no longer the position, as after a rollback to
-    # a version whose Agent recovered by itself.
-    Txn.q(
-      txn,
-      "DELETE FROM harklight_pending_opens WHERE handle=?1 AND token IS NULL AND expired IS NOT NULL AND expired IS NOT ?2",
-      [handle, rev]
-    )
+  defp fenced_listener_failure_class(status)
+       when status in @reported_record_errors or
+              status in ~w(listener_stopped listener_failed capture_unavailable
+                incomplete_line pending_token_invalid harklight_item_id_unmapped),
+       do: status
 
-    if earlier_unopened == 1, do: want_pending_open_in_txn(txn, handle)
+  defp fenced_listener_failure_class(_status), do: "terminal_failure"
 
-    # What an Agent and Server without the pending read do instead, as long as
-    # nothing was prepared: an expired position keeps the Agent's own recovery, a
-    # new conversation starts from a snapshot, and an old one stays unopened.
-    older =
-      cond do
-        is_integer(rev) -> {:after, rev, :agent_recovers}
-        earlier_unopened == 1 -> nil
-        true -> :snapshot
-      end
+  defp reserve_feed_token(state, handle) do
+    case Map.fetch(state.launch_owners, handle) do
+      {:ok, token} ->
+        {:ok, token, state}
 
-    case Txn.q(txn, "SELECT rev,token FROM harklight_pending_opens WHERE handle=?1", [handle]) do
-      [[open_rev, token]] when is_binary(token) -> {:pending, {open_rev, token}, nil}
-      [] when is_integer(rev) -> {:after, rev}
-      _ -> {:pending, {nil, nil}, older}
+      :error ->
+        token = Tightbeam.Id.uuid4()
+
+        with :ok <- FeedCustody.arm_launch(state.db, handle, token) do
+          {:ok, token, %{state | launch_owners: Map.put(state.launch_owners, handle, token)}}
+        end
     end
   end
 
-  # The token is stored before anything is served under it, and once only.
-  defp pending_open_in_txn(txn, handle, {:prepared, rev, token}) do
-    Txn.q(
-      txn,
-      """
-      INSERT INTO harklight_pending_opens(handle,rev,token) VALUES(?1,?2,?3)
-      ON CONFLICT(handle) DO UPDATE SET rev=excluded.rev,token=excluded.token,resumed=0
-      WHERE token IS NULL
-      """,
-      [handle, rev, token]
-    )
+  # Catch-up releases the manual wait. A live event or steady feed confirms recovery.
+  defp note_feed_ready(state, handle) do
+    state = %{
+      state
+      | manual_starts: MapSet.delete(state.manual_starts, handle),
+        failures: Map.delete(state.failures, handle),
+        starts_in_flight: MapSet.delete(state.starts_in_flight, handle)
+    }
 
-    [[rev, token]] =
-      Txn.q(txn, "SELECT rev,token FROM harklight_pending_opens WHERE handle=?1", [handle])
+    case Map.get(state.retry_waiters, handle) do
+      nil ->
+        state
 
-    {:ok, rev, token}
+      %{started_for: started_for} ->
+        complete_retry_waiter(state, handle, {:listening, started_for})
+    end
   end
 
-  defp pending_open_in_txn(txn, handle, {:resuming, token}) do
-    [[resumed]] =
-      Txn.q(txn, "SELECT resumed FROM harklight_pending_opens WHERE handle=?1 AND token=?2", [
-        handle,
-        token
-      ])
-
-    Txn.q(txn, "UPDATE harklight_pending_opens SET resumed=1 WHERE handle=?1", [handle])
-    {:ok, resumed == 1}
-  end
-
-  # A rejected token may be replaced only if it never served anything.
-  defp pending_open_in_txn(txn, handle, {:rejected, token, false}) do
-    Txn.q(
-      txn,
-      "UPDATE harklight_pending_opens SET rev=NULL,token=NULL,resumed=0 WHERE handle=?1 AND token=?2",
-      [handle, token]
-    )
-
-    :unserved
-  end
-
-  defp pending_open_in_txn(txn, handle, {:rejected, token, true}) do
-    now = System.system_time(:millisecond)
-
-    Txn.q(txn, "UPDATE harklight_pending_opens SET stopped=1 WHERE handle=?1 AND token=?2", [
-      handle,
-      token
-    ])
-
-    Txn.q(
-      txn,
-      "UPDATE harklight_wake_handles SET state='unavailable',lastError='pending_token_invalid',updatedAt=?2 WHERE handle=?1 AND state<>'complete'",
-      [handle, now]
-    )
-
+  defp pending_open_stopped(txn, handle, token, now) do
     Outage.finish_in_txn(txn, handle, false, now)
 
     [[session]] =
@@ -2900,9 +3484,30 @@ defmodule Tightbeam.HarklightWakes do
       token,
       now
     )
-
-    :stopped
   end
+
+  defp apply_feed_result(state, handle, _token, {:projected, status, projection, cleared?}) do
+    log_listener_failure(handle, status)
+    state = observe_transport_failure(state, handle, status)
+    state = %{state | failures: Map.put(state.failures, handle, status)}
+    note_failure_projection(state, handle, projection, cleared?)
+  end
+
+  defp apply_feed_result(state, handle, _token, {:deferred_projection, status, evidence}) do
+    log_listener_failure(handle, status)
+    state = observe_transport_failure(state, handle, status)
+
+    %{
+      state
+      | failures: Map.put(state.failures, handle, status),
+        pending_failures: Map.put(state.pending_failures, handle, evidence)
+    }
+  end
+
+  defp apply_feed_result(state, _handle, _token, :recorded_clean), do: state
+
+  defp apply_feed_result(state, handle, _token, :fenced),
+    do: %{state | stopping: MapSet.put(state.stopping, handle)}
 
   defp apply_feed_result(state, handle, token, :clean) do
     unless Map.has_key?(state.pending_failures, handle) do
@@ -2914,7 +3519,13 @@ defmodule Tightbeam.HarklightWakes do
 
   defp apply_feed_result(state, handle, _token, :uncertain) do
     # The next admission discovers the still-owned fence.
-    %{state | failures: Map.put(state.failures, handle, "listener_terminated")}
+    %{state | failures: Map.put(state.failures, handle, :uncertain)}
+  end
+
+  defp apply_feed_result(state, handle, _token, {:unread_custody, status, ended?}) do
+    log_listener_failure(handle, status)
+    state = observe_transport_failure(state, handle, status)
+    %{state | failures: Map.put(state.failures, handle, {:unread_custody, status, ended?})}
   end
 
   defp apply_feed_result(state, handle, _token, {:failed, status, ended?}) do
@@ -2934,12 +3545,17 @@ defmodule Tightbeam.HarklightWakes do
   defp arm_recoveries(state), do: state
 
   defp confirm_feed_recovery(state, handle) do
-    state = state |> cancel_outage_timer(handle) |> arm_recoveries()
+    state =
+      state
+      |> cancel_outage_timer(handle)
+      |> stop_recovery_owner(handle)
+      |> arm_recoveries()
+
     if state.admission_timer, do: Process.cancel_timer(elem(state.admission_timer, 0))
 
     admit_feed(%{
       state
-      | attempts: Map.delete(state.attempts, handle),
+      | owner_crashes: Map.delete(state.owner_crashes, handle),
         transport_failures: Map.delete(state.transport_failures, handle),
         admission_timer: nil,
         cooldown_until: nil,
@@ -2949,8 +3565,27 @@ defmodule Tightbeam.HarklightWakes do
 
   defp mark_finished(db, handle, status, now \\ System.system_time(:millisecond)) do
     case DB.transaction(db, fn txn -> mark_finished_in_txn(txn, handle, status, now) end) do
-      {:ok, result} -> result
-      {:error, _} -> {:error, "listener_state_unavailable"}
+      {:ok, result} ->
+        result
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("listener finish projection", reason)
+        {:error, "listener_state_unavailable"}
+    end
+  end
+
+  defp crash_limit_held_in_txn?(txn, handle) do
+    case Txn.q(
+           txn,
+           """
+           SELECT h.lastError FROM harklight_wake_handles h
+           JOIN harklight_feed_stops s ON s.handle=h.handle
+           WHERE h.handle=?1
+           """,
+           [handle]
+         ) do
+      [[error]] -> HarklightHoldReason.from_record(nil, 1, error) == :owner_crash_limit
+      [] -> false
     end
   end
 
@@ -2965,19 +3600,26 @@ defmodule Tightbeam.HarklightWakes do
         {error, operation, diagnostic} =
           if completed, do: {nil, nil, nil}, else: failure_details(status)
 
-        last_error = if diagnostic, do: error <> ": " <> diagnostic, else: error
+        last_error =
+          cond do
+            error == "listener_owner_crash_limit" -> HarklightHoldReason.crash_limit_diagnostic()
+            diagnostic -> error <> ": " <> diagnostic
+            true -> error
+          end
 
-        Txn.q(
-          txn,
-          "UPDATE harklight_wake_handles SET state=?2,lastError=?3,updatedAt=?4 WHERE handle=?1",
-          [handle, next_state, last_error, now]
-        )
+        if completed or not crash_limit_held_in_txn?(txn, handle) do
+          Txn.q(
+            txn,
+            "UPDATE harklight_wake_handles SET state=?2,lastError=?3,updatedAt=?4 WHERE handle=?1",
+            [handle, next_state, last_error, now]
+          )
+        end
 
         if completed, do: HarklightLifecycle.complete_in_txn(txn, handle)
 
         Outage.finish_in_txn(txn, handle, false, now)
 
-        if identity_revoked?(status) do
+        if identity_revoked?(status) or status == "listener_owner_crash_limit" do
           Txn.q(txn, "INSERT OR IGNORE INTO harklight_feed_stops(handle) VALUES(?1)", [handle])
         end
 
@@ -3009,20 +3651,24 @@ defmodule Tightbeam.HarklightWakes do
   defp unopened_in_txn(txn, handle, status, now) do
     {error, _operation, diagnostic} = failure_details(status)
 
-    Txn.q(
-      txn,
-      "UPDATE harklight_wake_handles SET state='unavailable',lastError=?2,updatedAt=?3 WHERE handle=?1 AND state<>'complete'",
-      [handle, if(diagnostic, do: error <> ": " <> diagnostic, else: error), now]
-    )
+    unless crash_limit_held_in_txn?(txn, handle) do
+      Txn.q(
+        txn,
+        "UPDATE harklight_wake_handles SET state='unavailable',lastError=?2,updatedAt=?3 WHERE handle=?1 AND state<>'complete'",
+        [handle, if(diagnostic, do: error <> ": " <> diagnostic, else: error), now]
+      )
+    end
 
     nil
   end
 
-  defp finish_recovery(db, handle, status) do
+  defp finish_recovery(db, handle, status, gate) do
     {error, operation, diagnostic} = failure_details(status)
     now = System.system_time(:millisecond)
 
     DB.transaction(db, fn txn ->
+      :ok = verify_write_gate(gate)
+
       case Txn.q(
              txn,
              """
@@ -3089,11 +3735,16 @@ defmodule Tightbeam.HarklightWakes do
          now
        ) do
     wake_id =
-      if error == "pending_token_invalid" do
-        digest = :crypto.hash(:sha256, diagnostic) |> Base.url_encode64(padding: false)
-        "w_harklight_notice_pending_" <> handle <> "_" <> digest
-      else
-        "w_harklight_notice_recovery_" <> handle
+      case error do
+        "pending_token_invalid" ->
+          digest = :crypto.hash(:sha256, diagnostic) |> Base.url_encode64(padding: false)
+          "w_harklight_notice_pending_" <> handle <> "_" <> digest
+
+        "listener_owner_crash_limit" ->
+          "w_harklight_notice_owner_crash_limit_" <> handle
+
+        _ ->
+          "w_harklight_notice_recovery_" <> handle
       end
 
     if Txn.q(txn, "SELECT 1 FROM wakes WHERE wakeId=?1", [wake_id]) == [] do
@@ -3115,6 +3766,9 @@ defmodule Tightbeam.HarklightWakes do
           case {error, operation, diagnostic} do
             {"pending_token_invalid", _, _} ->
               " " <> pending_stopped_reason()
+
+            {"listener_owner_crash_limit", _, _} ->
+              " The listener worker repeatedly exited. Use harklight-retry --session to resume from the saved position."
 
             {_, operation, diagnostic}
             when operation == "listen" and is_binary(diagnostic) ->
@@ -3148,12 +3802,37 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp start_worker(state, handle, mode \\ :existing) do
+    if Map.has_key?(state.owner_holds, handle) or exit_custody_unresolved?(state, handle) or
+         (mode != :retry and owner_restart_exhausted?(state, handle)) do
+      state
+    else
+      start_allowed_worker(state, handle, mode)
+    end
+  end
+
+  defp exit_custody_unresolved?(state, handle),
+    do: match?({:read_exit, _, _}, pending_exit_custody_read(state, handle))
+
+  defp pending_exit_custody_read(state, handle) do
+    case state.recovery_checks[handle] do
+      {_, _, {:read_exit, _, _} = read} -> read
+      _ -> state.retry_actions[handle]
+    end
+  end
+
+  defp start_allowed_worker(state, handle, mode) do
     state = cancel_retry(state, handle)
 
     state =
-      if mode == :retry,
-        do: %{state | manual_starts: MapSet.put(state.manual_starts, handle)},
-        else: state
+      if mode == :retry do
+        %{
+          state
+          | manual_starts: MapSet.put(state.manual_starts, handle),
+            owner_crashes: Map.delete(state.owner_crashes, handle)
+        }
+      else
+        state
+      end
 
     cond do
       Map.has_key?(state.pending_failures, handle) ->
@@ -3180,50 +3859,72 @@ defmodule Tightbeam.HarklightWakes do
         state
 
       true ->
-        restore_feed_custody(state, handle, mode)
+        enqueue_feed(state, handle, mode)
     end
   end
 
-  defp restore_feed_custody(state, handle, mode) do
-    case FeedCustody.pending(state.custody_dir, handle) do
-      :clear when mode == :fenced ->
-        state
-
+  defp prepare_feed_attempt(feed, mode) do
+    case FeedCustody.pending(feed.custody_dir, feed.handle) do
       :clear ->
-        check_launch_custody(state, handle, mode)
+        # An earlier child may have left a launch row. The new attempt takes
+        # it over, and the child lifetime lock prevents overlapping children.
+        case FeedCustody.launch_owner(feed.db, feed.handle) do
+          {:ok, _owner} ->
+            prepare_listener(feed.db, feed.handle, feed.manual?, feed.gate)
 
-      {:ok, {status, _at, _ended?} = evidence} ->
-        state = %{
-          state
-          | failures: Map.put(state.failures, handle, status),
-            pending_failures: Map.put(state.pending_failures, handle, evidence)
-        }
+          {:error, reason} ->
+            HarklightFailures.log_db_failure("listener launch custody read", reason)
+            {:custody, {:read_failed, mode}}
+        end
 
-        if mode in [:retry, :fenced],
-          do: schedule_listener_retry(state, handle, 0, mode),
-          else: recover_worker(state, handle)
+      {:ok, evidence} ->
+        {:custody, {:pending, mode, evidence}}
 
       {:error, _} ->
-        schedule_listener_retry(state, handle, @feed_read_retry_delay, mode)
+        {:custody, {:read_failed, mode}}
     end
   end
 
-  defp check_launch_custody(state, handle, mode) do
-    case FeedCustody.launch_owner(state.db, handle) do
-      {:ok, nil} ->
-        enqueue_feed(state, handle, mode)
+  defp resume_deferred_start(state, handle, {:pending, mode, {status, _, _} = evidence}) do
+    state = %{
+      state
+      | failures: Map.put(state.failures, handle, status),
+        pending_failures: Map.put(state.pending_failures, handle, evidence)
+    }
 
-      # An earlier feed's outcome was never recorded. Resuming cannot lose or
-      # repeat anything: its captures committed with the checkpoint or not at
-      # all, events keep their identity when read again, and the child's
-      # lifetime lock keeps a new child from running beside an old one.
-      {:ok, _previous_owner} ->
-        enqueue_feed(state, handle, mode)
+    cond do
+      mode in [:retry, :fenced] ->
+        schedule_listener_retry(state, handle, 0, mode)
 
-      {:error, _} ->
-        schedule_listener_retry(state, handle, @feed_read_retry_delay, mode)
+      Map.has_key?(state.retry_waiters, handle) ->
+        project_pending_failure(state, handle, :manual_failure)
+
+      true ->
+        recover_worker(state, handle)
     end
   end
+
+  defp resume_deferred_start(state, handle, {:read_failed, mode}),
+    do: defer_listener_start(state, handle, mode)
+
+  defp defer_listener_start(state, handle, mode) do
+    state =
+      if mode in [:retry, :fenced] do
+        state
+      else
+        complete_retry_waiter(
+          state,
+          handle,
+          {:failed, "listener start failed without a recorded reason",
+           retry_waiter_started_for(state, handle)}
+        )
+      end
+
+    schedule_listener_retry(state, handle, @feed_read_retry_delay, mode)
+  end
+
+  defp enqueue_feed(state, handle, :fenced),
+    do: check_recovery(state, handle, :held, :check_held)
 
   defp enqueue_feed(state, handle, mode) do
     queue = List.keydelete(state.admission_queue, handle, 0)
@@ -3240,81 +3941,263 @@ defmodule Tightbeam.HarklightWakes do
     due = max(state.admission_next || now, state.cooldown_until || now)
 
     cond do
-      MapSet.size(state.launching) > 0 ->
-        state
-
       due > now ->
         token = make_ref()
         timer = Process.send_after(self(), {:admit_feed, token}, due - now)
         %{state | admission_timer: {timer, token}}
 
       true ->
-        [{handle, _mode} | queue] = state.admission_queue
+        [{handle, mode} | queue] = state.admission_queue
         state = %{state | admission_queue: queue, admission_next: now + state.admission_spacing}
-        state |> spawn_feed_worker(handle) |> admit_feed()
+        state |> spawn_feed_worker(handle, mode) |> admit_feed()
     end
   end
 
-  defp spawn_feed_worker(state, handle) do
+  defp spawn_feed_worker(state, handle, mode) do
     manager = self()
+    gate = :atomics.new(1, [])
+    manual? = MapSet.member?(state.manual_starts, handle)
+    listener = state.listener
+
+    feed =
+      state
+      |> Map.take([:db, :custody_dir, :wall_now, :state_delays, :child_opts, :feed_steady_delay])
+      |> Map.merge(%{handle: handle, gate: gate, manual?: manual?})
 
     {:ok, pid} =
       Task.start_link(fn ->
-        case GenServer.call(manager, {:start_feed, handle}, :infinity) do
-          {:listen, vendor_id} -> state.listener.(manager, handle, vendor_id)
-          stop when stop in [:skip, :defer] -> :ok
+        reply = prepare_feed_attempt(feed, mode)
+
+        case call_feed_manager(manager, {:feed_prepared, handle, reply}) do
+          {:listen, vendor_id} when is_function(listener) ->
+            listener.(manager, handle, vendor_id)
+
+          {:listen, _vendor_id} ->
+            run_listener(manager, feed)
+
+          stop when stop in [:skip, :defer] ->
+            :ok
         end
       end)
 
     %{
       state
       | workers: Map.put(state.workers, handle, pid),
-        launching: MapSet.put(state.launching, handle),
+        write_gates: Map.put(state.write_gates, handle, gate),
         starts_in_flight: MapSet.put(state.starts_in_flight, handle),
         refs: Map.put(state.refs, Process.monitor(pid), handle),
         restart: MapSet.put(state.restart, {handle, :deciding})
     }
   end
 
+  defp cancel_recovery_check(state, handle) do
+    case Map.pop(state.recovery_checks, handle) do
+      {nil, _} ->
+        state
+
+      {{_ref, gate, _phase}, checks} ->
+        :atomics.put(gate, 1, 1)
+        %{state | recovery_checks: checks}
+    end
+  end
+
   defp cancel_retry(state, handle) do
+    state = cancel_recovery_check(state, handle)
+
     case Map.pop(state.retry_timers, handle) do
       {nil, _} ->
         state
 
       {{timer, _}, timers} ->
         Process.cancel_timer(timer)
-        %{state | retry_timers: timers}
+        %{state | retry_timers: timers, retry_actions: Map.delete(state.retry_actions, handle)}
     end
   end
 
-  defp restore_eligible_listener(state, handle, host) do
-    case listener_eligibility(state.db, handle, host) do
-      {:ok, true} ->
-        already_running? =
-          Map.has_key?(state.workers, handle) and not Map.has_key?(state.failures, handle)
+  defp read_listener_command(state, request, from, read) do
+    task = Task.async(fn -> {:listener_command, read.()} end)
+    commands = Map.put(state.listener_commands, task.ref, {request, from})
+    {:noreply, %{state | listener_commands: commands}}
+  end
 
-        state =
-          cond do
-            already_running? -> state
-            Map.has_key?(state.workers, handle) -> force_worker(state, handle, :existing)
-            true -> start_worker(state, handle, :existing)
+  defp retry_in_progress?(state, handle) do
+    Map.has_key?(state.owner_holds, handle) or
+      exit_custody_unresolved?(state, handle) or
+      Map.has_key?(state.retry_waiters, handle) or
+      (listener_start_in_flight?(state, handle) and
+         not Map.has_key?(state.retry_timers, handle) and
+         not Map.has_key?(state.recovery_checks, handle) and
+         not List.keymember?(state.admission_queue, handle, 0))
+  end
+
+  # A bulk retry selected this active row while it had no listener. If startup
+  # has since admitted it, report that attempt instead of starting another.
+  defp join_listener_start?(state, handle, :retry_unlistened) do
+    Map.has_key?(state.workers, handle) and
+      not Map.has_key?(state.retry_waiters, handle) and
+      not Map.has_key?(state.failures, handle) and
+      not Map.has_key?(state.owner_holds, handle) and
+      not MapSet.member?(state.stopping, handle) and
+      not MapSet.member?(state.restart, handle)
+  end
+
+  defp join_listener_start?(_state, _handle, :retry_handle), do: false
+
+  defp join_listener_start(state, handle, from) do
+    if MapSet.member?(state.starts_in_flight, handle) do
+      waiter = %{from: from, started_for: %{}}
+      %{state | retry_waiters: Map.put(state.retry_waiters, handle, waiter)}
+    else
+      GenServer.reply(from, {:listening, %{}})
+      state
+    end
+  end
+
+  defp finish_listener_command(state, {:outage_notice, handle, episode, token, now}, _from, reply) do
+    case Map.get(state.outage_arms, handle) do
+      {_, ^token} ->
+        state = cancel_outage_timer(state, handle)
+
+        case reply do
+          {:ok, {:early, row}} ->
+            arm_outage(state, row)
+
+          {:ok, _} ->
+            state
+
+          {:error, reason} ->
+            if reason != :reader_exited,
+              do: HarklightFailures.log_db_failure("listener outage notice", reason)
+
+            arm_outage(state, [handle, episode, now - state.outage_notice_delay + 1_000, nil])
+        end
+
+      _ ->
+        state
+    end
+  end
+
+  defp finish_listener_command(state, {:owner_hold, handle}, _from, {:ok, _}) do
+    state = %{
+      state
+      | owner_holds: Map.delete(state.owner_holds, handle),
+        failures: Map.put(state.failures, handle, "listener_owner_crash_limit")
+    }
+
+    complete_retry_waiter(
+      state,
+      handle,
+      {:failed, HarklightHoldReason.crash_limit_diagnostic(),
+       retry_waiter_started_for(state, handle)}
+    )
+  end
+
+  defp finish_listener_command(state, {:owner_hold, handle}, _from, {:error, _}) do
+    Process.send_after(self(), {:persist_owner_hold, handle}, @feed_read_retry_delay)
+    state
+  end
+
+  defp finish_listener_command(state, {:retry, handle, kind}, from, result) do
+    cond do
+      result == {:ok, [["active"]]} and join_listener_start?(state, handle, kind) ->
+        join_listener_start(state, handle, from)
+
+      retry_in_progress?(state, handle) ->
+        GenServer.reply(from, :in_progress)
+        state
+
+      result == {:ok, [["unavailable"]]} or
+          (result == {:ok, [["active"]]} and not listener_present?(state, handle)) ->
+        waiter = %{from: from, started_for: %{}}
+        state = %{state | retry_waiters: Map.put(state.retry_waiters, handle, waiter)}
+        start_worker(state, handle, :retry)
+
+      true ->
+        reply =
+          case result do
+            {:ok, [[status]]} when status in ["active", "complete"] ->
+              {:not_failed, status}
+
+            {:ok, []} ->
+              {:failed, "handle no longer exists", %{eligibility_undecidable: true}}
+
+            _ ->
+              {:failed, "handle state unavailable", %{eligibility_undecidable: true}}
           end
 
-        {:reply, {:ok, if(already_running?, do: "active", else: "restoring")}, state}
-
-      {:ok, false} ->
-        {:reply, {:error, "harklight_origin_unavailable"}, state}
-
-      {:error, _reason} ->
-        {:reply, {:error, "harklight_listener_unavailable"}, state}
+        GenServer.reply(from, reply)
+        state
     end
   end
 
-  defp prepare_listener(state, handle) do
-    manual? = MapSet.member?(state.manual_starts, handle)
+  defp finish_listener_command(state, {:restore, handle}, from, :eligible) do
+    already_running? =
+      Map.has_key?(state.workers, handle) and not Map.has_key?(state.failures, handle)
 
+    state =
+      cond do
+        already_running? -> state
+        Map.has_key?(state.workers, handle) -> force_worker(state, handle, :existing)
+        true -> start_worker(state, handle, :existing)
+      end
+
+    GenServer.reply(from, {:ok, if(already_running?, do: "active", else: "restoring")})
+    state
+  end
+
+  defp finish_listener_command(state, {:restore, _handle}, from, {:error, :reader_exited}) do
+    GenServer.reply(from, {:error, "harklight_listener_unavailable"})
+    state
+  end
+
+  defp finish_listener_command(state, {:restore, _handle}, from, error) do
+    GenServer.reply(from, error)
+    state
+  end
+
+  defp restore_listener_eligibility(db, handle, session_key) do
+    # The current receiver owns the conversation after a custody transfer.
     case DB.query(
-           state.db,
+           db,
+           """
+           SELECT COALESCE(h.currentReceiverSessionKey,h.sessionKey),h.host,h.state,
+             #{choice_sql()},s.handle IS NOT NULL OR p.handle IS NOT NULL,h.lastError
+           FROM harklight_wake_handles h
+           LEFT JOIN harklight_feed_pauses p ON p.handle=h.handle
+           LEFT JOIN harklight_feed_stops s ON s.handle=h.handle
+           WHERE h.handle=?1
+           """,
+           [handle]
+         ) do
+      {:ok, [[^session_key, host, handle_state, choice, recorded, last_error]]}
+      when handle_state in ["active", "unavailable"] ->
+        case HarklightHoldReason.from_record(choice, recorded, last_error) do
+          nil ->
+            case listener_eligibility(db, handle, host) do
+              {:ok, true} -> :eligible
+              {:ok, false} -> {:error, "harklight_origin_unavailable"}
+              {:error, _} -> {:error, "harklight_listener_unavailable"}
+            end
+
+          hold ->
+            {:error, HarklightHoldReason.code(hold)}
+        end
+
+      {:ok, [[_, _, _, _, _, _]]} ->
+        {:error, "harklight_origin_mismatch"}
+
+      {:ok, []} ->
+        {:error, "harklight_handle_unknown"}
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("listener restore handle lookup", reason)
+        {:error, "harklight_listener_unavailable"}
+    end
+  end
+
+  defp prepare_listener(db, handle, manual?, gate) do
+    case DB.query(
+           db,
            """
            SELECT sessionKey,host,vendorSessionId,state,#{choice_sql()},
              s.handle IS NOT NULL OR p.handle IS NOT NULL,h.lastError
@@ -3329,47 +4212,57 @@ defmodule Tightbeam.HarklightWakes do
         hold = HarklightHoldReason.from_record(choice, recorded, last_error)
 
         if hold != nil and recorded == 1 and not manual? do
-          {:skip, state}
+          {:skip, false}
         else
-          case listener_eligibility(state.db, handle, host) do
+          case listener_eligibility(db, handle, host) do
             {:ok, true} when hold != nil and not manual? ->
-              {:skip, state}
+              {:skip, false}
 
             {:ok, true} ->
               # A held handle keeps its record until an explicit retry catches up.
               if is_nil(hold) and recorded == 1 and
-                   match?({:error, _}, clear_recorded_stop(state.db, handle)) do
-                {:defer, state}
+                   match?({:error, _}, clear_recorded_stop(db, handle, gate)) do
+                :defer
               else
-                prepare_eligible_listener(state, handle, session_key, host, saved_vendor_id)
+                prepare_eligible_listener(db, handle, session_key, host, saved_vendor_id, gate)
               end
 
             {:ok, false} ->
-              prepare_ineligible_listener(state, handle, host)
+              prepare_ineligible_listener(db, handle, host, gate)
 
             {:error, _reason} ->
-              {:defer, state}
+              :defer
           end
         end
 
-      {:error, _reason} ->
-        {:defer, state}
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("listener preparation handle lookup", reason)
+        :defer
 
       _ ->
-        {:skip, state}
+        {:skip, false}
     end
   end
 
-  defp clear_recorded_stop(db, handle) do
+  defp clear_recorded_stop(db, handle, gate) do
     DB.transaction(db, fn txn ->
+      :ok = verify_write_gate(gate)
       Txn.q(txn, "DELETE FROM harklight_feed_pauses WHERE handle=?1", [handle])
       Txn.q(txn, "DELETE FROM harklight_feed_stops WHERE handle=?1", [handle])
     end)
+    |> case do
+      {:error, reason} = failure ->
+        log_feed_write_failure("listener stop cleanup", reason)
+        failure
+
+      result ->
+        result
+    end
   end
 
-  defp prepare_eligible_listener(state, handle, session_key, host, saved_vendor_id) do
+  defp prepare_eligible_listener(db, handle, session_key, host, saved_vendor_id, gate) do
     vendor_identity =
-      DB.read_transaction(state.db, fn txn ->
+      DB.read_transaction(db, fn txn ->
         case Org.get_in_txn(txn, session_key) do
           %{state: "active", host: ^host} ->
             case Org.current_pointer_snapshot_in_txn(txn, session_key) do
@@ -3382,80 +4275,213 @@ defmodule Tightbeam.HarklightWakes do
         end
       end)
 
-    with {:ok, vendor_id} <- vendor_identity,
-         :ok <- store_vendor_identity(state.db, handle, vendor_id, saved_vendor_id) do
-      {{:listen, vendor_id}, %{state | failures: Map.delete(state.failures, handle)}}
-    else
-      {:error, _reason} -> {:defer, state}
+    case vendor_identity do
+      {:ok, vendor_id} ->
+        case store_vendor_identity(db, handle, vendor_id, saved_vendor_id, gate) do
+          :ok -> {:listen, vendor_id}
+          {:error, _reason} -> :defer
+        end
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("listener vendor session read", reason)
+        :defer
     end
   end
 
-  defp store_vendor_identity(_db, _handle, id, id), do: :ok
+  defp store_vendor_identity(_db, _handle, id, id, _gate), do: :ok
 
-  defp store_vendor_identity(db, handle, vendor_id, _saved_vendor_id) do
+  defp store_vendor_identity(db, handle, vendor_id, _saved_vendor_id, gate) do
     with {:ok, _} <-
-           DB.query(
-             db,
-             "UPDATE harklight_wake_handles SET vendorSessionId=?2,updatedAt=?3 WHERE handle=?1",
-             [handle, vendor_id, System.system_time(:millisecond)]
-           ) do
+           DB.transaction(db, fn txn ->
+             :ok = verify_write_gate(gate)
+
+             Txn.q(
+               txn,
+               "UPDATE harklight_wake_handles SET vendorSessionId=?2,updatedAt=?3 WHERE handle=?1",
+               [handle, vendor_id, System.system_time(:millisecond)]
+             )
+           end) do
       :ok
+    else
+      {:error, reason} = failure ->
+        log_feed_write_failure("listener vendor session write", reason)
+        failure
     end
   end
 
-  defp prepare_ineligible_listener(state, handle, host) do
+  defp prepare_ineligible_listener(db, handle, host, gate) do
     local = host == Placement.local_host_name()
     reason = if local, do: "origin_unavailable", else: "origin_host_mismatch"
 
-    case mark_finished(state.db, handle, reason) do
-      :ok -> {:skip, if(local, do: start_gone(state, handle), else: state)}
-      {:error, _reason} -> {:defer, state}
+    case DB.transaction(db, fn txn ->
+           :ok = verify_write_gate(gate)
+           mark_finished_in_txn(txn, handle, reason, System.system_time(:millisecond))
+         end) do
+      {:ok, :ok} ->
+        {:skip, local}
+
+      {:error, reason} ->
+        log_feed_write_failure("listener finish projection", reason)
+        :defer
     end
   end
 
-  defp run_listener(manager, handle, state_delays) do
+  defp verify_write_gate(gate) do
+    if :atomics.get(gate, 1) != 0, do: raise("listener_fenced")
+    :ok
+  end
+
+  defp run_listener(manager, %{handle: handle} = feed) do
     Process.flag(:trap_exit, true)
 
     with executable when is_binary(executable) <- HarklightAgent.find_executable(),
-         {:ok, db, start} <- GenServer.call(manager, {:feed_start, handle}, :infinity) do
+         {:ok, token} <- arm_worker_launch(feed),
+         :ok <- call_feed_manager(manager, {:feed_registered, handle, token}),
+         :ok <- ensure_feed_item_ids(feed.db, handle),
+         feed = Map.merge(feed, %{token: token, executable: executable}),
+         {:ok, start} <- worker_feed_start(feed, handle) do
       case start do
-        {:pending, open, older} ->
-          open_pending(manager, db, executable, handle, open, older, state_delays)
-
-        start ->
-          follow(manager, db, executable, handle, start, state_delays)
+        {:pending, open, older} -> open_pending(manager, feed, handle, open, older)
+        start -> follow(manager, feed, handle, start)
       end
     else
-      nil -> finish(manager, handle, "cli_missing")
-      {:error, reason} -> finish(manager, handle, reason)
+      nil ->
+        finish(manager, handle, "cli_missing")
+
+      {:error, "listener_fenced"} ->
+        :ok
+
+      {:error, reason} when reason in ["capture_unavailable", "harklight_item_id_unavailable"] ->
+        finish(manager, handle, reason, true)
+
+      {:error, reason} ->
+        finish(manager, handle, reason)
     end
   rescue
-    _ -> finish(manager, handle, "listener_failed")
+    error ->
+      HarklightFailures.log_local_failure("listener run", HarklightFailures.local_class(error))
+      finish(manager, handle, "listener_failed", true)
+  end
+
+  defp arm_worker_launch(feed) do
+    token = Tightbeam.Id.uuid4()
+
+    case DB.transaction(feed.db, fn txn ->
+           :ok = verify_write_gate(feed.gate)
+           FeedCustody.arm_launch_in_txn(txn, feed.handle, token)
+         end) do
+      {:ok, :ok} ->
+        {:ok, token}
+
+      {:error, %RuntimeError{message: "listener_fenced"}} ->
+        {:error, "listener_fenced"}
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("listener launch custody write", reason)
+        {:error, "capture_unavailable"}
+    end
+  end
+
+  defp worker_feed_start(feed, handle) do
+    case HarklightFeedPosition.start(feed.db, handle, pending_open_enabled?(), fn txn ->
+           verify_feed_in_txn(txn, handle, feed)
+         end) do
+      {:ok, _} = result -> result
+      {:error, %RuntimeError{message: "listener_fenced"}} -> {:error, "listener_fenced"}
+      failure -> feed_start_unavailable(failure)
+    end
+  end
+
+  defp feed_start_unavailable({:error, reason}) do
+    HarklightFailures.log_db_failure("listener feed start projection", reason)
+    {:error, "capture_unavailable"}
+  end
+
+  defp feed_start_unavailable(_result) do
+    HarklightFailures.log_local_failure("listener feed start projection", "unexpected_result")
+    {:error, "capture_unavailable"}
+  end
+
+  defp verify_feed_in_txn(txn, handle, %{gate: gate, token: token}) do
+    :ok = verify_write_gate(gate)
+    FeedCustody.verify_launch_in_txn(txn, handle, token)
   end
 
   defp ensure_feed_item_ids(db, handle) do
     if HarklightItemIds.enabled?(), do: HarklightItemIds.ensure_handle(db, handle), else: :ok
   end
 
-  defp record_feed_ready(manager, handle, delays) do
-    case GenServer.call(manager, {:feed_ready, handle}, :infinity) do
-      {:error, "feed_state_unavailable"} ->
-        [delay | rest] = delays
+  defp record_feed_ready(manager, feed, [delay | rest] = delays) do
+    case write_feed_ready(feed) do
+      {:ok, :ok} ->
+        send(manager, {:feed_ready_recorded, self(), feed.handle, feed.token})
+        arm_worker_feed_steady(feed)
+        :ok
 
-        Logger.warning(
-          "Harklight listener state write failed handle=#{handle}; feed kept, retrying in #{delay}ms"
+      {:error, "listener_fenced"} = fenced ->
+        fenced
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure(
+          "listener feed-ready projection (retry in #{delay}ms)",
+          reason
         )
 
         receive do
           {:EXIT, ^manager, exit_reason} -> exit(exit_reason)
           {:EXIT, _sender, :shutdown} -> exit(:shutdown)
         after
-          delay -> record_feed_ready(manager, handle, if(rest == [], do: delays, else: rest))
+          delay -> record_feed_ready(manager, feed, if(rest == [], do: delays, else: rest))
         end
-
-      result ->
-        result
     end
+  end
+
+  defp write_feed_ready(%{manual?: true} = feed) do
+    DB.refusable(fn ->
+      DB.transaction(feed.db, fn txn ->
+        :ok = verify_feed_in_txn(txn, feed.handle, feed)
+        update_feed_ready(txn, feed.handle)
+        Txn.q(txn, "DELETE FROM harklight_feed_pauses WHERE handle=?1", [feed.handle])
+        Txn.q(txn, "DELETE FROM harklight_feed_stops WHERE handle=?1", [feed.handle])
+        :ok
+      end)
+    end)
+    |> case do
+      {:error, %RuntimeError{message: "listener_fenced"}} -> {:error, "listener_fenced"}
+      result -> result
+    end
+  end
+
+  defp write_feed_ready(feed) do
+    if :atomics.get(feed.gate, 1) == 0 do
+      DB.refusable(fn ->
+        DB.query(
+          feed.db,
+          """
+          UPDATE harklight_wake_handles SET state='active',lastError=NULL,updatedAt=?2
+          WHERE handle=?1 AND state != 'complete'
+            AND EXISTS (SELECT 1 FROM harklight_feed_launches WHERE handle=?1 AND owner=?3)
+          RETURNING handle
+          """,
+          [feed.handle, System.system_time(:millisecond), feed.token]
+        )
+      end)
+      |> case do
+        {:ok, [[_handle]]} -> {:ok, :ok}
+        {:ok, []} -> {:error, "listener_fenced"}
+        error -> error
+      end
+    else
+      {:error, "listener_fenced"}
+    end
+  end
+
+  defp update_feed_ready(txn, handle) do
+    Txn.q(
+      txn,
+      "UPDATE harklight_wake_handles SET state='active',lastError=NULL,updatedAt=?2 WHERE handle=?1 AND state != 'complete'",
+      [handle, System.system_time(:millisecond)]
+    )
   end
 
   # Keep feed diagnostics separate from captured content and include the observed
@@ -3486,9 +4512,9 @@ defmodule Tightbeam.HarklightWakes do
   # same rows again and events keep their identity. One reader per conversation:
   # another reader of this identity can take rows that this open would then not
   # be served.
-  defp open_pending(manager, db, executable, handle, {_, nil}, older, state_delays) do
+  defp open_pending(manager, feed, handle, {_, nil}, older) do
     with {:ok, output, status} <-
-           run_agent(manager, handle, executable, HarklightAgent.read_args(handle, :prepare)) do
+           run_agent(manager, feed, HarklightAgent.read_args(handle, :prepare)) do
       # Only an attempt that says it serves every answer is used; without that
       # mark nothing is stored, and the Server counts as having no route.
       case {status, pending_records(output)} do
@@ -3503,63 +4529,84 @@ defmodule Tightbeam.HarklightWakes do
            }
          ]}
         when is_integer(rev) and rev >= 0 and is_binary(token) and token != "" ->
-          with {:ok, rev, token} <- pending_step(manager, handle, {:prepared, rev, token}),
-               do: open_pending(manager, db, executable, handle, {rev, token}, nil, state_delays)
+          with {:ok, rev, token} <- pending_step(manager, feed, handle, {:prepared, rev, token}),
+               do: open_pending(manager, feed, handle, {rev, token}, nil)
 
         {_, records} ->
           failure = pending_failure(records, output, status)
 
           if older && no_pending_route?(failure),
-            do: follow(manager, db, executable, handle, older, state_delays),
+            do: follow(manager, feed, handle, older),
             else: {:error, failure}
       end
     end
-    |> finish_pending(manager, handle)
+    |> finish_pending(manager, feed)
   end
 
-  defp open_pending(manager, db, executable, handle, {rev, token}, _older, state_delays) do
-    with {:ok, resumed?} <- pending_step(manager, handle, {:resuming, token}),
+  defp open_pending(manager, feed, handle, {rev, token}, _older) do
+    with {:ok, resumed?} <- pending_step(manager, feed, handle, {:resuming, token}),
          args = HarklightAgent.read_args(handle, {:resume, token}),
-         {:ok, output, status} <- run_agent(manager, handle, executable, args) do
+         {:ok, output, status} <- run_agent(manager, feed, args) do
       records = pending_records(output)
 
       case {status, pending_rows(records, rev)} do
         {0, {:ok, frames}} ->
-          feed = %{db: db, executable: executable}
-
           with :ok <- submit_feed(manager, handle, rev, frames, {:pending, token}, feed),
-               do: follow(manager, db, executable, handle, {:after, rev}, state_delays)
+               do: follow(manager, feed, handle, {:after, rev})
 
         _ ->
           if Enum.any?(records, &match?(%{"kind" => "token_invalid"}, &1)) do
             served? = resumed? or Enum.any?(records, &match?(%{"kind" => "baseline"}, &1))
 
-            with :unserved <- pending_step(manager, handle, {:rejected, token, served?}),
+            with :unserved <- pending_step(manager, feed, handle, {:rejected, token, served?}),
                  do: {:error, listener_failure("pending_token_invalid", status, [])}
           else
             {:error, pending_failure(records, output, status)}
           end
       end
     end
-    |> finish_pending(manager, handle)
+    |> finish_pending(manager, feed)
   end
 
-  defp finish_pending({:error, "listener_fenced"}, _manager, _handle), do: :ok
+  defp finish_pending({:error, "listener_fenced"}, _manager, _feed), do: :ok
 
-  defp finish_pending({:error, {:internal_error, _, _} = error}, manager, handle),
-    do: finish(manager, handle, internal_error_status(error))
+  defp finish_pending({:error, {:internal_error, _, _} = error}, manager, feed),
+    do: send_feed_result(manager, feed, {:failed, internal_error_status(error), true})
 
-  defp finish_pending({:error, status}, manager, handle), do: finish(manager, handle, status)
-  defp finish_pending(result, _manager, _handle), do: result
+  defp finish_pending({:error, status}, manager, feed),
+    do: send_feed_result(manager, feed, {:failed, status, true})
 
-  defp pending_step(manager, handle, step),
-    do: GenServer.call(manager, {:pending_open, handle, step}, :infinity)
+  defp finish_pending(result, _manager, _feed), do: result
+
+  defp pending_step(manager, feed, handle, step) do
+    result =
+      DB.transaction(feed.db, fn txn ->
+        :ok = verify_feed_in_txn(txn, handle, feed)
+        HarklightFeedPosition.pending_open_in_txn(txn, handle, step, &pending_open_stopped/4)
+      end)
+
+    case result do
+      {:ok, :stopped} ->
+        send(manager, {:feed_stopped, self(), handle, feed.token})
+        :stopped
+
+      {:ok, value} ->
+        value
+
+      {:error, %RuntimeError{message: "listener_fenced"}} ->
+        {:error, "listener_fenced"}
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("listener pending-open projection", reason)
+        {:error, "capture_unavailable"}
+    end
+  end
 
   # Runs to its end as that feed's only child.
-  defp run_agent(manager, handle, executable, args) do
-    case HarklightAgent.launch_feed(manager, handle, executable, args) do
+  defp run_agent(manager, feed, args) do
+    case open_worker_feed(manager, feed, args) do
       {:ok, port, initial, _token} ->
-        {output, status} = HarklightAgent.collect_feed(port, initial)
+        {output, status} = HarklightAgent.collect_feed(port, initial, :admitted)
         {:ok, output, status}
 
       {:error, reason} when reason in [:feed_launch_unavailable, :feed_open_accounted] ->
@@ -3635,7 +4682,7 @@ defmodule Tightbeam.HarklightWakes do
   # Only listening with --on-expired needs to know the Agent: older ones refuse
   # the flag. Asked once per installed Agent, as that feed's child, so one that
   # does not answer holds back nothing else. Only an answer makes it older.
-  defp pending_agent?(manager, handle, executable) do
+  defp pending_agent?(manager, %{executable: executable} = feed) do
     key = {__MODULE__, :pending_agent, executable}
     identity = with {:ok, stat} <- File.stat(executable), do: {stat.inode, stat.mtime, stat.size}
 
@@ -3644,7 +4691,7 @@ defmodule Tightbeam.HarklightWakes do
         {:ok, answer}
 
       _ ->
-        case run_agent(manager, handle, executable, HarklightAgent.version_args()) do
+        case run_agent(manager, feed, HarklightAgent.version_args()) do
           {:ok, output, 0} ->
             answer =
               case Regex.run(~r/(\d+\.\d+\.\d+)/, output) do
@@ -3664,54 +4711,74 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  defp follow(manager, db, executable, handle, {:after, _} = start, state_delays) do
-    case pending_agent?(manager, handle, executable) do
-      {:ok, stops?} -> follow(manager, db, executable, handle, start, stops?, state_delays)
-      other -> finish_pending(other, manager, handle)
+  defp follow(manager, feed, handle, {:after, _} = start) do
+    case pending_agent?(manager, feed) do
+      {:ok, stops?} -> follow(manager, feed, handle, start, stops?)
+      other -> finish_pending(other, manager, feed)
     end
   end
 
-  defp follow(manager, db, executable, handle, start, state_delays),
-    do: follow(manager, db, executable, handle, start, false, state_delays)
+  defp follow(manager, feed, handle, start),
+    do: follow(manager, feed, handle, start, false)
 
-  defp follow(manager, db, executable, handle, start, stops_on_expiry?, state_delays) do
+  defp follow(manager, feed, handle, start, stops_on_expiry?) do
     args = HarklightAgent.listen_args(handle, start, stops_on_expiry?)
 
-    case HarklightAgent.launch_feed(manager, handle, executable, args) do
-      {:ok, port, initial, token} ->
+    case open_worker_feed(manager, feed, args) do
+      {:ok, port, initial, _token} ->
         try do
-          feed = %{
-            db: db,
-            executable: executable,
-            token: token,
-            baseline: nil,
-            stops_on_expiry: stops_on_expiry?,
-            diagnostic_evidence: :quiet,
-            ready: false,
-            state_delays: state_delays
-          }
+          feed =
+            Map.merge(feed, %{
+              baseline: nil,
+              stops_on_expiry: stops_on_expiry?,
+              diagnostic_evidence: :quiet,
+              ready: false
+            })
 
-          # The wrapper buffers forwarding until we say continue. If this
-          # worker has already been fenced, forward only to the drain.
-          case GenServer.call(manager, {:listener_port, handle, port}, :infinity) do
-            :ok ->
-              true = Port.command(port, "continue\n")
-              receive_lines(manager, port, handle, initial, [], feed)
-
-            {:error, "listener_fenced"} ->
-              true = Port.command(port, "continue\n")
-              stop_and_drain(manager, port, feed, initial, [], :closing, drain_deadline())
-          end
+          receive_feed_bytes(manager, port, handle, initial, [], feed)
         after
           close_listener_port(port)
         end
 
-      {:error, reason} when reason in [:feed_launch_unavailable, :feed_open_accounted] ->
+      {:error, reason} when reason in [:listener_fenced, :feed_open_accounted] ->
         :ok
-
-      {:error, reason} ->
-        finish(manager, handle, failure_status("listener_failed", "listen", inspect(reason)))
     end
+  end
+
+  defp open_worker_feed(manager, feed, args) do
+    if :atomics.get(feed.gate, 1) == 0 do
+      opts =
+        Keyword.put(feed.child_opts, :register_port, fn port ->
+          call_feed_manager(manager, {:listener_port, feed.handle, feed.token, port})
+        end)
+
+      case HarklightAgent.open_feed(feed.handle, feed.executable, args, opts) do
+        {:ok, port, initial} ->
+          {:ok, port, initial, feed.token}
+
+        {:error, "listener_fenced"} ->
+          {:error, :listener_fenced}
+
+        {:error, reason} ->
+          send_feed_result(manager, feed, failed_launch(reason))
+          {:error, :feed_open_accounted}
+      end
+    else
+      {:error, :listener_fenced}
+    end
+  end
+
+  defp failed_launch(reason) do
+    ended? =
+      case reason do
+        {:child_start_failed, exit_status} ->
+          Tightbeam.HarklightChild.verified_exit?(exit_status)
+
+        other ->
+          other not in [:child_readiness_unknown, :child_readiness_invalid]
+      end
+
+    {:failed, failure_status("listener_failed", "listen", inspect(reason)), ended?}
   end
 
   # The wrapper observes input EOF, terminates and reaps its CLI child. Closing
@@ -3734,23 +4801,71 @@ defmodule Tightbeam.HarklightWakes do
       {:EXIT, _sender, :shutdown} ->
         exit(:shutdown)
 
+      {:feed_steady, token} when token == feed.token ->
+        confirm_worker_feed_recovery(manager, feed)
+        receive_lines(manager, port, handle, pending, diagnostics, feed)
+
       {^port, {:data, bytes}} ->
-        case consume_feed_lines(manager, handle, pending <> bytes, diagnostics, feed) do
-          {:ok, remainder, diagnostics, feed} ->
-            receive_lines(manager, port, handle, remainder, diagnostics, feed)
-
-          {:error, reason, unread, diagnostics, feed} ->
-            mode =
-              if reason == "listener_fenced",
-                do: :closing,
-                else: {:failed, listener_failure(reason, nil, diagnostics)}
-
-            stop_and_drain(manager, port, feed, unread, diagnostics, mode, drain_deadline())
-        end
+        receive_feed_bytes(manager, port, handle, pending <> bytes, diagnostics, feed)
 
       {^port, {:exit_status, status}} ->
         drain = %{drain_state(feed, diagnostics, :running) | pending: pending}
-        send_feed_result(manager, feed.token, drained_result(status, drain))
+        send_feed_result(manager, feed, drained_result(status, drain))
+    end
+  end
+
+  defp receive_feed_bytes(manager, port, handle, bytes, diagnostics, feed) do
+    case consume_feed_lines(manager, handle, bytes, diagnostics, feed) do
+      {:ok, remainder, diagnostics, feed} ->
+        receive_lines(manager, port, handle, remainder, diagnostics, feed)
+
+      {:error, reason, unread, diagnostics, feed} ->
+        mode =
+          if reason == "listener_fenced",
+            do: :closing,
+            else: {:failed, listener_failure(reason, nil, diagnostics)}
+
+        stop_and_drain(manager, port, feed, unread, diagnostics, mode, drain_deadline())
+    end
+  end
+
+  defp arm_worker_feed_steady(feed) do
+    Process.send_after(self(), {:feed_steady, feed.token}, feed.feed_steady_delay)
+  end
+
+  defp confirm_worker_feed_recovery(manager, feed) do
+    if finish_worker_feed_outage(manager, feed) == {:error, "capture_unavailable"},
+      do: arm_worker_feed_steady(feed)
+  end
+
+  defp finish_worker_feed_outage(manager, feed) do
+    result =
+      DB.refusable(fn ->
+        DB.transaction(feed.db, fn txn ->
+          :ok = verify_feed_in_txn(txn, feed.handle, feed)
+
+          if crash_limit_held_in_txn?(txn, feed.handle) do
+            :held
+          else
+            Outage.finish_in_txn(txn, feed.handle, true, feed.wall_now.())
+          end
+        end)
+      end)
+
+    case result do
+      {:ok, :held} ->
+        :ok
+
+      {:ok, _} ->
+        send(manager, {:feed_recovered, self(), feed.handle, feed.token})
+        :ok
+
+      {:error, %RuntimeError{message: "listener_fenced"}} ->
+        {:error, "listener_fenced"}
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("listener feed outage completion", reason)
+        {:error, "capture_unavailable"}
     end
   end
 
@@ -3773,7 +4888,7 @@ defmodule Tightbeam.HarklightWakes do
   defp stop_and_drain(manager, port, feed, pending, diagnostics, mode, deadline) do
     Tightbeam.HarklightChild.request_stop(port)
     drain = drain_output(drain_state(feed, diagnostics, mode), pending)
-    drain_port(manager, port, feed.token, drain, deadline)
+    drain_port(manager, port, feed, drain, deadline)
   end
 
   defp drain_state(feed, diagnostics, mode) do
@@ -3788,30 +4903,30 @@ defmodule Tightbeam.HarklightWakes do
     }
   end
 
-  defp drain_port(manager, port, token, drain, deadline) do
+  defp drain_port(manager, port, feed, drain, deadline) do
     remaining = deadline - System.monotonic_time(:millisecond)
 
     if remaining <= 0,
-      do: send_feed_result(manager, token, drained_result(nil, drain)),
-      else: receive_drain(manager, port, token, drain, deadline, remaining)
+      do: send_feed_result(manager, feed, drained_result(nil, drain)),
+      else: receive_drain(manager, port, feed, drain, deadline, remaining)
   end
 
-  defp receive_drain(manager, port, token, drain, deadline, remaining) do
+  defp receive_drain(manager, port, %{token: token} = feed, drain, deadline, remaining) do
     receive do
       {^port, {:data, bytes}} ->
-        drain_port(manager, port, token, drain_output(drain, bytes), deadline)
+        drain_port(manager, port, feed, drain_output(drain, bytes), deadline)
 
       {^port, {:exit_status, status}} ->
-        send_feed_result(manager, token, drained_result(status, drain))
+        send_feed_result(manager, feed, drained_result(status, drain))
 
       {:close_feed, ^manager, ^token, final_deadline} ->
         drain = %{drain | mode: :closing}
-        drain_port(manager, port, token, drain, min(deadline, final_deadline))
+        drain_port(manager, port, feed, drain, min(deadline, final_deadline))
 
       {:EXIT, ^manager, reason} ->
         exit(reason)
     after
-      remaining -> send_feed_result(manager, token, drained_result(nil, drain))
+      remaining -> send_feed_result(manager, feed, drained_result(nil, drain))
     end
   end
 
@@ -3916,10 +5031,58 @@ defmodule Tightbeam.HarklightWakes do
   defp terminal_feed_failure(code, status, diagnostics),
     do: listener_failure({"listener_stopped", Atom.to_string(code)}, status, diagnostics)
 
-  defp send_feed_result(manager, token, result) do
-    send(manager, {:feed_result, self(), token, result})
+  defp send_feed_result(manager, feed, result) do
+    projection = record_worker_result(feed, result)
+    send(manager, {:feed_result, self(), feed.token, projection})
     :ok
   end
+
+  defp record_worker_result(feed, :clean) do
+    case FeedCustody.pending(feed.custody_dir, feed.handle) do
+      :clear ->
+        FeedCustody.release_launch(feed.db, feed.handle, feed.token)
+        :recorded_clean
+
+      _ ->
+        :uncertain
+    end
+  end
+
+  defp record_worker_result(feed, {:failed, status, ended?}) do
+    case FeedCustody.pending(feed.custody_dir, feed.handle) do
+      {:error, reason} when reason != :enotdir ->
+        {:unread_custody, status, ended?}
+
+      pending ->
+        previous =
+          case pending do
+            :clear -> nil
+            # A non-directory path cannot contain an earlier intent. Keep the
+            # fresh observation in runtime custody even if writing still fails.
+            {:error, :enotdir} -> nil
+            {:ok, evidence} -> evidence
+          end
+
+        evidence = failure_evidence(previous, status, ended?, feed.wall_now)
+        FeedCustody.remember(feed.custody_dir, feed.handle, evidence)
+        FeedCustody.retry_write(feed.custody_dir, feed.handle)
+
+        case project_feed_failure(feed.db, feed.handle, evidence, feed.token) do
+          {:ok, _} = projection ->
+            if clear_projected_custody(feed.custody_dir, feed.handle, projection),
+              do: {:projected, status, projection, true},
+              else: {:deferred_projection, status, evidence}
+
+          {:error, %RuntimeError{message: "listener_fenced"}} ->
+            :fenced
+
+          {:error, _} ->
+            {:deferred_projection, status, evidence}
+        end
+    end
+  end
+
+  defp record_worker_result(_feed, :uncertain), do: :uncertain
 
   # The Agent emits JSON events on stdout and reconnect/refusal messages on
   # stderr. The port merges them; keep plain-text diagnostics without treating
@@ -3929,7 +5092,13 @@ defmodule Tightbeam.HarklightWakes do
       try do
         JSON.decode(line)
       rescue
-        _ -> {:error, :invalid_listener_line}
+        error ->
+          HarklightFailures.log_local_failure(
+            "listener decode",
+            HarklightFailures.local_class(error)
+          )
+
+          {:error, :invalid_listener_line}
       end
 
     case decoded do
@@ -3939,10 +5108,17 @@ defmodule Tightbeam.HarklightWakes do
           {:error, reason} -> {:error, reason, diagnostics}
         end
 
-      {:error, _} ->
+      {:error, reason} ->
         diagnostic_line = String.replace_invalid(line)
 
         if structured_output_line?(diagnostic_line) do
+          if reason != :invalid_listener_line do
+            HarklightFailures.log_local_failure(
+              "listener decode",
+              HarklightFailures.local_class(reason)
+            )
+          end
+
           {:error, "invalid_listener_line", diagnostics}
         else
           evidence = observe_feed_diagnostic(feed.diagnostic_evidence, diagnostic_line)
@@ -3955,12 +5131,12 @@ defmodule Tightbeam.HarklightWakes do
 
   defp apply_listener_frame(
          manager,
-         handle,
+         _handle,
          %{"kind" => "focus", "data" => %{"focus" => focus}},
          %{baseline: nil} = feed
        )
        when is_map(focus) do
-    with :ok <- GenServer.call(manager, {:feed_live, handle}, :infinity), do: {:ok, feed}
+    with :ok <- finish_worker_feed_outage(manager, feed), do: {:ok, feed}
   end
 
   defp apply_listener_frame(_manager, _handle, %{"kind" => "focus"}, feed), do: {:ok, feed}
@@ -4033,14 +5209,21 @@ defmodule Tightbeam.HarklightWakes do
 
   defp mark_feed_ready(_manager, _handle, %{ready: true} = feed), do: {:ok, feed}
 
-  defp mark_feed_ready(manager, handle, feed) do
-    with :ok <- record_feed_ready(manager, handle, feed.state_delays),
+  defp mark_feed_ready(manager, _handle, feed) do
+    with :ok <- record_feed_ready(manager, feed, feed.state_delays),
          do: {:ok, %{feed | ready: true}}
   end
 
   defp submit_feed(manager, handle, rev, frames, mode, feed) do
-    with {:ok, frames} <- feed_entry_items(feed, handle, frames) do
-      GenServer.call(manager, {:feed_capture, handle, rev, frames, mode}, :infinity)
+    with {:ok, frames} <- feed_entry_items(feed, handle, frames),
+         {:ok, recovered?} <-
+           capture_feed_result(feed.db, handle, rev, frames, mode, feed.manual?, fn txn ->
+             verify_feed_in_txn(txn, handle, feed)
+           end) do
+      Tightbeam.HarklightBounces.captured(frames)
+
+      if recovered?, do: send(manager, {:feed_recovered, self(), handle, feed.token})
+      :ok
     end
   end
 
@@ -4113,7 +5296,13 @@ defmodule Tightbeam.HarklightWakes do
         end
     end
   rescue
-    _ -> {:error, "harklight_message_lookup_failed"}
+    error ->
+      HarklightFailures.log_local_failure(
+        "listener message lookup",
+        HarklightFailures.local_class(error)
+      )
+
+      {:error, "harklight_message_lookup_failed"}
   end
 
   defp listener_failure({:internal_error, _, _} = error, _exit_status, _diagnostics),
@@ -4264,8 +5453,12 @@ defmodule Tightbeam.HarklightWakes do
   defp blank_to_nil(""), do: nil
   defp blank_to_nil(value), do: value
 
-  defp finish(manager, handle, status) do
-    GenServer.call(manager, {:finished, handle, status}, :infinity)
+  defp call_feed_manager(manager, request),
+    do: GenServer.call(manager, request, @feed_manager_call_timeout)
+
+  defp finish(manager, handle, status, diagnosed? \\ false) do
+    send(manager, {:listener_start_failed, self(), handle, status, diagnosed?})
+    :ok
   end
 
   @doc false
@@ -4276,10 +5469,20 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  defp capture_feed_result(db, handle, rev, frames, mode)
+  defp capture_feed_result(
+         db,
+         handle,
+         rev,
+         frames,
+         mode,
+         manual? \\ false,
+         check \\ fn _txn -> :ok end
+       )
        when is_integer(rev) and rev >= 0 and
               (mode in [:baseline, :live] or (is_tuple(mode) and elem(mode, 0) == :pending)) do
     case DB.transaction(db, fn txn ->
+           :ok = check.(txn)
+
            [[session, host, handle_state, event_position]] =
              Txn.q(
                txn,
@@ -4292,7 +5495,12 @@ defmodule Tightbeam.HarklightWakes do
              raise "harklight_origin_unavailable"
            end
 
-           if handle_state == "unavailable" do
+           crash_limit_held? =
+             handle_state == "unavailable" and crash_limit_held_in_txn?(txn, handle)
+
+           if crash_limit_held? and not manual?, do: raise("listener_fenced")
+
+           if handle_state == "unavailable" and not crash_limit_held? do
              Txn.q(
                txn,
                "UPDATE harklight_wake_handles SET state='active',lastError=NULL WHERE handle=?1",
@@ -4325,7 +5533,7 @@ defmodule Tightbeam.HarklightWakes do
              :ok = Tightbeam.HarklightBounces.capture_frames_in_txn(txn, handle, ordered)
 
              Enum.each(ordered, fn frame ->
-               case capture_change_in_txn(txn, handle, frame) do
+               case capture_change_in_txn(txn, handle, frame, crash_limit_held?) do
                  :ok -> :ok
                  {:error, reason} -> raise reason
                end
@@ -4350,7 +5558,7 @@ defmodule Tightbeam.HarklightWakes do
                raise "pending_open_changed"
              end
 
-             if mode == :live and frames != [] do
+             if mode == :live and frames != [] and not crash_limit_held? do
                case Txn.q(txn, "SELECT lastCursor FROM harklight_wake_handles WHERE handle=?1", [
                       handle
                     ]) do
@@ -4367,9 +5575,15 @@ defmodule Tightbeam.HarklightWakes do
              false
            end
          end) do
-      {:ok, recovered} -> {:ok, recovered}
-      {:error, %RuntimeError{message: reason}} -> {:error, reason}
-      {:error, _} -> {:error, "capture_unavailable"}
+      {:ok, recovered} ->
+        {:ok, recovered}
+
+      {:error, %RuntimeError{message: reason}} ->
+        {:error, reason}
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("listener feed capture", reason)
+        {:error, "capture_unavailable"}
     end
   end
 
@@ -4386,7 +5600,8 @@ defmodule Tightbeam.HarklightWakes do
                "item_id" => item_id,
                "request_revision" => request_revision
              } = entry
-         } = frame
+         } = frame,
+         held_catch_up?
        )
        when is_binary(item_id) and is_binary(entry_id) and is_integer(request_revision) and
               request_revision > 0 do
@@ -4398,7 +5613,8 @@ defmodule Tightbeam.HarklightWakes do
       frame,
       ["entry", entry_id],
       request_revision,
-      Map.put(entry, "kind", "discussion")
+      Map.put(entry, "kind", "discussion"),
+      held_catch_up?
     )
   end
 
@@ -4414,7 +5630,8 @@ defmodule Tightbeam.HarklightWakes do
                "revision" => revision,
                "terminal" => %{"state" => state, "at_ms" => timestamp} = terminal
              } = item
-         } = frame
+         } = frame,
+         held_catch_up?
        )
        when is_binary(item_id) and is_integer(revision) and revision > 0 and is_integer(timestamp) and
               state in ["answered", "cleared", "expired", "superseded"] do
@@ -4435,22 +5652,36 @@ defmodule Tightbeam.HarklightWakes do
       frame,
       ["terminal", item_id, state, timestamp],
       revision,
-      entry
+      entry,
+      held_catch_up?
     )
   end
 
-  defp capture_change_in_txn(_txn, _handle, %{
-         "kind" => "entry",
-         "data" => %{"kind" => "reply", "author" => "person"}
-       }),
+  defp capture_change_in_txn(
+         _txn,
+         _handle,
+         %{"kind" => "entry", "data" => %{"kind" => "reply", "author" => "person"}},
+         _held_catch_up?
+       ),
        do: {:error, "event_identity_invalid"}
 
-  defp capture_change_in_txn(_txn, _handle, %{"kind" => kind, "data" => data})
+  defp capture_change_in_txn(_txn, _handle, %{"kind" => kind, "data" => data}, _held_catch_up?)
        when kind in ["entry", "message", "advisory"] and is_map(data), do: :ok
 
-  defp capture_change_in_txn(_txn, _handle, _frame), do: {:error, "unexpected_feed_record"}
+  defp capture_change_in_txn(_txn, _handle, _frame, _held_catch_up?),
+    do: {:error, "unexpected_feed_record"}
 
-  defp capture_consumer_event(txn, handle, item_id, item, frame, identity, revision, entry) do
+  defp capture_consumer_event(
+         txn,
+         handle,
+         item_id,
+         item,
+         frame,
+         identity,
+         revision,
+         entry,
+         held_catch_up?
+       ) do
     case registered_item(txn, handle, item_id, item) do
       {:ok, sender, local_id} ->
         event_id =
@@ -4495,7 +5726,8 @@ defmodule Tightbeam.HarklightWakes do
               local_id,
               revision,
               entry["kind"],
-              entry["author"]
+              entry["author"],
+              held_catch_up?
             )
 
           _ ->
@@ -4576,7 +5808,17 @@ defmodule Tightbeam.HarklightWakes do
           {:error, "unexpected_feed_record"}
       end
     else
-      _ -> {:error, "invalid_listener_line"}
+      {:error, reason} ->
+        HarklightFailures.log_local_failure(
+          "stored feed decode",
+          HarklightFailures.local_class(reason)
+        )
+
+        {:error, "invalid_listener_line"}
+
+      false ->
+        HarklightFailures.log_local_failure("stored feed decode", "invalid_record_type")
+        {:error, "invalid_listener_line"}
     end
   end
 
@@ -4614,8 +5856,12 @@ defmodule Tightbeam.HarklightWakes do
                author
              )
            end) do
-        {:ok, result} -> result
-        {:error, _} -> {:error, "capture_unavailable"}
+        {:ok, result} ->
+          result
+
+        {:error, reason} ->
+          HarklightFailures.log_db_failure("listener event capture", reason)
+          {:error, "capture_unavailable"}
       end
     end
   end
@@ -4637,7 +5883,8 @@ defmodule Tightbeam.HarklightWakes do
          message_id,
          revision,
          kind,
-         author
+         author,
+         held_catch_up? \\ false
        ) do
     handle_state =
       Txn.q(
@@ -4647,7 +5894,8 @@ defmodule Tightbeam.HarklightWakes do
       )
 
     case handle_state do
-      [[session_key, host, prior_cursor, "active"]] ->
+      [[session_key, host, prior_cursor, state]]
+      when state == "active" or (state == "unavailable" and held_catch_up?) ->
         if listener_eligible_in_txn?(txn, handle, session_key, host) do
           capture_for_active_origin(
             txn,

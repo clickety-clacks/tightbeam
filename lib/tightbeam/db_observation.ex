@@ -20,6 +20,59 @@ defmodule Tightbeam.DBObservation do
 
   def operations, do: @operations
 
+  @doc false
+  def watch_owner(owner) when is_pid(owner) do
+    # Start unlinked so the observer outlives the owner and its linked workers.
+    # Acknowledge after monitoring so the supervisor cannot finish starting the
+    # owner before its lifetime is observed.
+    :proc_lib.start(__MODULE__, :observe_owner_exit, [owner])
+  end
+
+  @doc false
+  def observe_owner_exit(owner) do
+    monitor = Process.monitor(owner)
+    :proc_lib.init_ack(:ok)
+
+    receive do
+      {:DOWN, ^monitor, :process, ^owner, reason} when reason in [:normal, :shutdown] ->
+        :ok
+
+      {:DOWN, ^monitor, :process, ^owner, {:shutdown, _detail}} ->
+        :ok
+
+      {:DOWN, ^monitor, :process, ^owner, reason} ->
+        Logger.warning("database owner exited (#{owner_exit_summary(reason)})")
+    end
+  end
+
+  defp owner_exit_summary({exception, stacktrace})
+       when is_exception(exception) and is_list(stacktrace),
+       do: owner_exit_summary(exception)
+
+  defp owner_exit_summary(%Tightbeam.DB.Error{message: "migration " <> detail} = error) do
+    if String.contains?(detail, "; pragma restoration failed: ") do
+      "exit Tightbeam.DB.Error: migration PRAGMA restoration failed"
+    else
+      owner_exception_summary(error)
+    end
+  end
+
+  defp owner_exit_summary(exception) when is_exception(exception),
+    do: owner_exception_summary(exception)
+
+  defp owner_exit_summary({tag, _detail}) when is_atom(tag), do: owner_exit_summary(tag)
+  defp owner_exit_summary(tag) when is_atom(tag), do: ErrorDiagnostic.log_summary(:exit, tag)
+  defp owner_exit_summary(_reason), do: "exit: unspecified reason"
+
+  defp owner_exception_summary(%{__struct__: type} = exception) do
+    # An external exit signal can carry a map that merely looks like an exception.
+    if function_exported?(type, :exception, 1) do
+      "exit #{ErrorDiagnostic.safe_log_summary(exception)}"
+    else
+      "exit: unspecified reason"
+    end
+  end
+
   def call(server, payload, operation, budget, mode \\ :ordinary)
 
   def call(server, {:transaction, callback} = payload, operation, budget, mode)
@@ -197,9 +250,17 @@ defmodule Tightbeam.DBObservation do
 
         case response do
           {{:error, %{message: message}}, _} when is_binary(message) ->
-            if String.contains?(message, "readonly"),
-              do: owner_request(server, request, envelope, remaining(envelope)),
-              else: response
+            if String.contains?(message, "readonly") do
+              cause =
+                if message == "attempt to write a readonly database",
+                  do: "sqlite_readonly",
+                  else: sqlite_class({:error, message})
+
+              Logger.warning("database query rerouted to owner: #{cause}")
+              owner_request(server, request, envelope, remaining(envelope))
+            else
+              response
+            end
 
           _ ->
             response
@@ -288,7 +349,11 @@ defmodule Tightbeam.DBObservation do
         :ok
     end
   rescue
-    _ -> Logger.warning("dispatch audit could not be recorded in primary transaction")
+    error ->
+      Logger.warning(
+        "dispatch audit could not be recorded in primary transaction: " <>
+          ErrorDiagnostic.log_summary(:error, error)
+      )
   end
 
   def server(envelope, sqlite_budget, fun) do

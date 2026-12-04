@@ -979,7 +979,8 @@ defmodule Tightbeam.Escalation do
             fn txn, request ->
               Wakes.row_commit_in_txn(txn, [])
               request
-            end
+            end,
+            data_kind: "row-commit-effects"
           )
 
         {:decision_pending, request.id}
@@ -1018,7 +1019,9 @@ defmodule Tightbeam.Escalation do
                 Tightbeam.Wakes.row_commit_in_txn(txn, transitions)
                 result
               end,
-              fallback: fn {result, _transitions} -> result end
+              fallback: fn {result, _transitions} -> result end,
+              data_kind: "row-commit-effects",
+              data_transitions: fn _txn, {result, transitions} -> {result, transitions} end
             )
 
           result
@@ -1298,7 +1301,9 @@ defmodule Tightbeam.Escalation do
             Tightbeam.Wakes.row_commit_in_txn(txn, transitions)
             result
           end,
-          fallback: fn {result, _transitions} -> result end
+          fallback: fn {result, _transitions} -> result end,
+          data_kind: "row-commit-effects",
+          data_transitions: fn _txn, {result, transitions} -> {result, transitions} end
         )
 
       result
@@ -1519,7 +1524,8 @@ defmodule Tightbeam.Escalation do
            fn txn, result ->
              Wakes.row_commit_in_txn(txn, [])
              result
-           end
+           end,
+           data_kind: "row-commit-effects"
          ) do
       {:ok, %{request: request}} -> request
       {:ok, error} -> error
@@ -1752,7 +1758,8 @@ defmodule Tightbeam.Escalation do
         fn txn, result ->
           Wakes.row_commit_in_txn(txn, [])
           result
-        end
+        end,
+        data_kind: "row-commit-effects"
       )
 
     result
@@ -1825,7 +1832,8 @@ defmodule Tightbeam.Escalation do
         fn txn, result ->
           Wakes.row_commit_in_txn(txn, [])
           result
-        end
+        end,
+        data_kind: "row-commit-effects"
       )
 
     result
@@ -1982,7 +1990,8 @@ defmodule Tightbeam.Escalation do
         fn txn, consumed? ->
           Tightbeam.Wakes.row_commit_in_txn(txn, DB.take_row_commits(txn))
           consumed?
-        end
+        end,
+        data_kind: "row-commit-effects"
       )
 
     consumed?
@@ -2202,7 +2211,8 @@ defmodule Tightbeam.Escalation do
           :ok
         end,
         fn txn, :ok -> Tightbeam.Wakes.row_commit_in_txn(txn, []) end,
-        fallback: fn :ok -> :ok end
+        fallback: fn :ok -> :ok end,
+        data_kind: "row-commit-effects"
       )
 
     :ok
@@ -2356,7 +2366,9 @@ defmodule Tightbeam.Escalation do
           Tightbeam.Wakes.row_commit_in_txn(txn, transitions)
           :ok
         end,
-        fallback: fn _transitions -> :ok end
+        fallback: fn _transitions -> :ok end,
+        data_kind: "row-commit-effects",
+        data_transitions: fn _txn, transitions -> {:ok, transitions} end
       )
 
     :ok
@@ -4008,7 +4020,9 @@ defmodule Tightbeam.Escalation do
           Tightbeam.Wakes.row_commit_in_txn(txn, List.wrap(transition))
           result
         end,
-        fallback: fn {result, _transition} -> result end
+        fallback: fn {result, _transition} -> result end,
+        data_kind: "row-commit-effects",
+        data_transitions: fn _txn, {result, transition} -> {result, List.wrap(transition)} end
       )
 
     result

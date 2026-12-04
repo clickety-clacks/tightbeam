@@ -215,7 +215,8 @@ defmodule Tightbeam.Supervision do
            fn txn, result ->
              Wakes.row_commit_in_txn(txn, [])
              result
-           end
+           end,
+           data_kind: "row-commit-effects"
          ) do
       {:ok, _} -> :ok
       {:error, error} -> raise error

@@ -94,15 +94,15 @@ defmodule Tightbeam.CliIntegrationTest do
     {:ok, _} =
       DB.query(
         db,
-        "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('flynn', 1, 1)"
+        "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('carla', 1, 1)"
       )
 
     session =
       Org.create(db, %{
         session_key: "cli-holder",
         display_name: "CLI Holder",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "claude",
@@ -110,14 +110,14 @@ defmodule Tightbeam.CliIntegrationTest do
         model: Model.new("fable")
       })
 
-    Roles.create!(db, "cli-holder", "flynn", session.session_key)
+    Roles.create!(db, "cli-holder", "carla", session.session_key)
 
     worker =
       Org.create(db, %{
         session_key: "cli-worker",
         display_name: "CLI Worker",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "claude",
@@ -125,7 +125,7 @@ defmodule Tightbeam.CliIntegrationTest do
         model: Model.new("fable")
       })
 
-    Roles.create!(db, "cli-worker", "flynn", worker.session_key)
+    Roles.create!(db, "cli-worker", "carla", worker.session_key)
 
     gateway_config = %{
       db: db,
@@ -300,7 +300,7 @@ defmodule Tightbeam.CliIntegrationTest do
 
     for {cwd, flags, origin, principal} <- [
           {ctx.workdir, [], "agent:cli-holder", {:session, "cli-holder"}},
-          {ctx.outside, ["--as-user", "flynn"], "user:flynn", {:user, "flynn"}},
+          {ctx.outside, ["--as-user", "carla"], "user:carla", {:user, "carla"}},
           {ctx.outside, ["--as-process", "external-client"], "process:external-client",
            {:process, "external-client"}}
         ] do
@@ -314,7 +314,10 @@ defmodule Tightbeam.CliIntegrationTest do
           {:args, args ++ flags},
           {:env,
            Enum.map(env, fn {key, value} ->
-             {String.to_charlist(key), String.to_charlist(value)}
+             # Automatic session identity uses the fixture marker; an explicit
+             # organization endpoint must win even when cwd has that marker.
+             {String.to_charlist(key),
+              if(flags == [], do: false, else: String.to_charlist(value))}
            end)}
         ])
 
@@ -361,8 +364,8 @@ defmodule Tightbeam.CliIntegrationTest do
       Org.create(ctx.db, %{
         session_key: "retirement-target",
         display_name: "Retirement target",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         spawned_by: "cli-holder",
         archetype: "default",
         host: "testhost",
@@ -375,8 +378,8 @@ defmodule Tightbeam.CliIntegrationTest do
       Org.create(ctx.db, %{
         session_key: "retirement-child",
         display_name: "Protected child",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         spawned_by: target.session_key,
         archetype: "default",
         host: "testhost",
@@ -385,7 +388,7 @@ defmodule Tightbeam.CliIntegrationTest do
         model: Model.new("fable")
       })
 
-    Roles.create!(ctx.db, "retirement-role", "flynn", protected.session_key)
+    Roles.create!(ctx.db, "retirement-role", "carla", protected.session_key)
     assert {refused, 1} = run.(["retire", "--session", target.session_key])
     assert refused =~ "open_descendants"
     assert {_, 1} = run.(["retire-withdraw", "--session", target.session_key])
@@ -446,7 +449,7 @@ defmodule Tightbeam.CliIntegrationTest do
         "wire-custody"
       ]
 
-      args = if @custody_as_user, do: args ++ ["--as-user", "flynn"], else: args
+      args = if @custody_as_user, do: args ++ ["--as-user", "carla"], else: args
       assert {transferred, 0} = run.(args)
       result = JSON.decode!(transferred)
       assert result["principal"] == "session:cli-holder"
@@ -477,7 +480,7 @@ defmodule Tightbeam.CliIntegrationTest do
     run = fn args -> System.cmd(ctx.binary, args, cd: ctx.workdir, stderr_to_stdout: true) end
 
     assert {created, 0} =
-             run.(["work-item-create", "--title", "reparent wire", "--as-user", "flynn"])
+             run.(["work-item-create", "--title", "reparent wire", "--as-user", "carla"])
 
     item = JSON.decode!(created)["id"]
 
@@ -493,7 +496,7 @@ defmodule Tightbeam.CliIntegrationTest do
                "--work-item",
                item,
                "--as-user",
-               "flynn"
+               "carla"
              ])
 
     assignment = JSON.decode!(assigned)["id"]
@@ -1427,16 +1430,16 @@ defmodule Tightbeam.CliIntegrationTest do
     item =
       ctx.handlers["work-item-create"].(%{
         verb: "work-item-create",
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         params: %{title: "Captured result"}
       })
 
     assignment =
       ctx.handlers["assign"].(%{
         verb: "assign",
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         session_key: ctx.session.session_key,
         target_role: nil,
         role_fallback: false,
@@ -1504,7 +1507,7 @@ defmodule Tightbeam.CliIntegrationTest do
 
     item =
       ctx.handlers["work-item-create"].(%{
-        principal: {:user, "flynn"},
+        principal: {:user, "carla"},
         params: %{title: "Pinned capture"}
       })
 
@@ -1697,8 +1700,8 @@ defmodule Tightbeam.CliIntegrationTest do
     item =
       ctx.handlers["work-item-create"].(%{
         verb: "work-item-create",
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         params: %{title: "Recorded metadata"}
       })
 
@@ -1744,7 +1747,7 @@ defmodule Tightbeam.CliIntegrationTest do
                "--title",
                "Inline metadata",
                "--as-user",
-               "flynn",
+               "carla",
                "--memento",
                "example/receipt=first",
                "--memento",
@@ -1766,7 +1769,7 @@ defmodule Tightbeam.CliIntegrationTest do
                "--work-item",
                item_id,
                "--as-user",
-               "flynn",
+               "carla",
                "--memento",
                "example/receipt=assigned"
              ])
@@ -2243,7 +2246,7 @@ defmodule Tightbeam.CliIntegrationTest do
     )
 
     {output, status} =
-      System.cmd(ctx.binary, ["work-item-create", "--title", "crash", "--as-user", "flynn"],
+      System.cmd(ctx.binary, ["work-item-create", "--title", "crash", "--as-user", "carla"],
         cd: ctx.workdir,
         stderr_to_stdout: true
       )
@@ -2301,7 +2304,7 @@ defmodule Tightbeam.CliIntegrationTest do
     {output, status} =
       System.cmd(
         ctx.binary,
-        ["work-item-create", "--title", "db-failure", "--as-user", "flynn"],
+        ["work-item-create", "--title", "db-failure", "--as-user", "carla"],
         cd: ctx.workdir,
         stderr_to_stdout: true
       )
@@ -2423,14 +2426,14 @@ defmodule Tightbeam.CliIntegrationTest do
                     }}
 
     {_listed_as_owner, 0} =
-      System.cmd(ctx.binary, ["list", "--as-user", "flynn"],
+      System.cmd(ctx.binary, ["list", "--as-user", "carla"],
         cd: ctx.workdir,
         stderr_to_stdout: true
       )
 
     assert_receive {:cli_call, %{origin: "agent:cli-holder", principal: {:session, "cli-holder"}}}
 
-    Org.retire(ctx.db, ctx.session.session_key, "user:flynn", 1_000)
+    Org.retire(ctx.db, ctx.session.session_key, "user:carla", 1_000)
     {refused, 1} = System.cmd(ctx.binary, ["list"], cd: ctx.workdir, stderr_to_stdout: true)
     assert refused =~ "auth_failed"
   end
@@ -2489,7 +2492,7 @@ defmodule Tightbeam.CliIntegrationTest do
           "--verdict",
           "tests-passed",
           "--as-user",
-          "flynn"
+          "carla"
         ],
         cd: ctx.workdir,
         stderr_to_stdout: true
@@ -2514,7 +2517,7 @@ defmodule Tightbeam.CliIntegrationTest do
     {revoked, 0} =
       System.cmd(
         ctx.binary,
-        ["revoke-assignment", assignment_id, "--reason", "CLI disposition", "--as-user", "flynn"],
+        ["revoke-assignment", assignment_id, "--reason", "CLI disposition", "--as-user", "carla"],
         cd: ctx.workdir,
         stderr_to_stdout: true
       )
@@ -2745,8 +2748,8 @@ defmodule Tightbeam.CliIntegrationTest do
       Org.create(ctx.db, %{
         session_key: "cli-coder",
         display_name: "CLI Coder",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "agentic-engineering.coder",
         host: "testhost",
         harness: "claude",
@@ -2758,8 +2761,8 @@ defmodule Tightbeam.CliIntegrationTest do
       Org.create(ctx.db, %{
         session_key: "cli-reviewer",
         display_name: "CLI Reviewer",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "agentic-engineering.reviewer-code",
         host: "testhost",
         harness: "codex",
@@ -2771,8 +2774,8 @@ defmodule Tightbeam.CliIntegrationTest do
       Org.create(ctx.db, %{
         session_key: "cli-product-owner",
         display_name: "CLI Product Owner",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "agentic-engineering.product-owner",
         host: "testhost",
         harness: "claude",
@@ -2782,22 +2785,22 @@ defmodule Tightbeam.CliIntegrationTest do
 
     product_owner_dir = session_workdir!(ctx, product_owner)
 
-    Roles.create!(ctx.db, "cli-coder", "flynn", coder.session_key)
-    Roles.create!(ctx.db, "cli-reviewer", "flynn", reviewer.session_key)
+    Roles.create!(ctx.db, "cli-coder", "carla", coder.session_key)
+    Roles.create!(ctx.db, "cli-reviewer", "carla", reviewer.session_key)
     coder_dir = session_workdir!(ctx, coder)
     reviewer_dir = session_workdir!(ctx, reviewer)
 
     {created, 0} =
       System.cmd(
         ctx.binary,
-        ["work-item-create", "--title", "papertrail e2e", "--as-user", "flynn"],
+        ["work-item-create", "--title", "papertrail e2e", "--as-user", "carla"],
         cd: ctx.workdir,
         stderr_to_stdout: true
       )
 
     item_id = JSON.decode!(created)["id"]
 
-    Roles.create!(ctx.db, "product-owner:papertrail", "flynn", product_owner.session_key)
+    Roles.create!(ctx.db, "product-owner:papertrail", "carla", product_owner.session_key)
 
     assert {association_output, 0} =
              System.cmd(
@@ -2811,7 +2814,7 @@ defmodule Tightbeam.CliIntegrationTest do
                  "--key",
                  "papertrail-association",
                  "--as-user",
-                 "flynn"
+                 "carla"
                ],
                cd: ctx.workdir,
                stderr_to_stdout: true
@@ -2826,7 +2829,7 @@ defmodule Tightbeam.CliIntegrationTest do
                  "--delivery-owner",
                  ctx.session.session_key,
                  "--as-user",
-                 "flynn"
+                 "carla"
                ],
                cd: ctx.workdir,
                stderr_to_stdout: true
@@ -2909,7 +2912,7 @@ defmodule Tightbeam.CliIntegrationTest do
           "--note",
           "e2e: the input is the spec",
           "--as-user",
-          "flynn"
+          "carla"
         ],
         cd: ctx.outside,
         env: [
@@ -3005,7 +3008,7 @@ defmodule Tightbeam.CliIntegrationTest do
           "--reviews",
           work_id,
           "--as-user",
-          "flynn"
+          "carla"
         ],
         cd: ctx.workdir,
         stderr_to_stdout: true
@@ -3164,7 +3167,7 @@ defmodule Tightbeam.CliIntegrationTest do
       Ledger.enqueue(ctx.db, %{
         session_key: "cli-coder",
         message_id: message.id,
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "write up the verification results"
       })
 
@@ -3273,8 +3276,8 @@ defmodule Tightbeam.CliIntegrationTest do
       Org.create(ctx.db, %{
         session_key: "cli-neutral-coder",
         display_name: "Neutral Coder",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "coder",
         host: "testhost",
         harness: "claude",
@@ -3282,13 +3285,13 @@ defmodule Tightbeam.CliIntegrationTest do
         model: Model.new("fable")
       })
 
-    Roles.create!(ctx.db, coder.session_key, "flynn", coder.session_key)
+    Roles.create!(ctx.db, coder.session_key, "carla", coder.session_key)
     coder_dir = session_workdir!(ctx, coder)
 
     {created, 0} =
       System.cmd(
         ctx.binary,
-        ["work-item-create", "--title", "neutral e2e", "--as-user", "flynn"],
+        ["work-item-create", "--title", "neutral e2e", "--as-user", "carla"],
         cd: ctx.workdir,
         stderr_to_stdout: true
       )
@@ -3307,7 +3310,7 @@ defmodule Tightbeam.CliIntegrationTest do
           "--work-item",
           item_id,
           "--as-user",
-          "flynn"
+          "carla"
         ],
         cd: ctx.workdir,
         stderr_to_stdout: true
@@ -3365,7 +3368,7 @@ defmodule Tightbeam.CliIntegrationTest do
     {:ok, _} =
       DB.query(
         ctx.db,
-        "INSERT INTO work_items (id, title, ownerUserId, createdByUser, createdAt) VALUES ('wi_hookgate', 'hook gate', 'flynn', 'flynn', 1)"
+        "INSERT INTO work_items (id, title, ownerUserId, createdByUser, createdAt) VALUES ('wi_hookgate', 'hook gate', 'carla', 'carla', 1)"
       )
 
     coder_dir = session_workdir!(ctx, ctx.session)
@@ -3381,7 +3384,7 @@ defmodule Tightbeam.CliIntegrationTest do
       Ledger.enqueue(ctx.db, %{
         session_key: ctx.session.session_key,
         message_id: message.id,
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "build it"
       })
 
@@ -3640,8 +3643,8 @@ defmodule Tightbeam.CliIntegrationTest do
 
     ruled =
       Escalation.operator_rule(ctx.db, %{
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         transport_session_key: ctx.session.session_key,
         params: %{request: request.id, decision: "ship"}
       })
@@ -3674,9 +3677,9 @@ defmodule Tightbeam.CliIntegrationTest do
     assert detail["rulingFactId"] == ruled.ruling_fact_id
 
     assert detail["rulingAttribution"] == %{
-             "onBehalfOf" => "user:flynn",
+             "onBehalfOf" => "user:carla",
              "performer" => %{
-               "principal" => %{"state" => "known", "value" => "user:flynn"},
+               "principal" => %{"state" => "known", "value" => "user:carla"},
                "session" => %{"state" => "known", "key" => "cli-holder"}
              }
            }
@@ -4371,7 +4374,7 @@ defmodule Tightbeam.CliIntegrationTest do
     :ok =
       DB.execute(
         ctx.db,
-        "INSERT INTO turns (sessionKey,messageId,origin,prompt,status,adapterGen,createdAt,startedAt) VALUES ('cli-holder','m_breathing','user:flynn','work','running',4,10,11)"
+        "INSERT INTO turns (sessionKey,messageId,origin,prompt,status,adapterGen,createdAt,startedAt) VALUES ('cli-holder','m_breathing','user:carla','work','running',4,10,11)"
       )
 
     {output, 0} =

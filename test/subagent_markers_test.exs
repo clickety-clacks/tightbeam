@@ -202,7 +202,7 @@ defmodule Tightbeam.SubagentMarkersTest do
 
     assert %{code: "reserved_kind"} =
              condition.(%{
-               origin: "user:flynn",
+               origin: "user:carla",
                params: %{kind: "subagent_stop", scope: "forged"}
              })
 
@@ -268,8 +268,8 @@ defmodule Tightbeam.SubagentMarkersTest do
       Org.create(db, %{
         session_key: key,
         display_name: key,
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "lab1",
         harness: harness,

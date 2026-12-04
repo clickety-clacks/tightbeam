@@ -210,9 +210,49 @@ defmodule Tightbeam.StateResources do
   FROM messages AS m
   LEFT JOIN turns AS t
     ON t.seq IN (
+      -- Keep original direct owners. Repairs copy the same message ID and the
+      -- final anti-join removes their exact attempt links.
       SELECT direct.seq
       FROM turns AS direct
       WHERE direct.messageId = CASE m.role WHEN 'user' THEN m.id ELSE m.replyToMessageId END
+        AND NOT EXISTS (
+          SELECT 1
+          FROM health_redelivery_attempts AS health
+          JOIN turns AS original ON original.seq = health.sourceTurnSeq
+            AND original.sessionKey = health.sessionKey
+            AND original.messageId = health.sourceMessageId
+          WHERE health.sessionKey = m.sessionKey
+            AND health.sourceMessageId = direct.messageId
+            AND direct.sessionKey = health.sessionKey
+            AND direct.seq > health.sourceTurnSeq
+            AND (
+              direct.seq IN (health.redeliveryTurnSeq, health.cycleReleaseTurnSeq)
+              OR (
+                -- Re-arming clears the direct pointer after an adapter refusal.
+                -- Require the copied enqueue fields and that turn's refusal.
+                direct.status = 'failed'
+                AND direct.createdAt >= health.createdAt
+                AND (
+                  direct.seq < COALESCE(health.cycleReleaseTurnSeq, health.redeliveryTurnSeq)
+                  OR (health.cycleReleaseTurnSeq IS NULL AND health.redeliveryTurnSeq IS NULL)
+                )
+                AND direct.wakeId IS NULL
+                AND direct.origin = health.origin
+                AND direct.prompt = health.prompt
+                AND direct.roleRef IS health.roleRef
+                AND direct.roleFallback = health.roleFallback
+                AND direct.assignmentId IS health.assignmentId
+                AND direct.jobRef IS health.jobRef
+                AND direct.requestRef IS health.requestRef
+                AND EXISTS (
+                  SELECT 1 FROM harness_health_observations AS refusal
+                  WHERE refusal.correlationId = 'harness-turn:' || direct.seq || ':adapter_unavailable'
+                    AND refusal.sessionKey = direct.sessionKey
+                    AND refusal.evidenceKind = 'terminal-failure'
+                )
+              )
+            )
+        )
       UNION
       SELECT source.deliveredTurnSeq
       FROM wakes AS source INDEXED BY notice_source_client_identity
@@ -270,7 +310,7 @@ defmodule Tightbeam.StateResources do
     "account limits" =>
       ~w(id accountId identityKey scope observedAt lastObservedAt resetAt resetSource standingId evidenceKind evidenceTurnSeq clearedAt clearCause),
     "work items" =>
-      ~w(id title specRefName specRefSha256 isBug ownerUserId state failReason routingWakeId slateWakeId createdByUser createdBySession createdInTurnSeq createdContextKnown createdAt priority holders started attestCounts verdictCounts effectiveCommitRefs landings waiting running rowVersion),
+      ~w(id title specRefName specRefSha256 isBug ownerUserId state failReason closeReason routingWakeId slateWakeId createdByUser createdBySession createdInTurnSeq createdContextKnown createdAt priority holders started attestCounts verdictCounts effectiveCommitRefs landings waiting running rowVersion),
     "assignments" =>
       ~w(id subject holderKey holderRole holderFallback openedByUser openedBySession openedAt state outcome closedAt closedByUser closedBySession closedByProcess closingAttestId revocationReason workItemId reviewsAssignmentId parentAssignmentId holderHarness holderProvider files effectKind derivedStatus fyi rowVersion),
     "attests" =>
@@ -339,11 +379,11 @@ defmodule Tightbeam.StateResources do
     },
     "work items" => %{
       strings:
-        ~w(id title specRefName specRefSha256 ownerUserId state failReason routingWakeId slateWakeId createdByUser createdBySession),
+        ~w(id title specRefName specRefSha256 ownerUserId state failReason closeReason routingWakeId slateWakeId createdByUser createdBySession),
       integers: ~w(createdInTurnSeq createdAt priority rowVersion),
       booleans: ~w(isBug createdContextKnown started running),
       nullable:
-        ~w(specRefName specRefSha256 ownerUserId failReason routingWakeId slateWakeId createdByUser createdBySession createdInTurnSeq)
+        ~w(specRefName specRefSha256 ownerUserId failReason closeReason routingWakeId slateWakeId createdByUser createdBySession createdInTurnSeq)
     },
     "assignments" => %{
       strings:
@@ -610,7 +650,7 @@ defmodule Tightbeam.StateResources do
                  CASE WHEN p.workItemId IS NULL THEN
                    CAST(COALESCE((SELECT value FROM org_settings WHERE key='default-priority'),'4') AS INTEGER)
                  ELSE p.priority END,
-                 COALESCE(v.rowVersion, wi.createdAt)
+                 COALESCE(v.rowVersion, wi.createdAt), wi.closeReason
           FROM work_items AS wi
           LEFT JOIN work_item_versions AS v ON v.workItemId = wi.id
           LEFT JOIN work_item_priorities AS p ON p.workItemId = wi.id
@@ -699,7 +739,7 @@ defmodule Tightbeam.StateResources do
            CASE WHEN p.workItemId IS NULL THEN
              CAST(COALESCE((SELECT value FROM org_settings WHERE key='default-priority'),'4') AS INTEGER)
            ELSE p.priority END,
-           COALESCE(v.rowVersion, wi.createdAt)
+           COALESCE(v.rowVersion, wi.createdAt), wi.closeReason
     FROM #{source}
     LEFT JOIN work_item_versions AS v ON v.workItemId = wi.id
     LEFT JOIN work_item_priorities AS p ON p.workItemId = wi.id
@@ -1634,11 +1674,10 @@ defmodule Tightbeam.StateResources do
     end
   end
 
-  # This is the same pinned relationship the transcript reader uses: the user
-  # message owns its original turn and an assistant message points back to it.
-  # A repair attempt keeps that visible message identity, so its attempt row is
-  # not another transcript owner. Refuse other duplicate associations instead
-  # of selecting a row by timing or count.
+  # The user message owns its original turn and an assistant reply points
+  # back to it. Health redelivery retains the source even after re-arming.
+  # Assignment repair lineage leads from that source to the original turn.
+  # Distinct direct and wake/client associations still require one owner.
   def query_message(source, %{key: {session_key, id}, principal: principal}) do
     detail_selection(source, "transcript messages", principal, fn txn ->
       case query_message(txn, id) do
@@ -2159,7 +2198,8 @@ defmodule Tightbeam.StateResources do
          created_context_known,
          created_at,
          priority,
-         row_version
+         row_version,
+         close_reason
        ]) do
     %{
       id: id,
@@ -2170,6 +2210,7 @@ defmodule Tightbeam.StateResources do
       owner_user_id: owner_user_id,
       state: state,
       fail_reason: fail_reason,
+      close_reason: close_reason,
       routing_wake_id: routing_wake_id,
       slate_wake_id: slate_wake_id,
       created_by_user: created_by_user,

@@ -12,8 +12,20 @@ defmodule Tightbeam.Harness.Antigravity.Target do
 
   def run(destination, action, request, run \\ &Support.system_cmd_out/1) do
     argv = ["ssh" | Support.ssh_opts()] ++ [destination, "exec" | command(action, request)]
+    checked_run(argv, run, 8_000)
+  end
 
-    with {:ok, {output, 0}} <- Support.bounded_run(run, argv, 8_000),
+  def provision(nil, request) do
+    checked_run(argv("provision", request), &Support.system_cmd_out/1, 120_000)
+  end
+
+  def provision(destination, request) do
+    argv = ["ssh" | Support.ssh_opts()] ++ [destination, "exec" | command("provision", request)]
+    checked_run(argv, &Support.system_cmd_out/1, 120_000)
+  end
+
+  defp checked_run(argv, run, timeout) do
+    with {:ok, {output, 0}} <- Support.bounded_run(run, argv, timeout),
          {:ok, result} when is_map(result) <- JSON.decode(output) do
       {:ok, result}
     else
@@ -78,7 +90,9 @@ defmodule Tightbeam.Harness.Antigravity.Target do
   end
 
   defp command(action, request) do
-    ["/usr/bin/python3", "-I", "-c", @script, action, JSON.encode!(request)]
-    |> Enum.map(&Support.shell_quote/1)
+    Enum.map(argv(action, request), &Support.shell_quote/1)
   end
+
+  defp argv(action, request),
+    do: ["/usr/bin/python3", "-I", "-c", @script, action, JSON.encode!(request)]
 end

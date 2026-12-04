@@ -401,14 +401,14 @@ defmodule Tightbeam.SchemaShapeTest do
     assert :ok = Schema.ensure_all(db)
 
     assert {:ok, _} =
-             DB.query(db, "INSERT INTO users (userId,isAdmin,createdAt) VALUES ('flynn',0,1)")
+             DB.query(db, "INSERT INTO users (userId,isAdmin,createdAt) VALUES ('carla',0,1)")
 
     for key <- ["unique-holder", "ambiguous-holder", "unbound-holder"] do
       historical_session!(db, %{
         session_key: key,
         display_name: key,
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         harness: "claude",
         provider: "anthropic",
@@ -417,17 +417,17 @@ defmodule Tightbeam.SchemaShapeTest do
       })
     end
 
-    Tightbeam.Roles.create!(db, "unique-role", "flynn", "unique-holder")
-    Tightbeam.Roles.create!(db, "ambiguous-a", "flynn", "ambiguous-holder")
-    Tightbeam.Roles.create!(db, "ambiguous-b", "flynn", "ambiguous-holder")
+    Tightbeam.Roles.create!(db, "unique-role", "carla", "unique-holder")
+    Tightbeam.Roles.create!(db, "ambiguous-a", "carla", "ambiguous-holder")
+    Tightbeam.Roles.create!(db, "ambiguous-b", "carla", "ambiguous-holder")
 
     assert :ok =
              DB.execute(db, """
              INSERT INTO assignments (id,subject,holderKey,holderRole,openedByUser,openedAt)
-             VALUES ('asg_unique','unique','unique-holder',NULL,'flynn',1),
-                    ('asg_ambiguous','ambiguous','ambiguous-holder',NULL,'flynn',2),
-                    ('asg_unbound','unbound','unbound-holder',NULL,'flynn',3),
-                    ('asg_preserved','preserved','unique-holder','historical-role','flynn',4)
+             VALUES ('asg_unique','unique','unique-holder',NULL,'carla',1),
+                    ('asg_ambiguous','ambiguous','ambiguous-holder',NULL,'carla',2),
+                    ('asg_unbound','unbound','unbound-holder',NULL,'carla',3),
+                    ('asg_preserved','preserved','unique-holder','historical-role','carla',4)
              """)
 
     assert {:ok, _} =
@@ -672,11 +672,11 @@ defmodule Tightbeam.SchemaShapeTest do
 
     assert :ok =
              DB.execute(db, """
-             INSERT INTO users (userId, isAdmin, createdAt) VALUES ('mike', 1, 1);
+             INSERT INTO users (userId, isAdmin, createdAt) VALUES ('nora', 1, 1);
              INSERT INTO sessions
                (sessionKey, displayName, ownerUserId, origin, archetype, harness,
                 provider, model, createdAt, updatedAt)
-             VALUES ('existing', 'existing', 'mike', 'user:mike', 'coder',
+             VALUES ('existing', 'existing', 'nora', 'user:nora', 'coder',
                      'codex', 'openai', 'fixture-model', 1, 1);
              INSERT INTO subagent_markers
                (kind, principal, subagentRef, sourceEventRef, harness, at)
@@ -703,7 +703,7 @@ defmodule Tightbeam.SchemaShapeTest do
              INSERT INTO sessions
                (sessionKey, displayName, ownerUserId, origin, archetype, harness,
                 provider, model, createdAt, updatedAt)
-             VALUES ('cursor-after-migration', 'cursor', 'mike', 'user:mike', 'coder',
+             VALUES ('cursor-after-migration', 'cursor', 'nora', 'user:nora', 'coder',
                      'cursor', 'cursor', 'auto', 3, 3);
              INSERT INTO subagent_markers
                (kind, principal, subagentRef, sourceEventRef, harness, at)
@@ -1135,7 +1135,7 @@ defmodule Tightbeam.SchemaShapeTest do
         (id, kind, raiserId, ownerUserId, raisedAt, deadlineAt, statuteName,
          actionKey, question, context, status)
       VALUES
-        ('dr_statute', 'statute', 'session:holder', 'mike', 1, 2, 'law-a',
+        ('dr_statute', 'statute', 'session:holder', 'nora', 1, 2, 'law-a',
          'action-a', 'allow?', '{}', 'open');
 
       INSERT INTO decision_requests
@@ -1143,9 +1143,9 @@ defmodule Tightbeam.SchemaShapeTest do
          lineageRung, effortGeneration, deadlineWakeId, raisedAt, deadlineAt,
          question, context, status, decision, ruledBy, ruledAt)
       VALUES
-        ('dr_effort', 'effort', 'process:tightbeam', 'mike', 'asg_a', 'holder',
+        ('dr_effort', 'effort', 'process:tightbeam', 'nora', 'asg_a', 'holder',
          2, 3, 'w_deadline', 3, 4, 'continue?', '{}', 'ruled', 'continue',
-         'user:mike', 5);
+         'user:nora', 5);
 
       INSERT INTO wakes
         (wakeId, sessionKey, origin, prompt, dueAt, state, createdAt, firedAt)
@@ -1158,22 +1158,22 @@ defmodule Tightbeam.SchemaShapeTest do
          clientMessageId, replyToMessageId, replyToClientMessageId,
          llmVisibleMessageId, attachments, attentionTier)
       VALUES
-        (7, 'm_one', 'holder', 'user', 'hello', 13, 'user:mike', 'device-a',
+        (7, 'm_one', 'holder', 'user', 'hello', 13, 'user:nora', 'device-a',
          'client-a', NULL, NULL, 'm_one', '[{"kind":"text"}]', 1),
         (11, 'm_two', 'holder', 'assistant', 'world', 14, 'session:holder', NULL,
          NULL, 'm_one', NULL, 'm_two', '[]', 0);
 
       INSERT INTO users (userId, isAdmin, createdAt)
-      VALUES ('mike', 1, 1);
+      VALUES ('nora', 1, 1);
       INSERT INTO sessions
         (sessionKey, displayName, ownerUserId, origin, archetype, harness,
          provider, model, createdAt, updatedAt)
       VALUES
-        ('holder', 'holder', 'mike', 'user:mike', 'coder', 'codex', 'openai',
+        ('holder', 'holder', 'nora', 'user:nora', 'coder', 'codex', 'openai',
          'fixture-model', 1, 1);
       INSERT INTO work_items
         (id, title, ownerUserId, createdByUser, createdAt)
-      VALUES ('wi_one', 'one', 'mike', 'mike', 1);
+      VALUES ('wi_one', 'one', 'nora', 'nora', 1);
       INSERT INTO artifacts
         (artifactId, kind, title, createdBySession, workItemId, originPath,
          recordedMessageId, createdAt, updatedAt)
@@ -1311,28 +1311,28 @@ defmodule Tightbeam.SchemaShapeTest do
          ruledViaPrincipal,ruledViaSessionKey,ruledViaSessionState,ruledAt,
          rulingFactId,consumedAt)
       VALUES
-        ('dr_00000000-0000-4000-8000-000000000006','operator','agent:legacy','agent:legacy:session','mike',1,86400001,
+        ('dr_00000000-0000-4000-8000-000000000006','operator','agent:legacy','agent:legacy:session','nora',1,86400001,
          'legacy-session','legacy session?','[{"label":"yes"}]','{}','ruled','yes',NULL,
-         'user:mike','user:mike','agent:presenter:legacy','known',10,41,NULL),
-        ('dr_00000000-0000-4000-8000-000000000007','operator','agent:legacy','agent:legacy:session','mike',2,86400002,
+         'user:nora','user:nora','agent:presenter:legacy','known',10,41,NULL),
+        ('dr_00000000-0000-4000-8000-000000000007','operator','agent:legacy','agent:legacy:session','nora',2,86400002,
          'legacy-no-session','legacy no session?','[{"label":"yes"}]','{}','ruled','yes',NULL,
-         'user:mike','user:mike',NULL,'none',11,42,NULL),
-        ('dr_00000000-0000-4000-8000-000000000002','operator','agent:legacy','agent:legacy:session','mike',3,86400003,
+         'user:nora','user:nora',NULL,'none',11,42,NULL),
+        ('dr_00000000-0000-4000-8000-000000000002','operator','agent:legacy','agent:legacy:session','nora',3,86400003,
          'missing-decision','missing decision?','[{"label":"yes"}]','{}','ruled',NULL,NULL,
-         'user:mike',NULL,NULL,NULL,12,43,NULL),
+         'user:nora',NULL,NULL,NULL,12,43,NULL),
         ('dr_00000000-0000-4000-8000-000000000004','operator','agent:legacy','agent:legacy:session','',4,86400004,
          'missing-owner','missing owner?','[{"label":"yes"}]','{}','ruled','yes',NULL,
          'user:',NULL,NULL,NULL,13,44,NULL),
-        ('dr_00000000-0000-4000-8000-000000000001','operator','agent:legacy','agent:legacy:session','mike',5,86400005,
+        ('dr_00000000-0000-4000-8000-000000000001','operator','agent:legacy','agent:legacy:session','nora',5,86400005,
          'consumed','consumed?','[{"label":"yes"}]','{}','consumed','yes',NULL,
-         'user:mike',NULL,NULL,NULL,14,45,14),
-        ('dr_00000000-0000-4000-8000-000000000003','operator','agent:legacy','agent:legacy:session','mike',6,86400006,
+         'user:nora',NULL,NULL,NULL,14,45,14),
+        ('dr_00000000-0000-4000-8000-000000000003','operator','agent:legacy','agent:legacy:session','nora',6,86400006,
          'missing-fact','missing fact?','[{"label":"yes"}]','{}','ruled','yes',NULL,
-         'user:mike',NULL,NULL,NULL,15,999,NULL),
-        ('dr_00000000-0000-4000-8000-000000000005','operator','agent:legacy','agent:legacy:session','mike',7,86400007,
+         'user:nora',NULL,NULL,NULL,15,999,NULL),
+        ('dr_00000000-0000-4000-8000-000000000005','operator','agent:legacy','agent:legacy:session','nora',7,86400007,
          'wrong-fact','wrong fact?','[{"label":"yes"}]','{}','ruled','yes',NULL,
-         'user:mike',NULL,NULL,NULL,16,46,NULL),
-        ('dr_00000000-0000-4000-8000-000000000008','operator','agent:legacy','agent:legacy:session','mike',8,86400008,
+         'user:nora',NULL,NULL,NULL,16,46,NULL),
+        ('dr_00000000-0000-4000-8000-000000000008','operator','agent:legacy','agent:legacy:session','nora',8,86400008,
          'future-open','future open?','[{"label":"yes"}]','{}','open',NULL,NULL,
          NULL,NULL,NULL,NULL,NULL,NULL,NULL);
       PRAGMA ignore_check_constraints=OFF;
@@ -1364,7 +1364,7 @@ defmodule Tightbeam.SchemaShapeTest do
                "SELECT legacyRulingFactMaxId,schemaVersion,cause,principal FROM decision_request_terminal_epoch WHERE id=0"
              )
 
-    call = %{origin: "user:mike", principal: {:user, "mike"}, params: %{}}
+    call = %{origin: "user:nora", principal: {:user, "nora"}, params: %{}}
 
     assert %{
              ruling_attribution: %{
@@ -1429,7 +1429,7 @@ defmodule Tightbeam.SchemaShapeTest do
     assert {:error, future_error} =
              DB.query(
                db,
-               "UPDATE decision_requests SET status='ruled',decision='yes',ruledBy='user:mike',ruledAt=17,rulingFactId=47 WHERE id='dr_00000000-0000-4000-8000-000000000008'"
+               "UPDATE decision_requests SET status='ruled',decision='yes',ruledBy='user:nora',ruledAt=17,rulingFactId=47 WHERE id='dr_00000000-0000-4000-8000-000000000008'"
              )
 
     assert Exception.message(future_error) =~ "decision_request_integrity_invalid"
@@ -1490,7 +1490,7 @@ defmodule Tightbeam.SchemaShapeTest do
         (id, kind, raiserId, ownerUserId, raisedAt, deadlineAt, statuteName,
          actionKey, question, context, status)
       VALUES
-        ('dr_kept', 'statute', 'session:holder', 'mike', 1, 2, 'law-a',
+        ('dr_kept', 'statute', 'session:holder', 'nora', 1, 2, 'law-a',
          'action-a', 'allow?', '{}', 'open');
       DROP INDEX decision_requests_key;
       """)
@@ -1513,7 +1513,7 @@ defmodule Tightbeam.SchemaShapeTest do
         (id, kind, raiserId, ownerUserId, raisedAt, deadlineAt, statuteName,
          actionKey, question, context, status)
       VALUES
-        ('dr_kept', 'statute', 'session:holder', 'mike', 1, 2, 'law-a',
+        ('dr_kept', 'statute', 'session:holder', 'nora', 1, 2, 'law-a',
          'action-a', 'allow?', '{}', 'open');
       INSERT INTO messages
         (seq, id, sessionKey, role, content, timestamp, llmVisibleMessageId)
@@ -1837,12 +1837,12 @@ defmodule Tightbeam.SchemaShapeTest do
     :ok =
       DB.execute(db, """
       INSERT INTO users (userId, isAdmin, createdAt)
-      VALUES ('flynn', 0, 1);
+      VALUES ('carla', 0, 1);
       INSERT INTO sessions
         (sessionKey,displayName,ownerUserId,origin,archetype,harness,provider,
          model,createdAt,updatedAt)
       VALUES
-        ('holder','holder','flynn','user:flynn','coder','claude','anthropic',
+        ('holder','holder','carla','user:carla','coder','claude','anthropic',
          'fixture-model',1,1);
       """)
 
@@ -1853,7 +1853,7 @@ defmodule Tightbeam.SchemaShapeTest do
          openedBySession,openedAt,state,outcome,closedAt,closedByUser,
          closedBySession,closingAttestId)
       VALUES
-        ('asg_predecessor','advisory files','holder',NULL,0,'flynn',
+        ('asg_predecessor','advisory files','holder',NULL,0,'carla',
          NULL,1,'open',NULL,NULL,NULL,NULL,NULL)
       """)
 
@@ -2074,7 +2074,7 @@ defmodule Tightbeam.SchemaShapeTest do
              INSERT INTO identity_publication_markers
                (invocationId, expectedPriorLive, treeFingerprint, principal,
                 validationResult, denialCode, denialMessage, state, createdAt, updatedAt)
-             VALUES ('old-denied', 'prior', '#{String.duplicate("a", 64)}', 'user:flynn',
+             VALUES ('old-denied', 'prior', '#{String.duplicate("a", 64)}', 'user:carla',
                      'denied', 'identity_include_invalid', 'legacy message', 'denied', 1, 1)
              """)
 

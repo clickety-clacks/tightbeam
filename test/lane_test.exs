@@ -37,6 +37,46 @@ defmodule Tightbeam.LaneTest do
       do: {:reply, GenServer.call(state.db, request, :infinity), state}
   end
 
+  defmodule ManagerDiagnostics do
+    def log(%{msg: {:string, message}, meta: %{mfa: {LaneManager, _, _}}}, %{
+          config: %{test: test}
+        }) do
+      send(test, {:manager_diagnostic, IO.chardata_to_string(message)})
+    end
+
+    def log(_event, _config), do: :ok
+  end
+
+  defmodule FailedStatusReadDB do
+    use GenServer
+
+    def start_link(db), do: GenServer.start_link(__MODULE__, db)
+    def init(db), do: {:ok, db}
+
+    def handle_call({:query, "SELECT status FROM turns WHERE seq=?1", [_seq]}, _from, db) do
+      {:reply, {:error, %DB.Error{message: "database disk image is malformed"}}, db}
+    end
+
+    def handle_call(request, _from, db),
+      do: {:reply, GenServer.call(db, request, :infinity), db}
+  end
+
+  defmodule FailingRepairLane do
+    use GenServer, restart: :temporary
+
+    def start_link(test), do: GenServer.start_link(__MODULE__, test)
+
+    def init(test) do
+      {:ok, _} = Registry.register(Tightbeam.LaneRegistry, "k1", nil)
+      {:ok, test}
+    end
+
+    def handle_call({:repair, true, _opts}, _from, test) do
+      send(test, :scheduled_lane_repair)
+      GenServer.call(:missing_repair_dependency, {:repair, "private-repair-argument"}, :infinity)
+    end
+  end
+
   setup do
     db = :"db_#{System.unique_integer([:positive])}"
     start_supervised!({DB, path: ":memory:", name: db})
@@ -585,6 +625,115 @@ defmodule Tightbeam.LaneTest do
     send(manager, :tick)
     :sys.get_state(manager)
     assert Tightbeam.SchedulerMisses.count() == before + 1
+  end
+
+  test "admission, reservation and repair keep the supervisor's start refusal in diagnostics",
+       ctx do
+    capture_manager_diagnostics()
+
+    lane_sup =
+      start_supervised!(
+        Supervisor.child_spec({DynamicSupervisor, strategy: :one_for_one, max_children: 0},
+          id: :full_lane_supervisor
+        )
+      )
+
+    manager =
+      start_supervised!(
+        {LaneManager,
+         db: ctx.db,
+         lane_sup: lane_sup,
+         task_sup: ctx.task_sup,
+         name: :start_refusal_manager,
+         runner: fn _ -> flunk("a refused lane cannot run") end}
+      )
+
+    assert :ok = LaneManager.ensure_lane(manager, "k1")
+
+    assert_receive {:manager_diagnostic, "could not start session lane: error max_children"},
+                   5_000
+
+    assert :ok = LaneManager.ensure_lane_quiet(manager, "k1")
+
+    assert_receive {:manager_diagnostic, "could not start session lane: error max_children"},
+                   5_000
+
+    GenServer.cast(manager, {:ensure_lane, "k1"})
+
+    assert_receive {:manager_diagnostic, "could not start session lane: error max_children"},
+                   5_000
+
+    assert {:error, :reservation_lost} = LaneManager.ensure_settlement_lane(manager, "k1")
+
+    assert_receive {:manager_diagnostic, "could not start session lane: error max_children"},
+                   5_000
+
+    seq = enqueue!(ctx.db, "k1", "retain the queued turn")
+    assert :ok = LaneManager.reconcile(manager)
+
+    assert_receive {:manager_diagnostic, "could not start session lane: error max_children"},
+                   5_000
+
+    assert {:ok, [["queued"]]} = DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [seq])
+  end
+
+  test "a failed park recovery logs the database cause without taking down the manager", ctx do
+    capture_manager_diagnostics()
+    :ok = DB.execute(ctx.db, "DROP TABLE harness_processes")
+
+    manager =
+      start_supervised!(
+        {LaneManager,
+         db: ctx.db,
+         lane_sup: ctx.lane_sup,
+         task_sup: ctx.task_sup,
+         name: :park_recovery_failure_manager,
+         runner: fn _ -> flunk("no turn is queued") end}
+      )
+
+    assert_receive {:manager_diagnostic, "failed park recovery task exited: exit " <> detail},
+                   5_000
+
+    assert detail =~ "MatchError"
+    assert detail =~ "no such table: harness_processes"
+    assert %{park_recovery: nil} = :sys.get_state(manager, 5_000)
+  end
+
+  test "a failed status read still attempts repair and its exit omits call arguments", ctx do
+    capture_manager_diagnostics()
+    db = start_supervised!({FailedStatusReadDB, ctx.db})
+
+    manager =
+      start_supervised!(
+        {LaneManager,
+         db: db,
+         lane_sup: ctx.lane_sup,
+         task_sup: ctx.task_sup,
+         name: :status_read_failure_manager,
+         runner: fn _ -> flunk("no queued turn should run") end}
+      )
+
+    lane = start_supervised!({FailingRepairLane, self()})
+    seq = enqueue!(ctx.db, "k1", "running turn")
+    assert {:ok, %{seq: ^seq}} = Ledger.claim_next(ctx.db, "k1", "turn-owner")
+    GenServer.cast(manager, {:lane_state, lane, "k1", seq})
+    send(manager, :tick)
+
+    assert_receive {:manager_diagnostic,
+                    "could not read the running turn status: error Tightbeam.DB.Error: database disk image is malformed"},
+                   5_000
+
+    assert_receive :scheduled_lane_repair, 5_000
+    assert_receive {:manager_diagnostic, "lane repair task exited: exit " <> detail}, 5_000
+    assert detail =~ "noproc"
+    refute detail =~ "private-repair-argument"
+    assert Process.alive?(manager)
+  end
+
+  defp capture_manager_diagnostics do
+    id = :lane_manager_failure_diagnostics
+    :ok = :logger.add_handler(id, ManagerDiagnostics, %{level: :error, config: %{test: self()}})
+    on_exit(fn -> :logger.remove_handler(id) end)
   end
 
   test "a committed enqueue handoff starts a recipient lane without reconciliation", ctx do
@@ -1347,8 +1496,8 @@ defmodule Tightbeam.LaneTest do
     start_supervised!({ConnRegistry, name: Tightbeam.ConnRegistry})
 
     expected =
-      "host eurisko is not configured for codex; run tightbeam assimilate <ssh-dest> " <>
-        "--name eurisko --as-user <adminUserId>"
+      "host worker1 is not configured for codex; run tightbeam assimilate <ssh-dest> " <>
+        "--name worker1 --as-user <adminUserId>"
 
     {:ok, _mgr} =
       LaneManager.start_link(
@@ -1358,7 +1507,7 @@ defmodule Tightbeam.LaneTest do
         runner: fn _turn ->
           raise Placement.Refusal,
             code: "unknown_host",
-            host: "eurisko",
+            host: "worker1",
             harness: "codex",
             message: expected
         end,
@@ -1734,7 +1883,7 @@ defmodule Tightbeam.LaneTest do
     :ok =
       DB.execute(ctx.db, """
         INSERT INTO turns (sessionKey, messageId, origin, prompt, createdAt)
-        VALUES ('agent:main:clawline:flynn:main', 'm_orphan', 'process:tightbeam',
+        VALUES ('agent:main:clawline:carla:main', 'm_orphan', 'process:tightbeam',
                 'an orphan prompt', 1)
       """)
 

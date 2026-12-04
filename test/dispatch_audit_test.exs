@@ -151,7 +151,7 @@ defmodule Tightbeam.DispatchAuditTest do
       Tightbeam.Firehose.Hub.register(hub, self(), %{
         mode: :all,
         db: db,
-        user_id: "flynn",
+        user_id: "carla",
         is_admin: true
       })
 

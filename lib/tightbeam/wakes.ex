@@ -32,6 +32,7 @@ defmodule Tightbeam.Wakes do
     ConditionFacts,
     DB,
     Escalation,
+    ErrorDiagnostic,
     EventLog,
     Gateway,
     Keyset,
@@ -877,6 +878,10 @@ defmodule Tightbeam.Wakes do
         :ok
 
       {:error, error} ->
+        Logger.warning(
+          "delivered source turn lookup failed: #{ErrorDiagnostic.safe_log_summary(error)}"
+        )
+
         {:error, error}
     end
   end
@@ -1009,21 +1014,35 @@ defmodule Tightbeam.Wakes do
       {:ok, effects}
     rescue
       error ->
-        :ok = Txn.exec(txn, "ROLLBACK TO reconcile_notice_source")
-        :ok = Txn.exec(txn, "RELEASE reconcile_notice_source")
+        rollback_source_reconciliation_in_txn(txn, error)
 
         Logger.warning(
-          "notice source action deferred for #{wake_id}: #{Exception.message(error)}"
+          "notice source action deferred: #{ErrorDiagnostic.safe_log_summary(error)}"
         )
 
         {:error, error}
     catch
       kind, reason ->
-        :ok = Txn.exec(txn, "ROLLBACK TO reconcile_notice_source")
-        :ok = Txn.exec(txn, "RELEASE reconcile_notice_source")
-        Logger.warning("notice source action deferred for #{wake_id}: #{inspect({kind, reason})}")
+        rollback_source_reconciliation_in_txn(txn, {kind, reason})
+
+        Logger.warning(
+          "notice source action deferred: #{ErrorDiagnostic.safe_log_summary({kind, reason})}"
+        )
+
         {:error, {kind, reason}}
     end
+  end
+
+  defp rollback_source_reconciliation_in_txn(txn, original_failure) do
+    :ok = Txn.exec(txn, "ROLLBACK TO reconcile_notice_source")
+    :ok = Txn.exec(txn, "RELEASE reconcile_notice_source")
+  rescue
+    cleanup_error ->
+      Logger.warning(
+        "notice source action cleanup failed: #{ErrorDiagnostic.safe_log_summary(cleanup_error)}. Source action failed: #{ErrorDiagnostic.safe_log_summary(original_failure)}"
+      )
+
+      reraise cleanup_error, __STACKTRACE__
   end
 
   defp reconcile_terminal_action_delivery_in_txn(txn, wake),
@@ -2412,13 +2431,9 @@ defmodule Tightbeam.Wakes do
   end
 
   defp log_wake_deferral(wake_id, operation, error) do
-    key = {__MODULE__, :deferred_wake_ids}
-    logged = Process.get(key, MapSet.new())
-
-    unless MapSet.member?(logged, wake_id) do
-      Process.put(key, MapSet.put(logged, wake_id))
-      Logger.warning("wake #{wake_id} #{operation} deferred: #{Exception.message(error)}")
-    end
+    Logger.warning(
+      "wake #{operation} deferred for #{wake_id}: #{ErrorDiagnostic.safe_log_summary(error)}"
+    )
   end
 
   defp recognize_wake_in_savepoint(txn, wake_id, recognize) do
@@ -3052,11 +3067,15 @@ defmodule Tightbeam.Wakes do
         :ok
 
       {:error, error} ->
-        _ = EventLog.lifecycle(db, "rule_notice_failed", rule.name, Exception.message(error))
+        detail = ErrorDiagnostic.safe_log_summary(error)
+        Logger.warning("rule notice delivery failed: #{detail}")
+        _ = EventLog.lifecycle(db, "rule_notice_failed", rule.name, detail)
         :ok
     end
   rescue
-    _error -> :ok
+    error ->
+      Logger.warning("rule notice execution failed: #{lifecycle_error_summary(error)}")
+      :ok
   end
 
   defp deliver_rule_notice_in_txn(txn, rule, call, evidence) do
@@ -4145,7 +4164,7 @@ defmodule Tightbeam.Wakes do
     if batchable_delivery?(wake) do
       target_gate = if wake.target_gate == 0, do: nil, else: wake
 
-      case Gateway.delivery_target(txn, wake.session_key, target_gate) do
+      case Tightbeam.Delivery.delivery_target(txn, wake.session_key, target_gate) do
         {target, _role_ref, _role_fallback} -> Ledger.enqueueable_in_txn?(txn, target)
         nil -> false
       end
@@ -4738,8 +4757,12 @@ defmodule Tightbeam.Wakes do
 
   defp capture_clock(clock) do
     case clock.() do
-      value when is_integer(value) and value >= 0 -> {:ok, value}
-      _ -> :error
+      value when is_integer(value) and value >= 0 ->
+        {:ok, value}
+
+      _ ->
+        Logger.warning("wake cancellation clock failed: invalid timestamp")
+        :error
     end
   end
 
@@ -6226,9 +6249,21 @@ defmodule Tightbeam.Wakes do
   defp safe_materialize_digest(db, group_key, at) do
     materialize_digest(db, group_key, at)
   rescue
-    error -> file_materialization_failure(db, group_key, Exception.message(error))
+    error ->
+      file_materialization_failure(
+        db,
+        group_key,
+        Exception.message(error),
+        ErrorDiagnostic.safe_log_summary(error)
+      )
   catch
-    kind, reason -> file_materialization_failure(db, group_key, inspect({kind, reason}))
+    kind, reason ->
+      file_materialization_failure(
+        db,
+        group_key,
+        inspect({kind, reason}),
+        ErrorDiagnostic.safe_log_summary({kind, reason})
+      )
   end
 
   # SIGNED LIKE THE SUCCESS PATH (Sol xhigh review, finding 3 — §8
@@ -6237,10 +6272,10 @@ defmodule Tightbeam.Wakes do
   # needs to know which reflex to inhibit — `@digest_rule` names the batcher
   # revision that was attempting this materialization when it failed, not
   # just where and why.
-  defp file_materialization_failure(db, group_key, detail) do
+  defp file_materialization_failure(db, group_key, detail, diagnostic) do
     label = group_label(group_key)
     record = "rule=#{@legacy_digest_rule} target=#{label} reason=#{detail}"
-    Logger.error("wake digest materialization failed for #{label}: #{detail}")
+    Logger.error("wake digest materialization failed: #{diagnostic}")
     best_effort_lifecycle(db, "wake_digest_materialization_failed", label, record)
     nil
   end
@@ -6341,7 +6376,7 @@ defmodule Tightbeam.Wakes do
   # THE TARGET WHOSE BOUNDARY GOVERNS THIS GROUP (O2). A session-addressed
   # group's target is fixed. A role-addressed group's target is whoever the
   # role resolves to RIGHT NOW, re-read every materialization pass through
-  # the SAME txn-safe resolution `Gateway.delivery_target/3` already uses for
+  # the SAME txn-safe resolution `Tightbeam.Delivery.delivery_target/3` already uses for
   # an ordinary role-addressed wake at fire time — so a rebind between ticks
   # changes whose turns release the digest early, exactly as it changes who
   # receives it. An unresolvable role reports no boundary; the ceiling still
@@ -6350,7 +6385,7 @@ defmodule Tightbeam.Wakes do
   defp group_boundary(txn, {:session, session_key, _class}), do: latest_turn_end(txn, session_key)
 
   defp group_boundary(txn, {:role, role, _class}) do
-    case Gateway.delivery_target(txn, nil, %{target_role: role}) do
+    case Tightbeam.Delivery.delivery_target(txn, nil, %{target_role: role}) do
       {session_key, _role, _fallback} -> latest_turn_end(txn, session_key)
       nil -> nil
     end
@@ -6485,7 +6520,7 @@ defmodule Tightbeam.Wakes do
 
   defp carrier_shape(txn, {:role, role, class}) do
     session_key =
-      case Gateway.delivery_target(txn, nil, %{target_role: role}) do
+      case Tightbeam.Delivery.delivery_target(txn, nil, %{target_role: role}) do
         {resolved, _role, _fallback} -> resolved
         nil -> "role:#{role}"
       end
@@ -6827,7 +6862,18 @@ defmodule Tightbeam.Wakes do
         :ok
     end
   catch
-    :exit, _reason -> :ok
+    :exit, :noproc ->
+      :ok
+
+    :exit, {:noproc, _call} ->
+      :ok
+
+    :exit, reason ->
+      Logger.warning(
+        "notice outcome nudge failed: #{ErrorDiagnostic.safe_log_summary({:exit, reason})}"
+      )
+
+      :ok
   end
 
   def delivery_outcome_committed(_db, _recipient_session_key, _wake_id), do: :ok
@@ -6983,7 +7029,24 @@ defmodule Tightbeam.Wakes do
     cancel_retired_effort_wakes(state.db)
     # Release pre-crash, unclaimed memberships once. Later drains are driven
     # only by recipient readiness and due events.
-    NoticeBatcher.recover(state.db, now(), state.delivery_opts)
+    try do
+      NoticeBatcher.recover(state.db, now(), state.delivery_opts)
+    rescue
+      error ->
+        Logger.warning(
+          "notice startup recovery failed: #{ErrorDiagnostic.safe_log_summary(error)}"
+        )
+
+        reraise error, __STACKTRACE__
+    catch
+      kind, reason ->
+        Logger.warning(
+          "notice startup recovery failed: #{ErrorDiagnostic.safe_log_summary({kind, reason})}"
+        )
+
+        :erlang.raise(kind, reason, __STACKTRACE__)
+    end
+
     # Follow-through missed across a restart is repaired by the turn-end
     # sweeper from each finished turn's delivered records.
     {:noreply, state}
@@ -6994,10 +7057,18 @@ defmodule Tightbeam.Wakes do
       DB.background_pass(fn -> Tightbeam.Schema.backfill_wake_delivery(state.db) end, :overloaded)
 
     case result do
-      :overloaded -> Process.send_after(self(), :backfill_wake_delivery, 5_000)
-      :more -> Process.send_after(self(), :backfill_wake_delivery, 100)
-      {:error, _error} -> Process.send_after(self(), :backfill_wake_delivery, 5_000)
-      :done -> :ok
+      :overloaded ->
+        Process.send_after(self(), :backfill_wake_delivery, 5_000)
+
+      :more ->
+        Process.send_after(self(), :backfill_wake_delivery, 100)
+
+      {:error, error} ->
+        Logger.warning("wake delivery backfill retry: #{ErrorDiagnostic.safe_log_summary(error)}")
+        Process.send_after(self(), :backfill_wake_delivery, 5_000)
+
+      :done ->
+        :ok
     end
 
     {:noreply, state}
@@ -7112,7 +7183,7 @@ defmodule Tightbeam.Wakes do
             true -> %{reresolve: resolve, reresolve_seed: seed, reresolve_rung: rung}
           end
 
-        case Gateway.delivery_target(txn, key, target_gate) do
+        case Tightbeam.Delivery.delivery_target(txn, key, target_gate) do
           {recipient, _, _} ->
             if Txn.q(
                  txn,
@@ -7399,7 +7470,8 @@ defmodule Tightbeam.Wakes do
              fn txn, result ->
                row_commit_in_txn(txn, [])
                result
-             end
+             end,
+             data_kind: "row-commit-effects"
            ) do
         {:ok, {:delivery, delivery}} ->
           Gateway.complete_delivery(db, delivery)
@@ -7471,7 +7543,10 @@ defmodule Tightbeam.Wakes do
 
             if delivery == :staged do
               target_gate = if wake.target_gate == 0, do: nil, else: wake
-              {recipient, _, _} = Gateway.delivery_target(txn, wake.session_key, target_gate)
+
+              {recipient, _, _} =
+                Tightbeam.Delivery.delivery_target(txn, wake.session_key, target_gate)
+
               {:staged, recipient}
             else
               {:delivery, delivery}
@@ -7618,6 +7693,10 @@ defmodule Tightbeam.Wakes do
         :duplicate ->
           {wake.wake_id, recipient, owner, marker}
 
+        :conflict ->
+          Logger.warning("undeliverable sender notice projection failed: conflict")
+          nil
+
         _ ->
           nil
       end
@@ -7627,7 +7706,7 @@ defmodule Tightbeam.Wakes do
   end
 
   @doc false
-  def publish_undeliverable_notice({wake_id, recipient, owner, marker}) do
+  def publish_undeliverable_notice({_wake_id, recipient, owner, marker}) do
     try do
       Tightbeam.ConnRegistry.publish_message(
         Tightbeam.ConnRegistry,
@@ -7640,14 +7719,14 @@ defmodule Tightbeam.Wakes do
     rescue
       error ->
         Logger.warning(
-          "could not publish undeliverable notice for #{wake_id}: #{Exception.message(error)}"
+          "undeliverable marker push failed: #{ErrorDiagnostic.safe_log_summary(error)}"
         )
 
         :ok
     catch
       kind, reason ->
         Logger.warning(
-          "could not publish undeliverable notice for #{wake_id}: #{inspect({kind, reason})}"
+          "undeliverable marker push failed: #{ErrorDiagnostic.safe_log_summary({kind, reason})}"
         )
 
         :ok
@@ -7684,6 +7763,10 @@ defmodule Tightbeam.Wakes do
         publish_undeliverable_notice_safely(sender_notice)
         delivery_outcome_committed(db, wake.session_key, wake_id)
 
+      :unresolved ->
+        Logger.warning("undeliverable wake cancellation failed: unresolved")
+        :ok
+
       _ ->
         :ok
     end
@@ -7694,7 +7777,7 @@ defmodule Tightbeam.Wakes do
   defp attempt_internal_delivery(db, wake, internal_consumer) do
     case internal_consumer.(wake) do
       {:error, reason} ->
-        internal_delivery_failed(db, wake, inspect(reason))
+        internal_delivery_failed(db, wake, ErrorDiagnostic.safe_log_summary({:error, reason}))
 
       {:ok, {:deferred, _reason}} ->
         :deferred
@@ -7712,9 +7795,10 @@ defmodule Tightbeam.Wakes do
         true
     end
   rescue
-    error -> internal_delivery_failed(db, wake, Exception.message(error))
+    error -> internal_delivery_failed(db, wake, ErrorDiagnostic.safe_log_summary(error))
   catch
-    kind, reason -> internal_delivery_failed(db, wake, inspect({kind, reason}))
+    kind, reason ->
+      internal_delivery_failed(db, wake, ErrorDiagnostic.safe_log_summary({kind, reason}))
   end
 
   defp internal_delivery_failed(db, wake, detail) do
@@ -7729,18 +7813,40 @@ defmodule Tightbeam.Wakes do
   defp best_effort_lifecycle(db, kind, subject, detail) do
     EventLog.lifecycle(db, kind, subject, detail)
   rescue
-    _ -> :ok
+    error ->
+      Logger.warning("recording wake delivery failure failed: #{lifecycle_error_summary(error)}")
+
+      :ok
   catch
-    _, _ -> :ok
+    failure_kind, reason ->
+      Logger.warning(
+        "recording wake delivery failure failed: #{ErrorDiagnostic.safe_log_summary({failure_kind, reason})}"
+      )
+
+      :ok
   end
+
+  # EventLog.lifecycle/4 matches a successful transaction result. Its
+  # MatchError carries the underlying persistence failure when the write fails.
+  defp lifecycle_error_summary(%MatchError{term: {:error, %{__exception__: true} = cause}}),
+    do: ErrorDiagnostic.safe_log_summary(cause)
+
+  defp lifecycle_error_summary(error), do: ErrorDiagnostic.safe_log_summary(error)
 
   defp attempt_delivery(delivery) do
     try do
       {:ok, delivery.()}
     rescue
-      _ -> :retry
+      error ->
+        Logger.warning("wake delivery retry: #{ErrorDiagnostic.safe_log_summary(error)}")
+        :retry
     catch
-      :exit, _ -> :retry
+      :exit, reason ->
+        Logger.warning(
+          "wake delivery retry: #{ErrorDiagnostic.safe_log_summary({:exit, reason})}"
+        )
+
+        :retry
     end
   end
 
@@ -7882,7 +7988,8 @@ defmodule Tightbeam.Wakes do
         fn txn, result ->
           row_commit_in_txn(txn, [])
           result
-        end
+        end,
+        data_kind: "row-commit-effects"
       )
 
     case result do
@@ -8390,7 +8497,7 @@ defmodule Tightbeam.Wakes do
           rescue
             error ->
               Logger.error(
-                "wake scheduler miss candidate #{hd(row)} refused: #{Exception.message(error)}"
+                "wake scheduler miss candidate scan failed: #{ErrorDiagnostic.safe_log_summary(error)}"
               )
 
               []
@@ -8419,23 +8526,29 @@ defmodule Tightbeam.Wakes do
           deliver_eligible_waits(state.db, state.delivery_opts, recipient)
           NoticeBatcher.recover(state.db, at, state.delivery_opts, recipient)
 
-          if match?(
-               {:ok, [[seq]]} when is_integer(seq),
-               DB.query(state.db, "SELECT deliveredTurnSeq FROM wakes WHERE wakeId=?1", [
+          case DB.query(state.db, "SELECT deliveredTurnSeq FROM wakes WHERE wakeId=?1", [
                  wake.wake_id
-               ])
-             ) do
-            Logger.warning(
-              "wake scheduler miss wake=#{wake.wake_id} kind=#{wake.condition_kind || wake.wait_mode || wake.consumer} late_ms=#{at - eligible_at}"
-            )
+               ]) do
+            {:ok, [[seq]]} when is_integer(seq) ->
+              Logger.warning(
+                "wake scheduler miss wake=#{wake.wake_id} kind=#{wake.condition_kind || wake.wait_mode || wake.consumer} late_ms=#{at - eligible_at}"
+              )
 
-            Tightbeam.SchedulerMisses.record(:wake, wake.wake_id, max(0, at - eligible_at))
+              Tightbeam.SchedulerMisses.record(:wake, wake.wake_id, max(0, at - eligible_at))
+
+            {:error, error} ->
+              Logger.warning(
+                "wake scheduler miss confirmation failed: #{ErrorDiagnostic.safe_log_summary(error)}"
+              )
+
+            _ ->
+              :ok
           end
         end
       rescue
         error ->
           Logger.error(
-            "wake scheduler miss recovery #{wake.wake_id} failed: #{Exception.message(error)}"
+            "wake scheduler miss recovery failed: #{ErrorDiagnostic.safe_log_summary(error)}"
           )
       end
     end
@@ -8452,7 +8565,7 @@ defmodule Tightbeam.Wakes do
         true -> Map.take(wake, [:reresolve, :reresolve_seed, :reresolve_rung])
       end
 
-    Gateway.delivery_target(txn, wake.session_key, gate)
+    Tightbeam.Delivery.delivery_target(txn, wake.session_key, gate)
   end
 
   defp transaction!(db, fun) do

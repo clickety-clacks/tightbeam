@@ -31,7 +31,7 @@ defmodule Tightbeam.TerminalCredentialCoreFixture do
   end
 
   def proof!("statement-delivery", db, base) do
-    Devices.add_user(db, "mike", true)
+    Devices.add_user(db, "nora", true)
 
     assert {:opened, incident} = open(db, "opening-1")
     assert {:existing, %{id: same_id}} = open(db, "opening-2")
@@ -51,17 +51,17 @@ defmodule Tightbeam.TerminalCredentialCoreFixture do
                TerminalCredentialFailure.record_redirect_in_txn(
                  txn,
                  incident.id,
-                 "spawn:mike:req-1",
+                 "spawn:nora:req-1",
                  "alternate"
                )
              end)
 
     Org.create(db, %{
-      session_key: Org.personal_session_key("mike"),
+      session_key: Org.personal_session_key("nora"),
       display_name: "Main",
       kind: "main",
-      owner_user_id: "mike",
-      origin: "user:mike",
+      owner_user_id: "nora",
+      origin: "user:nora",
       archetype: "default",
       host: "alternate",
       harness: "codex",
@@ -84,7 +84,7 @@ defmodule Tightbeam.TerminalCredentialCoreFixture do
     assert {:ok, [["delivered", message_id]]} =
              DB.query(
                db,
-               "SELECT state,messageId FROM terminal_credential_deliveries WHERE incidentId=?1 AND adminUserId='mike'",
+               "SELECT state,messageId FROM terminal_credential_deliveries WHERE incidentId=?1 AND adminUserId='nora'",
                [incident.id]
              )
 
@@ -98,7 +98,7 @@ defmodule Tightbeam.TerminalCredentialCoreFixture do
                TerminalCredentialFailure.record_redirect_in_txn(
                  txn,
                  incident.id,
-                 "spawn:mike:req-2",
+                 "spawn:nora:req-2",
                  "zeta"
                )
              end)
@@ -116,7 +116,7 @@ defmodule Tightbeam.TerminalCredentialCoreFixture do
                TerminalCredentialFailure.record_redirect_in_txn(
                  txn,
                  incident.id,
-                 "spawn:mike:req-1",
+                 "spawn:nora:req-1",
                  "alternate"
                )
              end)
@@ -126,7 +126,7 @@ defmodule Tightbeam.TerminalCredentialCoreFixture do
 
     assert {:ok, [[1]]} =
              DB.query(db, "SELECT COUNT(*) FROM messages WHERE clientMessageId=?1", [
-               incident.statement_id <> ":mike"
+               incident.statement_id <> ":nora"
              ])
 
     recovery_fact = credential_fact(db)
@@ -173,7 +173,7 @@ defmodule Tightbeam.TerminalCredentialCoreFixture do
     assert {:ok, [["resolved", ^message_id]]} =
              DB.query(
                db,
-               "SELECT state,messageId FROM terminal_credential_deliveries WHERE incidentId=?1 AND adminUserId='mike'",
+               "SELECT state,messageId FROM terminal_credential_deliveries WHERE incidentId=?1 AND adminUserId='nora'",
                [incident.id]
              )
 
@@ -184,7 +184,7 @@ defmodule Tightbeam.TerminalCredentialCoreFixture do
                TerminalCredentialFailure.record_redirect_in_txn(
                  txn,
                  incident.id,
-                 "spawn:mike:req-late-accept",
+                 "spawn:nora:req-late-accept",
                  "yarrow"
                )
              end)
@@ -194,7 +194,7 @@ defmodule Tightbeam.TerminalCredentialCoreFixture do
     assert {:ok, [[1]]} =
              DB.query(
                db,
-               "SELECT COUNT(*) FROM terminal_credential_redirects WHERE incidentId=?1 AND requestIdentity='spawn:mike:req-late-accept' AND destinationHost='yarrow'",
+               "SELECT COUNT(*) FROM terminal_credential_redirects WHERE incidentId=?1 AND requestIdentity='spawn:nora:req-late-accept' AND destinationHost='yarrow'",
                [incident.id]
              )
   end
