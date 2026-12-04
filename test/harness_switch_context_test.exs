@@ -1,5 +1,6 @@
 defmodule Tightbeam.HarnessSwitchContextTest do
-  use ExUnit.Case, async: true
+  # These tests change the VM-wide known_models application setting.
+  use ExUnit.Case, async: false
 
   alias Tightbeam.{DB, HarnessHealth, HarnessProcess, HarnessSwitchContext}
 
