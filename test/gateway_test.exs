@@ -212,7 +212,7 @@ defmodule Tightbeam.GatewayTest do
     {:main_session_seed, "lib/tightbeam/wire/socket.ex", "Org.create_in_txn"},
     {:tour_guide_seed, "lib/tightbeam/first_run_tour.ex", "Org.create_in_txn"},
     {:typed_spawn, "lib/tightbeam/gateway.ex", "Org.create_in_txn"},
-    {:account_switching_setting, "lib/tightbeam/gateway.ex", "Org.put_setting_in_txn"},
+    {:account_switching_setting, "lib/tightbeam/account_selection.ex", "Org.put_setting_in_txn"},
     {:default_setting, "lib/tightbeam/gateway.ex", "Org.put_setting_in_txn"},
     {:identity_repoint, "lib/tightbeam/gateway.ex", "Org.repoint_archetype_in_txn"}
   ]
@@ -7201,6 +7201,7 @@ defmodule Tightbeam.GatewayTest do
        ctx do
     base_dir = role_test_base("account-switching-warning")
     base_config = gateway_config(base_dir, ctx.db, 0)
+    :ok = Tightbeam.Schema.ensure_all(ctx.db, provider_accounts_enabled: true)
     config = Gateway.handlers(Map.put(base_config, :provider_accounts_enabled, true))["config"]
 
     actor = "account-switching-fixture-admin"

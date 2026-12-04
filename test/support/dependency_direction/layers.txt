@@ -64,6 +64,7 @@ core Tightbeam.TurnObservations
 core Tightbeam.Unroutable
 core Tightbeam.WakeStore
 core Tightbeam.Wakes
+coordination Tightbeam.AccountServing
 coordination Tightbeam.Archetypes
 coordination Tightbeam.ArtifactArchive
 coordination Tightbeam.ArtifactBlobStore
@@ -103,6 +104,7 @@ coordination Tightbeam.WorkItemSummary
 coordination Tightbeam.WorkItemWaits
 coordination Tightbeam.WorkItems
 coordination Tightbeam.WorkState
+policy Tightbeam.AccountSelection
 policy Tightbeam.Breathing
 policy Tightbeam.Capacity
 policy Tightbeam.Capacity.Forecast

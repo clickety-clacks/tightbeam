@@ -4,18 +4,20 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 pub(crate) fn inspect(args: &[String]) -> Result<(), String> {
+    let (args, api_key) = split_kind(args);
     let [provider, path] = args else {
         return Err("usage: tightbeam account-identity <provider> <staged-file>".into());
     };
 
     let raw = read_staged(Path::new(path))?;
-    let mut result = identity(provider, &raw)?;
+    let mut result = staged_identity(provider, &raw, api_key)?;
     result["stagedSha256"] = json!(format!("{:x}", Sha256::digest(&raw)));
     println!("{result}");
     Ok(())
 }
 
 pub(crate) fn promote(args: &[String]) -> Result<(), String> {
+    let (args, api_key) = split_kind(args);
     let [provider, staged, destination, expected] = args else {
         return Err(
             "usage: tightbeam account-promote <provider> <staged-file> <destination> <sha256>"
@@ -27,9 +29,37 @@ pub(crate) fn promote(args: &[String]) -> Result<(), String> {
     if format!("{:x}", Sha256::digest(&raw)) != *expected {
         return Err("staged credential changed after verification".into());
     }
-    identity(provider, &raw)?;
+    staged_identity(provider, &raw, api_key)?;
     let record = std::str::from_utf8(&raw).map_err(|_| "staged credential is not UTF-8")?;
     write_credential(destination, record)
+}
+
+fn split_kind(args: &[String]) -> (&[String], bool) {
+    match args.split_last() {
+        Some((flag, rest)) if flag == "--api-key" => (rest, true),
+        _ => (args, false),
+    }
+}
+
+fn staged_identity(provider: &str, raw: &[u8], api_key: bool) -> Result<Value, String> {
+    if !api_key {
+        return identity(provider, raw);
+    }
+
+    let valid = match provider {
+        "openai" => serde_json::from_slice::<Value>(raw)
+            .ok()
+            .is_some_and(|record| nonblank(&record["OPENAI_API_KEY"]).is_some()),
+        "anthropic" => std::str::from_utf8(raw)
+            .is_ok_and(|key| !key.trim().is_empty() && !key.trim().starts_with('{')),
+        _ => false,
+    };
+
+    if valid {
+        Ok(json!({"identityKey": null, "identityReason": "not_exposed_by_provider"}))
+    } else {
+        Err("staged API key is incomplete".to_owned())
+    }
 }
 
 fn read_staged(path: &Path) -> Result<Vec<u8>, String> {
@@ -153,6 +183,23 @@ fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_api_keys_are_validated_without_exposing_an_identity() {
+        let reason = json!({"identityKey": null, "identityReason": "not_exposed_by_provider"});
+        assert_eq!(
+            staged_identity("openai", br#"{"OPENAI_API_KEY":"fixture"}"#, true).unwrap(),
+            reason
+        );
+        assert_eq!(
+            staged_identity("anthropic", b"fixture-key", true).unwrap(),
+            reason
+        );
+        assert!(
+            staged_identity("openai", br#"{"tokens":{"access_token":"fixture"}}"#, true).is_err()
+        );
+        assert!(staged_identity("anthropic", br#"{"claudeAiOauth":{}}"#, true).is_err());
+    }
 
     #[test]
     fn promotion_refuses_a_changed_stage_and_keeps_the_previous_record() {

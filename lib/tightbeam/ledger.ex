@@ -715,6 +715,25 @@ defmodule Tightbeam.Ledger do
                 [] ->
                   route = claim_account_route(txn, session_key, provider_accounts_enabled)
 
+                  route =
+                    if provider_accounts_enabled and route != :held do
+                      account_id =
+                        case route do
+                          {id, _slot, _signed_in_at} -> id
+                          :legacy -> nil
+                        end
+
+                      if Tightbeam.AccountSelectionReads.replay_claim_allowed?(
+                           txn,
+                           expected_seq,
+                           account_id
+                         ),
+                        do: route,
+                        else: :held
+                    else
+                      route
+                    end
+
                   selected_mind =
                     case Txn.q(
                            txn,
@@ -786,12 +805,13 @@ defmodule Tightbeam.Ledger do
                       )
 
                     if is_tuple(route) do
-                      {account_id, _slot} = route
+                      {account_id, _slot, _signed_in_at} = route
                       Txn.q(txn, "UPDATE turns SET accountId = ?2 WHERE seq = ?1", [seq, account_id])
+                      ledger_callback(:claim_account_trial, [txn, account_id, seq])
                     end
 
-                    {decorator, decorate} = ledger_callback!(:decorate_prompt)
-                    decorated_prompt = apply(decorator, decorate, [txn, wake_id, prompt])
+                    decorated_prompt =
+                      ledger_callback(:decorate_prompt, [txn, wake_id, prompt])
 
                     if decorated_prompt != prompt do
                       Txn.q(txn, "UPDATE turns SET prompt=?2 WHERE seq=?1", [
@@ -1163,25 +1183,45 @@ defmodule Tightbeam.Ledger do
   defp claim_account_route(_txn, _session_key, false), do: :legacy
 
   defp claim_account_route(txn, session_key, true) do
+    {trial_seq, trial_join} =
+      case Txn.q(
+             txn,
+             "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='account_reset_trials'"
+           ) do
+        [[1]] ->
+          {"trial.firstTurnSeq",
+           "LEFT JOIN account_reset_trials AS trial ON trial.accountId = account.id"}
+
+        [] ->
+          {"NULL", ""}
+      end
+
     case Txn.q(
            txn,
            """
-           SELECT serving.accountId, account.slot, account.loginState, account.enabled
+           SELECT serving.accountId, account.slot, account.signedInAt, account.loginState,
+                  account.enabled, #{trial_seq}, fence.adapterKey
            FROM sessions INNER JOIN account_serving AS serving
              ON sessions.harness = serving.harness AND sessions.host = serving.host
            LEFT JOIN provider_accounts AS account ON account.id = serving.accountId
+           #{trial_join}
+           LEFT JOIN harness_park_fences AS fence
+             ON fence.adapterKey = serving.harness || ':shared@' || serving.host
            WHERE sessions.sessionKey = ?1
            """,
            [session_key]
          ) do
-      [[id, slot, "signed_in", 1]] when is_binary(id) and is_binary(slot) -> {id, slot}
+      [[id, slot, signed_in_at, "signed_in", 1, nil, nil]]
+      when is_binary(id) and is_binary(slot) ->
+        {id, slot, signed_in_at}
+
       [] -> :legacy
       _ -> :held
     end
   end
 
-  defp put_claim_account(turn, {id, slot}),
-    do: Map.merge(turn, %{account_id: id, account_slot: slot})
+  defp put_claim_account(turn, {id, slot, signed_in_at}),
+    do: Map.merge(turn, %{account_id: id, account_slot: slot, account_signed_in_at: signed_in_at})
 
   defp put_claim_account(turn, _route), do: turn
 
@@ -2141,9 +2181,24 @@ defmodule Tightbeam.Ledger do
     Tightbeam.PathNotes.terminal_in_txn(txn, seq)
   end
 
+  defp ledger_callback(name, args) do
+    {module, function} = ledger_callback!(name)
+    apply(module, function, args)
+  end
+
   defp append_terminal_in_txn(txn, seq, terminal, opts) do
     opts = Map.new(opts)
     detail = %{v: 1, status: terminal}
+
+    if opts[:provider_accounts_enabled] == true or terminal == "failed_unknown" do
+      ledger_callback(:finish_account_trial, [
+        txn,
+        seq,
+        terminal,
+        opts[:provider_accounts_enabled] == true,
+        System.system_time(:millisecond)
+      ])
+    end
 
     detail =
       case Map.get(opts, :prewrite_evidence) do

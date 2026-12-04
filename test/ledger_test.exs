@@ -319,6 +319,9 @@ defmodule Tightbeam.LedgerTest do
     assert {:error, :account_pointer_changed} =
              ProviderAccounts.record_pointer_account(db, "k1", "wrong-conversation", second_id)
 
+    assert {:error, :account_pointer_changed} =
+             ProviderAccounts.record_pointer_account(db, "k1", "fixture-conversation", second_id)
+
     assert :ok = Ledger.finish(db, seq, "delivered", nil, owner_lease: turn.owner_lease)
 
     assert {:ok, :ok} = ProviderAccounts.set_enabled(db, second_id, false)

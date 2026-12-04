@@ -408,6 +408,42 @@ defmodule Tightbeam.ProviderAccountsUpgradeTest do
            } = ProviderAccounts.serving(db, "codex", @host)
   end
 
+  test "a Claude login publishes its private home in the same account update" do
+    db = start_supervised!({DB, path: ":memory:", name: :account_home_fixture})
+    assert :ok = Schema.ensure_all(db, provider_accounts_enabled: false)
+    assert {:ok, []} =
+             DB.query(db, "SELECT name FROM sqlite_master WHERE name='account_home_epochs'")
+    assert :ok = Schema.ensure_all(db, provider_accounts_enabled: true)
+
+    {:ok, %{"id" => id, "slot" => slot}} =
+      ProviderAccounts.onboarding_target(db, @host, "anthropic", "claude", "new", "Claude")
+
+    assert ProviderAccounts.committed_claude_home(db, @host, slot) == nil
+
+    identity = %{"identityReason" => "not_exposed_by_provider"}
+    home = %{epoch: "epoch-1", path: "/fixture/claude/epoch-1"}
+
+    assert {:ok, :ok} = ProviderAccounts.mark_signed_in(db, id, identity, :subscription, home)
+    assert ProviderAccounts.committed_claude_home(db, @host, slot) == home
+    refute Map.has_key?(ProviderAccounts.get(db, id), "path")
+
+    assert {:ok, :ok} = ProviderAccounts.mark_signed_in(db, id, identity)
+    assert ProviderAccounts.committed_claude_home(db, @host, slot) == home
+
+    assert {:ok, :ok} = ProviderAccounts.remove(db, id)
+
+    assert {:ok, {:error, :account_not_available_for_sign_in}} =
+             ProviderAccounts.mark_signed_in(db, id, identity, :subscription, %{
+               epoch: "epoch-2",
+               path: "/fixture/claude/epoch-2"
+             })
+
+    assert {:ok, [["epoch-1"]]} =
+             DB.query(db, "SELECT epoch FROM account_home_epochs WHERE accountId = ?1", [id])
+
+    assert ProviderAccounts.committed_claude_home(db, @host, slot) == nil
+  end
+
   test "account management keeps attribution and refuses removal under writer custody" do
     db = start_supervised!({DB, path: ":memory:", name: :manage_account_fixture})
     assert :ok = Schema.ensure_all(db)

@@ -116,6 +116,22 @@ defmodule Tightbeam.Escalation do
 
   @doc false
   def file_coordinator_hold_in_txn(txn, owner, episode, question, choices, at) do
+    file_capacity_decision_in_txn(
+      txn,
+      owner,
+      "coordinator-hold:" <> episode,
+      question,
+      choices,
+      at
+    )
+  end
+
+  @doc false
+  def file_account_outage_in_txn(txn, owner, episode, question, choices, at) do
+    file_capacity_decision_in_txn(txn, owner, "account-outage:" <> episode, question, choices, at)
+  end
+
+  defp file_capacity_decision_in_txn(txn, owner, action_key, question, choices, at) do
     ask = %{
       assignment_id: nil,
       work_item_id: nil,
@@ -131,7 +147,7 @@ defmodule Tightbeam.Escalation do
       nil,
       owner,
       @coordinator_raiser,
-      "coordinator-hold:" <> episode,
+      action_key,
       ask,
       at: at
     )
@@ -139,15 +155,36 @@ defmodule Tightbeam.Escalation do
 
   @doc false
   def withdraw_coordinator_hold_in_txn(txn, id) do
+    withdraw_capacity_decision_in_txn(
+      txn,
+      id,
+      "coordinator-hold:",
+      "A Tightbeam coordinator can act again."
+    )
+  end
+
+  @doc false
+  def withdraw_account_outage_in_txn(txn, id) do
+    withdraw_capacity_decision_in_txn(
+      txn,
+      id,
+      "account-outage:",
+      "The reported Tightbeam account outage ended."
+    )
+  end
+
+  defp withdraw_capacity_decision_in_txn(txn, id, prefix, reason) do
     case request_in_txn_optional(txn, id) do
-      %{raiser_id: @coordinator_raiser, kind: "operator", status: "open"} ->
-        operator_withdraw_in_txn(
-          txn,
-          %{principal: {:process, "tightbeam/coordinator-hold"}, origin: @coordinator_raiser},
-          id,
-          "A Tightbeam coordinator can act again.",
-          []
-        )
+      %{raiser_id: @coordinator_raiser, kind: "operator", status: "open", action_key: key} ->
+        if String.starts_with?(key, prefix) do
+          operator_withdraw_in_txn(
+            txn,
+            %{principal: {:process, "tightbeam/coordinator-hold"}, origin: @coordinator_raiser},
+            id,
+            reason,
+            []
+          )
+        end
 
       _ ->
         :ok
@@ -4448,18 +4485,30 @@ defmodule Tightbeam.Escalation do
         request.status == "withdrawn" ->
           Map.put(projection, :withdrawn_reason, request.withdrawn_reason)
 
-        request.context["retryStatus"] ->
-          context =
-            Map.put(
-              request.context,
-              "retryResults",
-              Tightbeam.CoordinatorHoldDecisions.retry_results_in_txn(txn, request.id)
-            )
-
-          Map.put(projection, :context, context)
-
         true ->
-          projection
+          outages = Tightbeam.CoordinatorHoldDecisions.account_context_in_txn(txn, request)
+
+          context =
+            if request.context["retryStatus"] do
+              Map.put(
+                request.context,
+                "retryResults",
+                Tightbeam.CoordinatorHoldDecisions.retry_results_in_txn(txn, request.id)
+              )
+            else
+              request.context
+            end
+
+          cond do
+            outages != [] ->
+              Map.put(projection, :context, Map.put(context, "accountOutages", outages))
+
+            context != request.context ->
+              Map.put(projection, :context, context)
+
+            true ->
+              projection
+          end
       end
     else
       projection

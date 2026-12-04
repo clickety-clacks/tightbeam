@@ -54,8 +54,9 @@ defmodule Tightbeam.HarnessHealth.Hold do
   end
 
   @doc "The hold on a harness and host, or nil when no fence stands."
-  @spec for_host(DB.server(), String.t(), String.t()) :: t() | nil
-  def for_host(db, harness, host) when is_binary(harness) and is_binary(host) do
+  @spec for_host(DB.server(), String.t(), String.t(), boolean()) :: t() | nil
+  def for_host(db, harness, host, accounts_enabled \\ false)
+      when is_binary(harness) and is_binary(host) do
     key = "#{Harness.parse!(harness).id()}:shared@#{host}"
 
     with {:ok, [[since]]} <-
@@ -67,7 +68,9 @@ defmodule Tightbeam.HarnessHealth.Hold do
         failure_class: failure_class,
         since: since,
         opened_by_assignment_id: opened_by(db, incident_id),
-        release: release_text(incident_id, failure_class)
+        release:
+          release_text(incident_id, failure_class) <>
+            manual_guidance(db, harness, host, accounts_enabled)
       }
     else
       _ -> nil
@@ -79,8 +82,8 @@ defmodule Tightbeam.HarnessHealth.Hold do
   has no failed turn to repair and no running turn (a running assignment is
   executing, not held), or nil.
   """
-  @spec for_assignment(DB.server(), String.t()) :: t() | nil
-  def for_assignment(db, assignment_id) do
+  @spec for_assignment(DB.server(), String.t(), boolean()) :: t() | nil
+  def for_assignment(db, assignment_id, accounts_enabled \\ false) do
     with {:ok, [[holder_key]]} <-
            DB.query(db, "SELECT holderKey FROM assignments WHERE id=?1 AND state='open'", [
              assignment_id
@@ -98,10 +101,21 @@ defmodule Tightbeam.HarnessHealth.Hold do
            ),
          {:ok, [[harness, host]]} <-
            DB.query(db, "SELECT harness,host FROM sessions WHERE sessionKey=?1", [holder_key]) do
-      for_host(db, harness, host)
+      for_host(db, harness, host, accounts_enabled)
     else
       _ -> nil
     end
+  end
+
+  defp manual_guidance(_db, _harness, _host, false), do: ""
+
+  defp manual_guidance(db, harness, host, true) do
+    now = System.system_time(:millisecond)
+
+    {:ok, id} =
+      DB.transaction(db, &Tightbeam.AccountSelectionReads.manual_alternative_in_txn(&1, harness, host, now))
+
+    Tightbeam.AccountSelectionReads.manual_use_guidance(id)
   end
 
   @doc "What releases the hold, in words. Pure: the turn read and the refusal share it."

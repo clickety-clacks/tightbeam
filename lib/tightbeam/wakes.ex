@@ -3569,6 +3569,70 @@ defmodule Tightbeam.Wakes do
   end
 
   @doc false
+  def rearm_account_redelivery_in_txn(%Txn{} = txn, failed_turn_seq, failure_class) do
+    # Only the failure of this source's prior redelivery can make it pending again.
+    Txn.q(
+      txn,
+      """
+      UPDATE health_redelivery_attempts AS source
+      SET sourceTurnSeq=?1, sourceWakeId=failed.wakeId, failureClass=?2,
+          restorationTurnSeq=NULL, redeliveryTurnSeq=NULL,
+          cycleReleaseCorrelation=NULL, cycleReleaseTurnSeq=NULL
+      FROM turns AS failed
+      WHERE failed.seq=?1 AND failed.status='failed'
+        AND source.sessionKey=failed.sessionKey AND source.sourceMessageId=failed.messageId
+        AND source.parentSessionKey IS NULL
+        AND (source.redeliveryTurnSeq=?1 OR source.cycleReleaseTurnSeq=?1)
+      """,
+      [failed_turn_seq, failure_class]
+    )
+
+    :ok
+  end
+
+  def redeliver_account_switch_in_txn(%Txn{} = txn, failed_turn_seq) do
+    case Txn.q(
+           txn,
+           """
+           SELECT source.idempotencyKey,source.sessionKey,source.sourceMessageId,
+                  source.sourceTurnSeq,source.sourceWakeId,source.origin,source.prompt,
+                  source.roleRef,source.roleFallback,source.assignmentId,source.jobRef,
+                  source.requestRef,source.cycleReleaseCorrelation,serving.accountId
+           FROM health_redelivery_attempts source
+           JOIN account_turn_limit_attempts attempt ON attempt.failedTurnSeq=source.sourceTurnSeq
+           JOIN account_serving serving
+             ON serving.harness=source.sourceHarness AND serving.host=source.sourceHost
+           WHERE source.sourceTurnSeq=?1 AND source.redeliveryTurnSeq IS NULL
+             AND source.parentSessionKey IS NULL AND source.cycleReleaseCorrelation IS NULL
+             AND source.cycleReleaseTurnSeq IS NULL AND serving.accountId IS NOT NULL
+             AND NOT EXISTS (
+               SELECT 1 FROM wake_retry_attempts retry
+               WHERE retry.sourceTurnSeq=?1 AND retry.retryWakeId IS NOT NULL
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM account_turn_limit_attempts earlier
+               JOIN turns failed ON failed.seq=earlier.failedTurnSeq
+               WHERE earlier.standingId=attempt.standingId
+                 AND earlier.redeliveryTurnSeq IS NOT NULL
+                 AND failed.sessionKey=source.sessionKey AND failed.messageId=source.sourceMessageId
+             )
+           """,
+           [failed_turn_seq]
+         ) do
+      [row] ->
+        {account_id, source} = List.pop_at(row, -1)
+
+        if Tightbeam.AccountSelectionReads.untried_in_pass?(txn, failed_turn_seq, account_id) do
+          redeliver_health_source_in_txn(txn, source, {:account_switch, failed_turn_seq})
+        else
+          0
+        end
+
+      [] ->
+        0
+    end
+  end
+
   @spec redeliver_pending_health_intents_in_txn(Txn.t(), map(), map()) :: non_neg_integer()
   def redeliver_pending_health_intents_in_txn(%Txn{} = txn, session, turn)
       when is_map(session) and is_map(turn) do
@@ -3580,6 +3644,35 @@ defmodule Tightbeam.Wakes do
       # A session that has moved to another route can still consume its own
       # pending prompt on its next normal turn. Keep other sessions gated on
       # recovery of the source route; this does not resolve that shared incident.
+      model_hold_filter =
+        if Tightbeam.ModelLimitReads.account_schema?(txn) do
+          """
+          AND NOT EXISTS (
+            SELECT 1 FROM harness_model_rate_limits held
+            LEFT JOIN harness_model_rate_limit_accounts scope ON scope.limitId=held.id
+            JOIN sessions target ON target.sessionKey=a.sessionKey
+            LEFT JOIN account_serving serving ON serving.harness=target.harness AND serving.host=target.host
+            WHERE held.turnSeq=a.sourceTurnSeq AND held.releasedAt IS NULL
+              AND (
+                (scope.accountId IS NULL AND a.sessionKey!=?3)
+                OR (
+                  scope.accountId=serving.accountId
+                  AND (a.sessionKey!=?3 OR target.model=held.model)
+                )
+              )
+          )
+          """
+        else
+          """
+          AND (
+            a.sessionKey=?3 OR NOT EXISTS (
+              SELECT 1 FROM harness_model_rate_limits held
+              WHERE held.turnSeq=a.sourceTurnSeq AND held.releasedAt IS NULL
+            )
+          )
+          """
+        end
+
       Txn.q(
         txn,
         """
@@ -3606,15 +3699,7 @@ defmodule Tightbeam.Wakes do
                 AND incident.state='open'
             )
           )
-          -- Another model answering is no evidence for a model-scoped limit;
-          -- only that model's own success (which releases it) or the source
-          -- session itself, for example after a retune, redelivers.
-          AND (
-            a.sessionKey=?3 OR NOT EXISTS (
-              SELECT 1 FROM harness_model_rate_limits held
-              WHERE held.turnSeq=a.sourceTurnSeq AND held.releasedAt IS NULL
-            )
-          )
+          #{model_hold_filter}
           AND NOT EXISTS (
             SELECT 1 FROM wake_retry_attempts retry
             WHERE retry.sourceTurnSeq=a.sourceTurnSeq AND retry.retryWakeId IS NOT NULL
@@ -3702,6 +3787,25 @@ defmodule Tightbeam.Wakes do
          failure_class,
          allow_failed_redelivery \\ false
        ) do
+    auth_scope =
+      if failure_class == "auth-dead" and Tightbeam.AccountSelectionReads.recovery_storage?(txn) do
+        """
+        AND (
+          NOT EXISTS (
+            SELECT 1 FROM harness_health_observations scope
+            JOIN account_login_failures failure ON failure.failureId=scope.correlationId
+            WHERE scope.incidentId=?1
+          ) OR EXISTS (
+            SELECT 1 FROM account_turn_limit_attempts attempt
+            JOIN account_login_failures failure ON failure.failureId=attempt.standingId
+            WHERE attempt.failedTurnSeq=observed.seq AND a.sourceTurnSeq=observed.seq
+          )
+        )
+        """
+      else
+        ""
+      end
+
     Txn.q(
       txn,
       """
@@ -3720,6 +3824,7 @@ defmodule Tightbeam.Wakes do
         AND observed.status='failed'
         AND observed.messageId IS NOT NULL
         AND a.failureClass=?2
+        #{auth_scope}
         AND (
           a.redeliveryTurnSeq IS NULL OR
           (?3=1 AND a.redeliveryTurnSeq=observed.seq)
@@ -3762,6 +3867,7 @@ defmodule Tightbeam.Wakes do
          marker
        )
        when (is_integer(marker) and is_nil(cycle_release_correlation)) or
+              (marker == {:account_switch, source_turn_seq} and is_nil(cycle_release_correlation)) or
               (is_tuple(marker) and tuple_size(marker) == 2 and elem(marker, 0) == :cycle_release and
                  is_binary(elem(marker, 1)) and elem(marker, 1) == cycle_release_correlation) do
     if health_redelivery_assignment_open_in_txn?(txn, assignment_id) and
@@ -3795,6 +3901,20 @@ defmodule Tightbeam.Wakes do
 
           if Txn.changes(txn) != 1,
             do: raise("health redelivery attempt lost its enqueue")
+
+          if marker == {:account_switch, source_turn_seq} do
+            Txn.q(
+              txn,
+              """
+              UPDATE account_turn_limit_attempts SET redeliveryTurnSeq=?2
+              WHERE failedTurnSeq=?1 AND redeliveryTurnSeq IS NULL
+              """,
+              [source_turn_seq, redelivery_turn_seq]
+            )
+
+            if Txn.changes(txn) != 1,
+              do: raise("account limit attempt lost its redelivery")
+          end
 
           Txn.handoff(txn, Tightbeam.LaneManager, {:ensure_lane, session_key})
           1
@@ -3834,6 +3954,24 @@ defmodule Tightbeam.Wakes do
         )
       """,
       [idempotency_key, redelivery_turn_seq, correlation]
+    )
+  end
+
+  defp mark_health_redelivery_enqueued_in_txn(
+         txn,
+         idempotency_key,
+         {:account_switch, failed_turn_seq},
+         nil,
+         redelivery_turn_seq
+       ) do
+    # The existing claim requires a causal turn for each redelivery. Here the
+    # failed turn changed the serving account and is the trigger for this claim.
+    mark_health_redelivery_enqueued_in_txn(
+      txn,
+      idempotency_key,
+      failed_turn_seq,
+      nil,
+      redelivery_turn_seq
     )
   end
 
