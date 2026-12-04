@@ -261,6 +261,15 @@ defmodule Tightbeam.AdapterCoordinator do
     :ok
   end
 
+  @doc false
+  def release_account_recovery_circuit(%{
+        "harness" => harness,
+        "sharedAccount" => slot,
+        "host" => host
+      }) do
+    release_recovered_circuit(__MODULE__, {Tightbeam.Harness.parse!(harness).id(), slot, host})
+  end
+
   @doc "Clear an open adapter circuit after a real recovery probe succeeds."
   def release_recovered_circuit(server \\ __MODULE__, key) do
     GenServer.call(server, {:release_recovered_circuit, key})
@@ -666,19 +675,60 @@ defmodule Tightbeam.AdapterCoordinator do
     end
   end
 
-  defp parent_park_error(key, db) do
-    if match?({:session, _}, Harness.adapter_key_scope(key)) do
-      parent = Tightbeam.Placement.placement_adapter_key(key)
+  defp parent_park_error({harness, _slot, host} = key, db) do
+    cond do
+      Tightbeam.HarnessProcess.route_parked?(db, key) ->
+        {:error, {:park_fenced, key_name({harness, "shared", host})}}
 
-      if Tightbeam.HarnessProcess.parked?(db, parent) do
-        {:error, {:park_fenced, key_name(parent)}}
-      end
+      match?({:session, _}, Harness.adapter_key_scope(key)) ->
+        parent = Tightbeam.Placement.placement_adapter_key(key)
+
+        if Tightbeam.HarnessProcess.parked?(db, parent) do
+          {:error, {:park_fenced, key_name(parent)}}
+        end
+
+      true ->
+        nil
     end
   end
 
   @impl true
   def handle_cast({:close_adapter, key}, state) do
     {:noreply, request_close(state, key, :process_tree, fn _result, state -> state end)}
+  end
+
+  def handle_cast({:park_account_route, harness, host}, state) do
+    if Tightbeam.HarnessProcess.route_parked?(state.db, {harness, "shared", host}) do
+      resolve_keys = fn state ->
+        live_keys =
+          Enum.filter(Map.keys(state.adapters), fn {kind, _slot, machine} ->
+            kind == harness and machine == host
+          end)
+
+        admitted = Tightbeam.HarnessProcess.unresolved_route_keys(state.db, harness, host)
+        Enum.uniq(live_keys ++ admitted)
+      end
+
+      state =
+        order_close_operation(state, resolve_keys, fn
+          state, [] -> state
+          state, keys -> start_close_batch(state, keys, :process_tree, fn _, state -> state end)
+        end)
+
+      {:noreply, state}
+    else
+      {:noreply, state}
+    end
+  end
+
+  def handle_cast({:park_dead_account, key, account_id, signed_in_at}, state) do
+    case Tightbeam.ProviderAccounts.get(state.db, account_id) do
+      %{"loginState" => "needs_sign_in", "signedInAt" => ^signed_in_at} ->
+        {:noreply, request_close(state, key, :process_tree, fn _, state -> state end)}
+
+      _ ->
+        {:noreply, state}
+    end
   end
 
   def handle_cast({:release_load_slot, machine, slot}, state) do
@@ -698,10 +748,10 @@ defmodule Tightbeam.AdapterCoordinator do
   # adapter instance this entry currently holds is believed; a report from a
   # replaced or dead generation is dropped here, in the same mailbox that
   # handles its death, so reports and clears reach the writer in order.
-  def handle_cast({:running_model, key, generation, pid, sid, report}, state) do
+  def handle_cast({:running_model, key, generation, pid, sid, report, observed_at}, state) do
     case state.adapters[key] do
       %{pid: ^pid, generation: ^generation} ->
-        Tightbeam.RunningModel.report(state.running_model, key, generation, sid, report)
+        Tightbeam.RunningModel.report(state.running_model, key, generation, sid, report, observed_at)
 
       _ ->
         :ok
@@ -794,6 +844,7 @@ defmodule Tightbeam.AdapterCoordinator do
     entry = Map.get(state.adapters, key, fresh_entry())
     state = if entry.pid, do: put_adapter(state, key, %{entry | ready: false}), else: state
     db = state.db
+    runner = state.harness_process_runner
     grace = state.park_grace_ms
     %{pid: pid, monitor: monitor, generation: fence_generation} = entry
     generation = previous.generation
@@ -812,10 +863,10 @@ defmodule Tightbeam.AdapterCoordinator do
                  :ok
 
                _ when exited? or reconcile_preflight? ->
-                 Tightbeam.HarnessProcess.reconcile_key(db, key, cleanup_scope)
+                 Tightbeam.HarnessProcess.reconcile_key(db, key, cleanup_scope, runner)
 
                _ ->
-                 Tightbeam.HarnessProcess.park(db, row, cleanup_scope)
+                 Tightbeam.HarnessProcess.park(db, Map.put(row, :command_runner, runner), cleanup_scope)
              end
 
            {key, generation, if(result == :already_resolved, do: :ok, else: result)}
@@ -1501,7 +1552,7 @@ defmodule Tightbeam.AdapterCoordinator do
         if absorbed? do
           {:noreply, state}
         else
-          case Tightbeam.HarnessProcess.settle_proven_dead(state.db, key) do
+          case Tightbeam.HarnessProcess.settle_proven_dead(state.db, key, state.harness_process_runner) do
             :ok ->
               :ok
 
@@ -1804,7 +1855,7 @@ defmodule Tightbeam.AdapterCoordinator do
         state
       end
 
-    if settle?, do: reconcile_launch_generation(state.db, key, deadline)
+    if settle?, do: reconcile_launch_generation(state.db, key, deadline, state.harness_process_runner)
     state
   end
 
@@ -1825,11 +1876,11 @@ defmodule Tightbeam.AdapterCoordinator do
     Enum.filter(waiters, fn {_monitor, {pid, _tag}} -> Process.alive?(pid) end)
   end
 
-  defp reconcile_launch_generation(db, key, :infinity),
-    do: reconcile_launch_generation(db, key)
+  defp reconcile_launch_generation(db, key, :infinity, runner),
+    do: reconcile_launch_generation(db, key, runner)
 
-  defp reconcile_launch_generation(db, key, deadline) do
-    task = Task.async(fn -> reconcile_launch_generation(db, key) end)
+  defp reconcile_launch_generation(db, key, deadline, runner) do
+    task = Task.async(fn -> reconcile_launch_generation(db, key, runner) end)
 
     case Task.yield(task, max(deadline - System.monotonic_time(:millisecond), 0)) ||
            Task.shutdown(task, :brutal_kill) do
@@ -1843,13 +1894,13 @@ defmodule Tightbeam.AdapterCoordinator do
     end
   end
 
-  defp reconcile_launch_generation(db, key) do
+  defp reconcile_launch_generation(db, key, runner) do
     # Terminating the BEAM adapter proves only that its owner died. The
     # harness-exec process group can outlive that owner, especially while the
     # child is still blocked in initialize. Reconcile the durable launch before
     # starting its authoritative replacement so the old process tree is killed
     # or remains fenced on a loud cleanup failure.
-    case Tightbeam.HarnessProcess.reconcile_key(db, key) do
+    case Tightbeam.HarnessProcess.reconcile_key(db, key, :process_tree, runner) do
       :ok ->
         :ok
 
@@ -1872,7 +1923,8 @@ defmodule Tightbeam.AdapterCoordinator do
       opts
       |> Keyword.put(:connection_generation, generation)
       |> Keyword.put(:on_running_model, fn sid, report ->
-        GenServer.cast(coordinator, {:running_model, key, generation, self(), sid, report})
+        observed_at = Tightbeam.RunningModel.observation_stamp()
+        GenServer.cast(coordinator, {:running_model, key, generation, self(), sid, report, observed_at})
       end)
       |> Keyword.put(:on_ready, fn ->
         send(coordinator, {:adapter_ready, key, self(), generation, token})

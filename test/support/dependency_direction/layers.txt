@@ -65,6 +65,7 @@ core Tightbeam.TurnObservations
 core Tightbeam.Unroutable
 core Tightbeam.WakeStore
 core Tightbeam.Wakes
+coordination Tightbeam.AccountServing
 coordination Tightbeam.Archetypes
 coordination Tightbeam.ArtifactArchive
 coordination Tightbeam.ArtifactBlobStore
@@ -104,6 +105,7 @@ coordination Tightbeam.WorkItemSummary
 coordination Tightbeam.WorkItemWaits
 coordination Tightbeam.WorkItems
 coordination Tightbeam.WorkState
+policy Tightbeam.AccountSelection
 policy Tightbeam.Breathing
 policy Tightbeam.Capacity
 policy Tightbeam.Capacity.Forecast
@@ -263,6 +265,7 @@ wire Tightbeam.ListenerLifecycle
 wire Tightbeam.ListenerLifecycle.Plug
 wire Tightbeam.Projection
 wire Tightbeam.RequestContext
+wire Tightbeam.Capacity.AccountView
 wire Tightbeam.StateResources
 wire Tightbeam.StateResources.RawJSON
 wire Tightbeam.StateVisibility

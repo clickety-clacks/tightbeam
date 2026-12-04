@@ -814,6 +814,14 @@ mod tests {
         }
     }
 
+    fn sample_param(command: &CommandSpec, param: &ParamSpec) -> Value {
+        if command.verb == "accounts" && param.wire == "action" {
+            "verify".into()
+        } else {
+            sample_wire(param.param_type)
+        }
+    }
+
     /// The argv a caller types for `chosen`, built only from the description.
     fn described_argv(command: &CommandSpec, chosen: &[&ParamSpec]) -> Vec<String> {
         let mut positional: Vec<&ParamSpec> = chosen
@@ -836,7 +844,8 @@ mod tests {
         argv.extend(
             positional
                 .iter()
-                .map(|param| sample_arg(param.param_type).to_owned()),
+                .map(|param| sample_param(command, param).as_str().map(str::to_owned)
+                    .unwrap_or_else(|| sample_arg(param.param_type).to_owned())),
         );
         argv
     }
@@ -896,7 +905,7 @@ mod tests {
                 assert_eq!(body["verb"], Value::from(verb.as_str()), "{argv:?}");
                 let expected: Map<String, Value> = chosen
                     .iter()
-                    .map(|param| (param.wire.clone(), sample_wire(param.param_type)))
+                    .map(|param| (param.wire.clone(), sample_param(command, param)))
                     .collect();
                 assert_eq!(body["params"], Value::Object(expected), "{argv:?}");
                 for field in TARGET_KINDS {

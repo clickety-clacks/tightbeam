@@ -130,6 +130,27 @@ defmodule Tightbeam.HarnessHealthTest do
     %{db: db, main_session: main_session, sessions: sessions, outside_session: outside_session}
   end
 
+  test "legacy recovery can start before any provider-account tables exist" do
+    db = :legacy_account_recovery_db
+    start_supervised!(Supervisor.child_spec({DB, path: ":memory:", name: db}, id: db))
+    :ok = Tightbeam.Schema.ensure_all(db, provider_accounts_enabled: false)
+
+    assert {:ok, []} =
+             DB.query(db, """
+             SELECT name FROM sqlite_schema
+             WHERE name IN ('account_recovery_due', 'account_fence_probe_runs', 'account_outage_episodes')
+             """)
+
+    scheduler =
+      start_supervised!(
+        {Tightbeam.HarnessHealth.RecoveryScheduler,
+         db: db, name: :fixture_legacy_recovery_scheduler}
+      )
+
+    assert is_map(:sys.get_state(scheduler))
+    assert is_nil(Tightbeam.HarnessHealth.RecoverySchedule.next_due_at(db))
+  end
+
   test "inference needs two distinct sessions in the bounded window", ctx do
     [first, second, third] = ctx.sessions
 

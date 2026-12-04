@@ -114,14 +114,14 @@ defmodule Tightbeam.DBTransientRestTest do
         end
 
         {:ok, _} =
-          DB.transaction_until(
-            ctx.db,
-            fn txn ->
-              DB.Txn.q(txn, "INSERT INTO retry_rows VALUES(2)")
-              Process.sleep(65)
-            end,
-            System.monotonic_time(:millisecond) + 50
-          )
+          DB.transaction(ctx.db, fn txn ->
+            DB.Txn.q(txn, "INSERT INTO retry_rows VALUES(2)")
+            # Force expiry at the next statement, after the write. The real
+            # deadline guard raises and the owner confirms rollback without
+            # racing its reply against transaction_until's caller timeout.
+            expired = %{txn | deadline: System.monotonic_time(:millisecond) - 1}
+            DB.Txn.q(expired, "SELECT 1")
+          end)
 
         %{ok: true}
       end
@@ -237,7 +237,10 @@ defmodule Tightbeam.DBTransientRestTest do
             DB.Txn.q(txn, "INSERT INTO recognition_rows VALUES(2)")
             send(parent, :recognition_started)
             receive do: (:release_recognition -> result)
-          end, id: "recognition-timeout", next_at: System.system_time(:millisecond) + 60_000)
+          end,
+          id: "recognition-timeout",
+          next_at: System.system_time(:millisecond) + 60_000
+        )
 
       send(
         parent,

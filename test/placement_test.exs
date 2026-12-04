@@ -41,6 +41,36 @@ defmodule Tightbeam.PlacementTest do
     %{base_dir: base_dir, db: db}
   end
 
+  test "account adapter context and projection follow the selected slot", %{
+    base_dir: base_dir,
+    db: db
+  } do
+    host = Placement.local_host_name()
+    alias Tightbeam.ProviderAccounts
+    :ok = ProviderAccounts.ensure_schema(db)
+    :ok = ProviderAccounts.ensure_home_schema(db)
+
+    {:ok, account} =
+      ProviderAccounts.onboarding_target(db, host, "openai", "codex", "new", "Second")
+
+    id = account["id"]
+    key = {:codex, id, host}
+    config = %{base_dir: base_dir, db: db, provider_accounts_enabled: true}
+
+    assert Placement.adapter_context(config, key) == [credential_kind: :none]
+    assert {:ok, :ok} = ProviderAccounts.mark_signed_in(db, id, %{"identityKey" => "fixture-key"})
+    assert Placement.adapter_context(config, key) == [credential_kind: :subscription]
+
+    assert Placement.adapter_context(%{config | provider_accounts_enabled: false}, key) ==
+             [credential_kind: :none]
+
+    home = Placement.deliver_home(config, key)
+    assert home == Homes.home_path(base_dir, host, :codex, id)
+
+    assert File.read_link!(Path.join(home, "sessions")) ==
+             Path.join(Homes.home_path(base_dir, host, :codex), "sessions")
+  end
+
   test "account targets resolve against the owning host", %{base_dir: base_dir, db: db} do
     register_hosts(db, %{
       "remote" => %{ssh: "worker", base_dir: "/srv/tightbeam", cli_bin: "/srv/bin"}
@@ -1418,6 +1448,37 @@ defmodule Tightbeam.PlacementTest do
              Placement.adapter_opts(config, {:cursor, "shared", "worker"})
 
     refute_receive {:credential_kind_read, _}
+  end
+
+  test "adapter launch and credential writer use the same logical slot home", %{
+    base_dir: base_dir,
+    db: db
+  } do
+    :ok = Tightbeam.ProviderAccounts.ensure_schema(db)
+    host = Placement.local_host_name()
+    config = %{
+      base_dir: base_dir,
+      db: db,
+      cwd: "/work",
+      cli_bin: "/local/bin",
+      provider_accounts_enabled: true,
+      sh: &inventory_shell/1,
+      sh_out: &inventory_shell/1
+    }
+
+    for slot <- ["shared", "acct_fixture"] do
+      opts = Placement.adapter_opts!(config, {:codex, slot, host})
+
+      assert {:ok, %{slot_home: slot_home}} =
+               Credentials.account_target(config, %{
+                 "host" => host,
+                 "harness" => "codex",
+                 "slot" => slot
+               })
+
+      assert opts[:account_writer_home] == slot_home
+      assert opts[:account_writer_lock] == Homes.account_writer_lock(slot_home)
+    end
   end
 
   test "adapter_opts preserves the pre-placement local shape", %{base_dir: base_dir, db: db} do

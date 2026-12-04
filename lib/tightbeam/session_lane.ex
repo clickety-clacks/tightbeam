@@ -48,7 +48,8 @@ defmodule Tightbeam.SessionLane do
     held: nil,
     retry_claim_target: nil,
     retry_claim_result: nil,
-    claim_failure: nil
+    claim_failure: nil,
+    provider_accounts_enabled: false
   ]
 
   @doc """
@@ -262,6 +263,7 @@ defmodule Tightbeam.SessionLane do
       before_turn: Keyword.get(opts, :before_turn, fn _ -> :ok end),
       lane_manager: Keyword.get(opts, :lane_manager),
       wake_scheduler: Keyword.get(opts, :wake_scheduler, Tightbeam.WakeScheduler),
+      provider_accounts_enabled: Keyword.get(opts, :provider_accounts_enabled, false),
       lane_owner: "lane:#{inspect(self())}:#{System.unique_integer([:positive])}"
     }
 
@@ -386,7 +388,10 @@ defmodule Tightbeam.SessionLane do
           case target do
             {:ok, message_id} ->
               ledger_opts =
-                [owner_lease: state.current_owner_lease] ++
+                [
+                  owner_lease: state.current_owner_lease,
+                  provider_accounts_enabled: state.provider_accounts_enabled
+                ] ++
                   if(audit,
                     do: [
                       cause: "assignment-opener-stop",
@@ -808,7 +813,13 @@ defmodule Tightbeam.SessionLane do
            DB.query(state.db, "SELECT harness,host FROM sessions WHERE sessionKey=?1", [
              state.session_key
            ]),
-         %{} = hold <- Tightbeam.HarnessHealth.Hold.for_host(state.db, harness, host) do
+         %{} = hold <-
+           Tightbeam.HarnessHealth.Hold.for_host(
+             state.db,
+             harness,
+             host,
+             state.provider_accounts_enabled
+           ) do
       Map.take(hold, [:incident_id, :failure_class, :since, :release])
     else
       _ -> %{incident_id: nil, failure_class: nil, since: nil, release: nil}
@@ -832,7 +843,8 @@ defmodule Tightbeam.SessionLane do
            state.db,
            state.session_key,
            state.lane_owner,
-           state.retry_claim_target
+           state.retry_claim_target,
+           state.provider_accounts_enabled
          ) do
       {:ok, turn} ->
         runner = state.runner
@@ -899,7 +911,7 @@ defmodule Tightbeam.SessionLane do
       :busy ->
         state
 
-      :none ->
+      result when result in [:none, :held] ->
         state
 
       {:unclaimable, reason} ->
@@ -947,7 +959,11 @@ defmodule Tightbeam.SessionLane do
       end
 
     refused? = match?({:error, %{work_outcome: :did_not_perform}}, outcome)
-    terminal_opts = [owner_lease: state.current_owner_lease]
+
+    terminal_opts = [
+      owner_lease: state.current_owner_lease,
+      provider_accounts_enabled: state.provider_accounts_enabled
+    ]
 
     terminal_opts =
       if refused?,

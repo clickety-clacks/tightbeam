@@ -874,7 +874,11 @@ defmodule Tightbeam.Harness.Claude do
         %{class: "rate-limit-dead", authoritative?: claude_account_quota?(reason)}
 
       :turn ->
-        %{class: "rate-limit-dead", reset_at: reset_deadline(reason, context.observed_at)}
+        %{
+          class: "rate-limit-dead",
+          reset_at: reset_deadline(reason, context.observed_at),
+          account_quota?: claude_account_quota?(reason)
+        }
     end
   end
 

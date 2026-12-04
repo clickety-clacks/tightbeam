@@ -1,7 +1,8 @@
 use crate::args::{CapacityAction, Identity};
 use crate::dispatch::{self, Endpoint};
 use crate::session_connect::{
-    ReadSelection, encode_path, is_org_credential, set_read_timeout, websocket_url,
+    ReadSelection, encode_path, is_org_credential, set_read_timeout, websocket_error_detail,
+    websocket_url,
 };
 use serde_json::{Value, json};
 use std::fmt::Write as _;
@@ -159,21 +160,43 @@ enum WatchError {
     Stop(String),
 }
 
-fn next_frame(socket: &mut Socket) -> Result<Value, WatchError> {
+fn watch_socket_failure(
+    warnings: &mut impl Write,
+    operation: &str,
+    error: tungstenite::Error,
+) -> WatchError {
+    if let Some(detail) = websocket_error_detail(&error) {
+        drop(writeln!(
+            warnings,
+            "Capacity watch {operation} failed {detail}"
+        ));
+    }
+    WatchError::Reconnect
+}
+
+fn next_frame(socket: &mut Socket, warnings: &mut impl Write) -> Result<Value, WatchError> {
     loop {
         match socket.read() {
             Ok(Message::Text(text)) => {
-                return serde_json::from_str(&text).map_err(|_| WatchError::Reconnect);
+                return serde_json::from_str(&text).map_err(|error| {
+                    drop(writeln!(
+                        warnings,
+                        "Capacity watch frame decode failed ({:?})",
+                        error.classify()
+                    ));
+                    WatchError::Reconnect
+                });
             }
-            Ok(Message::Ping(_)) => socket.flush().map_err(|_| WatchError::Reconnect)?,
+            Ok(Message::Ping(_)) => socket
+                .flush()
+                .map_err(|error| watch_socket_failure(warnings, "pong flush", error))?,
             Ok(Message::Close(Some(frame))) if u16::from(frame.code) == 1008 => {
                 return Err(WatchError::Stop(
                     "Firehose authorization was revoked".into(),
                 ));
             }
-            Ok(Message::Close(_) | Message::Binary(_)) | Err(_) => {
-                return Err(WatchError::Reconnect);
-            }
+            Ok(Message::Close(_) | Message::Binary(_)) => return Err(WatchError::Reconnect),
+            Err(error) => return Err(watch_socket_failure(warnings, "frame read", error)),
             Ok(_) => {}
         }
     }
@@ -183,6 +206,7 @@ fn open_watch(
     endpoint: &Endpoint,
     selection: &ReadSelection,
     account: Option<&str>,
+    warnings: &mut impl Write,
 ) -> Result<Socket, WatchError> {
     let url = websocket_url(&endpoint.base, PROTOCOL);
     let (mut socket, _) = tungstenite::connect(url.as_str()).map_err(|error| {
@@ -199,14 +223,19 @@ fn open_watch(
         }
         WatchError::Reconnect
     })?;
-    set_read_timeout(socket.get_mut(), Some(Duration::from_secs(45)))
-        .map_err(|_| WatchError::Reconnect)?;
+    set_read_timeout(socket.get_mut(), Some(Duration::from_secs(45))).map_err(|error| {
+        watch_socket_failure(
+            warnings,
+            "read timeout setup",
+            tungstenite::Error::Io(error),
+        )
+    })?;
     socket
         .send(Message::Text(
             selection.auth_frame(&endpoint.token).to_string(),
         ))
-        .map_err(|_| WatchError::Reconnect)?;
-    let auth = next_frame(&mut socket)?;
+        .map_err(|error| watch_socket_failure(warnings, "auth send", error))?;
+    let auth = next_frame(&mut socket, warnings)?;
     if auth["type"] != "auth_result" || auth["success"] != true || auth["isAdmin"] != true {
         return Err(WatchError::Stop(
             "capacity watch requires an administrator credential".into(),
@@ -225,9 +254,9 @@ fn open_watch(
             })
             .to_string(),
         ))
-        .map_err(|_| WatchError::Reconnect)?;
+        .map_err(|error| watch_socket_failure(warnings, "subscription send", error))?;
     loop {
-        let frame = next_frame(&mut socket)?;
+        let frame = next_frame(&mut socket, warnings)?;
         match frame["type"].as_str() {
             Some("subscription_ready") if frame["subscriptionId"] == SUBSCRIPTION_ID => {
                 return Ok(socket);
@@ -258,10 +287,11 @@ fn watch(
     account: Option<&str>,
     mut output: impl FnMut(&Value) -> Result<(), String>,
 ) -> Result<(), String> {
+    let mut warnings = io::stderr();
     let mut backoff = Duration::from_millis(250);
     loop {
         let cycle = (|| {
-            let mut socket = open_watch(endpoint, selection, account)?;
+            let mut socket = open_watch(endpoint, selection, account, &mut warnings)?;
             let mut seq = 0_u64;
             loop {
                 // The socket is already subscribed. Arrivals during the read stay
@@ -285,7 +315,7 @@ fn watch(
                 backoff = Duration::from_millis(250);
 
                 loop {
-                    let frame = next_frame(&mut socket)?;
+                    let frame = next_frame(&mut socket, &mut warnings)?;
                     match frame["type"].as_str() {
                         Some("reload_required") => return Err(WatchError::Reconnect),
                         Some("heartbeat") if frame["seq"].as_u64() != Some(seq) => {
@@ -666,6 +696,46 @@ mod tests {
                 account: Some("acct_example".into())
             }),
             "/api/capacity/acct_example?refresh=cache"
+        );
+    }
+
+    #[test]
+    fn capacity_watch_keeps_reconnects_and_logs_only_safe_frame_causes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            socket
+                .send(Message::Text("[private-frame-marker]".into()))
+                .unwrap();
+            socket.close(None).unwrap();
+            let (stream, _) = listener.accept().unwrap();
+            drop(tungstenite::accept(stream).unwrap());
+        });
+
+        let (mut socket, _) = tungstenite::connect(url.as_str()).unwrap();
+        let mut warnings = Vec::new();
+        assert!(matches!(
+            next_frame(&mut socket, &mut warnings),
+            Err(WatchError::Reconnect)
+        ));
+        assert!(matches!(
+            next_frame(&mut socket, &mut warnings),
+            Err(WatchError::Reconnect)
+        ));
+        let (mut socket, _) = tungstenite::connect(url.as_str()).unwrap();
+        assert!(matches!(
+            next_frame(&mut socket, &mut warnings),
+            Err(WatchError::Reconnect)
+        ));
+        server.join().unwrap();
+        assert_eq!(
+            String::from_utf8(warnings).unwrap(),
+            concat!(
+                "Capacity watch frame decode failed (Syntax)\n",
+                "Capacity watch frame read failed (Protocol): WebSocket protocol error\n",
+            )
         );
     }
 

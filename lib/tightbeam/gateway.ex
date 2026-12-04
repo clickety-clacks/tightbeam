@@ -142,7 +142,8 @@ defmodule Tightbeam.Gateway do
       :ok = DB.assert_base_admitted!(db, config.base_dir)
       Tightbeam.FirstRunTour.init_identity!(config.base_dir, db)
       before_schema.()
-      :ok = Schema.ensure_all(db)
+      schema_opts = Map.take(config, [:provider_accounts_enabled]) |> Map.to_list()
+      :ok = Schema.ensure_all(db, schema_opts)
       :ok = Tightbeam.Identity.remove_obsolete_briefing_placeholder!(config.base_dir)
       _ = Tightbeam.Identity.RailScopeMigration.run!(config.base_dir, db)
       load_law!(config)
@@ -362,6 +363,7 @@ defmodule Tightbeam.Gateway do
           terminal_publisher: terminal_publisher(db),
           on_terminal: on_terminal,
           before_turn: &apply_pending_runtime_changes(config, db, &1),
+          provider_accounts_enabled: Map.get(config, :provider_accounts_enabled, false),
           name: Tightbeam.LaneManager},
          {Tightbeam.HolderProd.Scheduler, db: db},
          {Tightbeam.HarnessHealth.RecoveryScheduler,
@@ -1336,6 +1338,9 @@ defmodule Tightbeam.Gateway do
       {"operator-withdraw", ["decision_request.withdrawn"]} => fn call ->
         Escalation.operator_withdraw(db, call)
       end,
+      {"decision-requests-catchup", []} => fn call ->
+        Escalation.coordinator_catchup(db, call)
+      end,
       {"decision-requests", []} => fn call ->
         case Escalation.list_status(call.params[:status]) do
           {:ok, status} ->
@@ -1718,6 +1723,8 @@ defmodule Tightbeam.Gateway do
           })
         end),
       {"onboard", []} => admin_call_handler(db, fn call -> onboard_result(config, call) end),
+      {"accounts", []} =>
+        admin_call_handler(db, fn call -> accounts_result(config, db, call.params) end),
       {"promote-user", ["user.promoted", "user.demoted"]} =>
         admin_call_handler(db, fn call ->
           p = call.params
@@ -1752,7 +1759,7 @@ defmodule Tightbeam.Gateway do
         subtree_guidance_result(db, call, :show)
       end,
       {"config", ["config.updated"]} =>
-        admin_call_handler(db, fn call -> config_result(db, call) end),
+        admin_call_handler(db, fn call -> config_result(config, db, call) end),
       {"holder-prod-report", []} =>
         admin_handler(db, fn params ->
           Tightbeam.HolderProd.Report.read(
@@ -2283,7 +2290,7 @@ defmodule Tightbeam.Gateway do
   defp execute_claimed_assignment_repair(config, db, call, assignment, attempt_id) do
     {result, incident} =
       with {:ok, session} <- repair_holder(db, assignment),
-           :ok <- refuse_held(db, assignment),
+           :ok <- refuse_held(config, db, assignment),
            {:ok, incident} <- repair_incident(db, assignment, session, call.params[:action]) do
         {execute_assignment_repair(config, db, call, assignment, session, incident)
          |> with_repair_fyi(incident), incident}
@@ -2369,8 +2376,10 @@ defmodule Tightbeam.Gateway do
   # An assignment whose only turn is queued behind a standing park fence has
   # nothing to repair: the turn starts when the fence lifts. Every action gets
   # the same answer, whether or not the incident links the assignment.
-  defp refuse_held(db, assignment) do
-    case HarnessHealth.Hold.for_assignment(db, assignment.id) do
+  defp refuse_held(config, db, assignment) do
+    accounts_enabled = Map.get(config, :provider_accounts_enabled, false)
+
+    case HarnessHealth.Hold.for_assignment(db, assignment.id, accounts_enabled) do
       nil ->
         :ok
 
@@ -3745,7 +3754,7 @@ defmodule Tightbeam.Gateway do
     with true <- HarnessSwitchContext.supported_compactor_route?(compactor),
          harness <- compactor.harness,
          model when is_binary(model) <- compactor.model,
-         key <- {harness.id(), "shared", host},
+         key <- {harness.id(), Map.get(compactor, :account_slot, "shared"), host},
          {:ok, adapter, _generation} <- compactor_checkout(coordinator, key, deadline) do
       selected_model =
         Model.new(model,
@@ -4290,9 +4299,9 @@ defmodule Tightbeam.Gateway do
       end
 
       outcome =
-        with :ok <- stage(:checkout, admit_turn_route(db, session, turn)),
+        with :ok <- stage(:checkout, admit_claimed_turn_route(db, session, turn)),
              {:ok, adapter, generation} <-
-               stage(:checkout, checkout_adapter(session, config)),
+               stage(:checkout, checkout_adapter(session, config, turn)),
              {:ok,
               %{
                 harness_session_id: harness_session_id,
@@ -4326,7 +4335,7 @@ defmodule Tightbeam.Gateway do
                               identity_render_contract: current.identity_render_contract,
                               identity_guidance_digest: current.identity_guidance_digest
                           },
-                          turn.seq
+                          turn
                         ) do
                      {:ok, selected} ->
                        {:ok,
@@ -4409,8 +4418,11 @@ defmodule Tightbeam.Gateway do
             )
 
             health_publication =
-              unless refused?,
-                do: HarnessHealth.resolve_normal_turn_in_txn(txn, active_session, turn)
+              unless refused? do
+                HarnessHealth.resolve_normal_turn_in_txn(txn, active_session, turn,
+                  provider_accounts_enabled: Map.get(config, :provider_accounts_enabled, false)
+                )
+              end
 
             fn ->
               Enum.each(replies, &publish_message(db, turn.session_key, &1))
@@ -4475,6 +4487,15 @@ defmodule Tightbeam.Gateway do
 
             prewrite_evidence =
               Tightbeam.NoticeSubmission.prewrite_evidence(failed_stage, raw_reason)
+
+            typed_account_auth? =
+              Map.get(config, :provider_accounts_enabled, false) and
+                is_binary(turn[:account_id]) and
+                HarnessHealth.typed_account_auth_rejection?(raw_reason)
+
+            confirmed_account_auth? =
+              typed_account_auth? and failed_stage in [:checkout, :session] and
+                Tightbeam.Credentials.confirm_claimed_account_rejection?(config, turn)
 
             reason = turn_failure_reason(reason, classified_reason, active_session)
 
@@ -4582,7 +4603,9 @@ defmodule Tightbeam.Gateway do
                 active_session,
                 turn,
                 failed_stage,
-                assessment
+                assessment,
+                confirmed_account_auth: confirmed_account_auth?,
+                provider_accounts_enabled: Map.get(config, :provider_accounts_enabled, false)
               )
             end
 
@@ -5263,10 +5286,25 @@ defmodule Tightbeam.Gateway do
     end
   end
 
-  defp checkout_adapter(session, config) do
+  defp admit_claimed_turn_route(_db, _session, %{account_slot: "acct_" <> _}), do: :ok
+  defp admit_claimed_turn_route(db, session, turn), do: admit_turn_route(db, session, turn)
+
+  defp checkout_adapter(session, config, turn \\ %{}) do
     coordinator = Map.get(config, :adapter_coordinator, Tightbeam.AdapterCoordinator)
 
-    case adapter_for_session(coordinator, session, true) do
+    checkout =
+      case turn do
+        %{account_slot: "acct_" <> _ = slot} ->
+          AdapterCoordinator.adapter_for_turn(
+            coordinator,
+            {Harness.parse!(session.harness).id(), slot, session.host}
+          )
+
+        _ ->
+          adapter_for_session(coordinator, session, true)
+      end
+
+    case checkout do
       {:ok, adapter, generation} ->
         {:ok, adapter, generation}
 
@@ -5309,8 +5347,8 @@ defmodule Tightbeam.Gateway do
   # A turn uses the selection named on the session once. A refused preference
   # belongs to its caller to investigate; the gateway never advances the role
   # list or picks another harness from a catalog.
-  defp configured_turn_session(config, db, adapter, generation, session, turn_seq) do
-    case harness_session(config, db, adapter, generation, session, turn_seq) do
+  defp configured_turn_session(config, db, adapter, generation, session, turn) do
+    case harness_session(config, db, adapter, generation, session, turn.seq, turn) do
       {:ok, sid} ->
         running =
           case Adapter.current_model_for_turn(adapter, sid) do
@@ -5373,7 +5411,15 @@ defmodule Tightbeam.Gateway do
       )
   end
 
-  defp harness_session(config, db, adapter, generation, session, turn_seq) do
+  defp harness_session(config, db, adapter, generation, session, turn_seq, route \\ %{}) do
+    slot = Map.get(route, :account_slot, "shared")
+    account_id = Map.get(route, :account_id)
+
+    previous_account =
+      account_id && Tightbeam.ProviderAccounts.pointer_account(db, session.session_key)
+
+    changed_account? = is_binary(previous_account) and previous_account != account_id
+
     cwd = Placement.holder_workdir(config, session)
     mcp_servers = mcp_servers_for_archetype(session.archetype)
     harness = Harness.parse!(session.harness).id()
@@ -5384,7 +5430,7 @@ defmodule Tightbeam.Gateway do
           revision = Identity.live_revision!(config.base_dir)
           snapshot = served_snapshot(config, session, harness, revision)
 
-          with_home_pin_lock(harness, session.host, fn ->
+          with_home_pin_lock(harness, session.host, slot, fn ->
             # Pin the shared home to THIS session's model, then session/new,
             # ATOMICALLY per adapter. The harness re-reads its projected home at
             # every session/new (observed live), so pinning the
@@ -5392,7 +5438,8 @@ defmodule Tightbeam.Gateway do
             # acceptance tracks selection, killing accepted-then-dead for spawn.
             # The lock keeps a concurrent session's pin from clobbering ours in
             # the window before the adapter reads the file.
-            pin_home_to_session_model(config, session, harness)
+            pin_home_to_session_model(config, session, harness, slot)
+            residency = running_model_residency(account_id)
 
             with {:ok, sid} <-
                    new_harness_session(
@@ -5403,7 +5450,7 @@ defmodule Tightbeam.Gateway do
                      mcp_servers,
                      snapshot.guidance
                    ) do
-              Org.append_pointer(db, session.session_key, sid, "created")
+              Org.append_pointer(db, session.session_key, sid, "created", residency)
               stamp_session_identity(db, session.session_key, snapshot)
               {:ok, sid}
             end
@@ -5412,11 +5459,19 @@ defmodule Tightbeam.Gateway do
         pointer ->
           # The adapter PROCESS is the authority on residency: stamped
           # generations reset across boots and can spuriously match.
-          case Adapter.knows_session_for_turn?(adapter, pointer.harness_session_id) do
+          case account_residency(adapter, pointer.harness_session_id, changed_account?) do
             true ->
-              case push_known_model_for_turn(adapter, pointer.harness_session_id, session.model) do
-                :ok -> {:ok, pointer.harness_session_id}
-                {:error, _reason} = error -> error
+              sid = pointer.harness_session_id
+
+              with :ok <- push_known_model_for_turn(adapter, sid, session.model),
+                   :ok <-
+                     Tightbeam.ProviderAccounts.record_pointer_account(
+                       db,
+                       session.session_key,
+                       sid,
+                       account_id
+                     ) do
+                {:ok, sid}
               end
 
             false ->
@@ -5424,19 +5479,21 @@ defmodule Tightbeam.Gateway do
 
               snapshot = served_snapshot(config, session, harness, revision)
 
-              with_home_pin_lock(harness, session.host, fn ->
+              with_home_pin_lock(harness, session.host, slot, fn ->
                 # Same atomic [pin -> provision] as the fresh-session branch;
                 # session/load also re-reads the projected home, so the resumed
                 # session's model is offered and accepted rather than dying on an
                 # org-default pin. Held across the load (and its new-session
                 # fallback) so no concurrent session re-pins the shared home mid
                 # provision.
-                pin_home_to_session_model(config, session, harness)
+                pin_home_to_session_model(config, session, harness, slot)
 
                 AdapterCoordinator.with_load_slot(
                   Tightbeam.AdapterCoordinator,
                   session.host,
                   fn ->
+                    residency = running_model_residency(account_id)
+
                     loaded =
                       Adapter.load_session_for_turn(
                         adapter,
@@ -5455,7 +5512,8 @@ defmodule Tightbeam.Gateway do
                           db,
                           session.session_key,
                           pointer.harness_session_id,
-                          "loaded"
+                          "loaded",
+                          residency
                         )
 
                         stamp_session_identity(db, session.session_key, snapshot)
@@ -5480,6 +5538,9 @@ defmodule Tightbeam.Gateway do
                       {:error, _reason} when harness == :antigravity ->
                         loaded
 
+                      {:error, _reason} when changed_account? or slot != "shared" ->
+                        loaded
+
                       {:error, lost} ->
                         # Spec §pointer chain: reason "fallback" — the harness lost
                         # the session; start fresh, on the record, model context
@@ -5501,7 +5562,7 @@ defmodule Tightbeam.Gateway do
                                  mcp_servers,
                                  snapshot.guidance
                                ) do
-                          Org.append_pointer(db, session.session_key, sid, "fallback")
+                          Org.append_pointer(db, session.session_key, sid, "fallback", residency)
                           stamp_session_identity(db, session.session_key, snapshot)
 
                           append_session_restart_marker(
@@ -5523,7 +5584,9 @@ defmodule Tightbeam.Gateway do
           end
       end
 
-    case enrich_adapter_unavailable(config, result, adapter_key(session), generation) do
+    key = if slot == "shared", do: adapter_key(session), else: {harness, slot, session.host}
+
+    case enrich_adapter_unavailable(config, result, key, generation) do
       {:ok, sid} ->
         if is_integer(turn_seq), do: :ok = Ledger.stamp_adapter(db, turn_seq, generation)
         {:ok, sid}
@@ -5532,6 +5595,11 @@ defmodule Tightbeam.Gateway do
         error
     end
   end
+
+  defp running_model_residency(nil), do: nil
+
+  defp running_model_residency(account_id),
+    do: {account_id, Tightbeam.RunningModel.observation_stamp()}
 
   # Re-pin the shared {harness, host} home to the session's resolved model so the
   # harness adapter offers and accepts it at the next session/new or session/load
@@ -5544,12 +5612,25 @@ defmodule Tightbeam.Gateway do
   # byte-for-byte). A nil session model falls back to the org default, matching
   # adapter cold-boot. WHICH file the pin lands in and how the model is spelled
   # there stays the harness's business (Harness.reconcile_home/3).
-  defp pin_home_to_session_model(config, session, harness) do
+  defp account_residency(adapter, sid, changed_account?) do
+    case Adapter.knows_session_for_turn?(adapter, sid) do
+      true when changed_account? ->
+        case Adapter.close_session(adapter, sid) do
+          :ok -> false
+          {:error, _reason} = error -> error
+        end
+
+      residency ->
+        residency
+    end
+  end
+
+  defp pin_home_to_session_model(config, session, harness, slot \\ "shared") do
     deliver_opts = if config[:sh], do: [sh: config.sh], else: []
 
     Placement.deliver_home(
       config,
-      {harness, "shared", session.host},
+      {harness, slot, session.host},
       Keyword.put(deliver_opts, :model, session.model)
     )
   end
@@ -7154,24 +7235,115 @@ defmodule Tightbeam.Gateway do
   defp apply_failure_text(%{"message" => message}) when is_binary(message), do: message
   defp apply_failure_text(reason), do: inspect(reason)
 
-  defp onboard_antigravity_result(config, params) do
+  defp accounts_result(config, db, %{action: action, account_id: id} = params)
+       when is_binary(id) and id != "" do
+    alias Tightbeam.ProviderAccounts
+
+    if Map.get(config, :provider_accounts_enabled, false) do
+      result =
+        case action do
+          "rename" ->
+            if is_binary(params[:label]),
+              do: ProviderAccounts.rename(db, id, params[:label]),
+              else: {:error, :invalid_account_label}
+
+          "enable" ->
+            ProviderAccounts.set_enabled(db, id, true)
+
+          "disable" ->
+            ProviderAccounts.set_enabled(db, id, false)
+
+          "remove" ->
+            Tightbeam.Credentials.remove_account(
+              config,
+              id,
+              Map.get(params, :delete_credential, false)
+            )
+
+          "use" ->
+            use_provider_account(db, id, params[:revision])
+
+          "verify" ->
+            Tightbeam.Credentials.verify_account(config, ProviderAccounts.get(db, id))
+
+          _ ->
+            {:error, :invalid_account_action}
+        end
+
+      case result do
+        {:ok, {:error, reason}} ->
+          %{code: to_string(reason), message: Atom.to_string(reason) |> String.replace("_", " ")}
+
+        {:error, reason} when is_atom(reason) ->
+          %{code: to_string(reason), message: Atom.to_string(reason) |> String.replace("_", " ")}
+
+        {:error, _reason} ->
+          %{code: "account_operation_failed", message: "account operation failed"}
+
+        {:ok, _} ->
+          %{account: Tightbeam.StateResources.provider_account(ProviderAccounts.get(db, id))}
+
+        {:verified, result} ->
+          %{account_id: id, verification: result}
+      end
+    else
+      %{code: "provider_accounts_disabled", message: "provider account operations are disabled"}
+    end
+  end
+
+  defp accounts_result(_config, _db, _params),
+    do: %{code: "invalid_message", message: "account operation requires an account ID"}
+
+  defp use_provider_account(db, id, revision) when is_integer(revision) and revision >= 0,
+    do: Tightbeam.ProviderAccounts.use_account(db, id, revision)
+
+  defp use_provider_account(db, id, nil) do
+    alias Tightbeam.ProviderAccounts
+
+    case ProviderAccounts.get(db, id) do
+      %{"harness" => harness, "host" => host} ->
+        serving = ProviderAccounts.serving(db, harness, host)
+        ProviderAccounts.use_account(db, id, if(serving, do: serving["revision"], else: 0))
+
+      nil ->
+        {:error, :unknown_account}
+    end
+  end
+
+  defp use_provider_account(_db, _id, _revision), do: {:error, :invalid_serving_revision}
+
+  defp onboard_result(config, %{params: params} = call)
+       when is_map_key(params, :account) or is_map_key(params, :label) do
+    db = gateway_db(config)
     machine = params[:machine] || Placement.local_host_name()
 
-    with true <-
-           params[:phase] == "begin" and params[:kind] == "subscription" and
-             is_nil(params[:source]),
-         {:ok, target} <- Placement.account_target(config, machine),
-         {:ok, result} <- Tightbeam.Harness.Antigravity.native_onboarding(target) do
-      Map.put(result, :machine, machine)
+    with true <- Map.get(config, :provider_accounts_enabled, false),
+         {provider, ceremony} when provider in [:openai, :anthropic] <-
+           Harness.onboarding_provider(params[:provider]),
+         {:ok, :subscription} <- Harness.onboarding_kind(ceremony, params[:kind]),
+         {:ok, source} <-
+           Harness.onboarding_source(ceremony, params[:phase], :subscription, params[:source]),
+         true <- source in [:interactive, :native_cli],
+         true <- Map.has_key?(Placement.hosts(config.base_dir, db), machine) do
+      phase = params[:phase]
+      server = Tightbeam.Credentials.server(machine)
+
+      account_onboard_phase(
+        config,
+        db,
+        server,
+        machine,
+        provider,
+        phase,
+        Map.put(params, :onboarding_mode, onboarding_mode(source))
+      )
+      |> with_owner_user_id(phase, db, call)
     else
-      false ->
-        %{code: "invalid_message", message: "Antigravity uses its native terminal sign-in."}
-
-      {:error, :unknown_host} ->
-        %{code: "unknown_host", message: "unknown onboarding machine"}
-
-      {:error, denial} ->
-        denial
+      _ ->
+        %{
+          code: "invalid_message",
+          message: "account-specific onboarding is unavailable for this request"
+        }
     end
   end
 
@@ -7245,30 +7417,157 @@ defmodule Tightbeam.Gateway do
     end
   end
 
+  defp onboard_antigravity_result(config, params) do
+    machine = params[:machine] || Placement.local_host_name()
+
+    with true <-
+           params[:phase] == "begin" and params[:kind] == "subscription" and
+             is_nil(params[:source]),
+         {:ok, target} <- Placement.account_target(config, machine),
+         {:ok, result} <- Tightbeam.Harness.Antigravity.native_onboarding(target) do
+      Map.put(result, :machine, machine)
+    else
+      false ->
+        %{code: "invalid_message", message: "Antigravity uses its native terminal sign-in."}
+
+      {:error, :unknown_host} ->
+        %{code: "unknown_host", message: "unknown onboarding machine"}
+
+      {:error, denial} ->
+        denial
+    end
+  end
+
+  defp account_onboard_phase(config, db, server, machine, provider, "begin", params) do
+    provider_atom = provider
+    harness = Tightbeam.Credentials.account_harness(provider_atom)
+
+    with {:ok, mode} <- begin_onboarding_mode(config, machine, params.onboarding_mode),
+         {:ok, account} <-
+           Tightbeam.ProviderAccounts.onboarding_target(
+             db,
+             machine,
+             Atom.to_string(provider),
+             harness,
+             params[:account],
+             params[:label]
+           ),
+         {:ok, stage} <-
+           onboarding_stage(
+             Tightbeam.Credentials.begin_account_onboard(provider_atom, account, server, mode)
+           ) do
+      Map.merge(stage, %{
+        provider: provider_atom,
+        kind: "subscription",
+        status: "ready",
+        lease_ttl_ms: config.onboarding_lease_ms,
+        account_id: account["id"]
+      })
+    else
+      {:error, reason} -> onboard_failed(inspect(reason), reason, provider_atom, machine, "begin")
+    end
+  end
+
+  defp account_onboard_phase(config, _db, server, machine, provider, phase, params)
+       when phase in ["finish", "cancel"] do
+    provider_atom = provider
+
+    result =
+      case params do
+        %{account: "acct_" <> _ = id, lease_id: lease_id} when is_binary(lease_id) ->
+          if phase == "finish" do
+            Tightbeam.Credentials.finish_account_onboard(
+              provider_atom,
+              id,
+              lease_id,
+              config,
+              server,
+              params.onboarding_mode
+            )
+          else
+            Tightbeam.Credentials.cancel_account_onboard(
+              provider_atom,
+              id,
+              lease_id,
+              server,
+              params.onboarding_mode
+            )
+          end
+
+        _ ->
+          {:error, :onboarding_lease_superseded}
+      end
+
+    case result do
+      {:ok, data} ->
+        Map.merge(data, %{
+          provider: provider_atom,
+          status: "onboarded",
+          account_id: params[:account]
+        })
+
+      :ok ->
+        %{provider: provider_atom, status: "canceled", account_id: params[:account]}
+
+      {:error, reason} ->
+        onboard_failed(inspect(reason), reason, provider_atom, machine, phase)
+    end
+  end
+
+  defp account_onboard_phase(_config, _db, _server, _machine, _provider, _phase, _params),
+    do: %{
+      code: "invalid_message",
+      message: "account-specific onboarding needs begin, finish or cancel"
+    }
+
   defp recheck_rate_limit_after_onboard(
          %{status: "onboarded"} = result,
          config,
          provider,
          machine
        ) do
-    case Tightbeam.HarnessHealth.RecoverySchedule.credential_changed(
-           gateway_db(config),
-           provider,
-           machine
-         ) do
+    db = gateway_db(config)
+
+    {:ok, kind} = Harness.onboarding_kind(nil, result[:credential_kind])
+
+    if not managed_shared_login?(config, db, provider, machine, to_string(kind)) do
+      recheck_legacy_rate_limit(db, provider, machine)
+    end
+
+    result
+  end
+
+  defp recheck_rate_limit_after_onboard(result, _config, _provider, _machine), do: result
+
+  defp managed_shared_login?(config, db, provider, machine, kind)
+       when provider in [:openai, :anthropic] do
+    Map.get(config, :provider_accounts_enabled, false) and
+      match?(
+        %{"kind" => ^kind, "loginState" => "signed_in"},
+        Tightbeam.ProviderAccounts.for_slot(
+          db,
+          machine,
+          Tightbeam.Credentials.account_harness(provider),
+          "shared"
+        )
+      )
+  end
+
+  defp managed_shared_login?(_config, _db, _provider, _machine, _kind), do: false
+
+  defp recheck_legacy_rate_limit(db, provider, machine) do
+    case Tightbeam.HarnessHealth.RecoverySchedule.credential_changed(db, provider, machine) do
       :ok ->
-        result
+        :ok
 
       {:error, reason} ->
         Logger.warning(
           "rate-limit recovery recheck after credential change failed: #{inspect(reason)}"
         )
 
-        result
+        :ok
     end
   end
-
-  defp recheck_rate_limit_after_onboard(result, _config, _provider, _machine), do: result
 
   defp onboard_phase(
          config,
@@ -7500,6 +7799,14 @@ defmodule Tightbeam.Gateway do
 
   defp onboarding_stage({:error, _} = error), do: error
 
+  defp begin_onboarding_mode(config, machine, :native_cli) do
+    with {:ok, executable} <- Tightbeam.Credentials.native_claude_executable(config, machine) do
+      {:ok, {:native_cli, executable}}
+    end
+  end
+
+  defp begin_onboarding_mode(_config, _machine, :staged_file), do: {:ok, :staged_file}
+
   defp onboarding_mode(:native_cli), do: :native_cli
   defp onboarding_mode(_), do: :staged_file
 
@@ -7718,6 +8025,76 @@ defmodule Tightbeam.Gateway do
   end
 
   require Tightbeam.HolderProdConfig
+
+  defp config_result(config, db, %{params: %{setting: "account-switching", action: action} = params})
+       when action in ["get", "set"] do
+    supported =
+      Enum.map([:anthropic, :openai], &Tightbeam.Credentials.account_harness/1)
+
+    selected = if params[:harness], do: [params.harness], else: supported
+
+    cond do
+      not Map.get(config, :provider_accounts_enabled, false) ->
+        %{code: "provider_accounts_disabled", message: "provider account operations are disabled"}
+
+      Enum.any?(selected, &(&1 not in supported)) ->
+        %{code: "invalid_harness", message: "account switching is supported on Claude and Codex"}
+
+      action == "set" and params[:value] not in ["on", "off"] ->
+        %{code: "invalid_value", message: "account switching takes on or off"}
+
+      true ->
+        account_switching_setting(db, selected, action, params[:value])
+    end
+  end
+
+  defp config_result(_config, db, call), do: config_result(db, call)
+
+  defp account_switching_setting(db, harnesses, "get", _) do
+    value =
+      Map.new(harnesses, fn harness ->
+        key = Tightbeam.ProviderAccounts.switching_setting_key(harness)
+        {harness, Org.get_setting(db, key) || "off"}
+      end)
+
+    %{setting: "account-switching", value: value}
+  end
+
+  defp account_switching_setting(db, harnesses, "set", value) do
+    {:ok, changes} =
+      DB.transaction(db, fn txn ->
+        Enum.map(harnesses, fn harness ->
+          key = Tightbeam.ProviderAccounts.switching_setting_key(harness)
+
+          changed? =
+            Tightbeam.ProviderAccounts.set_switching_in_txn(txn, harness, value, true) == :changed
+
+          if changed? do
+            projection = StateResources.query_config(txn, key)
+
+            Tightbeam.Firehose.Publisher.committed_in_txn(txn, "config.updated", projection, %{
+              "key" => key
+            })
+          end
+
+          {harness, changed?}
+        end)
+      end)
+
+    result = %{setting: "account-switching", value: Map.new(harnesses, &{&1, value})}
+
+    warnings =
+      for {harness, true} <- changes, value == "on" do
+        %{
+          code: "provider_agreement",
+          message:
+            "Check your agreement with the #{String.capitalize(harness)} provider " <>
+              "to see whether it allows switching between accounts."
+        }
+      end
+
+    if warnings == [], do: result, else: Map.put(result, :warnings, warnings)
+  end
 
   defp config_result(db, %{params: %{action: "get", setting: "default-archetype"}}) do
     item = StateResources.query_config(db, "default-archetype")
@@ -10434,8 +10811,11 @@ defmodule Tightbeam.Gateway do
   # by session_key and lanes are one-per-session, so they do NOT cover this
   # cross-session shared resource. Only the create/resume-after-loss branches
   # take this lock; the resident-turn common path holds no pin and never blocks.
-  defp with_home_pin_lock(harness, host, fun) do
-    :global.trans({{__MODULE__, :home_pin, harness, host}, self()}, fun)
+  defp with_home_pin_lock(harness, host, fun),
+    do: with_home_pin_lock(harness, host, "shared", fun)
+
+  defp with_home_pin_lock(harness, host, slot, fun) do
+    :global.trans({{__MODULE__, :home_pin, harness, host, slot}, self()}, fun)
   end
 
   defp at_session_turn_boundary(config, session_key, fun) do
