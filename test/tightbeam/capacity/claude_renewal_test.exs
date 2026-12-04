@@ -150,7 +150,7 @@ defmodule Tightbeam.Capacity.ClaudeRenewalTest do
              )
   end
 
-  defp start_service(ctx, before_read \ fn -> :ok end) do
+  defp start_service(ctx, before_read \\ fn -> :ok end) do
     test = self()
 
     start_supervised!(
