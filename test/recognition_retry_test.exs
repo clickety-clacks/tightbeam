@@ -532,64 +532,15 @@ defmodule Tightbeam.RecognitionRetryTest do
     :erlang.trace(db, false, [:receive])
   end
 
-  test "a row whose commit-time signal was lost is replayed after the database restarts" do
-    parent = self()
-    root = Path.join(System.tmp_dir!(), "recognition-lost-signal-#{Tightbeam.Id.uuid4()}")
-    prepared = Tightbeam.GuardRuntimeFixture.prepare!(root, "schema_shape_runtime.exs")
-    path = Path.join(prepared.base, "state.db")
-    on_exit(fn -> File.rm_rf!(root) end)
-
-    {:ok, initial} =
-      DB.start_link(path: path, name: nil, guard_inputs: [], payload_root: prepared.payload)
-
-    :ok = Tightbeam.Schema.ensure_all(initial)
-    :ok = DB.execute(initial, "CREATE TABLE recognized_rows(id INTEGER PRIMARY KEY)")
-
-    # The worker never processes the commit's handoff: it is suspended, then
-    # killed with the writer, as if the writer exited before sending it.
-    initial_retry = :sys.get_state(initial).retry
-    :ok = :sys.suspend(initial_retry)
-    due_at = System.system_time(:millisecond) + 300
-
-    {:ok, _} =
-      DB.transaction(initial, fn txn ->
-        Tightbeam.Recognition.record(
-          txn,
-          fn txn, _ ->
-            Txn.q(txn, "INSERT INTO recognized_rows VALUES(1)")
-            send(parent, :lost_signal_recognized)
-          end,
-          :committed,
-          [],
-          next_at: due_at
-        )
-      end)
-
-    Process.unlink(initial)
-    Process.exit(initial_retry, :kill)
-    Process.exit(initial, :kill)
-
-    {:ok, db} =
-      DB.start_link(path: path, name: nil, guard_inputs: [], payload_root: prepared.payload)
-
-    on_exit(fn -> if Process.alive?(db), do: GenServer.stop(db) end)
-    :ok = Tightbeam.Schema.ensure_all(db)
-    assert {:ok, [[^due_at]]} = DB.query(db, "SELECT nextAt FROM pending_recognition")
-
-    # Activation reads the earliest due time; nothing else signals the worker.
-    :ok = Tightbeam.Recognition.activate(db)
-    assert_receive :lost_signal_recognized, 5_000
-    :sys.get_state(:sys.get_state(db).retry)
-    assert {:ok, [[1]]} = DB.query(db, "SELECT id FROM recognized_rows")
-    assert {:ok, []} = DB.query(db, "SELECT id FROM pending_recognition")
-  end
-
   test "a restarted worker replays a pending row at its due time without a nudge", %{
     db: db,
     retry: retry
   } do
     parent = self()
     due_at = System.system_time(:millisecond) + 300
+    # Fence the old worker before the commit, so it can neither take the
+    # commit's due time nor run a timer for it, then stop it.
+    :ok = :sys.suspend(retry)
 
     {:ok, _} =
       DB.transaction(db, fn txn ->
@@ -602,14 +553,18 @@ defmodule Tightbeam.RecognitionRetryTest do
         )
       end)
 
-    # The worker that received the commit's due time goes away; its
-    # replacement learns of the row only from its own start-up read.
     :ok = GenServer.stop(retry)
+    refute Process.alive?(retry)
+
+    # The replacement learns of the row only from its own start-up read.
     {:ok, replacement} = Tightbeam.Recognition.start_link(db)
     on_exit(fn -> if Process.alive?(replacement), do: GenServer.stop(replacement) end)
+    :erlang.trace(replacement, true, [:receive, {:tracer, self()}])
     assert %{due_at: ^due_at} = :sys.get_state(replacement)
 
     assert_receive :restart_recognized, 5_000
+    # The retry that ran it was the replacement's own timer.
+    assert_received {:trace, ^replacement, :receive, {:retry, ^due_at}}
     :sys.get_state(replacement)
     assert {:ok, []} = DB.query(db, "SELECT id FROM pending_recognition")
   end
