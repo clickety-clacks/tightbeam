@@ -3245,7 +3245,14 @@ defmodule Tightbeam.Wakes do
                input
              ) do
           :not_applicable ->
-            schedule_legacy_rule_notice_in_txn(txn, call, {name, resolved, input, occurrence})
+            Tightbeam.RowReactions.Notice.schedule_compatibility_rule_in_txn(
+              txn,
+              name,
+              call,
+              resolved,
+              input,
+              occurrence
+            )
 
           {:handled, wake} ->
             wake
@@ -3260,17 +3267,6 @@ defmodule Tightbeam.Wakes do
           Map.put(input, :filing_rule, RuleRuntime.source_selector(rule))
         )
     end
-  end
-
-  defp schedule_legacy_rule_notice_in_txn(txn, call, {name, resolved, input, occurrence}) do
-    Tightbeam.RowReactions.Notice.schedule_compatibility_rule_in_txn(
-      txn,
-      name,
-      call,
-      resolved,
-      input,
-      occurrence
-    )
   end
 
   defp principal_session({:session, session_key}), do: session_key
