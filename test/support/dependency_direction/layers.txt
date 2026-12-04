@@ -276,3 +276,4 @@ wire Tightbeam.Wire.Router
 wire Tightbeam.Wire.Socket
 composition Tightbeam.Application
 composition Tightbeam.Boot
+composition Tightbeam.Delivery.AdmissionEffects

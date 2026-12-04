@@ -3839,7 +3839,7 @@ defmodule Tightbeam.HarnessHealth do
       [[owner]] = Txn.q(txn, "SELECT ownerUserId FROM sessions WHERE sessionKey=?1", [target_ref])
 
       delivery =
-        Gateway.deliver_prompt_in_txn(
+        Tightbeam.Delivery.deliver_prompt_in_txn(
           txn,
           target_ref,
           "process:tightbeam",

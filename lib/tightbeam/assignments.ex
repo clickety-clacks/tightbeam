@@ -1785,7 +1785,7 @@ defmodule Tightbeam.Assignments do
                   prompt = "[assignment: #{assignment.id}]\n\n" <> call.params.brief
 
                   delivery =
-                    Tightbeam.Gateway.deliver_prompt_in_txn(
+                    Tightbeam.Delivery.deliver_prompt_in_txn(
                       txn,
                       assignment.holderKey,
                       call.origin,

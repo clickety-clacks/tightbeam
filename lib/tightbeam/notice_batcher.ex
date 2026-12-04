@@ -1163,7 +1163,7 @@ defmodule Tightbeam.NoticeBatcher do
       "rule=#{@rule} batchId=#{batch_id} members=#{length(rows)} trigger=session-readiness"
     )
 
-    case Gateway.deliver_prompt_in_txn(
+    case Tightbeam.Delivery.deliver_prompt_in_txn(
            txn,
            target,
            carrier.origin,

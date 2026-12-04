@@ -79,6 +79,7 @@ config :tightbeam, :db_owner_adapters,
   owner_registrations: [Tightbeam.DispatchAudit, Tightbeam.Recognition, Tightbeam.FilingRemedy]
 
 config :tightbeam, :db_admission_adapter, Tightbeam.LiveBaseAdmission
+config :tightbeam, :delivery_admission_adapter, Tightbeam.Delivery.AdmissionEffects
 
 if config_env() == :test do
   import_config "test.exs"

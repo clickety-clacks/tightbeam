@@ -7459,7 +7459,7 @@ defmodule Tightbeam.Wakes do
               if batchable? do
                 :staged
               else
-                Gateway.deliver_prompt_in_txn(
+                Tightbeam.Delivery.deliver_prompt_in_txn(
                   txn,
                   wake.session_key,
                   wake.origin,
@@ -8038,7 +8038,7 @@ defmodule Tightbeam.Wakes do
             :staged
 
           true ->
-            Gateway.deliver_prompt_in_txn(
+            Tightbeam.Delivery.deliver_prompt_in_txn(
               txn,
               wake.session_key,
               wake.origin,
