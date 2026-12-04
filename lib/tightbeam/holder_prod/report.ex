@@ -30,7 +30,8 @@ defmodule Tightbeam.HolderProd.Report do
   defp invalid_window do
     %{
       code: "invalid",
-      message: "report needs an increasing since/until window of at most 7 days (Unix milliseconds)"
+      message:
+        "report needs an increasing since/until window of at most 7 days (Unix milliseconds)"
     }
   end
 
@@ -40,11 +41,12 @@ defmodule Tightbeam.HolderProd.Report do
   @prods """
   WITH delivered AS MATERIALIZED (
     SELECT n.id, n.assignmentId, n.holderKey, n.repeatNumber, n.episodeId,
-           w.wakeId, w.firedAt, w.deliveredTurnSeq, w.work_item_id,
+           w.wakeId, w.firedAt, w.deliveredTurnSeq, a.workItemId AS work_item_id,
            LEAD(w.firedAt) OVER (
              PARTITION BY n.assignmentId,n.holderKey ORDER BY w.firedAt,n.id
            ) AS nextProdAt
-    FROM wakes w JOIN assignment_holder_prod_attempts n ON n.wakeId=w.wakeId
+    FROM wakes w JOIN holder_prod_attempt_history n ON n.wakeId=w.wakeId
+    JOIN assignments a ON a.id=n.assignmentId
     WHERE w.firedAt>=?1 AND w.firedAt<?2 AND w.deliveredTurnSeq IS NOT NULL
       AND w.origin='process:tightbeam'
       AND substr(w.obligationRef,1,#{byte_size(@marker)})='#{@marker}'
@@ -122,6 +124,7 @@ defmodule Tightbeam.HolderProd.Report do
       )
 
     by_assignment = Enum.frequencies_by(prods, & &1.assignmentId)
+    deliveries = Enum.uniq_by(prods, & &1.wakeId)
 
     %{
       since: since,
@@ -129,14 +132,18 @@ defmodule Tightbeam.HolderProd.Report do
       settings: HolderProdConfig.effective(txn),
       prods: prods,
       noise: %{
-        delivered: length(prods),
+        delivered: length(deliveries),
         wouldSend: would_send,
-        perHour: Enum.frequencies_by(prods, &Integer.to_string(div(&1.deliveredAt, @hour_ms) * @hour_ms)),
-        perHolder: Enum.frequencies_by(prods, & &1.holderSessionKey),
+        perHour:
+          Enum.frequencies_by(
+            deliveries,
+            &Integer.to_string(div(&1.deliveredAt, @hour_ms) * @hour_ms)
+          ),
+        perHolder: Enum.frequencies_by(deliveries, & &1.holderSessionKey),
         repeatedAssignments: Map.filter(by_assignment, fn {_id, count} -> count > 1 end),
         repeatProdsInWindow: length(prods) - map_size(by_assignment),
-        holderActiveAtDelivery: Enum.count(prods, & &1.activeTurnAtDelivery),
-        holderWithRecentProgress: Enum.count(prods, & &1.recentProgressAtDelivery),
+        holderActiveAtDelivery: Enum.count(deliveries, & &1.activeTurnAtDelivery),
+        holderWithRecentProgress: Enum.count(deliveries, & &1.recentProgressAtDelivery),
         recentProgressWindowMs: @recent_ms
       },
       cost: %{scans: scans}

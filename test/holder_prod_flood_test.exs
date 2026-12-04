@@ -86,7 +86,7 @@ defmodule Tightbeam.HolderProdFloodTest do
     rows =
       query!(db, """
       SELECT n.assignmentId, s.host, n.repeatNumber, w.firedAt
-      FROM assignment_holder_prod_attempts n
+      FROM holder_prod_attempt_history n
       JOIN wakes w ON w.wakeId=n.wakeId
       JOIN sessions s ON s.sessionKey=n.holderKey
       WHERE w.deliveredTurnSeq IS NOT NULL
@@ -99,10 +99,19 @@ defmodule Tightbeam.HolderProdFloodTest do
              WHERE assignmentId NOT LIKE 'fixture-possible-%'
              """)
 
+    deliveries =
+      query!(db, """
+      SELECT w.firedAt,s.host,n.repeatNumber
+      FROM assignment_holder_prod_attempts n
+      JOIN wakes w ON w.wakeId=n.wakeId
+      JOIN sessions s ON s.sessionKey=n.holderKey
+      WHERE w.deliveredTurnSeq IS NOT NULL
+      """)
+
     peak_hour =
-      rows
-      |> Enum.map(fn [_, _, _, sent] ->
-        Enum.count(rows, fn [_, _, _, other] -> sent - @hour < other and other <= sent end)
+      deliveries
+      |> Enum.map(fn [sent, _, _] ->
+        Enum.count(deliveries, fn [other, _, _] -> sent - @hour < other and other <= sent end)
       end)
       |> Enum.max()
 
@@ -113,10 +122,10 @@ defmodule Tightbeam.HolderProdFloodTest do
     assert during_outage == 0
 
     first_hour_after_recovery =
-      Enum.filter(rows, fn [_, _, _, sent] -> restored <= sent and sent < restored + @hour end)
+      Enum.filter(deliveries, fn [sent, _, _] -> restored <= sent and sent < restored + @hour end)
 
     assert length(first_hour_after_recovery) == @cap
-    assert Enum.all?(first_hour_after_recovery, &match?([_, "fixture-fenced", 0, _], &1))
+    assert Enum.all?(first_hour_after_recovery, &match?([_, "fixture-fenced", 0], &1))
     assert length(Enum.filter(affected_rows, &match?([_, _, 0, _], &1))) == 60
 
     {first, repeats} = Enum.split_with(rows, &match?([_, _, 0, _], &1))

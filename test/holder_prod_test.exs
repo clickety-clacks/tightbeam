@@ -256,8 +256,8 @@ defmodule Tightbeam.HolderProdTest do
     assert since == ctx.opened
     assert is_binary(episode)
     prompt = Wakes.get(ctx.db, wake_id).prompt
-    assert prompt =~ "Your assignment #{@assignment} has been quiet for at least"
-    assert prompt =~ "record a wait now"
+    assert prompt =~ "Assignment #{@assignment}: fixture work"
+    assert prompt =~ "record a wait naming that assignment"
     assert prompt =~ "Saying you are waiting without recording a wait does not count"
     assert prompt =~ "you will be prodded again"
 
@@ -303,7 +303,7 @@ defmodule Tightbeam.HolderProdTest do
         verb: "work-item-create",
         principal: {:session, "holder"},
         origin: "session:holder",
-        params: %{title: "Separate item waiting on an event"}
+        params: %{title: "Item waiting on an event"}
       })
 
     handlers["work-item-update"].(%{
@@ -326,6 +326,8 @@ defmodule Tightbeam.HolderProdTest do
                  wait_reason: "Waiting on a different item"
                }
              })
+
+    sql!(ctx.db, "UPDATE assignments SET workItemId=?1 WHERE id=?2", [item.id, @assignment])
 
     sweep(ctx.db, ctx.opened + @quiet - 1)
     assert notices(ctx.db) == []
@@ -378,6 +380,132 @@ defmodule Tightbeam.HolderProdTest do
         assert [[_, "holder", "pending"]] = notices(ctx.db)
       end
     end
+  end
+
+  test "one holder prod bundles due assignments and meters the shared wake once", ctx do
+    :ok = Org.put_setting(ctx.db, "holder-prod-hourly-cap", "1")
+
+    sql!(
+      ctx.db,
+      """
+      INSERT INTO assignments(id,subject,holderKey,openedBySession,openedAt,state)
+      VALUES ('asg_second','second assignment title','holder','other',?1,'open')
+      """,
+      [ctx.opened]
+    )
+
+    at = ctx.opened + @quiet
+    sweep(ctx.db, at)
+    assert [[wake_id, "holder", "pending"]] = notices(ctx.db)
+    prompt = Wakes.get(ctx.db, wake_id).prompt
+
+    for {id, title} <- [{@assignment, "fixture work"}, {"asg_second", "second assignment title"}] do
+      assert prompt =~ "Assignment #{id}: #{title}"
+      assert prompt =~ "--session 'holder' --assignment #{id}"
+      assert %{wakeId: ^wake_id, repeatNumber: 0} = HolderProd.evidence(ctx.db, id, "holder")
+    end
+
+    assert prompt =~ "A wait that already fired must be re-armed"
+    assert [[1]] = sql!(ctx.db, "SELECT COUNT(*) FROM assignment_holder_prod_attempts")
+    assert [[2]] = sql!(ctx.db, "SELECT COUNT(*) FROM holder_prod_attempt_history")
+
+    sweep(ctx.db, at + @quiet)
+    assert [[^wake_id, "holder", "pending"]] = notices(ctx.db)
+
+    start_supervised!({ConnRegistry, name: :holder_prod_test_registry})
+    start_supervised!({LaneStub, :holder_prod_test_lane})
+    scheduler = start_scheduler(ctx.db)
+    assert :ok = Wakes.fire_due(scheduler)
+    sent = Wakes.get(ctx.db, wake_id).fired_at
+    finish_prod(ctx.db, wake_id)
+
+    report = Tightbeam.HolderProd.Report.read(ctx.db, sent - 1, sent + 1, sent + 1)
+    assert report.noise.delivered == 1
+    assert Enum.sort(Enum.map(report.prods, & &1.assignmentId)) == [@assignment, "asg_second"]
+
+    sweep(ctx.db, sent + 2 * @quiet + 1)
+    assert [[^wake_id, "holder", "fired"], [next_wake, "holder", "pending"]] = notices(ctx.db)
+
+    for id <- [@assignment, "asg_second"] do
+      assert %{wakeId: ^next_wake, repeatNumber: 1} = HolderProd.evidence(ctx.db, id, "holder")
+    end
+  end
+
+  test "a member's recorded wait cancels a stale bundle and preserves other work", ctx do
+    sql!(
+      ctx.db,
+      """
+      INSERT INTO assignments(id,subject,holderKey,openedBySession,openedAt,state)
+      VALUES ('asg_aaa','second assignment title','holder','other',?1,'open')
+      """,
+      [ctx.opened]
+    )
+
+    at = ctx.opened + @quiet
+    sweep(ctx.db, at)
+    assert [[wake_id, "holder", "pending"]] = notices(ctx.db)
+    wake = Wakes.get(ctx.db, wake_id)
+    record_wait(ctx.db, "holder", "holder", at + @quiet, :fact)
+
+    assert {:ok, false} =
+             DB.transaction(ctx.db, fn txn -> HolderProd.prepare_in_txn(txn, wake, at) end)
+
+    sweep(ctx.db, at)
+    assert [[^wake_id, "holder", "canceled"], [next_wake, "holder", "pending"]] = notices(ctx.db)
+    prompt = Wakes.get(ctx.db, next_wake).prompt
+    assert prompt =~ "Assignment asg_aaa:"
+    refute prompt =~ "Assignment #{@assignment}:"
+  end
+
+  test "a work-item wait covers only that item's assignments", ctx do
+    handlers = Gateway.handlers(%{db: ctx.db})
+
+    item =
+      handlers["work-item-create"].(%{
+        verb: "work-item-create",
+        principal: {:session, "holder"},
+        origin: "session:holder",
+        params: %{title: "Scoped waiting item"}
+      })
+
+    handlers["work-item-update"].(%{
+      verb: "work-item-update",
+      principal: {:session, "holder"},
+      origin: "session:holder",
+      params: %{work_item_id: item.id, delivery_owner_session_key: "holder"}
+    })
+
+    sql!(
+      ctx.db,
+      """
+      INSERT INTO assignments(id,subject,holderKey,openedBySession,openedAt,state)
+      VALUES ('asg_unrelated','unrelated assignment title','holder','other',?1,'open')
+      """,
+      [ctx.opened]
+    )
+
+    assert %{wait: %{active: true}} =
+             handlers["work-item-wait"].(%{
+               verb: "work-item-wait",
+               principal: {:session, "holder"},
+               origin: "session:holder",
+               params: %{
+                 work_item_id: item.id,
+                 condition_kind: "upstream-ready",
+                 condition_scope: "dependency",
+                 after_ms: 12 * @quiet,
+                 wait_reason: "Waiting for this item's dependency"
+               }
+             })
+
+    sql!(ctx.db, "UPDATE assignments SET workItemId=?1 WHERE id=?2", [item.id, @assignment])
+
+    sweep(ctx.db, ctx.opened + @quiet)
+    assert [[wake_id, "holder", "pending"]] = notices(ctx.db)
+    prompt = Wakes.get(ctx.db, wake_id).prompt
+    assert prompt =~ "Assignment asg_unrelated: unrelated assignment title"
+    refute prompt =~ "Assignment #{@assignment}:"
+    refute HolderProd.evidence(ctx.db, @assignment, "holder")
   end
 
   test "new fact and timed waits require a reason and read it back after scheduling", ctx do
