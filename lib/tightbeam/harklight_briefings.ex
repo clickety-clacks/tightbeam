@@ -193,7 +193,7 @@ defmodule Tightbeam.HarklightBriefings do
 
   defp prepare_scoped_action(txn, owner, request_id, rule, scope, remaining) do
     cond do
-      other_binding?(txn, request_id, "") ->
+      new_binding_blocked?(txn, request_id, "") ->
         {scoped_entry(request_id, "unresolved", "an existing binding needs exact reconciliation"), false}
 
       remaining == 0 ->
@@ -244,7 +244,7 @@ defmodule Tightbeam.HarklightBriefings do
               _ -> nil
             end
 
-        if is_nil(entry) and other_binding?(txn, request_id, key) do
+        if is_nil(entry) and new_binding_blocked?(txn, request_id, key) do
           scoped_entry(request_id, "unresolved", "this release cannot admit a second binding")
         else
           %{
@@ -461,6 +461,18 @@ defmodule Tightbeam.HarklightBriefings do
         do: {id, wake}
   end
 
+  defp new_binding_blocked?(txn, request_id, key) do
+    other_binding?(txn, request_id, key) and not multi_binding_admission?(txn)
+  end
+
+  defp multi_binding_admission?(txn) do
+    Tightbeam.FeatureFlags.harklight_multi_binding?() and
+      Txn.q(
+        txn,
+        "SELECT 1 FROM supervision_liveness_migrations WHERE migrationId='harklight-briefing-multi-binding/v1'"
+      ) == [[1]]
+  end
+
   defp other_binding?(txn, request_id, key) do
     Txn.q(
       txn,
@@ -527,7 +539,7 @@ defmodule Tightbeam.HarklightBriefings do
            "pending operation cannot be reconciled to this request and session"}
         end
 
-      is_nil(existing) and other_binding?(txn, request_id, key) ->
+      is_nil(existing) and new_binding_blocked?(txn, request_id, key) ->
         {:error, "harklight_briefing_association_unresolved",
          "this release cannot admit a second binding for the request"}
 
@@ -1528,7 +1540,7 @@ defmodule Tightbeam.HarklightBriefings do
        ) do
     Txn.q(
       txn,
-      "INSERT INTO harklight_decision_briefings(requestId,bindingKey,ownerUserId,state,disposition,actorSessionKey,sessionKey,wakeId,sendOpId,handle,senderId,messageId,createdAt,updatedAt) SELECT ?1,?13,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12 WHERE NOT EXISTS (SELECT 1 FROM harklight_decision_briefings WHERE requestId=?1 AND bindingKey<>?13) OR EXISTS (SELECT 1 FROM harklight_decision_briefings WHERE requestId=?1 AND bindingKey=?13) ON CONFLICT(requestId,bindingKey) DO UPDATE SET ownerUserId=excluded.ownerUserId,state=excluded.state,disposition=excluded.disposition,actorSessionKey=COALESCE(excluded.actorSessionKey,harklight_decision_briefings.actorSessionKey),sessionKey=COALESCE(excluded.sessionKey,harklight_decision_briefings.sessionKey),wakeId=COALESCE(excluded.wakeId,harklight_decision_briefings.wakeId),sendOpId=COALESCE(excluded.sendOpId,harklight_decision_briefings.sendOpId),handle=COALESCE(excluded.handle,harklight_decision_briefings.handle),senderId=COALESCE(excluded.senderId,harklight_decision_briefings.senderId),messageId=COALESCE(excluded.messageId,harklight_decision_briefings.messageId),updatedAt=excluded.updatedAt",
+      "INSERT INTO harklight_decision_briefings(requestId,bindingKey,ownerUserId,state,disposition,actorSessionKey,sessionKey,wakeId,sendOpId,handle,senderId,messageId,createdAt,updatedAt) SELECT ?1,?13,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12 WHERE NOT EXISTS (SELECT 1 FROM harklight_decision_briefings WHERE requestId=?1 AND bindingKey<>?13) OR ?14 OR EXISTS (SELECT 1 FROM harklight_decision_briefings WHERE requestId=?1 AND bindingKey=?13) ON CONFLICT(requestId,bindingKey) DO UPDATE SET ownerUserId=excluded.ownerUserId,state=excluded.state,disposition=excluded.disposition,actorSessionKey=COALESCE(excluded.actorSessionKey,harklight_decision_briefings.actorSessionKey),sessionKey=COALESCE(excluded.sessionKey,harklight_decision_briefings.sessionKey),wakeId=COALESCE(excluded.wakeId,harklight_decision_briefings.wakeId),sendOpId=COALESCE(excluded.sendOpId,harklight_decision_briefings.sendOpId),handle=COALESCE(excluded.handle,harklight_decision_briefings.handle),senderId=COALESCE(excluded.senderId,harklight_decision_briefings.senderId),messageId=COALESCE(excluded.messageId,harklight_decision_briefings.messageId),updatedAt=excluded.updatedAt",
       [
         request_id,
         owner_user_id,
@@ -1542,7 +1554,8 @@ defmodule Tightbeam.HarklightBriefings do
         sender,
         message,
         now,
-        key
+        key,
+        key != "legacy" and multi_binding_admission?(txn)
       ]
     )
 
