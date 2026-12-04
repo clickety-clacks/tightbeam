@@ -427,6 +427,9 @@ defmodule Tightbeam.GatewayTest do
 
     def handle_call({:current_model_label, _sid}, _from, state), do: {:reply, nil, state}
 
+    def handle_call({:switchable_models, _sid}, _from, state),
+      do: {:reply, {:error, :model_capability_unavailable}, state}
+
     def handle_call({:knows_session?, sid}, _from, {_parent, models} = state),
       do: {:reply, Map.has_key?(models, sid), state}
 
@@ -466,6 +469,9 @@ defmodule Tightbeam.GatewayTest do
     def init(parent), do: {:ok, parent}
 
     def handle_call({:knows_session?, _sid}, _from, parent), do: {:reply, false, parent}
+
+    def handle_call({:switchable_models, _sid}, _from, parent),
+      do: {:reply, {:error, :model_capability_unavailable}, parent}
 
     def handle_call({:new_candidate_session, _model, _cwd, _mcp, _guidance}, _from, parent) do
       send(parent, :candidate_prepare_attempted)
@@ -10907,6 +10913,8 @@ defmodule Tightbeam.GatewayTest do
   end
 
   test "retained disabled and opaque harness sessions skip switchable model adapter reads", ctx do
+    Archetypes.load!(role_test_base("retained-dormant-status"))
+
     previous = Application.get_env(:tightbeam, :enabled_dormant_harnesses)
     Application.put_env(:tightbeam, :enabled_dormant_harnesses, [])
 
@@ -10971,7 +10979,7 @@ defmodule Tightbeam.GatewayTest do
         owner_user_id: "discovery-test-user",
         display_name: "ready-discovery",
         origin: "user:discovery-test-user",
-        archetype: "coder",
+        archetype: "agentic-engineering.coder",
         host: local,
         harness: "claude",
         provider: "anthropic",
@@ -11015,7 +11023,7 @@ defmodule Tightbeam.GatewayTest do
         owner_user_id: "discovery-test-user",
         display_name: "retired-discovery",
         origin: "user:discovery-test-user",
-        archetype: "coder",
+        archetype: "agentic-engineering.coder",
         host: local,
         harness: "claude",
         provider: "anthropic",
@@ -11054,7 +11062,7 @@ defmodule Tightbeam.GatewayTest do
         owner_user_id: "discovery-test-user",
         display_name: "retired-during-discovery",
         origin: "user:discovery-test-user",
-        archetype: "coder",
+        archetype: "agentic-engineering.coder",
         host: local,
         harness: "claude",
         provider: "anthropic",
