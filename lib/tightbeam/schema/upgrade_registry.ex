@@ -21,7 +21,8 @@ defmodule Tightbeam.Schema.UpgradeRegistry do
     pending_recognition: :format_1,
     harklight_briefing_storage: :request_key,
     command_execution_storage: :missing_objects,
-    harness_process_storage: :missing_objects
+    harness_process_storage: :missing_objects,
+    wake_storage: :missing_objects
   }
   @steps [
     %{
@@ -87,6 +88,19 @@ defmodule Tightbeam.Schema.UpgradeRegistry do
       previous_release:
         {:starts,
          "The previous release recognizes the same tables and indexes and reconciles existing launch and park records."}
+    },
+    %{
+      id: :wake_messages_v1,
+      domain: :wake_storage,
+      domain_reason:
+        "Wake message storage adds empty companion tables without changing wake rows.",
+      predecessor: :missing_objects,
+      target: :wake_messages_v1,
+      phase: :wake_storage,
+      transformation: :install_wake_messages_v1,
+      previous_release:
+        {:starts,
+         "The previous release ignores the new tables and continues to use inline wake payloads while compact writes are off and no compact rows exist."}
     }
   ]
 

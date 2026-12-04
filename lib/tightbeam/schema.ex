@@ -2763,11 +2763,13 @@ defmodule Tightbeam.Schema do
   @harklight_briefing_upgrade_phase :harklight_briefing_storage
   @command_execution_upgrade_phase :command_execution_storage
   @harness_process_upgrade_phase :harness_process_storage
+  @wake_storage_upgrade_phase :wake_storage
   @upgrade_registry Tightbeam.Schema.UpgradeRegistry.assemble!(@legacy_upgrade_edges, [
                       @recognition_upgrade_phase,
                       @harklight_briefing_upgrade_phase,
                       @command_execution_upgrade_phase,
-                      @harness_process_upgrade_phase
+                      @harness_process_upgrade_phase,
+                      @wake_storage_upgrade_phase
                     ])
 
   @doc false
@@ -3009,6 +3011,57 @@ defmodule Tightbeam.Schema do
       {:error, error} ->
         {:error, error}
     end
+  end
+
+  @wake_message_objects [
+    {"table", "wake_messages",
+     """
+     CREATE TABLE IF NOT EXISTS wake_messages (
+       messageId INTEGER PRIMARY KEY,
+       prompt TEXT NOT NULL
+     );
+     """},
+    {"table", "wake_message_links",
+     """
+     CREATE TABLE IF NOT EXISTS wake_message_links (
+       wakeId TEXT NOT NULL PRIMARY KEY REFERENCES wakes(wakeId) ON DELETE CASCADE,
+       messageId INTEGER NOT NULL REFERENCES wake_messages(messageId)
+     );
+     """},
+    {"index", "wake_message_links_message",
+     """
+     CREATE INDEX IF NOT EXISTS wake_message_links_message
+       ON wake_message_links (messageId);
+     """}
+  ]
+
+  @doc false
+  def install_wake_messages_v1(db) do
+    case DB.transaction(db, fn txn ->
+           ddl = Enum.map_join(@wake_message_objects, fn {_type, _name, sql} -> sql end)
+           :ok = Txn.exec(txn, ddl)
+
+           Enum.each(@wake_message_objects, fn {type, name, expected} ->
+             case Txn.q(txn, "SELECT sql FROM sqlite_schema WHERE type=?1 AND name=?2", [
+                    type,
+                    name
+                  ]) do
+               [[actual]] when is_binary(actual) ->
+                 unless same_schema_sql?(actual, expected),
+                   do: incompatible_wake_message_object!(name)
+
+               _ ->
+                 incompatible_wake_message_object!(name)
+             end
+           end)
+         end) do
+      {:ok, :ok} -> :ok
+      {:error, error} -> {:error, error}
+    end
+  end
+
+  defp incompatible_wake_message_object!(name) do
+    raise ShapeError, message: "incompatible_wake_storage: unexpected definition of #{name}"
   end
 
   defp run_storage_steps(db, phase, owner) do
@@ -3350,6 +3403,7 @@ defmodule Tightbeam.Schema do
     :ok = ensure_command_execution_storage(db)
     :ok = Tightbeam.RateLimitReset.ensure_schema(db)
     :ok = Tightbeam.Wakes.ensure_terminal_retry_schema(db)
+    :ok = run_storage_steps(db, @wake_storage_upgrade_phase, __MODULE__)
 
     if provider_accounts_enabled do
       :ok = Tightbeam.ProviderAccounts.ensure_schema(db)
