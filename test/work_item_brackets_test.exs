@@ -1096,6 +1096,13 @@ defmodule Tightbeam.WorkItemBracketsTest do
         end
       end)
 
+    update(ctx, target.id, %{delivery_owner_session_key: "outside-branch"})
+    refute match?({:ok, _}, Dispatch.dispatch(ctx.db, ctx.handlers, call))
+
+    assert {:ok, [[0]]} =
+             DB.query(ctx.db, "SELECT COUNT(*) FROM assignments WHERE workItemId=?1", [target.id])
+
+    update(ctx, target.id, %{delivery_owner_session_key: "holder"})
     :ok = Roles.bind(ctx.db, "reopen-handler", "outside-branch")
     refute match?({:ok, _}, Dispatch.dispatch(ctx.db, ctx.handlers, call))
 
@@ -1141,6 +1148,10 @@ defmodule Tightbeam.WorkItemBracketsTest do
     )
 
     Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    :ok = Tightbeam.FilingRemedy.install_handlers(ctx.db, ctx.handlers)
+    worker = :persistent_term.get({Tightbeam.Recognition, GenServer.whereis(ctx.db)}, nil)
+    if worker, do: :ok = :sys.suspend(worker)
+    on_exit(fn -> if worker && Process.alive?(worker), do: :sys.resume(worker) end)
 
     assert %{ok: true} =
              dispose(ctx, "work-item-icebox", {:user, "carla"}, item.id, %{reason: "wait"})
@@ -1171,8 +1182,38 @@ defmodule Tightbeam.WorkItemBracketsTest do
              ])
 
     assert JSON.decode!(plan)["kind"] == "notice"
+    assert Wakes.get(ctx.db, "w_kind_change").state == "canceled"
 
     assert {:ok, [[0]]} =
+             DB.query(ctx.db, "SELECT COUNT(*) FROM assignments WHERE workItemId=?1", [item.id])
+
+    assert %{ok: true} =
+             dispose(ctx, "work-item-icebox", {:user, "carla"}, item.id, %{reason: "again"})
+
+    assert %{ok: true} = dispose(ctx, "work-item-reopen", {:user, "carla"}, item.id)
+
+    assert {:ok, [[new_action_id, "pending", new_plan]]} =
+             DB.query(
+               ctx.db,
+               "SELECT id,status,plan FROM row_reaction_actions WHERE family='reopen-kind-change' AND id!=?1",
+               [action_id]
+             )
+
+    assert JSON.decode!(new_plan)["kind"] == "assign"
+
+    assert :ok =
+             Tightbeam.RowReactions.Assign.run(ctx.db, new_action_id, 1, %{
+               "actionId" => new_action_id,
+               "org" => "carla",
+               "eventId" => JSON.decode!(new_plan)["source_event_id"]
+             })
+
+    assert {:ok, [["accepted"]]} =
+             DB.query(ctx.db, "SELECT status FROM row_reaction_actions WHERE id=?1", [
+               new_action_id
+             ])
+
+    assert {:ok, [[1]]} =
              DB.query(ctx.db, "SELECT COUNT(*) FROM assignments WHERE workItemId=?1", [item.id])
   end
 
