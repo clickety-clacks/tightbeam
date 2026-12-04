@@ -4237,6 +4237,21 @@ defmodule Tightbeam.WorkItemBracketsTest do
     rule_path = Path.join(ctx.law_base, "identity/rules/captured-state-effects.toml")
 
     File.write!(rule_path, """
+    # This legacy observer deliberately does not constrain the operation. A
+    # direct captured write must never enter its event kind.
+    [[reaction]]
+    name = "capture-legacy-broad"
+    family = "capture-legacy-broad"
+    archetypes = ["*"]
+    events = ["work_item_observation"]
+    when = true
+
+    [[reaction.effects]]
+    slot = "cancel"
+    kind = "cancel_notice"
+    when = true
+    value = { wake_id = "w_legacy_observer_target" }
+
     [[reaction]]
     name = "capture-failed-cancel"
     family = "capture-failed-cancel"
@@ -4279,6 +4294,12 @@ defmodule Tightbeam.WorkItemBracketsTest do
     assert {:ok, [["iceboxed"]]} =
              DB.query(ctx.db, "SELECT state FROM work_items WHERE id=?1", [item.id])
 
+    assert {:ok, [[0]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM row_reaction_actions WHERE family='capture-legacy-broad'"
+             )
+
     assert {:ok, [["pending", error]]} =
              DB.query(
                ctx.db,
@@ -4296,8 +4317,19 @@ defmodule Tightbeam.WorkItemBracketsTest do
     assert JSON.decode!(result)["wake_id"] == "w_captured_good_notice"
     assert Wakes.get(ctx.db, "w_captured_good_notice").state == "pending"
 
-    # The compatible reader retains source and action state with its writer off.
+    # The compatible reader can finish this elected action with its writer off.
     Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, false)
+
+    Wakes.schedule(ctx.db, %{
+      wake_id: "w_missing_capture_target",
+      session_key: "holder",
+      owner_user_id: "carla",
+      origin: "process:tightbeam",
+      prompt: "target now available",
+      due_at: 4_102_444_800_000,
+      sender_scheduled: true
+    })
+
     assert :ok = Tightbeam.RowReactions.recover(ctx.db)
 
     assert {:ok, [[1]]} =
@@ -4307,13 +4339,13 @@ defmodule Tightbeam.WorkItemBracketsTest do
                [item.id]
              )
 
-    assert {:ok, [["pending", retry_error]]} =
+    assert {:ok, [["accepted", nil]]} =
              DB.query(
                ctx.db,
                "SELECT status,lastError FROM row_reaction_actions WHERE family='capture-failed-cancel'"
              )
 
-    assert retry_error =~ "reaction output is missing"
+    assert Wakes.get(ctx.db, "w_missing_capture_target").state == "canceled"
     assert Wakes.get(ctx.db, "w_captured_good_notice").state == "pending"
   end
 
