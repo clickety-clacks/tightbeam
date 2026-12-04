@@ -15181,24 +15181,16 @@ defmodule Tightbeam.GatewayTest do
              root_archetype: "default"
            } = Enum.find(bundles, &(&1.name == "sentinels"))
 
-    assert %{
-             purpose: briefing_purpose,
-             phrases: [],
-             root_archetype: "harklight-decision-briefings.orchestrator"
-           } = Enum.find(bundles, &(&1.name == "harklight-decision-briefings"))
-
     assert %{root_archetype: "uncle-enzo.exec"} = Enum.find(bundles, &(&1.name == "uncle-enzo"))
 
     assert Enum.sort(Enum.map(bundles, & &1.name)) == [
              "agentic-engineering",
-             "harklight-decision-briefings",
              "sentinels",
              "uncle-enzo"
            ]
 
     assert purpose =~ "turn product ideas and bug reports into shipped software"
     assert "I want my code reviewed before it merges." in phrases
-    assert briefing_purpose =~ "configurable investigator"
 
     # The point of phrases is DISCRIMINATION: a phrase another domain's bundle could
     # honestly claim buys nothing. This one could only be a software-engineering bundle.
