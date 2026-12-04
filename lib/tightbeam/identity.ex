@@ -280,30 +280,45 @@ defmodule Tightbeam.Identity do
   end
 
   defp obsolete_briefing_placeholder?(bytes) do
-    case Toml.decode(bytes) do
-      {:ok,
-       %{
-         "rule" => [
-           %{
-             "name" => "harklight-decision-request-briefing",
-             "verb" => "condition",
-             "effect" => "notice",
-             "notice" => %{"target_role" => "CONFIGURE_DECISION_BRIEFING_ROLE"},
-             "deny_when" => conditions
-           }
-         ]
-       } = document}
-      when map_size(document) == 1 and is_list(conditions) ->
-        Enum.any?(conditions, fn condition ->
-          condition == %{
+    with {:ok, %{"rule" => [%{"notice" => %{"prompt" => prompt}} = rule]} = document}
+         when map_size(document) == 1 and is_binary(prompt) <- Toml.decode(bytes) do
+      prompt_hash = Base.encode16(:crypto.hash(:sha256, prompt), case: :lower)
+      # Compare the entire decoded rule. Keep only the historical prompt digest
+      # in production so the retired text does not ship with the cleanup.
+      rule = put_in(rule, ["notice", "prompt"], prompt_hash)
+
+      notice = %{
+        "name" => "harklight-decision-request-briefing",
+        "verb" => "condition",
+        "edges" => ["row-commit"],
+        "effect" => "notice",
+        "text" => "send a filed decision request to its configured briefing consumer",
+        "deny_when" => [
+          %{"fact" => "condition_fact.kind", "op" => "eq", "value" => "decision-request-filed"},
+          %{
             "fact" => "decision_request.addressed_principal",
             "op" => "eq",
             "value" => "user:CONFIGURE_OWNER_ID"
-          }
-        end)
+          },
+          %{"fact" => "condition_fact.matches", "op" => "eq", "value" => true}
+        ],
+        "notice" => %{
+          "target_role" => "CONFIGURE_DECISION_BRIEFING_ROLE",
+          "prompt" => "1c98e1da0fbe16f1d8dbaeb90e3887bf2e238d4e90095910a8d30a3b818e3dd1"
+        }
+      }
 
-      _ ->
-        false
+      seed =
+        notice
+        |> Map.put("archetypes", ["*"])
+        |> put_in(
+          ["notice", "prompt"],
+          "6e3f065fc47f33a050722181625c0b7f2fa3a25bbe62e16c5862ee86313ef63e"
+        )
+
+      rule === notice or rule === Map.put(notice, "archetypes", ["*"]) or rule === seed
+    else
+      _ -> false
     end
   end
 

@@ -1167,45 +1167,29 @@ defmodule Tightbeam.IdentityTest do
     refute deleted_path in receipt["paths"]
   end
 
-  test "upgrade drops only the obsolete unconfigured briefing rule", ctx do
+  test "upgrade drops the historical rule and keeps a modified rule with both placeholders",
+       ctx do
     assert :initialized = Identity.init!(ctx.base)
     dir = Path.join(ctx.base, "identity")
     obsolete = "rules/harklight-decision-request-briefing.toml"
-    configured = "rules/organization-decision-notice.toml"
+    modified = "rules/briefings.toml"
 
-    placeholder = """
-    [[rule]]
-    name = "harklight-decision-request-briefing"
-    verb = "condition"
-    edges = ["row-commit"]
-    effect = "notice"
-    text = "route decision"
-    archetypes = ["*"]
-    deny_when = [
-      { fact = "condition_fact.kind", op = "eq", value = "decision-request-filed" },
-      { fact = "decision_request.addressed_principal", op = "eq", value = "user:CONFIGURE_OWNER_ID" }
-    ]
-    [rule.notice]
-    target_role = "CONFIGURE_DECISION_BRIEFING_ROLE"
-    prompt = "Investigate {decision_request_id}"
-    """
+    placeholder =
+      File.read!(Path.join(__DIR__, "fixtures/identity/obsolete-briefing-placeholder.toml"))
 
-    organization_rule =
-      placeholder
-      |> String.replace("user:CONFIGURE_OWNER_ID", "user:fixture-owner")
-      |> String.replace("CONFIGURE_DECISION_BRIEFING_ROLE", "fixture-briefing")
+    customized = String.replace(placeholder, "before presenting it.", "with local context.")
 
-    File.write!(Path.join(dir, obsolete), placeholder)
-    File.write!(Path.join(dir, configured), organization_rule)
-    git!(dir, ["add", "--", obsolete, configured])
-    git!(dir, ["commit", "-m", "fixture: historic seed and separately configured rule"], "operator")
+    File.write!(Path.join(dir, obsolete), "# Local formatting comment\n" <> placeholder)
+    File.write!(Path.join(dir, modified), customized)
+    git!(dir, ["add", "--", obsolete, modified])
+    git!(dir, ["commit", "-m", "fixture: historic seed and customized rule"], "operator")
     git!(dir, ["update-ref", "refs/heads/tightbeam/live", "main"])
 
     assert :ok = Identity.remove_obsolete_briefing_placeholder!(ctx.base)
     rev = Identity.live_revision!(ctx.base)
 
     assert git!(dir, ["ls-tree", rev, "--", obsolete]) == ""
-    assert git!(dir, ["show", "#{rev}:#{configured}"]) == String.trim_trailing(organization_rule)
+    assert git!(dir, ["show", "#{rev}:#{modified}"]) == String.trim_trailing(customized)
     assert :ok = Identity.remove_obsolete_briefing_placeholder!(ctx.base)
     assert Identity.live_revision!(ctx.base) == rev
   end
