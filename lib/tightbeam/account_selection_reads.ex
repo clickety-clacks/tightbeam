@@ -139,6 +139,27 @@ defmodule Tightbeam.AccountSelectionReads do
     |> Enum.map(fn {_band, _first, _second, _signed_in_at, id} -> id end)
   end
 
+  def replay_claim_allowed?(txn, turn_seq, account_id) do
+    if Txn.q(
+         txn,
+         "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='account_turn_limit_attempts'"
+       ) == [[1]] do
+      case Txn.q(
+             txn,
+             "SELECT failedTurnSeq FROM account_turn_limit_attempts WHERE redeliveryTurnSeq=?1",
+             [turn_seq]
+           ) do
+        [[failed_turn_seq]] ->
+          is_binary(account_id) and untried_in_pass?(txn, failed_turn_seq, account_id)
+
+        [] ->
+          true
+      end
+    else
+      true
+    end
+  end
+
   def untried_in_pass?(txn, failed_turn_seq, candidate_id) do
     Txn.q(
       txn,

@@ -715,6 +715,25 @@ defmodule Tightbeam.Ledger do
                 [] ->
                   route = claim_account_route(txn, session_key, provider_accounts_enabled)
 
+                  route =
+                    if provider_accounts_enabled and route != :held do
+                      account_id =
+                        case route do
+                          {id, _slot, _signed_in_at} -> id
+                          :legacy -> nil
+                        end
+
+                      if Tightbeam.AccountSelectionReads.replay_claim_allowed?(
+                           txn,
+                           expected_seq,
+                           account_id
+                         ),
+                        do: route,
+                        else: :held
+                    else
+                      route
+                    end
+
                   selected_mind =
                     case Txn.q(
                            txn,

@@ -365,6 +365,32 @@ defmodule Tightbeam.AccountSelectionTest do
              ])
   end
 
+  test "switch replay checks the serving account at claim after a manual reselection", %{db: db} do
+    first = account(db, "First")
+    second = account(db, "Second")
+    assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first, 0)
+    :ok = Org.put_setting(db, Tightbeam.AccountSelectionReads.setting_key("codex"), "on")
+
+    {_seq, message_id} = enqueue_turn(db, "replay", false)
+    assert {:ok, %{account_id: ^first} = failed} =
+             Ledger.claim_next(db, "replay", "fixture-lane", true)
+
+    fail_turn(db, "replay", failed)
+    assert %{"accountId" => ^second, "revision" => 2} =
+             ProviderAccounts.serving(db, "codex", "fixture-host")
+
+    assert {:ok, {:ok, 3}} = ProviderAccounts.use_account(db, first, 2)
+    assert :held = Ledger.claim_next(db, "replay", "fixture-lane", true)
+
+    {ordinary, _} = enqueue_turn(db, "ordinary", false)
+    assert {:ok, %{seq: ^ordinary, account_id: ^first}} =
+             Ledger.claim_next(db, "ordinary", "fixture-lane", true)
+
+    assert {:ok, {:ok, 4}} = ProviderAccounts.use_account(db, second, 3)
+    assert {:ok, %{account_id: ^second, message_id: ^message_id}} =
+             Ledger.claim_next(db, "replay", "fixture-lane", true)
+  end
+
   test "Claude keeps a confirmed rejection on its original login", %{db: db} do
     first = account(db, "First", "claude")
     second = account(db, "Second", "claude")
