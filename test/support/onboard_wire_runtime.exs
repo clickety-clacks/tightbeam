@@ -360,16 +360,7 @@ defmodule OnboardWireRuntime do
                            env: [{"CLAUDE_CONFIG_DIR", home}]
                          )
               else
-                File.write!(
-                  Path.join(home, "auth.json"),
-                  JSON.encode!(%{
-                    tokens: %{
-                      account_id: "synthetic-#{label}",
-                      access_token: "synthetic-access",
-                      refresh_token: "synthetic-refresh"
-                    }
-                  })
-                )
+                stage_codex_login!(home, label)
               end
 
               assert {200, %{"result" => %{"status" => "onboarded", "accountId" => ^id}}} =
@@ -425,15 +416,15 @@ defmodule OnboardWireRuntime do
         end
 
       assert {:ok, [[0]]} = DB.query(db, "SELECT count(*) FROM account_writer_leases")
-      quota_turns(config, machine, accounts)
+      quota_turns(config, machine, accounts, port)
     after
       Supervisor.stop(listener)
       GenServer.stop(server)
     end
   end
 
-  defp quota_turns(config, machine, accounts) do
-    alias Tightbeam.{Acp.Adapter, LaneManager, Ledger, Org, Projection, ProviderAccounts}
+  defp quota_turns(config, machine, accounts, port) do
+    alias Tightbeam.{Acp.Adapter, LaneManager, Org, ProviderAccounts}
     alias Tightbeam.GatewayTurnFixture.CoordinatorStub
 
     db = config.db
@@ -448,6 +439,13 @@ defmodule OnboardWireRuntime do
     {:ok, episodes} = Tightbeam.RailEpisodes.start_link(name: Tightbeam.RailEpisodes)
     {:ok, observations} = Tightbeam.TurnObservations.start_link(name: Tightbeam.TurnObservations)
     {:ok, hub} = Tightbeam.Firehose.Hub.start_link(name: Tightbeam.Firehose.Hub)
+
+    config =
+      Map.put(config, :account_credential_transport, fn target, %{command: command} ->
+        assert target.host_name == machine
+        assert Path.basename(List.last(command)) == "auth.json"
+        {:ok, %{status: 401}}
+      end)
 
     {LaneManager, opts} =
       config
@@ -484,7 +482,7 @@ defmodule OnboardWireRuntime do
       end
 
     {:ok, coordinator} =
-      CoordinatorStub.start_link(fn key -> {:ok, Map.fetch!(adapters, key), 1} end)
+      CoordinatorStub.start_link({fn key -> {:ok, Map.fetch!(adapters, key), 1} end, self()})
 
     {:ok, manager} =
       LaneManager.start_link(Keyword.put(opts, :on_terminal, fn _key, _seq -> :ok end))
@@ -505,22 +503,8 @@ defmodule OnboardWireRuntime do
           model: fixture_model(harness)
         })
 
-        messages =
-          for text <- ["ACCOUNT_QUOTA", "queued after quota"] do
-            {:appended, message} =
-              Projection.append(db, %{
-                session_key: key, role: "user", content: text, sender: "user:synthetic-admin"
-              })
-
-            {:ok, _seq} =
-              Ledger.enqueue(db, %{
-                session_key: key, message_id: message.id, origin: "user:synthetic-admin", prompt: text
-              })
-
-            message.id
-          end
-
-        [failed, queued] = messages
+        failed = enqueue_fixture_prompt(db, key, "ACCOUNT_QUOTA")
+        queued = enqueue_fixture_prompt(db, key, "queued after quota")
         :ok = LaneManager.ensure_lane(manager, key)
 
         await_deliveries!(db, key, 600)
@@ -537,6 +521,89 @@ defmodule OnboardWireRuntime do
                    "SELECT messageId,accountId,status FROM turns WHERE sessionKey=?1 ORDER BY seq",
                    [key]
                  )
+
+        partial = enqueue_fixture_prompt(db, key, "ACCOUNT_MID_PROMPT")
+        :ok = LaneManager.ensure_lane(manager, key)
+        await_turn!(db, partial, second, "failed")
+
+        assert {:ok, [[1]]} =
+                 DB.query(
+                   db,
+                   "SELECT count(*) FROM turns t JOIN turn_lifecycle_events e ON e.turnSeq=t.seq WHERE t.messageId=?1 AND e.kind='prompt_dispatched'",
+                   [partial]
+                 )
+
+        assert {:ok, [[0]]} =
+                 DB.query(
+                   db,
+                   "SELECT count(*) FROM health_redelivery_attempts WHERE sourceMessageId=?1",
+                   [partial]
+                 )
+
+        assert %{"accountId" => ^second} = ProviderAccounts.serving(db, harness, machine)
+
+        all_out = enqueue_fixture_prompt(db, key, "ACCOUNT_ALL_OUT")
+        :ok = LaneManager.ensure_lane(manager, key)
+        await_turn!(db, all_out, second, "failed")
+        harness_id = Tightbeam.Harness.parse!(harness).id()
+        assert_receive {:fixture_route_park, ^harness_id, ^machine}, 2_000
+        assert Tightbeam.HarnessProcess.route_parked?(db, {harness_id, "shared", machine})
+
+        clock = fn -> System.system_time(:millisecond) end
+        Tightbeam.CoordinatorHoldDecisions.reconcile(db, clock, true)
+        Tightbeam.CoordinatorHoldDecisions.reconcile(db, clock, true)
+
+        assert {:ok, [[decision_id]]} =
+                 DB.query(
+                   db,
+                   "SELECT id FROM decision_requests WHERE actionKey LIKE 'account-outage:%' AND status='open'"
+                 )
+
+        recover_fixture_route!(db, harness, machine, second)
+        Tightbeam.CoordinatorHoldDecisions.reconcile(db, clock, true)
+
+        assert {:ok, [["withdrawn"]]} =
+                 DB.query(db, "SELECT status FROM decision_requests WHERE id=?1", [decision_id])
+
+        [limit] = Enum.filter(ProviderAccounts.limits(db, first), &is_nil(&1["clearedAt"]))
+        assert {:ok, :ok} =
+                 DB.transaction(
+                   db,
+                   &Tightbeam.AccountSelection.clear_limit_in_txn(
+                     &1,
+                     limit["id"],
+                     clock.(),
+                     "probe_succeeded"
+                   )
+                 )
+
+        sticky = enqueue_fixture_prompt(db, key, "delivery after both accounts recovered")
+        :ok = LaneManager.ensure_lane(manager, key)
+        await_turn!(db, sticky, second, "delivered")
+        assert %{"accountId" => ^second} = ProviderAccounts.serving(db, harness, machine)
+
+        serving =
+          if harness == "codex" do
+            reject_codex_login!(db, manager, machine, arena, port, first, second)
+            first
+          else
+            second
+          end
+
+        assert {200, %{"result" => %{"value" => %{^harness => "off"}}}} =
+                 request(
+                   port,
+                   %{action: "set", setting: "account-switching", value: "off", harness: harness},
+                   "synthetic-admin",
+                   "config"
+                 )
+
+        disabled = enqueue_fixture_prompt(db, key, "ACCOUNT_ALL_OUT")
+        :ok = LaneManager.ensure_lane(manager, key)
+        await_turn!(db, disabled, serving, "failed")
+        assert %{"accountId" => ^serving} = ProviderAccounts.serving(db, harness, machine)
+        assert {:ok, [[^serving, "failed"]]} =
+                 DB.query(db, "SELECT accountId,status FROM turns WHERE messageId=?1", [disabled])
       end
     after
       GenServer.stop(manager)
@@ -549,6 +616,136 @@ defmodule OnboardWireRuntime do
       GenServer.stop(observations)
       GenServer.stop(episodes)
     end
+  end
+
+  defp reject_codex_login!(db, manager, machine, arena, port, first, second) do
+    alias Tightbeam.{LaneManager, Org, ProviderAccounts}
+
+    marker = Path.join([arena, second, "reject-login"])
+    File.write!(marker, "synthetic rejection")
+    key = "account-dead-codex"
+
+    Org.create(db, %{
+      session_key: key,
+      display_name: key,
+      owner_user_id: "synthetic-admin",
+      origin: "user:synthetic-admin",
+      archetype: "default",
+      host: machine,
+      harness: "codex",
+      provider: "openai",
+      model: fixture_model("codex")
+    })
+
+    failed = enqueue_fixture_prompt(db, key, "pre-inference login failure")
+    :ok = LaneManager.ensure_lane(manager, key)
+
+    await_turn_rows!(db, failed, [[second, "failed"], [first, "delivered"]], 600)
+    assert_receive {:fixture_dead_account_park, {:codex, ^second, ^machine}, ^second}, 2_000
+
+    assert %{"loginState" => "needs_sign_in", "loginReason" => "rejected_by_provider"} =
+             ProviderAccounts.get(db, second)
+
+    assert %{"accountId" => ^first, "reason" => "login_unusable"} =
+             ProviderAccounts.serving(db, "codex", machine)
+
+    File.rm!(marker)
+    params = %{provider: "openai", kind: "subscription", account: second}
+    assert {200, %{"result" => %{"leaseId" => lease, "stagingPath" => home}}} =
+             request(port, Map.put(params, :phase, "begin"))
+
+    stage_codex_login!(home, "Second")
+
+    assert {200, %{"result" => %{"status" => "onboarded", "accountId" => ^second}}} =
+             request(port, Map.merge(params, %{phase: "finish", leaseId: lease}))
+
+    assert %{"loginState" => "signed_in"} = ProviderAccounts.get(db, second)
+    assert %{"accountId" => ^first} = ProviderAccounts.serving(db, "codex", machine)
+  end
+
+  defp stage_codex_login!(home, label) do
+    File.write!(
+      Path.join(home, "auth.json"),
+      JSON.encode!(%{
+        tokens: %{
+          account_id: "synthetic-#{label}",
+          access_token: "synthetic-access",
+          refresh_token: "synthetic-refresh"
+        }
+      })
+    )
+  end
+
+  defp enqueue_fixture_prompt(db, key, text) do
+    {:appended, message} =
+      Tightbeam.Projection.append(db, %{
+        session_key: key, role: "user", content: text, sender: "user:synthetic-admin"
+      })
+
+    {:ok, _seq} =
+      Tightbeam.Ledger.enqueue(db, %{
+        session_key: key, message_id: message.id, origin: "user:synthetic-admin", prompt: text
+      })
+
+    message.id
+  end
+
+  defp await_turn!(db, message, account, status),
+    do: await_turn_rows!(db, message, [[account, status]], 600)
+
+  defp await_turn_rows!(db, message, expected, attempts) do
+    case DB.query(db, "SELECT accountId,status FROM turns WHERE messageId=?1 ORDER BY seq", [message]) do
+      {:ok, ^expected} ->
+        :ok
+
+      _ when attempts > 0 ->
+        Process.sleep(25)
+        await_turn_rows!(db, message, expected, attempts - 1)
+
+      rows ->
+        flunk("turn did not settle on the expected account: #{inspect(rows)}")
+    end
+  end
+
+  defp recover_fixture_route!(db, harness, host, account) do
+    alias Tightbeam.{AccountSelection, HarnessHealth, HarnessProcess}
+    alias Tightbeam.DB.Txn
+    alias Tightbeam.HarnessHealth.RecoveryCheck
+
+    assert {:ok, [[incident]]} =
+             DB.query(
+               db,
+               "SELECT id FROM harness_health_incidents WHERE harness=?1 AND host=?2 AND state='open'",
+               [harness, host]
+             )
+
+    assert {:ok, {:resolved, _, _}} =
+             DB.transaction(db, fn txn ->
+               now = System.system_time(:millisecond)
+               :ok = AccountSelection.request_probe_in_txn(txn, account, now)
+               hold = Tightbeam.RowReactions.Snapshot.harness_health_hold(txn, incident)
+               cycle = "synthetic-gateway-recovery"
+               [route] = RecoveryCheck.cycle_routes_in_txn(txn, hold, cycle)
+               assert route["accountId"] == account
+               key = RecoveryCheck.route_key(route)
+
+               # Supply offline probe evidence to the normal recovery resolver.
+               Txn.q(
+                 txn,
+                 """
+                 INSERT INTO harness_health_recovery_checks
+                   (holdId,cycleId,routeKey,routeJson,harness,host,sharedAccount,model,startedAt,
+                    finishedAt,outcome,eventId,org)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?9,'succeeded',?10,'fixture')
+                 """,
+                 [incident, cycle, key, JSON.encode!(route), harness, host, route["sharedAccount"],
+                  route["model"], now, "fixture:#{incident}:#{key}"]
+               )
+
+               HarnessHealth.resolve_recovery_cycle_in_txn(txn, incident, cycle, now)
+             end)
+
+    refute HarnessProcess.route_parked?(db, {Tightbeam.Harness.parse!(harness).id(), "shared", host})
   end
 
   defp fixture_model("claude"), do: Tightbeam.Model.new("claude-sonnet-5", effort: "medium")

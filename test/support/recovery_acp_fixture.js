@@ -66,6 +66,9 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         agentCapabilities: { loadSession: true },
         agentInfo: { name: "recovery-test-fixture", version: "1.0.0" } });
     case "session/new": {
+      if (accountHarness === "codex" && fs.existsSync(path.join(home, "reject-login"))) {
+        return send({ id: frame.id, error: { code: -32000, status: 401, message: "Unauthorized" } });
+      }
       if (typeof p.cwd !== "string" || !Array.isArray(p.mcpServers)) {
         return reject(frame.id, "session/new requires cwd and mcpServers");
       }
@@ -94,7 +97,14 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         return reject(frame.id, "fixture requires a known session and text prompt");
       }
       const text = p.prompt.map((part) => part.text).join("\n");
-      if (process.env.RECOVERY_FIXTURE_EXHAUSTED === "1" && text.includes("ACCOUNT_QUOTA")) {
+      if (accountHarness && text.includes("ACCOUNT_MID_PROMPT")) {
+        send({ method: "session/update", params: { sessionId: p.sessionId,
+          update: { sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "partial synthetic reply" } } } });
+        return send({ id: frame.id, error: { code: -32000, status: 401, message: "Unauthorized" } });
+      }
+      if (accountHarness && (text.includes("ACCOUNT_ALL_OUT") ||
+          (process.env.RECOVERY_FIXTURE_EXHAUSTED === "1" && text.includes("ACCOUNT_QUOTA")))) {
         const data = accountHarness === "claude"
           ? { errorKind: "rate_limit" }
           : { codexErrorInfo: "usageLimitExceeded" };
