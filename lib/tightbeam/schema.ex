@@ -3097,15 +3097,15 @@ defmodule Tightbeam.Schema do
   end
 
   defp normalize_wake_storage_sql(sql) do
-    # Keep token boundaries and quoted bytes. SQLite's stored CREATE statement
-    # omits the optional IF NOT EXISTS clause and the statement terminator.
+    # Keep token boundaries and quoted bytes, skipping only SQLite's ASCII
+    # whitespace. Stored CREATE statements omit IF NOT EXISTS and the final ;.
     tokens =
-      ~r/'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[\w$]+|<=|>=|<>|!=|==|\S/u
+      ~r/'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[A-Za-z0-9_$\x80-\xFF]+|<=|>=|<>|!=|==|[^ \t\n\f\r]/
       |> Regex.scan(sql, capture: :first)
       |> Enum.map(fn [token] ->
         if String.starts_with?(token, ["'", "\"", "`", "["]),
           do: token,
-          else: String.downcase(token)
+          else: String.downcase(token, :ascii)
       end)
 
     tokens = if List.last(tokens) == ";", do: List.delete_at(tokens, -1), else: tokens

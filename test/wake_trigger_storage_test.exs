@@ -93,18 +93,27 @@ defmodule Tightbeam.WakeTriggerStorageTest do
     assert {:ok, [["table", "wake_triggers", ^canonical] | ^indexes]} = storage_objects(db)
   end
 
-  test "a fused type and constraint keyword refuses the install", %{db: db} do
+  test "fused keywords and non-SQLite whitespace refuse the install", %{db: db} do
     assert {:ok, [["table", "wake_triggers", canonical] | _]} = storage_objects(db)
-    incompatible = String.replace(canonical, "dueAt INTEGER NOT NULL", "dueAt INTEGERNOT NULL")
-    refute incompatible == canonical
-
     assert :ok = DB.execute(db, "DROP TABLE wake_triggers")
-    assert :ok = DB.execute(db, incompatible)
-    assert {:error, %Schema.ShapeError{message: message}} = Schema.install_wake_triggers_v1(db)
-    assert message == "incompatible_wake_storage: unexpected definition of wake_triggers"
-    assert {:ok, [["table", "wake_triggers", ^incompatible]]} = storage_objects(db)
 
-    assert :ok = DB.execute(db, "DROP TABLE wake_triggers")
+    for type <- ["INTEGERNOT", "INTEGER\u00A0NOT"] do
+      incompatible = String.replace(canonical, "dueAt INTEGER NOT NULL", "dueAt #{type} NULL")
+      refute incompatible == canonical
+
+      assert :ok = DB.execute(db, incompatible)
+
+      assert {:ok, [[^type, 0]]} =
+               DB.query(db, """
+               SELECT type, "notnull" FROM pragma_table_info('wake_triggers') WHERE name='dueAt'
+               """)
+
+      assert {:error, %Schema.ShapeError{message: message}} = Schema.install_wake_triggers_v1(db)
+      assert message == "incompatible_wake_storage: unexpected definition of wake_triggers"
+      assert {:ok, [["table", "wake_triggers", ^incompatible]]} = storage_objects(db)
+      assert :ok = DB.execute(db, "DROP TABLE wake_triggers")
+    end
+
     assert :ok = Schema.install_wake_triggers_v1(db)
     assert {:ok, [["table", "wake_triggers", ^canonical] | indexes]} = storage_objects(db)
     assert length(indexes) == 2
