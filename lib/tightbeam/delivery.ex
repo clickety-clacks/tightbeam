@@ -1,7 +1,7 @@
 defmodule Tightbeam.Delivery do
   @moduledoc "Resolves recipients and admits prompt delivery in the caller's transaction."
 
-  alias Tightbeam.{DB, EventLog, Ledger, NoticeBatcher, NoticeTransition, Wakes}
+  alias Tightbeam.{DB, EventLog, Ledger, NoticeBatcher, NoticeTransition, WakeMessages, Wakes}
   require Logger
 
   @admission_adapter Application.compile_env!(:tightbeam, :delivery_admission_adapter)
@@ -267,7 +267,7 @@ defmodule Tightbeam.Delivery do
   defp existing_staged_source_in_txn(txn, target, prompt, wake_id) do
     case DB.Txn.q(
            txn,
-           "SELECT wakeId,sessionKey,origin,prompt,state,consumer,digest FROM wakes WHERE wakeId=?1",
+           "SELECT wakeId,sessionKey,origin,#{WakeMessages.prompt_sql()},state,consumer,digest FROM wakes WHERE wakeId=?1",
            [wake_id]
          ) do
       [[^wake_id, ^target, _origin, raw_prompt, state, "prompt", 0]]

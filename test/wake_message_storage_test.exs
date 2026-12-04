@@ -1,23 +1,36 @@
 defmodule Tightbeam.WakeMessageStorageTest do
   use Tightbeam.TestCase, async: false
 
-  alias Tightbeam.{DB, GuardRuntimeFixture, Schema, Wakes}
+  alias Tightbeam.{
+    DB,
+    GuardRuntimeFixture,
+    Ledger,
+    NoticeBatcher,
+    NoticeSubmission,
+    Schema,
+    Wakes
+  }
 
-  @tag :tmp_dir
-  test "a failed wake message install rolls back and can retry without touching inline wakes",
-       %{tmp_dir: tmp_dir} do
+  alias Tightbeam.DB.Txn
+
+  @moduletag :tmp_dir
+  setup %{tmp_dir: tmp_dir} do
     prepared = GuardRuntimeFixture.prepare!(tmp_dir, "schema_shape_runtime.exs")
 
-    db =
-      start_supervised!(
-        {DB,
-         name: :wake_message_storage_test_db,
-         path: Path.join(prepared.base, "state.db"),
-         guard_inputs: [],
-         payload_root: prepared.payload}
-      )
+    db_opts = [
+      name: :wake_message_storage_test_db,
+      path: Path.join(prepared.base, "state.db"),
+      guard_inputs: [],
+      payload_root: prepared.payload
+    ]
 
-    assert :ok = Schema.ensure_all(db)
+    db = start_supervised!({DB, db_opts})
+    :ok = Schema.ensure_all(db)
+    %{db: db, db_opts: db_opts}
+  end
+
+  test "a failed wake message install rolls back and can retry without touching inline wakes",
+       %{db: db} do
     assert {:ok, [[stamp]]} = DB.query(db, "SELECT shape FROM schema_stamp")
 
     wake =
@@ -28,7 +41,7 @@ defmodule Tightbeam.WakeMessageStorageTest do
         due_at: 0
       })
 
-    persisted = Wakes.get(db, wake.wake_id)
+    inline = DB.query(db, "SELECT * FROM wakes WHERE wakeId=?1", [wake.wake_id])
 
     assert :ok =
              DB.execute(db, """
@@ -41,7 +54,7 @@ defmodule Tightbeam.WakeMessageStorageTest do
     assert {:error, %MatchError{term: {:error, message}}} = failure.term
     assert message =~ "views may not be indexed"
     assert {:ok, [["view", "wake_message_links"]]} = storage_objects(db)
-    assert Wakes.get(db, wake.wake_id) == persisted
+    assert DB.query(db, "SELECT * FROM wakes WHERE wakeId=?1", [wake.wake_id]) == inline
     assert {:ok, [[^stamp]]} = DB.query(db, "SELECT shape FROM schema_stamp")
 
     assert :ok = DB.execute(db, "DROP VIEW wake_message_links")
@@ -62,10 +75,152 @@ defmodule Tightbeam.WakeMessageStorageTest do
                       (SELECT count(*) FROM wake_message_links)
                """)
 
-      assert Wakes.get(db, wake.wake_id) == persisted
+      assert DB.query(db, "SELECT * FROM wakes WHERE wakeId=?1", [wake.wake_id]) == inline
       assert {:ok, [[^stamp]]} = DB.query(db, "SELECT shape FROM schema_stamp")
       assert {:ok, []} = DB.query(db, "PRAGMA foreign_key_check")
     end
+  end
+
+  test "a linked prompt survives reopening, delivery and inline restoration", %{
+    db: db,
+    db_opts: db_opts
+  } do
+    seed_recipients(db)
+
+    prompt = "Linked prompt"
+
+    wake =
+      Wakes.schedule(db, %{
+        session_key: "recipient",
+        origin: "process:test",
+        class: "input-needed",
+        prompt: "This wake requires a release that reads linked messages.",
+        due_at: 1
+      })
+
+    link_prompt(db, wake.wake_id, prompt)
+
+    stop_supervised!(DB)
+    db = start_supervised!({DB, db_opts})
+    :ok = Schema.ensure_all(db)
+
+    assert %{prompt: ^prompt} = Wakes.get(db, wake.wake_id)
+    assert [%{prompt: ^prompt}] = Wakes.list_for_session(db, "recipient")
+
+    registry = start_supervised!({Tightbeam.ConnRegistry, name: nil})
+    lane = __MODULE__.Lane
+    start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, lane})
+    opts = [conn_registry: registry, lane_manager: lane]
+
+    assert [carrier] = NoticeBatcher.recover(db, 1, opts, "recipient")
+    assert [%{prompt: ^prompt}] = Wakes.digest_members(db, carrier)
+
+    assert {:ok, turn} = Ledger.claim_next(db, "recipient", "test")
+    assert turn.wake_id == carrier
+    assert turn.prompt =~ prompt
+    refute turn.prompt =~ wake.prompt
+
+    evidence =
+      NoticeSubmission.prewrite_evidence(
+        :prompt,
+        {:acp_request_not_dispatched, {:transport_capacity_exceeded, 201, 200}}
+      )
+
+    assert {:ok, [successor]} =
+             DB.transaction(db, fn txn ->
+               assert Ledger.finish_in_txn(txn, turn.seq, "failed", "not dispatched",
+                        owner_lease: turn.owner_lease,
+                        prewrite_evidence: evidence
+                      )
+
+               NoticeSubmission.restore_in_txn(txn, turn, evidence)
+             end)
+
+    assert %{prompt: ^prompt, state: "pending", due_at: due_at} = Wakes.get(db, successor)
+
+    assert {:ok, [[^prompt]]} =
+             DB.query(db, "SELECT prompt FROM wakes WHERE wakeId=?1", [successor])
+
+    assert {:ok, []} =
+             DB.query(db, "SELECT 1 FROM wake_message_links WHERE wakeId=?1", [successor])
+
+    assert [retry_carrier] = NoticeBatcher.recover(db, due_at, opts, "recipient")
+    refute retry_carrier == carrier
+    assert [] = NoticeBatcher.recover(db, due_at, opts, "recipient")
+  end
+
+  test "re-address reads the linked payload and withdrawal preserves its history", %{db: db} do
+    seed_recipients(db)
+    prompt = "Payload for a different recipient"
+
+    source =
+      Wakes.schedule(db, %{
+        session_key: "recipient",
+        creator_session_key: "recipient",
+        origin: "recipient",
+        prompt: "This wake requires a release that reads linked messages.",
+        due_at: 1
+      })
+
+    link_prompt(db, source.wake_id, prompt)
+
+    assert {:ok, %{wake_id: replacement, session_key: "alternate", prompt: ^prompt}} =
+             DB.transaction(db, &Wakes.retarget_in_txn(&1, source.wake_id, "alternate"))
+
+    assert {:ok, [[^prompt]]} =
+             DB.query(db, "SELECT prompt FROM wakes WHERE wakeId=?1", [replacement])
+
+    assert {:ok, {:accepted_in_txn, _, %{canceled: true}}} =
+             DB.transaction(db, fn txn ->
+               Wakes.cancel_in_txn(txn, %{
+                 wake_id: source.wake_id,
+                 expected_origin: source.origin,
+                 requester: %{kind: "session", id: "recipient"},
+                 reason_kind: "requester_withdrew",
+                 causal_source: %{
+                   kind: "verb_call",
+                   accepted_event: %{
+                     origin: source.origin,
+                     session_key: "recipient",
+                     principal: {:session, "recipient"}
+                   }
+                 },
+                 outcome: %{kind: "no_replacement"}
+               })
+             end)
+
+    assert %{state: "canceled", prompt: ^prompt} = Wakes.get(db, source.wake_id)
+    assert %{state: "pending", prompt: ^prompt} = Wakes.get(db, replacement)
+  end
+
+  defp seed_recipients(db) do
+    :ok =
+      DB.execute(db, """
+      INSERT INTO users(userId,isAdmin,createdAt) VALUES ('owner',1,1);
+      INSERT INTO sessions(sessionKey,displayName,ownerUserId,origin,archetype,harness,
+        provider,model,host,state,createdAt,updatedAt)
+      VALUES ('recipient','Recipient','owner','user:owner','default','claude',
+        'anthropic','fable','testhost','active',1,1),
+        ('alternate','Alternate','owner','user:owner','default','claude',
+        'anthropic','fable','testhost','active',1,1);
+      """)
+  end
+
+  defp link_prompt(db, wake_id, prompt) do
+    assert {:ok, :ok} =
+             DB.transaction(db, fn txn ->
+               [[message_id]] =
+                 Txn.q(txn, "INSERT INTO wake_messages(prompt) VALUES (?1) RETURNING messageId", [
+                   prompt
+                 ])
+
+               Txn.q(txn, "INSERT INTO wake_message_links(wakeId,messageId) VALUES (?1,?2)", [
+                 wake_id,
+                 message_id
+               ])
+
+               :ok
+             end)
   end
 
   defp storage_objects(db) do

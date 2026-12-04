@@ -5,7 +5,7 @@ defmodule Tightbeam.RetiredEffortWakes do
   def retired_prompt_sql(mode, wake \\ "wakes") when mode in [:match, :exclude] do
     predicate = """
     (COALESCE(#{wake}.obligationRef,'') LIKE 'effort-holder-prod:%'
-      OR COALESCE(#{wake}.prompt,'') LIKE 'Effort check-in % expired after 24 hours%')
+      OR COALESCE(#{Tightbeam.WakeMessages.prompt_sql(wake)},'') LIKE 'Effort check-in % expired after 24 hours%')
     """
 
     case mode do

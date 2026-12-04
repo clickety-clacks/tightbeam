@@ -42,6 +42,7 @@ defmodule Tightbeam.Wakes do
     RetiredEffortWakes,
     RuleRuntime,
     Supervision,
+    WakeMessages,
     WakeStore,
     WorkItems
   }
@@ -6037,7 +6038,9 @@ defmodule Tightbeam.Wakes do
     # attribution alone also occurs on ordinary wakes, whose sender stays owed.
     dispatch? =
       is_binary(assignment_id) and
-        case Txn.q(txn, "SELECT prompt FROM wakes WHERE wakeId=?1", [wake_id]) do
+        case Txn.q(txn, "SELECT #{WakeMessages.prompt_sql()} FROM wakes WHERE wakeId=?1", [
+               wake_id
+             ]) do
           [[prompt]] -> dispatch_brief?(prompt, assignment_id)
           _ -> false
         end
@@ -6348,7 +6351,7 @@ defmodule Tightbeam.Wakes do
     Txn.q(
       txn,
       """
-      SELECT wakeId, prompt, origin, creatorSessionKey, createdAt, dueAt,
+      SELECT wakeId, #{WakeMessages.prompt_sql()}, origin, creatorSessionKey, createdAt, dueAt,
              work_item_id, assignmentId
       FROM wakes
       WHERE state = 'pending' AND consumer = 'prompt' AND digest = 0
@@ -6364,7 +6367,7 @@ defmodule Tightbeam.Wakes do
     Txn.q(
       txn,
       """
-      SELECT wakeId, prompt, origin, creatorSessionKey, createdAt, dueAt,
+      SELECT wakeId, #{WakeMessages.prompt_sql()}, origin, creatorSessionKey, createdAt, dueAt,
              work_item_id, assignmentId
       FROM wakes
       WHERE state = 'pending' AND consumer = 'prompt' AND digest = 0
@@ -6659,7 +6662,7 @@ defmodule Tightbeam.Wakes do
         DB.query(
           db,
           """
-          SELECT w.wakeId, w.prompt, w.class, w.classElection, w.createdAt
+          SELECT w.wakeId, #{WakeMessages.prompt_sql("w")}, w.class, w.classElection, w.createdAt
           FROM wake_cancellations c
           JOIN wakes w ON w.wakeId = c.wakeId
           WHERE c.replacementWakeId = ?1 AND c.reasonKind = 'superseded'

@@ -15,6 +15,7 @@ kernel Tightbeam.RecordEvents.ShapeError
 kernel Tightbeam.Schema
 kernel Tightbeam.Schema.RouteIdentifiers
 kernel Tightbeam.SessionStore
+kernel Tightbeam.WakeMessages
 core Tightbeam
 core Tightbeam.AttachmentDelivery
 core Tightbeam.BuildStamp

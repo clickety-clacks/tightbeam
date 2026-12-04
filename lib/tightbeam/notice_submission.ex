@@ -10,6 +10,7 @@ defmodule Tightbeam.NoticeSubmission do
     NoticeBatcher,
     QueuedMessageSuppression,
     ReminderDelivery,
+    WakeMessages,
     WakeStore,
     Wakes
   }
@@ -173,14 +174,14 @@ defmodule Tightbeam.NoticeSubmission do
         WHERE t.seq=?1 AND b.state='delivered' AND b.memberCount=?2
           AND w.consumer='prompt' AND w.digest=1 AND w.state='fired'
           AND b.sessionKey=t.sessionKey AND w.sessionKey=t.sessionKey
-          AND b.envelope=w.prompt AND w.origin='process:tightbeam'
+          AND b.envelope=#{WakeMessages.prompt_sql("w")} AND w.origin='process:tightbeam'
           AND t.origin=w.origin AND message.sender=w.origin
           AND message.sessionKey=t.sessionKey AND message.role='user'
           AND message.content=t.prompt
           AND NOT EXISTS (
             SELECT 1 FROM notice_batch_members m JOIN wakes source ON source.wakeId=m.sourceWakeId
             WHERE m.batchId=b.batchId AND m.state='included'
-              AND (m.payload!=source.prompt OR m.senderPrincipal!=source.origin
+              AND (m.payload!=#{WakeMessages.prompt_sql("source")} OR m.senderPrincipal!=source.origin
                 OR m.recipientAddress!=b.recipientAddress OR m.visibilityScope!=b.visibilityScope
                 OR source.consumer!='prompt' OR source.digest!=0 OR source.state!='fired'))
         """,

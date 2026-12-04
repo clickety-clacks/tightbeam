@@ -220,7 +220,7 @@ defmodule Tightbeam.RowReactions.Cutover do
             SELECT w.wakeId FROM wakes AS w
             WHERE w.rowid<=?1 AND #{@pending_legacy_wake}
               AND w.consumer='prompt' AND w.assignmentId IS NOT NULL
-              AND w.prompt LIKE 'Attest % was filed on assignment %.'
+              AND #{Tightbeam.WakeMessages.prompt_sql("w")} LIKE 'Attest % was filed on assignment %.'
             ORDER BY w.rowid
             """,
             [watermark]

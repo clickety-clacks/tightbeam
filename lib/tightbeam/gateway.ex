@@ -6955,7 +6955,7 @@ defmodule Tightbeam.Gateway do
     existing_wakes =
       DB.Txn.q(
         txn,
-        "SELECT wakeId,state FROM wakes WHERE sessionKey=?1 AND origin='process:tightbeam' AND consumer='prompt' AND prompt=?2 AND state IN ('pending','fired') ORDER BY createdAt,wakeId",
+        "SELECT wakeId,state FROM wakes WHERE sessionKey=?1 AND origin='process:tightbeam' AND consumer='prompt' AND #{Tightbeam.WakeMessages.prompt_sql()}=?2 AND state IN ('pending','fired') ORDER BY createdAt,wakeId",
         [session_key, prompt]
       )
 

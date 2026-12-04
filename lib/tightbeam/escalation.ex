@@ -1161,7 +1161,7 @@ defmodule Tightbeam.Escalation do
                  txn,
                  """
                  SELECT wakeId FROM wakes WHERE conditionKind=?1 AND conditionScope=?2
-                   AND sessionKey=?3 AND origin='process:tightbeam' AND prompt=?4
+                   AND sessionKey=?3 AND origin='process:tightbeam' AND #{Tightbeam.WakeMessages.prompt_sql()}=?4
                    AND state='pending'
                  """,
                  [@terminal_condition_kind, request_id, holder, terminal_notification(request_id)]
@@ -4856,7 +4856,7 @@ defmodule Tightbeam.Escalation do
         """
         SELECT COUNT(*) FROM wakes
         WHERE origin='process:tightbeam' AND conditionKind=?1 AND conditionScope=?2
-          AND prompt IN (?3, '[woke: fact ' || ?1 || '/' || ?2 || ']' || char(10) || char(10) || ?3)
+          AND #{Tightbeam.WakeMessages.prompt_sql()} IN (?3, '[woke: fact ' || ?1 || '/' || ?2 || ']' || char(10) || char(10) || ?3)
         """,
         [@terminal_condition_kind, request.id, terminal_notification(request.id)]
       )
@@ -4873,7 +4873,7 @@ defmodule Tightbeam.Escalation do
         """
         SELECT COUNT(*) FROM wakes
         WHERE targetRole IS NULL AND origin = 'process:tightbeam'
-          AND prompt IN (
+          AND #{Tightbeam.WakeMessages.prompt_sql()} IN (
                 ?2,
                 '[woke: fact ' || ?3 || '/' || ?4 || ']' || char(10) || char(10) || ?2
               )

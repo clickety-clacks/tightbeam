@@ -6,7 +6,7 @@ defmodule Tightbeam.NoticeTransition do
   """
 
   alias Tightbeam.DB.Txn
-  alias Tightbeam.NoticeProgress
+  alias Tightbeam.{NoticeProgress, WakeMessages}
 
   # Preserve authored/raw values and recognition, not the rendered envelope.
   # Client dedupe authority remains on the original row. Historical members,
@@ -73,10 +73,28 @@ defmodule Tightbeam.NoticeTransition do
     end
   end
 
+  @reschedulable "wakeId=?1 AND state='pending' AND deliveredTurnSeq IS NULL"
+
+  def apply_in_txn(%Txn{} = txn, :reschedule_source, [wake_id | _] = params) do
+    # A revised source writes its new prompt inline. Keep the linked payload
+    # intact when the existing compare-and-set would refuse the revision.
+    Txn.q(
+      txn,
+      """
+      DELETE FROM wake_message_links
+      WHERE wakeId=?1 AND EXISTS (SELECT 1 FROM wakes WHERE #{@reschedulable})
+      """,
+      [wake_id]
+    )
+
+    Txn.q(txn, statement(:reschedule_source), params)
+  end
+
   def apply_in_txn(%Txn{} = txn, action, params)
       when action not in [
              :acknowledge_existing_turn,
              :release_batch_members,
+             :reschedule_source,
              :cancel_released_batch
            ] do
     Txn.q(txn, statement(action), params)
@@ -169,8 +187,7 @@ defmodule Tightbeam.NoticeTransition do
     do: "UPDATE wakes SET dueAt=?2, firedAt=?3 WHERE wakeId=?1"
 
   defp statement(:reschedule_source),
-    do:
-      "UPDATE wakes SET sessionKey=?2,prompt=?3,dueAt=?4,firedAt=NULL WHERE wakeId=?1 AND state='pending' AND deliveredTurnSeq IS NULL"
+    do: "UPDATE wakes SET sessionKey=?2,prompt=?3,dueAt=?4,firedAt=NULL WHERE #{@reschedulable}"
 
   defp statement(:release_readdressed_member) do
     """
@@ -280,9 +297,15 @@ defmodule Tightbeam.NoticeTransition do
   defp statement(:restore_source) do
     columns = Enum.join(@source_columns, ",")
 
+    source_values =
+      Enum.map_join(@source_columns, ",", fn
+        "prompt" -> WakeMessages.prompt_sql()
+        column -> column
+      end)
+
     """
     INSERT INTO wakes(wakeId,state,dueAt,#{columns})
-    SELECT ?2,'pending',?3,#{columns} FROM wakes WHERE wakeId=?1
+    SELECT ?2,'pending',?3,#{source_values} FROM wakes WHERE wakeId=?1
     """
   end
 
