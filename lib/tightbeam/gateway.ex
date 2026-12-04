@@ -510,6 +510,7 @@ defmodule Tightbeam.Gateway do
           publish_credential_sessions(db, captured, transition)
         end,
         on_credential_present: credential_present_hook(db, machine),
+        on_native_claude_present: native_claude_present_hook(db, machine),
         onboarding_lease_ms: config.onboarding_lease_ms,
         log_event: fn kind, subject, detail ->
           Tightbeam.EventLog.lifecycle(db, kind, subject, detail)
@@ -539,46 +540,72 @@ defmodule Tightbeam.Gateway do
   """
   @spec credential_present_hook(DB.server(), String.t(), GenServer.server()) :: (atom() -> :ok)
   def credential_present_hook(db, machine, catalog \\ ModelCatalog) do
-    fn provider ->
-      scope = "#{machine}:#{provider}"
+    fn provider -> file_credential_present(db, machine, provider, catalog, :staged) end
+  end
 
-      contained(scope, fn ->
-        case DB.transaction_then(
-               db,
-               fn txn ->
+  @doc false
+  def native_claude_present_hook(db, machine) do
+    fn ->
+      {provider, wire} = Harness.native_claude_onboarding_identity()
+      file_credential_present(db, machine, provider, ModelCatalog, {:native_claude, wire})
+    end
+  end
+
+  defp file_credential_present(db, machine, provider, catalog, source) do
+    scope = "#{machine}:#{provider}"
+
+    contained(scope, fn ->
+      case DB.transaction_then(
+             db,
+             fn txn ->
+               fact =
                  ConditionFacts.file_in_txn(txn, %{
                    kind: "credential-present",
                    scope: scope,
                    origin: "process:tightbeam"
                  })
-               end,
-               fn txn, fact ->
-                 Tightbeam.Wakes.row_commit_in_txn(txn, [])
-                 {fact, ConditionFacts.recognize_in_txn(txn, fact.fact_id)}
-               end,
-               fallback: fn fact -> {fact, []} end,
-               retry_deliveries: true,
-               data_kind: "condition-fact-recognition",
-               data_transitions: fn _txn, fact -> {{fact, []}, [], [fact.fact_id]} end
-             ) do
-          {:ok, {%{fact_id: fact_id}, deliveries}} ->
-            # A matching wait yields {:condition_batch_ready, _}; only
-            # complete_deliveries/2 leaves those to the scheduler, which the
-            # nudge then wakes.
-            contained(scope, fn ->
-              ConditionFacts.complete_deliveries(db, deliveries)
-              Tightbeam.Wakes.nudge_matching(Tightbeam.WakeScheduler, fact_id)
-            end)
 
-            Tightbeam.Productions.CatalogRederive.recognize(db, catalog, fact_id)
+               case source do
+                 {:native_claude, wire} ->
+                   TerminalCredentialFailure.resolve_native_claude_in_txn(
+                     txn,
+                     machine,
+                     wire,
+                     fact.fact_id
+                   )
 
-          other ->
-            Logger.error("credential-present fact for #{scope} not filed: #{inspect(other)}")
-        end
-      end)
+                 :staged ->
+                   :ok
+               end
 
-      :ok
-    end
+               fact
+             end,
+             fn txn, fact ->
+               Tightbeam.Wakes.row_commit_in_txn(txn, [])
+               {fact, ConditionFacts.recognize_in_txn(txn, fact.fact_id)}
+             end,
+             fallback: fn fact -> {fact, []} end,
+             retry_deliveries: true,
+             data_kind: "condition-fact-recognition",
+             data_transitions: fn _txn, fact -> {{fact, []}, [], [fact.fact_id]} end
+           ) do
+        {:ok, {%{fact_id: fact_id}, deliveries}} ->
+          # A matching wait yields {:condition_batch_ready, _}; only
+          # complete_deliveries/2 leaves those to the scheduler, which the
+          # nudge then wakes.
+          contained(scope, fn ->
+            ConditionFacts.complete_deliveries(db, deliveries)
+            Tightbeam.Wakes.nudge_matching(Tightbeam.WakeScheduler, fact_id)
+          end)
+
+          Tightbeam.Productions.CatalogRederive.recognize(db, catalog, fact_id)
+
+        other ->
+          Logger.error("credential-present fact for #{scope} not filed: #{inspect(other)}")
+      end
+    end)
+
+    :ok
   end
 
   # The fact is best-effort and must never raise into the sign-in commit.
@@ -2981,17 +3008,32 @@ defmodule Tightbeam.Gateway do
         unsupported = fn reason -> %{supported: false, reason: reason} end
         runtime_model = runtime_projection.model
 
+        retired_subscription? =
+          Harness.retired_subscription_catalog?(session.harness, catalog_health)
+
         current_efforts =
           case runtime_model &&
                  Enum.find(catalog, &ModelCatalog.names_same_model?(&1, runtime_model)) do
             nil ->
-              case runtime_model &&
-                     Tightbeam.KnownModels.Lookup.lookup(session.harness, runtime_model) do
+              metadata =
+                cond do
+                  is_nil(runtime_model) ->
+                    nil
+
+                  retired_subscription? ->
+                    Tightbeam.KnownModels.Lookup.bundled(session.harness, runtime_model)
+
+                  true ->
+                    Tightbeam.KnownModels.Lookup.lookup(session.harness, runtime_model)
+                end
+
+              case metadata do
                 %{"efforts" => efforts} when is_list(efforts) -> efforts
                 _ -> nil
               end
 
-            entry -> entry.efforts
+            entry ->
+              entry.efforts
           end
 
         reasoning_capability =
@@ -2999,10 +3041,15 @@ defmodule Tightbeam.Gateway do
             efforts when efforts in [nil, []] ->
               reason =
                 cond do
-                  is_nil(runtime_model) -> "current model is unknown"
-                  is_nil(efforts) and Tightbeam.FeatureFlags.known_models?() ->
+                  is_nil(runtime_model) ->
+                    "current model is unknown"
+
+                  is_nil(efforts) and
+                      (Tightbeam.FeatureFlags.known_models?() or retired_subscription?) ->
                     "current model effort tiers are unknown"
-                  true -> "current model has no effort tiers"
+
+                  true ->
+                    "current model has no effort tiers"
                 end
 
               unsupported.(reason)
@@ -8327,6 +8374,9 @@ defmodule Tightbeam.Gateway do
     else
       wake = schedule_wake_in_txn(txn, call, session_key, due_at)
 
+      {assignment_item, wake} =
+        if is_map(wake), do: Map.pop(wake, :firehose_assignment_item), else: {nil, wake}
+
       if p[:idempotency_key] && is_map(wake) && is_binary(wake[:wake_id]) do
         Idempotency.put_in_txn(txn, %{
           owner_user_id: call.origin,
@@ -8348,8 +8398,10 @@ defmodule Tightbeam.Gateway do
         end
       end
 
-      if is_map(wake) and is_binary(wake[:wake_id]),
-        do: Tightbeam.Firehose.Publisher.maybe_accepted_in_txn(txn, call, wake)
+      if is_map(wake) and is_binary(wake[:wake_id]) do
+        publisher_call = Map.put(call, :firehose_assignment_item, assignment_item)
+        Tightbeam.Firehose.Publisher.maybe_accepted_in_txn(txn, publisher_call, wake)
+      end
 
       warn_unserved_condition_in_txn(txn, wake, p[:condition_kind])
       |> warn_missing_wait_reason(call, due_at)
@@ -8495,6 +8547,7 @@ defmodule Tightbeam.Gateway do
           replacement_assignment_id: replacement_assignment_id,
           predicate: p[:predicate],
           after_turn: p[:after_turn] == true,
+          firehose_capture_item: call[:firehose_in_txn] == true,
           wait_reason: p[:wait_reason],
           registrant_session_key: creator_session_key(call[:principal]),
           owner_user_id: wait_owner_user_id_in_txn(txn, call[:principal])
@@ -8745,7 +8798,8 @@ defmodule Tightbeam.Gateway do
         assignment_id: assignment_id,
         prod_id: p[:prod_id],
         prod_sender: prod_sender(call[:principal]),
-        activity_assignment_id: activity_assignment_id
+        activity_assignment_id: activity_assignment_id,
+        firehose_capture_item: call[:firehose_in_txn] == true
       })
     end
   end

@@ -8,6 +8,12 @@ defmodule Tightbeam.D1Read do
   @resources Tightbeam.StateResourceContract.d1_resources()
   @resource_keys @resources |> Map.keys() |> Enum.sort()
 
+  # Each D1 resource's field order on the wire: its item's declared order.
+  @encode_fields Map.new(@resources, fn {key, spec} ->
+                   {key,
+                    Map.fetch!(Tightbeam.StateResourceContract.item_field_order(), spec.resource)}
+                 end)
+
   @doc "The sole maintenance-line D1 resource catalog."
   def spec(resource), do: Map.fetch!(@resources, resource)
 
@@ -110,26 +116,7 @@ defmodule Tightbeam.D1Read do
 
   @doc "Encode one public D1 item in its ruled field order without map-order drift."
   def encode(resource, item) do
-    fields =
-      case resource do
-        :config ->
-          ~w(key value updatedAt rowVersion)
-
-        :host_environment ->
-          ~w(host harness name value valuePresent updatedAt rowVersion)
-
-        :hosts ->
-          ~w(host rowVersion)
-
-        :users ->
-          ~w(userId isAdmin createdAt rowVersion)
-
-        :identity ->
-          ~w(name liveRevision state sessionRevisions staleness conflicts rowVersion)
-
-        :kungfu ->
-          ~w(name purpose phrases rootArchetype installedRevision status documents rowVersion)
-      end
+    fields = Map.fetch!(@encode_fields, resource)
 
     "{" <>
       Enum.map_join(fields, ",", &(JSON.encode!(&1) <> ":" <> JSON.encode!(Map.fetch!(item, &1)))) <>

@@ -52,6 +52,57 @@ defmodule Tightbeam.PublicRuleFactCompatibilityTest do
     assert output =~ "specimen.side_fact"
   end
 
+  test "once the catalog declares the facts, a revision cannot drop one from it" do
+    repo =
+      Path.join(
+        System.tmp_dir!(),
+        "public-rule-fact-catalog-#{System.unique_integer([:positive])}"
+      )
+
+    on_exit(fn -> File.rm_rf!(repo) end)
+
+    git!(Path.dirname(repo), ["clone", "--shared", @root, repo])
+    git!(repo, ["config", "user.name", "tightbeam test"])
+    git!(repo, ["config", "user.email", "test@tightbeam.invalid"])
+    git!(repo, ["switch", "-c", "specimen-main", @baseline])
+
+    # Move the baseline's facts into a catalog, as the source of record.
+    names =
+      Regex.run(~r/@facts %\{\n(.*?)\n  \}/s, File.read!(Path.join(repo, @source)))
+      |> List.last()
+      |> then(&Regex.scan(~r/^\s*"([^"]+)"\s*=>/m, &1, capture: :all_but_first))
+      |> List.flatten()
+
+    catalog = fn paths ->
+      JSON.encode!(%{
+        "version" => 1,
+        "facts" =>
+          Enum.map(paths, &%{"path" => &1, "family" => "rule"}) ++
+            [%{"path" => "specimen_root", "family" => "row_reaction"}]
+      })
+    end
+
+    catalog_path = Path.join(repo, "priv/rule_facts.json")
+    File.write!(catalog_path, catalog.(names))
+    git!(repo, ["add", "priv/rule_facts.json"])
+    git!(repo, ["commit", "-m", "declare the public facts in the catalog"])
+
+    assert {"public rule-fact compatibility: pass" <> _, 0} =
+             System.cmd("python3", [@verifier], cd: repo, stderr_to_stdout: true)
+
+    [dropped | kept] = names
+    File.write!(catalog_path, catalog.(kept))
+    git!(repo, ["add", "priv/rule_facts.json"])
+    git!(repo, ["commit", "-m", "drop a public fact from the catalog"])
+
+    {output, status} =
+      System.cmd("python3", [@verifier], cd: repo, stderr_to_stdout: true)
+
+    assert status == 1
+    assert output =~ "public rule facts cannot be removed"
+    assert output =~ dropped
+  end
+
   defp git!(repo, args) do
     {output, status} =
       System.cmd("git", ["-C", repo | args], stderr_to_stdout: true)

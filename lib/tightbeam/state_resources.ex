@@ -6,7 +6,7 @@ defmodule Tightbeam.StateResources do
   Storage-secret field names are impossible to emit from this seam.
   """
 
-  @fields ~w(name purpose phrases rootArchetype installedRevision status documents rowVersion)
+  @fields Map.fetch!(Tightbeam.StateResourceContract.item_field_order(), "kungfu")
   @aliases %{
     root_archetype: "rootArchetype",
     installed_revision: "installedRevision",
@@ -33,7 +33,7 @@ defmodule Tightbeam.StateResources do
   FROM sessions
   """
 
-  @turn_select """
+  @turn_columns """
   SELECT t.seq, t.sessionKey, t.messageId, t.wakeId, t.origin, t.prompt,
          t.roleRef, t.roleFallback, t.assignmentId, t.jobRef, t.model, t.thinkingLevel,
          t.modelContext, t.harness, t.replyAttention, t.status, t.owner,
@@ -55,9 +55,17 @@ defmodule Tightbeam.StateResources do
          END,
          t.batchMemberCount,
          #{Tightbeam.HarnessHealth.Hold.turn_columns_sql()}
+  """
+
+  @turn_from """
   FROM turns AS t
   #{Tightbeam.HarnessHealth.Hold.turn_join_sql()}
   """
+  @turn_select @turn_columns <> @turn_from
+  @firehose_turn_select @turn_columns <>
+                          """
+                          , (SELECT a.workItemId FROM assignments a WHERE a.id=t.assignmentId)
+                          """ <> @turn_from
 
   @assignment_select """
   SELECT a.id, a.subject, a.holderKey, a.holderRole, a.holderFallback,
@@ -96,7 +104,11 @@ defmodule Tightbeam.StateResources do
            ) THEN 'open'
            ELSE 'active'
          END,
-         (SELECT fyi FROM record_fyis WHERE recordKind = 'assignment' AND recordId = a.id)
+         (SELECT fyi FROM record_fyis WHERE recordKind = 'assignment' AND recordId = a.id),
+         MAX(a.openedAt, COALESCE(a.closedAt, 0), COALESCE(
+           (SELECT MAX(MAX(reopening.ts, reopening.priorClosedAt))
+            FROM assignment_reopenings reopening WHERE reopening.assignmentId = a.id), 0
+         ))
   FROM assignments AS a
   LEFT JOIN work_items AS wi ON wi.id = a.workItemId
   """
@@ -293,59 +305,16 @@ defmodule Tightbeam.StateResources do
   alias Tightbeam.DB.Txn
   alias Tightbeam.Keyset
 
-  @admin_field_order %{
-    "config" => ~w(key value updatedAt rowVersion),
-    "host environment" => ~w(host harness name value valuePresent updatedAt rowVersion),
-    "hosts" => ~w(host rowVersion),
-    "users" => ~w(userId isAdmin createdAt rowVersion),
-    "identity" => ~w(name liveRevision state sessionRevisions staleness conflicts rowVersion),
-    "kungfu" =>
-      ~w(name purpose phrases rootArchetype installedRevision status documents rowVersion)
-  }
+  # The admin resources' field order, derived from the same declaration.
+  @admin_field_order Tightbeam.StateResourceContract.admin_field_order()
 
-  @item_field_order %{
-    "provider accounts" =>
-      ~w(id host provider harness label kind slot loginState loginReason identityKey identityReason enabled signedInAt updatedAt rowVersion),
-    "account serving" => ~w(harness host accountId revision reason sinceAt previousAccountId),
-    "account limits" =>
-      ~w(id accountId identityKey scope observedAt lastObservedAt resetAt resetSource standingId evidenceKind evidenceTurnSeq clearedAt clearCause),
-    "work items" =>
-      ~w(id title specRefName specRefSha256 isBug ownerUserId state failReason closeReason routingWakeId slateWakeId createdByUser createdBySession createdInTurnSeq createdContextKnown createdAt priority holders started attestCounts verdictCounts effectiveCommitRefs landings waiting running rowVersion),
-    "assignments" =>
-      ~w(id subject holderKey holderRole holderFallback openedByUser openedBySession openedAt state outcome closedAt closedByUser closedBySession closedByProcess closingAttestId revocationReason workItemId reviewsAssignmentId parentAssignmentId holderHarness holderProvider files effectKind derivedStatus fyi rowVersion),
-    "attests" =>
-      ~w(id assignmentId kind verdictKind note bySession byUser producer producerCommand byHarness byProvider commitRefs fyi ts rowVersion),
-    "wakes" =>
-      ~w(wakeId sessionKey targetRole origin prompt consumer dueAt state createdAt firedAt reresolve reresolveSeed reresolveRung conditionKind conditionScope conditionAfterId firedBy creatorSessionKey rumination workItemId assignmentId canceledAt targetGate class classElection deliveryRule digest summon deliveryStatus rowVersion),
-    "turns" =>
-      ~w(seq sessionKey messageId wakeId origin prompt roleRef roleFallback assignmentId jobRef model thinkingLevel modelContext harness replyAttention status owner adapterGen requestRef error createdAt startedAt endedAt publishedAt triggerSource batchMemberCount holdSince holdIncidentId holdFailureClass holdRelease rowVersion),
-    "decision requests" =>
-      ~w(id kind raiserId raiserSessionKey ownerUserId assignmentId expecterSessionKey expecterUserId lineageRung effortGeneration deadlineWakeId raisedAt deadlineAt statuteName question options context status decision rationale ruledBy ruledAt consumedAt withdrawnBy withdrawnReason withdrawnAt askedOfRole answer answeredBy answeredAt rowVersion),
-    "sessions" =>
-      ~w(sessionKey displayName kind orderIndex isBuiltIn adopted ownerUserId origin spawnedBy topologyParent handle archetype overrides identityName identityRevision harness provider model thinkingLevel modelContext host clearedThroughSeq state createdAt updatedAt mechanicalStatus runningModel capabilities fyi rowVersion),
-    "roles" => ~w(name boundSessionKey ownerUserId createdAt updatedAt rowVersion),
-    "users" => ~w(userId isAdmin createdAt rowVersion),
-    "devices" => ~w(deviceId userId claimedName status platform model createdAt rowVersion),
-    "harness processes" => ~w(id host harness pid state createdAt resolvedAt),
-    "artifacts" =>
-      ~w(artifactId kind title description createdBySession createdByProcess workItemId parentSession originPath contentSha256 recordedMessageId recordedTurnEvidence state home createdAt updatedAt rowVersion),
-    "read markers" => ~w(userId scopeKey marker updatedAt rowVersion),
-    "transcript messages" =>
-      ~w(id seq sessionKey role messageType marker content at sender submitter deviceId clientMessageId replyToMessageId replyToClientMessageId llmVisibleMessageId attachments recordEventIds attentionTier turnSeq turnIncludesHuman isBatchCarrier assignmentId jobRef harness provider model effort context rowVersion),
-    "tool calls" =>
-      ~w(id seq sessionKey turnSeq afterMessageSeq harnessToolCallId title kind toolName status rawInput rawOutput content truncated startedAt endedAt rowVersion),
-    "turn events" =>
-      ~w(id sessionKey turnSeq turnEventSeq kind messageId toolCallId content toolCall rowVersion),
-    "condition facts" => ~w(id ts kind scope origin rowVersion),
-    "critical state" =>
-      ~w(sessionKey reason startedAt expiresAt hardDeadline updatedAt rowVersion),
-    "config" => ~w(key value updatedAt rowVersion),
-    "host environment" => ~w(host harness name value valuePresent updatedAt rowVersion),
-    "hosts" => ~w(host rowVersion),
-    "identity" => ~w(name liveRevision state sessionRevisions staleness conflicts rowVersion),
-    "kungfu" =>
-      ~w(name purpose phrases rootArchetype installedRevision status documents rowVersion)
-  }
+  # Each public item's field order on the wire, derived from the state
+  # resource declaration (priv/state_resources.json).
+  @item_field_order Tightbeam.StateResourceContract.item_field_order()
+
+  # Every item name this module's serializers and field helpers use must have a
+  # declared field order; checked when this module compiles.
+  use Tightbeam.StateResourceContract.ItemNameCheck
 
   # Derived from the state resource declaration (priv/state_resources.json).
   @item_resource_aliases Tightbeam.StateResourceContract.item_resource_aliases()
@@ -357,186 +326,8 @@ defmodule Tightbeam.StateResources do
 
   # The normative R7/R7a value schema. Field order remains owned by
   # @item_field_order; these categories own JSON type and nullability.
-  @item_wire_categories %{
-    "provider accounts" => %{
-      strings:
-        ~w(id host provider harness label kind slot loginState loginReason identityKey identityReason),
-      integers: ~w(signedInAt updatedAt rowVersion),
-      booleans: ~w(enabled),
-      nullable: ~w(identityKey identityReason signedInAt)
-    },
-    "account serving" => %{
-      strings: ~w(harness host accountId reason previousAccountId),
-      integers: ~w(revision sinceAt),
-      booleans: [],
-      nullable: ~w(accountId previousAccountId)
-    },
-    "account limits" => %{
-      strings: ~w(id accountId identityKey scope resetSource standingId evidenceKind clearCause),
-      integers: ~w(observedAt lastObservedAt resetAt evidenceTurnSeq clearedAt),
-      booleans: [],
-      nullable: ~w(identityKey resetAt evidenceTurnSeq clearedAt clearCause)
-    },
-    "work items" => %{
-      strings:
-        ~w(id title specRefName specRefSha256 ownerUserId state failReason closeReason routingWakeId slateWakeId createdByUser createdBySession),
-      integers: ~w(createdInTurnSeq createdAt priority rowVersion),
-      booleans: ~w(isBug createdContextKnown started running),
-      nullable:
-        ~w(specRefName specRefSha256 ownerUserId failReason closeReason routingWakeId slateWakeId createdByUser createdBySession createdInTurnSeq)
-    },
-    "assignments" => %{
-      strings:
-        ~w(id subject holderKey holderRole openedByUser openedBySession state outcome closedByUser closedBySession closedByProcess closingAttestId revocationReason workItemId reviewsAssignmentId parentAssignmentId holderHarness holderProvider effectKind derivedStatus),
-      integers: ~w(openedAt closedAt rowVersion),
-      booleans: ~w(holderFallback),
-      nullable:
-        ~w(holderRole openedByUser openedBySession outcome closedAt closedByUser closedBySession closedByProcess closingAttestId revocationReason workItemId reviewsAssignmentId parentAssignmentId holderHarness holderProvider)
-    },
-    "attests" => %{
-      strings:
-        ~w(id assignmentId kind verdictKind note bySession byUser producer producerCommand byHarness byProvider),
-      integers: ~w(ts rowVersion),
-      booleans: [],
-      nullable:
-        ~w(verdictKind note bySession byUser producer producerCommand byHarness byProvider commitRefs)
-    },
-    "wakes" => %{
-      strings:
-        ~w(wakeId sessionKey targetRole origin prompt consumer state reresolve reresolveSeed conditionKind conditionScope firedBy creatorSessionKey workItemId assignmentId class classElection deliveryRule deliveryStatus waitReason),
-      integers:
-        ~w(dueAt createdAt firedAt reresolveRung conditionAfterId canceledAt targetGate rowVersion),
-      booleans: ~w(rumination digest summon),
-      nullable:
-        ~w(targetRole prompt firedAt reresolve reresolveSeed reresolveRung conditionKind conditionScope conditionAfterId firedBy creatorSessionKey workItemId assignmentId canceledAt class classElection deliveryRule deliveryStatus)
-    },
-    "turns" => %{
-      strings:
-        ~w(sessionKey messageId wakeId origin prompt roleRef roleFallback assignmentId jobRef model thinkingLevel modelContext harness status owner requestRef error triggerSource holdIncidentId holdFailureClass holdRelease),
-      integers:
-        ~w(seq replyAttention adapterGen createdAt startedAt endedAt publishedAt batchMemberCount holdSince rowVersion),
-      booleans: [],
-      nullable:
-        ~w(messageId wakeId roleRef roleFallback assignmentId jobRef model thinkingLevel modelContext harness owner adapterGen requestRef error startedAt endedAt publishedAt triggerSource batchMemberCount holdIncidentId holdFailureClass)
-    },
-    "decision requests" => %{
-      strings:
-        ~w(id kind raiserId raiserSessionKey ownerUserId assignmentId expecterSessionKey expecterUserId deadlineWakeId statuteName question status decision rationale ruledBy withdrawnBy withdrawnReason askedOfRole answer answeredBy returnedBy returnReason),
-      integers:
-        ~w(lineageRung effortGeneration raisedAt deadlineAt ruledAt consumedAt withdrawnAt answeredAt returnedAt rowVersion),
-      booleans: [],
-      nullable:
-        ~w(raiserId raiserSessionKey ownerUserId assignmentId expecterSessionKey expecterUserId deadlineWakeId statuteName decision rationale ruledBy ruledAt consumedAt withdrawnBy withdrawnReason withdrawnAt askedOfRole answer answeredBy answeredAt returnedBy returnReason returnedAt deadlineAt context)
-    },
-    "sessions" => %{
-      strings:
-        ~w(sessionKey displayName kind ownerUserId origin spawnedBy topologyParent handle archetype identityName identityRevision harness provider model thinkingLevel modelContext host state mechanicalStatus),
-      integers: ~w(orderIndex clearedThroughSeq createdAt updatedAt rowVersion),
-      booleans: ~w(isBuiltIn adopted),
-      nullable:
-        ~w(ownerUserId spawnedBy topologyParent handle identityName identityRevision provider model thinkingLevel modelContext host clearedThroughSeq overrides runningModel)
-    },
-    "roles" => %{
-      strings: ~w(name boundSessionKey ownerUserId),
-      integers: ~w(createdAt updatedAt rowVersion),
-      booleans: [],
-      nullable: ~w(boundSessionKey ownerUserId)
-    },
-    "users" => %{
-      strings: ~w(userId),
-      integers: ~w(createdAt rowVersion),
-      booleans: ~w(isAdmin),
-      nullable: []
-    },
-    "devices" => %{
-      strings: ~w(deviceId userId claimedName status platform model),
-      integers: ~w(createdAt rowVersion),
-      booleans: [],
-      nullable: ~w(claimedName platform model)
-    },
-    "harness processes" => %{
-      strings: ~w(id host harness),
-      integers: ~w(pid createdAt resolvedAt),
-      booleans: [],
-      nullable: ~w(pid resolvedAt)
-    },
-    "artifacts" => %{
-      strings:
-        ~w(artifactId kind title description createdBySession createdByProcess workItemId parentSession originPath contentSha256 recordedMessageId recordedTurnEvidence state home),
-      integers: ~w(createdAt updatedAt rowVersion),
-      booleans: [],
-      nullable:
-        ~w(description createdBySession createdByProcess parentSession contentSha256 recordedMessageId home)
-    },
-    "read markers" => %{
-      strings: ~w(userId scopeKey),
-      integers: ~w(updatedAt rowVersion),
-      booleans: [],
-      nullable: ~w(marker)
-    },
-    "transcript messages" => %{
-      strings:
-        ~w(id sessionKey role messageType content sender deviceId clientMessageId replyToMessageId replyToClientMessageId llmVisibleMessageId assignmentId jobRef harness provider model effort),
-      integers: ~w(seq at attentionTier turnSeq rowVersion),
-      booleans: ~w(turnIncludesHuman isBatchCarrier),
-      nullable:
-        ~w(sender deviceId clientMessageId replyToMessageId replyToClientMessageId assignmentId jobRef harness provider model effort turnSeq context)
-    },
-    "tool calls" => %{
-      strings: ~w(id sessionKey harnessToolCallId title kind toolName status),
-      integers: ~w(seq turnSeq afterMessageSeq startedAt endedAt rowVersion),
-      booleans: [],
-      nullable: ~w(toolName rawInput rawOutput content endedAt)
-    },
-    "turn events" => %{
-      strings: ~w(id sessionKey kind messageId toolCallId),
-      integers: ~w(turnSeq turnEventSeq rowVersion),
-      booleans: [],
-      nullable: ~w(messageId toolCallId content toolCall)
-    },
-    "condition facts" => %{
-      strings: ~w(kind scope origin),
-      integers: ~w(id ts rowVersion),
-      booleans: [],
-      nullable: ~w(scope)
-    },
-    "critical state" => %{
-      strings: ~w(sessionKey reason),
-      integers: ~w(startedAt expiresAt hardDeadline updatedAt rowVersion),
-      booleans: [],
-      nullable: []
-    },
-    "config" => %{
-      strings: ~w(key value),
-      integers: ~w(updatedAt rowVersion),
-      booleans: [],
-      nullable: ~w(value)
-    },
-    "host environment" => %{
-      strings: ~w(host harness name value),
-      integers: ~w(updatedAt rowVersion),
-      booleans: ~w(valuePresent),
-      nullable: ~w(value)
-    },
-    "hosts" => %{
-      strings: ~w(host),
-      integers: ~w(rowVersion),
-      booleans: [],
-      nullable: []
-    },
-    "identity" => %{
-      strings: ~w(name liveRevision state),
-      integers: ~w(rowVersion),
-      booleans: [],
-      nullable: []
-    },
-    "kungfu" => %{
-      strings: ~w(name purpose rootArchetype installedRevision status),
-      integers: ~w(rowVersion),
-      booleans: [],
-      nullable: ~w(installedRevision)
-    }
-  }
+  @item_wire_categories Tightbeam.StateResourceContract.item_wire_categories()
+  @condition_fact_fields Map.fetch!(@item_field_order, "condition facts")
 
   @item_complex_types %{
     {"wakes", "waitOn"} => :json,
@@ -1331,15 +1122,15 @@ defmodule Tightbeam.StateResources do
     |> Enum.map(&turn_row/1)
   end
 
-  @doc "Return the queued and running turns for one session."
+  @doc "Return active Firehose turns with their item association separate from the payload."
   def query_active_turns_for_session(source, session_key) do
     source
     |> query(
-      @turn_select <>
+      @firehose_turn_select <>
         " WHERE t.sessionKey = ?1 AND t.status IN ('queued','running') ORDER BY t.seq ASC",
       [session_key]
     )
-    |> Enum.map(&turn_row/1)
+    |> Enum.map(&firehose_turn_row/1)
   end
 
   @doc "Return one bounded page of a session's turn history."
@@ -2042,6 +1833,18 @@ defmodule Tightbeam.StateResources do
     end
   end
 
+  def query_firehose_turn_in_txn(txn, seq) do
+    case Tightbeam.DB.Txn.q(txn, @firehose_turn_select <> " WHERE t.seq = ?1", [seq]) do
+      [row] -> firehose_turn_row(row)
+      [] -> nil
+    end
+  end
+
+  defp firehose_turn_row(row) do
+    {assignment_item, columns} = List.pop_at(row, -1)
+    {turn_row(columns), assignment_item}
+  end
+
   def query_turn_by_seq(db, %{key: seq, principal: principal}) do
     detail_selection(db, "turns", principal, &query_turn_in_txn(&1, seq))
   end
@@ -2248,7 +2051,8 @@ defmodule Tightbeam.StateResources do
          files,
          effect_kind,
          derived_status,
-         fyi
+         fyi,
+         row_version
        ]) do
     %{
       id: id,
@@ -2275,7 +2079,8 @@ defmodule Tightbeam.StateResources do
       files: JSON.decode!(files),
       effect_kind: effect_kind,
       derived_status: derived_status,
-      fyi: record_fyi(fyi)
+      fyi: record_fyi(fyi),
+      row_version: row_version
     }
   end
 
@@ -2631,7 +2436,7 @@ defmodule Tightbeam.StateResources do
   end
 
   def condition_fact(row) do
-    fields = ~w(id ts kind scope origin rowVersion)
+    fields = @condition_fact_fields
 
     if Enum.all?(Map.keys(row), &is_binary/1) do
       exact_item_keys!("condition-facts notice", row, fields)
