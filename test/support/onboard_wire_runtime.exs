@@ -452,6 +452,8 @@ defmodule OnboardWireRuntime do
       |> Gateway.children()
       |> Enum.find(&match?({LaneManager, _}, &1))
 
+    assert Keyword.fetch!(opts, :provider_accounts_enabled)
+
     arena = Path.join(base, "account-turn-arena")
     File.mkdir_p!(arena)
     File.write!(Path.join(arena, ".soak-arena"), "tightbeam recovery acceptance arena v1\n")
@@ -481,8 +483,14 @@ defmodule OnboardWireRuntime do
         {{Tightbeam.Harness.parse!(harness).id(), id, machine}, adapter}
       end
 
-    {:ok, coordinator} =
-      CoordinatorStub.start_link({fn key -> {:ok, Map.fetch!(adapters, key), 1} end, self()})
+    checkout = fn key ->
+      case Map.fetch(adapters, key) do
+        {:ok, adapter} -> {:ok, adapter, 1}
+        :error -> {:error, :fixture_route_unavailable}
+      end
+    end
+
+    {:ok, coordinator} = CoordinatorStub.start_link({checkout, self()})
 
     {:ok, manager} =
       LaneManager.start_link(Keyword.put(opts, :on_terminal, fn _key, _seq -> :ok end))
@@ -490,6 +498,7 @@ defmodule OnboardWireRuntime do
     try do
       for {provider, harness, first, second} <- accounts do
         key = "account-quota-#{harness}"
+        assert %{"accountId" => ^first} = ProviderAccounts.serving(db, harness, machine)
 
         Org.create(db, %{
           session_key: key,
@@ -502,6 +511,8 @@ defmodule OnboardWireRuntime do
           provider: provider,
           model: fixture_model(harness)
         })
+
+        assert %{harness: ^harness, host: ^machine} = Org.get(db, key)
 
         failed = enqueue_fixture_prompt(db, key, "ACCOUNT_QUOTA")
         queued = enqueue_fixture_prompt(db, key, "queued after quota")
