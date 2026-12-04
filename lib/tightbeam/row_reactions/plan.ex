@@ -155,7 +155,7 @@ defmodule Tightbeam.RowReactions.Plan do
 
   # A nonmatching rail still supplies its typed withdrawal parameters. They
   # cannot admit work; they describe how an already pending output is canceled.
-  def evaluate(rails, event, facts) do
+  def evaluate(rails, event, facts, audience_overrides \\ %{}) do
     plans =
       for rail <- rails,
           rail.mode == :event,
@@ -190,7 +190,13 @@ defmodule Tightbeam.RowReactions.Plan do
             |> Expression.evaluate(plan.context)
             |> coverage_notice(plan, event, facts)
 
-          scoped? = scope_matches?(plan.rail, event, facts, value)
+          audience_value =
+            case Map.fetch(audience_overrides, plan.identity) do
+              {:ok, recipient} when is_map(value) -> Map.put(value, "session_key", recipient)
+              _ -> value
+            end
+
+          scoped? = scope_matches?(plan.rail, event, facts, audience_value)
 
           plan
           |> Map.put(:selected, scoped?)

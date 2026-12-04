@@ -169,9 +169,10 @@ defmodule Tightbeam.RowReactions.Store do
       case Map.get(plans, action["id"]) do
         %{selected: true} = plan ->
           cond do
-            plan.kind != action["plan"]["kind"] ->
-              # A slot cannot change its historical effect kind. In particular,
-              # a notice elected at the source cannot become a command later.
+            plan.kind != action["plan"]["kind"] and
+                (plan.kind == "assign" or action["plan"]["kind"] == "assign") ->
+              # A slot cannot retroactively gain or lose a command effect.
+              # Existing notice-to-cancellation edits retain their behavior.
               cancel_unplanned(txn, action, plan, at)
 
             action["plan"]["kind"] == "assign" ->

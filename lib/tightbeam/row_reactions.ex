@@ -704,7 +704,12 @@ defmodule Tightbeam.RowReactions do
          facts <- current_facts(txn, event, original, nil),
          %{selected: true, kind: "assign", provenance: provenance} = current_plan <-
            Enum.find(
-             Rules.reaction_plans(txn, event, Map.put(facts, "original", original)),
+             Rules.reaction_plans(
+               txn,
+               event,
+               Map.put(facts, "original", original),
+               %{plan["identity"] => get_in(plan, ["value", "session_key"])}
+             ),
              &(Store.id(&1.identity) == id)
            ),
          true <- provenance == plan["provenance"] do
