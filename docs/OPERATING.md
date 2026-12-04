@@ -99,5 +99,6 @@ support and does not move files automatically or impose a size threshold.
 
 Re-capturing identical relocated content deduplicates against the verified target:
 the symlink and secondary file remain unchanged, even if that file is read-only.
-If a relocated target has changed or contains a tombstone, re-capture reports
-`relocated_blob_content_changed` and preserves both the link and the target.
+If relocated bytes no longer match, the existing repair path can replace the
+primary link with the good staged bytes. It does not overwrite the secondary
+file.

@@ -306,15 +306,20 @@ defmodule Tightbeam.ArtifactBlobStore do
             {{:ok, pin(entry, digest)}, state, entry}
 
           {:ok, _different} ->
-            finish_replacement(state, entry, digest, :replace)
+            if entry.out_of_space,
+              do: no_capacity(state, entry, digest),
+              else: publish(state, entry, digest, :replace)
 
           {:error, {:tombstoned, _metadata}} ->
-            finish_replacement(
-              state,
-              entry,
-              digest,
-              {:restore, File.stat!(blob_path(state.root, digest)).size}
-            )
+            if entry.out_of_space,
+              do: no_capacity(state, entry, digest),
+              else:
+                publish(
+                  state,
+                  entry,
+                  digest,
+                  {:restore, File.stat!(blob_path(state.root, digest)).size}
+                )
 
           {:error, :enoent} ->
             if entry.out_of_space,
@@ -324,19 +329,6 @@ defmodule Tightbeam.ArtifactBlobStore do
           {:error, reason} ->
             {{:error, reason}, state, entry}
         end
-    end
-  end
-
-  defp finish_replacement(state, entry, digest, mode) do
-    case File.lstat(blob_path(state.root, digest)) do
-      {:ok, %{type: :symlink}} ->
-        # Re-capture must neither overwrite the secondary file nor break its link.
-        {{:error, :relocated_blob_content_changed}, state, entry}
-
-      _ ->
-        if entry.out_of_space,
-          do: no_capacity(state, entry, digest),
-          else: publish(state, entry, digest, mode)
     end
   end
 

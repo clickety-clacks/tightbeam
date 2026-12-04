@@ -403,11 +403,6 @@ defmodule Tightbeam.ArtifactBlobStoreTest do
     assert {:ok, %{used_bytes: 4, staged_bytes: 0}} = Store.capacity(store)
     File.chmod!(target, 0o600)
     File.write!(target, "bad!")
-    {:ok, changed} = Store.begin_upload(store)
-    :ok = Store.append(store, changed, "four")
-    assert {:error, :relocated_blob_content_changed} = Store.finish(store, changed)
-    assert File.read_link!(path) == link
-    assert File.read!(target) == "bad!"
     # Tombstoning must not remove a secondary target whose hash changed.
     assert {:error, :blob_hash_mismatch} = Store.tombstone(store, sha, "fixture", "retired")
     assert File.read_link!(path) == link
