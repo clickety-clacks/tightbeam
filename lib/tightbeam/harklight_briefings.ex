@@ -83,6 +83,13 @@ defmodule Tightbeam.HarklightBriefings do
 
   @doc "Stage every visible request for the authenticated owner and admit at most `limit` new wakes."
   def catchup(db, call, opts \\ []) do
+    case call.params[:rule] do
+      nil -> legacy_catchup(db, call, opts)
+      name -> scoped_catchup(db, call, opts, name)
+    end
+  end
+
+  defp legacy_catchup(db, call, opts) do
     limit = call.params[:limit] || 0
 
     with :ok <- active_admin_origin(db, call, Keyword.get(opts, :authorized, false)),
@@ -121,6 +128,144 @@ defmodule Tightbeam.HarklightBriefings do
     end
   rescue
     error -> failure("harklight_briefing_catchup_unavailable", Exception.message(error))
+  end
+
+  defp scoped_catchup(db, call, opts, name) do
+    limit = call.params[:limit] || 0
+
+    with :ok <- active_admin_origin(db, call, Keyword.get(opts, :authorized, false)),
+         true <- is_integer(limit) and limit >= 0 and limit <= @admission_limit,
+         {:ok, owner} <- owner_user_id(db, call),
+         [rule] <-
+           Enum.filter(Rules.effective_snapshot().rules, fn rule ->
+             rule.name == name and configured_for_owner?(rule, owner)
+           end),
+         {:ok, requests, coverage} <- listing_coverage(Escalation.list(db, call, "all")) do
+      {entries, _remaining} =
+        requests
+        |> Enum.sort_by(&{Map.get(&1, :raised_at, 0), Map.get(&1, :id, "")})
+        |> Enum.map_reduce(limit, fn request, remaining ->
+          case DB.transaction(db, fn txn ->
+                 scoped_catchup_request(txn, owner, request.id, rule, remaining)
+               end) do
+            {:ok, {entry, scheduled?}} ->
+              {entry, if(scheduled?, do: remaining - 1, else: remaining)}
+
+            {:error, error} ->
+              entry = scoped_entry(request.id, "unresolved", Exception.message(error))
+              {entry, remaining}
+          end
+        end)
+
+      Map.merge(report(owner, limit, length(requests), entries), coverage)
+    else
+      false -> failure("invalid_harklight_briefing_limit", "limit must be between 0 and 100")
+      {:error, code, message} -> failure(code, message)
+      %{code: code, message: message} -> failure(code, message)
+      rules when is_list(rules) ->
+        failure("harklight_briefing_rule_unavailable", "select one installed filing notice rule")
+    end
+  rescue
+    error -> failure("harklight_briefing_catchup_unavailable", Exception.message(error))
+  end
+
+  defp scoped_catchup_request(txn, owner, request_id, rule, remaining) do
+    request = Escalation.raw_by_id_in_txn(txn, request_id)
+
+    if request && request.owner_user_id == owner && addressed_principal(request) == "user:" <> owner &&
+         request.status == "open" do
+      scope = Rules.remedy_selector(rule)
+
+      case scoped_filing_action(txn, owner, request_id, scope) do
+        [{key, wake}] ->
+          {scoped_action_entry(txn, request_id, key, wake), false}
+
+        [] ->
+          prepare_scoped_action(txn, owner, request_id, rule, scope, remaining)
+
+        _ ->
+          {scoped_entry(request_id, "unresolved", "more than one action matches the rule"), false}
+      end
+    else
+      {scoped_entry(request_id, "excluded", "request is not open and addressed to this owner"), false}
+    end
+  end
+
+  defp prepare_scoped_action(txn, owner, request_id, rule, scope, remaining) do
+    cond do
+      other_binding?(txn, request_id, "") ->
+        {scoped_entry(request_id, "unresolved", "an existing binding needs exact reconciliation"), false}
+
+      remaining == 0 ->
+        {scoped_entry(request_id, "staged", "awaiting bounded catchup admission"), false}
+
+      true ->
+        schedule_scoped_action(txn, owner, request_id, rule, scope)
+    end
+  end
+
+  defp schedule_scoped_action(txn, owner, request_id, rule, scope) do
+    transition = Tightbeam.ConditionFacts.filing_transition_in_txn(txn, owner, request_id)
+
+    with %{} <- transition,
+         [{:notice, ^rule, filing_call, evidence}] <-
+           Enum.filter(
+             Rules.row_commit_effects_in_txn(txn, transition),
+             &match?({:notice, ^rule, _, _}, &1)
+           ) do
+      :ok = Wakes.deliver_rule_notice_in_txn_for_catchup(txn, rule, filing_call, evidence)
+
+      case scoped_filing_action(txn, owner, request_id, scope) do
+        [{key, wake}] -> {scoped_action_entry(txn, request_id, key, wake), true}
+        _ -> {scoped_entry(request_id, "unresolved", "no unique scoped filing action was recorded"), false}
+      end
+    else
+      _ -> {scoped_entry(request_id, "staged", "no matching filing election"), false}
+    end
+  end
+
+  defp scoped_filing_action(txn, owner, request_id, scope) do
+    for %{
+          "id" => key,
+          "status" => "accepted",
+          "plan" => %{"kind" => "schedule_notice", "value" => %{"filing_rule" => ^scope}},
+          "result" => %{"scheduled_wake_id" => wake}
+        } <- Store.actions(txn, owner, "decision-request-filed:" <> request_id),
+        do: {key, wake}
+  end
+
+  defp scoped_action_entry(txn, request_id, key, wake) do
+    case wake_in_txn(txn, wake) do
+      %{state: state, session_key: session_key} when state != "canceled" ->
+        entry =
+          progress_in_txn(txn, request_id, key) ||
+            case progress_in_txn(txn, request_id) do
+              %{wake_id: ^wake, session_key: ^session_key} = legacy -> legacy
+              _ -> nil
+            end
+
+        if is_nil(entry) and other_binding?(txn, request_id, key) do
+          scoped_entry(request_id, "unresolved", "this release cannot admit a second binding")
+        else
+          %{
+            request_id: request_id,
+            state: (entry && entry.state) || "admitted",
+            binding_key: key,
+            wake_id: wake,
+            filing_wake_id: wake,
+            session_key: session_key,
+            send_op_id: entry && entry.send_op_id,
+            disposition: "selected filing action retained"
+          }
+        end
+
+      _ ->
+        scoped_entry(request_id, "unresolved", "the selected action's wake is unavailable")
+    end
+  end
+
+  defp scoped_entry(request_id, state, disposition) do
+    %{request_id: request_id, state: state, disposition: disposition}
   end
 
   defp listing_coverage(requests) when is_list(requests), do: {:ok, requests, %{}}

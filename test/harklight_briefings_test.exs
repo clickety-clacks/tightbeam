@@ -75,6 +75,8 @@ defmodule Tightbeam.HarklightBriefingsTest do
     session_key = ctx.compiler.session_key
 
     for {rule, operation} <- [{"rule-a", "operation-a"}, {"rule-b", "operation-b"}] do
+      load_briefing_rule(ctx, session_key, rule)
+
       assert {:ok, {binding, wake_id}} =
                DB.transaction(ctx.db, fn txn ->
                  [[fact_id]] =
@@ -91,7 +93,8 @@ defmodule Tightbeam.HarklightBriefingsTest do
                        origin: "remedy:#{rule}",
                        prompt: "Investigate #{request_id}",
                        due_at: System.system_time(:millisecond),
-                       summon: true
+                       summon: true,
+                       filing_rule: %{"source" => "identity", "owner" => "substrate", "name" => rule}
                      }
                    )
 
@@ -130,6 +133,11 @@ defmodule Tightbeam.HarklightBriefingsTest do
       call = %{ctx.call | params: %{filing_wake_id: wake_id}}
       assert {:ok, %{action: :start, op_id: ^operation}} =
                HarklightBriefings.reserve_send(ctx.db, call, request_id)
+
+      catchup_call = %{ctx.call | params: %{rule: rule, limit: 1}}
+
+      assert %{ok: true, requests: [%{binding_key: ^binding, filing_wake_id: ^wake_id, send_op_id: ^operation}]} =
+               HarklightBriefings.catchup(ctx.db, catchup_call, authorized: true)
     end
 
     assert {:error, "harklight_briefing_association_unresolved", _} =
@@ -675,14 +683,14 @@ defmodule Tightbeam.HarklightBriefingsTest do
     })
   end
 
-  defp load_briefing_rule(ctx, target) do
+  defp load_briefing_rule(ctx, target, name \\ "harklight-decision-request-briefing") do
     rules_dir = Path.join(ctx.base_dir, "identity/rules")
 
     File.write!(
-      Path.join(rules_dir, "briefings.toml"),
+      Path.join(rules_dir, "#{name}.toml"),
       """
       [[rule]]
-      name = "harklight-decision-request-briefing"
+      name = "#{name}"
       archetypes = ["*"]
       verb = "condition"
       edges = ["row-commit"]

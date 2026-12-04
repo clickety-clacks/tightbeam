@@ -3072,6 +3072,10 @@ defmodule Tightbeam.Wakes do
       :ok
   end
 
+  @doc false
+  def deliver_rule_notice_in_txn_for_catchup(txn, rule, call, evidence),
+    do: deliver_rule_notice_in_txn(txn, rule, call, evidence)
+
   defp deliver_rule_notice_in_txn(txn, rule, call, evidence, effect \\ :notice) do
     case RuleRuntime.resolve_notice_in_txn(txn, rule, call) do
       {:ok, resolved} ->
@@ -3087,7 +3091,7 @@ defmodule Tightbeam.Wakes do
           summon: true
         }
 
-        wake = schedule_matched_rule_notice_in_txn(txn, effect, rule.name, call, resolved, input)
+        wake = schedule_matched_rule_notice_in_txn(txn, effect, rule, call, resolved, input)
 
         if wake do
           EventLog.lifecycle_in_txn(
@@ -3122,7 +3126,7 @@ defmodule Tightbeam.Wakes do
     end
   end
 
-  defp schedule_matched_rule_notice_in_txn(txn, :reaction_notice, name, call, resolved, input) do
+  defp schedule_matched_rule_notice_in_txn(txn, :reaction_notice, %{name: name}, call, resolved, input) do
     Tightbeam.RowReactions.Notice.schedule_operational_rule_in_txn(
       txn,
       name,
@@ -3132,7 +3136,7 @@ defmodule Tightbeam.Wakes do
     )
   end
 
-  defp schedule_matched_rule_notice_in_txn(txn, :notice, name, call, resolved, input) do
+  defp schedule_matched_rule_notice_in_txn(txn, :notice, %{name: name} = rule, call, resolved, input) do
     case filing_rule_notice_request_id(call) do
       nil ->
         case Tightbeam.RowReactions.Notice.schedule_review_rule_in_txn(
@@ -3156,7 +3160,7 @@ defmodule Tightbeam.Wakes do
           request_id,
           name,
           call.transition,
-          input
+          Map.put(input, :filing_rule, Tightbeam.Rules.remedy_selector(rule))
         )
     end
   end

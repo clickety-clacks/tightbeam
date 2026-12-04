@@ -1361,11 +1361,18 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             }
             Ok(request(identity, "decision-requests", vec![], params))
         }
-        Command::HarklightBriefingsCatchup { identity, limit } => {
-            let params = limit
-                .map(|value| format!("\"limit\":{value}"))
-                .into_iter()
-                .collect();
+        Command::HarklightBriefingsCatchup {
+            identity,
+            limit,
+            rule,
+        } => {
+            let mut params = Vec::new();
+            if let Some(value) = limit {
+                params.push(format!("\"limit\":{value}"));
+            }
+            if let Some(name) = rule {
+                params.push(string_field("rule", name));
+            }
             Ok(request(
                 identity,
                 "harklight-briefings-catchup",
