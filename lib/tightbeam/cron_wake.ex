@@ -1,6 +1,6 @@
 defmodule Tightbeam.CronWake do
   @moduledoc "Elect, store, list and claim recurring wakes in the gateway’s local time zone."
-  alias Tightbeam.{DB, Wakes}
+  alias Tightbeam.{DB, ErrorDiagnostic, Wakes}
   alias Tightbeam.NoticeTransition
   alias Tightbeam.DB.Txn
   require Logger
@@ -219,14 +219,20 @@ defmodule Tightbeam.CronWake do
           reraise error, __STACKTRACE__
 
         error in MatchError ->
-          if match?({:error, %DB.Overloaded{}}, error.term),
-            do: reraise(error, __STACKTRACE__),
-            else: Logger.warning("cron wake #{id} deferred: #{Exception.message(error)}")
+          case error.term do
+            {:error, %DB.Overloaded{}} -> reraise error, __STACKTRACE__
+            {:error, %{__exception__: true} = cause} -> log_deferral(id, cause)
+            _ -> log_deferral(id, error)
+          end
 
         error ->
-          Logger.warning("cron wake #{id} deferred: #{Exception.message(error)}")
+          log_deferral(id, error)
       end
     end)
+  end
+
+  defp log_deferral(id, error) do
+    Logger.warning("cron wake #{id} deferred: #{ErrorDiagnostic.safe_log_summary(error)}")
   end
 
   # The due scan is advisory. Recheck the root inside the transaction that

@@ -1005,6 +1005,15 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
     do: {stamp, [observed_step({:stored_shape, :record_events}, :predecessor, :current) | steps]}
 
   defp observe_query(
+         "ALTER TABLE work_items ADD COLUMN closeReason TEXT CHECK (closeReason IS NULL OR " <>
+           "(state = 'closed' AND closeReason IN ('completed', 'canceled', 'superseded')))",
+         [],
+         stamp,
+         steps
+       ),
+       do: {stamp, [column_step(:work_item_close_reason, ["closeReason"]) | steps]}
+
+  defp observe_query(
          "ALTER TABLE harness_model_rate_limits RENAME TO harness_model_rate_limits_legacy",
          [],
          stamp,
