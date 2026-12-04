@@ -174,6 +174,7 @@ defmodule OnboardWireRuntime do
       end
 
       native_shared_login(config, db, base)
+      managed_logins(config, db, base)
     end)
   end
 
@@ -285,6 +286,142 @@ defmodule OnboardWireRuntime do
       assert File.read!(Path.join(home, "native-fixture-marker")) == home <> "\n"
       refute File.exists?(Path.join(home, ".credentials.json"))
       assert {:ok, [[0]]} = DB.query(db, "SELECT count(*) FROM turns")
+    after
+      Supervisor.stop(listener)
+      GenServer.stop(server)
+    end
+  end
+
+  defp managed_logins(config, db, base) do
+    alias Tightbeam.{Homes, Placement, ProviderAccounts, Schema}
+
+    System.put_env("TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", "1")
+    runtime = Config.Reader.read!("config/runtime.exs", env: :prod)
+    assert Keyword.fetch!(runtime[:tightbeam], :provider_accounts_enabled)
+    :ok = Schema.ensure_all(db, provider_accounts_enabled: true)
+
+    machine = Placement.local_host_name()
+    fake_claude = Path.join([base, "bin", "claude"])
+    cli_bin = Path.expand("cli/target/release")
+
+    select_claude = fn argv ->
+      assert Enum.any?(argv, &String.contains?(&1, "claude-agent-acp"))
+      {JSON.encode!(%{"pinned" => true, "supported" => true, "command" => [fake_claude]}), 0}
+    end
+
+    {:ok, server} =
+      Credentials.start_link(
+        name: Credentials,
+        base_dir: base,
+        machine: machine,
+        provider_accounts_db: db
+      )
+
+    config =
+      Map.merge(config, %{
+        provider_accounts_enabled: true,
+        cli_bin: cli_bin,
+        sh_out: select_claude
+      })
+
+    opts =
+      Router.init(
+        db: db,
+        base_dir: base,
+        handlers: Gateway.handlers(config),
+        cli_token: "synthetic-wire-token"
+      )
+
+    {:ok, listener} =
+      Bandit.start_link(plug: {Router, opts}, port: 0, ip: {127, 0, 0, 1}, startup_log: false)
+
+    try do
+      {:ok, {_address, port}} = ThousandIsland.listener_info(listener)
+
+      for {provider, harness, source} <- [
+            {"anthropic", "claude", "nativeCli"},
+            {"openai", "codex", nil}
+          ] do
+        ids =
+          for label <- ["First", "Second"] do
+            params = %{provider: provider, kind: "subscription"}
+            params = if source, do: Map.put(params, :source, source), else: params
+
+            assert {200,
+                    %{
+                      "result" => %{"accountId" => id, "leaseId" => lease, "stagingPath" => home}
+                    }} =
+                     request(port, Map.merge(params, %{phase: "begin", account: "new", label: label}))
+
+            if harness == "claude" do
+              assert {_, 0} =
+                       System.cmd(fake_claude, ["auth", "login", "--claudeai"],
+                         env: [{"CLAUDE_CONFIG_DIR", home}]
+                       )
+            else
+              File.write!(
+                Path.join(home, "auth.json"),
+                JSON.encode!(%{
+                  tokens: %{
+                    account_id: "synthetic-#{label}",
+                    access_token: "synthetic-access",
+                    refresh_token: "synthetic-refresh"
+                  }
+                })
+              )
+            end
+
+            assert {200, %{"result" => %{"status" => "onboarded", "accountId" => ^id}}} =
+                     request(
+                       port,
+                       Map.merge(params, %{phase: "finish", account: id, leaseId: lease})
+                     )
+
+            assert %{"loginState" => "signed_in", "enabled" => true, "slot" => ^id} =
+                     ProviderAccounts.get(db, id)
+
+            if harness == "claude" do
+              canonical = Homes.home_path(base, machine, :claude, id)
+              assert %{epoch: epoch, path: ^home} =
+                       ProviderAccounts.committed_claude_home(db, machine, id)
+
+              assert home == Homes.claude_epoch_home(canonical, epoch)
+              assert File.read!(Path.join(home, "native-fixture-marker")) == home <> "\n"
+            end
+
+            id
+          end
+
+        assert [first, second] = ids
+        refute first == second
+
+        assert {200, %{"result" => %{"account" => %{"id" => ^first}}}} =
+                 request(port, %{action: "use", accountId: first}, "synthetic-admin", "accounts")
+
+        assert %{"accountId" => ^first} = ProviderAccounts.serving(db, harness, machine)
+        assert %{"loginState" => "signed_in"} = ProviderAccounts.get(db, second)
+
+        setting = %{setting: "account-switching", harness: harness}
+
+        assert {200, %{"result" => %{"value" => %{^harness => "off"}}}} =
+                 request(port, Map.put(setting, :action, "get"), "synthetic-admin", "config")
+
+        assert {200,
+                %{
+                  "result" => %{
+                    "value" => %{^harness => "on"},
+                    "warnings" => [%{"code" => "provider_agreement"}]
+                  }
+                }} =
+                 request(
+                   port,
+                   Map.merge(setting, %{action: "set", value: "on"}),
+                   "synthetic-admin",
+                   "config"
+                 )
+      end
+
+      assert {:ok, [[0]]} = DB.query(db, "SELECT count(*) FROM account_writer_leases")
     after
       Supervisor.stop(listener)
       GenServer.stop(server)
