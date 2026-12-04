@@ -172,6 +172,13 @@ defmodule Tightbeam.RowReactions.Snapshot do
       "work_item" => item,
       "legacy_slate_prompt" => legacy_slate_prompt,
       "open_assignment_count" => count,
+      "work_item_slate_action_current" =>
+        case item && Tightbeam.RowReactions.Store.output_event(txn, item["slateWakeId"]) do
+          {source, _} -> source["id"] == event["id"]
+          _ -> false
+        end,
+      "work_item_followthrough_enabled" => Tightbeam.RowReactions.WorkItemFollowthrough.enabled?(),
+      "work_item_supervision" => Tightbeam.RowReactions.WorkItemFollowthrough.route(txn, item),
       "work_item_wait_active" => Tightbeam.WorkItemWaits.active_in_txn?(txn, id),
       "has_assignments" =>
         Txn.q(txn, "SELECT 1 FROM assignments WHERE workItemId=?1 LIMIT 1", [id]) != [],

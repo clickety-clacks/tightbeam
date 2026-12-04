@@ -406,7 +406,14 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
         insert_row(ctx, id, 2, %{"unbuildable" => %{"class" => class, "code" => code}})
       end
 
-      retry_now(ctx)
+      # Each pass starts at least one row before its time budget runs out:
+      # one pass per row reaches them all, and no failed row is made due again.
+      :ok = DB.execute(ctx.db, "UPDATE pending_recognition SET nextAt=0")
+
+      for _row <- 1..5 do
+        send(ctx.retry, :retry)
+        :sys.get_state(ctx.retry, 30_000)
+      end
 
       codes =
         Map.new(~w(unknown-class unknown-code genuine invalid-sequence compound), fn id ->

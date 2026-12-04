@@ -1055,6 +1055,18 @@
       "family": "row_reaction"
     },
     {
+      "path": "work_item_followthrough_enabled",
+      "family": "row_reaction"
+    },
+    {
+      "path": "work_item_slate_action_current",
+      "family": "row_reaction"
+    },
+    {
+      "path": "work_item_supervision",
+      "family": "row_reaction"
+    },
+    {
       "path": "assignment.effect_kind",
       "family": "reminder",
       "events": [

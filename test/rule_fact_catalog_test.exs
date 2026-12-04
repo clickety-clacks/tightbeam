@@ -153,7 +153,7 @@ defmodule Tightbeam.RuleFactCatalogTest do
     hold open_assignment_count opener_responsibility parent_activity_at personal_session_key
     process_notification_recipient recovery_check request ruling_result_recipients
     scope_participant_archetypes scope_record_session_groups sessions terminal_sources
-    wakes work_item)
+    wakes work_item work_item_followthrough_enabled work_item_slate_action_current work_item_supervision)
 
   @replaced_work_item_facts ~w(work_item.title work_item.state work_item.artifact_titles work_item.artifact_kinds)
   @replaced_assignment_facts ~w(assignment.effect_kind assignment.is_review assignment.notes assignment.verdicts) ++

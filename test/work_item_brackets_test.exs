@@ -72,7 +72,7 @@ defmodule Tightbeam.WorkItemBracketsTest do
     def handle_info({:push, payload}, received), do: {:noreply, [payload | received]}
   end
 
-  setup do
+  setup context do
     previous_item_wait_flag = Application.get_env(:tightbeam, :work_item_waits_enabled)
     Application.put_env(:tightbeam, :work_item_waits_enabled, true)
 
@@ -83,7 +83,29 @@ defmodule Tightbeam.WorkItemBracketsTest do
     end)
 
     db = :"brackets_db_#{System.unique_integer([:positive])}"
-    start_supervised!({DB, path: ":memory:", name: db})
+
+    db_opts =
+      if context[:persistent_db] do
+        base =
+          Path.join(
+            System.tmp_dir!(),
+            "tb-followthrough-restart-#{System.unique_integer([:positive])}"
+          )
+
+        on_exit(fn -> File.rm_rf!(base) end)
+        prepared = Tightbeam.GuardRuntimeFixture.prepare!(base, "schema_shape_runtime.exs")
+
+        [
+          path: Path.join(prepared.base, "state.db"),
+          name: db,
+          guard_inputs: [],
+          payload_root: prepared.payload
+        ]
+      else
+        [path: ":memory:", name: db]
+      end
+
+    start_supervised!({DB, db_opts})
     start_supervised!({ConnRegistry, name: ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
 
@@ -117,12 +139,726 @@ defmodule Tightbeam.WorkItemBracketsTest do
 
     %{
       db: db,
+      db_opts: db_opts,
       law_base: base,
       handlers: handlers,
       carla_main: carla_main,
       holder: holder,
       dsession: dsession
     }
+  end
+
+  test "owner follow-through observes only successful exact notice turns once", ctx do
+    Application.put_env(:tightbeam, :work_item_followthrough_enabled, true)
+    on_exit(fn -> Application.delete_env(:tightbeam, :work_item_followthrough_enabled) end)
+
+    for terminal <- ~w(delivered failed canceled failed_unknown) do
+      item = create(ctx, {:user, "carla"}, %{title: "Follow through #{terminal}"})
+      update(ctx, item.id, %{delivery_owner_session_key: "holder"})
+      {:ok, assignment} = disp_assign(ctx, {:user, "carla"}, "holder", "work", item.id)
+      complete(ctx, "holder", assignment.id)
+      finish_delivery_queue(ctx.db, "holder")
+      wake_id = slate_wake_id(ctx.db, item.id)
+
+      {:ok, seq} =
+        Ledger.enqueue(ctx.db, %{
+          session_key: "holder",
+          message_id: "s_follow_#{terminal}",
+          origin: "process:tightbeam",
+          prompt: "slate notice",
+          wake_id: wake_id
+        })
+
+      {:ok, _} =
+        DB.query(ctx.db, "UPDATE wakes SET state='fired',deliveredTurnSeq=?2 WHERE wakeId=?1", [
+          wake_id,
+          seq
+        ])
+
+      {:ok, turn} = Ledger.claim_next(ctx.db, "holder", "follow-through-test")
+      assert turn.seq == seq
+      assert :ok = Ledger.finish(ctx.db, seq, terminal, nil, owner_lease: turn.owner_lease)
+
+      assert :already_terminal =
+               Ledger.finish(ctx.db, seq, terminal, nil, owner_lease: turn.owner_lease)
+
+      {:ok, rows} =
+        DB.query(
+          ctx.db,
+          "SELECT event FROM row_reaction_events WHERE json_extract(event,'$.operation')='owner_turn_completed' AND json_extract(event,'$.workItemId')=?1",
+          [item.id]
+        )
+
+      if terminal == "delivered" do
+        assert [[encoded]] = rows
+        event = JSON.decode!(encoded)
+        assert event["source"]["id"] == seq
+        assert event["sourceAfter"]["followThrough"]["misses"] == 1
+      else
+        assert rows == []
+      end
+    end
+  end
+
+  test "successive misses keep one owner notice and expose missing supervision", ctx do
+    enable_followthrough()
+    {item, first} = followthrough_item(ctx)
+    finish_notice(ctx, first)
+    second = slate_wake_id(ctx.db, item.id)
+    assert second != first
+    assert Wakes.get(ctx.db, second).session_key == "holder"
+    assert Wakes.get(ctx.db, second).prompt =~ "route: unavailable"
+    assert item_wake_count(ctx.db, item.id) == 1
+    finish_notice(ctx, second)
+    third = slate_wake_id(ctx.db, item.id)
+    assert third != second
+    assert Wakes.get(ctx.db, third).session_key == "holder"
+    assert item_wake_count(ctx.db, item.id) == 1
+    :ok = Tightbeam.RowReactions.recover(ctx.db)
+    assert slate_wake_id(ctx.db, item.id) == third
+    assert item_wake_count(ctx.db, item.id) == 1
+  end
+
+  test "explicit policy elects a unique current exec and ambiguous election stays with owner",
+       ctx do
+    enable_followthrough()
+    session(ctx.db, "exec-a", "carla")
+    session(ctx.db, "exec-b", "carla")
+
+    for candidates <- [["exec-a"], ["exec-a", "exec-b"]] do
+      relations =
+        Enum.map_join(candidates, ",", fn key ->
+          ~s({ owner_session_key = "holder", supervisor_session_key = "#{key}" })
+        end)
+
+      File.write!(Path.join(ctx.law_base, "identity/rules/followthrough-supervision.toml"), """
+      [[reaction]]
+      name = "explicit-supervision"
+      family = "work-item-followthrough-supervision"
+      archetypes = ["*"]
+      english = "Explicit current supervision for this isolated test."
+      settings = { relations = [#{relations}] }
+      """)
+
+      Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+      {item, first} = followthrough_item(ctx)
+      finish_notice(ctx, first)
+      second = slate_wake_id(ctx.db, item.id)
+      assert Wakes.get(ctx.db, second).session_key == "holder"
+      finish_notice(ctx, second)
+      notice = Wakes.get(ctx.db, slate_wake_id(ctx.db, item.id))
+      assert notice.session_key == if(length(candidates) == 1, do: "exec-a", else: "holder")
+
+      assert notice.prompt =~
+               if(length(candidates) == 1, do: "route: available", else: "route: ambiguous")
+
+      assert item_wake_count(ctx.db, item.id) == 1
+      :ok = Tightbeam.RowReactions.recover(ctx.db)
+      assert Wakes.get(ctx.db, slate_wake_id(ctx.db, item.id)).session_key == notice.session_key
+
+      Application.put_env(:tightbeam, :work_item_followthrough_enabled, false)
+      :ok = Tightbeam.RowReactions.recover(ctx.db)
+      assert Wakes.get(ctx.db, slate_wake_id(ctx.db, item.id)).session_key == "holder"
+      assert item_wake_count(ctx.db, item.id) == 1
+      enable_followthrough()
+    end
+  end
+
+  test "disposition, new work, custody change and cancellation before terminal do not count",
+       ctx do
+    enable_followthrough()
+    session(ctx.db, "next-owner", "carla")
+
+    for change <- [:close, :assign, :handoff, :cancel] do
+      {item, first} = followthrough_item(ctx)
+      turn = start_notice(ctx, first)
+
+      case change do
+        :close ->
+          dispose(ctx, "work-item-close", {:user, "carla"}, item.id)
+
+        :assign ->
+          disp_assign(ctx, {:user, "carla"}, "holder", "next work", item.id)
+
+        :handoff ->
+          update(ctx, item.id, %{delivery_owner_session_key: "next-owner"})
+
+        :cancel ->
+          current = slate_wake_id(ctx.db, item.id)
+
+          DB.transaction(ctx.db, fn txn ->
+            command = %{
+              wake_id: current,
+              requester: %{kind: "process", id: "tightbeam:row-reactions"},
+              reason_kind: "superseded",
+              causal_source: %{kind: "wake", id: current}
+            }
+
+            {:ok, outcome} = Wakes.public_cancellation_outcome_in_txn(txn, command)
+            Wakes.cancel_in_txn(txn, Map.put(command, :outcome, outcome))
+          end)
+      end
+
+      :ok = Ledger.finish(ctx.db, turn.seq, "delivered", nil, owner_lease: turn.owner_lease)
+
+      assert {:ok, [[0]]} =
+               DB.query(
+                 ctx.db,
+                 "SELECT COUNT(*) FROM row_reaction_events WHERE json_extract(event,'$.operation')='owner_turn_completed' AND json_extract(event,'$.workItemId')=?1",
+                 [item.id]
+               )
+    end
+  end
+
+  test "standing item wait suppresses terminal follow-through and resets after resolution", ctx do
+    enable_followthrough()
+    {item, first} = followthrough_item(ctx)
+    turn = start_notice(ctx, first)
+
+    assert %{wait: %{active: true}} =
+             record_item_wait(ctx, item.id, %{
+               condition_kind: "test-dependency",
+               condition_scope: item.id
+             })
+
+    :ok = Ledger.finish(ctx.db, turn.seq, "delivered", nil, owner_lease: turn.owner_lease)
+    assert item_wake_count(ctx.db, item.id) == 1
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM row_reaction_events WHERE json_extract(event,'$.operation')='owner_turn_completed' AND json_extract(event,'$.workItemId')=?1",
+               [item.id]
+             )
+
+    :ok = Tightbeam.RowReactions.recover(ctx.db)
+    assert slate_wake_id(ctx.db, item.id) == nil
+    scheduler = item_wait_scheduler(ctx)
+
+    Tightbeam.ConditionFacts.file(ctx.db, scheduler, %{
+      kind: "test-dependency",
+      scope: item.id,
+      origin: "process:tightbeam"
+    })
+
+    refute get(ctx, item.id).wait.active
+    finish_delivery_queue(ctx.db, "holder")
+    resumed = slate_wake_id(ctx.db, item.id)
+    assert is_binary(resumed)
+    finish_notice(ctx, resumed)
+    event = item_observation(ctx.db, item.id, "owner_turn_completed")
+    assert event["sourceAfter"]["followThrough"]["misses"] == 1
+  end
+
+  test "terminal rollback emits no follow-up and retry commits one", ctx do
+    enable_followthrough()
+    {item, first} = followthrough_item(ctx)
+    turn = start_notice(ctx, first)
+    pending = slate_wake_id(ctx.db, item.id)
+
+    assert {:error, %RuntimeError{}} =
+             DB.transaction(ctx.db, fn txn ->
+               assert Ledger.finish_in_txn(txn, turn.seq, "delivered", nil,
+                        owner_lease: turn.owner_lease
+                      )
+
+               raise "rollback terminal"
+             end)
+
+    assert slate_wake_id(ctx.db, item.id) == pending
+    assert Wakes.get(ctx.db, pending).state == "pending"
+    assert :ok = Ledger.finish(ctx.db, turn.seq, "delivered", nil, owner_lease: turn.owner_lease)
+    refute slate_wake_id(ctx.db, item.id) == pending
+    assert Wakes.get(ctx.db, pending).state == "canceled"
+    assert item_wake_count(ctx.db, item.id) == 1
+  end
+
+  test "gateway delivery provenance drives follow-through for the actual owner turn", ctx do
+    enable_followthrough()
+    {item, first} = followthrough_item(ctx)
+    deliver_bracket_wake(ctx.db, Wakes.get(ctx.db, first))
+    source = Wakes.get(ctx.db, first)
+    assert is_integer(source.delivered_turn_seq)
+
+    assert {:ok, [["delivered"]]} =
+             DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [source.delivered_turn_seq])
+
+    next = Wakes.get(ctx.db, slate_wake_id(ctx.db, item.id))
+    assert next.prompt =~ "completed owner turn"
+    assert item_wake_count(ctx.db, item.id) == 1
+  end
+
+  test "successor starts a new episode after coverage replaces the pending follow-up", ctx do
+    enable_followthrough()
+    session(ctx.db, "successor-owner", "carla")
+    {item, first} = followthrough_item(ctx)
+    finish_notice(ctx, first)
+    pending = slate_wake_id(ctx.db, item.id)
+    update(ctx, item.id, %{delivery_owner_session_key: "successor-owner"})
+    successor = slate_wake_id(ctx.db, item.id)
+    assert successor != pending
+    assert Wakes.get(ctx.db, pending).state == "canceled"
+    assert Wakes.get(ctx.db, successor).session_key == "successor-owner"
+    assert item_wake_count(ctx.db, item.id) == 1
+    assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+    assert slate_wake_id(ctx.db, item.id) == successor
+    finish_notice(ctx, successor)
+
+    {:ok, [[encoded]]} =
+      DB.query(
+        ctx.db,
+        "SELECT event FROM row_reaction_events WHERE json_extract(event,'$.operation')='owner_turn_completed' AND json_extract(event,'$.workItemId')=?1 ORDER BY admittedAt DESC,rowid DESC LIMIT 1",
+        [item.id]
+      )
+
+    context = JSON.decode!(encoded)["sourceAfter"]["followThrough"]
+    assert context["ownerSessionKey"] == "successor-owner"
+    assert context["misses"] == 1
+    assert item_wake_count(ctx.db, item.id) == 1
+  end
+
+  test "a disposition after successful terminal withdraws the sole follow-up", ctx do
+    enable_followthrough()
+
+    for disposition <- [:close, :assign, :wait] do
+      {item, first} = followthrough_item(ctx)
+      finish_notice(ctx, first)
+      pending = slate_wake_id(ctx.db, item.id)
+
+      case disposition do
+        :close ->
+          dispose(ctx, "work-item-close", {:user, "carla"}, item.id)
+
+        :assign ->
+          disp_assign(ctx, {:user, "carla"}, "holder", "next work", item.id)
+
+        :wait ->
+          record_item_wait(ctx, item.id, %{
+            condition_kind: "after-terminal",
+            condition_scope: item.id
+          })
+      end
+
+      assert Wakes.get(ctx.db, pending).state == "canceled"
+      assert slate_wake_id(ctx.db, item.id) == nil
+      :ok = Tightbeam.RowReactions.recover(ctx.db)
+      assert Wakes.get(ctx.db, pending).state == "canceled"
+    end
+  end
+
+  test "one successful batch counts each slate source and ignores its disposed sibling", ctx do
+    enable_followthrough()
+    {item, first} = followthrough_item(ctx)
+    {sibling, second} = followthrough_item(ctx)
+    _ = NoticeBatcher.recover(ctx.db, System.system_time(:millisecond) + 1000)
+    assert [%{delivery_wake_id: carrier}] = NoticeBatcher.source_refs(ctx.db, first)
+    assert [%{delivery_wake_id: ^carrier}] = NoticeBatcher.source_refs(ctx.db, second)
+    {:ok, turn} = Ledger.claim_next(ctx.db, "holder", "batch-follow-through-test")
+    assert turn.wake_id == carrier
+    assert %{ok: true} = dispose(ctx, "work-item-close", {:user, "carla"}, sibling.id)
+    assert :ok = Ledger.finish(ctx.db, turn.seq, "delivered", nil, owner_lease: turn.owner_lease)
+    assert item_wake_count(ctx.db, item.id) == 1
+    assert item_wake_count(ctx.db, sibling.id) == 0
+    assert item_observation(ctx.db, item.id, "owner_turn_completed")["source"]["id"] == turn.seq
+  end
+
+  test "follow-through stays disabled when recorded item waits are disabled", ctx do
+    enable_followthrough()
+    Application.put_env(:tightbeam, :work_item_waits_enabled, false)
+    refute Tightbeam.RowReactions.work_item_followthrough_enabled?()
+    {item, first} = followthrough_item(ctx)
+    finish_notice(ctx, first)
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM row_reaction_events WHERE json_extract(event,'$.operation')='owner_turn_completed' AND json_extract(event,'$.workItemId')=?1",
+               [item.id]
+             )
+
+    assert Wakes.get(ctx.db, slate_wake_id(ctx.db, item.id)).due_at >
+             System.system_time(:millisecond) + 60_000
+  end
+
+  test "disabling either flag restores one ordinary horizon across repeated recovery", ctx do
+    enable_followthrough()
+
+    for flag <- [:work_item_followthrough_enabled, :work_item_waits_enabled] do
+      Application.put_env(:tightbeam, :work_item_followthrough_enabled, true)
+      Application.put_env(:tightbeam, :work_item_waits_enabled, true)
+      {item, first} = followthrough_item(ctx)
+      finish_notice(ctx, first)
+      pending = slate_wake_id(ctx.db, item.id)
+      assert Wakes.get(ctx.db, pending).prompt =~ "completed owner turn"
+      Application.put_env(:tightbeam, flag, false)
+      :ok = Tightbeam.RowReactions.recover(ctx.db)
+      restored = Wakes.get(ctx.db, slate_wake_id(ctx.db, item.id))
+      assert restored.wake_id == pending
+      assert restored.session_key == "holder"
+      refute restored.prompt =~ "completed owner turn"
+      assert restored.due_at > System.system_time(:millisecond) + 60_000
+      :ok = Tightbeam.RowReactions.recover(ctx.db)
+      assert Wakes.get(ctx.db, pending).due_at == restored.due_at
+      assert item_wake_count(ctx.db, item.id) == 1
+      assert %{ok: true} = dispose(ctx, "work-item-close", {:user, "carla"}, item.id)
+    end
+  end
+
+  test "terminally undeliverable follow-up retries the actual pointer with bounded pacing", ctx do
+    enable_followthrough()
+    {item, first} = followthrough_item(ctx)
+    finish_notice(ctx, first)
+    failed = slate_wake_id(ctx.db, item.id)
+    at = System.system_time(:millisecond)
+
+    {:ok, {:canceled, _}} =
+      DB.transaction(ctx.db, fn txn ->
+        Wakes.undeliverable_delivery_in_txn(txn, failed, "target unavailable", at)
+      end)
+
+    retry = slate_wake_id(ctx.db, item.id)
+    assert retry != failed
+    assert Wakes.get(ctx.db, failed).state == "canceled"
+    wake = Wakes.get(ctx.db, retry)
+    assert wake.due_at >= at + 30_000
+    assert wake.due_at <= at + 1_800_000
+    assert wake.session_key == "holder"
+    for _ <- 1..2, do: assert(:ok == Tightbeam.RowReactions.recover(ctx.db))
+    assert slate_wake_id(ctx.db, item.id) == retry
+    assert Wakes.get(ctx.db, retry).due_at == wake.due_at
+    assert item_wake_count(ctx.db, item.id) == 1
+
+    session(ctx.db, "retry-successor", "carla")
+    update(ctx, item.id, %{delivery_owner_session_key: "retry-successor"})
+
+    successor = slate_wake_id(ctx.db, item.id)
+    assert successor != retry
+    assert Wakes.get(ctx.db, retry).state == "canceled"
+    assert Wakes.get(ctx.db, successor).session_key == "retry-successor"
+    assert item_wake_count(ctx.db, item.id) == 1
+
+    # The ownership transition elects a new coverage notice. Its first failed
+    # attempt starts a fresh retry chain; later failures still reach the cap.
+    for attempt <- 1..9 do
+      previous = slate_wake_id(ctx.db, item.id)
+      before = System.system_time(:millisecond)
+
+      {:ok, {:canceled, _}} =
+        DB.transaction(ctx.db, fn txn ->
+          Wakes.undeliverable_delivery_in_txn(txn, previous, "target unavailable", before)
+        end)
+
+      after_at = System.system_time(:millisecond)
+      next = Wakes.get(ctx.db, slate_wake_id(ctx.db, item.id))
+      delay = min(30_000 * Integer.pow(2, attempt - 1), 1_800_000)
+      assert next.wake_id != previous
+      assert next.session_key == "retry-successor"
+      assert next.due_at >= before + delay
+      assert next.due_at <= after_at + delay
+      assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+      assert slate_wake_id(ctx.db, item.id) == next.wake_id
+      assert item_wake_count(ctx.db, item.id) == 1
+    end
+
+    assert {:ok, [[1, 1]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*), MAX(json_extract(event,'$.sourceAfter.followThrough.misses')) FROM row_reaction_events WHERE json_extract(event,'$.operation')='owner_turn_completed' AND json_extract(event,'$.workItemId')=?1",
+               [item.id]
+             )
+  end
+
+  test "a real wait withdraws the paced retry without reviving the failed notice", ctx do
+    enable_followthrough()
+    {item, first} = followthrough_item(ctx)
+    finish_notice(ctx, first)
+    failed = slate_wake_id(ctx.db, item.id)
+
+    {:ok, {:canceled, _}} =
+      DB.transaction(ctx.db, fn txn ->
+        Wakes.undeliverable_delivery_in_txn(
+          txn,
+          failed,
+          "target unavailable",
+          System.system_time(:millisecond)
+        )
+      end)
+
+    retry = slate_wake_id(ctx.db, item.id)
+    assert retry != failed
+
+    assert %{wait: %{active: true}} =
+             record_item_wait(ctx, item.id, %{
+               condition_kind: "retry-dependency",
+               condition_scope: item.id
+             })
+
+    for _ <- 1..2, do: assert(:ok == Tightbeam.RowReactions.recover(ctx.db))
+    assert slate_wake_id(ctx.db, item.id) == nil
+    assert Wakes.get(ctx.db, retry).state == "canceled"
+    assert Wakes.get(ctx.db, failed).state == "canceled"
+    assert item_wake_count(ctx.db, item.id) == 1
+  end
+
+  test "scalar supervision settings leave ordinary operations and terminal commits available",
+       ctx do
+    enable_followthrough()
+
+    for scalar <- [~s("invalid"), "true", "7"], enabled <- [false, true] do
+      Application.put_env(:tightbeam, :work_item_followthrough_enabled, enabled)
+
+      File.write!(Path.join(ctx.law_base, "identity/rules/followthrough-supervision.toml"), """
+      [[reaction]]
+      name = "explicit-supervision"
+      family = "work-item-followthrough-supervision"
+      archetypes = ["*"]
+      english = "Malformed supervision must not block ordinary work."
+      settings = { relations = #{scalar} }
+      """)
+
+      Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+      {item, first} = followthrough_item(ctx)
+      finish_notice(ctx, first)
+      wake = Wakes.get(ctx.db, slate_wake_id(ctx.db, item.id))
+      assert wake.session_key == "holder"
+      if enabled, do: assert(wake.prompt =~ "route: unavailable")
+      assert %{ok: true} = dispose(ctx, "work-item-close", {:user, "carla"}, item.id)
+      assert item_wake_count(ctx.db, item.id) == 0
+    end
+  end
+
+  test "flag-off retries survive old served rules through recovery and real delivery", ctx do
+    Application.delete_env(:tightbeam, :work_item_followthrough_enabled)
+
+    File.cp!(
+      Path.join(__DIR__, "fixtures/work_items/pre_followthrough_rules.toml"),
+      Path.join(ctx.law_base, "identity/rules/row-reaction-work-items.toml")
+    )
+
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    {item, first} = followthrough_item(ctx)
+
+    {:ok, {:canceled, _}} =
+      DB.transaction(ctx.db, fn txn ->
+        Wakes.undeliverable_delivery_in_txn(
+          txn,
+          first,
+          "recipient unavailable",
+          System.system_time(:millisecond)
+        )
+      end)
+
+    retry = slate_wake_id(ctx.db, item.id)
+    assert retry != first
+    for _ <- 1..2, do: assert(:ok == Tightbeam.RowReactions.recover(ctx.db))
+    assert slate_wake_id(ctx.db, item.id) == retry
+    assert item_wake_count(ctx.db, item.id) == 1
+    _ = NoticeBatcher.recover(ctx.db, Wakes.get(ctx.db, retry).due_at + 1000)
+    assert [%{delivery_wake_id: carrier}] = NoticeBatcher.source_refs(ctx.db, retry)
+    {:ok, turn} = Ledger.claim_next(ctx.db, "holder", "old-rule-retry")
+    assert turn.wake_id == carrier
+    assert :ok = Ledger.finish(ctx.db, turn.seq, "delivered", nil, owner_lease: turn.owner_lease)
+    assert :ok = Wakes.reconcile_turn_delivered_sources(ctx.db, turn.seq)
+    assert item_wake_count(ctx.db, item.id) == 1
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM row_reaction_events WHERE json_extract(event,'$.operation')='owner_turn_completed' AND json_extract(event,'$.workItemId')=?1",
+               [item.id]
+             )
+  end
+
+  test "oversized ordinary routing notice keeps its cancellation through general recovery", ctx do
+    Application.delete_env(:tightbeam, :work_item_followthrough_enabled)
+    path = Path.join(ctx.law_base, "identity/rules/row-reaction-work-items.toml")
+    oversized = String.duplicate("x", 1_100_000)
+
+    rules =
+      String.replace(
+        File.read!(path),
+        ~s(template = "work-item-routing",),
+        ~s(template = "work-item-routing", prompt = "#{oversized}",)
+      )
+
+    File.write!(path, rules)
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    item = create(ctx, {:user, "carla"}, %{title: "Ordinary routing size failure"})
+    first = routing_wake_id(ctx.db, item.id)
+    wake = Wakes.get(ctx.db, first)
+
+    DB.query(ctx.db, "UPDATE sessions SET harness='codex' WHERE sessionKey=?1", [wake.session_key])
+
+    assert byte_size(wake.prompt) == 1_100_000
+    _ = NoticeBatcher.recover(ctx.db, wake.due_at + 1000)
+    assert Wakes.get(ctx.db, first).state == "canceled"
+    for _ <- 1..2, do: assert(:ok == Tightbeam.RowReactions.recover(ctx.db))
+    assert routing_wake_id(ctx.db, item.id) == nil
+    assert item_wake_count(ctx.db, item.id) == 0
+
+    assert {:ok, [["canceled"]]} =
+             DB.query(
+               ctx.db,
+               "SELECT status FROM row_reaction_actions WHERE json_extract(result,'$.wake_id')=?1",
+               [first]
+             )
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM wake_retry_attempts WHERE predecessorWakeId=?1",
+               [first]
+             )
+
+    assert {:ok, [[1]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM lifecycle_events WHERE kind='notice_source_submission_too_large' AND subject=?1",
+               [first]
+             )
+  end
+
+  test "oversized rendered slate becomes one paced compact retry without an owner miss", ctx do
+    Application.delete_env(:tightbeam, :work_item_followthrough_enabled)
+    rules_path = Path.join(ctx.law_base, "identity/rules/row-reaction-work-items.toml")
+    oversized = String.duplicate("x", 1_100_000)
+    rules = File.read!(rules_path)
+
+    rules =
+      Regex.replace(
+        ~r/prompt = .*?, replace_wake_id =/,
+        rules,
+        fn _ -> "prompt = \"#{oversized}\", replace_wake_id =" end
+      )
+
+    File.write!(rules_path, rules)
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    DB.query(ctx.db, "UPDATE sessions SET harness='codex' WHERE sessionKey='holder'", [])
+    {item, coverage} = followthrough_item(ctx)
+    assert Wakes.get(ctx.db, coverage).prompt =~ "Open a card, record a wait"
+    # Coverage events have a substrate prompt. Actual delivery rearms the
+    # ordinary slate using the elected rule's oversized rendered prompt.
+    finish_notice(ctx, coverage)
+    first = slate_wake_id(ctx.db, item.id)
+    assert first != coverage
+    assert byte_size(Wakes.get(ctx.db, first).prompt) == 1_100_000
+    at = System.system_time(:millisecond)
+    _ = NoticeBatcher.recover(ctx.db, Wakes.get(ctx.db, first).due_at + 1000)
+    retry = slate_wake_id(ctx.db, item.id)
+    assert retry != first
+    assert Wakes.get(ctx.db, first).state == "canceled"
+    compact = Wakes.get(ctx.db, retry)
+    assert compact.due_at >= at + 30_000
+    assert compact.prompt =~ item.id
+    assert compact.prompt =~ "exceeded the delivery limit"
+    assert byte_size(compact.prompt) < 1000
+    for _ <- 1..2, do: assert(:ok == Tightbeam.RowReactions.recover(ctx.db))
+    assert Wakes.get(ctx.db, retry).prompt == compact.prompt
+    assert item_wake_count(ctx.db, item.id) == 1
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM row_reaction_events WHERE json_extract(event,'$.operation')='owner_turn_completed' AND json_extract(event,'$.workItemId')=?1",
+               [item.id]
+             )
+
+    assert {:ok, [[1]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM lifecycle_events WHERE kind='notice_source_submission_too_large' AND subject=?1",
+               [first]
+             )
+
+    _ = NoticeBatcher.recover(ctx.db, compact.due_at + 1000)
+    assert [%{delivery_wake_id: carrier}] = NoticeBatcher.source_refs(ctx.db, retry)
+    {:ok, turn} = Ledger.claim_next(ctx.db, "holder", "compact-retry")
+    assert turn.wake_id == carrier
+    assert :ok = Ledger.finish(ctx.db, turn.seq, "delivered", nil, owner_lease: turn.owner_lease)
+    assert :ok = Wakes.reconcile_turn_delivered_sources(ctx.db, turn.seq)
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM row_reaction_events WHERE json_extract(event,'$.operation')='owner_turn_completed' AND json_extract(event,'$.workItemId')=?1",
+               [item.id]
+             )
+
+    assert item_wake_count(ctx.db, item.id) == 1
+  end
+
+  @tag persistent_db: true
+  test "database restart retains the episode and single pending follow-up", ctx do
+    enable_followthrough()
+    {item, first} = followthrough_item(ctx)
+    finish_notice(ctx, first)
+    pending = slate_wake_id(ctx.db, item.id)
+    stop_supervised!(DB)
+    start_supervised!({DB, ctx.db_opts})
+    :ok = Tightbeam.Schema.ensure_all(ctx.db)
+    :ok = Tightbeam.RowReactions.recover(ctx.db)
+    assert slate_wake_id(ctx.db, item.id) == pending
+    assert item_wake_count(ctx.db, item.id) == 1
+    finish_notice(ctx, pending)
+
+    {:ok, [[encoded]]} =
+      DB.query(
+        ctx.db,
+        "SELECT event FROM row_reaction_events WHERE json_extract(event,'$.operation')='owner_turn_completed' AND json_extract(event,'$.workItemId')=?1 ORDER BY admittedAt DESC,rowid DESC LIMIT 1",
+        [item.id]
+      )
+
+    assert JSON.decode!(encoded)["sourceAfter"]["followThrough"]["misses"] == 2
+    assert item_wake_count(ctx.db, item.id) == 1
+  end
+
+  defp enable_followthrough do
+    prior = Application.get_env(:tightbeam, :work_item_followthrough_enabled)
+    Application.put_env(:tightbeam, :work_item_followthrough_enabled, true)
+
+    on_exit(fn ->
+      if is_nil(prior),
+        do: Application.delete_env(:tightbeam, :work_item_followthrough_enabled),
+        else: Application.put_env(:tightbeam, :work_item_followthrough_enabled, prior)
+    end)
+  end
+
+  defp followthrough_item(ctx) do
+    item = create(ctx, {:user, "carla"}, %{title: "Owner follow-through"})
+    update(ctx, item.id, %{delivery_owner_session_key: "holder"})
+    {:ok, assignment} = disp_assign(ctx, {:user, "carla"}, "holder", "work", item.id)
+    complete(ctx, "holder", assignment.id)
+    finish_delivery_queue(ctx.db, "holder")
+    {item, slate_wake_id(ctx.db, item.id)}
+  end
+
+  defp start_notice(ctx, wake_id) do
+    wake = Wakes.get(ctx.db, wake_id)
+
+    {:ok, seq} =
+      Ledger.enqueue(ctx.db, %{
+        session_key: wake.session_key,
+        message_id: "s_notice_#{System.unique_integer([:positive])}",
+        origin: "process:tightbeam",
+        prompt: wake.prompt,
+        wake_id: wake_id
+      })
+
+    {:ok, _} =
+      DB.query(ctx.db, "UPDATE wakes SET state='fired',deliveredTurnSeq=?2 WHERE wakeId=?1", [
+        wake_id,
+        seq
+      ])
+
+    :ok = WorkItems.reconcile_delivered_brackets(ctx.db, wake.session_key, wake_id)
+    {:ok, turn} = Ledger.claim_next(ctx.db, wake.session_key, "follow-through-test")
+    assert turn.seq == seq
+    turn
+  end
+
+  defp finish_notice(ctx, wake_id) do
+    turn = start_notice(ctx, wake_id)
+    assert :ok = Ledger.finish(ctx.db, turn.seq, "delivered", nil, owner_lease: turn.owner_lease)
   end
 
   test "item waits default off refuses commands without storing wakes or links", ctx do
