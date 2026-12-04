@@ -205,6 +205,59 @@ defmodule Tightbeam.ArtifactContentFetchTest do
     end
   end
 
+  test "pinned fetch reports tombstones with audit rather than garbage or hash mismatch", ctx do
+    store =
+      start_supervised!(
+        {Tightbeam.ArtifactBlobStore,
+         root: ctx.root,
+         floor_bytes: 0,
+         floor_percent: 0,
+         disk_space: fn _ -> {:ok, 100_000, 90_000} end}
+      )
+
+    config = %{db: ctx.db, artifact_blob_store: store, artifact_blob_root: ctx.root}
+    handlers = Tightbeam.Gateway.handlers(config)
+
+    call = %{
+      principal: {:session, "content-fixture"},
+      session_key: "content-fixture",
+      params: %{
+        kind: "report",
+        title: "Pinned",
+        work_item_id: "wi_content_fixture",
+        origin_path: "https://example.test/report",
+        content_base64: Base.encode64("payload")
+      }
+    }
+
+    artifact = handlers["artifact-record"].(call)
+    assert artifact.custody == "pinned"
+
+    result =
+      handlers["artifact-content-tombstone"].(%{
+        principal: call.principal,
+        params: %{sha256: artifact.content_sha256, reason: "discarded"}
+      })
+
+    metadata = result.tombstone
+    assert metadata["who"] == "session:content-fixture"
+    result = fetch(ctx, artifact.artifact_id, config)
+    assert result.code == "artifact_tombstoned"
+    assert result.message == "tombstoned: discarded"
+    assert result.tombstone == metadata
+    refute Map.has_key?(result, :content_base64)
+
+    assert handlers["artifact-content-tombstone"].(%{
+             principal: call.principal,
+             params: %{sha256: String.duplicate("f", 64), reason: "discarded"}
+           }).code == "not_found"
+
+    # The unchanged artifact row becomes readable again after a new capture.
+    restored = handlers["artifact-record"].(call)
+    assert restored.content_sha256 == artifact.content_sha256
+    assert fetch(ctx, artifact.artifact_id, config).content_base64 == Base.encode64("payload")
+  end
+
   defp fetch(ctx, id, config \\ %{}) do
     handler = Tightbeam.Gateway.handlers(Map.merge(%{db: ctx.db, base_dir: ctx.root}, config))
 

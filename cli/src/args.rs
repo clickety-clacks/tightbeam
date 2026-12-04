@@ -201,6 +201,11 @@ pub enum Command {
         produced_by_assignment_id: Option<String>,
         allow_unpinned: bool,
     },
+    ArtifactContentTombstone {
+        identity: Identity,
+        sha256: String,
+        reason: String,
+    },
     ArtifactContentFetch {
         identity: Identity,
         artifact_id: String,
@@ -1195,6 +1200,9 @@ COMMANDS:
       Archived reads report their source and hash status. The original path is never read.
   artifact-content-promote <artifactId>
       Copy a verified legacy capture into the pinned store.
+  artifact-content-tombstone <sha256> --reason <text>
+      Atomically replace a known blob with an audit tombstone; repeated calls keep its first reason.
+      Affects every artifact sharing the blob. Re-capturing the content restores its bytes.
   artifact-content-capacity
       Read the store's used, staged, free, and effective limit bytes.
   workspace-cleanup status [--session <key>]
@@ -3294,6 +3302,25 @@ fn parse_flags(
             Ok(Command::HarnessHealthRetry {
                 identity: identity(flags)?,
                 incident_id: parsed.positional[1].clone(),
+            })
+        }
+        "artifact-content-tombstone" => {
+            if parsed.positional.len() != 2
+                || parsed.positional[1].is_empty()
+                || nonempty(flags, "reason").is_none()
+                || flags.keys().any(|flag| {
+                    !matches!(flag.as_str(), "reason" | "as" | "as-user" | "as-process")
+                })
+            {
+                return Err(
+                    "usage: tightbeam artifact-content-tombstone <sha256> --reason <text>"
+                        .to_owned(),
+                );
+            }
+            Ok(Command::ArtifactContentTombstone {
+                identity: identity(flags)?,
+                sha256: parsed.positional[1].clone(),
+                reason: nonempty(flags, "reason").unwrap(),
             })
         }
         "artifact-content-fetch" => {
@@ -8600,6 +8627,7 @@ mod tests {
                 "artifact-record",
                 "artifact-content-fetch",
                 "artifact-content-promote",
+                "artifact-content-tombstone",
                 "artifact-content-capacity",
                 "artifacts",
                 "attest",
@@ -10717,6 +10745,33 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn tombstone_requires_hash_and_nonempty_reason() {
+        for argv in [
+            vec!["artifact-content-tombstone"],
+            vec!["artifact-content-tombstone", "hash"],
+            vec!["artifact-content-tombstone", "hash", "--reason", ""],
+            vec![
+                "artifact-content-tombstone",
+                "hash",
+                "--reason",
+                "unused",
+                "extra",
+            ],
+        ] {
+            assert!(parse(strings(&argv)).is_err());
+        }
+        assert!(matches!(
+            parse(strings(&[
+                "artifact-content-tombstone",
+                "hash",
+                "--reason",
+                "unused"
+            ])),
+            Ok(Command::ArtifactContentTombstone { .. })
+        ));
     }
 
     #[test]

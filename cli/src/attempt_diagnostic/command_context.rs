@@ -90,6 +90,7 @@ impl CommandContext {
             HarklightBriefingsCatchup { .. } => ("cli.harklight_briefings_catchup", DispatchPath),
             HarklightRetry { .. } => ("cli.harklight_retry", DispatchPath),
             Described { .. } => ("cli.described", DispatchPath),
+            ArtifactContentTombstone { .. } => ("cli.artifact_content_tombstone", DispatchPath),
             ArtifactContentFetch { .. } => ("cli.artifact_content_fetch", DispatchPath),
             ArtifactContentPromote { .. } => ("cli.artifact_content_promote", DispatchPath),
             ArtifactContentCapacity { .. } => ("cli.artifact_content_capacity", DispatchPath),
@@ -510,7 +511,8 @@ fn dispatch_effect(command: &Command) -> EffectContract {
             _ => Unknown,
         },
 
-        ArtifactRecord { .. }
+        ArtifactContentTombstone { .. }
+        | ArtifactRecord { .. }
         | ArtifactContentPromote { .. }
         | HarnessHealthRetry { .. }
         | FactProducerClaim { .. }

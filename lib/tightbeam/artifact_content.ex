@@ -158,6 +158,9 @@ defmodule Tightbeam.ArtifactContent do
           result
         end
 
+      {:error, {:tombstoned, metadata}} ->
+        Tightbeam.ArtifactBlobTombstone.notice(metadata)
+
       {:error, reason} ->
         %{
           code: "artifact_pin_unavailable",

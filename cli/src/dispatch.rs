@@ -521,6 +521,19 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             vec![],
             vec![string_field("incidentId", incident_id)],
         )),
+        Command::ArtifactContentTombstone {
+            identity,
+            sha256,
+            reason,
+        } => Ok(request(
+            identity,
+            "artifact-content-tombstone",
+            vec![],
+            vec![
+                string_field("sha256", sha256),
+                string_field("reason", reason),
+            ],
+        )),
         Command::ArtifactContentFetch {
             identity,
             artifact_id,
@@ -4749,6 +4762,7 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::HarnessHealthEvidenceOther { identity, .. }
         | Command::HarnessHealthRetry { identity, .. }
         | Command::ArtifactRecord { identity, .. }
+        | Command::ArtifactContentTombstone { identity, .. }
         | Command::ArtifactContentFetch { identity, .. }
         | Command::ArtifactContentPromote { identity, .. }
         | Command::ArtifactContentCapacity { identity, .. }
@@ -5633,6 +5647,23 @@ mod tests {
             assert_eq!(request["params"]["ownerUserId"], "carla");
             assert!(request.get("asUser").is_none());
         }
+    }
+
+    #[test]
+    fn tombstone_sends_sha_reason_and_identity() {
+        let request = build_request(&parse(&[
+            "artifact-content-tombstone",
+            "hash",
+            "--reason",
+            "unused",
+            "--as-user",
+            "carla",
+        ]))
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&request.body_json).unwrap(),
+            serde_json::json!({"verb":"artifact-content-tombstone", "asUser":"carla", "params":{"sha256":"hash", "reason":"unused"}})
+        );
     }
 
     #[test]
