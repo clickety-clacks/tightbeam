@@ -835,6 +835,9 @@ defmodule Tightbeam.HarnessRecoveryMainWakeTest do
 
     {_loaded, base} = load_seed_reactions!()
     rule_path = Path.join([base, "identity", "rules", "harness-recovery-main-wake.toml"])
+    # The incident's review route can already have an admitted Main turn.
+    # Keep this sibling's recipient free so the assertion exercises delivery.
+    healthy_recipient = recovery_member!(ctx.db, "agent:wi3:healthy-sibling", "owner-a")
 
     broken_recovery =
       File.read!(rule_path)
@@ -857,7 +860,7 @@ defmodule Tightbeam.HarnessRecoveryMainWakeTest do
     slot = "notice"
     kind = "notice"
     when = true
-    value = { wake_id = "w_ordinary_recovery_sibling", session_key = "#{ctx.main.session_key}", owner_user_id = "owner-a", origin = "process:tightbeam", prompt = "healthy recovery sibling", due_at = 4102444800000, on_unavailable = "schedule" }
+    value = { wake_id = "w_ordinary_recovery_sibling", session_key = "#{healthy_recipient}", owner_user_id = "owner-a", origin = "process:tightbeam", prompt = "healthy recovery sibling", due_at = 4102444800000, on_unavailable = "schedule" }
     """
 
     File.write!(rule_path, broken_recovery <> healthy_rule)
@@ -902,12 +905,22 @@ defmodule Tightbeam.HarnessRecoveryMainWakeTest do
                "w_ordinary_recovery_sibling"
              ])
 
+    assert {:ok, [[0]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM turns WHERE sessionKey=?1 AND status IN ('queued','running')",
+               [healthy_recipient]
+             )
+
+    assert %{state: "pending", due_at: 1, session_key: ^healthy_recipient} =
+             Wakes.get(ctx.db, "w_ordinary_recovery_sibling")
+
     _ = NoticeBatcher.recover(ctx.db, System.system_time(:millisecond) + 1000)
     assert [%{delivery_wake_id: carrier}] =
              NoticeBatcher.source_refs(ctx.db, "w_ordinary_recovery_sibling")
 
-    assert {:ok, [[1]]} =
-             DB.query(ctx.db, "SELECT COUNT(*) FROM turns WHERE wakeId=?1", [carrier])
+    assert {:ok, [[^healthy_recipient]]} =
+             DB.query(ctx.db, "SELECT sessionKey FROM turns WHERE wakeId=?1", [carrier])
 
     assert {:ok, [["pending", error, attempts]]} =
              DB.query(
