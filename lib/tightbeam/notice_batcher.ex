@@ -810,7 +810,7 @@ defmodule Tightbeam.NoticeBatcher do
   # that recipient: its own session-addressed prompts, prompts for a role bound
   # to it, and role prompts whose role resolves to no active session (so they
   # are still disposed of promptly). A session-addressed prompt resolves only to
-  # its own stored session (Gateway.delivery_target/3), so prompts addressed to
+  # its own stored session (Tightbeam.Delivery.delivery_target/3), so prompts addressed to
   # other sessions can never belong to this recipient. Without this, every turn
   # end walked every prompt due anywhere in the org.
   @recipient_candidates_sql """
@@ -1645,10 +1645,10 @@ defmodule Tightbeam.NoticeBatcher do
   end
 
   defp source_delivery_target(txn, %{target_role: role}) when is_binary(role),
-    do: Gateway.delivery_target(txn, nil, %{target_role: role})
+    do: Tightbeam.Delivery.delivery_target(txn, nil, %{target_role: role})
 
   defp source_delivery_target(txn, %{session_key: session_key} = wake),
-    do: Gateway.delivery_target(txn, session_key, wake)
+    do: Tightbeam.Delivery.delivery_target(txn, session_key, wake)
 
   defp recipient_lane(recipient) do
     target_role = recipient[:target_role]
@@ -1678,7 +1678,7 @@ defmodule Tightbeam.NoticeBatcher do
   defp recipient_running?(txn, session_key, target_role) do
     resolved =
       if is_binary(target_role) do
-        case Gateway.delivery_target(txn, nil, %{target_role: target_role}) do
+        case Tightbeam.Delivery.delivery_target(txn, nil, %{target_role: target_role}) do
           {key, _role, _fallback} -> key
           nil -> nil
         end
@@ -1724,7 +1724,7 @@ defmodule Tightbeam.NoticeBatcher do
   defp latest_turn_end(txn, session_key, target_role) do
     resolved =
       if is_binary(target_role) do
-        case Gateway.delivery_target(txn, nil, %{target_role: target_role}) do
+        case Tightbeam.Delivery.delivery_target(txn, nil, %{target_role: target_role}) do
           {key, _role, _fallback} -> key
           nil -> nil
         end
