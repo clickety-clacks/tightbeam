@@ -555,18 +555,41 @@ defmodule Tightbeam.ConditionFactsTest do
 
       # The replay commits the turn; its delivery is then interrupted.
       registry = refuse_publication!()
-      replay_pass(ctx.db)
-      assert %{state: "fired"} = Wakes.get(ctx.db, wake.wake_id)
-      assert turn_count(ctx.db, wake.wake_id) == 1
-      assert [[_, _, 1, 0]] = FollowUpReplay.pending(ctx.db)
-
-      # Recovered: nothing is recognized again and the row settles.
-      restore_publication!(registry)
       drain_lane_nudges()
       replay_pass(ctx.db)
-      assert FollowUpReplay.pending(ctx.db) == []
-      assert turn_count(ctx.db, wake.wake_id) == 1
+
+      assert {:ok, [[seq, "queued"]]} =
+               DB.query(ctx.db, "SELECT seq,status FROM turns WHERE wakeId=?1", [wake.wake_id])
+
+      fired = Wakes.get(ctx.db, wake.wake_id)
+      assert %{state: "fired", delivered_turn_seq: ^seq, fired_at: fired_at} = fired
+      assert is_integer(fired_at)
+      assert [[_, _, 1, 0]] = FollowUpReplay.pending(ctx.db)
       refute_received {:lane_nudged, _}
+
+      # Recovered: nothing is recognized again, no delivery is made and the
+      # row settles. The wake and its single turn are unchanged.
+      restore_publication!(registry)
+      replay_pass(ctx.db)
+      assert FollowUpReplay.pending(ctx.db) == []
+
+      assert %{state: "fired", delivered_turn_seq: ^seq, fired_at: ^fired_at} =
+               Wakes.get(ctx.db, wake.wake_id)
+
+      assert {:ok, [[^seq, "queued"]]} =
+               DB.query(ctx.db, "SELECT seq,status FROM turns WHERE wakeId=?1", [wake.wake_id])
+
+      refute_received {:lane_nudged, _}
+
+      # The lane's recovery discovers that same turn and claims it once.
+      session_key = ctx.session.session_key
+
+      assert {:ok, %{seq: ^seq} = claimed} =
+               Ledger.claim_next(ctx.db, session_key, "interrupt-recovery")
+
+      refute match?({:ok, %{seq: ^seq}}, Ledger.claim_next(ctx.db, session_key, "again"))
+      :ok = Ledger.finish(ctx.db, seq, "delivered", nil, owner_lease: claimed.owner_lease)
+      assert turn_count(ctx.db, wake.wake_id) == 1
     end
   end
 
