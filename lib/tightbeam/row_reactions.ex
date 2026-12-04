@@ -17,6 +17,18 @@ defmodule Tightbeam.RowReactions do
     ]
   end
 
+  defdelegate work_item_followthrough_enabled?(),
+    to: Tightbeam.RowReactions.WorkItemFollowthrough,
+    as: :enabled?
+
+  defdelegate work_item_delivery_context(txn, wake_id, item_id),
+    to: Tightbeam.RowReactions.WorkItemFollowthrough,
+    as: :delivery_context
+
+  defdelegate work_item_terminal_in_txn(txn, seq, terminal, work_outcome),
+    to: Tightbeam.RowReactions.WorkItemFollowthrough,
+    as: :terminal_in_txn
+
   def observe_work_item_in_txn(txn, id, operation, source, before, transition \\ nil) do
     Cutover.adopt(txn)
 
@@ -619,6 +631,28 @@ defmodule Tightbeam.RowReactions do
           ) do
       {event, _facts} = Store.event(txn, org, event_id)
       reconcile(txn, event)
+    end
+
+    :ok
+  end
+
+  # Terminal delivery failure leaves the scheduler queue. Reconcile its single
+  # slate intent now; the next transport attempt has a capped backoff deadline.
+  def retry_slate_in_txn(txn, wake_id) do
+    if ready?(txn) do
+      case Store.output_event(txn, wake_id) do
+        {%{"kind" => "work_item_observation"} = event, _} ->
+          case Txn.q(txn, "SELECT 1 FROM work_items WHERE id=?1 AND slateWakeId=?2", [
+                 event["workItemId"],
+                 wake_id
+               ]) do
+            [[1]] -> reconcile(txn, event)
+            _ -> :ok
+          end
+
+        _ ->
+          :ok
+      end
     end
 
     :ok

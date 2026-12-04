@@ -1,5 +1,7 @@
 defmodule Tightbeam.HarklightFeedCustody do
   @moduledoc false
+  require Logger
+
   alias Tightbeam.DB
   alias Tightbeam.DB.Txn
 
@@ -96,9 +98,15 @@ defmodule Tightbeam.HarklightFeedCustody do
 
   defp read(directory, handle) do
     case File.read(path(directory, handle)) do
-      {:ok, bytes} -> decode(bytes)
-      {:error, :enoent} -> :clear
-      error -> error
+      {:ok, bytes} ->
+        decode(bytes)
+
+      {:error, :enoent} ->
+        :clear
+
+      {:error, reason} = error ->
+        Logger.warning("Harklight feed custody read failed (#{reason})")
+        error
     end
   end
 
@@ -109,10 +117,13 @@ defmodule Tightbeam.HarklightFeedCustody do
         {:ok, {status, observed_at, ended?}}
 
       _ ->
+        Logger.warning("Harklight feed custody decode failed (invalid_record_type)")
         {:error, :invalid_feed_custody}
     end
   rescue
-    ArgumentError -> {:error, :invalid_feed_custody}
+    ArgumentError ->
+      Logger.warning("Harklight feed custody decode failed (ArgumentError)")
+      {:error, :invalid_feed_custody}
   end
 
   defp write(directory, handle, {status, observed_at, ended?}) do
@@ -132,7 +143,19 @@ defmodule Tightbeam.HarklightFeedCustody do
         error -> error
       end
 
-    if result != :ok, do: File.rm(temporary)
+    if result != :ok do
+      case File.rm(temporary) do
+        :ok ->
+          :ok
+
+        {:error, :enoent} ->
+          :ok
+
+        {:error, reason} ->
+          Logger.warning("Harklight feed custody temporary cleanup failed (#{reason})")
+      end
+    end
+
     result
   end
 

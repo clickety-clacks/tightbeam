@@ -10,6 +10,7 @@ defmodule Tightbeam.NoticeSubmission do
     NoticeBatcher,
     QueuedMessageSuppression,
     ReminderDelivery,
+    WakeStore,
     Wakes
   }
 
@@ -139,7 +140,7 @@ defmodule Tightbeam.NoticeSubmission do
 
     sources =
       if sources == [] do
-        case Wakes.get_in_txn(txn, turn.wake_id) do
+        case WakeStore.get_in_txn(txn, turn.wake_id) do
           %{consumer: "prompt", digest: false} ->
             [turn.wake_id]
 
@@ -209,24 +210,11 @@ defmodule Tightbeam.NoticeSubmission do
     seq = turn.seq
 
     %{consumer: "prompt", digest: false, state: "fired"} =
-      source = Wakes.get_in_txn(txn, source_id)
+      source = WakeStore.get_in_txn(txn, source_id)
 
-    {root, attempt, previous_seq, successor} =
-      case Txn.q(
-             txn,
-             """
-             SELECT rootWakeId,attempt,sourceTurnSeq,retryWakeId FROM wake_retry_attempts
-             WHERE wakeId=?1
-             """,
-             [source_id]
-           ) do
-        [] -> {source_id, 0, nil, nil}
-        [[root, attempt, previous_seq, successor]] -> {root, attempt, previous_seq, successor}
-      end
-
+    {root, attempt, previous_seq, successor} = WakeStore.retry_lineage_in_txn(txn, source_id)
     next_attempt = attempt + 1
-    digest = :crypto.hash(:sha256, "#{root}:#{next_attempt}")
-    successor_id = "wr_" <> Base.encode16(digest, case: :lower)
+    successor_id = WakeStore.retry_wake_id(root, next_attempt)
 
     cond do
       is_binary(successor) ->
