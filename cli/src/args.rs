@@ -249,6 +249,7 @@ pub enum Command {
         vendor_session_id: Option<String>,
         supersedes: Vec<String>,
         decision_request_id: Option<String>,
+        filing_wake_id: Option<String>,
         progress: Option<u32>,
         progress_stage: Option<String>,
         progress_note: Option<String>,
@@ -263,6 +264,7 @@ pub enum Command {
     HarklightBriefingsCatchup {
         identity: Identity,
         limit: Option<u32>,
+        rule: Option<String>,
     },
     HarklightRevise {
         identity: Identity,
@@ -1178,7 +1180,7 @@ COMMANDS:
       [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>]
       [--reply] [--supersedes <id>]...
       [--body <text>] [--choices-json <array>] [--files-json <array>] [--answer-ui <path>]
-      [--vendor-session-id <id>] [--decision-request-id <dr_id>]
+      [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>]
       [--progress <0..100> --progress-stage <label> [--progress-note <text>]]
       --type is required unless --progress is supplied.
       Use --type progress with --progress, or supply --progress to infer the type.
@@ -1192,7 +1194,7 @@ COMMANDS:
       Use blocker when the recipient must act before work can continue, or success when work finished,
       shipped, or otherwise succeeded.
       A decision request id durably associates the send with its originating briefing.
-  harklight-briefings-catchup [--limit <count>]
+  harklight-briefings-catchup [--limit <count>] [--rule <name>]
       Reconcile all of your open decision requests, stage every disposition, and
       admit at most the requested number of uncovered briefings (default: stage only).
   artifact-content-fetch <artifactId>
@@ -3467,6 +3469,7 @@ fn parse_flags(
                             | "reply"
                             | "body"
                             | "decision-request-id"
+                            | "filing-wake-id"
                             | "choices-json"
                             | "files-json"
                             | "answer-ui"
@@ -3478,7 +3481,7 @@ fn parse_flags(
                     )
                 })
             {
-                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--type fyi|request|progress] [--kind blocker|success] [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>] [--reply] [--body <text>] [--choices-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]]".to_owned());
+                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--type fyi|request|progress] [--kind blocker|success] [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>] [--reply] [--body <text>] [--choices-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]]".to_owned());
             }
             let progress = flags
                 .get("progress")
@@ -3555,6 +3558,13 @@ fn parse_flags(
                     "--decision-request-id must be a complete decision request id".to_owned(),
                 );
             }
+            let filing_wake_id = nonempty(flags, "filing-wake-id");
+            if parsed.duplicates.contains("filing-wake-id")
+                || (flags.contains_key("filing-wake-id")
+                    && (decision_request_id.is_none() || filing_wake_id.is_none()))
+            {
+                return Err("--filing-wake-id requires a wake ID and --decision-request-id".into());
+            }
             let list = |name: &str| -> Result<Vec<String>, String> {
                 match flags.get(name) {
                     None => Ok(Vec::new()),
@@ -3585,6 +3595,7 @@ fn parse_flags(
                     .cloned()
                     .unwrap_or_default(),
                 decision_request_id,
+                filing_wake_id,
                 progress,
                 progress_stage,
                 progress_note,
@@ -4308,13 +4319,15 @@ fn parse_flags(
         }
         "harklight-briefings-catchup" => {
             if parsed.positional.len() != 1
-                || flags
-                    .keys()
-                    .any(|flag| !matches!(flag.as_str(), "as" | "as-user" | "as-process" | "limit"))
+                || flags.keys().any(|flag| {
+                    !matches!(flag.as_str(), "as" | "as-user" | "as-process" | "limit" | "rule")
+                })
                 || parsed.duplicates.contains("limit")
+                || parsed.duplicates.contains("rule")
+                || (flags.contains_key("rule") && nonempty(flags, "rule").is_none())
             {
                 return Err(
-                    "usage: tightbeam harklight-briefings-catchup [--limit <count>]".to_owned(),
+                    "usage: tightbeam harklight-briefings-catchup [--limit <count>] [--rule <name>]".to_owned(),
                 );
             }
 
@@ -4329,6 +4342,7 @@ fn parse_flags(
             Ok(Command::HarklightBriefingsCatchup {
                 identity: identity(flags)?,
                 limit,
+                rule: nonempty(flags, "rule"),
             })
         }
         "decision-request" => {
@@ -6374,6 +6388,7 @@ mod tests {
                 vendor_session_id: None,
                 supersedes: vec![],
                 decision_request_id: None,
+                filing_wake_id: None,
                 progress: None,
                 progress_stage: None,
                 progress_note: None,
@@ -6487,6 +6502,7 @@ mod tests {
             Ok(Command::HarklightBriefingsCatchup {
                 identity: Identity::Session,
                 limit: None,
+                rule: None,
             })
         );
 
@@ -6495,6 +6511,7 @@ mod tests {
             Ok(Command::HarklightBriefingsCatchup {
                 identity: Identity::Session,
                 limit: Some(3),
+                rule: None,
             })
         );
 

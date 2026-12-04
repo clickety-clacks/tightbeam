@@ -39,6 +39,7 @@ defmodule Tightbeam.Schema.UpgradePlan do
     pending_recognition_fact_wait: "0.1.15/pending-recognition-fact-wait-v1",
     pending_recognition_data_format: "pending-recognition-data-format/v1",
     pending_recognition_failures: "pending-recognition-failures/v1",
+    harklight_briefing_binding_key: "harklight-briefing-binding-key/v1",
     row_reaction_cancellation: "row-reaction-cancellation/v1",
     retirement_cancellation: "retirement-continuation-cancellation/v1"
   ]
@@ -180,6 +181,7 @@ defmodule Tightbeam.Schema.UpgradePlan do
           {:marker, :pending_recognition_fact_wait},
           {:marker, :pending_recognition_data_format},
           {:marker, :pending_recognition_failures},
+          {:marker, :harklight_briefing_binding_key},
           {:marker, :effort_holder_activity_cancellation},
           {:marker, :row_reaction_cancellation}
         ])

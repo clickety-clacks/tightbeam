@@ -50,6 +50,262 @@ defmodule Tightbeam.HarklightBriefingsTest do
     }
   end
 
+  for topology <- [:same_compiler, :distinct_compilers] do
+    test "exact selectors preserve later-schema bindings for #{topology}", ctx do
+      assert_exact_bindings(ctx, unquote(topology))
+    end
+  end
+
+  defp assert_exact_bindings(ctx, topology) do
+    request = open_request(ctx, "Choose one route?")
+    request_id = request.id
+
+    assert {:ok, [[table_ddl]]} =
+             DB.query(
+               ctx.db,
+               "SELECT sql FROM sqlite_schema WHERE name='harklight_decision_briefings'"
+             )
+
+    multi_binding_ddl =
+      table_ddl
+      |> String.replace("requestId TEXT PRIMARY KEY", "requestId TEXT NOT NULL")
+      |> String.replace(
+        "bindingKey TEXT NOT NULL DEFAULT 'legacy'",
+        "bindingKey TEXT NOT NULL DEFAULT 'legacy', PRIMARY KEY(requestId,bindingKey)"
+      )
+
+    assert :ok = DB.execute(ctx.db, "DROP TABLE harklight_decision_briefings")
+    assert :ok = DB.execute(ctx.db, multi_binding_ddl)
+    assert :ok = HarklightBriefings.ensure_schema(ctx.db)
+
+    receiver_b = ctx.compiler.session_key
+    receiver_a = if topology == :same_compiler, do: receiver_b, else: ctx.consumer.session_key
+
+    assert :ok =
+             DB.execute(ctx.db, """
+             INSERT INTO supervision_liveness_migrations
+               (migrationId,appliedAt,affectedRows,cause,principal)
+             VALUES ('harklight-briefing-multi-binding/v1',1,0,'release_upgrade','process:tightbeam')
+             """)
+
+    set_multi_binding_for_test(true)
+
+    [binding_a, binding_b] =
+      for {rule, session_key} <- [{"rule-a", receiver_a}, {"rule-b", receiver_b}] do
+        load_briefing_rule(ctx, session_key, rule)
+        {binding, wake_id} = deliver_filing_notice(ctx, request_id, rule, session_key)
+        call = %{session_call(session_key) | params: %{filing_wake_id: wake_id}}
+
+        assert {:ok, %{action: :start, op_id: operation}} =
+                 HarklightBriefings.reserve_send(ctx.db, call, request_id)
+
+        %{rule: rule, key: binding, wake: wake_id, call: call, operation: operation}
+      end
+
+    operation_a = binding_a.operation
+    operation_b = binding_b.operation
+    refute operation_a == operation_b
+
+    assert {:ok, rows} =
+             DB.query(
+               ctx.db,
+               "SELECT bindingKey,sendOpId FROM harklight_decision_briefings WHERE requestId=?1",
+               [request_id]
+             )
+
+    assert MapSet.new(rows) ==
+             MapSet.new([[binding_a.key, operation_a], [binding_b.key, operation_b]])
+
+    Application.put_env(:tightbeam, :harklight_multi_binding, false)
+
+    for %{rule: rule, key: binding, wake: wake_id, call: call, operation: operation} <-
+          [binding_b, binding_a] do
+      catchup_call = %{ctx.call | params: %{rule: rule, limit: 1}}
+
+      for _attempt <- 1..2 do
+        assert %{
+                 ok: true,
+                 requests: [
+                   %{binding_key: ^binding, filing_wake_id: ^wake_id, send_op_id: ^operation}
+                 ]
+               } = HarklightBriefings.catchup(ctx.db, catchup_call, authorized: true)
+
+        assert {:ok, %{action: :start, op_id: ^operation}} =
+                 HarklightBriefings.reserve_send(ctx.db, call, request_id)
+      end
+    end
+
+    assert :ok = Tightbeam.Schema.ensure_all(ctx.db)
+
+    if topology == :same_compiler do
+      assert {:error, "harklight_briefing_association_unresolved", _} =
+               HarklightBriefings.reserve_send(ctx.db, ctx.call, request_id)
+    else
+      assert {:ok, %{action: :start, op_id: ^operation_b}} =
+               HarklightBriefings.reserve_send(ctx.db, ctx.call, request_id)
+    end
+
+    payload = JSON.encode!(%{"decision_request_id" => request_id})
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               assert :ok =
+                        HarklightBriefings.validate_send_binding_in_txn(
+                          txn,
+                          operation_b,
+                          receiver_b,
+                          payload,
+                          "handle-b",
+                          "sender",
+                          "item-b"
+                        )
+
+               HarklightBriefings.bind_send_in_txn(
+                 txn,
+                 operation_b,
+                 receiver_b,
+                 payload,
+                 "handle-b",
+                 "sender",
+                 "item-b"
+               )
+             end)
+
+    assert {:ok, rows} =
+             DB.query(
+               ctx.db,
+               """
+               SELECT sendOpId,state,messageId FROM harklight_decision_briefings
+               WHERE requestId=?1
+               """,
+               [request_id]
+             )
+
+    assert MapSet.new(rows) ==
+             MapSet.new([[operation_a, "reserved", nil], [operation_b, "bound", "item-b"]])
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               assert :ok =
+                        HarklightBriefings.bind_send_in_txn(
+                          txn,
+                          operation_a,
+                          receiver_a,
+                          payload,
+                          "handle-a",
+                          "sender",
+                          "item-a"
+                        )
+
+               for {handle, compiler} <- [{"handle-a", receiver_a}, {"handle-b", receiver_b}] do
+                 DB.Txn.q(
+                   txn,
+                   """
+                   INSERT INTO harklight_wake_handles
+                     (handle,sessionKey,host,state,createdAt,updatedAt)
+                   VALUES (?1,?2,'fixture','active',1,1)
+                   """,
+                   [handle, compiler]
+                 )
+               end
+
+               assert HarklightBriefings.chat_prompt_context_in_txn(txn, "handle-a", "sender", "item-a") =~
+                        request_id
+
+               assert HarklightBriefings.chat_prompt_context_in_txn(txn, "handle-b", "sender", "item-b") =~
+                        request_id
+
+               assert HarklightBriefings.chat_prompt_context_in_txn(txn, "handle-a", "sender", "item-b") ==
+                        ""
+
+               :ok
+             end)
+  end
+
+  test "flag-off first reservation remains visible to legacy catchup before preparation", ctx do
+    set_multi_binding_for_test(false)
+    rule = "harklight-decision-request-briefing"
+    session = ctx.consumer.session_key
+    request = open_request(ctx, "Choose one route?")
+    load_briefing_rule(ctx, session, rule)
+    {_action, wake} = deliver_filing_notice(ctx, request.id, rule, session)
+
+    assert {:ok, %{action: :start, op_id: operation}} =
+             HarklightBriefings.reserve_send(ctx.db, session_call(session), request.id)
+
+    assert {:ok, [["legacy", "reserved", ^operation]]} =
+             DB.query(
+               ctx.db,
+               """
+               SELECT bindingKey,state,sendOpId FROM harklight_decision_briefings
+               WHERE requestId=?1
+               """,
+               [request.id]
+             )
+
+    assert %{ok: true, requests: [%{state: "reuse_staged", wake_id: ^wake, send_op_id: ^operation}]} =
+             catchup(ctx, 0)
+
+    assert %{ok: true, requests: [%{state: "reused", wake_id: ^wake, send_op_id: ^operation}]} =
+             catchup(ctx, 1)
+  end
+
+  defp set_multi_binding_for_test(enabled) do
+    previous = Application.fetch_env(:tightbeam, :harklight_multi_binding)
+    Application.put_env(:tightbeam, :harklight_multi_binding, enabled)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, :harklight_multi_binding, value)
+        :error -> Application.delete_env(:tightbeam, :harklight_multi_binding)
+      end
+    end)
+  end
+
+  defp deliver_filing_notice(ctx, request_id, rule, session_key) do
+    assert {:ok, binding} =
+             DB.transaction(ctx.db, fn txn ->
+               [[fact_id]] =
+                 DB.Txn.q(txn, "SELECT id FROM condition_facts WHERE scope=?1", [request_id])
+
+               wake =
+                 Tightbeam.RowReactions.Notice.schedule_filing_rule_in_txn(
+                   txn,
+                   request_id,
+                   rule,
+                   %{row_id: fact_id, owner_user_id: @owner},
+                   %{
+                     session_key: session_key,
+                     origin: "remedy:#{rule}",
+                     prompt: "Investigate #{request_id}",
+                     due_at: System.system_time(:millisecond),
+                     summon: true,
+                     filing_rule: %{"source" => "identity", "owner" => "substrate", "name" => rule}
+                   }
+                 )
+
+               assert {:ok, _seq} =
+                        Tightbeam.Ledger.enqueue_in_txn(txn, %{
+                          session_key: session_key,
+                          message_id: Id.uuid4(),
+                          wake_id: wake.wake_id,
+                          origin: "remedy:#{rule}",
+                          prompt: wake.prompt
+                        })
+
+               actions =
+                 Tightbeam.RowReactions.Store.actions(
+                   txn,
+                   @owner,
+                   "decision-request-filed:" <> request_id
+                 )
+
+               action = Enum.find(actions, &(&1["result"]["scheduled_wake_id"] == wake.wake_id))
+               {action["id"], wake.wake_id}
+             end)
+
+    binding
+  end
+
   test "catchup stages every open request and admits only the requested number once", ctx do
     requests = Enum.map(1..3, fn n -> open_request(ctx, "Question #{n}?") end)
     load_briefing_rule(ctx, ctx.consumer.session_key)
@@ -554,14 +810,14 @@ defmodule Tightbeam.HarklightBriefingsTest do
     })
   end
 
-  defp load_briefing_rule(ctx, target) do
+  defp load_briefing_rule(ctx, target, name \\ "harklight-decision-request-briefing") do
     rules_dir = Path.join(ctx.base_dir, "identity/rules")
 
     File.write!(
-      Path.join(rules_dir, "briefings.toml"),
+      Path.join(rules_dir, "#{name}.toml"),
       """
       [[rule]]
-      name = "harklight-decision-request-briefing"
+      name = "#{name}"
       archetypes = ["*"]
       verb = "condition"
       edges = ["row-commit"]

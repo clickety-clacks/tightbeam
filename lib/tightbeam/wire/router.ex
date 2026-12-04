@@ -5156,7 +5156,7 @@ defmodule Tightbeam.Wire.Router do
   @param_keys %{
     "harklight-send" => ~w(
         harklight_session sender_id title message_type message_kind importance stake by_when reply
-        body choices files answer_ui vendor_session_id supersedes decision_request_id progress progress_stage progress_note
+        body choices files answer_ui vendor_session_id supersedes decision_request_id filing_wake_id progress progress_stage progress_note
       )a,
     "harklight-progress" => ~w(message_id percent stage note)a,
     "harklight-revise" =>
@@ -5169,7 +5169,7 @@ defmodule Tightbeam.Wire.Router do
     "harklight-reply" => ~w(handle request_id in_reply_to body op_id)a,
     "harklight-result" => ~w(handle request_id in_reply_to status op_id)a,
     "harklight-follow" => ~w(message_id handle)a,
-    "harklight-briefings-catchup" => ~w(limit)a,
+    "harklight-briefings-catchup" => ~w(limit rule)a,
     "work-item-list" =>
       ~w(state status owner_user_id created_by_session created_by_user is_bug spec_ref_name holder_key limit after)a,
     "topline-placement-list" => ~w(state)a,

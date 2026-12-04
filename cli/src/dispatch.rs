@@ -639,6 +639,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             vendor_session_id,
             supersedes,
             decision_request_id,
+            filing_wake_id,
             progress,
             progress_stage,
             progress_note,
@@ -685,6 +686,9 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             }
             if let Some(value) = decision_request_id {
                 params.push(string_field("decisionRequestId", value));
+            }
+            if let Some(value) = filing_wake_id {
+                params.push(string_field("filingWakeId", value));
             }
             if let Some(value) = progress {
                 params.push(format!("\"progress\":{value}"));
@@ -1370,11 +1374,18 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             }
             Ok(request(identity, "decision-requests", vec![], params))
         }
-        Command::HarklightBriefingsCatchup { identity, limit } => {
-            let params = limit
-                .map(|value| format!("\"limit\":{value}"))
-                .into_iter()
-                .collect();
+        Command::HarklightBriefingsCatchup {
+            identity,
+            limit,
+            rule,
+        } => {
+            let mut params = Vec::new();
+            if let Some(value) = limit {
+                params.push(format!("\"limit\":{value}"));
+            }
+            if let Some(name) = rule {
+                params.push(string_field("rule", name));
+            }
             Ok(request(
                 identity,
                 "harklight-briefings-catchup",
