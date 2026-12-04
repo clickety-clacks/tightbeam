@@ -453,14 +453,10 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
         insert_row(ctx, id, 2, %{"unbuildable" => %{"class" => class, "code" => code}})
       end
 
-      # Each pass starts at least one row before its time budget runs out:
-      # one pass per row reaches them all, and no failed row is made due again.
-      :ok = DB.execute(ctx.db, "UPDATE pending_recognition SET nextAt=0")
-
-      for _row <- 1..5 do
-        send(ctx.retry, :retry)
-        :sys.replace_state(ctx.retry, &disarm/1, 30_000)
-      end
+      # One pass per row, with only that row due: a row already attempted is
+      # never in a later pass.
+      for id <- ~w(unknown-class unknown-code genuine invalid-sequence compound),
+          do: retry_only(ctx, id)
 
       codes =
         Map.new(~w(unknown-class unknown-code genuine invalid-sequence compound), fn id ->
@@ -723,20 +719,35 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
     id
   end
 
-  # Run every due row once, in the worker, and wait for the pass to end.
+  # Run every unflagged row once, in the worker, and wait for the pass to end.
   defp retry_now(ctx) do
     :ok = DB.execute(ctx.db, "UPDATE pending_recognition SET nextAt=0 WHERE flagged=0")
-    send(ctx.retry, :retry)
-    :sys.replace_state(ctx.retry, &disarm/1, 30_000)
-    :ok
+    pass(ctx)
   end
 
-  # After a pass the worker arms its own timer for the rows it rescheduled,
-  # a second away for a first failure. Disarm it, so a test that takes that
-  # long between passes does not see an attempt it did not ask for.
-  defp disarm(%{timer: timer} = state) do
-    if timer, do: Process.cancel_timer(timer)
-    %{state | timer: nil, due_at: nil}
+  # Run one row once, then keep it out of every later pass.
+  defp retry_only(ctx, id) do
+    :ok = DB.execute(ctx.db, "UPDATE pending_recognition SET nextAt=0 WHERE id='#{id}'")
+    pass(ctx)
+    :ok = DB.execute(ctx.db, "UPDATE pending_recognition SET nextAt=#{@parked} WHERE id='#{id}'")
+  end
+
+  # The worker's own retry pass and the disarming of the timer it arms after
+  # it (a second away for a first failure), as one step inside the worker. No
+  # pass of the worker's own can run in between, however long the test waits
+  # before or after.
+  defp pass(ctx) do
+    :sys.replace_state(
+      ctx.retry,
+      fn state ->
+        {:noreply, %{timer: timer} = state} = Recognition.handle_info(:retry, state)
+        if timer, do: Process.cancel_timer(timer)
+        %{state | timer: nil, due_at: nil}
+      end,
+      30_000
+    )
+
+    :ok
   end
 
   # The opaque reference a log line carries for a row id, computed here rather
