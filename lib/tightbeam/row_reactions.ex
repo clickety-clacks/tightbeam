@@ -32,8 +32,11 @@ defmodule Tightbeam.RowReactions do
   def observe_work_item_in_txn(txn, id, operation, source, before, transition \\ nil) do
     Cutover.adopt(txn)
 
+    kind =
+      if source.kind == "row_capture", do: "work_item_state_change", else: "work_item_observation"
+
     after_row =
-      Snapshot.current(txn, %{"kind" => "work_item_observation", "workItemId" => id}, %{})[
+      Snapshot.current(txn, %{"kind" => kind, "workItemId" => id}, %{})[
         "work_item"
       ]
 
@@ -41,7 +44,7 @@ defmodule Tightbeam.RowReactions do
       event = %{
         "id" => "work-item:#{id}:#{operation}:#{source.kind}:#{source[:generation] || source.id}",
         "org" => after_row["ownerUserId"],
-        "kind" => "work_item_observation",
+        "kind" => kind,
         "workItemId" => id,
         "operation" => operation,
         "at" => source[:at] || after_row["createdAt"],
@@ -66,6 +69,7 @@ defmodule Tightbeam.RowReactions do
 
       # Expressions and durable replay must see the same nested key types.
       event = event |> JSON.encode!() |> JSON.decode!()
+      event = Tightbeam.RowReactions.Capture.project_existing_in_txn(txn, event, source)
 
       # A repeated observation reads its captured event, rather than inventing
       # another occurrence or changing the occurrence timestamp.
@@ -892,12 +896,21 @@ defmodule Tightbeam.RowReactions do
        ),
        do: event["cycleRelease"] != true
 
+  defp recovery_notice_action?(
+         %{"kind" => "work_item_state_change"},
+         _action
+       ),
+       do: true
+
   defp recovery_notice_action?(_event, _action), do: false
 
   defp retryable_recovery_event?(
          %{"kind" => "harness_health_hold", "transition" => "resolved"} = event
        ),
        do: event["cycleRelease"] != true
+
+  defp retryable_recovery_event?(%{"kind" => "work_item_state_change"}),
+    do: true
 
   defp retryable_recovery_event?(_event), do: false
 
@@ -1102,9 +1115,14 @@ defmodule Tightbeam.RowReactions do
 
     work_item_id =
       case event["kind"] do
-        "work_item_observation" -> event["workItemId"]
-        "assignment" -> get_in(event, ["terminal", "work_item_id"])
-        _ -> nil
+        kind when kind in ["work_item_observation", "work_item_state_change"] ->
+          event["workItemId"]
+
+        "assignment" ->
+          get_in(event, ["terminal", "work_item_id"])
+
+        _ ->
+          nil
       end
 
     %{

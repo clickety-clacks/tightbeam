@@ -1528,6 +1528,11 @@ defmodule Tightbeam.DB do
             DBObservation.audit_in_txn(txn, changes_after != changes_before)
           end
 
+          # The capture owner is composed above DB. Its TEMP staging belongs to
+          # this transaction and must settle before the source COMMIT.
+          if Application.get_env(:tightbeam, :row_reaction_work_item_state_capture, false),
+            do: owner_adapter!(:row_capture).drain_in_txn(txn)
+
           Process.put(@commit_phase_key, :before_commit)
           Txn.ensure_before_deadline(txn)
           Process.put(@commit_phase_key, :commit)

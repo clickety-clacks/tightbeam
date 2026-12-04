@@ -87,7 +87,7 @@ defmodule Tightbeam.RowReactions.Store do
            Process.put({Tightbeam.RowReactions, txn.conn}, true)
            :ok
          end) do
-      {:ok, :ok} -> :ok
+      {:ok, :ok} -> Tightbeam.RowReactions.Capture.install(db)
       {:error, error} -> raise error
     end
   end
