@@ -1328,7 +1328,8 @@ defmodule Tightbeam.HarklightSend do
       not is_nil(params[:filing_wake_id]) and
           (is_nil(decision_request_id) or not is_binary(params[:filing_wake_id]) or
              not String.starts_with?(params[:filing_wake_id], "w_")) ->
-        {:error, "harklight_filing_wake_invalid", "a filing wake requires a linked decision request"}
+        {:error, "harklight_filing_wake_invalid",
+         "a filing wake requires a linked decision request"}
 
       not (is_nil(decision_request_id) or
                (is_binary(decision_request_id) and

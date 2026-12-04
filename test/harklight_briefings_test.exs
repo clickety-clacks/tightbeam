@@ -147,6 +147,7 @@ defmodule Tightbeam.HarklightBriefingsTest do
     end
 
     payload = JSON.encode!(%{"decision_request_id" => request_id})
+
     assert {:ok, :ok} =
              DB.transaction(ctx.db, fn txn ->
                assert :ok =
@@ -209,13 +210,28 @@ defmodule Tightbeam.HarklightBriefingsTest do
                  )
                end
 
-               assert HarklightBriefings.chat_prompt_context_in_txn(txn, "handle-a", "sender", "item-a") =~
+               assert HarklightBriefings.chat_prompt_context_in_txn(
+                        txn,
+                        "handle-a",
+                        "sender",
+                        "item-a"
+                      ) =~
                         request_id
 
-               assert HarklightBriefings.chat_prompt_context_in_txn(txn, "handle-b", "sender", "item-b") =~
+               assert HarklightBriefings.chat_prompt_context_in_txn(
+                        txn,
+                        "handle-b",
+                        "sender",
+                        "item-b"
+                      ) =~
                         request_id
 
-               assert HarklightBriefings.chat_prompt_context_in_txn(txn, "handle-a", "sender", "item-b") ==
+               assert HarklightBriefings.chat_prompt_context_in_txn(
+                        txn,
+                        "handle-a",
+                        "sender",
+                        "item-b"
+                      ) ==
                         ""
 
                :ok
@@ -243,7 +259,10 @@ defmodule Tightbeam.HarklightBriefingsTest do
                [request.id]
              )
 
-    assert %{ok: true, requests: [%{state: "reuse_staged", wake_id: ^wake, send_op_id: ^operation}]} =
+    assert %{
+             ok: true,
+             requests: [%{state: "reuse_staged", wake_id: ^wake, send_op_id: ^operation}]
+           } =
              catchup(ctx, 0)
 
     assert %{ok: true, requests: [%{state: "reused", wake_id: ^wake, send_op_id: ^operation}]} =
@@ -280,7 +299,11 @@ defmodule Tightbeam.HarklightBriefingsTest do
                      prompt: "Investigate #{request_id}",
                      due_at: System.system_time(:millisecond),
                      summon: true,
-                     filing_rule: %{"source" => "identity", "owner" => "substrate", "name" => rule}
+                     filing_rule: %{
+                       "source" => "identity",
+                       "owner" => "substrate",
+                       "name" => rule
+                     }
                    }
                  )
 

@@ -259,7 +259,8 @@ defmodule Tightbeam.HarklightWakesTest do
     assert {:ok, _} =
              DB.query(db, "UPDATE sessions SET state=?2 WHERE sessionKey=?1", [session_key, state])
 
-    if pid = Process.whereis(HarklightWakes), do: GenServer.cast(pid, {:origin_changed, session_key})
+    if pid = Process.whereis(HarklightWakes),
+      do: GenServer.cast(pid, {:origin_changed, session_key})
   end
 
   @tag satellite_origin: true
@@ -277,12 +278,22 @@ defmodule Tightbeam.HarklightWakesTest do
     assert {:ok, [[^local_host]]} =
              DB.query(db, "SELECT host FROM harklight_send_operations WHERE opId=?1", [@send_op])
 
-    assert :ok = HarklightWakes.capture_line(db, @handle, event(1, "discussion", "satellite reply"))
+    assert :ok =
+             HarklightWakes.capture_line(db, @handle, event(1, "discussion", "satellite reply"))
 
     assert {:ok, [[wake, recipient]]} =
              DB.query(db, "SELECT wakeId,sessionKey FROM harklight_wake_deliveries")
 
     assert recipient == session.session_key
+
+    # Put the captured wake on the scheduled route to exercise its placement filter.
+    assert {:ok, _} =
+             DB.query(
+               db,
+               "UPDATE wakes SET dueAt=0,deliveryRule='turn-boundary-digest r1' WHERE wakeId=?1",
+               [wake]
+             )
+
     assert {:ok, due} = DB.query(db, Wakes.due_scan_sql(), [System.system_time(:millisecond)])
     assert Enum.any?(due, &(hd(&1) == wake))
     assert %{state: "registered"} = HarklightWakes.register(db, call)
@@ -6794,11 +6805,12 @@ defmodule Tightbeam.HarklightWakesTest do
     assert {:ok, [[9]]} = DB.query(db, "SELECT rev FROM harklight_feed_checkpoints")
   end
 
-  test "host movement keeps routing and retirement fences new captures without losing old wakes", %{
-    db: db,
-    call: call,
-    session: session
-  } do
+  test "host movement keeps routing and retirement fences new captures without losing old wakes",
+       %{
+         db: db,
+         call: call,
+         session: session
+       } do
     assert %{state: "registered"} = HarklightWakes.register(db, call)
     assert :ok = HarklightWakes.capture_line(db, @handle, event(1, "discussion", "first"))
 
