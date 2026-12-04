@@ -33,7 +33,11 @@ defmodule Tightbeam.RowReactions do
     Cutover.adopt(txn)
 
     kind =
-      if source.kind == "row_capture", do: "work_item_state_change", else: "work_item_observation"
+      case {source.kind, operation} do
+        {"row_capture", "state_created"} -> "work_item_state_created"
+        {"row_capture", _} -> "work_item_state_change"
+        _ -> "work_item_observation"
+      end
 
     after_row =
       Snapshot.current(txn, %{"kind" => kind, "workItemId" => id}, %{})[
@@ -574,7 +578,7 @@ defmodule Tightbeam.RowReactions do
       )
 
     actions =
-      if event["kind"] == "work_item_state_change",
+      if event["kind"] in ["work_item_state_change", "work_item_state_created"],
         do: Store.admit_captured(txn, event, facts),
         else: Store.admit(txn, event, facts)
 
@@ -870,7 +874,9 @@ defmodule Tightbeam.RowReactions do
 
   # Older event kinds use a single planner pass. After its outer rescue, their
   # persisted action status remains the delivery decision, as before capture.
-  defp recheck_failed?(:failed_all, _action_id, "work_item_state_change"), do: true
+  defp recheck_failed?(:failed_all, _action_id, kind)
+       when kind in ["work_item_state_change", "work_item_state_created"],
+       do: true
   defp recheck_failed?(:failed_all, _action_id, _kind), do: false
 
   defp execute_action(
@@ -946,9 +952,10 @@ defmodule Tightbeam.RowReactions do
        do: event["cycleRelease"] != true
 
   defp recovery_notice_action?(
-         %{"kind" => "work_item_state_change"},
+         %{"kind" => kind},
          _action
-       ),
+       )
+       when kind in ["work_item_state_change", "work_item_state_created"],
        do: true
 
   defp recovery_notice_action?(_event, _action), do: false
@@ -958,7 +965,8 @@ defmodule Tightbeam.RowReactions do
        ),
        do: event["cycleRelease"] != true
 
-  defp retryable_recovery_event?(%{"kind" => "work_item_state_change"}),
+  defp retryable_recovery_event?(%{"kind" => kind})
+       when kind in ["work_item_state_change", "work_item_state_created"],
     do: true
 
   defp retryable_recovery_event?(_event), do: false
@@ -981,7 +989,7 @@ defmodule Tightbeam.RowReactions do
     try do
       for action <- Store.actions(txn, event["org"], event["id"]),
           action["status"] == "pending",
-          event["kind"] == "work_item_state_change" or
+          event["kind"] in ["work_item_state_change", "work_item_state_created"] or
             action["plan"]["family"] == "harness-recovery",
           do: record_recovery_failure(txn, action, at, message)
     rescue
@@ -1165,7 +1173,8 @@ defmodule Tightbeam.RowReactions do
 
     work_item_id =
       case event["kind"] do
-        kind when kind in ["work_item_observation", "work_item_state_change"] ->
+        kind
+        when kind in ["work_item_observation", "work_item_state_change", "work_item_state_created"] ->
           event["workItemId"]
 
         "assignment" ->

@@ -346,7 +346,7 @@ defmodule Tightbeam.RowReactions.Store do
           do: {identity, recipient}
 
     {plans, evaluation_errors} =
-      if event["kind"] == "work_item_state_change" do
+      if event["kind"] in ["work_item_state_change", "work_item_state_created"] do
         captured_plan_results(
           txn,
           event,
