@@ -27,6 +27,8 @@ defmodule Tightbeam.FeatureFlags do
     {"TIGHTBEAM_DIAGNOSTIC_EXPIRY", :diagnostic_expiry, "TIGHTBEAM_DIAGNOSTIC_EXPIRY", false,
      :data, :boolean},
     {"subtree_rules", :subtree_rules, "TIGHTBEAM_SUBTREE_RULES", false, :data, :boolean},
+    {"TIGHTBEAM_ROW_REACTION_ASSIGN_WRITER", :row_reaction_assign_writer,
+     "TIGHTBEAM_ROW_REACTION_ASSIGN_WRITER", false, :data, :boolean},
     {"TIGHTBEAM_REGISTRY_ROUTES", :registry_routes, "TIGHTBEAM_REGISTRY_ROUTES", false, :data,
      :boolean},
     {"harness_switch_context_enabled", :harness_switch_context_enabled,
@@ -163,6 +165,9 @@ defmodule Tightbeam.FeatureFlags do
   """
   @spec subtree_rules?() :: boolean()
   def subtree_rules?, do: read(:subtree_rules) == true
+
+  @doc "Whether a selected reaction may admit a new assignment action. Existing actions remain readable and executable with this writer disabled."
+  def row_reaction_assign_writer?, do: read(:row_reaction_assign_writer) == true
 
   @doc """
   Whether new routes are validated against the harness registry: the selected

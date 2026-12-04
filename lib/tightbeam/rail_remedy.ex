@@ -559,23 +559,15 @@ defmodule Tightbeam.RailRemedy do
 
     case action do
       "assign" ->
-        params =
-          resolved.params
-          |> rename_param(:reviews, :reviews_assignment_id)
-          |> rename_param(:work_item, :work_item_id)
-          |> Map.put(:idempotency_key, key)
-
-        call = %{
-          verb: "assign",
-          origin: origin,
-          principal: principal,
-          session_key: resolved.bound_session,
-          target_role: resolved.target.target_role,
-          role_fallback: false,
-          params: params
-        }
-
-        {:ok, call, nil}
+        {:ok,
+         build_assign_call(
+           origin,
+           principal,
+           resolved.bound_session,
+           resolved.target.target_role,
+           resolved.params,
+           key
+         ), nil}
 
       "wake" ->
         params =
@@ -621,6 +613,48 @@ defmodule Tightbeam.RailRemedy do
            params: params
          }, nil}
     end
+  end
+
+  @doc false
+  # Row-reaction assignment actions use the same scoped remedy voice and
+  # command shape as an ordinary assign remedy. The command still performs its
+  # normal authorization and work-item/holder checks when it is dispatched.
+  def assign_action_call(db, statute, owner, target_role, params, key)
+      when is_binary(statute) and is_binary(owner) and is_binary(target_role) and
+             is_map(params) and is_binary(key) do
+    case Roles.resolve(db, target_role) do
+      {:ok, session, false} ->
+        {:ok,
+         build_assign_call(
+           "remedy:#{statute}",
+           remedy_principal(statute, "assign", owner),
+           session,
+           target_role,
+           params,
+           key
+         )}
+
+      _ ->
+        {:error, :unbound_role}
+    end
+  end
+
+  defp build_assign_call(origin, principal, session, role, params, key) do
+    params =
+      params
+      |> rename_param(:reviews, :reviews_assignment_id)
+      |> rename_param(:work_item, :work_item_id)
+      |> Map.put(:idempotency_key, key)
+
+    %{
+      verb: "assign",
+      origin: origin,
+      principal: principal,
+      session_key: session,
+      target_role: role,
+      role_fallback: false,
+      params: params
+    }
   end
 
   defp bind_target(db, "assign", %{target: %{target_role: role}} = resolved) do

@@ -1,10 +1,10 @@
 defmodule Tightbeam.RowReactions do
   @moduledoc false
-  alias Tightbeam.DB
+  alias Tightbeam.{DB, Rules}
   alias Tightbeam.DB.Txn
   alias Tightbeam.HarnessHealth.RecoverySchedule
   alias Tightbeam.HarnessHealth.RecoveryScheduler
-  alias Tightbeam.RowReactions.{Cutover, Notice, Snapshot, Store}
+  alias Tightbeam.RowReactions.{Assign, Cutover, Notice, Snapshot, Store}
   require Logger
 
   defmodule CapturedAssignmentStartInvalid do
@@ -708,31 +708,84 @@ defmodule Tightbeam.RowReactions do
 
   def reconcile(txn, event, transition \\ nil) do
     at = System.system_time(:millisecond)
+
+    Enum.each(
+      Store.actions(txn, event["org"], event["id"]),
+      &Assign.settle_accepted_in_txn(txn, &1)
+    )
+
     Enum.each(Store.actions(txn, event["org"], event["id"]), &Notice.synchronize(txn, &1, at))
     {_event, original} = Store.event(txn, event["org"], event["id"])
 
-    facts =
-      event_scope_facts(
-        txn,
-        event,
-        Snapshot.subtree_facts(txn, event, Snapshot.current(txn, event, original))
-      )
-      |> Map.put("transition", transition)
-      |> Map.put(
-        "reaction_actions",
-        Enum.map(Store.actions(txn, event["org"], event["id"]), fn action ->
-          %{
-            "family" => action["plan"]["family"],
-            "slot" => action["plan"]["slot"],
-            "result" => action["result"]
-          }
-        end)
-      )
+    facts = current_facts(txn, event, original, transition)
 
     Store.reconcile(txn, event, original, facts, at)
     |> Enum.each(&execute_action(txn, event, &1, at))
 
+    Assign.rearm_selected_in_txn(txn, event)
+
     :ok
+  end
+
+  @doc false
+  # Called through the ordinary assignment transaction's existing interlock
+  # callback, after its idempotency lookup and before the assignment insert.
+  def claim_assignment_in_txn(txn, %{"id" => id, "org" => org, "event_id" => event_id} = owed) do
+    with %{"status" => "pending", "plan" => plan} = current <- Store.action(txn, id),
+         true <- current["org"] == org and current["event_id"] == event_id,
+         true <- plan == owed["plan"],
+         {event, original} <- Store.event(txn, org, event_id),
+         facts <- current_facts(txn, event, original, nil),
+         %{selected: true, kind: "assign", provenance: provenance} = current_plan <-
+           Enum.find(
+             Rules.reaction_plans(
+               txn,
+               event,
+               Map.put(facts, "original", original),
+               %{plan["identity"] => get_in(plan, ["value", "session_key"])}
+             ),
+             &(Store.id(&1.identity) == id)
+           ),
+         true <- provenance == plan["provenance"] do
+      case plan["value"] do
+        %{"target_role" => role, "session_key" => session, "work_item_id" => target} ->
+          with [[^org]] <- Txn.q(txn, "SELECT ownerUserId FROM work_items WHERE id=?1", [target]),
+               true <-
+                 Tightbeam.SubtreeScope.covers?(txn, current_plan.scope_role, %{
+                   work_item_id: target
+                 }),
+               [[^session]] <-
+                 Txn.q(txn, "SELECT boundSessionKey FROM roles WHERE name=?1", [role]) do
+            :ok
+          else
+            _ -> {:error, :reaction_assignment_target_unavailable}
+          end
+
+        _ ->
+          {:error, :reaction_assignment_target_unavailable}
+      end
+    else
+      _ -> {:error, :reaction_action_stale}
+    end
+  end
+
+  defp current_facts(txn, event, original, transition) do
+    event_scope_facts(
+      txn,
+      event,
+      Snapshot.subtree_facts(txn, event, Snapshot.current(txn, event, original))
+    )
+    |> Map.put("transition", transition)
+    |> Map.put(
+      "reaction_actions",
+      Enum.map(Store.actions(txn, event["org"], event["id"]), fn action ->
+        %{
+          "family" => action["plan"]["family"],
+          "slot" => action["plan"]["slot"],
+          "result" => action["result"]
+        }
+      end)
+    )
   end
 
   defp reconcile_safely(txn, event) do
@@ -776,10 +829,16 @@ defmodule Tightbeam.RowReactions do
   end
 
   defp execute_action(txn, event, action, at) do
-    if recovery_notice_action?(event, action) do
-      execute_recovery_notice_safely(txn, event, action, at)
-    else
-      Notice.execute(txn, action, at)
+    case action["plan"]["kind"] do
+      "assign" ->
+        Assign.record_pointer_in_txn(txn, action)
+
+      _ ->
+        if recovery_notice_action?(event, action) do
+          execute_recovery_notice_safely(txn, event, action, at)
+        else
+          Notice.execute(txn, action, at)
+        end
     end
   end
 

@@ -541,10 +541,10 @@ defmodule Tightbeam.Rules do
   end
 
   @doc false
-  def reaction_plans(db, event, facts) do
+  def reaction_plans(db, event, facts, audience_overrides \\ %{}) do
     reactions = Map.get(effective_snapshot(), :reactions, [])
     saved = Tightbeam.SavedRules.compiled(db, "reaction")
-    Tightbeam.RowReactions.Plan.evaluate(reactions ++ saved, event, facts)
+    Tightbeam.RowReactions.Plan.evaluate(reactions ++ saved, event, facts, audience_overrides)
   end
 
   @doc false
@@ -847,7 +847,17 @@ defmodule Tightbeam.Rules do
   @doc "Resolve a validated notice against the same transaction snapshot as its rule."
   @spec resolve_notice_in_txn(DB.Txn.t(), map(), map()) :: {:ok, map()} | {:error, term()}
   def resolve_notice_in_txn(%DB.Txn{} = txn, rule, call) do
-    RailRemedy.resolve_notice(txn, rule.notice, notice_bindings(txn, call, rule))
+    case RailRemedy.resolve_notice(txn, rule.notice, notice_bindings(txn, call, rule)) do
+      {:ok, resolved} ->
+        {:ok,
+         Map.put(resolved, :rule_provenance, %{
+           "source" => RuleRuntime.source_selector(rule),
+           "revision" => rule[:notice_revision] || rule.identity_manifest_sha
+         })}
+
+      error ->
+        error
+    end
   end
 
   defp normalize_predicate_conditions(conditions) when is_list(conditions) do
@@ -1113,7 +1123,9 @@ defmodule Tightbeam.Rules do
     |> Enum.filter(fn rule ->
       verb in rule.verbs and "row-commit" in rule.edges and
         rule.effect in ["notice", "remedy"] and
-        row_domain_candidate?(rule, domain)
+        row_domain_candidate?(rule, domain) and
+        not (txn.settled_notice_occurrence? and rule.effect == "notice" and
+               Notice.compatibility_rule?(rule.name, call, domain))
     end)
     |> Enum.flat_map(fn rule ->
       try do
@@ -2260,7 +2272,7 @@ defmodule Tightbeam.Rules do
         rule =
           validate_rule!(path, 1, definition, verbs, base_dir, snapshot.revision, :substrate, [])
 
-        %{rule | name: "#{name}@#{revision || hash}"}
+        Map.merge(rule, %{name: "#{name}@#{revision || hash}", notice_revision: revision || hash})
 
       kind when kind in ["reaction", "reminder"] ->
         family = "#{name}@#{revision || hash}"

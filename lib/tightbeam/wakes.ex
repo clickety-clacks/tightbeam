@@ -3068,12 +3068,30 @@ defmodule Tightbeam.Wakes do
     end
 
     if wait_recognition_ready?(txn) do
-      txn
-      |> RuleRuntime.row_commit_effects_in_txn(transitions)
+      occurrence = Tightbeam.RowReactions.Notice.notice_occurrence(txn)
+
+      transitions
+      |> Enum.with_index()
+      |> Enum.flat_map(fn {transition, position} ->
+        settled? =
+          Tightbeam.RowReactions.Notice.settled_occurrence?(txn, occurrence, position, transition)
+
+        %{txn | settled_notice_occurrence?: settled?}
+        |> RuleRuntime.row_commit_effects_in_txn(transition)
+        |> Enum.with_index(fn effect, slot -> {effect, position, slot} end)
+      end)
       |> Enum.each(fn
-        {effect, rule, call, evidence} when effect in [:notice, :reaction_notice] ->
+        {{effect, rule, call, evidence}, position, slot}
+        when effect in [:notice, :reaction_notice] ->
           try do
-            deliver_rule_notice_in_txn(txn, rule, call, evidence, effect)
+            deliver_rule_notice_in_txn(
+              txn,
+              rule,
+              call,
+              evidence,
+              effect,
+              {occurrence, position, slot}
+            )
           rescue
             error ->
               EventLog.lifecycle_in_txn(
@@ -3084,10 +3102,10 @@ defmodule Tightbeam.Wakes do
               )
           end
 
-        {:remedy, rule, call, _evidence} ->
+        {{:remedy, rule, call, _evidence}, _position, _slot} ->
           RuleRuntime.enqueue_remedy_in_txn(txn, rule, call)
 
-        {:error, rule, message} ->
+        {{:error, rule, message}, _position, _slot} ->
           EventLog.lifecycle_in_txn(txn, "rule_effect_failed", rule.name, message)
       end)
 
@@ -3106,7 +3124,10 @@ defmodule Tightbeam.Wakes do
   @doc "Execute an actor-owned rule notice without changing the governed decision."
   @spec deliver_rule_notice(DB.server(), map(), map(), list()) :: :ok
   def deliver_rule_notice(db, rule, call, evidence) do
-    case DB.transaction(db, &deliver_rule_notice_in_txn(&1, rule, call, evidence)) do
+    case DB.transaction(db, fn txn ->
+           occurrence = Tightbeam.RowReactions.Notice.notice_occurrence(txn)
+           deliver_rule_notice_in_txn(txn, rule, call, evidence, :notice, {occurrence, 0, 0})
+         end) do
       {:ok, :ok} ->
         :ok
 
@@ -3123,10 +3144,12 @@ defmodule Tightbeam.Wakes do
   end
 
   @doc false
-  def deliver_rule_notice_in_txn_for_catchup(txn, rule, call, evidence),
-    do: deliver_rule_notice_in_txn(txn, rule, call, evidence)
+  def deliver_rule_notice_in_txn_for_catchup(txn, rule, call, evidence) do
+    occurrence = Tightbeam.RowReactions.Notice.notice_occurrence(txn)
+    deliver_rule_notice_in_txn(txn, rule, call, evidence, :notice, {occurrence, 0, 0})
+  end
 
-  defp deliver_rule_notice_in_txn(txn, rule, call, evidence, effect \\ :notice) do
+  defp deliver_rule_notice_in_txn(txn, rule, call, evidence, effect, occurrence) do
     case RuleRuntime.resolve_notice_in_txn(txn, rule, call) do
       {:ok, resolved} ->
         input = %{
@@ -3141,7 +3164,16 @@ defmodule Tightbeam.Wakes do
           summon: true
         }
 
-        wake = schedule_matched_rule_notice_in_txn(txn, effect, rule, call, resolved, input)
+        wake =
+          schedule_matched_rule_notice_in_txn(
+            txn,
+            effect,
+            rule,
+            call,
+            resolved,
+            input,
+            occurrence
+          )
 
         if wake do
           EventLog.lifecycle_in_txn(
@@ -3176,7 +3208,15 @@ defmodule Tightbeam.Wakes do
     end
   end
 
-  defp schedule_matched_rule_notice_in_txn(txn, :reaction_notice, %{name: name}, call, resolved, input) do
+  defp schedule_matched_rule_notice_in_txn(
+         txn,
+         :reaction_notice,
+         %{name: name},
+         call,
+         resolved,
+         input,
+         _occurrence
+       ) do
     Tightbeam.RowReactions.Notice.schedule_operational_rule_in_txn(
       txn,
       name,
@@ -3186,8 +3226,16 @@ defmodule Tightbeam.Wakes do
     )
   end
 
-  defp schedule_matched_rule_notice_in_txn(txn, :notice, %{name: name} = rule, call, resolved, input) do
-    case filing_rule_notice_request_id(call) do
+  defp schedule_matched_rule_notice_in_txn(
+         txn,
+         :notice,
+         %{name: name} = rule,
+         call,
+         resolved,
+         input,
+         occurrence
+       ) do
+    case Tightbeam.RowReactions.Notice.filing_rule_notice_request_id(call) do
       nil ->
         case Tightbeam.RowReactions.Notice.schedule_review_rule_in_txn(
                txn,
@@ -3197,8 +3245,14 @@ defmodule Tightbeam.Wakes do
                input
              ) do
           :not_applicable ->
-            wake_id = Tightbeam.RowReactions.Notice.rule_wake_id(name, resolved)
-            schedule_legacy_rule_notice_in_txn(txn, wake_id, input)
+            Tightbeam.RowReactions.Notice.schedule_compatibility_rule_in_txn(
+              txn,
+              name,
+              call,
+              resolved,
+              input,
+              occurrence
+            )
 
           {:handled, wake} ->
             wake
@@ -3212,27 +3266,6 @@ defmodule Tightbeam.Wakes do
           call.transition,
           Map.put(input, :filing_rule, RuleRuntime.source_selector(rule))
         )
-    end
-  end
-
-  defp filing_rule_notice_request_id(%{
-         transition: %{
-           domain: "condition_fact",
-           bindings: %{conditionKind: "decision-request-filed", decisionRequestId: request_id}
-         },
-         params: %{decision_request_id: request_id}
-       })
-       when is_binary(request_id),
-       do: request_id
-
-  defp filing_rule_notice_request_id(_call), do: nil
-
-  defp schedule_legacy_rule_notice_in_txn(txn, nil, input), do: schedule_in_txn(txn, input)
-
-  defp schedule_legacy_rule_notice_in_txn(txn, wake_id, input) do
-    if Txn.q(txn, "SELECT 1 FROM wakes WHERE wakeId=?1 AND origin=?2", [wake_id, input.origin]) ==
-         [] do
-      schedule_in_txn(txn, Map.put(input, :wake_id, wake_id))
     end
   end
 
