@@ -1689,9 +1689,9 @@ COMMANDS:
       the sample and committing. Turn-finish latency measures committed
       Ledger.finish calls, including writer queueing, commit, and recognition.
       Turn samples reset when the holder prod scheduler restarts.
-  config get account-switching [--harness claude|codex]
+  config get account-switching [--harness <harness>]
       show automatic provider account switching
-  config set account-switching on|off [--harness claude|codex]
+  config set account-switching on|off [--harness <harness>]
       configure automatic switching for the selected harness, or for both
   host-env-set --host <host> --harness <harness> NAME=VALUE
       Set one host- and harness-scoped environment overlay. The result states
@@ -8810,6 +8810,7 @@ mod tests {
         assert_eq!(
             headings,
             [
+                "accounts",
                 "capacity",
                 "ask",
                 "answer",
