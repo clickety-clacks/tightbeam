@@ -5967,22 +5967,8 @@ defmodule Tightbeam.Gateway do
 
     case enrich_adapter_unavailable(config, result, key, generation) do
       {:ok, sid} ->
-        account_binding =
-          if Keyword.get(opts, :require_active_ordinary_session, false) do
-            :ok
-          else
-            Tightbeam.ProviderAccounts.record_pointer_account(
-              db,
-              session.session_key,
-              sid,
-              account_id
-            )
-          end
-
-        with :ok <- account_binding do
-          if is_integer(turn_seq), do: :ok = Ledger.stamp_adapter(db, turn_seq, generation)
-          {:ok, sid}
-        end
+        if is_integer(turn_seq), do: :ok = Ledger.stamp_adapter(db, turn_seq, generation)
+        {:ok, sid}
 
       error ->
         error
@@ -6005,21 +5991,13 @@ defmodule Tightbeam.Gateway do
                  :route_changed
 
                true ->
-                  Org.append_pointer_in_txn(
-                    txn,
-                    session.session_key,
-                    sid,
-                    "created",
-                    residency
-                  )
-
-                 :ok =
-                   Tightbeam.ProviderAccounts.record_pointer_account_in_txn(
-                     txn,
-                     session.session_key,
-                     sid,
-                     Map.get(route, :account_id)
-                   )
+                 Org.append_pointer_in_txn(
+                   txn,
+                   session.session_key,
+                   sid,
+                   "created",
+                   residency
+                 )
 
                  :appended
              end
