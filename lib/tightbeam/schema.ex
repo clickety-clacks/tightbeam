@@ -3326,6 +3326,7 @@ defmodule Tightbeam.Schema do
       :ok = Tightbeam.ProviderAccounts.ensure_schema(db)
       :ok = Tightbeam.AccountWriter.ensure_schema(db)
       :ok = Tightbeam.ProviderAccounts.ensure_home_schema(db)
+      :ok = Tightbeam.ProviderAccounts.ensure_pointer_schema(db)
     end
 
     # Keep the historical work-item shape until predecessor migrations succeed.

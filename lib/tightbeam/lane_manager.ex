@@ -20,7 +20,8 @@ defmodule Tightbeam.LaneManager do
     :before_turn,
     park_recovery: nil,
     lanes: %{},
-    reaping: %{}
+    reaping: %{},
+    provider_accounts_enabled: false
   ]
 
   @doc """
@@ -96,6 +97,7 @@ defmodule Tightbeam.LaneManager do
       terminal_publisher: Keyword.get(opts, :terminal_publisher, fn _ -> :ok end),
       on_terminal: Keyword.get(opts, :on_terminal, fn _, _ -> :ok end),
       before_turn: Keyword.get(opts, :before_turn, fn _ -> :ok end),
+      provider_accounts_enabled: Keyword.get(opts, :provider_accounts_enabled, false),
       interval: Keyword.get(opts, :interval, 180_000)
     }
 
@@ -374,6 +376,7 @@ defmodule Tightbeam.LaneManager do
       runner: state.runner,
       terminal_publisher: state.terminal_publisher,
       on_terminal: state.on_terminal,
+      provider_accounts_enabled: state.provider_accounts_enabled,
       before_turn: state.before_turn
     ] ++ extra
   end

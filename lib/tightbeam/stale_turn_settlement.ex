@@ -164,7 +164,9 @@ defmodule Tightbeam.StaleTurnSettlement do
 
         turn.status == "running" and is_nil(turn.ended_at) and is_integer(turn.adapter_gen) and
             turn.adapter_gen > 0 ->
-          {:ok, %{adapter_gen: turn.adapter_gen, harness: session.harness, host: session.host}}
+          with :ok <- require_legacy_claim(db, request) do
+            {:ok, %{adapter_gen: turn.adapter_gen, harness: session.harness, host: session.host}}
+          end
 
         turn.status == "running" ->
           ambiguous()
@@ -172,6 +174,30 @@ defmodule Tightbeam.StaleTurnSettlement do
         true ->
           error("turn_not_running", "turn is not running")
       end
+    end
+  end
+
+  # Adapter generation numbers are local to a route. A claimed account turn
+  # cannot be settled by asking the session's legacy shared adapter.
+  defp require_legacy_claim(db, request) do
+    case DB.transaction(db, fn txn ->
+           if Txn.q(txn, "SELECT 1 FROM pragma_table_info('turns') WHERE name='accountId'") == [] do
+             :legacy
+           else
+             case Txn.q(
+                    txn,
+                    "SELECT accountId FROM turns WHERE seq=?1 AND sessionKey=?2",
+                    [request.turn_seq, request.session_key]
+                  ) do
+               [[nil]] -> :legacy
+               [[id]] when is_binary(id) -> :account
+               _ -> :unknown
+             end
+           end
+         end) do
+      {:ok, :legacy} -> :ok
+      {:ok, :account} -> error("turn_status_ambiguous", "account-backed turn settlement is unavailable")
+      _ -> ambiguous()
     end
   end
 

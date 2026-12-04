@@ -339,6 +339,34 @@ defmodule Tightbeam.Recognition do
   end
 
   @doc false
+  # A domain reconciliation may make a previously flagged work pointer
+  # eligible again. Keep its attempts and failure record; only a caller that
+  # owns the exact registered kind may make that one pointer due again.
+  def rearm_flagged_in_txn(txn, id, kind) when is_binary(id) and is_binary(kind) do
+    case Txn.q(txn, "SELECT version,payload,flagged FROM pending_recognition WHERE id=?1", [id]) do
+      [[2, payload, 1]] ->
+        case JSON.decode(payload) do
+          {:ok, %{"kind" => ^kind}} ->
+            Txn.q(
+              txn,
+              "UPDATE pending_recognition SET flagged=0,nextAt=?2 WHERE id=?1 AND flagged=1",
+              [id, now()]
+            )
+
+            if Txn.changes(txn) == 1, do: nudge_in_txn(txn)
+
+          _ ->
+            :ok
+        end
+
+      _ ->
+        :ok
+    end
+
+    :ok
+  end
+
+  @doc false
   def fulfill_fact_in_txn(txn, kind, scope) when is_binary(kind) and is_binary(scope) do
     Txn.q(
       txn,
@@ -615,7 +643,11 @@ defmodule Tightbeam.Recognition do
       transaction = fn txn ->
         [[1]] = Txn.q(txn, "SELECT 1 FROM pending_recognition WHERE id=?1", [pending.id])
         Enum.each(pending.transitions, &DB.record_row_commit(txn, &1))
-        result = recognized_result!(call_callback!(callback, txn, pending.result), pending.result)
+        effect_txn = notice_transaction(txn, pending.id, not clear)
+
+        result =
+          recognized_result!(call_callback!(callback, effect_txn, pending.result), pending.result)
+
         # Clear the durable intent atomically with recognition's changes.
         if clear do
           Txn.q(txn, "DELETE FROM pending_recognition_waits WHERE recognitionId=?1", [pending.id])
@@ -690,13 +722,24 @@ defmodule Tightbeam.Recognition do
     safely(fn ->
       transaction = fn txn ->
         [[1]] = Txn.q(txn, "SELECT 1 FROM pending_recognition WHERE id=?1", [id])
-        settle_in_txn(txn, id, replay!(module, txn, version, facts), mode)
+
+        effect_txn =
+          notice_transaction(txn, id, module == Tightbeam.Recognition.ConditionFactRecognition)
+
+        settle_in_txn(txn, id, replay!(module, effect_txn, version, facts), mode)
       end
 
       if deadline,
         do: DB.transaction_until(db, transaction, deadline),
         else: DB.transaction(db, transaction)
     end)
+  end
+
+  # A condition-delivery retry can commit notices and leave the work pointer
+  # owed. The next committed evaluation is a fresh unkeyed occurrence.
+  defp notice_transaction(txn, id, per_attempt?) do
+    attempt = if per_attempt?, do: Tightbeam.Id.uuid4()
+    %{txn | notice_occurrence: {id, attempt, :counters.new(1, [])}}
   end
 
   # A handler that commits its own effects runs outside any transaction, under

@@ -949,6 +949,8 @@
         "model",
         "effort",
         "context",
+        "accountId",
+        "accountLabel",
         "rowVersion"
       ],
       "wireCategories": {
@@ -969,7 +971,9 @@
           "harness",
           "provider",
           "model",
-          "effort"
+          "effort",
+          "accountId",
+          "accountLabel"
         ],
         "integers": [
           "seq",
@@ -1198,6 +1202,8 @@
         "runningModel",
         "capabilities",
         "fyi",
+        "accountId",
+        "accountLabel",
         "rowVersion"
       ],
       "wireCategories": {
@@ -1220,7 +1226,9 @@
           "modelContext",
           "host",
           "state",
-          "mechanicalStatus"
+          "mechanicalStatus",
+          "accountId",
+          "accountLabel"
         ],
         "integers": [
           "orderIndex",
@@ -1366,6 +1374,8 @@
         "toolCallId",
         "content",
         "toolCall",
+        "accountId",
+        "accountLabel",
         "rowVersion"
       ],
       "wireCategories": {
@@ -1374,7 +1384,9 @@
           "sessionKey",
           "kind",
           "messageId",
-          "toolCallId"
+          "toolCallId",
+          "accountId",
+          "accountLabel"
         ],
         "integers": [
           "turnSeq",
@@ -1437,6 +1449,8 @@
         "publishedAt",
         "triggerSource",
         "batchMemberCount",
+        "accountId",
+        "accountLabel",
         "holdSince",
         "holdIncidentId",
         "holdFailureClass",
@@ -1465,7 +1479,9 @@
           "triggerSource",
           "holdIncidentId",
           "holdFailureClass",
-          "holdRelease"
+          "holdRelease",
+          "accountId",
+          "accountLabel"
         ],
         "integers": [
           "seq",

@@ -109,7 +109,7 @@ defmodule Tightbeam.Wire.Router do
                        :read_marker_verbs
                      )
   @people_verbs ~w(people-send people-update people-reply people-withdraw people-status people-collect people-report people-event people-lookup people-wait)
-  @agent_verbs ~w(ask answer return wake condition facts-read artifact-record artifact-get artifacts memento-set mementos harklight-send harklight-read harklight-ack harklight-reply harklight-result harklight-progress harklight-revise harklight-retract harklight-settle harklight-listener-restore harklight-briefings-catchup harklight-follow spawn session-reparent session-po-set retire retire-withdraw critical inspect cancel settle-turn resume-claim tune approve-device deny-device revoke-device promote-user add-user config register-host host-env-set host-env-list host-env-unset host-toolchain-set update-clients identity-edit identity-status identity-relearn identity-repoint learn unlearn kungfu-list kungfu-setup sentinel-enable sentinel-disable sentinel-list sentinel-events sentinel-post sentinel-subscribe sentinel-subscriptions sentinel-unsubscribe identity-apply kungfu-scaffold onboard role-create role-bind role-rm role-list assign dispatch assignment-get attest attests check-attest revoke-assignment reopen-assignment repair-assignment assignments work-item-create work-item-handoff work-item-wait work-item-wait-withdraw work-item-get breathing work-item-trace work-item-list work-item-update work-item-icebox work-item-reopen work-item-close work-item-fail rule rule-set rule-withdraw rule-show waive revoke-waiver withdraw operator-ask operator-rule operator-withdraw decision-requests decision-request transcript attend execution-map execution-map-select toplines topline topline-create topline-update topline-close topline-reopen topline-link-work topline-unlink-work topline-concern-create topline-concern-link-work topline-concern-unlink-work topline-work-leave-unlinked topline-placement-list harness-processes harness-process-settle)
+  @agent_verbs ~w(ask answer return wake condition facts-read artifact-record artifact-get artifacts memento-set mementos harklight-send harklight-read harklight-ack harklight-reply harklight-result harklight-progress harklight-revise harklight-retract harklight-settle harklight-listener-restore harklight-briefings-catchup harklight-follow spawn session-reparent session-po-set retire retire-withdraw critical inspect cancel settle-turn resume-claim tune approve-device deny-device revoke-device promote-user add-user config register-host host-env-set host-env-list host-env-unset host-toolchain-set update-clients identity-edit identity-status identity-relearn identity-repoint learn unlearn kungfu-list kungfu-setup sentinel-enable sentinel-disable sentinel-list sentinel-events sentinel-post sentinel-subscribe sentinel-subscriptions sentinel-unsubscribe identity-apply kungfu-scaffold onboard accounts role-create role-bind role-rm role-list assign dispatch assignment-get attest attests check-attest revoke-assignment reopen-assignment repair-assignment assignments work-item-create work-item-handoff work-item-wait work-item-wait-withdraw work-item-get breathing work-item-trace work-item-list work-item-update work-item-icebox work-item-reopen work-item-close work-item-fail rule rule-set rule-withdraw rule-show waive revoke-waiver withdraw operator-ask operator-rule operator-withdraw decision-requests decision-request transcript attend execution-map execution-map-select toplines topline topline-create topline-update topline-close topline-reopen topline-link-work topline-unlink-work topline-concern-create topline-concern-link-work topline-concern-unlink-work topline-work-leave-unlinked topline-placement-list harness-processes harness-process-settle)
   @agent_verbs @agent_verbs ++ @people_verbs
   @agent_verbs @agent_verbs ++
                  [
@@ -825,6 +825,14 @@ defmodule Tightbeam.Wire.Router do
 
   get "/api/artifacts/:artifact_id", operation: "http.api_artifacts.get" do
     core_detail(conn, Map.fetch!(@core_detail_specs, :artifacts), artifact_id)
+  end
+
+  get "/api/accounts", operation: "http.api_accounts.list" do
+    account_read(conn, nil)
+  end
+
+  get "/api/accounts/:account_id", operation: "http.api_accounts.get" do
+    account_read(conn, account_id)
   end
 
   get "/api/artifacts", operation: "http.api_artifacts.list" do
@@ -3462,6 +3470,39 @@ defmodule Tightbeam.Wire.Router do
       d1_error(conn, "work-item trace", 500, "projection_invalid", nil)
   end
 
+  defp account_read(conn, id) do
+    with {:ok, auth} <- d1_bearer_auth(conn),
+         {:ok, query} <- d1_query(conn.query_string),
+         {:ok, principal} <- d1_principal(auth, query, conn),
+         true <- principal.is_admin and not match?({:session, _}, auth),
+         :ok <- provider_accounts_available(conn),
+         :ok <- d1_detail_request(query),
+         {:ok, body} <- account_body(conn, id) do
+      d1_send(conn, 200, JSON.encode!(body))
+    else
+      false -> d1_error(conn, "accounts", 404, "not_found", nil)
+      {:error, status, code, message} -> d1_error(conn, "accounts", status, code, message)
+    end
+  end
+
+  defp account_body(conn, nil),
+    do: {:ok, %{"accounts" => Tightbeam.Capacity.AccountView.list(db(conn))}}
+
+  defp account_body(conn, id) do
+    case Tightbeam.Capacity.AccountView.get(db(conn), id) do
+      nil -> {:error, 404, "ACCOUNT_NOT_FOUND", "Provider account not found."}
+      account -> {:ok, account}
+    end
+  end
+
+  defp provider_accounts_available(conn) do
+    if Map.get(deps(conn), :provider_accounts_enabled, false) do
+      :ok
+    else
+      {:error, 503, "PROVIDER_ACCOUNTS_DISABLED", "Provider accounts are disabled on this gateway."}
+    end
+  end
+
   defp capacity_read(conn, operation, id \\ nil) do
     with {:ok, auth} <- d1_bearer_auth(conn),
          {:ok, query} <- d1_query(conn.query_string),
@@ -4568,7 +4609,7 @@ defmodule Tightbeam.Wire.Router do
   # `--session <key>` is a COHORT FILTER over creator identity, not a target, so
   # resolving it as one would turn a roster filter into a session-existence
   # oracle. Both verbs' selectors travel as ordinary body params.
-  @non_target_verbs ~w(harklight-send harklight-read harklight-ack harklight-reply harklight-result harklight-progress harklight-revise harklight-retract harklight-settle harklight-listener-restore harklight-briefings-catchup harklight-follow settle-turn resume-claim answer return transcript execution-map execution-map-select breathing toplines topline topline-create topline-update topline-close topline-reopen topline-link-work topline-unlink-work topline-concern-create topline-concern-link-work topline-concern-unlink-work topline-work-leave-unlinked topline-placement-list)
+  @non_target_verbs ~w(accounts harklight-send harklight-read harklight-ack harklight-reply harklight-result harklight-progress harklight-revise harklight-retract harklight-settle harklight-listener-restore harklight-briefings-catchup harklight-follow settle-turn resume-claim answer return transcript execution-map execution-map-select breathing toplines topline topline-create topline-update topline-close topline-reopen topline-link-work topline-unlink-work topline-concern-create topline-concern-link-work topline-concern-unlink-work topline-work-leave-unlinked topline-placement-list)
 
   @non_target_verbs @non_target_verbs ++
                       [
@@ -5234,7 +5275,7 @@ defmodule Tightbeam.Wire.Router do
     "breathing" => ~w(target_id target_kind)a,
     "cancel" => ~w(assignment_id reason)a,
     "condition" => ~w(idempotency_key kind payload scope)a,
-    "config" => ~w(action key setting value)a,
+    "config" => ~w(action key setting value harness)a,
     "holder-prod-report" => ~w(since until)a,
     "critical" => ~w(for_ms reason)a,
     "decision-request" => ~w(request request_id)a,
@@ -5273,8 +5314,9 @@ defmodule Tightbeam.Wire.Router do
     "kungfu-list" => ~w()a,
     "kungfu-setup" => ~w(name)a,
     "learn" => ~w(idempotency_key name)a,
+    "accounts" => ~w(action account_id label revision delete_credential)a,
     "onboard" =>
-      ~w(provider phase kind machine lease_id reason source code callback_url owner_user_id)a,
+      ~w(provider phase kind machine lease_id reason source code callback_url owner_user_id account label)a,
     "operator-ask" =>
       ~w(assignment assignment_id choices context deadline idempotency_key note options owner_user_id project question supersedes work_item work_item_id)a,
     "operator-rule" => ~w(decision idempotency_key rationale reason request request_id response)a,

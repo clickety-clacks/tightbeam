@@ -101,6 +101,7 @@ defmodule Tightbeam.RowReactions.Store do
 
         for plan <- Rules.reaction_plans(txn, event, Map.put(facts, "original", facts)),
             plan.selected,
+            plan.kind != "assign" or Tightbeam.FeatureFlags.row_reaction_assign_writer?(),
             do: insert(txn, plan, "pending", nil, event["at"])
 
       {stored, _facts} ->
@@ -139,6 +140,46 @@ defmodule Tightbeam.RowReactions.Store do
     })
   end
 
+  def record_compatibility_notice(txn, event, name, provenance, emission, input, wake) do
+    org = event["org"]
+    event_id = event["id"]
+    selector = provenance["source"]
+
+    family =
+      "rule-notice:" <>
+        JSON.encode!([
+          selector["source"],
+          selector["owner"] || selector["role"],
+          selector["name"]
+        ])
+
+    slot = Integer.to_string(emission)
+
+    plan = %{
+      identity: [org, family, event_id, slot],
+      family: family,
+      slot: slot,
+      source_event_id: event_id,
+      rule: name,
+      kind: "schedule_notice",
+      value: input,
+      provenance: provenance
+    }
+
+    if is_nil(event(txn, org, event_id)), do: put_event(txn, event, %{})
+
+    insert(
+      txn,
+      plan,
+      "accepted",
+      %{
+        "scheduled_wake_id" => wake.wake_id,
+        "due_at" => wake.due_at
+      },
+      event["at"]
+    )
+  end
+
   def record_rule_decision(txn, event, rule_name, request, input) do
     # Escalation returns the same request on replay, including if an older
     # build filed it. Preserve its identity and its original deadline.
@@ -173,18 +214,53 @@ defmodule Tightbeam.RowReactions.Store do
   def remember(txn, event, facts), do: put_event(txn, event, facts)
 
   def reconcile(txn, event, original, current, at) do
+    existing = actions(txn, event["org"], event["id"])
+
+    audience_overrides =
+      for %{
+            "status" => "pending",
+            "plan" => %{
+              "kind" => "assign",
+              "identity" => identity,
+              "value" => %{"session_key" => recipient}
+            }
+          } <- existing,
+          into: %{},
+          do: {identity, recipient}
+
     plans =
-      Rules.reaction_plans(txn, event, Map.put(current, "original", original))
+      Rules.reaction_plans(
+        txn,
+        event,
+        Map.put(current, "original", original),
+        audience_overrides
+      )
       |> Map.new(&{id(&1.identity), &1})
 
-    for action <- actions(txn, event["org"], event["id"]), action["status"] == "pending" do
+    for action <- existing, action["status"] == "pending" do
       case Map.get(plans, action["id"]) do
         %{selected: true} = plan ->
-          Txn.q(
-            txn,
-            "UPDATE row_reaction_actions SET plan=?2,payloadDigest=?3,updatedAt=?4 WHERE id=?1 AND status='pending'",
-            [action["id"], JSON.encode!(plan), digest(plan.value), at]
-          )
+          cond do
+            plan.kind != action["plan"]["kind"] and
+                (plan.kind == "assign" or action["plan"]["kind"] == "assign") ->
+              # A slot cannot retroactively gain or lose a command effect.
+              # Existing notice-to-cancellation edits retain their behavior.
+              cancel_unplanned(txn, action, plan, at)
+
+            action["plan"]["kind"] == "assign" ->
+              # A command action keeps the invocation and revision accepted at
+              # its source commit. Current law can withdraw it, but cannot
+              # silently change what that accepted action will dispatch.
+              if plan.provenance != action["plan"]["provenance"],
+                do: cancel_unplanned(txn, action, plan, at)
+
+            true ->
+              Txn.q(
+                txn,
+                "UPDATE row_reaction_actions SET plan=?2,payloadDigest=?3,updatedAt=?4 WHERE id=?1 AND status='pending'",
+                [action["id"], JSON.encode!(plan), digest(plan.value), at]
+              )
+          end
 
         nil ->
           if hold_for_unloaded_rail?(action) do
@@ -312,6 +388,28 @@ defmodule Tightbeam.RowReactions.Store do
         "error" => error
       }
     end)
+  end
+
+  def action(txn, id) do
+    case Txn.q(
+           txn,
+           "SELECT org,eventId,plan,status,result,lastError FROM row_reaction_actions WHERE id=?1",
+           [id]
+         ) do
+      [[org, event_id, plan, status, result, error]] ->
+        %{
+          "id" => id,
+          "org" => org,
+          "event_id" => event_id,
+          "plan" => JSON.decode!(plan),
+          "status" => status,
+          "result" => if(result, do: JSON.decode!(result)),
+          "error" => error
+        }
+
+      [] ->
+        nil
+    end
   end
 
   def pending_events(txn) do

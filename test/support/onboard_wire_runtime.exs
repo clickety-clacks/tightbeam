@@ -9,9 +9,12 @@ defmodule OnboardWireRuntime do
     for app <- [:bandit, :inets], do: {:ok, _} = Application.ensure_all_started(app)
 
     Tightbeam.GuardGatewayFixture.run!(fn %{db: db, config: config, base: base} ->
+      :ok = Tightbeam.ProviderAccounts.ensure_schema(db)
+      :ok = Tightbeam.ProviderAccounts.ensure_home_schema(db)
+      :ok = Tightbeam.AccountWriter.ensure_schema(db)
       Devices.add_user(db, "synthetic-admin", true)
       Devices.add_user(db, "synthetic-member", false)
-      handlers = Gateway.handlers(config)
+      handlers = Gateway.handlers(Map.put(config, :provider_accounts_enabled, true))
       Rules.load!(Path.join(base, "no-rules"), Map.keys(handlers))
 
       opts =
@@ -123,6 +126,44 @@ defmodule OnboardWireRuntime do
                      kind: "apiKey",
                      leaseId: lease_id
                    })
+
+          assert {200, %{"result" => %{"accountId" => account_id, "leaseId" => account_lease}}} =
+                   request(port, %{
+                     provider: "openai",
+                     phase: "begin",
+                     kind: "subscription",
+                     account: "new",
+                     label: "Second"
+                   })
+
+          assert "acct_" <> _ = account_id
+
+          assert {200, %{"result" => %{"status" => "canceled", "accountId" => ^account_id}}} =
+                   request(port, %{
+                     provider: "openai",
+                     phase: "cancel",
+                     kind: "subscription",
+                     account: account_id,
+                     leaseId: account_lease
+                   })
+
+          assert [%{"id" => ^account_id, "loginState" => "needs_sign_in"}] =
+                   Tightbeam.ProviderAccounts.list(db)
+
+          rename = %{action: "rename", accountId: account_id, label: "Renamed"}
+
+          assert {403, _} = request(port, rename, "synthetic-member", "accounts")
+
+          assert {200, %{"result" => %{"account" => %{"label" => "Renamed"}}}} =
+                   request(port, rename, "synthetic-admin", "accounts")
+
+          assert {200, %{"result" => %{"verification" => "file_unavailable"}}} =
+                   request(
+                     port,
+                     %{action: "verify", accountId: account_id},
+                     "synthetic-admin",
+                     "accounts"
+                   )
 
           assert Credentials.status(:anthropic, Credentials) == :onboarded
         after
@@ -250,13 +291,13 @@ defmodule OnboardWireRuntime do
     end
   end
 
-  defp request(port, provider_or_params, actor \\ "synthetic-admin") do
+  defp request(port, provider_or_params, actor \\ "synthetic-admin", verb \\ "onboard") do
     params =
       if is_map(provider_or_params),
         do: provider_or_params,
         else: %{provider: provider_or_params}
 
-    body = JSON.encode!(%{verb: "onboard", asUser: actor, params: params})
+    body = JSON.encode!(%{verb: verb, asUser: actor, params: params})
 
     headers = [
       {~c"authorization", ~c"Bearer synthetic-wire-token"},

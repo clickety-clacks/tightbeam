@@ -48,6 +48,18 @@ pub enum TuneControl {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccountAction {
+    List,
+    Show(String),
+    Use(String),
+    Rename { account: String, label: String },
+    Enable(String),
+    Disable(String),
+    Remove(String),
+    Verify(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CapacityAction {
     Show {
         account: Option<String>,
@@ -67,6 +79,11 @@ pub enum CapacityAction {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
+    Accounts {
+        identity: Identity,
+        action: AccountAction,
+        json: bool,
+    },
     Capacity {
         identity: Identity,
         action: CapacityAction,
@@ -844,6 +861,8 @@ pub enum Command {
         provider_name: Option<String>,
         hostname: Option<String>,
         remote: Option<String>,
+        account: Option<String>,
+        label: Option<String>,
     },
     AddUser {
         identity: Identity,
@@ -853,11 +872,13 @@ pub enum Command {
     ConfigGet {
         identity: Identity,
         setting: String,
+        harness: Option<String>,
     },
     ConfigSet {
         identity: Identity,
         setting: String,
         value: String,
+        harness: Option<String>,
     },
     HolderProdReport {
         identity: Identity,
@@ -1642,6 +1663,15 @@ COMMANDS:
       Add a user, optionally as an admin. An existing admin may run this over
       the ordinary gateway path. On an empty local org, the first user is
       created directly and becomes admin by the existing cold-start rule.
+  accounts list | show <accountId>
+      List provider accounts and see their login and serving status.
+      Pass --json for the API response. With an organization credential,
+      select read visibility with --as-user or --as-process.
+      accounts use <accountId>
+      accounts rename <accountId> <label>
+      accounts enable|disable|remove|verify <accountId>
+      Enable and disable change one login’s eligibility.
+
   config get default-archetype|default-priority  read an organization default
   config set default-archetype <name>            set the default spawn archetype
   config set default-priority <0..8>              set the default card priority
@@ -1669,6 +1699,10 @@ COMMANDS:
       the sample and committing. Turn-finish latency measures committed
       Ledger.finish calls, including writer queueing, commit, and recognition.
       Turn samples reset when the holder prod scheduler restarts.
+  config get account-switching [--harness <harness>]
+      show automatic provider account switching
+  config set account-switching on|off [--harness <harness>]
+      configure automatic switching for the selected harness, or for both
   host-env-set --host <host> --harness <harness> NAME=VALUE
       Set one host- and harness-scoped environment overlay. The result states
       when the adapter will observe the new value.
@@ -5314,6 +5348,7 @@ fn parse_flags(
                 admin: flags.contains_key("admin"),
             })
         }
+        "accounts" => parse_accounts(&parsed),
         "config" => parse_config(&parsed, flags),
         "holder-prod-report" => {
             closed_command_flags("holder-prod-report", flags, &["since", "until"])?;
@@ -5760,7 +5795,77 @@ fn priority_flag(flags: &FlagValues) -> Result<Option<String>, String> {
         .transpose()
 }
 
+fn validate_account_flags(
+    verb: &str,
+    parsed: &Flags,
+    allowed: &[&str],
+    read: bool,
+) -> Result<Identity, String> {
+    closed_command_flags(verb, &parsed.flags, allowed)?;
+    if read && parsed.flags.contains_key("as") {
+        return Err(format!("{verb} reads accept --as-user or --as-process"));
+    }
+    if !parsed.duplicates.is_empty() || !parsed.missing_values.is_empty() {
+        return Err(format!("{verb} does not accept repeated options or options missing values"));
+    }
+    for flag in ["as", "as-user", "as-process"] {
+        if let Some(value) = parsed.flags.get(flag) {
+            if value.trim().is_empty() || value.starts_with("--") {
+                return Err(format!("--{flag} requires a value"));
+            }
+        }
+    }
+    identity(&parsed.flags)
+}
+
+fn parse_accounts(parsed: &Flags) -> Result<Command, String> {
+    let args: Vec<_> = parsed.positional[1..].iter().map(String::as_str).collect();
+    let action = match args.as_slice() {
+        ["list"] => AccountAction::List,
+        [verb, account] if !account.trim().is_empty() => {
+            let account = (*account).to_owned();
+            match *verb {
+                "show" => AccountAction::Show(account),
+                "use" => AccountAction::Use(account),
+                "enable" => AccountAction::Enable(account),
+                "disable" => AccountAction::Disable(account),
+                "remove" => AccountAction::Remove(account),
+                "verify" => AccountAction::Verify(account),
+                _ => return Err("usage: tightbeam help accounts".into()),
+            }
+        }
+        ["rename", account, label] if !account.trim().is_empty() && !label.trim().is_empty() => {
+            AccountAction::Rename {
+                account: (*account).into(),
+                label: (*label).into(),
+            }
+        }
+        _ => return Err("usage: tightbeam help accounts".into()),
+    };
+    let read = matches!(action, AccountAction::List | AccountAction::Show(_));
+    let flags: &[&str] = if read { &["json"] } else { &[] };
+    Ok(Command::Accounts {
+        identity: validate_account_flags("accounts", parsed, flags, read)?,
+        action,
+        json: parsed.flags.contains_key("json"),
+    })
+}
+
 fn parse_config(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
+    let account_switching = parsed
+        .positional
+        .get(2)
+        .is_some_and(|s| s == "account-switching");
+    let harness = nonempty(flags, "harness");
+    if account_switching
+        && (parsed.missing_values.contains("harness")
+            || parsed.duplicates.contains("harness")
+            || flags.contains_key("harness")
+                && !matches!(harness.as_deref(), Some("claude" | "codex")))
+    {
+        return Err("--harness takes one of claude or codex".to_owned());
+    }
+
     match (
         parsed.positional.get(1).map(String::as_str),
         parsed.positional.get(2).map(String::as_str),
@@ -5770,11 +5875,25 @@ fn parse_config(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
         (Some("get"), Some(setting @ ("default-archetype" | "default-priority" | "holder-prod-hourly-cap" | "holder-prod-mode" | "holder-prod-quiet-minutes")), None, None) => Ok(Command::ConfigGet {
             identity: identity(flags)?,
             setting: setting.to_owned(),
+            harness: None,
+        }),
+        (Some("get"), Some("account-switching"), None, None) => Ok(Command::ConfigGet {
+            identity: identity(flags)?,
+            setting: "account-switching".to_owned(),
+            harness,
+        }),
+        (Some("set"), Some("account-switching"), Some(value), None)
+            if matches!(value.as_str(), "on" | "off") => Ok(Command::ConfigSet {
+                identity: identity(flags)?,
+                setting: "account-switching".to_owned(),
+                value: value.clone(),
+                harness,
         }),
         (Some("set"), Some(setting @ ("default-archetype" | "holder-prod-mode")), Some(value), None) => Ok(Command::ConfigSet {
             identity: identity(flags)?,
             setting: setting.to_owned(),
             value: value.clone(),
+            harness: None,
         }),
         (Some("set"), Some("default-priority"), Some(value), None) => {
             if value == "-0" || serde_json::from_str::<serde_json::Number>(value).is_err() {
@@ -5784,6 +5903,7 @@ fn parse_config(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
                 identity: identity(flags)?,
                 setting: "default-priority".to_owned(),
                 value: value.clone(),
+                harness: None,
             })
         }
         (Some("set"), Some(setting @ ("holder-prod-hourly-cap" | "holder-prod-quiet-minutes")), Some(value), None) => {
@@ -5802,6 +5922,7 @@ fn parse_config(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
                 identity: identity(flags)?,
                 setting: setting.to_owned(),
                 value: number.to_string(),
+                harness: None,
             })
         }
         _ => Err(
@@ -5975,6 +6096,8 @@ fn parse_onboard(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> 
         "name",
         "hostname",
         "remote",
+        "account",
+        "label",
         "as",
         "as-user",
         "as-process",
@@ -6055,6 +6178,29 @@ fn parse_onboard(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> 
                 .to_owned(),
         );
     }
+    let account = nonempty(flags, "account");
+    let label = nonempty(flags, "label");
+    if (flags.contains_key("account") && account.is_none())
+        || (flags.contains_key("label") && label.is_none())
+    {
+        return Err("--account and --label require nonempty values".to_owned());
+    }
+    if account.is_some() || label.is_some() {
+        if !matches!(provider.as_str(), "openai" | "anthropic") || flags.contains_key("api-key") {
+            return Err("account selection requires a Claude or Codex subscription".to_owned());
+        }
+        match account.as_deref() {
+            Some("new")
+                if label
+                    .as_ref()
+                    .is_some_and(|name| !name.trim().is_empty() && name.chars().count() <= 80) => {}
+            Some("new") => {
+                return Err("--account new requires --label with 1–80 characters".to_owned());
+            }
+            Some(id) if id.starts_with("acct_") && label.is_none() => {}
+            _ => return Err("use --account new --label LABEL or --account ACCOUNT_ID".to_owned()),
+        }
+    }
     Ok(Command::Onboard {
         identity: identity(flags)?,
         owner_user_id: nonempty(flags, "owner"),
@@ -6065,11 +6211,34 @@ fn parse_onboard(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> 
         provider_name,
         hostname,
         remote,
+        account,
+        label,
     })
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn accounts_distinguishes_rest_reads_from_mutations() {
+        assert!(matches!(
+            parse(strings(&["accounts", "show", "acct_test", "--json", "--as-user", "operator"])),
+            Ok(Command::Accounts {
+                action: AccountAction::Show(id),
+                identity: Identity::User(user),
+                json: true,
+            }) if id == "acct_test" && user == "operator"
+        ));
+        assert!(matches!(
+            parse(strings(&["accounts", "rename", "acct_test", "Second login"])),
+            Ok(Command::Accounts {
+                action: AccountAction::Rename { account, label },
+                ..
+            }) if account == "acct_test" && label == "Second login"
+        ));
+        assert!(parse(strings(&["accounts", "enable", "acct_test", "--json"])).is_err());
+        assert!(parse(strings(&["accounts", "list", "--as", "reader"])).is_err());
+    }
+
     #[test]
     fn item_wait_rejects_record_fallbacks() {
         for target in ["--assignment", "--decision"] {
@@ -6087,6 +6256,45 @@ mod tests {
                 .unwrap_err(),
                 "--fallback-after is only supported for event waits"
             );
+        }
+    }
+
+    #[test]
+    fn onboard_account_options_require_a_subscription_and_an_explicit_selection() {
+        assert!(matches!(
+            parse(strings(&["onboard", "openai", "--account", "new", "--label", "Second"])),
+            Ok(Command::Onboard { account: Some(account), label: Some(label), .. })
+                if account == "new" && label == "Second"
+        ));
+        assert!(
+            parse(strings(&[
+                "onboard",
+                "anthropic",
+                "--account",
+                "acct_fixture"
+            ]))
+            .is_ok()
+        );
+        for command in [
+            &["onboard", "openai", "--account", "new"][..],
+            &["onboard", "openai", "--label", "Second"],
+            &[
+                "onboard",
+                "anthropic",
+                "--account",
+                "acct_fixture",
+                "--label",
+                "Rename",
+            ],
+            &[
+                "onboard",
+                "openai",
+                "--api-key",
+                "--account",
+                "acct_fixture",
+            ],
+        ] {
+            assert!(parse(strings(command)).is_err(), "{command:?}");
         }
     }
 
@@ -8128,6 +8336,8 @@ mod tests {
                 provider_name: None,
                 hostname: None,
                 remote: None,
+                account: None,
+                label: None,
             })
         );
     }
@@ -8151,6 +8361,8 @@ mod tests {
                 provider_name: None,
                 hostname: Some("github.example".to_owned()),
                 remote: None,
+                account: None,
+                label: None,
             })
         );
         assert_eq!(
@@ -8170,6 +8382,8 @@ mod tests {
                 provider_name: None,
                 hostname: None,
                 remote: Some("https://github.com/example/project.git".to_owned()),
+                account: None,
+                label: None,
             })
         );
         assert_eq!(
@@ -8208,6 +8422,8 @@ mod tests {
                 provider_name: None,
                 hostname: None,
                 remote: None,
+                account: None,
+                label: None,
             })
         );
         // Without --api-key there is no subscription path to fall back to, so it
@@ -8241,6 +8457,8 @@ mod tests {
                 provider_name: None,
                 hostname: None,
                 remote: None,
+                account: None,
+                label: None,
             })
         );
         assert_eq!(
@@ -8269,6 +8487,8 @@ mod tests {
                 provider_name: None,
                 hostname: None,
                 remote: None,
+                account: None,
+                label: None,
             })
         );
 
@@ -8306,6 +8526,8 @@ mod tests {
                 provider_name: Some("spark".to_owned()),
                 hostname: None,
                 remote: None,
+                account: None,
+                label: None,
             })
         );
         assert_eq!(
@@ -8632,6 +8854,7 @@ mod tests {
         assert_eq!(
             headings,
             [
+                "accounts",
                 "capacity",
                 "ask",
                 "answer",
@@ -11479,6 +11702,8 @@ mod tests {
                     provider_name: None,
                     hostname: None,
                     remote: None,
+                    account: None,
+                    label: None,
                 },
             ),
             (
