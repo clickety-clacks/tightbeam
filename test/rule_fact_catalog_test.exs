@@ -338,5 +338,31 @@ defmodule Tightbeam.RuleFactCatalogTest do
     assert {:error, "unsupported version 2"} = parse(%{"version" => 2, "facts" => []})
   end
 
+  test "the existing work-item state fact supplies the one row capture mapping" do
+    assert RuleFactCatalog.capture_descriptors() == [
+             {"work_item.state",
+              %{
+                table: "work_items",
+                key_parts: ["id"],
+                before: "state",
+                after: "state",
+                private_value: "plain"
+              }}
+           ]
+
+    descriptor =
+      @rule
+      |> Map.put("capture", %{
+        "table" => "work_items",
+        "keyParts" => ["id"],
+        "before" => %{"column" => "state", "type" => "bool"},
+        "after" => %{"column" => "state", "type" => "string"},
+        "privateValue" => "plain"
+      })
+
+    assert {:error, message} = parse(catalog([descriptor]))
+    assert message =~ "capture.before.type"
+  end
+
   defp parse(document), do: document |> JSON.encode!() |> RuleFactCatalog.parse()
 end
