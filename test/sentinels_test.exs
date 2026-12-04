@@ -621,6 +621,52 @@ defmodule Tightbeam.SentinelsTest do
       assert reason == Exception.message(write_error)
     end
 
+    test "failed Git command-byte read logs the exit status and keeps the stopped reason", ctx do
+      learn_both!(ctx)
+      qualified = "alpha-bundle/watch"
+      set_settings!(ctx, qualified, %{"WATCH_TARGET" => "test", "WATCH_EXTRA" => "test"})
+      enable!(ctx, qualified)
+
+      git = System.find_executable("git")
+      command_dir = Path.join(ctx.root, "git-command")
+      File.mkdir_p!(command_dir)
+      command = Path.join(command_dir, "git")
+
+      File.write!(command, """
+      #!/bin/sh
+      case "$1:$2" in
+        show:*:kungfu/alpha-bundle/sentinels/watch)
+          printf 'synthetic-git-stderr\\n' >&2
+          exit 27
+          ;;
+      esac
+      exec "#{git}" "$@"
+      """)
+
+      File.chmod!(command, 0o755)
+      path = System.fetch_env!("PATH")
+      System.put_env("PATH", command_dir <> ":" <> path)
+
+      log =
+        try do
+          ExUnit.CaptureLog.capture_log(fn ->
+            supervisor = start_supervisor!(ctx)
+            refute Map.has_key?(:sys.get_state(supervisor).children, qualified)
+          end)
+        after
+          System.put_env("PATH", path)
+        end
+
+      assert log =~ "sentinel command-byte read failed (git show exit 27)"
+      refute log =~ "synthetic-git-stderr"
+      refute log =~ "kungfu/alpha-bundle/sentinels/watch"
+      refute log =~ ctx.base
+      assert %{state: "stopped", reason: reason} = Sentinels.states(ctx.db, ctx.host)[qualified]
+
+      assert reason =~
+               ~r/\Agit show [0-9a-f]+:kungfu\/alpha-bundle\/sentinels\/watch failed \(27\): synthetic-git-stderr\n\z/
+    end
+
     test "an abnormal sentinel port exit logs its cause without changing supervision", ctx do
       learn_both!(ctx)
       qualified = "alpha-bundle/watch"
@@ -733,6 +779,32 @@ defmodule Tightbeam.SentinelsTest do
       refute log =~ missing_role
       assert {:ok, [[0]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM wakes")
       assert %{state: "enabled"} = Sentinels.states(ctx.db, ctx.host)[qualified]
+    end
+
+    test "an unsupported restart notice principal stays private while the child restarts", ctx do
+      qualified = "alpha-bundle/watch"
+      principal = "process:synthetic-private-principal"
+      File.write!(Path.join(ctx.bundles, "alpha-bundle/sentinels/watch"), "#!/bin/sh\nexit 3\n")
+      learn_both!(ctx)
+      set_settings!(ctx, qualified, %{"WATCH_TARGET" => "test", "WATCH_EXTRA" => "test"})
+      {:ok, sentinel} = Sentinels.resolve(ctx.base, qualified)
+      assert {:ok, %{state: "enabled"}} = Sentinels.enable(ctx.db, ctx.host, sentinel, principal)
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          supervisor = start_supervisor!(ctx, backoff_unit_ms: 1)
+
+          assert wait_until(fn ->
+                   Map.get(:sys.get_state(supervisor).failures, qualified, 0) > 5
+                 end)
+        end)
+
+      assert log =~ "sentinel restart notice skipped (unsupported_or_missing_principal)"
+      refute log =~ "synthetic-private-principal"
+      assert {:ok, [[0]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM wakes")
+
+      assert %{state: "enabled", enabled_by: ^principal} =
+               Sentinels.states(ctx.db, ctx.host)[qualified]
     end
 
     test "a child runs the published bytes with only its own settings and attribution", ctx do

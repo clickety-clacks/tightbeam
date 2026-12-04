@@ -1356,6 +1356,12 @@ defmodule Tightbeam.Identity do
   def revision_file_bytes!(base_dir, revision, path),
     do: git_show_bytes!(identity_dir(base_dir), revision, path)
 
+  @doc false
+  @spec revision_file_bytes(String.t(), String.t(), String.t()) ::
+          {:ok, binary()} | {:error, non_neg_integer(), String.t()}
+  def revision_file_bytes(base_dir, revision, path),
+    do: git_show_bytes(identity_dir(base_dir), revision, path)
+
   defp live_bundle_sentinels(dir, revision, bundle) do
     manifest_path = Path.join(["kungfu", bundle, "manifest.toml"])
 
@@ -3341,9 +3347,19 @@ defmodule Tightbeam.Identity do
   end
 
   defp git_show_bytes!(dir, revision, path) do
+    case git_show_bytes(dir, revision, path) do
+      {:ok, output} -> output
+      {:error, _status, reason} -> raise reason
+    end
+  end
+
+  defp git_show_bytes(dir, revision, path) do
     case System.cmd("git", ["show", "#{revision}:#{path}"], cd: dir, stderr_to_stdout: true) do
-      {output, 0} -> output
-      {output, status} -> raise "git show #{revision}:#{path} failed (#{status}): #{output}"
+      {output, 0} ->
+        {:ok, output}
+
+      {output, status} ->
+        {:error, status, "git show #{revision}:#{path} failed (#{status}): #{output}"}
     end
   end
 

@@ -156,6 +156,14 @@ defmodule Tightbeam.SentinelSupervisor do
 
               Sentinels.mark_stopped(acc.db, acc.host, qualified, reason)
               acc
+          else
+            {:command_read_failed, status, reason} ->
+              Logger.error("sentinel command-byte read failed (git show exit #{status})")
+              Sentinels.mark_stopped(acc.db, acc.host, qualified, reason)
+              acc
+
+            started ->
+              started
           end
       end
     end)
@@ -175,49 +183,59 @@ defmodule Tightbeam.SentinelSupervisor do
         state
 
       sentinel ->
-        bytes = Identity.revision_file_bytes!(state.base_dir, revision, sentinel.command_path)
-        sha256 = :crypto.hash(:sha256, bytes) |> Base.encode16(case: :lower)
-        run_dir = Path.join([state.base_dir, "sentinels", sentinel.bundle, sentinel.name])
-        File.mkdir_p!(run_dir)
-        program = Path.join(run_dir, Path.basename(sentinel.command_path))
+        case Identity.revision_file_bytes(state.base_dir, revision, sentinel.command_path) do
+          {:ok, bytes} ->
+            launch_child(state, sentinel, revision, bytes)
 
-        case File.rm(program) do
-          result when result in [:ok, {:error, :enoent}] -> :ok
-          {:error, reason} -> Logger.warning("sentinel executable removal failed (#{reason})")
+          {:error, status, reason} ->
+            {:command_read_failed, status, reason}
         end
-
-        File.write!(program, bytes)
-        File.chmod!(program, 0o755)
-        log = File.open!(Path.join(run_dir, "sentinel.log"), [:append, :binary])
-        started_at = System.system_time(:millisecond)
-
-        IO.binwrite(
-          log,
-          "[tightbeam] #{iso(started_at)} start #{qualified} revision=#{revision} sha256=#{sha256}\n"
-        )
-
-        port =
-          Port.open({:spawn_executable, program}, [
-            :binary,
-            :exit_status,
-            :stderr_to_stdout,
-            {:cd, run_dir},
-            {:env, child_env(state, sentinel)}
-          ])
-
-        # A child that exits at once has already closed its port; its exit status
-        # still arrives as a message, so it is handled like any other exit.
-        os_pid =
-          case Port.info(port, :os_pid) do
-            {:os_pid, os_pid} -> os_pid
-            nil -> nil
-          end
-
-        :ok = Sentinels.mark_started(state.db, state.host, qualified, sha256, started_at)
-
-        child = %{port: port, os_pid: os_pid, started_at: started_at, log: log}
-        put_in(state.children[qualified], child)
     end
+  end
+
+  defp launch_child(state, sentinel, revision, bytes) do
+    qualified = sentinel.qualified
+    sha256 = :crypto.hash(:sha256, bytes) |> Base.encode16(case: :lower)
+    run_dir = Path.join([state.base_dir, "sentinels", sentinel.bundle, sentinel.name])
+    File.mkdir_p!(run_dir)
+    program = Path.join(run_dir, Path.basename(sentinel.command_path))
+
+    case File.rm(program) do
+      result when result in [:ok, {:error, :enoent}] -> :ok
+      {:error, reason} -> Logger.warning("sentinel executable removal failed (#{reason})")
+    end
+
+    File.write!(program, bytes)
+    File.chmod!(program, 0o755)
+    log = File.open!(Path.join(run_dir, "sentinel.log"), [:append, :binary])
+    started_at = System.system_time(:millisecond)
+
+    IO.binwrite(
+      log,
+      "[tightbeam] #{iso(started_at)} start #{qualified} revision=#{revision} sha256=#{sha256}\n"
+    )
+
+    port =
+      Port.open({:spawn_executable, program}, [
+        :binary,
+        :exit_status,
+        :stderr_to_stdout,
+        {:cd, run_dir},
+        {:env, child_env(state, sentinel)}
+      ])
+
+    # A child that exits at once has already closed its port; its exit status
+    # still arrives as a message, so it is handled like any other exit.
+    os_pid =
+      case Port.info(port, :os_pid) do
+        {:os_pid, os_pid} -> os_pid
+        nil -> nil
+      end
+
+    :ok = Sentinels.mark_started(state.db, state.host, qualified, sha256, started_at)
+
+    child = %{port: port, os_pid: os_pid, started_at: started_at, log: log}
+    put_in(state.children[qualified], child)
   end
 
   # The child's environment is the gateway's minus everything Tightbeam or the
@@ -300,9 +318,7 @@ defmodule Tightbeam.SentinelSupervisor do
         Logger.error("sentinel restart notice principal resolution failed (#{code})")
 
       :none ->
-        Logger.error(
-          "sentinel #{qualified} quick exits have no principal to wake (enabled by #{inspect(enabled_by)})"
-        )
+        Logger.error("sentinel restart notice skipped (unsupported_or_missing_principal)")
     end
   end
 
