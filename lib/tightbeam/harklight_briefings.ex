@@ -4,6 +4,7 @@ defmodule Tightbeam.HarklightBriefings do
   alias Tightbeam.{DB, Devices, Escalation, HarklightFailures, Id, Org, Placement, Rules, Wakes}
   alias Tightbeam.DB.Txn
   alias Tightbeam.RowReactions.Store
+  alias Tightbeam.RuleRuntime
 
   @rule_name "harklight-decision-request-briefing"
   @wake_origin "remedy:" <> @rule_name
@@ -36,50 +37,6 @@ defmodule Tightbeam.HarklightBriefings do
   """
 
   def ensure_schema(db \\ DB), do: DB.execute(db, @ddl)
-
-  @doc false
-  def apply_binding_key_upgrade(db) do
-    marker = "harklight-briefing-binding-key/v1"
-
-    case DB.migration_transaction(db, :harklight_briefing_binding_key, [], [], fn txn ->
-           case Txn.q(
-                  txn,
-                  "SELECT 1 FROM supervision_liveness_migrations WHERE migrationId=?1",
-                  [marker]
-                ) do
-             [[1]] ->
-               :ok
-
-             [] ->
-               :ok =
-                 Txn.exec(
-                   txn,
-                   "ALTER TABLE harklight_decision_briefings ADD COLUMN bindingKey TEXT NOT NULL DEFAULT 'legacy'"
-                 )
-
-               :ok =
-                 Txn.exec(txn, """
-                 CREATE UNIQUE INDEX harklight_decision_briefings_binding
-                   ON harklight_decision_briefings(requestId,bindingKey)
-                 """)
-
-               Txn.q(
-                 txn,
-                 """
-                 INSERT INTO supervision_liveness_migrations
-                   (migrationId,appliedAt,affectedRows,cause,principal)
-                 VALUES(?1,?2,0,'release_upgrade','process:tightbeam')
-                 """,
-                 [marker, System.system_time(:millisecond)]
-               )
-
-               :ok
-           end
-         end) do
-      {:ok, :ok} -> :ok
-      {:error, error} -> raise error
-    end
-  end
 
   @doc "Stage every visible request for the authenticated owner and admit at most `limit` new wakes."
   def catchup(db, call, opts \\ []) do
@@ -174,7 +131,7 @@ defmodule Tightbeam.HarklightBriefings do
 
     if request && request.owner_user_id == owner && addressed_principal(request) == "user:" <> owner &&
          request.status == "open" do
-      scope = Rules.remedy_selector(rule)
+      scope = RuleRuntime.source_selector(rule)
 
       case scoped_filing_action(txn, owner, request_id, scope) do
         [{key, wake}] ->

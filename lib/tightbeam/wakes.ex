@@ -3160,7 +3160,7 @@ defmodule Tightbeam.Wakes do
           request_id,
           name,
           call.transition,
-          Map.put(input, :filing_rule, Tightbeam.Rules.remedy_selector(rule))
+          Map.put(input, :filing_rule, RuleRuntime.source_selector(rule))
         )
     end
   end
