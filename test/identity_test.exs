@@ -211,7 +211,6 @@ defmodule Tightbeam.IdentityTest do
                "guidance/operating-model.md",
                "rails/github-auth.toml",
                "rails/tightbeam-probe.toml",
-               "rules/harklight-decision-request-briefing.toml",
                "rules/harness-health-recovery.toml",
                "rules/harness-recovery-main-wake.toml",
                "rules/row-reaction-handoff.toml",
@@ -1168,6 +1167,46 @@ defmodule Tightbeam.IdentityTest do
     refute deleted_path in receipt["paths"]
   end
 
+  test "relearn removes the old unconfigured briefing seed from the served identity", ctx do
+    path = "rules/harklight-decision-request-briefing.toml"
+    seed_path = Path.join(ctx.seed, path)
+    File.cp!(
+      Application.app_dir(:tightbeam, "priv/examples/harklight-decision-request-briefing.toml"),
+      seed_path
+    )
+    assert :initialized = Identity.init!(ctx.base)
+    File.rm!(seed_path)
+
+    assert {:ok, revision} = relearn!(ctx.base, "operator")
+    dir = Path.join(ctx.base, "identity")
+    assert git!(dir, ["ls-tree", revision, "--", path]) == ""
+  end
+
+  test "relearn keeps the configured copy of the former briefing seed", ctx do
+    path = "rules/harklight-decision-request-briefing.toml"
+    seed_path = Path.join(ctx.seed, path)
+    example =
+      Application.app_dir(:tightbeam, "priv/examples/harklight-decision-request-briefing.toml")
+    File.cp!(example, seed_path)
+    assert :initialized = Identity.init!(ctx.base)
+    File.rm!(seed_path)
+
+    configured =
+      example
+      |> File.read!()
+      |> String.replace("user:CONFIGURE_OWNER_ID", "user:fixture-owner")
+      |> String.replace("CONFIGURE_DECISION_BRIEFING_ROLE", "fixture-briefing")
+
+    dir = Path.join(ctx.base, "identity")
+    File.write!(Path.join(dir, path), configured)
+    git!(dir, ["add", "--", path])
+    git!(dir, ["commit", "-m", "configure the briefing rule"], "operator")
+
+    assert {:ok, revision} = relearn!(ctx.base, "operator")
+    assert git!(dir, ["show", "#{revision}:#{path}"]) == String.trim(configured)
+    assert git!(dir, ["ls-tree", "tightbeam/upstream", "--", path]) == ""
+  end
+
   test "relearn preserves an org deletion when product bytes are unchanged", ctx do
     path = "guidance/product-optional.md"
     File.write!(Path.join(ctx.source, path), "optional product guidance")
@@ -2059,7 +2098,6 @@ defmodule Tightbeam.IdentityTest do
       "guidance/operating-manual.md",
       "rails/github-auth.toml",
       "rails/tightbeam-probe.toml",
-      "rules/harklight-decision-request-briefing.toml",
       "rules/harness-health-recovery.toml",
       "rules/harness-recovery-main-wake.toml",
       "rules/row-reaction-handoff.toml",

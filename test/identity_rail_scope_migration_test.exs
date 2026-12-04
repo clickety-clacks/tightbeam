@@ -193,21 +193,18 @@ defmodule Tightbeam.Identity.RailScopeMigrationTest do
     refute File.exists?(Path.join(identity_dir, @briefing_destination))
   end
 
-  test "unconfigured learned briefings migrate without error", ctx do
+  test "migration drops the unconfigured learned briefing example", ctx do
     init_briefing_fixture!(ctx.base_dir, false)
     assert %{"status" => "complete"} = RailScopeMigration.run!(ctx.base_dir, start_db!())
-    bytes = File.read!(Path.join([ctx.base_dir, "identity", @briefing_destination]))
-    assert bytes =~ "CONFIGURE_OWNER_ID"
-    assert bytes =~ "CONFIGURE_DECISION_BRIEFING_ROLE"
-    refute File.exists?(Path.join([ctx.base_dir, "identity", @briefing_source]))
+    identity_dir = Path.join(ctx.base_dir, "identity")
+    refute File.exists?(Path.join(identity_dir, @briefing_destination))
+    refute File.exists?(Path.join(identity_dir, @briefing_source))
+    refute File.exists?(Path.join(identity_dir, @briefing_namespaced_source))
   end
 
   test "never-learned briefings migrate without error", ctx do
     Identity.init!(ctx.base_dir)
     identity_dir = Path.join(ctx.base_dir, "identity")
-    File.rm!(Path.join(identity_dir, @briefing_destination))
-    commit_fixture!(identity_dir, "fixture: before briefing substrate seed existed")
-    git!(identity_dir, ["update-ref", "refs/heads/tightbeam/upstream", "main"])
     assert %{"status" => "complete"} = RailScopeMigration.run!(ctx.base_dir, start_db!())
     refute File.exists?(Path.join([ctx.base_dir, "identity", @briefing_source]))
   end
@@ -234,7 +231,6 @@ defmodule Tightbeam.Identity.RailScopeMigrationTest do
     # Released 0.1.16 learns rules flat; its receipt supplies bundle ownership.
     legacy = File.read!(Path.join(__DIR__, "fixtures/rail-scope-migration/legacy-briefings.toml"))
 
-    File.rm!(Path.join(identity_dir, @briefing_destination))
     File.mkdir_p!(Path.dirname(Path.join(identity_dir, @briefing_source)))
     File.write!(Path.join(identity_dir, @briefing_source), legacy)
 

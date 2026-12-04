@@ -392,18 +392,52 @@ defmodule Tightbeam.Identity.RailScopeMigration do
 
     destination = "rules/harklight-decision-request-briefing.toml"
 
-    if source && not Map.has_key?(plan.entries, destination) do
-      bytes = Map.fetch!(plan.entries, source)
+    cond do
+      source && unconfigured_decision_briefing?(Map.fetch!(plan.entries, source)) ->
+        %{
+          plan
+          | entries: Map.delete(plan.entries, source),
+            removals: MapSet.put(plan.removals, source),
+            removed_entries: plan.removed_entries ++ [%{"file" => source}]
+        }
 
-      %{
+      source && not Map.has_key?(plan.entries, destination) ->
+        bytes = Map.fetch!(plan.entries, source)
+
+        %{
+          plan
+          | entries: plan.entries |> Map.delete(source) |> Map.put(destination, bytes),
+            removals: MapSet.put(plan.removals, source),
+            removed_entries:
+              plan.removed_entries ++ [%{"file" => source, "moved_to" => destination}]
+        }
+
+      true ->
         plan
-        | entries: plan.entries |> Map.delete(source) |> Map.put(destination, bytes),
-          removals: MapSet.put(plan.removals, source),
-          removed_entries:
-            plan.removed_entries ++ [%{"file" => source, "moved_to" => destination}]
-      }
-    else
-      plan
+    end
+  end
+
+  defp unconfigured_decision_briefing?(bytes) do
+    case Toml.decode!(bytes) do
+      %{
+        "rule" => [
+          %{
+            "name" => "harklight-decision-request-briefing",
+            "notice" => %{"target_role" => "CONFIGURE_DECISION_BRIEFING_ROLE"},
+            "deny_when" => conditions
+          }
+        ]
+      } = manifest when map_size(manifest) == 1 ->
+        Enum.any?(conditions, fn condition ->
+          condition == %{
+            "fact" => "decision_request.addressed_principal",
+            "op" => "eq",
+            "value" => "user:CONFIGURE_OWNER_ID"
+          }
+        end)
+
+      _ ->
+        false
     end
   end
 

@@ -2101,6 +2101,7 @@ defmodule Tightbeam.Identity do
             cleanup_product_merge!(dir, incoming)
             {:error, String.trim(output)}
           else
+            retain_configured_briefing_rule!(dir, incoming)
             force_provenance_conflicts!(dir, metadata)
 
             # Keep the exact shipped seed in the product snapshot. An existing
@@ -2153,6 +2154,27 @@ defmodule Tightbeam.Identity do
   end
 
   defp apply_handoff_policy!(_dir, nil), do: :ok
+
+  # A modified copy of the former shipped example is organization law.
+  # Keep the org side of its modify/delete conflict when retiring that seed.
+  defp retain_configured_briefing_rule!(dir, incoming) do
+    path = "rules/harklight-decision-request-briefing.toml"
+
+    if is_nil(tree_entry(dir, incoming, path)) and File.regular?(Path.join(dir, path)) and
+         path in conflict_paths(dir) do
+      case System.cmd("git", ["show", ":1:#{path}"], cd: dir, stderr_to_stdout: true) do
+        {base, 0} ->
+          old_seed = "ede2b07e146ed0339ca330610dc6c9621c01225a56be89814f751f5aeeb21e97"
+
+          if Base.encode16(:crypto.hash(:sha256, base), case: :lower) == old_seed do
+            git!(dir, ["add", "--", path])
+          end
+
+        _ ->
+          :ok
+      end
+    end
+  end
 
   defp run_before_commit(callback, dir, incoming, expected_prior) do
     case callback.() do
