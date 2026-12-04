@@ -2760,10 +2760,12 @@ defmodule Tightbeam.Schema do
     {:holder_role, @attest_lifecycle_actor_shape, @holder_role_shape, {2, 1}}
   ]
   @recognition_upgrade_phase :recognition_data_format
+  @harklight_briefing_upgrade_phase :harklight_briefing_storage
   @command_execution_upgrade_phase :command_execution_storage
   @harness_process_upgrade_phase :harness_process_storage
   @upgrade_registry Tightbeam.Schema.UpgradeRegistry.assemble!(@legacy_upgrade_edges, [
                       @recognition_upgrade_phase,
+                      @harklight_briefing_upgrade_phase,
                       @command_execution_upgrade_phase,
                       @harness_process_upgrade_phase
                     ])
@@ -3225,6 +3227,9 @@ defmodule Tightbeam.Schema do
     end
 
     :ok = Tightbeam.Recognition.ensure_schema(db)
+
+    :ok =
+      run_storage_steps(db, @harklight_briefing_upgrade_phase, Tightbeam.HarklightBriefings)
 
     # Built last: the notice source payload migration above rebuilds
     # notice_batch_members, which drops any index created on the old table.
