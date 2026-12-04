@@ -316,53 +316,56 @@ defmodule Tightbeam.AccountSelectionTest do
     end
   end
 
-  test "Claude delivers queued work and the exact failed source once on a sticky successor", %{
-    db: db
-  } do
-    first = account(db, "First", "claude")
-    second = account(db, "Second", "claude")
-    assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first, 0)
-    :ok = Org.put_setting(db, Tightbeam.AccountSelectionReads.setting_key("claude"), "on")
+  for harness <- ~w(claude codex) do
+    test "#{harness} delivers queued work and the exact failed source once on a sticky successor", %{
+      db: db
+    } do
+      harness = unquote(harness)
+      first = account(db, "First", harness)
+      second = account(db, "Second", harness)
+      assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first, 0)
+      :ok = Org.put_setting(db, Tightbeam.AccountSelectionReads.setting_key(harness), "on")
 
-    {original, failed_message} = enqueue_turn(db, "claude-failed", false, "claude")
-    {queued_seq, queued_message} = enqueue_turn(db, "claude-queued", false, "claude")
+      {original, failed_message} = enqueue_turn(db, "quota-failed", false, harness)
+      {queued_seq, queued_message} = enqueue_turn(db, "quota-queued", false, harness)
 
-    assert {:ok, %{seq: ^original, account_id: ^first} = failed} =
-             Ledger.claim_next(db, "claude-failed", "fixture-lane", true)
+      assert {:ok, %{seq: ^original, account_id: ^first} = failed} =
+               Ledger.claim_next(db, "quota-failed", "fixture-lane", true)
 
-    fail_turn(db, "claude-failed", failed)
-    assert_no_fence(db)
+      fail_turn(db, "quota-failed", failed)
+      assert_no_fence(db)
 
-    assert {:ok, %{seq: ^queued_seq, account_id: ^second} = queued} =
-             Ledger.claim_next(db, "claude-queued", "fixture-lane", true)
+      assert {:ok, %{seq: ^queued_seq, account_id: ^second} = queued} =
+               Ledger.claim_next(db, "quota-queued", "fixture-lane", true)
 
-    assert {:ok, %{account_id: ^second, message_id: ^failed_message} = replay} =
-             Ledger.claim_next(db, "claude-failed", "fixture-lane", true)
+      assert {:ok, %{account_id: ^second, message_id: ^failed_message} = replay} =
+               Ledger.claim_next(db, "quota-failed", "fixture-lane", true)
 
-    now = System.system_time(:millisecond)
-    [standing] = ProviderAccounts.limits(db, first)
+      now = System.system_time(:millisecond)
+      [standing] = ProviderAccounts.limits(db, first)
 
-    assert {:ok, :ok} =
-             DB.transaction(
-               db,
-               &AccountSelection.clear_limit_in_txn(&1, standing["id"], now, "probe_succeeded")
-             )
+      assert {:ok, :ok} =
+               DB.transaction(
+                 db,
+                 &AccountSelection.clear_limit_in_txn(&1, standing["id"], now, "probe_succeeded")
+               )
 
-    deliver_turn(db, "claude-queued", queued, now)
-    deliver_turn(db, "claude-failed", replay, now)
+      deliver_turn(db, "quota-queued", queued, now)
+      deliver_turn(db, "quota-failed", replay, now)
 
-    assert %{"accountId" => ^second, "revision" => 2} =
-             ProviderAccounts.serving(db, "claude", "fixture-host")
+      assert %{"accountId" => ^second, "revision" => 2} =
+               ProviderAccounts.serving(db, harness, "fixture-host")
 
-    assert {:ok, [[^first, "failed"], [^second, "delivered"]]} =
-             DB.query(db, "SELECT accountId,status FROM turns WHERE messageId=?1 ORDER BY seq", [
-               failed_message
-             ])
+      assert {:ok, [[^first, "failed"], [^second, "delivered"]]} =
+               DB.query(db, "SELECT accountId,status FROM turns WHERE messageId=?1 ORDER BY seq", [
+                 failed_message
+               ])
 
-    assert {:ok, [[^second, "delivered"]]} =
-             DB.query(db, "SELECT accountId,status FROM turns WHERE messageId=?1 ORDER BY seq", [
-               queued_message
-             ])
+      assert {:ok, [[^second, "delivered"]]} =
+               DB.query(db, "SELECT accountId,status FROM turns WHERE messageId=?1 ORDER BY seq", [
+                 queued_message
+               ])
+    end
   end
 
   test "switch replay checks the serving account at claim after a manual reselection", %{db: db} do
@@ -925,50 +928,61 @@ defmodule Tightbeam.AccountSelectionTest do
     end
   end
 
-  test "only confirmed pre-inference failures replay the exact source after an account switch", %{
-    db: db
-  } do
-    first = account(db, "First")
-    other = account(db, "Other")
-    assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first, 0)
-    :ok = Org.put_setting(db, Tightbeam.AccountSelectionReads.setting_key("codex"), "on")
+  for harness <- ~w(claude codex) do
+    test "#{harness} replays only confirmed pre-inference auth failures", %{
+      db: db
+    } do
+      harness = unquote(harness)
+      first = account(db, "First", harness)
+      other = account(db, "Other", harness)
+      assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first, 0)
+      :ok = Org.put_setting(db, Tightbeam.AccountSelectionReads.setting_key(harness), "on")
 
-    for {key, stage, confirmed?} <- [
-          {"unconfirmed", :session, false},
-          {"after-prompt", :prompt, true}
-        ] do
-      {_seq, _message} = enqueue_turn(db, key)
-      {:ok, turn} = Ledger.claim_next(db, key, "fixture-lane", true)
-      fail_auth_turn(db, key, turn, stage, confirmed?)
-    end
-
-    assert %{"accountId" => ^first} = ProviderAccounts.serving(db, "codex", "fixture-host")
-    assert {:ok, [[0]]} = DB.query(db, "SELECT COUNT(*) FROM health_redelivery_attempts")
-
-    missed =
-      for key <- ["first-auth", "late-auth"] do
-        {_, message} = enqueue_turn(db, key)
+      for {key, stage, confirmed?} <- [
+            {"unconfirmed", :session, false},
+            {"after-prompt", :prompt, true}
+          ] do
+        {_seq, _message} = enqueue_turn(db, key, false, harness)
         {:ok, turn} = Ledger.claim_next(db, key, "fixture-lane", true)
-        assert turn.account_signed_in_at == ProviderAccounts.get(db, first)["signedInAt"]
-        {key, turn, message}
+        fail_auth_turn(db, key, turn, stage, confirmed?)
       end
 
-    Enum.each(missed, fn {key, turn, _message} ->
-      fail_auth_turn(db, key, turn, :session, true)
-    end)
+      assert %{"accountId" => ^first} = ProviderAccounts.serving(db, harness, "fixture-host")
+      assert {:ok, [[0]]} = DB.query(db, "SELECT COUNT(*) FROM health_redelivery_attempts")
 
-    assert_no_fence(db)
+      missed =
+        for key <- ["first-auth", "late-auth"] do
+          {_, message} = enqueue_turn(db, key, false, harness)
+          {:ok, turn} = Ledger.claim_next(db, key, "fixture-lane", true)
+          assert turn.account_signed_in_at == ProviderAccounts.get(db, first)["signedInAt"]
+          {key, turn, message}
+        end
 
-    assert %{"accountId" => ^other, "revision" => 2} =
-             ProviderAccounts.serving(db, "codex", "fixture-host")
+      Enum.each(missed, fn {key, turn, _message} ->
+        fail_auth_turn(db, key, turn, :session, true)
+      end)
 
-    assert {:ok, [[1]]} = DB.query(db, "SELECT COUNT(*) FROM account_login_failures")
+      assert_no_fence(db)
 
-    for {key, turn, message} <- missed do
-      assert {:ok, 0} = DB.transaction(db, &Wakes.redeliver_account_switch_in_txn(&1, turn.seq))
+      assert %{"accountId" => ^other, "revision" => 2} =
+               ProviderAccounts.serving(db, harness, "fixture-host")
 
-      assert {:ok, %{account_id: ^other, message_id: ^message}} =
-               Ledger.claim_next(db, key, "fixture-lane", true)
+      assert {:ok, [[1]]} = DB.query(db, "SELECT COUNT(*) FROM account_login_failures")
+
+      for {key, turn, message} <- missed do
+        assert {:ok, 0} = DB.transaction(db, &Wakes.redeliver_account_switch_in_txn(&1, turn.seq))
+
+        assert {:ok, %{account_id: ^other, message_id: ^message} = replay} =
+                 Ledger.claim_next(db, key, "fixture-lane", true)
+
+        deliver_turn(db, key, replay, System.system_time(:millisecond))
+        assert :none = Ledger.claim_next(db, key, "fixture-lane", true)
+
+        assert {:ok, [[^first, "failed"], [^other, "delivered"]]} =
+                 DB.query(db, "SELECT accountId,status FROM turns WHERE messageId=?1 ORDER BY seq", [
+                   message
+                 ])
+      end
     end
   end
 
