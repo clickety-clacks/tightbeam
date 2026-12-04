@@ -4,15 +4,16 @@ set -eu
 tag=${1:-}
 tagged_sha=${2:-}
 mode=${3:-}
+selected_ref=${4:-}
 
-[ -n "$tag" ] && [ -n "$tagged_sha" ] && [ "$#" -le 3 ] || {
-  echo "usage: scripts/validate_release_tag.sh v<major>.<minor>.<patch>+<build> <commit> [--selected-candidate]" >&2
+[ -n "$tag" ] && [ -n "$tagged_sha" ] && [ "$#" -le 4 ] || {
+  echo "usage: scripts/validate_release_tag.sh v<major>.<minor>.<patch>+<build> <commit> [--selected-candidate | --selected-candidate-branch <ref>]" >&2
   exit 2
 }
 
 case "$mode" in
   "") ;;
-  --selected-candidate)
+  --selected-candidate|--selected-candidate-branch)
     printf '%s\n' "$tagged_sha" | grep -Eq '^[0-9a-f]{40}$' || {
       echo "release: selected candidate must be an exact lower-case 40-hex SHA" >&2
       exit 1
@@ -23,6 +24,10 @@ case "$mode" in
     exit 2
     ;;
 esac
+
+if [ "$mode" != --selected-candidate-branch ] && [ "$#" -gt 3 ]; then
+  exit 2
+fi
 
 printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+\+[0-9]+$' || {
   echo "release: tag must be exactly v<major>.<minor>.<patch>+<build>" >&2
@@ -44,6 +49,21 @@ actual_build=$(git rev-list --count "$tagged_sha")
   echo "release: tag build $build does not match commit build $actual_build" >&2
   exit 1
 }
+
+if [ "$mode" = --selected-candidate-branch ]; then
+  case "$selected_ref" in
+    refs/heads/release-candidate/?*) ;;
+    *) echo "release: invalid selected candidate branch ref" >&2; exit 1 ;;
+  esac
+  git check-ref-format "$selected_ref"
+  remote_refs=$(git ls-remote --exit-code --refs origin "$selected_ref")
+  branch_head=$(printf '%s\n' "$remote_refs" | awk -v ref="$selected_ref" '$2 == ref {print $1}')
+  [ "$tagged_sha" = "$branch_head" ] || {
+    echo "release: selected candidate is not the exact remote branch head" >&2
+    exit 1
+  }
+  exit 0
+fi
 
 canonical_ref="refs/heads/main"
 
