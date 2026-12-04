@@ -167,7 +167,8 @@ defmodule Tightbeam.Gateway do
       Map.merge(config, %{
         db: db,
         artifact_blob_store: Keyword.fetch!(blob_options, :name),
-        artifact_blob_root: Keyword.fetch!(blob_options, :root)
+        artifact_blob_root: Keyword.fetch!(blob_options, :root),
+        artifact_blob_secondary_roots: Keyword.fetch!(blob_options, :secondary_roots)
       })
 
     if preparation == :standalone do
@@ -1927,7 +1928,11 @@ defmodule Tightbeam.Gateway do
           |> Map.put(:on_assignment_change, assignment_change)
           |> Map.put(
             :artifact_evidence_config,
-            Map.take(config, [:artifact_blob_root, :artifact_archive_inline_limit_bytes])
+            Map.take(config, [
+              :artifact_blob_root,
+              :artifact_blob_secondary_roots,
+              :artifact_archive_inline_limit_bytes
+            ])
           )
           |> Map.put(:wake_scheduler, Map.get(config, :wake_scheduler, Tightbeam.WakeScheduler))
         )

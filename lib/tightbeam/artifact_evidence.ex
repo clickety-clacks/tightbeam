@@ -55,7 +55,16 @@ defmodule Tightbeam.ArtifactEvidence do
 
         root = config[:artifact_blob_root] || ArtifactBlobStore.options(base)[:root]
 
-        case ArtifactBlobStore.inspect_blob(root, digest, limit) do
+        case ArtifactBlobStore.inspect_blob(
+               root,
+               digest,
+               limit,
+               Map.get(
+                 config,
+                 :artifact_blob_secondary_roots,
+                 ArtifactBlobStore.secondary_roots()
+               )
+             ) do
           {:ok, blob} ->
             evidence(row, digest, blob.sha256, blob.bytes)
 

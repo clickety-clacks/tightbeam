@@ -258,6 +258,71 @@ defmodule Tightbeam.ArtifactContentFetchTest do
     assert fetch(ctx, artifact.artifact_id, config).content_base64 == Base.encode64("payload")
   end
 
+  test "pinned fetch and hash verification follow only configured secondary roots", ctx do
+    secondary = Path.join(ctx.root, "secondary")
+    File.mkdir_p!(secondary)
+
+    store =
+      start_supervised!(
+        {Tightbeam.ArtifactBlobStore,
+         root: ctx.root,
+         secondary_roots: [secondary],
+         floor_bytes: 0,
+         floor_percent: 0,
+         disk_space: fn _ -> {:ok, 100_000, 90_000} end}
+      )
+
+    config = %{
+      db: ctx.db,
+      artifact_blob_store: store,
+      artifact_blob_root: ctx.root,
+      artifact_blob_secondary_roots: [secondary]
+    }
+
+    call = %{
+      principal: {:session, "content-fixture"},
+      session_key: "content-fixture",
+      params: %{
+        kind: "report",
+        title: "Relocated",
+        work_item_id: "wi_content_fixture",
+        origin_path: "https://example.test/report",
+        content_base64: Base.encode64("payload")
+      }
+    }
+
+    row = Tightbeam.Gateway.handlers(config)["artifact-record"].(call)
+
+    {:ok, %{home: path}} =
+      Tightbeam.ArtifactBlobStore.inspect_blob(ctx.root, row.content_sha256, 0)
+
+    target = Path.join(secondary, row.content_sha256)
+    File.rename!(path, target)
+    File.ln_s!(target, path)
+    result = fetch(ctx, row.artifact_id, config)
+    assert result.verification_status == "match"
+    assert result.content_base64 == Base.encode64("payload")
+
+    proof = %{
+      params: %{verdict_kind: "verified", artifact_id: row.artifact_id},
+      artifact_evidence_config: config
+    }
+
+    prepared = Tightbeam.ArtifactEvidence.prepare(ctx.db, proof)
+
+    assert %{actual: sha, digest: sha, bytes: "payload"} =
+             Tightbeam.ArtifactEvidence.get(prepared, row)
+
+    assert sha == row.content_sha256
+    # A changed secondary copy is hashed, not accepted merely because its link is allowed.
+    File.write!(target, "changed")
+    assert fetch(ctx, row.artifact_id, config).verification_status == "mismatch"
+    File.rm!(target)
+    missing = fetch(ctx, row.artifact_id, config)
+    assert missing.code == "artifact_pin_unavailable"
+    assert missing.message =~ "artifact_blob_symlink_dangling"
+  end
+
   defp fetch(ctx, id, config \\ %{}) do
     handler = Tightbeam.Gateway.handlers(Map.merge(%{db: ctx.db, base_dir: ctx.root}, config))
 

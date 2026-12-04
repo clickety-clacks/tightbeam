@@ -72,3 +72,24 @@ matches the blob address; only a mismatch plus exact tombstone metadata for that
 address is treated as a tombstone. If a write response is lost, the CLI reports
 an uncertain mutation and advises against retrying automatically: a capture may
 have restored content since the first call.
+
+## Blobs on a secondary drive
+
+`TIGHTBEAM_ARTIFACT_BLOB_SECONDARY_ROOTS` is a colon-separated list of secondary
+directories. Its default is empty, which continues to refuse blob symlinks.
+Configure the directories when starting the gateway. A blob path may then link
+to a regular file whose realpath is inside one of those directories; targets
+outside them, including nested links that escape, are refused. Dangling links
+are reported as `artifact_blob_symlink_dangling`. Fetch and evidence verification
+read and hash the relocated bytes. Archive-home symlink rules are unchanged.
+
+Relocated blobs still count their full target size toward the store's logical
+budget; moving a blob frees space on the primary volume without increasing that
+budget. Startup counts each blob reference by its target size. A dangling link
+counts only the link's own size and does not prevent startup.
+
+Tombstoning atomically replaces the primary symlink with a regular tombstone
+file. It never writes through the link or removes the secondary target. After
+replacement, only the marker counts toward the store's budget; the secondary
+file is no longer referenced by that primary path. This setting provides read
+support and does not move files automatically or impose a size threshold.
