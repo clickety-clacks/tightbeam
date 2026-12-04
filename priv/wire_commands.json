@@ -27,7 +27,7 @@
       }
     },
     "decision-requests-catchup": {
-      "surface": "server-only",
+      "surface": "cli",
       "callers": ["session", "organization"],
       "target": "none",
       "effects": [],

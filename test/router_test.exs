@@ -1037,7 +1037,7 @@ defmodule Tightbeam.Wire.RouterTest do
     # gateway operations outside the CLI surface, which the CLI parser tests pin.
     http_only_verbs =
       MapSet.new(~w(
-        post read-marker-set read-marker-clear assess_attachments decision-requests-catchup
+        post read-marker-set read-marker-clear assess_attachments
         approve-device artifact-get critical deny-device kungfu-scaffold promote-user
         revoke-device revoke-waiver role-create role-list role-rm rule waive withdraw work-item-list
       ))

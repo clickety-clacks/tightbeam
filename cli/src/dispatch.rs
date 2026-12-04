@@ -1390,6 +1390,25 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
                 string_field("reason", reason),
             ],
         )),
+        Command::DecisionRequestsCatchup {
+            identity,
+            limit,
+            cursor,
+        } => {
+            let mut params = Vec::new();
+            if let Some(limit) = limit {
+                params.push(format!("\"limit\":{limit}"));
+            }
+            if let Some(cursor) = cursor {
+                params.push(format!("\"cursor\":{cursor}"));
+            }
+            Ok(request(
+                identity,
+                "decision-requests-catchup",
+                vec![],
+                params,
+            ))
+        }
         Command::DecisionRequests { identity, status } => {
             let mut params = Vec::new();
             if let Some(value) = status {
@@ -4893,6 +4912,7 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::SavedRuleShow { identity, .. }
         | Command::OperatorRule { identity, .. }
         | Command::OperatorWithdraw { identity, .. }
+        | Command::DecisionRequestsCatchup { identity, .. }
         | Command::DecisionRequests { identity, .. }
         | Command::DecisionRequest { identity, .. }
         | Command::AssignmentStopTurn { identity, .. }

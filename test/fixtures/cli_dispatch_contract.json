@@ -24,6 +24,7 @@
   "config": ["config", "get", "default-priority"],
   "decision-request": ["decision-request", "--request", "dr_12345678-1234-4234-9234-123456789abc"],
   "decision-requests": ["decision-requests"],
+  "decision-requests-catchup": ["decision-requests-catchup", "--as-user", "reader"],
   "dispatch": ["dispatch", "--to", "agent:fixture", "--subject", "fixture", "--brief", "fixture"],
   "execution-map": ["execution-map"],
   "execution-map-select": ["execution-map-select", "--under", "wi_fixture"],

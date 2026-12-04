@@ -525,6 +525,11 @@ pub enum Command {
         identity: Identity,
         status: Option<String>,
     },
+    DecisionRequestsCatchup {
+        identity: Identity,
+        limit: Option<u32>,
+        cursor: Option<String>,
+    },
     DecisionRequest {
         identity: Identity,
         request_id: String,
@@ -1473,6 +1478,9 @@ COMMANDS:
       A non-owner caller receives a warning naming the request owner; the ruling proceeds.
   operator-withdraw <dr_id> --reason <text>
       Withdraw an operator decision request as its owner or original asker.
+  decision-requests-catchup --as-user <id> [--limit <1..100>] [--cursor '<nextCursor JSON>']
+      Page open coordinator holds for the selected owner. Pass nextCursor verbatim
+      as one argument. A null nextCursor means the page exhausted the visible rows.
   decision-requests [--status open|ruled|consumed|withdrawn|superseded|returned|all]
       List decision requests visible to your principal.
   decision-request --request <decisionRequestId>
@@ -4338,6 +4346,60 @@ fn parse_flags(
                 request_id: parsed.positional[1].clone(),
                 reason: nonempty(flags, "reason")
                     .ok_or_else(|| "--reason is required".to_owned())?,
+            })
+        }
+        "decision-requests-catchup" => {
+            const USAGE: &str = "usage: tightbeam decision-requests-catchup --as-user <id> [--limit <1..100>] [--cursor '<nextCursor JSON>']";
+            const FLAGS: &[&str] = &["as-user", "limit", "cursor"];
+            if parsed.positional.len() != 1
+                || flags.keys().any(|flag| !FLAGS.contains(&flag.as_str()))
+                || FLAGS.iter().any(|flag| parsed.duplicates.contains(*flag))
+                || nonempty(flags, "as-user").is_none()
+            {
+                return Err(USAGE.to_owned());
+            }
+
+            let limit = flags
+                .get("limit")
+                .map(|value| {
+                    value
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|count| (1..=100).contains(count))
+                        .ok_or_else(|| "--limit must be an integer from 1 to 100".to_owned())
+                })
+                .transpose()?;
+
+            let cursor = flags
+                .get("cursor")
+                .map(|value| {
+                    let error = || {
+                        "--cursor must be the nextCursor JSON object with raisedAt and requestId"
+                            .to_owned()
+                    };
+                    let cursor: serde_json::Value =
+                        serde_json::from_str(value).map_err(|_| error())?;
+                    let fields = cursor.as_object().ok_or_else(error)?;
+                    if fields.len() != 2
+                        || fields
+                            .get("raisedAt")
+                            .and_then(serde_json::Value::as_i64)
+                            .is_none()
+                        || !fields
+                            .get("requestId")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|id| !id.is_empty())
+                    {
+                        return Err(error());
+                    }
+                    Ok(cursor.to_string())
+                })
+                .transpose()?;
+
+            Ok(Command::DecisionRequestsCatchup {
+                identity: identity(flags)?,
+                limit,
+                cursor,
             })
         }
         "decision-requests" => {
@@ -8883,6 +8945,7 @@ mod tests {
                 "config",
                 "decision-request",
                 "decision-requests",
+                "decision-requests-catchup",
                 "decision-watch",
                 "dispatch",
                 "setup",
@@ -10817,6 +10880,40 @@ mod tests {
                 Err("operator-rule requires exactly one of --decision or --response".to_owned())
             );
         }
+    }
+
+    #[test]
+    fn decision_requests_catchup_validates_and_dispatches_the_page() {
+        let args = ["decision-requests-catchup", "--as-user", "reader"];
+        let command = parse(strings(&[
+            args[0],
+            args[1],
+            args[2],
+            "--limit",
+            "25",
+            "--cursor",
+            r#"{"raisedAt":100,"requestId":"dr_example"}"#,
+        ]))
+        .unwrap();
+        let request = crate::dispatch::build_request(&command).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&request.body_json).unwrap();
+        assert_eq!(json["verb"], "decision-requests-catchup");
+        assert_eq!(json["asUser"], "reader");
+        assert_eq!(json["params"]["limit"], 25);
+        assert_eq!(json["params"]["cursor"]["requestId"], "dr_example");
+
+        for (flag, value) in [
+            ("--limit", "0"),
+            ("--limit", "101"),
+            ("--cursor", "null"),
+            (
+                "--cursor",
+                r#"{"raisedAt":100,"requestId":"", "other":"key"}"#,
+            ),
+        ] {
+            assert!(parse(strings(&[args[0], args[1], args[2], flag, value])).is_err());
+        }
+        assert!(parse(strings(&[args[0]])).is_err());
     }
 
     #[test]
