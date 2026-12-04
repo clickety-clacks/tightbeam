@@ -5165,7 +5165,7 @@ defmodule Tightbeam.Wire.Router do
     "harklight-reply" => ~w(handle request_id in_reply_to body op_id)a,
     "harklight-result" => ~w(handle request_id in_reply_to status op_id)a,
     "harklight-follow" => ~w(message_id handle)a,
-    "harklight-briefings-catchup" => ~w(limit)a,
+    "harklight-briefings-catchup" => ~w(limit rule)a,
     "work-item-list" =>
       ~w(state status owner_user_id created_by_session created_by_user is_bug spec_ref_name holder_key limit after)a,
     "topline-placement-list" => ~w(state)a,

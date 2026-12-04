@@ -4,8 +4,9 @@ defmodule Tightbeam.HarklightBriefings do
   alias Tightbeam.{DB, Devices, Escalation, HarklightFailures, Id, Org, Placement, Rules, Wakes}
   alias Tightbeam.DB.Txn
 
-  @rule_name "harklight-decision-request-briefing"
-  @wake_origin "remedy:" <> @rule_name
+  alias Tightbeam.RowReactions.{Notice, Store}
+
+  @legacy_rule "harklight-decision-request-briefing"
   @request_id ~r/\Adr_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/i
   @admission_limit 100
 
@@ -43,10 +44,9 @@ defmodule Tightbeam.HarklightBriefings do
     with :ok <- active_admin_origin(db, call, Keyword.get(opts, :authorized, false)),
          true <- is_integer(limit) and limit >= 0 and limit <= @admission_limit,
          {:ok, owner_user_id} <- owner_user_id(db, call),
+         {:ok, rule} <- briefing_rule(owner_user_id, call.params[:rule]),
          {:ok, requests, coverage} <- listing_coverage(Escalation.list(db, call, "all")),
          {:ok, operations} <- send_operations(db) do
-      rule = briefing_rule(owner_user_id)
-
       reconciled =
         requests
         |> Enum.sort_by(&{Map.get(&1, :raised_at, 0), Map.get(&1, :id, "")})
@@ -91,10 +91,8 @@ defmodule Tightbeam.HarklightBriefings do
          :ok <- authenticated_origin(db, call),
          {:ok, owner_user_id} <- owner_user_id(db, call) do
       now = System.system_time(:millisecond)
-      wake_id = wake_id(request_id)
-
       case DB.transaction(db, fn txn ->
-             reserve_send_in_txn(txn, call, owner_user_id, request_id, wake_id, now)
+             reserve_send_in_txn(txn, call, owner_user_id, request_id, now)
            end) do
         {:ok, {:ok, result}} ->
           {:ok, result}
@@ -216,10 +214,11 @@ defmodule Tightbeam.HarklightBriefings do
     end
   end
 
-  defp reserve_send_in_txn(txn, call, owner_user_id, request_id, wake_id, now) do
+  defp reserve_send_in_txn(txn, call, owner_user_id, request_id, now) do
     request = Escalation.raw_by_id_in_txn(txn, request_id)
     existing = progress_in_txn(txn, request_id)
     operation = operation_in_txn(txn, existing && existing.send_op_id)
+    wake_id = compiling_wake_id(txn, call.session_key, owner_user_id, request_id, existing)
 
     cond do
       request == nil ->
@@ -297,7 +296,7 @@ defmodule Tightbeam.HarklightBriefings do
       addressed_principal(request) != "user:" <> owner_user_id ->
         {:error, "decision_request_address_mismatch", "request is not addressed to this user"}
 
-      not wake_matches_session_in_txn?(txn, wake_id, call.session_key) ->
+      is_nil(wake_id) ->
         {:error, "harklight_briefing_route_unavailable",
          "the configured request wake is absent, canceled, or belongs to another session"}
 
@@ -555,10 +554,12 @@ defmodule Tightbeam.HarklightBriefings do
   end
 
   defp existing_wake_state(db, call, owner_user_id, request, existing, rule) do
-    wake_id = wake_id(request.id)
+    selected_id = Notice.filing_wake_id(rule_name(rule), request.id)
+    existing_wake = (existing && wake(db, existing.wake_id)) || wake(db, selected_id)
+    wake_id = (existing_wake && existing_wake.wake_id) || selected_id
 
-    case wake(db, wake_id) do
-      %{origin: @wake_origin, session_key: session_key, state: state}
+    case briefing_wake(existing_wake, request.id) do
+      %{session_key: session_key, state: state}
       when state != "canceled" ->
         if is_nil(existing && existing.session_key) or session_key == existing.session_key do
           put_entry(
@@ -582,7 +583,7 @@ defmodule Tightbeam.HarklightBriefings do
           )
         end
 
-      %{origin: @wake_origin, state: "canceled"} ->
+      %{state: "canceled"} ->
         put_entry(
           db,
           call,
@@ -713,14 +714,15 @@ defmodule Tightbeam.HarklightBriefings do
 
   defp schedule_new_wake(txn, call, owner_user_id, request, _existing, rule, now) do
     trigger = catchup_trigger(call, request.id)
-    wake_id = wake_id(request.id)
+    wake_id = Notice.filing_wake_id(rule.name, request.id)
+    wake_origin = "remedy:" <> rule.name
 
     case Rules.resolve_notice_in_txn(txn, rule, trigger) do
       {:ok, resolved} ->
         existing_wake = wake_in_txn(txn, wake_id)
 
         cond do
-          existing_wake && existing_wake.origin != @wake_origin ->
+          existing_wake && existing_wake.origin != wake_origin ->
             {:error, "unresolved",
              "stable request wake identity exists with an unexpected origin", %{wake_id: wake_id}}
 
@@ -739,7 +741,7 @@ defmodule Tightbeam.HarklightBriefings do
                 wake_id: wake_id,
                 session_key: resolved.bound_session,
                 target_role: resolved.target[:target_role],
-                origin: @wake_origin,
+                origin: wake_origin,
                 prompt: resolved.params.prompt,
                 due_at: now,
                 creator_session_key: call.session_key,
@@ -769,8 +771,10 @@ defmodule Tightbeam.HarklightBriefings do
     end
   end
 
-  defp schedule_reuse_wake(txn, call, _owner_user_id, request, existing, _rule, now) do
-    wake_id = wake_id(request.id)
+  defp schedule_reuse_wake(txn, call, _owner_user_id, request, existing, rule, now) do
+    rule_name = rule_name(rule)
+    wake_id = existing.wake_id || Notice.filing_wake_id(rule_name, request.id)
+    wake_origin = "remedy:" <> rule_name
 
     case Txn.q(
            txn,
@@ -778,8 +782,8 @@ defmodule Tightbeam.HarklightBriefings do
            [existing.session_key, request.owner_user_id]
          ) do
       [["active"]] ->
-        case wake_in_txn(txn, wake_id) do
-          %{origin: @wake_origin, session_key: session_key, state: state}
+        case briefing_wake(wake_in_txn(txn, wake_id), request.id) do
+          %{session_key: session_key, state: state}
           when state != "canceled" ->
             if session_key == existing.session_key do
               {:ok, "reused",
@@ -796,14 +800,18 @@ defmodule Tightbeam.HarklightBriefings do
              "stable request wake was canceled; refusing to mint a replacement identity",
              %{wake_id: wake_id}}
 
+          :unexpected_origin ->
+            {:error, "unresolved", "stable request wake identity has an unexpected origin",
+             %{wake_id: wake_id}}
+
           nil ->
             # An existing conversation takes precedence over today's route binding.
             wake =
               Wakes.schedule_in_txn(txn, %{
-                wake_id: wake_id,
+                wake_id: Notice.filing_wake_id(rule_name, request.id),
                 session_key: existing.session_key,
                 target_role: nil,
-                origin: @wake_origin,
+                origin: wake_origin,
                 prompt:
                   "Resume the existing Harklight conversation for decision request #{request.id}. Reconcile its original send operation and thread, continue in this same session, and do not create a replacement message or session.",
                 due_at: now,
@@ -850,12 +858,25 @@ defmodule Tightbeam.HarklightBriefings do
     }
   end
 
-  defp briefing_rule(owner_user_id) do
-    case Enum.find(Rules.effective_snapshot().rules, &(&1.name == @rule_name)) do
-      nil -> nil
-      rule -> if configured_for_owner?(rule, owner_user_id), do: rule, else: nil
+  defp briefing_rule(owner_user_id, selected_name) do
+    name = selected_name || @legacy_rule
+    rule = Enum.find(Rules.effective_snapshot().rules, &(&1.name == name))
+
+    cond do
+      configured_for_owner?(rule, owner_user_id) ->
+        {:ok, rule}
+
+      is_nil(selected_name) ->
+        {:ok, nil}
+
+      true ->
+        {:error, "harklight_briefing_rule_unavailable",
+         "selected rule is not an installed filing notice for the authenticated owner"}
     end
   end
+
+  defp rule_name(nil), do: @legacy_rule
+  defp rule_name(rule), do: rule.name
 
   defp configured_for_owner?(nil, _owner), do: false
 
@@ -1075,15 +1096,37 @@ defmodule Tightbeam.HarklightBriefings do
     end
   end
 
-  defp wake_matches_session_in_txn?(txn, wake_id, session_key) do
-    case wake_in_txn(txn, wake_id) do
-      %{origin: @wake_origin, session_key: ^session_key, state: state} when state != "canceled" ->
-        true
+  defp compiling_wake_id(txn, session_key, owner_user_id, request_id, existing) do
+    stored_wake_id = existing && existing.wake_id
 
-      _ ->
-        false
-    end
+    wake_ids =
+      for %{
+            "status" => "accepted",
+            "plan" => %{"kind" => "schedule_notice", "rule" => name},
+            "result" => %{"scheduled_wake_id" => id}
+          } <- Store.actions(txn, owner_user_id, Notice.filing_event_id(request_id)),
+          id == Notice.filing_wake_id(name, request_id),
+          do: id
+
+    # Older filing wakes predate reaction receipts. Catchup wakes already have
+    # their own durable association in the briefing ledger.
+    candidates = [stored_wake_id, Notice.filing_wake_id(@legacy_rule, request_id) | wake_ids]
+
+    Enum.find(candidates, fn id ->
+      case briefing_wake(wake_in_txn(txn, id), request_id) do
+        %{session_key: ^session_key, state: state} -> state != "canceled"
+        _ -> false
+      end
+    end)
   end
+
+  defp briefing_wake(nil, _request_id), do: nil
+
+  defp briefing_wake(%{origin: "remedy:" <> name} = wake, request_id) do
+    if wake.wake_id == Notice.filing_wake_id(name, request_id), do: wake, else: :unexpected_origin
+  end
+
+  defp briefing_wake(_wake, _request_id), do: :unexpected_origin
 
   defp wake(db, wake_id) do
     case DB.query(
@@ -1329,13 +1372,6 @@ defmodule Tightbeam.HarklightBriefings do
       is_binary(request.expecter_user_id) -> "user:" <> request.expecter_user_id
       true -> "user:" <> request.owner_user_id
     end
-  end
-
-  defp wake_id(request_id) do
-    digest =
-      :crypto.hash(:sha256, @rule_name <> <<0>> <> request_id) |> Base.encode16(case: :lower)
-
-    "w_rule_" <> digest
   end
 
   defp owner_user_id(db, call) do

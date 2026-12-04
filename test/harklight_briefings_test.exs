@@ -75,6 +75,57 @@ defmodule Tightbeam.HarklightBriefingsTest do
     assert briefing_wake_count(ctx.db) == 3
   end
 
+  test "two filing rules schedule independent notices and a renamed rule can bind a briefing", ctx do
+    load_briefing_rule(ctx, ctx.consumer.session_key, "briefing-route")
+    load_briefing_rule(ctx, ctx.compiler.session_key, "decision-audit")
+    request = open_request(ctx, "Choose one route?")
+    request_id = request.id
+
+    assert {:ok, [
+             ["remedy:briefing-route", consumer_key],
+             ["remedy:decision-audit", compiler_key]
+           ]} =
+             DB.query(
+               ctx.db,
+               """
+               SELECT origin,sessionKey FROM wakes
+               WHERE origin IN ('remedy:briefing-route','remedy:decision-audit')
+               ORDER BY origin
+               """
+             )
+
+    assert consumer_key == ctx.consumer.session_key
+    assert compiler_key == ctx.compiler.session_key
+
+    assert {:ok, %{action: :start}} =
+             HarklightBriefings.reserve_send(ctx.db, session_call(consumer_key), request_id)
+
+    assert {:error, "harklight_briefing_origin_mismatch", _} =
+             HarklightBriefings.reserve_send(ctx.db, session_call(compiler_key), request_id)
+  end
+
+  test "catchup can select an installed filing rule by name and reuse its admitted wake", ctx do
+    request = open_request(ctx, "Choose one route?")
+    load_briefing_rule(ctx, ctx.consumer.session_key, "briefing-route")
+    load_briefing_rule(ctx, ctx.compiler.session_key, "decision-audit")
+
+    call = Map.put(ctx.call, :params, %{rule: "briefing-route", limit: 1})
+
+    assert %{ok: true, admitted: 1, requests: [%{wake_id: wake_id}]} =
+             HarklightBriefings.catchup(ctx.db, call, authorized: true)
+
+    assert %{ok: true, admitted: 1, requests: [%{wake_id: ^wake_id}]} =
+             HarklightBriefings.catchup(ctx.db, call, authorized: true)
+
+    assert {:ok, [["remedy:briefing-route", consumer_key]]} =
+             DB.query(ctx.db, "SELECT origin,sessionKey FROM wakes WHERE origin LIKE 'remedy:%'")
+
+    assert consumer_key == ctx.consumer.session_key
+
+    assert {:ok, %{action: :start}} =
+             HarklightBriefings.reserve_send(ctx.db, session_call(consumer_key), request.id)
+  end
+
   test "a refused linked briefing send says the request itself already stands as a proper ask",
        ctx do
     load_briefing_rule(ctx, ctx.consumer.session_key)
@@ -554,14 +605,14 @@ defmodule Tightbeam.HarklightBriefingsTest do
     })
   end
 
-  defp load_briefing_rule(ctx, target) do
+  defp load_briefing_rule(ctx, target, name \\ "harklight-decision-request-briefing") do
     rules_dir = Path.join(ctx.base_dir, "identity/rules")
 
     File.write!(
-      Path.join(rules_dir, "briefings.toml"),
+      Path.join(rules_dir, "#{name}.toml"),
       """
       [[rule]]
-      name = "harklight-decision-request-briefing"
+      name = "#{name}"
       archetypes = ["*"]
       verb = "condition"
       edges = ["row-commit"]

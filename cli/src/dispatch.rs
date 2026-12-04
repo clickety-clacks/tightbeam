@@ -1357,11 +1357,18 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             }
             Ok(request(identity, "decision-requests", vec![], params))
         }
-        Command::HarklightBriefingsCatchup { identity, limit } => {
-            let params = limit
-                .map(|value| format!("\"limit\":{value}"))
-                .into_iter()
-                .collect();
+        Command::HarklightBriefingsCatchup {
+            identity,
+            limit,
+            rule,
+        } => {
+            let mut params = Vec::new();
+            if let Some(value) = limit {
+                params.push(format!("\"limit\":{value}"));
+            }
+            if let Some(name) = rule {
+                params.push(string_field("rule", name));
+            }
             Ok(request(
                 identity,
                 "harklight-briefings-catchup",
@@ -5533,12 +5540,19 @@ mod tests {
     }
 
     #[test]
-    fn catchup_limit_is_sent_as_a_number() {
-        let request: Value =
-            serde_json::from_str(&body(&["harklight-briefings-catchup", "--limit", "3"])).unwrap();
+    fn catchup_sends_the_limit_and_selected_rule() {
+        let request: Value = serde_json::from_str(&body(&[
+            "harklight-briefings-catchup",
+            "--limit",
+            "3",
+            "--rule",
+            "record-briefing",
+        ]))
+        .unwrap();
 
         assert_eq!(request["verb"], "harklight-briefings-catchup");
         assert_eq!(request["params"]["limit"], 3);
+        assert_eq!(request["params"]["rule"], "record-briefing");
     }
 
     #[test]
