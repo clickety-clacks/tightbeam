@@ -5486,8 +5486,8 @@ defmodule Tightbeam.WorkItemBracketsTest do
     Txn.q(
       txn,
       """
-      INSERT INTO work_items(id,title,ownerUserId,state,createdAt)
-      VALUES (?1,'Managed insert','carla','open',1)
+      INSERT INTO work_items(id,title,ownerUserId,state,createdByUser,createdAt)
+      VALUES (?1,'Managed insert','carla','open','carla',1)
       """,
       [id]
     )
