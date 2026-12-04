@@ -7,6 +7,7 @@ defmodule Tightbeam.WakeMessageStorageTest do
     Ledger,
     NoticeBatcher,
     NoticeSubmission,
+    NoticeTransition,
     Schema,
     Wakes
   }
@@ -79,6 +80,30 @@ defmodule Tightbeam.WakeMessageStorageTest do
       assert {:ok, [[^stamp]]} = DB.query(db, "SELECT shape FROM schema_stamp")
       assert {:ok, []} = DB.query(db, "PRAGMA foreign_key_check")
     end
+  end
+
+  test "an incompatible installed object refuses the domain upgrade and rolls back its work",
+       %{db: db} do
+    assert {:ok, [[stamp]]} = DB.query(db, "SELECT shape FROM schema_stamp")
+
+    assert :ok =
+             DB.execute(db, """
+             DROP TABLE wake_message_links;
+             DROP TABLE wake_messages;
+             CREATE TABLE wake_messages(messageId INTEGER PRIMARY KEY);
+             """)
+
+    assert {:error, %Schema.ShapeError{message: message}} = Schema.install_wake_messages_v1(db)
+    assert message == "incompatible_wake_storage: unexpected definition of wake_messages"
+    assert {:ok, [["table", "wake_messages"]]} = storage_objects(db)
+    assert {:ok, [[^stamp]]} = DB.query(db, "SELECT shape FROM schema_stamp")
+
+    assert :ok = DB.execute(db, "DROP TABLE wake_messages")
+    assert :ok = Schema.ensure_all(db)
+    assert {:ok, installed} = storage_objects(db)
+    assert length(installed) == 3
+    assert :ok = Schema.ensure_all(db)
+    assert {:ok, ^installed} = storage_objects(db)
   end
 
   test "a linked prompt survives reopening, delivery and inline restoration", %{
@@ -191,6 +216,83 @@ defmodule Tightbeam.WakeMessageStorageTest do
 
     assert %{state: "canceled", prompt: ^prompt} = Wakes.get(db, source.wake_id)
     assert %{state: "pending", prompt: ^prompt} = Wakes.get(db, replacement)
+  end
+
+  test "same-ID revision detaches a link only while the source is pending without a receipt", %{
+    db: db
+  } do
+    seed_recipients(db)
+
+    for receipt <- [nil, 73] do
+      source =
+        Wakes.schedule(db, %{
+          session_key: "recipient",
+          origin: "process:test",
+          prompt: "This wake requires a release that reads linked messages.",
+          due_at: 1
+        })
+
+      link_prompt(db, source.wake_id, "Linked revision history")
+
+      if receipt do
+        assert {:ok, []} =
+                 DB.transaction(db, fn txn ->
+                   NoticeTransition.apply_in_txn(txn, :record_delivery, [source.wake_id, receipt])
+                 end)
+      end
+
+      before = Wakes.get(db, source.wake_id)
+
+      assert %{state: "pending", prompt: "Linked revision history", delivered_turn_seq: ^receipt} =
+               before
+
+      assert {:ok, [[message_id]]} =
+               DB.query(db, "SELECT messageId FROM wake_message_links WHERE wakeId=?1", [
+                 source.wake_id
+               ])
+
+      assert {:ok, changes} =
+               DB.transaction(db, fn txn ->
+                 NoticeTransition.apply_in_txn(txn, :reschedule_source, [
+                   source.wake_id,
+                   "alternate",
+                   "Revised inline prompt",
+                   2
+                 ])
+
+                 Txn.changes(txn)
+               end)
+
+      if receipt do
+        assert changes == 0
+        assert Wakes.get(db, source.wake_id) == before
+
+        assert {:ok, [[^message_id]]} =
+                 DB.query(db, "SELECT messageId FROM wake_message_links WHERE wakeId=?1", [
+                   source.wake_id
+                 ])
+      else
+        assert changes == 1
+
+        assert %{
+                 wake_id: id,
+                 session_key: "alternate",
+                 prompt: "Revised inline prompt",
+                 due_at: 2
+               } =
+                 Wakes.get(db, source.wake_id)
+
+        assert id == source.wake_id
+
+        assert {:ok, []} =
+                 DB.query(db, "SELECT messageId FROM wake_message_links WHERE wakeId=?1", [
+                   source.wake_id
+                 ])
+      end
+
+      assert {:ok, [["Linked revision history"]]} =
+               DB.query(db, "SELECT prompt FROM wake_messages WHERE messageId=?1", [message_id])
+    end
   end
 
   defp seed_recipients(db) do
