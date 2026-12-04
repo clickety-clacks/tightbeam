@@ -486,6 +486,20 @@ defmodule Tightbeam.AdapterCoordinatorTest do
     script = Path.join(ctx.test_dir, "shutdown_delayed_park.js")
     File.write!(script, @fake)
 
+    parent = self()
+
+    runner = fn executable, args, _timeout ->
+      if List.first(args) == "harness-group" do
+        send(parent, {:park_waiting, self()})
+
+        receive do
+          :finish_park -> :ok
+        end
+      end
+
+      System.cmd(executable, args, stderr_to_stdout: true)
+    end
+
     coordinator =
       start_supervised!(
         {AdapterCoordinator,
@@ -502,6 +516,7 @@ defmodule Tightbeam.AdapterCoordinatorTest do
            ]
          end,
          db: ctx.db,
+         harness_process_runner: runner,
          name: :shutdown_delayed_park_coordinator}
       )
 
@@ -511,31 +526,6 @@ defmodule Tightbeam.AdapterCoordinatorTest do
     assert wait_until(fn ->
              match?([%{state: "running"}], HarnessProcess.list(ctx.db))
            end)
-
-    parent = self()
-    previous_runner = Application.get_env(:tightbeam, :harness_process_command_runner_for_test)
-
-    Application.put_env(:tightbeam, :harness_process_command_runner_for_test, fn executable,
-                                                                                 args,
-                                                                                 _timeout ->
-      if List.first(args) == "harness-group" do
-        send(parent, {:park_waiting, self()})
-
-        receive do
-          :finish_park -> :ok
-        end
-      end
-
-      System.cmd(executable, args, stderr_to_stdout: true)
-    end)
-
-    on_exit(fn ->
-      if previous_runner do
-        Application.put_env(:tightbeam, :harness_process_command_runner_for_test, previous_runner)
-      else
-        Application.delete_env(:tightbeam, :harness_process_command_runner_for_test)
-      end
-    end)
 
     stopper = Task.async(fn -> GenServer.stop(coordinator, :shutdown, :infinity) end)
     assert_receive {:park_waiting, park_task}, 10_000
@@ -562,33 +552,14 @@ defmodule Tightbeam.AdapterCoordinatorTest do
     script = Path.join(ctx.test_dir, "supervised_cursor_cleanup.js")
     File.write!(script, @fake)
 
-    previous_runner =
-      Application.get_env(:tightbeam, :harness_process_command_runner_for_test)
-
-    Application.put_env(
-      :tightbeam,
-      :harness_process_command_runner_for_test,
-      fn executable, args, timeout ->
-        if executable == "/usr/bin/sudo" do
-          send(parent, {:cleanup_command, executable, args, timeout})
-          {"", 0}
-        else
-          System.cmd(executable, args, stderr_to_stdout: true)
-        end
-      end
-    )
-
-    on_exit(fn ->
-      if previous_runner do
-        Application.put_env(
-          :tightbeam,
-          :harness_process_command_runner_for_test,
-          previous_runner
-        )
+    runner = fn executable, args, timeout ->
+      if executable == "/usr/bin/sudo" do
+        send(parent, {:cleanup_command, executable, args, timeout})
+        {"", 0}
       else
-        Application.delete_env(:tightbeam, :harness_process_command_runner_for_test)
+        System.cmd(executable, args, stderr_to_stdout: true)
       end
-    end)
+    end
 
     {:ok, owner} =
       Supervisor.start_link(
@@ -607,6 +578,7 @@ defmodule Tightbeam.AdapterCoordinatorTest do
              ]
            end,
            db: ctx.db,
+           harness_process_runner: runner,
            name: name}
         ],
         strategy: :one_for_one
@@ -3549,15 +3521,15 @@ defmodule Tightbeam.AdapterCoordinatorTest do
   end
 
   defp seed_session!(db, opts \\ []) do
-    :ok = DB.execute(db, "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('flynn',0,1)")
-    session_key = "agent:main:clawline:flynn:main"
+    :ok = DB.execute(db, "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('carla',0,1)")
+    session_key = "agent:main:clawline:carla:main"
 
     Tightbeam.Org.create(db, %{
       session_key: session_key,
       display_name: "Main",
       kind: "main",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: Keyword.get(opts, :harness, "claude"),
@@ -3573,7 +3545,7 @@ defmodule Tightbeam.AdapterCoordinatorTest do
       Tightbeam.Ledger.enqueue(db, %{
         session_key: session_key,
         message_id: "m_#{System.unique_integer([:positive])}",
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "do the thing"
       })
 

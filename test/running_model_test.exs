@@ -17,7 +17,7 @@ defmodule Tightbeam.RunningModelTest do
     start_supervised!({Hub, name: Hub})
     db = start_supervised!({DB, path: ":memory:", name: nil})
     :ok = Tightbeam.Schema.ensure_all(db)
-    :ok = Hub.register(Hub, self(), %{mode: :all, db: db, user_id: "flynn", is_admin: true})
+    :ok = Hub.register(Hub, self(), %{mode: :all, db: db, user_id: "carla", is_admin: true})
     writer = start_supervised!({RunningModel, db: db, name: RunningModel})
     _ = :sys.get_state(writer)
     _ = drain_notices()
@@ -156,7 +156,7 @@ defmodule Tightbeam.RunningModelTest do
     report(ctx, "sid-1", %{id: "sonnet", label: nil})
     _ = drain_notices()
 
-    Org.retire(ctx.db, "s1", "user:flynn")
+    Org.retire(ctx.db, "s1", "user:carla")
     assert Org.get(ctx.db, "s1").running_model == nil
     assert {nil, nil} = running_model_field(ctx.db)
     assert %{state: "retired", running_model: nil} = Org.get(ctx.db, "s1")
@@ -518,8 +518,8 @@ defmodule Tightbeam.RunningModelTest do
     Org.create(db, %{
       session_key: key,
       display_name: key,
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: harness,

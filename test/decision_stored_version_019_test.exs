@@ -212,7 +212,7 @@ defmodule Tightbeam.DecisionStoredVersion019Test do
                  (id,kind,raiserId,raiserSessionKey,ownerUserId,assignmentId,
                   raisedAt,deadlineAt,statuteName,actionKey,question,options,context,status)
                VALUES
-                 ('dr_bad_context_r7','statute','session:raiser','agent:raiser','mike','asg_r7',
+                 ('dr_bad_context_r7','statute','session:raiser','agent:raiser','nora','asg_r7',
                   10,20,'ship-law','ship-action','May this ship?',
                   '["allow" "deny"]','{"verb": x}','open')
                """
@@ -258,7 +258,7 @@ defmodule Tightbeam.DecisionStoredVersion019Test do
     assert {:ok, _} =
              DB.query(
                db,
-               "INSERT INTO turns (sessionKey,messageId,origin,prompt,replyAttention,status,createdAt) VALUES ('agent:r7','msg_r7','user:mike',?1,1,'queued',123)",
+               "INSERT INTO turns (sessionKey,messageId,origin,prompt,replyAttention,status,createdAt) VALUES ('agent:r7','msg_r7','user:nora',?1,1,'queued',123)",
                [prompt]
              )
 
@@ -284,7 +284,7 @@ defmodule Tightbeam.DecisionStoredVersion019Test do
     assert JSON.decode!(bytes) == item
     assert_field_order(bytes, @turn_fields)
 
-    assert :binary.match(bytes, ~s("origin":"user:mike","prompt":#{JSON.encode!(prompt)})) !=
+    assert :binary.match(bytes, ~s("origin":"user:nora","prompt":#{JSON.encode!(prompt)})) !=
              :nomatch
 
     notice =
@@ -303,7 +303,7 @@ defmodule Tightbeam.DecisionStoredVersion019Test do
       assert {:ok, _} =
                DB.query(
                  db,
-                 "INSERT INTO turns (sessionKey,messageId,origin,prompt,roleFallback,status,createdAt) VALUES ('agent:r7',?1,'user:mike','prompt',?2,'queued',123)",
+                 "INSERT INTO turns (sessionKey,messageId,origin,prompt,roleFallback,status,createdAt) VALUES ('agent:r7',?1,'user:nora','prompt',?2,'queued',123)",
                  [message_id, stored]
                )
     end
@@ -326,7 +326,7 @@ defmodule Tightbeam.DecisionStoredVersion019Test do
       seq: 1,
       session_key: "agent:r7",
       message_id: "msg_r7",
-      origin: "user:mike",
+      origin: "user:nora",
       prompt: "valid",
       role_ref: nil,
       role_fallback: 0,
@@ -544,7 +544,7 @@ defmodule Tightbeam.DecisionStoredVersion019Test do
              INSERT INTO decision_requests
                (id,kind,raiserId,ownerUserId,raisedAt,deadlineAt,statuteName,actionKey,
                 question,context,status,rowSchemaRevision)
-             VALUES ('dr_invalid_revision','statute','user:mike','mike',1,2,'law',
+             VALUES ('dr_invalid_revision','statute','user:nora','nora',1,2,'law',
                      'invalid','invalid revision?','{}','open',3)
              """)
 
@@ -818,8 +818,8 @@ defmodule Tightbeam.DecisionStoredVersion019Test do
                  """
                  INSERT INTO decision_requests (id,kind,raiserId,raiserSessionKey,ownerUserId,
                    expecterSessionKey,expecterUserId,raisedAt,question,context,status,rowVersion)
-                 VALUES ('dr_invalid','agent','session:agent:raiser','agent:raiser','mike',
-                   'agent:asked','mike',1,'q','{}','open',?1)
+                 VALUES ('dr_invalid','agent','session:agent:raiser','agent:raiser','nora',
+                   'agent:asked','nora',1,'q','{}','open',?1)
                  """,
                  [invalid]
                )

@@ -50,7 +50,9 @@ impl CommandContext {
             // dedicated transport callers are explicitly integrated.
             IdentityCurrent
             | GithubAuthCheck { .. }
+            | Capacity { .. }
             | SessionConnect { .. }
+            | DecisionWatch { .. }
             | SessionDiagnose { .. } => {
                 return None;
             }
@@ -349,7 +351,11 @@ fn dispatch_effect(command: &Command) -> EffectContract {
         };
     }
     match command {
-        IdentityCurrent | GithubAuthCheck { .. } | SessionConnect { .. } => Unknown,
+        IdentityCurrent
+        | GithubAuthCheck { .. }
+        | SessionConnect { .. }
+        | DecisionWatch { .. }
+        | Capacity { .. } => Unknown,
         // A described command's description does not yet say whether retrying it
         // is safe, so it gets no retry advice.
         Described { .. } => Unknown,
@@ -1075,7 +1081,7 @@ mod tests {
                     identity: identity.clone(),
                     event: "sample/demo/ping".into(),
                     key: "PRIVATE_EVENT_KEY".into(),
-                    details: vec!["channel=!a:x".into(), "who=@mike:x".into()],
+                    details: vec!["channel=!a:x".into(), "who=@nora:x".into()],
                 },
                 "cli.sentinel_post",
                 "sentinel-post",

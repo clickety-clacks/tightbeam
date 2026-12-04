@@ -1,14 +1,120 @@
 {
   "version": 1,
   "resources": {
+    "artifacts": {
+      "itemName": "artifacts",
+      "serializer": "artifact",
+      "primaryRefs": [
+        "artifactId"
+      ],
+      "classes": {
+        "artifact.recorded": {
+          "op": "upsert",
+          "verbs": [
+            "artifact-record"
+          ]
+        },
+        "artifact.archived": {
+          "op": "upsert",
+          "direct": true
+        },
+        "artifact.released": {
+          "op": "upsert",
+          "direct": true
+        },
+        "artifact.custody_pinned": {
+          "op": "upsert"
+        }
+      }
+    },
+    "assignments": {
+      "itemName": "assignments",
+      "serializer": "assignment",
+      "primaryRefs": [
+        "assignmentId"
+      ],
+      "classes": {
+        "assignment.opened": {
+          "op": "upsert",
+          "verbs": [
+            "assign",
+            "dispatch"
+          ]
+        },
+        "assignment.closed": {
+          "op": "upsert",
+          "verbs": [
+            "revoke-assignment"
+          ]
+        },
+        "assignment.reopened": {
+          "op": "upsert",
+          "verbs": [
+            "reopen-assignment"
+          ]
+        }
+      }
+    },
+    "attests": {
+      "itemName": "attests",
+      "serializer": "attest",
+      "primaryRefs": [
+        "attestId"
+      ],
+      "rebuild": {
+        "query": "query_attest",
+        "visibility": "visible?",
+        "versionSource": "append_only"
+      },
+      "classes": {
+        "attest.filed": {
+          "op": "upsert",
+          "verbs": [
+            "attest"
+          ]
+        }
+      }
+    },
     "condition-facts": {
       "itemName": "condition facts",
       "aliases": [
         "condition-facts"
-      ]
+      ],
+      "serializer": "condition_fact",
+      "primaryRefs": [
+        "factId"
+      ],
+      "rebuild": {
+        "query": "query_condition_fact",
+        "visibility": "visible?",
+        "versionSource": "append_only"
+      },
+      "classes": {
+        "condition_fact.filed": {
+          "op": "upsert",
+          "verbs": [
+            "condition"
+          ]
+        }
+      }
     },
     "config": {
       "itemName": "config",
+      "admin": true,
+      "serializer": "config",
+      "primaryRefs": [
+        "key"
+      ],
+      "rebuild": {
+        "query": "query_config",
+        "visibility": "config_visible?",
+        "versionSource": "admin_projection_versions"
+      },
+      "classes": {
+        "config.updated": {
+          "op": "upsert"
+        }
+      },
       "d1Read": {
         "key": "config",
         "route": "config.collection",
@@ -24,16 +130,124 @@
       "itemName": "critical state",
       "aliases": [
         "critical-state"
-      ]
+      ],
+      "serializer": "critical_state",
+      "primaryRefs": [
+        "sessionKey"
+      ],
+      "rebuild": {
+        "query": "query_critical_state",
+        "visibility": "visible?",
+        "versionSource": "critical_lease.updated_at"
+      },
+      "classes": {
+        "critical_lease.updated": {
+          "op": "upsert",
+          "verbs": [
+            "critical"
+          ]
+        }
+      }
     },
     "decision requests": {
       "itemName": "decision requests",
       "aliases": [
         "decision-requests"
-      ]
+      ],
+      "serializer": "decision_request",
+      "primaryRefs": [
+        "decisionRequestId"
+      ],
+      "classes": {
+        "decision_request.opened": {
+          "op": "upsert",
+          "verbs": [
+            "operator-ask"
+          ]
+        },
+        "decision_request.updated": {
+          "op": "upsert",
+          "direct": true
+        },
+        "decision_request.answered": {
+          "op": "upsert"
+        },
+        "decision_request.returned": {
+          "op": "upsert"
+        },
+        "decision_request.ruled": {
+          "op": "upsert",
+          "verbs": [
+            "operator-rule"
+          ]
+        },
+        "decision_request.consumed": {
+          "op": "upsert",
+          "direct": true
+        },
+        "decision_request.withdrawn": {
+          "op": "upsert",
+          "verbs": [
+            "operator-withdraw"
+          ]
+        },
+        "decision_request.superseded": {
+          "op": "upsert",
+          "direct": true
+        }
+      }
+    },
+    "devices": {
+      "itemName": "devices",
+      "serializer": "device",
+      "primaryRefs": [
+        "deviceId"
+      ],
+      "rebuild": {
+        "query": "query_device",
+        "visibility": "visible?",
+        "versionSource": "device_versions"
+      },
+      "classes": {
+        "device.approved": {
+          "op": "upsert",
+          "verbs": [
+            "approve-device"
+          ]
+        },
+        "device.denied": {
+          "op": "upsert",
+          "verbs": [
+            "deny-device"
+          ]
+        },
+        "device.revoked": {
+          "op": "upsert",
+          "verbs": [
+            "revoke-device"
+          ]
+        }
+      }
     },
     "host environment": {
       "itemName": "host environment",
+      "admin": true,
+      "serializer": "host_environment",
+      "primaryRefs": [
+        "host",
+        "harness",
+        "name"
+      ],
+      "rebuild": {
+        "query": "query_host_environment",
+        "visibility": "host_environment_visible?",
+        "versionSource": "admin_projection_versions+host_environment_projection"
+      },
+      "classes": {
+        "host_env.updated": {
+          "op": "upsert"
+        }
+      },
       "d1Read": {
         "key": "host_environment",
         "route": "host_environment.collection",
@@ -51,6 +265,21 @@
     },
     "hosts": {
       "itemName": "hosts",
+      "admin": true,
+      "serializer": "host",
+      "primaryRefs": [
+        "host"
+      ],
+      "rebuild": {
+        "query": "query_host",
+        "visibility": "host_visible?",
+        "versionSource": "admin_projection_versions"
+      },
+      "classes": {
+        "host.registered": {
+          "op": "upsert"
+        }
+      },
       "d1Read": {
         "key": "hosts",
         "route": "hosts.collection",
@@ -64,6 +293,21 @@
     },
     "identity": {
       "itemName": "identity",
+      "admin": true,
+      "serializer": "identity",
+      "primaryRefs": [
+        "name"
+      ],
+      "rebuild": {
+        "query": "query_identity",
+        "visibility": "identity_visible?",
+        "versionSource": "admin_projection_versions.publication_stamp"
+      },
+      "classes": {
+        "identity.updated": {
+          "op": "upsert"
+        }
+      },
       "d1Read": {
         "key": "identity",
         "route": "identity.collection",
@@ -78,6 +322,21 @@
     },
     "kungfu": {
       "itemName": "kungfu",
+      "admin": true,
+      "serializer": "kungfu",
+      "primaryRefs": [
+        "name"
+      ],
+      "rebuild": {
+        "query": "query_kungfu",
+        "visibility": "kungfu_visible?",
+        "versionSource": "admin_projection_versions.publication_stamp"
+      },
+      "classes": {
+        "kungfu.updated": {
+          "op": "upsert"
+        }
+      },
       "d1Read": {
         "key": "kungfu",
         "route": "kungfu.collection",
@@ -94,22 +353,209 @@
       "itemName": "transcript messages",
       "aliases": [
         "messages"
-      ]
+      ],
+      "serializer": "message",
+      "primaryRefs": [
+        "messageId",
+        "sessionKey"
+      ],
+      "rebuild": {
+        "query": "query_message",
+        "visibility": "visible?",
+        "versionSource": "append_only"
+      },
+      "classes": {
+        "message.created": {
+          "op": "upsert",
+          "direct": true
+        },
+        "transition.recorded": {
+          "op": "upsert",
+          "direct": true
+        }
+      }
     },
     "read-markers": {
       "itemName": "read markers",
       "aliases": [
         "read-markers"
-      ]
+      ],
+      "serializer": "read_marker",
+      "primaryRefs": [
+        "userId",
+        "scopeKey"
+      ],
+      "primaryRef": "scopeKey",
+      "rebuild": {
+        "query": "query_read_marker",
+        "visibility": "visible?",
+        "versionSource": "read_marker.updated_at"
+      },
+      "classes": {
+        "read_marker.updated": {
+          "op": "upsert",
+          "verbs": [
+            "read-marker-set",
+            "read-marker-clear"
+          ]
+        }
+      }
+    },
+    "roles": {
+      "itemName": "roles",
+      "serializer": "role",
+      "primaryRefs": [
+        "role"
+      ],
+      "classes": {
+        "role.created": {
+          "op": "upsert",
+          "verbs": [
+            "role-create"
+          ]
+        },
+        "role.bound": {
+          "op": "upsert",
+          "verbs": [
+            "role-bind"
+          ]
+        },
+        "role.removed": {
+          "op": "delete",
+          "verbs": [
+            "role-rm"
+          ]
+        }
+      }
+    },
+    "sessions": {
+      "itemName": "sessions",
+      "serializer": "session",
+      "primaryRefs": [
+        "sessionKey"
+      ],
+      "classes": {
+        "session.spawned": {
+          "op": "upsert",
+          "verbs": [
+            "spawn"
+          ]
+        },
+        "session.updated": {
+          "op": "upsert",
+          "rebuild": {
+            "query": "query_session",
+            "visibility": "visible?",
+            "versionSource": "sessions.updatedAt"
+          }
+        },
+        "session.harness_changed": {
+          "op": "upsert",
+          "rebuild": {
+            "query": "query_session",
+            "visibility": "visible?",
+            "versionSource": "sessions.updatedAt"
+          }
+        },
+        "session.retired": {
+          "op": "upsert"
+        }
+      }
+    },
+    "tool calls": {
+      "itemName": "tool calls",
+      "serializer": "tool_call",
+      "primaryRefs": [
+        "toolCallId",
+        "sessionKey"
+      ],
+      "rebuild": {
+        "query": "query_tool_call",
+        "visibility": "visible?",
+        "versionSource": "tool_calls.rowVersion"
+      },
+      "classes": {
+        "tool_call.started": {
+          "op": "upsert",
+          "direct": true
+        },
+        "tool_call.ended": {
+          "op": "upsert",
+          "direct": true
+        }
+      }
     },
     "turn events": {
       "itemName": "turn events",
       "aliases": [
         "turn-events"
-      ]
+      ],
+      "serializer": "turn_event",
+      "primaryRefs": [
+        "turnEventId",
+        "sessionKey"
+      ],
+      "rebuild": {
+        "query": "query_turn_event",
+        "visibility": "visible?",
+        "versionSource": "turn_events.immutable"
+      },
+      "classes": {
+        "message.segment_recorded": {
+          "op": "upsert"
+        },
+        "tool_call.event_recorded": {
+          "op": "upsert"
+        }
+      }
+    },
+    "turns": {
+      "itemName": "turns",
+      "serializer": "turn",
+      "primaryRefs": [
+        "turnSeq"
+      ],
+      "classes": {
+        "turn.queued": {
+          "op": "upsert",
+          "snapshotOnly": true
+        },
+        "turn.started": {
+          "op": "upsert",
+          "direct": true
+        },
+        "turn.ended": {
+          "op": "upsert",
+          "direct": true
+        }
+      }
     },
     "users": {
       "itemName": "users",
+      "admin": true,
+      "serializer": "user",
+      "primaryRefs": [
+        "userId"
+      ],
+      "rebuild": {
+        "query": "query_user",
+        "visibility": "user_visible?",
+        "versionSource": "admin_projection_versions"
+      },
+      "classes": {
+        "user.added": {
+          "op": "upsert",
+          "verbs": [
+            "add-user"
+          ]
+        },
+        "user.promoted": {
+          "op": "upsert"
+        },
+        "user.demoted": {
+          "op": "upsert"
+        }
+      },
       "d1Read": {
         "key": "users",
         "route": "users.collection",
@@ -121,11 +567,75 @@
         ]
       }
     },
+    "wakes": {
+      "itemName": "wakes",
+      "serializer": "wake",
+      "primaryRefs": [
+        "wakeId"
+      ],
+      "classes": {
+        "wake.scheduled": {
+          "op": "upsert",
+          "verbs": [
+            "wake"
+          ]
+        },
+        "wake.fired": {
+          "op": "upsert",
+          "direct": true
+        },
+        "wake.canceled": {
+          "op": "upsert"
+        }
+      }
+    },
     "work-items": {
       "itemName": "work items",
       "aliases": [
         "work-items"
-      ]
+      ],
+      "serializer": "work_item",
+      "primaryRefs": [
+        "workItemId"
+      ],
+      "classes": {
+        "work_item.created": {
+          "op": "upsert",
+          "verbs": [
+            "work-item-create"
+          ]
+        },
+        "work_item.updated": {
+          "op": "upsert",
+          "verbs": [
+            "work-item-update"
+          ]
+        },
+        "work_item.iceboxed": {
+          "op": "upsert",
+          "verbs": [
+            "work-item-icebox"
+          ]
+        },
+        "work_item.reopened": {
+          "op": "upsert",
+          "verbs": [
+            "work-item-reopen"
+          ]
+        },
+        "work_item.closed": {
+          "op": "upsert",
+          "verbs": [
+            "work-item-close"
+          ]
+        },
+        "work_item.failed": {
+          "op": "upsert",
+          "verbs": [
+            "work-item-fail"
+          ]
+        }
+      }
     }
   }
 }

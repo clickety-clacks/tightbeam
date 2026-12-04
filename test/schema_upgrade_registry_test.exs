@@ -120,6 +120,29 @@ defmodule Tightbeam.SchemaUpgradeRegistryTest do
     end
   end
 
+  test "an unconditional named domain needs each requirement on its own" do
+    compatible =
+      step(:companion, "v1", "v2")
+      |> Map.merge(%{
+        domain: :optional,
+        domain_reason: "A companion table.",
+        previous_release: {:starts, "The previous release ignores the new table."}
+      })
+
+    assert [%{id: :companion}] = UpgradeRegistry.order!([compatible], %{optional: "v1"})
+
+    # Each declaration differs from the accepted one in exactly one requirement.
+    for {message, refused} <- [
+          {~r/qualifying named domain/, %{compatible | previous_release: :refuses_to_start}},
+          {~r/requires a description/, %{compatible | domain_reason: " "}},
+          {~r/qualifying named domain/, Map.delete(compatible, :domain_reason)}
+        ] do
+      assert_raise ArgumentError, message, fn ->
+        UpgradeRegistry.order!([refused], %{optional: "v1"})
+      end
+    end
+  end
+
   test "assembly rejects a registered global target already used by a legacy edge" do
     [current, previous | _] = @previous_admission
     edge = step(:reuses_predecessor, current, previous)

@@ -327,7 +327,17 @@ defmodule Tightbeam.ArtifactBlobStore do
   end
 
   defp existing_directory(path) do
-    if File.dir?(path), do: path, else: existing_directory(Path.dirname(path))
+    case File.stat(path) do
+      {:ok, %{type: :directory}} ->
+        path
+
+      {:error, reason} = error when reason != :enoent ->
+        log_file_result(error, "stat artifact storage directory")
+        existing_directory(Path.dirname(path))
+
+      _ ->
+        existing_directory(Path.dirname(path))
+    end
   end
 
   defp disk_space(root) do

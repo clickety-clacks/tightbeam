@@ -1,7 +1,7 @@
 //! Interactive `setup` and `assimilate` ceremonies.
 
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
@@ -227,6 +227,19 @@ where
 {
     let implementation = onboarding(provider)
         .ok_or_else(|| format!("no supported onboarding ceremony for {provider}"))?;
+    if implementation == Onboarding::AntigravityNativeLogin {
+        if api_key || daemon_credential {
+            return Err("Antigravity uses its native terminal sign-in.".to_owned());
+        }
+        return onboard_antigravity(
+            identity,
+            endpoint,
+            machine,
+            io::stdin().is_terminal(),
+            send_request,
+            |mut command| command.status(),
+        );
+    }
     let named_endpoint = implementation == Onboarding::NamedOpenAiEndpoint;
     let kind = if named_endpoint || api_key || daemon_credential {
         "apiKey"
@@ -438,6 +451,94 @@ where
         }
     }
     Ok(())
+}
+
+fn onboard_antigravity<S, R>(
+    identity: &Identity,
+    endpoint: &Endpoint,
+    machine: Option<&str>,
+    terminal: bool,
+    send: S,
+    run: R,
+) -> Result<(), String>
+where
+    S: FnOnce(
+        &Endpoint,
+        &RequestSpec,
+        Option<Instant>,
+    ) -> Result<Option<serde_json::Value>, String>,
+    R: FnOnce(ProcessCommand) -> io::Result<ExitStatus>,
+{
+    if !terminal {
+        return Err(
+            "Run tightbeam onboard antigravity in a terminal on the execution host.".into(),
+        );
+    }
+    let begin = dispatch::build_onboard_phase_request(
+        identity,
+        "antigravity",
+        "begin",
+        "subscription",
+        machine,
+        None,
+        None,
+        None,
+    );
+    let plan = send(
+        endpoint,
+        &begin,
+        Some(Instant::now() + Duration::from_secs(130)),
+    )?
+    .ok_or("The gateway did not return a native Antigravity login plan.")?;
+    let path = |field| {
+        plan[field]
+            .as_str()
+            .filter(|value| Path::new(value).is_absolute())
+    };
+    let (Some(binary), Some(home)) = (path("binary"), path("home")) else {
+        return Err("The gateway did not return verified Antigravity paths.".into());
+    };
+    if plan["status"] != "native_login"
+        || machine.is_some_and(|expected| plan["machine"].as_str() != Some(expected))
+    {
+        return Err("The gateway did not confirm the selected Antigravity execution host.".into());
+    }
+
+    // Render only a fixed vendor ceremony. The gateway supplies paths, never a
+    // command or credential. Verify the local binary again before the exec.
+    let releases: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("../../priv/antigravity/releases.json"))
+            .expect("invalid packaged Antigravity releases");
+    let pins: serde_json::Map<String, serde_json::Value> = releases
+        .into_iter()
+        .map(|pin| {
+            (
+                pin["sha256"]
+                    .as_str()
+                    .expect("missing packaged Antigravity digest")
+                    .to_owned(),
+                pin,
+            )
+        })
+        .collect();
+    let request = serde_json::json!({"binary": binary, "home": home, "pins": pins});
+    let mut command = ProcessCommand::new("/usr/bin/python3");
+    command.args([
+        "-I",
+        "-c",
+        include_str!("../../priv/antigravity/target_runtime.py"),
+        "login",
+        &request.to_string(),
+    ]);
+    command
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    match run(command) {
+        Ok(status) if status.success() => Ok(()),
+        Ok(_) => Err("Antigravity sign-in did not complete. Retry on the execution host.".into()),
+        Err(_) => Err("Could not start Antigravity sign-in on the execution host.".into()),
+    }
 }
 
 /// The gateway has to SAY it onboarded. A 2xx only says the request arrived.
@@ -3101,7 +3202,7 @@ fn ship_cli_binary(
                 // LITERALLY -- there is no remote shell to remove quotes, so quoting it
                 // makes the quotes part of the filename and the parent directory does not
                 // exist. Measured on OpenSSH_9.6p1:
-                //   dest open "'/home/clu/.tightbeam/bin/.tightbeam.update-...'": No such
+                //   dest open "'/home/example/.tightbeam/bin/.tightbeam.update-...'": No such
                 //   file or directory
                 // while the same unquoted destination lands. Spaces survive regardless,
                 // because SFTP never word-splits; the quoting only ever existed to survive
@@ -3639,6 +3740,76 @@ mod tests {
     static DELIVERY_CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
+    fn antigravity_native_login_uses_only_the_owning_hosts_verified_plan() {
+        let endpoint = Endpoint {
+            base: "http://fixture.invalid".into(),
+            token: "fixture-token".into(),
+            origin: crate::dispatch::Origin::Provisioned,
+        };
+        let identity = Identity::User("fixture-user".into());
+        let plan = serde_json::json!({
+            "status": "native_login", "machine": "fixture-target",
+            "binary": "/fixture/antigravity/agy", "home": "/fixture/antigravity/home"
+        });
+        for code in [0, 130] {
+            let result = onboard_antigravity(
+                &identity,
+                &endpoint,
+                Some("fixture-target"),
+                true,
+                |_, request, _| {
+                    let body: serde_json::Value = serde_json::from_str(&request.body_json).unwrap();
+                    assert_eq!(body["params"]["phase"], "begin");
+                    assert_eq!(body["params"]["machine"], "fixture-target");
+                    assert!(body["params"].get("leaseId").is_none());
+                    Ok(Some(plan.clone()))
+                },
+                |command| {
+                    assert_eq!(command.get_program(), "/usr/bin/python3");
+                    let args: Vec<_> = command.get_args().collect();
+                    assert_eq!(args[3], "login");
+                    let request: serde_json::Value =
+                        serde_json::from_str(args[4].to_str().unwrap()).unwrap();
+                    assert_eq!(request["home"], plan["home"]);
+                    assert_eq!(request["binary"], plan["binary"]);
+                    assert!(request["pins"].as_object().unwrap().len() >= 3);
+                    ProcessCommand::new("/bin/sh")
+                        .args(["-c", &format!("exit {code}")])
+                        .status()
+                },
+            );
+            assert_eq!(result.is_ok(), code == 0);
+        }
+        let refusal = onboard_antigravity(
+            &identity,
+            &endpoint,
+            Some("wrong-target"),
+            true,
+            |_, _, _| Ok(Some(plan)),
+            |_| panic!("wrong host must not launch"),
+        );
+        assert!(refusal.unwrap_err().contains("execution host"));
+        let refusal = onboard_antigravity(
+            &identity,
+            &endpoint,
+            None,
+            false,
+            |_, _, _| panic!("no terminal must not provision"),
+            |_| panic!("no terminal must not launch"),
+        );
+        assert!(refusal.unwrap_err().contains("in a terminal"));
+        let refusal = onboard_antigravity(
+            &identity,
+            &endpoint,
+            None,
+            true,
+            |_, _, _| Err("Antigravity is disabled".into()),
+            |_| panic!("server refusal must not launch"),
+        );
+        assert_eq!(refusal.unwrap_err(), "Antigravity is disabled");
+    }
+
+    #[test]
     fn daemon_credential_onboarding_never_requests_or_receives_staging_path() {
         let endpoint = Endpoint {
             base: "http://daemon-credential-fixture.invalid".to_owned(),
@@ -4112,8 +4283,8 @@ mod tests {
     fn a_ceremony_outliving_its_lease_is_killed_with_its_whole_group() {
         // The stub forks a GRANDCHILD and records its pid, so this asserts the whole group
         // died rather than just the process we spawned. A wrapper that killed only its
-        // direct child would leave the grandchild behind -- which is the eurisko orphan's
-        // exact shape: `script` gone, `claude setup-token` still running.
+        // direct child would leave the grandchild behind: `script` would exit while
+        // `claude setup-token` kept running.
         let marker = std::env::temp_dir().join(format!(
             "tightbeam-ceremony-watchdog-{}-{:?}",
             std::process::id(),
@@ -4560,11 +4731,11 @@ mod tests {
             endpoint: &endpoint,
             deadline: Instant::now() + Duration::from_secs(30),
             load_harnesses: &|_, _| Ok(None),
-            identity: &Identity::User("mike".to_owned()),
+            identity: &Identity::User("nora".to_owned()),
             send: &send,
             provider: "openai",
             machine: Some("node-c"),
-            owner_user_id: Some("mike".to_owned()),
+            owner_user_id: Some("nora".to_owned()),
         };
 
         let mut emitted = false;
@@ -4586,7 +4757,7 @@ mod tests {
         assert_eq!(sent.len(), 1, "expected exactly one wake, got {sent:?}");
         let body = &sent[0];
         assert!(body.contains(r#""verb":"wake""#), "{body}");
-        assert!(body.contains(r#""userId":"mike""#), "{body}");
+        assert!(body.contains(r#""userId":"nora""#), "{body}");
         // The real capture's code and URL, carried on the durable wake row.
         assert!(
             body.contains("VG6S-L35ON"),
@@ -4672,11 +4843,11 @@ mod tests {
             endpoint: &endpoint,
             deadline: Instant::now() + Duration::from_secs(30),
             load_harnesses: &load,
-            identity: &Identity::User("mike".to_owned()),
+            identity: &Identity::User("nora".to_owned()),
             send: &send,
             provider: "openai",
             machine: Some("node-c"),
-            owner_user_id: Some("mike".to_owned()),
+            owner_user_id: Some("nora".to_owned()),
         };
 
         let _cwd_guard = DELIVERY_CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -4780,11 +4951,11 @@ mod tests {
             endpoint: &endpoint,
             deadline,
             load_harnesses: &|_, _| Ok(None),
-            identity: &Identity::User("mike".to_owned()),
+            identity: &Identity::User("nora".to_owned()),
             send: &send,
             provider: "openai",
             machine: Some("node-c"),
-            owner_user_id: Some("mike".to_owned()),
+            owner_user_id: Some("nora".to_owned()),
         };
 
         let mut emitted = false;
@@ -4959,11 +5130,11 @@ mod tests {
             endpoint: &endpoint,
             deadline: Instant::now() + Duration::from_secs(30),
             load_harnesses: &load,
-            identity: &Identity::User("mike".to_owned()),
+            identity: &Identity::User("nora".to_owned()),
             send: &send,
             provider: "openai",
             machine: Some("node-c"),
-            owner_user_id: Some("mike".to_owned()),
+            owner_user_id: Some("nora".to_owned()),
         };
 
         let _cwd_guard = DELIVERY_CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -5040,11 +5211,11 @@ mod tests {
             endpoint: &endpoint,
             deadline: Instant::now() + Duration::from_millis(200),
             load_harnesses: &|_, _| Ok(None),
-            identity: &Identity::User("mike".to_owned()),
+            identity: &Identity::User("nora".to_owned()),
             send: &|_, _, _| panic!("a ceremony that emitted nothing must send no wake"),
             provider: "openai",
             machine: Some("node-c"),
-            owner_user_id: Some("mike".to_owned()),
+            owner_user_id: Some("nora".to_owned()),
         };
 
         let mut emitted = false;
@@ -5100,7 +5271,7 @@ mod tests {
         let sent = std::cell::RefCell::new(Vec::new());
 
         let reason = cancel_after_begin(
-            &Identity::User("flynn".to_owned()),
+            &Identity::User("carla".to_owned()),
             "anthropic",
             "subscription",
             Some("worker"),
@@ -5147,7 +5318,7 @@ mod tests {
         let cancel_failure = r#"{"code":"lease_unknown","status":404}"#;
 
         let reason = cancel_after_begin(
-            &Identity::User("flynn".to_owned()),
+            &Identity::User("carla".to_owned()),
             "anthropic",
             "subscription",
             Some("worker"),
@@ -5163,8 +5334,8 @@ mod tests {
 
     #[test]
     fn owner_user_id_reads_the_begin_reply_field() {
-        let present = serde_json::json!({ "stagingPath": "/s", "ownerUserId": "mike" });
-        assert_eq!(owner_user_id(&present), Some("mike".to_owned()));
+        let present = serde_json::json!({ "stagingPath": "/s", "ownerUserId": "nora" });
+        assert_eq!(owner_user_id(&present), Some("nora".to_owned()));
         // Absent (an older gateway) or empty -> None, so the CLI degrades loudly.
         assert_eq!(
             owner_user_id(&serde_json::json!({ "stagingPath": "/s" })),
@@ -5192,11 +5363,11 @@ mod tests {
             endpoint: &endpoint,
             deadline: Instant::now() + Duration::from_secs(60),
             load_harnesses: &|_, _| Ok(None),
-            identity: &Identity::User("mike".to_owned()),
+            identity: &Identity::User("nora".to_owned()),
             send: &send,
             provider: "openai",
             machine: Some("node-c"),
-            owner_user_id: Some("mike".to_owned()),
+            owner_user_id: Some("nora".to_owned()),
         };
         let deliverable = Deliverable::DeviceCode {
             url: "https://auth.openai.com/codex/device".to_owned(),
@@ -5208,13 +5379,13 @@ mod tests {
         assert_eq!(
             notified,
             Notified::Waked {
-                user_id: "mike".to_owned(),
+                user_id: "nora".to_owned(),
                 wake_id: Some("w_test".to_owned()),
             }
         );
         let body = &sent.borrow()[0];
         assert!(body.contains(r#""verb":"wake""#), "{body}");
-        assert!(body.contains(r#""userId":"mike""#), "{body}");
+        assert!(body.contains(r#""userId":"nora""#), "{body}");
         // The wake row carries the code text itself -- it IS the durable delivery record.
         assert!(body.contains("VG6S-L35ON"), "{body}");
     }
@@ -6444,11 +6615,11 @@ mod tests {
             ..FakeIo::default()
         };
 
-        let error = update_clients_with(&mut io, &Identity::User("flynn".to_owned())).unwrap_err();
+        let error = update_clients_with(&mut io, &Identity::User("carla".to_owned())).unwrap_err();
 
         assert_eq!(
             io.dispatched,
-            vec![r#"{"asUser":"flynn","verb":"update-clients","params":{}}"#]
+            vec![r#"{"asUser":"carla","verb":"update-clients","params":{}}"#]
         );
         assert_eq!(io.commands[0].0, "ssh");
         assert_eq!(
@@ -6518,7 +6689,7 @@ mod tests {
             ..FakeIo::default()
         };
 
-        update_clients_with(&mut io, &Identity::User("flynn".to_owned())).unwrap();
+        update_clients_with(&mut io, &Identity::User("carla".to_owned())).unwrap();
 
         assert_eq!(
             io.commands[0].1,
@@ -6559,7 +6730,7 @@ mod tests {
             "Welcome to satellite.local\nmaintenance tonight\n{current}\n"
         ))]);
 
-        let error = update_clients_with(&mut io, &Identity::User("flynn".to_owned())).unwrap_err();
+        let error = update_clients_with(&mut io, &Identity::User("carla".to_owned())).unwrap_err();
 
         assert_eq!(
             io.commands
@@ -6582,7 +6753,7 @@ mod tests {
             let mut io = one_update_host(vec![Ok(answer.to_owned())]);
 
             let error =
-                update_clients_with(&mut io, &Identity::User("flynn".to_owned())).unwrap_err();
+                update_clients_with(&mut io, &Identity::User("carla".to_owned())).unwrap_err();
 
             assert_eq!(io.commands.len(), 1, "answer {answer:?} must not ship");
             assert!(io.logs[0].contains("question failed"));
@@ -6594,7 +6765,7 @@ mod tests {
     fn failed_version_question_does_not_ship() {
         let mut io = one_update_host(vec![Err(exec_failure("tightbeam: version refused"))]);
 
-        let error = update_clients_with(&mut io, &Identity::User("flynn".to_owned())).unwrap_err();
+        let error = update_clients_with(&mut io, &Identity::User("carla".to_owned())).unwrap_err();
 
         assert_eq!(
             io.commands
@@ -6616,7 +6787,7 @@ mod tests {
         };
         let mut io = one_update_host(vec![Ok("0.0.9\n".to_owned()), Ok(format!("{remote}\n"))]);
 
-        let error = update_clients_with(&mut io, &Identity::User("flynn".to_owned())).unwrap_err();
+        let error = update_clients_with(&mut io, &Identity::User("carla".to_owned())).unwrap_err();
 
         assert_eq!(
             io.commands
@@ -6642,7 +6813,7 @@ mod tests {
             Ok(String::new()),
         ]);
 
-        let error = update_clients_with(&mut io, &Identity::User("flynn".to_owned())).unwrap_err();
+        let error = update_clients_with(&mut io, &Identity::User("carla".to_owned())).unwrap_err();
         let remote_scripts = io
             .commands
             .iter()
@@ -6806,8 +6977,8 @@ mod tests {
 
     fn args() -> AssimilateArgs {
         AssimilateArgs {
-            ssh_dest: "flynn@work-1.local".to_owned(),
-            identity: Identity::User("flynn".to_owned()),
+            ssh_dest: "carla@work-1.local".to_owned(),
+            identity: Identity::User("carla".to_owned()),
             name: None,
             base_dir: "~/.tightbeam".to_owned(),
             harnesses: vec!["claude".to_owned(), "codex".to_owned()],
@@ -6905,7 +7076,7 @@ mod tests {
         let probe = io.commands[0].1.last().unwrap();
         assert_eq!(
             io.commands[0].1[..4],
-            ["-o", "BatchMode=yes", "--", "flynn@work-1.local"]
+            ["-o", "BatchMode=yes", "--", "carla@work-1.local"]
         );
         for expected in [
             "uname -sm",
@@ -6940,7 +7111,7 @@ mod tests {
         assert_eq!(
             io.dispatched,
             vec![
-                r#"{"asUser":"flynn","verb":"register-host","params":{"name":"work-1.local","ssh":"flynn@work-1.local","baseDir":"/Users/remote/.tightbeam","cliBin":"/Users/remote/.tightbeam/bin","adapterBinDir":"/Users/remote/.tightbeam/adapters/node_modules/.bin"}}"#
+                r#"{"asUser":"carla","verb":"register-host","params":{"name":"work-1.local","ssh":"carla@work-1.local","baseDir":"/Users/remote/.tightbeam","cliBin":"/Users/remote/.tightbeam/bin","adapterBinDir":"/Users/remote/.tightbeam/adapters/node_modules/.bin"}}"#
             ]
         );
         assert!(io.logs.contains(&"[assimilate] PROBE... ok".to_owned()));
@@ -7025,7 +7196,7 @@ mod tests {
         let reason = assimilate_with(&mut io, dry_args).unwrap_err();
 
         assert!(reason.contains("claude"), "{reason}");
-        assert!(reason.contains("flynn@work-1.local"), "{reason}");
+        assert!(reason.contains("carla@work-1.local"), "{reason}");
         assert!(reason.contains("never the vendors' software"), "{reason}");
         assert!(
             io.logs
@@ -7212,7 +7383,7 @@ mod tests {
     fn default_name_strips_user_prefix() {
         assert_eq!(default_assimilate_name("worker.local"), "worker.local");
         assert_eq!(
-            default_assimilate_name("flynn@worker.local"),
+            default_assimilate_name("carla@worker.local"),
             "worker.local"
         );
     }
@@ -7277,17 +7448,17 @@ mod tests {
             let reason = require_on_path(
                 binary,
                 &empty,
-                &preflight::missing_harness_cli(binary, harness, "eurisko", &empty),
+                &preflight::missing_harness_cli(binary, harness, "worker1", &empty),
             )
             .unwrap_err();
             assert!(reason.contains(binary), "{reason}");
-            assert!(reason.contains("eurisko"), "{reason}");
+            assert!(reason.contains("worker1"), "{reason}");
             assert!(
                 reason.contains(&empty),
                 "the PATH searched must be shown: {reason}"
             );
             assert!(
-                reason.contains(&format!("Install {binary} on eurisko and re-run")),
+                reason.contains(&format!("Install {binary} on worker1 and re-run")),
                 "{reason}"
             );
             assert!(

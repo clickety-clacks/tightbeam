@@ -1710,8 +1710,11 @@ defmodule Tightbeam.IdentityTest do
         assert [] = Gateway.load_law!(%{base_dir: ctx.base}, ["post"])
       end)
 
-    assert log =~ "invalid.toml"
-    assert log =~ "missing or blank verb"
+    assert log =~ "rule entry validation unavailable"
+
+    assert Enum.any?(Tightbeam.Rules.status().unavailable_verbs, fn refusal ->
+             refusal.file == "rules/invalid.toml" and refusal.reason =~ "missing or blank verb"
+           end)
 
     assert {:deny, %{code: "rule_unavailable"}} =
              Tightbeam.Rules.evaluate(nil, %{verb: "post", origin: "user:test", params: %{}})
@@ -1727,8 +1730,11 @@ defmodule Tightbeam.IdentityTest do
         assert [] = Gateway.load_law!(%{base_dir: ctx.base}, ["post"])
       end)
 
-    assert log =~ "invalid.toml"
-    assert log =~ "missing or blank verb"
+    assert log =~ "rule entry validation unavailable"
+
+    assert Enum.any?(Tightbeam.Rules.status().unavailable_verbs, fn refusal ->
+             refusal.file == "rules/invalid.toml" and refusal.reason =~ "missing or blank verb"
+           end)
 
     assert {:deny, %{code: "rule_unavailable"}} =
              Tightbeam.Rules.evaluate(nil, %{verb: "post", origin: "user:test", params: %{}})

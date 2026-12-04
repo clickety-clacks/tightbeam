@@ -22,14 +22,14 @@ try do
   :ok =
     DB.execute(
       db,
-      "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('flynn',0,1),('linked',0,1)"
+      "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('carla',0,1),('linked',0,1)"
     )
 
   Org.create(db, %{
     session_key: "al_owner",
     display_name: "AL",
-    owner_user_id: "flynn",
-    origin: "user:flynn",
+    owner_user_id: "carla",
+    origin: "user:carla",
     archetype: "default",
     host: Placement.local_host_name(),
     harness: "fixture",
@@ -40,10 +40,10 @@ try do
   :ok =
     DB.execute(
       db,
-      "INSERT INTO work_items(id,title,ownerUserId,createdByUser,createdAt) VALUES ('wi_al','AL','flynn','flynn',1)"
+      "INSERT INTO work_items(id,title,ownerUserId,createdByUser,createdAt) VALUES ('wi_al','AL','carla','carla',1)"
     )
 
-  :ok = Hub.register(Hub, self(), %{mode: :all, db: db, user_id: "flynn", is_admin: false})
+  :ok = Hub.register(Hub, self(), %{mode: :all, db: db, user_id: "carla", is_admin: false})
 
   config = %{
     db: db,

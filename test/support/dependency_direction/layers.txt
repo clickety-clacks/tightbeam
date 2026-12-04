@@ -33,6 +33,7 @@ core Tightbeam.Identity.RailScopeMigration
 core Tightbeam.Identity.Renderer
 core Tightbeam.Identity.TomlEdit
 core Tightbeam.JobTrace
+core Tightbeam.KnownModels.Lookup
 core Tightbeam.LaneManager
 core Tightbeam.Ledger
 core Tightbeam.Model
@@ -122,6 +123,7 @@ policy Tightbeam.FeatureSmokeHome
 policy Tightbeam.FeatureSmokePlan
 policy Tightbeam.FeatureSmokeTopology
 policy Tightbeam.FileEffectEvidence
+policy Tightbeam.FilingRemedy.Data
 policy Tightbeam.HarnessHealth
 policy Tightbeam.HarnessHealth.CompactionObservation
 policy Tightbeam.HarnessHealth.Hold
@@ -241,6 +243,7 @@ edges Tightbeam.Harness.Route
 edges Tightbeam.Harness.Support
 edges Tightbeam.HarnessProcess
 edges Tightbeam.Homes
+edges Tightbeam.KnownModels
 edges Tightbeam.LocalOpenAi
 edges Tightbeam.LocalOpenAi.Providers
 edges Tightbeam.ModelCatalog

@@ -11,7 +11,18 @@ defmodule Tightbeam.NoticeBatcher do
   wake is never rewritten merely because it became a batch member.
   """
 
-  alias Tightbeam.{DB, EventLog, Gateway, Harness, Org, RetiredEffortWakes, SubmissionSize, Wakes}
+  alias Tightbeam.{
+    DB,
+    ErrorDiagnostic,
+    EventLog,
+    Gateway,
+    Harness,
+    Org,
+    RetiredEffortWakes,
+    SubmissionSize,
+    Wakes
+  }
+
   alias Tightbeam.DB.Txn
   alias Tightbeam.{NoticeProgress, NoticeTransition}
 
@@ -290,13 +301,16 @@ defmodule Tightbeam.NoticeBatcher do
         Logger.warning("notice attachments omitted for malformed source #{source_wake_id}")
         []
 
-      {:error, _reason} ->
-        Logger.warning("notice attachments omitted for unreadable source #{source_wake_id}")
+      {:error, reason} ->
+        Logger.warning("notice attachments decode failed: #{attachment_decode_summary(reason)}")
         []
     end
   rescue
-    _error ->
-      Logger.warning("notice attachments omitted for unreadable source #{source_wake_id}")
+    error ->
+      Logger.warning(
+        "notice attachments decode failed: #{ErrorDiagnostic.safe_log_summary(error)}"
+      )
+
       []
   end
 
@@ -304,6 +318,15 @@ defmodule Tightbeam.NoticeBatcher do
     Logger.warning("notice attachments omitted for malformed source #{source_wake_id}")
     []
   end
+
+  defp attachment_decode_summary({kind, offset, _input})
+       when kind in [:invalid_byte, :unexpected_sequence] and is_integer(offset),
+       do: "#{kind} at byte #{offset}"
+
+  defp attachment_decode_summary({:unexpected_end, offset}) when is_integer(offset),
+    do: "unexpected_end at byte #{offset}"
+
+  defp attachment_decode_summary(_reason), do: "invalid JSON"
 
   @doc false
   def ensure_bootstrap_schema(db \\ Tightbeam.DB), do: DB.execute(db, @ddl)
@@ -555,7 +578,7 @@ defmodule Tightbeam.NoticeBatcher do
   rescue
     error ->
       Logger.warning(
-        "notice source #{source_wake_id} batch readdress unavailable: #{Exception.message(error)}"
+        "notice batch readdress unavailable: #{ErrorDiagnostic.safe_log_summary(error)}"
       )
 
       {:error, :batch_readdress_unavailable}
@@ -635,7 +658,8 @@ defmodule Tightbeam.NoticeBatcher do
                fn txn, result ->
                  Wakes.row_commit_in_txn(txn, [])
                  result
-               end
+               end,
+               data_kind: "row-commit-effects"
              ) do
           {:ok, {:deliveries, chunks, undeliverable_notices}} ->
             Enum.each(undeliverable_notices, fn {wake_id, source_recipient, notice} ->
@@ -675,7 +699,8 @@ defmodule Tightbeam.NoticeBatcher do
            fn txn, target ->
              Wakes.row_commit_in_txn(txn, [])
              target
-           end
+           end,
+           data_kind: "row-commit-effects"
          ) do
       {:ok, nil} ->
         {targets, deferred}
@@ -694,7 +719,10 @@ defmodule Tightbeam.NoticeBatcher do
         reason =
           if match?(%DB.Error{}, error), do: :persistence_refused, else: :recognition_failed
 
-        Logger.warning("notice source #{wake_id} preparation deferred: #{reason}")
+        Logger.warning(
+          "notice source #{wake_id} preparation deferred (#{reason}): #{ErrorDiagnostic.safe_log_summary(error)}"
+        )
+
         {targets, MapSet.put(deferred, wake_id)}
     end
   end
@@ -768,6 +796,10 @@ defmodule Tightbeam.NoticeBatcher do
          ) do
       {:canceled, {wake_id, notice}} ->
         {:undeliverable, wake_id, source.session_key, notice}
+
+      :unresolved ->
+        Logger.warning("notice source #{source.wake_id} cancellation failed: unresolved")
+        nil
 
       _ ->
         nil
@@ -873,7 +905,12 @@ defmodule Tightbeam.NoticeBatcher do
         :gone
     end
   rescue
-    _error -> :unresolved
+    error ->
+      Logger.warning(
+        "notice source recipient read failed: #{ErrorDiagnostic.safe_log_summary(error)}"
+      )
+
+      :unresolved
   end
 
   # A busy recipient's sources are left untouched until it can receive. For a
@@ -923,13 +960,25 @@ defmodule Tightbeam.NoticeBatcher do
       source
     rescue
       error ->
-        :ok = Txn.exec(txn, "ROLLBACK TO notice_source_prepare")
-        :ok = Txn.exec(txn, "RELEASE notice_source_prepare")
+        try do
+          :ok = Txn.exec(txn, "ROLLBACK TO notice_source_prepare")
+          :ok = Txn.exec(txn, "RELEASE notice_source_prepare")
+        rescue
+          cleanup_error ->
+            Logger.warning(
+              "notice source preparation cleanup failed: #{ErrorDiagnostic.safe_log_summary(cleanup_error)}. Source preparation failed: #{ErrorDiagnostic.safe_log_summary(error)}"
+            )
+
+            reraise cleanup_error, __STACKTRACE__
+        end
 
         reason =
           if match?(%DB.Error{}, error), do: :persistence_refused, else: :recognition_failed
 
-        Logger.warning("notice source #{wake_id} preparation deferred: #{reason}")
+        Logger.warning(
+          "notice source #{wake_id} preparation deferred (#{reason}): #{ErrorDiagnostic.safe_log_summary(error)}"
+        )
+
         nil
     end
   end

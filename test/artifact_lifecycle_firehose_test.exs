@@ -8,13 +8,13 @@ defmodule Tightbeam.ArtifactLifecycleFirehoseTest do
     db = :"artifact_al_db_#{System.unique_integer([:positive])}"
     start_supervised!({DB, path: ":memory:", name: db})
     :ok = Schema.ensure_all(db)
-    :ok = DB.execute(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('flynn',0,1)")
+    :ok = DB.execute(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('carla',0,1)")
 
     Org.create(db, %{
       session_key: "al_owner",
       display_name: "AL",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: Placement.local_host_name(),
       harness: "claude",
@@ -25,11 +25,11 @@ defmodule Tightbeam.ArtifactLifecycleFirehoseTest do
     :ok =
       DB.execute(
         db,
-        "INSERT INTO work_items(id,title,ownerUserId,createdByUser,createdAt) VALUES ('wi_al','AL','flynn','flynn',1)"
+        "INSERT INTO work_items(id,title,ownerUserId,createdByUser,createdAt) VALUES ('wi_al','AL','carla','carla',1)"
       )
 
     start_supervised!({Hub, name: Hub})
-    :ok = Hub.register(Hub, self(), %{mode: :all, db: db, user_id: "flynn", is_admin: false})
+    :ok = Hub.register(Hub, self(), %{mode: :all, db: db, user_id: "carla", is_admin: false})
 
     base =
       Path.join(System.tmp_dir!(), "artifact-al-review-#{System.unique_integer([:positive])}")
@@ -264,7 +264,7 @@ defmodule Tightbeam.ArtifactLifecycleFirehoseTest do
     assert Hub.sequence(Hub, self()) == 1
     assert_receive {:firehose_notice, %{"class" => "artifact.recorded"}}
 
-    :ok = Hub.register(Hub, self(), %{user_id: "flynn"})
+    :ok = Hub.register(Hub, self(), %{user_id: "carla"})
     :ok = Hub.delivered(Hub, self())
     retire_artifact_owner(ctx.db)
 

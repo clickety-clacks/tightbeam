@@ -47,8 +47,31 @@ pub enum TuneControl {
     Host(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CapacityAction {
+    Show {
+        account: Option<String>,
+        refresh: bool,
+    },
+    History {
+        account: String,
+    },
+    Forecast {
+        account: Option<String>,
+    },
+    Health,
+    Watch {
+        account: Option<String>,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
+    Capacity {
+        identity: Identity,
+        action: CapacityAction,
+        json: bool,
+    },
     Help,
     /// Help for one named command: `tightbeam assimilate --help`, `tightbeam help
     /// assimilate`. Printing the whole manual in answer to a question about one
@@ -380,6 +403,9 @@ pub enum Command {
         session_key: String,
         display_name: String,
     },
+    DecisionWatch {
+        owner: String,
+    },
     SessionConnect {
         identity: Identity,
         session_key: String,
@@ -632,6 +658,7 @@ pub enum Command {
     WorkItemClose {
         identity: Identity,
         work_item_id: String,
+        reason: Option<String>,
     },
     WorkItemFail {
         identity: Identity,
@@ -1223,6 +1250,19 @@ COMMANDS:
   session-rename --session <key> --display-name <label>
       Change a session's display name without changing its stable session key.
 
+  decision-watch --as-user <userId>
+
+  capacity [show] [--account <accountId>] [--refresh] [--json]
+      Show usage, reset times, reading freshness and subscription status.
+      Capacity reads require an administrator credential.
+      --refresh waits for a fresh reading subject to provider availability.
+      capacity history --account <accountId> [--json]
+      capacity forecast [--account <accountId>] [--json]
+      capacity health [--json]
+      capacity watch [--account <accountId>] [--json]
+      Watch prints an initial snapshot and live updates, then rebuilds after reconnect.
+      With --json, watch prints one JSON value per line.
+
   session-connect --session <sessionKey> [--as-user <userId> | --as-process <name>]
       Run the persistent NDJSON stdin/stdout connection for one selected session.
       Its initial snapshot includes existing wake prompts and delivery status.
@@ -1360,7 +1400,7 @@ COMMANDS:
       Shelve an unstaffed item (open → iceboxed). Requires zero open
       assignments; records the reason; work-item-reopen resumes it.
   work-item-reopen <workItemId>
-  work-item-close <workItemId>
+  work-item-close <workItemId> [--reason completed|canceled|superseded]
       Conclude an item (→ closed). Requires zero open assignments.
   work-item-fail <workItemId> [--reason <text>]
       Rule an item failed (→ failed). Requires zero open assignments.
@@ -1683,9 +1723,10 @@ COMMANDS:
       and reports the version each replaced copy was written for. Start a
       fresh agent session afterwards.
 
-DISCOVERY: the CLI walks up from cwd for .tightbeam-session first, then uses
-  TIGHTBEAM_URL + TIGHTBEAM_TOKEN, then
+DISCOVERY: explicit TIGHTBEAM_URL + TIGHTBEAM_TOKEN wins, then the CLI walks
+  up from cwd for .tightbeam-session, then uses
   <TIGHTBEAM_BASE_DIR|TIGHTBEAM_HOME|~/.tightbeam>/gateway.json.
+  TIGHTBEAM_SESSION_DISCOVERY_ROOT bounds the session walk to that directory.
 
 DURATIONS (for --after and --fallback-after): <n>ms | <n>s | <n>m | <n>h
   (e.g. 30s, 5m, 2h).
@@ -1915,7 +1956,11 @@ fn split_args_with(args: Vec<String>, presence: &dyn Fn(&str, &str) -> Option<bo
             let described = positional
                 .first()
                 .and_then(|verb: &String| presence(verb, name));
-            if described.unwrap_or_else(|| BOOLEAN_FLAGS.contains(&name)) {
+            if described.unwrap_or_else(|| {
+                BOOLEAN_FLAGS.contains(&name)
+                    || (name == "refresh"
+                        && positional.first().is_some_and(|verb| verb == "capacity"))
+            }) {
                 if flags.insert(name.to_owned(), String::new()).is_some() {
                     duplicates.insert(name.to_owned());
                 }
@@ -3953,6 +3998,15 @@ fn parse_flags(
                     .ok_or("--display-name is required")?,
             })
         }
+        "decision-watch" => {
+            let usage = "usage: tightbeam decision-watch --as-user <userId>";
+            if parsed.positional.len() != 1 || flags.len() != 1 {
+                return Err(usage.to_owned());
+            }
+            let owner = nonempty(flags, "as-user").ok_or_else(|| usage.to_owned())?;
+            Ok(Command::DecisionWatch { owner })
+        }
+        "capacity" => parse_capacity(&parsed),
         "session-connect" => {
             let usage = "usage: tightbeam session-connect --session <sessionKey> [--as-user <userId> | --as-process <name>]";
             if parsed.positional.len() != 1
@@ -4897,12 +4951,20 @@ fn parse_flags(
             })
         }
         "work-item-close" => {
-            if parsed.positional.len() != 2 {
-                return Err("usage: tightbeam work-item-close <workItemId>".to_owned());
+            let reason = flags.get("reason");
+            if parsed.positional.len() != 2
+                || parsed.missing_values.contains("reason")
+                || parsed.duplicates.contains("reason")
+                || reason.is_some_and(|value| {
+                    !matches!(value.as_str(), "completed" | "canceled" | "superseded")
+                })
+            {
+                return Err("usage: tightbeam work-item-close <workItemId> [--reason completed|canceled|superseded]".to_owned());
             }
             Ok(Command::WorkItemClose {
                 identity: identity(flags)?,
                 work_item_id: parsed.positional[1].clone(),
+                reason: reason.cloned(),
             })
         }
         "work-item-fail" => {
@@ -5289,6 +5351,54 @@ fn parse_flags(
             "unknown command: {unknown} — run 'tightbeam help' for usage."
         )),
     }
+}
+
+fn capacity_identity(parsed: &Flags, allowed: &[&str]) -> Result<Identity, String> {
+    closed_command_flags("capacity", &parsed.flags, allowed)?;
+    if parsed.flags.contains_key("as") {
+        return Err("capacity reads accept --as-user or --as-process".into());
+    }
+    if !parsed.duplicates.is_empty() {
+        return Err("capacity does not accept repeated options".into());
+    }
+    for flag in ["account", "as-user", "as-process"] {
+        if let Some(value) = parsed.flags.get(flag) {
+            if value.trim().is_empty() || value.starts_with("--") {
+                return Err(format!("--{flag} requires a value"));
+            }
+        }
+    }
+    identity(&parsed.flags)
+}
+
+fn parse_capacity(parsed: &Flags) -> Result<Command, String> {
+    let flags = &parsed.flags;
+    let account = nonempty(flags, "account");
+    let args: Vec<_> = parsed.positional[1..].iter().map(String::as_str).collect();
+    let (action, allowed): (_, &[_]) = match args.as_slice() {
+        [] | ["show"] => (
+            CapacityAction::Show {
+                account,
+                refresh: flags.contains_key("refresh"),
+            },
+            &["account", "refresh", "json"],
+        ),
+        ["history"] => (
+            CapacityAction::History {
+                account: account.ok_or("capacity history requires --account")?,
+            },
+            &["account", "json"],
+        ),
+        ["forecast"] => (CapacityAction::Forecast { account }, &["account", "json"]),
+        ["health"] => (CapacityAction::Health, &["json"]),
+        ["watch"] => (CapacityAction::Watch { account }, &["account", "json"]),
+        _ => return Err("usage: tightbeam help capacity".into()),
+    };
+    Ok(Command::Capacity {
+        identity: capacity_identity(parsed, allowed)?,
+        action,
+        json: flags.contains_key("json"),
+    })
 }
 
 fn parse_host_env_set(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
@@ -6110,13 +6220,13 @@ mod tests {
                 "--reason",
                 "replace the stale turn",
                 "--as-user",
-                "mike",
+                "nora",
             ])),
             Ok(Command::AssignmentStopTurn {
                 identity: Identity::User(user_id),
                 assignment_id,
                 reason,
-            }) if user_id == "mike"
+            }) if user_id == "nora"
                 && assignment_id == "asg_test"
                 && reason == "replace the stale turn"
         ));
@@ -7405,7 +7515,7 @@ mod tests {
                 "--detail",
                 "channel=!a:x",
                 "--detail",
-                "who=@mike:x",
+                "who=@nora:x",
                 "--detail",
                 "text=a=b",
             ])),
@@ -7415,7 +7525,7 @@ mod tests {
                 key: "event-id".to_owned(),
                 details: vec![
                     "channel=!a:x".to_owned(),
-                    "who=@mike:x".to_owned(),
+                    "who=@nora:x".to_owned(),
                     "text=a=b".to_owned(),
                 ],
             })
@@ -7431,7 +7541,7 @@ mod tests {
                 "--where",
                 "channel=!b:x",
                 "--where",
-                "who=@mike:x",
+                "who=@nora:x",
             ])),
             Ok(Command::SentinelSubscribe {
                 mode: "standing".to_owned(),
@@ -7441,7 +7551,7 @@ mod tests {
                 where_values: vec![
                     "channel=!a:x".to_owned(),
                     "channel=!b:x".to_owned(),
-                    "who=@mike:x".to_owned(),
+                    "who=@nora:x".to_owned(),
                 ],
             })
         );
@@ -7819,10 +7929,10 @@ mod tests {
                     "--effort",
                     "high",
                     "--as-user",
-                    "mike",
+                    "nora",
                 ]),
                 serde_json::json!({
-                    "asUser": "mike",
+                    "asUser": "nora",
                     "verb": "tune",
                     "sessionKey": "agent:coder:x s_1",
                     "params": {
@@ -8263,12 +8373,12 @@ mod tests {
             "--key",
             "one",
             "--as-user",
-            "mike",
+            "nora",
         ];
         assert_eq!(
             parse(strings(&argv)),
             Ok(Command::SettleTurn {
-                identity: Identity::User("mike".to_owned()),
+                identity: Identity::User("nora".to_owned()),
                 session_key: "k1".to_owned(),
                 turn_seq: "7".to_owned(),
                 outcome: "cancel".to_owned(),
@@ -8299,7 +8409,7 @@ mod tests {
 
     #[test]
     fn session_connect_accepts_a_quoted_full_session_key_with_the_internal_space() {
-        let session_key = "agent:main:clawline:mike:main s_c55fd592";
+        let session_key = "agent:main:clawline:nora:main s_c55fd592";
 
         assert_eq!(
             parse(strings(&[
@@ -8379,6 +8489,73 @@ mod tests {
     }
 
     #[test]
+    fn work_item_close_rejects_invalid_or_missing_reason() {
+        for argv in [
+            vec!["work-item-close", "wi_1", "--reason"],
+            vec!["work-item-close", "wi_1", "--reason", "failed"],
+            vec![
+                "work-item-close",
+                "wi_1",
+                "--reason",
+                "completed",
+                "--reason",
+                "canceled",
+            ],
+        ] {
+            assert!(parse(strings(&argv)).is_err());
+        }
+    }
+
+    #[test]
+    fn capacity_grammar_rejects_invalid_options() {
+        assert_eq!(
+            parse(strings(&[
+                "capacity",
+                "--refresh",
+                "--account",
+                "acct_example",
+                "--json",
+                "--as-user",
+                "operator"
+            ])),
+            Ok(Command::Capacity {
+                identity: Identity::User("operator".into()),
+                action: CapacityAction::Show {
+                    account: Some("acct_example".into()),
+                    refresh: true
+                },
+                json: true,
+            })
+        );
+        for args in [
+            &["capacity", "history"][..],
+            &["capacity", "watch", "--refresh"],
+            &["capacity", "health", "--account", "acct_example"],
+            &["capacity", "show", "--account", "--json"],
+            &["capacity", "show", "--json", "--json"],
+            &["capacity", "show", "--as", "operator"],
+        ] {
+            assert!(parse(strings(args)).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn capacity_help_lists_supported_operations() {
+        let capacity = render_command_help(None, "capacity").unwrap();
+        for action in [
+            "show",
+            "history",
+            "forecast",
+            "health",
+            "watch",
+            "--refresh",
+            "--json",
+        ] {
+            assert!(capacity.contains(action), "{capacity}");
+        }
+    }
+
+    #[test]
     fn help_enumerates_exactly_cli_surface_v1() {
         let help = render_help(Some(&crate::harnesses::catalog().unwrap()));
         assert!(
@@ -8411,6 +8588,7 @@ mod tests {
         assert_eq!(
             headings,
             [
+                "capacity",
                 "ask",
                 "answer",
                 "return",
@@ -8437,6 +8615,7 @@ mod tests {
                 "config",
                 "decision-request",
                 "decision-requests",
+                "decision-watch",
                 "dispatch",
                 "setup",
                 "doctor",
@@ -10326,10 +10505,10 @@ mod tests {
                 "--rationale",
                 "dependency first",
                 "--as-user",
-                "mike",
+                "nora",
             ])),
             Ok(Command::OperatorRule {
-                identity: Identity::User("mike".to_owned()),
+                identity: Identity::User("nora".to_owned()),
                 request_id: "dr_1".to_owned(),
                 decision: None,
                 response: Some("ship after 013".to_owned()),

@@ -4,7 +4,7 @@ alias Tightbeam.Gateway
 Tightbeam.GuardGatewayFixture.run!(fn %{base: base, db: db, config: config} ->
   Tightbeam.TestCase.register_hosts(db, %{
     "already-assimilated" => %{
-      ssh: "clu@already-assimilated",
+      ssh: "dev@already-assimilated",
       base_dir: "/remote/tb",
       cli_bin: nil
     }

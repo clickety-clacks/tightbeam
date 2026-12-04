@@ -24,10 +24,10 @@ defmodule Tightbeam.WorkItemIndicatorsTest do
     :ok = Schema.ensure_all(db)
 
     {:paired, device} =
-      Devices.pair(db, %{device_id: "admin", claimed_name: "Flynn", platform: nil, model: nil})
+      Devices.pair(db, %{device_id: "admin", claimed_name: "Carla", platform: nil, model: nil})
 
-    holder = session(db, "flynn", "holder")
-    other = session(db, "flynn", "other")
+    holder = session(db, "carla", "holder")
+    other = session(db, "carla", "other")
     item = work_item(db, "First item")
 
     opts = [
@@ -71,8 +71,8 @@ defmodule Tightbeam.WorkItemIndicatorsTest do
   defp work_item(db, title) do
     WorkItems.__handle__(db, "work-item-create", %{
       verb: "work-item-create",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: nil,
       params: %{title: title}
     })
@@ -81,8 +81,8 @@ defmodule Tightbeam.WorkItemIndicatorsTest do
   defp open_card(db, holder, item_id) do
     Assignments.__handle__(db, "assign", %{
       verb: "assign",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: holder,
       target_role: nil,
       role_fallback: false,
@@ -104,7 +104,7 @@ defmodule Tightbeam.WorkItemIndicatorsTest do
         %{
           session_key: ctx.holder,
           creator_session_key: ctx.holder,
-          origin: "user:flynn",
+          origin: "user:carla",
           prompt: "Continue",
           due_at: System.system_time(:millisecond) + 60_000
         },
@@ -120,7 +120,7 @@ defmodule Tightbeam.WorkItemIndicatorsTest do
         """
         INSERT INTO decision_requests(id,kind,raiserId,raiserSessionKey,ownerUserId,assignmentId,
           raisedAt,actionKey,question,options,context,status)
-        VALUES (?1,'operator',?2,?3,'flynn',?4,5,?1,'SECRET QUESTION TEXT','[{"label":"yes"}]','{}','open')
+        VALUES (?1,'operator',?2,?3,'carla',?4,5,?1,'SECRET QUESTION TEXT','[{"label":"yes"}]','{}','open')
         """,
         [id, "session:" <> ctx.holder, ctx.holder, card_id]
       )
@@ -202,7 +202,7 @@ defmodule Tightbeam.WorkItemIndicatorsTest do
     page =
       read(
         ctx,
-        "workItemIds=#{ctx.item.id},#{bare.id},wi_missing&assignmentIds=#{card.id},#{loose.id},asg_missing&asUser=flynn",
+        "workItemIds=#{ctx.item.id},#{bare.id},wi_missing&assignmentIds=#{card.id},#{loose.id},asg_missing&asUser=carla",
         "tbc_indicators"
       )
 
@@ -243,7 +243,7 @@ defmodule Tightbeam.WorkItemIndicatorsTest do
 
     DB.query(
       ctx.db,
-      "UPDATE assignments SET state='closed',outcome='completed',closedAt=1,closedByUser='flynn',closingAttestId='att_x' WHERE id=?1",
+      "UPDATE assignments SET state='closed',outcome='completed',closedAt=1,closedByUser='carla',closingAttestId='att_x' WHERE id=?1",
       [ctx.card.id]
     )
   end
@@ -329,7 +329,7 @@ defmodule Tightbeam.WorkItemIndicatorsTest do
     response = get(ctx, "workItemIds=" <> ctx.item.id)
     refute response.resp_body =~ "SECRET"
     item = JSON.decode!(response.resp_body)["items"] |> hd()
-    assert item["waiting"]["userIds"] == ["flynn"]
+    assert item["waiting"]["userIds"] == ["carla"]
 
     assert item["questions"] == %{
              "count" => 1,
@@ -338,7 +338,7 @@ defmodule Tightbeam.WorkItemIndicatorsTest do
                %{
                  "id" => "dr_one",
                  "kind" => "operator",
-                 "userId" => "flynn",
+                 "userId" => "carla",
                  "assignmentId" => ctx.card.id,
                  "raisedAt" => 5
                }
@@ -355,7 +355,7 @@ defmodule Tightbeam.WorkItemIndicatorsTest do
         """
         INSERT INTO decision_requests(id,kind,raiserId,raiserSessionKey,ownerUserId,assignmentId,
           expecterSessionKey,expecterUserId,raisedAt,question,context,status)
-        VALUES ('dr_agent','agent',?1,?2,'flynn',?3,?4,'flynn',5,'Q','{}','open')
+        VALUES ('dr_agent','agent',?1,?2,'carla',?3,?4,'carla',5,'Q','{}','open')
         """,
         ["session:" <> ctx.holder, ctx.holder, ctx.card.id, ctx.other]
       )
@@ -376,7 +376,7 @@ defmodule Tightbeam.WorkItemIndicatorsTest do
         """
         INSERT INTO wakes(wakeId,sessionKey,origin,prompt,consumer,dueAt,state,createdAt,assignmentId,
           waitMode,predicate,resolverKind,resolverId,creatorSessionKey)
-        VALUES ('w_dep',?1,'user:flynn','x','prompt',?2,'pending',?3,?4,'dependency',?5,'decision_request','dr_dep',?1)
+        VALUES ('w_dep',?1,'user:carla','x','prompt',?2,'pending',?3,?4,'dependency',?5,'decision_request','dr_dep',?1)
         """,
         [
           ctx.holder,
@@ -401,7 +401,7 @@ defmodule Tightbeam.WorkItemIndicatorsTest do
       Ledger.enqueue(ctx.db, %{
         session_key: ctx.holder,
         message_id: "untied",
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "Work"
       })
 
@@ -450,7 +450,7 @@ defmodule Tightbeam.WorkItemIndicatorsTest do
     wake(ctx, %{assignment_id: ctx.card.id, condition_kind: "x", condition_scope: "y"})
 
     {:ok, _} =
-      DB.query(ctx.db, "UPDATE sessions SET ownerUserId='flynn' WHERE sessionKey=?1", [ctx.holder])
+      DB.query(ctx.db, "UPDATE sessions SET ownerUserId='carla' WHERE sessionKey=?1", [ctx.holder])
 
     principal = %{kind: "user", id: "outsider", is_admin: false}
 
@@ -465,7 +465,7 @@ defmodule Tightbeam.WorkItemIndicatorsTest do
       Ledger.enqueue(ctx.db, %{
         session_key: ctx.holder,
         message_id: "hidden",
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "Work"
       })
 
@@ -528,7 +528,7 @@ defmodule Tightbeam.WorkItemIndicatorsTest do
         ctx.db,
         """
         INSERT INTO turns(sessionKey,messageId,origin,prompt,status,createdAt,startedAt,endedAt)
-        SELECT ?1,'done_'||value,'user:flynn','x','delivered',1,1,2 FROM json_each(?2)
+        SELECT ?1,'done_'||value,'user:carla','x','delivered',1,1,2 FROM json_each(?2)
         """,
         [ctx.other, JSON.encode!(Enum.to_list(1..2000))]
       )
@@ -540,7 +540,7 @@ defmodule Tightbeam.WorkItemIndicatorsTest do
       Ledger.enqueue(ctx.db, %{
         session_key: ctx.other,
         message_id: "now",
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "Work"
       })
 

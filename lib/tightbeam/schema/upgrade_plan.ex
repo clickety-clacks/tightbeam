@@ -38,6 +38,7 @@ defmodule Tightbeam.Schema.UpgradePlan do
     pending_recognition: "0.1.9/pending-recognition-v1",
     pending_recognition_fact_wait: "0.1.15/pending-recognition-fact-wait-v1",
     pending_recognition_data_format: "pending-recognition-data-format/v1",
+    pending_recognition_failures: "pending-recognition-failures/v1",
     row_reaction_cancellation: "row-reaction-cancellation/v1",
     retirement_cancellation: "retirement-continuation-cancellation/v1"
   ]
@@ -90,6 +91,22 @@ defmodule Tightbeam.Schema.UpgradePlan do
                [marker]
              ) == [[1]]}
         end)
+
+      # The failure record is planned from the same state boot reads, so a
+      # shape boot refuses is refused here too.
+      liveness_markers =
+        if table_exists?(txn, "supervision_liveness_migrations"),
+          do:
+            Map.put(
+              liveness_markers,
+              :pending_recognition_failures,
+              Recognition.failure_record_state!(
+                txn,
+                Recognition.in_memory_owner?(db),
+                @liveness_markers[:pending_recognition_failures]
+              ) == :applied
+            ),
+          else: liveness_markers
 
       {:ok, toplines} = Tightbeam.Toplines.Schema.upgrade_shape(txn)
 
@@ -162,6 +179,7 @@ defmodule Tightbeam.Schema.UpgradePlan do
           {:marker, :pending_recognition},
           {:marker, :pending_recognition_fact_wait},
           {:marker, :pending_recognition_data_format},
+          {:marker, :pending_recognition_failures},
           {:marker, :effort_holder_activity_cancellation},
           {:marker, :row_reaction_cancellation}
         ])
@@ -205,7 +223,9 @@ defmodule Tightbeam.Schema.UpgradePlan do
             fn name ->
               List.wrap(stored_shape_step(snapshot, name, :current))
             end
-          ) ++ provider_accounts_step(snapshot.provider_accounts)
+          ) ++
+          provider_accounts_step(snapshot.provider_accounts) ++
+          List.wrap(stored_shape_step(snapshot, :work_item_close_reason, :current))
 
       {:ok, selected ++ last}
     else

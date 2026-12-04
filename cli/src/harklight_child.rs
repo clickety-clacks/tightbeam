@@ -34,7 +34,9 @@ pub fn run(args: &[String]) -> Result<i32, String> {
         lock_exclusive(lock.as_raw_fd())?;
         return Ok(0);
     }
-    if args[2] != "--" || args.len() < 4 {
+    let admit_before_start = args[2] == "--admit-before-start";
+    let separator = if admit_before_start { 3 } else { 2 };
+    if args.get(separator).map(String::as_str) != Some("--") || args.len() <= separator + 1 {
         return Err("expected command after --".into());
     }
 
@@ -82,10 +84,20 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     if stopped.load(Ordering::SeqCst) || input.revents & libc::POLLHUP != 0 {
         return Ok(0);
     }
+
+    // The caller registers the port after the lock is acquired. The Agent
+    // must not run until that caller accepts responsibility for the child.
+    if admit_before_start {
+        announce(b"TIGHTBEAM_CHILD_LOCKED\n").map_err(|error| error.to_string())?;
+        if !released.recv().unwrap_or(false) || stopped.load(Ordering::SeqCst) {
+            return Ok(0);
+        }
+    }
+
     let fd = lock.as_raw_fd();
-    let mut command = Command::new(&args[3]);
+    let mut command = Command::new(&args[separator + 1]);
     command
-        .args(&args[4..])
+        .args(&args[separator + 2..])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -102,10 +114,8 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     if stopped.load(Ordering::SeqCst) {
         let _ = child.kill();
     }
-    let ready = std::io::stdout()
-        .write_all(b"TIGHTBEAM_CHILD_READY\n")
-        .and_then(|_| std::io::stdout().flush());
-    if ready.is_err() || !released.recv().unwrap_or(false) {
+    let ready = announce(b"TIGHTBEAM_CHILD_READY\n");
+    if ready.is_err() || (!admit_before_start && !released.recv().unwrap_or(false)) {
         let _ = child.kill();
     }
     let mut errors = child.stderr.take().unwrap();
@@ -139,6 +149,12 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     } else {
         Ok(status.code().unwrap_or(1))
     }
+}
+
+fn announce(line: &[u8]) -> std::io::Result<()> {
+    let mut output = std::io::stdout().lock();
+    output.write_all(line)?;
+    output.flush()
 }
 
 fn lock_within_grace(fd: i32, stopped: &AtomicBool) -> Result<bool, String> {

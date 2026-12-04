@@ -7,36 +7,11 @@ defmodule Tightbeam.Firehose.Publisher do
   alias Tightbeam.Firehose.{Hub, Registry}
   alias Tightbeam.StateResources
 
-  @state_verbs %{
-    "work-item-create" => {"work_item.created", &StateResources.work_item/1},
-    "work-item-update" => {"work_item.updated", &StateResources.work_item/1},
-    "work-item-icebox" => {"work_item.iceboxed", &StateResources.work_item/1},
-    "work-item-reopen" => {"work_item.reopened", &StateResources.work_item/1},
-    "work-item-close" => {"work_item.closed", &StateResources.work_item/1},
-    "work-item-fail" => {"work_item.failed", &StateResources.work_item/1},
-    "assign" => {"assignment.opened", &StateResources.assignment/1},
-    "dispatch" => {"assignment.opened", &StateResources.assignment/1},
-    "revoke-assignment" => {"assignment.closed", &StateResources.assignment/1},
-    "reopen-assignment" => {"assignment.reopened", &StateResources.assignment/1},
-    "attest" => {"attest.filed", &StateResources.attest/1},
-    "wake" => {"wake.scheduled", &StateResources.wake/1},
-    "condition" => {"condition_fact.filed", &StateResources.condition_fact/1},
-    "artifact-record" => {"artifact.recorded", &StateResources.artifact/1},
-    "operator-ask" => {"decision_request.opened", &StateResources.decision_request/1},
-    "operator-rule" => {"decision_request.ruled", &StateResources.decision_request/1},
-    "operator-withdraw" => {"decision_request.withdrawn", &StateResources.decision_request/1},
-    "approve-device" => {"device.approved", &StateResources.device/1},
-    "deny-device" => {"device.denied", &StateResources.device/1},
-    "revoke-device" => {"device.revoked", &StateResources.device/1},
-    "role-create" => {"role.created", &StateResources.role/1},
-    "role-bind" => {"role.bound", &StateResources.role/1},
-    "role-rm" => {"role.removed", &StateResources.role/1},
-    "spawn" => {"session.spawned", &StateResources.session/1},
-    "add-user" => {"user.added", &StateResources.user/1},
-    "read-marker-set" => {"read_marker.updated", &StateResources.read_marker/1},
-    "read-marker-clear" => {"read_marker.updated", &StateResources.read_marker/1},
-    "critical" => {"critical_lease.updated", &StateResources.critical_state/1}
-  }
+  # Each publishing verb's class and serializer, derived from the state
+  # resource declaration (priv/state_resources.json).
+  @state_verbs Map.new(Tightbeam.StateResourceContract.state_verbs(), fn {verb, {class, name}} ->
+                 {verb, {class, Function.capture(StateResources, name, 1)}}
+               end)
 
   @transactional_verbs MapSet.new(
                          ~w(ask answer return work-item-create work-item-handoff work-item-update work-item-icebox work-item-reopen work-item-close work-item-fail assign dispatch attest revoke-assignment reopen-assignment wake condition artifact-record read-marker-set read-marker-clear critical role-create role-bind role-rm spawn retire operator-ask operator-rule operator-withdraw rule withdraw approve-device deny-device revoke-device add-user promote-user config host-env-set host-env-unset register-host identity-edit identity-relearn learn unlearn kungfu-scaffold)
@@ -60,11 +35,42 @@ defmodule Tightbeam.Firehose.Publisher do
       rescue
         error -> state_notice_unavailable(call, inspect(error.__struct__))
       catch
-        :exit, _reason -> state_notice_unavailable(call, "exit")
+        :exit, reason -> state_notice_unavailable(call, "exit:" <> exit_cause(reason))
       end
 
     Hub.publish_all(hub(call), notices)
   end
+
+  # The OTP cause of an exit, without the call it interrupted: a GenServer
+  # call's exit wraps its cause with the call tuple, which carries arguments.
+  defp exit_cause({reason, {module, function, args}})
+       when is_atom(module) and is_atom(function) and is_list(args),
+       do: exit_cause(reason)
+
+  defp exit_cause({:shutdown, _detail}), do: "shutdown"
+
+  # A callback that raised exits with its exception and stacktrace.
+  defp exit_cause({%{__exception__: true} = exception, stacktrace}) when is_list(stacktrace),
+    do: exception_name(exception)
+
+  defp exit_cause(%{__exception__: true} = exception), do: exception_name(exception)
+
+  # Only the standard OTP causes are named; an application's own atom is not.
+  defp exit_cause(reason)
+       when reason in [:noproc, :timeout, :normal, :shutdown, :killed, :nodedown],
+       do: Atom.to_string(reason)
+
+  defp exit_cause(_reason), do: "other"
+
+  # Named only when the struct is a loaded exception module; a map can claim
+  # any __struct__.
+  defp exception_name(%{__struct__: module}) when is_atom(module) do
+    if Code.ensure_loaded?(module) and function_exported?(module, :exception, 1),
+      do: inspect(module),
+      else: "other"
+  end
+
+  defp exception_name(_term), do: "other"
 
   defp state_notice_unavailable(call, failure) do
     Logger.warning(

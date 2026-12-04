@@ -96,7 +96,8 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
              # Filing is committed before any elected rule evaluates its consequence.
              Wakes.row_commit_in_txn(txn, [])
              due_at
-           end
+           end,
+           data_kind: "row-commit-effects"
          ) do
       {:ok, due_at} -> due_at
       {:error, error} -> raise error

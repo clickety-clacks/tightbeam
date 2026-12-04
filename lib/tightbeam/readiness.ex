@@ -9,7 +9,7 @@ defmodule Tightbeam.Readiness do
   past ABOVE that line, so the closing statement was the only one that read like
   a verdict and it was the wrong one.
 
-  Serving with nothing configured stays correct (Flynn: "if it can run at all").
+  Serving with nothing configured stays correct (the operator: "if it can run at all").
   This does not refuse a boot, gate anything, or return a status. It only makes
   the closing statement true.
 
@@ -198,8 +198,8 @@ defmodule Tightbeam.Readiness do
   defp adapter_path(Tightbeam.Harness.Cursor, _config),
     do: Tightbeam.Harness.Cursor.adapter_path()
 
-  defp adapter_path(Tightbeam.Harness.Antigravity, _config),
-    do: Application.get_env(:tightbeam, :antigravity_cli, "")
+  defp adapter_path(Tightbeam.Harness.Antigravity, config),
+    do: Tightbeam.Harness.Antigravity.binary_path(config.base_dir)
 
   defp adapter_path(Tightbeam.Harness.Claude, config) do
     %{host_config: %{base_dir: config.base_dir}}
