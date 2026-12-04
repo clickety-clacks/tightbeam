@@ -174,14 +174,21 @@ defmodule OnboardWireRuntime do
       end
 
       native_shared_login(config, db, base)
+    end)
+  end
+
+  def run_managed do
+    for app <- [:bandit, :inets], do: {:ok, _} = Application.ensure_all_started(app)
+
+    Tightbeam.GuardGatewayFixture.run!(fn %{db: db, config: config, base: base} ->
+      Devices.add_user(db, "synthetic-admin", true)
+      Rules.load!(Path.join(base, "no-rules"), Map.keys(Gateway.handlers(config)))
+      install_fake_claude!(base)
       managed_logins(config, db, base)
     end)
   end
 
-  defp native_shared_login(config, db, base) do
-    alias Tightbeam.{Homes, Placement, TerminalCredentialFailure}
-
-    machine = Placement.local_host_name()
+  defp install_fake_claude!(base) do
     bin = Path.join(base, "bin")
     File.mkdir_p!(bin)
     fake_claude = Path.join(bin, "claude")
@@ -205,7 +212,15 @@ defmodule OnboardWireRuntime do
     """)
 
     File.chmod!(fake_claude, 0o700)
-    path = bin <> ":" <> System.fetch_env!("PATH")
+    fake_claude
+  end
+
+  defp native_shared_login(config, db, base) do
+    alias Tightbeam.{Homes, Placement, TerminalCredentialFailure}
+
+    machine = Placement.local_host_name()
+    fake_claude = install_fake_claude!(base)
+    path = Path.dirname(fake_claude) <> ":" <> System.fetch_env!("PATH")
     operator_path = Path.join(base, "fixture-bin") <> ":" <> path
     run = fn [command | args] -> System.cmd(command, args, env: [{"PATH", path}]) end
 
@@ -414,6 +429,12 @@ defmodule OnboardWireRuntime do
 
           {provider, harness, first, second}
         end
+
+      assert {:ok, [["claude", 2], ["codex", 2]]} =
+               DB.query(
+                 db,
+                 "SELECT harness,count(*) FROM provider_accounts WHERE loginState='signed_in' GROUP BY harness ORDER BY harness"
+               )
 
       assert {:ok, [[0]]} = DB.query(db, "SELECT count(*) FROM account_writer_leases")
       quota_turns(config, machine, accounts, port)
@@ -802,5 +823,13 @@ defmodule OnboardWireRuntime do
   end
 end
 
-OnboardWireRuntime.run()
-IO.puts("onboard-wire-supported-unsupported-actor: ok")
+case System.argv() do
+  [payload, base, "managed"] ->
+    System.argv([payload, base])
+    OnboardWireRuntime.run_managed()
+    IO.puts("onboard-wire-managed-accounts: ok")
+
+  [_payload, _base] ->
+    OnboardWireRuntime.run()
+    IO.puts("onboard-wire-supported-unsupported-actor: ok")
+end
