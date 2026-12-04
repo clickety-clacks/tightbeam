@@ -780,10 +780,10 @@ defmodule Tightbeam.EscalationDeliveryFixture do
              # attachments through the transaction that admits its prompt and turn.
              {"lib/tightbeam/delivery.ex", "Delivery.deliver_prompt_in_txn/5",
               "deliver_waiting_human_post_in_txn/6"} => 1,
-             {"lib/tightbeam/assignments.ex", "Gateway.deliver_prompt_in_txn/5",
+             {"lib/tightbeam/assignments.ex", "Delivery.deliver_prompt_in_txn/5",
               "open_dispatch_result/2"} => 1,
-             {"lib/tightbeam/wakes.ex", "Gateway.deliver_prompt_in_txn/5", "fire_in_txn/3"} => 1,
-             {"lib/tightbeam/wakes.ex", "Gateway.deliver_prompt_in_txn/5",
+             {"lib/tightbeam/wakes.ex", "Delivery.deliver_prompt_in_txn/5", "fire_in_txn/3"} => 1,
+             {"lib/tightbeam/wakes.ex", "Delivery.deliver_prompt_in_txn/5",
               "deliver_wait_in_txn/3"} => 1,
              {"lib/tightbeam/gateway.ex", "Gateway.deliver_prompt_in_txn/5", "deliver_prompt/4"} =>
                1,
@@ -791,11 +791,11 @@ defmodule Tightbeam.EscalationDeliveryFixture do
              # appending the echo. Message enqueue then reaches this one turn sink.
              {"lib/tightbeam/delivery.ex", "Ledger.enqueue_in_txn/2", "enqueue_message_in_txn/9"} =>
                1,
-             {"lib/tightbeam/harness_health.ex", "Gateway.deliver_prompt_in_txn/5",
+             {"lib/tightbeam/harness_health.ex", "Delivery.deliver_prompt_in_txn/5",
               "incident_notice_in_txn/4"} => 1,
              # One concrete-session snapshot admits its carrier and actual turn
              # together; the inventory still rejects any additional turn sink.
-             {"lib/tightbeam/notice_batcher.ex", "Gateway.deliver_prompt_in_txn/5",
+             {"lib/tightbeam/notice_batcher.ex", "Delivery.deliver_prompt_in_txn/5",
               "admit_session_chunk_in_txn/6"} => 1,
              {"lib/tightbeam/wakes.ex", "Ledger.enqueue_in_txn/2",
               "redeliver_health_source_in_txn/3"} => 1,
