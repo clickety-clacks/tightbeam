@@ -258,6 +258,7 @@ pub enum Command {
     HarklightBriefingsCatchup {
         identity: Identity,
         limit: Option<u32>,
+        rule: Option<String>,
     },
     HarklightRevise {
         identity: Identity,
@@ -1187,7 +1188,7 @@ COMMANDS:
       Use blocker when the recipient must act before work can continue, or success when work finished,
       shipped, or otherwise succeeded.
       A decision request id durably associates the send with its originating briefing.
-  harklight-briefings-catchup [--limit <count>]
+  harklight-briefings-catchup [--limit <count>] [--rule <name>]
       Reconcile all of your open decision requests, stage every disposition, and
       admit at most the requested number of uncovered briefings (default: stage only).
   artifact-content-fetch <artifactId>
@@ -4281,13 +4282,14 @@ fn parse_flags(
         }
         "harklight-briefings-catchup" => {
             if parsed.positional.len() != 1
-                || flags
-                    .keys()
-                    .any(|flag| !matches!(flag.as_str(), "as" | "as-user" | "as-process" | "limit"))
+                || flags.keys().any(|flag| {
+                    !matches!(flag.as_str(), "as" | "as-user" | "as-process" | "limit" | "rule")
+                })
                 || parsed.duplicates.contains("limit")
+                || parsed.duplicates.contains("rule")
             {
                 return Err(
-                    "usage: tightbeam harklight-briefings-catchup [--limit <count>]".to_owned(),
+                    "usage: tightbeam harklight-briefings-catchup [--limit <count>] [--rule <name>]".to_owned(),
                 );
             }
 
@@ -4302,6 +4304,7 @@ fn parse_flags(
             Ok(Command::HarklightBriefingsCatchup {
                 identity: identity(flags)?,
                 limit,
+                rule: nonempty(flags, "rule"),
             })
         }
         "decision-request" => {
@@ -6460,14 +6463,22 @@ mod tests {
             Ok(Command::HarklightBriefingsCatchup {
                 identity: Identity::Session,
                 limit: None,
+                rule: None,
             })
         );
 
         assert_eq!(
-            parse(strings(&["harklight-briefings-catchup", "--limit", "3"])),
+            parse(strings(&[
+                "harklight-briefings-catchup",
+                "--limit",
+                "3",
+                "--rule",
+                "record-briefing",
+            ])),
             Ok(Command::HarklightBriefingsCatchup {
                 identity: Identity::Session,
                 limit: Some(3),
+                rule: Some("record-briefing".into()),
             })
         );
 

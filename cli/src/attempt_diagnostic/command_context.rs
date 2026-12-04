@@ -645,6 +645,7 @@ mod tests {
         let command = Command::HarklightBriefingsCatchup {
             identity: Identity::Session,
             limit: Some(7),
+            rule: None,
         };
         let context = CommandContext::for_command(&command).unwrap();
         assert_eq!(

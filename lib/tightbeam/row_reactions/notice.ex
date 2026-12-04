@@ -22,11 +22,14 @@ defmodule Tightbeam.RowReactions.Notice do
   def operational_rule?(name, "running_turn"), do: name in @stretch_rules
   def operational_rule?(_name, _domain), do: false
 
+  def filing_event_id(request_id), do: "decision-request-filed:" <> request_id
+  def filing_wake_id(name, request_id), do: rule_wake_id([name, request_id])
+
   def schedule_filing_rule_in_txn(txn, request_id, rule_name, transition, input) do
-    wake_id = rule_wake_id([rule_name, request_id])
+    wake_id = filing_wake_id(rule_name, request_id)
 
     event = %{
-      "id" => "decision-request-filed:" <> request_id,
+      "id" => filing_event_id(request_id),
       "org" => transition.owner_user_id,
       "kind" => "decision_request_filing_notice",
       "at" => input.due_at,
