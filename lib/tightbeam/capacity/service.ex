@@ -5,6 +5,8 @@ defmodule Tightbeam.Capacity.Service do
   alias Tightbeam.Capacity.{Collector, ReadPolicy, Refresh, Store, View}
   alias Tightbeam.Harness.{CapacityProbe, Support}
 
+  @claude_provider to_string(Tightbeam.Harness.Claude.credential_provider())
+
   def start_link(config) do
     db = config.db
 
@@ -148,7 +150,7 @@ defmodule Tightbeam.Capacity.Service do
 
   defp maybe_renew_claude(
          %{provider_accounts_enabled: true} = config,
-         %{"provider" => "anthropic", "loginState" => "signed_in"} = account,
+         %{"provider" => @claude_provider, "loginState" => "signed_in"} = account,
          {:error, %{code: "CREDENTIAL_EXPIRED"}}
        ) do
     Credentials.with_idle_account_writer(config, account, fn %{target: target, home: home} ->

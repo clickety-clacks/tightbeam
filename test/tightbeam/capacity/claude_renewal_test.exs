@@ -159,7 +159,7 @@ defmodule Tightbeam.Capacity.ClaudeRenewalTest do
          db: ctx.db,
          base_dir: ctx.base_dir,
          provider_accounts_enabled: true,
-         sh_out: fn ["sh", "-c", command] ->
+         sh_out: fn ["sh", "-c", _redirect, "sh", "sh", "-c", command] ->
            send(test, {:read_only, command})
            before_read.()
            {~s({"error":{"code":"CREDENTIAL_EXPIRED"}}), 0}
