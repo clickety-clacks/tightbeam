@@ -486,6 +486,7 @@ defmodule Tightbeam.RowReactions.Snapshot do
       """
       SELECT sessionKey,ownerUserId FROM wakes
       WHERE conditionKind='escalation-ruled' AND conditionScope=?1
+        AND state IN ('pending','fired','canceled')
         AND origin='process:tightbeam' AND sessionKey IS NOT NULL
       ORDER BY rowid
       """,

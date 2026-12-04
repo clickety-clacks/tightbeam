@@ -3563,6 +3563,7 @@ defmodule Tightbeam.Escalation do
       """
       SELECT sessionKey FROM wakes
       WHERE conditionKind = 'escalation-ruled' AND conditionScope = ?1
+        AND state IN ('pending','fired','canceled')
         AND origin = 'process:tightbeam' AND targetRole IS NULL
       """,
       [request_id]
