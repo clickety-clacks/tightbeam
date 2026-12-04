@@ -33,9 +33,14 @@ defmodule Tightbeam.Recognition.Kind do
   @doc "The facts version this build writes."
   @callback version() :: pos_integer()
 
-  @doc "Facts owed for a committed result, or `:none` when nothing is owed."
+  @doc """
+  Facts owed for a committed result, or `:none` when nothing is owed. The
+  facts are written at the kind's `version/0` unless a version is given.
+  """
   @callback describe(result :: term(), transitions :: [map()]) ::
-              {:owe, source :: String.t(), facts :: map()} | :none
+              {:owe, source :: String.t(), facts :: map()}
+              | {:owe, source :: String.t(), facts :: map(), kind_version :: pos_integer()}
+              | :none
 
   @doc "Carry out the work for one stored row inside the settling transaction."
   @callback replay(Tightbeam.DB.Txn.t(), kind_version :: pos_integer(), facts :: map()) ::

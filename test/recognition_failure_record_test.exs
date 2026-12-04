@@ -360,6 +360,84 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
     refute log =~ secret
   end
 
+  describe "row-commit-effects rows that cannot carry out their work" do
+    defp insert_row(ctx, id, version, facts) do
+      payload =
+        JSON.encode!(%{
+          "kind" => "row-commit-effects",
+          "kindVersion" => version,
+          "source" => "fixture",
+          "facts" => facts
+        })
+
+      {:ok, _} =
+        DB.query(
+          ctx.db,
+          "INSERT INTO pending_recognition(id,version,payload,nextAt) VALUES(?1,2,?2,0)",
+          [id, {:blob, payload}]
+        )
+    end
+
+    test "a version-1 row keeps its handler, whatever else its facts carry", ctx do
+      insert_row(ctx, "v1-row", 1, %{
+        "transitions" => [],
+        "unbuildable" => %{"class" => "RuntimeError", "code" => "msg:0"}
+      })
+
+      retry_now(ctx)
+      assert {:ok, []} = DB.query(ctx.db, "SELECT id FROM pending_recognition")
+      assert failure(ctx, "v1-row") == []
+    end
+
+    test "a stored cause reaches diagnostics only as words the failure description writes",
+         ctx do
+      secret = @secret
+      digest = "msg:0123456789abcdef"
+
+      for {id, class, code} <- [
+            {"unknown-class", "Secret_#{String.replace(secret, "-", "_")}", digest},
+            {"unknown-code", "CaseClauseError", secret},
+            {"genuine", "CaseClauseError", digest},
+            # Known words in a sequence no writer produces.
+            {"invalid-sequence", "CaseClauseError", "constraint-unique:timeout:binary"},
+            # A fixed code with the tag of its cause, as the worker writes it.
+            {"compound", "CaseClauseError", "callback-exit:timeout"}
+          ] do
+        insert_row(ctx, id, 2, %{"unbuildable" => %{"class" => class, "code" => code}})
+      end
+
+      retry_now(ctx)
+
+      codes =
+        Map.new(~w(unknown-class unknown-code genuine invalid-sequence compound), fn id ->
+          [[1, "row-commit-effects", _source, "recognition", code]] = failure(ctx, id)
+          {id, code}
+        end)
+
+      assert codes == %{
+               "unknown-class" => "unbuildable:unknown:#{digest}",
+               "unknown-code" => "unbuildable:CaseClauseError",
+               "genuine" => "unbuildable:CaseClauseError:#{digest}",
+               "invalid-sequence" => "unbuildable:CaseClauseError",
+               "compound" => "unbuildable:CaseClauseError:callback-exit:timeout"
+             }
+
+      {:ok, rows} = DB.query(ctx.db, "SELECT * FROM pending_recognition_failures")
+      refute inspect(rows) =~ String.replace(secret, "-", "_")
+      refute inspect(rows) =~ secret
+      log = logged()
+      assert log =~ "code=unbuildable:CaseClauseError:callback-exit:timeout"
+
+      assert log =~ "code=unbuildable:CaseClauseError\n" or
+               log =~ "code=unbuildable:CaseClauseError "
+
+      refute log =~ "constraint-unique:timeout:binary"
+      refute inspect(rows) =~ "constraint-unique:timeout:binary"
+      refute log =~ secret
+      refute log =~ String.replace(secret, "-", "_")
+    end
+  end
+
   test "the failure record goes with its row", ctx do
     {:ok, _} = DB.query(ctx.db, "UPDATE recognition_script SET outcome='raise'")
     id = owe_data(ctx, "deleted")
