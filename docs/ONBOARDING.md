@@ -253,6 +253,21 @@ other shape before banking it and keeps the file at mode 0600.
 no credential-import verb, and copying a credential between machines is never
 correct.
 
+## Rechecking an existing Claude login
+
+The authenticated `onboard` API accepts `{"provider":"anthropic","phase":"recheck"}`
+(with an optional `machine`) to verify the existing banked credential without
+signing in again. This uses a read-only provider request, without launching an
+adapter or refreshing or replacing the credential. Subscription logins use the
+OAuth profile endpoint; API keys use the models endpoint.
+
+A successful check returns `{"ok":true,"provider":"anthropic","status":"verified"}`
+and clears a stale `present_but_unverified` marker. A rejected credential stays
+unverified with its failure visible. An unavailable provider also leaves it
+unverified so a later attempt can retry. Admission automatically rechecks this
+marker on the next credential check for a spawn or turn; ordinary status reads
+remain read-only. A missing credential still requires onboarding.
+
 ## Prerequisites and how they fail
 
 The harness CLI must be on the PATH of whoever actually invokes it, and that

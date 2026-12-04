@@ -291,6 +291,33 @@ defmodule Tightbeam.Harness.Claude do
     end
   end
 
+  @doc "Verify the banked login without starting or refreshing a Claude runtime."
+  def recheck_credential(target, home, :api_key, opts), do: api_key_live?(target, home, opts)
+
+  def recheck_credential(target, home, :subscription, opts) do
+    # The same read-only profile endpoint used by capacity-probe. Read the
+    # current access token in place; the serving harness remains its only writer.
+    script = """
+    const fs = require("node:fs");
+    let credential;
+    try { credential = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); }
+    catch { process.exit(1); }
+    const token = credential.claudeAiOauth && credential.claudeAiOauth.accessToken;
+    if (!token) process.exit(1);
+    fetch("https://api.anthropic.com/api/oauth/profile", {
+      headers: {Authorization: `Bearer ${token}`}
+    }).then(response => {
+      process.stdout.write(JSON.stringify({status: response.status}));
+    }).catch(() => { process.exitCode = 1; });
+    """
+
+    Support.credential_live_result(
+      target,
+      %{command: ["node", "--no-warnings", "-e", script, Path.join(home, @credential_file)]},
+      opts
+    )
+  end
+
   defp api_key_live?(target, home, opts) do
     script = """
     const fs = require("node:fs");

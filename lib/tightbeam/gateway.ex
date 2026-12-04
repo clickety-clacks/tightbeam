@@ -505,7 +505,10 @@ defmodule Tightbeam.Gateway do
           AdapterCoordinator.commit_credential_home(AdapterCoordinator, key, commit)
         end,
         park_edge: Tightbeam.CommandEdge.request_to(Tightbeam.AdapterCoordinator),
-        start: fn provider, kind -> start_provider_runtime(provider, kind, machine) end,
+        start: fn
+          :anthropic, kind -> Tightbeam.Credentials.verify_banked_claude(config, machine, kind)
+          provider, kind -> start_provider_runtime(provider, kind, machine)
+        end,
         resume: fn _provider -> :ok end,
         capture_sessions: fn provider ->
           capture_credential_sessions(db, provider, machine)
@@ -7354,6 +7357,21 @@ defmodule Tightbeam.Gateway do
 
       {provider, ceremony} ->
         case params[:phase] do
+          "recheck" when provider == :anthropic ->
+            machine = params[:machine] || Placement.local_host_name()
+
+            if Map.has_key?(Placement.hosts(config.base_dir, gateway_db(config)), machine) do
+              case Tightbeam.Credentials.recheck(provider, Tightbeam.Credentials.server(machine)) do
+                :ok ->
+                  %{ok: true, provider: provider, status: "verified"}
+
+                {:error, reason} ->
+                  onboard_failed(inspect(reason), reason, provider, machine, "recheck")
+              end
+            else
+              %{code: "unknown_host", message: "unknown onboarding machine #{machine}"}
+            end
+
           phase when phase in ["begin", "finish", "cancel"] ->
             onboard_result(config, call, provider, ceremony)
 
@@ -8026,7 +8044,9 @@ defmodule Tightbeam.Gateway do
 
   require Tightbeam.HolderProdConfig
 
-  defp config_result(config, db, %{params: %{setting: "account-switching", action: action} = params})
+  defp config_result(config, db, %{
+         params: %{setting: "account-switching", action: action} = params
+       })
        when action in ["get", "set"] do
     supported =
       Enum.map([:anthropic, :openai], &Tightbeam.Credentials.account_harness/1)
@@ -12644,7 +12664,7 @@ defmodule Tightbeam.Gateway do
 
     case GenServer.whereis(server) do
       nil -> {:needs_onboarding, :credential_server_unavailable}
-      _pid -> Tightbeam.Credentials.status(provider, server)
+      _pid -> Tightbeam.Credentials.admission_status(provider, server)
     end
   end
 
