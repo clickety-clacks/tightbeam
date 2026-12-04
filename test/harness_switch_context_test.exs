@@ -1,5 +1,6 @@
 defmodule Tightbeam.HarnessSwitchContextTest do
-  use ExUnit.Case, async: true
+  # These tests change application-wide catalog flags and start the named KnownModels worker.
+  use ExUnit.Case, async: false
 
   alias Tightbeam.{DB, HarnessHealth, HarnessProcess, HarnessSwitchContext}
 
