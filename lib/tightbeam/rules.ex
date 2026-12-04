@@ -1149,7 +1149,9 @@ defmodule Tightbeam.Rules do
     |> Enum.filter(fn rule ->
       verb in rule.verbs and "row-commit" in rule.edges and
         rule.effect in ["notice", "remedy"] and
-        row_domain_candidate?(rule, domain)
+        row_domain_candidate?(rule, domain) and
+        not (txn.settled_notice_occurrence? and rule.effect == "notice" and
+               Notice.compatibility_rule?(rule.name, call, domain))
     end)
     |> Enum.flat_map(fn rule ->
       try do

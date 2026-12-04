@@ -2623,13 +2623,12 @@ defmodule Tightbeam.RulesTest do
     [rule.notice]
     target_session = "#{holder.session_key}"
     prompt = "Queued turn observed."
-    idempotency_key = "current"
     """)
 
     Rules.load!(ctx.base_dir, Map.keys(ctx.handlers))
     :ok = Wakes.activate_wait_recognition(ctx.db)
 
-    {{:ok, seq}, {pending_id, _payload} = pending} =
+    {{:ok, seq}, {pending_id, payload} = pending} =
       commit_operational_notice(ctx.db, :retry, fn ->
         Ledger.enqueue(ctx.db, %{
           session_key: holder.session_key,
@@ -2643,9 +2642,7 @@ defmodule Tightbeam.RulesTest do
     assert {:ok, [[0]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM row_reaction_actions")
 
     finish_operational_follow_up(ctx.db, pending, "queued_turn", seq, nil, "queued")
-    wake_id = historical_review_wake_id(name, holder.session_key, "current")
-
-    assert %{wake_id: ^wake_id, due_at: due_at} = Wakes.get(ctx.db, wake_id)
+    assert [%{wake_id: wake_id, due_at: due_at} = wake] = Wakes.list_pending(ctx.db)
 
     query = """
     SELECT a.status,a.plan,a.result,e.event
@@ -2670,7 +2667,41 @@ defmodule Tightbeam.RulesTest do
 
     replay_operational_notice(ctx.db, pending, nil)
     assert DB.query(ctx.db, query) == recorded
-    assert notice_count(ctx.db, "remedy:#{name}") == 1
+    assert Wakes.list_pending(ctx.db) == [wake]
+
+    # The saved occurrence already has its full emission set. A newly
+    # matching family does not get to elect another notice from that source.
+    recipient = engineering_session(ctx.db, "later-notice-recipient", "carla")
+    original = File.read!(Path.join([ctx.base_dir, "identity", "rules", "rule.toml"]))
+
+    later =
+      original
+      |> String.replace(name, "observe-later-queue")
+      |> String.replace(holder.session_key, recipient.session_key)
+
+    put_raw(ctx, later, "later.toml")
+    Rules.load!(ctx.base_dir, Map.keys(ctx.handlers))
+
+    transitions =
+      payload
+      |> JSON.decode!()
+      |> get_in(["facts", "transitions"])
+      |> Tightbeam.Recognition.TransitionCodec.decode!()
+
+    assert {:ok, effects} =
+             DB.transaction(ctx.db, &Rules.row_commit_effects_in_txn(&1, transitions))
+
+    assert Enum.sort(for {:notice, rule, _, _} <- effects, do: rule.name) ==
+             Enum.sort([name, "observe-later-queue"])
+
+    replay_operational_notice(ctx.db, pending, nil)
+    assert DB.query(ctx.db, query) == recorded
+    assert Wakes.list_pending(ctx.db) == [wake]
+
+    refute Enum.any?(EventLog.lifecycle_events(ctx.db), fn event ->
+             event.kind == "rule_notice_failed" and
+               event.subject in [name, "observe-later-queue"]
+           end)
   end
 
   test "a filing fact selects its addressed principal and routes an exact request notice", ctx do

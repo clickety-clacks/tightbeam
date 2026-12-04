@@ -3023,7 +3023,10 @@ defmodule Tightbeam.Wakes do
       transitions
       |> Enum.with_index()
       |> Enum.flat_map(fn {transition, position} ->
-        txn
+        settled? =
+          Tightbeam.RowReactions.Notice.settled_occurrence?(txn, occurrence, position, transition)
+
+        %{txn | settled_notice_occurrence?: settled?}
         |> RuleRuntime.row_commit_effects_in_txn(transition)
         |> Enum.with_index(fn effect, slot -> {effect, position, slot} end)
       end)
@@ -3168,7 +3171,7 @@ defmodule Tightbeam.Wakes do
   end
 
   defp schedule_matched_rule_notice_in_txn(txn, :notice, name, call, resolved, input, occurrence) do
-    case filing_rule_notice_request_id(call) do
+    case Tightbeam.RowReactions.Notice.filing_rule_notice_request_id(call) do
       nil ->
         case Tightbeam.RowReactions.Notice.schedule_review_rule_in_txn(
                txn,
@@ -3194,18 +3197,6 @@ defmodule Tightbeam.Wakes do
         )
     end
   end
-
-  defp filing_rule_notice_request_id(%{
-         transition: %{
-           domain: "condition_fact",
-           bindings: %{conditionKind: "decision-request-filed", decisionRequestId: request_id}
-         },
-         params: %{decision_request_id: request_id}
-       })
-       when is_binary(request_id),
-       do: request_id
-
-  defp filing_rule_notice_request_id(_call), do: nil
 
   defp schedule_legacy_rule_notice_in_txn(txn, call, {name, resolved, input, occurrence}) do
     Tightbeam.RowReactions.Notice.schedule_compatibility_rule_in_txn(
