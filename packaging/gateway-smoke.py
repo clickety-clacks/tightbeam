@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check the exact packaged gateway using only its ordinary HTTP listener."""
 from pathlib import Path
+import errno
 import hashlib
 import json
 import os
@@ -436,9 +437,79 @@ def packaged_chat(gateway, root, env, port, lsof, log, expected, org_token):
         raise SmokeError("generated provider did not receive exactly the two Chat turns")
 
 
+def smoke_cleanup_details(root):
+    # Print relative names only. Escape control characters in directory entries
+    # and keep process command lines and absolute paths out of the CI log.
+    entries = sorted(
+        ascii(str((Path(parent) / name).relative_to(root)))
+        for parent, dirs, files in os.walk(root)
+        for name in dirs + files
+    )
+    try:
+        result = observe(["ps", "-axo", "pid=,ppid=,state=,command="])
+        result.check_returncode()
+        processes = {}
+        for line in result.stdout.splitlines():
+            pid, parent, state, *args = line.split(maxsplit=3)
+            processes[int(pid)] = (int(parent), state, args[0] if args else "")
+
+        children = {os.getpid()}
+        while True:
+            descendants = {pid for pid, (parent, _, _) in processes.items() if parent in children}
+            if descendants <= children:
+                break
+            children.update(descendants)
+        children.remove(os.getpid())
+        pids = sorted(
+            pid for pid, (_, state, args) in processes.items()
+            if not state.startswith("Z") and (pid in children or f"{root}/" in args)
+        )
+        process_detail = ", ".join(map(str, pids)) or "none observed"
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        process_detail = f"unavailable ({type(error).__name__})"
+    return f"leftover entries: {', '.join(entries) or 'none observed'}; child/scratch PIDs: {process_detail}"
+
+
+def remove_smoke_directory(directory):
+    # An exiting helper can create an entry after rmtree enumerates a
+    # directory. Give that writer time to exit, then remove the whole tree.
+    timeout = 5
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            directory.cleanup()
+            return
+        except OSError as error:
+            if error.errno != errno.ENOTEMPTY:
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                detail = smoke_cleanup_details(Path(directory.name))
+                raise SmokeError(
+                    f"remove smoke scratch: OSError [Errno {error.errno}] "
+                    f"{error.strerror} after {timeout} seconds ({detail})"
+                ) from error
+            time.sleep(min(0.25, remaining))
+
+
+@contextmanager
+def smoke_directory():
+    directory = tempfile.TemporaryDirectory(prefix="tightbeam-packaged-smoke-")
+    try:
+        yield Path(directory.name).resolve()
+    except BaseException:
+        try:
+            remove_smoke_directory(directory)
+        except Exception as error:
+            detail = str(error) if isinstance(error, SmokeError) else failure_message(error)
+            print(f"package smoke: cleanup also failed: {detail}", file=sys.stderr)
+        raise
+    else:
+        remove_smoke_directory(directory)
+
+
 def smoke(archive, lsof):
-    with tempfile.TemporaryDirectory(prefix="tightbeam-packaged-smoke-") as scratch:
-        root = Path(scratch).resolve()
+    with smoke_directory() as root:
         subprocess.run([sys.executable, str(Path(__file__).with_name("extract-payload.py")),
                         archive, str(root)], check=True, timeout=60)
         inventory_control(root)

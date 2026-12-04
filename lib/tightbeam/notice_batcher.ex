@@ -719,7 +719,10 @@ defmodule Tightbeam.NoticeBatcher do
         reason =
           if match?(%DB.Error{}, error), do: :persistence_refused, else: :recognition_failed
 
-        Logger.warning("notice source #{wake_id} preparation deferred: #{reason}")
+        Logger.warning(
+          "notice source #{wake_id} preparation deferred (#{reason}): #{ErrorDiagnostic.safe_log_summary(error)}"
+        )
+
         {targets, MapSet.put(deferred, wake_id)}
     end
   end
@@ -794,6 +797,10 @@ defmodule Tightbeam.NoticeBatcher do
       {:canceled, {wake_id, notice}} ->
         {:undeliverable, wake_id, source.session_key, notice}
 
+      :unresolved ->
+        Logger.warning("notice source #{source.wake_id} cancellation failed: unresolved")
+        nil
+
       _ ->
         nil
     end
@@ -803,7 +810,7 @@ defmodule Tightbeam.NoticeBatcher do
   # that recipient: its own session-addressed prompts, prompts for a role bound
   # to it, and role prompts whose role resolves to no active session (so they
   # are still disposed of promptly). A session-addressed prompt resolves only to
-  # its own stored session (Gateway.delivery_target/3), so prompts addressed to
+  # its own stored session (Tightbeam.Delivery.delivery_target/3), so prompts addressed to
   # other sessions can never belong to this recipient. Without this, every turn
   # end walked every prompt due anywhere in the org.
   @recipient_candidates_sql """
@@ -953,8 +960,17 @@ defmodule Tightbeam.NoticeBatcher do
       source
     rescue
       error ->
-        :ok = Txn.exec(txn, "ROLLBACK TO notice_source_prepare")
-        :ok = Txn.exec(txn, "RELEASE notice_source_prepare")
+        try do
+          :ok = Txn.exec(txn, "ROLLBACK TO notice_source_prepare")
+          :ok = Txn.exec(txn, "RELEASE notice_source_prepare")
+        rescue
+          cleanup_error ->
+            Logger.warning(
+              "notice source preparation cleanup failed: #{ErrorDiagnostic.safe_log_summary(cleanup_error)}. Source preparation failed: #{ErrorDiagnostic.safe_log_summary(error)}"
+            )
+
+            reraise cleanup_error, __STACKTRACE__
+        end
 
         reason =
           if match?(%DB.Error{}, error), do: :persistence_refused, else: :recognition_failed
@@ -1629,10 +1645,10 @@ defmodule Tightbeam.NoticeBatcher do
   end
 
   defp source_delivery_target(txn, %{target_role: role}) when is_binary(role),
-    do: Gateway.delivery_target(txn, nil, %{target_role: role})
+    do: Tightbeam.Delivery.delivery_target(txn, nil, %{target_role: role})
 
   defp source_delivery_target(txn, %{session_key: session_key} = wake),
-    do: Gateway.delivery_target(txn, session_key, wake)
+    do: Tightbeam.Delivery.delivery_target(txn, session_key, wake)
 
   defp recipient_lane(recipient) do
     target_role = recipient[:target_role]
@@ -1662,7 +1678,7 @@ defmodule Tightbeam.NoticeBatcher do
   defp recipient_running?(txn, session_key, target_role) do
     resolved =
       if is_binary(target_role) do
-        case Gateway.delivery_target(txn, nil, %{target_role: target_role}) do
+        case Tightbeam.Delivery.delivery_target(txn, nil, %{target_role: target_role}) do
           {key, _role, _fallback} -> key
           nil -> nil
         end
@@ -1708,7 +1724,7 @@ defmodule Tightbeam.NoticeBatcher do
   defp latest_turn_end(txn, session_key, target_role) do
     resolved =
       if is_binary(target_role) do
-        case Gateway.delivery_target(txn, nil, %{target_role: target_role}) do
+        case Tightbeam.Delivery.delivery_target(txn, nil, %{target_role: target_role}) do
           {key, _role, _fallback} -> key
           nil -> nil
         end
