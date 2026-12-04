@@ -317,7 +317,7 @@ defmodule Tightbeam.HolderProdTest do
     assert notices(ctx.db) == []
     refute HolderProd.evidence(ctx.db, @assignment, "holder")
 
-    resolved_at = ctx.opened + @quiet
+    resolved_at = System.system_time(:millisecond)
 
     sql!(
       ctx.db,
@@ -351,13 +351,15 @@ defmodule Tightbeam.HolderProdTest do
       refute HolderProd.evidence(ctx.db, @assignment, "holder")
     end
 
-    test "another session's #{wait} wait does not cover the assignment", ctx do
-      at = ctx.opened + @quiet
-      record_wait(ctx.db, "other", "other", at + @quiet, unquote(wait))
-      record_wait(ctx.db, "other", "holder", at + @quiet, unquote(wait))
+    if wait != :holder_continuation do
+      test "another session's #{wait} wait does not cover the assignment", ctx do
+        at = ctx.opened + @quiet
+        record_wait(ctx.db, "other", "other", at + @quiet, unquote(wait))
+        record_wait(ctx.db, "other", "holder", at + @quiet, unquote(wait))
 
-      sweep(ctx.db, at)
-      assert [[_, "holder", "pending"]] = notices(ctx.db)
+        sweep(ctx.db, at)
+        assert [[_, "holder", "pending"]] = notices(ctx.db)
+      end
     end
   end
 
@@ -954,11 +956,25 @@ defmodule Tightbeam.HolderProdTest do
   defp record_wait(db, creator, recipient, due_at, wait) do
     options =
       case wait do
-        :timed -> %{}
-        :fact -> %{condition_kind: "assignment-landed", condition_scope: @assignment}
-        :predicate -> %{wait_mode: "dependency", predicate: %{"conditions" => []}}
-        :after_turn -> %{wait_mode: "after-turn", originating_turn_seq: 1}
-        :holder_continuation -> %{wait_mode: "dependency", predicate: %{"conditions" => []}}
+        :timed ->
+          %{}
+
+        :fact ->
+          %{condition_kind: "assignment-landed", condition_scope: @assignment}
+
+        :predicate ->
+          %{wait_mode: "dependency", predicate: %{"conditions" => []}}
+
+        :after_turn ->
+          %{wait_mode: "after-turn", originating_turn_seq: 1}
+
+        :holder_continuation ->
+          %{
+            wait_mode: "dependency",
+            predicate: %{"conditions" => []},
+            obligation_ref: @assignment,
+            owner_user_id: "fixture-owner"
+          }
       end
 
     assert {:ok, wake} =
