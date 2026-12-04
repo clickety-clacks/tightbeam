@@ -285,6 +285,39 @@ defmodule Tightbeam.ProviderAccounts do
   end
 
   @doc false
+  def serving_route_matches_in_txn?(%Txn{} = txn, harness, host, nil, "shared", nil) do
+    Txn.q(
+      txn,
+      "SELECT 1 FROM account_serving WHERE harness = ?1 AND host = ?2",
+      [to_string(harness), host]
+    ) == []
+  end
+
+  def serving_route_matches_in_txn?(%Txn{} = txn, harness, host, account_id, slot, revision)
+      when is_binary(account_id) and is_binary(slot) and is_integer(revision) do
+    case Txn.q(
+           txn,
+           """
+           SELECT serving.accountId, serving.revision, account.slot,
+             account.loginState, account.enabled
+           FROM account_serving AS serving
+           JOIN provider_accounts AS account
+             ON account.harness = serving.harness
+             AND account.host = serving.host
+             AND account.id = serving.accountId
+           WHERE serving.harness = ?1 AND serving.host = ?2
+           """,
+           [to_string(harness), host]
+         ) do
+      [[^account_id, ^revision, ^slot, "signed_in", 1]] -> true
+      _ -> false
+    end
+  end
+
+  def serving_route_matches_in_txn?(_txn, _harness, _host, _account_id, _slot, _revision),
+    do: false
+
+  @doc false
   def ensure_pointer_schema(db) do
     DB.execute(db, """
     CREATE TABLE IF NOT EXISTS account_pointer_residency (
@@ -315,25 +348,37 @@ defmodule Tightbeam.ProviderAccounts do
 
   def record_pointer_account(db, session_key, harness_session_id, account_id) do
     case DB.transaction(db, fn txn ->
-           case Tightbeam.Org.current_pointer_snapshot_in_txn(txn, session_key) do
-             %{id: pointer_id, harness_session_id: ^harness_session_id} ->
-               Txn.q(
-                 txn,
-                 """
-                 INSERT INTO account_pointer_residency (pointerId, accountId) VALUES (?1, ?2)
-                 ON CONFLICT(pointerId) DO UPDATE SET accountId=excluded.accountId
-                 """,
-                 [pointer_id, account_id]
-               )
-
-               :ok
-
-             _ ->
-               {:error, :account_pointer_changed}
-           end
+           record_pointer_account_in_txn(txn, session_key, harness_session_id, account_id)
          end) do
       {:ok, result} -> result
       {:error, _} = error -> error
+    end
+  end
+
+  @doc false
+  def record_pointer_account_in_txn(_txn, _session_key, _harness_session_id, nil), do: :ok
+
+  def record_pointer_account_in_txn(
+        %Txn{} = txn,
+        session_key,
+        harness_session_id,
+        account_id
+      ) do
+    case Tightbeam.Org.current_pointer_snapshot_in_txn(txn, session_key) do
+      %{id: pointer_id, harness_session_id: ^harness_session_id} ->
+        Txn.q(
+          txn,
+          """
+          INSERT INTO account_pointer_residency (pointerId, accountId) VALUES (?1, ?2)
+          ON CONFLICT(pointerId) DO UPDATE SET accountId=excluded.accountId
+          """,
+          [pointer_id, account_id]
+        )
+
+        :ok
+
+      _ ->
+        {:error, :account_pointer_changed}
     end
   end
 

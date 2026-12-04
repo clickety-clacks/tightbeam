@@ -11065,6 +11065,26 @@ defmodule Tightbeam.GatewayTest do
     assert_receive {:switchable_models_read, "switchable-session"}
   end
 
+  test "flag-off canonical status preserves a nonresident session as not initialized", ctx do
+    Archetypes.load!(role_test_base("session-status-nonresident-switchable-models"))
+    Org.append_pointer(ctx.db, "k1", "not-resident-switchable-session", "created")
+
+    adapter =
+      start_supervised!(
+        {TuneAdapterStub,
+         {self(), resident: false, switchable_models: {:error, :session_not_initialized}}}
+      )
+
+    start_supervised!({CoordinatorStub, {adapter, self()}})
+
+    status = Gateway.session_status("k1", ctx.db)
+
+    assert status.switchableModels == %{status: "not_initialized", ids: []}
+    assert_receive {:ready_adapter_key, {:claude, "shared", "testhost"}}
+    assert_receive {:tune_residency_checked, "not-resident-switchable-session"}
+    refute_receive {:switchable_models_read, "not-resident-switchable-session"}
+  end
+
   test "named account discovery uses its ready adapter for both switchable model projections",
        ctx do
     host = Placement.local_host_name()
@@ -11143,6 +11163,203 @@ defmodule Tightbeam.GatewayTest do
     assert_receive {:ready_adapter_key, {:claude, ^account_id, ^host}}
     assert_receive {:switchable_models_read, "review-created"}
     refute_receive {:adapter_key, {:claude, ^account_id, ^host}}
+    refute_receive :discovery_prompt
+  end
+
+  test "ordinary status does not initialize a shared pointer for selected named account", ctx do
+    host = Placement.local_host_name()
+    base = role_test_base("ordinary-status-named-account")
+    learn_engineering_identity!(base)
+    ensure_provider_account_schema!(ctx.db)
+
+    session =
+      Org.create(ctx.db, %{
+        session_key: "ordinary-status-named-account",
+        owner_user_id: "discovery-test-user",
+        display_name: "ordinary-status-named-account",
+        origin: "user:discovery-test-user",
+        archetype: "agentic-engineering.coder",
+        host: host,
+        harness: "claude",
+        provider: "anthropic",
+        model: Model.new("fable")
+      })
+
+    start_lane!(ctx.db, session.session_key)
+
+    assert {:ok, :ok} =
+             Tightbeam.ProviderAccounts.record_existing_shared(
+               ctx.db,
+               host,
+               "anthropic",
+               "claude",
+               "subscription",
+               "signed_in",
+               "ok",
+               System.system_time(:millisecond)
+             )
+
+    shared_account_id = Tightbeam.ProviderAccounts.shared_id(ctx.db, "claude", host)
+
+    named_account_id =
+      select_named_provider_account!(
+        ctx.db,
+        host,
+        "claude",
+        "anthropic",
+        "Named status account",
+        1
+      )
+
+    assert shared_account_id != named_account_id
+
+    assert %{"accountId" => ^named_account_id} =
+             Tightbeam.ProviderAccounts.serving(ctx.db, "claude", host)
+
+    shared_adapter =
+      start_supervised!(
+        {TuneAdapterStub, {self(), resident: true}},
+        id: :ordinary_status_shared_adapter
+      )
+
+    named_adapter =
+      start_supervised!(
+        {TuneAdapterStub,
+         {self(),
+          resident: true,
+          advertised_model_ids: {:ok, ["named-b-only"]},
+          switchable_models: {:ok, [Model.new("named-b-only")]}}},
+        id: :ordinary_status_named_adapter
+      )
+
+    start_supervised!(
+      {CoordinatorStub,
+       {fn
+          {:claude, "shared", ^host} -> {:ok, shared_adapter, 1}
+          {:claude, ^named_account_id, ^host} -> {:ok, named_adapter, 2}
+          _other -> {:error, :adapter_not_ready}
+        end, self()}}
+    )
+
+    config = account_discovery_config(base, ctx.db)
+
+    status =
+      Gateway.session_status_readers(ctx.db, config).session_status.(session.session_key)
+
+    assert status.switchableModels == %{status: "not_initialized", ids: []}
+    assert is_nil(Org.current_pointer(ctx.db, session.session_key))
+    assert is_nil(Tightbeam.ProviderAccounts.pointer_account(ctx.db, session.session_key))
+    refute_receive :discovery_session_new
+    refute_receive :discovery_prompt
+    refute_receive {:adapter_key, {:claude, "shared", ^host}}
+    refute_receive {:ready_adapter_key, {:claude, "shared", ^host}}
+  end
+
+  test "discovery closes a new ACP session if serving account changes before pointer append",
+       ctx do
+    host = Placement.local_host_name()
+    base = role_test_base("discovery-account-change-during-new")
+    learn_engineering_identity!(base)
+    ensure_provider_account_schema!(ctx.db)
+
+    session =
+      Org.create(ctx.db, %{
+        session_key: "discovery-account-change-during-new",
+        owner_user_id: "discovery-test-user",
+        display_name: "discovery-account-change-during-new",
+        origin: "user:discovery-test-user",
+        archetype: "agentic-engineering.coder",
+        host: host,
+        harness: "claude",
+        provider: "anthropic",
+        model: Model.new("fable")
+      })
+
+    start_lane!(ctx.db, session.session_key)
+
+    account_a =
+      select_named_provider_account!(
+        ctx.db,
+        host,
+        "claude",
+        "anthropic",
+        "Named A",
+        0
+      )
+
+    account_b =
+      select_named_provider_account!(
+        ctx.db,
+        host,
+        "claude",
+        "anthropic",
+        "Named B",
+        1
+      )
+
+    assert %{"revision" => selected_b_revision, "accountId" => ^account_b} =
+             Tightbeam.ProviderAccounts.serving(ctx.db, "claude", host)
+
+    assert {:ok, {:ok, selected_a_revision}} =
+             Tightbeam.ProviderAccounts.use_account(ctx.db, account_a, selected_b_revision)
+
+    adapter_a =
+      start_supervised!(
+        {TuneAdapterStub,
+         {self(),
+          resident: true,
+          advertised_model_ids: {:ok, ["named-a-only"]},
+          on_new_session: fn ->
+            {:ok, {:ok, _next_revision}} =
+              Tightbeam.ProviderAccounts.use_account(ctx.db, account_b, selected_a_revision)
+
+            :ok
+          end}},
+        id: :discovery_account_change_a_adapter
+      )
+
+    adapter_b =
+      start_supervised!(
+        {TuneAdapterStub,
+         {self(), resident: true, advertised_model_ids: {:ok, ["named-b-only"]}}},
+        id: :discovery_account_change_b_adapter
+      )
+
+    start_supervised!(
+      {CoordinatorStub,
+       {fn
+          {:claude, ^account_a, ^host} -> {:ok, adapter_a, 1}
+          {:claude, ^account_b, ^host} -> {:ok, adapter_b, 2}
+          _other -> {:error, :adapter_not_ready}
+        end, self()}}
+    )
+
+    config = account_discovery_config(base, ctx.db)
+
+    assert Gateway.switchable_model_status(session.session_key, ctx.db, config) == %{
+             status: "unavailable",
+             ids: []
+           }
+
+    assert_receive :discovery_session_new
+    assert_receive {:tune_session_closed, "review-created"}
+    refute_receive {:advertised_model_ids_read, "review-created"}
+    refute_receive :discovery_prompt
+    assert is_nil(Org.current_pointer(ctx.db, session.session_key))
+    assert is_nil(Tightbeam.ProviderAccounts.pointer_account(ctx.db, session.session_key))
+
+    assert Gateway.switchable_model_status(session.session_key, ctx.db, config) == %{
+             status: "available",
+             ids: ["named-b-only"]
+           }
+
+    assert_receive :discovery_session_new
+    assert_receive {:advertised_model_ids_read, "review-created"}
+
+    assert %{harness_session_id: "review-created"} =
+             Org.current_pointer(ctx.db, session.session_key)
+
+    assert Tightbeam.ProviderAccounts.pointer_account(ctx.db, session.session_key) == account_b
     refute_receive :discovery_prompt
   end
 

@@ -3328,6 +3328,11 @@ defmodule Tightbeam.Gateway do
         {:error, :session_not_initialized} ->
           %{status: "not_initialized", ids: []}
 
+        {:error, :residency_unavailable} ->
+          if provider_accounts_enabled_for_discovery?(config),
+            do: %{status: "unavailable", ids: []},
+            else: %{status: "not_initialized", ids: []}
+
         {:error, _reason} ->
           %{status: "unavailable", ids: []}
       end
@@ -3355,15 +3360,20 @@ defmodule Tightbeam.Gateway do
   end
 
   defp resident_discovery_session(db, session, config) do
-    with {:ok, route} <- discovery_account_route(db, session, config),
-         {:ok, adapter, _generation} <- ready_adapter_for_session(config, session, route),
-         {:ok, sid} <- current_discovery_pointer(db, session, adapter, route),
-         true <- discovery_account_route_current?(db, session, config, route) do
-      {:ok, adapter, sid, route}
-    else
-      nil -> {:error, :session_not_initialized}
-      false -> {:error, :account_route_unavailable}
-      {:error, _reason} = error -> error
+    case Org.current_pointer(db, session.session_key) do
+      nil ->
+        {:error, :session_not_initialized}
+
+      _pointer ->
+        with {:ok, route} <- discovery_account_route(db, session, config),
+             {:ok, adapter, _generation} <- ready_adapter_for_session(config, session, route),
+             {:ok, sid} <- current_discovery_pointer(db, session, adapter, route),
+             true <- discovery_account_route_current?(db, session, config, route) do
+          {:ok, adapter, sid, route}
+        else
+          false -> {:error, :account_route_unavailable}
+          {:error, _reason} = error -> error
+        end
     end
   end
 
@@ -3442,13 +3452,12 @@ defmodule Tightbeam.Gateway do
   end
 
   defp discovery_account_route(db, session, config) do
-    accounts_enabled? =
-      Map.get(config || %{}, :provider_accounts_enabled, Tightbeam.ProviderAccounts.enabled?()) ==
-        true
+    accounts_enabled? = provider_accounts_enabled_for_discovery?(config)
 
     legacy_route = %{
       account_slot: "shared",
       account_id: nil,
+      serving_revision: nil,
       provider_accounts_enabled?: accounts_enabled?
     }
 
@@ -3469,7 +3478,13 @@ defmodule Tightbeam.Gateway do
             }
             when host == session.host and harness == session.harness and is_binary(slot) and
                    (slot == "shared" or slot == account_id) ->
-              {:ok, %{legacy_route | account_slot: slot, account_id: account_id}}
+              {:ok,
+               %{
+                 legacy_route
+                 | account_slot: slot,
+                   account_id: account_id,
+                   serving_revision: serving["revision"]
+               }}
 
             _ ->
               {:error, :account_route_unavailable}
@@ -3483,6 +3498,11 @@ defmodule Tightbeam.Gateway do
     end
   end
 
+  defp provider_accounts_enabled_for_discovery?(config) do
+    Map.get(config || %{}, :provider_accounts_enabled, Tightbeam.ProviderAccounts.enabled?()) ==
+      true
+  end
+
   defp pointer_matches_discovery_route?(_db, _session, %{provider_accounts_enabled?: false}),
     do: true
 
@@ -3492,8 +3512,13 @@ defmodule Tightbeam.Gateway do
 
   defp discovery_account_route_current?(db, session, config, route) do
     case discovery_account_route(db, session, config) do
-      {:ok, ^route} -> true
-      _ -> false
+      {:ok, current_route} ->
+        current_route.account_slot == route.account_slot and
+          current_route.account_id == route.account_id and
+          current_route.provider_accounts_enabled? == route.provider_accounts_enabled?
+
+      _ ->
+        false
     end
   end
 
@@ -3576,6 +3601,23 @@ defmodule Tightbeam.Gateway do
   defp ensure_status_residency(nil, _db, _session), do: :not_requested
 
   defp ensure_status_residency(config, db, session) do
+    case discovery_account_route(db, session, config) do
+      {:ok, %{provider_accounts_enabled?: true, account_slot: slot}} when slot != "shared" ->
+        # The legacy status-residency path is shared-slot-only. A named account
+        # owns a different adapter and home; let ordinary turns or the ready-only
+        # discovery reader establish its residency instead of creating a shared
+        # pointer that belongs to another account.
+        :not_requested
+
+      {:error, _reason} ->
+        :unknown
+
+      {:ok, _route} ->
+        ensure_shared_status_residency(config, db, session)
+    end
+  end
+
+  defp ensure_shared_status_residency(config, db, session) do
     pointer = Org.current_pointer(db, session.session_key)
 
     with {:needs_residency, true} <-
@@ -5745,7 +5787,7 @@ defmodule Tightbeam.Gateway do
                    snapshot.guidance
                  ) do
               {:ok, sid} ->
-                case append_harness_pointer(db, session, sid, opts) do
+                case append_harness_pointer(db, session, sid, opts, route) do
                   :ok ->
                     stamp_session_identity(db, session.session_key, snapshot)
                     {:ok, sid}
@@ -5883,13 +5925,19 @@ defmodule Tightbeam.Gateway do
 
     case enrich_adapter_unavailable(config, result, key, generation) do
       {:ok, sid} ->
-        with :ok <-
-               Tightbeam.ProviderAccounts.record_pointer_account(
-                 db,
-                 session.session_key,
-                 sid,
-                 account_id
-               ) do
+        account_binding =
+          if Keyword.get(opts, :require_active_ordinary_session, false) do
+            :ok
+          else
+            Tightbeam.ProviderAccounts.record_pointer_account(
+              db,
+              session.session_key,
+              sid,
+              account_id
+            )
+          end
+
+        with :ok <- account_binding do
           if is_integer(turn_seq), do: :ok = Ledger.stamp_adapter(db, turn_seq, generation)
           {:ok, sid}
         end
@@ -5899,24 +5947,58 @@ defmodule Tightbeam.Gateway do
     end
   end
 
-  defp append_harness_pointer(db, session, sid, opts) do
+  defp append_harness_pointer(db, session, sid, opts, route) do
     if Keyword.get(opts, :require_active_ordinary_session, false) do
       case DB.transaction(db, fn txn ->
-             if active_ordinary_discovery_session_in_txn?(txn, session.session_key) do
-               Org.append_pointer_in_txn(txn, session.session_key, sid, "created")
-               :appended
-             else
-               :not_eligible
+             cond do
+               not active_ordinary_discovery_session_in_txn?(txn, session.session_key) ->
+                 :not_eligible
+
+               not discovery_account_route_current_in_txn?(txn, session, route) ->
+                 :route_changed
+
+               true ->
+                 Org.append_pointer_in_txn(txn, session.session_key, sid, "created")
+
+                 :ok =
+                   Tightbeam.ProviderAccounts.record_pointer_account_in_txn(
+                     txn,
+                     session.session_key,
+                     sid,
+                     Map.get(route, :account_id)
+                   )
+
+                 :appended
              end
            end) do
         {:ok, :appended} -> :ok
         {:ok, :not_eligible} -> {:error, :session_not_discoverable}
+        {:ok, :route_changed} -> {:error, :account_route_unavailable}
+        {:ok, {:error, reason}} -> {:error, reason}
         {:error, reason} -> {:error, reason}
       end
     else
       Org.append_pointer(db, session.session_key, sid, "created")
       :ok
     end
+  end
+
+  defp discovery_account_route_current_in_txn?(
+         _txn,
+         _session,
+         %{provider_accounts_enabled?: false}
+       ),
+       do: true
+
+  defp discovery_account_route_current_in_txn?(txn, session, route) do
+    Tightbeam.ProviderAccounts.serving_route_matches_in_txn?(
+      txn,
+      session.harness,
+      session.host,
+      Map.get(route, :account_id),
+      Map.get(route, :account_slot, "shared"),
+      Map.get(route, :serving_revision)
+    )
   end
 
   defp active_ordinary_discovery_session?(db, session_key) do
