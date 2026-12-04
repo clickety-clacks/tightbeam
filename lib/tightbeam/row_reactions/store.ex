@@ -131,11 +131,54 @@ defmodule Tightbeam.RowReactions.Store do
     if is_nil(event(txn, event["org"], event["id"])) do
       put_event(txn, event, Map.delete(facts, Tightbeam.RowReactions.Plan.subtree_facts_key()))
 
-      for rail <- Rules.reaction_rails(txn),
-          rail.mode == :event,
-          event["kind"] in rail.events,
-          effect <- rail.effects do
-        admit_captured_candidate(txn, event, facts, rail, effect)
+      candidates =
+        for rail <- Rules.reaction_rails(txn),
+            rail.mode == :event,
+            event["kind"] in rail.events,
+            effect <- rail.effects,
+            do: {rail, effect}
+
+      for {identity, owners} <-
+            Enum.group_by(candidates, fn {rail, effect} ->
+              [event["org"], rail.family, event["id"], effect["slot"]]
+            end) do
+        case owners do
+          [{rail, effect}] ->
+            admit_captured_candidate(txn, event, facts, rail, effect)
+
+          _ ->
+            # No candidate owns this shared key. A held diagnostic action has
+            # no receipt or invocation and cannot be mistaken for either rule.
+            [_, family, _, slot] = identity
+
+            insert(
+              txn,
+              %{
+                identity: identity,
+                family: family,
+                source_event_id: event["id"],
+                slot: slot,
+                rule: nil,
+                kind: "identity_conflict",
+                selected: false,
+                value: nil,
+                candidates: Enum.map(owners, fn {rail, _} -> rail.name end)
+              },
+              "held",
+              nil,
+              event["at"]
+            )
+
+            record(
+              txn,
+              %{"id" => id(identity), "result" => nil},
+              "held",
+              nil,
+              event["at"],
+              "reaction identity collision: " <>
+                (owners |> Enum.map(fn {rail, _} -> rail.name end) |> Enum.join(", "))
+            )
+        end
       end
 
       actions(txn, event["org"], event["id"])
@@ -283,13 +326,8 @@ defmodule Tightbeam.RowReactions.Store do
     for action <- existing, action["status"] == "pending" do
       case Map.fetch(evaluation_errors, action["id"]) do
         {:ok, message} ->
-          failed_plan = Map.put(action["plan"], "evaluation_failed", true)
-
-          Txn.q(txn, "UPDATE row_reaction_actions SET plan=?2 WHERE id=?1", [
-            action["id"],
-            JSON.encode!(failed_plan)
-          ])
-
+          # An elected action retains its frozen plan across a failed live
+          # recheck. Only the admission placeholder has no invocation yet.
           record(txn, action, "pending", action["result"], at, message)
 
         :error ->
@@ -304,6 +342,12 @@ defmodule Tightbeam.RowReactions.Store do
     case plan do
       %{selected: true} = plan ->
         cond do
+          action["plan"]["evaluation_failed"] == true and
+              plan.provenance != action["plan"]["provenance"] ->
+            # A never-elected candidate can recover under its own revision,
+            # but a replacement revision starts with the next occurrence.
+            cancel_unplanned(txn, action, plan, at)
+
           plan.kind != action["plan"]["kind"] and
               (plan.kind == "assign" or action["plan"]["kind"] == "assign") ->
             # A slot cannot retroactively gain or lose a command effect.

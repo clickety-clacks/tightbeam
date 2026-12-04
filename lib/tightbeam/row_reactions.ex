@@ -745,15 +745,7 @@ defmodule Tightbeam.RowReactions do
          {event, original} <- Store.event(txn, org, event_id),
          facts <- current_facts(txn, event, original, nil),
          %{selected: true, kind: "assign", provenance: provenance} = current_plan <-
-           Enum.find(
-             Rules.reaction_plans(
-               txn,
-               event,
-               Map.put(facts, "original", original),
-               %{plan["identity"] => get_in(plan, ["value", "session_key"])}
-             ),
-             &(Store.id(&1.identity) == id)
-           ),
+           current_assignment_plan(txn, event, original, facts, plan),
          true <- provenance == plan["provenance"] do
       case plan["value"] do
         %{"target_role" => role, "session_key" => session, "work_item_id" => target} ->
@@ -774,6 +766,34 @@ defmodule Tightbeam.RowReactions do
       end
     else
       _ -> {:error, :reaction_action_stale}
+    end
+  end
+
+  defp current_assignment_plan(txn, event, original, facts, plan) do
+    candidates =
+      for rail <- Rules.reaction_rails(txn),
+          rail.mode == :event,
+          rail.name == plan["rule"],
+          rail.family == plan["family"],
+          event["kind"] in rail.events,
+          effect <- rail.effects,
+          effect["slot"] == plan["slot"],
+          do: %{rail | effects: [effect]}
+
+    case candidates do
+      [candidate] ->
+        [current] =
+          Tightbeam.RowReactions.Plan.evaluate(
+            [candidate],
+            event,
+            Map.put(facts, "original", original),
+            %{plan["identity"] => get_in(plan, ["value", "session_key"])}
+          )
+
+        current
+
+      _ ->
+        nil
     end
   end
 
@@ -836,8 +856,13 @@ defmodule Tightbeam.RowReactions do
     end
   end
 
-  defp execute_action(_txn, _event, %{"plan" => %{"evaluation_failed" => true}}, _at),
-    do: :ok
+  defp execute_action(
+         _txn,
+         _event,
+         %{"status" => "pending", "plan" => %{"evaluation_failed" => true}},
+         _at
+       ),
+       do: :ok
 
   defp execute_action(txn, event, action, at) do
     case action["plan"]["kind"] do
