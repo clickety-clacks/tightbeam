@@ -50,7 +50,7 @@ defmodule Tightbeam.HarklightBriefingsTest do
     }
   end
 
-  test "operation-only recovery updates one binding on a later multi-binding ledger", ctx do
+  test "exact selectors and operation recovery keep later-schema bindings independent", ctx do
     request = open_request(ctx, "Choose one route?")
     request_id = request.id
 
@@ -72,26 +72,70 @@ defmodule Tightbeam.HarklightBriefingsTest do
     assert :ok = DB.execute(ctx.db, multi_binding_ddl)
     assert :ok = HarklightBriefings.ensure_schema(ctx.db)
 
-    for {binding, operation, session} <- [
-          {"action-a", "operation-a", ctx.consumer.session_key},
-          {"action-b", "operation-b", ctx.compiler.session_key}
-        ] do
+    session_key = ctx.compiler.session_key
+
+    for {rule, operation} <- [{"rule-a", "operation-a"}, {"rule-b", "operation-b"}] do
+      assert {:ok, {binding, wake_id}} =
+               DB.transaction(ctx.db, fn txn ->
+                 [[fact_id]] =
+                   DB.Txn.q(txn, "SELECT id FROM condition_facts WHERE scope=?1", [request_id])
+
+                 wake =
+                   Tightbeam.RowReactions.Notice.schedule_filing_rule_in_txn(
+                     txn,
+                     request_id,
+                     rule,
+                     %{row_id: fact_id, owner_user_id: @owner},
+                     %{
+                       session_key: session_key,
+                       origin: "remedy:#{rule}",
+                       prompt: "Investigate #{request_id}",
+                       due_at: System.system_time(:millisecond),
+                       summon: true
+                     }
+                   )
+
+                 assert {:ok, _seq} =
+                          Tightbeam.Ledger.enqueue_in_txn(txn, %{
+                            session_key: session_key,
+                            message_id: Id.uuid4(),
+                            wake_id: wake.wake_id,
+                            origin: "remedy:#{rule}",
+                            prompt: wake.prompt
+                          })
+
+                 actions =
+                   Tightbeam.RowReactions.Store.actions(
+                     txn,
+                     @owner,
+                     "decision-request-filed:" <> request_id
+                   )
+
+                 action = Enum.find(actions, &(&1["result"]["scheduled_wake_id"] == wake.wake_id))
+                 {action["id"], wake.wake_id}
+               end)
+
       assert {:ok, _} =
                DB.query(
                  ctx.db,
                  """
                  INSERT INTO harklight_decision_briefings
-                   (requestId,bindingKey,ownerUserId,state,disposition,sessionKey,sendOpId,
-                    createdAt,updatedAt)
-                 VALUES (?1,?2,?3,'reserved','existing operation',?4,?5,1,1)
+                   (requestId,bindingKey,ownerUserId,state,disposition,sessionKey,wakeId,
+                    sendOpId,createdAt,updatedAt)
+                 VALUES (?1,?2,?3,'reserved','existing operation',?4,?5,?6,1,1)
                  """,
-                 [request_id, binding, @owner, session, operation]
+                 [request_id, binding, @owner, session_key, wake_id, operation]
                )
+
+      call = %{ctx.call | params: %{filing_wake_id: wake_id}}
+      assert {:ok, %{action: :start, op_id: ^operation}} =
+               HarklightBriefings.reserve_send(ctx.db, call, request_id)
     end
 
-    payload = JSON.encode!(%{"decision_request_id" => request_id})
-    session_key = ctx.compiler.session_key
+    assert {:error, "harklight_briefing_association_unresolved", _} =
+             HarklightBriefings.reserve_send(ctx.db, ctx.call, request_id)
 
+    payload = JSON.encode!(%{"decision_request_id" => request_id})
     assert {:ok, :ok} =
              DB.transaction(ctx.db, fn txn ->
                assert :ok =
@@ -116,12 +160,12 @@ defmodule Tightbeam.HarklightBriefingsTest do
                )
              end)
 
-    assert {:ok, [["action-a", "reserved", nil], ["action-b", "bound", "item-b"]]} =
+    assert {:ok, [["operation-a", "reserved", nil], ["operation-b", "bound", "item-b"]]} =
              DB.query(
                ctx.db,
                """
-               SELECT bindingKey,state,messageId FROM harklight_decision_briefings
-               WHERE requestId=?1 ORDER BY bindingKey
+               SELECT sendOpId,state,messageId FROM harklight_decision_briefings
+               WHERE requestId=?1 ORDER BY sendOpId
                """,
                [request_id]
              )

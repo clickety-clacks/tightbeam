@@ -3,6 +3,7 @@ defmodule Tightbeam.HarklightBriefings do
 
   alias Tightbeam.{DB, Devices, Escalation, HarklightFailures, Id, Org, Placement, Rules, Wakes}
   alias Tightbeam.DB.Txn
+  alias Tightbeam.RowReactions.Store
 
   @rule_name "harklight-decision-request-briefing"
   @wake_origin "remedy:" <> @rule_name
@@ -135,10 +136,11 @@ defmodule Tightbeam.HarklightBriefings do
          :ok <- authenticated_origin(db, call),
          {:ok, owner_user_id} <- owner_user_id(db, call) do
       now = System.system_time(:millisecond)
-      wake_id = wake_id(request_id)
-
       case DB.transaction(db, fn txn ->
-             reserve_send_in_txn(txn, call, owner_user_id, request_id, wake_id, now)
+             with {:ok, key, wake_id, delivered?} <-
+                    send_binding(txn, call, owner_user_id, request_id) do
+               reserve_send_in_txn(txn, call, owner_user_id, request_id, key, wake_id, delivered?, now)
+             end
            end) do
         {:ok, {:ok, result}} ->
           {:ok, result}
@@ -260,9 +262,71 @@ defmodule Tightbeam.HarklightBriefings do
     end
   end
 
-  defp reserve_send_in_txn(txn, call, owner_user_id, request_id, wake_id, now) do
+  defp send_binding(txn, call, owner, request_id) do
+    selector = call.params[:filing_wake_id]
+    legacy = progress_in_txn(txn, request_id)
+
+    if is_nil(selector) and legacy do
+      {:ok, "legacy", legacy.wake_id || wake_id(request_id), false}
+    else
+      candidates = delivered_filing_actions(txn, owner, request_id, call.session_key, selector)
+
+      case candidates do
+        [{key, wake}] ->
+          if legacy && legacy.wake_id == wake && legacy.session_key == call.session_key &&
+               is_nil(progress_in_txn(txn, request_id, key)) do
+            {:ok, "legacy", wake, true}
+          else
+            {:ok, key, wake, true}
+          end
+
+        [] when is_nil(selector) ->
+          {:ok, "legacy", wake_id(request_id), false}
+
+        [] ->
+          {:error, "harklight_briefing_route_unavailable",
+           "the selected filing wake was not delivered to this compiler for this request"}
+
+        _ ->
+          {:error, "harklight_briefing_association_unresolved",
+           "more than one filing action matches this send; use its exact filing wake ID"}
+      end
+    end
+  end
+
+  defp delivered_filing_actions(txn, owner, request_id, session_key, selector) do
+    event_id = "decision-request-filed:" <> request_id
+
+    for %{
+          "id" => id,
+          "status" => "accepted",
+          "plan" => %{"kind" => "schedule_notice"},
+          "result" => %{"scheduled_wake_id" => wake}
+        } <- Store.actions(txn, owner, event_id),
+        is_nil(selector) or selector == wake,
+        Txn.q(
+          txn,
+          """
+          WITH deliveries AS (#{Tightbeam.NoticeBatcher.recorded_deliveries_sql()})
+          SELECT 1 FROM deliveries d JOIN turns t ON t.seq=d.turnSeq
+          WHERE d.sourceWakeId=?1 AND t.sessionKey=?2 LIMIT 1
+          """,
+          [wake, session_key]
+        ) == [[1]],
+        do: {id, wake}
+  end
+
+  defp other_binding?(txn, request_id, key) do
+    Txn.q(
+      txn,
+      "SELECT 1 FROM harklight_decision_briefings WHERE requestId=?1 AND bindingKey<>?2 LIMIT 1",
+      [request_id, key]
+    ) == [[1]]
+  end
+
+  defp reserve_send_in_txn(txn, call, owner_user_id, request_id, key, wake_id, delivered?, now) do
     request = Escalation.raw_by_id_in_txn(txn, request_id)
-    existing = progress_in_txn(txn, request_id)
+    existing = progress_in_txn(txn, request_id, key)
     operation = operation_in_txn(txn, existing && existing.send_op_id)
 
     cond do
@@ -318,6 +382,10 @@ defmodule Tightbeam.HarklightBriefings do
            "pending operation cannot be reconciled to this request and session"}
         end
 
+      is_nil(existing) and other_binding?(txn, request_id, key) ->
+        {:error, "harklight_briefing_association_unresolved",
+         "this release cannot admit a second binding for the request"}
+
       request.status != "open" ->
         persist_in_txn(
           txn,
@@ -332,7 +400,8 @@ defmodule Tightbeam.HarklightBriefings do
           existing && existing.handle,
           existing && existing.sender_id,
           existing && existing.message_id,
-          now
+          now,
+          key
         )
 
         {:error, "decision_request_not_open",
@@ -341,7 +410,7 @@ defmodule Tightbeam.HarklightBriefings do
       addressed_principal(request) != "user:" <> owner_user_id ->
         {:error, "decision_request_address_mismatch", "request is not addressed to this user"}
 
-      not wake_matches_session_in_txn?(txn, wake_id, call.session_key) ->
+      not delivered? and not wake_matches_session_in_txn?(txn, wake_id, call.session_key) ->
         {:error, "harklight_briefing_route_unavailable",
          "the configured request wake is absent, canceled, or belongs to another session"}
 
@@ -369,7 +438,8 @@ defmodule Tightbeam.HarklightBriefings do
           existing && existing.handle,
           existing && existing.sender_id,
           existing && existing.message_id,
-          now
+          now,
+          key
         )
 
         {:ok, %{action: :start, op_id: op_id}}
@@ -1160,7 +1230,7 @@ defmodule Tightbeam.HarklightBriefings do
   defp progress(db, request_id) do
     case DB.query(
            db,
-           "SELECT requestId,ownerUserId,state,disposition,actorSessionKey,sessionKey,wakeId,sendOpId,handle,senderId,messageId FROM harklight_decision_briefings WHERE requestId=?1",
+           "SELECT requestId,ownerUserId,state,disposition,actorSessionKey,sessionKey,wakeId,sendOpId,handle,senderId,messageId FROM harklight_decision_briefings WHERE requestId=?1 AND bindingKey='legacy'",
            [request_id]
          ) do
       {:ok, [row]} -> progress_from_row(row)
@@ -1168,11 +1238,11 @@ defmodule Tightbeam.HarklightBriefings do
     end
   end
 
-  defp progress_in_txn(txn, request_id) do
+  defp progress_in_txn(txn, request_id, key \\ "legacy") do
     case Txn.q(
            txn,
-           "SELECT requestId,ownerUserId,state,disposition,actorSessionKey,sessionKey,wakeId,sendOpId,handle,senderId,messageId FROM harklight_decision_briefings WHERE requestId=?1",
-           [request_id]
+           "SELECT requestId,ownerUserId,state,disposition,actorSessionKey,sessionKey,wakeId,sendOpId,handle,senderId,messageId FROM harklight_decision_briefings WHERE requestId=?1 AND bindingKey=?2",
+           [request_id, key]
          ) do
       [row] -> progress_from_row(row)
       [] -> nil
@@ -1308,11 +1378,12 @@ defmodule Tightbeam.HarklightBriefings do
          handle,
          sender,
          message,
-         now
+         now,
+         key \\ "legacy"
        ) do
     Txn.q(
       txn,
-      "INSERT INTO harklight_decision_briefings(requestId,ownerUserId,state,disposition,actorSessionKey,sessionKey,wakeId,sendOpId,handle,senderId,messageId,createdAt,updatedAt) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12) ON CONFLICT(requestId) DO UPDATE SET ownerUserId=excluded.ownerUserId,state=excluded.state,disposition=excluded.disposition,actorSessionKey=COALESCE(excluded.actorSessionKey,harklight_decision_briefings.actorSessionKey),sessionKey=COALESCE(excluded.sessionKey,harklight_decision_briefings.sessionKey),wakeId=COALESCE(excluded.wakeId,harklight_decision_briefings.wakeId),sendOpId=COALESCE(excluded.sendOpId,harklight_decision_briefings.sendOpId),handle=COALESCE(excluded.handle,harklight_decision_briefings.handle),senderId=COALESCE(excluded.senderId,harklight_decision_briefings.senderId),messageId=COALESCE(excluded.messageId,harklight_decision_briefings.messageId),updatedAt=excluded.updatedAt",
+      "INSERT INTO harklight_decision_briefings(requestId,bindingKey,ownerUserId,state,disposition,actorSessionKey,sessionKey,wakeId,sendOpId,handle,senderId,messageId,createdAt,updatedAt) SELECT ?1,?13,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12 WHERE NOT EXISTS (SELECT 1 FROM harklight_decision_briefings WHERE requestId=?1 AND bindingKey<>?13) OR EXISTS (SELECT 1 FROM harklight_decision_briefings WHERE requestId=?1 AND bindingKey=?13) ON CONFLICT(requestId,bindingKey) DO UPDATE SET ownerUserId=excluded.ownerUserId,state=excluded.state,disposition=excluded.disposition,actorSessionKey=COALESCE(excluded.actorSessionKey,harklight_decision_briefings.actorSessionKey),sessionKey=COALESCE(excluded.sessionKey,harklight_decision_briefings.sessionKey),wakeId=COALESCE(excluded.wakeId,harklight_decision_briefings.wakeId),sendOpId=COALESCE(excluded.sendOpId,harklight_decision_briefings.sendOpId),handle=COALESCE(excluded.handle,harklight_decision_briefings.handle),senderId=COALESCE(excluded.senderId,harklight_decision_briefings.senderId),messageId=COALESCE(excluded.messageId,harklight_decision_briefings.messageId),updatedAt=excluded.updatedAt",
       [
         request_id,
         owner_user_id,
@@ -1325,7 +1396,8 @@ defmodule Tightbeam.HarklightBriefings do
         handle,
         sender,
         message,
-        now
+        now,
+        key
       ]
     )
 

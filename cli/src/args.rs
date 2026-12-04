@@ -244,6 +244,7 @@ pub enum Command {
         vendor_session_id: Option<String>,
         supersedes: Vec<String>,
         decision_request_id: Option<String>,
+        filing_wake_id: Option<String>,
         progress: Option<u32>,
         progress_stage: Option<String>,
         progress_note: Option<String>,
@@ -1173,7 +1174,7 @@ COMMANDS:
       [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>]
       [--reply] [--supersedes <id>]...
       [--body <text>] [--choices-json <array>] [--files-json <array>] [--answer-ui <path>]
-      [--vendor-session-id <id>] [--decision-request-id <dr_id>]
+      [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>]
       [--progress <0..100> --progress-stage <label> [--progress-note <text>]]
       --type is required unless --progress is supplied.
       Use --type progress with --progress, or supply --progress to infer the type.
@@ -3440,6 +3441,7 @@ fn parse_flags(
                             | "reply"
                             | "body"
                             | "decision-request-id"
+                            | "filing-wake-id"
                             | "choices-json"
                             | "files-json"
                             | "answer-ui"
@@ -3451,7 +3453,7 @@ fn parse_flags(
                     )
                 })
             {
-                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--type fyi|request|progress] [--kind blocker|success] [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>] [--reply] [--body <text>] [--choices-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]]".to_owned());
+                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--type fyi|request|progress] [--kind blocker|success] [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>] [--reply] [--body <text>] [--choices-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]]".to_owned());
             }
             let progress = flags
                 .get("progress")
@@ -3528,6 +3530,13 @@ fn parse_flags(
                     "--decision-request-id must be a complete decision request id".to_owned(),
                 );
             }
+            let filing_wake_id = nonempty(flags, "filing-wake-id");
+            if parsed.duplicates.contains("filing-wake-id")
+                || (flags.contains_key("filing-wake-id")
+                    && (decision_request_id.is_none() || filing_wake_id.is_none()))
+            {
+                return Err("--filing-wake-id requires a wake ID and --decision-request-id".into());
+            }
             let list = |name: &str| -> Result<Vec<String>, String> {
                 match flags.get(name) {
                     None => Ok(Vec::new()),
@@ -3558,6 +3567,7 @@ fn parse_flags(
                     .cloned()
                     .unwrap_or_default(),
                 decision_request_id,
+                filing_wake_id,
                 progress,
                 progress_stage,
                 progress_note,
@@ -6347,6 +6357,7 @@ mod tests {
                 vendor_session_id: None,
                 supersedes: vec![],
                 decision_request_id: None,
+                filing_wake_id: None,
                 progress: None,
                 progress_stage: None,
                 progress_note: None,
