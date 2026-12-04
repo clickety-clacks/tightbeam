@@ -81,6 +81,83 @@ defmodule Tightbeam.RowReactionPolicyTest do
     assert [] = Rules.reaction_plans(%{"kind" => "assignment"}, %{})
   end
 
+  test "a frozen recipient is checked against the live audience when a conditional value becomes scalar" do
+    previous = Application.get_env(:tightbeam, :subtree_rules)
+    Application.put_env(:tightbeam, :subtree_rules, true)
+
+    on_exit(fn ->
+      if is_nil(previous),
+        do: Application.delete_env(:tightbeam, :subtree_rules),
+        else: Application.put_env(:tightbeam, :subtree_rules, previous)
+    end)
+
+    rail =
+      Tightbeam.RowReactions.Plan.compile!(
+        %{
+          "name" => "conditional-audience",
+          "family" => "conditional-audience",
+          "archetypes" => ["other-agent"],
+          "roles" => ["audience:*"],
+          "events" => ["work_item_observation"],
+          "when" => true,
+          "effects" => [
+            %{
+              "slot" => "assignment",
+              "kind" => "assign",
+              "when" => true,
+              "value" => %{
+                "op" => "if",
+                "args" => [
+                  %{
+                    "op" => "eq",
+                    "args" => [%{"ref" => "facts.people.delivery_owner.session_key"}, "holder"]
+                  },
+                  %{
+                    "target_role" => "reopen-handler",
+                    "session_key" => "holder",
+                    "work_item_id" => "wi_fixture",
+                    "subject" => "conditional assignment"
+                  },
+                  "scalar"
+                ]
+              }
+            }
+          ]
+        },
+        %{"revision" => "fixture"},
+        :substrate,
+        []
+      )
+
+    event = %{
+      "id" => "event",
+      "org" => "owner",
+      "kind" => "work_item_observation",
+      "operation" => "reopened"
+    }
+
+    facts = %{
+      "people" => %{"delivery_owner" => %{"session_key" => "new-owner"}},
+      "scope_participant_archetypes" => [],
+      "scope_subtree" => %{
+        "participants" => [],
+        "role_bindings" => %{
+          "audience:assign" => "new-owner",
+          "reopen-handler" => "holder"
+        },
+        "holder_archetypes" => %{"holder" => "default", "new-owner" => "default"}
+      }
+    }
+
+    identity = ["owner", "conditional-audience", "event", "assignment"]
+
+    assert [%{selected: true, value: "scalar"}] =
+             Tightbeam.RowReactions.Plan.evaluate([rail], event, facts)
+
+    assert [%{selected: false, value: "scalar"}] =
+             Tightbeam.RowReactions.Plan.evaluate([rail], event, facts, %{identity => "holder"})
+  end
+
   test "harness recovery defaults are seed-elected and limited to rate-limit-dead" do
     assert %{settings: settings, english: english, provenance: provenance} =
              Rules.reaction_policy("harness-health-recovery")
