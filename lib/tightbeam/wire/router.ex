@@ -52,6 +52,8 @@ defmodule Tightbeam.Wire.Router do
 
   use Plug.Router
   use Tightbeam.Wire.OperationRegistry
+  # Every item name passed to StateResources.encode_item must be declared.
+  use Tightbeam.StateResourceContract.ItemNameCheck
 
   @websocket_read_timeout :infinity
 

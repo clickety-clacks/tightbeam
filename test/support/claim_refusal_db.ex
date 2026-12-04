@@ -52,7 +52,15 @@ defmodule Tightbeam.ClaimRefusalDB do
     injected = fn txn ->
       result = prepare.(txn)
 
-      case result do
+      # With follow-up data rows on, the seam wraps the claim's value for
+      # recording; the claim itself is the same, so inject on that value.
+      claimed =
+        case result do
+          %Tightbeam.Recognition.Owed{value: value} -> value
+          value -> value
+        end
+
+      case claimed do
         {:ok, %{seq: seq}} ->
           [[session_key]] = DB.Txn.q(txn, "SELECT sessionKey FROM turns WHERE seq=?1", [seq])
 

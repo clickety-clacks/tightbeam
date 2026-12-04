@@ -586,6 +586,22 @@ defmodule Tightbeam.ModelCatalog do
     end
   end
 
+  defp background_info(
+         {:catalog_refresh, key, {:error, :subscription_catalog_unavailable}},
+         state
+       ) do
+    recheck? = match?(%{recheck: true}, state.entries[key])
+
+    cache = %{
+      new_cache()
+      | reason: :subscription_catalog_unavailable,
+        attempted_at: now_ms(state)
+    }
+
+    state = put_in(state, [:entries, key], cache)
+    {:noreply, maybe_recheck(state, key, recheck?)}
+  end
+
   defp background_info({:catalog_refresh, {host, harness} = key, {:error, reason}}, state) do
     case terminal_provider(Harness.parse!(harness), reason) do
       {:ok, provider} when not is_nil(state.db) ->
