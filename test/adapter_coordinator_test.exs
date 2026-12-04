@@ -88,44 +88,54 @@ defmodule Tightbeam.AdapterCoordinatorTest do
     %{db: db, sup: sup, test_dir: test_dir}
   end
 
-  test "banked credential verification does not self-fence on a running adapter", ctx do
-    host = Tightbeam.Placement.local_host_name()
-    key = {:claude, "shared", host}
-    path = Path.join(ctx.test_dir, "verify-live.js")
-    File.write!(path, @fake)
+  for {provider, harness} <- [anthropic: :claude, openai: :codex] do
+    test "#{provider} banked credential verification does not self-fence on a running adapter",
+         ctx do
+      host = Tightbeam.Placement.local_host_name()
+      key = {unquote(harness), "shared", host}
+      path = Path.join(ctx.test_dir, "verify-live.js")
+      File.write!(path, @fake)
 
-    coordinator =
-      start_supervised!(
-        {AdapterCoordinator,
-         db: ctx.db,
-         adapter_sup: ctx.sup,
-         name: :credential_verify_live,
-         adapter_context: fn _ -> [credential_kind: :subscription] end,
-         adapter_opts: fn _, _ ->
-           [
-             harness: :claude,
-             cmd: [System.find_executable("node"), path],
-             home: ctx.test_dir,
-             cwd: ctx.test_dir,
-             process_identity_dir: ctx.test_dir,
-             process_helper: @process_helper
-           ]
-         end}
-      )
+      coordinator =
+        start_supervised!(
+          {AdapterCoordinator,
+           db: ctx.db,
+           adapter_sup: ctx.sup,
+           name: :credential_verify_live,
+           adapter_context: fn _ -> [credential_kind: :subscription] end,
+           adapter_opts: fn _, _ ->
+             [
+               harness: unquote(harness),
+               cmd: [System.find_executable("node"), path],
+               home: ctx.test_dir,
+               cwd: ctx.test_dir,
+               process_identity_dir: ctx.test_dir,
+               process_helper: @process_helper
+             ]
+           end}
+        )
 
-    assert {:ok, pid, generation} = AdapterCoordinator.adapter_for(coordinator, key)
-    assert HarnessProcess.fenced?(ctx.db, key)
+      assert {:ok, pid, generation} = AdapterCoordinator.adapter_for(coordinator, key)
+      assert HarnessProcess.fenced?(ctx.db, key)
 
-    config = %{
-      base_dir: ctx.test_dir,
-      db: ctx.db,
-      account_credential_transport: fn _, _ -> {:ok, %{status: 200}} end
-    }
+      config = %{
+        base_dir: ctx.test_dir,
+        db: ctx.db,
+        account_credential_transport: fn _, _ -> {:ok, %{status: 200}} end
+      }
 
-    assert :ok = Tightbeam.Credentials.verify_banked_claude(config, host, :subscription)
-    assert Process.alive?(pid)
-    assert {:ok, ^pid, ^generation} = AdapterCoordinator.adapter_for(coordinator, key)
-    assert length(HarnessProcess.list(ctx.db)) == 1
+      assert :ok =
+               Tightbeam.Credentials.verify_banked_credential(
+                 config,
+                 unquote(provider),
+                 host,
+                 :subscription
+               )
+
+      assert Process.alive?(pid)
+      assert {:ok, ^pid, ^generation} = AdapterCoordinator.adapter_for(coordinator, key)
+      assert length(HarnessProcess.list(ctx.db)) == 1
+    end
   end
 
   test "all public checkout APIs wait for the live adapter instead of expiring" do

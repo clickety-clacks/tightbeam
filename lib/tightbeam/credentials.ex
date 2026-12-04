@@ -389,14 +389,14 @@ defmodule Tightbeam.Credentials do
   def onboard(provider, server \\ __MODULE__),
     do: GenServer.call(server, {:onboard, provider}, :infinity)
 
-  @doc "Re-verify the existing Claude credential without a sign-in or credential write."
+  @doc "Re-verify the existing Claude or Codex credential without a sign-in or credential write."
   def recheck(provider, server \\ __MODULE__),
     do: GenServer.call(server, {:recheck, provider}, :infinity)
 
   @doc "Credential readiness for admission, retrying a stale verification failure."
   def admission_status(provider, server \\ __MODULE__) do
     case status(provider, server) do
-      {:needs_onboarding, {:present_but_unverified, _}} when provider == :anthropic ->
+      {:needs_onboarding, {:present_but_unverified, _}} when provider in [:anthropic, :openai] ->
         case recheck(provider, server) do
           :ok -> :onboarded
           _ -> status(provider, server)
@@ -408,18 +408,34 @@ defmodule Tightbeam.Credentials do
   end
 
   @doc false
-  def verify_banked_claude(config, machine, kind) do
+  def verify_banked_credential(config, provider, machine, kind)
+      when provider in [:anthropic, :openai] do
     with {:ok, target} <- Tightbeam.Placement.account_target(config, machine) do
-      home = resolved_home(config, target, :claude, "shared")
+      home = resolved_home(config, target, harness_id(provider), "shared")
 
-      case Tightbeam.Harness.Claude.recheck_credential(target, home, kind,
-             transport:
-               Map.get(
-                 config,
-                 :account_credential_transport,
-                 &Tightbeam.Harness.Support.credential_transport/2
-               )
-           ) do
+      opts = [
+        transport:
+          Map.get(
+            config,
+            :account_credential_transport,
+            &Tightbeam.Harness.Support.credential_transport/2
+          )
+      ]
+
+      liveness =
+        case provider do
+          :anthropic ->
+            Tightbeam.Harness.Claude.recheck_credential(target, home, kind, opts)
+
+          :openai ->
+            Tightbeam.Harness.Codex.credential_live?(
+              target,
+              home,
+              Keyword.put(opts, :credential_kind, kind)
+            )
+        end
+
+      case liveness do
         :live -> :ok
         {:dead, reason} -> {:error, {:credential_rejected, reason}}
         {:unknown, reason} -> {:error, {:credential_verification_unavailable, reason}}
@@ -966,20 +982,20 @@ defmodule Tightbeam.Credentials do
   end
 
   @impl true
-  def handle_call({:recheck, :anthropic}, _from, state) do
-    case read_effective_metadata(state, :anthropic) do
+  def handle_call({:recheck, provider}, _from, state) when provider in [:anthropic, :openai] do
+    case read_effective_metadata(state, provider) do
       {:ok, metadata} ->
         cond do
-          Map.has_key?(state.pending, :anthropic) ->
+          Map.has_key?(state.pending, provider) ->
             {:reply, {:error, :in_progress}, state}
 
-          not credential_record_present?(state, :anthropic, metadata) ->
+          not credential_record_present?(state, provider, metadata) ->
             {:reply, {:error, :missing}, state}
 
           true ->
             kind = decode_kind(metadata["kind"])
 
-            case start_for_finish(state, :anthropic, kind) do
+            case start_for_finish(state, provider, kind) do
               :ok ->
                 verified =
                   metadata
@@ -990,10 +1006,10 @@ defmodule Tightbeam.Credentials do
                     "last_health" => "onboarded"
                   })
 
-                case write_metadata_result(state, :anthropic, verified) do
+                case write_metadata_result(state, provider, verified) do
                   :ok ->
-                    state = cancel_status_reads(state, :anthropic)
-                    {result, state} = finish_activation_notifications(state, :anthropic)
+                    state = cancel_status_reads(state, provider)
+                    {result, state} = finish_activation_notifications(state, provider)
                     {:reply, result, state}
 
                   error ->
@@ -1010,8 +1026,8 @@ defmodule Tightbeam.Credentials do
                     "present_but_unverified" => cause
                   })
 
-                marker = write_metadata_result(state, :anthropic, failed)
-                state = put_in(state.present_but_unverified[:anthropic], cause)
+                marker = write_metadata_result(state, provider, failed)
+                state = put_in(state.present_but_unverified[provider], cause)
                 {:reply, if(marker == :ok, do: failure, else: marker), state}
             end
         end

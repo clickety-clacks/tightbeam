@@ -3,7 +3,10 @@ defmodule Tightbeam.CredentialRecheckTest do
 
   alias Tightbeam.{Credentials, DB, Gateway, Homes, Placement, Schema}
 
-  setup do
+  setup context do
+    provider = Map.get(context, :provider, :anthropic)
+    harness = if provider == :openai, do: :codex, else: :claude
+
     base =
       Path.join(System.tmp_dir!(), "credential-recheck-#{System.unique_integer([:positive])}")
 
@@ -11,11 +14,11 @@ defmodule Tightbeam.CredentialRecheckTest do
     db = start_supervised!({DB, path: ":memory:", name: :credential_recheck_db})
     :ok = Schema.ensure_all(db)
     host = Placement.local_host_name()
-    home = Homes.home_path(base, host, :claude)
-    path = Credentials.credential_path(home, :anthropic)
+    home = Homes.home_path(base, host, harness)
+    path = Credentials.credential_path(home, provider)
     File.mkdir_p!(home)
     File.write!(path, "banked-credential-fixture")
-    metadata_path = Credentials.metadata_path(base, host, :anthropic, "shared")
+    metadata_path = Credentials.metadata_path(base, host, provider, "shared")
     File.mkdir_p!(Path.dirname(metadata_path))
 
     metadata = %{
@@ -46,14 +49,15 @@ defmodule Tightbeam.CredentialRecheckTest do
          name: Credentials.server(host),
          base_dir: base,
          machine: host,
-         start: fn :anthropic, kind ->
-           Credentials.verify_banked_claude(config, host, kind)
+         start: fn ^provider, kind ->
+           Credentials.verify_banked_credential(config, provider, host, kind)
          end,
          stop: fn _ -> flunk("recheck must not stop the serving runtime") end,
-         onboarders: %{anthropic: fn _ -> flunk("recheck must not sign in") end}}
+         onboarders: %{provider => fn _ -> flunk("recheck must not sign in") end}}
       )
 
     %{
+      provider: provider,
       config: config,
       server: server,
       response: response,
@@ -62,59 +66,70 @@ defmodule Tightbeam.CredentialRecheckTest do
     }
   end
 
-  test "on-demand API clears the durable marker without changing the credential", ctx do
-    handler = Gateway.handlers(ctx.config)["onboard"]
+  for provider <- [:anthropic, :openai] do
+    @tag provider: provider
+    test "#{provider} on-demand API clears the durable marker without changing the credential",
+         ctx do
+      handler = Gateway.handlers(ctx.config)["onboard"]
 
-    assert %{ok: true, status: "verified"} =
-             handler.(%{
-               principal: {:process, "credential-test"},
-               origin: "process:credential-test",
-               params: %{provider: "anthropic", phase: "recheck"}
-             })
+      assert %{ok: true, status: "verified"} =
+               handler.(%{
+                 principal: {:process, "credential-test"},
+                 origin: "process:credential-test",
+                 params: %{provider: Atom.to_string(ctx.provider), phase: "recheck"}
+               })
 
-    assert_receive :provider_checked
-    assert Credentials.status(:anthropic, ctx.server) == :onboarded
-    assert File.read!(ctx.path) == "banked-credential-fixture"
-    metadata = JSON.decode!(File.read!(ctx.metadata_path))
-    refute Map.has_key?(metadata, "present_but_unverified")
-    assert metadata["custom"] == "preserved"
-    assert metadata["onboarded"]
+      assert_receive :provider_checked
+      assert Credentials.status(ctx.provider, ctx.server) == :onboarded
+      assert File.read!(ctx.path) == "banked-credential-fixture"
+      metadata = JSON.decode!(File.read!(ctx.metadata_path))
+      refute Map.has_key?(metadata, "present_but_unverified")
+      assert metadata["custom"] == "preserved"
+      assert metadata["onboarded"]
+    end
   end
 
-  test "admission recovers stale verification on the next attempt", ctx do
-    assert Credentials.admission_status(:anthropic, ctx.server) == :onboarded
-    assert_receive :provider_checked
-    assert Credentials.admission_status(:anthropic, ctx.server) == :onboarded
-    refute_receive :provider_checked
+  for provider <- [:anthropic, :openai] do
+    @tag provider: provider
+    test "#{provider} admission recovers stale verification on the next attempt", ctx do
+      assert Credentials.admission_status(ctx.provider, ctx.server) == :onboarded
+      assert_receive :provider_checked
+      assert Credentials.admission_status(ctx.provider, ctx.server) == :onboarded
+      refute_receive :provider_checked
+    end
   end
 
-  test "provider rejection stays unverified and visible across owner restart", ctx do
-    Agent.update(ctx.response, fn _ -> {:ok, %{status: 401}} end)
+  for provider <- [:anthropic, :openai] do
+    @tag provider: provider
+    test "#{provider} provider rejection stays unverified and visible across owner restart",
+         ctx do
+      Agent.update(ctx.response, fn _ -> {:ok, %{status: 401}} end)
 
-    assert {:error, {:credential_rejected, {:http_status, 401}}} =
-             Credentials.recheck(:anthropic, ctx.server)
+      assert {:error, {:credential_rejected, {:http_status, 401}}} =
+               Credentials.recheck(ctx.provider, ctx.server)
 
-    assert {:needs_onboarding, {:present_but_unverified, cause}} =
-             Credentials.status(:anthropic, ctx.server)
+      assert {:needs_onboarding, {:present_but_unverified, cause}} =
+               Credentials.status(ctx.provider, ctx.server)
 
-    assert cause["recheck"] =~ "credential_rejected"
-    metadata = JSON.decode!(File.read!(ctx.metadata_path))
-    assert metadata["present_but_unverified"] == cause
-    assert metadata["custom"] == "preserved"
-    assert File.read!(ctx.path) == "banked-credential-fixture"
-    GenServer.stop(ctx.server)
+      assert cause["recheck"] =~ "credential_rejected"
+      metadata = JSON.decode!(File.read!(ctx.metadata_path))
+      assert metadata["present_but_unverified"] == cause
+      assert metadata["custom"] == "preserved"
+      assert File.read!(ctx.path) == "banked-credential-fixture"
+      GenServer.stop(ctx.server)
 
-    {:ok, restarted} =
-      Credentials.start_link(
-        name: nil,
-        base_dir: ctx.config.base_dir,
-        machine: Placement.local_host_name()
-      )
+      {:ok, restarted} =
+        Credentials.start_link(
+          name: nil,
+          base_dir: ctx.config.base_dir,
+          machine: Placement.local_host_name()
+        )
 
-    assert {:needs_onboarding, {:present_but_unverified, ^cause}} =
-             Credentials.status(:anthropic, restarted)
+      assert {:needs_onboarding, {:present_but_unverified, ^cause}} =
+               Credentials.status(ctx.provider, restarted)
 
-    GenServer.stop(restarted)
+      GenServer.stop(restarted)
+    end
   end
 
   test "a managed home retains its failed recheck only for the checked epoch", ctx do
@@ -188,12 +203,15 @@ defmodule Tightbeam.CredentialRecheckTest do
     GenServer.stop(replaced)
   end
 
-  test "an unavailable provider never clears the failure marker", ctx do
-    Agent.update(ctx.response, fn _ -> {:error, :timeout} end)
+  for provider <- [:anthropic, :openai] do
+    @tag provider: provider
+    test "#{provider} an unavailable provider never clears the failure marker", ctx do
+      Agent.update(ctx.response, fn _ -> {:error, :timeout} end)
 
-    assert {:needs_onboarding, {:present_but_unverified, _}} =
-             Credentials.admission_status(:anthropic, ctx.server)
+      assert {:needs_onboarding, {:present_but_unverified, _}} =
+               Credentials.admission_status(ctx.provider, ctx.server)
 
-    refute JSON.decode!(File.read!(ctx.metadata_path))["onboarded"]
+      refute JSON.decode!(File.read!(ctx.metadata_path))["onboarded"]
+    end
   end
 end

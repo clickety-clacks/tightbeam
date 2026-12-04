@@ -506,8 +506,11 @@ defmodule Tightbeam.Gateway do
         end,
         park_edge: Tightbeam.CommandEdge.request_to(Tightbeam.AdapterCoordinator),
         start: fn
-          :anthropic, kind -> Tightbeam.Credentials.verify_banked_claude(config, machine, kind)
-          provider, kind -> start_provider_runtime(provider, kind, machine)
+          provider, kind when provider in [:anthropic, :openai] ->
+            Tightbeam.Credentials.verify_banked_credential(config, provider, machine, kind)
+
+          provider, kind ->
+            start_provider_runtime(provider, kind, machine)
         end,
         resume: fn _provider -> :ok end,
         capture_sessions: fn provider ->
@@ -7357,7 +7360,7 @@ defmodule Tightbeam.Gateway do
 
       {provider, ceremony} ->
         case params[:phase] do
-          "recheck" when provider == :anthropic ->
+          "recheck" when provider in [:anthropic, :openai] ->
             machine = params[:machine] || Placement.local_host_name()
 
             if Map.has_key?(Placement.hosts(config.base_dir, gateway_db(config)), machine) do
