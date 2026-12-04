@@ -287,7 +287,6 @@ defmodule Tightbeam.Identity.RailScopeMigration do
       stops: duplicate_stops ++ reaction_scan.stops
     }
 
-    initial = plan_decision_briefing(initial)
     upstream = plan_upstream(initial)
 
     initial
@@ -375,69 +374,6 @@ defmodule Tightbeam.Identity.RailScopeMigration do
       rows
     after
       Sqlite3.release(conn, statement)
-    end
-  end
-
-  # 0.1.16 shipped this org-wide rule in an optional bundle. Preserve its
-  # configured bytes as substrate law before applying kungfu scope isolation.
-  defp plan_decision_briefing(plan) do
-    bundle = "harklight-decision-briefings"
-
-    source =
-      Enum.find(
-        ["rules/briefings.toml", "kungfu/#{bundle}/rules/briefings.toml"],
-        &(Map.has_key?(plan.entries, &1) and
-            Map.get(plan.owner_by_path, &1) == {:kungfu, bundle})
-      )
-
-    destination = "rules/harklight-decision-request-briefing.toml"
-
-    cond do
-      source && unconfigured_decision_briefing?(Map.fetch!(plan.entries, source)) ->
-        %{
-          plan
-          | entries: Map.delete(plan.entries, source),
-            removals: MapSet.put(plan.removals, source),
-            removed_entries: plan.removed_entries ++ [%{"file" => source}]
-        }
-
-      source && not Map.has_key?(plan.entries, destination) ->
-        bytes = Map.fetch!(plan.entries, source)
-
-        %{
-          plan
-          | entries: plan.entries |> Map.delete(source) |> Map.put(destination, bytes),
-            removals: MapSet.put(plan.removals, source),
-            removed_entries:
-              plan.removed_entries ++ [%{"file" => source, "moved_to" => destination}]
-        }
-
-      true ->
-        plan
-    end
-  end
-
-  defp unconfigured_decision_briefing?(bytes) do
-    case Toml.decode!(bytes) do
-      %{
-        "rule" => [
-          %{
-            "name" => "harklight-decision-request-briefing",
-            "notice" => %{"target_role" => "CONFIGURE_DECISION_BRIEFING_ROLE"},
-            "deny_when" => conditions
-          }
-        ]
-      } = manifest when map_size(manifest) == 1 ->
-        Enum.any?(conditions, fn condition ->
-          condition == %{
-            "fact" => "decision_request.addressed_principal",
-            "op" => "eq",
-            "value" => "user:CONFIGURE_OWNER_ID"
-          }
-        end)
-
-      _ ->
-        false
     end
   end
 

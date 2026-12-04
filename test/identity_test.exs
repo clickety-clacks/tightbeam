@@ -1167,44 +1167,80 @@ defmodule Tightbeam.IdentityTest do
     refute deleted_path in receipt["paths"]
   end
 
-  test "relearn removes the old unconfigured briefing seed from the served identity", ctx do
-    path = "rules/harklight-decision-request-briefing.toml"
-    seed_path = Path.join(ctx.seed, path)
-    File.cp!(
-      Application.app_dir(:tightbeam, "priv/examples/harklight-decision-request-briefing.toml"),
-      seed_path
-    )
+  test "upgrade drops only the obsolete unconfigured briefing rule", ctx do
     assert :initialized = Identity.init!(ctx.base)
-    File.rm!(seed_path)
-
-    assert {:ok, revision} = relearn!(ctx.base, "operator")
     dir = Path.join(ctx.base, "identity")
-    assert git!(dir, ["ls-tree", revision, "--", path]) == ""
-  end
+    obsolete = "rules/harklight-decision-request-briefing.toml"
+    configured = "rules/organization-decision-notice.toml"
 
-  test "relearn keeps the configured copy of the former briefing seed", ctx do
-    path = "rules/harklight-decision-request-briefing.toml"
-    seed_path = Path.join(ctx.seed, path)
-    example =
-      Application.app_dir(:tightbeam, "priv/examples/harklight-decision-request-briefing.toml")
-    File.cp!(example, seed_path)
-    assert :initialized = Identity.init!(ctx.base)
-    File.rm!(seed_path)
+    placeholder = """
+    [[rule]]
+    name = "harklight-decision-request-briefing"
+    verb = "condition"
+    edges = ["row-commit"]
+    effect = "notice"
+    text = "route decision"
+    archetypes = ["*"]
+    deny_when = [
+      { fact = "condition_fact.kind", op = "eq", value = "decision-request-filed" },
+      { fact = "decision_request.addressed_principal", op = "eq", value = "user:CONFIGURE_OWNER_ID" }
+    ]
+    [rule.notice]
+    target_role = "CONFIGURE_DECISION_BRIEFING_ROLE"
+    prompt = "Investigate {decision_request_id}"
+    """
 
-    configured =
-      example
-      |> File.read!()
+    organization_rule =
+      placeholder
       |> String.replace("user:CONFIGURE_OWNER_ID", "user:fixture-owner")
       |> String.replace("CONFIGURE_DECISION_BRIEFING_ROLE", "fixture-briefing")
 
+    File.write!(Path.join(dir, obsolete), placeholder)
+    File.write!(Path.join(dir, configured), organization_rule)
+    git!(dir, ["add", "--", obsolete, configured])
+    git!(dir, ["commit", "-m", "fixture: historic seed and separately configured rule"], "operator")
+    git!(dir, ["update-ref", "refs/heads/tightbeam/live", "main"])
+
+    assert :ok = Identity.remove_obsolete_briefing_placeholder!(ctx.base)
+    rev = Identity.live_revision!(ctx.base)
+
+    assert git!(dir, ["ls-tree", rev, "--", obsolete]) == ""
+    assert git!(dir, ["show", "#{rev}:#{configured}"]) == String.trim_trailing(organization_rule)
+    assert :ok = Identity.remove_obsolete_briefing_placeholder!(ctx.base)
+    assert Identity.live_revision!(ctx.base) == rev
+  end
+
+  test "upgrade leaves a configured rule at the former seed path untouched", ctx do
+    assert :initialized = Identity.init!(ctx.base)
     dir = Path.join(ctx.base, "identity")
+    path = "rules/harklight-decision-request-briefing.toml"
+
+    configured = """
+    [[rule]]
+    name = "harklight-decision-request-briefing"
+    verb = "condition"
+    edges = ["row-commit"]
+    effect = "notice"
+    text = "route an organization decision"
+    archetypes = ["*"]
+    deny_when = [
+      { fact = "condition_fact.kind", op = "eq", value = "decision-request-filed" },
+      { fact = "decision_request.addressed_principal", op = "eq", value = "user:fixture-owner" }
+    ]
+    [rule.notice]
+    target_role = "fixture-briefing"
+    prompt = "Investigate {decision_request_id}"
+    """
+
     File.write!(Path.join(dir, path), configured)
     git!(dir, ["add", "--", path])
-    git!(dir, ["commit", "-m", "configure the briefing rule"], "operator")
+    git!(dir, ["commit", "-m", "fixture: configured former seed rule"], "operator")
+    git!(dir, ["update-ref", "refs/heads/tightbeam/live", "main"])
+    before = Identity.live_revision!(ctx.base)
 
-    assert {:ok, revision} = relearn!(ctx.base, "operator")
-    assert git!(dir, ["show", "#{revision}:#{path}"]) == String.trim(configured)
-    assert git!(dir, ["ls-tree", "tightbeam/upstream", "--", path]) == ""
+    assert :ok = Identity.remove_obsolete_briefing_placeholder!(ctx.base)
+    assert Identity.live_revision!(ctx.base) == before
+    assert File.read!(Path.join(dir, path)) == configured
   end
 
   test "relearn preserves an org deletion when product bytes are unchanged", ctx do

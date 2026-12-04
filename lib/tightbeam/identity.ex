@@ -219,6 +219,94 @@ defmodule Tightbeam.Identity do
   @spec init!(String.t()) :: :initialized | :noop
   def init!(base_dir), do: init_with_seed!(base_dir, :neutral)
 
+  @doc false
+  def remove_obsolete_briefing_placeholder!(base_dir) do
+    dir = identity_dir(base_dir)
+    live = current_live_revision!(base_dir)
+
+    obsolete_paths =
+      Enum.filter(
+        [
+          "rules/harklight-decision-request-briefing.toml",
+          "rules/briefings.toml",
+          "kungfu/harklight-decision-briefings/rules/briefings.toml"
+        ],
+        fn path ->
+          tree_entry(dir, live, path) &&
+            obsolete_briefing_placeholder?(git_show_bytes!(dir, live, path))
+        end
+      )
+
+    if obsolete_paths != [] and
+         git_output!(dir, ["rev-parse", "main"]) == live and
+         git_output!(dir, ["branch", "--show-current"]) == "main" and
+         git_output!(dir, ["status", "--porcelain"]) == "" do
+      receipt_paths =
+        for name <- learned_bundle_names(dir),
+            receipt = read_receipt!(dir, "main", name),
+            Enum.any?(obsolete_paths, &(&1 in receipt.paths)),
+            do: receipt_path(name)
+
+      paths = obsolete_paths ++ receipt_paths
+
+      fingerprint =
+        try do
+          Enum.each(obsolete_paths, fn path ->
+            File.rm!(Path.join(dir, path))
+            remove_path_from_receipts!(dir, path)
+          end)
+
+          fingerprint = validate_candidate_tree!(dir, live)
+          git!(dir, ["add", "--" | paths])
+
+          git!(
+            dir,
+            ["commit", "-m", "identity: remove obsolete briefing placeholder", "--" | paths],
+            "tightbeam"
+          )
+
+          fingerprint
+        rescue
+          error ->
+            git!(dir, ["restore", "--staged", "--worktree", "--" | paths])
+            reraise error, __STACKTRACE__
+        end
+
+      candidate = candidate_result(dir, live, fingerprint)
+      {:ok, _revision} = publish_live!(base_dir, candidate)
+    end
+
+    :ok
+  end
+
+  defp obsolete_briefing_placeholder?(bytes) do
+    case Toml.decode(bytes) do
+      {:ok,
+       %{
+         "rule" => [
+           %{
+             "name" => "harklight-decision-request-briefing",
+             "verb" => "condition",
+             "effect" => "notice",
+             "notice" => %{"target_role" => "CONFIGURE_DECISION_BRIEFING_ROLE"},
+             "deny_when" => conditions
+           }
+         ]
+       } = document}
+      when map_size(document) == 1 and is_list(conditions) ->
+        Enum.any?(conditions, fn condition ->
+          condition == %{
+            "fact" => "decision_request.addressed_principal",
+            "op" => "eq",
+            "value" => "user:CONFIGURE_OWNER_ID"
+          }
+        end)
+
+      _ ->
+        false
+    end
+  end
+
   defp init_with_seed!(base_dir, seed) do
     identity_dir = identity_dir(base_dir)
 
@@ -2101,7 +2189,6 @@ defmodule Tightbeam.Identity do
             cleanup_product_merge!(dir, incoming)
             {:error, String.trim(output)}
           else
-            retain_configured_briefing_rule!(dir, incoming)
             force_provenance_conflicts!(dir, metadata)
 
             # Keep the exact shipped seed in the product snapshot. An existing
@@ -2154,27 +2241,6 @@ defmodule Tightbeam.Identity do
   end
 
   defp apply_handoff_policy!(_dir, nil), do: :ok
-
-  # A modified copy of the former shipped example is organization law.
-  # Keep the org side of its modify/delete conflict when retiring that seed.
-  defp retain_configured_briefing_rule!(dir, incoming) do
-    path = "rules/harklight-decision-request-briefing.toml"
-
-    if is_nil(tree_entry(dir, incoming, path)) and File.regular?(Path.join(dir, path)) and
-         path in conflict_paths(dir) do
-      case System.cmd("git", ["show", ":1:#{path}"], cd: dir, stderr_to_stdout: true) do
-        {base, 0} ->
-          old_seed = "ede2b07e146ed0339ca330610dc6c9621c01225a56be89814f751f5aeeb21e97"
-
-          if Base.encode16(:crypto.hash(:sha256, base), case: :lower) == old_seed do
-            git!(dir, ["add", "--", path])
-          end
-
-        _ ->
-          :ok
-      end
-    end
-  end
 
   defp run_before_commit(callback, dir, incoming, expected_prior) do
     case callback.() do
