@@ -11,6 +11,7 @@ defmodule Tightbeam.HarnessRecoveryMainWakeTest do
     LaneManager,
     Ledger,
     Model,
+    NoticeBatcher,
     Org,
     Projection,
     Rules,
@@ -820,6 +821,104 @@ defmodule Tightbeam.HarnessRecoveryMainWakeTest do
     reload_identity_rules!(base)
     assert :ok = Tightbeam.RowReactions.recover(ctx.db)
     assert notice!(ctx.db, hold.id, "owner-a").state == "attempting"
+  end
+
+  test "an ordinary due notice delivers after a different rule fails with capture off", ctx do
+    previous = Application.get_env(:tightbeam, :row_reaction_work_item_state_capture)
+    Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, false)
+
+    on_exit(fn ->
+      if is_nil(previous),
+        do: Application.delete_env(:tightbeam, :row_reaction_work_item_state_capture),
+        else: Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, previous)
+    end)
+
+    {_loaded, base} = load_seed_reactions!()
+    rule_path = Path.join([base, "identity", "rules", "harness-recovery-main-wake.toml"])
+
+    broken_recovery =
+      File.read!(rule_path)
+      |> String.replace(
+        "value.hold_id = { ref = \"event.source.id\" }",
+        "value.hold_id = { ref = \"event.after.missing_id\" }"
+      )
+
+    healthy_rule = """
+
+    [[reaction]]
+    name = "ordinary-recovery-sibling"
+    family = "ordinary-recovery-sibling"
+    policy_context = "organization"
+    archetypes = ["*"]
+    events = ["harness_health_hold"]
+    when = { op = "eq", args = [{ ref = "event.transition" }, "resolved"] }
+
+    [[reaction.effects]]
+    slot = "notice"
+    kind = "notice"
+    when = true
+    value = { wake_id = "w_ordinary_recovery_sibling", session_key = "#{ctx.main.session_key}", owner_user_id = "owner-a", origin = "process:tightbeam", prompt = "healthy recovery sibling", due_at = 4102444800000, on_unavailable = "schedule" }
+    """
+
+    File.write!(rule_path, broken_recovery <> healthy_rule)
+    reload_identity_rules!(base)
+
+    at = System.system_time(:millisecond)
+    member = recovery_member!(ctx.db, "agent:wi3:ordinary-sibling", "owner-a")
+    {hold, condition} = open_other_hold!(ctx.db, member, "ordinary-sibling", at)
+    resolve_other_hold!(ctx.db, hold, member, condition, at + 1, "ordinary-sibling")
+    assert_recovery_action_pending!(ctx.db, hold.id)
+    assert Wakes.get(ctx.db, "w_ordinary_recovery_sibling").state == "pending"
+
+    assert {:ok, [[before_attempts]]} =
+             DB.query(
+               ctx.db,
+               "SELECT attempts FROM row_reaction_actions WHERE eventId=?1 AND family='harness-recovery'",
+               ["harness-health-hold:#{hold.id}:resolved"]
+             )
+
+    failing_rule = """
+
+    [[reaction]]
+    name = "ordinary-recovery-failing-sibling"
+    family = "ordinary-recovery-failing-sibling"
+    policy_context = "organization"
+    archetypes = ["*"]
+    events = ["harness_health_hold"]
+    when = { ref = "event.after.state" }
+
+    [[reaction.effects]]
+    slot = "notice"
+    kind = "notice"
+    when = true
+    value = { wake_id = "w_ordinary_recovery_failing_sibling", session_key = "#{ctx.main.session_key}", owner_user_id = "owner-a", origin = "process:tightbeam", prompt = "must not elect", due_at = 1, on_unavailable = "schedule" }
+    """
+
+    File.write!(rule_path, broken_recovery <> healthy_rule <> failing_rule)
+    reload_identity_rules!(base)
+
+    assert {:ok, []} =
+             DB.query(ctx.db, "UPDATE wakes SET dueAt=1 WHERE wakeId=?1", [
+               "w_ordinary_recovery_sibling"
+             ])
+
+    _ = NoticeBatcher.recover(ctx.db, System.system_time(:millisecond) + 1000)
+    assert [%{delivery_wake_id: carrier}] =
+             NoticeBatcher.source_refs(ctx.db, "w_ordinary_recovery_sibling")
+
+    assert {:ok, [[1]]} =
+             DB.query(ctx.db, "SELECT COUNT(*) FROM turns WHERE wakeId=?1", [carrier])
+
+    assert {:ok, [["pending", error, attempts]]} =
+             DB.query(
+               ctx.db,
+               "SELECT status,lastError,attempts FROM row_reaction_actions WHERE eventId=?1 AND family='harness-recovery'",
+               ["harness-health-hold:#{hold.id}:resolved"]
+             )
+
+    assert error =~ "reaction condition must be boolean"
+    assert attempts > before_attempts
+    assert Wakes.get(ctx.db, "w_ordinary_recovery_failing_sibling") == nil
   end
 
   test "other resolution delivers its distinct text without claiming a successful turn", ctx do

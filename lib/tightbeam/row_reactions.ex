@@ -709,7 +709,7 @@ defmodule Tightbeam.RowReactions do
                [wake_id]
              ) do
           [[_, state]] when state in ["held", "canceled"] -> :held
-          [[id, _]] -> if(recheck_failed?(check, id), do: :held, else: :ready)
+          [[id, _]] -> if(recheck_failed?(check, id, event["kind"]), do: :held, else: :ready)
           _ -> :ready
         end
     end
@@ -865,10 +865,13 @@ defmodule Tightbeam.RowReactions do
     end
   end
 
-  defp recheck_failed?({:ok, failed_actions}, action_id),
+  defp recheck_failed?({:ok, failed_actions}, action_id, _kind),
     do: MapSet.member?(failed_actions, action_id)
 
-  defp recheck_failed?(:failed_all, _action_id), do: true
+  # Older event kinds use a single planner pass. After its outer rescue, their
+  # persisted action status remains the delivery decision, as before capture.
+  defp recheck_failed?(:failed_all, _action_id, "work_item_state_change"), do: true
+  defp recheck_failed?(:failed_all, _action_id, _kind), do: false
 
   defp execute_action(
          _txn,
