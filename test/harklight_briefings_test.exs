@@ -156,6 +156,8 @@ defmodule Tightbeam.HarklightBriefingsTest do
       end
     end
 
+    assert :ok = Tightbeam.Schema.ensure_all(ctx.db)
+
     if topology == :same_compiler do
       assert {:error, "harklight_briefing_association_unresolved", _} =
                HarklightBriefings.reserve_send(ctx.db, ctx.call, request_id)
@@ -198,6 +200,43 @@ defmodule Tightbeam.HarklightBriefingsTest do
                """,
                [request_id]
              )
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               assert :ok =
+                        HarklightBriefings.bind_send_in_txn(
+                          txn,
+                          "operation-a",
+                          receiver_a,
+                          payload,
+                          "handle-a",
+                          "sender",
+                          "item-a"
+                        )
+
+               for {handle, compiler} <- [{"handle-a", receiver_a}, {"handle-b", receiver_b}] do
+                 DB.Txn.q(
+                   txn,
+                   """
+                   INSERT INTO harklight_wake_handles
+                     (handle,sessionKey,host,state,createdAt,updatedAt)
+                   VALUES (?1,?2,'fixture','active',1,1)
+                   """,
+                   [handle, compiler]
+                 )
+               end
+
+               assert HarklightBriefings.chat_prompt_context_in_txn(txn, "handle-a", "sender", "item-a") =~
+                        request_id
+
+               assert HarklightBriefings.chat_prompt_context_in_txn(txn, "handle-b", "sender", "item-b") =~
+                        request_id
+
+               assert HarklightBriefings.chat_prompt_context_in_txn(txn, "handle-a", "sender", "item-b") ==
+                        ""
+
+               :ok
+             end)
   end
 
   test "catchup stages every open request and admits only the requested number once", ctx do
