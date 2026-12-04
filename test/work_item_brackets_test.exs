@@ -731,10 +731,24 @@ defmodule Tightbeam.WorkItemBracketsTest do
 
     File.write!(rule_path, String.replace(rule_source, "Resume this item", "Changed subject"))
     Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
-    assert :ok = Tightbeam.RowReactions.Assign.run(ctx.db, action_id, 1, facts)
+
+    assert_raise RuntimeError, ~r/reaction assignment action failed/, fn ->
+      Tightbeam.RowReactions.Assign.run(ctx.db, action_id, 1, facts)
+    end
+
+    assert {:ok, [[0]]} =
+             DB.query(ctx.db, "SELECT COUNT(*) FROM assignments WHERE workItemId=?1", [item.id])
+
+    assert {:ok, [["pending", stale_error]]} =
+             DB.query(ctx.db, "SELECT status,lastError FROM row_reaction_actions WHERE id=?1", [
+               action_id
+             ])
+
+    assert stale_error =~ "reaction_action_stale"
 
     File.write!(rule_path, rule_source)
     Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    assert :ok = Tightbeam.RowReactions.Assign.run(ctx.db, action_id, 1, facts)
 
     assert {:ok, [[assignment_id, "holder", "Resume this item"]]} =
              DB.query(

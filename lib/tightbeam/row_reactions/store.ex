@@ -171,7 +171,8 @@ defmodule Tightbeam.RowReactions.Store do
             # A command action keeps the invocation and revision accepted at
             # its source commit. Current law can withdraw it, but cannot
             # silently change what that accepted action will dispatch.
-            if plan.kind != "assign", do: cancel_unplanned(txn, action, plan, at)
+            if plan.kind != "assign" or plan.provenance != action["plan"]["provenance"],
+              do: cancel_unplanned(txn, action, plan, at)
           else
             Txn.q(
               txn,

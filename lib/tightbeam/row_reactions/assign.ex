@@ -19,6 +19,7 @@ defmodule Tightbeam.RowReactions.Assign do
     DB,
     Dispatch,
     ErrorDiagnostic,
+    Gateway,
     Idempotency,
     RailRemedy,
     Recognition,
@@ -70,9 +71,23 @@ defmodule Tightbeam.RowReactions.Assign do
       action ->
         case assign_call(db, action, org) do
           {:ok, call} ->
+            call =
+              Map.put(call, :on_work_item_interlock, fn txn ->
+                case RowReactions.claim_assignment_in_txn(txn, action) do
+                  :ok ->
+                    :ok
+
+                  {:error, reason} ->
+                    throw(
+                      {:delivery_owner_error,
+                       %{code: Atom.to_string(reason), message: inspect(reason)}}
+                    )
+                end
+              end)
+
             outcome =
               try do
-                Dispatch.dispatch(db, handlers(db), call)
+                Dispatch.dispatch(db, Gateway.handlers(%{db: db}), call)
               rescue
                 error -> {:error, ErrorDiagnostic.safe_log_summary(error)}
               catch
@@ -102,13 +117,7 @@ defmodule Tightbeam.RowReactions.Assign do
              %{"org" => ^org, "event_id" => ^event_id, "status" => "pending"} = action ->
                case accepted_assignment_in_txn(txn, org, id, action) do
                  nil ->
-                   {event, _} = Store.event(txn, org, event_id)
-                   RowReactions.reconcile(txn, event)
-
-                   case Store.action(txn, id) do
-                     %{"status" => "pending"} = current -> current
-                     _ -> nil
-                   end
+                   action
 
                  assignment_id ->
                    {:accepted, assignment_id}
@@ -200,9 +209,6 @@ defmodule Tightbeam.RowReactions.Assign do
       {:error, error} -> raise error
     end
   end
-
-  defp handlers(db),
-    do: :persistent_term.get({Tightbeam.FilingRemedy, GenServer.whereis(db)}, nil)
 
   defp now, do: System.system_time(:millisecond)
 end
