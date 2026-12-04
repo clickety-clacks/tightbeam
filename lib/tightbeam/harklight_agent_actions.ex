@@ -117,7 +117,7 @@ defmodule Tightbeam.HarklightAgentActions do
 
     with true <- is_binary(session) and call[:principal] == {:session, session},
          true <- call[:transport_session_key] == session,
-         %{state: "active", host: ^host} <- Org.get(db, session),
+         %{state: "active"} <- Org.get(db, session),
          :ok <- allowed_params(call.params, allowed),
          {:ok, handle} <- required_text(call.params[:handle]) do
       case DB.query(

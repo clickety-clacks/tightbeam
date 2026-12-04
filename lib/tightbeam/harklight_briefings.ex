@@ -1,7 +1,7 @@
 defmodule Tightbeam.HarklightBriefings do
   @moduledoc false
 
-  alias Tightbeam.{DB, Devices, Escalation, HarklightFailures, Id, Org, Placement, Rules, Wakes}
+  alias Tightbeam.{DB, Devices, Escalation, HarklightFailures, Id, Org, Rules, Wakes}
   alias Tightbeam.DB.Txn
   alias Tightbeam.RowReactions.Store
   alias Tightbeam.RuleRuntime
@@ -1590,10 +1590,8 @@ defmodule Tightbeam.HarklightBriefings do
   end
 
   defp authenticated_origin(db, call) do
-    local_host = Placement.local_host_name()
-
     case Org.get(db, call.session_key) do
-      %{state: "active", host: ^local_host}
+      %{state: "active"}
       when is_binary(call.session_key) and call.principal == {:session, call.session_key} and
              call.transport_session_key == call.session_key ->
         :ok

@@ -19,7 +19,7 @@ defmodule Tightbeam.HarklightBriefingsTest do
 
   @owner "briefing-test-owner"
 
-  setup do
+  setup tags do
     db = :"harklight_briefings_#{System.unique_integer([:positive])}"
     start_supervised!({DB, path: ":memory:", name: db})
     :ok = ensure_all_schemas(db)
@@ -28,6 +28,7 @@ defmodule Tightbeam.HarklightBriefingsTest do
     main = create_session(db, Org.personal_session_key(@owner), "Main")
     compiler = create_session(db, "briefing-compiler", "Compiler", main.session_key)
     consumer = create_session(db, "briefing-consumer", "Consumer", main.session_key)
+    if tags[:satellite_origin], do: Org.set_host(db, compiler.session_key, "satellite")
 
     base_dir =
       Path.join(System.tmp_dir!(), "harklight-briefings-#{System.unique_integer([:positive])}")
@@ -446,6 +447,7 @@ defmodule Tightbeam.HarklightBriefingsTest do
              DB.query(ctx.db, "SELECT status FROM decision_requests WHERE id=?1", [request.id])
   end
 
+  @tag satellite_origin: true
   test "a filed request wake is reused and its compiler reserves one durable send identity",
        ctx do
     load_briefing_rule(ctx, ctx.consumer.session_key)

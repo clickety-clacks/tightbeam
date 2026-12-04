@@ -1254,7 +1254,7 @@ defmodule Tightbeam.HarklightSend do
 
   defp origin_ready?(db, session_key) do
     case Org.get(db, session_key) do
-      %{state: "active", host: host} -> host == Placement.local_host_name()
+      %{state: "active"} -> true
       _ -> false
     end
   end

@@ -294,7 +294,7 @@ defmodule Tightbeam.HarklightWakes do
               match?(%{state: "retired"}, Org.get_in_txn(txn, receiver)) and
               not actual_receiver_eligible_in_txn?(txn, handle, origin, host)) do
         case successor_in_txn(txn, session_key) do
-          %{session_key: successor, host: ^host} ->
+          %{session_key: successor} ->
             Txn.q(
               txn,
               "INSERT OR IGNORE INTO harklight_wake_follows(followId,sessionKey,kind,handle,senderId,messageId,state,createdAt) VALUES(?1,?2,'conversation',?3,NULL,'','open',?4)",
@@ -476,14 +476,16 @@ defmodule Tightbeam.HarklightWakes do
   # external adapter must execute or recover only this persisted operation and
   # must pass the original confirmed result to bind_send/8. No wire command may
   # assert a result or binding on the adapter's behalf.
+  # The saved host owns the Agent journal and listener. Session placement is
+  # independent: replies enter the ordinary wake route for the receiving session.
   def prepare_send(db, call, op_id, payload) do
     session_key = call.session_key
 
     with true <- authenticated_origin?(call),
          true <- is_binary(op_id) and Regex.match?(@uuid4, op_id),
          true <- is_binary(payload) and payload != "",
-         %{state: "active", host: host} <- Org.get(db, session_key),
-         true <- host == Placement.local_host_name() do
+         %{state: "active"} <- Org.get(db, session_key),
+         host = Placement.local_host_name() do
       now = System.system_time(:millisecond)
       supersedes = pending_supersede_targets(payload)
 
@@ -540,8 +542,8 @@ defmodule Tightbeam.HarklightWakes do
          true <- is_binary(message_id) and message_id != "",
          true <- command in ["revise", "retract"],
          true <- is_list(request) and request != [] and Enum.all?(request, &is_binary/1),
-         %{state: "active", host: host} <- Org.get(db, session_key),
-         true <- host == Placement.local_host_name() do
+         %{state: "active"} <- Org.get(db, session_key),
+         host = Placement.local_host_name() do
       now = System.system_time(:millisecond)
 
       payload =
@@ -618,8 +620,8 @@ defmodule Tightbeam.HarklightWakes do
          true <- is_binary(handle) and Regex.match?(@uuid4, handle),
          true <-
            is_binary(sender_id) and sender_id != "" and is_binary(message_id) and message_id != "",
-         %{state: "active", host: host} <- Org.get(db, session_key),
-         true <- host == Placement.local_host_name() do
+         %{state: "active"} <- Org.get(db, session_key),
+         host = Placement.local_host_name() do
       now = System.system_time(:millisecond)
       pointer = Org.current_pointer(db, session_key)
       vendor_id = if pointer, do: pointer.harness_session_id, else: nil
@@ -771,8 +773,8 @@ defmodule Tightbeam.HarklightWakes do
 
   def mark_send_attempt(db, call, op_id, payload) do
     with true <- authenticated_origin?(call),
-         %{state: "active", host: host} <- Org.get(db, call.session_key),
-         true <- host == Placement.local_host_name() do
+         %{state: "active"} <- Org.get(db, call.session_key),
+         host = Placement.local_host_name() do
       case DB.transaction(db, fn txn ->
              case Txn.q(
                     txn,
@@ -838,8 +840,8 @@ defmodule Tightbeam.HarklightWakes do
            is_binary(sender_id) and sender_id != "" and is_binary(message_id) and
              message_id != "" and (is_nil(supplied_vendor_id) or is_binary(supplied_vendor_id)),
          true <- is_nil(supplied_vendor_id) or is_nil(pointer) or supplied_vendor_id == vendor_id,
-         %{state: "active", host: host} <- Org.get(db, session_key),
-         true <- host == Placement.local_host_name() do
+         %{state: "active"} <- Org.get(db, session_key),
+         host = Placement.local_host_name() do
       now = System.system_time(:millisecond)
 
       case DB.transaction(db, fn txn ->
@@ -971,8 +973,7 @@ defmodule Tightbeam.HarklightWakes do
   def restore_listener(db, call, handle) do
     with true <- authenticated_origin?(call),
          true <- is_binary(handle) and Regex.match?(@uuid4, handle),
-         %{state: "active", host: host} <- Org.get(db, call.session_key),
-         true <- host == Placement.local_host_name(),
+         %{state: "active"} <- Org.get(db, call.session_key),
          pid when is_pid(pid) <- Process.whereis(__MODULE__) do
       case GenServer.call(pid, {:restore_listener, call.session_key, handle}, :infinity) do
         {:ok, listener_state} ->
@@ -2909,8 +2910,8 @@ defmodule Tightbeam.HarklightWakes do
                """
                SELECT 1
                FROM harklight_wake_handles h
-               JOIN sessions s ON s.state='active' AND s.host=?2
-               WHERE h.handle=?1 AND (
+               JOIN sessions s ON s.state='active'
+               WHERE h.handle=?1 AND h.host=?2 AND (
                  s.sessionKey=COALESCE(h.currentReceiverSessionKey,h.sessionKey) OR EXISTS (
                    SELECT 1 FROM harklight_wake_follows f
                    WHERE f.handle=h.handle AND f.sessionKey=s.sessionKey AND f.state='open'
@@ -2931,7 +2932,7 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  defp actual_receiver_eligible_in_txn?(txn, handle, _session_key, host) do
+  defp actual_receiver_eligible_in_txn?(txn, handle, _session_key, _host) do
     [[receiver]] =
       Txn.q(
         txn,
@@ -2939,17 +2940,17 @@ defmodule Tightbeam.HarklightWakes do
         [handle]
       )
 
-    match?(%{state: "active", host: ^host}, Org.get_in_txn(txn, receiver)) or
+    match?(%{state: "active"}, Org.get_in_txn(txn, receiver)) or
       Txn.q(
         txn,
         """
         SELECT 1
         FROM harklight_wake_follows f
         JOIN sessions s ON s.sessionKey=f.sessionKey
-        WHERE f.handle=?1 AND f.state='open' AND s.state='active' AND s.host=?2
+        WHERE f.handle=?1 AND f.state='open' AND s.state='active'
         LIMIT 1
         """,
-        [handle, host]
+        [handle]
       ) != []
   end
 
@@ -3775,10 +3776,10 @@ defmodule Tightbeam.HarklightWakes do
               " #{String.upcase(operation)} failure: #{diagnostic}."
 
             {"origin_unavailable", _, _} ->
-              " The original session is inactive or no longer belongs to the recorded host."
+              " The conversation has no active receiving session."
 
             {"origin_host_mismatch", _, _} ->
-              " The original session belongs to another host; this host cannot resume it."
+              " The conversation journal belongs to another Gateway host; this host cannot resume it."
 
             _ ->
               " Failure cause is unknown. No safe Agent CLI diagnostic was captured."
@@ -4260,11 +4261,11 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  defp prepare_eligible_listener(db, handle, session_key, host, saved_vendor_id, gate) do
+  defp prepare_eligible_listener(db, handle, session_key, _host, saved_vendor_id, gate) do
     vendor_identity =
       DB.read_transaction(db, fn txn ->
         case Org.get_in_txn(txn, session_key) do
-          %{state: "active", host: ^host} ->
+          %{state: "active"} ->
             case Org.current_pointer_snapshot_in_txn(txn, session_key) do
               %{harness_session_id: id} -> id
               nil -> saved_vendor_id
@@ -6198,11 +6199,8 @@ defmodule Tightbeam.HarklightWakes do
     (own_recipients ++ conversation_recipients ++ message_recipients)
     |> Enum.filter(fn recipient ->
       case Org.get_in_txn(txn, recipient) do
-        %{state: "active", host: host} ->
-          Txn.q(txn, "SELECT 1 FROM harklight_wake_handles WHERE handle=?1 AND host=?2", [
-            handle,
-            host
-          ]) != []
+        %{state: "active"} ->
+          true
 
         _ ->
           false
