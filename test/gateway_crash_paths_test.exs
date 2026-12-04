@@ -39,6 +39,10 @@ defmodule Tightbeam.GatewayCrashPathsTest do
        %{tmp_dir: tmp} do
     output = runtime_output!(tmp, "database-owner-restart")
     assert output =~ "gateway recovery: replacement database owner completed one filing remedy"
+
+    assert length(Regex.scan(~r/database owner exited \(exit killed: process killed\)/, output)) ==
+             1
+
     assert output =~ "startup recover_prior_run: skipped (root already started)"
     # Preparation runs for the fixture's seed connection, cold boot, and the
     # replacement owner. Restarting only the manager leaves the store prepared.

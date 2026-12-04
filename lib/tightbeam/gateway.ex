@@ -3697,17 +3697,26 @@ defmodule Tightbeam.Gateway do
         current_efforts =
           case runtime_model &&
                  Enum.find(catalog, &ModelCatalog.names_same_model?(&1, runtime_model)) do
-            nil -> []
+            nil ->
+              case runtime_model &&
+                     Tightbeam.KnownModels.Lookup.lookup(session.harness, runtime_model) do
+                %{"efforts" => efforts} when is_list(efforts) -> efforts
+                _ -> nil
+              end
+
             entry -> entry.efforts
           end
 
         reasoning_capability =
           case current_efforts do
-            [] ->
+            efforts when efforts in [nil, []] ->
               reason =
-                if is_nil(runtime_model),
-                  do: "current model is unknown",
-                  else: "current model has no effort tiers"
+                cond do
+                  is_nil(runtime_model) -> "current model is unknown"
+                  is_nil(efforts) and Tightbeam.FeatureFlags.known_models?() ->
+                    "current model effort tiers are unknown"
+                  true -> "current model has no effort tiers"
+                end
 
               unsupported.(reason)
 
@@ -3787,7 +3796,7 @@ defmodule Tightbeam.Gateway do
             setVerbosity: unsupported.("not supported"),
             canCancelCurrentRun: true,
             canChangeModel: enabled,
-            canChangeReasoning: current_efforts != [],
+            canChangeReasoning: current_efforts not in [nil, []],
             canChangeFastMode: fast_projection.fast_status == "known",
             canChangeVerbosity: false,
             readOnlyStatus: false

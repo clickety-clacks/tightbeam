@@ -11,6 +11,9 @@ defmodule Tightbeam.FeatureFlags do
   # {documented name, application key, environment key, default, storage effect, parser}
   # Keep startup order so invalid input is refused in the same order as before.
   @early_startup [
+    {"TIGHTBEAM_KNOWN_MODELS", :known_models, "TIGHTBEAM_KNOWN_MODELS", false, :none, :boolean},
+    {"TIGHTBEAM_KNOWN_MODELS_REFRESH", :known_models_refresh, "TIGHTBEAM_KNOWN_MODELS_REFRESH",
+     false, :data, :boolean},
     {"TIGHTBEAM_ANTIGRAVITY_INTERACTIVE", :antigravity_interactive,
      "TIGHTBEAM_ANTIGRAVITY_INTERACTIVE", false, :data, :enable_only},
     {"TIGHTBEAM_HARKLIGHT_ITEM_ID_CAPTURE", :harklight_item_id_capture,
@@ -181,6 +184,9 @@ defmodule Tightbeam.FeatureFlags do
   """
   @spec follow_up_data_rows?() :: boolean()
   def follow_up_data_rows?, do: read(:follow_up_data_rows) == true
+
+  @doc "Whether consumers may use the shipped advisory model metadata."
+  def known_models?, do: Tightbeam.KnownModels.Lookup.enabled?()
 
   @doc "Whether launching the interactive Antigravity CLI is opted in."
   @spec antigravity_interactive?() :: boolean()

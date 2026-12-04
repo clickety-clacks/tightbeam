@@ -182,12 +182,16 @@ defmodule Tightbeam.Application do
       # Lane naming registry and the task supervisor for turn work.
       {Registry, keys: :unique, name: Tightbeam.LaneRegistry},
       {Task.Supervisor, name: Tightbeam.TurnTaskSupervisor},
+      if(Tightbeam.FeatureFlags.known_models?(),
+        do: {Tightbeam.KnownModels, base_dir: base_dir}
+      ),
       # Lanes: many cheap independent children -> generous restart intensity.
       {DynamicSupervisor,
        strategy: :one_for_one, name: Tightbeam.LaneSupervisor, max_restarts: 50, max_seconds: 10}
       # LaneManager (reconciler) is started once a runner is composed by the
       # gateway composition root; see Tightbeam.Gateway (E2).
     ]
+    |> Enum.reject(&is_nil/1)
   end
 
   defp database_child(path, config) do
@@ -202,8 +206,13 @@ defmodule Tightbeam.Application do
   end
 
   @doc false
-  def start_database(opts),
-    do: StartupPhase.run(:open_database, fn -> Tightbeam.DB.start_link(opts) end)
+  def start_database(opts) do
+    with {:ok, owner} = started <-
+           StartupPhase.run(:open_database, fn -> Tightbeam.DB.start_link(opts) end) do
+      Tightbeam.DBObservation.watch_owner(owner)
+      started
+    end
+  end
 
   @doc false
   def runtime_child(children) do

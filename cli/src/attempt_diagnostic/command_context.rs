@@ -52,6 +52,7 @@ impl CommandContext {
             | GithubAuthCheck { .. }
             | Capacity { .. }
             | SessionConnect { .. }
+            | DecisionWatch { .. }
             | SessionDiagnose { .. } => {
                 return None;
             }
@@ -350,9 +351,11 @@ fn dispatch_effect(command: &Command) -> EffectContract {
         };
     }
     match command {
-        IdentityCurrent | GithubAuthCheck { .. } | SessionConnect { .. } | Capacity { .. } => {
-            Unknown
-        }
+        IdentityCurrent
+        | GithubAuthCheck { .. }
+        | SessionConnect { .. }
+        | DecisionWatch { .. }
+        | Capacity { .. } => Unknown,
         // A described command's description does not yet say whether retrying it
         // is safe, so it gets no retry advice.
         Described { .. } => Unknown,
