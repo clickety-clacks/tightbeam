@@ -4535,7 +4535,7 @@ defmodule Tightbeam.Acp.AdapterTest do
     assert Process.alive?(adapter)
   end
 
-  test "Claude none needs provider confirmation after fresh onboarding and adapter restart" do
+  test "Claude subscription none does not probe or revoke after onboarding and restart" do
     owner = self()
 
     base =
@@ -4544,9 +4544,6 @@ defmodule Tightbeam.Acp.AdapterTest do
     on_exit(fn -> File.rm_rf!(base) end)
     home = Tightbeam.Homes.home_path(base, "testhost", :claude)
     metadata_path = Path.join([home, ".tightbeam", "credential.json"])
-    {:ok, provider_status} = Agent.start_link(fn -> 200 end)
-    on_exit(fn -> if Process.alive?(provider_status), do: Agent.stop(provider_status) end)
-
     db = String.to_atom("claude_auth_confirm_db_#{System.unique_integer([:positive])}")
     start_supervised!({Tightbeam.DB, path: ":memory:", name: db})
     :ok = Tightbeam.Schema.ensure_all(db)
@@ -4554,28 +4551,10 @@ defmodule Tightbeam.Acp.AdapterTest do
     Tightbeam.Rails.load!(base)
     start_supervised!({Task.Supervisor, name: Tightbeam.TurnTaskSupervisor})
 
-    # The supplied real adapter capture reports this exact `none` envelope even
-    # for loggedIn=true without subscriptionType. HTTP status meanings are also
-    # covered by the recorded credential-live responses; only our lifecycle is
-    # synthetic here.
+    # The real adapter can emit this envelope without a subscriptionType.
     sh = fn argv ->
-      if Enum.any?(argv, &String.contains?(&1, "api.anthropic.com")) do
-        status = Agent.get(provider_status, & &1)
-        send(owner, {:provider_probe, status})
-        {JSON.encode!(%{status: status}), 0}
-      else
-        assert argv == [
-                 "env",
-                 "CLAUDE_CONFIG_DIR=#{home}",
-                 "claude",
-                 "-p",
-                 "ok",
-                 "--model",
-                 "sonnet"
-               ]
-
-        {"", 0}
-      end
+      send(owner, {:unexpected_vendor_command, argv})
+      {"", 1}
     end
 
     park_receiver =
@@ -4644,7 +4623,7 @@ defmodule Tightbeam.Acp.AdapterTest do
 
     for _ <- 1..2 do
       send(adapter, {:acp_notification, "_auth/status_update", none})
-      assert_receive {:provider_probe, 200}
+      _ = :sys.get_state(adapter)
       assert Tightbeam.Credentials.status(:anthropic, credential_owner) == :onboarded
     end
 
@@ -4666,35 +4645,16 @@ defmodule Tightbeam.Acp.AdapterTest do
 
     assert_ready(restarted, :claude_adapter_restarted)
     send(restarted, {:acp_notification, "_auth/status_update", none})
-    assert_receive {:provider_probe, 200}
+    _ = :sys.get_state(restarted)
     assert Tightbeam.Credentials.status(:anthropic, credential_owner) == :onboarded
-
-    Agent.update(provider_status, fn _ -> 503 end)
-    send(restarted, {:acp_notification, "_auth/status_update", none})
-    assert_receive {:provider_probe, 503}
-    assert Tightbeam.Credentials.status(:anthropic, credential_owner) == :onboarded
-    refute_receive :claude_credential_parked, 100
+    refute_receive {:unexpected_vendor_command, _}
+    refute_received :claude_credential_parked
 
     assert {:ok, [[0]]} =
              Tightbeam.DB.query(
                db,
                "SELECT COUNT(*) FROM harness_health_observations WHERE failureClass='auth-dead'"
              )
-
-    Agent.update(provider_status, fn _ -> 401 end)
-    send(restarted, {:acp_notification, "_auth/status_update", none})
-    assert_receive {:provider_probe, 401}
-    assert_receive :claude_credential_parked
-
-    assert Tightbeam.Credentials.status(:anthropic, credential_owner) ==
-             {:needs_onboarding, :revoked}
-
-    assert eventually(fn ->
-             Tightbeam.DB.query(
-               db,
-               "SELECT COUNT(*) FROM harness_health_observations WHERE failureClass='auth-dead'"
-             ) == {:ok, [[1]]}
-           end)
 
     assert Process.alive?(restarted)
   end

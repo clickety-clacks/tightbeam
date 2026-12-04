@@ -22,18 +22,15 @@ it and demands nothing.
    onboarding and delivery. Do not create a separate credential store.
 2. **Credentials** — run Tight Beam onboarding independently on this
    machine: `tightbeam onboard openai` for Codex device-code, and
-   `tightbeam onboard anthropic` for Claude setup-token. Never copy,
+   `tightbeam onboard anthropic` for Claude subscription sign-in. Never copy,
    harvest, scp, or rsync credentials between machines. No operator env is
    needed: step 5's provisioned file supplies both the gateway endpoint and
    this host's registered name. `TIGHTBEAM_MACHINE` still overrides the name
    if you need it to, and a satellite provisioned by a gateway too old to have
    written the name says so and tells you to set it.
 
-   When driving the Anthropic ceremony non-interactively, the pasted code needs a
-   bare carriage return (`\r`) as a separate write to submit. A trailing newline
-   fills the input box but does not submit: the ceremony sits at the prompt, looking
-   identical to a hang, while the 30-minute onboarding lease runs down and the auth
-   URL silently expires.
+   Claude prints a URL on the satellite. Open it in your browser and paste the
+   displayed code into the waiting Claude process, followed by a newline.
 3. **Runtime + adapters** — install node and the ACP adapter packages
    (`@agentclientprotocol/claude-agent-acp`, `codex-acp`) at a path of your
    choosing. Also install `rsync` (standard on macOS/Linux).
@@ -41,7 +38,7 @@ it and demands nothing.
    **non-login ssh shell** can see. These are a prerequisite, like node and
    rsync: Tight Beam installs Tight Beam's plumbing on a satellite, not the
    vendors' software. Onboarding and turns invoke these binaries **directly**
-   (`claude setup-token`, `codex login --device-auth`) — the ACP adapters wrap
+   (`claude auth login --claudeai`, `codex login --device-auth`) — the ACP adapters wrap
    them and cannot stand in for them. A host without them assimilates fine and
    then cannot run anything, failing at the onboarding ceremony with a bare
    `command not found`. Assimilate does not yet check for them (#76).
