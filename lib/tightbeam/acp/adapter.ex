@@ -1161,6 +1161,7 @@ defmodule Tightbeam.Acp.Adapter do
           state =
             state
             |> remember_config_options(sid, result)
+            |> remember_canonical_switchable_models(sid, result)
             |> remember_reported_model_ids(sid, result)
 
           reply =
