@@ -51,8 +51,20 @@ defmodule Tightbeam.ArtifactBlobStore do
 
   def capacity(store), do: GenServer.call(store, :capacity)
 
-  def inspect_blob(root, digest, limit),
-    do: ArtifactArchive.read_local(blob_path(root, digest), limit, &ArtifactBlobTombstone.probe/1)
+  def inspect_blob(root, digest, limit) do
+    ArtifactArchive.read_local(blob_path(root, digest), limit, fn file, blob ->
+      if blob.sha256 == digest do
+        {:ok, blob}
+      else
+        {:ok, 0} = :file.position(file, :bof)
+
+        case ArtifactBlobTombstone.probe(file, digest) do
+          :content -> {:ok, blob}
+          result -> result
+        end
+      end
+    end)
+  end
 
   @impl true
   def init(opts) do

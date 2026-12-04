@@ -370,7 +370,6 @@ fn dispatch_effect(command: &Command) -> EffectContract {
         | Doctor { .. }
         | SessionDiagnose { .. }
         | HarnessHealthEvidenceOther { .. }
-        | ArtifactContentTombstone { .. }
         | ArtifactContentFetch { .. }
         | ArtifactContentCapacity { .. }
         | Artifacts { .. }
@@ -512,7 +511,8 @@ fn dispatch_effect(command: &Command) -> EffectContract {
             _ => Unknown,
         },
 
-        ArtifactRecord { .. }
+        ArtifactContentTombstone { .. }
+        | ArtifactRecord { .. }
         | ArtifactContentPromote { .. }
         | HarnessHealthRetry { .. }
         | FactProducerClaim { .. }

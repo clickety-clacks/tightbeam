@@ -2,25 +2,27 @@ defmodule Tightbeam.ArtifactBlobTombstone do
   @moduledoc false
   @magic "TIGHTBEAM-ARTIFACT-BLOB-TOMBSTONE-V1\n"
 
-  def probe(file) do
+  # Matching content is always a real blob, even if it looks exactly like a marker.
+  # The store invokes this parser only after a digest mismatch on the same file.
+  def probe(file, expected) do
     case :file.read(file, byte_size(@magic)) do
       {:ok, @magic} ->
-        case JSON.decode(read_metadata(file, [])) do
-          {:ok,
-           %{"who" => who, "when" => at, "why" => why, "sha256" => sha, "size" => size} = value}
-          when is_binary(who) and is_integer(at) and is_binary(why) and is_binary(sha) and
-                 is_integer(size) ->
-            {:error, {:tombstoned, value}}
-
-          _ ->
-            {:error, :invalid_blob_tombstone}
+        with {:ok, json} <- read_metadata(file, []),
+             {:ok,
+              %{"who" => who, "when" => at, "why" => why, "sha256" => ^expected, "size" => size} =
+                value} <- JSON.decode(json),
+             true <-
+               map_size(value) == 5 and is_binary(who) and is_integer(at) and
+                 is_binary(why) and is_integer(size) and size >= 0 do
+          {:error, {:tombstoned, value}}
+        else
+          _ -> :content
         end
 
       {:error, _} = error ->
         error
 
       _ ->
-        {:ok, 0} = :file.position(file, :bof)
         :content
     end
   end
@@ -28,7 +30,8 @@ defmodule Tightbeam.ArtifactBlobTombstone do
   defp read_metadata(file, chunks) do
     case :file.read(file, 64 * 1024) do
       {:ok, bytes} -> read_metadata(file, [bytes | chunks])
-      :eof -> chunks |> Enum.reverse() |> IO.iodata_to_binary()
+      :eof -> {:ok, chunks |> Enum.reverse() |> IO.iodata_to_binary()}
+      error -> error
     end
   end
 

@@ -60,3 +60,15 @@ This lets an explicit capture take custody of those bytes again; it does not
 quarantine the tombstone as corruption. Existing artifact records become readable
 again. Tombstoning and upload publication run through the same store owner, so
 an upload already in flight may restore the content when it finishes.
+
+Any authenticated session or organization credential may tombstone a known blob;
+device credentials cannot use this command. No additional ownership or admin
+policy applies. The audit records the session principal or selected organization
+identity (including its role when `--as` is used).
+
+The store validates the content hash before recognizing a marker. Ordinary
+captured bytes that begin with the magic line remain content when their digest
+matches the blob address; only a mismatch plus exact tombstone metadata for that
+address is treated as a tombstone. If a write response is lost, the CLI reports
+an uncertain mutation and advises against retrying automatically: a capture may
+have restored content since the first call.

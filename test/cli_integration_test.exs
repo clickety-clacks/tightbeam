@@ -1561,6 +1561,30 @@ defmodule Tightbeam.CliIntegrationTest do
     {_, 0} = run.(record)
     {restored, 0} = run.(["artifact-content-fetch", first["artifactId"]])
     assert Base.decode64!(JSON.decode!(restored)["contentBase64"]) == bytes
+    # Organization credentials may use a bound role, which has no tuple principal.
+    env = [
+      {"TIGHTBEAM_URL", "http://127.0.0.1:#{ctx.port}"},
+      {"TIGHTBEAM_TOKEN", "tbc_cli_integration"}
+    ]
+
+    {org_result, 0} =
+      System.cmd(
+        ctx.binary,
+        [
+          "artifact-content-tombstone",
+          first["contentSha256"],
+          "--reason",
+          "organization cleanup",
+          "--as",
+          "cli-holder"
+        ],
+        cd: ctx.outside,
+        env: env,
+        stderr_to_stdout: true
+      )
+
+    assert JSON.decode!(org_result)["tombstone"]["who"] == "organization:agent:cli-holder"
+    assert JSON.decode!(org_result)["tombstone"]["why"] == "organization cleanup"
   end
 
   @tag artifact_pin_store: true

@@ -111,13 +111,13 @@ defmodule Tightbeam.ArtifactArchive do
   defp run_remote([command | args], collect), do: System.cmd(command, args, into: collect)
 
   @doc false
-  def read_local(path, limit, probe \\ fn _file -> :content end) do
+  def read_local(path, limit, inspect \\ fn _file, blob -> {:ok, blob} end) do
     case File.lstat(path) do
       {:ok, %{type: :regular}} ->
         case File.open(path, [:read, :raw, :binary], fn file ->
-               case probe.(file) do
-                 :content -> hash_file(file, Digest.new(limit), path)
-                 result -> result
+               case hash_file(file, Digest.new(limit), path) do
+                 {:ok, blob} -> inspect.(file, blob)
+                 error -> error
                end
              end) do
           {:ok, result} -> result

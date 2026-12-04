@@ -1128,12 +1128,16 @@ defmodule Tightbeam.Gateway do
             %{code: "artifact_store_unavailable"}
 
           store ->
-            {kind, id} = call.principal
+            who =
+              case call.principal do
+                {kind, id} -> "#{kind}:#{id}"
+                nil -> "organization:#{call.origin}"
+              end
 
             case Tightbeam.ArtifactBlobStore.tombstone(
                    store,
                    call.params[:sha256],
-                   "#{kind}:#{id}",
+                   who,
                    call.params[:reason]
                  ) do
               {:ok, metadata} ->
