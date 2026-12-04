@@ -346,6 +346,119 @@ defmodule Tightbeam.ArtifactBlobStoreTest do
     end
   end
 
+  @tag budget_bytes: 4096
+  test "relocated capture preserves read-only targets and tombstoning frees secondary bytes",
+       ctx do
+    {:ok, upload} = Store.begin_upload(ctx.store)
+    :ok = Store.append(ctx.store, upload, "four")
+    {:ok, %{sha256: sha}} = Store.finish(ctx.store, upload)
+    {:ok, %{home: path}} = Store.inspect_blob(ctx.root, sha, 4)
+    secondary = Path.join(ctx.root, "secondary")
+    File.mkdir_p!(secondary)
+    target = Path.join(secondary, sha)
+    File.rename!(path, target)
+    File.ln_s!(target, path)
+    assert {:error, :archive_home_not_a_regular_file} = Store.inspect_blob(ctx.root, sha, 4)
+    roots = [secondary]
+    assert {:ok, %{bytes: "four", sha256: ^sha}} = Store.inspect_blob(ctx.root, sha, 4, roots)
+
+    assert {:ok, %{bytes: "four"}} =
+             Store.inspect_blob(ctx.root, sha, 4, [Path.join(ctx.root, "unused"), secondary])
+
+    previous = Application.fetch_env(:tightbeam, :artifact_blob_secondary_roots)
+    Application.put_env(:tightbeam, :artifact_blob_secondary_roots, roots)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, :artifact_blob_secondary_roots, value)
+        :error -> Application.delete_env(:tightbeam, :artifact_blob_secondary_roots)
+      end
+    end)
+
+    assert Store.options(ctx.root)[:secondary_roots] == roots
+    assert {:ok, %{bytes: "four"}} = Store.inspect_blob(ctx.root, sha, 4)
+    :ok = stop_supervised(Store)
+
+    store =
+      start_supervised!(
+        {Store,
+         root: ctx.root,
+         secondary_roots: roots,
+         budget_bytes: 4096,
+         floor_bytes: 0,
+         floor_percent: 0,
+         disk_space: fn _ -> {:ok, 20_000, 10_000} end}
+      )
+
+    assert {:ok, %{used_bytes: 4}} = Store.capacity(store)
+    File.chmod!(target, 0o400)
+    link = File.read_link!(path)
+    # Capture can deduplicate without writing through or replacing the link.
+    {:ok, duplicate} = Store.begin_upload(store)
+    :ok = Store.append(store, duplicate, "four")
+    assert {:ok, %{sha256: ^sha}} = Store.finish(store, duplicate)
+    assert {:ok, %{type: :symlink}} = File.lstat(path)
+    assert File.read_link!(path) == link
+    assert File.read!(target) == "four"
+    assert {:ok, %{used_bytes: 4, staged_bytes: 0}} = Store.capacity(store)
+    File.chmod!(target, 0o600)
+    File.write!(target, "bad!")
+    # Tombstoning must not remove a secondary target whose hash changed.
+    assert {:error, :blob_hash_mismatch} = Store.tombstone(store, sha, "fixture", "retired")
+    assert File.read_link!(path) == link
+    assert File.read!(target) == "bad!"
+    File.write!(target, "four")
+    {:ok, marker} = Store.tombstone(store, sha, "fixture", "retired")
+    assert {:ok, %{type: :regular, size: size}} = File.lstat(path)
+    assert {:error, {:tombstoned, ^marker}} = Store.inspect_blob(ctx.root, sha, 4, roots)
+    refute File.exists?(target)
+    assert {:ok, ^marker} = Store.tombstone(store, sha, "fixture", "retired")
+    assert {:ok, %{used_bytes: ^size}} = Store.capacity(store)
+  end
+
+  test "secondary roots reject escapes, prefix siblings, directories, and report dangling links",
+       ctx do
+    root = Path.join(ctx.root, "secondary")
+    sibling = root <> "-other"
+    File.mkdir_p!(root)
+    File.mkdir_p!(sibling)
+    target = Path.join(sibling, "content")
+    File.write!(target, "four")
+    sha = Base.encode16(:crypto.hash(:sha256, "four"), case: :lower)
+    path = Path.join([ctx.root, "blobs", String.slice(sha, 0, 2), sha])
+    File.mkdir_p!(Path.dirname(path))
+    File.ln_s!(target, path)
+
+    assert {:error, :archive_home_not_a_regular_file} =
+             Store.inspect_blob(ctx.root, sha, 4, [root])
+
+    # A symlink within an allowed root that resolves outside is also refused.
+    inner = Path.join(root, "escape")
+    File.ln_s!(target, inner)
+    File.rm!(path)
+    File.ln_s!(inner, path)
+
+    assert {:error, :archive_home_not_a_regular_file} =
+             Store.inspect_blob(ctx.root, sha, 4, [root])
+
+    File.rm!(path)
+    File.ln_s!(root, path)
+
+    assert {:error, :archive_home_not_a_regular_file} =
+             Store.inspect_blob(ctx.root, sha, 4, [root])
+
+    File.rm!(path)
+    File.ln_s!(Path.join(root, "missing"), path)
+
+    assert {:error, :artifact_blob_symlink_dangling} =
+             Store.inspect_blob(ctx.root, sha, 4, [root])
+
+    :ok = stop_supervised(Store)
+    restarted = start_supervised!({Store, root: ctx.root, secondary_roots: [root]})
+    assert {:ok, %{used_bytes: size}} = Store.capacity(restarted)
+    assert size == File.lstat!(path).size
+  end
+
   test "tombstoning refuses unknown and malformed hashes without creating files", ctx do
     assert {:error, :enoent} =
              Store.tombstone(ctx.store, String.duplicate("a", 64), "fixture", "unused")

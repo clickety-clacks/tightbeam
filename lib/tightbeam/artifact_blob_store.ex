@@ -21,6 +21,7 @@ defmodule Tightbeam.ArtifactBlobStore do
         [
           name: __MODULE__,
           root: match.(:artifact_blob_root, Path.join(Path.dirname(archive), "artifact-blobs")),
+          secondary_roots: secondary_roots(),
           budget_bytes: match.(:artifact_blob_budget_bytes, @default_budget),
           floor_bytes: match.(:artifact_blob_free_floor_bytes, @default_floor_bytes),
           floor_percent: match.(:artifact_blob_free_floor_percent, @default_floor_percent)
@@ -51,19 +52,23 @@ defmodule Tightbeam.ArtifactBlobStore do
 
   def capacity(store), do: GenServer.call(store, :capacity)
 
-  def inspect_blob(root, digest, limit) do
-    ArtifactArchive.read_local(blob_path(root, digest), limit, fn file, blob ->
-      if blob.sha256 == digest do
-        {:ok, blob}
-      else
-        {:ok, 0} = :file.position(file, :bof)
+  def secondary_roots, do: Application.get_env(:tightbeam, :artifact_blob_secondary_roots, [])
 
-        case ArtifactBlobTombstone.probe(file, digest) do
-          :content -> {:ok, blob}
-          result -> result
+  def inspect_blob(root, digest, limit, roots \\ secondary_roots()) do
+    with {:ok, path} <- Tightbeam.ArtifactBlobPath.resolve(blob_path(root, digest), roots) do
+      ArtifactArchive.read_local(path, limit, fn file, blob ->
+        if blob.sha256 == digest do
+          {:ok, blob}
+        else
+          {:ok, 0} = :file.position(file, :bof)
+
+          case ArtifactBlobTombstone.probe(file, digest) do
+            :content -> {:ok, blob}
+            result -> result
+          end
         end
-      end
-    end)
+      end)
+    end
   end
 
   @impl true
@@ -80,12 +85,21 @@ defmodule Tightbeam.ArtifactBlobStore do
     used =
       ["blobs/*/*", "quarantine/*"]
       |> Enum.flat_map(&Path.wildcard(Path.join(root, &1)))
-      |> Enum.sum_by(fn path -> File.stat!(path).size end)
+      |> Enum.sum_by(fn path ->
+        # Relocated bytes remain in the logical budget. A dangling link consumes
+        # only its own directory-entry bytes and must not prevent store startup.
+        case File.stat(path) do
+          {:ok, stat} -> stat.size
+          {:error, :enoent} -> File.lstat!(path).size
+          {:error, reason} -> raise File.Error, reason: reason, action: "stat blob", path: path
+        end
+      end)
 
     state =
       %{
         root: root,
         staging: staging,
+        secondary_roots: Keyword.get(opts, :secondary_roots, secondary_roots()),
         used: used,
         staged: 0,
         budget: Keyword.get(opts, :budget_bytes, @default_budget),
@@ -160,11 +174,11 @@ defmodule Tightbeam.ArtifactBlobStore do
          is_binary(who) and is_binary(reason) and reason != "" do
       path = blob_path(state.root, digest)
 
-      case inspect_blob(state.root, digest, 0) do
+      case inspect_blob(state.root, digest, 0, state.secondary_roots) do
         {:error, {:tombstoned, metadata}} ->
           {:reply, {:ok, metadata}, state}
 
-        {:ok, %{sha256: ^digest, size: size}} ->
+        {:ok, %{sha256: ^digest, size: size, home: home}} ->
           metadata = %{
             "who" => who,
             "when" => state.clock.(),
@@ -176,7 +190,15 @@ defmodule Tightbeam.ArtifactBlobStore do
           case ArtifactBlobTombstone.write(path, metadata) do
             :ok ->
               marker_size = File.stat!(path).size
-              {:reply, {:ok, metadata}, %{state | used: state.used - size + marker_size}}
+              state = %{state | used: state.used - size + marker_size}
+
+              case remove_secondary(path, home, digest, state.secondary_roots) do
+                :ok ->
+                  {:reply, {:ok, metadata}, state}
+
+                {:error, reason} ->
+                  {:reply, {:error, {:tombstoned_secondary_cleanup_failed, home, reason}}, state}
+              end
 
             error ->
               {:reply, error, state}
@@ -196,6 +218,19 @@ defmodule Tightbeam.ArtifactBlobStore do
   def handle_call(:capacity, _from, state) do
     result = measure_capacity(state)
     {:reply, result, observe_recovery(state, result)}
+  end
+
+  defp remove_secondary(path, path, _digest, _roots), do: :ok
+
+  defp remove_secondary(_path, home, digest, roots) do
+    with {:ok, target} <- Tightbeam.ArtifactBlobPath.secondary_target(home, roots),
+         {:ok, %{sha256: ^digest}} <- ArtifactArchive.read_local(target, 0),
+         :ok <- File.rm(target) do
+      :ok
+    else
+      {:ok, _mismatched} -> {:error, :blob_hash_mismatch}
+      error -> error
+    end
   end
 
   @impl true
@@ -266,7 +301,7 @@ defmodule Tightbeam.ArtifactBlobStore do
         {{:error, {:sha_mismatch, entry.expected, digest}}, state, entry}
 
       true ->
-        case inspect_blob(state.root, digest, 0) do
+        case inspect_blob(state.root, digest, 0, state.secondary_roots) do
           {:ok, %{sha256: ^digest, size: size}} when size == entry.size ->
             {{:ok, pin(entry, digest)}, state, entry}
 
