@@ -1984,6 +1984,65 @@ defmodule Tightbeam.Wire.RouterTest do
              DB.query(ctx.db, "SELECT id,status FROM decision_requests WHERE kind='statute'")
   end
 
+  test "a refused transactional memento write still emits its elected notice", ctx do
+    owner = ctx.device.user_id
+    {ctx, holder} = memento_ruling_fixture(ctx)
+
+    created =
+      dispatch_cli(ctx, "tbc_test", %{
+        verb: "work-item-create",
+        asUser: owner,
+        params: %{title: "Record metadata"}
+      })
+
+    assert created.status == 200, created.resp_body
+    record = "work_item:" <> JSON.decode!(created.resp_body)["result"]["id"]
+
+    File.write!(Path.join([ctx.base_dir, "identity", "rules", "memento.toml"]), """
+    [[rule]]
+    name = "observe-guarded-write"
+    verb = "memento-set"
+    archetypes = ["*"]
+    effect = "notice"
+    text = "Observe a guarded write"
+    deny_when = [{ fact = "call.has_memento.example/guarded", op = "eq", value = true }]
+
+    [rule.notice]
+    target_session = "#{holder.session_key}"
+    prompt = "Guarded write observed."
+
+    [[rule]]
+    name = "refuse-guarded-write"
+    verb = "memento-set"
+    archetypes = ["*"]
+    text = "Refuse a guarded write"
+    deny_when = [{ fact = "call.has_memento.example/guarded", op = "eq", value = true }]
+    """)
+
+    handlers = Keyword.fetch!(ctx.opts, :handlers)
+    Tightbeam.Rules.load!(ctx.base_dir, Map.keys(handlers), revision: "test-identity-revision")
+
+    for _ <- 1..2 do
+      refused =
+        dispatch_cli(ctx, holder.cli_token, %{
+          verb: "memento-set",
+          params: %{record: record, name: "example/guarded", values: ["refused"]}
+        })
+
+      assert refused.status in 400..499, refused.resp_body
+      assert refused.resp_body =~ "refuse-guarded-write"
+      assert {:ok, []} = DB.query(ctx.db, "SELECT id FROM memento_history")
+    end
+
+    assert {:ok, [[first, "Guarded write observed."], [second, "Guarded write observed."]]} =
+             DB.query(
+               ctx.db,
+               "SELECT wakeId,prompt FROM wakes WHERE origin='remedy:observe-guarded-write'"
+             )
+
+    assert first != second
+  end
+
   # The seam gh#11 named: operator-ask/-rule/-withdraw had a working Escalation
   # implementation, a CLI that sent them, and unit tests that called Escalation
   # DIRECTLY — but the wire router omitted them from @agent_verbs (rejected as

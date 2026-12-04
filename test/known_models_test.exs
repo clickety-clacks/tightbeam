@@ -22,6 +22,7 @@ defmodule Tightbeam.KnownModelsTest do
       :persistent_term.erase({KnownModels.Lookup, :refreshed})
       :persistent_term.erase({KnownModels.Lookup, :shipped})
     end)
+
     %{base: base}
   end
 
@@ -31,7 +32,11 @@ defmodule Tightbeam.KnownModelsTest do
 
     Application.put_env(:tightbeam, :known_models_refresh, true)
     refute KnownModels.refresh_enabled?()
-    refute {KnownModels, base_dir: ctx.base} in Tightbeam.Application.children(%{base_dir: ctx.base})
+
+    refute {KnownModels, base_dir: ctx.base} in Tightbeam.Application.children(%{
+             base_dir: ctx.base
+           })
+
     assert KnownModels.lookup("codex", "gpt-5.6-sol") == nil
 
     Application.put_env(:tightbeam, :known_models, true)
@@ -49,6 +54,27 @@ defmodule Tightbeam.KnownModelsTest do
     assert KnownModels.lookup("claude", "claude-fable-5") == nil
   end
 
+  test "only retired Claude subscriptions use bundled rows with the flag unset or false" do
+    retired = {:unavailable, :subscription_catalog_unavailable}
+    model = Model.new("claude-haiku-5-5")
+
+    for flag <- [:unset, false] do
+      if flag == :unset,
+        do: Application.delete_env(:tightbeam, :known_models),
+        else: Application.put_env(:tightbeam, :known_models, flag)
+
+      Application.put_env(:tightbeam, :known_models_refresh, true)
+      refute KnownModels.refresh_enabled?()
+      assert %{"max_input_tokens" => 1_000_000} = KnownModels.lookup("claude", model, retired)
+      assert nil == KnownModels.lookup("claude", model, {:unavailable, :empty_inventory})
+      assert nil == KnownModels.lookup("claude", model, :fresh)
+      assert nil == KnownModels.lookup("codex", Model.new("gpt-5.6-sol"), retired)
+
+      assert %{"max_input_tokens" => nil, "efforts" => nil} =
+               KnownModels.lookup("claude", Model.new("claude-fable-5", context: "1m"), retired)
+    end
+  end
+
   test "refresh needs both opt-ins and falls back while leaving the last good file intact", ctx do
     path = Path.join(ctx.base, "known-models-v1.cache.json")
     Application.put_env(:tightbeam, :known_models, true)
@@ -63,14 +89,18 @@ defmodule Tightbeam.KnownModelsTest do
       end
     end
 
-    assert {KnownModels, base_dir: ctx.base} in Tightbeam.Application.children(%{base_dir: ctx.base})
+    assert {KnownModels, base_dir: ctx.base} in Tightbeam.Application.children(%{
+             base_dir: ctx.base
+           })
     worker = start_supervised!({KnownModels, base_dir: ctx.base, fetch: fetch})
     _ = :sys.get_state(worker)
     refute_received {:fetch, _}
     refute File.exists?(path)
 
     Application.put_env(:tightbeam, :known_models_refresh, true)
-    assert {KnownModels, base_dir: ctx.base} in Tightbeam.Application.children(%{base_dir: ctx.base})
+    assert {KnownModels, base_dir: ctx.base} in Tightbeam.Application.children(%{
+             base_dir: ctx.base
+           })
     send(worker, :refresh)
     assert_receive {:fetch, ^worker}
 

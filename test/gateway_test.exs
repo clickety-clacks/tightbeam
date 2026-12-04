@@ -4933,6 +4933,40 @@ defmodule Tightbeam.GatewayTest do
              Gateway.session_status("k1", ctx.db).capabilities.setReasoning
   end
 
+  test "retired Claude subscription effort tiers are shown with Known Models off", ctx do
+    start_supervised!({Tightbeam.KnownModels, base_dir: System.tmp_dir!()})
+    previous = Application.fetch_env(:tightbeam, :known_models)
+    Application.delete_env(:tightbeam, :known_models)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, :known_models, value)
+        :error -> Application.delete_env(:tightbeam, :known_models)
+      end
+    end)
+
+    Archetypes.load!(role_test_base("retired-claude-effort"))
+    model = Model.new("claude-haiku-5-5")
+    Org.append_pointer(ctx.db, "k1", "retired-effort-runtime", "created")
+    adapter = start_supervised!({TuneAdapterStub, {self(), current_model: model}})
+    start_supervised!({CoordinatorStub, {adapter, self()}})
+
+    degrade_host_catalog("testhost", "claude", :refresh_failed)
+    assert %{supported: false} = Gateway.session_status("k1", ctx.db).capabilities.setReasoning
+
+    degrade_host_catalog("testhost", "claude", :subscription_catalog_unavailable)
+
+    assert %{supported: true, options: options} =
+             Gateway.session_status("k1", ctx.db).capabilities.setReasoning
+
+    assert Enum.map(options, & &1.value) == ["low", "medium", "high", "xhigh", "max"]
+
+    put_host_catalog("testhost", "claude", [{"claude-haiku-5-5", ["low"]}])
+
+    assert %{options: [%{value: "low"}]} =
+             Gateway.session_status("k1", ctx.db).capabilities.setReasoning
+  end
+
   test "an exact Claude id reaches the local client despite remote effort restrictions", ctx do
     base_dir = role_test_base("claude-exact-model-remote-effort")
     Archetypes.load!(base_dir)
@@ -4990,6 +5024,36 @@ defmodule Tightbeam.GatewayTest do
     # ...and never regresses to the bare inspected health term, which named
     # neither the provider, the host, nor the fix (sat-e2e mac-0726a S2).
     refute message =~ "for codex on host testhost: {:unavailable,"
+  end
+
+  test "Claude spawn checks the harness credential when the subscription catalog is absent", ctx do
+    base_dir = role_test_base("claude-no-subscription-catalog")
+    Archetypes.load!(base_dir)
+    owner = self()
+    empty_catalog(:subscription_catalog_unavailable)
+
+    config =
+      gateway_config(base_dir, ctx.db, 0)
+      |> Map.put(:credential_status, fn provider, host ->
+        send(owner, {:checked_credential, provider, host})
+        {:needs_onboarding, :missing}
+      end)
+
+    assert %{message: message} =
+             Gateway.handlers(config)["spawn"].(%{
+               origin: "user:fixture-operator",
+               session_key: nil,
+               params: %{
+                 display_name: "Claude credential check",
+                 idempotency_key: "claude-missing-credential-model",
+                 harness: "claude",
+                 model: "future-claude-model"
+               }
+             })
+
+    assert_receive {:checked_credential, :anthropic, "testhost"}
+    assert message =~ "no credential"
+    refute message =~ "model catalog"
   end
 
   @tag cold_gateway: true, gateway_refusal: true, tmp_dir: true
