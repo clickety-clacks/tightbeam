@@ -1,6 +1,6 @@
 defmodule Tightbeam.RowReactions.Notice do
   @moduledoc false
-  alias Tightbeam.{HarnessRecoveryNotice, NoticeBatcher, Wakes}
+  alias Tightbeam.{DB, Escalation, EventLog, HarnessRecoveryNotice, NoticeBatcher, Wakes}
   alias Tightbeam.NoticeTransition
   alias Tightbeam.DB.Txn
   alias Tightbeam.RowReactions.{Reference, Store}
@@ -14,9 +14,12 @@ defmodule Tightbeam.RowReactions.Notice do
   @queue_backlog_rules ~w(ac6a-queue-backlog agentic-engineering.ac6a-queue-backlog)
   @queue_rules @queue_backlog_rules ++ ~w(ac6a-sender-flood agentic-engineering.ac6a-sender-flood)
 
+  @stretch_rules ~w(ac6a-unassigned-agent-turn agentic-engineering.ac6a-unassigned-agent-turn)
+
   def queue_backlog_rule?(name), do: name in @queue_backlog_rules
 
   def operational_rule?(name, "queued_turn"), do: name in @queue_rules
+  def operational_rule?(name, "running_turn"), do: name in @stretch_rules
   def operational_rule?(_name, _domain), do: false
 
   def schedule_filing_rule_in_txn(txn, request_id, rule_name, transition, input) do
@@ -36,7 +39,8 @@ defmodule Tightbeam.RowReactions.Notice do
 
   def schedule_review_rule_in_txn(txn, name, %{edge: :row_commit} = call, resolved, input)
       when name in @review_rules do
-    {:handled, schedule_elected_rule_in_txn(txn, "review_rule_notice", name, call, resolved, input)}
+    {:handled,
+     schedule_elected_rule_in_txn(txn, "review_rule_notice", name, call, resolved, input)}
   end
 
   def schedule_review_rule_in_txn(_txn, _name, _call, _resolved, _input), do: :not_applicable
@@ -76,6 +80,55 @@ defmodule Tightbeam.RowReactions.Notice do
     }
   end
 
+  def request_unowned_stretch_in_txn(txn, name, call, evidence) when name in @stretch_rules do
+    session_key = Map.get(call.params, :session_key)
+    caller_origin = Map.get(call.params, :caller_origin)
+
+    case List.keyfind(evidence, "session.unassigned_stretch_id", 0) do
+      {_, stretch_id}
+      when is_binary(session_key) and is_binary(caller_origin) and is_binary(stretch_id) and
+             stretch_id != "" ->
+        with_rule_output_savepoint(txn, fn ->
+          case Escalation.request_unowned_agent_stretch_in_txn(
+                 txn,
+                 session_key,
+                 caller_origin,
+                 stretch_id
+               ) do
+            %{code: code, message: message} ->
+              EventLog.lifecycle_in_txn(
+                txn,
+                "rule_notice_failed",
+                name,
+                "operator decision request failed (#{code}): #{message}"
+              )
+
+            request ->
+              event =
+                rule_event(
+                  call,
+                  "unowned_stretch_decision",
+                  "unowned-stretch-decision:#{name}:#{request.id}",
+                  request.raised_at
+                )
+
+              Store.record_rule_decision(txn, event, name, request, %{
+                session_key: session_key,
+                caller_origin: caller_origin,
+                stretch_id: stretch_id
+              })
+          end
+
+          :handled
+        end)
+
+      _ ->
+        :not_applicable
+    end
+  end
+
+  def request_unowned_stretch_in_txn(_txn, _name, _call, _evidence), do: :not_applicable
+
   def rule_wake_id(name, %{bound_session: session_key, idempotency_key: key})
       when is_binary(session_key) and is_binary(key),
       do: rule_wake_id([name, session_key, key])
@@ -97,19 +150,30 @@ defmodule Tightbeam.RowReactions.Notice do
   end
 
   defp record_rule_in_txn(txn, event, rule_name, input) do
-    checkpoint = Txn.handoff_checkpoint(txn)
+    with_rule_output_savepoint(txn, fn ->
+      wake = Wakes.schedule_in_txn(txn, input)
+      Store.record_scheduled_notice(txn, event, rule_name, input, wake)
+      wake
+    end)
+  end
+
+  defp with_rule_output_savepoint(txn, produce) do
+    handoffs = Txn.handoff_checkpoint(txn)
+    transitions = DB.take_row_commits(txn)
+    DB.record_row_commits_ahead(txn, transitions)
     :ok = Txn.exec(txn, "SAVEPOINT schedule_rule_notice")
 
     try do
-      wake = Wakes.schedule_in_txn(txn, input)
-      Store.record_scheduled_notice(txn, event, rule_name, input, wake)
+      output = produce.()
       :ok = Txn.exec(txn, "RELEASE schedule_rule_notice")
-      wake
+      output
     rescue
       error ->
         :ok = Txn.exec(txn, "ROLLBACK TO schedule_rule_notice")
         :ok = Txn.exec(txn, "RELEASE schedule_rule_notice")
-        :ok = Txn.restore_handoffs(txn, checkpoint)
+        :ok = Txn.restore_handoffs(txn, handoffs)
+        DB.take_row_commits(txn)
+        DB.record_row_commits_ahead(txn, transitions)
         reraise error, __STACKTRACE__
     end
   end

@@ -3107,7 +3107,12 @@ defmodule Tightbeam.Wakes do
         :ok
 
       {:error, reason} ->
-        case request_unowned_agent_stretch_decision_in_txn(txn, rule, call, evidence) do
+        case Tightbeam.RowReactions.Notice.request_unowned_stretch_in_txn(
+               txn,
+               rule.name,
+               call,
+               evidence
+             ) do
           :handled ->
             :ok
 
@@ -3119,7 +3124,11 @@ defmodule Tightbeam.Wakes do
 
   defp schedule_matched_rule_notice_in_txn(txn, :reaction_notice, name, call, resolved, input) do
     Tightbeam.RowReactions.Notice.schedule_operational_rule_in_txn(
-      txn, name, call, resolved, input
+      txn,
+      name,
+      call,
+      resolved,
+      input
     )
   end
 
@@ -3151,54 +3160,6 @@ defmodule Tightbeam.Wakes do
         )
     end
   end
-
-  defp request_unowned_agent_stretch_decision_in_txn(
-         txn,
-         %{name: name},
-         call,
-         evidence
-       )
-       when name in [
-              "ac6a-unassigned-agent-turn",
-              "agentic-engineering.ac6a-unassigned-agent-turn"
-            ] do
-    session_key = Map.get(call.params, :session_key)
-    caller_origin = Map.get(call.params, :caller_origin)
-
-    stretch_id =
-      case List.keyfind(evidence, "session.unassigned_stretch_id", 0) do
-        {"session.unassigned_stretch_id", value} -> value
-        nil -> nil
-      end
-
-    if is_binary(session_key) and is_binary(caller_origin) and is_binary(stretch_id) and
-         stretch_id != "" do
-      case Escalation.request_unowned_agent_stretch_in_txn(
-             txn,
-             session_key,
-             caller_origin,
-             stretch_id
-           ) do
-        %{code: code, message: message} ->
-          EventLog.lifecycle_in_txn(
-            txn,
-            "rule_notice_failed",
-            name,
-            "operator decision request failed (#{code}): #{message}"
-          )
-
-        _request ->
-          :ok
-      end
-
-      :handled
-    else
-      :not_applicable
-    end
-  end
-
-  defp request_unowned_agent_stretch_decision_in_txn(_txn, _rule, _call, _evidence),
-    do: :not_applicable
 
   defp filing_rule_notice_request_id(%{
          transition: %{
