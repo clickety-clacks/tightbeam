@@ -3435,15 +3435,24 @@ defmodule Tightbeam.Gateway do
   defp current_discovery_pointer(db, session, adapter, route) do
     case Org.current_pointer(db, session.session_key) do
       %{harness_session_id: sid} ->
-        cond do
-          not pointer_matches_discovery_route?(db, session, route) ->
-            {:error, :account_route_unavailable}
+        if pointer_matches_discovery_route?(db, session, route) do
+          case Adapter.knows_session?(adapter, sid) do
+            true ->
+              {:ok, sid}
 
-          Adapter.knows_session?(adapter, sid) == true ->
-            {:ok, sid}
+            false ->
+              if route.provider_accounts_enabled?,
+                do: {:error, :residency_unavailable},
+                else: {:error, :session_not_initialized}
 
-          true ->
-            {:error, :residency_unavailable}
+            {:error, _reason} = error ->
+              error
+
+            _other ->
+              {:error, :residency_unavailable}
+          end
+        else
+          {:error, :account_route_unavailable}
         end
 
       nil ->
@@ -3612,12 +3621,12 @@ defmodule Tightbeam.Gateway do
       {:error, _reason} ->
         :unknown
 
-      {:ok, _route} ->
-        ensure_shared_status_residency(config, db, session)
+      {:ok, route} ->
+        ensure_shared_status_residency(config, db, session, route)
     end
   end
 
-  defp ensure_shared_status_residency(config, db, session) do
+  defp ensure_shared_status_residency(config, db, session, route) do
     pointer = Org.current_pointer(db, session.session_key)
 
     with {:needs_residency, true} <-
@@ -3626,7 +3635,8 @@ defmodule Tightbeam.Gateway do
            at_session_turn_boundary(config, session.session_key, fn ->
              run_session_mutation(session.session_key, fn ->
                with {:ok, adapter, generation} <- checkout_adapter(session, config),
-                    {:ok, sid} <- harness_session(config, db, adapter, generation, session, nil),
+                    {:ok, sid} <-
+                      harness_session(config, db, adapter, generation, session, nil, route),
                     {:ok, %Model{}} <- Adapter.current_model(adapter, sid) do
                  :ok
                end
