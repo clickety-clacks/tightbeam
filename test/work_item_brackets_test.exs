@@ -4349,6 +4349,212 @@ defmodule Tightbeam.WorkItemBracketsTest do
     assert Wakes.get(ctx.db, "w_captured_good_notice").state == "pending"
   end
 
+  test "unmanaged state writes leave no staged occurrence for a later managed reversal", ctx do
+    item = create(ctx, {:user, "carla"}, %{title: "Managed capture boundary"})
+    Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, true)
+    on_exit(fn -> Application.delete_env(:tightbeam, :row_reaction_work_item_state_capture) end)
+    assert :ok = Tightbeam.RowReactions.Capture.install(ctx.db)
+
+    assert {:ok, _} =
+             DB.query(ctx.db, "UPDATE work_items SET state='iceboxed' WHERE id=?1", [item.id])
+
+    assert {:ok, [[0]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM temp.capture_work_item_state")
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               Txn.q(txn, "UPDATE work_items SET state='open' WHERE id=?1", [item.id])
+               :ok
+             end)
+
+    assert :ok =
+             DB.execute(ctx.db, "UPDATE work_items SET state='iceboxed' WHERE id='#{item.id}'")
+
+    assert {:ok, [[0]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM temp.capture_work_item_state")
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               Txn.q(txn, "UPDATE work_items SET state='open' WHERE id=?1", [item.id])
+               :ok
+             end)
+
+    assert {:ok, rows} =
+             DB.query(
+               ctx.db,
+               "SELECT event FROM row_reaction_events WHERE json_extract(event,'$.workItemId')=?1 AND json_extract(event,'$.kind')='work_item_state_change'",
+               [item.id]
+             )
+
+    assert length(rows) == 2
+
+    for [encoded] <- rows do
+      event = JSON.decode!(encoded)
+      assert get_in(event, ["before", "sourceRow", "state"]) == "iceboxed"
+      assert event["after"]["state"] == "open"
+    end
+  end
+
+  test "a captured rule evaluation failure retains its action and a healthy sibling", ctx do
+    item = create(ctx, {:user, "carla"}, %{title: "Captured evaluation isolation"})
+    rule_path = Path.join(ctx.law_base, "identity/rules/captured-evaluation.toml")
+
+    rule_source = """
+    [[reaction]]
+    name = "capture-evaluation-fails"
+    family = "capture-evaluation-fails"
+    policy_context = "organization"
+    archetypes = ["*"]
+    events = ["work_item_state_change"]
+    when = { ref = "event.after.state" }
+
+    [[reaction.effects]]
+    slot = "cancel"
+    kind = "cancel_notice"
+    when = true
+    value = { wake_id = "w_capture_evaluation_target" }
+
+    [[reaction]]
+    name = "capture-evaluation-sibling"
+    family = "capture-evaluation-sibling"
+    policy_context = "organization"
+    archetypes = ["*"]
+    events = ["work_item_state_change"]
+    when = true
+
+    [[reaction.effects]]
+    slot = "notice"
+    kind = "notice"
+    when = true
+    value = { wake_id = "w_capture_evaluation_sibling", session_key = "holder", owner_user_id = "carla", origin = "process:tightbeam", prompt = "sibling elected", due_at = 4102444800000, on_unavailable = "schedule" }
+    """
+
+    File.write!(rule_path, rule_source)
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, true)
+    on_exit(fn -> Application.delete_env(:tightbeam, :row_reaction_work_item_state_capture) end)
+    assert :ok = Tightbeam.RowReactions.Capture.install(ctx.db)
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               Txn.q(txn, "UPDATE work_items SET state='iceboxed' WHERE id=?1", [item.id])
+               :ok
+             end)
+
+    assert {:ok, [["iceboxed"]]} =
+             DB.query(ctx.db, "SELECT state FROM work_items WHERE id=?1", [item.id])
+
+    assert {:ok, [[1]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM row_reaction_events WHERE json_extract(event,'$.kind')='work_item_state_change' AND json_extract(event,'$.workItemId')=?1",
+               [item.id]
+             )
+
+    assert {:ok, [["pending", first_error, first_attempts]]} =
+             DB.query(
+               ctx.db,
+               "SELECT status,lastError,attempts FROM row_reaction_actions WHERE family='capture-evaluation-fails'"
+             )
+
+    assert is_binary(first_error) and first_error != ""
+    assert first_attempts >= 1
+    assert Wakes.get(ctx.db, "w_capture_evaluation_sibling").state == "pending"
+
+    Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, false)
+    assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+
+    assert {:ok, [["pending", retry_error, retry_attempts]]} =
+             DB.query(
+               ctx.db,
+               "SELECT status,lastError,attempts FROM row_reaction_actions WHERE family='capture-evaluation-fails'"
+             )
+
+    assert is_binary(retry_error) and retry_error != ""
+    assert retry_attempts > first_attempts
+
+    Wakes.schedule(ctx.db, %{
+      wake_id: "w_capture_evaluation_target",
+      session_key: "holder",
+      owner_user_id: "carla",
+      origin: "process:tightbeam",
+      prompt: "capture evaluation target",
+      due_at: 4_102_444_800_000,
+      sender_scheduled: true
+    })
+
+    File.write!(
+      rule_path,
+      String.replace(rule_source, ~s(when = { ref = "event.after.state" }), "when = true")
+    )
+
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+
+    assert {:ok, [["accepted", nil]]} =
+             DB.query(
+               ctx.db,
+               "SELECT status,lastError FROM row_reaction_actions WHERE family='capture-evaluation-fails'"
+             )
+
+    assert Wakes.get(ctx.db, "w_capture_evaluation_target").state == "canceled"
+    assert Wakes.get(ctx.db, "w_capture_evaluation_sibling").state == "pending"
+  end
+
+  test "captured managed writes keep the available principal and request identity", ctx do
+    item = create(ctx, {:user, "carla"}, %{title: "Captured source attribution"})
+    Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, true)
+    on_exit(fn -> Application.delete_env(:tightbeam, :row_reaction_work_item_state_capture) end)
+    assert :ok = Tightbeam.RowReactions.Capture.install(ctx.db)
+
+    for {context, state} <- [
+          {%{request_id: "req_capture_user", principal_kind: "user", principal_ref: "user:carla"},
+           "iceboxed"},
+          {%{
+             request_id: "req_capture_session",
+             principal_kind: "session",
+             principal_ref: "session:holder"
+           }, "open"}
+        ] do
+      assert {:ok, :ok} =
+               Tightbeam.RequestContext.bind(context, fn ->
+                 DB.transaction(ctx.db, fn txn ->
+                   Txn.q(txn, "UPDATE work_items SET state=?2 WHERE id=?1", [item.id, state])
+                   :ok
+                 end)
+               end)
+    end
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               Txn.q(txn, "UPDATE work_items SET state='iceboxed' WHERE id=?1", [item.id])
+               :ok
+             end)
+
+    assert {:ok, rows} =
+             DB.query(
+               ctx.db,
+               "SELECT event FROM row_reaction_events WHERE json_extract(event,'$.kind')='work_item_state_change' AND json_extract(event,'$.workItemId')=?1",
+               [item.id]
+             )
+
+    assert length(rows) == 3
+    events = Enum.map(rows, fn [encoded] -> JSON.decode!(encoded) end)
+    by_request = Map.new(events, &{get_in(&1, ["source", "requestId"]), &1})
+
+    assert by_request["req_capture_user"]["principal"] == %{"kind" => "user", "id" => "carla"}
+
+    assert by_request["req_capture_session"]["principal"] == %{
+             "kind" => "session",
+             "id" => "holder"
+           }
+
+    background =
+      Enum.find(events, &(&1["principal"] == %{"kind" => "process", "id" => "tightbeam"}))
+
+    assert is_map(background)
+    assert is_binary(get_in(background, ["source", "requestId"]))
+    assert events |> Enum.map(& &1["id"]) |> Enum.uniq() |> length() == 3
+  end
+
   defp create(ctx, principal, params) do
     ctx.handlers["work-item-create"].(work_item_call("work-item-create", principal, params))
   end
