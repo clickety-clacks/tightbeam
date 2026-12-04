@@ -218,7 +218,16 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
   end
 
   test "a closure from a changed build says so", ctx do
-    id = owe_closure(ctx, fn _txn, result -> result end)
+    # The valid closure is immediately due. Stop automatic replay before it
+    # exists, so the worker cannot finish it before we install the stale payload.
+    :ok = GenServer.stop(ctx.retry)
+    parent = self()
+
+    id =
+      owe_closure(ctx, fn _txn, result ->
+        send(parent, :changed_build_callback_ran)
+        result
+      end)
 
     # The stored checksum no longer matches the installed module.
     {:ok, [[payload]]} =
@@ -233,8 +242,37 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
         {:blob, stale}
       ])
 
-    retry_now(ctx)
-    assert [[1, _kind, nil, "recognition", "build-changed"]] = failure(ctx, id)
+    assert [[0, 0]] = row(ctx, id)
+    assert failure(ctx, id) == []
+
+    assert {:ok, [[1, ^stale, 0]]} =
+             DB.query(
+               ctx.db,
+               "SELECT version,payload,attempts FROM pending_recognition WHERE id=?1",
+               [id]
+             )
+
+    # Run the actual attempt without the worker's wall-clock pass budget.
+    assert {:ok, _} = Tightbeam.RecognitionFailureAttempt.retry_one(ctx.db, id, 1, stale, 0)
+    assert [[1, 0]] = row(ctx, id)
+
+    assert [
+             [
+               1,
+               "closure:Tightbeam.RecognitionFailureRecordTest",
+               nil,
+               "recognition",
+               "build-changed"
+             ]
+           ] =
+             failure(ctx, id)
+
+    refute_received :changed_build_callback_ran
+
+    assert_logged(
+      "pending recognition failed; id=#{ref(id)} kind=closure:Tightbeam.RecognitionFailureRecordTest " <>
+        "source=none attempt=1 flagged=0 class=recognition code=build-changed"
+    )
   end
 
   test "undecodable data is recorded as such, whether its shape or its syntax is wrong", ctx do
