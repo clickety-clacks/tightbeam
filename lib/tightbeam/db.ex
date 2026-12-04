@@ -65,7 +65,7 @@ defmodule Tightbeam.DB do
 
   defmodule Error do
     @moduledoc "SQLite failure surfaced as an exception (exqlite returns tuples; we raise)."
-    defexception [:message]
+    defexception [:message, retryable: false]
   end
 
   defmodule CallbackFailure do
@@ -100,7 +100,7 @@ defmodule Tightbeam.DB do
 
   defmodule DeadlineExceeded do
     @moduledoc false
-    defexception message: "database transaction deadline exceeded"
+    defexception message: "database transaction deadline exceeded", retryable: false
   end
 
   defmodule Overloaded do
@@ -371,6 +371,28 @@ defmodule Tightbeam.DB do
   def overload_error?(_error), do: false
 
   @doc false
+  # Only the owner tags a transient error after rejecting work or confirming
+  # rollback. A caller timeout, or a failed post-commit phase, is not proof.
+  def transient_error?(%{retryable: true}), do: true
+  def transient_error?(%MatchError{term: {:error, error}}), do: transient_error?(error)
+  def transient_error?(%CaseClauseError{term: {:error, error}}), do: transient_error?(error)
+  def transient_error?({:badmatch, {:error, error}}), do: transient_error?(error)
+  def transient_error?({:case_clause, {:error, error}}), do: transient_error?(error)
+  def transient_error?(_), do: false
+
+  defp retryable_rollback(%DeadlineExceeded{} = error), do: %{error | retryable: true}
+
+  defp retryable_rollback(%Error{message: message} = error)
+       when message in ["database is locked", "database table is locked"],
+       do: %{error | retryable: true}
+
+  defp retryable_rollback(%MatchError{term: {:error, message}} = error)
+       when message in ["database is locked", "database table is locked"],
+       do: Map.put(error, :retryable, true)
+
+  defp retryable_rollback(error), do: error
+
+  @doc false
   # What a caller is told when its operation met the refusal: nothing is wrong
   # with the request, and the same request can be sent again.
   def overload_refusal,
@@ -563,7 +585,7 @@ defmodule Tightbeam.DB do
     remaining = deadline - System.monotonic_time(:millisecond)
 
     if remaining <= 0 do
-      {:error, %DeadlineExceeded{}}
+      {:error, %DeadlineExceeded{retryable: true}}
     else
       try do
         DBObservation.call(
@@ -647,7 +669,8 @@ defmodule Tightbeam.DB do
   than a callback, so any later build that knows the kind can replay it, and the caller
   receives the prepared result.
 
-  A caller converting a closure passes the closure with `data_kind: <kind name>`. The
+  A caller converting a closure passes the closure with `data_kind: <kind name>`, and
+  `data_transitions:` when the closure's transitions come from its result. The
   transaction-followup adapter decides which of the two the commit stores.
   """
   def transaction_then(server \\ __MODULE__, prepare, after_commit)
@@ -660,7 +683,8 @@ defmodule Tightbeam.DB do
   @doc false
   def transaction_then(server, prepare, after_commit, opts)
       when is_function(prepare, 1) and (is_function(after_commit) or is_atom(after_commit)) do
-    {after_commit, opts} = owner_adapter!(:transaction_followups).follow_up(after_commit, opts)
+    {prepare, after_commit, opts} =
+      owner_adapter!(:transaction_followups).follow_up(prepare, after_commit, opts)
     startup? = match?(%Migration{}, server) or Process.get(@startup_wait_key)
     deadline = if startup?, do: nil, else: System.monotonic_time(:millisecond) + call_timeout()
 
@@ -851,6 +875,14 @@ defmodule Tightbeam.DB do
     key = row_commit_key(conn)
     Process.put(key, [transition | Process.get(key, [])])
     :ok
+  end
+
+  @doc false
+  # Record transitions ahead of the ones this commit has recorded so far: the
+  # order Tightbeam.Wakes.row_commit_in_txn/2 gives an explicit list.
+  def record_row_commits_ahead(%Txn{} = txn, transitions) do
+    recorded = take_row_commits(txn)
+    Enum.each(List.wrap(transitions) ++ recorded, &record_row_commit(txn, &1))
   end
 
   @doc false
@@ -1113,7 +1145,7 @@ defmodule Tightbeam.DB do
 
   defp with_deadline(deadline, fun, state) do
     if System.monotonic_time(:millisecond) >= deadline do
-      {:reply, {:error, %DeadlineExceeded{}}, state}
+      {:reply, {:error, %DeadlineExceeded{retryable: true}}, state}
     else
       previous = Process.put(@deadline_key, deadline)
 
@@ -1291,7 +1323,7 @@ defmodule Tightbeam.DB do
 
       if remaining <= 0 do
         DBObservation.sqlite_budget(nil)
-        {:reply, {:error, %DeadlineExceeded{}}, state}
+        {:reply, {:error, %DeadlineExceeded{retryable: true}}, state}
       else
         DBObservation.sqlite_budget(max(remaining, 1))
         execute_sql!(conn, "PRAGMA busy_timeout=#{max(remaining, 1)}")
@@ -1518,7 +1550,8 @@ defmodule Tightbeam.DB do
 
             case execute_sql(conn, "ROLLBACK") do
               :ok ->
-                reason = caller_error(error, failed_phase, origin_stacktrace)
+                reason =
+                  caller_error(error, failed_phase, origin_stacktrace) |> retryable_rollback()
 
                 reason =
                   if rollback_receipt,
@@ -1540,6 +1573,9 @@ defmodule Tightbeam.DB do
         error ->
           phase = Process.get(@commit_phase_key)
           reason = caller_error(error, phase, __STACKTRACE__)
+
+          reason =
+            if phase in [:before_begin, :begin], do: retryable_rollback(reason), else: reason
 
           reason =
             if rollback_receipt and phase in [:before_begin, :begin],

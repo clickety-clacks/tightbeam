@@ -20,6 +20,162 @@ defmodule Tightbeam.ArtifactBlobStoreTest do
     %{store: store, root: root}
   end
 
+  test "full store wakes Main once, repeats after 24 hours, and rearms after recovery", ctx do
+    db = start_supervised!({Tightbeam.DB, path: ":memory:", name: :blob_notice_test})
+    :ok = ensure_all_schemas(db)
+    main = ensure_main_session(db, "owner-a")
+    {:ok, controls} = Agent.start_link(fn -> %{at: 1_000, free: 200} end)
+    on_exit(fn -> if Process.alive?(controls), do: Agent.stop(controls) end)
+
+    store =
+      start_supervised!(
+        {Store,
+         name: nil,
+         root: Path.join(ctx.root, "notices"),
+         db: db,
+         budget_bytes: 64,
+         floor_bytes: 100,
+         floor_percent: 10,
+         clock: fn -> Agent.get(controls, & &1.at) end,
+         disk_space: fn _ -> {:ok, 2_000, Agent.get(controls, & &1.free)} end},
+        id: :notice_store
+      )
+
+    refuse = fn ->
+      call = %{params: %{title: "Capacity specimen", content_base64: Base.encode64("larger")}}
+
+      assert %{code: "artifact_store_full"} =
+               Tightbeam.ArtifactCapture.record(db, call, %{artifact_blob_store: store})
+    end
+
+    notices = fn ->
+      {:ok, rows} =
+        Tightbeam.DB.query(db, "SELECT sessionKey,prompt,class FROM wakes ORDER BY createdAt")
+
+      rows
+    end
+
+    refuse.()
+    assert [[key, prompt, "blocker"]] = notices.()
+    assert key == main.session_key
+    assert prompt =~ "Capacity specimen (6 bytes)"
+    assert prompt =~ "used 0 bytes versus effective limit 0 bytes"
+    assert prompt =~ "volume free 200 bytes versus floor 200 bytes"
+    assert prompt =~ "second drive"
+    assert prompt =~ "with the user's yes"
+    assert prompt =~ "TIGHTBEAM_ARTIFACT_BLOB_BUDGET_BYTES"
+    assert prompt =~ "TIGHTBEAM_ARTIFACT_BLOB_FREE_FLOOR_BYTES"
+    assert prompt =~ "TIGHTBEAM_ARTIFACT_BLOB_FREE_FLOOR_PERCENT"
+
+    refuse.()
+    assert length(notices.()) == 1
+    Agent.update(controls, &%{&1 | at: &1.at + 24 * 60 * 60 * 1000 - 1})
+    refuse.()
+    assert length(notices.()) == 1
+    Agent.update(controls, &%{&1 | at: &1.at + 1})
+    refuse.()
+    assert length(notices.()) == 2
+
+    Agent.update(controls, &%{&1 | free: 1_000})
+    assert {:ok, %{effective_limit_bytes: 64}} = Store.capacity(store)
+    Agent.update(controls, &%{&1 | free: 200})
+    refuse.()
+    assert length(notices.()) == 3
+  end
+
+  test "a full episode survives a store restart and recovery clears it durably", ctx do
+    %{db: db, store: store, opts: opts} = notice_fixture(ctx)
+    refuse_record(db, store)
+    assert notice_count(db) == 1
+
+    assert :ok = stop_supervised(:durable_notice_store)
+    store = start_supervised!({Store, opts}, id: :durable_notice_store)
+    refuse_record(db, store)
+    assert notice_count(db) == 1
+
+    # Recover enough room for the refused upload, then restart before the next crossing.
+    assert :ok = stop_supervised(:durable_notice_store)
+
+    store =
+      start_supervised!({Store, Keyword.put(opts, :budget_bytes, 64)}, id: :durable_notice_store)
+
+    assert {:ok, %{effective_limit_bytes: 64}} = Store.capacity(store)
+    assert :ok = stop_supervised(:durable_notice_store)
+    store = start_supervised!({Store, opts}, id: :durable_notice_store)
+    refuse_record(db, store)
+    assert notice_count(db) == 2
+  end
+
+  for table <- ["wakes", "org_settings"] do
+    test "capture refusal and other uploads survive a failed #{table} insert", ctx do
+      %{db: db, store: store} = notice_fixture(ctx)
+      {:ok, pending} = Store.begin_upload(store)
+      assert :ok = Store.append(store, pending, "fo")
+
+      :ok =
+        Tightbeam.DB.execute(db, """
+        CREATE TRIGGER fail_notice BEFORE INSERT ON #{unquote(table)}
+        BEGIN SELECT RAISE(ABORT, 'notice persistence fixture failure'); END;
+        """)
+
+      log = ExUnit.CaptureLog.capture_log(fn -> refuse_record(db, store) end)
+      assert log =~ "Artifact store full notice persistence failed"
+      assert Process.alive?(store)
+      assert notice_count(db) == 0
+      assert :ok = Store.append(store, pending, "ur")
+      assert {:ok, %{custody: "pinned", size: 4}} = Store.finish(store, pending)
+
+      :ok = Tightbeam.DB.execute(db, "DROP TRIGGER fail_notice")
+      refuse_record(db, store)
+      assert notice_count(db) == 1
+    end
+  end
+
+  test "capture refusal survives a database call exit", ctx do
+    %{db: db, store: store} = notice_fixture(ctx)
+    assert :ok = stop_supervised(:durable_notice_db)
+
+    log = ExUnit.CaptureLog.capture_log(fn -> refuse_record(db, store) end)
+    assert log =~ "Artifact store full notice persistence exit"
+    assert Process.alive?(store)
+    assert {:ok, %{used_bytes: 0}} = Store.capacity(store)
+  end
+
+  defp notice_fixture(ctx) do
+    db =
+      start_supervised!({Tightbeam.DB, path: ":memory:", name: :durable_notice_db},
+        id: :durable_notice_db
+      )
+
+    :ok = ensure_all_schemas(db)
+    ensure_main_session(db, "owner-a")
+
+    opts = [
+      name: nil,
+      root: Path.join(ctx.root, "durable-notices"),
+      db: db,
+      budget_bytes: 4,
+      floor_bytes: 100,
+      floor_percent: 10,
+      disk_space: fn _ -> {:ok, 2_000, 1_000} end
+    ]
+
+    store = start_supervised!({Store, opts}, id: :durable_notice_store)
+    %{db: db, store: store, opts: opts}
+  end
+
+  defp refuse_record(db, store) do
+    call = %{params: %{title: "Capacity specimen", content_base64: Base.encode64("larger")}}
+
+    assert %{code: "artifact_store_full"} =
+             Tightbeam.ArtifactCapture.record(db, call, %{artifact_blob_store: store})
+  end
+
+  defp notice_count(db) do
+    {:ok, [[count]]} = Tightbeam.DB.query(db, "SELECT count(*) FROM wakes")
+    count
+  end
+
   test "one digest occupies the store once and can be reused at capacity", ctx do
     {:ok, first} = Store.begin_upload(ctx.store)
     assert :ok = Store.append(ctx.store, first, "fo")

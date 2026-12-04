@@ -5015,7 +5015,9 @@ defmodule Tightbeam.Wire.Router do
   end
 
   defp reraise_overload(error, stacktrace) do
-    if DB.overload_error?(error), do: reraise(error, stacktrace), else: :ok
+    if DB.overload_error?(error) or DB.transient_error?(error),
+      do: reraise(error, stacktrace),
+      else: :ok
   end
 
   defp error_status("forbidden"), do: 403

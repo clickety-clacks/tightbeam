@@ -345,34 +345,28 @@ defmodule Tightbeam.Recognition do
     :ok
   end
 
-  def record(txn, kind, result, transitions, opts) when is_atom(kind) do
+  def record(txn, kind, owed, transitions, opts) when is_atom(kind) do
     module = Kinds.writable!(kind)
 
-    case module.describe(result, transitions) do
+    # The caller receives the value; the kind may also read what else is owed.
+    result =
+      case owed do
+        %Tightbeam.Recognition.Owed{value: value} -> value
+        result -> result
+      end
+
+    case describe(module, owed, transitions) do
       :none ->
         result
 
-      {:owe, source, facts} when is_binary(source) and is_map(facts) ->
-        payload =
-          JSON.encode!(%{
-            "kind" => module.kind(),
-            "kindVersion" => module.version(),
-            "source" => source,
-            "facts" => facts
-          })
+      {:owe, source, facts} ->
+        record_data(txn, module, module.version(), source, facts, result, opts)
 
-        # Store only what replay will read back identically.
-        unless JSON.decode!(payload)["facts"] == facts,
-          do: raise(ArgumentError, "#{module.kind()} facts are not plain JSON data")
+      {:owe, source, facts, version} when is_integer(version) and version > 0 ->
+        if version > module.version(),
+          do: raise(ArgumentError, "#{module.kind()} cannot write version #{version}")
 
-        {id, inserted?} = insert_in_txn(txn, 2, payload, opts)
-
-        # An explicit id that is already pending keeps its stored row, whatever
-        # its format or parking state; the worker owns it. Only a row this
-        # commit inserted is replayed inline.
-        if inserted?,
-          do: %Pending{id: id, result: result, transitions: [], payload: payload},
-          else: %Pending{id: id, result: result, transitions: []}
+        record_data(txn, module, version, source, facts, result, opts)
     end
   end
 
@@ -395,6 +389,49 @@ defmodule Tightbeam.Recognition do
         Txn.q(txn, "SELECT version FROM pending_recognition WHERE id=?1", [id]) == [[2]]
 
     %Pending{id: id, result: result, transitions: transitions, stored_data?: stored_data?}
+  end
+
+  # A follow-up that could not be built when its change committed is still
+  # owed, and fails at replay with its cause. It is written at the kind's
+  # newest version, so a build that predates this one keeps it instead of
+  # carrying out nothing.
+  defp describe(_module, %Tightbeam.Recognition.Owed{unbuildable: %{} = cause}, _transitions),
+    do: {:owe, "unbuildable", %{"unbuildable" => %{"class" => cause.class, "code" => cause.code}}}
+
+  # Only a converted site's commit is kept when its facts cannot be stored:
+  # its closure accepted the command. A writer that names a kind directly
+  # refuses the commit, as the data format has always done.
+  defp describe(module, %Tightbeam.Recognition.Owed{} = owed, transitions) do
+    module.describe(owed, transitions)
+  rescue
+    error ->
+      describe(module, %Tightbeam.Recognition.Owed{unbuildable: Failure.describe(error)}, [])
+  end
+
+  defp describe(module, result, transitions), do: module.describe(result, transitions)
+
+  defp record_data(txn, module, version, source, facts, result, opts)
+       when is_binary(source) and is_map(facts) do
+    payload =
+      JSON.encode!(%{
+        "kind" => module.kind(),
+        "kindVersion" => version,
+        "source" => source,
+        "facts" => facts
+      })
+
+    # Store only what replay will read back identically.
+    unless JSON.decode!(payload)["facts"] == facts,
+      do: raise(ArgumentError, "#{module.kind()} facts are not plain JSON data")
+
+    {id, inserted?} = insert_in_txn(txn, 2, payload, opts)
+
+    # An explicit id that is already pending keeps its stored row, whatever
+    # its format or parking state; the worker owns it. Only a row this
+    # commit inserted is replayed inline.
+    if inserted?,
+      do: %Pending{id: id, result: result, transitions: [], payload: payload},
+      else: %Pending{id: id, result: result, transitions: []}
   end
 
   defp insert_in_txn(txn, version, payload, opts) do
@@ -423,25 +460,84 @@ defmodule Tightbeam.Recognition do
   end
 
   @doc """
-  The follow-up a commit stores. A caller that names a data kind with
-  `data_kind:` also passes the closure it has always stored. The kind is stored
-  when follow-up data rows are enabled (`TIGHTBEAM_FOLLOW_UP_DATA_ROWS`);
-  otherwise the closure and the remaining options are stored exactly as before.
-  An unknown kind name is refused before anything commits.
-  """
-  @spec follow_up(function() | module(), keyword()) :: {function() | module(), keyword()}
-  def follow_up(after_commit, opts) do
-    case Keyword.pop(opts, :data_kind) do
-      {nil, opts} ->
-        {after_commit, opts}
+  The prepare step and follow-up a commit runs. A caller that names a data kind
+  with `data_kind:` also passes the closure it has always stored. The kind is
+  stored when follow-up data rows are enabled (`TIGHTBEAM_FOLLOW_UP_DATA_ROWS`);
+  otherwise the prepare step, the closure and the remaining options are used
+  exactly as before. An unknown kind name is refused before anything commits.
 
-      {name, opts} when is_binary(name) ->
-        case Kinds.fetch(name) do
-          {:ok, kind} -> {if(data_rows?(), do: kind, else: after_commit), opts}
-          :error -> raise ArgumentError, "#{inspect(name)} is not a registered follow-up kind"
+  A closure that carries transitions in its result, or builds them after the
+  commit, also passes `data_transitions: fn txn, result -> {value, transitions}
+  end`. When the kind is stored, that function runs inside the commit, right
+  after the prepare step: its transitions are recorded ahead of the ones the
+  commit recorded, the order the closure gives them, and the caller receives
+  `value`, as the closure returned it.
+  """
+  @spec follow_up(function(), function() | module(), keyword()) ::
+          {function(), function() | module(), keyword()}
+  def follow_up(prepare, after_commit, opts) do
+    {name, opts} = Keyword.pop(opts, :data_kind)
+    {data_transitions, opts} = Keyword.pop(opts, :data_transitions)
+
+    cond do
+      is_nil(name) and is_nil(data_transitions) ->
+        {prepare, after_commit, opts}
+
+      not is_binary(name) ->
+        raise ArgumentError, "data_transitions: needs a data_kind:"
+
+      Kinds.fetch(name) == :error ->
+        raise ArgumentError, "#{inspect(name)} is not a registered follow-up kind"
+
+      not data_rows?() ->
+        {prepare, after_commit, opts}
+
+      # A converted site's result is marked, so recording keeps its command
+      # accepted even if its facts cannot be stored (see describe/3).
+      is_nil(data_transitions) ->
+        {:ok, kind} = Kinds.fetch(name)
+        {fn txn -> %Tightbeam.Recognition.Owed{value: prepare.(txn)} end, kind, opts}
+
+      is_function(data_transitions, 2) ->
+        {:ok, kind} = Kinds.fetch(name)
+
+        fallback = Keyword.get(opts, :fallback, &Function.identity/1)
+
+        recording = fn txn ->
+          result = prepare.(txn)
+
+          try do
+            case data_transitions.(txn, result) do
+              {value, transitions} ->
+                DB.record_row_commits_ahead(txn, transitions)
+                %Tightbeam.Recognition.Owed{value: value}
+
+              # The condition facts the follow-up recognizes travel to the
+              # kind's describe/2 beside the caller's value.
+              {value, transitions, fact_ids} when is_list(fact_ids) ->
+                DB.record_row_commits_ahead(txn, transitions)
+                %Tightbeam.Recognition.Owed{value: value, fact_ids: fact_ids}
+            end
+          rescue
+            error -> unbuildable(result, fallback, error)
+          catch
+            kind, reason -> unbuildable(result, fallback, {kind, reason})
+          end
         end
+
+        {recording, kind, opts}
     end
   end
+
+  # The closure built these transitions after the commit, so a failure to
+  # build them failed only the follow-up: the change stayed committed and the
+  # owed work failed at replay. Keep both: the caller gets what the closure's
+  # fallback gives, and the row owes a follow-up that fails with this cause.
+  defp unbuildable(result, fallback, failure),
+    do: %Tightbeam.Recognition.Owed{
+      value: fallback.(result),
+      unbuildable: Failure.describe(failure)
+    }
 
   # Read where it is used, as the feature-flag register describes; the register
   # owns the setting's name, default and parsing.
@@ -459,9 +555,14 @@ defmodule Tightbeam.Recognition do
 
   def inline(db, %Pending{payload: payload} = pending, kind, _opts, deadline)
       when is_atom(kind) and is_binary(payload) do
-    case settle(db, pending.id, payload, deadline) do
+    case settle(db, pending.id, payload, deadline, :inline) do
       {:ok, :settled} ->
         {:ok, pending.result}
+
+      # Inline, the caller completes the deliveries itself, at tuple position
+      # 1 of its value, exactly as it does for the closure.
+      {:ok, {:inline_deliveries, deliveries}} ->
+        {:ok, with_deliveries(pending.result, deliveries)}
 
       other ->
         if pid = worker(db), do: GenServer.cast(pid, :reschedule)
@@ -553,12 +654,20 @@ defmodule Tightbeam.Recognition do
   # Replay one data row: look up the installed handler for its kind and, in one
   # transaction, carry out the work and settle the row. The inline attempt and
   # every retry run this same path from the stored bytes.
-  defp settle(db, id, payload, deadline \\ nil) do
+  defp with_deliveries(result, deliveries) when is_tuple(result) and tuple_size(result) >= 2,
+    do: put_elem(result, 1, deliveries)
+
+  defp settle(db, id, payload, deadline \\ nil, mode \\ :retry) do
     case safely(fn -> resolve!(payload) end) do
       {:ok, module, version, facts} ->
-        if Kinds.outside_transaction?(module),
-          do: run_outside(db, id, module, version, facts),
-          else: replay_in_transaction(db, id, module, version, facts, deadline)
+        if Kinds.outside_transaction?(module) do
+          run_outside(db, id, module, version, facts)
+        else
+          case replay_in_transaction(db, id, module, version, facts, deadline, mode) do
+            {:ok, {:deliver, deliveries}} -> deliver_then_finish(db, id, module, deliveries)
+            outcome -> outcome
+          end
+        end
 
       {:unknown, _kind, _version, _source} = unknown ->
         {:ok, unknown}
@@ -568,11 +677,11 @@ defmodule Tightbeam.Recognition do
     end
   end
 
-  defp replay_in_transaction(db, id, module, version, facts, deadline) do
+  defp replay_in_transaction(db, id, module, version, facts, deadline, mode) do
     safely(fn ->
       transaction = fn txn ->
         [[1]] = Txn.q(txn, "SELECT 1 FROM pending_recognition WHERE id=?1", [id])
-        settle_in_txn(txn, id, replay!(module, txn, version, facts))
+        settle_in_txn(txn, id, replay!(module, txn, version, facts), mode)
       end
 
       if deadline,
@@ -672,6 +781,22 @@ defmodule Tightbeam.Recognition do
     end
   end
 
+  # A handler's deliveries run after its replay commits and before its row
+  # settles in a later commit. They are best effort, as a retried closure's
+  # are: a stop in between skips them, and a replay does not re-run them.
+  defp deliver_then_finish(db, id, module, deliveries) do
+    with {:ok, :delivered} <-
+           safely(fn ->
+             module.deliver(db, deliveries)
+             {:ok, :delivered}
+           end) do
+      case finish(db, id) do
+        {:error, _} = error -> error
+        _ -> {:ok, :settled}
+      end
+    end
+  end
+
   defp replay!(module, txn, version, facts) do
     module.replay(txn, version, facts)
   catch
@@ -679,7 +804,7 @@ defmodule Tightbeam.Recognition do
       Failure.raise!("replay-#{kind}", "recognition replay #{kind}", reason)
   end
 
-  defp settle_in_txn(txn, id, :ok) do
+  defp settle_in_txn(txn, id, :ok, _mode) do
     Txn.q(txn, "DELETE FROM pending_recognition_waits WHERE recognitionId=?1", [id])
     Txn.q(txn, "DELETE FROM pending_recognition WHERE id=?1", [id])
     :settled
@@ -687,20 +812,32 @@ defmodule Tightbeam.Recognition do
 
   # A parked row stays pending: tell the worker after commit so it arms its
   # timer for the new due time instead of waiting for the slow sweep.
-  defp settle_in_txn(txn, id, {:await_fact, kind, scope})
+  defp settle_in_txn(txn, id, {:await_fact, kind, scope}, _mode)
        when is_binary(kind) and is_binary(scope) do
     await_fact_in_txn(txn, id, kind, scope)
     nudge_in_txn(txn)
     :settled
   end
 
-  defp settle_in_txn(txn, id, {:defer_until, when_ms}) when is_integer(when_ms) do
+  defp settle_in_txn(txn, id, {:defer_until, when_ms}, _mode) when is_integer(when_ms) do
     defer_in_txn(txn, id, when_ms)
     nudge_in_txn(txn)
     :settled
   end
 
-  defp settle_in_txn(_txn, _id, outcome),
+  # The replay owes deliveries outside the transaction: the row stays until
+  # they are made, so a crash before then replays it.
+  defp settle_in_txn(_txn, _id, {:deliver, deliveries}, :retry) when is_list(deliveries),
+    do: {:deliver, deliveries}
+
+  # Inline, the row settles with the replay, as the closure's effect
+  # transaction deletes it, and the caller makes the deliveries.
+  defp settle_in_txn(txn, id, {:deliver, deliveries}, :inline) when is_list(deliveries) do
+    :settled = settle_in_txn(txn, id, :ok, :inline)
+    {:inline_deliveries, deliveries}
+  end
+
+  defp settle_in_txn(_txn, _id, outcome, _mode),
     do:
       Failure.raise!(
         "unknown-outcome",

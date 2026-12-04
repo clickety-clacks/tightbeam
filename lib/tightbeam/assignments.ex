@@ -1785,7 +1785,7 @@ defmodule Tightbeam.Assignments do
                   prompt = "[assignment: #{assignment.id}]\n\n" <> call.params.brief
 
                   delivery =
-                    Tightbeam.Gateway.deliver_prompt_in_txn(
+                    Tightbeam.Delivery.deliver_prompt_in_txn(
                       txn,
                       assignment.holderKey,
                       call.origin,
@@ -1882,18 +1882,18 @@ defmodule Tightbeam.Assignments do
               result
             end)
           end,
-          &opened_assignment_commits(&1, &2, call, verb)
+          &opened_assignment_commits(&1, &2, call, verb, &3)
         )
 
       case result do
         {:accepted_in_txn, event_id, {:created, assignment, delivery, effects}} ->
-          close_memento_effects(db, call, effects)
+          Dispatch.close_rule_effects(db, effects)
           assignment = finalize_created_assignment(call, assignment, delivery)
 
           {:accepted_in_txn, event_id, %{assignment: assignment}}
 
         {:created, assignment, delivery, effects} ->
-          close_memento_effects(db, call, effects)
+          Dispatch.close_rule_effects(db, effects)
           finalize_created_assignment(call, assignment, delivery)
 
         {:replayed, assignment} ->
@@ -2049,10 +2049,10 @@ defmodule Tightbeam.Assignments do
               result
             end)
           end,
-          &attest_commits(&1, &2, call)
+          &attest_commits(&1, &2, call, &3)
         )
 
-      close_memento_effects(db, call, Map.get(result, :memento_close_effects, []))
+      Dispatch.close_rule_effects(db, Map.get(result, :memento_close_effects, []))
       result = Map.delete(result, :memento_close_effects)
 
       result =
@@ -2081,16 +2081,6 @@ defmodule Tightbeam.Assignments do
       memento_refusal(error)
   end
 
-  defp close_memento_effects(_db, _call, []), do: :ok
-
-  defp close_memento_effects(db, call, effects) do
-    Dispatch.close_rule_effects(
-      db,
-      call[:rule_effect_handlers] || Tightbeam.Gateway.handlers(%{db: db}),
-      effects
-    )
-  end
-
   defp memento_refusal(error),
     do: error.admission || error.details || %{code: error.code, message: error.message}
 
@@ -2113,7 +2103,7 @@ defmodule Tightbeam.Assignments do
 
             result
           end,
-          &revocation_commits(&1, &2, call)
+          &revocation_commits(&1, &2, call, &3)
         )
 
       if not Map.has_key?(result, :code) and not Map.get(result, :revocation_replayed, false) and
@@ -2153,9 +2143,7 @@ defmodule Tightbeam.Assignments do
 
             result
           end,
-          fn txn, _result -> DB.take_row_commits(txn) end,
-          # Only the commit's recorded transitions, which the data kind runs.
-          data_kind: "row-commit-effects"
+          fn txn, _result, _owner -> DB.take_row_commits(txn) end
         )
 
       if not Map.has_key?(result, :code) and match?({:ok, _}, from) do
@@ -5781,7 +5769,7 @@ defmodule Tightbeam.Assignments do
     end
   end
 
-  defp opened_assignment_commits(txn, result, call, verb) do
+  defp opened_assignment_commits(txn, result, call, verb, owner) do
     assignment =
       case result do
         {:created, assignment, _delivery, _effects} -> assignment
@@ -5790,16 +5778,25 @@ defmodule Tightbeam.Assignments do
       end
 
     if assignment do
-      [assignment_transition(txn, assignment, call, verb, %{state: %{old: nil, new: "open"}})]
+      [
+        assignment_transition(
+          txn,
+          assignment,
+          call,
+          verb,
+          %{state: %{old: nil, new: "open"}},
+          owner
+        )
+      ]
     else
       []
     end
   end
 
-  defp attest_commits(_txn, %{replayed: true}, _call), do: []
+  defp attest_commits(_txn, %{replayed: true}, _call, _owner), do: []
 
-  defp attest_commits(txn, %{assignment: assignment, attest: attest}, call) do
-    owner = assignment_owner_in_txn(txn, assignment.id)
+  defp attest_commits(txn, %{assignment: assignment, attest: attest}, call, owner_in_txn) do
+    owner = owner_in_txn.(txn, assignment.id)
 
     attest_transition = %{
       verb: "attest",
@@ -5821,37 +5818,52 @@ defmodule Tightbeam.Assignments do
     if assignment.state == "closed" do
       [
         attest_transition,
-        assignment_transition(txn, assignment, call, "attest", %{
-          state: %{old: "open", new: "closed"},
-          outcome: %{old: nil, new: assignment.outcome}
-        })
+        assignment_transition(
+          txn,
+          assignment,
+          call,
+          "attest",
+          %{state: %{old: "open", new: "closed"}, outcome: %{old: nil, new: assignment.outcome}},
+          owner_in_txn
+        )
       ]
     else
       [attest_transition]
     end
   end
 
-  defp attest_commits(_txn, _result, _call), do: []
+  defp attest_commits(_txn, _result, _call, _owner), do: []
 
-  defp revocation_commits(_txn, %{revocation_replayed: true}, _call), do: []
+  defp revocation_commits(_txn, %{revocation_replayed: true}, _call, _owner), do: []
 
-  defp revocation_commits(txn, %{id: _id} = assignment, call) do
+  defp revocation_commits(txn, %{id: _id} = assignment, call, owner) do
     [
-      assignment_transition(txn, assignment, call, "revoke-assignment", %{
-        state: %{old: "open", new: "closed"},
-        outcome: %{old: nil, new: "revoked"}
-      })
+      assignment_transition(
+        txn,
+        assignment,
+        call,
+        "revoke-assignment",
+        %{state: %{old: "open", new: "closed"}, outcome: %{old: nil, new: "revoked"}},
+        owner
+      )
     ]
   end
 
-  defp revocation_commits(_txn, _result, _call), do: []
+  defp revocation_commits(_txn, _result, _call, _owner), do: []
 
-  defp assignment_transition(txn, assignment, call, verb, fields) do
+  defp assignment_transition(
+         txn,
+         assignment,
+         call,
+         verb,
+         fields,
+         owner_in_txn \\ &assignment_owner_in_txn/2
+       ) do
     %{
       verb: verb,
       domain: "assignment",
       row_id: assignment.id,
-      owner_user_id: assignment_owner_in_txn(txn, assignment.id),
+      owner_user_id: owner_in_txn.(txn, assignment.id),
       principal: row_commit_principal_id(call.principal),
       bindings: %{assignmentId: assignment.id, workItemId: assignment.workItemId},
       fields: fields
@@ -5868,6 +5880,25 @@ defmodule Tightbeam.Assignments do
     end
   end
 
+  # Inside the commit, for a follow-up stored as data: a holder that no longer
+  # exists defers the owner to replay instead of refusing the command.
+  defp owner_or_deferred_in_txn(txn, assignment_id) do
+    case Txn.q(
+           txn,
+           "SELECT s.ownerUserId FROM assignments a JOIN sessions s ON s.sessionKey=a.holderKey WHERE a.id=?1",
+           [assignment_id]
+         ) do
+      [[owner]] -> owner
+      [] -> %{deferred: "assignment-holder-owner", assignment_id: assignment_id}
+    end
+  end
+
+  @doc false
+  # The owner a deferred `assignment-holder-owner` names, looked up at replay
+  # exactly as the closure looked it up after the commit: it fails while the
+  # holder is missing.
+  def holder_owner_in_txn(txn, assignment_id), do: assignment_owner_in_txn(txn, assignment_id)
+
   defp revision_binding(call) do
     case {call.params[:artifact_id], call.params[:content_sha256]} do
       {id, hash} when is_binary(id) and is_binary(hash) -> %{artifactId: id, contentSha256: hash}
@@ -5875,15 +5906,27 @@ defmodule Tightbeam.Assignments do
     end
   end
 
-  defp transaction_with_row_commits(db, fun, transitions, opts \\ []) do
+  # Stored as data, the transitions are built inside the commit, from the
+  # same result, instead of after it.
+  # `transitions` builds the commit's transitions given an owner lookup. After
+  # the commit (the closure) a missing holder fails the lookup, as it always
+  # has; inside the commit (data) it defers the owner to replay.
+  defp transaction_with_row_commits(db, fun, transitions) do
     case DB.transaction_then(
            db,
            fun,
            fn txn, result ->
-             Tightbeam.Wakes.row_commit_in_txn(txn, transitions.(txn, result))
+             Tightbeam.Wakes.row_commit_in_txn(
+               txn,
+               transitions.(txn, result, &assignment_owner_in_txn/2)
+             )
+
              result
            end,
-           opts
+           data_kind: "row-commit-effects",
+           data_transitions: fn txn, result ->
+             {result, transitions.(txn, result, &owner_or_deferred_in_txn/2)}
+           end
          ) do
       {:ok, result} -> result
       {:error, error} -> raise error

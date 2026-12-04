@@ -217,13 +217,7 @@ defmodule Tightbeam.WorkItems do
         # metadata doorbell (constitution §2: the owner is nagged about their
         # unassigned item). A keyed replay created nothing, so it stays silent.
         {:created, item, routing_wake, effects} ->
-          if effects != [],
-            do:
-              Dispatch.close_rule_effects(
-                db,
-                call[:rule_effect_handlers] || Tightbeam.Gateway.handlers(%{db: db}),
-                effects
-              )
+          Dispatch.close_rule_effects(db, effects)
 
           best_effort(fn -> on_change(call).(item.id, "metadata") end)
 
@@ -1191,7 +1185,20 @@ defmodule Tightbeam.WorkItems do
             principal: {:process, "tightbeam"},
             at: event["at"],
             before: event["before"],
-            after: event["after"],
+            after:
+              if(Tightbeam.RowReactions.work_item_followthrough_enabled?(),
+                do:
+                  Map.put(
+                    event["after"],
+                    "followThrough",
+                    Tightbeam.RowReactions.work_item_delivery_context(
+                      txn,
+                      wake_id,
+                      item_id
+                    )
+                  ),
+                else: event["after"]
+              ),
             receiver: get_in(event, ["delivery", "sessionKey"])
           },
           nil,
@@ -1895,14 +1902,9 @@ defmodule Tightbeam.WorkItems do
   defp principal_label({:remedy, %{statute: statute}}), do: "remedy:#{statute}"
   defp principal_label({:process, process}), do: "process:#{process}"
 
-  # Only the commit's recorded transitions, which the data kind runs.
-  defp transaction_with_row_commits(db, fun),
-    do:
-      transaction_with_row_commits(db, fun, fn _txn, _result -> [] end,
-        data_kind: "row-commit-effects"
-      )
-
-  defp transaction_with_row_commits(db, fun, transitions, opts \\ []) do
+  # Stored as data, the transitions are built inside the commit, from the
+  # same result, instead of after it.
+  defp transaction_with_row_commits(db, fun, transitions \\ fn _txn, _result -> [] end) do
     case DB.transaction_then(
            db,
            fun,
@@ -1910,7 +1912,8 @@ defmodule Tightbeam.WorkItems do
              Tightbeam.Wakes.row_commit_in_txn(txn, transitions.(txn, result))
              result
            end,
-           opts
+           data_kind: "row-commit-effects",
+           data_transitions: fn txn, result -> {result, transitions.(txn, result)} end
          ) do
       {:ok, result} -> result
       {:error, error} -> raise error

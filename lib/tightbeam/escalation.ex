@@ -1019,7 +1019,9 @@ defmodule Tightbeam.Escalation do
                 Tightbeam.Wakes.row_commit_in_txn(txn, transitions)
                 result
               end,
-              fallback: fn {result, _transitions} -> result end
+              fallback: fn {result, _transitions} -> result end,
+              data_kind: "row-commit-effects",
+              data_transitions: fn _txn, {result, transitions} -> {result, transitions} end
             )
 
           result
@@ -1069,7 +1071,11 @@ defmodule Tightbeam.Escalation do
                {result, deliveries}
              end,
              fallback: fn {result, _fact_id, _transitions} -> {result, []} end,
-             retry_deliveries: true
+             retry_deliveries: true,
+             data_kind: "condition-fact-recognition",
+             data_transitions: fn _txn, {result, fact_id, transitions} ->
+               {{result, []}, transitions, if(is_integer(fact_id), do: [fact_id], else: [])}
+             end
            ) do
         {:ok, {result, deliveries}} ->
           ConditionFacts.complete_deliveries(
@@ -1299,7 +1305,9 @@ defmodule Tightbeam.Escalation do
             Tightbeam.Wakes.row_commit_in_txn(txn, transitions)
             result
           end,
-          fallback: fn {result, _transitions} -> result end
+          fallback: fn {result, _transitions} -> result end,
+          data_kind: "row-commit-effects",
+          data_transitions: fn _txn, {result, transitions} -> {result, transitions} end
         )
 
       result
@@ -2362,7 +2370,9 @@ defmodule Tightbeam.Escalation do
           Tightbeam.Wakes.row_commit_in_txn(txn, transitions)
           :ok
         end,
-        fallback: fn _transitions -> :ok end
+        fallback: fn _transitions -> :ok end,
+        data_kind: "row-commit-effects",
+        data_transitions: fn _txn, transitions -> {:ok, transitions} end
       )
 
     :ok
@@ -3861,7 +3871,11 @@ defmodule Tightbeam.Escalation do
           {result, deliveries}
         end,
         fallback: fn {result, _fact_id, _transition} -> {result, []} end,
-        retry_deliveries: true
+        retry_deliveries: true,
+        data_kind: "condition-fact-recognition",
+        data_transitions: fn _txn, {result, fact_id, transition} ->
+          {{result, []}, List.wrap(transition), if(is_integer(fact_id), do: [fact_id], else: [])}
+        end
       )
 
     ConditionFacts.complete_deliveries(
@@ -3960,7 +3974,12 @@ defmodule Tightbeam.Escalation do
           {waiver, deliveries, Enum.map(recognized, &elem(&1, 0))}
         end,
         fallback: fn {waiver, recognized} -> {waiver, [], Enum.map(recognized, &elem(&1, 0))} end,
-        retry_deliveries: true
+        retry_deliveries: true,
+        data_kind: "condition-fact-recognition",
+        data_transitions: fn _txn, {waiver, recognized} ->
+          fact_ids = Enum.map(recognized, &elem(&1, 0))
+          {{waiver, [], fact_ids}, Enum.map(recognized, &elem(&1, 1)), fact_ids}
+        end
       )
 
     ConditionFacts.complete_deliveries(
@@ -4014,7 +4033,9 @@ defmodule Tightbeam.Escalation do
           Tightbeam.Wakes.row_commit_in_txn(txn, List.wrap(transition))
           result
         end,
-        fallback: fn {result, _transition} -> result end
+        fallback: fn {result, _transition} -> result end,
+        data_kind: "row-commit-effects",
+        data_transitions: fn _txn, {result, transition} -> {result, List.wrap(transition)} end
       )
 
     result

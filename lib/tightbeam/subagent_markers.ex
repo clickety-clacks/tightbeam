@@ -64,7 +64,11 @@ defmodule Tightbeam.SubagentMarkers do
           {result, deliveries}
         end,
         fallback: fn result -> {result, []} end,
-        retry_deliveries: true
+        retry_deliveries: true,
+        data_kind: "condition-fact-recognition",
+        data_transitions: fn _txn, result ->
+          {{result, []}, [], if(is_integer(result[:fact_id]), do: [result.fact_id], else: [])}
+        end
       )
 
     ConditionFacts.complete_deliveries(db, scheduler, deliveries)
