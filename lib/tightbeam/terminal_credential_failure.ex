@@ -495,7 +495,7 @@ defmodule Tightbeam.TerminalCredentialFailure do
 
   @doc false
   def resolve_native_claude_in_txn(%Txn{} = txn, host, fact_id) do
-    case get_open_in_txn(txn, host, "claude") do
+    case get_open_in_txn(txn, host, Tightbeam.Harness.Claude.wire_name()) do
       %{provider: "anthropic", opening_watermark: watermark} = incident when fact_id > watermark ->
         resolve_recovery_in_txn(txn, incident, fact_id, nil, "native-claude-login-confirmed")
 

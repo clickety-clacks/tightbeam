@@ -507,6 +507,7 @@ defmodule Tightbeam.Harness.Claude do
       home_scope: wire_name(),
       home_env: "CLAUDE_CONFIG_DIR",
       credential_file: @credential_file,
+      credential_live_kind: :api_key,
       credential_live: %{
         live_fixture: Application.app_dir(:tightbeam, "priv/credential_live/claude-live.json"),
         dead_fixture: Application.app_dir(:tightbeam, "priv/credential_live/claude-dead.json")

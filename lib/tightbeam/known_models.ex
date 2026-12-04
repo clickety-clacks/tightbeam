@@ -22,7 +22,7 @@ defmodule Tightbeam.KnownModels do
   def init(opts) do
     path = Path.join(Keyword.fetch!(opts, :base_dir), "known-models-v1.cache.json")
     fetch = Keyword.get(opts, :fetch, &fetch/0)
-    Lookup.put(:shipped, load_catalog(asset_path()))
+    Lookup.put(:shipped, shipped_catalog())
     {:ok, {path, fetch}, {:continue, :load_cache}}
   end
 
@@ -51,6 +51,9 @@ defmodule Tightbeam.KnownModels do
     if input, do: File.write!(destination, bytes)
     Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)
   end
+
+  @doc false
+  def shipped_catalog, do: load_catalog(asset_path())
 
   defp asset_path, do: Application.app_dir(:tightbeam, @asset)
 

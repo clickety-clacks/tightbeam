@@ -33,7 +33,7 @@ defmodule Tightbeam.KnownModelsTest do
     Application.put_env(:tightbeam, :known_models_refresh, true)
     refute KnownModels.refresh_enabled?()
 
-    assert {KnownModels, base_dir: ctx.base} in Tightbeam.Application.children(%{
+    refute {KnownModels, base_dir: ctx.base} in Tightbeam.Application.children(%{
              base_dir: ctx.base
            })
 
@@ -54,8 +54,7 @@ defmodule Tightbeam.KnownModelsTest do
     assert KnownModels.lookup("claude", "claude-fable-5") == nil
   end
 
-  test "only retired Claude subscriptions use bundled rows with the flag unset or false", ctx do
-    start_supervised!({KnownModels, base_dir: ctx.base})
+  test "only retired Claude subscriptions use bundled rows with the flag unset or false" do
     retired = {:unavailable, :subscription_catalog_unavailable}
     model = Model.new("claude-haiku-5-5")
 

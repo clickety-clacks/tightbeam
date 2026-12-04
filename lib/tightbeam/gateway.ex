@@ -545,7 +545,10 @@ defmodule Tightbeam.Gateway do
 
   @doc false
   def native_claude_present_hook(db, machine) do
-    fn -> file_credential_present(db, machine, :anthropic, ModelCatalog, :native_claude) end
+    fn ->
+      provider = Tightbeam.Harness.Claude.credential_provider()
+      file_credential_present(db, machine, provider, ModelCatalog, :native_claude)
+    end
   end
 
   defp file_credential_present(db, machine, provider, catalog, source) do
@@ -3741,8 +3744,10 @@ defmodule Tightbeam.Gateway do
 
                   is_nil(efforts) and
                       (Tightbeam.FeatureFlags.known_models?() or
-                         (session.harness == "claude" and
-                            catalog_health == {:unavailable, :subscription_catalog_unavailable})) ->
+                         Tightbeam.KnownModels.Lookup.retired_subscription?(
+                           session.harness,
+                           catalog_health
+                         )) ->
                     "current model effort tiers are unknown"
 
                   true ->
