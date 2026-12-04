@@ -99,9 +99,43 @@ defmodule Tightbeam.WakeMessageStorageTest do
     assert delivered.prompt =~ stored_prompt
     refute delivered.prompt =~ inline
     delivered_seq = delivered.seq
-    assert %{state: "fired", delivered_turn_seq: ^delivered_seq} = Wakes.get(db, successor)
-    assert [] = NoticeBatcher.recover(db, due_at, opts, "recipient")
+
+    assert :ok =
+             Ledger.finish(db, delivered_seq, "delivered", nil,
+               owner_lease: delivered.owner_lease
+             )
+
+    assert {:ok, []} =
+             DB.query(
+               db,
+               "SELECT seq FROM turns WHERE sessionKey='recipient' AND status IN ('queued','running')"
+             )
+
     assert {:ok, {:retry, ^successor}} = retry(db, turn)
+    assert [] = NoticeBatcher.recover(db, due_at, opts, "recipient")
+
+    assert %{state: "fired", delivered_turn_seq: ^delivered_seq} = Wakes.get(db, successor)
+
+    assert {:ok, []} =
+             DB.query(
+               db,
+               "SELECT wakeId FROM wakes WHERE sessionKey='recipient' AND state='pending'"
+             )
+
+    root_id = wake.wake_id
+    failed_seq = turn.seq
+
+    assert {:ok, [[^root_id, nil, 0, ^successor], [^successor, ^root_id, 1, nil]]} =
+             DB.query(db, """
+             SELECT wakeId,predecessorWakeId,attempt,retryWakeId FROM wake_retry_attempts
+             ORDER BY attempt
+             """)
+
+    assert {:ok, [[^failed_seq, ^root_id, "failed"], [^delivered_seq, ^carrier, "delivered"]]} =
+             DB.query(
+               db,
+               "SELECT seq,wakeId,status FROM turns WHERE sessionKey='recipient' ORDER BY seq"
+             )
   end
 
   test "a retry reuses only matching linked bytes and writes inline when disabled", %{db: db} do
