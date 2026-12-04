@@ -382,6 +382,13 @@
       "source": "compute",
       "audience": "work_item",
       "provenance": "computed",
+      "capture": {
+        "table": "work_items",
+        "keyParts": ["id"],
+        "before": {"column": "state", "type": "string"},
+        "after": {"column": "state", "type": "string"},
+        "privateValue": "plain"
+      },
       "transition": {
         "kind": "row",
         "domains": [

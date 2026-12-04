@@ -542,10 +542,14 @@ defmodule Tightbeam.Rules do
 
   @doc false
   def reaction_plans(db, event, facts, audience_overrides \\ %{}) do
-    reactions = Map.get(effective_snapshot(), :reactions, [])
-    saved = Tightbeam.SavedRules.compiled(db, "reaction")
-    Tightbeam.RowReactions.Plan.evaluate(reactions ++ saved, event, facts, audience_overrides)
+    Tightbeam.RowReactions.Plan.evaluate(reaction_rails(db), event, facts, audience_overrides)
   end
+
+  @doc false
+  def reaction_rails(db),
+    do:
+      Map.get(effective_snapshot(), :reactions, []) ++
+        Tightbeam.SavedRules.compiled(db, "reaction")
 
   @doc false
   def reaction_family_loaded?(family) when is_binary(family) do

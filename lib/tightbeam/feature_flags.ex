@@ -29,6 +29,8 @@ defmodule Tightbeam.FeatureFlags do
     {"subtree_rules", :subtree_rules, "TIGHTBEAM_SUBTREE_RULES", false, :data, :boolean},
     {"TIGHTBEAM_ROW_REACTION_ASSIGN_WRITER", :row_reaction_assign_writer,
      "TIGHTBEAM_ROW_REACTION_ASSIGN_WRITER", false, :data, :boolean},
+    {"TIGHTBEAM_WORK_ITEM_STATE_CAPTURE", :row_reaction_work_item_state_capture,
+     "TIGHTBEAM_WORK_ITEM_STATE_CAPTURE", false, :data, :boolean},
     {"TIGHTBEAM_REGISTRY_ROUTES", :registry_routes, "TIGHTBEAM_REGISTRY_ROUTES", false, :data,
      :boolean},
     {"harness_switch_context_enabled", :harness_switch_context_enabled,

@@ -51,7 +51,7 @@ defmodule Tightbeam.RuleFactCatalog do
 
     @version 1
     @families ~w(rule row_reaction reminder memento)
-    @rule_fields ~w(path family eventKind type presence source audience provenance domains transition tags compatibilityNames)
+    @rule_fields ~w(path family eventKind type presence source audience provenance domains transition tags compatibilityNames capture)
     @rule_required ~w(path family eventKind type presence source audience provenance)
     @types %{"string" => :string, "bool" => :bool, "int" => :int}
     @presences ~w(always when_available)
@@ -113,6 +113,7 @@ defmodule Tightbeam.RuleFactCatalog do
            :ok <- one_of(spec["provenance"], @provenances, "#{path}.provenance"),
            {:ok, domains} <- domains(spec, path),
            {:ok, transition} <- transition(Map.get(spec, "transition"), "#{path}.transition"),
+           {:ok, capture} <- capture(Map.get(spec, "capture"), type, "#{path}.capture"),
            {:ok, tags} <- tags(Map.get(spec, "tags", []), @rule_tags, "#{path}.tags"),
            {:ok, names} <- compatibility_names(spec, path) do
         {:ok,
@@ -127,6 +128,7 @@ defmodule Tightbeam.RuleFactCatalog do
            provenance: spec["provenance"],
            domains: domains,
            transition: transition,
+           capture: capture,
            tags: tags,
            compatibility_names: names
          }}
@@ -272,6 +274,46 @@ defmodule Tightbeam.RuleFactCatalog do
 
     defp transition(_spec, path), do: {:error, "#{path}: expected an object"}
 
+    defp capture(nil, _type, _path), do: {:ok, nil}
+
+    defp capture(spec, fact_type, path) when is_map(spec) do
+      with :ok <- only_fields(spec, ~w(table keyParts before after privateValue), path),
+           :ok <- required_fields(spec, ~w(table keyParts before after privateValue), path),
+           :ok <- word(spec["table"], "#{path}.table"),
+           {:ok, key_parts} <- strings(spec["keyParts"], "#{path}.keyParts"),
+           :ok <-
+             if(key_parts == [], do: {:error, "#{path}.keyParts: name at least one"}, else: :ok),
+           :ok <- each(key_parts, &word(&1, "#{path}.keyParts")),
+           :ok <- projection(spec["before"], fact_type, "#{path}.before"),
+           :ok <- projection(spec["after"], fact_type, "#{path}.after"),
+           :ok <- one_of(spec["privateValue"], ~w(plain presence), "#{path}.privateValue") do
+        {:ok,
+         %{
+           table: spec["table"],
+           key_parts: key_parts,
+           before: spec["before"]["column"],
+           after: spec["after"]["column"],
+           private_value: spec["privateValue"]
+         }}
+      end
+    end
+
+    defp capture(_spec, _type, path), do: {:error, "#{path}: expected an object"}
+
+    defp projection(spec, fact_type, path) when is_map(spec) do
+      with :ok <- only_fields(spec, ~w(column type), path),
+           :ok <- required_fields(spec, ~w(column type), path),
+           :ok <- word(spec["column"], "#{path}.column"),
+           {:ok, ^fact_type} <- type(spec["type"], "#{path}.type") do
+        :ok
+      else
+        {:ok, other} -> {:error, "#{path}.type: #{inspect(other)} differs from fact type"}
+        error -> error
+      end
+    end
+
+    defp projection(_spec, _fact_type, path), do: {:error, "#{path}: expected an object"}
+
     defp transition_kind(kind, path) do
       case Map.fetch(@transition_kinds, kind) do
         {:ok, atom} -> {:ok, atom}
@@ -355,6 +397,10 @@ defmodule Tightbeam.RuleFactCatalog do
   @doc "The packaged catalog, in declaration order."
   @spec facts() :: [map()]
   def facts, do: @facts
+
+  @doc "The row-backed capture descriptors, in catalog order."
+  def capture_descriptors(facts \\ @facts),
+    do: for(%{family: :rule, capture: %{} = capture} = fact <- facts, do: {fact.path, capture})
 
   @doc "`Tightbeam.Rules`' public facts: each rule fact path to its type."
   @spec rule_fact_types([map()]) :: %{String.t() => atom() | {:list, :string}}

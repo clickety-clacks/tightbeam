@@ -89,6 +89,7 @@ config :tightbeam, :recognition_kinds, %{
 
 config :tightbeam, :db_owner_adapters,
   transaction_followups: Tightbeam.Recognition,
+  row_capture: Tightbeam.RowReactions.Capture,
   audit_worker: Tightbeam.DispatchAudit,
   owner_registrations: [Tightbeam.DispatchAudit, Tightbeam.Recognition, Tightbeam.FilingRemedy]
 
