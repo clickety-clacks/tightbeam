@@ -3,6 +3,7 @@ defmodule Tightbeam.WakeMessageStorageTest do
 
   alias Tightbeam.{
     DB,
+    Delivery,
     GuardRuntimeFixture,
     Ledger,
     NoticeBatcher,
@@ -28,6 +29,151 @@ defmodule Tightbeam.WakeMessageStorageTest do
     db = start_supervised!({DB, db_opts})
     :ok = Schema.ensure_all(db)
     %{db: db, db_opts: db_opts}
+  end
+
+  test "ordinary retry commits its linked payload and lineage together, then delivers with the flag off",
+       %{db: db, db_opts: db_opts} do
+    seed_recipients(db)
+    Application.put_env(:tightbeam, :compact_wake_writes, true)
+
+    wake =
+      Wakes.schedule(db, %{
+        session_key: "recipient",
+        origin: "process:test",
+        class: "status-query",
+        prompt: "Authored prompt",
+        due_at: 1
+      })
+
+    turn = fail_prompt(db, wake, sender: wake.origin)
+    assert turn.prompt == "[from process:test]\n\nAuthored prompt"
+
+    :ok =
+      DB.execute(db, """
+      CREATE TRIGGER refuse_retry_link BEFORE INSERT ON wake_message_links
+      BEGIN SELECT RAISE(ABORT, 'retry link refused'); END
+      """)
+
+    assert {:error, %DB.Error{}} = retry(db, turn)
+
+    assert {:ok, [[1, 0, 0, 0]]} =
+             DB.query(db, """
+             SELECT (SELECT COUNT(*) FROM wakes),
+                    (SELECT COUNT(*) FROM wake_messages),
+                    (SELECT COUNT(*) FROM wake_message_links),
+                    (SELECT COUNT(*) FROM wake_retry_attempts)
+             """)
+
+    :ok = DB.execute(db, "DROP TRIGGER refuse_retry_link")
+    assert {:ok, {:retry, successor}} = retry(db, turn)
+    assert {:ok, {:retry, ^successor}} = retry(db, turn)
+    assert {:ok, [[inline, message_id, stored_prompt]]} = retry_payload(db, successor)
+    assert is_integer(message_id)
+    assert stored_prompt == turn.prompt
+    assert inline == "This wake requires a Tightbeam release that reads linked wake messages."
+
+    assert %{class: "status-query", due_at: due_at, prompt: ^stored_prompt} =
+             Wakes.get(db, successor)
+
+    assert {:ok, [[^successor, 1, "pending"]]} =
+             DB.query(
+               db,
+               "SELECT wakeId,attempt,outcome FROM wake_retry_attempts WHERE predecessorWakeId=?1",
+               [wake.wake_id]
+             )
+
+    Application.put_env(:tightbeam, :compact_wake_writes, false)
+    stop_supervised!(DB)
+    db = start_supervised!({DB, db_opts})
+    :ok = Schema.ensure_all(db)
+
+    registry = start_supervised!({Tightbeam.ConnRegistry, name: nil})
+    lane = __MODULE__.Lane
+    start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, lane})
+    opts = [conn_registry: registry, lane_manager: lane]
+
+    assert [carrier] = NoticeBatcher.recover(db, due_at, opts, "recipient")
+    assert [%{wake_id: ^successor, prompt: ^stored_prompt}] = Wakes.digest_members(db, carrier)
+    assert {:ok, delivered} = Ledger.claim_next(db, "recipient", "test")
+    assert delivered.wake_id == carrier
+    assert delivered.prompt =~ stored_prompt
+    refute delivered.prompt =~ inline
+    delivered_seq = delivered.seq
+
+    assert :ok =
+             Ledger.finish(db, delivered_seq, "delivered", nil,
+               owner_lease: delivered.owner_lease
+             )
+
+    assert {:ok, []} =
+             DB.query(
+               db,
+               "SELECT seq FROM turns WHERE sessionKey='recipient' AND status IN ('queued','running')"
+             )
+
+    assert {:ok, {:retry, ^successor}} = retry(db, turn)
+    assert [] = NoticeBatcher.recover(db, due_at, opts, "recipient")
+
+    assert %{state: "fired", delivered_turn_seq: ^delivered_seq} = Wakes.get(db, successor)
+
+    assert {:ok, []} =
+             DB.query(
+               db,
+               "SELECT wakeId FROM wakes WHERE sessionKey='recipient' AND state='pending'"
+             )
+
+    root_id = wake.wake_id
+    failed_seq = turn.seq
+
+    assert {:ok, [[^root_id, nil, 0, ^successor], [^successor, ^root_id, 1, nil]]} =
+             DB.query(db, """
+             SELECT wakeId,predecessorWakeId,attempt,retryWakeId FROM wake_retry_attempts
+             ORDER BY attempt
+             """)
+
+    assert {:ok, [[^failed_seq, ^root_id, "failed"], [^delivered_seq, ^carrier, "delivered"]]} =
+             DB.query(
+               db,
+               "SELECT seq,wakeId,status FROM turns WHERE sessionKey='recipient' ORDER BY seq"
+             )
+  end
+
+  test "a retry reuses only matching linked bytes and writes inline when disabled", %{db: db} do
+    seed_recipients(db)
+    prompt = "Original resolved prompt"
+
+    for {compact?, opts, reuses?} <- [
+          {true, [], true},
+          {true, [sender: "process:test"], false},
+          {false, [], false}
+        ] do
+      Application.put_env(:tightbeam, :compact_wake_writes, compact?)
+
+      source =
+        Wakes.schedule(db, %{
+          session_key: "recipient",
+          origin: "process:test",
+          prompt: "Linked source",
+          due_at: 1
+        })
+
+      link_prompt(db, source.wake_id, prompt)
+      assert {:ok, [[_, source_message_id, ^prompt]]} = retry_payload(db, source.wake_id)
+      turn = fail_prompt(db, Wakes.get(db, source.wake_id), opts)
+      assert {:ok, {:retry, successor}} = retry(db, turn)
+      assert {:ok, [[inline, message_id, linked]]} = retry_payload(db, successor)
+
+      if compact? do
+        assert linked == turn.prompt
+        assert message_id == source_message_id == reuses?
+      else
+        assert inline == turn.prompt
+        assert is_nil(message_id)
+        assert is_nil(linked)
+      end
+
+      assert {:ok, [[_, ^source_message_id, ^prompt]]} = retry_payload(db, source.wake_id)
+    end
   end
 
   test "a failed wake message install rolls back and can retry without touching inline wakes",
@@ -306,6 +452,45 @@ defmodule Tightbeam.WakeMessageStorageTest do
         ('alternate','Alternate','owner','user:owner','default','claude',
         'anthropic','fable','testhost','active',1,1);
       """)
+  end
+
+  defp fail_prompt(db, wake, opts) do
+    assert {:ok, {:appended, "recipient", _, _}} =
+             DB.transaction(db, fn txn ->
+               Delivery.deliver_prompt_in_txn(
+                 txn,
+                 "recipient",
+                 wake.origin,
+                 wake.prompt,
+                 Keyword.merge(opts, wake_id: wake.wake_id, fire_wake_in_txn: true)
+               )
+             end)
+
+    assert {:ok, turn} = Ledger.claim_next(db, "recipient", "test")
+
+    assert :ok =
+             Ledger.finish(db, turn.seq, "failed", "HTTP 429 rate limit exceeded",
+               owner_lease: turn.owner_lease
+             )
+
+    turn
+  end
+
+  defp retry(db, turn) do
+    DB.transaction(db, &Wakes.preserve_failed_intent_for_terminal_in_txn(&1, turn.seq))
+  end
+
+  defp retry_payload(db, wake_id) do
+    DB.query(
+      db,
+      """
+      SELECT wake.prompt, message.messageId, message.prompt FROM wakes wake
+      LEFT JOIN wake_message_links link ON link.wakeId=wake.wakeId
+      LEFT JOIN wake_messages message ON message.messageId=link.messageId
+      WHERE wake.wakeId=?1
+      """,
+      [wake_id]
+    )
   end
 
   defp link_prompt(db, wake_id, prompt) do
