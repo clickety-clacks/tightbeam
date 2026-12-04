@@ -504,17 +504,30 @@ defmodule Tightbeam.RecognitionRetryTest do
     db: db,
     retry: retry
   } do
-    later = System.system_time(:millisecond) + 60_000
-    earlier = later - 30_000
+    now = System.system_time(:millisecond)
+    later = now + 60_000
+    earlier = now + 30_000
     :erlang.trace(db, true, [:receive])
 
     GenServer.cast(retry, {:due, later})
-    assert %{due_at: ^later, timer: timer} = :sys.get_state(retry)
-    GenServer.cast(retry, {:due, later + 1})
-    assert %{due_at: ^later, timer: ^timer} = :sys.get_state(retry)
-    GenServer.cast(retry, {:due, earlier})
-    assert %{due_at: ^earlier} = :sys.get_state(retry)
+    assert %{due_at: ^later, timer: later_timer} = :sys.get_state(retry)
+    assert is_integer(Process.read_timer(later_timer))
 
+    # A later due time leaves the armed timer alone.
+    GenServer.cast(retry, {:due, later + 1})
+    assert %{due_at: ^later, timer: ^later_timer} = :sys.get_state(retry)
+
+    # An earlier one replaces it with a shorter live timer.
+    GenServer.cast(retry, {:due, earlier})
+    assert %{due_at: ^earlier, timer: earlier_timer} = :sys.get_state(retry)
+    assert earlier_timer != later_timer
+    assert Process.read_timer(later_timer) == false
+    remaining = Process.read_timer(earlier_timer)
+    assert is_integer(remaining) and remaining <= earlier - now and remaining > 20_000
+
+    # Every trace message the database received so far is in the mailbox.
+    trace_ref = :erlang.trace_delivered(db)
+    assert_receive {:trace_delivered, ^db, ^trace_ref}
     refute_received {:trace, ^db, :receive, {:"$gen_call", _, _}}
     :erlang.trace(db, false, [:receive])
   end
