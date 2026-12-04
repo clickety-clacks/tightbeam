@@ -52,7 +52,7 @@ defmodule Tightbeam.GatewayTest do
       expected ++
         ~w(ask answer return read-marker-set read-marker-clear artifact-content-fetch workspace-cleanup)
 
-    expected = expected ++ ~w(artifact-content-capacity artifact-content-promote)
+    expected = expected ++ ~w(artifact-content-capacity artifact-content-promote artifact-content-tombstone)
 
     expected =
       expected ++
