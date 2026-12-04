@@ -3097,15 +3097,23 @@ defmodule Tightbeam.Schema do
   end
 
   defp normalize_wake_storage_sql(sql) do
-    # SQLite preserves quoted contents in sqlite_schema. Only normalize the
-    # unquoted segments, leaving literal spelling and whitespace intact.
-    ~r/'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]/
-    |> Regex.split(sql, include_captures: true)
-    |> Enum.with_index()
-    |> Enum.map_join(fn
-      {unquoted, index} when rem(index, 2) == 0 -> normalize_schema_sql(unquoted)
-      {quoted, _index} -> quoted
-    end)
+    # Keep token boundaries and quoted bytes. SQLite's stored CREATE statement
+    # omits the optional IF NOT EXISTS clause and the statement terminator.
+    tokens =
+      ~r/'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[\w$]+|<=|>=|<>|!=|==|\S/u
+      |> Regex.scan(sql, capture: :first)
+      |> Enum.map(fn [token] ->
+        if String.starts_with?(token, ["'", "\"", "`", "["]),
+          do: token,
+          else: String.downcase(token)
+      end)
+
+    tokens = if List.last(tokens) == ";", do: List.delete_at(tokens, -1), else: tokens
+
+    case tokens do
+      ["create", object, "if", "not", "exists" | rest] -> ["create", object | rest]
+      _ -> tokens
+    end
   end
 
   defp incompatible_wake_storage_object!(name) do
