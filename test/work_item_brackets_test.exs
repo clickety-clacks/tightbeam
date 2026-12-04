@@ -1475,7 +1475,7 @@ defmodule Tightbeam.WorkItemBracketsTest do
     assert {:ok, [[0]]} =
              DB.query(
                ctx.db,
-               "SELECT COUNT(*) FROM row_reaction_events WHERE json_extract(event,'$.workItemId')=?1 AND json_extract(event,'$.source.kind')='row_capture'",
+               "SELECT COUNT(*) FROM row_reaction_events WHERE json_extract(event,'$.workItemId')=?1 AND json_extract(event,'$.kind')='work_item_state_change'",
                [item.id]
              )
 
@@ -4193,7 +4193,7 @@ defmodule Tightbeam.WorkItemBracketsTest do
     assert {:ok, rows} =
              DB.query(
                ctx.db,
-               "SELECT event FROM row_reaction_events WHERE json_extract(event,'$.workItemId')=?1 AND json_extract(event,'$.source.kind')='row_capture' ORDER BY admittedAt,eventId",
+               "SELECT event FROM row_reaction_events WHERE json_extract(event,'$.workItemId')=?1 AND json_extract(event,'$.kind')='work_item_state_change' ORDER BY admittedAt,eventId",
                [direct.id]
              )
 
@@ -4225,7 +4225,7 @@ defmodule Tightbeam.WorkItemBracketsTest do
     assert {:ok, [[0]]} =
              DB.query(
                ctx.db,
-               "SELECT COUNT(*) FROM row_reaction_events WHERE json_extract(event,'$.workItemId')=?1 AND json_extract(event,'$.source.kind')='row_capture'",
+               "SELECT COUNT(*) FROM row_reaction_events WHERE json_extract(event,'$.workItemId')=?1 AND json_extract(event,'$.kind')='work_item_state_change'",
                [wrapped.id]
              )
 
@@ -5199,6 +5199,332 @@ defmodule Tightbeam.WorkItemBracketsTest do
     assert is_map(background)
     assert is_binary(get_in(background, ["source", "requestId"]))
     assert events |> Enum.map(& &1["id"]) |> Enum.uniq() |> length() == 3
+  end
+
+  test "managed creates and handoffs capture only genuine inserts and preserve filing", ctx do
+    enable_insert_capture(ctx)
+    alias Tightbeam.Firehose.Hub
+    hub = start_supervised!({Hub, name: Hub})
+    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "carla", is_admin: true})
+    principal = {:session, "holder"}
+
+    item =
+      insert_request("req_insert_create", fn ->
+        create(ctx, principal, %{title: "Keyed creation", idempotency_key: "managed-insert"})
+      end)
+
+    assert create(ctx, principal, %{title: "Keyed creation", idempotency_key: "managed-insert"}).id ==
+             item.id
+
+    first = create(ctx, principal, %{title: "Unkeyed creation"})
+    second = create(ctx, principal, %{title: "Unkeyed creation"})
+    refute first.id == second.id
+
+    assert %{created: true, wakeScheduled: true, workItem: handed} =
+             insert_request("req_insert_handoff", fn ->
+               insert_handoff(ctx, %{title: "New handoff"})
+             end)
+
+    assert %{created: false, wakeScheduled: true, workItem: %{id: existing_id}} =
+             insert_handoff(ctx, %{work_item_id: first.id})
+
+    assert existing_id == first.id
+
+    for {row, request} <- [{item, "req_insert_create"}, {handed, "req_insert_handoff"}] do
+      assert [event] = insert_events(ctx.db, row.id)
+      assert event["operation"] == "state_created"
+      assert event["principal"] == %{"kind" => "session", "id" => "holder"}
+      assert event["source"]["requestId"] == request
+      assert event["source"]["kind"] == "row_capture"
+      assert event["sourceAfter"] == %{"state" => "open"}
+      assert event["before"]["sourceRow"] == nil
+    end
+
+    assert [event1] = insert_events(ctx.db, first.id)
+    assert [event2] = insert_events(ctx.db, second.id)
+    refute event1["id"] == event2["id"]
+
+    assert {:ok, [[card, "insert-recipient"]]} =
+             DB.query(ctx.db, "SELECT id,holderKey FROM assignments WHERE workItemId=?1", [
+               handed.id
+             ])
+
+    assert {:ok, [[1]]} =
+             DB.query(ctx.db, "SELECT COUNT(*) FROM wakes WHERE assignmentId=?1", [card])
+
+    notices = drain_insert_notices(hub)
+
+    assert Enum.sort(
+             for %{
+                   "class" => "session_record_event.created",
+                   "refs" => %{"sessionKey" => "holder"},
+                   "payload" => %{"eventId" => "work_item.filed:" <> id}
+                 } <- notices,
+                 do: id
+           ) == Enum.sort([item.id, first.id, second.id, handed.id])
+  end
+
+  test "managed insert keeps initial and final images apart from updates and savepoint rollback",
+       ctx do
+    enable_insert_capture(ctx)
+
+    File.write!(Path.join(ctx.law_base, "identity/rules/managed-insert-image.toml"), """
+    [[reaction]]
+    name = "managed-insert-final-state"
+    family = "managed-insert-final-state"
+    policy_context = "organization"
+    archetypes = ["*"]
+    events = ["work_item_state_created"]
+    when = { op = "and", args = [{ op = "eq", args = [{ ref = "event.sourceAfter.state" }, "open"] }, { op = "eq", args = [{ ref = "event.after.state" }, "iceboxed"] }] }
+
+    [[reaction.effects]]
+    slot = "notice"
+    kind = "notice"
+    when = true
+    value = { wake_id = "w_insert_final_image", session_key = "holder", owner_user_id = "carla", origin = "process:tightbeam", prompt = "Final image matched", due_at = 4102444800000, on_unavailable = "schedule" }
+    """)
+
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               raw_insert(txn, "wi_insert_survives")
+               :ok = Txn.exec(txn, "SAVEPOINT rolled_insert")
+               raw_insert(txn, "wi_insert_rolled_back")
+               :ok = Txn.exec(txn, "ROLLBACK TO rolled_insert")
+               :ok = Txn.exec(txn, "RELEASE rolled_insert")
+
+               Txn.q(txn, "UPDATE work_items SET state='iceboxed' WHERE id='wi_insert_survives'")
+               :ok
+             end)
+
+    assert insert_events(ctx.db, "wi_insert_rolled_back") == []
+    assert {:ok, []} =
+             DB.query(ctx.db, "SELECT id FROM work_items WHERE id='wi_insert_rolled_back'")
+    assert [creation] = insert_events(ctx.db, "wi_insert_survives")
+    assert creation["before"]["sourceRow"] == nil
+    assert creation["sourceAfter"] == %{"state" => "open"}
+    assert creation["after"]["state"] == "iceboxed"
+    assert creation["principal"] == %{"kind" => "process", "id" => "tightbeam"}
+
+    assert {:ok, [[encoded]]} =
+             DB.query(ctx.db, """
+             SELECT event FROM row_reaction_events
+             WHERE json_extract(event,'$.kind')='work_item_state_change'
+               AND json_extract(event,'$.workItemId')='wi_insert_survives'
+             """)
+
+    update = JSON.decode!(encoded)
+    assert update["before"]["sourceRow"] == %{"state" => "open"}
+    assert update["sourceAfter"] == %{"state" => "iceboxed"}
+    refute update["id"] == creation["id"]
+    assert Wakes.get(ctx.db, "w_insert_final_image").state == "pending"
+  end
+
+  test "failure to store creation rolls back the item, card and staged publications", ctx do
+    enable_insert_capture(ctx)
+    alias Tightbeam.Firehose.Hub
+    hub = start_supervised!({Hub, name: Hub})
+    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "carla", is_admin: true})
+
+    assert :ok =
+             DB.execute(ctx.db, """
+             CREATE TEMP TRIGGER refuse_managed_insert_event BEFORE INSERT ON main.row_reaction_events
+             WHEN json_extract(NEW.event,'$.kind')='work_item_state_created'
+             BEGIN SELECT RAISE(ABORT, 'test: creation event cannot be stored'); END
+             """)
+
+    assert {:ok, [before]} = DB.query(ctx.db, insert_publication_counts())
+
+    assert_raise DB.Error, ~r/creation event cannot be stored/, fn ->
+      insert_handoff(ctx, %{title: "Rolled back handoff"})
+    end
+
+    assert {:ok, [^before]} = DB.query(ctx.db, insert_publication_counts())
+    assert drain_insert_notices(hub) == []
+    assert {:ok, [[0]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM temp.capture_work_item_state")
+  end
+
+  for subtree <- [false, true] do
+    @insert_subtree subtree
+    @tag persistent_db: true
+    test "creation election and recovery with subtree_rules=#{subtree}", ctx do
+      previous = Application.get_env(:tightbeam, :subtree_rules)
+      Application.put_env(:tightbeam, :subtree_rules, @insert_subtree)
+
+      on_exit(fn ->
+        if is_nil(previous),
+          do: Application.delete_env(:tightbeam, :subtree_rules),
+          else: Application.put_env(:tightbeam, :subtree_rules, previous)
+      end)
+      enable_insert_capture(ctx)
+
+      File.write!(Path.join(ctx.law_base, "identity/rules/managed-insert.toml"), """
+      [[reaction]]
+      name = "managed-insert-cancel"
+      family = "managed-insert-cancel"
+      policy_context = "organization"
+      archetypes = ["*"]
+      events = ["work_item_state_created"]
+      when = true
+
+      [[reaction.effects]]
+      slot = "cancel"
+      kind = "cancel_notice"
+      when = true
+      value = { wake_id = "w_insert_late_target" }
+
+      [[reaction]]
+      name = "managed-insert-notice"
+      family = "managed-insert-notice"
+      policy_context = "organization"
+      archetypes = ["*"]
+      events = ["work_item_state_created"]
+      when = { op = "eq", args = [{ ref = "event.after.state" }, "open"] }
+
+      [[reaction.effects]]
+      slot = "notice"
+      kind = "notice"
+      when = true
+      value = { wake_id = "w_insert_healthy_sibling", session_key = "holder", owner_user_id = "carla", origin = "process:tightbeam", prompt = "An item was created", due_at = 4102444800000, on_unavailable = "schedule" }
+
+      [[reaction]]
+      name = "managed-insert-update-only"
+      family = "managed-insert-update-only"
+      policy_context = "organization"
+      archetypes = ["*"]
+      events = ["work_item_state_change"]
+      when = true
+
+      [[reaction.effects]]
+      slot = "notice"
+      kind = "notice"
+      when = true
+      value = { wake_id = "w_insert_actual_update", session_key = "holder", owner_user_id = "carla", origin = "process:tightbeam", prompt = "An item was updated", due_at = 4102444800000, on_unavailable = "schedule" }
+      """)
+
+      Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+      item = create(ctx, {:user, "carla"}, %{title: "Replay creation"})
+      assert [_event] = insert_events(ctx.db, item.id)
+      assert Wakes.get(ctx.db, "w_insert_healthy_sibling").state == "pending"
+      assert Wakes.get(ctx.db, "w_insert_actual_update") == nil
+
+      action_sql = """
+      SELECT id,status,lastError FROM row_reaction_actions WHERE family='managed-insert-cancel'
+      """
+
+      assert {:ok, [[action_id, "pending", error]]} = DB.query(ctx.db, action_sql)
+      assert error =~ "reaction output is missing"
+
+      assert {:ok, :ok} =
+               DB.transaction(ctx.db, fn txn ->
+                 Txn.q(txn, "UPDATE work_items SET state='iceboxed' WHERE id=?1", [item.id])
+                 :ok
+               end)
+
+      assert Wakes.get(ctx.db, "w_insert_actual_update").state == "pending"
+      Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, false)
+      stop_supervised!(DB)
+      start_supervised!({DB, ctx.db_opts})
+      :ok = Tightbeam.Schema.ensure_all(ctx.db)
+
+      Wakes.schedule(ctx.db, %{
+        wake_id: "w_insert_late_target",
+        session_key: "holder",
+        owner_user_id: "carla",
+        origin: "process:tightbeam",
+        prompt: "Target now available",
+        due_at: 4_102_444_800_000,
+        sender_scheduled: true
+      })
+
+      for _ <- 1..2 do
+        assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+        assert {:ok, [[^action_id, "accepted", nil]]} = DB.query(ctx.db, action_sql)
+        assert Wakes.get(ctx.db, "w_insert_late_target").state == "canceled"
+        assert Wakes.get(ctx.db, "w_insert_healthy_sibling").state == "pending"
+      end
+
+      assert {:ok, [[1]]} =
+               DB.query(ctx.db, "SELECT COUNT(*) FROM wake_cancellations WHERE wakeId=?1", [
+                 "w_insert_late_target"
+               ])
+
+      off_item = create(ctx, {:user, "carla"}, %{title: "Ordinary create after restart"})
+      assert %{created: true, workItem: off_handoff} = insert_handoff(ctx, %{title: "Off handoff"})
+      assert insert_events(ctx.db, off_item.id) == []
+      assert insert_events(ctx.db, off_handoff.id) == []
+    end
+  end
+
+  defp enable_insert_capture(ctx) do
+    Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, true)
+    on_exit(fn -> Application.delete_env(:tightbeam, :row_reaction_work_item_state_capture) end)
+    assert :ok = Tightbeam.RowReactions.Capture.install(ctx.db)
+    session(ctx.db, "insert-recipient", "carla")
+  end
+
+  defp insert_request(request_id, fun) do
+    Tightbeam.RequestContext.bind(
+      %{request_id: request_id, principal_kind: "session", principal_ref: "session:holder"},
+      fun
+    )
+  end
+
+  defp insert_handoff(ctx, params) do
+    call =
+      work_item_call(
+        "work-item-handoff",
+        {:session, "holder"},
+        Map.merge(%{delivery_owner_session_key: "insert-recipient", brief: "Take this work"}, params)
+      )
+
+    ctx.handlers["work-item-handoff"].(call)
+  end
+
+  defp raw_insert(txn, id) do
+    Txn.q(
+      txn,
+      """
+      INSERT INTO work_items(id,title,ownerUserId,state,createdAt)
+      VALUES (?1,'Managed insert','carla','open',1)
+      """,
+      [id]
+    )
+  end
+
+  defp insert_events(db, id) do
+    assert {:ok, rows} =
+             DB.query(
+               db,
+               """
+               SELECT event FROM row_reaction_events
+               WHERE json_extract(event,'$.kind')='work_item_state_created'
+                 AND json_extract(event,'$.workItemId')=?1
+               """,
+               [id]
+             )
+
+    Enum.map(rows, fn [encoded] -> JSON.decode!(encoded) end)
+  end
+
+  defp insert_publication_counts do
+    """
+    SELECT (SELECT count(*) FROM work_items), (SELECT count(*) FROM assignments),
+           (SELECT count(*) FROM wakes), (SELECT count(*) FROM row_reaction_events)
+    """
+  end
+
+  defp drain_insert_notices(hub) do
+    case Tightbeam.Firehose.Hub.connection_stats(hub, self()) do
+      %{in_flight: false, queued: 0} ->
+        []
+
+      _ ->
+        assert_receive {:firehose_notice, notice}
+        Tightbeam.Firehose.Hub.delivered(hub, self())
+        [notice | drain_insert_notices(hub)]
+    end
   end
 
   defp create(ctx, principal, params) do
