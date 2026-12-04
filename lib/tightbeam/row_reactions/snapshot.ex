@@ -14,12 +14,9 @@ defmodule Tightbeam.RowReactions.Snapshot do
 
   # Top-level fact names exposed to reaction expressions. Fields below a name
   # belong to the event's runtime record projection.
-  @fact_roots ~w(assignment assignment_owner_user_id assignments attests child
-    configured_triage_deadline_ms coordination_parent current_opener delivery_owner
-    hold open_assignment_count opener_responsibility parent_activity_at personal_session_key
-    process_notification_recipient recovery_check request ruling_result_recipients
-    scope_participant_archetypes scope_record_session_groups sessions terminal_sources
-    wakes work_item work_item_followthrough_enabled work_item_slate_action_current work_item_supervision)
+  # Derived from the rule-fact catalog's row_reaction family
+  # (priv/rule_facts.json).
+  @fact_roots Tightbeam.RuleFactCatalog.row_reaction_roots()
   def fact_reference?(path), do: hd(String.split(path, ".", parts: 2)) in @fact_roots
 
   @assignment ~w(id holderKey workItemId reviewsAssignmentId openedBySession currentOpenerSessionKey openedByUser openedAt state outcome closedAt closingAttestId closedBySession closedByUser closedByProcess)
