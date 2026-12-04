@@ -3035,23 +3035,59 @@ defmodule Tightbeam.Schema do
      """}
   ]
 
+  @wake_trigger_objects [
+    {"table", "wake_triggers",
+     """
+     CREATE TABLE IF NOT EXISTS wake_triggers (
+       wakeId TEXT NOT NULL PRIMARY KEY REFERENCES wakes(wakeId) ON DELETE CASCADE,
+       dueAt INTEGER NOT NULL,
+       conditionKind TEXT, conditionScope TEXT, conditionAfterId INTEGER,
+       waitMode TEXT CHECK (waitMode IN ('dependency','after-turn')),
+       predicate TEXT,
+       resolverKind TEXT CHECK (resolverKind IN ('assignment','decision_request')),
+       resolverId TEXT, resolverHolder TEXT, resolverAddressee TEXT,
+       originatingTurnSeq INTEGER,
+       recognitionAt INTEGER,
+       recognitionPath TEXT CHECK (recognitionPath IN ('success','reconsideration','fallback','after-turn')),
+       recognitionReason TEXT CHECK (recognitionReason IN ('resolver-terminal','verification-challenged','verification-terminal')),
+       recognitionEvidence TEXT, recognitionDisposition TEXT, recognitionTransition TEXT
+     );
+     """},
+    {"index", "wake_triggers_due",
+     """
+     CREATE INDEX IF NOT EXISTS wake_triggers_due
+       ON wake_triggers(dueAt, wakeId) WHERE dueAt < 253402300799000;
+     """},
+    {"index", "wake_triggers_condition",
+     """
+     CREATE INDEX IF NOT EXISTS wake_triggers_condition
+       ON wake_triggers(conditionKind, conditionScope, conditionAfterId, wakeId)
+       WHERE conditionKind IS NOT NULL;
+     """}
+  ]
+
   @doc false
-  def install_wake_messages_v1(db) do
+  def install_wake_triggers_v1(db), do: install_wake_storage_objects(db, @wake_trigger_objects)
+
+  @doc false
+  def install_wake_messages_v1(db), do: install_wake_storage_objects(db, @wake_message_objects)
+
+  defp install_wake_storage_objects(db, objects) do
     case DB.transaction(db, fn txn ->
-           ddl = Enum.map_join(@wake_message_objects, fn {_type, _name, sql} -> sql end)
+           ddl = Enum.map_join(objects, fn {_type, _name, sql} -> sql end)
            :ok = Txn.exec(txn, ddl)
 
-           Enum.each(@wake_message_objects, fn {type, name, expected} ->
+           Enum.each(objects, fn {type, name, expected} ->
              case Txn.q(txn, "SELECT sql FROM sqlite_schema WHERE type=?1 AND name=?2", [
                     type,
                     name
                   ]) do
                [[actual]] when is_binary(actual) ->
                  unless same_schema_sql?(actual, expected),
-                   do: incompatible_wake_message_object!(name)
+                   do: incompatible_wake_storage_object!(name)
 
                _ ->
-                 incompatible_wake_message_object!(name)
+                 incompatible_wake_storage_object!(name)
              end
            end)
          end) do
@@ -3060,7 +3096,7 @@ defmodule Tightbeam.Schema do
     end
   end
 
-  defp incompatible_wake_message_object!(name) do
+  defp incompatible_wake_storage_object!(name) do
     raise ShapeError, message: "incompatible_wake_storage: unexpected definition of #{name}"
   end
 
@@ -3175,6 +3211,7 @@ defmodule Tightbeam.Schema do
     # DDL, later migrations and final marker publication. Runtime handles and
     # SQLite busy_timeout are unaffected.
     db = DB.migration_context(db)
+
     provider_accounts_enabled =
       Keyword.get_lazy(opts, :provider_accounts_enabled, &Tightbeam.ProviderAccounts.enabled?/0)
 
