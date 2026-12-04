@@ -1185,7 +1185,20 @@ defmodule Tightbeam.WorkItems do
             principal: {:process, "tightbeam"},
             at: event["at"],
             before: event["before"],
-            after: event["after"],
+            after:
+              if(Tightbeam.RowReactions.work_item_followthrough_enabled?(),
+                do:
+                  Map.put(
+                    event["after"],
+                    "followThrough",
+                    Tightbeam.RowReactions.work_item_delivery_context(
+                      txn,
+                      wake_id,
+                      item_id
+                    )
+                  ),
+                else: event["after"]
+              ),
             receiver: get_in(event, ["delivery", "sessionKey"])
           },
           nil,

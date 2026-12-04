@@ -3949,16 +3949,16 @@ defmodule Tightbeam.Wakes do
   end
 
   @doc false
-  def undelivered_notice_in_txn?(txn, id) do
+  def undelivered_notice_in_txn?(txn, id, opts \\ []) do
     Txn.q(
       txn,
       """
       SELECT 1 FROM wakes w JOIN wake_cancellations c ON c.wakeId=w.wakeId
       WHERE w.wakeId=?1 AND w.state='canceled' AND w.deliveredTurnSeq IS NULL
-        AND c.reasonKind='target_unresolvable'
+        AND (c.reasonKind='target_unresolvable' OR (?2=1 AND c.reasonKind='consumer_unavailable'))
         AND EXISTS (SELECT 1 FROM lifecycle_events e WHERE e.kind='wake_undeliverable' AND e.subject=w.wakeId)
       """,
-      [id]
+      [id, if(Keyword.get(opts, :consumer_unavailable, false), do: 1, else: 0)]
     ) == [[1]]
   end
 
@@ -3966,12 +3966,17 @@ defmodule Tightbeam.Wakes do
   # a timer. The caller owns the incomplete intent and elects this attempt's
   # recipient and deadline in the same transaction.
   @doc false
-  def retry_undelivered_notice_in_txn(txn, previous_id, input, at) do
-    unless undelivered_notice_in_txn?(txn, previous_id),
+  def retry_undelivered_notice_in_txn(txn, previous_id, input, at, opts \\ []) do
+    unless undelivered_notice_in_txn?(txn, previous_id, opts),
       do: raise(ArgumentError, "notice has no undelivered attempt to resume")
 
     {root, attempt} = retry_identity_in_txn(txn, previous_id)
     id = retry_wake_id(root, attempt + 1)
+
+    input =
+      if Keyword.get(opts, :paced, false),
+        do: Map.update!(input, :due_at, &max(&1, at + retry_delay_ms(attempt + 1))),
+        else: input
 
     Txn.q(
       txn,
@@ -7653,6 +7658,7 @@ defmodule Tightbeam.Wakes do
         if cancel_in_txn(txn, command, fn -> at end) do
           EventLog.lifecycle_in_txn(txn, "wake_undeliverable", wake_id, reason)
           sender_notice = undeliverable_sender_notice_in_txn(txn, wake)
+          Tightbeam.RowReactions.retry_slate_in_txn(txn, wake_id)
           {:canceled, {wake.wake_id, sender_notice}}
         else
           :unresolved
