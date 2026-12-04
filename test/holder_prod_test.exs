@@ -99,84 +99,37 @@ defmodule Tightbeam.HolderProdTest do
     refute Map.has_key?(assignment_readback(ctx.db), :holderProd)
   end
 
-  for mixed <- [false, true] do
-    test "staggered assignments #{if mixed, do: "respect mixed batches", else: "ignore prod-only turns"}",
-         ctx do
-      later_id = "asg_later"
-      later_opened = ctx.opened - 60_000
-      first_opened = later_opened - 60_000
-      sql!(ctx.db, "UPDATE assignments SET openedAt=?2 WHERE id=?1", [@assignment, first_opened])
+  test "recent activity on one assignment rearms the agent interval for all work", ctx do
+    sql!(
+      ctx.db,
+      """
+      INSERT INTO assignments(id,subject,holderKey,openedBySession,openedAt,state)
+      VALUES ('asg_second','second work','holder','other',?1,'open')
+      """,
+      [ctx.opened]
+    )
 
-      sql!(
-        ctx.db,
-        """
-        INSERT INTO assignments(id,subject,holderKey,openedBySession,openedAt,state)
-        VALUES (?1,'second fixture assignment','holder','other',?2,'open')
-        """,
-        [later_id, later_opened]
-      )
+    at = ctx.opened + @quiet
 
-      sweep(ctx.db, first_opened + @quiet)
-      assert [[first_wake, "holder", "pending"]] = notices(ctx.db)
-      sweep(ctx.db, later_opened + @quiet)
-      assert [[^first_wake, "holder", "pending"]] = notices(ctx.db)
+    sql!(
+      ctx.db,
+      """
+      INSERT INTO attests(id,assignmentId,kind,bySession,ts)
+      VALUES ('recent-progress','asg_second','progress','holder',?1)
+      """,
+      [at]
+    )
 
-      if unquote(mixed) do
-        Wakes.schedule(ctx.db, %{
-          session_key: "holder",
-          creator_session_key: "other",
-          origin: "session:other",
-          due_at: System.system_time(:millisecond),
-          prompt: "ordinary assignment context",
-          class: "fyi"
-        })
-      end
+    sweep(ctx.db, at + @quiet - 1)
+    assert notices(ctx.db) == []
+    sweep(ctx.db, at + @quiet)
+    assert [[wake_id, "holder", "pending"]] = notices(ctx.db)
 
-      start_supervised!({ConnRegistry, name: :holder_prod_test_registry})
-      start_supervised!({LaneStub, :holder_prod_test_lane})
-      scheduler = start_scheduler(ctx.db)
-      assert :ok = Wakes.fire_due(scheduler)
+    assert %{wakeId: ^wake_id, quietSince: ^at} =
+             HolderProd.evidence(ctx.db, @assignment, "holder")
 
-      assert %{fired_at: first_sent} = Wakes.get(ctx.db, first_wake)
-      sweep(ctx.db, first_sent)
-      assert [[^first_wake, "holder", "fired"]] = notices(ctx.db)
-
-      finished = finish_prod(ctx.db, first_wake)
-
-      if unquote(mixed) do
-        assert %{quietSince: ^finished, wakeId: nil} =
-                 HolderProd.evidence(ctx.db, later_id, "holder")
-
-        sweep(ctx.db, finished + @quiet - 1)
-        assert [[^first_wake, "holder", "fired"]] = notices(ctx.db)
-      else
-        assert %{quietSince: ^later_opened, wakeId: nil} =
-                 HolderProd.evidence(ctx.db, later_id, "holder")
-
-        sweep(ctx.db, finished)
-
-        assert [[^first_wake, "holder", "fired"], [second_wake, "holder", "pending"]] =
-                 notices(ctx.db)
-
-        assert :ok = Wakes.fire_due(scheduler)
-        finish_prod(ctx.db, second_wake)
-        sweep(ctx.db, first_sent + @quiet - 1)
-
-        assert [[^first_wake, "holder", "fired"], [^second_wake, "holder", "fired"]] =
-                 notices(ctx.db)
-
-        assert %{quietSince: ^first_opened, episodeId: first_episode, repeatNumber: 0} =
-                 HolderProd.evidence(ctx.db, @assignment, "holder")
-
-        assert %{quietSince: ^later_opened, repeatNumber: 0} =
-                 HolderProd.evidence(ctx.db, later_id, "holder")
-
-        sweep(ctx.db, first_sent + @quiet)
-
-        assert %{quietSince: ^first_opened, episodeId: ^first_episode, repeatNumber: 1} =
-                 HolderProd.evidence(ctx.db, @assignment, "holder")
-      end
-    end
+    assert %{wakeId: ^wake_id, quietSince: ^at} =
+             HolderProd.evidence(ctx.db, "asg_second", "holder")
   end
 
   setup context do
@@ -226,7 +179,7 @@ defmodule Tightbeam.HolderProdTest do
     %{db: db, opened: opened}
   end
 
-  test "only one source is admitted at the threshold and its evidence is assignment-scoped",
+  test "only one source is admitted at the threshold and its evidence is agent-scoped",
        ctx do
     threshold = ctx.opened + @quiet
     sweep(ctx.db, threshold - 1)
@@ -256,8 +209,8 @@ defmodule Tightbeam.HolderProdTest do
     assert since == ctx.opened
     assert is_binary(episode)
     prompt = Wakes.get(ctx.db, wake_id).prompt
-    assert prompt =~ "Assignment #{@assignment}: fixture work"
-    assert prompt =~ "record a wait naming that assignment"
+    assert prompt =~ "#{@assignment}: fixture work"
+    assert prompt =~ "Record a wait, take the next step, or raise a block"
     assert prompt =~ "Saying you are waiting without recording a wait does not count"
     assert prompt =~ "you will be prodded again"
 
@@ -272,8 +225,8 @@ defmodule Tightbeam.HolderProdTest do
     assert prompt =~ ~s("resolverRef":{"kind":"assignment","id":"<resolver-assignment-id>"})
     assert prompt =~ "--after 3h"
     assert prompt =~ "tightbeam attest #{@assignment} --kind cannot-proceed"
-    assert prompt =~ "If you have a next step, take it."
-    assert prompt =~ "If it is done, attest completion."
+    assert prompt =~ "one holder-level wait is enough"
+    assert prompt =~ "If the work is done, attest completion."
 
     start_supervised!({ConnRegistry, name: :holder_prod_test_registry})
     start_supervised!({LaneStub, :holder_prod_test_lane})
@@ -401,15 +354,14 @@ defmodule Tightbeam.HolderProdTest do
     prompt = Wakes.get(ctx.db, wake_id).prompt
 
     for {id, title} <- [{@assignment, "fixture work"}, {"asg_second", "second assignment title"}] do
-      assert prompt =~ "Assignment #{id}: #{title}"
-      assert prompt =~ "--session 'holder' --assignment #{id}"
+      assert prompt =~ "#{id}: #{title}"
+      assert prompt =~ "--session 'holder'"
       assert %{wakeId: ^wake_id, repeatNumber: 0} = HolderProd.evidence(ctx.db, id, "holder")
     end
 
     assert prompt =~ "A wait that already fired must be re-armed"
-    assert prompt =~ "one holder-level wait can cover them all"
+    assert prompt =~ "one holder-level wait is enough"
     assert [[1]] = sql!(ctx.db, "SELECT COUNT(*) FROM assignment_holder_prod_attempts")
-    assert [[2]] = sql!(ctx.db, "SELECT COUNT(*) FROM holder_prod_attempt_history")
 
     sweep(ctx.db, at + @quiet)
     assert [[^wake_id, "holder", "pending"]] = notices(ctx.db)
@@ -423,7 +375,8 @@ defmodule Tightbeam.HolderProdTest do
 
     report = Tightbeam.HolderProd.Report.read(ctx.db, sent - 1, sent + 1, sent + 1)
     assert report.noise.delivered == 1
-    assert Enum.sort(Enum.map(report.prods, & &1.assignmentId)) == [@assignment, "asg_second"]
+    assert length(report.prods) == 1
+    assert hd(report.prods).holderSessionKey == "holder"
 
     sweep(ctx.db, sent + 2 * @quiet + 1)
     assert [[^wake_id, "holder", "fired"], [next_wake, "holder", "pending"]] = notices(ctx.db)
@@ -433,7 +386,7 @@ defmodule Tightbeam.HolderProdTest do
     end
   end
 
-  test "a member's recorded wait cancels a stale bundle and preserves other work", ctx do
+  test "a recorded wait on any obligation cancels the agent prod", ctx do
     sql!(
       ctx.db,
       """
@@ -453,13 +406,12 @@ defmodule Tightbeam.HolderProdTest do
              DB.transaction(ctx.db, fn txn -> HolderProd.prepare_in_txn(txn, wake, at) end)
 
     sweep(ctx.db, at)
-    assert [[^wake_id, "holder", "canceled"], [next_wake, "holder", "pending"]] = notices(ctx.db)
-    prompt = Wakes.get(ctx.db, next_wake).prompt
-    assert prompt =~ "Assignment asg_aaa:"
-    refute prompt =~ "Assignment #{@assignment}:"
+    assert [[^wake_id, "holder", "canceled"]] = notices(ctx.db)
+    refute HolderProd.evidence(ctx.db, @assignment, "holder")
+    refute HolderProd.evidence(ctx.db, "asg_aaa", "holder")
   end
 
-  test "a work-item wait covers only that item's assignments", ctx do
+  test "a work-item wait covers the agent across unrelated assignments", ctx do
     handlers = Gateway.handlers(%{db: ctx.db})
 
     item =
@@ -503,10 +455,8 @@ defmodule Tightbeam.HolderProdTest do
     sql!(ctx.db, "UPDATE assignments SET workItemId=?1 WHERE id=?2", [item.id, @assignment])
 
     sweep(ctx.db, ctx.opened + @quiet)
-    assert [[wake_id, "holder", "pending"]] = notices(ctx.db)
-    prompt = Wakes.get(ctx.db, wake_id).prompt
-    assert prompt =~ "Assignment asg_unrelated: unrelated assignment title"
-    refute prompt =~ "Assignment #{@assignment}:"
+    assert notices(ctx.db) == []
+    refute HolderProd.evidence(ctx.db, "asg_unrelated", "holder")
     refute HolderProd.evidence(ctx.db, @assignment, "holder")
   end
 
@@ -645,7 +595,8 @@ defmodule Tightbeam.HolderProdTest do
              gateway_wake(ctx.db, "holder", %{after_ms: @quiet, wait_reason: reason})
   end
 
-  test "a wait attestation keeps its short note as the reason and covers its holder", ctx do
+  test "cannot-proceed keeps its reason, but a delivered wake does not indefinitely suppress the agent",
+       ctx do
     attest = fn note ->
       Assignments.__handle__(ctx.db, "attest", %{
         verb: "attest",
@@ -676,43 +627,25 @@ defmodule Tightbeam.HolderProdTest do
 
     assert is_integer(seq)
 
-    sweep(ctx.db, ctx.opened + 2 * @quiet)
-    assert notices(ctx.db) == []
-    IO.puts("Holder nudge cannot-proceed proof opener_deliveries=1 follow_up_nudges=0")
+    sweep(ctx.db, System.system_time(:millisecond) + @quiet + 1)
+    assert [[_, "holder", "pending"]] = notices(ctx.db)
   end
 
-  test "an admitted nudge is superseded if its harness becomes fenced before delivery", ctx do
-    at = ctx.opened + @quiet
-    sweep(ctx.db, at)
-    assert [[wake_id, "holder", "pending"]] = notices(ctx.db)
+  test "any pending wake consumer created by the agent suppresses it, even to another agent",
+       ctx do
+    assert %{wake_id: _} =
+             Wakes.schedule(ctx.db, %{
+               session_key: "other",
+               creator_session_key: "holder",
+               origin: "session:holder",
+               consumer: "process",
+               prompt: "external continuation",
+               due_at: ctx.opened + 12 * @quiet
+             })
 
-    sql!(
-      ctx.db,
-      """
-      INSERT INTO harness_park_fences(adapterKey,requestedAt,generation)
-      VALUES ('codex:shared@test-host',?1,1)
-      """,
-      [at]
-    )
-
-    start_supervised!({ConnRegistry, name: :holder_prod_test_registry})
-    start_supervised!({LaneStub, :holder_prod_test_lane})
-    scheduler = start_scheduler(ctx.db)
-    assert :ok = Wakes.fire_due(scheduler)
-    assert [[^wake_id, "holder", "canceled"]] = notices(ctx.db)
-    assert %{delivered_turn_seq: nil} = Wakes.get(ctx.db, wake_id)
-
-    assert :ok = Tightbeam.HarnessProcess.complete_park(ctx.db, {"codex", "shared", "test-host"})
-
-    assert %{holderProd: %{wakeId: ^wake_id, repeatNumber: 0, state: "canceled"}} =
-             assignment_readback(ctx.db)
-
-    sweep(ctx.db, at)
-
-    assert [[^wake_id, "holder", "canceled"], [new_wake, "holder", "pending"]] = notices(ctx.db)
-
-    assert %{wakeId: ^new_wake, repeatNumber: 0} =
-             HolderProd.evidence(ctx.db, @assignment, "holder")
+    sweep(ctx.db, ctx.opened + @quiet)
+    assert notices(ctx.db) == []
+    refute HolderProd.evidence(ctx.db, @assignment, "holder")
   end
 
   @tag use_builtin_mode: true

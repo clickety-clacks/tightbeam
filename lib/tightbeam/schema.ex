@@ -2759,7 +2759,7 @@ defmodule Tightbeam.Schema do
      @attest_lifecycle_actor_shape, {3, nil}},
     {:holder_role, @attest_lifecycle_actor_shape, @holder_role_shape, {2, 1}}
   ]
-  @holder_prod_upgrade_phase :holder_prod_bundle_storage
+  @holder_prod_upgrade_phase :holder_prod_agent_pending_storage
   @recognition_upgrade_phase :recognition_data_format
   @command_execution_upgrade_phase :command_execution_storage
   @harness_process_upgrade_phase :harness_process_storage

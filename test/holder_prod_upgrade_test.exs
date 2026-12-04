@@ -5,7 +5,7 @@ defmodule Tightbeam.HolderProdUpgradeTest do
   alias Tightbeam.Schema.UpgradePlan
 
   @fixture Path.expand("fixtures/releases/0.1.17+5741.sql", __DIR__)
-  @marker "holder-prod-bundle/v1"
+  @marker "holder-prod-agent-pending/v1"
 
   @tag :tmp_dir
   test "shipped schema upgrades without changing the quiet index and repeat boot is inert", %{
@@ -34,7 +34,7 @@ defmodule Tightbeam.HolderProdUpgradeTest do
     index = query!(db, "SELECT sql FROM sqlite_schema WHERE name='holder_prod_quiet_wake'")
 
     assert {:ok, plan} = db |> UpgradePlan.snapshot() |> UpgradePlan.plan()
-    assert Enum.any?(plan, &(&1.name == :holder_prod_bundle))
+    assert Enum.any?(plan, &(&1.name == :holder_prod_agent_pending))
     assert :ok = Schema.ensure_all(db)
 
     assert query!(db, "SELECT sql FROM sqlite_schema WHERE name='holder_prod_quiet_wake'") ==
@@ -56,17 +56,18 @@ defmodule Tightbeam.HolderProdUpgradeTest do
   end
 
   @tag :tmp_dir
-  test "interruption before the bundle marker rolls back its exact DDL and retry completes", %{
-    tmp_dir: tmp
-  } do
+  test "interruption before the agent index marker rolls back its exact DDL and retry completes",
+       %{
+         tmp_dir: tmp
+       } do
     db = restore(tmp)
 
     assert :ok =
              DB.execute(db, """
              CREATE TRIGGER interrupt_bundle_upgrade
              BEFORE INSERT ON supervision_liveness_migrations
-             WHEN NEW.migrationId='holder-prod-bundle/v1'
-             BEGIN SELECT RAISE(ABORT, 'fixture interrupted bundle upgrade'); END;
+             WHEN NEW.migrationId='holder-prod-agent-pending/v1'
+             BEGIN SELECT RAISE(ABORT, 'fixture interrupted agent index upgrade'); END;
              """)
 
     assert_raise MatchError, fn -> Schema.ensure_all(db) end
@@ -79,8 +80,7 @@ defmodule Tightbeam.HolderProdUpgradeTest do
     assert [[0]] ==
              query!(db, """
              SELECT COUNT(*) FROM sqlite_schema
-             WHERE name IN ('holder_prod_bundle_members','holder_prod_bundle_attempt',
-                            'holder_prod_bundle_episode','holder_prod_attempt_history')
+             WHERE name='holder_prod_agent_pending_creator'
              """)
 
     assert :ok = DB.execute(db, "DROP TRIGGER interrupt_bundle_upgrade")
@@ -118,17 +118,19 @@ defmodule Tightbeam.HolderProdUpgradeTest do
   end
 
   defp assert_pinned_objects(db) do
-    names = [
-      "holder_prod_bundle_members",
-      "holder_prod_bundle_attempt",
-      "holder_prod_bundle_episode",
-      "holder_prod_attempt_history"
-    ]
+    assert [[actual]] =
+             query!(
+               db,
+               "SELECT sql FROM sqlite_schema WHERE name='holder_prod_agent_pending_creator'"
+             )
 
-    for {name, sql} <- Enum.zip(names, HolderProd.bundle_storage_statements()) do
-      assert [[actual]] = query!(db, "SELECT sql FROM sqlite_schema WHERE name=?1", [name])
-      assert String.trim(actual) == String.trim(sql)
-    end
+    assert actual == HolderProd.agent_pending_index_statement()
+
+    assert [] ==
+             query!(
+               db,
+               "SELECT name FROM sqlite_schema WHERE name IN ('holder_prod_bundle_members','holder_prod_attempt_history')"
+             )
   end
 
   defp assert_prod_queries(db) do
@@ -161,12 +163,38 @@ defmodule Tightbeam.HolderProdUpgradeTest do
     # Readback uses the forced-index single-assignment query; sweep uses the
     # global query, then rechecks through that same single-assignment query.
     assert %{state: "scheduled"} = HolderProd.evidence(db, "upgrade-assignment", "upgrade-holder")
-    assert {:ok, {"sending", 1}} = HolderProd.sweep(db, at)
+    # The shipped fixture also has one stalled agent besides our query-proof agent.
+    assert {:ok, {"sending", 2}} = HolderProd.sweep(db, at)
 
     assert %{state: "pending", wakeId: id} =
              HolderProd.evidence(db, "upgrade-assignment", "upgrade-holder")
 
     assert is_binary(id)
+
+    query!(db, """
+    WITH RECURSIVE history(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM history WHERE n<100000)
+    INSERT INTO assignment_holder_prod_attempts
+      (episodeId,assignmentId,holderKey,repeatNumber,admittedAt,wakeId)
+    SELECT 'historical-' || n,'upgrade-assignment','upgrade-holder',0,1,NULL FROM history
+    """)
+
+    for sql <- HolderProd.candidate_queries() do
+      plan =
+        query!(db, "EXPLAIN QUERY PLAN " <> sql, [
+          "upgrade-assignment",
+          "assignment-holder-prod-v1:",
+          at,
+          0
+        ])
+        |> Enum.map_join("\n", fn row -> List.last(row) end)
+
+      assert plan =~ "holder_prod_attempt_episode (episodeId=?)"
+      assert plan =~ "holder_prod_agent_pending_creator (creatorSessionKey=?)"
+      refute plan =~ "SCAN n"
+    end
+
+    assert %{state: "pending", wakeId: ^id} =
+             HolderProd.evidence(db, "upgrade-assignment", "upgrade-holder")
   end
 
   defp query!(db, sql, params \\ []) do

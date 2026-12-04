@@ -2518,7 +2518,8 @@ defmodule Tightbeam.WorkItemBracketsTest do
 
   for resolution <- [:release, :withdraw, :fallback] do
     @resolution resolution
-    test "handoff card inherits only its own item wait until #{@resolution}", ctx do
+    test "handoff moves the wait recipient while agent prod suppression follows its creator until #{@resolution}",
+         ctx do
       item = create(ctx, {:user, "carla"}, %{title: "Handoff during a wait"})
       session(ctx.db, "new-owner", "carla")
       upstream = create(ctx, {:user, "carla"}, %{title: "Dependency"})
@@ -2549,8 +2550,9 @@ defmodule Tightbeam.WorkItemBracketsTest do
                  ]
                )
 
-      # Hold only the brief out of the eligibility window so it cannot mask the
-      # inherited wait. The wait itself still goes through the real commands.
+      # Keep the incoming brief pending. It was created by another principal;
+      # the new agent policy suppresses only wakes the holder created.
+      # The work-item wait still goes through the real commands.
       assert {:ok, _} =
                DB.query(ctx.db, "UPDATE wakes SET dueAt=?2 WHERE assignmentId=?1", [
                  card,
@@ -2560,8 +2562,8 @@ defmodule Tightbeam.WorkItemBracketsTest do
       {:ok, separate} = disp_assign(ctx, {:user, "carla"}, "holder", "Separate work", item.id)
       assert Wakes.get(ctx.db, wait.wakeId).session_key == "new-owner"
       assert get(ctx, item.id).wait.active
-      refute Tightbeam.HolderProd.evidence(ctx.db, card, "new-owner")
-      assert Tightbeam.HolderProd.evidence(ctx.db, separate.id, "holder")
+      assert Tightbeam.HolderProd.evidence(ctx.db, card, "new-owner")
+      refute Tightbeam.HolderProd.evidence(ctx.db, separate.id, "holder")
       assert slate_wake_id(ctx.db, item.id) == nil
 
       case @resolution do

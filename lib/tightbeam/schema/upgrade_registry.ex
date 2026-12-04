@@ -19,23 +19,23 @@ defmodule Tightbeam.Schema.UpgradeRegistry do
 
   @component_roots %{
     pending_recognition: :format_1,
-    holder_prod_bundle: :missing,
+    holder_prod_agent_pending: :missing,
     command_execution_storage: :missing_objects,
     harness_process_storage: :missing_objects
   }
   @steps [
     %{
-      id: :holder_prod_bundle,
-      domain: :holder_prod_bundle,
+      id: :holder_prod_agent_pending,
+      domain: :holder_prod_agent_pending,
       domain_reason:
-        "The bundle table and view are additive beside existing prod admissions; the previous releases ignore them.",
+        "An additive pending-creator index makes agent eligibility independent of wake history size; previous releases ignore it.",
       predecessor: :missing,
       target: :present,
-      phase: :holder_prod_bundle_storage,
-      transformation: :install_bundle_storage_v1,
+      phase: :holder_prod_agent_pending_storage,
+      transformation: :install_agent_pending_index_v1,
       previous_release:
         {:starts,
-         "+5741 and +5993 ignore the new table, view and migration marker and retain the unchanged global stamp and quiet-wake index. Rollback retains data, but old prod admissions cover only the bundle's anchor; supplemental member metadata is used again only by this build."}
+         "+5741 and +5993 ignore the new index and marker; existing storage, global stamp and quiet-wake predicate remain unchanged. Rollback resumes their previous per-assignment prod policy."}
     },
     %{
       id: :pending_recognition_data_format,

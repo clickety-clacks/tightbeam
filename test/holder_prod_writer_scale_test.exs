@@ -76,7 +76,9 @@ defmodule Tightbeam.HolderProdWriterScaleTest do
     assert is_pid(reader) and reader != db
     :erlang.trace(reader, true, [:receive])
     send(sweep.pid, :scan)
-    assert_receive {:trace, ^reader, :receive, {:"$gen_call", _, {:read_transaction, _, _}}}, 1_000
+
+    assert_receive {:trace, ^reader, :receive, {:"$gen_call", _, {:read_transaction, _, _}}},
+                   1_000
 
     {writer_us, {:ok, :ok}} =
       :timer.tc(fn ->
@@ -139,9 +141,9 @@ defmodule Tightbeam.HolderProdWriterScaleTest do
                  """
                  INSERT INTO wakes(wakeId,sessionKey,creatorSessionKey,origin,prompt,dueAt,createdAt,assignmentId)
                  SELECT 'wait-'||id,holderKey,holderKey,'session:'||holderKey,'Synthetic wait',?1,openedAt,id
-                 FROM assignments WHERE rowid<=?2;
+                 FROM assignments WHERE rowid<=?2 AND (rowid-1)%?3<?3/2;
                  """,
-                 [at + 48 * @hour, 2 * @holders]
+                 [at + 48 * @hour, 4 * @holders, @holders]
                )
 
                Txn.q(
