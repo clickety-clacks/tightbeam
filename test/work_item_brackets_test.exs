@@ -1366,8 +1366,31 @@ defmodule Tightbeam.WorkItemBracketsTest do
              )
 
     assert JSON.decode!(scalar_plan)["value"]["session_key"] == "holder"
-    assert :ok = Roles.bind(ctx.db, "audience:assign", "new-delivery-owner")
     update(ctx, scalar_item.id, %{delivery_owner_session_key: "new-delivery-owner"})
+    assert :ok = Roles.bind(ctx.db, "audience:assign", "new-delivery-owner")
+
+    # The role change leaves a window before recovery. The ordinary assignment
+    # transaction must reject the now-ineligible frozen holder in that window.
+    assert {:ok, [["pending"]]} =
+             DB.query(ctx.db, "SELECT status FROM row_reaction_actions WHERE id=?1", [
+               scalar_action_id
+             ])
+
+    scalar_facts = %{
+      "actionId" => scalar_action_id,
+      "org" => "carla",
+      "eventId" => JSON.decode!(scalar_plan)["source_event_id"]
+    }
+
+    assert_raise RuntimeError, ~r/reaction_action_stale/, fn ->
+      Tightbeam.RowReactions.Assign.run(ctx.db, scalar_action_id, 1, scalar_facts)
+    end
+
+    assert {:ok, [[0]]} =
+             DB.query(ctx.db, "SELECT COUNT(*) FROM assignments WHERE workItemId=?1", [
+               scalar_item.id
+             ])
+
     assert :ok = Tightbeam.RowReactions.recover(ctx.db)
 
     assert {:ok, [["canceled"]]} =
@@ -1375,12 +1398,7 @@ defmodule Tightbeam.WorkItemBracketsTest do
                scalar_action_id
              ])
 
-    assert :ok =
-             Tightbeam.RowReactions.Assign.run(ctx.db, scalar_action_id, 1, %{
-               "actionId" => scalar_action_id,
-               "org" => "carla",
-               "eventId" => JSON.decode!(scalar_plan)["source_event_id"]
-             })
+    assert :ok = Tightbeam.RowReactions.Assign.run(ctx.db, scalar_action_id, 1, scalar_facts)
 
     assert {:ok, [[0]]} =
              DB.query(ctx.db, "SELECT COUNT(*) FROM assignments WHERE workItemId=?1", [
