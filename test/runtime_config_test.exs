@@ -133,8 +133,7 @@ defmodule Tightbeam.RuntimeConfigTest do
     end)
 
     System.delete_env(key)
-    defaults = Config.Reader.read!("config/config.exs", env: :prod)
-    assert defaults[:tightbeam][:provider_accounts_enabled] == false
+    assert Tightbeam.FeatureFlags.default(:provider_accounts_enabled) == false
     runtime = Config.Reader.read!("config/runtime.exs", env: :prod)
     refute Keyword.has_key?(runtime[:tightbeam], :provider_accounts_enabled)
 
