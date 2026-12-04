@@ -28,7 +28,19 @@ defmodule Tightbeam.ArtifactEvidence do
     case get_in(call, [:artifact_evidence, row.artifact_id]) do
       %{recorded: recorded, custody: custody} = snapshot
       when recorded == row.content_sha256 ->
-        if custody == row[:custody], do: snapshot
+        if custody == row[:custody] do
+          case snapshot do
+            %{tombstone: metadata} ->
+              notice = Tightbeam.ArtifactBlobTombstone.notice(metadata)
+
+              raise Tightbeam.Mementos.Refusal,
+                code: notice.code,
+                message: notice.message <> " (#{metadata["who"]}, #{metadata["when"]})"
+
+            _ ->
+              snapshot
+          end
+        end
 
       _ ->
         nil
@@ -46,6 +58,9 @@ defmodule Tightbeam.ArtifactEvidence do
         case ArtifactBlobStore.inspect_blob(root, digest, limit) do
           {:ok, blob} ->
             evidence(row, digest, blob.sha256, blob.bytes)
+
+          {:error, {:tombstoned, metadata}} ->
+            %{recorded: row.content_sha256, custody: row[:custody], tombstone: metadata}
 
           {:error, :archive_home_not_a_regular_file} ->
             Logger.warning(

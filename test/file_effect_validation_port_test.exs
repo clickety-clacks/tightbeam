@@ -140,6 +140,41 @@ defmodule Tightbeam.FileEffectValidationPortTest do
     refute log =~ root
   end
 
+  test "verification identifies a tombstone instead of reporting corrupt captured bytes", ctx do
+    root =
+      Path.join(System.tmp_dir!(), "tombstoned-evidence-#{System.unique_integer([:positive])}")
+
+    on_exit(fn -> File.rm_rf!(root) end)
+
+    store =
+      start_supervised!(
+        {ArtifactBlobStore,
+         root: root,
+         floor_bytes: 0,
+         floor_percent: 0,
+         disk_space: fn _ -> {:ok, 20_000, 10_000} end}
+      )
+
+    handlers =
+      Gateway.handlers(%{db: ctx.db, artifact_blob_store: store, artifact_blob_root: root})
+
+    artifact = capture(%{ctx | handlers: handlers}, "pinned evidence")
+
+    {:ok, metadata} =
+      ArtifactBlobStore.tombstone(store, artifact.hash, "fixture", "no longer retained")
+
+    call =
+      proof_call(ctx, artifact, "unused")
+      |> Map.put(:artifact_evidence_config, %{artifact_blob_root: root})
+
+    prepared = Tightbeam.ArtifactEvidence.prepare(ctx.db, call)
+    row = Tightbeam.Artifacts.get(ctx.db, artifact.id)
+    error = assert_raise Mementos.Refusal, fn -> Tightbeam.ArtifactEvidence.get(prepared, row) end
+    assert error.code == "artifact_tombstoned"
+    assert error.message == "tombstoned: no longer retained (fixture, #{metadata["when"]})"
+    refute error.message =~ "sha256"
+  end
+
   test "wrong supporting hash and uncaptured bytes refuse with the failed relation", ctx do
     before = capture(ctx, "old bytes")
     after_file = capture(ctx, "new bytes")

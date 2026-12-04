@@ -225,6 +225,138 @@ defmodule Tightbeam.ArtifactBlobStoreTest do
     assert {:ok, %{used_bytes: 8}} = Store.capacity(ctx.store)
   end
 
+  @tag budget_bytes: 8192
+  test "tombstones are atomic audit files, idempotent, and free the replaced bytes", ctx do
+    bytes = String.duplicate("payload", 100)
+    {:ok, upload} = Store.begin_upload(ctx.store)
+    :ok = Store.append(ctx.store, upload, bytes)
+    {:ok, %{sha256: sha}} = Store.finish(ctx.store, upload)
+    {:ok, %{home: path}} = Store.inspect_blob(ctx.root, sha, 0)
+    {:ok, metadata} = Store.tombstone(ctx.store, sha, "session:fixture", "no longer needed")
+    assert metadata["sha256"] == sha
+    assert metadata["size"] == byte_size(bytes)
+    assert metadata["who"] == "session:fixture"
+    assert is_integer(metadata["when"])
+    assert metadata["why"] == "no longer needed"
+    assert {:error, {:tombstoned, ^metadata}} = Store.inspect_blob(ctx.root, sha, 0)
+    assert {:error, {:tombstoned, ^metadata}} = Store.inspect_blob(ctx.root, sha, 10_000)
+    assert {:ok, ^metadata} = Store.tombstone(ctx.store, sha, "another actor", "later reason")
+
+    assert ["TIGHTBEAM-ARTIFACT-BLOB-TOMBSTONE-V1", json] =
+             String.split(File.read!(path), "\n", parts: 2)
+
+    assert JSON.decode!(json) == metadata
+    assert Path.wildcard(path <> ".tombstone-*") == []
+    size = File.stat!(path).size
+    assert size < byte_size(bytes)
+    assert {:ok, %{used_bytes: ^size, staged_bytes: 0}} = Store.capacity(ctx.store)
+    :ok = stop_supervised(Store)
+
+    restarted =
+      start_supervised!(
+        {Store,
+         root: ctx.root,
+         budget_bytes: 8192,
+         floor_bytes: 0,
+         floor_percent: 0,
+         disk_space: fn _ -> {:ok, 20_000, 10_000} end}
+      )
+
+    assert {:ok, %{used_bytes: ^size}} = Store.capacity(restarted)
+    assert {:error, {:tombstoned, ^metadata}} = Store.inspect_blob(ctx.root, sha, 0)
+  end
+
+  @tag budget_bytes: 4096
+  test "a capture already in flight restores tombstoned content without quarantine", ctx do
+    {:ok, upload} = Store.begin_upload(ctx.store)
+    :ok = Store.append(ctx.store, upload, "four")
+    {:ok, %{sha256: sha}} = Store.finish(ctx.store, upload)
+    {:ok, concurrent} = Store.begin_upload(ctx.store, expected_sha: sha)
+    :ok = Store.append(ctx.store, concurrent, "four")
+    assert {:ok, _} = Store.tombstone(ctx.store, sha, "fixture", "obsolete")
+    assert {:ok, %{sha256: ^sha, custody: "pinned"}} = Store.finish(ctx.store, concurrent)
+    assert {:ok, %{bytes: "four", sha256: ^sha}} = Store.inspect_blob(ctx.root, sha, 4)
+    assert {:ok, %{used_bytes: 4, staged_bytes: 0}} = Store.capacity(ctx.store)
+    assert Path.wildcard(Path.join(ctx.root, "quarantine/*")) == []
+  end
+
+  @tag budget_bytes: 4096
+  test "magic-prefixed captured bytes remain readable and recapturable", ctx do
+    magic = "TIGHTBEAM-ARTIFACT-BLOB-TOMBSTONE-V1\n"
+
+    examples = [
+      magic <> "not JSON",
+      magic <>
+        JSON.encode!(%{
+          "who" => "example",
+          "when" => 1,
+          "why" => "content, not a tombstone",
+          "sha256" => String.duplicate("a", 64),
+          "size" => 1
+        })
+    ]
+
+    for bytes <- examples do
+      {:ok, upload} = Store.begin_upload(ctx.store)
+      :ok = Store.append(ctx.store, upload, bytes)
+      {:ok, %{sha256: sha}} = Store.finish(ctx.store, upload)
+      assert {:ok, %{sha256: ^sha, bytes: ^bytes}} = Store.inspect_blob(ctx.root, sha, 4096)
+      # Deduplication and restoration both preserve ordinary magic-prefixed content.
+      for step <- [:deduplicate, :restore] do
+        if step == :restore do
+          assert {:ok, metadata} =
+                   Store.tombstone(ctx.store, sha, "actual actor", "actual reason")
+
+          assert metadata["who"] == "actual actor"
+          assert metadata["why"] == "actual reason"
+          assert {:error, {:tombstoned, ^metadata}} = Store.inspect_blob(ctx.root, sha, 0)
+        end
+
+        {:ok, again} = Store.begin_upload(ctx.store, expected_sha: sha)
+        :ok = Store.append(ctx.store, again, bytes)
+        assert {:ok, %{sha256: ^sha, custody: "pinned"}} = Store.finish(ctx.store, again)
+        assert {:ok, %{sha256: ^sha, bytes: ^bytes}} = Store.inspect_blob(ctx.root, sha, 4096)
+      end
+    end
+  end
+
+  @tag budget_bytes: 4096
+  test "a mismatching file must parse exactly and name the expected hash to be a tombstone",
+       ctx do
+    {:ok, upload} = Store.begin_upload(ctx.store)
+    :ok = Store.append(ctx.store, upload, "four")
+    {:ok, %{sha256: sha}} = Store.finish(ctx.store, upload)
+    {:ok, %{home: path}} = Store.inspect_blob(ctx.root, sha, 4)
+
+    metadata = %{
+      "who" => "fixture",
+      "when" => 1,
+      "why" => "retired",
+      "sha256" => sha,
+      "size" => 4
+    }
+
+    for invalid <- [
+          Map.put(metadata, "sha256", String.duplicate("f", 64)),
+          Map.put(metadata, "extra", true)
+        ] do
+      File.write!(path, "TIGHTBEAM-ARTIFACT-BLOB-TOMBSTONE-V1\n" <> JSON.encode!(invalid))
+      assert {:ok, %{sha256: observed}} = Store.inspect_blob(ctx.root, sha, 0)
+      assert observed != sha
+    end
+  end
+
+  test "tombstoning refuses unknown and malformed hashes without creating files", ctx do
+    assert {:error, :enoent} =
+             Store.tombstone(ctx.store, String.duplicate("a", 64), "fixture", "unused")
+
+    assert {:error, :invalid_tombstone_input} =
+             Store.tombstone(ctx.store, "../unknown", "fixture", "unused")
+
+    assert {:ok, %{used_bytes: 0}} = Store.capacity(ctx.store)
+    assert Path.wildcard(Path.join(ctx.root, "blobs/**/*")) == []
+  end
+
   test "an expected hash mismatch refuses even if the caller allowed an unpinned row", ctx do
     expected = String.duplicate("a", 64)
     {:ok, upload} = Store.begin_upload(ctx.store, expected_sha: expected, allow_unpinned: true)

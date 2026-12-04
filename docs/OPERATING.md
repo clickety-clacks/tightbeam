@@ -39,3 +39,36 @@ you can preserve your data.
 
 - [Smoke runbook](SMOKE.md) for checking core user journeys.
 - [Firehose](firehose.md) for live change delivery, recovery limits, and snapshot costs.
+
+## Tombstoning stored artifact content
+
+Use `tightbeam artifact-content-tombstone <sha256> --reason "no longer needed"`
+for a known content blob. It replaces that blob atomically with a tombstone,
+leaving artifact records and source files unchanged. Every artifact sharing the
+SHA-256 sees the same tombstone. Repeated calls preserve the original audit.
+Unknown hashes are refused.
+
+The file starts with `TIGHTBEAM-ARTIFACT-BLOB-TOMBSTONE-V1` and a newline, then a
+JSON object containing `who` (authenticated principal), `when` (Unix milliseconds),
+`why`, `sha256` and `size` (the original byte count). Content fetch and verification
+report `tombstoned: <reason>` with the actor and time instead of returning marker
+bytes or reporting a hash mismatch. Store usage includes the small tombstone file
+in place of the original blob, including after a restart.
+
+A new capture of identical content restores the real blob at its existing hash.
+This lets an explicit capture take custody of those bytes again; it does not
+quarantine the tombstone as corruption. Existing artifact records become readable
+again. Tombstoning and upload publication run through the same store owner, so
+an upload already in flight may restore the content when it finishes.
+
+Any authenticated session or organization credential may tombstone a known blob;
+device credentials cannot use this command. No additional ownership or admin
+policy applies. The audit records the session principal or selected organization
+identity (including its role when `--as` is used).
+
+The store validates the content hash before recognizing a marker. Ordinary
+captured bytes that begin with the magic line remain content when their digest
+matches the blob address; only a mismatch plus exact tombstone metadata for that
+address is treated as a tombstone. If a write response is lost, the CLI reports
+an uncertain mutation and advises against retrying automatically: a capture may
+have restored content since the first call.

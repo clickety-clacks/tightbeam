@@ -822,12 +822,7 @@ defmodule Tightbeam.Rules do
   earlier stores this and resolves it with `row_commit_remedy/3` when it runs.
   """
   @spec remedy_selector(map()) :: map()
-  def remedy_selector(%{owner: owner, name: name} = rule) do
-    case saved_rule_identity(rule) do
-      {role, saved_name} -> %{"source" => "saved", "role" => role, "name" => saved_name}
-      nil -> %{"source" => "identity", "owner" => owner_label(owner), "name" => name}
-    end
-  end
+  defdelegate remedy_selector(rule), to: RuleRuntime, as: :source_selector
 
   @doc """
   The installed row-commit remedy statute a selector names, if it covers the
@@ -846,29 +841,8 @@ defmodule Tightbeam.Rules do
     Enum.find(candidates, &(remedy_for?(&1, verb) and remedy_selector(&1) == selector))
   end
 
-  # `compile_saved!/6` places a saved rule at
-  # identity/saved-rules/<role>/<url-safe base64 of its name>.toml.
-  defp saved_rule_identity(%{source: source, base_dir: base_dir})
-       when is_binary(source) and is_binary(base_dir) do
-    saved_dir = Path.join([base_dir, "identity", "saved-rules"]) <> "/"
-
-    with true <- String.starts_with?(source, saved_dir),
-         relative = String.replace_prefix(source, saved_dir, ""),
-         role when role not in [".", ""] <- Path.dirname(relative),
-         {:ok, name} <- Base.url_decode64(Path.basename(relative, ".toml"), padding: false) do
-      {role, name}
-    else
-      _ -> nil
-    end
-  end
-
-  defp saved_rule_identity(_rule), do: nil
-
   defp remedy_for?(rule, verb),
     do: verb in rule.verbs and "row-commit" in rule.edges and rule.effect == "remedy"
-
-  defp owner_label(:substrate), do: "substrate"
-  defp owner_label({:kungfu, bundle}) when is_binary(bundle), do: "kungfu:" <> bundle
 
   @doc "Resolve a validated notice against the same transaction snapshot as its rule."
   @spec resolve_notice_in_txn(DB.Txn.t(), map(), map()) :: {:ok, map()} | {:error, term()}
@@ -877,7 +851,7 @@ defmodule Tightbeam.Rules do
       {:ok, resolved} ->
         {:ok,
          Map.put(resolved, :rule_provenance, %{
-           "source" => remedy_selector(rule),
+           "source" => RuleRuntime.source_selector(rule),
            "revision" => rule[:notice_revision] || rule.identity_manifest_sha
          })}
 

@@ -2,6 +2,7 @@
   "add-user": ["add-user", "fixture-user"],
   "answer": ["answer", "--request", "dr_12345678-1234-1234-1234-123456789abc", "--answer", "fixture"],
   "artifact-content-capacity": ["artifact-content-capacity"],
+  "artifact-content-tombstone": ["artifact-content-tombstone", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "--reason", "fixture"],
   "artifact-content-fetch": ["artifact-content-fetch", "art_fixture"],
   "artifact-content-promote": ["artifact-content-promote", "art_fixture"],
   "artifact-record": ["artifact-record", "--kind", "report", "--title", "fixture", "--path", "fixture.txt"],

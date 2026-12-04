@@ -22,6 +22,12 @@ defmodule Tightbeam.RowReactions.Snapshot do
   @assignment ~w(id holderKey workItemId reviewsAssignmentId openedBySession currentOpenerSessionKey openedByUser openedAt state outcome closedAt closingAttestId closedBySession closedByUser closedByProcess)
   def assignment(txn, id), do: one(txn, "assignments", @assignment, "id=?1", [id])
 
+  def reopened_assignment(item, current_opener) do
+    item
+    |> Map.put("currentOpenerSessionKey", current_opener)
+    |> Map.take(@assignment)
+  end
+
   def attest(txn, id) do
     one(
       txn,

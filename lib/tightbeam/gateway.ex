@@ -143,6 +143,7 @@ defmodule Tightbeam.Gateway do
       Tightbeam.FirstRunTour.init_identity!(config.base_dir, db)
       before_schema.()
       :ok = Schema.ensure_all(db)
+      :ok = Tightbeam.Identity.remove_obsolete_briefing_placeholder!(config.base_dir)
       _ = Tightbeam.Identity.RailScopeMigration.run!(config.base_dir, db)
       load_law!(config)
       :ok
@@ -1148,6 +1149,38 @@ defmodule Tightbeam.Gateway do
           Map.put(call, :artifact_base_dir, config[:base_dir]),
           config
         )
+      end,
+      {"artifact-content-tombstone", []} => fn call ->
+        case config[:artifact_blob_store] do
+          nil ->
+            %{code: "artifact_store_unavailable"}
+
+          store ->
+            who =
+              case call.principal do
+                {kind, id} -> "#{kind}:#{id}"
+                nil -> "organization:#{call.origin}"
+              end
+
+            case Tightbeam.ArtifactBlobStore.tombstone(
+                   store,
+                   call.params[:sha256],
+                   who,
+                   call.params[:reason]
+                 ) do
+              {:ok, metadata} ->
+                %{tombstone: metadata}
+
+              {:error, :enoent} ->
+                %{code: "not_found", message: "unknown blob SHA-256"}
+
+              {:error, reason} ->
+                %{
+                  code: "artifact_tombstone_failed",
+                  message: "could not tombstone blob: #{inspect(reason)}"
+                }
+            end
+        end
       end,
       {"artifact-content-fetch", []} => fn call ->
         Tightbeam.ArtifactContent.fetch_call(db, call, config)
@@ -2738,8 +2771,15 @@ defmodule Tightbeam.Gateway do
     to: Tightbeam.Delivery
 
   @doc false
-  defdelegate deliver_waiting_human_post_in_txn(txn, session_key, origin, prompt, identity, opts \\ []),
-    to: Tightbeam.Delivery
+  defdelegate deliver_waiting_human_post_in_txn(
+                txn,
+                session_key,
+                origin,
+                prompt,
+                identity,
+                opts \\ []
+              ),
+              to: Tightbeam.Delivery
 
   @doc false
   defdelegate decorate_delivery_prompt(prompt, sender), to: Tightbeam.Delivery
@@ -5180,7 +5220,10 @@ defmodule Tightbeam.Gateway do
         disabled_turn_route(session, "Antigravity #{profile} turns are unavailable.")
 
       false ->
-        disabled_turn_route(session, "Antigravity requires a configured runtime and native profile.")
+        disabled_turn_route(
+          session,
+          "Antigravity requires a configured runtime and native profile."
+        )
     end
   end
 
@@ -8371,6 +8414,9 @@ defmodule Tightbeam.Gateway do
     else
       wake = schedule_wake_in_txn(txn, call, session_key, due_at)
 
+      {assignment_item, wake} =
+        if is_map(wake), do: Map.pop(wake, :firehose_assignment_item), else: {nil, wake}
+
       if p[:idempotency_key] && is_map(wake) && is_binary(wake[:wake_id]) do
         Idempotency.put_in_txn(txn, %{
           owner_user_id: call.origin,
@@ -8392,8 +8438,10 @@ defmodule Tightbeam.Gateway do
         end
       end
 
-      if is_map(wake) and is_binary(wake[:wake_id]),
-        do: Tightbeam.Firehose.Publisher.maybe_accepted_in_txn(txn, call, wake)
+      if is_map(wake) and is_binary(wake[:wake_id]) do
+        publisher_call = Map.put(call, :firehose_assignment_item, assignment_item)
+        Tightbeam.Firehose.Publisher.maybe_accepted_in_txn(txn, publisher_call, wake)
+      end
 
       warn_unserved_condition_in_txn(txn, wake, p[:condition_kind])
       |> warn_missing_wait_reason(call, due_at)
@@ -8539,6 +8587,7 @@ defmodule Tightbeam.Gateway do
           replacement_assignment_id: replacement_assignment_id,
           predicate: p[:predicate],
           after_turn: p[:after_turn] == true,
+          firehose_capture_item: call[:firehose_in_txn] == true,
           wait_reason: p[:wait_reason],
           registrant_session_key: creator_session_key(call[:principal]),
           owner_user_id: wait_owner_user_id_in_txn(txn, call[:principal])
@@ -8789,7 +8838,8 @@ defmodule Tightbeam.Gateway do
         assignment_id: assignment_id,
         prod_id: p[:prod_id],
         prod_sender: prod_sender(call[:principal]),
-        activity_assignment_id: activity_assignment_id
+        activity_assignment_id: activity_assignment_id,
+        firehose_capture_item: call[:firehose_in_txn] == true
       })
     end
   end

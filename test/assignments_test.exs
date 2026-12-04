@@ -1869,10 +1869,33 @@ defmodule Tightbeam.AssignmentsTest do
       test "a clean review preserves an automatically reopened #{@producer_effect} assignment after notice delivery",
            ctx do
         session(ctx.db, "notice-parent", "carla")
+        hub = Tightbeam.Firehose.Hub
+        start_supervised!({hub, name: hub})
+        :ok = hub.register(hub, self(), %{mode: :filtered})
+
+        assert {:ok, _} =
+                 DB.query(
+                   ctx.db,
+                   "INSERT INTO work_items(id,title,ownerUserId,createdByUser,createdAt) " <>
+                     "VALUES ('wi_review','Review card','carla','carla',1)"
+                 )
+
+        :ok =
+          hub.subscribe(hub, self(), "review-item", %{
+            "workItemId" => "wi_review",
+            "classes" => ["assignment."]
+          })
+
+        :ok =
+          hub.subscribe(hub, self(), "other-item", %{
+            "workItemId" => "wi_other",
+            "classes" => ["assignment.reopened"]
+          })
 
         producer =
           assign_call({:session, "notice-parent"}, "reviewed producer")
           |> put_in([:params, :effect_kind], @producer_effect)
+          |> put_in([:params, :work_item_id], "wi_review")
           |> then(&handle(ctx, "assign", &1))
 
         review =
@@ -1918,8 +1941,38 @@ defmodule Tightbeam.AssignmentsTest do
         assert [[_seq, "notice-parent", "queued", _carrier_id]] =
                  source_delivery_turns(ctx.db, first_notice.wake_id)
 
+        canonical = fn ->
+          ctx.db
+          |> Tightbeam.StateResources.query_assignment(producer.id, %{principal: {:user, "carla"}})
+          |> Tightbeam.StateResources.assignment()
+        end
+
+        closed = canonical.()
+        assert closed["state"] == "closed"
+
         assert %{attest: %{verdictKind: "changes-requested"}} =
                  review_verdict.("changes-requested")
+
+        producer_id = producer.id
+
+        assert_receive {:firehose_notice,
+                        %{
+                          "class" => "assignment.reopened",
+                          "resource" => "assignments",
+                          "subscriptionId" => "review-item",
+                          "op" => "upsert",
+                          "refs" => %{
+                            "assignmentId" => ^producer_id,
+                            "workItemId" => "wi_review",
+                            "sessionKey" => "holder"
+                          },
+                          "payload" => reopened
+                        }}
+
+        assert reopened == canonical.()
+        assert reopened["state"] == "open"
+        assert reopened["rowVersion"] >= closed["rowVersion"]
+        refute_receive {:firehose_notice, %{"class" => "assignment.reopened"}}
 
         readback = fn ->
           handle(ctx, "assignment-get", assignment_get_call({:user, "carla"}, producer.id))

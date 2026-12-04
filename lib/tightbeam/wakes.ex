@@ -1116,12 +1116,30 @@ defmodule Tightbeam.Wakes do
       when state in ["pending", "fired"] ->
         fired_at = wake.fired_at || now()
 
-        NoticeTransition.apply_in_txn(txn, :stage_for_batch, [wake_id, fired_at])
+        action =
+          if state == "fired" and is_binary(wake.assignment_id),
+            do: :stage_for_batch_with_assignment_item,
+            else: :stage_for_batch
+
+        rows = NoticeTransition.apply_in_txn(txn, action, [wake_id, fired_at])
 
         if Txn.changes(txn) == 1 do
           source = %{wake | state: "pending", fired_at: fired_at}
           NoticeBatcher.record_policy_in_txn(txn, source)
           if state == "fired", do: schedule_changed_in_txn(txn, :wake_ready)
+
+          case rows do
+            [[item]] ->
+              Tightbeam.Firehose.Publisher.breathing_changed_in_txn(
+                txn,
+                wake.assignment_id,
+                item,
+                wake.session_key
+              )
+
+            [] ->
+              :ok
+          end
 
           {:ok, source}
         else
@@ -1710,54 +1728,60 @@ defmodule Tightbeam.Wakes do
           wake
       end
 
-    NoticeTransition.apply_in_txn(txn, :create_source, [
-      wake.wake_id,
-      wake.session_key,
-      wake.target_role,
-      wake.origin,
-      wake.prompt,
-      wake.consumer,
-      wake.due_at,
-      wake.created_at,
-      wake.reresolve,
-      wake.reresolve_seed,
-      wake.reresolve_rung,
-      wake.condition_kind,
-      wake.condition_scope,
-      wake.condition_after_id,
-      wake.creator_session_key,
-      if(wake.rumination, do: 1, else: 0),
-      wake.work_item_id,
-      wake.assignment_id,
-      wake.target_gate,
-      wake.class,
-      wake.class_election,
-      wake.delivery_rule,
-      if(wake.digest, do: 1, else: 0),
-      if(wake.summon, do: 1, else: 0),
-      wake.owner_user_id,
-      wake.obligation_ref,
-      wake.wait_mode,
-      encode_optional(wake.predicate),
-      wake.resolver_kind,
-      wake.resolver_id,
-      wake.resolver_holder,
-      wake.resolver_addressee,
-      wake.necessity,
-      wake.verification_assignment_id,
-      wake.verification_holder_key,
-      wake.selected_policy_name,
-      wake.verification_state,
-      wake.verification_attest_id,
-      wake.verification_notice_wake_id,
-      wake.originating_turn_seq,
-      wake.recognition_at,
-      wake.recognition_path,
-      wake.recognition_reason,
-      encode_optional(wake.recognition_evidence),
-      wake.recognition_disposition,
-      encode_optional(wake.recognition_transition)
-    ])
+    action =
+      if is_binary(wake.assignment_id) and not Map.has_key?(input, :known_assignment_item),
+        do: :create_source_with_assignment_item,
+        else: :create_source
+
+    rows =
+      NoticeTransition.apply_in_txn(txn, action, [
+        wake.wake_id,
+        wake.session_key,
+        wake.target_role,
+        wake.origin,
+        wake.prompt,
+        wake.consumer,
+        wake.due_at,
+        wake.created_at,
+        wake.reresolve,
+        wake.reresolve_seed,
+        wake.reresolve_rung,
+        wake.condition_kind,
+        wake.condition_scope,
+        wake.condition_after_id,
+        wake.creator_session_key,
+        if(wake.rumination, do: 1, else: 0),
+        wake.work_item_id,
+        wake.assignment_id,
+        wake.target_gate,
+        wake.class,
+        wake.class_election,
+        wake.delivery_rule,
+        if(wake.digest, do: 1, else: 0),
+        if(wake.summon, do: 1, else: 0),
+        wake.owner_user_id,
+        wake.obligation_ref,
+        wake.wait_mode,
+        encode_optional(wake.predicate),
+        wake.resolver_kind,
+        wake.resolver_id,
+        wake.resolver_holder,
+        wake.resolver_addressee,
+        wake.necessity,
+        wake.verification_assignment_id,
+        wake.verification_holder_key,
+        wake.selected_policy_name,
+        wake.verification_state,
+        wake.verification_attest_id,
+        wake.verification_notice_wake_id,
+        wake.originating_turn_seq,
+        wake.recognition_at,
+        wake.recognition_path,
+        wake.recognition_reason,
+        encode_optional(wake.recognition_evidence),
+        wake.recognition_disposition,
+        encode_optional(wake.recognition_transition)
+      ])
 
     if dated_continuation? do
       admit_continuation_in_txn(txn, wake)
@@ -1836,7 +1860,22 @@ defmodule Tightbeam.Wakes do
     unless input[:wait_link_excluded],
       do: Tightbeam.WaitLinks.publish_wake_change_in_txn(txn, wake)
 
-    wake
+    assignment_item =
+      case rows do
+        [[item]] -> item
+        [] -> input[:known_assignment_item]
+      end
+
+    Tightbeam.Firehose.Publisher.breathing_changed_in_txn(
+      txn,
+      wake.assignment_id,
+      assignment_item,
+      wake.session_key
+    )
+
+    if input[:firehose_capture_item] == true and is_binary(assignment_item),
+      do: Map.put(wake, :firehose_assignment_item, assignment_item),
+      else: wake
   end
 
   @doc false
@@ -1965,6 +2004,8 @@ defmodule Tightbeam.Wakes do
             replacement_assignment_id: input[:replacement_assignment_id],
             owner_user_id: obligation.owner_user_id,
             obligation_ref: obligation.id,
+            known_assignment_item: obligation.work_item_id,
+            firehose_capture_item: input[:firehose_capture_item],
             wait_mode: "after-turn",
             wait_reason: input[:wait_reason],
             originating_turn_seq: turn_seq,
@@ -2014,6 +2055,8 @@ defmodule Tightbeam.Wakes do
           replacement_assignment_id: input[:replacement_assignment_id],
           owner_user_id: obligation.owner_user_id,
           obligation_ref: obligation.id,
+          known_assignment_item: obligation.work_item_id,
+          firehose_capture_item: input[:firehose_capture_item],
           wait_mode: "dependency",
           wait_reason: input[:wait_reason],
           predicate: evaluation.canonical,
@@ -2025,6 +2068,7 @@ defmodule Tightbeam.Wakes do
         })
 
       wake = recognize_from_snapshot_in_txn(txn, wake, evaluation, resolver, nil)
+
       admit_continuation_in_txn(txn, wake)
     end
   end
@@ -2229,14 +2273,20 @@ defmodule Tightbeam.Wakes do
     case Txn.q(
            txn,
            """
-           SELECT a.id,a.state,a.holderKey,s.ownerUserId
+           SELECT a.id,a.state,a.holderKey,s.ownerUserId,a.workItemId
            FROM assignments a JOIN sessions s ON s.sessionKey=a.holderKey
            WHERE a.id=?1
            """,
            [input[:assignment_id]]
          ) do
-      [[id, "open", holder_key, owner_user_id]] ->
-        {:ok, %{id: id, holder_key: holder_key, owner_user_id: owner_user_id}}
+      [[id, "open", holder_key, owner_user_id, work_item_id]] ->
+        {:ok,
+         %{
+           id: id,
+           holder_key: holder_key,
+           owner_user_id: owner_user_id,
+           work_item_id: work_item_id
+         }}
 
       _ ->
         wait_error("unknown_assignment", "unknown open covered assignment")
@@ -3093,6 +3143,12 @@ defmodule Tightbeam.Wakes do
       :ok
   end
 
+  @doc false
+  def deliver_rule_notice_in_txn_for_catchup(txn, rule, call, evidence) do
+    occurrence = Tightbeam.RowReactions.Notice.notice_occurrence(txn)
+    deliver_rule_notice_in_txn(txn, rule, call, evidence, :notice, {occurrence, 0, 0})
+  end
+
   defp deliver_rule_notice_in_txn(txn, rule, call, evidence, effect, occurrence) do
     case RuleRuntime.resolve_notice_in_txn(txn, rule, call) do
       {:ok, resolved} ->
@@ -3112,7 +3168,7 @@ defmodule Tightbeam.Wakes do
           schedule_matched_rule_notice_in_txn(
             txn,
             effect,
-            rule.name,
+            rule,
             call,
             resolved,
             input,
@@ -3155,7 +3211,7 @@ defmodule Tightbeam.Wakes do
   defp schedule_matched_rule_notice_in_txn(
          txn,
          :reaction_notice,
-         name,
+         %{name: name},
          call,
          resolved,
          input,
@@ -3170,7 +3226,15 @@ defmodule Tightbeam.Wakes do
     )
   end
 
-  defp schedule_matched_rule_notice_in_txn(txn, :notice, name, call, resolved, input, occurrence) do
+  defp schedule_matched_rule_notice_in_txn(
+         txn,
+         :notice,
+         %{name: name} = rule,
+         call,
+         resolved,
+         input,
+         occurrence
+       ) do
     case Tightbeam.RowReactions.Notice.filing_rule_notice_request_id(call) do
       nil ->
         case Tightbeam.RowReactions.Notice.schedule_review_rule_in_txn(
@@ -3193,7 +3257,7 @@ defmodule Tightbeam.Wakes do
           request_id,
           name,
           call.transition,
-          input
+          Map.put(input, :filing_rule, RuleRuntime.source_selector(rule))
         )
     end
   end
@@ -3892,7 +3956,7 @@ defmodule Tightbeam.Wakes do
             retry_wake_id
           )
 
-          publish_change_in_txn(txn, "wake.scheduled", retry_wake_id)
+          publish_change_in_txn(txn, "wake.scheduled", retry_wake_id, invalidate_breathing: true)
           schedule_changed_in_txn(txn, {:schedule_changed, due_at})
         else
           insert_retry_wake_in_txn(txn, wake, turn.prompt, retry_wake_id, due_at, observed_at)
@@ -4042,7 +4106,7 @@ defmodule Tightbeam.Wakes do
 
     Tightbeam.QueuedMessageSuppression.copy_prod_request_in_txn(txn, wake.wake_id, retry_wake_id)
 
-    publish_change_in_txn(txn, "wake.scheduled", retry_wake_id)
+    publish_change_in_txn(txn, "wake.scheduled", retry_wake_id, invalidate_breathing: true)
     schedule_changed_in_txn(txn, {:schedule_changed, due_at})
   end
 
@@ -4372,6 +4436,8 @@ defmodule Tightbeam.Wakes do
     :ok
   end
 
+  @assignment_item_column ", (SELECT a.workItemId FROM assignments a WHERE a.id=wakes.assignmentId)"
+
   @doc false
   @spec retarget_in_txn(Txn.t(), String.t(), String.t()) :: wake() | :error
   def retarget_in_txn(%Txn{} = txn, wake_id, replacement_target)
@@ -4453,8 +4519,21 @@ defmodule Tightbeam.Wakes do
         Tightbeam.QueuedMessageSuppression.copy_prod_request_in_txn(txn, wake_id, replacement_id)
         copy_wait_reason_in_txn(txn, wake_id, replacement_id)
 
-        [row] = Txn.q(txn, WakeStore.select_sql() <> " WHERE wakeId=?1", [replacement_id])
-        wake = WakeStore.decode(row)
+        [row] =
+          Txn.q(txn, WakeStore.select_sql(@assignment_item_column) <> " WHERE wakeId=?1", [
+            replacement_id
+          ])
+
+        {assignment_item, columns} = List.pop_at(row, -1)
+        wake = WakeStore.decode(columns)
+
+        Tightbeam.Firehose.Publisher.breathing_changed_in_txn(
+          txn,
+          wake.assignment_id,
+          assignment_item,
+          wake.session_key
+        )
+
         schedule_changed_in_txn(txn, {:schedule_changed, wake.due_at})
         wake
       else
@@ -8137,21 +8216,41 @@ defmodule Tightbeam.Wakes do
   end
 
   @doc false
-  def publish_change_in_txn(%Txn{} = txn, class, wake_id) do
-    case delivery_projection_in_txn(txn, wake_id) do
-      nil ->
+  def publish_change_in_txn(%Txn{} = txn, class, wake_id, opts \\ []) do
+    columns = delivery_projection_columns() <> @assignment_item_column
+
+    case Txn.q(txn, WakeStore.select_sql(columns) <> " WHERE wakeId=?1", [wake_id]) do
+      [] ->
         :ok
 
-      wake ->
+      [row] ->
+        {assignment_item, columns} = List.pop_at(row, -1)
+        wake = wake_with_delivery_projection(columns)
+
         Tightbeam.Firehose.Publisher.committed_in_txn(
           txn,
           class,
           wake,
-          %{"wakeId" => wake_id, "sessionKey" => wake.session_key}
+          %{
+            "wakeId" => wake_id,
+            "sessionKey" => wake.session_key,
+            "workItemId" => wake.work_item_id || assignment_item
+          }
         )
+
+        if Keyword.get(opts, :invalidate_breathing, class != "wake.scheduled") do
+          Tightbeam.Firehose.Publisher.breathing_changed_in_txn(
+            txn,
+            wake.assignment_id,
+            assignment_item,
+            wake.session_key
+          )
+        end
 
         Tightbeam.WaitLinks.publish_wake_change_in_txn(txn, wake)
     end
+
+    :ok
   end
 
   defp lifecycle_for_fire(txn, wake, cause, match, :skipped) do
