@@ -306,7 +306,9 @@ defmodule Tightbeam.Harness.Claude do
     const verification = !Number.isFinite(expiry) ? "expiry_unknown"
       : expiry <= Date.now() ? "expired" : null;
     if (verification) {
-      process.stdout.write(JSON.stringify({verification}));
+      const refresh = credential.claudeAiOauth && credential.claudeAiOauth.refreshToken;
+      const refreshable = typeof refresh === "string" && refresh.trim() !== "";
+      process.stdout.write(JSON.stringify({verification, refreshable}));
       process.exit(0);
     }
     const token = credential.claudeAiOauth && credential.claudeAiOauth.accessToken;

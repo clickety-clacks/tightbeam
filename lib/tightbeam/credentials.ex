@@ -398,8 +398,15 @@ defmodule Tightbeam.Credentials do
     case status(provider, server) do
       {:needs_onboarding, {:present_but_unverified, _}} when provider in [:anthropic, :openai] ->
         case recheck(provider, server) do
-          :ok -> :onboarded
-          _ -> status(provider, server)
+          :ok ->
+            :onboarded
+
+          {:error, {:credential_verification_unavailable, {reason, :refresh_token_present}}}
+          when reason in [:credential_expired, :credential_expiry_unknown] ->
+            :onboarded
+
+          _ ->
+            status(provider, server)
         end
 
       status ->

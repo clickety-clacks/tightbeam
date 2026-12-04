@@ -232,6 +232,12 @@ defmodule Tightbeam.Harness.Support do
 
   defp decode_credential_transport(%{response: :credential_recheck}, output) do
     case JSON.decode(output) do
+      {:ok, %{"verification" => "expired", "refreshable" => true}} ->
+        {:ok, %{verification: :credential_expired, refreshable: true}}
+
+      {:ok, %{"verification" => "expiry_unknown", "refreshable" => true}} ->
+        {:ok, %{verification: :credential_expiry_unknown, refreshable: true}}
+
       {:ok, %{"verification" => "expired"}} ->
         {:ok, %{verification: :credential_expired}}
 
@@ -263,6 +269,9 @@ defmodule Tightbeam.Harness.Support do
     timeout_ms = Keyword.get(opts, :timeout_ms, @credential_live_timeout_ms)
 
     case bounded_call(fn -> transport.(target, request) end, timeout_ms) do
+      {:ok, {:ok, %{verification: reason, refreshable: true}}} ->
+        {:unknown, {reason, :refresh_token_present}}
+
       {:ok, {:ok, %{verification: reason}}} ->
         {:unknown, reason}
 

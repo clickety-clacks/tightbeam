@@ -7368,6 +7368,10 @@ defmodule Tightbeam.Gateway do
                 :ok ->
                   %{ok: true, provider: provider, status: "verified"}
 
+                {:error, {:credential_verification_unavailable, {reason, :refresh_token_present}}}
+                when reason in [:credential_expired, :credential_expiry_unknown] ->
+                  %{ok: true, provider: provider, status: "refresh_required"}
+
                 {:error, reason} ->
                   onboard_failed(inspect(reason), reason, provider, machine, "recheck")
               end

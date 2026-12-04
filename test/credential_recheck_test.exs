@@ -145,7 +145,8 @@ defmodule Tightbeam.CredentialRecheckTest do
 
   for provider <- [:anthropic, :openai] do
     @tag provider: provider
-    test "#{provider} expired or missing subscription expiry remains unknown", ctx do
+    test "#{provider} expired refreshable login admits runtime renewal without other traffic",
+         ctx do
       preload = Path.join(ctx.config.base_dir, "provider-response.cjs")
       called = Path.join(ctx.config.base_dir, "provider-called")
 
@@ -168,29 +169,62 @@ defmodule Tightbeam.CredentialRecheckTest do
           end
         )
 
-      {:ok, server} =
-        Credentials.start_link(
-          name: nil,
-          base_dir: config.base_dir,
-          machine: Placement.local_host_name(),
-          start: fn provider, kind ->
-            Credentials.verify_banked_credential(
-              config,
-              provider,
-              Placement.local_host_name(),
-              kind
-            )
+      server = ctx.server
+
+      :sys.replace_state(server, fn state ->
+        %{
+          state
+          | start: fn provider, kind ->
+              Credentials.verify_banked_credential(
+                config,
+                provider,
+                Placement.local_host_name(),
+                kind
+              )
+            end
+        }
+      end)
+
+      handler = Gateway.handlers(config)["onboard"]
+
+      call = %{
+        principal: {:process, "credential-test"},
+        origin: "process:credential-test",
+        params: %{provider: Atom.to_string(ctx.provider), phase: "recheck"}
+      }
+
+      cases = [{1, :credential_expired}, {nil, :credential_expiry_unknown}]
+
+      cases =
+        if ctx.provider == :openai,
+          do: cases ++ [{:opaque, :credential_expiry_unknown}],
+          else: cases
+
+      for {expiry, reason} <- cases do
+        fixture = subscription_fixture(ctx.provider, expiry)
+
+        without_refresh =
+          case ctx.provider do
+            :anthropic -> update_in(fixture["claudeAiOauth"], &Map.delete(&1, "refreshToken"))
+            :openai -> update_in(fixture["tokens"], &Map.delete(&1, "refresh_token"))
           end
-        )
 
-      on_exit(fn -> if Process.alive?(server), do: GenServer.stop(server) end)
-
-      for {expiry, reason} <- [{1, :credential_expired}, {nil, :credential_expiry_unknown}] do
-        File.write!(ctx.path, JSON.encode!(subscription_fixture(ctx.provider, expiry)))
-        bytes = File.read!(ctx.path)
+        File.write!(ctx.path, JSON.encode!(without_refresh))
 
         assert {:error, {:credential_verification_unavailable, ^reason}} =
                  Credentials.recheck(ctx.provider, server)
+
+        assert {:needs_onboarding, {:present_but_unverified, _}} =
+                 Credentials.admission_status(ctx.provider, server)
+
+        File.write!(ctx.path, JSON.encode!(fixture))
+        bytes = File.read!(ctx.path)
+
+        assert {:error, {:credential_verification_unavailable, {^reason, :refresh_token_present}}} =
+                 Credentials.recheck(ctx.provider, server)
+
+        assert :onboarded = Credentials.admission_status(ctx.provider, server)
+        assert %{ok: true, status: "refresh_required"} = handler.(call)
 
         assert {:needs_onboarding, {:present_but_unverified, cause}} =
                  Credentials.status(ctx.provider, server)
@@ -211,6 +245,21 @@ defmodule Tightbeam.CredentialRecheckTest do
                Credentials.recheck(ctx.provider, server)
 
       assert File.read!(called) == "called"
+
+      assert {:needs_onboarding, {:present_but_unverified, _}} =
+               Credentials.admission_status(ctx.provider, server)
+
+      assert %{code: "needs_onboarding"} = handler.(call)
+      # The admitted runtime owns renewal. Simulate its renewed file and a
+      # successful provider response; the next recheck must clear the marker.
+      File.write!(
+        preload,
+        "global.fetch = async () => ({status: 200, headers: {get: () => null}, text: async () => '{}'});"
+      )
+
+      assert :onboarded = Credentials.admission_status(ctx.provider, server)
+      assert %{ok: true, status: "verified"} = handler.(call)
+      refute Map.has_key?(JSON.decode!(File.read!(ctx.metadata_path)), "present_but_unverified")
     end
 
     @tag provider: provider
@@ -278,6 +327,16 @@ defmodule Tightbeam.CredentialRecheckTest do
         "accessToken" => "fixture-access",
         "refreshToken" => "fixture-refresh",
         "expiresAt" => expiry
+      }
+    }
+  end
+
+  defp subscription_fixture(:openai, :opaque) do
+    %{
+      "tokens" => %{
+        "access_token" => "opaque-fixture",
+        "refresh_token" => "fixture-refresh",
+        "account_id" => "fixture-account"
       }
     }
   end

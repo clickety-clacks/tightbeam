@@ -268,8 +268,10 @@ marker. A rejected credential stays unverified with its failure visible. An unav
 unverified so a later attempt can retry. Admission automatically rechecks this
 marker on the next credential check for a spawn or turn; ordinary status reads
 remain read-only. An expired subscription access token, or missing expiry
-evidence, leaves verification unavailable rather than declaring the login
-rejected; the harness remains responsible for renewal. A missing credential
+evidence, does not declare the login rejected. If a refresh token is present,
+admission proceeds so the harness can renew it; the recheck API returns
+`"status":"refresh_required"`. The marker stays visible until a later successful
+recheck clears it. Without a refresh token, verification remains unavailable. A missing credential
 still requires onboarding.
 
 ## Prerequisites and how they fail
