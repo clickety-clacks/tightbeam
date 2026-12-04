@@ -865,8 +865,7 @@ mod tests {
                 write!(stream, "HTTP/1.1 {response}").unwrap();
             }
         });
-        let dir =
-            std::env::temp_dir().join(format!("claude-capacity-read-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("claude-capacity-read-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join(".credentials.json");
         let mut credentials = json!({"claudeAiOauth":{

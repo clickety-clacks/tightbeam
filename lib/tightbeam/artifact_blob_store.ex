@@ -3,7 +3,7 @@ defmodule Tightbeam.ArtifactBlobStore do
   use GenServer
   require Logger
 
-  alias Tightbeam.ArtifactArchive
+  alias Tightbeam.{ArtifactArchive, ArtifactBlobTombstone}
 
   @gib 1024 * 1024 * 1024
   @default_budget 64 * @gib
@@ -45,10 +45,14 @@ defmodule Tightbeam.ArtifactBlobStore do
   def append(store, upload, bytes), do: GenServer.call(store, {:append, upload, bytes}, :infinity)
   def finish(store, upload), do: GenServer.call(store, {:finish, upload}, :infinity)
   def abort(store, upload), do: GenServer.call(store, {:abort, upload})
+
+  def tombstone(store, digest, who, reason),
+    do: GenServer.call(store, {:tombstone, digest, who, reason}, :infinity)
+
   def capacity(store), do: GenServer.call(store, :capacity)
 
   def inspect_blob(root, digest, limit),
-    do: ArtifactArchive.read_local(blob_path(root, digest), limit)
+    do: ArtifactArchive.read_local(blob_path(root, digest), limit, &ArtifactBlobTombstone.probe/1)
 
   @impl true
   def init(opts) do
@@ -139,6 +143,44 @@ defmodule Tightbeam.ArtifactBlobStore do
     {:reply, :ok, cleanup(state, upload)}
   end
 
+  def handle_call({:tombstone, digest, who, reason}, _from, state) do
+    if is_binary(digest) and Regex.match?(~r/\A[0-9a-f]{64}\z/, digest) and
+         is_binary(who) and is_binary(reason) and reason != "" do
+      path = blob_path(state.root, digest)
+
+      case inspect_blob(state.root, digest, 0) do
+        {:error, {:tombstoned, metadata}} ->
+          {:reply, {:ok, metadata}, state}
+
+        {:ok, %{sha256: ^digest, size: size}} ->
+          metadata = %{
+            "who" => who,
+            "when" => state.clock.(),
+            "why" => reason,
+            "sha256" => digest,
+            "size" => size
+          }
+
+          case ArtifactBlobTombstone.write(path, metadata) do
+            :ok ->
+              marker_size = File.stat!(path).size
+              {:reply, {:ok, metadata}, %{state | used: state.used - size + marker_size}}
+
+            error ->
+              {:reply, error, state}
+          end
+
+        {:ok, _} ->
+          {:reply, {:error, :blob_hash_mismatch}, state}
+
+        error ->
+          {:reply, error, state}
+      end
+    else
+      {:reply, {:error, :invalid_tombstone_input}, state}
+    end
+  end
+
   def handle_call(:capacity, _from, state) do
     result = measure_capacity(state)
     {:reply, result, observe_recovery(state, result)}
@@ -221,6 +263,17 @@ defmodule Tightbeam.ArtifactBlobStore do
               do: no_capacity(state, entry, digest),
               else: publish(state, entry, digest, :replace)
 
+          {:error, {:tombstoned, _metadata}} ->
+            if entry.out_of_space,
+              do: no_capacity(state, entry, digest),
+              else:
+                publish(
+                  state,
+                  entry,
+                  digest,
+                  {:restore, File.stat!(blob_path(state.root, digest)).size}
+                )
+
           {:error, :enoent} ->
             if entry.out_of_space,
               do: no_capacity(state, entry, digest),
@@ -241,7 +294,8 @@ defmodule Tightbeam.ArtifactBlobStore do
       with :ok <- :file.sync(entry.file),
            :ok <- File.mkdir_p(Path.dirname(path)),
            :ok <- install_blob(state.root, entry.path, path, mode) do
-        {{:ok, pin(entry, digest)}, %{state | used: state.used + entry.staged},
+        {{:ok, pin(entry, digest)},
+         %{state | used: state.used + entry.staged - replaced_tombstone_size(mode)},
          %{entry | path: nil}}
       else
         {:error, :enospc} = error -> no_capacity(state, entry, digest, error)
@@ -254,6 +308,10 @@ defmodule Tightbeam.ArtifactBlobStore do
     end
   end
 
+  defp replaced_tombstone_size({:restore, size}), do: size
+  defp replaced_tombstone_size(_mode), do: 0
+
+  defp install_blob(_root, stage, path, {:restore, _size}), do: File.rename(stage, path)
   defp install_blob(_root, stage, path, :new), do: File.rename(stage, path)
 
   defp install_blob(root, stage, path, :replace) do

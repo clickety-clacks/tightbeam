@@ -1122,6 +1122,34 @@ defmodule Tightbeam.Gateway do
           config
         )
       end,
+      {"artifact-content-tombstone", []} => fn call ->
+        case config[:artifact_blob_store] do
+          nil ->
+            %{code: "artifact_store_unavailable"}
+
+          store ->
+            {kind, id} = call.principal
+
+            case Tightbeam.ArtifactBlobStore.tombstone(
+                   store,
+                   call.params[:sha256],
+                   "#{kind}:#{id}",
+                   call.params[:reason]
+                 ) do
+              {:ok, metadata} ->
+                %{tombstone: metadata}
+
+              {:error, :enoent} ->
+                %{code: "not_found", message: "unknown blob SHA-256"}
+
+              {:error, reason} ->
+                %{
+                  code: "artifact_tombstone_failed",
+                  message: "could not tombstone blob: #{inspect(reason)}"
+                }
+            end
+        end
+      end,
       {"artifact-content-fetch", []} => fn call ->
         Tightbeam.ArtifactContent.fetch_call(db, call, config)
       end,
@@ -2711,8 +2739,15 @@ defmodule Tightbeam.Gateway do
     to: Tightbeam.Delivery
 
   @doc false
-  defdelegate deliver_waiting_human_post_in_txn(txn, session_key, origin, prompt, identity, opts \\ []),
-    to: Tightbeam.Delivery
+  defdelegate deliver_waiting_human_post_in_txn(
+                txn,
+                session_key,
+                origin,
+                prompt,
+                identity,
+                opts \\ []
+              ),
+              to: Tightbeam.Delivery
 
   @doc false
   defdelegate decorate_delivery_prompt(prompt, sender), to: Tightbeam.Delivery
@@ -2988,7 +3023,8 @@ defmodule Tightbeam.Gateway do
                 _ -> nil
               end
 
-            entry -> entry.efforts
+            entry ->
+              entry.efforts
           end
 
         reasoning_capability =
@@ -2996,10 +3032,14 @@ defmodule Tightbeam.Gateway do
             efforts when efforts in [nil, []] ->
               reason =
                 cond do
-                  is_nil(runtime_model) -> "current model is unknown"
+                  is_nil(runtime_model) ->
+                    "current model is unknown"
+
                   is_nil(efforts) and Tightbeam.FeatureFlags.known_models?() ->
                     "current model effort tiers are unknown"
-                  true -> "current model has no effort tiers"
+
+                  true ->
+                    "current model has no effort tiers"
                 end
 
               unsupported.(reason)
@@ -5133,7 +5173,10 @@ defmodule Tightbeam.Gateway do
         disabled_turn_route(session, "Antigravity #{profile} turns are unavailable.")
 
       false ->
-        disabled_turn_route(session, "Antigravity requires a configured runtime and native profile.")
+        disabled_turn_route(
+          session,
+          "Antigravity requires a configured runtime and native profile."
+        )
     end
   end
 
