@@ -7120,10 +7120,7 @@ defmodule Tightbeam.Wakes do
 
   defp prompt_eligibility_sql do
     """
-    digest=0 AND COALESCE(deliveryRule,'')<>'turn-boundary-digest r1'
-    AND #{RetiredEffortWakes.retired_prompt_sql(:exclude)}
-    AND (conditionKind IS NULL OR firedAt IS NOT NULL)
-    AND (waitMode IS NULL OR recognitionAt IS NOT NULL)
+    #{WakeStore.prompt_eligibility_sql("wakes")}
     AND (originatingTurnSeq IS NULL OR EXISTS (
       SELECT 1 FROM turns origin_turn WHERE origin_turn.seq=wakes.originatingTurnSeq
         AND origin_turn.status IN ('delivered','canceled','failed','failed_unknown')
