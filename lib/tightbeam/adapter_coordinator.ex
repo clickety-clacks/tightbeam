@@ -202,6 +202,11 @@ defmodule Tightbeam.AdapterCoordinator do
   @spec ready?(GenServer.server(), adapter_key()) :: boolean()
   def ready?(server \\ __MODULE__, key), do: GenServer.call(server, {:ready?, key})
 
+  @doc "Return only an already-ready adapter; never starts or waits for one."
+  @spec ready_adapter(GenServer.server(), adapter_key()) :: checkout()
+  def ready_adapter(server \\ __MODULE__, key),
+    do: GenServer.call(server, {:ready_adapter, key})
+
   @doc "The canonical key string `<harness>:<preset>@<host>`, exactly as /version renders it."
   @spec key_name(adapter_key()) :: String.t()
   def key_name({harness, archetype, host}), do: "#{harness}:#{archetype}@#{host}"
@@ -477,6 +482,31 @@ defmodule Tightbeam.AdapterCoordinator do
 
   def handle_call({:ready?, key}, _from, state) do
     {:reply, match?(%{ready: true}, state.adapters[key]), state}
+  end
+
+  def handle_call({:ready_adapter, key}, _from, state) do
+    park_error = parent_park_error(key, state.db)
+    entry = Map.get(state.adapters, key, fresh_entry())
+
+    result =
+      cond do
+        park_error ->
+          park_error
+
+        entry.circuit == :open ->
+          {:error, degraded(entry)}
+
+        Tightbeam.HarnessProcess.fenced?(state.db, key) ->
+          {:error, {:park_fenced, key_name(key)}}
+
+        ready_entry?(entry) ->
+          checkout(entry)
+
+        true ->
+          {:error, :adapter_not_ready}
+      end
+
+    {:reply, result, state}
   end
 
   def handle_call({:last_failure, key, generation}, _from, state) do

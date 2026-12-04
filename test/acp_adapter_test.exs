@@ -97,6 +97,255 @@ defmodule Tightbeam.Acp.AdapterTest do
              Adapter.current_model(adapter, "sess-1")
   end
 
+  test "session/new exposes Claude switchable variants before any model prompt" do
+    {adapter, capture_path} =
+      start_adapter(harness: :claude, fail_mode: "claude-switchable-variants")
+
+    assert {:ok, "sess-1"} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+    assert {:ok, offered} = Adapter.switchable_models(adapter, "sess-1")
+
+    assert Enum.map(offered, &Model.to_ref/1) == [
+             "claude-opus-5-5",
+             "claude-fable-5[1m]"
+           ]
+
+    assert {:ok, ["claude-opus-5-5", "claude-fable-5[1m]"]} =
+             Adapter.advertised_model_ids(adapter, "sess-1")
+
+    assert {:error, :session_not_initialized} =
+             Adapter.switchable_models(adapter, "unrelated-session")
+
+    assert {:error, :session_not_initialized} =
+             Adapter.advertised_model_ids(adapter, "unrelated-session")
+
+    requests = captured_requests(capture_path)
+    assert Enum.any?(requests, &(&1["method"] == "session/new"))
+    refute Enum.any?(requests, &(&1["method"] == "session/prompt"))
+  end
+
+  test "session/new exposes Codex switchable variants before any model prompt" do
+    {adapter, capture_path} =
+      start_adapter(harness: :codex, fail_mode: "codex-switchable-variants")
+
+    assert {:ok, "sess-1"} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+    assert {:ok, offered} = Adapter.switchable_models(adapter, "sess-1")
+
+    assert Enum.map(offered, &Model.to_ref/1) == ["gpt-5.6-sol", "gpt-5.6-terra"]
+
+    assert {:ok, ["gpt-5.6-sol", "gpt-5.6-terra"]} =
+             Adapter.advertised_model_ids(adapter, "sess-1")
+
+    refute Enum.any?(captured_requests(capture_path), &(&1["method"] == "session/prompt"))
+  end
+
+  test "discovery preserves an exact opaque Codex ID without model-switch parsing" do
+    {adapter, _capture_path} =
+      start_adapter(harness: :codex, fail_mode: "review-codex-id")
+
+    assert {:ok, sid} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+    assert {:ok, ["o3"]} = Adapter.advertised_model_ids(adapter, sid)
+    assert {:error, :model_capability_unavailable} = Adapter.switchable_models(adapter, sid)
+  end
+
+  test "a complete opaque model notification clears withdrawn canonical choices" do
+    {adapter, _capture_path} =
+      start_adapter(harness: :codex, fail_mode: "codex-switchable-variants")
+
+    assert {:ok, sid} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+    assert {:ok, ["gpt-5.6-sol", "gpt-5.6-terra"]} =
+             Adapter.advertised_model_ids(adapter, sid)
+    assert {:ok, [_ | _]} = Adapter.switchable_models(adapter, sid)
+
+    send(
+      adapter,
+      {:acp_notification, "session/update",
+       %{
+         "sessionId" => sid,
+         "update" => %{
+           "sessionUpdate" => "config_option_update",
+           "configOptions" => [
+             %{"id" => "model", "options" => [%{"value" => "o3"}]}
+           ]
+         }
+       }}
+    )
+
+    assert {:ok, ["o3"]} = Adapter.advertised_model_ids(adapter, sid)
+    assert {:error, :model_capability_unavailable} = Adapter.switchable_models(adapter, sid)
+  end
+
+  test "discovery does not infer a Claude model ID from descriptive prose" do
+    {adapter, _capture_path} = start_adapter(harness: :claude, fail_mode: "review-label")
+
+    assert {:ok, sid} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+    assert {:ok, ["smart"]} = Adapter.advertised_model_ids(adapter, sid)
+
+    refute "claude-for-2" in (case Adapter.advertised_model_ids(adapter, sid) do
+                                {:ok, ids} -> ids
+                                _ -> []
+                              end)
+  end
+
+  test "discovery keeps exact IDs from grouped Codex model options" do
+    {adapter, capture_path} = start_adapter(harness: :codex, fail_mode: "review-grouped")
+
+    assert {:ok, sid} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+    assert {:ok, ["o3", "gpt-fixture[1m]"]} = Adapter.advertised_model_ids(adapter, sid)
+    refute Enum.any?(captured_requests(capture_path), &(&1["method"] == "session/prompt"))
+  end
+
+  test "advertised IDs follow complete set-config replies through the adapter worker" do
+    {adapter, capture_path} = start_adapter(harness: :codex, fail_mode: "review-edited-options")
+
+    assert {:ok, sid} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+    assert {:ok, ["gpt-new", "withdrawn"]} = Adapter.advertised_model_ids(adapter, sid)
+    assert {:ok, canonical_before} = Adapter.switchable_models(adapter, sid)
+    assert Enum.map(canonical_before, &Model.to_ref/1) == ["gpt-new"]
+
+    assert :ok = Adapter.apply_model(adapter, sid, Model.new("gpt-new"))
+    assert {:ok, []} = Adapter.advertised_model_ids(adapter, sid)
+    assert {:ok, []} = Adapter.switchable_models(adapter, sid)
+
+    assert Enum.any?(captured_requests(capture_path), fn request ->
+             request["method"] == "session/set_config_option" and
+               request["configId"] == "model" and request["value"] == "gpt-new"
+           end)
+
+    refute Enum.any?(captured_requests(capture_path), &(&1["method"] == "session/prompt"))
+  end
+
+  test "partial set-config replies preserve the last complete advertised ID list" do
+    {adapter, _capture_path} = start_adapter(harness: :codex, fail_mode: "review-partial-config")
+
+    assert {:ok, sid} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+    assert {:ok, ["gpt-new", "withdrawn"]} = Adapter.advertised_model_ids(adapter, sid)
+    assert {:ok, canonical_before} = Adapter.switchable_models(adapter, sid)
+    assert Enum.map(canonical_before, &Model.to_ref/1) == ["gpt-new"]
+
+    assert :ok = Adapter.apply_model(adapter, sid, Model.new("gpt-new"))
+    assert {:ok, ["gpt-new", "withdrawn"]} = Adapter.advertised_model_ids(adapter, sid)
+    assert {:ok, ^canonical_before} = Adapter.switchable_models(adapter, sid)
+  end
+
+  test "switchable models distinguish a missing advertisement from an explicit empty list" do
+    for fail_mode <- [
+          "no-config-options-advertisement",
+          "missing-model-option-advertisement",
+          "empty-model-advertisement"
+        ] do
+      {adapter, _capture_path} = start_adapter(fail_mode: fail_mode)
+      assert {:ok, "sess-1"} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+
+      case fail_mode do
+        "empty-model-advertisement" ->
+          assert {:ok, []} = Adapter.switchable_models(adapter, "sess-1")
+          assert {:ok, []} = Adapter.advertised_model_ids(adapter, "sess-1")
+
+        _ ->
+          assert {:error, :model_capability_unavailable} =
+                   Adapter.switchable_models(adapter, "sess-1")
+
+          assert {:error, :model_capability_unavailable} =
+                   Adapter.advertised_model_ids(adapter, "sess-1")
+      end
+    end
+  end
+
+  test "notifications do not expose an uninitialized session advertisement" do
+    {adapter, _capture_path} = start_adapter(harness: :codex)
+    assert {:ok, _sid} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+
+    options = [%{"id" => "model", "options" => [%{"value" => "gpt-from-notification"}]}]
+
+    send(
+      adapter,
+      {:acp_notification, "session/update",
+       %{
+         "sessionId" => "uninitialized-sid",
+         "update" => %{
+           "sessionUpdate" => "config_option_update",
+           "configOptions" => options
+         }
+       }}
+    )
+
+    refute Adapter.knows_session?(adapter, "uninitialized-sid")
+
+    assert {:error, :session_not_initialized} =
+             Adapter.switchable_models(adapter, "uninitialized-sid")
+
+    assert {:error, :session_not_initialized} =
+             Adapter.advertised_model_ids(adapter, "uninitialized-sid")
+  end
+
+  test "an incomplete model notification does not replace the initialization advertisement" do
+    {adapter, _capture_path} =
+      start_adapter(harness: :claude, fail_mode: "claude-switchable-variants")
+
+    assert {:ok, "sess-1"} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+
+    send(
+      adapter,
+      {:acp_notification, "session/update",
+       %{
+         "sessionId" => "sess-1",
+         "update" => %{
+           "sessionUpdate" => "config_option_update",
+           "configOptions" => [%{"id" => "effort", "options" => [%{"value" => "high"}]}]
+         }
+       }}
+    )
+
+    assert {:ok, ["claude-opus-5-5", "claude-fable-5[1m]"]} =
+             Adapter.advertised_model_ids(adapter, "sess-1")
+
+    assert {:ok, canonical_models} = Adapter.switchable_models(adapter, "sess-1")
+
+    assert Enum.map(canonical_models, &Model.to_ref/1) ==
+             ["claude-opus-5-5", "claude-fable-5[1m]"]
+  end
+
+  test "an explicit empty model notification wins over session initialization" do
+    {adapter, _capture_path} =
+      start_adapter(harness: :claude, fail_mode: "claude-switchable-variants")
+
+    owner = self()
+
+    :sys.replace_state(adapter, fn state ->
+      %{
+        state
+        | on_guidance: fn _, _ ->
+            send(owner, {:at_guidance, self()})
+
+            receive do
+              :resume_review -> :ok
+            end
+          end
+      }
+    end)
+
+    create = Task.async(fn -> Adapter.new_session(adapter, nil, "/tmp", [], "guidance") end)
+    assert_receive {:at_guidance, worker}
+
+    send(
+      adapter,
+      {:acp_notification, "session/update",
+       %{
+         "sessionId" => "sess-1",
+         "update" => %{
+           "sessionUpdate" => "config_option_update",
+           "configOptions" => [%{"id" => "model", "options" => []}]
+         }
+       }}
+    )
+
+    assert :sys.get_state(adapter).switchable_models["sess-1"] == []
+    send(worker, :resume_review)
+    assert {:ok, "sess-1"} = Task.await(create)
+    assert {:ok, []} = Adapter.switchable_models(adapter, "sess-1")
+    assert {:ok, []} = Adapter.advertised_model_ids(adapter, "sess-1")
+  end
+
   # Effort is never rendered into the model value: it is a separate config
   # option, so an effort-bearing selection sends a BARE family as the model.
   test "the model value the harness receives never carries our effort" do
@@ -295,28 +544,61 @@ defmodule Tightbeam.Acp.AdapterTest do
         return { value, name: value };
     }
   };
-  const configOptions = (sid) => ({ configOptions: [
-    ...(failMode.startsWith("fast-") ? [{
-      id: failMode === "fast-live-codex" ? "fast-mode" : "fast",
-      name: "Fast mode",
-      type: failMode === "fast-live-codex" ? "boolean" : "select",
-      currentValue: Object.hasOwn(fastValues, sid)
-        ? fastValues[sid]
-        : (failMode === "fast-live-codex" ? false : "off"),
-      options: failMode === "fast-live-codex"
-        ? [{ value: true, name: "On" }, { value: false, name: "Off" }]
-        : [{ value: "on", name: "On" }, { value: "off", name: "Off" }]
-    }] : []),
-    {
-      id: "model",
-      currentValue: models[sid] || (failMode === "cursor-wire-enum" ? "auto-smart[optimize_for=balanced]" : "haiku"),
-      options: failMode === "cursor-wire-enum"
-        ? cursorWireOptions
-        : (offeredModels[sid] || defaultOfferedModels).map(publicModelOption)
-    },
-    { id: "effort", currentValue: efforts[sid] || "default" },
-    { id: "reasoning_effort", currentValue: efforts[sid] || "medium" }
-  ].filter((option) => !(failMode === "no-model-option" && option.id === "model")) });
+  const configOptions = (sid) => {
+    if (failMode === "no-config-options-advertisement") return {};
+
+    const modelOptions = failMode === "fast-review-withdraw"
+      ? (fastValues[sid] === true ? [] : [{value:"o3", name:"Opaque model"}])
+      : failMode === "review-grouped"
+      ? [{ group: "catalog", name: "Models", options: [
+          { value: "o3", name: "Reasoner" },
+          { value: "gpt-fixture[1m]", name: "Long context" }
+        ] }]
+      : failMode === "review-edited-options" || failMode === "review-partial-config"
+        ? (models[sid] === "gpt-new"
+            ? []
+            : [{ value: "gpt-new", name: "Active" }, { value: "withdrawn", name: "Previous" }])
+      : failMode === "review-codex-id"
+        ? [{ value: "o3", name: "o3" }]
+      : failMode === "review-label"
+        ? [{ value: "smart", name: "Smart", description: "Suitable for 2 or more tasks" }]
+        : failMode === "empty-model-advertisement"
+      ? []
+      : failMode === "claude-switchable-variants"
+        ? [
+            { value: "claude-opus-5-5", name: "claude-opus-5-5" },
+            { value: "claude-fable-5[1m]", name: "claude-fable-5[1m]" }
+          ]
+        : failMode === "codex-switchable-variants"
+          ? [
+              { value: "gpt-5.6-sol", name: "gpt-5.6-sol" },
+              { value: "gpt-5.6-terra", name: "gpt-5.6-terra" }
+            ]
+          : failMode === "cursor-wire-enum"
+            ? cursorWireOptions
+            : (offeredModels[sid] || defaultOfferedModels).map(publicModelOption);
+
+    return { configOptions: [
+      ...(failMode.startsWith("fast-") ? [{
+        id: ["fast-live-codex", "fast-review-withdraw"].includes(failMode) ? "fast-mode" : "fast",
+        name: "Fast mode",
+        type: ["fast-live-codex", "fast-review-withdraw"].includes(failMode) ? "boolean" : "select",
+        currentValue: Object.hasOwn(fastValues, sid)
+          ? fastValues[sid]
+          : (["fast-live-codex", "fast-review-withdraw"].includes(failMode) ? false : "off"),
+        options: ["fast-live-codex", "fast-review-withdraw"].includes(failMode)
+          ? [{ value: true, name: "On" }, { value: false, name: "Off" }]
+          : [{ value: "on", name: "On" }, { value: "off", name: "Off" }]
+      }] : []),
+      ...(["missing-model-option-advertisement", "no-model-option"].includes(failMode) ? [] : [{
+        id: "model",
+        currentValue: models[sid] || (failMode === "cursor-wire-enum" ? "auto-smart[optimize_for=balanced]" : "haiku"),
+        options: modelOptions
+      }]),
+      { id: "effort", currentValue: efforts[sid] || "default" },
+      { id: "reasoning_effort", currentValue: efforts[sid] || "medium" }
+    ] };
+  };
   const capture = (m) => fs.appendFileSync(capturePath, JSON.stringify({ method: m.method, clientCapabilities: m.params.clientCapabilities, mcpServers: m.params.mcpServers, modeId: m.params.modeId, configId: m.params.configId, value: m.params.value, cwd: m.params.cwd, sessionId: m.params.sessionId, prompt: m.params.prompt, meta: m.params._meta }) + "\n");
   let pendingPrompt = null;
   let permissionSession = null;
@@ -579,6 +861,16 @@ defmodule Tightbeam.Acp.AdapterTest do
           efforts[m.params.sessionId] = m.params.value;
           return send({ id: m.id, result: configOptions(m.params.sessionId) });
         }
+
+        if ((failMode === "review-edited-options" || failMode === "review-partial-config") &&
+            m.params.configId === "model") {
+          models[m.params.sessionId] = m.params.value;
+          const result = failMode === "review-partial-config"
+            ? { configOptions: [{ id: "effort", currentValue: "medium" }] }
+            : configOptions(m.params.sessionId);
+          return send({ id: m.id, result });
+        }
+
         if (m.params.configId === "model") models[m.params.sessionId] = m.params.value;
         if (m.params.configId === "effort" || m.params.configId === "reasoning_effort") efforts[m.params.sessionId] = m.params.value;
         if (m.params.configId === "fast" || m.params.configId === "fast-mode") fastValues[m.params.sessionId] = m.params.value;
@@ -5560,7 +5852,7 @@ defmodule Tightbeam.Acp.AdapterTest do
     assert status =~ "harness: :missing_harness"
 
     assert status =~
-             "redacted: [:chunks, :preset, :config_options, :switchable_models, :callbacks]"
+             "redacted: [:chunks, :preset, :config_options, :switchable_models, :advertised_model_ids, :callbacks]"
 
     formatted =
       Adapter.format_status(%{
@@ -5796,6 +6088,36 @@ defmodule Tightbeam.Acp.AdapterTest do
 
       assert log =~ "running-model report failed"
       assert Adapter.knows_session?(adapter, "sess-1")
+    end
+    test "review complete Fast reply withdrawing the current model advertisement" do
+      {adapter, capture} = start_adapter(harness: :codex, fail_mode: "fast-review-withdraw")
+      assert {:ok, sid} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+      assert {:ok, ["o3"]} = Adapter.advertised_model_ids(adapter, sid)
+      assert {:ok, %{fast: "on"}} = Adapter.apply_fast(adapter, sid, "on")
+
+      assert %{"options" => []} =
+               Enum.find(:sys.get_state(adapter).config_options[sid], &(&1["id"] == "model"))
+
+      assert Enum.any?(
+               captured_requests(capture),
+               &(&1["method"] == "session/set_config_option" and &1["configId"] == "fast-mode")
+             )
+
+      assert {:ok, []} = Adapter.advertised_model_ids(adapter, sid)
+      assert {:ok, []} = Adapter.switchable_models(adapter, sid)
+    end
+
+    test "review ordinary switchable model projection preserves the predecessor's group handling" do
+      {adapter, _capture} = start_adapter(harness: :codex, fail_mode: "review-grouped")
+      assert {:ok, sid} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+      assert {:ok, ["o3", "gpt-fixture[1m]"]} = Adapter.advertised_model_ids(adapter, sid)
+      assert {:error, :model_capability_unavailable} = Adapter.switchable_models(adapter, sid)
+    end
+
+    test "review configured initialization observes the final complete advertisement" do
+      {adapter, _capture} = start_adapter(harness: :codex, fail_mode: "review-edited-options")
+      assert {:ok, sid} = Adapter.new_session(adapter, Model.new("gpt-new"), "/tmp", [], "guidance")
+      assert {:ok, []} = Adapter.advertised_model_ids(adapter, sid)
     end
   end
 end
