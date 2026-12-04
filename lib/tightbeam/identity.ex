@@ -219,6 +219,109 @@ defmodule Tightbeam.Identity do
   @spec init!(String.t()) :: :initialized | :noop
   def init!(base_dir), do: init_with_seed!(base_dir, :neutral)
 
+  @doc false
+  def remove_obsolete_briefing_placeholder!(base_dir) do
+    dir = identity_dir(base_dir)
+    live = current_live_revision!(base_dir)
+
+    obsolete_paths =
+      Enum.filter(
+        [
+          "rules/harklight-decision-request-briefing.toml",
+          "rules/briefings.toml",
+          "kungfu/harklight-decision-briefings/rules/briefings.toml"
+        ],
+        fn path ->
+          tree_entry(dir, live, path) &&
+            obsolete_briefing_placeholder?(git_show_bytes!(dir, live, path))
+        end
+      )
+
+    if obsolete_paths != [] and
+         git_output!(dir, ["rev-parse", "main"]) == live and
+         git_output!(dir, ["branch", "--show-current"]) == "main" and
+         git_output!(dir, ["status", "--porcelain"]) == "" do
+      receipt_paths =
+        for name <- learned_bundle_names(dir),
+            receipt = read_receipt!(dir, "main", name),
+            Enum.any?(obsolete_paths, &(&1 in receipt.paths)),
+            do: receipt_path(name)
+
+      paths = obsolete_paths ++ receipt_paths
+
+      fingerprint =
+        try do
+          Enum.each(obsolete_paths, fn path ->
+            File.rm!(Path.join(dir, path))
+            remove_path_from_receipts!(dir, path)
+          end)
+
+          fingerprint = validate_candidate_tree!(dir, live)
+          git!(dir, ["add", "--" | paths])
+
+          git!(
+            dir,
+            ["commit", "-m", "identity: remove obsolete briefing placeholder", "--" | paths],
+            "tightbeam"
+          )
+
+          fingerprint
+        rescue
+          error ->
+            git!(dir, ["restore", "--staged", "--worktree", "--" | paths])
+            reraise error, __STACKTRACE__
+        end
+
+      candidate = candidate_result(dir, live, fingerprint)
+      {:ok, _revision} = publish_live!(base_dir, candidate)
+    end
+
+    :ok
+  end
+
+  defp obsolete_briefing_placeholder?(bytes) do
+    with {:ok, %{"rule" => [%{"notice" => %{"prompt" => prompt}} = rule]} = document}
+         when map_size(document) == 1 and is_binary(prompt) <- Toml.decode(bytes) do
+      prompt_hash = Base.encode16(:crypto.hash(:sha256, prompt), case: :lower)
+      # Compare the entire decoded rule. Keep only the historical prompt digest
+      # in production so the retired text does not ship with the cleanup.
+      rule = put_in(rule, ["notice", "prompt"], prompt_hash)
+
+      notice = %{
+        "name" => "harklight-decision-request-briefing",
+        "verb" => "condition",
+        "edges" => ["row-commit"],
+        "effect" => "notice",
+        "text" => "send a filed decision request to its configured briefing consumer",
+        "deny_when" => [
+          %{"fact" => "condition_fact.kind", "op" => "eq", "value" => "decision-request-filed"},
+          %{
+            "fact" => "decision_request.addressed_principal",
+            "op" => "eq",
+            "value" => "user:CONFIGURE_OWNER_ID"
+          },
+          %{"fact" => "condition_fact.matches", "op" => "eq", "value" => true}
+        ],
+        "notice" => %{
+          "target_role" => "CONFIGURE_DECISION_BRIEFING_ROLE",
+          "prompt" => "1c98e1da0fbe16f1d8dbaeb90e3887bf2e238d4e90095910a8d30a3b818e3dd1"
+        }
+      }
+
+      seed =
+        notice
+        |> Map.put("archetypes", ["*"])
+        |> put_in(
+          ["notice", "prompt"],
+          "6e3f065fc47f33a050722181625c0b7f2fa3a25bbe62e16c5862ee86313ef63e"
+        )
+
+      rule === notice or rule === Map.put(notice, "archetypes", ["*"]) or rule === seed
+    else
+      _ -> false
+    end
+  end
+
   defp init_with_seed!(base_dir, seed) do
     identity_dir = identity_dir(base_dir)
 

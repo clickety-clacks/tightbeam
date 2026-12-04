@@ -103,6 +103,9 @@ defmodule Tightbeam.NoticeTransition do
     do:
       "UPDATE wakes SET state='pending',firedAt=COALESCE(firedAt,?2) WHERE wakeId=?1 AND state IN ('pending','fired')"
 
+  defp statement(:stage_for_batch_with_assignment_item),
+    do: statement(:stage_for_batch) <> assignment_item_returning()
+
   defp statement(:consume_internal),
     do:
       "UPDATE wakes SET state='fired',firedAt=?2 WHERE wakeId=?1 AND state='pending' AND consumer!='prompt'"
@@ -128,6 +131,9 @@ defmodule Tightbeam.NoticeTransition do
             ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46)
     """
   end
+
+  defp statement(:create_source_with_assignment_item),
+    do: statement(:create_source) <> assignment_item_returning()
 
   defp statement(:create_retry) do
     """
@@ -279,4 +285,7 @@ defmodule Tightbeam.NoticeTransition do
     SELECT ?2,'pending',?3,#{columns} FROM wakes WHERE wakeId=?1
     """
   end
+
+  defp assignment_item_returning,
+    do: " RETURNING (SELECT a.workItemId FROM assignments a WHERE a.id=wakes.assignmentId)"
 end
