@@ -4209,12 +4209,19 @@ defmodule Tightbeam.Wakes do
   end
 
   defp insert_retry_wake_in_txn(txn, wake, prompt, retry_wake_id, due_at, created_at) do
+    compact? = Tightbeam.FeatureFlags.compact_wake_writes?()
+
+    inline_prompt =
+      if compact?,
+        do: "This wake requires a Tightbeam release that reads linked wake messages.",
+        else: prompt
+
     NoticeTransition.apply_in_txn(txn, :create_retry, [
       retry_wake_id,
       wake.session_key,
       wake.target_role,
       wake.origin,
-      prompt,
+      inline_prompt,
       due_at,
       created_at,
       wake.reresolve,
@@ -4230,6 +4237,8 @@ defmodule Tightbeam.Wakes do
       wake.delivery_rule,
       if(wake.summon, do: 1, else: 0)
     ])
+
+    if compact?, do: WakeMessages.link_retry_in_txn(txn, wake.wake_id, retry_wake_id, prompt)
 
     Tightbeam.QueuedMessageSuppression.copy_replacement_request_in_txn(
       txn,

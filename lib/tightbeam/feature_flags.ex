@@ -63,6 +63,8 @@ defmodule Tightbeam.FeatureFlags do
     {"holder-prod-quiet-minutes", :holder_prod_quiet_minutes,
      "TIGHTBEAM_HOLDER_PROD_QUIET_MINUTES", 30, :data, :quiet_minutes},
     {"TIGHTBEAM_FOLLOW_UP_DATA_ROWS", :follow_up_data_rows, "TIGHTBEAM_FOLLOW_UP_DATA_ROWS",
+     false, :data, :boolean},
+    {"TIGHTBEAM_COMPACT_WAKE_WRITES", :compact_wake_writes, "TIGHTBEAM_COMPACT_WAKE_WRITES",
      false, :data, :boolean}
   ]
   @settings @early_startup ++
@@ -196,6 +198,10 @@ defmodule Tightbeam.FeatureFlags do
   """
   @spec follow_up_data_rows?() :: boolean()
   def follow_up_data_rows?, do: read(:follow_up_data_rows) == true
+
+  @doc "Whether ordinary prompt retries write linked payloads."
+  @spec compact_wake_writes?() :: boolean()
+  def compact_wake_writes?, do: read(:compact_wake_writes) == true
 
   @doc "Whether consumers may use the shipped advisory model metadata."
   def known_models?, do: Tightbeam.KnownModels.Lookup.enabled?()
