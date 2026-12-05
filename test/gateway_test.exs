@@ -52,7 +52,9 @@ defmodule Tightbeam.GatewayTest do
       expected ++
         ~w(ask answer return read-marker-set read-marker-clear artifact-content-fetch workspace-cleanup)
 
-    expected = expected ++ ~w(artifact-content-capacity artifact-content-promote artifact-content-tombstone)
+    expected =
+      expected ++
+        ~w(artifact-content-capacity artifact-content-promote artifact-content-tombstone)
 
     expected =
       expected ++
@@ -431,6 +433,9 @@ defmodule Tightbeam.GatewayTest do
 
     def handle_call({:current_model_label, _sid}, _from, state), do: {:reply, nil, state}
 
+    def handle_call({:switchable_models, _sid}, _from, state),
+      do: {:reply, {:error, :model_capability_unavailable}, state}
+
     def handle_call({:knows_session?, sid}, _from, {_parent, models} = state),
       do: {:reply, Map.has_key?(models, sid), state}
 
@@ -470,6 +475,9 @@ defmodule Tightbeam.GatewayTest do
     def init(parent), do: {:ok, parent}
 
     def handle_call({:knows_session?, _sid}, _from, parent), do: {:reply, false, parent}
+
+    def handle_call({:switchable_models, _sid}, _from, parent),
+      do: {:reply, {:error, :model_capability_unavailable}, parent}
 
     def handle_call({:new_candidate_session, _model, _cwd, _mcp, _guidance}, _from, parent) do
       send(parent, :candidate_prepare_attempted)
@@ -531,6 +539,24 @@ defmodule Tightbeam.GatewayTest do
     def start_link({parent, opts}), do: GenServer.start_link(__MODULE__, {parent, opts})
     def init(state), do: {:ok, state}
 
+    def handle_call({:new_session, _model, _cwd, _mcp, _guidance}, _from, {parent, opts} = state) do
+      send(parent, :discovery_session_new)
+
+      case Keyword.get(opts, :on_new_session) do
+        callback when is_function(callback, 0) -> callback.()
+        _ -> :ok
+      end
+
+      {:reply, Keyword.get(opts, :new_session_result, {:ok, "review-created"}), state}
+    end
+
+    def handle_call(
+          {:new_session, model, cwd, mcp, guidance, _request_timeout},
+          from,
+          state
+        ),
+        do: handle_call({:new_session, model, cwd, mcp, guidance}, from, state)
+
     def handle_call({:knows_session?, sid}, _from, {parent, opts} = state) do
       send(parent, {:tune_residency_checked, sid})
       {:reply, Keyword.get(opts, :resident, true), state}
@@ -564,6 +590,25 @@ defmodule Tightbeam.GatewayTest do
 
     def handle_call({:fast_status, _sid}, _from, state),
       do: {:reply, {:error, :fast_unsupported}, state}
+
+    def handle_call({:switchable_models, sid}, _from, {parent, opts} = state) do
+      send(parent, {:switchable_models_read, sid})
+
+      {:reply, Keyword.get(opts, :switchable_models, {:error, :model_capability_unavailable}),
+       state}
+    end
+
+    def handle_call({:advertised_model_ids, sid}, _from, {parent, opts} = state) do
+      send(parent, {:advertised_model_ids_read, sid})
+
+      {:reply, Keyword.get(opts, :advertised_model_ids, {:error, :model_capability_unavailable}),
+       state}
+    end
+
+    def handle_call({:prompt, _sid, _prompt, _opts}, _from, {parent, _adapter_opts} = state) do
+      send(parent, :discovery_prompt)
+      {:reply, {:error, :unexpected_discovery_prompt}, state}
+    end
 
     def handle_call(
           {:switch_model_session, sid, model, cwd, mcp_servers, guidance},
@@ -4869,7 +4914,8 @@ defmodule Tightbeam.GatewayTest do
     assert_receive {:candidate_created, _sid, %Model{family: "claude-opus-5-5"}}
   end
 
-  test "effort reporting uses exact advisory metadata only when the runtime entry is absent", ctx do
+  test "effort reporting uses exact advisory metadata only when the runtime entry is absent",
+       ctx do
     previous = Application.fetch_env(:tightbeam, :known_models)
     Application.put_env(:tightbeam, :known_models, true)
 
@@ -4895,6 +4941,7 @@ defmodule Tightbeam.GatewayTest do
     assert Enum.map(options, & &1.value) == ["low", "medium", "high", "xhigh", "max"]
 
     put_host_catalog("testhost", "claude", [{"claude-haiku-5-5", ["low"]}])
+
     assert %{options: [%{value: "low"}]} =
              Gateway.session_status("k1", ctx.db).capabilities.setReasoning
   end
@@ -4992,7 +5039,8 @@ defmodule Tightbeam.GatewayTest do
     refute message =~ "for codex on host testhost: {:unavailable,"
   end
 
-  test "Claude spawn checks the harness credential when the subscription catalog is absent", ctx do
+  test "Claude spawn checks the harness credential when the subscription catalog is absent",
+       ctx do
     base_dir = role_test_base("claude-no-subscription-catalog")
     Archetypes.load!(base_dir)
     owner = self()
@@ -7267,7 +7315,8 @@ defmodule Tightbeam.GatewayTest do
     assert codex =~ "switching between accounts"
     refute Map.has_key?(call.("set", %{value: "on"}), :warnings)
 
-    assert %{value: %{"claude" => "off"}} = disabled =
+    assert %{value: %{"claude" => "off"}} =
+             disabled =
              call.("set", %{value: "off", harness: "claude"})
 
     refute Map.has_key?(disabled, :warnings)
@@ -10258,7 +10307,11 @@ defmodule Tightbeam.GatewayTest do
         end)
       end)
 
-      Application.put_env(:tightbeam, :antigravity_cli, Path.join(ctx.cred_base, "unavailable-agy"))
+      Application.put_env(
+        :tightbeam,
+        :antigravity_cli,
+        Path.join(ctx.cred_base, "unavailable-agy")
+      )
 
       Application.put_env(
         :tightbeam,
@@ -10926,12 +10979,852 @@ defmodule Tightbeam.GatewayTest do
     assert status.display.modelFamily == nil
     assert status.display.modelContext == nil
     assert status.display.reasoningLevel == nil
+    assert status.switchableModels == %{status: "not_initialized", ids: []}
 
     assert status.configuredProjection == %{
              model: configured.family,
              context: configured.context,
              effort: configured.effort
            }
+  end
+
+  test "discovery reads exact IDs through one already-ready adapter", ctx do
+    Archetypes.load!(role_test_base("session-status-switchable-models"))
+    Org.append_pointer(ctx.db, "k1", "switchable-session", "created")
+
+    adapter =
+      start_supervised!(
+        {TuneAdapterStub,
+         {self(),
+          resident: true, advertised_model_ids: {:ok, ["claude-opus-5-5", "claude-opus-5-5[1m]"]}}}
+      )
+
+    start_supervised!({CoordinatorStub, {adapter, self()}})
+
+    status = Gateway.switchable_model_status("k1", ctx.db, %{})
+
+    assert status == %{
+             status: "available",
+             ids: ["claude-opus-5-5", "claude-opus-5-5[1m]"]
+           }
+
+    assert_receive {:ready_adapter_key, {:claude, "shared", "testhost"}}
+    assert_receive {:advertised_model_ids_read, "switchable-session"}
+    refute_receive {:adapter_key, _key}
+
+    :sys.replace_state(adapter, fn {parent, opts} ->
+      {parent, Keyword.put(opts, :advertised_model_ids, {:ok, []})}
+    end)
+
+    assert Gateway.switchable_model_status("k1", ctx.db, %{}) == %{
+             status: "empty",
+             ids: []
+           }
+
+    :sys.replace_state(adapter, fn {parent, opts} ->
+      {parent, Keyword.put(opts, :advertised_model_ids, {:error, :model_capability_unavailable})}
+    end)
+
+    assert Gateway.switchable_model_status("k1", ctx.db, %{}) == %{
+             status: "unsupported",
+             ids: []
+           }
+
+    :sys.replace_state(adapter, fn {parent, opts} ->
+      {parent, Keyword.put(opts, :advertised_model_ids, {:error, :session_not_initialized})}
+    end)
+
+    assert Gateway.switchable_model_status("k1", ctx.db, %{}) == %{
+             status: "not_initialized",
+             ids: []
+           }
+  end
+
+  test "legacy session status keeps canonical switchable model refs", ctx do
+    Archetypes.load!(role_test_base("session-status-canonical-switchable-models"))
+    Org.append_pointer(ctx.db, "k1", "switchable-session", "created")
+
+    adapter =
+      start_supervised!(
+        {TuneAdapterStub,
+         {self(),
+          resident: true,
+          switchable_models:
+            {:ok,
+             [
+               Model.new("claude-opus-5-5"),
+               Model.new("claude-opus-5-5", context: "1m")
+             ]}}}
+      )
+
+    start_supervised!({CoordinatorStub, {adapter, self()}})
+
+    status = Gateway.session_status("k1", ctx.db)
+
+    assert status.switchableModels == %{
+             status: "available",
+             ids: ["claude-opus-5-5", "claude-opus-5-5[1m]"]
+           }
+
+    assert_receive {:switchable_models_read, "switchable-session"}
+  end
+
+  test "flag-off canonical status preserves a nonresident session as not initialized", ctx do
+    Archetypes.load!(role_test_base("session-status-nonresident-switchable-models"))
+    Org.append_pointer(ctx.db, "k1", "not-resident-switchable-session", "created")
+
+    adapter =
+      start_supervised!(
+        {TuneAdapterStub,
+         {self(), resident: false, switchable_models: {:error, :session_not_initialized}}}
+      )
+
+    start_supervised!({CoordinatorStub, {adapter, self()}})
+
+    assert Gateway.switchable_model_status("k1", ctx.db, %{}) == %{
+             status: "not_initialized",
+             ids: []
+           }
+
+    status = Gateway.session_status("k1", ctx.db)
+
+    assert status.switchableModels == %{status: "not_initialized", ids: []}
+    assert_receive {:ready_adapter_key, {:claude, "shared", "testhost"}}
+    assert_receive {:tune_residency_checked, "not-resident-switchable-session"}
+    refute_receive {:switchable_models_read, "not-resident-switchable-session"}
+  end
+
+  test "flag-off switchable model readers preserve adapter residency errors", ctx do
+    Archetypes.load!(role_test_base("session-status-switchable-residency-error"))
+    Org.append_pointer(ctx.db, "k1", "residency-error-switchable-session", "created")
+
+    adapter_error = {:error, {:adapter_unavailable, :deliberate}}
+
+    adapter =
+      start_supervised!(
+        {TuneAdapterStub,
+         {self(), resident: adapter_error, switchable_models: {:ok, [Model.new("hidden")]}}}
+      )
+
+    start_supervised!({CoordinatorStub, {adapter, self()}})
+
+    assert Gateway.switchable_model_status("k1", ctx.db, %{}) == %{
+             status: "unavailable",
+             ids: []
+           }
+
+    status = Gateway.session_status("k1", ctx.db)
+    assert status.switchableModels == %{status: "unavailable", ids: []}
+    refute_receive {:switchable_models_read, "residency-error-switchable-session"}
+    refute_receive {:advertised_model_ids_read, "residency-error-switchable-session"}
+  end
+
+  test "named account discovery uses its ready adapter for both switchable model projections",
+       ctx do
+    host = Placement.local_host_name()
+    base = role_test_base("discovery-named-account-ready")
+    learn_engineering_identity!(base)
+    ensure_provider_account_schema!(ctx.db)
+
+    session =
+      Org.create(ctx.db, %{
+        session_key: "named-account-discovery",
+        owner_user_id: "discovery-test-user",
+        display_name: "named-account-discovery",
+        origin: "user:discovery-test-user",
+        archetype: "agentic-engineering.coder",
+        host: host,
+        harness: "claude",
+        provider: "anthropic",
+        model: Model.new("fable")
+      })
+
+    start_lane!(ctx.db, session.session_key)
+
+    account_id =
+      select_named_provider_account!(
+        ctx.db,
+        host,
+        "claude",
+        "anthropic",
+        "Named discovery",
+        0
+      )
+
+    adapter =
+      start_supervised!(
+        {TuneAdapterStub,
+         {self(),
+          resident: true,
+          advertised_model_ids: {:ok, ["claude-opus-5-5", "claude-opus-5-5[1m]"]},
+          switchable_models:
+            {:ok,
+             [
+               Model.new("claude-opus-5-5"),
+               Model.new("claude-opus-5-5", context: "1m")
+             ]}}}
+      )
+
+    start_supervised!(
+      {CoordinatorStub,
+       {fn
+          {:claude, ^account_id, ^host} -> {:ok, adapter, 1}
+          _other -> {:error, :adapter_not_ready}
+        end, self()}}
+    )
+
+    config = account_discovery_config(base, ctx.db)
+
+    assert Gateway.switchable_model_status(session.session_key, ctx.db, config) == %{
+             status: "available",
+             ids: ["claude-opus-5-5", "claude-opus-5-5[1m]"]
+           }
+
+    assert_receive {:ready_adapter_key, {:claude, ^account_id, ^host}}
+    assert_receive :discovery_session_new
+    assert_receive {:advertised_model_ids_read, "review-created"}
+    assert Tightbeam.ProviderAccounts.pointer_account(ctx.db, session.session_key) == account_id
+    refute_receive :discovery_prompt
+
+    status =
+      Gateway.session_status_readers(ctx.db, config).session_status.(session.session_key)
+
+    assert status.switchableModels == %{
+             status: "available",
+             ids: ["claude-opus-5-5", "claude-opus-5-5[1m]"]
+           }
+
+    assert_receive {:ready_adapter_key, {:claude, ^account_id, ^host}}
+    assert_receive {:switchable_models_read, "review-created"}
+    refute_receive {:adapter_key, {:claude, ^account_id, ^host}}
+    refute_receive :discovery_prompt
+  end
+
+  test "ordinary status does not initialize a shared pointer for selected named account", ctx do
+    host = Placement.local_host_name()
+    base = role_test_base("ordinary-status-named-account")
+    learn_engineering_identity!(base)
+    ensure_provider_account_schema!(ctx.db)
+
+    session =
+      Org.create(ctx.db, %{
+        session_key: "ordinary-status-named-account",
+        owner_user_id: "discovery-test-user",
+        display_name: "ordinary-status-named-account",
+        origin: "user:discovery-test-user",
+        archetype: "agentic-engineering.coder",
+        host: host,
+        harness: "claude",
+        provider: "anthropic",
+        model: Model.new("fable")
+      })
+
+    start_lane!(ctx.db, session.session_key)
+
+    assert {:ok, :ok} =
+             Tightbeam.ProviderAccounts.record_existing_shared(
+               ctx.db,
+               host,
+               "anthropic",
+               "claude",
+               "subscription",
+               "signed_in",
+               "ok",
+               System.system_time(:millisecond)
+             )
+
+    shared_account_id = Tightbeam.ProviderAccounts.shared_id(ctx.db, "claude", host)
+
+    named_account_id =
+      select_named_provider_account!(
+        ctx.db,
+        host,
+        "claude",
+        "anthropic",
+        "Named status account",
+        1
+      )
+
+    assert shared_account_id != named_account_id
+
+    assert %{"accountId" => ^named_account_id} =
+             Tightbeam.ProviderAccounts.serving(ctx.db, "claude", host)
+
+    shared_adapter =
+      start_supervised!(
+        {TuneAdapterStub, {self(), resident: true}},
+        id: :ordinary_status_shared_adapter
+      )
+
+    named_adapter =
+      start_supervised!(
+        {TuneAdapterStub,
+         {self(),
+          resident: true,
+          advertised_model_ids: {:ok, ["named-b-only"]},
+          switchable_models: {:ok, [Model.new("named-b-only")]}}},
+        id: :ordinary_status_named_adapter
+      )
+
+    start_supervised!(
+      {CoordinatorStub,
+       {fn
+          {:claude, "shared", ^host} -> {:ok, shared_adapter, 1}
+          {:claude, ^named_account_id, ^host} -> {:ok, named_adapter, 2}
+          _other -> {:error, :adapter_not_ready}
+        end, self()}}
+    )
+
+    config = account_discovery_config(base, ctx.db)
+
+    status =
+      Gateway.session_status_readers(ctx.db, config).session_status.(session.session_key)
+
+    assert status.switchableModels == %{status: "not_initialized", ids: []}
+    assert is_nil(Org.current_pointer(ctx.db, session.session_key))
+    assert is_nil(Tightbeam.ProviderAccounts.pointer_account(ctx.db, session.session_key))
+    refute_receive :discovery_session_new
+    refute_receive :discovery_prompt
+    refute_receive {:adapter_key, {:claude, "shared", ^host}}
+    refute_receive {:ready_adapter_key, {:claude, "shared", ^host}}
+  end
+
+  test "ordinary status binds a selected shared account before either model-list reader", ctx do
+    host = Placement.local_host_name()
+    base = role_test_base("ordinary-status-selected-shared-account")
+    learn_engineering_identity!(base)
+    ensure_provider_account_schema!(ctx.db)
+
+    session =
+      Org.create(ctx.db, %{
+        session_key: "ordinary-status-selected-shared-account",
+        owner_user_id: "discovery-test-user",
+        display_name: "ordinary-status-selected-shared-account",
+        origin: "user:discovery-test-user",
+        archetype: "agentic-engineering.coder",
+        host: host,
+        harness: "claude",
+        provider: "anthropic",
+        model: Model.new("fable")
+      })
+
+    start_lane!(ctx.db, session.session_key)
+
+    assert {:ok, :ok} =
+             Tightbeam.ProviderAccounts.record_existing_shared(
+               ctx.db,
+               host,
+               "anthropic",
+               "claude",
+               "subscription",
+               "signed_in",
+               "ok",
+               System.system_time(:millisecond)
+             )
+
+    shared_account_id = Tightbeam.ProviderAccounts.shared_id(ctx.db, "claude", host)
+
+    assert %{"accountId" => ^shared_account_id, "revision" => 1} =
+             Tightbeam.ProviderAccounts.serving(ctx.db, "claude", host)
+
+    adapter =
+      start_supervised!(
+        {TuneAdapterStub,
+         {self(),
+          resident: true,
+          advertised_model_ids: {:ok, ["shared-account-model"]},
+          switchable_models: {:ok, [Model.new("shared-account-model")]}}}
+      )
+
+    start_supervised!(
+      {CoordinatorStub,
+       {fn
+          {:claude, "shared", ^host} -> {:ok, adapter, 1}
+          _other -> {:error, :adapter_not_ready}
+        end, self()}}
+    )
+
+    config = account_discovery_config(base, ctx.db)
+    assert is_nil(Org.current_pointer(ctx.db, session.session_key))
+
+    status = Gateway.session_status_readers(ctx.db, config).session_status.(session.session_key)
+
+    assert status.switchableModels == %{status: "available", ids: ["shared-account-model"]}
+
+    assert %{harness_session_id: "review-created"} =
+             Org.current_pointer(ctx.db, session.session_key)
+
+    assert Tightbeam.ProviderAccounts.pointer_account(ctx.db, session.session_key) ==
+             shared_account_id
+
+    assert Gateway.switchable_model_status(session.session_key, ctx.db, config) == %{
+             status: "available",
+             ids: ["shared-account-model"]
+           }
+
+    assert_receive :discovery_session_new
+    assert_receive {:switchable_models_read, "review-created"}
+    assert_receive {:advertised_model_ids_read, "review-created"}
+    refute_receive :discovery_prompt
+    refute_receive {:adapter_key, {:claude, ^shared_account_id, ^host}}
+  end
+
+  test "discovery closes a new ACP session if serving account changes before pointer append",
+       ctx do
+    host = Placement.local_host_name()
+    base = role_test_base("discovery-account-change-during-new")
+    learn_engineering_identity!(base)
+    ensure_provider_account_schema!(ctx.db)
+
+    session =
+      Org.create(ctx.db, %{
+        session_key: "discovery-account-change-during-new",
+        owner_user_id: "discovery-test-user",
+        display_name: "discovery-account-change-during-new",
+        origin: "user:discovery-test-user",
+        archetype: "agentic-engineering.coder",
+        host: host,
+        harness: "claude",
+        provider: "anthropic",
+        model: Model.new("fable")
+      })
+
+    start_lane!(ctx.db, session.session_key)
+
+    account_a =
+      select_named_provider_account!(
+        ctx.db,
+        host,
+        "claude",
+        "anthropic",
+        "Named A",
+        0
+      )
+
+    account_b =
+      select_named_provider_account!(
+        ctx.db,
+        host,
+        "claude",
+        "anthropic",
+        "Named B",
+        1
+      )
+
+    assert %{"revision" => selected_b_revision, "accountId" => ^account_b} =
+             Tightbeam.ProviderAccounts.serving(ctx.db, "claude", host)
+
+    assert {:ok, {:ok, selected_a_revision}} =
+             Tightbeam.ProviderAccounts.use_account(ctx.db, account_a, selected_b_revision)
+
+    adapter_a =
+      start_supervised!(
+        {TuneAdapterStub,
+         {self(),
+          resident: true,
+          advertised_model_ids: {:ok, ["named-a-only"]},
+          on_new_session: fn ->
+            {:ok, {:ok, _next_revision}} =
+              Tightbeam.ProviderAccounts.use_account(ctx.db, account_b, selected_a_revision)
+
+            :ok
+          end}},
+        id: :discovery_account_change_a_adapter
+      )
+
+    adapter_b =
+      start_supervised!(
+        {TuneAdapterStub,
+         {self(), resident: true, advertised_model_ids: {:ok, ["named-b-only"]}}},
+        id: :discovery_account_change_b_adapter
+      )
+
+    start_supervised!(
+      {CoordinatorStub,
+       {fn
+          {:claude, ^account_a, ^host} -> {:ok, adapter_a, 1}
+          {:claude, ^account_b, ^host} -> {:ok, adapter_b, 2}
+          _other -> {:error, :adapter_not_ready}
+        end, self()}}
+    )
+
+    config = account_discovery_config(base, ctx.db)
+
+    assert Gateway.switchable_model_status(session.session_key, ctx.db, config) == %{
+             status: "unavailable",
+             ids: []
+           }
+
+    assert_receive :discovery_session_new
+    assert_receive {:tune_session_closed, "review-created"}
+    refute_receive {:advertised_model_ids_read, "review-created"}
+    refute_receive :discovery_prompt
+    assert is_nil(Org.current_pointer(ctx.db, session.session_key))
+    assert is_nil(Tightbeam.ProviderAccounts.pointer_account(ctx.db, session.session_key))
+
+    assert Gateway.switchable_model_status(session.session_key, ctx.db, config) == %{
+             status: "available",
+             ids: ["named-b-only"]
+           }
+
+    assert_receive :discovery_session_new
+    assert_receive {:advertised_model_ids_read, "review-created"}
+
+    assert %{harness_session_id: "review-created"} =
+             Org.current_pointer(ctx.db, session.session_key)
+
+    assert Tightbeam.ProviderAccounts.pointer_account(ctx.db, session.session_key) == account_b
+    refute_receive :discovery_prompt
+  end
+
+  test "a stale shared account pointer cannot supply named account switchable models", ctx do
+    Archetypes.load!(role_test_base("stale-account-discovery"))
+    ensure_provider_account_schema!(ctx.db)
+    session = Org.get(ctx.db, "k1")
+    host = session.host
+
+    assert {:ok, :ok} =
+             Tightbeam.ProviderAccounts.record_existing_shared(
+               ctx.db,
+               host,
+               "anthropic",
+               "claude",
+               "subscription",
+               "signed_in",
+               "ok",
+               System.system_time(:millisecond)
+             )
+
+    shared_account_id = Tightbeam.ProviderAccounts.shared_id(ctx.db, "claude", host)
+
+    named_account_id =
+      select_named_provider_account!(
+        ctx.db,
+        host,
+        "claude",
+        "anthropic",
+        "Named after shared",
+        1
+      )
+
+    Org.append_pointer(ctx.db, session.session_key, "shared-a-session", "created")
+
+    assert :ok =
+             Tightbeam.ProviderAccounts.record_pointer_account(
+               ctx.db,
+               session.session_key,
+               "shared-a-session",
+               shared_account_id
+             )
+
+    shared_adapter =
+      start_supervised!(
+        {TuneAdapterStub,
+         {self(),
+          resident: true,
+          advertised_model_ids: {:ok, ["shared-a-only"]},
+          switchable_models: {:ok, [Model.new("shared-a-only")]}}},
+        id: :shared_account_discovery_adapter
+      )
+
+    named_adapter =
+      start_supervised!(
+        {TuneAdapterStub,
+         {self(),
+          resident: true,
+          advertised_model_ids: {:ok, ["named-b-only"]},
+          switchable_models: {:ok, [Model.new("named-b-only")]}}},
+        id: :named_account_discovery_adapter
+      )
+
+    start_supervised!(
+      {CoordinatorStub,
+       {fn
+          {:claude, "shared", ^host} -> {:ok, shared_adapter, 1}
+          {:claude, ^named_account_id, ^host} -> {:ok, named_adapter, 2}
+          _other -> {:error, :adapter_not_ready}
+        end, self()}}
+    )
+
+    config = account_discovery_config(ctx.catalog_base, ctx.db)
+
+    assert Gateway.switchable_model_status(session.session_key, ctx.db, config) == %{
+             status: "unavailable",
+             ids: []
+           }
+
+    assert_receive {:ready_adapter_key, {:claude, ^named_account_id, ^host}}
+
+    status = Gateway.session_status_readers(ctx.db, config).session_status.(session.session_key)
+
+    assert status.switchableModels == %{status: "unavailable", ids: []}
+    assert_receive {:ready_adapter_key, {:claude, ^named_account_id, ^host}}
+    refute_receive {:advertised_model_ids_read, _sid}
+    refute_receive {:switchable_models_read, _sid}
+    refute_receive :discovery_session_new
+    refute_receive :discovery_prompt
+
+    assert Org.current_pointer(ctx.db, session.session_key).harness_session_id ==
+             "shared-a-session"
+
+    assert Tightbeam.ProviderAccounts.pointer_account(ctx.db, session.session_key) ==
+             shared_account_id
+  end
+
+  test "named account discovery skips a cold adapter without launch or prompt", ctx do
+    host = Placement.local_host_name()
+    base = role_test_base("discovery-named-account-cold")
+    learn_engineering_identity!(base)
+    ensure_provider_account_schema!(ctx.db)
+
+    session =
+      Org.create(ctx.db, %{
+        session_key: "named-account-cold-discovery",
+        owner_user_id: "discovery-test-user",
+        display_name: "named-account-cold-discovery",
+        origin: "user:discovery-test-user",
+        archetype: "agentic-engineering.coder",
+        host: host,
+        harness: "claude",
+        provider: "anthropic",
+        model: Model.new("fable")
+      })
+
+    start_lane!(ctx.db, session.session_key)
+
+    account_id =
+      select_named_provider_account!(
+        ctx.db,
+        host,
+        "claude",
+        "anthropic",
+        "Named cold",
+        0
+      )
+
+    start_supervised!({CoordinatorStub, {fn _key -> {:error, :adapter_not_ready} end, self()}})
+    config = account_discovery_config(base, ctx.db)
+
+    assert Gateway.switchable_model_status(session.session_key, ctx.db, config) == %{
+             status: "unavailable",
+             ids: []
+           }
+
+    assert_receive {:ready_adapter_key, {:claude, ^account_id, ^host}}
+    refute_receive {:adapter_key, _key}
+    refute_receive :discovery_session_new
+    refute_receive :discovery_prompt
+    assert is_nil(Org.current_pointer(ctx.db, session.session_key))
+  end
+
+  test "retained disabled and opaque harness sessions skip switchable model adapter reads", ctx do
+    Archetypes.load!(role_test_base("retained-dormant-status"))
+
+    previous = Application.get_env(:tightbeam, :enabled_dormant_harnesses)
+    Application.put_env(:tightbeam, :enabled_dormant_harnesses, [])
+
+    on_exit(fn ->
+      if is_nil(previous) do
+        Application.delete_env(:tightbeam, :enabled_dormant_harnesses)
+      else
+        Application.put_env(:tightbeam, :enabled_dormant_harnesses, previous)
+      end
+    end)
+
+    start_supervised!(
+      {CoordinatorStub, {fn _key -> {:error, :unexpected_adapter_lookup} end, self()}}
+    )
+
+    for {harness, index} <- Enum.with_index(["cursor", "opaque-retained-harness"]) do
+      assert {:ok, []} =
+               DB.query(
+                 ctx.db,
+                 "UPDATE sessions SET harness = ?1, provider = ?2 WHERE sessionKey = 'k1'",
+                 [harness, harness]
+               )
+
+      Org.append_pointer(ctx.db, "k1", "retained-#{index}", "created")
+
+      assert Gateway.switchable_model_status("k1", ctx.db, %{}) == %{
+               status: "unavailable",
+               ids: []
+             }
+
+      assert %{switchableModels: %{status: "unavailable", ids: []}, modelCatalog: catalog} =
+               Gateway.session_status("k1", ctx.db)
+
+      refute catalog.available
+      refute_receive {:ready_adapter_key, _key}
+      refute_receive {:adapter_key, _key}
+    end
+  end
+
+  test "discovery skips a cold Codex adapter without entering its startup gate", ctx do
+    Org.set_harness(ctx.db, "k1", "codex", "openai", Model.new("gpt-5.6-sol"))
+
+    start_supervised!({CoordinatorStub, {fn _key -> {:error, :adapter_not_ready} end, self()}})
+
+    assert Gateway.switchable_model_status("k1", ctx.db, %{}) == %{
+             status: "unavailable",
+             ids: []
+           }
+
+    assert_receive {:ready_adapter_key, {:codex, "shared", "testhost"}}
+    refute_receive {:adapter_key, _key}
+  end
+
+  test "ready adapter initializes a pointerless ordinary session once for discovery", ctx do
+    base = role_test_base("discovery-ready-new")
+    learn_engineering_identity!(base)
+    local = Placement.local_host_name()
+
+    ordinary =
+      Org.create(ctx.db, %{
+        session_key: "ready-discovery",
+        owner_user_id: "discovery-test-user",
+        display_name: "ready-discovery",
+        origin: "user:discovery-test-user",
+        archetype: "agentic-engineering.coder",
+        host: local,
+        harness: "claude",
+        provider: "anthropic",
+        model: Model.new("fable")
+      })
+
+    start_lane!(ctx.db, ordinary.session_key)
+
+    adapter =
+      start_supervised!(
+        {TuneAdapterStub,
+         {self(), resident: true, advertised_model_ids: {:ok, ["from-ready-pid"]}}}
+      )
+
+    start_supervised!({CoordinatorStub, {adapter, self()}})
+    config = gateway_config(base, ctx.db, 0)
+
+    assert is_nil(Org.current_pointer(ctx.db, ordinary.session_key))
+
+    assert Gateway.switchable_model_status(ordinary.session_key, ctx.db, config) == %{
+             status: "available",
+             ids: ["from-ready-pid"]
+           }
+
+    assert_receive :discovery_session_new
+
+    assert %{harness_session_id: "review-created"} =
+             Org.current_pointer(ctx.db, ordinary.session_key)
+
+    assert_receive {:advertised_model_ids_read, "review-created"}
+    assert_receive {:ready_adapter_key, {:claude, "shared", ^local}}
+    refute_receive {:adapter_key, _key}
+  end
+
+  test "discovery does not create a pointer for a retired session", ctx do
+    local = Placement.local_host_name()
+
+    retired =
+      Org.create(ctx.db, %{
+        session_key: "retired-discovery",
+        owner_user_id: "discovery-test-user",
+        display_name: "retired-discovery",
+        origin: "user:discovery-test-user",
+        archetype: "agentic-engineering.coder",
+        host: local,
+        harness: "claude",
+        provider: "anthropic",
+        model: Model.new("fable")
+      })
+
+    assert %{state: "retired"} =
+             Org.retire(ctx.db, retired.session_key, "user:discovery-test-user")
+
+    start_lane!(ctx.db, retired.session_key)
+
+    adapter =
+      start_supervised!(
+        {TuneAdapterStub,
+         {self(), resident: true, advertised_model_ids: {:ok, ["from-ready-pid"]}}}
+      )
+
+    start_supervised!({CoordinatorStub, {adapter, self()}})
+
+    assert Gateway.switchable_model_status(retired.session_key, ctx.db, %{}) == %{
+             status: "unavailable",
+             ids: []
+           }
+
+    assert is_nil(Org.current_pointer(ctx.db, retired.session_key))
+    refute_receive :discovery_session_new
+  end
+
+  test "discovery rechecks active status before appending a new pointer", ctx do
+    base = role_test_base("discovery-retired-during-create")
+    learn_engineering_identity!(base)
+    local = Placement.local_host_name()
+
+    session =
+      Org.create(ctx.db, %{
+        session_key: "retired-during-discovery",
+        owner_user_id: "discovery-test-user",
+        display_name: "retired-during-discovery",
+        origin: "user:discovery-test-user",
+        archetype: "agentic-engineering.coder",
+        host: local,
+        harness: "claude",
+        provider: "anthropic",
+        model: Model.new("fable")
+      })
+
+    start_lane!(ctx.db, session.session_key)
+
+    adapter =
+      start_supervised!(
+        {TuneAdapterStub,
+         {self(),
+          resident: true,
+          on_new_session: fn ->
+            Org.retire(ctx.db, session.session_key, "user:discovery-test-user")
+          end}}
+      )
+
+    start_supervised!({CoordinatorStub, {adapter, self()}})
+    config = gateway_config(base, ctx.db, 0)
+
+    assert Gateway.switchable_model_status(session.session_key, ctx.db, config) == %{
+             status: "unavailable",
+             ids: []
+           }
+
+    assert_receive :discovery_session_new
+    assert %{state: "retired"} = Org.get(ctx.db, session.session_key)
+    assert is_nil(Org.current_pointer(ctx.db, session.session_key))
+    assert_receive {:tune_session_closed, "review-created"}
+  end
+
+  test "discovery leaves a pointerless ephemeral session lane alive", ctx do
+    create_session(ctx.db, "discovery-caller", "discovery-test-user")
+
+    session =
+      create_session(ctx.db, "discovery-helper", "discovery-test-user", "discovery-caller")
+
+    assert {:ok, _} =
+             DB.transaction(
+               ctx.db,
+               &Tightbeam.Ephemeral.stamp_in_txn(&1, session.session_key, "discovery-caller")
+             )
+
+    lane = start_lane!(ctx.db, session.session_key)
+    adapter = start_supervised!({TuneAdapterStub, {self(), resident: true}})
+    start_supervised!({CoordinatorStub, {adapter, self()}})
+
+    assert Gateway.switchable_model_status(session.session_key, ctx.db, %{}) == %{
+             status: "unavailable",
+             ids: []
+           }
+
+    assert Process.alive?(lane)
+    assert is_nil(Org.current_pointer(ctx.db, session.session_key))
+    refute_receive :discovery_session_new
   end
 
   test "session status shows the latest turn refusal without claiming a running model", ctx do
@@ -11970,7 +12863,8 @@ defmodule Tightbeam.GatewayTest do
     refute_received {:unexpected_command, _}
   end
 
-  test "a disabled Antigravity host move never contacts a satellite under either registry flag", ctx do
+  test "a disabled Antigravity host move never contacts a satellite under either registry flag",
+       ctx do
     previous = Application.fetch_env(:tightbeam, :registry_routes)
     base_dir = move_test_base(ctx.db, "antigravity-local-only")
 
@@ -18827,6 +19721,34 @@ defmodule Tightbeam.GatewayTest do
              ]
   end
 
+  defp ensure_provider_account_schema!(db) do
+    :ok = Tightbeam.ProviderAccounts.ensure_schema(db)
+    :ok = Tightbeam.ProviderAccounts.ensure_home_schema(db)
+    :ok = Tightbeam.ProviderAccounts.ensure_pointer_schema(db)
+  end
+
+  defp select_named_provider_account!(db, host, harness, provider, label, revision) do
+    {:ok, account} =
+      Tightbeam.ProviderAccounts.onboarding_target(db, host, provider, harness, "new", label)
+
+    account_id = account["id"]
+
+    assert {:ok, :ok} =
+             Tightbeam.ProviderAccounts.mark_signed_in(db, account_id, %{
+               "identityReason" => "not_exposed_by_provider"
+             })
+
+    assert {:ok, {:ok, _next_revision}} =
+             Tightbeam.ProviderAccounts.use_account(db, account_id, revision)
+
+    account_id
+  end
+
+  defp account_discovery_config(base_dir, db) do
+    gateway_config(base_dir, db, 0)
+    |> Map.put(:provider_accounts_enabled, true)
+  end
+
   defp gateway_config(base_dir, db, port) do
     %{
       base_dir: base_dir,
@@ -19615,5 +20537,68 @@ defmodule Tightbeam.GatewayTest do
     )
 
     observer
+  end
+
+  test "review ineligible helper discovery leaves its queued turn and absent lane alone", ctx do
+    owner = self()
+    lane_sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
+
+    manager =
+      start_supervised!(
+        {LaneManager,
+         name: :discovery_review_manager,
+         db: ctx.db,
+         lane_sup: lane_sup,
+         task_sup: Tightbeam.TurnTaskSupervisor,
+         interval: 3_600_000,
+         runner: fn turn ->
+           send(owner, {:review_helper_started, turn.seq})
+
+           receive do
+             :finish_review -> {:ok, %{}}
+           after
+             3_000 -> {:ok, %{}}
+           end
+         end}
+      )
+
+    caller = create_session(ctx.db, "discovery-parent", "discovery-test-user")
+
+    helper =
+      create_session(ctx.db, "discovery-helper", "discovery-test-user", caller.session_key)
+
+    assert {:ok, _} =
+             DB.transaction(
+               ctx.db,
+               &Tightbeam.Ephemeral.stamp_in_txn(&1, helper.session_key, caller.session_key)
+             )
+
+    adapter = start_supervised!({TuneAdapterStub, {self(), resident: true}})
+    start_supervised!({CoordinatorStub, {adapter, self()}})
+
+    {:appended, message} =
+      Projection.append(ctx.db, %{
+        session_key: helper.session_key,
+        role: "user",
+        content: "synthetic helper work"
+      })
+
+    {:ok, seq} =
+      Ledger.enqueue(ctx.db, %{
+        session_key: helper.session_key,
+        message_id: message.id,
+        origin: "user:discovery-test-user",
+        prompt: message.content
+      })
+
+    assert [] == Registry.lookup(Tightbeam.LaneRegistry, helper.session_key)
+    assert {:ok, [["queued"]]} = DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [seq])
+
+    assert %{status: "unavailable", ids: []} =
+             Gateway.switchable_model_status(helper.session_key, ctx.db, %{lane_manager: manager})
+
+    refute_receive {:review_helper_started, ^seq}, 300
+    assert [] == Registry.lookup(Tightbeam.LaneRegistry, helper.session_key)
+    assert {:ok, [["queued"]]} = DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [seq])
   end
 end
