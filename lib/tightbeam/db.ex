@@ -1048,6 +1048,7 @@ defmodule Tightbeam.DB do
       audits = start_audits(path)
       readers = open_readers(path)
       :persistent_term.put({__MODULE__, self()}, readers)
+      :ok = Tightbeam.DBOwnerWatchdog.start(self())
 
       {:ok,
        %{
@@ -1113,6 +1114,7 @@ defmodule Tightbeam.DB do
 
     Enum.each(owner_adapter!(:owner_registrations), &:persistent_term.erase({&1, self()}))
     :persistent_term.erase({__MODULE__, self()})
+    Tightbeam.DBOwnerWatchdog.stop(self())
     Enum.each(readers, &GenServer.stop/1)
     :ok = clear_statement_cache(conn)
     # close_v2 may defer destruction until remaining statements finalize.

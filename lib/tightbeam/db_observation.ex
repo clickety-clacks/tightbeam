@@ -465,6 +465,7 @@ defmodule Tightbeam.DBObservation do
 
   def sqlite(sql, fun) do
     identity = if Process.get(@key), do: statement_id(sql)
+    inflight = Tightbeam.DBOwnerWatchdog.started(sql, envelope())
     started = System.monotonic_time()
 
     try do
@@ -484,6 +485,7 @@ defmodule Tightbeam.DBObservation do
         reraise error, stack
     after
       duration = System.monotonic_time() - started
+      Tightbeam.DBOwnerWatchdog.finished(inflight)
       log_slow_owner_statement(sql, duration)
 
       update(fn state ->
@@ -658,20 +660,26 @@ defmodule Tightbeam.DBObservation do
         "database owner statement took #{elapsed}ms; " <>
           "caller=#{owner_caller(envelope)} " <>
           "operation=#{Map.get(envelope, :operation) || "unknown"} " <>
-          "sql=#{sql |> String.replace(~r/\s+/, " ") |> String.trim() |> String.slice(0, 4_000)}"
+          "sql=#{loggable_sql(sql)}"
       )
     end
   end
 
+  @doc false
+  # Placeholders only: bound values are never part of the statement text.
+  def loggable_sql(sql),
+    do: sql |> String.replace(~r/\s+/, " ") |> String.trim() |> String.slice(0, 4_000)
+
   # The transaction callback names the code holding the owner. A plain query
   # carries no callback.
-  defp owner_caller(%{callback: callback}) when is_function(callback) do
+  @doc false
+  def owner_caller(%{callback: callback}) when is_function(callback) do
     {:module, module} = Function.info(callback, :module)
     {:name, name} = Function.info(callback, :name)
     "#{inspect(module)}.#{name}"
   end
 
-  defp owner_caller(_envelope), do: "query"
+  def owner_caller(_envelope), do: "query"
 
   defp ms(duration), do: System.convert_time_unit(duration, :native, :millisecond)
   defp elapsed(started), do: ms(System.monotonic_time() - started)
