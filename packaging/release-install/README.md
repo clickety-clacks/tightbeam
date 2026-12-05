@@ -4,8 +4,10 @@ Every native Tightbeam package carries this directory. It is a template, not
 permission to install a package. Render a fresh bundle for each candidate or
 published release and its exact supported installed predecessor.
 
-For the first install, use the successful main candidate run's
-`release-candidate-stage-<sha>` artifact. It contains selector-ready package
+For the first install, use the main candidate run's
+`release-candidate-stage-<sha>-linux-x86_64` artifact after its Linux test,
+package, proof and installer setup jobs pass. These jobs do not wait for Darwin.
+The artifact contains selector-ready package
 files, the canonical `release-candidate-manifest.json`, unpublished candidate
 `release-provenance.json`, and `SHA256SUMS`. The candidate provenance names the
 workflow at top level and records the candidate run, workflow SHA and proof

@@ -211,7 +211,8 @@ def verify_candidate_proof(data, assets, provenance, candidate_artifact=False):
     proof = json.loads(proof_bytes)
     require(proof_bytes == (json.dumps(proof, sort_keys=True, separators=(",", ":")) + "\n").encode(),
             "candidate proof manifest is not canonical JSON")
-    single_linux = (proof.get("schema") == "tightbeam-release-candidate-proof/v2" and
+    single_linux = (data["purpose"] == "candidate-soak" and
+                    proof.get("schema") == "tightbeam-release-candidate-proof/v2" and
                     proof.get("platforms") == ["linux-x86_64"])
     require((proof.get("schema") == "tightbeam-release-candidate-proof/v1" or single_linux) and
             proof.get("repository") == "clickety-clacks/tightbeam" and

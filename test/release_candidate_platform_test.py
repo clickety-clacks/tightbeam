@@ -184,12 +184,10 @@ class PlatformProofTest(unittest.TestCase):
         self.staging('verify', platform='all')
         self.assertEqual(len(list(self.stage.glob('*.tgz'))), 2)
 
-    def test_linux_selector_payload_renders_without_darwin(self):
-        self.create()
-        self.staging()
-        package = next(self.stage.glob('*.tgz'))
+    def render_install(self, purpose='candidate-soak', success=True):
+        package = next(self.stage.glob('*linux-x86_64*.tgz'))
         data = json.loads((ROOT / 'packaging/release-install/example-release.json').read_text())
-        data['purpose'] = 'candidate-soak'
+        data['purpose'] = purpose
         data['release'].update(version='1.0.0', build=2, tag='v1.0.0+2', source_commit=self.sha,
                                package=package.name, package_sha256=digest(package),
                                build_id='sha256-' + digest(package),
@@ -197,10 +195,74 @@ class PlatformProofTest(unittest.TestCase):
                                provenance_sha256=digest(self.stage / 'release-provenance.json'))
         input_path = self.root / 'install.json'
         input_path.write_text(json.dumps(data))
-        output = self.root / 'install'
-        self.command(sys.executable, ROOT / 'packaging/release-install/render_release.py', input_path, self.stage, output)
+        output = self.root / purpose
+        result = self.command(sys.executable, ROOT / 'packaging/release-install/render_release.py',
+                              input_path, self.stage, output, success=success)
+        return output, result
+
+    def launcher_proof_check(self, output, success=True):
+        # Execute the rendered launcher's actual read-only jq check, without
+        # entering any live installation, root, filesystem or service operations.
+        launcher = (output / 'install.sh').read_text()
+        check = re.search(r"^  /usr/bin/jq -e --arg source .*?candidate proof manifest identity mismatch'",
+                          launcher, re.M | re.S)
+        self.assertIsNotNone(check)
+        manifest = json.loads((output / 'manifest.json').read_text())
+        env = dict(os.environ, DIR=str(output), PURPOSE=manifest['purpose'],
+                   NEW_SOURCE=manifest['release']['source_commit'],
+                   CANDIDATE_RUN=manifest['candidate']['run_id'],
+                   CANDIDATE_WORKFLOW_SHA=manifest['candidate']['workflow_sha'],
+                   NEW_PACKAGE_SHA=manifest['release']['package_sha256'],
+                   NEW_VERSION=manifest['release']['version'])
+        script = 'set -eu\nfail() { echo "$*" >&2; exit 1; }\n' + check[0].replace('/usr/bin/jq', 'jq', 1)
+        result = subprocess.run(['bash', '-c', script], env=env, text=True, capture_output=True)
+        if success:
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        else:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('candidate proof manifest identity mismatch', result.stderr)
+
+    def test_linux_selector_payload_renders_without_darwin(self):
+        self.create()
+        self.staging()
+        output, _ = self.render_install()
+        package = next(self.stage.glob('*.tgz'))
         self.assertEqual((output / package.name).read_bytes(), package.read_bytes())
         self.assertIn('Candidate workflow run 12345', (output / 'install-sheet.md').read_text())
+        self.launcher_proof_check(output)
+
+    def test_launcher_rejects_wrong_linux_proof_scope_and_identity(self):
+        self.create()
+        self.staging()
+        output, _ = self.render_install()
+        path = output / 'release-candidate-manifest.json'
+        original = json.loads(path.read_bytes())
+        for key, value in (('platforms', [DARWIN]), ('platforms', [LINUX, DARWIN]),
+                           ('platforms', []), ('platforms', None),
+                           ('run_id', '54321'), ('source_sha', 'b' * 40),
+                           ('workflow_sha', 'b' * 40), ('packages', [])):
+            with self.subTest(key=key, value=value):
+                path.write_bytes(canonical(dict(original, **{key: value})))
+                self.launcher_proof_check(output, success=False)
+        path.write_bytes(canonical(original))
+        manifest_path = output / 'manifest.json'
+        manifest = json.loads(manifest_path.read_text())
+        manifest['purpose'] = 'release-install'
+        manifest_path.write_bytes(canonical(manifest))
+        self.launcher_proof_check(output, success=False)
+
+    def test_release_install_rejects_linux_only_proof(self):
+        self.create()
+        self.staging()
+        _, result = self.render_install('release-install', success=False)
+        self.assertIn('candidate proof does not bind', result)
+
+    def test_complete_proof_still_renders_and_passes_launcher_for_release_install(self):
+        self.package(DARWIN)
+        self.create('all')
+        self.staging(platform='all')
+        output, _ = self.render_install('release-install')
+        self.launcher_proof_check(output)
 
     def test_linux_install_channels_keep_linux_hash_checks_without_darwin(self):
         self.create()
