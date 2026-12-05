@@ -484,6 +484,7 @@ defmodule Tightbeam.DBObservation do
         reraise error, stack
     after
       duration = System.monotonic_time() - started
+      log_slow_owner_statement(sql, duration)
 
       update(fn state ->
         span = %{
@@ -641,6 +642,36 @@ defmodule Tightbeam.DBObservation do
 
   defp emit(envelope, fields),
     do: Diagnostics.emit(Map.merge(Map.take(envelope, @envelope_fields), fields))
+
+  # Observation only: name a statement that holds the single database owner
+  # long enough to stall it. The text carries placeholders, never bound values.
+  # The threshold is read per statement so a test can lower it.
+  defp log_slow_owner_statement(sql, duration) do
+    elapsed = ms(duration)
+    threshold = Application.get_env(:tightbeam, :slow_owner_statement_ms, 2_000)
+
+    if elapsed >= threshold and
+         :persistent_term.get({Tightbeam.DB, self()}, :not_owner) != :not_owner do
+      envelope = envelope() || %{}
+
+      Logger.warning(
+        "database owner statement took #{elapsed}ms; " <>
+          "caller=#{owner_caller(envelope)} " <>
+          "operation=#{Map.get(envelope, :operation) || "unknown"} " <>
+          "sql=#{sql |> String.replace(~r/\s+/, " ") |> String.trim() |> String.slice(0, 4_000)}"
+      )
+    end
+  end
+
+  # The transaction callback names the code holding the owner. A plain query
+  # carries no callback.
+  defp owner_caller(%{callback: callback}) when is_function(callback) do
+    {:module, module} = Function.info(callback, :module)
+    {:name, name} = Function.info(callback, :name)
+    "#{inspect(module)}.#{name}"
+  end
+
+  defp owner_caller(_envelope), do: "query"
 
   defp ms(duration), do: System.convert_time_unit(duration, :native, :millisecond)
   defp elapsed(started), do: ms(System.monotonic_time() - started)

@@ -42,6 +42,34 @@ defmodule Tightbeam.DBObservationTest do
     refute records =~ "private_parameter_sentinel"
   end
 
+  test "a slow owner statement logs its SQL text and calling code without bound values", %{
+    db: db
+  } do
+    Application.put_env(:tightbeam, :slow_owner_statement_ms, 0)
+    on_exit(fn -> Application.delete_env(:tightbeam, :slow_owner_statement_ms) end)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:ok, [["private_parameter_sentinel"]]} =
+                 DB.transaction(db, fn txn ->
+                   DB.Txn.q(txn, "SELECT ?1 AS slow_owner_probe", ["private_parameter_sentinel"])
+                 end)
+      end)
+
+    assert log =~ ~r/database owner statement took \d+ms; caller=Tightbeam\.DBObservationTest\./
+    assert log =~ "operation=db.transaction sql=SELECT ?1 AS slow_owner_probe"
+    refute log =~ "private_parameter_sentinel"
+
+    Application.put_env(:tightbeam, :slow_owner_statement_ms, 60_000)
+
+    quiet =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:ok, _} = DB.transaction(db, fn txn -> DB.Txn.q(txn, "SELECT 1", []) end)
+      end)
+
+    refute quiet =~ "database owner statement took"
+  end
+
   test "slow transactions retain only the five longest spans with callback attribution", %{db: db} do
     alias Tightbeam.{ClockedDBObservation, DBObservationTestClock}
 
