@@ -608,7 +608,12 @@ defmodule OnboardWireRuntime do
                    "SELECT id FROM decision_requests WHERE actionKey LIKE 'account-outage:%' AND status='open'"
                  )
 
+        # A successful probe and the next prompt must see the same quota state.
+        restored_quota = Path.join([arena, second, "quota-restored"])
+        File.write!(restored_quota, "synthetic quota restored")
         recover_fixture_route!(db, harness, machine, second)
+        :ok = LaneManager.ensure_lane(manager, key)
+        await_turn_rows!(db, all_out, [[second, "failed"], [second, "delivered"]], 600)
         Tightbeam.CoordinatorHoldDecisions.reconcile(db, clock, true)
 
         assert {:ok, [["withdrawn"]]} =
@@ -652,6 +657,7 @@ defmodule OnboardWireRuntime do
         assert %{"accountId" => ^serving, "revision" => revision} =
                  ProviderAccounts.serving(db, harness, machine)
 
+        File.rm!(restored_quota)
         disabled = enqueue_fixture_prompt(db, key, "ACCOUNT_ALL_OUT")
         :ok = LaneManager.ensure_lane(manager, key)
 
@@ -790,7 +796,7 @@ defmodule OnboardWireRuntime do
   end
 
   defp recover_fixture_route!(db, harness, host, account) do
-    alias Tightbeam.{AccountSelection, HarnessHealth, HarnessProcess}
+    alias Tightbeam.{AccountSelection, HarnessHealth, HarnessProcess, Wakes}
     alias Tightbeam.DB.Txn
     alias Tightbeam.HarnessHealth.RecoveryCheck
 
@@ -801,7 +807,7 @@ defmodule OnboardWireRuntime do
                [harness, host]
              )
 
-    assert {:ok, {:resolved, _, _}} =
+    assert {:ok, {:resolved, _, correlation}} =
              DB.transaction(db, fn txn ->
                now = System.system_time(:millisecond)
                :ok = AccountSelection.request_probe_in_txn(txn, account, now)
@@ -828,6 +834,7 @@ defmodule OnboardWireRuntime do
              end)
 
     refute HarnessProcess.route_parked?(db, {Tightbeam.Harness.parse!(harness).id(), "shared", host})
+    :ok = Wakes.redeliver_cycle_release(db, correlation, harness, host)
   end
 
   defp fixture_model("claude"), do: Tightbeam.Model.new("claude-sonnet-5", effort: "medium")

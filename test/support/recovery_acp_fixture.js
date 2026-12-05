@@ -104,7 +104,8 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
             content: { type: "text", text: "partial synthetic reply" } } } });
         return send({ id: frame.id, error: { code: -32000, status: 401, message: "Unauthorized" } });
       }
-      if (accountHarness && (text.includes("ACCOUNT_ALL_OUT") ||
+      if (accountHarness && ((text.includes("ACCOUNT_ALL_OUT") &&
+          !fs.existsSync(path.join(home, "quota-restored"))) ||
           (process.env.RECOVERY_FIXTURE_EXHAUSTED === "1" && text.includes("ACCOUNT_QUOTA")))) {
         const data = accountHarness === "claude"
           ? { errorKind: "rate_limit" }
