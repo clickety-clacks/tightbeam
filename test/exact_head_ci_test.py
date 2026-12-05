@@ -75,7 +75,7 @@ class ExactHeadCI(unittest.TestCase):
                          'MacOS-Label')
 
     def test_dispatch_keeps_019_and_tag_triggers(self):
-        self.assertIn('branches: ["0.1.*"]', self.text)
+        self.assertIn('branches: [main, "0.1.*"]', self.text)
         self.assertIn('tags: ["v*.*.*"]', self.text)
         self.assertIn('  pull_request:', self.text)
         self.assertRegex(self.text, r'workflow_dispatch:\n    inputs:\n      candidate_sha:')
@@ -283,7 +283,7 @@ class ExactHeadCI(unittest.TestCase):
                         with self.subTest(platform=platform, event=event, ref=ref, fork=fork):
                             expected = hosted
                             if platform == 'macos' and (
-                                    event == 'push' or
+                                    (event == 'push' and ref.casefold() != 'refs/heads/main') or
                                     (event == 'workflow_dispatch' and
                                      ref.casefold() == 'refs/heads/main')):
                                 expected = ['self-hosted', 'tb-macos']
@@ -402,17 +402,21 @@ class ExactHeadCI(unittest.TestCase):
             job.index('run: scripts/verify_mix.sh'))
         self.assertIn("if: runner.os == 'macOS' && runner.environment == 'self-hosted'", job)
 
-    def test_only_a_superseded_pull_request_run_is_cancelled(self):
+    def test_superseded_pull_request_and_main_push_runs_are_cancelled(self):
         group = re.search(r'(?m)^  group: \$\{\{ (.*) \}\}$', self.text).group(1)
         cancel = re.search(r'(?m)^  cancel-in-progress: \$\{\{ (.*) \}\}$', self.text).group(1)
-        base = {'github.event.pull_request.number': 12, 'github.run_id': 99}
+        base = {'github.event.pull_request.number': 12, 'github.run_id': 99,
+                'github.ref': 'refs/heads/main'}
         self.assertEqual(
             evaluate(group, {**base, 'github.event_name': 'pull_request'}), 'ci-pr-12')
-        self.assertTrue(evaluate(cancel, {'github.event_name': 'pull_request'}))
+        self.assertTrue(evaluate(cancel, {**base, 'github.event_name': 'pull_request'}))
+        self.assertEqual(evaluate(group, {**base, 'github.event_name': 'push'}), 'ci-main')
+        self.assertTrue(evaluate(cancel, {**base, 'github.event_name': 'push'}))
         for event in ('push', 'merge_group', 'workflow_dispatch'):
+            context = {**base, 'github.event_name': event, 'github.ref': 'refs/heads/0.1.16'}
             self.assertEqual(
-                evaluate(group, {**base, 'github.event_name': event}), 'ci-run-99', event)
-            self.assertFalse(evaluate(cancel, {'github.event_name': event}), event)
+                evaluate(group, context), 'ci-run-99', event)
+            self.assertFalse(evaluate(cancel, context), event)
 
     def test_no_retired_branch_dependency(self):
         self.assertNotIn('release-candidate/', self.text)
