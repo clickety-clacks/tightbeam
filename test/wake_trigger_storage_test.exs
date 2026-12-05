@@ -10,26 +10,55 @@ defmodule Tightbeam.WakeTriggerStorageTest do
     %{db: db}
   end
 
-  test "boot installs the holder activity index without changing the schema stamp", %{db: db} do
+  @activity_index """
+  CREATE INDEX wakes_holder_activity
+    ON wakes(sessionKey, assignmentId,
+             MAX(createdAt, COALESCE(firedAt,0), COALESCE(canceledAt,0)) DESC)
+    WHERE state IN ('fired','canceled') AND consumer='prompt' AND digest=0
+  """
+
+  test "boot retires installed holder activity index and does not rebuild it", %{db: db} do
     assert {:ok, [[stamp]]} = DB.query(db, "SELECT shape FROM schema_stamp")
-    assert :ok = DB.execute(db, "DROP INDEX wakes_holder_activity")
+    assert :ok = DB.execute(db, @activity_index)
     assert :ok = Schema.ensure_all(db)
 
-    index_sql = "SELECT sql FROM sqlite_schema WHERE name='wakes_holder_activity'"
-    assert {:ok, [[canonical]]} = DB.query(db, index_sql)
-    assert :ok = Schema.install_wake_holder_activity_v1(db)
-    assert {:ok, [[^canonical]]} = DB.query(db, index_sql)
-    assert {:ok, [[^stamp]]} = DB.query(db, "SELECT shape FROM schema_stamp")
+    assert {:ok, []} =
+             DB.query(db, "SELECT sql FROM sqlite_schema WHERE name='wakes_holder_activity'")
 
+    assert :ok = Schema.ensure_all(db)
+
+    assert {:ok, []} =
+             DB.query(db, "SELECT sql FROM sqlite_schema WHERE name='wakes_holder_activity'")
+
+    assert {:ok, [[^stamp]]} = DB.query(db, "SELECT shape FROM schema_stamp")
+    assert :ok = DB.execute(db, "CREATE INDEX wakes_holder_activity ON wakes(sessionKey)")
+    assert {:error, %Schema.ShapeError{}} = Schema.retire_wake_holder_activity_v1(db)
+
+    assert {:ok, [[_]]} =
+             DB.query(db, "SELECT sql FROM sqlite_schema WHERE name='wakes_holder_activity'")
+  end
+
+  test "interrupted index retirement rolls back and can be retried", %{db: db} do
     assert :ok =
              DB.execute(db, """
-             DROP INDEX wakes_holder_activity;
-             CREATE INDEX wakes_holder_activity ON wakes(sessionKey);
+             DELETE FROM supervision_liveness_migrations WHERE migrationId='wake-holder-activity-retired/v1';
+             #{@activity_index};
+             CREATE TRIGGER interrupt_activity_retirement BEFORE INSERT ON supervision_liveness_migrations
+             WHEN NEW.migrationId='wake-holder-activity-retired/v1'
+             BEGIN SELECT RAISE(ABORT,'fixture interrupted'); END;
              """)
 
-    assert {:ok, [[incompatible]]} = DB.query(db, index_sql)
-    assert {:error, %Schema.ShapeError{}} = Schema.install_wake_holder_activity_v1(db)
-    assert {:ok, [[^incompatible]]} = DB.query(db, index_sql)
+    assert {:error, _} = Schema.retire_wake_holder_activity_v1(db)
+
+    assert {:ok, [[_]]} =
+             DB.query(db, "SELECT sql FROM sqlite_schema WHERE name='wakes_holder_activity'")
+
+    assert :ok = DB.execute(db, "DROP TRIGGER interrupt_activity_retirement")
+    assert :ok = Schema.retire_wake_holder_activity_v1(db)
+    assert :ok = Schema.retire_wake_holder_activity_v1(db)
+
+    assert {:ok, []} =
+             DB.query(db, "SELECT sql FROM sqlite_schema WHERE name='wakes_holder_activity'")
   end
 
   test "a partial trigger install rolls back, then boot installs it idempotently", %{db: db} do

@@ -30,6 +30,8 @@ defmodule Tightbeam.Schema.UpgradePlan do
   ]
 
   @liveness_markers [
+    wake_holder_activity_retired: "wake-holder-activity-retired/v1",
+    holder_prod_agent_pending: "holder-prod-agent-pending/v1",
     health_redelivery_cycle: "harness-health-cycle-redelivery/v1",
     terminal_row_reactions: "terminal-row-reactions/v1",
     terminal_row_reaction_receipts: "terminal-row-reaction-receipts/v1",
@@ -221,11 +223,15 @@ defmodule Tightbeam.Schema.UpgradePlan do
         end) ++
           route_identifiers_steps(snapshot, selected) ++
           Enum.flat_map(
-            [:record_events, :compactor_model_rate_limit_source, :coordinator_operator],
-            fn name ->
-              List.wrap(stored_shape_step(snapshot, name, :current))
-            end
+            [:record_events],
+            fn name -> List.wrap(stored_shape_step(snapshot, name, :current)) end
           ) ++
+          List.wrap(marker_step(snapshot, current, :holder_prod_agent_pending)) ++
+          Enum.flat_map(
+            [:compactor_model_rate_limit_source, :coordinator_operator],
+            fn name -> List.wrap(stored_shape_step(snapshot, name, :current)) end
+          ) ++
+          List.wrap(marker_step(snapshot, current, :wake_holder_activity_retired)) ++
           provider_accounts_step(snapshot.provider_accounts) ++
           List.wrap(stored_shape_step(snapshot, :work_item_close_reason, :current))
 

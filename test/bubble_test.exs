@@ -1277,7 +1277,7 @@ defmodule Tightbeam.Productions.BubbleTest do
              DB.query(ctx.db, "SELECT COUNT(*) FROM turns WHERE wakeId=?1", [carrier_id])
   end
 
-  test "failed assigned work alerts the accountable parent once and suppresses holder nudges",
+  test "failed assigned work alerts the parent once and a quiet agent without a wait is prodded",
        ctx do
     id = "asg_failed_nudge_fixture"
     holder = ctx.holder.session_key
@@ -1319,7 +1319,7 @@ defmodule Tightbeam.Productions.BubbleTest do
       assert {:ok, {"sending", _count}} = Tightbeam.HolderProd.sweep(ctx.db, at)
     end
 
-    assert {:ok, [[0]]} =
+    assert {:ok, [[1]]} =
              DB.query(
                ctx.db,
                "SELECT COUNT(*) FROM assignment_holder_prod_attempts WHERE assignmentId=?1",
@@ -1344,7 +1344,7 @@ defmodule Tightbeam.Productions.BubbleTest do
              Ledger.finish(ctx.db, resumed_seq, "delivered", nil, owner_lease: turn.owner_lease)
 
     assert %{state: "scheduled"} = Tightbeam.HolderProd.evidence(ctx.db, id, holder)
-    IO.puts("Holder nudge failure proof parent_deliveries=1 follow_up_nudges=0 holder_attests=0")
+    IO.puts("Holder nudge failure proof parent_deliveries=1 follow_up_nudges=1 holder_attests=0")
   end
 
   test "an open incident uses the failure fallback only for its affected harness", ctx do
