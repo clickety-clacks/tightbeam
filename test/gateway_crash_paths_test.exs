@@ -43,6 +43,14 @@ defmodule Tightbeam.GatewayCrashPathsTest do
 
   @tag :tmp_dir
   @tag timeout: 180_000
+  test "a follow-up whose commit signal was lost is replayed once by the restarted database owner",
+       %{tmp_dir: tmp} do
+    output = runtime_output!(tmp, "recognition-lost-signal")
+    assert output =~ "gateway recovery: replacement owner replayed the lost-signal row once"
+  end
+
+  @tag :tmp_dir
+  @tag timeout: 180_000
   test "database and lane manager restarts preserve boot scope and complete a filing remedy once",
        %{tmp_dir: tmp} do
     output = runtime_output!(tmp, "database-owner-restart")

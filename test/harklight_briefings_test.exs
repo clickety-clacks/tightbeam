@@ -19,7 +19,7 @@ defmodule Tightbeam.HarklightBriefingsTest do
 
   @owner "briefing-test-owner"
 
-  setup do
+  setup tags do
     db = :"harklight_briefings_#{System.unique_integer([:positive])}"
     start_supervised!({DB, path: ":memory:", name: db})
     :ok = ensure_all_schemas(db)
@@ -28,6 +28,7 @@ defmodule Tightbeam.HarklightBriefingsTest do
     main = create_session(db, Org.personal_session_key(@owner), "Main")
     compiler = create_session(db, "briefing-compiler", "Compiler", main.session_key)
     consumer = create_session(db, "briefing-consumer", "Consumer", main.session_key)
+    if tags[:satellite_origin], do: Org.set_host(db, compiler.session_key, "satellite")
 
     base_dir =
       Path.join(System.tmp_dir!(), "harklight-briefings-#{System.unique_integer([:positive])}")
@@ -146,6 +147,7 @@ defmodule Tightbeam.HarklightBriefingsTest do
     end
 
     payload = JSON.encode!(%{"decision_request_id" => request_id})
+
     assert {:ok, :ok} =
              DB.transaction(ctx.db, fn txn ->
                assert :ok =
@@ -208,13 +210,28 @@ defmodule Tightbeam.HarklightBriefingsTest do
                  )
                end
 
-               assert HarklightBriefings.chat_prompt_context_in_txn(txn, "handle-a", "sender", "item-a") =~
+               assert HarklightBriefings.chat_prompt_context_in_txn(
+                        txn,
+                        "handle-a",
+                        "sender",
+                        "item-a"
+                      ) =~
                         request_id
 
-               assert HarklightBriefings.chat_prompt_context_in_txn(txn, "handle-b", "sender", "item-b") =~
+               assert HarklightBriefings.chat_prompt_context_in_txn(
+                        txn,
+                        "handle-b",
+                        "sender",
+                        "item-b"
+                      ) =~
                         request_id
 
-               assert HarklightBriefings.chat_prompt_context_in_txn(txn, "handle-a", "sender", "item-b") ==
+               assert HarklightBriefings.chat_prompt_context_in_txn(
+                        txn,
+                        "handle-a",
+                        "sender",
+                        "item-b"
+                      ) ==
                         ""
 
                :ok
@@ -242,7 +259,10 @@ defmodule Tightbeam.HarklightBriefingsTest do
                [request.id]
              )
 
-    assert %{ok: true, requests: [%{state: "reuse_staged", wake_id: ^wake, send_op_id: ^operation}]} =
+    assert %{
+             ok: true,
+             requests: [%{state: "reuse_staged", wake_id: ^wake, send_op_id: ^operation}]
+           } =
              catchup(ctx, 0)
 
     assert %{ok: true, requests: [%{state: "reused", wake_id: ^wake, send_op_id: ^operation}]} =
@@ -279,7 +299,11 @@ defmodule Tightbeam.HarklightBriefingsTest do
                      prompt: "Investigate #{request_id}",
                      due_at: System.system_time(:millisecond),
                      summon: true,
-                     filing_rule: %{"source" => "identity", "owner" => "substrate", "name" => rule}
+                     filing_rule: %{
+                       "source" => "identity",
+                       "owner" => "substrate",
+                       "name" => rule
+                     }
                    }
                  )
 
@@ -446,6 +470,7 @@ defmodule Tightbeam.HarklightBriefingsTest do
              DB.query(ctx.db, "SELECT status FROM decision_requests WHERE id=?1", [request.id])
   end
 
+  @tag satellite_origin: true
   test "a filed request wake is reused and its compiler reserves one durable send identity",
        ctx do
     load_briefing_rule(ctx, ctx.consumer.session_key)

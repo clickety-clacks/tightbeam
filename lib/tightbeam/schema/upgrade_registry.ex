@@ -40,6 +40,19 @@ defmodule Tightbeam.Schema.UpgradeRegistry do
          "+5741 and +5993 ignore the new index and marker; existing storage, global stamp and quiet-wake predicate remain unchanged. Rollback resumes their previous per-assignment prod policy."}
     },
     %{
+      id: :holder_prod_unused_indexes_retired,
+      domain: :holder_prod_agent_pending,
+      domain_reason:
+        "Agent-level eligibility has no readers for the three historical wake indexes.",
+      predecessor: :present,
+      target: :unused_indexes_retired,
+      phase: :holder_prod_agent_pending_storage,
+      transformation: :retire_unused_indexes_v1,
+      previous_release:
+        {:starts,
+         "Candidate predecessors recreate the historical indexes during boot before their first prodder query; published predecessors do not reference them. No data or global stamp changes."}
+    },
+    %{
       id: :pending_recognition_data_format,
       domain: :pending_recognition,
       domain_reason: "The private in-memory owner can already have format 2 from bootstrap.",
@@ -152,6 +165,18 @@ defmodule Tightbeam.Schema.UpgradeRegistry do
       previous_release:
         {:starts,
          "The trigger-bridge predecessor recreates its expected index on boot; earlier packages ignore its absence. No wake rows, trigger layout or global stamp are changed."}
+    },
+    %{
+      id: :cron_wake_jobs_v1,
+      domain: :wake_storage,
+      domain_reason: "Recurring wake job storage adds an empty table and its due index.",
+      predecessor: :wake_holder_activity_retired_v1,
+      target: :cron_wake_jobs_v1,
+      phase: :wake_storage,
+      transformation: :install_cron_wake_jobs_v1,
+      previous_release:
+        {:starts,
+         "The previous release ignores the new table and continues operating inline recurring wakes while no compact cron roots exist."}
     }
   ]
 

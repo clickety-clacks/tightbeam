@@ -162,7 +162,7 @@ jobs:
           export PATH="$PWD/priv/harness_cli:$PWD/cli/target/release:$PATH"
           MIX_ENV=test mix deps.get
           scripts/verify_mix.sh test/application_test.exs test/containment_test.exs test/known_models_package_test.exs
-          cargo test --locked --manifest-path cli/Cargo.toml --test doctor_exit --test harness_group_authority
+          cargo test --locked --manifest-path cli/Cargo.toml
 
   test:
     if: github.event_name != 'workflow_dispatch' || inputs.docs_validation != 'on'

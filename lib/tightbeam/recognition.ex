@@ -948,7 +948,6 @@ defmodule Tightbeam.Recognition do
     Process.monitor(owner)
     :persistent_term.put({__MODULE__, owner}, self())
     if ready, do: send(self(), :reschedule)
-    Process.send_after(self(), :check_misses, 180_000)
     {:ok, %{db: owner, ready: ready, timer: nil, due_at: nil}}
   end
 
@@ -981,39 +980,6 @@ defmodule Tightbeam.Recognition do
   def handle_info({:retry, _}, state), do: {:noreply, state}
 
   def handle_info(:retry, %{ready: false} = state), do: {:noreply, state}
-
-  def handle_info(:check_misses, state) do
-    if state.ready do
-      with {:error, error} <-
-             safely(fn ->
-               DB.background_pass(fn ->
-                 case DB.query(
-                        state.db,
-                        "SELECT id, nextAt FROM pending_recognition WHERE flagged=0 AND nextAt<?1",
-                        [now() - 60_000]
-                      ) do
-                   {:ok, rows} ->
-                     for [id, next_at] <- rows,
-                         do:
-                           Tightbeam.SchedulerMisses.record(
-                             :recognition,
-                             Failure.reference(id),
-                             max(0, now() - next_at)
-                           )
-
-                     retry_pass(state)
-
-                   {:error, error} ->
-                     raise error
-                 end
-               end)
-             end),
-           do: Logger.error("pending recognition miss check failed; #{failure_fields(error)}")
-    end
-
-    Process.send_after(self(), :check_misses, 180_000)
-    {:noreply, schedule_retry(state)}
-  end
 
   def handle_info({:DOWN, _, :process, owner, _}, %{db: owner} = state),
     do: {:stop, :normal, state}

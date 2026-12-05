@@ -7,6 +7,9 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
   # Match the identified migration and its specific constituent SQL. A
   # recognized stamp or marker gives no blanket exemption to other DDL.
   @constituent_statements %{
+    {:marker, {"supervision_liveness_migrations", "holder-prod-unused-indexes-retired/v1"}} => [
+      ~r/\ADROP INDEX IF EXISTS holder_prod_(own_wake|quiet_wake|pending_wake)\z/
+    ],
     {:marker, {"supervision_liveness_migrations", "wake-holder-activity-retired/v1"}} => [
       ~r/\ADROP INDEX IF EXISTS wakes_holder_activity\z/
     ],

@@ -30,6 +30,7 @@ defmodule Tightbeam.Schema.UpgradePlan do
   ]
 
   @liveness_markers [
+    holder_prod_unused_indexes_retired: "holder-prod-unused-indexes-retired/v1",
     wake_holder_activity_retired: "wake-holder-activity-retired/v1",
     holder_prod_agent_pending: "holder-prod-agent-pending/v1",
     health_redelivery_cycle: "harness-health-cycle-redelivery/v1",
@@ -227,6 +228,7 @@ defmodule Tightbeam.Schema.UpgradePlan do
             fn name -> List.wrap(stored_shape_step(snapshot, name, :current)) end
           ) ++
           List.wrap(marker_step(snapshot, current, :holder_prod_agent_pending)) ++
+          List.wrap(marker_step(snapshot, current, :holder_prod_unused_indexes_retired)) ++
           Enum.flat_map(
             [:compactor_model_rate_limit_source, :coordinator_operator],
             fn name -> List.wrap(stored_shape_step(snapshot, name, :current)) end

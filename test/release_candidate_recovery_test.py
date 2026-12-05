@@ -22,6 +22,38 @@ LOG = (ROOT / 'test/fixtures/release_candidate_recovery/completed-failure.log').
 SHA = 'a' * 40
 REPO = 'clickety-clacks/tightbeam'
 TEST = 'test/db_error_diagnostics_test.exs:53'
+CARGO_TEST = 'harness_process::identity_tests::freeze_wait_accepts_a_slow_normally_exiting_multi_process_tree'
+# Failure-line/list/summary/rerun-hint excerpt from run 47485625807,
+# job 145566579362. Unrelated test output and panic paths are omitted.
+# The final target aggregate is added in the real --no-fail-fast format
+# captured in cargo-no-fail-fast.log; the historical run used fail-fast.
+CARGO_LOG = f'''2026-12-05T07:25:17.0000000Z test {CARGO_TEST} ... FAILED
+2026-12-05T07:25:31.8963614Z failures:
+2026-12-05T07:25:31.8964068Z     {CARGO_TEST}
+
+2026-12-05T07:25:31.8964830Z test result: FAILED. 672 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 18.55s
+
+2026-12-05T07:25:31.8995258Z \x1b[1m\x1b[91merror\x1b[0m: test failed, to rerun pass `--bin tightbeam`
+error: 1 target failed:
+    `--bin tightbeam`
+
+2026-12-05T07:25:31.9340323Z ##[error]Process completed with exit code 101.
+'''
+CARGO_PASS = f'''running 1 test
+test {CARGO_TEST} ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 673 filtered out; finished in 0.01s
+'''
+# Captured with stderr merged into stdout from a dependency-free Cargo package:
+# failing binary target, failing integration target, then passing integration
+# target. Only the temporary compilation path was removed from the output.
+MULTI_CARGO_LOG = (ROOT / 'test/fixtures/release_candidate_recovery/cargo-no-fail-fast.log').read_text()
+
+
+def passing_call(argv, **kwargs):
+    if argv[0] == 'cargo' and '--exact' in argv:
+        kwargs['stdout'].write(CARGO_PASS)
+    return 0
 
 
 def fixtures():
@@ -42,7 +74,7 @@ def fixtures():
 
 class RecoveryTest(unittest.TestCase):
     def validate(self, data=None):
-        return recovery.validate(*(data or fixtures()), REPO, 'main', SHA)
+        return recovery.validate(*(data or fixtures()), REPO, 'main', SHA, workflow=(ROOT / recovery.WORKFLOW).read_text())
 
     def test_completed_test_failure_reuses_the_passed_leg_at_exact_commit(self):
         plan = self.validate()
@@ -51,6 +83,108 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(plan['source_sha'], SHA)
         self.assertEqual(plan['reused'], [{'platform': 'linux-x86_64', 'job_id': 10}])
         self.assertEqual(plan['target_attempt'], 2)
+
+    def test_cargo_failure_is_accepted_with_its_exact_target(self):
+        data = fixtures()
+        data[2]['darwin-aarch64'] = CARGO_LOG
+        data[3]['darwin-aarch64'] = [CARGO_TEST]
+        plan = self.validate(data)
+        self.assertEqual(plan['failed']['darwin-aarch64']['tests'], [CARGO_TEST])
+        self.assertEqual(plan['failed']['darwin-aarch64']['cargo_targets'],
+                         {CARGO_TEST: ['--bin', 'tightbeam']})
+        # The ordinary gate reaches cargo after a passed ExUnit suite.
+        passed_mix = LOG[LOG.index('Finished in'):].replace('1 failure,', '0 failures,')
+        passed_mix = passed_mix.split('##[error]Process')[0]
+        self.assertEqual(recovery.failed_tests(passed_mix + CARGO_LOG), [CARGO_TEST])
+
+    def test_cargo_selector_not_reported_as_failed_is_rejected(self):
+        for requested in ('harness_process::identity_tests', 'another_test', CARGO_TEST + '_other'):
+            with self.subTest(requested=requested), self.assertRaisesRegex(ValueError, 'actual failures'):
+                data = fixtures()
+                data[2]['darwin-aarch64'] = CARGO_LOG
+                data[3]['darwin-aarch64'] = [requested]
+                self.validate(data)
+
+    def test_cargo_compile_crash_and_incomplete_failure_lists_are_rejected(self):
+        for log in (CARGO_LOG.replace('error\x1b[0m: test failed', 'error\x1b[0m: could not compile'),
+                    CARGO_LOG.replace('failures:', 'error[E0308]: mismatched types\nfailures:'),
+                    CARGO_LOG.replace('failures:', 'error: linking failed\nfailures:'),
+                    CARGO_LOG.replace('1 failed;', '2 failed;'),
+                    CARGO_LOG.replace(' ... FAILED', ' ... ok'),
+                    CARGO_LOG.replace('    ' + CARGO_TEST, '    another_test'),
+                    CARGO_LOG.replace('exit code 101.', 'exit code 139.'),
+                    CARGO_LOG.replace('test result: FAILED.', 'test result: incomplete.'),
+                    CARGO_LOG.replace('`--bin tightbeam`', '`--doc`')):
+            with self.subTest(log=log), self.assertRaises(ValueError):
+                recovery.failed_tests(log)
+
+    def test_mixed_exunit_and_cargo_selectors_keep_their_platforms(self):
+        data = fixtures()
+        data[1][1].update(conclusion='failure', labels=['self-hosted', 'tb-linux'], steps=data[1][2]['steps'])
+        data[2]['linux-x86_64'] = CARGO_LOG
+        data[3]['linux-x86_64'] = [CARGO_TEST]
+        plan = self.validate(data)
+        self.assertEqual(plan['failed']['darwin-aarch64']['tests'], [TEST])
+        self.assertEqual(plan['failed']['linux-x86_64']['tests'], [CARGO_TEST])
+        # The same map can also name both kinds on one platform if both ran.
+        data = fixtures()
+        data[2]['darwin-aarch64'] = LOG.split('##[error]Process')[0] + CARGO_LOG
+        data[3]['darwin-aarch64'] = [TEST, CARGO_TEST]
+        self.assertEqual(self.validate(data)['failed']['darwin-aarch64']['tests'], sorted([TEST, CARGO_TEST]))
+
+    def test_cargo_integration_test_uses_the_reported_target(self):
+        log = CARGO_LOG.replace('`--bin tightbeam`', '`--test harness_group_authority`')
+        self.assertEqual(recovery.gate_failures(log)['cargo_targets'][CARGO_TEST],
+                         ['--test', 'harness_group_authority'])
+
+    def test_real_no_fail_fast_output_maps_all_failures_to_their_targets(self):
+        failures = recovery.gate_failures(MULTI_CARGO_LOG)
+        self.assertEqual(failures['tests'], ['integration_failed', 'tests::unit_failed'])
+        self.assertEqual(failures['cargo_targets'],
+                         {'tests::unit_failed': ['--bin', 'tightbeam'],
+                          'integration_failed': ['--test', 'failing']})
+        self.assertIn('test integration_passed ... ok', MULTI_CARGO_LOG)
+
+    def test_no_fail_fast_aggregate_must_cover_every_completed_failed_target(self):
+        for log in (MULTI_CARGO_LOG.replace('2 targets failed:', '1 target failed:'),
+                    MULTI_CARGO_LOG.replace('    `--test failing`\n', ''),
+                    MULTI_CARGO_LOG.replace('    `--test failing`', '    `--test passing`'),
+                    MULTI_CARGO_LOG.split('error: 2 targets failed:')[0] +
+                    '##[error]Process completed with exit code 101.\n'):
+            with self.subTest(log=log), self.assertRaises(ValueError):
+                recovery.gate_failures(log)
+
+    def test_incomplete_or_unaccounted_failure_after_the_last_hint_is_rejected(self):
+        for trailing in ('test extra::failure ... FAILED\n',
+                         'test result: FAILED. 0 passed; 1 failed;\n',
+                         'failures:\n\n---- extra::failure stdout ----\n',
+                         'error: test process crashed\n',
+                         'error[E0308]: mismatched types\n'):
+            with self.subTest(trailing=trailing), self.assertRaises(ValueError):
+                recovery.gate_failures(CARGO_LOG.replace('error: 1 target failed:',
+                                                        trailing + 'error: 1 target failed:'))
+            with self.subTest(after_aggregate=trailing), self.assertRaises(ValueError):
+                recovery.gate_failures(CARGO_LOG.replace('##[error]Process completed',
+                                                        trailing + '##[error]Process completed'))
+
+    def test_exunit_failure_quoting_cargo_output_keeps_its_exunit_classification(self):
+        for quote in ('test result: FAILED. 1 passed; 1 failed;',
+                      'test quoted::cargo ... FAILED\nerror: test failed, to rerun pass `--bin tightbeam`',
+                      'error: could not compile quoted example'):
+            with self.subTest(quote=quote):
+                self.assertEqual(recovery.failed_tests(LOG.replace('Finished in', quote + '\nFinished in')), [TEST])
+
+    def test_cargo_recovery_requires_the_original_workflows_complete_target_command(self):
+        data = fixtures()
+        data[2]['darwin-aarch64'] = CARGO_LOG
+        data[3]['darwin-aarch64'] = [CARGO_TEST]
+        workflow = (ROOT / recovery.WORKFLOW).read_text()
+        for old_workflow in (None, workflow.replace('cargo test --no-fail-fast', 'cargo test')):
+            with self.subTest(workflow=old_workflow), self.assertRaisesRegex(ValueError, 'original candidate workflow'):
+                recovery.validate(*data, REPO, 'main', SHA, workflow=old_workflow)
+        # ExUnit recovery remains compatible with prior fail-fast candidates.
+        self.assertEqual(recovery.validate(*fixtures(), REPO, 'main', SHA, workflow=None)
+                         ['failed']['darwin-aarch64']['tests'], [TEST])
 
     def test_both_failed_platforms_require_and_receive_their_own_selectors(self):
         data = fixtures()
@@ -84,6 +218,34 @@ class RecoveryTest(unittest.TestCase):
             self.assertEqual(plan['request_workflow_sha'], 'b' * 40)
             self.assertEqual(plan['source_sha'], SHA)
             self.assertIn('candidate-test-recovery-123-2', Path(env['GITHUB_OUTPUT']).read_text())
+
+    def test_prepare_binds_cargo_coverage_to_git_show_at_the_candidate_sha(self):
+        for complete in (False, True):
+            with self.subTest(complete=complete), tempfile.TemporaryDirectory() as directory:
+                run, jobs, logs, requested = fixtures()
+                requested['darwin-aarch64'] = [CARGO_TEST]
+                archive = io.BytesIO()
+                with ZipFile(archive, 'w') as output:
+                    output.writestr('test darwin-aarch64/17_Run authoritative gates.txt', CARGO_LOG)
+                workflow = (ROOT / recovery.WORKFLOW).read_text()
+                if not complete:
+                    workflow = workflow.replace('cargo test --no-fail-fast', 'cargo test')
+                args = type('Args', (), {'prior_run_id': '123', 'candidate_sha': SHA, 'candidate_branch': 'main',
+                                         'tests': json.dumps(requested), 'output': f'{directory}/request.json'})()
+                env = {'GITHUB_REPOSITORY': REPO, 'GITHUB_RUN_ID': '456', 'GITHUB_WORKFLOW_SHA': 'b' * 40,
+                       'GITHUB_OUTPUT': f'{directory}/outputs'}
+                with patch.dict(os.environ, env), patch.object(recovery, 'api_json', return_value=run), \
+                     patch.object(recovery, 'pages', return_value=jobs), \
+                     patch.object(recovery, 'api', return_value=archive.getvalue()), \
+                     patch.object(recovery.subprocess, 'check_output', return_value=workflow) as git:
+                    if complete:
+                        recovery.prepare(args)
+                        self.assertTrue(Path(args.output).exists())
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'original candidate workflow'):
+                            recovery.prepare(args)
+                        self.assertFalse(Path(args.output).exists())
+                git.assert_called_once_with(['git', 'show', f'{SHA}:{recovery.WORKFLOW}'], text=True)
 
     def test_same_self_hosted_placement_is_preserved(self):
         data = fixtures()
@@ -192,13 +354,108 @@ class RecoveryTest(unittest.TestCase):
                 self.assertEqual(call.call_args_list[0].args[0], ['scripts/verify_mix.sh', TEST])
                 self.assertEqual(call.call_count, 2 if mix_status == 0 else 1)
                 if mix_status == 0:
-                    self.assertEqual(call.call_args_list[1].args[0], ['cargo', 'test'])
+                    self.assertEqual(call.call_args_list[1].args[0], ['cargo', 'test', '--no-fail-fast'])
                     self.assertEqual(call.call_args_list[1].kwargs['cwd'], 'cli')
                 result = json.loads((Path(args.output) / 'result.json').read_text())
                 passed = mix_status == 0 and cargo_status == 0
                 self.assertEqual(status, 0 if passed else 1)
                 self.assertEqual(result['result'], 'passed' if passed else 'failed')
                 self.assertEqual(result['tests'], [TEST])
+
+    def test_execute_reruns_exact_cargo_targets_without_repeating_passed_mix(self):
+        for target in (['--bin', 'tightbeam'], ['--test', 'harness_group_authority']):
+            for cargo_status in (0, 101):
+                with self.subTest(target=target, status=cargo_status), tempfile.TemporaryDirectory() as directory:
+                    data = fixtures()
+                    data[2]['darwin-aarch64'] = CARGO_LOG.replace('`--bin tightbeam`', '`' + ' '.join(target) + '`')
+                    data[3]['darwin-aarch64'] = [CARGO_TEST]
+                    plan = self.validate(data)
+                    plan.update(request_run_id='456')
+                    request = Path(directory) / 'request.json'
+                    recovery.write_json(request, plan)
+                    args = type('Args', (), {'request': str(request), 'platform': 'darwin-aarch64',
+                                             'output': str(Path(directory) / 'result')})()
+                    def cargo_call(argv, **kwargs):
+                        passing_call(argv, **kwargs)
+                        return cargo_status
+                    with patch.object(recovery.subprocess, 'check_output', return_value=SHA + '\n'), \
+                         patch.object(recovery.subprocess, 'call', side_effect=cargo_call) as call:
+                        status = recovery.execute(args)
+                    self.assertEqual(call.call_count, 1)
+                    self.assertEqual(call.call_args.args[0], ['cargo', 'test', *target, CARGO_TEST, '--', '--exact'])
+                    self.assertEqual(call.call_args.kwargs['cwd'], 'cli')
+                    result = json.loads((Path(args.output) / 'result.json').read_text())
+                    self.assertIsNone(result['mix_exit'])
+                    self.assertEqual(result['cargo_tests'], {CARGO_TEST: cargo_status})
+                    self.assertEqual(status, 0 if cargo_status == 0 else 1)
+
+    def test_execute_mixed_selectors_runs_each_in_its_own_gate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data = fixtures()
+            data[2]['darwin-aarch64'] = LOG.split('##[error]Process')[0] + CARGO_LOG
+            data[3]['darwin-aarch64'] = [TEST, CARGO_TEST]
+            plan = self.validate(data)
+            plan.update(request_run_id='456')
+            request = Path(directory) / 'request.json'
+            recovery.write_json(request, plan)
+            args = type('Args', (), {'request': str(request), 'platform': 'darwin-aarch64',
+                                     'output': str(Path(directory) / 'result')})()
+            with patch.object(recovery.subprocess, 'check_output', return_value=SHA + '\n'), \
+                 patch.object(recovery.subprocess, 'call', side_effect=passing_call) as call:
+                self.assertEqual(recovery.execute(args), 0)
+            self.assertEqual([entry.args[0] for entry in call.call_args_list],
+                             [['scripts/verify_mix.sh', TEST],
+                              ['cargo', 'test', '--bin', 'tightbeam', CARGO_TEST, '--', '--exact']])
+
+    def test_execute_multitarget_plan_reruns_only_the_reported_failed_tests(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data = fixtures()
+            data[2]['darwin-aarch64'] = MULTI_CARGO_LOG
+            data[3]['darwin-aarch64'] = ['tests::unit_failed', 'integration_failed']
+            plan = self.validate(data)
+            plan.update(request_run_id='456')
+            request = Path(directory) / 'request.json'
+            recovery.write_json(request, plan)
+            args = type('Args', (), {'request': str(request), 'platform': 'darwin-aarch64',
+                                     'output': str(Path(directory) / 'result')})()
+            def cargo_call(argv, **kwargs):
+                kwargs['stdout'].write(CARGO_PASS.replace(CARGO_TEST, argv[-3]))
+                return 0
+            with patch.object(recovery.subprocess, 'check_output', return_value=SHA + '\n'), \
+                 patch.object(recovery.subprocess, 'call', side_effect=cargo_call) as call:
+                self.assertEqual(recovery.execute(args), 0)
+            self.assertEqual([entry.args[0] for entry in call.call_args_list],
+                             [['cargo', 'test', '--test', 'failing', 'integration_failed', '--', '--exact'],
+                              ['cargo', 'test', '--bin', 'tightbeam', 'tests::unit_failed', '--', '--exact']])
+            self.assertEqual(json.loads((Path(args.output) / 'result.json').read_text())['cargo_test_evidence'],
+                             {'integration_failed': True, 'tests::unit_failed': True})
+
+    def test_cargo_exit_zero_without_the_exact_test_running_and_passing_fails_recovery(self):
+        for output in ('',
+                       CARGO_PASS.replace('1 passed', '0 passed'),
+                       CARGO_PASS.replace(CARGO_TEST, CARGO_TEST + '_other'),
+                       CARGO_PASS.replace(' ... ok', ' ... ignored'),
+                       f'test {CARGO_TEST} ... ok\n'):
+            with self.subTest(output=output), tempfile.TemporaryDirectory() as directory:
+                data = fixtures()
+                data[2]['darwin-aarch64'] = CARGO_LOG
+                data[3]['darwin-aarch64'] = [CARGO_TEST]
+                plan = self.validate(data)
+                plan.update(request_run_id='456')
+                request = Path(directory) / 'request.json'
+                recovery.write_json(request, plan)
+                args = type('Args', (), {'request': str(request), 'platform': 'darwin-aarch64',
+                                         'output': str(Path(directory) / 'result')})()
+                def cargo_call(argv, **kwargs):
+                    kwargs['stdout'].write(output)
+                    return 0
+                with patch.object(recovery.subprocess, 'check_output', return_value=SHA + '\n'), \
+                     patch.object(recovery.subprocess, 'call', side_effect=cargo_call):
+                    self.assertEqual(recovery.execute(args), 1)
+                result = json.loads((Path(args.output) / 'result.json').read_text())
+                self.assertEqual(result['cargo_exit'], 0)
+                self.assertEqual(result['result'], 'failed')
+                self.assertEqual(result['cargo_test_evidence'], {CARGO_TEST: False})
 
     def test_original_run_and_attempt_choose_the_request_after_main_moves(self):
         plan = self.validate()
@@ -262,7 +519,7 @@ class RecoveryTest(unittest.TestCase):
                         self.assertNotIn('full-suite:', actual)
                         self.assertNotIn('cargo:', actual)
                     else:
-                        self.assertEqual(actual, 'full-suite:\ncargo:test\n')
+                        self.assertEqual(actual, 'full-suite:\ncargo:test --no-fail-fast\n')
 
     def test_no_request_retains_ordinary_rerun_behavior(self):
         with tempfile.TemporaryDirectory() as directory:

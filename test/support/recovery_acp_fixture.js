@@ -42,8 +42,11 @@ const sessions = new Map();
 let nextSession = 0;
 // Optional fixture selection exercises OUR registered Codex text guard only.
 const selectedModel = process.env.RECOVERY_FIXTURE_MODEL || "fixture-model";
-const effortId = process.env.RECOVERY_FIXTURE_MODEL ? "reasoning_effort" : "effort";
-const modeId = process.env.RECOVERY_FIXTURE_MODEL ? "agent-full-access" : "full";
+const accountHarness = process.env.RECOVERY_FIXTURE_ACCOUNT_HARNESS;
+const effortId = process.env.RECOVERY_FIXTURE_MODEL && accountHarness !== "claude"
+  ? "reasoning_effort" : "effort";
+const modeId = accountHarness === "claude" ? "bypassPermissions" :
+  process.env.RECOVERY_FIXTURE_MODEL ? "agent-full-access" : "full";
 const options = () => ({ configOptions: [
   { id: "model", name: "Model", type: "select", currentValue: selectedModel,
     options: [{ value: selectedModel, name: "Fixture Model" }] },
@@ -63,6 +66,10 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         agentCapabilities: { loadSession: true },
         agentInfo: { name: "recovery-test-fixture", version: "1.0.0" } });
     case "session/new": {
+      if (accountHarness === "codex" && fs.existsSync(path.join(home, "reject-login"))) {
+        fs.writeFileSync(path.join(home, "login-rejected"), "synthetic pre-inference 401\n");
+        return send({ id: frame.id, error: { code: -32000, status: 401, message: "Unauthorized" } });
+      }
       if (typeof p.cwd !== "string" || !Array.isArray(p.mcpServers)) {
         return reject(frame.id, "session/new requires cwd and mcpServers");
       }
@@ -91,6 +98,22 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         return reject(frame.id, "fixture requires a known session and text prompt");
       }
       const text = p.prompt.map((part) => part.text).join("\n");
+      if (accountHarness && text.includes("ACCOUNT_MID_PROMPT")) {
+        send({ method: "session/update", params: { sessionId: p.sessionId,
+          update: { sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "partial synthetic reply" } } } });
+        return send({ id: frame.id, error: { code: -32000, status: 401, message: "Unauthorized" } });
+      }
+      if (accountHarness && ((text.includes("ACCOUNT_ALL_OUT") &&
+          !fs.existsSync(path.join(home, "quota-restored"))) ||
+          (process.env.RECOVERY_FIXTURE_EXHAUSTED === "1" && text.includes("ACCOUNT_QUOTA")))) {
+        const data = accountHarness === "claude"
+          ? { errorKind: "rate_limit" }
+          : { codexErrorInfo: "usageLimitExceeded" };
+        return send({ id: frame.id, error: {
+          code: -32000, message: "You've hit your weekly limit.", data
+        } });
+      }
       // The controller uses this explicit arena barrier to observe A running.
       // Its first attempt remains pending so restart marks that turn failed_unknown.
       // AC4 then redelivers the same source after the queued successor succeeds;

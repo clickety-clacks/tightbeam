@@ -3,6 +3,7 @@ alias Tightbeam.{Boot, DB, Harness}
 [payload, base | options] = System.argv()
 recovery_probe? = options == ["record-recovery"]
 owner_restart? = options == ["database-owner-restart"]
+lost_signal? = options == ["recognition-lost-signal"]
 database_refusal? = options == ["database-admission-refusal"]
 catalog_refusal? = options == ["catalog-publication-refusal"]
 
@@ -20,8 +21,8 @@ epoch_refusal =
   end
 
 true =
-  options == [] or recovery_probe? or owner_restart? or database_refusal? or catalog_refusal? or
-    epoch_refusal != nil
+  options == [] or recovery_probe? or owner_restart? or lost_signal? or database_refusal? or
+    catalog_refusal? or epoch_refusal != nil
 
 true = Path.expand(payload) == Path.expand(Application.app_dir(:tightbeam))
 arena = Path.expand(base)
@@ -300,6 +301,88 @@ end
 
 http_ok = fn -> http_ok_at.(port) end
 http_ok.()
+
+if lost_signal? do
+  alias Tightbeam.{Recognition, RecognitionRestartProbe}
+
+  probe_rows = fn ->
+    {:ok, rows} = DB.query(DB, "SELECT id FROM recognition_restart_probe ORDER BY id")
+    rows
+  end
+
+  pending = fn ->
+    {:ok, rows} = DB.query(DB, "SELECT id FROM pending_recognition")
+    rows
+  end
+
+  RecognitionRestartProbe.ensure_table!(DB)
+  owner = Process.whereis(DB)
+  worker = :sys.get_state(owner).retry
+  # The serving owner's worker is active. It receives nothing from this
+  # commit: it is suspended until the owner is killed, as if the writer
+  # exited before sending the commit's handoff.
+  assert %{ready: true} = :sys.get_state(worker)
+  :ok = :sys.suspend(worker)
+  due_at = System.system_time(:millisecond) + 300
+  before = MapSet.new(pending.())
+
+  {:ok, _} =
+    DB.transaction(DB, fn txn ->
+      Recognition.record(txn, &RecognitionRestartProbe.recognize/2, 1, [], next_at: due_at)
+    end)
+
+  assert [[row_id]] = pending.() |> MapSet.new() |> MapSet.difference(before) |> MapSet.to_list()
+
+  assert {:ok, [[^due_at]]} =
+           DB.query(DB, "SELECT nextAt FROM pending_recognition WHERE id=?1", [row_id])
+
+  ours = fn -> Enum.filter(pending.(), &(&1 == [row_id])) end
+  assert probe_rows.() == []
+  runtime_monitor = Process.monitor(runtime)
+  worker_monitor = Process.monitor(worker)
+  Process.exit(owner, :kill)
+  assert_receive {:DOWN, ^worker_monitor, :process, ^worker, _reason}, 30_000
+  assert_receive {:DOWN, ^runtime_monitor, :process, ^runtime, _reason}, 30_000
+
+  restarted =
+    Enum.into(Supervisor.which_children(root), %{}, fn {id, pid, _, _} -> {id, pid} end)
+
+  assert is_pid(restarted[DB]) and restarted[DB] != owner
+  replacement = restarted[Tightbeam.RuntimeSupervisor]
+  assert is_pid(replacement) and replacement != runtime
+
+  # No activation or nudge from here: the root restart and the gateway's
+  # owner binding are the only things that can wake the replacement worker.
+  deadline = System.monotonic_time(:millisecond) + 15_000
+
+  wait_for_replay = fn wait ->
+    case {probe_rows.(), ours.()} do
+      {[[1]], []} ->
+        :ok
+
+      _ ->
+        assert System.monotonic_time(:millisecond) < deadline,
+               "lost-signal row was not replayed by the replacement owner"
+
+        Process.sleep(20)
+        wait.(wait)
+    end
+  end
+
+  wait_for_replay.(wait_for_replay)
+  replacement_worker = :sys.get_state(restarted[DB]).retry
+  assert replacement_worker != worker
+  assert %{ready: true} = :sys.get_state(replacement_worker)
+  # Settled once: one effect row, no pending row, and nothing more after a
+  # further due interval.
+  Process.sleep(500)
+  assert probe_rows.() == [[1]]
+  assert ours.() == []
+  refute File.exists?(tripwire)
+  :ok = Application.stop(:tightbeam)
+  IO.puts("gateway recovery: replacement owner replayed the lost-signal row once")
+  System.halt(0)
+end
 
 if owner_restart? do
   alias Tightbeam.{LaneManager, Ledger}

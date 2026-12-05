@@ -25,6 +25,9 @@ defmodule Tightbeam.LaneManager do
     provider_accounts_enabled: false
   ]
 
+  # Delay before retrying a terminal publication pass the database refused.
+  @republish_retry_ms 1_000
+
   @doc """
   Start the reconciler. Required opts: `:lane_sup` (the lane
   DynamicSupervisor), `:task_sup`, `:runner` (passed through to lanes).
@@ -201,7 +204,7 @@ defmodule Tightbeam.LaneManager do
 
   def handle_cast({:publish_terminals, seqs}, state) do
     seqs = MapSet.new(seqs)
-    republish_terminals(state, false, &MapSet.member?(seqs, &1.seq))
+    republish_terminals(state, &MapSet.member?(seqs, &1.seq))
     {:noreply, state}
   end
 
@@ -215,6 +218,11 @@ defmodule Tightbeam.LaneManager do
   def handle_info(:tick, state) do
     schedule(state.interval)
     {:noreply, do_reconcile(state, :scheduled)}
+  end
+
+  def handle_info({:republish_terminals, select}, state) do
+    republish_terminals(state, select)
+    {:noreply, state}
   end
 
   def handle_info({ref, {:ok, released}}, %{park_recovery: ref} = state) do
@@ -245,7 +253,7 @@ defmodule Tightbeam.LaneManager do
     Process.demonitor(ref, [:flush])
 
     case result do
-      {:ok, [_ | _]} -> republish_terminals(state, false)
+      {:ok, [_ | _]} -> republish_terminals(state)
       {:error, reason} -> log_failure("lane repair task failed", "error", reason)
       _ -> :ok
     end
@@ -259,7 +267,7 @@ defmodule Tightbeam.LaneManager do
         state = %{state | lanes: lanes}
         # A lane that died may have committed a terminal it never published.
         if abnormal_exit?(reason),
-          do: republish_terminals(state, false, &(&1.session_key == key))
+          do: republish_terminals(state, &(&1.session_key == key))
 
         {:noreply, repair_lane(state, key)}
 
@@ -279,7 +287,9 @@ defmodule Tightbeam.LaneManager do
   defp reconcile_pass(state, mode) do
     detect = mode == :scheduled
     state = recover_failed_parks(state)
-    republish_terminals(state, detect)
+    # Every path that ends a turn publishes it or hands it here at commit, so
+    # only startup and an explicit reconcile sweep for unpublished terminals.
+    unless detect, do: republish_terminals(state)
 
     Enum.reduce(
       Enum.uniq(
@@ -329,32 +339,36 @@ defmodule Tightbeam.LaneManager do
   defp abnormal_exit?(reason),
     do: reason not in [:normal, :shutdown] and not match?({:shutdown, _}, reason)
 
-  defp republish_terminals(state, detect, select \\ fn _row -> true end) do
-    DB.background_pass(fn ->
-      # Re-publish terminals whose publication may have been lost to a crash —
-      # to the WIRE, not just the ledger: without frames, a client whose turn
-      # died with the gateway keeps a stuck typing indicator forever.
-      for %{seq: seq} = row <- Ledger.unpublished_terminals(state.db),
-          select.(row),
-          not detect or System.system_time(:millisecond) - row.ended_at >= 10_000,
-          not lane_publishing?(seq),
-          unpublished?(state.db, seq) do
-        # Same notification as the lane's own publish, before the mark, so a
-        # crash before publishedAt is set repeats all of it.
-        state.terminal_publisher.(row)
-        Tightbeam.Wakes.recipient_ready(state.wake_scheduler, row.session_key)
-        state.on_terminal.(row.session_key, seq)
-        Ledger.mark_published(state.db, seq)
+  defp republish_terminals(state, select \\ fn _row -> true end) do
+    pass =
+      DB.background_pass(
+        fn -> publish_unpublished(state, select) end,
+        :deferred
+      )
 
-        if detect,
-          do:
-            Tightbeam.SchedulerMisses.record(
-              :lane_terminal,
-              seq,
-              max(0, System.system_time(:millisecond) - row.ended_at)
-            )
-      end
-    end)
+    # No scheduled pass sweeps behind this one, so a refused pass is owed:
+    # retry the same selection until the database answers.
+    if pass == :deferred,
+      do: Process.send_after(self(), {:republish_terminals, select}, @republish_retry_ms)
+
+    :ok
+  end
+
+  defp publish_unpublished(state, select) do
+    # Re-publish terminals whose publication may have been lost to a crash —
+    # to the WIRE, not just the ledger: without frames, a client whose turn
+    # died with the gateway keeps a stuck typing indicator forever.
+    for %{seq: seq} = row <- Ledger.unpublished_terminals(state.db),
+        select.(row),
+        not lane_publishing?(seq),
+        unpublished?(state.db, seq) do
+      # Same notification as the lane's own publish, before the mark, so a
+      # crash before publishedAt is set repeats all of it.
+      state.terminal_publisher.(row)
+      Tightbeam.Wakes.recipient_ready(state.wake_scheduler, row.session_key)
+      state.on_terminal.(row.session_key, seq)
+      Ledger.mark_published(state.db, seq)
+    end
   end
 
   # A live lane registers a terminal it is committing and publishing before the
