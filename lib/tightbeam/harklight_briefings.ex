@@ -520,7 +520,8 @@ defmodule Tightbeam.HarklightBriefings do
              "bound send does not match its durable request association"}
         end
 
-      operation && operation.state == "pending" && is_integer(operation.attempted_at) ->
+      operation && operation.state == "pending" && is_integer(operation.attempted_at) &&
+          not operation.refused ->
         if operation.session_key == call.session_key and
              decision_request_id(operation.payload) == request_id do
           {:ok, %{action: :recover, op_id: operation.op_id, message_id: operation.message_id}}
@@ -570,7 +571,21 @@ defmodule Tightbeam.HarklightBriefings do
          "stored Harklight operation is missing; refusing to prepare another send"}
 
       true ->
-        op_id = (existing && existing.send_op_id) || Id.uuid4()
+        # Harklight definitely refused the stored send, so nothing can be
+        # recovered from it. A new send gets a fresh operation; the refused one
+        # stays settled as it is.
+        refused? = operation != nil and operation.refused
+
+        op_id =
+          if(refused?, do: Id.uuid4(), else: (existing && existing.send_op_id) || Id.uuid4())
+
+        if refused?,
+          do:
+            Txn.q(
+              txn,
+              "UPDATE harklight_decision_briefings SET sendOpId=?3,handle=NULL,senderId=NULL,messageId=NULL WHERE requestId=?1 AND bindingKey=?2",
+              [request_id, key, op_id]
+            )
 
         persist_in_txn(
           txn,
@@ -582,9 +597,9 @@ defmodule Tightbeam.HarklightBriefings do
           call.session_key,
           wake_id,
           op_id,
-          existing && existing.handle,
-          existing && existing.sender_id,
-          existing && existing.message_id,
+          if(refused?, do: nil, else: existing && existing.handle),
+          if(refused?, do: nil, else: existing && existing.sender_id),
+          if(refused?, do: nil, else: existing && existing.message_id),
           now,
           key
         )
@@ -1401,11 +1416,12 @@ defmodule Tightbeam.HarklightBriefings do
   defp operation_in_txn(txn, op_id) do
     case Txn.q(
            txn,
-           "SELECT opId,sessionKey,payload,handle,senderId,messageId,state,attemptedAt FROM harklight_send_operations WHERE opId=?1",
+           "SELECT s.opId,s.sessionKey,s.payload,s.handle,s.senderId,s.messageId,s.state,s.attemptedAt,r.outcome FROM harklight_send_operations s LEFT JOIN harklight_command_results r ON r.opId=s.opId WHERE s.opId=?1",
            [op_id]
          ) do
-      [[op_id, session, payload, handle, sender, message, state, attempted_at]] ->
+      [[op_id, session, payload, handle, sender, message, state, attempted_at, outcome]] ->
         %{
+          refused: state == "pending" and outcome == "refused",
           op_id: op_id,
           session_key: session,
           payload: payload,

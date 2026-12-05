@@ -439,6 +439,88 @@ defmodule Tightbeam.HarklightBriefingsTest do
     end
   end
 
+  test "a linked send after a definite Harklight refusal sends with a fresh operation", ctx do
+    load_briefing_rule(ctx, ctx.consumer.session_key)
+    request = open_request(ctx, "Choose one route?")
+    call = briefing_send_call(session_call(ctx.consumer.session_key), request.id)
+    handle = "a1424ed8-763c-4b13-9a0d-55a70cd65b17"
+    parent = self()
+
+    prepared = fn op_id ->
+      %{
+        kind: "prepared",
+        operation: "send",
+        op_id: op_id,
+        request_id: op_id,
+        session_handle: handle,
+        prepared: %{
+          sender: call.params.sender_id,
+          session: handle,
+          files: [],
+          message: %{title: call.params.title, message_type: "request"}
+        }
+      }
+    end
+
+    runner = fn refuse? ->
+      fn
+        ["journal-id"] ->
+          {JSON.encode!(%{kind: "journal", journal_id: "briefing-journal"}), 0}
+
+        ["send", "--prepare", "--op-id", op_id | _] ->
+          send(parent, {:prepared, op_id})
+          {JSON.encode!(prepared.(op_id)), 0}
+
+        ["send", "--execute", "--op-id", op_id] when refuse? ->
+          {JSON.encode!(%{
+             kind: "refused",
+             operation: "send",
+             op_id: op_id,
+             status: 403,
+             error: "forbidden"
+           }), 2}
+
+        ["send", "--execute", "--op-id", op_id] ->
+          {JSON.encode!(%{
+             kind: "committed",
+             operation: "send",
+             op_id: op_id,
+             request_id: op_id,
+             item_id: "resent-item",
+             prepared: prepared.(op_id).prepared,
+             response: %{
+               rev: 2,
+               message: %{
+                 item_id: "resent-item",
+                 sender: call.params.sender_id,
+                 session: handle,
+                 revision: 1
+               }
+             }
+           }), 0}
+      end
+    end
+
+    assert %{outcome: "refused", op_id: refused_op} =
+             HarklightSend.send_request(ctx.db, call, runner: runner.(true))
+
+    assert_received {:prepared, ^refused_op}
+
+    assert %{outcome: "committed", op_id: resent_op, message_id: "resent-item"} =
+             HarklightSend.send_request(ctx.db, call, runner: runner.(false))
+
+    assert resent_op != refused_op
+    assert_received {:prepared, ^resent_op}
+
+    assert {:ok, [["refused"]]} =
+             DB.query(ctx.db, "SELECT outcome FROM harklight_command_results WHERE opId=?1", [
+               refused_op
+             ])
+
+    assert {:ok, %{action: :existing, op_id: ^resent_op, message_id: "resent-item"}} =
+             HarklightBriefings.reserve_send(ctx.db, call, request.id)
+  end
+
   test "an open linked progress send returns the exact Agent prepare refusal", ctx do
     load_briefing_rule(ctx, ctx.consumer.session_key)
     request = open_request(ctx, "Choose one route?")
