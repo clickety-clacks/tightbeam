@@ -3563,6 +3563,58 @@ defmodule Tightbeam.WorkItemBracketsTest do
     assert get(ctx, item.id).wait.active
   end
 
+  test "a compact item dependency keeps its trigger and settles with compact writes off", ctx do
+    item = create(ctx, {:user, "carla"}, %{title: "Waiting for an assignment"})
+    upstream = create(ctx, {:user, "carla"}, %{title: "Upstream work"})
+    {:ok, resolver} = disp_assign(ctx, {:user, "carla"}, "holder", "Dependency", upstream.id)
+    sentinel = Wakes.no_deadline()
+    Application.put_env(:tightbeam, :compact_wake_writes, true)
+
+    assert %{wait: %{active: true, wakeId: wake_id}} =
+             record_item_wait(ctx, item.id, %{assignment_id: resolver.id})
+
+    assert {:ok, [[^sentinel, nil, "dependency", "assignment", resolver_id]]} =
+             DB.query(
+               ctx.db,
+               """
+               SELECT w.dueAt,w.waitMode,t.waitMode,t.resolverKind,t.resolverId
+               FROM wakes w JOIN wake_triggers t USING(wakeId) WHERE w.wakeId=?1
+               """,
+               [wake_id]
+             )
+
+    assert resolver_id == resolver.id
+    Application.put_env(:tightbeam, :compact_wake_writes, false)
+
+    for item_waits? <- [false, true], wait_links? <- [false, true] do
+      Application.put_env(:tightbeam, :work_item_waits_enabled, item_waits?)
+      Application.put_env(:tightbeam, :wait_links_enabled, wait_links?)
+      result = get(ctx, item.id)
+
+      if item_waits? do
+        assert %{wait: %{active: true, wakeId: ^wake_id} = wait} = result
+        assert Map.has_key?(wait, :waitOn) == wait_links?
+      else
+        refute Map.has_key?(result, :wait)
+      end
+    end
+
+    assert %{assignment: %{outcome: "completed"}} = complete(ctx, "holder", resolver.id)
+
+    assert %{wait: %{active: false, wakeId: ^wake_id, recognitionPath: "success"}} =
+             get(ctx, item.id)
+
+    assert {:ok, [[nil, "success"]]} =
+             DB.query(
+               ctx.db,
+               """
+               SELECT w.recognitionPath,t.recognitionPath FROM wakes w
+               JOIN wake_triggers t USING(wakeId) WHERE w.wakeId=?1
+               """,
+               [wake_id]
+             )
+  end
+
   test "invalid declarations refuse without quieting the current reminder", ctx do
     item = create(ctx, {:user, "carla"}, %{title: "Keep reminder"})
     original = routing_wake_id(ctx.db, item.id)

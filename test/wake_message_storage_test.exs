@@ -2,6 +2,7 @@ defmodule Tightbeam.WakeMessageStorageTest do
   use Tightbeam.TestCase, async: false
 
   alias Tightbeam.{
+    ConditionFacts,
     DB,
     Delivery,
     GuardRuntimeFixture,
@@ -29,6 +30,136 @@ defmodule Tightbeam.WakeMessageStorageTest do
     db = start_supervised!({DB, db_opts})
     :ok = Schema.ensure_all(db)
     %{db: db, db_opts: db_opts}
+  end
+
+  test "inline and compact fact or fallback sources keep filing order in one delivery",
+       %{db: db} do
+    seed_recipients(db)
+
+    fact_input = %{
+      kind: "fixture-ready",
+      scope: "match",
+      origin: "process:test",
+      owner_user_id: "owner"
+    }
+
+    assert {:ok, %{fact_id: earlier_fact}} =
+             DB.transaction(db, &ConditionFacts.file_in_txn(&1, fact_input))
+
+    for {id, compact?, scope, due_at} <- [
+          {"inline-match", false, "match", Wakes.no_deadline()},
+          {"compact-fallback", true, "different", 1},
+          {"compact-match", true, "match", Wakes.no_deadline()},
+          {"inline-fallback", false, "different", 1}
+        ] do
+      Application.put_env(:tightbeam, :compact_wake_writes, compact?)
+
+      assert %{wake_id: ^id, condition_after_id: ^earlier_fact} =
+               Wakes.schedule(db, %{
+                 wake_id: id,
+                 session_key: "recipient",
+                 origin: "process:test",
+                 prompt: id,
+                 due_at: due_at,
+                 condition_kind: fact_input.kind,
+                 condition_scope: scope,
+                 compact_trigger: true
+               })
+    end
+
+    Application.put_env(:tightbeam, :compact_wake_writes, false)
+
+    assert {:ok, []} =
+             DB.transaction(db, &Wakes.recognize_condition_fact_in_txn(&1, earlier_fact))
+
+    assert {:ok, [[0]]} =
+             DB.query(db, "SELECT COUNT(*) FROM wakes WHERE firedAt IS NOT NULL")
+
+    assert %{fact_id: fact_id} = ConditionFacts.file(db, :compact_writer_scheduler, fact_input)
+    assert fact_id > earlier_fact
+
+    assert {:ok,
+            [
+              ["inline-match", "condition"],
+              ["compact-fallback", "fallback"],
+              ["compact-match", "condition"],
+              ["inline-fallback", "fallback"]
+            ]} =
+             DB.query(db, "SELECT wakeId,firedBy FROM wakes ORDER BY rowid")
+
+    registry = start_supervised!({Tightbeam.ConnRegistry, name: nil})
+    lane = __MODULE__.Lane
+    start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, lane})
+    opts = [conn_registry: registry, lane_manager: lane]
+
+    assert [carrier] =
+             NoticeBatcher.recover(db, System.system_time(:millisecond), opts, "recipient")
+
+    assert Enum.map(Wakes.digest_members(db, carrier), & &1.wake_id) ==
+             ["inline-match", "compact-fallback", "compact-match", "inline-fallback"]
+
+    assert {:ok, turn} = Ledger.claim_next(db, "recipient", "test")
+    assert turn.wake_id == carrier
+    assert :ok = Ledger.finish(db, turn.seq, "delivered", nil, owner_lease: turn.owner_lease)
+    assert [] = NoticeBatcher.recover(db, System.system_time(:millisecond), opts, "recipient")
+  end
+
+  test "a compact trigger commits atomically and delivers after reopening with the switch off",
+       %{db: db, db_opts: db_opts} do
+    seed_recipients(db)
+    Application.put_env(:tightbeam, :compact_wake_writes, true)
+
+    input = %{
+      wake_id: "compact-timer",
+      session_key: "recipient",
+      origin: "process:test",
+      prompt: "Scheduled notice",
+      due_at: 1,
+      compact_trigger: true
+    }
+
+    :ok =
+      DB.execute(db, """
+      CREATE TRIGGER refuse_companion BEFORE INSERT ON wake_triggers
+      BEGIN SELECT RAISE(ABORT, 'companion refused'); END
+      """)
+
+    assert {:error, %DB.Error{message: message}} =
+             DB.transaction(db, &Wakes.schedule_in_txn(&1, input))
+
+    assert message =~ "companion refused"
+
+    assert {:ok, [[0, 0]]} =
+             DB.query(db, """
+             SELECT (SELECT COUNT(*) FROM wakes WHERE wakeId='compact-timer'),
+                    (SELECT COUNT(*) FROM wake_triggers WHERE wakeId='compact-timer')
+             """)
+
+    :ok = DB.execute(db, "DROP TRIGGER refuse_companion")
+    assert %{wake_id: "compact-timer", due_at: 1} = Wakes.schedule(db, input)
+
+    assert {:ok, [[1]]} =
+             DB.query(db, "SELECT dueAt FROM wake_triggers WHERE wakeId='compact-timer'")
+
+    Application.put_env(:tightbeam, :compact_wake_writes, false)
+    stop_supervised!(DB)
+    db = start_supervised!({DB, db_opts})
+    :ok = Schema.ensure_all(db)
+
+    registry = start_supervised!({Tightbeam.ConnRegistry, name: nil})
+    lane = __MODULE__.Lane
+    start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, lane})
+    opts = [conn_registry: registry, lane_manager: lane]
+
+    assert [carrier] = NoticeBatcher.recover(db, 1, opts, "recipient")
+    assert [%{wake_id: "compact-timer"}] = Wakes.digest_members(db, carrier)
+    assert {:ok, turn} = Ledger.claim_next(db, "recipient", "test")
+    assert turn.wake_id == carrier
+    assert turn.prompt =~ "Scheduled notice"
+    assert :ok = Ledger.finish(db, turn.seq, "delivered", nil, owner_lease: turn.owner_lease)
+    assert [] = NoticeBatcher.recover(db, 1, opts, "recipient")
+    assert %{state: "fired", delivered_turn_seq: seq} = Wakes.get(db, "compact-timer")
+    assert seq == turn.seq
   end
 
   test "ordinary retry commits its linked payload and lineage together, then delivers with the flag off",

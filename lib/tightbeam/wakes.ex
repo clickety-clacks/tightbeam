@@ -1740,54 +1740,15 @@ defmodule Tightbeam.Wakes do
         else: :create_source
 
     rows =
-      NoticeTransition.apply_in_txn(txn, action, [
-        wake.wake_id,
-        wake.session_key,
-        wake.target_role,
-        wake.origin,
-        wake.prompt,
-        wake.consumer,
-        wake.due_at,
-        wake.created_at,
-        wake.reresolve,
-        wake.reresolve_seed,
-        wake.reresolve_rung,
-        wake.condition_kind,
-        wake.condition_scope,
-        wake.condition_after_id,
-        wake.creator_session_key,
-        if(wake.rumination, do: 1, else: 0),
-        wake.work_item_id,
-        wake.assignment_id,
-        wake.target_gate,
-        wake.class,
-        wake.class_election,
-        wake.delivery_rule,
-        if(wake.digest, do: 1, else: 0),
-        if(wake.summon, do: 1, else: 0),
-        wake.owner_user_id,
-        wake.obligation_ref,
-        wake.wait_mode,
-        encode_optional(wake.predicate),
-        wake.resolver_kind,
-        wake.resolver_id,
-        wake.resolver_holder,
-        wake.resolver_addressee,
-        wake.necessity,
-        wake.verification_assignment_id,
-        wake.verification_holder_key,
-        wake.selected_policy_name,
-        wake.verification_state,
-        wake.verification_attest_id,
-        wake.verification_notice_wake_id,
-        wake.originating_turn_seq,
-        wake.recognition_at,
-        wake.recognition_path,
-        wake.recognition_reason,
-        encode_optional(wake.recognition_evidence),
-        wake.recognition_disposition,
-        encode_optional(wake.recognition_transition)
-      ])
+      if input[:compact_trigger] == true and wake.consumer == "prompt" and not wake.digest and
+           is_nil(dated_assignment_id) and Tightbeam.FeatureFlags.compact_wake_writes?() do
+        {inline, trigger} = WakeTriggers.split_for_write(wake, no_deadline())
+        rows = insert_source_in_txn(txn, action, inline)
+        NoticeTransition.apply_in_txn(txn, :create_trigger, trigger)
+        rows
+      else
+        insert_source_in_txn(txn, action, wake)
+      end
 
     if dated_continuation? do
       admit_continuation_in_txn(txn, wake)
@@ -1884,6 +1845,57 @@ defmodule Tightbeam.Wakes do
       else: wake
   end
 
+  defp insert_source_in_txn(txn, action, wake) do
+    NoticeTransition.apply_in_txn(txn, action, [
+      wake.wake_id,
+      wake.session_key,
+      wake.target_role,
+      wake.origin,
+      wake.prompt,
+      wake.consumer,
+      wake.due_at,
+      wake.created_at,
+      wake.reresolve,
+      wake.reresolve_seed,
+      wake.reresolve_rung,
+      wake.condition_kind,
+      wake.condition_scope,
+      wake.condition_after_id,
+      wake.creator_session_key,
+      if(wake.rumination, do: 1, else: 0),
+      wake.work_item_id,
+      wake.assignment_id,
+      wake.target_gate,
+      wake.class,
+      wake.class_election,
+      wake.delivery_rule,
+      if(wake.digest, do: 1, else: 0),
+      if(wake.summon, do: 1, else: 0),
+      wake.owner_user_id,
+      wake.obligation_ref,
+      wake.wait_mode,
+      encode_optional(wake.predicate),
+      wake.resolver_kind,
+      wake.resolver_id,
+      wake.resolver_holder,
+      wake.resolver_addressee,
+      wake.necessity,
+      wake.verification_assignment_id,
+      wake.verification_holder_key,
+      wake.selected_policy_name,
+      wake.verification_state,
+      wake.verification_attest_id,
+      wake.verification_notice_wake_id,
+      wake.originating_turn_seq,
+      wake.recognition_at,
+      wake.recognition_path,
+      wake.recognition_reason,
+      encode_optional(wake.recognition_evidence),
+      wake.recognition_disposition,
+      encode_optional(wake.recognition_transition)
+    ])
+  end
+
   @doc false
   def consume_internal_in_txn(%Txn{} = txn, wake_id) when is_binary(wake_id) do
     NoticeTransition.apply_in_txn(txn, :consume_internal, [wake_id, now()])
@@ -1942,6 +1954,7 @@ defmodule Tightbeam.Wakes do
           txn,
           Map.merge(input, %{
             obligation_ref: input.work_item_id,
+            compact_trigger: true,
             wait_mode: "dependency",
             predicate: evaluation.canonical,
             resolver_kind: resolver.kind,
