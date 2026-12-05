@@ -200,8 +200,6 @@ jobs:
         include:
           - os: ubuntu-latest
             platform: linux-x86_64
-          - os: macos-latest
-            platform: darwin-aarch64
     name: test ${{ matrix.platform }}
     # Linux candidate tests run on the self-hosted pool, which carries only
     # release work. By default the macOS candidate tests run on a hosted arm64
@@ -215,7 +213,7 @@ jobs:
       ${{ matrix.platform == 'linux-x86_64' && fromJSON('["self-hosted", "tb-linux"]')
       || needs.metadata.outputs.darwin_test_runner == 'self-hosted-tb-macos' && fromJSON('["self-hosted", "tb-macos"]')
       || 'macos-latest' }}
-    steps:
+    steps: &candidate-test-steps
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.metadata.outputs.candidate_sha }}
@@ -356,6 +354,31 @@ jobs:
             ${{ env.DD36_DARWIN_DIAGNOSTIC_DIR }}/crash.json
             ${{ env.DD36_DARWIN_DIAGNOSTIC_DIR }}/full.log
 
+
+  test-darwin:
+    needs: metadata
+    if: needs.metadata.outputs.candidate_branch != 'release-candidate/dd36-darwin-diagnostic-8664'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            platform: darwin-aarch64
+    name: test ${{ matrix.platform }}
+    # Linux candidate tests run on the self-hosted pool, which carries only
+    # release work. By default the macOS candidate tests run on a hosted arm64
+    # runner, the same macos-latest image pull request CI uses for its macOS
+    # suite: the shared self-hosted Macs can be loaded heavily enough by other
+    # work that the suite times out. A manual run of main may explicitly choose
+    # the self-hosted tb-macos runner (validated in metadata). The package and
+    # proof jobs below still build and check the shipped archives on the
+    # self-hosted pools.
+    runs-on: >-
+      ${{ matrix.platform == 'linux-x86_64' && fromJSON('["self-hosted", "tb-linux"]')
+      || needs.metadata.outputs.darwin_test_runner == 'self-hosted-tb-macos' && fromJSON('["self-hosted", "tb-macos"]')
+      || 'macos-latest' }}
+    steps: *candidate-test-steps
+
   darwin-diagnostic:
     needs: metadata
     if: needs.metadata.outputs.candidate_branch == 'release-candidate/dd36-darwin-diagnostic-8664'
@@ -434,11 +457,9 @@ jobs:
         include:
           - os: ubuntu-latest
             platform: linux-x86_64
-          - os: macos-latest
-            platform: darwin-aarch64
     name: package ${{ matrix.platform }}
     runs-on: ${{ matrix.platform == 'linux-x86_64' && fromJSON('["self-hosted", "tb-linux"]') || fromJSON('["self-hosted", "tb-macos"]') }}
-    steps:
+    steps: &candidate-package-steps
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.metadata.outputs.candidate_sha }}
@@ -508,11 +529,27 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  proof:
+
+  package-darwin:
+    needs: [metadata, test-darwin]
+    if: needs.metadata.outputs.candidate_branch != 'release-candidate/dd36-darwin-diagnostic-8664' && success()
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            platform: darwin-aarch64
+    name: package ${{ matrix.platform }}
+    runs-on: ${{ matrix.platform == 'linux-x86_64' && fromJSON('["self-hosted", "tb-linux"]') || fromJSON('["self-hosted", "tb-macos"]') }}
+    steps: *candidate-package-steps
+
+  proof-linux:
     needs: [metadata, package]
     if: ${{ success() }}
     runs-on: [self-hosted, tb-linux]
-    steps:
+    env:
+      PROOF_PLATFORM: linux-x86_64
+    steps: &candidate-proof-steps
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.metadata.outputs.candidate_sha }}
@@ -525,7 +562,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          pattern: candidate-staging-${{ needs.metadata.outputs.candidate_sha }}-*
+          pattern: candidate-staging-${{ needs.metadata.outputs.candidate_sha }}-${{ env.PROOF_PLATFORM == 'all' && '*' || env.PROOF_PLATFORM }}
           path: evidence
           merge-multiple: true
 
@@ -536,12 +573,14 @@ jobs:
           WORKFLOW_SHA: ${{ github.workflow_sha }}
         run: |
           python3 scripts/verify_release_candidate_manifest.py create \
+            --platform "$PROOF_PLATFORM" \
             --candidate-input evidence/candidate-input.json \
             --evidence-root evidence \
             --workflow-sha "$WORKFLOW_SHA" \
             --run-id "$GITHUB_RUN_ID" \
             --output evidence/release-candidate-manifest.json
           python3 scripts/verify_release_candidate_manifest.py verify \
+            --platform "$PROOF_PLATFORM" \
             --manifest evidence/release-candidate-manifest.json \
             --evidence-root evidence \
             --repository-root . \
@@ -574,6 +613,7 @@ jobs:
             sh scripts/validate_release_tag.sh "$release_tag" "$CANDIDATE_SHA" --selected-candidate
           fi
           python3 scripts/verify_release_candidate_stage.py create \
+            --platform "$PROOF_PLATFORM" \
             --proof-manifest evidence/release-candidate-manifest.json \
             --evidence-root evidence \
             --stage-root candidate-stage \
@@ -600,16 +640,17 @@ jobs:
         if: needs.metadata.outputs.candidate_branch == 'main' || needs.metadata.outputs.manual_branch == 'true'
         run: |
           release_tag=$(jq -er .tag candidate-stage/release-provenance.json)
-          node packaging/prepare-install-channels.mjs "$release_tag" candidate-stage/SHA256SUMS "$RUNNER_TEMP/install-channels"
+          node packaging/prepare-install-channels.mjs "$release_tag" candidate-stage/SHA256SUMS "$RUNNER_TEMP/install-channels" "$PROOF_PLATFORM"
           if [ -f packaging/smoke/verify-setup-entrypoints.sh ]; then
             jq -e '.engines.node == ">=24"' "$RUNNER_TEMP/install-channels/npm/package.json" >/dev/null
           fi
           npm pack --dry-run "$RUNNER_TEMP/install-channels/npm"
 
-      # Neither candidate artifact exists unless metadata, both test jobs, and both package jobs passed.
+      # Each platform artifact requires its own tests, package smoke and proof.
+      # Unsuffixed complete artifacts still require both platform proofs.
       - uses: actions/upload-artifact@v4
         with:
-          name: release-candidate-proof-${{ needs.metadata.outputs.candidate_sha }}
+          name: release-candidate-proof-${{ needs.metadata.outputs.candidate_sha }}${{ env.PROOF_PLATFORM != 'all' && format('-{0}', env.PROOF_PLATFORM) || '' }}
           path: |
             evidence/release-candidate-manifest.json
             evidence/SHA256SUMS
@@ -621,13 +662,31 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: needs.metadata.outputs.candidate_branch == 'main' || needs.metadata.outputs.manual_branch == 'true'
         with:
-          name: release-candidate-stage-${{ needs.metadata.outputs.candidate_sha }}
+          name: release-candidate-stage-${{ needs.metadata.outputs.candidate_sha }}${{ env.PROOF_PLATFORM != 'all' && format('-{0}', env.PROOF_PLATFORM) || '' }}
           path: candidate-stage/
           retention-days: 90
           if-no-files-found: error
 
+
+  proof-darwin:
+    needs: [metadata, package-darwin]
+    if: ${{ success() }}
+    runs-on: [self-hosted, tb-linux]
+    env:
+      PROOF_PLATFORM: darwin-aarch64
+    steps: *candidate-proof-steps
+
+
+  proof:
+    needs: [metadata, proof-linux, proof-darwin]
+    if: ${{ success() }}
+    runs-on: [self-hosted, tb-linux]
+    env:
+      PROOF_PLATFORM: all
+    steps: *candidate-proof-steps
+
   installer-setup:
-    needs: [metadata, proof]
+    needs: [metadata, proof-linux]
     if: needs.metadata.outputs.candidate_branch == 'main' || needs.metadata.outputs.manual_branch == 'true'
     runs-on: ubuntu-24.04
     env:
@@ -646,7 +705,7 @@ jobs:
       - uses: actions/download-artifact@v4
         if: ${{ hashFiles('packaging/smoke/verify-setup-entrypoints.sh') != '' }}
         with:
-          name: release-candidate-stage-${{ needs.metadata.outputs.candidate_sha }}
+          name: release-candidate-stage-${{ needs.metadata.outputs.candidate_sha }}-linux-x86_64
           path: candidate-stage
 
       - uses: actions/setup-node@v4
@@ -662,4 +721,4 @@ jobs:
         shell: bash
         run: |
           source packaging/smoke/verify-setup-entrypoints.sh
-          verify_staged_setup_entrypoints "$PWD/candidate-stage"
+          verify_staged_setup_entrypoints "$PWD/candidate-stage" linux-x86_64

@@ -75,13 +75,13 @@ verify_public_setup_entrypoints() (
 
 verify_staged_setup_entrypoints() (
   set -euo pipefail
-  local stage=$1 scratch tag commit tarball prefix tap=local/setup-candidate
+  local stage=$1 platform=${2:-all} scratch tag commit tarball prefix tap=local/setup-candidate
   scratch=$(mktemp -d)
   trap 'rm -rf "$scratch"' EXIT
   tag=$(jq -er .tag "$stage/release-provenance.json")
   commit=$(jq -er .commit "$stage/release-provenance.json")
   prepare_setup_smoke "$scratch"
-  node packaging/prepare-install-channels.mjs "$tag" "$stage/SHA256SUMS" "$scratch"
+  node packaging/prepare-install-channels.mjs "$tag" "$stage/SHA256SUMS" "$scratch" "$platform"
   jq -e '.engines.node == ">=24"' "$scratch/npm/package.json" >/dev/null
   tarball=$(npm pack "$scratch/npm" --pack-destination "$scratch" --silent)
 
