@@ -8882,7 +8882,7 @@ defmodule Tightbeam.Gateway do
       warning = %{
         code: "missing_wait_reason",
         message:
-          "Wait scheduled without a reason. Add --wait-reason with a short explanation (at most 140 characters)."
+          "Wait scheduled without a reason. Add --wait-reason with a short explanation."
       }
 
       Map.update(wake, :warnings, [warning], &(&1 ++ [warning]))

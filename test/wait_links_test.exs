@@ -602,9 +602,8 @@ defmodule Tightbeam.WaitLinksTest do
     end
 
     assert gw(ctx, other, %{after_ms: 60_000, wait_reason: "a\nb"}).code == "invalid_wait_reason"
-    long = gw(ctx, other, %{after_ms: 60_000, wait_reason: String.duplicate("x", 141)})
-    assert long.code == "wait_reason_too_long"
-    assert long.message =~ "140"
+    long = gw(ctx, other, %{after_ms: 60_000, wait_reason: String.duplicate("x", 400)})
+    assert long.wake_id
   end
 
   test "disposer transfers publish a new work-item summary", ctx do

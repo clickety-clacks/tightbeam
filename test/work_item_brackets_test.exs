@@ -3686,7 +3686,7 @@ defmodule Tightbeam.WorkItemBracketsTest do
              })
   end
 
-  test "record targets have no deadline and refuse fallback durations", ctx do
+  test "record targets have no deadline by default and accept fallback durations", ctx do
     item = create(ctx, {:user, "carla"}, %{title: "Record lifetime"})
     upstream = create(ctx, {:user, "carla"}, %{title: "Dependency"})
     {:ok, resolver} = disp_assign(ctx, {:user, "carla"}, "holder", "Dependency", upstream.id)
@@ -3694,20 +3694,18 @@ defmodule Tightbeam.WorkItemBracketsTest do
     assert wait.dueAt == nil
     assert wait.active
 
-    for target <- [%{assignment_id: resolver.id}, %{decision_request_id: "dr_unused"}] do
-      assert %{
-               code: "invalid_fallback",
-               message: "--fallback-after is only supported for event waits"
-             } =
-               record_item_wait(ctx, item.id, Map.put(target, :after_ms, 1))
-
-      assert get(ctx, item.id).wait.wakeId == wait.wakeId
-    end
-
     scheduler = item_wait_scheduler(ctx)
     assert :ok = Wakes.fire_due(scheduler)
     assert get(ctx, item.id).wait.active
     assert Wakes.get(ctx.db, wait.wakeId).recognition_path == nil
+
+    %{wait: timed} =
+      record_item_wait(ctx, item.id, %{assignment_id: resolver.id, after_ms: 10_800_000})
+
+    assert is_integer(timed.dueAt)
+    assert timed.active
+    assert get(ctx, item.id).wait.wakeId == timed.wakeId
+
     complete(ctx, "holder", resolver.id)
     refute get(ctx, item.id).wait.active
   end

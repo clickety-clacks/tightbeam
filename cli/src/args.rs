@@ -1060,7 +1060,7 @@ COMMANDS:
       The fallback timer detects silence only; it does not select an action.
       A dependency predicate names conditions, optional bindings, and resolverRef.
       New fact, predicate, after-turn, and holder continuation waits require
-      --wait-reason <reason> (one nonblank line, at most 140 characters).
+      --wait-reason <reason> (one nonblank line).
       A timed wake to yourself can explicitly record an unlinked wait with --wait-reason.
       No necessity or verifier assignment is required. --after-turn captures the caller's running turn.
       --prompt is the caller's explicit instruction override.
@@ -1368,7 +1368,7 @@ COMMANDS:
       update replaces the whole text; --clear-body removes it.
   work-item-wait <workItemId> (--assignment <id>|--decision <id>|--when-fact <kind> --when-scope <scope>)
       [--fallback-after <duration>] --wait-reason "<short reason>"
-      Fallback is required for events and refused for assignment or decision targets.
+      Fallback is required for events and optional for assignment or decision targets.
       Quiet only bare-item reminders until this recorded dependency ends.
       Inspect the wait with work-item-get; recording another target replaces it.
   work-item-wait-withdraw <workItemId>
@@ -1519,7 +1519,7 @@ COMMANDS:
       The verdict options apply only to --kind verdict.
       File against an assignment. Verdicts on review cards require the review
       holder; producer-card verdicts may be filed by any session or user.
-      cannot-proceed requires a one-line --note of up to 140 characters, keeps the assignment open,
+      cannot-proceed requires a one-line --note, keeps the assignment open,
       and accepts the three release-fact flags only as one complete tuple.
       The release-fact flags apply only to --kind cannot-proceed.
   attests <assignmentId>
@@ -4801,9 +4801,6 @@ fn parse_flags(
                 );
             }
             let wait_reason = nonempty(flags, "wait-reason").ok_or("--wait-reason is required")?;
-            if condition_kind.is_none() && flags.contains_key("fallback-after") {
-                return Err("--fallback-after is only supported for event waits".to_owned());
-            }
             let fallback = nonempty(flags, "fallback-after")
                 .map(|value| parse_duration("fallback-after", &value))
                 .transpose()?;
@@ -6302,22 +6299,19 @@ mod tests {
     }
 
     #[test]
-    fn item_wait_rejects_record_fallbacks() {
+    fn item_wait_accepts_record_fallbacks() {
         for target in ["--assignment", "--decision"] {
-            assert_eq!(
-                parse(strings(&[
-                    "work-item-wait",
-                    "wi_1",
-                    target,
-                    "target_1",
-                    "--fallback-after",
-                    "3h",
-                    "--wait-reason",
-                    "Waiting for target"
-                ]))
-                .unwrap_err(),
-                "--fallback-after is only supported for event waits"
-            );
+            assert!(parse(strings(&[
+                "work-item-wait",
+                "wi_1",
+                target,
+                "target_1",
+                "--fallback-after",
+                "3h",
+                "--wait-reason",
+                "Waiting for target"
+            ]))
+            .is_ok());
         }
     }
 
