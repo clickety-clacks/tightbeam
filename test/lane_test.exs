@@ -1978,6 +1978,77 @@ defmodule Tightbeam.LaneTest do
     refute_receive {:republished_terminal, "k1", ^seq, _}, 200
   end
 
+  test "a lane that exits abnormally has its session's unpublished terminals republished without a reconcile",
+       ctx do
+    parent = self()
+    scheduler = :"wake_scheduler_#{System.unique_integer([:positive])}"
+    Process.register(self(), scheduler)
+    calls = :atomics.new(1, [])
+    seq = enqueue!(ctx.db, "k1", "crash before mark")
+    manager = :"mgr_#{System.unique_integer([:positive])}"
+
+    start_supervised!(
+      {LaneManager,
+       db: ctx.db,
+       lane_sup: ctx.lane_sup,
+       task_sup: ctx.task_sup,
+       wake_scheduler: scheduler,
+       runner: fn _ -> {:ok, %{text: "done"}} end,
+       interval: 60_000,
+       terminal_publisher: fn row ->
+         send(parent, {:frame, Map.get(row, :seq), row.status})
+       end,
+       on_terminal: fn session_key, terminal_seq ->
+         if :atomics.add_get(calls, 1, 1) == 1 do
+           send(parent, {:lane_notified, self(), session_key, terminal_seq})
+
+           receive do
+             :crash -> exit(:crash_before_mark)
+           end
+         else
+           send(parent, {:republished_terminal, session_key, terminal_seq})
+         end
+       end,
+       name: manager}
+    )
+
+    assert_receive {:lane_notified, lane, "k1", ^seq}, 5_000
+    assert_received {:frame, nil, "delivered"}
+    assert_received {:"$gen_cast", {:recipient_ready, "k1"}}
+    ref = Process.monitor(lane)
+    # Another session's unpublished terminal belongs to that session's own path.
+    :ok =
+      DB.execute(ctx.db, """
+      INSERT INTO turns (sessionKey,messageId,origin,prompt,createdAt,status,endedAt)
+      VALUES ('k2','m_other_unpublished','user:t','other session',1,'delivered',2)
+      """)
+
+    {:ok, [[other]]} =
+      DB.query(ctx.db, "SELECT seq FROM turns WHERE messageId='m_other_unpublished'")
+
+    send(lane, :crash)
+    assert_receive {:DOWN, ^ref, :process, ^lane, :crash_before_mark}
+    assert_receive {:frame, ^seq, "delivered"}
+    assert_receive {:"$gen_cast", {:recipient_ready, "k1"}}
+    assert_receive {:republished_terminal, "k1", ^seq}
+
+    assert eventually(fn ->
+             match?(
+               {:ok, [[published_at]]} when is_integer(published_at),
+               DB.query(ctx.db, "SELECT publishedAt FROM turns WHERE seq=?1", [seq])
+             )
+           end)
+
+    # The manager answers only after its DOWN pass, so a row that pass would
+    # have republished for another session has been sent by now.
+    _ = :sys.get_state(manager)
+    refute_received {:frame, ^other, _}
+    refute_received {:republished_terminal, "k2", _}
+
+    assert {:ok, [[nil]]} =
+             DB.query(ctx.db, "SELECT publishedAt FROM turns WHERE seq=?1", [other])
+  end
+
   test "a terminal that completes normally is notified once and is not republished", ctx do
     parent = self()
     scheduler = :"wake_scheduler_#{System.unique_integer([:positive])}"
