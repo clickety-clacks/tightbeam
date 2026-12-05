@@ -1,6 +1,6 @@
 defmodule Tightbeam.Harness.Antigravity do
   @moduledoc """
-  Antigravity ACP discovery and the opt-in interactive profile.
+  Antigravity ACP discovery and the opt-in Antigravity harness.
   """
 
   @behaviour Tightbeam.Harness
@@ -806,24 +806,4 @@ defmodule Tightbeam.Harness.Antigravity do
   end
 
   def capabilities(_response), do: {:error, :invalid_antigravity_initialize}
-
-  def profile(%{
-        trigger_source: "human",
-        direct_device_post: true,
-        wake_id: nil,
-        assignment_id: nil,
-        job_ref: nil,
-        request_ref: nil,
-        origin: "user:" <> user
-      })
-      when byte_size(user) > 0,
-      do: :interactive
-
-  def profile(_turn), do: :background
-
-  def admit_live(turn) do
-    if Tightbeam.FeatureFlags.antigravity_interactive?(),
-      do: :ok,
-      else: {:error, {:antigravity_unavailable, profile(turn)}}
-  end
 end

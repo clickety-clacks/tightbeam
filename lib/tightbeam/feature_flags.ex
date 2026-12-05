@@ -208,7 +208,7 @@ defmodule Tightbeam.FeatureFlags do
   @doc "Whether consumers may use the shipped advisory model metadata."
   def known_models?, do: Tightbeam.KnownModels.Lookup.enabled?()
 
-  @doc "Whether launching the interactive Antigravity CLI is opted in."
+  @doc "Whether the Antigravity harness is opted in."
   @spec antigravity_interactive?() :: boolean()
   def antigravity_interactive?, do: read(:antigravity_interactive) == true
 end

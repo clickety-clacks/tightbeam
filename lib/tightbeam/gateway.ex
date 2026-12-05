@@ -5259,19 +5259,19 @@ defmodule Tightbeam.Gateway do
   # Check when the lane claims the turn. An accepted or already queued turn
   # can outlive the credentials that made its placement usable.
   @doc false
-  def admit_turn_route(_db, %{harness: "antigravity"} = session, turn) do
-    with :ok <- Tightbeam.Harness.Antigravity.admit_live(turn),
-         true <- Tightbeam.Harness.Antigravity.configured?() do
-      :ok
-    else
-      {:error, {:antigravity_unavailable, profile}} ->
-        disabled_turn_route(session, "Antigravity #{profile} turns are unavailable.")
+  def admit_turn_route(_db, %{harness: "antigravity"} = session, _turn) do
+    cond do
+      not Tightbeam.FeatureFlags.antigravity_interactive?() ->
+        disabled_turn_route(session, "Antigravity is not enabled on this gateway.")
 
-      false ->
+      not Tightbeam.Harness.Antigravity.configured?() ->
         disabled_turn_route(
           session,
           "Antigravity requires a configured runtime and native profile."
         )
+
+      true ->
+        :ok
     end
   end
 

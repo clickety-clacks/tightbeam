@@ -206,7 +206,6 @@ defmodule Tightbeam.TurnFailureNoticeTest do
     assert retried.origin == origin
     assert retried.trigger_source == "human"
     refute retried.direct_device_post
-    assert :background = Tightbeam.Harness.Antigravity.profile(retried)
   end
 
   test "health redelivery of a failed batch carrier retains its notice identity", ctx do

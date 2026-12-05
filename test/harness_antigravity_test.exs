@@ -366,50 +366,6 @@ defmodule Tightbeam.Harness.AntigravityTest do
     assert :ok = Antigravity.project_identity(home, cwd, "third identity", opts)
   end
 
-  test "direct classification is bound to the current durable turn" do
-    direct = %{
-      origin: "user:fixture-owner",
-      trigger_source: "human",
-      direct_device_post: true,
-      wake_id: nil,
-      assignment_id: nil,
-      job_ref: nil,
-      request_ref: nil
-    }
-
-    assert {:error, {:antigravity_unavailable, :interactive}} = Antigravity.admit_live(direct)
-
-    previous = Application.fetch_env(:tightbeam, :antigravity_interactive)
-    Application.put_env(:tightbeam, :antigravity_interactive, true)
-
-    on_exit(fn ->
-      case previous do
-        {:ok, original} -> Application.put_env(:tightbeam, :antigravity_interactive, original)
-        :error -> Application.delete_env(:tightbeam, :antigravity_interactive)
-      end
-    end)
-
-    assert :ok = Antigravity.admit_live(direct)
-    assert :ok = Antigravity.admit_live(%{direct | wake_id: "wake"})
-    Application.put_env(:tightbeam, :antigravity_interactive, false)
-
-    for change <- [
-          %{direct_device_post: false},
-          %{wake_id: "wake"},
-          %{assignment_id: "assignment"},
-          %{job_ref: "job"},
-          %{request_ref: "request"},
-          %{trigger_source: "batch"},
-          %{trigger_source: "other"},
-          %{origin: "agent:fixture-delegate"}
-        ] do
-      assert {:error, {:antigravity_unavailable, :background}} =
-               Antigravity.admit_live(Map.merge(direct, change))
-    end
-
-    assert :background = Antigravity.profile(Map.delete(direct, :wake_id))
-  end
-
   test "reads only the advertised initialize capabilities" do
     initialize = %{
       "protocolVersion" => 1,

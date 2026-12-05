@@ -29,7 +29,7 @@ Use a separate base directory and port for each gateway on the same machine. See
 
 ## Antigravity terminal commands
 
-The experimental Antigravity launch uses native review prompts with the vendor terminal sandbox disabled. For a permission request from the active session and workspace, Tightbeam runs the applicable Rails gates before using its shared ACP approval handler. This does not provide operating-system filesystem or network isolation.
+The Antigravity launch uses native review prompts with the vendor terminal sandbox disabled. For a permission request from the active session and workspace, Tightbeam runs the applicable Rails gates before using its shared ACP approval handler. This does not provide operating-system filesystem or network isolation.
 
 The Tightbeam CLI discovers its session identity from the working directory and can discover its gateway through `gateway.json` under `TIGHTBEAM_BASE_DIR`. That directory normally lives outside the agent's workspace. CLI use from an agent shell also requires the executable on the session's path and access to the configured gateway.
 

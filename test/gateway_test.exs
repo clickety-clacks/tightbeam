@@ -12207,7 +12207,7 @@ defmodule Tightbeam.GatewayTest do
     assert Org.get(ctx.db, "k1").host == "testhost"
   end
 
-  test "Antigravity admits satellite direct-device and background turns behind the opt-in",
+  test "Antigravity admits satellite turns of every origin behind the opt-in",
        ctx do
     for {key, value} <- [
           antigravity_interactive: true,
@@ -12264,7 +12264,7 @@ defmodule Tightbeam.GatewayTest do
       assert {:error, %{code: "harness_route_disabled", message: message}} =
                Gateway.admit_turn_route(ctx.db, session, turn)
 
-      assert message =~ "Antigravity background turns are unavailable."
+      assert message =~ "Antigravity is not enabled on this gateway."
     end
   end
 
