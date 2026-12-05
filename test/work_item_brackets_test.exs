@@ -3583,6 +3583,20 @@ defmodule Tightbeam.WorkItemBracketsTest do
 
     assert resolver_id == resolver.id
     Application.put_env(:tightbeam, :compact_wake_writes, false)
+
+    for item_waits? <- [false, true], wait_links? <- [false, true] do
+      Application.put_env(:tightbeam, :work_item_waits_enabled, item_waits?)
+      Application.put_env(:tightbeam, :wait_links_enabled, wait_links?)
+      result = get(ctx, item.id)
+
+      if item_waits? do
+        assert %{wait: %{active: true, wakeId: ^wake_id} = wait} = result
+        assert Map.has_key?(wait, :waitOn) == wait_links?
+      else
+        refute Map.has_key?(result, :wait)
+      end
+    end
+
     assert %{assignment: %{outcome: "completed"}} = complete(ctx, "holder", resolver.id)
 
     assert %{wait: %{active: false, wakeId: ^wake_id, recognitionPath: "success"}} =
