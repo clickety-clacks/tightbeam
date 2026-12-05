@@ -45,6 +45,30 @@ defmodule Tightbeam.Productions.BubbleTest do
     def handle_call(request, _from, state), do: {:reply, GenServer.call(state.db, request), state}
   end
 
+  # Answers one query shape with an overload until allowed: the bubble's turn
+  # context read (:contexts) or the sweeper's cursor advance (:advance).
+  defmodule BubbleOverload do
+    use GenServer
+    def start_link({db, target}), do: GenServer.start_link(__MODULE__, {db, target})
+    def init({db, target}), do: {:ok, %{db: db, target: target}}
+    def handle_call(:allow, _from, state), do: {:reply, :ok, %{state | target: nil}}
+
+    def handle_call({:query, sql, _params} = request, _from, state) do
+      refused? =
+        case state.target do
+          :contexts -> String.contains?(sql, "FROM turns AS t JOIN sessions AS s")
+          :advance -> String.contains?(sql, "SELECT seq, endedAt IS NOT NULL FROM turns")
+          nil -> false
+        end
+
+      if refused?,
+        do: {:reply, {:error, %DB.Overloaded{}}, state},
+        else: {:reply, GenServer.call(state.db, request), state}
+    end
+
+    def handle_call(request, _from, state), do: {:reply, GenServer.call(state.db, request), state}
+  end
+
   # Exercise the real registry implementation until the first terminal-alert
   # transaction has committed, then disconnect that local publication handoff.
   defmodule OwnerAlertDisconnect do
@@ -1856,6 +1880,75 @@ defmodule Tightbeam.Productions.BubbleTest do
     # A later signal for the same turn recognizes nothing more.
     Tightbeam.Productions.BubbleSweeper.recognize(sweeper, seq)
     :sys.get_state(sweeper)
+    assert [[_, _, _, _, _]] = notice_turn(ctx.db, "supervisor")
+  end
+
+  test "an overloaded context read is retried without spending the failure budget", ctx do
+    proxy = start_supervised!({BubbleOverload, {ctx.db, :contexts}})
+
+    sweeper =
+      start_supervised!(
+        {Tightbeam.Productions.BubbleSweeper,
+         db: proxy, interval: 3_600_000, name: :"overloaded_bubble_sweeper_#{ctx.db}"}
+      )
+
+    :sys.get_state(sweeper)
+    seq = fail_turn!(ctx.db, "holder")
+    Tightbeam.Productions.BubbleSweeper.recognize(sweeper, seq)
+    state = :sys.get_state(sweeper)
+    refute Map.has_key?(state.failures, seq)
+    assert state.retries[seq] == 1
+
+    # Repeated signals while it waits keep the one retry and its backoff.
+    for _ <- 1..3, do: Tightbeam.Productions.BubbleSweeper.recognize(sweeper, seq)
+    assert :sys.get_state(sweeper).retries[seq] == 1
+    assert notice_turn(ctx.db, "supervisor") == []
+
+    assert :ok = GenServer.call(proxy, :allow)
+    assert eventually(fn -> notice_turn(ctx.db, "supervisor") != [] end)
+    assert [[_, ref, _, _, _]] = notice_turn(ctx.db, "supervisor")
+    assert ref == "bubble:#{seq}"
+
+    assert eventually(fn ->
+             match?(
+               {:ok, [[cursor]]} when cursor >= seq,
+               DB.query(ctx.db, "SELECT seq FROM production_cursors WHERE name='bubble'")
+             )
+           end)
+
+    assert :sys.get_state(sweeper).retries == %{}
+  end
+
+  test "a refused cursor advance after recognition is retried without a sweep", ctx do
+    proxy = start_supervised!({BubbleOverload, {ctx.db, :advance}})
+
+    sweeper =
+      start_supervised!(
+        {Tightbeam.Productions.BubbleSweeper,
+         db: proxy, interval: 3_600_000, name: :"advance_bubble_sweeper_#{ctx.db}"}
+      )
+
+    :sys.get_state(sweeper)
+    seq = fail_turn!(ctx.db, "holder")
+    Tightbeam.Productions.BubbleSweeper.recognize(sweeper, seq)
+    state = :sys.get_state(sweeper)
+
+    # Recognition landed; only the cursor advance was refused, and it is owed.
+    assert [[_, ref, _, _, _]] = notice_turn(ctx.db, "supervisor")
+    assert ref == "bubble:#{seq}"
+    assert state.advance_retry == 1
+    assert {:ok, []} = DB.query(ctx.db, "SELECT seq FROM production_cursors WHERE name='bubble'")
+
+    assert :ok = GenServer.call(proxy, :allow)
+
+    assert eventually(fn ->
+             match?(
+               {:ok, [[cursor]]} when cursor >= seq,
+               DB.query(ctx.db, "SELECT seq FROM production_cursors WHERE name='bubble'")
+             )
+           end)
+
+    assert :sys.get_state(sweeper).advance_retry == nil
     assert [[_, _, _, _, _]] = notice_turn(ctx.db, "supervisor")
   end
 
