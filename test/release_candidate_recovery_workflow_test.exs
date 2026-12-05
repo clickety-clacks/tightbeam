@@ -29,7 +29,7 @@ defmodule Tightbeam.ReleaseCandidateRecoveryWorkflowTest do
     assert normal =~ "proof-linux:\n    needs: [metadata, package]\n    if: ${{ success() }}"
     assert normal =~ "scripts/recover_candidate_tests.py execute"
     assert normal =~ "scripts/verify_mix.sh >"
-    assert normal =~ "(cd cli && cargo test)"
+    assert normal =~ "(cd cli && cargo test --no-fail-fast)"
     assert normal =~ "steps.recovery.outputs.targeted == 'true'"
     assert normal =~ "targeted-test-result-${{ needs.metadata.outputs.candidate_sha }}"
     assert normal =~ "candidate-test-recovery.json"

@@ -65,37 +65,51 @@ def log_text(log):
 def gate_failures(log):
     text = log_text(log)
     exits = re.findall(r'^##\[error\]Process completed with exit code (\d+)\.$', text, re.M)
-    cargo = 'test result: FAILED.' in text
-    require(exits == (['101'] if cargo else ['2']),
+    require(exits in (['2'], ['101']),
             'the gate did not end with an ordinary ExUnit (exit 2) or cargo (exit 101) test failure')
-    require(not re.search(r'^(?:##\[error\])?(?:error(?:\[|:)|\*\* \((?:Compile|Syntax|TokenMissing)Error\)|== Compilation error)',
-                          re.sub(r'^error: test failed, to rerun pass `(?:--bin [\w-]+|--test [\w-]+|--lib)`$', '', text, flags=re.M), re.M),
-            'compile, build or setup errors cannot be recovered')
+    if exits == ['2']:
+        # An ExUnit assertion can quote Cargo output. Classify by the actual
+        # gate exit and validate its completed ExUnit summary as before.
+        return {'tests': selectors(exunit_failures(text)), 'cargo_targets': {}}
     tests = []
-    if not cargo or re.search(r'^Finished in ', text, re.M):
-        tests = exunit_failures(text, allow_passed=cargo)
+    if re.search(r'^Finished in ', text, re.M):
+        tests = exunit_failures(text, allow_passed=True)
+    # --no-fail-fast finishes all targets and reports an aggregate after the
+    # per-target rerun hints. A fail-fast run lacks that coverage evidence.
+    aggregate = re.search(r'^error: (\d+) targets? failed:\n((?:    `[^`]+`\n)+)', text, re.M)
+    require(aggregate is not None, 'missing completed cargo target aggregate; fail-fast runs cannot be recovered')
+    completed = re.findall(r'^    `([^`]+)`$', aggregate[2], re.M)
+    body, tail = text[:aggregate.start()], text[aggregate.end():]
+    require(re.fullmatch(r'\s*##\[error\]Process completed with exit code 101\.\s*', tail) is not None,
+            'cargo output after target aggregate is incomplete or unaccounted')
+    blocks = re.split(r'^error: test failed, to rerun pass `([^`]+)`$', body, flags=re.M)
+    hints = blocks[1::2]
+    require(len(hints) == int(aggregate[1]) and sorted(hints) == sorted(completed),
+            'cargo target aggregate differs from reported target failures')
+    require(not re.search(r'^(?:##\[error\])?error(?:\[|:)',
+                          re.sub(r'^error: test failed, to rerun pass `[^`]+`$', '', body, flags=re.M), re.M),
+            'compile, build or setup errors cannot be recovered')
     targets = {}
-    if cargo:
-        # Each failed libtest binary prints its complete failures list and a
-        # Cargo rerun hint identifying the CLI crate target that owns it.
-        blocks = re.split(r'^error: test failed, to rerun pass `([^`]+)`$', text, flags=re.M)
-        require(len(blocks) > 1, 'missing cargo test target')
-        for block, target in zip(blocks[::2], blocks[1::2]):
-            require(re.fullmatch(r'--(?:bin|test) [\w-]+|--lib', target), 'unsupported cargo test target')
-            summaries = re.findall(r'^test result: FAILED\. \d+ passed; (\d+) failed;[^\n]*$', block, re.M)
-            listed = re.findall(r'^failures:\n\n?((?:    [^\n]+\n)+)\ntest result: FAILED\.', block, re.M)
-            names = re.findall(r'^test (\S+) \.\.\. FAILED$', block, re.M)
-            require(len(summaries) == len(listed) == 1 and int(summaries[0]) > 0,
-                    'missing completed cargo suite: compile errors and crashes cannot be recovered')
-            failures = [line.strip() for line in listed[0].splitlines()]
-            require(len(names) == int(summaries[0]) and sorted(names) == sorted(failures),
-                    'cargo failure list is incomplete or contains a non-test failure')
-            for name in selectors(failures):
-                require(name not in targets, 'ambiguous cargo test name across targets')
-                targets[name] = target.split()
-        require(len(re.findall(r'^test result: FAILED\.', text, re.M)) == len(blocks[1::2]),
-                'cargo failure list is incomplete')
-        tests.extend(targets)
+    accounted = []
+    for block, target in zip(blocks[::2], hints):
+        require(re.fullmatch(r'--(?:bin|test) [\w-]+|--lib', target), 'unsupported cargo test target')
+        summaries = re.findall(r'^test result: FAILED\. \d+ passed; (\d+) failed;[^\n]*$', block, re.M)
+        listed = re.findall(r'^failures:\n\n?((?:    [^\n]+\n)+)\ntest result: FAILED\.', block, re.M)
+        names = re.findall(r'^test (\S+) \.\.\. FAILED$', block, re.M)
+        require(len(summaries) == len(listed) == 1 and int(summaries[0]) > 0,
+                'missing completed cargo suite: compile errors and crashes cannot be recovered')
+        failures = [line.strip() for line in listed[0].splitlines()]
+        require(len(names) == int(summaries[0]) and sorted(names) == sorted(failures),
+                'cargo failure list is incomplete or contains a non-test failure')
+        for name in selectors(failures):
+            require(name not in targets, 'ambiguous cargo test name across targets')
+            targets[name] = target.split()
+        accounted.extend(names)
+    require(sorted(re.findall(r'^test (\S+) \.\.\. FAILED$', body, re.M)) == sorted(accounted) and
+            len(re.findall(r'^test result: FAILED\.', body, re.M)) == len(hints) and
+            not re.search(r'^failures:', blocks[-1], re.M),
+            'cargo failure list is incomplete or contains unaccounted trailing failures')
+    tests.extend(targets)
     return {'tests': selectors(tests), 'cargo_targets': targets}
 
 
@@ -128,7 +142,7 @@ def cargo_test_passed(log, test):
                           r'\d+ filtered out; finished in .+$', text, re.M))
 
 
-def validate(run, jobs, logs, requested, repository, branch, sha):
+def validate(run, jobs, logs, requested, repository, branch, sha, workflow=None):
     require(run['path'] == WORKFLOW and run['repository']['full_name'] == repository,
             'prior run is not this repository release-candidate workflow')
     require(run['status'] == 'completed' and run['conclusion'] == 'failure',
@@ -160,6 +174,10 @@ def validate(run, jobs, logs, requested, repository, branch, sha):
                 f'{platform} has a setup, compile, cleanup or other non-test failure')
         failures = gate_failures(logs[platform])
         tests = failures['tests']
+        if failures['cargo_targets']:
+            gate = (workflow or '').split(f'      - name: {GATE}\n', 1)[-1].split('\n      - ', 1)[0]
+            require(re.search(r'^\s*\(cd cli && cargo test --no-fail-fast\)\s*$', gate, re.M),
+                    'original candidate workflow must run cargo test --no-fail-fast for complete target coverage')
         require(requested.get(platform) == tests, f'{platform}: named tests differ from all actual failures')
         labels = job['labels']
         if platform == 'linux-x86_64':
@@ -203,7 +221,7 @@ def prepare(args):
             require(len(gates) == 1, 'failed job did not reach authoritative gates')
             path = f'{job["name"]}/{gates[0]["number"]}_{GATE}.txt'
             logs[platform] = archive.read(path).decode('utf-8-sig')
-    plan = validate(run, jobs, logs, json.loads(args.tests), repo, args.candidate_branch, args.candidate_sha)
+    plan = validate(run, jobs, logs, json.loads(args.tests), repo, args.candidate_branch, args.candidate_sha, workflow=workflow)
     plan['request_run_id'] = os.environ['GITHUB_RUN_ID']
     plan['request_workflow_sha'] = os.environ['GITHUB_WORKFLOW_SHA']
     write_json(args.output, plan)
@@ -278,7 +296,7 @@ def execute(args):
                 cargo = next((status for status in cargo_results.values() if status != 0), 0)
             else:
                 # A failed Mix gate stopped before Cargo; finish that unrun gate.
-                cargo = subprocess.call(['cargo', 'test'], cwd='cli', stdout=log, stderr=subprocess.STDOUT)
+                cargo = subprocess.call(['cargo', 'test', '--no-fail-fast'], cwd='cli', stdout=log, stderr=subprocess.STDOUT)
     print((Path(args.output) / 'targeted.log').read_text(), end='')
     report['mix_exit'] = mix
     report['cargo_exit'] = cargo

@@ -324,7 +324,7 @@ jobs:
             else
               scripts/verify_mix.sh
             fi
-            (cd cli && cargo test)
+            (cd cli && cargo test --no-fail-fast)
           fi
 
       - uses: actions/upload-artifact@v4
