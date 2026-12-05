@@ -135,6 +135,14 @@ defmodule Tightbeam.HotQueryPlansTest do
     refute Enum.any?(recovery_plan, &Regex.match?(~r/^SCAN turns\b/, &1))
   end
 
+  test "missed-wake detection seeks its due candidates instead of every undelivered wake",
+       %{db: db} do
+    plan = plan!(db, Tightbeam.Wakes.miss_candidates_sql(), [System.system_time(:millisecond)])
+
+    assert hd(plan) =~ ~r/^SEARCH wakes USING INDEX sqlite_autoindex_wakes_1 \(wakeId=\?\)/
+    refute Enum.any?(plan, &String.contains?(&1, "wakes_delivered_turn"))
+  end
+
   test "hot query indexes are recorded and skipped on a second boot", %{db: db} do
     {:ok, [[applied_at]]} =
       DB.query(db, "SELECT appliedAt FROM hot_query_indexes_migration WHERE id=0")
