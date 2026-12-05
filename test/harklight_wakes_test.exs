@@ -224,6 +224,8 @@ defmodule Tightbeam.HarklightWakesTest do
         model: Model.new("fable")
       })
 
+    if tags[:satellite_origin], do: Org.set_host(db, session.session_key, "satellite")
+
     call = %{
       session_key: session.session_key,
       principal: {:session, session.session_key},
@@ -251,6 +253,50 @@ defmodule Tightbeam.HarklightWakesTest do
              )
 
     %{db: db, call: call, session: session, main: main}
+  end
+
+  defp set_origin_state!(db, session_key, state) do
+    assert {:ok, _} =
+             DB.query(db, "UPDATE sessions SET state=?2 WHERE sessionKey=?1", [session_key, state])
+
+    if pid = Process.whereis(HarklightWakes),
+      do: GenServer.cast(pid, {:origin_changed, session_key})
+  end
+
+  @tag satellite_origin: true
+  test "satellite origin keeps Gateway journal custody and receives its correlated reply", %{
+    db: db,
+    call: call,
+    session: session
+  } do
+    assert %{host: "satellite"} = Org.get(db, session.session_key)
+    local_host = Placement.local_host_name()
+
+    assert {:ok, [[^local_host]]} =
+             DB.query(db, "SELECT host FROM harklight_wake_handles WHERE handle=?1", [@handle])
+
+    assert {:ok, [[^local_host]]} =
+             DB.query(db, "SELECT host FROM harklight_send_operations WHERE opId=?1", [@send_op])
+
+    assert :ok =
+             HarklightWakes.capture_line(db, @handle, event(1, "discussion", "satellite reply"))
+
+    assert {:ok, [[wake, recipient]]} =
+             DB.query(db, "SELECT wakeId,sessionKey FROM harklight_wake_deliveries")
+
+    assert recipient == session.session_key
+
+    # Put the captured wake on the scheduled route to exercise its placement filter.
+    assert {:ok, _} =
+             DB.query(
+               db,
+               "UPDATE wakes SET dueAt=0,deliveryRule='turn-boundary-digest r1' WHERE wakeId=?1",
+               [wake]
+             )
+
+    assert {:ok, due} = DB.query(db, Wakes.due_scan_sql(), [System.system_time(:millisecond)])
+    assert Enum.any?(due, &(hd(&1) == wake))
+    assert %{state: "registered"} = HarklightWakes.register(db, call)
   end
 
   test "a dispatched handoff resumes the same receipt after restart and refused DB writes", %{
@@ -2129,7 +2175,7 @@ defmodule Tightbeam.HarklightWakesTest do
     assert successor(db, session.session_key) == nil
   end
 
-  test "a remote successor is selected without admitting it or falling back locally", %{
+  test "a remote successor receives custody without falling back locally", %{
     db: db,
     session: session,
     main: main
@@ -2148,9 +2194,10 @@ defmodule Tightbeam.HarklightWakesTest do
     assert successor(db, session.session_key).session_key == remote.session_key
     assert :ok = HarklightWakes.capture_line(db, @handle, event(1, "discussion", "remote"))
     Org.retire(db, session.session_key, "user:owner", 60_000)
-    assert {:ok, []} = DB.query(db, "SELECT * FROM harklight_wake_follows")
-    assert {:ok, [[key]]} = DB.query(db, "SELECT sessionKey FROM harklight_wake_deliveries")
-    assert key == session.session_key
+    assert {:ok, [[key]]} = DB.query(db, "SELECT sessionKey FROM harklight_wake_follows")
+    assert key == remote.session_key
+    assert {:ok, rows} = DB.query(db, "SELECT sessionKey FROM harklight_wake_deliveries")
+    assert [remote.session_key] in rows
   end
 
   for {state, error} <- [{"complete", nil}, {"unavailable", "origin_unavailable"}] do
@@ -2472,6 +2519,7 @@ defmodule Tightbeam.HarklightWakesTest do
              )
   end
 
+  @tag satellite_origin: true
   test "authenticated send persists the prepared request before execute and binds its original result",
        %{
          db: db,
@@ -2814,6 +2862,7 @@ defmodule Tightbeam.HarklightWakesTest do
     assert %{outcome: "committed", state: "registered", message_id: "ui-committed"} = result
   end
 
+  @tag satellite_origin: true
   test "uncertain result stays unregistered and same-operation retry can bind it", %{
     db: db,
     call: call
@@ -3103,6 +3152,7 @@ defmodule Tightbeam.HarklightWakesTest do
     refute_receive {:retried, _}
   end
 
+  @tag satellite_origin: true
   test "caller origin fields and an already registered minted handle cannot establish a send", %{
     db: db,
     call: call
@@ -3117,6 +3167,11 @@ defmodule Tightbeam.HarklightWakesTest do
           title: "Question"
         }
     }
+
+    assert %{code: "harklight_origin_unavailable"} =
+             HarklightSend.send_request(db, %{send_call | principal: {:session, "agent:other"}},
+               runner: fn _ -> flunk("prepared for a mismatched principal") end
+             )
 
     claimed_origin = %{
       send_call
@@ -4050,7 +4105,7 @@ defmodule Tightbeam.HarklightWakesTest do
     db: db,
     session: session
   } do
-    Org.set_host(db, session.session_key, "other-host")
+    set_origin_state!(db, session.session_key, "retired")
     parent = self()
     listener = fn _, _, _ -> send(parent, :unexpected_listener) end
     start_supervised!({HarklightWakes, db: db, listener: listener})
@@ -5205,14 +5260,14 @@ defmodule Tightbeam.HarklightWakesTest do
 
     manager = start_supervised!({HarklightWakes, db: db, listener: listener})
     assert_receive {:listening, worker}, 1_000
-    Org.set_host(db, session.session_key, "other-host")
+    set_origin_state!(db, session.session_key, "retired")
     GenServer.cast(manager, {:origin_changed, session.session_key})
     assert MapSet.member?(:sys.get_state(manager).stopping, @handle)
 
     # A pending gone request would start it again by itself.
     assert eventually(fn -> :sys.get_state(manager).gone_tasks == %{} end)
     assert Process.alive?(worker)
-    Org.set_host(db, session.session_key, Placement.local_host_name())
+    set_origin_state!(db, session.session_key, "active")
     GenServer.cast(manager, {:origin_changed, session.session_key})
     :sys.get_state(manager)
     send(worker, :close)
@@ -6752,18 +6807,18 @@ defmodule Tightbeam.HarklightWakesTest do
     assert {:ok, [[9]]} = DB.query(db, "SELECT rev FROM harklight_feed_checkpoints")
   end
 
-  test "retirement and host movement fence new captures without losing old wakes", %{
-    db: db,
-    call: call,
-    session: session
-  } do
+  test "host movement keeps routing and retirement fences new captures without losing old wakes",
+       %{
+         db: db,
+         call: call,
+         session: session
+       } do
     assert %{state: "registered"} = HarklightWakes.register(db, call)
     assert :ok = HarklightWakes.capture_line(db, @handle, event(1, "discussion", "first"))
 
     Org.set_host(db, session.session_key, "another-host")
 
-    assert {:error, "harklight_origin_unavailable"} =
-             HarklightWakes.capture_line(db, @handle, event(2, "discussion", "later"))
+    assert :ok = HarklightWakes.capture_line(db, @handle, event(2, "discussion", "later"))
 
     Org.set_host(db, session.session_key, Placement.local_host_name())
 
@@ -6776,11 +6831,11 @@ defmodule Tightbeam.HarklightWakesTest do
     session_key = session.session_key
 
     assert {:error, "harklight_origin_unavailable"} =
-             HarklightWakes.capture_line(db, @handle, event(2, "discussion", "later"))
+             HarklightWakes.capture_line(db, @handle, event(3, "discussion", "after retirement"))
 
-    assert {:ok, [[1]]} = DB.query(db, "SELECT count(*) FROM harklight_wake_entries")
+    assert {:ok, [[2]]} = DB.query(db, "SELECT count(*) FROM harklight_wake_entries")
 
-    assert {:ok, [[^session_key, "pending"]]} =
+    assert {:ok, [[^session_key, "pending"], [^session_key, "pending"]]} =
              DB.query(db, "SELECT sessionKey,state FROM wakes WHERE wakeId LIKE ?1", [
                "w_harklight_" <> @handle <> "_%"
              ])
@@ -7977,7 +8032,7 @@ defmodule Tightbeam.HarklightWakesTest do
                state.admission_queue == [{@handle, :retry}] and state.workers == %{}
              end)
 
-      Org.set_host(db, session.session_key, "other-host")
+      set_origin_state!(db, session.session_key, "retired")
       assert {:failed, "listener receiver is no longer eligible", _} = Task.await(retry, 2_000)
 
       state = :sys.get_state(manager)
@@ -7991,7 +8046,7 @@ defmodule Tightbeam.HarklightWakesTest do
         %{state | cooldown_until: nil, admission_timer: nil}
       end)
 
-      Org.set_host(db, session.session_key, Placement.local_host_name())
+      set_origin_state!(db, session.session_key, "active")
       HarklightWakes.activate(@handle, true)
       refute_receive :feed_open, 350
       assert {:ok, [[@handle]]} = DB.query(db, "SELECT handle FROM #{table}")
@@ -8094,7 +8149,7 @@ defmodule Tightbeam.HarklightWakesTest do
     session: session
   } do
     calls = fake_harklight_session_end_agent!()
-    Org.set_host(db, session.session_key, "other-host")
+    set_origin_state!(db, session.session_key, "retired")
     parent = self()
 
     listener = fn manager, handle, _ ->
@@ -8114,7 +8169,7 @@ defmodule Tightbeam.HarklightWakesTest do
            end)
 
     refute_receive :reattached, 30
-    Org.set_host(db, session.session_key, Placement.local_host_name())
+    set_origin_state!(db, session.session_key, "active")
     assert_receive :reattached
 
     assert {:ok, [["active", nil]]} =
@@ -8879,7 +8934,11 @@ defmodule Tightbeam.HarklightWakesTest do
     assert eventually(fn -> File.read(calls <> ".exit-status") == {:ok, "17\n"} end)
   end
 
-  test "moving the origin stops its running controller", %{db: db, call: call, session: session} do
+  test "retiring the last receiver stops its running controller", %{
+    db: db,
+    call: call,
+    session: session
+  } do
     assert %{state: "registered"} = HarklightWakes.register(db, call)
     test_pid = self()
 
@@ -8896,7 +8955,7 @@ defmodule Tightbeam.HarklightWakesTest do
     assert_receive {:listener_running, worker}
     ref = Process.monitor(worker)
 
-    Org.set_host(db, session.session_key, "another-host")
+    set_origin_state!(db, session.session_key, "retired")
     assert_receive {:DOWN, ^ref, :process, ^worker, :shutdown}
 
     assert {:ok, [["unavailable", "origin_unavailable"]]} =
@@ -8969,6 +9028,7 @@ defmodule Tightbeam.HarklightWakesTest do
              )
   end
 
+  @tag satellite_origin: true
   test "retract preserves a queued reply with context and cancels only later captures", %{
     db: db,
     call: call
@@ -9636,6 +9696,7 @@ defmodule Tightbeam.HarklightWakesTest do
     assert {:ok, [[1]]} = DB.query(db, "SELECT count(*) FROM harklight_subscription_ends")
   end
 
+  @tag satellite_origin: true
   test "revise passes its base revision and keeps the reply subscription", %{db: db, call: call} do
     migrated_from_01!(db)
 
@@ -9911,6 +9972,7 @@ defmodule Tightbeam.HarklightWakesTest do
     end
   end
 
+  @tag satellite_origin: true
   test "uncertain revise is settled with its original operation ID and saved request", %{
     db: db,
     call: call
@@ -9926,6 +9988,7 @@ defmodule Tightbeam.HarklightWakesTest do
     })
   end
 
+  @tag satellite_origin: true
   test "uncertain retract is settled with its original operation ID and saved request", %{
     db: db,
     call: call
@@ -10351,7 +10414,7 @@ defmodule Tightbeam.HarklightWakesTest do
 
     for {owner_state, owner_host, follower_state, follower_host, owner_ok, follower_ok} <- [
           {"active", host, "active", host, true, true},
-          {"active", "another-host", "active", host, false, true},
+          {"active", "another-host", "active", host, true, true},
           {"retired", host, "active", host, false, true},
           {"active", host, "retired", host, true, false},
           {"retired", host, "retired", host, false, false},
@@ -11998,9 +12061,11 @@ defmodule Tightbeam.HarklightWakesTest do
     {reply <> ~s|server returned HTTP 404: Some("not_found") (request ID None)\n|, 2}
   end
 
+  @tag satellite_origin: true
   test "native read, ack, reply and result use only prompts dispatched to the owner or follower",
        %{db: db, call: owner, main: main} do
     follower = follower_session(db, main, "agent:native-follower")
+    Org.set_host(db, follower.session_key, "satellite")
     foreign = follower_session(db, main, "agent:native-unrelated")
     follower_call = follow_call(owner, follower, %{message_id: "request"})
 
@@ -13212,7 +13277,7 @@ defmodule Tightbeam.HarklightWakesTest do
       match?({:read_exit, _, {:replace, :new_request}}, state.retry_actions[@handle])
     end)
 
-    Org.set_host(db, call.session_key, "other-host")
+    set_origin_state!(db, call.session_key, "retired")
 
     await_manager_state(manager, fn state ->
       match?({:read_exit, _, :recover}, state.retry_actions[@handle])
@@ -13232,7 +13297,7 @@ defmodule Tightbeam.HarklightWakesTest do
     assert {:ok, [[@handle]]} = DB.query(db, "SELECT handle FROM harklight_feed_stops")
     assert {:ok, [[8]]} = DB.query(db, "SELECT rev FROM harklight_feed_checkpoints")
 
-    Org.set_host(db, call.session_key, Placement.local_host_name())
+    set_origin_state!(db, call.session_key, "active")
     HarklightWakes.origin_ready(call.session_key)
 
     assert %{outcome: "refused", code: "harklight_feed_stopped"} =

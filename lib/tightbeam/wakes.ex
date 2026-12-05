@@ -7483,8 +7483,8 @@ defmodule Tightbeam.Wakes do
            LEFT JOIN sessions owner ON owner.sessionKey=h.sessionKey
            LEFT JOIN sessions recipient ON recipient.sessionKey=wakes.sessionKey
            WHERE e.wakeId=wakes.wakeId
-             AND ((d.wakeId IS NULL AND (owner.state<>'active' OR owner.host<>h.host))
-               OR (d.sessionKey=h.sessionKey AND (recipient.state<>'active' OR recipient.host<>h.host))
+             AND ((d.wakeId IS NULL AND owner.state<>'active')
+               OR (d.sessionKey=h.sessionKey AND recipient.state<>'active')
                OR (d.sessionKey<>h.sessionKey AND recipient.state<>'active'))
            UNION ALL
            SELECT 1 FROM harklight_wake_deliveries d
@@ -7492,7 +7492,7 @@ defmodule Tightbeam.Wakes do
            JOIN harklight_wake_handles h ON h.handle=e.handle
            LEFT JOIN sessions recipient ON recipient.sessionKey=wakes.sessionKey
            WHERE d.wakeId=wakes.wakeId
-             AND ((d.sessionKey=h.sessionKey AND (recipient.state<>'active' OR recipient.host<>h.host))
+             AND ((d.sessionKey=h.sessionKey AND recipient.state<>'active')
                OR (d.sessionKey<>h.sessionKey AND recipient.state<>'active'))
          )
          AND NOT (consumer='prompt' AND digest=0 AND COALESCE(deliveryRule,'')<>'turn-boundary-digest r1')
