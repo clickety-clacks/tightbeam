@@ -1066,7 +1066,12 @@ defmodule Tightbeam.PlacementTest do
 
     for module <- Tightbeam.Harness.all() do
       opts = Placement.adapter_opts!(config, {module.id(), "shared", "testhost"})
-      binary = hd(opts[:cmd])
+
+      binary =
+        case opts[:cmd] do
+          ["/bin/sh", "-c", _selector, "tightbeam-codex", adapter] -> adapter
+          [adapter | _] -> adapter
+        end
 
       if module.id() == :cursor do
         assert opts[:cmd] == [binary, "acp"]
@@ -1506,7 +1511,8 @@ defmodule Tightbeam.PlacementTest do
     expected_home = Path.join([base_dir, "homes", "testhost", "codex"])
 
     assert opts[:harness] == :codex
-    assert opts[:cmd] == [expected_binary]
+    assert ["/bin/sh", "-c", selector, "tightbeam-codex", ^expected_binary] = opts[:cmd]
+    assert selector =~ "command -v codex"
     assert opts[:home] == expected_home
     assert opts[:cwd] == "/work"
     assert is_function(opts[:on_auth_event], 2)
@@ -1518,6 +1524,12 @@ defmodule Tightbeam.PlacementTest do
     assert {"CODEX_CONFIG", inventory_config()} in opts[:env]
     refute Enum.any?(opts[:env], fn {key, _value} -> key == "CODEX_PATH" end)
     refute_receive {:unexpected_sh, _}
+
+    assert {:ok, _} = Placement.set_env_overlay(db, "testhost", "codex", "CODEX_PATH", "", "test")
+    bundled = Placement.adapter_opts!(config, {:codex, "default", "testhost"})
+
+    assert ["/bin/sh", "-c", selector, "tightbeam-codex", ^expected_binary] = bundled[:cmd]
+    assert String.starts_with?(selector, "export CODEX_PATH=''\n")
   end
 
   test "adapter_opts passes configured synthetic model data to launch preparation", %{
@@ -2148,6 +2160,9 @@ defmodule Tightbeam.PlacementTest do
 
     opts = Placement.adapter_opts!(config, {:codex, "default", "worker"})
     remote_home = "/srv/tb/homes/worker/codex"
+    quoted_selector = Enum.at(opts[:cmd], -3)
+    assert quoted_selector =~ "command -v codex"
+    assert quoted_selector =~ "spawnSync"
 
     assert opts[:cmd] == [
              "ssh",
@@ -2165,7 +2180,11 @@ defmodule Tightbeam.PlacementTest do
              "TIGHTBEAM_LINEAGE=tb1-Y29kZXhAd29ya2Vy",
              "GH_CONFIG_DIR='/srv/tb/auth/github/gh'",
              "CODEX_CONFIG=#{Tightbeam.Harness.Support.shell_quote(inventory_config())}",
-             "/srv/tb/adapters/node_modules/.bin/codex-acp"
+             "/bin/sh",
+             "-c",
+             quoted_selector,
+             "'tightbeam-codex'",
+             "'/srv/tb/adapters/node_modules/.bin/codex-acp'"
            ]
 
     # Exercise the CLI with the launcher's actual endpoint-related environment.

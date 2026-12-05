@@ -89,6 +89,8 @@ defmodule Tightbeam.ApplicationRefusalTest do
         env:
           [
             {"PATH", path},
+            {"CODEX_PATH", nil},
+            {"CLAUDE_CODE_EXECUTABLE", nil},
             {"MIX_ENV", "prod"},
             {"TIGHTBEAM_BASE_DIR", tmp},
             {"TIGHTBEAM_CWD", tmp},

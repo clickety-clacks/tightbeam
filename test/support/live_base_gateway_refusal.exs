@@ -11,6 +11,8 @@ File.chmod!(codex, 0o755)
 Application.put_env(:tightbeam, :base_dir, base)
 Application.put_env(:tightbeam, :fixture_harness, false)
 System.put_env("PATH", bin)
+System.delete_env("CODEX_PATH")
+System.delete_env("CLAUDE_CODE_EXECUTABLE")
 refute File.exists?(base)
 # Preflight must refuse before DB admission or any org artifact creation.
 exception =

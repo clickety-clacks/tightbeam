@@ -1836,17 +1836,23 @@ defmodule Tightbeam.Placement do
     [{"PATH", adapter_path(config, local)} | overrides]
   end
 
-  defp read_local_probe_settings(%{db: db}, read) when not is_nil(db) do
-    read.(fn sql, params ->
-      {:ok, rows} = DB.query(db, sql, params)
-      rows
-    end)
+  defp read_local_probe_settings(config, read) do
+    case config[:db] && GenServer.whereis(config.db) do
+      pid when is_pid(pid) ->
+        read.(fn sql, params ->
+          {:ok, rows} = DB.query(pid, sql, params)
+          rows
+        end)
+
+      _ ->
+        read_existing_local_probe_settings(config.base_dir, read)
+    end
   end
 
-  defp read_local_probe_settings(config, read) do
+  defp read_existing_local_probe_settings(base_dir, read) do
     # The installed-adapter preflight runs before the database owner starts.
     # Read only the existing local executable settings.
-    case Tightbeam.LiveBaseAdmission.read_existing_state(config.base_dir, fn conn ->
+    case Tightbeam.LiveBaseAdmission.read_existing_state(base_dir, fn conn ->
            read.(&DB.run_query(conn, &1, &2))
          end) do
       {:ok, settings} -> settings

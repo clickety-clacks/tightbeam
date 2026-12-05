@@ -2191,7 +2191,7 @@ defmodule Tightbeam.ModelCatalogTest do
       assert ModelCatalog.get("satellite", "claude", catalog) == expected
     end
 
-    test "without CODEX_PATH the codex client_version comes from bare PATH on the owning host",
+    test "without CODEX_PATH the Codex client_version follows the owning host launch selection",
          ctx do
       parent = self()
 
@@ -2209,8 +2209,13 @@ defmodule Tightbeam.ModelCatalogTest do
       # `client_version` silently filters the catalog, so it must be the version
       # the codex binary ON THAT HOST reports. A constant in our source would
       # return 200 with an empty list and blame the account.
-      assert line =~ "raw=$(codex --version)"
-      refute line =~ "codex_path="
+      assert line =~ "command -v codex"
+      assert line =~ ~s("$CODEX_PATH" --version)
+
+      assert line =~
+               Path.join([ctx.satellite_base, "adapters", "node_modules", ".bin", "codex-acp"])
+
+      assert line =~ "@openai/codex/bin/codex.js"
       assert line =~ "client_version=${raw##* }"
       refute line =~ ~r/client_version=\d/
 
@@ -2265,7 +2270,9 @@ defmodule Tightbeam.ModelCatalogTest do
       assert {[%{family: "gpt-5.6-sol"}], :fresh} = ModelCatalog.get(@host, "codex", catalog)
       assert ["sh", "-c", script] = probe_command!(:codex, :local)
       assert script =~ "codex_path=#{Support.shell_quote(codex_path)}"
-      assert script =~ "raw=$(\"$codex_path\" --version)"
+      assert script =~ "selected_codex_version() {"
+      assert script =~ "raw=$(selected_codex_version)"
+      assert script =~ ~s("$CODEX_PATH" --version)
       refute script =~ "raw=$(codex --version)"
     end
 
@@ -2558,6 +2565,16 @@ defmodule Tightbeam.ModelCatalogTest do
 
   defp requeue(skipped), do: skipped |> Enum.reverse() |> Enum.each(&send(self(), &1))
 
+  test "recognizes a Codex subscription probe in a long shell argument" do
+    endpoint = "https://chatgpt.com/backend-api/codex/models"
+    selector = String.duplicate("# synthetic selector padding\n", 256)
+    command = ["sh", "-c", selector <> "exec curl " <> endpoint]
+
+    refute inspect(command) =~ endpoint
+    assert codex_catalog_command?(command)
+    refute codex_catalog_command?(["sh", "-c", selector <> "codex --version"])
+  end
+
   defp codex_catalog_command?(command) do
     Enum.any?(command, fn argument ->
       is_binary(argument) and
@@ -2815,7 +2832,7 @@ defmodule Tightbeam.ModelCatalogTest do
       end
 
       probing_codex = fn command ->
-        if inspect(command) =~ "chatgpt.com" or inspect(command) =~ "api.openai.com" do
+        if codex_catalog_command?(command) do
           generation = Agent.get_and_update(codex_generation, fn n -> {n + 1, n + 1} end)
           send(test_pid, {:catalog_generation, :codex, generation})
         end

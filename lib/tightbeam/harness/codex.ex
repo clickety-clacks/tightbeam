@@ -3,7 +3,7 @@ defmodule Tightbeam.Harness.Codex do
   @behaviour Tightbeam.Harness
   require Logger
 
-  alias Tightbeam.Harness.{AdapterPatch, Support}
+  alias Tightbeam.Harness.{AdapterPatch, CodexCli, Support}
   alias Tightbeam.{ErrorDiagnostic, Model, Placement}
 
   @adapter_version "1.12.0"
@@ -149,10 +149,16 @@ defmodule Tightbeam.Harness.Codex do
     launch =
       if Support.local?(target) do
         config = [{"CODEX_CONFIG", config_json}]
+        common_env = Keyword.fetch!(opts, :common_env)
+
+        override =
+          List.keyfind(common_env, "CODEX_PATH", 0, {"CODEX_PATH", System.get_env("CODEX_PATH")})
+
+        empty_override? = override == {"CODEX_PATH", ""}
 
         [
-          cmd: [binary],
-          env: [{"CODEX_HOME", home} | Keyword.fetch!(opts, :common_env) ++ config]
+          cmd: launch_command(target, binary, false, empty_override?),
+          env: [{"CODEX_HOME", home} | common_env ++ config]
         ]
       else
         config = ["CODEX_CONFIG=#{Support.shell_quote(config_json)}"]
@@ -163,13 +169,20 @@ defmodule Tightbeam.Harness.Codex do
         [
           cmd:
             ["ssh" | Support.ssh_opts()] ++
-              [target.host_config.ssh, "exec", "env" | remote_env] ++ [binary],
+              [target.host_config.ssh, "exec", "env" | remote_env] ++
+              launch_command(target, binary, true, false),
           env: [{"TIGHTBEAM_LINEAGE", Keyword.fetch!(opts, :lineage)}]
         ]
       end
 
     Keyword.merge(launch, probe)
   end
+
+  defp launch_command(%{adapter_binary: binary}, binary, _remote?, _empty_override?),
+    do: [binary]
+
+  defp launch_command(_target, binary, remote?, empty_override?),
+    do: CodexCli.launch_command(binary, remote?, empty_override?)
 
   # Regenerate exact document selectors on the launch host. CODEX_HOME still
   # owns global instructions and served skills; HOME/.agents/skills is a
@@ -752,6 +765,10 @@ defmodule Tightbeam.Harness.Codex do
   end
 
   @impl true
+  def probe_cli(%{local_probe_env: env} = target) do
+    CodexCli.probe(adapter_binary(target), target, env.(CodexCli.env_names()))
+  end
+
   def probe_cli(target) do
     find = Map.get(target, :find_executable, &System.find_executable/1)
     shim = Path.join(Map.get(target, :cli_bin, ""), cli_binary())
@@ -828,7 +845,7 @@ defmodule Tightbeam.Harness.Codex do
 
   # An empty answer means two different things on the two routes, and saying the
   # wrong one sends the operator after the wrong fix. Only the account route
-  # filters by client version (see `probe_script/2`); the platform route has no
+  # filters by client version (see `probe_script/4`); the platform route has no
   # such filter, so blaming a version there would be a fabricated diagnosis.
   defp empty_catalog_reason(:subscription, trailer),
     do: {:empty_catalog_for_client_version, client_version(trailer)}
@@ -850,7 +867,7 @@ defmodule Tightbeam.Harness.Codex do
     |> Support.catalog_probe(
       Support.catalog_probe_argv(
         Map.get(state, :host_config, %{ssh: nil}).ssh,
-        probe_script(kind, auth, executable)
+        probe_script(kind, auth, executable, state)
       )
     )
     |> classify_extraction(kind, auth, executable)
@@ -859,7 +876,7 @@ defmodule Tightbeam.Harness.Codex do
   # codex-acp receives this same host/harness CODEX_PATH overlay when it
   # launches. The account route uses its version for `client_version`; the API
   # route uses it for a separate native model/list capability check. Without an
-  # overlay both use the adapter's host-local PATH selection.
+  # overlay both use the launch PATH with the adapter's bundled fallback.
   defp catalog_executable(state, _kind) do
     with {:ok, db} <- Map.fetch(state.options, :db),
          host <- Map.get(state, :host_name, Placement.local_host_name()),
@@ -871,15 +888,72 @@ defmodule Tightbeam.Harness.Codex do
     end
   end
 
+  defp catalog_selection(state, executable) do
+    host = Map.get(state, :host_name, Placement.local_host_name())
+    ssh = Map.get(state, :host_config, %{ssh: nil}).ssh
+
+    path =
+      case Map.fetch(state.options, :db) do
+        {:ok, db} ->
+          Placement.toolchain_path_preview(%{base_dir: state.base_dir, db: db}, host)
+
+        :error when is_nil(ssh) ->
+          Path.join(state.base_dir, "bin") <> ":" <> (System.get_env("PATH") || "")
+
+        :error ->
+          Path.join(state.base_dir, "bin") <> ":$PATH"
+      end
+
+    assignment =
+      if String.ends_with?(path, ":$PATH") do
+        "PATH=#{Support.shell_quote(String.trim_trailing(path, ":$PATH"))}:$PATH"
+      else
+        "PATH=#{Support.shell_quote(path)}"
+      end
+
+    selection =
+      case executable do
+        :bare_path ->
+          CodexCli.selection_script(catalog_adapter(state))
+
+        {:bound, ""} ->
+          ~s(export CODEX_PATH='')
+
+        {:bound, path} ->
+          """
+          codex_path=#{Support.shell_quote(path)}
+          case "$codex_path" in
+            /*) ;;
+            *) exit 69 ;;
+          esac
+          if [ ! -f "$codex_path" ] || [ ! -x "$codex_path" ]; then exit 69; fi
+          export CODEX_PATH="$codex_path"
+          """
+      end
+
+    "#{assignment}
+export PATH
+#{selection}"
+  end
+
+  defp catalog_adapter(state), do: adapter_binary(%{host_config: %{base_dir: state.base_dir}})
+
   # Query the same native model/list visibility that stock codex-acp 1.12.0
   # queries. It does not pass includeHidden, and its set_config_option rejects
   # any model absent from that result. The provider's /v1/models IDs establish
   # entitlement separately; they cannot establish this client capability.
   @engine_model_list_js ~S"""
+  (() => {
   const {spawn} = require("node:child_process");
-  const binary = process.argv[1];
   const home = process.argv[2];
-  const child = spawn(binary, ["app-server"], {
+  let command;
+  try { command = nativeCommand(process.argv[1]); }
+  catch {
+    process.stdout.write(JSON.stringify({error: "bundled_executable_unavailable"}), () => process.exit(0));
+    return;
+  }
+  const [binary, ...args] = command;
+  const child = spawn(binary, [...args, "app-server"], {
     env: {...process.env, CODEX_HOME: home},
     stdio: ["pipe", "pipe", "ignore"]
   });
@@ -935,6 +1009,7 @@ defmodule Tightbeam.Harness.Codex do
   send({id: 1, method: "initialize", params: {
     clientInfo: {name: "tightbeam-catalog", title: "Tightbeam Catalog", version: "1"}
   }});
+  })();
   """
 
   defp probe_engine_models(state) do
@@ -943,27 +1018,12 @@ defmodule Tightbeam.Harness.Codex do
     host = Map.get(state, :host_name, Placement.local_host_name())
     home = Tightbeam.Homes.home_path(state.base_dir, host, :codex)
 
-    path =
-      case Map.fetch(state.options, :db) do
-        {:ok, db} ->
-          Placement.toolchain_path_preview(%{base_dir: state.base_dir, db: db}, host)
-
-        :error ->
-          System.get_env("PATH") || ""
-      end
-
-    path_assignment =
-      if String.ends_with?(path, ":$PATH") do
-        "PATH=#{Support.shell_quote(String.trim_trailing(path, ":$PATH"))}:$PATH"
-      else
-        "PATH=#{Support.shell_quote(path)}"
-      end
-
-    binary = if match?({:bound, _}, executable), do: elem(executable, 1), else: "codex"
+    program = CodexCli.native_command_program() <> @engine_model_list_js
 
     script =
-      "#{path_assignment} exec node -e #{Support.shell_quote(@engine_model_list_js)} " <>
-        "#{Support.shell_quote(binary)} #{Support.shell_quote(home)}"
+      "#{catalog_selection(state, executable)}\n" <>
+        "exec node -e #{Support.shell_quote(program)} " <>
+        "#{Support.shell_quote(catalog_adapter(state))} #{Support.shell_quote(home)}"
 
     argv = Support.catalog_probe_argv(Map.get(state, :host_config, %{ssh: nil}).ssh, script)
 
@@ -1060,7 +1120,7 @@ defmodule Tightbeam.Harness.Codex do
   # to nothing and blame the account. It rides back on the status line so the
   # refusal can name the version that produced an empty answer. The platform
   # route has no such filter — see the api-key clause below.
-  defp probe_script(:subscription, auth_path, executable) do
+  defp probe_script(:subscription, auth_path, executable, state) do
     # Exit codes are sysexits: 66 EX_NOINPUT (no readable auth.json — a real
     # "this host holds no grant"), 75 EX_TEMPFAIL (present but unparseable — a
     # torn read, transient), 67 EX_NOUSER (parsed, but carries no access token —
@@ -1080,28 +1140,16 @@ defmodule Tightbeam.Harness.Codex do
         " ${raw##* }"
       )
 
-    version =
-      case executable do
-        :bare_path ->
-          "raw=$(codex --version)"
-
-        {:bound, path} ->
-          """
-          codex_path=#{Support.shell_quote(path)}
-          case "$codex_path" in
-            /*) ;;
-            *) exit 69 ;;
-          esac
-          if [ ! -f "$codex_path" ] || [ ! -x "$codex_path" ]; then exit 69; fi
-          raw=$("$codex_path" --version)
-          """
-      end
-
+    # Parse the selector at script scope while keeping its PATH in the capture process.
     """
     exec 2>&1
     set -eu
     token=$(node -e '#{node_program}')
-    #{version}
+    selected_codex_version() {
+    #{catalog_selection(state, executable)}
+    #{CodexCli.version_script(catalog_adapter(state))}
+    }
+    raw=$(selected_codex_version)
     exec #{curl}
     """
   end
@@ -1118,7 +1166,7 @@ defmodule Tightbeam.Harness.Codex do
   # api-key host must not be the one place a torn read reports as a bad
   # credential. As on the other branch the credential is expanded by the REMOTE
   # shell and never appears in a command line on either machine.
-  defp probe_script(:api_key, auth_path, _executable) do
+  defp probe_script(:api_key, auth_path, _executable, _state) do
     node_program =
       ~s|const fs=require("fs");let raw;| <>
         ~s|try{raw=fs.readFileSync("#{auth_path}","utf8")}catch(e){process.exit(66)}| <>

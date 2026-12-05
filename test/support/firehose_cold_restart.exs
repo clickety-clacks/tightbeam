@@ -99,9 +99,19 @@ Application.put_env(:tightbeam, :drain_timeout_ms, 1_000)
 if missing_executable do
   empty_bin = Path.join(base, "empty-executable-path")
   File.mkdir_p!(empty_bin)
+  File.cp!(Path.join(bin, "ssh"), Path.join(empty_bin, "ssh"))
   System.put_env("PATH", empty_bin)
+  System.delete_env("CODEX_PATH")
+  System.delete_env("CLAUDE_CODE_EXECUTABLE")
 
   for module <- Harness.all() do
+    %{input: %{profile: profile}} =
+      Enum.find(
+        module.conformance_vectors()["ensure_adapter"],
+        &(&1.case == "local_present")
+      )
+
+    File.rm!(Path.join([base, "adapters", "node_modules", ".bin", profile.adapter_bin]))
     nil = System.find_executable(module.cli_binary())
     false = File.exists?(Path.join([base, "bin", module.cli_binary()]))
   end
