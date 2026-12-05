@@ -132,6 +132,7 @@ defmodule Tightbeam.Wire.Router do
                    "harness-health-close-promotion",
                    "harness-health-review-other",
                    "harness-health-evidence-other",
+                   "harness-health-transitions",
                    "harness-health-retry",
                    "subtree-guidance-set",
                    "subtree-guidance-withdraw",
@@ -4610,7 +4611,8 @@ defmodule Tightbeam.Wire.Router do
                         "harness-health-observe-other",
                         "harness-health-resolve-other",
                         "harness-health-close-promotion",
-                        "harness-health-retry"
+                        "harness-health-retry",
+                        "harness-health-transitions"
                       ]
   @non_target_verbs CommandContract.override(@non_target_verbs, @described, :non_target_verbs)
 
@@ -5279,6 +5281,7 @@ defmodule Tightbeam.Wire.Router do
     "harness-health-close-promotion" =>
       ~w(candidate_commit idempotency_key named_class promotion_id review_artifact_id review_assignment_id review_attest_id spec_artifact_id spec_ref spec_sha256)a,
     "harness-health-evidence-other" => ~w(incident_id)a,
+    "harness-health-transitions" => ~w(after limit snapshot)a,
     "harness-health-retry" => ~w(incident_id)a,
     "harness-health-observe-other" =>
       ~w(accepted_at session_key correlation_id description evidence_mode exact_observed_error exact_probe harness host idempotency_key not_known_class_reason observed_at observed_state output_digest recovery_condition redaction_confirmed source_session_key valid_until world_status)a,

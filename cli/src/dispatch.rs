@@ -535,6 +535,20 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             vec![],
             vec![string_field("incidentId", incident_id)],
         )),
+        Command::HarnessHealthTransitions { identity, page } => {
+            let params = match page {
+                Some((after, limit)) => {
+                    vec![format!("\"after\":{after}"), format!("\"limit\":{limit}")]
+                }
+                None => vec!["\"snapshot\":true".to_owned()],
+            };
+            Ok(request(
+                identity,
+                "harness-health-transitions",
+                vec![],
+                params,
+            ))
+        }
         Command::HarnessHealthRetry {
             identity,
             incident_id,
@@ -4867,6 +4881,7 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::HarnessHealthReviewOther { identity, .. }
         | Command::HarnessHealthClosePromotion { identity, .. }
         | Command::HarnessHealthEvidenceOther { identity, .. }
+        | Command::HarnessHealthTransitions { identity, .. }
         | Command::HarnessHealthRetry { identity, .. }
         | Command::ArtifactRecord { identity, .. }
         | Command::ArtifactContentTombstone { identity, .. }

@@ -2023,6 +2023,10 @@ defmodule Tightbeam.Gateway do
           {:ok, detail} -> %{ok: true, evidence: detail}
         end
       end,
+      {"harness-health-transitions", []} =>
+        admin_call_handler(db, fn call ->
+          Tightbeam.HarnessHealthTransitions.read(db, call.params)
+        end),
       {"harness-health-retry", []} =>
         admin_call_handler(db, fn call ->
           case Tightbeam.HarnessHealth.RecoverySchedule.retry_now(db, call.params.incident_id) do
