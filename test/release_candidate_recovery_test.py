@@ -22,6 +22,18 @@ LOG = (ROOT / 'test/fixtures/release_candidate_recovery/completed-failure.log').
 SHA = 'a' * 40
 REPO = 'clickety-clacks/tightbeam'
 TEST = 'test/db_error_diagnostics_test.exs:53'
+CARGO_TEST = 'harness_process::identity_tests::freeze_wait_accepts_a_slow_normally_exiting_multi_process_tree'
+# Failure-line/list/summary/rerun-hint excerpt from run 47485625807,
+# job 145566579362. Unrelated test output and panic paths are omitted.
+CARGO_LOG = f'''2026-12-05T07:25:17.0000000Z test {CARGO_TEST} ... FAILED
+2026-12-05T07:25:31.8963614Z failures:
+2026-12-05T07:25:31.8964068Z     {CARGO_TEST}
+
+2026-12-05T07:25:31.8964830Z test result: FAILED. 672 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 18.55s
+
+2026-12-05T07:25:31.8995258Z \x1b[1m\x1b[91merror\x1b[0m: test failed, to rerun pass `--bin tightbeam`
+2026-12-05T07:25:31.9340323Z ##[error]Process completed with exit code 101.
+'''
 
 
 def fixtures():
@@ -51,6 +63,59 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(plan['source_sha'], SHA)
         self.assertEqual(plan['reused'], [{'platform': 'linux-x86_64', 'job_id': 10}])
         self.assertEqual(plan['target_attempt'], 2)
+
+    def test_cargo_failure_is_accepted_with_its_exact_target(self):
+        data = fixtures()
+        data[2]['darwin-aarch64'] = CARGO_LOG
+        data[3]['darwin-aarch64'] = [CARGO_TEST]
+        plan = self.validate(data)
+        self.assertEqual(plan['failed']['darwin-aarch64']['tests'], [CARGO_TEST])
+        self.assertEqual(plan['failed']['darwin-aarch64']['cargo_targets'],
+                         {CARGO_TEST: ['--bin', 'tightbeam']})
+        # The ordinary gate reaches cargo after a passed ExUnit suite.
+        passed_mix = LOG[LOG.index('Finished in'):].replace('1 failure,', '0 failures,')
+        passed_mix = passed_mix.split('##[error]Process')[0]
+        self.assertEqual(recovery.failed_tests(passed_mix + CARGO_LOG), [CARGO_TEST])
+
+    def test_cargo_selector_not_reported_as_failed_is_rejected(self):
+        for requested in ('harness_process::identity_tests', 'another_test', CARGO_TEST + '_other'):
+            with self.subTest(requested=requested), self.assertRaisesRegex(ValueError, 'actual failures'):
+                data = fixtures()
+                data[2]['darwin-aarch64'] = CARGO_LOG
+                data[3]['darwin-aarch64'] = [requested]
+                self.validate(data)
+
+    def test_cargo_compile_crash_and_incomplete_failure_lists_are_rejected(self):
+        for log in (CARGO_LOG.replace('error\x1b[0m: test failed', 'error\x1b[0m: could not compile'),
+                    CARGO_LOG.replace('failures:', 'error[E0308]: mismatched types\nfailures:'),
+                    CARGO_LOG.replace('failures:', 'error: linking failed\nfailures:'),
+                    CARGO_LOG.replace('1 failed;', '2 failed;'),
+                    CARGO_LOG.replace(' ... FAILED', ' ... ok'),
+                    CARGO_LOG.replace('    ' + CARGO_TEST, '    another_test'),
+                    CARGO_LOG.replace('exit code 101.', 'exit code 139.'),
+                    CARGO_LOG.replace('test result: FAILED.', 'test result: incomplete.'),
+                    CARGO_LOG.replace('`--bin tightbeam`', '`--doc`')):
+            with self.subTest(log=log), self.assertRaises(ValueError):
+                recovery.failed_tests(log)
+
+    def test_mixed_exunit_and_cargo_selectors_keep_their_platforms(self):
+        data = fixtures()
+        data[1][1].update(conclusion='failure', labels=['self-hosted', 'tb-linux'], steps=data[1][2]['steps'])
+        data[2]['linux-x86_64'] = CARGO_LOG
+        data[3]['linux-x86_64'] = [CARGO_TEST]
+        plan = self.validate(data)
+        self.assertEqual(plan['failed']['darwin-aarch64']['tests'], [TEST])
+        self.assertEqual(plan['failed']['linux-x86_64']['tests'], [CARGO_TEST])
+        # The same map can also name both kinds on one platform if both ran.
+        data = fixtures()
+        data[2]['darwin-aarch64'] = LOG.split('##[error]Process')[0] + CARGO_LOG
+        data[3]['darwin-aarch64'] = [TEST, CARGO_TEST]
+        self.assertEqual(self.validate(data)['failed']['darwin-aarch64']['tests'], sorted([TEST, CARGO_TEST]))
+
+    def test_cargo_integration_test_uses_the_reported_target(self):
+        log = CARGO_LOG.replace('`--bin tightbeam`', '`--test harness_group_authority`')
+        self.assertEqual(recovery.gate_failures(log)['cargo_targets'][CARGO_TEST],
+                         ['--test', 'harness_group_authority'])
 
     def test_both_failed_platforms_require_and_receive_their_own_selectors(self):
         data = fixtures()
@@ -199,6 +264,48 @@ class RecoveryTest(unittest.TestCase):
                 self.assertEqual(status, 0 if passed else 1)
                 self.assertEqual(result['result'], 'passed' if passed else 'failed')
                 self.assertEqual(result['tests'], [TEST])
+
+    def test_execute_reruns_exact_cargo_targets_without_repeating_passed_mix(self):
+        for target in (['--bin', 'tightbeam'], ['--test', 'harness_group_authority']):
+            for cargo_status in (0, 101):
+                with self.subTest(target=target, status=cargo_status), tempfile.TemporaryDirectory() as directory:
+                    data = fixtures()
+                    data[2]['darwin-aarch64'] = CARGO_LOG.replace('`--bin tightbeam`', '`' + ' '.join(target) + '`')
+                    data[3]['darwin-aarch64'] = [CARGO_TEST]
+                    plan = self.validate(data)
+                    plan.update(request_run_id='456')
+                    request = Path(directory) / 'request.json'
+                    recovery.write_json(request, plan)
+                    args = type('Args', (), {'request': str(request), 'platform': 'darwin-aarch64',
+                                             'output': str(Path(directory) / 'result')})()
+                    with patch.object(recovery.subprocess, 'check_output', return_value=SHA + '\n'), \
+                         patch.object(recovery.subprocess, 'call', return_value=cargo_status) as call:
+                        status = recovery.execute(args)
+                    self.assertEqual(call.call_count, 1)
+                    self.assertEqual(call.call_args.args[0], ['cargo', 'test', *target, CARGO_TEST, '--', '--exact'])
+                    self.assertEqual(call.call_args.kwargs['cwd'], 'cli')
+                    result = json.loads((Path(args.output) / 'result.json').read_text())
+                    self.assertIsNone(result['mix_exit'])
+                    self.assertEqual(result['cargo_tests'], {CARGO_TEST: cargo_status})
+                    self.assertEqual(status, 0 if cargo_status == 0 else 1)
+
+    def test_execute_mixed_selectors_runs_each_in_its_own_gate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data = fixtures()
+            data[2]['darwin-aarch64'] = LOG.split('##[error]Process')[0] + CARGO_LOG
+            data[3]['darwin-aarch64'] = [TEST, CARGO_TEST]
+            plan = self.validate(data)
+            plan.update(request_run_id='456')
+            request = Path(directory) / 'request.json'
+            recovery.write_json(request, plan)
+            args = type('Args', (), {'request': str(request), 'platform': 'darwin-aarch64',
+                                     'output': str(Path(directory) / 'result')})()
+            with patch.object(recovery.subprocess, 'check_output', return_value=SHA + '\n'), \
+                 patch.object(recovery.subprocess, 'call', return_value=0) as call:
+                self.assertEqual(recovery.execute(args), 0)
+            self.assertEqual([entry.args[0] for entry in call.call_args_list],
+                             [['scripts/verify_mix.sh', TEST],
+                              ['cargo', 'test', '--bin', 'tightbeam', CARGO_TEST, '--', '--exact']])
 
     def test_original_run_and_attempt_choose_the_request_after_main_moves(self):
         plan = self.validate()

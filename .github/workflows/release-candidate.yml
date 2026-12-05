@@ -19,7 +19,7 @@ on:
         required: false
         type: string
       recovery_tests:
-        description: 'Release owner judged isolated flakes: JSON platform-to-tests map, e.g. {"darwin-aarch64":["test/example_test.exs:42"]}'
+        description: 'Isolated flakes: JSON platform-to-tests map with test/*.exs:line or exact cargo names, e.g. {"linux-x86_64":["module::tests::example"]}'
         required: false
         type: string
       darwin_test_runner:
