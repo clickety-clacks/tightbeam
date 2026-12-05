@@ -45,6 +45,7 @@ defmodule Tightbeam.Productions.BubbleSweeper do
       recognized: MapSet.new(),
       missed: MapSet.new(),
       failures: %{},
+      retries: %{},
       boot_at: System.system_time(:millisecond)
     }
 
@@ -56,22 +57,67 @@ defmodule Tightbeam.Productions.BubbleSweeper do
   end
 
   @impl true
-  def handle_cast({:recognize, seq}, state) do
-    state =
+  def handle_cast({:recognize, seq}, state), do: {:noreply, attempt(state, seq)}
+
+  # A failed or refused cast-path recognition retries itself with backoff,
+  # under the sweep's rule: an overload is not a failure, and the fifth real
+  # failure skips the turn so it cannot hold the cursor.
+  defp attempt(state, seq) do
+    outcome =
       DB.background_pass(
         fn ->
-          if seq > read_cursor(state.db) and not MapSet.member?(state.recognized, seq) and
-               recognize_one(state.db, seq) == :ok do
-            advance_cursor(%{state | recognized: MapSet.put(state.recognized, seq)})
-          else
-            state
+          cond do
+            seq <= read_cursor(state.db) or MapSet.member?(state.recognized, seq) -> :done
+            true -> recognize_one(state.db, seq)
           end
         end,
-        state
+        {:error, %DB.Overloaded{}}
       )
 
-    {:noreply, state}
+    case outcome do
+      :done ->
+        clear_retry(state, seq)
+
+      :ok ->
+        state
+        |> clear_retry(seq)
+        |> Map.update!(:recognized, &MapSet.put(&1, seq))
+        |> Map.update!(:failures, &Map.delete(&1, seq))
+        |> advance_cursor_or_defer()
+
+      {:error, %DB.Overloaded{}} ->
+        retry_later(state, seq)
+
+      {:error, _} ->
+        failures = Map.get(state.failures, seq, 0) + 1
+
+        if failures >= 5 do
+          Logger.error("bubble recognition skipping turn #{seq} after #{failures} failures")
+
+          state
+          |> clear_retry(seq)
+          |> Map.update!(:recognized, &MapSet.put(&1, seq))
+          |> Map.update!(:failures, &Map.delete(&1, seq))
+          |> advance_cursor_or_defer()
+        else
+          retry_later(%{state | failures: Map.put(state.failures, seq, failures)}, seq)
+        end
+    end
   end
+
+  defp advance_cursor_or_defer(state),
+    do: DB.background_pass(fn -> advance_cursor(state) end, state)
+
+  defp retry_later(state, seq) do
+    retries = Map.get(state, :retries, %{})
+    attempt = Map.get(retries, seq, 0)
+    delay = min(1_000 * Integer.pow(2, attempt), 30_000)
+    Process.send_after(self(), {:retry_recognize, seq}, delay)
+    Map.put(state, :retries, Map.put(retries, seq, attempt + 1))
+  end
+
+  defp clear_retry(state, seq),
+    do: Map.update(state, :retries, %{}, &Map.delete(&1, seq))
 
   @impl true
   def handle_call(:sweep, _from, state) do
@@ -80,6 +126,8 @@ defmodule Tightbeam.Productions.BubbleSweeper do
   end
 
   @impl true
+  def handle_info({:retry_recognize, seq}, state), do: {:noreply, attempt(state, seq)}
+
   def handle_info(:tick, state) do
     {_count, state} = sweep(state)
     Process.send_after(self(), :tick, state.interval)

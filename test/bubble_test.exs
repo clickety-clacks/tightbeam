@@ -393,6 +393,14 @@ defmodule Tightbeam.Productions.BubbleTest do
     end
   end
 
+  defp eventually(fun, attempts \\ 250) do
+    cond do
+      fun.() -> true
+      attempts == 0 -> false
+      true -> Process.sleep(20) && eventually(fun, attempts - 1)
+    end
+  end
+
   defp notice_turn(db, session_key) do
     {:ok, rows} =
       DB.query(
@@ -1803,6 +1811,51 @@ defmodule Tightbeam.Productions.BubbleTest do
              DB.query(ctx.db, "SELECT seq FROM production_cursors WHERE name='bubble'")
 
     assert cursor >= seq
+    assert [[_, _, _, _, _]] = notice_turn(ctx.db, "supervisor")
+  end
+
+  test "a refused cast-path recognition retries with backoff and lands without a sweep", ctx do
+    proxy = start_supervised!({RecognitionRefusal, ctx.db})
+
+    sweeper =
+      start_supervised!(
+        {Tightbeam.Productions.BubbleSweeper,
+         db: proxy, interval: 3_600_000, name: :"retrying_bubble_sweeper_#{ctx.db}"}
+      )
+
+    # The boot sweep has run; no later sweep is due for an hour.
+    :sys.get_state(sweeper)
+    seq = fail_turn!(ctx.db, "holder")
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      Tightbeam.Productions.BubbleSweeper.recognize(sweeper, seq)
+      state = :sys.get_state(sweeper)
+      assert state.failures[seq] == 1
+      assert state.retries[seq] == 1
+    end)
+
+    assert notice_turn(ctx.db, "supervisor") == []
+    assert :ok = GenServer.call(proxy, :allow)
+
+    # The retry, about a second later, recognizes it and moves the cursor.
+    assert eventually(fn -> notice_turn(ctx.db, "supervisor") != [] end)
+    assert [[_, ref, _, _, _]] = notice_turn(ctx.db, "supervisor")
+    assert ref == "bubble:#{seq}"
+
+    assert eventually(fn ->
+             match?(
+               {:ok, [[cursor]]} when cursor >= seq,
+               DB.query(ctx.db, "SELECT seq FROM production_cursors WHERE name='bubble'")
+             )
+           end)
+
+    state = :sys.get_state(sweeper)
+    assert state.failures == %{}
+    assert state.retries == %{}
+
+    # A later signal for the same turn recognizes nothing more.
+    Tightbeam.Productions.BubbleSweeper.recognize(sweeper, seq)
+    :sys.get_state(sweeper)
     assert [[_, _, _, _, _]] = notice_turn(ctx.db, "supervisor")
   end
 
