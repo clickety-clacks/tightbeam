@@ -3366,6 +3366,8 @@ defmodule Tightbeam.Assignments do
   end
 
   defp close_assignment_row_in_txn(txn, assignment_id, item_id, close) do
+    position = Tightbeam.RowReactions.Capture.assignment_update_position_in_txn(txn)
+
     Txn.q(
       txn,
       """
@@ -3386,6 +3388,9 @@ defmodule Tightbeam.Assignments do
 
     if Txn.changes(txn) != 1, do: raise(TransitionRace)
 
+    stage =
+      Tightbeam.RowReactions.Capture.assignment_update_in_txn(txn, position, assignment_id, "open", "closed")
+
     source =
       Map.put(
         close.source,
@@ -3394,6 +3399,7 @@ defmodule Tightbeam.Assignments do
       )
 
     Tightbeam.WorkItems.observe_coverage_in_txn(txn, item_id, source)
+    stage
   end
 
   defp close_assignment_in_txn(txn, assignment_id, work_item_id, close, after_row_close) do
@@ -3401,8 +3407,8 @@ defmodule Tightbeam.Assignments do
     close = put_in(close.source[:before], reaction_before)
 
     # Notice admission sees the closed row and coverage, before disposals run.
-    close_assignment_row_in_txn(txn, assignment_id, work_item_id, close)
-    result = after_row_close.(reaction_before)
+    stage = close_assignment_row_in_txn(txn, assignment_id, work_item_id, close)
+    result = after_row_close.(reaction_before, stage)
     liveness_trigger = disposition_liveness_trigger!(txn, work_item_id)
 
     if close.blocker_disposition do
@@ -3440,9 +3446,9 @@ defmodule Tightbeam.Assignments do
     }
 
     closed_assignment =
-      close_assignment_in_txn(txn, assignment.id, assignment.workItemId, close, fn before ->
+      close_assignment_in_txn(txn, assignment.id, assignment.workItemId, close, fn before, stage ->
         closed_assignment = fetch_assignment!(txn, assignment.id)
-        admit_completion_notice!(txn, assignment.id, before)
+        admit_completion_notice!(txn, assignment.id, before, stage)
         closed_assignment
       end)
 
@@ -3451,8 +3457,8 @@ defmodule Tightbeam.Assignments do
     %{assignment: closed_assignment, attest: attest}
   end
 
-  defp admit_completion_notice!(txn, assignment_id, reaction_before) do
-    case Wakes.admit_terminal_notification_in_txn(txn, assignment_id, reaction_before) do
+  defp admit_completion_notice!(txn, assignment_id, reaction_before, stage) do
+    case Wakes.admit_terminal_notification_in_txn(txn, assignment_id, reaction_before, stage) do
       {:ok, _wake} ->
         :ok
 
@@ -4255,7 +4261,7 @@ defmodule Tightbeam.Assignments do
       source: Map.merge(options.coverage, %{kind: "revocation", id: revocation_id, at: closed_at})
     }
 
-    close_assignment_in_txn(txn, assignment_id, work_item_id, close, fn before ->
+    close_assignment_in_txn(txn, assignment_id, work_item_id, close, fn before, stage ->
       revoked_assignment =
         case options.retirement do
           {session_key, _marker} ->
@@ -4274,7 +4280,7 @@ defmodule Tightbeam.Assignments do
             fetch_assignment!(txn, assignment_id)
         end
 
-      admit_revocation_notice!(txn, assignment_id, revocation_id, before)
+      admit_revocation_notice!(txn, assignment_id, revocation_id, before, stage)
 
       if options.retirement do
         {session_key, marker} = options.retirement
@@ -4559,12 +4565,13 @@ defmodule Tightbeam.Assignments do
     end
   end
 
-  defp admit_revocation_notice!(txn, assignment_id, revocation_id, reaction_before) do
+  defp admit_revocation_notice!(txn, assignment_id, revocation_id, reaction_before, stage) do
     case Wakes.admit_terminal_revocation_in_txn(
            txn,
            assignment_id,
            revocation_id,
-           reaction_before
+           reaction_before,
+           stage
          ) do
       {:ok, _wake} ->
         :ok
@@ -4624,6 +4631,8 @@ defmodule Tightbeam.Assignments do
       ]
     )
 
+    position = Tightbeam.RowReactions.Capture.assignment_update_position_in_txn(txn)
+
     Txn.q(
       txn,
       """
@@ -4635,6 +4644,22 @@ defmodule Tightbeam.Assignments do
     )
 
     if Txn.changes(txn) != 1, do: raise(TransitionRace)
+    stage =
+      Tightbeam.RowReactions.Capture.assignment_update_in_txn(txn, position, assignment_id, "closed", "open")
+
+    # This ledger row represents the closed-to-open transition even without
+    # a work item or a publication subscriber.
+    if stage do
+      reopening = current_reopening_id(txn, assignment_id)
+      true = is_integer(reopening)
+
+      Tightbeam.RowReactions.Capture.consume_assignment_update_in_txn(
+        txn,
+        stage,
+        "#{assignment_id}:reopen:#{reopening}"
+      )
+    end
+
     reopened = fetch_assignment!(txn, assignment_id)
 
     canonical =

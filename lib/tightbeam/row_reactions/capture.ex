@@ -111,6 +111,50 @@ defmodule Tightbeam.RowReactions.Capture do
     end
   end
 
+  def assignment_update_position_in_txn(txn) do
+    if FeatureFlags.read(:row_reaction_work_item_state_capture) and stage_ready?(txn) do
+      [[position]] =
+        Txn.q(txn, "SELECT COALESCE(MAX(seq),0) FROM temp.#{@stage}")
+
+      position
+    end
+  end
+
+  # Match just the staging written by this UPDATE. The sequence is read before
+  # and after the statement so another transition cannot satisfy this claim.
+  def assignment_update_in_txn(_txn, nil, _id, _before, _after), do: nil
+
+  def assignment_update_in_txn(txn, position, id, before_state, after_state) do
+    case Txn.q(
+           txn,
+           """
+           SELECT seq,rowId,beforeState,afterState FROM temp.#{@stage}
+           WHERE seq>?1 AND factPath='assignment.state' AND sourceEventId IS NULL
+           ORDER BY seq
+           """,
+           [position]
+         ) do
+      [[seq, ^id, ^before_state, ^after_state]] -> seq
+      _ -> raise "assignment capture differs from canonical state write"
+    end
+  end
+
+  def consume_assignment_update_in_txn(_txn, nil, _occurrence), do: :ok
+
+  def consume_assignment_update_in_txn(txn, seq, occurrence) do
+    Txn.q(
+      txn,
+      """
+      UPDATE temp.#{@stage} SET sourceEventId=?2
+      WHERE seq=?1 AND factPath='assignment.state' AND sourceEventId IS NULL
+      """,
+      [seq, occurrence]
+    )
+
+    if Txn.changes(txn) != 1, do: raise("canonical assignment stage was not consumed")
+    :ok
+  end
+
   # Called by the DB owner's composed adapter before COMMIT. An exception here
   # rolls back the source write and discards its post-commit handoffs.
   def drain_in_txn(txn, envelope) do
@@ -124,6 +168,7 @@ defmodule Tightbeam.RowReactions.Capture do
       rows
       |> Enum.filter(fn [_seq, _path, _id, _before, _after, source_id] -> is_nil(source_id) end)
       |> Enum.group_by(fn
+        [seq, "assignment.state", id | _] -> {"assignment.state", id, seq}
         [seq, path, id, nil | _] -> {path, id, seq}
         [_seq, path, id | _] -> {path, id, :updates}
       end)
@@ -160,6 +205,9 @@ defmodule Tightbeam.RowReactions.Capture do
     operation = if is_nil(source.before), do: "state_created", else: "state_captured"
     RowReactions.observe_work_item_in_txn(txn, id, operation, source, %{})
   end
+
+  defp observe_in_txn(txn, "assignment.state", id, source),
+    do: RowReactions.observe_assignment_state_in_txn(txn, id, source)
 
   defp stage_ready?(txn) do
     Txn.q(txn, "SELECT 1 FROM sqlite_temp_master WHERE type='table' AND name=?1", [@stage]) == [

@@ -7,6 +7,9 @@ defmodule Tightbeam.RowReactions do
   alias Tightbeam.RowReactions.{Assign, Cutover, Notice, Snapshot, Store}
   require Logger
 
+  @captured_kinds ~w(work_item_state_change work_item_state_created assignment_state_change)
+  def captured_kind?(kind), do: kind in @captured_kinds
+
   defmodule CapturedAssignmentStartInvalid do
     defexception [
       :assignment_id,
@@ -89,6 +92,33 @@ defmodule Tightbeam.RowReactions do
     end
   end
 
+  def observe_assignment_state_in_txn(txn, id, source) do
+    context = Snapshot.assignment_context(txn, id)
+
+    if context.assignment do
+      Cutover.adopt(txn)
+
+      event = %{
+        "id" => "assignment:#{id}:state_captured:row_capture:#{source.id}",
+        "org" => context.owner_user_id,
+        "kind" => "assignment_state_change",
+        "assignmentId" => id,
+        "operation" => "state_captured",
+        "at" => source.at,
+        "generation" => source.id,
+        "source" => stringify(Map.take(source, [:kind, :id, :requestId])),
+        "principal" => observation_principal(source.principal),
+        "before" => %{"sourceRow" => source.before},
+        "after" => %{"assignment" => context.assignment},
+        "sourceAfter" => source.after
+      }
+
+      admit(txn, event)
+    else
+      []
+    end
+  end
+
   defp observation_principal({kind, id}) when kind in [:user, :session, :process],
     do: %{"kind" => Atom.to_string(kind), "id" => id}
 
@@ -160,7 +190,7 @@ defmodule Tightbeam.RowReactions do
     :ok
   end
 
-  def terminal_in_txn(txn, terminal, before) do
+  def terminal_in_txn(txn, terminal, before, stage \\ nil) do
     Cutover.adopt(txn)
     id = "assignment:" <> terminal.source_kind <> ":" <> terminal.source_token
 
@@ -181,9 +211,18 @@ defmodule Tightbeam.RowReactions do
     actions =
       cond do
         is_map(before) and before["state"] == "open" ->
-          admit(txn, event)
+          actions = admit(txn, event)
+
+          if stage do
+            %{"state" => "closed"} = event["after"]
+            Tightbeam.RowReactions.Capture.consume_assignment_update_in_txn(txn, stage, id)
+          end
+
+          actions
 
         true ->
+          if stage, do: raise("canonical assignment close occurrence was not retained")
+
           # Read-only replay may refer to an adopted occurrence whose ledger
           # key predates this event adapter. It must never admit a new action.
           Txn.q(
@@ -578,7 +617,7 @@ defmodule Tightbeam.RowReactions do
       )
 
     actions =
-      if event["kind"] in ["work_item_state_change", "work_item_state_created"],
+      if event["kind"] in @captured_kinds,
         do: Store.admit_captured(txn, event, facts),
         else: Store.admit(txn, event, facts)
 
@@ -875,7 +914,7 @@ defmodule Tightbeam.RowReactions do
   # Older event kinds use a single planner pass. After its outer rescue, their
   # persisted action status remains the delivery decision, as before capture.
   defp recheck_failed?(:failed_all, _action_id, kind)
-       when kind in ["work_item_state_change", "work_item_state_created"],
+       when kind in @captured_kinds,
        do: true
   defp recheck_failed?(:failed_all, _action_id, _kind), do: false
 
@@ -955,7 +994,7 @@ defmodule Tightbeam.RowReactions do
          %{"kind" => kind},
          _action
        )
-       when kind in ["work_item_state_change", "work_item_state_created"],
+       when kind in @captured_kinds,
        do: true
 
   defp recovery_notice_action?(_event, _action), do: false
@@ -966,7 +1005,7 @@ defmodule Tightbeam.RowReactions do
        do: event["cycleRelease"] != true
 
   defp retryable_recovery_event?(%{"kind" => kind})
-       when kind in ["work_item_state_change", "work_item_state_created"],
+       when kind in @captured_kinds,
     do: true
 
   defp retryable_recovery_event?(_event), do: false
@@ -989,7 +1028,7 @@ defmodule Tightbeam.RowReactions do
     try do
       for action <- Store.actions(txn, event["org"], event["id"]),
           action["status"] == "pending",
-          event["kind"] in ["work_item_state_change", "work_item_state_created"] or
+          event["kind"] in @captured_kinds or
             action["plan"]["family"] == "harness-recovery",
           do: record_recovery_failure(txn, action, at, message)
     rescue
@@ -1161,7 +1200,7 @@ defmodule Tightbeam.RowReactions do
         "assignment" ->
           get_in(event, ["terminal", "assignment_id"])
 
-        kind when kind in ["assignment_attest", "assignment_start"] ->
+        kind when kind in ["assignment_attest", "assignment_start", "assignment_state_change"] ->
           get_in(event, ["after", "assignment", "id"])
 
         "wake_delivery" ->

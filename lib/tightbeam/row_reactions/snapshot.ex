@@ -293,7 +293,8 @@ defmodule Tightbeam.RowReactions.Snapshot do
     }
   end
 
-  def current(txn, %{"kind" => "assignment_start", "after" => after_event}, _recorded) do
+  def current(txn, %{"kind" => kind, "after" => after_event}, _recorded)
+      when kind in ["assignment_start", "assignment_state_change"] do
     context = assignment_context(txn, after_event["assignment"]["id"])
 
     %{
@@ -575,7 +576,7 @@ defmodule Tightbeam.RowReactions.Snapshot do
     do: {terminal["assignment_id"], terminal["work_item_id"]}
 
   defp subtree_subject(%{"kind" => kind, "after" => %{"assignment" => %{"id" => id}}})
-       when kind in ["assignment_attest", "assignment_start"],
+       when kind in ["assignment_attest", "assignment_start", "assignment_state_change"],
        do: {id, nil}
 
   defp subtree_subject(%{"kind" => kind, "workItemId" => id})
