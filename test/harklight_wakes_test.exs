@@ -2563,7 +2563,7 @@ defmodule Tightbeam.HarklightWakesTest do
       ["send", "--prepare", "--op-id", op | args] ->
         refute "--controller" in args
         refute "--route" in args
-        assert "--reply" in args
+        refute "--reply" in args
 
         for pair <- [
               ["--type", "request"],
