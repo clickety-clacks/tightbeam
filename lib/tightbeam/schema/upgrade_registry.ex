@@ -114,6 +114,18 @@ defmodule Tightbeam.Schema.UpgradeRegistry do
       previous_release:
         {:starts,
          "The previous release ignores the companion table and continues to use inline triggers while no compact trigger rows exist. Payload rollback still follows its own compatibility boundary."}
+    },
+    %{
+      id: :wake_holder_activity_v1,
+      domain: :wake_storage,
+      domain_reason: "Wake activity indexing adds an ordered lookup without rewriting wake rows.",
+      predecessor: :wake_triggers_v1,
+      target: :wake_holder_activity_v1,
+      phase: :wake_storage,
+      transformation: :install_wake_holder_activity_v1,
+      previous_release:
+        {:starts,
+         "The previous release tolerates the extra index. Existing wake payload and trigger compatibility boundaries still apply."}
     }
   ]
 

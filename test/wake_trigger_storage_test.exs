@@ -10,6 +10,28 @@ defmodule Tightbeam.WakeTriggerStorageTest do
     %{db: db}
   end
 
+  test "boot installs the holder activity index without changing the schema stamp", %{db: db} do
+    assert {:ok, [[stamp]]} = DB.query(db, "SELECT shape FROM schema_stamp")
+    assert :ok = DB.execute(db, "DROP INDEX wakes_holder_activity")
+    assert :ok = Schema.ensure_all(db)
+
+    index_sql = "SELECT sql FROM sqlite_schema WHERE name='wakes_holder_activity'"
+    assert {:ok, [[canonical]]} = DB.query(db, index_sql)
+    assert :ok = Schema.install_wake_holder_activity_v1(db)
+    assert {:ok, [[^canonical]]} = DB.query(db, index_sql)
+    assert {:ok, [[^stamp]]} = DB.query(db, "SELECT shape FROM schema_stamp")
+
+    assert :ok =
+             DB.execute(db, """
+             DROP INDEX wakes_holder_activity;
+             CREATE INDEX wakes_holder_activity ON wakes(sessionKey);
+             """)
+
+    assert {:ok, [[incompatible]]} = DB.query(db, index_sql)
+    assert {:error, %Schema.ShapeError{}} = Schema.install_wake_holder_activity_v1(db)
+    assert {:ok, [[^incompatible]]} = DB.query(db, index_sql)
+  end
+
   test "a partial trigger install rolls back, then boot installs it idempotently", %{db: db} do
     wake =
       Wakes.schedule(db, %{

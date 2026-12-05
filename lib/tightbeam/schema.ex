@@ -3072,6 +3072,19 @@ defmodule Tightbeam.Schema do
   @doc false
   def install_wake_messages_v1(db), do: install_wake_storage_objects(db, @wake_message_objects)
 
+  @doc false
+  def install_wake_holder_activity_v1(db) do
+    install_wake_storage_objects(db, [
+      {"index", "wakes_holder_activity",
+       """
+       CREATE INDEX IF NOT EXISTS wakes_holder_activity
+         ON wakes(sessionKey, assignmentId,
+                  MAX(createdAt, COALESCE(firedAt,0), COALESCE(canceledAt,0)) DESC)
+         WHERE state IN ('fired','canceled') AND consumer='prompt' AND digest=0;
+       """}
+    ])
+  end
+
   defp install_wake_storage_objects(db, objects) do
     case DB.transaction(db, fn txn ->
            ddl = Enum.map_join(objects, fn {_type, _name, sql} -> sql end)
