@@ -26,10 +26,31 @@ function command(file, args, options = {}) {
   return spawnSync(file, args, { env, encoding: 'utf8', ...options });
 }
 
+// Node errors and subprocess output can contain paths, arguments, and secrets.
+function errorReason(error) {
+  const kind = {
+    Error: 'Error', TypeError: 'TypeError', SyntaxError: 'SyntaxError',
+    TimeoutError: 'TimeoutError', AbortError: 'AbortError',
+  };
+  const name = Object.hasOwn(kind, error?.name) ? kind[error.name] : 'Error';
+  const code = error?.cause?.code ?? error?.code;
+  return typeof code === 'string' && /^(?:E[A-Z0-9]+|(?:ERR|UND_ERR)_[A-Z0-9_]+)$/.test(code)
+    ? `${name} (${code})`
+    : name;
+}
+
+function commandFailure(result) {
+  if (result.error) return errorReason(result.error);
+  if (result.signal) return `signal ${result.signal}`;
+  return `exit status ${result.status}`;
+}
+
+class CommandError extends Error {}
+
 function run(file, args, options = {}) {
   const result = command(file, args, { stdio: 'inherit', ...options });
   if (result.status !== 0) {
-    throw new Error(`${path.basename(file)} failed${result.stderr?.trim() ? `: ${result.stderr.trim()}` : ''}`);
+    throw new CommandError(`${path.basename(file)} failed: ${commandFailure(result)}`);
   }
   return result.stdout;
 }
@@ -41,8 +62,33 @@ function available(file) {
       const candidate = path.join(directory, file);
       fs.accessSync(candidate, fs.constants.X_OK);
       if (fs.statSync(candidate).isFile()) return candidate;
-    } catch {}
+    } catch (error) {
+      if (!['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(error.code)) {
+        console.error(`Could not probe PATH: ${errorReason(error)}`);
+      }
+    }
   }
+}
+
+function welcomePending(file, onboardingEnv) {
+  const result = command(file, ['onboard', '--first-run', '--check'], { cwd: home, env: onboardingEnv });
+  // The first-run probe uses exit 1 both for ineligibility and for read failures.
+  // Keep only known error kinds from its diagnostics, never the attached text.
+  const stderr = result.stderr?.trim();
+  const safeKinds = new Set([
+    'NotUnicode', 'NotFound', 'PermissionDenied', 'NotADirectory', 'FilesystemLoop',
+    'ReadOnlyFilesystem', 'DatabaseBusy', 'DatabaseLocked', 'SystemIoFailure',
+    'DatabaseCorrupt', 'CannotOpen', 'NotADatabase', 'Unknown',
+    'InvalidColumnType', 'FromSqlConversionFailure', 'InvalidColumnIndex', 'InvalidColumnName',
+  ]);
+  const readFailure = stderr?.match(/^first-run probe: could not (?:read [A-Z_]+|check completion marker|read bootstrap receipt|check database) \(([A-Za-z]+)\):/m);
+  const decodeFailure = stderr?.match(/^first-run probe: could not decode bootstrap receipt: ([A-Za-z]+)\b/m);
+  const kind = readFailure?.[1] ?? decodeFailure?.[1];
+  const cause = safeKinds.has(kind) ? kind : undefined;
+  if (cause || (result.status !== 0 && (result.status !== 1 || stderr))) {
+    console.error(`Could not check Tour Guide welcome: ${cause ?? commandFailure(result)}`);
+  }
+  return result.status === 0;
 }
 
 function jsonFile(filename) {
@@ -223,7 +269,8 @@ function linkTarget(link) {
   try {
     return fs.readlinkSync(link);
   } catch (error) {
-    if (error.code !== 'ENOENT') throw new Error(`An unmanaged file already exists at ${link}.`);
+    if (error.code === 'EINVAL') throw new Error(`An unmanaged file already exists. ${errorReason(error)}.`);
+    if (error.code !== 'ENOENT') throw new Error(`Could not read setup link: ${errorReason(error)}`);
   }
 }
 
@@ -295,23 +342,28 @@ async function stageGateway(scratch, release, activate) {
   sudo(['select', '--root', root, '--build', `sha256-${digest}`, '--base-dir', base]);
 }
 
-async function getJson(url, token, timeout = 1500) {
+async function getJson(url, token, timeout = 1500, reportFailure) {
   try {
     const response = await fetch(url, {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
       signal: AbortSignal.timeout(timeout),
     });
     if (response.ok) return await response.json();
-  } catch {}
+    reportFailure(`HTTP ${response.status}`);
+  } catch (error) {
+    reportFailure(errorReason(error));
+  }
 }
 
 async function waitFor(read, message) {
-  for (let attempt = 0; attempt < 120; attempt++) {
-    const result = await read();
+  const attempts = 120;
+  let failure;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    const result = await read((reason) => { failure = reason; });
     if (result) return result;
     await delay(500);
   }
-  throw new Error(message);
+  throw new Error(`${message} (${attempts} attempts${failure ? `; last observed failure: ${failure}` : ''})`);
 }
 
 function providerActions(host, variables, receipt) {
@@ -502,7 +554,7 @@ async function setup() {
     };
     if (chatMapFile) onboardingEnv.CHAT_GATEWAY_MAP_FILE = chatMapFile;
     else delete onboardingEnv.CHAT_GATEWAY_MAP_FILE;
-    const needsFirstRun = command(cli, ['onboard', '--first-run', '--check'], { cwd: home, env: onboardingEnv }).status === 0;
+    const needsFirstRun = welcomePending(cli, onboardingEnv);
     const bwrap = available('bwrap');
     const canBubblewrap = () => command(bwrap, ['--unshare-net', '--ro-bind', '/', '/', '/bin/true']).status === 0;
     const readSysctl = (key) => command('sysctl', ['-n', key]).stdout?.trim();
@@ -624,6 +676,7 @@ async function setup() {
     save();
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'tightbeam-setup-'));
     let removedQuick = false;
+    let setupFailed = false;
     try {
       if (enableLinger && command('loginctl', ['--no-ask-password', 'enable-linger', account.username]).status !== 0) {
         state.lingerUnavailable = true;
@@ -680,9 +733,9 @@ async function setup() {
         gateway.install(serviceContents('gateway', mode, binary, [], variables, home), scratch, gatewayActive);
       }
       else if (startGateway) gateway.start();
-      await waitFor(async () => {
+      await waitFor(async (reportFailure) => {
         const descriptor = jsonFile(path.join(base, 'gateway.json'));
-        const response = await getJson(`${localOrigin}/version`);
+        const response = await getJson(`${localOrigin}/version`, undefined, undefined, reportFailure);
         return descriptor?.port === port && response?.server === 'tightbeam' && response.version === version;
       }, 'The gateway did not become ready. Check the service log and run setup again.');
       if (versionChanged) {
@@ -730,7 +783,7 @@ async function setup() {
           }
         } catch (error) {
           if (!env[key] && subscription && usableEnabled.length === 1) {
-            throw new Error(`${provider} sign-in did not complete. It is the only usable harness. Sign in or configure another harness, then rerun setup.`);
+            throw new Error(`${provider} sign-in did not complete. It is the only usable harness. Sign in or configure another harness, then rerun setup. ${error instanceof CommandError ? error.message : errorReason(error)}`);
           }
           console.error(`Skipped ${provider} because credential onboarding did not complete: ${error.message}`);
         }
@@ -746,7 +799,8 @@ async function setup() {
         });
         if (needsMain) {
           if (!auth.success) throw new Error('Could not set up the main Tightbeam session.');
-          const streams = await getJson(`${localOrigin}/api/streams`, fs.readFileSync(credentials, 'utf8'));
+          const streams = await getJson(`${localOrigin}/api/streams`, fs.readFileSync(credentials, 'utf8'), undefined,
+            (reason) => console.error(`Could not read Tightbeam sessions: ${reason}`));
           state.main = streams?.streams?.find((stream) => stream.kind === 'main')?.sessionKey;
           if (!state.main) throw new Error('Could not find the main Tightbeam session.');
           save();
@@ -764,19 +818,19 @@ async function setup() {
       } else if (startChat) {
         chat.start();
       }
-      await waitFor(async () => {
-        const target = await getJson(`${chatUrl}/chat-config.json`);
+      await waitFor(async (reportFailure) => {
+        const target = await getJson(`${chatUrl}/chat-config.json`, undefined, undefined, reportFailure);
         return target?.sessionKey === state.main && target?.gateway === chatOrigin;
       }, 'Chat did not serve the installed Main conversation. Check its service log.');
       const mainLink = new URL(chatUrl);
       mainLink.search = new URLSearchParams({ gateway: chatOrigin, session: state.main });
       const credential = fs.readFileSync(credentials, 'utf8');
-      const checkReadiness = () => getJson(`${localOrigin}/api/setup-readiness`, credential, 8000);
+      const checkReadiness = (reportFailure = (reason) => console.error(`Could not read gateway readiness: ${reason}`)) => getJson(`${localOrigin}/api/setup-readiness`, credential, 8000, reportFailure);
       let report = await checkReadiness();
       if (!report?.ready && usableEnabled.length) {
         try {
-          await waitFor(async () => {
-            report = await checkReadiness() ?? report;
+          await waitFor(async (reportFailure) => {
+            report = await checkReadiness(reportFailure) ?? report;
             return report?.ready;
           }, 'The model catalog did not confirm turn readiness.');
         } catch (error) {
@@ -792,18 +846,20 @@ async function setup() {
       } else {
         console.log('NOT READY: Tightbeam could not read the gateway readiness check.');
       }
-      if (state.ready && command(targetCli, ['onboard', '--first-run', '--check'], { cwd: home, env: onboardingEnv }).status === 0) {
+      if (state.ready && welcomePending(targetCli, onboardingEnv)) {
         if (interactiveWelcome) {
           const welcome = command(targetCli, ['onboard', '--first-run'], {
             cwd: home, env: onboardingEnv, stdio: 'inherit',
           });
           if (welcome.status === 0) return;
+          console.error(`Tour Guide welcome did not complete: ${commandFailure(welcome)}`);
         } else {
           console.log('To start the Tour Guide welcome, run tightbeam setup again in an interactive terminal.');
         }
       }
       console.log(`Open Main in Chat to get started with Uncle Enzo, the recommended kungfu: ${mainLink}`);
     } catch (error) {
+      setupFailed = true;
       if (removedQuick && state.gatewayFile) {
         try {
           if (fs.existsSync(gateway.file) || gateway.active()) gateway.remove();
@@ -814,7 +870,13 @@ async function setup() {
       }
       throw error;
     } finally {
-      fs.rmSync(scratch, { recursive: true, force: true });
+      try {
+        fs.rmSync(scratch, { recursive: true, force: true });
+      } catch (error) {
+        const message = `Could not clean up setup scratch files: ${errorReason(error)}`;
+        if (!setupFailed) throw new Error(message);
+        console.error(message);
+      }
     }
   } finally {
     reader.close();
