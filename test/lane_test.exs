@@ -57,6 +57,48 @@ defmodule Tightbeam.LaneTest do
       do: {:reply, GenServer.call(state.db, request, :infinity), state}
   end
 
+  defmodule UnconfirmedLaneClaimDB do
+    use GenServer
+
+    def start_link(db), do: GenServer.start_link(__MODULE__, db)
+    def init(db), do: {:ok, %{db: db, inject: true}}
+
+    # Commit the first claim, then fail its transaction before the lane hears
+    # that it committed: the lane must reconcile a claim it never ran.
+    def handle_call(
+          {:transaction_then, prepare, after_commit, opts},
+          _from,
+          %{inject: true} = state
+        ) do
+      proxy = self()
+
+      injected = fn txn ->
+        result = prepare.(txn)
+
+        if DB.Txn.q(txn, "SELECT count(*) FROM turn_lifecycle_events WHERE kind='claimed'") !=
+             [[0]] do
+          DB.Txn.q(txn, "COMMIT")
+          send(proxy, :claim_left_unconfirmed)
+          raise "deterministic unconfirmed claim outcome"
+        end
+
+        result
+      end
+
+      reply =
+        GenServer.call(state.db, {:transaction_then, injected, after_commit, opts}, :infinity)
+
+      receive do
+        :claim_left_unconfirmed -> {:reply, reply, %{state | inject: false}}
+      after
+        0 -> {:reply, reply, state}
+      end
+    end
+
+    def handle_call(request, _from, state),
+      do: {:reply, GenServer.call(state.db, request, :infinity), state}
+  end
+
   defmodule ManagerDiagnostics do
     def log(%{msg: {:string, message}, meta: %{mfa: {LaneManager, _, _}}}, %{
           config: %{test: test}
@@ -2103,6 +2145,25 @@ defmodule Tightbeam.LaneTest do
       assert_receive {:"$gen_cast", {:recipient_ready, "k1"}}
       assert_receive {:notified, "k1", ^seq}
       assert eventually(fn -> is_integer(published_at(ctx.db, seq)) end)
+    end
+
+    test "a claim left unconfirmed has its recovered turn published by the manager", ctx do
+      seq = enqueue!(ctx.db, "k1", "uncertain claim")
+      proxy = start_supervised!({UnconfirmedLaneClaimDB, ctx.db})
+      start_supervised!({LaneManager, Keyword.put(ctx.manager_opts, :db, proxy)})
+
+      # The lane's claim-reconcile path ends the turn and hands it to the
+      # manager, which sends the whole terminal notification and marks it.
+      assert_receive {:frame, ^seq, "failed_unknown"}, 5_000
+      assert_receive {:"$gen_cast", {:recipient_ready, "k1"}}
+      assert_receive {:notified, "k1", ^seq}
+      assert eventually(fn -> is_integer(published_at(ctx.db, seq)) end)
+
+      assert {:ok, [[error]]} = DB.query(ctx.db, "SELECT error FROM turns WHERE seq=?1", [seq])
+      assert error =~ "claim response unconfirmed"
+
+      _ = :sys.get_state(LaneManager)
+      refute_received {:notified, "k1", ^seq}
     end
 
     test "a drain committed while the manager is down is published by its startup pass", ctx do
