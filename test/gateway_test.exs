@@ -11747,8 +11747,10 @@ defmodule Tightbeam.GatewayTest do
       )
 
     start_supervised!({CoordinatorStub, {adapter, self()}})
+    config = gateway_config(ctx.catalog_base, ctx.db, 0)
+    assert is_nil(Org.current_pointer(ctx.db, retired.session_key))
 
-    assert Gateway.switchable_model_status(retired.session_key, ctx.db, %{}) == %{
+    assert Gateway.switchable_model_status(retired.session_key, ctx.db, config) == %{
              status: "unavailable",
              ids: []
            }
@@ -11816,8 +11818,10 @@ defmodule Tightbeam.GatewayTest do
     lane = start_lane!(ctx.db, session.session_key)
     adapter = start_supervised!({TuneAdapterStub, {self(), resident: true}})
     start_supervised!({CoordinatorStub, {adapter, self()}})
+    config = gateway_config(ctx.catalog_base, ctx.db, 0)
+    assert is_nil(Org.current_pointer(ctx.db, session.session_key))
 
-    assert Gateway.switchable_model_status(session.session_key, ctx.db, %{}) == %{
+    assert Gateway.switchable_model_status(session.session_key, ctx.db, config) == %{
              status: "unavailable",
              ids: []
            }
@@ -20593,12 +20597,18 @@ defmodule Tightbeam.GatewayTest do
 
     assert [] == Registry.lookup(Tightbeam.LaneRegistry, helper.session_key)
     assert {:ok, [["queued"]]} = DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [seq])
+    assert is_nil(Org.current_pointer(ctx.db, helper.session_key))
+
+    config =
+      gateway_config(ctx.catalog_base, ctx.db, 0)
+      |> Map.put(:lane_manager, manager)
 
     assert %{status: "unavailable", ids: []} =
-             Gateway.switchable_model_status(helper.session_key, ctx.db, %{lane_manager: manager})
+             Gateway.switchable_model_status(helper.session_key, ctx.db, config)
 
     refute_receive {:review_helper_started, ^seq}, 300
     assert [] == Registry.lookup(Tightbeam.LaneRegistry, helper.session_key)
     assert {:ok, [["queued"]]} = DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [seq])
+    assert is_nil(Org.current_pointer(ctx.db, helper.session_key))
   end
 end
