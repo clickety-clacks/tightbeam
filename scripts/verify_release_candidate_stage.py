@@ -14,6 +14,7 @@ import tarfile
 from pathlib import Path
 from typing import Any
 
+
 REPOSITORY = "clickety-clacks/tightbeam"
 PLATFORMS = ("darwin-aarch64", "linux-x86_64")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
@@ -31,6 +32,7 @@ PROOF_KEYS = {
     "toolchains",
     "workflow_sha",
 }
+CI_PROOF_KEYS = {"ci_run_id", "ci_run_attempt", "ci_jobs"}
 
 
 class Refusal(ValueError):
@@ -147,9 +149,17 @@ def proof_packages(proof: dict[str, Any], evidence_root: Path, expected: dict[st
     complete = platforms == PLATFORMS
     keys = PROOF_KEYS if complete else PROOF_KEYS | {"platforms"}
     if expected["ci_run_id"]:
-        keys = keys | {"ci_run_id"}
+        keys = keys | CI_PROOF_KEYS
     if set(proof) != keys:
         refuse("candidate proof has an unexpected schema")
+    if expected["ci_run_id"]:
+        receipt = read_json(evidence_root / "ci-run.json", "CI evidence")
+        if receipt != {
+            "schema": "tightbeam-candidate-ci/v1", "repository": expected["repository"],
+            "source_sha": expected["source_sha"], "ci_run_id": expected["ci_run_id"],
+            "ci_run_attempt": proof["ci_run_attempt"], "jobs": proof["ci_jobs"],
+        }:
+            refuse("candidate proof differs from its archived CI attempt and job identities")
     schema = "tightbeam-release-candidate-proof/v1" if complete else "tightbeam-release-candidate-proof/v2"
     if not complete and proof["platforms"] != list(platforms):
         refuse("candidate proof platform scope mismatch")

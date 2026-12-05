@@ -2,11 +2,13 @@
 """Select or verify a main commit's completed, successful hosted CI run."""
 
 import argparse
+import io
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+from zipfile import BadZipFile, ZipFile
 
 
 def require(condition, message):
@@ -44,16 +46,79 @@ def validate(run, jobs, repository, sha):
         require(job['status'] == 'completed' and job['conclusion'] == 'success' and
                 job['head_sha'] == sha and 'self-hosted' not in job['labels'],
                 f'CI {name} suite must pass on hosted runners at the exact candidate SHA')
-        selected.append({'name': name, 'job_id': job['id']})
+        selected.append({'name': name, 'job_id': job['id'], 'attempt': str(job['run_attempt'])})
     return {'schema': 'tightbeam-candidate-ci/v1', 'repository': repository,
-            'source_sha': sha, 'ci_run_id': str(run['id']), 'jobs': selected}
+            'source_sha': sha, 'ci_run_id': str(run['id']),
+            'ci_run_attempt': str(run['run_attempt']), 'jobs': selected}
 
 
-def verify(repository, run_id, sha):
-    run = api(f'repos/{repository}/actions/runs/{run_id}')
-    require(str(run['id']) == str(run_id), 'CI run ID mismatch')
-    jobs = list(pages(f'repos/{repository}/actions/runs/{run_id}/jobs?filter=latest', 'jobs'))
-    return validate(run, jobs, repository, sha)
+def attempt_jobs(repository, run_id, attempt):
+    return list(pages(f'repos/{repository}/actions/runs/{run_id}/attempts/{attempt}/jobs', 'jobs'))
+
+
+def attempt_run(repository, run_id, attempt):
+    run = api(f'repos/{repository}/actions/runs/{run_id}/attempts/{attempt}')
+    require(str(run['id']) == str(run_id) and str(run['run_attempt']) == str(attempt),
+            'CI run or attempt mismatch')
+    return run
+
+
+def capture(repository, run_id, attempt, sha):
+    run = attempt_run(repository, run_id, attempt)
+    # A successful rerun can reuse an earlier successful platform job. Keep
+    # each job's actual attempt, resolving only through exact-attempt records.
+    chosen = {}
+    for number in range(int(attempt), 0, -1):
+        jobs = attempt_jobs(repository, run_id, number)
+        for name in ('linux', 'macos'):
+            matches = [job for job in jobs if job['name'] == name]
+            require(len(matches) <= 1, f'CI attempt has ambiguous {name} jobs')
+            if name not in chosen and matches:
+                chosen[name] = matches[0]
+        if len(chosen) == 2:
+            break
+    return validate(run, list(chosen.values()), repository, sha)
+
+
+def verify(repository, receipt, sha):
+    run_id, attempt = receipt['ci_run_id'], receipt['ci_run_attempt']
+    require(isinstance(run_id, str) and run_id.isdigit() and
+            isinstance(attempt, str) and attempt.isdigit(), 'CI run and attempt must be decimal digits')
+    run = attempt_run(repository, run_id, attempt)
+    records = {}
+    selected = []
+    for job in receipt['jobs']:
+        number = job['attempt']
+        if number not in records:
+            records[number] = attempt_jobs(repository, run_id, number)
+        matching = [row for row in records[number] if row['id'] == job['job_id']]
+        require(len(matching) == 1, 'archived CI job is unavailable in its pinned attempt')
+        selected.append(matching[0])
+    require(validate(run, selected, repository, sha) == receipt,
+            'archived CI receipt differs from the exact attempt and job records')
+    return receipt
+
+
+def canonical(receipt):
+    return (json.dumps(receipt, sort_keys=True, separators=(',', ':')) + '\n').encode()
+
+
+def restore(repository, sha):
+    run_id = os.environ['GITHUB_RUN_ID']
+    artifacts = [row for row in pages(f'repos/{repository}/actions/runs/{run_id}/artifacts', 'artifacts')
+                 if row['name'] == 'candidate-ci-selection' and not row['expired']]
+    require(len(artifacts) == 1, 'original candidate CI selection is unavailable; no reselection on retries')
+    try:
+        archive = subprocess.check_output(['gh', 'api', f'repos/{repository}/actions/artifacts/{artifacts[0]["id"]}/zip'])
+        with ZipFile(io.BytesIO(archive)) as contents:
+            raw = contents.read('ci-run.json')
+        receipt = json.loads(raw)
+    except (subprocess.CalledProcessError, OSError, KeyError, ValueError, BadZipFile) as error:
+        raise ValueError('original candidate CI selection is unavailable; no reselection on retries') from error
+    require(canonical(receipt) == raw, 'archived candidate selection is not canonical')
+    require(not sha or receipt['source_sha'] == sha, 'explicit source differs from the original selection')
+    verify(repository, receipt, receipt['source_sha'])
+    return raw
 
 
 def select(repository, sha, root):
@@ -73,23 +138,10 @@ def select(repository, sha, root):
     for commit in [sha] if sha else commits:
         for run in by_sha.get(commit, []):
             try:
-                return verify(repository, run['id'], commit)
+                return capture(repository, run['id'], run['run_attempt'], commit)
             except ValueError:
                 continue
     raise ValueError('no completed green hosted CI push run for the selected main candidate')
-
-
-def prior_source(repository):
-    # Retrying a run must reuse its selection, even if newer main CI is green.
-    if int(os.environ.get('GITHUB_RUN_ATTEMPT', '1')) <= 1 or not os.environ.get('GITHUB_RUN_ID'):
-        return ''
-    run_id = os.environ['GITHUB_RUN_ID']
-    prefix = 'candidate-input-'
-    sources = {row['name'][len(prefix):]
-               for row in pages(f'repos/{repository}/actions/runs/{run_id}/artifacts', 'artifacts')
-               if row['name'].startswith(prefix)}
-    require(len(sources) <= 1, 'candidate run has more than one selected source')
-    return next(iter(sources), '')
 
 
 def main():
@@ -97,24 +149,33 @@ def main():
     parser.add_argument('command', choices=('select', 'verify'))
     parser.add_argument('--repository', required=True)
     parser.add_argument('--sha', default='')
-    parser.add_argument('--run-id')
+    parser.add_argument('--receipt', type=Path)
     parser.add_argument('--repository-root', type=Path, default=Path('.'))
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
-    if args.command == 'select':
-        receipt = select(args.repository, args.sha or prior_source(args.repository), args.repository_root)
+    reused = args.command == 'select' and int(os.environ.get('GITHUB_RUN_ATTEMPT', '1')) > 1
+    if reused:
+        raw = restore(args.repository, args.sha)
+        receipt = json.loads(raw)
+    elif args.command == 'select':
+        receipt = select(args.repository, args.sha, args.repository_root)
+        raw = canonical(receipt)
     else:
-        require(args.run_id and args.run_id.isdigit(), 'CI run ID must be decimal digits')
-        receipt = verify(args.repository, args.run_id, args.sha)
-    args.output.write_text(json.dumps(receipt, sort_keys=True, separators=(',', ':')) + '\n')
+        require(args.receipt is not None, 'verification requires the archived CI receipt')
+        raw = args.receipt.read_bytes()
+        receipt = verify(args.repository, json.loads(raw), args.sha)
+        require(canonical(receipt) == raw, 'archived CI receipt is not canonical')
+    args.output.write_bytes(raw)
     if os.environ.get('GITHUB_OUTPUT'):
         with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
             output.write(f'sha={receipt["source_sha"]}\nci_run_id={receipt["ci_run_id"]}\n')
+            output.write(f'reused={str(reused).lower()}\n')
     if os.environ.get('GITHUB_STEP_SUMMARY'):
         with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as output:
             server = os.environ.get('GITHUB_SERVER_URL', 'https://github.com')
             output.write(f'Full Linux and macOS CI for `{receipt["source_sha"]}`: '
-                         f'{server}/{args.repository}/actions/runs/{receipt["ci_run_id"]}\n')
+                         f'{server}/{args.repository}/actions/runs/{receipt["ci_run_id"]}'
+                         f'/attempts/{receipt["ci_run_attempt"]}\n')
 
 
 if __name__ == '__main__':

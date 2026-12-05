@@ -13,6 +13,7 @@ import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / 'scripts/verify_release_candidate_manifest.py'
@@ -26,7 +27,7 @@ import verify_candidate_ci as candidate_ci
 
 def workflow_script(filename, name):
     text = (ROOT / '.github/workflows' / filename).read_text()
-    step = re.search(r'^      - (?:id: [^\n]+\n        )?name: ' + re.escape(name) +
+    step = re.search(r'^      - (?:&[\w-]+\n        )?(?:id: [^\n]+\n        )?name: ' + re.escape(name) +
                      r'\n(.*?)(?=^      - |\Z)', text, re.M | re.S)[1]
     script = step.split('        run: |\n', 1)[1]
     lines = []
@@ -221,7 +222,7 @@ class PlatformProofTest(unittest.TestCase):
                               input_path, self.stage, output, success=success)
         return output, result
 
-    def launcher_proof_check(self, output, success=True):
+    def launcher_proof_check(self, output, success=True, verify_hash=False):
         # Execute the rendered launcher's actual read-only jq check, without
         # entering any live installation, root, filesystem or service operations.
         launcher = (output / 'install.sh').read_text()
@@ -234,15 +235,20 @@ class PlatformProofTest(unittest.TestCase):
                    CANDIDATE_RUN=manifest['candidate']['run_id'],
                    CANDIDATE_WORKFLOW_SHA=manifest['candidate']['workflow_sha'],
                    CANDIDATE_CI_RUN_ID=manifest['candidate'].get('ci_run_id', ''),
+                   CANDIDATE_PROOF_SHA=manifest['candidate']['proof_manifest_sha256'],
                    NEW_PACKAGE_SHA=manifest['release']['package_sha256'],
                    NEW_VERSION=manifest['release']['version'])
         script = 'set -eu\nfail() { echo "$*" >&2; exit 1; }\n' + check[0].replace('/usr/bin/jq', 'jq', 1)
+        if verify_hash:
+            line = next(line for line in launcher.splitlines() if "fail 'candidate proof manifest hash mismatch'" in line)
+            line = line.replace('/usr/bin/sha256sum', shutil.which('sha256sum'))
+            script = 'set -eu\nfail() { echo "$*" >&2; exit 1; }\n' + line + '\n' + check[0].replace('/usr/bin/jq', 'jq', 1)
         result = subprocess.run(['bash', '-c', script], env=env, text=True, capture_output=True)
         if success:
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         else:
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn('candidate proof manifest identity mismatch', result.stderr)
+            self.assertIn('candidate proof manifest ' + ('hash mismatch' if verify_hash else 'identity mismatch'), result.stderr)
 
     def test_linux_selector_payload_renders_without_darwin(self):
         self.create()
@@ -373,8 +379,8 @@ if (!rejected) throw new Error('Linux archive digest was not checked');
     def test_main_ci_rejects_wrong_run_platform_source_and_result(self):
         run = {'id': 4321, 'repository': {'full_name': 'clickety-clacks/tightbeam'},
                'path': '.github/workflows/ci.yml', 'event': 'push', 'head_branch': 'main',
-               'head_sha': self.sha, 'status': 'completed', 'conclusion': 'success'}
-        jobs = [{'name': name, 'id': index, 'head_sha': self.sha, 'status': 'completed',
+               'head_sha': self.sha, 'status': 'completed', 'conclusion': 'success', 'run_attempt': 1}
+        jobs = [{'name': name, 'id': index, 'head_sha': self.sha, 'status': 'completed', 'run_attempt': 1,
                  'conclusion': 'success', 'labels': [label]}
                 for index, (name, label) in enumerate((('linux', 'ubuntu-24.04'), ('macos', 'macos-latest')))]
         self.assertEqual(candidate_ci.validate(run, jobs, run['repository']['full_name'], self.sha)['ci_run_id'], '4321')
@@ -391,31 +397,105 @@ if (!rejected) throw new Error('Linux archive digest was not checked');
 
     def test_selects_newest_green_main_commit_or_verifies_an_exact_pinned_ancestor(self):
         self.git('update-ref', 'refs/remotes/origin/main', self.sha)
-        runs = [{'id': 1, 'head_sha': self.sha}, {'id': 2, 'head_sha': self.base}]
-        def verify(repository, run_id, sha):
+        runs = [{'id': 1, 'head_sha': self.sha, 'run_attempt': 1}, {'id': 2, 'head_sha': self.base, 'run_attempt': 1}]
+        def capture(repository, run_id, attempt, sha):
             if run_id == 1:
                 raise ValueError('macOS was skipped')
             return {'source_sha': sha, 'ci_run_id': str(run_id)}
         with patch.object(candidate_ci, 'pages', return_value=iter(runs)), \
-             patch.object(candidate_ci, 'verify', side_effect=verify):
+             patch.object(candidate_ci, 'capture', side_effect=capture):
             self.assertEqual(candidate_ci.select('repo', '', self.repo)['source_sha'], self.base)
         with patch.object(candidate_ci, 'pages', return_value=iter(runs)), \
-             patch.object(candidate_ci, 'verify', side_effect=verify):
+             patch.object(candidate_ci, 'capture', side_effect=capture):
             self.assertEqual(candidate_ci.select('repo', self.base, self.repo)['ci_run_id'], '2')
         with self.assertRaises(ValueError):
             candidate_ci.select('repo', 'a' * 40, self.repo)
-        with patch.dict(os.environ, GITHUB_RUN_ATTEMPT='2', GITHUB_RUN_ID='12345'), \
-             patch.object(candidate_ci, 'pages', return_value=iter([
-                 {'name': 'candidate-input-' + self.base}, {'name': 'unrelated-package'}])):
-            self.assertEqual(candidate_ci.prior_source('repo'), self.base)
         self.git('commit', '--allow-empty', '-qm', 'new main after dispatch')
         later = self.git('rev-parse', 'HEAD')
         self.git('update-ref', 'refs/remotes/origin/main', later)
         self.git('checkout', '-q', '--detach', self.sha)
         with patch.object(candidate_ci, 'pages', return_value=iter([
-                {'id': 3, 'head_sha': later}, {'id': 2, 'head_sha': self.sha}])), \
-             patch.object(candidate_ci, 'verify', side_effect=lambda repository, run_id, sha: {'source_sha': sha}):
+                {'id': 3, 'head_sha': later, 'run_attempt': 1}, {'id': 2, 'head_sha': self.sha, 'run_attempt': 1}])), \
+             patch.object(candidate_ci, 'capture', side_effect=lambda repository, run_id, attempt, sha: {'source_sha': sha}):
             self.assertEqual(candidate_ci.select('repo', '', self.repo)['source_sha'], self.sha)
+
+    def test_ci_attempt_and_job_receipt_survives_later_reruns_and_rejects_substitution(self):
+        repository = 'clickety-clacks/tightbeam'
+        run = {'id': 4321, 'repository': {'full_name': repository}, 'run_attempt': 2,
+               'path': '.github/workflows/ci.yml', 'event': 'push', 'head_branch': 'main',
+               'head_sha': self.sha, 'status': 'completed', 'conclusion': 'success'}
+        jobs = [{'name': 'linux', 'id': 202, 'run_attempt': 2, 'head_sha': self.sha,
+                 'status': 'completed', 'conclusion': 'success', 'labels': ['ubuntu-24.04']},
+                {'name': 'macos', 'id': 101, 'run_attempt': 1, 'head_sha': self.sha,
+                 'status': 'completed', 'conclusion': 'success', 'labels': ['macos-latest']}]
+        def api(path):
+            if path.endswith('/attempts/2'):
+                return run
+            if path.endswith('/attempts/3'):
+                return dict(run, run_attempt=3, conclusion='failure')
+            raise AssertionError('must not query mutable current run: ' + path)
+        def pages(path, field):
+            if path.endswith('/attempts/2/jobs'):
+                return iter(jobs[:1])
+            if path.endswith('/attempts/1/jobs'):
+                return iter(jobs[1:])
+            raise AssertionError('must not query latest jobs: ' + path)
+        with patch.object(candidate_ci, 'api', side_effect=api), \
+             patch.object(candidate_ci, 'pages', side_effect=pages):
+            receipt = candidate_ci.capture(repository, 4321, 2, self.sha)
+            self.assertEqual(receipt['ci_run_attempt'], '2')
+            self.assertEqual(receipt['jobs'], [{'name': 'linux', 'job_id': 202, 'attempt': '2'},
+                                                {'name': 'macos', 'job_id': 101, 'attempt': '1'}])
+            self.assertEqual(candidate_ci.verify(repository, receipt, self.sha), receipt)
+            for changed in (dict(receipt, ci_run_attempt='3'),
+                            dict(receipt, jobs=[dict(receipt['jobs'][0], job_id=999), receipt['jobs'][1]])):
+                with self.assertRaises(ValueError):
+                    candidate_ci.verify(repository, changed, self.sha)
+            jobs[0]['id'] = 999
+            with self.assertRaises(ValueError):
+                candidate_ci.verify(repository, receipt, self.sha)
+
+    def test_retries_reuse_complete_selection_verbatim_even_with_explicit_source_or_fail(self):
+        receipt = {'schema': 'tightbeam-candidate-ci/v1', 'repository': 'repo',
+                   'source_sha': self.sha, 'ci_run_id': '4321', 'ci_run_attempt': '2',
+                   'jobs': [{'name': 'linux', 'job_id': 202, 'attempt': '2'},
+                            {'name': 'macos', 'job_id': 101, 'attempt': '1'}]}
+        raw = canonical(receipt)
+        archive = io.BytesIO()
+        with ZipFile(archive, 'w') as contents:
+            contents.writestr('ci-run.json', raw)
+        output = self.root / 'restored.json'
+        for source in ('', self.sha):
+            argv = ['verify_candidate_ci.py', 'select', '--repository', 'repo', '--sha', source,
+                    '--output', str(output)]
+            with patch.dict(os.environ, {'GITHUB_RUN_ATTEMPT': '2', 'GITHUB_RUN_ID': '12345'}, clear=True), \
+                 patch.object(sys, 'argv', argv), \
+                 patch.object(candidate_ci, 'select', side_effect=AssertionError('must not reselect')), \
+                 patch.object(candidate_ci, 'verify', return_value=receipt) as verify, \
+                 patch.object(candidate_ci.subprocess, 'check_output', return_value=archive.getvalue()), \
+                 patch.object(candidate_ci, 'pages', return_value=iter([
+                     {'name': 'candidate-ci-selection', 'id': 55, 'expired': False}])):
+                candidate_ci.main()
+                self.assertEqual(output.read_bytes(), raw)
+                verify.assert_called_once_with('repo', receipt, self.sha)
+            output.unlink()
+            for artifacts in ([], [{'name': 'candidate-ci-selection', 'id': 55, 'expired': True}]):
+                with patch.dict(os.environ, {'GITHUB_RUN_ATTEMPT': '2', 'GITHUB_RUN_ID': '12345'}, clear=True), \
+                     patch.object(sys, 'argv', argv), \
+                     patch.object(candidate_ci, 'select', side_effect=AssertionError('must not reselect')), \
+                     patch.object(candidate_ci, 'pages', return_value=iter(artifacts)), \
+                     self.assertRaisesRegex(ValueError, 'selection is unavailable'):
+                    candidate_ci.main()
+                self.assertFalse(output.exists())
+            with patch.dict(os.environ, {'GITHUB_RUN_ATTEMPT': '2', 'GITHUB_RUN_ID': '12345'}, clear=True), \
+                 patch.object(sys, 'argv', argv), \
+                 patch.object(candidate_ci, 'select', side_effect=AssertionError('must not reselect')), \
+                 patch.object(candidate_ci, 'pages', return_value=iter([
+                     {'name': 'candidate-ci-selection', 'id': 55, 'expired': False}])), \
+                 patch.object(candidate_ci.subprocess, 'check_output', side_effect=subprocess.CalledProcessError(1, ['gh'])), \
+                 self.assertRaisesRegex(ValueError, 'selection is unavailable'):
+                candidate_ci.main()
+            self.assertFalse(output.exists())
 
     def test_ci_reuse_and_full_fallback_package_dependencies(self):
         from exact_head_ci_test import evaluate
@@ -440,42 +520,50 @@ if (!rejected) throw new Error('Linux archive digest was not checked');
                         f'needs.{dependency}.result': result}), mode == 'ci' or result == 'success')
 
     def test_distinct_workflow_and_source_checkouts_through_soak_and_publication_staging(self):
-        # Source S contains the schema readers shipped with its main-push CI.
-        # Workflow W is a later revision. Execute each job's real shell using
-        # the checkout revision that Actions actually gives that job.
-        for directory in ('scripts', 'packaging/release-install'):
-            target = self.repo / directory
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(ROOT / directory, target, ignore=shutil.ignore_patterns('__pycache__'))
+        # Source S has actual, unmodified tools from before CI reuse. W adds
+        # the new interfaces. No updated schema reader is copied into S.
+        legacy = '1ab0ab082690fac7571b42055033241f818589f2'
+        archive = subprocess.check_output(['git', 'archive', legacy, 'scripts', 'packaging/release-install'], cwd=ROOT)
+        subprocess.run(['tar', '-x', '-C', str(self.repo)], input=archive, check=True)
         self.git('add', '.')
         self.git('commit', '--amend', '--no-edit', '-q')
         self.sha = self.git('rev-parse', 'HEAD')
-        for filename in (MANIFEST, STAGE):
-            with (self.repo / filename.relative_to(ROOT)).open('a') as file:
-                file.write('\n# Later workflow tooling revision.\n')
+        for directory in ('scripts', 'packaging/release-install'):
+            target = self.repo / directory
+            shutil.copytree(ROOT / directory, target, dirs_exist_ok=True, ignore=shutil.ignore_patterns('__pycache__'))
+        self.git('add', '.')
         self.git('commit', '-qam', 'later workflow')
         self.workflow_sha = self.git('rev-parse', 'HEAD')
-        workflow_checkout = self.repo
+        workflow_checkout = self.root / 'workflow'
         source_checkout = self.root / 'candidate-source'
+        self.command('git', 'clone', '-q', str(self.repo), str(workflow_checkout))
         self.command('git', 'clone', '-q', str(self.repo), str(source_checkout))
         self.repo = source_checkout
         self.git('checkout', '-q', '--detach', self.sha)
         self.tools = self.repo
         self.assertNotEqual((workflow_checkout / MANIFEST.relative_to(ROOT)).read_bytes(),
                             (self.tools / MANIFEST.relative_to(ROOT)).read_bytes())
+        self.assertFalse((self.repo / 'scripts/verify_candidate_ci.py').exists())
+        self.assertEqual((self.repo / MANIFEST.relative_to(ROOT)).read_bytes(),
+                         subprocess.check_output(['git', 'show', legacy + ':' + MANIFEST.relative_to(ROOT).as_posix()], cwd=ROOT))
         candidate = json.loads(self.input.read_bytes())
         candidate.update(source_sha=self.sha, reviewed_feature_shas=[self.sha])
         self.input.write_bytes(canonical(candidate))
         self.package(LINUX)
         self.package(DARWIN)
         self.ci_run_id = '4321'
+        self.assertIn('unrecognized arguments: --ci-run-id', self.create(success=False))
+        old_metadata = subprocess.run(['sh', 'scripts/release_candidate.sh', '--check', 'main', self.base, self.sha],
+                                      cwd=self.repo, capture_output=True, text=True)
+        self.assertNotEqual(old_metadata.returncode, 0)
+        self.assertIn('not the fetched main tip', old_metadata.stderr)
         run = {'id': 4321, 'repository': {'full_name': 'clickety-clacks/tightbeam'},
                'path': '.github/workflows/ci.yml', 'event': 'push', 'head_branch': 'main',
-               'head_sha': self.sha, 'status': 'completed', 'conclusion': 'success'}
-        jobs = [{'name': name, 'id': index, 'head_sha': self.sha, 'status': 'completed',
+               'head_sha': self.sha, 'status': 'completed', 'conclusion': 'success', 'run_attempt': 1}
+        jobs = [{'name': name, 'id': index, 'head_sha': self.sha, 'status': 'completed', 'run_attempt': 1,
                  'conclusion': 'success', 'labels': [label]}
                 for index, (name, label) in enumerate((('linux', 'ubuntu-24.04'), ('macos', 'macos-latest')))]
-        api = {'runs': {'workflow_runs': [run]}, 'ci': run, 'jobs': {'jobs': jobs},
+        api = {'runs': {'workflow_runs': [run]}, 'ci': run, 'latest': dict(run), 'jobs': {'jobs': jobs},
                'rc': {'id': 12345, 'event': 'workflow_dispatch', 'head_branch': 'main',
                       'head_sha': self.workflow_sha, 'status': 'completed', 'conclusion': 'success', 'workflow_id': 77}}
         api_path = self.root / 'api.json'
@@ -487,11 +575,14 @@ if (!rejected) throw new Error('Linux archive digest was not checked');
 from pathlib import Path
 data=json.loads(Path(os.environ['CI_TEST_API']).read_text())
 path=sys.argv[2].split('?',1)[0]
+with Path(os.environ['CI_TEST_API']+'.requests').open('a') as log: print(sys.argv[2], file=log)
 if '/workflows/77' in path:
  print('.github/workflows/release-candidate.yml')
 else:
- key=('runs' if '/workflows/ci.yml/runs' in path else 'jobs' if path.endswith('/jobs')
-      else 'rc' if path.endswith('/12345') else 'ci')
+ key=('runs' if '/workflows/ci.yml/runs' in path else 'jobs' if path.endswith('/attempts/1/jobs')
+      else 'rc' if path.endswith('/12345') else 'ci' if path.endswith('/attempts/1')
+      else 'latest' if path.endswith('/runs/4321') else None)
+ if key is None: raise SystemExit('unexpected API request: '+path)
  print(json.dumps(data[key]))
 ''')
         gh.chmod(0o755)
@@ -508,14 +599,6 @@ else:
                    CANDIDATE_REF='refs/heads/main', CANDIDATE_SHA='', TEST_MODE='ci',
                    DARWIN_TEST_RUNNER='hosted', CI_RUN_ID=self.ci_run_id, MANUAL_BRANCH='false',
                    WORKFLOW_SHA=self.workflow_sha)
-        workflow_checkout.joinpath('.git').joinpath('refs/remotes/origin').mkdir(parents=True, exist_ok=True)
-        subprocess.check_call(['git', 'update-ref', 'refs/remotes/origin/main', self.workflow_sha], cwd=workflow_checkout)
-        # The select helper executes from W before the source checkout.
-        result = subprocess.run([sys.executable, 'scripts/verify_candidate_ci.py', 'select',
-                                 '--repository', env['GITHUB_REPOSITORY'], '--output', str(self.root / 'ci-run.json')],
-                                cwd=workflow_checkout, env=env, capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        env['CANDIDATE_SHA'] = self.sha
         def shell(filename, step, success=True, cwd=None):
             result = subprocess.run(['bash', '-eo', 'pipefail', '-c', workflow_script(filename, step)],
                                     cwd=cwd or self.repo, env=env, capture_output=True, text=True)
@@ -526,6 +609,10 @@ else:
             if Path(env['GITHUB_ENV']).exists():
                 env.update(line.split('=', 1) for line in Path(env['GITHUB_ENV']).read_text().splitlines())
             return result
+        shell('release-candidate.yml', 'Extract executed workflow release tooling', cwd=workflow_checkout)
+        self.tools = self.root / 'release-tooling'
+        shell('release-candidate.yml', 'Select and verify the exact main CI evidence', cwd=workflow_checkout)
+        env['CANDIDATE_SHA'] = self.sha
         shell('release-candidate.yml', 'Verify the exact candidate branch and emit canonical input')
         shutil.copytree(self.evidence, self.repo / 'evidence')
         self.evidence = self.repo / 'evidence'
@@ -537,17 +624,31 @@ else:
             env['PROOF_PLATFORM'] = platform
             shell('release-candidate.yml', 'Create and verify the complete proof manifest')
             self.verify(platform)
-            # W's schema reader also accepts the proof generated by S's tooling.
-            self.tools = workflow_checkout
-            self.verify(platform)
+            # The old source reader genuinely lacks this schema. W's tooling
+            # handles it while every Git/package identity remains bound to S.
             self.tools = self.repo
+            self.verify(platform, success=False)
+            self.tools = self.root / 'release-tooling'
             shell('release-candidate.yml', 'Create the selector-ready staging payload')
             self.staging('verify', platform)
             output, _ = self.render_install('candidate-soak' if platform == LINUX else 'release-install')
-            self.launcher_proof_check(output)
+            self.launcher_proof_check(output, verify_hash=True)
             proof = json.loads(self.proof.read_bytes())
             self.assertEqual((proof['source_sha'], proof['workflow_sha'], proof['ci_run_id'], proof['run_id']),
                              (self.sha, self.workflow_sha, '4321', '12345'))
+            self.assertEqual(proof['ci_run_attempt'], '1')
+            self.assertEqual(proof['ci_jobs'], [{'name': 'linux', 'job_id': 0, 'attempt': '1'},
+                                               {'name': 'macos', 'job_id': 1, 'attempt': '1'}])
+            original_proof = self.proof.read_bytes()
+            for key, value in (('ci_run_attempt', '2'),
+                               ('ci_jobs', [dict(proof['ci_jobs'][0], job_id=999), proof['ci_jobs'][1]])):
+                self.proof.write_bytes(canonical(dict(proof, **{key: value})))
+                self.verify(platform, success=False)
+                self.staging('verify', platform, success=False)
+                (output / 'release-candidate-manifest.json').write_bytes(self.proof.read_bytes())
+                self.launcher_proof_check(output, success=False, verify_hash=True)
+            self.proof.write_bytes(original_proof)
+            (output / 'release-candidate-manifest.json').write_bytes(original_proof)
             # A receipt or expected identity from another commit/run must fail.
             receipt = self.evidence / 'ci-run.json'
             original = receipt.read_bytes()
@@ -569,9 +670,18 @@ else:
         self.proof = self.evidence / 'release-candidate-manifest.json'
         self.input = self.evidence / 'candidate-input.json'
         env.update(CANDIDATE_RUN_ID='12345', RELEASE_TAG='v1.0.0+2')
+        # A later failed CI rerun and a new green run must neither replace nor
+        # invalidate the successful attempt and job IDs already in the proof.
+        api['latest'] = dict(run, run_attempt=2, conclusion='failure')
+        api['runs'] = {'workflow_runs': [dict(run, id=9876)]}
+        api_path.write_text(json.dumps(api))
+        shell('publish-release.yml', 'Extract executed workflow release tooling')
         shell('publish-release.yml', 'Verify successful candidate workflow run')
         shell('publish-release.yml', 'Verify candidate proof and package checksums')
         shell('publish-release.yml', 'Verify selector-ready candidate staging artifact')
+        requested = Path(str(api_path) + '.requests').read_text()
+        self.assertNotIn('filter=latest', requested)
+        self.assertNotIn('/runs/4321\n', requested)
         # Execute the publisher's actual release-provenance construction with
         # the same package/proof bytes that were staged and soaked.
         release_dir = self.root / 'release'

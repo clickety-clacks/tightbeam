@@ -24,6 +24,7 @@ INPUT_KEYS = {
     "source_sha",
 }
 PROOF_KEYS = INPUT_KEYS | {"packages", "run_id", "toolchains", "workflow_sha"}
+CI_PROOF_KEYS = {"ci_run_id", "ci_run_attempt", "ci_jobs"}
 EVIDENCE_KEYS = {"path", "platform", "sha256"}
 
 
@@ -154,6 +155,9 @@ def create(args: argparse.Namespace) -> None:
     proof["run_id"] = args.run_id
     if args.ci_run_id:
         proof["ci_run_id"] = args.ci_run_id
+        receipt = load_canonical(args.evidence_root / "ci-run.json")
+        proof["ci_run_attempt"] = receipt["ci_run_attempt"]
+        proof["ci_jobs"] = receipt["jobs"]
         verify_ci_evidence(proof, args.evidence_root)
     proof["packages"] = evidence_entries(args.evidence_root, "packages", platforms)
     proof["toolchains"] = evidence_entries(args.evidence_root, "toolchains", platforms)
@@ -217,7 +221,7 @@ def verify(args: argparse.Namespace) -> None:
     platforms = selected_platforms(args.platform)
     expected_keys = PROOF_KEYS if args.platform == "all" else PROOF_KEYS | {"platforms"}
     if "ci_run_id" in value:
-        expected_keys = expected_keys | {"ci_run_id"}
+        expected_keys = expected_keys | CI_PROOF_KEYS
         verify_ci_evidence(value, args.evidence_root)
     exact_keys(value, expected_keys, "manifest")
     if args.platform != "all" and value["platforms"] != list(platforms):
@@ -254,9 +258,13 @@ def verify_ci_evidence(value: dict[str, Any], root: Path) -> None:
             or receipt.get("ci_run_id") != run_id
             or receipt.get("repository") != value["repository"]
             or receipt.get("source_sha") != value["source_sha"]
+            or not isinstance(value.get("ci_run_attempt"), str)
+            or not value["ci_run_attempt"].isdigit()
+            or receipt.get("ci_run_attempt") != value["ci_run_attempt"]
+            or receipt.get("jobs") != value.get("ci_jobs")
             or value["candidate_ref"] != "refs/heads/main"
             or [job.get("name") for job in receipt.get("jobs", [])] != ["linux", "macos"]):
-        refuse("manifest: CI evidence does not bind both suites to this exact main source and run")
+        refuse("manifest: CI evidence does not bind both suite jobs to this exact main source, run and attempt")
 
 
 def parser() -> argparse.ArgumentParser:

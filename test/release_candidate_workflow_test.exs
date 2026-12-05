@@ -375,7 +375,7 @@ defmodule Tightbeam.ReleaseCandidateWorkflowTest do
     assert workflow =~ "proof-darwin:\n    needs: [metadata, package-darwin]"
     assert workflow =~ "proof:\n    needs: [metadata, proof-linux, proof-darwin]"
     assert workflow =~ "release-candidate-proof-${{ needs.metadata.outputs.candidate_sha }}"
-    assert workflow =~ "verify_release_candidate_stage.py create"
+    assert workflow =~ ~s(release-tooling/scripts/verify_release_candidate_stage.py" create)
     assert workflow =~ "release-candidate-stage-${{ needs.metadata.outputs.candidate_sha }}"
     assert workflow =~ ~s(--platform "$PROOF_PLATFORM")
     assert workflow =~ "Unsuffixed complete artifacts still require both platform proofs."

@@ -101,6 +101,14 @@ jobs:
           ref: ${{ github.workflow_sha }}
           fetch-depth: 0
 
+      - &release-tooling
+        name: Extract executed workflow release tooling
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/release-tooling"
+          git archive "$GITHUB_WORKFLOW_SHA" scripts packaging/release-install |
+            tar -x -C "$RUNNER_TEMP/release-tooling"
+
       - name: Select and verify the exact main CI evidence
         id: ci
         if: env.TEST_MODE == 'ci'
@@ -109,9 +117,17 @@ jobs:
         run: |
           test "$GITHUB_REF" = refs/heads/main
           git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
-          python3 scripts/verify_candidate_ci.py select \
+          python3 "$RUNNER_TEMP/release-tooling/scripts/verify_candidate_ci.py" select \
             --repository "$GITHUB_REPOSITORY" --sha "$CANDIDATE_SHA" \
             --output "$RUNNER_TEMP/ci-run.json"
+
+      - uses: actions/upload-artifact@v4
+        if: steps.ci.outcome == 'success' && steps.ci.outputs.reused != 'true'
+        with:
+          name: candidate-ci-selection
+          path: ${{ runner.temp }}/ci-run.json
+          retention-days: 90
+          if-no-files-found: error
 
       - uses: actions/checkout@v4
         with:
@@ -203,7 +219,7 @@ jobs:
           # Feature values are exact Git-produced SHAs, so word splitting is intentional.
           # Redirect OUTSIDE the worktree: the shell creates the output file before
           # the script checks for a dirty worktree (RELEASE_TRAIN.md warns exactly this).
-          scripts/release_candidate.sh --check "$CANDIDATE_BRANCH" "$base" $features \
+          sh "$RUNNER_TEMP/release-tooling/scripts/release_candidate.sh" --check "$CANDIDATE_BRANCH" "$base" $features \
             > "$RUNNER_TEMP/candidate-input.json"
           printf 'branch=%s\n' "$CANDIDATE_BRANCH" >> "$GITHUB_OUTPUT"
           printf 'ref=refs/heads/%s\n' "$CANDIDATE_BRANCH" >> "$GITHUB_OUTPUT"
@@ -587,6 +603,8 @@ jobs:
           ref: ${{ needs.metadata.outputs.candidate_sha }}
           fetch-depth: 0
 
+      - *release-tooling
+
       - uses: actions/download-artifact@v4
         with:
           name: candidate-input-${{ needs.metadata.outputs.candidate_sha }}
@@ -607,7 +625,7 @@ jobs:
         run: |
           set --
           if [ -n "$CI_RUN_ID" ]; then set -- --ci-run-id "$CI_RUN_ID"; fi
-          python3 scripts/verify_release_candidate_manifest.py create \
+          python3 "$RUNNER_TEMP/release-tooling/scripts/verify_release_candidate_manifest.py" create \
             "$@" \
             --platform "$PROOF_PLATFORM" \
             --candidate-input evidence/candidate-input.json \
@@ -615,7 +633,7 @@ jobs:
             --workflow-sha "$WORKFLOW_SHA" \
             --run-id "$GITHUB_RUN_ID" \
             --output evidence/release-candidate-manifest.json
-          python3 scripts/verify_release_candidate_manifest.py verify \
+          python3 "$RUNNER_TEMP/release-tooling/scripts/verify_release_candidate_manifest.py" verify \
             --platform "$PROOF_PLATFORM" \
             --manifest evidence/release-candidate-manifest.json \
             --evidence-root evidence \
@@ -645,13 +663,13 @@ jobs:
           release_tag="v$version+$build"
           set --
           if [ "$MANUAL_BRANCH" = true ]; then
-            sh scripts/validate_release_tag.sh "$release_tag" "$CANDIDATE_SHA" --selected-candidate-branch "$CANDIDATE_REF"
+            sh "$RUNNER_TEMP/release-tooling/scripts/validate_release_tag.sh" "$release_tag" "$CANDIDATE_SHA" --selected-candidate-branch "$CANDIDATE_REF"
             set -- --expected-ref "$CANDIDATE_REF"
           else
-            sh scripts/validate_release_tag.sh "$release_tag" "$CANDIDATE_SHA" --selected-candidate
+            sh "$RUNNER_TEMP/release-tooling/scripts/validate_release_tag.sh" "$release_tag" "$CANDIDATE_SHA" --selected-candidate
           fi
           if [ -n "$CI_RUN_ID" ]; then set -- "$@" --ci-run-id "$CI_RUN_ID"; fi
-          python3 scripts/verify_release_candidate_stage.py create \
+          python3 "$RUNNER_TEMP/release-tooling/scripts/verify_release_candidate_stage.py" create \
             --platform "$PROOF_PLATFORM" \
             --proof-manifest evidence/release-candidate-manifest.json \
             --evidence-root evidence \
