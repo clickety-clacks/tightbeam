@@ -77,7 +77,7 @@ defmodule Tightbeam.ReleaseTagWorkflowTest do
     legacy = File.read!(Path.join(@root, ".github/workflows/ci.yml"))
 
     assert candidate =~
-             ~s(sh scripts/validate_release_tag.sh "$release_tag" "$CANDIDATE_SHA" --selected-candidate)
+             ~s(sh "$RUNNER_TEMP/release-tooling/scripts/validate_release_tag.sh" "$release_tag" "$CANDIDATE_SHA" --selected-candidate)
 
     assert legacy =~ ~s(sh scripts/validate_release_tag.sh "$GITHUB_REF_NAME" "$GITHUB_SHA")
     refute legacy =~ "--selected-candidate"
@@ -94,11 +94,14 @@ defmodule Tightbeam.ReleaseTagWorkflowTest do
     assert workflow =~ "soaked_sha:"
 
     assert workflow =~
-             ~s(sh scripts/validate_release_tag.sh "$RELEASE_TAG" "$CANDIDATE_SHA" --selected-candidate)
+             ~s(sh "$RUNNER_TEMP/release-tooling/scripts/validate_release_tag.sh" "$RELEASE_TAG" "$CANDIDATE_SHA" --selected-candidate)
 
     assert workflow =~ "release-candidate-proof-" <> <<36>> <> "{{ inputs.candidate_sha }}"
     assert workflow =~ "release-candidate-stage-" <> <<36>> <> "{{ inputs.candidate_sha }}"
-    assert workflow =~ "verify_release_candidate_stage.py verify"
+
+    assert workflow =~
+             ~s(python3 "$RUNNER_TEMP/release-tooling/scripts/verify_release_candidate_stage.py" verify)
+
     assert workflow =~ "workflow: $publication_workflow"
     assert workflow =~ "workflow_sha: $candidate_workflow_sha"
     assert workflow =~ "run-id: " <> <<36>> <> "{{ inputs.candidate_run_id }}"
