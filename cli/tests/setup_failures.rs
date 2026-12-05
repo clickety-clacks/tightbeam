@@ -9,6 +9,7 @@ fn setup_failure_diagnostics_keep_safe_causes() {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/setup_failures.mjs"
         ))
+        .env("SETUP_TEST_CLI", env!("CARGO_BIN_EXE_tightbeam"))
         .output()
         .unwrap();
     assert!(

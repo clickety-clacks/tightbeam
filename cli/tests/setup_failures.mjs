@@ -52,7 +52,8 @@ if (process.env.SETUP_FAILURE_CASE) {
     return remove(file, ...args);
   };
   let welcomeChecks = 0;
-  childProcess.spawnSync = (file, args) => {
+  const spawn = childProcess.spawnSync;
+  childProcess.spawnSync = (file, args, options) => {
     if (args[0] === '--version') {
       if (scenario === 'spawn') return { status: null, error: failure('ENOENT') };
       if (scenario === 'signal') return { status: null, signal: 'SIGTERM' };
@@ -61,6 +62,13 @@ if (process.env.SETUP_FAILURE_CASE) {
     }
     if (args.includes('--check')) {
       if (scenario === 'welcome-check') return { status: null, error: failure('EACCES') };
+      if (scenario === 'welcome-corrupt') {
+        const probe = spawn(process.env.SETUP_TEST_CLI, args, options);
+        assert.equal(probe.status, 1);
+        assert.match(probe.stderr, /NotADatabase/);
+        return { ...probe, stderr: probe.stderr + privateText };
+      }
+      if (scenario === 'welcome-unknown') return { status: 1, stderr: privateText };
       welcomeChecks++;
       return { status: scenario === 'welcome' && welcomeChecks === 2 ? 0 : 1 };
     }
@@ -73,8 +81,14 @@ if (process.env.SETUP_FAILURE_CASE) {
     }
     assert.fail('Unexpected subprocess');
   };
+  let versionAttempts = 0;
   globalThis.fetch = async (url) => {
     if (url.endsWith('/version')) {
+      versionAttempts++;
+      if (scenario === 'last-error') {
+        if (versionAttempts === 119) return new Response(privateText, { status: 503 });
+        return Response.json({ server: 'tightbeam', version: 'wrong-version' });
+      }
       if (['http', 'cleanup'].includes(scenario)) return new Response(privateText, { status: 503 });
       if (scenario === 'connection') throw new TypeError(privateText, { cause: failure('ECONNREFUSED') });
       if (scenario === 'timeout') throw new DOMException(privateText, 'TimeoutError');
@@ -92,17 +106,21 @@ if (process.env.SETUP_FAILURE_CASE) {
     ['spawn', 'tightbeam failed: Error (ENOENT)'],
     ['signal', 'tightbeam failed: signal SIGTERM'],
     ['stderr', 'tightbeam failed: exit status 7'],
-    ['path', 'Error (ELOOP)'],
-    ['link', 'An unmanaged file already exists. Error (EIO).'],
-    ['http', '(120 attempts, HTTP 503)'],
-    ['connection', '(120 attempts, TypeError (ECONNREFUSED))'],
-    ['timeout', '(120 attempts, TimeoutError)'],
-    ['decode', '(120 attempts, SyntaxError)'],
+    ['path', 'Could not probe PATH: Error (ELOOP)'],
+    ['link', 'Could not read setup link: Error (EIO)'],
+    ['regular-file', 'An unmanaged file already exists. Error (EINVAL).'],
+    ['http', '(120 attempts; last observed failure: HTTP 503)'],
+    ['last-error', '(120 attempts; last observed failure: HTTP 503)'],
+    ['connection', '(120 attempts; last observed failure: TypeError (ECONNREFUSED))'],
+    ['timeout', '(120 attempts; last observed failure: TimeoutError)'],
+    ['decode', '(120 attempts; last observed failure: SyntaxError)'],
     ['sign-in', 'Sign in or configure another harness, then rerun setup. tightbeam failed: exit status 8'],
-    ['welcome-check', 'Error (EACCES)'],
-    ['welcome', 'exit status 9'],
-    ['cleanup', 'Error (EBUSY)\nThe gateway did not become ready. Check the service log and run setup again. (120 attempts, HTTP 503)'],
-    ['cleanup-only', 'Error (EBUSY)'],
+    ['welcome-check', 'Could not check Tour Guide welcome: Error (EACCES)'],
+    ['welcome-corrupt', 'Could not check Tour Guide welcome: NotADatabase'],
+    ['welcome-unknown', 'Could not check Tour Guide welcome: exit status 1'],
+    ['welcome', 'Tour Guide welcome did not complete: exit status 9'],
+    ['cleanup', 'Could not clean up setup scratch files: Error (EBUSY)\nThe gateway did not become ready. Check the service log and run setup again. (120 attempts; last observed failure: HTTP 503)'],
+    ['cleanup-only', 'Could not clean up setup scratch files: Error (EBUSY)'],
     ['not-eligible', ''],
   ];
   for (const [scenario, expected] of cases) {
@@ -125,7 +143,10 @@ if (process.env.SETUP_FAILURE_CASE) {
       fs.symlinkSync(build, path.join(quick, 'current'));
       fs.mkdirSync(path.join(home, '.local/bin'));
       const cli = path.join(quick, 'current/bin/tightbeam');
-      fs.symlinkSync(cli, path.join(home, '.local/bin/tightbeam'));
+      const commandLink = path.join(home, '.local/bin/tightbeam');
+      if (scenario === 'regular-file') write(commandLink);
+      else fs.symlinkSync(cli, commandLink);
+      if (scenario === 'welcome-corrupt') write(path.join(base, 'state.db'), privateText);
       for (const program of ['fixture', 'git', 'npm', 'curl', 'tar']) write(path.join(home, 'bin', program), '', 0o700);
       write(path.join(base, 'gateway.json'), JSON.stringify({ port: 11373 }));
       write(path.join(base, 'setup-device-token'), secret);
@@ -141,10 +162,11 @@ if (process.env.SETUP_FAILURE_CASE) {
         '--import', fileURLToPath(import.meta.url), '--input-type=module', '-e', source, '--',
         cli, JSON.stringify(registry), '[]', '', '--mode', 'quick', '--yes',
       ], {
-        env: { HOME: home, TMPDIR: home, PATH: path.join(home, 'bin'), TIGHTBEAM_BASE_DIR: base, SETUP_FAILURE_CASE: scenario },
+        env: { HOME: home, TMPDIR: home, PATH: path.join(home, 'bin'), TIGHTBEAM_BASE_DIR: base, SETUP_FAILURE_CASE: scenario,
+          SETUP_TEST_CLI: process.env.SETUP_TEST_CLI },
         encoding: 'utf8',
       });
-      const succeeds = ['path', 'welcome-check', 'welcome', 'not-eligible'].includes(scenario);
+      const succeeds = scenario.startsWith('welcome') || ['path', 'not-eligible'].includes(scenario);
       assert.equal(result.status, succeeds ? 0 : 1, `${scenario}: ${result.stderr}`);
       if (expected) assert.ok(result.stderr.includes(expected), `${scenario}: ${result.stderr}`);
       else assert.equal(result.stderr, '');
