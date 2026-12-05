@@ -5659,7 +5659,8 @@ defmodule Tightbeam.WorkItemBracketsTest do
                    Txn.q(
                      txn,
                      """
-                     UPDATE assignments SET state='open',outcome=NULL,closedAt=NULL,closedByUser=NULL
+                     UPDATE assignments SET state='open',outcome=NULL,closedAt=NULL,
+                       closedBySession=NULL,closingAttestId=NULL
                      WHERE id=?1
                      """,
                      [card.id]
@@ -5922,7 +5923,8 @@ defmodule Tightbeam.WorkItemBracketsTest do
                Txn.q(
                  txn,
                  """
-                 UPDATE assignments SET state='open',outcome=NULL,closedAt=NULL,closedByUser=NULL
+                 UPDATE assignments SET state='open',outcome=NULL,closedAt=NULL,
+                       closedBySession=NULL,closingAttestId=NULL
                  WHERE id=?1
                  """,
                  [card.id]
@@ -5963,7 +5965,9 @@ defmodule Tightbeam.WorkItemBracketsTest do
     for _ <- 1..2, do: assert(:ok == Tightbeam.RowReactions.recover(ctx.db))
 
     assert {:ok, [[first], [second]]} =
-             DB.query(ctx.db, "SELECT eventId FROM temp.assignment_retry_order ORDER BY seq")
+             DB.transaction(ctx.db, fn txn ->
+               Txn.q(txn, "SELECT eventId FROM temp.assignment_retry_order ORDER BY seq")
+             end)
 
     assert String.ends_with?(first, ":z_first")
     assert String.ends_with?(second, ":a_second")
@@ -5987,13 +5991,25 @@ defmodule Tightbeam.WorkItemBracketsTest do
   end
 
   defp raw_assignment_close(txn, id) do
+    attest_id = "att_fixture_#{id}"
+
     Txn.q(
       txn,
       """
-      UPDATE assignments SET state='closed',outcome='revoked',closedAt=1,closedByUser='carla'
+      INSERT INTO attests(id,assignmentId,kind,bySession,ts)
+      SELECT ?2,id,'completion',holderKey,1 FROM assignments WHERE id=?1
+      """,
+      [id, attest_id]
+    )
+
+    Txn.q(
+      txn,
+      """
+      UPDATE assignments SET state='closed',outcome='completed',closedAt=1,
+        closedBySession=holderKey,closingAttestId=?2
       WHERE id=?1
       """,
-      [id]
+      [id, attest_id]
     )
   end
 
