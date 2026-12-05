@@ -441,7 +441,8 @@ defmodule Tightbeam.Harness.AntigravityTest do
             %{"value" => "opaque-hyphenated", "name" => "opaque-hyphenated"}
           ]
         },
-        %{"id" => "effort", "options" => [%{"value" => "low"}, %{"value" => "high"}]}
+        %{"id" => "effort", "options" => [%{"value" => "max"}]},
+        %{"id" => "thought_level", "options" => [%{"value" => "low"}, %{"value" => "high"}]}
       ]
     }
 
@@ -449,6 +450,23 @@ defmodule Tightbeam.Harness.AntigravityTest do
              %{family: "gemini-test-one", efforts: ["low", "high"], provider: :antigravity},
              %{family: "gemini-test-two", efforts: [], provider: :antigravity},
              %{family: "claude-test-one", efforts: [], provider: :antigravity}
+           ] = Tightbeam.Acp.Adapter.antigravity_catalog_entries(session)
+
+    # Each model's offered thinking levels appear in the session model list as
+    # `<model>-<level>`, the shape a signed-in Antigravity session returns.
+    session =
+      Map.put(session, "models", %{
+        "availableModels" => [
+          %{"modelId" => "gemini-test-two-low", "name" => "Second fixture (Low)"},
+          %{"modelId" => "claude-test-one-high", "name" => "Third fixture (High)"},
+          %{"modelId" => "claude-test-one-max", "name" => "Third fixture (Max)"}
+        ]
+      })
+
+    assert [
+             %{family: "gemini-test-one", efforts: ["low", "high"]},
+             %{family: "gemini-test-two", efforts: ["low"]},
+             %{family: "claude-test-one", efforts: ["high"]}
            ] = Tightbeam.Acp.Adapter.antigravity_catalog_entries(session)
   end
 

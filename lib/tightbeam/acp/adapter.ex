@@ -2982,13 +2982,29 @@ defmodule Tightbeam.Acp.Adapter do
           []
       end
 
+    # The thinking-level option describes only the selected model. The session's
+    # model list names each model's offered levels as `<model>-<level>`.
+    variants =
+      case result["models"] do
+        %{"availableModels" => models} when is_list(models) ->
+          for %{"modelId" => id} <- models, is_binary(id), into: MapSet.new(), do: id
+
+        _ ->
+          MapSet.new()
+      end
+
     for %{"value" => value} = option <- model_option_entries(result),
         %Model{} = model <- [public_option_model(preset, option)] do
+      offered =
+        if value == selected,
+          do: efforts,
+          else: Enum.filter(efforts, &MapSet.member?(variants, "#{value}-#{&1}"))
+
       %{
         family: model.family,
         context: model.context,
         display_name: option["name"] || model.family,
-        efforts: if(value == selected, do: Enum.uniq(efforts), else: []),
+        efforts: Enum.uniq(offered),
         max_input_tokens: nil,
         capabilities: %{},
         provider: :antigravity

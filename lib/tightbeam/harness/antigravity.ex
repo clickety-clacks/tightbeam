@@ -426,7 +426,7 @@ defmodule Tightbeam.Harness.Antigravity do
     %{
       guidance: guidance,
       meta: %{},
-      effort_config: "effort",
+      effort_config: "thought_level",
       resident_model_switch: :in_place,
       canonical_model_prefixes: ["gemini-", "claude-"],
       confirmed_model_ids_only: true
