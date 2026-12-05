@@ -168,6 +168,19 @@ defmodule Tightbeam.HarklightAgentTest do
     assert HarklightAgent.send_args({:prepare, minimal, [], "op", "request"}) ==
              ~w(send --prepare --op-id op --session handle --sender-id sender --title) ++
                ["A title", "--type", "request"]
+
+    choice_request = %{minimal | choices: ["Approve"], reply: true}
+    args = HarklightAgent.send_args({:prepare, choice_request, [], "op", "request"})
+    refute "--reply" in args
+    assert Enum.take(args, -2) == ["--choice", "Approve"]
+
+    open_question = %{minimal | reply: true}
+    assert "--reply" in HarklightAgent.send_args({:prepare, open_question, [], "op", "request"})
+
+    ui_question = %{minimal | answer_ui: "screen.json"}
+    args = HarklightAgent.send_args({:prepare, ui_question, [], "op", "request"})
+    assert Enum.take(args, -2) == ["--answer-ui", "screen.json"]
+    refute "--reply" in args
   end
 
   @tag :tmp_dir

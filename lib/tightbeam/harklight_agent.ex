@@ -178,7 +178,12 @@ defmodule Tightbeam.HarklightAgent do
     args = if input.importance, do: args ++ ["--importance", input.importance], else: args
     args = if input.stake, do: args ++ ["--stake", input.stake], else: args
     args = if input.by_when, do: args ++ ["--by-when", input.by_when], else: args
-    args = if input.reply, do: args ++ ["--reply"], else: args
+
+    args =
+      if input.reply and not (agent_type == "request" and input.choices != []),
+        do: args ++ ["--reply"],
+        else: args
+
     args = if input.body, do: args ++ ["--body", input.body], else: args
 
     args =
