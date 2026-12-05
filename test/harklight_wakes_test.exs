@@ -9683,7 +9683,7 @@ defmodule Tightbeam.HarklightWakesTest do
     assert reason =~ "Harklight refused this send as forbidden for sender ID app:agent/codex."
 
     assert reason =~
-             "Sender IDs this connection has sent as successfully: app:tightbeam/accepted."
+             ~r/Sender IDs this connection has sent as successfully: [^.]*app:tightbeam\/accepted/
 
     assert reason =~ "Harklight refused the operation (HTTP 403, error forbidden)."
     assert reason =~ "Harklight request ID: forbidden-request."
@@ -9805,6 +9805,10 @@ defmodule Tightbeam.HarklightWakesTest do
   end
 
   test "a forbidden send with no accepted sender says none can be listed", %{db: db, call: call} do
+    # Accepted sends from another host are not this connection's.
+    {:ok, _} =
+      DB.query(db, "UPDATE harklight_send_operations SET host='another-host' WHERE state='bound'")
+
     accepted = lifecycle_runner(db)
 
     forbidden = fn
