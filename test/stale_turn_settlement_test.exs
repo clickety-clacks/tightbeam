@@ -65,12 +65,15 @@ defmodule Tightbeam.StaleTurnSettlementTest do
     start_supervised!({DynamicSupervisor, strategy: :one_for_one, name: adapter_sup})
 
     owner = self()
+    scheduler = :"stale_wake_scheduler_#{nonce}"
+    Process.register(owner, scheduler)
 
     start_supervised!(
       {LaneManager,
        db: db,
        lane_sup: lane_sup,
        task_sup: task_sup,
+       wake_scheduler: scheduler,
        runner: fn turn ->
          send(owner, {:runner_started, turn.seq})
 
@@ -121,12 +124,21 @@ defmodule Tightbeam.StaleTurnSettlementTest do
 
     {:ok, account} =
       Tightbeam.ProviderAccounts.onboarding_target(
-        ctx.db, "testhost", "anthropic", "claude", "new", "Private"
+        ctx.db,
+        "testhost",
+        "anthropic",
+        "claude",
+        "new",
+        "Private"
       )
 
     id = account["id"]
+
     assert {:ok, _private_adapter, 1} =
-             AdapterCoordinator.adapter_for(Tightbeam.AdapterCoordinator, {:claude, id, "testhost"})
+             AdapterCoordinator.adapter_for(
+               Tightbeam.AdapterCoordinator,
+               {:claude, id, "testhost"}
+             )
 
     target = stale_turn!(ctx.db, "k1", "private route", 42)
     assert {:ok, _} = DB.query(ctx.db, "UPDATE turns SET accountId=?2 WHERE seq=?1", [target, id])
@@ -155,6 +167,7 @@ defmodule Tightbeam.StaleTurnSettlementTest do
             }} = Dispatch.dispatch(ctx.db, ctx.handlers, call)
 
     assert_receive {:terminal_published, %{status: "canceled", session_key: "k1"}}
+    assert_receive {:"$gen_cast", {:recipient_ready, "k1"}}
     assert_receive {:terminal_callback, "k1", ^target}
     assert_receive {:runner_started, ^successor}
     assert eventually(fn -> turn_status(ctx.db, successor) == "delivered" end)
