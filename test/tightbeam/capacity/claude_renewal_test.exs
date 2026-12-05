@@ -11,8 +11,10 @@ defmodule Tightbeam.Capacity.ClaudeRenewalTest do
     ProviderAccounts,
     Schema
   }
+
   alias Tightbeam.Capacity.{Collector, Refresh, Service, Store}
 
+  @cli Path.expand("../../../cli/target/release/tightbeam", __DIR__)
   @moduletag :tmp_dir
 
   setup %{tmp_dir: base_dir} do
@@ -86,6 +88,77 @@ defmodule Tightbeam.Capacity.ClaudeRenewalTest do
     refute_receive {:renewal, _, _, _}
   end
 
+  test "an expired read logs only fixed renewal diagnostics and retains usage", ctx do
+    output = "Claude renewal: supervision failed\nClaude renewal: private-writer-output\n"
+    server = start_service(ctx, fn -> :ok end, {output, 1})
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert %{status: "stale", sample: %{plan: "pro"}, error: %{code: "CREDENTIAL_EXPIRED"}} =
+                 Refresh.read(server, ctx.id, :wait)
+      end)
+
+    assert log =~ "Claude renewal: supervision failed"
+    refute log =~ "private-writer-output"
+    assert_receive {:renewal, _, _, _}
+  end
+
+  for {fixture, warning} <- [
+        {:missing, "spawn executable missing"},
+        {:denied, "spawn permission denied"}
+      ] do
+    test "a #{fixture} renewal executable keeps the stale capacity result and failure receipt",
+         ctx do
+      fixture = unquote(fixture)
+      warning = unquote(warning)
+      private_binary = Path.join(ctx.home, "private-#{fixture}-vendor")
+      File.mkdir_p!(ctx.home)
+
+      if fixture == :denied do
+        File.write!(private_binary, "#!/bin/sh\nexit 99\n")
+        File.chmod!(private_binary, 0o600)
+      end
+
+      server =
+        start_service(ctx, fn -> :ok end, fn [
+                                               _helper,
+                                               _mode,
+                                               _identity,
+                                               lease,
+                                               _lock_flag,
+                                               _lock,
+                                               _receipt_flag,
+                                               receipt | _
+                                             ] = argv ->
+          command =
+            argv
+            |> List.replace_at(0, @cli)
+            |> List.replace_at(9, @cli)
+            |> List.replace_at(-1, private_binary)
+
+          assert {diagnostic, 1} =
+                   System.cmd(hd(command), tl(command), stderr_to_stdout: true)
+
+          assert File.read!(receipt) == "tightbeam-account-writer-v1\t#{lease}\t1\n"
+          {diagnostic, 1}
+        end)
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert %{status: "stale", sample: %{plan: "pro"}, error: %{code: "CREDENTIAL_EXPIRED"}} =
+                   Refresh.read(server, ctx.id, :wait)
+        end)
+
+      assert log =~ "Claude renewal: #{warning}"
+      refute log =~ private_binary
+      refute log =~ ctx.home
+      assert_receive {:renewal, _, _, _}
+
+      assert {:ok, false} =
+               DB.transaction(ctx.db, &AccountWriter.reserved?(&1, "claude:shared@#{ctx.host}"))
+    end
+  end
+
   test "an unresolved adapter prevents native renewal", ctx do
     HarnessProcess.prepare_launch(
       [
@@ -150,7 +223,7 @@ defmodule Tightbeam.Capacity.ClaudeRenewalTest do
              )
   end
 
-  defp start_service(ctx, before_read \\ fn -> :ok end) do
+  defp start_service(ctx, before_read \\ fn -> :ok end, renewal_result \\ {"", 0}) do
     test = self()
 
     start_supervised!(
@@ -189,12 +262,22 @@ defmodule Tightbeam.Capacity.ClaudeRenewalTest do
              "--renew-claude",
              home,
              "claude"
-           ] ->
+           ] = argv ->
              assert %{error: %{code: "CREDENTIAL_EXPIRED"}} = Store.entry(ctx.db, ctx.id)
              File.mkdir_p!(Path.dirname(receipt))
-             File.write!(receipt, "tightbeam-account-writer-v1\t#{lease}\t0\n")
+
+             result =
+               case renewal_result do
+                 run when is_function(run, 1) ->
+                   run.(argv)
+
+                 {_output, status} = result ->
+                   File.write!(receipt, "tightbeam-account-writer-v1\t#{lease}\t#{status}\n")
+                   result
+               end
+
              send(test, {:renewal, ctx.id, home, lock})
-             {"", 0}
+             result
          end
        }}
     )

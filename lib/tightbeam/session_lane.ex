@@ -896,14 +896,20 @@ defmodule Tightbeam.SessionLane do
         # Readback proved this attempt committed, but its caller never
         # dispatched a runner. Preserve the normal uncertain-turn disposition;
         # only the existing explicit repair path can authorize another attempt.
+        #
+        # No lane publishes the recovered turns. A managed lane's recovery
+        # hands them to its lane manager at commit, which sends the whole
+        # terminal notification and marks them. A lane without a manager only
+        # notifies, as before.
         recovered =
           Ledger.recover_running_for_session(
             state.db,
             state.session_key,
-            state.lane_owner <> ":claim-reconciliation"
+            state.lane_owner <> ":claim-reconciliation",
+            publish_to: state.lane_manager
           )
 
-        Enum.each(recovered, &notify_terminal(state, &1))
+        if state.lane_manager == nil, do: Enum.each(recovered, &notify_terminal(state, &1))
 
         %{
           state

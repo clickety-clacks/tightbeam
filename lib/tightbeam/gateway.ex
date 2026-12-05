@@ -963,6 +963,8 @@ defmodule Tightbeam.Gateway do
              {:ok, submitter} <- canonical_submitter(Map.get(p, :submitter)) do
           case validate_post_attachments(db, config, call, attachments) do
             :ok ->
+              submitter = post_submitter(db, call, submitter)
+
               outcome =
                 deliver_prompt(call.session_key, call.origin, p.content,
                   db: db,
@@ -2806,6 +2808,18 @@ defmodule Tightbeam.Gateway do
 
   @doc false
   defdelegate decorate_human_prompt(prompt, submitter), to: Tightbeam.Delivery
+
+  defp post_submitter(db, %{origin: "user:" <> user_id, session_key: key}, nil) do
+    case Org.get(db, key) do
+      %{owner_user_id: owner} when owner != user_id ->
+        %{"identity" => user_id, "displayName" => user_id}
+
+      _ ->
+        nil
+    end
+  end
+
+  defp post_submitter(_db, _call, submitter), do: submitter
 
   defp canonical_submitter(nil), do: {:ok, nil}
 

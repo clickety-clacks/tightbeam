@@ -33,6 +33,78 @@ defmodule Tightbeam.HolderProdTest do
   @quiet 30 * 60 * 1_000
   @assignment "asg_fixture"
 
+  test "quiet history uses the companion deadline for a canceled assignment wake", ctx do
+    assert %{quietSince: original} = HolderProd.evidence(ctx.db, @assignment, "holder")
+    canceled_at = System.system_time(:millisecond) + 1_000
+
+    wake_id = "canceled-assignment-notification"
+
+    sql!(
+      ctx.db,
+      """
+      INSERT INTO wakes (
+        wakeId,sessionKey,creatorSessionKey,origin,assignmentId,prompt,dueAt,createdAt,state,canceledAt
+      ) VALUES (?1,'holder','other','session:other',?2,'Assignment notification',?3-1,?3-2,'canceled',?3)
+      """,
+      [wake_id, @assignment, canceled_at]
+    )
+
+    assert %{quietSince: ^canceled_at} = HolderProd.evidence(ctx.db, @assignment, "holder")
+
+    sql!(ctx.db, "INSERT INTO wake_triggers (wakeId,dueAt) VALUES (?1,?2)", [
+      wake_id,
+      canceled_at + 1
+    ])
+
+    assert %{quietSince: ^original} = HolderProd.evidence(ctx.db, @assignment, "holder")
+
+    sql!(ctx.db, "UPDATE wake_triggers SET dueAt=?2 WHERE wakeId=?1", [
+      wake_id,
+      canceled_at
+    ])
+
+    assert %{quietSince: ^canceled_at} = HolderProd.evidence(ctx.db, @assignment, "holder")
+
+    inline_at = canceled_at - 1
+
+    sql!(
+      ctx.db,
+      """
+      INSERT INTO wakes (
+        wakeId,sessionKey,creatorSessionKey,origin,assignmentId,prompt,dueAt,createdAt,state,canceledAt
+      )
+      SELECT 'inline-assignment-notification', sessionKey,creatorSessionKey,origin,assignmentId,
+             prompt,dueAt,createdAt,state,?2
+      FROM wakes WHERE wakeId=?1
+      """,
+      [wake_id, inline_at]
+    )
+
+    sql!(ctx.db, "UPDATE wake_triggers SET dueAt=?2 WHERE wakeId=?1", [
+      wake_id,
+      canceled_at + 1
+    ])
+
+    assert %{quietSince: ^inline_at} = HolderProd.evidence(ctx.db, @assignment, "holder")
+
+    for {layout, index} <- [inline: "holder_prod_quiet_wake", mixed: "wakes_holder_activity"] do
+      for scope <- ["w.assignmentId IS NULL", "w.assignmentId=?2"] do
+        sql = HolderProd.quiet_wake_sql(layout, "w.sessionKey=?1 AND " <> scope, "0")
+
+        params =
+          if scope == "w.assignmentId IS NULL", do: ["holder"], else: ["holder", @assignment]
+
+        plan = sql!(ctx.db, "EXPLAIN QUERY PLAN SELECT " <> sql, params)
+        assert Enum.any?(plan, &(List.last(&1) =~ "SEARCH w USING INDEX #{index}"))
+        refute Enum.any?(plan, &(List.last(&1) =~ "TEMP B-TREE FOR ORDER BY"))
+
+        if layout == :mixed do
+          assert Enum.any?(plan, &(List.last(&1) =~ "SEARCH t USING INDEX"))
+        end
+      end
+    end
+  end
+
   defmodule LaneStub do
     use GenServer
 

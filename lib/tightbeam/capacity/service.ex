@@ -153,16 +153,20 @@ defmodule Tightbeam.Capacity.Service do
          %{"provider" => @claude_provider, "loginState" => "signed_in"} = account,
          {:error, %{code: "CREDENTIAL_EXPIRED"}}
        ) do
-    Credentials.with_idle_account_writer(config, account, fn %{target: target, home: home} ->
-      case ProviderAccounts.get(config.db, account["id"]) do
-        %{"loginState" => "signed_in"} ->
-          executable = Path.join(probe_bin_dir(target), "tightbeam")
-          CapacityProbe.claude_renewal_argv(executable, home)
+    result =
+      Credentials.with_idle_account_writer(config, account, fn %{target: target, home: home} ->
+        case ProviderAccounts.get(config.db, account["id"]) do
+          %{"loginState" => "signed_in"} ->
+            executable = Path.join(probe_bin_dir(target), "tightbeam")
+            CapacityProbe.claude_renewal_argv(executable, home)
 
-        _ ->
-          {:error, :account_writer_target_changed}
-      end
-    end)
+          _ ->
+            {:error, :account_writer_target_changed}
+        end
+      end)
+
+    CapacityProbe.log_claude_renewal_warnings(result)
+    result
   end
 
   defp maybe_renew_claude(_, _, _), do: :ok

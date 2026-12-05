@@ -27,6 +27,17 @@ defmodule Tightbeam.Harness.CapacityProbe do
   @warning_filter Enum.map_join(@parse_warnings, " ", fn warning ->
                     "-e " <> Support.shell_quote(warning)
                   end)
+  @claude_renewal_warnings [
+    "Claude renewal: invalid writer descriptor",
+    "Claude renewal: invalid writer descriptor encoding",
+    "Claude renewal: spawn executable missing",
+    "Claude renewal: spawn permission denied",
+    "Claude renewal: spawn failed",
+    "Claude renewal: interrupted",
+    "Claude renewal: timed out",
+    "Claude renewal: supervision failed",
+    "Claude renewal: child terminated by signal"
+  ]
 
   def provider_atom("openai"), do: :openai
   def provider_atom("anthropic"), do: :anthropic
@@ -42,6 +53,18 @@ defmodule Tightbeam.Harness.CapacityProbe do
   def claude_renewal_argv(executable, home) do
     [executable, "capacity-probe", "--renew-claude", home, Tightbeam.Harness.Claude.cli_binary()]
   end
+
+  @doc false
+  def log_claude_renewal_warnings({:ok, {output, status}})
+      when is_binary(output) and status != 0 do
+    output
+    |> :binary.split("\n", [:global])
+    |> Enum.each(fn line ->
+      if line in @claude_renewal_warnings, do: Logger.warning(line)
+    end)
+  end
+
+  def log_claude_renewal_warnings(_result), do: :ok
 
   def read(target, executable, provider, credential_path) do
     command = [executable, "capacity-probe", to_string(provider), credential_path]

@@ -20,7 +20,8 @@ defmodule Tightbeam.Org do
     SessionStore,
     Supervision,
     TerminalCredentialFailure,
-    Wakes
+    Wakes,
+    WakeTriggers
   }
 
   alias Tightbeam.DB.Txn
@@ -1348,8 +1349,13 @@ defmodule Tightbeam.Org do
   end
 
   defp people_wake_exclusions do
+    condition_kind = WakeTriggers.field_sql("w", "t", "conditionKind")
+
     """
-    AND NOT EXISTS (SELECT 1 FROM people_events e WHERE e.wakeId=w.wakeId AND w.conditionKind IS NULL)
+    AND NOT EXISTS (
+      SELECT 1 FROM people_events e LEFT JOIN wake_triggers t ON t.wakeId=e.wakeId
+      WHERE e.wakeId=w.wakeId AND #{condition_kind} IS NULL
+    )
     AND NOT EXISTS (SELECT 1 FROM people_operations o WHERE o.wakeId=w.wakeId)
     """
   end
