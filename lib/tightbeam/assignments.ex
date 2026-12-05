@@ -3366,7 +3366,7 @@ defmodule Tightbeam.Assignments do
   end
 
   defp close_assignment_row_in_txn(txn, assignment_id, item_id, close) do
-    position = CaptureStage.assignment_update_position_in_txn(txn)
+    position = CaptureStage.position_in_txn(txn)
 
     Txn.q(
       txn,
@@ -3389,7 +3389,7 @@ defmodule Tightbeam.Assignments do
     if Txn.changes(txn) != 1, do: raise(TransitionRace)
 
     stage =
-      CaptureStage.assignment_update_in_txn(txn, position, assignment_id, "open", "closed")
+      CaptureStage.match_update_in_txn(txn, "assignment.state", position, assignment_id, "open", "closed")
 
     source =
       Map.put(
@@ -4631,7 +4631,7 @@ defmodule Tightbeam.Assignments do
       ]
     )
 
-    position = CaptureStage.assignment_update_position_in_txn(txn)
+    position = CaptureStage.position_in_txn(txn)
 
     Txn.q(
       txn,
@@ -4645,7 +4645,7 @@ defmodule Tightbeam.Assignments do
 
     if Txn.changes(txn) != 1, do: raise(TransitionRace)
     stage =
-      CaptureStage.assignment_update_in_txn(txn, position, assignment_id, "closed", "open")
+      CaptureStage.match_update_in_txn(txn, "assignment.state", position, assignment_id, "closed", "open")
 
     # This ledger row represents the closed-to-open transition even without
     # a work item or a publication subscriber.
@@ -4653,8 +4653,9 @@ defmodule Tightbeam.Assignments do
       reopening = current_reopening_id(txn, assignment_id)
       true = is_integer(reopening)
 
-      CaptureStage.consume_assignment_update_in_txn(
+      CaptureStage.consume_in_txn(
         txn,
+        "assignment.state",
         stage,
         "#{assignment_id}:reopen:#{reopening}"
       )

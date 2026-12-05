@@ -2,10 +2,7 @@ defmodule Tightbeam.RowReactions.Capture do
   @moduledoc false
 
   alias Tightbeam.{DB, FeatureFlags, RuleFactCatalog, RowReactions}
-  alias Tightbeam.DB.{CaptureStage, Txn}
-
-  @stage CaptureStage.table_name()
-  @gate "capture_work_item_state_gate"
+  alias Tightbeam.DB.CaptureStage
 
   # TEMP schema objects live only on the one SQLite writer connection. They
   # participate in its statements and savepoints; no second durable log exists.
@@ -13,21 +10,11 @@ defmodule Tightbeam.RowReactions.Capture do
   def install(db) do
     if FeatureFlags.read(:row_reaction_work_item_state_capture) do
       case DB.transaction(db, fn txn ->
-             :ok =
-               Txn.exec(
-                 txn,
-                 "CREATE TEMP TABLE IF NOT EXISTS #{@stage} (seq INTEGER PRIMARY KEY, factPath TEXT NOT NULL, rowId TEXT NOT NULL, beforeState TEXT, afterState TEXT NOT NULL, sourceEventId TEXT)"
-               )
-
-             :ok =
-               Txn.exec(
-                 txn,
-                 "CREATE TEMP TABLE IF NOT EXISTS #{@gate} (active INTEGER PRIMARY KEY CHECK(active=1))"
-               )
+             :ok = CaptureStage.install(txn)
 
              for {path, descriptor} <- RuleFactCatalog.capture_descriptors() do
-               install_update_trigger(txn, path, descriptor)
-               if path == "work_item.state", do: install_work_item_insert_trigger(txn, descriptor)
+               CaptureStage.install_update_trigger(txn, path, descriptor)
+               if path == "work_item.state", do: CaptureStage.install_insert_trigger(txn, path, descriptor)
              end
 
              :ok
@@ -40,46 +27,7 @@ defmodule Tightbeam.RowReactions.Capture do
     end
   end
 
-  defp install_update_trigger(txn, path, descriptor) do
-    :ok =
-      Txn.exec(
-        txn,
-        """
-        CREATE TEMP TRIGGER IF NOT EXISTS capture_#{descriptor.table}_#{descriptor.after}_update
-        AFTER UPDATE OF #{descriptor.after} ON main.#{descriptor.table}
-        WHEN OLD.#{descriptor.before} IS NOT NEW.#{descriptor.after}
-          AND EXISTS(SELECT 1 FROM #{@gate})
-        BEGIN
-          INSERT INTO #{@stage}(factPath,rowId,beforeState,afterState)
-          VALUES('#{path}',NEW.#{hd(descriptor.key_parts)},OLD.#{descriptor.before},NEW.#{descriptor.after});
-        END
-        """
-      )
-  end
-
-  defp install_work_item_insert_trigger(txn, descriptor) do
-    :ok =
-      Txn.exec(
-        txn,
-        """
-        CREATE TEMP TRIGGER IF NOT EXISTS capture_work_item_state_insert
-        AFTER INSERT ON main.#{descriptor.table}
-        WHEN EXISTS(SELECT 1 FROM #{@gate})
-        BEGIN
-          INSERT INTO #{@stage}(factPath,rowId,afterState)
-          VALUES('work_item.state',NEW.#{hd(descriptor.key_parts)},NEW.#{descriptor.after});
-        END
-        """
-      )
-  end
-
-  # The marker is inserted only after a managed BEGIN and removed before its
-  # COMMIT. Autocommit DB.query/execute and reference-fence commits cannot leave
-  # a TEMP row for a later transaction to misattribute or combine.
-  def begin_in_txn(txn) do
-    if CaptureStage.ready?(txn), do: :ok = Txn.exec(txn, "INSERT INTO temp.#{@gate}(active) VALUES(1)")
-    :ok
-  end
+  defdelegate begin_in_txn(txn), to: CaptureStage
 
   # An explicit WorkItems observation and the trigger describe one occurrence.
   # Attach the captured state to that existing identity and mark its stage row
@@ -87,17 +35,13 @@ defmodule Tightbeam.RowReactions.Capture do
   def project_existing_in_txn(txn, %{"workItemId" => id, "id" => event_id} = event, source) do
     if FeatureFlags.read(:row_reaction_work_item_state_capture) and
          source[:kind] == "work_item_transition" and CaptureStage.ready?(txn) do
-      case Txn.q(
-             txn,
-             "SELECT seq,beforeState,afterState FROM temp.#{@stage} WHERE factPath='work_item.state' AND rowId=?1 AND beforeState IS NOT NULL AND sourceEventId IS NULL ORDER BY seq DESC LIMIT 1",
-             [id]
-           ) do
+      case CaptureStage.latest_unclaimed_update_in_txn(txn, "work_item.state", id) do
         [[seq, before_state, after_state]] ->
           if get_in(event, ["after", "state"]) != after_state or
                get_in(event, ["before", "sourceRow", "state"]) != before_state,
              do: raise("work-item capture differs from explicit transition")
 
-          Txn.q(txn, "UPDATE temp.#{@stage} SET sourceEventId=?2 WHERE seq=?1", [seq, event_id])
+          CaptureStage.associate_in_txn(txn, seq, event_id)
 
           event
           |> put_in(["before", "sourceRow", "state"], before_state)
@@ -115,11 +59,7 @@ defmodule Tightbeam.RowReactions.Capture do
   # rolls back the source write and discards its post-commit handoffs.
   def drain_in_txn(txn, envelope) do
     if CaptureStage.ready?(txn) do
-      rows =
-        Txn.q(
-          txn,
-          "SELECT seq,factPath,rowId,beforeState,afterState,sourceEventId FROM temp.#{@stage} ORDER BY seq"
-        )
+      rows = CaptureStage.rows_in_txn(txn)
 
       rows
       |> Enum.filter(fn [_seq, _path, _id, _before, _after, source_id] -> is_nil(source_id) end)
@@ -150,8 +90,7 @@ defmodule Tightbeam.RowReactions.Capture do
         end
       end)
 
-      if rows != [], do: :ok = Txn.exec(txn, "DELETE FROM temp.#{@stage}")
-      :ok = Txn.exec(txn, "DELETE FROM temp.#{@gate}")
+      CaptureStage.clear_in_txn(txn, rows)
     end
 
     :ok

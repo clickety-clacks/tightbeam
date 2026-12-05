@@ -215,7 +215,7 @@ defmodule Tightbeam.RowReactions do
 
           if stage do
             %{"state" => "closed"} = event["after"]
-            CaptureStage.consume_assignment_update_in_txn(txn, stage, id)
+            CaptureStage.consume_in_txn(txn, "assignment.state", stage, id)
           end
 
           actions
