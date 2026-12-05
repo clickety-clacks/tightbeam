@@ -1637,16 +1637,26 @@ defmodule Tightbeam.Ledger do
       db,
       "sessionKey = ?1 AND (owner IS NULL OR owner <> ?2)",
       [session_key, replacement_owner],
-      Keyword.get(opts, :retry_interrupted, false)
+      Keyword.get(opts, :retry_interrupted, false),
+      Keyword.get(opts, :publish_to)
     )
   end
 
-  defp recover_running_where(db, predicate, predicate_params, retry_interrupted_notices?) do
+  # `publish_to` names a lane manager that publishes the recovered turns. The
+  # handoff rides the recovery's own COMMIT, so a reply lost after the commit
+  # cannot lose it.
+  defp recover_running_where(
+         db,
+         predicate,
+         predicate_params,
+         retry_interrupted_notices?,
+         publish_to \\ nil
+       ) do
     {:ok, rows} = DB.query(db, recover_running_rows_sql(predicate), predicate_params)
 
     Enum.flat_map(rows, fn [seq, _session] ->
       try do
-        recover_running_turn(db, "seq = ?1", [seq], retry_interrupted_notices?)
+        recover_running_turn(db, "seq = ?1", [seq], retry_interrupted_notices?, publish_to)
       rescue
         error ->
           Logger.warning(
@@ -1658,7 +1668,13 @@ defmodule Tightbeam.Ledger do
     end)
   end
 
-  defp recover_running_turn(db, predicate, predicate_params, retry_interrupted_notices?) do
+  defp recover_running_turn(
+         db,
+         predicate,
+         predicate_params,
+         retry_interrupted_notices?,
+         publish_to
+       ) do
     now = System.system_time(:millisecond)
 
     {:ok, {seqs, publications}} =
@@ -1675,6 +1691,9 @@ defmodule Tightbeam.Ledger do
             )
 
           seqs = Enum.map(rows, fn [seq, _session_key] -> seq end)
+
+          if publish_to != nil,
+            do: Tightbeam.LaneManager.publish_terminals_in_txn(txn, seqs, publish_to)
 
           transitions =
             Enum.map(seqs, &turn_terminal_transition_in_txn(txn, &1, "running", "failed_unknown"))

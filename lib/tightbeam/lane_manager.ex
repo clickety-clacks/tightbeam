@@ -39,16 +39,17 @@ defmodule Tightbeam.LaneManager do
   turns) once the caller's transaction commits. The manager publishes them
   through its usual path; a crash before that leaves them for the startup pass.
   """
-  @spec publish_terminals_in_txn(DB.Txn.t(), [integer()]) :: :ok
-  def publish_terminals_in_txn(_txn, []), do: :ok
+  @spec publish_terminals_in_txn(DB.Txn.t(), [integer()], GenServer.server()) :: :ok
+  def publish_terminals_in_txn(txn, seqs, server \\ __MODULE__)
+  def publish_terminals_in_txn(_txn, [], _server), do: :ok
 
-  def publish_terminals_in_txn(%DB.Txn{outbox: token, outbox_owner: owner} = txn, seqs)
+  def publish_terminals_in_txn(%DB.Txn{outbox: token, outbox_owner: owner} = txn, seqs, server)
       when is_reference(token) and owner == self() and is_list(seqs),
-      do: DB.Txn.handoff(txn, __MODULE__, {:publish_terminals, seqs})
+      do: DB.Txn.handoff(txn, server, {:publish_terminals, seqs})
 
   # Migration and other ownerless transactions have no post-commit outbox; the
   # startup pass publishes what they leave.
-  def publish_terminals_in_txn(%DB.Txn{}, _seqs), do: :ok
+  def publish_terminals_in_txn(%DB.Txn{}, _seqs, _server), do: :ok
 
   @doc "Force a reconcile pass now (also used by tests)."
   @spec reconcile(GenServer.server()) :: :ok

@@ -60,26 +60,41 @@ defmodule Tightbeam.LaneTest do
   defmodule UnconfirmedLaneClaimDB do
     use GenServer
 
-    def start_link(db), do: GenServer.start_link(__MODULE__, db)
-    def init(db), do: {:ok, %{db: db, inject: true}}
+    def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
+
+    def init(opts),
+      do:
+        {:ok, %{db: Keyword.fetch!(opts, :db), mode: Keyword.fetch!(opts, :mode), phase: :claim}}
+
+    def handle_call(:phase, _from, state), do: {:reply, state.phase, state}
 
     # Commit the first claim, then fail its transaction before the lane hears
-    # that it committed: the lane must reconcile a claim it never ran.
+    # that it committed: the lane must reconcile a claim it never ran. In
+    # `:lose_recovery_reply` mode the recovery that follows commits, and its
+    # caller is answered with an error instead of the result.
     def handle_call(
           {:transaction_then, prepare, after_commit, opts},
           _from,
-          %{inject: true} = state
-        ) do
+          %{phase: phase} = state
+        )
+        when phase in [:claim, :recovery] do
       proxy = self()
 
       injected = fn txn ->
         result = prepare.(txn)
 
-        if DB.Txn.q(txn, "SELECT count(*) FROM turn_lifecycle_events WHERE kind='claimed'") !=
-             [[0]] do
-          DB.Txn.q(txn, "COMMIT")
-          send(proxy, :claim_left_unconfirmed)
-          raise "deterministic unconfirmed claim outcome"
+        case phase do
+          :claim ->
+            if DB.Txn.q(txn, "SELECT count(*) FROM turn_lifecycle_events WHERE kind='claimed'") !=
+                 [[0]] do
+              DB.Txn.q(txn, "COMMIT")
+              send(proxy, {:injected, :claim})
+              raise "deterministic unconfirmed claim outcome"
+            end
+
+          :recovery ->
+            if DB.Txn.q(txn, "SELECT count(*) FROM turns WHERE status='failed_unknown'") != [[0]],
+              do: send(proxy, {:injected, :recovery})
         end
 
         result
@@ -89,7 +104,13 @@ defmodule Tightbeam.LaneTest do
         GenServer.call(state.db, {:transaction_then, injected, after_commit, opts}, :infinity)
 
       receive do
-        :claim_left_unconfirmed -> {:reply, reply, %{state | inject: false}}
+        {:injected, :claim} ->
+          next = if state.mode == :lose_recovery_reply, do: :recovery, else: :done
+          {:reply, reply, %{state | phase: next}}
+
+        {:injected, :recovery} ->
+          {:reply, {:error, %RuntimeError{message: "reply lost after commit"}},
+           %{state | phase: :reply_lost}}
       after
         0 -> {:reply, reply, state}
       end
@@ -464,6 +485,27 @@ defmodule Tightbeam.LaneTest do
     assert_receive {:recovered_change, ^id}, 1_000
     assert Tightbeam.RuntimeChanges.pending_sessions(ctx.db) == []
     assert {:ok, [[0]]} = DB.query(ctx.db, "SELECT count(*) FROM turns WHERE sessionKey='k1'")
+  end
+
+  # Start a manager whose lane claims through the injecting proxy, with an
+  # unrelated owed terminal for another session written after its startup
+  # pass. Returns the reconciled turn, the unrelated one and the proxy.
+  defp reconcile_unconfirmed_claim(ctx, mode) do
+    proxy = start_supervised!({UnconfirmedLaneClaimDB, db: ctx.db, mode: mode})
+    start_supervised!({LaneManager, Keyword.put(ctx.manager_opts, :db, proxy)})
+
+    :ok =
+      DB.execute(ctx.db, """
+      INSERT INTO turns (sessionKey,messageId,origin,prompt,createdAt,status,endedAt)
+      VALUES ('k2','m_unrelated_owed','user:t','unrelated owed turn',1,'delivered',2)
+      """)
+
+    {:ok, [[other]]} =
+      DB.query(ctx.db, "SELECT seq FROM turns WHERE messageId='m_unrelated_owed'")
+
+    seq = enqueue!(ctx.db, "k1", "uncertain claim")
+    :ok = LaneManager.ensure_lane(LaneManager, "k1")
+    {seq, other, proxy}
   end
 
   defp published_at(db, seq) do
@@ -2148,12 +2190,10 @@ defmodule Tightbeam.LaneTest do
     end
 
     test "a claim left unconfirmed has its recovered turn published by the manager", ctx do
-      seq = enqueue!(ctx.db, "k1", "uncertain claim")
-      proxy = start_supervised!({UnconfirmedLaneClaimDB, ctx.db})
-      start_supervised!({LaneManager, Keyword.put(ctx.manager_opts, :db, proxy)})
+      {seq, other, _proxy} = reconcile_unconfirmed_claim(ctx, :normal)
 
-      # The lane's claim-reconcile path ends the turn and hands it to the
-      # manager, which sends the whole terminal notification and marks it.
+      # The recovery handed only its own turn to the manager, which sent the
+      # whole terminal notification and marked it.
       assert_receive {:frame, ^seq, "failed_unknown"}, 5_000
       assert_receive {:"$gen_cast", {:recipient_ready, "k1"}}
       assert_receive {:notified, "k1", ^seq}
@@ -2162,8 +2202,38 @@ defmodule Tightbeam.LaneTest do
       assert {:ok, [[error]]} = DB.query(ctx.db, "SELECT error FROM turns WHERE seq=?1", [seq])
       assert error =~ "claim response unconfirmed"
 
+      # A repeated handoff publishes nothing again, and the unrelated owed
+      # turn is still left to its own path.
+      GenServer.cast(LaneManager, {:publish_terminals, [seq]})
       _ = :sys.get_state(LaneManager)
       refute_received {:notified, "k1", ^seq}
+      refute_received {:frame, ^seq, _}
+      refute_received {:frame, ^other, _}
+      refute_received {:notified, "k2", _}
+      assert published_at(ctx.db, other) == nil
+    end
+
+    test "a claim recovery whose reply is lost after its commit is still published", ctx do
+      {seq, other, proxy} = reconcile_unconfirmed_claim(ctx, :lose_recovery_reply)
+
+      # The recovery committed, but the lane heard an error and recovered
+      # nothing. The handoff rode the commit, so the manager publishes the
+      # turn while the lane lives.
+      assert_receive {:frame, ^seq, "failed_unknown"}, 5_000
+      assert_receive {:"$gen_cast", {:recipient_ready, "k1"}}
+      assert_receive {:notified, "k1", ^seq}
+      assert eventually(fn -> is_integer(published_at(ctx.db, seq)) end)
+      assert GenServer.call(proxy, :phase) == :reply_lost
+
+      manager = :sys.get_state(LaneManager)
+
+      assert Enum.any?(manager.lanes, fn {pid, {_ref, key, _seq}} ->
+               key == "k1" and Process.alive?(pid)
+             end)
+
+      refute_received {:notified, "k1", ^seq}
+      refute_received {:frame, ^other, _}
+      assert published_at(ctx.db, other) == nil
     end
 
     test "a drain committed while the manager is down is published by its startup pass", ctx do
