@@ -15,6 +15,7 @@ from zipfile import ZipFile
 WORKFLOW = '.github/workflows/release-candidate.yml'
 PLATFORMS = ('linux-x86_64', 'darwin-aarch64')
 SELECTOR = re.compile(r'test/[A-Za-z0-9_./-]+\.exs:[1-9][0-9]*')
+CARGO_SELECTOR = re.compile(r'[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*')
 GATE = 'Run authoritative gates'
 
 
@@ -47,21 +48,74 @@ def write_json(path, value):
 
 
 def selectors(value):
-    require(isinstance(value, list) and value, 'each failed platform needs specific file:line tests')
-    require(all(isinstance(s, str) and SELECTOR.fullmatch(s) and '..' not in s.split('/')
-                for s in value), 'tests must be test/*.exs:line selectors')
+    require(isinstance(value, list) and value, 'each failed platform needs specific test selectors')
+    require(all(isinstance(s, str) and
+                ((SELECTOR.fullmatch(s) and '..' not in s.split('/')) or CARGO_SELECTOR.fullmatch(s))
+                for s in value), 'tests must be test/*.exs:line selectors or exact cargo test names')
     require(len(value) == len(set(value)), 'duplicate test selectors')
     return sorted(value)
 
 
-def failed_tests(log):
+def log_text(log):
     # The Actions step log is timestamped and may contain ANSI colour sequences.
     text = re.sub(r'\x1b\[[0-9;]*m', '', log)
-    text = re.sub(r'^\ufeff?\d{4}-\d\d-\d\dT\S+Z ', '', text, flags=re.M)
-    require(re.findall(r'^##\[error\]Process completed with exit code (\d+)\.$', text, re.M) == ['2'],
-            'the gate did not end with an ordinary ExUnit test failure (exit 2)')
+    return re.sub(r'^\ufeff?\d{4}-\d\d-\d\dT\S+Z ', '', text, flags=re.M)
+
+
+def gate_failures(log):
+    text = log_text(log)
+    exits = re.findall(r'^##\[error\]Process completed with exit code (\d+)\.$', text, re.M)
+    require(exits in (['2'], ['101']),
+            'the gate did not end with an ordinary ExUnit (exit 2) or cargo (exit 101) test failure')
+    if exits == ['2']:
+        # An ExUnit assertion can quote Cargo output. Classify by the actual
+        # gate exit and validate its completed ExUnit summary as before.
+        return {'tests': selectors(exunit_failures(text)), 'cargo_targets': {}}
+    tests = []
+    if re.search(r'^Finished in ', text, re.M):
+        tests = exunit_failures(text, allow_passed=True)
+    # --no-fail-fast finishes all targets and reports an aggregate after the
+    # per-target rerun hints. A fail-fast run lacks that coverage evidence.
+    aggregate = re.search(r'^error: (\d+) targets? failed:\n((?:    `[^`]+`\n)+)', text, re.M)
+    require(aggregate is not None, 'missing completed cargo target aggregate; fail-fast runs cannot be recovered')
+    completed = re.findall(r'^    `([^`]+)`$', aggregate[2], re.M)
+    body, tail = text[:aggregate.start()], text[aggregate.end():]
+    require(re.fullmatch(r'\s*##\[error\]Process completed with exit code 101\.\s*', tail) is not None,
+            'cargo output after target aggregate is incomplete or unaccounted')
+    blocks = re.split(r'^error: test failed, to rerun pass `([^`]+)`$', body, flags=re.M)
+    hints = blocks[1::2]
+    require(len(hints) == int(aggregate[1]) and sorted(hints) == sorted(completed),
+            'cargo target aggregate differs from reported target failures')
+    require(not re.search(r'^(?:##\[error\])?error(?:\[|:)',
+                          re.sub(r'^error: test failed, to rerun pass `[^`]+`$', '', body, flags=re.M), re.M),
+            'compile, build or setup errors cannot be recovered')
+    targets = {}
+    accounted = []
+    for block, target in zip(blocks[::2], hints):
+        require(re.fullmatch(r'--(?:bin|test) [\w-]+|--lib', target), 'unsupported cargo test target')
+        summaries = re.findall(r'^test result: FAILED\. \d+ passed; (\d+) failed;[^\n]*$', block, re.M)
+        listed = re.findall(r'^failures:\n\n?((?:    [^\n]+\n)+)\ntest result: FAILED\.', block, re.M)
+        names = re.findall(r'^test (\S+) \.\.\. FAILED$', block, re.M)
+        require(len(summaries) == len(listed) == 1 and int(summaries[0]) > 0,
+                'missing completed cargo suite: compile errors and crashes cannot be recovered')
+        failures = [line.strip() for line in listed[0].splitlines()]
+        require(len(names) == int(summaries[0]) and sorted(names) == sorted(failures),
+                'cargo failure list is incomplete or contains a non-test failure')
+        for name in selectors(failures):
+            require(name not in targets, 'ambiguous cargo test name across targets')
+            targets[name] = target.split()
+        accounted.extend(names)
+    require(sorted(re.findall(r'^test (\S+) \.\.\. FAILED$', body, re.M)) == sorted(accounted) and
+            len(re.findall(r'^test result: FAILED\.', body, re.M)) == len(hints) and
+            not re.search(r'^failures:', blocks[-1], re.M),
+            'cargo failure list is incomplete or contains unaccounted trailing failures')
+    tests.extend(targets)
+    return {'tests': selectors(tests), 'cargo_targets': targets}
+
+
+def exunit_failures(text, allow_passed=False):
     summaries = re.findall(r'^(?:\d+ doctests?, )?\d+ tests?, (\d+) failures?([^\n]*)$', text, re.M)
-    require(len(summaries) == 1 and int(summaries[0][0]) > 0 and
+    require(len(summaries) == 1 and (allow_passed or int(summaries[0][0]) > 0) and
             re.search(r'^Finished in .+ seconds ', text, re.M),
             'missing completed ExUnit suite: compile errors and crashes cannot be recovered')
     require(re.fullmatch(r'(?:, \d+ skipped)?(?: \(\d+ excluded\))?', summaries[0][1]) is not None,
@@ -74,10 +128,21 @@ def failed_tests(log):
     count = int(summaries[0][0])
     require([int(n) for n, _ in failures] == list(range(1, count + 1)),
             'failure list is incomplete or contains a non-test failure')
-    return selectors([selector for _, selector in failures])
+    return [selector for _, selector in failures]
 
 
-def validate(run, jobs, logs, requested, repository, branch, sha):
+def failed_tests(log):
+    return gate_failures(log)['tests']
+
+
+def cargo_test_passed(log, test):
+    text = log_text(log)
+    return bool(re.search(r'^test ' + re.escape(test) + r' \.\.\. ok$', text, re.M) and
+                re.search(r'^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; '
+                          r'\d+ filtered out; finished in .+$', text, re.M))
+
+
+def validate(run, jobs, logs, requested, repository, branch, sha, workflow=None):
     require(run['path'] == WORKFLOW and run['repository']['full_name'] == repository,
             'prior run is not this repository release-candidate workflow')
     require(run['status'] == 'completed' and run['conclusion'] == 'failure',
@@ -85,7 +150,7 @@ def validate(run, jobs, logs, requested, repository, branch, sha):
     require(run['head_sha'] == sha and run['head_branch'] == branch,
             'prior run must have the exact candidate commit and branch')
     require(isinstance(requested, dict) and requested and set(requested) <= set(PLATFORMS),
-            'recovery_tests must map failed platforms to file:line test lists')
+            'recovery_tests must map failed platforms to test selector lists')
     requested = {platform: selectors(tests) for platform, tests in requested.items()}
     by_name = {job['name']: job for job in jobs}
     require(len(by_name) == len(jobs), 'ambiguous jobs in prior attempt')
@@ -107,7 +172,12 @@ def validate(run, jobs, logs, requested, repository, branch, sha):
         bad_steps = [step for step in job['steps'] if step['conclusion'] not in ('success', 'skipped')]
         require(len(bad_steps) == 1 and bad_steps[0]['name'] == GATE,
                 f'{platform} has a setup, compile, cleanup or other non-test failure')
-        tests = failed_tests(logs[platform])
+        failures = gate_failures(logs[platform])
+        tests = failures['tests']
+        if failures['cargo_targets']:
+            gate = (workflow or '').split(f'      - name: {GATE}\n', 1)[-1].split('\n      - ', 1)[0]
+            require(re.search(r'^\s*\(cd cli && cargo test --no-fail-fast\)\s*$', gate, re.M),
+                    'original candidate workflow must run cargo test --no-fail-fast for complete target coverage')
         require(requested.get(platform) == tests, f'{platform}: named tests differ from all actual failures')
         labels = job['labels']
         if platform == 'linux-x86_64':
@@ -119,6 +189,7 @@ def validate(run, jobs, logs, requested, repository, branch, sha):
             require('macos-latest' in labels, 'prior Darwin job was not on the expected platform')
             runner = ['macos-latest']
         failed[platform] = {'tests': tests, 'job_id': job['id'], 'runner': runner,
+                            'cargo_targets': failures['cargo_targets'],
                             'gate_log_sha256': hashlib.sha256(logs[platform].encode()).hexdigest()}
     require(set(requested) == set(failed), 'name every failed platform, and no passed platform')
     return {'source_sha': sha, 'candidate_branch': branch, 'repository': repository,
@@ -150,7 +221,7 @@ def prepare(args):
             require(len(gates) == 1, 'failed job did not reach authoritative gates')
             path = f'{job["name"]}/{gates[0]["number"]}_{GATE}.txt'
             logs[platform] = archive.read(path).decode('utf-8-sig')
-    plan = validate(run, jobs, logs, json.loads(args.tests), repo, args.candidate_branch, args.candidate_sha)
+    plan = validate(run, jobs, logs, json.loads(args.tests), repo, args.candidate_branch, args.candidate_sha, workflow=workflow)
     plan['request_run_id'] = os.environ['GITHUB_RUN_ID']
     plan['request_workflow_sha'] = os.environ['GITHUB_WORKFLOW_SHA']
     write_json(args.output, plan)
@@ -199,17 +270,39 @@ def execute(args):
     Path(args.output).mkdir(parents=True, exist_ok=True)
     write_json(Path(args.output) / 'result.json', report)
     # argv preserves each validated selector; no flags or shell fragments are accepted.
-    with open(Path(args.output) / 'targeted.log', 'w') as log:
-        mix = subprocess.call(['scripts/verify_mix.sh', *tests], stdout=log, stderr=subprocess.STDOUT)
+    mix_tests = [test for test in tests if SELECTOR.fullmatch(test)]
+    cargo_tests = [test for test in tests if CARGO_SELECTOR.fullmatch(test)]
+    mix = None
+    cargo = None
+    cargo_results = {}
+    cargo_evidence = {}
+    with open(Path(args.output) / 'targeted.log', 'w+') as log:
+        if mix_tests:
+            mix = subprocess.call(['scripts/verify_mix.sh', *mix_tests], stdout=log, stderr=subprocess.STDOUT)
+        if mix in (None, 0):
+            if cargo_tests:
+                for test in cargo_tests:
+                    target = plan['failed'][args.platform]['cargo_targets'][test]
+                    require(re.fullmatch(r'--(?:bin|test) [\w-]+|--lib', ' '.join(target)),
+                            'unsupported cargo test target')
+                    log.flush()
+                    start = log.tell()
+                    cargo_results[test] = subprocess.call(['cargo', 'test', *target, test, '--', '--exact'],
+                                                          cwd='cli', stdout=log, stderr=subprocess.STDOUT)
+                    log.seek(start)
+                    cargo_evidence[test] = cargo_test_passed(log.read(), test)
+                    if not cargo_evidence[test]:
+                        log.write(f'Recovery did not observe the exact test run and pass: {test}\n')
+                cargo = next((status for status in cargo_results.values() if status != 0), 0)
+            else:
+                # A failed Mix gate stopped before Cargo; finish that unrun gate.
+                cargo = subprocess.call(['cargo', 'test', '--no-fail-fast'], cwd='cli', stdout=log, stderr=subprocess.STDOUT)
     print((Path(args.output) / 'targeted.log').read_text(), end='')
     report['mix_exit'] = mix
-    # The original gate stops after a failed Mix suite. Complete its unrun Rust
-    # gate here; never rerun the passed platform or the complete Mix suite.
-    cargo = None
-    if mix == 0:
-        cargo = subprocess.call(['cargo', 'test'], cwd='cli')
     report['cargo_exit'] = cargo
-    report['result'] = 'passed' if mix == 0 and cargo == 0 else 'failed'
+    report['cargo_tests'] = cargo_results
+    report['cargo_test_evidence'] = cargo_evidence
+    report['result'] = 'passed' if mix in (None, 0) and cargo == 0 and all(cargo_evidence.values()) else 'failed'
     write_json(Path(args.output) / 'result.json', report)
     summarize(report, report['result'])
     return 0 if report['result'] == 'passed' else 1
