@@ -8548,6 +8548,8 @@ defmodule Tightbeam.Wakes do
                   SELECT dueAt FROM wakes INDEXED BY wakes_due
                   WHERE state='pending' AND typeof(dueAt)='integer' AND dueAt>?1 AND dueAt<253402300799000
                     AND NOT EXISTS (SELECT 1 FROM wake_triggers t WHERE t.wakeId=wakes.wakeId)
+                    AND (consumer<>'cron' OR NOT EXISTS
+                      (SELECT 1 FROM cron_wake_jobs j WHERE j.wakeId=wakes.wakeId))
                   ORDER BY dueAt LIMIT 1
                 ) AS deadline
                 UNION ALL
@@ -8557,6 +8559,14 @@ defmodule Tightbeam.Wakes do
                   WHERE w.state='pending' AND typeof(t.dueAt)='integer'
                     AND t.dueAt>?1 AND t.dueAt<253402300799000
                   ORDER BY t.dueAt LIMIT 1
+                )
+                UNION ALL
+                SELECT (
+                  SELECT j.nextDueAt FROM cron_wake_jobs j INDEXED BY cron_wake_jobs_due
+                  CROSS JOIN wakes w ON w.wakeId=j.wakeId
+                  WHERE w.state='pending' AND w.consumer='cron'
+                    AND j.nextDueAt>?1 AND j.nextDueAt<253402300799000
+                  ORDER BY j.nextDueAt LIMIT 1
                 )
                 UNION ALL
                 SELECT MIN(fallbackAt) FROM sentinel_subscriptions
