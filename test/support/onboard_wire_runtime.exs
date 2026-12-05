@@ -700,8 +700,30 @@ defmodule OnboardWireRuntime do
     failed = enqueue_fixture_prompt(db, key, "pre-inference login failure")
     :ok = LaneManager.ensure_lane(manager, key)
 
+    assert_receive {:fixture_claim, ^failed, claimed_account, claimed_slot}, 5_000
+    assert {claimed_account, claimed_slot} == {second, second}
+
+    rejection = Path.join([arena, second, "login-rejected"])
+
+    receive do
+      {:fixture_dead_account_park, {:codex, ^second, ^machine}, ^second} -> :ok
+    after
+      5_000 ->
+        flunk(
+          "claimed Codex slot was not parked; synthetic ACP 401 observed: #{File.exists?(rejection)}"
+        )
+    end
+
     await_turn_rows!(db, failed, [[second, "failed"], [first, "delivered"]], 600)
-    assert_receive {:fixture_dead_account_park, {:codex, ^second, ^machine}, ^second}, 2_000
+
+    assert File.exists?(rejection)
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               db,
+               "SELECT count(*) FROM turns t JOIN turn_lifecycle_events e ON e.turnSeq=t.seq WHERE t.messageId=?1 AND t.accountId=?2 AND e.kind='prompt_dispatched'",
+               [failed, second]
+             )
 
     assert %{"loginState" => "needs_sign_in", "loginReason" => "rejected_by_provider"} =
              ProviderAccounts.get(db, second)
@@ -763,7 +785,7 @@ defmodule OnboardWireRuntime do
         await_turn_rows!(db, message, expected, attempts - 1)
 
       rows ->
-        flunk("turn did not settle on the expected account: #{inspect(rows)}")
+        flunk("expected turn rows #{inspect(expected)}, got #{inspect(rows)}")
     end
   end
 

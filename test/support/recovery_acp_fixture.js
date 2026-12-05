@@ -67,6 +67,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         agentInfo: { name: "recovery-test-fixture", version: "1.0.0" } });
     case "session/new": {
       if (accountHarness === "codex" && fs.existsSync(path.join(home, "reject-login"))) {
+        fs.writeFileSync(path.join(home, "login-rejected"), "synthetic pre-inference 401\n");
         return send({ id: frame.id, error: { code: -32000, status: 401, message: "Unauthorized" } });
       }
       if (typeof p.cwd !== "string" || !Array.isArray(p.mcpServers)) {
