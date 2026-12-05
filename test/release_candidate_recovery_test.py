@@ -72,6 +72,29 @@ def fixtures():
     return run, jobs, {'darwin-aarch64': LOG}, {'darwin-aarch64': [TEST]}
 
 
+class TargetedModeTest(unittest.TestCase):
+    def request(self, tests):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'targeted-tests.json'
+            args = type('Args', (), {'tests': json.dumps(tests), 'output': output})
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop('GITHUB_OUTPUT', None)
+                recovery.targeted_request(args)
+            return output.read_text()
+
+    def test_linux_selectors_need_no_prior_failure_and_are_written_canonically(self):
+        written = self.request({'linux-x86_64': [CARGO_TEST, TEST]})
+        self.assertEqual(written, json.dumps({'linux-x86_64': sorted([CARGO_TEST, TEST])},
+                                             separators=(',', ':')) + '\n')
+
+    def test_darwin_empty_invalid_and_duplicate_selectors_are_refused(self):
+        for tests in ({'darwin-aarch64': [TEST]}, {'linux-x86_64': [TEST], 'darwin-aarch64': [TEST]},
+                      {'linux-x86_64': []}, {'linux-x86_64': ['--all']}, {'linux-x86_64': ['test/../x.exs:1']},
+                      {'linux-x86_64': [TEST, TEST]}, [TEST]):
+            with self.assertRaises(ValueError, msg=tests):
+                self.request(tests)
+
+
 class RecoveryTest(unittest.TestCase):
     def validate(self, data=None):
         return recovery.validate(*(data or fixtures()), REPO, 'main', SHA, workflow=(ROOT / recovery.WORKFLOW).read_text())

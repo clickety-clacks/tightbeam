@@ -15,11 +15,15 @@ on:
         required: false
         type: string
       test_mode:
-        description: "Reuse exact-SHA main CI, or run the original full-test fallback"
+        description: "Reuse exact-SHA main CI, run the original full-test fallback, or (main only) run only targeted_tests on Linux"
         required: false
         type: choice
         default: ci
-        options: [ci, full]
+        options: [ci, full, targeted]
+      targeted_tests:
+        description: 'test_mode=targeted only: JSON map of Linux tests to run, test/*.exs:line or exact cargo names, e.g. {"linux-x86_64":["test/db_observation_test.exs:45"]}. Darwin jobs are skipped.'
+        required: false
+        type: string
       recovery_run_id:
         description: "Prior failed full-test candidate run to resume (empty for a new candidate)"
         required: false
@@ -89,12 +93,14 @@ jobs:
       manual_branch: ${{ steps.candidate.outputs.manual_branch }}
       protected_base_sha: ${{ steps.candidate.outputs.protected_base_sha }}
       test_mode: ${{ steps.candidate.outputs.test_mode }}
+      targeted_tests: ${{ steps.targeted.outputs.targeted_tests }}
       ci_run_id: ${{ steps.ci.outputs.ci_run_id }}
     env:
       CANDIDATE_BRANCH: ${{ github.event_name == 'workflow_dispatch' && inputs.candidate_branch || github.ref_name }}
       CANDIDATE_SHA: ${{ github.event_name != 'workflow_dispatch' && github.sha || inputs.candidate_sha }}
       DARWIN_TEST_RUNNER: ${{ github.event_name == 'workflow_dispatch' && inputs.darwin_test_runner || 'hosted' }}
       TEST_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.candidate_branch == 'main' && inputs.test_mode || 'full' }}
+      TARGETED_TESTS: ${{ github.event_name == 'workflow_dispatch' && inputs.targeted_tests || '' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -190,7 +196,7 @@ jobs:
               echo "release candidate: main candidates require manual dispatch" >&2
               exit 1
             }
-            if [ "$TEST_MODE" = full ]; then
+            if [ "$TEST_MODE" = full ] || [ "$TEST_MODE" = targeted ]; then
               [ "$CANDIDATE_SHA" = "$GITHUB_SHA" ]
               [ "$CANDIDATE_SHA" = "$GITHUB_WORKFLOW_SHA" ]
             fi
@@ -229,6 +235,17 @@ jobs:
           printf 'protected_base_sha=%s\n' "$base" >> "$GITHUB_OUTPUT"
           printf 'test_mode=%s\n' "$TEST_MODE" >> "$GITHUB_OUTPUT"
 
+      - name: Validate the targeted test selection
+        id: targeted
+        run: |
+          if [ "$TEST_MODE" = targeted ]; then
+            python3 "$RUNNER_TEMP/release-tooling/scripts/recover_candidate_tests.py" targeted-request \
+              --tests "$TARGETED_TESTS" --output "$RUNNER_TEMP/targeted-tests.json"
+          elif [ -n "$TARGETED_TESTS" ]; then
+            echo "release candidate: targeted_tests applies only to test_mode=targeted main candidates" >&2
+            exit 1
+          fi
+
       # This one-day artifact only carries the checked input between jobs. It is not proof.
       - uses: actions/upload-artifact@v4
         with:
@@ -236,12 +253,13 @@ jobs:
           path: |
             ${{ runner.temp }}/candidate-input.json
             ${{ runner.temp }}/ci-run.json
+            ${{ runner.temp }}/targeted-tests.json
           retention-days: 1
           if-no-files-found: error
 
   test:
     needs: metadata
-    if: needs.metadata.outputs.test_mode == 'full' && needs.metadata.outputs.candidate_branch != 'release-candidate/dd36-darwin-diagnostic-8664'
+    if: (needs.metadata.outputs.test_mode == 'full' || needs.metadata.outputs.test_mode == 'targeted') && needs.metadata.outputs.candidate_branch != 'release-candidate/dd36-darwin-diagnostic-8664'
     strategy:
       fail-fast: false
       matrix:
@@ -354,8 +372,18 @@ jobs:
         id: gates
         env:
           CANDIDATE_SHA: ${{ needs.metadata.outputs.candidate_sha }}
+          TEST_MODE: ${{ needs.metadata.outputs.test_mode }}
+          TARGETED_TESTS: ${{ needs.metadata.outputs.targeted_tests }}
         run: |
-          if [ '${{ steps.recovery.outputs.targeted }}' = true ]; then
+          if [ "$TEST_MODE" = targeted ]; then
+            # Exactly the selectors validated in metadata, on Linux only.
+            python3 scripts/recover_candidate_tests.py targeted-request \
+              --tests "$TARGETED_TESTS" --output "$RUNNER_TEMP/targeted-tests.json"
+            python3 scripts/recover_candidate_tests.py targeted-execute \
+              --request "$RUNNER_TEMP/targeted-tests.json" \
+              --platform '${{ matrix.platform }}' \
+              --output "$RUNNER_TEMP/targeted-test-result"
+          elif [ '${{ steps.recovery.outputs.targeted }}' = true ]; then
             python3 scripts/recover_candidate_tests.py execute \
               --request "$RUNNER_TEMP/candidate-test-recovery.json" \
               --platform '${{ matrix.platform }}' \
@@ -376,7 +404,7 @@ jobs:
           fi
 
       - uses: actions/upload-artifact@v4
-        if: always() && steps.recovery.outputs.targeted == 'true'
+        if: always() && (steps.recovery.outputs.targeted == 'true' || needs.metadata.outputs.test_mode == 'targeted')
         with:
           name: targeted-test-result-${{ needs.metadata.outputs.candidate_sha }}-${{ matrix.platform }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/targeted-test-result/
@@ -625,6 +653,7 @@ jobs:
         run: |
           set --
           if [ -n "$CI_RUN_ID" ]; then set -- --ci-run-id "$CI_RUN_ID"; fi
+          if [ -f evidence/targeted-tests.json ]; then set -- "$@" --targeted-tests evidence/targeted-tests.json; fi
           python3 "$RUNNER_TEMP/release-tooling/scripts/verify_release_candidate_manifest.py" create \
             "$@" \
             --platform "$PROOF_PLATFORM" \
@@ -647,6 +676,7 @@ jobs:
             find packages toolchains -type f -print | sort | xargs sha256sum
             sha256sum release-candidate-manifest.json
             if [ -f ci-run.json ]; then sha256sum ci-run.json; fi
+            if [ -f targeted-tests.json ]; then sha256sum targeted-tests.json; fi
           ) > evidence/SHA256SUMS
 
       - name: Create the selector-ready staging payload
@@ -711,6 +741,7 @@ jobs:
           path: |
             evidence/release-candidate-manifest.json
             evidence/ci-run.json
+            evidence/targeted-tests.json
             evidence/SHA256SUMS
             evidence/packages/
             evidence/toolchains/

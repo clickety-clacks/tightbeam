@@ -33,6 +33,7 @@ PROOF_KEYS = {
     "workflow_sha",
 }
 CI_PROOF_KEYS = {"ci_run_id", "ci_run_attempt", "ci_jobs"}
+TARGETED_PROOF_KEYS = {"test_mode", "targeted_tests"}
 
 
 class Refusal(ValueError):
@@ -150,6 +151,11 @@ def proof_packages(proof: dict[str, Any], evidence_root: Path, expected: dict[st
     keys = PROOF_KEYS if complete else PROOF_KEYS | {"platforms"}
     if expected["ci_run_id"]:
         keys = keys | CI_PROOF_KEYS
+    if "test_mode" in proof:
+        # The manifest verifier has already bound the targeted selectors.
+        if proof["test_mode"] != "targeted" or expected["ci_run_id"]:
+            refuse("candidate proof has an unexpected test mode")
+        keys = keys | TARGETED_PROOF_KEYS
     if set(proof) != keys:
         refuse("candidate proof has an unexpected schema")
     if expected["ci_run_id"]:

@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Request and execute targeted tests in an original release-candidate run."""
+"""Request and execute targeted tests in an original release-candidate run.
+
+The targeted-request and targeted-execute commands serve test_mode=targeted
+main candidates: they run exactly the named selectors on Linux, with the same
+selector validation, and need not match a prior failure."""
 
 import argparse
 import hashlib
@@ -308,6 +312,77 @@ def execute(args):
     return 0 if report['result'] == 'passed' else 1
 
 
+TARGETED_PLATFORM = 'linux-x86_64'
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':')) + '\n'
+
+
+def targeted_selectors(value):
+    require(isinstance(value, dict) and set(value) == {TARGETED_PLATFORM},
+            'targeted_tests must map linux-x86_64, and only linux-x86_64, to test selectors')
+    return {TARGETED_PLATFORM: selectors(value[TARGETED_PLATFORM])}
+
+
+def targeted_request(args):
+    try:
+        requested = json.loads(args.tests)
+    except json.JSONDecodeError as error:
+        raise ValueError(f'targeted_tests is not JSON: {error}')
+    tests = targeted_selectors(requested)
+    Path(args.output).write_text(canonical(tests))
+    if os.environ.get('GITHUB_OUTPUT'):
+        with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+            out.write(f'targeted_tests={canonical(tests).strip()}\n')
+
+
+def targeted_execute(args):
+    raw = Path(args.request).read_text()
+    tests = targeted_selectors(json.loads(raw))[args.platform]
+    require(raw == canonical({args.platform: tests}), 'targeted request is not canonical')
+    report = {'source_sha': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
+              'platform': args.platform, 'test_mode': 'targeted', 'tests': tests, 'result': 'running'}
+    Path(args.output).mkdir(parents=True, exist_ok=True)
+    write_json(Path(args.output) / 'result.json', report)
+    # argv preserves each validated selector; no flags or shell fragments are accepted.
+    mix_tests = [test for test in tests if SELECTOR.fullmatch(test)]
+    cargo_tests = [test for test in tests if CARGO_SELECTOR.fullmatch(test)]
+    mix = None
+    cargo_results = {}
+    cargo_evidence = {}
+    with open(Path(args.output) / 'targeted.log', 'w+') as log:
+        if mix_tests:
+            mix = subprocess.call(['scripts/verify_mix.sh', *mix_tests], stdout=log, stderr=subprocess.STDOUT)
+        for test in cargo_tests:
+            # No prior failure names the target, so every test target filters
+            # by the exact name; the evidence check still requires one pass.
+            log.flush()
+            start = log.tell()
+            cargo_results[test] = subprocess.call(['cargo', 'test', test, '--', '--exact'],
+                                                  cwd='cli', stdout=log, stderr=subprocess.STDOUT)
+            log.seek(start)
+            cargo_evidence[test] = cargo_test_passed(log.read(), test)
+            if not cargo_evidence[test]:
+                log.write(f'Targeted run did not observe the exact test run and pass: {test}\n')
+    print((Path(args.output) / 'targeted.log').read_text(), end='')
+    report['mix_exit'] = mix
+    report['cargo_tests'] = cargo_results
+    report['cargo_test_evidence'] = cargo_evidence
+    passed = (mix in (None, 0) and all(status == 0 for status in cargo_results.values())
+              and all(cargo_evidence.values()))
+    report['result'] = 'passed' if passed else 'failed'
+    write_json(Path(args.output) / 'result.json', report)
+    text = (f'## Targeted candidate tests: {report["result"]}\n'
+            f'Candidate commit: `{report["source_sha"]}`\n'
+            f'- {args.platform}: {", ".join(tests)}\n')
+    print(text)
+    if os.environ.get('GITHUB_STEP_SUMMARY'):
+        with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
+            out.write(text)
+    return 0 if passed else 1
+
+
 def summarize(plan, result):
     lines = [f'## Targeted candidate recovery: {result}',
              f'Candidate commit: `{plan["source_sha"]}`',
@@ -344,6 +419,15 @@ def main():
     command.add_argument('--platform', choices=PLATFORMS, required=True)
     command.add_argument('--output', required=True)
     command.set_defaults(run=execute)
+    command = commands.add_parser('targeted-request')
+    command.add_argument('--tests', required=True)
+    command.add_argument('--output', required=True)
+    command.set_defaults(run=targeted_request)
+    command = commands.add_parser('targeted-execute')
+    command.add_argument('--request', required=True)
+    command.add_argument('--platform', choices=(TARGETED_PLATFORM,), required=True)
+    command.add_argument('--output', required=True)
+    command.set_defaults(run=targeted_execute)
     args = parser.parse_args()
     try:
         return args.run(args) or 0
