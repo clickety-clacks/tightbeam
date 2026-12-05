@@ -46,11 +46,9 @@ Do not build a release candidate until all three gates hold.
 1. Select the reviewed commit at the current `main` tip and record its full
    40-character SHA.
 2. Manually dispatch `.github/workflows/release-candidate.yml` on `main`, using
-   `candidate_branch=main` and that exact SHA. The full macOS test runs on the
-   hosted `macos-latest` runner by default. Set `darwin_test_runner` to
-   `self-hosted-tb-macos` to run it on the self-hosted `tb-macos` runner
-   instead; the workflow accepts that choice only for a manual run of `main`
-   dispatched from this repository's `main`, and fails otherwise.
+   `candidate_branch=main` and that exact SHA. The full macOS test uses the
+   self-hosted `tb-macos` pool. `darwin_test_runner` defaults to
+   `self-hosted-tb-macos`; pool unavailability does not select a hosted runner.
 3. The workflow checks that the dispatched SHA is the current `main` tip, runs
    the full Linux and macOS release test gates, builds both native packages,
    verifies the candidate evidence, and uploads the proof artifact

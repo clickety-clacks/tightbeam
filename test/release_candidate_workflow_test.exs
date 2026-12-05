@@ -239,10 +239,12 @@ defmodule Tightbeam.ReleaseCandidateWorkflowTest do
     assert workflow =~ "platform: darwin-aarch64"
     assert workflow =~ "sh packaging/assemble.sh"
 
-    # The full Darwin test defaults to the hosted runner. Manual dispatch must
-    # bind the exact source and workflow head before selecting self-hosted Darwin.
+    # Full Darwin tests use the pool without a hosted fallback. Candidate
+    # dispatches still bind the exact source and workflow head.
     assert workflow =~ "darwin_test_runner:"
-    assert workflow =~ "default: hosted"
+    assert workflow =~ "default: self-hosted-tb-macos"
+    refute workflow =~ "default: hosted"
+    refute workflow =~ "- hosted"
     assert workflow =~ "- self-hosted-tb-macos"
     assert workflow =~ "unsupported darwin_test_runner"
 
@@ -250,9 +252,9 @@ defmodule Tightbeam.ReleaseCandidateWorkflowTest do
              ~s([ "$GITHUB_WORKFLOW_REF" = 'clickety-clacks/tightbeam/.github/workflows/release-candidate.yml@refs/heads/main' ])
 
     assert workflow =~
-             ~s(needs.metadata.outputs.darwin_test_runner == 'self-hosted-tb-macos' && fromJSON('["self-hosted", "tb-macos"]'\))
+             ~s(matrix.platform == 'linux-x86_64' && fromJSON('["self-hosted", "tb-linux"]'\) || fromJSON('["self-hosted", "tb-macos"]'\))
 
-    assert workflow =~ "|| 'macos-latest' }}"
+    refute workflow =~ "|| 'macos-latest' }}"
 
     ci_workflow = File.read!(@ci_workflow)
     assert ci_workflow =~ ~s(branches: ["0.1.*"])
@@ -290,6 +292,7 @@ defmodule Tightbeam.ReleaseCandidateWorkflowTest do
     stage_root = Path.join(fixture.root, "candidate-stage")
     build = git!(fixture.repo, ["rev-list", "--count", fixture.f2])
     tag = "v1.0.0+#{build}"
+
     record = %{
       "format" => "tightbeam-release-provenance/v1",
       "repository" => "clickety-clacks/tightbeam",

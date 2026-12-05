@@ -25,7 +25,8 @@ jobs:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04, macos-latest]
-    runs-on: ${{ matrix.runner }}
+    # Fork PRs stay hosted; same-repository macOS evidence uses tb-macos.
+    runs-on: ${{ matrix.runner == 'macos-latest' && github.event.pull_request.head.repo.full_name == github.repository && fromJSON('["self-hosted", "tb-macos"]') || matrix.runner }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
@@ -33,6 +34,10 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Set setup-beam target for the self-hosted macOS runner
+        if: runner.os == 'macOS' && runner.environment == 'self-hosted'
+        run: echo "ImageOS=macos26" >> "$GITHUB_ENV"
 
       - uses: erlef/setup-beam@v1
         with:

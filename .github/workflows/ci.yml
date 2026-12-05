@@ -21,7 +21,7 @@ on:
         required: true
         type: string
       docs_validation:
-        description: "Run only the hosted docs package/privacy/52-view validation"
+        description: "Run only the docs package/privacy/52-view validation"
         required: false
         default: "off"
         type: choice
@@ -92,7 +92,8 @@ jobs:
     name: ${{ github.event_name == 'pull_request' && 'macos' || 'macOS PR smoke' }}
     needs: pr-mac-scope
     if: ${{ !cancelled() && github.event_name == 'pull_request' && (needs.pr-mac-scope.result != 'success' || needs.pr-mac-scope.outputs.scope != 'inert') }}
-    runs-on: macos-latest
+    # Fork PRs stay hosted; same-repository PRs use the existing macOS pool.
+    runs-on: ${{ github.event.pull_request.head.repo.full_name == github.repository && fromJSON('["self-hosted", "tb-macos"]') || 'macos-latest' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
@@ -134,6 +135,10 @@ jobs:
         shell: bash
         run: test "$(uname -sm)" = 'Darwin arm64'
 
+      - name: Set setup-beam target for the self-hosted macOS runner
+        if: runner.environment == 'self-hosted'
+        run: echo "ImageOS=macos26" >> "$GITHUB_ENV"
+
       - uses: erlef/setup-beam@v1
         with:
           otp-version: "28"
@@ -172,8 +177,9 @@ jobs:
         name: ${{ github.event_name == 'pull_request' && fromJSON('["linux"]') || fromJSON('["linux", "macos"]') }}
     name: ${{ matrix.name }}
     # PRs keep full Linux. Group heads, legacy pushes/tags and manual gates
-    # retain both full suites. No PR job can select a persistent runner.
-    runs-on: ${{ matrix.name == 'linux' && 'ubuntu-24.04' || (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && fromJSON('["self-hosted", "tb-macos"]') || 'macos-latest' }}
+    # retain both full suites. Fork PRs must never select a persistent runner;
+    # same-repository PRs and the other macOS events use tb-macos.
+    runs-on: ${{ matrix.name == 'linux' && 'ubuntu-24.04' || (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "tb-macos"]') || 'macos-latest' }}
     steps:
       - name: Validate exact source SHA
         shell: bash
@@ -484,7 +490,7 @@ jobs:
   docs-validation:
     if: github.event_name == 'workflow_dispatch' && inputs.docs_validation == 'on'
     name: docs validation ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-latest' && fromJSON('["self-hosted", "tb-macos"]') || matrix.os }}
     timeout-minutes: 60
     permissions:
       contents: read
@@ -539,6 +545,9 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/verify_shipped_privacy.py 2>&1 | tee "$DOCS_EVIDENCE/privacy.log"
+      - name: Set setup-beam target for the self-hosted macOS runner
+        if: runner.os == 'macOS' && runner.environment == 'self-hosted'
+        run: echo "ImageOS=macos26" >> "$GITHUB_ENV"
       - uses: erlef/setup-beam@v1
         with:
           otp-version: "28"
@@ -574,7 +583,7 @@ jobs:
               manuals = [m for m in archive.getmembers() if m.name.endswith('/priv/guidance/operating-manual.md')]
               assert len(manuals) == 1 and manuals[0].isfile(), 'packaged manual inventory'
               manual = archive.extractfile(manuals[0]).read()
-              assert hashlib.sha256(manual).hexdigest() == '0618175ebcff194c07efc696789f1ae915f3b0ccf57122935edef19cc0557b39', 'packaged manual differs'
+              assert hashlib.sha256(manual).hexdigest() == '5d7a6a32a4dc62e07049c6eda09c04790f65338b4af67df423e9e67b814cb7e4', 'packaged manual differs'
           (root / 'package-hashes.json').write_text(json.dumps({p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files}))
           PACKAGES
       - name: Compose 52 supported parent and candidate views without starting the app

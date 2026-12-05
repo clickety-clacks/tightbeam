@@ -31,7 +31,8 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-15]
-    runs-on: ${{ matrix.os }}
+    # Fork PRs stay hosted; no pool failure falls back to a hosted runner.
+    runs-on: ${{ matrix.os == 'macos-15' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "tb-macos"]') || matrix.os }}
     env:
       GH_TOKEN: ${{ github.token }}
       TARGET_TAG: ${{ inputs.release_tag }}
@@ -44,6 +45,7 @@ jobs:
           persist-credentials: false
       # Homebrew prepends its bin directory to PATH. Select the smoke job's Node afterward.
       - uses: Homebrew/actions/setup-homebrew@main
+        if: runner.os == 'Linux'
       - uses: actions/setup-node@v6
         with:
           node-version: "24"

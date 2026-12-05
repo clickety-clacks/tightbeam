@@ -208,7 +208,7 @@ class ExactHeadCI(unittest.TestCase):
                 'github.event_name': 'workflow_dispatch',
                 'inputs.docs_validation': mode}), expected)
 
-    def test_docs_dispatch_is_hosted_read_only_and_subject_bound(self):
+    def test_docs_dispatch_is_read_only_and_subject_bound(self):
         job = self.text.split('\n  docs-validation:\n', 1)[1]
         condition = re.search(r'(?m)^    if: (.*)$', job).group(1)
         for event in ('push', 'pull_request', 'merge_group', 'workflow_dispatch'):
@@ -216,9 +216,8 @@ class ExactHeadCI(unittest.TestCase):
                 self.assertEqual(evaluate(condition, {
                     'github.event_name': event, 'inputs.docs_validation': mode}),
                     event == 'workflow_dispatch' and mode == 'on')
-        self.assertIn('runs-on: ${{ matrix.os }}', job)
+        self.assertIn('runs-on: ${{ matrix.os == \'macos-latest\' && fromJSON(\'["self-hosted", "tb-macos"]\') || matrix.os }}', job)
         self.assertIn('os: [ubuntu-latest, macos-latest]', job)
-        self.assertNotIn('self-hosted', job)
         self.assertIn('permissions:\n      contents: read', job)
         self.assertNotIn('contents: write', job)
         self.assertIn('persist-credentials: false', job)
@@ -264,12 +263,12 @@ class ExactHeadCI(unittest.TestCase):
                 'github.event_name': event, 'inputs.docs_validation': 'off'}), event)
 
     def test_runner_routing_by_event_ref_and_platform(self):
-        # Evaluate the actual workflow expression: only macOS pushes and
-        # manual main suites use the existing self-hosted pool. The main-ref
-        # comparison follows Actions' case-insensitive string equality.
+        # Every eligible macOS event uses the pool. Fork PRs never do, even
+        # when a same-repository PR has GitHub's fork flag set incorrectly.
         job = self.jobs['test']
         routing = re.search(r'(?m)^    runs-on: \$\{\{ (.*) \}\}$', job).group(1)
-        self.assertIn('runs-on: macos-latest', self.jobs['pr-mac-smoke'])
+        smoke_routing = re.search(r'(?m)^    runs-on: \$\{\{ (.*) \}\}$',
+                                  self.jobs['pr-mac-smoke']).group(1)
         self.assertIn('runs-on: ubuntu-24.04', self.jobs['pr-mac-scope'])
         refs = ('refs/heads/main', 'refs/heads/Main', 'refs/heads/MAIN',
                 'refs/heads/main-fix', 'refs/heads/0.1.16',
@@ -278,20 +277,49 @@ class ExactHeadCI(unittest.TestCase):
         for platform, hosted in (('linux', 'ubuntu-24.04'), ('macos', 'macos-latest')):
             for event in ('push', 'workflow_dispatch', 'pull_request', 'merge_group'):
                 for ref in refs:
-                    # Fork and same-repository PRs must both stay hosted.
                     for fork in (False, True) if event == 'pull_request' else (False,):
                         with self.subTest(platform=platform, event=event, ref=ref, fork=fork):
                             expected = hosted
                             if platform == 'macos' and (
-                                    event == 'push' or
-                                    (event == 'workflow_dispatch' and
-                                     ref.casefold() == 'refs/heads/main')):
+                                    event != 'pull_request' or not fork):
                                 expected = ['self-hosted', 'tb-macos']
                             self.assertEqual(evaluate(routing, {
                                 'matrix.name': platform, 'matrix.os': hosted,
                                 'github.event_name': event, 'github.ref': ref,
-                                'github.event.pull_request.head.repo.fork': fork,
+                                'github.repository': 'org/project',
+                                'github.event.pull_request.head.repo.full_name':
+                                    'contributor/project' if fork else 'org/project',
                             }), expected)
+        for fork in (False, True):
+            self.assertEqual(evaluate(smoke_routing, {
+                'github.repository': 'org/project',
+                'github.event.pull_request.head.repo.full_name':
+                    'contributor/project' if fork else 'org/project',
+            }), 'macos-latest' if fork else ['self-hosted', 'tb-macos'])
+
+    def test_installer_and_relay_fork_prs_never_select_self_hosted(self):
+        for filename, dimension, platforms in (
+                ('install-channels-smoke.yml', 'os', ('ubuntu-24.04', 'macos-15')),
+                ('relay-package-evidence.yml', 'runner', ('ubuntu-24.04', 'macos-latest'))):
+            workflow = (WORKFLOW.parent / filename).read_text()
+            routing = re.search(r'(?m)^    runs-on: \$\{\{ (.*) \}\}$', workflow).group(1)
+            for event in ('pull_request', 'workflow_dispatch'):
+                for fork in (False, True):
+                    for platform in platforms:
+                        context = {
+                            'matrix.' + dimension: platform,
+                            'github.event_name': event,
+                            'github.repository': 'org/project',
+                            'github.event.pull_request.head.repo.full_name':
+                                'contributor/project' if fork else 'org/project',
+                        }
+                        selected = evaluate(routing, context)
+                        if event == 'pull_request' and fork:
+                            self.assertEqual(selected, platform, (filename, context))
+                        elif platform.startswith('macos') and not fork:
+                            self.assertEqual(selected, ['self-hosted', 'tb-macos'])
+                        elif platform.startswith('ubuntu'):
+                            self.assertEqual(selected, platform)
 
     def test_pr_mac_smoke_keeps_exact_identity_and_unknown_scope_runs(self):
         smoke = self.jobs['pr-mac-smoke']

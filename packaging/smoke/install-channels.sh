@@ -9,6 +9,20 @@ previous=${PREVIOUS_TAG:?Set PREVIOUS_TAG to a published predecessor}
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 
+# A persistent macOS runner needs the same empty installer state as a hosted
+# machine. Keep Homebrew, its Cellar, caches and the smoke HOME disposable.
+if [ "$(uname -s)" = Darwin ]; then
+  mkdir "$scratch/smoke-home"
+  export HOME="$scratch/smoke-home"
+  export HOMEBREW_CACHE="$scratch/brew-cache"
+  export HOMEBREW_LOGS="$scratch/brew-logs"
+  export HOMEBREW_TEMP="$scratch/brew-tmp"
+  unset HOMEBREW_PREFIX HOMEBREW_CELLAR HOMEBREW_REPOSITORY
+  git clone --depth=1 https://github.com/Homebrew/brew "$scratch/brew"
+  export PATH="$scratch/brew/bin:$PATH"
+  brew install --force-bottle node
+fi
+
 for tag in "$previous" "$target"; do
   gh release download "$tag" --repo "$repo" --dir "$scratch/$tag" --pattern SHA256SUMS
   node packaging/prepare-install-channels.mjs "$tag" "$scratch/$tag/SHA256SUMS" "$scratch/$tag"
