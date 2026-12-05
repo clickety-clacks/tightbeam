@@ -2,9 +2,9 @@ defmodule Tightbeam.RowReactions.Capture do
   @moduledoc false
 
   alias Tightbeam.{DB, FeatureFlags, RuleFactCatalog, RowReactions}
-  alias Tightbeam.DB.Txn
+  alias Tightbeam.DB.{CaptureStage, Txn}
 
-  @stage "capture_work_item_state"
+  @stage CaptureStage.table_name()
   @gate "capture_work_item_state_gate"
 
   # TEMP schema objects live only on the one SQLite writer connection. They
@@ -77,7 +77,7 @@ defmodule Tightbeam.RowReactions.Capture do
   # COMMIT. Autocommit DB.query/execute and reference-fence commits cannot leave
   # a TEMP row for a later transaction to misattribute or combine.
   def begin_in_txn(txn) do
-    if stage_ready?(txn), do: :ok = Txn.exec(txn, "INSERT INTO temp.#{@gate}(active) VALUES(1)")
+    if CaptureStage.ready?(txn), do: :ok = Txn.exec(txn, "INSERT INTO temp.#{@gate}(active) VALUES(1)")
     :ok
   end
 
@@ -86,7 +86,7 @@ defmodule Tightbeam.RowReactions.Capture do
   # so the finalizer cannot elect a second action for it.
   def project_existing_in_txn(txn, %{"workItemId" => id, "id" => event_id} = event, source) do
     if FeatureFlags.read(:row_reaction_work_item_state_capture) and
-         source[:kind] == "work_item_transition" and stage_ready?(txn) do
+         source[:kind] == "work_item_transition" and CaptureStage.ready?(txn) do
       case Txn.q(
              txn,
              "SELECT seq,beforeState,afterState FROM temp.#{@stage} WHERE factPath='work_item.state' AND rowId=?1 AND beforeState IS NOT NULL AND sourceEventId IS NULL ORDER BY seq DESC LIMIT 1",
@@ -111,54 +111,10 @@ defmodule Tightbeam.RowReactions.Capture do
     end
   end
 
-  def assignment_update_position_in_txn(txn) do
-    if FeatureFlags.read(:row_reaction_work_item_state_capture) and stage_ready?(txn) do
-      [[position]] =
-        Txn.q(txn, "SELECT COALESCE(MAX(seq),0) FROM temp.#{@stage}")
-
-      position
-    end
-  end
-
-  # Match just the staging written by this UPDATE. The sequence is read before
-  # and after the statement so another transition cannot satisfy this claim.
-  def assignment_update_in_txn(_txn, nil, _id, _before, _after), do: nil
-
-  def assignment_update_in_txn(txn, position, id, before_state, after_state) do
-    case Txn.q(
-           txn,
-           """
-           SELECT seq,rowId,beforeState,afterState FROM temp.#{@stage}
-           WHERE seq>?1 AND factPath='assignment.state' AND sourceEventId IS NULL
-           ORDER BY seq
-           """,
-           [position]
-         ) do
-      [[seq, ^id, ^before_state, ^after_state]] -> seq
-      _ -> raise "assignment capture differs from canonical state write"
-    end
-  end
-
-  def consume_assignment_update_in_txn(_txn, nil, _occurrence), do: :ok
-
-  def consume_assignment_update_in_txn(txn, seq, occurrence) do
-    Txn.q(
-      txn,
-      """
-      UPDATE temp.#{@stage} SET sourceEventId=?2
-      WHERE seq=?1 AND factPath='assignment.state' AND sourceEventId IS NULL
-      """,
-      [seq, occurrence]
-    )
-
-    if Txn.changes(txn) != 1, do: raise("canonical assignment stage was not consumed")
-    :ok
-  end
-
   # Called by the DB owner's composed adapter before COMMIT. An exception here
   # rolls back the source write and discards its post-commit handoffs.
   def drain_in_txn(txn, envelope) do
-    if stage_ready?(txn) do
+    if CaptureStage.ready?(txn) do
       rows =
         Txn.q(
           txn,
@@ -208,12 +164,6 @@ defmodule Tightbeam.RowReactions.Capture do
 
   defp observe_in_txn(txn, "assignment.state", id, source),
     do: RowReactions.observe_assignment_state_in_txn(txn, id, source)
-
-  defp stage_ready?(txn) do
-    Txn.q(txn, "SELECT 1 FROM sqlite_temp_master WHERE type='table' AND name=?1", [@stage]) == [
-      [1]
-    ]
-  end
 
   defp source_principal(%{principal_kind: kind, principal_ref: ref})
        when kind in ["user", "session", "process"] and is_binary(ref) do

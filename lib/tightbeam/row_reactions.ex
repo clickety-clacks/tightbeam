@@ -1,7 +1,7 @@
 defmodule Tightbeam.RowReactions do
   @moduledoc false
   alias Tightbeam.{DB, Rules}
-  alias Tightbeam.DB.Txn
+  alias Tightbeam.DB.{CaptureStage, Txn}
   alias Tightbeam.HarnessHealth.RecoverySchedule
   alias Tightbeam.HarnessHealth.RecoveryScheduler
   alias Tightbeam.RowReactions.{Assign, Cutover, Notice, Snapshot, Store}
@@ -215,7 +215,7 @@ defmodule Tightbeam.RowReactions do
 
           if stage do
             %{"state" => "closed"} = event["after"]
-            Tightbeam.RowReactions.Capture.consume_assignment_update_in_txn(txn, stage, id)
+            CaptureStage.consume_assignment_update_in_txn(txn, stage, id)
           end
 
           actions
