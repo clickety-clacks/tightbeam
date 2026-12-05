@@ -159,20 +159,33 @@ defmodule Tightbeam.LaneTest do
   defmodule FlakyRepairLane do
     use GenServer, restart: :temporary
 
-    def start_link({test, fail}), do: GenServer.start_link(__MODULE__, {test, fail})
-    def start_link(test), do: start_link({test, 1})
+    def start_link({test, fail, hold}), do: GenServer.start_link(__MODULE__, {test, fail, hold})
+    def start_link({test, fail}), do: start_link({test, fail, nil})
+    def start_link(test), do: start_link({test, 1, nil})
 
-    def init({test, fail}) do
+    def init({test, fail, hold}) do
       {:ok, _} = Registry.register(Tightbeam.LaneRegistry, "k1", nil)
-      {:ok, %{test: test, fail: fail, calls: 0}}
+      {:ok, %{test: test, fail: fail, hold: hold, held: nil, calls: 0}}
     end
 
-    def handle_call({:repair, _detect, opts}, _from, state) do
+    def handle_call({:repair, _detect, opts}, from, state) do
       calls = state.calls + 1
       send(state.test, {:repair_call, calls, System.monotonic_time(:millisecond)})
       send(state.test, {:repair_opts, calls, opts})
       reply = if calls <= state.fail, do: {:error, :transient_repair_refusal}, else: {:ok, []}
-      {:reply, reply, %{state | calls: calls}}
+
+      # The `hold`th call stays in flight until the test releases it.
+      if calls == state.hold do
+        send(state.test, {:repair_held, calls, opts})
+        {:noreply, %{state | calls: calls, held: {from, reply}}}
+      else
+        {:reply, reply, %{state | calls: calls}}
+      end
+    end
+
+    def handle_info(:release, %{held: {from, reply}} = state) do
+      GenServer.reply(from, reply)
+      {:noreply, %{state | held: nil}}
     end
   end
 
@@ -1156,9 +1169,9 @@ defmodule Tightbeam.LaneTest do
     assert_receive {:frame, ^seq, "failed_unknown"}, 5_000
   end
 
-  test "an ordinary repair does not settle a pending startup retry", ctx do
+  test "an ordinary repair promoted to a pending startup retry settles it once", ctx do
     capture_manager_diagnostics()
-    _lane = start_supervised!({FlakyRepairLane, {self(), 1}})
+    lane = start_supervised!({FlakyRepairLane, {self(), 1, 2}})
     _seq = enqueue!(ctx.db, "k1", "owed at startup")
 
     manager =
@@ -1172,22 +1185,32 @@ defmodule Tightbeam.LaneTest do
          runner: fn _ -> {:ok, %{text: "done"}} end}
       )
 
-    # The startup repair fails, then an ordinary reconcile repairs successfully.
+    # The startup repair fails, leaving a pending startup retry.
     assert_receive {:repair_opts, 1, first}, 5_000
     assert first[:retry_interrupted] == true
 
     assert eventually(fn ->
-             match?(%{"k1" => %{mode: :startup}}, :sys.get_state(manager).repair_retries)
+             match?(
+               %{"k1" => %{mode: :startup, token: t}} when is_reference(t),
+               :sys.get_state(manager).repair_retries
+             )
            end)
 
-    :ok = LaneManager.reconcile(manager)
-    assert_receive {:repair_opts, 2, ordinary}, 5_000
-    refute ordinary[:retry_interrupted]
+    %{"k1" => %{token: token}} = :sys.get_state(manager).repair_retries
 
-    # The startup obligation still stands and its retry runs with that intent.
-    assert_receive {:repair_opts, 3, retried}, 5_000
-    assert retried[:retry_interrupted] == true
+    # An ordinary reconcile repairs next: it carries the startup intent.
+    :ok = LaneManager.reconcile(manager)
+    assert_receive {:repair_held, 2, held}, 5_000
+    assert held[:retry_interrupted] == true
+
+    # The current retry's timer arrives while that repair is in flight.
+    send(manager, {:retry_repair, "k1", token})
+    :sys.get_state(manager)
+
+    # The promoted repair succeeds and settles the obligation; nothing repeats.
+    send(lane, :release)
     assert eventually(fn -> :sys.get_state(manager).repair_retries == %{} end)
+    refute_receive {:repair_call, 3, _}, 1_500
   end
 
   defp capture_manager_diagnostics do
