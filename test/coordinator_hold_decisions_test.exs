@@ -786,6 +786,72 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
     refute_received {:harklight_called, _}
   end
 
+  for layout <- [:inline, :compact] do
+    @tag trigger_layout: layout
+    test "hold question orders pending and queued work by #{layout} deadlines", ctx do
+      session(ctx.db, @main, "generic", "build-host")
+      created = DateTime.to_unix(~U[2026-11-22 09:00:00Z], :millisecond)
+
+      for {id, title, deadline} <- [
+            {"pending", "A later deadline", created + :timer.hours(2)},
+            {"queued", "Z earlier deadline", created + :timer.hours(1)}
+          ] do
+        assert {:ok, []} =
+                 DB.query(
+                   ctx.db,
+                   """
+                   INSERT INTO work_items(id,title,ownerUserId,createdByUser,createdAt)
+                   VALUES (?1,?2,?3,?3,?4)
+                   """,
+                   [id, title, @owner, created]
+                 )
+
+        assert {:ok, []} =
+                 DB.query(
+                   ctx.db,
+                   """
+                   INSERT INTO wakes(wakeId,sessionKey,origin,prompt,dueAt,createdAt,work_item_id)
+                   VALUES (?1,?2,'process:tightbeam','Deadline fixture',?3,?4,?1)
+                   """,
+                   [id, @main, deadline, created]
+                 )
+      end
+
+      assert {:ok, []} =
+               DB.query(
+                 ctx.db,
+                 """
+                 INSERT INTO turns(seq,sessionKey,messageId,wakeId,origin,prompt,status,createdAt)
+                 VALUES (1,?1,'queued-message','queued','process:tightbeam','Queued work','queued',?2)
+                 """,
+                 [@main, created]
+               )
+
+      :ok = DB.execute(ctx.db, "UPDATE wakes SET state='fired' WHERE wakeId='queued'")
+
+      if ctx.trigger_layout == :compact do
+        :ok =
+          DB.execute(ctx.db, """
+          INSERT INTO wake_triggers(wakeId,dueAt)
+          SELECT wakeId,dueAt FROM wakes WHERE wakeId IN ('pending','queued');
+          UPDATE wakes SET dueAt=253402300799000 WHERE wakeId IN ('pending','queued');
+          """)
+      end
+
+      model_hold(ctx.db, @main, "build-host")
+      assert reconcile(ctx) == nil
+      assert [%{question: question}] = requests(ctx)
+
+      assert [
+               "Z earlier deadline due Nov 22 10:00 UTC.",
+               "A later deadline due Nov 22 11:00 UTC."
+             ] ==
+               question
+               |> String.split("\n")
+               |> Enum.filter(&String.contains?(&1, " deadline due "))
+    end
+  end
+
   test "a stored non-Claude model hold retains its original advisory reset", ctx do
     session(ctx.db, @main, "generic", "build-host", "codex")
     model = "gpt-example"

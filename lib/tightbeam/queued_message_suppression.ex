@@ -7,7 +7,7 @@ defmodule Tightbeam.QueuedMessageSuppression do
   notice to the same open assignment and recipient.
   """
 
-  alias Tightbeam.{DB, EventLog, Ledger, Wakes}
+  alias Tightbeam.{DB, EventLog, Ledger, Wakes, WakeTriggers}
   alias Tightbeam.DB.Txn
 
   @replacement_requests_ddl """
@@ -276,6 +276,9 @@ defmodule Tightbeam.QueuedMessageSuppression do
         end
 
       if is_integer(incoming_requested_at) do
+        condition_kind = WakeTriggers.field_sql("w", "t", "conditionKind")
+        wait_mode = WakeTriggers.field_sql("w", "t", "waitMode")
+
         sources =
           Txn.q(
             txn,
@@ -283,13 +286,14 @@ defmodule Tightbeam.QueuedMessageSuppression do
             SELECT w.wakeId,w.createdAt,r.requestedAt
             FROM wakes w
             JOIN queued_message_replacement_requests r ON r.wakeId=w.wakeId
+            LEFT JOIN wake_triggers t ON t.wakeId=w.wakeId
             WHERE w.state='pending' AND w.sessionKey=?1 AND w.origin=?2
               AND w.creatorSessionKey=?3
               -- Ordinary correction wakes retain NULL assignment attribution;
               -- the explicit request row carries their replacement scope.
               AND (w.assignmentId IS NULL OR w.assignmentId=?4)
               AND w.consumer='prompt' AND w.digest=0 AND w.targetGate<>0
-              AND w.conditionKind IS NULL AND w.waitMode IS NULL
+              AND #{condition_kind} IS NULL AND #{wait_mode} IS NULL
               AND w.obligationRef IS NULL AND r.assignmentId=?4
               AND r.requestedAt<?5
               AND NOT EXISTS (
@@ -516,11 +520,14 @@ defmodule Tightbeam.QueuedMessageSuppression do
   defp replacement_wake_is_ordinary?(_txn, nil, _origin, _sender_session_key), do: true
 
   defp replacement_wake_is_ordinary?(txn, wake_id, origin, sender_session_key) do
+    wait_mode = WakeTriggers.field_sql("w", "t", "waitMode")
+
     case Txn.q(
            txn,
            """
-           SELECT origin,creatorSessionKey,targetGate,consumer,waitMode,obligationRef
-           FROM wakes WHERE wakeId=?1
+           SELECT w.origin,w.creatorSessionKey,w.targetGate,w.consumer,#{wait_mode},w.obligationRef
+           FROM wakes w LEFT JOIN wake_triggers t USING (wakeId)
+           WHERE w.wakeId=?1
            """,
            [wake_id]
          ) do

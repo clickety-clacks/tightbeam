@@ -9,7 +9,7 @@ defmodule Tightbeam.Escalation do
   batch must fail closed if any CAS loses; earlier winners stay consumed.
   """
 
-  alias Tightbeam.{ConditionFacts, DB, EventLog, Org, RecordFyis, Wakes}
+  alias Tightbeam.{ConditionFacts, DB, EventLog, Org, RecordFyis, Wakes, WakeStore}
   alias Tightbeam.DB.Txn
   alias Tightbeam.Firehose.{Hub, Publisher}
 
@@ -1197,9 +1197,11 @@ defmodule Tightbeam.Escalation do
           case Txn.q(
                  txn,
                  """
-                 SELECT wakeId FROM wakes WHERE conditionKind=?1 AND conditionScope=?2
-                   AND sessionKey=?3 AND origin='process:tightbeam' AND #{Tightbeam.WakeMessages.prompt_sql()}=?4
-                   AND state='pending'
+                 WITH candidates AS (#{WakeStore.condition_candidates_sql("?1", "?2")})
+                 SELECT wakes.wakeId FROM candidates c
+                 CROSS JOIN wakes ON wakes.wakeId=c.wakeId
+                 WHERE sessionKey=?3 AND origin='process:tightbeam'
+                   AND #{Tightbeam.WakeMessages.prompt_sql()}=?4 AND state='pending'
                  """,
                  [@terminal_condition_kind, request_id, holder, terminal_notification(request_id)]
                ) do
@@ -3562,10 +3564,10 @@ defmodule Tightbeam.Escalation do
     txn
     |> Txn.q(
       """
-      SELECT sessionKey FROM wakes
-      WHERE conditionKind = 'escalation-ruled' AND conditionScope = ?1
-        AND state IN ('pending','fired','canceled')
-        AND origin = 'process:tightbeam' AND targetRole IS NULL
+      WITH candidates AS (#{WakeStore.condition_candidates_sql("'escalation-ruled'", "?1")})
+      SELECT wakes.sessionKey FROM candidates
+      JOIN wakes ON wakes.wakeId=candidates.wakeId
+      WHERE wakes.origin = 'process:tightbeam' AND wakes.targetRole IS NULL
       """,
       [request_id]
     )
@@ -4746,11 +4748,9 @@ defmodule Tightbeam.Escalation do
 
     notification_count =
       if epoch == :post_activation do
-        # The predecessor census runs before the message tables are installed.
-        prompt_sql =
-          if is_nil(event_counts), do: Tightbeam.WakeMessages.prompt_sql(), else: "wakes.prompt"
-
-        terminal_notification_count_in_txn(txn, request, custody_history?, prompt_sql)
+        # The predecessor census runs before the companion tables are installed.
+        layout = if is_nil(event_counts), do: :mixed, else: :inline
+        terminal_notification_count_in_txn(txn, request, custody_history?, layout)
       else
         0
       end
@@ -5018,17 +5018,17 @@ defmodule Tightbeam.Escalation do
          txn,
          %{raiser_id: @coordinator_raiser} = request,
          _custody_history?,
-         prompt_sql
+         layout
        ) do
-    # The schema permits exactly these states. Naming all of them preserves the
-    # count while allowing a seek on wakes_condition's leading state column.
+    prompt_sql = terminal_prompt_sql(layout)
+
     [[count]] =
       Txn.q(
         txn,
         """
-        SELECT COUNT(*) FROM wakes
-        WHERE origin='process:tightbeam' AND conditionKind=?1 AND conditionScope=?2
-          AND state IN ('pending','fired','canceled')
+        WITH candidates AS (#{WakeStore.condition_candidates_sql("?1", "?2", layout)})
+        SELECT COUNT(*) FROM candidates JOIN wakes ON wakes.wakeId=candidates.wakeId
+        WHERE origin='process:tightbeam'
           AND #{prompt_sql} IN (?3, '[woke: fact ' || ?1 || '/' || ?2 || ']' || char(10) || char(10) || ?3)
         """,
         [@terminal_condition_kind, request.id, terminal_notification(request.id)]
@@ -5037,29 +5037,30 @@ defmodule Tightbeam.Escalation do
     count
   end
 
-  defp terminal_notification_count_in_txn(txn, request, custody_history?, prompt_sql) do
+  defp terminal_notification_count_in_txn(txn, request, custody_history?, layout) do
     {settlement_due_at, deadline_relative_due_at} = terminal_notification_due_at_contract(request)
+    prompt_sql = terminal_prompt_sql(layout)
 
     [[count]] =
       Txn.q(
         txn,
         """
-        SELECT COUNT(*) FROM wakes
+        WITH candidates AS (#{WakeStore.condition_candidates_sql("?3", "?4", layout)})
+        SELECT COUNT(*) FROM candidates JOIN wakes ON wakes.wakeId=candidates.wakeId
         WHERE targetRole IS NULL AND origin = 'process:tightbeam'
           AND #{prompt_sql} IN (
                 ?2,
                 '[woke: fact ' || ?3 || '/' || ?4 || ']' || char(10) || char(10) || ?2
               )
-          AND consumer = 'prompt' AND conditionKind = ?3
-          AND conditionScope = ?4 AND conditionAfterId < ?5
-          AND dueAt IN (?6, ?9) AND targetGate = 0
+          AND consumer = 'prompt' AND candidates.conditionAfterId < ?5
+          AND candidates.dueAt IN (?6, ?9) AND targetGate = 0
           AND reresolve IS NULL AND reresolveSeed IS NULL AND reresolveRung IS NULL
           AND ((?7 IS NULL AND creatorSessionKey IS NULL) OR creatorSessionKey = ?7)
           AND ((state = 'pending' AND firedAt IS NULL AND firedBy IS NULL) OR
                (state = 'pending' AND firedAt IS NOT NULL AND firedBy = 'condition') OR
                (state = 'fired' AND firedAt IS NOT NULL AND firedBy = 'condition'))
           AND ((?8 = 0 AND (sessionKey = ?1 OR
-                (state = 'fired' AND wakeId IN (SELECT value FROM json_each(?10)))))
+                (state = 'fired' AND wakes.wakeId IN (SELECT value FROM json_each(?10)))))
                OR (?8 = 1 AND sessionKey != ?1))
         """,
         [
@@ -5077,7 +5078,7 @@ defmodule Tightbeam.Escalation do
           # validate historical custody using the current schema contract.
           JSON.encode!(
             if(custody_history?,
-              do: terminal_historical_notification_ids_in_txn(txn, request),
+              do: terminal_historical_notification_ids_in_txn(txn, request, layout),
               else: []
             )
           )
@@ -5087,16 +5088,21 @@ defmodule Tightbeam.Escalation do
     count
   end
 
+  defp terminal_prompt_sql(:inline), do: "wakes.prompt"
+  defp terminal_prompt_sql(:mixed), do: Tightbeam.WakeMessages.prompt_sql()
+
   # A delivered notice is immutable history. A later custody transfer changes
   # the accountable raiser, not the recipient who actually received that notice.
   # Accept that historical recipient only through the recorded decision moves.
-  defp terminal_historical_notification_ids_in_txn(txn, request) do
+  defp terminal_historical_notification_ids_in_txn(txn, request, layout) do
     Txn.q(
       txn,
       """
+      WITH candidates AS (#{WakeStore.condition_candidates_sql("?1", "?2", layout)})
       SELECT w.wakeId,w.sessionKey,t.createdAt
-      FROM wakes w JOIN turns t ON t.seq=w.deliveredTurnSeq
-      WHERE w.conditionKind=?1 AND w.conditionScope=?2 AND w.state='fired'
+      FROM candidates JOIN wakes w ON w.wakeId=candidates.wakeId
+      JOIN turns t ON t.seq=w.deliveredTurnSeq
+      WHERE w.state='fired'
         AND w.firedAt IS NOT NULL AND t.sessionKey=w.sessionKey
         AND w.sessionKey!=?3
       """,

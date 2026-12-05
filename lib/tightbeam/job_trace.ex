@@ -1,7 +1,7 @@
 defmodule Tightbeam.JobTrace do
   @moduledoc "Pinned, read-only work-item trace artifact."
 
-  alias Tightbeam.{CausalEvents, DB}
+  alias Tightbeam.{CausalEvents, DB, WakeTriggers}
 
   defmodule MissingCancellationProvenance do
     @moduledoc false
@@ -244,29 +244,34 @@ defmodule Tightbeam.JobTrace do
   end
 
   defp wake_entries(db, work_item_id, assignment_ids) do
+    due_at = WakeTriggers.field_sql("w", "t", "dueAt")
+    kind = WakeTriggers.field_sql("w", "t", "conditionKind")
+    scope = WakeTriggers.field_sql("w", "t", "conditionScope")
+    after_id = WakeTriggers.field_sql("w", "t", "conditionAfterId")
+
+    fact_time = """
+    CASE WHEN w.firedBy = 'condition' THEN (
+      SELECT f.ts FROM condition_facts f
+      WHERE f.id > #{after_id} AND f.kind = #{kind}
+        AND (#{scope} IS NULL OR f.scope = #{scope})
+      ORDER BY f.id ASC LIMIT 1
+    ) END
+    """
+
     item_wakes =
       wake_rows(
         db,
         """
-        SELECT w.wakeId, NULL, w.createdAt, w.dueAt, w.firedAt, w.firedBy,
-               matched_fact_at, w.canceledAt, w.rid, w.origin,
+        SELECT w.wakeId, NULL, w.createdAt, #{due_at}, w.firedAt, w.firedBy,
+               #{fact_time}, w.canceledAt, w.rowid, w.origin,
                c.canceledAt, c.requesterKind, c.requesterId, c.reasonKind,
                c.causalSourceKind, c.causalSourceId, c.outcomeKind,
                c.replacementWakeId, c.dispositionKind, c.dispositionId,
                c.primaryWorkKind, c.primaryWorkId, c.workImpactKind,
                c.livenessTriggerKind, c.livenessTriggerId, c.actionNeeded,
                (SELECT activatedAt FROM supervision_liveness_epoch WHERE id=0)
-        FROM (
-          SELECT w.*, w.rowid AS rid,
-                 CASE WHEN w.firedBy = 'condition' THEN (
-                   SELECT f.ts FROM condition_facts AS f
-                   WHERE f.id > w.conditionAfterId
-                     AND f.kind = w.conditionKind
-                     AND (w.conditionScope IS NULL OR f.scope = w.conditionScope)
-                   ORDER BY f.id ASC LIMIT 1
-                 ) END AS matched_fact_at
-          FROM wakes AS w
-        ) AS w
+        FROM wakes w
+        LEFT JOIN wake_triggers t ON t.wakeId=w.wakeId
         LEFT JOIN wake_cancellations AS c ON c.wakeId=w.wakeId
         WHERE w.work_item_id = ?1
         """,
@@ -291,15 +296,8 @@ defmodule Tightbeam.JobTrace do
               SELECT wakeId, assignmentId FROM wakes
               WHERE assignmentId IN (#{clause})
             )
-            SELECT w.wakeId, links.assignmentId, w.createdAt, w.dueAt, w.firedAt, w.firedBy,
-                   CASE WHEN w.firedBy = 'condition' THEN (
-                     SELECT f.ts FROM condition_facts AS f
-                     WHERE f.id > w.conditionAfterId
-                       AND f.kind = w.conditionKind
-                       AND (w.conditionScope IS NULL OR f.scope = w.conditionScope)
-                     ORDER BY f.id ASC LIMIT 1
-                   ) END,
-                   w.canceledAt, w.rowid, w.origin,
+            SELECT w.wakeId, links.assignmentId, w.createdAt, #{due_at}, w.firedAt, w.firedBy,
+                   #{fact_time}, w.canceledAt, w.rowid, w.origin,
                    c.canceledAt, c.requesterKind, c.requesterId, c.reasonKind,
                    c.causalSourceKind, c.causalSourceId, c.outcomeKind,
                    c.replacementWakeId, c.dispositionKind, c.dispositionId,
@@ -308,6 +306,7 @@ defmodule Tightbeam.JobTrace do
                    (SELECT activatedAt FROM supervision_liveness_epoch WHERE id=0)
             FROM wakes AS w
             JOIN links ON links.wakeId = w.wakeId
+            LEFT JOIN wake_triggers t ON t.wakeId=w.wakeId
             LEFT JOIN wake_cancellations AS c ON c.wakeId=w.wakeId
             """,
             params

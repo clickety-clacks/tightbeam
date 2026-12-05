@@ -8,7 +8,7 @@ defmodule Tightbeam.SentinelSubscriptions do
   when the event was recorded.
   """
 
-  alias Tightbeam.{DB, Wakes}
+  alias Tightbeam.{DB, Wakes, WakeTriggers}
   alias Tightbeam.DB.Txn
 
   @ddl """
@@ -129,6 +129,9 @@ defmodule Tightbeam.SentinelSubscriptions do
   end
 
   def demand(db, prefixes \\ []) do
+    kind = WakeTriggers.field_sql("w", "t", "conditionKind")
+    scope = WakeTriggers.field_sql("w", "t", "conditionScope")
+
     {:ok, result} =
       DB.transaction(db, fn txn ->
         subscriptions =
@@ -141,7 +144,14 @@ defmodule Tightbeam.SentinelSubscriptions do
         legacy =
           Txn.q(
             txn,
-            "SELECT conditionKind,conditionScope FROM wakes w WHERE state='pending' AND firedAt IS NULL AND conditionKind IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sentinel_subscription_wake_matches m WHERE m.wakeId=w.wakeId)"
+            """
+            SELECT #{kind},#{scope} FROM wakes w
+            LEFT JOIN wake_triggers t ON t.wakeId=w.wakeId
+            WHERE w.state='pending' AND w.firedAt IS NULL AND #{kind} IS NOT NULL
+              AND NOT EXISTS (
+                SELECT 1 FROM sentinel_subscription_wake_matches m WHERE m.wakeId=w.wakeId
+              )
+            """
           )
           |> Enum.map(fn [kind, scope] ->
             %{kind: kind, filter: if(is_nil(scope), do: %{}, else: %{"scope" => [scope]})}
