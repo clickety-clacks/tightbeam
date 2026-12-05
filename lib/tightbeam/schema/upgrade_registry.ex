@@ -152,6 +152,18 @@ defmodule Tightbeam.Schema.UpgradeRegistry do
       previous_release:
         {:starts,
          "The trigger-bridge predecessor recreates its expected index on boot; earlier packages ignore its absence. No wake rows, trigger layout or global stamp are changed."}
+    },
+    %{
+      id: :cron_wake_jobs_v1,
+      domain: :wake_storage,
+      domain_reason: "Recurring wake job storage adds an empty table and its due index.",
+      predecessor: :wake_holder_activity_retired_v1,
+      target: :cron_wake_jobs_v1,
+      phase: :wake_storage,
+      transformation: :install_cron_wake_jobs_v1,
+      previous_release:
+        {:starts,
+         "The previous release ignores the new table and continues operating inline recurring wakes while no compact cron roots exist."}
     }
   ]
 
