@@ -19,12 +19,26 @@ defmodule Tightbeam.Schema.UpgradeRegistry do
 
   @component_roots %{
     pending_recognition: :format_1,
+    holder_prod_agent_pending: :missing,
     harklight_briefing_storage: :request_key,
     command_execution_storage: :missing_objects,
     harness_process_storage: :missing_objects,
     wake_storage: :missing_objects
   }
   @steps [
+    %{
+      id: :holder_prod_agent_pending,
+      domain: :holder_prod_agent_pending,
+      domain_reason:
+        "An additive pending-creator index makes agent eligibility independent of wake history size; previous releases ignore it.",
+      predecessor: :missing,
+      target: :present,
+      phase: :holder_prod_agent_pending_storage,
+      transformation: :install_agent_pending_index_v1,
+      previous_release:
+        {:starts,
+         "+5741 and +5993 ignore the new index and marker; existing storage, global stamp and quiet-wake predicate remain unchanged. Rollback resumes their previous per-assignment prod policy."}
+    },
     %{
       id: :pending_recognition_data_format,
       domain: :pending_recognition,
@@ -126,6 +140,18 @@ defmodule Tightbeam.Schema.UpgradeRegistry do
       previous_release:
         {:starts,
          "The previous release tolerates the extra index. Existing wake payload and trigger compatibility boundaries still apply."}
+    },
+    %{
+      id: :wake_holder_activity_retired_v1,
+      domain: :wake_storage,
+      domain_reason: "Agent-level prod eligibility removes the activity index's last reader.",
+      predecessor: :wake_holder_activity_v1,
+      target: :wake_holder_activity_retired_v1,
+      phase: :wake_storage,
+      transformation: :retire_wake_holder_activity_v1,
+      previous_release:
+        {:starts,
+         "The trigger-bridge predecessor recreates its expected index on boot; earlier packages ignore its absence. No wake rows, trigger layout or global stamp are changed."}
     }
   ]
 

@@ -1,7 +1,7 @@
 defmodule Tightbeam.HolderProd do
   @moduledoc false
 
-  alias Tightbeam.{DB, HolderProdConfig, Wakes, WakeStore, WakeTriggers}
+  alias Tightbeam.{DB, HolderProdConfig, Wakes}
   alias Tightbeam.DB.Txn
 
   @hour_ms 60 * 60 * 1_000
@@ -99,6 +99,37 @@ defmodule Tightbeam.HolderProd do
     :ok
   end
 
+  @agent_pending_marker "holder-prod-agent-pending/v1"
+  @agent_pending_statement "CREATE INDEX holder_prod_agent_pending_creator ON wakes(creatorSessionKey) WHERE state='pending'"
+
+  @doc false
+  def agent_pending_index_statement, do: @agent_pending_statement
+
+  @doc false
+  def install_agent_pending_index_v1(db) do
+    case DB.transaction(db, fn txn ->
+           if Txn.q(txn, "SELECT 1 FROM supervision_liveness_migrations WHERE migrationId=?1", [
+                @agent_pending_marker
+              ]) == [] do
+             Txn.exec(txn, @agent_pending_statement)
+
+             Txn.q(
+               txn,
+               """
+               INSERT INTO supervision_liveness_migrations(migrationId,appliedAt,affectedRows,cause,principal)
+               VALUES(?1,?2,0,'release_upgrade','process:tightbeam')
+               """,
+               [@agent_pending_marker, System.system_time(:millisecond)]
+             )
+           end
+
+           :ok
+         end) do
+      {:ok, :ok} -> :ok
+      {:error, error} -> {:error, error}
+    end
+  end
+
   def custody_changed_in_txn(txn, assignment_ids, at) do
     Enum.each(assignment_ids, fn id ->
       Txn.q(
@@ -155,6 +186,7 @@ defmodule Tightbeam.HolderProd do
            candidates(txn, wake.assignment_id, at, false),
          true <-
            holder == wake.session_key and episode == wake.obligation_ref and id == wake.wake_id,
+         true <- wake.prompt == prod_prompt(txn, holder, settings),
          true <- delivered_in_hour(txn, at) < settings.cap do
       last_sent =
         case Txn.q(
@@ -189,132 +221,48 @@ defmodule Tightbeam.HolderProd do
     end
   end
 
-  # Ordinary holder activity and the end of a real path start the quiet
-  # interval. A turn carrying only holder prods cannot rearm any quiet
-  # assignment. Mixed batches still count as ordinary holder activity.
-  # An ordered seek gives the exact latest timestamp even for an old custody
-  # term. Unassigned wakes and ordinary started turns belong to the holder.
-  # Linked wakes and legacy turns without a start affect only their assignment.
-  # Pending wake summaries can ignore the current prod while still detecting
-  # any other qualifying wake.
+  # Judge the holder once. Every pending wake it created covers the agent,
+  # including wakes addressed elsewhere or linked to a different obligation.
+  # Admission history stays in the existing table, with an agent episode key.
   @candidates """
-  WITH assignment_starts AS MATERIALIZED (
-    SELECT a.id, a.holderKey, a.workItemId, s.ownerUserId, s.harness, s.host,
-           MAX(a.openedAt, COALESCE(c.changedAt, 0)) AS custodySince,
-           MAX(a.openedAt, COALESCE(c.changedAt, 0),
-             COALESCE(iw.releasedAt, 0),
-             COALESCE((SELECT MAX(r.ts) FROM assignment_reopenings r WHERE r.assignmentId=a.id), 0),
-             COALESCE((SELECT MAX(p.ts) FROM attests p
-                       WHERE p.assignmentId=a.id AND p.bySession=a.holderKey), 0),
-             COALESCE((SELECT MAX(p.createdAt) FROM artifacts p
-                       WHERE p.producedByAssignmentId=a.id AND p.createdBySession=a.holderKey), 0),
-             COALESCE((SELECT MAX(p.raisedAt) FROM decision_requests p
-                       WHERE p.assignmentId=a.id AND p.raiserSessionKey=a.holderKey), 0)
-           ) AS activitySince
-    FROM assignments a
-    JOIN sessions s ON s.sessionKey=a.holderKey AND s.state='active'
+  WITH holders AS MATERIALIZED (
+    SELECT a.holderKey, s.ownerUserId, MIN(a.id) AS id,
+           MAX(MAX(a.openedAt,COALESCE(c.changedAt,0))) AS openedSince
+    FROM assignments a JOIN sessions s ON s.sessionKey=a.holderKey AND s.state='active'
     LEFT JOIN assignment_holder_prod_custody c ON c.assignmentId=a.id
-    LEFT JOIN work_item_wait_handoff_cards hc ON hc.assignmentId=a.id AND ?5=1
-    LEFT JOIN work_item_waits iw ON iw.workItemId=hc.workItemId
-    WHERE a.state='open' AND (iw.wakeId IS NULL OR iw.releasedAt IS NOT NULL)
-      /* assignment_filter */
-  ), own_starts AS MATERIALIZED (
-    SELECT a.*,
-           COALESCE((SELECT w.createdAt FROM wakes w INDEXED BY holder_prod_own_wake
-                     WHERE w.assignmentId=a.id AND w.creatorSessionKey=a.holderKey
-                       AND w.createdAt>a.activitySince
-                       AND NOT EXISTS(SELECT 1 FROM wake_activity_exclusions x WHERE x.wakeId=w.wakeId)
-                     ORDER BY w.createdAt DESC LIMIT 1), a.activitySince) AS ownSince
-    FROM assignment_starts a
-  ), holders AS MATERIALIZED (
-    SELECT holderKey, MIN(ownSince) AS activitySince FROM own_starts GROUP BY holderKey
-  ), holder_wakes AS MATERIALIZED (
-    SELECT h.holderKey,
-           /* holder_quiet_wake */ AS wakeSince,
-           (SELECT t.endedAt FROM turns t
-            WHERE t.sessionKey=h.holderKey AND t.startedAt IS NOT NULL
-              AND t.endedAt>h.activitySince AND #{@ordinary_turn}
-            ORDER BY t.endedAt DESC LIMIT 1) AS turnSince
+    WHERE a.state='open' /* holder_filter */
+    GROUP BY a.holderKey
+  ), quiet_starts AS (
+    SELECT h.*,
+      MAX(h.openedSince,
+        COALESCE((SELECT ts FROM attests WHERE bySession=h.holderKey
+                  ORDER BY ts DESC,id DESC LIMIT 1),0),
+        COALESCE((SELECT createdAt FROM wakes WHERE creatorSessionKey=h.holderKey
+                  ORDER BY createdAt DESC,wakeId DESC LIMIT 1),0),
+        COALESCE((SELECT MAX(createdAt) FROM artifacts WHERE createdBySession=h.holderKey),0),
+        COALESCE((SELECT raisedAt FROM decision_requests WHERE raiserSessionKey=h.holderKey
+                  ORDER BY raisedAt DESC,id DESC LIMIT 1),0),
+        COALESCE((SELECT t.endedAt FROM turns t INDEXED BY holder_prod_turn_end
+                  WHERE t.sessionKey=h.holderKey AND t.endedAt IS NOT NULL AND #{@ordinary_turn}
+                  ORDER BY t.endedAt DESC LIMIT 1),0)
+      ) AS quietSince
     FROM holders h
-  ), pending_wakes AS MATERIALIZED (
-    SELECT w.sessionKey, w.assignmentId, COUNT(*) AS count, MIN(w.wakeId) AS wakeId
-    FROM holders h CROSS JOIN wakes w INDEXED BY holder_prod_pending_wake
-    /* pending_trigger_join */
-    WHERE w.sessionKey=h.holderKey AND #{@pending_prompt} /* pending_assignment_filter */
-      AND NOT /* work_item_only_wait */
-      AND (w.creatorSessionKey=h.holderKey OR
-           (w.assignmentId IS NOT NULL AND
-             (w.firedAt IS NOT NULL OR /* recognition_at */ IS NOT NULL OR
-              (/* wait_mode */ IS NULL AND /* condition_kind */ IS NULL AND /* due_at */<=?3))))
-    GROUP BY w.sessionKey, w.assignmentId
-  ), quiet_starts AS MATERIALIZED (
-    SELECT a.*,
-           MAX(a.ownSince,
-             COALESCE((SELECT MAX(cp.settledAt) FROM assignment_cannot_proceed cp
-                       JOIN attests p ON p.id=cp.attestId
-                       WHERE cp.assignmentId=a.id AND cp.settledAt IS NOT NULL
-                         AND p.bySession=a.holderKey), 0),
-             COALESCE(h.turnSince, 0),
-             COALESCE((SELECT t.endedAt FROM turns t
-                       WHERE t.assignmentId=a.id AND t.sessionKey=a.holderKey
-                         AND t.startedAt IS NULL AND t.endedAt>a.ownSince AND #{@ordinary_turn}
-                       ORDER BY t.endedAt DESC LIMIT 1), 0),
-             COALESCE(h.wakeSince, 0),
-             COALESCE(/* assignment_quiet_wake */, 0)
-           ) AS quietSince
-    FROM own_starts a
-    JOIN holder_wakes h ON h.holderKey=a.holderKey
   ), episodes AS (
-    SELECT quiet_starts.*, ?2 || id || ':' || holderKey || ':' || quietSince AS episodeId
+    SELECT quiet_starts.*, ?2 || 'agent:' || holderKey || ':' || quietSince AS episodeId
     FROM quiet_starts
   )
-  SELECT e.id, e.holderKey, e.workItemId, e.ownerUserId, e.quietSince, e.episodeId,
-         p.wakeId, p.state, last.repeatNumber,
+  SELECT e.id,e.holderKey,a.workItemId,e.ownerUserId,e.quietSince,e.episodeId,
+         p.wakeId,p.state,last.repeatNumber,
          CASE WHEN last.wakeId IS NULL THEN last.admittedAt
-              WHEN p.deliveredTurnSeq IS NOT NULL THEN p.firedAt END AS lastSentAt,
+              WHEN p.deliveredTurnSeq IS NOT NULL THEN p.firedAt END,
          NOT EXISTS (
            SELECT 1 FROM turns t INDEXED BY turns_pending
-           WHERE t.sessionKey=e.holderKey
-             AND t.status IN ('queued','running')
-             AND (t.status='running' OR (t.status='queued' AND (
-               (t.assignmentId=e.id AND t.seq IS NOT p.deliveredTurnSeq) OR EXISTS (
-               SELECT 1 FROM wakes w WHERE w.deliveredTurnSeq=t.seq AND w.assignmentId=e.id
-                 AND w.digest=0
-                 AND w.wakeId IS NOT p.wakeId
-             ))))
-         )
-         AND NOT EXISTS (
-           SELECT 1 FROM assignment_cannot_proceed cp JOIN attests p ON p.id=cp.attestId
-           WHERE cp.assignmentId=e.id AND cp.state='standing' AND p.bySession=e.holderKey
-         )
-         AND COALESCE(holder_pending.count, 0)=0
-         AND (assignment_pending.count IS NULL OR
-           (assignment_pending.count=1 AND assignment_pending.wakeId IS p.wakeId))
-         AND NOT EXISTS (
-           SELECT 1 FROM decision_requests d WHERE d.assignmentId=e.id AND d.status='open'
-         )
-         AND NOT EXISTS (
-           SELECT 1 FROM harness_park_fences f WHERE f.adapterKey=e.harness || ':shared@' || e.host
-         )
-         AND NOT EXISTS (
-           SELECT 1 FROM harness_processes hp
-           WHERE hp.adapterKey=e.harness || ':shared@' || e.host AND hp.resolvedAt IS NULL
-             AND hp.state IN ('park_requested','kill_failed')
-         )
-         AND COALESCE((
-           SELECT t.status IN ('failed','failed_unknown') AND t.endedAt>=e.ownSince
-           FROM turns t
-           WHERE t.sessionKey=e.holderKey AND t.endedAt>=e.custodySince
-             AND (t.assignmentId=e.id OR EXISTS (
-               SELECT 1 FROM wakes w WHERE w.deliveredTurnSeq=t.seq AND w.assignmentId=e.id AND w.digest=0
-             ))
-           ORDER BY t.endedAt DESC,t.seq DESC LIMIT 1
-         ),0)=0 AS possible
-  FROM episodes e
-  LEFT JOIN pending_wakes holder_pending
-    ON holder_pending.sessionKey=e.holderKey AND holder_pending.assignmentId IS NULL
-  LEFT JOIN pending_wakes assignment_pending
-    ON assignment_pending.sessionKey=e.holderKey AND assignment_pending.assignmentId=e.id
+           WHERE t.sessionKey=e.holderKey AND t.status IN ('queued','running') AND t.status='running'
+         ) AND NOT EXISTS (
+           SELECT 1 FROM wakes w INDEXED BY holder_prod_agent_pending_creator
+           WHERE w.creatorSessionKey=e.holderKey AND w.state='pending'
+         ) AS possible
+  FROM episodes e JOIN assignments a ON a.id=e.id
   LEFT JOIN assignment_holder_prod_attempts last ON last.id=(
     SELECT n.id FROM assignment_holder_prod_attempts n
     LEFT JOIN wakes w ON w.wakeId=n.wakeId
@@ -531,11 +479,7 @@ defmodule Tightbeam.HolderProd do
             due_at: at,
             class: "fyi",
             obligation_ref: candidate.episode,
-            prompt:
-              "Your assignment #{candidate.id} has been quiet for at least #{settings.quiet_minutes} minutes. " <>
-                "Continue the work. " <>
-                "If you are waiting, record a fact, predicate, or timed fallback wait with a short reason. " <>
-                "If the work is impossible, attest cannot-proceed. If it is done, attest completion."
+            prompt: prod_prompt(txn, candidate.holder, settings)
           })
 
         wake.wake_id
@@ -549,6 +493,43 @@ defmodule Tightbeam.HolderProd do
       """,
       [candidate.episode, candidate.id, candidate.holder, repeat, at, wake_id]
     )
+  end
+
+  defp prod_prompt(txn, holder, settings) do
+    assignments =
+      Txn.q(
+        txn,
+        "SELECT id,subject FROM assignments WHERE holderKey=?1 AND state='open' ORDER BY id",
+        [
+          holder
+        ]
+      )
+      |> Enum.map_join("\n", fn [id, title] -> "#{id}: #{title}" end)
+
+    [[assignment_id | _] | _] =
+      Txn.q(txn, "SELECT id FROM assignments WHERE holderKey=?1 AND state='open' ORDER BY id", [
+        holder
+      ])
+
+    """
+    You have been quiet for at least #{settings.quiet_minutes} minutes with these open assignments:
+    #{assignments}
+    Record a wait, take the next step, or raise a block with your opener.
+    Any pending wake you create covers the agent; one holder-level wait is enough.
+    A wait that already fired must be re-armed if you are still waiting. Saying you are waiting without recording a wait does not count; you will be prodded again.
+    If you're standing by for incoming work, record one holder-level wait (no --assignment) with a reason, and re-arm it when it fires:
+    tightbeam wake --session '#{holder}' --after 3h --wait-reason "Standing by for incoming work" --prompt "Read incoming work; if still standing by, re-arm this holder-level wait"
+    Replace the placeholders in the matching command:
+    Fact (holder-level):
+    tightbeam wake --session '#{holder}' --when-fact <kind> --when-scope <scope> --fallback-after 3h --wait-reason "Waiting for <event>" --prompt "Read the event and continue the work"
+    Record (example: another assignment closing; name one of your open assignments):
+    tightbeam wake --session '#{holder}' --assignment #{assignment_id} --predicate '{"conditions":[{"fact":"assignment.state","op":"eq","value":"closed"}],"bindings":{"assignmentId":"<resolver-assignment-id>"},"resolverRef":{"kind":"assignment","id":"<resolver-assignment-id>"}}' --fallback-after 3h --wait-reason "Waiting for <resolver>" --prompt "Read the resolver result and continue the work"
+    External event with no record to notify you (holder-level):
+    tightbeam wake --session '#{holder}' --after 3h --wait-reason "Waiting for <external event>" --prompt "Check the external event and continue the work"
+    If you are stuck, tell your opener or run:
+    tightbeam attest #{assignment_id} --kind cannot-proceed --note "<what is blocking you>"
+    If the work is done, attest completion.
+    """
   end
 
   def evidence(db, assignment_id, holder) do
@@ -595,92 +576,24 @@ defmodule Tightbeam.HolderProd do
     end
   end
 
-  defp candidate_sql(layout, assignment_id) do
-    trigger = if layout == :mixed, do: "t"
-    pending_join = if trigger, do: "LEFT JOIN wake_triggers t ON t.wakeId=w.wakeId", else: ""
-
-    query =
-      @candidates
-      |> String.replace("/* pending_trigger_join */", pending_join)
-      |> String.replace(
-        "/* work_item_only_wait */",
-        trigger_predicate(@work_item_only_wait, trigger)
-      )
-      |> String.replace(
-        "/* recognition_at */",
-        WakeTriggers.field_sql("w", trigger, "recognitionAt")
-      )
-      |> String.replace("/* wait_mode */", WakeTriggers.field_sql("w", trigger, "waitMode"))
-      |> String.replace(
-        "/* condition_kind */",
-        WakeTriggers.field_sql("w", trigger, "conditionKind")
-      )
-      |> String.replace("/* due_at */", WakeTriggers.field_sql("w", trigger, "dueAt"))
-      |> String.replace(
-        "/* holder_quiet_wake */",
-        quiet_wake_sql(
-          layout,
-          "w.sessionKey=h.holderKey AND w.assignmentId IS NULL",
-          "h.activitySince"
-        )
-      )
-      |> String.replace(
-        "/* assignment_quiet_wake */",
-        quiet_wake_sql(
-          layout,
-          "w.assignmentId=a.id AND w.sessionKey=a.holderKey",
-          "a.ownSince"
-        )
-      )
-
-    if is_nil(assignment_id) do
-      query
-    else
-      query
-      |> String.replace("/* assignment_filter */", "AND a.id=?1")
-      |> String.replace(
-        "/* pending_assignment_filter */",
-        "AND (w.assignmentId=?1 OR w.assignmentId IS NULL)"
-      )
-    end
-  end
+  @single_candidate String.replace(
+                      @candidates,
+                      "/* holder_filter */",
+                      "AND a.holderKey=(SELECT holderKey FROM assignments WHERE id=?1 AND state='open')"
+                    )
 
   @doc false
-  def quiet_wake_sql(:inline, scope, after_at) do
-    """
-    (SELECT #{@wake_time} FROM wakes w INDEXED BY holder_prod_quiet_wake
-     WHERE #{scope} AND #{@quiet_wake} AND #{@wake_time}>#{after_at}
-     ORDER BY #{@wake_time} DESC LIMIT 1)
-    """
-  end
-
-  def quiet_wake_sql(:mixed, scope, after_at) do
-    """
-    (SELECT #{@wake_time} FROM wakes w INDEXED BY wakes_holder_activity
-     LEFT JOIN wake_triggers t ON t.wakeId=w.wakeId
-     WHERE #{scope} AND #{trigger_predicate(@quiet_wake, "t")} AND #{@wake_time}>#{after_at}
-     ORDER BY #{@wake_time} DESC LIMIT 1)
-    """
-  end
-
-  defp trigger_predicate(sql, nil), do: sql
-
-  defp trigger_predicate(sql, trigger) do
-    Regex.replace(~r/\b(?:waitMode|conditionKind|dueAt)\b/, sql, fn column ->
-      WakeTriggers.field_sql("w", trigger, column)
-    end)
-  end
+  def candidate_queries, do: [@candidates, @single_candidate]
 
   defp candidates(txn, assignment_id, at, report_only) do
-    query = candidate_sql(WakeStore.trigger_layout_in_txn(txn), assignment_id)
+    query = if is_nil(assignment_id), do: @candidates, else: @single_candidate
 
     txn
     |> Txn.q(query, [
       assignment_id,
       @marker,
       at,
-      if(report_only, do: 1, else: 0),
-      if(Tightbeam.WorkItemWaits.enabled?(), do: 1, else: 0)
+      if(report_only, do: 1, else: 0)
     ])
     |> Enum.map(fn [
                      id,

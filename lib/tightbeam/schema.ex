@@ -2759,6 +2759,7 @@ defmodule Tightbeam.Schema do
      @attest_lifecycle_actor_shape, {3, nil}},
     {:holder_role, @attest_lifecycle_actor_shape, @holder_role_shape, {2, 1}}
   ]
+  @holder_prod_upgrade_phase :holder_prod_agent_pending_storage
   @recognition_upgrade_phase :recognition_data_format
   @harklight_briefing_upgrade_phase :harklight_briefing_storage
   @command_execution_upgrade_phase :command_execution_storage
@@ -2766,6 +2767,7 @@ defmodule Tightbeam.Schema do
   @wake_storage_upgrade_phase :wake_storage
   @upgrade_registry Tightbeam.Schema.UpgradeRegistry.assemble!(@legacy_upgrade_edges, [
                       @recognition_upgrade_phase,
+                      @holder_prod_upgrade_phase,
                       @harklight_briefing_upgrade_phase,
                       @command_execution_upgrade_phase,
                       @harness_process_upgrade_phase,
@@ -3072,17 +3074,63 @@ defmodule Tightbeam.Schema do
   @doc false
   def install_wake_messages_v1(db), do: install_wake_storage_objects(db, @wake_message_objects)
 
+  @wake_holder_activity_sql """
+  CREATE INDEX IF NOT EXISTS wakes_holder_activity
+    ON wakes(sessionKey, assignmentId,
+             MAX(createdAt, COALESCE(firedAt,0), COALESCE(canceledAt,0)) DESC)
+    WHERE state IN ('fired','canceled') AND consumer='prompt' AND digest=0;
+  """
+  @wake_holder_activity_retired "wake-holder-activity-retired/v1"
+
+  # Keep the historical transition but never build its now-unused index.
+  # A predecessor binary still recreates it on rollback; validate and remove
+  # that exact index again on the next forward boot.
   @doc false
   def install_wake_holder_activity_v1(db) do
-    install_wake_storage_objects(db, [
-      {"index", "wakes_holder_activity",
-       """
-       CREATE INDEX IF NOT EXISTS wakes_holder_activity
-         ON wakes(sessionKey, assignmentId,
-                  MAX(createdAt, COALESCE(firedAt,0), COALESCE(canceledAt,0)) DESC)
-         WHERE state IN ('fired','canceled') AND consumer='prompt' AND digest=0;
-       """}
-    ])
+    case DB.transaction(db, &verify_wake_holder_activity_in_txn/1) do
+      {:ok, :ok} -> :ok
+      {:error, error} -> {:error, error}
+    end
+  end
+
+  defp verify_wake_holder_activity_in_txn(txn) do
+    case Txn.q(txn, "SELECT sql FROM sqlite_schema WHERE name='wakes_holder_activity'") do
+      [] ->
+        :ok
+
+      [[actual]] ->
+        unless normalize_wake_storage_sql(actual) ==
+                 normalize_wake_storage_sql(@wake_holder_activity_sql),
+               do: incompatible_wake_storage_object!("wakes_holder_activity")
+    end
+
+    :ok
+  end
+
+  @doc false
+  def retire_wake_holder_activity_v1(db) do
+    case DB.transaction(db, fn txn ->
+           :ok = verify_wake_holder_activity_in_txn(txn)
+           :ok = Txn.exec(txn, "DROP INDEX IF EXISTS wakes_holder_activity")
+
+           if Txn.q(txn, "SELECT 1 FROM supervision_liveness_migrations WHERE migrationId=?1", [
+                @wake_holder_activity_retired
+              ]) == [] do
+             Txn.q(
+               txn,
+               """
+               INSERT INTO supervision_liveness_migrations(migrationId,appliedAt,affectedRows,cause,principal)
+               VALUES(?1,?2,0,'release_upgrade','process:tightbeam')
+               """,
+               [@wake_holder_activity_retired, System.system_time(:millisecond)]
+             )
+           end
+
+           :ok
+         end) do
+      {:ok, :ok} -> :ok
+      {:error, error} -> {:error, error}
+    end
   end
 
   defp install_wake_storage_objects(db, objects) do
@@ -3464,6 +3512,7 @@ defmodule Tightbeam.Schema do
     :ok = Tightbeam.Schema.RouteIdentifiers.upgrade(db)
     :ok = Tightbeam.RecordEvents.ensure_schema(db)
     :ok = Tightbeam.HolderProd.ensure_schema(db)
+    :ok = run_storage_steps(db, @holder_prod_upgrade_phase, Tightbeam.HolderProd)
     # This table rebuild follows all predecessor migrations so a refusal above
     # leaves the older database and its indexes untouched.
     :ok = upgrade_compactor_model_rate_limit_source(db)

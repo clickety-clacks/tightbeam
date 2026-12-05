@@ -7,6 +7,9 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
   # Match the identified migration and its specific constituent SQL. A
   # recognized stamp or marker gives no blanket exemption to other DDL.
   @constituent_statements %{
+    {:marker, {"supervision_liveness_migrations", "wake-holder-activity-retired/v1"}} => [
+      ~r/\ADROP INDEX IF EXISTS wakes_holder_activity\z/
+    ],
     {:stored_shape, :record_fyis} => [~r/\ADROP TABLE record_fyis\z/],
     {:stored_shape, :assignment_commit_ref_corrections} => [
       ~r/\ADROP TABLE assignment_commit_ref_corrections\z/
@@ -682,8 +685,17 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
     assert :ok = Schema.ensure_all(db)
 
     assert {:ok,
-            [["legacy", "fixture-compiler", "fixture-wake", "fixture-op", "fixture-handle",
-              "fixture-sender", "fixture-item"]]} =
+            [
+              [
+                "legacy",
+                "fixture-compiler",
+                "fixture-wake",
+                "fixture-op",
+                "fixture-handle",
+                "fixture-sender",
+                "fixture-item"
+              ]
+            ]} =
              DB.query(
                db,
                """
