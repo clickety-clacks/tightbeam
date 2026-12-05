@@ -2236,6 +2236,23 @@ defmodule Tightbeam.LaneTest do
       assert published_at(ctx.db, other) == nil
     end
 
+    test "a queued turn canceled by suppression is published at its commit", ctx do
+      start_supervised!({LaneManager, ctx.manager_opts})
+      :ok = LaneManager.reconcile(LaneManager)
+      seq = enqueue!(ctx.db, "k1", "superseded")
+
+      assert {:ok, true} =
+               DB.transaction(
+                 ctx.db,
+                 &Ledger.cancel_queued_in_txn(&1, seq, "sender_requested_replacement")
+               )
+
+      assert_receive {:frame, ^seq, "canceled"}
+      assert_receive {:"$gen_cast", {:recipient_ready, "k1"}}
+      assert_receive {:notified, "k1", ^seq}
+      assert eventually(fn -> is_integer(published_at(ctx.db, seq)) end)
+    end
+
     test "a drain committed while the manager is down is published by its startup pass", ctx do
       seq = enqueue!(ctx.db, "k1", "drained while down")
 

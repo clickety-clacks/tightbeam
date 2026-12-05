@@ -132,6 +132,50 @@ defmodule Tightbeam.QueuedMessageSuppressionTest do
   end
 
   @tag prod_id_replacement: true
+  test "a queued prod canceled by its replacement is handed to terminal publication", %{db: db} do
+    Process.register(self(), Tightbeam.LaneManager)
+    queued = prod_wake!(db, "queued", "page", "bridge", "k1", 60_000)
+    queued_seq = deliver_wake!(db, queued)
+    newest = prod_wake!(db, "replacement", "page", "bridge", "k1", 120_000)
+
+    assert newest.replaced_wake_ids == [queued.wake_id]
+    assert_receive {:"$gen_cast", {:publish_terminals, [^queued_seq]}}
+  end
+
+  test "a queued turn canceled by its sender's replacement is handed to terminal publication",
+       %{db: db} do
+    assignment!(db, "asg_publish")
+    session!(db, "sender")
+
+    :ok =
+      DB.execute(
+        db,
+        "UPDATE assignments SET openedByUser=NULL,openedBySession='sender' WHERE id='asg_publish'"
+      )
+
+    Process.register(self(), Tightbeam.LaneManager)
+
+    wake = fn prompt ->
+      Wakes.schedule(db, %{
+        session_key: "k1",
+        origin: "session:sender",
+        prompt: prompt,
+        due_at: System.system_time(:millisecond),
+        creator_session_key: "sender",
+        replacement_assignment_id: "asg_publish"
+      })
+    end
+
+    old_seq = deliver_wake!(db, wake.("old prompt"))
+    _new_seq = deliver_wake!(db, wake.("new prompt"))
+
+    assert {:ok, [["canceled"]]} =
+             DB.query(db, "SELECT status FROM turns WHERE seq=?1", [old_seq])
+
+    assert_receive {:"$gen_cast", {:publish_terminals, [^old_seq]}}
+  end
+
+  @tag prod_id_replacement: true
   test "a delivered predecessor is not listed", %{db: db} do
     old = prod_wake!(db, "old", "page", "bridge", "k1", 60_000)
     seq = deliver_wake!(db, old)

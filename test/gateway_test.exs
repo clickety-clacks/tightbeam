@@ -273,6 +273,9 @@ defmodule Tightbeam.GatewayTest do
       send(parent, {:ensure_lane_quiet, key})
       {:reply, :ok, parent}
     end
+
+    # Terminals handed to the lane manager at commit; this stub publishes none.
+    def handle_cast({:publish_terminals, _seqs}, parent), do: {:noreply, parent}
   end
 
   defmodule LaneWarning do
