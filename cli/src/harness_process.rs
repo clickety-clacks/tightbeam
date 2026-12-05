@@ -617,20 +617,27 @@ impl HarnessTarget {
     }
 
     fn confirm_leader_gone(&self) -> Result<(), String> {
-        match read_process(self.pgid) {
+        self.confirm_leader_gone_with(read_process)
+    }
+
+    fn confirm_leader_gone_with(
+        &self,
+        read: impl FnOnce(libc::pid_t) -> io::Result<Process>,
+    ) -> Result<(), String> {
+        match read(self.pgid) {
             Ok(leader) if leader.start_time != self.leader_start_time => Err(format!(
                 "process group {} no longer matches its session leader (pid reuse)",
                 self.pgid
             )),
+            Ok(leader) if leader.zombie => Ok(()),
             Ok(leader) if leader.pgid != self.pgid => Err(format!(
                 "process group {} no longer matches its session leader (now in group {})",
                 self.pgid, leader.pgid
             )),
-            Ok(leader) if !leader.zombie => Err(format!(
+            Ok(_) => Err(format!(
                 "harness session leader {} is still live during credential cleanup",
                 self.pgid
             )),
-            Ok(_) => Ok(()),
             Err(error) if process_read_target_gone(&error) => Ok(()),
             Err(error) => Err(format!(
                 "harness session leader {} could not be verified: {error}",
@@ -1103,27 +1110,34 @@ fn stop_process(
 }
 
 fn wait_for_stopped(process: &BoundProcess) -> Result<bool, String> {
+    wait_for_stopped_with(&process.instance, read_process)
+}
+
+fn wait_for_stopped_with(
+    instance: &ProcessInstance,
+    mut read: impl FnMut(libc::pid_t) -> io::Result<Process>,
+) -> Result<bool, String> {
     loop {
-        let current = match read_process(process.instance.pid) {
+        let current = match read(instance.pid) {
             Ok(current) => current,
             Err(error) if process_read_target_gone(&error) => return Ok(false),
             Err(error) => {
                 return Err(format!(
                     "process {} stop state unreadable: {error}",
-                    process.instance.pid
+                    instance.pid
                 ));
             }
         };
-        if current.start_time != process.instance.start_time
-            || current.pgid != process.instance.pgid
-        {
-            return Err(format!(
-                "process {} instance changed while awaiting STOP",
-                process.instance.pid
-            ));
-        }
+        // Linux can expose state X with detached PID links (and pgid -1) while reaping.
+        // Finished processes no longer have a live instance to validate.
         if current.zombie {
             return Ok(false);
+        }
+        if current.start_time != instance.start_time || current.pgid != instance.pgid {
+            return Err(format!(
+                "process {} instance changed while awaiting STOP",
+                instance.pid
+            ));
         }
         if current.stopped {
             return Ok(true);
@@ -1235,6 +1249,81 @@ fn classify_group_kill(pgid: libc::pid_t, error: std::io::Error) -> Result<i32, 
         Err(format!(
             "process group {pgid} could not be signalled: {error}"
         ))
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod freeze_reap_tests {
+    use super::*;
+    use crate::process_tree::parse_proc_stat;
+
+    #[test]
+    fn freeze_wait_accepts_finished_processes_before_comparing_identity() {
+        for state in ["X", "Z"] {
+            let stat =
+                format!("4242 (sleep) {state} 0 -1 -1 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 0 31415926");
+            let current = parse_proc_stat(4242, &stat).unwrap();
+            assert!(current.zombie);
+            assert_eq!(current.pgid, -1);
+            let instance = ProcessInstance {
+                pid: current.pid,
+                pgid: 4242,
+                start_time: current.start_time,
+            };
+            assert_eq!(wait_for_stopped_with(&instance, |_| Ok(current)), Ok(false));
+        }
+    }
+
+    #[test]
+    fn leader_confirmation_accepts_reaping_but_rejects_reused_zombies() {
+        for state in ["X", "Z"] {
+            let current = parse_proc_stat(
+                4242,
+                &format!("4242 (sleep) {state} 0 -1 -1 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 0 31415926"),
+            )
+            .unwrap();
+            assert!(current.zombie);
+            assert_eq!(current.pgid, -1);
+            let mut target = HarnessTarget {
+                pgid: current.pid,
+                identity_path: String::new(),
+                boot_identity: String::new(),
+                launch_id: String::new(),
+                leader_start_time: current.start_time,
+            };
+            assert_eq!(target.confirm_leader_gone_with(|_| Ok(current)), Ok(()));
+            target.leader_start_time.seconds += 1;
+            let error = target
+                .confirm_leader_gone_with(|_| Ok(current))
+                .unwrap_err();
+            assert_eq!(
+                error,
+                "process group 4242 no longer matches its session leader (pid reuse)"
+            );
+        }
+    }
+
+    #[test]
+    fn freeze_wait_still_rejects_changed_live_instances() {
+        let current = parse_proc_stat(
+            4242,
+            "4242 (sleep) T 1 4242 4242 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 0 31415926",
+        )
+        .unwrap();
+        for change_start_time in [false, true] {
+            let mut instance = ProcessInstance {
+                pid: current.pid,
+                pgid: current.pgid,
+                start_time: current.start_time,
+            };
+            if change_start_time {
+                instance.start_time.seconds += 1;
+            } else {
+                instance.pgid += 1;
+            }
+            let error = wait_for_stopped_with(&instance, |_| Ok(current)).unwrap_err();
+            assert_eq!(error, "process 4242 instance changed while awaiting STOP");
+        }
     }
 }
 
