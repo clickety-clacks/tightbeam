@@ -3133,6 +3133,70 @@ defmodule Tightbeam.Schema do
     end
   end
 
+  @unused_holder_prod_indexes [
+    {"holder_prod_own_wake",
+     """
+     CREATE INDEX holder_prod_own_wake ON wakes(assignmentId, creatorSessionKey, createdAt DESC, wakeId) WHERE assignmentId IS NOT NULL AND creatorSessionKey IS NOT NULL
+     """},
+    {"holder_prod_quiet_wake",
+     """
+     CREATE INDEX holder_prod_quiet_wake ON wakes(sessionKey, assignmentId, MAX(createdAt, COALESCE(firedAt,0), COALESCE(canceledAt,0)) DESC) WHERE state IN ('fired','canceled') AND consumer='prompt' AND digest=0
+     AND NOT (waitMode IS 'dependency' AND assignmentId IS NULL
+     AND work_item_id IS NOT NULL AND obligationRef IS work_item_id)
+     AND NOT (origin='process:tightbeam'
+     AND COALESCE(substr(obligationRef,1,26)='assignment-holder-prod-v1:',0))
+     AND (creatorSessionKey=sessionKey OR (assignmentId IS NOT NULL AND (
+     deliveredTurnSeq IS NOT NULL OR firedAt IS NOT NULL OR
+     (canceledAt>=dueAt AND waitMode IS NULL AND conditionKind IS NULL)
+     )))
+     """},
+    {"holder_prod_pending_wake",
+     """
+     CREATE INDEX holder_prod_pending_wake ON wakes(sessionKey, assignmentId) WHERE state='pending' AND consumer='prompt' AND digest=0
+     """}
+  ]
+
+  @doc false
+  def unused_holder_prod_indexes, do: @unused_holder_prod_indexes
+
+  @doc false
+  def retire_holder_prod_indexes_v1(db) do
+    case DB.transaction(db, fn txn ->
+           for {name, expected} <- @unused_holder_prod_indexes do
+             case Txn.q(txn, "SELECT sql FROM sqlite_schema WHERE name=?1", [name]) do
+               [] ->
+                 :ok
+
+               [[actual]] ->
+                 unless normalize_wake_storage_sql(actual) == normalize_wake_storage_sql(expected),
+                   do: incompatible_wake_storage_object!(name)
+             end
+
+             Txn.exec(txn, "DROP INDEX IF EXISTS " <> name)
+           end
+
+           marker = "holder-prod-unused-indexes-retired/v1"
+
+           if Txn.q(txn, "SELECT 1 FROM supervision_liveness_migrations WHERE migrationId=?1", [
+                marker
+              ]) == [] do
+             Txn.q(
+               txn,
+               """
+               INSERT INTO supervision_liveness_migrations(migrationId,appliedAt,affectedRows,cause,principal)
+               VALUES(?1,?2,0,'release_upgrade','process:tightbeam')
+               """,
+               [marker, System.system_time(:millisecond)]
+             )
+           end
+
+           :ok
+         end) do
+      {:ok, :ok} -> :ok
+      {:error, error} -> {:error, error}
+    end
+  end
+
   defp install_wake_storage_objects(db, objects) do
     case DB.transaction(db, fn txn ->
            ddl = Enum.map_join(objects, fn {_type, _name, sql} -> sql end)

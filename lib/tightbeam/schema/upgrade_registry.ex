@@ -40,6 +40,19 @@ defmodule Tightbeam.Schema.UpgradeRegistry do
          "+5741 and +5993 ignore the new index and marker; existing storage, global stamp and quiet-wake predicate remain unchanged. Rollback resumes their previous per-assignment prod policy."}
     },
     %{
+      id: :holder_prod_unused_indexes_retired,
+      domain: :holder_prod_agent_pending,
+      domain_reason:
+        "Agent-level eligibility has no readers for the three historical wake indexes.",
+      predecessor: :present,
+      target: :unused_indexes_retired,
+      phase: :holder_prod_agent_pending_storage,
+      transformation: :retire_unused_indexes_v1,
+      previous_release:
+        {:starts,
+         "Candidate predecessors recreate the historical indexes during boot before their first prodder query; published predecessors do not reference them. No data or global stamp changes."}
+    },
+    %{
       id: :pending_recognition_data_format,
       domain: :pending_recognition,
       domain_reason: "The private in-memory owner can already have format 2 from bootstrap.",
