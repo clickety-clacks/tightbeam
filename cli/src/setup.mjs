@@ -78,6 +78,38 @@ async function ask(iterator, prompt) {
   return (await iterator.next()).value?.trim().toLowerCase();
 }
 
+// BEGIN launchd-reload
+// launchctl bootout can return before the old job has left the domain, for
+// example while a browser still holds a Chat connection open. Bootstrapping the
+// same label too early fails with status 5 (Input/output error). Wait a bounded
+// time for the label to disappear, then bootstrap; on status 5 retry once.
+function bootstrapLaunchd({ target, reload, bootout, loaded, bootstrap, sleep, now, waitMs = 30000, pollMs = 250 }) {
+  if (reload) {
+    bootout();
+    const deadline = now() + waitMs;
+    while (loaded()) {
+      if (now() >= deadline) {
+        throw new Error(`launchctl still had ${target} loaded ${Math.round(waitMs / 1000)} s after bootout; stop it and run setup again.`);
+      }
+      sleep(pollMs);
+    }
+  }
+  let result = bootstrap();
+  if (result.status === 5) {
+    sleep(pollMs);
+    result = bootstrap();
+  }
+  if (result.status !== 0) {
+    const detail = result.stderr?.trim() ? `: ${result.stderr.trim()}` : '';
+    throw new Error(`launchctl bootstrap of ${target} failed with status ${result.status}${detail}`);
+  }
+}
+// END launchd-reload
+
+function sleepSync(milliseconds) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds);
+}
+
 function service(kind, mode) {
   const system = mode === 'full' && kind === 'gateway';
   const linuxName = kind === 'gateway' ? 'tightbeam' : 'tightbeam-chat';
@@ -99,7 +131,9 @@ function service(kind, mode) {
       ? fs.existsSync(file)
       : command('systemctl', [...systemctl, 'is-enabled', '--quiet', linuxName]).status === 0,
     install(contents, scratch, reload) {
-      if (mac && reload) execute('launchctl', ['bootout', `${domain}/${label}`]);
+      const target = `${domain}/${label}`;
+      const loaded = () => command('launchctl', ['print', target]).status === 0;
+      if (mac && reload) execute('launchctl', ['bootout', target]);
       if (system) {
         const source = path.join(scratch, path.basename(file));
         fs.writeFileSync(source, contents);
@@ -108,8 +142,20 @@ function service(kind, mode) {
         fs.mkdirSync(path.dirname(file), { recursive: true });
         fs.writeFileSync(file, contents);
       }
-      if (mac) execute('launchctl', ['bootstrap', domain, file]);
-      else {
+      if (mac) {
+        bootstrapLaunchd({
+          target,
+          // The bootout above already ran for a reload; only wait for it here.
+          reload,
+          bootout: () => {},
+          loaded,
+          bootstrap: () => system
+            ? command('sudo', ['launchctl', 'bootstrap', domain, file], { stdio: ['inherit', 'inherit', 'pipe'] })
+            : command('launchctl', ['bootstrap', domain, file], { stdio: ['inherit', 'inherit', 'pipe'] }),
+          sleep: sleepSync,
+          now: Date.now,
+        });
+      } else {
         execute('systemctl', [...systemctl, 'daemon-reload']);
         execute('systemctl', [...systemctl, 'enable', '--now', linuxName]);
         if (reload) execute('systemctl', [...systemctl, 'restart', linuxName]);
