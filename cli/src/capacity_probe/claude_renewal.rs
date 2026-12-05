@@ -31,6 +31,11 @@ pub(super) fn run(home: &Path, binary: &Path) -> Result<i32, String> {
     renew(home, binary).map_err(|cause| {
         let category = match cause {
             RunError::Interrupted { .. } => "interrupted",
+            RunError::Spawn(error) => match error.kind() {
+                io::ErrorKind::NotFound => "spawn executable missing",
+                io::ErrorKind::PermissionDenied => "spawn permission denied",
+                _ => "spawn failed",
+            },
             RunError::Failed(message)
                 if message.starts_with(
                     "Claude credential renewal did not finish before its onboarding lease expired",

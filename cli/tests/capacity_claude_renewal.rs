@@ -80,24 +80,46 @@ printf 'private stderr\n' >&2
         "tightbeam-account-writer-v1\tsynthetic-lease\t0\n"
     );
 
-    let failed = Command::new(cli)
-        .arg("harness-exec")
-        .arg(home.join("failed.identity"))
-        .args(["synthetic-failure", "--writer-lock"])
-        .arg(home.join("lease.lock"))
-        .arg("--writer-receipt")
-        .arg(home.join("failed.done"))
-        .args(["--", cli])
-        .args(renewal)
-        .arg(&home)
-        .arg(home.join("private-missing-binary"))
-        .output()
-        .unwrap();
-    assert!(!failed.status.success());
-    assert!(failed.stdout.is_empty());
-    let failed_stderr = String::from_utf8(failed.stderr).unwrap();
-    assert!(failed_stderr.contains("Claude renewal: supervision failed"));
-    assert!(failed_stderr.contains("Claude credential renewal did not complete"));
-    assert!(!failed_stderr.contains("private-missing-binary"));
+    let denied = home.join("private-denied-binary");
+    fs::write(&denied, "#!/bin/sh\nexit 99\n").unwrap();
+    fs::set_permissions(&denied, fs::Permissions::from_mode(0o600)).unwrap();
+    for (case, binary, diagnostic) in [
+        (
+            "missing",
+            home.join("private-missing-binary"),
+            "spawn executable missing",
+        ),
+        ("denied", denied, "spawn permission denied"),
+    ] {
+        let lease = format!("synthetic-{case}");
+        let receipt = home.join(format!("{case}.done"));
+        let failed = Command::new(cli)
+            .arg("harness-exec")
+            .arg(home.join(format!("{case}.identity")))
+            .args([&lease, "--writer-lock"])
+            .arg(home.join("lease.lock"))
+            .arg("--writer-receipt")
+            .arg(&receipt)
+            .args(["--", cli])
+            .args(renewal)
+            .arg(&home)
+            .arg(&binary)
+            .output()
+            .unwrap();
+        assert_eq!(failed.status.code(), direct.status.code());
+        assert!(failed.stdout.is_empty());
+        let failed_stderr = String::from_utf8(failed.stderr).unwrap();
+        assert!(
+            failed_stderr
+                .lines()
+                .any(|line| line == format!("Claude renewal: {diagnostic}"))
+        );
+        assert!(failed_stderr.contains("Claude credential renewal did not complete"));
+        assert!(!failed_stderr.contains(binary.to_str().unwrap()));
+        assert_eq!(
+            fs::read_to_string(receipt).unwrap(),
+            format!("tightbeam-account-writer-v1\t{lease}\t1\n")
+        );
+    }
     fs::remove_dir_all(root).unwrap();
 }

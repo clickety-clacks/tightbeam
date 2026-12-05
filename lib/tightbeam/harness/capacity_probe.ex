@@ -30,6 +30,9 @@ defmodule Tightbeam.Harness.CapacityProbe do
   @claude_renewal_warnings [
     "Claude renewal: invalid writer descriptor",
     "Claude renewal: invalid writer descriptor encoding",
+    "Claude renewal: spawn executable missing",
+    "Claude renewal: spawn permission denied",
+    "Claude renewal: spawn failed",
     "Claude renewal: interrupted",
     "Claude renewal: timed out",
     "Claude renewal: supervision failed",
