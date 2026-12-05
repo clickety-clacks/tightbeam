@@ -192,9 +192,11 @@ defmodule Tightbeam.WorkItemWaits do
   end
 
   defp deadline(params, _) do
-    if is_nil(params[:after_ms]),
-      do: {:ok, Wakes.no_deadline()},
-      else: error("invalid_fallback", "--fallback-after is only supported for event waits")
+    case params[:after_ms] do
+      nil -> {:ok, Wakes.no_deadline()}
+      ms when is_integer(ms) and ms > 0 -> {:ok, now() + ms}
+      _ -> error("invalid_fallback", "--fallback-after must be a positive duration")
+    end
   end
 
   defp declaration(_txn, params) do
