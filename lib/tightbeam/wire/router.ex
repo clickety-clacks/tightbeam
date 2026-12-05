@@ -3489,7 +3489,8 @@ defmodule Tightbeam.Wire.Router do
     if Map.get(deps(conn), :provider_accounts_enabled, false) do
       :ok
     else
-      {:error, 503, "PROVIDER_ACCOUNTS_DISABLED", "Provider accounts are disabled on this gateway."}
+      {:error, 503, "PROVIDER_ACCOUNTS_DISABLED",
+       "Provider accounts are disabled on this gateway."}
     end
   end
 
@@ -4393,7 +4394,7 @@ defmodule Tightbeam.Wire.Router do
     end
   end
 
-  defp rest_post_target(body, user_id, conn) do
+  defp rest_post_target(body, _user_id, conn) do
     key = body["sessionKey"]
 
     cond do
@@ -4403,10 +4404,9 @@ defmodule Tightbeam.Wire.Router do
 
       true ->
         session = Org.get(db(conn), key)
-        admin? = match?(%{is_admin: true}, Devices.user(db(conn), user_id))
 
         cond do
-          is_nil(session) or (session.owner_user_id != user_id and not admin?) ->
+          is_nil(session) ->
             {:error, 404, "not_found", nil}
 
           session.state != "active" and

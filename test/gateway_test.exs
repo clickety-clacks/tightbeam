@@ -52,7 +52,9 @@ defmodule Tightbeam.GatewayTest do
       expected ++
         ~w(ask answer return read-marker-set read-marker-clear artifact-content-fetch workspace-cleanup)
 
-    expected = expected ++ ~w(artifact-content-capacity artifact-content-promote artifact-content-tombstone)
+    expected =
+      expected ++
+        ~w(artifact-content-capacity artifact-content-promote artifact-content-tombstone)
 
     expected =
       expected ++
@@ -4866,7 +4868,8 @@ defmodule Tightbeam.GatewayTest do
     assert_receive {:candidate_created, _sid, %Model{family: "claude-opus-5-5"}}
   end
 
-  test "effort reporting uses exact advisory metadata only when the runtime entry is absent", ctx do
+  test "effort reporting uses exact advisory metadata only when the runtime entry is absent",
+       ctx do
     previous = Application.fetch_env(:tightbeam, :known_models)
     Application.put_env(:tightbeam, :known_models, true)
 
@@ -4892,6 +4895,7 @@ defmodule Tightbeam.GatewayTest do
     assert Enum.map(options, & &1.value) == ["low", "medium", "high", "xhigh", "max"]
 
     put_host_catalog("testhost", "claude", [{"claude-haiku-5-5", ["low"]}])
+
     assert %{options: [%{value: "low"}]} =
              Gateway.session_status("k1", ctx.db).capabilities.setReasoning
   end
@@ -4989,7 +4993,8 @@ defmodule Tightbeam.GatewayTest do
     refute message =~ "for codex on host testhost: {:unavailable,"
   end
 
-  test "Claude spawn checks the harness credential when the subscription catalog is absent", ctx do
+  test "Claude spawn checks the harness credential when the subscription catalog is absent",
+       ctx do
     base_dir = role_test_base("claude-no-subscription-catalog")
     Archetypes.load!(base_dir)
     owner = self()
@@ -7264,7 +7269,8 @@ defmodule Tightbeam.GatewayTest do
     assert codex =~ "switching between accounts"
     refute Map.has_key?(call.("set", %{value: "on"}), :warnings)
 
-    assert %{value: %{"claude" => "off"}} = disabled =
+    assert %{value: %{"claude" => "off"}} =
+             disabled =
              call.("set", %{value: "off", harness: "claude"})
 
     refute Map.has_key?(disabled, :warnings)
@@ -10255,7 +10261,11 @@ defmodule Tightbeam.GatewayTest do
         end)
       end)
 
-      Application.put_env(:tightbeam, :antigravity_cli, Path.join(ctx.cred_base, "unavailable-agy"))
+      Application.put_env(
+        :tightbeam,
+        :antigravity_cli,
+        Path.join(ctx.cred_base, "unavailable-agy")
+      )
 
       Application.put_env(
         :tightbeam,
@@ -11967,7 +11977,8 @@ defmodule Tightbeam.GatewayTest do
     refute_received {:unexpected_command, _}
   end
 
-  test "a disabled Antigravity host move never contacts a satellite under either registry flag", ctx do
+  test "a disabled Antigravity host move never contacts a satellite under either registry flag",
+       ctx do
     previous = Application.fetch_env(:tightbeam, :registry_routes)
     base_dir = move_test_base(ctx.db, "antigravity-local-only")
 
@@ -13570,6 +13581,49 @@ defmodule Tightbeam.GatewayTest do
                "SELECT prompt FROM wakes WHERE sessionKey=?1 AND wakeId LIKE 'w_unresponsive_%'",
                [sender]
              )
+  end
+
+  @tag human_post_access: true
+  test "REST human post and attachment assessment allow an ordinary user in another owner's session",
+       ctx do
+    Devices.add_user(ctx.db, "guest-user", false)
+    Devices.set_user_admin(ctx.db, "guest-user", false)
+    submitter = %{"identity" => "guest-user", "displayName" => "Guest"}
+
+    body = %{
+      verb: "post",
+      asUser: "guest-user",
+      sessionKey: "k1",
+      params: %{
+        clientMessageId: "c_guest_rest",
+        deviceId: "chat_guest",
+        content: "guest message",
+        submitter: submitter
+      }
+    }
+
+    response = rest_post(ctx, "tbc_test", body)
+    assert response.status == 200, response.resp_body
+    message_id = JSON.decode!(response.resp_body)["result"]["messageId"]
+
+    assert %{sender: "user:guest-user", submitter: ^submitter} =
+             Projection.get(ctx.db, message_id)
+
+    assert {:ok, [["user:guest-user", "[from Guest]\n\nguest message"]]} =
+             DB.query(ctx.db, "SELECT origin,prompt FROM turns WHERE messageId=?1", [message_id])
+
+    assessment =
+      rest_post(ctx, "tbc_test", %{
+        verb: "assess_attachments",
+        asUser: "guest-user",
+        sessionKey: "k1",
+        params: %{clientMessageId: "c_guest_assess", assetIds: []}
+      })
+
+    assert assessment.status == 200, assessment.resp_body
+
+    assert %{"result" => %{"sessionKey" => "k1", "attachments" => []}} =
+             JSON.decode!(assessment.resp_body)
   end
 
   test "REST human post records an attributed message and turn and returns the same IDs on retry",

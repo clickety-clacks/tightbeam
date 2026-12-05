@@ -189,6 +189,39 @@ defmodule Tightbeam.Wire.OperatorSessionSocketTest do
     assert {:ok, [[1]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM turns")
   end
 
+  test "an ordinary user selects another owner's session and posts with their own identity",
+       ctx do
+    chat = connect(ctx, "/ws")
+
+    send_frame(
+      chat,
+      auth() |> Map.put(:sessionKey, "foreign") |> Map.put(:deviceId, "browser-guest")
+    )
+
+    {ready, chat} = recv_frame(chat)
+    assert ready["success"] == true
+    assert ready["userId"] == "reader"
+    assert ready["sessionKeys"] == ["foreign"]
+    {_sync, chat} = recv_frame(chat)
+    send_frame(chat, %{type: "message", id: "c_guest", sessionKey: "foreign", content: "hello"})
+    {ack, _chat} = recv_frame(chat)
+    assert ack == %{"type" => "ack", "id" => "c_guest"}
+
+    assert {:ok, [["foreign", "user:reader"]]} =
+             DB.query(
+               ctx.db,
+               "SELECT sessionKey,sender FROM messages WHERE clientMessageId='c_guest'"
+             )
+
+    changes = connect(ctx, "/ws/changes?protocolVersion=2")
+    send_frame(changes, Map.put(auth(), :sessionKey, "foreign"))
+    {ready, _changes} = recv_frame(changes)
+    assert ready["success"] == true
+    assert ready["userId"] == "reader"
+    assert ready["isAdmin"] == false
+    assert ready["sessionKey"] == "foreign"
+  end
+
   test "accepts and delivers a human prompt above 64 KiB without changing it", ctx do
     changes = connect(ctx, "/ws/changes?protocolVersion=2")
     send_frame(changes, auth())
@@ -248,13 +281,13 @@ defmodule Tightbeam.Wire.OperatorSessionSocketTest do
     assert notice["refs"]["messageId"] == message_id
   end
 
-  test "missing user identity and unauthorized selected sessions cannot authenticate", ctx do
+  test "missing user identity and unavailable selected sessions cannot authenticate", ctx do
     for path <- ["/ws", "/ws/changes?protocolVersion=2"],
         overrides <- [
           %{asUser: nil},
           %{asUser: "missing"},
           %{sessionKey: nil},
-          %{sessionKey: "foreign"},
+          %{sessionKey: "missing"},
           %{token: "bad"},
           %{token: ctx.selected.cli_token, asUser: "other"}
         ] do
@@ -501,6 +534,10 @@ defmodule Tightbeam.Wire.OperatorSessionSocketTest do
     :ok =
       DB.execute(ctx.db, "UPDATE sessions SET ownerUserId='other' WHERE sessionKey='selected'")
 
+    assert {:push, [{:text, _}, {:ping, <<>>}], live} =
+             ChangeSocket.handle_info(:firehose_heartbeat, live)
+
+    :ok = DB.execute(ctx.db, "DELETE FROM sessions WHERE sessionKey='selected'")
     assert {:stop, :normal, 1008, _} = ChangeSocket.handle_info(:firehose_heartbeat, live)
     ChangeSocket.terminate(:normal, live)
   end
