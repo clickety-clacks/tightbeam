@@ -741,9 +741,15 @@ defmodule Tightbeam.SessionLane do
 
   defp reap_abandoned(state, opts) do
     # A managed lane's recovery hands its turns to the lane manager at commit,
-    # so a reply lost after the commit cannot leave them unpublished.
+    # so a reply lost after the commit cannot leave them unpublished. Only the
+    # lane manager's repair, which retries, asks for a refused recovery to be
+    # reported; every other caller keeps reading it as nothing recovered.
+    {report_refusal?, opts} = Keyword.pop(opts, :report_refusal, false)
+
     opts =
-      opts |> Keyword.put(:publish_to, state.lane_manager) |> Keyword.put(:raise_refusal, true)
+      opts
+      |> Keyword.put(:publish_to, state.lane_manager)
+      |> Keyword.put(:raise_refusal, report_refusal?)
 
     try do
       seqs =

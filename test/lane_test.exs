@@ -197,31 +197,38 @@ defmodule Tightbeam.LaneTest do
     def start_link({db, test, error}), do: GenServer.start_link(__MODULE__, {db, test, error})
 
     def init({db, test, error}),
-      do: {:ok, %{db: db, test: test, error: error, armed: false, used: false}}
+      do: {:ok, %{db: db, test: test, error: error, armed: nil, used: false}}
 
-    def handle_call({:query, sql, _params} = request, _from, state) do
+    # Arms on the recovery's running-rows read and refuses that same caller's
+    # next transaction, which is the per-turn recovery. The transaction comes
+    # without options when follow-up data rows are off.
+    def handle_call({:query, sql, _params} = request, {caller, _}, state) do
       reply = GenServer.call(state.db, request, :infinity)
 
-      armed? =
-        state.armed or
-          (not state.used and match?({:ok, [_ | _]}, reply) and
+      armed =
+        if state.armed == nil and not state.used and match?({:ok, [_ | _]}, reply) and
              String.starts_with?(
                sql,
                "SELECT seq, sessionKey FROM turns WHERE status = 'running'"
-             ))
+             ),
+           do: caller,
+           else: state.armed
 
-      {:reply, reply, %{state | armed: armed?}}
+      {:reply, reply, %{state | armed: armed}}
     end
+
+    def handle_call({:transaction_then, prepare, after_commit}, from, state),
+      do: handle_call({:transaction_then, prepare, after_commit, []}, from, state)
 
     # :rollback runs the recovery and then rolls it back inside the transaction.
     def handle_call(
           {:transaction_then, prepare, after_commit, opts},
-          _from,
-          %{armed: true} = state
+          {caller, _},
+          %{armed: caller} = state
         )
-        when is_list(opts) do
+        when is_list(opts) and is_pid(caller) do
       send(state.test, :recovery_refused)
-      state = %{state | armed: false, used: true}
+      state = %{state | armed: nil, used: true}
 
       case state.error do
         :rollback ->
@@ -230,20 +237,24 @@ defmodule Tightbeam.LaneTest do
             raise "forced recovery rollback"
           end
 
-          {:reply,
-           GenServer.call(
-             state.db,
-             {:transaction_then, rolled_back, after_commit, opts},
-             :infinity
-           ), state}
+          {:reply, forward(state.db, rolled_back, after_commit, opts), state}
 
         error ->
           {:reply, {:error, error}, state}
       end
     end
 
+    def handle_call({:transaction_then, prepare, after_commit, opts}, _from, state),
+      do: {:reply, forward(state.db, prepare, after_commit, opts), state}
+
     def handle_call(request, _from, state),
       do: {:reply, GenServer.call(state.db, request, :infinity), state}
+
+    defp forward(db, prepare, after_commit, []),
+      do: GenServer.call(db, {:transaction_then, prepare, after_commit}, :infinity)
+
+    defp forward(db, prepare, after_commit, opts),
+      do: GenServer.call(db, {:transaction_then, prepare, after_commit, opts}, :infinity)
   end
 
   defmodule FailingRepairLane do

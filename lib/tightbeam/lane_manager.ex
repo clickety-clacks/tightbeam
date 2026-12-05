@@ -445,7 +445,8 @@ defmodule Tightbeam.LaneManager do
         task =
           Task.Supervisor.async_nolink(state.task_sup, fn ->
             SessionLane.repair(session_key, mode == :scheduled,
-              retry_interrupted: mode == :startup
+              retry_interrupted: mode == :startup,
+              report_refusal: true
             )
           end)
 

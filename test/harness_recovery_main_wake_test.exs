@@ -6,31 +6,46 @@ defmodule Tightbeam.HarnessRecoveryMainWakeTest do
   defmodule ArmedRecoveryRefusal do
     use GenServer
     def start_link({db, test}), do: GenServer.start_link(__MODULE__, {db, test})
-    def init({db, test}), do: {:ok, %{db: db, test: test, armed: false, ready: false}}
+    def init({db, test}), do: {:ok, %{db: db, test: test, armed: false, ready: nil}}
     def handle_call(:arm, _from, state), do: {:reply, :ok, %{state | armed: true}}
 
-    def handle_call({:query, sql, _params} = request, _from, state) do
+    # Once armed, the next running-rows read marks its caller, whose next
+    # transaction (the per-turn recovery) is refused. The transaction comes
+    # without options when follow-up data rows are off.
+    def handle_call({:query, sql, _params} = request, {caller, _}, state) do
       reply = GenServer.call(state.db, request, :infinity)
 
-      ready? =
-        state.ready or
-          (state.armed and match?({:ok, [_ | _]}, reply) and
+      ready =
+        if state.ready == nil and state.armed and match?({:ok, [_ | _]}, reply) and
              String.starts_with?(
                sql,
                "SELECT seq, sessionKey FROM turns WHERE status = 'running'"
-             ))
+             ),
+           do: caller,
+           else: state.ready
 
-      {:reply, reply, %{state | ready: ready?}}
+      {:reply, reply, %{state | ready: ready}}
     end
 
-    def handle_call({:transaction_then, _prepare, _after, opts}, _from, %{ready: true} = state)
-        when is_list(opts) do
-      send(state.test, :recovery_refused)
-      {:reply, {:error, %Tightbeam.DB.Overloaded{}}, %{state | armed: false, ready: false}}
-    end
+    def handle_call({:transaction_then, _prepare, _after}, {caller, _}, %{ready: caller} = state)
+        when is_pid(caller),
+        do: refuse(state)
+
+    def handle_call(
+          {:transaction_then, _prepare, _after, opts},
+          {caller, _},
+          %{ready: caller} = state
+        )
+        when is_list(opts) and is_pid(caller),
+        do: refuse(state)
 
     def handle_call(request, _from, state),
       do: {:reply, GenServer.call(state.db, request, :infinity), state}
+
+    defp refuse(state) do
+      send(state.test, :recovery_refused)
+      {:reply, {:error, %Tightbeam.DB.Overloaded{}}, %{state | armed: false, ready: nil}}
+    end
   end
 
   alias Tightbeam.{
