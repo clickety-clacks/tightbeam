@@ -11,11 +11,17 @@ on:
         required: true
         type: string
       candidate_sha:
-        description: "Exact 40-hex candidate commit (branch head for normal runs)"
-        required: true
+        description: "Exact candidate SHA; empty selects newest green main CI commit in ci mode"
+        required: false
         type: string
+      test_mode:
+        description: "Reuse exact-SHA main CI, or run the original full-test fallback"
+        required: false
+        type: choice
+        default: ci
+        options: [ci, full]
       recovery_run_id:
-        description: "Prior failed candidate run to resume (leave empty for a normal full-suite run)"
+        description: "Prior failed full-test candidate run to resume (empty for a new candidate)"
         required: false
         type: string
       recovery_tests:
@@ -82,18 +88,56 @@ jobs:
       darwin_test_runner: ${{ steps.candidate.outputs.darwin_test_runner }}
       manual_branch: ${{ steps.candidate.outputs.manual_branch }}
       protected_base_sha: ${{ steps.candidate.outputs.protected_base_sha }}
+      test_mode: ${{ steps.candidate.outputs.test_mode }}
+      ci_run_id: ${{ steps.ci.outputs.ci_run_id }}
     env:
       CANDIDATE_BRANCH: ${{ github.event_name == 'workflow_dispatch' && inputs.candidate_branch || github.ref_name }}
-      CANDIDATE_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.candidate_sha || github.sha }}
+      CANDIDATE_SHA: ${{ github.event_name != 'workflow_dispatch' && github.sha || inputs.candidate_sha }}
       DARWIN_TEST_RUNNER: ${{ github.event_name == 'workflow_dispatch' && inputs.darwin_test_runner || 'hosted' }}
+      TEST_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.candidate_branch == 'main' && inputs.test_mode || 'full' }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.CANDIDATE_SHA }}
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 0
+
+      - &release-tooling
+        name: Extract executed workflow release tooling
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/release-tooling"
+          git archive "$GITHUB_WORKFLOW_SHA" scripts packaging/release-install |
+            tar -x -C "$RUNNER_TEMP/release-tooling"
+
+      - name: Select and verify the exact main CI evidence
+        id: ci
+        if: env.TEST_MODE == 'ci'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$GITHUB_REF" = refs/heads/main
+          git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+          python3 "$RUNNER_TEMP/release-tooling/scripts/verify_candidate_ci.py" select \
+            --repository "$GITHUB_REPOSITORY" --sha "$CANDIDATE_SHA" \
+            --output "$RUNNER_TEMP/ci-run.json"
+
+      - uses: actions/upload-artifact@v4
+        if: steps.ci.outcome == 'success' && steps.ci.outputs.reused != 'true'
+        with:
+          name: candidate-ci-selection
+          path: ${{ runner.temp }}/ci-run.json
+          retention-days: 90
+          if-no-files-found: error
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.ci.outputs.sha || env.CANDIDATE_SHA }}
           fetch-depth: 0
 
       - id: candidate
         name: Verify the exact candidate branch and emit canonical input
+        env:
+          CANDIDATE_SHA: ${{ steps.ci.outputs.sha || env.CANDIDATE_SHA }}
         run: |
           printf '%s\n' "$CANDIDATE_SHA" | grep -Eq '^[0-9a-f]{40}$' || {
             echo "release candidate: candidate SHA must be exact lower-case 40-hex" >&2
@@ -146,12 +190,13 @@ jobs:
               echo "release candidate: main candidates require manual dispatch" >&2
               exit 1
             }
-            [ "$CANDIDATE_SHA" = "$GITHUB_SHA" ] || {
-              echo "release candidate: main candidate SHA must match the dispatched main head" >&2
-              exit 1
-            }
+            if [ "$TEST_MODE" = full ]; then
+              [ "$CANDIDATE_SHA" = "$GITHUB_SHA" ]
+              [ "$CANDIDATE_SHA" = "$GITHUB_WORKFLOW_SHA" ]
+            fi
             git fetch --no-tags origin \
               "+refs/heads/main:refs/remotes/origin/main"
+            git merge-base --is-ancestor "$CANDIDATE_SHA" origin/main
             base=$(git rev-parse "$CANDIDATE_SHA^")
           else
             printf '%s\n' "$CANDIDATE_BRANCH" | grep -Eq '^release-candidate/[A-Za-z0-9._/-]+$' || {
@@ -174,7 +219,7 @@ jobs:
           # Feature values are exact Git-produced SHAs, so word splitting is intentional.
           # Redirect OUTSIDE the worktree: the shell creates the output file before
           # the script checks for a dirty worktree (RELEASE_TRAIN.md warns exactly this).
-          scripts/release_candidate.sh --check "$CANDIDATE_BRANCH" "$base" $features \
+          sh "$RUNNER_TEMP/release-tooling/scripts/release_candidate.sh" --check "$CANDIDATE_BRANCH" "$base" $features \
             > "$RUNNER_TEMP/candidate-input.json"
           printf 'branch=%s\n' "$CANDIDATE_BRANCH" >> "$GITHUB_OUTPUT"
           printf 'ref=refs/heads/%s\n' "$CANDIDATE_BRANCH" >> "$GITHUB_OUTPUT"
@@ -182,18 +227,21 @@ jobs:
           printf 'darwin_test_runner=%s\n' "$DARWIN_TEST_RUNNER" >> "$GITHUB_OUTPUT"
           printf 'manual_branch=%s\n' "$manual_branch" >> "$GITHUB_OUTPUT"
           printf 'protected_base_sha=%s\n' "$base" >> "$GITHUB_OUTPUT"
+          printf 'test_mode=%s\n' "$TEST_MODE" >> "$GITHUB_OUTPUT"
 
       # This one-day artifact only carries the checked input between jobs. It is not proof.
       - uses: actions/upload-artifact@v4
         with:
-          name: candidate-input-${{ env.CANDIDATE_SHA }}
-          path: ${{ runner.temp }}/candidate-input.json
+          name: candidate-input-${{ steps.candidate.outputs.sha }}
+          path: |
+            ${{ runner.temp }}/candidate-input.json
+            ${{ runner.temp }}/ci-run.json
           retention-days: 1
           if-no-files-found: error
 
   test:
     needs: metadata
-    if: needs.metadata.outputs.candidate_branch != 'release-candidate/dd36-darwin-diagnostic-8664'
+    if: needs.metadata.outputs.test_mode == 'full' && needs.metadata.outputs.candidate_branch != 'release-candidate/dd36-darwin-diagnostic-8664'
     strategy:
       fail-fast: false
       matrix:
@@ -357,7 +405,7 @@ jobs:
 
   test-darwin:
     needs: metadata
-    if: needs.metadata.outputs.candidate_branch != 'release-candidate/dd36-darwin-diagnostic-8664'
+    if: needs.metadata.outputs.test_mode == 'full' && needs.metadata.outputs.candidate_branch != 'release-candidate/dd36-darwin-diagnostic-8664'
     strategy:
       fail-fast: false
       matrix:
@@ -450,7 +498,7 @@ jobs:
 
   package:
     needs: [metadata, test]
-    if: needs.metadata.outputs.candidate_branch != 'release-candidate/dd36-darwin-diagnostic-8664' && success()
+    if: ${{ !cancelled() && needs.metadata.result == 'success' && needs.metadata.outputs.candidate_branch != 'release-candidate/dd36-darwin-diagnostic-8664' && (needs.metadata.outputs.test_mode == 'ci' || needs.test.result == 'success') }}
     strategy:
       fail-fast: false
       matrix:
@@ -532,7 +580,7 @@ jobs:
 
   package-darwin:
     needs: [metadata, test-darwin]
-    if: needs.metadata.outputs.candidate_branch != 'release-candidate/dd36-darwin-diagnostic-8664' && success()
+    if: ${{ !cancelled() && needs.metadata.result == 'success' && needs.metadata.outputs.candidate_branch != 'release-candidate/dd36-darwin-diagnostic-8664' && (needs.metadata.outputs.test_mode == 'ci' || needs.test-darwin.result == 'success') }}
     strategy:
       fail-fast: false
       matrix:
@@ -555,6 +603,8 @@ jobs:
           ref: ${{ needs.metadata.outputs.candidate_sha }}
           fetch-depth: 0
 
+      - *release-tooling
+
       - uses: actions/download-artifact@v4
         with:
           name: candidate-input-${{ needs.metadata.outputs.candidate_sha }}
@@ -571,15 +621,19 @@ jobs:
           CANDIDATE_REF: ${{ needs.metadata.outputs.candidate_ref }}
           CANDIDATE_SHA: ${{ needs.metadata.outputs.candidate_sha }}
           WORKFLOW_SHA: ${{ github.workflow_sha }}
+          CI_RUN_ID: ${{ needs.metadata.outputs.ci_run_id }}
         run: |
-          python3 scripts/verify_release_candidate_manifest.py create \
+          set --
+          if [ -n "$CI_RUN_ID" ]; then set -- --ci-run-id "$CI_RUN_ID"; fi
+          python3 "$RUNNER_TEMP/release-tooling/scripts/verify_release_candidate_manifest.py" create \
+            "$@" \
             --platform "$PROOF_PLATFORM" \
             --candidate-input evidence/candidate-input.json \
             --evidence-root evidence \
             --workflow-sha "$WORKFLOW_SHA" \
             --run-id "$GITHUB_RUN_ID" \
             --output evidence/release-candidate-manifest.json
-          python3 scripts/verify_release_candidate_manifest.py verify \
+          python3 "$RUNNER_TEMP/release-tooling/scripts/verify_release_candidate_manifest.py" verify \
             --platform "$PROOF_PLATFORM" \
             --manifest evidence/release-candidate-manifest.json \
             --evidence-root evidence \
@@ -592,6 +646,7 @@ jobs:
             cd evidence
             find packages toolchains -type f -print | sort | xargs sha256sum
             sha256sum release-candidate-manifest.json
+            if [ -f ci-run.json ]; then sha256sum ci-run.json; fi
           ) > evidence/SHA256SUMS
 
       - name: Create the selector-ready staging payload
@@ -601,18 +656,20 @@ jobs:
           CANDIDATE_REF: ${{ needs.metadata.outputs.candidate_ref }}
           MANUAL_BRANCH: ${{ needs.metadata.outputs.manual_branch }}
           WORKFLOW_SHA: ${{ github.workflow_sha }}
+          CI_RUN_ID: ${{ needs.metadata.outputs.ci_run_id }}
         run: |
           version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' cli/Cargo.toml)
           build=$(git rev-list --count "$CANDIDATE_SHA")
           release_tag="v$version+$build"
           set --
           if [ "$MANUAL_BRANCH" = true ]; then
-            sh scripts/validate_release_tag.sh "$release_tag" "$CANDIDATE_SHA" --selected-candidate-branch "$CANDIDATE_REF"
+            sh "$RUNNER_TEMP/release-tooling/scripts/validate_release_tag.sh" "$release_tag" "$CANDIDATE_SHA" --selected-candidate-branch "$CANDIDATE_REF"
             set -- --expected-ref "$CANDIDATE_REF"
           else
-            sh scripts/validate_release_tag.sh "$release_tag" "$CANDIDATE_SHA" --selected-candidate
+            sh "$RUNNER_TEMP/release-tooling/scripts/validate_release_tag.sh" "$release_tag" "$CANDIDATE_SHA" --selected-candidate
           fi
-          python3 scripts/verify_release_candidate_stage.py create \
+          if [ -n "$CI_RUN_ID" ]; then set -- "$@" --ci-run-id "$CI_RUN_ID"; fi
+          python3 "$RUNNER_TEMP/release-tooling/scripts/verify_release_candidate_stage.py" create \
             --platform "$PROOF_PLATFORM" \
             --proof-manifest evidence/release-candidate-manifest.json \
             --evidence-root evidence \
@@ -653,6 +710,7 @@ jobs:
           name: release-candidate-proof-${{ needs.metadata.outputs.candidate_sha }}${{ env.PROOF_PLATFORM != 'all' && format('-{0}', env.PROOF_PLATFORM) || '' }}
           path: |
             evidence/release-candidate-manifest.json
+            evidence/ci-run.json
             evidence/SHA256SUMS
             evidence/packages/
             evidence/toolchains/
