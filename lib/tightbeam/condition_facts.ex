@@ -445,6 +445,7 @@ defmodule Tightbeam.ConditionFacts do
     end
 
     [[fact_id]] = Txn.q(txn, "SELECT last_insert_rowid()")
+    :ok = Wakes.condition_fact_committed_in_txn(txn, fact_id)
 
     if kind == "obligation-consequence-changed" and not is_nil(input[:payload]) do
       payload = input[:payload]

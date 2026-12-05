@@ -7077,6 +7077,18 @@ defmodule Tightbeam.Wakes do
   end
 
   @doc false
+  # A committed condition fact reaches the scheduler even if its filer dies
+  # before its own post-commit nudge: the handoff rides the fact's COMMIT. The
+  # filer's nudge still runs (and reaches an injected scheduler); evaluating a
+  # fact twice fires nothing twice, and delivery is deduped by turns.wakeId.
+  # An ownerless transaction (a migration) has no outbox and skips it.
+  def condition_fact_committed_in_txn(%Txn{outbox: token, outbox_owner: owner} = txn, fact_id)
+      when is_reference(token) and owner == self() and is_integer(fact_id),
+      do: Txn.handoff(txn, Tightbeam.WakeScheduler, {:fire_matching, fact_id})
+
+  def condition_fact_committed_in_txn(%Txn{}, _fact_id), do: :ok
+
+  @doc false
   # The existing outbox sends to the registered scheduler only after commit.
   def schedule_changed_in_txn(%Txn{} = txn, message) do
     Txn.handoff(txn, Tightbeam.WakeScheduler, message)
@@ -7219,6 +7231,12 @@ defmodule Tightbeam.Wakes do
 
   @impl true
   def handle_cast(:wake_ready, state) do
+    {:noreply, queue_due(state)}
+  end
+
+  # A condition fact's commit handoff: the same evaluation as the filer's nudge.
+  def handle_cast({:fire_matching, fact_id}, state) do
+    eager_step(state, fact_id)
     {:noreply, queue_due(state)}
   end
 

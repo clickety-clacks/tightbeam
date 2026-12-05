@@ -171,6 +171,32 @@ defmodule Tightbeam.EventDrivenSchedulerTest do
     turn
   end
 
+  test "a condition fact whose filer dies before its nudge still fires the wake from its commit",
+       ctx do
+    scheduler(ctx)
+    # Only the fact can fire this wake: its fallback deadline is far away.
+    pending = wake(ctx.db, 4_102_444_800_000, %{condition_kind: "ready", condition_after_id: 0})
+    _ = :sys.get_state(Tightbeam.WakeScheduler)
+    refute_received {:delivered, _, _}
+
+    # The filer commits the fact and exits before any post-commit nudge.
+    {filer, ref} =
+      spawn_monitor(fn ->
+        {:ok, %{fact_id: fact_id}} =
+          DB.transaction(ctx.db, fn txn ->
+            Tightbeam.ConditionFacts.file_in_txn(txn, %{kind: "ready", origin: "user:owner"})
+          end)
+
+        exit({:filer_gone_before_nudge, fact_id})
+      end)
+
+    assert_receive {:DOWN, ^ref, :process, ^filer, {:filer_gone_before_nudge, _fact_id}}
+    wake_id = pending.wake_id
+    assert_receive {:delivered, ^wake_id, _at}, 5_000
+    _ = :sys.get_state(Tightbeam.WakeScheduler)
+    refute_received {:delivered, _, _}
+  end
+
   test "condition delivery overload defers the pass without advancing either cursor", ctx do
     pending = wake(ctx.db, 1, %{condition_kind: "ready", condition_after_id: 0})
 

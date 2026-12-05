@@ -68,6 +68,10 @@ defmodule Tightbeam.Acp.AdapterTest do
       {:reply, :ok, state}
     end
 
+    # The fact's commit handoff; this stand-in observes only the filer's nudge.
+    @impl true
+    def handle_cast({:fire_matching, _fact_id}, state), do: {:noreply, state}
+
     @impl true
   end
 
