@@ -49,6 +49,28 @@ defmodule Tightbeam.HarklightWakesTest do
       do: {:reply, GenServer.call(state.db, request, :infinity), state}
   end
 
+  # Refuses every write transaction as an overloaded owner would while
+  # `refusing` is set, recording when each refusal happened.
+  defmodule OverloadedWritesDB do
+    use GenServer
+
+    def start_link({db, test}),
+      do: GenServer.start_link(__MODULE__, %{db: db, test: test, refusing: false})
+
+    def init(state), do: {:ok, state}
+
+    def handle_call({:refusing, refusing?}, _from, state),
+      do: {:reply, :ok, %{state | refusing: refusing?}}
+
+    def handle_call({:transaction, _fun}, _from, %{refusing: true} = state) do
+      send(state.test, {:write_refused, System.monotonic_time(:millisecond)})
+      {:reply, {:error, %DB.Overloaded{}}, state}
+    end
+
+    def handle_call(request, _from, state),
+      do: {:reply, GenServer.call(state.db, request, :infinity), state}
+  end
+
   defmodule RefusingHarklightDB do
     use GenServer
 
@@ -3734,6 +3756,71 @@ defmodule Tightbeam.HarklightWakesTest do
 
     assert {:ok, [["complete"]]} =
              DB.query(db, "SELECT state FROM harklight_wake_handles WHERE handle=?1", [@handle])
+  end
+
+  test "an overloaded owner backs off listener failure writes instead of retrying every 250 ms",
+       %{db: db, call: call} do
+    assert %{state: "registered"} = HarklightWakes.register(db, call)
+    proxy = start_supervised!({OverloadedWritesDB, {db, self()}})
+    test_pid = self()
+
+    listener = fn manager, handle, _vendor_id ->
+      :ok = GenServer.call(manager, {:feed_ready, handle})
+      :ok = GenServer.call(proxy, {:refusing, true})
+      :ok = GenServer.call(manager, {:finished, handle, "listener_stopped"})
+      send(test_pid, :listener_failed)
+    end
+
+    log =
+      capture_log(fn ->
+        start_supervised!(
+          {HarklightWakes,
+           db: proxy,
+           listener: listener,
+           retry_jitter: false,
+           retry_delays: [60_000],
+           overload_backoff_max_ms: 1_000}
+        )
+
+        assert_receive :listener_failed, 1_000
+        Process.sleep(2_000)
+        :ok = GenServer.call(proxy, {:refusing, false})
+
+        # The pending failure is still written once the owner answers again.
+        assert eventually(fn ->
+                 DB.query(
+                   db,
+                   "SELECT state,lastError FROM harklight_wake_handles WHERE handle=?1",
+                   [
+                     @handle
+                   ]
+                 ) == {:ok, [["unavailable", "listener_stopped"]]}
+               end)
+      end)
+
+    refusals = collect_write_refusals([])
+
+    # 500 ms, then 1 s, then the 1 s ceiling: four refusals in two seconds, not
+    # one every 250 ms.
+    assert length(refusals) in 3..5
+    gaps = refusals |> Enum.chunk_every(2, 1, :discard) |> Enum.map(fn [a, b] -> b - a end)
+    assert Enum.all?(gaps, &(&1 >= 400))
+
+    # Each backoff step is reported once; the refusals inside it are not.
+    refute log =~ "listener failure projection failed"
+
+    deferrals =
+      length(Regex.scan(~r/listener failure projection deferred: database overloaded/, log))
+
+    assert deferrals == length(refusals)
+  end
+
+  defp collect_write_refusals(acc) do
+    receive do
+      {:write_refused, at} -> collect_write_refusals([at | acc])
+    after
+      0 -> Enum.reverse(acc)
+    end
   end
 
   test "a stopped listener leaves the handle durable and notifies its owner", %{

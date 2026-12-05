@@ -28,6 +28,9 @@ defmodule Tightbeam.HarklightWakes do
 
   @feed_state_retry_delays [250, 500, 1_000, 2_000, 5_000, 10_000, 30_000]
   @feed_read_retry_delay 250
+  # While the database owner refuses work as overloaded, listener writes that
+  # are retried back off together, from the ordinary retry delay up to this.
+  @overload_backoff_max 30_000
   @feed_manager_call_timeout 30_000
   @owner_restart_limit 3
   @retry_delays [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000, 300_000]
@@ -1522,6 +1525,9 @@ defmodule Tightbeam.HarklightWakes do
        retry_delays: Keyword.get(opts, :retry_delays, @retry_delays),
        sustain_retries: Keyword.get(opts, :sustain_retries, true),
        retry_jitter: Keyword.get(opts, :retry_jitter, true),
+       overload_level: 0,
+       overload_until: nil,
+       overload_backoff_max: Keyword.get(opts, :overload_backoff_max_ms, @overload_backoff_max),
        admission_queue: [],
        admission_timer: nil,
        admission_next: nil,
@@ -1591,7 +1597,7 @@ defmodule Tightbeam.HarklightWakes do
         state = note_failure_projection(state, handle, result, cleared?)
 
         if action != :manual_failure and Map.has_key?(state.pending_failures, handle) do
-          {:noreply, schedule_listener_retry(state, handle, @feed_read_retry_delay, action)}
+          {:noreply, schedule_listener_retry(state, handle, pending_retry_delay(state), action)}
         else
           {:noreply, resume_after_projection(state, handle, action)}
         end
@@ -1953,7 +1959,7 @@ defmodule Tightbeam.HarklightWakes do
 
               Map.has_key?(state.pending_failures, handle) ->
                 {:noreply,
-                 schedule_listener_retry(state, handle, @feed_read_retry_delay, :recover)}
+                 schedule_listener_retry(state, handle, pending_retry_delay(state), :recover)}
 
               true ->
                 {:noreply, state |> cancel_outage_timer(handle) |> stop_recovery_owner(handle)}
@@ -2090,6 +2096,12 @@ defmodule Tightbeam.HarklightWakes do
 
   defp project_pending_failure(state, handle, action) do
     case Map.fetch(state.pending_failures, handle) do
+      {:ok, _evidence} when action != :manual_failure and is_integer(state.overload_until) ->
+        case overload_wait(state) do
+          0 -> project_pending_failure(%{state | overload_until: nil}, handle, action)
+          wait -> schedule_listener_retry(state, handle, wait, action)
+        end
+
       {:ok, evidence} ->
         check_recovery(state, handle, {:project, action}, {:project_failure, evidence})
 
@@ -2498,6 +2510,12 @@ defmodule Tightbeam.HarklightWakes do
 
   defp persist_feed_failure(state, handle) do
     case Map.fetch(state.pending_failures, handle) do
+      # The pending evidence stays in custody; a scheduled retry writes it.
+      {:ok, _evidence} when is_integer(state.overload_until) ->
+        if overload_wait(state) > 0,
+          do: state,
+          else: persist_feed_failure(%{state | overload_until: nil}, handle)
+
       {:ok, evidence} ->
         FeedCustody.retry_write(state.custody_dir, handle)
 
@@ -2537,7 +2555,10 @@ defmodule Tightbeam.HarklightWakes do
     end)
     |> case do
       {:error, reason} = failure ->
-        log_feed_write_failure("listener failure projection", reason)
+        # An overload refusal is reported once per backoff step by the manager.
+        unless DB.overload_error?(reason),
+          do: log_feed_write_failure("listener failure projection", reason)
+
         failure
 
       result ->
@@ -2573,6 +2594,8 @@ defmodule Tightbeam.HarklightWakes do
         do: %{state | pending_failures: Map.delete(state.pending_failures, handle)},
         else: state
 
+    state = note_write_outcome(state, result, "listener failure projection")
+
     case result do
       {:ok, [_, _, _, _] = row} -> arm_outage(state, row)
       {:ok, :ok} -> cancel_outage_timer(state, handle)
@@ -2607,6 +2630,44 @@ defmodule Tightbeam.HarklightWakes do
         %{state | outage_arms: arms}
     end
   end
+
+  # One backoff for every listener write the manager retries: an overloaded
+  # owner is shared, so a refusal for one conversation delays all of them. The
+  # step is logged once; the refusals inside it are not.
+  defp note_write_outcome(state, {:ok, _}, _step),
+    do: %{state | overload_level: 0, overload_until: nil}
+
+  defp note_write_outcome(state, {:error, reason}, step) do
+    if DB.overload_error?(reason) and overload_wait(state) == 0 do
+      level = state.overload_level + 1
+
+      ceiling =
+        min(@feed_read_retry_delay * Integer.pow(2, min(level, 20)), state.overload_backoff_max)
+
+      delay = jitter(ceiling, state.retry_jitter)
+
+      Logger.warning(
+        "Harklight #{step} deferred: database overloaded; listener writes retry in #{delay}ms"
+      )
+
+      %{
+        state
+        | overload_level: level,
+          overload_until: System.monotonic_time(:millisecond) + delay
+      }
+    else
+      state
+    end
+  end
+
+  defp note_write_outcome(state, _result, _step), do: state
+
+  defp overload_wait(%{overload_until: nil}), do: 0
+
+  defp overload_wait(%{overload_until: until}),
+    do: max(until - System.monotonic_time(:millisecond), 0)
+
+  defp pending_retry_delay(state), do: max(overload_wait(state), @feed_read_retry_delay)
 
   defp jitter(delay, _) when delay <= 1, do: delay
   defp jitter(delay, false), do: delay
@@ -3837,7 +3898,7 @@ defmodule Tightbeam.HarklightWakes do
 
     cond do
       Map.has_key?(state.pending_failures, handle) ->
-        schedule_listener_retry(state, handle, @feed_read_retry_delay, mode)
+        schedule_listener_retry(state, handle, pending_retry_delay(state), mode)
 
       handle in Map.values(state.gone_tasks) ->
         deferred = MapSet.put(state.deferred, handle)
@@ -4067,10 +4128,18 @@ defmodule Tightbeam.HarklightWakes do
             state
 
           {:error, reason} ->
-            if reason != :reader_exited,
-              do: HarklightFailures.log_db_failure("listener outage notice", reason)
+            {state, retry_in} =
+              if DB.overload_error?(reason) do
+                state = note_write_outcome(state, {:error, reason}, "listener outage notice")
+                {state, max(overload_wait(state), 1_000)}
+              else
+                if reason != :reader_exited,
+                  do: HarklightFailures.log_db_failure("listener outage notice", reason)
 
-            arm_outage(state, [handle, episode, now - state.outage_notice_delay + 1_000, nil])
+                {state, 1_000}
+              end
+
+            arm_outage(state, [handle, episode, now - state.outage_notice_delay + retry_in, nil])
         end
 
       _ ->
@@ -4093,8 +4162,9 @@ defmodule Tightbeam.HarklightWakes do
     )
   end
 
-  defp finish_listener_command(state, {:owner_hold, handle}, _from, {:error, _}) do
-    Process.send_after(self(), {:persist_owner_hold, handle}, @feed_read_retry_delay)
+  defp finish_listener_command(state, {:owner_hold, handle}, _from, {:error, _} = error) do
+    state = note_write_outcome(state, error, "listener owner hold")
+    Process.send_after(self(), {:persist_owner_hold, handle}, pending_retry_delay(state))
     state
   end
 
