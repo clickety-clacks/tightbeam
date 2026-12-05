@@ -5598,7 +5598,7 @@ defmodule Tightbeam.WorkItemBracketsTest do
       item = create(ctx, {:user, "carla"}, %{title: "Capture canonical assignment close"})
 
       for {item_id, close_kind} <- [{item.id, "attest"}, {nil, "assignment_revocation"}] do
-        {:ok, card} = disp_assign(ctx, {:user, "carla"}, "Canonical card", item_id)
+        {:ok, card} = disp_assign(ctx, {:user, "carla"}, "holder", "Canonical card", item_id)
 
         case close_kind do
           "attest" -> complete(ctx, "holder", card.id)
@@ -5640,8 +5640,8 @@ defmodule Tightbeam.WorkItemBracketsTest do
        ctx do
     enable_assignment_capture(ctx)
 
-    {:ok, card} = disp_assign(ctx, {:user, "carla"}, "Interrupted card", nil)
-    {:ok, blocked} = disp_assign(ctx, {:user, "carla"}, "Blocked card", nil)
+    {:ok, card} = disp_assign(ctx, {:user, "carla"}, "holder", "Interrupted card", nil)
+    {:ok, blocked} = disp_assign(ctx, {:user, "carla"}, "holder", "Blocked card", nil)
     assert %{cannotProceed: _} = cannot_proceed(ctx, "holder", blocked.id)
 
     assert {:ok, :ok} =
@@ -5699,7 +5699,7 @@ defmodule Tightbeam.WorkItemBracketsTest do
 
   test "startup retired-holder repair retains the canonical assignment occurrence", ctx do
     enable_assignment_capture(ctx)
-    {:ok, card} = disp_assign(ctx, {:user, "carla"}, "Repair retired holder", nil)
+    {:ok, card} = disp_assign(ctx, {:user, "carla"}, "holder", "Repair retired holder", nil)
 
     assert {:ok, []} =
              DB.query(ctx.db, "UPDATE sessions SET state='retired' WHERE sessionKey='holder'")
@@ -5718,7 +5718,7 @@ defmodule Tightbeam.WorkItemBracketsTest do
 
   @tag persistent_db: true
   test "raw assignment change isolates a failed candidate and recovers with capture off", ctx do
-    {:ok, card} = disp_assign(ctx, {:user, "carla"}, "Raw assignment transition", nil)
+    {:ok, card} = disp_assign(ctx, {:user, "carla"}, "holder", "Raw assignment transition", nil)
 
     File.write!(Path.join(ctx.law_base, "identity/rules/assignment-state-capture.toml"), """
     [[reaction]]
@@ -5808,7 +5808,7 @@ defmodule Tightbeam.WorkItemBracketsTest do
                "w_raw_assignment_target"
              ])
 
-    {:ok, writer_off} = disp_assign(ctx, {:user, "carla"}, "Capture disabled", nil)
+    {:ok, writer_off} = disp_assign(ctx, {:user, "carla"}, "holder", "Capture disabled", nil)
     assert {:ok, []} = DB.transaction(ctx.db, &raw_assignment_close(&1, writer_off.id))
     assert assignment_capture_events(ctx.db, writer_off.id) == []
   end
