@@ -762,11 +762,14 @@ defmodule Tightbeam.SessionLane do
 
       {{:ok, seqs}, maybe_start(state)}
     rescue
-      # The recovery did not settle the turn: report it so the repair is retried.
+      # The recovery did not settle the turn: report it so the repair is
+      # retried. A caller that did not ask sees the failure as before.
       error ->
-        if DB.overload_error?(error),
-          do: {{:error, %DB.Overloaded{}}, state},
-          else: {{:error, error}, state}
+        cond do
+          not report_refusal? -> reraise(error, __STACKTRACE__)
+          DB.overload_error?(error) -> {{:error, %DB.Overloaded{}}, state}
+          true -> {{:error, error}, state}
+        end
     end
   end
 
