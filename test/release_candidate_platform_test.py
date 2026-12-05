@@ -435,6 +435,8 @@ if (!rejected) throw new Error('Linux archive digest was not checked');
                 return dict(run, run_attempt=3, conclusion='failure')
             raise AssertionError('must not query mutable current run: ' + path)
         def pages(path, field):
+            if path.endswith('/attempts/3/jobs'):
+                return iter([])
             if path.endswith('/attempts/2/jobs'):
                 return iter(jobs[:1])
             if path.endswith('/attempts/1/jobs'):
@@ -454,6 +456,64 @@ if (!rejected) throw new Error('Linux archive digest was not checked');
             jobs[0]['id'] = 999
             with self.assertRaises(ValueError):
                 candidate_ci.verify(repository, receipt, self.sha)
+
+    def test_retry_and_publication_reject_real_jobs_outside_the_effective_attempt(self):
+        repository = 'clickety-clacks/tightbeam'
+        run = {'id': 4321, 'repository': {'full_name': repository}, 'run_attempt': 2,
+               'path': '.github/workflows/ci.yml', 'event': 'push', 'head_branch': 'main',
+               'head_sha': self.sha, 'status': 'completed', 'conclusion': 'success'}
+        def job(name, job_id, attempt):
+            return {'name': name, 'id': job_id, 'run_attempt': attempt, 'head_sha': self.sha,
+                    'status': 'completed', 'conclusion': 'success', 'labels': ['hosted']}
+        # Attempt 2 reruns Linux only. Its effective macOS job carries forward
+        # from attempt 1; the earlier Linux job and both later jobs are real,
+        # successful records but are not evidence for the pinned attempt.
+        records = {1: [job('linux', 102, 1), job('macos', 101, 1)],
+                   2: [job('linux', 202, 2)],
+                   3: [job('linux', 302, 3), job('macos', 301, 3)]}
+        def api(path):
+            self.assertTrue(path.endswith('/attempts/2'), path)
+            return run
+        def pages(path, field):
+            if path.endswith('/12345/artifacts'):
+                return iter([{'name': 'candidate-ci-selection', 'id': 55, 'expired': False}])
+            number = int(re.search(r'/attempts/(\d+)/jobs$', path)[1])
+            return iter(records[number])
+        output = self.root / 'verified-selection.json'
+        archived = self.root / 'archived-selection.json'
+        with patch.object(candidate_ci, 'api', side_effect=api), \
+             patch.object(candidate_ci, 'pages', side_effect=pages):
+            receipt = candidate_ci.capture(repository, 4321, 2, self.sha)
+            self.assertEqual(receipt['jobs'], [{'name': 'linux', 'job_id': 202, 'attempt': '2'},
+                                               {'name': 'macos', 'job_id': 101, 'attempt': '1'}])
+            cases = [(receipt, True)]
+            for index, replacement in ((0, {'name': 'linux', 'job_id': 102, 'attempt': '1'}),
+                                       (0, {'name': 'linux', 'job_id': 302, 'attempt': '3'}),
+                                       (1, {'name': 'macos', 'job_id': 301, 'attempt': '3'})):
+                changed = json.loads(json.dumps(receipt))
+                changed['jobs'][index] = replacement
+                cases.append((changed, False))
+            for selected, accepted in cases:
+                raw = canonical(selected)
+                archived.write_bytes(raw)
+                archive = io.BytesIO()
+                with ZipFile(archive, 'w') as contents:
+                    contents.writestr('ci-run.json', raw)
+                for command in ('select', 'verify'):
+                    with self.subTest(command=command, jobs=selected['jobs']):
+                        argv = ['verify_candidate_ci.py', command, '--repository', repository,
+                                '--sha', self.sha, '--receipt', str(archived), '--output', str(output)]
+                        with patch.dict(os.environ, {'GITHUB_RUN_ATTEMPT': '2', 'GITHUB_RUN_ID': '12345'}, clear=True), \
+                             patch.object(sys, 'argv', argv), \
+                             patch.object(candidate_ci.subprocess, 'check_output', return_value=archive.getvalue()):
+                            if accepted:
+                                candidate_ci.main()
+                                self.assertEqual(output.read_bytes(), raw)
+                                output.unlink()
+                            else:
+                                with self.assertRaisesRegex(ValueError, 'effective jobs'):
+                                    candidate_ci.main()
+                                self.assertFalse(output.exists())
 
     def test_retries_reuse_complete_selection_verbatim_even_with_explicit_source_or_fail(self):
         receipt = {'schema': 'tightbeam-candidate-ci/v1', 'repository': 'repo',

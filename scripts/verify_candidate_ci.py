@@ -84,18 +84,8 @@ def verify(repository, receipt, sha):
     run_id, attempt = receipt['ci_run_id'], receipt['ci_run_attempt']
     require(isinstance(run_id, str) and run_id.isdigit() and
             isinstance(attempt, str) and attempt.isdigit(), 'CI run and attempt must be decimal digits')
-    run = attempt_run(repository, run_id, attempt)
-    records = {}
-    selected = []
-    for job in receipt['jobs']:
-        number = job['attempt']
-        if number not in records:
-            records[number] = attempt_jobs(repository, run_id, number)
-        matching = [row for row in records[number] if row['id'] == job['job_id']]
-        require(len(matching) == 1, 'archived CI job is unavailable in its pinned attempt')
-        selected.append(matching[0])
-    require(validate(run, selected, repository, sha) == receipt,
-            'archived CI receipt differs from the exact attempt and job records')
+    require(capture(repository, run_id, attempt, sha) == receipt,
+            'archived CI receipt differs from the effective jobs of its pinned attempt')
     return receipt
 
 
