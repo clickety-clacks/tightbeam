@@ -140,7 +140,8 @@ defmodule Tightbeam.DBBackgroundOverloadTest do
       task_ref: make_ref(),
       current_seq: 1,
       current_message_id: "message",
-      current_owner_lease: nil
+      current_owner_lease: nil,
+      lane_manager: nil
     }
 
     assert {:reply, {:error, %DB.Overloaded{}}, ^state} =
