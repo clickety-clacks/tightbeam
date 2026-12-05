@@ -5891,7 +5891,7 @@ defmodule Tightbeam.WorkItemBracketsTest do
 
   @tag persistent_db: true
   test "writer-off retries tied assignment transitions in their durable insertion order", ctx do
-    {:ok, card} = disp_assign(ctx, {:user, "carla"}, "Tied transitions", nil)
+    {:ok, card} = disp_assign(ctx, {:user, "carla"}, "holder", "Tied transitions", nil)
 
     File.write!(Path.join(ctx.law_base, "identity/rules/assignment-order.toml"), """
     [[reaction]]
