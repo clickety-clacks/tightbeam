@@ -337,6 +337,11 @@ def targeted_request(args):
             out.write(f'targeted_tests={canonical(tests).strip()}\n')
 
 
+def exunit_ran_and_passed(log):
+    summaries = re.findall(r'^(?:\d+ doctests?, )?(\d+) tests?, (\d+) failures?', log_text(log), re.M)
+    return len(summaries) == 1 and int(summaries[0][0]) > 0 and int(summaries[0][1]) == 0
+
+
 def targeted_execute(args):
     raw = Path(args.request).read_text()
     tests = targeted_selectors(json.loads(raw))[args.platform]
@@ -348,12 +353,21 @@ def targeted_execute(args):
     # argv preserves each validated selector; no flags or shell fragments are accepted.
     mix_tests = [test for test in tests if SELECTOR.fullmatch(test)]
     cargo_tests = [test for test in tests if CARGO_SELECTOR.fullmatch(test)]
-    mix = None
+    mix_results = {}
+    mix_evidence = {}
     cargo_results = {}
     cargo_evidence = {}
     with open(Path(args.output) / 'targeted.log', 'w+') as log:
-        if mix_tests:
-            mix = subprocess.call(['scripts/verify_mix.sh', *mix_tests], stdout=log, stderr=subprocess.STDOUT)
+        # Each selector runs alone so a selector that matches no test fails
+        # instead of passing with zero tests.
+        for test in mix_tests:
+            log.flush()
+            start = log.tell()
+            mix_results[test] = subprocess.call(['scripts/verify_mix.sh', test], stdout=log, stderr=subprocess.STDOUT)
+            log.seek(start)
+            mix_evidence[test] = exunit_ran_and_passed(log.read())
+            if not mix_evidence[test]:
+                log.write(f'Targeted run did not observe at least one test run and pass: {test}\n')
         for test in cargo_tests:
             # No prior failure names the target, so every test target filters
             # by the exact name; the evidence check still requires one pass.
@@ -366,11 +380,14 @@ def targeted_execute(args):
             if not cargo_evidence[test]:
                 log.write(f'Targeted run did not observe the exact test run and pass: {test}\n')
     print((Path(args.output) / 'targeted.log').read_text(), end='')
-    report['mix_exit'] = mix
+    report['mix_tests'] = mix_results
+    report['mix_test_evidence'] = mix_evidence
     report['cargo_tests'] = cargo_results
     report['cargo_test_evidence'] = cargo_evidence
-    passed = (mix in (None, 0) and all(status == 0 for status in cargo_results.values())
-              and all(cargo_evidence.values()))
+    # A Cargo name passes only when its exact test is observed to run and pass,
+    # so a name that matches no test fails by the same rule.
+    passed = (all(status == 0 for status in [*mix_results.values(), *cargo_results.values()])
+              and all(mix_evidence.values()) and all(cargo_evidence.values()))
     report['result'] = 'passed' if passed else 'failed'
     write_json(Path(args.output) / 'result.json', report)
     text = (f'## Targeted candidate tests: {report["result"]}\n'
