@@ -506,7 +506,7 @@ defmodule Tightbeam.Wire.Socket do
       not String.starts_with?(id, "c_") ->
         push(Payloads.wire_error("invalid_message", "message id must start with c_"), state)
 
-      is_nil(session) or (session.owner_user_id != state.user_id and not state.is_admin) ->
+      is_nil(session) ->
         push(Payloads.wire_error("not_found", nil, id), state)
 
       true ->

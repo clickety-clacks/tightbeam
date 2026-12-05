@@ -13572,6 +13572,87 @@ defmodule Tightbeam.GatewayTest do
              )
   end
 
+  test "REST human post and attachment assessment allow an ordinary user in another owner's session",
+       ctx do
+    Devices.add_user(ctx.db, "guest-user", false)
+    Devices.set_user_admin(ctx.db, "guest-user", false)
+    submitter = %{"identity" => "guest-user", "displayName" => "Guest"}
+
+    body = %{
+      verb: "post",
+      asUser: "guest-user",
+      sessionKey: "k1",
+      params: %{
+        clientMessageId: "c_guest_rest",
+        deviceId: "chat_guest",
+        content: "guest message",
+        submitter: submitter
+      }
+    }
+
+    response = rest_post(ctx, "tbc_test", body)
+    assert response.status == 200, response.resp_body
+    message_id = JSON.decode!(response.resp_body)["result"]["messageId"]
+
+    assert %{sender: "user:guest-user", submitter: ^submitter} =
+             Projection.get(ctx.db, message_id)
+
+    assert {:ok, [["user:guest-user", "[from Guest]\n\nguest message"]]} =
+             DB.query(ctx.db, "SELECT origin,prompt FROM turns WHERE messageId=?1", [message_id])
+
+    assessment =
+      rest_post(ctx, "tbc_test", %{
+        verb: "assess_attachments",
+        asUser: "guest-user",
+        sessionKey: "k1",
+        params: %{clientMessageId: "c_guest_assess", assetIds: []}
+      })
+
+    assert assessment.status == 200, assessment.resp_body
+
+    assert %{"result" => %{"sessionKey" => "k1", "attachments" => []}} =
+             JSON.decode!(assessment.resp_body)
+  end
+
+  test "human posts without a submitter name a non-owner and preserve the owner's label", ctx do
+    Devices.add_user(ctx.db, "guest-user", false)
+    Devices.set_user_admin(ctx.db, "guest-user", false)
+
+    owner_session = Org.get(ctx.db, "k1")
+
+    Org.create(ctx.db, %{
+      owner_session
+      | session_key: "owner-identity",
+        display_name: "Owner identity"
+    })
+
+    for {user, label, client_id, session_key} <- [
+          {"guest-user", "guest-user", "c_guest_without_submitter", "k1"},
+          {ctx.device.user_id, "You", "c_owner_without_submitter", "owner-identity"}
+        ] do
+      body = %{
+        verb: "post",
+        asUser: user,
+        sessionKey: session_key,
+        params: %{clientMessageId: client_id, deviceId: "chat_identity", content: "hello"}
+      }
+
+      response = rest_post(ctx, "tbc_test", body)
+      assert response.status == 200, response.resp_body
+      message_id = JSON.decode!(response.resp_body)["result"]["messageId"]
+      assert Projection.get(ctx.db, message_id).sender == "user:#{user}"
+
+      assert {:ok, [[prompt]]} =
+               DB.query(ctx.db, "SELECT prompt FROM turns WHERE messageId=?1", [message_id])
+
+      assert prompt == "[from #{label}]\n\nhello"
+
+      retry = rest_post(ctx, "tbc_test", body)
+      assert retry.status == 200
+      assert JSON.decode!(retry.resp_body)["result"]["messageId"] == message_id
+    end
+  end
+
   test "REST human post records an attributed message and turn and returns the same IDs on retry",
        ctx do
     # Main #751 validates attachment assets and its own tests cover them; this

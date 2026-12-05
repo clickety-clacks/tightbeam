@@ -549,18 +549,22 @@ defmodule Tightbeam.Wire.SocketTest do
       model: Model.new("fable")
     })
 
-    {:push, {:text, not_found}, _live} =
+    {:push, {:text, foreign_ack}, _live} =
       Socket.handle_in(
         {JSON.encode!(%{message | "id" => "c_foreign", "sessionKey" => "other-session"}),
          opcode: :text},
         live
       )
 
-    assert JSON.decode!(not_found) == %{
-             "type" => "error",
-             "code" => "not_found",
-             "messageId" => "c_foreign"
-           }
+    assert JSON.decode!(foreign_ack) == %{"type" => "ack", "id" => "c_foreign"}
+
+    assert {:ok, [["other-session", sender]]} =
+             DB.query(
+               ctx.db,
+               "SELECT sessionKey,sender FROM messages WHERE clientMessageId='c_foreign'"
+             )
+
+    assert sender == "user:#{device.user_id}"
 
     assert {:ok, [[1]]} =
              DB.query(
